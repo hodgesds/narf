@@ -827,6 +827,23 @@ fn fake_hub_binding(slot_id: u8, num_ports: u8) -> crate::attach::HubBinding {
     }
 }
 
+/// Taking a hub out of the registry ends every lookup of it at once and
+/// leaves the others.
+fn a_taken_hub_is_not_found_again() -> TestResult {
+    use crate::attach::{hub_num_ports, take_hub, HUBS};
+    HUBS.of(0).lock().push(fake_hub_binding(0xC0, 2));
+    HUBS.of(0).lock().push(fake_hub_binding(0xC1, 3));
+    let first = take_hub(0, 0xC0).map(|h| h.hub.slot_id);
+    let again = take_hub(0, 0xC0).is_some();
+    let other = hub_num_ports(0, 0xC1);
+    let _ = take_hub(0, 0xC1);
+    if first != Some(0xC0) || again || other != Some(3) {
+        return TestResult::Fail("hub registry entry not taken exactly once");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/hub_pm", a_taken_hub_is_not_found_again);
+
 /// Candidate-selection matrix for `idle_suspend_candidates`,
 /// including the exact pre-fix failure shape (bound port, tick
 /// still at its initial 0) and the post-fix shape (tick stamped
@@ -8714,7 +8731,7 @@ kernel_test_in!("drivers/usb/hub", smoke_usb_hub_descriptor_decode);
 fn smoke_usb_hub_multi_tt_child_topology() -> TestResult {
     use crate::attach::route_tier;
     use crate::hub::{HubDescriptor, UsbHub, HUB_PROTOCOL_MULTI_TT};
-    use crate::xhci::PortSpeed;
+    use crate::xhci::{route_port, PortSpeed, Route, ROUTE_STRING_MASK};
 
     let hub = UsbHub {
         slot_id: 7,
@@ -8752,6 +8769,26 @@ fn smoke_usb_hub_multi_tt_child_topology() -> TestResult {
     }
     if !topology.mtt {
         return TestResult::Fail("multi-TT hub's full-speed child is missing MTT");
+    }
+
+    // The controller hears 15 for every port from 15 up (xHCI 4.5.2). The
+    // route still tells the ports of a large hub apart.
+    let mut seen = alloc::vec::Vec::new();
+    for port in 14..=31u8 {
+        let route = hub
+            .child_topology(0x2, 1, port, PortSpeed::High)
+            .route_string;
+        let below = hub
+            .child_topology(route, 2, 3, PortSpeed::High)
+            .route_string;
+        if (route & ROUTE_STRING_MASK) >> 4 != Route::from(port.min(15))
+            || [0, 1, 2].map(|tier| route_port(below, tier)) != [2, port, 3]
+            || route_tier(below) != 3
+            || seen.contains(&route)
+        {
+            return TestResult::Fail("hub ports from 15 up are not told apart");
+        }
+        seen.push(route);
     }
 
     let high_speed = hub.child_topology(0, 0, 2, PortSpeed::High);

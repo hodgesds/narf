@@ -77,6 +77,32 @@ fn management() -> Result<(), &'static str> {
     if session.backend.data_headers.last().unwrap()[20..24] != [0; 4] {
         return Err("multicast management requested an impossible peer ACK");
     }
+    // Without a report the frame counts as not acknowledged, and the BSS goes
+    // on.
+    session.backend.tx_status.clear();
+    let authority = bound(&fixture)?;
+    if run(Box::pin(session.ap_send_management(
+        authority,
+        &frame(fixture.radio.mac(), peer),
+    ))) != Ok(false)
+        || !matches!(session.state, State::AccessPoint { .. })
+    {
+        return Err("a missing TX status report ended the BSS or invented an ACK");
+    }
+    // The next frame asks for a report of its own.
+    let pid = session.backend.data_headers.last().map_or(0, |txd| txd[20]);
+    session
+        .backend
+        .tx_status
+        .push_back(report(pid + 1, 1, true));
+    let authority = bound(&fixture)?;
+    if run(Box::pin(session.ap_send_management(
+        authority,
+        &frame(fixture.radio.mac(), peer),
+    ))) != Ok(true)
+    {
+        return Err("no ACK for the frame after a missing report");
+    }
     let authority = bound(&fixture)?;
     let pending_frame = frame(fixture.radio.mac(), peer);
     let mut operation = Box::pin(session.ap_send_management(authority, &pending_frame));

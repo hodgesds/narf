@@ -665,6 +665,7 @@ pub fn initial_net_ns() -> &'static Arc<NetNamespace> {
         let ns = Arc::new(NetNamespace {
             id: init_ns_id::NET,
             owner: None,
+            root: (0, 0),
             inner: IrqSafeSpinLock::new(NetInner {
                 ifaces: alloc::vec![lo],
             }),
@@ -883,6 +884,10 @@ pub struct NetNamespace {
     /// well as in the caller's own namespace. `None` is the initial user
     /// namespace.
     owner: Option<Arc<UserNamespace>>,
+    /// The host's ids of root in `owner` when this was made, or of the host's
+    /// root while it had none: whose this one's proc files are
+    /// (`proc_net_ns_init`).
+    root: (u32, u32),
     inner: IrqSafeSpinLock<NetInner>,
 }
 
@@ -912,6 +917,12 @@ impl NetNamespace {
         self.owner.clone().unwrap_or_else(global_user)
     }
 
+    /// The host's user and group id that this namespace's own proc files
+    /// belong to.
+    pub fn root_ids(&self) -> (u32, u32) {
+        self.root
+    }
+
     /// [`Self::new_with_loopback`] recording the creating task's user
     /// namespace, per `copy_net_ns`'s `net->user_ns = get_user_ns(user_ns)`.
     pub fn new_with_loopback_in(owner: Option<Arc<UserNamespace>>) -> Arc<Self> {
@@ -922,9 +933,14 @@ impl NetNamespace {
             prefix_len: 8,
         };
         let owner_id = owner.as_ref().map_or(0, |u| u.id());
+        let root = owner.as_ref().and_then(|u| {
+            let uid = u.translate_uid_range_to_host(0, 1)?;
+            Some((uid, u.translate_gid_range_to_host(0, 1)?))
+        });
         let ns = Arc::new(Self {
             id: alloc_ns_id(),
             owner,
+            root: root.unwrap_or((0, 0)),
             inner: IrqSafeSpinLock::new(NetInner {
                 ifaces: alloc::vec![lo],
             }),
@@ -1268,7 +1284,9 @@ pub fn unshare_uts(task: u64) {
 
 /// Install a fresh per-task net namespace (just `lo`).
 pub fn unshare_net(task: u64) {
+    let parent = current_net_ns(task).map_or(0, |ns| ns.id());
     let fresh = NetNamespace::new_with_loopback_in(user_ns_of(task));
+    narf_net::alt_proto::vsock_net_init(parent, fresh.id());
     setns_net(task, fresh);
 }
 

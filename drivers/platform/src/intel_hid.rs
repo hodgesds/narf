@@ -91,7 +91,7 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use narf_aml::find_all_devices_by_hid;
 use narf_aml::sync::register_notify_handler;
 use narf_aml::Value;
-use narf_input::{push_global, sw, InputEvent, KeyCode, KeyEvent, Modifiers, SwitchEvent};
+use narf_input::{push_global, push_key, sw, InputEvent, KeyCode, SwitchEvent};
 use narf_lib::sync::IrqSafeSpinLock;
 
 // ── ACPI device IDs ───────────────────────────────────────────────
@@ -470,19 +470,11 @@ pub fn __reset_switch_state_for_test() {
 
 // ── Key publication ───────────────────────────────────────────────
 
-fn push_key(code: KeyCode, pressed: bool) {
-    let _ = push_global(InputEvent::Key(KeyEvent {
-        code,
-        pressed,
-        modifiers: Modifiers::EMPTY,
-    }));
-}
-
 /// Report a key as a press+release pulse — the reference's
 /// autorelease behaviour for one-shot buttons and hotkeys.
 fn pulse_key(code: KeyCode) {
-    push_key(code, true);
-    push_key(code, false);
+    let _ = push_key(code, true);
+    let _ = push_key(code, false);
 }
 
 fn log_unknown(path: &str, what: &str, value: u64) {
@@ -575,11 +567,11 @@ impl Device {
         if !self.array_present {
             match value {
                 NOTIFY_POWER_PRESS => {
-                    push_key(KeyCode::Power, true);
+                    let _ = push_key(KeyCode::Power, true);
                     return;
                 }
                 NOTIFY_POWER_RELEASE => {
-                    push_key(KeyCode::Power, false);
+                    let _ = push_key(KeyCode::Power, false);
                     return;
                 }
                 _ => {}

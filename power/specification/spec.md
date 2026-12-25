@@ -766,21 +766,25 @@ pub enum SuspendOutcome { WokeUp(Cause), Aborted(Reason) }
 
 Flow of `suspend_async` and the s2idle equivalent (`suspend_frozen`):
 
-1. Freeze user tasks (`freeze_processes`). One that does not freeze aborts the
+1. Tell the kernel threads that must stop first (`SleepNotifiers`, Linux's PM
+   notifiers): the hwrng feeder finishes its read and starts no other.
+   Hibernation does the same before its filesystem sync, and
+   `software_resume` before it reads the image (`PM_RESTORE_PREPARE`).
+2. Freeze user tasks (`freeze_processes`). One that does not freeze aborts the
    suspend: `SuspendError::Aborted`, with the failure at `SuspendStep::Freeze`.
-2. Prepare the `AsyncSystemPm` devices, then freeze the kernel threads
+3. Prepare the `AsyncSystemPm` devices, then freeze the kernel threads
    (`freeze_kernel_threads`).
-3. Suspend every device (`device_pm`, reverse registration order).
-4. Save the remaining CPU state, suspend the timekeeper and enter the
+4. Suspend every device (`device_pm`, reverse registration order).
+5. Save the remaining CPU state, suspend the timekeeper and enter the
    low-power state (arch-specific). For S3 the wake sources' interrupts stay on
    until then, and a wakeup event that has come by then ends the suspend.
-5. On wake: restore the arch state, interrupt remapping and the IOAPIC
+6. On wake: restore the arch state, interrupt remapping and the IOAPIC
    entries saved before the sleep (`ioapic_resume`), resume the timekeeper
    with the length of the sleep, restart the HPET and its tick broadcast
-   (`timer_pump::resume`), then the devices, and undo steps 2 and 1.
+   (`timer_pump::resume`), then the devices, and undo steps 3, 2 and 1.
 
-The synchronous entries `suspend` and `suspend_to_idle` start at step 3. A
-wakeup event during any of steps 1 to 3 (`pm_wakeup_pending()`) aborts the
+The synchronous entries `suspend` and `suspend_to_idle` start at step 4. A
+wakeup event during any of steps 2 to 4 (`pm_wakeup_pending()`) aborts the
 suspend.
 
 **Time.** CLOCK_MONOTONIC stands still during the sleep and CLOCK_BOOTTIME and
@@ -2998,7 +3002,7 @@ Linux line numbers are against the reference tree at `~/git/linux`
 | Hardware protection | `__hw_protection_trigger` reboot.c:1028: once (`allow_proceed`), `hw_failure_emergency_schedule(ms_until_forced)`, `orderly_poweroff(true)`; `hw_failure_emergency_action_func` :962 → `kernel_power_off()` (no sync) → `emergency_restart()`. | `orderly::hw_protection_shutdown` :517: once, arms the watchdog `hw_failure_emergency_watchdog` :484 (`power_off()`, no sync, after `ms_until_forced`), `orderly_poweroff(HwProtection, true)`. LINUX-GAP: no `hw_protection=reboot` action, no `emergency_restart` after a failed forced power-off. |
 | Kernel power-off asked from IRQ | n/a (`kernel_power_off` sleeps; never called from IRQ). | `begin_transition` refuses, requests `IrqContextRequest`; the worker runs `power_off()` (no helper, no sync). |
 | Panic | `panic()` panic.c:718–742: `panic_timeout` > 0 → `emergency_restart()` after the delay; 0 (default) → spin forever. | `console::panicking` takes the same steps (`console/` §3.2): `panic=N` restarts through `reboot::emergency_restart`, 0 (default) halts. |
-| SysRq o / b / s / u, Ctrl-Alt-Del | `sysrq_handle_poweroff` → `do_poweroff` power/poweroff.c:19 (`kernel_power_off`); `emergency_restart`; `emergency_sync`; `emergency_remount`; `ctrl_alt_del` reboot.c:828 (C_A_D → `kernel_restart`, else SIGINT to pid 1). | LINUX-GAP: only SysRq-T is implemented (`sysrq_pump` `userspace/src/handlers/core.inc.rs:15623`); `LINUX_REBOOT_CMD_CAD_ON/OFF` are accepted no-ops and Ctrl-Alt-Del is not delivered to pid 1. |
+| SysRq o / b / s / u, Ctrl-Alt-Del | `sysrq_handle_poweroff` → `do_poweroff` power/poweroff.c:19 (`kernel_power_off`); `emergency_restart`; `emergency_sync`; `emergency_remount`; `ctrl_alt_del` reboot.c:828 (C_A_D → `kernel_restart`, else SIGINT to pid 1). | LINUX-GAP: only SysRq-T is implemented (`sysrq_pump` `userspace/src/handlers/core.inc.rs:15623`). Ctrl-Alt-Del on a virtual terminal is as on Linux (`userspace/src/handlers/sys_reboot.rs::ctrl_alt_del`; `kernel.ctrl-alt-del`, `kernel.cad_pid`). |
 
 **Why two quiesce variants.** A driver that has only a single
 `quiesce` method must conservatively assume power loss, which means

@@ -12,6 +12,7 @@ use super::{
     station_control::Admission,
 };
 use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec, vec::Vec};
+use narf_wireless::conn_monitor::{self, ConnectionMonitor};
 use narf_wireless::reg::witness::{self, BeaconWitness, ScanGeneration};
 use narf_wireless::reg::RegulatoryDomain;
 use narf_wireless::{
@@ -170,8 +171,8 @@ pub(super) unsafe trait Io: Send {
         _: bool,
         _: bool,
         _: &Admission,
-    ) -> Result<(bool, bool), power::Error> {
-        Ok((false, false))
+    ) -> Result<(bool, Option<super::lps::Wake>), power::Error> {
+        Ok((false, None))
     }
     /// RTL8852B WoW (`rtw89_wow_suspend`) is possible on this owner.
     fn station_wow_capable(&mut self) -> bool {
@@ -503,6 +504,8 @@ pub(super) enum Error {
     Entropy,
     Timeout,
     PeerLost,
+    /// `ieee80211_sta_connection_lost`: the access point does not answer.
+    ConnectionLost,
     Transport(packet::Error),
     Native(power::Error),
     Management(association::Error),
@@ -572,6 +575,16 @@ enum Kind {
     Action,
     /// Broadcast probe request (never acknowledged).
     Probe,
+    /// The Null frame of a connection poll (`ieee80211_mgd_probe_ap_send`).
+    ConnectionNull,
+}
+/// An LPS sleep as the beacon time sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Doze {
+    Awake,
+    Asleep,
+    /// Awake again. The ring may hold the beacon that ended the sleep.
+    Woken(super::lps::Wake),
 }
 /// Association credential, mapped from `SecurityConfig` by the interface.
 pub(super) enum Credential {
@@ -772,7 +785,12 @@ pub(super) struct State {
     /// Queued ADDBA responses / DELBAs.
     mgmt_out: VecDeque<Vec<u8>>,
     deadline: u64,
-    last_peer: u64,
+    /// Beacon and connection monitor of the open link.
+    monitor: Option<ConnectionMonitor>,
+    /// Where the station is in an LPS sleep, for the beacon time.
+    doze: Doze,
+    /// A beacon ended an LPS sleep of this link: the firmware hands them on.
+    doze_beacons: bool,
     last_now: u64,
     /// `rtw89_track_work` RSSI statistics and dynamic EDCCA.
     track: super::track::Tracker,
@@ -994,7 +1012,9 @@ impl State {
             unexpected: 0,
             mgmt_out: VecDeque::new(),
             deadline: 0,
-            last_peer: 0,
+            monitor: None,
+            doze: Doze::Awake,
+            doze_beacons: false,
             last_now: 0,
             track: super::track::Tracker::default(),
             scanning: false,
@@ -1051,8 +1071,33 @@ impl State {
                 .all(|session| session.reorder.buffered() == 0)
             && (0..8).all(|tid| !self.originator.holding(tid))
             && !self.sleep_timer_due()
+            // Beacons are due, or the AP is being polled
+            // (`ieee80211_powersave_allowed`). A sleeper that never heard a
+            // beacon does not wake up to miss one.
+            && self.monitor.as_ref().is_none_or(|monitor| {
+                let now = self.environment.now_ms();
+                if self.doze == Doze::Asleep && !self.doze_beacons {
+                    !monitor.due_unheard(now)
+                } else {
+                    !monitor.due(now)
+                }
+            })
             && self.security.as_ref().is_none_or(|s| !s.handshake_active())
             && !self.track.due(self.environment.now_ms())
+    }
+    /// Associated, with no handshake, CSA, scan or management/packet work in
+    /// flight: a WoW suspend can take the station as it is.
+    pub(super) fn wow_settled(&self) -> bool {
+        self.phase == Phase::Open
+            && self.peer().is_some()
+            && self.ready()
+            && self.pending.is_empty()
+            && self.csa.is_none()
+            && !self.scanning
+            && self.scan.is_none()
+            && self.mgmt_out.is_empty()
+            && self.ba_ops.is_empty()
+            && self.edca_pending.is_none()
     }
     /// `rtw89_wow_suspend` inputs from the associated, settled station
     /// (no handshake, CSA, scan or management/packet work in flight): the
@@ -1067,17 +1112,7 @@ impl State {
         ),
         Error,
     > {
-        if self.phase != Phase::Open
-            || self.peer().is_none()
-            || !self.ready()
-            || !self.pending.is_empty()
-            || self.csa.is_some()
-            || self.scanning
-            || self.scan.is_some()
-            || !self.mgmt_out.is_empty()
-            || !self.ba_ops.is_empty()
-            || self.edca_pending.is_some()
-        {
+        if !self.wow_settled() {
             return Err(Error::State);
         }
         match self.security.as_ref() {
@@ -1095,11 +1130,39 @@ impl State {
         if self.phase != Phase::Open || self.peer().is_none() {
             return Err(Error::State);
         }
-        self.last_peer = self.now()?;
+        let now = self.now()?;
+        if let Some(monitor) = &mut self.monitor {
+            monitor.restart(now);
+        }
         Ok(())
     }
-    pub(super) fn sleep_restored(&mut self) {
+    /// LPS was entered, or goes on.
+    pub(super) fn sleep_entered(&mut self) {
+        self.doze = Doze::Asleep;
+    }
+    pub(super) fn sleep_restored(&mut self, wake: super::lps::Wake) {
         self.track.restored();
+        self.doze = Doze::Woken(wake);
+    }
+    /// The first look into the ring after an LPS sleep. Linux leaves missed
+    /// beacons to the firmware here (`CONNECTION_MONITOR`, set for RTL8852B
+    /// firmware from 0.29.29.7 on). The host cannot see whether a sleeping
+    /// firmware kept beacons to itself, so a sleep counts for the beacon time
+    /// only once a beacon has ended an earlier one. A beacon after a wake by the
+    /// host proves nothing: the awake firmware may have received it. If beacons
+    /// then stay away the access point is asked, and the next sleep has to prove
+    /// itself anew.
+    fn sleep_seen(&mut self, wake: super::lps::Wake, beacon: bool, now: u64) {
+        self.doze = Doze::Awake;
+        if beacon {
+            self.doze_beacons |= wake == super::lps::Wake::Input;
+        } else if let Some(monitor) = &mut self.monitor {
+            if !self.doze_beacons {
+                monitor.beacons_unheard(now);
+            } else if monitor.due(now) {
+                self.doze_beacons = false;
+            }
+        }
     }
     pub(super) fn ready(&self) -> bool {
         self.peer().is_some()
@@ -1107,6 +1170,11 @@ impl State {
             && self.fragment_tx.is_none()
             && self.fragment_wait.is_none()
             && self.pending.iter().all(|pending| pending.agg)
+            // Aggregates would keep the Null frame of a poll waiting.
+            && self
+                .monitor
+                .as_ref()
+                .is_none_or(|monitor| !monitor.probe_due())
             && self.delivered_reply.is_none()
             && self.security.as_ref().is_none_or(Security::port_open)
     }
@@ -1170,6 +1238,9 @@ impl State {
         }
         self.incoming.clear();
         self.received.clear();
+        self.monitor = None;
+        self.doze = Doze::Awake;
+        self.doze_beacons = false;
         self.peer_commit = None;
         // Controller initialization can already own live CH12/RX DMA before
         // the ordinary packet core exists. The adapter closes that same
@@ -1330,7 +1401,8 @@ impl State {
         if self.fragment_management(io, &bytes, kind, assign)? {
             return Ok(());
         }
-        if assign && !matches!(kind, Kind::Security | Kind::Data) {
+        // `ieee80211_tx_h_sequence` leaves a QoS Null frame at zero.
+        if assign && !matches!(kind, Kind::Security | Kind::Data) && bytes[0] != 0xc8 {
             bytes[22..24].copy_from_slice(&(self.sequence << 4).to_le_bytes());
             self.sequence = (self.sequence + 1) & 4095;
         }
@@ -1413,13 +1485,6 @@ impl State {
         }
         if !basic_ok(self.channel.ofdm_only(), candidate.basic_rates) {
             return;
-        }
-        if self
-            .peer
-            .as_ref()
-            .is_some_and(|peer| peer.bss.bssid == candidate.bss.bssid)
-        {
-            self.last_peer = now;
         }
         if let Some(entry) = self
             .cache
@@ -1728,7 +1793,11 @@ impl State {
                 }
                 // rtw89_track_work statistics belong to the old primary.
                 self.track = super::track::Tracker::default();
-                self.last_peer = now;
+                // The switch itself took its time.
+                let now = self.now()?;
+                if let Some(monitor) = &mut self.monitor {
+                    monitor.restart(now);
+                }
                 self.csa = Some(Switch {
                     switched: true,
                     ..csa
@@ -2204,6 +2273,14 @@ impl State {
         if pending.id != delivery.id || pending.bytes != delivery.bytes {
             return Err(Error::State);
         }
+        // Every release report tells whether the frame was acknowledged.
+        if let Some(monitor) = &mut self.monitor {
+            monitor.status(
+                pending.kind == Kind::ConnectionNull,
+                delivery.radio_acknowledged,
+                self.last_now,
+            );
+        }
         // Without an ACK a key reply counts as sent, as in mac80211. The access
         // point may have it all the same, or repeats its message.
         if !delivery.radio_acknowledged
@@ -2237,16 +2314,65 @@ impl State {
     /// receipt or an uncommitted peer. Data and Block Ack actions in flight
     /// hold nothing back: input of an associated peer only queues an answer.
     fn receive_blocked(&self) -> bool {
-        self.pending
-            .iter()
-            .any(|pending| !matches!(pending.kind, Kind::Data | Kind::Action))
-            || self.fragment_blocks_incoming()
+        self.pending.iter().any(|pending| {
+            !matches!(
+                pending.kind,
+                Kind::Data | Kind::Action | Kind::ConnectionNull
+            )
+        }) || self.fragment_blocks_incoming()
             || self.delivered_reply.is_some()
             || self.peer_commit.is_some()
             || self
                 .security
                 .as_ref()
                 .is_some_and(|s| s.pending_frame().is_some())
+    }
+    /// `ieee80211_sta_work` for an open link: ask an access point that has gone
+    /// quiet with a Null frame, and give up only when that gets no ACK.
+    /// `idle`: this step has read all that the ring held.
+    fn connection_poll(&mut self, io: &mut impl Io, now: u64, idle: bool) -> Result<(), Error> {
+        // `ieee80211_is_csa_in_progress`. The switch restarts the monitor.
+        if self.csa.is_some_and(|csa| !csa.switched) {
+            return Ok(());
+        }
+        let Some(monitor) = &mut self.monitor else {
+            return Ok(());
+        };
+        // The report of the Null frame may lie behind frames still unread.
+        if !idle && monitor.status_may_be_unread(now) {
+            return Ok(());
+        }
+        match monitor.run(now) {
+            conn_monitor::Action::Idle => return Ok(()),
+            conn_monitor::Action::Lost => return Err(Error::ConnectionLost),
+            conn_monitor::Action::Probe => {}
+        }
+        if self.csa.is_some_and(|csa| csa.block_tx) {
+            // The queues are still stopped for the channel switch, so
+            // `ieee80211_tx_frags` drops the Null frame. Only a beacon helps.
+            monitor.sent(now);
+            return Ok(());
+        }
+        if !self.transmit_room(Kind::ConnectionNull, None) {
+            return Ok(());
+        }
+        let ap = self.peer.as_ref().ok_or(Error::State)?.bss.bssid;
+        let frame = conn_monitor::null_frame(self.own, ap, self.wmm.is_some());
+        match self.transmit(io, frame, Kind::ConnectionNull) {
+            Ok(()) => {}
+            Err(Error::Transport(packet::Error::Busy)) => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        if let Some(monitor) = &mut self.monitor {
+            monitor.sent(now);
+        }
+        Ok(())
+    }
+    /// Whether `ieee80211_cqm_beacon_loss_notify` is owed.
+    pub(super) fn take_beacon_loss(&mut self) -> bool {
+        self.monitor
+            .as_mut()
+            .is_some_and(ConnectionMonitor::take_beacon_loss)
     }
     /// The last step left input in the ring, or queued input that no reply in
     /// flight holds back. Nothing raises a new interrupt for either.
@@ -2269,6 +2395,8 @@ impl State {
         io.station_allowed()?;
         let now = self.now()?;
         let mut idle = false;
+        let six_ghz = self.channel.band() == super::operating_channel_c::Band::Ghz6;
+        let mut beacon = false;
         self.rx_idle = false;
         for _ in 0..RX_POLL_BUDGET {
             // Leave later frames in the ring until this step works off a
@@ -2310,6 +2438,9 @@ impl State {
                     && self.repeats.repeated(frame.bytes())
                 {
                     continue;
+                }
+                if let (Some(monitor), Some(ap)) = (&mut self.monitor, ap) {
+                    beacon |= monitor.frame(frame.bytes(), self.own, ap, six_ghz, now);
                 }
                 let Some(frame) = self.admit_management(frame)? else {
                     continue;
@@ -2356,6 +2487,9 @@ impl State {
             }
         }
         self.rx_idle = idle;
+        if let Doze::Woken(wake) = self.doze {
+            self.sleep_seen(wake, beacon, now);
+        }
         // A CRC/report descriptor is consumed input, never an RX-idle fence.
         // Inspect all peer loss that was queued at an exact M4 receipt before
         // committing it. Steady traffic may never leave the ring idle.
@@ -2442,7 +2576,6 @@ impl State {
                             self.wmm = Some(p);
                         }
                         self.peer_commit = Some((aid, short));
-                        self.last_peer = now;
                         // Firmware peer commit is an awaited continuation in associate().
                     }
                 }
@@ -2492,7 +2625,6 @@ impl State {
                                     return Err(Error::State);
                                 }
                                 self.received.extend(frames);
-                                self.last_peer = now;
                             }
                         }
                     } else if let Some(security) = &mut self.security {
@@ -2512,7 +2644,6 @@ impl State {
                                     self.own,
                                     self.peer.as_ref().ok_or(Error::State)?.bss.bssid,
                                 ) {
-                                    self.last_peer = now;
                                     self.output(bytes);
                                 }
                             }
@@ -2536,7 +2667,6 @@ impl State {
                             eapol_ethernet(b, self.own, peer)
                                 .or_else(|| ethernet(b, self.own, peer))
                         }) {
-                            self.last_peer = now;
                             self.output(bytes);
                         }
                     }
@@ -2606,22 +2736,21 @@ impl State {
         {
             self.established = true;
             self.phase = Phase::Open;
-            self.last_peer = now;
+            let interval = self.peer.as_ref().ok_or(Error::State)?.bss.beacon_interval;
+            self.monitor = Some(ConnectionMonitor::new(interval, now));
         }
-        if self.phase != Phase::Passive {
-            let expired = if self.established {
-                now.saturating_sub(self.last_peer) >= 5000
-                    || now >= self.deadline
-                        && self
-                            .security
-                            .as_ref()
-                            .is_some_and(Security::handshake_active)
-            } else {
-                now >= self.deadline
-            };
-            if expired {
-                return Err(Error::Timeout);
-            }
+        if self.phase != Phase::Passive
+            && now >= self.deadline
+            && (!self.established
+                || self
+                    .security
+                    .as_ref()
+                    .is_some_and(Security::handshake_active))
+        {
+            return Err(Error::Timeout);
+        }
+        if self.established {
+            self.connection_poll(io, now, idle)?;
         }
         self.rx_left = !idle || !self.incoming.is_empty() && !self.receive_blocked();
         // Without `idle` the receive loop used its whole budget or stopped for a
@@ -3232,7 +3361,6 @@ impl State {
         self.peer = Some(candidate);
         self.repeats = narf_wireless::reorder::Repeats::default();
         self.deadline = self.now()?.saturating_add(5000);
-        self.last_peer = self.last_now;
         let auth = match self.sae.as_deref() {
             Some(session) => plan.start_sae_authentication(session)?.to_vec(),
             None => plan.start_authentication()?.to_vec(),

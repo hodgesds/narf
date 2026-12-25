@@ -41,6 +41,8 @@ pub(in crate::rtw88) struct Controls {
     pub(in crate::rtw88) rts_failure: AtomicBool,
     /// The next frame gets no ACK.
     pub(in crate::rtw88) nack: AtomicBool,
+    /// The access point is gone: it hears no frame and acknowledges none.
+    pub(in crate::rtw88) silent: AtomicBool,
     pub(in crate::rtw88) incoming: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
     pub(in crate::rtw88) incoming_profiles: IrqSafeSpinLock<VecDeque<(Vec<u8>, u8, u8)>>,
 }
@@ -55,6 +57,7 @@ impl Default for Controls {
             fifo_invalid: AtomicBool::new(false),
             rts_failure: AtomicBool::new(false),
             nack: AtomicBool::new(false),
+            silent: AtomicBool::new(false),
             incoming: IrqSafeSpinLock::new(VecDeque::new()),
             incoming_profiles: IrqSafeSpinLock::new(VecDeque::new()),
         }
@@ -399,7 +402,12 @@ unsafe impl Port for Model {
                 // doorbell, independently of the earlier descriptor write.
                 let body = self.actual_body(submission)?;
                 self.bodies[Self::ring(submission.queue)] = Some(body.clone());
-                let (responses, hold) = reaction(&body)?;
+                let silent = self.controls.silent.load(Ordering::Acquire);
+                let (responses, hold) = if silent {
+                    (Vec::new(), false)
+                } else {
+                    reaction(&body)?
+                };
                 for response in responses {
                     self.receive(&response, false, false);
                 }
@@ -410,7 +418,8 @@ unsafe impl Port for Model {
                     let i = Self::ring(submission.queue);
                     self.indices[i] = self.indices[i] & 0xffff | u32::from(submission.next) << 16;
                     if let Some(sequence) = submission.report {
-                        let acknowledged = !self.controls.nack.swap(false, Ordering::AcqRel);
+                        let acknowledged =
+                            !silent && !self.controls.nack.swap(false, Ordering::AcqRel);
                         self.report(sequence, acknowledged);
                     }
                 }

@@ -36,8 +36,9 @@
 //! command, go-idle returning the device to `CTRL_STS.tpmIdle`
 //! and locality relinquish clearing `LOC_STATE.locAssigned`
 //! (PTP §6.5.2 — the per-command release the production submit
-//! path performs, #942); TIS locality request/grant, EXPECT-gated
-//! FIFO writes, GO execution, DATA_AVAIL drain, the commandReady
+//! path performs, #942); TIS locality request/grant, burstCount,
+//! EXPECT until a command's last byte, a chip that loses bytes,
+//! GO execution, DATA_AVAIL drain, the commandReady
 //! discipline (the TPM clears commandReady when a command is
 //! taken; the host must re-assert it before the next command —
 //! TIS §5.6, and the behaviour Linux's `tpm_tis_ready`
@@ -102,6 +103,9 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use async_trait::async_trait;
+use core::future::Future;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::task::{Context, Poll, Waker};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_tpm::{TpmDevice, TpmError as HighLevelTpmError, TpmInfo};
@@ -126,6 +130,8 @@ const TIS_STS_GO: u8 = 1 << 5;
 const TIS_STS_DATA_AVAIL: u8 = 1 << 4;
 const TIS_STS_EXPECT: u8 = 1 << 3;
 const TIS_STS_VALID: u8 = 1 << 7;
+/// `TPM_STS.burstCount`: the bytes the model's FIFO takes at once.
+const TIS_BURST_COUNT: u32 = 8;
 
 // ── TPM_RC values (Part 1 §39, Part 2 §6.6) ───────────────────────
 
@@ -398,8 +404,10 @@ struct ModelObject {
 }
 
 struct DeviceState {
-    /// The register file: one locality-0 window, byte-addressed.
-    regs: [u8; 0x1000],
+    /// The register file: one locality-0 window, byte-addressed. On the
+    /// heap, so that a helper that builds the model stays within the
+    /// kernel's 8192 bytes of stack for a frame.
+    regs: Vec<u8>,
     /// SHA-256 PCR bank.
     pcrs: [[u8; 32]; 24],
     started: bool,
@@ -435,6 +443,12 @@ struct DeviceState {
     tis_rx: Vec<u8>,
     tis_tx: Vec<u8>,
     tis_tx_pos: usize,
+    /// Transfers of a command left that the chip loses a part of: it
+    /// expects no more bytes after the first ones.
+    tis_lossy: u32,
+    /// Transfers of a command left whose first byte takes STS.VALID away
+    /// until the transfer is aborted.
+    tis_no_valid: u32,
 }
 
 impl DeviceState {
@@ -461,7 +475,6 @@ impl DeviceState {
 struct FakeTpmDevice {
     state: IrqSafeSpinLock<DeviceState>,
     tis: bool,
-    wedge: core::sync::atomic::AtomicBool,
     /// Host command-buffer memory (fixture-owned). The device
     /// fetches commands from the address the host programmed into
     /// CMD_PA — in fixture space that address is this pointer,
@@ -484,7 +497,7 @@ unsafe impl Sync for FakeTpmDevice {}
 impl FakeTpmDevice {
     fn new(tis: bool) -> Self {
         let mut st = DeviceState {
-            regs: [0; 0x1000],
+            regs: alloc::vec![0; 0x1000],
             pcrs: [[0; 32]; 24],
             started: false,
             update_counter: 0,
@@ -506,6 +519,8 @@ impl FakeTpmDevice {
             tis_rx: Vec::new(),
             tis_tx: Vec::new(),
             tis_tx_pos: 0,
+            tis_lossy: 0,
+            tis_no_valid: 0,
         };
         if tis {
             // INTF_ID: type 0xF (TIS-only), version 1. DID_VID:
@@ -523,7 +538,6 @@ impl FakeTpmDevice {
         Self {
             state: IrqSafeSpinLock::new(st),
             tis,
-            wedge: core::sync::atomic::AtomicBool::new(false),
             cmd_mem: core::ptr::null_mut(),
             cmd_mem_len: 0,
             rsp_mem: core::ptr::null_mut(),
@@ -547,14 +561,6 @@ impl FakeTpmDevice {
         self.cmd_mem_len = cmd_len;
         self.rsp_mem = rsp;
         self.rsp_mem_len = rsp_len;
-    }
-
-    /// Wedge the device: CTRL_START.GO never completes (the
-    /// command is never executed), so the production poll runs to
-    /// its timeout and must CANCEL.
-    fn set_wedge(&self, wedge: bool) {
-        self.wedge
-            .store(wedge, core::sync::atomic::Ordering::SeqCst);
     }
 
     fn cancel_seen(&self) -> bool {
@@ -596,6 +602,23 @@ impl FakeTpmDevice {
     /// Whether the TIS locality is currently held by the host.
     fn tis_locality(&self) -> bool {
         self.state.lock().tis_locality
+    }
+    /// Lose a part of the next `transfers` commands on their way.
+    fn set_tis_lossy(&self, transfers: u32) {
+        self.state.lock().tis_lossy = transfers;
+    }
+    fn tis_lossy(&self) -> u32 {
+        self.state.lock().tis_lossy
+    }
+    /// Lose STS.VALID in the next `transfers` commands, on a chip of
+    /// `vendor`.
+    fn set_tis_no_valid(&self, transfers: u32, vendor: u16) {
+        let mut st = self.state.lock();
+        st.tis_no_valid = transfers;
+        st.set32(tpm::REG_TIS_DID_VID, 0x0001_0000 | u32::from(vendor));
+    }
+    fn tis_no_valid(&self) -> u32 {
+        self.state.lock().tis_no_valid
     }
     /// Whether `TPM2_SelfTest` has run in this power cycle.
     fn self_test_done(&self) -> bool {
@@ -1640,10 +1663,28 @@ impl FakeTpmDevice {
     // ── TIS front end ────────────────────────────────────────────
 
     fn tis_sts(&self, st: &DeviceState) -> u8 {
-        let mut s = TIS_STS_VALID;
+        let mut s = 0;
+        if st.tis_no_valid == 0 || st.tis_rx.is_empty() {
+            s |= TIS_STS_VALID;
+        }
         if st.tis_cmd_ready {
-            s |= TIS_STS_CMD_READY;
-            if st.tis_locality && st.tis_tx.is_empty() {
+            // Set until the command's first byte (TIS §5.6).
+            if st.tis_rx.is_empty() {
+                s |= TIS_STS_CMD_READY;
+            }
+            // EXPECT follows the command's first byte and is there until
+            // the last one, by the size in its header; a TPM that is
+            // merely ready does not set it (TIS §5.6).
+            let whole = st.tis_rx.get(2..6).is_some_and(|size| {
+                let size = size.iter().fold(0usize, |n, b| (n << 8) | usize::from(*b));
+                st.tis_rx.len() >= size
+            });
+            if st.tis_locality
+                && st.tis_tx.is_empty()
+                && !st.tis_rx.is_empty()
+                && !whole
+                && st.tis_lossy == 0
+            {
                 s |= TIS_STS_EXPECT;
             }
         }
@@ -1656,7 +1697,11 @@ impl FakeTpmDevice {
 
 impl CrbRegs for FakeTpmDevice {
     fn rd32(&self, offset: u64) -> u32 {
-        self.state.lock().get32(offset)
+        let st = self.state.lock();
+        if self.tis && offset == tpm::REG_TIS_STS {
+            return u32::from(self.tis_sts(&st)) | (TIS_BURST_COUNT << 8);
+        }
+        st.get32(offset)
     }
 
     fn wr32(&self, offset: u64, value: u32) {
@@ -1698,7 +1743,7 @@ impl CrbRegs for FakeTpmDevice {
                 x if x == tpm::REG_CRB_CTRL_START => {
                     if value & CRB_CTRL_START_GO != 0 {
                         st.go_count += 1;
-                        go = !self.wedge.load(core::sync::atomic::Ordering::SeqCst);
+                        go = true;
                     }
                 }
                 x if x == tpm::REG_CRB_CTRL_CANCEL => {
@@ -1775,6 +1820,10 @@ impl CrbRegs for FakeTpmDevice {
                             // next command (and aborts any
                             // partially-written one).
                             st.tis_cmd_ready = true;
+                            if !st.tis_rx.is_empty() {
+                                st.tis_lossy = st.tis_lossy.saturating_sub(1);
+                                st.tis_no_valid = st.tis_no_valid.saturating_sub(1);
+                            }
                             st.tis_rx.clear();
                             st.tis_tx.clear();
                             st.tis_tx_pos = 0;
@@ -1874,8 +1923,7 @@ kernel_test_in!(
 
 /// Drive one CRB submit through the production seam against the
 /// model, synchronously (the model is self-waking: it completes
-/// inside the GO write, so the spin bridge never actually waits —
-/// except in the wedge fixture, where the wait is the point).
+/// inside the GO write, so the spin bridge never actually waits).
 fn submit_crb_sync(
     dev: &FakeTpmDevice,
     cmd_ptr: *mut u8,
@@ -2102,48 +2150,39 @@ kernel_test_in!(
     smoke_tpm_tis_submit_conversation
 );
 
+/// A command that the chip never ends runs to its 5 s limit, is
+/// cancelled and reported, and the chip is released (#942). The chip
+/// may take a while over the cancel: the next command waits for that,
+/// and then gets its own answer.
 fn smoke_tpm_crb_submit_wedged_device_cancels() -> TestResult {
-    let mut dev = FakeTpmDevice::crb();
-    let mut cmd_mem = alloc::vec![0u8; 4096];
-    let mut rsp_mem = alloc::vec![0u8; 4096];
-    let cmd_ptr = cmd_mem.as_mut_ptr();
-    let rsp_ptr = rsp_mem.as_mut_ptr();
-    dev.attach_buffers(cmd_ptr, 4096, rsp_ptr, 4096);
-    if tpm::crb_acquire_and_program(
-        &dev,
-        cmd_ptr as u64,
-        4096,
-        rsp_ptr as u64,
-        4096,
-        narf_time::Deadline::after_ms(750),
-    )
-    .is_err()
-    {
-        return TestResult::Fail("CRB bring-up failed against the model");
+    let Some(chip) = slow_chip() else {
+        return TestResult::Fail("CRB model did not start");
+    };
+    let regs = &chip.regs;
+    let ops = tpm::ChipOps::new();
+    regs.stuck.store(SlowRegs::NEVER, Ordering::SeqCst);
+    let cmd = narf_tpm::tpm2::get_random(8);
+    let resp = narf_scheduler::block_on_spin(ops.submit(regs, chip.wire, &cmd));
+    if resp != Err(tpm::TpmError::BusyTimeout) {
+        return TestResult::Fail("wedged device did not produce BusyTimeout");
     }
-    // The device never completes the command: GO stays set. The
-    // production poll must run to its 5 s budget, write CANCEL,
-    // and report BusyTimeout — not hang the executor, not report
-    // success.
-    dev.set_wedge(true);
-    let startup = narf_tpm::tpm2::startup(narf_tpm::tpm2::TPM_SU_CLEAR);
-    match submit_crb_sync(&dev, cmd_ptr, rsp_ptr, &startup) {
-        Err(tpm::TpmError::BusyTimeout) => {}
-        _ => return TestResult::Fail("wedged device did not produce BusyTimeout"),
-    }
-    if !dev.cancel_seen() {
+    if !regs.dev.cancel_seen() {
         return TestResult::Fail("production submit did not CANCEL the wedged command");
     }
-    // The timed-out submit still releases the device (#942): a
-    // wedged command must not leave the locality held or the
-    // device out of idle for the next command.
-    if dev.loc_assigned() {
+    if regs.dev.loc_assigned() {
         return TestResult::Fail("wedged submit left the locality assigned");
     }
-    if !dev.ctrl_idle() {
+    if !regs.dev.ctrl_idle() {
         return TestResult::Fail("wedged submit left the device out of idle");
     }
-    let _ = (cmd_mem, rsp_mem);
+    let cmd = narf_tpm::tpm2::get_random(24);
+    let resp = narf_scheduler::block_on_spin(ops.submit(regs, chip.wire, &cmd));
+    if regs.mixed.load(Ordering::SeqCst) {
+        return TestResult::Fail("the next command went out before the cancel was through");
+    }
+    if !answers_random(&resp, 24) {
+        return TestResult::Fail("the next command did not get its own answer");
+    }
     TestResult::Pass
 }
 kernel_test_in!(
@@ -2187,7 +2226,7 @@ fn map_transport_err(e: tpm::TpmError) -> HighLevelTpmError {
         tpm::TpmError::LocalityTimeout => HighLevelTpmError::LocalityTimeout,
         tpm::TpmError::BusyTimeout => HighLevelTpmError::BusyTimeout,
         tpm::TpmError::NoCommandBuffer => HighLevelTpmError::NoCommandBuffer,
-        tpm::TpmError::BufferAlloc => HighLevelTpmError::HardwareError,
+        tpm::TpmError::BufferAlloc | tpm::TpmError::Io => HighLevelTpmError::HardwareError,
         tpm::TpmError::BadResponse => HighLevelTpmError::BadResponse,
     }
 }
@@ -2766,16 +2805,18 @@ kernel_test_in!(
 ///
 ///   1. Startup + SelfTest, the probe's order;
 ///   2. `shutdown(CLEAR)`, the teardown form the hook submits
-///      (the suspend path owns Shutdown(STATE), #1003);
+///      (Shutdown(STATE) belongs to the chip's suspend callback);
 ///   3. after Shutdown the device refuses commands with
 ///      TPM_RC_INITIALIZE and is no longer started;
 ///   4. `registry::unregister` removes exactly that device, and
 ///      a second removal is a no-op.
 ///
-/// The hook's remaining halves — the singleton take and the devfs
-/// unregisters — have no fixture seam (the singleton is real
-/// MMIO), so they are covered by the `devfs_bridge` unregisters'
-/// own tests and the registry test in `narf_tpm`, not here.
+/// The hook's Shutdown under the chip's mutex is covered by
+/// `smoke_tpm_suspend_and_shutdown_take_the_chip`. Its remaining
+/// halves — the singleton take and the devfs unregisters — have no
+/// fixture seam (the singleton is real MMIO), so they are covered by
+/// the `devfs_bridge` unregisters' own tests and the registry test in
+/// `narf_tpm`, not here.
 fn smoke_tpm_teardown_conversation() -> TestResult {
     use narf_tpm::types::TpmRc;
 
@@ -4179,4 +4220,599 @@ fn smoke_tpm_userspace_publication_conversation() -> TestResult {
 kernel_test_in!(
     "drivers/platform/tpm-publication",
     smoke_tpm_userspace_publication_conversation
+);
+
+// ── One command at a time (Linux `chip->tpm_mutex`) ────────────────
+
+/// The CRB model behind a command that takes a while: START.GO reads
+/// back set for [`SlowRegs::BUSY_LOOKS`] looks, and only then does the
+/// model fetch the command from the host buffer — so a second
+/// submitter's bytes would be what it runs.
+struct SlowRegs {
+    dev: Arc<FakeTpmDevice>,
+    /// Looks at START left before the command runs; 0 when none is in
+    /// progress.
+    busy: AtomicU32,
+    /// Looks at START left until a command that never ends is given up;
+    /// [`Self::NEVER`] until it is cancelled, 0 when there is none.
+    stuck: AtomicU32,
+    /// A register was written while a command was in progress.
+    mixed: AtomicBool,
+}
+
+impl SlowRegs {
+    const BUSY_LOOKS: u32 = 4;
+    const NEVER: u32 = u32::MAX;
+}
+
+impl CrbRegs for SlowRegs {
+    fn rd32(&self, offset: u64) -> u32 {
+        if offset == tpm::REG_CRB_CTRL_START {
+            let stuck = self.stuck.load(Ordering::SeqCst);
+            if stuck != 0 {
+                if stuck != Self::NEVER {
+                    self.stuck.store(stuck - 1, Ordering::SeqCst);
+                }
+                return CRB_CTRL_START_GO;
+            }
+            let left = self.busy.load(Ordering::SeqCst);
+            if left > 1 {
+                self.busy.store(left - 1, Ordering::SeqCst);
+                return CRB_CTRL_START_GO;
+            }
+            if left == 1 {
+                self.busy.store(0, Ordering::SeqCst);
+                self.dev.wr32(offset, CRB_CTRL_START_GO);
+            }
+        }
+        self.dev.rd32(offset)
+    }
+
+    fn wr32(&self, offset: u64, value: u32) {
+        if offset == tpm::REG_CRB_CTRL_CANCEL && value & 1 != 0 {
+            // The command in progress is given up, not run.
+            self.busy.store(0, Ordering::SeqCst);
+            if self.stuck.load(Ordering::SeqCst) == Self::NEVER {
+                self.stuck.store(Self::BUSY_LOOKS, Ordering::SeqCst);
+            }
+        } else if (offset == tpm::REG_CRB_CTRL_CANCEL || offset == tpm::REG_CRB_CTRL_START)
+            && !matches!(self.stuck.load(Ordering::SeqCst), 0 | Self::NEVER)
+        {
+            // The cancel is not through yet.
+            self.mixed.store(true, Ordering::SeqCst);
+        }
+        if self.busy.load(Ordering::SeqCst) != 0 {
+            self.mixed.store(true, Ordering::SeqCst);
+        }
+        if offset == tpm::REG_CRB_CTRL_START && value & CRB_CTRL_START_GO != 0 {
+            self.busy.store(Self::BUSY_LOOKS, Ordering::SeqCst);
+            return;
+        }
+        self.dev.wr32(offset, value);
+    }
+
+    fn rd8(&self, offset: u64) -> u8 {
+        self.dev.rd8(offset)
+    }
+
+    fn wr8(&self, offset: u64, value: u8) {
+        self.dev.wr8(offset, value);
+    }
+}
+
+/// A started CRB model, slow to answer, with the host buffers it was
+/// programmed with.
+struct SlowChip {
+    regs: SlowRegs,
+    wire: tpm::Wire,
+    _buffers: [Vec<u8>; 2],
+}
+
+#[inline(never)]
+fn slow_chip() -> Option<SlowChip> {
+    let mut dev = FakeTpmDevice::crb();
+    let mut cmd_mem = alloc::vec![0u8; 4096];
+    let mut rsp_mem = alloc::vec![0u8; 4096];
+    let cmd_ptr = cmd_mem.as_mut_ptr();
+    let rsp_ptr = rsp_mem.as_mut_ptr();
+    dev.attach_buffers(cmd_ptr, 4096, rsp_ptr, 4096);
+    let dev = Arc::new(dev);
+    tpm::crb_acquire_and_program(
+        dev.as_ref(),
+        cmd_ptr as u64,
+        4096,
+        rsp_ptr as u64,
+        4096,
+        narf_time::Deadline::after_ms(750),
+    )
+    .ok()?;
+    let startup = narf_tpm::tpm2::startup(narf_tpm::tpm2::TPM_SU_CLEAR);
+    submit_crb_sync(&dev, cmd_ptr, rsp_ptr, &startup).ok()?;
+    if !dev.is_started() {
+        return None;
+    }
+    Some(SlowChip {
+        regs: SlowRegs {
+            dev,
+            busy: AtomicU32::new(0),
+            stuck: AtomicU32::new(0),
+            mixed: AtomicBool::new(false),
+        },
+        wire: tpm::Wire::Crb {
+            cmd: tpm::SendBufPtr::new(cmd_ptr),
+            cmd_dma: cmd_ptr as u64,
+            cmd_len: 4096,
+            rsp: tpm::SendBufPtr::new(rsp_ptr),
+            rsp_dma: rsp_ptr as u64,
+            rsp_len: 4096,
+        },
+        _buffers: [cmd_mem, rsp_mem],
+    })
+}
+
+/// Poll two futures in turn until both are done, `a` first, as the
+/// executor would two tasks.
+fn run_both<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
+    let mut a = core::pin::pin!(a);
+    let mut b = core::pin::pin!(b);
+    let mut a_out = None;
+    let mut b_out = None;
+    narf_scheduler::block_on_spin(core::future::poll_fn(|cx| {
+        if a_out.is_none() {
+            if let Poll::Ready(out) = a.as_mut().poll(cx) {
+                a_out = Some(out);
+            }
+        }
+        if b_out.is_none() {
+            if let Poll::Ready(out) = b.as_mut().poll(cx) {
+                b_out = Some(out);
+            }
+        }
+        match (a_out.take(), b_out.take()) {
+            (Some(a), Some(b)) => Poll::Ready((a, b)),
+            (a, b) => {
+                a_out = a;
+                b_out = b;
+                Poll::Pending
+            }
+        }
+    }))
+}
+
+/// Whether `resp` answers a TPM2_GetRandom for `n` bytes.
+fn answers_random(resp: &Result<Vec<u8>, tpm::TpmError>, n: u16) -> bool {
+    matches!(resp, Ok(r) if r.len() == 12 + usize::from(n)
+        && r[6..10] == [0u8; 4]
+        && r[10..12] == n.to_be_bytes())
+}
+
+/// Three GetRandoms of `n` bytes through the chip's mutex; whether
+/// each got its own answer.
+async fn three_randoms(ops: &tpm::ChipOps, chip: &SlowChip, n: u16) -> bool {
+    let cmd = narf_tpm::tpm2::get_random(n);
+    for _ in 0..3 {
+        let resp = ops.submit(&chip.regs, chip.wire, &cmd).await;
+        if !answers_random(&resp, n) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Two submitters on one chip: every command gets its own answer and
+/// no register is written while another's command is in progress.
+fn smoke_tpm_submitters_take_turns() -> TestResult {
+    let Some(chip) = slow_chip() else {
+        return TestResult::Fail("CRB model did not start");
+    };
+    let ops = tpm::ChipOps::new();
+    let own_answers = run_both(
+        three_randoms(&ops, &chip, 8),
+        three_randoms(&ops, &chip, 24),
+    );
+    if own_answers != (true, true) {
+        return TestResult::Fail("a submitter got another command's answer");
+    }
+    if chip.regs.mixed.load(Ordering::SeqCst) {
+        return TestResult::Fail("a register was written during another's command");
+    }
+    if chip.regs.dev.go_count() != 7 {
+        return TestResult::Fail("not every command ran exactly once");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/platform/tpm-ops", smoke_tpm_submitters_take_turns);
+
+/// A submitter whose future is dropped with its command in progress
+/// does not leave the chip to the next one half way: the command is
+/// cancelled first.
+fn smoke_tpm_abandoned_command_is_cancelled() -> TestResult {
+    let Some(chip) = slow_chip() else {
+        return TestResult::Fail("CRB model did not start");
+    };
+    let ops = tpm::ChipOps::new();
+    let sent = chip.regs.dev.go_count();
+    {
+        let cmd = narf_tpm::tpm2::get_random(8);
+        let mut abandoned = core::pin::pin!(ops.submit(&chip.regs, chip.wire, &cmd));
+        let mut cx = Context::from_waker(Waker::noop());
+        if abandoned.as_mut().poll(&mut cx).is_ready() || chip.regs.busy.load(Ordering::SeqCst) == 0
+        {
+            return TestResult::Fail("the command did not stay in progress");
+        }
+    }
+    let cmd = narf_tpm::tpm2::get_random(24);
+    let resp = narf_scheduler::block_on_spin(ops.submit(&chip.regs, chip.wire, &cmd));
+    if !answers_random(&resp, 24) {
+        return TestResult::Fail("the next command did not get its own answer");
+    }
+    if !chip.regs.dev.cancel_seen() || chip.regs.mixed.load(Ordering::SeqCst) {
+        return TestResult::Fail("the abandoned command was not cancelled first");
+    }
+    if chip.regs.dev.go_count() != sent + 1 {
+        return TestResult::Fail("the abandoned command ran");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/tpm-ops",
+    smoke_tpm_abandoned_command_is_cancelled
+);
+
+/// Suspend and shutdown wait for the command in progress and take the
+/// chip away: later commands are refused without reaching it, until
+/// the resume — or, after a shutdown, for good.
+fn smoke_tpm_suspend_and_shutdown_take_the_chip() -> TestResult {
+    use narf_tpm::tpm2;
+
+    let Some(chip) = slow_chip() else {
+        return TestResult::Fail("CRB model did not start");
+    };
+    let (regs, wire) = (&chip.regs, chip.wire);
+    let ops = tpm::ChipOps::new();
+    let random = tpm2::get_random(8);
+
+    let (resp, suspended) = run_both(ops.submit(regs, wire, &random), ops.suspend(regs, wire));
+    if !answers_random(&resp, 8) || suspended.is_err() || regs.mixed.load(Ordering::SeqCst) {
+        return TestResult::Fail("suspend did not wait for the command in progress");
+    }
+    // The model stops at any Shutdown, like a TPM losing power.
+    if regs.dev.is_started() {
+        return TestResult::Fail("suspend sent no TPM2_Shutdown");
+    }
+    let sent = regs.dev.go_count();
+    let refused = narf_scheduler::block_on_spin(ops.submit(regs, wire, &random));
+    if refused != Err(tpm::TpmError::NotPresent) || regs.dev.go_count() != sent {
+        return TestResult::Fail("a suspended chip was sent a command");
+    }
+
+    // Resume; the firmware's Startup(STATE) comes from the fixture.
+    ops.resume();
+    let startup = tpm2::startup(tpm2::TPM_SU_STATE);
+    if narf_scheduler::block_on_spin(ops.submit(regs, wire, &startup)).is_err() {
+        return TestResult::Fail("a resumed chip refused a command");
+    }
+
+    let (resp, shut_down) = run_both(ops.submit(regs, wire, &random), ops.shut_down(regs, wire));
+    if !answers_random(&resp, 8)
+        || !matches!(&shut_down, Ok(r) if r.len() == 10 && r[6..10] == [0u8; 4])
+        || regs.mixed.load(Ordering::SeqCst)
+        || regs.dev.is_started()
+    {
+        return TestResult::Fail("shutdown did not follow the command in progress");
+    }
+    let sent = regs.dev.go_count();
+    ops.resume();
+    let refused = narf_scheduler::block_on_spin(ops.submit(regs, wire, &random));
+    if refused != Err(tpm::TpmError::NotPresent) || regs.dev.go_count() != sent {
+        return TestResult::Fail("a shut-down chip was sent a command");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/tpm-ops",
+    smoke_tpm_suspend_and_shutdown_take_the_chip
+);
+
+/// A resume touches no register: a kernel task may have a command in
+/// progress that the suspend could not wait for, and it gets its answer.
+/// The next command tells the chip again where the buffers are, which it
+/// lost with its power.
+fn smoke_tpm_resume_leaves_a_command_alone() -> TestResult {
+    let Some(chip) = slow_chip() else {
+        return TestResult::Fail("CRB model did not start");
+    };
+    let (regs, wire) = (&chip.regs, chip.wire);
+    let ops = tpm::ChipOps::new();
+    {
+        let cmd = narf_tpm::tpm2::get_random(8);
+        let mut held = core::pin::pin!(ops.submit(regs, wire, &cmd));
+        let mut cx = Context::from_waker(Waker::noop());
+        if held.as_mut().poll(&mut cx).is_ready() || regs.busy.load(Ordering::SeqCst) == 0 {
+            return TestResult::Fail("the command did not stay in progress");
+        }
+        ops.resume();
+        if regs.mixed.load(Ordering::SeqCst) {
+            return TestResult::Fail("the resume wrote a register during a command");
+        }
+        let resp = narf_scheduler::block_on_spin(held);
+        if !answers_random(&resp, 8) || regs.mixed.load(Ordering::SeqCst) {
+            return TestResult::Fail("a command across a resume did not get its answer");
+        }
+    }
+    regs.wr32(tpm::REG_CRB_CMD_LO, 0);
+    regs.wr32(tpm::REG_CRB_RSP_LO, 0);
+    let cmd = narf_tpm::tpm2::get_random(24);
+    for _ in 0..2 {
+        let resp = narf_scheduler::block_on_spin(ops.submit(regs, wire, &cmd));
+        if !answers_random(&resp, 24) || regs.dev.bad_buffer_addr() {
+            return TestResult::Fail("the chip was not told of its buffers after a resume");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/tpm-ops",
+    smoke_tpm_resume_leaves_a_command_alone
+);
+
+/// Which chips are hwrng sources (Linux `crb_acpi_probe`'s "Disabling
+/// hwrng"): all but an AMD system's CRB, and there a Pluton is one.
+fn smoke_tpm_hwrng_amd_rule() -> TestResult {
+    use crate::tpm::{hwrng_disabled, TpmKind};
+
+    // ACPI TPM2 start methods: 2 ACPI, 6 memory mapped (TIS), 7 CRB,
+    // 8 CRB with the ACPI start method, 13 Pluton.
+    for start_method in [2, 7, 8] {
+        if !hwrng_disabled(TpmKind::Crb, true, start_method) {
+            return TestResult::Fail("an AMD fTPM must not be an hwrng source");
+        }
+        if hwrng_disabled(TpmKind::Crb, false, start_method) {
+            return TestResult::Fail("a CRB TPM on another CPU is an hwrng source");
+        }
+    }
+    if hwrng_disabled(TpmKind::Crb, true, 13) {
+        return TestResult::Fail("a Pluton is an hwrng source on AMD too");
+    }
+    if hwrng_disabled(TpmKind::Tis, true, 6) || hwrng_disabled(TpmKind::Tis, false, 6) {
+        return TestResult::Fail("a discrete TPM is an hwrng source on any CPU");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/platform/tpm-hwrng", smoke_tpm_hwrng_amd_rule);
+
+/// A TIS chip that answers at once is never waited for: the first byte
+/// of a command goes out without EXPECT, which only that byte brings.
+fn smoke_tpm_tis_first_byte_does_not_wait() -> TestResult {
+    let dev = Arc::new(FakeTpmDevice::tis());
+    let startup = narf_tpm::tpm2::startup(narf_tpm::tpm2::TPM_SU_CLEAR);
+    let mut submit = core::pin::pin!(tpm::submit_tis_over(dev.as_ref(), &startup));
+    let mut cx = Context::from_waker(Waker::noop());
+    match submit.as_mut().poll(&mut cx) {
+        Poll::Ready(Ok(resp)) if resp.len() == 10 && dev.is_started() => {}
+        Poll::Ready(_) => return TestResult::Fail("Startup over TIS failed"),
+        Poll::Pending => return TestResult::Fail("a ready TIS chip was waited for"),
+    }
+    if dev.dropped_fifo_bytes() != 0 {
+        return TestResult::Fail("the chip dropped bytes of the command");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/tpm-ops",
+    smoke_tpm_tis_first_byte_does_not_wait
+);
+
+#[inline(never)]
+fn lossy_tis_chip(transfers: u32) -> Arc<FakeTpmDevice> {
+    let dev = Arc::new(FakeTpmDevice::tis());
+    dev.set_tis_lossy(transfers);
+    dev
+}
+
+/// Linux `tpm_tis_send_data` and `tpm_tis_send_main`: a chip that stops
+/// expecting bytes in the middle of a command lost some. The command is
+/// sent again at once, and given up after `TPM_RETRY` (50) times.
+fn smoke_tpm_tis_lost_bytes_are_sent_again() -> TestResult {
+    let startup = narf_tpm::tpm2::startup(narf_tpm::tpm2::TPM_SU_CLEAR);
+    let dev = lossy_tis_chip(2);
+    let resp = narf_scheduler::block_on_spin(tpm::submit_tis_over(dev.as_ref(), &startup));
+    if !matches!(&resp, Ok(r) if r.len() == 10) || !dev.is_started() {
+        return TestResult::Fail("a command that was lost twice did not get through");
+    }
+    let dev = lossy_tis_chip(1_000);
+    let resp = narf_scheduler::block_on_spin(tpm::submit_tis_over(dev.as_ref(), &startup));
+    if resp != Err(tpm::TpmError::Io) {
+        return TestResult::Fail("a chip that loses every command reported no I/O error");
+    }
+    if dev.tis_lossy() != 950 {
+        return TestResult::Fail("a lost command was not sent 50 times");
+    }
+    if dev.is_started() || dev.tis_locality() {
+        return TestResult::Fail("a lost command ran, or left the locality held");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/tpm-ops",
+    smoke_tpm_tis_lost_bytes_are_sent_again
+);
+
+#[inline(never)]
+fn tis_chip_without_valid(transfers: u32, vendor: u16) -> Arc<FakeTpmDevice> {
+    let dev = Arc::new(FakeTpmDevice::tis());
+    dev.set_tis_no_valid(transfers, vendor);
+    dev
+}
+
+/// Linux `TPM_TIS_STATUS_VALID_RETRY`: when STS.VALID stays away, an
+/// Infineon chip is sent the command again (`-EAGAIN`). Any other chip has
+/// run out of time (`-ETIME`).
+fn smoke_tpm_tis_infineon_without_valid_is_sent_again() -> TestResult {
+    const INFINEON: u16 = 0x15D1;
+    const NUVOTON: u16 = 0x1050;
+
+    let startup = narf_tpm::tpm2::startup(narf_tpm::tpm2::TPM_SU_CLEAR);
+    let dev = tis_chip_without_valid(1, INFINEON);
+    let resp = narf_scheduler::block_on_spin(tpm::submit_tis_over(dev.as_ref(), &startup));
+    if !matches!(&resp, Ok(r) if r.len() == 10) || !dev.is_started() {
+        return TestResult::Fail("a command whose VALID got stuck was not sent again");
+    }
+    let dev = tis_chip_without_valid(2, NUVOTON);
+    let resp = narf_scheduler::block_on_spin(tpm::submit_tis_over(dev.as_ref(), &startup));
+    if resp != Err(tpm::TpmError::BusyTimeout) {
+        return TestResult::Fail("another vendor's chip without VALID reported no timeout");
+    }
+    if dev.tis_no_valid() != 1 {
+        return TestResult::Fail("another vendor's chip was not tried exactly once");
+    }
+    if dev.is_started() || dev.tis_locality() {
+        return TestResult::Fail("a failed command ran, or left the locality held");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/tpm-ops",
+    smoke_tpm_tis_infineon_without_valid_is_sent_again
+);
+
+/// Spawn a plain kernel task that only this CPU runs.
+fn spawn_here(task: impl Future<Output = ()> + Send + 'static) {
+    let mut spec = narf_scheduler::TaskSpec::unthrottled();
+    let cpu = narf_lib::percpu::current_cpu() as u32;
+    spec.affinity = narf_scheduler::Affinity::pinned(narf_scheduler::CpuId(cpu));
+    narf_scheduler::spawn_with_spec(task, spec);
+}
+
+/// The power-off from a plain kernel task: the chip is held by a task of
+/// the same CPU that sleeps with a command in progress. The CPU runs it
+/// until it is done, and runs nothing when the chip is free.
+fn smoke_tpm_chip_held_on_this_cpu_comes_free() -> TestResult {
+    let Some(SlowChip {
+        regs,
+        wire,
+        _buffers,
+    }) = slow_chip()
+    else {
+        return TestResult::Fail("CRB model did not start");
+    };
+    let regs = Arc::new(regs);
+    let ops = Arc::new(tpm::ChipOps::new());
+    let answered = Arc::new(AtomicBool::new(false));
+    narf_scheduler::__reset_queues_for_test();
+    let (task_regs, task_ops, task_answered) = (regs.clone(), ops.clone(), answered.clone());
+    spawn_here(async move {
+        let cmd = narf_tpm::tpm2::get_random(8);
+        let resp = task_ops.submit(task_regs.as_ref(), wire, &cmd).await;
+        task_answered.store(answers_random(&resp, 8), Ordering::SeqCst);
+    });
+    for _ in 0..64 {
+        if regs.busy.load(Ordering::SeqCst) != 0 {
+            break;
+        }
+        let _ = narf_scheduler::poll_one_round_nested();
+    }
+    if regs.busy.load(Ordering::SeqCst) == 0 {
+        return TestResult::Fail("the command did not stay in progress");
+    }
+    let held = ops.lock_running_others(narf_time::Deadline::after_ms(5_000));
+    if held.is_none() || !answered.load(Ordering::SeqCst) {
+        return TestResult::Fail("the task that holds the chip could not finish");
+    }
+    drop(held);
+
+    let ran = Arc::new(AtomicBool::new(false));
+    let task_ran = ran.clone();
+    spawn_here(async move { task_ran.store(true, Ordering::SeqCst) });
+    let held = ops.lock_running_others(narf_time::Deadline::after_ms(5_000));
+    let others_ran = ran.load(Ordering::SeqCst);
+    let free = held.is_some();
+    drop(held);
+    narf_scheduler::run_until_empty();
+    if !free || others_ran {
+        return TestResult::Fail("another task ran although the chip was free");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/tpm-ops",
+    smoke_tpm_chip_held_on_this_cpu_comes_free
+);
+
+/// A TPM that takes a few polls over a command and answers with it.
+struct EchoDevice;
+
+#[async_trait]
+impl TpmDevice for EchoDevice {
+    fn get_info(&self) -> TpmInfo {
+        TpmInfo {
+            manufacturer: 0,
+            version: 2,
+            spec_level: 159,
+        }
+    }
+
+    async fn submit_raw(&self, cmd: &[u8]) -> Result<Vec<u8>, HighLevelTpmError> {
+        for _ in 0..3 {
+            narf_time::usleep_range(50, 100).await;
+        }
+        Ok(cmd.to_vec())
+    }
+
+    async fn get_random(&self, _bytes: u16) -> Result<Vec<u8>, HighLevelTpmError> {
+        Err(HighLevelTpmError::NotPresent)
+    }
+
+    async fn extend_pcr(&self, _pcr: u32, _digest: &[u8]) -> Result<(), HighLevelTpmError> {
+        Err(HighLevelTpmError::NotPresent)
+    }
+
+    async fn read_pcr(&self, _pcr: u32) -> Result<Vec<u8>, HighLevelTpmError> {
+        Err(HighLevelTpmError::NotPresent)
+    }
+}
+
+/// Hibernation seals its image key from a plain kernel task, after the
+/// snapshot: the transport's `submit` ends there, and no other task of
+/// the CPU runs meanwhile (what it changed would not be in the image).
+fn smoke_tpm_transport_in_a_plain_task_runs_no_other() -> TestResult {
+    use narf_drivers_tpm::devfs_bridge::TpmTransport;
+
+    const COMMAND: [u8; 4] = [1, 2, 3, 4];
+    let other_polls = Arc::new(AtomicU32::new(0));
+    let done = Arc::new(AtomicBool::new(false));
+    let answered = Arc::new(AtomicBool::new(false));
+    let alone = Arc::new(AtomicBool::new(false));
+    narf_scheduler::__reset_queues_for_test();
+    let (task_polls, task_done) = (other_polls.clone(), done.clone());
+    spawn_here(async move {
+        while !task_done.load(Ordering::SeqCst) {
+            task_polls.fetch_add(1, Ordering::SeqCst);
+            narf_scheduler::yield_now().await;
+        }
+    });
+    let (task_answered, task_alone) = (answered.clone(), alone.clone());
+    spawn_here(async move {
+        let transport = tpm::RegistryTransport::new(Arc::new(EchoDevice));
+        let polls = other_polls.load(Ordering::SeqCst);
+        let resp = transport.submit(&COMMAND);
+        task_alone.store(
+            other_polls.load(Ordering::SeqCst) == polls,
+            Ordering::SeqCst,
+        );
+        task_answered.store(resp.as_deref() == Ok(&COMMAND[..]), Ordering::SeqCst);
+        done.store(true, Ordering::SeqCst);
+    });
+    narf_scheduler::run_until_empty();
+    if !answered.load(Ordering::SeqCst) {
+        return TestResult::Fail("a submit from a plain task got no answer");
+    }
+    if !alone.load(Ordering::SeqCst) {
+        return TestResult::Fail("another task ran during the submit");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/tpm-ops",
+    smoke_tpm_transport_in_a_plain_task_runs_no_other
 );
