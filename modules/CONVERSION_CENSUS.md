@@ -16,12 +16,13 @@ in `build/cargo-narf/src/dev/configs.rs`, never a silent `"n"`.
 
 ## Config surface
 
-69 keys across 13 tables; 57 are valid `"m"` (the `MODULE_CRATES`
+72 keys across 14 tables; 58 are valid `"m"` (the `MODULE_CRATES`
 rows in `configs.rs`, the translator's only `"m"` authority):
 15 net, 11 usb, 8 platform, 8 wireless, 4 storage, 4 fs,
-2 bluetooth, 1 accel, 1 serial, 1 thunderbolt, 1 video, 1 virtio.
+2 bluetooth, 1 accel, 1 serial, 1 sound, 1 thunderbolt, 1 video,
+1 virtio.
 
-The 12 keys that are not valid `"m"`, by reason:
+The 14 keys that are not valid `"m"`, by reason:
 
 - No datapath in either build (conversion is not the blocker):
   net `bnxt`/`cxgb4`/`enic` and storage `megaraid`/`mpt3sas`/
@@ -34,7 +35,9 @@ The 12 keys that are not valid `"m"`, by reason:
   `ata_piix`/`pvscsi` (no block KABI path for the SCSI disk
   layer under them), net `e100` (no module form yet), and gpu
   `amdgpu`/`intel` (registration-only `.ko`s declining
-  `-ENODEV` until the GPU datapath KABI lands; remainder #3976).
+  `-ENODEV` until the GPU datapath KABI lands; remainder #3976),
+  sound `hda`/`acp` (registration-only `.ko`s until their bodies
+  move to the PCM KABI).
 - Real `.ko`, `"m"` deliberately withheld: storage `vmd`
   (child-bus publish KABI landed) until autoload-before-root is
   proven for a boot disk behind VMD (#3955).
@@ -79,9 +82,9 @@ uvcvideo`, `[drivers.virtio] blk`, `[drivers.bluetooth]`,
 bcm2835 leaves, and the class-match row. Still open, each its
 own lane rather than a config-row edit:
 
-- Sound: no `[drivers.sound]`/`[drivers.audio]` table; hda is
-  registration-only (`-ENOSYS`, body not yet on the PCM KABI),
-  acp and snd-dummy have no `module_probe.rs`.
+- Sound: of the `[drivers.sound]` keys only `snd_dummy` is a valid
+  `"m"`. The bodies of hda and acp are not on the PCM KABI yet, so
+  their keys are y/n and their `.ko`s registration-only.
 - Registration/partial remainders: ath12k admission-refuse
   (scope call), rtw PCIe and ath11k AHB/DT and brcm SDIO
   built-in remainders, thunderbolt topology/tunnels built in.
