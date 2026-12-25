@@ -132,7 +132,13 @@ uses the existing vector/bottom half; without MSI the existing1ms scheduled
 poll services actual cause registers while PCI INTx remains disabled. No
 unregistered INTx route is enabled. TIM wake actually clears RX_ABORT/RX_DIS
 before waiting for the current beacon; TSF out-of-range requires a fresh
-beacon resynchronization. BMISS fails the peer. IRQ kill/service/rearm and
+beacon resynchronization. BMISS only keeps the station
+awake for the next beacon, since `ath9k_tasklet` does nothing about it: the
+connection monitor decides about the link. While that polls the access point the
+station stays awake and sends no PM notice (`ieee80211_powersave_allowed`). Its
+QoS Null frame without the PM bit counts as the awake notice, data flows, and the
+next beacon brings a new sleep notice
+(`smoke_ar9285_station_ps_missed_beacons_poll_the_access_point`). IRQ kill/service/rearm and
 all normal packet/current-policy/readback checks remain in force.
 
 Only a quiet retained owner with no control/key/BA/TX/copy/RX work may

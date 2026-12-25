@@ -27,6 +27,10 @@ use super::psci;
 pub struct CpuFacts {
     /// `MIDR_EL1` (`read_cpuid_id`).
     pub midr: u32,
+    /// `REVIDR_EL1`: fixes of the revision `MIDR_EL1` gives.
+    pub revidr: u64,
+    /// `AIDR_EL1`: what the implementer says besides.
+    pub aidr: u64,
     /// `ID_AA64PFR0_EL1`: CSV2 [59:56], CSV3 [63:60].
     pub pfr0: u64,
     /// `ID_AA64PFR1_EL1`: SSBS [7:4].
@@ -92,11 +96,14 @@ static FACTS: [IrqSafeSpinLock<Option<CpuFacts>>; MAX_CPUS] =
     [const { IrqSafeSpinLock::new(None) }; MAX_CPUS];
 
 fn read_local() -> CpuFacts {
-    let (midr, pfr0, pfr1, mmfr1, clidr): (u64, u64, u64, u64, u64);
+    let (midr, revidr, aidr): (u64, u64, u64);
+    let (pfr0, pfr1, mmfr1, clidr): (u64, u64, u64, u64);
     // SAFETY: the ID registers and CLIDR_EL1 are readable at EL1 on every
     // ARMv8 CPU; a field the CPU does not implement reads as zero.
     unsafe {
         asm!("mrs {}, midr_el1", out(reg) midr, options(nomem, nostack));
+        asm!("mrs {}, revidr_el1", out(reg) revidr, options(nomem, nostack));
+        asm!("mrs {}, aidr_el1", out(reg) aidr, options(nomem, nostack));
         asm!("mrs {}, id_aa64pfr0_el1", out(reg) pfr0, options(nomem, nostack));
         asm!("mrs {}, id_aa64pfr1_el1", out(reg) pfr1, options(nomem, nostack));
         asm!("mrs {}, id_aa64mmfr1_el1", out(reg) mmfr1, options(nomem, nostack));
@@ -104,6 +111,8 @@ fn read_local() -> CpuFacts {
     }
     CpuFacts {
         midr: midr as u32,
+        revidr,
+        aidr,
         pfr0,
         pfr1,
         mmfr1,

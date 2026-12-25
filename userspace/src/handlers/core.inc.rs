@@ -1655,7 +1655,10 @@ fn proc_net_namespace(
     // taking the reference prevents a racing exit from exposing the initial namespace.
     #[cfg(feature = "container")]
     let namespace = crate::namespaces::current_net_ns(task)
-        .map_or(TableNamespace::Initial, |ns| TableNamespace::Private(ns));
+        .map_or(TableNamespace::Initial, |ns| {
+            let root = ns.root_ids();
+            TableNamespace::Private(ns, root)
+        });
     #[cfg(not(feature = "container"))]
     let namespace = TableNamespace::Initial;
     if outer_id.is_some() && crate::task::task_has_exited(task) {
@@ -1721,6 +1724,8 @@ pub fn init_per_task_state() {
     crate::vlan_files::install();
     // `queues/tx-<n>/byte_queue_limits/*` and `net.core.dev_weight*`.
     crate::txq_files::install();
+    // `net.vsock.*`.
+    crate::vsock_files::install();
     narf_filesystem::procfs::net::register_table(
         "net/unix",
         crate::socket::proc_sockets::render_unix,
@@ -1761,7 +1766,7 @@ pub fn init_per_task_state() {
         // a fn pointer to avoid a userspace→filesystem dep cycle.
         narf_filesystem::devfs_pty::set_controlling_tty_hook(set_controlling_tty);
         // A hangup of the slave takes it from the session that has it.
-        narf_filesystem::devfs_pty::install_pty_hangup_hook(pty_session_hung_up);
+        narf_filesystem::devfs_pty::install_pty_hangup_hook(tty_session_hung_up);
         // Route /dev/console TIOCSCTTY / TIOCNOTTY / TIOCGSID into the same
         // per-task CTTY + session tables so getty/login can claim the console
         // as their session's controlling terminal via /dev/console (or
@@ -1776,6 +1781,7 @@ pub fn init_per_task_state() {
         // own foreground process group (Linux `isig` -> `kill_pgrp`).
         narf_filesystem::console_tty::install_signal_pgrp_hook(console_isig_to_pgrp);
         narf_filesystem::vt::install_process_hooks(current_task_id, vt_signal_controller);
+        handler_sys_reboot::install_ctrl_alt_del();
         // The console tty's winsize follows the framebuffer console's text
         // grid (Linux `vc_do_resize` → `tty_do_resize`); applied at once if
         // the framebuffer console is already up.
@@ -3149,7 +3155,8 @@ fn open_impl_reserved(
                         narf_filesystem::FsError::BadChecksum => 74, // EBADMSG
                         narf_filesystem::FsError::NameTooLong => 36, // ENAMETOOLONG
                         narf_filesystem::FsError::Canceled => 125, // ECANCELED
-                        narf_filesystem::FsError::Interrupted => 4, // EINTR
+                        narf_filesystem::FsError::Interrupted
+                        | narf_filesystem::FsError::Restart => 4, // EINTR
                         narf_filesystem::FsError::NoKey => 126, // ENOKEY
                         narf_filesystem::FsError::AlreadyStarted => 114, // EALREADY
                         narf_filesystem::FsError::NoSpace => 28,
@@ -3400,7 +3407,9 @@ fn open_impl_reserved(
         }
     }
 
-    if inode_flags_refuse_open(&*ops, flags, want_w, may_write) {
+    // `do_open` asks for nothing of a file that this open has made, so one that
+    // starts out immutable (`efivarfs`) can be filled.
+    if inode_flags_refuse_open(&*ops, flags, want_w, may_write && !created) {
         ctx.set_return(errno_ret(EPERM)); // -EPERM
         return;
     }
@@ -3627,11 +3636,20 @@ pub(crate) fn may_open_inode(
         return Err(EACCES);
     }
     match served_dir(ops) {
-        Some(dir) => dir_inode_permission(&*dir, || {
+        Some(dir) => dir_inode_permission(&*dir, may_write, || {
             mode_permits_open(task, ops, want_r, may_write).is_ok()
         })
         .map_err(copy_fs_errno),
-        None => mode_permits_open(task, ops, want_r, may_write),
+        // `inode_permission`: "Nobody gets write access to an immutable file",
+        // before its mode. What the mode allows is refused later
+        // ([`inode_flags_refuse_open`]).
+        None => mode_permits_open(task, ops, want_r, may_write).map_err(|errno| {
+            if may_write && ops.inode_flags() & narf_filesystem::FS_IMMUTABLE_FL != 0 {
+                EPERM
+            } else {
+                errno
+            }
+        }),
     }
 }
 
@@ -3755,6 +3773,8 @@ fn truncate_on_open(
     match outcome.ok_or(EINTR)? {
         Some(Ok(())) => {
             file_remove_privs(ops.as_ref(), task);
+            let sb_flags = active.as_ref().map_or(0, |sb| sb.sb_flags());
+            XattrTarget::File(ops.clone()).sync_if_asked(sb_flags)?;
             Ok(true)
         }
         Some(Err(narf_filesystem::FsError::Unsupported)) | None => Ok(false),
@@ -4357,6 +4377,11 @@ fn fanotify_open_object(task: u64, abs: &str) -> Result<u32, i64> {
         poll_blocking(narf_filesystem::resolve_async_dentry(root, rel))?.ok()
     })
     .flatten()
+    // A directory that is no file to its filesystem, such as a cgroup.
+    .or_else(|| {
+        let dir = resolve_dir_absolute(abs)?;
+        Some(Arc::new(DirFdFile { dir }) as Arc<dyn narf_filesystem::FileOps>)
+    })
     .ok_or(ESTALE)?;
     // `do_open_by_handle_at` opens through `path_openat`, with its
     // `security_file_open`.
@@ -4386,6 +4411,18 @@ fn fanotify_open_object(task: u64, abs: &str) -> Result<u32, i64> {
 // NARF marker so a foreign handle is rejected with ESTALE.
 
 const NARF_HANDLE_TYPE: i32 = 0x4e41; // "NA"
+
+/// `FILEID_KERNFS` (`include/linux/exportfs.h`): a handle on cgroupfs, which is
+/// the "64 bit unique kernfs id" of the file and nothing else. The id of a
+/// directory is its cgroup's.
+const FILEID_KERNFS: i32 = 0xfe;
+
+/// Whether the file at `path` has a [`FILEID_KERNFS`] handle. cgroupfs is the
+/// one kernfs that makes handles (`KERNFS_ROOT_SUPPORT_EXPORTOP`).
+fn has_kernfs_handle(path: &str) -> bool {
+    current_fs_arc_at(path)
+        .is_some_and(|fs| fs.magic() == narf_filesystem::super_magic::CGROUP2_SUPER_MAGIC)
+}
 
 // ── Dup family + fcntl ─────────────────────────────────────────────
 //
@@ -4675,23 +4712,19 @@ fn may_mknod(mode: u64) -> Result<(), i64> {
     }
 }
 
-/// The node that a filesystem made, `None` for one that could not, or the
-/// errno where it says that the caller may not or that the name was taken
-/// since it was looked up.
+/// The node that a filesystem made, `None` for one that has no such nodes, or
+/// the errno it refuses with: EEXIST for a name that was taken since it was
+/// looked up.
 fn made_or_refused(
     made: Option<Result<Arc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError>>,
 ) -> Result<Option<Arc<dyn narf_filesystem::FileOps>>, i64> {
     match made {
         Some(Ok(node)) => Ok(Some(node)),
-        Some(Err(
-            error @ (narf_filesystem::FsError::PermissionDenied
-            | narf_filesystem::FsError::OperationNotPermitted
-            | narf_filesystem::FsError::Overflow),
-        )) => Err(copy_fs_errno(error)),
         Some(Err(narf_filesystem::FsError::Busy | narf_filesystem::FsError::AlreadyExists)) => {
             Err(EEXIST)
         }
-        _ => Ok(None),
+        Some(Err(narf_filesystem::FsError::Unsupported)) | None => Ok(None),
+        Some(Err(error)) => Err(copy_fs_errno(error)),
     }
 }
 
@@ -4715,6 +4748,15 @@ fn mknod_create(
     }
     // S_IFDIR never reaches here: `may_mknod` rejected it with -EPERM above,
     // as Linux does. mkdir(2) is the only way to create a directory.
+    // `inode_init_owner` and `posix_acl_create`, for every type: a setgid
+    // parent hands down its group.
+    let inherited = inherit_acls_from_parent(parent, (mode & 0o7777) as u16, false);
+    // `vfs_mknod` makes a regular file through `->create`, as open(2) does.
+    let create = || {
+        let (perms, uid, gid) = (inherited.mode, inherited.uid, inherited.gid);
+        made_or_refused(poll_blocking(parent.create_with_attrs(&leaf, perms, uid, gid)))
+    };
+    let is_device_or_fifo = fmt == S_IFCHR || fmt == S_IFBLK || fmt == S_IFIFO;
     // The created node handle, so the requested mode can be persisted below.
     let node: Result<Option<Arc<dyn narf_filesystem::FileOps>>, i64> = if fmt == S_IFCHR
         || fmt == S_IFBLK
@@ -4731,7 +4773,7 @@ fn mknod_create(
             narf_filesystem::FileType::Special
         };
         match made_or_refused(poll_blocking(parent.mknod(&leaf, file_type, dev))) {
-            Ok(None) => made_or_refused(poll_blocking(parent.create(&leaf))),
+            Ok(None) => create(),
             made => made,
         }
     } else if fmt == S_IFIFO {
@@ -4747,7 +4789,7 @@ fn mknod_create(
             0,
         )))
     } else {
-        made_or_refused(poll_blocking(parent.create(&leaf)))
+        create()
     };
     match node {
         Err(errno) => errno_ret(errno),
@@ -4761,13 +4803,11 @@ fn mknod_create(
             // (`st_mode & 0777 == 0600`) it created it with; and the DAC open
             // check needs the owner set so the non-root creator can reopen its
             // own 0600 pipe.
-            // `shmem_mknod` -> `shmem_get_inode` -> `inode_init_owner`: a
-            // setgid parent hands down its group. A device node or FIFO in
-            // a shared group directory has to land in that group like
-            // anything else.
-            let inherited = inherit_acls_from_parent(parent, (mode & 0o7777) as u16, false);
-            let _ = poll_blocking(n.set_owners(inherited.uid, inherited.gid));
-            let _ = poll_blocking(n.set_perms(inherited.mode));
+            // A regular file was born with both.
+            if is_device_or_fifo {
+                let _ = poll_blocking(n.set_owners(inherited.uid, inherited.gid));
+                let _ = poll_blocking(n.set_perms(inherited.mode));
+            }
             if let Some(blob) = inherited.access.as_ref() {
                 let _ = poll_blocking(n.set_xattr(
                     narf_filesystem::AclType::Access.xattr_name(),
@@ -5087,6 +5127,11 @@ pub mod linux_compat {
     // Linux 6.6+ uses this attribute for the cheap mount-point probe that
     // systemd runs before attempting to mount its API filesystems.
     pub const STATX_ATTR_MOUNT_ROOT: u64 = 0x0000_2000;
+    pub const STATX_ATTR_AUTOMOUNT: u64 = 0x0000_1000;
+    pub const STATX_ATTR_DAX: u64 = 0x0020_0000;
+
+    // The attributes that are `chattr` flags have the same bits as those,
+    // `FS_*_FL`: compressed, immutable, append-only, no dump and encrypted.
 
     // ── Flag bits (fcntl.h AT_*) ─────────────────────────────────
     pub const AT_FDCWD: i32 = -100;
@@ -5713,6 +5758,8 @@ fn rename_errno(e: narf_filesystem::FsError) -> u64 {
         FsError::NoKey => -narf_lib::errno::ENOKEY,
         FsError::OutOfMemory => -ENOMEM,
         FsError::ArgumentListTooLong => -E2BIG,
+        // The new name, longer than the filesystem has room for.
+        FsError::NameTooLong => -ENAMETOOLONG,
         // "everything else → EPERM", per the doc comment above.
         _ => -EPERM,
     };
@@ -6085,7 +6132,7 @@ pub(crate) fn unix_find_path(path: &str) -> Result<Option<UnixNodeKey>, i64> {
             return Ok(key);
         }
     } else if let Some(dir) = resolve_dir_absolute(&walked) {
-        dir_inode_permission(&*dir, || {
+        dir_inode_permission(&*dir, true, || {
             let (uid, gid) = dir.dir_owners();
             node_permission(task, None, dir.dir_mode(), uid, gid, true, write).is_ok()
         })
@@ -6506,6 +6553,7 @@ fn link_impl(
                 | narf_filesystem::FsError::Corrupted
                 | narf_filesystem::FsError::BadChecksum
                 | narf_filesystem::FsError::NoSpace
+                | narf_filesystem::FsError::NameTooLong
                 | narf_filesystem::FsError::PermissionDenied
                 | narf_filesystem::FsError::OperationNotPermitted
                 | narf_filesystem::FsError::Overflow
@@ -7076,6 +7124,21 @@ impl CopyFdEndpoint {
     }
 }
 
+/// The lock that keeps the end of a regular file in place for a write with
+/// `O_APPEND`; `None` for any other write. The error is a positive errno.
+fn append_write_guard(
+    endpoint: &CopyFdEndpoint,
+) -> Result<Option<narf_lib::mutex::MutexGuard<'static, ()>>, i64> {
+    if !endpoint.append()
+        || endpoint.ops.stat().mode.file_type != narf_filesystem::FileType::File
+    {
+        return Ok(None);
+    }
+    poll_blocking(endpoint.description.append_lock().lock())
+        .map(Some)
+        .ok_or(EIO)
+}
+
 pub(crate) fn copy_fs_errno(error: narf_filesystem::FsError) -> i64 {
     match error {
         narf_filesystem::FsError::NotFound => 2,
@@ -7130,7 +7193,7 @@ pub(crate) fn copy_fs_errno(error: narf_filesystem::FsError) -> i64 {
         narf_filesystem::FsError::BadChecksum => EBADMSG,
         narf_filesystem::FsError::NameTooLong => ENAMETOOLONG,
         narf_filesystem::FsError::Canceled => 125, // ECANCELED
-        narf_filesystem::FsError::Interrupted => EINTR,
+        narf_filesystem::FsError::Interrupted | narf_filesystem::FsError::Restart => EINTR,
         narf_filesystem::FsError::NoKey => narf_lib::errno::ENOKEY,
         narf_filesystem::FsError::AlreadyStarted => narf_lib::errno::EALREADY,
         narf_filesystem::FsError::Deadlock => EDEADLK,
@@ -7317,73 +7380,49 @@ unsafe fn write_pipe_user(
     ctx.set_return(SyscallReturn::ok(total as u64));
 }
 
-/// `write(2)` and `writev(2)` on an end of a pty: `tty_write` ->
+/// `write(2)` and `writev(2)` on a console tty or an end of a pty: `tty_write` ->
 /// `iterate_tty_write` -> `n_tty_write`. `copy(offset, len)` brings in a part
 /// of the request.
 ///
 /// All of it is written, waiting for room as often as that takes. A file with
 /// `O_NONBLOCK`, a signal, a hangup or a bad address ends it early with the
-/// count so far, or with the error if that is 0. Another write to the same end
+/// count so far, or with the error if that is 0. Another write to the same tty
 /// waits until this one is through.
 #[inline(never)]
-fn write_pty_user(
+fn write_tty_user(
     ctx: &mut dyn TrapContext,
     endpoint: &CopyFdEndpoint,
-    lock: &narf_filesystem::devfs_pty::WriteLock,
+    lock: narf_filesystem::devfs_pty::PtyWriter<'_>,
     count: usize,
     mut copy: impl FnMut(usize, usize) -> Result<alloc::vec::Vec<u8>, u64>,
 ) {
-    let task = current_task_id();
-    // `tty_write_lock`.
-    while !lock.try_lock() {
-        if endpoint.nonblocking() {
-            ctx.set_return(errno_ret(EAGAIN));
-            return;
-        }
-        let end =
-            wait_event_interruptible(ctx, None, || lock.is_free(), |waker| lock.arm(task, waker));
-        lock.disarm(task);
-        match end {
-            WaitEnd::Done | WaitEnd::TimedOut => {}
-            WaitEnd::Interrupted => {
-                restart_interrupted_syscall(ctx, crate::user_task::SYSCALL_RESTART_SYS);
-                return;
-            }
-            WaitEnd::NoStack => {
-                ctx.set_return(errno_ret(EAGAIN));
-                return;
-            }
-        }
-    }
-    let (done, end) = write_pty_locked(ctx, endpoint, task, count, &mut copy);
-    lock.unlock();
+    let (done, end) = write_tty(ctx, endpoint, lock, count, &mut copy);
     if done != 0 {
-        crate::mqueue::notify_modify_description(&endpoint.description, &*endpoint.ops);
         ctx.set_return(SyscallReturn::ok(done as u64));
         return;
     }
     match end {
-        PtyWriteEnd::Written => ctx.set_return(SyscallReturn::ok(0)),
-        PtyWriteEnd::Errno(errno) => ctx.set_return(errno_ret(errno)),
-        PtyWriteEnd::Interrupted => {
+        TtyWriteEnd::Written => ctx.set_return(SyscallReturn::ok(0)),
+        TtyWriteEnd::Errno(errno) => ctx.set_return(errno_ret(errno)),
+        TtyWriteEnd::Interrupted => {
             restart_interrupted_syscall(ctx, crate::user_task::SYSCALL_RESTART_SYS);
         }
-        PtyWriteEnd::NoStack => {
+        TtyWriteEnd::NoStack => {
             // Nothing is written yet, so the call can be made again.
-            if has_interrupting_signal(task) {
+            if has_interrupting_signal(current_task_id()) {
                 ctx.set_return(errno_ret(EINTR));
-            } else if !park_reexecute_on_fd(ctx, endpoint.ops.as_ref(), PTY_ROOM) {
+            } else if !park_reexecute_on_fd(ctx, endpoint.ops.as_ref(), TTY_ROOM) {
                 ctx.set_return(SyscallReturn::ok(0));
             }
         }
     }
 }
 
-/// What a write to a pty waits for. A hung-up file shows all of it.
-const PTY_ROOM: u32 = narf_filesystem::POLL_OUT | narf_filesystem::POLL_ERR;
+/// What a write to a tty waits for. A hung-up file shows all of it.
+const TTY_ROOM: u32 = narf_filesystem::POLL_OUT | narf_filesystem::POLL_ERR;
 
-/// Why [`write_pty_locked`] stopped.
-enum PtyWriteEnd {
+/// Why a write to a tty stopped.
+enum TtyWriteEnd {
     Written,
     /// A positive errno.
     Errno(i64),
@@ -7392,29 +7431,111 @@ enum PtyWriteEnd {
     NoStack,
 }
 
-/// The part of [`write_pty_user`] under the write lock. Returns how much was
-/// written as well.
-fn write_pty_locked(
+/// One write to a tty, under its write lock. Returns how much was written as well.
+fn write_tty(
     ctx: &mut dyn TrapContext,
     endpoint: &CopyFdEndpoint,
-    task: u64,
+    lock: narf_filesystem::devfs_pty::PtyWriter<'_>,
     count: usize,
-    copy: &mut impl FnMut(usize, usize) -> Result<alloc::vec::Vec<u8>, u64>,
-) -> (usize, PtyWriteEnd) {
-    // `iterate_tty_write`: what one `n_tty_write` gets.
-    const CHUNK: usize = 2048;
-    let ops = endpoint.ops.as_ref();
+    copy: &mut dyn FnMut(usize, usize) -> Result<alloc::vec::Vec<u8>, u64>,
+) -> (usize, TtyWriteEnd) {
+    // `redirected_tty_write` picks the tty once for each write.
+    let redirect = endpoint.ops.tty_redirect();
+    let target = redirect.as_ref().unwrap_or(&endpoint.ops).as_ref();
+    let lock = match &redirect {
+        Some(target) => target.tty_write_lock().unwrap_or(lock),
+        None => lock,
+    };
+    let nonblocking = endpoint.nonblocking();
+    if let Err(end) = lock_tty_write(ctx, lock, nonblocking) {
+        return (0, end);
+    }
+    let (done, end) = write_tty_locked(ctx, target, lock, nonblocking, count, copy);
+    lock.unlock();
+    if done != 0 {
+        crate::mqueue::notify_modify_description(&endpoint.description, &*endpoint.ops);
+    }
+    (done, end)
+}
+
+/// `tty_write_lock`.
+fn lock_tty_write(
+    ctx: &mut dyn TrapContext,
+    lock: narf_filesystem::devfs_pty::PtyWriter<'_>,
+    nonblocking: bool,
+) -> Result<(), TtyWriteEnd> {
+    let task = current_task_id();
+    while !lock.try_lock() {
+        if nonblocking {
+            return Err(TtyWriteEnd::Errno(EAGAIN));
+        }
+        let end =
+            wait_event_interruptible(ctx, None, || lock.is_free(), |waker| lock.arm(task, waker));
+        lock.disarm(task);
+        match end {
+            WaitEnd::Done | WaitEnd::TimedOut => {}
+            WaitEnd::Interrupted => return Err(TtyWriteEnd::Interrupted),
+            WaitEnd::NoStack => return Err(TtyWriteEnd::Errno(EAGAIN)),
+        }
+    }
+    Ok(())
+}
+
+/// Wait until `ops` takes output, for the write that holds its `lock`. `Err` if
+/// that is not to be.
+fn wait_for_tty_room(
+    ctx: &mut dyn TrapContext,
+    ops: &dyn narf_filesystem::FileOps,
+    lock: narf_filesystem::devfs_pty::PtyWriter<'_>,
+    nonblocking: bool,
+) -> Result<(), TtyWriteEnd> {
+    let task = current_task_id();
+    if nonblocking {
+        return Err(TtyWriteEnd::Errno(EAGAIN));
+    }
+    if is_signal_pending(task) {
+        return Err(TtyWriteEnd::Interrupted);
+    }
+    let end = wait_event_interruptible(
+        ctx,
+        None,
+        || lock.has_room() || ops.poll_readiness() & narf_filesystem::POLL_ERR != 0,
+        |waker| {
+            let _ = ops.arm_readiness(task, TTY_ROOM, waker);
+        },
+    );
+    ops.disarm_readiness(task);
+    match end {
+        WaitEnd::Done | WaitEnd::TimedOut => Ok(()),
+        WaitEnd::Interrupted => Err(TtyWriteEnd::Interrupted),
+        WaitEnd::NoStack => Err(TtyWriteEnd::NoStack),
+    }
+}
+
+/// `iterate_tty_write`: what one `n_tty_write` gets.
+const TTY_CHUNK: usize = 2048;
+
+/// The part of [`write_tty`] under the write lock.
+fn write_tty_locked(
+    ctx: &mut dyn TrapContext,
+    ops: &dyn narf_filesystem::FileOps,
+    lock: narf_filesystem::devfs_pty::PtyWriter<'_>,
+    nonblocking: bool,
+    count: usize,
+    copy: &mut dyn FnMut(usize, usize) -> Result<alloc::vec::Vec<u8>, u64>,
+) -> (usize, TtyWriteEnd) {
+    let task = current_task_id();
     let mut done = 0usize;
     while done < count {
-        let chunk = match copy(done, CHUNK.min(count - done)) {
+        let chunk = match copy(done, TTY_CHUNK.min(count - done)) {
             Ok(chunk) if !chunk.is_empty() => chunk,
-            Ok(_) => return (done, PtyWriteEnd::Errno(EFAULT)),
-            Err(errno) => return (done, PtyWriteEnd::Errno(errno as i64)),
+            Ok(_) => return (done, TtyWriteEnd::Errno(EFAULT)),
+            Err(errno) => return (done, TtyWriteEnd::Errno(errno as i64)),
         };
         if let Err(denied) = tty_tostop_control(task, ops) {
             let end = match denied {
-                TtyDenied::Errno(errno) => PtyWriteEnd::Errno(errno),
-                TtyDenied::Stopped => PtyWriteEnd::Interrupted,
+                TtyDenied::Errno(errno) => TtyWriteEnd::Errno(errno),
+                TtyDenied::Stopped => TtyWriteEnd::Interrupted,
             };
             return (done, end);
         }
@@ -7425,33 +7546,125 @@ fn write_pty_locked(
                     at += n;
                     done += n;
                     if done < count && is_signal_pending(task) {
-                        return (done, PtyWriteEnd::Interrupted);
+                        return (done, TtyWriteEnd::Interrupted);
                     }
                     continue;
                 }
                 Some(Ok(_)) | Some(Err(narf_filesystem::FsError::WouldBlock)) | None => {}
-                Some(Err(error)) => return (done, PtyWriteEnd::Errno(copy_fs_errno(error))),
+                Some(Err(error)) => return (done, TtyWriteEnd::Errno(copy_fs_errno(error))),
             }
-            if endpoint.nonblocking() {
-                return (done, PtyWriteEnd::Errno(EAGAIN));
-            }
-            let end = wait_event_interruptible(
-                ctx,
-                None,
-                || ops.poll_readiness() & PTY_ROOM != 0,
-                |waker| {
-                    let _ = ops.arm_readiness(task, PTY_ROOM, waker);
-                },
-            );
-            ops.disarm_readiness(task);
-            match end {
-                WaitEnd::Done | WaitEnd::TimedOut => {}
-                WaitEnd::Interrupted => return (done, PtyWriteEnd::Interrupted),
-                WaitEnd::NoStack => return (done, PtyWriteEnd::NoStack),
+            if let Err(end) = wait_for_tty_room(ctx, ops, lock, nonblocking) {
+                return (done, end);
             }
         }
     }
-    (done, PtyWriteEnd::Written)
+    (done, TtyWriteEnd::Written)
+}
+
+/// `sendfile(2)` and `splice(2)` to a tty (`iter_file_splice_write`):
+/// [`copy_fd_to_fd`] in pieces, of which each 64 KiB are one write that holds the
+/// write lock and waits for room. `None` if a signal came before anything was
+/// written.
+#[inline(never)]
+fn copy_fd_to_tty(
+    ctx: &mut dyn TrapContext,
+    input: &CopyFdEndpoint,
+    output: &CopyFdEndpoint,
+    lock: narf_filesystem::devfs_pty::PtyWriter<'_>,
+    explicit_in: Option<u64>,
+    count: usize,
+) -> Option<Result<usize, CopyFdError>> {
+    const BATCH: usize = 64 * 1024;
+    let output = CopyFdEndpoint {
+        ops: output
+            .ops
+            .tty_redirect()
+            .unwrap_or_else(|| output.ops.clone()),
+        description: output.description.clone(),
+        status_flags: output.status_flags,
+    };
+    let lock = output.ops.tty_write_lock().unwrap_or(lock);
+    let mut total = 0usize;
+    let mut end = Ok(true);
+    while total < count && matches!(end, Ok(true)) {
+        end = match lock_tty_write(ctx, lock, output.nonblocking()) {
+            Ok(()) => {
+                let to = total.saturating_add(BATCH).min(count);
+                let end =
+                    copy_batch_to_tty(ctx, input, &output, lock, explicit_in, &mut total, to);
+                lock.unlock();
+                end
+            }
+            Err(end) => Err(tty_copy_end(end)),
+        };
+    }
+    match end {
+        Err(None) if total == 0 => None,
+        Err(Some(error)) if total == 0 => Some(Err(CopyFdError::Fs(error))),
+        _ => {
+            if total != 0 {
+                crate::mqueue::notify_modify_description(&output.description, &*output.ops);
+            }
+            Some(Ok(total))
+        }
+    }
+}
+
+/// The error of a copy that ended so, or `None` for a signal.
+fn tty_copy_end(end: TtyWriteEnd) -> Option<narf_filesystem::FsError> {
+    match end {
+        TtyWriteEnd::Interrupted => None,
+        _ => Some(narf_filesystem::FsError::WouldBlock),
+    }
+}
+
+/// The part of [`copy_fd_to_tty`] under the write lock: copy until `total` is
+/// `batch`. `Ok(false)` at the end of the input.
+fn copy_batch_to_tty(
+    ctx: &mut dyn TrapContext,
+    input: &CopyFdEndpoint,
+    output: &CopyFdEndpoint,
+    lock: narf_filesystem::devfs_pty::PtyWriter<'_>,
+    explicit_in: Option<u64>,
+    total: &mut usize,
+    batch: usize,
+) -> Result<bool, Option<narf_filesystem::FsError>> {
+    use narf_filesystem::{FsError, POLL_HUP, POLL_IN};
+    let task = current_task_id();
+    // Nothing moved last time although the tty had room.
+    let mut idle = false;
+    while *total < batch {
+        if let Err(denied) = tty_tostop_control(task, output.ops.as_ref()) {
+            return Err(match denied {
+                TtyDenied::Errno(_) => Some(FsError::Io(narf_block::BlockError::IOError)),
+                TtyDenied::Stopped => None,
+            });
+        }
+        let at = explicit_in.map(|start| start.saturating_add(*total as u64));
+        match copy_fd_to_fd(input, output, at, None, TTY_CHUNK.min(batch - *total)) {
+            Ok(0) => return Ok(false),
+            Ok(moved) => {
+                *total += moved;
+                idle = false;
+                if is_signal_pending(task) {
+                    return Err(None);
+                }
+            }
+            Err(CopyFdError::Fs(FsError::WouldBlock)) => {
+                let empty = crate::pipe::is_pipe(input.ops.as_ref())
+                    && input.ops.poll_readiness() & (POLL_IN | POLL_HUP) == 0;
+                let had_room = lock.has_room();
+                if empty || (had_room && idle) {
+                    return Err(Some(FsError::WouldBlock));
+                }
+                idle = had_room;
+                wait_for_tty_room(ctx, output.ops.as_ref(), lock, output.nonblocking())
+                    .map_err(tty_copy_end)?;
+            }
+            Err(CopyFdError::Fs(error)) => return Err(Some(error)),
+        }
+    }
+    Ok(true)
 }
 
 /// Linux `access_ok()` shape for read/write buffers, without NARF's generic
@@ -7885,7 +8098,8 @@ fn copy_fd_to_fd(
     if total != 0 && !output.ops.is_stream() {
         let sync =
             crate::killable_wait::WriteSync::of_description(output.description.status_flags())
-                .with_sb_flags(output.description.sb_flags());
+                .with_sb_flags(output.description.sb_flags())
+                .with_inode_flags(output.ops.inode_flags());
         if sync != crate::killable_wait::WriteSync::None {
             let last = output_start.saturating_add(total as u64 - 1);
             match poll_blocking(output.ops.fsync_range(
@@ -9862,6 +10076,7 @@ pub(crate) fn may_delete_flags(file: &dyn narf_filesystem::FileOps) -> u32 {
 fn path_inode_flags(path: &str) -> u32 {
     resolve_file_absolute_ext(path, true)
         .map(|file| file.inode_flags())
+        .or_else(|| resolve_dir_absolute(path).map(|dir| dir.dir_inode_flags()))
         .unwrap_or(0)
 }
 
@@ -10816,6 +11031,14 @@ pub(crate) struct HeldXattr {
     opened: Option<fd::Description>,
 }
 
+/// The superblock flags of the inode that an xattr call is about.
+fn xattr_sb_flags(path: &str, held: Option<&HeldXattr>) -> u64 {
+    match held.and_then(|held| held.opened.as_deref()) {
+        Some(opened) => opened.sb_flags(),
+        None => sync_flags_at(path),
+    }
+}
+
 /// `mnt_want_write` or, for a descriptor, `mnt_want_write_file`.
 fn xattr_want_write(path: &str, held: Option<&HeldXattr>) -> Result<(), i64> {
     match held.and_then(|held| held.opened.as_deref()) {
@@ -10837,6 +11060,60 @@ impl XattrTarget {
         match self {
             Self::File(file) => file.admits_caller(),
             Self::Dir(dir) => dir.admits_caller(),
+        }
+    }
+
+    /// The `FS_*_FL` flags that the VFS enforces.
+    fn inode_flags(&self) -> u32 {
+        match self {
+            Self::File(file) => file.inode_flags(),
+            Self::Dir(dir) => dir.dir_inode_flags(),
+        }
+    }
+
+    /// `->fileattr_get`, which only regular files and directories have.
+    /// `None` if the wait was given up, here and below.
+    fn fileattr_get(
+        &self,
+        fsx: bool,
+    ) -> Option<Result<narf_filesystem::FileAttr, narf_filesystem::FsError>> {
+        match self {
+            _ if !self.user_xattr_capable() => Some(Err(narf_filesystem::FsError::Unsupported)),
+            Self::File(file) => poll_blocking(file.fileattr_get(fsx)),
+            Self::Dir(dir) => poll_blocking(dir.dir_fileattr_get(fsx)),
+        }
+    }
+
+    /// `->fileattr_set`.
+    fn fileattr_set(
+        &self,
+        attr: narf_filesystem::FileAttr,
+    ) -> Option<Result<(), narf_filesystem::FsError>> {
+        match self {
+            Self::File(file) => poll_blocking(file.fileattr_set(attr)),
+            Self::Dir(dir) => poll_blocking(dir.dir_fileattr_set(attr)),
+        }
+    }
+
+    /// `if (IS_SYNC(inode)) ext4_handle_sync(handle);`, for a change that is
+    /// not a write: `chattr +S`, or a superblock with the flags `sb_flags`,
+    /// wants it on the disk before the call returns. The error is a positive
+    /// errno.
+    pub(crate) fn sync_if_asked(&self, sb_flags: u64) -> Result<(), i64> {
+        if sb_flags & narf_filesystem::sb_flags::SYNCHRONOUS == 0
+            && self.inode_flags() & narf_filesystem::FS_SYNC_FL == 0
+        {
+            return Ok(());
+        }
+        let synced = match self {
+            Self::File(file) => poll_blocking(file.fsync(false)),
+            Self::Dir(dir) => poll_blocking(dir.fsync(false)),
+        };
+        match synced {
+            // Nothing to make durable.
+            Some(Ok(()) | Err(narf_filesystem::FsError::Unsupported)) => Ok(()),
+            Some(Err(error)) => Err(copy_fs_errno(error)),
+            None => Err(EIO),
         }
     }
 
@@ -11047,10 +11324,7 @@ fn xattr_permission_check(
     // attribute on a read-only filesystem or on an immutable /
     // append-only inode".
     if write {
-        let iflags = match target {
-            Some(XattrTarget::File(file)) => file.inode_flags(),
-            _ => 0,
-        };
+        let iflags = target.map_or(0, XattrTarget::inode_flags);
         if iflags & narf_filesystem::FS_PRIVILEGED_FL != 0 {
             return Err(XE_PERM);
         }
@@ -11268,6 +11542,7 @@ fn xattr_set_core(
         ctx.set_return(SyscallReturn::ok(errno as u64));
         return;
     }
+    let sb_flags = xattr_sb_flags(&path, held.as_ref());
     // A path can name a file or a directory; both are inodes with xattrs.
     let target = held
         .map(|held| held.target)
@@ -11302,7 +11577,7 @@ fn xattr_set_core(
         ctx.set_return(SyscallReturn::ok(XE_EXIST as u64));
         return;
     }
-    let stored = match target {
+    let stored = match &target {
         Some(XattrTarget::File(file)) => poll_blocking(file.set_xattr(&name, &value, flags as u32)),
         Some(XattrTarget::Dir(dir)) => poll_blocking(dir.set_xattr(&name, &value, flags as u32)),
         None => None,
@@ -11313,7 +11588,8 @@ fn xattr_set_core(
             // behind would resurrect through the read fallback the
             // moment the real value is removed.
             xattr_side_remove(&path, &name);
-            ctx.set_return(SyscallReturn::ok(0));
+            let synced = target.map_or(Ok(()), |target| target.sync_if_asked(sb_flags));
+            ctx.set_return(synced.map_or_else(errno_ret, |()| SyscallReturn::ok(0)));
             return;
         }
         // `XATTR_REPLACE` of a side-tabled value the real store does
@@ -11547,6 +11823,7 @@ fn xattr_remove_core(
         ctx.set_return(SyscallReturn::ok(errno as u64));
         return;
     }
+    let sb_flags = xattr_sb_flags(&path, held.as_ref());
     let target = held
         .map(|held| held.target)
         .or_else(|| xattr_target(&path));
@@ -11559,7 +11836,7 @@ fn xattr_remove_core(
         ctx.set_return(SyscallReturn::ok(errno as u64));
         return;
     }
-    let removed = match target {
+    let removed = match &target {
         Some(XattrTarget::File(file)) => poll_blocking(file.remove_xattr(&name)),
         Some(XattrTarget::Dir(dir)) => poll_blocking(dir.remove_xattr(&name)),
         None => None,
@@ -11569,7 +11846,8 @@ fn xattr_remove_core(
             // Clear any side entry too, or the read fallback would
             // resurrect the value just removed.
             xattr_side_remove(&path, &name);
-            ctx.set_return(SyscallReturn::ok(0));
+            let synced = target.map_or(Ok(()), |target| target.sync_if_asked(sb_flags));
+            ctx.set_return(synced.map_or_else(errno_ret, |()| SyscallReturn::ok(0)));
             return;
         }
         // The real store does not hold it, but the side table may
@@ -11684,10 +11962,7 @@ fn utimes_permission(target: &XattrTarget, touch: bool, task: u64) -> Result<(),
     if !forced {
         target.attr_permission()?;
     }
-    let iflags = match target {
-        XattrTarget::File(file) => file.inode_flags(),
-        XattrTarget::Dir(_) => 0,
-    };
+    let iflags = target.inode_flags();
     let (uid, gid, perms, is_dir) = target.meta();
     if !touch {
         if iflags & narf_filesystem::FS_PRIVILEGED_FL != 0 {
@@ -12037,8 +12312,8 @@ pub(crate) fn resolve_mm_target(caller: u64, pid: i32) -> Result<(), i64> {
 
 const MPOL_PREFERRED_MANY: u32 = 5;
 const MPOL_WEIGHTED_INTERLEAVE: u32 = 6;
-const MPOL_F_RELATIVE_NODES: u32 = 1 << 14;
-const MPOL_F_STATIC_NODES: u32 = 1 << 15;
+const MPOL_F_RELATIVE_NODES: u32 = narf_memory::MPOL_F_RELATIVE_NODES;
+const MPOL_F_STATIC_NODES: u32 = narf_memory::MPOL_F_STATIC_NODES;
 const MPOL_F_NUMA_BALANCING: u32 = 1 << 13;
 const MPOL_MODE_FLAGS: u32 = MPOL_F_STATIC_NODES | MPOL_F_RELATIVE_NODES | MPOL_F_NUMA_BALANCING;
 
@@ -12108,6 +12383,23 @@ impl StoredPolicy {
         nodemask: 0,
         home_node: u32::MAX,
     };
+
+    /// The form a shared-memory file keeps it in.
+    fn to_range(self) -> narf_memory::RangePolicy {
+        narf_memory::RangePolicy {
+            mode: self.mode,
+            nodemask: self.nodemask,
+            home_node: self.home_node,
+        }
+    }
+
+    fn from_range(policy: narf_memory::RangePolicy) -> Self {
+        Self {
+            mode: policy.mode,
+            nodemask: policy.nodemask,
+            home_node: policy.home_node,
+        }
+    }
 }
 
 /// Per-task default policy (set_mempolicy).
@@ -12147,6 +12439,7 @@ static CUSTOM_MEMPOLICY_POSSIBLE: core::sync::atomic::AtomicBool =
 #[inline]
 fn custom_mempolicy_possible() -> bool {
     CUSTOM_MEMPOLICY_POSSIBLE.load(core::sync::atomic::Ordering::Acquire)
+        || narf_memory::shared_policy_possible()
 }
 
 /// Linux keeps `il_prev`/`il_weight` in task state. NARF stores the equivalent
@@ -12231,23 +12524,97 @@ fn task_interleave_index(task: u64, advance: bool) -> u64 {
     current
 }
 
+/// Linux `sanitize_mpol_flags`: the mode and its flags, judged before the
+/// node mask is read.
 fn mpol_mode_valid(mode: u32) -> bool {
-    matches!(mode & !MPOL_MODE_FLAGS, 0..=MPOL_WEIGHTED_INTERLEAVE)
+    let base = mode & !MPOL_MODE_FLAGS;
+    let both = MPOL_F_STATIC_NODES | MPOL_F_RELATIVE_NODES;
+    base <= MPOL_WEIGHTED_INTERLEAVE
+        && mode & both != both
+        && (mode & MPOL_F_NUMA_BALANCING == 0
+            || matches!(base, narf_memory::MPOL_BIND | MPOL_PREFERRED_MANY))
 }
 
+/// `cpuset_mems_allowed(task)`: the nodes with memory `task` may use.
+fn online_mems_allowed(task: u64) -> u64 {
+    let online = numa_node_count().min(MAX_NUMNODES);
+    narf_scheduler::task_mems_allowed(task) & ((1u64 << online) - 1)
+}
+
+/// Linux `MAX_NUMNODES`: the node ids a mask may name. An id below it that
+/// has no memory is not an error by itself; the policy leaves it out
+/// (`mpol_set_nodemask`).
+const MAX_NUMNODES: u32 = narf_memory::FRAME_MAX_NUMA_NODES as u32;
+
+/// Linux `get_nodes`: read a user node mask of `maxnode - 1` bits (user space
+/// passes one more than it has). A mask may be far larger than the kernel's,
+/// up to a page, as long as every id the kernel does not have is clear.
+fn mpol_get_nodes(nmask: u64, maxnode: u64) -> Result<u64, i64> {
+    let bits = maxnode.wrapping_sub(1);
+    if bits == 0 || nmask == 0 {
+        return Ok(0);
+    }
+    if bits > 4096 * 8 {
+        return Err(EINVAL);
+    }
+    let words = bits.div_ceil(64);
+    let mut nodes = 0u64;
+    // From the end, as Linux checks the part beyond its own mask first.
+    for word in (0..words).rev() {
+        let mut bytes = [0u8; 8];
+        // SAFETY: copy_from_user validates the user word it reads.
+        if unsafe { copy_from_user(&mut bytes, nmask.wrapping_add(word * 8)) }.is_err() {
+            return Err(EFAULT);
+        }
+        nodes = u64::from_ne_bytes(bytes);
+        if word == words - 1 && bits % 64 != 0 {
+            nodes &= (1u64 << (bits % 64)) - 1;
+        }
+        let known = if word == 0 {
+            (1u64 << MAX_NUMNODES) - 1
+        } else {
+            0
+        };
+        if nodes & !known != 0 {
+            return Err(EINVAL);
+        }
+    }
+    Ok(nodes)
+}
+
+/// Write a node mask into a user mask of `maxnode - 1` bits, in whole words, and
+/// clear the words beyond the kernel's own.
+fn mpol_put_nodes(mask: u64, nodes: u64, maxnode: u64) -> Result<(), i64> {
+    let bits = maxnode.wrapping_sub(1);
+    if bits > 4096 * 8 {
+        return Err(EINVAL);
+    }
+    let words = bits.div_ceil(64);
+    let clear = [0u8; 64];
+    let mut word = 1;
+    while word < words {
+        let run = (words - word).min(8);
+        // SAFETY: copy_to_user validates the user range it writes.
+        if unsafe { copy_to_user(mask.wrapping_add(word * 8), &clear[..run as usize * 8]) }.is_err()
+        {
+            return Err(EFAULT);
+        }
+        word += run;
+    }
+    // SAFETY: copy_to_user validates the user word it writes.
+    if words != 0 && unsafe { copy_to_user(mask, &nodes.to_ne_bytes()) }.is_err() {
+        return Err(EFAULT);
+    }
+    Ok(())
+}
+
+/// The checks of Linux `mpol_new` for a mode [`mpol_mode_valid`] accepted.
 fn mpol_policy_shape_valid(mode: u32, nodemask: u64) -> bool {
     let flags = mode & MPOL_MODE_FLAGS;
-    if flags == (MPOL_F_STATIC_NODES | MPOL_F_RELATIVE_NODES) {
-        return false;
-    }
-    let base = mode & !MPOL_MODE_FLAGS;
-    if flags & MPOL_F_NUMA_BALANCING != 0
-        && !matches!(base, narf_memory::MPOL_BIND | MPOL_PREFERRED_MANY)
-    {
-        return false;
-    }
-    match base {
-        narf_memory::MPOL_DEFAULT | narf_memory::MPOL_LOCAL => nodemask == 0 && flags == 0,
+    match mode & !MPOL_MODE_FLAGS {
+        // The default policy ignores the mode flags.
+        narf_memory::MPOL_DEFAULT => nodemask == 0,
+        narf_memory::MPOL_LOCAL => nodemask == 0 && flags == 0,
         narf_memory::MPOL_PREFERRED => nodemask != 0 || flags == 0,
         narf_memory::MPOL_BIND
         | narf_memory::MPOL_INTERLEAVE
@@ -12270,8 +12637,7 @@ pub fn handle_numa_hint_fault(va: u64) -> bool {
     }
     let task = current_task_id();
     let policy = resolve_policy(task, va);
-    let allowed = narf_scheduler::task_mems_allowed(task);
-    let targets = mpol_effective_nodemask(policy, allowed);
+    let targets = mpol_effective_nodemask(policy, online_mems_allowed(task));
     let cpu = narf_lib::percpu::current_cpu() as u32;
     let local = numa_node_for_cpu(cpu) as usize;
     let node = || {
@@ -12827,6 +13193,12 @@ pub fn __test_io_accounting_reset() {
     });
 }
 
+/// Test accessor: the node of the page at physical address `phys`.
+#[doc(hidden)]
+pub fn __test_node_of_phys(phys: u64) -> u32 {
+    numa_node_for_phys(phys)
+}
+
 /// Test accessor: the interleave cursor stored for `task`, if any.
 #[doc(hidden)]
 pub fn __test_interleave_index(task: u64) -> Option<u64> {
@@ -12926,6 +13298,26 @@ pub(crate) fn mempolicy_fork(parent_task: u64, child_task: u64) {
     map.insert(child_task, inherited);
 }
 
+/// `pol->mode`: a `MPOL_PREFERRED` policy without nodes is `MPOL_LOCAL`
+/// (`mpol_new`).
+fn mpol_mode(policy: StoredPolicy) -> u32 {
+    match policy.mode & !MPOL_MODE_FLAGS {
+        narf_memory::MPOL_PREFERRED if policy.nodemask == 0 => narf_memory::MPOL_LOCAL,
+        mode => mode,
+    }
+}
+
+/// `pol->nodes`: what the policy makes of the user's mask within `allowed`,
+/// one node for `MPOL_PREFERRED` (`mpol_new_preferred`).
+fn mpol_nodes(policy: StoredPolicy, allowed: u64) -> u64 {
+    let nodes = mpol_effective_nodemask(policy, allowed);
+    if mpol_mode(policy) == narf_memory::MPOL_PREFERRED {
+        nodes & nodes.wrapping_neg()
+    } else {
+        nodes
+    }
+}
+
 /// Linux's `__mpol_equal` for two range policies, `None` being a VMA with
 /// no `vm_policy` (`MPOL_DEFAULT`, which `mpol_equal` finds equal only to
 /// itself): the mode, the mode flags (`MPOL_F_STATIC_NODES`,
@@ -12942,10 +13334,7 @@ fn mpol_equal(a: Option<StoredPolicy>, b: Option<StoredPolicy>, allowed: u64) ->
         (Some(a), Some(b)) => (a, b),
         _ => return false,
     };
-    let mode = |policy: StoredPolicy| match policy.mode & !MPOL_MODE_FLAGS {
-        narf_memory::MPOL_PREFERRED if policy.nodemask == 0 => narf_memory::MPOL_LOCAL,
-        mode => mode,
-    };
+    let mode = mpol_mode;
     let flags = |policy: StoredPolicy| policy.mode & MPOL_MODE_FLAGS;
     if mode(a) != mode(b) || flags(a) != flags(b) || a.home_node != b.home_node {
         return false;
@@ -12953,14 +13342,7 @@ fn mpol_equal(a: Option<StoredPolicy>, b: Option<StoredPolicy>, allowed: u64) ->
     if flags(a) & (MPOL_F_STATIC_NODES | MPOL_F_RELATIVE_NODES) != 0 && a.nodemask != b.nodemask {
         return false;
     }
-    let nodes = |policy: StoredPolicy| {
-        let nodes = mpol_effective_nodemask(policy, allowed);
-        if mode(policy) == narf_memory::MPOL_PREFERRED {
-            nodes & nodes.wrapping_neg()
-        } else {
-            nodes
-        }
-    };
+    let nodes = |policy: StoredPolicy| mpol_nodes(policy, allowed);
     mode(a) == narf_memory::MPOL_LOCAL || nodes(a) == nodes(b)
 }
 
@@ -13079,6 +13461,21 @@ pub(crate) fn mremap_mbind_ranges(
     ranges.sort_by_key(|&(start, _, _)| start);
 }
 
+/// A stack grew from `bottom` down to `new_bottom`: the policy of its lowest VMA
+/// grows with it (`expand_downwards` only moves `vm_start`).
+fn mbind_stack_grew(space: u64, bottom: u64, new_bottom: u64) {
+    if !custom_mempolicy_possible() {
+        return;
+    }
+    let mut table = MBIND_TABLE.lock();
+    let ranges = table.as_mut().and_then(|spaces| spaces.get_mut(&space));
+    let lowest = ranges.and_then(|ranges| ranges.iter_mut().find(|range| range.0 == bottom));
+    if let Some((start, len, _)) = lowest {
+        *start = new_bottom;
+        *len += bottom - new_bottom;
+    }
+}
+
 /// Retire an address space's `mbind` range policies. Called from the same
 /// teardown that retires its file-backed VMA ownership and its `mseal`
 /// seals — range policies die with the mm, not with the thread that
@@ -13098,16 +13495,33 @@ fn resolve_policy(task: u64, va: u64) -> StoredPolicy {
     if !custom_mempolicy_possible() {
         return StoredPolicy::DEFAULT;
     }
-    // Range policies belong to the address space, not the calling thread, so
-    // a CLONE_VM sibling resolves the same binding the `mbind` caller set.
-    let scope = mbind_scope();
-    if let Some(ranges) = MBIND_TABLE.lock().as_ref().and_then(|m| m.get(&scope)) {
-        for &(start, len, pol) in ranges.iter() {
-            if va >= start && va < start.saturating_add(len) {
-                return pol;
-            }
-        }
+    vma_policy(va).unwrap_or_else(|| task_policy(task))
+}
+
+/// The policy of the VMA at `va` (`__get_vma_policy`), `None` when it has
+/// none of its own. Range policies belong to the address space, not the
+/// calling thread, so a CLONE_VM sibling resolves the same binding the
+/// `mbind` caller set.
+fn vma_policy(va: u64) -> Option<StoredPolicy> {
+    vma_policy_in(mbind_scope(), va)
+}
+
+/// [`vma_policy`] in the address space `scope`. For shared memory the file has
+/// the policy, whoever set it (`vm_ops->get_policy`), and the mapping's own is
+/// not looked at.
+fn vma_policy_in(scope: u64, va: u64) -> Option<StoredPolicy> {
+    if let Some(shared) = crate::mapped_file::shared_policy_at(scope, va) {
+        return shared.map(StoredPolicy::from_range);
     }
+    MBIND_TABLE
+        .lock()
+        .as_ref()
+        .and_then(|m| m.get(&scope))
+        .and_then(|ranges| mbind_policy_at(ranges, va))
+}
+
+/// `current->mempolicy` of `task`, the default policy when it has none.
+fn task_policy(task: u64) -> StoredPolicy {
     MEMPOLICY_TABLE
         .lock()
         .as_ref()
@@ -13182,30 +13596,104 @@ fn futex_mpol_node(va: u64) -> i32 {
 /// before `demand_alloc_page`. Returns nothing; the slot is cleared by
 /// `clear_mempolicy_for_fault` afterward.
 pub fn publish_mempolicy_for_fault(va: u64) {
-    let task = current_task_id();
-    let policy = resolve_policy(task, va);
-    let allowed = narf_scheduler::task_mems_allowed(task);
-    let mode = policy.mode & !MPOL_MODE_FLAGS;
-    let interleave_index = if matches!(
-        mode,
-        narf_memory::MPOL_INTERLEAVE | narf_memory::MPOL_WEIGHTED_INTERLEAVE
-    ) {
-        // `get_vma_policy`: a fault picks its node by the page's place in the
-        // mapping (for anonymous memory, its page number), so the pattern
-        // does not depend on which page is touched first or how often. The
-        // task's own position is for hugetlb mappings, which are filled at
-        // mmap time in one go.
-        va >> 12
+    let space = if custom_mempolicy_possible() {
+        mbind_scope()
     } else {
+        // No address space has a range policy.
         0
     };
-    narf_memory::mempolicy_set(narf_memory::Mempolicy {
+    narf_memory::mempolicy_set(allocation_policy(narf_memory::PolicyOf::Mapping {
+        space,
+        va,
+    }));
+}
+
+/// The memory policy an allocation for the current task follows, within its
+/// `cpuset.mems`: [`narf_memory::Mempolicy::DEFAULT`] when neither applies.
+/// Never called with one of the policy tables locked.
+fn allocation_policy(of: narf_memory::PolicyOf) -> narf_memory::Mempolicy {
+    use narf_memory::PolicyOf;
+    let task = current_task_id();
+    let policy = if !custom_mempolicy_possible() {
+        StoredPolicy::DEFAULT
+    } else {
+        let own = match of {
+            PolicyOf::Mapping { space, va } => vma_policy_in(space, va),
+            PolicyOf::File { file, .. } => file.map(StoredPolicy::from_range),
+            PolicyOf::Task => None,
+        };
+        own.unwrap_or_else(|| task_policy(task))
+    };
+    let mode = policy.mode & !MPOL_MODE_FLAGS;
+    let interleaves = matches!(
         mode,
-        nodemask: mpol_effective_nodemask(policy, allowed),
-        allowed,
+        narf_memory::MPOL_INTERLEAVE | narf_memory::MPOL_WEIGHTED_INTERLEAVE
+    );
+    narf_memory::Mempolicy {
+        mode,
+        nodemask: if policy.nodemask == 0 {
+            0
+        } else {
+            mpol_effective_nodemask(policy, online_mems_allowed(task))
+        },
+        allowed: narf_scheduler::task_mems_allowed(task),
         home_node: policy.home_node,
-        interleave_index,
-    });
+        interleave_index: match of {
+            _ if !interleaves => 0,
+            // `get_vma_policy`: a fault picks its node by the page's place in
+            // the mapping, so the pattern does not depend on which page is
+            // touched first or how often.
+            PolicyOf::Mapping { space, va } => {
+                crate::mapped_file::interleave_position(space, va).unwrap_or(va >> 12)
+            }
+            PolicyOf::File { position, .. } => position,
+            PolicyOf::Task => task_interleave_index(task, true),
+        },
+    }
+}
+
+/// Give the memory crate the task's policies, for the pages it allocates
+/// outside a fault's published one. Called at boot, and by the calls that
+/// make a policy.
+pub fn install_mempolicy_hooks() {
+    narf_memory::install_policy_hook(allocation_policy);
+    narf_memory::install_stack_growth_hook(mbind_stack_grew);
+    narf_memory::hugetlb::install_policy_nodes_hook(hugetlb_policy_nodes);
+}
+
+/// `mm/mempolicy.c::init_nodemask_of_mempolicy` for the calling task: the
+/// nodes `nr_hugepages_mempolicy` writes resize on, or `None` for the default
+/// policy (which resizes on every node with memory).
+fn hugetlb_policy_nodes() -> Option<u64> {
+    let task = current_task_id();
+    let policy = MEMPOLICY_TABLE
+        .lock()
+        .as_ref()
+        .and_then(|m| m.get(&task).copied())?;
+    match policy.mode & !MPOL_MODE_FLAGS {
+        narf_memory::MPOL_LOCAL => Some(1u64 << narf_memory::frame::local_node()),
+        narf_memory::MPOL_PREFERRED if policy.nodemask == 0 => {
+            Some(1u64 << narf_memory::frame::local_node())
+        }
+        narf_memory::MPOL_PREFERRED
+        | narf_memory::MPOL_PREFERRED_MANY
+        | narf_memory::MPOL_BIND
+        | narf_memory::MPOL_INTERLEAVE
+        | narf_memory::MPOL_WEIGHTED_INTERLEAVE => Some(policy.nodemask),
+        _ => None,
+    }
+}
+
+/// The place of the page at `va` in its mapping: `vm_pgoff` counts from the
+/// file's start for a file, and is the page number for anonymous memory. A page
+/// of a System V segment is counted as `shmget` counted it.
+fn mapping_page_index(va: u64) -> u64 {
+    crate::mapped_file::interleave_position(mbind_scope(), va)
+        .or_else(|| {
+            let phys = mapped_phys(current_address_space()?.as_ref(), va)?;
+            (shmem_vtable()?.frame_position)(phys)
+        })
+        .unwrap_or(va >> 12)
 }
 
 /// Clear the per-CPU active mempolicy after a fault is serviced.
@@ -13694,6 +14182,10 @@ fn preadv_pwritev(ctx: &mut dyn TrapContext, is_write: bool, v2: bool) {
     let rwf = if v2 { a.arg5 } else { 0 };
     let total = match transfer_iovecs_at(task, &endpoint, &iovecs, count, pos, is_write, rwf) {
         Ok(total) => total,
+        Err(narf_lib::errno::ERESTARTSYS) => {
+            handler_sys_read::restart_read(ctx);
+            return;
+        }
         Err(errno) => {
             ctx.set_return(errno_ret(errno));
             return;
@@ -13711,7 +14203,7 @@ fn preadv_pwritev(ctx: &mut dyn TrapContext, is_write: bool, v2: bool) {
 /// `count` bytes, the length of `iovecs`, through a descriptor whose access
 /// mode and `rw_verify_area` the caller has checked. An `io_submit(2)` PREADV
 /// or PWRITEV is the same transfer, so it runs here too. The result is the
-/// bytes moved or a positive errno.
+/// bytes moved or a positive errno; `ERESTARTSYS` is the caller's to act on.
 fn transfer_iovecs_at(
     task: u64,
     endpoint: &CopyFdEndpoint,
@@ -13725,9 +14217,18 @@ fn transfer_iovecs_at(
     // vector at MAX_RW_COUNT, but a SINGLE iovec may still be far larger than
     // NARF's 16-MiB copy limit, so each one is transferred a chunk at a time.
     const CHUNK: usize = 64 * 1024;
-    let mut off = pos;
+    // As in `handler_sys_pwrite64::write_at`.
+    let _append_guard = if is_write {
+        append_write_guard(endpoint)?
+    } else {
+        None
+    };
+    let mut off = match _append_guard {
+        Some(_) => endpoint.ops.stat().size,
+        None => pos,
+    };
     let mut total = 0usize;
-    // RLIMIT_FSIZE, against the explicit offset. The limit bounds the whole
+    // RLIMIT_FSIZE, against where the write goes. The limit bounds the whole
     // transfer rather than any one iovec, so it becomes a budget on the
     // staged list below: entries past it are dropped and the one straddling
     // it is trimmed, which is how `generic_write_checks` shortening `count`
@@ -13779,6 +14280,7 @@ fn transfer_iovecs_at(
                 endpoint.description.status_flags(),
             )
             .with_sb_flags(endpoint.description.sb_flags())
+            .with_inode_flags(endpoint.ops.inode_flags())
             .with_rwf(rwf);
             match crate::killable_wait::write(&endpoint.ops, off, &mut payload, sync) {
                 Ok(outcome) => outcome.unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),
@@ -13833,6 +14335,9 @@ fn transfer_iovecs_at(
             }
             Err(narf_filesystem::FsError::WouldBlock) if total == 0 => {
                 return Err(EAGAIN);
+            }
+            Err(narf_filesystem::FsError::Restart) if total == 0 => {
+                return Err(narf_lib::errno::ERESTARTSYS);
             }
             Err(narf_filesystem::FsError::BrokenPipe) => {
                 if endpoint.epipe_raises_sigpipe() {
@@ -14032,6 +14537,9 @@ pub struct ShmemSyscallVtable {
     pub pid_of: fn(handle: u64) -> u64,
     /// True only for registry-owned movable RAM, never device/DMA mappings.
     pub owns_frame: fn(phys: u64) -> bool,
+    /// The place in an interleave cycle of a page of a handle: the handle plus
+    /// the page's index. `None` for an unnamed object's page.
+    pub frame_position: fn(phys: u64) -> Option<u64>,
     /// True when SHM_LOCK has made this registry frame unevictable.
     pub frame_locked: fn(phys: u64) -> bool,
     /// Charge and lock a whole handle, enforcing the caller's per-user limit.
@@ -14546,7 +15054,9 @@ pub(crate) fn terminate_current_task(
             if core_dumped {
                 let mut fp = [0u8; crate::syscall::USER_FP_BYTES];
                 let fp = ctx.user_fp_state(&mut fp).then_some(&fp);
-                crate::coredump::write_coredump(task, signum, &*uc.state.get(), fp);
+                if !crate::coredump::write_coredump(task, signum, &*uc.state.get(), fp) {
+                    stage_no_core(pid);
+                }
             }
             *uc.exit_reason.get() = crate::user_task::EXIT_REASON_EXITED;
             if narf_scheduler::stackful::user_own_stack_enabled() {
@@ -14573,7 +15083,9 @@ pub(crate) fn terminate_current_task(
                 ctx.save_user_state(uc.state.get() as *mut u8);
                 let mut fp = [0u8; crate::syscall::USER_FP_BYTES];
                 let fp = ctx.user_fp_state(&mut fp).then_some(&fp);
-                crate::coredump::write_coredump(task, signum, &*uc.state.get(), fp);
+                if !crate::coredump::write_coredump(task, signum, &*uc.state.get(), fp) {
+                    stage_no_core(pid);
+                }
             }
         }
     }
@@ -14985,6 +15497,14 @@ pub fn __test_set_clear_child_tid_scoped(task_id_raw: u64, uaddr: u64, futex_nam
         futex_namespace,
         futex_key(futex_namespace | FUTEX_NS_MMSHARED, uaddr),
     );
+}
+
+/// Test-only: take the clear_child_tid slot of a task and return the key that its
+/// exit would have woken.
+#[doc(hidden)]
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn __test_take_clear_child_tid_key(task_id_raw: u64) -> Option<FutexKey> {
+    take_clear_child_tid(task_id_raw).map(|entry| entry.shared_key)
 }
 
 /// Test-only: the namespace a SHARED futex op on a PRIVATE mapping of the mm
@@ -15417,12 +15937,14 @@ fn clone_parent_link(parent_task: u64, flags: u64, requested_signal: u8) -> Resu
         return Ok(ChildLink {
             parent: parent_task,
             exit_signal: requested_signal,
+            parent_exec_id: self_exec_id(parent_task),
         });
     }
 
     // Linux copy_process reuses current->real_parent and inherits the
-    // caller's group-leader exit_signal. A namespace init has no reusable
-    // parent and Linux rejects CLONE_PARENT with EINVAL.
+    // caller's group-leader exit_signal, and parent_exec_id with them. A
+    // namespace init has no reusable parent and Linux rejects CLONE_PARENT with
+    // EINVAL.
     if signal_unkillable(parent_task) {
         return Err(EINVAL as u64);
     }
@@ -16012,7 +16534,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // below, well past the point the spawned child could already be running).
     if !share_thread {
         let link = child_wait_link.expect("non-thread clone must have a wait-parent link");
-        parent_of_set_with_signal(child_visible_pid, link.parent, link.exit_signal);
+        child_link_set(child_visible_pid, link);
     }
 
     // CLONE_VFORK: register the parent as suspended on this child BEFORE the
@@ -16092,7 +16614,15 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // clear_child_tid futex word after the slot is reaped.
     let child_ctid_space = Arc::downgrade(&child_as);
     let child_futex_namespace = futex_namespace_for_address_space(&child_as);
-    let child_ctid_shared_key = clear_child_tid_shared_key(&child_as, ca.child_tid);
+    // The child's System V attachments are recorded further down
+    // (`shm_fork_process`), so a shared word is asked for in the parent, where it
+    // is the same object.
+    let parent_ctid_key = clear_child_tid_shared_key(&parent_as, ca.child_tid);
+    let child_ctid_shared_key = if futex_ns_is_mm_scoped(parent_ctid_key.namespace) {
+        clear_child_tid_shared_key(&child_as, ca.child_tid)
+    } else {
+        parent_ctid_key
+    };
     // A new thread joins the group — bump `signal->live` BEFORE the
     // child is spawned/enqueued. Under SMP another CPU can pick up and
     // EXIT the child the instant it's runnable; a not-yet-counted first
@@ -16599,6 +17129,9 @@ pub(crate) fn wake_fifo_io_waiters(ops: &dyn narf_filesystem::FileOps) {
 struct ChildLink {
     parent: u64,
     exit_signal: u8,
+    /// [`self_exec_id`] of the parent's process when it made the child: a later
+    /// program of the parent did not choose `exit_signal`.
+    parent_exec_id: u32,
 }
 
 static PARENT_OF: narf_lib::sync::IrqSafeSpinLock<Option<BTreeMap<u64, ChildLink>>> =
@@ -17481,9 +18014,12 @@ pub fn wait_init() {
     if !SYSRQ_PUMP_REGISTERED.swap(true, Ordering::AcqRel) {
         narf_scheduler::sleep_pumps::register(sysrq_pump);
         // `wake_up_klogd`'s irq_work: a printk can commit a record from any
-        // context, so the `/dev/kmsg` poller wake runs from the executor's
-        // pump (idle, or at least every ~1 ms when busy).
-        narf_scheduler::sleep_pumps::register(narf_console::klog::flush_kmsg_wakeups);
+        // context, so the wake of the `/dev/kmsg` and `/dev/vcs*` pollers runs
+        // from the executor's pump (idle, or at least every ~1 ms when busy).
+        narf_scheduler::sleep_pumps::register(|| {
+            narf_console::klog::flush_kmsg_wakeups();
+            narf_console::flush_vt_text_wakeups();
+        });
     }
     // The orderly power-off (power button with no logind, thermal trip)
     // runs `kernel.poweroff_cmd` through this usermode helper, as Linux
@@ -17561,6 +18097,7 @@ pub fn wait_init() {
         narf_filesystem::cgroupfs::install_kill_hook(cgroup_kill_hook);
         narf_filesystem::cgroupfs::install_freeze_hook(cgroup_freeze_hook);
         narf_filesystem::cgroupfs::install_current_cred_hook(cgroup_current_cred);
+        crate::perf_event::install_cgroup_hooks();
     }
     // Let the layers below the syscall boundary ask Linux's `capable()`
     // question. `narf_filesystem::caller_capable` has existed, and failed
@@ -17694,6 +18231,15 @@ pub fn stage_pending_termination(task: u64, status: i32) {
                 group: true,
             };
         }
+    }
+}
+
+/// No core was made of process `pid`, so its staged status does not say that
+/// there is one: `coredump_finish` sets `0x80` only for a core.
+pub(crate) fn stage_no_core(pid: u64) {
+    let mut g = PENDING_TERMINATION.lock();
+    if let Some(slot) = g.as_mut().and_then(|m| m.get_mut(&pid)) {
+        slot.status &= !0x80;
     }
 }
 
@@ -18721,19 +19267,35 @@ fn mirror_parent_of_row(child_visible_pid: u64, parent_task: u64) {
     }
 }
 
+/// `child` gets a parent that wants `exit_signal` from it, as of the program it
+/// runs now.
 fn parent_of_set_with_signal(child: u64, parent: u64, exit_signal: u8) {
+    child_link_set(
+        child,
+        ChildLink {
+            parent,
+            exit_signal,
+            parent_exec_id: self_exec_id(parent),
+        },
+    );
+}
+
+fn child_link_set(child: u64, new: ChildLink) {
     {
         let mut links = PARENT_OF.lock();
         if let Some(m) = links.as_mut() {
-            let new = ChildLink {
-                parent,
-                exit_signal,
-            };
             let old = m.insert(child, new);
             adjust_parent_child_count(old, Some(new));
         }
     }
-    mirror_parent_of_row(child, parent);
+    mirror_parent_of_row(child, new.parent);
+}
+
+/// `task->self_exec_id`, which the threads of a process have in common. 0 for a
+/// task that is gone.
+fn self_exec_id(task: u64) -> u32 {
+    crate::task::with_task_ref(task, |t| t.group_exec.self_exec_id.load(Ordering::Acquire))
+        .unwrap_or(0)
 }
 
 #[inline]
@@ -19128,11 +19690,27 @@ fn find_process_reaper(dying: u64) -> Option<u64> {
 /// looks for some while there are any.
 static TRACED_ZOMBIES: AtomicUsize = AtomicUsize::new(0);
 
-/// Put the zombie `entry` where a wait of `parent` finds it. With `may_autoreap`,
-/// a parent that ignores SIGCHLD or set SA_NOCLDWAIT does not get it: the child is
-/// nobody's any more, and the caller has to release it if this returns true.
-fn queue_zombie(parent: u64, entry: PendingExit, may_autoreap: bool) -> bool {
-    if may_autoreap && !entry.ptraced && entry.exit_signal == SIGCHLD {
+/// The signal that tells the parent of the zombie `entry`: the child's own, but
+/// SIGCHLD if the parent's process has "changed security domain" since it made
+/// the child, that is, if it has run another program (`do_notify_parent`). What
+/// a wait looks at stays the child's own. Asked under `TASKLIST`, like the exec.
+fn told_with(entry: &PendingExit) -> u8 {
+    let chosen_before_exec = entry.exit_signal != SIGCHLD
+        && child_link_get(entry.child_pid)
+            .is_some_and(|link| link.parent_exec_id != self_exec_id(link.parent));
+    if chosen_before_exec {
+        SIGCHLD
+    } else {
+        entry.exit_signal
+    }
+}
+
+/// Put the zombie `entry` where a wait of `parent` finds it. A parent that is
+/// told with SIGCHLD (`told` is [`told_with`]), and ignores it or set
+/// SA_NOCLDWAIT, does not get it: the child is nobody's any more, and the caller
+/// has to release it if this returns true. None if the parent had it before.
+fn queue_zombie(parent: u64, entry: PendingExit, told: Option<u8>) -> bool {
+    if told == Some(SIGCHLD) && !entry.ptraced {
         let action = sigaction_lookup_full(parent, SIGCHLD as usize);
         if action.is_some_and(|a| a.handler == 1 || a.flags & SA_NOCLDWAIT != 0) {
             parent_of_remove(entry.child_pid);
@@ -19152,9 +19730,10 @@ fn queue_zombie(parent: u64, entry: PendingExit, may_autoreap: bool) -> bool {
     false
 }
 
-/// Send `parent` the exit signal of the zombie `entry`, and wake its waits. One
-/// that sleeps may find its child, or that no child is left.
-fn signal_parent_of_exit(parent: u64, entry: &PendingExit) {
+/// Tell `parent` of the zombie `entry` with the signal `told` ([`told_with`]),
+/// and wake its waits. One that sleeps may find its child, or that no child is
+/// left.
+fn signal_parent_of_exit(parent: u64, entry: &PendingExit, told: u8) {
     // `do_notify_parent` -> `__send_signal_locked(sig, &info, tsk->parent,
     // PIDTYPE_TGID)`: the exit signal goes to the parent PROCESS's shared
     // pending set, and any of its threads that does not block it takes it
@@ -19163,13 +19742,12 @@ fn signal_parent_of_exit(parent: u64, entry: &PendingExit) {
     // (`prepare_signal`), and its notify fires every signalfd of the group
     // (systemd reaps through a signalfd on its epoll set). It leaves a blocked
     // signal pending, though, and an ignored SIGCHLD is not even sent.
-    let ignored = entry.exit_signal == SIGCHLD
+    let ignored = told == SIGCHLD
         && !entry.ptraced
         && sigaction_lookup_full(parent, SIGCHLD as usize).is_some_and(|a| a.handler == 1);
-    if entry.exit_signal != 0 && !ignored {
+    if told != 0 && !ignored {
         let info = sigchld_exit_info(parent, entry.child_pid, entry.status);
-        let signum = u32::from(entry.exit_signal);
-        let _ = raise_group_signal(parent, signum, GroupSigInfo::Queued(info));
+        let _ = raise_group_signal(parent, u32::from(told), GroupSigInfo::Queued(info));
     }
     wake_wait_child_group(parent);
 }
@@ -19178,8 +19756,9 @@ fn signal_parent_of_exit(parent: u64, entry: &PendingExit) {
 /// True if the parent does not care; then the caller has to release the child.
 /// `TASKLIST` is held, so a release must wait until it is not.
 fn notify_parent_of_exit(parent: u64, entry: PendingExit) -> bool {
-    let autoreap = queue_zombie(parent, entry, true);
-    signal_parent_of_exit(parent, &entry);
+    let told = told_with(&entry);
+    let autoreap = queue_zombie(parent, entry, Some(told));
+    signal_parent_of_exit(parent, &entry, told);
     autoreap
 }
 
@@ -19265,7 +19844,7 @@ fn move_children(
             if link.parent != parent_tid {
                 let dead = if same_thread_group(link.parent, parent_tid) {
                     wake_wait_child_group(link.parent);
-                    queue_zombie(link.parent, entry, true)
+                    queue_zombie(link.parent, entry, Some(told_with(&entry)))
                 } else {
                     notify_parent_of_exit(link.parent, entry)
                 };
@@ -19287,7 +19866,7 @@ fn move_children(
         if !reset_exit_signal {
             // Another thread of the same process can wait for it as before: no
             // need to tell anyone.
-            let _ = queue_zombie(reaper, entry, false);
+            let _ = queue_zombie(reaper, entry, None);
             moved = true;
         } else if notify_parent_of_exit(reaper, entry) {
             release_after.push(child);
@@ -19339,16 +19918,12 @@ fn move_children(
     match reaper {
         Some(r) => {
             for &child_pid in &children {
-                if let Some(link) = child_link_get(child_pid) {
-                    parent_of_set_with_signal(
-                        child_pid,
-                        r,
-                        if reset_exit_signal {
-                            SIGCHLD
-                        } else {
-                            link.exit_signal
-                        },
-                    );
+                if let Some(mut link) = child_link_get(child_pid) {
+                    link.parent = r;
+                    if reset_exit_signal {
+                        link.exit_signal = SIGCHLD;
+                    }
+                    child_link_set(child_pid, link);
                 }
             }
         }
@@ -19368,14 +19943,19 @@ fn move_children(
     release_after
 }
 
-/// `de_thread`: "we have changed execution domain", so the process tells its
-/// parent of its exit with SIGCHLD, whatever clone(2) asked for.
-pub(crate) fn exec_reset_exit_signal(pid: u64) {
-    if child_link_get(pid).is_none_or(|link| link.exit_signal == SIGCHLD) {
-        return;
-    }
+/// The process of `task` is about to run another program ("we have changed
+/// execution domain"). It tells its parent of its exit with SIGCHLD, whatever
+/// clone(2) asked for (`de_thread`), and its children, whose exit signals the
+/// old program chose, tell it with SIGCHLD (`begin_new_exec`, [`told_with`]).
+/// An exit signal that is already pending was sent to the old program. Before
+/// the new credential is installed.
+pub(crate) fn exec_reset_exit_signals(task: u64) {
+    let pid = task_to_pid_raw(task).unwrap_or(task);
     let _tasklist = TASKLIST.lock();
-    if let Some(link) = child_link_get(pid) {
+    crate::task::with_task_ref(task, |t| {
+        t.group_exec.self_exec_id.fetch_add(1, Ordering::AcqRel)
+    });
+    if let Some(link) = child_link_get(pid).filter(|link| link.exit_signal != SIGCHLD) {
         parent_of_set_with_signal(pid, link.parent, SIGCHLD);
     }
 }
@@ -20012,7 +20592,7 @@ pub fn pid_task_map_reset() {
 /// boot spawn_one for every user task that gets a user-visible ProcessId.
 /// Records both directions simultaneously so all translations are O(1).
 pub fn register_pid_task_mapping(pid_raw: u64, task_raw: u64) {
-    let _mutation = PID_TASK_MUTATION.lock();
+    let mutation = PID_TASK_MUTATION.lock();
     // Capture the incoming leader's owner before changing its group. A real
     // exec/de-thread preserves its shared process limits; a replacement leader
     // from another process retains that process's existing keyed object.
@@ -20032,6 +20612,9 @@ pub fn register_pid_task_mapping(pid_raw: u64, task_raw: u64) {
         rlimit_bind_task_locked(member, limits.clone());
         true
     });
+    drop(mutation);
+    #[cfg(feature = "cgroup")]
+    crate::task::refresh_cgroup_id(task_raw);
 }
 
 pub fn register_task_to_pid(task_raw: u64, pid_raw: u64) {
@@ -20042,7 +20625,7 @@ pub fn register_task_to_pid(task_raw: u64, pid_raw: u64) {
 /// Register all Linux identity views for a non-leader thread. Linux TIDs and
 /// process IDs share one allocator; TaskId remains scheduler-private.
 fn register_thread_task_mapping(tid_raw: u64, task_raw: u64, tgid_raw: u64) {
-    let _mutation = PID_TASK_MUTATION.lock();
+    let mutation = PID_TASK_MUTATION.lock();
     set_task_pid_locked(task_raw, tgid_raw);
     TASK_TO_LINUX_TID[pid_task_shard(task_raw)]
         .map
@@ -20054,6 +20637,9 @@ fn register_thread_task_mapping(tid_raw: u64, task_raw: u64, tgid_raw: u64) {
         .lock()
         .get_or_insert_with(BTreeMap::new)
         .insert(tid_raw, task_raw);
+    drop(mutation);
+    #[cfg(feature = "cgroup")]
+    crate::task::refresh_cgroup_id(task_raw);
 }
 
 #[doc(hidden)]
@@ -20508,7 +21094,8 @@ pub(crate) fn on_child_exit(child_pid: u64, child_tid: u64) {
         ptraced,
     };
     // (1) Reap entry — for wait4.
-    let autoreap = queue_zombie(parent, entry, true);
+    let told = told_with(&entry);
+    let autoreap = queue_zombie(parent, entry, Some(told));
     // (1b) NOW that the reapable entry is published, notify pidfd watchers. This
     // MUST follow the PENDING_EXITS push (it does not precede it): a reaper woken
     // by this pidfd POLLIN — systemd watches pidfd_spawn children EPOLLONESHOT,
@@ -20540,7 +21127,7 @@ pub(crate) fn on_child_exit(child_pid: u64, child_tid: u64) {
     // deliberately sends no signal, while the zombie remains waitable via
     // __WCLONE. Linux do_notify_parent follows the same rule.
     // (3) Wake any parent task parked in a blocking wait4.
-    signal_parent_of_exit(parent, &entry);
+    signal_parent_of_exit(parent, &entry, told);
     drop(tasklist);
     if autoreap {
         release_unwaited(&[child_pid]);
@@ -20984,10 +21571,9 @@ fn hang_up_pgrp(pgrp: u64, wake: bool, exiting: Option<u64>) {
 
 /// `disassociate_ctty`: the session of `leader`, which is its leader, gives up
 /// its controlling terminal, because the leader asked for it or `on_exit`.
-/// The foreground process group is told.
-///
-/// LINUX-GAP: the files that are still open on a console tty are not hung up
-/// when its session leader exits (`tty_vhangup_session`).
+/// The foreground process group is told. When the leader exits, the files that
+/// are still open on a console tty are hung up (`tty_vhangup_session`), those of
+/// a pty are not.
 pub(crate) fn disassociate_ctty(leader: u64, on_exit: bool) {
     let exiting = on_exit.then_some(leader);
     let old_pgrp = TTY_OLD_PGRP.lock().remove(&leader);
@@ -21001,9 +21587,12 @@ pub(crate) fn disassociate_ctty(leader: u64, on_exit: bool) {
         None => {}
         Some(tty_id) => match narf_filesystem::console_tty::port_by_id(tty_id) {
             Some(port) => {
-                session_clear_tty(leader, tty_id);
                 let pgrp = port.fg_pgrp();
-                port.set_fg_pgrp(0);
+                if on_exit {
+                    port.hang_up();
+                }
+                port.clear_fg_pgrp(pgrp);
+                session_clear_tty(leader, tty_id);
                 hang_up_pgrp(pgrp, !on_exit, exiting);
             }
             None => {
@@ -21025,11 +21614,28 @@ fn no_tty(task: u64) {
     detach_controlling_tty(task);
 }
 
-/// `tty_signal_session_leader`: pty `tty_id`, the controlling terminal of the
+/// `tty_vhangup` of a console tty, for `vhangup(2)` and `TIOCVHANGUP`: the files
+/// that are open on it are hung up, and the session that has it loses it. It is
+/// free for the next `open` then.
+pub(crate) fn console_vhangup(port: &narf_filesystem::console_tty::TtyPort) {
+    let tty_id = port.tty_id();
+    // Session 0 is nobody's.
+    let leader = console_other_leaders(0, tty_id)
+        .into_iter()
+        .find(|&leader| crate::task::task_get(leader).is_some());
+    let pgrp = port.fg_pgrp();
+    port.hang_up();
+    port.clear_fg_pgrp(pgrp);
+    if let Some(leader) = leader {
+        tty_session_hung_up(tty_id, leader, pgrp);
+    }
+}
+
+/// `tty_signal_session_leader`: `tty_id`, the controlling terminal of the
 /// session of `leader`, was hung up. `pgrp` was its foreground process group,
 /// which hears of it when the leader exits, or now if the leader is gone.
 /// Installed in `init_per_task_state`.
-fn pty_session_hung_up(tty_id: u32, leader: u64, pgrp: u64) {
+fn tty_session_hung_up(tty_id: u32, leader: u64, pgrp: u64) {
     session_clear_tty(leader, tty_id);
     let alive = crate::task::task_get(leader).is_some();
     let left_to_leader = alive && {
@@ -22269,11 +22875,18 @@ pub(crate) const CAP_FOWNER: u32 = 3;
 ///             if (err == -EACCES && !refreshed)  fuse_perm_getattr(), again;
 ///     }
 /// ```
+///
+/// `write` is `mask & MAY_WRITE`: "Nobody gets write access to an immutable
+/// file."
 fn dir_inode_permission(
     dir: &dyn narf_filesystem::DirOps,
+    write: bool,
     permitted: impl Fn() -> bool,
 ) -> Result<(), narf_filesystem::FsError> {
     use narf_filesystem::ModeCheck;
+    if write && dir.dir_inode_flags() & narf_filesystem::FS_IMMUTABLE_FL != 0 {
+        return Err(narf_filesystem::FsError::OperationNotPermitted);
+    }
     if !dir.admits_caller() {
         return Err(narf_filesystem::FsError::PermissionDenied);
     }
@@ -22495,7 +23108,7 @@ fn dir_write_access(
     dir: &dyn narf_filesystem::DirOps,
     task: u64,
 ) -> Result<(), narf_filesystem::FsError> {
-    dir_inode_permission(dir, || dir_mode_permits_write(dir, task))?;
+    dir_inode_permission(dir, true, || dir_mode_permits_write(dir, task))?;
     // Whoever decides, nobody writes to a directory with an owner that the
     // mount does not map (`HAS_UNMAPPED_ID`).
     if narf_filesystem::has_unmapped_id(dir.dir_owners()) {
@@ -22563,10 +23176,13 @@ fn sticky_permits_removal(dir_uid: u32, victim_uid: u32, victim_gid: u32, task: 
 ///
 /// The two failures are deliberately different errnos, as Linux's are: the
 /// permission check is -EACCES, the sticky refusal is -EPERM.
+///
+/// `victim` is what [`entry_owner`] says of the name. An append-only directory
+/// loses no names, and neither goes a victim that is immutable, append-only or
+/// a swap file: this is what makes `chattr +i` survive an `rm -f` by root.
 pub(crate) fn may_delete_in(
     dir: &dyn narf_filesystem::DirOps,
-    victim_uid: u32,
-    victim_gid: u32,
+    (victim_uid, victim_gid, victim_flags): (u32, u32, u32),
     task: u64,
 ) -> Result<(), i64> {
     // "Inode writeback is not safe when the uid or gid are invalid."
@@ -22574,6 +23190,11 @@ pub(crate) fn may_delete_in(
         return Err(-EOVERFLOW);
     }
     dir_write_access(dir, task).map_err(|error| -copy_fs_errno(error))?;
+    if dir.dir_inode_flags() & narf_filesystem::FS_APPEND_FL != 0
+        || victim_flags & narf_filesystem::FS_PRIVILEGED_FL != 0
+    {
+        return Err(-EPERM);
+    }
     let (dir_uid, _) = dir.dir_owners();
     // Where a server decides there is no sticky bit
     // (`fuse_change_attributes_common`).
@@ -22598,10 +23219,7 @@ pub(crate) fn may_delete_in(
 ///
 /// The flags ride along so `unlink` can enforce the privileged-victim
 /// refusal from this same leaf lookup (#2901 D4) instead of a second
-/// full VFS walk (`path_inode_flags`). A directory-only victim has no
-/// flag word to read (`DirOps` carries none) and reports 0 — the same
-/// answer the walk probe gave there, since the full-path resolve fails
-/// for dir-only entries. Note the flags are the LINK's own: the old
+/// full VFS walk (`path_inode_flags`). Note the flags are the LINK's own: the old
 /// probe followed the final symlink and read the target's flags, so a
 /// symlink naming an immutable file was refused; Linux's `may_delete`
 /// checks the victim dentry's inode, so the link's flags are the
@@ -22618,7 +23236,7 @@ pub(crate) fn entry_owner(
     }
     if let Some(sub) = dir.lookup_dir(leaf) {
         let (uid, gid) = sub.dir_owners();
-        return Ok(Some((uid, gid, 0)));
+        return Ok(Some((uid, gid, sub.dir_inode_flags())));
     }
     match poll_blocking(dir.lookup_async(leaf)).unwrap_or(Err(FsError::Interrupted)) {
         Ok(file) => {
@@ -22632,7 +23250,7 @@ pub(crate) fn entry_owner(
     match poll_blocking(dir.lookup_dir_async(leaf)).unwrap_or(Err(FsError::Interrupted)) {
         Ok(sub) => {
             let (uid, gid) = sub.dir_owners();
-            Ok(Some((uid, gid, 0)))
+            Ok(Some((uid, gid, sub.dir_inode_flags())))
         }
         Err(FsError::NotFound) => Ok(None),
         Err(error) if error.stops_lookup() || dir.mode_check() != ModeCheck::Vfs => {
@@ -22701,7 +23319,9 @@ fn dir_permitted(
     request: narf_filesystem::AccessRequest,
     creds: PtraceCreds,
 ) -> Result<(), narf_filesystem::FsError> {
-    dir_inode_permission(dir, || dir_mode_permits(dir, task, request, creds))
+    dir_inode_permission(dir, request.write, || {
+        dir_mode_permits(dir, task, request, creds)
+    })
 }
 
 /// Whether the mode and the ACL of `dir` allow `request`.
@@ -22716,7 +23336,8 @@ fn dir_mode_permits(
     // Every open asks this of every directory on its way, so where the mode
     // alone decides it does so here: see [`dir_mode_permits_write`]. The owner is
     // never subject to an ACL.
-    let wanted = u16::from(request.read) * 0o4 + u16::from(request.exec);
+    let (read, write) = (u16::from(request.read), u16::from(request.write));
+    let wanted = read * 0o4 + write * 0o2 + u16::from(request.exec);
     let others = wanted * 0o11;
     let real_ids = creds == PtraceCreds::Access;
     let caller = if real_ids {
@@ -22827,6 +23448,12 @@ fn node_permission(
 ) -> Result<(), i64> {
     if file.is_some_and(|file| !file.admits_caller()) {
         return Err(EACCES);
+    }
+    // "Nobody gets write access to an immutable file."
+    if request.write
+        && file.is_some_and(|f| f.inode_flags() & narf_filesystem::FS_IMMUTABLE_FL != 0)
+    {
+        return Err(EPERM);
     }
     let acl = match file {
         Some(file) if !is_dir => match poll_blocking(narf_filesystem::acl_of_file(
@@ -24437,6 +25064,9 @@ struct ShmAttachment {
     /// Original address passed to `shmdt`. `SHM_REMAP` may punch this mapping
     /// into fragments, which remain one logical attachment.
     base: u64,
+    /// The byte of the segment that is mapped at `base` (`vm_pgoff`): not 0 for
+    /// an attachment that `mremap` made of the middle of another.
+    offset: u64,
     fragments: alloc::vec::Vec<(u64, u64)>,
     /// A destination record prepared before a shared `MREMAP_DONTUNMAP`
     /// transaction mutates page tables. The per-address-space SysV mapping
@@ -24689,9 +25319,6 @@ fn shm_mapping_transaction(as_key: u64) -> alloc::sync::Arc<narf_lib::sync::IrqS
         .clone()
 }
 
-/// Mirror Linux `shm_open` across fork. A separate address space gets one
-/// additional logical attachment for every inherited mapping; `CLONE_VM`
-/// merely adds another process owner of the same mm and does not change
 /// `ns->shm_rmid_forced` (`/proc/sys/kernel/shm_rmid_forced`): with it set,
 /// `shm_close` destroys a segment whose last attachment goes away even
 /// though nothing called IPC_RMID (`shm_mark_orphan` → `shm_destroy`), so a
@@ -24727,7 +25354,11 @@ pub fn shm_destroy_orphaned(ipc_ns: u64) {
     }
 }
 
-/// `shm_nattch`.
+/// Mirror Linux `shm_open` across fork. A separate address space gets one
+/// additional logical attachment for every inherited mapping; `CLONE_VM`
+/// merely adds another process owner of the same mm and does not change
+/// `shm_nattch`. What `MADV_DONTFORK` kept out of the child is not attached
+/// there (`dup_mmap` skips the mapping, and `shm_open` with it).
 fn shm_fork_process(
     parent_as: &Arc<AddressSpace>,
     child_as: &Arc<AddressSpace>,
@@ -24750,6 +25381,7 @@ fn shm_fork_process(
         return;
     }
 
+    let absent = crate::mapped_file::dont_fork_ranges(child_key);
     let inherited = {
         let mut attachments = SHM_ATTACHMENTS.lock();
         let map = attachments.get_or_insert_with(ShmAttachmentRegistry::new);
@@ -24760,7 +25392,12 @@ fn shm_fork_process(
                 entries
                     .iter()
                     .cloned()
-                    .map(|entry| (*base, entry))
+                    .filter_map(|mut entry| {
+                        for &(start, len) in &absent {
+                            shm_clip_attachment_prepared(&mut entry, start, start + len);
+                        }
+                        (!entry.fragments.is_empty()).then_some((*base, entry))
+                    })
                     .collect::<alloc::vec::Vec<_>>()
             })
             .collect();
@@ -24771,11 +25408,17 @@ fn shm_fork_process(
         }
         inherited
     };
+    // `__shm_open`: the parent is the last to operate on the segment.
+    let caller = current_task_id();
+    let lpid = task_to_pid_raw(caller).unwrap_or(caller);
+    let now = shm_now_seconds();
     let mut segments = SHM_SEGMENTS.lock();
     let map = segments.get_or_insert_with(alloc::collections::BTreeMap::new);
     for (_, attachment) in inherited {
         if let Some(seg) = map.get_mut(&(attachment.ipc_ns, attachment.shmid)) {
             seg.nattch = seg.nattch.saturating_add(1);
+            seg.lpid = lpid;
+            seg.atime = now;
         }
     }
 }
@@ -25004,6 +25647,31 @@ fn shm_attachment_covers(attachment: &ShmAttachment, lo: u64, hi: u64) -> bool {
     false
 }
 
+/// What the System V attachment at `uaddr` shows: the segment, by the handle of
+/// its backing, which is given once, and the byte of it. For
+/// [`futex_shared_key_in`], where Linux has the inode of `shm_file_data::file`.
+/// An attachment that a running `mremap` is about to publish counts where there
+/// is no other.
+fn shm_object_at(as_key: u64, uaddr: u64) -> Option<(u64, u64)> {
+    let (object, offset) = {
+        let attachments = SHM_ATTACHMENTS.lock();
+        let attachment = attachments
+            .as_ref()?
+            .as_slice(as_key)
+            .iter()
+            .flat_map(|(_, entries)| entries)
+            .filter(|attachment| shm_attachment_covers(attachment, uaddr, uaddr + 1))
+            .min_by_key(|attachment| attachment.pending_mremap.is_some())?;
+        (
+            (attachment.ipc_ns, attachment.shmid),
+            attachment.offset + (uaddr - attachment.base),
+        )
+    };
+    let segments = SHM_SEGMENTS.lock();
+    let segment = segments.as_ref()?.get(&object)?;
+    Some((segment.handle, offset))
+}
+
 fn shm_attachment_intersects(attachment: &ShmAttachment, lo: u64, hi: u64) -> bool {
     attachment.fragments.iter().any(|&(base, len)| {
         let end = base.saturating_add(len);
@@ -25221,7 +25889,8 @@ unsafe fn shm_prepare_mremap_shared_destination_locked(
                         continue;
                     }
                     let object = (attachment.ipc_ns, attachment.shmid);
-                    if source.replace(object).is_some() {
+                    let offset = attachment.offset + (old_base - attachment.base);
+                    if source.replace((object, offset)).is_some() {
                         return Err(ShmMremapPrepareError::AmbiguousSysvSource);
                     }
                 }
@@ -25233,7 +25902,7 @@ unsafe fn shm_prepare_mremap_shared_destination_locked(
         source
     };
 
-    let Some(object) = source else {
+    let Some((object, offset)) = source else {
         return Ok(PreparedShmMremapAlias {
             as_key,
             new_base,
@@ -25282,6 +25951,7 @@ unsafe fn shm_prepare_mremap_shared_destination_locked(
                 ipc_ns: object.0,
                 shmid: object.1,
                 base: new_base,
+                offset,
                 fragments,
                 pending_mremap: Some(token),
             },
@@ -25578,6 +26248,7 @@ mod shm_mremap_registry_tests {
             ipc_ns: object.0,
             shmid: object.1,
             base,
+            offset: 0,
             fragments,
             pending_mremap: None,
         };
@@ -25652,6 +26323,27 @@ mod shm_mremap_registry_tests {
                 .is_some_and(|segment| segment.nattch == 2 && segment.lpid == 77);
             if !committed || !accounted {
                 return Err("commit did not publish and account one destination attachment");
+            }
+            // An alias of the second page shows the second page of the segment.
+            // SAFETY: as above.
+            let middle = unsafe {
+                shm_prepare_mremap_shared_alias_locked(
+                    AS_KEY,
+                    TARGET + 0x1000,
+                    0x1000,
+                    TARGET + 0x10_0000,
+                    77,
+                )
+            }
+            .map_err(|_| "prepare rejected the second page as a source")?;
+            middle.commit(false);
+            let source = shm_object_at(AS_KEY, SOURCE + 0x1008);
+            if source.map(|(_, offset)| offset) != Some(0x1008)
+                || shm_object_at(AS_KEY, TARGET + 0x1008) != source
+                || shm_object_at(AS_KEY, TARGET + 0x10_0008) != source
+                || shm_object_at(AS_KEY, TARGET + 0x10_1008).is_some()
+            {
+                return Err("an alias does not show the byte of the segment that its source does");
             }
             Ok(())
         })();

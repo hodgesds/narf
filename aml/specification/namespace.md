@@ -129,7 +129,8 @@ takes back every object the table added. `table_load::installed_tables()`
 lists installed tables in order; `table_load::subscribe(hook)` registers the
 install handler and returns the tables installed before it (each install
 is reported exactly once). Loads are serialized; new `_Lxx`/`_Exx` methods
-get GPE handlers afterwards. `parse_namespace` marks every table unloaded
+get GPE handlers afterwards, and the platform enables their GPEs
+(`gpe::set_load_hook`, `gpe::update_all_gpes`). `parse_namespace` marks every table unloaded
 before it rebuilds, and installed tables stay installed.
 
 `acpi_scan::acpi_bus_scan()` enumerates the namespace once into the

@@ -1084,28 +1084,43 @@ pub fn task_in_cgroup_subtree(pid: Option<u64>, tid: u64, cgroup_id: u64) -> boo
     }
 }
 
+/// The id of the cgroup that thread `tid` of process `pid` has a place in,
+/// `None` before it was given one. Allocation-free, like
+/// [`task_in_cgroup_subtree`].
+pub fn placed_cgroup_id(pid: u64, tid: u64) -> Option<u64> {
+    let own = THREAD_CGROUP.lock().get(&tid).map(|cg| cg.ino);
+    own.or_else(|| TASK_CGROUP.lock().get(&pid).map(|cg| cg.ino))
+}
+
 /// The id of the cgroup thread `tid` of process `pid` runs in: Linux
 /// `cgroup_id(task_dfl_cgroup(current))`, the value `PERF_SAMPLE_CGROUP`
 /// renders. A task with no process, or one not placed yet, is in the
-/// root; 0 only before the root exists. Allocation-free like
-/// [`task_in_cgroup_subtree`]: the perf capture path calls it in IRQ
-/// context, so it must not clone or drop an `Arc`.
+/// root; 0 only before the root exists. It takes the membership locks, so
+/// perf's overflow interrupt reads the copy that [`PerfHooks::attach`] keeps
+/// instead.
 pub fn task_cgroup_id(pid: Option<u64>, tid: u64) -> u64 {
-    let root_id = || CGROUP_ROOT.get().map_or(0, |root| root.ino);
-    let Some(pid) = pid else {
-        return root_id();
-    };
-    {
-        let threads = THREAD_CGROUP.lock();
-        if let Some(cg) = threads.get(&tid) {
-            return cg.ino;
+    pid.and_then(|pid| placed_cgroup_id(pid, tid))
+        .or_else(root_cgroup_id)
+        .unwrap_or(0)
+}
+
+/// The id of the hierarchy's root, `None` before it exists.
+pub fn root_cgroup_id() -> Option<u64> {
+    CGROUP_ROOT.get().map(|root| root.ino)
+}
+
+/// The cgroup whose id is `id`, `None` once it is removed: Linux
+/// `cgroup_get_from_id`.
+pub fn cgroup_by_id(id: u64) -> Option<Arc<Cgroup>> {
+    let mut pending = Vec::from([CGROUP_ROOT.get()?.clone()]);
+    while let Some(cg) = pending.pop() {
+        if cg.ino == id {
+            return Some(cg);
         }
+        let children: Vec<Arc<Cgroup>> = cg.children.lock().values().cloned().collect();
+        pending.extend(children);
     }
-    let tasks = TASK_CGROUP.lock();
-    match tasks.get(&pid) {
-        Some(cg) => cg.ino,
-        None => root_id(),
-    }
+    None
 }
 
 /// The cgroup at cgroupfs-relative `path` (`""` or `"/"` is the root).
@@ -1311,6 +1326,7 @@ fn move_process(
         return Err(e.into());
     }
     Placed::Process.commit(pid, prev.as_ref(), dst)?;
+    perf_cgroup_attach(pid);
     #[cfg(feature = "cgroup-psi")]
     psi::publish(pid, Some(dst));
     freeze_on_move(
@@ -1320,13 +1336,6 @@ fn move_process(
     );
     if all_threads {
         migrate_process_threads(pid, dst);
-    }
-    // An explicit move to a different cgroup: one cgroup switch for the
-    // moved process's task. A same-cgroup write returned above, a failed
-    // move returned an error, and fork/boot inheritance goes through
-    // `place_forced` — none of those count.
-    if let Some(task) = narf_scheduler::cgroup::task_id_for_process(pid) {
-        narf_lib::perf::note_sw_event(task, narf_lib::perf::SW_CGROUP_SWITCHES);
     }
     if let Some(prev) = &prev {
         prev.notify_events();
@@ -1358,6 +1367,7 @@ fn try_place_forced(pid: u64, dst: &Arc<Cgroup>) -> bool {
         Err(NotMoved::Refused(FsError::NoSuchProcess)) => return true,
         Err(_) => return false,
     }
+    perf_cgroup_attach(pid);
     #[cfg(feature = "cgroup-psi")]
     psi::publish(pid, Some(dst));
     freeze_on_move(
@@ -1371,6 +1381,33 @@ fn try_place_forced(pid: u64, dst: &Arc<Cgroup>) -> bool {
     }
     dst.notify_events();
     true
+}
+
+// ── perf_event's view of the hierarchy ──────────────────────────────
+
+/// What Linux's `perf_event_cgrp_subsys` does when the hierarchy changes. The
+/// perf code sits above this crate and installs it. Both hooks run in task
+/// context, with no cgroup lock held.
+#[derive(Clone, Copy, Debug)]
+pub struct PerfHooks {
+    /// `perf_cgroup_css_online`: this cgroup was made.
+    pub css_online: fn(&Arc<Cgroup>),
+    /// `perf_cgroup_attach`: the thread `tid` (a process's first thread by its
+    /// pid) is in another cgroup from now on, or in its first one.
+    pub attach: fn(tid: u64),
+}
+
+static PERF_HOOKS: OnceLock<PerfHooks> = OnceLock::new();
+
+/// Install perf's hooks. The first ones stay.
+pub fn install_perf_hooks(hooks: PerfHooks) {
+    let _ = PERF_HOOKS.set(hooks);
+}
+
+fn perf_cgroup_attach(tid: u64) {
+    if let Some(hooks) = PERF_HOOKS.get() {
+        (hooks.attach)(tid);
+    }
 }
 
 // ── Lifecycle hooks called by the userspace crate ───────────────────
@@ -1456,14 +1493,13 @@ fn migrate_process_threads(pid: u64, dst: &Arc<Cgroup>) {
 }
 
 /// Move one thread into `dst`, from its own placement `src` if one is given and
-/// else from wherever it is. Returns whether the thread actually moved (false
-/// when it was already there) so the caller can count a real move.
+/// else from wherever it is.
 fn place_thread(
     tid: u64,
     tgid: u64,
     src: Option<&Arc<Cgroup>>,
     dst: &Arc<Cgroup>,
-) -> Result<bool, NotMoved> {
+) -> Result<(), NotMoved> {
     if tid == 0 {
         return Err(FsError::InvalidData.into());
     }
@@ -1480,7 +1516,7 @@ fn place_thread(
         if tgid != 0 {
             THREAD_TGID.lock().entry(tid).or_insert(tgid);
         }
-        return Ok(false);
+        return Ok(());
     }
     if let Some(old) = &previous {
         detach_chain(old, tid);
@@ -1492,6 +1528,7 @@ fn place_thread(
         return Err(error.into());
     }
     Placed::Thread.commit(tid, previous.as_ref(), dst)?;
+    perf_cgroup_attach(tid);
     if let Some(old) = &previous {
         old.notify_events();
     }
@@ -1506,7 +1543,7 @@ fn place_thread(
     };
     freeze_on_move(tid, was_frozen, dst);
     dst.notify_events();
-    Ok(true)
+    Ok(())
 }
 
 /// Ordinary CLONE_THREAD inheritance: the new Linux TID starts in the
@@ -1566,14 +1603,7 @@ fn attach_thread(
     if !Arc::ptr_eq(&threaded_domain(src), &threaded_domain(dst)) {
         return Err(FsError::Unsupported);
     }
-    if move_from_where_it_is(|| place_thread(child_tid, parent_tgid, None, dst))? {
-        // An explicit single-thread move to a different cgroup: one
-        // cgroup switch for the moved thread. Inheritance
-        // (`fork_thread_inherit`) goes through `place_thread` directly
-        // and never counts; a same-cgroup move returns false.
-        narf_lib::perf::note_sw_event(child_tid, narf_lib::perf::SW_CGROUP_SWITCHES);
-    }
-    Ok(())
+    move_from_where_it_is(|| place_thread(child_tid, parent_tgid, None, dst))
 }
 
 /// The kernel's own [`clone_into`] of a thread, by the cgroupfs-relative
@@ -1918,8 +1948,9 @@ pub fn proc_cgroups() -> Vec<u8> {
     s.into_bytes()
 }
 
-/// Absolute path of a cgroup within the hierarchy (`/` for root).
-fn cgroup_path(cg: &Arc<Cgroup>) -> String {
+/// Absolute path of a cgroup within the hierarchy (`/` for root): Linux
+/// `cgroup_path`.
+pub fn cgroup_path(cg: &Arc<Cgroup>) -> String {
     let parts = cgroup_components(cg);
     if parts.is_empty() {
         return "/".to_string();
@@ -2188,7 +2219,7 @@ fn write_thread(dst: &Arc<Cgroup>, tid: u64, mover: &Mover) -> Result<(), FsErro
         // `cgroup.procs` write of an unplaced pid is.
         THREAD_TGID.lock().get(&tid).copied().unwrap_or(tid)
     };
-    let thread_moved = move_from_where_it_is(|| {
+    move_from_where_it_is(|| {
         let src = if tgid == tid {
             cgroup_of(tid)
         } else {
@@ -2200,16 +2231,11 @@ fn write_thread(dst: &Arc<Cgroup>, tid: u64, mover: &Mover) -> Result<(), FsErro
             return Err(FsError::Unsupported.into());
         }
         if tgid == tid {
-            // Counts its own cgroup switch.
-            move_process(tid, &src, dst, false).map(|()| false)
+            move_process(tid, &src, dst, false)
         } else {
             place_thread(tid, tgid, Some(&src), dst)
         }
-    })?;
-    if thread_moved {
-        narf_lib::perf::note_sw_event(tid, narf_lib::perf::SW_CGROUP_SWITCHES);
-    }
-    Ok(())
+    })
 }
 
 fn render_core(cg: &Arc<Cgroup>, f: CoreFile) -> String {
@@ -3276,6 +3302,10 @@ impl DirOps for CgroupDir {
             }
             let child = Cgroup::new_child(name.to_string(), self.cg.clone(), creator);
             children.insert(name.to_string(), child.clone());
+            drop(children);
+            if let Some(hooks) = PERF_HOOKS.get() {
+                (hooks.css_online)(&child);
+            }
             Ok(Arc::new(CgroupDir { cg: child }) as Arc<dyn DirOps>)
         })
     }
