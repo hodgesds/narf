@@ -1820,6 +1820,9 @@ fn pm_suspend_target(wow_allowed: bool) -> Result<(), narf_power::device_pm::Dev
     Ok(())
 }
 
+/// The longest wait of a WoW suspend for a frame in flight. This path cannot
+/// sleep.
+const WOW_FLUSH_MS: u64 = 20;
 /// `wow.c::ath9k_suspend` for an armed WoW configuration on an associated
 /// station: the disassociate/deauthenticate patterns (slots 0/1), the
 /// user patterns (slots 2..), the interrupt switch to BMISS
@@ -1845,6 +1848,8 @@ fn wow_suspend(o: &mut Owner) -> Result<bool, narf_power::device_pm::DeviceSuspe
         magic_pkt: config.magic_packet,
         n_patterns: config.patterns.len() as u8,
     });
+    let flushed = narf_time::Deadline::after_ms(WOW_FLUSH_MS);
+    radio.wow_flush(|| flushed.expired());
     let Some(bssid) = radio.wow_admissible() else {
         return Ok(false);
     };

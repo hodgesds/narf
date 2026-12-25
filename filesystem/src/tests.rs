@@ -6397,6 +6397,146 @@ fn smoke_fs_fuse_mutations() -> TestResult {
 }
 kernel_test_in!("filesystem", smoke_fs_fuse_mutations);
 
+/// `fuse_create_open`: FUSE_CREATE carries the mode of the new file and flags
+/// that make it, and no FUSE_SETATTR follows it. The owner is the server's to
+/// give.
+fn smoke_fs_fuse_create_sends_the_mode() -> TestResult {
+    use crate::fuse::{
+        pod_as_bytes, pod_from_bytes, FuseAttr, FuseCreateIn, FuseEntryOut, FuseInHeader,
+        FuseOpcode, FuseOpenOut,
+    };
+    use crate::fuse_conn::{FuseConnection, FuseFs};
+    use crate::FsInstance;
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    static OUTCOME: AtomicU8 = AtomicU8::new(0);
+    static SETATTRS: AtomicU8 = AtomicU8::new(0);
+    OUTCOME.store(0, Ordering::Relaxed);
+    SETATTRS.store(0, Ordering::Relaxed);
+
+    fn answer(request: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+        let header: FuseInHeader = pod_from_bytes(request)?;
+        if header.opcode != FuseOpcode::Create as u32 {
+            if header.opcode == FuseOpcode::Setattr as u32 {
+                SETATTRS.fetch_add(1, Ordering::Relaxed);
+            }
+            // -EPERM
+            return Some(fuse_reply(header.unique, -1, &[]));
+        }
+        let body = request.get(core::mem::size_of::<FuseInHeader>()..)?;
+        let input: FuseCreateIn = pod_from_bytes(body)?;
+        // O_RDWR | O_CREAT | O_EXCL
+        if input.flags != 0o302 {
+            return Some(fuse_reply(header.unique, -22, &[]));
+        }
+        let mut out = pod_as_bytes(&FuseEntryOut {
+            nodeid: 4,
+            generation: 1,
+            attr: FuseAttr {
+                ino: 4,
+                mode: input.mode,
+                nlink: 1,
+                uid: 77,
+                gid: 78,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        out.extend_from_slice(&pod_as_bytes(&FuseOpenOut {
+            fh: 1,
+            ..Default::default()
+        }));
+        Some(fuse_reply(header.unique, 0, &out))
+    }
+
+    let conn = Arc::new(FuseConnection::new());
+    let fs = Arc::new(FuseFs::new("fuse-create", Arc::clone(&conn)));
+    narf_scheduler::__reset_queues_for_test();
+    spawn_fuse_daemon_with(conn, &OUTCOME, answer);
+    narf_scheduler::spawn(async move {
+        let made = fs.root().create_with_attrs("new", 0o600, 1000, 1000).await;
+        let right = matches!(
+            made,
+            Ok(file) if file.owners() == (77, 78) && file.stat().mode.perms == 0o600
+        );
+        OUTCOME.store(if right { 1 } else { 2 }, Ordering::Relaxed);
+    });
+    narf_scheduler::run_until_empty();
+    if OUTCOME.load(Ordering::Relaxed) != 1 {
+        return TestResult::Fail("the new file has another mode than FUSE_CREATE was to ask for");
+    }
+    if SETATTRS.load(Ordering::Relaxed) != 0 {
+        return TestResult::Fail("a FUSE_SETATTR followed the FUSE_CREATE");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_create_sends_the_mode);
+
+/// `fuse_atomic_open`: a server without FUSE_CREATE is asked for one once, and
+/// makes its files with FUSE_MKNOD.
+fn smoke_fs_fuse_server_without_create_gets_mknod() -> TestResult {
+    use crate::fuse::{
+        pod_as_bytes, pod_from_bytes, FuseAttr, FuseEntryOut, FuseInHeader, FuseMknodIn, FuseOpcode,
+    };
+    use crate::fuse_conn::{FuseConnection, FuseFs};
+    use crate::FsInstance;
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    static OUTCOME: AtomicU8 = AtomicU8::new(0);
+    static CREATES: AtomicU8 = AtomicU8::new(0);
+    OUTCOME.store(0, Ordering::Relaxed);
+    CREATES.store(0, Ordering::Relaxed);
+
+    fn answer(request: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+        let header: FuseInHeader = pod_from_bytes(request)?;
+        if header.opcode == FuseOpcode::Create as u32 {
+            CREATES.fetch_add(1, Ordering::Relaxed);
+        }
+        if header.opcode != FuseOpcode::Mknod as u32 {
+            // -ENOSYS
+            return Some(fuse_reply(header.unique, -38, &[]));
+        }
+        let body = request.get(core::mem::size_of::<FuseInHeader>()..)?;
+        let input: FuseMknodIn = pod_from_bytes(body)?;
+        let out = pod_as_bytes(&FuseEntryOut {
+            nodeid: 4,
+            generation: 1,
+            attr: FuseAttr {
+                ino: 4,
+                mode: input.mode,
+                nlink: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        Some(fuse_reply(header.unique, 0, &out))
+    }
+
+    let conn = Arc::new(FuseConnection::new());
+    let fs = Arc::new(FuseFs::new("fuse-mknod", Arc::clone(&conn)));
+    narf_scheduler::__reset_queues_for_test();
+    spawn_fuse_daemon_with(conn, &OUTCOME, answer);
+    narf_scheduler::spawn(async move {
+        let mut right = true;
+        for name in ["first", "second"] {
+            let made = fs.root().create_with_attrs(name, 0o4640, 0, 0).await;
+            right &= matches!(made, Ok(file) if file.stat().mode.perms == 0o4640);
+        }
+        OUTCOME.store(if right { 1 } else { 2 }, Ordering::Relaxed);
+    });
+    narf_scheduler::run_until_empty();
+    if OUTCOME.load(Ordering::Relaxed) != 1 {
+        return TestResult::Fail("a server without FUSE_CREATE made no file");
+    }
+    if CREATES.load(Ordering::Relaxed) != 1 {
+        return TestResult::Fail("FUSE_CREATE was sent again after ENOSYS");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_server_without_create_gets_mknod);
+
 /// A too-small `/dev/fuse` daemon buffer returns EINVAL-shaped
 /// `InvalidData` without consuming or truncating the queued request.
 fn smoke_fs_fuse_short_read_preserves_request() -> TestResult {

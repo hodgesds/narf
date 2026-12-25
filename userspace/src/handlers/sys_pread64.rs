@@ -52,6 +52,7 @@ pub(crate) fn sys_pread64(ctx: &mut dyn TrapContext) {
         Err(errno) if handler_sys_read::waits_for_message(&endpoint, errno) => {
             handler_sys_read::wait_for_message(ctx, &endpoint);
         }
+        Err(narf_lib::errno::ERESTARTSYS) => handler_sys_read::restart_read(ctx),
         Err(errno) => ctx.set_return(errno_ret(errno)),
     }
 }
@@ -59,7 +60,7 @@ pub(crate) fn sys_pread64(ctx: &mut dyn TrapContext) {
 /// `vfs_read(file, buf, count, &pos)` with a position of the caller's own:
 /// everything after `ksys_pread64`'s FMODE_PREAD test. An `io_submit(2)`
 /// PREAD is the same transfer, so it runs here too. The result is the bytes
-/// read or a positive errno.
+/// read or a positive errno; `ERESTARTSYS` is the caller's to act on.
 pub(super) fn read_at(
     endpoint: &super::CopyFdEndpoint,
     ptr: u64,
@@ -127,6 +128,9 @@ pub(super) fn read_at(
             }
             Err(narf_filesystem::FsError::WouldBlock) if total == 0 => {
                 return Err(EAGAIN);
+            }
+            Err(narf_filesystem::FsError::Restart) if total == 0 => {
+                return Err(narf_lib::errno::ERESTARTSYS);
             }
             Err(narf_filesystem::FsError::WouldBlock) => break,
             Err(error) => {

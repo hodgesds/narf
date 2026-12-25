@@ -54,6 +54,19 @@ pub(super) fn park_blocking_read(
     )
 }
 
+/// End a read that a signal or the freezer stopped before it had anything
+/// ([`narf_filesystem::FsError::Restart`], Linux's `-ERESTARTSYS`): the
+/// task freezes here if it has to (`try_to_freeze` in `get_signal`), and
+/// the call runs again from its original arguments, unless a handler
+/// without `SA_RESTART` makes it `-EINTR` on the way out
+/// ([`restart_interrupted_syscall`]).
+pub(super) fn restart_read(ctx: &mut dyn TrapContext) {
+    if let Some(uctx) = crate::user_task::current_user_task() {
+        crate::user_task::refrigerator(uctx);
+    }
+    restart_interrupted_syscall(ctx, crate::user_task::SYSCALL_RESTART_SYS);
+}
+
 pub(super) enum TransactionalReadError {
     WouldBlock,
     User(u64),
@@ -677,6 +690,11 @@ pub(crate) fn sys_read(ctx: &mut dyn TrapContext) {
                 return;
             }
             Err(narf_filesystem::FsError::WouldBlock) => break,
+            Err(narf_filesystem::FsError::Restart) if total == 0 => {
+                drop(_position_guard);
+                restart_read(ctx);
+                return;
+            }
             Err(error) => {
                 if total == 0 {
                     ctx.set_return(errno_ret(copy_fs_errno(error)));

@@ -202,7 +202,12 @@ fn build(
     if queue.data() && (sequence.is_none() || frame[0] == 0x88) {
         super::protection::descriptor(&mut descriptor, frame.len(), rts_threshold);
     }
-    let tid = if frame[0] == 0x88 { frame[24] & 7 } else { 0 };
+    let tid = match frame[0] {
+        0x88 => frame[24] & 7,
+        // The Null frame of a connection poll has priority 7.
+        0x48 | 0xc8 if queue == format::Queue::Voice => 7,
+        _ => 0,
+    };
     let qsel = usb::tx_qsel(frame, tid).ok_or(Error::Packet)?;
     let w1 = u32::from_le_bytes(descriptor[4..8].try_into().unwrap());
     let w1 =

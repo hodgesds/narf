@@ -432,10 +432,7 @@ pub fn create(
     mtu: Option<u32>,
     ifindex: u32,
 ) -> Result<String, i32> {
-    let pattern = name.unwrap_or("wg%d");
-    if !pattern.contains("%d") && crate::iface::lookup_in(net_ns_id, pattern).is_some() {
-        return Err(EEXIST);
-    }
+    let pattern = name.unwrap_or("wireguard%d");
     ensure_notifier();
     let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
     // A locally administered address no one else uses; NARF's stack is

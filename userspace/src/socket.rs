@@ -10680,6 +10680,8 @@ impl SocketFile {
                     return SocketOpResult::Err(SockError::InvalidArg);
                 }
                 let bytes = name.as_bytes();
+                // `sock_getbindtodevice`: a name in an array of IFNAMSIZ.
+                let bytes = &bytes[..bytes.len().min(IFNAMSIZ - 1)];
                 buf[..bytes.len()].copy_from_slice(bytes);
                 buf[bytes.len()] = 0;
                 SocketOpResult::OptValue { n: bytes.len() + 1 }
