@@ -349,8 +349,11 @@ an interpreted program reports length zero. The caller supplies capacities in
 `xlated_prog_len` / `jited_prog_len`; each buffer receives at most that prefix,
 while both returned lengths report the complete images. Zero capacity performs
 a sizing query without touching its pointer, and a non-zero copy to an invalid
-pointer returns `EFAULT`. The syscall-wide privileged BPF credential gate also
-guards native dumps, which can contain resolved kernel addresses.
+pointer returns `EFAULT`. A native dump can contain resolved kernel addresses,
+so it is copied only where the `/proc/kallsyms` policy shows those to the opener
+of the descriptor (Linux `bpf_dump_raw_ok`, by the credential that loaded the
+program or opened it by id or pin), whoever asks; otherwise `jited_prog_insns`
+returns zero, with the length still reported and no error.
 
 ### 3.8 Program tags
 
@@ -788,6 +791,13 @@ uninitialised) into room reserved behind each message
 `narf_net::skmsg::PsockProg`; `BpfProg::run_hook` is the run path, and
 raw-context execution and `BPF_PROG_TEST_RUN` refuse both program types.
 
+### 3.22 Memory cgroup charge
+
+A map (its footprint) and a program (its object and instructions, in whole
+pages) are charged to the memory cgroup of the task that makes them until they
+go, whichever task drops them. Past `memory.max` the call is `ENOMEM`
+(`MapError::NoMemory`, `LoadError::NoMemory`), before a program is verified.
+
 ## 4. Invariants
 
 Numbered for cross-reference from PR safety arguments. **This subsystem touches
@@ -899,6 +909,10 @@ Each refusal is `EPERM`. The commands about ids check their attributes first: a
 capability is asked at load and not at attach: attaching takes the program's
 descriptor. `PERF_EVENT_IOC_SET_BPF` takes only the types that see the
 system's events, `RAW_TRACEPOINT` and `TRACING`; another is `EINVAL`.
+
+`prog::set_unload_hook(fn(&BpfProg))` installs what is called with a program when
+its last reference goes, wherever that is; perf events hear of an unloaded program
+through it.
 
 **4.11 — The verifier fails closed.** Any construct it cannot prove safe is
 rejected. `VerifyError` carries an instruction index wherever one exists.

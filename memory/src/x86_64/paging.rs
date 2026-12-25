@@ -900,6 +900,37 @@ pub unsafe fn unmap_kernel_pages(
     removed
 }
 
+/// Leaves cleared per `pt_lock` hold in [`unmap_kernel_range`]: one page
+/// table's worth.
+const KERNEL_RANGE_CHUNK: u64 = 512;
+
+/// Unmap `pages` kernel leaves from `base` in `root` with one invalidation of
+/// the whole range on every online CPU: Linux `vunmap_range`, or
+/// `apply_to_page_range` and one `flush_tlb_kernel_range`, for an owner that
+/// has its own list of the frames and frees them once this returns. Absent
+/// leaves are skipped. Returns the number of leaves removed.
+///
+/// # Safety
+/// `root` is the live kernel root; the range was mapped by the caller, holds
+/// no global leaf, and nothing references it any more.
+pub unsafe fn unmap_kernel_range(root: PhysAddr, base: VirtAddr, pages: u64) -> u64 {
+    let mut removed = 0;
+    let mut done = 0u64;
+    while done < pages {
+        let n = (pages - done).min(KERNEL_RANGE_CHUNK);
+        let chunk = VirtAddr::new(base.raw() + done * 4096);
+        // SAFETY: forwarded caller contract; the invalidation of the range
+        // follows the last chunk, before the caller can reuse a frame.
+        removed += unsafe { unmap_4kb_range_unflushed(root, chunk, n) }.unwrap_or(0);
+        done += n;
+    }
+    if removed != 0 {
+        // SAFETY: CPL=0; every leaf of the range was cleared above.
+        unsafe { invlpg_global_range(base, pages) };
+    }
+    removed
+}
+
 /// Leaves per page-table lock hold in [`unmap_kernel_pages`]. Bounded so that
 /// the lock is not held for long and the frame buffer stays small.
 pub const KERNEL_UNMAP_BATCH: usize = 32;

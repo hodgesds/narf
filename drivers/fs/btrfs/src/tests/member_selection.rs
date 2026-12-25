@@ -241,6 +241,86 @@ kernel_test_in!(
     smoke_btrfs_member_behind_a_commit_follows_the_newer_one
 );
 
+/// A disk on a bus that a user plugs disks into.
+#[derive(Debug)]
+struct Plugged(Disk);
+
+impl BlockDeviceSync for Plugged {
+    fn lba_size(&self) -> u32 {
+        self.0.lba_size()
+    }
+    fn capacity(&self) -> u64 {
+        self.0.capacity()
+    }
+    fn read(&self, lba: u64, n: u16, out: &mut [u8]) -> Result<(), narf_block::BlockIoError> {
+        self.0.read(lba, n, out)
+    }
+    fn write(&self, lba: u64, n: u16, data: &[u8]) -> Result<(), narf_block::BlockIoError> {
+        self.0.write(lba, n, data)
+    }
+    fn topology(&self) -> narf_block::BlockTopology {
+        narf_block::BlockTopology {
+            external: true,
+            ..Default::default()
+        }
+    }
+}
+
+/// An external disk is a member of a filesystem on an internal one at the
+/// commit the internal disk has, and does not bring a newer one. A mount that
+/// names the external disk goes by it.
+fn external_disk_follows_the_named_one() -> Result<(), &'static str> {
+    // `old` is `two` as it was before the last commit.
+    let ([one, two, old], newest) = replaced_set()?;
+    let external: Arc<dyn BlockDeviceSync> = Arc::new(Plugged(one));
+    let (two, old) = (as_source(&two), as_source(&old));
+    let mount = |set: [&Arc<dyn BlockDeviceSync>; 2]| {
+        let devices = set.iter().map(|&disk| SyncBlock::new(disk.clone()));
+        match poll_once(BtrfsVolume::mount_devices(
+            devices.collect(),
+            DomainId::DRIVER_0,
+        )) {
+            Some(Ok(vol)) => Ok(vol),
+            _ => Err("the set did not mount"),
+        }
+    };
+    let on = |vol: &Volume, disks: &[&Arc<dyn BlockDeviceSync>]| {
+        let members = vol.member_devices();
+        members.len() == disks.len()
+            && members
+                .iter()
+                .zip(disks)
+                .all(|(member, &disk)| Arc::ptr_eq(&member.0, disk))
+    };
+
+    let vol = mount([&old, &external])?;
+    if !on(&vol, &[&old]) || vol.superblock().generation >= newest {
+        return Err("an external disk decided which commit is mounted");
+    }
+    if vol.supports_writes() {
+        return Err("a filesystem with a member left out mounted writable");
+    }
+    drop(vol);
+    let vol = mount([&two, &external])?;
+    if !on(&vol, &[&external, &two]) || !vol.supports_writes() {
+        return Err("an external member at the same commit was left out");
+    }
+    drop(vol);
+    let vol = mount([&external, &old])?;
+    if !on(&vol, &[&external, &old]) || vol.superblock().generation != newest {
+        return Err("the named external disk's commit was not mounted");
+    }
+    Ok(())
+}
+
+fn smoke_btrfs_external_disk_follows_the_named_one() -> TestResult {
+    verdict(external_disk_follows_the_named_one())
+}
+kernel_test_in!(
+    "drivers/fs/btrfs/members",
+    smoke_btrfs_external_disk_follows_the_named_one
+);
+
 /// The two members of a filesystem, the disk that the second replaced, and the
 /// generation of the commit that disk has missed.
 fn replaced_set() -> Result<([Disk; 3], u64), &'static str> {
@@ -438,6 +518,70 @@ fn smoke_btrfs_registered_again_is_the_same_disk() -> TestResult {
 kernel_test_in!(
     "drivers/fs/btrfs/members",
     smoke_btrfs_registered_again_is_the_same_disk
+);
+
+/// A disk that `btrfs device remove` took out of a mounted filesystem is no
+/// member any more: its superblocks are gone, and a mount that names it fails
+/// although it sits where the member sat.
+fn removed_disk_is_no_member() -> Result<(), &'static str> {
+    settle_unmounts()?;
+    let disks = writable_sparse_devices(FIXTURE_RAID1);
+    let third = blank_writable(disks[0].total);
+    {
+        let vol = mount_writable_devices(&disks).map_err(|_| "the filesystem did not mount")?;
+        if !matches!(
+            poll_once(vol.add_device(SyncBlock::new(as_source(&third)))),
+            Some(Ok(3))
+        ) || !matches!(poll_once(vol.sync_to_disk()), Some(Ok(())))
+        {
+            return Err("a third disk was not added");
+        }
+    }
+    let register = || {
+        narf_block::register_block_device_with_identity(
+            REMOVED,
+            as_source(&third),
+            DiskIdentity {
+                transport: "test",
+                bus_path: "0000:ff:1f.6".into(),
+                serial: "C".into(),
+                ..Default::default()
+            },
+        );
+        narf_block::find_block_device(REMOVED).ok_or("the test disk is not registered")
+    };
+    let named = register()?;
+    let source = as_source(&disks[0]);
+    let devices = [&source, &as_source(&disks[1]), &named]
+        .map(|disk| SyncBlock::new(disk.clone()))
+        .to_vec();
+    let vol = poll_once(crate::registry::mount(&source, devices, None, false))
+        .and_then(Result::ok)
+        .ok_or("the three disks did not mount")?;
+    let member = mount_shared(&named).map_err(|_| "a member gave no view")?;
+    if !Arc::ptr_eq(vol.core(), member.core()) {
+        return Err("a member got an instance of its own");
+    }
+    drop(member);
+    if !matches!(poll_once(vol.remove_device(3)), Some(Ok(()))) {
+        return Err("the third disk was not removed");
+    }
+    if mount_shared(&register()?).is_ok() {
+        return Err("a removed disk mounted as the filesystem it left");
+    }
+    Ok(())
+}
+
+const REMOVED: &str = "btrfs-removed0";
+
+fn smoke_btrfs_removed_disk_is_no_member() -> TestResult {
+    let result = removed_disk_is_no_member();
+    narf_block::unregister_block_device(REMOVED);
+    verdict(result)
+}
+kernel_test_in!(
+    "drivers/fs/btrfs/members",
+    smoke_btrfs_removed_disk_is_no_member
 );
 
 /// One NVMe namespace registered once per path is one disk: a mount through
