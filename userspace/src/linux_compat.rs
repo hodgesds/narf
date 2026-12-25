@@ -383,6 +383,11 @@ impl MemFdFile {
         self.seals.load(Ordering::Acquire)
     }
 
+    /// Whether it is a file of `secretmem`, not of tmpfs.
+    fn is_secret(&self) -> bool {
+        self.xattrs.is_none()
+    }
+
     fn xattrs(&self) -> Result<&MemFdXattrs, FsError> {
         self.xattrs.as_ref().ok_or(FsError::Unsupported)
     }
@@ -445,8 +450,26 @@ impl FileOps for MemFdFile {
             ctime_ns: file.ctime_ns,
             mtime_ns: file.mtime_ns,
             has_times: file.has_times,
+            flags: file.flags.filter(|_| !self.is_secret()),
+            statx_flags: if self.is_secret() {
+                0
+            } else {
+                file.statx_flags
+            },
             ..self.inode.attrs()
         }
+    }
+
+    fn inode_flags(&self) -> u32 {
+        self.file.inode_flags()
+    }
+
+    /// `shmem_fileattr_set`, which a file of `secretmem` does not have.
+    fn fileattr_set<'a>(&'a self, attr: narf_filesystem::FileAttr) -> FsFuture<'a, ()> {
+        if self.is_secret() {
+            return Box::pin(async { Err(FsError::Unsupported) });
+        }
+        self.file.fileattr_set(attr)
     }
 
     fn set_times_async<'a>(

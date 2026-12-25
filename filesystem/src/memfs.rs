@@ -39,7 +39,7 @@ use crate::posix_acl::{
     AclType, PosixAcl, XATTR_NAME_POSIX_ACL_ACCESS, XATTR_NAME_POSIX_ACL_DEFAULT,
 };
 use crate::{
-    CacheStat, DirEntry, DirOps, FileOps, FileType, FsDqBlk, FsDqInfo, FsError, FsFuture,
+    CacheStat, DirEntry, DirOps, FileAttr, FileOps, FileType, FsDqBlk, FsDqInfo, FsError, FsFuture,
     FsInstance, FsStat, InodeAttrs, Mode, QuotaKind, Stat, WallNs, IIF_BGRACE, IIF_FLAGS,
     IIF_IGRACE, QIF_ALL, QIF_BLIMITS, QIF_BTIME, QIF_ILIMITS, QIF_INODES, QIF_ITIME, QIF_SPACE,
 };
@@ -1886,6 +1886,31 @@ impl FileData {
     }
 }
 
+/// `SHMEM_FL_USER_MODIFIABLE`: the flags that a tmpfs inode can have.
+const SHMEM_FL_USER_MODIFIABLE: u32 =
+    crate::FS_IMMUTABLE_FL | crate::FS_APPEND_FL | crate::FS_NODUMP_FL | crate::FS_NOATIME_FL;
+/// `SHMEM_FL_INHERITED`: those that a new inode gets from its directory.
+const SHMEM_FL_INHERITED: u32 = crate::FS_NODUMP_FL | crate::FS_NOATIME_FL;
+/// Those that `shmem_getattr` reports.
+const SHMEM_STATX_FL: u32 = crate::FS_IMMUTABLE_FL | crate::FS_APPEND_FL | crate::FS_NODUMP_FL;
+
+/// `shmem_fileattr_set`.
+fn store_fileattr(flags: &AtomicU32, times: &Times, attr: FileAttr) -> Result<(), FsError> {
+    if attr.has_fsx() || attr.flags & !SHMEM_FL_USER_MODIFIABLE != 0 {
+        return Err(FsError::OperationNotSupported);
+    }
+    flags
+        .compare_exchange(
+            attr.old_flags,
+            attr.flags,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .map_err(|_| FsError::TryAgain)?;
+    times.touch_ctime();
+    Ok(())
+}
+
 /// In-memory file: a sparse, page-indexed byte buffer behind a lock, plus
 /// per-node DAC metadata (low-9 permission bits + owner uid/gid).
 struct MemFile {
@@ -1910,7 +1935,7 @@ struct MemFile {
     /// explicitly through `FileOps::set_times` (utimensat/utime/utimes);
     /// ctime moves with every metadata change; atime follows relatime.
     times: Times,
-    /// `chattr` flags (`FS_IMMUTABLE_FL` / `FS_APPEND_FL`). One more
+    /// `chattr` flags ([`SHMEM_FL_USER_MODIFIABLE`]). One more
     /// `AtomicU32` per node, and the same reasoning as the DAC atoms
     /// above: a lock here would cost more than the field is worth.
     iflags: AtomicU32,
@@ -1937,6 +1962,13 @@ struct MemFile {
 }
 
 impl MemFile {
+    /// `touch_atime`, but not with `chattr +A` (`atime_needs_update`).
+    fn accessed(&self) {
+        if self.iflags.load(Ordering::Acquire) & crate::FS_NOATIME_FL == 0 {
+            self.times.touch_atime();
+        }
+    }
+
     /// Mint a `MemFile` with default perms (0o666) and owner (0, 0).
     /// The filesystem instance this inode belongs to — NARF's `inode->i_sb`.
     /// Compared by `Arc` identity, never dereferenced for the comparison.
@@ -2428,7 +2460,7 @@ impl FileOps for MemFile {
         // physical retain and excludes truncate, hole punch and replacement.
         let pin = unsafe { narf_memory::address_space::UserPagePin::retain_ram(phys) };
         drop(data);
-        self.times.touch_atime();
+        self.accessed();
         Ok(Some(crate::pipe_buffer::SplicePage::new(pin, within, len)))
     }
 
@@ -2456,7 +2488,7 @@ impl FileOps for MemFile {
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         // `file_accessed()` -> `touch_atime()` on every read; the relatime
         // test inside keeps a warm read loop from restamping the inode.
-        self.times.touch_atime();
+        self.accessed();
         Box::pin(async move { Ok(self.data.lock().read(offset, buf)) })
     }
 
@@ -2491,11 +2523,17 @@ impl FileOps for MemFile {
         self.linkable.store(false, Ordering::Relaxed);
     }
 
+    fn fileattr_set<'a>(&'a self, attr: FileAttr) -> FsFuture<'a, ()> {
+        let set = store_fileattr(&self.iflags, &self.times, attr);
+        Box::pin(async move { set })
+    }
+
     fn set_inode_flags(&self, flags: u32) -> Result<(), FsError> {
-        self.iflags.store(flags, Ordering::Release);
-        // `vfs_fileattr_set` ends at `inode_set_ctime_current`.
-        self.times.touch_ctime();
-        Ok(())
+        let attr = FileAttr {
+            old_flags: self.inode_flags(),
+            ..FileAttr::from_flags(flags)
+        };
+        store_fileattr(&self.iflags, &self.times, attr)
     }
 
     fn inode_attrs(&self) -> InodeAttrs {
@@ -2507,6 +2545,8 @@ impl FileOps for MemFile {
             mtime_ns: self.times.mtime(),
             has_times: true,
             tracked: true,
+            flags: Some(self.inode_flags()),
+            statx_flags: SHMEM_STATX_FL,
         }
     }
 
@@ -2945,6 +2985,8 @@ struct MemSymlink {
     uid: AtomicU32,
     gid: AtomicU32,
     times: Times,
+    /// `chattr` flags, from the directory ([`SHMEM_FL_INHERITED`]).
+    iflags: u32,
     xattrs: Xattrs,
 }
 
@@ -2957,6 +2999,10 @@ impl fmt::Debug for MemSymlink {
 }
 
 impl FileOps for MemSymlink {
+    fn inode_flags(&self) -> u32 {
+        self.iflags
+    }
+
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -3022,6 +3068,8 @@ impl FileOps for MemSymlink {
             mtime_ns: self.times.mtime(),
             has_times: true,
             tracked: true,
+            flags: Some(self.iflags),
+            statx_flags: SHMEM_STATX_FL,
         }
     }
 
@@ -3058,6 +3106,8 @@ struct MemSpecial {
     uid: AtomicU32,
     gid: AtomicU32,
     times: Times,
+    /// `chattr` flags, from the directory ([`SHMEM_FL_INHERITED`]).
+    iflags: u32,
     xattrs: Xattrs,
 }
 
@@ -3072,6 +3122,10 @@ impl fmt::Debug for MemSpecial {
 }
 
 impl FileOps for MemSpecial {
+    fn inode_flags(&self) -> u32 {
+        self.iflags
+    }
+
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -3140,6 +3194,8 @@ impl FileOps for MemSpecial {
             mtime_ns: self.times.mtime(),
             has_times: true,
             tracked: true,
+            flags: Some(self.iflags),
+            statx_flags: SHMEM_STATX_FL,
         }
     }
 
@@ -3172,10 +3228,16 @@ struct MemFifo {
     node: Arc<crate::fifo::FifoNode>,
     _inode_lease: InodeLease,
     times: Times,
+    /// `chattr` flags, from the directory ([`SHMEM_FL_INHERITED`]).
+    iflags: u32,
     xattrs: Xattrs,
 }
 
 impl FileOps for MemFifo {
+    fn inode_flags(&self) -> u32 {
+        self.iflags
+    }
+
     fn ino(&self) -> u64 {
         self.node.ino()
     }
@@ -3226,6 +3288,8 @@ impl FileOps for MemFifo {
             mtime_ns: self.times.mtime(),
             has_times: true,
             tracked: true,
+            flags: Some(self.iflags),
+            statx_flags: SHMEM_STATX_FL,
         }
     }
 
@@ -3500,6 +3564,8 @@ struct MemDir {
     uid: AtomicU32,
     gid: AtomicU32,
     times: Times,
+    /// `chattr` flags ([`SHMEM_FL_USER_MODIFIABLE`]).
+    iflags: AtomicU32,
     /// Whether this directory carries a `system.posix_acl_access`. Read on
     /// every create and delete in this directory (`may_create`/
     /// `may_delete` need the ACL), so it is a byte rather than a lookup
@@ -3545,6 +3611,11 @@ impl MemDir {
             AclType::Default => (XATTR_NAME_POSIX_ACL_DEFAULT, &self.has_default_acl),
         };
         flag.store(self.xattrs.raw_get(name).is_some(), Ordering::Release);
+    }
+
+    /// The flags of what is made in this directory.
+    fn inherited_flags(&self) -> u32 {
+        self.iflags.load(Ordering::Acquire) & SHMEM_FL_INHERITED
     }
 
     /// Record that a subdirectory appeared or disappeared, so `st_nlink`
@@ -3925,6 +3996,7 @@ impl DirOps for MemDir {
                 return Err(FsError::Busy);
             }
             let f = Arc::new(MemFile::new(&self.superblock, &[])?);
+            f.iflags.store(self.inherited_flags(), Ordering::Relaxed);
             g.insert(name.to_string(), Entry::File(Arc::clone(&f)))?;
             drop(g);
             self.touch_dir_mtime();
@@ -3952,6 +4024,7 @@ impl DirOps for MemDir {
                 uid,
                 gid,
             )?);
+            f.iflags.store(self.inherited_flags(), Ordering::Relaxed);
             g.insert(name.to_string(), Entry::File(Arc::clone(&f)))?;
             Ok(f as Arc<dyn FileOps>)
         })
@@ -3981,6 +4054,7 @@ impl DirOps for MemDir {
                 return Err(FsError::Busy);
             }
             let f = Arc::new(MemFile::new_socket(&self.superblock, perms, uid, gid)?);
+            f.iflags.store(self.inherited_flags(), Ordering::Relaxed);
             g.insert(name.to_string(), Entry::File(Arc::clone(&f)))?;
             Ok(f as Arc<dyn FileOps>)
         })
@@ -4017,6 +4091,7 @@ impl DirOps for MemDir {
                     node: Arc::new(crate::fifo::FifoNode::new(alloc_ino(), DEFAULT_PERMS)),
                     _inode_lease: self.superblock.reserve_inode(0, 0)?,
                     times: Times::now(),
+                    iflags: self.inherited_flags(),
                     xattrs: Xattrs::new(),
                 });
                 g.insert(name.to_string(), Entry::Fifo(Arc::clone(&fifo)))?;
@@ -4033,6 +4108,7 @@ impl DirOps for MemDir {
                     uid: AtomicU32::new(0),
                     gid: AtomicU32::new(0),
                     times: Times::now(),
+                    iflags: self.inherited_flags(),
                     xattrs: Xattrs::new(),
                 });
                 g.insert(name.to_string(), Entry::Special(Arc::clone(&node)))?;
@@ -4059,6 +4135,7 @@ impl DirOps for MemDir {
                 uid: AtomicU32::new(self.uid.load(Ordering::Relaxed)),
                 gid: AtomicU32::new(self.gid.load(Ordering::Relaxed)),
                 times: Times::now(),
+                iflags: AtomicU32::new(self.inherited_flags()),
                 has_access_acl: core::sync::atomic::AtomicBool::new(false),
                 has_default_acl: core::sync::atomic::AtomicBool::new(false),
                 subdirs: AtomicU32::new(0),
@@ -4087,6 +4164,15 @@ impl DirOps for MemDir {
         self.times.mtime()
     }
 
+    fn dir_inode_flags(&self) -> u32 {
+        self.iflags.load(Ordering::Acquire)
+    }
+
+    fn dir_fileattr_set<'a>(&'a self, attr: FileAttr) -> FsFuture<'a, ()> {
+        let set = store_fileattr(&self.iflags, &self.times, attr);
+        Box::pin(async move { set })
+    }
+
     fn access_acl_present(&self) -> Option<bool> {
         Some(self.has_access_acl.load(Ordering::Acquire))
     }
@@ -4110,6 +4196,8 @@ impl DirOps for MemDir {
             mtime_ns: self.times.mtime(),
             has_times: true,
             tracked: true,
+            flags: Some(self.dir_inode_flags()),
+            statx_flags: SHMEM_STATX_FL,
         }
     }
 
@@ -4172,6 +4260,7 @@ impl DirOps for MemDir {
                 uid: AtomicU32::new(self.uid.load(Ordering::Relaxed)),
                 gid: AtomicU32::new(self.gid.load(Ordering::Relaxed)),
                 times: Times::now(),
+                iflags: self.inherited_flags(),
                 xattrs: Xattrs::new(),
             });
             g.insert(name.to_string(), Entry::Symlink(Arc::clone(&s)))?;
@@ -4371,6 +4460,7 @@ impl DirOps for MemDir {
     fn tmpfile<'a>(&'a self, mode: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
             let file = Arc::new(MemFile::new(&self.superblock, &[])?);
+            file.iflags.store(self.inherited_flags(), Ordering::Relaxed);
             file.perms.store(mode & 0o7777, Ordering::Relaxed);
             // An O_TMPFILE inode has NO name: `shmem_tmpfile` reaches
             // `d_tmpfile`, which does `inode_dec_link_count(inode)` from 1
@@ -4519,6 +4609,7 @@ impl MemFs {
             uid: AtomicU32::new(root_uid),
             gid: AtomicU32::new(root_gid),
             times: Times::now(),
+            iflags: AtomicU32::new(0),
             has_access_acl: core::sync::atomic::AtomicBool::new(false),
             has_default_acl: core::sync::atomic::AtomicBool::new(false),
             subdirs: AtomicU32::new(0),

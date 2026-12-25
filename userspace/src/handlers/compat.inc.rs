@@ -3524,7 +3524,7 @@ pub(crate) fn looked_up_permission(
     let file = if is_dir {
         if let Some(dir) = resolve_dir_absolute(&found.path) {
             let permitted = || check(None, dir.dir_mode(), dir.dir_owners()).is_ok();
-            return dir_inode_permission(&*dir, permitted).map_err(copy_fs_errno);
+            return dir_inode_permission(&*dir, request.write, permitted).map_err(copy_fs_errno);
         }
         None
     } else {
@@ -4164,6 +4164,21 @@ impl narf_filesystem::FileOps for DirFdFile {
     }
     fn owners(&self) -> (u32, u32) {
         self.dir.dir_owners()
+    }
+    fn inode_flags(&self) -> u32 {
+        self.dir.dir_inode_flags()
+    }
+    fn fileattr_get<'a>(
+        &'a self,
+        fsx: bool,
+    ) -> narf_filesystem::FsFuture<'a, narf_filesystem::FileAttr> {
+        self.dir.dir_fileattr_get(fsx)
+    }
+    fn fileattr_set<'a>(
+        &'a self,
+        attr: narf_filesystem::FileAttr,
+    ) -> narf_filesystem::FsFuture<'a, ()> {
+        self.dir.dir_fileattr_set(attr)
     }
     fn set_owners<'a>(&'a self, uid: u32, gid: u32) -> narf_filesystem::FsFuture<'a, ()> {
         self.dir.set_dir_owners_async(uid, gid)
@@ -7588,6 +7603,15 @@ pub(crate) fn mnt_want_write_file(file: &crate::fd::OpenFileDescription) -> Resu
     Ok(())
 }
 
+/// The superblock flags of what `path` leads to, or 0 while no superblock has
+/// ever carried a sync flag.
+pub(crate) fn sync_flags_at(path: &str) -> u64 {
+    if !narf_filesystem::sb_flags::any_sync() {
+        return 0;
+    }
+    current_fs_arc_at(path).map_or(0, |fs| narf_filesystem::sb_flags::of(&fs))
+}
+
 /// `IS_DIRSYNC(dir)`: after a namespace change under `path` (create,
 /// unlink, rename, link, mkdir, rmdir, symlink, mknod) on a filesystem
 /// mounted `MS_DIRSYNC` — or `MS_SYNC`, whose synchronous-I/O promise
@@ -7603,6 +7627,9 @@ pub(crate) fn mnt_want_write_file(file: &crate::fd::OpenFileDescription) -> Resu
 /// name may already be changed, but reporting success would promise a
 /// durability the device did not confirm.
 ///
+/// `chattr +S` and `+D` ask for the same of one directory (`S_SYNC`,
+/// `S_DIRSYNC`).
+///
 /// Returns immediately when no superblock has ever carried a sync flag,
 /// so an ordinary system never pays the mount-table walk.
 pub(crate) fn dirsync_parent(
@@ -7610,13 +7637,10 @@ pub(crate) fn dirsync_parent(
     parent: &dyn narf_filesystem::DirOps,
 ) -> Result<(), narf_filesystem::FsError> {
     use narf_filesystem::sb_flags;
-    if !sb_flags::any_sync() {
-        return Ok(());
-    }
-    let Some(fs) = current_fs_arc_at(path) else {
-        return Ok(());
-    };
-    if sb_flags::of(&fs) & (sb_flags::DIRSYNC | sb_flags::SYNCHRONOUS) == 0 {
+    let sync = narf_filesystem::FS_SYNC_FL | narf_filesystem::FS_DIRSYNC_FL;
+    if parent.dir_inode_flags() & sync == 0
+        && sync_flags_at(path) & (sb_flags::DIRSYNC | sb_flags::SYNCHRONOUS) == 0
+    {
         return Ok(());
     }
     match poll_blocking(parent.fsync(false)) {

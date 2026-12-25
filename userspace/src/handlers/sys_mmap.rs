@@ -729,6 +729,14 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 return;
             }
         }
+        // "Make sure we don't allow writing to an append-only file.."
+        if (map_type == MAP_SHARED || map_type == MAP_SHARED_VALIDATE)
+            && access_mode != crate::fd::O_RDONLY
+            && ops.inode_flags() & narf_filesystem::FS_APPEND_FL != 0
+        {
+            ctx.set_return(errno_ret(EACCES));
+            return;
+        }
         if access_mode != crate::fd::O_RDONLY && access_mode != crate::fd::O_RDWR {
             ctx.set_return(errno_ret(EACCES));
             return;
