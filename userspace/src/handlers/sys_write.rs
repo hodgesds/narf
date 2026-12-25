@@ -267,7 +267,7 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
     }
 
     if let Some(lock) = endpoint.ops.tty_write_lock() {
-        write_pty_user(ctx, &endpoint, lock, count, |offset, len| {
+        write_tty_user(ctx, &endpoint, lock, count, |offset, len| {
             // SAFETY: the complete source range was validated above; the
             // guarded copy still catches a racing unmap.
             unsafe { copy_from_user_vec(user_ptr + offset as u64, len) }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 //! RTL8922A periodic thermal-stat / thermal-protect loop (issue #1904,
-//! thermal half only).
+//! thermal half).
 //!
 //! Linux `rtw89_phy_stat_track` (`phy.c:6269`, current master) runs in
 //! the 2 s `rtw89_track_work` and does, in order: thermal update, vcore
@@ -229,6 +229,70 @@ impl ThermalStat {
         io.tx_duty(&tx_duty(level)).await?;
         self.level = level;
         Ok(Some(level))
+    }
+}
+
+/// Periodic caller owner for the 8922A thermal half: Linux
+/// `rtw89_track_work` (`core.c`) is a delayed work queued at
+/// `rtw89_core_start`, cancelled at stop, rescheduled every
+/// `RTW89_TRACK_WORK_PERIOD` (2 s, `track::PERIOD_MS`), and skipped
+/// while scanning (`rtw89_track_work` early-returns on
+/// `rtw89_is_scanning`). `ThermalStat::tick` already owns the
+/// cadence gate; this owner adds the queue/cancel/scan state the
+/// BE station loop drives, so the loop only supplies the retained
+/// radio `Port`, the clock, and its scanning flag. The TSSI half
+/// is deliberately absent: `rtw8922a_rfk_track` is an empty stub
+/// upstream, so there is no periodic TSSI program to call.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct TrackWork {
+    stat: ThermalStat,
+    queued: bool,
+}
+impl TrackWork {
+    pub(super) fn new(threshold: u8) -> Self {
+        Self {
+            stat: ThermalStat::new(threshold),
+            queued: false,
+        }
+    }
+    /// Queue the delayed work (`queue_delayed_work` at core
+    /// start). Idempotent: queueing a queued work is a no-op, as
+    /// in Linux.
+    pub(super) fn start(&mut self) {
+        self.queued = true;
+    }
+    /// Cancel the delayed work (`cancel_delayed_work_sync` at
+    /// stop): no further tick runs until `start` queues it again.
+    /// Thermal state (EWMA, protect level) persists, matching
+    /// Linux keeping `phy_stat` across a stop/start.
+    pub(super) fn stop(&mut self) {
+        self.queued = false;
+    }
+    pub(super) fn queued(&self) -> bool {
+        self.queued
+    }
+    pub(super) fn stat(&self) -> &ThermalStat {
+        &self.stat
+    }
+    /// Whether `run` would tick at `now_ms`: queued, not scanning,
+    /// and the 2 s period elapsed.
+    pub(super) fn due(&self, now_ms: u64, scanning: bool) -> bool {
+        self.queued && !scanning && self.stat.due(now_ms)
+    }
+    /// One track-work invocation: skipped (no read, no H2C, no
+    /// cadence consumed) when not queued or while scanning, so a
+    /// scan ending after the period still ticks immediately;
+    /// otherwise one thermal half-period via `ThermalStat::tick`.
+    pub(super) async fn run(
+        &mut self,
+        io: &mut impl Io,
+        now_ms: u64,
+        scanning: bool,
+    ) -> Result<Option<u8>, rfk::Error> {
+        if !self.queued || scanning {
+            return Ok(None);
+        }
+        self.stat.tick(io, now_ms).await
     }
 }
 

@@ -55,6 +55,8 @@ pub struct SendOptions {
     pub tos: u8,
     pub hdrincl: bool,
     pub pmtudisc: i32,
+    /// `IP_NODEFRAG`: fragments leave as they are, tracked or not.
+    pub nodefrag: bool,
 }
 
 pub(super) fn route(ns: u64, dst: [u8; 4], oif: u32) -> Option<iface::Ipv4Egress> {
@@ -134,7 +136,25 @@ pub fn send(
         set_ipv4_checksum(ip);
         ip[IPV4_HDR_LEN..].copy_from_slice(data);
     }
-    if nf_tx_filter_in(ns, &route.dev.name, ip) != crate::netfilter::Verdict::Accept {
+    // `ipv4_conntrack_defrag`: the caller's own fragments are reassembled
+    // before they are tracked, and leave as fragments again.
+    let mut frag_max_size = 0;
+    if options.hdrincl
+        && !options.nodefrag
+        && crate::ip_fragment::is_fragment(ip)
+        && crate::netfilter::conntrack::in_use(ns)
+    {
+        let user = crate::ip_fragment::DefragUser::ConntrackOut;
+        let Some(whole) = crate::ip_fragment::ip_defrag_user(ns, user, "", ip, false) else {
+            return Ok(());
+        };
+        frag_max_size = whole.frag_max_size;
+        frame.truncate(ETH_HDR_LEN);
+        frame.extend_from_slice(&whole.packet);
+    }
+    if nf_tx_filter_in(ns, &route.dev.name, &mut frame[ETH_HDR_LEN..])
+        != crate::netfilter::Verdict::Accept
+    {
         return Ok(());
     }
     if route.dev.name == "lo" {
@@ -151,21 +171,38 @@ pub fn send(
     } else {
         crate::arp_cache::lookup(&route.dev.name, route.nexthop)
     };
-    finish_output(
-        ns,
-        iface::TxBuf::Mem(frame),
-        route.dev,
-        route.nexthop,
-        mac,
-        mtu,
-        !options.hdrincl && crate::ip_output::ip_sk_ignore_df(options.pmtudisc),
-        iface::TxSkbInfo {
-            priority: options.route.priority,
-            rx_queue: None,
-            edt_ns: 0,
-        },
-    )
-    .map_err(|e| match e {
+    let info = iface::TxSkbInfo {
+        priority: options.route.priority,
+        rx_queue: None,
+        edt_ns: 0,
+    };
+    let sent = if frag_max_size != 0 {
+        let mut pieces = Vec::new();
+        let ll = ETH_HDR_LEN;
+        crate::ip_output::ip_refragment(ns, &frame, ll, mtu, frag_max_size, |piece| {
+            pieces.push(piece.to_vec());
+            Ok(())
+        })
+        .and_then(|()| {
+            pieces.into_iter().try_for_each(|piece| {
+                let piece = iface::TxBuf::Mem(piece);
+                let dev = route.dev.clone();
+                finish_output(ns, piece, dev, route.nexthop, mac, mtu, false, info)
+            })
+        })
+    } else {
+        finish_output(
+            ns,
+            iface::TxBuf::Mem(frame),
+            route.dev,
+            route.nexthop,
+            mac,
+            mtu,
+            !options.hdrincl && crate::ip_output::ip_sk_ignore_df(options.pmtudisc),
+            info,
+        )
+    };
+    sent.map_err(|e| match e {
         crate::ip_output::OutputError::MsgSize => IcmpError2::MsgTooLong,
         crate::ip_output::OutputError::Output => IcmpError2::NoInterface,
     })

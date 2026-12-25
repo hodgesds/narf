@@ -1775,9 +1775,11 @@ finish on their retained pins instead of being waited for in the callback;
 only the binder's own address space re-collects (another process's EXEC is
 ENOSYS, where Linux uses the binder's mm); an address + length overflow is
 EFAULT rather than -EOVERFLOW. i915 GEM_USERPTR registers the same notifier
-unless `I915_USERPTR_UNSYNCHRONIZED`. LINUX-GAP: amdgpu GEM_USERPTR does not
+(`I915_USERPTR_UNSYNCHRONIZED` is ENODEV). LINUX-GAP: amdgpu GEM_USERPTR does not
 yet use the notifier.
-An i915 READ_ONLY userptr shares the open's handle table on a native Xe card:
+An i915 READ_ONLY userptr is ENODEV on graphics 11 and 12, whose GPU writes
+through a read-only entry (`GtPlatform::has_read_only_ptes`); elsewhere it
+shares the open's handle table on a native Xe card:
 MAP of its handle needs DRM_XE_VM_BIND_FLAG_READONLY (else EINVAL), and no
 batch builder (`ResidentBatch::from_vm`, `fault_map`, `ExecRequest`) writes a
 writable page-table entry for a read-only object.

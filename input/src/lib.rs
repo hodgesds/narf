@@ -174,6 +174,35 @@ pub enum KeyCode {
     Kp3 = 81,
     Kp0 = 82,
     KpDot = 83,
+    /// The key between left Shift and Z that ISO keyboards have.
+    Key102nd = 86,
+    // The keys that only some layouts have (Brazil, Japan, Korea).
+    ZenkakuHankaku = 85,
+    Ro = 89,
+    Katakana = 90,
+    Hiragana = 91,
+    Henkan = 92,
+    KatakanaHiragana = 93,
+    Muhenkan = 94,
+    KpJpComma = 95,
+    KpEqual = 117,
+    KpPlusMinus = 118,
+    KpComma = 121,
+    Hangeul = 122,
+    Hanja = 123,
+    Yen = 124,
+    F13 = 183,
+    F14 = 184,
+    F15 = 185,
+    F16 = 186,
+    F17 = 187,
+    F18 = 188,
+    F19 = 189,
+    F20 = 190,
+    F21 = 191,
+    F22 = 192,
+    F23 = 193,
+    F24 = 194,
     KpEnter = 96,
     KpSlash = 98,
     SysRq = 99,
@@ -340,8 +369,35 @@ impl KeyCode {
             81 => KeyCode::Kp3,
             82 => KeyCode::Kp0,
             83 => KeyCode::KpDot,
+            86 => KeyCode::Key102nd,
             87 => KeyCode::F11,
             88 => KeyCode::F12,
+            85 => KeyCode::ZenkakuHankaku,
+            89 => KeyCode::Ro,
+            90 => KeyCode::Katakana,
+            91 => KeyCode::Hiragana,
+            92 => KeyCode::Henkan,
+            93 => KeyCode::KatakanaHiragana,
+            94 => KeyCode::Muhenkan,
+            95 => KeyCode::KpJpComma,
+            117 => KeyCode::KpEqual,
+            118 => KeyCode::KpPlusMinus,
+            121 => KeyCode::KpComma,
+            122 => KeyCode::Hangeul,
+            123 => KeyCode::Hanja,
+            124 => KeyCode::Yen,
+            183 => KeyCode::F13,
+            184 => KeyCode::F14,
+            185 => KeyCode::F15,
+            186 => KeyCode::F16,
+            187 => KeyCode::F17,
+            188 => KeyCode::F18,
+            189 => KeyCode::F19,
+            190 => KeyCode::F20,
+            191 => KeyCode::F21,
+            192 => KeyCode::F22,
+            193 => KeyCode::F23,
+            194 => KeyCode::F24,
             96 => KeyCode::KpEnter,
             97 => KeyCode::RightCtrl,
             98 => KeyCode::KpSlash,
@@ -1096,11 +1152,34 @@ pub const BYTE_RING_CAPACITY: usize = 4096;
 /// keypress on the same host (rare, but the correct behaviour). Drivers
 /// shouldn't poke this directly — call `push_key` and let the helper
 /// advance it.
+///
+/// The upper half ([`MODIFIER_KEYS`]) has a bit for each modifier key that is
+/// down: a modifier is held until both of its keys are up.
 static MODIFIER_STATE: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
+const MODIFIER_KEYS: u16 = 0xFF00;
+
+/// The bit of a modifier key in [`MODIFIER_KEYS`], that of the other key for the
+/// same modifier, and the modifier.
+fn modifier_key(code: KeyCode) -> Option<(u16, u16, Modifiers)> {
+    let (pair, right, modifier) = match code {
+        KeyCode::LeftShift => (8, false, Modifiers::SHIFT),
+        KeyCode::RightShift => (8, true, Modifiers::SHIFT),
+        KeyCode::LeftCtrl => (10, false, Modifiers::CTRL),
+        KeyCode::RightCtrl => (10, true, Modifiers::CTRL),
+        KeyCode::LeftAlt => (12, false, Modifiers::ALT),
+        KeyCode::RightAlt => (12, true, Modifiers::ALT),
+        KeyCode::LeftMeta => (14, false, Modifiers::META),
+        KeyCode::RightMeta => (14, true, Modifiers::META),
+        _ => return None,
+    };
+    let own = pair + u16::from(right);
+    Some((1 << own, 1 << (own ^ 1), modifier))
+}
 
 /// Current modifier bitset, sampled atomically.
 pub fn current_modifiers() -> Modifiers {
-    Modifiers::from_bits_truncate(MODIFIER_STATE.load(core::sync::atomic::Ordering::Acquire))
+    let state = MODIFIER_STATE.load(core::sync::atomic::Ordering::Acquire);
+    Modifiers::from_bits_truncate(state & !MODIFIER_KEYS)
 }
 
 /// Active scanout pixel dimensions, published by the framebuffer layer so
@@ -1174,11 +1253,22 @@ pub fn update_modifiers(code: KeyCode, pressed: bool) -> Modifiers {
     // overwrite a concurrent toggle.
     loop {
         let prev_bits = MODIFIER_STATE.load(Ordering::Acquire);
-        let prev = Modifiers::from_bits_truncate(prev_bits);
-        let next = apply_modifiers(code, pressed, prev);
+        let prev = Modifiers::from_bits_truncate(prev_bits & !MODIFIER_KEYS);
+        let mut next = apply_modifiers(code, pressed, prev);
+        let mut keys = prev_bits & MODIFIER_KEYS;
+        if let Some((own, other, modifier)) = modifier_key(code) {
+            if pressed {
+                keys |= own;
+            } else {
+                keys &= !own;
+                if keys & other != 0 {
+                    next.insert(modifier);
+                }
+            }
+        }
         match MODIFIER_STATE.compare_exchange(
             prev_bits,
-            next.bits(),
+            next.bits() | keys,
             Ordering::AcqRel,
             Ordering::Acquire,
         ) {

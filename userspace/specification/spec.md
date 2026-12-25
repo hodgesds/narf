@@ -485,7 +485,9 @@ at their former paths; a task still rooted in the old tree (one chrooted
 below the old root, which `chroot_fs_refs` leaves where it is) sees that tree
 as it was, without the new root's subtree or the `put_old` attachment.
 Mounts left below a `put_old` attachment that is no longer mounted belong to
-no tree and are not listed.
+no tree and are not listed. A root that reaches no mount has empty listings.
+A task that has exited has none: `/proc/<pid>/{mountinfo,mounts,mountstats}`
+are `EINVAL` (`mounts_open_common`), and its `root` and `cwd` links `ENOENT`.
 As Linux `chroot_fs_refs` does, the swap moves every task of the caller's
 mount namespace, not only the caller: each one whose root is the old root
 gets the new root, and each whose cwd is at the old root moves to the new
@@ -1096,7 +1098,11 @@ the same test of ownership, and `TIOCNOTTY` on a console tty that is not the
 caller's terminal is `ENOTTY`. `vhangup(2)` and `TIOCVHANGUP` on a console tty
 hang up the files open on it and end its session as on a pty. When a session
 leader exits, the files still open on its console are hung up as well, and the
-foreground process group gets `SIGHUP`.
+foreground process group gets `SIGHUP`. Ctrl+Alt+Del on a virtual terminal
+restarts the machine, or sends `SIGINT` to init after
+`reboot(LINUX_REBOOT_CMD_CAD_OFF)`. `/proc/sys/kernel/ctrl-alt-del` (0644) shows and
+sets which, and `/proc/sys/kernel/cad_pid` (0600) names the process that gets the
+signal, `ESRCH` without such a process.
 
 `mprotect(2)` requires a page-aligned address, rounds a nonzero length
 upward, and validates complete coverage across base and hardware-huge VMAs
@@ -1142,13 +1148,13 @@ mutually exclusive `MS_ASYNC|MS_SYNC` combination. Only `MS_SYNC` initiates
 shared-file writeback; `MS_ASYNC`, zero flags, and `MS_INVALIDATE` alone do
 not. Invalidation still reports `EBUSY` for locked mappings before reporting
 holes as `ENOMEM`. `madvise(MADV_POPULATE_READ|MADV_POPULATE_WRITE)` installs
-the whole range through the bulk fault API and returns 0 only if every page
-was populated: segments are processed per VMA in address order, the first
-error in that order is returned, and pages installed before a failure stay
-installed. A segment the caller may not populate this way (insufficient
-access permission, or a device mapping) fails with `EINVAL`; a hole, an
-unpopulatable page, or a range extending past a file's EOF fails with
-`ENOMEM` — `madvise` never raises the `SIGBUS` a touch past EOF would.
+the whole range through the bulk fault API, 512 pages at a time, and returns 0
+only if every page was populated. The first page that cannot be populated ends
+the call, and pages installed before it stay installed. A segment the caller
+may not populate this way (insufficient access permission, or a device mapping)
+is `EINVAL`, a hole `ENOMEM`, and a page whose access would be a signal (past a
+file's EOF, a guard page) `EFAULT`; a killed task leaves with `EINTR`. A page in
+swap is read back, and a shortage of memory is waited out as in a page fault.
 `POPULATE_WRITE` resolves COW sharing in place so a successful return means
 the pages are writable; `POPULATE_READ` leaves COW sharing intact.
 `madvise(2)` accepts unimplemented performance-only hints
@@ -2766,6 +2772,9 @@ views and IRQ access use the authoritative locked rows; allocation failure
 disables the optional view without failing the futex operation. Retired views
 cannot retain mapped-file or device lifetimes. VMA backing/guard validation and
 private-futex keying remain independent of this optional lookup view.
+A word in System V shared memory is keyed by the segment and the offset in it,
+through every attachment: `move_pages` may give the segment's page another frame,
+and the futex stays the same one.
 
 Classic `FUTEX_WAIT` returns `EAGAIN` when the user word no longer equals the
 expected value; a stale wait is never reported as a successful wake.
@@ -5147,7 +5156,7 @@ one handler serves several i386 entry points, from `TrapContext::ia32_abi()`
 (`time32`: `clock_gettime32`'s `struct old_timespec32`). `uname` reports
 machine "i686" to a task whose personality domain is PER_LINUX32, on either
 ABI. `compat_sys_ioctl` passes the inode-flags pair (renumbered) and the
-layout-compatible generic and tty commands, and answers ENOTTY (after EBADF)
+layout-compatible generic, tty and VT commands, and answers ENOTTY (after EBADF)
 for every other command until its `compat_ioctl` conversion exists. i386
 mmap keeps every result below `TASK_SIZE_32` (ENOMEM for a fixed range past
 it; a mapping a 64-bit address space hands back above it is undone).
