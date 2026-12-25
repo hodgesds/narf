@@ -413,6 +413,9 @@ medium's Linux `queue_limits` hints that userspace reads from
 `alignment_offset`, `rotational`, `max_discard_sectors`,
 `discard_granularity`, `max_write_zeroes_sectors`, `max_hw_sectors` (for a
 device without a `BlockQueue`), `removable`, and a window's `start_sector`.
+`external` is NARF's own: a disk plugged in from outside the machine (USB
+mass storage, an SD card slot, an external SATA port), or a mapping on one,
+which a multi-device filesystem does not let speak for an internal one.
 The default reports nothing beyond the logical block size (what
 `blk_validate_limits` derives for a driver that sets nothing); zero fields
 take those derived defaults (`physical()`, `min_io()`, `opt_io()`,

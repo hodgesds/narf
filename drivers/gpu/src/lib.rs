@@ -356,6 +356,8 @@ pub mod amdgpu_frl_cap;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_frl_training;
 #[cfg(feature = "amdgpu")]
+pub mod amdgpu_gart;
+#[cfg(feature = "amdgpu")]
 pub mod amdgpu_gddr6;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_gem;

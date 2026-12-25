@@ -139,6 +139,114 @@ fn autoload_params(requested_path: &str) -> Result<alloc::string::String, &'stat
         .unwrap_or_default())
 }
 
+/// Staged `.ko` paths that may provide filesystem type `name`, in
+/// preference order: the composition staging name
+/// (`lib/modules/narf_drivers_fs_<name>.ko`, package stem with
+/// `-` folded to `_`), the Linux `fs-<name>` alias shape, and the
+/// bare name; each also with the compressed `.ko.lz4` suffix the
+/// composition may stage. `vfat` is provided by the `fat` crate.
+/// Pure: the candidate list is the whole naming contract.
+pub fn fs_module_candidates(name: &str) -> alloc::vec::Vec<alloc::string::String> {
+    let base = name.split('.').next().unwrap_or(name);
+    if base.is_empty()
+        || base.len() > 31
+        || !base
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    {
+        return alloc::vec::Vec::new();
+    }
+    let stem = base.replace('-', "_");
+    let crate_stem = if stem == "vfat" { "fat" } else { &stem };
+    let mut out = alloc::vec::Vec::new();
+    for path in [
+        alloc::format!("lib/modules/narf_drivers_fs_{crate_stem}.ko"),
+        alloc::format!("lib/modules/fs-{base}.ko"),
+        alloc::format!("lib/modules/{base}.ko"),
+    ] {
+        out.push(alloc::format!("{path}.lz4"));
+        out.push(path);
+    }
+    out
+}
+
+/// Mount-time `fs-<name>` autoload (Linux `request_module` in
+/// `get_fs_type`, `fs/filesystems.c:400`, issue #3978): load the
+/// staged `.ko` that provides filesystem type `name` from the
+/// initramfs, through the same authenticated loader and domain
+/// policy as `modules_load=` autoload. Returns whether a module
+/// was loaded; the caller re-looks-up the type and reports
+/// `-ENODEV` if it is still absent. The root mount path never
+/// calls this: root filesystems stay built-in and root never
+/// autoloads.
+pub fn request_fs_module(name: &str) -> bool {
+    use core::fmt::Write as _;
+    let Some(initramfs) = narf_initramfs::staged() else {
+        return false;
+    };
+    for candidate in fs_module_candidates(name) {
+        let Some((_, bytes)) = initramfs
+            .iter_files()
+            .find(|(path, _)| canonical_initramfs_name(path) == candidate)
+        else {
+            continue;
+        };
+        let params = match autoload_params(&candidate) {
+            Ok(params) => params,
+            Err(_) => return false,
+        };
+        match syscalls::sys_init_module_with_params(bytes, &params) {
+            Ok(module) => {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  modules: fs autoloaded {} from {} in {:?}",
+                    module.name(),
+                    candidate,
+                    module.domain,
+                );
+                return true;
+            }
+            Err(error) => {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  modules: fs autoload failed for {}: {:?}",
+                    candidate,
+                    error,
+                );
+                return false;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod fs_autoload_tests {
+    use super::fs_module_candidates;
+
+    #[test]
+    fn candidates_cover_staging_alias_and_bare_names() {
+        let candidates = fs_module_candidates("squashfs");
+        assert!(candidates
+            .iter()
+            .any(|p| p == "lib/modules/narf_drivers_fs_squashfs.ko"));
+        assert!(candidates.iter().any(|p| p == "lib/modules/fs-squashfs.ko"));
+        assert!(candidates.iter().any(|p| p == "lib/modules/squashfs.ko"));
+    }
+
+    #[test]
+    fn vfat_maps_to_fat_crate_and_bad_names_refuse() {
+        assert!(fs_module_candidates("vfat")
+            .iter()
+            .any(|p| p == "lib/modules/narf_drivers_fs_fat.ko"));
+        assert!(fs_module_candidates("../etc/passwd").is_empty());
+        assert!(fs_module_candidates("").is_empty());
+        assert!(fs_module_candidates("ext4.subtype")
+            .iter()
+            .any(|p| p == "lib/modules/fs-ext4.ko"));
+    }
+}
+
 /// Load the comma-separated initramfs paths named by `modules_load=`.
 ///
 /// This runs after the KABI table is finalized but before `Stage::Device`, so

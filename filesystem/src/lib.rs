@@ -2994,6 +2994,15 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    /// `mapping_map_writable`: the counterpart for a file that can refuse
+    /// writable shared mappings for good, as a sealed memfd does. Asked for a
+    /// `MAP_SHARED` mapping of demand-faulted pages that a store may reach now
+    /// or after an `mprotect`. An error refuses the `mmap`; what `Ok` returns is
+    /// held for as long as the mapping, a part of it or a forked copy exists.
+    fn mmap_map_writable(&self) -> Result<Option<Arc<dyn MmapLifetime>>, FsError> {
+        Ok(None)
+    }
+
     /// What a `MAP_SHARED` `mmap(2)` of `len` bytes at `offset` waits for
     /// before it asks for the device pages ([`FileOps::mmap_shared_backing`]):
     /// device memory whose clear or move is still pending, which Linux waits
