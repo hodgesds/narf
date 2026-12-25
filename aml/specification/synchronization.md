@@ -147,7 +147,11 @@ outside IRQ context. Contending for a Mutex, an Event, the global lock or the
 EC, a stackful caller then sleeps, and a plain kernel task, which is polled on
 the executor's stack and cannot be switched out, polls its CPU's other kernel
 tasks (`poll_one_round_nested`, one level deep), so a holder that was preempted
-on that CPU gets to release. Early boot and IRQ-masked contexts keep bounded
+on that CPU gets to release. It does not poll them while it holds a Mutex or the
+table-load serial itself: a task polled on top of it that wants the same one
+could not let it go on. The tasks that evaluate AML have their own stack
+wherever they can wait. `Load` and `LoadTable` wait for a running load as long
+as for a Mutex with no timeout, then abort with `ExecutionLimit`. Early boot and IRQ-masked contexts keep bounded
 responsive polling; no executor-reentrant block_on is used.
 
 ### EC transactions (`oregion::acquire_ec_txn_gate`)
@@ -155,12 +159,23 @@ responsive polling; no executor-reentrant block_on is used.
 One mutex serialises every EC command stream (Linux `ec->mutex`). With `_GLK`
 the global lock is taken first, for at most 1000 ms (`ACPI_EC_UDELAY_GLK`). A
 waiter on its own stack sleeps on a wait queue until the release wakes it; one
-that cannot sleep polls as above. No wait for the mutex exceeds 5 s, and either
+that cannot sleep spins, and polls no other task: the holder is on another CPU.
+No wait for the mutex exceeds 8 s, longer than any holder needs, and either
 timeout is `EcTxnTimeout`. The holder is not preempted and polls no other task
-until it is done, because some waiters can only spin; interrupts stay on. Each
-IBF/OBF step of a transaction is polled for at most 100 ms. Linux sleeps in
-those steps and lets the holder be preempted, which needs every waiter to be
-able to sleep.
+until it is done, because some waiters can only spin; interrupts stay on.
+
+`ec_transaction::transaction(ports, command, operands, wants_answer)` is one
+command of `drivers/acpi/ec.c`. The caller and the EC's interrupt
+(`interrupt()`, `acpi_ec_gpe_handler`) both advance it. An attempt lasts at most
+500 ms (`ACPI_EC_DELAY`), and a command that did not finish is sent again, five
+times in all (`ec_poll`). Eight interrupts without a reason within one command
+turn the EC's GPE off until the command is done (`ec_storm_threshold`).
+`connect_events(ports, gpe, submit)` names the EC whose events are wanted:
+`SCI_EVT` is handed to `submit` once and the GPE stays off until `close_event()`
+(`acpi_ec_submit_event`, `acpi_ec_close_event`). LINUX-GAP: the caller reads the
+status register in a loop, as Linux does with `ec_busy_polling`; by default
+Linux sleeps between two looks and lets the holder be preempted, which needs
+every waiter to be able to sleep.
 
 Stall uses calibrated busy_wait_cycles at at most 255 microseconds, with the
 interpreter held, as in ACPICA. Sleep is clamped to ACPICA's two-second bound.
@@ -178,7 +193,8 @@ IRQ-safe runtime table storage. Linux references: aclinuxex.h
 
 Stage 5 firmware correctness for battery/AC/thermal/platform readers. Fixtures
 cover cross-owner recursion/refusal, zero timeout, actual event consumption,
-terminal indefinite-wait expiry and normal/error scope cleanup.
+terminal indefinite-wait expiry, normal/error scope cleanup and the EC's
+restarts, interrupt storm and events against a register model.
 
 ## 8. Open questions
 

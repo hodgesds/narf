@@ -19,6 +19,8 @@ use core::sync::atomic::Ordering;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::ec::{CMD_BD_EC, CMD_BE_EC, CMD_QR_EC, CMD_RD_EC, CMD_WR_EC};
+use crate::ec_transaction::{transaction, transaction_unlocked, EcIo, EcPorts};
 use crate::{full_path, AmlError, NameValue};
 use crate::{read_name_string, read_pkg_length, try_read_simple_value, Parser};
 
@@ -155,13 +157,19 @@ pub enum FieldAccessError {
     /// Field bit-length > 64. `read_field` returns `u64` only.
     TooWide,
     /// An EmbeddedControl transaction did not complete in time: the
-    /// EC never cleared IBF / set OBF within `EC_TIMEOUT_MS`, or the
-    /// EC's global lock could not be taken. Linux's
+    /// EC did not answer ([`crate::ec_transaction`]), or its mutex or
+    /// the global lock could not be taken. Linux's
     /// `acpi_ec_space_handler` (drivers/acpi/ec.c) turns the
     /// transaction's `-ETIME` into `AE_TIME`, which aborts the AML
     /// method; this is that error, kept distinct from a missing EC
     /// (`Unsupported`) so a transient EC stall is not a zero read.
     Timeout,
+}
+
+impl From<EcTxnTimeout> for FieldAccessError {
+    fn from(_: EcTxnTimeout) -> Self {
+        Self::Timeout
+    }
 }
 
 // ── Static storage ────────────────────────────────────────────────────────────
@@ -823,56 +831,16 @@ unsafe fn io_out(_port: u16, _width_bytes: usize, _val: u64) {}
 //
 // Per ACPI 6.5 §12. The EC provides a 256-byte address space
 // accessed through two I/O ports: a command/status port and a
-// data port (typically 0x66 + 0x62 on PC laptops). Field reads
-// land in `read_ec_byte`/`write_ec_byte` against the byte offset
-// declared by the AML Field {} block.
-//
-// Protocol:
-//   READ:  write 0x80 to cmd  → wait IBF=0
-//          write offset to data
-//          wait OBF=1
-//          read data port → returned byte
-//   WRITE: write 0x81 to cmd  → wait IBF=0
-//          write offset to data → wait IBF=0
-//          write value to data → wait IBF=0
-//
-// Status bits (read from command port): bit 0 = OBF (EC has
-// data ready for host), bit 1 = IBF (host wrote, EC hasn't
-// drained yet).
+// data port (typically 0x66 + 0x62 on PC laptops). Field accesses
+// become byte transactions (`crate::ec_transaction`) at the byte
+// offset declared by the AML Field {} block.
 
-#[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
-const EC_CMD_READ: u8 = 0x80;
-#[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
-const EC_CMD_WRITE: u8 = 0x81;
-/// `BE_EC = 0x82` — ACPI 6.5 §12.3.3. Burst-enable; the EC answers
-/// with the 0x90 acknowledgement in the data register (OBF set).
-#[allow(dead_code)] // x86_64-only port protocol
-const EC_CMD_BURST_ENABLE: u8 = 0x82;
-/// `BD_EC = 0x83` — ACPI 6.5 §12.3.4. Burst-disable; no data byte.
-#[allow(dead_code)] // x86_64-only port protocol
-const EC_CMD_BURST_DISABLE: u8 = 0x83;
-/// `RD_EC = 0x84` — ACPI 6.5 §12.3.5. Host asks EC "what event
-/// fired?" and the EC returns a single byte naming the _Qxx
-/// handler (e.g. 0x33 → invoke `_Q33` from the EC's AML scope).
-/// Issued from the SCI handler when SCI_EVT (bit 5 of EC status)
-/// is asserted; the AML interpreter then runs the named query.
-#[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
-const EC_CMD_QUERY: u8 = 0x84;
-#[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
-const EC_SC_OBF: u8 = 0x01;
-#[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
-const EC_SC_IBF: u8 = 0x02;
 /// `EC_SC_BURST` (bit 4 of status) — the EC is in burst mode.
-#[allow(dead_code)] // x86_64-only port protocol
 const EC_SC_BURST: u8 = 1 << 4;
 /// `EC_SC_SCI_EVT` (bit 5 of status) — set by the EC to signal
 /// that one or more _Qxx events are pending; cleared when the
-/// host issues EC_CMD_QUERY and drains the response.
+/// host issues QR_EC and drains the response.
 pub const EC_SC_SCI_EVT: u8 = 1 << 5;
-/// ACPI 6.5 §5.2.15: an EC command is bounded by T_EC (~10 ms
-/// typical); 100 ms wedge threshold.
-#[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
-const EC_TIMEOUT_MS: u64 = 100;
 
 static EC_PORTS: narf_lib::sync::IrqSafeSpinLock<Option<(u16, u16)>> =
     narf_lib::sync::IrqSafeSpinLock::new(None);
@@ -890,45 +858,12 @@ pub fn ec_ports() -> Option<(u16, u16)> {
     *EC_PORTS.lock()
 }
 
-#[cfg(target_arch = "x86_64")]
-fn ec_wait_ibf_clear() -> Result<(), FieldAccessError> {
-    let (_data, cmd) = match *EC_PORTS.lock() {
-        Some(p) => p,
-        None => return Err(FieldAccessError::Unsupported),
-    };
-    // responsive_spin_until ticks sleep_pumps so cursor/FB stay
-    // alive while the EC drains its input buffer.
-    let done = narf_scheduler::responsive_spin_until(
-        // SAFETY: cmd port owned by this driver, validated at EC
-        // discovery time.
-        // SAFETY: Valid memory or trusted environment
-        || unsafe { io_in(cmd, 1) } as u8 & EC_SC_IBF == 0,
-        narf_time::Deadline::after_ms(EC_TIMEOUT_MS),
-    );
-    if done {
-        Ok(())
-    } else {
-        Err(FieldAccessError::Timeout)
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-fn ec_wait_obf_set() -> Result<(), FieldAccessError> {
-    let (_data, cmd) = match *EC_PORTS.lock() {
-        Some(p) => p,
-        None => return Err(FieldAccessError::Unsupported),
-    };
-    // responsive_spin_until ticks sleep_pumps so cursor/FB stay
-    // alive while the EC fills its output buffer.
-    let done = narf_scheduler::responsive_spin_until(
-        // SAFETY: same.
-        || unsafe { io_in(cmd, 1) } as u8 & EC_SC_OBF != 0,
-        narf_time::Deadline::after_ms(EC_TIMEOUT_MS),
-    );
-    if done {
-        Ok(())
-    } else {
-        Err(FieldAccessError::Timeout)
+/// The EC's ports for [`crate::ec_transaction`]. Without an EC, or without port
+/// I/O, an access is `Unsupported`.
+fn ec_io() -> Result<EcPorts, FieldAccessError> {
+    match ec_ports() {
+        Some((data, cmd)) if cfg!(target_arch = "x86_64") => Ok(EcPorts { data, cmd }),
+        _ => Err(FieldAccessError::Unsupported),
     }
 }
 
@@ -975,7 +910,7 @@ pub(crate) fn ec_unit_span<T>(
     burst_disable: impl FnOnce() -> Result<(), FieldAccessError>,
     body: impl FnOnce() -> Result<T, FieldAccessError>,
 ) -> Result<T, FieldAccessError> {
-    let _gate = acquire_ec_txn_gate().map_err(|_| FieldAccessError::Timeout)?;
+    let _gate = acquire_ec_txn_gate()?;
     ec_burst_span(width, burst_enable, burst_disable, body)
 }
 
@@ -1005,164 +940,54 @@ pub(crate) fn ec_burst_span<R>(
     result
 }
 
-/// BE_EC under the held gate (Linux `acpi_ec_burst_enable`): issue the
-/// command, then drain the EC's 0x90 acknowledgement so the next RD_EC
-/// does not mistake it for the byte it asked for.
-#[cfg(target_arch = "x86_64")]
+/// BE_EC under the held gate (Linux `acpi_ec_burst_enable`): the command and
+/// the EC's 0x90 acknowledgement, so the next RD_EC does not mistake that for
+/// the byte it asked for.
 fn ec_burst_enable_under_gate() -> Result<(), FieldAccessError> {
-    let (data, cmd) = match *EC_PORTS.lock() {
-        Some(p) => p,
-        None => return Err(FieldAccessError::Unsupported),
-    };
-    ec_wait_ibf_clear()?;
-    // SAFETY: ports owned by EC driver path; established at boot.
-    unsafe {
-        io_out(cmd, 1, EC_CMD_BURST_ENABLE as u64);
-    }
-    ec_wait_obf_set()?;
-    // SAFETY: same. The value is the burst acknowledgement (0x90).
-    let _ack = unsafe { io_in(data, 1) };
+    transaction_unlocked(ec_io()?, CMD_BE_EC, &[], true)?;
     Ok(())
 }
 
 /// BD_EC under the held gate (Linux `acpi_ec_burst_disable`): issued only
 /// while the status register reports burst mode.
-#[cfg(target_arch = "x86_64")]
 fn ec_burst_disable_under_gate() -> Result<(), FieldAccessError> {
-    let (_data, cmd) = match *EC_PORTS.lock() {
-        Some(p) => p,
-        None => return Err(FieldAccessError::Unsupported),
-    };
-    // SAFETY: ports owned by EC driver path; a status read has no
-    // side effects.
-    let status = unsafe { io_in(cmd, 1) } as u8;
-    if status & EC_SC_BURST == 0 {
-        return Ok(());
+    let mut ports = ec_io()?;
+    if ports.status() & EC_SC_BURST != 0 {
+        transaction_unlocked(ports, CMD_BD_EC, &[], false)?;
     }
-    ec_wait_ibf_clear()?;
-    // SAFETY: same.
-    unsafe {
-        io_out(cmd, 1, EC_CMD_BURST_DISABLE as u64);
-    }
-    ec_wait_ibf_clear()
-}
-
-#[cfg(target_arch = "x86_64")]
-fn ec_read_byte_under_gate(offset: u8) -> Result<u8, FieldAccessError> {
-    let (data, cmd) = match *EC_PORTS.lock() {
-        Some(p) => p,
-        None => return Err(FieldAccessError::Unsupported),
-    };
-    ec_wait_ibf_clear()?;
-    // SAFETY: ports owned by EC driver path; established at boot.
-    unsafe {
-        io_out(cmd, 1, EC_CMD_READ as u64);
-    }
-    ec_wait_ibf_clear()?;
-    // SAFETY: same.
-    unsafe {
-        io_out(data, 1, offset as u64);
-    }
-    ec_wait_obf_set()?;
-    // SAFETY: same.
-    Ok(unsafe { io_in(data, 1) } as u8)
-}
-
-#[cfg(target_arch = "x86_64")]
-fn ec_write_byte_under_gate(offset: u8, val: u8) -> Result<(), FieldAccessError> {
-    let (data, cmd) = match *EC_PORTS.lock() {
-        Some(p) => p,
-        None => return Err(FieldAccessError::Unsupported),
-    };
-    ec_wait_ibf_clear()?;
-    // SAFETY: ports owned by EC driver path; established at boot.
-    unsafe {
-        io_out(cmd, 1, EC_CMD_WRITE as u64);
-    }
-    ec_wait_ibf_clear()?;
-    // SAFETY: same.
-    unsafe {
-        io_out(data, 1, offset as u64);
-    }
-    ec_wait_ibf_clear()?;
-    // SAFETY: same.
-    unsafe {
-        io_out(data, 1, val as u64);
-    }
-    ec_wait_ibf_clear()?;
     Ok(())
 }
 
-#[cfg(not(target_arch = "x86_64"))]
-fn ec_read_byte_under_gate(_offset: u8) -> Result<u8, FieldAccessError> {
-    Err(FieldAccessError::Unsupported)
+/// `acpi_ec_read_unlocked`.
+fn ec_read_byte_under_gate(offset: u8) -> Result<u8, FieldAccessError> {
+    transaction_unlocked(ec_io()?, CMD_RD_EC, &[offset], true).map_err(FieldAccessError::from)
 }
 
-#[cfg(not(target_arch = "x86_64"))]
-fn ec_write_byte_under_gate(_offset: u8, _val: u8) -> Result<(), FieldAccessError> {
-    Err(FieldAccessError::Unsupported)
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-fn ec_burst_enable_under_gate() -> Result<(), FieldAccessError> {
-    Err(FieldAccessError::Unsupported)
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-fn ec_burst_disable_under_gate() -> Result<(), FieldAccessError> {
-    Err(FieldAccessError::Unsupported)
+/// `acpi_ec_write_unlocked`.
+fn ec_write_byte_under_gate(offset: u8, val: u8) -> Result<(), FieldAccessError> {
+    transaction_unlocked(ec_io()?, CMD_WR_EC, &[offset, val], false)?;
+    Ok(())
 }
 
 // ── EC_QUERY (audit #4 / ACPI 6.5 §12.3.5) ─────────────────────────
 //
-// The SCI handler issues EC_CMD_QUERY when the EC asserts
+// The SCI handler issues QR_EC when the EC asserts
 // SCI_EVT in the status byte; the EC then drains one queued
 // event from its FIFO and returns the _Qxx index. Index 0 means
 // "no events left" (driver stops draining).
 
 /// Read the EC status byte (status/command port). Caller checks
 /// `EC_SC_SCI_EVT` to decide whether to issue [`ec_query`].
-#[cfg(target_arch = "x86_64")]
 pub fn ec_status() -> Result<u8, FieldAccessError> {
-    let (_data, cmd) = match *EC_PORTS.lock() {
-        Some(p) => p,
-        None => return Err(FieldAccessError::Unsupported),
-    };
-    // SAFETY: ports owned by EC driver path.
-    Ok(unsafe { io_in(cmd, 1) } as u8)
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-pub fn ec_status() -> Result<u8, FieldAccessError> {
-    Err(FieldAccessError::Unsupported)
+    Ok(ec_io()?.status())
 }
 
 /// Drain one pending _Qxx event from the EC. Returns the query
 /// code (0x00-0xFF) — the AML interpreter looks up `_Q{code:02X}`
 /// in the EC's scope and invokes it. A return value of 0 means
 /// "no more events"; the SCI handler stops draining at that point.
-#[cfg(target_arch = "x86_64")]
 pub fn ec_query() -> Result<u8, FieldAccessError> {
-    // Shared gate (#913): the command → data sequence must not
-    // interleave with any other EC transaction.
-    let _gate = acquire_ec_txn_gate().map_err(|_| FieldAccessError::Timeout)?;
-    let (data, cmd) = match *EC_PORTS.lock() {
-        Some(p) => p,
-        None => return Err(FieldAccessError::Unsupported),
-    };
-    ec_wait_ibf_clear()?;
-    // SAFETY: ports owned by EC driver path.
-    unsafe {
-        io_out(cmd, 1, EC_CMD_QUERY as u64);
-    }
-    ec_wait_obf_set()?;
-    // SAFETY: same.
-    Ok(unsafe { io_in(data, 1) } as u8)
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-pub fn ec_query() -> Result<u8, FieldAccessError> {
-    Err(FieldAccessError::Unsupported)
+    transaction(ec_io()?, CMD_QR_EC, &[], true).map_err(FieldAccessError::from)
 }
 
 // ── GenericSerialBus dispatcher hook (audit #5 real impl) ──────────

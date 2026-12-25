@@ -26,11 +26,14 @@ pub(crate) mod admin;
 mod boot_names;
 #[path = "iface_monitor.rs"]
 mod monitor;
+#[path = "iface_names.rs"]
+mod names;
 pub use admin::{set_open_stop_target, OpenStopEvent, OpenStopTarget};
 pub use monitor::{
     begin_monitor_rx, enable_monitor_tx, end_monitor_rx, monitor_rx_current, on_monitor_frame_from,
     set_link_layer, LinkLayer, MonitorRxToken, MonitorTxFn,
 };
+pub use names::{dev_valid_name, ifname_attr, keep_name, KeptName, IFNAMSIZ};
 
 /// Function pointer the driver supplies to send a single Ethernet frame.
 /// `meta` carries the per-frame transmit offloads the stack is requesting
@@ -393,6 +396,8 @@ pub struct NetIfaceEntry {
     /// `NETDEV_PCPU_STAT_TSTATS`: `dev_sw_netstats_{rx,tx}_add`), so the
     /// core's per-frame accounting skips it ([`set_sw_netstats`]).
     pub(crate) sw_netstats: bool,
+    /// User space asked for the device and gave its name ([`Claim::User`]).
+    requested: bool,
 }
 
 impl NetIfaceEntry {
@@ -969,22 +974,31 @@ pub fn stable_ifindex(name: &str) -> u32 {
         .or_insert(candidate)
 }
 
-/// Names handed out by [`reserve_name`] that are not registered yet. They
-/// count as taken for [`alloc_name`].
-static RESERVED: IrqSafeSpinLock<Vec<String>> = IrqSafeSpinLock::new(Vec::new());
+/// A name that is kept for the registration of a driver.
+#[derive(Debug)]
+struct Reserved {
+    name: String,
+    /// User space gave the name to a device it asked the driver for
+    /// ([`keep_name`]).
+    requested: bool,
+}
+
+/// Names handed out by [`reserve_name`] and [`keep_name`] that are not
+/// registered yet. They count as taken for [`alloc_name`].
+static RESERVED: IrqSafeSpinLock<Vec<Reserved>> = IrqSafeSpinLock::new(Vec::new());
 
 /// Linux `dev_alloc_name`: a name containing `%d` takes the lowest number not
 /// already used by a registered or reserved device; any other name is used
 /// as-is.
 fn alloc_name(
     ifaces: &[NetIfaceEntry],
-    reserved: &[String],
+    reserved: &[Reserved],
     pattern: &str,
     mac: Option<[u8; 6]>,
 ) -> String {
     boot_names::allocate(narf_boot::args(), pattern, mac, |candidate| {
         ifaces.iter().any(|entry| entry.name == candidate)
-            || reserved.iter().any(|name| name == candidate)
+            || reserved.iter().any(|held| held.name == candidate)
     })
 }
 
@@ -1002,15 +1016,21 @@ fn reserve_device_name(pattern: &str, mac: Option<[u8; 6]>) -> &'static str {
     let g = IFACES.lock();
     let mut reserved = RESERVED.lock();
     let name = alloc_name(g.as_deref().unwrap_or(&[]), &reserved, pattern, mac);
-    reserved.push(name.clone());
+    reserved.push(Reserved {
+        name: name.clone(),
+        requested: false,
+    });
     alloc::boxed::Box::leak(name.into_boxed_str())
 }
 
 /// Give back a name of [`reserve_name`] / [`reserve_ethernet_name`] whose
 /// device never registered (its probe failed): the number is free again. A
-/// name that is registered or not reserved is left alone.
+/// name that is registered, not reserved, or kept for user space ([`keep_name`])
+/// is left alone.
 pub fn release_reserved_name(name: &str) {
-    RESERVED.lock().retain(|held| held != name);
+    RESERVED
+        .lock()
+        .retain(|held| held.name != name || held.requested);
 }
 
 /// Interfaces retired by [`retire_for_rebind`]: their exact names stay
@@ -1046,8 +1066,11 @@ pub fn retire_for_rebind(name: &str) -> bool {
     }
     {
         let mut reserved = RESERVED.lock();
-        if !reserved.iter().any(|held| held == name) {
-            reserved.push(String::from(name));
+        if !reserved.iter().any(|held| held.name == name) {
+            reserved.push(Reserved {
+                name: String::from(name),
+                requested: false,
+            });
         }
     }
     let mut retired = RETIRED.lock();
@@ -1073,7 +1096,7 @@ pub fn rebind_name(name: &str) -> Option<&'static str> {
         .as_deref()
         .is_some_and(|entries| entries.iter().any(|entry| entry.name == name));
     let retired = RETIRED.lock().iter().any(|entry| entry.name == name);
-    let reserved = RESERVED.lock().iter().any(|held| held == name);
+    let reserved = RESERVED.lock().iter().any(|held| held.name == name);
     drop(g);
     (!registered && retired && reserved)
         .then(|| &*alloc::boxed::Box::leak(String::from(name).into_boxed_str()))
@@ -1361,40 +1384,33 @@ pub fn register_loopback_iface() {
 /// driver's probe path.
 /// Returns the registered name: `name` itself, or for an `eth%d`-style
 /// pattern the name `dev_alloc_name` chose. Drivers address their device by
-/// the returned name afterwards.
+/// the returned name afterwards. A driver that registers a name again takes over
+/// its earlier entry; where user space has a device of that name, it gets the
+/// next free `eth%d` one.
 pub fn register(name: &str, mac: [u8; 6], send: SendFn) -> String {
-    register_infallible(register_inner(name, mac, send, None, None, 0))
-}
-
-/// -ENFILE for a `%d` pattern whose next name does not fit in `IFNAMSIZ`
-/// (`__dev_alloc_name`). User space makes its devices under the RTNL, so the
-/// registration that follows gets this very name. Not part of
-/// [`register_inner`], which is on the kernel's deepest call path.
-#[inline(never)]
-fn check_pattern_fits(pattern: &str, mac: [u8; 6]) -> Result<(), i32> {
-    const ENFILE: i32 = 23;
-    const IFNAMSIZ: usize = 16;
-    if !pattern.contains("%d") {
-        return Ok(());
-    }
-    let g = IFACES.lock();
-    let reserved = RESERVED.lock();
-    let name = alloc_name(g.as_deref().unwrap_or(&[]), &reserved, pattern, Some(mac));
-    if name.len() >= IFNAMSIZ {
-        return Err(ENFILE);
-    }
-    Ok(())
+    register_infallible(register_inner(
+        name,
+        mac,
+        send,
+        None,
+        None,
+        0,
+        Claim::Driver,
+    ))
 }
 
 /// [`register`] with Linux `register_netdevice`'s result: `ifindex` 0 takes
 /// the next free index, another one that index (`dev_index_reserve`:
 /// -EBUSY when a device has it, -EINVAL above `INT_MAX`); a
 /// `NETDEV_REGISTER` notifier's errno unregisters the new device again
-/// (`unregister_netdevice_queue`) and is returned. A `%d` pattern with no
-/// unit number left that fits in `IFNAMSIZ` is -ENFILE (`__dev_alloc_name`).
+/// (`unregister_netdevice_queue`) and is returned. The name is one that a
+/// device may have (-EINVAL, -ENFILE) and no device has yet (-EEXIST,
+/// `dev_get_valid_name`): only a driver that uses [`register`] takes over the
+/// entry of its earlier registration.
 pub fn try_register(name: &str, mac: [u8; 6], send: SendFn, ifindex: u32) -> Result<String, i32> {
-    check_pattern_fits(name, mac)?;
-    register_inner(name, mac, send, None, None, ifindex).map_err(|(_, e)| e)
+    names::check_new(name)?;
+    let claim = Claim::User { kept: false };
+    register_inner(name, mac, send, None, None, ifindex, claim).map_err(|(_, e)| e)
 }
 
 /// The name a registration gave, also when a `NETDEV_REGISTER` notifier
@@ -1425,6 +1441,7 @@ pub fn register_with_driver(
         None,
         Some((driver, driver_version, bus_info)),
         0,
+        Claim::Driver,
     ))
 }
 
@@ -1444,7 +1461,32 @@ pub fn register_with_context(name: &str, mac: [u8; 6], cookie: u64, send: SendCt
         Some((cookie, send)),
         None,
         0,
+        Claim::Driver,
     ))
+}
+
+/// [`register_with_context`] for a device that user space asked the driver for
+/// under the name `name` (`cfg80211_register_netdevice`). The rules and the
+/// errors are those of [`try_register`]. The caller keeps the name with
+/// [`keep_name`] while the driver prepares the device.
+#[inline(never)]
+pub fn register_requested(
+    name: &str,
+    mac: [u8; 6],
+    cookie: u64,
+    send: SendCtxFn,
+) -> Result<String, i32> {
+    names::check_new(name)?;
+    register_inner(
+        name,
+        mac,
+        context_send_placeholder,
+        Some((cookie, send)),
+        None,
+        0,
+        Claim::User { kept: true },
+    )
+    .map_err(|(_, e)| e)
 }
 
 /// [`register_with_context`] with [`try_register`]'s requested ifindex and
@@ -1456,7 +1498,7 @@ pub fn try_register_with_context(
     send: SendCtxFn,
     ifindex: u32,
 ) -> Result<String, i32> {
-    check_pattern_fits(name, mac)?;
+    names::check_new(name)?;
     register_inner(
         name,
         mac,
@@ -1464,6 +1506,7 @@ pub fn try_register_with_context(
         Some((cookie, send)),
         None,
         ifindex,
+        Claim::User { kept: false },
     )
     .map_err(|(_, e)| e)
 }
@@ -1496,8 +1539,21 @@ fn alloc_ifindex(entries: &[NetIfaceEntry]) -> u32 {
     }
 }
 
+/// Who registers a device, which decides about its name.
+#[derive(Clone, Copy, Debug)]
+enum Claim {
+    /// A driver, for its hardware. It takes over the entry of its earlier
+    /// registration, and never one that user space asked for: where user space
+    /// has the name, the device gets the next free one.
+    Driver,
+    /// User space asked for a new device, and no other one has the name. With
+    /// `kept`, a driver makes the device, and its name may be in
+    /// [`crate::registry`] and with [`keep_name`] already.
+    User { kept: bool },
+}
+
 /// `register_netdevice`. `Err` carries the name with the errno of a
-/// refused registration (`ifindex` taken: no device was made; a
+/// refused registration (name or `ifindex` taken: no device was made; a
 /// `NETDEV_REGISTER` veto: the device was unregistered again).
 fn register_inner(
     name: &str,
@@ -1506,6 +1562,7 @@ fn register_inner(
     send_context: Option<(u64, SendCtxFn)>,
     driver_info: Option<(&'static str, Option<&'static str>, String)>,
     requested_ifindex: u32,
+    claim: Claim,
 ) -> Result<String, (String, i32)> {
     const EBUSY: i32 = 16;
     const EINVAL: i32 = 22;
@@ -1517,27 +1574,40 @@ fn register_inner(
     let mut typed = crate::registry().inner.lock();
     let mut g = IFACES.lock();
     let v = g.get_or_insert_with(Vec::new);
+    let mut name = alloc_name(v, &RESERVED.lock(), name, Some(mac));
+    match claim {
+        Claim::User { kept } => {
+            if let Err(e) = names::check_free(v, &typed, &name, kept) {
+                return Err((name, e));
+            }
+        }
+        Claim::Driver => {
+            if names::user_has(v, &name) {
+                name = alloc_name(v, &RESERVED.lock(), "eth%d", Some(mac));
+                enumerated_name = true;
+            }
+        }
+    }
     // `dev_index_reserve(net, dev->ifindex)` for a requested index, before
     // anything is allocated. A re-registration of a name keeps its own.
     if requested_ifindex != 0 {
         if requested_ifindex > i32::MAX as u32 {
-            return Err((String::from(name), EINVAL));
+            return Err((name, EINVAL));
         }
-        if ifindex_in_use(v, requested_ifindex, name) {
-            return Err((String::from(name), EBUSY));
+        if ifindex_in_use(v, requested_ifindex, &name) {
+            return Err((name, EBUSY));
         }
     }
-    let name = {
+    // Registering a reserved name consumes the reservation. The number in one
+    // that a driver reserved was chosen here, as `dev_alloc_name` in Linux
+    // (NET_NAME_ENUM).
+    {
         let mut reserved = RESERVED.lock();
-        let name = alloc_name(v, &reserved, name, Some(mac));
-        // Registering a reserved name consumes the reservation. The number
-        // in it was chosen here, as `dev_alloc_name` in Linux
-        // (NET_NAME_ENUM).
-        let before = reserved.len();
-        reserved.retain(|held| *held != name);
-        enumerated_name |= reserved.len() < before;
-        name
-    };
+        enumerated_name |= reserved
+            .iter()
+            .any(|held| held.name == name && !held.requested);
+        reserved.retain(|held| held.name != name);
+    }
     let retired_control = typed
         .iter_mut()
         .find(|entry| entry.name == name && entry.control_namespace.is_some())
@@ -1716,6 +1786,7 @@ fn register_inner(
         tx_backpressure: None,
         tx_headroom: old.as_ref().map_or(0, |old| old.tx_headroom),
         sw_netstats: false,
+        requested: matches!(claim, Claim::User { .. }),
     });
     // `register_netdevice` → NETDEV_REGISTER for a new device (a re-probe
     // or rebind of a known one keeps its registration).
@@ -2793,6 +2864,7 @@ fn namespace_loopback_entry(net_ns_id: u64) -> NetIfaceEntry {
         tx_pools: None,
         tx_headroom: 0,
         sw_netstats: false,
+        requested: false,
     }
 }
 

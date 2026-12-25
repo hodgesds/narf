@@ -774,21 +774,25 @@ pub enum SuspendOutcome { WokeUp(Cause), Aborted(Reason) }
 
 Flow of `suspend_async` and the s2idle equivalent (`suspend_frozen`):
 
-1. Freeze user tasks (`freeze_processes`). One that does not freeze aborts the
+1. Tell the kernel threads that must stop first (`SleepNotifiers`, Linux's PM
+   notifiers): the hwrng feeder finishes its read and starts no other.
+   Hibernation does the same before its filesystem sync, and
+   `software_resume` before it reads the image (`PM_RESTORE_PREPARE`).
+2. Freeze user tasks (`freeze_processes`). One that does not freeze aborts the
    suspend: `SuspendError::Aborted`, with the failure at `SuspendStep::Freeze`.
-2. Prepare the `AsyncSystemPm` devices, then freeze the kernel threads
+3. Prepare the `AsyncSystemPm` devices, then freeze the kernel threads
    (`freeze_kernel_threads`).
-3. Suspend every device (`device_pm`, reverse registration order).
-4. Save the remaining CPU state, suspend the timekeeper and enter the
+4. Suspend every device (`device_pm`, reverse registration order).
+5. Save the remaining CPU state, suspend the timekeeper and enter the
    low-power state (arch-specific). For S3 the wake sources' interrupts stay on
    until then, and a wakeup event that has come by then ends the suspend.
-5. On wake: restore the arch state, interrupt remapping and the IOAPIC
+6. On wake: restore the arch state, interrupt remapping and the IOAPIC
    entries saved before the sleep (`ioapic_resume`), resume the timekeeper
    with the length of the sleep, restart the HPET and its tick broadcast
-   (`timer_pump::resume`), then the devices, and undo steps 2 and 1.
+   (`timer_pump::resume`), then the devices, and undo steps 3, 2 and 1.
 
-The synchronous entries `suspend` and `suspend_to_idle` start at step 3. A
-wakeup event during any of steps 1 to 3 (`pm_wakeup_pending()`) aborts the
+The synchronous entries `suspend` and `suspend_to_idle` start at step 4. A
+wakeup event during any of steps 2 to 4 (`pm_wakeup_pending()`) aborts the
 suspend.
 
 **Time.** CLOCK_MONOTONIC stands still during the sleep and CLOCK_BOOTTIME and
@@ -1889,13 +1893,28 @@ Two layers, one registration path.
 
 **Generic registry** (`power/src/thermal.rs`): zones with warn/crit
 bands (millidegrees C), `ThermalEvent` publication on the
-`power.thermal` bus topic, and the active-cooling governor — the
-installed `CoolingPolicy` (default `StepPolicy`: Normal → 0,
-Warm → 128, Critical → 255) drives every registered `CoolingDevice`
-inline on a band crossing, after the registry lock is released: an ACPI fan
-evaluates AML, which may sleep. `record_temp` and `set_cooling_level` are
-therefore for task context. `unregister_cooling_device` waits for a drive in
-progress.
+`power.thermal` bus topic, and the cooling devices. A crossing is a change
+against the band the last reading was in, so a trip point that moves across the
+temperature is crossed as well.
+
+There are two kinds of zones:
+- `register_bound_zone` (the ACPI zones): only the devices that a trip point's
+  own list names are driven. `manage_zone` ports Linux's `step_wise` governor:
+  with each reading above the trip point a device goes one of its `max_state`
+  steps further, one back while the temperature falls, and is let go once it
+  falls below. Every other fan stays under the control of its hardware.
+- `register_zone` (Devicetree zones, whose `cooling-maps` are not read yet): on
+  a crossing the installed `CoolingPolicy` (default `StepPolicy`: Normal → 0,
+  Warm → 128, Critical → 255) drives every registered `CoolingDevice`.
+  LINUX-GAP: Linux drives only what `cooling-maps` names.
+
+A device gets the highest level anyone asks for, and is not driven before
+someone does. One task at a time drives the devices (`cdev->lock`), after the
+registry lock is released: an ACPI fan evaluates AML, which may sleep. A request
+that finds a drive in progress is carried out by it. `record_temp`,
+`manage_zone`, `set_cooling_level` and `register_cooling_device`, which brings a
+late device to the level of the others, are therefore for task context.
+`unregister_cooling_device` waits for a drive in progress.
 
 ```rust
 pub fn init();   // create registry + install StepPolicy; safe to call
@@ -1903,6 +1922,10 @@ pub fn init();   // create registry + install StepPolicy; safe to call
 pub fn register_zone(cap: &Cap<Thermal, Grant>, name: &str,
                      warn_milli: i32, crit_milli: i32)
     -> Result<u32, ThermalError>;
+pub fn register_bound_zone(..) -> Result<u32, ThermalError>;   // same arguments
+pub struct TripReading<'a> { pub trip: u8, pub devices: &'a [String],
+                             pub throttle: bool, pub trend: Trend }
+pub fn manage_zone(zone: u32, trips: &[TripReading<'_>]);
 pub fn register_cooling_device(cap: &Cap<Thermal, Grant>,
     dev: Arc<dyn CoolingDevice>) -> Result<(), ThermalError>;
 pub fn unregister_cooling_device(cap: &Cap<Thermal, Grant>,
@@ -1914,17 +1937,13 @@ pub fn record_temp(zone: u32, milli_c: i32)
 pub fn set_zone_warn(zone: u32, warn_milli: i32) -> Result<(), ThermalError>;
     // Linux thermal_zone_set_trip_temp: firmware moved the trip.
 pub fn set_cooling_level(level: u8) -> Result<(), ThermalError>;
-pub fn reset_cooling_devices() -> Result<(), ThermalError>;
-    // (#1223): called on resume before re-asserting the level;
-    // drops each device's cached power state so a device
-    // firmware powered off across S3 is driven back on instead
-    // of skipped as already-on.
-pub fn current_cooling_level() -> Option<u8>;   // last driven level
-    // (#916): recorded by the governor on a crossing and by an
-    // explicit set_cooling_level call; drivers/platform's
-    // platform-thermal device_pm entry re-asserts it on resume
-    // (after reset_cooling_devices, #1223), since the governor
-    // alone would never re-drive a level asserted before S3.
+pub fn resume_cooling() -> Result<(), ThermalError>;
+    // (#916, #1223): drivers/platform's platform-thermal device_pm entry
+    // drives every device to its level again on resume. Each device's
+    // cached power state is dropped first, so one that firmware powered
+    // off across S3 is driven back on instead of skipped as already-on.
+pub fn current_cooling_level() -> Option<u8>;   // asked of all devices, by the
+    // governor on a crossing or by set_cooling_level
 pub fn read_temp(zone: u32) -> Result<i32, ThermalError>;
 pub fn zone_count() -> usize;
 pub fn zones_snapshot() -> Vec<(String, i32, ThermalState)>;
@@ -1936,6 +1955,8 @@ pub fn install_active_cooling<P: CoolingPolicy>(
 pub trait CoolingDevice: Send + Sync + core::fmt::Debug {
     fn name(&self) -> &'static str;
     fn set_level(&self, level: u8);   // 0 = off, 255 = max
+    fn max_state(&self) -> u8 { 1 }   // steps from off to full
+    fn acpi_path(&self) -> Option<&str> { None }   // what _ALx may name
     fn reset_cached_power(&self) {}   // default no-op; AcpiFan drops its cached on/off flag
 }
 ```
@@ -1949,22 +1970,22 @@ carries no zone model of its own (#910). Temperature and trip-point
 objects are evaluated as ACPI objects in either firmware shape — a
 Method returning deciKelvin or a Name holding it (the common DSDT
 shape for `_CRT`/`_PSV`/`_ACx`); a methods-only read silently
-produces an empty trip table (#986). Firmware `_CRT` values at or below 2732
-deciKelvin are discarded during trip discovery, matching Linux
-`acpi_thermal_get_critical_trip`. Sensor readings and other trip types retain
-their own validation.
+produces an empty trip table (#986). A trip point counts only between 2180 and
+4480 deciKelvin (`acpi_trip_temp`), `_CRT` only above 2732
+(`acpi_thermal_get_critical_trip`).
 
 The bridge between the layers is the only registration/sampling path:
 
 ```rust
-// power::acpi_thermal — crit ← _CRT | _HOT | i32::MAX,
-// warn ← _PSV | _AC0 | crit/2; sensorless zones skipped;
-// registration failures logged, never swallowed.
+// power::acpi_thermal — crit ← _CRT | i32::MAX, warn ← the passive
+// trip | the first active trip | i32::MAX; zones whose _TMP does not
+// evaluate skipped; registration failures logged, never swallowed.
 pub fn register_with_generic_registry(cap: &Cap<Thermal, Grant>) -> usize;
 pub fn sample_all() -> usize;  // evaluate _TMP, record_temp per bridged zone,
                                // then drive the processors' passive level
 pub async fn monitor();        // the zones' work, in a stackful task
-pub fn queue_check_all();      // after a resume (acpi_thermal_complete)
+pub fn queue_check_all();
+pub fn resume();               // thermal_zone_device_resume, acpi_thermal_complete
 pub fn processor_passive_level() -> u8;   // last level driven to processors
 
 impl ThermalZone {
@@ -1975,6 +1996,10 @@ impl ThermalZone {
     // (Linux acpi_thermal_init_trip): _TC1, _TC2 and _TFP | _TSP
     // evaluate, _PSV is a temperature, _PSL lists devices.
     pub fn processor_passive_trip_milli_c(&self) -> Option<i32>;
+    // _AC0, _AC1, .. with the devices of _AL0, _AL1, .., up to the first
+    // that is no temperature or lists no device.
+    pub fn active_trips(&self) -> Vec<ActiveTripPoint>;
+    pub fn critical_trip_milli_c(&self) -> Option<i32>;   // _CRT
     // _TZP, and _TFP | _TSP for a zone with a passive trip, in ms.
     pub fn polling_delays(&self) -> Delays;
 }
@@ -1993,9 +2018,9 @@ registration failures; the fan log prints "no PNP0C0B fans
 discovered" only when discovery genuinely found none.
 
 **When a zone is read** (Linux `monitor_thermal_zone`, `acpi_thermal_notify`):
-once after registration, after a resume, and on `Notify (zone, 0x80)`; 0x81 and
-0x82 also read the passive and active trip points and `_PSL` again. It is
-polled only at the rates the firmware gives: every `_TFP` / `_TSP` while at or
+once after registration, after a resume, when an ACPI fan registers, and on
+`Notify (zone, 0x80)`; 0x81 first reads the temperatures of the valid passive and
+active trip points again, 0x82 their device lists. It is polled only at the rates the firmware gives: every `_TFP` / `_TSP` while at or
 above the passive trip, else every `_TZP`, a delay above 1 s rounded to a whole
 second. Without them there is no timer. A zone whose passive delay is above its
 polling delay is refused, as in Linux. A `_TMP` that fails is tried again after
@@ -2003,6 +2028,22 @@ polling delay is refused, as in Linux. A `_TMP` that fails is tried again after
 until the next notification or resume. `_TMP`, the trip points and the fans run
 in the monitor's own-stack task with interrupts on and neither the bridge's nor
 the registry's lock held.
+
+**Order at registration** (`acpi_thermal_aml_dependency_fix`,
+`acpi_thermal_probe`): `_CRT`, `_HOT`, `_PSV`, `_ACx` and `_TMP` are evaluated
+once, then `_SCP (0)` selects active cooling, and only then are the trip points,
+`_TMP` and `_TZP` read for use. The `thermal` module's parameters work from the
+command line: `thermal.act`, `.crt`, `.psv`, `.tzp`, `.off`. LINUX-GAP: the
+quirks for the AOpen i915GMm-HFS and Gigabyte 7ZX boards are not applied by
+themselves.
+
+**Critical temperature.** The reading that reaches a valid `_CRT` logs it and
+asks for an orderly protection shutdown
+(`orderly::hw_protection_shutdown("Temperature too high", 0)`, Linux
+`thermal_zone_device_critical` with its default of no forced power-off). A
+`_TMP` of 0 or 0xFFFFFFFF is no reading. `_HOT` shuts nothing down; LINUX-GAP:
+Linux sends an ACPI netlink event there and at `_CRT`. LINUX-GAP: a Devicetree
+zone at its critical trip does not shut down.
 
 Processors are passively cooled by the zones bound to them, and by no
 other (Linux `acpi_thermal_should_bind_cdev`: a cooling device is bound to
@@ -2014,9 +2055,9 @@ policy asks for in the zone's state, and drives
 it changes. A zone with `_PSV` but no `_PSL` — firmware placeholder zones
 that report a constant `_TMP` equal to their own `_PSV` are of this shape —
 has no passive trip (Linux logs "_PSL evaluation failure") and never
-throttles a processor, whatever band the generic registry puts it in. The
-generic registry's inline drive on a band crossing reaches the registered
-cooling devices (the fans) only; the processors are not among them.
+throttles a processor, whatever band the generic registry puts it in.
+LINUX-GAP: Linux steps its processor cooling devices with `_TC1` and `_TC2`; the
+two policy levels stand in for that.
 `_PSL` is read through `narf_aml`'s strict evaluator, which returns
 package elements naming devices as their paths.
 
@@ -2727,6 +2768,14 @@ created during a freeze starts frozen. Work already active runs to
 completion, and `freeze_kernel_threads` waits for it on the same timeout
 loop. `thaw_workqueues` restores `max_active` and starts the work that
 waited.
+
+It also waits until no AML evaluation is in progress
+(`narf_aml::sync::evaluating`), as `acpi_thermal_prepare` flushes the thermal
+queue and `acpi_pm_freeze` waits for the ACPI events. The tasks that evaluate
+AML can be switched out in the middle of a method, and the platform methods
+that run next (`_PTS`, a fan's `_FSL`, `_WAK`) could not get a mutex from a
+task that no longer runs. LINUX-GAP: an evaluation that another CPU begins
+after that wait is not held back.
 
 #### 3.6.0c Hibernation snapshot
 

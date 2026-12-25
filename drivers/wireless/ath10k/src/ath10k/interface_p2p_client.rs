@@ -118,7 +118,7 @@ impl Native {
         if self.mode.load(Ordering::Acquire) != 2 {
             return Err(WirelessError::Busy);
         }
-        if name.is_empty() || name.len() > 15 || name.as_bytes().contains(&0) {
+        if !narf_net::iface::dev_valid_name(name) {
             return Err(WirelessError::InvalidArgs);
         }
         let device_mac = self.p2p_wdev().map(|wdev| Interface::mac(wdev.as_ref()));
@@ -190,7 +190,10 @@ impl Native {
                 narf_net::RegisterError::AuthorityRevoked => WirelessError::Denied,
             })?;
         *device.net_registration.lock() = Some(registration);
-        narf_net::iface::register_with_context(name, address, device.generation, send);
+        if narf_net::iface::register_requested(name, address, device.generation, send).is_err() {
+            narf_net::registry().unregister(name);
+            return Err(WirelessError::Busy);
+        }
         narf_net::iface::set_link_state(name, false);
         narf_net::iface::set_link_metadata(name, false, None, None);
         narf_wireless::registry::register(device.clone());

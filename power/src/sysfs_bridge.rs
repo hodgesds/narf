@@ -657,7 +657,8 @@ impl BatterySupply {
     /// (`drivers/acpi/battery.c:1186-1188`): read the battery afresh
     /// and, when it is critical or at its alarm, report a wakeup event
     /// on its ACPI device (`acpi_pm_wakeup_event`). The read is AML, so
-    /// it runs in a task that can sleep, never in the notify callback.
+    /// it runs in a task with its own stack, which sleeps for the EC and for
+    /// AML mutexes, never in the notify callback.
     fn queue_wakeup_check(self: &Arc<Self>) {
         let supply = self.clone();
         narf_scheduler::spawn_stackful(async move {
@@ -769,8 +770,8 @@ impl BatterySlot {
         }
     }
 
-    /// Re-check presence from task context: `_STA` is AML and must not
-    /// run in the notify callback.
+    /// Re-check presence from a task with its own stack: `_STA` is AML,
+    /// which sleeps, and must not run in the notify callback.
     fn queue_update(self: &Arc<Self>) {
         if self.request_update() {
             let slot = self.clone();

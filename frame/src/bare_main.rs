@@ -4025,20 +4025,6 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     n_pcie,
                     n_mmio
                 );
-                if let Some(dtb) = info.dtb_phys {
-                    // SAFETY: the bus walker already validated this live,
-                    // identity-mapped firmware blob.
-                    if let Some(ppi) = unsafe { narf_bus::aarch64::discover_pmu_ppi(dtb) } {
-                        if narf_interrupts::aarch64::gic::configure_pmu_ppi(ppi).is_ok() {
-                            let _ = writeln!(
-                                console::Writer,
-                                "  pmu: firmware-routed PPI {} enabled",
-                                ppi
-                            );
-                        }
-                    }
-                }
-
                 // PCIe BAR self-allocator. NARF on QEMU virt boots
                 // via `-kernel` without firmware, so PCIe BARs come
                 // up unassigned (read as 0). Initialise the MMIO
@@ -4263,6 +4249,22 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     started,
                     narf_lib::smp::online_count()
                 );
+                // The PMUs, once each CPU type can be asked what it has.
+                // SAFETY: BSP, GIC up, `start_aps` has returned; the DTB was
+                // validated by boot/aarch64.
+                let _ = unsafe {
+                    narf_interrupts::aarch64::pmu_probe::probe(info.dtb_phys.map(|p| p.raw()))
+                };
+                for pmu in narf_arch::aarch64::pmu::pmus() {
+                    let _ = writeln!(
+                        console::Writer,
+                        "  pmu: {} on CPUs {}, {} event counters{}",
+                        pmu.name,
+                        pmu.cpus.list(),
+                        pmu.caps.counters,
+                        if pmu.has_irq { "" } else { ", no interrupt" }
+                    );
+                }
                 // `boot.S` leaves a 2 GiB identity window in TTBR0 (Device at
                 // 0x0, Normal RAM at 0x4000_0000) that nothing replaces
                 // outside a user address space or a domain root, so

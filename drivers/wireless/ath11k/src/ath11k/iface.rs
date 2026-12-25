@@ -4686,7 +4686,7 @@ fn pci_virtual_publish(
         iftype,
         Some(lifecycle),
     );
-    register_pci_netdev(child.clone(), tx_cons, false);
+    register_pci_netdev(child.clone(), tx_cons, false)?;
     Ok(child as Arc<dyn WirelessNetIface>)
 }
 
@@ -4800,6 +4800,16 @@ fn pci_radio_recover<'a>(
     })
 }
 
+/// What a netdev's registration takes from the bus of its radio.
+#[derive(Debug)]
+struct Transport {
+    driver_name: &'static str,
+    send_context: narf_net::iface::SendCtxFn,
+    drain: fn() -> bool,
+    /// The data path's interrupt vector, if it has one of its own.
+    vector: Option<u8>,
+}
+
 /// Common registration for the initial netdev and every child virtual
 /// interface.  Each gets a context-dispatched stack send hook and its own
 /// NARF rings; only the initial netdev is a system-PM owner.
@@ -4815,11 +4825,9 @@ fn register_netdev<Io: RtIo + Sync, Irq: DpIrq, Q: RtQmi>(
     dev: Arc<Ath11kNetdev<Io, Irq, Q>>,
     tx_cons: Consumer<Frame, TX_RING_N>,
     system_pm: Option<Arc<dyn narf_power::system_pm::AsyncSystemPm>>,
-    driver_name: &'static str,
-    send_context: narf_net::iface::SendCtxFn,
-    drain: fn() -> bool,
-    vector: Option<u8>,
-) {
+    transport: Transport,
+    requested: bool,
+) -> Result<(), WirelessError> {
     use core::fmt::Write as _;
     let name = dev.name();
     // cfg80211 → mac80211 calls ath11k's WoW hooks from the platform PM
@@ -4828,8 +4836,19 @@ fn register_netdev<Io: RtIo + Sync, Irq: DpIrq, Q: RtQmi>(
     if let Some(pm) = system_pm {
         narf_power::system_pm::register_async_system_pm(name, pm);
     }
-    narf_net::iface::register_with_context(name, dev.mac(), dev.dispatch_cookie(), send_context);
-    narf_net::iface::set_driver_info(name, driver_name, None, alloc::string::String::new());
+    let (mac, cookie) = (dev.mac(), dev.dispatch_cookie());
+    if requested {
+        narf_net::iface::register_requested(name, mac, cookie, transport.send_context)
+            .map_err(|_| WirelessError::Busy)?;
+    } else {
+        narf_net::iface::register_with_context(name, mac, cookie, transport.send_context);
+    }
+    narf_net::iface::set_driver_info(
+        name,
+        transport.driver_name,
+        None,
+        alloc::string::String::new(),
+    );
     // ath11k_mac_register: hw->netdev_features = NETIF_F_HW_CSUM.
     narf_net::iface::set_offloads(name, super::tx_offload::OFFLOADS);
     // register_netdevice: down, no carrier; IFF_UP opens the hardware.
@@ -4837,7 +4856,7 @@ fn register_netdev<Io: RtIo + Sync, Irq: DpIrq, Q: RtQmi>(
     if let Some(registration) = narf_net::iface::lookup(name) {
         narf_net::iface::set_open_stop_target(&registration, dev.admin_target());
     }
-    narf_net::iface::install_rx_drain(drain);
+    narf_net::iface::install_rx_drain(transport.drain);
     match narf_net::trusted_net_authority().and_then(|a| a.derive().ok()) {
         Some(authority) => {
             if let Err(e) = narf_net::registry().register(&authority, Registered(dev.clone())) {
@@ -4870,7 +4889,7 @@ fn register_netdev<Io: RtIo + Sync, Irq: DpIrq, Q: RtQmi>(
     // (AHB lines, no MSI) it runs on any CPU.
     let d = dev.clone();
     let service = Box::pin(async move { d.run().await });
-    match vector {
+    match transport.vector {
         Some(vector) => {
             narf_interrupts::irq_thread::spawn_irq_thread(vector, service);
         }
@@ -4880,13 +4899,18 @@ fn register_netdev<Io: RtIo + Sync, Irq: DpIrq, Q: RtQmi>(
     }
     let d = dev.clone();
     narf_scheduler::spawn(async move { d.tx_pump(tx_cons).await });
+    Ok(())
 }
 
+/// The radio's first netdev owns its system PM; any other one was asked for by
+/// user space (`NL80211_CMD_NEW_INTERFACE`), and only that one can fail, when its
+/// name is taken.
 fn register_pci_netdev(
     dev: Arc<PciNetdev>,
     tx_cons: Consumer<Frame, TX_RING_N>,
     system_pm_owner: bool,
-) {
+) -> Result<(), WirelessError> {
+    let cookie = dev.dispatch_cookie();
     ACTIVE.lock().push(dev.clone());
     let system_pm = system_pm_owner.then(|| {
         let pm: Arc<dyn narf_power::system_pm::AsyncSystemPm> = dev.clone();
@@ -4896,11 +4920,19 @@ fn register_pci_netdev(
         dev,
         tx_cons,
         system_pm,
-        "ath11k_pci",
-        pci_send_context,
-        pci_drain,
-        super::pci::dp_vector(),
-    );
+        Transport {
+            driver_name: "ath11k_pci",
+            send_context: pci_send_context,
+            drain: pci_drain,
+            vector: super::pci::dp_vector(),
+        },
+        !system_pm_owner,
+    )
+    .inspect_err(|_| {
+        ACTIVE
+            .lock()
+            .retain(|candidate| candidate.dispatch_cookie() != cookie);
+    })
 }
 
 /// `ieee80211_register_hw` + `ieee80211_if_add("wlan%d")` for an
@@ -4936,14 +4968,18 @@ pub fn register_ahb<Io: RtIo + Sync, Irq: DpIrq, Q: RtQmi>(
         None,
     );
     AHB_ACTIVE.lock().push(dev.clone());
-    register_netdev(
+    // Cannot fail: no name was asked for.
+    let _ = register_netdev(
         dev.clone(),
         tx_cons,
         None,
-        "ath11k_ahb",
-        ahb_send_context,
-        ahb_drain,
-        None,
+        Transport {
+            driver_name: "ath11k_ahb",
+            send_context: ahb_send_context,
+            drain: ahb_drain,
+            vector: None,
+        },
+        false,
     );
     if vdev_id != 0 {
         return name;
@@ -5003,7 +5039,7 @@ pub fn register_pci(
         Some(lifecycle),
     );
     let dev = Arc::new(dev);
-    register_pci_netdev(dev.clone(), tx_cons, true);
+    let _ = register_pci_netdev(dev.clone(), tx_cons, true);
     // Bring-up aid: `ath11k.scan=1` / `ath11k.ssid=…` (autoconnect.rs).
     match super::autoconnect::parse(narf_boot::cmdline()) {
         Ok(Some(cfg)) => {

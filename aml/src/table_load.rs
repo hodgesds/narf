@@ -22,11 +22,12 @@
 //! itself, so no crate depends on the other's internals.
 
 use alloc::{sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_acpi::SdtHeader;
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::interpreter::WAIT_MS;
+use crate::sync::{execution_owner, wait_until, ExecutionOwner};
 use crate::AmlError;
 
 /// `sizeof(struct acpi_table_header)`.
@@ -64,25 +65,39 @@ static REGISTRY: IrqSafeSpinLock<Registry> = IrqSafeSpinLock::new(Registry {
 /// `ACPI_MTX_TABLES`): a failed load takes back what it added, which is
 /// only sound when nothing else was added meanwhile. A cooperative gate,
 /// not a spinlock: `LoadTable`'s parameter store may reach hardware.
-static LOADING: AtomicBool = AtomicBool::new(false);
+/// Holds who is loading.
+static LOADING: IrqSafeSpinLock<Option<ExecutionOwner>> = IrqSafeSpinLock::new(None);
 
+#[derive(Debug)]
 pub(crate) struct LoadSerial;
 
 impl Drop for LoadSerial {
     fn drop(&mut self) {
-        LOADING.store(false, Ordering::Release);
+        *LOADING.lock() = None;
         crate::sync::released();
     }
 }
 
+/// Whether `owner` is loading a table.
+pub(crate) fn serial_held_by(owner: ExecutionOwner) -> bool {
+    *LOADING.lock() == Some(owner)
+}
+
 /// Wait for a running load, which needs the interpreter to finish: this gives
-/// it up meanwhile.
+/// it up meanwhile. Past [`WAIT_MS`] the evaluation is aborted.
 pub(crate) fn serialize() -> Result<LoadSerial, AmlError> {
-    let deadline = narf_time::Deadline::after_ms(crate::interpreter::WAIT_MS);
-    crate::sync::wait_until(u16::MAX, deadline, || {
-        Ok(LOADING
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok())
+    serialize_until(narf_time::Deadline::after_ms(WAIT_MS))
+}
+
+fn serialize_until(deadline: narf_time::Deadline) -> Result<LoadSerial, AmlError> {
+    let owner = execution_owner();
+    wait_until(u16::MAX, deadline, || {
+        let mut loading = LOADING.lock();
+        let free = loading.is_none();
+        if free {
+            *loading = Some(owner);
+        }
+        Ok(free)
     })?;
     Ok(LoadSerial)
 }
@@ -310,7 +325,7 @@ pub(crate) fn load(source: Vec<u8>) -> Result<(), AmlError> {
         crate::interpreter::unlocked(|| hook(bytes))?;
     }
     if result.is_ok() {
-        crate::gpe::install_aml_handlers();
+        crate::gpe::table_loaded();
     }
     result
 }
@@ -366,7 +381,7 @@ pub(crate) fn find(
 
 /// After a `LoadTable`: GPE handlers for the new methods, as for `Load`.
 pub(crate) fn loaded_table() {
-    crate::gpe::install_aml_handlers();
+    crate::gpe::table_loaded();
 }
 
 /// Scoped empty registry for kernel smokes: restores the live one (and its
@@ -405,10 +420,35 @@ impl Drop for TestRegistry {
 mod tests {
     use super::*;
     use crate::Value;
-    use core::sync::atomic::AtomicU32;
+    use core::sync::atomic::{AtomicU32, Ordering};
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     static INSTALLS: AtomicU32 = AtomicU32::new(0);
+
+    /// Runs of the GPE table-load hook.
+    static GPE_UPDATES: AtomicU32 = AtomicU32::new(0);
+
+    fn count_gpe_update() {
+        GPE_UPDATES.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Counts the GPE updates loads ask for, and puts the live hook back.
+    struct GpeHook(Option<fn()>);
+
+    impl GpeHook {
+        fn install() -> Self {
+            GPE_UPDATES.store(0, Ordering::Release);
+            Self(crate::gpe::__swap_load_hook_for_test(Some(
+                count_gpe_update,
+            )))
+        }
+    }
+
+    impl Drop for GpeHook {
+        fn drop(&mut self) {
+            crate::gpe::__swap_load_hook_for_test(self.0);
+        }
+    }
 
     fn count_install(_: Arc<[u8]>) {
         INSTALLS.fetch_add(1, Ordering::AcqRel);
@@ -484,12 +524,14 @@ mod tests {
     /// again without a second install. `LoadTable` finds an installed
     /// table by its IDs, stores its parameter, returns Zero when nothing
     /// matches, and takes the table back when the parameter store fails.
+    /// Every table that loaded has the GPEs updated, and no other.
     fn smoke_aml_load_and_load_table() -> TestResult {
         // SAFETY: serialized smoke; the scopes restore the live namespace
         // and table registry.
         let _ns = unsafe { crate::__test_namespace_scope() };
         // SAFETY: as above.
         let _reg = unsafe { __test_registry() };
+        let _gpes = GpeHook::install();
         INSTALLS.store(0, Ordering::Release);
         let _ = subscribe(count_install);
         let a = ssdt(b"DYNTBLA\0", b"DYNA", 0x2a);
@@ -538,8 +580,13 @@ mod tests {
         }
         // Install B and C without loading them, as after a rebuild.
         let Ok(serial) = serialize() else {
-            return TestResult::Fail("no other load may be running");
+            return TestResult::Fail("no load is running, yet the serial was refused");
         };
+        // A second load gives up instead of waiting for ever.
+        if serialize_until(narf_time::Deadline::after_ms(1)).err() != Some(AmlError::ExecutionLimit)
+        {
+            return TestResult::Fail("a wait for the running load must end with an error");
+        }
         let (b, _) = install(Arc::from(ssdt(b"DYNTBLB\0", b"DYNB", 7)));
         let (c, _) = install(Arc::from(ssdt(b"DYNTBLC\0", b"DYNC", 8)));
         let taken_back = match load_found(Found::Installed(b), "\\") {
@@ -571,6 +618,9 @@ mod tests {
         }
         if INSTALLS.load(Ordering::Acquire) != 1 {
             return TestResult::Fail("LoadTable installs nothing");
+        }
+        if GPE_UPDATES.load(Ordering::Acquire) != 2 {
+            return TestResult::Fail("each loaded table must have the GPEs updated once");
         }
         TestResult::Pass
     }

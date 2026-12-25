@@ -641,7 +641,9 @@ pub trait WirelessNetIface: Interface {
 
     /// Create one additional netdev/vdev under this interface's physical
     /// wiphy.  The implementation registers the new interface before
-    /// returning it, so callers can immediately emit `NEW_INTERFACE`.
+    /// returning it, so callers can immediately emit `NEW_INTERFACE`. It does so
+    /// with `narf_net::iface::register_requested`: `name` is user space's choice,
+    /// and the caller has kept it with `narf_net::iface::keep_name`.
     fn new_virtual_interface(
         &self,
         _name: &str,
