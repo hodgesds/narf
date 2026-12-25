@@ -2233,14 +2233,16 @@ pub fn slab::shrink() -> usize;
 /// `slab::shrink`. Backs `/proc/sys/vm/drop_caches`.
 pub fn reclaim::drop_slab() -> usize;
 
-/// Per-domain slab backing (#4165 slice 2), behind the `domain_slab` boot
-/// flag (off by default; runtime-toggleable via
+/// Per-domain slab backing (#4165 slice 2), on unless the boot flag
+/// `domain_slab=off` is given (runtime-toggleable via
 /// `/sys/kernel/mm/domain_slab/enabled`). With it on, an allocation made
-/// inside a non-FRAME domain scope is served from that domain's own slab
-/// pages — one central list per (domain, class), no page ever shared
-/// between domains — and charged against the domain's quota. When that slab
-/// refuses, `alloc_in_domain` and `slab::alloc` fail. For a driver domain
-/// the global allocator then takes the memory from the shared heap,
+/// in the scope of a domain other than FRAME and USERSPACE_K is served from
+/// that domain's own slab pages — one central list per (domain, class), no
+/// page ever shared between domains — and charged against the domain's quota.
+/// What a system call allocates (USERSPACE_K) is the kernel's own and comes
+/// from the shared heap, under no quota. When a domain's slab refuses,
+/// `alloc_in_domain` and `slab::alloc` fail. For a driver domain the global
+/// allocator then takes the memory from the shared heap,
 /// uncharged and counted in `shared_fallbacks`, because a null there panics
 /// the kernel. Frees
 /// route by the owner recorded in the frame descriptor, so cross-domain
@@ -2253,7 +2255,7 @@ pub fn reclaim::drop_slab() -> usize;
 /// probe. Domain pages are lazy (unused domain = no pages) and empty pages
 /// are reclaimed on watermark drain/quota pressure/shrink. Tight
 /// small-machine defaults, root-raisable via sysfs: 2 MiB limit / 1 MiB
-/// watermark per non-FRAME domain, 16 MiB global footprint budget
+/// watermark per domain with its own slab, 16 MiB global footprint budget
 /// (`total_limit_bytes`).
 pub fn slab::domain::mark_domains_ready();
 pub fn slab::domain::phase() -> BootstrapPhase;
