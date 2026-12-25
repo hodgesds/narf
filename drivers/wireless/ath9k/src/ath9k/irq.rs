@@ -23,8 +23,10 @@
 //! exactly as Linux kills interrupts in `ath_isr` and resumes in the tasklet.
 use super::packet::{Error, Port};
 #[cfg(feature = "module")]
-use crate::ath9k::platform::compat::narf_lib;
+use crate::ath9k::platform::compat::{narf_lib, narf_scheduler};
 use alloc::sync::Arc;
+#[cfg(feature = "builtin")]
+use core::sync::atomic::AtomicU16;
 use core::{
     future::Future,
     pin::Pin,
@@ -293,13 +295,29 @@ pub(super) fn cause(port: &impl Port, imr: u32) -> Result<Option<Events>, Error>
 pub(super) struct Signal {
     count: AtomicU64,
     waker: IrqSafeSpinLock<Option<Waker>>,
+    /// The vector that raises this signal; [`NO_VECTOR`] without one.
+    #[cfg(feature = "builtin")]
+    vector: AtomicU16,
 }
+#[cfg(feature = "builtin")]
+const NO_VECTOR: u16 = u16::MAX;
 impl Signal {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             count: AtomicU64::new(0),
             waker: IrqSafeSpinLock::new(None),
+            #[cfg(feature = "builtin")]
+            vector: AtomicU16::new(NO_VECTOR),
         })
+    }
+    /// The vector that raises this signal from now on.
+    #[cfg(feature = "builtin")]
+    pub fn set_vector(&self, vector: u8) {
+        self.vector.store(u16::from(vector), Ordering::Release);
+    }
+    #[cfg(feature = "builtin")]
+    pub fn vector(&self) -> Option<u8> {
+        u8::try_from(self.vector.load(Ordering::Acquire)).ok()
     }
     /// Vector top half: count and wake; never touches the BAR.
     pub fn raise(&self) {
@@ -319,6 +337,21 @@ impl Signal {
             fallback,
         }
     }
+}
+/// Spawn the task that services the device. It is `ath9k_tasklet`, which runs
+/// on the CPU that took the interrupt: the task follows the vector of `signal`.
+/// A device that is polled has no such CPU, and any will do.
+pub(super) fn spawn_service<F>(signal: Option<Arc<Signal>>, service: F)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    #[cfg(feature = "builtin")]
+    if let Some(vector) = signal.as_ref().and_then(|signal| signal.vector()) {
+        narf_interrupts::irq_thread::spawn_irq_thread(vector, service);
+        return;
+    }
+    drop(signal);
+    narf_scheduler::spawn(service);
 }
 pub(super) struct Wait<'a, F> {
     signal: &'a Signal,

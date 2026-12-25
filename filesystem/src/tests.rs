@@ -4104,6 +4104,40 @@ fn smoke_fs_fuse_reply_wakes_exact_waiter() -> TestResult {
 }
 kernel_test_in!("filesystem", smoke_fs_fuse_reply_wakes_exact_waiter);
 
+/// `fuse_send_init`: a mount queues FUSE_INIT itself, so the daemon reads it
+/// before any request of the mount's users, whenever the task that waits for
+/// the answer gets to run.
+fn smoke_fs_fuse_init_is_the_first_request() -> TestResult {
+    use crate::fuse::{pod_from_bytes, FuseInHeader, FuseOpcode};
+    use crate::fuse_conn::{FuseConnection, FuseFs};
+    use alloc::sync::Arc;
+
+    let conn = Arc::new(FuseConnection::new());
+    let fs = FuseFs::new("fuse-init-first", Arc::clone(&conn));
+    let Ok(unique) = fs.send_init() else {
+        return TestResult::Fail("a live connection refused FUSE_INIT");
+    };
+    conn.submit_noreply(FuseOpcode::Forget, 1, &[0; 8]);
+    let Some(header) = conn
+        .dequeue_request()
+        .and_then(|request| pod_from_bytes::<FuseInHeader>(&request))
+    else {
+        return TestResult::Fail("no request was queued");
+    };
+    if header.opcode != FuseOpcode::Init as u32 || header.unique != unique {
+        return TestResult::Fail("FUSE_INIT is not the first request");
+    }
+    if (header.nodeid, header.uid, header.gid, header.pid) != (0, 0, 0, 0) {
+        return TestResult::Fail("FUSE_INIT names a node or a caller");
+    }
+    conn.disconnect();
+    if fs.send_init().is_ok() {
+        return TestResult::Fail("a dead connection took FUSE_INIT");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_init_is_the_first_request);
+
 fn smoke_fs_fuse_request_timeout_aborts_connection() -> TestResult {
     use crate::fuse_conn::FuseConnection;
     use alloc::sync::Arc;

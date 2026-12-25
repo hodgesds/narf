@@ -249,6 +249,7 @@ pub fn start_watcher() {
     if WATCHER_SPAWNED.swap(true, Ordering::AcqRel) {
         return;
     }
+    // On its own stack: the providers evaluate AML, which sleeps.
     narf_scheduler::spawn_stackful(async {
         loop {
             let deadline = narf_time::Deadline::after_ms(POLL_INTERVAL_MS);
