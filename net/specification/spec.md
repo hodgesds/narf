@@ -2742,7 +2742,9 @@ encapsulations).
   sockets has the innermost lock: a packet copies the sockets it may belong
   to, and asks each for its binding (`XfrmSock::xfrm_binding`), or lets go of
   the last reference to one, after the table is unlocked. It takes references
-  only to sockets of its namespace and protocol (`XfrmSock::xfrm_proto`), so
+  only to sockets of its namespace, protocol (`XfrmSock::xfrm_proto`) and port,
+  which the table is ordered by; whoever implements `XfrmSock` says when a socket's
+  port changes (`sock::port_changed`) and when it closes (`sock::forget`). So
   the segments of a closing TCP socket keep no other socket. Only UDP sockets
   have a binding: a policy on a TCP, raw or ping socket is stored and does not
   apply to its packets, unlike on Linux. `UDP_ENCAP` takes 0,

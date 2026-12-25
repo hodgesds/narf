@@ -809,6 +809,7 @@ impl SocketFile {
     /// of a socket a disconnect had unhashed.
     fn install_binding(&self, addr: u32, port: u16, addr_locked: bool, port_locked: bool) {
         let mut st = self.state.lock();
+        self.xfrm_port_changed(port);
         if let SocketState::InetDgram {
             local_addr,
             local_port,
@@ -962,6 +963,7 @@ impl SocketFile {
                 } else {
                     let p = *local_port;
                     *local_port = 0;
+                    self.xfrm_port_changed(0);
                     Some(p)
                 }
             } else {

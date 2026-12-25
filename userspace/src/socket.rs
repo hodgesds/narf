@@ -15150,6 +15150,7 @@ impl Drop for SocketFile {
             sock.release();
         }
         self.release_pfkey();
+        self.release_xfrm();
         self.release_can();
         if let SocketState::Inet6Raw {
             icmp6_sock_id: Some(id),

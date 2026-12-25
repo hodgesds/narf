@@ -406,6 +406,7 @@ impl SocketFile {
     /// locked.
     fn install_inet6_binding(&self, addr: [u8; 16], port: u16, scope_id: u32, port_locked: bool) {
         let mut state = self.state.lock();
+        self.xfrm_port_changed(port);
         let (inbox, rmem, peer) = match &mut *state {
             SocketState::Inet6Dgram {
                 inbox, rmem, peer, ..
@@ -652,6 +653,7 @@ impl SocketFile {
                 if !*port_locked && *local_port != 0 {
                     let port = *local_port;
                     *local_port = 0;
+                    self.xfrm_port_changed(0);
                     Some(port)
                 } else {
                     None
