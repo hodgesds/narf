@@ -48,8 +48,8 @@ const CMD_SW_SUSPEND: u64 = 0xd000_fce2;
 /// RESTART goes through narf-power's FADT/CF9 reset; POWER_OFF and HALT both
 /// enter ACPI S5 (NARF has no "halted but powered" CPU parking state worth
 /// distinguishing — Linux's own `poweroff_fallback_to_halt` folds the pair
-/// the other way when it cannot power off). The Ctrl-Alt-Del toggles are
-/// accepted no-ops.
+/// the other way when it cannot power off). The Ctrl-Alt-Del commands decide
+/// what [`ctrl_alt_del`] does.
 ///
 /// Neither syncs: "reboot doesn't sync: do that yourself before calling
 /// this". The caller (systemd-shutdown, the `reboot` binary) has synced and
@@ -117,12 +117,11 @@ pub(crate) fn sys_reboot(ctx: &mut dyn TrapContext) {
     }
 
     match cmd {
-        CMD_CAD_ON | CMD_CAD_OFF => ctx.set_return(SyscallReturn::ok(0)),
-        CMD_RESTART => {
-            use core::fmt::Write;
-            let _ = writeln!(narf_console::Writer, "reboot: Restarting system");
-            narf_power::system::reboot();
+        CMD_CAD_ON | CMD_CAD_OFF => {
+            CTRL_ALT_DEL.store(i32::from(cmd == CMD_CAD_ON), Ordering::Release);
+            ctx.set_return(SyscallReturn::ok(0));
         }
+        CMD_RESTART => restart(),
         // `strncpy_from_user(&buffer[0], arg, sizeof(buffer) - 1)` then
         // `kernel_restart(buffer)`: the string names the restart mode for
         // the arch/firmware hook. A faulting `arg` is -EFAULT — the one
@@ -162,6 +161,95 @@ pub(crate) fn sys_reboot(ctx: &mut dyn TrapContext) {
         // LINUX-GAP: SW_SUSPEND is -EINVAL (see module docs).
         CMD_SW_SUSPEND => ctx.set_return(errno_ret(EINVAL)),
         _ => ctx.set_return(errno_ret(EINVAL)),
+    }
+}
+
+/// `kernel_restart(NULL)`.
+fn restart() -> ! {
+    use core::fmt::Write;
+    let _ = writeln!(narf_console::Writer, "reboot: Restarting system");
+    narf_power::system::reboot()
+}
+
+/// `C_A_D`, `/proc/sys/kernel/ctrl-alt-del`: unless it is 0, Ctrl+Alt+Del
+/// restarts the machine. 1 until init asks for the signal instead
+/// (`LINUX_REBOOT_CMD_CAD_OFF`).
+static CTRL_ALT_DEL: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(1);
+
+/// `cad_pid`, `/proc/sys/kernel/cad_pid`: the process that gets the signal, by its
+/// number in the root pid namespace. [`CAD_PID_GONE`] is set once it has been
+/// reaped, so that a later process with that number does not get the signal.
+static CAD_PID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(INIT_PID);
+const CAD_PID_GONE: u64 = 1 << 63;
+
+/// `kern_reboot_table`: the two files above.
+pub(crate) fn install_ctrl_alt_del() {
+    use narf_filesystem::procfs::sys::{register_sysctl, SysctlEntry};
+    narf_filesystem::console_tty::install_ctrl_alt_del_hook(ctrl_alt_del);
+    register_sysctl(SysctlEntry {
+        path: "kernel/ctrl-alt-del",
+        read: || alloc::format!("{}\n", CTRL_ALT_DEL.load(Ordering::Acquire)),
+        write: Some(|v| {
+            CTRL_ALT_DEL.store(parse_int(v)?, Ordering::Release);
+            Ok(())
+        }),
+        perms: 0o644,
+    });
+    // `proc_do_cad_pid`: the number as the caller's pid namespace has it.
+    register_sysctl(SysctlEntry {
+        path: "kernel/cad_pid",
+        read: || {
+            let pid = CAD_PID.load(Ordering::Acquire) & !CAD_PID_GONE;
+            alloc::format!("{}\n", report_pid_to(current_task_id(), pid))
+        },
+        write: Some(|v| {
+            let pid = u64::try_from(parse_int(v)?)
+                .ok()
+                .and_then(|nr| accept_pid_from(current_task_id(), nr))
+                .filter(|&pid| pid_to_task_raw(pid).is_some())
+                .ok_or(narf_filesystem::FsError::NoSuchProcess)?;
+            CAD_PID.store(pid, Ordering::Release);
+            Ok(())
+        }),
+        perms: 0o600,
+    });
+}
+
+/// `proc_dointvec` for one `int`.
+fn parse_int(v: &str) -> Result<i32, narf_filesystem::FsError> {
+    narf_filesystem::procfs::sys_kernel::parse_dointvec_minmax(
+        v,
+        i64::from(i32::MIN),
+        i64::from(i32::MAX),
+    )
+    .map(|n| n as i32)
+}
+
+/// `free_pid`: the number may name another process from now on.
+pub(crate) fn cad_pid_released(pid: u64) {
+    let _ = CAD_PID.compare_exchange(
+        pid,
+        pid | CAD_PID_GONE,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+}
+
+/// `ctrl_alt_del`: the keys were pressed on a virtual terminal. Restart the
+/// machine, or send init (or what `cad_pid` names) SIGINT (`kill_cad_pid`), which
+/// systemd takes for a wish to shut down in order and restart.
+fn ctrl_alt_del() {
+    const SIGINT: u32 = 2;
+    if CTRL_ALT_DEL.load(Ordering::Acquire) != 0 {
+        // `cad_work`: the devices are shut down, which may sleep.
+        narf_scheduler::spawn_stackful(async {
+            restart();
+        });
+    } else {
+        let pid = CAD_PID.load(Ordering::Acquire);
+        if pid & CAD_PID_GONE == 0 {
+            kill_process(pid, SIGINT, GroupSigInfo::Kernel);
+        }
     }
 }
 

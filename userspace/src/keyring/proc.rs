@@ -32,6 +32,14 @@ impl KeyTables for Tables {
     fn key_users(&self) -> Arc<dyn ProcFile> {
         Arc::new(KeyUsers(opener()))
     }
+
+    fn charge(&self, uid: u32, bytes: usize) -> bool {
+        key::charge(uid, bytes)
+    }
+
+    fn uncharge(&self, uid: u32, bytes: usize) {
+        key::uncharge(uid, bytes);
+    }
 }
 
 /// `file->f_cred`: what the table shows does not change with who reads it.

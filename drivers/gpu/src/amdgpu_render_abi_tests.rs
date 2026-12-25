@@ -1454,8 +1454,39 @@ fn userptr_mmap_offset_is_eperm_and_ordinary_buffers_map() -> TestResult {
             ),
             Err(FsError::OperationNotPermitted)
         );
+        // Its pages are the process's: amdgpu_gem_op_ioctl places it nowhere.
+        let mut placement = [0u8; 16];
+        placement[..4].copy_from_slice(&handle.to_le_bytes());
+        placement[4..8].copy_from_slice(&uapi::AMDGPU_GEM_OP_SET_PLACEMENT.to_le_bytes());
+        for domain in [uapi::AMDGPU_GEM_DOMAIN_VRAM, uapi::AMDGPU_GEM_DOMAIN_GTT] {
+            placement[8..16].copy_from_slice(&u64::from(domain).to_le_bytes());
+            assert_eq!(
+                op(&state, placement.as_ptr() as usize),
+                Err(FsError::OperationNotPermitted)
+            );
+        }
+        assert_eq!(
+            state.object(handle).unwrap().preferred_domains(),
+            u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT)
+        );
     }
     let plain = create(&state, 8192, u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT));
+    // An ordinary buffer takes one, with the struct of 16 bytes and with that
+    // of 24, whose padding is 0 or EINVAL.
+    let mut request = [0u8; 24];
+    request[..4].copy_from_slice(&plain.to_le_bytes());
+    request[4..8].copy_from_slice(&uapi::AMDGPU_GEM_OP_SET_PLACEMENT.to_le_bytes());
+    request[8..16].copy_from_slice(&u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT).to_le_bytes());
+    for (size, padding, wanted) in [
+        (16, 0, Ok(0)),
+        (16, 1, Ok(0)),
+        (24, 0, Ok(0)),
+        (24, 1, Err(FsError::InvalidData)),
+    ] {
+        request[20] = padding;
+        let cmd = amd(uapi::DRM_AMDGPU_GEM_OP) | (size << 16);
+        assert_eq!(dispatch(cmd, request.as_ptr() as usize, &state), wanted);
+    }
     let offset = mmap_offset(plain);
     let own = state.object(plain).unwrap().frames(0, 8192).unwrap();
     assert_eq!(own.len(), 2);
