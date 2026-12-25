@@ -20,7 +20,7 @@ pub(super) fn waitid_set_error(ctx: &mut dyn TrapContext, infop: u64, errno: i64
     ctx.set_return(errno_ret(errno));
 }
 
-fn waitid_write_empty_infop(infop: u64) -> Result<(), u64> {
+pub(super) fn waitid_write_empty_infop(infop: u64) -> Result<(), u64> {
     if infop == 0 {
         return Ok(());
     }

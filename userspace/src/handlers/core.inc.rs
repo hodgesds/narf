@@ -16900,13 +16900,12 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // fork branch takes the fused `signal_fork` (handler deep-copy +
     // mask seed in one step).
     if (flags & CLONE_CLEAR_SIGHAND) != 0 && !share_sighand && !share_thread {
-        // clone3 CLONE_CLEAR_SIGHAND: the child starts with every
-        // disposition SIG_DFL. Simply don't copy the parent's table —
-        // an absent SIGACTION_TABLE entry IS the all-default table
-        // (delivery falls back to default actions; sys_rt_sigaction
-        // lazily allocates on first write). glibc posix_spawn passes
-        // this on every spawn to close the handler-inheritance race.
-        signal_mask_fork(parent_pid, child_tid.raw());
+        // clone3 CLONE_CLEAR_SIGHAND: the child starts without its parent's
+        // handlers, but still ignores what that ignores (`copy_sighand` ->
+        // `flush_signal_handlers(tsk, 0)`). glibc posix_spawn passes this on
+        // every spawn to close the handler-inheritance race.
+        signal_fork(parent_pid, child_tid.raw());
+        sigaction_exec_reset(child_tid.raw());
     } else if share_sighand || share_thread {
         sigaction_share(parent_pid, child_tid.raw());
         signal_mask_fork(parent_pid, child_tid.raw());
@@ -18559,10 +18558,10 @@ fn own_stack_wait_child(ctx: &mut dyn TrapContext) {
             crate::user_task::drop_wait_child_waker(parent);
             return abandon(ctx);
         }
-        // A deliverable signal is pending — abandon the wait with EINTR. The
-        // syscall-return path (the caller returns straight after this) runs
-        // the signal-delivery hook, so the handler executes and the syscall
-        // returns -EINTR; musl's waitpid loop then re-issues the wait.
+        // A signal to act on: `do_wait` returns -ERESTARTSYS. Its delivery at
+        // the return to user makes that -EINTR for a handler without
+        // SA_RESTART. With SA_RESTART, or after a stop that ran no handler, the
+        // call runs again from its arguments.
         if has_interrupting_signal(parent) {
             crate::user_task::drop_wait_child_waker(parent);
             // Abandoning the wait — drop the staged rusage pointer so a
@@ -18570,17 +18569,12 @@ fn own_stack_wait_child(ctx: &mut dyn TrapContext) {
             let _ = take_wait_rusage_ptr(parent);
             uc.wait_child_pending
                 .store(false, core::sync::atomic::Ordering::Release);
-            // Deliver the pending signal NOW. The own-stack syscall return
-            // (`dispatch_syscall` + its sysret asm) runs NO delivery hook, so
-            // unlike the trap-return paths we must set up the handler frame
-            // here: `maybe_deliver_signal_before_yield` bakes -EINTR into the
-            // saved state and invokes the signal-delivery hook, so the handler
-            // runs on this sysret and the syscall returns -EINTR (musl's
-            // waitpid loop then re-issues the wait). If no hook is installed
-            // (test contexts) fall back to a bare -EINTR.
-            if !maybe_deliver_signal_before_yield(ctx, SYSCALL_NUM_NONE) {
-                ctx.set_return(errno_ret(EINTR)); // -EINTR
+            if is_waitid && handler_sys_waitid::waitid_write_empty_infop(status_ptr).is_err() {
+                // As for any other error of waitid(2).
+                ctx.set_return(errno_ret(EFAULT));
+                return;
             }
+            restart_interrupted_syscall(ctx, crate::user_task::SYSCALL_RESTART_SYS);
             return;
         }
         // SAFETY: CPL0 on our own kernel stack, a stackful task is current.

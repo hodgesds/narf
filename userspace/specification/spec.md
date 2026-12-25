@@ -2159,9 +2159,12 @@ namespace that is a child subreaper, or else to the namespace's init. When that 
 exits, every process of the namespace is killed, and init is not a zombie before they
 are gone. No process can be created there any more (`ENOMEM`). After a `reboot` in
 the namespace, init dies of SIGHUP (restart) or SIGINT (halt and power-off).
-A child whose parent ignores SIGCHLD, or handles it with `SA_NOCLDWAIT`, is reaped as
-it exits, and a wait that has no child left to wait for ends with `ECHILD`. A zombie
+A child whose parent ignores SIGCHLD, or set `SA_NOCLDWAIT` for it, with a handler or
+without, is reaped as it exits, and a wait that has no child left to wait for ends with `ECHILD`. A zombie
 whose tracer exits without waiting for it goes to its parent.
+A signal that interrupts wait4(2) or waitid(2) restarts the call under `SA_RESTART`, as
+does a stop and a continue; another handler makes it `EINTR`. A handler runs with its
+`sa_mask` blocked, and its own signal unless it has `SA_NODEFER`.
 A child tells its parent of its exit with the signal that clone(2) named, or
 with SIGCHLD once the parent has executed another program since then
 (`parent_exec_id` and `self_exec_id`); `__WCLONE` still selects by the signal

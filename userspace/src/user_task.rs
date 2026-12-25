@@ -3943,8 +3943,9 @@ impl core::future::Future for UserTaskFuture {
                     // abandon the wait with EINTR: bake -EINTR into the saved
                     // frame, clear the wait state, and fall through to
                     // re-enter user mode, where the delivery hook runs the
-                    // handler and the syscall returns -EINTR (musl's waitpid
-                    // loop re-issues the wait, which then reaps). Without this
+                    // handler. Tasks have stacks of their own outside the test
+                    // harness, and there `own_stack_wait_child` restarts the
+                    // call as SA_RESTART says; this arm cannot. Without this
                     // a parent blocked in wait4 while CPU-bound children spin
                     // never takes its SIGALRM — the SMP chroot_run/stress-ng
                     // hang.
