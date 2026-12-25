@@ -28,6 +28,8 @@
 //! | `conf/<dev>/forwarding`        | ditto, per ingress interface           |
 //! | `conf/<dev>/send_redirects`    | `net::ip_forward` redirect generation  |
 //! | `conf/{all,<dev>}/rp_filter`   | `net::tcp_stack` `reverse_path_ok`     |
+//! | `conf/{all,<dev>}/accept_local` | `net::ip_local::is_martian`, ARP input |
+//! | `conf/{all,<dev>}/route_localnet` | ditto                                |
 //! | `ipv6/conf/<dev>/accept_ra`    | `net::ipv6_stack` RA processing        |
 //! | `ipv6/conf/<dev>/autoconf`     | ditto, SLAAC on a PIO                  |
 //! | `ipv6/conf/<dev>/use_tempaddr` | ditto, RFC 8981 temporary addresses    |
@@ -541,6 +543,30 @@ pub fn register_all() {
         path: "net/ipv4/conf/default/rp_filter",
         read: || read_atomic(&narf_lib::sysctl::ipv4::RP_FILTER_DEFAULT),
         write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::RP_FILTER_DEFAULT, s)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/conf/all/accept_local",
+        read: || read_atomic(&narf_lib::sysctl::ipv4::ACCEPT_LOCAL_ALL),
+        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::ACCEPT_LOCAL_ALL, s)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/conf/default/accept_local",
+        read: || read_atomic(&narf_lib::sysctl::ipv4::ACCEPT_LOCAL_DEFAULT),
+        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::ACCEPT_LOCAL_DEFAULT, s)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/conf/all/route_localnet",
+        read: || read_atomic(&narf_lib::sysctl::ipv4::ROUTE_LOCALNET_ALL),
+        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::ROUTE_LOCALNET_ALL, s)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/conf/default/route_localnet",
+        read: || read_atomic(&narf_lib::sysctl::ipv4::ROUTE_LOCALNET_DEFAULT),
+        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::ROUTE_LOCALNET_DEFAULT, s)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
@@ -1381,14 +1407,26 @@ enum DevKey {
     Forwarding,
     SendRedirects,
     RpFilter,
+    AcceptLocal,
+    RouteLocalnet,
 }
 
 impl DevKey {
+    const ALL: [Self; 5] = [
+        DevKey::Forwarding,
+        DevKey::SendRedirects,
+        DevKey::RpFilter,
+        DevKey::AcceptLocal,
+        DevKey::RouteLocalnet,
+    ];
+
     fn name(self) -> &'static str {
         match self {
             DevKey::Forwarding => "forwarding",
             DevKey::SendRedirects => "send_redirects",
             DevKey::RpFilter => "rp_filter",
+            DevKey::AcceptLocal => "accept_local",
+            DevKey::RouteLocalnet => "route_localnet",
         }
     }
 
@@ -1397,6 +1435,8 @@ impl DevKey {
             DevKey::Forwarding => narf_lib::sysctl::ipv4::device_forwarding_value(iface),
             DevKey::SendRedirects => narf_lib::sysctl::ipv4::device_send_redirects_value(iface),
             DevKey::RpFilter => narf_lib::sysctl::ipv4::device_rp_filter_value(iface),
+            DevKey::AcceptLocal => narf_lib::sysctl::ipv4::device_accept_local_value(iface),
+            DevKey::RouteLocalnet => narf_lib::sysctl::ipv4::device_route_localnet_value(iface),
         }
     }
 
@@ -1407,6 +1447,8 @@ impl DevKey {
                 narf_lib::sysctl::ipv4::set_device_send_redirects(iface, v != 0)
             }
             DevKey::RpFilter => narf_lib::sysctl::ipv4::set_device_rp_filter(iface, v),
+            DevKey::AcceptLocal => narf_lib::sysctl::ipv4::set_device_accept_local(iface, v),
+            DevKey::RouteLocalnet => narf_lib::sysctl::ipv4::set_device_route_localnet(iface, v),
         }
     }
 }
@@ -1485,7 +1527,7 @@ pub fn register_dev_conf(iface: &str) {
             }),
         );
     }
-    for key in [DevKey::Forwarding, DevKey::SendRedirects, DevKey::RpFilter] {
+    for key in DevKey::ALL {
         super::register_proc(
             &dev_conf_path(iface, key),
             alloc::sync::Arc::new(DevConfFile {

@@ -1987,9 +1987,14 @@ IP_PKTINFO).
 Received packets with a loopback address are martians unless they arrived on
 the namespace's `lo`: IPv4 input drops a 127.0.0.0/8 source or destination
 after PRE_ROUTING, before the delivery-or-forward decision
-(`ip_route_input_slow` with `route_localnet` = 0, which has no switch here),
-and IPv6 input drops a `::1` source or destination, and a v4-mapped source on
-any device (`ip6_rcv_core`). Packet taps still see them.
+(`ip_route_input_slow`; `conf/<dev>/route_localnet` admits them), IPv6 input a
+`::1` source or destination and, on any device, a v4-mapped source
+(`ip6_rcv_core`). The same places drop a source that no other host can have:
+for IPv4 a group, the limited broadcast, an address of the namespace's own
+(`fib_validate_source`, whatever `rp_filter` is; `conf/<dev>/accept_local`
+admits it) and 0.0.0.0, except to the limited broadcast, to 224.0.0.0/24 and
+for IGMP, and drop the destination 0.0.0.0 from any other source; for IPv6 a group, and a destination group of scope 0 or, away from
+`lo`, 1. Packet taps still see them.
 `iface::is_local_addr_in(ns, ip)` reports whether `ip` is one of the
 namespace's addresses (or in 127.0.0.0/8); `iface::is_broadcast_in(ns, ip)`
 reports the limited broadcast or a local subnet's `prefix | ~mask` for
@@ -2000,8 +2005,8 @@ datagram when the receive queue is full, and drop received datagrams whose
 length field is shorter than the header or longer than the segment.
 ARP input (`tcp_stack::handle_arp_on_in`) follows `arp_process` with the
 defaults arp_ignore=0 and arp_filter=0: a request for a multicast or
-loopback target is dropped; a request for any address local to the
-namespace is answered from the device it arrived on, with that device's MAC
+(without `route_localnet`) loopback target is dropped; a request for any
+address local to the namespace is answered from the device it arrived on, with that device's MAC
 (so two NICs on one subnet each answer for both addresses, as Linux does);
 an RFC 2131 DAD probe (sender 0.0.0.0) for a local address is answered the
 same way and teaches no neighbour. With the default `arp_accept=0`, an
