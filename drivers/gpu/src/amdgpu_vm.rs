@@ -805,7 +805,7 @@ impl narf_filesystem::DrmFence for Moved {
 /// untouched. CPU leases and unregistered VM mappings still pin backing.
 ///
 /// The copy comes after every fence of the buffer's reservation
-/// (`amdgpu_ttm_prepare_job`: `amdgpu_sync_resv` up to BOOKKEEP) and after the
+/// (`amdgpu_ttm_prepare_job`, up to BOOKKEEP) and after the
 /// last job of every address space that maps the buffer, listed by its
 /// submission or not: it copies what they wrote. The gate keeps later jobs
 /// out, so these are all. When the card has a transfer engine for the
@@ -825,6 +825,18 @@ pub(crate) async fn relocate(
     object: &alloc::sync::Arc<crate::amdgpu_gem::GemObject>,
     to_vram: bool,
 ) -> Result<(), FsError> {
+    let deadline = narf_time::monotonic_ns().saturating_add(RELOCATE_WAIT_NS);
+    relocate_until(gate, object, to_vram, deadline).await
+}
+
+/// [`relocate`] that waits for jobs and fences until monotonic `deadline` at
+/// most: one time for all moves under the same gate.
+pub(crate) async fn relocate_until(
+    gate: &crate::amdgpu_gem::PlacementGuard,
+    object: &alloc::sync::Arc<crate::amdgpu_gem::GemObject>,
+    to_vram: bool,
+    deadline: u64,
+) -> Result<(), FsError> {
     use core::sync::atomic::Ordering;
     let card = gate.card();
     if object.card() != Some(card) {
@@ -838,6 +850,11 @@ pub(crate) async fn relocate(
         return Err(FsError::Busy);
     }
     object.prune_retired();
+    // Full VRAM refuses the move before it waits for anything: with more
+    // buffers than fit, every submission asks for such a move.
+    if to_vram && crate::amdgpu_gem::vram_full(card, object) {
+        return Err(FsError::NoSpace);
+    }
     let vms: Vec<_> = VMS
         .lock()
         .iter()
@@ -884,7 +901,6 @@ pub(crate) async fn relocate(
                 || (transfer.is_some() && source.vram_address().is_some())
         }
     };
-    let deadline = narf_time::monotonic_ns().saturating_add(RELOCATE_WAIT_NS);
     let before = object
         .dma_buf()
         .resv
@@ -997,7 +1013,9 @@ pub(crate) async fn relocate(
     for (vm, mapping, _) in &bindings {
         vm.prepare_move(mapping)?;
     }
-    drop(moving);
+    // The fence signals once the mappings follow the move. The CPU's copy
+    // below runs without one, since it refuses a buffer with a pending fence.
+    let moving = moving.filter(|_| staged.is_some());
     // No await after this point. The gate keeps all registered PTE users
     // idle; another CPU acquiring a CPU lease makes relocate refuse Busy.
     let rebind = Rebind {
@@ -1019,6 +1037,7 @@ pub(crate) async fn relocate(
         None => crate::amdgpu_gem::cpu_mapping::relocate(object, to_vram),
     };
     drop(rebind);
+    drop(moving);
     // An async move committed while jobs were in flight: retain the
     // replaced source until those jobs end, so the GPU never reaches freed
     // memory. The reservation knows the jobs that listed the buffer; `jobs`

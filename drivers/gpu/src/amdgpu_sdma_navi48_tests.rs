@@ -235,7 +235,7 @@ fn fixture() -> (Pool, Engine<Fake>, gmc::Aperture, MmioRegion) {
         engine,
         gmc::Aperture {
             start: 0xc_0000_0000,
-            size: 2 << 20,
+            size: gmc::GART_SIZE,
             source: 0xc_0000_0000,
             destination: 0xc_0000_1000,
         },

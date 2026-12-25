@@ -45,6 +45,15 @@ struct Request {
     held: Option<Arc<dyn Send + Sync>>,
     upload: Option<(Arc<crate::amdgpu_gem::GemPlacement>, u64)>,
 }
+impl Request {
+    /// Give back what the request kept, then signal its fence. Memory that goes
+    /// with it may be wiped first, which queues another request.
+    fn finish(self) {
+        drop(self.held);
+        drop(self.upload);
+        self.done.0.store(true, Ordering::Release);
+    }
+}
 impl core::fmt::Debug for Request {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Request")
@@ -73,11 +82,11 @@ impl State {
         self.draining = false;
         false
     }
-    fn complete(&mut self) {
-        let request = self.queued.pop_front().expect("one drain owns the front");
-        drop(request.held);
-        drop(request.upload);
-        request.done.0.store(true, Ordering::Release);
+    /// The front request is done: the caller [`finish`](Request::finish)es it
+    /// without the queue's lock.
+    #[must_use]
+    fn complete(&mut self) -> Request {
+        self.queued.pop_front().expect("one drain owns the front")
     }
 }
 #[derive(Debug)]
@@ -222,10 +231,10 @@ impl Engine {
                 offset += MAX_PACKET_BYTES;
             }
             drop(upload);
-            let mut state = self.state.lock();
             if success {
-                state.complete();
-            } else if !state.failed(pulse) {
+                let request = self.state.lock().complete();
+                request.finish();
+            } else if !self.state.lock().failed(pulse) {
                 return;
             }
             // Otherwise a recovery/enqueue raced the failure; retry the
@@ -624,7 +633,7 @@ mod tests {
             return TestResult::Fail("failed or abandoned copy released live backing");
         }
         state.kick();
-        state.complete();
+        state.complete().finish();
         if !retired.load(Ordering::Acquire) || !done.is_signalled() {
             return TestResult::Fail("completion published before backing lease retirement");
         }
@@ -684,14 +693,14 @@ mod tests {
         {
             return TestResult::Fail("large clear lost its final chunk");
         }
-        state.complete();
+        state.complete().finish();
         if !first.is_signalled()
             || recycled.is_signalled()
             || state.queued.front().unwrap().op != op
         {
             return TestResult::Fail("recycled-range clear overtook its predecessor");
         }
-        state.complete();
+        state.complete().finish();
         if !recycled.is_signalled() || !state.queued.is_empty() {
             return TestResult::Fail("last ordered clear did not retire");
         }

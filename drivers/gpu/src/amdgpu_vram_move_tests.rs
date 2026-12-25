@@ -955,6 +955,54 @@ kernel_test_in!(
     an_allocation_waits_for_the_jobs_of_what_it_evicts
 );
 
+/// A move into full VRAM is refused before it waits for the buffer's jobs. With
+/// room there it waits for them, no longer than its caller says.
+fn a_move_into_full_vram_does_not_wait() -> TestResult {
+    const CARD: u32 = 0x4b0d;
+    let fx = setup(CARD);
+    let vram = u64::from(uapi::AMDGPU_GEM_DOMAIN_VRAM);
+    let gtt = u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT);
+    let Ok((_, object)) = fx.make(vram | gtt, 0) else {
+        return TestResult::Fail("VRAM buffer");
+    };
+    fx.engine.settled.store(true, Ordering::Release);
+    if fx.relocate(&object, false).is_err() || !object.system() {
+        return TestResult::Fail("moving the buffer out of VRAM");
+    }
+    let job = FakeFence::new();
+    object
+        .dma_buf()
+        .resv
+        .add_fence(job.clone(), narf_filesystem::dma_buf::DmaResvUsage::Write);
+    let Ok(all) = fx.pool.reserve(fx.pool.available()) else {
+        return TestResult::Fail("filling the heap");
+    };
+    if fx.relocate(&object, true) != Err(FsError::NoSpace) {
+        return TestResult::Fail("a move into full VRAM waited for a job");
+    }
+    drop(all);
+    if !move_waits(&object, true) {
+        return TestResult::Fail("a move did not wait for the buffer's job");
+    }
+    let over = narf_time::monotonic_ns();
+    let late = narf_scheduler::block_on_spin(async {
+        let gate = lock_placement(CARD).await;
+        crate::amdgpu_vm::relocate_until(&gate, &object, true, over).await
+    });
+    if late != Err(FsError::Busy) || !object.system() {
+        return TestResult::Fail("a move waited beyond its caller's time");
+    }
+    job.signal();
+    if fx.relocate(&object, true).is_err() || object.system() {
+        return TestResult::Fail("an idle buffer did not move into VRAM");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/render-abi",
+    a_move_into_full_vram_does_not_wait
+);
+
 /// The CPU copy that is left when no engine takes a move is refused while a
 /// failed job may still be on its ring.
 fn a_cpu_move_is_refused_while_a_failed_job_is_on_its_ring() -> TestResult {
@@ -1005,4 +1053,139 @@ fn a_cpu_move_is_refused_while_a_failed_job_is_on_its_ring() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/amdgpu/render-abi",
     a_cpu_move_is_refused_while_a_failed_job_is_on_its_ring
+);
+
+/// `VRAM_WIPE_ON_RELEASE`: the engine zeroes a buffer's VRAM when the buffer
+/// is closed or leaves it. The range goes back to its pool with the zeros, and
+/// an allocation that needs it waits for them. Other buffers are not wiped.
+fn a_wiped_buffer_keeps_its_range_until_the_zeros_land() -> TestResult {
+    use core::task::{Context, Waker};
+    const CARD: u32 = 0x4b0c;
+    let fx = setup(CARD);
+    let vram = u64::from(uapi::AMDGPU_GEM_DOMAIN_VRAM);
+    let gtt = u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT);
+    let flag = u64::from(uapi::AMDGPU_GEM_CREATE_VRAM_WIPE_ON_RELEASE);
+    let clears = || fx.visible_clear.calls.load(Ordering::Acquire);
+    let (Ok(plain), Ok((handle, wiped)), Ok((_, moved))) = (
+        fx.make(vram, 0),
+        fx.make(vram, flag),
+        fx.make(vram | gtt, flag),
+    ) else {
+        return TestResult::Fail("VRAM buffers");
+    };
+    let created = clears();
+    let held = fx.pool.available();
+    fx.state.remove(plain.0);
+    drop(plain);
+    if clears() != created || fx.pool.available() != held + 4096 {
+        return TestResult::Fail("a buffer without the flag was wiped");
+    }
+    fx.engine.settled.store(true, Ordering::Release);
+    if fx.relocate(&moved, false).is_err() || clears() != created + 1 {
+        return TestResult::Fail("the VRAM that a buffer left was not wiped");
+    }
+    let zeros = FakeFence::new();
+    *fx.visible_clear.pending.lock() = Some(zeros.clone());
+    fx.state.remove(handle);
+    drop(wiped);
+    if clears() != created + 2 || fx.pool.available() != held + 2 * 4096 {
+        return TestResult::Fail("the range did not wait for its zeros");
+    }
+    // The whole visible heap, in VRAM or not at all.
+    let mut request = [
+        fx.pool.size(),
+        4096,
+        vram,
+        u64::from(uapi::AMDGPU_GEM_CREATE_DISCARDABLE),
+    ];
+    let made = {
+        let mut create = core::pin::pin!(dispatch_async(
+            drm_uapi::DRM_COMMAND_BASE + uapi::DRM_AMDGPU_GEM_CREATE,
+            request.as_mut_ptr() as usize,
+            &fx.state,
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        if create.as_mut().poll(&mut cx).is_ready() {
+            return TestResult::Fail("an allocation did not wait for the zeros");
+        }
+        zeros.signal();
+        narf_scheduler::block_on_spin(create)
+    };
+    if made != Some(Ok(0)) {
+        return TestResult::Fail("the wiped range was not handed on");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/render-abi",
+    a_wiped_buffer_keeps_its_range_until_the_zeros_land
+);
+
+/// `ttm_bo_move_memcpy`: the VRAM that a buffer leaves by the CPU's copy goes
+/// back to its pool at once, `VRAM_WIPE_ON_RELEASE` or not.
+fn a_move_by_the_cpu_gives_its_range_back_at_once() -> TestResult {
+    const CARD: u32 = 0x4b0e;
+    let fx = setup(CARD);
+    let domains = u64::from(uapi::AMDGPU_GEM_DOMAIN_VRAM | uapi::AMDGPU_GEM_DOMAIN_GTT);
+    let flag = u64::from(uapi::AMDGPU_GEM_CREATE_VRAM_WIPE_ON_RELEASE);
+    let Ok((_, object)) = fx.make(domains, flag) else {
+        return TestResult::Fail("VRAM buffer");
+    };
+    let clears = fx.visible_clear.calls.load(Ordering::Acquire);
+    let held = fx.pool.available();
+    // An engine that would keep the range.
+    *fx.visible_clear.pending.lock() = Some(FakeFence::new());
+    if object.relocate(false).is_err() || !object.system() {
+        return TestResult::Fail("the CPU did not move the buffer");
+    }
+    if fx.visible_clear.calls.load(Ordering::Acquire) != clears
+        || fx.pool.available() != held + 4096
+    {
+        return TestResult::Fail("the range did not come back with the move");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/render-abi",
+    a_move_by_the_cpu_gives_its_range_back_at_once
+);
+
+/// `ttm_resource_manager_evict_all` for a suspend, which stops the engine next:
+/// it ends once the engine wiped what the buffers left.
+fn an_eviction_for_suspend_waits_for_the_zeros() -> TestResult {
+    use core::task::{Context, Waker};
+    const CARD: u32 = 0x4b10;
+    let fx = setup(CARD);
+    let vram = u64::from(uapi::AMDGPU_GEM_DOMAIN_VRAM);
+    let flag = u64::from(uapi::AMDGPU_GEM_CREATE_VRAM_WIPE_ON_RELEASE);
+    let Ok((_, object)) = fx.make(vram, flag) else {
+        return TestResult::Fail("VRAM buffer");
+    };
+    fx.engine.settled.store(true, Ordering::Release);
+    let zeros = FakeFence::new();
+    *fx.visible_clear.pending.lock() = Some(zeros.clone());
+    let (touched, evicted) = {
+        let mut eviction = core::pin::pin!(async {
+            let gate = lock_placement(CARD).await;
+            evict_all(&gate).await
+        });
+        let mut cx = Context::from_waker(Waker::noop());
+        if eviction.as_mut().poll(&mut cx).is_ready() {
+            return TestResult::Fail("the engine could stop before its wipe");
+        }
+        if !object.system() {
+            return TestResult::Fail("the buffer was not evicted");
+        }
+        zeros.signal();
+        narf_scheduler::block_on_spin(eviction)
+    };
+    restore_domains(touched);
+    if evicted.is_err() || fx.pool.available() != fx.pool.size() {
+        return TestResult::Fail("the eviction did not end with the wipe");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/render-abi",
+    an_eviction_for_suspend_waits_for_the_zeros
 );

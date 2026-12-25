@@ -571,7 +571,7 @@ fn fixture() -> (Pool, Engine<Fake>, FakeMes, gmc::Aperture, MmioRegion) {
     };
     let aperture = gmc::Aperture {
         start: VA,
-        size: 2 << 20,
+        size: gmc::GART_SIZE,
         source: VA,
         destination: VA + 4096,
     };

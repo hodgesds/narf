@@ -266,6 +266,7 @@ pub(crate) fn hidden_destination(card: u32, object: &GemObject) -> Result<GemPla
             _held: Arc::new(held),
         },
         gart: crate::amdgpu_gart::Entry::default(),
+        wipe: wipe_on_release(object.card, object.flags),
     })
 }
 
@@ -298,11 +299,17 @@ static CLEARERS: IrqSafeSpinLock<Vec<(u32, Arc<dyn VramClear>)>> = IrqSafeSpinLo
 /// Let DRM card `card` clear visible VRAM through `clearer` (None: no
 /// engine; callers fall back to a CPU zero).
 pub fn register_vram_clearer(card: u32, clearer: Option<Arc<dyn VramClear>>) {
-    let mut table = CLEARERS.lock();
-    table.retain(|(c, _)| *c != card);
-    if let Some(clearer) = clearer {
-        table.push((card, clearer));
-    }
+    let replaced = {
+        let mut table = CLEARERS.lock();
+        let at = table.iter().position(|(c, _)| *c == card);
+        let replaced = at.map(|at| table.swap_remove(at));
+        if let Some(clearer) = clearer {
+            table.push((card, clearer));
+        }
+        replaced
+    };
+    // Without the lock: what its requests keep may ask for a clearer.
+    drop(replaced);
 }
 
 /// Card `card`'s visible-VRAM clearer, if one is registered.
@@ -530,6 +537,28 @@ fn reserve_hidden(
     }
 }
 
+/// Whether card `card`'s VRAM has no room for `object`: past the BAR for a
+/// buffer without CPU access, in the visible heap for any other. False without
+/// such a heap, which the move itself reports.
+pub(crate) fn vram_full(card: u32, object: &GemObject) -> bool {
+    let Some(heap) = vram_heap(card) else {
+        return false;
+    };
+    let Some(align) = object.alignment.max(PAGE_SIZE).checked_next_power_of_two() else {
+        return false;
+    };
+    let (flags, bytes) = (object.flags, object.byte_len);
+    if flags & u64::from(uapi::AMDGPU_GEM_CREATE_NO_CPU_ACCESS) == 0 {
+        return reserve_visible(&heap, object.card, flags, bytes, align).is_err();
+    }
+    heap.unmapped
+        .as_ref()
+        .filter(|hidden| hidden.transfer.is_some())
+        .is_some_and(|hidden| {
+            reserve_hidden(&heap, hidden, object.card, flags, bytes, align).is_err()
+        })
+}
+
 /// `AMDGPU_GEM_DOMAIN_MASK`, from the mirror — it was hand-composed here
 /// until the mirror gained the composite the C header actually defines.
 const DOMAIN_MASK: u64 = uapi::AMDGPU_GEM_DOMAIN_MASK as u64;
@@ -697,6 +726,8 @@ pub struct GemPlacement {
     backing: Backing,
     /// Where the card's VMID 0 reaches a one-page buffer in system memory.
     gart: crate::amdgpu_gart::Entry,
+    /// The card whose engine zeroes this VRAM before it goes back to its pool.
+    wipe: Option<u32>,
 }
 
 /// A CPU mapping retains both GEM identity and its address-stable backing.
@@ -830,7 +861,8 @@ impl GemObject {
             .fences(narf_filesystem::dma_buf::DmaResvUsage::Bookkeep)
             .is_empty()
         {
-            self.retired.lock().clear();
+            let retired = core::mem::take(&mut *self.retired.lock());
+            drop(retired);
         }
     }
     /// Refuse CPU/deferred/unregistered leases before asynchronous copying,
@@ -1068,7 +1100,7 @@ impl GemObject {
         relocate_copy_hook();
         let destination =
             Arc::new(source.copy_to(to_vram, self.card, self.alignment, self.flags)?);
-        let replaced = {
+        let mut replaced = {
             let mut placement = self.placement.lock();
             if !Arc::ptr_eq(&placement, &source) || !eligible(&placement) || !idle() {
                 return Err(FsError::Busy);
@@ -1086,8 +1118,9 @@ impl GemObject {
         };
         self.record_move();
         // The old backing returns to its allocator with the lock free.
-        drop(replaced);
         drop(source);
+        replaced_by_cpu(&mut replaced);
+        drop(replaced);
         Ok(true)
     }
 
@@ -1176,6 +1209,7 @@ impl GemPlacement {
             byte_len,
             backing: Backing::System(chunks),
             gart: crate::amdgpu_gart::Entry::default(),
+            wipe: None,
         };
         if let Backing::System(chunks) = &placement.backing {
             for &(at, order) in chunks {
@@ -1318,6 +1352,7 @@ impl GemPlacement {
                     _held: Arc::new(reservation),
                 },
                 gart: crate::amdgpu_gart::Entry::default(),
+                wipe: wipe_on_release(card, flags),
             })
         } else {
             let Backing::Vram { _held } = &self.backing else {
@@ -1575,8 +1610,72 @@ impl Drop for Unbound {
     }
 }
 
+/// `VRAM_WIPE_ON_RELEASE`: what [`GemPlacement::wipe`] is for VRAM of a buffer
+/// of card `card` with create flags `flags`.
+fn wipe_on_release(card: Option<u32>, flags: u64) -> Option<u32> {
+    card.filter(|_| flags & u64::from(uapi::AMDGPU_GEM_CREATE_VRAM_WIPE_ON_RELEASE) != 0)
+}
+
+/// The CPU moved a buffer out of `replaced`: as after `ttm_bo_move_memcpy`, the
+/// range goes back to its pool at once. `amdgpu_move_blit` alone wipes what a
+/// buffer leaves. A backing that someone else still holds keeps its wipe.
+fn replaced_by_cpu(replaced: &mut Arc<GemPlacement>) {
+    if let Some(placement) = Arc::get_mut(replaced) {
+        placement.wipe = None;
+    }
+}
+
+/// VRAM that an engine still wipes for its release, by card.
+static WIPES: IrqSafeSpinLock<Vec<(u32, Weak<dyn Send + Sync>)>> = IrqSafeSpinLock::new(Vec::new());
+
+/// `amdgpu_bo_release_notify`, and `amdgpu_move_blit` for the VRAM that a
+/// buffer leaves: the card's engine zeroes the range, which goes back to its
+/// pool only then. No job can reach it any more, since the placement's leases
+/// waited for them. Without an engine, or with one that takes no work (the
+/// device is lost or suspended), the range goes back as it is, as in Linux; it
+/// is zeroed again before its next use anyway.
+fn wipe(card: u32, backing: &Backing, bytes: u64) {
+    let (address, held) = match backing {
+        Backing::Vram { _held } => (_held.address(), _held.clone() as Arc<dyn Send + Sync>),
+        Backing::Unmapped { _held } => (_held.address(), _held.clone() as Arc<dyn Send + Sync>),
+        _ => return,
+    };
+    let Some(clearer) = vram_clearer(card) else {
+        return;
+    };
+    let range = Arc::downgrade(&held);
+    if clearer.clear(address, bytes, held).is_ok() {
+        let mut wipes = WIPES.lock();
+        wipes.retain(|(_, range)| range.strong_count() != 0);
+        wipes.push((card, range));
+    }
+}
+
+/// Wait until the ranges that card `card`'s engine wipes are back in their
+/// pools, until monotonic `deadline_ns` or until a reset waits for the gate.
+async fn settle_wipes(card: u32, deadline_ns: u64) {
+    loop {
+        let pending = {
+            let mut wipes = WIPES.lock();
+            wipes.retain(|(_, range)| range.strong_count() != 0);
+            wipes.iter().any(|(c, _)| *c == card)
+        };
+        if !pending
+            || narf_time::monotonic_ns() >= deadline_ns
+            || crate::amdgpu_cs::resetting(card)
+            || ensure_placement_live(card).is_err()
+        {
+            return;
+        }
+        narf_time::SleepUntil::new(narf_time::Deadline::after_us(100).as_instant()).await;
+    }
+}
+
 impl Drop for GemPlacement {
     fn drop(&mut self) {
+        if let Some(card) = self.wipe {
+            wipe(card, &self.backing, self.byte_len);
+        }
         // Address leases outlive CPU/GPU mappings and the ring's user-fence
         // writes; the last lease returns this backing to its allocator.
         let Some(binding) = self.gart.take() else {
@@ -1879,6 +1978,10 @@ pub(crate) async fn evict_all(
         }
         object.record_eviction();
     }
+    // The caller stops the engine next: first it ends its wipes, as
+    // `amdgpu_fence_wait_empty` has it end every job.
+    let deadline = narf_time::monotonic_ns().saturating_add(crate::amdgpu_vm::RELOCATE_WAIT_NS);
+    settle_wipes(card, deadline).await;
     (touched, Ok(()))
 }
 /// Put back the allowed domains [`evict_all`] widened. Buffers stay where
@@ -1914,6 +2017,11 @@ async fn reclaim_vram_locked(
                 }))
     };
     let deadline = narf_time::monotonic_ns().saturating_add(crate::amdgpu_vm::RELOCATE_WAIT_NS);
+    // What was released already comes back first.
+    settle_wipes(card, deadline).await;
+    if fits() {
+        return true;
+    }
     for object in eviction_candidates(card) {
         if object.system() || excluded.iter().any(|target| Arc::ptr_eq(target, &object)) {
             continue;
@@ -1926,7 +2034,7 @@ async fn reclaim_vram_locked(
         {
             continue;
         }
-        if crate::amdgpu_vm::relocate(gate, &object, false)
+        if crate::amdgpu_vm::relocate_until(gate, &object, false, deadline)
             .await
             .is_ok()
         {
@@ -1938,6 +2046,7 @@ async fn reclaim_vram_locked(
                 let jobs = crate::amdgpu_vm::jobs_reaching(card, &object);
                 crate::amdgpu_cs::settle_jobs(card, jobs, deadline).await;
                 object.prune_retired();
+                settle_wipes(card, deadline).await;
             }
         }
         if fits() {
@@ -2481,6 +2590,7 @@ impl GemState {
                     _lease: lease,
                 },
                 gart: crate::amdgpu_gart::Entry::default(),
+                wipe: None,
             })),
             byte_len,
             alignment: PAGE_SIZE,
@@ -2666,6 +2776,7 @@ impl GemState {
                 byte_len,
                 backing: Backing::Vram { _held: reservation },
                 gart: crate::amdgpu_gart::Entry::default(),
+                wipe: wipe_on_release(self.card, flags),
             })),
             byte_len,
             // bp.byte_align 0: GEM_OP reports a page alignment of 0.
@@ -3073,6 +3184,7 @@ fn place_vram(
                     _held: reservation.clone(),
                 },
                 gart: crate::amdgpu_gart::Entry::default(),
+                wipe: wipe_on_release(state.card, req.flags),
             },
         );
         // Always cleared (AMDGPU_GEM_CREATE_VRAM_CLEARED, which parse_create
@@ -3113,6 +3225,7 @@ fn place_vram(
                 _held: reservation.clone(),
             },
             gart: crate::amdgpu_gart::Entry::default(),
+            wipe: wipe_on_release(state.card, req.flags),
         },
     );
     // Always cleared (AMDGPU_GEM_CREATE_VRAM_CLEARED, which parse_create
@@ -3228,6 +3341,7 @@ fn userptr(state: &GemState, arg: usize) -> Result<u64, FsError> {
             byte_len: size,
             backing: Backing::User(pins),
             gart: crate::amdgpu_gart::Entry::default(),
+            wipe: None,
         })),
         byte_len: size,
         alignment: PAGE_SIZE,

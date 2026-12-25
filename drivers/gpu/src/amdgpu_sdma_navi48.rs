@@ -639,10 +639,7 @@ impl<I: Io> Engine<I> {
                 || address < fb
                 || address.checked_add(BYTES).is_none_or(|v| v > end)
                 || end >= 1 << 48
-                || aperture.start != end
-                || aperture.size != 2 << 20
-                || aperture.source != aperture.start
-                || aperture.destination != aperture.start + 4096
+                || !aperture.follows(end)
                 || checked(io.read(l.nbio + 0x12d * 4))? != 0x7f000
             {
                 return Err(Error::Invalid);
@@ -890,13 +887,7 @@ impl<I: Io> Engine<I> {
     ) -> Result<InterruptProof, Error> {
         let l = self.layout;
         let map = self.memory.mapping();
-        if aperture.start >= (1 << 48) - (2 << 20)
-            || aperture.start % (2 << 20) != 0
-            || aperture.source != aperture.start
-            || aperture.destination != aperture.start + 4096
-            || aperture.size != 2 << 20
-            || target.len != 8192
-        {
+        if !aperture.is_valid() || target.len != 8192 {
             return Err(Error::Invalid);
         }
         let sample = observer
@@ -906,7 +897,7 @@ impl<I: Io> Engine<I> {
         self.access(|io| {
             invalidate(io, l)?;
             let end = (u64::from(checked(io.read(l.gc + 0x1615 * 4))? & 0xffffff) + 1) << 24;
-            if end != aperture.start {
+            if !aperture.follows(end) {
                 return Err(Error::Invalid);
             }
             for reg in [RB_RPTR, RB_WPTR] {

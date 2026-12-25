@@ -62,7 +62,8 @@ pub(crate) fn size(default: u64) -> u64 {
 }
 fn size_from(argument: Option<&str>, default: u64) -> u64 {
     argument
-        .and_then(|value| value.parse::<i32>().ok())
+        .and_then(|value| crate::amdgpu_navi22_power_profile::kstrtol(value).ok())
+        .and_then(|mib| i32::try_from(mib).ok())
         .filter(|&mib| mib >= 32)
         .map_or(default, |mib| u64::from(mib.unsigned_abs()) << 20)
 }

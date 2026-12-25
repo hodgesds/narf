@@ -281,6 +281,7 @@ fn gart_size_follows_the_boot_argument() -> TestResult {
         (Some("many"), DEFAULT),
         (Some("32"), 32 << 20),
         (Some("1024"), 1 << 30),
+        (Some("0x400"), 1 << 30),
     ] {
         if size_from(argument, DEFAULT) != bytes {
             return TestResult::Fail("the GART's size does not follow the argument");

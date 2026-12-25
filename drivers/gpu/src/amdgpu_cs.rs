@@ -1574,6 +1574,8 @@ async fn dispatch_on(
         }
     };
     deps.append(&mut admission.implicit);
+    // One time for all buffers: the card's other clients wait for this gate.
+    let moves_until = narf_time::monotonic_ns().saturating_add(crate::amdgpu_vm::RELOCATE_WAIT_NS);
     for object in &listed {
         if engine.resetting() {
             // The reset needs the gate held here.
@@ -1583,7 +1585,9 @@ async fn dispatch_on(
         if object.system() == to_vram && object.cpu_visible() {
             // Failed promotion preserves the current valid placement. A
             // successful move rewrites every affected VM before this job.
-            match crate::amdgpu_vm::relocate(&admission.guard, object, to_vram).await {
+            match crate::amdgpu_vm::relocate_until(&admission.guard, object, to_vram, moves_until)
+                .await
+            {
                 Ok(()) => {}
                 // These refusals leave the source valid and any submitted
                 // move still covered by the real KERNEL-fence wait below.

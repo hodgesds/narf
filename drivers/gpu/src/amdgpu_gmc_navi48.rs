@@ -74,6 +74,26 @@ pub struct Aperture {
     pub source: u64,
     pub destination: u64,
 }
+impl Aperture {
+    /// Whether it has the form that [`Gmc`] gives it: from a 4 GiB boundary on,
+    /// with the driver's two test pages in front.
+    pub(crate) fn is_valid(&self) -> bool {
+        self.start % FOUR_GB == 0
+            && self.size >= 2 * 4096
+            && self.size % 4096 == 0
+            && self
+                .start
+                .checked_add(self.size)
+                .is_some_and(|end| end <= LIMIT)
+            && self.source == self.start
+            && self.destination == self.start + 4096
+    }
+    /// Whether it is also where [`Gmc`] puts it for VRAM that ends at
+    /// `vram_end`: at the first such boundary past it.
+    pub(crate) fn follows(&self, vram_end: u64) -> bool {
+        self.is_valid() && vram_end.checked_next_multiple_of(FOUR_GB) == Some(self.start)
+    }
+}
 #[derive(Clone, Copy, Debug)]
 struct Layout {
     bases: [u64; 2],

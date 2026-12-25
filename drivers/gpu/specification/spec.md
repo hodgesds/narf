@@ -5058,6 +5058,9 @@ Linux queues the copy and the page-table update behind it. A strict VRAM allocat
 to five seconds under the card's gate, before it takes the range of a buffer
 it evicted; after that it evicts only buffers no job can reach. When no engine
 takes a move after all, the CPU copy is refused while such a job is left.
+A move into VRAM without room for the buffer is refused (NoSpace) before it waits
+for anything, and all moves of one submission, or of one reclaim, share the five
+seconds (`relocate_until`).
 Wait failure or cancellation leaves mappings untouched. CPU-visible copying and PTE
 rewriting run synchronously under admission exclusion; errors restore
 leases to unchanged backing. Virtual addresses stay fixed. Before the commit,
@@ -9442,9 +9445,9 @@ and compute MQDs, two 4-KiB command rings, EOP storage and pointer writebacks.
 It requires ownership of gfx/compute pipe 0 queue 0 and doorbells 0x116/6;
 the completed MES owner supplies the same uncached BAR2 mapping. `unsafe
 initialize(mes, gmc).await` requires successful RS64/RLC setup and the matching
-GMC/MES owners. It rejects active inherited HQDs, validates the owned two-page
-VMID0 test aperture, flushes descriptors and commands, then publishes storage
-before asking MES to map either queue. Graphics and compute use their native
+GMC/MES owners. It rejects active inherited HQDs, validates the GMC's aperture
+(`Aperture::follows`) with its two owned test pages, flushes descriptors and
+commands, then publishes storage before asking MES to map either queue. Graphics and compute use their native
 MQD fields: the compute ring enables hardware RPTR writeback and its own
 quantum, rather than inheriting the MES firmware's pointer policy.
 
@@ -11382,6 +11385,16 @@ dense `handle_table_insert` allocate and clear over 8 GiB on its first buffer.
 All GEM mmap entry points remove that tag, reject unaligned or out-of-range
 offsets and resolve only the opener's table. Existing CPU-mapping permission,
 memory-type, revocation and lifetime checks continue to apply.
+
+**Wipe on release.** VRAM of a buffer with `VRAM_WIPE_ON_RELEASE` (every dumb
+buffer has it) is zeroed by the card's clearer when the last lease of the
+placement goes: when the buffer is closed (`amdgpu_bo_release_notify`) or when
+the engine moved it out of VRAM (`amdgpu_move_blit`). The fill holds the range,
+which returns to its pool with the zeros; an allocation that finds VRAM full
+waits for such ranges before it evicts anything (`settle_wipes`), and `evict_all`
+before the engine stops. Without a clearer, with one that takes no work, and
+after a move by the CPU (`ttm_bo_move_memcpy`), the range returns at once. Every
+allocation is zeroed in any case.
 
 **Dumb buffers in VRAM.** On native RDNA2 and GFX12 primary cards
 (`drm_ioctl_bridge::amdgpu_vram_dumb`), `DriCardFile` answers

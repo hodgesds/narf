@@ -92,6 +92,8 @@ fn gmc_navi48_uses_vram_physical_ptes_and_bounds_vmid0() -> TestResult {
     if aperture.start != 0xc_0000_0000
         || aperture.size != 512 << 20
         || aperture.destination != aperture.source + 4096
+        // What the queues' and SDMA's own proofs ask of it.
+        || !aperture.follows(0xc_0000_0000)
         || engine.io.memory[table..table + 4] != [0x6061, 1, 0x7061, 1]
         || engine.io.memory[table + 4..].iter().any(|v| *v != 0)
         || engine.io.memory[..table].iter().any(|v| *v != 0)
