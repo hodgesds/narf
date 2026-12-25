@@ -44,11 +44,9 @@
 //!
 //! ## What lives elsewhere
 //!
-//!  - The OpRegion-path wire protocol (private versions of the
-//!    same RD_EC/WR_EC handshake) lives in [`crate::oregion`] so
-//!    field reads can reuse it without re-locking. The public API
-//!    here goes through the same `EC_PORTS` slot, just exposed for
-//!    direct callers.
+//!  - The wire protocol of every EC command, also of the OpRegion path
+//!    in [`crate::oregion`] and of the platform driver, lives in
+//!    [`crate::ec_transaction`].
 //!  - The `_Qxx` handler registry + drain loop live in
 //!    [`crate::ec_events`] so the SCI bottom-half (which runs
 //!    before this module's facade is necessarily linked) can
@@ -62,6 +60,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 use crate::ec_events;
+use crate::ec_transaction::{transaction, EcIo, EcPorts};
 use crate::oregion;
 use crate::resource::ResourceItem;
 
@@ -102,106 +101,21 @@ pub const STATUS_IBF: u8 = 1 << 1;
 /// `_Qxx` events are queued.
 pub const STATUS_SCI_EVT: u8 = oregion::EC_SC_SCI_EVT;
 
-/// Bound on a single EC command (T_EC, ACPI 6.5 §5.2.15 ≈ 10 ms).
-/// We allow 10× that before declaring a timeout — wider than the
-/// spec's worst case so a momentarily slow EC doesn't surface
-/// transient failures to drivers.
-const EC_TIMEOUT_MS: u64 = 100;
-
 /// Errors from the EC facade.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum EcError {
     /// `init()` never found a PNP0C09 device, or its `_CRS` lacked
     /// two IO descriptors. Subsequent read/write calls return this.
     NotBound,
-    /// Hardware command timed out (OBF or IBF didn't reach the
-    /// expected state within `EC_TIMEOUT_MS`). On real hardware this
-    /// usually means a wedged EC or a misconfigured port pair.
+    /// The EC did not finish the command within
+    /// [`crate::ec_transaction::EC_DELAY_MS`], sent five times, or its mutex
+    /// or the global lock could not be had.
     Timeout,
 }
 
-// ── Port I/O ───────────────────────────────────────────────────────
-//
-// We duplicate the small inb/outb helpers here so this module
-// doesn't take a workspace-wide dependency on `narf-arch` just for
-// two functions. The dup is single-byte, single-file, and matches
-// the pattern used by `oregion`.
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-unsafe fn inb(port: u16) -> u8 {
-    let val: u8;
-    // SAFETY: caller asserts port is owned by the EC driver
-    // (validated by `init()`'s _CRS decode).
-    // SAFETY: Valid memory or trusted environment
-    unsafe {
-        core::arch::asm!(
-            "in al, dx",
-            in("dx") port,
-            out("al") val,
-            options(nomem, nostack)
-        );
-    }
-    val
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-unsafe fn outb(port: u16, val: u8) {
-    // SAFETY: see `inb`.
-    unsafe {
-        core::arch::asm!(
-            "out dx, al",
-            in("dx") port,
-            in("al") val,
-            options(nomem, nostack)
-        );
-    }
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-#[inline]
-unsafe fn inb(_port: u16) -> u8 {
-    0
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-#[inline]
-unsafe fn outb(_port: u16, _val: u8) {}
-
-// ── Status polling ─────────────────────────────────────────────────
-
-/// Wait for IBF (input buffer full) to clear — i.e. the EC has
-/// consumed whatever we last wrote. Spins via
-/// `responsive_spin_until` so sleep-pumps (cursor/FB) tick even
-/// when a slow EC stalls us for the full 100 ms window.
-fn wait_ibf_clear(cmd: u16) -> Result<(), EcError> {
-    let done = narf_scheduler::responsive_spin_until(
-        // SAFETY: `cmd` is owned by the EC driver (validated by
-        // init's _CRS decode).
-        // SAFETY: Valid memory or trusted environment
-        || unsafe { inb(cmd) } & STATUS_IBF == 0,
-        narf_time::Deadline::after_ms(EC_TIMEOUT_MS),
-    );
-    if done {
-        Ok(())
-    } else {
-        Err(EcError::Timeout)
-    }
-}
-
-/// Wait for OBF (output buffer full) to set — i.e. the EC has a
-/// byte ready for us to read from the data port.
-fn wait_obf_set(cmd: u16) -> Result<(), EcError> {
-    let done = narf_scheduler::responsive_spin_until(
-        // SAFETY: see `wait_ibf_clear`.
-        || unsafe { inb(cmd) } & STATUS_OBF != 0,
-        narf_time::Deadline::after_ms(EC_TIMEOUT_MS),
-    );
-    if done {
-        Ok(())
-    } else {
-        Err(EcError::Timeout)
+impl From<oregion::EcTxnTimeout> for EcError {
+    fn from(_: oregion::EcTxnTimeout) -> Self {
+        Self::Timeout
     }
 }
 
@@ -224,60 +138,23 @@ pub fn ports() -> Option<(u16, u16)> {
     oregion::ec_ports()
 }
 
-/// Read one byte from EC memory at `offset` (0..=255).
-///
-/// Protocol: write `RD_EC` (0x80) to cmd port → wait IBF=0 →
-/// write `offset` to data port → wait OBF=1 → read data port.
-/// Returns `NotBound` when no EC is bound, `Timeout` on a wedged
-/// EC.
-pub fn read_byte(offset: u8) -> Result<u8, EcError> {
-    // Shared gate (#913): the whole command → address → data
-    // sequence must not interleave with any other EC transaction
-    // (platform driver, AML field access, SCI drain).
-    // A global-lock timeout fails the transaction (-ENODEV in Linux).
-    let _gate = oregion::acquire_ec_txn_gate().map_err(|_| EcError::Timeout)?;
+/// The bound EC's ports, for [`crate::ec_transaction`].
+fn bound() -> Result<EcPorts, EcError> {
     let (data, cmd) = ports().ok_or(EcError::NotBound)?;
-    wait_ibf_clear(cmd)?;
-    // SAFETY: ports validated by `init()`.
-    unsafe {
-        outb(cmd, CMD_RD_EC);
-    }
-    wait_ibf_clear(cmd)?;
-    // SAFETY: see above.
-    unsafe {
-        outb(data, offset);
-    }
-    wait_obf_set(cmd)?;
-    // SAFETY: see above.
-    Ok(unsafe { inb(data) })
+    Ok(EcPorts { data, cmd })
 }
 
-/// Write `value` to EC memory at `offset` (0..=255).
-///
-/// Protocol: write `WR_EC` (0x81) to cmd port → wait IBF=0 →
-/// write `offset` to data port → wait IBF=0 → write `value` to
-/// data port → wait IBF=0. Returns `NotBound` when no EC is bound.
+/// Read one byte from EC memory at `offset` (0..=255), as one transaction
+/// under the shared EC mutex (`ec_read`). Returns `NotBound` when no EC is
+/// bound, `Timeout` when it does not answer.
+pub fn read_byte(offset: u8) -> Result<u8, EcError> {
+    transaction(bound()?, CMD_RD_EC, &[offset], true).map_err(EcError::from)
+}
+
+/// Write `value` to EC memory at `offset` (0..=255) (`ec_write`). Errors as
+/// [`read_byte`].
 pub fn write_byte(offset: u8, value: u8) -> Result<(), EcError> {
-    // Shared gate (#913): see read_byte.
-    // A global-lock timeout fails the transaction (-ENODEV in Linux).
-    let _gate = oregion::acquire_ec_txn_gate().map_err(|_| EcError::Timeout)?;
-    let (data, cmd) = ports().ok_or(EcError::NotBound)?;
-    wait_ibf_clear(cmd)?;
-    // SAFETY: ports validated by `init()`.
-    unsafe {
-        outb(cmd, CMD_WR_EC);
-    }
-    wait_ibf_clear(cmd)?;
-    // SAFETY: see above.
-    unsafe {
-        outb(data, offset);
-    }
-    wait_ibf_clear(cmd)?;
-    // SAFETY: see above.
-    unsafe {
-        outb(data, value);
-    }
-    wait_ibf_clear(cmd)?;
+    transaction(bound()?, CMD_WR_EC, &[offset, value], false)?;
     Ok(())
 }
 
@@ -285,41 +162,21 @@ pub fn write_byte(offset: u8, value: u8) -> Result<(), EcError> {
 /// acknowledgement (Linux `acpi_ec_burst_enable` reads it back), so a
 /// following RD_EC never returns the ack as its data byte.
 ///
-/// This standalone call takes the shared gate for itself only, so a
+/// This standalone call takes the shared mutex for itself only, so a
 /// BE_EC → N transactions → BD_EC sequence built from it is NOT atomic
 /// against other EC users. The AML EmbeddedControl OpRegion path does
-/// not use it: it holds the gate across the whole burst span
+/// not use it: it holds the mutex across the whole burst span
 /// (`oregion::ec_unit_span`).
 pub fn burst_enable() -> Result<(), EcError> {
-    // Shared gate (#913): this transaction alone is serialised.
-    // A global-lock timeout fails the transaction (-ENODEV in Linux).
-    let _gate = oregion::acquire_ec_txn_gate().map_err(|_| EcError::Timeout)?;
-    let (data, cmd) = ports().ok_or(EcError::NotBound)?;
-    wait_ibf_clear(cmd)?;
-    // SAFETY: ports validated by `init()`.
-    unsafe {
-        outb(cmd, CMD_BE_EC);
-    }
-    // BE_EC response: the EC writes 0x90 to the data port and sets OBF.
-    wait_obf_set(cmd)?;
-    // SAFETY: see above. The value is the burst acknowledgement.
-    let _ack = unsafe { inb(data) };
+    transaction(bound()?, CMD_BE_EC, &[], true)?;
     Ok(())
 }
 
 /// Issue burst-disable (BD_EC, 0x83) and wait for the EC to consume
 /// it. Pair with [`burst_enable`]; same atomicity caveat.
 pub fn burst_disable() -> Result<(), EcError> {
-    // Shared gate (#913): see burst_enable.
-    // A global-lock timeout fails the transaction (-ENODEV in Linux).
-    let _gate = oregion::acquire_ec_txn_gate().map_err(|_| EcError::Timeout)?;
-    let (_data, cmd) = ports().ok_or(EcError::NotBound)?;
-    wait_ibf_clear(cmd)?;
-    // SAFETY: ports validated by `init()`.
-    unsafe {
-        outb(cmd, CMD_BD_EC);
-    }
-    wait_ibf_clear(cmd)
+    transaction(bound()?, CMD_BD_EC, &[], false)?;
+    Ok(())
 }
 
 /// Issue a query (QR_EC, 0x84). Returns the next queued `_Qxx`
@@ -327,18 +184,7 @@ pub fn burst_disable() -> Result<(), EcError> {
 /// called from [`notify_query_event`]; exposed publicly so the
 /// SCI bottom-half can call it directly when convenient.
 pub fn query() -> Result<u8, EcError> {
-    // Shared gate (#913): see read_byte.
-    // A global-lock timeout fails the transaction (-ENODEV in Linux).
-    let _gate = oregion::acquire_ec_txn_gate().map_err(|_| EcError::Timeout)?;
-    let (data, cmd) = ports().ok_or(EcError::NotBound)?;
-    wait_ibf_clear(cmd)?;
-    // SAFETY: ports validated by `init()`.
-    unsafe {
-        outb(cmd, CMD_QR_EC);
-    }
-    wait_obf_set(cmd)?;
-    // SAFETY: see above.
-    Ok(unsafe { inb(data) })
+    transaction(bound()?, CMD_QR_EC, &[], true).map_err(EcError::from)
 }
 
 /// Read the EC status byte (status/command port). Bits:
@@ -350,9 +196,7 @@ pub fn query() -> Result<u8, EcError> {
 /// Deliberately NOT covered by the shared transaction gate (#913):
 /// a single port read has no multi-step sequence to interleave.
 pub fn status() -> Result<u8, EcError> {
-    let (_data, cmd) = ports().ok_or(EcError::NotBound)?;
-    // SAFETY: ports validated by `init()`.
-    Ok(unsafe { inb(cmd) })
+    Ok(bound()?.status())
 }
 
 /// Register `handler` to fire when the EC reports query index `q`.

@@ -1538,11 +1538,22 @@ fn ioctl_layout_compatible(cmd: u32) -> bool {
         | 0x8004_5439
         | 0x8004_5440
         | 0x5441
+        // KIOCSOUND .. KDSKBLED and KDGKBDIACRUC, KDSKBDIACRUC
+        // (`vt_compat_ioctl`; KDFONTOP has a pointer in it)
+        | 0x4B2F..=0x4B65
+        | 0x4BFA
+        | 0x4BFB
+        // VT_OPENQRY .. VT_SETACTIVATE, VT_GETCONSIZECSRPOS
+        | 0x5600..=0x560F
+        | 0x8008_5610
         // FIONCLEX, FIOCLEX, FIOASYNC, FIOQSIZE
         | 0x5450
         | 0x5451
         | 0x5452
         | 0x5460
+        // FS_IOC_FSGETXATTR, FS_IOC_FSSETXATTR
+        | 0x801C_581F
+        | 0x401C_5820
         // FIBMAP, FIGETBSZ, FIFREEZE, FITHAW, FICLONE
         | 0x0000_0001
         | 0x0000_0002
