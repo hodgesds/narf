@@ -901,3 +901,59 @@ fn smoke_abi_aio_ring_holds_nr_events() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_aio_ring_holds_nr_events);
+
+/// A request and a `splice` that write to a terminal are writes like `write(2)`:
+/// they wait for one that is under way, or are EAGAIN with `O_NONBLOCK`, and take
+/// nothing from the pipe then.
+fn smoke_abi_aio_and_splice_heed_a_ttys_write_lock() -> TestResult {
+    with_setup(|| {
+        narf_filesystem::vt::__reset_for_test();
+        narf_filesystem::console_tty::__test_reset_cooked();
+        let flags = crate::fd::O_RDWR | crate::fd::O_NONBLOCK | 0o400; // O_NOCTTY
+        let tty = open_with(b"/dev/tty1\0", flags)?;
+        let ctx = io_setup(8)?;
+        let mut pipe = [0i32; 2];
+        if call(Syscall::Pipe2.raw(), a1(pipe.as_mut_ptr() as u64, 0)) != Some(0)
+            || call(
+                Syscall::Write.raw(),
+                a2(pipe[1] as u64, b"hello".as_ptr() as u64, 5),
+            ) != Some(5)
+        {
+            return Err("the pipe does not work");
+        }
+        let splice = || {
+            call(
+                Syscall::Splice.raw(),
+                a5(pipe[0] as u64, 0, u64::from(tty), 0, 64, 0),
+            )
+        };
+        let iov = one_iovec(b"abc".as_ptr() as u64, 3);
+        let request = [
+            make_iocb(1, IOCB_CMD_PWRITE, tty, b"abc".as_ptr() as u64, 3, 0),
+            make_iocb(1, IOCB_CMD_PWRITEV, tty, iov.as_ptr() as u64, 1, 0),
+        ];
+        let lock = narf_filesystem::console_tty::vt_port(1)
+            .write_lock()
+            .filter(|lock| lock.try_lock())
+            .ok_or("the terminal has no free write lock")?;
+        let busy = [
+            Ok(splice().unwrap_or(0)),
+            run_one(ctx, &request[0]),
+            run_one(ctx, &request[1]),
+        ];
+        lock.unlock();
+        if busy != [Ok(EAGAIN); 3] {
+            return Err("a second write to the terminal did not have to wait");
+        }
+        if splice() != Some(5) || run_one(ctx, &request[0])? != 3 || run_one(ctx, &request[1])? != 3
+        {
+            return Err("a write to the terminal was not whole");
+        }
+        let _ = call(Syscall::IoDestroy.raw(), a0(ctx));
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_aio_and_splice_heed_a_ttys_write_lock
+);

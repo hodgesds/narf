@@ -288,10 +288,15 @@ supports strict mode and classic-BPF filter chains, including TSYNC,
 `RET_ERRNO`, `RET_TRAP`, `RET_TRACE`, and `RET_USER_NOTIF`. A user-notify
 action without an attached listener returns `ENOSYS`; installing the filter
 with `SECCOMP_FILTER_FLAG_NEW_LISTENER` returns one listener fd for that filter
-(a second listener on the chain is `EBUSY`). The listener serves
+(a second listener on the chain is `EBUSY`). When the last descriptor of the
+listener is closed, the calls that wait for its answer and all later ones end
+with `ENOSYS`, and the chain may get another listener. When no task has the
+filter any more, the listener polls `POLLHUP` and a receive is `ENOENT`. The
+listener serves
 `SECCOMP_IOCTL_NOTIF_RECV`, `SECCOMP_IOCTL_NOTIF_SEND`, and
 `SECCOMP_IOCTL_NOTIF_ID_VALID`: received records use the 80-byte
-`seccomp_notif` layout, IDs are unique per listener and stale after a response,
+`seccomp_notif` layout, which has to be zero before, name the task by its number
+in the receiver's pid namespace (0 if it has none there), IDs are unique per listener and stale after a response,
 and a response either emulates a return or uses `CONTINUE` to dispatch the
 original syscall. Forked tasks share the filter's listener and therefore feed
 one notification stream. A tracer which opted into `PTRACE_O_TRACESECCOMP`
@@ -480,7 +485,9 @@ at their former paths; a task still rooted in the old tree (one chrooted
 below the old root, which `chroot_fs_refs` leaves where it is) sees that tree
 as it was, without the new root's subtree or the `put_old` attachment.
 Mounts left below a `put_old` attachment that is no longer mounted belong to
-no tree and are not listed.
+no tree and are not listed. A root that reaches no mount has empty listings.
+A task that has exited has none: `/proc/<pid>/{mountinfo,mounts,mountstats}`
+are `EINVAL` (`mounts_open_common`), and its `root` and `cwd` links `ENOENT`.
 As Linux `chroot_fs_refs` does, the swap moves every task of the caller's
 mount namespace, not only the caller: each one whose root is the old root
 gets the new root, and each whose cwd is at the old root moves to the new
@@ -1088,9 +1095,14 @@ session holds, whose processes then have no terminal. Opening a tty other than
 path or with `TIOCGPTPEER`, acquires it for a session leader that has no
 terminal, if no session holds it. A read from the background is checked with
 the same test of ownership, and `TIOCNOTTY` on a console tty that is not the
-caller's terminal is `ENOTTY`. When a session leader exits, the foreground
-process group of its console gets `SIGHUP`, but the files that are still open
-on it are not hung up.
+caller's terminal is `ENOTTY`. `vhangup(2)` and `TIOCVHANGUP` on a console tty
+hang up the files open on it and end its session as on a pty. When a session
+leader exits, the files still open on its console are hung up as well, and the
+foreground process group gets `SIGHUP`. Ctrl+Alt+Del on a virtual terminal
+restarts the machine, or sends `SIGINT` to init after
+`reboot(LINUX_REBOOT_CMD_CAD_OFF)`. `/proc/sys/kernel/ctrl-alt-del` (0644) shows and
+sets which, and `/proc/sys/kernel/cad_pid` (0600) names the process that gets the
+signal, `ESRCH` without such a process.
 
 `mprotect(2)` requires a page-aligned address, rounds a nonzero length
 upward, and validates complete coverage across base and hardware-huge VMAs
@@ -1297,8 +1309,16 @@ the existing `MSG_TRUNC` result path. Every record and every AF_UNIX datagram
 is charged at skb `truesize` to its sender until it is received or discarded:
 with `SO_SNDBUF` charged a send waits or returns `EAGAIN`, `POLL_OUT` returns
 once at most a quarter is charged (`unix_writable`), and a record over
-`SO_SNDBUF - 32` is `EMSGSIZE`. A datagram also waits while the receiver has
-more than 512 queued. A receive, a reconnect, a shutdown or the receiver's
+`SO_SNDBUF - 32` is `EMSGSIZE`. `SIOCOUTQ` and `SO_MEMINFO` report that charge. A datagram also
+waits while the receiver has more queued than `net.unix.max_dgram_qlen` was when
+it was created, unless the receiver is connected to its sender. The memory of all
+that is queued on an AF_UNIX socket is also charged to the memory cgroup of the
+sending task, and a send past `memory.max` is `ENOBUFS`. A new socket has
+`net.core.wmem_default` and `rmem_default` as `SO_SNDBUF` and `SO_RCVBUF`, or
+reports `net.ipv4.tcp_wmem[1]` and `tcp_rmem[1]` if it is TCP, whose stack sizes
+the queues itself until one of the options is set. `net.core.wmem_max`
+and `rmem_max` bound what an unprivileged task may ask for.
+A receive, a reconnect, a shutdown or the receiver's
 close wakes the sends of a socket that wait; one that finds no room again wakes
 nobody. A datagram to a receiver after its `shutdown(SHUT_RD)` is `EPIPE`.
 `EPIPE` from a socket raises `SIGPIPE` for `SOCK_STREAM` only, also from
@@ -1419,6 +1439,10 @@ watches (`EINVAL`, Linux `reverse_path_check`); any number may watch a file
 directly. The check and the registration are one step under one lock, whichever
 descriptor tables the epolls come from, so a wakeup always ends and visits a
 bounded number of nested epolls. An event wakes the epolls above once.
+The epolls of one user watch at most `fs.epoll.max_user_watches` files in all
+(`ENOSPC`, after `EEXIST` and before the number of chains), by default as many as
+take 4% of the memory at Linux's `EP_ITEM_COST`. They count for the real uid that
+made the epoll, whatever its user namespace.
 Every ADD/MOD provider arm carries a fresh immutable subscription id. Completion
 may publish cell/fallback metadata only while that exact id remains current;
 stale work disarms only its own id. Delivery similarly validates the sampled id
@@ -2141,6 +2165,10 @@ the namespace, init dies of SIGHUP (restart) or SIGINT (halt and power-off).
 A child whose parent ignores SIGCHLD, or handles it with `SA_NOCLDWAIT`, is reaped as
 it exits, and a wait that has no child left to wait for ends with `ECHILD`. A zombie
 whose tracer exits without waiting for it goes to its parent.
+A child tells its parent of its exit with the signal that clone(2) named, or
+with SIGCHLD once the parent has executed another program since then
+(`parent_exec_id` and `self_exec_id`); `__WCLONE` still selects by the signal
+that clone(2) named.
 A queued signal is charged to the real user of the task it is sent to
 (`sigqueue_alloc`), and so is each POSIX timer for as long as it exists.
 `RLIMIT_SIGPENDING` of the target limits the charges of the whole user, whose
@@ -4768,6 +4796,35 @@ The TCP socket-option compatibility surface validates and round-trips Linux
 zero for `TCP_IS_MPTCP`. Unsupported options return Linux's option-specific
 errno rather than succeeding silently.
 
+SCTP, DCCP and MPTCP endpoints (`socket/alt.rs` over `narf_net::alt_proto`)
+have their (address, port) names in the socket's network namespace, and reach
+local addresses of that namespace only: any other destination is
+`ENETUNREACH`, a local one without a listener `ECONNREFUSED`. AF_VSOCK has one
+set of names for all namespaces whose `net.vsock.ns_mode` is "global", and one
+of its own for each "local" one. A new namespace gets the `child_ns_mode` of the
+one it was made from, which can be set once (`EBUSY`), and to "global" from a
+"global" one only (`EPERM`). AF_VSOCK ports below 1024 need
+CAP_NET_BIND_SERVICE (`EACCES`).
+
+What waits at a receiver is limited. An MPTCP stream holds half of the
+receiver's `SO_RCVBUF` and the sender's `SO_SNDBUF`; an AF_VSOCK stream the
+smaller `SO_VM_SOCKETS_BUFFER_SIZE` of its ends, at most 256 KiB
+(`VSOCK_DEFAULT_BUFFER_SIZE`). A send queues what fits, and a blocking `send`,
+`sendmsg`, `write` or `writev` waits for the rest. An AF_VSOCK `SOCK_SEQPACKET`
+message is queued whole when there is any room, and is `EMSGSIZE` above that
+size; a receive gets one message and drops what does not fit. An SCTP or DCCP message is in
+the send buffer of its sender until the receiver has room for it; a send waits,
+or returns `EAGAIN`, while that buffer is full, and is `EMSGSIZE` for a message
+over `SO_SNDBUF`. `POLL_OUT` shows whether there is room. AF_VSOCK datagrams are
+at most `VMCI_MAX_DG_PAYLOAD_SIZE` long and are dropped at a receiver whose
+`SO_RCVBUF` is full. When the sender of a message closes, the receive buffer
+takes it if it has room, and it is dropped otherwise; what the peer of a
+connection sent stays.
+
+A listener holds one connection more than its backlog. The next one is
+`ECONNRESET` for AF_VSOCK, `ECONNREFUSED` for SCTP and `EAGAIN` for DCCP and
+MPTCP. A socket that does not ask for a port gets one that nobody has.
+
 AF_INET `SOCK_DGRAM` with `IPPROTO_ICMP` is a distinct unprivileged echo
 endpoint rather than a UDP or raw-ICMP alias. Socket creation assigns a
 namespace-scoped echo identifier, returned in the `sin_port` field of local
@@ -5065,9 +5122,11 @@ coredump socket) never creates a file; NARF cannot yet serve a coredump
 socket, so such a dump is reported on the console and skipped. Any other
 pattern is a file name template (`%%`, `%p`, `%P`, `%i`, `%I`, `%u`, `%g`,
 `%d`, `%s`, `%t`, `%h`, `%e`, `%f`, `%E`, `%c`, `%C`; substituted names
-have `/` replaced by `!`), relative to the crashing task's working
-directory, with `.<tgid>` appended when `kernel.core_uses_pid` is set and
-the pattern has no `%p`. A process that is not dumpable writes no core.
+have `/` replaced by `!`, and so has the first character of one that is `.`,
+`..` or empty), relative to the crashing task's working
+directory, with `.` and the `%p` id appended when `kernel.core_uses_pid` is set
+and the pattern has no `%p`. `%p` and `%i` are the ids in the PID namespace of
+the crashing task, `%P` and `%I` those in the initial one. A process that is not dumpable writes no core.
 `PR_SET_DUMPABLE` is the process's, whichever thread asks. A system call that
 gives a thread another effective or file system id, or a capability it did not
 have, clears it and the thread's parent-death signal (`commit_creds`); an `execve`
@@ -5075,8 +5134,12 @@ sets it again.
 The old file is unlinked and the new one created `0600`, owned by the task's
 fsuid/fsgid, only where the task itself may delete and create in that
 directory. `kernel.core_uses_pid` and `kernel.core_pipe_limit` are published
-(0644). Still not Linux: the wait status carries `WCOREDUMP` for every
-core-dumping signal, whether or not a core was written.
+(0644). The wait status carries `WCOREDUMP` only if a core was begun and SIGKILL
+did not end it (`coredump_finish`). LINUX-GAP: the `PTRACE_EVENT_EXIT` stop comes
+before the dump, so the status it reports carries it for every core-dumping
+signal.
+A file name whose directory cannot be looked up from the crashing task's root
+and working directory leaves no core: no other directory is tried.
 
 **Killable filesystem waits** (`killable_wait`). A task parked on a
 filesystem future is ended by a fatal signal (SIGKILL pending; no other
@@ -5347,7 +5410,7 @@ one handler serves several i386 entry points, from `TrapContext::ia32_abi()`
 (`time32`: `clock_gettime32`'s `struct old_timespec32`). `uname` reports
 machine "i686" to a task whose personality domain is PER_LINUX32, on either
 ABI. `compat_sys_ioctl` passes the inode-flags pair (renumbered) and the
-layout-compatible generic and tty commands, and answers ENOTTY (after EBADF)
+layout-compatible generic, tty and VT commands, and answers ENOTTY (after EBADF)
 for every other command until its `compat_ioctl` conversion exists. i386
 mmap keeps every result below `TASK_SIZE_32` (ENOMEM for a fixed range past
 it; a mapping a 64-bit address space hands back above it is undone).

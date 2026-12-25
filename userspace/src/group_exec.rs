@@ -26,7 +26,7 @@
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::task::Waker;
 
 use narf_lib::sync::IrqSafeSpinLock;
@@ -65,6 +65,9 @@ pub(crate) struct GroupExec {
     /// `SIGNAL_UNKILLABLE`: the init process of the system or of a pid
     /// namespace. It gets no signal that it has no handler for.
     pub(crate) unkillable: AtomicBool,
+    /// `self_exec_id`: how many programs the process has run in place of its
+    /// first. Changed under `TASKLIST`.
+    pub(crate) self_exec_id: AtomicU32,
     /// Between an exec and who asks for access to the process.
     pub(crate) locks: Arc<crate::exec_lock::ExecLocks>,
     /// The stops of the process, whose lock is also the one for
@@ -84,6 +87,7 @@ impl Default for GroupExec {
             settings: crate::proc_task::ProcessSettings::default(),
             rows_kept: AtomicBool::new(false),
             unkillable: AtomicBool::new(false),
+            self_exec_id: AtomicU32::new(0),
             locks: Arc::default(),
             stop: IrqSafeSpinLock::new(crate::jobctl::GroupStop::default()),
         }
