@@ -1824,7 +1824,7 @@ fn smoke_tmpfs_link_counts_follow_the_namespace() -> TestResult {
         return TestResult::Fail("a replaced inode kept its link count");
     }
     // O_TMPFILE: nameless until linkat gives it one.
-    let tmp = match poll_once(root.tmpfile(0o600)) {
+    let tmp = match poll_once(root.tmpfile(0o600, 0, 0)) {
         Some(Ok(file)) => file,
         _ => return TestResult::Fail("tmpfs tmpfile failed"),
     };

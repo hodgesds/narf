@@ -1197,6 +1197,10 @@ pub enum FsError {
     /// What the request would start is there already: a second device on one
     /// `/dev/uhid` file. Linux returns `-EALREADY`. Maps to `EALREADY`.
     AlreadyStarted,
+    /// An address the device cannot take: a slave that refuses the bond's
+    /// (`bond_enslave`). Linux returns `-EADDRNOTAVAIL`. Maps to
+    /// `EADDRNOTAVAIL`.
+    AddressNotAvailable,
 }
 
 impl FsError {
@@ -1448,6 +1452,12 @@ pub trait IoctlContext: Sync {
     /// Linux `current_euid()`, as an id of the initial user namespace. `None`
     /// when the context has no task credentials.
     fn euid(&self) -> Option<u32> {
+        None
+    }
+    /// Linux `current_uid()`, as an id of the initial user namespace: the user
+    /// that `current_user()` counts for. `None` when the context has no task
+    /// credentials.
+    fn uid(&self) -> Option<u32> {
         None
     }
     /// Linux `in_egroup_p(gid)`: `gid` is the caller's effective group or
@@ -4342,12 +4352,15 @@ pub trait DirOps: Send + Sync {
         Box::pin(async move { Err(FsError::Unsupported) })
     }
 
-    /// Create an unnamed regular inode owned by this filesystem.
+    /// Create an unnamed regular inode owned by this filesystem, born with the
+    /// permission and special bits `mode` and the owner `uid:gid`, whose quota
+    /// is charged. If that cannot be, there is no inode and the refusal is the
+    /// answer.
     ///
     /// The returned node can later be materialised with [`DirOps::link_node`].
     /// Filesystems which only support named creation retain the
     /// `Unsupported` default.
-    fn tmpfile<'a>(&'a self, _mode: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn tmpfile<'a>(&'a self, _mode: u32, _uid: u32, _gid: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move { Err(FsError::Unsupported) })
     }
 

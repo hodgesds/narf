@@ -724,6 +724,8 @@ fn dispatch_usage_value(
 fn dispatch_key(node: &DeviceNode, page: u16, usage: u16, code: KeyCode, pressed: bool) {
     let scan = hid_scancode(page, usage);
     let mapped = node.console_key_for(scan, code);
+    // evdev ROUTER, MSC_SCAN first.
+    dispatch_key_with_scan_to_node(node, code as u16, pressed, scan);
     if page == USAGE_PAGE_CONSUMER && mapped == KeyCode::Unknown {
         // Raw fallback for unknown consumer codes.
         push_global(InputEvent::Button(ButtonEvent {
@@ -733,8 +735,6 @@ fn dispatch_key(node: &DeviceNode, page: u16, usage: u16, code: KeyCode, pressed
     } else {
         push_key(mapped, pressed);
     }
-    // evdev ROUTER, MSC_SCAN first.
-    dispatch_key_with_scan_to_node(node, code as u16, pressed, scan);
 }
 
 /// Dispatch an Array-field usage (press or release) to both legacy ring

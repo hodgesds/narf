@@ -952,10 +952,22 @@ pub fn set_user_perf_switch_hook(hook: fn(u64, bool)) {
     USER_PERF_SWITCH_HOOK.store(hook as usize, Ordering::Release);
 }
 
+/// Whether the task that each CPU last told the perf hook of leaving it was
+/// taken off it while it could have gone on.
+static PERF_SWITCH_PREEMPTED: [AtomicBool; narf_lib::percpu::MAX_CPUS] =
+    [const { AtomicBool::new(false) }; narf_lib::percpu::MAX_CPUS];
+
+/// For the hook of [`set_user_perf_switch_hook`], when a task leaves the
+/// current CPU: whether it is still runnable (`task->on_rq`), taken off by a
+/// preemption.
+pub fn perf_switch_preempted() -> bool {
+    PERF_SWITCH_PREEMPTED[this_cpu()].load(Ordering::Relaxed)
+}
+
 #[inline]
-fn user_perf_switch(task: u64, running: bool, _kernel_task: &KernelTask) {
+fn user_perf_switch(task: u64, running: bool, kernel_task: &KernelTask) {
     #[cfg(feature = "instruction-quantum")]
-    instruction_switch(_kernel_task, running);
+    instruction_switch(kernel_task, running);
     // The userspace perf registry owns this global fast gate and toggles it on
     // the same 0<->1 live-event transitions that make the switch hook useful.
     // Keep ordinary task switches to one predictable load/branch rather than
@@ -965,6 +977,10 @@ fn user_perf_switch(task: u64, running: bool, _kernel_task: &KernelTask) {
     }
     let hook = USER_PERF_SWITCH_HOOK.load(Ordering::Acquire);
     if hook != 0 {
+        if !running {
+            let preempted = kernel_task.preempted.load(Ordering::Relaxed);
+            PERF_SWITCH_PREEMPTED[this_cpu()].store(preempted, Ordering::Relaxed);
+        }
         // SAFETY: only `set_user_perf_switch_hook` writes this slot.
         let hook: fn(u64, bool) = unsafe { core::mem::transmute(hook) };
         hook(task, running);
@@ -2332,10 +2348,6 @@ unsafe fn finish_direct_handoff(cpu: usize, current: *mut KernelTask, preempted:
     current_ref
         .domain_byte
         .store(narf_arch::current_domain_byte(), Ordering::Relaxed);
-    if preempted {
-        current_ref.preempted.store(false, Ordering::Release);
-        root_ref.preempted.store(true, Ordering::Release);
-    }
     if current_ref.completed.load(Ordering::Acquire) {
         // SAFETY: same owned target-cell reference established above.
         unsafe { (*target).flag.store(true, Ordering::Release) };
@@ -2357,6 +2369,11 @@ unsafe fn finish_direct_handoff(cpu: usize, current: *mut KernelTask, preempted:
     // SAFETY: same owned target-cell reference established above.
     user_perf_switch(unsafe { (*target).task }, false, current_ref);
     user_perf_switch(root_cell.task, true, root_ref);
+    // Only now, since the first of the two looks at the target's flag.
+    if preempted {
+        current_ref.preempted.store(false, Ordering::Release);
+        root_ref.preempted.store(true, Ordering::Release);
+    }
     // Whether the next switch lands in the root itself or in its executor
     // continuation, the root's own accounting context is the one to resume.
     current_ref
@@ -2814,21 +2831,23 @@ fn this_cpu() -> usize {
 
 /// `set_task_cpu`: the task of `last_cpu` (`u32::MAX` before it first ran) comes
 /// to `cpu`, where only that CPU calls this. Writes nothing if it was there
-/// before.
+/// before. Returns whether it comes from another CPU.
 #[inline]
 pub(crate) fn note_cpu(
     last_cpu: &AtomicU32,
     cpu: u32,
     cputime: Option<&crate::cputime::TaskCputime>,
-) {
+) -> bool {
     let before = last_cpu.load(Ordering::Relaxed);
     if before == cpu {
-        return;
+        return false;
     }
     last_cpu.store(cpu, Ordering::Release);
-    if let Some(cputime) = cputime.filter(|_| before != u32::MAX) {
+    let migrated = before != u32::MAX;
+    if let Some(cputime) = cputime.filter(|_| migrated) {
         cputime.note_migration();
     }
+    migrated
 }
 
 /// Stamp the start of `task`'s slice on `cpu`. Single definition for every
@@ -2920,10 +2939,14 @@ fn stamp_slice_start_at(task: &KernelTask, cpu: usize, now: u64, slice_start: u6
     // hrtick (Linux CONFIG_SCHED_HRTICK): (re)arm the per-task one-shot slice
     // timer so the task is preempted precisely at slice exhaustion instead of at
     // the next coarse periodic tick. Compiled out (and `cpu` unused) by default.
-    if let Some(control) = task.user_scheduling.as_ref() {
+    let migrated = if let Some(control) = task.user_scheduling.as_ref() {
         let cputime = task_wake_cell(task).and_then(|cell| cell.cputime.as_deref());
-        note_cpu(&control.last_cpu, cpu as u32, cputime);
-    }
+        note_cpu(&control.last_cpu, cpu as u32, cputime)
+    } else {
+        note_cpu(&task.last_cpu, cpu as u32, None)
+    };
+    // For the switch hook, which runs next.
+    narf_lib::perf::slice_starts(migrated);
     #[cfg(feature = "hrtick")]
     crate::hrtick::arm(cpu, slice_start, task.slice_cycles.load(Ordering::Acquire));
 }
@@ -3131,6 +3154,9 @@ pub struct KernelTask {
     /// The CPU's interrupt cycles when this slice started, so that the time
     /// interrupts took since then is not counted as the task's.
     slice_irq_start: AtomicU64,
+    /// The CPU a kernel task last ran on, `u32::MAX` before it first did. A user
+    /// task has it in `user_scheduling`.
+    last_cpu: AtomicU32,
     /// The future being driven. Pinned in a Box so its address is
     /// stable across poll calls.
     future: Pin<Box<dyn Future<Output = ()> + Send>>,
@@ -3436,6 +3462,7 @@ impl KernelTask {
         let mut me = Box::new(KernelTask {
             user_scheduling: None,
             slice_irq_start: AtomicU64::new(0),
+            last_cpu: AtomicU32::new(u32::MAX),
             future: Box::pin(future),
             stack,
             // Default: free the stack to the buddy on drop. Set true only on

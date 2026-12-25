@@ -2097,6 +2097,18 @@ impl FileOps for ConsoleFile {
     fn tty_tostop(&self) -> bool {
         console_port().tostop()
     }
+    /// The waits of `/dev/console` sleep here too.
+    fn ioctl_user<'a>(
+        &'a self,
+        cmd: u32,
+        arg: u64,
+        _context: &'a dyn narf_filesystem::IoctlContext,
+    ) -> FsFuture<'a, u64> {
+        match narf_filesystem::console_tty::wait_ioctl(console_port(), cmd, arg) {
+            Some(wait) => wait,
+            None => Box::pin(async move { self.ioctl(cmd, arg as usize) }),
+        }
+    }
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
         // Terminal ioctls. All return Ok(0) on success; any
         // user-pointer fault is FsError::BadAddress (EFAULT).
@@ -2403,8 +2415,7 @@ impl FileOps for ConsoleFile {
                     return Err(FsError::OperationNotPermitted);
                 }
                 // The synchronous ioctl: succeed only when the target is
-                // already active; the async wait lives in the devfs
-                // `ioctl_user` path.
+                // already active; the async wait lives in `ioctl_user`.
                 if !(1..=narf_filesystem::vt::MAX_VT as usize).contains(&arg) {
                     Err(FsError::NoDeviceAddress)
                 } else if narf_filesystem::vt::active_vt() as usize == arg {
@@ -2788,8 +2799,10 @@ pub fn close_cloexec(task_id: u64) -> usize {
 
 /// `exit_files`: drop `task_id`'s use of its table, and with the last one close
 /// every file in it. This can block in a filesystem, so the exiting task calls
-/// it on its own stack, before its parent can see it as a zombie.
+/// it on its own stack, before its parent can see it as a zombie. A wait that
+/// the task's death cut short lets go of its files first.
 pub fn detach(task_id: u64) {
+    crate::poll::release_waits(task_id);
     if let Some(binding) = unbind(task_id) {
         put_files(task_id, binding, close_files);
     }
@@ -2798,6 +2811,7 @@ pub fn detach(task_id: u64) {
 /// [`detach`] for a task that has no stack of its own any more. Nothing is left
 /// to do for one that went through its own exit.
 pub(crate) fn detach_dropped(task_id: u64) {
+    crate::poll::release_waits(task_id);
     if let Some(binding) = unbind(task_id) {
         put_files(task_id, binding, close_files_deferred);
     }

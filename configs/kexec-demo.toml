@@ -118,3 +118,8 @@ minix = "y"
 iso9660 = "y"
 fat = "y"
 exfat = "y"
+
+[drivers.sound]
+hda = "y"
+acp = "y"
+snd_dummy = "y"

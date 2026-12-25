@@ -2912,6 +2912,21 @@ pub(crate) fn inherit_acls_from_parent(
     }
 }
 
+/// The part of `ext4_init_acl` / `simple_acl_create` that stores the access ACL
+/// a new inode is born with. An inode that cannot be given it must not stay: its
+/// group bits are the ACL's mask, which is more than its group is to have.
+fn init_access_acl(
+    node: &dyn narf_filesystem::FileOps,
+    inherited: &InheritedAcls,
+) -> Result<(), narf_filesystem::FsError> {
+    let Some(blob) = inherited.access.as_ref() else {
+        return Ok(());
+    };
+    let name = narf_filesystem::AclType::Access.xattr_name();
+    poll_blocking(node.set_xattr(name, blob, 0))
+        .unwrap_or(Err(narf_filesystem::FsError::Interrupted))
+}
+
 pub(crate) fn resolve_dir_absolute(
     path: &str,
 ) -> Option<alloc::sync::Arc<dyn narf_filesystem::DirOps>> {
@@ -5501,14 +5516,14 @@ pub(crate) fn exec_commit(
     // copied, so the sweep never closes the sibling's descriptors.
     crate::fd::unshare_table(task);
     crate::fd::close_cloexec(task);
-    let inodes =
-        crate::perf_event::exec_image_inodes(task, &new_proc.loaded_mappings, &cur_path);
+    let image_files =
+        crate::perf_event::exec_image_files(task, &new_proc.loaded_mappings, &cur_path);
     // `exec_mmap` takes `exec_update_lock`: from the credential to the address
     // space, nobody finds one of them new and another one old.
     let Ok(update) = cred_guard.start_update() else {
         // Killed, with the old program half gone. This need not return, so
         // nothing may be left to drop.
-        drop(inodes);
+        drop(image_files);
         drop(argv_refs);
         drop(new_proc);
         drop(cur_argv);
@@ -5537,8 +5552,8 @@ pub(crate) fn exec_commit(
         Some(path) => path.as_str(),
         None => cur_path.trim_start_matches(HOST_ANCHORED),
     };
-    crate::perf_event::on_exec(task, &new_proc.loaded_mappings, &inodes, shown);
-    drop(inodes);
+    crate::perf_event::on_exec(task, &new_proc.loaded_mappings, &image_files, shown);
+    drop(image_files);
     // /proc/[pid]/exe: `cur_path` survived the shebang loop, so it names
     // the binary actually being mapped (the interpreter for scripts).
     set_proc_exe_image(task, &cur_path, exe);
@@ -11342,6 +11357,33 @@ fn smoke_fatal_signal_pending_is_sigkill() -> narf_kernel_test::TestResult {
 #[cfg(feature = "kernel-test")]
 narf_kernel_test::kernel_test_in!("userspace", smoke_fatal_signal_pending_is_sigkill);
 
+/// What a killed task is making is killed with it, a process or a thread, and
+/// what any other task makes is not, whatever else is pending for it.
+#[cfg(feature = "kernel-test")]
+fn smoke_fork_of_a_killed_task_is_killed() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    const PARENT: u64 = 0x5f_a7a2;
+    const CHILD: u64 = 0x5f_a7a3;
+    let mut result = TestResult::Pass;
+    for thread in [false, true] {
+        __test_signal_reset();
+        raise_signal_pending(PARENT, 10); // SIGUSR1
+        end_fork_of_killed(PARENT, CHILD, thread);
+        if signal_pending_of(CHILD) != 0 {
+            result = TestResult::Fail("the child of a live task was killed");
+        }
+        raise_signal_pending(PARENT, 9); // SIGKILL
+        end_fork_of_killed(PARENT, CHILD, thread);
+        if !task_fatal_signal_pending(CHILD) {
+            result = TestResult::Fail("the child of a killed task lives on");
+        }
+    }
+    __test_signal_reset();
+    result
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!("userspace", smoke_fork_of_a_killed_task_is_killed);
+
 /// Test hook for the exact empty/non-empty task count that gates syscall-return
 /// signal delivery.
 #[doc(hidden)]
@@ -13949,11 +13991,14 @@ pub fn deliver_signal_to_pgrp(pgrp: u64, signum: u32) -> bool {
     if pgrp == 0 || signum > 64 {
         return false;
     }
-    let processes = pgrp_processes(pgrp);
-    for &(_, member) in &processes {
+    let (send, mut processes) = GroupSend::begin(|_| pgrp_processes(pgrp));
+    let mut next = 0;
+    while let Some(&(process, member)) = processes.get(next) {
+        next += 1;
         let _ = raise_group_signal(member, signum, GroupSigInfo::Kernel);
+        processes.extend(send.sent(process, signum).into_iter().map(|c| (c, c)));
     }
-    !processes.is_empty()
+    next != 0
 }
 
 /// `__kill_pgrp_info` for `kill(-pgid)`/`kill(0)`: like
@@ -13971,7 +14016,10 @@ pub(crate) fn kill_pgrp_user(pgrp: u64, signum: u32) -> Result<(), i64> {
 fn kill_pgrp_info(pgrp: u64, signum: u32, info: Option<ImportedSiginfo>) -> Result<(), i64> {
     let sender = current_task_id();
     let mut result = Err(ESRCH);
-    for (process, member) in pgrp_processes(pgrp) {
+    let (send, mut processes) = GroupSend::begin(|_| pgrp_processes(pgrp));
+    let mut next = 0;
+    while let Some(&(process, member)) = processes.get(next) {
+        next += 1;
         let sent = check_kill_permission(sender, signum, process).and_then(|()| {
             let info = match info {
                 Some(info) => imported_for(member, signum, info),
@@ -13982,6 +14030,10 @@ fn kill_pgrp_info(pgrp: u64, signum: u32, info: Option<ImportedSiginfo>) -> Resu
                 .map(|_| ())
                 .ok_or(EAGAIN)
         });
+        if sent.is_ok() {
+            // Children that the process made after the list was taken.
+            processes.extend(send.sent(process, signum).into_iter().map(|c| (c, c)));
+        }
         if result.is_err() {
             result = sent;
         }
@@ -18375,7 +18427,12 @@ fn deliver_sync_signal(
     let own_code = match vector {
         1 => match crate::ptrace::debugreg::user_trap_now(ctx) {
             Some(code) => Some(code),
-            None => return SyncDelivery::Answered(true),
+            None => {
+                // A perf event's breakpoint can have raised a signal for the
+                // return to user mode (`perf_sigtrap`).
+                let _ = default_signal_delivery(ctx, SYSCALL_NUM_NONE);
+                return SyncDelivery::Answered(true);
+            }
         },
         16 | 19 => match current_fp_exception(vector == 19) {
             Some(code) => Some(code),

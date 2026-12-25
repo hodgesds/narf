@@ -209,6 +209,10 @@ pub(crate) fn install_ctrl_alt_del() {
                 .filter(|&pid| pid_to_task_raw(pid).is_some())
                 .ok_or(narf_filesystem::FsError::NoSuchProcess)?;
             CAD_PID.store(pid, Ordering::Release);
+            // It may have been reaped since it was looked up.
+            if pid_to_task_raw(pid).is_none() {
+                cad_pid_released(pid);
+            }
             Ok(())
         }),
         perms: 0o600,
@@ -240,11 +244,15 @@ pub(crate) fn cad_pid_released(pid: u64) {
 /// systemd takes for a wish to shut down in order and restart.
 fn ctrl_alt_del() {
     const SIGINT: u32 = 2;
+    /// `schedule_work` queues `cad_work` once, however often the keys repeat.
+    static RESTARTS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     if CTRL_ALT_DEL.load(Ordering::Acquire) != 0 {
         // `cad_work`: the devices are shut down, which may sleep.
-        narf_scheduler::spawn_stackful(async {
-            restart();
-        });
+        if !RESTARTS.swap(true, Ordering::AcqRel) {
+            narf_scheduler::spawn_stackful(async {
+                restart();
+            });
+        }
     } else {
         let pid = CAD_PID.load(Ordering::Acquire);
         if pid & CAD_PID_GONE == 0 {

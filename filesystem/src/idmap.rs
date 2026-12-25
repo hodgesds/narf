@@ -665,8 +665,11 @@ impl DirOps for IdmappedDir {
         self.inner.link_node(name, node)
     }
 
-    fn tmpfile<'a>(&'a self, mode: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
-        Box::pin(async move { Ok(self.file(self.inner.tmpfile(mode).await?)) })
+    fn tmpfile<'a>(&'a self, mode: u32, uid: u32, gid: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
+        Box::pin(async move {
+            let (uid, gid) = self.map.owners_from(uid, gid)?;
+            Ok(self.file(self.inner.tmpfile(mode, uid, gid).await?))
+        })
     }
 
     fn supports_exchange(&self) -> bool {
@@ -1544,6 +1547,10 @@ impl IoctlContext for IdmappedContext<'_> {
 
     fn euid(&self) -> Option<u32> {
         self.inner.euid()
+    }
+
+    fn uid(&self) -> Option<u32> {
+        self.inner.uid()
     }
 
     fn in_egroup(&self, gid: u32) -> bool {
