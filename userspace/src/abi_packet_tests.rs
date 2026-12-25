@@ -2085,6 +2085,123 @@ fn smoke_abi_packet_device_ioctls() -> TestResult {
 }
 kernel_test_in!("syscall_abi/packet", smoke_abi_packet_device_ioctls);
 
+/// A device whose `ndo_set_mac_address` refuses.
+#[derive(Debug)]
+struct FixedAddress;
+impl narf_net::iface::DeviceControl for FixedAddress {
+    fn configure(&self, _: &narf_net::iface::DeviceConfig) -> Result<(), i32> {
+        Err(narf_lib::errno::EADDRNOTAVAIL as i32)
+    }
+}
+
+/// `dev_ioctl` → `bond_do_ioctl`: the requests of the old `ifenslave`, under
+/// `SIOCBOND*` and under their `SIOCDEVPRIVATE` numbers, on any socket.
+fn smoke_abi_packet_bond_ioctls() -> TestResult {
+    const BOND: &str = "bondabi0";
+    const SLAVE: &str = "bondabis0";
+    const FIXED: &str = "bondabis1";
+    const SIOCBONDENSLAVE: u64 = 0x8990;
+    const SIOCBONDRELEASE: u64 = 0x8991;
+    const SIOCBONDSLAVEINFOQUERY: u64 = 0x8993;
+    const SIOCBONDINFOQUERY: u64 = 0x8994;
+    const BOND_RELEASE_OLD: u64 = 0x89f1;
+    const BOND_INFO_QUERY_OLD: u64 = 0x89fc;
+    let clean = || {
+        let _ = narf_net::bonding::masters_store(0, b"-bondabi0");
+        narf_net::iface::unregister(SLAVE);
+        narf_net::iface::unregister(FIXED);
+    };
+    clean();
+    let result = with_setup(|| {
+        let _ = nic(true)?;
+        narf_net::iface::register(SLAVE, [0x02, 0, 0, 0, 0xb1, 0x01], capture_send);
+        narf_net::bonding::masters_store(0, b"+bondabi0").map_err(|_| "create the bond")?;
+        let fd = open_packet(SOCK_DGRAM, ETH_P_IP)?;
+        let request = |cmd: u64, dev: &str, arg: &[u8]| {
+            let mut ifr = [0u8; 40];
+            ifr[..dev.len()].copy_from_slice(dev.as_bytes());
+            ifr[16..16 + arg.len()].copy_from_slice(arg);
+            sys(Syscall::Ioctl, a2(fd, cmd, ifr.as_mut_ptr() as u64))
+        };
+        expect(
+            request(SIOCBONDENSLAVE, NIC, SLAVE.as_bytes()) == Some(EOPNOTSUPP),
+            "a device that is no bond is EOPNOTSUPP",
+        )?;
+        expect(
+            request(SIOCBONDENSLAVE, "zzzz", SLAVE.as_bytes()) == Some(ENODEV)
+                && request(SIOCBONDENSLAVE, BOND, b"zzzz") == Some(ENODEV),
+            "an unknown bond or slave is ENODEV",
+        )?;
+        expect(
+            request(SIOCBONDENSLAVE, BOND, SLAVE.as_bytes()) == Some(0)
+                && narf_net::bonding::bond_of_slave(SLAVE).as_deref() == Some(BOND),
+            "SIOCBONDENSLAVE",
+        )?;
+        narf_net::iface::register(FIXED, [0x02, 0, 0, 0, 0xb1, 0x02], capture_send);
+        narf_net::iface::set_device_control(FIXED, alloc::sync::Arc::new(FixedAddress));
+        expect(
+            request(SIOCBONDENSLAVE, BOND, FIXED.as_bytes()) == Some(EADDRNOTAVAIL),
+            "a slave that refuses the bond's address: its driver's errno",
+        )?;
+        expect(
+            request(SIOCBONDRELEASE, BOND, NIC.as_bytes()) == Some(EINVAL),
+            "releasing a device that is no slave is EINVAL",
+        )?;
+        // `struct ifbond`: balance-rr, one slave, no miimon.
+        for cmd in [SIOCBONDINFOQUERY, BOND_INFO_QUERY_OLD] {
+            let mut info = [0xffu8; 12];
+            let data = (info.as_mut_ptr() as u64).to_ne_bytes();
+            expect(request(cmd, BOND, &data) == Some(0), "SIOCBONDINFOQUERY")?;
+            expect(
+                info == [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
+                "struct ifbond",
+            )?;
+        }
+        // `struct ifslave`: slave 0 exists, slave 1 does not.
+        let mut info = [0u8; 28];
+        let data = (info.as_mut_ptr() as u64).to_ne_bytes();
+        expect(
+            request(SIOCBONDSLAVEINFOQUERY, BOND, &data) == Some(0),
+            "SIOCBONDSLAVEINFOQUERY",
+        )?;
+        expect(
+            info[4..4 + SLAVE.len()] == *SLAVE.as_bytes() && info[4 + SLAVE.len()] == 0,
+            "ifslave.slave_name",
+        )?;
+        let mut second = [0u8; 28];
+        second[0] = 1;
+        let data = (second.as_mut_ptr() as u64).to_ne_bytes();
+        expect(
+            request(SIOCBONDSLAVEINFOQUERY, BOND, &data) == Some(ENODEV),
+            "a slave_id past the last is ENODEV",
+        )?;
+        expect(
+            request(BOND_RELEASE_OLD, BOND, SLAVE.as_bytes()) == Some(0)
+                && narf_net::bonding::bond_of_slave(SLAVE).is_none(),
+            "BOND_RELEASE_OLD",
+        )?;
+        // Anyone may ask, CAP_NET_ADMIN changes.
+        drop_to_unprivileged_uid()?;
+        let mut info = [0u8; 12];
+        let data = (info.as_mut_ptr() as u64).to_ne_bytes();
+        expect(
+            request(SIOCBONDINFOQUERY, BOND, &data) == Some(0),
+            "SIOCBONDINFOQUERY without CAP_NET_ADMIN",
+        )?;
+        expect(
+            request(SIOCBONDENSLAVE, "zzzz", SLAVE.as_bytes()) == Some(EPERM)
+                && request(BOND_RELEASE_OLD, BOND, SLAVE.as_bytes()) == Some(EPERM),
+            "a change without CAP_NET_ADMIN is EPERM",
+        )?;
+        close(fd);
+        nic_down();
+        Ok(())
+    });
+    clean();
+    result
+}
+kernel_test_in!("syscall_abi/packet", smoke_abi_packet_bond_ioctls);
+
 // ───────────────────────────── SOCK_PACKET ─────────────────────────────
 
 /// `packet_ops_spkt`: bind takes exactly a 16-byte `struct sockaddr` naming

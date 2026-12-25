@@ -348,7 +348,9 @@ const L_EXTPROC: u32 = 0x0001_0000;
 // c_iflag bits (`termbits-common.h` + `termbits.h`).
 const I_IGNBRK: u32 = 0x0000_0001;
 const I_BRKINT: u32 = 0x0000_0002;
+const I_IGNPAR: u32 = 0x0000_0004;
 const I_PARMRK: u32 = 0x0000_0008;
+const I_INPCK: u32 = 0x0000_0010;
 const I_ISTRIP: u32 = 0x0000_0020;
 const I_INLCR: u32 = 0x0000_0040;
 const I_IGNCR: u32 = 0x0000_0080;
@@ -445,6 +447,16 @@ impl Termios {
     /// PARMRK: a break is `\377 \0 \0`, not a NUL.
     pub fn parmrk(&self) -> bool {
         self.iflag() & I_PARMRK != 0
+    }
+    /// `real_raw` of a virtual terminal: input is stored as it comes, and what is
+    /// marked as a break is not looked at.
+    pub(crate) fn real_raw(&self) -> bool {
+        const COOKED: u32 = I_ISTRIP | I_IUCLC | I_IGNCR | I_ICRNL | I_INLCR | I_IXON | I_PARMRK;
+        let (iflag, lflag) = (self.iflag(), self.lflag());
+        iflag & COOKED == 0
+            && lflag & (L_ICANON | L_ISIG | L_ECHO) == 0
+            && iflag & (I_IGNBRK | I_BRKINT) != I_BRKINT
+            && iflag & (I_IGNPAR | I_INPCK) != I_INPCK
     }
     /// ISTRIP: clear the 8th bit of every input byte.
     pub fn istrip(&self) -> bool {

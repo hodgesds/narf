@@ -68,7 +68,7 @@
 //! ignored that answer.
 //!
 //! Besides IBs, `SYNCOBJ_IN`/`_OUT`, `SYNCOBJ_TIMELINE_WAIT`/`_SIGNAL`,
-//! `BO_HANDLES` (or a `BO_LIST` handle), `FENCE` (see `UserFence`) and the
+//! `BO_HANDLES` (or a `BO_LIST` handle), `FENCE` (see [`Submission`]) and the
 //! two dependency chunks are accepted, with `amdgpu_cs_pass1`/`pass2`'s
 //! errnos: one post-dependency chunk per submission, an unknown out-syncobj
 //! is -EINVAL, an unknown in-syncobj -ENOENT and one without a fence (or
@@ -90,7 +90,7 @@ use core::pin::Pin;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use narf_filesystem::dma_buf::{DmaResvFence, DmaResvSnapshot, DmaResvUsage};
-use narf_filesystem::killable::killable;
+use narf_filesystem::killable::{interruptible, killable};
 use narf_filesystem::FsError;
 
 use crate::amdgpu_uapi as uapi;
@@ -163,6 +163,10 @@ pub struct Submission {
     /// The user fence (`AMDGPU_CHUNK_ID_FENCE`): a GEM handle and the byte
     /// offset the job's handle is written at once it completes.
     pub user_fence: Option<(u32, u32)>,
+    /// The buffer that handle names (`p->uf_bo`), once the ioctl has looked it
+    /// up. The job's ring writes the fence, after the IBs and before the job's
+    /// own fence. A job that never runs leaves the old value.
+    pub fence_buffer: Option<Arc<crate::amdgpu_gart::FenceBuffer>>,
 }
 
 /// One `drm_amdgpu_cs_chunk_syncobj { handle, flags, point }` (a binary
@@ -520,6 +524,7 @@ pub fn parse(
         bo_handles,
         dependencies,
         user_fence,
+        fence_buffer: None,
     })
 }
 
@@ -978,34 +983,6 @@ impl narf_filesystem::DrmFence for Scheduled {
     }
 }
 
-/// A job's user fence, written with the job's handle when the job retires.
-///
-/// The CPU stores it through the buffer's own mapping, on every engine: the
-/// value lands in the buffer the FENCE chunk names, whatever the client's
-/// address space maps. Packets of a kernel ring run in VMID 0, so an address
-/// of the client's space is never put into one.
-///
-/// LINUX-GAP: Linux has the ring write it (`amdgpu_ring_emit_fence` at
-/// `job->uf_addr`, the buffer's own GPU address from
-/// `amdgpu_bo_gpu_offset`), without a CPU round trip.
-struct UserFence {
-    object: Arc<crate::amdgpu_gem::GemMapping>,
-    offset: u64,
-    ticket: u64,
-}
-impl Drop for UserFence {
-    fn drop(&mut self) {
-        // Retirement order is not job order: never step a ring's fence
-        // back to an older job.
-        let current = self.object.load_u64(self.offset).unwrap_or(0);
-        let older = current >> 32 == self.ticket >> 32
-            && (self.ticket as u32).wrapping_sub(current as u32) as i32 <= 0;
-        if !older {
-            let _ = self.object.store_u64(self.offset, self.ticket);
-        }
-    }
-}
-
 /// Memory a running job may still reach, freed once its card's engine
 /// completes every ticket it waits for.
 type Held = Box<dyn core::any::Any + Send + Sync>;
@@ -1076,6 +1053,63 @@ pub(crate) async fn settle_jobs(card: u32, jobs: Vec<u64>, deadline_ns: u64) {
         }
     }
     retire(card, &|ticket| engine.gone(ticket));
+}
+
+/// How long [`wait_gone`] lets an engine report its device lost before it
+/// takes the card for lost too. A recovery asked for by a fault first gets a
+/// task of its own and then the placement gate, which others hold for up to
+/// five seconds.
+const RESET_START_MS: u64 = 10_000;
+
+/// Wait until `jobs` are gone from card `card`'s hardware, however long that
+/// takes and however they end: `amdgpu_sync_wait` has no time limit and does
+/// not look at a fence's error. The caller holds no placement gate, which the
+/// reset that ends a hung job may need.
+///
+/// `NoDevice` once the card is lost, or its engine is and no reset brings a
+/// new one; `Restart` if the calling task has a signal to take or must freeze.
+pub(crate) async fn wait_gone(card: u32, jobs: &[u64]) -> Result<(), FsError> {
+    let mut lost = None;
+    loop {
+        crate::amdgpu_gem::ensure_placement_live(card)?;
+        // A reset begins before it withdraws the engine and ends after it
+        // registered the next one, so ask for it on both sides.
+        let reset = crate::amdgpu_ctx::in_reset();
+        let engine = submitter(card);
+        let reset = reset || crate::amdgpu_ctx::in_reset();
+        if let Some(engine) = engine {
+            let Some(&ticket) = jobs.iter().find(|&&t| !engine.gone(t)) else {
+                return Ok(());
+            };
+            let error = engine.error(ticket);
+            if error == Some(FsError::NoDevice) && !reset {
+                let now = narf_time::monotonic_ns();
+                let (since, polls) = lost.get_or_insert_with(|| {
+                    let cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(1);
+                    (now, cap)
+                });
+                if polls.tripped() || now.saturating_sub(*since) >= RESET_START_MS * 1_000_000 {
+                    return Err(FsError::NoDevice);
+                }
+            } else {
+                lost = None;
+            }
+            // The engine's own wait, while the job is healthy. Its end is not
+            // the job's: an error is reported before the hardware has stopped.
+            if error.is_none() {
+                let deadline = narf_time::monotonic_ns().saturating_add(100_000_000);
+                let _ = interruptible(engine.wait(ticket, deadline))
+                    .await
+                    .ok_or(FsError::Restart)?;
+                if engine.gone(ticket) {
+                    continue;
+                }
+            }
+        } else if !reset {
+            return Err(FsError::NoDevice);
+        }
+        interruptible(nap()).await.ok_or(FsError::Restart)?;
+    }
 }
 
 /// Free what card `card` deferred for jobs `done` reports complete. A card's
@@ -1280,7 +1314,7 @@ pub async fn dispatch_async(
         let mut queued = false;
         let result = dispatch_on(card, engine.as_ref(), cmd, arg, open, &mut queued).await;
         let reset = engine.is_none_or(|engine| engine.resetting());
-        if !cs || queued || !reset || result.is_ok() {
+        if !cs || queued || !reset || matches!(result, Ok(_) | Err(FsError::Restart)) {
             return result;
         }
         drop(lock_serving(card).await?);
@@ -1364,7 +1398,7 @@ async fn dispatch_on(
     // dependency waits as well, and recheck on each polling iteration.
     crate::amdgpu_gem::ensure_placement_live(card)?;
     let started = narf_time::monotonic_ns();
-    let (submission, bo_list_handle) = validated(arg, vm, ctx)?;
+    let (mut submission, bo_list_handle) = validated(arg, vm, ctx)?;
     engine.validate_submission(&submission)?;
     // amdgpu_ctx_get_entity: a context whose job hung or was canceled
     // fails every later submission with that error.
@@ -1452,14 +1486,23 @@ async fn dispatch_on(
         }
     }
     // amdgpu_cs_p1_user_fence: a one-page buffer of this open, with the
-    // 8-byte fence inside it, and never a userptr (EINVAL).
+    // 8-byte fence inside it, and never a userptr (EINVAL). The rings write
+    // aligned values only.
     let user_fence = match submission.user_fence {
         Some((handle, offset)) => {
             let object = gem.lookup(handle).ok_or(FsError::InvalidData)?;
-            if object.byte_len != 4096 || offset > 4096 - 8 || object.is_userptr() {
+            if object.byte_len != 4096
+                || offset > 4096 - 8
+                || object.is_userptr()
+                || offset % 8 != 0
+            {
                 return Err(FsError::InvalidData);
             }
-            Some((object.clone(), object.mapping(), u64::from(offset)))
+            submission.fence_buffer = Some(crate::amdgpu_gart::FenceBuffer::new(
+                object.mapping(),
+                u64::from(offset),
+            ));
+            Some(object)
         }
         None => None,
     };
@@ -1481,9 +1524,8 @@ async fn dispatch_on(
     // reservation. The listed BOs and the user fence BO receive the job's
     // write fence. AMDGPU_SYNC_NE_OWNER skips this VM's own job fences.
     let own = vm.owner();
-    let user_fence_object = user_fence.as_ref().map(|(object, _, _)| object.clone());
     let locked: Vec<&Arc<crate::amdgpu_gem::GemObject>> =
-        listed.iter().chain(user_fence_object.as_ref()).collect();
+        listed.iter().chain(user_fence.as_ref()).collect();
     // Hold admission from the final fence check through queue publication,
     // note_job and reservation-fence attachment so a relocator sees the job.
     // Retired foreign references may enter their driver on drop. Declare
@@ -1492,7 +1534,18 @@ async fn dispatch_on(
     retired
         .try_reserve_exact(locked.len())
         .map_err(|_| FsError::OutOfMemory)?;
-    let mut admission = admit_submission(card, vm, &locked, started).await?;
+    // An edit of this address space that waits for its jobs keeps new ones
+    // out, as the reservation of the VM's root does in Linux.
+    let mut started = started;
+    let mut admission = loop {
+        if vm.edits_done().await? {
+            started = narf_time::monotonic_ns();
+        }
+        let admission = admit_submission(card, vm, &locked, started).await?;
+        if !vm.editing() {
+            break admission;
+        }
+    };
     deps.append(&mut admission.implicit);
     for object in &listed {
         if engine.resetting() {
@@ -1556,18 +1609,11 @@ async fn dispatch_on(
     for (object, snapshot) in locked.iter().zip(&admission.snapshots) {
         retired.push(object.dma_buf().resv.add_prepared(snapshot, &addition));
     }
-    if let Some((_, object, offset)) = user_fence {
-        defer_until(
-            card,
-            alloc::vec![seq],
-            Box::new(UserFence {
-                object,
-                offset,
-                ticket: seq,
-            }),
-        );
-        // A client polls the buffer without another ioctl. A job that ended
-        // before its fence was registered has no completion left to store it.
+    // The job's fence in its reservation is what holds Linux's uf_bo in place.
+    // Here the job holds it until no ring can write for it.
+    if let Some(buffer) = submission.fence_buffer.take() {
+        defer_until(card, alloc::vec![seq], Box::new(buffer));
+        // A job that ended before this has no completion left to release it.
         if engine.gone(seq) {
             retire(card, &|ticket| engine.gone(ticket));
         }

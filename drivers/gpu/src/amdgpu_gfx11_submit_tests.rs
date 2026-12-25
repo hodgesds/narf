@@ -9,6 +9,7 @@
 //! the test says so.
 
 use super::*;
+use crate::amdgpu_gart::tests as gart;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32};
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -212,6 +213,7 @@ fn gfx_submission(ctx_id: u32, va: u64) -> crate::amdgpu_cs::Submission {
         bo_handles: None,
         dependencies: Vec::new(),
         user_fence: None,
+        fence_buffer: None,
     }
 }
 
@@ -2597,18 +2599,20 @@ fn gfx11_ready_context_emits_and_retires_its_own_ticket() -> TestResult {
 
     const CARD: u32 = 0x9d31_a401;
     const VA: u64 = 0xffff_8001_0007_0000;
+    let window = gart::Fixture::new(CARD);
     let backend = Arc::new(FixtureBackend::new());
     let driver = Navi31Submitter::register(CARD, config(Gfx11Die::Navi31), backend.clone());
-    let (_gem, vm, handle) = client_space(CARD, VA, 0x2000);
+    let (gem, vm, _handle) = client_space(CARD, VA, 0x2000);
     driver.install_preamble(2).unwrap();
     let a = Arc::new(Health::default());
     let b = Arc::new(Health::default());
     let gate = Arc::new(Gate(AtomicBool::new(false)));
     let first = gfx_submission(7, VA);
-    // A client's user fence is stored when its job retires: the frame's
-    // only writes from the ring are the driver's own fences.
     let mut second = gfx_submission(8, VA);
+    let (handle, page) = gart::page(&gem);
     second.user_fence = Some((handle, 16));
+    let buffer = crate::amdgpu_gart::FenceBuffer::new(page.mapping(), 16);
+    second.fence_buffer = Some(buffer.clone());
     let engine: Arc<dyn crate::amdgpu_cs::Submitter> = driver.clone();
     let receipt_a = vm
         .entity_receipt(a.timeline(0, false), &a, &engine)
@@ -2643,10 +2647,23 @@ fn gfx11_ready_context_emits_and_retires_its_own_ticket() -> TestResult {
     assert!(!driver.scheduled(blocked) && driver.scheduled(independent));
     assert!(!driver.retired(independent));
     let words = backend.last_emitted(Ring::Gfx);
-    // DATA_SEL 2, a 64-bit value: the user fence's packet and no other's.
-    assert!(!words
+    // The fences of the frame: the flush's report, the job's ticket at the
+    // buffer's address in VMID 0, and the job's own fence last.
+    let fences: Vec<_> = words
         .windows(8)
-        .any(|p| p[0] == pm4::packet3(pm4::PACKET3_RELEASE_MEM, 6) && p[2] == 0x4000_0000));
+        .filter(|p| p[0] == pm4::packet3(pm4::PACKET3_RELEASE_MEM, 6))
+        .map(|p| (p[2] >> 29, u64::from(p[4]) << 32 | u64::from(p[3])))
+        .collect();
+    let writes = crate::amdgpu_gart::writes(CARD, Some(&buffer), independent).unwrap();
+    let (at, ticket) = writes.user_fence.unwrap();
+    assert_eq!(at, gart::START + 4096 + 16);
+    assert_eq!(fences.first(), Some(&(2, gart::START)));
+    assert_eq!(fences[fences.len() - 2], (2, at));
+    assert_eq!(fences[fences.len() - 1].0, 1);
+    assert_eq!(ticket, independent);
+    let user_fence = release_mem_fence_64(at, independent);
+    assert!(words.windows(8).any(|p| *p == user_fence));
+    window.run(writes);
     backend.complete(Ring::Gfx, 1);
     assert!(driver.retired(independent) && !driver.retired(blocked));
     let receipts = vm.last_jobs();
@@ -2664,6 +2681,7 @@ fn gfx11_ready_context_emits_and_retires_its_own_ticket() -> TestResult {
     run(worker);
     backend.complete(Ring::Gfx, 3);
     assert!(driver.retired(dependent));
+    crate::amdgpu_cs::retire(CARD, &|_| true);
     Navi31Submitter::unregister(CARD);
     TestResult::Pass
 }

@@ -707,3 +707,27 @@ kernel_test_in!(
     "power/suspend-service/tpm-anchor",
     smoke_tpm_anchor_newest_image_by_counter
 );
+
+/// QEMU acceptance sequence for `cargo narf smoke ctap-e2e`
+/// (#1007): the fixture-TPM slot conversation above, run in a
+/// booted guest under harness control. `progress` is called
+/// with a stage name after each conversation passes; the error
+/// names the failed stage and the fixture's own failure message.
+#[cfg(feature = "ctap-e2e")]
+pub(crate) fn acceptance(
+    progress: &mut dyn FnMut(&str),
+) -> Result<(), (&'static str, &'static str)> {
+    let stages: [(&str, fn() -> TestResult); 4] = [
+        ("tpm-round-trip", smoke_tpm_anchor_service_round_trip),
+        ("tpm-pcr-drift", smoke_tpm_anchor_pcr_drift_refuses),
+        ("tpm-absent", smoke_tpm_anchor_absent_unavailable),
+        ("tpm-nv-epoch", smoke_tpm_anchor_nv_epoch),
+    ];
+    for (stage, run) in stages {
+        match run() {
+            TestResult::Pass => progress(stage),
+            TestResult::Fail(msg) | TestResult::Skip(msg) => return Err((stage, msg)),
+        }
+    }
+    Ok(())
+}
