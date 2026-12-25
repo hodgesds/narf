@@ -1782,12 +1782,13 @@ pub(crate) fn start_recovery_task() {
     if RECOVERY_TASK_STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
-    match wakeup_vector() {
-        Some(vector) => {
-            narf_interrupts::irq_thread::spawn_irq_thread(vector, recovery_task());
-        }
-        None => {
+    match narf_input::I8042_MOUSE_IRQ_VECTOR.load(Ordering::Acquire) {
+        // IRQ 12 is not routed.
+        0 => {
             narf_scheduler::spawn_on_boot_cpu(recovery_task());
+        }
+        vector => {
+            narf_interrupts::irq_thread::spawn_irq_thread(vector, recovery_task());
         }
     }
 }
