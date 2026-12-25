@@ -67,7 +67,6 @@ mod exec_lock;
 pub mod fd;
 mod file_caps;
 pub(crate) mod file_handle;
-#[allow(dead_code)] // some of it is for later parts
 pub(crate) mod fsnotify;
 mod futex_pi;
 pub mod futex_policy;
@@ -205,6 +204,7 @@ mod abi_drm_prime_tests;
 mod abi_espintcp_tests;
 mod abi_execve_pagein_tests;
 mod abi_execve_paths_tests;
+mod abi_fanotify_tests;
 mod abi_fault_write_tests;
 mod abi_faultaround_tests;
 mod abi_fdio2_tests;

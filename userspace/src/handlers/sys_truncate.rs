@@ -111,6 +111,11 @@ pub(crate) fn sys_truncate(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EPERM));
         return;
     }
+    // `fsnotify_truncate_perm`.
+    if let Err(errno) = crate::fsnotify::hooks::may_resize_at(task, &ops, &path, new_size) {
+        ctx.set_return(errno_ret(errno));
+        return;
+    }
     let active = mount_active_at(task, &path);
     let _writer = match crate::fd::get_write_access(&ops, active.as_deref()) {
         Ok(writer) => writer,

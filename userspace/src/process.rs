@@ -517,7 +517,10 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
             let is_own = root.is_none();
             if is_own {
                 let allowed = crate::handlers::may_exec_inode(task, &*opened.0)
-                    .and_then(|()| crate::landlock::file_open(task, &resolved, file, open));
+                    .and_then(|()| crate::landlock::file_open(task, &resolved, file, open))
+                    .and_then(|_| {
+                        crate::fsnotify::hooks::may_open(task, &opened.0, &resolved, true)
+                    });
                 if let Err(errno) = allowed {
                     interp_refused = Some(errno);
                     return None;
@@ -534,6 +537,14 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
             let ops = alloc::sync::Arc::clone(&opened.0);
             let interpreter = crate::handlers::executable_running(ops, &resolved, None);
             interpreter.opened_to_run();
+            // A helper waits for nobody's answer: who starts it may be no task that can,
+            // or one that is about to end.
+            if is_own {
+                if let Err(errno) = interpreter.may_read(crate::handlers::EXEC_PREFIX_BYTES) {
+                    interp_refused = Some(errno);
+                    return None;
+                }
+            }
             interpreter.accessed();
             interp_open = Some(interpreter);
             Some(opened)

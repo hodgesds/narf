@@ -233,6 +233,19 @@ fn vfs_writev(ctx: &mut dyn TrapContext, rwf: u64) {
             }
         }
     };
+    // vfs_writev: rw_verify_area(WRITE, file, &f_pos, tot_len), on f_pos even
+    // under O_APPEND (see sys_write).
+    if !endpoint.ops.is_stream() {
+        let at = endpoint.description.offset();
+        let verified = rw_verify_area_file(endpoint.ops.as_ref(), at, count)
+            .and_then(|()| endpoint.may_write(Some(at), count));
+        if let Err(errno) = verified {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    }
+    // Not before the question above is answered: files share these locks, and whoever
+    // answers may append to one.
     let append = appends(&endpoint, rwf);
     let _append_guard = match lock_append(&endpoint, append) {
         Ok(guard) => guard,
@@ -241,16 +254,6 @@ fn vfs_writev(ctx: &mut dyn TrapContext, rwf: u64) {
             return;
         }
     };
-    // vfs_writev: rw_verify_area(WRITE, file, &f_pos, tot_len), on f_pos even
-    // under O_APPEND (see sys_write).
-    if !endpoint.ops.is_stream() {
-        if let Err(errno) =
-            rw_verify_area_file(endpoint.ops.as_ref(), endpoint.description.offset(), count)
-        {
-            ctx.set_return(errno_ret(errno));
-            return;
-        }
-    }
 
     const CHUNK: usize = 64 * 1024;
     let mut total = 0usize;

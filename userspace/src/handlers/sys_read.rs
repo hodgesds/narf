@@ -520,6 +520,10 @@ fn vfs_read(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(errno));
             return;
         }
+        if let Err(errno) = endpoint.may_read(Some(offset), requested) {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
     }
     while total < count {
         let want = core::cmp::min(CHUNK, count - total);

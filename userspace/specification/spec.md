@@ -1678,6 +1678,15 @@ caller can make, reads `FAN_NOFD` and information records instead: the handle th
 name, for both places of `FAN_RENAME`, for the inode of `FAN_FS_ERROR` with the errno
 and the count, or the unique id of a mount. `FAN_REPORT_PIDFD` adds a pidfd and a
 pre-content event its range.
+Whether the reads and writes of a file are asked about is settled when it is opened
+(`FMODE_NONOTIFY_PERM`). A permission event (`Listener::wait_for_answer`) holds its
+caller until the group answers, the group ends (which allows it) or the caller is killed
+(`EINTR`); the freezer freezes a caller that waits. One that does not get to a reader
+with a descriptor is denied, and one that finds the queue full is not asked.
+`FAN_PRE_ACCESS` is asked before reads, writes, truncations and mappings on ext4, btrfs
+and xfs alone, as `SB_I_ALLOW_HSM` is.
+LINUX-GAP: there is no audit log, so `FAN_AUDIT` is accepted from a group with
+`FAN_ENABLE_AUDIT` and logs nothing.
 A user has at most `fs.fanotify.max_user_groups` groups (`fanotify_init` is
 `EMFILE`) and, in all of them, `max_user_marks` marks (`fanotify_mark` is
 `ENOSPC`), not counting the marks of a group made with `FAN_UNLIMITED_MARKS`.

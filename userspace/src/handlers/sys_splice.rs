@@ -221,6 +221,18 @@ pub(crate) fn sys_splice(ctx: &mut dyn TrapContext) {
         }
         // Kernel-test context: fall through and report the 0-byte copy.
     }
+    // The end of that `rw_verify_area`, once nothing makes this wait first.
+    if let Some(pos) = verify {
+        let asked = if in_is_pipe {
+            output.may_write(Some(pos), requested)
+        } else {
+            input.may_read(Some(pos), requested)
+        };
+        if let Err(errno) = asked {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    }
     // Use the established copy core for both directions. A destructive
     // pipe-take fast path used to publish source capacity before the sink had
     // accepted the bytes; a concurrent writer could refill that capacity and

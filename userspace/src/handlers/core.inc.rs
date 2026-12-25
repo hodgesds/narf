@@ -2587,6 +2587,12 @@ fn open_impl_reserved(
                 if flags & O_EXCL != 0 {
                     node.forbid_first_link();
                 }
+                let asked =
+                    crate::fsnotify::hooks::may_open_tmpfile(task, &node, path, &dir);
+                if let Err(errno) = asked {
+                    ctx.set_return(errno_ret(errno));
+                    return;
+                }
                 if opens_w {
                     // Nothing runs a file that was made just now.
                     let _ = reservation.get_write_access(&node, mount_active_at(task, path));
@@ -2845,8 +2851,15 @@ fn open_impl_reserved(
                     }
                 }
             }
+            let dir = directory_file(dirops);
+            if flags & O_PATH == 0 {
+                if let Err(errno) = crate::fsnotify::hooks::may_open(task, &dir, path, false) {
+                    ctx.set_return(errno_ret(errno));
+                    return;
+                }
+            }
             let new_fd = reservation.install(crate::fd::FdEntry {
-                ops: alloc::sync::Arc::new(DirFdFile { dir: dirops }),
+                ops: dir,
                 offset: 0,
                 flags: open_fd_flags,
                 status_flags: open_status_flags,
@@ -3278,6 +3291,10 @@ fn open_impl_reserved(
         }
     };
     reservation.deny_landlock(landlock_denied);
+    if let Err(errno) = crate::fsnotify::hooks::may_open(task, &ops, path, false) {
+        ctx.set_return(errno_ret(errno));
+        return;
+    }
 
     // `fscrypt_file_open`, which Linux runs from `->open` (`vfs_open`) before
     // `handle_truncate`: the directory the walk found an existing file in
@@ -3679,7 +3696,11 @@ fn open_again(
                 return;
             }
         }
-        match crate::landlock::reopen(task, &source, &*ops, landlock_open) {
+        let allowed = crate::landlock::reopen(task, &source, &*ops, landlock_open);
+        let asked = allowed.and_then(|denied| {
+            crate::fsnotify::hooks::may_open_again(&source, false).map(|()| denied)
+        });
+        match asked {
             Ok(denied) => {
                 if flags & 0o1000 != 0 {
                     let active = source.mount_reference();
@@ -6973,6 +6994,17 @@ impl CopyFdEndpoint {
         if mark::interested(mask) && !(mark::watches_unmounted() && is_socket()) {
             hooks::on_file(&self.description, &*self.ops, mask);
         }
+    }
+
+    /// The end of `rw_verify_area(READ, ..)`, from the position `at` on if the file
+    /// has one.
+    fn may_read(&self, at: Option<u64>, count: usize) -> Result<(), i64> {
+        crate::fsnotify::hooks::may_transfer(&self.description, true, at, count)
+    }
+
+    /// The end of `rw_verify_area(WRITE, ..)`.
+    fn may_write(&self, at: Option<u64>, count: usize) -> Result<(), i64> {
+        crate::fsnotify::hooks::may_transfer(&self.description, false, at, count)
     }
 
     fn is_pipe(&self) -> bool {
@@ -14346,6 +14378,11 @@ fn transfer_iovecs_at(
     // vector at MAX_RW_COUNT, but a SINGLE iovec may still be far larger than
     // NARF's 16-MiB copy limit, so each one is transferred a chunk at a time.
     const CHUNK: usize = 64 * 1024;
+    if is_write {
+        endpoint.may_write(Some(pos), count)?;
+    } else {
+        endpoint.may_read(Some(pos), count)?;
+    }
     let mut off = pos;
     let mut total = 0usize;
     // RLIMIT_FSIZE, against where the write goes. The limit bounds the whole

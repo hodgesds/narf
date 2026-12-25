@@ -32,7 +32,6 @@ use narf_filesystem::{FileOps, FsError, FsFuture, Mode, Stat, SuperActive};
 use narf_lib::sync::IrqSafeSpinLock;
 
 pub mod locks;
-#[allow(dead_code)] // some of it is for a later part
 pub(crate) mod names;
 mod read_index;
 pub(crate) mod readahead;
@@ -146,6 +145,8 @@ pub(crate) struct OpenFileDescription {
     name: IrqSafeSpinLock<Option<names::FileName>>,
     /// [`Self::is_unnotified`].
     unnotified: AtomicBool,
+    /// [`Self::is_asked_about`].
+    asked_about: AtomicBool,
     /// The file is open for writing (`FMODE_WRITER`), or it is the one that a
     /// program runs from: until the last use of the description is gone. Held for
     /// its drop, before the superblock, as it holds the inode.
@@ -407,7 +408,6 @@ impl OpenFileDescription {
     }
 
     /// Whether it was opened by path.
-    #[allow(dead_code)] // for a later part
     pub(crate) fn has_name(&self) -> bool {
         self.name.lock().is_some()
     }
@@ -419,7 +419,6 @@ impl OpenFileDescription {
 
     /// `FMODE_NONOTIFY`: what is done by this file is told to nobody. So it is for
     /// an `O_PATH` file, and for one that a fanotify event handed out.
-    #[allow(dead_code)] // for a later part
     pub(crate) fn is_unnotified(&self) -> bool {
         self.unnotified.load(Ordering::Relaxed) || self.status_flags() & O_PATH != 0
     }
@@ -428,6 +427,21 @@ impl OpenFileDescription {
     /// else has it, or for as long as its open is not done.
     pub(crate) fn set_unnotified(&self, unnotified: bool) {
         self.unnotified.store(unnotified, Ordering::Relaxed);
+    }
+
+    /// Whether somebody wants to be asked before this file is read or written. That
+    /// is settled when it is opened, and it is false (`FMODE_NONOTIFY_PERM`) for a
+    /// file that was open before anybody wanted to.
+    pub(crate) fn is_asked_about(&self) -> bool {
+        self.asked_about.load(Ordering::Relaxed)
+    }
+
+    /// `file_set_fsnotify_mode_from_watchers`, once the file has its name.
+    fn settle_asking(&self) {
+        use crate::fsnotify::{bits, mark};
+        const ASKED: u32 = bits::ACCESS_PERM | bits::PRE_ACCESS;
+        let is_asked = mark::interested(ASKED) && self.is_watched_for(ASKED);
+        self.asked_about.store(is_asked, Ordering::Relaxed);
     }
 
     /// Hold `active`, the superblock of the mount this file was opened
@@ -1073,6 +1087,7 @@ impl FdTable {
             fasync_ops: Arc::downgrade(&entry.ops),
             name: IrqSafeSpinLock::new(None),
             unnotified: AtomicBool::new(false),
+            asked_about: AtomicBool::new(false),
             mount: IrqSafeSpinLock::new(None),
             landlock_denied,
             signal_domain: IrqSafeSpinLock::new(None),
@@ -1613,7 +1628,6 @@ impl FdReservation {
 
     /// The file to be installed is one that nobody is told of
     /// ([`OpenFileDescription::is_unnotified`]).
-    #[allow(dead_code)] // for a later part
     pub(crate) fn set_unnotified(&mut self) {
         self.unnotified = true;
     }

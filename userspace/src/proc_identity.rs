@@ -39,6 +39,14 @@ impl ExecutableFile {
         }
     }
 
+    /// `rw_verify_area` before the kernel reads the first `len` bytes.
+    pub(crate) fn may_read(&self, len: usize) -> Result<(), i64> {
+        match &self.opened {
+            Some(opened) => crate::fsnotify::hooks::may_transfer(opened, true, Some(0), len),
+            None => Ok(()),
+        }
+    }
+
     /// `fsnotify_access`: the kernel has read the file.
     pub(crate) fn accessed(&self) {
         if let Some(opened) = &self.opened {

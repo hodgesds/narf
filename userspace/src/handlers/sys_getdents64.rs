@@ -199,6 +199,11 @@ pub(super) fn sys_getdents_common(ctx: &mut dyn TrapContext, legacy: bool) {
     } else {
         None
     };
+    // `iterate_dir`.
+    if let Err(errno) = crate::fsnotify::hooks::may_transfer(&description, true, None, 0) {
+        ctx.set_return(fail(errno));
+        return;
+    }
     let offset = description.offset();
     // The position after the last record consumed — copied out, or a
     // filesystem-listed dot passed over.

@@ -326,6 +326,17 @@ fn publish_in_transaction<T>(
     published
 }
 
+/// `fsnotify_mmap_perm` for a mapping of the calling task's descriptor `fd`.
+#[inline(never)]
+fn ask_mapping(fd: u32, offset: u64, len: u64) -> Result<(), i64> {
+    use crate::fsnotify::{bits, hooks, mark};
+    if !mark::interested(bits::PRE_ACCESS) {
+        return Ok(());
+    }
+    let file = fd::lookup(current_task_id(), fd);
+    file.map_or(Ok(()), |file| hooks::may_map(&file.description, offset, len))
+}
+
 pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     const PROT_READ: u32 = 0x1;
     const PROT_WRITE: u32 = 0x2;
@@ -473,6 +484,13 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         narf_memory::hugepage::HugeSize::M2 => narf_memory::hugepage::HUGEPAGE_2M_BYTES,
         narf_memory::hugepage::HugeSize::G1 => narf_memory::hugepage::HUGEPAGE_1G_BYTES,
     });
+    // `vm_mmap_pgoff` -> `fsnotify_mmap_perm`, ahead of `do_mmap`.
+    if file.is_some() {
+        if let Err(errno) = ask_mapping(fd as u32, offset, args.arg1) {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    }
     // Linux do_mmap rejects an exact zero length before rounding and before
     // get_unmapped_area validates MAP_FIXED. Never promote it to one page.
     if args.arg1 == 0 {

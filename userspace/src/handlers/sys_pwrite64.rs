@@ -59,6 +59,7 @@ pub(super) fn write_at(
     // vfs_write -> rw_verify_area: offset + count past LLONG_MAX is -EINVAL
     // (`pwrite(fd, buf, 1, INT64_MAX)`), checked on the uncapped count.
     rw_verify_area_file(endpoint.ops.as_ref(), offset, requested)?;
+    endpoint.may_write(Some(offset), requested)?;
     let count = core::cmp::min(requested, LINUX_MAX_RW_COUNT);
     if count == 0 {
         return Ok(0);

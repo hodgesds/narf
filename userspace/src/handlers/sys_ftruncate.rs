@@ -53,6 +53,12 @@ pub(crate) fn sys_ftruncate(ctx: &mut dyn TrapContext) {
         return;
     }
 
+    // `fsnotify_truncate_perm`.
+    if let Err(errno) = crate::fsnotify::hooks::may_resize(&endpoint.description, len) {
+        ctx.set_return(errno_ret(errno));
+        return;
+    }
+
     // `security_file_truncate`.
     let truncate = crate::landlock::access_fs::TRUNCATE;
     if endpoint.description.landlock_denies(truncate) {

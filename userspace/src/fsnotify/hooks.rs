@@ -23,7 +23,7 @@ use super::mark::{self, Lifetime};
 use super::object::{self, Inode, Object};
 use super::{bits, tell, tell_with_parent, Event};
 use crate::fd::names::{self, FileName};
-use crate::fd::{OpenFileDescription, ResolvedFd};
+use crate::fd::{Description, OpenFileDescription, ResolvedFd};
 use crate::handlers::{self, current_task_id, poll_blocking};
 
 /// What a caller named to have it watched: a `struct path`.
@@ -172,6 +172,183 @@ pub(crate) fn modified(description: &OpenFileDescription, ops: &dyn FileOps) {
 pub(crate) fn changed_file(description: &OpenFileDescription, ops: &dyn FileOps, mask: u32) {
     if mark::interested(mask) {
         file_event(description, ops, mask, false);
+    }
+}
+
+/// `fsnotify_open_perm`, before `task` opens the file `ops`, which it found at the
+/// host path `path`; `runs` says that it is to run it. As [`may_transfer`].
+#[inline]
+pub(crate) fn may_open(
+    task: u64,
+    ops: &Arc<dyn FileOps>,
+    path: &str,
+    runs: bool,
+) -> Result<(), i64> {
+    if !mark::interested(bits::OPEN_PERM | bits::OPEN_EXEC_PERM) {
+        return Ok(());
+    }
+    ask_open(task, ops, path, runs)
+}
+
+#[inline(never)]
+fn ask_open(task: u64, ops: &Arc<dyn FileOps>, path: &str, runs: bool) -> Result<(), i64> {
+    may_open_again(&place_at(task, ops, path), runs)
+}
+
+/// The `struct path` of the file `ops`, which `task` found at the host path `path`.
+fn place_at(task: u64, ops: &Arc<dyn FileOps>, path: &str) -> Description {
+    let id = handlers::current_mount_id_at(path);
+    let (is_root, active) = match crate::mqueue::mount_reference(task, path, id) {
+        Some((is_root, active)) => (is_root, Some(active)),
+        None => (false, None),
+    };
+    let place = crate::fd::open_without_descriptor(ops, None, crate::fd::O_PATH);
+    place.hold_mount(active);
+    let on = names::OpenedOn::of(task, id);
+    names::bind(&place, ops, String::from(path), on, is_root);
+    place
+}
+
+/// [`may_open`] of the unnamed file `ops`, just made in `dir` at the host path
+/// `path`.
+#[inline]
+pub(crate) fn may_open_tmpfile(
+    task: u64,
+    ops: &Arc<dyn FileOps>,
+    path: &str,
+    dir: &Arc<dyn DirOps>,
+) -> Result<(), i64> {
+    if !mark::interested(bits::OPEN_PERM) {
+        return Ok(());
+    }
+    let id = handlers::current_mount_id_at(path);
+    let place = crate::fd::open_without_descriptor(ops, None, crate::fd::O_PATH);
+    let mount = crate::mqueue::mount_reference(task, path, id);
+    place.hold_mount(mount.map(|(_, active)| active));
+    let on = names::OpenedOn::of(task, id);
+    let path = alloc::format!("{}/#{}", path.trim_end_matches('/'), ops.ino());
+    names::bind_unlinked(&place, ops, path, on, dir);
+    may_open_again(&place, false)
+}
+
+/// [`may_open`] of the file that is open as `place` already.
+#[inline]
+pub(crate) fn may_open_again(place: &OpenFileDescription, runs: bool) -> Result<(), i64> {
+    const ASKED: u32 = bits::OPEN_PERM | bits::OPEN_EXEC_PERM;
+    if !mark::interested(ASKED) || !place.is_watched_for(ASKED) {
+        return Ok(());
+    }
+    let Some(name) = place.name().filter(|name| !name.special) else {
+        return Ok(());
+    };
+    if runs {
+        named_event(&name, bits::OPEN_EXEC_PERM, true, None)?;
+    }
+    named_event(&name, bits::OPEN_PERM, true, None)
+}
+
+/// `fsnotify_file_area_perm`, before `count` bytes from `at` on are read or written
+/// through `description`, or a directory is listed: whoever asked for it is asked,
+/// and the call waits for the answer. A positive errno refuses it. One relaxed load
+/// if nobody asked.
+#[inline]
+pub(crate) fn may_transfer(
+    description: &OpenFileDescription,
+    reads: bool,
+    at: Option<u64>,
+    count: usize,
+) -> Result<(), i64> {
+    if !mark::interested(ASKED_OF_TRANSFERS) {
+        return Ok(());
+    }
+    ask_transfer(description, reads, at, count as u64)
+}
+
+const ASKED_OF_TRANSFERS: u32 = bits::ACCESS_PERM | bits::PRE_ACCESS;
+
+/// Whether what is done by `description` may have to wait for the answer to one of
+/// the events in `mask`.
+fn is_asked(description: &OpenFileDescription, mask: u32) -> bool {
+    !description.is_unnotified() && description.is_asked_about() && description.is_watched_for(mask)
+}
+
+#[inline(never)]
+fn ask_transfer(
+    description: &OpenFileDescription,
+    reads: bool,
+    at: Option<u64>,
+    count: u64,
+) -> Result<(), i64> {
+    if !is_asked(description, ASKED_OF_TRANSFERS) {
+        return Ok(());
+    }
+    // Nobody is asked about devices, pipes and sockets.
+    let Some(name) = description.name().filter(|name| !name.special) else {
+        return Ok(());
+    };
+    before_content(&name, at, count)?;
+    if reads {
+        named_event(&name, bits::ACCESS_PERM, true, None)?;
+    }
+    Ok(())
+}
+
+/// `fsnotify_pre_content`: the whole pages that hold the range, if there is one.
+fn before_content(name: &FileName, at: Option<u64>, count: u64) -> Result<(), i64> {
+    const PAGE: u64 = 4096;
+    let range = at.map(|at| {
+        let start = at & !(PAGE - 1);
+        let end = at.saturating_add(count).checked_next_multiple_of(PAGE);
+        (start, end.unwrap_or(u64::MAX) - start)
+    });
+    named_event(name, bits::PRE_ACCESS, true, range)
+}
+
+/// `fsnotify_mmap_perm`: before a file is mapped, as [`may_transfer`].
+#[inline]
+pub(crate) fn may_map(description: &OpenFileDescription, offset: u64, len: u64) -> Result<(), i64> {
+    if !mark::interested(bits::PRE_ACCESS) {
+        return Ok(());
+    }
+    ask_content(description, offset, len)
+}
+
+/// `fsnotify_truncate_perm`, before the file behind `description` gets the size
+/// `len`, as [`may_transfer`].
+#[inline]
+pub(crate) fn may_resize(description: &OpenFileDescription, len: u64) -> Result<(), i64> {
+    may_map(description, len, 0)
+}
+
+/// [`may_resize`] of the file `ops`, which `task` found at the host path `path`.
+#[inline]
+pub(crate) fn may_resize_at(
+    task: u64,
+    ops: &Arc<dyn FileOps>,
+    path: &str,
+    len: u64,
+) -> Result<(), i64> {
+    if !mark::interested(bits::PRE_ACCESS) {
+        return Ok(());
+    }
+    // A place alone is no file that something is done by.
+    match place_at(task, ops, path)
+        .name()
+        .filter(|name| !name.special)
+    {
+        Some(name) => before_content(&name, Some(len), 0),
+        None => Ok(()),
+    }
+}
+
+#[inline(never)]
+fn ask_content(description: &OpenFileDescription, offset: u64, len: u64) -> Result<(), i64> {
+    if !is_asked(description, bits::PRE_ACCESS) {
+        return Ok(());
+    }
+    match description.name().filter(|name| !name.special) {
+        Some(name) => before_content(&name, Some(offset), len),
+        None => Ok(()),
     }
 }
 

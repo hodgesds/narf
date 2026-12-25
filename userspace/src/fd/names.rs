@@ -445,6 +445,7 @@ pub(crate) fn bind(
     if PARENTS_WANTED.load(Ordering::SeqCst) {
         learn_parent(file);
     }
+    file.settle_asking();
 }
 
 /// `file`, which was just bound to its name, is an open of the inode `object`: what
@@ -474,6 +475,7 @@ pub(crate) fn bind_unlinked(
     let previous = file.name.lock().replace(name);
     drop(previous);
     insert(key, Arc::downgrade(file));
+    file.settle_asking();
 }
 
 /// `file` was opened again through a link to `source`, whose name does not lead
@@ -505,6 +507,7 @@ pub(crate) fn bind_name(
     let previous = file.name.lock().replace(name);
     drop(previous);
     insert(key, Arc::downgrade(file));
+    file.settle_asking();
 }
 
 /// `__fput`: the last reference to `file` is gone. Returns the name it had.

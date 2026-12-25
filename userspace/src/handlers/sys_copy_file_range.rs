@@ -165,6 +165,14 @@ pub(crate) fn sys_copy_file_range(ctx: &mut dyn TrapContext) {
         return;
     }
 
+    let asked = input
+        .may_read(Some(start_in), count as usize)
+        .and_then(|()| output.may_write(Some(start_out), count as usize));
+    if let Err(errno) = asked {
+        ctx.set_return(errno_ret(errno));
+        return;
+    }
+
     if count == 0 {
         ctx.set_return(SyscallReturn::ok(0));
         return;

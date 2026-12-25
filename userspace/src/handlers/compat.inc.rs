@@ -4653,7 +4653,7 @@ const _: () = assert!(BRK_ARENA_TOP <= narf_memory::AddressSpace::MMAP_CURSOR_BA
 /// How much of an exec image is read before anything decides what it is: a
 /// `#!` line, or an ELF header. Linux fills `bprm->buf` with exactly this much
 /// (`BINPRM_BUF_SIZE`, fs/exec.c) before consulting a binfmt handler.
-const EXEC_PREFIX_BYTES: usize = 256;
+pub(crate) const EXEC_PREFIX_BYTES: usize = 256;
 
 /// What opening an exec image yields: the sniffing prefix, the resolved file,
 /// the file's size at open time, its resolved host path for mount policy, and
@@ -5039,6 +5039,8 @@ fn do_execve_resolved(
         };
         let image = crate::landlock::Found::File(&*ops);
         crate::landlock::file_open(current_task_id(), ep, image, open).map_err(|errno| -errno)?;
+        crate::fsnotify::hooks::may_open(current_task_id(), &ops, ep, true)
+            .map_err(|errno| -errno)?;
         // `do_open_execat` opens the image through `->open`, so the
         // directory it was found in checks it as an open would
         // (`fscrypt_file_open`: EPERM for a file not of an encrypted
@@ -5087,6 +5089,7 @@ fn do_execve_resolved(
         // all. Linux does the same: `bprm->buf` is `BINPRM_BUF_SIZE` = 256
         // bytes, filled before any binfmt handler is consulted.
         let prefix_len = core::cmp::min(file_size, EXEC_PREFIX_BYTES);
+        file.may_read(prefix_len).map_err(|errno| -errno)?;
         let mut buf = alloc::vec![0u8; prefix_len];
         let epoch = crate::mapped_file::read_epoch();
         let mut off = 0usize;
@@ -6144,6 +6147,7 @@ pub(crate) fn read_linked_image(
     }
     may_exec_inode(task, &*ops)?;
     crate::landlock::reopen_to_execute(task, &description, &*ops)?;
+    crate::fsnotify::hooks::may_open_again(&description, true)?;
     let run = crate::fd::deny_write_access(&ops, description.mount_reference().as_deref())?;
     Ok(read_file_image(ops, &description, run))
 }

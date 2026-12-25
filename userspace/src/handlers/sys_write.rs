@@ -273,6 +273,21 @@ fn vfs_write(ctx: &mut dyn TrapContext) {
             }
         }
     };
+    // rw_verify_area(WRITE, file, &f_pos, count) runs in vfs_write before
+    // the filesystem sees the write: f_pos + count past LLONG_MAX is -EINVAL.
+    // It tests f_pos even for O_APPEND (i_size is only substituted later, in
+    // generic_write_checks); streams pass ppos == NULL.
+    if !endpoint.ops.is_stream() {
+        let at = endpoint.description.offset();
+        let verified = rw_verify_area_file(endpoint.ops.as_ref(), at, requested)
+            .and_then(|()| endpoint.may_write(Some(at), requested));
+        if let Err(errno) = verified {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    }
+    // Not before the question above is answered: files share these locks, and whoever
+    // answers may append to one.
     let append = appends(&endpoint, 0);
     let _append_guard = match lock_append(&endpoint, append) {
         Ok(guard) => guard,
@@ -281,20 +296,6 @@ fn vfs_write(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    // rw_verify_area(WRITE, file, &f_pos, count) runs in vfs_write before
-    // the filesystem sees the write: f_pos + count past LLONG_MAX is -EINVAL.
-    // It tests f_pos even for O_APPEND (i_size is only substituted later, in
-    // generic_write_checks); streams pass ppos == NULL.
-    if !endpoint.ops.is_stream() {
-        if let Err(errno) = rw_verify_area_file(
-            endpoint.ops.as_ref(),
-            endpoint.description.offset(),
-            requested,
-        ) {
-            ctx.set_return(errno_ret(errno));
-            return;
-        }
-    }
 
     // An immutable file is not opened for writing. Whether a descriptor from
     // before still writes is up to the filesystem (`ext4_write_checks`).
