@@ -861,6 +861,7 @@ fn smoke_rtl8127_model() -> TestResult {
         tx_timeouts: AtomicU64::new(0),
         tx_resets: AtomicU64::new(0),
         recovering: AtomicBool::new(false),
+        poll_gate: narf_net::napi::PollGate::new(),
         tx_epoch: AtomicU64::new(0),
         rx_queues: alloc::vec::Vec::new(),
         rss_config: None,
@@ -939,6 +940,7 @@ fn smoke_rtl8127_tx_rings_txpoll_8125_doorbell() -> TestResult {
         tx_timeouts: AtomicU64::new(0),
         tx_resets: AtomicU64::new(0),
         recovering: AtomicBool::new(false),
+        poll_gate: narf_net::napi::PollGate::new(),
         tx_epoch: AtomicU64::new(0),
         rx_queues: alloc::vec::Vec::new(),
         rss_config: None,
@@ -1147,6 +1149,7 @@ impl TxTimeoutFixture {
             tx_timeouts: AtomicU64::new(0),
             tx_resets: AtomicU64::new(0),
             recovering: AtomicBool::new(false),
+            poll_gate: narf_net::napi::PollGate::new(),
             tx_epoch: AtomicU64::new(0),
             rx_queues,
             rss_config: (queues > 1).then(|| {

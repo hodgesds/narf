@@ -1032,6 +1032,12 @@ impl RegionPerms {
     pub const FILE_DEMAND: RegionPerms;
     /// Lazy memory locking; always accompanied by LOCKED.
     pub const LOCK_ONFAULT: RegionPerms;
+    /// Linux VM_DONTCOPY, VM_WIPEONFORK and VM_DONTDUMP as madvise sets them
+    /// (`advise_vmas_locked`). A fork child does not get a DONT_FORK mapping
+    /// and gets a WIPE_ON_FORK one without its pages and guard markers.
+    pub const DONT_FORK: RegionPerms;
+    pub const WIPE_ON_FORK: RegionPerms;
+    pub const DONT_DUMP: RegionPerms;
     /// The opposites of Linux VM_MAYWRITE and VM_MAYEXEC: mprotect never
     /// gives the mapping that access (AddressSpaceError::AccessDenied). Set
     /// when the mapping is published; asked by mprotect_range under the region
@@ -1396,6 +1402,17 @@ impl AddressSpace {
         -> Result<(), AddressSpaceError>;
     pub fn madvise_guard_remove(&self, base: VirtAddr, len: u64)
         -> Result<(), AddressSpaceError>;
+    /// `madvise_vma_behavior` for the advice a mapping keeps: set or clear
+    /// DONT_FORK, WIPE_ON_FORK or DONT_DUMP on `[lo, hi)`, cutting the first
+    /// and last mapping. The first mapping the advice is not for ends it with
+    /// `AlignmentMismatch` (EINVAL), the ones before it changed;
+    /// `MappingLimit` and `AllocationFailed` are EAGAIN; holes are not
+    /// reported. The VMA transaction is held.
+    pub unsafe fn advise_vmas_locked(&self, lo: u64, hi: u64, advice: VmaAdvice)
+        -> Result<(), AddressSpaceError>;
+    /// `[base, end)` of the first mapping, hugetlb ones included, that ends
+    /// after `from` and has every flag of `flags`; `base` is not before `from`.
+    pub fn next_mapping_with(&self, from: u64, flags: RegionPerms) -> Option<(u64, u64)>;
     /// Place and permissions of the base-page mapping at `vaddr`. Allocates
     /// nothing; `lookup` copies the list of all the region's pages.
     pub fn mapping_at(&self, vaddr: VirtAddr) -> Option<RegionMetadata>;
@@ -1868,7 +1885,10 @@ impl AddressSpace {
 /// Callers that create SHARED mappings without EXTERNAL_REFS must either
 /// install this hook or guarantee that the backing intrinsically outlives all
 /// address-space aliases.
-pub fn install_address_space_fork_hook(fork: fn(parent_id: u64, child_id: u64));
+/// An error ends the fork.
+pub fn install_address_space_fork_hook(
+    fork: fn(parent: &AddressSpace, child: &AddressSpace) -> Result<(), AddressSpaceError>,
+);
 /// Retire upper-layer VMA ownership once all leaves are invalidated and their
 /// backing is released: at the end of exit_mmap, when the last user has gone and
 /// every region with it, and again with the last reference.

@@ -6712,8 +6712,8 @@ through Linux's arithmetic: a backwards step under 5 ms is a stale read,
 otherwise a wrap of 2^32 µs. `adjtime` accumulates a delta. `adjfine`
 folds the delta, the wraps and the old rate into a new scale origin and
 sets `scaled_freq = 65536 * 10^6 + scaled_ppm`. `settime` is EOPNOTSUPP;
-`max_adj` is 0x7fffffff. A task samples GP2 hourly so a wrap is never
-missed.
+`max_adj` is 0x7fffffff. A task samples GP2 hourly, and again
+every 100 ms while the device is in use, so a wrap is never missed.
 
 A read needs the native State owner. When State is busy, the transport is
 stopped, the device is suspended or in D3, or firmware has failed, gettime

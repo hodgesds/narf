@@ -47,6 +47,8 @@ mod region_index;
 mod remote_access;
 #[path = "shared_relocation.rs"]
 mod shared_relocation;
+#[path = "vma_advice.rs"]
+mod vma_advice;
 #[path = "vma_lock.rs"]
 mod vma_lock;
 use crate::region_backing::RegionBacking;
@@ -67,6 +69,7 @@ pub(crate) use shared_relocation::{
     __shared_alias_census, __test_fail_shared_revocation_prepare_at,
 };
 pub use shared_relocation::{migrate_shared_frame_locked, with_revoked_shared_frames};
+pub use vma_advice::VmaAdvice;
 pub use vma_lock::{install_vma_wait_hook, SwapQuiesced, VmaWaitHook};
 
 /// Serializes creation and replacement of externally-owned shared aliases.
@@ -103,7 +106,7 @@ static ADDRESS_SPACE_DROP_HOOK: IrqSafeSpinLock<Option<AddressSpaceDropHook>> =
 type AddressSpaceUnusedHook = fn(u64) -> bool;
 static ADDRESS_SPACE_UNUSED_HOOK: IrqSafeSpinLock<Option<AddressSpaceUnusedHook>> =
     IrqSafeSpinLock::new(None);
-type AddressSpaceForkHook = fn(u64, u64);
+type AddressSpaceForkHook = fn(&AddressSpace, &AddressSpace) -> Result<(), AddressSpaceError>;
 static ADDRESS_SPACE_FORK_HOOK: IrqSafeSpinLock<Option<AddressSpaceForkHook>> =
     IrqSafeSpinLock::new(None);
 /// Monotonic address-space incarnation allocator. Zero remains the lazy,
@@ -303,7 +306,8 @@ pub fn install_address_space_unused_hook(hook: AddressSpaceUnusedHook) {
 }
 
 /// Install the callback which clones upper-layer VMA ownership into a fork
-/// child while the parent's VMA transaction still excludes mutation.
+/// child while the parent's VMA transaction still excludes mutation. An error
+/// ends the fork.
 pub fn install_address_space_fork_hook(hook: AddressSpaceForkHook) {
     *ADDRESS_SPACE_FORK_HOOK.lock() = Some(hook);
 }
@@ -631,6 +635,19 @@ impl RegionPerms {
     pub const EXEC: RegionPerms = RegionPerms(1 << 0);
     pub const WRITE: RegionPerms = RegionPerms(1 << 1);
     pub const READ: RegionPerms = RegionPerms(1 << 2);
+
+    /// Linux `VM_DONTCOPY`, as `madvise(MADV_DONTFORK)` sets it: a fork child
+    /// does not get the mapping. Bit 3 is preserved by VMA splits, mprotect,
+    /// mremap, and fork like the other internal flags.
+    pub const DONT_FORK: RegionPerms = RegionPerms(1 << 3);
+
+    /// Linux `VM_WIPEONFORK` (`MADV_WIPEONFORK`): a fork child gets the mapping
+    /// without its contents. Bit 4, preserved as [`Self::DONT_FORK`] is.
+    pub const WIPE_ON_FORK: RegionPerms = RegionPerms(1 << 4);
+
+    /// Linux `VM_DONTDUMP`, as `madvise(MADV_DONTDUMP)` sets it: a core dump
+    /// leaves the contents out. Bit 5, preserved as [`Self::DONT_FORK`] is.
+    pub const DONT_DUMP: RegionPerms = RegionPerms(1 << 5);
 
     /// The opposite of Linux `VM_MAYWRITE`: `mprotect` may not make this
     /// mapping writable. Bit 6, preserved by VMA splits, mprotect, mremap, and
@@ -2461,11 +2478,13 @@ struct ForkHugeRegions(Vec<HugeRegion>);
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 impl ForkHugeRegions {
-    /// Snapshot `regions`, whose table lock the caller holds.
+    /// Snapshot those of `regions`, whose table lock the caller holds, that
+    /// the child gets.
     fn retain_from(regions: &[HugeRegion]) -> Self {
         Self(
             regions
                 .iter()
+                .filter(|region| !region.perms.contains(RegionPerms::DONT_FORK))
                 .map(|region| {
                     for frame in &region.frames {
                         crate::hugepage::retain_hugepage(*frame);
@@ -12393,8 +12412,13 @@ impl AddressSpace {
         {
             grown_perms.0 |= above.perms.0 & RegionPerms::EXEC.0;
             if above.perms.contains(RegionPerms::STACK_SEGMENT) {
-                grown_perms.0 |=
-                    above.perms.0 & (RegionPerms::LOCKED.0 | RegionPerms::LOCK_ONFAULT.0);
+                // On Linux it is that mapping which grows, flags and all.
+                grown_perms.0 |= above.perms.0
+                    & (RegionPerms::LOCKED.0
+                        | RegionPerms::LOCK_ONFAULT.0
+                        | RegionPerms::DONT_FORK.0
+                        | RegionPerms::WIPE_ON_FORK.0
+                        | RegionPerms::DONT_DUMP.0);
             }
         }
 
@@ -14648,8 +14672,16 @@ impl AddressSpace {
             .map_err(|_| AddressSpaceError::OutOfRange)
         };
 
-        for region in parent.iter() {
-            let mut phys = match region.phys.try_clone() {
+        // `dup_mmap` leaves a VM_DONTCOPY mapping out, and copies no page of a
+        // VM_WIPEONFORK one.
+        let copied = |region: &&Region| !region.perms.contains(RegionPerms::DONT_FORK);
+        for region in parent.iter().filter(copied) {
+            let phys = if vma_advice::wiped_on_fork(region.perms) {
+                Ok(crate::region_backing::RegionBacking::new())
+            } else {
+                region.phys.try_clone()
+            };
+            let mut phys = match phys {
                 Ok(phys) => phys,
                 Err(_) => {
                     if !reserve_per_region {
@@ -15560,13 +15592,21 @@ impl AddressSpace {
             // transit, and the child is unpublished.
             unsafe { self.fork_swap_pages_into(&g, &child, &mut child_regions, swap_records) }?;
             // `copy_page_range` copies guard PTE markers into the child. Only
-            // markers inside a region the child actually received carry over.
-            if child_regions.len() == g.len() {
+            // markers inside a region whose pages the child received carry
+            // over.
+            if child_regions.len() == g.len()
+                && !child_regions
+                    .iter()
+                    .any(|region| vma_advice::wiped_on_fork(region.perms))
+            {
                 child_regions.guard_pages = g.guard_pages.clone();
             } else {
                 let mut copied = GuardRanges::new();
                 for (start, end) in g.guard_pages.iter() {
-                    for region in child_regions.overlapping(start, end) {
+                    for region in child_regions
+                        .overlapping(start, end)
+                        .filter(|region| !vma_advice::wiped_on_fork(region.perms))
+                    {
                         let base = region.base.as_u64();
                         copied.insert(base.max(start), base.saturating_add(region.len).min(end));
                     }
@@ -15589,7 +15629,7 @@ impl AddressSpace {
         // without the global hook lock or the IRQ-safe shared-owner shard.
         let fork_hook = *ADDRESS_SPACE_FORK_HOOK.lock();
         if let Some(fork_hook) = fork_hook {
-            fork_hook(self.identity(), child.identity());
+            fork_hook(self, &child)?;
         }
         child.protection_keys.copy_from(&self.protection_keys);
         drop(vma_guard);
@@ -17663,7 +17703,9 @@ impl AddressSpace {
             for page in &pages[..found] {
                 // A guard marker is copied instead of what it replaces, which
                 // MADV_GUARD_INSTALL may not have dropped here yet.
-                if child_regions.containing(page.as_u64()).is_none()
+                if child_regions
+                    .containing(page.as_u64())
+                    .is_none_or(|region| vma_advice::wiped_on_fork(region.perms))
                     || regions.guard_pages.contains(page.as_u64())
                 {
                     continue;

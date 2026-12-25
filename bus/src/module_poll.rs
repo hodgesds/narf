@@ -244,10 +244,16 @@ fn smoke_module_irq_and_drain() -> narf_kernel_test::TestResult {
             kt_assert_eq!(ctx.irqs[0].callback.is_none(), true);
             kt_assert_eq!(ctx.irqs[0].mask, Some((1, 0x38)));
         }
-        kt_assert_eq!(
-            module_spawn_irq_poller(OWNER, TOKEN, vector, callback, TOKEN),
-            0
-        );
+        // During the initcalls the poller waits for their end: it has no irq
+        // thread yet.
+        let threads = || narf_interrupts::irq_thread::irq_threads(vector as u8).len();
+        let before = threads();
+        narf_scheduler::__hold_boot_tasks_for_test();
+        let held = module_spawn_irq_poller(OWNER, TOKEN, vector, callback, TOKEN);
+        let during = threads();
+        narf_scheduler::release_boot_tasks();
+        kt_assert_eq!(held, 0);
+        kt_assert_eq!(during <= before, true);
         TestResult::Pass
     })();
     __remove_module_device_for_test(TOKEN);
