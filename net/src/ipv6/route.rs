@@ -49,6 +49,12 @@ use super::exception::ExceptionTable;
 use crate::per_net::PerNet;
 use crate::prefix_trie::{At, PrefixTrie};
 
+mod change;
+
+pub(crate) use change::{
+    delete_in, insert_in, list_groups_in, own_prefix_route_in, Flow6, RouteKey,
+};
+
 /// Next-hop classification.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NextHop {
@@ -261,12 +267,12 @@ fn remove_from(
     len: u8,
     gone: impl Fn(&NamespacedRoute) -> bool,
 ) -> bool {
-    let mut removed = false;
-    while let Some((node, at)) = position(routes, prefix, len, &gone) {
-        routes.remove(node, at);
-        removed = true;
-    }
-    removed
+    let Some(node) = routes.find(key(prefix), len) else {
+        return false;
+    };
+    let before = routes.len();
+    routes.retain_at(node, |_, r| r.route.prefix != *prefix || !gone(r));
+    routes.len() != before
 }
 
 /// How many default routers, and on-link prefixes, `iface` keeps from
@@ -548,7 +554,19 @@ pub fn lookup(dst: &[u8; 16], scope_iface: Option<&str>) -> NextHop {
     lookup_in(0, dst, scope_iface)
 }
 
+/// [`lookup`] in a namespace, for packets of which only the destination is
+/// known: where several routes share them, all go one way.
 pub fn lookup_in(net_ns_id: u64, dst: &[u8; 16], scope_iface: Option<&str>) -> NextHop {
+    lookup_flow_in(net_ns_id, dst, scope_iface, &Flow6::default())
+}
+
+/// [`lookup_in`], for the packets of `flow`.
+pub(crate) fn lookup_flow_in(
+    net_ns_id: u64,
+    dst: &[u8; 16],
+    scope_iface: Option<&str>,
+    flow: &Flow6,
+) -> NextHop {
     // Link-local — always direct, scope required.
     if super::addrs::scope_of(dst) == AddrScope::LinkLocal {
         return match scope_iface {
@@ -562,7 +580,7 @@ pub fn lookup_in(net_ns_id: u64, dst: &[u8; 16], scope_iface: Option<&str>) -> N
             Some(iface) => NextHop::Direct(String::from(iface)),
             None => {
                 // That of the route to the group, else of some route.
-                if let Some((iface, _)) = table_lookup(net_ns_id, dst) {
+                if let Some((iface, _)) = table_lookup(net_ns_id, dst, flow) {
                     return NextHop::Direct(iface);
                 }
                 let routes = ROUTES.of(net_ns_id);
@@ -575,7 +593,7 @@ pub fn lookup_in(net_ns_id: u64, dst: &[u8; 16], scope_iface: Option<&str>) -> N
             }
         };
     }
-    let Some((iface, gateway)) = table_lookup(net_ns_id, dst) else {
+    let Some((iface, gateway)) = table_lookup(net_ns_id, dst, flow) else {
         return NextHop::Unreachable;
     };
     let Some(router) = gateway else {
@@ -594,14 +612,26 @@ pub fn lookup_in(net_ns_id: u64, dst: &[u8; 16], scope_iface: Option<&str>) -> N
     }
 }
 
-/// `fib6_table_lookup`: the interface and gateway of the route to `dst`.
-fn table_lookup(net_ns_id: u64, dst: &[u8; 16]) -> Option<(String, Option<[u8; 16]>)> {
+/// `ip6_pol_route`: the interface and gateway of the route to `dst`.
+fn table_lookup(
+    net_ns_id: u64,
+    dst: &[u8; 16],
+    flow: &Flow6,
+) -> Option<(String, Option<[u8; 16]>)> {
     let mut ask = false;
     let found = {
         let routes = ROUTES.of(net_ns_id);
         let mut g = routes.lock();
         choose(&mut g, dst, &mut ask).map(|(node, at)| {
-            let route = &g.items(node)[at].route;
+            let held = g.items(node);
+            let at = if held.len() > 1 {
+                let hash = change::multipath_hash(dst, flow);
+                let answering = sysctl::all(sysctl::Key::Forwarding) == 0;
+                change::select_path(held, at, hash, answering)
+            } else {
+                at
+            };
+            let route = &held[at].route;
             (route.iface.clone(), route.gateway)
         })
     };

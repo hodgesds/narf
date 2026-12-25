@@ -1046,8 +1046,8 @@ pub fn add_ipv6(admin: &AdminHandle, addr: [u8; 16], prefix: u8, config: Ifa6Con
 pub fn del_ipv6(admin: &AdminHandle, addr: [u8; 16], prefix: u8) -> Result<(), AdminError>;
 pub fn add_ipv4_route(admin: &AdminHandle, route: AdminIpv4Route, nlflags: u16, any_iface: bool) -> Result<(), AdminError>;
 pub fn del_ipv4_route(admin: &AdminHandle, key: AdminIpv4RouteKey) -> Result<bool, AdminError>;
-pub fn add_ipv6_route(admin: &AdminHandle, route: Ipv6Route) -> Result<(), AdminError>;
-pub fn del_ipv6_route(admin: &AdminHandle, route: Ipv6RouteKey) -> Result<(), AdminError>;
+pub fn add_ipv6_route(admin: &AdminHandle, route: AdminIpv6Route, nlflags: u16, any_iface: bool) -> Result<(), AdminError>;
+pub fn del_ipv6_route(admin: &AdminHandle, key: AdminIpv6RouteKey, any_iface: bool) -> Result<bool, AdminError>;
 pub fn set_neighbor(admin: &AdminHandle, neighbor: Neighbor) -> Result<(), AdminError>;
 pub fn del_neighbor(admin: &AdminHandle, key: NeighborKey) -> Result<(), AdminError>;
 pub fn stats   (iface: &Cap<NetIface, Read>) -> IfaceStats;
@@ -1398,7 +1398,7 @@ send none, and a SETLINK that changes nothing still sends one.
 
 Creation and replacement honor Linux `NLM_F_CREATE`, `NLM_F_EXCL`, and
 `NLM_F_REPLACE` semantics per object, with the errnos of the Linux handler:
-an existing address or IPv6 route is `EEXIST` under `NLM_F_EXCL` or without
+an existing address is `EEXIST` under `NLM_F_EXCL` or without
 `NLM_F_REPLACE`. IPv4 routes of one table, prefix, type of service and metric
 are one entry, whatever device they go out of (`fib_table_insert`): under
 `NLM_F_EXCL` another is `EEXIST`, `NLM_F_REPLACE` puts it in the place of the
@@ -1447,6 +1447,19 @@ request is main. `RTM_NEWRULE` without a priority goes ahead of all but the
 local table's rule (`fib_default_rule_pref`), several rules may have one
 priority, and `RTM_DELRULE` takes the first rule with all that the request
 names (`rule_find`), else `ENOENT`.
+
+`ipv6::route` keeps the IPv6 routes of a namespace in the same kind of tree
+(`ip6_fib.c`). The longest prefix wins, then the lowest metric, then the router
+preference; a route that has expired, or whose router does not answer, leaves it
+to the next and to shorter prefixes. Routes are listed with each prefix after
+those within it, so the default route is last (`fib6_walk`). Routes of one
+prefix and metric through gateways are siblings: each packet takes one by a hash
+of its addresses, flow label and protocol, an ICMPv6 error by those of the packet
+it is about (`fib6_select_path`; a packet sent from here by its destination only), RTM_GETROUTE shows them as one route with
+RTA_MULTIPATH, NLM_F_REPLACE replaces them all, and RTM_DELROUTE without a
+gateway removes them all. Under `NLM_F_EXCL` a route of the same prefix and
+metric is `EEXIST`, and one to the same next hop always (`fib6_add_rt2node`). A
+delegated `AdminHandle` changes no route out of another interface (`EPERM`).
 
 Link kinds (`netlink_route::link_ops::RtnlLinkOps`, Linux `rtnl_link_ops`;
 built in: `bond`, `macsec`, `vlan`, `wireguard`, `xfrm`) follow `rtnl_newlink`: `IFLA_LINKINFO` /

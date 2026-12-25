@@ -693,25 +693,26 @@ fn build_newroute(alias: &crate::route::FibAlias, ifindex: u32, seq: u32, pid: u
     frame_message(RTM_NEWROUTE, NLM_F_MULTI, seq, pid, &body)
 }
 
-fn build_newroute_v6(
-    route: &crate::ipv6::route::Route,
-    ifindex: u32,
-    seq: u32,
-    pid: u32,
-) -> Vec<u8> {
-    build_route_v6(route, 0, None, ifindex, seq, pid)
+/// `rt6_fill_node` of a route, or of several that share its packets, each with
+/// its device.
+fn build_newroute_v6(routes: &[(&crate::ipv6::route::Route, u32)], seq: u32, pid: u32) -> Vec<u8> {
+    let (route, ifindex) = routes[0];
+    build_route_v6(route, 0, None, ifindex, &routes[1..], seq, pid)
 }
 
 /// `rt6_fill_node`: `route` with `rtm_flags` and, if it has one, its own MTU.
+/// With `siblings` the next hops are in RTA_MULTIPATH.
 fn build_route_v6(
     route: &crate::ipv6::route::Route,
     rtm_flags: u32,
     mtu: Option<u32>,
     ifindex: u32,
+    siblings: &[(&crate::ipv6::route::Route, u32)],
     seq: u32,
     pid: u32,
 ) -> Vec<u8> {
     const RTA_METRICS: u16 = 8;
+    const RTA_MULTIPATH: u16 = 9;
     const RTAX_MTU: u16 = 2;
     let mut body = Vec::new();
     body.push(AF_INET6);
@@ -730,9 +731,25 @@ fn build_route_v6(
         push_rtattr(&mut metrics, RTAX_MTU, &mtu.to_ne_bytes());
         push_rtattr(&mut body, RTA_METRICS, &metrics);
     }
-    push_rtattr(&mut body, RTA_OIF, &ifindex.to_ne_bytes());
-    if let Some(gateway) = route.gateway {
-        push_rtattr(&mut body, RTA_GATEWAY, &gateway);
+    if siblings.is_empty() {
+        push_rtattr(&mut body, RTA_OIF, &ifindex.to_ne_bytes());
+        if let Some(gateway) = route.gateway {
+            push_rtattr(&mut body, RTA_GATEWAY, &gateway);
+        }
+    } else {
+        let mut hops = Vec::new();
+        for (route, ifindex) in core::iter::once(&(route, ifindex)).chain(siblings) {
+            // `struct rtnexthop`: length, flags, weight - 1, device.
+            let mut hop = alloc::vec![0u8; 4];
+            hop.extend_from_slice(&ifindex.to_ne_bytes());
+            if let Some(gateway) = route.gateway {
+                push_rtattr(&mut hop, RTA_GATEWAY, &gateway);
+            }
+            let len = hop.len() as u16;
+            hop[..2].copy_from_slice(&len.to_ne_bytes());
+            hops.append(&mut hop);
+        }
+        push_rtattr(&mut body, RTA_MULTIPATH, &hops);
     }
     if route.metric != 0 {
         push_rtattr(&mut body, RTA_PRIORITY, &route.metric.to_ne_bytes());
@@ -2431,25 +2448,6 @@ fn validate_new_addr_flags(exists: bool, flags: u16) -> Result<(), i32> {
     }
 }
 
-/// IPv6 FIB insert (`fib6_add_rt2node`, net/ipv6/ip6_fib.c): an existing
-/// route is `-EEXIST` under `NLM_F_EXCL` or without `NLM_F_REPLACE`; a missing
-/// route without `NLM_F_CREATE` is still added (with a "NLM_F_CREATE should be
-/// set" warning) unless `NLM_F_REPLACE` asked to replace something — then
-/// `-ENOENT`.
-fn validate_new_route6_flags(exists: bool, flags: u16) -> Result<(), i32> {
-    if exists {
-        if flags & NLM_F_EXCL != 0 || flags & NLM_F_REPLACE == 0 {
-            Err(EEXIST)
-        } else {
-            Ok(())
-        }
-    } else if flags & NLM_F_REPLACE != 0 && flags & NLM_F_CREATE == 0 {
-        Err(ENOENT)
-    } else {
-        Ok(())
-    }
-}
-
 /// `neigh_add` (net/core/neighbour.c): a missing entry needs
 /// `NLM_F_CREATE` (`-ENOENT`); an existing entry is `-EEXIST` only under
 /// `NLM_F_EXCL` — without `NLM_F_REPLACE` Linux still updates it (minus
@@ -3309,22 +3307,13 @@ fn apply_mutation(
                     None if prefix_len == 0 => [0; 16],
                     None => return Err(EINVAL),
                 };
-                let routes = crate::ipv6::route::list_all_in(authority.net_ns_id);
-                let exists = routes.iter().any(|route| {
-                    route.iface == admin.iface_name()
-                        && route.prefix == dst
-                        && route.prefix_len == prefix_len
-                });
-                if hdr.msg_type == RTM_DELROUTE {
-                    if !exists {
-                        // `ip6_route_del`: `int err = -ESRCH;`.
-                        return Err(ESRCH);
-                    }
-                    return admin.del_ipv6_route(dst, prefix_len).map_err(admin_errno);
-                }
-                validate_new_route6_flags(exists, hdr.flags)?;
+                // `ip6_route_info_create`, `fib6_locate`: only the prefix counts.
+                let dst = crate::ipv6::addrs::prefix_of(&dst, prefix_len);
                 let gateway = match find_attr(request, 12, RTA_GATEWAY) {
-                    Some(raw) if raw.len() == 16 => Some(raw.try_into().map_err(|_| EINVAL)?),
+                    Some(raw) if raw.len() == 16 => {
+                        let gw: [u8; 16] = raw.try_into().map_err(|_| EINVAL)?;
+                        (gw != [0; 16]).then_some(gw)
+                    }
                     Some(_) => return Err(EINVAL),
                     None => None,
                 };
@@ -3335,6 +3324,22 @@ fn apply_mutation(
                     Some(_) => return Err(EINVAL),
                     None => 0,
                 };
+                let protocol = request[NLMSG_HDRLEN + 5];
+                if hdr.msg_type == RTM_DELROUTE {
+                    let key = crate::AdminIpv6RouteKey {
+                        dst,
+                        prefix_len,
+                        gateway,
+                        metric,
+                        protocol,
+                    };
+                    return match admin.del_ipv6_route(key, authority.net_admin) {
+                        Ok(true) => Ok(()),
+                        // `ip6_route_del`: `int err = -ESRCH;`.
+                        Ok(false) => Err(ESRCH),
+                        Err(error) => Err(admin_errno(error)),
+                    };
+                }
                 // `rtm_to_fib6_config`: an RTA_PREF other than low/high is
                 // medium.
                 let pref = match find_attr(request, 12, 20).and_then(|v| v.first().copied()) {
@@ -3342,14 +3347,18 @@ fn apply_mutation(
                     _ => crate::ipv6::route::PREF_MEDIUM,
                 };
                 return admin
-                    .add_ipv6_route(crate::AdminIpv6Route {
-                        dst,
-                        prefix_len,
-                        gateway,
-                        metric,
-                        protocol: request[NLMSG_HDRLEN + 5],
-                        pref,
-                    })
+                    .add_ipv6_route(
+                        crate::AdminIpv6Route {
+                            dst,
+                            prefix_len,
+                            gateway,
+                            metric,
+                            protocol,
+                            pref,
+                        },
+                        hdr.flags,
+                        authority.net_admin,
+                    )
                     .map_err(admin_errno);
             }
             let dst = match find_attr(request, 12, RTA_DST) {

@@ -197,6 +197,17 @@ pub struct AdminIpv6Route {
     pub pref: u8,
 }
 
+/// The attributes an RTM_DELROUTE names an IPv6 route of an interface by
+/// (`ip6_route_del`). No gateway, metric 0 and protocol 0 are any.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AdminIpv6RouteKey {
+    pub dst: [u8; 16],
+    pub prefix_len: u8,
+    pub gateway: Option<[u8; 16]>,
+    pub metric: u32,
+    pub protocol: u8,
+}
+
 impl AdminHandle {
     pub(crate) fn new(cap: Cap<AdminCap, Invoke>, iface_name: String) -> Self {
         Self {
@@ -481,17 +492,23 @@ impl AdminHandle {
         ))
     }
 
-    pub fn add_ipv6_route(&self, route: AdminIpv6Route) -> Result<(), AdminError> {
+    /// Add a route as an RTM_NEWROUTE with the flags `nlflags` does
+    /// (`fib6_add_rt2node`). Errors and `any_iface` are as for
+    /// [`Self::add_ipv4_route`].
+    pub fn add_ipv6_route(
+        &self,
+        route: AdminIpv6Route,
+        nlflags: u16,
+        any_iface: bool,
+    ) -> Result<(), AdminError> {
         self.check_live()?;
         if route.prefix_len > 128 {
             return Err(AdminError::InvalidPrefix);
         }
-        if crate::iface::lookup(&self.iface_name).is_none() {
-            return Err(AdminError::NoIface);
-        }
+        let iface = crate::iface::lookup(&self.iface_name).ok_or(AdminError::NoIface)?;
         // `ip6_route_info_create`: no RTA_PRIORITY is IP6_RT_PRIO_USER and
         // RTPROT_UNSPEC is RTPROT_BOOT.
-        crate::ipv6::route::add(crate::ipv6::route::Route {
+        let new = crate::ipv6::route::Route {
             prefix: route.dst,
             prefix_len: route.prefix_len,
             gateway: route.gateway,
@@ -508,17 +525,38 @@ impl AdminHandle {
                 route.protocol
             },
             pref: route.pref,
-        });
-        Ok(())
+        };
+        crate::ipv6::route::insert_in(iface.net_ns_id, new, nlflags, any_iface)
+            .map_err(AdminError::DeviceError)
     }
 
-    pub fn del_ipv6_route(&self, dst: [u8; 16], prefix_len: u8) -> Result<(), AdminError> {
+    /// `ip6_route_del` on this interface: remove the first route that `key`
+    /// names, and those that share its packets if `key` names no gateway, out
+    /// of other interfaces too with `any_iface`. `Ok(false)` when there was
+    /// none.
+    pub fn del_ipv6_route(
+        &self,
+        key: AdminIpv6RouteKey,
+        any_iface: bool,
+    ) -> Result<bool, AdminError> {
         self.check_live()?;
-        if prefix_len > 128 {
+        if key.prefix_len > 128 {
             return Err(AdminError::InvalidPrefix);
         }
-        crate::ipv6::route::remove(&dst, prefix_len, &self.iface_name);
-        Ok(())
+        let iface = crate::iface::lookup(&self.iface_name).ok_or(AdminError::NoIface)?;
+        let which = crate::ipv6::route::RouteKey {
+            prefix: key.dst,
+            prefix_len: key.prefix_len,
+            iface: &self.iface_name,
+            gateway: key.gateway,
+            metric: key.metric,
+            protocol: key.protocol,
+        };
+        Ok(crate::ipv6::route::delete_in(
+            iface.net_ns_id,
+            &which,
+            any_iface,
+        ))
     }
 
     pub fn set_ipv4_neighbor(&self, ip: [u8; 4], mac: [u8; 6]) -> Result<(), AdminError> {

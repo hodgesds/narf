@@ -9,8 +9,9 @@ use alloc::vec::Vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use crate::ipv6::route::{
-    add_in, held_in, list_all_in, lookup_in, remove_in, remove_namespace, NextHop, Route,
-    PREF_HIGH, PREF_LOW, PREF_MEDIUM, RTPROT_BOOT,
+    add_in, delete_in, held_in, insert_in, learn_in, list_all_in, list_groups_in, lookup_flow_in,
+    lookup_in, remove_in, remove_namespace, Flow6, NextHop, Route, RouteKey, PREF_HIGH, PREF_LOW,
+    PREF_MEDIUM, RTPROT_BOOT,
 };
 use crate::prefix_trie::PrefixTrie;
 use crate::route_tests::{mask, result, Numbers};
@@ -108,9 +109,10 @@ fn many_ipv6_routes_are_found_as_in_a_list() -> TestResult {
             .collect();
         let highest = equals.iter().map(|r| r.pref ^ 2).max();
         failed |= match lookup_in(NS, &dst.to_be_bytes(), None) {
-            NextHop::Gateway { iface, .. } => !equals
-                .iter()
-                .any(|r| r.iface == iface && Some(r.pref ^ 2) == highest),
+            NextHop::Gateway { iface, .. } => !equals.iter().any(|r| {
+                // Two of one metric share the packets, whatever they prefer.
+                r.iface == iface && (equals.len() > 1 || Some(r.pref ^ 2) == highest)
+            }),
             _ => best.is_some(),
         };
     }
@@ -152,3 +154,133 @@ fn ipv6_routes_are_listed_as_in_linux() -> TestResult {
     result(r)
 }
 kernel_test_in!("net/route", ipv6_routes_are_listed_as_in_linux);
+
+/// `fib6_add_rt2node`: what the flags of RTM_NEWROUTE do with routes of one
+/// prefix and metric, and that one to the same next hop is EEXIST.
+fn ipv6_route_flags_do_as_in_linux() -> TestResult {
+    use crate::netlink_route::{NLM_F_APPEND as APPEND, NLM_F_REPLACE as REPLACE};
+    use crate::netlink_route::{NLM_F_CREATE as CREATE, NLM_F_EXCL as EXCL};
+    use narf_lib::errno::{EEXIST, ENOENT, EPERM};
+    const NS: u64 = 0x5eed_0007_0000_0022;
+    const PREFIX: u128 = 0x2001_0db8 << 96;
+    let add = |iface: &str, metric: u32, flags: u16, any_iface: bool| {
+        // One whose name begins with a capital goes through no gateway.
+        let mut r = route(PREFIX, 32, iface, metric, PREF_MEDIUM);
+        if iface.starts_with(|c: char| c.is_ascii_uppercase()) {
+            r.gateway = None;
+        }
+        insert_in(NS, r, flags, any_iface)
+            .err()
+            .map_or(0, i64::from)
+    };
+    /// Device, metric, flags, whether other devices' routes may go, the errno,
+    /// and the devices of the routes that are there then.
+    type Step = (&'static str, u32, u16, bool, i64, &'static [&'static str]);
+    let steps: [Step; 11] = [
+        ("a", 5, REPLACE, true, ENOENT, &[]),
+        ("a", 5, 0, true, 0, &["a"]),
+        ("b", 5, CREATE | EXCL, true, EEXIST, &["a"]),
+        ("a", 5, CREATE, true, EEXIST, &["a"]),
+        ("b", 5, CREATE | APPEND, true, 0, &["a", "b"]),
+        ("C", 5, CREATE, true, 0, &["a", "b", "C"]),
+        ("d", 1, CREATE | EXCL, true, 0, &["d", "a", "b", "C"]),
+        ("e", 5, REPLACE, false, EPERM, &["d", "a", "b", "C"]),
+        ("F", 5, REPLACE, true, 0, &["d", "a", "b", "F"]),
+        ("e", 5, REPLACE, true, 0, &["d", "e", "F"]),
+        ("G", 1, REPLACE | CREATE, true, 0, &["G", "e", "F"]),
+    ];
+    let mut failed = false;
+    for (iface, metric, flags, any_iface, errno, left) in steps {
+        failed |= add(iface, metric, flags, any_iface) != errno;
+        let held = list_all_in(NS);
+        failed |= !held
+            .iter()
+            .map(|r| r.iface.as_str())
+            .eq(left.iter().copied());
+    }
+    remove_namespace(NS);
+    if failed {
+        return TestResult::Fail(
+            "a flag of an IPv6 RTM_NEWROUTE does something else than in Linux",
+        );
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/route", ipv6_route_flags_do_as_in_linux);
+
+/// Routes of one prefix and metric through gateways share the packets by
+/// their flow (`fib6_select_path`), are shown as one route, and go together
+/// unless a delete names a gateway. One an advertisement gave has no part.
+fn ipv6_siblings_share_the_flows() -> TestResult {
+    const NS: u64 = 0x5eed_0007_0000_0023;
+    const DEVS: [&str; 3] = ["fib6m1", "fib6m2", "fib6m3"];
+    const PREFIX: u128 = 0x2001_0db8 << 96;
+    let dst = (PREFIX | 9).to_be_bytes();
+    let of = |dev: &str| route(PREFIX, 32, dev, 7, PREF_MEDIUM);
+    let way = |flow: &Flow6| match lookup_flow_in(NS, &dst, None, flow) {
+        NextHop::Gateway { iface, .. } => DEVS.iter().position(|dev| *dev == iface),
+        _ => None,
+    };
+    let run = || {
+        for dev in DEVS {
+            let flags = crate::netlink_route::NLM_F_CREATE;
+            insert_in(NS, of(dev), flags, true).map_err(|_| "a sibling is refused")?;
+        }
+        if !learn_in(NS, of("fib6m4")) {
+            return Err("an advertised route is refused");
+        }
+        let mut taken = [0u32; 3];
+        for i in 0..600u32 {
+            let mut flow = Flow6::default();
+            flow.src[12..].copy_from_slice(&i.to_be_bytes());
+            let Some(at) = way(&flow) else {
+                return Err("a flow took no sibling");
+            };
+            if way(&flow) != Some(at) {
+                return Err("the packets of one flow went different ways");
+            }
+            // An error about a packet of the flow, which is for its sender.
+            let error = Flow6 {
+                src: dst,
+                dst: Some(flow.src),
+                ..flow
+            };
+            if way(&error) != Some(at) {
+                return Err("an error did not go the way of the flow it is about");
+            }
+            taken[at] += 1;
+        }
+        if taken.iter().any(|n| *n < 100) {
+            return Err("the siblings do not share the flows evenly");
+        }
+        let sizes: Vec<usize> = list_groups_in(NS).iter().map(Vec::len).collect();
+        if sizes != [3, 1] {
+            return Err("siblings are not shown as one route");
+        }
+        let first = of(DEVS[0]);
+        let mut which = RouteKey {
+            prefix: first.prefix,
+            prefix_len: 32,
+            iface: DEVS[0],
+            gateway: first.gateway,
+            metric: 0,
+            protocol: 0,
+        };
+        if !delete_in(NS, &which, true) || held_in(NS) != 3 {
+            return Err("a delete that names a gateway took more than that hop");
+        }
+        which.gateway = None;
+        if delete_in(NS, &which, true) {
+            return Err("a delete took a route out of another device");
+        }
+        which.iface = DEVS[1];
+        if !delete_in(NS, &which, true) || list_all_in(NS).iter().any(|r| r.iface != "fib6m4") {
+            return Err("a delete left a sibling, or took an advertised route");
+        }
+        Ok(())
+    };
+    let r = run();
+    remove_namespace(NS);
+    result(r)
+}
+kernel_test_in!("net/route", ipv6_siblings_share_the_flows);

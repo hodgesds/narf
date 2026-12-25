@@ -160,6 +160,20 @@ impl<T> PrefixTrie<T> {
         item
     }
 
+    /// Keep the values of `at` for which `keep` holds, given their place too.
+    /// `at` is gone with its last one.
+    pub(crate) fn retain_at(&mut self, at: At, mut keep: impl FnMut(usize, &T) -> bool) {
+        let items = &mut self.nodes[at.0 as usize].items;
+        let before = items.len();
+        let mut place = 0;
+        items.retain(|item| {
+            place += 1;
+            keep(place - 1, item)
+        });
+        self.len -= before - items.len();
+        self.prune(at.0);
+    }
+
     /// Keep the values for which `keep` holds.
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&mut T) -> bool) {
         for at in 0..self.nodes.len() {

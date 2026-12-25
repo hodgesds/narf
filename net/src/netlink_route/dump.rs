@@ -1379,24 +1379,35 @@ fn dump_fib6(d: &mut Dump<'_>) -> Result<(), i32> {
     }
     let flags = filter.entry_flags();
     let links = core::mem::take(&mut d.links);
+    let ifindex_of = |route: &crate::ipv6::route::Route| {
+        let link = links.iter().find(|link| link.name == route.iface)?;
+        Some(link.ifindex)
+    };
     let link_of = |route: &crate::ipv6::route::Route| {
-        links
-            .iter()
-            .find(|link| link.name == route.iface)
-            .map(|link| link.ifindex)
-            .filter(|ifindex| filter.matches(route.protocol, RTN_UNICAST, *ifindex))
+        ifindex_of(route).filter(|ifindex| filter.matches(route.protocol, RTN_UNICAST, *ifindex))
     };
     if filter.dump_routes {
-        for route in crate::ipv6::route::list_all_in(d.net_ns_id) {
-            if let Some(ifindex) = link_of(&route) {
-                d.push(build_newroute_v6(&route, ifindex, d.seq, 0), flags);
+        for group in crate::ipv6::route::list_groups_in(d.net_ns_id) {
+            // `rt6_dump_route`: a filter that one of several next hops passes
+            // shows the whole route.
+            let passes = group.iter().any(|route| link_of(route).is_some());
+            let hops: Vec<_> = group
+                .iter()
+                .filter_map(|route| Some((route, ifindex_of(route)?)))
+                .collect();
+            if passes {
+                // An attribute holds 64 KiB, and programs read 32 KiB at once:
+                // a route with more next hops is shown in parts.
+                for hops in hops.chunks(1024) {
+                    d.push(build_newroute_v6(hops, d.seq, 0), flags);
+                }
             }
         }
     }
     if filter.dump_exceptions {
         for (route, mtu) in crate::ipv6::route::exceptions_in(d.net_ns_id) {
             if let Some(ifindex) = link_of(&route) {
-                let message = build_route_v6(&route, RTM_F_CLONED, mtu, ifindex, d.seq, 0);
+                let message = build_route_v6(&route, RTM_F_CLONED, mtu, ifindex, &[], d.seq, 0);
                 d.push(message, flags);
             }
         }

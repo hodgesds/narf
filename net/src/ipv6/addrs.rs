@@ -374,7 +374,7 @@ fn add_configured(
 }
 
 /// The first `prefix_len` bits of `addr`.
-fn prefix_of(addr: &[u8; 16], prefix_len: u8) -> [u8; 16] {
+pub(crate) fn prefix_of(addr: &[u8; 16], prefix_len: u8) -> [u8; 16] {
     let host_bits = 128 - u32::from(prefix_len.min(128));
     let mask = u128::MAX.checked_shl(host_bits).unwrap_or(0);
     (u128::from_be_bytes(*addr) & mask).to_be_bytes()
@@ -443,21 +443,13 @@ fn drop_prefix_route(net_ns_id: u64, addr: &Ipv6IfAddr) {
         }
         needed_until = needed_until.max(Some(e.addr.valid_deadline_ns));
     }
-    let (Some(own), false) = prefix_routes(net_ns_id, addr) else {
+    let (Some(own), _) = prefix_routes(net_ns_id, addr) else {
         return;
     };
     match needed_until {
-        None => {
-            route::remove_in(net_ns_id, &own.prefix, own.prefix_len, &own.iface);
-        }
+        None => route::own_prefix_route_in(net_ns_id, &own, None),
         Some(valid_deadline_ns) => {
-            route::add_in(
-                net_ns_id,
-                Route {
-                    valid_deadline_ns,
-                    ..own
-                },
-            );
+            route::own_prefix_route_in(net_ns_id, &own, Some(valid_deadline_ns));
             super::timer::arm_gc();
         }
     }

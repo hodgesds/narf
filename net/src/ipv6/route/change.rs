@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md (`net/ipv6/ip6_fib.c`,
+// `net/ipv6/route.c`).
+
+//! What RTM_NEWROUTE and RTM_DELROUTE do to the IPv6 routes, and routes to one
+//! destination through several gateways.
+//!
+//! Routes of one prefix and metric that go through a gateway, and that no
+//! advertisement gave, are siblings (`rt6_qualify_for_ecmp`): each packet takes
+//! one of them by a hash of its flow, and rtnetlink shows them as one route.
+
+use alloc::vec::Vec;
+use core::ops::Range;
+
+use narf_lib::errno::{EEXIST, ENOENT, EPERM};
+
+use super::{forget_orphaned_redirects, insert_sorted, key, Fib6, NamespacedRoute, Route, ROUTES};
+use crate::netlink_route::{NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE};
+use crate::prefix_trie::At;
+
+/// The routes an RTM_DELROUTE names (`struct fib6_config`).
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct RouteKey<'a> {
+    pub(crate) prefix: [u8; 16],
+    pub(crate) prefix_len: u8,
+    pub(crate) iface: &'a str,
+    pub(crate) gateway: Option<[u8; 16]>,
+    /// 0 is any.
+    pub(crate) metric: u32,
+    /// 0 (RTPROT_UNSPEC) is any.
+    pub(crate) protocol: u8,
+}
+
+impl NamespacedRoute {
+    /// `rt6_qualify_for_ecmp`.
+    fn shares(&self) -> bool {
+        !self.learned && self.route.gateway.is_some()
+    }
+}
+
+/// The routes of one prefix with `metric`, which are by metric.
+fn of_metric(held: &[NamespacedRoute], metric: u32) -> Range<usize> {
+    held.partition_point(|r| r.route.metric < metric)
+        ..held.partition_point(|r| r.route.metric <= metric)
+}
+
+/// `fib6_add_rt2node`: add `route` as an RTM_NEWROUTE with `nlflags` asks.
+///
+/// Another route of the prefix and metric is `EEXIST` under NLM_F_EXCL, and one
+/// to the same next hop always. NLM_F_REPLACE puts the new one in the place of
+/// the first of its kind (through a gateway or not), else of the first, and all
+/// siblings of that one go; with nothing to replace it is `ENOENT` unless
+/// NLM_F_CREATE is set too. Without NLM_F_CREATE a route is still added. A
+/// caller that may not change `any_iface` takes no route out of another device
+/// away (`EPERM`).
+pub(crate) fn insert_in(
+    net_ns_id: u64,
+    route: Route,
+    nlflags: u16,
+    any_iface: bool,
+) -> Result<(), i32> {
+    let routes = ROUTES.of_mut(net_ns_id);
+    let mut g = routes.lock();
+    let entry = NamespacedRoute::new(net_ns_id, route, false);
+    let replace = nlflags & NLM_F_REPLACE != 0;
+    let node = g.find(key(&entry.route.prefix), entry.route.prefix_len);
+    let equals = node.map(|node| (node, of_metric(g.items(node), entry.route.metric)));
+    if let Some((node, equals)) = equals.filter(|(_, equals)| !equals.is_empty()) {
+        if nlflags & NLM_F_EXCL != 0 {
+            return Err(EEXIST as i32);
+        }
+        if replace {
+            replace_at(&mut g, node, equals, entry, any_iface)?;
+            drop(g);
+            forget_orphaned_redirects();
+            return Ok(());
+        }
+        let twin = g.items_mut(node)[equals]
+            .iter_mut()
+            .find(|r| r.route.iface == entry.route.iface && r.route.gateway == entry.route.gateway);
+        if let Some(twin) = twin {
+            twin.route.valid_deadline_ns = entry.route.valid_deadline_ns;
+            return Err(EEXIST as i32);
+        }
+    }
+    if replace && nlflags & NLM_F_CREATE == 0 {
+        return Err(ENOENT as i32);
+    }
+    insert_sorted(&mut g, entry);
+    Ok(())
+}
+
+/// Put `entry` in the place of one of `equals`, and take away the siblings of
+/// the one that was there.
+fn replace_at(
+    routes: &mut Fib6,
+    node: At,
+    equals: Range<usize>,
+    entry: NamespacedRoute,
+    any_iface: bool,
+) -> Result<(), i32> {
+    let held = routes.items(node);
+    let at = equals
+        .clone()
+        .find(|at| held[*at].shares() == entry.shares())
+        .unwrap_or(equals.start);
+    let siblings = held[at].shares();
+    let goes = |i: usize| i == at || (siblings && held[i].shares());
+    if !any_iface
+        && equals
+            .clone()
+            .any(|i| goes(i) && held[i].route.iface != entry.route.iface)
+    {
+        return Err(EPERM as i32);
+    }
+    routes.items_mut(node)[at] = entry;
+    if siblings {
+        routes.retain_at(node, |i, r| i == at || !equals.contains(&i) || !r.shares());
+    }
+    Ok(())
+}
+
+/// `ip6_route_del`: remove the first route that `which` names, and its siblings
+/// if it names no gateway: those out of the same device, or with `any_iface`
+/// all. Returns whether there was one.
+pub(crate) fn delete_in(net_ns_id: u64, which: &RouteKey<'_>, any_iface: bool) -> bool {
+    let routes = ROUTES.of(net_ns_id);
+    let mut g = routes.lock();
+    let Some(node) = g.find(key(&which.prefix), which.prefix_len) else {
+        return false;
+    };
+    let held = g.items(node);
+    let first = held.iter().position(|r| {
+        r.route.iface == which.iface
+            && which.gateway.is_none_or(|gw| r.route.gateway == Some(gw))
+            && (which.metric == 0 || r.route.metric == which.metric)
+            && (which.protocol == 0 || r.route.protocol == which.protocol)
+    });
+    let Some(first) = first else {
+        return false;
+    };
+    let siblings = which.gateway.is_none() && held[first].shares();
+    let equals = of_metric(held, held[first].route.metric);
+    g.retain_at(node, |i, r| {
+        let sibling = siblings && equals.contains(&i) && r.shares();
+        let goes = i == first || (sibling && (any_iface || r.route.iface == which.iface));
+        !goes
+    });
+    drop(g);
+    forget_orphaned_redirects();
+    true
+}
+
+/// The kernel's own route to the prefix of an address: the address is valid
+/// until `deadline_ns` (0 is for ever), or with `None` gone
+/// (`cleanup_prefix_route`).
+pub(crate) fn own_prefix_route_in(net_ns_id: u64, own: &Route, deadline_ns: Option<u64>) {
+    let routes = ROUTES.of(net_ns_id);
+    let mut g = routes.lock();
+    let found = super::position(&g, &own.prefix, own.prefix_len, |r| {
+        r.route.iface == own.iface
+            && r.route.protocol == own.protocol
+            && r.route.metric == own.metric
+            && r.route.gateway == own.gateway
+    });
+    let Some((node, at)) = found else {
+        return;
+    };
+    match deadline_ns {
+        Some(deadline_ns) => g.items_mut(node)[at].route.valid_deadline_ns = deadline_ns,
+        None => {
+            g.remove(node, at);
+        }
+    }
+}
+
+/// `fib6_select_path`: the sibling of the route at `at` that packets with
+/// `hash` (31 bits) take. One whose router is silent is not taken instead of
+/// it, but for a router (`answering` is false).
+pub(super) fn select_path(
+    held: &[NamespacedRoute],
+    at: usize,
+    hash: u32,
+    answering: bool,
+) -> usize {
+    if !held[at].shares() {
+        return at;
+    }
+    let equals = of_metric(held, held[at].route.metric);
+    let siblings = || equals.clone().filter(move |i| held[*i].shares());
+    let total = siblings().count() as u64;
+    let hash = u64::from(hash & 0x7fff_ffff);
+    // `rt6_upper_bound_set`: each has the same share of the hashes.
+    let mut paths = siblings().zip(1u64..);
+    let path = paths.find(|(_, n)| hash < ((n << 31) + total / 2) / total);
+    path.map(|(i, _)| i)
+        .filter(|i| !answering || held[*i].silent_since.is_none())
+        .unwrap_or(at)
+}
+
+/// What tells the packets to one destination apart (`struct flowi6`); all 0
+/// where only the destination is known.
+#[derive(Copy, Clone, Debug, Default)]
+pub(crate) struct Flow6 {
+    pub(crate) src: [u8; 16],
+    /// Where it is another one than the packets go to: that of the packet an
+    /// ICMPv6 error is about.
+    pub(crate) dst: Option<[u8; 16]>,
+    /// `flowlabel`, 20 bits.
+    pub(crate) label: u32,
+    pub(crate) proto: u8,
+}
+
+/// `rt6_multipath_hash` with `fib_multipath_hash_policy` 0: by the addresses,
+/// the flow label and the protocol.
+pub(super) fn multipath_hash(dst: &[u8; 16], flow: &Flow6) -> u32 {
+    let (src, dst) = (key(&flow.src), key(flow.dst.as_ref().unwrap_or(dst)));
+    // `__flow_hash_consistentify`: both directions of a flow are one.
+    let (src, dst) = (src.min(dst), src.max(dst));
+    let words = [
+        (src >> 64) as u64,
+        src as u64,
+        (dst >> 64) as u64,
+        dst as u64,
+        (u64::from(flow.label) << 8) | u64::from(flow.proto),
+    ];
+    (crate::ip_output::siphash24(&crate::rps::HASHRND.get(), &words) as u32) >> 1
+}
+
+/// Every route as rtnetlink shows them: siblings together, the others each for
+/// itself, in the order of [`super::list_all`].
+pub(crate) fn list_groups_in(net_ns_id: u64) -> Vec<Vec<Route>> {
+    let mut groups: Vec<(bool, Vec<Route>)> = Vec::new();
+    for r in ROUTES.of(net_ns_id).lock().inner_first() {
+        let shares = r.shares();
+        // Routes of one prefix are listed one after the other, by metric.
+        let group = groups.iter_mut().rev().take_while(|(_, group)| {
+            let first = &group[0];
+            first.prefix == r.route.prefix
+                && first.prefix_len == r.route.prefix_len
+                && first.metric == r.route.metric
+        });
+        match group.filter(|(other, _)| shares && *other).last() {
+            Some((_, group)) => group.push(r.route.clone()),
+            None => groups.push((shares, alloc::vec![r.route.clone()])),
+        }
+    }
+    groups.into_iter().map(|(_, group)| group).collect()
+}
