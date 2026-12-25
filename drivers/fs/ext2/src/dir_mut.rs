@@ -27,9 +27,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use narf_block::BlockDevice;
-use narf_filesystem::FsError;
+use narf_filesystem::{FsError, NewDirAttrs};
 
-use super::dir::{check_dir_entry, ftype, splice};
+use super::dir::{check_dir_entry, ftype, rec_len_from_disk, splice};
 use super::htree::{self, DxRoot};
 use super::inode::{Inode, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK};
 use super::metadata_csum;
@@ -49,6 +49,12 @@ fn ftype_for_mode(mode: u16) -> u8 {
         S_IFIFO => ftype::FIFO,
         _ => ftype::UNKNOWN,
     }
+}
+
+/// Whether the record that directory block `block` opens with spans all of
+/// it, as the fake one of a `dx_node` does.
+fn first_record_fills(block: &[u8]) -> bool {
+    rec_len_from_disk([block[4], block[5]]) as usize == block.len()
 }
 
 /// `EXT4_LINK_MAX`.
@@ -167,9 +173,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             && usize::from(u16::from_le_bytes([block[16], block[17]])) == block.len() - 12
             && block[24..28] == [0; 4]
             && block[29] == 8;
-        let dx_node_shape = block.len() >= 8
-            && block[0..4] == [0; 4]
-            && usize::from(u16::from_le_bytes([block[4], block[5]])) == block.len();
+        let dx_node_shape = block.len() >= 8 && block[0..4] == [0; 4] && first_record_fills(block);
         let ok = if dir.is_htree() && ((logical == 0 && dx_root_shape) || dx_node_shape) {
             metadata_csum::verify_htree_block_checksum(
                 &self.superblock,
@@ -375,7 +379,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             let mut node = vec![0u8; bs];
             self.read_block(phys, &mut node).await?;
             // A dx_node opens with a fake dirent spanning the block.
-            if node[0..4] != [0; 4] || usize::from(u16::from_le_bytes([node[4], node[5]])) != bs {
+            if node[0..4] != [0; 4] || !first_record_fills(&node) {
                 return Err(FsError::Corrupted);
             }
             if self
@@ -430,7 +434,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             .map_err(DxLookupError::Fail)?;
         // A dx node opens with a fake dirent spanning the block
         // ("directory leaf block found instead of index block").
-        if logical != 0 && usize::from(u16::from_le_bytes([block[4], block[5]])) != bs {
+        if logical != 0 && !first_record_fills(&block) {
             return Err(DxLookupError::Fail(FsError::Corrupted));
         }
         if self
@@ -1003,12 +1007,12 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // Single record filling the whole block.
         let rec_len = if self.superblock.has_metadata_csum() {
             self.add_directory_checksum_tail(&mut blockbuf)?;
-            (bs - 12) as u16
+            bs - 12
         } else {
-            bs as u16
+            bs
         };
         blockbuf[0..4].copy_from_slice(&target_inode_no.to_le_bytes());
-        blockbuf[4..6].copy_from_slice(&rec_len.to_le_bytes());
+        blockbuf[4..6].copy_from_slice(&super::dir::rec_len_to_disk(rec_len));
         blockbuf[6] = name.len() as u8;
         blockbuf[7] = file_type;
         blockbuf[8..8 + name.len()].copy_from_slice(name);
@@ -1125,10 +1129,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             }
             let mut blockbuf = vec![0u8; bs];
             self.read_block(phys, &mut blockbuf).await?;
-            if indexed
-                && blockbuf[0..4] == [0; 4]
-                && usize::from(u16::from_le_bytes([blockbuf[4], blockbuf[5]])) == bs
-            {
+            if indexed && blockbuf[0..4] == [0; 4] && first_record_fills(&blockbuf) {
                 // An interior index node: its `dx_tail` checksum is
                 // verified before it is passed over, like the root's.
                 self.verify_dir_block_for_read(dir_no, dir, i as u64, &blockbuf)?;
@@ -1286,23 +1287,28 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         name: &[u8],
         mode: u16,
     ) -> Result<u32, FsError> {
-        self.dir_create_directory_crypt(parent_inode_no, name, mode, None)
+        let attrs = NewDirAttrs {
+            perms: mode,
+            uid: 0,
+            gid: 0,
+        };
+        self.dir_create_directory_crypt(parent_inode_no, name, attrs, None)
             .await
             .map(|node| node.inode_no)
     }
 
     /// [`Self::dir_create_directory`] for an encrypted directory: `name`
     /// is the on-disk (encrypted) name and `crypt_ctx` the new
-    /// directory's fscrypt context.
+    /// directory's fscrypt context. It is born with `attrs`.
     pub(crate) async fn dir_create_directory_crypt(
         &self,
         parent_inode_no: u32,
         name: &[u8],
-        mode: u16,
+        attrs: NewDirAttrs,
         crypt_ctx: Option<&[u8]>,
     ) -> Result<Arc<Ext2Node<B>>, FsError> {
         self.retry_alloc(|| {
-            self.try_dir_create_directory_crypt(parent_inode_no, name, mode, crypt_ctx)
+            self.try_dir_create_directory_crypt(parent_inode_no, name, attrs, crypt_ctx)
         })
         .await
     }
@@ -1311,7 +1317,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         &self,
         parent_inode_no: u32,
         name: &[u8],
-        mode: u16,
+        attrs: NewDirAttrs,
         crypt_ctx: Option<&[u8]>,
     ) -> Result<Arc<Ext2Node<B>>, FsError> {
         let _update = self.lock_inode_updates().await?;
@@ -1330,7 +1336,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         }
         // Allocate the inode + a data block.
         let new_ino = self.alloc_inode().await?;
-        let mut new_inode = Inode::new_directory(mode);
+        let mut new_inode = Inode::new_directory(attrs.perms);
+        new_inode.uid = attrs.uid;
+        new_inode.gid = attrs.gid;
         new_inode.set_atime(now);
         new_inode.touch_ctime_mtime(now);
         self.stamp_new_inode(&mut new_inode, &parent, now);
@@ -1358,8 +1366,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         splice::make_empty_dir(&mut blockbuf, new_ino, parent_inode_no);
         if self.superblock.has_metadata_csum() {
             let dotdot = super::dir::rec_len_for(1) as usize;
-            let rec_len = (bs - dotdot - 12) as u16;
-            blockbuf[dotdot + 4..dotdot + 6].copy_from_slice(&rec_len.to_le_bytes());
+            let rec_len = super::dir::rec_len_to_disk(bs - dotdot - 12);
+            blockbuf[dotdot + 4..dotdot + 6].copy_from_slice(&rec_len);
             self.add_directory_checksum_tail(&mut blockbuf)?;
         }
         if let Err(e) = self
@@ -1662,6 +1670,18 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if !new_parent_probe.is_dir() {
             return Err(FsError::InvalidPath);
         }
+        // `may_create_dentry`: a removed directory (`IS_DEADDIR`) takes no name.
+        if new_parent_probe.links_count == 0 {
+            return Err(FsError::NotFound);
+        }
+        // `lock_rename`'s trap, as the tree is now that no other rename can
+        // change it: the VFS compared the two paths with nothing held.
+        if is_dir
+            && old_parent_inode_no != new_parent_inode_no
+            && self.is_in_subtree(new_parent_inode_no, target_ino).await?
+        {
+            return Err(FsError::InvalidPath);
+        }
         old_parent.check_removable()?;
         target.check_removable()?;
         new_parent_probe.check_not_immutable()?;
@@ -1819,6 +1839,37 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         };
         let released = self.release_unlinked(victim_ino, &mut victim_inode).await;
         finished.and(released)
+    }
+
+    /// Whether directory `dir_no` is `top` or below it, by its chain of "..".
+    /// The caller holds the update lock, so the chain stays as it is.
+    #[inline(never)]
+    async fn is_in_subtree(&self, dir_no: u32, top: u32) -> Result<bool, FsError> {
+        let mut at = dir_no;
+        // A chain that comes back to `seen` never reaches the root (Brent).
+        let (mut seen, mut steps, mut limit) = (at, 0u32, 1u32);
+        while at != top {
+            if at == crate::EXT2_ROOT_INO {
+                return Ok(false);
+            }
+            let dir = self.authoritative_inode(at).await?;
+            if !dir.is_dir() {
+                return Err(FsError::Corrupted);
+            }
+            at = match self.dir_lookup(at, &dir, b"..").await {
+                Ok((up, _)) => up,
+                Err(FsError::NotFound) => return Err(FsError::Corrupted),
+                Err(error) => return Err(error),
+            };
+            if at == seen {
+                return Err(FsError::Corrupted);
+            }
+            steps += 1;
+            if steps == limit {
+                (seen, steps, limit) = (at, 0, limit.saturating_mul(2));
+            }
+        }
+        Ok(true)
     }
 
     /// Point directory `dir_no`'s ".." at `parent`. It is the second entry
@@ -2155,7 +2206,7 @@ mod dx {
     use alloc::vec;
     use alloc::vec::Vec;
 
-    use super::super::dir::rec_len_for;
+    use super::super::dir::{rec_len_for, rec_len_to_disk};
     use super::super::htree;
 
     fn u16_at(b: &[u8], at: usize) -> u16 {
@@ -2226,7 +2277,7 @@ mod dx {
     /// `(limit, count)` header.
     pub fn new_node(bs: usize, limit: u16) -> Vec<u8> {
         let mut b = vec![0u8; bs];
-        b[4..6].copy_from_slice(&(bs as u16).to_le_bytes());
+        b[4..6].copy_from_slice(&rec_len_to_disk(bs));
         b[htree::DX_NODE_ENTRIES_OFF..htree::DX_NODE_ENTRIES_OFF + 2]
             .copy_from_slice(&limit.to_le_bytes());
         b
@@ -2315,7 +2366,7 @@ mod dx {
             } else {
                 len
             };
-            out[pos + 4..pos + 6].copy_from_slice(&(rec_len as u16).to_le_bytes());
+            out[pos + 4..pos + 6].copy_from_slice(&rec_len_to_disk(rec_len));
             pos += len;
         }
         out

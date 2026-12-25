@@ -150,6 +150,7 @@ pub enum FuseInitFlag {
     AtomicOTrunc = 1 << 3,
     BigWrites = 1 << 5,
     FlockLocks = 1 << 10,
+    AutoInvalData = 1 << 12,
     DoReaddirplus = 1 << 13,
     ReaddirplusAuto = 1 << 14,
     AsyncDio = 1 << 15,
@@ -158,6 +159,7 @@ pub enum FuseInitFlag {
     ParallelDirops = 1 << 18,
     MaxPages = 1 << 22,
     NoOpenDirSupport = 1 << 24,
+    ExplicitInvalData = 1 << 25,
     SetxattrExt = 1 << 29,
     InitExt = 1 << 30,
 }
@@ -167,6 +169,10 @@ pub const FUSE_PASSTHROUGH: u64 = 1 << 37;
 /// largest `max_stack_depth` a passthrough server may ask for.
 pub const FILESYSTEM_MAX_STACK_DEPTH: u32 = 2;
 pub const FUSE_REQUEST_TIMEOUT: u64 = 1 << 42;
+/// Reads and writes of this open bypass the page cache.
+pub const FOPEN_DIRECT_IO: u32 = 1 << 0;
+/// What the page cache has of the file is still good.
+pub const FOPEN_KEEP_CACHE: u32 = 1 << 1;
 /// The server has nothing to do when a descriptor of this file is closed.
 pub const FOPEN_NOFLUSH: u32 = 1 << 5;
 pub const FOPEN_PASSTHROUGH: u32 = 1 << 7;
@@ -181,6 +187,7 @@ pub const FUSE_SUPPORTED_INIT_FLAGS: u64 = FuseInitFlag::AsyncRead as u64
     | FuseInitFlag::AtomicOTrunc as u64
     | FuseInitFlag::BigWrites as u64
     | FuseInitFlag::FlockLocks as u64
+    | FuseInitFlag::AutoInvalData as u64
     | FuseInitFlag::DoReaddirplus as u64
     | FuseInitFlag::ReaddirplusAuto as u64
     | FuseInitFlag::AsyncDio as u64
@@ -188,6 +195,7 @@ pub const FUSE_SUPPORTED_INIT_FLAGS: u64 = FuseInitFlag::AsyncRead as u64
     | FuseInitFlag::ParallelDirops as u64
     | FuseInitFlag::MaxPages as u64
     | FuseInitFlag::NoOpenDirSupport as u64
+    | FuseInitFlag::ExplicitInvalData as u64
     | FuseInitFlag::SetxattrExt as u64
     | FuseInitFlag::InitExt as u64
     | FUSE_PASSTHROUGH
@@ -303,6 +311,9 @@ pub struct FuseWriteIn {
     pub padding: u32,
 }
 
+/// The least that a server may offer for a read of `/dev/fuse`.
+pub const FUSE_MIN_READ_BUFFER: usize = 8192;
+
 /// `struct fuse_write_out` — WRITE reply: bytes actually written. 8 bytes.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default)]
@@ -410,6 +421,11 @@ pub const FATTR_MODE: u32 = 1 << 0;
 pub const FATTR_UID: u32 = 1 << 1;
 pub const FATTR_GID: u32 = 1 << 2;
 pub const FATTR_SIZE: u32 = 1 << 3;
+pub const FATTR_ATIME: u32 = 1 << 4;
+pub const FATTR_MTIME: u32 = 1 << 5;
+/// The time is the current one: the server takes it from its own clock.
+pub const FATTR_ATIME_NOW: u32 = 1 << 7;
+pub const FATTR_MTIME_NOW: u32 = 1 << 8;
 
 /// `struct fuse_release_in` — RELEASE / RELEASEDIR request body. 24 bytes.
 #[repr(C)]
@@ -759,6 +775,7 @@ pub struct FuseNotifyRetrieveIn {
     pub dummy4: u64,
 }
 
+/// `count` node ids follow it, 8 bytes each.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default)]
 pub struct FuseNotifyPruneOut {

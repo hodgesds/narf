@@ -150,7 +150,7 @@ impl Owner {
         &mut self,
         ssid: &[u8],
         security: SecurityMode,
-        policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send,
     ) -> Result<AssociationStatus, &'static str> {
         self.associate_elements_using(ssid, security, &[], policy)
             .await
@@ -160,7 +160,7 @@ impl Owner {
         ssid: &[u8],
         security: SecurityMode,
         elements: &[u8],
-        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send,
     ) -> Result<AssociationStatus, &'static str> {
         let active = self
             .prepared_active_link()
@@ -260,7 +260,7 @@ impl Owner {
         rate: u32,
         interval: u16,
         dtim: u8,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<AssociationStatus, &'static str> {
         let result = self
             .associate_inner(local, queue, frame, rate, interval, dtim, policy)
@@ -291,7 +291,7 @@ impl Owner {
         rate: u32,
         interval: u16,
         dtim: u8,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<AssociationStatus, &'static str> {
         if let Some((version, query)) = self.mcc_request()? {
             let reply = self.qualified_link_command(1, 0xc8, &query, policy).await?;
@@ -418,7 +418,7 @@ impl Owner {
     async fn association_response(
         &mut self,
         local: [u8; 6],
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<AssociationStatus, &'static str> {
         let deadline = narf_time::Deadline::after_ms(2000);
         loop {
@@ -545,7 +545,7 @@ impl Owner {
     pub(super) async fn deauthenticate_using(
         &mut self,
         reason: u16,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<bool, &'static str> {
         self.leave_using(DEAUTHENTICATION, reason, policy).await
     }
@@ -556,7 +556,7 @@ impl Owner {
         &mut self,
         subtype: u8,
         reason: u16,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<bool, &'static str> {
         if self.phase != Phase::DataPrepared || self.hardware.is_failed() {
             return Err("no associated MVM owner to deauthenticate");

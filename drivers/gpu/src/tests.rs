@@ -10279,7 +10279,11 @@ fn fake_publish_phoenix(snap: &crate::amdgpu_info::Snapshot) -> Option<FakePhoen
     };
     let topology = derive(limits, &sample).ok()?;
     let gpu = crate::amdgpu_phoenix_client::tests::gpu();
-    let clock = crate::amdgpu_smuio14::ClockReader::new_phoenix(&gpu, Cap::bootstrap()).ok()?;
+    let clock = crate::amdgpu_smuio14::ClockReader::new_phoenix(
+        &gpu,
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+    )
+    .ok()?;
     // The card id is arbitrary — no submitter exists for it, so
     // ACCEL_WORKING still reports false — and mirrors the phoenix
     // fixture's value.
@@ -12291,14 +12295,8 @@ fn smoke_amdgpu_vm_gem_va_maps_and_validates() -> TestResult {
         return TestResult::Fail("UNMAP of the remainders");
     }
 
-    // UNMAP names a mapping exactly; a partial range is EINVAL and an absent
-    // one is ENOENT, which are different answers a client can act on.
-    if !matches!(
-        req(u::AMDGPU_VA_OP_UNMAP, RW, BASE_VA + 4096, 0, 8192),
-        Err(FsError::InvalidData)
-    ) {
-        return TestResult::Fail("UNMAP of a partial range should be EINVAL");
-    }
+    // UNMAP names a mapping by its buffer and its first page; an absent one is
+    // ENOENT.
     if !matches!(
         req(u::AMDGPU_VA_OP_UNMAP, RW, BASE_VA + 0x10_0000, 0, 4096),
         Err(FsError::NotFound)
@@ -12306,7 +12304,7 @@ fn smoke_amdgpu_vm_gem_va_maps_and_validates() -> TestResult {
         return TestResult::Fail("UNMAP of an absent mapping should be ENOENT");
     }
     if req(u::AMDGPU_VA_OP_UNMAP, RW, BASE_VA + 4096, 0, 4096).is_err() {
-        return TestResult::Fail("UNMAP of an exact mapping should succeed");
+        return TestResult::Fail("UNMAP of a live mapping should succeed");
     }
     if state.mapping_count() != 0 {
         return TestResult::Fail("the address space should be empty again");
@@ -13778,8 +13776,9 @@ fn smoke_amdgpu_vm_mappings_hold_their_buffers() -> TestResult {
         _ => return TestResult::Fail("split CLEAR"),
     }
     // Both pieces hold the buffer; unmapping both releases it.
-    if gem_va_on(&vm, &gem, u::AMDGPU_VA_OP_UNMAP, 0, va, 0, P).is_err()
-        || gem_va_on(&vm, &gem, u::AMDGPU_VA_OP_UNMAP, 0, va + 3 * P, 0, P).is_err()
+    // (UNMAP would name it by its handle, which is closed).
+    if gem_va_on(&vm, &gem, u::AMDGPU_VA_OP_CLEAR, 0, va, 0, P).is_err()
+        || gem_va_on(&vm, &gem, u::AMDGPU_VA_OP_CLEAR, 0, va + 3 * P, 0, P).is_err()
         || vm.mapped_object(va).is_some()
         || vm.mapped_object(va + 3 * P).is_some()
         || vm.mapping_count() != 0
@@ -13897,7 +13896,16 @@ fn smoke_amdgpu_gem_places_buffers_in_card_vram() -> TestResult {
             return None;
         }
         // Unmapped and closed, the reservation returns to the pool.
-        gem_va_on(&vm, &gem, u::AMDGPU_VA_OP_UNMAP, 0, 0x3_0000_0000, 0, 2 * P).ok()?;
+        gem_va_on(
+            &vm,
+            &gem,
+            u::AMDGPU_VA_OP_UNMAP,
+            vram,
+            0x3_0000_0000,
+            0,
+            2 * P,
+        )
+        .ok()?;
         drop(o);
         let mut close = [0u8; 8];
         close[0..4].copy_from_slice(&vram.to_le_bytes());
@@ -14084,7 +14092,7 @@ fn smoke_amdgpu_gem_places_hidden_buffers_past_the_bar() -> TestResult {
         }
         engine.refuse.store(false, Ordering::Relaxed);
         // Unmapped and closed, its range returns.
-        gem_va_on(&vm, &gem, u::AMDGPU_VA_OP_UNMAP, 0, 0x3_0000_0000, 0, 2 * P)
+        gem_va_on(&vm, &gem, u::AMDGPU_VA_OP_UNMAP, h, 0x3_0000_0000, 0, 2 * P)
             .map_err(|_| "unmap")?;
         drop(o);
         let mut close = [0u8; 8];
@@ -15132,7 +15140,7 @@ fn smoke_amdgpu_vm_holds_job_memory_until_its_fence() -> TestResult {
             return Some("a map needs no TLB flush");
         }
         close(h);
-        gem_va_on(&vm, &gem, u::AMDGPU_VA_OP_UNMAP, 0, 0x4_0000_0000, 0, P).ok()?;
+        gem_va_on(&vm, &gem, u::AMDGPU_VA_OP_CLEAR, 0, 0x4_0000_0000, 0, P).ok()?;
         if weak.upgrade().is_some() || deferred(card) != 0 {
             return Some("freed before any job");
         }
@@ -15149,7 +15157,7 @@ fn smoke_amdgpu_vm_holds_job_memory_until_its_fence() -> TestResult {
         let (h, weak) = map_one(&vm, 0x4_0000_0000)?;
         vm.note_job(5);
         close(h);
-        gem_va_on(&vm, &gem, u::AMDGPU_VA_OP_UNMAP, 0, 0x4_0000_0000, 0, P).ok()?;
+        gem_va_on(&vm, &gem, u::AMDGPU_VA_OP_CLEAR, 0, 0x4_0000_0000, 0, P).ok()?;
         if weak.upgrade().is_none() || deferred(card) == 0 {
             return Some("a job's buffer freed under it");
         }
@@ -15175,7 +15183,7 @@ fn smoke_amdgpu_vm_holds_job_memory_until_its_fence() -> TestResult {
         vm.note_job(7);
         vm.note_job(1 << 32 | 3);
         close(h);
-        gem_va_on(&vm, &gem, u::AMDGPU_VA_OP_UNMAP, 0, 0x4_0000_0000, 0, P).ok()?;
+        gem_va_on(&vm, &gem, u::AMDGPU_VA_OP_CLEAR, 0, 0x4_0000_0000, 0, P).ok()?;
         retire(card, &|t| t >> 32 == 0 && t <= 7);
         if weak.upgrade().is_none() {
             return Some("freed before the other ring's job");
@@ -16465,7 +16473,7 @@ fn smoke_amdgpu_gem_system_buffers_span_chunks() -> TestResult {
                 return Err("an entry points at the wrong chunk");
             }
         }
-        gem_va_on(&vm, &gem, u::AMDGPU_VA_OP_UNMAP, 0, 0x4_0000_0000, 0, 3 * P)
+        gem_va_on(&vm, &gem, u::AMDGPU_VA_OP_UNMAP, h, 0x4_0000_0000, 0, 3 * P)
             .map_err(|_| "unmap")?;
         drop(o);
         close(h).map_err(|_| "close")?;

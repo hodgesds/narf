@@ -22,7 +22,7 @@
 //!   so. A walk may thus use each event it finds, in an interrupt too, and never
 //!   has the last reference to one.
 //! - So nothing that may drop an event runs with one of these locks held, and
-//!   none is taken in an NMI.
+//!   an NMI only tries them.
 //! - A list makes room with its lock free. The timer's interrupt waits for that
 //!   lock, maybe on top of a wait for the allocator's.
 //!
@@ -193,6 +193,12 @@ pub(super) fn add_to_cpu(cpu: usize, event: &Arc<PerfEventFile>) {
     add(&CPUS[cpu], OF_CPU, event);
 }
 
+/// `list_del_event` for the event `id` of the CPU `cpu`.
+#[cfg(target_arch = "x86_64")]
+pub(super) fn take_from_cpu(cpu: usize, id: u64) {
+    take(&CPUS[cpu], OF_CPU, id);
+}
+
 /// `list_add_event` for an event of a cgroup on the CPU `cpu`.
 pub(super) fn add_to_cgroups(cpu: usize, event: &Arc<PerfEventFile>) {
     add(&CPUS[cpu], OF_CGROUPS, event);
@@ -214,7 +220,7 @@ pub(super) fn forget(event: &PerfEventFile) {
     if event.entries.0.load(Ordering::Acquire) == 0 {
         return;
     }
-    if let Some(list) = usize::try_from(event.target_cpu)
+    if let Some(list) = usize::try_from(event.target_cpu())
         .ok()
         .and_then(|cpu| CPUS.get(cpu))
     {
@@ -265,7 +271,8 @@ pub(super) fn lock(cpu: usize, task: u64) -> Contexts {
     Contexts { task, cpu }
 }
 
-/// [`lock`], if nothing has one of the two locks.
+/// [`lock`], if nothing has one of the two locks. For any context: an NMI may
+/// have interrupted who has one, or stay between two others for a moment.
 pub(super) fn try_lock(cpu: usize, task: u64) -> Option<Contexts> {
     let cpu = CPUS[cpu].0.try_lock()?;
     let task = if task == NO_TASK {

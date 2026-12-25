@@ -199,6 +199,55 @@ pub(super) fn transactional_stream_read(
     None
 }
 
+/// One message of a device that passes them whole ([`MessageOps`]), which `copy`
+/// puts into the caller's buffer. The result is its length or a positive errno.
+///
+/// [`MessageOps`]: narf_filesystem::MessageOps
+pub(super) fn read_message(
+    device: &dyn narf_filesystem::MessageOps,
+    count: usize,
+    mut copy: impl FnMut(&[u8]) -> Result<(), u64>,
+) -> Result<usize, i64> {
+    device
+        .read_message(count, &mut |message| {
+            copy(message).map_err(|_| narf_filesystem::FsError::BadAddress)
+        })
+        .map_err(copy_fs_errno)
+}
+
+/// [`read_message`] for `read(2)` and `readv(2)`: a blocking caller sleeps until
+/// there is a message.
+#[inline(never)]
+pub(super) fn read_message_or_park(
+    ctx: &mut dyn TrapContext,
+    endpoint: &super::CopyFdEndpoint,
+    device: &dyn narf_filesystem::MessageOps,
+    count: usize,
+    copy: impl FnMut(&[u8]) -> Result<(), u64>,
+) {
+    match read_message(device, count, copy) {
+        Ok(read) => ctx.set_return(SyscallReturn::ok(read as u64)),
+        Err(errno) if waits_for_message(endpoint, errno) => wait_for_message(ctx, endpoint),
+        Err(errno) => ctx.set_return(errno_ret(errno)),
+    }
+}
+
+/// Whether a read that ended with `errno` found no message and has to wait for
+/// one: `fuse_dev_do_read` looks at `O_NONBLOCK` alone, whatever the call.
+pub(super) fn waits_for_message(endpoint: &super::CopyFdEndpoint, errno: i64) -> bool {
+    errno == EAGAIN && !endpoint.nonblocking() && endpoint.ops.message_ops().is_some()
+}
+
+/// Sleep until there is a message, then let the call be issued again.
+#[inline(never)]
+pub(super) fn wait_for_message(ctx: &mut dyn TrapContext, endpoint: &super::CopyFdEndpoint) {
+    if has_interrupting_signal(current_task_id()) {
+        ctx.set_return(errno_ret(EINTR));
+    } else if !park_blocking_read(ctx, endpoint.ops.as_ref()) {
+        ctx.set_return(SyscallReturn::ok(0));
+    }
+}
+
 /// `read(fd, buf, count)` with Linux `vfs_read` ordering and partial progress.
 pub(crate) fn sys_read(ctx: &mut dyn TrapContext) {
     let args = *ctx.args();
@@ -228,8 +277,9 @@ pub(crate) fn sys_read(ctx: &mut dyn TrapContext) {
     }
     let count = core::cmp::min(requested, LINUX_MAX_RW_COUNT);
     // An object with a synchronous entry sees an empty request too, as
-    // `f_op->read` does (`eventfd_read`: under eight bytes is -EINVAL).
-    if count == 0 && !endpoint.ops.sync_io() {
+    // `f_op->read` does (`eventfd_read`: under eight bytes is -EINVAL), and so
+    // does one that passes whole messages (`fuse_dev_do_read`).
+    if count == 0 && !endpoint.ops.sync_io() && endpoint.ops.message_ops().is_none() {
         ctx.set_return(SyscallReturn::ok(0));
         return;
     }
@@ -309,6 +359,14 @@ pub(crate) fn sys_read(ctx: &mut dyn TrapContext) {
             }
             Err(error) => ctx.set_return(errno_ret(copy_fs_errno(error))),
         }
+        return;
+    }
+
+    if let Some(device) = endpoint.ops.message_ops() {
+        read_message_or_park(ctx, &endpoint, device, count, |message| {
+            // SAFETY: the complete destination range was validated above.
+            unsafe { copy_to_user(user_ptr, message) }
+        });
         return;
     }
 
@@ -477,6 +535,14 @@ pub(crate) fn sys_read(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(errno));
             return;
         }
+    }
+    let segment = ImportedRwIovec {
+        base: user_ptr,
+        len: count,
+    };
+    if let Err(errno) = direct_io_check(&endpoint, offset, &[segment]) {
+        ctx.set_return(errno_ret(errno));
+        return;
     }
     while total < count {
         let want = core::cmp::min(CHUNK, count - total);

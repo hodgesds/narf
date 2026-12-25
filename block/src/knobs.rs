@@ -143,7 +143,8 @@ impl DeviceLimits {
         } else {
             hw.min(BLK_DEF_MAX_SECTORS_CAP)
         };
-        sectors - sectors % self.lbs_sectors()
+        // A user may set less than a block, of which one request moves one.
+        (sectors - sectors % self.lbs_sectors()).max(self.lbs_sectors())
     }
 
     /// One request carries one contiguous buffer through the synchronous
@@ -157,6 +158,16 @@ impl DeviceLimits {
             .map_or(self.max_hw_sectors().saturating_mul(512), |q| {
                 q.max_segment_bytes
             })
+    }
+
+    /// What the memory of a direct transfer has to be aligned to, in bytes
+    /// (`dma_alignment + 1`): Linux's default of a sector where the driver
+    /// states no need of its own.
+    pub fn dma_alignment(&self) -> u32 {
+        match self.queue.map_or(0, |q| q.dma_alignment) {
+            0 | 1 => 512,
+            n => n,
+        }
     }
 
     /// Hardware queues (`nr_hw_queues`); one for a synchronous device.

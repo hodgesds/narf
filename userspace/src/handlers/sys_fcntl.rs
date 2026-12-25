@@ -411,7 +411,8 @@ static RW_HINTS: [
 fn rw_hint_key(ops: &alloc::sync::Arc<dyn narf_filesystem::FileOps>) -> RwHintKey {
     let attrs = ops.inode_attrs();
     let ino = ops.ino();
-    if attrs.tracked && ino != 0 {
+    // Without a device number the inode number says nothing.
+    if attrs.tracked && attrs.dev != 0 && ino != 0 {
         (attrs.dev, ino, 0)
     } else {
         (0, 0, alloc::sync::Arc::as_ptr(ops) as *const () as usize)

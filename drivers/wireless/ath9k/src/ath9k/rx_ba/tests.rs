@@ -30,7 +30,7 @@ pub(in crate::ath9k) fn qualify(model: &Arc<Model>, window: u8) -> Cap<FirmwareB
     b[58..60].copy_from_slice(&12i16.to_le_bytes());
     b[60] = window;
     b[62..64].copy_from_slice(&40i16.to_le_bytes());
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let g = Source::Verified {
         bytes: b,
         signer: Some([0x85; 32]),

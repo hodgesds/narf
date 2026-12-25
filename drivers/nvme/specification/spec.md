@@ -42,7 +42,7 @@ multipath / fabrics (defer).
   dword-aligned offset; `prp_list_pages_needed`, `max_transfer_bytes(mdts,
   mpsmin)` (MDTS in CAP.MPSMIN units, clamped to `NVME_HOST_MAX_TRANSFER` =
   2 MiB), `host_page_supported(mpsmin)` and `decode_namespace_format(id_ns)`
-  (FLBAS index incl. bits 6:5, LBA size 512..=4096, metadata ⇒ unusable).
+  (FLBAS index incl. bits 6:5, LBA size 512..=65536, metadata ⇒ unusable).
 - `Controller::max_transfer_bytes()`, `Controller::is_dead()`,
   `Controller::nvm_io_at(opcode, lba, n_blocks, buf, offset)`;
   `read_lba` / `write_lba` accept any contiguous buffer up to the max
@@ -199,6 +199,10 @@ multipath / fabrics (defer).
   re-publication. A controller that cannot be shown stopped stays dead
   and I/O keeps failing; the first submit / flush that finds a
   controller dead tries the recovery again before proceeding.
+  Every re-publication (`republish`: rescan, recovery, AER) looks after it
+  registered whether the controller was removed meanwhile, and withdraws
+  what it registered if so: `remove_controller` marks the slot before it
+  withdraws, so nothing of a removed controller stays registered.
 - **Command timeout → reset → replay** (Linux `nvme_timeout`,
   `nvme_reset_work`, `nvme_retry_req`). Every I/O-queue command — Read,
   Write, Flush, Dataset Management, Write Zeroes — has `IO_TIMEOUT_MS` =

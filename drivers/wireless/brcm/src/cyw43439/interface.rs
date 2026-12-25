@@ -387,7 +387,8 @@ pub async fn attach<T: PacketTransport + 'static>(
     transport: T,
     clm: &[u8],
 ) -> Result<Arc<Device<Runtime<T>>>, Error> {
-    attach_runtime(name, Box::new(Runtime::new(transport)), clm).await
+    crate::future_heap::build(move || attach_runtime(name, Box::new(Runtime::new(transport)), clm))
+        .await
 }
 /// Common station publication for an already booted, retained firmware runtime.
 /// All initialization/key capabilities and authenticated policy checks still run.
@@ -414,19 +415,26 @@ pub async fn attach_runtime<R: Fullmac + 'static>(
         .and_then(|cap| cap.derive().ok())
         .ok_or(Error::Unsupported)?;
     narf_wireless::reg::db::ensure_snapshot().map_err(|_| Error::Authority)?;
-    let mut station =
-        Station::initialize_live(runtime, clm, Arc::new(super::station::GlobalPolicy)).await?;
-    let monitor_capable =
-        match crate::brcmfmac::monitor_native::discovery(&mut station.runtime).await {
-            Ok(capable) => capable,
-            Err(Error::Unsupported | Error::Malformed | Error::Firmware(_)) => false,
-            Err(error) => return Err(error),
-        };
+    let mut station = crate::future_heap::build(move || {
+        Station::initialize_live(runtime, clm, Arc::new(super::station::GlobalPolicy))
+    })
+    .await?;
+    let monitor_capable = match crate::future_heap::build(|| {
+        crate::brcmfmac::monitor_native::discovery(&mut station.runtime)
+    })
+    .await
+    {
+        Ok(capable) => capable,
+        Err(Error::Unsupported | Error::Malformed | Error::Firmware(_)) => false,
+        Err(error) => return Err(error),
+    };
     // No discovery IOCTL is issued for a family that does not advertise AP.
     let ap_capable = if !R::PRIMARY_AP {
         false
     } else if R::FAMILY == Family::Sdio {
-        match super::sdio_ap_discovery::discover(&mut station.runtime).await {
+        match crate::future_heap::build(|| super::sdio_ap_discovery::discover(&mut station.runtime))
+            .await
+        {
             Ok(capable) => capable,
             Err(Error::Unsupported | Error::Malformed | Error::Firmware(_)) => false,
             Err(error) => return Err(error),
@@ -437,8 +445,10 @@ pub async fn attach_runtime<R: Fullmac + 'static>(
             .ap_source()
             .is_some_and(|source| source.current().is_ok())
     };
-    let vif = vif::discover(&mut station.runtime, station.mac).await?;
+    let vif =
+        crate::future_heap::build(|| vif::discover(&mut station.runtime, station.mac)).await?;
     let p2p_firmware = vif.as_ref().is_some_and(|owner| owner.features().p2p);
+    let wake = station.runtime.wake_source();
     let telemetry = Arc::new(super::telemetry::Counters::default());
     let (rx_producer, rx_consumer) = narf_ipc::channel();
     let (tx_producer, tx_consumer) = narf_ipc::channel();
@@ -533,9 +543,12 @@ pub async fn attach_runtime<R: Fullmac + 'static>(
     narf_net::iface::install_rx_drain(drain);
     narf_wireless::registry::register(device.clone());
     let worker = device.clone();
-    narf_scheduler::spawn(async move {
-        worker.receive_worker().await;
-    });
+    crate::brcmfmac::irq::spawn_service(
+        wake.as_ref().map(|(signal, _)| signal.as_ref()),
+        crate::future_heap::build(move || async move {
+            worker.receive_worker().await;
+        }),
+    );
     Ok(device)
 }
 

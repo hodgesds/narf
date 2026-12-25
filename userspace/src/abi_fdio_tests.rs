@@ -47,9 +47,9 @@ fn make_pipe() -> Result<(u32, u32), &'static str> {
 // ── read / write ───────────────────────────────────────────────────
 
 /// `-ERESTARTSYS` (`FsError::Restart`: `rng_dev_read` with a signal or a
-/// freeze before its first byte). The call has no result of its own: the
+/// freeze before its first byte, or an ioctl that waits). The call has no result of its own: the
 /// frame is left for the way out, which runs it again or makes it -EINTR.
-fn smoke_abi_fdio_interrupted_read_is_restarted() -> TestResult {
+fn smoke_abi_fdio_interrupted_call_is_restarted() -> TestResult {
     use alloc::boxed::Box;
     use alloc::sync::Arc;
     use narf_filesystem::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
@@ -58,6 +58,9 @@ fn smoke_abi_fdio_interrupted_read_is_restarted() -> TestResult {
     impl FileOps for Interrupted {
         fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
             Box::pin(async { Err(FsError::Restart) })
+        }
+        fn ioctl(&self, _cmd: u32, _arg: usize) -> Result<u64, FsError> {
+            Err(FsError::Restart)
         }
         fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
             Box::pin(async { Err(FsError::InvalidData) })
@@ -105,10 +108,14 @@ fn smoke_abi_fdio_interrupted_read_is_restarted() -> TestResult {
         if call(Syscall::Preadv.raw(), a3(file, iov_ptr, 1, 0)) != Some(0xDEAD) {
             return Err("an interrupted preadv must be restarted");
         }
+        // DRM_IOCTL_AMDGPU_GEM_VA, which waits for the GPU.
+        if call(Syscall::Ioctl.raw(), a2(file, 0xc028_6448, ptr)) != Some(0xDEAD) {
+            return Err("an interrupted ioctl must be restarted");
+        }
         Ok(())
     })
 }
-kernel_test_in!("syscall_abi", smoke_abi_fdio_interrupted_read_is_restarted);
+kernel_test_in!("syscall_abi", smoke_abi_fdio_interrupted_call_is_restarted);
 
 fn smoke_abi_fdio_read_pos() -> TestResult {
     with_memfs("/abi", "abi", &[("f", b"hi")], || {
@@ -1310,7 +1317,7 @@ fn smoke_abi_fdio_pipe_size_errno_and_rounding() -> TestResult {
         if call(Syscall::Fcntl.raw(), a2(wr as u64, F_SETPIPE_SZ, 8192)) != Some(8192) {
             return Err("F_SETPIPE_SZ could not grow to two pages");
         }
-        let payload = [0x5au8; 8192];
+        let payload = alloc::vec![0x5au8; 8192];
         if call(
             Syscall::Write.raw(),
             a2(wr as u64, payload.as_ptr() as u64, payload.len() as u64),
@@ -4262,7 +4269,7 @@ fn smoke_abi_fdio_fifo_write_errno_order_and_rollback() -> TestResult {
         let rd = open_fd_flags(path, O_NONBLOCK)?;
         let wr = open_fd_flags(path, O_WRONLY | O_NONBLOCK)?;
 
-        let page = [0xA5u8; 4096];
+        let page = alloc::vec![0xA5u8; 4096];
         for _ in 0..16 {
             if call(
                 Syscall::Write.raw(),
@@ -4276,7 +4283,7 @@ fn smoke_abi_fdio_fifo_write_errno_order_and_rollback() -> TestResult {
             return Err("full named FIFO did not prioritize EAGAIN over EFAULT");
         }
 
-        let mut drain = [0u8; 4096];
+        let mut drain = alloc::vec![0u8; 4096];
         if call(
             Syscall::Read.raw(),
             a2(rd as u64, drain.as_mut_ptr() as u64, drain.len() as u64),

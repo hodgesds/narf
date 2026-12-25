@@ -155,7 +155,8 @@ pub fn phase_available() -> bool {
 fn default_disable(cpu: u32) -> Result<(), i32> {
     use narf_scheduler::cpu_lifecycle::{self, CpuLifecycle};
     let cap: narf_capabilities::Cap<CpuLifecycle, narf_capabilities::Invoke> =
-        narf_capabilities::Cap::bootstrap();
+        narf_capabilities::Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
     cpu_lifecycle::cpu_park(narf_scheduler::CpuId(cpu), &cap).map_err(|_| -16)?;
     let _ = narf_interrupts::affinity::irq_migrate_all_off_cpu(cpu as usize);
     // SAFETY: parked above, between polls, holding no lock.
@@ -168,7 +169,8 @@ fn default_disable(cpu: u32) -> Result<(), i32> {
 fn default_enable(cpu: u32) -> Result<(), i32> {
     use narf_scheduler::cpu_lifecycle::{self, CpuLifecycle};
     let cap: narf_capabilities::Cap<CpuLifecycle, narf_capabilities::Invoke> =
-        narf_capabilities::Cap::bootstrap();
+        narf_capabilities::Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
     // SAFETY: `cpu` was stopped by `default_disable` after parking.
     if !unsafe { cpu_lifecycle::restart_parked(narf_scheduler::CpuId(cpu)) } {
         let _ = cpu_lifecycle::cpu_unpark(narf_scheduler::CpuId(cpu), &cap);
@@ -190,6 +192,15 @@ fn hook(slot: &AtomicUsize) -> Option<CpuHotplugHook> {
     (v != 0).then(|| unsafe { core::mem::transmute::<usize, CpuHotplugHook>(v) })
 }
 
+/// Before the other CPUs are parked: wait until no other task runs a firmware
+/// method, and let none begin one ([`narf_aml::sync::stop_evaluations`]).
+/// `-EBUSY` when one does not end within the time that freezing the tasks may
+/// take.
+pub(crate) fn stop_firmware_methods() -> Result<(), i32> {
+    let limit = u64::from(crate::freezer::freeze_timeout_msecs());
+    narf_aml::sync::stop_evaluations(limit).map_err(|_| -16)
+}
+
 /// `disable_nonboot_cpus()`: disable every nonboot CPU in plan
 /// order; a refusal rolls back the CPUs already disabled.
 /// With no hooks installed the default scheduler-lifecycle
@@ -198,7 +209,21 @@ fn hook(slot: &AtomicUsize) -> Option<CpuHotplugHook> {
 /// `unplug` tells whether Linux takes the CPUs offline here, which ends the perf
 /// events of each. It does for a suspend to RAM. In s2idle they stay online
 /// there and only idle, so their events go on afterwards.
+///
+/// No CPU is disabled under a task that sleeps in a firmware method, for which
+/// the platform's sleep methods would wait. Tasks of the CPUs that are down get
+/// to run one again after [`enable_nonboot_cpus`].
 pub fn disable_nonboot_cpus(unplug: bool) -> Result<(), i32> {
+    stop_firmware_methods()?;
+    let result = disable_cpus(unplug);
+    match result {
+        Ok(()) => narf_aml::sync::cpus_are_parked(),
+        Err(_) => narf_aml::sync::allow_evaluations(),
+    }
+    result
+}
+
+fn disable_cpus(unplug: bool) -> Result<(), i32> {
     let disable = hook(&DISABLE_HOOK).unwrap_or(default_disable);
     let online: Vec<u32> = (0..narf_lib::smp::cpu_count()).collect();
     let boot = narf_arch::current_cpu_id().raw() as u32;
@@ -237,6 +262,7 @@ pub fn enable_nonboot_cpus() {
         let _ = enable(*cpu);
         perf_cpu_up(*cpu);
     }
+    narf_aml::sync::allow_evaluations();
 }
 
 #[cfg(test)]
@@ -292,4 +318,52 @@ mod kernel_smoke {
         TestResult::Pass
     }
     kernel_test_in!("power/pm-test", smoke_nonboot_cpu);
+
+    /// Firmware methods stop with the CPUs, and go on when these are back or
+    /// when one of them refused.
+    fn smoke_nonboot_cpu_stops_firmware_methods() -> TestResult {
+        fn accept(_cpu: u32) -> Result<(), i32> {
+            Ok(())
+        }
+        fn refuse(_cpu: u32) -> Result<(), i32> {
+            Err(-16)
+        }
+        /// Whether a sleep could stop the methods now, i.e. none has.
+        fn allowed() -> bool {
+            let ok = narf_aml::sync::stop_evaluations(1_000).is_ok();
+            if ok {
+                narf_aml::sync::allow_evaluations();
+            }
+            ok
+        }
+        if !phase_available() {
+            return TestResult::Skip("only the boot CPU is up");
+        }
+        if !allowed() {
+            return TestResult::Skip("a task of the booted system runs a firmware method");
+        }
+        let hooks = [&DISABLE_HOOK, &ENABLE_HOOK].map(|slot| slot.load(Ordering::Acquire));
+        set_hotplug_hooks(refuse, accept);
+        let refused = disable_nonboot_cpus(false);
+        let after_refusal = allowed();
+        set_hotplug_hooks(accept, accept);
+        let disabled = disable_nonboot_cpus(false);
+        let while_down = allowed();
+        enable_nonboot_cpus();
+        let after = allowed();
+        DISABLE_HOOK.store(hooks[0], Ordering::Release);
+        ENABLE_HOOK.store(hooks[1], Ordering::Release);
+
+        if refused != Err(-16) || !after_refusal {
+            return TestResult::Fail("a CPU that refused left firmware methods stopped");
+        }
+        if disabled.is_err() || while_down {
+            return TestResult::Fail("CPUs went down with firmware methods allowed on them");
+        }
+        if !after {
+            return TestResult::Fail("firmware methods stayed stopped after the CPUs came back");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("power/pm-test", smoke_nonboot_cpu_stops_firmware_methods);
 }

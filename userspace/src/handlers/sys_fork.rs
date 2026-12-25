@@ -307,12 +307,6 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     // `notify_task_exited` passes `this.process.pid.raw()` (ProcessId), so the
     // key here must be ProcessId, not TaskId.
     parent_of_set(child_pid.raw(), parent_pid);
-    // The child's mm carries COPIES of the parent's mbind range policies,
-    // the way `dup_mmap` calls `vma_dup_policy` for every duplicated VMA.
-    crate::handlers::fork_address_space_mbind_ranges(
-        parent_as.identity(),
-        child_as.identity(),
-    );
     let proc = crate::UserProcess {
         pid: child_pid,
         address_space: child_as.clone(),
@@ -518,6 +512,7 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
         clone_flags,
         17, /* SIGCHLD */
     );
+    crate::task_events::forked(parent_pid, child_tid.raw(), clone_flags);
     // Publish the wait before making the child runnable. It closes the
     // child-exec/exit-before-parent-parks race exactly as the clone3 vfork
     // path does. The release side receives the outer ProcessId from both the

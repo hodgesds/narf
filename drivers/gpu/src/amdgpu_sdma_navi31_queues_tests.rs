@@ -191,7 +191,8 @@ fn engine(instances: usize) -> (Pool, Engine<Fake>, Fake) {
     }
     let engine = Engine {
         io: fake.clone(),
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         layout: Layout {
             gc: [GC0, GC1],
             nbio: NBIO,

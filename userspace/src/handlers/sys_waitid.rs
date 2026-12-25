@@ -20,7 +20,7 @@ pub(super) fn waitid_set_error(ctx: &mut dyn TrapContext, infop: u64, errno: i64
     ctx.set_return(errno_ret(errno));
 }
 
-fn waitid_write_empty_infop(infop: u64) -> Result<(), u64> {
+pub(super) fn waitid_write_empty_infop(infop: u64) -> Result<(), u64> {
     if infop == 0 {
         return Ok(());
     }
@@ -65,13 +65,17 @@ pub(crate) fn sys_waitid(ctx: &mut dyn TrapContext) {
         return;
     }
 
+    let waits = |pid: Option<u64>| crate::task_events::waits(|| pid.unwrap_or(0));
     // Translate (idtype, id) to the wait4-style want_pid: P_ALL → -1
     // (any child), P_PID → the pid. P_PGID sets a process-group filter
     // (`want_pgid`) and waits on "any child" in that group (#29).
     let mut want_pgid = 0u64;
     let mut pidfd_nonblock = false;
     let want_pid: i64 = match idtype {
-        P_ALL => -1,
+        P_ALL => {
+            waits(None);
+            -1
+        }
         // `id` is a pid in the caller's namespace; the reap machinery keys on
         // the outer ProcessId. An inner pid NOT bound in the caller's namespace
         // names no child of this caller → ECHILD. Keeping the raw inner risked
@@ -82,7 +86,9 @@ pub(crate) fn sys_waitid(ctx: &mut dyn TrapContext) {
                 waitid_set_error(ctx, infop, EINVAL);
                 return;
             }
-            match accept_pid_from(current_task_id(), id as u64) {
+            let outer = accept_pid_from(current_task_id(), id as u64);
+            waits(outer);
+            match outer {
                 Some(o) => o as i64,
                 None => {
                     waitid_set_error(ctx, infop, ECHILD);
@@ -104,6 +110,7 @@ pub(crate) fn sys_waitid(ctx: &mut dyn TrapContext) {
             } else {
                 pgid_from_user(id as u64)
             };
+            waits(task_to_pid_raw(want_pgid).or(Some(want_pgid)));
             if want_pgid == 0 {
                 waitid_set_error(ctx, infop, ECHILD);
                 return;
@@ -136,6 +143,7 @@ pub(crate) fn sys_waitid(ctx: &mut dyn TrapContext) {
             };
             match target {
                 Some((state, status_flags)) => {
+                    waits(Some(state.pid));
                     // The child was reaped, and its number is another's now.
                     if pidfd_task(&state).is_none() && pid_to_task_raw(state.pid).is_some() {
                         waitid_set_error(ctx, infop, ECHILD);

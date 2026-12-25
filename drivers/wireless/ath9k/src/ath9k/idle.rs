@@ -460,6 +460,9 @@ pub(super) fn poll(cx: &mut Context<'_>) {
         for w in waiters {
             w.wake();
         }
+        // Whoever polled last ends the task that `request_on` spawned. It
+        // may have looked between the two steps above.
+        work.wake.wake();
     }
 }
 

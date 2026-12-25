@@ -2271,7 +2271,8 @@ mod owned_tests {
                 prefetchable: false,
             },
         };
-        let authority = narf_capabilities::Cap::bootstrap();
+        let authority = narf_capabilities::Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let mut packet = build_set_hw_resources(&MesHwResources::default());
         {
             // SAFETY: inert model owns its doorbell and queue storage.

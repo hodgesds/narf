@@ -159,6 +159,25 @@ fn check_all(
         kfuncs: &kfuncs,
         maps,
         objects: &[],
+        allow_ptr_leaks: true,
+    })
+}
+
+/// Verify a program that calls `kfunc` as kfunc 0, with or without
+/// [`Program::allow_ptr_leaks`].
+fn check_leaks(
+    insns: &[Decoded],
+    kfunc: KfuncDesc,
+    allow_ptr_leaks: bool,
+) -> Result<VerifiedProgram, VerifyError> {
+    verify(&Program {
+        insns: &encode_all(insns),
+        context: Context::Atomic,
+        ctx_fields: CTX1,
+        kfuncs: &[kfunc],
+        maps: &[],
+        objects: &[],
+        allow_ptr_leaks,
     })
 }
 
@@ -1081,6 +1100,66 @@ fn overwriting_one_byte_of_a_spilled_pointer_destroys_it() {
     );
 }
 
+/// The bytes of a spilled pointer are data for a kfunc, and for loads and stores
+/// that take the slot apart, only where addresses may be handed on
+/// (`check_stack_range_initialized`, `check_stack_write_fixed_off`).
+#[test]
+fn a_spilled_pointer_is_data_only_with_allow_ptr_leaks() {
+    let read = || kfunc("read", READ_MEM_ARGS, ArgDesc::VOID, Context::Atomic);
+    // A number at r10 - 16 and `value` at r10 - 8, of which `width` bytes from
+    // `from` on go to the kfunc.
+    let output = |value: u8, from: i32, width: i32| {
+        vec![
+            mov(6, 7),
+            st(Size::Dw, 10, -16, 1),
+            stx(Size::Dw, 10, -8, value),
+            movr(1, 10),
+            alu(AluOp::Sub, 1, from),
+            mov(2, width),
+            call(0),
+            mov(0, 0),
+            EXIT,
+        ]
+    };
+    let leak = |at| Some(VerifyError::PointerLeak { at });
+    for (program, refused) in [
+        (output(6, 16, 16), None),
+        (output(10, 16, 8), None),
+        (output(10, 16, 9), leak(6)),
+        (output(10, 8, 8), leak(6)),
+        (output(1, 1, 1), leak(6)),
+        // The pointer goes back to a register whole.
+        (
+            vec![
+                stx(Size::Dw, 10, -8, 10),
+                ldx(Size::Dw, 1, 10, -8),
+                st(Size::Dw, 1, -16, 7),
+                st(Size::Dw, 10, -8, 0),
+                mov(0, 0),
+                EXIT,
+            ],
+            None,
+        ),
+        (
+            vec![stx(Size::Dw, 10, -8, 10), ldx(Size::W, 0, 10, -8), EXIT],
+            leak(1),
+        ),
+        (
+            vec![
+                stx(Size::Dw, 10, -8, 10),
+                st(Size::B, 10, -8, 0),
+                mov(0, 0),
+                EXIT,
+            ],
+            leak(1),
+        ),
+        (vec![stx(Size::W, 10, -8, 10), mov(0, 0), EXIT], leak(0)),
+    ] {
+        check_leaks(&program, read(), true).expect("a loader may see addresses");
+        assert_eq!(check_leaks(&program, read(), false).err(), refused);
+    }
+}
+
 #[test]
 fn a_slot_written_on_only_one_path_is_not_initialised_after_the_merge() {
     // A byte is initialised only where it is initialised on *every* path — the
@@ -1452,6 +1531,18 @@ fn a_packed_context_admits_aligned_narrow_loads() {
             .unwrap_or_else(|e| panic!("{size:?} at {off}: {e:?}"));
     }
     check_ctx(&[ldx(Size::Dw, 0, 1, 8), EXIT], PACKED).expect("whole word");
+}
+
+#[test]
+fn the_context_bytes_a_program_loads_are_told() {
+    // `prog->aux->max_ctx_offset`.
+    let one = check_ctx(&[ldx(Size::W, 0, 1, 12), EXIT], PACKED).expect("one load");
+    assert_eq!(one.ctx_reads, 12..16);
+    let two = [ldx(Size::B, 0, 1, 9), ldx(Size::H, 0, 1, 2), EXIT];
+    let two = check_ctx(&two, PACKED).expect("two loads");
+    assert_eq!(two.ctx_reads, 2..10);
+    let none = check_ctx(&[mov(0, 0), EXIT], PACKED).expect("no load");
+    assert!(none.ctx_reads.is_empty());
 }
 
 #[test]
@@ -3561,6 +3652,7 @@ fn every_program_the_verifier_accepts_runs_without_an_out_of_bounds_access() {
             kfuncs: &[],
             maps: &[],
             objects: &[],
+            allow_ptr_leaks: true,
         }) else {
             continue;
         };
@@ -3695,6 +3787,7 @@ fn a_verified_variable_frame_access_is_safe_for_every_index_it_admits() {
             kfuncs: &[],
             maps: &[],
             objects: &[],
+            allow_ptr_leaks: true,
         }) else {
             continue;
         };
@@ -3917,6 +4010,7 @@ fn verify_typed_field_with_context(
         kfuncs: &kfuncs,
         maps: &[],
         objects: &objects,
+        allow_ptr_leaks: true,
     })
 }
 
@@ -3993,6 +4087,7 @@ fn verify_direct_typed_field_with_context(
         kfuncs: &[],
         maps: &[],
         objects: &objects,
+        allow_ptr_leaks: true,
     })
 }
 

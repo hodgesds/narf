@@ -61,7 +61,9 @@ impl service::ActionExecutor for PlatformExecutor {
                 // This composition site owns minting. The service/sysfs
                 // writer gets a queued acknowledgment; the retained request
                 // exposes actual completion/refusal from the async task.
-                let cap: Cap<narf_power::Power, Invoke> = Cap::bootstrap();
+                let cap: Cap<narf_power::Power, Invoke> =
+                    Cap::bootstrap_with(&crate::creator::creator())
+                        .expect("creator-gated mint (#1538)");
                 let _ = schedule_sleep(action, cap);
             }
             PowerAction::PowerOff => {

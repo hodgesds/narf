@@ -24,7 +24,7 @@
 //! - OSDev Wiki, "FAT" (algorithmic descriptions only — no code copied).
 //!   <https://wiki.osdev.org/FAT>
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -32,15 +32,18 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_block::{BlockDevice, BlockError, BlockOp, BlockRequest, QosHint};
 use narf_capabilities::{Cap, Read, Write};
 use narf_driver_runtime::DomainId;
-use narf_filesystem::{DirOps, FsError, FsInstance};
+use narf_filesystem::writeback::{BackingDevInfo, InodeWritebackOps, LateInodes, WritebackControl};
+use narf_filesystem::{DirOps, FsError, FsFuture, FsInstance, WallNs};
 use narf_io::{alloc_coherent, register_with_cap, resolve_cap, unregister, DmaBuffer};
 use narf_lib::mutex::Mutex;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::bpb::{Bpb, Fat32ExtBpb};
+use super::dir::{DirEntry as RawDirEntry, FatTimes};
 use super::fat::VolumeState;
 use super::fatent::FatState;
 use super::fsinfo::FsInfo;
+use super::node::{read_dir_entry, write_dir_entry};
 use super::FatVersion;
 
 /// Bytes of the per-volume DMA buffer, the largest single data or FAT
@@ -196,6 +199,11 @@ pub struct FatVolume<B: BlockDevice> {
     /// observes either the pre- or the post-write sector, both
     /// valid linearisable snapshots.
     pub(crate) rmw: Mutex<()>,
+    /// Held while names come and go and while one is looked up
+    /// (`msdos_sb_info::s_lock`): two that are made at once get slots of their
+    /// own, and a slot keeps its file until its node knows the locator. Taken
+    /// ahead of `rmw`.
+    pub(crate) names: Mutex<()>,
     /// The FAT sector cache and allocator state (`fatent.rs`), Linux's
     /// `lock_fat`. Every FAT entry read or change goes through it, so FAT
     /// entry read-modify-writes are serialised here rather than by `rmw`.
@@ -266,6 +274,14 @@ pub struct FatVolume<B: BlockDevice> {
     /// [`EntryLocator`]). Weak for the same reason as `mmap_anchors`:
     /// a file no open node references gives its locator up.
     entry_locators: IrqSafeSpinLock<BTreeMap<u64, Weak<EntryLocator>>>,
+    /// Files whose times are not written yet, each kept until they are
+    /// (`mark_inode_dirty`).
+    dirty_times: IrqSafeSpinLock<VecDeque<Arc<EntryLocator>>>,
+    /// Held to take one of them and write it, so that a sync waits for the one
+    /// that the flusher has. Taken ahead of `rmw`.
+    times_writer: Mutex<()>,
+    /// Has the flusher write them.
+    late_inodes: LateInodes,
 }
 
 /// Boot-global source of generation epochs (#732). A generation is
@@ -364,26 +380,55 @@ pub struct MmapAnchor {
 /// detach it (sync then no-ops, as for the root), and slot reuse can
 /// never resurrect it — a later tenant mints its own locator because
 /// rename / unlink remove the old key from the volume table first.
+///
+/// It has the file's times as well, which one open node has to see change by
+/// another, and by a read that nothing is written for yet.
 #[derive(Debug)]
 pub struct EntryLocator {
-    slot: IrqSafeSpinLock<Option<(u64, usize)>>,
+    state: IrqSafeSpinLock<LocatorState>,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct LocatorState {
+    slot: Option<(u64, usize)>,
+    times: FatTimes,
+    /// The entry does not have the times yet.
+    dirty: bool,
+    /// It is in [`FatVolume::dirty_times`].
+    queued: bool,
 }
 
 impl EntryLocator {
-    fn new(slot: (u64, usize)) -> Self {
+    fn new(slot: (u64, usize), times: FatTimes) -> Self {
         Self {
-            slot: IrqSafeSpinLock::new(Some(slot)),
+            state: IrqSafeSpinLock::new(LocatorState {
+                slot: Some(slot),
+                times,
+                dirty: false,
+                queued: false,
+            }),
         }
     }
 
     /// The entry's current position, or `None` once the entry has
     /// been unlinked out from under the open nodes.
     pub fn get(&self) -> Option<(u64, usize)> {
-        *self.slot.lock()
+        self.state.lock().slot
     }
 
     fn set(&self, slot: Option<(u64, usize)>) {
-        *self.slot.lock() = slot;
+        self.state.lock().slot = slot;
+    }
+
+    pub fn times(&self) -> FatTimes {
+        self.state.lock().times
+    }
+
+    /// The times for an entry that is about to be written.
+    fn take_times(&self) -> FatTimes {
+        let mut state = self.state.lock();
+        state.dirty = false;
+        state.times
     }
 }
 
@@ -535,7 +580,8 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
             fsinfo.map(|info: FsInfo| (info.free_count, info.nxt_free)),
         );
 
-        let volume = Arc::new_cyclic(|self_weak| FatVolume {
+        let dev = narf_filesystem::inode_id::alloc_anon_dev();
+        let volume = Arc::new_cyclic(|self_weak: &Weak<Self>| FatVolume {
             device,
             bpb,
             fat32_ext,
@@ -545,9 +591,10 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
             self_weak: self_weak.clone(),
             io: Mutex::new(io),
             rmw: Mutex::new(()),
+            names: Mutex::new(()),
             fat: Mutex::new(fat),
             chain_generation: AtomicU64::new(0),
-            dev: narf_filesystem::inode_id::alloc_anon_dev(),
+            dev,
             tz_offset_secs: opts.tz_offset_secs,
             opts,
             poisoned: AtomicBool::new(false),
@@ -557,6 +604,9 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
             cache_generations: IrqSafeSpinLock::new(CacheGenerations::new()),
             mmap_anchors: IrqSafeSpinLock::new(BTreeMap::new()),
             entry_locators: IrqSafeSpinLock::new(BTreeMap::new()),
+            dirty_times: IrqSafeSpinLock::new(VecDeque::new()),
+            times_writer: Mutex::new(()),
+            late_inodes: LateInodes::new(&alloc::format!("fat-{dev}"), self_weak.clone()),
         });
         // Linux `fat_fill_super` marks a writable volume dirty at
         // mount (`fat_set_state(sb, 1, 0)`); `fat_put_super` and
@@ -637,7 +687,9 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
     /// minted for one entry shares the one locator, so a rename is
     /// visible to all of the file's open nodes at once. Dead entries
     /// are pruned as the table grows.
-    pub fn entry_locator(&self, lba: u64, offset: usize) -> Arc<EntryLocator> {
+    ///
+    /// `times` are the entry's. A live locator may have newer ones.
+    pub fn entry_locator(&self, lba: u64, offset: usize, times: FatTimes) -> Arc<EntryLocator> {
         let key = self.entry_key(lba, offset);
         let mut locators = self.entry_locators.lock();
         if let Some(locator) = locators.get(&key).and_then(Weak::upgrade) {
@@ -646,7 +698,7 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
         if locators.len() >= 256 && locators.len().is_power_of_two() {
             locators.retain(|_, locator| locator.strong_count() != 0);
         }
-        let locator = Arc::new(EntryLocator::new((lba, offset)));
+        let locator = Arc::new(EntryLocator::new((lba, offset), times));
         locators.insert(key, Arc::downgrade(&locator));
         locator
     }
@@ -656,7 +708,8 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
     /// open nodes stamp the new slot and later lookups of the new
     /// position resolve to the same locator. No live locator (the
     /// file is not open) is a no-op — the next lookup mints one keyed
-    /// by the new position.
+    /// by the new position. The caller holds `rmw` since before the entry at
+    /// `old` went.
     pub fn move_entry_locator(&self, old: (u64, usize), new: (u64, usize)) {
         let old_key = self.entry_key(old.0, old.1);
         let new_key = self.entry_key(new.0, new.1);
@@ -671,12 +724,108 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
     /// locator so still-open nodes stop stamping metadata (their
     /// position is gone; a later tenant of the slot mints its own
     /// locator under the freed key).
-    pub fn detach_entry_locator(&self, at: (u64, usize)) {
+    ///
+    /// The file that is left gets the times of its removal, if that sets any
+    /// (`vfat_unlink`, `vfat_rmdir`). The caller holds `rmw` since before the
+    /// entry went.
+    pub fn detach_entry_locator(&self, at: (u64, usize), removed: Option<WallNs>) {
         let key = self.entry_key(at.0, at.1);
         let mut locators = self.entry_locators.lock();
         if let Some(locator) = locators.remove(&key).and_then(|w| w.upgrade()) {
             locator.set(None);
+            self.set_times(&locator, removed, removed);
         }
+    }
+
+    /// Change the times of a file, to be written later (`fat_update_time`,
+    /// `fat_truncate_time` with `mark_inode_dirty`). Those of one without an
+    /// entry have nowhere to go.
+    pub(crate) fn set_times(
+        &self,
+        locator: &Arc<EntryLocator>,
+        atime: Option<WallNs>,
+        mtime: Option<WallNs>,
+    ) {
+        {
+            let mut state = locator.state.lock();
+            let before = state.times;
+            if let Some(ns) = atime {
+                state.times.atime_ns = FatTimes::atime_of(ns, self.tz_offset_secs);
+            }
+            if let Some(ns) = mtime {
+                state.times.mtime_ns = FatTimes::mtime_of(ns, self.tz_offset_secs);
+            }
+            state.dirty |= state.times != before;
+        }
+        self.queue_times(locator);
+    }
+
+    /// Have the times written if the entry does not have them.
+    fn queue_times(&self, locator: &Arc<EntryLocator>) {
+        {
+            let mut state = locator.state.lock();
+            if !state.dirty || state.queued || state.slot.is_none() {
+                return;
+            }
+            state.queued = true;
+        }
+        self.dirty_times.lock().push_back(Arc::clone(locator));
+        self.late_inodes.mark_dirty();
+    }
+
+    /// Read-modify-write of the directory entry that `locator` is at, with the
+    /// times put into it and whatever `change` does to it. `false` if there is
+    /// no entry any more.
+    ///
+    /// The `rmw` lock serialises it (#1996): two changes of entries in one
+    /// directory sector would otherwise both read the sector as it was, and
+    /// the second write would undo the first. The entry is looked for with the
+    /// lock held, and one that is free by now belongs to nobody.
+    pub(crate) async fn update_entry(
+        &self,
+        locator: &EntryLocator,
+        change: impl FnOnce(&mut RawDirEntry),
+    ) -> Result<bool, FsError> {
+        let _rmw = self.rmw.lock().await;
+        let Some((lba, offset)) = locator.get() else {
+            return Ok(false);
+        };
+        let mut sector = vec![0u8; usize::from(self.bpb.bytes_per_sec)];
+        self.read_sector(lba, &mut sector).await?;
+        let mut entry = read_dir_entry(&sector, offset);
+        if entry.is_free() || entry.is_end() {
+            return Ok(false);
+        }
+        locator.take_times().store(&mut entry, self.tz_offset_secs);
+        change(&mut entry);
+        write_dir_entry(&mut sector, offset, &entry);
+        self.write_sector(lba, &sector).await?;
+        Ok(true)
+    }
+
+    /// Write the times that wait (`fat_write_inode`). The first error is
+    /// returned after all of them had their turn; what could not be written is
+    /// not tried again, as in Linux.
+    async fn write_dirty_times(&self) -> Result<(), FsError> {
+        let mut result = Ok(());
+        // Those that come while this runs are for the next time.
+        let waiting = self.dirty_times.lock().len();
+        for _ in 0..=waiting {
+            let _writer = self.times_writer.lock().await;
+            let Some(locator) = self.dirty_times.lock().pop_front() else {
+                break;
+            };
+            let dirty = {
+                let mut state = locator.state.lock();
+                state.queued = false;
+                state.dirty
+            };
+            if dirty {
+                let written = self.update_entry(&locator, |_| {}).await;
+                result = result.and(written.map(|_| ()));
+            }
+        }
+        result
     }
 
     pub fn first_data_sector(&self) -> u32 {
@@ -1077,6 +1226,12 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
     /// data and directory write was submitted, and completed, before the
     /// operation that issued it returned, so the flush covers them too.
     pub async fn sync(&self) -> Result<(), FsError> {
+        let times = self.write_dirty_times().await;
+        self.commit().await.and(times)
+    }
+
+    /// [`Self::sync`] for what names no file: times that wait go on waiting.
+    pub(crate) async fn commit(&self) -> Result<(), FsError> {
         let result = async {
             self.writeback_fat().await?;
             self.flush_fsinfo().await?;
@@ -1119,7 +1274,22 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
     }
 }
 
+impl<B: BlockDevice + 'static> InodeWritebackOps for FatVolume<B> {
+    /// Data is written through.
+    fn writepages<'a>(&'a self, _wbc: &'a mut WritebackControl) -> FsFuture<'a, ()> {
+        alloc::boxed::Box::pin(async { Ok(()) })
+    }
+
+    fn write_inode<'a>(&'a self, _wbc: &'a WritebackControl) -> FsFuture<'a, ()> {
+        alloc::boxed::Box::pin(self.write_dirty_times())
+    }
+}
+
 impl<B: BlockDevice + 'static> FsInstance for FatVolume<B> {
+    fn bdi(&self) -> Option<Arc<BackingDevInfo>> {
+        Some(self.late_inodes.bdi())
+    }
+
     /// Root policies keep FAT read-only except the root disk's verified ESP
     /// under `root-rw` and a `narf.esp_rw=` ESP under `root-ro`. ESP
     /// designation precedes mounting. Report the state so

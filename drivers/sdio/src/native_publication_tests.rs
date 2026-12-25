@@ -39,7 +39,8 @@ fn smoke_sdhci_native_mmio_publication_scope_preserves_actual_cap_and_terminal_l
                 cfg_phys: physical,
             },
         };
-        let authority = Cap::<BusDeviceCap, Write>::bootstrap();
+        let authority = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let mut io = Mmio {
             region: MmioRegion {
                 phys: narf_memory::PhysAddr::new(0),

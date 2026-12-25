@@ -129,6 +129,14 @@ pub struct Program<'a> {
     /// Rust-native layouts of typed objects this program may inspect through
     /// mediated tracing kfuncs.
     pub objects: &'a [ObjectDesc<'a>],
+    /// Whether the program may hand on the address in a pointer (Linux
+    /// `env->allow_ptr_leaks`, for a loader with `CAP_PERFMON`). Without it, a
+    /// spilled pointer stays one: it is no data for a kfunc, no part of it is
+    /// loaded or replaced, and it is stored nowhere but on the stack.
+    ///
+    /// // LINUX-GAP: that goes for the values that the analysis has as pointers.
+    /// Linux refuses more of the arithmetic (`adjust_reg_min_max_vals`).
+    pub allow_ptr_leaks: bool,
 }
 
 /// One readable field in a Rust-native typed object descriptor.
@@ -310,6 +318,10 @@ pub struct VerifiedProgram {
     /// from [`Self::bare_access_sites`] so the JIT does not lower one as a bare
     /// dereference of the wrapper.
     pub typed_load_sites: Vec<TypedLoadSite>,
+    /// The bytes of the context between the first and the last that a direct
+    /// load reads (Linux `prog->aux->max_ctx_offset` is the end); empty when
+    /// none does.
+    pub ctx_reads: core::ops::Range<u32>,
     /// Subprogram boundaries and stack usage.
     pub subprogs: Vec<SubprogInfo>,
     /// Whether the program touches an arena, and so needs the arena base
@@ -410,6 +422,9 @@ pub enum VerifyError {
     WriteToReadOnly { at: u32 },
     /// A read of stack bytes nothing has written.
     UninitStack { at: u32, off: i64 },
+    /// The address in a pointer would become data, in a program without
+    /// [`Program::allow_ptr_leaks`].
+    PointerLeak { at: u32 },
     /// The static call graph contains a cycle. Fuel bounds a program's *work*,
     /// not its stack, so recursion has no bound this verifier can compute.
     Recursion { at: u32 },

@@ -107,7 +107,11 @@ struct AdminSource {
 /// can operate only on `lo`, which has ifindex 1 and is always up. The Linux
 /// syscall ABI never accepts a serialized admin handle.
 pub fn initial_loopback_admin() -> AdminHandle {
-    AdminHandle::new(Cap::<AdminCap, Invoke>::bootstrap(), String::from("lo"))
+    AdminHandle::new(
+        Cap::<AdminCap, Invoke>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
+        String::from("lo"),
+    )
 }
 
 /// Kernel-held administrative handles, one per interface name, minted on
@@ -135,7 +139,11 @@ pub fn kernel_admin(iface: &str) -> Option<AdminHandle> {
     let minted = if iface == "lo" {
         initial_loopback_admin()
     } else {
-        AdminHandle::new(Cap::<AdminCap, Invoke>::bootstrap(), String::from(iface))
+        AdminHandle::new(
+            Cap::<AdminCap, Invoke>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
+            String::from(iface),
+        )
     };
     Some(
         KERNEL_ADMIN
@@ -166,6 +174,48 @@ pub struct AdminIpv4Route {
     pub table: u8,
     /// `rtm_protocol` of the request.
     pub protocol: u8,
+    /// `rtm_tos`: the type of service the route is for, 0 for any.
+    pub tos: u8,
+    /// RTNH_F_ONLINK: the gateway is on the link whatever the routes say.
+    pub onlink: bool,
+}
+
+/// The attributes an RTM_DELROUTE names an IPv4 route of an interface by
+/// (`fib_table_delete`). `None`, and protocol 0, match any.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AdminIpv4RouteKey {
+    pub dst: [u8; 4],
+    pub prefix_len: u8,
+    pub table: u8,
+    pub tos: u8,
+    pub metric: Option<u32>,
+    pub gateway: Option<[u8; 4]>,
+    pub protocol: u8,
+    pub scope: Option<u8>,
+    pub preferred_src: Option<[u8; 4]>,
+}
+
+impl AdminIpv4RouteKey {
+    pub(crate) fn prefix(&self) -> crate::route::Ipv4Net {
+        crate::route::Ipv4Net {
+            addr: crate::ipv4::Ipv4Addr(self.dst),
+            prefix_len: self.prefix_len,
+        }
+    }
+
+    /// What it asks of the routes to [`Self::prefix`] out of `iface`, or of any
+    /// device.
+    pub(crate) fn of_device<'a>(&self, iface: Option<&'a str>) -> crate::route::RouteMatch<'a> {
+        crate::route::RouteMatch {
+            iface,
+            metric: self.metric,
+            gateway: self.gateway.map(crate::ipv4::Ipv4Addr),
+            protocol: self.protocol,
+            tos: self.tos,
+            scope: self.scope,
+            preferred_src: self.preferred_src.map(crate::ipv4::Ipv4Addr),
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -178,6 +228,17 @@ pub struct AdminIpv6Route {
     pub protocol: u8,
     /// RTA_PREF, already reduced to a valid preference.
     pub pref: u8,
+}
+
+/// The attributes an RTM_DELROUTE names an IPv6 route of an interface by
+/// (`ip6_route_del`). No gateway, metric 0 and protocol 0 are any.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AdminIpv6RouteKey {
+    pub dst: [u8; 16],
+    pub prefix_len: u8,
+    pub gateway: Option<[u8; 16]>,
+    pub metric: u32,
+    pub protocol: u8,
 }
 
 impl AdminHandle {
@@ -313,15 +374,17 @@ impl AdminHandle {
     }
 
     pub fn add_ipv4(&self, addr: [u8; 4], prefix_len: u8) -> Result<(), AdminError> {
-        self.add_ipv4_flags(addr, prefix_len, 0)
+        self.add_ipv4_flags(addr, addr, prefix_len, 0)
     }
 
-    /// [`Self::add_ipv4`] with the request's IFA_F_* flags. IFA_F_NOPREFIXROUTE
-    /// (0x200) adds the address without the kernel's prefix route
-    /// (`fib_add_ifaddr`).
+    /// [`Self::add_ipv4`] with the request's IFA_F_* flags and `peer`, the other
+    /// end of the link (IFA_ADDRESS; `addr` itself where there is none).
+    /// IFA_F_NOPREFIXROUTE (0x200) adds the address without the kernel's prefix
+    /// route (`fib_add_ifaddr`).
     pub fn add_ipv4_flags(
         &self,
         addr: [u8; 4],
+        peer: [u8; 4],
         prefix_len: u8,
         ifa_flags: u32,
     ) -> Result<(), AdminError> {
@@ -330,12 +393,14 @@ impl AdminHandle {
         if prefix_len > 32 {
             return Err(AdminError::InvalidPrefix);
         }
-        crate::iface::add_addr_with(
+        crate::iface::add_peer_addr(
             &self.iface_name,
             addr,
+            peer,
             prefix_len,
             ifa_flags & IFA_F_NOPREFIXROUTE == 0,
         );
+        crate::route::address_added(&self.iface_name);
         Ok(())
     }
 
@@ -348,6 +413,7 @@ impl AdminHandle {
         }
         let dev = crate::iface::lookup(&self.iface_name).ok_or(AdminError::NoIface)?;
         crate::iface::set_primary_ipv4(&dev, addr, prefix_len);
+        crate::route::address_added(&self.iface_name);
         Ok(())
     }
 
@@ -394,13 +460,23 @@ impl AdminHandle {
         Ok(())
     }
 
-    pub fn add_ipv4_route(&self, route: AdminIpv4Route) -> Result<(), AdminError> {
+    /// Add a route as an RTM_NEWROUTE with the flags `nlflags` (NLM_F_CREATE,
+    /// NLM_F_EXCL, NLM_F_REPLACE, NLM_F_APPEND) does. What the table refuses is
+    /// [`AdminError::DeviceError`] with its errno (`fib_table_insert`). Only
+    /// with `any_iface`, which is for CAP_NET_ADMIN over the namespace, does
+    /// NLM_F_REPLACE take away a route out of another interface.
+    pub fn add_ipv4_route(
+        &self,
+        route: AdminIpv4Route,
+        nlflags: u16,
+        any_iface: bool,
+    ) -> Result<(), AdminError> {
         self.check_live()?;
         if route.prefix_len > 32 {
             return Err(AdminError::InvalidPrefix);
         }
         let iface = crate::iface::lookup(&self.iface_name).ok_or(AdminError::NoIface)?;
-        crate::route::route_add(crate::route::Route {
+        let new = crate::route::Route {
             net_ns_id: iface.net_ns_id,
             dst: crate::route::Ipv4Net {
                 addr: crate::ipv4::Ipv4Addr(route.dst),
@@ -413,64 +489,52 @@ impl AdminHandle {
             scope: route.scope,
             table: route.table,
             protocol: route.protocol,
-        });
+        };
+        let alias = crate::route::FibAlias {
+            tos: route.tos,
+            // `fib_check_nh`.
+            linkdown: iface.no_carrier(),
+            onlink: route.onlink,
+            ..new.into()
+        };
+        crate::route::table_insert(alias, nlflags, any_iface).map_err(AdminError::DeviceError)?;
+        crate::route::recheck_device(&iface);
         Ok(())
     }
 
-    pub fn del_ipv4_route(
-        &self,
-        dst: [u8; 4],
-        prefix_len: u8,
-        table: u8,
-    ) -> Result<(), AdminError> {
-        self.del_ipv4_route_matching(dst, prefix_len, table, None, None, 0)
-            .map(|_| ())
-    }
-
-    /// `fib_table_delete` on this interface: remove the first route at
-    /// `dst/prefix_len` in `table` whose metric, gateway and protocol match
-    /// those given (`None`/0 match anything). `Ok(false)` when none did.
-    pub fn del_ipv4_route_matching(
-        &self,
-        dst: [u8; 4],
-        prefix_len: u8,
-        table: u8,
-        metric: Option<u32>,
-        gateway: Option<[u8; 4]>,
-        protocol: u8,
-    ) -> Result<bool, AdminError> {
+    /// `fib_table_delete` on this interface: remove the first route that `key`
+    /// names. `Ok(false)` when there was none.
+    pub fn del_ipv4_route(&self, key: AdminIpv4RouteKey) -> Result<bool, AdminError> {
         self.check_live()?;
-        if prefix_len > 32 {
+        if key.prefix_len > 32 {
             return Err(AdminError::InvalidPrefix);
         }
         let iface = crate::iface::lookup(&self.iface_name).ok_or(AdminError::NoIface)?;
         Ok(crate::route::route_delete_matching_in(
             iface.net_ns_id,
-            crate::route::Ipv4Net {
-                addr: crate::ipv4::Ipv4Addr(dst),
-                prefix_len,
-            },
-            table,
-            crate::route::RouteMatch {
-                iface: Some(&self.iface_name),
-                metric,
-                gateway: gateway.map(crate::ipv4::Ipv4Addr),
-                protocol,
-            },
+            key.prefix(),
+            key.table,
+            key.of_device(Some(&self.iface_name)),
         ))
     }
 
-    pub fn add_ipv6_route(&self, route: AdminIpv6Route) -> Result<(), AdminError> {
+    /// Add a route as an RTM_NEWROUTE with the flags `nlflags` does
+    /// (`fib6_add_rt2node`). Errors and `any_iface` are as for
+    /// [`Self::add_ipv4_route`].
+    pub fn add_ipv6_route(
+        &self,
+        route: AdminIpv6Route,
+        nlflags: u16,
+        any_iface: bool,
+    ) -> Result<(), AdminError> {
         self.check_live()?;
         if route.prefix_len > 128 {
             return Err(AdminError::InvalidPrefix);
         }
-        if crate::iface::lookup(&self.iface_name).is_none() {
-            return Err(AdminError::NoIface);
-        }
+        let iface = crate::iface::lookup(&self.iface_name).ok_or(AdminError::NoIface)?;
         // `ip6_route_info_create`: no RTA_PRIORITY is IP6_RT_PRIO_USER and
         // RTPROT_UNSPEC is RTPROT_BOOT.
-        crate::ipv6::route::add(crate::ipv6::route::Route {
+        let new = crate::ipv6::route::Route {
             prefix: route.dst,
             prefix_len: route.prefix_len,
             gateway: route.gateway,
@@ -487,17 +551,38 @@ impl AdminHandle {
                 route.protocol
             },
             pref: route.pref,
-        });
-        Ok(())
+        };
+        crate::ipv6::route::insert_in(iface.net_ns_id, new, nlflags, any_iface)
+            .map_err(AdminError::DeviceError)
     }
 
-    pub fn del_ipv6_route(&self, dst: [u8; 16], prefix_len: u8) -> Result<(), AdminError> {
+    /// `ip6_route_del` on this interface: remove the first route that `key`
+    /// names, and those that share its packets if `key` names no gateway, out
+    /// of other interfaces too with `any_iface`. `Ok(false)` when there was
+    /// none.
+    pub fn del_ipv6_route(
+        &self,
+        key: AdminIpv6RouteKey,
+        any_iface: bool,
+    ) -> Result<bool, AdminError> {
         self.check_live()?;
-        if prefix_len > 128 {
+        if key.prefix_len > 128 {
             return Err(AdminError::InvalidPrefix);
         }
-        crate::ipv6::route::remove(&dst, prefix_len, &self.iface_name);
-        Ok(())
+        let iface = crate::iface::lookup(&self.iface_name).ok_or(AdminError::NoIface)?;
+        let which = crate::ipv6::route::RouteKey {
+            prefix: key.dst,
+            prefix_len: key.prefix_len,
+            iface: Some(&self.iface_name),
+            gateway: key.gateway,
+            metric: key.metric,
+            protocol: key.protocol,
+        };
+        Ok(crate::ipv6::route::delete_in(
+            iface.net_ns_id,
+            &which,
+            any_iface,
+        ))
     }
 
     pub fn set_ipv4_neighbor(&self, ip: [u8; 4], mac: [u8; 6]) -> Result<(), AdminError> {
@@ -636,7 +721,8 @@ impl narf_capabilities::CapOp<NetIface, Write> for DelegatedAdminIdentity<'_> {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum AdminError {
-    /// Positive Linux errno from the device's hardware control callback.
+    /// Positive Linux errno from the device's hardware control callback, or
+    /// from the routing table.
     DeviceError(i32),
     AuthorityRevoked,
     NoIface,
@@ -726,7 +812,8 @@ impl narf_capabilities::CapOp<NetIface, Write> for InterfaceControl {
                 }
                 Some(StackAttachReply {
                     admin: AdminHandle {
-                        cap: Cap::<AdminCap, Invoke>::bootstrap(),
+                        cap: Cap::<AdminCap, Invoke>::bootstrap_with(&crate::creator::creator())
+                            .expect("creator-gated mint (#1538)"),
                         iface_name: String::from(iface.name()),
                         source: Some(AdminSource {
                             attach: self.0,

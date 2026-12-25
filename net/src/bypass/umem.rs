@@ -171,7 +171,8 @@ impl Umem {
             .map_err(|_| UmemError::NoMemory)?;
         let base_phys = buf.dma_addr().raw();
         let base_virt = buf.as_ptr() as u64;
-        let cap = Cap::<UmemRegion, Invoke>::bootstrap();
+        let cap = Cap::<UmemRegion, Invoke>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         Ok(Arc::new(Self {
             desc: UmemDesc {
                 base_phys,

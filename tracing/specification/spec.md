@@ -87,6 +87,9 @@ pub fn remove_probe(p: Probe);
 
 pub fn install_probe_observer(observer: fn(u32, ProbeArgs));
 pub fn install_event_observer(observer: fn(u64, &[u8]));
+/// x86_64: told of the address, the old and the new bytes before `arm` or
+/// `disarm` patches a probe site.
+pub fn install_text_poke_observer(observer: fn(u64, &[u8], &[u8]));
 pub fn register_named_probe(name: &'static str) -> Result<u32, NamedProbeError>;
 pub fn named_probe_id(name: &str) -> Option<u32>;
 pub fn fire(probe_id: u32, args: ProbeArgs);
@@ -128,7 +131,9 @@ object dereference remains rejected. See `bpf/specification/spec.md` §3.14.
 
 `register_named_probe` is the cold-path bridge from Linux's flat raw-tracepoint
 name namespace to NARF's dispatch IDs. A site registers once, retains the
-returned ID, and fires by ID, so lookup adds no hot-path work. Names are
+returned ID, and fires by ID, so lookup adds no hot-path work. The ids start at
+`dispatch::FIRST_PROBE_ID` (0x1_0000), above the 16-bit ones that Linux gives its
+tracepoints (`narf_lib::tracepoint`). Names are
 non-empty, NUL-free, at most 127 bytes, and kernel-wide unique; the registry is
 bounded to 256 sites. Static `probe!` metadata is not automatically registered:
 only a site wired to call `dispatch::fire` may resolve successfully.

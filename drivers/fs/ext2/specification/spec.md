@@ -21,9 +21,10 @@ NARF.
 ## 2. Assumptions
 
 - The underlying block device exposes a `BlockDevice` whose
-  `logical_block_size()` divides 1024. (The ext2 superblock starts at
+  `logical_block_size()` is a power of two no larger than the
+  filesystem's block, else the mount is `EINVAL`. (The ext2 superblock starts at
   byte 1024; with a 512-byte LBS the superblock sits at LBA 2; with a
-  1024-byte or 4096-byte LBS it sits at LBA 1 or LBA 0 respectively.)
+  1024-byte LBS it sits at LBA 1, and with a larger one inside LBA 0.)
 - The VFS wrapper handles path resolution and capability derivation.
 - Variable-size metadata and data buffers use heap `Vec<u8>` slices copied
   through the volume's registered cap-bound `DmaBuffer`. Fixed 1024-byte
@@ -76,7 +77,9 @@ Per-node ops live on `Ext2Node`, which implements both `FileOps` and
 
 Pathname Unix sockets are created with an `S_IFSOCK` inode, their creator's
 filesystem ownership and permissions, and an `EXT2_FT_SOCK` directory entry
-on filetype-enabled volumes. The inode supports chmod and unlink.
+on filetype-enabled volumes. The inode supports chmod and unlink. `mknod` makes
+FIFOs and sockets, born with their owner and mode; a character or block device
+is `Unsupported` (Linux `ext4_mknod` makes those too).
 
 FITRIM (`fstrim`, #1166) is the first discard caller: `Ext2Volume::fitrim`
 scans the block bitmaps for free blocks in the requested byte range,
@@ -190,7 +193,9 @@ A device without `BlockFeature::Discard` fails the ioctl with
   asynchronous cache-fill future; the common FileOps fault bridge parks the
   caller on that fill's waker and retries after publication, never
   spin-polling a folio owned by another task. `fsync` writes back dirty pages
-  and flushes the device cache. `truncate` first publishes the smaller size
+  and flushes the device cache. `truncate` first brings the page that holds the
+  new end into the cache and keeps it there, waiting for memory if need be; if
+  that fails, the file stays as it was. It then publishes the smaller size
   and revokes every mapped page wholly beyond it, then zeroes the new last
   block's tail in the cache and on the device (`block_truncate_page`): with
   a journal as ordered data of the running transaction, which a shrinking
@@ -447,7 +452,10 @@ A device without `BlockFeature::Discard` fails the ioctl with
   (`ext4_find_dest_de`). `RENAME_NOREPLACE` is decided the same way, by
   `dir_rename` under the lock: an existing new name is `AlreadyExists`
   (EEXIST), even one naming the source's inode, as `do_renameat2` refuses
-  before `vfs_rename`'s same-inode no-op.
+  before `vfs_rename`'s same-inode no-op. So are a move of a directory below
+  itself (`InvalidPath`, by the chain of ".." from the new parent), which the
+  VFS can compare as paths only, and a new parent that has been removed
+  (`NotFound`).
 - **Namespace changes keep a no-journal-safe order** (`dir_mut.rs`).
   - A new inode is written before its dirent, which is the commit. A
     failure before it clears the inode slot, then frees its data block.
@@ -563,8 +571,11 @@ A device without `BlockFeature::Discard` fails the ioctl with
     - Recovery holds at most 2^20 revoke records (ENOMEM beyond).
     - On a read-only device an `s_errno` is noted in memory only; Linux
       attempts the superblock write.
-- **Block-size flexibility.** Block size is `1024 << s_log_block_size`;
-  the driver does not hard-code 4096.
+- **Block-size flexibility.** Block size is `1024 << s_log_block_size`,
+  up to 64 KiB; the driver does not hard-code 4096. A `rec_len` of 0 or
+  0xFFFF is 65536. The `verity` and `encrypt` features take no block above
+  the page (`EINVAL`), as in Linux. Writes that touch one block take turns
+  (`BlockClaims`), so pages of one block written back at once lose nothing.
 - **Damaged-group containment.** Allocation scans treat a checksum-invalid
   bitmap as unavailable space in that group; targeted frees still fail closed
   because silently leaking a known allocation is safer than clearing an

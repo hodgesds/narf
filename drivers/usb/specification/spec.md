@@ -171,6 +171,13 @@ also consult upstream Linux GPL sources.
   transfer may be outstanding per endpoint (isochronous
   pipeline depth 1, unlike xHCI), and stale handles fail
   closed by generation after disconnect.
+  A descriptor holds at most 16 KiB on EHCI, 4 KiB on OHCI and one
+  packet on UHCI, in whole packets. A short packet ends a bulk or
+  interrupt read, and takes a control read to its status stage, on all
+  three kinds (Linux `qtd_fill`, `td_submit_urb`, `ed_halted`,
+  `uhci_fixup_short_transfer`). A split control or bulk transfer that
+  fails without a stall or is cancelled is followed by
+  `CLEAR_TT_BUFFER` to the hub.
   An unlinked queue head, its descriptors and its transfer buffers
   stay allocated until a running controller has let go of them:
   three frame boundaries on all three kinds, on EHCI also an
@@ -242,6 +249,15 @@ also consult upstream Linux GPL sources.
   a deadline or a controller error runs a full cycle. A cycle does not
   park while a root port or a hub port still has an attempt to make.
   System resume kicks every supervisor (Linux `hub_activate(HUB_RESUME)`).
+- Which CPU: supervisors, class pumps without completions of their own and
+  module requests run on any CPU. The slot table lock is waited for when
+  another CPU holds it; `NotReady` from it means a controller reset only.
+  Tasks that take completions off a controller for a class (the receive,
+  status and notification pumps of the USB network drivers and the module
+  datapath's pump) go through `giveback::spawn_giveback`: they run on the
+  CPU that the controller's interrupt is delivered to and follow it, as
+  Linux gives URBs back from `system_bh_wq` on that CPU. A controller that
+  is polled keeps them on the boot CPU, so frames stay in order.
 - Runtime suspend dispatch is
   `class_registry::dispatch_suspend(controller, hub_slot, port)`;
   `UsbSuspendFn` receives the same three coordinates. r8152, CDC-NCM,
@@ -662,7 +678,9 @@ also consult upstream Linux GPL sources.
   or TRB publication. Dropping a token or compatibility `bulk_in/out` future,
   and timeout/error returns, do not cancel or release that ownership. A second
   submission fails before touching the scratch page or ring. Recovery requires
-  an explicit stop/drain/reset contract. `USBDevice::stop_bulk(token)` is the
+  an explicit stop/drain/reset contract. `USBDevice::retire_bulk(token)` takes
+  a bulk or interrupt TD back whether its endpoint runs or has halted, and
+  waits for others' use of the slot. `USBDevice::stop_bulk(token)` is the
   one-shot non-stream bulk cancellation path: it reserves slot configuration
   and the endpoint before awaiting Stop Endpoint and Set TR Dequeue Pointer.
   Both commands require their exact originating TRB/slot Success completion;
@@ -824,6 +842,41 @@ also consult upstream Linux GPL sources.
   and Enable command waits match originating command pointers. Evaluate
   Context also retains its Input Context across error/cancellation. EP0 Link
   initialization follows zeroing so the ring can wrap.
+- `asix` drives the ASIX USB 2.0 Ethernet adapters of Linux's `asix`
+  module: AX88172, AX88772 / A / B / C, AX88172A and AX88178, by the 39
+  ids of its table. It is a derived work of Linux v6.8 `asix_devices.c`,
+  `asix_common.c`, `ax88172a.c` and `usbnet.c`, with the parts of phylib
+  and `mii.c` they rest on (`src/asix/phy.rs`, DP83TD510E 10BASE-T1L
+  included). `asix::register()` adds it to the class registry;
+  `asix::detach_all(controller)` drops the adapters of a controller that
+  is reset.
+  - **Tasks.** One task owns the chip: every register access, link
+    change, filter, address and `ethtool` request goes through it, so
+    endpoint 0 has one user. Two more move received and sent frames, one
+    transfer at a time on each endpoint, and a fourth listens to the
+    status endpoint where there is one.
+  - **Configuration.** `DeviceControl::configure` checks the change and
+    returns; the chip's task carries it out. MTUs whose frames are a
+    whole number of packets are refused, as `usbnet_change_mtu` does.
+    The AX88178 takes an MTU of up to 16366, the others 1500.
+    Transfers longer than the 4096 bytes a controller takes at once go
+    out and come in as several.
+  - **Trouble.** A stalled endpoint is cleared. More than 20
+    failures among 30 received transfers make the receiving pause. A
+    transmit that takes five seconds is stopped and its queue dropped. An
+    interface that does not come up is opened again every second.
+  - **ethtool.** Link settings, pause frames, Wake-on-LAN (magic packet,
+    link change), the EEPROM (read and write, magic `0xdeadbeef`) and,
+    where phylink runs the PHY, Linux's seven self-tests.
+  - **Differences from Linux.** `ax88172_link_reset` clears the
+    full-duplex bit at half duplex, where Linux sets every other bit.
+    The AX88178's jumbo frames are measured with all 16 bits of the
+    length field. The AX88172A gets a random address when its own is
+    invalid, and the HG20F9 stops its PHY on close, like the others. Every
+    chip is opened anew on resume. A frame sent without a link is
+    dropped. The hub does not suspend the port of a bound adapter.
+  - Tests (`drivers/usb/asix`) run it against an adapter in software;
+    QEMU emulates none.
 - `Xhci::reset_endpoint(slot, generation, dci)` recovers a halted endpoint
   (DCI 1 and bulk DCIs; interrupt/isochronous are refused). Under the slot's
   configuration claim it quarantines the endpoint's retained TD (the EP0
@@ -935,6 +988,15 @@ also consult upstream Linux GPL sources.
   `module_usb_token(controller, slot)` (tag `0x55` in bits 63:56,
   controller in 15:8, slot in 7:0; opaque to the module). 0 claims the
   device; any negative errno tries the next entry.
+- A class driver's asynchronous bind goes through
+  `class_registry::spawn_probe`. Detach of a slot, on every path, first waits
+  in `wait_for_probes` until no bind of that slot runs, and the wholesale
+  detach until none of the controller does, as `device_lock` keeps probe and
+  disconnect of an interface apart in Linux. So a bind cannot publish an
+  interface that its detach has already passed. While a supervisor waits for
+  the bind of one slot it resumes and pumps the controller's other devices
+  (`enumeration_wait::run`), so a keyboard works on while the bind of an
+  unplugged adapter runs into its deadlines.
 - Module datapath (`module_datapath`, the `narf_bus::module_usb::Datapath`
   backend behind the `narf_usb_*` kernel-ABI exports, installed with the
   registration host):
@@ -960,7 +1022,11 @@ also consult upstream Linux GPL sources.
     completion (`-EBUSY`). Retirement stops posted bulk TDs the same way
     and never calls module text.
   - Completion callbacks run outside every datapath lock, only through
-    `call_module_usb_callback`.
+    `call_module_usb_callback`. A completion task records the result, then
+    takes the module's turn (`narf_bus::driver_match::module_upcall_turn`) for
+    the callback, as the module's pollers and interrupt tasks do, and drops
+    the callback when the context has gone meanwhile. `cancel` and the kicks
+    of a serial or video node run inside their caller and take no turn.
   - `serial_register` publishes `/dev/ttyUSB<N>` (family code 0 ch341,
     1 ftdi_sio, 2 pl2303, 3 cp210x) backed by the context: a writer's
     bytes queue in the node's TX ring and run the module's kick callback;
@@ -1642,6 +1708,9 @@ also consult upstream Linux GPL sources.
   - `UsbHidTransport` is `usbhid_output_report` (interrupt OUT, a
     leading 0 ID not sent but counted) and `usbhid_raw_request`
     (GET/SET_REPORT, with ID 0 kept in `buf[0]` and counted).
+    Interrupt-OUT reports go one at a time: the endpoint has one buffer.
+  - A device that `narf_input_driver::playstation::handles` is also given to
+    that driver (`HidDevice::bind`), beside its hidraw node.
   - Raw-bound devices stay out of idle suspend.
   - The boot-keyboard binding also registers its interface
     (`register_binder_interface`) and tees every report, so a
@@ -1805,14 +1874,14 @@ the USB download itself remains a target-silicon gate.
   whose READ CAPACITY(10) saturates at 0xFFFFFFFF escalates to READ
   CAPACITY(16); LUNs past 2 TiB use the 16-byte READ(16) / WRITE(16)
   command forms with 64-bit LBAs throughout the driver and adapter.
-  A LUN's blocks are 512, 1024, 2048 or 4096 bytes, over BOT and UAS
+  A LUN's blocks are a power of two from 512 to 65536 bytes, over BOT and UAS
   alike; zero stands for 512, and a LUN that reports any other size is
   a disk of no size that only `/dev/sg*` reaches (`sd_read_capacity`).
   A LUN that saturates READ CAPACITY(10) and refuses READ CAPACITY(16)
   has 0xFFFFFFFF for its last block.
   The driver's read/write entry points chunk arbitrary-size requests
   internally into sequential BOT commands of at most 4 KiB (also at
-  most eight logical blocks), so no caller has to split; the
+  most eight logical blocks, and one block where a block is larger), so no caller has to split; the
   `BlockDeviceSync` adapter keeps one per-device claim held for the
   entire request. This supports 16 KiB btrfs metadata on both
   512-byte and 4 KiB logical-block media without exceeding the xHCI

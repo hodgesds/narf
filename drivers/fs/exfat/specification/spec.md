@@ -35,6 +35,12 @@ clears it after a flush, unless the volume was dirty when it was mounted: it
 mounts read-write and stays dirty (Linux `vol_flags_persistent`). Every content mutation bumps the entry's
 page-cache generation before the bytes move.
 
+A rename decides under the write lock that a directory does not go below
+itself (`InvalidData`), and that nothing takes the place of a directory that it
+is in (`Busy`; an exchange `InvalidData`). exFAT has no `..`: a node keeps the
+directories above it as its lookup found them, and the volume those that moved
+since the mount (`ExfatVolume::is_within`).
+
 A mount uses only a boot sector with both signatures, no FAT geometry
 (`ExfatBootSector::is_zeroed_bpb`) and regions that fit together
 (`shifts_in_range`, `regions_in_range`); any other is `InvalidData`
@@ -42,6 +48,7 @@ A mount uses only a boot sector with both signatures, no FAT geometry
 no allocation bitmap; a bitmap too short for the clusters is `EIO`. The
 volume's sector may be larger than the device's block (up to
 4096 bytes), and all sector numbers are the volume's; a smaller one is `EIO`.
+A named mount of a device whose blocks are above 4096 bytes is `EINVAL`.
 A volume longer than its device mounts read-write. A cluster past the end of
 the device is `EIO` (`BlockError::InvalidRange`), which does not count as an
 error of the volume for `errors=`, and is never allocated: when no other is

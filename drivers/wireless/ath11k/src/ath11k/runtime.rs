@@ -678,8 +678,8 @@ pub fn set_dp_irqs_enabled(on: bool) {
 }
 
 /// Register access the runtime can move between tasks.
-pub trait RtIo: ChipIo + Send + 'static {}
-impl<T: ChipIo + Send + 'static> RtIo for T {}
+pub trait RtIo: ChipIo + Send + Sync + 'static {}
+impl<T: ChipIo + Send + Sync + 'static> RtIo for T {}
 
 /// A QMI session the runtime can move between tasks.
 pub trait RtQmi: QmiFw + Send + 'static {}

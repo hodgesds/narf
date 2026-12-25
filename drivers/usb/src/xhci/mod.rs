@@ -619,6 +619,9 @@ pub struct Xhci {
     /// don't burn `MaxSlots+1` empty slots up-front.
     devices: IrqSafeSpinLock<alloc::vec::Vec<Option<Device>>>,
     slots: IrqSafeSpinLock<bulk_owner::Slots>,
+    /// A controller reset holds `slots` for its whole length
+    /// (`lock_slots`).
+    slots_resetting: core::sync::atomic::AtomicBool,
     command_completions: IrqSafeSpinLock<completion::Commands>,
     /// Demuxed event queues populated by `xhci_isr` (and by
     /// callers when they happen to dequeue a TE not destined for
@@ -786,9 +789,9 @@ pub struct StreamEndpoint {
     owners: bulk_owner::StreamPool,
     /// Per-stream transfer rings, indexed by stream ID.
     rings: alloc::vec::Vec<DmaBuffer>,
-    /// Per-stream DMA scratch pages, indexed by stream ID: a
-    /// stream's TD stages here, so concurrent tags never share a
-    /// page.
+    /// Per-stream DMA scratch, indexed by stream ID: a stream's TD
+    /// stages here, so concurrent tags never share a page. One page
+    /// each until a stream carries a longer TD ([`MAX_STREAM_TD`]).
     dma_bufs: alloc::vec::Vec<DmaBuffer>,
     /// Per-stream producer-cycle state.
     pcs: alloc::vec::Vec<u32>,
@@ -1212,9 +1215,10 @@ impl Xhci {
     fn soft_recover(&self) -> Result<(), XhciError> {
         // Hold the reservation lock through this synchronous reset so an
         // Address Device attempt cannot publish ownership concurrently.
-        // Entry paths use try_lock: a boot-context sleep pump may poll a peer
-        // USB task here, and that peer must fail rather than spin recursively.
-        let slots = self.slots.try_lock().ok_or(XhciError::NotReady)?;
+        // Entry paths use `lock_slots`: a boot-context sleep pump may poll a
+        // peer USB task here, and that peer must fail rather than spin
+        // recursively.
+        let slots = self.lock_slots()?;
         if slots.any_reserved() || self.command_completions.lock().active() {
             return Err(XhciError::NotReady);
         }
@@ -1223,8 +1227,21 @@ impl Xhci {
         // restart completes, so no Address Device attempt or command
         // submission can publish against the half-reset controller.
         let _reservation = slots;
+        let _resetting = SlotsResetting::begin(&self.slots_resetting);
         self.stop_and_reset_hardware()?;
         self.reprogram_and_restart()
+    }
+
+    /// The slot table, for one short step (Linux takes `xhci->lock` for
+    /// it). Another CPU that holds it for such a step is waited for:
+    /// failing there would leave the caller's slot or endpoint claimed for
+    /// good. Only a controller reset holds it long, and it runs the sleep
+    /// pumps, which may poll a USB task on this very CPU: that one, and
+    /// everybody else until the reset is over, gets `NotReady`.
+    fn lock_slots(
+        &self,
+    ) -> Result<narf_lib::sync::IrqSafeSpinLockGuard<'_, bulk_owner::Slots>, XhciError> {
+        lock_unless_resetting(&self.slots, &self.slots_resetting).ok_or(XhciError::NotReady)
     }
 
     /// First half of the reset dance: halt the controller and issue
@@ -1233,7 +1250,7 @@ impl Xhci {
     /// provably performs no further DMA — that is what licenses a
     /// caller to release device DMA pages afterwards. Callers own
     /// the slot-reservation discipline: no command may be submitted
-    /// concurrently (submission try-locks the same reservation and
+    /// concurrently (submission takes the same reservation and
     /// fails while a recovery holds it).
     fn stop_and_reset_hardware(&self) -> Result<(), XhciError> {
         let mmio = &self.mmio;
@@ -1335,8 +1352,14 @@ impl Xhci {
         // CCS=1), so we mirror that here.
         *self.cmd_pcs.lock() = 1;
         *self.cmd_enqueue.lock() = 0;
-        *self.er_ccs.lock() = 1;
-        *self.er_dequeue.lock() = 0;
+        {
+            // Both halves of the event cursor change as one step: an
+            // interrupt or a waiter on another CPU may be demuxing.
+            let _publication = self.demux_publication.lock();
+            let mut dequeue = self.er_dequeue.lock();
+            *self.er_ccs.lock() = 1;
+            *dequeue = 0;
+        }
 
         // Zero the command-ring data TRBs (preserve the Link TRB at
         // slot N-1). All-zero data TRBs have cycle=0; with PCS=1 the
@@ -1482,7 +1505,8 @@ impl Xhci {
     /// invalidated — a dead but honest state; a later call may
     /// retry the whole sequence.
     pub fn recover_controller(&self) -> Result<u64, XhciError> {
-        let mut slots = self.slots.try_lock().ok_or(XhciError::NotReady)?;
+        let mut slots = self.lock_slots()?;
+        let _resetting = SlotsResetting::begin(&self.slots_resetting);
         slots.invalidate_all();
 
         self.stop_and_reset_hardware()?;
@@ -2265,6 +2289,7 @@ impl Xhci {
             }),
             devices: IrqSafeSpinLock::new(alloc::vec::Vec::new()),
             slots: IrqSafeSpinLock::new(bulk_owner::Slots::new()),
+            slots_resetting: core::sync::atomic::AtomicBool::new(false),
             command_completions: IrqSafeSpinLock::new(completion::Commands::new(CMD_RING_TRBS)),
             // Pre-allocate to MAX_DEPTH (64) so the ISR's
             // `push_back` from `demux_one_event` never grows the
@@ -3134,7 +3159,7 @@ impl Xhci {
         // Serialize publication with HCE recovery too. A nested boot pump can
         // see HCE clear before reset finishes and attempt Enable Slot; it must
         // fail without touching a ring whose indices recovery is resetting.
-        let _slots = self.slots.try_lock().ok_or(XhciError::NotReady)?;
+        let _slots = self.lock_slots()?;
         let mut enq_g = self.cmd_enqueue.lock();
         let mut pcs_g = self.cmd_pcs.lock();
         let entry = if *enq_g >= CMD_RING_TRBS - 1 {
@@ -3793,7 +3818,7 @@ impl Xhci {
             return Err(XhciError::CmdFailed(0xFD));
         }
         {
-            let mut slots = self.slots.try_lock().ok_or(XhciError::NotReady)?;
+            let mut slots = self.lock_slots()?;
             slots.retire(slot_id);
             let mut devices = self.devices.lock();
             if let Some(device) = devices
@@ -3893,7 +3918,7 @@ impl Xhci {
             return Err(XhciError::CmdFailed(0xFD));
         }
         {
-            let slots = self.slots.try_lock().ok_or(XhciError::NotReady)?;
+            let slots = self.lock_slots()?;
             if !slots.is_retired(slot_id) {
                 return Err(XhciError::NotReady);
             }
@@ -3904,7 +3929,7 @@ impl Xhci {
         // so after this drain the slot is event-quiet.
         self.drain_events();
 
-        let mut slots = self.slots.try_lock().ok_or(XhciError::NotReady)?;
+        let mut slots = self.lock_slots()?;
         // Re-check under the lock that performs the reclaim: a
         // racing reclaim of the same slot must lose here.
         if !slots.is_retired(slot_id) {
@@ -4400,9 +4425,7 @@ impl Xhci {
         }
 
         let generation = next_device_generation()?;
-        self.slots
-            .try_lock()
-            .ok_or(XhciError::NotReady)?
+        self.lock_slots()?
             .begin(slot_id, generation)
             .map_err(bulk_error)?;
         let mut claim = AddressAttempt {
@@ -4636,7 +4659,7 @@ impl Xhci {
         // Block scope: the slot-table and device-table guards must not be
         // part of this future's state across the settle await below.
         {
-            let slots = self.slots.try_lock().ok_or(XhciError::NotReady)?;
+            let slots = self.lock_slots()?;
             if !slots.matches(slot_id, generation) {
                 return Err(XhciError::NotReady);
             }
@@ -6831,7 +6854,8 @@ impl Xhci {
     /// nonzero ID posts on that stream's ring, stages in that
     /// stream's DMA page, and rings the doorbell with the stream
     /// ID. One TD per stream may be in flight; distinct streams
-    /// proceed concurrently.
+    /// proceed concurrently. A stream's TD may carry up to
+    /// [`MAX_STREAM_TD`] bytes, any other one page.
     #[allow(clippy::too_many_arguments)]
     fn begin_bulk(
         &self,
@@ -6845,13 +6869,21 @@ impl Xhci {
         new_urb: bool,
         stream: u32,
     ) -> Result<BulkToken, XhciError> {
+        let longest = if stream == 0 { 4096 } else { MAX_STREAM_TD };
         if !(2..=31).contains(&dci)
-            || length > 4096
+            || length > longest
             || (length == 0 && direction == BulkDirection::In)
             || (direction == BulkDirection::Out && data.len() != length)
         {
             return Err(XhciError::CmdFailed(0xF9));
         }
+        // Allocated before the device table is locked, and what it replaces
+        // is freed after: declared first, so dropped last.
+        let mut larger = if length > 4096 && self.stream_scratch(slot_id, dci, stream) < length {
+            Some(stream_scratch_for(length)?)
+        } else {
+            None
+        };
         let token = {
             let mut devices = self.devices.lock();
             let device = devices
@@ -6937,7 +6969,10 @@ impl Xhci {
                 } = streams;
                 let idx = stream as usize;
                 let ring = &rings[idx];
-                let dma_buf = &dma_bufs[idx];
+                let dma_buf = &mut dma_bufs[idx];
+                if larger.as_ref().map_or(dma_buf.len(), DmaBuffer::len) < length {
+                    return Err(XhciError::NoMemory);
+                }
                 let pcs = &mut pcs[idx];
                 let enq = &mut enq[idx];
                 owners
@@ -6952,10 +6987,14 @@ impl Xhci {
                         direction,
                         length,
                         || {
+                            // No TD of this stream names its buffer now.
+                            if let Some(larger) = larger.as_mut() {
+                                core::mem::swap(dma_buf, larger);
+                            }
                             // SAFETY: the stream's ownership claim is
                             // recorded before this closure; this
-                            // stream alone owns its page, and length
-                            // is <= 4096.
+                            // stream alone owns its buffer, which holds
+                            // `length` bytes (checked above).
                             unsafe {
                                 if direction == BulkDirection::In {
                                     core::ptr::write_bytes(dma_buf.cpu_mut_ptr::<u8>(), 0, length);
@@ -7010,6 +7049,17 @@ impl Xhci {
             crate::usb_sysfs_ext::count_urb(self.id, slot_id);
         }
         Ok(token)
+    }
+
+    /// Bytes stream `stream` of endpoint `dci` can stage now; 0 without one.
+    fn stream_scratch(&self, slot_id: u8, dci: u8, stream: u32) -> usize {
+        let devices = self.devices.lock();
+        devices
+            .get(usize::from(slot_id))
+            .and_then(Option::as_ref)
+            .and_then(|device| device.eps.get(usize::from(dci - 2))?.as_ref())
+            .and_then(|ep| ep.streams.as_ref()?.dma_bufs.get(stream as usize))
+            .map_or(0, DmaBuffer::len)
     }
 
     /// Post one page-sized TD of a URB its submitter has already counted
@@ -8000,6 +8050,38 @@ impl cmd_abort::Bus for CommandRingAbort<'_> {
     }
 }
 
+/// [`Xhci::slots_resetting`] for the length of a controller reset, on every
+/// way out of it. Declared after the slot-table guard, so it ends first.
+struct SlotsResetting<'a>(&'a core::sync::atomic::AtomicBool);
+impl<'a> SlotsResetting<'a> {
+    fn begin(flag: &'a core::sync::atomic::AtomicBool) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(flag)
+    }
+}
+impl Drop for SlotsResetting<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Take `lock`, waiting for a holder on another CPU; `None` while a
+/// [`SlotsResetting`] is held along with it.
+fn lock_unless_resetting<'a, T>(
+    lock: &'a IrqSafeSpinLock<T>,
+    resetting: &core::sync::atomic::AtomicBool,
+) -> Option<narf_lib::sync::IrqSafeSpinLockGuard<'a, T>> {
+    loop {
+        if let Some(guard) = lock.try_lock() {
+            return Some(guard);
+        }
+        if resetting.load(Ordering::Acquire) {
+            return None;
+        }
+        core::hint::spin_loop();
+    }
+}
+
 struct AddressAttempt<'a> {
     controller: &'a Xhci,
     slot: u8,
@@ -8139,6 +8221,22 @@ fn alloc_stream_endpoint(usable: u32, max_psa_size: u8) -> Result<StreamEndpoint
         pcs: alloc::vec![1; entries as usize],
         enq: alloc::vec![0; entries as usize],
     })
+}
+
+/// The longest TD of one stream: the most a TRB carries, and the largest
+/// logical block a disk may have. A command for such a disk has one data TD.
+const MAX_STREAM_TD: usize = 64 * 1024;
+
+/// A stream's scratch for a TD of `length` bytes, within one 64 KiB window
+/// as a TRB's buffer must be (xHCI §6.4.1).
+#[inline(never)]
+fn stream_scratch_for(length: usize) -> Result<DmaBuffer, XhciError> {
+    let buf = alloc_coherent(length.next_power_of_two(), DomainId::DRIVER_0)
+        .map_err(|_| XhciError::NoMemory)?;
+    if (buf.dma_addr().raw() as usize % MAX_STREAM_TD) + length > MAX_STREAM_TD {
+        return Err(XhciError::NoMemory);
+    }
+    Ok(buf)
 }
 
 fn enqueue_normal_on(tr: &DmaBuffer, pcs: &mut u32, enq: &mut usize, phys: u64, len: u32) -> u64 {
@@ -8491,7 +8589,8 @@ pub fn probe_platform(base: u64, len: u64) -> Result<(), narf_bus::ProbeError> {
     if CONTROLLERS.lock().iter().any(|c| c.bus_addr == device.addr) {
         return Ok(());
     }
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     // SAFETY: the DT node is the claiming driver's exclusive
     // claim and `base`/`len` are its firmware-described
     // register window.

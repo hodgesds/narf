@@ -28,7 +28,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_block::BlockDevice;
-use narf_filesystem::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat};
+use narf_filesystem::{
+    DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, NewDirAttrs, Stat,
+};
 
 use super::dir::{clear_entry, find_entry, DirEntry as MxDirEntry};
 use super::inode::{mode, Inode};
@@ -174,7 +176,7 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
         }
     }
 
-    /// Current wall-clock seconds for `i_ctime` updates, clamped to
+    /// Current wall-clock seconds (`current_time`), clamped to
     /// the on-disk u32 (0 before the clock is calibrated), as ext2's
     /// `now_secs`.
     fn now_secs() -> u32 {
@@ -184,6 +186,34 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
         } else {
             wall.secs.min(u32::MAX as i64) as u32
         }
+    }
+
+    /// `inode_set_mtime_to_ts(inode, inode_set_ctime_current(inode))`: the
+    /// data changed, or for a directory its names. The caller writes `inode`.
+    fn modified(inode: &mut Inode) {
+        inode.mtime = Self::now_secs();
+        inode.ctime = inode.mtime;
+    }
+
+    /// `generic_update_time`, for files and directories alike.
+    fn read_is_due(&self, relatime: bool) -> bool {
+        self.inode.get().is_some_and(|inode| {
+            narf_filesystem::atime::needs_update(
+                relatime,
+                inode.atime_ns().into(),
+                inode.mtime_ns().into(),
+                inode.ctime_ns().into(),
+                i128::from(Self::now_secs()) * 1_000_000_000,
+            )
+        })
+    }
+
+    async fn sync_inode(&self, data_only: bool) -> Result<(), FsError> {
+        if !data_only {
+            let _update = self.volume.lock_updates().await;
+            self.volume.write_if_read(&self.inode).await?;
+        }
+        self.volume.flush().await
     }
 
     /// Whether directory `ino` holds anything besides `.`/`..`.
@@ -290,6 +320,7 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
                 bytes.extend_from_slice(&new_entry);
             }
         }
+        Self::modified(dir_inode);
         Ok(())
     }
 
@@ -460,6 +491,7 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
                 }
                 .encode(nl, &mut old_bytes, victim_off);
                 self.volume.write_file(&mut old_dir, 0, &old_bytes).await?;
+                Self::modified(&mut old_dir);
                 self.volume.write_inode(self.ino, &old_dir).await?;
                 self.inode.store(old_dir);
             } else {
@@ -475,6 +507,8 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
                 .encode(nl, &mut new_bytes, victim_off);
                 self.volume.write_file(&mut old_dir, 0, &old_bytes).await?;
                 self.volume.write_file(&mut new_dir, 0, &new_bytes).await?;
+                Self::modified(&mut old_dir);
+                Self::modified(&mut new_dir);
                 self.volume.write_inode(self.ino, &old_dir).await?;
                 self.volume.write_inode(new_parent, &new_dir).await?;
                 self.inode.store(old_dir);
@@ -539,6 +573,7 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
             }
             clear_entry(nl, &mut old_bytes, old_off);
             self.volume.write_file(&mut old_dir, 0, &old_bytes).await?;
+            Self::modified(&mut old_dir);
             self.volume.write_inode(self.ino, &old_dir).await?;
             self.inode.store(old_dir);
         } else {
@@ -558,6 +593,8 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
                 old_dir.nlinks = old_dir.nlinks.saturating_sub(1);
                 new_dir.nlinks = new_dir.nlinks.saturating_add(1);
             }
+            Self::modified(&mut old_dir);
+            Self::modified(&mut new_dir);
             self.volume.write_inode(self.ino, &old_dir).await?;
             self.volume.write_inode(new_parent, &new_dir).await?;
             self.inode.store(old_dir);
@@ -588,6 +625,8 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
             }
             .encode(nl, &mut bytes, off);
             self.volume.write_file(&mut inode, 0, &bytes).await?;
+            // `minix_set_link`.
+            Self::modified(&mut inode);
             self.volume.write_inode(ino, &inode).await?;
         }
         Ok(())
@@ -653,9 +692,11 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
             return Err(FsError::TooManyLinks);
         }
         target.nlinks += 1;
+        target.ctime = Self::now_secs();
         self.volume.write_inode(target_ino, &target).await?;
         self.place_entry(&mut new_bytes, target_ino, new_name);
         self.volume.write_file(&mut new_dir, 0, &new_bytes).await?;
+        Self::modified(&mut new_dir);
         self.volume.write_inode(new_parent, &new_dir).await?;
         if new_parent == self.ino {
             self.inode.store(new_dir);
@@ -717,6 +758,7 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
         let mut inode = self.ensure_inode().await?;
         if let Some(ns) = atime_ns {
             inode.atime = secs(ns);
+            self.inode.forget_read();
         }
         if let Some(ns) = mtime_ns {
             inode.mtime = secs(ns);
@@ -733,6 +775,7 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
         ifmt: u16,
         perms: u16,
         rdev: u32,
+        (uid, gid): (u32, u32),
     ) -> Result<Arc<dyn FileOps>, FsError> {
         if name.is_empty() || name.contains('/') || name == "." || name == ".." {
             return Err(FsError::InvalidPath);
@@ -744,8 +787,11 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
         if find_entry(self.volume.sb.name_len, &bytes, name).is_some() {
             return Err(FsError::AlreadyExists);
         }
+        let (uid, gid) = self.disk_ids(uid, gid).ok_or(FsError::Overflow)?;
         let new_ino = self.volume.alloc_inode().await?;
-        let mut inode = Inode::new_special(ifmt, perms, rdev, dir_inode.mtime);
+        let mut inode = Inode::new_special(ifmt, perms, rdev, Self::now_secs());
+        inode.uid = uid;
+        inode.gid = gid;
         self.add_new_inode(&mut dir_inode, &mut bytes, name, new_ino, &mut inode, &[])
             .await?;
         self.volume.write_inode(self.ino, &dir_inode).await?;
@@ -787,6 +833,14 @@ impl<B: BlockDevice + 'static> FileOps for MinixNode<B> {
         mtime_ns: Option<narf_filesystem::WallNs>,
     ) -> FsFuture<'a, ()> {
         Box::pin(async move { self.apply_times(atime_ns, mtime_ns).await })
+    }
+
+    fn atime_needs_update(&self, relatime: bool) -> bool {
+        self.read_is_due(relatime)
+    }
+
+    fn update_atime(&self) {
+        self.volume.inode_read(&self.inode, Self::now_secs());
     }
 
     /// `st_rdev` for a device inode: `i_zone[0]` (see
@@ -858,6 +912,7 @@ impl<B: BlockDevice + 'static> FileOps for MinixNode<B> {
             // Bump before the bytes move: a partial write that ends in
             // an error must still invalidate retained cache pages.
             self.volume.bump_cache_generation(self.ino);
+            Self::modified(&mut inode);
             let n = self.volume.write_file(&mut inode, offset, buf).await?;
             self.volume.write_inode(self.ino, &inode).await?;
             self.inode.store(inode);
@@ -888,9 +943,9 @@ impl<B: BlockDevice + 'static> FileOps for MinixNode<B> {
     }
 
     /// `generic_file_fsync`: a write goes to the device before it returns, so
-    /// what is left is the device's cache.
-    fn fsync<'a>(&'a self, _data_only: bool) -> FsFuture<'a, ()> {
-        Box::pin(self.volume.flush())
+    /// what is left is the time of the last read and the device's cache.
+    fn fsync<'a>(&'a self, data_only: bool) -> FsFuture<'a, ()> {
+        Box::pin(self.sync_inode(data_only))
     }
 
     fn syncfs<'a>(&'a self) -> FsFuture<'a, ()> {
@@ -968,6 +1023,7 @@ impl<B: BlockDevice + 'static> FileOps for MinixNode<B> {
                 // size; no allocation needed for sparse growth.
                 inode.size = len as u32;
             }
+            Self::modified(&mut inode);
             self.volume.write_inode(self.ino, &inode).await?;
             self.inode.store(inode);
             Ok(())
@@ -1008,7 +1064,7 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
     /// The directory's own on-disk mode, not the VFS's fixed 0755.
     fn dir_mode(&self) -> u16 {
         match self.inode.get() {
-            Some(inode) => inode.mode & 0o777,
+            Some(inode) => inode.mode & 0o7777,
             None => 0o755,
         }
     }
@@ -1027,6 +1083,14 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
         mtime_ns: Option<narf_filesystem::WallNs>,
     ) -> FsFuture<'a, ()> {
         FileOps::set_times_async(self, atime_ns, mtime_ns)
+    }
+
+    fn dir_atime_needs_update(&self, relatime: bool) -> bool {
+        self.read_is_due(relatime)
+    }
+
+    fn update_dir_atime(&self) {
+        self.volume.inode_read(&self.inode, Self::now_secs());
     }
 
     fn set_dir_mode_async<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
@@ -1057,8 +1121,8 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
         self.attrs()
     }
 
-    fn fsync<'a>(&'a self, _data_only: bool) -> FsFuture<'a, ()> {
-        Box::pin(self.volume.flush())
+    fn fsync<'a>(&'a self, data_only: bool) -> FsFuture<'a, ()> {
+        Box::pin(self.sync_inode(data_only))
     }
 
     fn syncfs<'a>(&'a self) -> FsFuture<'a, ()> {
@@ -1250,7 +1314,7 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
             let (uid, gid) = self.disk_ids(uid, gid).ok_or(FsError::Overflow)?;
             // Allocate inode + initialise as a regular file.
             let new_ino = self.volume.alloc_inode().await?;
-            let mut file_inode = Inode::new_regular(perms, dir_inode.mtime);
+            let mut file_inode = Inode::new_regular(perms, Self::now_secs());
             file_inode.uid = uid;
             file_inode.gid = gid;
             self.add_new_inode(
@@ -1273,6 +1337,20 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
     }
 
     fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+        let attrs = NewDirAttrs {
+            perms: 0o755,
+            uid: 0,
+            gid: 0,
+        };
+        self.mkdir_with_attrs(name, attrs)
+    }
+
+    /// `minix_mkdir`, as [`Self::create_with_attrs`] with the owner and mode.
+    fn mkdir_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        attrs: NewDirAttrs,
+    ) -> FsFuture<'a, Arc<dyn DirOps>> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             if name.is_empty() || name.contains('/') || name == "." || name == ".." {
@@ -1288,8 +1366,13 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
             if dir_inode.nlinks >= self.volume.max_links() {
                 return Err(FsError::TooManyLinks);
             }
+            let (uid, gid) = self
+                .disk_ids(attrs.uid, attrs.gid)
+                .ok_or(FsError::Overflow)?;
             let new_ino = self.volume.alloc_inode().await?;
-            let mut child_inode = Inode::new_directory(0o755, dir_inode.mtime);
+            let mut child_inode = Inode::new_directory(attrs.perms, Self::now_secs());
+            child_inode.uid = uid;
+            child_inode.gid = gid;
             // Build the "." and ".." entries into a fresh zone.
             let nl = self.volume.sb.name_len;
             let entry_sz = nl.entry_size();
@@ -1350,6 +1433,7 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
             clear_entry(self.volume.sb.name_len, &mut bytes, off);
             // Rewrite the directory body up to its original size.
             self.volume.write_file(&mut dir_inode, 0, &bytes).await?;
+            Self::modified(&mut dir_inode);
             self.volume.write_inode(self.ino, &dir_inode).await?;
             self.drop_link(entry.ino as u32).await
         })
@@ -1383,6 +1467,7 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
             }
             clear_entry(self.volume.sb.name_len, &mut bytes, off);
             self.volume.write_file(&mut dir_inode, 0, &bytes).await?;
+            Self::modified(&mut dir_inode);
             dir_inode.nlinks = dir_inode.nlinks.saturating_sub(1);
             self.volume.write_inode(self.ino, &dir_inode).await?;
             self.drop_link(entry.ino as u32).await
@@ -1403,7 +1488,7 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
                 return Err(FsError::Busy);
             }
             let new_ino = self.volume.alloc_inode().await?;
-            let mut link_inode = Inode::new_symlink(dir_inode.mtime);
+            let mut link_inode = Inode::new_symlink(Self::now_secs());
             // The target text is the symlink's body.
             self.add_new_inode(
                 &mut dir_inode,
@@ -1491,23 +1576,44 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
         file_type: FileType,
         rdev: u64,
     ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        self.mknod_with_attrs(name, file_type, rdev, 0o600, 0, 0)
+    }
+
+    fn mknod_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        file_type: FileType,
+        rdev: u64,
+        perms: u16,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
-            let (ifmt, perms) = match file_type {
-                FileType::Special => (mode::IFCHR, 0o644),
-                FileType::Block => (mode::IFBLK, 0o644),
-                FileType::Fifo => (mode::IFIFO, 0o644),
+            let ifmt = match file_type {
+                FileType::Special => mode::IFCHR,
+                FileType::Block => mode::IFBLK,
+                FileType::Fifo => mode::IFIFO,
+                FileType::Socket => mode::IFSOCK,
                 _ => return Err(FsError::InvalidData),
             };
             let rdev = u32::try_from(rdev).map_err(|_| FsError::InvalidData)?;
-            self.create_special(name, ifmt, perms, rdev).await
+            self.create_special(name, ifmt, perms, rdev, (uid, gid))
+                .await
         })
     }
 
     fn create_socket<'a>(&'a self, name: &'a str, perms: u16) -> FsFuture<'a, Arc<dyn FileOps>> {
-        Box::pin(async move {
-            let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
-            self.create_special(name, mode::IFSOCK, perms, 0).await
-        })
+        self.create_socket_with_attrs(name, perms, 0, 0)
+    }
+
+    fn create_socket_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        perms: u16,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        self.mknod_with_attrs(name, FileType::Socket, 0, perms, uid, gid)
     }
 }

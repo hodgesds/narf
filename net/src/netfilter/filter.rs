@@ -23,7 +23,7 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 use core::cmp::Reverse;
 use core::ops::RangeInclusive;
-use core::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering};
 
 use narf_lib::mutex::Mutex;
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
@@ -716,6 +716,9 @@ pub struct Filter {
     /// bit for each [`slot`] with a base chain, [`ACTIVE_CT`] and
     /// [`ACTIVE_CT6`].
     active: AtomicU16,
+    /// How often rules began to read the state of IPv4 connections, and of IPv6
+    /// ones.
+    conntrack_starts: [AtomicU32; 2],
     /// `nft_net->commit_mutex`: held from the start of a batch to its end.
     pub(crate) commit_mutex: Mutex<()>,
 }
@@ -731,13 +734,21 @@ impl Filter {
         Self {
             inner: IrqSafeSpinLock::new(Current::new()),
             active: AtomicU16::new(0),
+            conntrack_starts: [AtomicU32::new(0), AtomicU32::new(0)],
             commit_mutex: Mutex::new(()),
         }
     }
 
     /// Set what the ruleset needs of each packet, with `inner` locked.
     fn set_active(&self, active: u16) {
-        let old = self.active.swap(active, Ordering::AcqRel);
+        let old = self.active.load(Ordering::Acquire);
+        for (bit, starts) in [ACTIVE_CT, ACTIVE_CT6].iter().zip(&self.conntrack_starts) {
+            if active & bit != 0 && old & bit == 0 {
+                // Ahead of `active`, which lets packets read it.
+                starts.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.active.store(active, Ordering::Release);
         for (mask, filters) in [(ACTIVE_IPV4, &IPV4_FILTERS), (ACTIVE_IPV6, &IPV6_FILTERS)] {
             match (old & mask != 0, active & mask != 0) {
                 (false, true) => filters.fetch_add(1, Ordering::AcqRel),
@@ -756,6 +767,14 @@ impl Filter {
     /// `nfproto`.
     pub(crate) fn uses_conntrack(&self, nfproto: u8) -> bool {
         self.active.load(Ordering::Acquire) & conntrack_bit(nfproto) != 0
+    }
+
+    /// How often rules began to read that. Packets may have passed untracked
+    /// before each time.
+    pub(super) fn conntrack_starts(&self, nfproto: u8) -> u32 {
+        let [ipv4, ipv6] = &self.conntrack_starts;
+        let starts = if nfproto == NFPROTO_IPV6 { ipv6 } else { ipv4 };
+        starts.load(Ordering::Relaxed)
     }
 
     /// Get-or-create a table and chain of the in-kernel API, and change it.
@@ -906,14 +925,14 @@ fn filter_for(ctx: &mut PktCtx<'_>, priorities: &RangeInclusive<i32>) -> Verdict
     }
     if ctx.net_ns_id == 0 {
         return if ipv6 {
-            filter_ipv6(filter(), conntrack::ct6(), ctx, priorities)
+            filter_ipv6(filter(), ctx, priorities)
         } else {
-            filter_with(filter(), conntrack::ct(), ctx, priorities)
+            filter_with(filter(), ctx, priorities)
         };
     }
     match ctx.netfilter() {
-        Some(ns) if ipv6 => filter_ipv6(&ns.filter, &ns.conntrack6, ctx, priorities),
-        Some(ns) => filter_with(&ns.filter, &ns.conntrack, ctx, priorities),
+        Some(ns) if ipv6 => filter_ipv6(&ns.filter, ctx, priorities),
+        Some(ns) => filter_with(&ns.filter, ctx, priorities),
         None => Verdict::Accept,
     }
 }
@@ -968,7 +987,8 @@ struct Arrival<'a> {
 }
 
 /// Whether a chain of `priority` at `hook` comes behind connection tracking.
-/// One in front of it sees a packet of no flow (`nft_ct_get_eval`).
+/// One in front of it does not see what has no connection by design
+/// (`nft_ct_get_eval`).
 fn is_tracked(hook: HookPoint, priority: i32) -> bool {
     !matches!(hook, HookPoint::PreRouting | HookPoint::LocalOut) || priority >= NF_IP_PRI_CONNTRACK
 }
@@ -986,12 +1006,7 @@ fn ct_state_bit(state: Option<conntrack::CtState>) -> u32 {
     }
 }
 
-fn filter_with(
-    filter: &Filter,
-    table: &conntrack::Conntrack,
-    ctx: &mut PktCtx<'_>,
-    priorities: &RangeInclusive<i32>,
-) -> Verdict {
+fn filter_with(filter: &Filter, ctx: &mut PktCtx<'_>, priorities: &RangeInclusive<i32>) -> Verdict {
     let hook = ctx.hook;
     if !filter.runs_at(NFPROTO_IPV4, hook) {
         return Verdict::Accept;
@@ -1024,8 +1039,13 @@ fn filter_with(
     } else {
         packet
     };
-    let tracked = is_tracked(hook, *priorities.end()) && filter.uses_conntrack(NFPROTO_IPV4);
-    let ct_state = tracked.then(|| conntrack::packet_state(table, packet, ctx.conntrack_id));
+    // `nft_ct_get_eval`. A packet of no flow is invalid, as all but those from
+    // loopback are in chains that run before tracking.
+    let ct_state = filter.uses_conntrack(NFPROTO_IPV4).then(|| {
+        ctx.ct
+            .as_ref()
+            .map_or(conntrack::CtState::Invalid, |ct| ct.state())
+    });
     live.eval(
         chains,
         &Arrival {
@@ -1050,12 +1070,7 @@ fn filter_with(
 }
 
 /// [`filter_with`] for an IPv6 packet, which in-kernel rules do not match.
-fn filter_ipv6(
-    filter: &Filter,
-    table: &conntrack::Conntrack<[u8; 16]>,
-    ctx: &mut PktCtx<'_>,
-    priorities: &RangeInclusive<i32>,
-) -> Verdict {
+fn filter_ipv6(filter: &Filter, ctx: &mut PktCtx<'_>, priorities: &RangeInclusive<i32>) -> Verdict {
     let hook = ctx.hook;
     if !filter.runs_at(NFPROTO_IPV6, hook) {
         return Verdict::Accept;
@@ -1072,13 +1087,11 @@ fn filter_ipv6(
     }
     let total = IPV6_HDR_LEN + usize::from(u16::from_be_bytes([packet[4], packet[5]]));
     let data = packet.get(..total).unwrap_or(packet);
-    let tracked = is_tracked(hook, *priorities.end()) && filter.uses_conntrack(NFPROTO_IPV6);
-    let ct_state = if !tracked {
-        ct_state_bit(None)
-    } else if conntrack::is_untracked_ipv6(data) {
-        CT_STATE_UNTRACKED
-    } else {
-        ct_state_bit(Some(conntrack::packet_state(table, data, ctx.conntrack_id)))
+    let ct_state = match &ctx.ct6 {
+        None if filter.uses_conntrack(NFPROTO_IPV6) && conntrack::is_untracked_ipv6(data) => {
+            CT_STATE_UNTRACKED
+        }
+        ct => ct_state_bit(ct.as_ref().map(|ct| ct.state())),
     };
     // `nft_set_pktinfo_ipv6`.
     let transport =
@@ -1198,10 +1211,8 @@ pub fn init_all_default_hooks() {
 /// ([`Ruleset::jumps_end`]).
 fn eval_base_chain(table: &Table, base: &Chain, at: &Arrival<'_>) -> Verdict {
     let mut packet = at.packet;
-    if base
-        .base
-        .is_some_and(|place| !is_tracked(place.hook, place.priority))
-    {
+    let in_front = |place: BaseHook| !is_tracked(place.hook, place.priority);
+    if packet.ct_state == CT_STATE_UNTRACKED && base.base.is_some_and(in_front) {
         packet.ct_state = ct_state_bit(None);
     }
     let mut regs = nft_expr::Regs::default();

@@ -205,7 +205,7 @@ fn exchange(fd: u64, req: &[u8]) -> Result<alloc::vec::Vec<alloc::vec::Vec<u8>>,
     )?;
     let mut out = alloc::vec::Vec::new();
     for _ in 0..512 {
-        let mut buf = [0u8; 8192];
+        let mut buf = alloc::vec![0u8; 8192];
         let n = match sys(
             Syscall::SocketRecv,
             a3(fd, buf.as_mut_ptr() as u64, buf.len() as u64, MSG_DONTWAIT),
@@ -566,6 +566,7 @@ fn ipv4_ifreq(fd: u64, name: &str, cmd: u64, value: [u8; 4]) -> Result<[u8; 4], 
 fn smoke_abi_netns_ifconfig_ipv4() -> TestResult {
     with_setup(|| {
         let dev = narf_net::iface::register("ifcfg%d", [2, 0, 0, 0x77, 0, 2], outer_send);
+        narf_net::iface::set_link_state(&dev, true);
         let result = (|| {
             let fd = open(AF_INET, SOCK_DGRAM, 0)?;
             let mut ifr = ifreq(&dev);

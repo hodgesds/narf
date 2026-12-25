@@ -80,11 +80,14 @@ extern crate alloc;
 pub mod bluetooth;
 pub mod bpffs;
 pub mod caller;
+mod creator;
 pub mod killable;
+pub mod stream_socket;
 pub mod sync_wait;
 pub use super_active::{active_of, flush_deactivations, sync_filesystem, InodeHold, SuperActive};
 pub use sync_wait::{wait_sync, wait_sync_can_complete};
 pub mod atime;
+pub mod block_node;
 #[cfg(feature = "cgroup")]
 pub mod cgroupfs;
 pub mod console_tty;
@@ -106,7 +109,6 @@ pub mod devfs_zram;
 pub mod device_mapper;
 pub mod dma_buf;
 pub mod dynamic_debug;
-pub mod dynamic_events;
 pub mod efivarfs;
 pub mod fifo;
 pub mod fileattr;
@@ -152,6 +154,7 @@ pub mod swapfile;
 pub mod sync_all;
 pub mod sysfs;
 mod tmpfs_mpol;
+pub mod tracefs;
 pub mod uaccess;
 pub mod uevent;
 pub mod vt;
@@ -168,6 +171,7 @@ mod devfs_uhid_tests;
 mod devfs_vhost_tests;
 mod e2e_tests;
 mod fs_mount_e2e_tests;
+mod fuse_times_tests;
 mod hidraw_tests;
 mod idmap_tests;
 mod memfs_tests;
@@ -233,9 +237,9 @@ pub use posix_acl::{
 pub use sysfs::{
     class_device_register, class_device_unregister, class_register, get_or_create_child, get_root,
     install_net_snapshot_hook, install_sriov_hook, kobject_add_attr, kobject_add_bin_attr,
-    kobject_add_uevent_attr, kobject_add_writable_attr, kobject_emit_uevent, sync_net_iface,
-    sysfs_root, unpublish_net_iface, AttrShow, AttrStore, BinAttrRead, Kobject, NetDuplex,
-    NetIfaceInfo, NetIfaceStats, NetPciParent, SysFs, SysKobjDir,
+    kobject_add_uevent_attr, kobject_add_writable_attr, kobject_emit_uevent, publish_perf_pmu,
+    sync_net_iface, sysfs_root, unpublish_net_iface, AttrShow, AttrStore, BinAttrRead, Kobject,
+    NetDuplex, NetIfaceInfo, NetIfaceStats, NetPciParent, SysFs, SysKobjDir,
 };
 #[cfg(target_arch = "x86_64")]
 pub use sysfs::{install_perf_rdpmc_hooks, PerfRdpmcHooks};
@@ -466,6 +470,45 @@ impl InodeAttrs {
             .ok_or(FsError::Unsupported)
     }
 }
+
+/// The times that utimensat(2) and its kin give an inode (`struct iattr`), in
+/// wall-clock nanoseconds since the epoch. `None` leaves one alone.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct NewTimes {
+    pub atime_ns: Option<WallNs>,
+    pub mtime_ns: Option<WallNs>,
+    /// The access time is the current one, not one that the caller chose (no
+    /// `ATTR_ATIME_SET`).
+    pub atime_now: bool,
+    /// So is the modification time (no `ATTR_MTIME_SET`).
+    pub mtime_now: bool,
+}
+
+/// How up to date a stat has to be (`AT_STATX_SYNC_TYPE`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum StatSync {
+    /// As stat(2) is: whatever the filesystem does.
+    #[default]
+    AsStat,
+    /// `AT_STATX_FORCE_SYNC`: ask the server whatever is known.
+    Force,
+    /// `AT_STATX_DONT_SYNC`: what is known will do.
+    Dont,
+}
+
+/// The `STATX_*` bits of what stat(2) shows (`STATX_BASIC_STATS`), and those of
+/// its parts that a filesystem with a server tells apart
+/// ([`FileOps::attrs_due`]).
+pub const STATX_MODE: u32 = 0x2;
+pub const STATX_NLINK: u32 = 0x4;
+pub const STATX_UID: u32 = 0x8;
+pub const STATX_GID: u32 = 0x10;
+pub const STATX_ATIME: u32 = 0x20;
+pub const STATX_MTIME: u32 = 0x40;
+pub const STATX_CTIME: u32 = 0x80;
+pub const STATX_SIZE: u32 = 0x200;
+pub const STATX_BLOCKS: u32 = 0x400;
+pub const STATX_BASIC_STATS: u32 = 0x7ff;
 
 /// Filesystem-wide capacity information returned by `statfs(2)`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -1107,6 +1150,9 @@ pub enum FsError {
     /// of a root hub (`usb_reset_device`). Linux returns `-EISDIR`. Maps to
     /// `EISDIR`.
     IsADirectory,
+    /// The operation needs a directory and this is something else. Maps to
+    /// `ENOTDIR`.
+    NotADirectory,
     /// A transfer that must be one piece was refused: usbfs rejects a bulk
     /// continuation URB after its transfer failed (`proc_do_submiturb`).
     /// Linux returns `-EREMOTEIO`. Maps to `EREMOTEIO`.
@@ -1143,8 +1189,8 @@ pub enum FsError {
     Interrupted,
     /// A signal of the calling task, or the freezer, ended an interruptible
     /// wait before the operation did anything: Linux's `-ERESTARTSYS`. The
-    /// `read(2)` family runs the call again after the freeze and after a
-    /// handler with `SA_RESTART`; any other handler makes it `EINTR`. Maps
+    /// `read(2)` family and `ioctl(2)` run the call again after the freeze and
+    /// after a handler with `SA_RESTART`; any other handler makes it `EINTR`. Maps
     /// to `EINTR` where a call cannot be run again, as in Linux's
     /// `aio_rw_done`.
     Restart,
@@ -1375,6 +1421,29 @@ pub trait NetNs: Send + Sync + core::fmt::Debug {
 pub trait UserIo {
     fn read_user(&self, buf: u64, count: usize, context: &dyn IoctlContext) -> Result<u64, i64>;
     fn write_user(&self, buf: u64, count: usize, context: &dyn IoctlContext) -> Result<u64, i64>;
+}
+
+/// Copies the part of a message that begins at an offset, for
+/// [`MessageOps::write_message`].
+pub type MessageFetch<'a> = dyn FnMut(usize, &mut [u8]) -> Result<(), FsError> + 'a;
+
+/// `read(2)` and `write(2)` of a device that passes whole messages, one in each
+/// call, like `/dev/fuse`. The syscall layer cuts nothing up on the way and
+/// fills no buffer for a message longer than the next one.
+pub trait MessageOps {
+    /// Give the next message of at most `max` bytes, the length of the caller's
+    /// buffer, to `copy`, which puts it there, and return its length.
+    /// `WouldBlock` has a blocking caller wait for `POLL_IN` or `POLL_HUP`.
+    fn read_message(
+        &self,
+        max: usize,
+        copy: &mut dyn FnMut(&[u8]) -> Result<(), FsError>,
+    ) -> Result<usize, FsError>;
+
+    /// Take a message of `len` bytes whole, or refuse it. `fetch` copies the
+    /// part of it that begins at its first argument. A device looks at the front
+    /// before it finds room for the rest.
+    fn write_message(&self, len: usize, fetch: &mut MessageFetch<'_>) -> Result<usize, FsError>;
 }
 
 /// Fault-contained userspace access for device ioctls, including nested
@@ -1717,8 +1786,8 @@ pub struct FsQuotaInherit {
     pub limit: [u64; 5],
 }
 
-/// What the root directory of a new subvolume is born with, worked out by the
-/// syscall layer (`btrfs_new_subvol_inode`, `posix_acl_create`).
+/// What a new directory, the root of a new subvolume too, is born with, worked
+/// out by the syscall layer (`inode_init_owner`, `posix_acl_create`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct NewDirAttrs {
     pub perms: u16,
@@ -2197,6 +2266,12 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    /// This file as a socket that a kernel service can do its own I/O on,
+    /// if it is a TCP or an `AF_UNIX` stream socket.
+    fn stream_socket(&self) -> Option<&dyn stream_socket::StreamSocket> {
+        None
+    }
+
     /// The hardware-device LED-output write path (input devices
     /// only): validate a buffer of evdev records as a pure `EV_LED`
     /// sequence for LEDs the device declares and dispatch it.
@@ -2240,6 +2315,32 @@ pub trait FileOps: Send + Sync {
         mtime_ns: Option<WallNs>,
     ) -> FsFuture<'a, ()> {
         Box::pin(async move { self.set_times(atime_ns, mtime_ns) })
+    }
+
+    /// [`Self::set_times_async`], told which times are the current one. Only a
+    /// filesystem whose server has a clock of its own cares (FUSE).
+    fn set_new_times<'a>(&'a self, times: NewTimes) -> FsFuture<'a, ()> {
+        self.set_times_async(times.atime_ns, times.mtime_ns)
+    }
+
+    /// Whether what [`Self::stat`], [`Self::owners`] and [`Self::inode_attrs`]
+    /// show has to be fetched from a server first ([`Self::refresh_attrs`]),
+    /// for a stat that asks for `mask` (`STATX_*`). A file that shows another
+    /// one's inode has to forward both.
+    fn attrs_due(&self, _mask: u32, _sync: StatSync) -> bool {
+        false
+    }
+
+    /// Bring them up to date (`->getattr` of FUSE and 9p).
+    fn refresh_attrs<'a>(&'a self) -> FsFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// The `allow_utime` mount option of FAT and exFAT, as permission bits:
+    /// `S_IWOTH` lets everybody who does not own the file set its times to
+    /// whatever they like, and `S_IWGRP` its group.
+    fn allow_utime(&self) -> u16 {
+        0
     }
 
     /// Stable inode identity for this file, unique within its filesystem.
@@ -2483,6 +2584,13 @@ pub trait FileOps: Send + Sync {
         Box::pin(async { Err(FsError::Unsupported) })
     }
 
+    /// The `FALLOC_FL_*` flags that [`Self::fallocate`] knows. A mode with any
+    /// other is `EOPNOTSUPP` before the file is touched, its privileges
+    /// included. A mode of these alone may still be refused.
+    fn fallocate_modes(&self) -> u32 {
+        0
+    }
+
     fn fallocate<'a>(&'a self, _mode: u32, _offset: u64, _len: u64) -> FsFuture<'a, ()> {
         Box::pin(async { Err(FsError::Unsupported) })
     }
@@ -2503,6 +2611,12 @@ pub trait FileOps: Send + Sync {
 
     fn seek<'a>(&'a self, _offset: u64, _whence: u32) -> FsFuture<'a, u64> {
         Box::pin(async { Err(FsError::Unsupported) })
+    }
+
+    /// Where the file ends, for a seek that goes by it. A server may have to be
+    /// asked (`fuse_file_llseek`).
+    fn seek_end<'a>(&'a self) -> FsFuture<'a, u64> {
+        Box::pin(async { Ok(self.stat().size) })
     }
 
     /// A file-specific `llseek` (`file_operations.llseek`) that REPLACES the
@@ -2557,6 +2671,13 @@ pub trait FileOps: Send + Sync {
     /// filesystem that answers must keep a file's blocks in place unless the
     /// file is written, resized or removed.
     fn swap_device(&self) -> Option<Arc<dyn narf_block::BlockDeviceSync>> {
+        None
+    }
+
+    /// The limits of the block device that this file is a node of. `None`, the
+    /// default, for any other file, on which direct I/O has no alignment to
+    /// keep.
+    fn block_limits(&self) -> Option<block_node::BlockLimits> {
         None
     }
 
@@ -3376,6 +3497,12 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    /// Every read and write of this file is one whole message
+    /// ([`MessageOps`]).
+    fn message_ops(&self) -> Option<&dyn MessageOps> {
+        None
+    }
+
     /// If this file is a named-pipe (FIFO) inode — created by
     /// `mkfifo`/`mknod(S_IFIFO)` — return its shared pipe buffer. Every
     /// `open()` of the same path resolves to the same FIFO node and thus
@@ -3686,8 +3813,13 @@ pub trait DirOps: Send + Sync {
         ModeCheck::Vfs
     }
 
-    /// Bring [`Self::dir_owners`] and [`Self::dir_mode`] up to date, where
-    /// [`Self::mode_check`] asks for it.
+    /// [`FileOps::attrs_due`] of a directory, for [`Self::refresh_mode`].
+    fn dir_attrs_due(&self, _mask: u32, _sync: StatSync) -> bool {
+        false
+    }
+
+    /// Bring [`Self::dir_owners`], [`Self::dir_mode`] and the times up to date,
+    /// where [`Self::mode_check`] or [`Self::dir_attrs_due`] asks for it.
     fn refresh_mode<'a>(&'a self) -> FsFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
@@ -4000,6 +4132,16 @@ pub trait DirOps: Send + Sync {
         Box::pin(async { Err(FsError::Unsupported) })
     }
 
+    /// [`FileOps::set_new_times`] of the directory.
+    fn set_new_dir_times<'a>(&'a self, times: NewTimes) -> FsFuture<'a, ()> {
+        self.set_dir_times_async(times.atime_ns, times.mtime_ns)
+    }
+
+    /// [`FileOps::allow_utime`] of the directory.
+    fn dir_allow_utime(&self) -> u16 {
+        0
+    }
+
     /// [`FileOps::inode_flags`] of the directory: nothing is made, removed or
     /// renamed in an immutable one, and only made in an append-only one.
     fn dir_inode_flags(&self) -> u32 {
@@ -4163,16 +4305,24 @@ pub trait DirOps: Send + Sync {
     ) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
             let file = self.create_socket(name, perms).await?;
-            file.set_owners(uid, gid).await?;
-            Ok(file)
+            match file.set_owners(uid, gid).await {
+                Ok(()) | Err(FsError::Unsupported) => Ok(file),
+                Err(error) => {
+                    drop(file);
+                    let _ = self.unlink(name).await;
+                    Err(error)
+                }
+            }
         })
     }
 
-    /// Create a device node named `name` of the given file type (char or
+    /// Create a device node or FIFO named `name` of the given file type (char or
     /// block) with the Linux `dev_t` `rdev` (`(major << 8) | minor` in the
     /// common small-number encoding). Default: unsupported. devfs overrides it
     /// so `mknod`/`mknodat` from udev create a real `/dev/<name>` char/block
     /// node that `stat`s as `S_IFCHR`/`S_IFBLK` with the right `st_rdev`.
+    /// Until it is given an owner and a mode ([`Self::mknod_with_attrs`]) the
+    /// node is root's and nobody else's, 0600 as devtmpfs makes one.
     /// Linux ref: `vfs_mknod` → `shmem_mknod` / `devtmpfs` (drivers/base/devtmpfs.c).
     fn mknod<'a>(
         &'a self,
@@ -4183,9 +4333,64 @@ pub trait DirOps: Send + Sync {
         Box::pin(async move { Err(FsError::Unsupported) })
     }
 
+    /// [`Self::mknod`] with the final mode and owner of the node, as
+    /// [`Self::create_with_attrs`] is [`Self::create`] with them. The default
+    /// is for a [`Self::mknod`] whose nodes begin as root's and for root alone:
+    /// each step opens the node to no one who may not have it in the end. If
+    /// one is refused, the node goes again and the refusal is the answer.
+    fn mknod_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        file_type: FileType,
+        rdev: u64,
+        perms: u16,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        Box::pin(async move {
+            let node = self.mknod(name, file_type, rdev).await?;
+            let given = match node.set_owners(uid, gid).await {
+                Ok(()) | Err(FsError::Unsupported) => node.set_perms(perms).await,
+                refused => refused,
+            };
+            match given {
+                Ok(()) | Err(FsError::Unsupported) => Ok(node),
+                Err(error) => {
+                    drop(node);
+                    let _ = self.unlink(name).await;
+                    Err(error)
+                }
+            }
+        })
+    }
+
     /// Create a new empty subdirectory named `name`.
     fn mkdir<'a>(&'a self, _name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
         Box::pin(async move { Err(FsError::Unsupported) })
+    }
+
+    /// [`Self::mkdir`] with the final mode and owner of the directory. A
+    /// filesystem that keeps both overrides this and gives them to the inode
+    /// before its name is there; elsewhere they are set afterwards, and if that
+    /// is refused the directory goes again.
+    fn mkdir_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        attrs: NewDirAttrs,
+    ) -> FsFuture<'a, Arc<dyn DirOps>> {
+        Box::pin(async move {
+            let dir = self.mkdir(name).await?;
+            let given = match dir.set_dir_owners_async(attrs.uid, attrs.gid).await {
+                Ok(()) => dir.set_dir_mode_async(attrs.perms).await,
+                refused => refused,
+            };
+            if let Err(error) = given {
+                drop(dir);
+                let _ = self.rmdir(name).await;
+                return Err(error);
+            }
+            Ok(dir)
+        })
     }
 
     /// [`Self::mkdir`] where it is a server that gives the new directory its
@@ -5624,12 +5829,20 @@ pub struct PinnedSearch {
     pub dirs: alloc::vec::Vec<Arc<Dentry>>,
     /// A magic link on the way may not be followed by this caller.
     pub refused: bool,
+    /// The owners of the links that `fs.protected_symlinks` lets nobody but
+    /// them follow (`may_follow_link`).
+    pub links: alloc::vec::Vec<u32>,
+    /// The last magic link that was jumped through had nothing after it: the
+    /// walk ended by that, and not by the lookup of a name.
+    pub landed: bool,
     jump: Option<ProcJump>,
     /// How many of the components still ahead spell the way to `held`.
     exempt: usize,
     held: Option<HeldInode>,
     /// The directories of that way so far.
     skipped: alloc::vec::Vec<Arc<Dentry>>,
+    /// The owner of a link at the end of that way, for `links`.
+    skipped_link: Option<u32>,
 }
 
 /// What the `/proc/<tid>/{root,cwd,exe}` link of a thread, by its outer tid,
@@ -5673,8 +5886,10 @@ impl PinnedSearch {
             .is_some_and(|(held, reached)| held.is(&reached))
         {
             self.skipped.clear();
+            self.skipped_link = None;
         } else {
             self.dirs.append(&mut self.skipped);
+            self.links.extend(self.skipped_link.take());
         }
     }
 
@@ -5702,6 +5917,36 @@ impl PinnedSearch {
         }
         self.dirs.try_reserve(1).map_err(|_| FsError::OutOfMemory)?;
         self.dirs.push(Arc::clone(dir));
+        Ok(())
+    }
+
+    /// `may_follow_link`: the walk is about to follow `link`, the last component
+    /// of a path, in `dir`. With `fs.protected_symlinks` only its owner may, if
+    /// `dir` is a sticky directory that everybody may write to and belongs to
+    /// somebody else.
+    fn note_last_link(&mut self, dir: &Dentry, link: &dyn FileOps) -> Result<(), FsError> {
+        const STICKY_FOR_ALL: u16 = 0o1002;
+        if !procfs::sys_fs::protected_symlinks() {
+            return Ok(());
+        }
+        let Some(dir) = dir.directory() else {
+            return Ok(());
+        };
+        let (owner, _) = link.owners();
+        if dir.dir_mode() & STICKY_FOR_ALL != STICKY_FOR_ALL
+            || (owner != idmap::INVALID_ID && owner == dir.dir_owners().0)
+        {
+            return Ok(());
+        }
+        // `end_skip` may move the other one over, and cannot fail.
+        self.links
+            .try_reserve(2)
+            .map_err(|_| FsError::OutOfMemory)?;
+        if self.on_exempt_way() {
+            self.skipped_link = Some(owner);
+        } else {
+            self.links.push(owner);
+        }
         Ok(())
     }
 }
@@ -7393,6 +7638,14 @@ pub fn resolve_pinned_async<'a>(
             }
 
             if kind == FileType::Symlink {
+                // `pick_link`: `may_follow_link` comes first, and looks at the
+                // last component alone.
+                if let Some(search) = search.as_deref_mut().filter(|_| is_final) {
+                    if let Err(error) = search.note_last_link(&current, &*f) {
+                        remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                        return outcome(current, current_mount, remaining, Some(error), None);
+                    }
+                }
                 // `RESOLVE_NO_SYMLINKS`, or the mount the link lives on
                 // carrying `MNT_NOSYMFOLLOW` (Linux checks both in the
                 // same breath, `fs/namei.c:2036`): encountering a symlink
@@ -8228,7 +8481,8 @@ impl Mount {
             // also grafts the moved ROOT at `put_old`.
             mountpoint: self.mountpoint.clone(),
             parent: self.parent,
-            handle: Cap::<MountPoint, Write>::bootstrap(),
+            handle: Cap::<MountPoint, Write>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             id: alloc_mount_id(),
             flags: Arc::new(core::sync::atomic::AtomicU64::new(
                 self.flags() & !mnt_flags::PIVOTED,
@@ -9078,6 +9332,32 @@ pub fn install_caller_capable_hook(f: fn(u32) -> bool) {
     CALLER_CAPABLE_HOOK.store(f as usize, core::sync::atomic::Ordering::Release);
 }
 
+/// The calling process's open file `fd`, for a request that names one and
+/// arrives where there is no [`IoctlContext`], such as a netlink message.
+pub type CallerFile = fn(i32) -> Result<Arc<dyn FileOps>, FsError>;
+static CALLER_FILE_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Install the descriptor lookup (userspace `caller_file`). Gives the one that
+/// was installed, for a test to put back.
+pub fn install_caller_file_hook(f: CallerFile) -> Option<CallerFile> {
+    let old = CALLER_FILE_HOOK.swap(f as usize, core::sync::atomic::Ordering::AcqRel);
+    // SAFETY: a non-zero slot was stored as a `CallerFile` by this function.
+    (old != 0).then(|| unsafe { core::mem::transmute::<usize, CallerFile>(old) })
+}
+
+/// `fget(fd)` for the calling process: `BadFd` for a descriptor that is not
+/// open, or open with `O_PATH`, and where no hook is installed.
+pub fn caller_file(fd: i32) -> Result<Arc<dyn FileOps>, FsError> {
+    let v = CALLER_FILE_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if v == 0 {
+        return Err(FsError::BadFd);
+    }
+    // SAFETY: v was stored by `install_caller_file_hook` as a `CallerFile`;
+    // non-zero confirms that it was installed.
+    let f: CallerFile = unsafe { core::mem::transmute::<usize, CallerFile>(v) };
+    f(fd)
+}
+
 /// Swap the caller-capability hook, returning the previous one.
 ///
 /// For tests that need to exercise the UNPRIVILEGED branch of a check. The
@@ -9510,7 +9790,8 @@ impl MountNamespace {
                 // source and superblock pin below.
                 mountpoint: m.mountpoint.clone(),
                 parent: m.parent.and_then(|parent| new_ids.get(&parent).copied()),
-                handle: Cap::<MountPoint, Write>::bootstrap(),
+                handle: Cap::<MountPoint, Write>::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)"),
                 id: new_ids[&m.id],
                 // A namespace clone copies the mount's flags with it:
                 // `copy_mnt_ns` duplicates each mount, restrictions and all.
@@ -10264,7 +10545,8 @@ pub fn __test_make_dirs(fs: &dyn FsInstance, rel: &str) {
 }
 
 pub fn bootstrap_mount_authority() -> Cap<MountPoint, Grant> {
-    Cap::<MountPoint, Grant>::bootstrap()
+    Cap::<MountPoint, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)")
 }
 
 /// FsInstance adapter that exposes a directory from another filesystem as a
@@ -11400,7 +11682,8 @@ impl VfsRegistry {
                 fs,
                 mountpoint: put_old_mountpoint,
                 parent: put_old_parent,
-                handle: Cap::<MountPoint, Write>::bootstrap(),
+                handle: Cap::<MountPoint, Write>::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)"),
                 id: alloc_mount_id(),
                 flags: Arc::new(core::sync::atomic::AtomicU64::new(
                     covering_mount(&q[..], old_root)

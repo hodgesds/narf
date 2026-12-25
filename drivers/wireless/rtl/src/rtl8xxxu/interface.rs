@@ -189,6 +189,11 @@ impl<C: ControlIo, B: PacketIo, E: Environment> Device<C, B, E> {
         if was_up && !up && published {
             crate::platform::wireless::nl80211::notify_disconnect(&self.name, 1, false);
         }
+        // A close on another CPU can fall between the look at the flags and
+        // the store: its own link-down then came first and is undone here.
+        if up && (self.closed.load(Ordering::Acquire) || self.failed.load(Ordering::Acquire)) {
+            self.link(None);
+        }
     }
     /// Locks are released before stack dispatch: ARP/ND may immediately call
     /// the same device's transmit callback from this synchronous drain.
@@ -354,6 +359,11 @@ impl<C: ControlIo, B: PacketIo, E: Environment> Device<C, B, E> {
             self.close();
         }
     }
+    /// The owner lock, as the watchdog or a sender on another CPU holds it.
+    #[cfg(any(test, feature = "kernel-test"))]
+    pub(super) fn busy_for_test(&self) -> Option<impl Sized + '_> {
+        self.state.try_lock()
+    }
     pub(super) fn drain(&self) -> bool {
         self.dispatch_with(|frame| crate::platform::net::iface::on_rx_frame_from(&self.name, frame))
     }
@@ -363,24 +373,26 @@ impl<C: ControlIo, B: PacketIo, E: Environment> Device<C, B, E> {
         };
         let mut progress = false;
         for mut frame in batch.frames {
-            let Some(state) = self.state.try_lock() else {
-                break;
-            };
-            let current = state
-                .service
-                .receive_epoch()
-                .is_some_and(|(epoch, generation)| {
-                    Arc::ptr_eq(&epoch, &batch.epoch) && generation == batch.generation
-                })
-                && state.service.receive_open();
-            if !current {
-                break;
+            // The owner may be busy on another CPU (the watchdog, a sender).
+            // The received frames are not lost for that: every way out of
+            // the association retires the receive epoch, which is looked at
+            // again below.
+            if let Some(state) = self.state.try_lock() {
+                let current = state
+                    .service
+                    .receive_epoch()
+                    .is_some_and(|(epoch, generation)| {
+                        Arc::ptr_eq(&epoch, &batch.epoch) && generation == batch.generation
+                    })
+                    && state.service.receive_open();
+                if !current {
+                    break;
+                }
+                if state.service.current().is_err() {
+                    self.close();
+                    break;
+                }
             }
-            if state.service.current().is_err() {
-                self.close();
-                break;
-            }
-            drop(state);
             // No owner/ring/admission lock survives into a reentrant stack callback.
             let result = batch.authority.invoke(|| {
                 if self.closed.load(Ordering::Acquire)
@@ -472,12 +484,35 @@ pub(crate) async fn system_resume_active() -> Result<(), WirelessError> {
 /// fails its publication check instead of publishing a stale station.
 #[cfg(feature = "builtin")]
 pub(crate) fn withdraw_active(controller: u8, slot_id: u8) -> Option<String> {
-    if *ACTIVE_IDENTITY.lock() != Some((controller, slot_id)) {
-        return None;
+    {
+        let mut identity = ACTIVE_IDENTITY.lock();
+        if *identity != Some((controller, slot_id)) {
+            return None;
+        }
+        *identity = None;
     }
-    *ACTIVE_IDENTITY.lock() = None;
+    let active = ACTIVE.lock().take();
+    // Last: from here on a fresh attach may claim and publish.
     CLAIMED.store(false, Ordering::Release);
-    ACTIVE.lock().take().map(|active| active.withdraw())
+    active.map(|active| active.withdraw())
+}
+/// The disconnect came on another CPU while `device` was being published:
+/// take back what it may have missed. Harmless where it found everything.
+#[cfg(feature = "builtin")]
+fn retract<D>(device: &Arc<D>, name: &str) {
+    let stale = {
+        let mut active = ACTIVE.lock();
+        let ours = active
+            .as_ref()
+            .is_some_and(|active| core::ptr::addr_eq(Arc::as_ptr(active), Arc::as_ptr(device)));
+        if ours {
+            active.take()
+        } else {
+            None
+        }
+    };
+    drop(stale);
+    super::unpublish(name);
 }
 fn send(bytes: &[u8], meta: crate::platform::net::TxMeta) -> Result<(), ()> {
     let active = ACTIVE.lock().clone().ok_or(())?;
@@ -592,12 +627,23 @@ pub async fn attach(
         .map_err(service_runtime::Error::Radio)?;
     // Reserve the singleton before claiming firmware or posting persistent RX.
     // A failed/cancelled claim is terminal; a new software object cannot retry.
+    #[cfg(feature = "module")]
     CLAIMED
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .map_err(|_| service_runtime::Error::State)?;
+    // A disconnect removes the DEVICES entry and then looks at the identity.
+    // With the claim taken and named under one lock, either it finds the
+    // claim and releases it, or no claim is made for the lost function.
     #[cfg(feature = "builtin")]
     {
-        *ACTIVE_IDENTITY.lock() = Some((usb.controller_id(), usb.slot_id()));
+        let mut identity = ACTIVE_IDENTITY.lock();
+        if !super::still_bound(&firmware) {
+            return Err(service_runtime::Error::State);
+        }
+        CLAIMED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| service_runtime::Error::State)?;
+        *identity = Some((usb.controller_id(), usb.slot_id()));
     }
     let _bound = firmware.clone();
     let mut receiver =
@@ -635,6 +681,13 @@ pub async fn attach(
         device.bind_admin(registration)?;
         crate::platform::net::iface::install_rx_drain(drain);
         narf_wireless::registry::register(device.clone());
+        // Again, now that a disconnect finds the station: one that came
+        // since the look above may have found none.
+        if !super::still_bound(&_bound) {
+            device.close();
+            retract(&device, name);
+            return Err(service_runtime::Error::State);
+        }
     }
     // `rtl.ko`: the module netdev (no wiphy for a USB function), its TX
     // entering through the same send hook; the device stays unbound from
@@ -651,7 +704,7 @@ pub async fn attach(
     }
     crate::watchdog_work::start(&device, WATCHDOG_MS);
     let worker = device.clone();
-    crate::platform::scheduler::spawn(async move {
+    crate::platform::spawn_polled(async move {
         // A withdrawn/terminal station releases its worker so a
         // re-probe does not accumulate dead owners.
         while !worker.failed.load(Ordering::Acquire) {
@@ -852,10 +905,12 @@ impl<C: ControlIo + 'static, B: PacketIo + 'static, E: Environment + 'static> Wi
             return Err(WirelessError::InvalidArgs);
         }
         state.clear_transmit();
-        let result = state
-            .service
-            .connect(request.bssid, &request.ssid, mode, pmk, &request.ie)
-            .await;
+        let result = crate::future_heap::build(|| {
+            state
+                .service
+                .connect(request.bssid, &request.ssid, mode, pmk, &request.ie)
+        })
+        .await;
         if result.is_ok() {
             self.refresh_receive(&mut state);
             match state.service.current().and_then(|authority| {

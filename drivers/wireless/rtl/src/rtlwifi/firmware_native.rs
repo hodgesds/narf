@@ -187,6 +187,10 @@ impl PciIo {
     pub(super) fn interrupt(&self) -> Option<alloc::sync::Arc<super::irq::Signal>> {
         self.msi.lock().as_ref().map(|m| m.signal.clone())
     }
+    /// The MSI vector, while one is armed.
+    pub(super) fn vector(&self) -> Option<u8> {
+        self.msi.lock().as_ref().map(|m| m.vector)
+    }
     /// Enable delivery, or disable it and release the vector. A failed
     /// cfg-space disable keeps the vector quarantined rather than freed.
     pub(super) fn deliver(&self, enabled: bool) -> bool {
@@ -570,7 +574,8 @@ fn smoke_rtlwifi_native_word_access_is_current_aligned_and_bounded() -> narf_ker
             prefetchable: false,
         },
     };
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     // SAFETY: exact private RAM/config function is exclusively owned above.
     let mut native = unsafe { PciIo::new(device, cap, region) };
     kt_assert_eq!(native.read16(2), Ok(0x3412));

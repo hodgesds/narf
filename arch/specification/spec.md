@@ -654,6 +654,57 @@ pub unsafe fn pmu::clear_dirty_counters();
 #[cfg(target_arch = "x86_64")]
 pub const x86_64::cr::CR4_PCE: u64;
 
+// Counters of other PMUs than the core one (pmu_extra.rs): `alloc_extra` has
+// one count on this CPU for what the event says, and gives a PmuCounter of the
+// kind `Extra` that is read, sampled and released like any other. A register
+// that counts by itself (`FreeCounter`: the TSC, APERF, ...) takes nothing and
+// counts from the reading at that moment. `MsrEvent` is the `msr` PMU's table
+// (msr.c); an event is present if CPUID says so and the register can be read.
+pub unsafe fn pmu::alloc_extra(event: &pmu_extra::ExtraEvent)
+    -> Result<pmu::PmuCounter, pmu::PmuError>;
+pub fn pmu::PmuCounter::runs_by_itself(&self) -> bool;   // of such a register
+// `FreeEvents` is such a PMU's table on this machine, by event number.
+// `ExtraEvent::wraps` says that somebody has to look at the counter from time to
+// time.
+// The energy counters (pmu_rapl.rs, rapl.c): `init` finds, by the CPU's model or
+// on AMD by CPUID, the registers behind `power` and `power_core` and their units.
+pub fn pmu_rapl::init() -> Option<pmu_rapl::Rapl>;
+// The idle-state residencies (pmu_cstate.rs, intel/cstate.c), by the CPU's model
+// and never under a hypervisor.
+pub fn pmu_cstate::init() -> Option<pmu_cstate::Cstates>;
+// AMD's counters outside the cores (pmu_uncore.rs, amd/uncore.c). `init` finds
+// them by CPUID, `Uncore::event` is event_init. The units are shared, so the
+// caller says which one (`instance`) and has one CPU of it use the event. A
+// memory controller's counter stops at its end and is set back in time by
+// `pmu::rebase`, to be called with each reading that was counted.
+pub fn pmu_uncore::init() -> Option<pmu_uncore::Uncore>;
+pub fn pmu::rebase(counter: &pmu::PmuCounter, now: u64) -> u64;
+// AMD IBS (pmu_ibs.rs): the fetch and the op unit are the sampling slots after
+// the core PMU's, for every function above that takes a slot. `init` finds the
+// units, `IbsModel::resolve` is perf_ibs_init, and `handle_interrupt` serves this
+// CPU's units in the NMI. `lvt_offset` names the extended LVT entry that the
+// caller has to route. A unit's count is as of its last overflow or stop.
+pub fn pmu_ibs::init() -> Option<pmu_ibs::IbsModel>;
+pub fn pmu_ibs::lvt_offset() -> Option<u8>;
+pub fn pmu_ibs::handle_interrupt(user_mode: bool, client: &mut impl pmu_ibs::IbsClient) -> u32;
+pub fn pmu::hold_slot(slot: usize) -> bool;    // stop a unit for the tick, then start_slot
+pub fn pmu_extra::probe_msr(msr: u32, mask: u64, zero: bool) -> bool;  // perf_msr_probe
+// AMD's branch records, version 2 (pmu_lbr.rs). `PmuCounter::branches` has a
+// sampling counter use them: they run from `arm_sampling` to `pause_sampling`,
+// with the filter of the counter that was armed last. `PmiClient::begin` is the
+// interrupt's chance to read them (`read_stack`, NMI-safe if `read` is); the
+// switch to a task and the first counter that wants them clear them
+// (`on_switch_in`). What the hardware filter does not tell apart
+// comes from the branch instruction, which `read` copies; fused instructions
+// before it are stepped over by their length (insn_len.rs).
+pub fn pmu_lbr::depth() -> usize;    // 0 without them
+pub fn pmu_lbr::BranchFilter::new(branch_sample_type: u64)
+    -> Result<pmu_lbr::BranchFilter, pmu::PmuError>;
+pub fn pmu_lbr::in_use() -> bool;
+pub fn pmu_lbr::on_switch_in();
+pub fn pmu_lbr::read_stack(read: impl FnMut(u64, &mut [u8]) -> usize) -> pmu_lbr::BranchStack;
+pub fn insn_len::Instruction::new(code: &[u8]) -> Option<insn_len::Instruction<'_>>;
+
 // x86_64 hybrid core PMUs (Linux intel/core.c). pmu_hybrid: CorePmu
 // {Cpu, Core, Atom}, Topology/topology(), ResolveError, CounterClass,
 // HwEvent. pmu_events: per-PMU tables (intel_perfmon_event_map,
@@ -725,7 +776,8 @@ pub unsafe fn pmi::program_lvt_pc(lapic_base: usize, vector: u8, nmi: bool, mask
 pub mod pmu {
     pub enum PmuError { NoPmu, NoFreeCounter, Stale, Unreachable }
     pub struct ArmPmu { pub name: String, pub type_: u32, pub cpus: CpuMask,
-                        pub has_irq: bool, pub caps: pmu_events::PmuCaps }
+                        pub has_irq: bool, pub caps: pmu_events::PmuCaps,
+                        pub mux_interval: narf_lib::perf_pmu::MuxInterval }
     pub struct PmuDesc { pub name: String, pub cpus: CpuMask, pub has_irq: bool,
                          pub cache_map: pmu_events::CacheMap }
     pub fn register(desc: PmuDesc) -> Option<&'static ArmPmu>;
@@ -847,15 +899,30 @@ pub mod debugreg {
 /// `hw_breakpoint_control`, `enable_step_tsk`, `clear_os_lock`): a task's
 /// EL0-only DBGB/DBGW slots and `MDSCR_EL1.MDE`/`SS`, armed by the scheduler
 /// while it runs; `MDSCR_EL1.KDE` stays clear. Every system-register access is
-/// fenced on both sides.
+/// fenced on both sides. The perf core's breakpoints have the slots that the task
+/// leaves free. A task gets past one of them by a step with none of that kind on.
 #[cfg(target_arch = "aarch64")]
 pub mod aarch64::debug {
     pub const MAX_SLOTS: usize = 16;
     /// (breakpoint slots, watchpoint slots, DebugVer) of ID_AA64DFR0_EL1.
     pub fn slots() -> (usize, usize, u8);
+    /// Allocates what each CPU that can run needs to have breakpoints, before
+    /// the first is made. `false` when there is no memory.
+    pub fn prepare() -> bool;
     pub struct TaskDebug; // new, set_step, step, set_slots(bps, wps),
+                          // step_over(watch), stepped_over,
                           // unsafe switch_in(cpu)
     pub unsafe fn switch_out(cpu: usize);
+    /// The type (0: a breakpoint) and the byte select of an EL0 breakpoint.
+    pub struct PerfBreakpoint { addr: u64, control: u8, mask: u64 }
+    pub unsafe fn set_perf_breakpoints(cpu: usize, perf: &[PerfBreakpoint]);
+    /// The slots again after a reset (`hw_breakpoint_reset`).
+    pub unsafe fn restore(cpu: usize);
+    /// The numbers of the perf core's that an exception is for, and whether the
+    /// task has one there.
+    pub struct Hits { perf: u32, task: bool }
+    pub fn breakpoints_at(pc: u64) -> Hits;
+    pub fn watchpoints_at(addr: u64, store: bool) -> Hits;
 }
 
 /// Page Attribute Table, mirroring Linux `pat_bp_init` / `pat_cpu_init` /

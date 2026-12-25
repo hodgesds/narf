@@ -65,7 +65,10 @@ pub struct NetfilterAdminHandle {
 impl NetfilterAdminHandle {
     pub fn mint(net_ns_id: u64, rights: NetfilterRights) -> Self {
         Self {
-            cap: Some(Cap::bootstrap()),
+            cap: Some(
+                Cap::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)"),
+            ),
             net_ns_id,
             rights,
         }
@@ -113,7 +116,7 @@ pub enum NetfilterAuthorityError {
 
 impl NetfilterNamespace {
     fn new(id: u64) -> Self {
-        let (conntrack, conntrack6) = super::conntrack::tables(0);
+        let (conntrack, conntrack6) = super::conntrack::tables(id, 0);
         Self {
             id,
             filter: Filter::new(),
@@ -158,6 +161,7 @@ pub(crate) fn remove(id: u64) {
         gone.conntrack.clear();
         gone.conntrack6.clear();
     }
+    narf_lib::sysctl::conntrack::remove_namespace(id);
 }
 
 #[cfg(any(test, feature = "kernel-test"))]

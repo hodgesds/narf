@@ -922,3 +922,95 @@ fn smoke_multicolor_color_ids_match_linux() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/leds", smoke_multicolor_color_ids_match_linux);
+
+// ── Hardware blink: `led_classdev::blink_set` ──────────────────────
+
+/// An LED that blinks by itself, at rates that are whole seconds only.
+#[derive(Debug)]
+struct BlinkingLed {
+    trigger: IrqSafeSpinLock<Trigger>,
+    /// What it was told: rates, and levels.
+    blinks: IrqSafeSpinLock<alloc::vec::Vec<(u32, u32)>>,
+    levels: IrqSafeSpinLock<alloc::vec::Vec<u32>>,
+}
+
+impl LedDevice for BlinkingLed {
+    fn name(&self) -> &str {
+        "smoke::blinking"
+    }
+    fn max_brightness(&self) -> u32 {
+        1
+    }
+    fn brightness(&self) -> u32 {
+        1
+    }
+    fn set_brightness(&self, level: u32) {
+        self.levels.lock().push(level);
+    }
+    fn blink_set(&self, on_ms: u32, off_ms: u32) -> bool {
+        self.blinks.lock().push((on_ms, off_ms));
+        on_ms % 1000 == 0 && off_ms % 1000 == 0
+    }
+    fn current_trigger(&self) -> Trigger {
+        self.trigger.lock().clone()
+    }
+    fn set_trigger(&self, trigger: Trigger) {
+        *self.trigger.lock() = trigger;
+    }
+}
+
+fn smoke_led_blinks_in_hardware() -> TestResult {
+    let led = Arc::new(BlinkingLed {
+        trigger: IrqSafeSpinLock::new(Trigger::None),
+        blinks: IrqSafeSpinLock::new(alloc::vec::Vec::new()),
+        levels: IrqSafeSpinLock::new(alloc::vec::Vec::new()),
+    });
+    register_led(led.clone());
+    let timer = |ms| Trigger::Timer {
+        on_ms: ms,
+        off_ms: ms,
+    };
+    let run = |trigger, ticks| {
+        led.blinks.lock().clear();
+        led.levels.lock().clear();
+        led.set_trigger(trigger);
+        for _ in 0..ticks {
+            crate::triggers::tick();
+        }
+        (led.blinks.lock().clone(), led.levels.lock().clone())
+    };
+    let hardware = run(timer(1000), 3);
+    // Another rate, which it cannot do.
+    let software = run(timer(100), 4);
+    let back = run(timer(1000), 3);
+    // Off and on again at the same rate is a new start.
+    let _ = run(Trigger::None, 1);
+    let again = run(timer(1000), 2);
+    // Without a trigger it is dark, and does not blink any more; also if the
+    // engine did not see that there was none.
+    led.levels.lock().clear();
+    led.blinks.lock().clear();
+    let device: Arc<dyn LedDevice> = led.clone();
+    crate::triggers::install_trigger(&device, Trigger::None);
+    let dark = led.levels.lock().clone();
+    crate::triggers::install_trigger(&device, timer(1000));
+    crate::triggers::tick();
+    let anew = led.blinks.lock().clone();
+    unregister_led("smoke::blinking");
+    // The worker's own ticks may come between these.
+    if hardware.0 != [(1000, 1000)] || !hardware.1.is_empty() {
+        return TestResult::Fail("told once, an LED that blinks is left alone");
+    }
+    let alternates = software.1.windows(2).all(|pair| pair[0] != pair[1]);
+    if software.0 != [(100, 100)] || software.1.len() < 4 || !alternates {
+        return TestResult::Fail("a rate it cannot do is blinked in software");
+    }
+    if back != hardware || again != hardware {
+        return TestResult::Fail("each new rate is offered to the LED");
+    }
+    if dark != [0] || anew != [(1000, 1000)] {
+        return TestResult::Fail("a trigger that is taken away stops the blinking");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/leds", smoke_led_blinks_in_hardware);

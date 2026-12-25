@@ -25,6 +25,8 @@ pub mod caps;
 pub mod ccmp;
 pub mod conn_monitor;
 pub mod cqm;
+#[cfg(feature = "kernel")]
+mod creator;
 pub mod dfs_csa;
 pub mod eapol;
 pub mod eht_caps;
@@ -65,6 +67,8 @@ pub mod twt;
 pub mod txpower;
 pub mod txq;
 pub mod wifi_pm_policy;
+#[cfg(feature = "kernel")]
+mod wiphy_work;
 pub mod wmm;
 
 #[cfg(feature = "kernel")]

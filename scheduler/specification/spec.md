@@ -201,10 +201,17 @@ pub fn clear_task_mems_allowed(task: u64);
 pub fn install_memory_pid_resolver(resolve: fn(task: u64) -> Option<u64>);
 pub fn install_process_task_resolver(resolve: fn(pid: u64) -> Option<u64>);
 pub fn online_cpu_set() -> CpuSet;
-/// Best-effort initial placement for a new task (Linux `WF_FORK`). Samples
-/// allowed, online run queues without blocking; `first` breaks ties.
+/// The initcalls are done: the default tasks they spawned may leave the boot CPU.
+pub fn release_boot_tasks();
+/// Run `start` at once, or while boot tasks are held in one of them: for a
+/// spawn that names a CPU but must not start before the initcalls are done.
+#[track_caller]
+pub fn run_after_initcalls(start: impl FnOnce() + Send + 'static);
+/// Best-effort initial placement for a new kernel task (Linux `WF_FORK`).
+/// Samples allowed, online run queues without blocking; `first` breaks ties.
 pub fn select_fork_cpu(allowed: CpuSet, first: CpuId) -> Option<CpuId>;
-/// The same for a task whose memory NUMA balancing found on `node`.
+/// The same for a child of the running user task, whose memory NUMA balancing
+/// found on `node`.
 pub fn select_fork_cpu_near(allowed: CpuSet, first: CpuId, node: Option<u32>)
     -> Option<CpuId>;
 /// Move the running task, which is about to exec, to the best CPU for it.
@@ -236,6 +243,9 @@ pub fn cpus_running_user(selects: impl FnMut(&AddressSpace) -> bool) -> CpuMask;
 pub fn set_user_perf_switch_hook(hook: fn(task: u64, running: bool));
 /// In that hook, when a task leaves the CPU: whether it was preempted.
 pub fn stackful::perf_switch_preempted() -> bool;
+/// Runs when a CPU goes idle, with interrupts masked, after the last look for
+/// work. What it leaves to `narf_lib::deferred_wake` is done before the CPU sleeps.
+pub fn set_user_perf_idle_hook(hook: fn());
 pub unsafe fn set_current_user_context(context: *mut ());
 pub fn current_user_context() -> *mut ();
 #[cfg(target_arch = "x86_64")]
@@ -1574,46 +1584,70 @@ pub struct TaskSpec {
   `sched_setaffinity(2)` and a cgroup move refuse them with `EINVAL` before any
   permission check (`PF_NO_SETAFFINITY`). The kernel itself can still move one,
   as an interrupt thread follows its interrupt.
-- **Kernel tasks and the boot CPU.** A Linux kthread runs anywhere unless
-  something binds it. `spawn`, `spawn_stackful` and `TaskSpec::unthrottled`
-  still bind a kernel task to CPU 0, because most were written for one CPU: no
-  two of them run at once, and what they share may count on that. A task leaves
-  CPU 0 one by one, at its spawn site, with `TaskSpec::kernel_any()`, once these
-  hold for it:
+- **Kernel tasks run on any CPU.** A Linux kthread runs anywhere unless
+  something binds it, and so does a kernel task here: `spawn`, `spawn_stackful`,
+  `spawn_stackful_with_options`, `spawn_budgeted`, `TaskSpec::unthrottled`,
+  `TaskSpec::budgeted` and `TaskSpec::default` allow every CPU and prefer none.
+  Placement at spawn is that of a fork (below), except in a hard interrupt,
+  where the task starts on the interrupted CPU, as unbound work queued there
+  does (`wq_select_unbound_cpu`); so a spawner may hold locks and may have
+  interrupts masked. A CPU that goes offline hands its unbound tasks
+  on; one that is bound there keeps the CPU online.
+
+  **During the initcalls they stay on the boot CPU.** That CPU serves its queue
+  only after the last initcall, so what an initcall spawns this way finds what
+  later ones set up: firmware of the root filesystem, hooks, bridges between
+  drivers. Every boot path ends this with
+  `release_boot_tasks` (`frame/`, before its executor or its tests run), also
+  where an initcall failed. The held tasks get the CPUs of any other default
+  task, through the path that `sched_setaffinity` uses, and those that are
+  queued are placed like new ones, which wakes idle CPUs. A task that another
+  CPU spawns meanwhile is either found or free from its start: both sides look
+  under the lock of the affinity registry. A task is not held if its spawner
+  names CPUs or uses `TaskSpec::kernel_any`, if `kthreads=boot` binds it for
+  good, or once something set its affinity. The pollers and interrupt tasks of
+  a module name their CPU, but a module that is loaded during boot counts on
+  firmware all the same: they are spawned with `run_after_initcalls`, which
+  leaves the spawn itself to a held task.
+
+  These hold for every such task:
   - Everything it shares with another task or with an interrupt handler is
     behind a lock or an atomic, and nothing depends on two tasks taking turns:
     no unlocked state that is only consistent between two `.await`s, no order
     of two tasks that comes from their order in one queue.
-  - A waker is stored before the condition is looked at again. On one CPU
-    nothing runs between the two; from another CPU the wake can fall there.
-  - Two spinlocks are always taken in the same order. On one CPU the two orders
-    never meet, on two CPUs they deadlock.
+  - A waker is stored before the condition is looked at again. The wake can
+    come from another CPU between the two.
+  - Two spinlocks are always taken in the same order.
   - It keeps nothing of one CPU (`current_cpu()`, per-CPU state, registers)
-    across an `.await`, and does not have to run where an interrupt is
-    delivered or on CPU 0. Linux runs the work of ACPI GPEs on CPU 0
-    (`acpi_os_execute`), because the SMI it can cause corrupts memory elsewhere
-    on some machines.
+    across an `.await`.
   - One side that clears a flag and then looks for work, and another that adds
     work and then looks at the flag, use `SeqCst` on both sides. A release
-    store and a later acquire load may change places, on x86_64 too, which one
-    CPU never shows.
-  - Its spawner needs nothing done before the task starts: it can start before
-    the spawning function returns.
+    store and a later acquire load may change places, on x86_64 too.
+  - Its spawner needs nothing done before the task starts: after the initcalls
+    it can start before the spawning function returns.
   - It may run while the devices sleep. A suspend runs on CPU 0 without a turn
     for its other tasks, but not for those elsewhere, so a task that uses a
     device stops for the suspend itself (Linux: a freezable kthread or a PM
     notifier). No poll of it takes long: a CPU has 100 ms to come between two
     polls when it is parked.
-  - Its deepest poll fits in 64 KiB. A task without a stack of its own is polled
-    on the executor's, which is 128 KiB on the boot CPU of aarch64 and 64 KiB
-    on every other CPU.
+  - Its deepest poll fits the executor's stack, unless it has one of its own:
+    64 KiB on x86_64, 128 KiB on aarch64, the same on every CPU.
 
-  Code that a system call runs too meets these on x86_64, where user tasks run
-  on every CPU on stacks of 64 KiB. aarch64 keeps user tasks on CPU 0, so there
-  the kernel task that moves is the first to run it elsewhere. A test uses
-  `__wait_off_this_cpu_for_test` to show that such a task needs no turn on the
-  boot CPU; kernel tests otherwise run with work stealing off, where every task
-  stays on the CPU that spawned it.
+  A task for which one of them cannot hold names its CPU, with the reason at the
+  call: `TaskSpec::boot_cpu`, `spawn_on_boot_cpu` and `spawn_stackful_on_boot_cpu`
+  for the boot CPU, `spawn_irq_thread` (`interrupts/`) for the CPU of an
+  interrupt. Linux runs the work of ACPI GPEs on CPU 0 (`acpi_os_execute`),
+  because the SMI it can cause corrupts memory elsewhere on some machines. Such
+  a task is bound: it stays there whatever is isolated or taken offline.
+
+  The boot argument `kthreads=boot` (`set_kthreads_default`) puts the tasks whose
+  spawner names no CPU back on the boot CPU, so that one boot tells whether a
+  freeze comes from two of them at once. It does not touch tasks spawned with an
+  affinity or with `TaskSpec::kernel_any`, which means any CPU whatever the
+  argument says. A kernel-test boot takes `boot` by default, and also runs with
+  work stealing off, where every task stays on the CPU that spawned it. A test
+  uses `__wait_off_this_cpu_for_test` to show that a task needs no turn on the
+  boot CPU; default and work stealing are as after a normal boot meanwhile.
 - **Fork placement** (`scheduler/src/fork_balance.rs`) is Linux's slow path of
   `select_task_rq_fair`, for a new process and a new thread alike
   (`wake_up_new_task` passes `WF_FORK` for both) and for unpreferred kernel
@@ -1804,7 +1838,8 @@ them, as Linux's kernel threads are.
 - **Balancing** (`sched_core_cookie_match`): a CPU steals, and an idle CPU is
   woken for, only a task that its core lets it run. Fork and exec placement
   skips groups and CPUs that the task does not fit (`sched_group_cookie_match`,
-  `fork_balance::Request::fits`). A forced idle CPU is not an
+  `fork_balance::Request::fits`). A kernel task is placed without a cookie,
+  whoever spawns it, as Linux forks it from `kthreadd`. A forced idle CPU is not an
   idle one to placement, its only task may be stolen, and it asks an idle CPU
   that fits to come for it.
 - **Forced idle time** is charged to the tasks that ran meanwhile
@@ -2194,12 +2229,14 @@ does not drain the queue. The CPU's tasks, pinned per-CPU work included,
 stay where they are, so no subsystem but perf (above) needs an offline
 callback. The online mask is untouched.
 
-A parked CPU holds no lock and runs no task. `stop_parked` INITs it there,
-and `restart_parked` starts it from the top. `run_forever` clears the
-park's idle marks (`CPU_HALTED`, the TLB-shootdown idle bit) on entry, and
-the restarted executor picks up its queue. A restart works in a restored
-hibernation image too: the trampoline is reinstalled first, because low
-memory may hold the boot kernel's copy.
+A CPU does the `deferred_wake` work that is left to it before it acknowledges
+(`smpcfd_dying_cpu`), and again when it is offline, but not in between, where
+it may be stopped. So a parked CPU holds no lock and runs no task.
+`stop_parked` INITs it there, and `restart_parked` starts it from the top.
+`run_forever` clears the park's idle marks (`CPU_HALTED`, the TLB-shootdown
+idle bit) on entry, and the restarted executor picks up its queue. A restart
+works in a restored hibernation image too: the trampoline is reinstalled
+first, because low memory may hold the boot kernel's copy.
 
 ### 3.6 Workqueues (`narf_scheduler::workqueue`, Linux `kernel/workqueue.c`)
 
@@ -2233,6 +2270,7 @@ pool with the workers it drops.
 
 ```rust
 pub fn unwind::walk_kernel(ip: u64, fp: u64, visit: impl FnMut(u64) -> bool);
+pub fn unwind::read_kernel_text(address: u64, buffer: &mut [u8]) -> usize;
 ```
 
 The kernel is built with frame pointers (`-C force-frame-pointers=yes`, Linux
@@ -2243,6 +2281,42 @@ interrupted on this CPU. It takes no lock, does not allocate and cannot fault:
 it reads the stacks of `kstack::cpu_stacks()` and the current task's own, only
 upwards in each, does not return to one it left, and stops at an address that is
 not kernel text.
+
+`read_kernel_text` copies the code at an address for such a handler that has to
+look at an instruction. It says how much of it there is, 0 for any address outside
+the image's text, so the address need not be trusted.
+
+### 3.8 Scheduler tracepoints (`narf_scheduler::task_trace`)
+
+The events of Linux's `include/trace/events/sched.h` that the scheduler makes
+itself (`narf_lib::tracepoint`). Everything they say of a task is in atomics of
+its `TaskCputime`, so an event takes no lock:
+
+- `sched_waking` and `sched_wakeup`, with `sched_stat_sleep`,
+  `sched_stat_iowait` and `sched_stat_blocked`, right before a wake makes a task
+  runnable that slept. Of racing wakers one tells of it. A wake that raced with
+  the task going to sleep is told of when the task comes to a CPU.
+- `sched_wakeup_new` when a task is first queued, and `sched_migrate_task` when
+  it is queued on another CPU than before.
+- `sched_stat_wait` when a task gets its CPU, while the task before it is the
+  running one still, and `sched_stat_runtime` at the tick and when a task leaves,
+  each since the last one, and each with the call chain of that moment.
+- `sched_switch` when a CPU goes from one task, or the idle task, to another.
+  The executor runs in between; what the event says of the task that left, and
+  the call chain it left with (`tracepoint::keep_context`), are kept for the CPU
+  meanwhile. `prev_state` is `R`, `R+` for a preempted kernel, `S`, `D` for a
+  recorded uninterruptible wait or I/O, or `X` or `Z` for a task that is done.
+
+`set_task_ids`, `set_task_comm`, `set_task_zombie`: the process layer tells what
+user space calls a task. A kernel task is `ktask/<id>`, the idle task
+`swapper/<cpu>`. `current_info` names the running task in any context, and
+`context_flags(irqs_off)` gives the `common_flags` and `common_preempt_count` of
+a record made here (`tracing_gen_ctx_irq_test`). A pending reschedule is both
+`TRACE_FLAG_NEED_RESCHED` and `TRACE_FLAG_PREEMPT_RESCHED`.
+
+The idle path reports `power:cpu_idle` around the wait, with the number that the
+state has in sysfs. An event of that path can raise work for the CPU after its
+last check for work; the CPU then does not halt.
 
 ### Live Linux user-thread policies
 

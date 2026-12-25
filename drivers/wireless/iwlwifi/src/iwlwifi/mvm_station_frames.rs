@@ -153,7 +153,7 @@ impl Owner {
     pub(in crate::iwlwifi) async fn station_management(
         &mut self,
         request: &narf_wireless::MgmtTxRequest,
-        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send,
     ) -> Result<Result<(bool, Option<(u64, u64)>), i32>, &'static str> {
         if self.phase != Phase::DataPrepared {
             return Ok(Err(frames::EBUSY));

@@ -54,7 +54,8 @@ impl Model {
             ignore_write: None,
             restrict_after: None,
             writes: Vec::new(),
-            cap: narf_capabilities::Cap::bootstrap(),
+            cap: narf_capabilities::Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
         }
     }
     fn word(&self, r: usize) -> u32 {

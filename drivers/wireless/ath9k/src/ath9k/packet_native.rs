@@ -929,6 +929,8 @@ impl Native {
             return false;
         }
         let signal = super::irq::Signal::new();
+        #[cfg(feature = "builtin")]
+        signal.set_vector(vector);
         *SIGNAL.lock() = Some(signal.clone());
         narf_interrupts::install_handler_named(vector, "ath9k", 0, vector_irq);
         let msi = Msi {
@@ -1153,7 +1155,8 @@ fn revoked_packet_authority(id: u16) -> Result<(), &'static str> {
             cfg_phys: narf_memory::PhysAddr::new(0),
         },
     };
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let bar = MmioRegion {
         phys: narf_memory::PhysAddr::new(0),
         virt: 0,

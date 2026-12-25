@@ -141,7 +141,7 @@ pub enum NvmeError {
     /// [`Controller::reset_recover`]).
     IdentityChanged,
     /// The namespace's LBA format cannot be used for block I/O (LBA
-    /// size outside 512..=4096 bytes, or per-block metadata).
+    /// size outside 512..=65536 bytes, or per-block metadata).
     NamespaceUnusable,
     /// The controller's request gate did not come free: whoever holds it
     /// made no progress for [`GATE_STALL_FAIL_MS`] while this caller
@@ -4976,7 +4976,7 @@ impl BlockDevice for NvmeBlockDevice {
         with_controller(|c| c.lba_bytes).unwrap_or(512)
     }
     fn physical_block_size(&self) -> u32 {
-        4096
+        self.logical_block_size().max(4096)
     }
     fn capacity_blocks(&self) -> u64 {
         with_controller(|c| if c.ns_usable { c.nsze } else { 0 }).unwrap_or(0)
@@ -5767,13 +5767,14 @@ const NVME_SYNC_SCRATCH_BYTES: usize = 128 * 1024;
 /// command that times out can never leave the device DMA-ing into a
 /// recycled page (audit #2: pre-fix every read/write call did
 /// `alloc_coherent(4096)` and dropped the result at function end). If the
-/// 128 KiB contiguous allocation fails the scratch falls back to one page;
-/// transfers are then split per page. The caller holds `slot`'s gate,
-/// which is what serialises the contents.
+/// 128 KiB contiguous allocation fails the scratch falls back to one block of
+/// the largest size, then to one page; transfers are then split to that size.
+/// The caller holds `slot`'s gate, which is what serialises the contents.
 fn slot_scratch(slot: &InstalledController) -> Option<&'static DmaBuffer> {
     let mut g = slot.scratch.lock();
     if g.is_none() {
         *g = alloc_coherent(NVME_SYNC_SCRATCH_BYTES, DomainId::DRIVER_0)
+            .or_else(|_| alloc_coherent(narf_block::MAX_BLOCK_SIZE as usize, DomainId::DRIVER_0))
             .or_else(|_| alloc_coherent(PAGE_SIZE as usize, DomainId::DRIVER_0))
             .ok()
             .map(|b| &*alloc::boxed::Box::leak(alloc::boxed::Box::new(b)));
@@ -5790,9 +5791,9 @@ fn map_nvme_sync_err(e: NvmeError) -> narf_block::BlockIoError {
 }
 
 /// Blocks per command for the sync scratch path: bounded by the scratch
-/// size and the controller's maximum transfer, never zero (the scratch
-/// and the max transfer are both at least one 4 KiB page, and the LBA
-/// size is at most 4 KiB for a usable namespace).
+/// size and the controller's maximum transfer, never zero. One block may
+/// be larger than a one-page scratch or a small maximum transfer: the
+/// caller checks the first, the command builder refuses the second.
 fn nvme_sync_chunk_blocks(scratch: usize, max_transfer: u32, lba_bytes: u32) -> u32 {
     let bytes = core::cmp::min(scratch, max_transfer as usize);
     core::cmp::max(1, bytes / lba_bytes.max(1) as usize) as u32
@@ -5867,6 +5868,10 @@ fn sync_io(
     run_with_replay(slot, ctrl, what, |ctrl| {
         let chunk =
             nvme_sync_chunk_blocks(buf.len(), ctrl.max_transfer_bytes(), ns.lba_bytes) as usize;
+        if chunk * lba_bytes > buf.len() {
+            // Only the one-page fallback scratch holds less than a block.
+            return Err(NvmeError::OutOfDmaMemory);
+        }
         let mut done = 0usize;
         while done < n_blocks as usize {
             let n = core::cmp::min(chunk, n_blocks as usize - done);
@@ -6462,7 +6467,8 @@ fn register_controller(instance: u32, device: narf_bus::BusDevice, cap: Cap<BusD
 /// never came free, in which case it was not touched).
 pub fn remove_controller(instance: u32, cap: &Cap<BusDeviceCap, Write>) -> Option<bool> {
     let slot = slot_of(instance)?;
-    slot.removed.store(true, Ordering::Release);
+    // Before the withdrawal, so that a `republish` that runs meanwhile sees it.
+    slot.removed.store(true, Ordering::SeqCst);
     slot.held.release();
     withdraw_controller_publications(instance);
     // The slot is already refusing new requests. If the in-flight one
@@ -6615,7 +6621,6 @@ fn rescan_held(
     slot: &'static InstalledController,
     mut ctrl: ControllerGuard,
 ) -> Result<(), NvmeError> {
-    let instance = slot.instance;
     if slot.removed.load(Ordering::Acquire) {
         return Err(NvmeError::NotReady);
     }
@@ -6629,9 +6634,24 @@ fn rescan_held(
     let authority = narf_bus::bootstrap_registry_authority();
     let (_handle, cap) = narf_bus::claim_device_cap(&authority, device.addr)
         .map_err(|_| NvmeError::ControllerFailed)?;
-    withdraw_controller_publications(instance);
-    register_controller(instance, device, cap);
+    republish(slot, device, cap);
     Ok(())
+}
+
+/// Replace a controller's publications by its present namespace set. A
+/// removal on another CPU may have withdrawn them in between: then nothing of
+/// the controller stays registered.
+fn republish(
+    slot: &'static InstalledController,
+    device: narf_bus::BusDevice,
+    cap: Cap<BusDeviceCap, Write>,
+) {
+    withdraw_controller_publications(slot.instance);
+    register_controller(slot.instance, device, cap);
+    // `remove_controller` marks the slot before it withdraws.
+    if slot.removed.load(Ordering::SeqCst) {
+        withdraw_controller_publications(slot.instance);
+    }
 }
 
 /// [`recover_slot`] under a gate the caller already holds. Returns the
@@ -6686,8 +6706,7 @@ fn recover_held(
             if report.namespaces_changed {
                 // Re-publication takes the gate itself.
                 drop(ctrl);
-                withdraw_controller_publications(instance);
-                register_controller(instance, device, cap);
+                republish(slot, device, cap);
                 let _ = writeln!(
                     narf_console::Writer,
                     "nvme: {name}: recovered; namespace set changed, re-published"
@@ -6798,8 +6817,7 @@ fn aer_poll_instance(instance: u32) {
     let Ok((_handle, cap)) = narf_bus::claim_device_cap(&authority, device.addr) else {
         return;
     };
-    withdraw_controller_publications(instance);
-    register_controller(instance, device, cap);
+    republish(slot, device, cap);
     let _ = writeln!(
         narf_console::Writer,
         "nvme: {}: namespace set changed (AER), re-published",

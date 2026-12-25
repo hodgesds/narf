@@ -105,11 +105,25 @@ registers `DebugDir::set_refresh(owner, fn())`: the hooks run, with no
 tree lock held, before the VFS looks up or lists that directory, and only
 make idempotent builder calls. `debugfs::register_dir(name: &'static str,
 dir: Arc<dyn DirOps>)` (Linux `debugfs_create_dir(name, NULL)`; a taken name
-or `sched` is `AlreadyExists`) and `debugfs::unregister_dir(name)` keep
+or `sched` or `tracing` is `AlreadyExists`) and `debugfs::unregister_dir(name)` keep
 working for hand-written top-level directories. Every entry carries
 `debugfs::attrs()` (the superblock identity) and an inode number from
 `debugfs::alloc_ino()` / `alloc_ino_range(count)` (`get_next_ino()`), which
 never collides with the fixed `sched/` tree.
+`tracing/` shows `tracefs` (`tracefs::TraceFs`), which has one superblock and is
+mounted at `/sys/kernel/tracing`, an empty directory of sysfs for that.
+It describes the tracepoints of `narf_lib::tracepoint`: `available_events`,
+`events/<system>/<event>/id` (`attr.config` of a `PERF_TYPE_TRACEPOINT` event)
+and `format` (the text of its records' layout), and what `perf record` copies
+into its file: `events/header_page`, `events/header_event`, an empty
+`events/ftrace/`, `printk_formats` and `saved_cmdlines`. Directories are 0750,
+files 0440 and the root 0700, as in Linux. `available_tracers` and
+`current_tracer` say `nop`. There is no trace buffer, so no file that reads,
+fills or filters one (`trace`, `trace_pipe`, `tracing_on`, `enable`, `filter`,
+`trigger`, `set_event`), and there are no kprobes and uprobes, so neither
+`kprobe_events` and `uprobe_events` nor their PMUs under
+`/sys/bus/event_source/devices`. `tracefs::kernel_function(symbol)` is
+`kallsyms_lookup_name` and `kallsyms_lookup_size_offset`, for event filters.
 The DRM core fills `dri/` (see `drivers/gpu/specification/spec.md`).
 `wakeup_sources` (0444) prints `narf_bus::wakeup::wakeup_sources_stats_text()`
 (`wakeup_sources_stats_seq_show`'s table).
@@ -204,6 +218,15 @@ is the one user. LINUX-GAP: through `writev(2)` and the other write calls it is
 is not checked, and a `writev(2)` or `readv(2)` of several segments is one
 event, not one for each.
 
+`FileOps::message_ops()` is `Some` for a device whose every read and write is
+one whole message (`/dev/fuse`). `MessageOps::read_message(max, copy)` gives the
+next one of at most `max` bytes to `copy`, which puts it into the caller's
+buffer. `write_message(len, fetch)` takes one of `len` bytes or refuses it, and
+has `fetch` copy the parts it wants. All read and write calls use them in place
+of `read` and `write`, also for a length of 0, and leave the position alone. A
+blocking read waits for a message in each of them; LINUX-GAP: in `io_submit(2)`
+it is `EAGAIN`.
+
 `FileOps::hardware_clock()` optionally returns the retained precision-clock
 interface for a dynamic clock fd, and `FileOps::ptp_clock()` its
 `narf_time::phc::ClockHandle` (the registry state `clock_adjtime` needs:
@@ -234,6 +257,9 @@ options, creator uid/gid and whether this is the initial mount namespace.
 - `register_fs_type(FileSystemType)` registers a contextual constructor.
 - `register_fstype(name, FsBuilder)` adapts the existing source/options
   callback; `register_block_fstype` also records the block-device requirement.
+- `check_disk_blocks(dev, most, complaint)` refuses (`InvalidData`, `EINVAL`)
+  a disk whose logical blocks are above the `most` bytes that a type takes,
+  with the line that Linux prints then on the console.
 - Duplicate registration replaces the descriptor. Exact names precede
   explicitly enabled `name.subtype` matches. Aliases are separate entries.
 - `FileSystemType::owner` (`MountOwner`, set with `owned_by`) says whose
@@ -387,6 +413,28 @@ away, where the next one of that name has them).
 LINUX-GAP: `BLKRRPART` does not look for an exclusive opener of the whole disk,
 `BLKPG_RESIZE_PARTITION` past the end of the disk is `EINVAL`, where v6.8
 accepts it, and `BLKPG` takes the 64-bit layout of its argument only.
+
+A driver of another crate whose disks come and go on demand (`loop` and `nbd`
+do it this way) uses `devfs_block`:
+
+```rust
+pub struct BlockMajor { major: u32, name: &'static str,
+                        number: fn(&str) -> Option<(u32, u32)> }
+pub fn register_blkdev(major: BlockMajor);        // numbers, /proc/devices
+pub fn add_disk(name: &'static str, dev: Arc<dyn BlockDeviceSync>); // does not read
+pub fn del_disk(name: &str);                      // its partitions first
+pub fn disk_changed(name: &str, resized: bool);   // sysfs, uevent `change`
+pub fn read_partitions(name: &str);               // reads the disk: may wait
+```
+
+`add_disk` returns without reading the disk, whose requests may need the very
+task that adds it. The driver calls `narf_block::check_block_device(name)`, from
+a task that can wait, as soon as the disk can be read: until then the write
+policy knows the disk by its name alone.
+
+`sysfs::register_disk_attrs(add: fn(&'static str, &Kobject))` lets it add
+attributes to `/sys/block/<disk>/`; it is asked about every disk whenever the
+tree is refreshed.
 
 A target may announce a condition of its own in a CHANGE uevent of the mapping
 (`EventSink::uevent`): `verity` names a corrupt block.
@@ -823,7 +871,17 @@ where files on it are still open.
 
 `/dev` block nodes (`BlockFile`) split a request into device calls of at
 most `max_chunk_lbas(block_size)` LBAs (≤ 65 535, ≤ 1 MiB) and return the
-short count when a later chunk fails. `efivarfs` is read-only (EROFS, mounted
+short count when a later chunk fails. A write of a part of a logical block
+reads the block first; the writes of one device that meet in a block take
+turns, whatever node they come through, so neither undoes the other.
+`FileOps::block_limits() -> Option<block_node::BlockLimits>` gives the logical
+block, `io_min` and the memory alignment of the disk behind a block node (`None`
+for any other file), and `block_node::limits_of(rdev)` the same for a device
+number. `BLKBSZGET` reports a block size of up to a page that the size of the
+device allows, or what `BLKBSZSET` set since the device was first opened.
+`block_node::BlockClaims` is what makes the writes take turns, for a
+filesystem that writes parts of blocks as well.
+`efivarfs` is read-only (EROFS, mounted
 `ro`) only under `narf.disks=root-ro`; every other policy mounts it
 read-write, matching Linux (`efivarfs::efivars_writable`). pstore (§3.9) asks
 the same function before it writes or erases a record.
@@ -968,8 +1026,9 @@ impl FsError {
 // FsError::Interrupted: a killable wait (narf_filesystem::killable) was
 // abandoned because the caller was sent SIGKILL. Maps to EINTR.
 // FsError::Restart: a signal or the freezer ended an interruptible wait
-// before anything was done (-ERESTARTSYS), as in a /dev/hwrng read. The
-// read(2) family runs the call again, or returns EINTR after a handler
+// before anything was done (-ERESTARTSYS), as in a /dev/hwrng read
+// (narf_filesystem::killable::interruptible). The read(2) family and
+// ioctl(2) run the call again, or return EINTR after a handler
 // without SA_RESTART. Maps to EINTR where a call cannot be run again.
 // FsError::NoKey: an fscrypt key is absent (an encrypted file opened or a
 // directory changed while locked, a key the keyring does not hold). ENOKEY.
@@ -1087,6 +1146,14 @@ pub async fn evict_inode_dentries(targets: &[usize]) -> usize;
   implementation) use the in-place move for plain same-directory renames;
   the disk-backed filesystems still unhash + republish and can adopt the
   same two calls when their rename paths are next touched.
+- A backend's `rename_to` between two directories decides under a lock of its
+  own that neither name is a directory that holds the other one's (Linux
+  `lock_rename` under `s_vfs_rename_mutex`): the VFS compares the two paths
+  with nothing held. `MemDir` keeps its parent for this, changed only under
+  the superblock's `rename_lock`. Moving a directory below itself is
+  `InvalidPath` (EINVAL), replacing one that holds the source `Busy`
+  (ENOTEMPTY). A `MemDir` that was removed or replaced takes no more names
+  (`NotFound`, Linux `S_DEAD`).
 - Path resolution first attempts an RCU dentry walk. Hash buckets are immutable
   QSBR publications keyed by directory identity and component name. Each step
   samples the child sequence and then validates the parent sequence, forming
@@ -1199,6 +1266,16 @@ pub trait DirOps {
         uid: u32,
         gid: u32,
     ) -> FsFuture<'_, Arc<dyn FileOps>>;
+    fn mknod_with_attrs(
+        &self,
+        name: &str,
+        file_type: FileType,
+        rdev: u64,
+        perms: u16,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'_, Arc<dyn FileOps>>;
+    fn mkdir_with_attrs(&self, name: &str, attrs: NewDirAttrs) -> FsFuture<'_, Arc<dyn DirOps>>;
 }
 pub struct ReadOptions { pub nonblocking: bool } // Default: false
 pub trait FileOps {
@@ -1392,6 +1469,15 @@ first, and if the owner or the mode is then refused, it removes the file and
 reports the refusal.
 `MemFs::with_seeds` makes its files with mode 0666, `MemFs::with_programs` with
 0755: `execve` refuses a file without an x bit to everybody.
+
+`DirOps::mknod_with_attrs(name, file_type, rdev, perms, uid, gid)` and
+`DirOps::mkdir_with_attrs(name, NewDirAttrs)` do the same for device nodes,
+FIFOs and directories. A `DirOps::mknod` without attributes makes a node of
+root's with mode 0600, so the default, which sets the attributes afterwards,
+opens it to no one too early; what is refused removes the node again. A tmpfs
+directory, FIFO or device node counts against the inode quota of its owner, and
+a chown moves the charge. FIFOs and device nodes there keep an access ACL
+(`shmem_special_inode_operations`), and a FIFO keeps its special mode bits.
 
 `DirOps::tmpfile(mode, uid, gid)` makes the inode of an `O_TMPFILE` in the same
 way: with its mode and owner and charged to that owner's quota, or not at all.
@@ -1639,11 +1725,37 @@ task of its own where the stack of its submitter runs low, charged to the same
 process, and is an I/O error when there is no memory for a stack or when it has
 been handed on more often than there are loop devices. `LOOP_CHANGE_FD`
 takes only a file that gives the device the same number of sectors.
+`LOOP_SET_BLOCK_SIZE` takes any logical block of the block layer (512 to 65536,
+0 for the default) while nothing has claimed the disk (`EBUSY`), and reads its
+partitions again; `LO_FLAGS_DIRECT_IO` needs blocks no smaller than those of the
+disk that backs the device.
 Its default FileOps implementation delegates to the existing ioctl hook;
 overlay forwards it to the active file of a special file, and refuses one on a
 regular file that was in a lower layer when it was looked up, as
 `ovl_file_operations` has no ioctl handler.
 Drivers never dereference process addresses themselves.
+`caller_file(fd: i32) -> Result<Arc<dyn FileOps>, FsError>` is the lookup for a
+request that names a descriptor and arrives without an `IoctlContext`, such as
+a netlink message: the calling process's table, `BadFd` for a descriptor that is
+not open or is `O_PATH`. The syscall layer installs it
+(`install_caller_file_hook`).
+
+`FileOps::stream_socket() -> Option<&dyn StreamSocket>` is a connected TCP or
+`AF_UNIX` stream socket as a kernel service uses one (Linux `sock_sendmsg` on a
+`struct socket`; default `None`). `StreamSocket` has `recv_now(buf)`,
+`send_now(buf, more)`, neither of which waits (`WouldBlock`; 0 bytes received
+is the end of the stream), and `shutdown()`. `stream_socket::recv_exact` and
+`send_all` wait on the file's readiness and move a whole message, whose bytes a
+callback hands out piece by piece; a `stop` condition ends the wait
+(`Canceled`), and a stream that ends in the middle is `BrokenPipe`.
+`KeptSocket::new(file)` (`None` for no stream socket) is for a service that
+goes on with the socket after the program that handed it over has closed its
+descriptors or ended: the connection stays up until the `KeptSocket` is
+dropped, which closes it if no descriptor is left. It must be dropped where no
+lock is held. A socket implements `StreamSocket::{keep, let_go}` for it.
+
+`killable::interruptible(future)` gives up (`None`) when the calling task has a
+signal to take while it waits.
 
 A device that overrides plain `FileOps::ioctl(cmd, arg)` gets `arg` as the
 caller passed it and copies through `uaccess`:
@@ -2006,8 +2118,9 @@ machine does not have is refused. It is pushed into the scheduler's per-task
 allowed-node table on attach and on a write at the task's level or above it.
 Both masks reach the leader and the other threads of a process alike, by their
 Linux ids (`install_process_task_resolver`). A new thread or process is placed
-before its ids are published, so `cgroupfs::post_fork(tid, tgid)` gives it the
-masks of its cgroup before it first runs (`cpuset_fork`).
+before its ids are published, so `cgroupfs::post_fork(tid)` gives it the
+masks of its cgroup before it first runs (`cpuset_fork`), and the `cpu` settings
+if `cgroup.subtree_control` was written or the task was moved during the fork.
 The legacy cgroup-v1 `cpuset.memory_migrate` file is not exposed on the
 cgroup-v2 mount. Effective-memory-mask changes affect subsequent placement;
 they do not implicitly migrate already-resident pages.
@@ -2057,8 +2170,14 @@ the limits of `simple_xattr`.
 `cgroup.subtree_control` validates a write atomically, applies repeated
 controller operations in input order (the last operation wins), enforces the
 no-internal-process rule, and refuses to withdraw a controller still delegated
-by a child. Cgroup-namespace paths are relative to the namespace root and use
-`..` components for visible sibling cgroups. The writable `cgroup.type`
+by a child. A controller that is turned on takes over the tasks that the
+children have (`ControllerState::on_enable`), and one that is turned off leaves
+them to the levels above, whose limits hold on (`on_disable`). One change of the
+hierarchy goes on at a time, as under Linux's `cgroup_mutex`: `mkdir`, `rmdir`,
+and the writes to the `cgroup.*`, `cpu.*` and `cpuset.*` files. Forks and exits
+do not wait for it.
+Cgroup-namespace paths are relative to the namespace root and use `..` components
+for visible sibling cgroups. The writable `cgroup.type`
 transition rejects populated groups and domain-controller conflicts.
 `fork_thread_inherit(parent_tid, parent_tgid, child_tid)` inherits a creating
 thread's css-set override. `clone_into(dst, parent_tid, parent_tgid, child,
@@ -3488,7 +3607,11 @@ securityfs and mqueue. Advisory locks and `write_count` go by it.
   A folio someone holds is in use *as the cache's copy* (a writer updating
   it, a reader copying out, a user mapping) — evicting it would let the next
   lookup refill a second, divergent copy (Linux reclaim likewise fails to
-  freeze such a folio's refcount).
+  freeze such a folio's refcount). `mapped_clean_pages(from, &mut pages)` names
+  clean pages that user mappings hold, as `MappedPage { anchor, offset, phys }`,
+  for the layer that owns the mappings to unmap when memory is short
+  (`try_to_unmap`); `is_mapped_page(phys)` tells whether that went well, and
+  `mapped_pages()` counts all mapped ones.
 - Lock order / reclaim: the cache lock is an `IrqSafeSpinLock` never held
   across `.await` or while waking; allocation under it relies on
   `narf_memory::reclaim::GLOBAL_ALLOC_RUNS_SHRINKERS == false`, which the
@@ -3889,7 +4012,16 @@ mis-throttling a live task. The per-CPU ratelimit state (`current` and
 `FuseConnection` implements the Linux FUSE 7.36 message transport used
 by `/dev/fuse` and `virtiofs`. Each open of `/dev/fuse` owns one
 connection; reads return exactly one complete request and writes match
-replies by the non-zero `unique` identifier.
+replies by the non-zero `unique` identifier. Both are `MessageOps` of the
+device, so every read and write call passes a message whole. As in
+`fuse_dev_do_read`, a buffer below `FUSE_MIN_READ_BUFFER` (8192 bytes) or without room for a write of `max_write` bytes is `EINVAL`. A
+request that is still longer than the buffer ends with `EIO`, or with `E2BIG`
+for `SETXATTR`, and the read takes the next one; one that cannot be copied into
+the buffer ends with `EIO`. One read takes at most 4096 queued forgets. As in
+`fuse_dev_do_write` the header of an answer decides before the rest is copied:
+`ENOENT` if no such request waits, and, by the `out_args` of the request, `EINVAL`
+for an answer of the wrong length and `EIO` to the caller. LINUX-GAP: `splice(2)`
+from `/dev/fuse` is `EINVAL`, and `splice(2)` into it does not keep a long answer in one piece.
 
 `FUSE_DEV_IOC_CLONE` replaces a fresh `/dev/fuse` endpoint with another
 daemon endpoint on the source fd's connection. Cloned endpoints share
@@ -4039,7 +4171,9 @@ SETLK, and SETLKW with the daemon file handle; local filesystems retain
 the kernel advisory-lock table fallback.
 
 `FileOps::fallocate`, `seek`, and `copy_file_range_to` expose native
-range operations. FUSE maps these to FALLOCATE, LSEEK (for SEEK_DATA /
+range operations. `FileOps::fallocate_modes` names the `FALLOC_FL_*` flags that
+`fallocate` knows: the syscall layer answers any other with `EOPNOTSUPP` before
+it changes anything of the file. FUSE maps these to FALLOCATE, LSEEK (for SEEK_DATA /
 SEEK_HOLE), and COPY_FILE_RANGE when both files share one connection;
 the syscall layer retains truncate/zero, generic seek, and buffered-copy
 fallbacks for filesystems that return `Unsupported`.
@@ -4217,6 +4351,10 @@ cache the daemon's `revents`. `FUSE_NOTIFY_POLL` invalidates that
 registration so the next readiness query re-polls the daemon. Poll
 requests never leave ordinary reply slots behind.
 
+`FUSE_INIT` is queued before mount(2) returns (`FuseFs::send_init`, Linux
+`fuse_send_init`), so it is the first request the daemon reads, and its header
+names no caller; a task on any CPU waits for the answer
+(`FuseFs::process_init_reply`).
 `FUSE_INIT` uses the Linux 7.45 64-byte extended request/reply layout. The
 client advertises only implemented protocol features, accepts compatible
 short legacy replies by zero-extending them, intersects daemon flags with
@@ -4249,20 +4387,43 @@ filesystem uid/gid and visible process id through a boot-installed
 request-context provider. Kernel-only callers retain the zero-valued
 fallback when no userspace provider is installed.
 
-Daemon `INVAL_INODE`, `INVAL_ENTRY`, and `DELETE` notifications are
-wire-validated and accepted. They require no cache mutation while the
-FUSE bridge remains uncached; adding inode, dentry, or page caching must
-attach the corresponding invalidation before enabling that cache.
-`STORE` retains daemon-provided ranges per connection and `RETRIEVE`
-answers with a one-way `FUSE_NOTIFY_REPLY` carrying the matching bytes.
-Both are bounded by the data of one request by Linux's default (32 pages) per
-connection: older ranges go when a new one needs the room, and `RETRIEVE` is
-`ENOMEM` while that much waits to be read. A `STORE` too large to keep removes
-the older range at its offset. A connection that has ended keeps no range and
-answers `RETRIEVE` with `ENODEV`; a write to a `/dev/fuse` that was never mounted is
-`EPERM`.
-`RESEND`, `INC_EPOCH`, and `PRUNE` are wire-validated; epoch changes are
-tracked and prune drops the requested number of retained ranges.
+A node that an open file, a directory in use or the root refers to has one
+inode per connection (`FuseInode`, Linux's `struct fuse_inode`), which goes
+with the last of them. The inode has the file's size, as the daemon said it
+last or a write extended it, and a page cache (`FileMapping`, charged and
+reclaimed like any other). A daemon's notification about any other node is
+`ENOENT`.
+
+- `STORE` puts data into the page cache and extends the file (`fuse_notify_store`).
+  A page that is not there gets there only whole, or from its start to the end of
+  the file. A read takes what is there and asks the daemon for the rest. The daemon's
+  answers to reads are not kept.
+- `RETRIEVE` answers with a one-way `FUSE_NOTIFY_REPLY` that carries what the page
+  cache has from the offset on, within the file, `max_write` and `max_pages`. It is
+  `ENOMEM` while the data of one request by Linux's default (32 pages) waits to be
+  read, and `ENODEV` once the connection has ended.
+- Pages go with `INVAL_INODE` over their range, with a write, copy or fallocate that
+  touches them, with a truncation, whenever the daemon reports another size, and with
+  an open whose reply lacks `FOPEN_KEEP_CACHE`. With `FUSE_AUTO_INVAL_DATA` another
+  `mtime` drops them too; with `FUSE_EXPLICIT_INVAL_DATA` another size drops only the
+  page with the end and those after it. An open with `FOPEN_DIRECT_IO` or a passthrough
+  backing does not use them.
+- An attribute reply that was asked for before a later change of the size does not
+  count (`fuse_inode::attr_version`); the reply to a `SETATTR` always does.
+- A node id that comes back with another generation or type gets a new inode, and a
+  daemon sees the `FORGET` of a file only once the inode it was the last user of is
+  gone. A `LOOKUP` answered with node 0 is `ENOENT`.
+- `INVAL_INODE` also puts the attributes out of date that `default_permissions` goes by.
+- `INVAL_ENTRY` and `DELETE` check the message and the parent (`ENOTDIR` if it is no
+  directory). No directory entry is kept, so there is none to drop, and the answer is
+  `ENOENT`, as in Linux for a name that is not in the dentry cache. A dentry cache must
+  attach the invalidation here before it is enabled.
+- `PRUNE` checks its list of nodes; an unused node is never kept. `INC_EPOCH` counts,
+  and `RESEND` is only checked.
+
+A read or write of a `/dev/fuse` on which nothing was mounted yet is `EPERM`, and a
+read is `ENODEV` once the connection has ended; `poll` reports `POLLERR` for both.
+`max_pages` is at most 256 (`fuse_max_pages_limit`).
 
 When the daemon negotiates `DO_READDIRPLUS`, directory enumeration uses
 `READDIRPLUS`, validates each combined entry/dirent record, and emits an
@@ -4604,9 +4765,14 @@ devices share one coldplug window without replaying incomplete early-boot
 kobjects or dropping the graphical master before systemd-udevd starts.
 The perf discovery projection is
 `/sys/bus/event_source/devices/{<core PMUs>,software,narf_trace}`
-(`populate_perf_event_sources`). No core PMU has a `cpumask` file: perf's
-`pmu_is_uncore` treats any PMU with one as uncore and forces system-wide
-counting on it.
+(`populate_perf_event_sources`) and a directory for each PMU in the registry
+(`narf_lib::perf_pmu`), which appears when the PMU registers
+(`publish_perf_pmu`): `type`, `perf_event_mux_interval_ms`, the `format`,
+`events` and `caps` attributes it registered with, and `cpumask` for a PMU that
+several CPUs share, read anew each time. Every PMU has
+`perf_event_mux_interval_ms`; a write takes what `kstrtoint` does and answers
+EINVAL below 1. No core PMU has a `cpumask` file: perf's `pmu_is_uncore` treats
+any PMU with one as uncore and forces system-wide counting on it.
 
 On x86_64 the core PMUs are generated by `sysfs::perf_x86` from the boot
 CPU's identification (`X86PmuIdent`: vendor, family/model, CPUID 0xA,
@@ -4634,9 +4800,15 @@ RTM, PERF_CAPABILITIES, CPUID 0x23) and the core-PMU topology
   NUL-padded as Linux's `snprintf` return value leaves it).
 - `caps/`: `pmu_name` from the `intel_pmu_init` model switch (or its
   `generic_arch_v*` fallback) and `max_precise` (0: NARF has no PEBS).
-  Non-hybrid model-specific `format/` and `events/` extras, `caps/branches`
+  A non-hybrid Ice Lake, Sapphire Rapids or Granite Rapids with
+  `PERF_CAP_METRICS` has `slots` and its `topdown-*` events (`group_events_td`).
+  Other non-hybrid model-specific `format/` and `events/` extras, `caps/branches`
   and the PMU-root `freeze_on_smi` control are not published.
-- Non-Intel: `cpu` (`type` 4) with the architectural raw-event fields.
+- Non-Intel: `cpu` (`type` 4) as `amd_pmu_init` has it: `amd_format_attr`
+  (`event` in `config:0-7,32-35`), the aliases of the family's
+  `amd_event_map` with the 12-bit event number, `caps/max_precise` (0), and
+  `caps/branches`, the depth of the branch records, where the CPU has version 2
+  of them.
 - Every core PMU above, hybrid or not, Intel or not, has the PMU-root
   `rdpmc` control of `x86_pmu_attr_group`, mode 0600.
 
@@ -4644,7 +4816,8 @@ The device set is decided when the projection is populated, after SMP
 bring-up has recorded each CPU's core type; populating again replaces it.
 On aarch64 each PMU of `narf_arch::aarch64::pmu::pmus` has a directory under
 its own name (`armv8_pmuv3`, `armv8_cortex_a53`, `armv8_pmuv3_0`, ...; there is
-no `cpu`) with its `type`, `cpus` (the CPUs it counts on), `format/{event,long,
+no `cpu`) with its `type`, `perf_event_mux_interval_ms`, `cpus` (the CPUs it
+counts on), `format/{event,long,
 rdpmc,threshold,threshold_compare,threshold_count}`, `events/*` for the entries
 of `armv8_pmuv3_event_attrs` whose PMCEID bit is set, and `caps/{slots,
 bus_slots,bus_width,threshold_max}` from `PMMIR_EL1`. `caps/branches` is absent,
@@ -4718,16 +4891,24 @@ ownership, excluding the temporary reference used for enumeration.
 `procfs::net::register_named_table` registers the file of one device
 (`/proc/net/bonding/<bond>`) with the device's network namespace
 (`ProcFile::net_ns_id`); readers in another one neither list nor find it.
-`/proc/net/nf_conntrack` is 0440 and belongs to root of the user namespace that
+`/proc/net/nf_conntrack` has the lines of `ct_seq_show`: a state for TCP alone,
+type, code and identifier for ICMP and ICMPv6 in place of ports, `[UNREPLIED]` and
+`[ASSURED]`. It is 0440 and belongs to root of the user namespace that
 the network namespace was made in, or to the host's root when that one had no
 ids at the time (`nf_conntrack_standalone_init_proc`).
 `/proc/sys/net/netfilter/nf_conntrack_count` is the number of flows tracked in
 the reader's network namespace (`procfs::net::install_conntrack_count`);
-`nf_conntrack_max` (at least 1, also as `net.nf_conntrack_max`),
-`nf_conntrack_tcp_loose` and the timeouts beside it are
-`narf_lib::sysctl::conntrack`, one value for all namespaces.
-`nf_conntrack_buckets` takes and shows a number, but tracking has no hash table
-to size. There is nothing for features that connection tracking does not have.
+`nf_conntrack_max` (at least 1; in the initial namespace also as
+`net.nf_conntrack_max`) and `nf_conntrack_buckets`, which takes and shows a
+number but has no hash table to size, are the host's: another namespace only
+reads them. The other keys beside them (`nf_conntrack_checksum`,
+`nf_conntrack_tcp_loose`, `_tcp_be_liberal`, `_tcp_ignore_invalid_rst`,
+`_tcp_max_retrans`, the timeouts) have a value of their own in each network
+namespace (`narf_lib::sysctl::conntrack::of`), with Linux's defaults in a new
+one. Their files (`narf_userspace::conntrack_sysctl`) belong to the namespace's
+root (`net_ctl_set_ownership`), and `CAP_NET_ADMIN` over it is as good
+(`net_ctl_permissions`). There is nothing for features that connection tracking
+does not have.
 All network tables registered with `procfs::net::register_table` appear under
 `/proc/net`, `/proc/<pid>/net` and the corresponding thread directories.
 `ProcFile::net_view` binds the open file to the calling thread (`None`) or

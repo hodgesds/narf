@@ -374,7 +374,8 @@ fn smoke_brcm_revoked_board_source_precedes_native_pcie_configuration_dma_and_mm
             cfg_phys: narf_memory::PhysAddr::new(0),
         },
     };
-    let cap = Cap::<narf_bus::BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<narf_bus::BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let region = narf_bus::MmioRegion {
         phys: narf_memory::PhysAddr::new(0),
         virt: 0,

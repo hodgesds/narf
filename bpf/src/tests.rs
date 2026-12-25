@@ -68,9 +68,10 @@ unsafe impl narf_tracing::TypedProbe for OtherTypedTraceSample {
 /// `load`/`asm`/`diff_run` helpers the hand-written cases use — there is one
 /// comparison in this crate and the fuzzer goes through it.
 mod jit_fuzz;
+mod perf;
 mod sockmap;
 
-// Minted once, at first use, and cached — `Cap::bootstrap()` allocates an
+// Minted once, at first use, and cached — `Cap::bootstrap_with` allocates an
 // object-table slot per call, so calling it per test would leak a slot per
 // smoke run.
 fn load_cap() -> &'static Cap<BpfProgLoad, Grant> {
@@ -79,10 +80,10 @@ fn load_cap() -> &'static Cap<BpfProgLoad, Grant> {
         IrqSafeSpinLock::new(None);
     let mut g = SLOT.lock();
     if g.is_none() {
-        let c: &'static _ = alloc::boxed::Box::leak(alloc::boxed::Box::new(Cap::<
-            BpfProgLoad,
-            Grant,
-        >::bootstrap()));
+        let c: &'static _ = alloc::boxed::Box::leak(alloc::boxed::Box::new(
+            Cap::<BpfProgLoad, Grant>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
+        ));
         *g = Some(c);
     }
     g.expect("just installed")
@@ -1473,8 +1474,11 @@ fn smoke_bpf_probe_attach_fires() -> TestResult {
         return TestResult::Fail("load rejected the probe program");
     };
 
-    let attach_cap = Cap::<crate::prog::BpfAttach, Grant>::bootstrap();
-    let install_cap = Cap::<ProbeHandlerInstall, Grant>::bootstrap();
+    let attach_cap =
+        Cap::<crate::prog::BpfAttach, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
+    let install_cap = Cap::<ProbeHandlerInstall, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let probe_id = dispatch::reserve_probe_id();
 
     if crate::attach::attach_probe(&attach_cap, &install_cap, probe_id, prog.clone()).is_err() {
@@ -1540,8 +1544,11 @@ fn smoke_bpf_typed_probe_reads_declared_field() -> TestResult {
         return TestResult::Fail("typed program accepted a raw context execution");
     }
 
-    let attach_cap = Cap::<crate::prog::BpfAttach, Grant>::bootstrap();
-    let install_cap = Cap::<ProbeHandlerInstall, Grant>::bootstrap();
+    let attach_cap =
+        Cap::<crate::prog::BpfAttach, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
+    let install_cap = Cap::<ProbeHandlerInstall, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let probe_id = dispatch::reserve_probe_id();
     if crate::attach::attach_probe(&attach_cap, &install_cap, probe_id, prog.clone()).is_err() {
         return TestResult::Fail("typed attach failed");
@@ -1595,8 +1602,11 @@ fn smoke_bpf_typed_probe_direct_field_load_reads_bytes() -> TestResult {
         return TestResult::Fail("direct typed program accepted a raw context execution");
     }
 
-    let attach_cap = Cap::<crate::prog::BpfAttach, Grant>::bootstrap();
-    let install_cap = Cap::<ProbeHandlerInstall, Grant>::bootstrap();
+    let attach_cap =
+        Cap::<crate::prog::BpfAttach, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
+    let install_cap = Cap::<ProbeHandlerInstall, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let probe_id = dispatch::reserve_probe_id();
     if crate::attach::attach_probe(&attach_cap, &install_cap, probe_id, prog.clone()).is_err() {
         return TestResult::Fail("direct typed attach failed");
@@ -1667,8 +1677,11 @@ fn smoke_bpf_probe_attach_rejects_sleepable_program() -> TestResult {
     let Ok(prog) = load("sleepy", insns, Context::Sleepable) else {
         return TestResult::Fail("load rejected a sleepable program");
     };
-    let attach_cap = Cap::<crate::prog::BpfAttach, Grant>::bootstrap();
-    let install_cap = Cap::<ProbeHandlerInstall, Grant>::bootstrap();
+    let attach_cap =
+        Cap::<crate::prog::BpfAttach, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
+    let install_cap = Cap::<ProbeHandlerInstall, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let probe_id = dispatch::reserve_probe_id();
     // A probe site runs with IRQs masked, so it provides `Atomic` and only
     // `Atomic`. The mismatch is a type error at attach (spec §4.5).
@@ -2846,6 +2859,7 @@ fn smoke_bpf_jit_gates_two_and_three_refuse_what_they_name() -> TestResult {
         }],
         bare_access_sites: alloc::vec![narf_bpf_verifier::BareAccessSite { insn_index: 0 }],
         typed_load_sites: alloc::vec::Vec::new(),
+        ctx_reads: 0..0,
         subprogs: alloc::vec::Vec::new(),
         uses_arena: arena,
         kfunc_calls: alloc::vec::Vec::new(),
@@ -4346,7 +4360,7 @@ use crate::map::{
     BpfMap, BpfMapCap, MapAttr, MapError, MapKind, BPF_ANY, BPF_EXIST, BPF_F_LOCK, BPF_NOEXIST,
 };
 
-/// Cached for the same reason [`load_cap`] is: `Cap::bootstrap()` allocates an
+/// Cached for the same reason [`load_cap`] is: `Cap::bootstrap_with` allocates an
 /// object-table slot per call.
 fn map_cap() -> &'static Cap<BpfMapCap, Grant> {
     use narf_lib::sync::IrqSafeSpinLock;
@@ -4354,8 +4368,10 @@ fn map_cap() -> &'static Cap<BpfMapCap, Grant> {
         IrqSafeSpinLock::new(None);
     let mut g = SLOT.lock();
     if g.is_none() {
-        let c: &'static _ =
-            alloc::boxed::Box::leak(alloc::boxed::Box::new(Cap::<BpfMapCap, Grant>::bootstrap()));
+        let c: &'static _ = alloc::boxed::Box::leak(alloc::boxed::Box::new(
+            Cap::<BpfMapCap, Grant>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
+        ));
         *g = Some(c);
     }
     g.expect("just installed")
@@ -4966,7 +4982,8 @@ fn smoke_bpf_map_create_needs_live_cap() -> TestResult {
     checked(|| {
         // Possession is not authority: the cap is checked live at every entry,
         // so a revoked one fails even though the caller still holds it.
-        let cap = Cap::<BpfMapCap, Grant>::bootstrap();
+        let cap = Cap::<BpfMapCap, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let attr = MapAttr {
             kind: MapKind::Array,
             key_size: 4,
@@ -6803,3 +6820,61 @@ fn smoke_bpf_socket_filter_runs_on_a_packet() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("bpf", smoke_bpf_socket_filter_runs_on_a_packet);
+
+fn load_tracepoint(insns: Vec<Insn>) -> Result<alloc::sync::Arc<BpfProg>, crate::prog::LoadError> {
+    BpfProg::load_with_metadata(
+        load_cap(),
+        LoadRequest {
+            name: alloc::string::String::from("tracepoint"),
+            insns,
+            context: Context::Atomic,
+            maps: alloc::vec::Vec::new(),
+            map_indices: alloc::vec::Vec::new(),
+            load_references: alloc::vec::Vec::new(),
+        },
+        crate::prog::LoadMetadata {
+            linux_prog_type: Some(crate::prog::BPF_PROG_TYPE_TRACEPOINT),
+            ..crate::prog::LoadMetadata::default()
+        },
+    )
+}
+
+/// `BPF_PROG_TYPE_TRACEPOINT`: the program loads the fields of a record, but not
+/// the common ones, says how far it reads, and gets no helper for a packet.
+fn smoke_bpf_tracepoint_reads_a_record() -> TestResult {
+    use crate::prog::LoadError;
+    use narf_bpf_verifier::VerifyError;
+    let Ok(prog) = load_tracepoint(asm(&[ldx_size(Size::W, 0, 1, 12), EXIT])) else {
+        return TestResult::Fail("a tracepoint program did not load");
+    };
+    if prog.max_ctx_offset() != 16 {
+        return TestResult::Fail("the program reads up to another offset");
+    }
+    let mut record = [0xFFu8; 20];
+    record[12..16].copy_from_slice(&4711u32.to_ne_bytes());
+    if prog.run_tracepoint(&record).map(Outcome::value) != Some(4711) {
+        return TestResult::Fail("the program did not read the record's field");
+    }
+    if prog.run_atomic([0; 4], 4).is_some() {
+        return TestResult::Fail("raw-context execution ran a tracepoint program");
+    }
+    let common = load_tracepoint(asm(&[ldx_size(Size::W, 0, 1, 4), EXIT]));
+    if common.err() != Some(LoadError::Rejected(VerifyError::OutOfBounds { at: 0 })) {
+        return TestResult::Fail("a program that reads the common fields loaded");
+    }
+    let redirect = load_tracepoint(asm(&[
+        mov_imm(1, 1),
+        mov_imm(2, 0),
+        call("bpf_redirect"),
+        EXIT,
+    ]));
+    let refused = VerifyError::UnknownKfunc {
+        at: 2,
+        id: crate::kfunc::id_for("bpf_redirect"),
+    };
+    if redirect.err() != Some(LoadError::Rejected(refused)) {
+        return TestResult::Fail("a tracepoint program that redirects a frame loaded");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bpf", smoke_bpf_tracepoint_reads_a_record);

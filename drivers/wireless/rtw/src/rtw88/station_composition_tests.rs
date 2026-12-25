@@ -638,7 +638,8 @@ impl Harness {
             )
             .unwrap()
         };
-        let calibration = narf_capabilities::Cap::bootstrap();
+        let calibration = narf_capabilities::Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let domain = super::power_policy_tests::domain();
         let source = super::power_policy_tests::source(
             super::power_policy_tests::image(board, &factory),

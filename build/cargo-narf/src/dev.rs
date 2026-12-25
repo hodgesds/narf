@@ -7457,6 +7457,7 @@ fn config_module_manifest(selection: &configs::ModuleSelection, root: &Path) -> 
         ("video", "uvcvideo") => "drivers/video/uvcvideo/Cargo.toml".to_string(),
         ("virtio", "blk") => "drivers/virtio/blk/Cargo.toml".to_string(),
         ("fs", key) => format!("drivers/fs/{key}/Cargo.toml"),
+        ("sound", "snd_dummy") => "drivers/audio/snd-dummy/Cargo.toml".to_string(),
         (group, key) => bail!(
             "config module {group}/{key} (package {}) has no in-tree manifest mapping — \
              add it to `config_module_manifest` with the translator row",
@@ -7667,6 +7668,7 @@ mod config_module_tests {
                 ("video", "uvcvideo") => "drivers/video/uvcvideo/Cargo.toml".to_string(),
                 ("virtio", "blk") => "drivers/virtio/blk/Cargo.toml".to_string(),
                 ("fs", key) => format!("drivers/fs/{key}/Cargo.toml"),
+                ("sound", "snd_dummy") => "drivers/audio/snd-dummy/Cargo.toml".to_string(),
                 _ => unreachable!("unmapped MODULE_CRATES entry"),
             });
             assert_eq!(manifest, expected, "key {key:?} maps to its crate manifest");
@@ -11485,6 +11487,9 @@ fn musl_demo_cmd(args: &MuslDemoArgs) -> Result<()> {
         ("procsig_thread_glibc", "procsig-thread-ok"),
         ("sigwake_wait_smoke", "sigwake-wait-ok"),
         ("sigwake_wait_glibc", "sigwake-wait-ok"),
+        // SA_RESTART for a wait for a child, and sa_mask.
+        ("sigaction_wait_smoke", "sigaction-wait-ok"),
+        ("sigaction_wait_glibc", "sigaction-wait-ok"),
         ("flock_release_smoke", "flock-release-ok"),
         ("flock_release_glibc", "flock-release-ok"),
         ("inode_identity_smoke", "inode-identity-ok"),

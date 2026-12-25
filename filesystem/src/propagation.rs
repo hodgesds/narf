@@ -400,8 +400,7 @@ impl fmt::Debug for TreeMount {
 ///
 /// LINUX-GAP: Linux asks the inode, which these functions make one of an always
 /// empty directory (`is_empty_dir_inode`). Here such a directory is known by
-/// its path in either filesystem, whatever is in it: `/kernel/tracing` has
-/// files of sysfs's own.
+/// its path in either filesystem, whatever is in it.
 const EMPTY_DIRS: &[&str] = &[
     "/firmware/efi/efivars",
     "/fs/bpf",
@@ -1378,7 +1377,8 @@ impl VfsRegistry {
                 fs: node.fs,
                 mountpoint,
                 parent,
-                handle: Cap::<MountPoint, Write>::bootstrap(),
+                handle: Cap::<MountPoint, Write>::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)"),
                 id: alloc_mount_id(),
                 flags: Arc::new(AtomicU64::new(flags)),
                 propagation: node.propagation,

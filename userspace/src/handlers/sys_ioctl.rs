@@ -181,6 +181,23 @@ pub(super) struct DeviceIoctlContext {
     restart_hint: narf_lib::sync::IrqSafeSpinLock<Option<narf_filesystem::FsFuture<'static, bool>>>,
 }
 
+/// `fget` for the calling task, which does not hand out an `O_PATH` file.
+pub(super) fn fget(
+    number: i32,
+) -> Result<narf_filesystem::OpenedFile, narf_filesystem::FsError> {
+    crate::fd::with_table(current_task_id(), |t| {
+        let flags = t.status_flags(number as u32)?;
+        let entry = t.get(number as u32)?;
+        (flags & crate::fd::O_PATH == 0).then(|| narf_filesystem::OpenedFile {
+            file: entry.ops.clone(),
+            writable: crate::fd::opened_for_writing(flags),
+            description: t.description(number as u32).map(|file| file as _),
+        })
+    })
+    .flatten()
+    .ok_or(narf_filesystem::FsError::BadFd)
+}
+
 impl DeviceIoctlContext {
     /// For the caller's file with the status flags `status_flags`.
     pub(super) fn new(status_flags: u32) -> Self {
@@ -356,18 +373,7 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
         &self,
         number: i32,
     ) -> Result<narf_filesystem::OpenedFile, narf_filesystem::FsError> {
-        // `fget`, which does not hand out an `O_PATH` file.
-        crate::fd::with_table(current_task_id(), |t| {
-            let flags = t.status_flags(number as u32)?;
-            let entry = t.get(number as u32)?;
-            (flags & crate::fd::O_PATH == 0).then(|| narf_filesystem::OpenedFile {
-                file: entry.ops.clone(),
-                writable: crate::fd::opened_for_writing(flags),
-                description: t.description(number as u32).map(|file| file as _),
-            })
-        })
-        .flatten()
-        .ok_or(narf_filesystem::FsError::BadFd)
+        fget(number)
     }
     fn process_id(&self) -> u32 {
         task_to_pid_raw(current_task_id()).unwrap_or(current_task_id()) as u32
@@ -2713,6 +2719,11 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
 
     match ioctl_result {
         Ok(rc) => ctx.set_return(SyscallReturn::ok(rc)),
+        // Nothing was done yet: freeze if the task has to, then run the ioctl
+        // again from its original arguments, or -EINTR (`-ERESTARTSYS`).
+        Err(narf_filesystem::FsError::Restart) => {
+            handler_sys_read::restart_read(ctx);
+        }
         Err(narf_filesystem::FsError::Unsupported) => {
             // Recognised DRM feature ioctls use EOPNOTSUPP when the driver
             // lacks the advertised feature. They must not fall through to

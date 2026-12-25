@@ -177,10 +177,11 @@ pub(crate) fn open_blob(name: &str) -> Result<Cap<FirmwareBlob, Read>, FirmwareE
         return Err(FirmwareError::SignatureInvalid);
     }
     let mut binding = binding.ok_or(FirmwareError::NotFound)?;
-    // The cap minted via `Cap::bootstrap()` and routed through the
+    // The cap minted via `Cap::bootstrap_with` and routed through the
     // standard cap object table; the registry-side binding stays
     // alive in the BINDINGS vec until the cap is revoked.
-    let cap: Cap<FirmwareBlob, Read> = Cap::bootstrap();
+    let cap: Cap<FirmwareBlob, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     binding.cap_index = cap.slot().index;
     let (name, unsigned) = (binding.name, binding.signer.is_none());
     {

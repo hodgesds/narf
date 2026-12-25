@@ -288,6 +288,7 @@ impl Nft {
             PktCtx::new_ipv4_ref(hook, "", "", packet)
         };
         let mut ctx = ctx.with_net_ns(self.ns);
+        let _ = conntrack::conntrack_in(&mut ctx);
         match hook {
             HookPoint::PreRouting => filter::filter_prerouting(&mut ctx),
             HookPoint::LocalIn => filter::filter_input(&mut ctx),
@@ -366,6 +367,30 @@ pub(crate) fn drop_all(ns: u64, family: u8, num: u32) -> bool {
             family,
             2,
             &chain("all", Some((num, 0)), Some(NF_DROP)),
+        ),
+    ]);
+    let admin = NetfilterAdminHandle::for_request(ns);
+    build_replies_authorized(ns, &request, Some(&admin)).is_empty()
+}
+
+/// Give namespace `ns` a table of family inet with a rule at the input hook that
+/// reads `ct state`, so that its connections are tracked.
+pub(crate) fn read_state(ns: u64) -> bool {
+    let request = batch(&[
+        message(NFT_MSG_NEWTABLE, NLM_F_CREATE, NFPROTO_INET, 1, &table()),
+        message(
+            NFT_MSG_NEWCHAIN,
+            NLM_F_CREATE,
+            NFPROTO_INET,
+            2,
+            &chain("in", Some((1, 0)), None),
+        ),
+        message(
+            NFT_MSG_NEWRULE,
+            APPEND,
+            NFPROTO_INET,
+            3,
+            &rule("in", &[ct_state()]),
         ),
     ]);
     let admin = NetfilterAdminHandle::for_request(ns);
@@ -1979,9 +2004,12 @@ fn nft_chains_run_around_tracking_and_translation() -> TestResult {
     };
     let pass = |packet: &mut Vec<u8>, from: &str, to: &str| {
         let mut ctx = PktCtx::new_ipv4(HookPoint::PreRouting, from, "", packet).with_net_ns(nft.ns);
+        ctx.csum_unnecessary = true;
         let accepted = crate::netfilter::nf_dispatch(&mut ctx) == Verdict::Accept;
-        let mut ctx =
-            PktCtx::new_ipv4(HookPoint::PostRouting, from, to, packet).with_net_ns(nft.ns);
+        let ct = ctx.ct.take();
+        let mut ctx = PktCtx::new_ipv4(HookPoint::PostRouting, from, to, packet)
+            .with_net_ns(nft.ns)
+            .with_conntrack(ct);
         accepted && crate::netfilter::nf_dispatch(&mut ctx) == Verdict::Accept
     };
     let mut syn = segment(REMOTE, SERVER, 0x02);
@@ -2005,6 +2033,7 @@ fn nft_chains_run_around_tracking_and_translation() -> TestResult {
     let packet = ipv6(6, &tcp(80)[20..]);
     let mut ctx =
         PktCtx::new_ipv6_ref(HookPoint::PreRouting, "lan", "", &packet).with_net_ns(nft.ns);
+    ctx.csum_unnecessary = true;
     kt_assert_eq!(crate::netfilter::nf_dispatch(&mut ctx), Verdict::Accept);
     let seen = counted(&["untracked", "raw", "new"]);
     kt_assert_eq!(seen, alloc::vec![4, 0, 2]);

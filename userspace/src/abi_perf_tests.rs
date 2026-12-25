@@ -1294,7 +1294,7 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
         let trace_attr = PerfEventAttr {
             type_: 2, // PERF_TYPE_TRACEPOINT
             size: core::mem::size_of::<PerfEventAttr>() as u32,
-            config: 0x5a17,
+            config: 0x1_5a17,
             sample_period_or_freq: 1,
             sample_type: 1 << 10, // PERF_SAMPLE_RAW
             flags: 1,             // disabled
@@ -1328,7 +1328,7 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
         {
             return Err("tracepoint enable failed");
         }
-        narf_tracing::emit_event(0x5a17, &[0xaa, 0xbb, 0xcc]);
+        narf_tracing::emit_event(0x1_5a17, &[0xaa, 0xbb, 0xcc]);
         #[cfg(feature = "kernel-test")]
         if !crate::perf_event::sample_drain_pending_for_test() {
             return Err("tracepoint did not schedule its deferred consumer");
@@ -1358,7 +1358,7 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
         {
             return Err("tracepoint PERF_SAMPLE_RAW payload was malformed");
         }
-        narf_tracing::fire(0x5a17, narf_tracing::ProbeArgs::two(0x11, 0x22));
+        narf_tracing::fire(0x1_5a17, narf_tracing::ProbeArgs::two(0x11, 0x22));
         crate::perf_event::drain_irq_samples();
         // SAFETY: trace_ops retains the metadata frame.
         let probe_head = unsafe {
@@ -1386,7 +1386,7 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
 
         let sigtrap_attr = PerfEventAttr {
             type_: 2, // PERF_TYPE_TRACEPOINT (architecture-neutral sampling)
-            config: 0x5a18,
+            config: 0x1_5a18,
             sample_period_or_freq: 1,
             sample_type: 1,               // PERF_SAMPLE_IP
             flags: (1 << 36) | (1 << 37), // remove_on_exec | sigtrap
@@ -2005,7 +2005,6 @@ fn smoke_abi_perf_hooks_need_no_registry() -> TestResult {
             ..software(PERF_COUNT_SW_CONTEXT_SWITCHES)
         })?;
         // The breakpoints of a task come and go with it.
-        #[cfg(target_arch = "x86_64")]
         let watch = open(PerfEventAttr {
             type_: narf_linux_perf_uapi::PERF_TYPE_BREAKPOINT,
             bp_type: narf_linux_perf_uapi::HW_BREAKPOINT_W,
@@ -2020,11 +2019,9 @@ fn smoke_abi_perf_hooks_need_no_registry() -> TestResult {
             crate::perf_event::on_task_switch(FAKE_TASK, true);
         });
         let after = (read(faults)?, read(switches)?);
-        for fd in [faults, switches] {
+        for fd in [faults, switches, watch] {
             let _ = call(Syscall::Close.raw(), a0(fd as u64));
         }
-        #[cfg(target_arch = "x86_64")]
-        let _ = call(Syscall::Close.raw(), a0(watch as u64));
         if after.0 != before.0 + 1 || after.1 != before.1 + 1 {
             return Err("an event was passed over while the registry was locked");
         }
@@ -2631,22 +2628,33 @@ fn smoke_abi_perf_paranoid_permission() -> TestResult {
             }
             _ => return Err("paranoid 2 refused a user-only call chain"),
         }
-        // Raw samples of a tracepoint are refused at every level above -1
-        // (`perf_trace_event_perm`); those of other events have nothing in them.
+        // perf_trace_event_perm: the records of a tracepoint, but for those of
+        // the caller's own system calls, are refused at every level above -1.
+        // Counting is not, and other events have nothing raw to tell.
+        use narf_lib::tracepoint::{syscalls, Tp};
         const RAW: u64 = 1 << 10;
-        let raw_trace = PerfEventAttr {
+        let tracepoint = |id: u16, sample_type: u64| PerfEventAttr {
             type_: 2, // PERF_TYPE_TRACEPOINT
-            config: 0x5a17,
-            ..dummy(PERF_ATTR_FLAG_EXCLUDE_KERNEL, RAW)
+            config: u64::from(id),
+            ..dummy(PERF_ATTR_FLAG_EXCLUDE_KERNEL, sample_type)
         };
-        if open(&raw_trace, 0, -1) != Some(-crate::errno::EPERM) {
-            return Err("paranoid 2 admitted a tracepoint's raw samples unprivileged");
-        }
-        match open(&dummy(PERF_ATTR_FLAG_EXCLUDE_KERNEL, RAW), 0, -1) {
+        let admitted = |attr: &PerfEventAttr| match open(attr, 0, -1) {
             Some(fd) if fd >= 0 => {
                 let _ = call(Syscall::Close.raw(), a0(fd as u64));
+                true
             }
-            _ => return Err("PERF_SAMPLE_RAW of a software event was refused"),
+            _ => false,
+        };
+        let switches = Tp::SchedSwitch.id();
+        if open(&tracepoint(switches, RAW), 0, -1) != Some(EPERM) {
+            return Err("paranoid 2 admitted the records of a tracepoint unprivileged");
+        }
+        if !admitted(&tracepoint(switches, 0))
+            || !admitted(&tracepoint(Tp::SysEnter.id(), RAW))
+            || !admitted(&tracepoint(syscalls::enter_id(0), RAW))
+            || !admitted(&dummy(PERF_ATTR_FLAG_EXCLUDE_KERNEL, RAW))
+        {
+            return Err("paranoid 2 refused what perf_trace_event_perm lets anybody have");
         }
         // Level 0: CPU-wide and kernel admitted, raw still refused.
         let _ = set_perf_event_paranoid(0);
@@ -2656,8 +2664,8 @@ fn smoke_abi_perf_paranoid_permission() -> TestResult {
             }
             _ => return Err("paranoid 0 refused a CPU-wide kernel event"),
         }
-        if open(&raw_trace, 0, -1) != Some(-crate::errno::EPERM) {
-            return Err("paranoid 0 admitted a tracepoint's raw samples unprivileged");
+        if open(&tracepoint(switches, RAW), 0, -1) != Some(EPERM) {
+            return Err("paranoid 0 admitted the records of a tracepoint unprivileged");
         }
         // CAP_PERFMON alone bypasses level 2, at an ordinary uid.
         let _ = set_perf_event_paranoid(2);
