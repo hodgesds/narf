@@ -12894,10 +12894,13 @@ pub fn proc_task_info(
                 let end = base + r.len;
                 let prot = r.perms.prot_only();
                 let (numa_policy, numa_nodemask) = if detail.is_some() {
-                    let policy = resolve_policy(tid, base);
+                    // `show_numa_map`: the mapping's policy in the process
+                    // shown, else that task's.
+                    let policy =
+                        vma_policy_in(as_arc.identity(), base).unwrap_or_else(|| task_policy(tid));
                     (
                         policy.mode,
-                        mpol_effective_nodemask(policy, narf_scheduler::task_mems_allowed(tid)),
+                        mpol_effective_nodemask(policy, online_mems_allowed(tid)),
                     )
                 } else {
                     (0, 0)
@@ -16899,6 +16902,10 @@ pub(crate) fn restart_interrupted_syscall(ctx: &mut dyn TrapContext, kind: u32) 
                 .syscall_parked_restarting
                 .store(true, Ordering::Release);
             (*uctx).syscall_restart_kind.store(kind, Ordering::Release);
+            // Another call blocks now, so no signal is kept for the last
+            // `rt_sigtimedwait` any more. Kept, it would end this wait and
+            // not be delivered, and the call would run again for ever.
+            (*uctx).sigwait_reserve.store(0, Ordering::Release);
         }
     }
 }
@@ -21934,7 +21941,7 @@ mod aio {
     use narf_lib::sync::IrqSafeSpinLock;
 
     // ── errno constants (negated on return, Linux convention) ────────
-    use crate::errno::wire::{EAGAIN, EBADF, EFAULT, EINVAL, ENOMEM};
+    use crate::errno::wire::{EAGAIN, EBADF, EFAULT, EINTR, EINVAL, ENOMEM};
 
     // ── Linux <uapi/linux/aio_abi.h> opcodes ─────────────────────────
     const IOCB_CMD_PREAD: u16 = 0;
@@ -22337,6 +22344,9 @@ mod aio {
         };
         match moved {
             Ok(moved) => moved as i64,
+            // `aio_rw_done`: other requests of the call may be done, so it
+            // cannot be run again.
+            Err(narf_lib::errno::ERESTARTSYS) => EINTR,
             Err(errno) => -errno,
         }
     }
@@ -22912,6 +22922,7 @@ mod handler_sys_lstat_linux;
 mod handler_sys_madvise;
 #[path = "sys_mbind.rs"]
 mod handler_sys_mbind;
+pub(crate) use handler_sys_mbind::in_vma_transaction;
 #[path = "sys_membarrier.rs"]
 mod handler_sys_membarrier;
 #[path = "sys_memfd_create.rs"]
@@ -22946,7 +22957,9 @@ pub(crate) use handler_sys_mount::mount_point_of;
 mod handler_sys_mount_for_test;
 #[path = "sys_move_pages.rs"]
 mod handler_sys_move_pages;
-pub(crate) use handler_sys_move_pages::move_registry_frame;
+pub(crate) use handler_sys_move_pages::{
+    migrate_registry_shared_page, move_registry_frame, registry_page_mappings,
+};
 #[path = "sys_mprotect.rs"]
 mod handler_sys_mprotect;
 #[path = "sys_mremap.rs"]

@@ -5635,6 +5635,58 @@ fn smoke_abi_fsx_name_to_handle_at_cgroup_dir_id() -> TestResult {
         if cgid != st_ino {
             return Err("cgroup id handle differs from the dir's st_ino");
         }
+        // `kernfs_encode_fh`: the id is the whole handle, whatever the buffer
+        // holds. One that is too small learns the size and gets the mount id.
+        const FILEID_KERNFS: u32 = 0xfe;
+        for (cap, want) in [(0u32, EOVERFLOW), (7, EOVERFLOW), (128, 0), (129, EINVAL)] {
+            let mut handle = [0u8; 8 + 128];
+            handle[0..4].copy_from_slice(&cap.to_ne_bytes());
+            let mut mount_id = [0u8; 4];
+            let args = a3(
+                0,
+                svc.as_ptr() as u64,
+                handle.as_mut_ptr() as u64,
+                mount_id.as_mut_ptr() as u64,
+            );
+            if call(Syscall::NameToHandleAt.raw(), args) != Some(want) {
+                return Err("wrong result of name_to_handle_at for a buffer size on cgroupfs");
+            }
+            if want == EINVAL {
+                continue;
+            }
+            if u32::from_ne_bytes(handle[0..4].try_into().unwrap()) != 8
+                || i32::from_ne_bytes(mount_id) <= 0
+            {
+                return Err("name_to_handle_at did not tell the size and the mount on cgroupfs");
+            }
+            if want != 0 {
+                continue;
+            }
+            if u32::from_ne_bytes(handle[4..8].try_into().unwrap()) != FILEID_KERNFS
+                || u64::from_ne_bytes(handle[8..16].try_into().unwrap()) != cgid
+            {
+                return Err("a cgroup handle in a large buffer is not the cgroup id");
+            }
+            // `kernfs_fh_to_dentry`: the handle leads back to the cgroup.
+            let mount = b"/abicg\0";
+            let mount_fd = call_open(mount.as_ptr() as u64, crate::fd::O_RDONLY as u64)
+                .filter(|fd| *fd >= 0)
+                .ok_or("opening the cgroupfs mount failed")?;
+            let opened = call(
+                Syscall::OpenByHandleAt.raw(),
+                a2(mount_fd as u64, handle.as_ptr() as u64, 0),
+            );
+            let id = opened
+                .and_then(|fd| u32::try_from(fd).ok())
+                .and_then(|fd| crate::handlers::cgroup_of_fd(FAKE_TASK, fd))
+                .map(|cgroup| cgroup.cgroup_id());
+            for fd in [opened, Some(mount_fd)].into_iter().flatten() {
+                let _ = call(Syscall::Close.raw(), a0(fd as u64));
+            }
+            if id != Some(cgid) {
+                return Err("open_by_handle_at did not open the cgroup of the handle");
+            }
+        }
         Ok(())
     })();
     // The cgroup tree is global — remove the test cgroups, then unmount.

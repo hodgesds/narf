@@ -641,12 +641,22 @@ pub struct GfxBootStatus {
     pub cp_stat: u32,
     pub rlc_bootload: u32,
 }
+/// The region of the TMR released ahead of a reset. It only becomes the next
+/// TMR, as Linux keeps `tmr_bo`.
+#[derive(Debug)]
+struct KeptTmr {
+    memory: Reservation,
+    /// The reset is done, so no engine runs from `memory` any more. Before
+    /// that the PSP must not load firmware there.
+    idle: bool,
+}
 #[derive(Debug)]
 struct Session<I: Io> {
     engine: Engine<I>,
     pool: Pool,
     payload: Option<Reservation>,
     tmr: Option<Reservation>,
+    kept_tmr: Option<KeptTmr>,
     tmr_ready: bool,
     smc_state: SmcState,
     /// An APU's PMFW is BIOS-resident (`smu_v13_0_5_ppt.c` loads no
@@ -1496,6 +1506,7 @@ impl Psp {
                 pool: pool.clone(),
                 payload: None,
                 tmr: None,
+                kept_tmr: None,
                 tmr_ready: false,
                 smc_state: SmcState::Absent,
                 smc_resident: matches!(
@@ -1999,15 +2010,19 @@ impl Psp {
         }
         self.session.wait_gfx_boot().await
     }
-    /// # Safety
-    /// Every engine using the TMR must have verified reset. Ring destruction
-    /// alone does not stop instruction fetches from trusted memory.
-    /// Stop PSP transport ahead of a reset while quarantining the TMR.
+    /// Stop PSP transport ahead of a reset (`psp_suspend`). The TMR's memory
+    /// is kept for the TMR that the session sets up after the reset, once
+    /// [`Self::confirm_reset`] says that it happened.
     /// # Safety
     /// Exclusive reset ownership; clients remain withdrawn until rebuilt.
     pub(crate) async unsafe fn stop_for_reset(&mut self) -> Result<(), Error> {
-        // SAFETY: backing remains quarantined even before other engines reset.
+        // SAFETY: the backing serves nothing but the next TMR.
         unsafe { self.session.stop_inner(false).await }
+    }
+    /// The reset that [`Self::stop_for_reset`] prepared is done: no engine runs
+    /// from the kept TMR any more.
+    pub(crate) fn confirm_reset(&mut self) {
+        self.session.confirm_reset();
     }
     /// # Safety
     /// Every engine fetching from the TMR must have verified reset.
@@ -2086,11 +2101,15 @@ impl<I: Io> Session<I> {
         if size == 0 || size > 64 * 1024 * 1024 || size % 4096 != 0 {
             return Err(Error::Invalid);
         }
-        let tmr = self
-            .pool
-            // linux: n/a (1 << 20 is PSP_TMR_ALIGNMENT, amdgpu_psp.h)
-            .reserve_aligned(size, 1 << 20)
-            .map_err(|_| Error::Allocation)?;
+        let reusable = |kept: &mut KeptTmr| kept.idle && kept.memory.size() == size;
+        let tmr = match self.kept_tmr.take_if(reusable) {
+            Some(kept) => kept.memory,
+            None => self
+                .pool
+                // linux: n/a (1 << 20 is PSP_TMR_ALIGNMENT, amdgpu_psp.h)
+                .reserve_aligned(size, 1 << 20)
+                .map_err(|_| Error::Allocation)?,
+        };
         tmr.address()
             .checked_sub(self.fb_base)
             .and_then(|n| n.checked_add(self.fb_offset))
@@ -2609,6 +2628,11 @@ impl<I: Io> Session<I> {
         // SAFETY: inherited all-engines-stopped contract.
         unsafe { self.stop_inner(true).await }
     }
+    fn confirm_reset(&mut self) {
+        if let Some(kept) = self.kept_tmr.as_mut() {
+            kept.idle = true;
+        }
+    }
     async unsafe fn stop_inner(&mut self, all_engines_stopped: bool) -> Result<(), Error> {
         if self.tmr.is_some() {
             if self.engine.state != State::Ready {
@@ -2617,11 +2641,14 @@ impl<I: Io> Session<I> {
             self.engine.submit(&command(7, &[])).await?; // linux-lit: 7=GFX_CMD_ID_DESTROY_TMR
             self.tmr_ready = false;
             if let Some(mut tmr) = self.tmr.take() {
-                // SAFETY: caller stopped all engines; PSP acknowledged TMR release.
-                unsafe {
-                    if all_engines_stopped {
-                        tmr.stopped();
-                    }
+                if all_engines_stopped {
+                    // SAFETY: caller stopped all engines; PSP acknowledged TMR release.
+                    unsafe { tmr.stopped() };
+                } else {
+                    self.kept_tmr = Some(KeptTmr {
+                        memory: tmr,
+                        idle: false,
+                    });
                 }
             }
         }

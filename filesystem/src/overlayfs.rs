@@ -305,7 +305,7 @@ impl OverlayMount {
     async fn make_file(&self, dir: &dyn DirOps, name: &str) -> Result<Arc<dyn FileOps>, FsError> {
         let file = match self.access.ids() {
             Some((uid, gid)) => dir.create_with_attrs(name, 0o600, uid, gid).await?,
-            None => return dir.create(name).await,
+            None => return dir.create_with_attrs(name, 0o600, 0, 0).await,
         };
         self.claim(dir, name, file).await
     }
@@ -3475,6 +3475,10 @@ impl FileOps for OverlayFile {
 
     fn is_shmem(&self) -> bool {
         self.active().is_shmem()
+    }
+
+    fn with_shared_policy(&self, f: &mut dyn FnMut(&narf_memory::SharedPolicy)) -> bool {
+        self.active().with_shared_policy(f)
     }
 
     fn supports_mmap_fault(&self) -> bool {

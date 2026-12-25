@@ -5,6 +5,49 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// `kernfs_fh_to_dentry`: open the cgroup that a [`FILEID_KERNFS`] handle of
+/// `len` bytes at `fid` names, on the cgroupfs that the directory `mount_fd` is
+/// of. `ESTALE` when it is gone, or when that mount does not show it.
+#[cfg(feature = "cgroup")]
+fn open_kernfs_handle(
+    task: u64,
+    mount_fd: i64,
+    fid: u64,
+    len: usize,
+    flags: u64,
+) -> Result<u32, i64> {
+    use narf_filesystem::cgroupfs::{cgroup_by_id, cgroup_path};
+    if len < 8 {
+        return Err(ESTALE);
+    }
+    let mut id = [0u8; 8];
+    // SAFETY: copy_from_user validates the 8-byte read.
+    unsafe { copy_from_user(&mut id, fid) }.map_err(|_| EFAULT)?;
+    let id = u64::from_ne_bytes(id);
+    let target = cgroup_path(&cgroup_by_id(id).ok_or(ESTALE)?);
+    let here = u32::try_from(mount_fd)
+        .ok()
+        .and_then(|fd| cgroup_of_fd(task, fd))
+        .ok_or(ESTALE)?;
+    let here = cgroup_path(&here);
+    let here = here.trim_end_matches('/');
+    let mount = walk_empty_path(task, mount_fd).map_err(|_| ESTALE)?;
+    // From the directory itself if the cgroup is below it, and else from where
+    // the mount shows the root of the hierarchy.
+    let below = target
+        .strip_prefix(here)
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'));
+    let path = match below {
+        Some(rest) => alloc::format!("{}{rest}", mount.trim_end_matches('/')),
+        None => alloc::format!("{}{target}", mount.strip_suffix(here).ok_or(ESTALE)?),
+    };
+    let path = path.trim_end_matches('/');
+    match stat_ino_path_dir_aware_ext(path, false) {
+        Ok((_, ino, ..)) if ino == id => fanotify_open_object(task, path, flags),
+        _ => Err(ESTALE),
+    }
+}
+
 /// `open_by_handle_at(mount_fd, handle, flags)`.
 pub(crate) fn sys_open_by_handle_at(ctx: &mut dyn TrapContext) {
     const AT_FDCWD: i64 = -100;
@@ -97,6 +140,15 @@ pub(crate) fn sys_open_by_handle_at(ctx: &mut dyn TrapContext) {
     // not offered.
     if !task_capable(current_task_id(), CAP_DAC_READ_SEARCH) {
         ctx.set_return(errno_ret(EPERM));
+        return;
+    }
+    #[cfg(feature = "cgroup")]
+    if htype == FILEID_KERNFS {
+        let opened = open_kernfs_handle(current_task_id(), mount_fd, a.arg1 + 8, hbytes, a.arg2);
+        ctx.set_return(match opened {
+            Ok(fd) => SyscallReturn::ok(u64::from(fd)),
+            Err(errno) => errno_ret(errno),
+        });
         return;
     }
     if htype != NARF_HANDLE_TYPE {

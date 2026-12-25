@@ -82,6 +82,9 @@ pub struct TmpFsOptions {
     /// limits are BYTES (Linux `memparse`), inode limits are counts; 0 is
     /// Linux's "no default limit". Mirrors `struct shmem_quota_limits`.
     pub quota_limits: QuotaDefaults,
+    /// `mpol=`: the memory policy that new files start with. `None` is
+    /// `default`, the policy of the task that makes a page.
+    pub mpol: Option<narf_memory::RangePolicy>,
 }
 
 /// Linux `struct shmem_quota_limits` — the per-mount default hard limits
@@ -110,6 +113,7 @@ impl TmpFsOptions {
             usrquota: false,
             grpquota: false,
             quota_limits: QuotaDefaults::default(),
+            mpol: None,
         }
     }
 
@@ -131,8 +135,11 @@ impl TmpFsOptions {
 /// superblock is created.
 pub fn tmpfs_parse_param(key: &str, value: Option<&str>) -> Result<(), FsError> {
     // A parameter is one key: the option-string separators cannot be part
-    // of it, and no tmpfs value contains a comma.
-    if key.is_empty() || key.contains([',', '=']) || value.is_some_and(|v| v.contains(',')) {
+    // of it, and no tmpfs value but a node list contains a comma.
+    if key.is_empty()
+        || key.contains([',', '='])
+        || value.is_some_and(|v| !tmpfs_mpol::is_one_option(v))
+    {
         return Err(FsError::InvalidData);
     }
     // Percent sizes are validated against a RAM total; which total does not
@@ -296,7 +303,7 @@ fn apply_tmpfs_options(
     options: &str,
     total_pages: u64,
 ) -> Result<(), FsError> {
-    for raw in options.split(',').filter(|part| !part.is_empty()) {
+    for raw in tmpfs_mpol::split_options(options) {
         let (key, value) = raw.split_once('=').unwrap_or((raw, ""));
         match key {
             "size" => {
@@ -357,10 +364,7 @@ fn apply_tmpfs_options(
             // also what Linux does without CONFIG_TRANSPARENT_HUGEPAGE
             // (`goto unsupported_parameter`, i.e. -EINVAL).
             "huge" if value == "never" => {}
-            // Heap allocation follows the caller/default policy. These two
-            // spellings therefore describe existing behavior; node-list
-            // policies require page-backed tmpfs and are rejected.
-            "mpol" if value == "default" || value == "local" => {}
+            "mpol" => parsed.mpol = tmpfs_mpol::parse(value)?,
             // `casefold`, `casefold=utf8-<v>` and `strict_encoding` need
             // CONFIG_UNICODE; without it `shmem_parse_opt_casefold` reports
             // -EINVAL, which is what falling through to the reject arm does.
@@ -661,6 +665,8 @@ struct MemSuper {
     /// all on an allocation.
     quota_active: core::sync::atomic::AtomicBool,
     quotas: IrqSafeSpinLock<QuotaState>,
+    /// `sbinfo->mpol`: the policy that a new regular file starts with.
+    mpol: IrqSafeSpinLock<Option<narf_memory::RangePolicy>>,
     /// True for a superblock minted by [`new_anon_file`] — an inode that
     /// belongs to no MOUNTED filesystem.
     ///
@@ -730,6 +736,7 @@ impl MemSuper {
             used_ispace: AtomicU64::new(0),
             quota_active: core::sync::atomic::AtomicBool::new(usrquota || grpquota),
             quotas: IrqSafeSpinLock::new(QuotaState { usr, grp }),
+            mpol: IrqSafeSpinLock::new(None),
         })
     }
 
@@ -888,9 +895,10 @@ impl MemSuper {
         }
         let mut requested_blocks = None;
         let mut requested_inodes = None;
+        let mut requested_mpol = None;
         let mut seen_quota = false;
         let limits = self.quota_defaults();
-        for raw in options.split(',').filter(|part| !part.is_empty()) {
+        for raw in tmpfs_mpol::split_options(options) {
             let (key, value) = raw.split_once('=').unwrap_or((raw, ""));
             match key {
                 "size" => {
@@ -951,7 +959,7 @@ impl MemSuper {
                     }
                 }
                 "huge" if value == "never" => {}
-                "mpol" if value == "default" || value == "local" => {}
+                "mpol" => requested_mpol = tmpfs_mpol::parse(value)?,
                 _ => return Err(FsError::InvalidData),
             }
         }
@@ -988,6 +996,11 @@ impl MemSuper {
                 }
             }
             self.max_inodes.store(inodes, Ordering::Relaxed);
+        }
+        // "Preserve previous mempolicy unless mpol remount option was
+        // specified", which `mpol=default` leaves NULL as well.
+        if requested_mpol.is_some() {
+            *self.mpol.lock() = requested_mpol;
         }
         drop(quotas);
         Ok(())
@@ -1237,6 +1250,7 @@ impl Drop for InodeLease {
 // -xdev` prunes at the boundary, `du -x` stops, and systemd's mount-point probe
 // compares a directory's `st_dev` with its parent's.
 use crate::inode_id::alloc_anon_dev;
+use crate::tmpfs_mpol;
 
 /// Wall-clock nanoseconds since the epoch, the unit every inode timestamp
 /// is stored in.
@@ -1675,16 +1689,24 @@ impl FilePage {
     ///
     /// No frame is -ENOMEM (`shmem_get_folio_gfp`), not -ENOSPC: a fault
     /// must wait for reclaim (`VM_FAULT_OOM`), not die of SIGBUS as it
-    /// would for a full mount.
-    fn new_zeroed() -> Result<Self, FsError> {
-        Self::alloc().map_err(|_| FsError::OutOfMemory)
+    /// would for a full mount. `policy` is the file's own for the page, and
+    /// `position` places it under an interleave policy: the inode number plus
+    /// its index (`shmem_get_pgoff_policy`).
+    fn new_zeroed(
+        policy: Option<narf_memory::RangePolicy>,
+        position: u64,
+    ) -> Result<Self, FsError> {
+        Self::alloc(policy, position).map_err(|_| FsError::OutOfMemory)
     }
 
     /// A tmpfs/shmem page is user memory, charged to the memory cgroup of
     /// the task that creates it (Linux `shmem_alloc_and_add_folio`).
-    fn alloc() -> Result<Self, narf_memory::FrameAllocError> {
+    fn alloc(
+        policy: Option<narf_memory::RangePolicy>,
+        position: u64,
+    ) -> Result<Self, narf_memory::FrameAllocError> {
         let page = Self {
-            frame: narf_memory::frame::alloc_shmem_frame()?,
+            frame: narf_memory::frame::alloc_shmem_frame(policy, position)?,
             mapped: false,
             fallocated: 0,
         };
@@ -1755,19 +1777,6 @@ const STEP_PAGES: usize = 16;
 
 /// After how many steps a long `fallocate` lets other tasks run.
 const STEPS_PER_YIELD: usize = 32;
-
-/// Wait until there may be a page for a file again, `waits` times so far. Call
-/// it without the file's lock. `false`: give up with `OutOfMemory`.
-fn wait_for_page(waits: &mut u32) -> bool {
-    const MAX_TRIES: u32 = 16;
-    let again = match FilePage::alloc() {
-        // There is one already, unless others keep taking it first.
-        Ok(_page) => *waits < MAX_TRIES,
-        Err(error) => narf_memory::reclaim::wait_to_retry(error, *waits),
-    };
-    *waits += 1;
-    again
-}
 
 struct FileData {
     len: u64,
@@ -1935,6 +1944,8 @@ struct MemFile {
     /// per-node heap-cost path the atomics above were chosen for.
     sock: bool,
     xattrs: Xattrs,
+    /// `SHMEM_I(inode)->policy`: what `mbind` gave the file's pages.
+    policy: narf_memory::SharedPolicy,
 }
 
 impl MemFile {
@@ -1970,7 +1981,13 @@ impl MemFile {
             iflags: AtomicU32::new(0),
             sock: false,
             xattrs: Xattrs::new(),
+            policy: narf_memory::SharedPolicy::new(),
         };
+        // `mpol_shared_policy_init`. Without memory for it the file has none.
+        let mpol = *superblock.mpol.lock();
+        if mpol.is_some() {
+            let _ = file.policy.set(0, i64::MAX as u64 / PAGE_SIZE + 1, mpol);
+        }
         if !bytes.is_empty() {
             // A seed is all-or-nothing: unlike a userspace write there is no
             // caller to hand a short count back to, so a partial fill would
@@ -2002,6 +2019,7 @@ impl MemFile {
             iflags: AtomicU32::new(0),
             sock: false,
             xattrs: Xattrs::new(),
+            policy: narf_memory::SharedPolicy::new(),
         };
         let written = file
             .write_inner(0, &bytes)
@@ -2030,6 +2048,7 @@ impl MemFile {
             iflags: AtomicU32::new(0),
             sock: true,
             xattrs: Xattrs::new(),
+            policy: narf_memory::SharedPolicy::new(),
         })
     }
 
@@ -2040,8 +2059,30 @@ impl MemFile {
         self.times.touch_mtime();
     }
 
-    fn alloc_zero_page() -> Result<FilePage, FsError> {
-        FilePage::new_zeroed()
+    fn alloc_zero_page(&self, index: u64) -> Result<FilePage, FsError> {
+        FilePage::new_zeroed(self.policy.at(index), self.ino.wrapping_add(index))
+    }
+
+    /// The first of pages `[first, stop)` that the file has not could not be
+    /// had. Wait until there may be memory for it again where the memory policy
+    /// puts it, `waits` times so far. Call it without the file's lock. `false`:
+    /// give up with `OutOfMemory`.
+    fn wait_for_page(&self, first: u64, stop: u64, waits: &mut u32) -> bool {
+        const MAX_TRIES: u32 = 16;
+        let mut index = first;
+        for (&page, _) in self.data.lock().pages.range(first..stop) {
+            if page != index {
+                break;
+            }
+            index += 1;
+        }
+        let again = match FilePage::alloc(self.policy.at(index), self.ino.wrapping_add(index)) {
+            // There is one already, unless others keep taking it first.
+            Ok(_page) => *waits < MAX_TRIES,
+            Err(error) => narf_memory::reclaim::wait_to_retry(error, *waits),
+        };
+        *waits += 1;
+        again
     }
 
     /// Write `buf` at `offset`, returning how much of it landed.
@@ -2090,7 +2131,7 @@ impl MemFile {
                 failure = Some(FsError::NoSpace);
             } else {
                 for index in missing {
-                    match Self::alloc_zero_page() {
+                    match self.alloc_zero_page(index) {
                         Ok(page) => allocated.push((index, page)),
                         Err(error) => {
                             failure = Some(error);
@@ -2140,7 +2181,7 @@ impl MemFile {
                     refusal = Some(error);
                     break;
                 }
-                match Self::alloc_zero_page() {
+                match self.alloc_zero_page(index) {
                     Ok(page) => {
                         slot.insert(page);
                     }
@@ -2270,7 +2311,7 @@ impl MemFile {
         superblock.reserve_blocks(uid, gid, missing)?;
         for index in first..stop {
             if let alloc::collections::btree_map::Entry::Vacant(slot) = data.pages.entry(index) {
-                match FilePage::new_zeroed() {
+                match self.alloc_zero_page(index) {
                     Ok(mut page) => {
                         page.fallocated = call;
                         slot.insert(page);
@@ -2385,7 +2426,7 @@ impl FileOps for MemFile {
             let gid = self.gid.load(Ordering::Relaxed);
             let superblock = &self._inode_lease.superblock;
             superblock.reserve_blocks(uid, gid, 1)?;
-            let page = match FilePage::new_zeroed() {
+            let page = match self.alloc_zero_page(index) {
                 Ok(page) => page,
                 Err(error) => {
                     superblock.release_blocks(uid, gid, 1);
@@ -2432,7 +2473,13 @@ impl FileOps for MemFile {
             let mut waits = 0;
             loop {
                 match self.write_inner(offset, buf) {
-                    Err(FsError::OutOfMemory) if wait_for_page(&mut waits) => {}
+                    // Nothing was written, so it is the first page.
+                    Err(FsError::OutOfMemory)
+                        if self.wait_for_page(
+                            offset / PAGE_SIZE,
+                            offset / PAGE_SIZE + 1,
+                            &mut waits,
+                        ) => {}
                     done => return done,
                 }
             }
@@ -2750,7 +2797,7 @@ impl FileOps for MemFile {
                         next = step;
                         waits = 0;
                     }
-                    Err(FsError::OutOfMemory) if wait_for_page(&mut waits) => {}
+                    Err(FsError::OutOfMemory) if self.wait_for_page(next, step, &mut waits) => {}
                     Err(error) => {
                         self.remove_pages(first, step, |page| page.fallocated == call);
                         return Err(error);
@@ -2829,6 +2876,11 @@ impl FileOps for MemFile {
         true
     }
 
+    fn with_shared_policy(&self, f: &mut dyn FnMut(&narf_memory::SharedPolicy)) -> bool {
+        f(&self.policy);
+        true
+    }
+
     fn supports_mmap_fault(&self) -> bool {
         true
     }
@@ -2852,7 +2904,7 @@ impl FileOps for MemFile {
         }
         let superblock = &self._inode_lease.superblock;
         superblock.reserve_blocks(uid, gid, 1)?;
-        let mut page = match FilePage::new_zeroed() {
+        let mut page = match self.alloc_zero_page(index) {
             Ok(page) => page,
             Err(error) => {
                 superblock.release_blocks(uid, gid, 1);
@@ -4721,6 +4773,7 @@ impl TmpFs {
             parsed.grpquota,
             parsed.quota_limits,
         )?;
+        *inner.superblock.mpol.lock() = parsed.mpol;
         Ok(Self {
             inner,
             total_pages,
@@ -4773,9 +4826,12 @@ impl TmpFs {
             let _ = write!(out, ",gid={}", gid);
         }
         let _ = write!(out, ",inode{}", if self.options.inode64 { 64 } else { 32 });
-        // `huge=` and `mpol=` are omitted: NARF is always `huge=never`
-        // (`if (sbinfo->huge)` is false) with no superblock mempolicy,
-        // which is exactly when Linux prints neither.
+        // `huge=` is omitted: NARF is always `huge=never`, which is exactly
+        // when Linux does not print it (`if (sbinfo->huge)` is false).
+        let mpol = *superblock.mpol.lock();
+        if let Some(policy) = mpol {
+            let _ = write!(out, ",mpol={}", tmpfs_mpol::show(policy));
+        }
         if self.options.noswap {
             out.push_str(",noswap");
         }

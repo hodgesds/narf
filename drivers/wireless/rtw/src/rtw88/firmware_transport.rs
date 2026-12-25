@@ -1081,6 +1081,12 @@ impl<I: Io> Owner<I> {
             .poll(&mut self.io)
             .await
     }
+    /// `ieee80211_cqm_beacon_loss_notify` is owed since the last call.
+    pub(super) fn station_take_beacon_loss(&mut self) -> bool {
+        self.station
+            .as_deref_mut()
+            .is_some_and(super::station::State::take_beacon_loss)
+    }
     pub(super) fn station_monitor_active(&self) -> bool {
         self.station
             .as_deref()
