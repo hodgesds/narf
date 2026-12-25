@@ -298,7 +298,7 @@ impl AddressSpace {
         }
         for va in pages {
             // SAFETY: caller contract.
-            unsafe { self.cow_split_mode(VirtAddr::new(va), true) }?;
+            unsafe { self.cow_split_waiting(VirtAddr::new(va), true) }?;
             // SAFETY: caller contract; the split just repointed the page.
             let _ = unsafe { self.remap_page(VirtAddr::new(va)) };
         }

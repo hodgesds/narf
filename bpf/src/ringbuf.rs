@@ -54,7 +54,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_bpf_verifier::kfunc::{ArgDesc, ArgFlags, PtrKind, TypeKey, TypeKind, ValidityDomain};
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_memory::{alloc_pages_on, free_pages, PhysFrame};
+use narf_memory::frame::alloc_pages_above_min;
+use narf_memory::{free_pages, PhysFrame};
 
 use crate::map::{BpfMapOps, MapAttr, MapError};
 use crate::types::BpfType;
@@ -142,8 +143,8 @@ impl RingBuf {
         // power of two and this is its exact buddy order.
         let data_order = (data_size / PAGE).trailing_zeros() as u8;
         // The two control pages are one order-1 (2-page) contiguous block.
-        let control = alloc_pages_on(0, 1).map_err(|_| MapError::NoMemory)?;
-        let data = match alloc_pages_on(0, data_order) {
+        let control = alloc_pages_above_min(1).map_err(|_| MapError::NoMemory)?;
+        let data = match alloc_pages_above_min(data_order) {
             Ok(f) => f,
             Err(_) => {
                 free_pages(control, 1);

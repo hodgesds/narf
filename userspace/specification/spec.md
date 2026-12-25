@@ -2885,11 +2885,10 @@ and page-cache pages (the task's own policy only, as in Linux). `mmap` fills
 `MAP_POPULATE` pages by the task's policy, since a new mapping has none, unless
 the mapped tmpfs file has one of its own. When every node a binding or
 `cpuset.mems` allows is full, the allocation asks the reclaimer of the policy's
-nearest node for room: a page fault, a write to tmpfs or ext2 and `fallocate`
-wait for it and try again until there is some. When reclaim gets nowhere there, a
-task is killed whose own `MPOL_BIND` policy, or whose cpuset, has one of the full
-nodes. A copy-on-write break waits for one
-cycle, then takes a page from any node, where Linux would run its OOM killer. A range
+nearest node for room: a page fault, a copy-on-write break, a write to tmpfs or
+ext2 and `fallocate` wait for it and try again until there is some. When reclaim
+gets nowhere there, a task is killed whose own `MPOL_BIND` policy, or whose cpuset,
+has one of the full nodes. A range
 policy on tmpfs, memfd or shared anonymous memory is kept on the file, by page
 (`shmem_set_policy`): every process that maps the file follows it, reads it
 with `get_mempolicy` and shows it in `numa_maps`, and it lasts as long as the

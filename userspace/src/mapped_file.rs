@@ -64,16 +64,12 @@ impl AnonymousSharedFile {
     }
 
     fn allocate_zeroed(&self, index: usize) -> Result<narf_memory::PhysFrame, FsError> {
-        // Where the memory policy puts it (`shmem_get_pgoff_policy`).
         let index = index as u64;
-        let frame = narf_memory::alloc_shared_anonymous_frame(self.policy.at(index), index)
-            .map_err(|_| FsError::OutOfMemory)?;
         // Shared anonymous memory is shmem: charged to the memory cgroup of
         // the task that faults it in, uncharged by its final free.
-        if narf_memory::frame::charge_shmem_frame_to_current(frame, 0).is_err() {
-            narf_memory::frame::free_frame(frame);
-            return Err(FsError::OutOfMemory);
-        }
+        // The memory policy places it (`shmem_get_pgoff_policy`).
+        let frame = narf_memory::frame::alloc_shmem_frame(self.policy.at(index), index)
+            .map_err(|_| FsError::OutOfMemory)?;
         // SAFETY: this fresh allocator frame is exclusively owned here and is
         // reachable through the kernel direct map.
         unsafe {

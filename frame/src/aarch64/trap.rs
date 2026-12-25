@@ -778,7 +778,10 @@ fn try_heal_user_abort(esr: u64, far: u64, from_el0: bool) -> HealOutcome {
     if is_write && is_perm_fault {
         if let Some(as_arc) = narf_userspace::active_user_as() {
             let v = narf_memory::VirtAddr::new(far);
-            let split = crate::bare::reclaim_wait::split_shared_page(&as_arc, v);
+            let split = crate::bare::reclaim_wait::split_shared_page(&as_arc, v, from_el0);
+            if from_el0 && crate::bare::reclaim_wait::refused_for_now(split) {
+                return HealOutcome::Refused;
+            }
             // The file refused the store (`page_mkwrite`).
             bus |= split == Err(narf_memory::AddressSpaceError::Bus);
             if split.is_ok() {

@@ -2522,9 +2522,18 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                 // policy, so a guarded copy's recovery is lifted off this CPU,
                 // as for `demand_page` above.
                 let suspended = narf_arch::x86_64::smap::suspend_guarded_copy();
-                let split = crate::bare::reclaim_wait::split_shared_page(&as_arc, v);
+                let split = crate::bare::reclaim_wait::split_shared_page(&as_arc, v, from_user);
                 if let Some(s) = suspended {
                     narf_arch::x86_64::smap::resume_guarded_copy(s);
+                }
+                if from_user && crate::bare::reclaim_wait::refused_for_now(split) {
+                    // As for a demand fault: signals first, then the store again.
+                    drop(as_arc);
+                    let mut ctx = X86TrapContext::from_int80(frame);
+                    if let Some(hook) = narf_userspace::handlers::signal_delivery_hook() {
+                        hook(&mut ctx, narf_userspace::handlers::SYSCALL_NUM_NONE);
+                    }
+                    return;
                 }
                 // The file refused the store (`page_mkwrite`).
                 file_fault_bus |= split == Err(narf_memory::AddressSpaceError::Bus);
