@@ -28,7 +28,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_block::BlockDevice;
-use narf_filesystem::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat};
+use narf_filesystem::{
+    DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, NewDirAttrs, Stat,
+};
 
 use super::dir::{clear_entry, find_entry, DirEntry as MxDirEntry};
 use super::inode::{mode, Inode};
@@ -773,6 +775,7 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
         ifmt: u16,
         perms: u16,
         rdev: u32,
+        (uid, gid): (u32, u32),
     ) -> Result<Arc<dyn FileOps>, FsError> {
         if name.is_empty() || name.contains('/') || name == "." || name == ".." {
             return Err(FsError::InvalidPath);
@@ -784,8 +787,11 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
         if find_entry(self.volume.sb.name_len, &bytes, name).is_some() {
             return Err(FsError::AlreadyExists);
         }
+        let (uid, gid) = self.disk_ids(uid, gid).ok_or(FsError::Overflow)?;
         let new_ino = self.volume.alloc_inode().await?;
         let mut inode = Inode::new_special(ifmt, perms, rdev, Self::now_secs());
+        inode.uid = uid;
+        inode.gid = gid;
         self.add_new_inode(&mut dir_inode, &mut bytes, name, new_ino, &mut inode, &[])
             .await?;
         self.volume.write_inode(self.ino, &dir_inode).await?;
@@ -1058,7 +1064,7 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
     /// The directory's own on-disk mode, not the VFS's fixed 0755.
     fn dir_mode(&self) -> u16 {
         match self.inode.get() {
-            Some(inode) => inode.mode & 0o777,
+            Some(inode) => inode.mode & 0o7777,
             None => 0o755,
         }
     }
@@ -1331,6 +1337,20 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
     }
 
     fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+        let attrs = NewDirAttrs {
+            perms: 0o755,
+            uid: 0,
+            gid: 0,
+        };
+        self.mkdir_with_attrs(name, attrs)
+    }
+
+    /// `minix_mkdir`, as [`Self::create_with_attrs`] with the owner and mode.
+    fn mkdir_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        attrs: NewDirAttrs,
+    ) -> FsFuture<'a, Arc<dyn DirOps>> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             if name.is_empty() || name.contains('/') || name == "." || name == ".." {
@@ -1346,8 +1366,13 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
             if dir_inode.nlinks >= self.volume.max_links() {
                 return Err(FsError::TooManyLinks);
             }
+            let (uid, gid) = self
+                .disk_ids(attrs.uid, attrs.gid)
+                .ok_or(FsError::Overflow)?;
             let new_ino = self.volume.alloc_inode().await?;
-            let mut child_inode = Inode::new_directory(0o755, Self::now_secs());
+            let mut child_inode = Inode::new_directory(attrs.perms, Self::now_secs());
+            child_inode.uid = uid;
+            child_inode.gid = gid;
             // Build the "." and ".." entries into a fresh zone.
             let nl = self.volume.sb.name_len;
             let entry_sz = nl.entry_size();
@@ -1551,23 +1576,44 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
         file_type: FileType,
         rdev: u64,
     ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        self.mknod_with_attrs(name, file_type, rdev, 0o600, 0, 0)
+    }
+
+    fn mknod_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        file_type: FileType,
+        rdev: u64,
+        perms: u16,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
-            let (ifmt, perms) = match file_type {
-                FileType::Special => (mode::IFCHR, 0o644),
-                FileType::Block => (mode::IFBLK, 0o644),
-                FileType::Fifo => (mode::IFIFO, 0o644),
+            let ifmt = match file_type {
+                FileType::Special => mode::IFCHR,
+                FileType::Block => mode::IFBLK,
+                FileType::Fifo => mode::IFIFO,
+                FileType::Socket => mode::IFSOCK,
                 _ => return Err(FsError::InvalidData),
             };
             let rdev = u32::try_from(rdev).map_err(|_| FsError::InvalidData)?;
-            self.create_special(name, ifmt, perms, rdev).await
+            self.create_special(name, ifmt, perms, rdev, (uid, gid))
+                .await
         })
     }
 
     fn create_socket<'a>(&'a self, name: &'a str, perms: u16) -> FsFuture<'a, Arc<dyn FileOps>> {
-        Box::pin(async move {
-            let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
-            self.create_special(name, mode::IFSOCK, perms, 0).await
-        })
+        self.create_socket_with_attrs(name, perms, 0, 0)
+    }
+
+    fn create_socket_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        perms: u16,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        self.mknod_with_attrs(name, FileType::Socket, 0, perms, uid, gid)
     }
 }

@@ -51,6 +51,12 @@ entry that is gone holds its file until its grace period ends, which `statfs`,
 rename that exchanges two names is `NoSpace` at once. A remount read-only is `EBUSY` while a removed file is open,
 unless an error made the volume read-only (`errors=remount-ro`).
 
+A rename decides under the write lock that a directory does not go below
+itself (`InvalidData`), and that nothing takes the place of a directory that it
+is in (`Busy`; an exchange `InvalidData`). exFAT has no `..`: a node keeps the
+directories above it as its lookup found them, and the volume those that moved
+since the mount (`ExfatVolume::is_within`).
+
 A mount uses only a boot sector with both signatures, no FAT geometry
 (`ExfatBootSector::is_zeroed_bpb`) and regions that fit together
 (`shifts_in_range`, `regions_in_range`); any other is `InvalidData`

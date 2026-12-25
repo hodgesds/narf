@@ -252,30 +252,41 @@ static CCID_NODES: IrqSafeSpinLock<Vec<Arc<CcidNode>>> = IrqSafeSpinLock::new(Ve
 /// fixtures register modelled transports directly.
 pub fn register_ccid_transport(transport: Arc<dyn CcidTransport>) -> usize {
     let num_slots = transport.num_slots();
-    let node = Arc::new(CcidNode {
-        transport,
-        shared: IrqSafeSpinLock::new(CcidShared::new()),
-    });
-    let idx = {
-        let mut g = CCID_NODES.lock();
-        let idx = g.len();
-        g.push(node);
-        idx
-    };
+    let idx = push_node(transport);
     register_sysfs(idx, num_slots);
     idx
 }
 
-/// Production registration: publish the class-driver reader at
-/// `CCID_READERS[reader_index]` as `/dev/ccid<reader_index>`.
-/// Called from the bind path, so node index == reader index by
-/// construction.
-pub fn register_reader(reader_index: usize) -> usize {
-    let node = register_ccid_transport(Arc::new(XhciTransport { reader_index }));
+/// Append `transport`'s node to the table; returns its index.
+fn push_node(transport: Arc<dyn CcidTransport>) -> usize {
+    let node = Arc::new(CcidNode {
+        transport,
+        shared: IrqSafeSpinLock::new(CcidShared::new()),
+    });
+    let mut nodes = CCID_NODES.lock();
+    nodes.push(node);
+    nodes.len() - 1
+}
+
+/// Production registration: append the bound `reader` to
+/// `CCID_READERS` and publish it as `/dev/ccid<N>`; returns its index
+/// there. Called from the bind path. The reader and its node are
+/// appended in one step, because the supervisors of two controllers
+/// bind readers at the same time and node N has to drive reader N.
+pub fn register_reader(reader: Arc<ccid::CcidReader>) -> usize {
+    let num_slots = reader.num_slots;
+    let (reader_index, node) = {
+        let mut readers = ccid::CCID_READERS.lock();
+        let reader_index = readers.len();
+        readers.push(reader);
+        let node = push_node(Arc::new(XhciTransport { reader_index }));
+        (reader_index, node)
+    };
+    register_sysfs(node, num_slots);
     // The slot-change pump serves bound readers only: it starts with the
     // first one, so a system without a reader runs no CCID timer.
     spawn_slot_change_pump();
-    node
+    reader_index
 }
 
 /// Number of published CCID nodes.

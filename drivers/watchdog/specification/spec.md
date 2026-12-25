@@ -91,7 +91,8 @@ id 0 is also `/dev/watchdog` (misc 10:130).
   `max_timeout`, `timeout`, `timeleft`, `bootstatus`, `state`,
   `status`, `nowayout` (writable, one way: 1 cannot be cleared).
 - A timer that already ran at registration is reloaded by the kernel at
-  half its timeout until the node is first opened.
+  half its timeout until the node is first opened. The keepalive task runs on
+  any CPU as SCHED_FIFO, priority 50, like `watchdogd`.
 - Suspend, reboot and power-off stop running timers; resume programs and
   re-arms them.
 - After `unregister_watchdog` the nodes are gone and open files get

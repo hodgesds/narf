@@ -55,11 +55,11 @@ pub(crate) mod cgroup_bpf;
 /// i386 table.
 #[cfg(target_arch = "x86_64")]
 pub mod compat32;
+mod conntrack_sysctl;
 pub mod coredump;
 mod cpu_timer;
 mod cred;
 pub mod elf;
-pub mod ephemeral_port;
 pub mod epoll;
 pub mod errno;
 mod exec_lock;
@@ -80,6 +80,7 @@ pub mod keyring;
 mod killable_wait;
 pub mod landlock;
 pub mod loader;
+mod local_port_files;
 #[cfg(feature = "kernel-test")]
 mod lock_order_test;
 mod locked_vm;
@@ -111,6 +112,7 @@ pub mod proc_task;
 mod proc_task_tests;
 pub mod process;
 pub mod ptrace;
+mod range_map;
 #[cfg(target_arch = "x86_64")]
 mod resctrl;
 mod rlimit;
@@ -198,6 +200,7 @@ mod abi_coherence_btrfs_tests;
 mod abi_coherence_exfat_tests;
 mod abi_coherence_minix_tests;
 mod abi_compat32_tests;
+mod abi_conntrack_sysctl_tests;
 mod abi_cpu_timer_tests;
 mod abi_create_race_tests;
 mod abi_creds_tests;
@@ -210,6 +213,7 @@ mod abi_fault_write_tests;
 mod abi_faultaround_tests;
 mod abi_fdio2_tests;
 mod abi_fdio_tests;
+mod abi_file_privs_tests;
 mod abi_filemap_tests;
 mod abi_fsnotify_ns_tests;
 mod abi_fsx2_tests;
@@ -232,6 +236,7 @@ mod abi_kallsyms_tests;
 mod abi_kill_permission_tests;
 mod abi_ktls_tests;
 mod abi_landlock_tests;
+mod abi_local_port_tests;
 mod abi_lookup_error_tests;
 mod abi_map_limits_tests;
 mod abi_may_prot_tests;
@@ -372,12 +377,25 @@ pub fn drop_mapped_file_address_space(address_space_id: u64) {
 /// Clone file/device VMA ownership while memory still holds the parent's fork
 /// topology transaction. This pins VMA-owned backing until the child publishes
 /// or its partially-built address space is dropped.
-pub fn fork_mapped_file_address_space(parent_id: u64, child_id: u64) {
+pub fn fork_mapped_file_address_space(
+    parent: &narf_memory::AddressSpace,
+    child: &narf_memory::AddressSpace,
+) -> Result<(), narf_memory::AddressSpaceError> {
+    let (parent_id, child_id) = (parent.identity(), child.identity());
+    let no_memory = narf_memory::AddressSpaceError::AllocationFailed;
     mapped_file::fork_address_space(parent_id, child_id);
+    // A mapping under `MADV_DONTFORK` is not in the child, nor is its owner.
+    mapped_file::withhold_dont_fork(parent, child_id);
+    // The others keep their memory policies and seals.
+    let withheld = mapped_file::withheld_mappings(parent)?;
+    handlers::fork_address_space_mbind_ranges(parent_id, child_id, &withheld)
+        .map_err(|_| no_memory)?;
+    handlers::fork_address_space_seals(parent_id, child_id, &withheld).map_err(|_| no_memory)?;
     // `dup_mm` copies `start_brk` with the rest of the mm; the child's heap
     // must keep growing from where the parent's does.
     #[cfg(target_arch = "x86_64")]
     compat32::mm::fork(parent_id, child_id);
+    Ok(())
 }
 
 /// Filesystem truncation bridge installed during common boot init.

@@ -40,9 +40,9 @@ use crate::{
     fifo, pipe_buffer, writeback, CacheStat, DirEntry, DirOps, DirStream, DrmFence, FileLock,
     FileOps, FileType, FsDqBlk, FsDqInfo, FsError, FsFuture, FsInstance, FsIoctlReply,
     FsMappingRange, FsQuotaInherit, FsStat, FsStatx, InodeAttrs, InodeKey, InstallFdError,
-    IoctlContext, MmapBacking, MmapLifetime, MmapVmFlags, ModeCheck, NewDirAttrs, NewTimes,
-    OpenedFile, PrivatePfnMap, QuotaKind, ReadOptions, ReaddirEntry, RemoteMm, ReservedFd, Stat,
-    StatSync, UserIo, WallNs,
+    IoctlContext, MessageOps, MmapBacking, MmapLifetime, MmapVmFlags, ModeCheck, NewDirAttrs,
+    NewTimes, OpenedFile, PrivatePfnMap, QuotaKind, ReadOptions, ReaddirEntry, RemoteMm,
+    ReservedFd, Stat, StatSync, UserIo, WallNs,
 };
 
 /// `INVALID_UID` / `INVALID_GID`: the owner of an inode whose own id has no
@@ -604,8 +604,36 @@ impl DirOps for IdmappedDir {
         Box::pin(async move { Ok(self.file(self.inner.mknod(name, file_type, rdev).await?)) })
     }
 
+    fn mknod_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        file_type: FileType,
+        rdev: u64,
+        perms: u16,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        Box::pin(async move {
+            let (uid, gid) = self.map.owners_from(uid, gid)?;
+            let made = (self.inner).mknod_with_attrs(name, file_type, rdev, perms, uid, gid);
+            Ok(self.file(made.await?))
+        })
+    }
+
     fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
         Box::pin(async move { Ok(self.dir(self.inner.mkdir(name).await?)) })
+    }
+
+    fn mkdir_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        attrs: NewDirAttrs,
+    ) -> FsFuture<'a, Arc<dyn DirOps>> {
+        Box::pin(async move {
+            let (uid, gid) = self.map.owners_from(attrs.uid, attrs.gid)?;
+            let attrs = NewDirAttrs { uid, gid, ..attrs };
+            Ok(self.dir(self.inner.mkdir_with_attrs(name, attrs).await?))
+        })
     }
 
     fn mkdir_with_mode<'a>(
@@ -1025,6 +1053,10 @@ impl FileOps for IdmappedFile {
 
     fn set_lock<'a>(&'a self, owner: u64, lock: FileLock, wait: bool) -> FsFuture<'a, ()> {
         self.inner.set_lock(owner, lock, wait)
+    }
+
+    fn fallocate_modes(&self) -> u32 {
+        self.inner.fallocate_modes()
     }
 
     fn fallocate<'a>(&'a self, mode: u32, offset: u64, len: u64) -> FsFuture<'a, ()> {
@@ -1449,6 +1481,10 @@ impl FileOps for IdmappedFile {
 
     fn user_io(&self) -> Option<&dyn UserIo> {
         self.inner.user_io()
+    }
+
+    fn message_ops(&self) -> Option<&dyn MessageOps> {
+        self.inner.message_ops()
     }
 
     fn fifo_shared(&self) -> Option<Arc<fifo::FifoShared>> {

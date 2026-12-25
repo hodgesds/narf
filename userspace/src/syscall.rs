@@ -1058,8 +1058,7 @@ pub enum Syscall {
     /// MADV_POPULATE_READ (22) / MADV_POPULATE_WRITE (23) install
     /// the range itself through the bulk fault API and return 0
     /// only if the entire range was populated. The remaining
-    /// performance-only hints return Ok(0); semantic controls NARF
-    /// cannot honour (DONTFORK, WIPEONFORK, …) return EINVAL — see
+    /// performance-only hints return Ok(0) — see
     /// `handlers::sys_madvise`. arg0 = base, arg1 = length,
     /// arg2 = advice.
     /// Wave-66. Gated by the `linux-compat` feature on the kernel
