@@ -328,6 +328,9 @@ pub struct Rtl8139 {
     /// Set while [`Rtl8139::recover`] owns the reset sequence: a
     /// TX posted mid-reset would be silently dropped.
     recovering: AtomicBool,
+    /// Keeps the receive pump off the device while `suspend`, `resume` and
+    /// the like reprogram it, on whatever CPUs the two run.
+    poll_gate: narf_net::napi::PollGate,
     /// TX stalls the watchdog counted (Linux `tx_timeout_count`).
     tx_timeouts: AtomicU64,
     /// Controller resets performed by [`Rtl8139::recover`].
@@ -425,6 +428,7 @@ impl Rtl8139 {
             tx_index: IrqSafeSpinLock::new(0),
             tx_posted_at: IrqSafeSpinLock::new([0; TX_BUF_COUNT]),
             recovering: AtomicBool::new(false),
+            poll_gate: narf_net::napi::PollGate::new(),
             tx_timeouts: AtomicU64::new(0),
             tx_resets: AtomicU64::new(0),
             ready: true,
@@ -568,6 +572,8 @@ impl Rtl8139 {
                 "rtl8139 TX recovery already in progress",
             ));
         }
+        // `rtl8139_tx_timeout_task` begins with `napi_disable`.
+        let _stopped = self.poll_gate.stop();
         let result = self.recover_inner();
         self.recovering.store(false, Ordering::Release);
         if result.is_ok() {
@@ -931,9 +937,13 @@ fn spawn_pumps(
     tx_cons: Consumer<Frame, TX_RING_N>,
 ) {
     let d1 = device.clone();
-    narf_scheduler::spawn(async move {
-        rtl8139_rx_pump(d1, rx_prod).await;
-    });
+    // The chip is polled, without an interrupt that would name a CPU.
+    narf_scheduler::spawn_with_spec(
+        async move {
+            rtl8139_rx_pump(d1, rx_prod).await;
+        },
+        narf_net::napi::polled_pump_spec(),
+    );
 
     // `dev_watchdog` (issue #796): a timer every `watchdog_timeo`
     // (5 s) that queues the reset when a transmit is stuck; it
@@ -963,7 +973,11 @@ async fn rtl8139_rx_pump(device: Arc<Rtl8139>, mut rx_prod: Producer<Frame, RX_R
                 crate::publish::LinkSample::carrier_only(up),
             );
         }
-        let n = device.rx(&mut buf);
+        // Not while `recover` reprograms the ring that this reads.
+        let n = match device.poll_gate.enter() {
+            Some(_pass) => device.rx(&mut buf),
+            None => 0,
+        };
         if n > 0 {
             let dma_buf = alloc_coherent(n, DomainId::DRIVER_0).expect("Frame alloc failed");
             let mut frame = Frame::new(dma_buf, n as u32);
@@ -1215,6 +1229,7 @@ mod tests {
                 tx_index: IrqSafeSpinLock::new(0),
                 tx_posted_at: IrqSafeSpinLock::new([0; TX_BUF_COUNT]),
                 recovering: AtomicBool::new(false),
+                poll_gate: narf_net::napi::PollGate::new(),
                 tx_timeouts: AtomicU64::new(0),
                 tx_resets: AtomicU64::new(0),
                 ready: true,

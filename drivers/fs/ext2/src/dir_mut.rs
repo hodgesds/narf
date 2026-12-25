@@ -27,7 +27,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use narf_block::BlockDevice;
-use narf_filesystem::FsError;
+use narf_filesystem::{FsError, NewDirAttrs};
 
 use super::dir::{check_dir_entry, ftype, splice};
 use super::htree::{self, DxRoot};
@@ -1286,23 +1286,28 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         name: &[u8],
         mode: u16,
     ) -> Result<u32, FsError> {
-        self.dir_create_directory_crypt(parent_inode_no, name, mode, None)
+        let attrs = NewDirAttrs {
+            perms: mode,
+            uid: 0,
+            gid: 0,
+        };
+        self.dir_create_directory_crypt(parent_inode_no, name, attrs, None)
             .await
             .map(|node| node.inode_no)
     }
 
     /// [`Self::dir_create_directory`] for an encrypted directory: `name`
     /// is the on-disk (encrypted) name and `crypt_ctx` the new
-    /// directory's fscrypt context.
+    /// directory's fscrypt context. It is born with `attrs`.
     pub(crate) async fn dir_create_directory_crypt(
         &self,
         parent_inode_no: u32,
         name: &[u8],
-        mode: u16,
+        attrs: NewDirAttrs,
         crypt_ctx: Option<&[u8]>,
     ) -> Result<Arc<Ext2Node<B>>, FsError> {
         self.retry_alloc(|| {
-            self.try_dir_create_directory_crypt(parent_inode_no, name, mode, crypt_ctx)
+            self.try_dir_create_directory_crypt(parent_inode_no, name, attrs, crypt_ctx)
         })
         .await
     }
@@ -1311,7 +1316,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         &self,
         parent_inode_no: u32,
         name: &[u8],
-        mode: u16,
+        attrs: NewDirAttrs,
         crypt_ctx: Option<&[u8]>,
     ) -> Result<Arc<Ext2Node<B>>, FsError> {
         let _update = self.lock_inode_updates().await?;
@@ -1330,7 +1335,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         }
         // Allocate the inode + a data block.
         let new_ino = self.alloc_inode().await?;
-        let mut new_inode = Inode::new_directory(mode);
+        let mut new_inode = Inode::new_directory(attrs.perms);
+        new_inode.uid = attrs.uid;
+        new_inode.gid = attrs.gid;
         new_inode.set_atime(now);
         new_inode.touch_ctime_mtime(now);
         self.stamp_new_inode(&mut new_inode, &parent, now);
@@ -1662,6 +1669,18 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if !new_parent_probe.is_dir() {
             return Err(FsError::InvalidPath);
         }
+        // `may_create_dentry`: a removed directory (`IS_DEADDIR`) takes no name.
+        if new_parent_probe.links_count == 0 {
+            return Err(FsError::NotFound);
+        }
+        // `lock_rename`'s trap, as the tree is now that no other rename can
+        // change it: the VFS compared the two paths with nothing held.
+        if is_dir
+            && old_parent_inode_no != new_parent_inode_no
+            && self.is_in_subtree(new_parent_inode_no, target_ino).await?
+        {
+            return Err(FsError::InvalidPath);
+        }
         old_parent.check_removable()?;
         target.check_removable()?;
         new_parent_probe.check_not_immutable()?;
@@ -1819,6 +1838,37 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         };
         let released = self.release_unlinked(victim_ino, &mut victim_inode).await;
         finished.and(released)
+    }
+
+    /// Whether directory `dir_no` is `top` or below it, by its chain of "..".
+    /// The caller holds the update lock, so the chain stays as it is.
+    #[inline(never)]
+    async fn is_in_subtree(&self, dir_no: u32, top: u32) -> Result<bool, FsError> {
+        let mut at = dir_no;
+        // A chain that comes back to `seen` never reaches the root (Brent).
+        let (mut seen, mut steps, mut limit) = (at, 0u32, 1u32);
+        while at != top {
+            if at == crate::EXT2_ROOT_INO {
+                return Ok(false);
+            }
+            let dir = self.authoritative_inode(at).await?;
+            if !dir.is_dir() {
+                return Err(FsError::Corrupted);
+            }
+            at = match self.dir_lookup(at, &dir, b"..").await {
+                Ok((up, _)) => up,
+                Err(FsError::NotFound) => return Err(FsError::Corrupted),
+                Err(error) => return Err(error),
+            };
+            if at == seen {
+                return Err(FsError::Corrupted);
+            }
+            steps += 1;
+            if steps == limit {
+                (seen, steps, limit) = (at, 0, limit.saturating_mul(2));
+            }
+        }
+        Ok(true)
     }
 
     /// Point directory `dir_no`'s ".." at `parent`. It is the second entry

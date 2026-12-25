@@ -78,6 +78,13 @@ use crate::intel_gpu_aux::{IntelAux, MmioWindow};
 use crate::intel_gpu_ddi::Ddi;
 use crate::intel_gpu_modeset::Mode;
 
+/// Held over each read-modify-write of `PP_CONTROL`. The register carries the
+/// panel power target, the backlight gate and the forced VDD, which the KMS
+/// owner, the DPCD backlight worker and the delayed VDD off change from
+/// different CPUs; a lost update leaves the panel dark or its VDD on. Linux
+/// holds `pps.mutex` there (`intel_pps.c`).
+pub(crate) static PP_CONTROL_LOCK: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
+
 // ── PPS register block (PCH instance 0) ─────────────────────────
 //
 // Layout per `intel_pps_regs.h`: STATUS +0x00, CONTROL +0x04,
@@ -647,6 +654,7 @@ impl<'a, M: MmioWindow + ?Sized> PanelPowerSequencer<'a, M> {
     /// ahead of the command (the posting discipline the AUX
     /// transport uses for its control register).
     fn pp_control_rmw(&self, clear: u32, set: u32) {
+        let _pps = PP_CONTROL_LOCK.lock();
         let cur = self.mmio.read32(PP_CONTROL);
         self.mmio.write32(PP_CONTROL, (cur & !clear) | set);
         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
@@ -1738,6 +1746,7 @@ fn aux_panel_delays() -> PanelDelays {
 /// then stamps last_backlight_off and waits edp_wait_backlight_off.
 pub(crate) fn park_aux_backlight(mmio: &impl MmioWindow) -> Result<u64, PpsError> {
     let checked = CheckedPps::new(mmio);
+    let _pps = PP_CONTROL_LOCK.lock();
     let control = checked.read32(PP_CONTROL);
     if !checked.valid() {
         return Err(PpsError::NotPoweredOn);

@@ -31,10 +31,12 @@ use narf_console::Writer;
 
 use narf_memory::alloc_pages_on;
 
-/// AP kernel stack order. APs run the full executor and take interrupts on this
-/// stack, so they need the same 64 KiB headroom as x86_64 APs. A single 4 KiB
-/// frame was observed to underflow by 0x3a0 bytes in `drain_and_wake`,
-/// overwriting the adjacent live AArch64 page table.
+/// AP kernel stack order (64 KiB). An AP comes up on this stack and leaves it
+/// for a guarded one as large as the boot CPU's
+/// (`run_executor_on_guarded_stack`). Without memory for that it runs the full
+/// executor and takes interrupts here, so it needs the same headroom as x86_64
+/// APs. A single 4 KiB frame was observed to underflow by 0x3a0 bytes in
+/// `drain_and_wake`, overwriting the adjacent live AArch64 page table.
 ///
 /// The allocation must be one contiguous block: the entry trampoline receives
 /// only a stack-top address and grows downward through the complete range.
