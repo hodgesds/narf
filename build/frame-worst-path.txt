@@ -6,7 +6,7 @@
 # bytes under it fails until the ceiling is lowered to match (less than
 # that gets a note). A reviewed raise uses the measured path, with no
 # headroom. The target is the 64 KiB
-# task stack (16 KiB IRQ); the census path is the ath11k bring-up
+# task stack (16 KiB IRQ); the census path was the ath11k bring-up
 # chain (Pin poll / mhi_task -> HeapFuture poll -> register_pci ->
 # register_pci_netdev -> netdev unregister -> scheduler wake ->
 # address-space teardown -> printk/panic tail), dominated by the
@@ -15,7 +15,10 @@
 # and heap-building its sub-futures (ci 50838322944). On aarch64 the
 # deepest path is now the bring-up of a Navi 48 display (amdgpu_boot ->
 # OutOfLine polls -> interrupt drain -> spawn -> the same teardown).
-x86_64 85552 # a system call that ends its task, to the coredump helper, its open files and the network stack (ci 51793273057); a test harness frame of 10 KB is at its head
+# On x86_64 it is now a system call that ends its task: coredump ->
+# usermode helper -> opening its program -> closing a socket -> tcp,
+# xfrm and ipv6 transmit.
+x86_64 85600 # a system call that ends its task, down to the network stack (ci 51793286600); shrink the frames of the tcp and umh code to lower it
 aarch64 77168 # the display bring-up of a Navi 48 card (ci 51793273057); shrink the frames of its boxed futures to lower it
 x86_64 native-ring 87280 # native-ring inlining of the same system call path; shrink the frames of the tcp and umh code to lower it
 aarch64 native-ring 78272 # native-ring inlining of the same display bring-up path (ci 51677768021)

@@ -27,7 +27,7 @@
 <narf_filesystem::overlayfs::UpperDir as core::ops::drop::Drop>::drop # frees a chain of parents in a loop; depth is one, since each parent's place is taken before it drops
 <narf_net::xfrm::ipcomp::TunnelRef as core::ops::drop::Drop>::drop # tunnel SA teardown re-entry via state_delete/delete_tunnel; depth is IPComp tunnel-SA nesting
 <narf_userspace::keyring::key::Key as core::ops::drop::Drop>::drop # frees nested keyrings in a loop; depth is one, since the links of each are taken before it drops
-<narf_userspace::seccomp::SeccompFilter as core::ops::drop::Drop>::drop # drop glue for nested owned values; depth is the nesting depth of the contained type
+<narf_userspace::seccomp::SeccompFilter as core::ops::drop::Drop>::drop # drops a filter chain in a loop; depth is one, since each filter's parent is taken before it drops
 alloc::sync::Arc<T,A>::drop_slow # uniquely-owned Arc chain drop; depth is the chain length of nested Arc-owned values
 blake3::compress_subtree_wide # BLAKE3 subtree hashing; depth is the chunk tree height, O(log n) in input length
 core::clone::Clone::clone # clone glue for a recursive type; depth is the value nesting depth
@@ -45,8 +45,8 @@ core::ptr::drop_in_place<core::option::Option<alloc::boxed::Box<narf_net::wiregu
 core::ptr::drop_in_place<narf_drivers_fs_btrfs::volume::BtrfsVolume<narf_block::registry::SyncBlock>::exclusive<core::result::Result<$LP$$RP$,narf_filesystem::FsError>,core::pin::Pin<alloc::boxed::Box<narf_drivers_fs_btrfs::write::grow_add_chunk<narf_block::registry::SyncBlock>::{{closure}}>>>::{{closure}}> # btrfs write async state machine re-poll; depth is the chunk/subvolume retry nesting
 core::ptr::drop_in_place<narf_drivers_thunderbolt::xdomain::PropDir> # Thunderbolt property-directory nesting from the peer; depth is directory nesting in the block
 core::ptr::drop_in_place<narf_drivers_wireless_iwlwifi::iwlwifi::security::Session> # drop glue for nested owned values; depth is the nesting depth of the contained type
-core::ptr::drop_in_place<narf_wireless::association::JoinPlan> # drop glue for nested owned values; depth is the nesting depth of the contained type
 core::ptr::drop_in_place<narf_userspace::seccomp::SeccompFilter> # drops a filter chain in a loop; depth is one, since each filter's parent is taken before it drops
+core::ptr::drop_in_place<narf_wireless::association::JoinPlan> # drop glue for nested owned values; depth is the nesting depth of the contained type
 core::slice::sort::shared::pivot::median3_rec # core sort pivot selection on shrinking ranges; depth O(log n)
 core::slice::sort::stable::quicksort::quicksort # core stable sort partition recursion; smaller side recursed, depth O(log n)
 core::slice::sort::unstable::quicksort::quicksort # core unstable sort (pdqsort) partition recursion; depth O(log n), introsort-capped

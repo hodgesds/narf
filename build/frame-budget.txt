@@ -26,7 +26,6 @@ narf_fb::amdgpu_boot::bring_up_navi48 # GPU cold-boot/bring-up cold path on the 
 narf_drivers_gpu::amdgpu_navi48_platform::status # GPU cold-boot/bring-up cold path on the init stack; boxing the boot state is tracked shrink work
 narf_drivers_gpu::amdgpu::claim_navi48 # GPU cold-boot/bring-up cold path on the init stack; boxing the boot state is tracked shrink work
 narf_drivers_gpu::amdgpu_navi48_boot::ColdBoot::after_reset # GPU cold-boot/bring-up cold path on the init stack; boxing the boot state is tracked shrink work
-narf_userspace::abi_test_support::with_setup # kernel-test harness setup frame; test-only composition, not shipped behaviour
 narf_drivers_wireless_rtw::rtw89::bootstrap::attach_cold # driver probe/attach cold path; large bring-up state by value, runs once at bind
 <narf_drivers_wireless_ath11k::ath11k::future_heap::HeapFuture<F> as core::future::future::Future>::poll # future poll frame carrying the boxed-future state machine by value; shrink by boxing the inner future
 narf_drivers_gpu::amdgpu_dcn401_otg::fetch::surface::plane_update::<impl narf_drivers_gpu::amdgpu_dcn401_otg::fetch::surface::Surfaces>::update_live_planes::{{closure}}::{{closure}} # async closure state machine held by value across awaits; shrink by boxing the future
@@ -43,7 +42,6 @@ narf_drivers_wireless_brcm::brcmfmac::native_runtime::provision_using::{{closure
 narf_drivers_wireless_ath11k::ath11k::pci::mhi_task::{{closure}} # async closure state machine held by value across awaits; shrink by boxing the future
 miniz_oxide::deflate::core::HuffmanOxide::optimize_table # compression workspace kept on stack by design; bounded, no recursion through it
 <narf_drivers_gpu::amdgpu_navi48_boot::ColdBoot as narf_drivers_gpu::amdgpu_navi48_boot::teardown::Backend>::step::{{closure}} # GPU cold-boot/bring-up cold path on the init stack; boxing the boot state is tracked shrink work
-narf_userspace::abi_test_support::with_memfs # kernel-test harness setup frame; test-only composition, not shipped behaviour
 narf_drivers_wireless_ath10k::ath10k::pci::boot_task::{{closure}} # probe/boot async state machine holding bmi, firmware image and boot session by value across download awaits; shrink by boxing the boot session or splitting stages
 narf_drivers_net_ixgbe::ixgbe::Ixgbe::bring_up_with_config # driver probe/attach cold path; large bring-up state by value, runs once at bind
 <narf_drivers_wireless_core::future_heap::HeapFuture<F> as core::future::future::Future>::poll # poll inlines the heap-retained rtl8xxxu park/resume_parked state machine (29464 bytes, ci 50467393407); shrink by type-erasing the inner future or splitting the park stages
