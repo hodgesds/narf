@@ -20,7 +20,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
-use super::conntrack::{self, Conntrack, CtState};
+use super::conntrack::{self, Conntrack, CtRef, CtState};
 use super::{
     ipv4_datagram, HookPoint, L4Proto, PktCtx, Tuple, Verdict, IPV4_MIN_HDR_LEN, IPV4_OFF_DST,
     IPV4_OFF_PROTO, IPV4_OFF_SRC, L4_OFF_DPORT, L4_OFF_SPORT,
@@ -30,6 +30,10 @@ use crate::pkt_icmp_extra::ICMP_REDIRECT;
 /// `NF_NAT_MAX_ATTEMPTS`: how many ports in a row are tried before the search
 /// begins somewhere else, for half as many.
 const MAX_ATTEMPTS: u32 = 128;
+
+/// `NF_NAT_HARDER_THRESH`: for the last so many of them, a connection that is
+/// over is no hindrance.
+const HARDER_ATTEMPTS: u32 = 32;
 
 /// One masquerade rule. Stage-3: a single-source-CIDR rule per iface.
 #[derive(Clone, Debug)]
@@ -433,19 +437,30 @@ fn rewrite_quoted(packet: &mut [u8], destination: bool, ip: [u8; 4], number: u16
 // ── Hooks ───────────────────────────────────────────────────────────
 
 /// `get_unique_tuple` and `nf_nat_l4proto_unique_tuple`: what the answers look
-/// like to the flow that begins with a packet of `original` when that leaves
-/// from `source`. It keeps its port, or ICMP identifier, unless the answers
-/// could then not be told from those of another flow in `table`. `None` when no
-/// free one was found.
-fn unique_reply(table: &Conntrack, original: &Tuple, source: [u8; 4]) -> Option<Tuple> {
+/// like to `ct`, which begins with this packet, when that leaves from `source`.
+/// It leaves from the port, or with the ICMP identifier, that other flows of the
+/// same sender do, or else keeps its own, unless the answers could then not be
+/// told from those of another flow in `table`. `None` when no free one was found.
+fn unique_reply(table: &Conntrack, ct: &CtRef, source: [u8; 4]) -> Option<Tuple> {
     let now = narf_scheduler::narf_time::monotonic_ns();
+    let (original, _) = ct.tuples();
     // Its `dst_port` is the port, or for ICMP the identifier.
     let mut reply = original.invert();
     reply.dst_ip = source;
-    if !table.is_taken(&reply, original, now) {
+    let own = reply.dst_port;
+    if source != original.src_ip {
+        if let Some(port) = table.port_of_source(&original, source) {
+            reply.dst_port = port;
+            if !table.is_taken(&reply, &original, now) {
+                return Some(reply);
+            }
+            reply.dst_port = own;
+        }
+    }
+    if !table.is_taken(&reply, &original, now) {
         return Some(reply);
     }
-    let (least, count) = match (L4Proto::from_u8(original.proto), reply.dst_port) {
+    let (least, count) = match (L4Proto::from_u8(original.proto), own) {
         (L4Proto::Icmp, _) => (0, 65_536),
         // A server may go by whether a port is a privileged one.
         (L4Proto::Tcp | L4Proto::Udp, 0..=511) => (1, 511),
@@ -459,7 +474,9 @@ fn unique_reply(table: &Conntrack, original: &Tuple, source: [u8; 4]) -> Option<
         let from = u32::from(crate::ip_output::get_random_u16());
         for n in 0..attempts {
             reply.dst_port = (least + (from + n) % count) as u16;
-            if !table.is_taken(&reply, original, now) {
+            if !table.is_taken(&reply, &original, now)
+                || (attempts - n <= HARDER_ATTEMPTS && table.succeed(&reply, ct, now))
+            {
                 return Some(reply);
             }
         }
@@ -496,7 +513,7 @@ pub fn snat_postrouting(ctx: &mut PktCtx<'_>) -> Verdict {
             .lookup_rule(ctx.iface_out, original.src_ip)
             .map_or(original.src_ip, |rule| rule.iface_ip);
         if nat.has_rules() {
-            let Some(reply) = unique_reply(table, &original, source) else {
+            let Some(reply) = unique_reply(table, ct, source) else {
                 return Verdict::Drop; // port pressure
             };
             ct.set_reply(reply);

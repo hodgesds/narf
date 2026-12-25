@@ -782,14 +782,16 @@ fn masquerade_port_ends_with_its_flow() -> TestResult {
     kt_assert_eq!(port(syn(REMOTE, SERVER)), 5000);
     let other = port(syn(NEIGHBOUR, SERVER));
     kt_assert!(other >= 1024 && other != 5000);
-    // The answers of another server cannot be taken for those.
-    kt_assert_eq!(port(syn(NEIGHBOUR, [198, 51, 100, 2])), 5000);
-    kt_assert_eq!(ns.flows(), 3);
+    // To another server too, unless it is taken there, a sender leaves from the
+    // same port. The answers of that one cannot be taken for the first's.
+    kt_assert_eq!(port(syn(NEIGHBOUR, [198, 51, 100, 2])), other);
+    kt_assert_eq!(port(syn(REMOTE, [198, 51, 100, 2])), 5000);
+    kt_assert_eq!(ns.flows(), 4);
     // The server refuses the first connection, which ends it.
     let mut refusal = tcp((SERVER, 80), (PUBLIC, 5000), RST | ACK);
     kt_assert!(arrives(&mut refusal));
     kt_assert_eq!(&refusal[16..20], &REMOTE[..]);
-    kt_assert_eq!(ns.flows(), 2);
+    kt_assert_eq!(ns.flows(), 3);
     kt_assert_eq!(port(syn([10, 99, 0, 4], SERVER)), 5000);
 
     // Two hosts ping with one identifier.
@@ -809,6 +811,58 @@ fn masquerade_port_ends_with_its_flow() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/netfilter/nat", masquerade_port_ends_with_its_flow);
+
+/// `nf_nat_used_tuple_harder`: when ports are short, the port of a masqueraded
+/// connection that is over is free for one whose sequence numbers are beyond it.
+fn masquerade_port_of_an_ended_connection_is_free() -> TestResult {
+    const SERVER: [u8; 4] = [198, 51, 100, 1];
+    const PUBLIC: [u8; 4] = [203, 0, 113, 7];
+    let ns = Ns::new(0x7566_780E);
+    super::nat::nat_masquerade_add_in(ns.0, "wan", [10, 99, 0, 0], 24, PUBLIC);
+    let tracked = |packet: &[u8]| {
+        let mut packet = packet.to_vec();
+        let mut ctx =
+            PktCtx::new_ipv4(HookPoint::PreRouting, "", "", &mut packet).with_net_ns(ns.0);
+        let _ = super::nf_dispatch(&mut ctx);
+        ctx.ct.take()
+    };
+    let (inner, server, outer) = ((REMOTE, 5000), (SERVER, 80), (PUBLIC, 5000));
+    kt_assert!(masqueraded(&ns, tcp(inner, server, SYN)).is_some());
+    kt_assert!(tracked(&tcp(server, outer, SYN | ACK)).is_some());
+    kt_assert!(masqueraded(&ns, tcp(inner, server, ACK)).is_some());
+
+    let again = tcp(([10, 99, 0, 3], 5000), server, SYN);
+    // 2^20 further on.
+    let mut later = tcp(([10, 99, 0, 4], 5000), server, SYN);
+    later[25] = 0x10;
+    later[36..38].fill(0);
+    let sum = crate::pkt_tcp::ipv4_pseudo_checksum([10, 99, 0, 4], SERVER, &later[20..]);
+    later[36..38].copy_from_slice(&sum.to_be_bytes());
+    let (Some(again), Some(later)) = (tracked(&again), tracked(&later)) else {
+        return TestResult::Fail("a SYN began no flow");
+    };
+    let reply = Tuple {
+        src_ip: SERVER,
+        dst_ip: PUBLIC,
+        src_port: 80,
+        dst_port: 5000,
+        proto: 6,
+    };
+    let now = narf_scheduler::narf_time::monotonic_ns();
+    let state = namespace::get(ns.0);
+    let table = &state.conntrack;
+    kt_assert!(!table.succeed(&reply, &later, now));
+    kt_assert!(tracked(&tcp(server, outer, RST | ACK)).is_some());
+    kt_assert!(table.is_taken(&reply, &later.tuples().0, now));
+    kt_assert!(!table.succeed(&reply, &again, now));
+    kt_assert!(table.succeed(&reply, &later, now));
+    kt_assert_eq!(ns.flows(), 0);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/netfilter/nat",
+    masquerade_port_of_an_ended_connection_is_free
+);
 
 /// `nf_nat_icmp_reply_translation`: an ICMP error about a masqueraded flow goes
 /// to the host that sent the packet it quotes, and quotes it as it was sent.

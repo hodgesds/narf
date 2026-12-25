@@ -24,7 +24,7 @@
 //! reply), so lookup from either side finds the same entry — matches
 //! `__nf_conntrack_find()` in `net/netfilter/nf_conntrack_core.c:790`.
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -146,6 +146,19 @@ fn may_clash(proto: u8) -> bool {
     !matches!(L4Proto::from_u8(proto), L4Proto::Tcp | L4Proto::Icmp)
 }
 
+/// Who sends the first packets of flows: address, port or ICMP identifier, and
+/// protocol.
+type Source = ([u8; 4], u16, u8);
+
+/// The source of a flow whose original tuple is `tuple` (`hash_by_src`).
+fn source(tuple: &Tuple) -> Source {
+    let port = match L4Proto::from_u8(tuple.proto) {
+        L4Proto::Icmp => tuple.dst_port,
+        _ => tuple.src_port,
+    };
+    (tuple.src_ip, port, tuple.proto)
+}
+
 /// One tracked flow.
 #[derive(Debug)]
 pub struct ConntrackEntry {
@@ -242,6 +255,8 @@ struct Flows {
     by_tuple: BTreeMap<Tuple, u64>,
     /// Entry storage, oldest flow first.
     by_id: BTreeMap<u64, Flow>,
+    /// The ids of the flows whose source is translated (`nf_nat_bysource`).
+    by_source: BTreeSet<(Source, u64)>,
     /// Where the next [`Self::sweep`] begins.
     cursor: u64,
 }
@@ -283,6 +298,7 @@ impl Flows {
         Self {
             by_tuple: BTreeMap::new(),
             by_id: BTreeMap::new(),
+            by_source: BTreeSet::new(),
             cursor: 0,
         }
     }
@@ -313,6 +329,9 @@ impl Flows {
             if self.by_tuple.get(&tuple) == Some(&id) {
                 self.by_tuple.remove(&tuple);
             }
+        }
+        if reply != original.invert() {
+            self.by_source.remove(&(source(&original), id));
         }
         true
     }
@@ -430,6 +449,41 @@ impl Conntrack {
         known.0 != *original && !from_the_peer
     }
 
+    /// `find_appropriate_src`: the port, or ICMP identifier, that another flow from
+    /// the source of `original` leaves `address` from.
+    pub(super) fn port_of_source(&self, original: &Tuple, address: [u8; 4]) -> Option<u16> {
+        let source = source(original);
+        let flows = self.flows.lock();
+        flows
+            .by_source
+            .range((source, 0)..=(source, u64::MAX))
+            .take(SWEEP)
+            .find_map(|(_, id)| {
+                let (_, reply) = tuples(flows.by_id.get(id)?);
+                (reply.dst_ip == address).then_some(reply.dst_port)
+            })
+    }
+
+    /// `nf_nat_used_tuple_harder`: end the translated connection that has `reply`
+    /// if it is over and that of `new` may take its place. Whether `reply` is free
+    /// then.
+    pub(super) fn succeed(&self, reply: &Tuple, new: &CtRef, now_ns: u64) -> bool {
+        let new = new.flow.lock().tcp;
+        let Some(new) = new else {
+            return false;
+        };
+        let Some(old) = self.find(reply, now_ns) else {
+            return true;
+        };
+        let id = {
+            let old = old.lock();
+            let translated = old.reply == *reply && old.original != reply.invert();
+            let over = old.tcp.is_some_and(|old| new.may_succeed(&old));
+            (translated && over).then_some(old.id)
+        };
+        id.is_some_and(|id| self.kill(id))
+    }
+
     /// The most flows there may be.
     fn max(&self) -> usize {
         match self.max_entries {
@@ -516,6 +570,9 @@ impl Conntrack {
         }
         flows.by_tuple.insert(original, id);
         flows.by_tuple.insert(reply, id);
+        if reply != original.invert() {
+            flows.by_source.insert((source(&original), id));
+        }
         flows.by_id.insert(id, flow.clone());
         Ok(())
     }

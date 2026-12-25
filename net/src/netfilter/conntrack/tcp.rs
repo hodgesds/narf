@@ -443,6 +443,15 @@ impl TcpTrack {
         })
     }
 
+    /// `nf_nat_may_kill`, `nf_seq_has_advanced`: whether this connection, of which
+    /// only the SYN was seen, may take the place of `old`. That has ended, and what
+    /// is still on its way to it is not in the window of this one.
+    pub(super) fn may_succeed(&self, old: &Self) -> bool {
+        self.state == TcpCtState::SynSent
+            && old.state >= TcpCtState::TimeWait
+            && after(self.seen[0].end, old.seen[0].end)
+    }
+
     /// `nf_ct_tcp_fixup`: segments passed that were not seen. An open connection
     /// goes on, by windows that the next ones tell.
     pub(super) fn forget_windows(&mut self) {
