@@ -79,6 +79,49 @@ pub mod core {
     }
 }
 
+/// `net.netfilter.nf_conntrack_*` tunables: connection tracking in `narf-net`
+/// obeys them.
+pub mod conntrack {
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    /// `nf_conntrack_max`: the most flows one network namespace tracks. The
+    /// network stack's boot sizes it by RAM (`nf_conntrack_init_start`); this
+    /// is the least.
+    pub static MAX: AtomicU32 = AtomicU32::new(1024);
+
+    /// `nf_conntrack_buckets`: by default as many as [`MAX`]. Tracking has no
+    /// hash table to size by it.
+    pub static BUCKETS: AtomicU32 = AtomicU32::new(1024);
+
+    /// `nf_conntrack_tcp_loose`: whether a connection may be picked up in the
+    /// middle.
+    pub static TCP_LOOSE: AtomicU32 = AtomicU32::new(1);
+
+    // The timeouts, `nf_conntrack_generic_timeout` and so on: how many
+    // seconds a flow without packets is remembered.
+    pub static GENERIC: AtomicU32 = AtomicU32::new(600);
+    pub static ICMP: AtomicU32 = AtomicU32::new(30);
+    pub static UDP: AtomicU32 = AtomicU32::new(30);
+    /// `UDP_CT_REPLIED`: a flow that went on for more than an exchange.
+    pub static UDP_STREAM: AtomicU32 = AtomicU32::new(120);
+    pub static TCP_SYN_SENT: AtomicU32 = AtomicU32::new(120);
+    pub static TCP_SYN_RECV: AtomicU32 = AtomicU32::new(60);
+    pub static TCP_ESTABLISHED: AtomicU32 = AtomicU32::new(5 * 24 * 3600);
+    pub static TCP_FIN_WAIT: AtomicU32 = AtomicU32::new(120);
+    pub static TCP_CLOSE_WAIT: AtomicU32 = AtomicU32::new(60);
+    pub static TCP_LAST_ACK: AtomicU32 = AtomicU32::new(30);
+    pub static TCP_TIME_WAIT: AtomicU32 = AtomicU32::new(120);
+    pub static TCP_CLOSE: AtomicU32 = AtomicU32::new(10);
+    /// `TCP_CONNTRACK_UNACK`: at most this long for a connection picked up in
+    /// the middle of which only one side was seen.
+    pub static TCP_UNACKNOWLEDGED: AtomicU32 = AtomicU32::new(300);
+
+    /// One of the timeouts, in nanoseconds.
+    pub fn timeout_ns(seconds: &AtomicU32) -> u64 {
+        u64::from(seconds.load(Ordering::Relaxed)) * 1_000_000_000
+    }
+}
+
 /// `net.ipv4.*` tunables.
 pub mod ipv4 {
     use alloc::collections::BTreeMap;

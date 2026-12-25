@@ -99,7 +99,9 @@ pub(crate) fn sys_ftruncate(ctx: &mut dyn TrapContext) {
         Some(Ok(())) => {
             // inotify: truncate changes file content → IN_MODIFY.
             crate::mqueue::notify_modify_fd(task, fd, &*endpoint.ops);
-            ctx.set_return(SyscallReturn::ok(0));
+            let sb_flags = endpoint.description.sb_flags();
+            let synced = XattrTarget::File(endpoint.ops).sync_if_asked(sb_flags);
+            ctx.set_return(synced.map_or_else(errno_ret, |()| SyscallReturn::ok(0)));
         }
         Some(Err(error)) => ctx.set_return(errno_ret(copy_fs_errno(error))),
         // A truncate future that cannot resolve in trap context is an I/O

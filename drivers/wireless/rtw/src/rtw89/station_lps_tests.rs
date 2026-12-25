@@ -231,3 +231,83 @@ kernel_test_in!(
     "drivers/wireless/rtw89/runtime_sleep",
     smoke_rtw8852b_public_lps_down_up_cannot_rebind_old_sleep_or_emit_leave
 );
+/// Linux leaves missed beacons to the firmware of this chip
+/// (`CONNECTION_MONITOR`). Here a sleep in which no beacon reaches the host
+/// raises no beacon loss, unless a beacon ended an earlier sleep. The access
+/// point is asked after 30 s without traffic in any case.
+fn smoke_rtw8852b_lps_counts_only_beacons_that_the_firmware_hands_on() -> TestResult {
+    let h = setup();
+    h.device.set_power_save(true).unwrap();
+    h.pump();
+    let sleep = || complete(h.device.sleep_service(true, false));
+    let stays_asleep = |ms: u64| {
+        h.env.clock.fetch_add(ms, Ordering::AcqRel);
+        complete(h.device.sleep_service(false, false))
+    };
+    let nulls = || h.peer.lock().nulls.len();
+    if !sleep() {
+        return TestResult::Fail("LPS entry for the beacon time");
+    }
+    if !stays_asleep(5000) {
+        return TestResult::Fail("the sleeper woke up only to miss beacons");
+    }
+    // Queued data wakes the station. No beacon counts as missed.
+    let data = frame(&h, 45010);
+    narf_net::iface::send_on(h.device.name(), &data).unwrap();
+    if complete(h.device.sleep_service(false, true)) {
+        return TestResult::Fail("queued data did not wake the sleeper");
+    }
+    h.pump();
+    if nulls() != 0 || !h.device.link_up() || h.peer.lock().uplink.last() != Some(&data) {
+        return TestResult::Fail("beacons of a sleep counted as missed");
+    }
+    // Data wakes the station again. A beacon that comes before the first look
+    // into the ring was received awake, so it does not prove anything.
+    let mut beacon = h.peer.lock().ap.beacon();
+    beacon.extend_from_slice(&WMM);
+    let data = frame(&h, 45011);
+    if !sleep() || narf_net::iface::send_on(h.device.name(), &data).is_err() {
+        return TestResult::Fail("LPS entry before the beacon by chance");
+    }
+    if complete(h.device.sleep_service(false, true)) {
+        return TestResult::Fail("queued data did not wake the sleeper again");
+    }
+    h.model(|io| io.packets.inject(&beacon)).unwrap();
+    h.pump();
+    if !sleep() || !stays_asleep(5000) {
+        return TestResult::Fail("a beacon received awake counted for the sleep");
+    }
+    // A beacon ends the next sleep, so the firmware does hand them on. From
+    // now on seven missing ones are a loss, asleep or not.
+    if !sleep() {
+        return TestResult::Fail("second LPS entry");
+    }
+    h.model(|io| io.packets.inject(&beacon)).unwrap();
+    if stays_asleep(100) {
+        return TestResult::Fail("a beacon did not wake the sleeper");
+    }
+    h.pump();
+    if !sleep() || stays_asleep(2000) {
+        return TestResult::Fail("a sleeper that hears beacons slept through their loss");
+    }
+    h.pump();
+    if nulls() != 1 || !h.device.link_up() {
+        return TestResult::Fail("missing beacons did not lead to one Null frame");
+    }
+    // The access point answered, so that sleep did hide beacons after all.
+    if !sleep() || !stays_asleep(5000) {
+        return TestResult::Fail("a sleep counted although the last one hid beacons");
+    }
+    if stays_asleep(30_000) {
+        return TestResult::Fail("the idle time of the link does not count asleep");
+    }
+    h.pump();
+    if nulls() != 2 || !h.device.link_up() {
+        return TestResult::Fail("an idle link was not asked after its sleep");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/rtw89/runtime_sleep",
+    smoke_rtw8852b_lps_counts_only_beacons_that_the_firmware_hands_on
+);

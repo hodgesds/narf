@@ -1397,3 +1397,53 @@ fn smoke_ath9k_osdac_step() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/wireless/ath9k/ar9003", smoke_ath9k_osdac_step);
+
+fn smoke_ath9k_ar955x_tx_iq_cal_median_3pass() -> TestResult {
+    // Every ordering, ties, and signed extremes select the middle
+    // pass value, never an average.
+    for (a, b, c, want) in [
+        (1, 2, 3, 2),
+        (3, 2, 1, 2),
+        (2, 3, 1, 2),
+        (2, 1, 3, 2),
+        (5, 5, 9, 5),
+        (5, 9, 5, 5),
+        (9, 5, 5, 5),
+        (-63, 0, 63, 0),
+        (63, -63, 63, 63),
+        (-10, -20, -30, -20),
+    ] {
+        if median3(a, b, c) != want {
+            return TestResult::Fail("median3 ordering differs");
+        }
+    }
+    // Per chain/measurement selection: one wild pass per cell is
+    // rejected in both tables, independently for mag and phs.
+    let mut mag_passes = [[[0i32; MAX_MEASUREMENT]; 3]; 3];
+    let mut phs_passes = [[[0i32; MAX_MEASUREMENT]; 3]; 3];
+    for chain in 0..3 {
+        for im in 0..MAX_MEASUREMENT {
+            let base = (chain * 10 + im) as i32 - 20;
+            mag_passes[0][chain][im] = base;
+            mag_passes[1][chain][im] = base + 60;
+            mag_passes[2][chain][im] = base + 2;
+            phs_passes[0][chain][im] = -base - 60;
+            phs_passes[1][chain][im] = -base;
+            phs_passes[2][chain][im] = -base + 3;
+        }
+    }
+    let (mag, phs) = tx_iq_cal_median_3pass(&mag_passes, &phs_passes);
+    for chain in 0..3 {
+        for im in 0..MAX_MEASUREMENT {
+            let base = (chain * 10 + im) as i32 - 20;
+            if mag[chain][im] != base + 2 || phs[chain][im] != -base {
+                return TestResult::Fail("three-pass median selection differs");
+            }
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath9k",
+    smoke_ath9k_ar955x_tx_iq_cal_median_3pass
+);

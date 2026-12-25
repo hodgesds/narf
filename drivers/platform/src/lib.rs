@@ -470,6 +470,13 @@ pub fn register_initcalls() {
         narf_drivers_platform_acpi_input::builtin::register();
         InitResult::Ok
     });
+    // acpi_update_all_gpes, once the drivers above handle what the GPE
+    // methods notify them of.
+    #[cfg(target_arch = "x86_64")]
+    narf_init::register(Stage::Subsys, "acpi-gpes", || {
+        ec::enable_gpes();
+        InitResult::Ok
+    });
     // SBS smart battery (ACPI0002): discovery needs the probed
     // SMBus host controller (PCI probes run at Stage::Device,
     // between Subsys and Late), and the power-service battery

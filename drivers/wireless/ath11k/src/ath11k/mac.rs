@@ -1609,6 +1609,10 @@ struct Pending {
     /// associated beacon (`ieee80211_handle_bss_capability`), waiting for
     /// the deferred `ath11k_mac_bss_info_changed` writes.
     station_erp: (bool, bool, bool),
+    /// The queue parameters of the newest associated beacon whose WMM or
+    /// MU-EDCA parameter-set count changed (`ieee80211_sta_wmm_params`),
+    /// waiting for the deferred `ath11k_mac_op_conf_tx` calls.
+    station_qos: Option<StationQos>,
     /// `IEEE80211_RC_*_CHANGED` bits waiting for `ath11k_sta_rc_update_wk`.
     station_rc_changed: u32,
     /// Software CQM RSSI threshold crossings from associated-AP beacons.
@@ -1645,6 +1649,14 @@ struct DfsCac {
 struct DfsNop {
     def: ChanDef,
     deadline: u64,
+}
+
+/// `ieee80211_tx_queue_params` of the four access categories, with the HE
+/// MU-EDCA records the same beacon carried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StationQos {
+    queues: [TxQueueParams; 4],
+    mu_edca: Option<frame::MuEdcaParam>,
 }
 
 struct ScanCtx {
@@ -5610,10 +5622,12 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
     }
 
     /// The deferred effects of the associated AP's beacons, in
-    /// mac80211 / ath11k order: the first beacon's `BSS_CHANGED_PS`, then
-    /// one `ath11k_mac_bss_info_changed` with `BEACON_INFO` (DTIM, mac.c:
+    /// mac80211 / ath11k order: `ieee80211_sta_wmm_params`'s `drv_conf_tx`,
+    /// the first beacon's `BSS_CHANGED_PS`, then one
+    /// `ath11k_mac_bss_info_changed` with `BEACON_INFO` (DTIM, mac.c:
     /// 3584), `ERP_*` (mac.c:3634-3690) and `TXPOWER` (mac.c:3700).
     async fn station_beacon_changes(&mut self) {
+        self.station_qos_deferred().await;
         self.station_first_beacon().await;
         let (cts, slot, preamble) = core::mem::take(&mut self.pending.station_erp);
         if (cts || slot || preamble) && self.link.as_ref().is_some_and(|l| l.assoc) {
@@ -5621,6 +5635,25 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         }
         self.station_txpower_deferred().await;
         self.station_rc_update().await;
+    }
+
+    /// `drv_conf_tx` for the queue parameters a beacon of the associated AP
+    /// changed. mac80211 runs it from the interface work, which may sleep;
+    /// parameters that a later beacon replaced first are not sent.
+    async fn station_qos_deferred(&mut self) {
+        let Some(qos) = self.pending.station_qos.take() else {
+            return;
+        };
+        if !self.link.as_ref().is_some_and(|l| l.assoc) {
+            return;
+        }
+        let result = match qos.mu_edca {
+            Some(mu_edca) => self.conf_tx_all_with_mu_edca(&qos.queues, &mu_edca).await,
+            None => self.conf_tx_all(&qos.queues).await,
+        };
+        if let Err(e) = result {
+            e.report("beacon WMM parameter update");
+        }
     }
 
     /// `ieee80211_rx_h_action` / `ieee80211_iface_process_skb` for the
@@ -9647,10 +9680,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
     /// element is mandatory for an update; an MU-EDCA element alone is not.
     /// The two parameter-set counters form one update generation, matching
     /// mac80211's `wmm_last_param_set` / `mu_edca_last_param_set` check.
-    fn wmm_params_from_beacon(
-        &mut self,
-        ies: &ParsedIes,
-    ) -> Option<([TxQueueParams; 4], Option<frame::MuEdcaParam>, [u8; 6])> {
+    fn wmm_params_from_beacon(&mut self, ies: &ParsedIes) -> Option<(StationQos, [u8; 6])> {
         let wmm = ies.wmm_param?;
         let wmm_param_set = wmm.qos_info & 0x0f;
         let mu_edca = ies.mu_edca;
@@ -9668,10 +9698,10 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         // repeatedly programming a malformed beacon from a broken AP.
         link.wmm_last_param_set = Some(wmm_param_set);
         link.mu_edca_last_param_set = mu_edca_param_set;
-        let q = wmm_from_ie_checked(&wmm)?;
+        let queues = wmm_from_ie_checked(&wmm)?;
         link.wmm = true;
         link.sta.wme = true;
-        Some((q, mu_edca, link.bss.bssid))
+        Some((StationQos { queues, mu_edca }, link.bss.bssid))
     }
 
     /// `ieee80211_rx_bss_info`: update mac80211's `ewma_beacon_signal`
@@ -10125,17 +10155,9 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                         self.channel_switch_beacon_confirmed(st.freq);
                         self.queue_channel_switch(&ies, true);
                     }
-                    if let Some((q, mu_edca, bssid)) = qos_update {
+                    if let Some((qos, bssid)) = qos_update {
                         self.dp.set_sta_wme(bssid, true);
-                        let result = match mu_edca {
-                            Some(mu_edca) => crate::ath11k::platform::block_on_spin(
-                                self.conf_tx_all_with_mu_edca(&q, &mu_edca),
-                            ),
-                            None => crate::ath11k::platform::block_on_spin(self.conf_tx_all(&q)),
-                        };
-                        if let Err(e) = result {
-                            e.report("beacon WMM parameter update");
-                        }
+                        self.pending.station_qos = Some(qos);
                     }
                 }
                 if self.scan.state == ScanState::Idle {
@@ -11336,6 +11358,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         self.mfp = MfpState::default();
         self.pending.first_beacon_dtim = None;
         self.pending.station_erp = (false, false, false);
+        self.pending.station_qos = None;
         self.pending.station_txpower = false;
         self.pending.station_rc_changed = 0;
         // ── ieee80211_prep_connection ──

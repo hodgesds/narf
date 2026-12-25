@@ -219,7 +219,9 @@ only grows, so removing the newest name does not give its index, and the
 position a paused reader holds, to the next name created. The count is
 dropped with the directory (rmdir, a rename over it, orphan eviction) and
 with its tree (subvolume deletion). A subvolume's id is given once while the
-filesystem is mounted (`btrfs_get_free_objectid`): what is still open in a
+filesystem is mounted (`btrfs_get_free_objectid`), and so is an inode number of
+a tree (`btrfs_root::free_objectid`, which starts above the highest on disk the
+first time that something is made in the tree). What is still open in a
 deleted subvolume can be asked for its attributes and synced; everything else
 is `NotFound` and never means a later one. Linux keeps the deleted tree until
 its last open inode is gone. Unlike Linux, an open directory does not
@@ -254,8 +256,8 @@ tables (`InodeTables`) hold only inodes some lookup or mapping holds: an
 reference drops, and a generation bump of an inode with no live anchor
 forgets the entry instead of inserting one. Every generation is a fresh tick
 from one never-repeating source, so a forgotten inode's next generation
-differs from every value a page was retained under; a reopened or recycled
-inode misses, never aliases. (The anchor table used to be pruned only at
+differs from every value a page was retained under; a reopened inode misses,
+never aliases. (The anchor table used to be pruned only at
 power-of-two sizes and the generation table never;
 `smoke_btrfs_inode_tables_track_open_files`.) Shrinking truncate publishes EOF and
 revokes mappings under the operation lock before retiring extents, and revokes
@@ -320,7 +322,7 @@ page share, as Linux page reclaim drops clean page-cache folios
 Last-link unlink and file replacement remove the name and persist `nlink=0`
 with a Linux `ORPHAN_ITEM` in the owning fs tree. Existing handles and private
 or shared mappings retain the original inode, data and xattrs. They remain
-readable/writable and their inode number cannot be reused. Reclamation runs
+readable/writable. Reclamation runs
 at the final reference: in the unlink, rmdir or rename that dropped the last
 link when no node or mapping holds the inode (`BtrfsVolume::evict_unlinked`,
 Linux's `iput` in `do_unlinkat`), else in the background reaper, which the

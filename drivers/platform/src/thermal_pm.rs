@@ -6,12 +6,11 @@
 //!
 //! Before this module, no thermal-zone, fan, or EC component in
 //! `drivers/platform` registered with `power::device_pm`, and the
-//! active-cooling governor drives cooling devices only on band
-//! crossings (`power::thermal::record_temp`). A cooling level
-//! asserted before S3 was therefore never re-applied after resume:
-//! firmware forgets the `_FSL` level across S3, the post-resume
-//! `_TMP` poll sees the same band (no crossing, no re-drive), and
-//! the fans stay at whatever firmware left them at.
+//! thermal registry drives a cooling device only when its level
+//! changes. A cooling level asserted before S3 was therefore never
+//! re-applied after resume: firmware forgets the `_FSL` level across
+//! S3, the next `_TMP` reading asks for the same level, and the fans
+//! stay at whatever firmware left them at.
 //!
 //! This module registers one `device_pm` entry, `platform-thermal`:
 //!
@@ -22,24 +21,24 @@
 //!   by resume (#1223), and `set_level` is otherwise a pure
 //!   re-evaluation (`_FSL` / PWM duty) with no hardware
 //!   snapshot to save.
-//! - **Resume resets cached power state, then re-asserts the last
-//!   driven cooling level** via `power::thermal::current_cooling_level`.
+//! - **Resume resets cached power state, then drives every device to
+//!   its level again** (`power::thermal::resume_cooling`).
 //!   The reset (#1223) drops each device's cached power state
 //!   first, so a fan firmware powered off across S3 is driven back
-//!   on by the re-assert instead of being skipped as already-on.
-//!   When no level was ever driven it does nothing (no spurious
+//!   on instead of being skipped as already-on. A device that nobody
+//!   ever asked anything of is not driven (no spurious
 //!   `set_level(0)`).
 //!
 //! Handler context (see `power::device_pm`): handlers run on the
 //! boot CPU with interrupts gated and must not schedule or sleep
-//! on the scheduler. `set_cooling_level` takes an `IrqSafeSpinLock`
-//! and drives synchronous `_FSL`/PWM evaluations — no scheduler
-//! interaction — so it is safe here. Device errors are already
-//! swallowed by the fan drivers (`AcpiFan::call` ignores method
-//! errors); the only failure this handler can report is a
-//! `NotInitialised` registry, which cannot happen when a level
-//! was previously recorded, and is mapped to `DriverError`
-//! defensively.
+//! on the scheduler. `resume_cooling` drives the devices without a
+//! lock held, and with interrupts off a fan's `_FSL` / PWM evaluation
+//! waits by polling, so it is safe here. No AML mutex is held by a
+//! task that sleeps meanwhile: the freezer waits for every evaluation
+//! to end before the system goes down
+//! (`power::freezer::freeze_kernel_threads_within`). Device errors are
+//! already swallowed by the fan drivers (`AcpiFan::call` ignores method
+//! errors); without a thermal registry there is nothing to drive.
 //!
 //! Deliberately out of scope:
 //!
@@ -74,20 +73,15 @@ fn suspend() -> Result<(), DeviceSuspendError> {
     Ok(())
 }
 
-/// Resume handler: reset cached power state, then re-assert the
-/// last driven cooling level so firmware's S3 amnesia does not
-/// leave the fans at the wrong speed — or powered off (#1223).
-/// No level ever driven means nothing to re-assert. Every zone is
-/// then read again (`acpi_thermal_complete`), in the monitor's task.
+/// Resume handler: drive every cooling device to its level again, so
+/// firmware's S3 amnesia does not leave the fans at the wrong speed, or
+/// powered off (#1223). Every zone is then read again
+/// (`acpi_thermal_complete`), in the monitor's task.
 fn resume() -> Result<(), DeviceSuspendError> {
-    narf_power::acpi_thermal::queue_check_all();
-    match narf_power::thermal::current_cooling_level() {
-        None => Ok(()),
-        Some(level) => {
-            narf_power::thermal::reset_cooling_devices()
-                .map_err(|_| DeviceSuspendError::DriverError)?;
-            narf_power::thermal::set_cooling_level(level)
-                .map_err(|_| DeviceSuspendError::DriverError)
-        }
+    let driven = narf_power::thermal::resume_cooling();
+    narf_power::acpi_thermal::resume();
+    match driven {
+        Ok(()) | Err(narf_power::thermal::ThermalError::NotInitialised) => Ok(()),
+        Err(_) => Err(DeviceSuspendError::DriverError),
     }
 }
