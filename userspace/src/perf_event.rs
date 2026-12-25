@@ -4507,13 +4507,15 @@ impl PerfEventFile {
 /// that `BPF_TASK_FD_QUERY` knows.
 const BPF_FD_TYPE_TRACEPOINT: u32 = 1;
 
+/// What `BPF_TASK_FD_QUERY` says of a descriptor: the id of its program, the
+/// kind of the descriptor and the name of what the program is attached to.
+pub(crate) type TaskFdAnswer = (u32, u32, Option<alloc::string::String>);
+
 /// For `BPF_TASK_FD_QUERY` of a perf event: the id of its program, the kind of
 /// the descriptor and the tracepoint's name (`bpf_get_perf_event_info`).
 /// `narf-tracing`'s own events have none. `ENOENT` for an event without a
 /// program. `None` for another file.
-pub(crate) fn bpf_task_fd_query(
-    ops: &Arc<dyn FileOps>,
-) -> Option<Result<(u32, u32, Option<alloc::string::String>), i64>> {
+pub(crate) fn bpf_task_fd_query(ops: &Arc<dyn FileOps>) -> Option<Result<TaskFdAnswer, i64>> {
     let event = as_perf_event(ops)?;
     let Some(prog) = bpf::program_of(event) else {
         return Some(Err(ENOENT));

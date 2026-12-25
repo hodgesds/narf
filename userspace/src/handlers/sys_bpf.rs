@@ -446,7 +446,7 @@ const BPF_FD_TYPE_RAW_TRACEPOINT: u32 = 0;
 /// `-EBADF` without such a file, `-ENOENT` for a perf event without a program,
 /// `-EOPNOTSUPP` for one with a `BPF_PROG_TYPE_PERF_EVENT` program, and
 /// `-ENOTSUPP` for every other link and file.
-fn task_fd_prog_id(fd: u32) -> Result<(u32, u32, Option<alloc::string::String>), i64> {
+fn task_fd_prog_id(fd: u32) -> Result<crate::perf_event::TaskFdAnswer, i64> {
     let ops = match fd::with_table(current_task_id(), |t| t.get(fd).map(|e| e.ops.clone())) {
         Some(Some(ops)) => ops,
         _ => return Err(-EBADF),
