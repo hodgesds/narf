@@ -1203,7 +1203,7 @@ pub enum TableNamespace {
 }
 
 impl TableNamespace {
-    fn id(&self) -> u64 {
+    pub(super) fn id(&self) -> u64 {
         match self {
             Self::Initial => 0,
             Self::Private(namespace, _) => namespace.ns_id(),
@@ -1226,7 +1226,7 @@ pub fn install_namespace_resolver(resolve: NamespaceResolver) {
     let _ = NAMESPACE_RESOLVER.set(resolve);
 }
 
-fn resolve_namespace(target: Option<u64>) -> Option<TableNamespace> {
+pub(super) fn resolve_namespace(target: Option<u64>) -> Option<TableNamespace> {
     match NAMESPACE_RESOLVER.get() {
         Some(resolve) => resolve(target),
         None => target.is_none().then_some(TableNamespace::Initial),

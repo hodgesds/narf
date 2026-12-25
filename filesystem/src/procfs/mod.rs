@@ -3583,8 +3583,9 @@ impl DirOps for ProcDynamicDir {
     fn iter(&self) -> Box<dyn Iterator<Item = DirEntry> + '_> {
         let comps: Vec<&str> = self.path_components.iter().map(String::as_str).collect();
         let mut children = list_registry_dir(&comps);
-        if comps.len() > 1 && comps[0] == "net" {
-            // A directory of per-device files (`net/bonding`).
+        if (comps.len() > 1 && comps[0] == "net") || comps == ["sys", "net"] {
+            // A directory of per-device files (`net/bonding`), or of the keys
+            // that every namespace has and some that one alone has.
             children.retain(|(name, _)| {
                 let mut path = comps.clone();
                 path.push(name);

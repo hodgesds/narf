@@ -27,7 +27,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::sysctl::conntrack::{self as sysctl, timeout_ns};
+use narf_lib::sysctl::conntrack::{self as sysctl, timeout_ns, Tunables};
 
 use super::{parse_tuple_ipv4, HookPoint, L4Proto, PktCtx, Tuple, Verdict};
 use crate::ip_fragment::{self, DefragUser};
@@ -120,7 +120,7 @@ pub struct ConntrackEntry {
 }
 
 impl ConntrackEntry {
-    fn new(id: u64, original: Tuple, now_ns: u64) -> Self {
+    fn new(id: u64, original: Tuple, sysctl: &Tunables, now_ns: u64) -> Self {
         let tcp = L4Proto::from_u8(original.proto) == L4Proto::Tcp;
         let mut entry = Self {
             id,
@@ -134,7 +134,7 @@ impl ConntrackEntry {
             last_seen_ns: now_ns,
             expires_at_ns: now_ns,
         };
-        entry.refresh_expiry(now_ns);
+        entry.refresh_expiry(sysctl, now_ns);
         entry
     }
 
@@ -144,29 +144,29 @@ impl ConntrackEntry {
         self.reply = reply;
     }
 
-    fn refresh_expiry(&mut self, now_ns: u64) {
+    fn refresh_expiry(&mut self, sysctl: &Tunables, now_ns: u64) {
         self.last_seen_ns = now_ns;
         let timeout = match (L4Proto::from_u8(self.original.proto), self.tcp_state) {
             (L4Proto::Tcp, Some(state)) => match state {
-                TcpCtState::SynSent => &sysctl::TCP_SYN_SENT,
-                TcpCtState::SynRecv => &sysctl::TCP_SYN_RECV,
-                TcpCtState::Established => &sysctl::TCP_ESTABLISHED,
-                TcpCtState::FinWait => &sysctl::TCP_FIN_WAIT,
-                TcpCtState::CloseWait => &sysctl::TCP_CLOSE_WAIT,
-                TcpCtState::LastAck => &sysctl::TCP_LAST_ACK,
-                TcpCtState::TimeWait => &sysctl::TCP_TIME_WAIT,
-                TcpCtState::Close => &sysctl::TCP_CLOSE,
+                TcpCtState::SynSent => &sysctl.tcp_syn_sent,
+                TcpCtState::SynRecv => &sysctl.tcp_syn_recv,
+                TcpCtState::Established => &sysctl.tcp_established,
+                TcpCtState::FinWait => &sysctl.tcp_fin_wait,
+                TcpCtState::CloseWait => &sysctl.tcp_close_wait,
+                TcpCtState::LastAck => &sysctl.tcp_last_ack,
+                TcpCtState::TimeWait => &sysctl.tcp_time_wait,
+                TcpCtState::Close => &sysctl.tcp_close,
             },
-            (L4Proto::Tcp, None) => &sysctl::TCP_ESTABLISHED,
-            (L4Proto::Udp, _) if self.assured => &sysctl::UDP_STREAM,
-            (L4Proto::Udp, _) => &sysctl::UDP,
-            (L4Proto::Icmp, _) => &sysctl::ICMP,
-            (L4Proto::Other(_), _) => &sysctl::GENERIC,
+            (L4Proto::Tcp, None) => &sysctl.tcp_established,
+            (L4Proto::Udp, _) if self.assured => &sysctl.udp_stream,
+            (L4Proto::Udp, _) => &sysctl.udp,
+            (L4Proto::Icmp, _) => &sysctl.icmp,
+            (L4Proto::Other(_), _) => &sysctl.generic,
         };
         let mut idle = timeout_ns(timeout);
         // A connection picked up in the middle.
         if self.tcp_state == Some(TcpCtState::Established) && !self.seen_reply {
-            idle = idle.min(timeout_ns(&sysctl::TCP_UNACKNOWLEDGED));
+            idle = idle.min(timeout_ns(&sysctl.tcp_unacknowledged));
         }
         self.expires_at_ns = now_ns + idle;
     }
@@ -249,6 +249,8 @@ pub struct Conntrack {
     flows: IrqSafeSpinLock<Flows>,
     /// Hard cap on simultaneous entries; 0 is `nf_conntrack_max`.
     max_entries: usize,
+    /// The timeouts and switches of the table's network namespace.
+    sysctl: sysctl::Namespace,
 }
 
 impl Conntrack {
@@ -256,12 +258,22 @@ impl Conntrack {
         Self {
             flows: IrqSafeSpinLock::new(Flows::new()),
             max_entries,
+            sysctl: sysctl::Namespace::Initial,
         }
     }
 
     /// A table bounded by `nf_conntrack_max`.
     pub const fn sized_by_ram() -> Self {
         Self::new(0)
+    }
+
+    /// The table of network namespace `net_ns_id`, bounded by
+    /// `nf_conntrack_max` and with the namespace's own timeouts.
+    pub(super) fn of_namespace(net_ns_id: u64) -> Self {
+        Self {
+            sysctl: sysctl::of(net_ns_id),
+            ..Self::sized_by_ram()
+        }
     }
 
     /// Look up an entry by tuple. Honors both original and reply
@@ -317,7 +329,10 @@ impl Conntrack {
             max => max,
         };
         let entry = Arc::new(IrqSafeSpinLock::new(ConntrackEntry::new(
-            0, original, now_ns,
+            0,
+            original,
+            &self.sysctl,
+            now_ns,
         )));
         let mut flows = self.flows.lock();
         // Another CPU may have inserted the flow since.
@@ -508,6 +523,7 @@ pub fn tcp_advance(
     entry: &Arc<IrqSafeSpinLock<ConntrackEntry>>,
     flags: u8,
     is_reply: bool,
+    sysctl: &Tunables,
     now_ns: u64,
 ) {
     let mut e = entry.lock();
@@ -527,7 +543,7 @@ pub fn tcp_advance(
         | TcpCtState::TimeWait
         | TcpCtState::Close => CtState::Established, // still tracked while closing
     };
-    e.refresh_expiry(now_ns);
+    e.refresh_expiry(sysctl, now_ns);
 }
 
 /// Tiny TCP state machine. Subset that handles SYN_SENT → ESTABLISHED
@@ -585,13 +601,13 @@ fn tcp_flags(packet: &[u8]) -> Option<u8> {
 /// Whether a packet of no known flow may begin one. For TCP that is a SYN,
 /// or an ACK of a connection older than the table (`tcp_new` with
 /// `nf_conntrack_tcp_loose`); for ICMP a request (`icmp_new`).
-fn begins_flow(tuple: &Tuple, flags: Option<u8>) -> bool {
+fn begins_flow(tuple: &Tuple, flags: Option<u8>, sysctl: &Tunables) -> bool {
     match L4Proto::from_u8(tuple.proto) {
         L4Proto::Tcp => flags.is_some_and(|flags| {
             if flags & TCP_SYN != 0 {
                 flags & (TCP_ACK | TCP_RST) == 0
             } else {
-                sysctl::TCP_LOOSE.load(Ordering::Relaxed) != 0
+                sysctl.tcp_loose.load(Ordering::Relaxed) != 0
                     && flags & TCP_ACK != 0
                     && flags & (TCP_RST | TCP_FIN) == 0
             }
@@ -632,7 +648,9 @@ fn track(table: &Conntrack, ctx: &mut PktCtx<'_>, create: bool) -> Verdict {
     }
     let entry = match found {
         Some(entry) => entry,
-        None if !create || !begins_flow(&tuple, flags) => return Verdict::Accept,
+        None if !create || !begins_flow(&tuple, flags, &table.sysctl) => {
+            return Verdict::Accept;
+        }
         None => {
             let Some(entry) = table.insert_new(tuple, now) else {
                 return Verdict::Drop;
@@ -651,7 +669,7 @@ fn track(table: &Conntrack, ctx: &mut PktCtx<'_>, create: bool) -> Verdict {
         tuple != e.original
     };
     if let Some(flags) = flags {
-        tcp_advance(&entry, flags, is_reply, now);
+        tcp_advance(&entry, flags, is_reply, &table.sysctl, now);
     } else if !tcp {
         let mut e = entry.lock();
         if is_reply {
@@ -662,7 +680,7 @@ fn track(table: &Conntrack, ctx: &mut PktCtx<'_>, create: bool) -> Verdict {
         e.assured |= tuple.proto == L4Proto::Udp.as_u8()
             && e.seen_reply
             && now > e.created_ns + UDP_STREAM_AFTER_NS;
-        e.refresh_expiry(now);
+        e.refresh_expiry(&table.sysctl, now);
     }
     Verdict::Accept
 }
@@ -719,7 +737,7 @@ pub(super) fn packet_state(table: &Conntrack, packet: &[u8], flow: Option<u64>) 
     } else {
         None
     };
-    if begins_flow(&tuple, flags) {
+    if begins_flow(&tuple, flags, &table.sysctl) {
         CtState::New
     } else {
         CtState::Invalid

@@ -130,9 +130,9 @@ fn ct_full_table_keeps_assured_flows() -> TestResult {
             proto: 6,
         };
         if let Some(entry) = table.insert_new(tuple, 0) {
-            conntrack::tcp_advance(&entry, SYN, false, 1);
-            conntrack::tcp_advance(&entry, SYN | ACK, true, 2);
-            conntrack::tcp_advance(&entry, ACK, false, 3);
+            conntrack::tcp_advance(&entry, SYN, false, &sysctl::INITIAL, 1);
+            conntrack::tcp_advance(&entry, SYN | ACK, true, &sysctl::INITIAL, 2);
+            conntrack::tcp_advance(&entry, ACK, false, &sysctl::INITIAL, 3);
         }
         tuple
     };
@@ -156,9 +156,9 @@ fn ct_full_table_keeps_assured_flows() -> TestResult {
         ..kept
     };
     if let Some(entry) = table.lookup(&ended) {
-        conntrack::tcp_advance(&entry, RST, true, 4);
+        conntrack::tcp_advance(&entry, RST, true, &sysctl::INITIAL, 4);
     }
-    let later = sysctl::timeout_ns(&sysctl::TCP_SYN_SENT);
+    let later = sysctl::timeout_ns(&sysctl::INITIAL.tcp_syn_sent);
     kt_assert!(table.insert_new(udp_tuple(1), later).is_some());
     kt_assert_eq!(table.len(), 4);
     kt_assert!(table.lookup(&ended).is_none());
@@ -172,7 +172,7 @@ fn ct_expired_flows_go_as_new_ones_come() -> TestResult {
     for n in 0..256 {
         let _ = table.insert_new(udp_tuple(n), 0);
     }
-    let later = sysctl::timeout_ns(&sysctl::UDP) + 1;
+    let later = sysctl::timeout_ns(&sysctl::INITIAL.udp) + 1;
     for n in 0..64 {
         let _ = table.insert_new(udp_tuple(1000 + n), later);
     }
@@ -200,26 +200,26 @@ fn ct_table_is_sized_by_ram() -> TestResult {
 kernel_test_in!("net/netfilter/conntrack", ct_table_is_sized_by_ram);
 
 /// A sysctl with another value until dropped.
-struct Changed(&'static AtomicU32, u32);
+struct Changed<'a>(&'a AtomicU32, u32);
 
-impl Changed {
-    fn to(key: &'static AtomicU32, value: u32) -> Self {
+impl<'a> Changed<'a> {
+    fn to(key: &'a AtomicU32, value: u32) -> Self {
         Self(key, key.swap(value, Ordering::Relaxed))
     }
 }
 
-impl Drop for Changed {
+impl Drop for Changed<'_> {
     fn drop(&mut self) {
         self.0.store(self.1, Ordering::Relaxed);
     }
 }
 
 /// `nf_conntrack_max`, the timeouts and `nf_conntrack_tcp_loose` are obeyed
-/// as they are written.
+/// as they are written, the last two in their namespace.
 fn ct_obeys_its_sysctls() -> TestResult {
     const SECOND: u64 = 1_000_000_000;
     let table = Conntrack::sized_by_ram();
-    let _udp = Changed::to(&sysctl::UDP, 5);
+    let _udp = Changed::to(&sysctl::INITIAL.udp, 5);
     let _ = table.insert_new(udp_tuple(1), 0);
     let _ = table.insert_new(udp_tuple(2), 4 * SECOND);
     kt_assert_eq!(table.len(), 2);
@@ -236,8 +236,9 @@ fn ct_obeys_its_sysctls() -> TestResult {
     let ns = Ns::new(0x7566_7804);
     ns.rule(ct_state(CtState::Invalid), Verdict::Drop);
     let ack = tcp((REMOTE, 1), (LOCAL, 80), ACK);
+    let own = sysctl::of(ns.0);
     {
-        let _loose = Changed::to(&sysctl::TCP_LOOSE, 0);
+        let _loose = Changed::to(&own.tcp_loose, 0);
         kt_assert_eq!(ns.receive(&ack), Verdict::Drop);
     }
     kt_assert_eq!(conntrack::count_in(ns.0), 0);
@@ -260,21 +261,51 @@ fn ct_follows_a_connection_to_its_end() -> TestResult {
         return TestResult::Fail("no entry");
     };
     for (flags, is_reply, state, timeout) in [
-        (SYN, false, TcpCtState::SynSent, &sysctl::TCP_SYN_SENT),
-        (SYN | ACK, true, TcpCtState::SynRecv, &sysctl::TCP_SYN_RECV),
+        (
+            SYN,
+            false,
+            TcpCtState::SynSent,
+            &sysctl::INITIAL.tcp_syn_sent,
+        ),
+        (
+            SYN | ACK,
+            true,
+            TcpCtState::SynRecv,
+            &sysctl::INITIAL.tcp_syn_recv,
+        ),
         (
             ACK,
             false,
             TcpCtState::Established,
-            &sysctl::TCP_ESTABLISHED,
+            &sysctl::INITIAL.tcp_established,
         ),
-        (FIN | ACK, false, TcpCtState::FinWait, &sysctl::TCP_FIN_WAIT),
-        (ACK, true, TcpCtState::CloseWait, &sysctl::TCP_CLOSE_WAIT),
-        (FIN | ACK, true, TcpCtState::LastAck, &sysctl::TCP_LAST_ACK),
-        (ACK, false, TcpCtState::TimeWait, &sysctl::TCP_TIME_WAIT),
-        (RST, true, TcpCtState::Close, &sysctl::TCP_CLOSE),
+        (
+            FIN | ACK,
+            false,
+            TcpCtState::FinWait,
+            &sysctl::INITIAL.tcp_fin_wait,
+        ),
+        (
+            ACK,
+            true,
+            TcpCtState::CloseWait,
+            &sysctl::INITIAL.tcp_close_wait,
+        ),
+        (
+            FIN | ACK,
+            true,
+            TcpCtState::LastAck,
+            &sysctl::INITIAL.tcp_last_ack,
+        ),
+        (
+            ACK,
+            false,
+            TcpCtState::TimeWait,
+            &sysctl::INITIAL.tcp_time_wait,
+        ),
+        (RST, true, TcpCtState::Close, &sysctl::INITIAL.tcp_close),
     ] {
-        conntrack::tcp_advance(&entry, flags, is_reply, 7);
+        conntrack::tcp_advance(&entry, flags, is_reply, &sysctl::INITIAL, 7);
         let entry = entry.lock();
         kt_assert_eq!(entry.tcp_state, Some(state));
         kt_assert_eq!(entry.expires_at_ns, 7 + sysctl::timeout_ns(timeout));

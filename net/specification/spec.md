@@ -1913,8 +1913,10 @@ of a known flow that it quotes (`nf_conntrack_inet_error`), `new` for a packet
 that may begin a flow, and `invalid` otherwise. Expired entries are not found,
 and each insertion looks at eight entries and drops the expired ones. A
 namespace tracks at most `nf_conntrack_max` flows, at boot sized by RAM as in
-`nf_conntrack_init_start`; that and the timeouts of each protocol and TCP state
-(`tcp_conntracks`) are `narf_lib::sysctl::conntrack`, one for all namespaces.
+`nf_conntrack_init_start`. That is `narf_lib::sysctl::conntrack::MAX`, one for
+all namespaces; the timeouts of each protocol and TCP state (`tcp_conntracks`)
+and the switches are the `Tunables` of `conntrack::of` that namespace, and end
+with it.
 When it is full the longest-idle unassured entry of
 those eight makes room, and with none the packet is dropped (`early_drop`).
 Assured flows are never evicted.
