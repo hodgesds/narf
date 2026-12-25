@@ -5,7 +5,10 @@
 // include/linux/fanotify.h, include/uapi/linux/fanotify.h.
 
 //! fanotify(7) on top of the shared marks: which events a group gets, what each
-//! remembers, and the answers that permission events wait for.
+//! remembers, and the answers that permission events wait for. [`read`] hands
+//! events to the program.
+
+pub(crate) mod read;
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
