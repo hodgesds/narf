@@ -28,6 +28,9 @@ applications above NARF.
 A pending interruptible DRM ioctl can arm a completion future against the
 stackful caller's waker before parking. The syscall releases the registration
 after wake, timeout or interruption and rechecks the original request.
+An ioctl whose driver answers `FsError::Restart` (`-ERESTARTSYS`: a signal or
+the freezer ended its wait before anything was done) runs again from its
+original arguments, or returns `EINTR` after a handler without `SA_RESTART`.
 A polled sync_file with a pending leaf shares one completion watch among its
 poll and epoll registrations (`sync_file_poll`'s one fence callback), and
 publishes no re-poll deadline. It becomes readable after every leaf has
