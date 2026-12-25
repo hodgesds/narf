@@ -51,6 +51,7 @@ device to the highest-specificity matching probe.
 | `narf-drivers-virtio` (snd)      | 0x1AF4 : 0x1059 | controlq + tx + rx + eventq, set_params/prepare/start + `play_buffer` / `play_buffer_phys` PCM submit |
 | `narf-drivers-net` (e100)        | 0x8086 : 0x1229 and 41 ICH / 8255x ids | command-block + receive rings, INTx, MII link, filters, EEPROM, statistics, WoL, suspend/resume; Linux `e100.c` port |
 | `narf-drivers-net` (e1000)       | 0x8086 : 0x100C/0x100E/0x100F/0x10D3/0x153A | TX descriptor ring + RX descriptor ring + buffer pool, polled |
+| `narf-drivers-net` (ena)         | 0x1D0F : 0x0051/0x0EC2/0x1EC2/0xEC20/0xEC21 | admin + event queues, a queue pair per CPU with MSI-X, low-latency queues, TSO, RSS, XDP, resets; Linux `ena` port |
 | `narf-drivers-net` (ixgbe)       | 0x8086 : 0x10FB / 0x1528 / 0x1563 / 0x15AB | reset + EEPROM MAC + advanced TX/RX + MSI-X + `HwNic` |
 | `narf-drivers-net` (mlx5)        | Mellanox ConnectX-4/5/6 family | clean-room cmdq + EQ/CQ/QP + WQE/CQE + flow steering + mkey + vport + teardown |
 | `narf-drivers-net` (r8169)       | 0x10EC : RTL8169 family | clean-room TX + RX descriptor ring + MSI-X |

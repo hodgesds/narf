@@ -2009,6 +2009,7 @@ dependencies = [
  "narf-drivers-net-cxgb4",
  "narf-drivers-net-e100",
  "narf-drivers-net-e1000",
+ "narf-drivers-net-ena",
  "narf-drivers-net-enic",
  "narf-drivers-net-forcedeth",
  "narf-drivers-net-genet",
@@ -2185,6 +2186,27 @@ dependencies = [
  "narf-drivers",
  "narf-drivers-net-core",
  "narf-filesystem",
+ "narf-interrupts",
+ "narf-io",
+ "narf-ipc",
+ "narf-kernel-test",
+ "narf-lib",
+ "narf-memory",
+ "narf-net",
+ "narf-power",
+ "narf-scheduler",
+ "narf-time",
+]
+
+[[package]]
+name = "narf-drivers-net-ena"
+version = "7.0.0"
+dependencies = [
+ "narf-bus",
+ "narf-capabilities",
+ "narf-console",
+ "narf-drivers",
+ "narf-drivers-net-core",
  "narf-interrupts",
  "narf-io",
  "narf-ipc",

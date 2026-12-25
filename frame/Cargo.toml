@@ -321,6 +321,7 @@ default = [
     "narf-drivers-net/cxgb4",
     "narf-drivers-net/e100",
     "narf-drivers-net/e1000",
+    "narf-drivers-net/ena",
     "narf-drivers-net/enic",
     "narf-drivers-net/forcedeth",
     "narf-drivers-net/i40e",

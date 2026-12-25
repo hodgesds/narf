@@ -331,7 +331,8 @@ pub enum SoftirqEnd {
     /// interrupt is enabled again.
     Completed,
     /// The softirq bound was spent with work left: the deferral task holds
-    /// the queue, and its interrupt stays masked.
+    /// the queue, and its interrupt stays masked, unless the last poll had
+    /// left the ring empty and a frame landed right after.
     Deferred,
 }
 
@@ -342,9 +343,9 @@ pub enum SoftirqEnd {
 /// processed and whether the ring still holds work. When a poll leaves the
 /// ring empty the run calls `complete` (`napi_complete_done` and the
 /// driver's interrupt re-enable), which returns whether a frame landed
-/// meanwhile and the queue must be polled again. While work is left the
-/// run polls again, yielding to its own class in between, until its
-/// [`SoftirqBudget`] is spent; then it hands the queue to the deferral task
+/// meanwhile and the queue must be polled again. While work is left, or came
+/// like that, the run polls again, yielding to its own class in between, until
+/// its [`SoftirqBudget`] is spent; then it hands the queue to the deferral task
 /// through `handoff`.
 pub async fn softirq_run(
     mut poll: impl FnMut() -> (u32, bool),
@@ -355,10 +356,7 @@ pub async fn softirq_run(
     let mut budget = SoftirqBudget::start(now_ns());
     loop {
         let (processed, pending) = poll();
-        if !pending {
-            if complete() {
-                continue;
-            }
+        if !pending && !complete() {
             return SoftirqEnd::Completed;
         }
         if budget.account(processed, now_ns()) == SoftirqNext::Defer {
@@ -849,6 +847,23 @@ mod softirq_tests {
             Some((SoftirqEnd::Completed, _)) if ring.completes.get() == 2 => {}
             _ => return TestResult::Fail("work found at completion was not polled again"),
         }
+        // Frames that keep landing at that moment do not keep the CPU: the
+        // polls count, and other pumps get their turn in between.
+        let ring = Ring::new(64, 0);
+        let run = softirq_run(
+            || ring.poll(),
+            || {
+                ring.land_at_complete.set(64);
+                ring.complete()
+            },
+            &handoff,
+            || ring.clock.get(),
+        );
+        match drive(run, 10_000) {
+            Some((SoftirqEnd::Deferred, yields)) if yields > 10 && ring.polls.get() == 50 => {}
+            _ => return TestResult::Fail("a queue that never rests kept its softirq run going"),
+        }
+        handoff.hand_back();
         let ring = Ring::new(256, DEFAULT_BUDGET);
         let run = softirq_run(
             || ring.poll(),

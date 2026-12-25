@@ -75,6 +75,7 @@ members = [
     "drivers/net/cxgb4",
     "drivers/net/e100",
     "drivers/net/e1000",
+    "drivers/net/ena",
     "drivers/net/enic",
     "drivers/net/forcedeth",
     "drivers/net/genet",

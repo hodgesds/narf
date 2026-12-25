@@ -45,7 +45,12 @@ inside the kernel. `nic_protocol` defines the endian-stable version 1 layout.
 reject unsupported operations and report actual ring maxima. Driver-specific
 `set_eee`, `eee_supported_modes` and `eee_tx_lpi_timer` preserve per-driver EEE
 rules. `pause_status` reports negotiated pause while settings retain the
-configured advertisement. Netlink EEE uses the full 64-bit link-mode set, including 2500baseT;
+configured advertisement. `adaptive_rx` / `set_adaptive_rx` carry
+`use_adaptive_rx_coalesce` for a driver whose `coalesce_supported` has that
+bit, and `rss_hash_function` the hash `ETHTOOL_GRSSH` reports (Toeplitz unless
+the driver says otherwise). `tx_push` / `set_ringparam_push` carry the
+transmit push mode of `ETHTOOL_MSG_RINGS` (`tx-push`, `tx-push-buf-len`): one
+call takes the ring sizes and the mode, after both passed the codec's limits. Netlink EEE uses the full 64-bit link-mode set, including 2500baseT;
 it does not truncate through the older 32-bit ioctl format.
 
 Native NIC extensions live in `net::nic::NicControl`, reached through

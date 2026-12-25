@@ -1174,6 +1174,34 @@ packet). A function that reads as all-ones is treated as gone. Suspend and
 shutdown stop the device and arm wake-up; resume restores configuration
 space and restarts what was running.
 
+### ENA (Amazon Elastic Network Adapter)
+
+`narf-drivers-net-ena` exposes `register()`; the facade registers it as the
+`ena` initcall after `e1000`. It is a derived work of Linux v6.8
+`drivers/net/ethernet/amazon/ena/` and binds the five ids of `ena_pci_tbl`.
+
+- **Commands.** One admin queue of 32 commands and one event queue of 16
+  entries. Commands complete by the management interrupt, or by polling until
+  it is on. The driver negotiates the features the device lists and refuses a
+  controller older than 0.0.1.
+- **Queues.** A transmit and a receive queue per CPU, up to the device's
+  limits and its MSI-X vectors; vector 0 is the management interrupt. With
+  low-latency queues, descriptors and the first 96 (or 224) bytes of a frame
+  are written to the device's memory, whose BAR is mapped write-combining.
+- **Offloads.** TCP segmentation for IPv4 and IPv6 and IPv4 checksums as the
+  device offers them; a checksum it cannot do is finished in software. The
+  receive hash and its table follow `ethtool -X`.
+- **Watch.** Once a second: keep-alives (six seconds), transmits that never
+  completed (more than 128 of them, or a lost interrupt), empty receive rings
+  and a stuck admin queue. Each ends in a reset with the reason the device is
+  told; queues, table, moderation and counters outlive it.
+- **XDP.** `XDP_TX` and `ndo_xdp_xmit` use a second set of transmit queues, so
+  at most half of the device's queues can carry channels, and the MTU is
+  limited to 3498 bytes while a program is attached.
+
+`drivers/net/core/src/dim.rs` holds the adaptive interrupt moderation
+(`net_dim`), for any driver that counts its interrupts, packets and bytes.
+
 ### Wired module bring-up (RTL8139)
 
 `narf-drivers-net-rtl8139` exposes `register() -> i32` and, under

@@ -575,6 +575,7 @@ pub fn capture() {
 // DELTA (2026-12-24, Fusion MPT): Subsys gains `mptfusion` (after `mpt3sas`),
 // Late gains `mptfusion-monitor` (before `pvscsi-monitor`).
 // DELTA (2026-12-24, NBD): Subsys gains `nbd` (after `mptfusion`).
+// DELTA (2026-12-24, ENA): Subsys gains `ena` (after `e1000`).
 //
 // The recording is reality, not an ideal: `itco_wdt`,
 // `usb-r8152`, `usb-ax88179` and `usb-lan95xx` each register twice at
@@ -639,6 +640,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "aqc1xx",
         "e100",
         "e1000",
+        "ena",
         "i40e",
         "realtek",
         "mlx4",
@@ -1040,6 +1042,7 @@ const NET_GROUP_NAMES: &[&str] = &[
     "aqc1xx",
     "e100",
     "e1000",
+    "ena",
     "i40e",
     "realtek",
     "mlx4",
