@@ -124,8 +124,7 @@ impl CtRef {
 
     /// The tuples of the flow: of its first packet, and of the answers to it.
     pub(super) fn tuples(&self) -> (Tuple, Tuple) {
-        let flow = self.flow.lock();
-        (flow.original, flow.reply)
+        tuples(&self.flow)
     }
 
     /// `nf_conntrack_alter_reply`: the answers look like `reply`. Only while the
@@ -133,6 +132,18 @@ impl CtRef {
     pub(super) fn set_reply(&self, reply: Tuple) {
         self.flow.lock().reply = reply;
     }
+}
+
+/// The original tuple of `flow`, and that of the answers.
+fn tuples(flow: &Flow) -> (Tuple, Tuple) {
+    let flow = flow.lock();
+    (flow.original, flow.reply)
+}
+
+/// `allow_clash` of `struct nf_conntrack_l4proto`: whether packets of protocol
+/// `proto` that begin one flow at once may all pass.
+fn may_clash(proto: u8) -> bool {
+    !matches!(L4Proto::from_u8(proto), L4Proto::Tcp | L4Proto::Icmp)
 }
 
 /// One tracked flow.
@@ -159,6 +170,9 @@ pub struct ConntrackEntry {
     pub expires_at_ns: u64,
     /// [`Conntrack::rests`] when the flow's last packet was seen.
     rests: u32,
+    /// `IPS_NAT_CLASH`: another flow has the original tuple, and the table
+    /// knows this one by its reply alone, for a second or until that comes.
+    clash: bool,
 }
 
 impl ConntrackEntry {
@@ -186,6 +200,7 @@ impl ConntrackEntry {
             last_seen_ns: now_ns,
             expires_at_ns: now_ns + timeout_ns(timeout),
             rests: 0,
+            clash: false,
         }
     }
 
@@ -204,6 +219,10 @@ impl ConntrackEntry {
 
     /// `nf_ct_refresh_acct`: without another packet the flow ends in `idle_ns`.
     fn refresh(&mut self, idle_ns: u64, now_ns: u64) {
+        // `IPS_FIXED_TIMEOUT`.
+        if self.clash {
+            return;
+        }
         self.last_seen_ns = now_ns;
         self.expires_at_ns = now_ns + idle_ns;
     }
@@ -400,14 +419,34 @@ impl Conntrack {
 
     /// `nf_nat_used_tuple_new`: whether `reply` is already a tuple of another flow
     /// than the one that begins with a packet of `original`. Two first packets of
-    /// that one at once are no clash: they get the same tuples, and share the
-    /// flow ([`confirm`]).
+    /// that one at once, or one from each side, are no clash: they share the flow
+    /// ([`Self::resolve_clash`]).
     pub(super) fn is_taken(&self, reply: &Tuple, original: &Tuple, now_ns: u64) -> bool {
         let Some(known) = self.find(reply, now_ns) else {
             return false;
         };
-        let known = known.lock().original;
-        known != *original
+        let known = tuples(&known);
+        let from_the_peer = known == (*reply, *original) && may_clash(original.proto);
+        known.0 != *original && !from_the_peer
+    }
+
+    /// The most flows there may be.
+    fn max(&self) -> usize {
+        match self.max_entries {
+            0 => sysctl::MAX.load(Ordering::Relaxed) as usize,
+            max => max,
+        }
+    }
+
+    /// `__nf_conntrack_alloc`: whether another flow may begin. In a full table
+    /// one that may go makes room for it.
+    fn has_room(&self, now_ns: u64) -> bool {
+        let max = self.max();
+        let mut flows = self.flows.lock();
+        if flows.by_id.len() >= max {
+            flows.sweep(now_ns, max);
+        }
+        flows.by_id.len() < max
     }
 
     /// `nf_ct_kill`: forget flow `id`. `false` when it was gone already.
@@ -454,10 +493,7 @@ impl Conntrack {
 
     /// `__nf_conntrack_confirm`: from now on both tuples of `flow` find it.
     fn insert(&self, flow: &Flow, now_ns: u64) -> Result<(), Refused> {
-        let max = match self.max_entries {
-            0 => sysctl::MAX.load(Ordering::Relaxed) as usize,
-            max => max,
-        };
+        let max = self.max();
         let (id, original, reply) = {
             let e = flow.lock();
             (e.id, e.original, e.reply)
@@ -482,6 +518,51 @@ impl Conntrack {
         flows.by_tuple.insert(reply, id);
         flows.by_id.insert(id, flow.clone());
         Ok(())
+    }
+
+    /// `nf_ct_resolve_clash`: `known` got into the table with a tuple of `flow`
+    /// while the first packet of that was on its way. The flow that the packet is
+    /// of now, or `None` when it has to be dropped.
+    #[cold]
+    fn resolve_clash(&self, known: Flow, flow: &Flow, now_ns: u64) -> Option<Flow> {
+        let (original, reply) = tuples(flow);
+        if !may_clash(original.proto) {
+            return None;
+        }
+        // `nf_ct_can_merge`: another first packet of the same flow, or one from
+        // its other side.
+        let other = tuples(&known);
+        if other == (original, reply) || other == (reply, original) {
+            return Some(known);
+        }
+        self.insert_reply(flow, now_ns).then(|| flow.clone())
+    }
+
+    /// `nf_ct_resolve_clash_harder`: the packet was translated in another way than
+    /// the one before it. An answer to it finds `flow` for a second, and the next
+    /// packets are those of the other flow. `false` when that cannot be.
+    fn insert_reply(&self, flow: &Flow, now_ns: u64) -> bool {
+        const LASTS_NS: u64 = 1_000_000_000;
+        let max = self.max();
+        let mut flows = self.flows.lock();
+        let (_, reply) = tuples(flow);
+        if flows.find(&reply, now_ns).is_some() {
+            return false;
+        }
+        flows.sweep(now_ns, max);
+        if flows.by_id.len() >= max {
+            return false;
+        }
+        let id = {
+            let mut e = flow.lock();
+            e.clash = true;
+            e.last_seen_ns = now_ns;
+            e.expires_at_ns = now_ns + LASTS_NS;
+            e.id
+        };
+        flows.by_tuple.insert(reply, id);
+        flows.by_id.insert(id, flow.clone());
+        true
     }
 
     /// Insert a new flow originating from `original`. Returns the new
@@ -637,7 +718,7 @@ fn snapshot_from(table: &Conntrack) -> alloc::vec::Vec<ConntrackSnapshot> {
         for entry in &page {
             let e = entry.lock();
             next = e.id + 1;
-            if e.expires_at_ns > now {
+            if e.expires_at_ns > now && !e.clash {
                 out.push(snapshot_entry(&e, now, Arc::strong_count(entry) as u32));
             }
         }
@@ -759,6 +840,8 @@ fn handle_packet(
         return tcp::packet(e, segment, reply, sysctl, now_ns);
     }
     match L4Proto::from_u8(e.original.proto) {
+        // `nf_conntrack_udp_refresh_unreplied`.
+        L4Proto::Udp if e.clash && reply => return Outcome::Last,
         L4Proto::Udp => e.udp_packet(sysctl, now_ns),
         L4Proto::Icmp => e.refresh(timeout_ns(&sysctl.icmp), now_ns),
         // `generic_packet`, for what has no tracker of its own, SCTP and GRE
@@ -827,6 +910,11 @@ fn flow_of(table: &Conntrack, packet: &[u8], summed: &mut bool) -> Result<Option
         // `resolve_normal_ct`.
         let (flow, unconfirmed) = match table.find(&tuple, now) {
             Some(flow) => (flow, false),
+            // The filters do not see it (`init_conntrack`).
+            None if !table.has_room(now) => {
+                report_full();
+                return Err(Verdict::Drop);
+            }
             None => match table.begin(tuple, segment.as_ref(), now) {
                 Some(flow) => (flow, true),
                 None => return Ok(None),
@@ -875,6 +963,19 @@ fn flow_of(table: &Conntrack, packet: &[u8], summed: &mut bool) -> Result<Option
                 }
             }
         }
+    }
+}
+
+/// `__nf_conntrack_alloc`: a packet is dropped for want of room.
+#[cold]
+#[inline(never)]
+fn report_full() {
+    use core::fmt::Write as _;
+    if crate::ip_local::net_ratelimit() {
+        let _ = writeln!(
+            narf_console::PriorityWriter::<4>,
+            "nf_conntrack: nf_conntrack: table full, dropping packet"
+        );
     }
 }
 
@@ -1024,10 +1125,11 @@ fn confirm(table: &Conntrack, ctx: &mut PktCtx<'_>) -> Verdict {
         let now = narf_scheduler::narf_time::monotonic_ns();
         match table.insert(&ct.flow, now) {
             Ok(()) => {}
-            // `nf_ct_resolve_clash`: another CPU was faster with a packet of
-            // the same UDP flow.
-            Err(Refused::Known(known)) if is_same_udp_flow(&known, &ct.flow) => ct.flow = known,
-            Err(Refused::Known(_) | Refused::Full) => return Verdict::Drop,
+            Err(Refused::Known(known)) => match table.resolve_clash(known, &ct.flow, now) {
+                Some(flow) => ct.flow = flow,
+                None => return Verdict::Drop,
+            },
+            Err(Refused::Full) => return Verdict::Drop,
         }
         ct.unconfirmed = false;
     }
@@ -1037,16 +1139,6 @@ fn confirm(table: &Conntrack, ctx: &mut PktCtx<'_>) -> Verdict {
         }
     }
     Verdict::Accept
-}
-
-/// `nf_ct_match`, for a protocol with `allow_clash`.
-fn is_same_udp_flow(a: &Flow, b: &Flow) -> bool {
-    let tuples = |flow: &Flow| {
-        let e = flow.lock();
-        (e.original, e.reply)
-    };
-    let (original, reply) = tuples(a);
-    L4Proto::from_u8(original.proto) == L4Proto::Udp && tuples(b) == (original, reply)
 }
 
 /// Register reassembly at PRE_ROUTING with priority -400

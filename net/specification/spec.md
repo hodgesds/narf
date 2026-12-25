@@ -1955,9 +1955,14 @@ namespace tracks at most `nf_conntrack_max` flows, at boot sized by RAM as in
 all namespaces; the timeouts of each protocol and TCP state (`tcp_conntracks`)
 and the switches are the `Tunables` of `conntrack::of` that namespace, and end
 with it.
-When it is full the longest-idle entry of those eight that may go makes room, and
-with none the packet is dropped (`early_drop`). Assured flows do not go unless
-their TCP connection is ending (`tcp_can_early_drop`).
+When it is full the longest-idle entry of eight that may go makes room, and with
+none the packet is dropped where it is tracked, ahead of the filters
+(`early_drop`, `__nf_conntrack_alloc`). Assured flows do not go unless their TCP
+connection is ending (`tcp_can_early_drop`). Packets that begin one flow at once
+share it, from whichever side, but for TCP and ICMP, where the first to pass the
+filters begins it and the others are dropped. One that was translated in another
+way than the first has an entry of its own by its reply alone, for a second or
+until the answer (`nf_ct_resolve_clash`).
 
 Every packet context and `NETLINK_NETFILTER` query carries an immutable
 network-namespace id (zero is the initial namespace). Rulesets, conntrack

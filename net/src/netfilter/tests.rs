@@ -376,6 +376,85 @@ fn ct_malformed_packets_are_invalid() -> TestResult {
 }
 kernel_test_in!("net/netfilter/conntrack", ct_malformed_packets_are_invalid);
 
+/// `init_conntrack`: with no room for its flow, a packet is dropped where it is
+/// tracked, ahead of the filters. Those of known flows pass.
+fn ct_full_table_drops_before_the_filters() -> TestResult {
+    let ns = Ns::new(0x7566_780C);
+    ns.rule(ct_state(CtState::Invalid), Verdict::Drop);
+    let _max = Changed::to(&sysctl::MAX, 1);
+    let (us, them) = ((LOCAL, 22), (REMOTE, 4000));
+    kt_assert_eq!(ns.receive(&tcp(them, us, SYN)), Verdict::Accept);
+    kt_assert_eq!(ns.transmit(&tcp(us, them, SYN | ACK)), Verdict::Accept);
+    kt_assert_eq!(ns.receive(&tcp(them, us, ACK)), Verdict::Accept);
+    let mut syn = tcp((REMOTE, 4001), us, SYN);
+    let mut ctx = PktCtx::new_ipv4(HookPoint::PreRouting, "", "", &mut syn).with_net_ns(ns.0);
+    kt_assert_eq!(super::nf_dispatch(&mut ctx), Verdict::Drop);
+    kt_assert_eq!(ns.receive(&tcp(them, us, ACK)), Verdict::Accept);
+    kt_assert_eq!(ns.flows(), 1);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/netfilter/conntrack",
+    ct_full_table_drops_before_the_filters
+);
+
+/// `nf_ct_resolve_clash`: packets on their way at once that begin one UDP flow
+/// all pass, from either side. Of two that were translated in different ways,
+/// each gets its answer. A TCP connection begins once.
+fn ct_first_packets_at_once_share_a_flow() -> TestResult {
+    let ns = Ns::new(0x7566_780D);
+    ns.rule(ct_state(CtState::Invalid), Verdict::Drop);
+    let tracked = |packet: &[u8]| {
+        let mut packet = packet.to_vec();
+        let mut ctx =
+            PktCtx::new_ipv4(HookPoint::PreRouting, "", "", &mut packet).with_net_ns(ns.0);
+        let _ = super::nf_dispatch(&mut ctx);
+        ctx.ct.take()
+    };
+    let arrives = |packet: &[u8], ct: Option<conntrack::CtRef>| {
+        let mut packet = packet.to_vec();
+        let mut ctx = PktCtx::new_ipv4(HookPoint::LocalIn, "", "", &mut packet)
+            .with_net_ns(ns.0)
+            .with_conntrack(ct);
+        super::nf_dispatch(&mut ctx)
+    };
+    let (us, them) = ((LOCAL, 53), (REMOTE, 5000));
+    let query = udp(them, us, b"?", true);
+    let own = udp(us, them, b"!", true);
+    let first = tracked(&query);
+    let again = tracked(&query);
+    let translated = tracked(&query);
+    let reverse = tracked(&own);
+    kt_assert_eq!(arrives(&query, first), Verdict::Accept);
+    kt_assert_eq!(arrives(&query, again), Verdict::Accept);
+    kt_assert_eq!(arrives(&own, reverse), Verdict::Accept);
+    kt_assert_eq!(ns.flows(), 1);
+
+    let Some(ct) = &translated else {
+        return TestResult::Fail("the packet has no flow");
+    };
+    let (_, mut reply) = ct.tuples();
+    reply.dst_port = 6000;
+    ct.set_reply(reply);
+    kt_assert_eq!(arrives(&query, translated), Verdict::Accept);
+    kt_assert_eq!(ns.flows(), 2);
+    kt_assert_eq!(conntrack::snapshot_in(ns.0).len(), 1);
+    // The answer to it is its last packet.
+    let answer = tracked(&udp(us, (REMOTE, 6000), b"!", true));
+    kt_assert_eq!(answer.map(|ct| ct.state()), Some(CtState::Established));
+    kt_assert_eq!(ns.flows(), 1);
+
+    let syn = tcp(them, (LOCAL, 80), SYN);
+    let (first, again) = (tracked(&syn), tracked(&syn));
+    kt_assert_eq!(arrives(&syn, first), Verdict::Accept);
+    kt_assert_eq!(arrives(&syn, again), Verdict::Drop);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/netfilter/conntrack",
+    ct_first_packets_at_once_share_a_flow
+);
+
 /// `nf_conntrack_udp_packet`: a UDP flow is a stream, with the longer timeout
 /// and never given up, once it goes on for two seconds after an answer.
 fn ct_udp_becomes_a_stream() -> TestResult {
