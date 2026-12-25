@@ -2858,6 +2858,7 @@ fn smoke_bpf_jit_gates_two_and_three_refuse_what_they_name() -> TestResult {
         }],
         bare_access_sites: alloc::vec![narf_bpf_verifier::BareAccessSite { insn_index: 0 }],
         typed_load_sites: alloc::vec::Vec::new(),
+        ctx_reads: 0..0,
         subprogs: alloc::vec::Vec::new(),
         uses_arena: arena,
         kfunc_calls: alloc::vec::Vec::new(),
@@ -6818,3 +6819,61 @@ fn smoke_bpf_socket_filter_runs_on_a_packet() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("bpf", smoke_bpf_socket_filter_runs_on_a_packet);
+
+fn load_tracepoint(insns: Vec<Insn>) -> Result<alloc::sync::Arc<BpfProg>, crate::prog::LoadError> {
+    BpfProg::load_with_metadata(
+        load_cap(),
+        LoadRequest {
+            name: alloc::string::String::from("tracepoint"),
+            insns,
+            context: Context::Atomic,
+            maps: alloc::vec::Vec::new(),
+            map_indices: alloc::vec::Vec::new(),
+            load_references: alloc::vec::Vec::new(),
+        },
+        crate::prog::LoadMetadata {
+            linux_prog_type: Some(crate::prog::BPF_PROG_TYPE_TRACEPOINT),
+            ..crate::prog::LoadMetadata::default()
+        },
+    )
+}
+
+/// `BPF_PROG_TYPE_TRACEPOINT`: the program loads the fields of a record, but not
+/// the common ones, says how far it reads, and gets no helper for a packet.
+fn smoke_bpf_tracepoint_reads_a_record() -> TestResult {
+    use crate::prog::LoadError;
+    use narf_bpf_verifier::VerifyError;
+    let Ok(prog) = load_tracepoint(asm(&[ldx_size(Size::W, 0, 1, 12), EXIT])) else {
+        return TestResult::Fail("a tracepoint program did not load");
+    };
+    if prog.max_ctx_offset() != 16 {
+        return TestResult::Fail("the program reads up to another offset");
+    }
+    let mut record = [0xFFu8; 20];
+    record[12..16].copy_from_slice(&4711u32.to_ne_bytes());
+    if prog.run_tracepoint(&record).map(Outcome::value) != Some(4711) {
+        return TestResult::Fail("the program did not read the record's field");
+    }
+    if prog.run_atomic([0; 4], 4).is_some() {
+        return TestResult::Fail("raw-context execution ran a tracepoint program");
+    }
+    let common = load_tracepoint(asm(&[ldx_size(Size::W, 0, 1, 4), EXIT]));
+    if common.err() != Some(LoadError::Rejected(VerifyError::OutOfBounds { at: 0 })) {
+        return TestResult::Fail("a program that reads the common fields loaded");
+    }
+    let redirect = load_tracepoint(asm(&[
+        mov_imm(1, 1),
+        mov_imm(2, 0),
+        call("bpf_redirect"),
+        EXIT,
+    ]));
+    let refused = VerifyError::UnknownKfunc {
+        at: 2,
+        id: crate::kfunc::id_for("bpf_redirect"),
+    };
+    if redirect.err() != Some(LoadError::Rejected(refused)) {
+        return TestResult::Fail("a tracepoint program that redirects a frame loaded");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bpf", smoke_bpf_tracepoint_reads_a_record);

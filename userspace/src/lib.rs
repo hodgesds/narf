@@ -50,7 +50,6 @@ pub mod linux_compat;
 
 pub mod anon_reclaim;
 pub(crate) mod bpf_iter;
-pub mod branch_filter;
 #[cfg(feature = "cgroup")]
 pub(crate) mod cgroup_bpf;
 /// IA-32 (i386) system calls: the `int 0x80` dispatch hook, TLS and the
@@ -127,6 +126,7 @@ pub mod sud;
 pub mod syscall;
 pub mod sysvipc;
 pub mod task;
+mod task_events;
 pub mod time_ns;
 pub mod timer_slack;
 mod txq_files;
