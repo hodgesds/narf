@@ -68,6 +68,7 @@ pub mod future_heap {
     // `F: Send`/`F: Sync` allows it. Polling needs `&mut HeapFuture` and
     // dropping needs ownership, so `&HeapFuture` cannot touch the future.
     unsafe impl<T> Send for Erased<'_, T> {}
+    // SAFETY: as for `Send`.
     unsafe impl<T> Sync for Erased<'_, T> {}
     // The erased future is heap-pinned behind the box, so moving a
     // `HeapFuture` never moves it, whatever `F`'s own `Unpin` is.

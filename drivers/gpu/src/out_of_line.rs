@@ -49,6 +49,7 @@ struct Erased<'a, T>(Pin<Box<dyn Future<Output = T> + 'a>>);
 // itself. Polling needs `&mut OutOfLine` and dropping needs ownership,
 // so `&OutOfLine` cannot touch the future.
 unsafe impl<T> Send for Erased<'_, T> {}
+// SAFETY: as for `Send`.
 unsafe impl<T> Sync for Erased<'_, T> {}
 // The erased future is heap-pinned behind the box, so moving an
 // `OutOfLine` never moves it, whatever `F`'s own `Unpin` is.
