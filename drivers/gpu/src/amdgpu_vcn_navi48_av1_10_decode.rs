@@ -39,7 +39,8 @@ impl<I: Io + Send> Engine<I> {
         if self.reg(RPTR)? != self.wptr {
             return Err(Error::Busy);
         }
-        let decode_msg = d::keyframe_message(picture)?;
+        let mut decode_msg = [0; 3828];
+        d::keyframe_message_into(picture, &mut decode_msg)?;
         let create = d::ib(base, d::Phase::Create)?;
         let decode = d::ib(base, d::Phase::Decode)?;
         let destroy = d::ib(base, d::Phase::Destroy)?;

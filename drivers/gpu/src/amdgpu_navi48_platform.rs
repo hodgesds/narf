@@ -387,11 +387,21 @@ unsafe fn prepare_owner(
     );
     // SAFETY: inventory covers every inherited client and CPU framebuffer
     // writers are paused. Construction performs bounded reads, never writes.
-    let prepared =
-        unsafe { boot::ColdBoot::new(gpu, pci, authority, &pool, unmapped, firmware, training) }
-            .map_err(Error::Firmware)?;
-    *owner = Some(alloc::boxed::Box::new(prepared));
+    *owner = Some(box_owner(unsafe {
+        boot::ColdBoot::new(gpu, pci, authority, &pool, unmapped, firmware, training)
+    })?);
     Ok(Some(affected))
+}
+
+// Consume the constructor's result directly. Extracting the 3.8 KiB
+// owner with ? before boxing it kept two copies in the planning frame.
+#[inline(never)]
+fn box_owner(
+    prepared: Result<boot::ColdBoot, boot::Error>,
+) -> Result<alloc::boxed::Box<boot::ColdBoot>, Error> {
+    prepared
+        .map(alloc::boxed::Box::new)
+        .map_err(Error::Firmware)
 }
 
 /// Prepare all firmware and VRAM exclusions, then reserve exclusive MMIO
