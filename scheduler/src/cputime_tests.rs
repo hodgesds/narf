@@ -552,7 +552,8 @@ kernel_test_in!("scheduler/cputime", smoke_cputime_kernel_task_starts_heavy);
 fn smoke_cputime_realtime_kernel_task_is_not_fair() -> TestResult {
     use narf_capabilities::{Cap, Spend};
     crate::__reset_queues_for_test();
-    let authority: Cap<crate::CpuBudget, Spend> = Cap::bootstrap();
+    let authority: Cap<crate::CpuBudget, Spend> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let me = narf_lib::percpu::current_cpu();
     let deadline = narf_time::now_cycles().saturating_add(10_000_000);
     let spec = crate::TaskSpec {
