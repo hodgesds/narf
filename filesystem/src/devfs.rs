@@ -1750,12 +1750,13 @@ impl FileOps for DevConsole {
             TIOCSWINSZ => {
                 // SAFETY: ioctl syscall context; the helper checks `arg` (`struct winsize *`) itself.
                 let ws = unsafe { read_user_winsize(arg)? };
-                self.port().resize(crate::devfs_pty::WinSize {
+                let size = crate::devfs_pty::WinSize {
                     rows: ws.ws_row,
                     cols: ws.ws_col,
                     xpixel: ws.ws_xpixel,
                     ypixel: ws.ws_ypixel,
-                });
+                };
+                crate::console_tty::set_winsize(self.port(), size)?;
                 Ok(0)
             }
             TIOCGPGRP => {
@@ -3274,7 +3275,7 @@ fn smoke_dev_ioctls_refuse_non_user_pointers() -> TestResult {
                 crate::devfs_vt::KDGKBENT,
                 crate::devfs_vt::KDGKBSENT,
                 crate::devfs_vt::KDGKBDIACR,
-                crate::devfs_vt::KDFONTOP,
+                crate::devfs_vt_font::KDFONTOP,
             ],
         ),
     ];

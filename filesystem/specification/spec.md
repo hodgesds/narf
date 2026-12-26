@@ -2030,7 +2030,8 @@ is not left: `VT_ACTIVATE` is 0 and changes nothing. An open file of a console
 tty holds a `console_tty::OpenTty`, by which `VT_OPENQRY` finds the lowest VT
 that nobody has open and `VT_GETSTATE` the VTs in use. `VT_DISALLOCATE`
 (`vt::disallocate`) forgets a VT and its text, `EBUSY` for one that is open or in
-the foreground. `/dev/vcs<n>`, `/dev/vcsa<n>` and `/dev/vcsu<n>` are the cells of
+the foreground. `/dev/vcs<n>`, `/dev/vcsa<n>` and `/dev/vcsu<n>` are the glyphs, the glyphs
+with their attributes and the Unicode characters of
 VT n's text (`narf_console::vt_text`), n = 0 or none the VT in the foreground;
 the first two can be written. `poll` reports `POLLPRI` when that text changed since
 the last read through the file, and `POLLHUP` once the VT is forgotten, when read,
@@ -2072,7 +2073,9 @@ restart the tty's output, for which a write and `POLL_OUT` wait
 and a key that asks for a VT (Alt+Fn, Ctrl+Alt+Fn, Alt+Left and Alt+Right at boot)
 switches to it if it was opened before (`set_console`), `Boot` (Ctrl+Alt+Del) calls
 the hook of `install_ctrl_alt_del_hook`, and `KeyboardSignal` sends the signal of
-`KDSIGACCEPT`. While `VT_LOCKSWITCH` holds, no key
+`KDSIGACCEPT`. `console_tty::vt_event` is what the output of a VT asks for
+(`narf_console::vt::VtEvent`): an answer is input of its tty, and the modes of its
+keyboard, its lamps and a switch are as keys and ioctls set them. While `VT_LOCKSWITCH` holds, no key
 and no `VT_ACTIVATE` switches. `/dev/tty0`, and
 `/dev/console` when that is `tty0`, name the foreground VT when they are opened,
 and the open file stays with that VT (`FileOps::open_instance`);
@@ -2081,10 +2084,23 @@ and the open file stays with that VT (`FileOps::open_instance`);
 its mode (`vt::kd_mode`), and `EINVAL` is anything but the four `KD_*` values.
 `VT_SETACTIVATE` sets the mode of a VT and switches to it, `VT_GETCONSIZECSRPOS` is
 the size of the text and the cursor, and `TIOCLINUX` answers the subcodes that ask
-for the state of the console.
-`VT_RESIZE` and `VT_RESIZEX` give the text of every VT a size, `EINVAL` for one that
-the screen has no room for (`vt::resize`); it is every VT's `winsize` then.
-`VT_WAITEVENT` waits for a switch or a change of the size, whatever made it
+for the state of the console, selects text on the VT in the foreground, pastes it, and
+says where kernel messages go. A paste waits for room in the input of its tty
+(`console_tty::wait_ioctl`), and a signal ends it with `EINTR`. The screen goes blank
+`consoleblank=` seconds after the last key, or for a program, until a key or a program
+shows the text again (`vt_blank::spawn_task`), or the VT comes back from graphics mode;
+`VT_WAITEVENT` hears of both. `KDFONTOP`, `GIO_UNIMAP`, `PIO_UNIMAP` and `PIO_UNIMAPCLR` are
+about the font of the VT and its Unicode map, and `GIO_CMAP`, `GIO_SCRNMAP`, `GIO_UNISCRNMAP`
+and their `PIO_` counterparts about the colors and the screen map of all VTs
+(`narf_console::vt::VtFontOps`); `ENOSYS` where that needs a framebuffer console and there is
+none. `console_tty::COMPAT_VT_IOCTL` in the number of the three with a pointer in their
+structure says that the structure is an i386 program's; the syscall layer sets it.
+`VT_RESIZE` and `VT_RESIZEX` give the text of every allocated VT a size, `EINVAL` for one
+that the screen has no room for (`vt::resize_all`); it is the VT's `winsize` then
+(`console_tty::vt_size_changed`). `TIOCSWINSZ` on a VT does the same for that VT alone
+(`console_tty::set_winsize`). `/sys/class/graphics/fbcon` (`sysfs::populate_fbcon`) says
+whether the cursor of the text console blinks.
+`VT_WAITEVENT` waits for a switch, a blank screen or a change of the size, whatever made it
 (`vt::wait_event`, `console_tty::grid_changed`). Init's descriptors 0, 1 and 2 wait
 as `/dev/console` does (`console_tty::wait_ioctl`).
 `VT_WAITACTIVE` through `FileOps::ioctl_user` sleeps on a registered wake and
@@ -2117,7 +2133,8 @@ it lives with the syscall layer's tables, reached through the hooks of
 is-it-the-caller's, detach, session id). Other objects retain the default
 `None`/`false` behavior. The VT ioctls that change something (`VT_ACTIVATE`,
 `VT_WAITACTIVE`, `VT_SETACTIVATE`, `VT_SETMODE`, `VT_RELDISP`, `KDSETMODE`, `KDSKBMODE`,
-`KDSKBLED`, `KDSETLED`, `KDSKBDIACR`, `KDSKBDIACRUC`, `KDSIGACCEPT` and every `KDFONTOP` but the get)
+`KDSKBLED`, `KDSETLED`, `KDSKBDIACR`, `KDSKBDIACRUC`, `KDSIGACCEPT`, `PIO_CMAP`, `PIO_SCRNMAP`,
+`PIO_UNISCRNMAP`, `PIO_UNIMAP`, `PIO_UNIMAPCLR` and every `KDFONTOP` but the get)
 need `console_tty::vt_perm`: the terminal is the caller's controlling one, or
 `CAP_SYS_TTY_CONFIG`, else `EPERM`. `KDSIGACCEPT` needs `CAP_KILL` as well, and
 `KDSKBENT` and `KDSKBSENT`, whose tables every VT shares, need

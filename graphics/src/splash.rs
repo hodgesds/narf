@@ -247,17 +247,16 @@ pub(crate) fn repaint_pinned(fb: &mut Framebuffer, height: u32) {
 /// Pin the boot header on the global framebuffer console.
 /// Returns true if a console was installed and the header painted.
 pub fn render(info: &BootInfo<'_>) -> bool {
-    let grid = {
+    {
         let mut g = GLOBAL_FB_CONSOLE.lock();
         let con = match g.as_mut() {
             Some(c) if c.painting() => c,
             _ => return false,
         };
-        // Move the text region below the header first: the resize
-        // repaints the text region, the header paint below covers
-        // everything above it.
+        // Move the text region below the header first: the header
+        // paint below covers everything above it.
         let footer = con.footer_px();
-        let grid = con.set_reserved(HEADER_BOTTOM.saturating_sub(TOP_BAND_PX), footer);
+        con.set_reserved(HEADER_BOTTOM.saturating_sub(TOP_BAND_PX), footer);
         // On a screen too short for the whole header `set_reserved`
         // clamps it: paint only what lies above the text region (the
         // title bar alone when the sloth row doesn't fit).
@@ -265,8 +264,8 @@ pub fn render(info: &BootInfo<'_>) -> bool {
         let header = header_for(info);
         paint(con.fb_mut(), &header, header_h);
         *PINNED.lock() = Some(header);
-        grid
-    };
-    narf_console::set_text_grid(grid.0, grid.1);
+    }
+    crate::console::publish_sizes();
+    crate::console::draw();
     true
 }
