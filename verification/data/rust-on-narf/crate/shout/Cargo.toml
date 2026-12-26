@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+[package]
+name = "shout"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+proc-macro = true
