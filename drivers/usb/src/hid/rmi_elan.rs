@@ -1807,6 +1807,7 @@ impl fmt::Debug for RmiElanKind {
 /// [`RMI_ELAN_DEVICES`] registry; the supervisor's pump cycle
 /// drains reports off each.
 pub struct RmiElanBinding {
+    pub controller: u8,
     pub slot_id: u8,
     pub in_dci: u8,
     pub interface_num: u8,
@@ -1849,6 +1850,7 @@ pub struct RmiElanBinding {
 impl fmt::Debug for RmiElanBinding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RmiElanBinding")
+            .field("controller", &self.controller)
             .field("slot_id", &self.slot_id)
             .field("in_dci", &self.in_dci)
             .field("interface_num", &self.interface_num)
@@ -2222,7 +2224,10 @@ pub async fn try_bind_rmi_elan_already_addressed(
     )
     .await
     {
-        Ok(outcome) => Ok(outcome),
+        Ok(outcome) => {
+            super::raw::publish(xhci_dev, slot_id, eps.interface_num).await;
+            Ok(outcome)
+        }
         Err(e) => {
             use core::fmt::Write as _;
             // Elan probe failure (issue #2796): do NOT fall back
@@ -2353,6 +2358,7 @@ async fn probe_and_register(
             // #2787); read before the probe moves into `kind`.
             let pump_slots = probe.sensor_slots();
             let binding = Arc::new(RmiElanBinding {
+                controller: xhci_dev.id(),
                 slot_id,
                 in_dci,
                 interface_num,
@@ -2426,6 +2432,7 @@ async fn probe_and_register(
             }
             let (evdev_id, evdev_node) = ROUTER.register_device(caps);
             let binding = Arc::new(RmiElanBinding {
+                controller: xhci_dev.id(),
                 slot_id,
                 in_dci,
                 interface_num,
@@ -2739,8 +2746,10 @@ fn take_report(binding: &RmiElanBinding, report: &[u8]) -> (usize, bool) {
     }
 }
 
-/// [`take_report`], and start the worker if it has to be.
+/// Hand a report to the raw users of the interface, then [`take_report`], and
+/// start the worker if it has to be.
 fn deliver_report(binding: &Arc<RmiElanBinding>, report: &[u8]) -> usize {
+    super::raw::tee(binding.controller, binding.slot_id, report);
     let (pushed, start) = take_report(binding, report);
     if start {
         start_rmi_work(binding);
@@ -3354,6 +3363,7 @@ pub(crate) mod tests {
         let caps = rmi_caps_with(pump_slots, phys_buttons.as_ref(), &probe.f30_buttons);
         let (evdev_id, evdev_node) = ROUTER.register_device(caps);
         Arc::new(RmiElanBinding {
+            controller: 0,
             slot_id: 7,
             in_dci: 3,
             interface_num: 0,
@@ -3403,6 +3413,7 @@ pub(crate) mod tests {
         let caps = elan_caps(&params, has_led);
         let (evdev_id, evdev_node) = ROUTER.register_device(caps);
         Arc::new(RmiElanBinding {
+            controller: 0,
             slot_id: 7,
             in_dci: 3,
             interface_num: 0,

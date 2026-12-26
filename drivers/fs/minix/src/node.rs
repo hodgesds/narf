@@ -949,9 +949,10 @@ impl<B: BlockDevice + 'static> FileOps for MinixNode<B> {
     /// The number of a removed file is used again after its last close, when
     /// nothing has this cell any more.
     fn inode_key(&self) -> narf_filesystem::InodeKey {
-        narf_filesystem::InodeKey {
+        use narf_filesystem::InodeKey;
+        InodeKey {
             dev: 0,
-            space: Arc::as_ptr(&self.inode) as usize as u64,
+            space: InodeKey::stand_in([Arc::as_ptr(&self.inode) as usize as u64, 0, 0]),
             ino: u64::from(self.ino),
         }
     }
@@ -1205,9 +1206,10 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
     /// The number of a removed file is used again after its last close, when
     /// nothing has this cell any more.
     fn inode_key(&self) -> narf_filesystem::InodeKey {
-        narf_filesystem::InodeKey {
+        use narf_filesystem::InodeKey;
+        InodeKey {
             dev: 0,
-            space: Arc::as_ptr(&self.inode) as usize as u64,
+            space: InodeKey::stand_in([Arc::as_ptr(&self.inode) as usize as u64, 0, 0]),
             ino: u64::from(self.ino),
         }
     }

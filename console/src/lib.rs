@@ -26,6 +26,7 @@ pub mod klog;
 pub mod kmsg_dump;
 mod panicking;
 mod sys_info;
+pub mod vt;
 
 pub use panicking::{
     begin_fatal_report, fatal_exception, may_not_wait, note_panic_print_deprecated,
@@ -336,14 +337,18 @@ fn write_console_level(level: u32, s: &str) {
     if !klog::console_allows(level) {
         return;
     }
+    write_console(s.as_bytes());
+    draw_vt();
+}
 
+fn write_console(bytes: &[u8]) {
     let _g = lock_console();
     let kind = match CONSOLE.kind.get() {
         Some(k) => *k,
         None => return, // pre-init; silently drop
     };
     let base = CONSOLE.base.load(Ordering::Acquire) as usize;
-    write_chunked(s.as_bytes(), |chunk| {
+    write_chunked(bytes, |chunk| {
         uart_tap(chunk);
         // SAFETY: `kind` + `base` were published via Release by `early_init`
         // or `remap_to_virtual`, and we hold the coarse lock; the backend
@@ -367,46 +372,39 @@ const MASKED_CHUNK: usize = 16;
 
 /// Send `bytes` to the UART (through `uart`) and the framebuffer hook in
 /// chunks of at most [`MASKED_CHUNK`] bytes, each ending early after a line
-/// feed (a framebuffer scroll is the costliest step), and service masked
+/// feed (a scroll of the text is the costliest step), and service masked
 /// work between chunks. Linux keeps these windows short the same way: the
 /// uart driver writes under its port lock a FIFO at a time, and fbcon draws
-/// under the sleeping `console_lock` with IRQs enabled.
+/// under the sleeping `console_lock` with IRQs enabled. Here the framebuffer
+/// console only changes its cells, and [`draw_vt`] draws them once the lock is
+/// free.
 ///
-/// The framebuffer shows the foreground VT, which gets this text too, unless a
-/// program has the VT in graphics mode (`vt_console_print`). While a program has
-/// the framebuffer, the text only goes to the screen kept for the VT.
-fn write_chunked(bytes: &[u8], mut uart: impl FnMut(&[u8])) {
-    let (vt, text) = shown_vt();
-    let keep = if text && FB_HOOK.load(Ordering::Acquire) == 0 {
-        VT_WRITE_HOOK.load(Ordering::Acquire)
-    } else {
-        0
+/// The foreground VT gets this text too, unless a program has the VT in graphics
+/// mode (`vt_console_print`), or the one that [`vt::kmsg_vt`] names. While a program
+/// has the framebuffer, the text goes to the cells all the same.
+fn write_chunked(bytes: &[u8], uart: impl FnMut(&[u8])) {
+    let shown = shown_vt();
+    let (vt, text) = match vt::kmsg_vt() {
+        vt if vt != 0 && vt != shown.0 => (vt, true),
+        _ => shown,
     };
-    write_chunked_sinks(
-        bytes,
-        |chunk| {
-            uart(chunk);
-            if keep != 0 {
-                // SAFETY: stored as `VtWriteHook as usize` by
-                // `set_vt_screen_hooks`; fn pointers and usize share size and
-                // alignment.
-                let write: VtWriteHook = unsafe { core::mem::transmute(keep) };
-                write(vt, chunk);
-            }
-        },
-        text,
-    );
+    write_chunked_sinks(bytes, uart, text);
     vt_text_changed(vt);
+}
+
+/// The [`FbHook`] that takes kernel text, also while it is detached because somebody has
+/// the framebuffer: then nothing draws the text ([`vt::drawing`]).
+fn print_hook() -> usize {
+    match FB_HOOK.load(Ordering::Acquire) {
+        0 => PRINT_HOOK.load(Ordering::Acquire),
+        hook => hook,
+    }
 }
 
 /// [`write_chunked`] with the framebuffer fan-out optional: `fb == false`
 /// sends the chunks to `uart` only.
 fn write_chunked_sinks(bytes: &[u8], mut uart: impl FnMut(&[u8]), fb: bool) {
-    let h = if fb {
-        FB_HOOK.load(Ordering::Acquire)
-    } else {
-        0
-    };
+    let h = if fb { print_hook() } else { 0 };
     let mut rest = bytes;
     while !rest.is_empty() {
         let limit = rest.len().min(MASKED_CHUNK);
@@ -417,7 +415,7 @@ fn write_chunked_sinks(bytes: &[u8], mut uart: impl FnMut(&[u8]), fb: bool) {
         let (chunk, tail) = rest.split_at(end);
         uart(chunk);
         CONSOLE_PROGRESS.fetch_add(1, Ordering::Relaxed);
-        // Fan out to the framebuffer-console hook when installed. It parses
+        // Fan out to the framebuffer-console hook when installed. It takes
         // the stream byte by byte with persistent state, so chunking is
         // invisible to it.
         if h != 0 {
@@ -445,6 +443,11 @@ fn write_chunked_sinks(bytes: &[u8], mut uart: impl FnMut(&[u8]), fb: bool) {
 /// callers that want a klog record pass it themselves; this function does
 /// not record, because CR bytes in the dmesg ring help nobody.
 pub fn write_bytes_raw(bytes: &[u8]) {
+    write_raw(bytes);
+    draw_vt();
+}
+
+fn write_raw(bytes: &[u8]) {
     let _g = lock_console();
     let kind = match CONSOLE.kind.get() {
         Some(k) => *k,
@@ -487,26 +490,66 @@ pub fn write_uart_raw(bytes: &[u8]) {
     );
 }
 
-/// The write path of the tty of VT `vt` (`con_write`). The output is drawn if
-/// that VT's text is on the screen, and otherwise only changes the screen the
-/// framebuffer console keeps for the VT (`con_should_update`): the VT is in the
-/// background or in graphics mode, or a program has taken the framebuffer
-/// ([`fb_take_for_user`]). It is never copied to the UART, as on Linux.
-/// `CONSOLE.lock` serializes it with printk, whose text goes to the same
-/// framebuffer, and with [`set_shown_vt`].
+/// The most bytes of a VT's output that change its screen with the console locked. A
+/// piece also ends with a line feed.
+const VT_PIECE: usize = 64;
+
+/// The write path of the tty of VT `vt` (`con_write`). The output changes the screen that
+/// the framebuffer console keeps for the VT, and is drawn then if the VT is shown
+/// (`con_should_update`). It is never copied to the UART, as on Linux. What it asks for
+/// goes to the hook of [`vt::set_event_hook`] before the rest is written.
+///
+/// A caller that holds a lock, and so has interrupts masked, draws nothing: see
+/// [`draw_pending_vt`].
 pub fn write_vt_raw(vt: u32, bytes: &[u8]) {
-    prepare_vt(vt);
-    let _g = lock_console();
     let raw = VT_WRITE_HOOK.load(Ordering::Acquire);
-    if shown_vt() == (vt, true) && FB_HOOK.load(Ordering::Acquire) != 0 {
-        write_chunked_sinks(bytes, |_| {}, true);
-    } else if raw != 0 {
-        // SAFETY: stored as `VtWriteHook as usize` by `set_vt_screen_hooks`;
-        // fn pointers and usize share size and alignment.
-        let write: VtWriteHook = unsafe { core::mem::transmute(raw) };
-        write_chunked_sinks(bytes, |chunk| write(vt, chunk), false);
+    if raw == 0 {
+        return;
+    }
+    // SAFETY: stored as `VtWriteHook as usize` by `set_vt_screen_hooks`;
+    // fn pointers and usize share size and alignment.
+    let write: VtWriteHook = unsafe { core::mem::transmute(raw) };
+    prepare_vt(vt);
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let limit = rest.len().min(VT_PIECE);
+        let end = rest[..limit]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(limit, |at| at + 1);
+        let (taken, event) = write(vt, &rest[..end]);
+        if let Some(event) = event {
+            vt::event(vt, event);
+        }
+        // An answer of nothing would never end.
+        rest = &rest[taken.clamp(1, end)..];
+        narf_lib::sync::service_masked_work();
     }
     vt_text_changed(vt);
+    if narf_arch::interrupts_enabled() {
+        draw_vt();
+    } else {
+        VT_DRAW_PENDING.store(true, Ordering::Release);
+    }
+}
+
+/// Set by output that was not drawn until [`draw_pending_vt`] does.
+static VT_DRAW_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Have the framebuffer console draw what changed in the VT that is shown. Called with
+/// no console lock held.
+fn draw_vt() {
+    if let Some(ops) = vt_text_ops() {
+        (ops.draw)();
+    }
+}
+
+/// Draw what a caller of [`write_vt_raw`] with interrupts masked has written, echo for
+/// the most part. The executor's pump calls this, and holds no lock.
+pub fn draw_pending_vt() {
+    if VT_DRAW_PENDING.load(Ordering::Acquire) && VT_DRAW_PENDING.swap(false, Ordering::AcqRel) {
+        draw_vt();
+    }
 }
 
 /// Enable RX-data-available IRQ on the active UART. After this
@@ -621,9 +664,14 @@ pub type FbHook = fn(&[u8]);
 /// other AtomicUsize hooks without a Mutex.
 static FB_HOOK: AtomicUsize = AtomicUsize::new(0);
 
-/// Install the FB-console fan-out. Frame's boot path calls this
-/// after `graphics::install_fb_console` succeeds.
+/// The last [`FbHook`] that was installed: see [`print_hook`].
+static PRINT_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the FB-console fan-out, which changes the text of the console and leaves
+/// drawing it to the caller. The boot path calls this through
+/// `graphics::console::install_hooks` after a console is installed.
 pub fn set_fb_hook(hook: FbHook) {
+    PRINT_HOOK.store(hook as usize, Ordering::Release);
     FB_HOOK.store(hook as usize, Ordering::Release);
 }
 
@@ -746,17 +794,18 @@ pub fn set_shown_vt(vt: u32, text: bool) {
 
 /// See [`set_vt_screen_hooks`].
 pub type VtPrepareHook = fn(u32);
-/// See [`set_vt_screen_hooks`].
-pub type VtWriteHook = fn(u32, &[u8]);
+/// See [`set_vt_screen_hooks`]. The answer is how many bytes it took, and what the last
+/// of them asks for.
+pub type VtWriteHook = fn(u32, &[u8]) -> (usize, Option<vt::VtEvent>);
 
 /// Stored as `VtPrepareHook as usize` and `VtWriteHook as usize`; 0 = none.
 static VT_PREPARE_HOOK: AtomicUsize = AtomicUsize::new(0);
 static VT_WRITE_HOOK: AtomicUsize = AtomicUsize::new(0);
 
-/// Install the framebuffer console's side of the VT screens that are not
-/// drawn. `write` changes the screen kept for a VT; it runs under the console
-/// lock and must neither print nor wait. `prepare` makes sure that a VT has
-/// such a screen; it runs with no console lock held, and may allocate.
+/// Install the framebuffer console's side of the output of the VTs. `write`
+/// changes the screen kept for a VT and draws nothing; it must neither print nor
+/// wait. `prepare` makes sure that a VT has such a screen; it runs with no console
+/// lock held, and may allocate.
 pub fn set_vt_screen_hooks(prepare: VtPrepareHook, write: VtWriteHook) {
     VT_PREPARE_HOOK.store(prepare as usize, Ordering::Release);
     VT_WRITE_HOOK.store(write as usize, Ordering::Release);
@@ -769,28 +818,45 @@ pub struct VtText {
     pub rows: u32,
     /// Column and row.
     pub cursor: (u32, u32),
-    /// `cols * rows` characters, row by row; 0 is an empty cell.
-    pub chars: alloc::vec::Vec<u8>,
+    /// `cols * rows` cells, row by row: a glyph and an attribute, as `/dev/vcsa*` has
+    /// them.
+    pub cells: alloc::vec::Vec<u16>,
+    /// The Unicode character of each cell.
+    pub chars: alloc::vec::Vec<u32>,
 }
 
-/// What `/dev/vcs*` and `VT_DISALLOCATE` do to the screens of the framebuffer
-/// console. `write` and `set_cursor` run under the console lock.
+/// What `/dev/vcs*` and the ioctls do to the screens of the framebuffer console. None of
+/// them draws but `draw`.
 #[derive(Debug)]
 pub struct VtTextOps {
-    /// Columns and rows, the same for every VT; `None` without a framebuffer
-    /// console.
-    pub size: fn() -> Option<(u32, u32)>,
+    /// Columns and rows of a VT; `None` without a framebuffer console.
+    pub size: fn(u32) -> Option<(u32, u32)>,
     /// The text of a VT; `None` without a framebuffer console.
     pub read: fn(u32) -> Option<VtText>,
-    /// Replace characters from a cell on, and draw them if the flag is set.
-    pub write: fn(u32, usize, &[u8], bool),
+    /// Replace the bits of a mask in the cells from one on.
+    pub write: fn(u32, usize, &[u16], u16),
     /// Move the cursor to a column and a row.
     pub set_cursor: fn(u32, u32, u32),
     /// Forget the text of a VT that is not shown.
     pub free: fn(u32),
-    /// Give the text of every VT so many columns and rows, 0 for as many as it has.
+    /// Give the text of a VT so many columns and rows, 0 for as many as it has.
     /// The answer is how many it has then; `None` if there is no room for them.
-    pub resize: fn(u32, u32) -> Option<(u32, u32)>,
+    pub resize: fn(u32, u32, u32) -> Option<(u32, u32)>,
+    /// Draw what changed in the VT that is shown.
+    pub draw: fn(),
+}
+
+impl VtTextOps {
+    /// Those of no console, for a test to replace some.
+    pub const NONE: Self = Self {
+        size: |_| None,
+        read: |_| None,
+        write: |_, _, _, _| {},
+        set_cursor: |_, _, _| {},
+        free: |_| {},
+        resize: |_, _, _| None,
+        draw: || {},
+    };
 }
 
 static VT_TEXT_OPS: AtomicPtr<VtTextOps> = AtomicPtr::new(core::ptr::null_mut());
@@ -851,6 +917,7 @@ pub fn vt_text_generation(vt: u32) -> u32 {
 /// Wake the pollers of `/dev/vcs*` if a text changed since the last call. Runs
 /// in task context, where a wake may take the scheduler's locks.
 pub fn flush_vt_text_wakeups() {
+    vt::flush_cursor_wake();
     /// `POLLPRI`, `POLLERR` and `POLLHUP`.
     const CHANGED: u32 = 0x02 | 0x08 | 0x10;
     if VT_TEXT_WAKE_PENDING.load(Ordering::Acquire)
@@ -860,10 +927,10 @@ pub fn flush_vt_text_wakeups() {
     }
 }
 
-/// Columns and rows of the text of every VT; `None` without a framebuffer
+/// Columns and rows of the text of VT `vt`; `None` without a framebuffer
 /// console.
-pub fn vt_text_size() -> Option<(u32, u32)> {
-    vt_text_ops().and_then(|ops| (ops.size)())
+pub fn vt_text_size(vt: u32) -> Option<(u32, u32)> {
+    vt_text_ops().and_then(|ops| (ops.size)(vt))
 }
 
 /// The text of VT `vt`; `None` without a framebuffer console.
@@ -871,49 +938,43 @@ pub fn vt_text(vt: u32) -> Option<VtText> {
     vt_text_ops().and_then(|ops| (ops.read)(vt))
 }
 
-/// Replace the characters of VT `vt` from cell `first` on (`vcs_write`). They
-/// are drawn if the VT's text is on the screen.
-pub fn write_vt_text(vt: u32, first: usize, chars: &[u8]) {
+/// Replace the bits of `mask` in the cells of VT `vt` from `first` on (`vcs_write`), and
+/// draw them if the VT is shown.
+pub fn write_vt_text(vt: u32, first: usize, cells: &[u16], mask: u16) {
     let Some(ops) = vt_text_ops() else {
         return;
     };
     prepare_vt(vt);
-    let _g = lock_console();
-    let draw = shown_vt() == (vt, true) && FB_HOOK.load(Ordering::Acquire) != 0;
-    for (i, part) in chars.chunks(MASKED_CHUNK).enumerate() {
-        if i != 0 {
-            narf_lib::sync::service_masked_work();
-        }
-        (ops.write)(vt, first + i * MASKED_CHUNK, part, draw);
+    for (i, part) in cells.chunks(VT_PIECE).enumerate() {
+        (ops.write)(vt, first + i * VT_PIECE, part, mask);
     }
     vt_text_changed(vt);
+    draw_vt();
 }
 
 /// Move the cursor of VT `vt` (`putconsxy`).
 pub fn set_vt_cursor(vt: u32, col: u32, row: u32) {
     if let Some(ops) = vt_text_ops() {
         prepare_vt(vt);
-        let _g = lock_console();
         (ops.set_cursor)(vt, col, row);
         vt_text_changed(vt);
+        draw_vt();
     }
 }
 
-/// Give the text of every VT `cols` columns and `rows` rows, 0 for as many as it has
-/// (`vc_resize`), and tell the ttys ([`set_text_grid_hook`]). `None` without a
+/// Give the text of VT `vt` `cols` columns and `rows` rows, 0 for as many as it has
+/// (`vc_resize`), and tell its tty ([`vt::set_size_hook`]). `None` without a
 /// framebuffer console, and false if that has no room for them.
-pub fn resize_vt_text(cols: u32, rows: u32) -> Option<bool> {
+pub fn resize_vt_text(vt: u32, cols: u32, rows: u32) -> Option<bool> {
     let ops = vt_text_ops()?;
-    let before = (ops.size)()?;
-    let Some(size) = (ops.resize)(cols, rows) else {
+    (ops.size)(vt)?;
+    prepare_vt(vt);
+    let Some(size) = (ops.resize)(vt, cols, rows) else {
         return Some(false);
     };
-    if size != before {
-        set_text_grid(size.0, size.1);
-        for vt in 1..VT_TEXT_GEN.len() as u32 {
-            vt_text_changed(vt);
-        }
-    }
+    vt::size_changed(vt, size.0, size.1);
+    vt_text_changed(vt);
+    draw_vt();
     Some(true)
 }
 
@@ -972,13 +1033,20 @@ pub fn restore_vt_switch_hook(prior: usize) {
 /// console glyphs don't paint over the user's pixels.
 #[must_use = "the returned token must be passed to restore_fb_hook on disconnect"]
 pub fn take_fb_hook() -> usize {
-    FB_HOOK.swap(0, Ordering::AcqRel)
+    let prior = FB_HOOK.swap(0, Ordering::AcqRel);
+    if prior != 0 {
+        vt::note_taken(true);
+    }
+    prior
 }
 
 /// Re-install a previously-detached FB hook. Pass the value returned
 /// by [`take_fb_hook`]; passing 0 leaves the hook unset (e.g. if no
 /// FB console was ever installed).
 pub fn restore_fb_hook(prior: usize) {
+    if prior != 0 {
+        vt::note_taken(false);
+    }
     FB_HOOK.store(prior, Ordering::Release);
 }
 

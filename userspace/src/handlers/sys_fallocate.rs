@@ -113,6 +113,11 @@ pub(crate) fn sys_fallocate(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EFBIG));
         return;
     }
+    // `fsnotify_file_area_perm`.
+    if let Err(errno) = endpoint.may_write(Some(offset), len as usize) {
+        ctx.set_return(errno_ret(errno));
+        return;
+    }
     // `f_op->fallocate` refuses a mode it does not have first.
     if mode as u32 & !endpoint.ops.fallocate_modes() != 0 {
         ctx.set_return(errno_ret(EOPNOTSUPP));
@@ -182,10 +187,7 @@ pub(crate) fn sys_fallocate(ctx: &mut dyn TrapContext) {
             // event only for one that succeeded.
             match XattrTarget::File(endpoint.ops.clone()).sync_if_asked(sb_flags) {
                 Ok(()) => {
-                    crate::mqueue::notify_modify_description(
-                        &endpoint.description,
-                        &*endpoint.ops,
-                    );
+                    endpoint.modified();
                     ctx.set_return(SyscallReturn::ok(0));
                 }
                 Err(errno) => ctx.set_return(errno_ret(errno)),

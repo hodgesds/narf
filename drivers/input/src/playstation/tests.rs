@@ -18,6 +18,7 @@ use async_trait::async_trait;
 use narf_drivers_leds::class::lookup_led_by_name;
 use narf_drivers_leds::multicolor::lookup_multicolor_led;
 use narf_filesystem::sysfs::{class_register, Kobject};
+use narf_hid::quirks;
 use narf_input::evdev::{bus, prop, DeviceId, EvdevEvent, EventType, InputId, Reader, ROUTER};
 use narf_input::ff::FfEffect;
 use narf_input::hid_device::{self, HidDevice, HidInfo, HidIoError, HidTransport, ReportType};
@@ -214,7 +215,7 @@ impl Drop for Rig {
 
 impl Rig {
     fn plug(wire: Wire, product: u32, bus: u16, uniq: &str) -> Self {
-        crate::hid_generic::register_initcalls();
+        hid_device::set_probe(crate::hid_generic::probe);
         let wire = Arc::new(wire);
         let before = ROUTER.device_ids();
         let info = HidInfo {
@@ -355,6 +356,24 @@ fn smoke_playstation_devices() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/input/playstation", smoke_playstation_devices);
+
+/// `hid.ignore_special_drivers` leaves a controller to hid-generic, for which
+/// the descriptor of [`Rig::plug`] has nothing.
+fn smoke_playstation_ignored_as_special() -> TestResult {
+    let was = quirks::ignore_special_drivers();
+    quirks::set_ignore_special_drivers(true);
+    let rig = Rig::usb(Wire::dualsense(0x0f, false), PS5);
+    quirks::set_ignore_special_drivers(was);
+    settle();
+    kt_assert!(rig.wire.0.lock().asked.is_empty());
+    kt_assert!(!rig.wire.0.lock().open);
+    kt_assert!(rig.nodes().is_empty());
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/playstation",
+    smoke_playstation_ignored_as_special
+);
 
 fn smoke_playstation_dualsense_report() -> TestResult {
     let mut usb = dualsense_idle();
