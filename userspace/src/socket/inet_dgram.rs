@@ -24,6 +24,7 @@
 //! nothing may take the table lock while holding a socket's `state`.
 
 use super::*;
+use narf_net::route::SocketFlow;
 
 /// `sk_shutdown` bits (`include/net/sock.h`: `RCV_SHUTDOWN`, `SEND_SHUTDOWN`).
 pub(crate) const RCV_SHUTDOWN: u8 = 1;
@@ -240,37 +241,17 @@ fn lport_inuse(map: &InetDgramMap, ns: u64, port: u16, me: &BindView, skip: &Soc
     })
 }
 
-/// Pick an ephemeral port no socket in `ns` conflicts on, of either family,
-/// and reserve it for `skip`.
+/// Pick a port of `ns`'s `ip_local_port_range` that no socket conflicts on, of
+/// either family, and reserve it for `skip`.
 ///
 /// Exhaustion is the caller's to map: `bind()` reports EADDRINUSE
 /// (`udp_lib_get_port`'s `error = -EADDRINUSE`, `net/ipv4/udp.c:246`), while
 /// `connect()` / `sendto()` autobind reports EAGAIN (`inet_autobind`,
 /// `net/ipv4/af_inet.c:182`).
 fn alloc_port(map: &InetDgramMap, ns: u64, me: &BindView, skip: &Arc<SocketFile>) -> Option<u16> {
-    use super::inet_port::{reserve, BindAddr};
-    use crate::ephemeral_port::{alloc, free, SocketProto, EPHEMERAL_COUNT};
-    let mut rejected = Vec::new();
-    let mut found = None;
-    for _ in 0..EPHEMERAL_COUNT {
-        match alloc(0, SocketProto::Udp) {
-            None => break,
-            Some(p)
-                if lport_inuse(map, ns, p, me, skip)
-                    || reserve(skip, p, BindAddr::V4(me.addr)).is_err() =>
-            {
-                rejected.push(p)
-            }
-            Some(p) => {
-                found = Some(p);
-                break;
-            }
-        }
-    }
-    for p in rejected {
-        free(0, SocketProto::Udp, p);
-    }
-    found
+    super::inet_port::pick_and_reserve(skip, super::inet_port::BindAddr::V4(me.addr), |p| {
+        lport_inuse(map, ns, p, me, skip)
+    })
 }
 
 /// `inet->inet_num == 0`: never bound, or unhashed again by a disconnect
@@ -511,7 +492,12 @@ fn local_route_ifindex(ns: u64, daddr: u32) -> u32 {
         .unwrap_or(super::sockopt::LOOPBACK_IFINDEX)
 }
 
-pub(super) fn select_source(ns: u64, daddr: u32, dev: u32) -> Result<u32, SockError> {
+pub(super) fn select_source(
+    ns: u64,
+    daddr: u32,
+    dev: u32,
+    sent: &SocketFlow,
+) -> Result<u32, SockError> {
     let d = daddr.to_be_bytes();
     if d[0] == 127 {
         return Ok(INADDR_LOOPBACK);
@@ -527,9 +513,9 @@ pub(super) fn select_source(ns: u64, daddr: u32, dev: u32) -> Result<u32, SockEr
             return Ok(u32::from_be_bytes(i.ipv4));
         }
     }
-    narf_net::iface::for_dst_in(ns, d)
-        .map(|i| u32::from_be_bytes(i.ipv4))
-        .ok_or(SockError::NetUnreach)
+    narf_net::iface::output_route_in(ns, d, 0, sent)
+        .map(|route| u32::from_be_bytes(route.src))
+        .map_err(SockError::from_stack)
 }
 
 /// `udp_send_skb`'s GSO checks for an IPv4 send of a `len`-byte payload
@@ -647,7 +633,7 @@ pub(super) fn deliver_wire(
                 .flatten()
                 .map(|r| u32::from_be_bytes(r.src.0))
                 .filter(|a| *a != 0)
-                .or_else(|| select_source(ns, saddr, in_ifindex).ok())
+                .or_else(|| select_source(ns, saddr, in_ifindex, &SocketFlow::default()).ok())
                 .unwrap_or(0)
         } else {
             daddr
@@ -793,7 +779,7 @@ impl SocketFile {
         }
         // A port below `ip_unprivileged_port_start` without
         // CAP_NET_BIND_SERVICE → EACCES (`net/ipv4/af_inet.c:503-507`).
-        if super::inet_port_denied(port) {
+        if self.port_denied(port) {
             return SocketOpResult::Err(SockError::Access);
         }
         let mut bound = INET_DGRAM_BOUND.lock();
@@ -838,6 +824,7 @@ impl SocketFile {
     /// of a socket a disconnect had unhashed.
     fn install_binding(&self, addr: u32, port: u16, addr_locked: bool, port_locked: bool) {
         let mut st = self.state.lock();
+        self.xfrm_port_changed(port);
         if let SocketState::InetDgram {
             local_addr,
             local_port,
@@ -930,11 +917,20 @@ impl SocketFile {
         }
         // The route lookup below takes the interface registry's lock, so it
         // runs with the binding table released.
-        let (dev, broadcast) = {
-            let o = self.options.lock();
-            (unicast_oif(&o), o.broadcast)
+        let (local, local_port) = match &*self.state.lock() {
+            SocketState::InetDgram {
+                local_addr,
+                local_port,
+                ..
+            } => (*local_addr, *local_port),
+            _ => (INADDR_ANY, 0),
         };
-        let src = match select_source(ns, ip, dev) {
+        let (dev, broadcast, sent) = {
+            let o = self.options.lock();
+            let sent = self.udp_flow(&o, local, local_port, port);
+            (unicast_oif(&o), o.broadcast, sent)
+        };
+        let src = match select_source(ns, ip, dev, &sent) {
             Ok(s) => s,
             Err(e) => return SocketOpResult::Err(e),
         };
@@ -991,6 +987,7 @@ impl SocketFile {
                 } else {
                     let p = *local_port;
                     *local_port = 0;
+                    self.xfrm_port_changed(0);
                     Some(p)
                 }
             } else {
@@ -1002,13 +999,11 @@ impl SocketFile {
         {
             let mut o = self.options.lock();
             o.bindtodevice_index = 0;
-            o.bindtodevice = None;
         }
         if let Some(p) = freed_port {
             if let Some(map) = bound.as_mut() {
                 unhash(map, ns, p, self);
             }
-            crate::ephemeral_port::free(0, crate::ephemeral_port::SocketProto::Udp, p);
             super::inet_port::release(self, p);
         }
     }
@@ -1113,6 +1108,10 @@ impl SocketFile {
                 edt_ns,
             );
         }
+        let sent = {
+            let source = src_override.unwrap_or(local_addr);
+            self.udp_flow(&self.options.lock(), source, local_port, dest.1)
+        };
         let (dev, broadcast, ip_ttl, ip_tos, ip_pmtudisc, no_check, priority, dontroute) = {
             let o = self.options.lock();
             (
@@ -1136,28 +1135,27 @@ impl SocketFile {
         // Route lookup: no route → ENETUNREACH (`net/ipv4/udp.c:1238-1244`);
         // a broadcast route without SO_BROADCAST → EACCES
         // (`net/ipv4/udp.c:1247-1250`).
-        let src = match select_source(ns, dest.0, dev) {
+        let src = match select_source(ns, dest.0, dev, &sent) {
             Ok(s) => s,
             Err(e) => return SocketOpResult::Err(e),
         };
         // SO_DONTROUTE (`SOCK_LOCALROUTE`, #4093): only directly
-        // connected destinations — a route whose next hop is a
-        // gateway is refused ENETUNREACH, as Linux's scope-link
+        // connected destinations — one that only a route through a
+        // gateway has is refused ENETUNREACH, as Linux's scope-link
         // route lookup finds no route. Local/loopback destinations
         // are direct by construction.
         if dontroute
             && dest.0.to_be_bytes()[0] != 127
             && !narf_net::iface::is_local_addr_in(ns, dest.0.to_be_bytes())
         {
-            let via_gateway = narf_net::route::route_lookup_in(
-                ns,
-                narf_net::ipv4::Ipv4Addr(dest.0.to_be_bytes()),
-            )
-            .is_some_and(|r| r.gateway.is_some());
             // No route at all but an on-link iface covers the
             // destination (connected subnet without an explicit
             // route entry): direct, allowed. Gateway route: refuse.
-            if via_gateway {
+            if narf_net::route::only_through_gateway_in(
+                ns,
+                narf_net::ipv4::Ipv4Addr(dest.0.to_be_bytes()),
+                &sent,
+            ) {
                 return SocketOpResult::Err(SockError::NetUnreach);
             }
         }
@@ -1174,7 +1172,7 @@ impl SocketFile {
         let fragsize = match self.inet_dgram_append_check(
             ns,
             dest,
-            dev,
+            (dev, &sent),
             ip_pmtudisc,
             buf.len(),
             connected,
@@ -1224,16 +1222,11 @@ impl SocketFile {
                 dport: dest.1,
                 ifindex: if dev != 0 {
                     dev
+                } else if dest.0 >> 24 == 127 {
+                    super::sockopt::LOOPBACK_IFINDEX
                 } else {
-                    narf_net::route::route_lookup_in(
-                        ns,
-                        narf_net::ipv4::Ipv4Addr(dest.0.to_be_bytes()),
-                    )
-                    .and_then(|r| narf_net::iface::ifindex_of(&r.iface))
-                    .or_else(|| {
-                        narf_net::iface::for_dst_in(ns, dest.0.to_be_bytes()).map(|i| i.ifindex)
-                    })
-                    .unwrap_or(super::sockopt::LOOPBACK_IFINDEX)
+                    narf_net::iface::output_route_in(ns, dest.0.to_be_bytes(), 0, &sent)
+                        .map_or(super::sockopt::LOOPBACK_IFINDEX, |route| route.ifindex)
                 },
                 spec_dst: from,
                 ttl: ip_ttl.min(255) as u8,
@@ -1295,7 +1288,9 @@ impl SocketFile {
                 priority,
                 tstamp: tstamp.clone(),
                 edt_ns,
-                mark: self.options.lock().ext.mark,
+                mark: sent.by.mark,
+                uid: self.sk_uid,
+                dontroute,
                 ..Default::default()
             };
             let dst = narf_net::udp_sock::SocketAddrV4::new(dest.0.to_be_bytes(), dest.1);
@@ -1435,6 +1430,24 @@ impl SocketFile {
         SocketOpResult::Ok(buf.len() as u64)
     }
 
+    /// The datagrams of this socket, whose options are `options`, from `src` and
+    /// `sport` to port `dport` (`flowi4_init_output` in `udp_sendmsg`).
+    pub(super) fn udp_flow(
+        &self,
+        options: &SockOptions,
+        src: u32,
+        sport: u16,
+        dport: u16,
+    ) -> SocketFlow {
+        SocketFlow {
+            by: self.route_by(options),
+            src: src.to_be_bytes(),
+            proto: narf_net::pkt::IP_PROTO_UDP,
+            sport,
+            dport,
+        }
+    }
+
     /// `ip_setup_cork` + `__ip_append_data`'s size check for a `len`-byte
     /// UDP payload to `dest` leaving through the route `bound_dev` / the
     /// destination selects (`lo` for a local destination). Over the limit
@@ -1447,14 +1460,14 @@ impl SocketFile {
         &self,
         ns: u64,
         dest: (u32, u16),
-        bound_dev: u32,
+        (bound_dev, sent): (u32, &SocketFlow),
         pmtudisc: i32,
         len: usize,
         connected: Option<(u32, u16)>,
         gso: bool,
     ) -> Result<u32, SockError> {
         let Some(dev_mtu) =
-            narf_net::ip_output::route_dev_mtu_in(ns, dest.0.to_be_bytes(), bound_dev)
+            narf_net::ip_output::route_dev_mtu_in(ns, dest.0.to_be_bytes(), bound_dev, sent)
         else {
             return Err(SockError::NetUnreach);
         };
@@ -1532,7 +1545,7 @@ impl SocketFile {
         let fragsize = match self.inet_dgram_append_check(
             ns,
             dest,
-            egress,
+            (egress, &SocketFlow::default()),
             ip_pmtudisc,
             buf.len(),
             connected,
@@ -1639,6 +1652,7 @@ impl SocketFile {
             tstamp,
             edt_ns,
             mark: self.options.lock().ext.mark,
+            uid: self.sk_uid,
             ..Default::default()
         };
         let dst = narf_net::udp_sock::SocketAddrV4::new(dest.0.to_be_bytes(), dest.1);
@@ -1783,13 +1797,10 @@ impl SocketFile {
     }
 
     /// Drop this socket's binding on close.
-    pub(super) fn inet_dgram_unregister(&self, port: u16, port_locked: bool) {
+    pub(super) fn inet_dgram_unregister(&self, port: u16) {
         let ns = self.net_ns_id();
         if let Some(map) = INET_DGRAM_BOUND.lock().as_mut() {
             unhash(map, ns, port, self);
-        }
-        if !port_locked {
-            crate::ephemeral_port::free(0, crate::ephemeral_port::SocketProto::Udp, port);
         }
         super::inet_port::release(self, port);
     }

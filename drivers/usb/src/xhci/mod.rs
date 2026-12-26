@@ -789,9 +789,9 @@ pub struct StreamEndpoint {
     owners: bulk_owner::StreamPool,
     /// Per-stream transfer rings, indexed by stream ID.
     rings: alloc::vec::Vec<DmaBuffer>,
-    /// Per-stream DMA scratch pages, indexed by stream ID: a
-    /// stream's TD stages here, so concurrent tags never share a
-    /// page.
+    /// Per-stream DMA scratch, indexed by stream ID: a stream's TD
+    /// stages here, so concurrent tags never share a page. One page
+    /// each until a stream carries a longer TD ([`MAX_STREAM_TD`]).
     dma_bufs: alloc::vec::Vec<DmaBuffer>,
     /// Per-stream producer-cycle state.
     pcs: alloc::vec::Vec<u32>,
@@ -6854,7 +6854,8 @@ impl Xhci {
     /// nonzero ID posts on that stream's ring, stages in that
     /// stream's DMA page, and rings the doorbell with the stream
     /// ID. One TD per stream may be in flight; distinct streams
-    /// proceed concurrently.
+    /// proceed concurrently. A stream's TD may carry up to
+    /// [`MAX_STREAM_TD`] bytes, any other one page.
     #[allow(clippy::too_many_arguments)]
     fn begin_bulk(
         &self,
@@ -6868,13 +6869,21 @@ impl Xhci {
         new_urb: bool,
         stream: u32,
     ) -> Result<BulkToken, XhciError> {
+        let longest = if stream == 0 { 4096 } else { MAX_STREAM_TD };
         if !(2..=31).contains(&dci)
-            || length > 4096
+            || length > longest
             || (length == 0 && direction == BulkDirection::In)
             || (direction == BulkDirection::Out && data.len() != length)
         {
             return Err(XhciError::CmdFailed(0xF9));
         }
+        // Allocated before the device table is locked, and what it replaces
+        // is freed after: declared first, so dropped last.
+        let mut larger = if length > 4096 && self.stream_scratch(slot_id, dci, stream) < length {
+            Some(stream_scratch_for(length)?)
+        } else {
+            None
+        };
         let token = {
             let mut devices = self.devices.lock();
             let device = devices
@@ -6960,7 +6969,10 @@ impl Xhci {
                 } = streams;
                 let idx = stream as usize;
                 let ring = &rings[idx];
-                let dma_buf = &dma_bufs[idx];
+                let dma_buf = &mut dma_bufs[idx];
+                if larger.as_ref().map_or(dma_buf.len(), DmaBuffer::len) < length {
+                    return Err(XhciError::NoMemory);
+                }
                 let pcs = &mut pcs[idx];
                 let enq = &mut enq[idx];
                 owners
@@ -6975,10 +6987,14 @@ impl Xhci {
                         direction,
                         length,
                         || {
+                            // No TD of this stream names its buffer now.
+                            if let Some(larger) = larger.as_mut() {
+                                core::mem::swap(dma_buf, larger);
+                            }
                             // SAFETY: the stream's ownership claim is
                             // recorded before this closure; this
-                            // stream alone owns its page, and length
-                            // is <= 4096.
+                            // stream alone owns its buffer, which holds
+                            // `length` bytes (checked above).
                             unsafe {
                                 if direction == BulkDirection::In {
                                     core::ptr::write_bytes(dma_buf.cpu_mut_ptr::<u8>(), 0, length);
@@ -7033,6 +7049,17 @@ impl Xhci {
             crate::usb_sysfs_ext::count_urb(self.id, slot_id);
         }
         Ok(token)
+    }
+
+    /// Bytes stream `stream` of endpoint `dci` can stage now; 0 without one.
+    fn stream_scratch(&self, slot_id: u8, dci: u8, stream: u32) -> usize {
+        let devices = self.devices.lock();
+        devices
+            .get(usize::from(slot_id))
+            .and_then(Option::as_ref)
+            .and_then(|device| device.eps.get(usize::from(dci - 2))?.as_ref())
+            .and_then(|ep| ep.streams.as_ref()?.dma_bufs.get(stream as usize))
+            .map_or(0, DmaBuffer::len)
     }
 
     /// Post one page-sized TD of a URB its submitter has already counted
@@ -8196,6 +8223,22 @@ fn alloc_stream_endpoint(usable: u32, max_psa_size: u8) -> Result<StreamEndpoint
     })
 }
 
+/// The longest TD of one stream: the most a TRB carries, and the largest
+/// logical block a disk may have. A command for such a disk has one data TD.
+const MAX_STREAM_TD: usize = 64 * 1024;
+
+/// A stream's scratch for a TD of `length` bytes, within one 64 KiB window
+/// as a TRB's buffer must be (xHCI §6.4.1).
+#[inline(never)]
+fn stream_scratch_for(length: usize) -> Result<DmaBuffer, XhciError> {
+    let buf = alloc_coherent(length.next_power_of_two(), DomainId::DRIVER_0)
+        .map_err(|_| XhciError::NoMemory)?;
+    if (buf.dma_addr().raw() as usize % MAX_STREAM_TD) + length > MAX_STREAM_TD {
+        return Err(XhciError::NoMemory);
+    }
+    Ok(buf)
+}
+
 fn enqueue_normal_on(tr: &DmaBuffer, pcs: &mut u32, enq: &mut usize, phys: u64, len: u32) -> u64 {
     // Slot CTRL_TR_TRBS-1 is the Link TRB planted at ring
     // construction. When enq reaches it, follow the link:
@@ -8546,7 +8589,8 @@ pub fn probe_platform(base: u64, len: u64) -> Result<(), narf_bus::ProbeError> {
     if CONTROLLERS.lock().iter().any(|c| c.bus_addr == device.addr) {
         return Ok(());
     }
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     // SAFETY: the DT node is the claiming driver's exclusive
     // claim and `base`/`len` are its firmware-described
     // register window.

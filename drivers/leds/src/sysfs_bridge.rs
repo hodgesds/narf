@@ -231,11 +231,13 @@ fn register_one(class: Arc<narf_filesystem::sysfs::Kobject>, dev: Arc<dyn LedDev
         );
     }
 
+    // `led_cdev->blink_delay_on` and `blink_delay_off`.
+    let delays = Arc::new(TimerDelays::new());
+
     // ── delay_on (rw) ────────────────────────────────────────────
     // Linux ref: `led_delay_on_show` / `led_delay_on_store`
     //            (`drivers/leds/trigger/ledtrig-timer.c:18,26`).
     {
-        let delays = Arc::new(TimerDelays::new());
         let dr = delays.clone();
         let dw = delays.clone();
         let dev_dw = dev.clone();
@@ -266,9 +268,8 @@ fn register_one(class: Arc<narf_filesystem::sysfs::Kobject>, dev: Arc<dyn LedDev
     // Linux ref: `led_delay_off_show` / `led_delay_off_store`
     //            (`drivers/leds/trigger/ledtrig-timer.c:43,51`).
     {
-        let delays2 = Arc::new(TimerDelays::new());
-        let dr2 = delays2.clone();
-        let dw2 = delays2.clone();
+        let dr2 = delays.clone();
+        let dw2 = delays;
         let dev_dw2 = dev.clone();
         kobject_add_writable_attr(
             &kobj,

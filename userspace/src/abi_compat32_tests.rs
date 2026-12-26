@@ -1753,7 +1753,14 @@ fn smoke_compat32_table_futex_robust_list_and_sigaction() -> TestResult {
         }
         // struct compat_sigaction { handler, flags, restorer, mask[2] }.
         let mut act = Vec::new();
-        for w in [0x0804_8200u32, SA_SIGINFO | SA_RESTORER, 0x0804_8300, 0, 0] {
+        let mask = [1u32 << 11, 1 << 31];
+        for w in [
+            0x0804_8200u32,
+            SA_SIGINFO | SA_RESTORER,
+            0x0804_8300,
+            mask[0],
+            mask[1],
+        ] {
             act.extend_from_slice(&w.to_le_bytes());
         }
         put_user(base + 0x300, &act)?;
@@ -1771,6 +1778,7 @@ fn smoke_compat32_table_futex_robust_list_and_sigaction() -> TestResult {
         if w(0) != 0x0804_8200
             || w(1) & SA_SIGINFO == 0
             || w(2) != 0x0804_8300
+            || [w(3), w(4)] != mask
             || old[20..28] != [0xAA; 8]
         {
             return Err("rt_sigaction must report the action as a 20-byte compat_sigaction");
@@ -3394,3 +3402,15 @@ kernel_test_in!(
     "userspace/compat32",
     smoke_compat32_table_time32_and_uid16_calls
 );
+
+fn smoke_compat32_fchroot() -> TestResult {
+    with_setup_strict(|| {
+        if call32(472, [u32::MAX as u64, 1, 0, 0, 0, 0]) != EINVAL
+            || call32(472, [u32::MAX as u64, 0, 0, 0, 0, 0]) != EBADF
+        {
+            return Err("i386 fchroot must forward fd and flags");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/fchroot", smoke_compat32_fchroot);

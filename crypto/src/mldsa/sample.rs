@@ -22,6 +22,7 @@ use zeroize::Zeroize;
 /// loop of step 6); `c̃` is public for the signature that is
 /// returned. The swaps are done with a constant memory-access
 /// pattern, so the positions of the ±1s do not show in the cache.
+#[inline(never)]
 pub(crate) fn sample_in_ball(c: &mut Poly, ctilde: &[u8], tau: usize) {
     let mut h = Shake256::new();
     h.update(ctilde);
@@ -89,6 +90,7 @@ fn rej_ntt_block(buf: &[u8], a: &mut Poly, j: &mut usize) {
 /// [`rej_ntt_poly`] for every entry of `out`: `out[e]` from
 /// `seed ‖ idx(e)`, four at a time through the lock-step SHAKE128 of
 /// [`crate::sha3x4`], the remainder one by one.
+#[inline(never)]
 pub(crate) fn rej_ntt_polys(out: &mut [Poly], seed: &[u8; 32], idx: impl Fn(usize) -> (u8, u8)) {
     let mut quads = out.chunks_exact_mut(4);
     let mut e = 0;
@@ -218,6 +220,7 @@ fn unpack_mask(y: &mut Poly, v: &[u8], gamma1: i32, bits: u32) {
 /// Algorithm 34, `ExpandMask(ρ'', μ)` for one entry: `y_r` from
 /// `ρ'' ‖ IntegerToBytes(κ + r, 2)` with coefficients in
 /// `[−γ1 + 1, γ1]`. `bits` is `1 + bitlen(γ1 − 1)` (18 or 20).
+#[inline(never)]
 pub(crate) fn expand_mask_poly(y: &mut Poly, seed: &[u8; 64], nonce: u16, gamma1: i32, bits: u32) {
     let mut h = Shake256::new();
     h.update(seed);
@@ -233,6 +236,7 @@ pub(crate) fn expand_mask_poly(y: &mut Poly, seed: &[u8; 64], nonce: u16, gamma1
 /// [`expand_mask_poly`] for every entry of `y`: `y[r]` from nonce
 /// `κ + r` (wrapping), four at a time through the lock-step SHAKE256 of
 /// [`crate::sha3x4`], the remainder one by one.
+#[inline(never)]
 pub(crate) fn expand_mask_polys(
     y: &mut [Poly],
     seed: &[u8; 64],

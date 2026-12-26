@@ -209,7 +209,8 @@ fn fixture(slot: u8, pmc: Option<u16>, pmcsr: u16, platform: bool) -> Fixture {
 }
 
 fn fixture_with_log(slot: u8, pmc: Option<u16>, pmcsr: u16, platform: bool, log: Log) -> Fixture {
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let model = Arc::new(Model {
         pmc,
         pmcsr: IrqSafeSpinLock::new(pmcsr),
@@ -709,7 +710,8 @@ fn smoke_power_pci_dev_wait_no_d3_and_no_d1d2() -> TestResult {
         log: log.clone(),
     });
     let io: Arc<dyn PciSleepIo> = slow.clone();
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let pci = PciDevPm::with_io(cap, device(40), io, None, true);
     let _ = taken(&log);
     // D3hot, then back to D0: No_Soft_Reset is clear, the function answers
@@ -805,7 +807,8 @@ impl Drop for ShimFixture {
 /// A probed function: `pci_pm_init` leaves it in D0 with PME off, so a test
 /// of a function that left D0 later sets PMCSR on the result.
 fn shim_fixture(slot: u8, pme: u16, wake_valid: bool) -> ShimFixture {
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let log: Log = Arc::new(IrqSafeSpinLock::new(Vec::new()));
     let model = Arc::new(Model {
         pmc: Some(pmc(pme)),

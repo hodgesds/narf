@@ -119,6 +119,10 @@ pub trait ScsiHost: Send + Sync {
     fn reset(&self, _target: u32, _scope: ResetScope) -> bool {
         false
     }
+    /// The channel and id that users know `target` by.
+    fn address(&self, target: u32) -> (u32, u32) {
+        (0, target)
+    }
 }
 
 /// Standard INQUIRY data.
@@ -508,7 +512,12 @@ impl ScsiDisk {
                 let (blocks, lba_size, ext) = p
                     .capacity(inq.spc_version >= 5)
                     .map_err(|_| AttachError::Unusable)?;
-                if !matches!(lba_size, 512 | 1024 | 2048 | 4096) || blocks == 0 {
+                // The sizes `sd_read_capacity` takes; a command carries at
+                // least one block.
+                if !narf_block::is_valid_block_size(lba_size)
+                    || lba_size > host.limits().max_transfer_bytes
+                    || blocks == 0
+                {
                     return Err(AttachError::Unusable);
                 }
                 (

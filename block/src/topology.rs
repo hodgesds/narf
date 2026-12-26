@@ -18,6 +18,16 @@
 //! and a device stacked on another (dm-crypt) inherits the stacked limits
 //! ([`BlockTopology::stacked`], Linux `blk_stack_limits`).
 
+/// The largest logical block a disk may have, and the largest block size a
+/// filesystem may set on one (`BLK_MAX_BLOCK_SIZE`).
+pub const MAX_BLOCK_SIZE: u32 = 64 * 1024;
+
+/// `blk_validate_block_size`: a power of two from 512 bytes to
+/// [`MAX_BLOCK_SIZE`].
+pub const fn is_valid_block_size(size: u32) -> bool {
+    size >= 512 && size <= MAX_BLOCK_SIZE && size.is_power_of_two()
+}
+
 /// Medium topology and feature flags of a block device.
 ///
 /// Byte quantities are bytes; `*_sectors` are 512-byte sectors, as in

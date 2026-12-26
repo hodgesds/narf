@@ -24,7 +24,9 @@ fn load_cap() -> &'static Cap<BpfProgLoad, Grant> {
         IrqSafeSpinLock::new(None);
     let mut slot = SLOT.lock();
     if slot.is_none() {
-        *slot = Some(Box::leak(Box::new(Cap::bootstrap())));
+        *slot = Some(Box::leak(Box::new(
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        )));
     }
     slot.expect("just installed")
 }
@@ -460,7 +462,8 @@ fn smoke_bpf_structops_descriptor_is_complete() -> TestResult {
 kernel_test_in!("bpf/structops", smoke_bpf_structops_descriptor_is_complete);
 
 fn smoke_bpf_structops_rejects_inconsistent_target_context() -> TestResult {
-    let cap = Cap::<IdleGovInstall, Grant>::bootstrap();
+    let cap = Cap::<IdleGovInstall, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let empty = crate::structops::ProgSet::default();
 
     let mut false_mixed = DEMO_GOVERNOR_OPS;
@@ -492,7 +495,8 @@ kernel_test_in!(
 );
 
 fn smoke_bpf_structops_builder_and_link_lifetime() -> TestResult {
-    let cap = Cap::<IdleGovInstall, Grant>::bootstrap();
+    let cap = Cap::<IdleGovInstall, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let programs = match BpfDemoGovernorPrograms::new().select_state(
         load_cap(),
         request(
@@ -523,7 +527,8 @@ kernel_test_in!(
 );
 
 fn smoke_bpf_structops_generation_prevents_stale_detach() -> TestResult {
-    let cap = Cap::<IdleGovInstall, Grant>::bootstrap();
+    let cap = Cap::<IdleGovInstall, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let first = BpfDemoGovernorPrograms::new()
         .select_state(
             load_cap(),
@@ -589,7 +594,8 @@ fn smoke_bpf_structops_live_slot_releases_lock() -> TestResult {
 kernel_test_in!("bpf/structops", smoke_bpf_structops_live_slot_releases_lock);
 
 fn smoke_bpf_structops_rejects_wrong_cap_and_missing_method() -> TestResult {
-    let right = Cap::<IdleGovInstall, Grant>::bootstrap();
+    let right = Cap::<IdleGovInstall, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     match install_bpf_demo_governor(&right, BpfDemoGovernorPrograms::new()) {
         Err(crate::structops::StructOpsError::MissingMethod("select_state")) => {}
         _ => return TestResult::Fail("missing required method was accepted"),
@@ -602,7 +608,8 @@ fn smoke_bpf_structops_rejects_wrong_cap_and_missing_method() -> TestResult {
         Ok(programs) => programs,
         Err(_) => return TestResult::Fail("valid program failed to load"),
     };
-    let wrong = Cap::<BpfProgLoad, Grant>::bootstrap();
+    let wrong = Cap::<BpfProgLoad, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     match install_bpf_demo_governor(&wrong, programs) {
         Err(crate::structops::StructOpsError::WrongCapability { .. }) => {}
         _ => return TestResult::Fail("wrong capability kind was accepted"),
@@ -628,7 +635,8 @@ fn smoke_bpf_structops_rejects_generic_and_sleepable_programs() -> TestResult {
     let method = &DEMO_GOVERNOR_OPS.methods[0];
     let mut set = crate::structops::ProgSet::default();
     set.bind(method.id, generic);
-    let cap = Cap::<IdleGovInstall, Grant>::bootstrap();
+    let cap = Cap::<IdleGovInstall, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     match crate::structops::validate(&DEMO_GOVERNOR_OPS, &cap, &set) {
         Err(crate::structops::StructOpsError::WrongProgram("select_state")) => {}
         _ => return TestResult::Fail("generic program matched a method contract"),
@@ -729,7 +737,8 @@ kernel_test_in!(
 );
 
 fn smoke_bpf_structops_invalid_result_and_fuel_use_fallback() -> TestResult {
-    let cap = Cap::<IdleGovInstall, Grant>::bootstrap();
+    let cap = Cap::<IdleGovInstall, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let invalid = match BpfDemoGovernorPrograms::new().select_state(
         load_cap(),
         request(
@@ -777,7 +786,8 @@ kernel_test_in!(
 );
 
 fn smoke_bpf_structops_optional_method_uses_declared_fallback() -> TestResult {
-    let cap = Cap::<IdleGovInstall, Grant>::bootstrap();
+    let cap = Cap::<IdleGovInstall, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let programs = match BpfDemoGovernorPrograms::new().select_state(
         load_cap(),
         request("optional", asm(&[mov_imm(0, 3), EXIT]), Context::Atomic),
@@ -823,7 +833,8 @@ fn assert_send<T: Send>(_: &T) {}
 fn smoke_bpf_sleepable_structops_detach_preserves_inflight() -> TestResult {
     SLEEPABLE_ENTERED_BPF.store(false, Ordering::Release);
     SLEEPABLE_RESUMED_BPF.store(false, Ordering::Release);
-    let cap = Cap::<IdleGovInstall, Grant>::bootstrap();
+    let cap = Cap::<IdleGovInstall, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let programs = match BpfSleepableDemoPrograms::new()
         .compute(load_cap(), sleepable_program("sleepable_detach", 2))
     {
@@ -892,7 +903,8 @@ kernel_test_in!(
 );
 
 fn smoke_bpf_sleepable_structops_drop_cancels_invocation() -> TestResult {
-    let cap = Cap::<IdleGovInstall, Grant>::bootstrap();
+    let cap = Cap::<IdleGovInstall, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let programs = match BpfSleepableDemoPrograms::new()
         .compute(load_cap(), sleepable_program("sleepable_cancel", 7))
     {
@@ -925,7 +937,8 @@ kernel_test_in!(
 );
 
 fn smoke_bpf_sleepable_structops_validates_before_return() -> TestResult {
-    let cap = Cap::<IdleGovInstall, Grant>::bootstrap();
+    let cap = Cap::<IdleGovInstall, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let programs = match BpfSleepableDemoPrograms::new()
         .compute(load_cap(), sleepable_program("sleepable_invalid", 12))
     {
@@ -1008,7 +1021,8 @@ fn smoke_bpf_mixed_structops_dispatches_each_context() -> TestResult {
         Ok(programs) => programs,
         Err(_) => return TestResult::Fail("mixed sleepable method-specific load was rejected"),
     };
-    let cap = Cap::<IdleGovInstall, Grant>::bootstrap();
+    let cap = Cap::<IdleGovInstall, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let link = match install_bpf_mixed_demo(&cap, programs) {
         Ok(link) => link,
         Err(_) => return TestResult::Fail("mixed target failed to install"),

@@ -71,7 +71,8 @@ fn engine(replies: &[Option<(u32, u32)>]) -> Engine<Fake> {
             smn_flags: FIRMWARE_FLAGS_INTERRUPTS_ENABLED,
             smn_reads: Vec::new(),
         },
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         mp1_base: MP1_BASE,
         hung: false,
         versions: None,

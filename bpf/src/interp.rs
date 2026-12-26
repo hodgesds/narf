@@ -352,6 +352,8 @@ where
     insns: &'a [Insn],
     ctx: [u64; MAX_HOOK_CTX_WORDS],
     ctx_len: usize,
+    /// The context instead of `ctx`, for a longer one ([`Vm::with_wide_ctx`]).
+    wide_ctx: Option<&'a [u64]>,
     stack: S,
     /// The run is an SK_MSG verdict over [`Self::packet_region`]
     /// ([`Vm::with_sk_msg`]), the one case in which the message intrinsics
@@ -497,6 +499,7 @@ impl<'a, S: VmStack> Vm<'a, S> {
             insns,
             ctx: wide,
             ctx_len: ctx_len.min(MAX_CTX_WORDS),
+            wide_ctx: None,
             stack,
             sk_msg: false,
             frames: [Frame::default(); MAX_CALL_FRAMES],
@@ -556,6 +559,14 @@ impl<'a, S: VmStack> Vm<'a, S> {
     pub fn with_hook_ctx(mut self, ctx: [u64; MAX_HOOK_CTX_WORDS], len: usize) -> Self {
         self.ctx = ctx;
         self.ctx_len = len.min(MAX_HOOK_CTX_WORDS);
+        self
+    }
+
+    /// Replace the context with the words of `ctx`, of any number. No intrinsic
+    /// can change them.
+    #[must_use]
+    pub fn with_wide_ctx(mut self, ctx: &'a [u64]) -> Self {
+        self.wide_ctx = Some(ctx);
         self
     }
 
@@ -826,6 +837,57 @@ impl<'a, S: VmStack> Vm<'a, S> {
         Ok(r as u64)
     }
 
+    /// `bpf_perf_event_output(ctx, map, flags, data, size)` with the packet at
+    /// hand ([`crate::perf::output_with_packet`]).
+    fn packet_output(&mut self, at: u32) -> Result<u64, Trap> {
+        use narf_net::bypass::xdp_buff as xb;
+        let [handle, flags, data, len] = [self.regs[2], self.regs[3], self.regs[4], self.regs[5]];
+        let len = usize::try_from(len).unwrap_or(usize::MAX);
+        let range = if len == 0 {
+            Some((0, 0))
+        } else {
+            self.stack_range(data, len)
+        };
+        let (lo, hi) = range.ok_or(Trap::BadAccess {
+            at,
+            addr: data,
+            len,
+        })?;
+        let Some(map) = self.map_from_addr(handle).cloned() else {
+            return Err(Trap::UnresolvedMap { at });
+        };
+        let mut nothing = [0u8; 0];
+        let region: &mut [u8] = match self.packet_region.as_deref_mut() {
+            Some(region) => region,
+            None => &mut nothing,
+        };
+        let base = region.as_ptr() as u64;
+        let place = |address: u64| {
+            address
+                .checked_sub(base)
+                .and_then(|offset| usize::try_from(offset).ok())
+                .filter(|&offset| offset <= region.len())
+        };
+        let (start, end) = match (place(self.ctx[0]), place(self.ctx[1])) {
+            (Some(start), Some(end)) if start <= end => (start, end),
+            _ => (0, 0),
+        };
+        let mut none = xb::NoFrags;
+        let frags: &mut dyn xb::XdpFragOps = match self.xdp_frags.as_deref_mut() {
+            Some(frags) => frags,
+            None => &mut none,
+        };
+        let size = xb::xdp_buff_len(start, end, frags);
+        let result = crate::perf::output_with_packet(
+            &map,
+            flags,
+            &self.stack.bytes_mut()[lo..hi],
+            size,
+            &mut |to| xb::xdp_load_bytes(region, start, end, frags, 0, to) == 0,
+        );
+        Ok(result as u64)
+    }
+
     /// The `bpf_xdp_metadata_rx_*` intrinsics: the driver's answer
     /// ([`Vm::with_xdp_meta`]) written to the program's stack outputs (R2,
     /// and R3 for the two-output kfuncs), or `-EOPNOTSUPP` / `-ENODATA` with
@@ -914,12 +976,13 @@ impl<'a, S: VmStack> Vm<'a, S> {
         // bounds. That is a kernel panic in the layer `crate::provisional`
         // nominates as the reason the runtime is safe when the verifier is
         // wrong, so it has to be the layer that cannot itself be broken.
-        let ctx_limit = CTX_REGION.checked_add((self.ctx_len as u64) * 8);
+        let words = self.wide_ctx.unwrap_or(&self.ctx[..self.ctx_len]);
+        let ctx_limit = CTX_REGION.checked_add((words.len() as u64) * 8);
         let end = addr.checked_add(len as u64);
         if let (Some(limit), Some(end)) = (ctx_limit, end) {
             if addr >= CTX_REGION && end <= limit {
                 let off = (addr - CTX_REGION) as usize;
-                let word = self.ctx[off / 8];
+                let word = words[off / 8];
                 let shift = (off % 8) * 8;
                 let raw = word >> shift;
                 return Ok(widen(raw, size, signed));
@@ -1762,6 +1825,14 @@ impl<'a, S: VmStack> Vm<'a, S> {
                 &mut self.ctx,
                 args,
             );
+            self.regs[1..6].fill(0);
+            return Ok(());
+        }
+        // `bpf_perf_event_output` of a program with a packet, which it may ask
+        // to add to its data. The JIT is refused for these, at load. An SK_MSG
+        // program has a message instead, and the plain call.
+        if id == crate::perf::OUTPUT_ID && self.packet_region.is_some() && !self.sk_msg {
+            self.regs[0] = self.packet_output(at)?;
             self.regs[1..6].fill(0);
             return Ok(());
         }

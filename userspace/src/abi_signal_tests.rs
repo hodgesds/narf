@@ -846,6 +846,96 @@ fn smoke_abi_signal_rt_sigaction_neg() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_signal_rt_sigaction_neg);
 
+/// `signal_delivered`: a handler runs with its `sa_mask` blocked, and with its
+/// own signal unless SA_NODEFER is set. `oldact` reports the mask, without
+/// SIGKILL and SIGSTOP (`do_sigaction`), and what a one-shot handler or a
+/// SIG_DFL has besides its handler.
+fn smoke_abi_signal_handler_mask() -> TestResult {
+    struct Frame(SyscallArgs);
+    impl TrapContext for Frame {
+        fn args(&self) -> &SyscallArgs {
+            &self.0
+        }
+        fn set_return(&mut self, _: SyscallReturn) {}
+        fn user_rsp(&self) -> u64 {
+            0
+        }
+        fn rip(&self) -> u64 {
+            0
+        }
+        fn set_rip(&mut self, _: u64) {}
+        fn redirect_to_kernel(&mut self, _: u64, _: u64) -> bool {
+            false
+        }
+        fn returning_to_user(&self) -> bool {
+            true
+        }
+        fn deliver_signal(&mut self, _: &crate::SigDeliveryParams) -> bool {
+            true
+        }
+    }
+    const SIGUSR1: u32 = 10;
+    const HANDLER: u64 = 0x40_0000;
+    // handler, flags, restorer, mask
+    type Action = [u64; 4];
+    let bit = crate::handlers::sig_bit;
+    let install = |action: Action| {
+        let args = a3(u64::from(SIGUSR1), action.as_ptr() as u64, 0, 8);
+        call(Syscall::RtSigaction.raw(), args) == Some(0)
+    };
+    let installed = || {
+        let mut old: Action = [u64::MAX; 4];
+        let args = a3(u64::from(SIGUSR1), 0, old.as_mut_ptr() as u64, 8);
+        (call(Syscall::RtSigaction.raw(), args) == Some(0)).then_some(old)
+    };
+    let mask_in_handler = || {
+        crate::handlers::set_signal_mask_for_task(FAKE_TASK, bit(15));
+        let source = crate::handlers::shared_pending_key(FAKE_TASK);
+        crate::handlers::__test_queue_signal(source, SIGUSR1, 0, 0, 1)?;
+        crate::default_signal_delivery(
+            &mut Frame(SyscallArgs::default()),
+            crate::handlers::SYSCALL_NUM_NONE,
+        )
+        .then(|| crate::signal_mask_of(FAKE_TASK))
+    };
+    with_setup(|| {
+        let wanted = bit(12) | bit(64);
+        if !install([HANDLER, 0, 0, wanted | bit(9) | bit(19)]) {
+            return Err("rt_sigaction with a mask failed");
+        }
+        if installed() != Some([HANDLER, 0, 0, wanted]) {
+            return Err("oldact does not report the mask without SIGKILL and SIGSTOP");
+        }
+        // SA_UNSUPPORTED, which no kernel ever has.
+        if !install([HANDLER, 0x400, 0, wanted]) || installed() != Some([HANDLER, 0, 0, wanted]) {
+            return Err("oldact claims a flag that the kernel does not know");
+        }
+        if mask_in_handler() != Some(bit(15) | wanted | bit(SIGUSR1)) {
+            return Err("the handler does not run with sa_mask and its signal blocked");
+        }
+        let nodefer = u64::from(crate::SA_NODEFER);
+        if !install([HANDLER, nodefer, 0, wanted]) || mask_in_handler() != Some(bit(15) | wanted) {
+            return Err("SA_NODEFER did not leave sa_mask alone blocked");
+        }
+        let oneshot = u64::from(crate::SA_RESETHAND);
+        if !install([HANDLER, oneshot, 0, wanted]) || mask_in_handler().is_none() {
+            return Err("a one-shot handler was not delivered");
+        }
+        if installed() != Some([0, oneshot, 0, wanted]) {
+            return Err("a one-shot handler that ran left more or less than SIG_DFL");
+        }
+        if crate::handlers::sigaction_lookup(FAKE_TASK, SIGUSR1 as usize).is_some() {
+            return Err("a one-shot handler stayed installed");
+        }
+        crate::handlers::sigaction_exec_reset(FAKE_TASK);
+        if installed() != Some([0; 4]) {
+            return Err("an exec kept the flags or the mask");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_signal_handler_mask);
+
 // ── Sigaction ───────────────────────────────────────────────────────
 // sys_sigaction(sig, handler, oldout, flags): sig==0 || sig>=NSIG → -EINVAL;
 // SIGKILL(9)/SIGSTOP(19) → -EINVAL (uncatchable); else stores handler +
@@ -1224,22 +1314,46 @@ kernel_test_in!(
 );
 
 // ── Signalfd ────────────────────────────────────────────────────────
-// sys_signalfd(fd, mask, sizemask, flags): fd<0 → create a new
-// SignalFdFile, install into the fd table, return the new fd. fd>=0
-// referencing a non-signalfd fd → ok(-1).
-
 fn smoke_abi_signal_signalfd_pos() -> TestResult {
     with_setup(|| {
-        // fd_arg = -1 (create), mask_ptr = 0 → mask 0, flags 0.
-        // Returns a freshly installed non-negative fd.
-        let r = call(Syscall::Signalfd.raw(), a3((-1i64) as u64, 0, 8, 0));
-        match r {
-            Some(fd) if fd >= 0 => Ok(()),
-            _ => Err("signalfd(-1, NULL, 8, 0) should return a new fd >= 0"),
+        let mask = u64::MAX;
+        let nr = Syscall::Signalfd.raw();
+        let fd = call(nr, a3(u64::MAX, &mask as *const u64 as u64, 8, 0))
+            .filter(|fd| *fd >= 0)
+            .ok_or("signalfd4 with a full mask failed")? as u64;
+        let file = crate::handlers::signalfd_arc_from_fd(FAKE_TASK, fd as u32)
+            .ok_or("missing signalfd")?;
+        let unblockable = (1 << (9 - 1)) | (1 << (19 - 1));
+        if file.mask() != mask & !unblockable {
+            return Err("signalfd accepted SIGKILL or SIGSTOP");
         }
+        let empty = 0u64;
+        if call(nr, a3(fd, &empty as *const u64 as u64, 8, 0)) != Some(fd as i64)
+            || file.mask() != 0
+        {
+            return Err("signalfd4 did not replace the mask in place");
+        }
+        Ok(())
     })
 }
-kernel_test_in!("syscall_abi", smoke_abi_signal_signalfd_pos);
+kernel_test_in!("syscall_abi/signalfd", smoke_abi_signal_signalfd_pos);
+
+#[cfg(target_arch = "x86_64")]
+fn smoke_abi_signal_signalfd_three_arguments() -> TestResult {
+    with_setup(|| {
+        let mask = 0u64;
+        let args = a3(u64::MAX, &mask as *const u64 as u64, 8, 0x8888);
+        if !matches!(call(282, args), Some(fd) if fd >= 0) || call(289, args) != Some(EINVAL) {
+            return Err("only signalfd4 may read the flags register");
+        }
+        Ok(())
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "syscall_abi/signalfd",
+    smoke_abi_signal_signalfd_three_arguments
+);
 
 // A signal sent by kill(2) must carry the SENDER's pid in the receiver's
 // namespace — Linux fills si_pid = task_tgid_nr_ns(current, receiver_ns) at
@@ -1434,14 +1548,18 @@ fn smoke_abi_signal_signalfd_neg() -> TestResult {
         // fd 0 is open (stdio) but is not a signalfd, so `do_signalfd4`'s
         // `if (fd_file(f)->f_op != &signalfd_fops) return -EINVAL;` applies.
         // A CLOSED descriptor takes the -EBADF arm above it instead.
-        let r = call(Syscall::Signalfd.raw(), a3(0, 0, 8, 0));
+        let mask = 0u64;
+        let r = call(
+            Syscall::Signalfd.raw(),
+            a3(0, &mask as *const u64 as u64, 8, 0),
+        );
         if r != Some(EINVAL) {
             return Err("signalfd on a non-signalfd fd should return -EINVAL");
         }
         Ok(())
     })
 }
-kernel_test_in!("syscall_abi", smoke_abi_signal_signalfd_neg);
+kernel_test_in!("syscall_abi/signalfd", smoke_abi_signal_signalfd_neg);
 
 fn smoke_abi_signal_signalfd_flags_and_sizemask_einval() -> TestResult {
     with_setup(|| {
@@ -1451,17 +1569,23 @@ fn smoke_abi_signal_signalfd_flags_and_sizemask_einval() -> TestResult {
             return Err("signalfd with invalid sizemask should return -EINVAL");
         }
 
-        // 2. Invalid flags -> -EINVAL (-22).
-        let r2 = call(Syscall::Signalfd.raw(), a3((-1i64) as u64, 0, 8, 0x8888));
-        if r2 != Some(EINVAL) {
-            return Err("signalfd with invalid flags should return -EINVAL");
+        let nr = Syscall::Signalfd.raw();
+        if call(nr, a3(u64::MAX, 0, 8, 0x8888)) != Some(EFAULT) {
+            return Err("copying the mask must precede checking flags");
         }
-
+        let mask = 0u64;
+        let ptr = &mask as *const u64 as u64;
+        if call(nr, a3(u64::MAX, ptr, 8, 0x8888)) != Some(EINVAL) {
+            return Err("signalfd4 with invalid flags should return -EINVAL");
+        }
+        if call(nr, a3(-2i64 as u64, ptr, 8, 0)) != Some(EBADF) {
+            return Err("only fd -1 may allocate a signalfd");
+        }
         Ok(())
     })
 }
 kernel_test_in!(
-    "syscall_abi",
+    "syscall_abi/signalfd",
     smoke_abi_signal_signalfd_flags_and_sizemask_einval
 );
 

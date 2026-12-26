@@ -1067,6 +1067,12 @@ pub fn alloc(layout: Layout) -> Result<NonNull<u8>, SlabError> {
             return Ok(p);
         }
     }
+    alloc_shared(layout)
+}
+
+/// [`alloc`] from the shared heap, whatever domain is current. The layout's
+/// alignment is at most a page.
+pub(crate) fn alloc_shared(layout: Layout) -> Result<NonNull<u8>, SlabError> {
     let need = layout.size().max(layout.align()).max(MIN_BLOCK);
     let class = class_for(need);
     match class {

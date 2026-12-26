@@ -1718,6 +1718,10 @@ pub fn init_per_task_state() {
     // `queues/rx-<n>/rps_*` and `net.core.rps_sock_flow_entries`; same
     // reasoning as the UTS hooks above.
     crate::rps_files::install();
+    // What BPF programs do with perf events; same reasoning.
+    crate::perf_event::install_bpf_ops();
+    // `net.ipv4.ip_local_port_range` and its like; same reasoning.
+    crate::local_port_files::install();
     // `no_file_caps` and `/sys/kernel/fscaps`; same reasoning.
     crate::file_caps::install();
     // `/proc/net/vlan` (8021q's `vlan_proc_init`); same reasoning.
@@ -1737,6 +1741,8 @@ pub fn init_per_task_state() {
     // `net.ipv4.ping_group_range`, whose groups the caller's user namespace
     // numbers.
     crate::ping_group::install();
+    // `net.netfilter.nf_conntrack_*`, which each network namespace has its own of.
+    crate::conntrack_sysctl::install();
     // `/proc/narf/tasks`: scheduler tasks `/proc` does not list, and what
     // they still hold (see `narf_tasks_report`).
     narf_filesystem::procfs::register_proc("narf/tasks", Arc::new(NarfTasksFile));
@@ -2674,10 +2680,10 @@ fn open_impl_reserved(
     // O_TMPFILE: create an unnamed (nameless) regular inode inside the
     // directory named by `path`, and hand back a normal read/write fd to
     // it. The inode has no name until `linkat(fd, "", …, AT_EMPTY_PATH)`
-    // materialises it (see `sys_linkat`). It lives on the SAME tmpfs/memfs
-    // that backs the target directory, so `link_node` can file it in
+    // materialises it (see `sys_linkat`). It lives on the SAME filesystem
+    // as the target directory, so `link_node` can file it in
     // later. If the directory's filesystem can't hold such a node
-    // (`supports_tmpfile()` is false — ext2 / a read-only backing), report
+    // (`supports_tmpfile()` is false — FAT / a read-only backing), report
     // -EOPNOTSUPP so callers (systemd, Qt QSaveFile, libc tmpfile) fall
     // back to a named temp + rename. Linux ref: `vfs_tmpfile` →
     // `shmem_tmpfile`. `__O_TMPFILE` is set with O_DIRECTORY in the full
@@ -2898,7 +2904,10 @@ fn open_impl_reserved(
                             Some(file)
                         }
                         Err(error) => {
-                            if error.stops_lookup() {
+                            // A refusal is no miss either (`lookup_slow`).
+                            if error.stops_lookup()
+                                || error == narf_filesystem::FsError::PermissionDenied
+                            {
                                 walk_failure = Some(error);
                             }
                             None
@@ -5184,6 +5193,7 @@ pub mod linux_compat {
     pub const STATX_BASIC_STATS: u32 = 0x07ff;
     pub const STATX_BTIME: u32 = 0x0800;
     pub const STATX_MNT_ID: u32 = 0x1000;
+    pub const STATX_DIOALIGN: u32 = 0x2000;
 
     // Linux 6.6+ uses this attribute for the cheap mount-point probe that
     // systemd runs before attempting to mount its API filesystems.
@@ -5245,6 +5255,17 @@ pub fn __test_linux_stat_mtim(
     (out.st_mtim.tv_sec, out.st_mtim.tv_nsec)
 }
 
+/// `st_blksize`: the page size, but `io_min` for a block device
+/// (`bdev_statx`).
+#[inline(never)]
+fn stat_block_size<T: From<u16> + TryFrom<u32>>(kind: narf_filesystem::FileType, rdev: u64) -> T {
+    (kind == narf_filesystem::FileType::Block)
+        .then(|| narf_filesystem::block_node::limits_of(rdev))
+        .flatten()
+        .and_then(|limits| T::try_from(limits.io_min).ok())
+        .unwrap_or_else(|| T::from(4096u16))
+}
+
 fn linux_stat_from_fs(
     s: narf_filesystem::Stat,
     uid: u32,
@@ -5288,7 +5309,7 @@ fn linux_stat_from_fs(
         st_gid: gid_to_user(current_task_id(), gid),
         st_rdev: rdev,
         st_size: s.size as i64,
-        st_blksize: 4096,
+        st_blksize: stat_block_size(s.mode.file_type, rdev),
         st_blocks: s.blocks as i64,
         st_atim: timespec(atime),
         st_mtim: timespec(mtime),
@@ -5395,7 +5416,8 @@ fn stat_linux_common(ctx: &mut dyn TrapContext, path_ptr: u64, out_arg: u64, fol
         ctx.set_return(errno_ret(ENOENT));
         return;
     }
-    stat_linux_path(ctx, &raw, WalkStart::default(), out_arg, follow_final);
+    let start = WalkStart::default();
+    stat_linux_path(ctx, &raw, start, out_arg, follow_final, StatRequest::STAT);
 }
 
 /// `cp_new_stat` of an already-resolved file object.
@@ -5405,8 +5427,7 @@ fn stat_linux_ops(
     ops: &Arc<dyn narf_filesystem::FileOps>,
     out_ptr: *mut linux_compat::Stat,
 ) {
-    // `fuse_getattr`.
-    if let Err(errno) = attr_permission(&**ops) {
+    if let Err(errno) = getattr(&**ops, StatRequest::STAT) {
         ctx.set_return(errno_ret(errno));
         return;
     }
@@ -5440,6 +5461,7 @@ fn stat_linux_path(
     start: WalkStart,
     out_arg: u64,
     follow_final: bool,
+    request: StatRequest,
 ) {
     let out_ptr = out_arg as *mut linux_compat::Stat;
     let task = current_task_id();
@@ -5518,11 +5540,15 @@ fn stat_linux_path(
     // `/tmp`, …) rel is empty and `resolve(_, "")` rejects with
     // InvalidPath. busybox `ls /bin` lands here, so synthesise a
     // directory-shaped stat for the mount root.
-    // `fuse_getattr` refuses after the lookup.
-    let found = match stat_walked(&walked, follow_final) {
-        Ok((_, landing)) if landing.refused => Err(narf_filesystem::FsError::PermissionDenied),
-        found => found,
-    };
+    let found = stat_walked(&walked, follow_final, request);
+    // `fuse_getattr` refuses or fails after the lookup.
+    if let Ok((_, landing)) = &found {
+        let failed = landing.refused.then_some(EACCES).or(landing.failed);
+        if let Some(errno) = failed {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    }
     let (s, ino, rdev, uid, gid, attrs) = match found {
         Ok((tuple, _)) => tuple,
         Err(error) => {
@@ -8595,8 +8621,9 @@ impl CapCred {
         self.ns_capable(target, CAP_NET_ADMIN)
     }
 
+    /// `file_ns_capable` for the credential of a file's opener.
     #[cfg(feature = "container")]
-    fn ns_capable(self, target: &crate::namespaces::UserNamespace, cap: u32) -> bool {
+    pub(crate) fn ns_capable(self, target: &crate::namespaces::UserNamespace, cap: u32) -> bool {
         if u64::from(cap) > CAP_LAST_CAP {
             return false;
         }
@@ -8810,15 +8837,31 @@ pub(crate) enum SetnsVerdict {
 ///   own namespace to get them all back. The same goes for a caller whose
 ///   thread group is not empty, or whose `current->fs->users != 1`: the
 ///   capabilities are for its own root and working directory.
+///
+/// `new_user_ns` is the user namespace that the same call joins, which is then
+/// `nsset->cred->user_ns` for the other flavours.
+/// LINUX-GAP: with further namespaces, `mntns_install` looks at a copy of the
+/// root and working directory, and whoever shares them is taken along
+/// (`commit_nsset`). Here that is -EINVAL too: a root is known by its place in
+/// the mount namespace of its task, and the others stay in theirs.
 #[cfg(feature = "container")]
-pub(crate) fn setns_install_check(caller: u64, held: &crate::namespaces::HeldNs) -> SetnsVerdict {
+pub(crate) fn setns_install_check(
+    caller: u64,
+    held: &crate::namespaces::HeldNs,
+    new_user_ns: Option<&crate::namespaces::UserNamespace>,
+) -> SetnsVerdict {
     use crate::namespaces::HeldNs;
     // `timens_install`: `if (!current_is_single_threaded()) return -EUSERS;`
     if matches!(held, HeldNs::Time(_)) && !crate::time_ns::single_threaded(caller) {
         return SetnsVerdict::Eusers;
     }
-    // `ns_capable(nsset->cred->user_ns, CAP_SYS_ADMIN)` — the caller's own.
-    let own_admin = task_capable_in_own_ns(caller, CAP_SYS_ADMIN);
+    // `ns_capable(nsset->cred->user_ns, cap)` — the caller's own, or the one it
+    // joins.
+    let own = |cap| match new_user_ns {
+        Some(user_ns) => task_ns_capable(caller, user_ns, cap),
+        None => task_capable_in_own_ns(caller, cap),
+    };
+    let own_admin = own(CAP_SYS_ADMIN);
     // Authority over the namespace being joined. The `*Global` variants are
     // the initial namespaces, owned by the initial user namespace, so the
     // question there is the host one.
@@ -8872,7 +8915,7 @@ pub(crate) fn setns_install_check(caller: u64, held: &crate::namespaces::HeldNs)
 
     let extra = match held {
         // `!ns_capable(user_ns, CAP_SYS_CHROOT)` — mount only.
-        HeldNs::Mnt(_) => task_capable_in_own_ns(caller, CAP_SYS_CHROOT),
+        HeldNs::Mnt(_) => own(CAP_SYS_CHROOT),
         _ => true,
     };
     if target_admin && own_admin && extra {
@@ -10192,6 +10235,39 @@ pub(crate) fn swapfile_check(file: &dyn narf_filesystem::FileOps) -> Result<(), 
     Ok(())
 }
 
+/// `blkdev_dio_invalid`: an `O_DIRECT` transfer at `pos` of a block device
+/// starts at a logical block, moves whole blocks in every segment and has its
+/// memory aligned for the device, or it is -EINVAL. Only what lies on the
+/// device counts; a transfer past its end goes on to the answer for that.
+fn direct_io_check(
+    endpoint: &CopyFdEndpoint,
+    pos: u64,
+    segments: &[ImportedRwIovec],
+) -> Result<(), i64> {
+    if endpoint.status_flags & crate::fd::O_DIRECT == 0 {
+        return Ok(());
+    }
+    let Some(limits) = endpoint.ops.block_limits() else {
+        return Ok(());
+    };
+    let mut left = endpoint.ops.stat().size.saturating_sub(pos);
+    let aligned = |value: u64, to: u32| value % u64::from(to.max(1)) == 0;
+    if left != 0 && !aligned(pos, limits.logical) {
+        return Err(EINVAL);
+    }
+    for segment in segments {
+        let len = (segment.len as u64).min(left);
+        if len == 0 {
+            continue;
+        }
+        if !aligned(len, limits.logical) || !aligned(segment.base, limits.dma_align) {
+            return Err(EINVAL);
+        }
+        left -= len;
+    }
+    Ok(())
+}
+
 /// The inode flags `may_delete` looks at. `IS_SWAPFILE` refuses there just
 /// as `IS_IMMUTABLE` does.
 pub(crate) fn may_delete_flags(file: &dyn narf_filesystem::FileOps) -> u32 {
@@ -11392,6 +11468,13 @@ impl XattrTarget {
         }
     }
 
+    fn allow_utime(&self) -> u16 {
+        match self {
+            Self::File(file) => file.allow_utime(),
+            Self::Dir(dir) => dir.dir_allow_utime(),
+        }
+    }
+
     /// `(uid, gid, perms, is_dir)` — everything `xattr_permission` needs.
     fn meta(&self) -> (u32, u32, u16, bool) {
         match self {
@@ -11412,14 +11495,18 @@ impl XattrTarget {
     /// The filesystem's part of `notify_change` for a timestamp, with a
     /// positive errno. One that stores none keeps the lenient accept: the path
     /// was validated, and there is nothing to update.
-    fn set_times(
-        &self,
-        atime: Option<narf_filesystem::WallNs>,
-        mtime: Option<narf_filesystem::WallNs>,
-    ) -> Result<(), i64> {
+    fn set_times(&self, times: narf_filesystem::NewTimes) -> Result<(), i64> {
         let set = match self {
-            Self::File(file) => poll_blocking(file.set_times_async(atime, mtime)),
-            Self::Dir(dir) => poll_blocking(dir.set_dir_times_async(atime, mtime)),
+            Self::File(file) => {
+                // What was stored through a mapping before this moved mtime
+                // then (`file_update_time` in `page_mkwrite`), and must not
+                // when it is written back.
+                if times.mtime_ns.is_some() {
+                    crate::mapped_file::flush_file_for_read(file);
+                }
+                poll_blocking(file.set_new_times(times))
+            }
+            Self::Dir(dir) => poll_blocking(dir.set_new_dir_times(times)),
         };
         match set {
             Some(Ok(()) | Err(narf_filesystem::FsError::Unsupported)) => Ok(()),
@@ -12164,8 +12251,8 @@ fn xattr_remove_core(
 // scripts don't regress. tar -x, cp -p, and make's newer-than checks
 // are the consumers that need the real store.
 //
-// LINUX-GAP: that takes in FAT, FUSE and 9p, and devfs, sysfs and the other
-// kernel filesystems, which all keep the times they are given on Linux.
+// LINUX-GAP: that takes in devfs, sysfs and the other kernel filesystems, which
+// all keep the times they are given on Linux.
 
 /// Wall-clock now as ns since the epoch (the UTIME_NOW value).
 fn wall_now_ns() -> narf_filesystem::WallNs {
@@ -12183,20 +12270,22 @@ pub(crate) const UTIME_NOW: i64 = 0x3FFF_FFFF;
 pub(crate) const UTIME_OMIT: i64 = 0x3FFF_FFFE;
 
 /// What [`utimes_request`] makes of a [`UtimesSpec`].
-type UtimesRequest = (
-    Option<narf_filesystem::WallNs>,
-    Option<narf_filesystem::WallNs>,
-    bool,
-);
+type UtimesRequest = (narf_filesystem::NewTimes, bool);
 
-/// `fs/utimes.c::vfs_utimes`' reading of the times: `(atime, mtime,
-/// touch)`, with `None` for an omitted slot. `touch` is Linux's ATTR_TOUCH
+/// `fs/utimes.c::vfs_utimes`' reading of the times, and whether it is a
+/// `touch`. That is Linux's ATTR_TOUCH
 /// — times NULL, or both UTIME_NOW — which is the only form a non-owner
 /// with write permission may use. Returns a negative errno.
 fn utimes_request(times: UtimesSpec) -> Result<UtimesRequest, i64> {
     let now = wall_now_ns();
+    let touch = narf_filesystem::NewTimes {
+        atime_ns: Some(now),
+        mtime_ns: Some(now),
+        atime_now: true,
+        mtime_now: true,
+    };
     let Some(t) = times else {
-        return Ok((Some(now), Some(now), true));
+        return Ok((touch, true));
     };
     // `nsec_valid`: UTIME_NOW / UTIME_OMIT, or 0..=999_999_999.
     let nsec_valid = |n: i64| n == UTIME_NOW || n == UTIME_OMIT || (0..1_000_000_000).contains(&n);
@@ -12206,14 +12295,20 @@ fn utimes_request(times: UtimesSpec) -> Result<UtimesRequest, i64> {
     // "if (times && times[0].tv_nsec == UTIME_NOW && times[1].tv_nsec ==
     // UTIME_NOW) times = NULL;"
     if t[0].1 == UTIME_NOW && t[1].1 == UTIME_NOW {
-        return Ok((Some(now), Some(now), true));
+        return Ok((touch, true));
     }
     let slot = |(sec, nsec): (i64, i64)| match nsec {
         UTIME_OMIT => None,
         UTIME_NOW => Some(now),
         n => Some(narf_filesystem::wall_ns(sec, n as u32)),
     };
-    Ok((slot(t[0]), slot(t[1]), false))
+    let times = narf_filesystem::NewTimes {
+        atime_ns: slot(t[0]),
+        mtime_ns: slot(t[1]),
+        atime_now: t[0].1 == UTIME_NOW,
+        mtime_now: t[1].1 == UTIME_NOW,
+    };
+    Ok((times, false))
 }
 
 /// `fs/attr.c::may_setattr` + `setattr_prepare` for a timestamp change.
@@ -12247,7 +12342,13 @@ fn utimes_permission(target: &XattrTarget, touch: bool, task: u64) -> Result<(),
         if narf_filesystem::has_unmapped_id((uid, gid)) {
             return Err(-EOVERFLOW);
         }
-        return if forced || inode_owner_or_capable(task, uid, gid) {
+        // `fat_allow_set_time`: with `allow_utime`, those who do not own the
+        // file may do this as well.
+        let mut others = target.allow_utime();
+        if others != 0 && accessor_for_inode(task, uid, gid).in_group(gid) {
+            others >>= 3;
+        }
+        return if forced || inode_owner_or_capable(task, uid, gid) || others & 0o2 != 0 {
             Ok(())
         } else {
             Err(-EPERM)
@@ -12401,7 +12502,7 @@ pub(crate) fn do_utimes(
             return;
         }
     }
-    let (atime, mtime, touch) = match utimes_request(times) {
+    let (new_times, touch) = match utimes_request(times) {
         Ok(req) => req,
         Err(errno) => {
             ctx.set_return(SyscallReturn::ok(errno as u64));
@@ -12423,7 +12524,7 @@ pub(crate) fn do_utimes(
                 return;
             }
         }
-        if let Err(errno) = target.set_times(atime, mtime) {
+        if let Err(errno) = target.set_times(new_times) {
             ctx.set_return(errno_ret(errno));
             return;
         }
@@ -12460,7 +12561,7 @@ fn utimes_fd(
     ),
     times: UtimesSpec,
 ) {
-    let (atime, mtime, touch) = match utimes_request(times) {
+    let (new_times, touch) = match utimes_request(times) {
         Ok(req) => req,
         Err(errno) => {
             ctx.set_return(SyscallReturn::ok(errno as u64));
@@ -12479,7 +12580,7 @@ fn utimes_fd(
             return;
         }
     }
-    if let Err(errno) = target.set_times(atime, mtime) {
+    if let Err(errno) = target.set_times(new_times) {
         ctx.set_return(errno_ret(errno));
         return;
     }
@@ -12645,7 +12746,7 @@ const MPOL_F_MEMS_ALLOWED: u32 = 1 << 2; // return the allowed-nodes mask
 
 /// One stored policy: mode (with flags), first-word nodemask, and optional
 /// BIND distance anchor installed by set_mempolicy_home_node(2).
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 struct StoredPolicy {
     mode: u32,
     nodemask: u64,
@@ -12682,8 +12783,7 @@ static MEMPOLICY_TABLE: narf_lib::sync::IrqSafeSpinLock<
     Option<alloc::collections::BTreeMap<u64, StoredPolicy>>,
 > = narf_lib::sync::IrqSafeSpinLock::new(None);
 
-/// Range policies (mbind), keyed by ADDRESS-SPACE identity; each entry
-/// covers `[start, start+len)`.
+/// Range policies (mbind), keyed by ADDRESS-SPACE identity.
 ///
 /// Linux keeps these in `vma->vm_policy` (`mm/mempolicy.c:1029`), which
 /// lives in `mm_struct`. `CLONE_VM` shares that mm outright
@@ -12696,10 +12796,10 @@ static MEMPOLICY_TABLE: narf_lib::sync::IrqSafeSpinLock<
 /// Contrast `MEMPOLICY_TABLE`, which is correctly per-task: `set_mempolicy`
 /// writes `current->mempolicy` (`mm/mempolicy.c:1091-1092`) and every clone
 /// takes its own copy (`kernel/fork.c:2156`).
-#[allow(clippy::type_complexity)]
 static MBIND_TABLE: narf_lib::sync::IrqSafeSpinLock<
-    Option<alloc::collections::BTreeMap<u64, alloc::vec::Vec<(u64, u64, StoredPolicy)>>>,
+    Option<alloc::collections::BTreeMap<u64, MbindRanges>>,
 > = narf_lib::sync::IrqSafeSpinLock::new(None);
+type MbindRanges = crate::range_map::RangeMap<StoredPolicy>;
 
 /// Monotonic fault-path gate. False proves both policy tables have always been
 /// empty/default, letting ordinary anonymous faults avoid two IRQ-safe global
@@ -13198,23 +13298,19 @@ fn mbind_scope() -> u64 {
 /// `CLONE_VM` does not come through here: it shares the parent's address
 /// space outright (`kernel/fork.c:1579`), so it shares the ranges already,
 /// which is exactly why they are keyed by address space rather than task.
-pub(crate) fn fork_address_space_mbind_ranges(parent_id: u64, child_id: u64) {
-    if parent_id == child_id || !custom_mempolicy_possible() {
-        return;
+///
+/// `withheld` are the mappings the child does not get: `dup_mmap` duplicates
+/// no `VM_DONTCOPY` VMA, so no policy of one. Memory's fork hook calls this
+/// under the parent's VMA transaction.
+pub(crate) fn fork_address_space_mbind_ranges(
+    parent_id: u64,
+    child_id: u64,
+    withheld: &[(u64, u64)],
+) -> Result<(), crate::range_map::RangeMapFull> {
+    if !custom_mempolicy_possible() {
+        return Ok(());
     }
-    // `dup_mmap` duplicates no `VM_DONTCOPY` VMA, so no policy of one.
-    let dont_copy = crate::mapped_file::dont_copy_ranges(parent_id);
-    let mut table = MBIND_TABLE.lock();
-    let Some(map) = table.as_mut() else {
-        return;
-    };
-    let Some(mut inherited) = map.get(&parent_id).cloned() else {
-        return;
-    };
-    for (base, len) in dont_copy {
-        mbind_remove_range(&mut inherited, base, base.saturating_add(len));
-    }
-    map.insert(child_id, inherited);
+    crate::range_map::fork(&MBIND_TABLE, parent_id, child_id, withheld)
 }
 
 /// Copy the parent's interleave cursor to a new child.
@@ -13542,7 +13638,7 @@ pub fn __test_mbind_policy_at(scope: u64, at: u64) -> Option<(u32, u64)> {
         .lock()
         .as_ref()
         .and_then(|m| m.get(&scope))
-        .and_then(|ranges| mbind_policy_at(ranges, at))
+        .and_then(|ranges| ranges.at(at))
         .map(|policy| (policy.mode, policy.nodemask))
 }
 
@@ -13621,42 +13717,6 @@ fn mpol_equal(a: Option<StoredPolicy>, b: Option<StoredPolicy>, allowed: u64) ->
     mode(a) == narf_memory::MPOL_LOCAL || nodes(a) == nodes(b)
 }
 
-/// The range policy at `at` in `ranges`.
-fn mbind_policy_at(ranges: &[(u64, u64, StoredPolicy)], at: u64) -> Option<StoredPolicy> {
-    ranges
-        .iter()
-        .find(|&&(start, len, _)| at >= start && at - start < len)
-        .map(|&(_, _, policy)| policy)
-}
-
-/// Take `[start, end)` out of `ranges`, cutting the entries it overlaps.
-fn mbind_remove_range(
-    ranges: &mut alloc::vec::Vec<(u64, u64, StoredPolicy)>,
-    start: u64,
-    end: u64,
-) {
-    if !ranges
-        .iter()
-        .any(|&(range_start, len, _)| range_start < end && start < range_start.saturating_add(len))
-    {
-        return;
-    }
-    let old = core::mem::take(ranges);
-    for (range_start, len, policy) in old {
-        let range_end = range_start.saturating_add(len);
-        if range_start >= end || range_end <= start {
-            ranges.push((range_start, len, policy));
-            continue;
-        }
-        if range_start < start {
-            ranges.push((range_start, start - range_start, policy));
-        }
-        if range_end > end {
-            ranges.push((end, range_end - end, policy));
-        }
-    }
-}
-
 /// A VMA's policy goes with it (`vma_close` → `mpol_put`), and a new VMA has
 /// none: drop the range policies of `[base, base + len)` of an address space
 /// after an unmap, a replacing `MAP_FIXED` or `SHM_REMAP` mapping, or a new
@@ -13670,7 +13730,7 @@ pub(crate) fn drop_mbind_range(address_space_id: u64, base: u64, len: u64) {
         .as_mut()
         .and_then(|m| m.get_mut(&address_space_id))
     {
-        mbind_remove_range(ranges, base, base.saturating_add(len));
+        ranges.remove(base, base.saturating_add(len));
     }
 }
 
@@ -13683,7 +13743,8 @@ pub(crate) fn drop_mbind_range(address_space_id: u64, base: u64, len: u64) {
 /// whatever the destination had (`do_munmap` of a `MREMAP_FIXED` target),
 /// and drops the source's unless `MREMAP_DONTUNMAP` keeps the source VMA or
 /// `old_len == 0` duplicated a shared one. The caller holds the VMA
-/// transaction.
+/// transaction. A policy that has no room at its new place
+/// ([`crate::range_map::RangeMapFull`]) is not there.
 pub(crate) fn mremap_mbind_ranges(
     address_space_id: u64,
     old_addr: u64,
@@ -13702,52 +13763,48 @@ pub(crate) fn mremap_mbind_ranges(
     let old_end = old_addr.saturating_add(old_len);
     // The policy of the VMA's last byte, which a grown VMA extends; that of
     // the VMA at `old_addr` for a duplicated shared mapping.
-    let tail = mbind_policy_at(ranges, old_end.saturating_sub(1).max(old_addr));
+    let tail = ranges.at(old_end.saturating_sub(1).max(old_addr));
     if destination == old_addr {
         if new_len < old_len {
-            mbind_remove_range(ranges, old_addr + new_len, old_end);
+            ranges.remove(old_addr + new_len, old_end);
         } else if new_len > old_len {
-            mbind_remove_range(ranges, old_end, old_addr + new_len);
+            ranges.remove(old_end, old_addr + new_len);
             if let Some(policy) = tail {
-                ranges.push((old_end, new_len - old_len, policy));
+                let _ = ranges.set(old_end, old_addr + new_len, policy);
             }
         }
-    } else {
-        let kept = old_len.min(new_len);
-        let copied: alloc::vec::Vec<_> = ranges
-            .iter()
-            .filter_map(|&(start, len, policy)| {
-                let from = start.max(old_addr);
-                let to = start.saturating_add(len).min(old_addr + kept);
-                (from < to).then(|| (destination + (from - old_addr), to - from, policy))
-            })
-            .collect();
-        if !keep_source && old_len != 0 {
-            mbind_remove_range(ranges, old_addr, old_end);
-        }
-        mbind_remove_range(ranges, destination, destination.saturating_add(new_len));
-        ranges.extend(copied);
-        if new_len > kept {
-            if let Some(policy) = tail {
-                ranges.push((destination + kept, new_len - kept, policy));
-            }
-        }
+        return;
     }
-    ranges.sort_by_key(|&(start, _, _)| start);
+    let kept = old_len.min(new_len);
+    let source = ranges.overlapping(old_addr, old_addr + kept);
+    let mut copied = alloc::vec::Vec::new();
+    if copied.try_reserve_exact(source.len()).is_ok() {
+        copied.extend(source.iter().map(|&(start, end, policy)| {
+            let from = start.max(old_addr) - old_addr;
+            let to = end.min(old_addr + kept) - old_addr;
+            (destination + from, destination + to, policy)
+        }));
+    }
+    if !keep_source && old_len != 0 {
+        ranges.remove(old_addr, old_end);
+    }
+    ranges.remove(destination, destination.saturating_add(new_len));
+    let _ = ranges.add(copied);
+    if let Some(policy) = tail.filter(|_| new_len > kept) {
+        let _ = ranges.set(destination + kept, destination + new_len, policy);
+    }
 }
 
-/// A stack grew from `bottom` down to `new_bottom`: the policy of its lowest VMA
-/// grows with it (`expand_downwards` only moves `vm_start`).
-fn mbind_stack_grew(space: u64, bottom: u64, new_bottom: u64) {
+/// A stack grew from `bottom` down to `new_bottom`: the policy and the seal of
+/// its lowest VMA grow with it (`expand_downwards` only moves `vm_start`).
+fn stack_grew(space: u64, bottom: u64, new_bottom: u64) {
+    handler_sys_mseal::stack_seal_grew(space, bottom, new_bottom);
     if !custom_mempolicy_possible() {
         return;
     }
     let mut table = MBIND_TABLE.lock();
-    let ranges = table.as_mut().and_then(|spaces| spaces.get_mut(&space));
-    let lowest = ranges.and_then(|ranges| ranges.iter_mut().find(|range| range.0 == bottom));
-    if let Some((start, len, _)) = lowest {
-        *start = new_bottom;
-        *len += bottom - new_bottom;
+    if let Some(ranges) = table.as_mut().and_then(|spaces| spaces.get_mut(&space)) {
+        ranges.grow_down(bottom, new_bottom);
     }
 }
 
@@ -13792,7 +13849,7 @@ fn vma_policy_in(scope: u64, va: u64) -> Option<StoredPolicy> {
         .lock()
         .as_ref()
         .and_then(|m| m.get(&scope))
-        .and_then(|ranges| mbind_policy_at(ranges, va))
+        .and_then(|ranges| ranges.at(va))
 }
 
 /// `current->mempolicy` of `task`, the default policy when it has none.
@@ -13802,6 +13859,22 @@ fn task_policy(task: u64) -> StoredPolicy {
         .as_ref()
         .and_then(|m| m.get(&task).copied())
         .unwrap_or(StoredPolicy::DEFAULT)
+}
+
+/// The nodes that an `MPOL_BIND` policy of `task` itself keeps it to; `None` without
+/// such a policy (`mempolicy_in_oom_domain`).
+pub(crate) fn bound_nodes(task: u64) -> Option<u64> {
+    if !custom_mempolicy_possible() {
+        return None;
+    }
+    let policy = task_policy(task);
+    (policy.mode & !MPOL_MODE_FLAGS == narf_memory::MPOL_BIND)
+        .then(|| mpol_effective_nodemask(policy, online_mems_allowed(task)))
+}
+
+/// The nodes that the cpuset of `task` gives it (`cpuset_mems_allowed`).
+pub(crate) fn cpuset_nodes(task: u64) -> u64 {
+    narf_scheduler::task_mems_allowed(task)
 }
 
 /// The node a `FUTEX2_MPOL` futex hashes to, or `FUTEX_NO_NODE` (-1).
@@ -13833,14 +13906,7 @@ fn futex_mpol_node(va: u64) -> i32 {
         let Some(ranges) = table.as_ref().and_then(|m| m.get(&scope)) else {
             return FUTEX_NO_NODE;
         };
-        let mut found = None;
-        for &(start, len, pol) in ranges.iter() {
-            if va >= start && va < start.saturating_add(len) {
-                found = Some(pol);
-                break;
-            }
-        }
-        match found {
+        match ranges.at(va) {
             Some(p) => p,
             None => return FUTEX_NO_NODE,
         }
@@ -13932,7 +13998,7 @@ fn allocation_policy(of: narf_memory::PolicyOf) -> narf_memory::Mempolicy {
 /// make a policy.
 pub fn install_mempolicy_hooks() {
     narf_memory::install_policy_hook(allocation_policy);
-    narf_memory::install_stack_growth_hook(mbind_stack_grew);
+    narf_memory::install_stack_growth_hook(stack_grew);
     narf_memory::hugetlb::install_policy_nodes_hook(hugetlb_policy_nodes);
 }
 
@@ -14606,6 +14672,7 @@ fn transfer_iovecs_at(
         count
     };
     let start = off;
+    direct_io_check(endpoint, off, iovecs)?;
     let mut pending: alloc::vec::Vec<ImportedRwIovec> = alloc::vec::Vec::new();
     let mut staged = 0usize;
     'stage: for iovec in iovecs {
@@ -16927,16 +16994,6 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     if flags & CLONE_VFORK != 0 {
         vfork_wait_register(child_visible_pid, parent_pid);
     }
-    // Publish the remaining per-mm compatibility state before the child
-    // becomes runnable. File/device VMA owners were already cloned atomically
-    // by memory's fork hook while the parent VMA transaction was held.
-    if !share_vm {
-        // A child with its OWN mm carries copies of the parent's mbind range
-        // policies (`dup_mmap` -> `vma_dup_policy`). A CLONE_VM child shares
-        // the address space, and therefore the ranges, already.
-        fork_address_space_mbind_ranges(parent_as.identity(), child_as.identity());
-    }
-
     // CLONE_PIDFD: mint the shared exit-state BEFORE the child is spawned.
     // `pidfd::notify_exit` only flips entries that already exist in the
     // table — under SMP (or an exec-then-crash child) the child can exit
@@ -17280,13 +17337,12 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // fork branch takes the fused `signal_fork` (handler deep-copy +
     // mask seed in one step).
     if (flags & CLONE_CLEAR_SIGHAND) != 0 && !share_sighand && !share_thread {
-        // clone3 CLONE_CLEAR_SIGHAND: the child starts with every
-        // disposition SIG_DFL. Simply don't copy the parent's table —
-        // an absent SIGACTION_TABLE entry IS the all-default table
-        // (delivery falls back to default actions; sys_rt_sigaction
-        // lazily allocates on first write). glibc posix_spawn passes
-        // this on every spawn to close the handler-inheritance race.
-        signal_mask_fork(parent_pid, child_tid.raw());
+        // clone3 CLONE_CLEAR_SIGHAND: the child starts without its parent's
+        // handlers, but still ignores what that ignores (`copy_sighand` ->
+        // `flush_signal_handlers(tsk, 0)`). glibc posix_spawn passes this on
+        // every spawn to close the handler-inheritance race.
+        signal_fork(parent_pid, child_tid.raw());
+        sigaction_exec_reset(child_tid.raw());
     } else if share_sighand || share_thread {
         sigaction_share(parent_pid, child_tid.raw());
         signal_mask_fork(parent_pid, child_tid.raw());
@@ -18586,7 +18642,7 @@ pub(crate) fn cgroup_post_fork(
     child_tgid: u64,
     fork: Option<narf_filesystem::cgroupfs::Fork>,
 ) {
-    narf_filesystem::cgroupfs::post_fork(child_tid, child_tgid);
+    narf_filesystem::cgroupfs::post_fork(child_tid);
     if narf_filesystem::cgroupfs::thread_frozen(child_tid, child_tgid) {
         crate::jobctl::set_cgroup_freeze(child_task, true);
     }
@@ -19012,10 +19068,10 @@ fn own_stack_wait_child(ctx: &mut dyn TrapContext) {
             crate::user_task::drop_wait_child_waker(parent);
             return abandon(ctx);
         }
-        // A deliverable signal is pending — abandon the wait with EINTR. The
-        // syscall-return path (the caller returns straight after this) runs
-        // the signal-delivery hook, so the handler executes and the syscall
-        // returns -EINTR; musl's waitpid loop then re-issues the wait.
+        // A signal to act on: `do_wait` returns -ERESTARTSYS. Its delivery at
+        // the return to user makes that -EINTR for a handler without
+        // SA_RESTART. With SA_RESTART, or after a stop that ran no handler, the
+        // call runs again from its arguments.
         if has_interrupting_signal(parent) {
             crate::user_task::drop_wait_child_waker(parent);
             // Abandoning the wait — drop the staged rusage pointer so a
@@ -19023,17 +19079,12 @@ fn own_stack_wait_child(ctx: &mut dyn TrapContext) {
             let _ = take_wait_rusage_ptr(parent);
             uc.wait_child_pending
                 .store(false, core::sync::atomic::Ordering::Release);
-            // Deliver the pending signal NOW. The own-stack syscall return
-            // (`dispatch_syscall` + its sysret asm) runs NO delivery hook, so
-            // unlike the trap-return paths we must set up the handler frame
-            // here: `maybe_deliver_signal_before_yield` bakes -EINTR into the
-            // saved state and invokes the signal-delivery hook, so the handler
-            // runs on this sysret and the syscall returns -EINTR (musl's
-            // waitpid loop then re-issues the wait). If no hook is installed
-            // (test contexts) fall back to a bare -EINTR.
-            if !maybe_deliver_signal_before_yield(ctx, SYSCALL_NUM_NONE) {
-                ctx.set_return(errno_ret(EINTR)); // -EINTR
+            if is_waitid && handler_sys_waitid::waitid_write_empty_infop(status_ptr).is_err() {
+                // As for any other error of waitid(2).
+                ctx.set_return(errno_ret(EFAULT));
+                return;
             }
+            restart_interrupted_syscall(ctx, crate::user_task::SYSCALL_RESTART_SYS);
             return;
         }
         // SAFETY: CPL0 on our own kernel stack, a stackful task is current.
@@ -22503,7 +22554,7 @@ pub(crate) fn gid_from_user(task: u64, gid: u32) -> Option<u32> {
     }
 }
 
-fn uid_to_user(task: u64, uid: u32) -> u32 {
+pub(crate) fn uid_to_user(task: u64, uid: u32) -> u32 {
     #[cfg(feature = "container")]
     {
         crate::namespaces::current_user_ns(task)
@@ -23390,8 +23441,60 @@ fn served_dir(file: &dyn narf_filesystem::FileOps) -> Option<Arc<dyn narf_filesy
         .filter(|dir| dir.mode_check() != narf_filesystem::ModeCheck::Vfs)
 }
 
-/// `fuse_update_get_attr` ahead of a look at the attributes of a directory: the
-/// ones that it shows may have expired.
+/// What a stat asks for: `STATX_*` bits, and how up to date.
+#[derive(Copy, Clone)]
+struct StatRequest {
+    mask: u32,
+    sync: narf_filesystem::StatSync,
+}
+
+impl StatRequest {
+    /// As stat(2).
+    const STAT: Self = Self {
+        mask: narf_filesystem::STATX_BASIC_STATS,
+        sync: narf_filesystem::StatSync::AsStat,
+    };
+
+    /// As `flags` with the bits of `AT_STATX_SYNC_TYPE` say.
+    fn new(mask: u32, flags: u32) -> Self {
+        const AT_STATX_FORCE_SYNC: u32 = 0x2000;
+        const AT_STATX_DONT_SYNC: u32 = 0x4000;
+        let sync = if flags & AT_STATX_FORCE_SYNC != 0 {
+            narf_filesystem::StatSync::Force
+        } else if flags & AT_STATX_DONT_SYNC != 0 {
+            narf_filesystem::StatSync::Dont
+        } else {
+            narf_filesystem::StatSync::AsStat
+        };
+        Self { mask, sync }
+    }
+}
+
+/// `->getattr` as far as it asks a server what a file is now.
+fn update_attributes(
+    file: &dyn narf_filesystem::FileOps,
+    request: StatRequest,
+) -> Result<(), narf_filesystem::FsError> {
+    if !file.attrs_due(request.mask, request.sync) {
+        return Ok(());
+    }
+    poll_blocking(file.refresh_attrs()).unwrap_or(Err(narf_filesystem::FsError::Io(
+        narf_block::BlockError::IOError,
+    )))
+}
+
+/// `vfs_getattr` of an open file, ahead of a look at what it shows:
+/// `fuse_getattr` can refuse the caller, or fetch it. The error is a positive
+/// errno.
+fn getattr(file: &dyn narf_filesystem::FileOps, request: StatRequest) -> Result<(), i64> {
+    if !file.admits_caller() {
+        return Err(EACCES);
+    }
+    update_attributes(file, request).map_err(copy_fs_errno)
+}
+
+/// `fuse_update_get_attr` ahead of a look at the owners and the mode of a
+/// directory: the ones that it shows may have expired.
 fn update_dir_attributes(
     dir: &dyn narf_filesystem::DirOps,
 ) -> Result<(), narf_filesystem::FsError> {
@@ -23429,7 +23532,7 @@ fn dir_attr_permission(dir: &dyn narf_filesystem::DirOps) -> Result<(), i64> {
 fn fresh_attr_permission(file: &dyn narf_filesystem::FileOps) -> Result<(), i64> {
     match file.as_dir() {
         Some(dir) => dir_fresh_attr_permission(&*dir),
-        None => attr_permission(file),
+        None => getattr(file, StatRequest::STAT),
     }
 }
 
@@ -25851,7 +25954,10 @@ fn shm_fork_process(
         return;
     }
 
-    let absent = crate::mapped_file::dont_fork_ranges(child_key);
+    // A mapping the child did not get is not attached there.
+    let withheld: alloc::vec::Vec<_> =
+        crate::mapped_file::mappings_with(parent_as, RegionPerms::DONT_FORK | RegionPerms::SYSV_SHM)
+            .collect();
     let inherited = {
         let mut attachments = SHM_ATTACHMENTS.lock();
         let map = attachments.get_or_insert_with(ShmAttachmentRegistry::new);
@@ -25862,13 +25968,14 @@ fn shm_fork_process(
                 entries
                     .iter()
                     .cloned()
-                    .filter_map(|mut entry| {
-                        for &(start, len) in &absent {
-                            shm_clip_attachment_prepared(&mut entry, start, start + len);
-                        }
-                        (!entry.fragments.is_empty()).then_some((*base, entry))
-                    })
+                    .map(|entry| (*base, entry))
                     .collect::<alloc::vec::Vec<_>>()
+            })
+            .filter_map(|(base, mut entry)| {
+                for &(lo, hi) in &withheld {
+                    shm_punch_fragments(&mut entry.fragments, lo, hi);
+                }
+                (!entry.fragments.is_empty()).then_some((base, entry))
             })
             .collect();
         for (base, entry) in &inherited {
@@ -26602,6 +26709,25 @@ impl Drop for PreparedShmMremapAlias {
     }
 }
 
+/// Take `[lo, hi)` out of an attachment's `(base, length)` fragments.
+fn shm_punch_fragments(fragments: &mut alloc::vec::Vec<(u64, u64)>, lo: u64, hi: u64) {
+    let mut kept = alloc::vec::Vec::new();
+    for &(base, len) in fragments.iter() {
+        let end = base.saturating_add(len);
+        if end <= lo || base >= hi {
+            kept.push((base, len));
+            continue;
+        }
+        if base < lo {
+            kept.push((base, lo - base));
+        }
+        if end > hi {
+            kept.push((hi, end - hi));
+        }
+    }
+    *fragments = kept;
+}
+
 /// Account for mappings displaced by `SHM_REMAP`. Fully covered logical
 /// attachments detach; partially covered ones retain the surviving fragments
 /// so a later `shmdt(original_base)` still finds and removes them.
@@ -26620,21 +26746,7 @@ fn shm_record_fixed_punch(as_key: u64, lo: u64, hi: u64, lpid: u64) {
                     surviving.push(attachment);
                     continue;
                 }
-                let mut kept = alloc::vec::Vec::new();
-                for &(base, len) in &attachment.fragments {
-                    let end = base.saturating_add(len);
-                    if end <= lo || base >= hi {
-                        kept.push((base, len));
-                        continue;
-                    }
-                    if base < lo {
-                        kept.push((base, lo - base));
-                    }
-                    if end > hi {
-                        kept.push((hi, end - hi));
-                    }
-                }
-                attachment.fragments = kept;
+                shm_punch_fragments(&mut attachment.fragments, lo, hi);
                 if attachment.fragments.is_empty() {
                     detached_ids.push((attachment.ipc_ns, attachment.shmid));
                 } else {

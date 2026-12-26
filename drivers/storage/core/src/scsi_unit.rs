@@ -123,9 +123,11 @@ pub(crate) fn info(
     inquiry: &Inquiry,
 ) -> ScsiInfo {
     let depth = host.limits().queue_depth.min(u32::from(u16::MAX)) as u16;
+    let (channel, id) = host.address(target);
     let mut info = ScsiInfo {
         host_no: at.host_no,
-        id: target,
+        channel,
+        id,
         lun: lun.into(),
         host_name: at.host_name,
         proc_name: at.proc_name,

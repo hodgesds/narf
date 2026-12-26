@@ -296,7 +296,8 @@ impl From<CapError> for ThermalError {
 /// `StepPolicy` active-cooling governor.
 pub fn init() {
     narf_event_bus::init();
-    let reg_cap: Cap<TopicRegistry, Write> = Cap::bootstrap();
+    let reg_cap: Cap<TopicRegistry, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let publisher = match create_topic::<ThermalEvent>(&reg_cap, TOPIC, CAPACITY) {
         Ok((_id, p)) => Some(p),
         // NameTaken happens on `init()` re-entry (the bus topic

@@ -98,7 +98,8 @@ impl Physical {
         words[0xfd0 / 4] = 1;
         words[0xfd4 / 4] = 0x92340506;
         words[0x130030 / 4] = 0x91357731;
-        let cap = Cap::<narf_bus::BusDeviceCap, Write>::bootstrap();
+        let cap = Cap::<narf_bus::BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         assert_eq!(
             narf_bus::pci::read_config32(&cap, &device, 0),
             Ok(0xe20b8086)

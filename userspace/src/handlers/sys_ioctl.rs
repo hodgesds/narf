@@ -181,6 +181,23 @@ pub(super) struct DeviceIoctlContext {
     restart_hint: narf_lib::sync::IrqSafeSpinLock<Option<narf_filesystem::FsFuture<'static, bool>>>,
 }
 
+/// `fget` for the calling task, which does not hand out an `O_PATH` file.
+pub(super) fn fget(
+    number: i32,
+) -> Result<narf_filesystem::OpenedFile, narf_filesystem::FsError> {
+    crate::fd::with_table(current_task_id(), |t| {
+        let flags = t.status_flags(number as u32)?;
+        let entry = t.get(number as u32)?;
+        (flags & crate::fd::O_PATH == 0).then(|| narf_filesystem::OpenedFile {
+            file: entry.ops.clone(),
+            writable: crate::fd::opened_for_writing(flags),
+            description: t.description(number as u32).map(|file| file as _),
+        })
+    })
+    .flatten()
+    .ok_or(narf_filesystem::FsError::BadFd)
+}
+
 impl DeviceIoctlContext {
     /// For the caller's file with the status flags `status_flags`.
     pub(super) fn new(status_flags: u32) -> Self {
@@ -356,18 +373,7 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
         &self,
         number: i32,
     ) -> Result<narf_filesystem::OpenedFile, narf_filesystem::FsError> {
-        // `fget`, which does not hand out an `O_PATH` file.
-        crate::fd::with_table(current_task_id(), |t| {
-            let flags = t.status_flags(number as u32)?;
-            let entry = t.get(number as u32)?;
-            (flags & crate::fd::O_PATH == 0).then(|| narf_filesystem::OpenedFile {
-                file: entry.ops.clone(),
-                writable: crate::fd::opened_for_writing(flags),
-                description: t.description(number as u32).map(|file| file as _),
-            })
-        })
-        .flatten()
-        .ok_or(narf_filesystem::FsError::BadFd)
+        fget(number)
     }
     fn process_id(&self) -> u32 {
         task_to_pid_raw(current_task_id()).unwrap_or(current_task_id()) as u32
@@ -3053,6 +3059,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                     | 0x891c
                     | 0x8921
                     | 0x8922
+                    | 0x8923
                     | 0x8924
                     | 0x8927
                     | 0x8933
@@ -3063,6 +3070,10 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             // `dev_ioctl` resolves the ifreq name with `__dev_get_by_name`;
             // an absent network device is ENODEV, never pathname ENOENT.
             ctx.set_return(errno_ret(ENODEV));
+        }
+        // SIOCSIFNAME with a template that has no free name: ENFILE.
+        Err(narf_filesystem::FsError::TooManyOpenFiles) if cmd == 0x8923 => {
+            ctx.set_return(errno_ret(23));
         }
         Err(narf_filesystem::FsError::NotFound) => {
             ctx.set_return(errno_ret(ENOENT));
@@ -3079,6 +3090,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                     | 0x891c
                     | 0x8921
                     | 0x8922
+                    | 0x8923
                     | 0x8924
                     | 0x8927
                     | 0x8933

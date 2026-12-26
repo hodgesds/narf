@@ -63,6 +63,17 @@ impl SocketFile {
         self.self_weak.clone()
     }
 
+    /// This socket is bound to `port` now, or with 0 to none. Call with `state`
+    /// locked, so that the xfrm layer hears of changes in their order.
+    pub(super) fn xfrm_port_changed(&self, port: u16) {
+        narf_net::xfrm::sock::port_changed(&self.xfrm_weak(), port);
+    }
+
+    /// The socket closes.
+    pub(super) fn release_xfrm(&self) {
+        narf_net::xfrm::sock::forget(&self.xfrm_weak());
+    }
+
     /// `setsockopt(IP_XFRM_POLICY / IPV6_XFRM_POLICY / *_IPSEC_POLICY)`.
     pub(super) fn set_xfrm_policy(&self, optname: i32, data: Option<&[u8]>) -> Result<(), u32> {
         narf_net::xfrm::sock::user_policy(
@@ -87,7 +98,7 @@ impl SocketFile {
     }
 
     /// `xfrm_nlmsg_multicast`: queue a kernel event on every
-    /// `NETLINK_XFRM` socket of `net_ns_id` in `group`. Whether any took it.
+    /// `NETLINK_XFRM` socket in `group` that hears `net_ns_id`. Whether any took it.
     pub(super) fn broadcast_netlink_xfrm(net_ns_id: u64, group: u32, message: &[u8]) -> bool {
         let targets: Vec<Arc<Self>> = {
             let mut sockets = NETLINK_SOCKETS.lock();
@@ -97,12 +108,13 @@ impl SocketFile {
         let mut delivered = false;
         for socket in targets {
             if socket.protocol != NETLINK_XFRM
-                || socket.net_ns_id() != net_ns_id
                 || !socket.netlink_memberships.lock().contains(&group)
             {
                 continue;
             }
-            delivered |= socket.queue_netlink_message(group, message);
+            if let Some(origin) = socket.hear_namespace(net_ns_id, group) {
+                delivered |= socket.queue_netlink_multicast(origin, message);
+            }
         }
         narf_net::readiness::notify(0);
         delivered

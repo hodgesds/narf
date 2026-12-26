@@ -10,6 +10,7 @@ use crate::platform::capabilities::{Cap, CapError, CapOp, Read};
 use crate::platform::firmware::FirmwareBlob;
 use crate::rtlwifi::{channel_power::Error as PowerError, prepare::Error};
 use alloc::{format, string::String, sync::Arc};
+use core::future::Future;
 use narf_wireless::reg::RegulatoryDomain;
 const HEADER: usize = 256;
 const LENGTH: usize = HEADER + 3 * 64 * 2;
@@ -113,7 +114,7 @@ impl Program {
         grant: Grant,
         future: F,
     ) -> Result<(), Error> {
-        let mut future = core::pin::pin!(future);
+        let mut future = crate::future_heap::build(move || future); // dyn poll (#4035)
         core::future::poll_fn(|cx| {
             let result = self.with_current(|| {
                 let domain = self.prepared.current_domain()?;

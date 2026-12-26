@@ -241,7 +241,7 @@ fn smoke_sync_fault_disposition_and_mask() -> narf_kernel_test::TestResult {
             {
                 return Err("synchronous SIGSEGV handler not delivered");
             }
-            let reset = sigaction_lookup_full(task, SIGSEGV as usize).is_none();
+            let reset = sigaction_lookup(task, SIGSEGV as usize).is_none();
             if reset != (flags & SA_RESETHAND != 0) {
                 return Err("synchronous fault ignored SA_RESETHAND");
             }

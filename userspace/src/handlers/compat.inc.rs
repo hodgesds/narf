@@ -3852,13 +3852,16 @@ type RetainedMountIdentity = (Option<u64>, bool);
 /// What a path stat learns of the object it lands on besides the metadata.
 #[derive(Default)]
 struct StatLanding {
-    /// The metadata is for a caller of stat(2), so what a directory shows is
-    /// brought up to date first ([`update_dir_attributes`]).
-    getattr: bool,
+    /// The metadata is for a stat that asks for this, so a server is asked first
+    /// where what is shown may be out of date ([`update_attributes`]).
+    getattr: Option<StatRequest>,
     mount: Option<RetainedMountIdentity>,
     /// The filesystem does not admit the caller. The object is there all the
     /// same: only `vfs_getattr` asks this, not the lookup.
     refused: bool,
+    /// What `vfs_getattr` failed with otherwise, after the lookup, as a positive
+    /// errno.
+    failed: Option<i64>,
 }
 
 /// On failure, the error the path's lookup failed with (Linux
@@ -3878,9 +3881,10 @@ fn stat_ino_path_dir_aware_ext(
 fn stat_path_landing(
     path: &str,
     follow_final: bool,
+    request: StatRequest,
 ) -> Result<(PathStat, StatLanding), narf_filesystem::FsError> {
     let mut landing = StatLanding {
-        getattr: true,
+        getattr: Some(request),
         ..Default::default()
     };
     let stat = stat_ino_path_dir_aware_depth(path, follow_final, 0, &mut landing)?;
@@ -3892,34 +3896,30 @@ fn stat_path_landing(
 fn stat_walked(
     walked: &CheckedPath,
     follow_final: bool,
+    request: StatRequest,
 ) -> Result<(PathStat, StatLanding), narf_filesystem::FsError> {
     let landing = walked.link_landing(PtraceCreds::Fs).filter(|_| follow_final);
     match landing {
         Some(ProcFdLanding::Object(ops)) => {
             let mut landing = StatLanding {
-                getattr: true,
+                getattr: Some(request),
                 ..Default::default()
             };
-            let stat = stat_open_file(&*ops, &mut landing)?;
+            let stat = stat_open_file(&*ops, &mut landing);
             Ok((stat, landing))
         }
         Some(ProcFdLanding::Refused) => Err(narf_filesystem::FsError::PermissionDenied),
-        _ => stat_path_landing(walked, follow_final),
+        _ => stat_path_landing(walked, follow_final, request),
     }
 }
 
-/// The metadata of an open file that a walk landed on.
-fn stat_open_file(
-    ops: &dyn narf_filesystem::FileOps,
-    found: &mut StatLanding,
-) -> Result<PathStat, narf_filesystem::FsError> {
+/// The metadata of a file that a walk landed on.
+fn stat_open_file(ops: &dyn narf_filesystem::FileOps, found: &mut StatLanding) -> PathStat {
     found.refused = !ops.admits_caller();
-    if found.getattr && !found.refused {
-        if let Some(dir) = ops.as_dir() {
-            update_dir_attributes(&*dir)?;
-        }
+    if let Some(request) = found.getattr.filter(|_| !found.refused) {
+        found.failed = update_attributes(ops, request).err().map(copy_fs_errno);
     }
-    Ok(path_stat_of(ops))
+    path_stat_of(ops)
 }
 
 /// `depth` bounds the two magic-link retries below. Each rewrites the path
@@ -3934,7 +3934,7 @@ fn stat_ino_path_dir_aware_depth(
 ) -> Result<PathStat, narf_filesystem::FsError> {
     const MAX_STAT_RETRY: u8 = 2;
     if let Some((ops, _)) = checked_path::open_file_at(path) {
-        return stat_open_file(&*ops, found);
+        return Ok(stat_open_file(&*ops, found));
     }
     // A FOLLOWED proc-fd magic link lands on the descriptor's own file and
     // stops there (`proc_fd_link` -> `nd_jump_link`): describe that file, by
@@ -3956,7 +3956,7 @@ fn stat_ino_path_dir_aware_depth(
                 ProcFdLanding::Path(host) => {
                     stat_ino_path_dir_aware_depth(&host, false, depth + 1, found)
                 }
-                ProcFdLanding::Object(ops) => stat_open_file(&*ops, found),
+                ProcFdLanding::Object(ops) => Ok(stat_open_file(&*ops, found)),
                 ProcFdLanding::Refused => Err(narf_filesystem::FsError::PermissionDenied),
             };
         }
@@ -4006,8 +4006,7 @@ fn stat_ino_path_dir_aware_depth(
                         }
                     }
                     found.mount = Some((target.mount_id, target.mount_root));
-                    found.refused = !target.ops.admits_caller();
-                    return Some(path_stat_of(&*target.ops));
+                    return Some(stat_open_file(&*target.ops, found));
                 }
                 Err(error) => {
                     first = Some(error);
@@ -4029,18 +4028,13 @@ fn stat_ino_path_dir_aware_depth(
                 root, rel, true,
             ))
             .and_then(|result| result.map_err(|error| first = Some(error)).ok())
-            .map(|target| {
-                found.refused = !target.admits_caller();
-                path_stat_of(&*target)
-            });
+            .map(|target| stat_open_file(&*target, found));
         }
         if checked_path::is_replaced(path, &ops) {
             first = Some(narf_filesystem::FsError::NotFound);
             return None;
         }
-        found.refused = !ops.admits_caller();
-        let (uid, gid) = ops.owners();
-        Some((stat, ops.ino(), ops.rdev(), uid, gid, ops.inode_attrs()))
+        Some(stat_open_file(&*ops, found))
     })
     .flatten();
     if let Some(file) = file {
@@ -4089,8 +4083,10 @@ fn stat_ino_path_dir_aware_depth(
     }
     if let Some(dir) = resolve_dir_absolute(path) {
         found.refused = !dir.admits_caller();
-        if found.getattr && !found.refused {
-            update_dir_attributes(&*dir)?;
+        if let Some(request) = found.getattr.filter(|_| !found.refused) {
+            if dir.dir_attrs_due(request.mask, request.sync) {
+                found.failed = refresh_dir_mode(&*dir).err().map(copy_fs_errno);
+            }
         }
         let (uid, gid) = dir.dir_owners();
         let attrs = dir.inode_attrs();
@@ -4283,6 +4279,21 @@ impl narf_filesystem::FileOps for DirFdFile {
         mtime_ns: Option<narf_filesystem::WallNs>,
     ) -> narf_filesystem::FsFuture<'a, ()> {
         self.dir.set_dir_times_async(atime_ns, mtime_ns)
+    }
+    fn set_new_times<'a>(
+        &'a self,
+        times: narf_filesystem::NewTimes,
+    ) -> narf_filesystem::FsFuture<'a, ()> {
+        self.dir.set_new_dir_times(times)
+    }
+    fn attrs_due(&self, mask: u32, sync: narf_filesystem::StatSync) -> bool {
+        self.dir.dir_attrs_due(mask, sync)
+    }
+    fn refresh_attrs<'a>(&'a self) -> narf_filesystem::FsFuture<'a, ()> {
+        self.dir.refresh_mode()
+    }
+    fn allow_utime(&self) -> u16 {
+        self.dir.dir_allow_utime()
     }
     fn as_dir(&self) -> Option<alloc::sync::Arc<dyn narf_filesystem::DirOps>> {
         Some(self.dir.clone())
@@ -8158,6 +8169,11 @@ pub fn caller_capable(cap: u32) -> bool {
     task_capable(current_task_id(), cap)
 }
 
+/// Answer [`narf_filesystem::caller_file`] for the task currently running.
+pub fn caller_file(fd: i32) -> Result<Arc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError> {
+    handler_sys_ioctl::fget(fd).map(|opened| opened.file)
+}
+
 /// Answer `narf_filesystem::caller_in_group_or_capable` for the task
 /// currently running — `fs/inode.c::in_group_or_capable` for one inode.
 ///
@@ -11339,15 +11355,15 @@ pub(crate) fn flush_group_pending_signal(task: u64, signum: u32) {
 pub(crate) fn note_disposition_change(
     task: u64,
     signum: u32,
-    old: Option<SigAction>,
-    new: Option<SigAction>,
+    old: SigAction,
+    new: SigAction,
 ) {
-    let ignores = |action: Option<SigAction>| match action {
-        Some(a) => a.handler == 1,
-        None => matches!(
+    let ignores = |action: SigAction| match action.handler {
+        0 => matches!(
             default_signal_action(signum),
             DefaultAction::Ignore | DefaultAction::Continue
         ),
+        handler => handler == 1,
     };
     if ignores(new) {
         flush_group_pending_signal(task, signum);
@@ -13385,10 +13401,8 @@ pub fn proc_task_info(
 /// }
 /// ```
 ///
-/// An absent slot is SIG_DFL and appears in neither mask, which is what
-/// makes the two distinguishable from "nothing installed": a caller that
-/// finds a signal in neither set knows the default action applies, rather
-/// than having to guess.
+/// SIG_DFL appears in neither mask: a caller that finds a signal in neither set
+/// knows the default action applies.
 fn sig_disposition_masks(task: u64) -> (u64, u64) {
     const SIG_DFL: u64 = 0;
     const SIG_IGN: u64 = 1;
@@ -13404,8 +13418,7 @@ fn sig_disposition_masks(task: u64) -> (u64, u64) {
     // every disposition up one bit — a SIGHUP handler read as SIGINT, so
     // systemd refused Type=notify-reload services ("lacks handler for reload
     // signal") — and pushed signal 64 off the end of the mask.
-    for (signum, slot) in table.iter().enumerate() {
-        let Some(action) = slot else { continue };
+    for (signum, action) in table.iter().enumerate() {
         let bit = match u32::try_from(signum) {
             Ok(signum @ 1..=64) => sig_bit(signum),
             _ => continue,
@@ -17592,6 +17605,9 @@ fn signal_delivery_with(
     if !ctx.returning_to_user() {
         return false;
     }
+    // get_signal runs the task work before it looks for a signal, whose frame
+    // is not part of what a deferred call chain has to tell.
+    crate::perf_event::deferred::tell_frames();
     // Take the notification BEFORE testing the global empty fast path. A
     // later raise sets it again and survives this return; clearing it after
     // the empty check could erase that raise. Clear stale notifications even
@@ -17898,13 +17914,13 @@ fn dispatch_signal(
         || sigaction_lookup_full(task, signum as usize),
     );
     let action = match sigaction_lookup_full(task, signum as usize) {
-        Some(a) => a,
-        None if default_action_is_not_for(task, signum) => {
+        Some(a) if a.handler != 0 => a,
+        _ if default_action_is_not_for(task, signum) => {
             // It was blocked when it was sent, or a tracer let it through.
             purge_sigqueue(src, signum);
             return Dispatched::Again;
         }
-        None => {
+        _ => {
             // No user handler installed → POSIX default action.
             // The instance was already dequeued with its payload above.
             match default_signal_action(signum) {
@@ -17945,9 +17961,9 @@ fn dispatch_signal(
     // SIG_IGN (handler == 1) is NOT a real handler: silently consume the
     // pending signal instead of building a frame and "delivering" it. The old
     // code passed handler==1 straight to deliver_signal, which set the user
-    // RIP to 1 and returned there → an immediate user fault. SIG_DFL (0) is
-    // stored as `None`, so it never reaches here (the None arm above applies
-    // the default action); a SIG_IGN slot is the only `handler <= 1` case.
+    // RIP to 1 and returned there → an immediate user fault. SIG_DFL (0) never
+    // reaches here (the arm above applies the default action); a SIG_IGN slot is
+    // the only `handler <= 1` case.
     if action.handler <= 1 {
         // SIG_IGN consumes every queued RT instance with the bit.
         purge_sigqueue(src, signum);
@@ -18075,14 +18091,14 @@ fn deliver_to_handler(
         interrupted_rsp,
         params.altstack_sp != 0,
     );
-    finish_signal_delivery(task, signum, action.flags);
+    finish_signal_delivery(task, signum, action);
     true
 }
 
 /// Common post-frame bookkeeping for queued signals, CPU faults and seccomp.
 /// In particular rustc installs a returning SA_RESETHAND fault handler: leaving
 /// it installed retries the same failing instruction and prints forever.
-fn finish_signal_delivery(task: u64, signum: u32, flags: u32) {
+fn finish_signal_delivery(task: u64, signum: u32, action: SigAction) {
     // Save the pre-handler mask so `sys_sigreturn` restores it (POSIX),
     // undoing the auto-block below. Captured BEFORE the SA_NODEFER OR so the
     // restored value is the mask in effect when the handler was entered.
@@ -18093,21 +18109,30 @@ fn finish_signal_delivery(task: u64, signum: u32, flags: u32) {
         let cur = take_suspend_saved_mask(task).unwrap_or_else(|| signal_mask_of(task));
         set_sigreturn_saved_mask(task, cur);
     }
-    // SA_NODEFER: skip the auto-block. Default: add the delivered
-    // signal to the mask so the handler runs without re-entrancy.
-    if (flags & SA_NODEFER) == 0 {
-        let _ = signal_bits_update(&SIGNAL_MASK, task, |slot| *slot |= sig_bit(signum));
-        // The handler now blocks `signum`: another pending shared instance
-        // belongs to a sibling that does not (`signal_setup_done` ->
-        // `set_current_blocked` -> `retarget_shared_pending`).
-        note_mask_change(task, 0, sig_bit(signum));
+    // `signal_delivered`: the handler runs with `sa_mask` blocked as well, and
+    // with the delivered signal, so that it is not re-entered, unless
+    // SA_NODEFER says otherwise.
+    let mut blocked = action.mask;
+    if (action.flags & SA_NODEFER) == 0 {
+        blocked |= sig_bit(signum);
     }
-    // SA_RESETHAND: one-shot — clear the handler so the next
-    // occurrence falls through to the default action. Cleared in the
+    let changed = signal_bits_update(&SIGNAL_MASK, task, |slot| {
+        let old = *slot;
+        *slot |= blocked;
+        (old, *slot)
+    });
+    if let Some((old, new)) = changed {
+        // Another pending shared instance of a signal that the handler now
+        // blocks belongs to a sibling that does not (`signal_setup_done` ->
+        // `set_current_blocked` -> `retarget_shared_pending`).
+        note_mask_change(task, old, new);
+    }
+    // SA_RESETHAND: one-shot — the next occurrence falls through to the
+    // default action. Only the handler is reset (`get_signal`), in the
     // (possibly shared) live sighand, per Linux thread-group semantics.
-    if (flags & SA_RESETHAND) != 0 {
+    if (action.flags & SA_RESETHAND) != 0 {
         if let Some(h) = task_map_get(&SIGACTION_TABLE, task) {
-            h.lock()[signum as usize] = None;
+            h.lock()[signum as usize].handler = 0;
         }
     }
 }
@@ -18131,7 +18156,7 @@ fn reset_unusable_sigsegv(task: u64, failed_signal: u32) {
         .is_some_and(|action| action.handler <= 1);
     if failed_signal == SIGSEGV || blocked || ignored {
         if let Some(actions) = task_map_get(&SIGACTION_TABLE, task) {
-            actions.lock()[SIGSEGV as usize] = None;
+            actions.lock()[SIGSEGV as usize].handler = 0;
         }
     }
     if blocked {
@@ -18565,7 +18590,7 @@ pub(crate) fn force_sig_action(task: u64, signum: u32, handler_exit: bool) -> Op
     }
     if action.is_some() {
         if let Some(h) = task_map_get(&SIGACTION_TABLE, task) {
-            h.lock()[signum as usize] = None;
+            h.lock()[signum as usize].handler = 0;
         }
     }
     if blocked {
@@ -18857,7 +18882,7 @@ fn deliver_sync_signal(
             interrupted_rsp,
             params.altstack_sp != 0,
         );
-        finish_signal_delivery(task, signum, action.flags);
+        finish_signal_delivery(task, signum, action);
         return SyncDelivery::Answered(true);
     }
     // The handler's signal frame couldn't be placed — `deliver_signal` only
@@ -19174,7 +19199,7 @@ pub(crate) fn force_sigsys_seccomp(
         interrupted_rsp,
         params.altstack_sp != 0,
     );
-    finish_signal_delivery(task, SIGSYS, action.flags);
+    finish_signal_delivery(task, SIGSYS, action);
 }
 
 // ── Sigaction — record a per-task handler vaddr ────────────────────
@@ -19203,27 +19228,56 @@ pub const SA_RESTART: u32 = 0x10_00_00_00;
 pub const SA_SIGINFO: u32 = 0x00_00_00_04;
 pub const SA_ONSTACK: u32 = 0x08_00_00_00;
 pub const SA_RESETHAND: u32 = 0x80_00_00_00;
+/// The `sa_flags` that Linux x86 and arm64 know (`UAPI_SA_FLAGS`), with
+/// SA_EXPOSE_TAGBITS and SA_RESTORER. `do_sigaction` drops the others, so that a
+/// program can find out which ones the kernel supports.
+const UAPI_SA_FLAGS: u32 = SA_NOCLDSTOP
+    | SA_NOCLDWAIT
+    | SA_NODEFER
+    | SA_RESTART
+    | SA_SIGINFO
+    | SA_ONSTACK
+    | SA_RESETHAND
+    | 0x0000_0800
+    | 0x0400_0000;
 
-/// Per-task per-signal action: (handler_vaddr, sa_flags). Stored
-/// as a single struct so a single atomic write covers both fields.
-#[derive(Copy, Clone, Debug, Default)]
+/// Per-task per-signal action (Linux `struct k_sigaction`), stored as a single
+/// struct so a single write covers its fields. The default is SIG_DFL with
+/// nothing else set.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct SigAction {
-    /// User vaddr of the handler. `None` slot ⇒ no handler installed.
+    /// User vaddr of the handler, 1 for SIG_IGN, or 0 for a SIG_DFL whose flags
+    /// still count: SA_NOCLDWAIT reaps the children of a parent that left
+    /// SIGCHLD at its default.
     pub handler: u64,
     /// User vaddr of the restorer trampoline (for Linux ABI).
     pub restorer: u64,
     /// Linux `sa_flags` (SA_*).
     pub flags: u32,
+    /// Signals blocked while the handler runs, SIGKILL and SIGSTOP left out
+    /// (`do_sigaction`).
+    pub mask: u64,
+}
+
+impl SigAction {
+    const DEFAULT: Self = Self {
+        handler: 0,
+        restorer: 0,
+        flags: 0,
+        mask: 0,
+    };
 }
 
 /// A thread group's shared signal-handler table — Linux
 /// `sighand_struct`. Held by `Arc` so CLONE_SIGHAND/CLONE_THREAD
 /// children observe the LIVE table (a handler installed by any thread
 /// is instantly visible to all siblings), while plain fork deep-copies.
-pub type SigHand = alloc::sync::Arc<narf_lib::sync::IrqSafeSpinLock<[Option<SigAction>; NSIG]>>;
+pub type SigHand = alloc::sync::Arc<narf_lib::sync::IrqSafeSpinLock<[SigAction; NSIG]>>;
 
 fn new_sighand() -> SigHand {
-    alloc::sync::Arc::new(narf_lib::sync::IrqSafeSpinLock::new([None; NSIG]))
+    alloc::sync::Arc::new(narf_lib::sync::IrqSafeSpinLock::new(
+        [SigAction::DEFAULT; NSIG],
+    ))
 }
 
 // Linux reaches `current->sighand` directly and then takes only that
@@ -19285,6 +19339,9 @@ pub fn sigaction_share(parent: u64, child: u64) {
 /// `sh`'s SIGCHLD handler) and then exec'd a different binary would, on the
 /// next delivery of that signal, jump to the stale handler vaddr — a wild
 /// branch into whatever (if anything) is mapped there in the new image.
+/// The flags and the mask go with it, those of an ignored signal too
+/// (`flush_signal_handlers`). A clone with CLONE_CLEAR_SIGHAND does the same to
+/// its child.
 ///
 /// Also UNSHARES the table (fresh `Arc`), mirroring Linux's
 /// `unshare_sighand` in execve: the post-exec image must not keep a
@@ -19293,10 +19350,10 @@ pub fn sigaction_exec_reset(task: u64) {
     let snapshot = task_map_get(&SIGACTION_TABLE, task).map(|h| *h.lock());
     if let Some(mut v) = snapshot {
         for slot in v.iter_mut() {
-            // handler > 1 ⇒ a real caught handler (0 = SIG_DFL, 1 = SIG_IGN).
-            if matches!(slot, Some(a) if a.handler > 1) {
-                *slot = None;
-            }
+            *slot = SigAction {
+                handler: u64::from(slot.handler == 1),
+                ..SigAction::DEFAULT
+            };
         }
         task_map_set(
             &SIGACTION_TABLE,
@@ -19325,30 +19382,33 @@ pub fn __test_set_sigaction(task: u64, signum: usize, handler: u64) {
 #[doc(hidden)]
 pub fn __test_set_sigaction_flags(task: u64, signum: usize, handler: u64, flags: u32) {
     if let Some(h) = sighand_of(task) {
-        h.lock()[signum] = Some(SigAction {
+        h.lock()[signum] = SigAction {
             handler,
-            restorer: 0,
             flags,
-        });
+            ..SigAction::DEFAULT
+        };
     }
 }
 
 /// Diagnostic: peek the recorded handler vaddr for `(task, signum)`.
 /// Returns `None` if no handler is registered.
 pub fn sigaction_lookup(task: u64, signum: usize) -> Option<u64> {
-    sigaction_lookup_full(task, signum).map(|a| a.handler)
+    sigaction_lookup_full(task, signum)
+        .map(|a| a.handler)
+        .filter(|&handler| handler != 0)
 }
 
 /// Diagnostic: peek the full `SigAction` for `(task, signum)` —
-/// handler + flags. Used by the signal delivery path to know
-/// whether to honour SA_ONSTACK / SA_SIGINFO / SA_NODEFER.
+/// handler + flags, or `None` for a SIG_DFL with nothing else set. Used by
+/// the signal delivery path to know whether to honour SA_ONSTACK /
+/// SA_SIGINFO / SA_NODEFER.
 pub fn sigaction_lookup_full(task: u64, signum: usize) -> Option<SigAction> {
     if signum >= NSIG {
         return None;
     }
     let h = task_map_get(&SIGACTION_TABLE, task)?;
-    let slot = h.lock()[signum];
-    slot
+    let action = h.lock()[signum];
+    (action != SigAction::DEFAULT).then_some(action)
 }
 
 /// The sharded registry must preserve both levels of Linux signal-handler
@@ -20099,6 +20159,7 @@ fn install_netlink_ancillary(
     msg_ptr: u64,
     cred: Option<crate::socket::Ucred>,
     pktinfo_group: Option<u32>,
+    listen_all_nsid: Option<(i32, i32)>,
 ) -> bool {
     const SOL_SOCKET: i32 = 1;
     const SCM_CREDENTIALS: i32 = 2;
@@ -20114,6 +20175,9 @@ fn install_netlink_ancillary(
             NETLINK_PKTINFO,
             group.to_ne_bytes().to_vec(),
         ));
+    }
+    if let Some((kind, nsid)) = listen_all_nsid {
+        records.push((SOL_NETLINK, kind, nsid.to_ne_bytes().to_vec()));
     }
     if let Some(cred) = cred {
         let mut data = alloc::vec::Vec::with_capacity(12);
@@ -21116,6 +21180,7 @@ pub fn install_core_syscalls(table: &mut SyscallTable) {
     table.install_raw(Syscall::Unshare, "unshare", RawFnHandler(sys_unshare));
     table.install_raw(Syscall::Setns, "setns", RawFnHandler(sys_setns));
     table.install_raw(Syscall::Chroot, "chroot", RawFnHandler(sys_chroot));
+    table.install_raw(Syscall::Fchroot, "fchroot", RawFnHandler(sys_fchroot));
     table.install_raw(
         Syscall::PivotRoot,
         "pivot_root",
@@ -21218,7 +21283,13 @@ pub fn install_core_syscalls(table: &mut SyscallTable) {
         "timerfd_gettime",
         RawFnHandler(sys_timerfd_gettime),
     );
-    table.install_raw(Syscall::Signalfd, "signalfd", RawFnHandler(sys_signalfd));
+    table.install_raw(Syscall::Signalfd, "signalfd4", RawFnHandler(sys_signalfd));
+    #[cfg(target_arch = "x86_64")]
+    table.install_raw(
+        Syscall::SignalfdLegacy,
+        "signalfd",
+        RawFnHandler(handler_sys_signalfd::sys_signalfd_legacy),
+    );
     table.install_raw(Syscall::Tcgetattr, "tcgetattr", RawFnHandler(sys_tcgetattr));
     table.install_raw(Syscall::Tcsetattr, "tcsetattr", RawFnHandler(sys_tcsetattr));
     table.install_raw(Syscall::Flock, "flock", RawFnHandler(sys_flock));
@@ -23890,7 +23961,7 @@ pub(crate) use {
     handler_sys_readlink::sys_readlink,
     handler_sys_readlinkat::sys_readlinkat,
     handler_sys_readv::sys_readv,
-    handler_sys_kexec::{sys_kexec_file_load, sys_kexec_load},
+    handler_sys_kexec::{kexec_execute, sys_kexec_file_load, sys_kexec_load},
     handler_sys_reboot::{cad_pid_released, sys_reboot},
     handler_sys_removexattr::{sys_lremovexattr, sys_removexattr},
     handler_sys_rename::{rename_at, sys_rename},
@@ -23941,7 +24012,7 @@ pub(crate) use {
     handler_sys_setxattr::{sys_lsetxattr, sys_setxattr},
     handler_sys_cachestat::sys_cachestat,
     handler_sys_file_attr::{sys_file_getattr, sys_file_setattr},
-    handler_sys_mseal::{drop_address_space_seals, sys_mseal},
+    handler_sys_mseal::{drop_address_space_seals, fork_address_space_seals, sys_mseal},
     handler_sys_statmount::{sys_listmount, sys_statmount},
     handler_sys_xattrat::{
         sys_getxattrat, sys_listxattrat, sys_removexattrat, sys_setxattrat, xattr_get_at,

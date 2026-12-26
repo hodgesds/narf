@@ -122,6 +122,14 @@ pub(super) fn deliver(
     true
 }
 
+/// A saved `pstate` without `DBG_SPSR_SS`, which the frame has of a signal that
+/// came before the instruction of a single step was done
+/// (`user_regs_reset_single_step`). A step that goes on over the return to that
+/// instruction ends there.
+const fn without_step(pstate: u64) -> u64 {
+    pstate & !(1 << 21)
+}
+
 fn valid_return(state: &UserState) -> bool {
     // Only NZCV is mutable user PSTATE on NARF's current arm64 ABI. In
     // particular reject EL1/EL2, AArch32, DAIF, PAN and tag-check overrides.
@@ -151,7 +159,7 @@ pub(super) fn restore(base: u64) -> Option<(UserState, UserFpState)> {
     let mut state = UserState {
         sp: get64(&bytes, SP),
         pc: get64(&bytes, PC),
-        spsr: get64(&bytes, PSTATE),
+        spsr: without_step(get64(&bytes, PSTATE)),
         valid: 1,
         ..UserState::default()
     };
@@ -207,6 +215,11 @@ fn smoke_arm64_sigreturn_validation() -> narf_kernel_test::TestResult {
         if valid_return(&state) {
             return TestResult::Fail("privileged return accepted");
         }
+    }
+    // A signal in the middle of a step, with the carry flag set.
+    state.spsr = without_step((1 << 21) | (1 << 29));
+    if state.spsr != 1 << 29 || !valid_return(&state) {
+        return TestResult::Fail("a return into a stepped instruction was refused");
     }
     state.spsr = 0;
     state.pc = USER_LIMIT;

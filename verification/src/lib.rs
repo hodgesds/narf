@@ -35,6 +35,7 @@ extern crate alloc;
 
 #[cfg(feature = "user-mode-e2e")]
 mod cputime_user;
+mod creator;
 #[cfg(all(target_arch = "x86_64", feature = "user-mode-e2e"))]
 mod debug_user;
 #[cfg(feature = "user-mode-e2e")]
@@ -1719,9 +1720,10 @@ kernel_test!(smoke_rcu_sleepable_timeout);
 fn make_block_request(op: narf_block::BlockOp, user_tag: u64) -> narf_block::BlockRequest {
     use narf_block::{BlockRequest, QosHint};
     use narf_capabilities::{Cap, Read};
-    // Minted via the safe `Cap::bootstrap` path (SEC-B5, #1293:
+    // Minted via the safe `Cap::bootstrap_with` path (SEC-B5, #1293:
     // `Cap::mint` is crate-private to `capabilities/`).
-    let cap = Cap::<narf_io::DmaBuffer, Read>::bootstrap();
+    let cap = Cap::<narf_io::DmaBuffer, Read>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     BlockRequest {
         op,
         lba: 0,
@@ -5455,6 +5457,16 @@ define_smoke_elf!(
     NARF_SIGWAKE_WAIT_SMOKE_GLIBC_ELF,
     "NARF_SIGWAKE_WAIT_SMOKE_GLIBC_ELF_X86_64",
     "NARF_SIGWAKE_WAIT_SMOKE_GLIBC_ELF_AARCH64"
+);
+define_smoke_elf!(
+    NARF_SIGACTION_WAIT_SMOKE_ELF,
+    "NARF_SIGACTION_WAIT_SMOKE_ELF_X86_64",
+    "NARF_SIGACTION_WAIT_SMOKE_ELF_AARCH64"
+);
+define_smoke_elf!(
+    NARF_SIGACTION_WAIT_SMOKE_GLIBC_ELF,
+    "NARF_SIGACTION_WAIT_SMOKE_GLIBC_ELF_X86_64",
+    "NARF_SIGACTION_WAIT_SMOKE_GLIBC_ELF_AARCH64"
 );
 define_smoke_elf!(
     NARF_FLOCK_RELEASE_SMOKE_ELF,

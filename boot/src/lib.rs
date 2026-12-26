@@ -29,6 +29,7 @@ pub mod e820_map;
 pub mod esrt;
 pub mod firmware;
 pub mod info;
+pub mod kexec_state;
 pub mod memattr;
 pub mod psci_conduit;
 pub mod tpm_eventlog;
@@ -45,8 +46,9 @@ pub use firmware::{
     FirmwareHandoff, KexecFirmware, SmbiosEntryCopy,
 };
 pub use info::{validate_memory_map, BootError, BootInfo, MemRegion, MemRegionKind, RawBootInfo};
+pub use narf_boot_protocol::bzimage as bzimage_protocol;
 pub use narf_boot_protocol::kexec;
-pub use narf_boot_protocol::kexec_admission;
+pub use narf_boot_protocol::{kexec_admission, kexec_execute, kexec_purgatory};
 
 /// Set by `parse_raw` when another kernel handed over.
 static AFTER_KEXEC: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);

@@ -1058,8 +1058,7 @@ pub enum Syscall {
     /// MADV_POPULATE_READ (22) / MADV_POPULATE_WRITE (23) install
     /// the range itself through the bulk fault API and return 0
     /// only if the entire range was populated. The remaining
-    /// performance-only hints return Ok(0); semantic controls NARF
-    /// cannot honour (DONTFORK, WIPEONFORK, …) return EINVAL — see
+    /// performance-only hints return Ok(0) — see
     /// `handlers::sys_madvise`. arg0 = base, arg1 = length,
     /// arg2 = advice.
     /// Wave-66. Gated by the `linux-compat` feature on the kernel
@@ -1140,6 +1139,10 @@ pub enum Syscall {
     /// arg0 = path ptr, arg1 = path len. Returns 0 / !0u64.
     /// Gated behind `linux-compat`.
     Chroot,
+
+    /// Linux 7.3 `fchroot(int fd, unsigned int flags)` changes the root
+    /// using an open directory, including an O_PATH descriptor.
+    Fchroot,
 
     /// `pivot_root(new_root, put_old)` — Linux 155 (x86_64) / 41
     /// (aarch64). Atomically swap the calling task's root with
@@ -1348,6 +1351,10 @@ pub enum Syscall {
     /// via an fd. arg0 = fd (-1 = create new), arg1 = sigmask
     /// ptr, arg2 = sizemask, arg3 = flags.
     Signalfd,
+
+    /// Linux x86_64 signalfd(2) takes only three arguments.
+    #[cfg(target_arch = "x86_64")]
+    SignalfdLegacy,
 
     /// `tcgetattr(fd, &termios)` — read terminal attributes.
     /// arg0 = fd, arg1 = termios out ptr (60 bytes per glibc
@@ -3078,6 +3085,7 @@ const LINUX_TABLE: &[(Syscall, u32)] = &[
     (Syscall::FileGetattr, 468),
     (Syscall::FileSetattr, 469),
     (Syscall::Listns, 470),
+    (Syscall::Fchroot, 472),
     (Syscall::Syslog, 103),
     (Syscall::ProcessMrelease, 448),
     (Syscall::Lremovexattr, 198),
@@ -3141,8 +3149,7 @@ const LINUX_TABLE: &[(Syscall, u32)] = &[
     (Syscall::IoGetevents, 208),
     (Syscall::IoSubmit, 209),
     (Syscall::IoCancel, 210),
-    // musl's signalfd() wrapper issues signalfd4 (289), like eventfd2;
-    // map it to the same handler so signalfd is reachable on x86_64.
+    // libc uses signalfd4, which accepts a fourth argument for flags.
     (Syscall::Signalfd, 289),
     (Syscall::SocketSetSockOpt, 54),
     (Syscall::SocketGetSockOpt, 55),
@@ -3251,7 +3258,7 @@ const LINUX_TABLE: &[(Syscall, u32)] = &[
     (Syscall::Unshare, 272),
     // Wave-67 — Linux x86_64 setns = 308.
     (Syscall::Setns, 308),
-    (Syscall::Signalfd, 282), // signalfd / signalfd4 share name
+    (Syscall::SignalfdLegacy, 282),
     (Syscall::TimerfdCreate, 283),
     (Syscall::EventfdLegacy, 284), // eventfd (legacy 1-arg form)
     // eventfd2(initval, flags) is a DIFFERENT x86_64 number (290) from
@@ -3561,6 +3568,7 @@ const LINUX_TABLE: &[(Syscall, u32)] = &[
     (Syscall::FileGetattr, 468),
     (Syscall::FileSetattr, 469),
     (Syscall::Listns, 470),
+    (Syscall::Fchroot, 472),
     (Syscall::Syslog, 116),
     (Syscall::ProcessMrelease, 448),
     (Syscall::Lremovexattr, 15),

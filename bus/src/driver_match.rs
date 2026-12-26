@@ -1527,7 +1527,8 @@ pub fn install_dt_device_ctx(owner: u64, info: DtCtxInfo) -> Option<u64> {
             len: info.reg_len,
         },
     };
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     install_device_ctx(owner, token, device, cap);
     let mut g = DEVICE_CTXS.lock();
     let ctx = g
@@ -4542,7 +4543,8 @@ pub fn __install_module_netif_for_test(
         owner,
         token,
         device,
-        Cap::<BusDeviceCap, Write>::bootstrap(),
+        Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
     );
     let ifindex = module_netif_register_with_context(owner, token, mac, discard_tx).ok()?;
     Some((module_netif_name(owner, token, ifindex)?, ifindex))
@@ -4617,7 +4619,8 @@ fn smoke_module_dma_quarantine_survives_context_teardown() -> narf_kernel_test::
             owner,
             token,
             device,
-            Cap::<BusDeviceCap, Write>::bootstrap(),
+            Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
         );
         let handle = module_dma_alloc(owner, token, 4096, narf_lib::id::DomainId::DRIVER_0);
         if handle == 0 {

@@ -120,7 +120,8 @@ kernel_test_in!(
 fn smoke_ath9k_detector_rejects_actual_revoked_native_authority() -> TestResult {
     use narf_bus::{BarKind, BusDeviceCap, MmioRegion};
     use narf_capabilities::{Cap, Write};
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let region = MmioRegion {
         phys: narf_memory::PhysAddr::new(0),
         virt: 0, // Any native register access would fault.

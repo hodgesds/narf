@@ -574,7 +574,7 @@ fn parse_bitset(raw: &[u8], names: &[&str]) -> Result<(u128, u128), i32> {
 fn reply_header(name: &str, index: u32) -> Vec<u8> {
     let mut h = Vec::new();
     push_nla(&mut h, 1, &index.to_ne_bytes());
-    let mut n = name.as_bytes().to_vec();
+    let mut n = crate::iface::ifname_of(name).as_bytes().to_vec();
     n.push(0);
     push_nla(&mut h, 2, &n);
     let mut out = Vec::new();
@@ -634,6 +634,42 @@ fn map(command: u8, set: bool) -> Option<ScalarMap> {
         _ => return None,
     })
 }
+/// `ETHTOOL_A_RINGS_TX_PUSH`, `_TX_PUSH_BUF_LEN` and `_TX_PUSH_BUF_LEN_MAX`.
+const RINGS_TX_PUSH: usize = 13;
+const RINGS_TX_PUSH_BUF_LEN: usize = 15;
+const RINGS_TX_PUSH_BUF_LEN_MAX: u16 = 16;
+
+/// The half of `ethnl_set_rings` about the push mode. `rings` is the
+/// `ethtool_ringparam` with the request's counts. Returns whether the driver
+/// was called, with both; a request that leaves the push mode as it is goes
+/// the ioctl's way.
+fn set_rings_push(attrs: &[Option<&[u8]>; 32], name: &str, rings: &[u8]) -> Result<bool, i32> {
+    let (on, len) = (attrs[RINGS_TX_PUSH], attrs[RINGS_TX_PUSH_BUF_LEN]);
+    if on.is_none() && len.is_none() {
+        return Ok(false);
+    }
+    nic::with_control(name, |driver| {
+        // `ethnl_set_rings_validate`.
+        let current = driver.tx_push().ok_or(95)?;
+        let mut push = current;
+        match on {
+            None => {}
+            Some([v @ (0 | 1)]) => push.on = *v != 0,
+            Some(_) => return Err(22),
+        }
+        if let Some(len) = len {
+            push.len = u32_value(len)?;
+        }
+        if push == current {
+            return Ok(false);
+        }
+        let ring = super::checked_rings(driver, rings)?;
+        if push.len > push.max {
+            return Err(22);
+        }
+        driver.set_ringparam_push(ring, push).map(|()| true)
+    })
+}
 fn is_set(cmd: u8) -> bool {
     matches!(cmd, 5 | 8 | 10 | 12 | 14 | 16 | 18 | 20 | 22 | 24)
 }
@@ -681,6 +717,7 @@ pub(super) fn handle(
                 // driver's supported mask is applied per device.
                 20 => (2..=COALESCE_LAST_ATTR).contains(&k),
                 12 => k == 3,
+                16 => matches!(k, 6..=9 | RINGS_TX_PUSH | RINGS_TX_PUSH_BUF_LEN),
                 24 => matches!(k, 2 | 5 | 6 | 7),
                 _ => {
                     map(command, true).is_some_and(|(_, _, m)| m.iter().any(|x| x.0 as usize == k))
@@ -795,6 +832,10 @@ fn one(
                     put(&mut b, offset, v);
                 }
             }
+            if command == 16 && set_rings_push(attrs, name, &b)? {
+                ethtool_notify(name, ETHTOOL_MSG_RINGS_NTF);
+                return Ok(Vec::new());
+            }
             // Linux `ethnl_set_rings` / `_channels` / `_pause` / `_eee`:
             // a request that changes nothing (`!mod`) returns 0 without
             // reaching the driver.
@@ -809,6 +850,19 @@ fn one(
             for &(kind, offset, width) in fields {
                 let v = get(&b, offset).to_ne_bytes();
                 push_nla(&mut out, kind, &v[..width]);
+            }
+            if command == 15 {
+                // `rings_fill_reply`.
+                if let Some(push) = nic::with_control(name, |d| Ok(d.tx_push()))? {
+                    push_nla(&mut out, RINGS_TX_PUSH as u16, &[u8::from(push.on)]);
+                    push_nla(
+                        &mut out,
+                        RINGS_TX_PUSH_BUF_LEN as u16,
+                        &push.len.to_ne_bytes(),
+                    );
+                    let max = push.max.to_ne_bytes();
+                    push_nla(&mut out, RINGS_TX_PUSH_BUF_LEN_MAX, &max);
+                }
             }
             if command == 23 {
                 // The netlink masks are full link-mode bitsets, so the
@@ -1553,4 +1607,161 @@ mod notify_tests {
         }
     }
     kernel_test_in!("net/ethtool", smoke_ethtool_change_notifications);
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod push_tests {
+    use super::*;
+    use alloc::sync::Arc;
+    use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
+    use narf_lib::sync::IrqSafeSpinLock;
+
+    #[derive(Copy, Clone, Debug, Default)]
+    struct State {
+        ring: nic::RingParam,
+        push: nic::TxPush,
+        coalesce: nic::Coalesce,
+        adaptive: bool,
+        sets: u32,
+    }
+    /// A device with a transmit push mode, adaptive receive delays and a
+    /// CRC receive hash.
+    #[derive(Debug)]
+    struct Nic(IrqSafeSpinLock<State>);
+    impl crate::iface::DeviceControl for Nic {
+        fn configure(&self, _: &crate::iface::DeviceConfig) -> core::result::Result<(), i32> {
+            Ok(())
+        }
+        fn nic(&self) -> Option<&dyn nic::NicControl> {
+            Some(self)
+        }
+    }
+    impl nic::NicControl for Nic {
+        fn ringparam(&self) -> nic::Result<nic::RingParamInfo> {
+            let ring = self.0.lock().ring;
+            Ok(nic::RingParamInfo {
+                rx_max_pending: 4096,
+                tx_max_pending: 4096,
+                rx_pending: ring.rx_pending,
+                tx_pending: ring.tx_pending,
+                ..Default::default()
+            })
+        }
+        fn tx_push(&self) -> Option<nic::TxPush> {
+            Some(self.0.lock().push)
+        }
+        fn set_ringparam_push(&self, ring: nic::RingParam, push: nic::TxPush) -> nic::Result<()> {
+            let mut g = self.0.lock();
+            (g.ring, g.push) = (ring, push);
+            g.sets += 1;
+            Ok(())
+        }
+        fn coalesce_supported(&self) -> Option<u32> {
+            Some(nic::ETHTOOL_COALESCE_USECS | nic::ETHTOOL_COALESCE_USE_ADAPTIVE_RX)
+        }
+        fn coalesce(&self) -> nic::Result<nic::Coalesce> {
+            Ok(self.0.lock().coalesce)
+        }
+        fn set_coalesce(&self, c: nic::Coalesce) -> nic::Result<()> {
+            self.0.lock().coalesce = c;
+            Ok(())
+        }
+        fn adaptive_rx(&self) -> bool {
+            self.0.lock().adaptive
+        }
+        fn set_adaptive_rx(&self, on: bool) -> nic::Result<()> {
+            self.0.lock().adaptive = on;
+            Ok(())
+        }
+    }
+
+    /// `ethnl_set_rings` with the transmit push attributes, and
+    /// `use_adaptive_rx_coalesce` by ioctl and netlink.
+    fn smoke_ethtool_push_and_adaptive() -> TestResult {
+        let dev = Arc::new(Nic(IrqSafeSpinLock::new(State {
+            ring: nic::RingParam {
+                rx_pending: 512,
+                tx_pending: 512,
+                ..Default::default()
+            },
+            push: nic::TxPush {
+                on: true,
+                len: 96,
+                max: 224,
+            },
+            ..State::default()
+        })));
+        let name = crate::iface::register("ethpush%d", [2, 0x45, 0x50, 0, 0, 1], |_, _| Ok(()));
+        crate::iface::set_device_control(&name, dev.clone());
+        let ask = |command: u8, attrs: &[(usize, &[u8])]| {
+            let mut text = Vec::from(name.as_bytes());
+            text.push(0);
+            let mut hdr = Vec::new();
+            push_nla(&mut hdr, 2, &text);
+            let mut raw = Vec::new();
+            push_nla(&mut raw, 1 | NLA_F_NESTED, &hdr);
+            for (kind, value) in attrs {
+                push_nla(&mut raw, *kind as u16, value);
+            }
+            let context = RequestContext {
+                capable: true,
+                ..RequestContext::default()
+            };
+            handle(command, &raw, false, context)
+        };
+        let has = |reply: &Result<Vec<GenlReply>, i32>, kind: usize, value: &[u8]| {
+            let mut want = Vec::new();
+            push_nla(&mut want, kind as u16, value);
+            matches!(reply, Ok(r) if r.len() == 1
+                && r[0].attrs.windows(want.len()).any(|w| w == want))
+        };
+        let result = (|| {
+            let got = ask(15, &[]);
+            kt_assert!(has(&got, RINGS_TX_PUSH, &[1]));
+            kt_assert!(has(&got, RINGS_TX_PUSH_BUF_LEN, &96u32.to_ne_bytes()));
+            let max = usize::from(RINGS_TX_PUSH_BUF_LEN_MAX);
+            kt_assert!(has(&got, max, &224u32.to_ne_bytes()));
+
+            // Set with the sizes in one call to the driver, without a reply.
+            let len = |n: u32| n.to_ne_bytes();
+            let set = ask(16, &[(9, &len(1024)), (RINGS_TX_PUSH_BUF_LEN, &len(224))]);
+            kt_assert!(set.is_ok_and(|r| r.is_empty()));
+            let now = *dev.0.lock();
+            kt_assert_eq!((now.ring.tx_pending, now.ring.rx_pending), (1024, 512));
+            kt_assert_eq!((now.push.on, now.push.len, now.sets), (true, 224, 1));
+            // The same again is no change.
+            let set = ask(
+                16,
+                &[(RINGS_TX_PUSH, &[1]), (RINGS_TX_PUSH_BUF_LEN, &len(224))],
+            );
+            kt_assert!(set.is_ok_and(|r| r.is_empty()) && dev.0.lock().sets == 1);
+            for refused in [
+                ask(16, &[(RINGS_TX_PUSH_BUF_LEN, &len(225))]),
+                ask(16, &[(RINGS_TX_PUSH, &[2])]),
+                ask(16, &[(9, &len(8192)), (RINGS_TX_PUSH, &[0])]),
+            ] {
+                kt_assert_eq!(refused.err(), Some(22));
+            }
+            kt_assert_eq!(dev.0.lock().sets, 1);
+
+            let mut b = alloc::vec![0; 92];
+            put(&mut b, 0, 0x0E);
+            kt_assert_eq!(crate::ethtool::execute(&name, &mut b), Ok(()));
+            kt_assert_eq!(get(&b, 40), 0);
+            put(&mut b, 0, 0x0F);
+            put(&mut b, 4, 20);
+            put(&mut b, 40, 1);
+            kt_assert_eq!(crate::ethtool::execute(&name, &mut b), Ok(()));
+            let now = *dev.0.lock();
+            kt_assert_eq!((now.adaptive, now.coalesce.rx_usecs), (true, 20));
+            kt_assert!(has(&ask(19, &[]), 11, &[1]));
+            kt_assert!(ask(20, &[(11, &[0])]).is_ok());
+            let now = *dev.0.lock();
+            kt_assert_eq!((now.adaptive, now.coalesce.rx_usecs), (false, 20));
+            TestResult::Pass
+        })();
+        crate::iface::unregister(&name);
+        result
+    }
+    kernel_test_in!("net/ethtool", smoke_ethtool_push_and_adaptive);
 }

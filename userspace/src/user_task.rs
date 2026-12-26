@@ -3134,6 +3134,7 @@ pub fn install_user_task_hooks() {
     // CPU time needs no hook: the scheduler's `cputime` accounting follows
     // the trap boundary and every switch of the own-stack continuation.
     narf_scheduler::stackful::set_user_perf_switch_hook(crate::perf_event::on_task_switch);
+    narf_scheduler::stackful::set_user_perf_idle_hook(crate::perf_event::on_idle);
     crate::perf_event::install_rdpmc_attr_hooks();
     // Task-bound software counters (page faults, migrations, alignment,
     // cgroup switches) are attributed through this hook by `narf_lib::perf`.
@@ -3962,8 +3963,9 @@ impl core::future::Future for UserTaskFuture {
                     // abandon the wait with EINTR: bake -EINTR into the saved
                     // frame, clear the wait state, and fall through to
                     // re-enter user mode, where the delivery hook runs the
-                    // handler and the syscall returns -EINTR (musl's waitpid
-                    // loop re-issues the wait, which then reaps). Without this
+                    // handler. Tasks have stacks of their own outside the test
+                    // harness, and there `own_stack_wait_child` restarts the
+                    // call as SA_RESTART says; this arm cannot. Without this
                     // a parent blocked in wait4 while CPU-bound children spin
                     // never takes its SIGALRM — the SMP chroot_run/stress-ng
                     // hang.
@@ -4962,6 +4964,7 @@ pub fn install_user_task_hooks() {
     install_freezer_hooks();
     crate::io_mux::install_clock_was_set_hook();
     narf_scheduler::stackful::set_user_perf_switch_hook(crate::perf_event::on_task_switch);
+    narf_scheduler::stackful::set_user_perf_idle_hook(crate::perf_event::on_idle);
     // Task-bound software counters (page faults, migrations, alignment,
     // cgroup switches) are attributed through this hook by `narf_lib::perf`.
     narf_lib::perf::set_sw_event_hook(crate::perf_event::note_task_sw_event);

@@ -385,65 +385,96 @@ impl Backend for ColdBoot {
         unsafe {
             match status.next {
                 Audio => {
-                    self.stop_display_audio(
+                    crate::out_of_line::boxed!(self.stop_display_audio(
                         r.port,
                         matches!(r.protocol, Protocol::Tmds | Protocol::Frl),
-                    )
+                    ))
                     .await?
                 }
-                Scanout => self.stop_display_scanout(r.pipe).await?,
+                Scanout => crate::out_of_line::boxed!(self.stop_display_scanout(r.pipe)).await?,
                 Video => match r.protocol {
-                    Protocol::Tmds => self.stop_display_hdmi_video(r.port).await?,
-                    Protocol::Frl => self.stop_display_frl_video(r.port).await?,
-                    Protocol::Uhbr => self.stop_display_uhbr_video(r.port).await?,
-                    Protocol::UhbrMst => self.blank_display_uhbr_mst_video(r.port).await?,
-                    Protocol::Sst | Protocol::Mst => self.stop_display_dp_video(r.port).await?,
+                    Protocol::Tmds => {
+                        crate::out_of_line::boxed!(self.stop_display_hdmi_video(r.port)).await?
+                    }
+                    Protocol::Frl => {
+                        crate::out_of_line::boxed!(self.stop_display_frl_video(r.port)).await?
+                    }
+                    Protocol::Uhbr => {
+                        crate::out_of_line::boxed!(self.stop_display_uhbr_video(r.port)).await?
+                    }
+                    Protocol::UhbrMst => {
+                        crate::out_of_line::boxed!(self.blank_display_uhbr_mst_video(r.port))
+                            .await?
+                    }
+                    Protocol::Sst | Protocol::Mst => {
+                        crate::out_of_line::boxed!(self.stop_display_dp_video(r.port)).await?
+                    }
                 },
                 Scdc | PreLinkScdc => {
                     if r.protocol == Protocol::Frl {
-                        self.stop_frl_sink(r.port).await;
+                        crate::out_of_line::boxed!(self.stop_frl_sink(r.port)).await;
                     } else if r.scdc {
                         // Preserve the native best-effort legacy TMDS write,
                         // including unplug (the sink may already be back).
-                        let _ = self
-                            .display_scdc_write(r.port, super::modeset::scdc::TMDS_CONFIG, 0)
-                            .await;
+                        let _ = crate::out_of_line::boxed!(self.display_scdc_write(
+                            r.port,
+                            super::modeset::scdc::TMDS_CONFIG,
+                            0
+                        ))
+                        .await;
                     }
                 }
                 Payload => {
                     let stream = r.mst_stream.ok_or(otg::Error::Invalid)?;
-                    self.remove_display_mst_payload(r.port, stream).await?
+                    crate::out_of_line::boxed!(self.remove_display_mst_payload(r.port, stream))
+                        .await?
                 }
                 Frontend => {
                     if r.protocol == Protocol::UhbrMst {
-                        self.stop_display_uhbr_mst_stream(r.port).await?
+                        crate::out_of_line::boxed!(self.stop_display_uhbr_mst_stream(r.port))
+                            .await?
                     } else {
-                        self.stop_display_dp_frontend(r.port).await?
+                        crate::out_of_line::boxed!(self.stop_display_dp_frontend(r.port)).await?
                     }
                     // link_set_dsc_enable(false) after the stream:
                     // dp_set_dsc_on_rx's result is ignored, and a departed
                     // sink is not addressed.
                     if let Some(d) = r.mst_dsc.filter(|_| !status.unplugged) {
-                        let _ = self.set_display_mst_dsc(r.port, &d, false).await;
+                        let _ =
+                            crate::out_of_line::boxed!(self.set_display_mst_dsc(r.port, &d, false))
+                                .await;
                     }
                 }
                 Link => match r.protocol {
-                    Protocol::Tmds => self.stop_display_hdmi_link(r.port).await?,
-                    Protocol::Frl => self.stop_display_frl_link(r.port).await?,
+                    Protocol::Tmds => {
+                        crate::out_of_line::boxed!(self.stop_display_hdmi_link(r.port)).await?
+                    }
+                    Protocol::Frl => {
+                        crate::out_of_line::boxed!(self.stop_display_frl_link(r.port)).await?
+                    }
                     Protocol::Uhbr => {
-                        self.stop_display_uhbr_link(r.port, status.unplugged)
-                            .await?
+                        crate::out_of_line::boxed!(
+                            self.stop_display_uhbr_link(r.port, status.unplugged)
+                        )
+                        .await?
                     }
                     Protocol::Mst | Protocol::UhbrMst => {
-                        self.finish_mst_stream(r.port, r.pipe, status.unplugged)
-                            .await?
+                        crate::out_of_line::boxed!(self.finish_mst_stream(
+                            r.port,
+                            r.pipe,
+                            status.unplugged
+                        ))
+                        .await?
                     }
                     Protocol::Sst if status.unplugged => {
-                        self.stop_unplugged_display_dp_link(r.port).await?
+                        crate::out_of_line::boxed!(self.stop_unplugged_display_dp_link(r.port))
+                            .await?
                     }
-                    Protocol::Sst => self.stop_display_dp_link(r.port).await?,
+                    Protocol::Sst => {
+                        crate::out_of_line::boxed!(self.stop_display_dp_link(r.port)).await?
+                    }
                 },
-                Timing => self.retire_display_timing(r.pipe).await?,
+                Timing => crate::out_of_line::boxed!(self.retire_display_timing(r.pipe)).await?,
                 DscClock => {
                     self.stop_display_dscclk(r.pipe)?;
                     for q in r.odm {
@@ -451,7 +482,7 @@ impl Backend for ColdBoot {
                     }
                 }
                 Planes => {
-                    self.retire_display_planes().await?;
+                    crate::out_of_line::boxed!(self.retire_display_planes()).await?;
                 }
                 Release => {
                     self.release_display_surfaces(r.pipe)?;

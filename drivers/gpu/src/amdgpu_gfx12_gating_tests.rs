@@ -112,7 +112,8 @@ fn engine() -> Engine<Fake> {
             gc0: u64::from(GC0) * 4,
             gc1: u64::from(GC1) * 4,
         },
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         cg_flags: NAVI48_CG,
         sdma_count: 2,
         in_safe_mode: false,
@@ -443,7 +444,12 @@ fn gfx12_gating_constructor_resolves_banks_flags_and_sdma_count() -> TestResult 
     gpu.regs.len = u64::from(CTRL_3D_A + 1) * 4;
     // SAFETY: construction only validates discovery metadata; the inert
     // mapping is never accessed.
-    let owner = match unsafe { Gating::new(&gpu, Cap::bootstrap()) } {
+    let owner = match unsafe {
+        Gating::new(
+            &gpu,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        )
+    } {
         Ok(owner) => owner,
         Err(_) => return TestResult::Fail("Navi48 discovery refused"),
     };
@@ -460,25 +466,44 @@ fn gfx12_gating_constructor_resolves_banks_flags_and_sdma_count() -> TestResult 
     second.instance = 1;
     gpu.ip_blocks.push(second);
     // SAFETY: as above.
-    match unsafe { Gating::new(&gpu, Cap::bootstrap()) } {
+    match unsafe {
+        Gating::new(
+            &gpu,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        )
+    } {
         Ok(owner) if owner.engine.sdma_count == 2 => {}
         _ => return TestResult::Fail("second SDMA instance not counted"),
     }
     // A GC1 bank that ends before RLC_CGCG_CGLS_CTRL_3D is refused.
     gpu.regs.len -= 4;
     // SAFETY: as above.
-    if unsafe { Gating::new(&gpu, Cap::bootstrap()) }.is_ok() {
+    if unsafe {
+        Gating::new(
+            &gpu,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        )
+    }
+    .is_ok()
+    {
         return TestResult::Fail("truncated GC bank accepted");
     }
     // Another generation is refused.
     let navi22 = crate::amdgpu_gfx_navi22::tests::gpu();
     // SAFETY: as above.
-    if unsafe { Gating::new(&navi22, Cap::bootstrap()) }.is_ok() {
+    if unsafe {
+        Gating::new(
+            &navi22,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        )
+    }
+    .is_ok()
+    {
         return TestResult::Fail("non-RDNA4 GPU accepted");
     }
     // Revoked authority: built, but its first use fails closed before MMIO.
     gpu.regs.len += 4;
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     cap.revoke();
     // SAFETY: the revoked authority keeps every access off the null mapping.
     let mut owner = match unsafe { Gating::new(&gpu, cap) } {

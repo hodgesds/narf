@@ -100,82 +100,30 @@ pub(crate) fn symlink_absolute(
         // parent's group. A symlink's mode is always 0777 and never setgid.
         let mut mode = 0o777;
         let (uid, gid) = inode_init_owner(&*parent, false, &mut mode);
-        let link = match poll_blocking(parent.symlink(leaf, target_str))? {
-            Ok(link) => link,
-            Err(error) => return Some(Err(error)),
-        };
-        match poll_blocking(link.set_owners(uid, gid)) {
-            // `IS_DIRSYNC(dir)`: the new name commits before returning.
-            Some(Ok(())) => Some(dirsync_parent(link_path, &*parent).map(|()| link)),
-            // A filesystem with no per-inode owners (devfs, sysfs) keeps the
-            // link as it made it.
-            Some(Err(narf_filesystem::FsError::Unsupported)) => {
-                Some(dirsync_parent(link_path, &*parent).map(|()| link))
-            }
-            // Never leave behind a link that belongs to someone else: undo it
-            // and report why, as mkdir does.
-            failed => {
-                let _ = poll_blocking(parent.unlink(leaf));
-                Some(Err(failed.and_then(Result::err).unwrap_or(
-                    narf_filesystem::FsError::Io(narf_block::BlockError::IOError),
-                )))
-            }
-        }
+        let made = parent.symlink_with_owner(leaf, target_str, uid, gid);
+        // `IS_DIRSYNC(dir)`: the new name commits before returning.
+        Some(poll_blocking(made)?.and_then(|_| dirsync_parent(link_path, &*parent)))
     });
     if let Some(errno) = refused {
         ctx.set_return(SyscallReturn::ok(errno as u64));
         return;
     }
     match outcome {
-        Some(Some(Ok(_))) => {
+        Some(Some(Ok(()))) => {
             // inotify: a new symlink is IN_CREATE on the link path.
             crate::mqueue::notify_create(link_path, false);
             ctx.set_return(SyscallReturn::ok(0))
         }
         // An existing link name is EEXIST — systemd-tmpfiles creates symlinks
-        // and treats EEXIST as "already present" (idempotent). A read-only
-        // backing fs is EROFS. Never a bare -1 → EPERM.
-        Some(Some(Err(narf_filesystem::FsError::Busy))) => {
-            ctx.set_return(errno_ret(EEXIST))
-        }
-        Some(Some(Err(narf_filesystem::FsError::ReadOnly))) => {
-            ctx.set_return(errno_ret(EROFS))
-        }
-        Some(Some(Err(narf_filesystem::FsError::QuotaExceeded))) => {
-            ctx.set_return(errno_ret(EDQUOT))
-        }
-        // The backend's own failure (`vfs_symlink` -> `->symlink`): a full
-        // disk, a failing device or an unwritable directory is not "no such
-        // file", which is what every one of them used to read as.
-        Some(Some(Err(narf_filesystem::FsError::NoSpace))) => {
-            ctx.set_return(errno_ret(ENOSPC))
-        }
-        Some(Some(Err(narf_filesystem::FsError::Io(_)))) => ctx.set_return(errno_ret(EIO)),
-        Some(Some(Err(narf_filesystem::FsError::PermissionDenied))) => {
-            ctx.set_return(errno_ret(EACCES))
-        }
-        // The other answers of `may_create`.
-        Some(Some(Err(narf_filesystem::FsError::OperationNotPermitted))) => {
-            ctx.set_return(errno_ret(EPERM))
-        }
-        Some(Some(Err(narf_filesystem::FsError::Overflow))) => {
-            ctx.set_return(errno_ret(EOVERFLOW))
-        }
+        // and treats EEXIST as "already present" (idempotent).
+        Some(Some(Err(
+            narf_filesystem::FsError::Busy | narf_filesystem::FsError::AlreadyExists,
+        ))) => ctx.set_return(errno_ret(EEXIST)),
         Some(Some(Err(narf_filesystem::FsError::Unsupported))) => {
             ctx.set_return(errno_ret(EPERM)) // `if (!dir->i_op->symlink)`
         }
-        // `ext4_symlink` -> `fscrypt_prepare_symlink`: the target and its NUL
-        // must fit in one block.
-        Some(Some(Err(narf_filesystem::FsError::NameTooLong))) => {
-            ctx.set_return(errno_ret(ENAMETOOLONG))
-        }
-        // A damaged parent directory (EFSCORRUPTED / EFSBADCRC).
-        Some(Some(Err(narf_filesystem::FsError::Corrupted))) => {
-            ctx.set_return(errno_ret(EUCLEAN))
-        }
-        Some(Some(Err(narf_filesystem::FsError::BadChecksum))) => {
-            ctx.set_return(errno_ret(EBADMSG))
-        }
+        // What else `vfs_symlink` -> `->symlink` refuses it with.
+        Some(Some(Err(error))) => ctx.set_return(errno_ret(copy_fs_errno(error))),
         // Parent path/filesystem didn't resolve → the walk's errno.
         _ => ctx.set_return(errno_ret(path_lookup_errno(link_path, None))),
     }

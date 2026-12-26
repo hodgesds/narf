@@ -616,6 +616,17 @@ impl WbInode {
         drop(pin);
     }
 
+    /// An inode without links got one (`inc_nlink`, `linkat` of an
+    /// `O_TMPFILE` file): writeback keeps it again while it is dirty.
+    pub fn restore_nlink(&self) {
+        let _lists = self.bdi.list_lock.lock();
+        let mut st = self.i_lock.lock();
+        st.unlinked = false;
+        if st.pin.is_none() && self.io_list.load(Ordering::Relaxed) != IoList::None as u8 {
+            st.pin = self.ops.upgrade();
+        }
+    }
+
     /// The writeback half of Linux `evict()`: `inode_io_list_del` and
     /// `truncate_inode_pages_final`. Called from the node's drop, when
     /// nothing can be writing it any more.
@@ -2028,6 +2039,45 @@ pub async fn sync_inode_metadata(inode: &Arc<WbInode>, wait: bool) -> Result<(),
     };
     wbc.nr_to_write = 0;
     writeback_single_inode(inode, &mut wbc).await
+}
+
+/// The writeback context of a filesystem that has no dirty pages and writes
+/// names and sizes at once, but the times of an inode later, as
+/// `mark_inode_dirty` leaves them to the flusher. All its inodes count as one,
+/// whose [`InodeWritebackOps::write_inode`] writes every one that waits.
+#[derive(Debug)]
+pub struct LateInodes {
+    bdi: Arc<BackingDevInfo>,
+    wb: Arc<WbInode>,
+}
+
+impl LateInodes {
+    /// `name` labels the superblock and `ops` is its volume, which has to be
+    /// the owner of this: a volume with something to write is kept until it is
+    /// written, or [`BackingDevInfo::unregister_and_wait`] lets it go.
+    pub fn new(name: &str, ops: Weak<dyn InodeWritebackOps>) -> Self {
+        let bdi = BackingDevInfo::register(name);
+        let cache = Arc::new(PageCache::new());
+        cache.attach_bdi(&bdi);
+        let wb = WbInode::new(&bdi, cache, 0, 0, ops);
+        Self { bdi, wb }
+    }
+
+    /// Some inode waits to be written.
+    pub fn mark_dirty(&self) {
+        self.wb.mark_dirty(I_DIRTY_SYNC);
+    }
+
+    /// For `FsInstance::bdi`.
+    pub fn bdi(&self) -> Arc<BackingDevInfo> {
+        self.bdi.clone()
+    }
+}
+
+impl Drop for LateInodes {
+    fn drop(&mut self) {
+        self.bdi.unregister();
+    }
 }
 
 // ── mm/filemap.c: writing and waiting on one mapping ────────────────────

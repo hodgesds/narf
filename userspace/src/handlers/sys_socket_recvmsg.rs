@@ -268,8 +268,12 @@ pub(crate) fn sys_socket_recvmsg(ctx: &mut dyn TrapContext) {
                 let cred = sock
                     .passcred()
                     .then(|| report_ucred_to(current_task_id(), user_cred.unwrap_or_default()));
-                let ancillary_truncated =
-                    install_netlink_ancillary(msg_ptr, cred, sock.netlink_pktinfo());
+                let ancillary_truncated = install_netlink_ancillary(
+                    msg_ptr,
+                    cred,
+                    sock.netlink_pktinfo(),
+                    sock.take_netlink_nsid(),
+                );
                 if ancillary_truncated {
                     write_user_u32(msg_ptr + 48, 0x8); // MSG_CTRUNC
                 }

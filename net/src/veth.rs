@@ -184,19 +184,16 @@ fn register_end(
 }
 
 /// `veth_newlink`: create both ends or neither. The peer is in the namespace
-/// its own attributes name, else in that of the request; one without
-/// attributes is where the device goes.
+/// its own attributes name, else as [`LinkReq::peer_net`] says.
 fn veth_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
     let peer = parse_peer(data)?;
     let named_net = match &peer {
-        Some(peer) => link_ops::requested_net(req.nets, peer.attrs)?,
+        Some(peer) => link_ops::peer_net(req.nets, peer.attrs)?,
         None => None,
     };
-    let peer_ns = match (&named_net, &peer) {
-        (Some(net), _) => net.net_ns_id,
-        (None, Some(_)) => req.net_ns_id,
-        (None, None) => req.target_ns.unwrap_or(req.net_ns_id),
-    };
+    let peer_ns = named_net
+        .as_ref()
+        .map_or_else(|| req.peer_net(peer.is_some()), |net| net.net_ns_id);
     let peer = peer.unwrap_or(PeerReq {
         name: None,
         address: None,
@@ -214,6 +211,11 @@ fn veth_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
     // "if (ifmp && (dev->ifindex != 0)) peer->ifindex = ifmp->ifi_index;"
     let index_b = if req.ifindex != 0 { peer.ifindex } else { 0 };
     let name_b = register_end(peer_pattern, mac_b, id_b, index_b, peer.mtu, peer_ns)?;
+    if peer.name.is_some() {
+        let _ = iface::with_features(&name_b, |dev| {
+            dev.name_assign_type = iface::NET_NAME_USER;
+        });
+    }
     let name_a = match register_end(pattern, mac_a, id_a, req.ifindex, req.mtu, req.dev_net()) {
         Ok(name) => name,
         Err(e) => {
@@ -315,6 +317,7 @@ pub static VETH_LINK_OPS: RtnlLinkOps = RtnlLinkOps {
     owns: veth_owns,
     fill_info: |_| None,
     get_iflink: veth_get_iflink,
+    get_link_net: |name| link_ops::net_of_iflink(veth_get_iflink(name)),
 };
 
 /// Every veth pair, for tests.

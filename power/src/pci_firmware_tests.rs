@@ -112,8 +112,10 @@ fn native_metadata() -> Result<(), &'static str> {
     let child = endpoint.device(3, 0);
     let absent_child = missing.device(3, 1);
     narf_bus::registry::install(vec![bridge.device(0, 1), child, absent_child]);
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
-    let absent_cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
+    let absent_cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let power = crate::bootstrap_power_authority();
     // SAFETY: serialized scope; all facades below are dropped first.
     let _authority = unsafe { __test_platform_authority_scope(&power) }

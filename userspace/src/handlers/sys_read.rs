@@ -536,6 +536,14 @@ pub(crate) fn sys_read(ctx: &mut dyn TrapContext) {
             return;
         }
     }
+    let segment = ImportedRwIovec {
+        base: user_ptr,
+        len: count,
+    };
+    if let Err(errno) = direct_io_check(&endpoint, offset, &[segment]) {
+        ctx.set_return(errno_ret(errno));
+        return;
+    }
     while total < count {
         let want = core::cmp::min(CHUNK, count - total);
         let transactional = if let Some(pipe) = endpoint

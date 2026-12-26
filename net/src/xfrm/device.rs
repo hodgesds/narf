@@ -83,6 +83,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
 use narf_lib::sync::IrqSafeSpinLock;
 
+use super::output::Way;
 use super::policy::XfrmPolicy;
 use super::selector::addr_equal;
 use super::state::{XfrmState, EINVAL, EOPNOTSUPP, KM_ACQ};
@@ -299,25 +300,21 @@ fn dev_by_index(net_ns_id: u64, ifindex: i32) -> Option<NetIfaceSnapshot> {
     crate::iface::lookup_ifindex(ifindex as u32).filter(|d| d.net_ns_id == net_ns_id)
 }
 
-/// `__xfrm_dst_lookup(...)->dev`: the device of the route to `daddr`.
-pub(crate) fn route_dev(net_ns_id: u64, family: u16, daddr: &XAddr) -> Option<NetIfaceSnapshot> {
+/// `__xfrm_dst_lookup(...)->dev`: the device of the route to `daddr`, looked up by
+/// `way`.
+fn route_dev(net_ns_id: u64, family: u16, daddr: &XAddr, way: &Way) -> Option<NetIfaceSnapshot> {
     if family == AF_INET {
         let d = [daddr[0], daddr[1], daddr[2], daddr[3]];
         if crate::iface::is_local_addr_in(net_ns_id, d) {
             return crate::iface::lookup_in(net_ns_id, "lo");
         }
-        let r = crate::route::route_lookup_in(net_ns_id, crate::ipv4::Ipv4Addr(d))?;
+        let r = crate::route::route_output(&way.flow4(net_ns_id, d)).ok()?;
         return crate::iface::lookup_in(net_ns_id, &r.iface);
     }
     if crate::ipv6::addrs::is_local_in(net_ns_id, daddr) {
         return crate::iface::lookup_in(net_ns_id, "lo");
     }
-    let name = match crate::ipv6::route::lookup_in(net_ns_id, daddr, None) {
-        crate::ipv6::route::NextHop::Direct(i) => i,
-        crate::ipv6::route::NextHop::Gateway { iface, .. } => iface,
-        crate::ipv6::route::NextHop::Unreachable => return None,
-    };
-    crate::iface::lookup_in(net_ns_id, &name)
+    way.egress6(net_ns_id, daddr).map(|(dev, _)| dev)
 }
 
 // ── SAs ────────────────────────────────────────────────────────────────
@@ -345,12 +342,17 @@ pub fn state_add(n: &NetXfrm, x: &Arc<XfrmState>, xuo: &UserOffload) -> Result<(
     let dev = match dev_by_index(n.net_ns_id, xuo.ifindex) {
         Some(d) => d,
         None => {
-            let (_, daddr) = if inbound {
+            let (saddr, daddr) = if inbound {
                 (&x.daddr, &x.saddr)
             } else {
                 (&x.saddr, &x.daddr)
             };
-            match route_dev(n.net_ns_id, x.family, daddr) {
+            let way = Way {
+                src: *saddr,
+                mark: Way::default().through(x).mark,
+                ..Way::default()
+            };
+            match route_dev(n.net_ns_id, x.family, daddr, &way) {
                 Some(d) => d,
                 None => return if packet { Err(EINVAL) } else { Ok(()) },
             }
@@ -562,16 +564,8 @@ pub(crate) fn validate_xmit(dev: &NetIfaceSnapshot, frame: &[u8], xo: &XfrmTxOff
     // The SA lives in the namespace of the device it is bound to.
     let owner =
         crate::iface::lookup_ifindex(xo.ifindex.get()).map_or(dev.net_ns_id, |d| d.net_ns_id);
-    let x = super::net_if_exists(owner).and_then(|n| {
-        n.state_find_by(|x| {
-            x.offload().is_some_and(|o| {
-                o.ifindex == xo.ifindex.get()
-                    && o.handle == xo.handle
-                    && o.dir == XFRM_DEV_OFFLOAD_OUT
-                    && o.ty == XFRM_DEV_OFFLOAD_CRYPTO
-            })
-        })
-    });
+    let x = super::net_if_exists(owner)
+        .and_then(|n| n.state_find_offloaded(xo.ifindex.get(), xo.handle));
     match x.and_then(|x| sw_fallback(&x, frame, xo)) {
         Some(f) => Validated::Sw(f),
         None => {

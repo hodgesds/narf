@@ -478,6 +478,7 @@ struct Session {
     role: u16,
     local: [u8; 6],
     remote: [u8; 6],
+    /// The kernel's own name of the net device.
     ifname: String,
     ctl: ControlState,
     /// Packets received before the session took the channel
@@ -507,7 +508,7 @@ fn mac_from_bdaddr(bdaddr: &[u8; 6]) -> [u8; 6] {
 /// `peer_bdaddr` is in HCI (little-endian) order. `device` is the
 /// requested interface name (empty: `bnep%d`). `pending` holds
 /// packets the socket received but userspace never read. Returns
-/// the interface name.
+/// the kernel's own name of the interface.
 #[allow(clippy::too_many_arguments)]
 pub fn add_connection(
     dev: u16,
@@ -589,7 +590,8 @@ fn conninfo(s: &Session) -> ConnInfo {
         role: s.role,
         state: BT_CONNECTED,
         dst: s.remote,
-        device: s.ifname.clone(),
+        // `dev->name`: what programs call it now.
+        device: String::from(&*narf_net::iface::ifname_of(&s.ifname)),
     }
 }
 
@@ -797,6 +799,8 @@ pub(crate) fn broker_add(
         req.device,
         req.pending,
     )
+    // `strcpy(req->device, dev->name)`.
+    .map(|name| String::from(&*narf_net::iface::ifname_of(&name)))
     .map_err(BnepError::errno)
 }
 

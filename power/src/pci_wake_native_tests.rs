@@ -155,8 +155,10 @@ fn native_owner_uses_real_grants_routes_and_terminal_rollback() -> Result<(), &'
     let parent = device(&bridge, 0, 1);
     let child2 = device(&endpoint2, 3, 1);
     narf_bus::registry::install(vec![parent, child, child2]);
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
-    let cap2 = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
+    let cap2 = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let power = crate::bootstrap_power_authority();
     *AUTHORITY.lock() = None;
     if !matches!(PciWake::discover(&cap, child), Err(WakeError::Authority)) {
@@ -377,7 +379,8 @@ fn native_s5_route_stays_armed_through_power_off() -> Result<(), &'static str> {
     endpoint.put(0x84, 0xa55a_0000);
     let child = device(&endpoint, 3, 0);
     narf_bus::registry::install(vec![device(&bridge, 0, 1), child]);
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     install_authority(&crate::bootstrap_power_authority()).map_err(|_| "platform grant refused")?;
     narf_acpi::record_sci_vector(0x67);
     let mut bytes = [0, 0, 0x20, 0]; // GPE 69 runtime-enabled
@@ -481,7 +484,8 @@ fn native_owner_shares_acpi_wakeup_preparation() -> Result<(), &'static str> {
     let child = device(&endpoint, 3, 0);
     let parent = device(&bridge, 0, 1);
     narf_bus::registry::install(vec![parent, child]);
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let power = crate::bootstrap_power_authority();
     install_authority(&power).map_err(|_| "real platform grant refused")?;
     narf_acpi::record_sci_vector(0x67);
