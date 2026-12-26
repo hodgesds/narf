@@ -26,6 +26,14 @@
 pub mod core {
     use core::sync::atomic::{AtomicU32, Ordering};
 
+    /// `net.core.mem_pcpu_rsv`: how many pages of socket memory a CPU takes or
+    /// gives back before it touches the count that all CPUs share. 1 MiB, and
+    /// never less.
+    pub static MEM_PCPU_RSV: AtomicU32 = AtomicU32::new(MEM_PCPU_RSV_MIN);
+
+    /// `SK_MEMORY_PCPU_RESERVE`.
+    pub const MEM_PCPU_RSV_MIN: u32 = 256;
+
     /// `net/core/default_qdisc` (`proc_do_default_qdisc`,
     /// `net/core/sysctl_net_core.c`): the qdisc `attach_default_qdiscs`
     /// (`net/sched/sch_generic.c`) grafts on a queue with no `tc`-chosen
@@ -278,7 +286,7 @@ pub mod multipath {
 pub mod ipv4 {
     use alloc::collections::BTreeMap;
     use alloc::string::String;
-    use core::sync::atomic::{AtomicU32, Ordering};
+    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
     use crate::sync::IrqSafeSpinLock;
 
@@ -490,6 +498,41 @@ pub mod ipv4 {
 
     /// `net.ipv4.tcp_sack`. Linux default 1.
     pub static TCP_SACK: AtomicU32 = AtomicU32::new(1);
+
+    /// `net.ipv4.tcp_mem` and `net.ipv4.udp_mem`: the pages that all sockets of
+    /// the protocol may hold before it is careful, under pressure, and refuses
+    /// more. Without a limit until [`init_memory_limits`].
+    pub static TCP_MEM: [AtomicU64; 3] = [const { AtomicU64::new(i64::MAX as u64) }; 3];
+    pub static UDP_MEM: [AtomicU64; 3] = [const { AtomicU64::new(i64::MAX as u64) }; 3];
+
+    /// `net.ipv4.tcp_rmem[0]` and `tcp_wmem[0]`, `udp_rmem_min` and
+    /// `udp_wmem_min`: what a socket may hold when its protocol is past the
+    /// first two.
+    pub static TCP_RMEM_MIN: AtomicU32 = AtomicU32::new(4096);
+    pub static TCP_WMEM_MIN: AtomicU32 = AtomicU32::new(4096);
+    pub static UDP_RMEM_MIN: AtomicU32 = AtomicU32::new(4096);
+    pub static UDP_WMEM_MIN: AtomicU32 = AtomicU32::new(4096);
+
+    /// `net.ipv4.tcp_max_orphans`: connections that no process has any more and
+    /// that still have something to send or to wait for.
+    pub static TCP_MAX_ORPHANS: AtomicU32 = AtomicU32::new(4096);
+
+    /// Give the limits that depend on the memory of the machine their defaults
+    /// (`tcp_init_mem`, `tcp_init`, `udp_init`), with `free` pages for the
+    /// kernel to give out (`nr_free_buffer_pages`) and `all` in the machine.
+    pub fn init_memory_limits(free: u64, all: u64) {
+        for (limits, share) in [(&TCP_MEM, 16), (&UDP_MEM, 8)] {
+            let limit = (free / share).max(128);
+            let low = limit / 4 * 3;
+            for (value, pages) in limits.iter().zip([low, limit, low * 2]) {
+                value.store(pages, Ordering::Relaxed);
+            }
+        }
+        // `alloc_large_system_hash("TCP established")`: a bucket for each
+        // 128 KiB, of which there are half as many orphans.
+        let buckets = (all / 32).max(1).next_power_of_two().min(512 * 1024);
+        TCP_MAX_ORPHANS.store((buckets / 2) as u32, Ordering::Relaxed);
+    }
 
     /// `net.ipv4.tcp_rmem[2]`: the most receive-buffer autotuning may give
     /// one connection (`tcp_rcvbuf_grow`). Linux default 6 MiB.

@@ -1864,6 +1864,9 @@ impl narf_net::iface::DeviceControl for Igc {
     fn nic(&self) -> Option<&dyn narf_net::nic::NicControl> {
         Some(self)
     }
+    fn unicast_filter(&self) -> bool {
+        true
+    }
     fn configure(&self, desired: &narf_net::iface::DeviceConfig) -> Result<(), i32> {
         let _control = self.control().map_err(|_| 16)?;
         if !(68..=MAX_MTU).contains(&desired.mtu)

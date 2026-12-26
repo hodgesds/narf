@@ -84,6 +84,7 @@ pub mod stack_highwater;
 // (its canary write into a poisoned block then self-reported at boot).
 #[cfg_attr(feature = "kasan", sanitize(address = "off"))]
 pub mod slab;
+pub mod sock_memcg;
 pub mod spd5;
 pub mod swap;
 pub mod swap_block;
@@ -159,6 +160,26 @@ pub use cgroup_charge::{
     install_hugetlb_charge_hooks, install_page_charge_hooks, install_page_stat_hook,
     memcg_oom_requests, KernelCharge, MemcgId, MemcgPageKind,
 };
+pub use sock_memcg::SockMemcg;
+
+/// Kernel memory charged to the memory cgroup of the task that had it
+/// allocated, see `cgroup_charge`. Nothing is charged without memory cgroups.
+#[cfg(not(feature = "cgroup"))]
+#[derive(Debug, Default)]
+pub struct KernelCharge(());
+
+#[cfg(not(feature = "cgroup"))]
+impl KernelCharge {
+    #[must_use]
+    pub fn current(_bytes: u64) -> Option<Self> {
+        Some(Self(()))
+    }
+
+    #[must_use]
+    pub fn current_anyway(_bytes: u64) -> Self {
+        Self(())
+    }
+}
 
 /// Per-arch offset that maps a physical RAM address to its
 /// **kernel** virtual address. The kernel uses this to access

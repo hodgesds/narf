@@ -35,9 +35,9 @@ const ERANGE: i32 = 34;
 pub const IFNAMSIZ: usize = 16;
 
 /// The most devices that a network namespace other than the initial one has.
-/// Linux has no number: it charges a device to the memory cgroup of the task that
-/// makes it (`alloc_netdev_mqs`), which NARF does for user memory only. All
-/// devices are in one list here, which is why this is not more.
+/// Linux has no number, only the memory cgroup of the task that makes a device
+/// (`alloc_netdev_mqs`), to which it is charged here too. All devices are in one
+/// list here, which is what the number is for.
 const MAX_DEVICES: usize = 4096;
 
 /// Whether namespace `net_ns_id` may have one device more (`ENOMEM`).

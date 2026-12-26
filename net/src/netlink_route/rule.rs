@@ -378,6 +378,7 @@ pub(super) fn apply(
     let net_ns_id = authority.net_ns_id;
     let (mut rule, priority) = parse(request, authority, msg)?;
     let rule = if hdr.msg_type == RTM_NEWRULE {
+        let memory = crate::fib_rules::rule_memory()?;
         if rule.action == ACT_TO_TABLE {
             if family == AF_INET6 {
                 if rule.table == 0 {
@@ -391,7 +392,7 @@ pub(super) fn apply(
         }
         let exclusive = hdr.flags & NLM_F_EXCL != 0;
         with_rules(net_ns_id, family, |rules| {
-            rules.insert(rule, priority, exclusive, msg)
+            rules.insert(rule, priority, exclusive, msg, memory)
         })?
     } else {
         with_rules(net_ns_id, family, |rules| {

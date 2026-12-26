@@ -3046,7 +3046,7 @@ pub struct BondingAttrHooks {
     pub attrs: &'static [(&'static str, bool)],
     pub show: fn(&str, &str) -> Option<String>,
     pub store: fn(&str, &str, &[u8]) -> Result<(), crate::FsError>,
-    /// `IFF_MASTER` and `IFF_SLAVE` of a device's `dev->flags`.
+    /// `IFF_MASTER`, `IFF_SLAVE` and `IFF_NOARP` of a device's `dev->flags`.
     pub flags: fn(&str) -> u32,
     /// The files of a slave's `bonding_slave` (`slave_attrs`), read by slave
     /// and file.

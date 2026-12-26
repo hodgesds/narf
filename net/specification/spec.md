@@ -1156,7 +1156,9 @@ the list as it is and do not hear the missing groups. Control transactions
 are serialized per interface without masking IRQs across the driver callback;
 reentrant/concurrent changes return EBUSY, but a receive mode of a device that
 is configured under rtnl (`configures_under_rtnl`) goes into the registry and
-the device is told later (`rx_mode::defer`). Metadata commits only after the
+the device is told later (`rx_mode::defer`). A device whose control has no
+`unicast_filter` is asked to be promiscuous while it has another unicast
+address (`IFF_UNICAST_FLT`, `uc_promisc`). Metadata commits only after the
 driver accepts; a receive-mode change is then applied to what the registry has
 by that time, and a new address gives a new ownership epoch. Re-registration clears the old hook. Drivers without a hook
 retain registry-only behavior. `try_set_mtu`/`try_set_mac` preserve driver
@@ -1327,10 +1329,11 @@ counters; it returns `None` for the initial namespace. A frame sent on it is
 received on it, in that namespace only. Kernel IPv6 frames are dropped there
 until the IPv6 receive path takes its device rather than a name.
 
-`iface::change_namespace_loopback(ns, LoopbackChange) -> Option<bool>` is the
-only way to change a namespace's `lo`. `LoopbackChange` is one of `Link(up)`,
+`iface::change_namespace_loopback(ns, LoopbackChange) -> Result<bool, i32>` is
+the only way to change a namespace's `lo`. `LoopbackChange` is one of `Link(up)`,
 `AddIpv4(addr, prefix)`, `DelIpv4(addr, prefix)` or `Mtu(mtu)`. It returns
-`None` when the namespace has no `lo` of its own and `Some(false)` when
+`ENODEV` when the namespace has no `lo` of its own, `ENOBUFS` when the memory
+cgroup of the task has no room for an address, and `Ok(false)` when
 nothing changed. It applies the Linux side effects: bringing `lo` up adds
 127.0.0.1/8 unless that address is already there (`inetdev_event`
 NETDEV_UP), and it holds `::1/128` while it is up. Taking it down keeps its
@@ -1678,15 +1681,15 @@ The peer of a `veth` device takes its name, address, MTU, namespace, index and
 device (`EINVAL` for `lo`), or the lower device of the macvlan that `IFLA_LINK`
 names; stacks are limited to `MAX_NEST_DEV` (`EMLINK`). Its name is checked by
 `dev_valid_name` and its MTU is at most that of the lower device (`EINVAL`),
-which must have no `rx_handler` (`EBUSY`). A `macvlan` goes with its lower device,
+which must have no other `rx_handler` (`EBUSY`). A `macvlan` goes with its lower device,
 and a `vxlan` device when the one of `IFLA_VXLAN_LINK` ends or leaves the namespace.
 
 Each network namespace has its own lists of routes, rules and IPv6 addresses
 (`per_net::PerNet`), so what one configures costs the others' packets nothing, and
 they end with it. The registry has the initial namespace's devices first. A
 namespace other than the initial one has at most 65,536 addresses, routes and
-rules together (`ENOBUFS`) and 4,096 devices (`ENOMEM`): Linux charges these to
-the memory cgroup, and NARF charges user memory only. The settings of a device
+rules together (`ENOBUFS`) and 4,096 devices (`ENOMEM`), for the length of the
+lists that are walked with interrupts off (§3.6e). The settings of a device
 below `net.ipv4.conf` and `net.ipv6.conf` go with it, and start afresh when it
 moves to another namespace.
 
@@ -3301,6 +3304,53 @@ Kernel tests: `net/ipsec` (`net/src/xfrm/tests.rs`, `net/src/key/tests.rs`),
 `vectors_ipcomp.py`), `net/ipsec/espintcp` (`net/src/xfrm/espintcp_tests.rs`),
 `net/ipsec/offload` (`net/src/xfrm/offload_tests.rs`, a model AES-GCM NIC).
 
+### 3.6d Memory of socket buffers (`sk_mem`, Linux `__sk_mem_raise_allocated`)
+
+`sk_mem::ProtoMem` is the memory of one protocol: `TCP_MEM` and `UDP_MEM` count
+the pages that the sockets of all namespaces hold against the three limits of
+`net.ipv4.tcp_mem` and `udp_mem` (`narf_lib::sysctl::ipv4::init_memory_limits`
+sets Linux's shares of the memory free at boot). An `SkMem` is what one socket
+holds. `hold(total, Want)` takes the pages that `total` bytes need, or refuses
+as `__sk_mem_raise_allocated` does; `hold_anyway` passes every limit;
+`release_to` and a drop give back. The same pages are charged to the
+`narf_memory::SockMemcg` of the socket: `memory.max` refuses them to a send, and
+what has arrived is charged past it (`gfp_memcg_charge`). A CPU gathers `net.core.mem_pcpu_rsv`
+pages before it changes the count, and `SockMemcg` has a stock for each CPU, so
+a packet writes nothing that CPUs share.
+
+`UdpRmem` is the receive queue of a UDP socket: `queue(size, rcvbuf)` is
+`__udp_enqueue_schedule_skb`, and what it refuses is counted for its namespace
+(`mib_in`: `RcvbufErrors`, `MemErrors`). ICMP and raw sockets have `SO_RCVBUF`
+alone, as `ping_prot` and `raw_prot`.
+
+A TCP connection (`tcp::mem`) holds pages for the storage of its two buffers. A
+send without memory queues what fits, and up to `tcp_wmem[0]` in any case; a
+writer that got nothing tries again after an ACK or at most 200 ms
+(`Tcb::mem_wait_deadline_cycles`). An arriving segment without memory costs the
+out-of-order data after it and is then dropped with an ACK that closes the
+window, unless there is nothing at all to read. `tcp::core::set_memcg` names the cgroup:
+that of the socket which connected or listened, and for an accepted one that of
+the task that accepts it, with what it holds by then. A closed connection past
+`net.ipv4.tcp_max_orphans`, or with data past `tcp_mem[2]`, is reset. A loopback
+stream of `narf-userspace` holds its pages for the end that reads it.
+
+### 3.6e Memory of what a program has the network keep (`obj_memory`)
+
+What Linux allocates with `GFP_KERNEL_ACCOUNT` or from a `SLAB_ACCOUNT` cache is
+charged to the memory cgroup of the task that asks for it, with an `ObjMemory`
+in the object. It is taken before any lock of a packet path, given back when the
+object goes, whoever removes it, and a refusal is Linux's errno.
+
+| Object | Charged | Refusal |
+| --- | --- | --- |
+| IPv4 and IPv6 address, with its prefix route | yes | `ENOBUFS` |
+| IPv4 route, IPv6 route, rule | yes | `ENOBUFS`, `ENOMEM`, `ENOMEM` |
+| device made by a program, with its counters | yes | `ENOMEM` |
+| network namespace with its `lo` (`NETWORK_NAMESPACE_MEMORY`, by the caller of `create_network_namespace`) | yes | `ENOMEM` |
+| nftables table, chain, rule, set, element | yes | `ENOMEM` |
+| list of next hops of an IPv4 route (`fib_info`), neighbour, nexthop, conntrack entry, xfrm state and policy, qdisc, class and filter, bridge `fdb`/`mdb`, vxlan `fdb`, WireGuard peer | no, as in Linux | their own limits |
+| what the kernel makes itself: address or route from an advertisement, device of a driver | no | |
+
 ### 3.7 In-kernel TCP socket calls and errno (`tcp_stack`)
 
 The kernel-TCP socket paths (`SocketState::InetWired` and
@@ -3396,9 +3446,11 @@ a reader that consumed more than in the previous round has its window limit
 raised to twice that amount plus slow-start headroom, up to half of
 `net.ipv4.tcp_rmem[2]` and the negotiated window scale. Send:
 `tcp_sndbuf_expand` raises a full send buffer to twice the congestion window,
-up to `net.ipv4.tcp_wmem[2]`. `SO_RCVBUF`/`SO_SNDBUF` lock the respective
-buffer, and `net.ipv4.tcp_moderate_rcvbuf=0` disables receive growth. Buffers
-never shrink. `tcp_info.rcv_space` reports the current receive limit.
+up to `net.ipv4.tcp_wmem[2]`, unless TCP is short of memory
+(`tcp_should_expand_sndbuf`). `SO_RCVBUF`/`SO_SNDBUF` lock the respective
+buffer, and `net.ipv4.tcp_moderate_rcvbuf=0` disables receive growth. A receive
+limit never shrinks, a send limit only for want of memory
+(`sk_stream_moderate_sndbuf`). `tcp_info.rcv_space` reports the current receive limit.
 
 ### Transmit backpressure (`txq`)
 
@@ -4145,7 +4197,63 @@ nothing is ever received. `RTM_DELLINK` unregisters the device. Not yet:
 `IFF_NOARP` / clearing `IFF_MULTICAST` (no per-device flags word in the
 registry), `IFLA_CARRIER` changes (no `ndo_change_carrier` hook), and
 the `numdummies` module parameter (remainder of #4078, with the
-veth/bridge/macvlan/vxlan kinds).
+veth/bridge/vxlan kinds).
+
+`ip link add link <lower> type macvlan` makes an Ethernet device with an address
+of its own on another one, as `drivers/net/macvlan.c`
+(`macvlan::MACVLAN_LINK_OPS`):
+
+- `IFLA_MACVLAN_MODE` is `private`, `vepa` (the default), `bridge`, `passthru` or
+  `source` (`EINVAL` for another). A `passthru` device is the only one of its lower
+  device, and cannot become or stop being one (`EINVAL`).
+  `IFLA_MACVLAN_FLAGS`, `IFLA_MACVLAN_BC_QUEUE_LEN` (1000) and
+  `IFLA_MACVLAN_BC_CUTOFF` (1) can change at any time, and so can the list of
+  senders of a `source` device (`IFLA_MACVLAN_MACADDR_MODE`; `EINVAL` for a device
+  of another mode). A dump has all of them.
+- The lower device has one `rx_handler` for all its macvlan devices (`EBUSY` for a
+  device with another one). A frame for a running macvlan device's address goes
+  round again as one of that device (`RxHandlerResult::Another`). Clones go through
+  `softnet::netif_rx` as `Entry::Handed`, which keeps the metadata, the tag and the
+  packet type. Broadcasts, and frames for groups that more than `BC_CUTOFF` macvlan
+  devices joined, wait for a work in a queue; one that finds it full counts in the
+  lower device's `rx_dropped`. LINUX-GAP: the lists of a device lack the groups that
+  its sockets joined (`STACK_REGISTERS_MC_GROUPS`), so it gets every IPv4 and IPv6
+  group, and the queue takes them when more than `BC_CUTOFF` devices run. The IP
+  stack drops what is for a group that it did not join.
+- A running device's address, groups, `IFF_PROMISC` and `IFF_ALLMULTI` are on the
+  lower device, and leave it when the device stops. An address that the lower
+  device or another running macvlan device has is `EADDRINUSE`, when it is set or
+  when the device is opened. A `passthru` device shares the lower device's address,
+  and the lower device gets its own back when the macvlan device goes.
+- The MTU is at least 68, at most the lower device's (`EINVAL`), and shrinks with
+  it. Carrier, offloads and VLAN filter are the lower device's.
+
+`ip link add link <lower> type ipvlan` makes a device that shares the address of
+another one and is told apart by its IP addresses, as `drivers/net/ipvlan/`
+(`ipvlan::IPVLAN_LINK_OPS`):
+
+- `IFLA_IPVLAN_MODE` is `l2`, `l3` (the default) or `l3s`, and
+  `IFLA_IPVLAN_FLAGS` `private` or `vepa`, not both (`EINVAL`). Both belong to the
+  lower device: a new device or a change sets them for all of its ipvlan devices.
+  Who changes them must administer the namespace of the lower device (`EPERM`).
+- The lower device has one `rx_handler` for them (`EBUSY`), and an ipvlan device can
+  have none (`EINVAL`) and no VLAN device (`EOPNOTSUPP`). A packet goes to the
+  running device that has the address which it, its ARP request or its Neighbor
+  Solicitation is for (`ifaddr::position_of`, `ipv6::addrs::holders_in`), with the
+  packet type it had: the IP stack there drops one for another station.
+- An address that another ipvlan device of the lower device has is `EADDRINUSE`
+  for `add_ipv4`, `set_primary_ipv4` and `add_ipv6`.
+- In `l2`, groups and broadcasts of both directions wait for a work in a queue of
+  1000 frames. In `l3` and `l3s` the device is `IFF_NOARP` (`ipvlan::is_noarp`),
+  what it sends is routed by the rules and tables of the lower device's namespace,
+  with that device as the output device, and passes LOCAL_OUT and POST_ROUTING
+  there; a broadcast is dropped. In `l3s` what arrives passes PRE_ROUTING and
+  LOCAL_IN of the lower device's namespace, and is routed and delivered in the
+  ipvlan device's (`ipvlan::l3_rcv`, `ipv6_stack::rx_l3s`). Both hold for IPv4 and
+  IPv6. LINUX-GAP: the mark of a packet is not known to those rules.
+- The MAC address cannot be set (`EOPNOTSUPP`). `dev_id` tells the devices apart, and
+  is in the middle of the interface identifier of an autoconfigured IPv6 address.
+  MTU, carrier and offloads follow the lower device, and the device goes with it.
 
 Software devices give received frames back to the stack through
 `softnet::netif_rx` (`netif_rx`, `gro_cells_receive`): a veth end, a VXLAN or

@@ -65,7 +65,15 @@ pub(crate) fn sys_socketpair(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EOPNOTSUPP));
         return;
     }
+    // `unix_create1` for each end.
+    let memory = crate::socket::SocketFile::memory();
+    let (Some(memory_a), Some(memory_b)) = (memory, crate::socket::SocketFile::memory()) else {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    };
     let (a, b) = crate::socket::SocketFile::unix_pair(kind);
+    a.set_memory(memory_a);
+    b.set_memory(memory_b);
     if nonblock {
         a.set_nonblock(true);
         b.set_nonblock(true);

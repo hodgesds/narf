@@ -1265,6 +1265,10 @@ impl iface::DeviceControl for BondControl {
         true
     }
 
+    fn unicast_filter(&self) -> bool {
+        true
+    }
+
     /// Nothing waits here: a receive mode comes from the receive path too,
     /// which an rtnl holder may be waiting for (`crate::rx_mode`).
     fn configure(&self, config: &iface::DeviceConfig) -> Result<(), i32> {

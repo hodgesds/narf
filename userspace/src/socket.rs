@@ -37,6 +37,9 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use narf_filesystem::{FileOps, FsError, FsFuture, InodeHold, InodeKey, Mode, Stat};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_memory::SockMemcg;
+use narf_net::sk_mem::{SkMem, UdpRmem, Want, TCP_MEM};
+use narf_net::tcp::socket_buf::{ring_capacity_for, ring_trim};
 
 pub(crate) mod af_alg;
 mod alt;
@@ -1332,6 +1335,11 @@ pub struct SocketFile {
     /// `sk->sk_uid`: the creator's fsuid (Linux `sock_init_data` →
     /// `current_fsuid()`). The uid column of `/proc/net/{tcp,udp}*`.
     sk_uid: u32,
+    /// `sk->sk_memcg`: the memory cgroup of the task that made or accepted the
+    /// socket, to which its buffers are charged. Only TCP and UDP have it.
+    memcg: IrqSafeSpinLock<SockMemcg>,
+    /// The socket itself, see [`Self::memory`].
+    own_memory: IrqSafeSpinLock<narf_memory::KernelCharge>,
     /// The Landlock domain that the socket was made in
     /// (`sock->file->f_cred`).
     landlock: Option<Arc<crate::landlock::Domain>>,
@@ -1942,9 +1950,8 @@ enum SocketState {
         /// `SOCK_BINDPORT_LOCK`: bind() named a port, so a disconnect keeps
         /// it; an autobound port is released instead.
         port_locked: bool,
-        /// Bytes charged against `SO_RCVBUF` by the queued datagrams
-        /// (`sk_rmem_alloc`).
-        rmem: usize,
+        /// What the queued datagrams are charged (`sk_rmem_alloc`).
+        rmem: UdpRmem,
     },
     /// AF_INET6 SOCK_DGRAM endpoint. Native IPv6 bindings remain separate
     /// from IPv4; dual-stack wildcard arbitration is explicit rather than
@@ -1959,7 +1966,7 @@ enum SocketState {
         /// disconnect keeps it.
         addr_locked: bool,
         port_locked: bool,
-        rmem: usize,
+        rmem: UdpRmem,
     },
     /// AF_UNIX SOCK_DGRAM endpoint. Same shape as InetDgram but keyed by
     /// a unix address (pathname or abstract name).
@@ -2395,6 +2402,8 @@ fn map_admin_ioctl_error(error: narf_net::AdminError) -> FsError {
         narf_net::AdminError::DeviceError(22 | 34) => FsError::InvalidPath,
         narf_net::AdminError::DeviceError(19) => FsError::NoDevice,
         narf_net::AdminError::DeviceError(16) => FsError::Busy,
+        // No room in the memory cgroup of the task.
+        narf_net::AdminError::DeviceError(12 | 105) => FsError::OutOfMemory,
         narf_net::AdminError::DeviceError(95) => FsError::Unsupported,
         narf_net::AdminError::DeviceError(_) => FsError::Io(narf_block::BlockError::IOError),
         narf_net::AdminError::AuthorityRevoked => FsError::OperationNotPermitted,
@@ -2552,6 +2561,52 @@ impl SocketFile {
         }
     }
 
+    /// The rings of a loopback TCP connection that this socket opens: the one it
+    /// writes to, and the one it reads. What waits in a ring is memory of the
+    /// socket that reads it. The other end has no cgroup until it is accepted.
+    fn tcp_loopback_rings(&self) -> (Arc<RingBuf>, Arc<RingBuf>) {
+        let ns = self.net_ns_id();
+        let mine = self.memcg.lock().clone();
+        (
+            Arc::new(RingBuf::new_tcp(ns, SockMemcg::default())),
+            Arc::new(RingBuf::new_tcp(ns, mine)),
+        )
+    }
+
+    /// `__inet_accept`: this end of a loopback connection, with what it holds
+    /// by now, belongs to the cgroup of the task that accepts it.
+    fn accepted_by_current(&self) {
+        let memcg = SockMemcg::current();
+        if let SocketState::InetConnected { rx, .. } | SocketState::Inet6Connected { rx, .. } =
+            &*self.state.lock()
+        {
+            if let Some(mem) = rx.inner.lock().tcp.as_mut() {
+                mem.adopt(memcg.clone());
+            }
+        }
+        *self.memcg.lock() = memcg;
+        self.charge_accepted();
+    }
+
+    /// `__inet_accept`: the socket itself belongs to who accepts it, also past
+    /// `memory.max` (`kmem_cache_charge(newsk, __GFP_NOFAIL)`).
+    fn charge_accepted(&self) {
+        let own = narf_memory::KernelCharge::current_anyway(size_of::<Self>() as u64);
+        self.set_memory(own);
+    }
+
+    /// Memory for one socket more, charged to the cgroup of the current task:
+    /// the slabs of sockets are SLAB_ACCOUNT (`proto_register`). `None` when it
+    /// has no room for it.
+    pub(crate) fn memory() -> Option<narf_memory::KernelCharge> {
+        narf_memory::KernelCharge::current(size_of::<Self>() as u64)
+    }
+
+    /// Keep what [`Self::memory`] gave for this socket until it is gone.
+    pub(crate) fn set_memory(&self, memory: narf_memory::KernelCharge) {
+        let _before = core::mem::replace(&mut *self.own_memory.lock(), memory);
+    }
+
     /// What the packets of this socket, whose options are `options`, are routed
     /// by.
     fn route_by(&self, options: &SockOptions) -> narf_net::route::RouteBy {
@@ -2593,6 +2648,7 @@ impl SocketFile {
     /// accept, connect), so it also records the TCB's socket identity.
     fn apply_tcp_options_to_tcb(&self, id: u32) {
         crate::handlers::set_tcb_socket(id, self.sk_uid, self.inode.ino);
+        narf_net::tcp::core::set_memcg(id, self.memcg.lock().clone());
         self.tcp_share_port(id);
         narf_net::tcp_stack::set_rx_tstamp(id, self.rx_tstamp_wanted.load(Ordering::Acquire));
         let opts = self.options.lock();
@@ -2880,6 +2936,12 @@ impl SocketFile {
             protocol,
             inode: narf_filesystem::inode_id::PseudoFs::Sock.new_inode(),
             sk_uid: crate::handlers::current_fsuid(),
+            memcg: IrqSafeSpinLock::new(
+                matches!(domain, AF_INET | AF_INET6)
+                    .then(SockMemcg::current)
+                    .unwrap_or_default(),
+            ),
+            own_memory: IrqSafeSpinLock::new(Default::default()),
             landlock: crate::landlock::domain_of(crate::handlers::current_task_id()),
             self_weak: self_weak.clone(),
             unix_pending_accept: AtomicBool::new(pending_accept),
@@ -5527,6 +5589,7 @@ impl FileOps for SocketFile {
                     const IFF_BROADCAST: i16 = 0x2;
                     const IFF_LOOPBACK: i16 = 0x8;
                     const IFF_RUNNING: i16 = 0x40;
+                    const IFF_NOARP: i16 = 0x80;
                     const IFF_PROMISC: i16 = 0x100;
                     const IFF_ALLMULTI: i16 = 0x200;
                     const IFF_MULTICAST: i16 = 0x1000;
@@ -5546,6 +5609,9 @@ impl FileOps for SocketFile {
                     }
                     if iface.allmulti {
                         flags |= IFF_ALLMULTI;
+                    }
+                    if narf_net::ipvlan::is_noarp(&iface.name) {
+                        flags |= IFF_NOARP;
                     }
                     // IFF_MASTER and IFF_SLAVE.
                     flags |= narf_net::bonding::dev_flags(&name, iface.uid) as i16;
@@ -5580,7 +5646,9 @@ impl FileOps for SocketFile {
                             LoopbackChange::SetPrimaryIpv4(addr, prefix)
                         };
                         narf_net::iface::change_namespace_loopback(self.net_ns_id(), change)
-                            .ok_or(FsError::NoDevice)?;
+                            .map_err(|e| {
+                                map_admin_ioctl_error(narf_net::AdminError::DeviceError(e))
+                            })?;
                     } else {
                         let admin = delegated
                             .or_else(|| narf_net::kernel_admin(&name))
@@ -5655,7 +5723,7 @@ impl FileOps for SocketFile {
                         _ => return Err(FsError::Unsupported),
                     };
                     narf_net::iface::change_namespace_loopback(self.net_ns_id(), change)
-                        .ok_or(FsError::NoDevice)?;
+                        .map_err(|e| map_admin_ioctl_error(narf_net::AdminError::DeviceError(e)))?;
                     return Ok(0);
                 }
                 SIOCSIFFLAGS | SIOCSIFMTU | SIOCSIFHWADDR => {
@@ -12488,6 +12556,10 @@ impl SocketFile {
                         return SocketOpResult::Err(error);
                     }
                 }
+                // `unix_create1` for the other end.
+                let Some(memory) = SocketFile::memory() else {
+                    return SocketOpResult::Err(SockError::NoMemory);
+                };
                 // Mint two ring buffers; one direction each.
                 let a_to_b = Arc::new(RingBuf::new());
                 let b_to_a = Arc::new(RingBuf::new());
@@ -12502,6 +12574,7 @@ impl SocketFile {
                     true,
                     None,
                 );
+                server_end.set_memory(memory);
                 {
                     let mut srv_state = server_end.state.lock();
                     *srv_state = SocketState::UnixConnected {
@@ -12935,6 +13008,7 @@ impl SocketFile {
                         // The listener may be bound to another device since.
                         child.set_device_option(narf_net::tcp::core::bound_device(child_id));
                         child.inherit_tstamp(self);
+                        child.charge_accepted();
                         child.apply_tcp_options_to_tcb(child_id);
                         #[cfg(feature = "container")]
                         if let Some(namespace) = self.net_namespace.lock().clone() {
@@ -12996,6 +13070,8 @@ impl SocketFile {
                                     .map(narf_net::tcp_stack::listen_has_pending)
                                     .unwrap_or(false);
                             self.set_listener_readiness(ready);
+                            drop(state);
+                            s.accepted_by_current();
                             SocketOpResult::Accepted {
                                 socket: s,
                                 peer: None,
@@ -13193,8 +13269,7 @@ impl SocketFile {
                     }
                     return result;
                 }
-                let a_to_b = Arc::new(RingBuf::new());
-                let b_to_a = Arc::new(RingBuf::new());
+                let (a_to_b, b_to_a) = self.tcp_loopback_rings();
                 let server_end = SocketFile::with_protocol_in(
                     AF_INET,
                     SOCK_STREAM,
@@ -14576,6 +14651,7 @@ impl SocketFile {
                         // for a link-local peer is where its SYN arrived.
                         child.set_device_option(narf_net::tcp::core::bound_device(child_id));
                         child.inherit_tstamp(self);
+                        child.charge_accepted();
                         child.apply_tcp_options_to_tcb(child_id);
                         let (_, _, peer_addr, peer_port) =
                             narf_net::tcp_stack::endpoints6(child_id)
@@ -14624,6 +14700,8 @@ impl SocketFile {
                                 .map(narf_net::tcp_stack::listen_has_pending)
                                 .unwrap_or(false);
                         self.set_listener_readiness(ready);
+                        drop(state);
+                        s.accepted_by_current();
                         SocketOpResult::Accepted {
                             socket: s,
                             peer: None,
@@ -14735,8 +14813,7 @@ impl SocketFile {
                     }
                     return result;
                 }
-                let a_to_b = Arc::new(RingBuf::new());
-                let b_to_a = Arc::new(RingBuf::new());
+                let (a_to_b, b_to_a) = self.tcp_loopback_rings();
                 let server_end = SocketFile::with_protocol_in(
                     AF_INET6,
                     SOCK_STREAM,
@@ -15905,6 +15982,12 @@ struct RingInner {
     packet_wmem: usize,
     /// Charged for the memory of the units and records of an AF_UNIX pair.
     memory: send_room::MemoryStock,
+    /// Held for the storage of a loopback TCP stream by the socket that reads
+    /// it.
+    tcp: Option<SkMem>,
+    /// There was no memory for a write to a loopback TCP stream. It has no room
+    /// until something is read.
+    starved: bool,
     /// Ancillary batch attached to each receiving task's most recent read.
     /// A shared socket may have concurrent readers; a socket-global slot lets
     /// the second dequeue overwrite the first record before recvmsg builds its
@@ -15983,7 +16066,7 @@ impl RingInner {
     /// cap that bounds loopback-INET streams.
     fn has_space(&self) -> bool {
         let stream = if self.stream_units.is_empty() {
-            self.buf.len() < RING_CAP
+            self.buf.len() < RING_CAP && !self.starved
         } else {
             self.stream_wmem.saturating_mul(4) <= self.sndbuf
         };
@@ -15997,6 +16080,7 @@ impl RingInner {
         let controls = core::mem::take(&mut self.stream_controls);
         let packets = core::mem::take(&mut self.packets);
         self.buf = VecDeque::new();
+        self.release_tcp_memory();
         self.stream_read_seq = self.stream_write_seq;
         self.stream_cred_markers.clear();
         self.packet_wmem = 0;
@@ -16005,6 +16089,48 @@ impl RingInner {
         let mut rights: Vec<_> = controls.into_iter().map(|control| control.fds).collect();
         rights.extend(packets.into_iter().map(|packet| packet.fds));
         rights
+    }
+
+    /// Storage for up to `n` more bytes of a loopback TCP stream, of which there
+    /// is less than that to spare; returns for how many. When there is no
+    /// memory (`tcp_try_rmem_schedule`) those that fit still do, and a reader
+    /// that has nothing at all to read gets a page (`sk_forced_mem_schedule`),
+    /// or the stream would stand still.
+    #[cold]
+    #[inline(never)]
+    fn grow_for_tcp(&mut self, n: usize) -> Result<usize, SockError> {
+        const LEAST: usize = narf_memory::PAGE_SIZE as usize;
+        let (len, now) = (self.buf.len(), self.buf.capacity());
+        let mut capacity = ring_capacity_for(&self.buf, n, RING_CAP);
+        let mut fits = n;
+        if let Some(mem) = self.tcp.as_mut() {
+            if !mem.hold(capacity, Want::Receive { queued: len }) {
+                if len == 0 {
+                    fits = n.min(LEAST.max(now));
+                    capacity = fits.max(now);
+                    mem.hold_anyway(capacity);
+                } else {
+                    fits = n.min(now - len);
+                    capacity = now;
+                }
+            }
+        }
+        if capacity > now && self.buf.try_reserve_exact(capacity - len).is_err() {
+            self.release_tcp_memory();
+            return Err(SockError::NoMemory);
+        }
+        self.starved = fits < n;
+        Ok(fits)
+    }
+
+    /// Something was read from a loopback TCP stream, or the write that wanted
+    /// memory did not take place.
+    fn release_tcp_memory(&mut self) {
+        if let Some(mem) = self.tcp.as_mut() {
+            self.starved = false;
+            ring_trim(&mut self.buf);
+            mem.release_to(self.buf.capacity(), 0);
+        }
     }
 
     /// Release the wmem charge of every send unit the reader has now fully
@@ -16054,6 +16180,8 @@ impl RingBuf {
                 packets: VecDeque::new(),
                 packet_wmem: 0,
                 memory: send_room::MemoryStock::default(),
+                tcp: None,
+                starved: false,
                 delivered_ancillary: BTreeMap::new(),
                 stream_read_seq: 0,
                 stream_write_seq: 0,
@@ -16078,6 +16206,13 @@ impl RingBuf {
                 narf_filesystem::POLL_OUT | narf_filesystem::POLL_WRNORM,
             ),
         }
+    }
+
+    /// A ring for a loopback TCP stream whose reader is charged to `memcg`.
+    fn new_tcp(net_ns_id: u64, memcg: SockMemcg) -> Self {
+        let ring = Self::new();
+        ring.inner.lock().tcp = Some(SkMem::new(&TCP_MEM, net_ns_id, memcg));
+        ring
     }
 
     /// Record the task that reads this ring (its `rx` endpoint owner), so a
@@ -16350,11 +16485,11 @@ impl RingBuf {
         // publication are one atomic step (see `publish_sampled`).
         let mut g = self.inner.lock();
         let avail = RING_CAP.saturating_sub(g.buf.len());
-        let n = core::cmp::min(src.len(), avail);
-        if n != 0 {
-            g.buf.try_reserve(n).map_err(|_| SockError::NoMemory)?;
-            g.buf.extend(src[..n].iter().copied());
+        let mut n = core::cmp::min(src.len(), avail);
+        if n > g.buf.capacity() - g.buf.len() {
+            n = g.grow_for_tcp(n)?;
         }
+        g.buf.extend(src[..n].iter().copied());
         g.stream_write_seq = g.stream_write_seq.saturating_add(n as u64);
         let sample = self.sample(&mut g);
         drop(g);
@@ -16371,6 +16506,9 @@ impl RingBuf {
         // reader can be waiting for that edge.
         if n != 0 {
             self.publish_sampled(narf_filesystem::POLL_IN, sample);
+        } else if !src.is_empty() {
+            // Without memory there is no room, although the ring is not full.
+            self.publish_sampled(0, sample);
         }
         Ok(n)
     }
@@ -16578,6 +16716,9 @@ impl RingBuf {
         let second = n - first;
         dst[first..n].copy_from_slice(&back[..second]);
         drop(g.buf.drain(..n));
+        if n != 0 {
+            g.release_tcp_memory();
+        }
         let end = start.saturating_add(n as u64);
         if !preserve_cred_boundary {
             while g

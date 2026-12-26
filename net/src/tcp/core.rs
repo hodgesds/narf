@@ -51,6 +51,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use narf_capabilities::{Cap, Grant};
 use narf_lib::errno;
 use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
+use narf_memory::SockMemcg;
 
 use crate::iface;
 use crate::ipv6::addrs::AddrScope;
@@ -63,6 +64,7 @@ use crate::pkt_tcp::{
     ipv4_pseudo_checksum, TcpHeader, FLAG_ACK, FLAG_FIN, FLAG_PSH, FLAG_RST, FLAG_SYN, FLAG_URG,
     TCP_HDR_MIN,
 };
+use crate::sk_mem::SkMem;
 use crate::txq::TxRefusal;
 
 use super::congestion::{
@@ -289,6 +291,16 @@ pub struct Tcb {
     // ── Send / receive buffers ──
     pub send_buf: SendBuf,
     pub recv_buf: RecvBuf,
+    /// The pages held for the two, and the memory cgroup they are charged to.
+    pub mem: SkMem,
+    /// When a writer that found no memory should try again
+    /// (`sk_stream_wait_memory`), in cycles; 0 when none waits.
+    pub mem_wait_deadline_cycles: u64,
+    /// The next ACK is for data that there was no memory for
+    /// (`ICSK_ACK_NOMEM`): it closes the window.
+    pub(super) ack_no_memory: bool,
+    /// One of the connections `tcp_max_orphans` is about.
+    orphan_mark: Option<super::mem::Orphan>,
     /// Sequence number of the pending urgent byte to mark with
     /// URG + urgent pointer on the segment carrying it (#4124).
     pub urg_send_seq: Option<u32>,
@@ -1161,6 +1173,7 @@ impl Tcb {
         }
         at(self.delayed_ack_deadline_cycles);
         at(self.persist_deadline_cycles);
+        at(self.mem_wait_deadline_cycles);
         at(self.defer_accept_deadline_cycles);
         if self.state == TcpState::TimeWait || (self.state == TcpState::FinWait2 && self.orphan) {
             at(self.time_wait_deadline_cycles);
@@ -1293,6 +1306,10 @@ impl Tcb {
             snd_wl2: 0,
             send_buf: SendBuf::new(DEFAULT_SND_BUF, iss.wrapping_add(1)),
             recv_buf: RecvBuf::new(DEFAULT_RCV_BUF),
+            mem: SkMem::new(&crate::sk_mem::TCP_MEM, 0, SockMemcg::default()),
+            mem_wait_deadline_cycles: 0,
+            ack_no_memory: false,
+            orphan_mark: None,
             rcv_space: super::autotune::RcvSpace::default(),
             sndbuf_locked: false,
             tx_bind: None,
@@ -1414,6 +1431,7 @@ impl Tcb {
 
     pub fn with_net_ns(mut self, net_ns_id: u64) -> Self {
         self.net_ns_id = net_ns_id;
+        self.mem.set_net_ns(net_ns_id);
         if self.is_ipv6 {
             self.path_mtu6 = crate::ipv6_stack::path_mtu_to(net_ns_id, &self.remote_addr6);
         }
@@ -1456,7 +1474,8 @@ impl Tcb {
             TcpState::Established | TcpState::CloseWait => {
                 self.sk_err != 0
                     || self.fin_sent
-                    || (self.send_buf.len() < self.send_buf.limit
+                    || (self.mem_wait_deadline_cycles == 0
+                        && self.send_buf.len() < self.send_buf.limit
                         && self.send_buf.unsent_len() < self.notsent_lowat as usize)
             }
             TcpState::SynSent | TcpState::SynReceived => self.sk_err != 0,
@@ -2304,6 +2323,8 @@ struct Tombstone {
     done: bool,
     /// Received bytes still unread when the connection died.
     unread: RecvBuf,
+    /// What is held for them.
+    mem: SkMem,
 }
 
 const MAX_TOMBSTONES: usize = 4096;
@@ -2315,7 +2336,7 @@ static TOMBSTONES: IrqSafeSpinLock<Option<BTreeMap<u32, Tombstone>>> = IrqSafeSp
 /// `narf_lib::errno`; 0 ends the connection without one. Unread received
 /// bytes stay readable until the socket is closed.
 fn abort_tcb(arc: &Arc<IrqSafeSpinLock<Tcb>>, err: i32, cause: DropCause) {
-    let (id, done, unread) = {
+    let (id, done, unread, mut mem) = {
         let mut t = arc.lock();
         t.sk_err = err;
         t.drop_cause = Some(cause);
@@ -2325,15 +2346,24 @@ fn abort_tcb(arc: &Arc<IrqSafeSpinLock<Tcb>>, err: i32, cause: DropCause) {
             false => core::mem::take(&mut t.recv_buf),
             true => RecvBuf::default(),
         };
-        (t.id, t.fin_received, unread)
+        (t.id, t.fin_received, unread, t.mem.take())
     };
+    mem.release_to(unread.capacity(), 0);
     if err != 0 || unread.has_data() {
         let mut g = TOMBSTONES.lock();
         let m = g.get_or_insert_with(BTreeMap::new);
         if m.len() >= MAX_TOMBSTONES {
             m.pop_first();
         }
-        m.insert(id, Tombstone { err, done, unread });
+        m.insert(
+            id,
+            Tombstone {
+                err,
+                done,
+                unread,
+                mem,
+            },
+        );
     }
     remove_tcb(id);
     // A reader or writer parked on this socket must wake to see the error.
@@ -2360,6 +2390,7 @@ fn recv_dead(id: u32, buf: &mut [u8], peek: bool) -> Result<usize, i32> {
         true => ts.unread.peek(buf),
         false => ts.unread.read(buf),
     };
+    ts.mem.release_to(ts.unread.capacity(), 0);
     if n > 0 || ts.done || ts.err == 0 {
         return Ok(n);
     }
@@ -3591,7 +3622,7 @@ pub fn send(id: u32, buf: &[u8]) -> Result<usize, ()> {
         if !t.state.can_send_data() {
             return Err(());
         }
-        t.send_buf.write(buf)
+        super::mem::queue_to_send(&mut t, buf)
     };
     if n > 0 {
         pump_send(&arc);
@@ -3605,6 +3636,7 @@ pub fn recv(id: u32, buf: &mut [u8]) -> Result<usize, ()> {
         let mut t = arc.lock();
         let n = t.recv_buf.read(buf);
         if n > 0 {
+            super::mem::settle(&mut t);
             rcv_space_adjust(&mut t, n);
         }
         (n, n > 0 && receive_window_update_due(&t))
@@ -3679,6 +3711,24 @@ pub fn send_errno_sockc(
         &crate::sock_tstamp::Sockcm,
     )>,
 ) -> Result<usize, i32> {
+    let sent = send_now(id, buf, tstamp);
+    if sent == Err(errno::EAGAIN as i32)
+        && lookup_tcb(id).is_some_and(|arc| super::mem::made_room(&arc))
+    {
+        return send_now(id, buf, tstamp);
+    }
+    sent
+}
+
+/// [`send_errno_sockc`] with the memory that there is.
+fn send_now(
+    id: u32,
+    buf: &[u8],
+    tstamp: Option<(
+        &Arc<crate::sock_tstamp::SockTstamp>,
+        &crate::sock_tstamp::Sockcm,
+    )>,
+) -> Result<usize, i32> {
     let epipe = errno::EPIPE as i32;
     let Some(arc) = lookup_tcb(id) else {
         // TCP_CLOSE: `sk_stream_wait_connect` → `sock_error` ?: -EPIPE.
@@ -3709,7 +3759,7 @@ pub fn send_errno_sockc(
             return Err(errno::EAGAIN as i32);
         }
         let room = t.notsent_lowat.saturating_sub(queued) as usize;
-        let n = t.send_buf.write(&buf[..buf.len().min(room)]);
+        let n = super::mem::queue_to_send(&mut t, &buf[..buf.len().min(room)]);
         if let (true, Some((sk, sockc))) = (n > 0, tstamp) {
             let write_seq = t
                 .send_buf
@@ -3912,6 +3962,7 @@ fn recv_errno_flags(
         if let Some(stamp) = stamp {
             *stamp = found;
         }
+        super::mem::settle(&mut t);
         rcv_space_adjust(&mut t, n);
         let window_update = receive_window_update_due(&t);
         drop(t);
@@ -4005,6 +4056,7 @@ fn do_shutdown(t: &mut Tcb, how: Shutdown) {
     match how {
         Shutdown::Read => {
             t.recv_buf = RecvBuf::new(t.recv_buf.limit);
+            super::mem::settle(t);
         }
         Shutdown::Write | Shutdown::Both => {
             t.send_shutdown = true;
@@ -4030,6 +4082,7 @@ fn do_shutdown(t: &mut Tcb, how: Shutdown) {
             }
             if matches!(how, Shutdown::Both) {
                 t.recv_buf = RecvBuf::new(t.recv_buf.limit);
+                super::mem::settle(t);
             }
         }
     }
@@ -4117,10 +4170,55 @@ pub fn close_linger(id: u32, zero_linger: bool) -> Result<(), ()> {
         let mut t = arc.lock();
         t.orphan = true;
         do_shutdown(&mut t, Shutdown::Both);
+        match t.state {
+            TcpState::FinWait1 | TcpState::FinWait2 | TcpState::Closing | TcpState::LastAck => {
+                t.orphan_mark = Some(super::mem::Orphan::new());
+            }
+            TcpState::TimeWait => t.mem.uncount(),
+            _ => {}
+        }
         arm_orphan_fin_wait2(&mut t);
     }
     pump_send(&arc);
+    abort_orphan_past_limits(&arc);
     Ok(())
+}
+
+/// `tcp_check_oom` for orphan `arc`, in `tcp_close` and whenever it sends
+/// something again (`tcp_out_of_resources`): past the limits its connection is
+/// reset and gone. Whether that happened.
+fn abort_orphan_past_limits(arc: &Arc<IrqSafeSpinLock<Tcb>>) -> bool {
+    let past = orphan_past_limits(&mut arc.lock());
+    if past {
+        reset_orphan(arc);
+    }
+    past
+}
+
+/// Whether `t` is an orphan past the limits, for [`reset_orphan`] to end. It is
+/// not one of the counted any more then.
+fn orphan_past_limits(t: &mut Tcb) -> bool {
+    // One that the network has complained about goes earlier.
+    let shift = u32::from(t.sk_err_soft != 0);
+    let past = t.orphan_mark.is_some() && super::mem::orphan_must_go(t, shift);
+    if past {
+        t.orphan_mark = None;
+    }
+    past
+}
+
+fn reset_orphan(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+    let (id, seq, ack) = {
+        let t = arc.lock();
+        (t.id, t.snd_nxt, t.rcv_nxt)
+    };
+    send_rst(arc, seq, ack, true);
+    {
+        let mut t = arc.lock();
+        t.state = TcpState::Closed;
+        t.drop_cause = Some(DropCause::RetransmitGiveUp);
+    }
+    remove_tcb(id);
 }
 
 /// `tcp_fin_timeout`: how long an orphaned connection may sit in
@@ -4145,6 +4243,11 @@ pub const fn fin_wait2_timeout_ns(linger2_secs: i32) -> Option<u64> {
 fn arm_orphan_fin_wait2(t: &mut Tcb) {
     if t.orphan && t.state == TcpState::FinWait2 && t.time_wait_deadline_cycles == 0 {
         if let Some(ns) = fin_wait2_timeout_ns(t.linger2_secs) {
+            if ns <= TIME_WAIT_NS {
+                // `tcp_time_wait(sk, TCP_FIN_WAIT2, tmo)`: no socket is left.
+                t.orphan_mark = None;
+                t.mem.uncount();
+            }
             t.time_wait_deadline_cycles = narf_scheduler::narf_time::now_cycles()
                 .wrapping_add(narf_scheduler::narf_time::ns_to_cycles(ns))
                 .max(1);
@@ -4581,6 +4684,14 @@ pub fn set_priority(id: u32, priority: u32) -> Result<(), ()> {
     let arc = lookup_tcb(id).ok_or(())?;
     arc.lock().priority = priority;
     Ok(())
+}
+
+/// Charge connection `id` to the memory cgroup of its socket: the one that
+/// connected or listened, or that `accept` made (`sk->sk_memcg`).
+pub fn set_memcg(id: u32, memcg: SockMemcg) {
+    if let Some(arc) = lookup_tcb(id) {
+        arc.lock().mem.adopt(memcg);
+    }
 }
 
 /// SO_REUSEADDR, SO_REUSEPORT and the owner of a connection or a listener:
@@ -5228,7 +5339,12 @@ fn mtu6(t: &Tcb) -> Option<u32> {
 }
 
 fn effective_advertised_window(t: &mut Tcb) -> u16 {
-    let raw = t.recv_buf.window();
+    // `tcp_select_window`: closed for this once without memory. The next read
+    // opens it ([`receive_window_update_due`]), or a probe that finds memory.
+    let raw = match core::mem::take(&mut t.ack_no_memory) {
+        true => 0,
+        false => super::mem::offered_window(t),
+    };
     t.rcv_wnd = raw;
     // `tcp_select_window`: `tp->rcv_wup = tp->rcv_nxt` with every advertised
     // window, which is every outbound ACK.
@@ -5248,7 +5364,7 @@ fn effective_advertised_window(t: &mut Tcb) -> u16 {
 /// window is the exception: advertising even one freed byte promptly releases
 /// the peer from its exponentially backed-off persist probe timer.
 pub(crate) fn receive_window_update_due(t: &Tcb) -> bool {
-    let current = t.recv_buf.window();
+    let current = super::mem::offered_window(t);
     let threshold = u32::from(t.opts.peer_mss.max(MIN_MSS));
     current > t.rcv_wnd && (t.rcv_wnd == 0 || current >= t.rcv_wnd.saturating_add(threshold))
 }
@@ -5532,6 +5648,7 @@ pub fn tick_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     tick_delayed_ack(arc);
     // Persist timer for zero-window probing.
     tick_persist(arc);
+    tick_memory_wait(arc);
     // Keepalive timer.
     tick_keepalive(arc);
     tick_deferred_accept(arc);
@@ -5606,6 +5723,11 @@ fn fire_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>, mut t: IrqSafeSpinLockGuard<
             };
             drop(t);
             abort_tcb(arc, err, DropCause::RetransmitGiveUp);
+            return;
+        }
+        RtoAction::Retransmit if orphan_past_limits(&mut t) => {
+            drop(t);
+            reset_orphan(arc);
             return;
         }
         RtoAction::Retransmit => {}
@@ -5730,6 +5852,7 @@ fn tick_persist(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
             abort_tcb(arc, err, DropCause::RetransmitGiveUp);
             return;
         }
+        ProbeAction::Probe if abort_orphan_past_limits(arc) => return,
         ProbeAction::Probe => {}
     }
     let iface = iface_for_tcb(&arc.lock());
@@ -5788,6 +5911,22 @@ fn tick_persist(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     if refused && iface.tx_backpressure().is_some() {
         recovery::probe_refused(&mut arc.lock());
     }
+}
+
+/// A writer that found no memory may try again.
+fn tick_memory_wait(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+    let id = {
+        let mut t = arc.lock();
+        if t.mem_wait_deadline_cycles == 0 {
+            return;
+        }
+        super::mem::end_memory_wait(&mut t, narf_scheduler::narf_time::now_cycles());
+        if !t.user_can_write() {
+            return;
+        }
+        t.id
+    };
+    crate::readiness::notify(id as u64);
 }
 
 fn tick_keepalive(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
@@ -7857,6 +7996,12 @@ fn enter_time_wait(t: &mut Tcb) {
     if !t.recv_buf.has_data() {
         t.recv_buf = RecvBuf::new(t.recv_buf.limit);
     }
+    super::mem::settle(t);
+    t.mem_wait_deadline_cycles = 0;
+    t.orphan_mark = None;
+    if t.orphan {
+        t.mem.uncount();
+    }
     // TIME-WAIT may ACK a retransmitted FIN using this IPv4 neighbour.
     if t.is_ipv6 {
         t.egress = None;
@@ -8117,6 +8262,8 @@ fn handle_ack(
         }
         // Release ack'd bytes from send buffer + cong control.
         t.send_buf.ack(ack);
+        super::mem::settle(&mut t);
+        t.mem_wait_deadline_cycles = 0;
         t.cong.cycles_per_ms = narf_scheduler::narf_time::ns_to_cycles(1_000_000).max(1);
         let released =
             recovery::clean_rtx_queue(&mut t, now, prior_fack, &mut flags, &mut delivered);
@@ -8205,6 +8352,7 @@ fn handle_ack(
     if flags.advanced
         && sndbuf_full
         && !t.sndbuf_locked
+        && super::mem::may_expand_sndbuf(&t)
         && t.snd_nxt.wrapping_sub(t.snd_una) < t.cong.effective_cwnd()
     {
         let mss = send_mss(&t);
@@ -8414,6 +8562,11 @@ fn enqueue_recv(
     if let Some(tsecr) = tsecr.filter(|_| t.opts.timestamps_active) {
         rcv_rtt_measure_ts(&mut t, tsecr, payload.len());
     }
+    if !super::mem::may_queue_segment(&mut t, seq, payload.len()) {
+        // A D-SACK is about the latest segment.
+        t.sack_book.set_dsack(None);
+        return false;
+    }
     let before = t.rcv_nxt;
     let end = seq.wrapping_add(payload.len() as u32);
     // `TCP_SKB_CB(skb)->has_rxtstamp`: `skb->tstamp` / `skb_hwtstamps`.
@@ -8423,6 +8576,7 @@ fn enqueue_recv(
     t.sack_book.set_dsack(None);
     let gap = !t.sack_book.is_empty();
     let new_rcv = t.recv_buf.accept(seq, payload, before);
+    super::mem::settle(&mut t);
     if new_rcv != before {
         // "RFC5681. 4.2. SHOULD send immediate ACK, when gap in queue is
         // filled", in part too (`__tcp_ack_snd_check`).

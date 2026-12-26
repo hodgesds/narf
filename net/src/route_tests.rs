@@ -205,7 +205,7 @@ fn the_rules_order_the_tables() -> TestResult {
                 ..FibRule::default()
             };
             with_rules(NS, |rules| {
-                rules.insert(rule, Some(priority), true, &mut None)
+                rules.insert(rule, Some(priority), true, &mut None, Default::default())
             })
             .map_err(|_| "a rule was refused")?;
         }

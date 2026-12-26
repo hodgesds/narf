@@ -360,7 +360,9 @@ fn ipv6_tables_that_a_rule_names_stay() -> TestResult {
         table: NAMED,
         ..FibRule::default()
     };
-    let added = with_rules(NS, |rules| rules.insert(rule, None, false, &mut None));
+    let added = with_rules(NS, |rules| {
+        rules.insert(rule, None, false, &mut None, Default::default())
+    });
     for id in NAMED..=NAMED + 256 {
         make_table_in(NS, id);
     }

@@ -55,6 +55,11 @@ pub fn create_network_namespace(net_ns_id: u64) {
     iface::create_namespace_loopback(net_ns_id);
 }
 
+/// The bytes that [`create_network_namespace`] takes, for its caller to charge
+/// (`net_cachep` is SLAB_ACCOUNT, and `lo` is a device like any other).
+pub const NETWORK_NAMESPACE_MEMORY: usize =
+    iface::NAMESPACE_MEMORY + size_of::<netfilter::namespace::NetfilterNamespace>();
+
 /// Reclaim kernel networking state after the final reference to a non-initial
 /// network namespace disappears.
 pub fn release_network_namespace(net_ns_id: u64) {
@@ -75,6 +80,7 @@ pub fn release_network_namespace(net_ns_id: u64) {
     raw_sock::remove_namespace(net_ns_id);
     icmp_sock::remove_namespace(net_ns_id);
     ip_fragment::remove_namespace(net_ns_id);
+    sk_mem::remove_namespace(net_ns_id);
     ip_output::remove_namespace(net_ns_id);
     dhcp::remove_namespace(net_ns_id);
     alt_proto::remove_namespace(net_ns_id);
@@ -131,6 +137,9 @@ mod ipv6_limits_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod ipv6_route_tests;
 pub mod ipv6_stack;
+pub mod ipvlan;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipvlan_tests;
 pub mod key;
 pub mod ktls;
 pub(crate) mod l2_fdb;
@@ -167,6 +176,7 @@ pub mod nft_expr;
 pub mod nic;
 pub mod nic_protocol;
 pub mod nic_wire;
+mod obj_memory;
 mod per_net;
 pub mod pkt;
 pub mod pkt_coap;
@@ -202,6 +212,7 @@ pub mod sock_tstamp;
 pub mod dql;
 #[cfg(feature = "kernel-test")]
 mod scale_bench;
+pub mod sk_mem;
 pub mod skmsg;
 pub mod sntp;
 pub(crate) mod softnet;

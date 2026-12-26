@@ -16534,6 +16534,17 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         ctx.set_return(errno_ret(EAGAIN));
         return;
     }
+    // `copy_net_ns`: the caller's memory cgroup pays for the namespace.
+    #[cfg(feature = "container")]
+    let net_memory = if flags & crate::namespaces::CLONE_NEWNET != 0 {
+        let Some(memory) = crate::namespaces::NetNamespace::memory() else {
+            ctx.set_return(errno_ret(ENOMEM));
+            return;
+        };
+        memory
+    } else {
+        Default::default()
+    };
     // `cgroup_can_fork` → `pids_can_fork`, threads included: the child would
     // take a level of the parent's cgroup past pids.max. It is counted from
     // here on, and no more if this call fails. A CLONE_INTO_CGROUP child joins
@@ -17325,7 +17336,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
             crate::namespaces::unshare_uts(child);
         }
         if flags & crate::namespaces::CLONE_NEWNET != 0 {
-            crate::namespaces::unshare_net(child);
+            crate::namespaces::unshare_net(child, net_memory);
         }
         if flags & crate::namespaces::CLONE_NEWIPC != 0 {
             crate::namespaces::unshare_ipc(child);

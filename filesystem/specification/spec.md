@@ -2322,7 +2322,8 @@ is charged to no cgroup when it is allocated, so no kernel allocation can be
 refused by a cgroup limit. The owner of an object that a task has the kernel
 make may charge it (`narf_memory::KernelCharge`: perf events, queued AF_UNIX
 messages, BPF maps and programs, a running netlink dump, the UMEM of an XDP
-socket); that is `kernel` in `memory.stat`. Every memory cgroup has a
+socket, sockets, epoll watches, and what the network keeps); that is `kernel` in
+`memory.stat`. Every memory cgroup has a
 `MemcgId` (Linux `mem_cgroup_id`, 1..=65535); the allocator records it on each
 charged frame, and the frame's
 final free uncharges that cgroup and its ancestors, never whichever task is
@@ -5012,7 +5013,9 @@ table. IPv6 socket table headers use Linux's `remote_address` label, including
 `tcp6`, `udp6`, and `raw6`, so lsof accepts their inode-bearing rows.
 `/proc/net/sockstat` and `sockstat6` expose Linux's line and field names and
 derive protocol in-use, TIME-WAIT, and allocation counts from the same
-namespace-scoped socket snapshots as the protocol tables.
+namespace-scoped socket snapshots as the protocol tables. The `mem` fields are the
+pages of a protocol in all namespaces, and `orphan` its closed connections
+(`narf_net::sk_mem`, `narf_net::tcp::mem`).
 `/proc/net/netstat` emits positionally paired `TcpExt`, `IpExt`, and
 `MPTcpExt` header/value rows; `TcpExt` has every Linux column, 0 where NARF
 does not count. `/proc/net/snmp6` uses Linux's one-counter-per-line

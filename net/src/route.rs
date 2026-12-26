@@ -54,6 +54,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::fib_rules::{RuleFlow, RuleSet, THIS_HOST};
 use crate::ifaddr::{iface_addrs, prefix_to_mask, IfaceAddr};
 use crate::ipv4::Ipv4Addr;
+use crate::obj_memory::ObjMemory;
 use crate::per_net::PerNet;
 use crate::prefix_trie::{At, PrefixTrie};
 
@@ -162,6 +163,9 @@ pub struct FibAlias {
     /// `route` are then those of the first (`fib_info_nhc`). Empty where `route`
     /// has the only one.
     pub(crate) hops: Hops,
+    /// `fn_alias_kmem` and `trie_leaf_kmem` are SLAB_ACCOUNT. Empty for a
+    /// kernel's own route, whose address has room for it ([`Self::MEMORY`]).
+    pub(crate) _memory: ObjMemory,
 }
 
 /// The type of a route of `table` for which none is named.
@@ -204,11 +208,15 @@ impl From<Route> for FibAlias {
             onlink: false,
             default_at: -1,
             hops: Hops::default(),
+            _memory: ObjMemory::default(),
         }
     }
 }
 
 impl FibAlias {
+    /// What a route of its own prefix takes.
+    pub(crate) const MEMORY: usize = PrefixTrie::<Self>::NODE + size_of::<Self>();
+
     /// `fib_find_alias`: the order of the routes of one prefix, the highest
     /// type of service first, then the lowest metric.
     fn rank(&self) -> (core::cmp::Reverse<u8>, u32) {
@@ -616,11 +624,16 @@ fn insert_alias(fib: &mut Fib, alias: FibAlias) {
 /// NLM_F_APPEND puts it behind them, and none of these before them. The very
 /// same route twice is `EEXIST`. A route is made only with NLM_F_CREATE
 /// (`ENOENT`). A caller that may not change `any_iface` takes no route out of
-/// another device away (`EPERM`).
+/// another device away (`EPERM`). `ENOBUFS` when the memory cgroup of the task
+/// has no room for it.
 pub(crate) fn table_insert(alias: FibAlias, nlflags: u16, any_iface: bool) -> Result<(), i32> {
     use crate::netlink_route::{NLM_F_APPEND, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE};
-    use narf_lib::errno::{EEXIST, ENOENT, EPERM};
+    use narf_lib::errno::{EEXIST, ENOBUFS, ENOENT, EPERM};
     let has = |flag: u16| nlflags & flag != 0;
+    let alias = FibAlias {
+        _memory: ObjMemory::take(FibAlias::MEMORY, ENOBUFS as i32)?,
+        ..alias
+    };
     let fib = ROUTE_TABLE.of_mut(alias.route.net_ns_id);
     let mut fib = fib.lock();
     let table = fib.new_table(alias.route.table);

@@ -303,7 +303,10 @@ pub struct VlanData {
 }
 
 /// Walk the attributes of `raw` (`nla_for_each_attr`).
-fn for_each_attr(raw: &[u8], mut f: impl FnMut(u16, &[u8]) -> Result<(), i32>) -> Result<(), i32> {
+pub(crate) fn for_each_attr(
+    raw: &[u8],
+    mut f: impl FnMut(u16, &[u8]) -> Result<(), i32>,
+) -> Result<(), i32> {
     let mut off = 0usize;
     while off + 4 <= raw.len() {
         let len = u16::from_ne_bytes([raw[off], raw[off + 1]]) as usize;
@@ -575,9 +578,8 @@ fn vlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
         return Err(ENODEV);
     };
     let proto = data.protocol.unwrap_or(ETH_P_8021Q);
-    // `vlan_check_real_dev`: only Ethernet devices (NARF has no
-    // NETIF_F_VLAN_CHALLENGED driver), one device per (proto, VID).
-    if real.hatype() != crate::raw_sock::ARPHRD_ETHER {
+    // `vlan_check_real_dev`: only Ethernet devices, one device per (proto, VID).
+    if vlan_challenged(&real) {
         link_ops::set_extack("8021q: VLANs not supported on device");
         return Err(EOPNOTSUPP);
     }
@@ -773,7 +775,7 @@ pub fn vlan_features(uid: DevUid) -> Option<u64> {
 /// (`netdev_fix_features`). Without published `vlan_features`, the real
 /// device's own offloads when it inserts the tag (802.1Q with
 /// `NETIF_F_HW_VLAN_CTAG_TX`), else none.
-fn tagged_offloads(real: &NetIfaceSnapshot, proto: u16) -> crate::OffloadCapabilities {
+pub(crate) fn tagged_offloads(real: &NetIfaceSnapshot, proto: u16) -> crate::OffloadCapabilities {
     let hw_tag = proto == ETH_P_8021Q && real.offloads.vlan_insert;
     let vf = match vlan_features(real.uid) {
         Some(vf) => vf,
@@ -808,7 +810,7 @@ fn vlan_offloads(real: &NetIfaceSnapshot, proto: u16) -> crate::OffloadCapabilit
 /// changed after the stack built it): `skb_gso_segment` of a TSO frame,
 /// `skb_checksum_help` of a checksum-offload one. The frames to send, or
 /// `None` to send `frame` as it is.
-fn sw_fallback(
+pub(crate) fn sw_fallback(
     frame: &[u8],
     meta: &crate::TxMeta,
     allowed: &crate::OffloadCapabilities,
@@ -1214,7 +1216,7 @@ fn vlan_dev_hard_start_xmit(
 /// `dev_queue_xmit` on the real device of a frame (untagged, the tag in
 /// `hw_tag`; or tagged in-band, `hw_tag` `None`), with `validate_xmit_skb`'s
 /// software fallback for the offloads `allowed` lacks.
-fn xmit_tagged(
+pub(crate) fn xmit_tagged(
     real: &NetIfaceSnapshot,
     frame: &[u8],
     meta: crate::TxMeta,
@@ -1354,6 +1356,9 @@ struct VlanControl {
 impl iface::DeviceControl for VlanControl {
     fn nic(&self) -> Option<&dyn crate::nic::NicControl> {
         Some(self)
+    }
+    fn unicast_filter(&self) -> bool {
+        true
     }
     fn configure(&self, config: &iface::DeviceConfig) -> Result<(), i32> {
         let v = VLANS.lock().iter().find(|v| v.name == self.name).cloned();
@@ -1719,6 +1724,11 @@ fn ifnamsiz(mut name: String) -> String {
     name
 }
 
+/// `NETIF_F_VLAN_CHALLENGED`, which ipvlan devices have, or no Ethernet device.
+fn vlan_challenged(real: &NetIfaceSnapshot) -> bool {
+    real.hatype() != crate::raw_sock::ARPHRD_ETHER || crate::ipvlan::is_ipvlan(&real.name)
+}
+
 /// `register_vlan_device`: an 802.1Q VLAN device on `real` named by the
 /// namespace's name type, `REORDER_HDR`, the real device's MTU and
 /// address (`NET_NAME_UNKNOWN`).
@@ -1727,7 +1737,7 @@ fn register_vlan_device(real: &NetIfaceSnapshot, vid: u16) -> Result<(), i32> {
         return Err(ERANGE);
     }
     // `vlan_check_real_dev`.
-    if real.hatype() != crate::raw_sock::ARPHRD_ETHER {
+    if vlan_challenged(real) {
         return Err(EOPNOTSUPP);
     }
     if find_dev(real.uid, ETH_P_8021Q, vid).is_some() {

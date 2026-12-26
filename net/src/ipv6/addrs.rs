@@ -29,6 +29,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use narf_lib::errno::ENOBUFS;
+
+use crate::obj_memory::ObjMemory;
 use crate::per_net::PerNet;
 
 use super::route::{self, Route};
@@ -97,7 +100,13 @@ struct NamespacedAddr {
     nodad: bool,
     /// `ifp->rt_priority`: the metric of its prefix route, 0 for the usual one.
     rt_priority: u32,
+    /// `ipv6_add_addr` allocates with `__GFP_ACCOUNT`. Empty for an address that
+    /// the kernel gave itself.
+    _memory: ObjMemory,
 }
+
+/// What a configured address and the route to its prefix take.
+const ADDR_MEMORY: usize = size_of::<NamespacedAddr>() + route::ROUTE_MEMORY;
 
 /// What an RTM_NEWADDR asks for beside the address (`struct ifa6_config`).
 #[derive(Copy, Clone, Debug)]
@@ -161,6 +170,7 @@ impl Dad {
             || crate::tun_pi::noarp_ha(iface).is_some()
             || crate::wireguard::device::noarp_ha(iface).is_some()
             || crate::xfrm::dev::noarp_ha(iface).is_some()
+            || crate::ipvlan::is_noarp(iface)
         {
             return None;
         }
@@ -259,6 +269,18 @@ pub fn add(addr: Ipv6IfAddr) {
 }
 
 pub fn add_in(net_ns_id: u64, addr: Ipv6IfAddr) {
+    insert_in(net_ns_id, addr, ObjMemory::default());
+}
+
+/// [`add_in`] for a program: `ENOBUFS` when the memory cgroup of the task has no
+/// room for the address.
+pub(crate) fn add_for_task_in(net_ns_id: u64, addr: Ipv6IfAddr) -> Result<(), i32> {
+    let memory = ObjMemory::take(size_of::<NamespacedAddr>(), ENOBUFS as i32)?;
+    insert_in(net_ns_id, addr, memory);
+    Ok(())
+}
+
+fn insert_in(net_ns_id: u64, addr: Ipv6IfAddr, memory: ObjMemory) {
     let existed = {
         let addrs = ADDRS.of_mut(net_ns_id);
         let mut g = addrs.lock();
@@ -274,6 +296,7 @@ pub fn add_in(net_ns_id: u64, addr: Ipv6IfAddr) {
             noprefixroute: true,
             nodad: true,
             rt_priority: 0,
+            _memory: memory,
         });
         existed
     };
@@ -288,7 +311,8 @@ pub fn add_in(net_ns_id: u64, addr: Ipv6IfAddr) {
 /// is tentative until nobody on the link claims it, or used at once with
 /// [`IFA_F_NODAD`]; a known one takes the new lifetimes and keeps its prefix
 /// length and what the detection found. Its prefix is on the link while it is
-/// valid, unless [`IFA_F_NOPREFIXROUTE`] is given.
+/// valid, unless [`IFA_F_NOPREFIXROUTE`] is given. `ENOBUFS` when the memory
+/// cgroup of the task has no room for a new one.
 #[inline(never)]
 pub(crate) fn configure_in(
     net_ns_id: u64,
@@ -296,7 +320,8 @@ pub(crate) fn configure_in(
     addr: [u8; 16],
     prefix_len: u8,
     config: Ifa6Config,
-) {
+) -> Result<(), i32> {
+    let memory = ObjMemory::take(ADDR_MEMORY, ENOBUFS as i32)?;
     ensure_notifier();
     let now_ns = narf_scheduler::narf_time::monotonic_ns();
     let deadline = |lifetime_s: u32| match lifetime_s {
@@ -319,7 +344,17 @@ pub(crate) fn configure_in(
         valid_deadline_ns: deadline(config.valid_lft),
         temporary: false,
     };
-    let had_prefix_route = add_configured(net_ns_id, &mut entry, dad, &config, now_ns);
+    let new = NamespacedAddr {
+        net_ns_id,
+        addr: entry.clone(),
+        dad,
+        announce: false,
+        noprefixroute,
+        nodad: config.flags & IFA_F_NODAD != 0,
+        rt_priority: config.rt_priority,
+        _memory: memory,
+    };
+    let had_prefix_route = add_configured(new, &mut entry, now_ns);
     if !noprefixroute {
         // A device that is down has no route (`fib6_nh_init`); that of an
         // address without an end comes when it is up ([`device_up`]).
@@ -334,7 +369,7 @@ pub(crate) fn configure_in(
         super::timer::arm_gc();
     }
     if had_prefix_route.is_some() {
-        return;
+        return Ok(());
     }
     mc_hw_addr(net_ns_id, iface, &addr, true);
     match dad {
@@ -343,19 +378,14 @@ pub(crate) fn configure_in(
         Some(_) => super::timer::arm_tick(),
         None => {}
     }
+    Ok(())
 }
 
-/// Enter `entry`, or change the one that is known to it, and bring `entry` up
-/// to what the table holds then. For a known one, returns whether it had a
-/// prefix route without an end.
-fn add_configured(
-    net_ns_id: u64,
-    entry: &mut Ipv6IfAddr,
-    dad: Option<Dad>,
-    config: &Ifa6Config,
-    now_ns: u64,
-) -> Option<bool> {
-    let addrs = ADDRS.of_mut(net_ns_id);
+/// Enter `new`, whose address is `entry`, or change the one that is known to it,
+/// and bring `entry` up to what the table holds then. For a known one, returns
+/// whether it had a prefix route without an end.
+fn add_configured(mut new: NamespacedAddr, entry: &mut Ipv6IfAddr, now_ns: u64) -> Option<bool> {
+    let addrs = ADDRS.of_mut(new.net_ns_id);
     let mut g = addrs.lock();
     let known = g
         .iter_mut()
@@ -369,22 +399,15 @@ fn add_configured(
         };
         let had_prefix_route = e.addr.permanent() && !e.noprefixroute;
         e.addr = entry.clone();
-        e.noprefixroute = config.flags & IFA_F_NOPREFIXROUTE != 0;
-        e.rt_priority = config.rt_priority;
+        e.noprefixroute = new.noprefixroute;
+        e.rt_priority = new.rt_priority;
         return Some(had_prefix_route);
     }
-    if dad.is_none() {
+    if new.dad.is_none() {
         entry.state = entry.usable_state(now_ns);
+        new.addr.state = entry.state;
     }
-    g.push(NamespacedAddr {
-        net_ns_id,
-        addr: entry.clone(),
-        dad,
-        announce: false,
-        noprefixroute: config.flags & IFA_F_NOPREFIXROUTE != 0,
-        nodad: config.flags & IFA_F_NODAD != 0,
-        rt_priority: config.rt_priority,
-    });
+    g.push(new);
     None
 }
 
@@ -593,8 +616,12 @@ pub(crate) fn device_up(net_ns_id: u64, iface: &str) {
         let dev = crate::iface::lookup_in(net_ns_id, iface)
             .filter(|dev| dev.link_layer == crate::iface::LinkLayer::Ethernet && dev.mac != [0; 6]);
         if let Some(dev) = dev {
-            let addr = link_local_from_mac(dev.mac);
-            configure_in(net_ns_id, iface, addr, 64, Ifa6Config::default());
+            let mut addr = link_local_from_mac(dev.mac);
+            addr[8..].copy_from_slice(&ifid_eui48(iface, dev.mac));
+            if configure_in(net_ns_id, iface, addr, 64, Ifa6Config::default()).is_err() {
+                // Without memory it comes when the device is up the next time.
+                LINK_LOCAL_LOST.lock().extend(lost);
+            }
         }
     }
     dad_run(net_ns_id, iface);
@@ -684,6 +711,7 @@ pub(super) fn autoconf_in(
             noprefixroute: false,
             nodad: false,
             rt_priority: 0,
+            _memory: ObjMemory::default(),
         });
     }
     mc_hw_addr(net_ns_id, &addr.iface, &addr.addr, true);
@@ -793,6 +821,7 @@ pub(super) fn dad_failed_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) {
         noprefixroute: false,
         nodad: false,
         rt_priority: 0,
+        _memory: ObjMemory::default(),
     });
     mc_hw_addr(net_ns_id, iface, &next_addr, true);
     super::timer::arm_tick();
@@ -1090,6 +1119,31 @@ pub fn is_local_on_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) -> bool {
     })
 }
 
+/// The interfaces, in any namespace, that have `addr`, or will have it unless
+/// another node turns out to.
+pub(crate) fn holders(addr: &[u8; 16]) -> Vec<String> {
+    let mut names = Vec::new();
+    ADDRS.for_each(|table| names.extend(holders_among(table, addr)));
+    names
+}
+
+/// [`holders`] in namespace `net_ns_id`.
+pub(crate) fn holders_in(net_ns_id: u64, addr: &[u8; 16]) -> Vec<String> {
+    let table = ADDRS.of(net_ns_id);
+    let table = table.lock();
+    holders_among(&table, addr).collect()
+}
+
+fn holders_among<'a>(
+    table: &'a [NamespacedAddr],
+    addr: &'a [u8; 16],
+) -> impl Iterator<Item = String> + 'a {
+    let on = table.iter().filter(move |e| {
+        &e.addr.addr == addr && !matches!(e.addr.state, AddrState::Duplicate | AddrState::Invalid)
+    });
+    on.map(|e| e.addr.iface.clone())
+}
+
 /// Walk every address and demote/expire per the current time
 /// (`addrconf_verify_rtnl`). Returns when the next lifetime ends.
 pub fn age_tick(now_ns: u64) -> Option<u64> {
@@ -1193,6 +1247,19 @@ pub fn eui64_from_mac(mac: [u8; 6]) -> [u8; 8] {
     iid[5] = mac[3];
     iid[6] = mac[4];
     iid[7] = mac[5];
+    iid
+}
+
+/// `addrconf_ifid_eui48`: the identifier of `iface`, whose address is `mac`.
+/// Devices that share an address have a number each (`dev->dev_id`), which goes
+/// in the middle then.
+pub(super) fn ifid_eui48(iface: &str, mac: [u8; 6]) -> [u8; 8] {
+    let mut iid = eui64_from_mac(mac);
+    let dev_id = crate::iface::lookup(iface).map_or(0, |dev| dev.dev_id);
+    if dev_id != 0 {
+        iid[0] = mac[0];
+        iid[3..5].copy_from_slice(&(dev_id as u16).to_be_bytes());
+    }
     iid
 }
 

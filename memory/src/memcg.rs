@@ -65,6 +65,24 @@ pub struct MemcgOps {
     pub swap_room: fn(id: u32) -> u64,
     /// `pages` pages of `id` found no free swap slot (`MEMCG_SWAP_FAIL`).
     pub swap_failed: fn(id: u32, pages: u64),
+    /// The cgroup that a socket of process `pid` is charged to; 0 for the root
+    /// cgroup and for none. Its id, and those above it, stay its own until
+    /// `sock_put`.
+    pub sock_get: fn(pid: u64) -> u32,
+    /// Undo one `sock_get`. Whether the cgroup has been removed.
+    pub sock_put: fn(id: u32) -> bool,
+    /// Charge `bytes` of socket memory to `id` and those above it, removed or
+    /// not. `Err` has the cgroup whose `memory.max` refused it, which it does
+    /// not with `force`. A refusal is no event yet: fewer bytes may fit.
+    pub sock_charge: fn(id: u32, bytes: u64, force: bool) -> Result<(), u32>,
+    /// `sock_charge` was refused by `id` for good (`MEMCG_MAX`).
+    pub sock_refused: fn(id: u32),
+    pub sock_uncharge: fn(id: u32, bytes: u64),
+    /// Whether reclaim got little from `id`, or from a cgroup above it, within
+    /// the last second (`mem_cgroup_under_socket_pressure`).
+    pub sock_pressure: fn(id: u32) -> bool,
+    /// Reclaim gets little from `id` now (`vmpressure`).
+    pub note_sock_pressure: fn(id: u32),
 }
 
 static OPS: AtomicPtr<MemcgOps> = AtomicPtr::new(core::ptr::null_mut());
@@ -78,6 +96,12 @@ pub fn install_memcg_ops(ops: &'static MemcgOps) {
 fn ops() -> Option<&'static MemcgOps> {
     // SAFETY: only `install_memcg_ops` stores, and only a `&'static`.
     unsafe { OPS.load(Ordering::Acquire).as_ref() }
+}
+
+/// The controller's operations, for [`crate::sock_memcg`].
+#[cfg(feature = "cgroup")]
+pub(crate) fn installed() -> Option<&'static MemcgOps> {
+    ops()
 }
 
 /// The cgroup user page `phys` is charged to; 0 for none.
@@ -331,6 +355,13 @@ impl ReclaimRounds {
         let last = self.left == 0 && self.retries == RECLAIM_RETRIES;
         let FileReclaimed { freed, dirty } =
             reclaim(self.id, pages, self.swappiness, priority, last);
+        // `vmpressure_calc_level` past `vmpressure_level_med`, 60%, with what
+        // was asked for in place of what was scanned.
+        if freed * 100 < pages * 40 {
+            if let Some(ops) = ops().filter(|_| self.id != 0) {
+                (ops.note_sock_pressure)(self.id);
+            }
+        }
         if freed != 0 {
             self.left = self.retries;
             self.pause = 0;
@@ -457,6 +488,16 @@ pub(crate) fn request_reclaim_if_full() -> Option<ReclaimTicket> {
 pub fn request_overrun_reclaim(id: u32) {
     let node = crate::frame::reclaim_node(crate::frame::local_node());
     queue(node, id, 0, 1, LIMIT);
+    let _ = crate::reclaim::request_cycle_ticket(node);
+}
+
+/// Cgroup `id` refused `pages` pages to a caller that cannot wait for them, as
+/// one with the lock of a socket held: have the kswapd make room, without an
+/// OOM kill. Called with any lock held.
+#[cfg(feature = "cgroup")]
+pub(crate) fn request_room(id: u32, pages: u64) {
+    let node = crate::frame::reclaim_node(crate::frame::local_node());
+    queue(node, id, 0, pages, LIMIT);
     let _ = crate::reclaim::request_cycle_ticket(node);
 }
 

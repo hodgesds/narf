@@ -5263,3 +5263,247 @@ kernel_test_in!(
     "net/tcp/robust",
     smoke_tcp_syn_timeout_without_syncnt_is_the_sysctls
 );
+
+// ── Memory ──────────────────────────────────────────────────────────────
+
+/// Run `f` with the TCP sockets past `tcp_mem[2]`, or below `tcp_mem[0]`, as it
+/// tells the closure that it is given.
+fn with_tcp_memory(
+    f: impl FnOnce(&dyn Fn(bool)) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    use crate::sk_mem::{SkMem, TCP_MEM};
+    use ::core::sync::atomic::Ordering::Relaxed;
+    use narf_lib::sysctl::ipv4::TCP_MEM as LIMITS;
+
+    let kept = LIMITS.each_ref().map(|limit| limit.load(Relaxed));
+    let set = |limits: [u64; 3]| {
+        for (limit, value) in LIMITS.iter().zip(limits) {
+            limit.store(value, Relaxed);
+        }
+    };
+    // More pages than a CPU gathers before it counts them.
+    let mut others = SkMem::new(&TCP_MEM, 0, narf_memory::SockMemcg::default());
+    others.hold_anyway(1024 * narf_memory::PAGE_SIZE as usize);
+    let result = f(&|short| set(if short { [1; 3] } else { [i64::MAX as u64; 3] }));
+    set(kept);
+    result
+}
+
+fn check(ok: bool, why: &'static str) -> Result<(), &'static str> {
+    if ok {
+        Ok(())
+    } else {
+        Err(why)
+    }
+}
+
+fn verdict(result: Result<(), &'static str>) -> TestResult {
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+
+/// `tcp_sendmsg_locked` past `tcp_mem[2]`: a writer gets `tcp_wmem[0]` queued,
+/// then EAGAIN and a time to try again. One with more queued goes on until that
+/// is half its buffer, a little at a time. What is acknowledged goes back.
+fn send_without_memory(id: u32) -> Result<(), &'static str> {
+    use crate::tcp::core::send_errno;
+    let pages = || __with_tcb(id, |t| t.mem.pages());
+    let eagain = Err(narf_lib::errno::EAGAIN as i32);
+    with_tcp_memory(|short| {
+        short(true);
+        check(
+            send_errno(id, &[1; 1000]) == Ok(1000) && pages() == Some(1),
+            "a connection with nothing queued got no memory",
+        )?;
+        check(
+            send_errno(id, &[1; 3200]) == Ok(3096)
+                && send_errno(id, &[1]) == eagain
+                && pages() == Some(1),
+            "a send past tcp_mem[2] got more than tcp_wmem[0]",
+        )?;
+        let waits = __with_tcb(id, |t| {
+            (t.user_can_write(), t.mem_wait_deadline_cycles != 0)
+        });
+        check(
+            waits == Some((false, true)),
+            "a writer without memory has nothing to wait for",
+        )?;
+        let again = __with_tcb_mut(id, |t| {
+            t.mem_wait_deadline_cycles = 1;
+        });
+        tick_retransmit(&lookup_tcb(id).ok_or("no connection")?);
+        check(
+            again.is_some() && __with_tcb(id, |t| t.user_can_write()) == Some(true),
+            "a writer does not get to try again",
+        )?;
+        short(false);
+        // The buffer has shrunk as far as it goes.
+        __with_tcb_mut(id, |t| t.send_buf.limit = 1 << 20);
+        check(
+            send_errno(id, &vec![1; 100_000]) == Ok(100_000) && pages() >= Some(24),
+            "queued data is not counted",
+        )?;
+        short(true);
+        check(
+            send_errno(id, &vec![1; 8000]) == Ok(8000) && send_errno(id, &[1]) == eagain,
+            "a send buffer did not shrink to half of what is queued",
+        )?;
+        __with_tcb_mut(id, |t| {
+            let end = t
+                .send_buf
+                .unacked_head_seq
+                .wrapping_add(t.send_buf.len() as u32);
+            t.send_buf.ack(end);
+            crate::tcp::mem::__settle_for_test(t);
+        });
+        check(
+            pages() == Some(0),
+            "a connection holds memory for what was acknowledged",
+        )?;
+        __with_tcb_mut(id, |t| t.send_buf.limit = 1 << 20);
+        check(
+            matches!(send_errno(id, &vec![1; 500_000]), Ok(4097..=32_768)),
+            "a large send took all its memory past tcp_mem[2]",
+        )
+    })
+}
+
+fn smoke_tcp_send_stops_at_tcp_mem() -> TestResult {
+    let local = [10, 0, 98, 1];
+    let peer = reset("tcp-rob-wmem", local);
+    let id = established(local, 40_011, peer, 80);
+    // Nothing leaves, so nothing is acknowledged but by the test.
+    __with_tcb_mut(id, |t| t.snd_wnd = 0);
+    let result = send_without_memory(id);
+    tcp_core::remove_tcb(id);
+    verdict(result)
+}
+kernel_test_in!("net/tcp/robust", smoke_tcp_send_stops_at_tcp_mem);
+
+/// `tcp_data_queue` past `tcp_mem[2]`: a reader without anything to read gets
+/// what comes next, but no more; out-of-order data goes first, and what is
+/// dropped is not acknowledged.
+fn smoke_tcp_receive_stops_at_tcp_mem() -> TestResult {
+    let local = [10, 0, 98, 1];
+    let peer = reset("tcp-rob-rmem", local);
+    let id = established(local, 40_012, peer, 80);
+    const LEN: u32 = 5000;
+    let data = vec![7u8; LEN as usize];
+    let arrive = |at: u32| {
+        let base = 0x20000;
+        let ack = __with_tcb(id, |t| t.snd_una).unwrap_or(0);
+        inject(Seg {
+            src: peer,
+            dst: local,
+            sport: 80,
+            dport: 40_012,
+            seq: base + at,
+            ack,
+            flags: FLAG_ACK,
+            window: 65535,
+            options: Vec::new(),
+            payload: &data,
+        });
+        __with_tcb(id, |t| (t.rcv_nxt - base, t.recv_buf.queued())).unwrap_or((0, 0))
+    };
+    let before = crate::sk_mem::mib_in(0);
+    let result = with_tcp_memory(|short| {
+        short(false);
+        check(
+            arrive(20_000) == (0, LEN as usize),
+            "setup: an out-of-order segment was not kept",
+        )?;
+        short(true);
+        check(
+            arrive(0) == (LEN, LEN as usize)
+                && __with_tcb(id, |t| t.sack_book.is_empty()) == Some(true),
+            "out-of-order data did not make room, or is still acknowledged",
+        )?;
+        // The storage of the queue may have room for a little more.
+        let mut at = LEN;
+        for _ in 0..8 {
+            let next = arrive(at).0;
+            if next == at {
+                break;
+            }
+            at = next;
+        }
+        check(
+            arrive(at) == (at, at as usize) && at < 8 * LEN,
+            "segments were queued past tcp_mem[2]",
+        )?;
+        check(
+            __with_tcb(id, |t| t.rcv_wnd) == Some(0),
+            "the ACK of a segment without memory left the window open",
+        )?;
+        let after = crate::sk_mem::mib_in(0);
+        check(
+            after.tcp_ofo_pruned == before.tcp_ofo_pruned + 1
+                && after.tcp_rcvq_drop > before.tcp_rcvq_drop
+                && after.tcp_prune_called > before.tcp_prune_called,
+            "drops for want of memory are not counted",
+        )?;
+        let mut buf = vec![0u8; 16 * LEN as usize];
+        check(
+            recv_errno(id, &mut buf) == Ok(at as usize)
+                && __with_tcb(id, |t| t.mem.pages()) == Some(0),
+            "a connection holds memory for what was read",
+        )?;
+        check(
+            __with_tcb(id, |t| t.rcv_wnd > 0) == Some(true) && arrive(at).0 == at + LEN,
+            "a drained connection does not go on",
+        )
+    });
+    tcp_core::remove_tcb(id);
+    verdict(result)
+}
+kernel_test_in!("net/tcp/robust", smoke_tcp_receive_stops_at_tcp_mem);
+
+/// `tcp_check_oom` in `tcp_close`: past `tcp_max_orphans` a closed connection is
+/// reset instead of being left to finish by itself.
+fn smoke_tcp_close_past_max_orphans_resets() -> TestResult {
+    use ::core::sync::atomic::Ordering::Relaxed;
+    use narf_lib::sysctl::ipv4::TCP_MAX_ORPHANS;
+    let local = [10, 0, 98, 1];
+    let peer = reset("tcp-rob-orphan", local);
+    let before = (crate::sk_mem::mib_in(0), crate::tcp::mem::orphans());
+    let sockets = crate::sk_mem::TCP_MEM.sockets();
+    let kept = TCP_MAX_ORPHANS.load(Relaxed);
+
+    let left = established(local, 40_013, peer, 80);
+    let _ = close(left);
+    let left_alone = (lookup_tcb(left).is_some(), crate::tcp::mem::orphans());
+    drain();
+    TCP_MAX_ORPHANS.store(before.1 as u32 + 1, Relaxed);
+    let id = established(local, 40_014, peer, 80);
+    let _ = close(id);
+    TCP_MAX_ORPHANS.store(kept, Relaxed);
+    let reset_sent = tcp_frames(&drain())
+        .iter()
+        .any(|f| frame_flags(f) & FLAG_RST != 0);
+    let gone = lookup_tcb(id).is_none();
+    tcp_core::remove_tcb(left);
+    let after = crate::sk_mem::mib_in(0);
+
+    verdict((|| {
+        check(
+            left_alone == (true, before.1 + 1),
+            "a closed connection within the limit was not left to finish",
+        )?;
+        check(
+            reset_sent && gone,
+            "a closed connection past tcp_max_orphans was not reset",
+        )?;
+        check(
+            after.tcp_abort_on_memory == before.0.tcp_abort_on_memory + 1,
+            "TCPAbortOnMemory did not count the reset",
+        )?;
+        check(
+            crate::tcp::mem::orphans() == before.1 && crate::sk_mem::TCP_MEM.sockets() == sockets,
+            "connections that are gone are still counted",
+        )
+    })())
+}
+kernel_test_in!("net/tcp/robust", smoke_tcp_close_past_max_orphans_resets);
