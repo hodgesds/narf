@@ -71,7 +71,10 @@ pub struct Rtw89Device {
     /// Prepared 8922A transport owner (chip-row step 5): factory
     /// identity, station pool, BE data + H2C transport, ring state.
     /// `None` for AX chips, whose transport stays with `native_tx`.
-    pub(crate) be_8922a: Option<IrqSafeSpinLock<super::prepared_8922a::Prepared8922a>>,
+    /// Keep the 8922A owner out of each by-value PCI probe result,
+    /// including on AX hardware that has no such owner.
+    pub(crate) be_8922a:
+        Option<alloc::boxed::Box<IrqSafeSpinLock<super::prepared_8922a::Prepared8922a>>>,
     pub irq_vector: Option<u8>,
 }
 
@@ -370,7 +373,7 @@ unsafe fn bring_up_registers(
             if let Some(ver) = chip_ver_8922a {
                 owner.record_chip_ver(ver);
             }
-            Some(IrqSafeSpinLock::new(owner))
+            Some(alloc::boxed::Box::new(IrqSafeSpinLock::new(owner)))
         }
         None => None,
     };
