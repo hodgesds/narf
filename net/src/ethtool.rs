@@ -1840,17 +1840,17 @@ fn parse_header_dev(raw: &[u8], net_ns_id: u64) -> Result<(u32, alloc::string::S
         Ok(())
     })?;
     if let Some(ifindex) = dev_index {
-        let name = crate::netlink_route::iface_name_for_index(ifindex).ok_or(19)?;
-        if name != "lo" && crate::iface::lookup_in(net_ns_id, &name).is_none() {
+        let name = crate::netlink_route::iface_name_for_index_in(net_ns_id, ifindex).ok_or(19)?;
+        // "ifindex and name do not match".
+        let ifname = crate::iface::ifname_in(net_ns_id, &name);
+        if dev_name.is_some_and(|given| *given != *ifname) {
             return Err(19);
         }
         return Ok((ifindex, name, flags));
     }
-    if let Some(name) = dev_name {
-        if name != "lo" && crate::iface::lookup_in(net_ns_id, &name).is_none() {
-            return Err(19);
-        }
-        let ifindex = crate::netlink_route::ifindex_for_name(&name).ok_or(19)?;
+    if let Some(ifname) = dev_name {
+        let name = crate::iface::key_by_name(net_ns_id, &ifname).ok_or(19)?;
+        let ifindex = crate::netlink_route::ifindex_for_name_in(net_ns_id, &name).ok_or(19)?;
         return Ok((ifindex, name, flags));
     }
     Err(22)
@@ -1884,7 +1884,7 @@ fn encode_mm_reply(
 ) -> crate::netlink_generic::GenlReply {
     let mut hdr = alloc::vec::Vec::new();
     push_nla(&mut hdr, ETHTOOL_A_HEADER_DEV_INDEX, &ifindex.to_ne_bytes());
-    let mut name_bytes = name.as_bytes().to_vec();
+    let mut name_bytes = crate::iface::ifname_of(name).as_bytes().to_vec();
     name_bytes.push(0);
     push_nla(&mut hdr, ETHTOOL_A_HEADER_DEV_NAME, &name_bytes);
 
@@ -2004,10 +2004,7 @@ pub(crate) fn handle_genl(
             if dump {
                 let flags = header_flags(header_raw)?;
                 let mut out = alloc::vec::Vec::new();
-                for snap in crate::iface::snapshot_all() {
-                    if snap.net_ns_id != context.net_ns_id {
-                        continue;
-                    }
+                for snap in crate::iface::snapshot_all_in(context.net_ns_id) {
                     if let Ok((cfg, status)) = nic::with_control(&snap.name, |d| d.preemption()) {
                         let stats = if flags & ETHTOOL_FLAG_STATS != 0 {
                             nic::with_control(&snap.name, |d| d.mm_stats()).ok()

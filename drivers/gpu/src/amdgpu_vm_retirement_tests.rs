@@ -101,22 +101,27 @@ fn request(operation: u32, handle: u32, flags: u32, va: u64) -> [u8; 40] {
 fn mapped(card: u32) -> (VmState, crate::amdgpu_gem::GemState, u32) {
     let vm = VmState::for_card(card);
     let gem = crate::amdgpu_gem::GemState::new();
+    let handle = map_page(&vm, &gem);
+    (vm, gem, handle)
+}
+/// A page of system memory, mapped at `VA`, and jobs that may use it.
+fn map_page(vm: &VmState, gem: &crate::amdgpu_gem::GemState) -> u32 {
     let mut create = [0u8; 32];
     create[..8].copy_from_slice(&4096u64.to_le_bytes());
     create[16..24].copy_from_slice(&u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT).to_le_bytes());
     crate::amdgpu_gem::dispatch(
         0xc020_6400 | (drm_uapi::DRM_COMMAND_BASE + uapi::DRM_AMDGPU_GEM_CREATE),
         create.as_mut_ptr() as usize,
-        &gem,
+        gem,
     )
     .unwrap();
     let handle = u32::from_le_bytes(create[..4].try_into().unwrap());
     let req = request(uapi::AMDGPU_VA_OP_MAP, handle, 0x0e, VA);
-    dispatch(CMD, req.as_ptr() as usize, &vm, &gem, None).unwrap();
+    dispatch(CMD, req.as_ptr() as usize, vm, gem, None).unwrap();
     for ticket in JOBS {
         vm.note_job(ticket);
     }
-    (vm, gem, handle)
+    handle
 }
 
 fn va_edits_wait_for_all_jobs_and_cancel_without_mutation() -> TestResult {
@@ -961,4 +966,55 @@ fn va_unmap_names_a_mapping_by_its_buffer_and_first_page() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/amdgpu/vm-retirement",
     va_unmap_names_a_mapping_by_its_buffer_and_first_page
+);
+
+/// `amdgpu_gem_object_close`: with the last handle that a file has for a buffer
+/// go the buffer's mappings in that file's address space, once the jobs that may
+/// use them are gone. A handle beside it keeps them. Another file's address
+/// space does not change.
+fn vm_last_closed_handle_ends_the_mappings_of_its_buffer() -> TestResult {
+    use crate::amdgpu_gem::GemState;
+    const CARD: u32 = 0xfeed_0472;
+    let _registered = Registered(CARD);
+    let engine = Arc::new(Engine::default());
+    crate::amdgpu_cs::register_submitter(CARD, engine.clone());
+    let (vm, gem) = (VmState::for_card(CARD), GemState::for_card(CARD));
+    let first = map_page(&vm, &gem);
+    let object = gem.object_unvalidated(first).unwrap();
+    let second = gem.handle_create(&object).unwrap();
+    let (peer_vm, peer_gem) = (VmState::for_card(CARD), GemState::for_card(CARD));
+    let peer = peer_gem.import(&object).unwrap();
+    let req = request(uapi::AMDGPU_VA_OP_MAP, peer, 0x0e, VA);
+    dispatch(CMD, req.as_ptr() as usize, &peer_vm, &peer_gem, None).unwrap();
+
+    let before = vm.leaf_entry(strip_hole(VA));
+    let mut close = Box::pin(close_handle(first, &vm, &gem));
+    assert_eq!(poll_through(close.as_mut(), 1), Poll::Ready(true));
+    drop(close);
+    assert_eq!(vm.leaf_entry(strip_hole(VA)), before);
+    assert!(vm.maps(&object) && !vm.editing());
+
+    let sequence = vm.tlb_seq();
+    let mut close = Box::pin(close_handle(second, &vm, &gem));
+    for completed in [0, 1] {
+        engine.completed.store(completed, Ordering::Release);
+        assert!(poll_through(close.as_mut(), 3).is_pending());
+        assert_eq!(vm.leaf_entry(strip_hole(VA)), before);
+        // New jobs of this space wait; the card's gate is free meanwhile.
+        assert!(vm.editing() && crate::amdgpu_gem::try_placement(CARD).is_some());
+    }
+    engine.completed.store(3, Ordering::Release);
+    assert_eq!(poll_through(close.as_mut(), 1), Poll::Ready(true));
+    drop(close);
+    assert!(!vm.maps(&object) && vm.mapping_count() == 0 && vm.table_count() == 0);
+    assert!(vm.tlb_seq() > sequence && !vm.editing());
+    assert!(peer_vm.maps(&object) && peer_vm.leaf_entry(strip_hole(VA)).is_some());
+
+    let mut close = Box::pin(close_handle(second, &vm, &gem));
+    assert_eq!(poll_through(close.as_mut(), 1), Poll::Ready(false));
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/vm-retirement",
+    vm_last_closed_handle_ends_the_mappings_of_its_buffer
 );

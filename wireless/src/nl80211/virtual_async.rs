@@ -93,7 +93,7 @@ pub(super) fn create(
     iface: Arc<dyn crate::WirelessNetIface>,
     admin: narf_net::AdminHandle,
     namespace: u64,
-    name: String,
+    name: narf_net::iface::KeptName,
     iftype: u32,
     mac: Option<[u8; 6]>,
     slot: Option<&DeferredRequest>,
@@ -114,7 +114,7 @@ pub(super) fn create(
         Box::pin(async move {
             let mut native = Box::pin(iface.new_control_interface_async(
                 &retained.authority,
-                &name,
+                name.as_str(),
                 iftype,
                 mac,
             ));
@@ -135,7 +135,7 @@ pub(super) fn create(
                 return Err(EPERM);
             };
             *retained.child.lock() = Some((child.clone(), generation));
-            if child.name() != name
+            if child.name() != name.as_str()
                 || child.current_iftype() != iftype
                 || child.control_namespace() != Some(namespace)
                 || !retained.current()

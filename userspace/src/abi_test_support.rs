@@ -1061,6 +1061,47 @@ pub fn with_setup(body: impl FnOnce() -> Result<(), &'static str>) -> TestResult
     }
 }
 
+/// A guest with only loopback has no route to 255.255.255.255. Linux
+/// v7.3 net/ipv4/{datagram.c,udp.c} looks up the route before testing
+/// SO_BROADCAST, so the tests otherwise stop at ENETUNREACH. The multicast
+/// leg also needs an actual lo device for the egress MTU lookup.
+/// Follow the test NIC setup in github.com/hodgesds/narf
+/// userspace/src/abi_udp_tests.rs at a7fe24a1c.
+pub fn broadcast_devices() -> Result<BroadcastDevices, &'static str> {
+    use narf_net::iface;
+
+    let mut devices = BroadcastDevices {
+        added_lo: iface::lookup_in(0, "lo").is_none(),
+        ethernet: None,
+    };
+    if devices.added_lo {
+        iface::register_loopback_iface();
+    }
+    if iface::primary_in(0).is_none() {
+        let name = iface::try_register("abibcast%d", [2, 0, 0, 0, 0xbc, 1], |_, _| Ok(()), 0)
+            .map_err(|_| "could not register the broadcast test device")?;
+        iface::set_iface_ipv4_fields(&name, [192, 0, 2, 1], [0; 4]);
+        devices.ethernet = Some(name);
+    }
+    Ok(devices)
+}
+
+pub struct BroadcastDevices {
+    added_lo: bool,
+    ethernet: Option<alloc::string::String>,
+}
+
+impl Drop for BroadcastDevices {
+    fn drop(&mut self) {
+        if let Some(name) = &self.ethernet {
+            narf_net::iface::unregister(name);
+        }
+        if self.added_lo {
+            narf_net::iface::unregister("lo");
+        }
+    }
+}
+
 /// [`with_setup`] **without** the kernel-buffer opt-in: the syscalls the
 /// body issues see the same `validate_user_range` predicate a real user
 /// task does.

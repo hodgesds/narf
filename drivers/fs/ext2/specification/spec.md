@@ -330,6 +330,14 @@ A device without `BlockFeature::Discard` fails the ioctl with
   - `rmdir` of a directory still open (a cwd) empties it (`i_size = 0`) and
     records it the same way; nothing can be created in it (ENOENT, as
     `IS_DEADDIR`). A directory a `rename` replaces is released likewise.
+  - `O_TMPFILE` (`ext4_tmpfile`, `Ext2Volume::create_tmpfile`) makes a regular
+    file with no link and records it in the same transaction; its directory
+    does not change (a removed one is EPERM). `linkat` of the open file
+    (`DirOps::link_node`) gives it its first name and takes it off the record
+    in one transaction (`ext4_link`), after which writeback keeps the inode
+    again (`WbInode::restore_nlink`). ENOENT for one opened with `O_EXCL` and
+    for a file whose names are gone. In an encrypted directory the file is
+    encrypted, and takes a name only where its policy allows (EXDEV).
   - At mount `ext4_init_orphan_info` reads every orphan file block; a bad
     magic or checksum fails the mount with EIO before anything is written.
   - Then `ext4_orphan_cleanup`, in Linux's order: nothing on a device that

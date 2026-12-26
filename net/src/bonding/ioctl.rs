@@ -62,8 +62,9 @@ pub fn bond_slave_info_query(name: &str, info: &mut [u8; IFSLAVE_LEN]) -> Result
     let s = bond.state.lock();
     let slave = s.slaves.get(id).ok_or(ENODEV)?;
     // `strcpy`: IFNAMSIZ holds the name and its NUL.
-    let len = slave.name.len().min(15);
-    info[4..4 + len].copy_from_slice(&slave.name.as_bytes()[..len]);
+    let ifname = slave.ifname();
+    let len = ifname.len().min(15);
+    info[4..4 + len].copy_from_slice(&ifname.as_bytes()[..len]);
     info[4 + len] = 0;
     info[20] = slave.link;
     info[21] = u8::from(slave.backup);
@@ -72,14 +73,14 @@ pub fn bond_slave_info_query(name: &str, info: &mut [u8; IFSLAVE_LEN]) -> Result
 }
 
 /// The changes of `bond_do_ioctl`: `slave` is `ifr_slave`, a device of the
-/// bond's namespace (-ENODEV).
+/// bond's namespace (-ENODEV) by the name that programs give it.
 pub fn bond_change_ioctl(name: &str, cmd: u32, slave: &str) -> Result<(), i32> {
     let _rtnl = rtnl_lock();
     let bond = bond_by_name(name).ok_or(EOPNOTSUPP)?;
     let ns = bond.dev().ok_or(ENODEV)?.net_ns_id;
-    let dev = iface::lookup_in(ns, slave).ok_or(ENODEV)?;
+    let dev = iface::dev_get_by_name(ns, slave).ok_or(ENODEV)?;
     match cmd {
-        SIOCBONDENSLAVE => bond_enslave(&bond, slave),
+        SIOCBONDENSLAVE => bond_enslave(&bond, &dev.name),
         SIOCBONDRELEASE => bond_release_one(&bond, dev.ifindex, None, None, false, false),
         SIOCBONDSETHWADDR => bond_set_dev_addr(&bond, dev.mac),
         SIOCBONDCHANGEACTIVE => {

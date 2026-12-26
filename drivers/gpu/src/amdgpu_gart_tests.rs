@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! The window of VMID 0 entries for user fences, over a table in memory whose
-//! rings are the test.
+//! The window of VMID 0 entries, over a table in memory whose rings are the
+//! test.
 use super::*;
 use crate::amdgpu_gem::{GemObject, GemState};
 use crate::amdgpu_uapi as uapi;
@@ -28,6 +28,9 @@ pub(crate) fn place(table: &Table) -> (u64, u64, u64) {
     (table.entries.phys.raw(), table.entries.len, table.start)
 }
 
+/// Entries of the fixture's window.
+const PAGES: u64 = 510;
+
 /// Card `card`'s window over 512 entries, the first two being the driver's.
 pub(crate) struct Fixture {
     card: u32,
@@ -38,7 +41,7 @@ impl Fixture {
     pub(crate) fn new(card: u32) -> Self {
         let fixture = Self {
             card,
-            entries: (0..512).map(|_| AtomicU64::new(!0)).collect(),
+            entries: (0..512).map(|_| AtomicU64::new(0)).collect(),
             flushes: Arc::new(Flushes::default()),
         };
         attach(card, fixture.table());
@@ -53,7 +56,15 @@ impl Fixture {
         };
         // SAFETY: the fixture owns the entries until its drop takes the window
         // away; no hardware reaches them.
-        unsafe { Table::new(map, 2, START, PteFormat::Nv10, self.flushes.clone()) }
+        unsafe {
+            Table::new(
+                map,
+                2..2 + PAGES,
+                START,
+                PteFormat::Nv10,
+                self.flushes.clone(),
+            )
+        }
     }
     /// Entry `at` of the window.
     fn entry(&self, at: u64) -> u64 {
@@ -249,8 +260,7 @@ fn gart_window_starts_anew_with_the_queues() -> TestResult {
         return TestResult::Fail("an entry outlived the restart");
     }
     let again = fixture.writes(Some(&kept)).unwrap();
-    // Entry 1 is still that of the job that was on the hardware.
-    if again.user_fence != Some((START + 2 * GPU_PAGE_SIZE, 7)) || again.flush.is_none() {
+    if again.user_fence != Some((START + GPU_PAGE_SIZE, 7)) || again.flush.is_none() {
         return TestResult::Fail("the page got no new entry");
     }
     TestResult::Pass
@@ -258,4 +268,118 @@ fn gart_window_starts_anew_with_the_queues() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/amdgpu/gart",
     gart_window_starts_anew_with_the_queues
+);
+
+/// `amdgpu.gartsize` takes the place of the generation's size, but not below
+/// 32 MiB, and the table has eight bytes for each page.
+fn gart_size_follows_the_boot_argument() -> TestResult {
+    const DEFAULT: u64 = 512 << 20;
+    for (argument, bytes) in [
+        (None, DEFAULT),
+        (Some("-1"), DEFAULT),
+        (Some("31"), DEFAULT),
+        (Some("many"), DEFAULT),
+        (Some("32"), 32 << 20),
+        (Some("1024"), 1 << 30),
+        (Some("0x400"), 1 << 30),
+    ] {
+        if size_from(argument, DEFAULT) != bytes {
+            return TestResult::Fail("the GART's size does not follow the argument");
+        }
+    }
+    if table_size(DEFAULT) != 1 << 20 || table_size(33 << 20) != 17 * GPU_PAGE_SIZE {
+        return TestResult::Fail("the table is not eight bytes for each page");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/gart",
+    gart_size_follows_the_boot_argument
+);
+
+/// `DRM_MM_INSERT_BEST`: a range comes from the smallest free one that holds
+/// it, and freed neighbours become one again.
+fn gart_ranges_come_from_the_smallest_free_one() -> TestResult {
+    let mut free = Free(alloc::vec![(1, 99)]);
+    let taken = [free.take(10), free.take(4), free.take(6), free.take(80)];
+    if taken != [Some(1), Some(11), Some(15), None] || free.0 != [(21, 79)] {
+        return TestResult::Fail("ranges overlap or leave gaps");
+    }
+    free.give(1, 10);
+    free.give(15, 6);
+    if free.0 != [(1, 10), (15, 85)] || free.take(8) != Some(1) {
+        return TestResult::Fail("not the smallest range that is long enough");
+    }
+    free.give(1, 8);
+    free.give(11, 4);
+    if free.0 != [(1, 99)] {
+        return TestResult::Fail("neighbours stayed apart");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/gart",
+    gart_ranges_come_from_the_smallest_free_one
+);
+
+/// The driver's own memory has an entry for each page. Its address stays the
+/// same when the queues start again, and its pages go back only after a flush
+/// that ran after its entries were cleared.
+fn gart_range_keeps_its_address_until_it_is_flushed_out() -> TestResult {
+    const CARD: u32 = 0x9d31_b005;
+    let fixture = Fixture::new(CARD);
+    let range = Range::new(CARD, 3 * GPU_PAGE_SIZE).unwrap();
+    let mapped = |first: u64| {
+        let at = |page: u64| fixture.entry(1 + page) & !0xfff & !(7 << 48);
+        (0..3).all(|page| at(page) == first + page * GPU_PAGE_SIZE)
+    };
+    let memory = fixture.entry(1) & !0xfff & !(7 << 48);
+    if range.address() != START + GPU_PAGE_SIZE
+        || range.size() != 3 * GPU_PAGE_SIZE
+        || range.cpu().is_null()
+        || memory == 0
+        || !mapped(memory)
+        || fixture.entry(4) != 0
+    {
+        return TestResult::Fail("a range has no entry for each of its pages");
+    }
+    let flush = kernel_flush(CARD);
+    fixture.run(RingWrites {
+        flush,
+        user_fence: None,
+    });
+    if flush.is_none() || kernel_flush(CARD).is_some() {
+        return TestResult::Fail("not one flush after the entries changed");
+    }
+    detach(CARD);
+    if kernel_flush(CARD).is_some()
+        || !matches!(Range::new(CARD, GPU_PAGE_SIZE), Err(FsError::NoDevice))
+    {
+        return TestResult::Fail("a withdrawn window was used");
+    }
+    attach(CARD, fixture.table());
+    if !mapped(memory) || kernel_flush(CARD).is_none() {
+        return TestResult::Fail("the range did not come back with the queues");
+    }
+    let too_long = Range::new(CARD, PAGES * GPU_PAGE_SIZE);
+    if !matches!(too_long, Err(FsError::NoSpace | FsError::OutOfMemory)) {
+        return TestResult::Fail("a range longer than the window");
+    }
+    drop(range);
+    if (1..4).any(|at| fixture.entry(at) != 0) || fixture.held() != 1 {
+        return TestResult::Fail("the pages did not wait for a flush");
+    }
+    fixture.run(RingWrites {
+        flush: kernel_flush(CARD),
+        user_fence: None,
+    });
+    settle(CARD);
+    if fixture.held() != 0 {
+        return TestResult::Fail("the pages did not go with the flush");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/gart",
+    gart_range_keeps_its_address_until_it_is_flushed_out
 );

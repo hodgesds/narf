@@ -39,8 +39,8 @@
 //!   `METADATA_MACSEC` dst (no driver here reads it), the PHY
 //!   offload (`phydev->macsec_ops`; `offload phy` is -EOPNOTSUPP as for a
 //!   PHY without ops).
-//! * Namespaces: a device is created in the sender's namespace with a real
-//!   device of that namespace (NARF requests have no IFLA_LINK_NETNSID);
+//! * Namespaces: a device is created with a real device of the sender's
+//!   namespace or of the one that IFLA_LINK_NETNSID names;
 //!   the genl family reaches only the sender's namespace's devices; a real
 //!   device moved to another namespace takes its MACsec devices with it
 //!   (`macsec_notify(NETDEV_UNREGISTER)`); a changelink that reaches the
@@ -442,8 +442,7 @@ pub(crate) fn macsec_newlink_at(
     ifindex: u32,
     dev_net: u64,
 ) -> Result<String> {
-    // `real_dev = __dev_get_by_index(link_net, ...)`: NARF requests carry
-    // no IFLA_LINK_NETNSID, so `link_net` is the sender's namespace.
+    // `real_dev = __dev_get_by_index(link_net, ...)`.
     let link = req.link.ok_or(EINVAL)?;
     let real = crate::iface::by_index_in(req.net_ns_id, link).ok_or(ENODEV)?;
     let offload = data
@@ -2918,6 +2917,7 @@ pub(crate) static MACSEC_LINK_OPS: crate::netlink_route::link_ops::RtnlLinkOps =
         owns: netif_is_macsec,
         fill_info: link_fill_info,
         get_iflink: link_get_iflink,
+        get_link_net: |name| crate::netlink_route::link_ops::net_of_iflink(link_get_iflink(name)),
     };
 
 fn link_data(data: Option<&[u8]>) -> Result<Option<LinkData>> {

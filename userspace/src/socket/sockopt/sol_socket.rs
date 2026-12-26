@@ -240,7 +240,7 @@ impl SocketFile {
                 // and nft `meta mark` matching consume it (#4093).
                 self.options.lock().ext.mark = val as u32;
                 self.update_tcb(|id, opts| {
-                    let _ = narf_net::tcp::core::set_mark(id, opts.ext.mark);
+                    let _ = narf_net::tcp::core::set_route_by(id, self.route_by(opts));
                 });
                 OK
             }
@@ -306,11 +306,6 @@ impl SocketFile {
                     return Some(EINVAL_R);
                 }
                 o.bindtodevice_index = val as u32;
-                o.bindtodevice = if val == 0 {
-                    None
-                } else {
-                    ifindex_name(self.net_ns_id(), val as u32)
-                };
                 drop(o);
                 self.update_bound_device();
                 OK

@@ -18,6 +18,12 @@ Clean-room read/write MINIX filesystem driver for NARF. Supports V1
   stores 65534 for a uid above 65535;
   a new name with more bytes than an entry holds (14, 30 or 60) is
   `NameTooLong`; timestamps are whole seconds.
+- **`O_TMPFILE`** makes a regular file with no link; its directory does not
+  change. It is freed after the last close, unless `linkat` of the open file
+  (`DirOps::link_node`) gave it a name first: `ENOENT` for a file opened with
+  `O_EXCL` and for one whose names are gone. The format records no file
+  without a name, so one that a crash leaves is for `fsck.minix` to free, on
+  Linux too.
 - **A create that fails** (no room for the contents or for the name)
   leaves no inode allocated.
 

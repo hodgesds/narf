@@ -88,6 +88,15 @@ pub(super) fn sync(name: &str) {
     }
 }
 
+/// `br_sysfs_renameif`, and for a bridge the links that its ports have to it:
+/// device `name` has another `ifname`. Sysfs itself moves what a port has.
+pub(crate) fn renamed(name: &str) {
+    let ports = bridge_by_name(name).map(|bridge| bridge.ports);
+    for port in ports.iter().flatten() {
+        sync(&port.name);
+    }
+}
+
 /// `br_show_bridge_id`.
 fn bridge_id(id: &stp::BridgeId) -> String {
     alloc::format!(

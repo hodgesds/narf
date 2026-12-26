@@ -10,6 +10,7 @@
 //! sockets, and the kernel's replies and events. All of it is charged against
 //! the receiver's `SO_RCVBUF`.
 
+use super::netlink_nsid::Origin;
 use super::{
     skb_truesize, SockError, SocketFile, SocketState, AF_NETLINK, NETLINK_AUDIT, NETLINK_NETFILTER,
     NETLINK_SOCKETS,
@@ -191,20 +192,24 @@ impl<'a> CurrentTask<'a> {
         }
     }
 
-    /// The netfilter sockets of the socket's namespace in `group`.
-    fn members(&self, group: u32) -> Vec<Arc<SocketFile>> {
+    /// The netfilter sockets in `group` that hear the socket's namespace.
+    fn members(&self, group: u32) -> Vec<(Arc<SocketFile>, Origin)> {
         let sockets: Vec<Arc<SocketFile>> = {
             let mut sockets = NETLINK_SOCKETS.lock();
             sockets.retain(|weak| weak.strong_count() != 0);
             sockets.iter().filter_map(Weak::upgrade).collect()
         };
         let namespace = self.socket.net_ns_id();
-        let is_member = |socket: &Arc<SocketFile>| {
-            socket.protocol == NETLINK_NETFILTER
-                && socket.net_ns_id() == namespace
-                && socket.netlink_memberships.lock().contains(&group)
+        let as_member = |socket: Arc<SocketFile>| {
+            if socket.protocol != NETLINK_NETFILTER
+                || !socket.netlink_memberships.lock().contains(&group)
+            {
+                return None;
+            }
+            let origin = socket.hear_namespace(namespace, group)?;
+            Some((socket, origin))
         };
-        sockets.into_iter().filter(is_member).collect()
+        sockets.into_iter().filter_map(as_member).collect()
     }
 }
 
@@ -245,10 +250,10 @@ impl Sender for CurrentTask<'_> {
     fn notify(&self, group: u32, datagrams: &[(bool, Vec<u8>)]) {
         let members = self.members(group);
         for (echo, message) in datagrams {
-            for member in &members {
+            for (member, origin) in &members {
                 // `nlmsg_notify`: the sender hears of it once.
                 if !(*echo && core::ptr::eq(Arc::as_ptr(member), self.socket)) {
-                    member.queue_netlink_message(group, message);
+                    member.queue_netlink_multicast(*origin, message);
                 }
             }
             if *echo {
@@ -259,7 +264,7 @@ impl Sender for CurrentTask<'_> {
     }
 
     fn lost(&self, group: u32) {
-        for member in self.members(group) {
+        for (member, _) in self.members(group) {
             member.netlink_overrun();
         }
     }
@@ -337,13 +342,19 @@ impl SocketFile {
     /// Queue `message` from the kernel to `group`, or to this socket alone
     /// with 0. `false` if it is lost.
     pub(super) fn queue_netlink_message(&self, group: u32, message: &[u8]) -> bool {
+        self.queue_netlink_multicast(Origin { group, nsid: None }, message)
+    }
+
+    /// Queue `message` of a multicast that this socket hears
+    /// ([`Self::hear_namespace`]).
+    pub(super) fn queue_netlink_multicast(&self, origin: Origin, message: &[u8]) -> bool {
         if !self.netlink_charge(message.len()) {
             self.netlink_overrun();
             return false;
         }
         if let Some(queue) = self.state.lock().netlink_queue() {
             queue.push_back(message.to_vec());
-            self.netlink_reply_groups.lock().push_back(group);
+            self.netlink_reply_groups.lock().push_back(origin);
         } else {
             self.netlink_uncharge(message.len());
             return false;
@@ -526,7 +537,7 @@ impl SocketFile {
         if let Some(queue) = state.netlink_queue() {
             self.netlink_reply_groups
                 .lock()
-                .extend(core::iter::repeat_n(0, messages.len()));
+                .extend(core::iter::repeat_n(Origin::default(), messages.len()));
             queue.extend(messages);
         }
         if ended {

@@ -324,6 +324,7 @@ pub static MACVLAN_LINK_OPS: RtnlLinkOps = RtnlLinkOps {
     owns: is_macvlan,
     fill_info: macvlan_fill_info,
     get_iflink: lower_ifindex,
+    get_link_net: |name| crate::netlink_route::link_ops::net_of_iflink(lower_ifindex(name)),
 };
 
 /// Every macvlan device, for tests.
