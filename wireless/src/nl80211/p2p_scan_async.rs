@@ -34,6 +34,8 @@ struct WdevCache {
     namespace: u64,
     busy: bool,
     results: Vec<(crate::BssInfo, Vec<u8>)>,
+    /// [`Cache::generation`].
+    generation: u32,
 }
 
 static WDEV_CACHE: IrqSafeSpinLock<Vec<WdevCache>> = IrqSafeSpinLock::new(Vec::new());
@@ -63,6 +65,7 @@ impl ScanGuard {
                 namespace,
                 busy: true,
                 results: Vec::new(),
+                generation: 0,
             }),
         }
         Ok(ScanGuard { id, namespace })
@@ -76,6 +79,7 @@ impl ScanGuard {
             .find(|cache| cache.id == self.id && cache.namespace == self.namespace)
         {
             cache.results = results;
+            cache.generation = cache.generation.wrapping_add(1);
         }
     }
 
@@ -113,15 +117,15 @@ impl Drop for ScanGuard {
 }
 
 /// The dumped results of one WDEV (`nl80211_dump_scan` with a wdev).
-fn dump(id: u64, namespace: u64) -> Vec<GenlReply> {
+fn listed(id: u64, namespace: u64, window: &Window) -> Vec<GenlReply> {
     WDEV_CACHE
         .lock()
         .iter()
         .find(|cache| cache.id == id && cache.namespace == namespace)
         .map(|cache| {
-            cache
-                .results
-                .iter()
+            window.generation.set(cache.generation.max(1));
+            window
+                .of(cache.results.iter())
                 .map(|(bss, ies)| scan_reply_wdev(id, bss, ies))
                 .collect()
         })
@@ -133,7 +137,7 @@ fn dump(id: u64, namespace: u64) -> Vec<GenlReply> {
 pub(super) fn handle(
     command: u8,
     attrs: &[(u16, &[u8])],
-    dump_request: bool,
+    dump_request: Option<&Window>,
     context: RequestContext<'_>,
     slot: Option<&narf_net::netlink_generic::DeferredRequest>,
     iface: Arc<dyn crate::WirelessNetIface>,
@@ -142,12 +146,10 @@ pub(super) fn handle(
         .ok_or(ENODEV)?
         .id();
     if command == GET_SCAN {
-        if !dump_request {
-            return Err(EOPNOTSUPP);
-        }
-        return Ok(dump(id, context.net_ns_id));
+        let window = dump_request.ok_or(EOPNOTSUPP)?;
+        return Ok(listed(id, context.net_ns_id, window));
     }
-    if dump_request {
+    if dump_request.is_some() {
         return Err(EOPNOTSUPP);
     }
     if iface.current_iftype() != 10 || !iface.async_p2p_device_scan_control() {

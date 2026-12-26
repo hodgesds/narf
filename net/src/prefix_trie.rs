@@ -215,6 +215,58 @@ impl<T> PrefixTrie<T> {
         }
     }
 
+    /// [`Self::inner_first`] from `place` on.
+    pub(crate) fn inner_first_from(&self, place: Place) -> Walk<'_, T> {
+        self.walk_from(
+            self.seek_inner_first(place.key, place.len),
+            place,
+            Self::next_inner_first,
+        )
+    }
+
+    /// The first node of [`Self::inner_first`] that is `(key, len)` or would come
+    /// after it: the order is that of the last addresses of the prefixes, the
+    /// longer of two prefixes that end alike first.
+    fn seek_inner_first(&self, key: u128, len: u8) -> u32 {
+        let (mut at, mut found) = (self.root, NIL);
+        while at != NIL {
+            let n = &self.nodes[at as usize];
+            if (key ^ n.key) & mask(n.len.min(len)) != 0 {
+                return if n.key > key {
+                    self.innermost(at)
+                } else {
+                    found
+                };
+            }
+            if n.len >= len {
+                // The prefix itself, or one within it.
+                return if n.len == len { at } else { found };
+            }
+            let side = bit(key, n.len);
+            let [_, right] = n.child;
+            found = if side == 0 && right != NIL {
+                self.innermost(right)
+            } else {
+                at
+            };
+            at = n.child[side];
+        }
+        found
+    }
+
+    fn walk_from(&self, at: u32, place: Place, next: fn(&Self, u32) -> u32) -> Walk<'_, T> {
+        let same = self
+            .nodes
+            .get(at as usize)
+            .is_some_and(|n| (n.key, n.len) == (place.key, place.len));
+        Walk {
+            trie: self,
+            at,
+            index: if same { place.index } else { 0 },
+            next,
+        }
+    }
+
     /// The first prefix from `at` down that has none within it.
     fn innermost(&self, mut at: u32) -> u32 {
         loop {
@@ -264,6 +316,43 @@ impl<T> PrefixTrie<T> {
             }
             at = left;
         }
+    }
+
+    /// [`Self::by_address`] from `place` on.
+    pub(crate) fn by_address_from(&self, place: Place) -> Walk<'_, T> {
+        self.walk_from(
+            self.seek_by_address(place.key, place.len),
+            place,
+            Self::next_by_address,
+        )
+    }
+
+    /// The first node of [`Self::by_address`] that is `(key, len)` or would come
+    /// after it: the order is that of the first addresses of the prefixes, the
+    /// longer of two prefixes that begin alike first.
+    fn seek_by_address(&self, key: u128, len: u8) -> u32 {
+        let (mut at, mut found) = (self.root, NIL);
+        // Whether `found` is a prefix that begins with `key`.
+        let mut same = false;
+        while at != NIL {
+            let n = &self.nodes[at as usize];
+            if n.key > key {
+                return if same { found } else { self.lowest(at) };
+            }
+            if (key ^ n.key) & mask(n.len) != 0 {
+                return found;
+            }
+            if n.key == key && n.len <= len {
+                (found, same) = (at, true);
+            } else if !same && n.len < 128 && bit(key, n.len) == 0 && n.child[1] != NIL {
+                found = self.lowest(n.child[1]);
+            }
+            if n.len == 128 {
+                return found;
+            }
+            at = n.child[bit(key, n.len)];
+        }
+        found
     }
 
     fn next_by_address(&self, at: u32) -> u32 {
@@ -412,6 +501,28 @@ impl<T> PrefixTrie<T> {
     }
 }
 
+/// A place in the entries of several tries, each with a number: before the entry
+/// `index` of a prefix of `table`, or before what follows it when that is gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Place {
+    pub(crate) table: u32,
+    key: u128,
+    len: u8,
+    index: usize,
+}
+
+impl Place {
+    /// Before the first entry of `table`, in either order.
+    pub(crate) const fn start_of(table: u32) -> Self {
+        Self {
+            table,
+            key: 0,
+            len: 128,
+            index: 0,
+        }
+    }
+}
+
 /// The values of a [`PrefixTrie`] in an order of its nodes.
 #[derive(Debug)]
 pub(crate) struct Walk<'a, T> {
@@ -420,6 +531,27 @@ pub(crate) struct Walk<'a, T> {
     index: usize,
     /// The node after one.
     next: fn(&PrefixTrie<T>, u32) -> u32,
+}
+
+impl<T> Walk<'_, T> {
+    /// Where the entry is that [`Self::next`] gave last.
+    pub(crate) fn at(&self) -> (At, usize) {
+        (At(self.at), self.index.saturating_sub(1))
+    }
+
+    /// The place behind it, in the trie with the number `table`. Before the first
+    /// entry it is [`Place::start_of`], and there is none behind the last.
+    pub(crate) fn place(&self, table: u32) -> Place {
+        let Some(n) = self.trie.nodes.get(self.at as usize) else {
+            return Place::start_of(table);
+        };
+        Place {
+            table,
+            key: n.key,
+            len: n.len,
+            index: self.index,
+        }
+    }
 }
 
 impl<'a, T> Iterator for Walk<'a, T> {

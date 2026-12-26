@@ -4,7 +4,10 @@
 
 //! Linux ethtool Generic Netlink adapters for the native control surface.
 use super::*;
-use crate::netlink_generic::{GenlOperation, GenlReply, RequestContext, GENL_UNS_ADMIN_PERM};
+use crate::iface::walk::{devices_from, Place};
+use crate::netlink_generic::{
+    DumpSkb, GenlOperation, GenlReply, NetlinkCallback, RequestContext, GENL_UNS_ADMIN_PERM,
+};
 use alloc::{vec, vec::Vec};
 
 pub(super) const OPS: &[GenlOperation] = &[
@@ -673,12 +676,11 @@ fn set_rings_push(attrs: &[Option<&[u8]>; 32], name: &str, rings: &[u8]) -> Resu
 fn is_set(cmd: u8) -> bool {
     matches!(cmd, 5 | 8 | 10 | 12 | 14 | 16 | 18 | 20 | 22 | 24)
 }
-pub(super) fn handle(
-    command: u8,
-    raw: &[u8],
-    dump: bool,
-    context: RequestContext<'_>,
-) -> Result<Vec<GenlReply>, i32> {
+/// The attributes of a request by their type.
+type Attributes<'a> = [Option<&'a [u8]>; 32];
+
+/// Those in `raw` for `command`, by its policy.
+fn attributes(command: u8, raw: &[u8]) -> Result<Attributes<'_>, i32> {
     if raw.len() > 65536 {
         return Err(22);
     }
@@ -694,13 +696,10 @@ pub(super) fn handle(
         Ok(())
     })?;
     if command == 1 {
-        return strsets(&attrs, context);
+        // `strsets` does the rest.
+        return Ok(attrs);
     }
     let set = is_set(command);
-    if set && dump {
-        return Err(22);
-    }
-    // Validate top-level policy even for an empty dump.
     for (k, p) in attrs.iter().enumerate().skip(2) {
         if p.is_none() {
             continue;
@@ -731,21 +730,97 @@ pub(super) fn handle(
             return Err(22);
         }
     }
-    if dump {
-        let flags = header_flags(attrs[1])?;
-        if flags & !7 != 0 {
-            return Err(22);
-        }
-        let mut result = Vec::new();
-        for e in crate::iface::snapshot_all_in(context.net_ns_id) {
-            match one(command, &attrs, &e.name, e.ifindex, flags, context) {
-                Ok(r) => result.extend(r),
-                Err(95) => {}
-                Err(e) => return Err(e),
+    Ok(attrs)
+}
+
+/// `struct ethnl_dump_ctx` in `cb->args`: the [`Place`] behind the last device in
+/// the first, and here the flags of the request's header.
+const ARG_FLAGS: usize = 2;
+
+/// `ethnl_default_start`: what is wrong with the request, for a dump of nothing
+/// too.
+pub(super) fn dump_start(
+    command: u8,
+    raw: &[u8],
+    cb: &mut NetlinkCallback,
+    context: RequestContext<'_>,
+) -> Result<(), i32> {
+    let header = if command == ETHTOOL_MSG_MM_GET {
+        mm_get_header(raw)?
+    } else {
+        attributes(command, raw)?[1]
+    };
+    if command == 1 {
+        return strsets(&attributes(command, raw)?, context).map(|_| ());
+    }
+    let flags = header_flags(header)?;
+    if command != ETHTOOL_MSG_MM_GET && flags & !7 != 0 {
+        return Err(22);
+    }
+    cb.args[ARG_FLAGS] = u64::from(flags);
+    Ok(())
+}
+
+/// `ethnl_default_dumpit`: the answer of each device from the place in `cb` on;
+/// one that does not have what is asked for gives none.
+pub(super) fn dumpit(
+    command: u8,
+    raw: &[u8],
+    skb: &mut DumpSkb<'_>,
+    cb: &mut NetlinkCallback,
+    context: RequestContext<'_>,
+) -> Result<(), i32> {
+    let none = NetlinkCallback::default();
+    if command == 1 {
+        // The string sets of the request, once.
+        for reply in strsets(&attributes(command, raw)?, context)? {
+            if cb.args[0] == 0 && skb.put(&none, &reply, false) {
+                cb.args[0] = 1;
             }
         }
-        return Ok(result);
+        return Ok(());
     }
+    let attrs = match command {
+        ETHTOOL_MSG_MM_GET => [None; 32],
+        _ => attributes(command, raw)?,
+    };
+    let flags = cb.args[ARG_FLAGS] as u32;
+    let mut place = Some(Place::kept(cb.args[0]));
+    while let Some(from) = place {
+        let (devices, next) = devices_from(context.net_ns_id, from);
+        for (at, dev) in devices {
+            let replies = if command == ETHTOOL_MSG_MM_GET {
+                mm_get(dev.ifindex, &dev.name, flags).or(Err(95))
+            } else {
+                one(command, &attrs, &dev.name, dev.ifindex, flags, context)
+            };
+            match replies {
+                Ok(replies) => {
+                    // One for a device.
+                    if !replies.iter().all(|reply| skb.put(&none, reply, false)) {
+                        return Ok(());
+                    }
+                }
+                Err(95) => {}
+                Err(errno) => return Err(errno),
+            }
+            cb.args[0] = at.keep();
+        }
+        place = next;
+    }
+    Ok(())
+}
+
+pub(super) fn handle(
+    command: u8,
+    raw: &[u8],
+    context: RequestContext<'_>,
+) -> Result<Vec<GenlReply>, i32> {
+    let attrs = attributes(command, raw)?;
+    if command == 1 {
+        return strsets(&attrs, context);
+    }
+    let set = is_set(command);
     let (index, name, flags) = parse_header_dev(attrs[1].ok_or(22)?, context.net_ns_id)?;
     if flags & !7 != 0 {
         return Err(22);
@@ -1579,7 +1654,7 @@ mod notify_tests {
                     capable: true,
                     ..RequestContext::default()
                 };
-                handle(16, &raw, false, context)
+                handle(16, &raw, context)
             };
             rings_set(1024).map_err(|_| "RINGS_SET same")?;
             if !take().is_empty() {
@@ -1707,7 +1782,7 @@ mod push_tests {
                 capable: true,
                 ..RequestContext::default()
             };
-            handle(command, &raw, false, context)
+            handle(command, &raw, context)
         };
         let has = |reply: &Result<Vec<GenlReply>, i32>, kind: usize, value: &[u8]| {
             let mut want = Vec::new();

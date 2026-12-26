@@ -35,6 +35,8 @@ mod monitor;
 mod names;
 #[path = "iface_rename.rs"]
 mod rename;
+#[path = "iface_walk.rs"]
+pub(crate) mod walk;
 pub use admin::{set_open_stop_target, OpenStopEvent, OpenStopTarget};
 pub use index::{lookup_port, lookup_uid, port_of, redirect_port, stable_ifindex, uid_of, DevUid};
 pub use monitor::{
@@ -1833,6 +1835,7 @@ fn register_inner(
         _memory: None,
     };
     v.insert(at, entry);
+    walk::changed(net_ns_id, walk::Counted::Devices);
     // `register_netdevice` → NETDEV_REGISTER for a new device (a re-probe
     // or rebind of a known one keeps its registration).
     let registered = if old.is_none() {
@@ -1919,6 +1922,9 @@ fn unlist(name: &str) -> Option<Box<NetIfaceSnapshot>> {
         .find(|entry| entry.name == name)
         .map(|entry| Box::new(snapshot(entry)));
     entries.retain(|entry| entry.name != name);
+    if let Some(old) = old.as_deref() {
+        walk::changed(old.net_ns_id, walk::Counted::Devices);
+    }
     drop(g);
     if let Some(old) = old.as_deref() {
         monitor::invalidate(old);
@@ -2707,6 +2713,8 @@ fn move_net_ns(name: &str, net_ns_id: u64, there: &names::KeptPlace) -> bool {
     if let Some(ifaces) = g.as_mut() {
         initial_first(ifaces);
     }
+    walk::changed(old_ns, walk::Counted::Devices);
+    walk::changed(net_ns_id, walk::Counted::Devices);
     drop(g);
     // `dev_change_net_namespace` unregisters the device from its old
     // namespace (NETDEV_UNREGISTER there).
@@ -2741,6 +2749,8 @@ pub(crate) fn release_namespace(net_ns_id: u64) {
     let moved: Vec<(NetIfaceSnapshot, u32, crate::native_emission::Retirement)> = {
         let mut interfaces = IFACES.lock();
         index::forget_namespace(net_ns_id);
+        walk::forget_namespace(net_ns_id);
+        walk::changed(0, walk::Counted::Devices);
         let Some(entries) = interfaces.as_mut() else {
             return;
         };
@@ -3017,6 +3027,10 @@ pub fn change_namespace_loopback(net_ns_id: u64, change: LoopbackChange) -> Resu
             }
         }
     };
+    if changed && !matches!(change, LoopbackChange::Mtu(_)) {
+        walk::changed(net_ns_id, walk::Counted::Ipv4);
+        walk::changed(net_ns_id, walk::Counted::Ipv6);
+    }
     match change {
         LoopbackChange::Link(false) => {
             crate::ipv6::addrs::device_down(net_ns_id, "lo");

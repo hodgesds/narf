@@ -316,6 +316,16 @@ fn default_rules(defaults: &[(u32, u32)]) -> Vec<FibRule> {
     defaults.iter().map(rule).collect()
 }
 
+/// A rule for a listing.
+#[derive(Clone, Debug)]
+pub(crate) struct Shown {
+    pub(crate) rule: FibRule,
+    /// The place behind it ([`RuleSet::list_from`]).
+    pub(crate) behind: (u32, usize),
+    /// There is a rule with the priority that it sends to.
+    pub(crate) followed: bool,
+}
+
 /// A rule as the list keeps it.
 #[derive(Clone, Debug)]
 struct Held {
@@ -363,11 +373,46 @@ impl RuleSet {
     }
 
     /// Every rule in its order.
+    #[cfg(any(test, feature = "kernel-test"))]
     pub(crate) fn list(&self) -> Vec<FibRule> {
         match &self.held {
             Some(rules) => rules.iter().map(|held| held.rule.clone()).collect(),
             None => default_rules(self.defaults),
         }
+    }
+
+    /// The next few rules from `(priority, number)` on, the number among those
+    /// with that priority (`dump_rules`). None are left when it gives none.
+    pub(crate) fn list_from(&self, (priority, number): (u32, usize)) -> Vec<Shown> {
+        const TAKEN: usize = 32;
+        let defaults: Vec<Held>;
+        let rules = match &self.held {
+            Some(rules) => rules,
+            None => {
+                defaults = default_held(self.defaults);
+                &defaults
+            }
+        };
+        let first_of = |priority: u32| rules.partition_point(|held| held.rule.priority < priority);
+        // When rules of `priority` went out, it goes on with those behind them.
+        let end = rules.partition_point(|held| held.rule.priority <= priority);
+        let from = end.min(first_of(priority) + number);
+        let shown = |(at, held): (usize, &Held)| {
+            let target = held.rule.target;
+            let to = rules.get(first_of(target));
+            Shown {
+                rule: held.rule.clone(),
+                behind: (held.rule.priority, at + 1 - first_of(held.rule.priority)),
+                followed: to.is_some_and(|to| to.rule.priority == target),
+            }
+        };
+        rules
+            .iter()
+            .enumerate()
+            .skip(from)
+            .take(TAKEN)
+            .map(shown)
+            .collect()
     }
 
     /// Whether they are other than the default ones.

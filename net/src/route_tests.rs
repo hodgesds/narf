@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use crate::ipv4::Ipv4Addr;
-use crate::prefix_trie::PrefixTrie;
+use crate::prefix_trie::{Place, PrefixTrie, Walk};
 use crate::route::{
     alias_list_in, carrier_changed, held_in, lookup_raw, only_through_gateway_in, remove_namespace,
     route_add, route_delete_in, route_delete_matching_in, route_list_in, route_lookup_marked_in,
@@ -49,6 +49,23 @@ pub(crate) fn result(r: Result<(), &'static str>) -> TestResult {
     match r {
         Ok(()) => TestResult::Pass,
         Err(e) => TestResult::Fail(e),
+    }
+}
+
+/// The values of a trie as `walk_from` lists them, three at a time from the place
+/// behind the ones before.
+pub(crate) fn in_pieces<'a, T: Copy + 'a>(walk_from: impl Fn(Place) -> Walk<'a, T>) -> Vec<T> {
+    let mut all = Vec::new();
+    let mut place = Place::start_of(7);
+    loop {
+        let mut walk = walk_from(place);
+        for _ in 0..3 {
+            let Some(value) = walk.next() else {
+                return all;
+            };
+            all.push(*value);
+            place = walk.place(7);
+        }
     }
 }
 
@@ -107,12 +124,33 @@ fn prefix_trie_agrees_with_a_list() -> TestResult {
             if !order.eq(list.iter().map(|(key, len, _)| (*key, *len))) {
                 return TestResult::Fail("the values are not listed by address");
             }
+            let pieces = in_pieces(|place| trie.by_address_from(place));
+            if !trie.by_address().eq(pieces.iter()) {
+                return TestResult::Fail("a listing in pieces is another one");
+            }
         }
+    }
+    // The place behind each value.
+    let mut places = Vec::new();
+    let mut walk = trie.by_address_from(Place::start_of(0));
+    while let Some(value) = walk.next() {
+        places.push((*value, walk.place(0)));
     }
     trie.retain(|(_, _, step)| *step % 3 == 0);
     list.retain(|(_, _, step)| *step % 3 == 0);
     if trie.len() != list.len() || trie.by_address().count() != list.len() {
         return TestResult::Fail("retain left other values");
+    }
+    let order = |(key, len, _): &(u128, u8, u32)| (*key, core::cmp::Reverse(*len));
+    for (value, place) in places {
+        let gone = order(&value);
+        if list.iter().any(|left| order(left) == gone) {
+            continue;
+        }
+        let behind = list.iter().map(order).filter(|left| *left > gone).min();
+        if trie.by_address_from(place).next().map(order) != behind {
+            return TestResult::Fail("a listing does not go on behind a prefix that is gone");
+        }
     }
     trie.retain(|_| false);
     if trie.len() != 0 || trie.longest(0).is_some() || trie.by_address().next().is_some() {

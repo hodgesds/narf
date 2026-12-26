@@ -319,15 +319,27 @@ pub(super) fn parse_dump(req: &[u8], extack: &mut ExtAck) -> Result<Tb, i32> {
     nlmsg_parse(req, RTGENMSG_LEN, &RTNL_NET_POLICY, validate, extack)
 }
 
-/// `rtnl_net_dumpid`: a message for each id of `target`, which is `net` itself or a
-/// namespace that a sender in `net` asks about.
-pub(super) fn dump(net: u64, target: Option<u64>, seq: u32) -> Vec<Vec<u8>> {
+/// `rtnl_net_dumpid`: a message for each of the next few ids behind `last` of
+/// `target`, which is `net` itself or a namespace that a sender in `net` asks about.
+pub(super) fn dump(
+    net: u64,
+    target: Option<u64>,
+    seq: u32,
+    last: Option<i32>,
+) -> Vec<(i32, Vec<u8>)> {
+    const TAKEN: usize = 32;
     let of = target.unwrap_or(net);
-    let ids: Vec<NsId> = ids_of(&IDS.lock(), of).to_vec();
+    let ids: Vec<NsId> = {
+        let ids = IDS.lock();
+        let ids = ids_of(&ids, of);
+        let from = ids.partition_point(|at| last.is_some_and(|last| at.id <= last));
+        ids[from..].iter().take(TAKEN).copied().collect()
+    };
     ids.into_iter()
         .map(|at| {
             let current = target.map(|_| peernet2id(net, at.peer));
-            message(RTM_NEWNSID, NLM_F_MULTI, seq, at.id, current)
+            let message = message(RTM_NEWNSID, NLM_F_MULTI, seq, at.id, current);
+            (at.id, message)
         })
         .collect()
 }

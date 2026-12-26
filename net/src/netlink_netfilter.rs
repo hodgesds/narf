@@ -12,6 +12,7 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -23,6 +24,9 @@ use crate::netfilter::{
     Address, L4Proto, NetfilterAdminHandle, NetfilterRights, Tuple, NFPROTO_IPV4, NFPROTO_IPV6,
     NFPROTO_UNSPEC,
 };
+#[cfg(any(test, feature = "kernel-test"))]
+use crate::netlink_dump::NoSocket;
+use crate::netlink_dump::{Callback, Dump, Reader, Skb, Walk};
 use crate::netlink_nft::{
     self, Message, Transaction, EINVAL, EMLINK, ENOENT, ENOMEM, EOPNOTSUPP, EPERM,
 };
@@ -31,6 +35,7 @@ const NLMSG_HDRLEN: usize = 16;
 /// Types below are netlink's own (`NLMSG_MIN_TYPE`).
 const NLMSG_MIN_TYPE: u16 = 0x10;
 const NLMSG_ERROR: u16 = 2;
+#[cfg(any(test, feature = "kernel-test"))]
 pub(crate) const NLMSG_DONE: u16 = 3;
 const NFNL_MSG_BATCH_BEGIN: u16 = 0x10;
 const NFNL_MSG_BATCH_END: u16 = 0x11;
@@ -38,7 +43,6 @@ pub(crate) const NLM_F_REQUEST: u16 = 1;
 pub(crate) const NLM_F_MULTI: u16 = 2;
 pub(crate) const NLM_F_ACK: u16 = 4;
 pub(crate) const NLM_F_ECHO: u16 = 8;
-pub(crate) const NLM_F_DUMP_INTR: u16 = 0x10;
 pub(crate) const NLM_F_DUMP: u16 = 0x300;
 const NLM_F_CAPPED: u16 = 0x100;
 pub(crate) const NLM_F_REPLACE: u16 = 0x100;
@@ -82,9 +86,6 @@ const IPS_CONFIRMED: u32 = 1 << 3;
 const ERANGE: i32 = 34;
 const ERESTART: i32 = 85;
 const NLA_TYPE_MASK: u16 = !(3 << 14);
-/// About as many bytes, and as many messages, of a dump are made at a time.
-const DUMP_BYTES: usize = 16 * 1024;
-const DUMP_MESSAGES: usize = 64;
 
 /// What a request does in the name of the task that sent it.
 pub trait Sender {
@@ -388,7 +389,7 @@ impl<'a> Request<'a> {
 
 /// The ruleset of namespace `net_ns_id` as it is now, to list it. That makes
 /// no state for a namespace that has none.
-fn current_ruleset(net_ns_id: u64) -> Ruleset {
+pub(crate) fn current_ruleset(net_ns_id: u64) -> Ruleset {
     if net_ns_id == 0 {
         return crate::netfilter::filter::filter().fork().1;
     }
@@ -426,108 +427,52 @@ fn get_conntrack(net_ns_id: u64, message: Message<'_>, seq: u32) -> Result<Vec<u
     }
 }
 
-/// What a [`Dump`] lists.
-enum Listed {
-    /// The ruleset of a namespace.
-    Nftables {
-        net_ns_id: u64,
-        dump: netlink_nft::Dump,
-    },
-    /// The IPv4 flows of a namespace, then the IPv6 ones: which are left, and
-    /// the number of the next.
-    Flows {
-        net_ns_id: u64,
-        ipv4: bool,
-        ipv6: bool,
-        next: u64,
-    },
-}
-
-/// A listing whose reader has not seen its end (`struct netlink_callback`). It
-/// is made as it is read, so that it takes no more memory than its reader has
-/// room for, and keeps nothing else for a reader that does not come back.
-pub struct Dump {
+/// The IPv4 flows of a namespace, then the IPv6 ones (`ctnetlink_dump_table`):
+/// which are left, and the number of the next.
+struct Flows {
+    net_ns_id: u64,
     seq: u32,
-    listed: Listed,
-    ended: bool,
+    ipv4: bool,
+    ipv6: bool,
+    next: u64,
 }
 
-impl core::fmt::Debug for Dump {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Dump")
-            .field("seq", &self.seq)
-            .field("ended", &self.ended)
-            .finish_non_exhaustive()
+impl Flows {
+    /// Put `flows` into `skb`, until one does not fit: that is the next then.
+    fn put<A: Address + AsRef<[u8]>>(
+        &mut self,
+        flows: &[ConntrackSnapshot<A>],
+        behind: u64,
+        skb: &mut Skb,
+    ) -> Result<(), i32> {
+        for flow in flows {
+            self.next = flow.id;
+            skb.put(&encode_entry(flow, self.seq, true), 0)?;
+        }
+        self.next = behind;
+        Ok(())
     }
 }
 
-impl Dump {
-    /// `netlink_dump`: the next messages, `NLMSG_DONE` behind the last.
-    pub fn fill(&mut self, sender: &dyn Sender) -> Vec<Vec<u8>> {
-        let mut out = Vec::new();
-        let mut bytes = 0;
-        while !self.ended && bytes < DUMP_BYTES && out.len() < DUMP_MESSAGES {
-            let made = out.len();
-            self.more(&mut out);
-            bytes += out[made..].iter().map(Vec::len).sum::<usize>();
-            sender.rest();
-        }
-        out
-    }
-
-    /// Whether [`Self::fill`] has given the last message.
-    pub fn ended(&self) -> bool {
-        self.ended
-    }
-
-    /// Add a few messages, or none, to `out`.
-    fn more(&mut self, out: &mut Vec<Vec<u8>>) {
-        let seq = self.seq;
-        let mut flags = NLM_F_MULTI;
-        let mut errno = 0;
-        match &mut self.listed {
-            Listed::Nftables { net_ns_id, dump } => {
-                let ruleset = current_ruleset(*net_ns_id);
-                match dump.next_of(&ruleset) {
-                    Ok(Some(message)) => {
-                        out.push(message);
-                        return;
-                    }
-                    Ok(None) => {}
-                    Err(error) => errno = error,
-                }
-                flags |= dump.interrupted(&ruleset);
+impl Walk for Flows {
+    fn pass(&mut self, skb: &mut Skb, _cb: &mut Callback, reader: &dyn Reader) -> Result<(), i32> {
+        while self.ipv4 {
+            let mut behind = self.next;
+            match conntrack::page_in(self.net_ns_id, &mut behind) {
+                Some(flows) => self.put(&flows, behind, skb)?,
+                None => (self.ipv4, self.next) = (false, 0),
             }
-            Listed::Flows {
-                net_ns_id,
-                ipv4,
-                ipv6,
-                next,
-            } => {
-                if *ipv4 {
-                    match conntrack::page_in(*net_ns_id, next) {
-                        Some(flows) => {
-                            out.extend(flows.iter().map(|flow| encode_entry(flow, seq, true)));
-                        }
-                        None => (*ipv4, *next) = (false, 0),
-                    }
-                    return;
-                }
-                if *ipv6 {
-                    match conntrack::page6_in(*net_ns_id, next) {
-                        Some(flows) => {
-                            out.extend(flows.iter().map(|flow| encode_entry(flow, seq, true)));
-                        }
-                        None => *ipv6 = false,
-                    }
-                    return;
-                }
-            }
+            reader.cond_resched();
         }
-        self.ended = true;
-        // `netlink_dump_done`.
-        let result: i32 = -errno;
-        out.push(frame(NLMSG_DONE, flags, seq, &result.to_ne_bytes()));
+        while self.ipv6 {
+            let mut behind = self.next;
+            match conntrack::page6_in(self.net_ns_id, &mut behind) {
+                Some(flows) => self.put(&flows, behind, skb)?,
+                None => self.ipv6 = false,
+            }
+            reader.cond_resched();
+        }
+        Ok(())
     }
 }
 
@@ -539,16 +484,12 @@ pub enum Answer {
     /// The sender may not ask: this, and nothing for the rest of the datagram.
     Refused(Vec<Vec<u8>>),
     /// A listing to start, unless the socket still has one.
-    Dump(alloc::boxed::Box<Dump>),
+    Dump(Box<Dump>),
 }
 
 impl Answer {
-    fn dump(seq: u32, listed: Listed) -> Self {
-        Self::Dump(alloc::boxed::Box::new(Dump {
-            seq,
-            listed,
-            ended: false,
-        }))
+    fn dump(seq: u32, walk: impl Walk + 'static) -> Self {
+        Self::Dump(Dump::new(seq, Box::new(walk)))
     }
 }
 
@@ -568,21 +509,20 @@ fn answer_message(
             let answer = netlink_nft::get(&ruleset, message, request.seq, sender)?;
             Ok(match answer {
                 netlink_nft::Answer::Messages(messages) => Answer::Messages(messages),
-                netlink_nft::Answer::Dump(dump) => {
-                    Answer::dump(request.seq, Listed::Nftables { net_ns_id, dump })
-                }
+                netlink_nft::Answer::Dump(dump) => Answer::dump(request.seq, (net_ns_id, dump)),
             })
         }
         NFNL_SUBSYS_CTNETLINK if message.kind == IPCTNL_MSG_CT_GET => {
             if message.flags & NLM_F_DUMP != 0 {
                 let of = |family| message.family == family || message.family == NFPROTO_UNSPEC;
-                let listed = Listed::Flows {
+                let flows = Flows {
                     net_ns_id,
+                    seq: request.seq,
                     ipv4: of(NFPROTO_IPV4),
                     ipv6: of(NFPROTO_IPV6),
                     next: 0,
                 };
-                return Ok(Answer::dump(request.seq, listed));
+                return Ok(Answer::dump(request.seq, flows));
             }
             let flow = get_conntrack(net_ns_id, message, request.seq)?;
             Ok(Answer::Messages(alloc::vec![flow]))
@@ -924,11 +864,7 @@ pub(crate) fn build_replies_authorized(
                 replies.append(&mut messages);
                 break;
             }
-            Answer::Dump(mut dump) => {
-                while !dump.ended() {
-                    replies.append(&mut dump.fill(&Alone));
-                }
-            }
+            Answer::Dump(dump) => replies.append(&mut dump.into_messages(false, &NoSocket)),
         }
         if request.kind == NFNL_MSG_BATCH_BEGIN {
             break;

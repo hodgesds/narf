@@ -1075,6 +1075,7 @@ fn smoke_nl80211_supplicant_interop() -> TestResult {
         busy: true,
         results: Vec::new(),
         seen: Vec::new(),
+        generation: 0,
     });
     INTEROP_EVENTS.lock().clear();
     narf_scheduler::block_on_spin(execute(
@@ -1607,6 +1608,7 @@ fn smoke_nl80211_userspace_sme_mlme() -> TestResult {
             Vec::new(),
         )],
         seen: Vec::new(),
+        generation: 0,
     });
     if handle(AUTHENTICATE, &auth(0, &[]), false, ctx).is_err() {
         return TestResult::Fail("valid AUTHENTICATE rejected");
@@ -2232,6 +2234,7 @@ fn roam_connect(mlo: bool) -> TestResult {
         busy: true,
         results: Vec::new(),
         seen: Vec::new(),
+        generation: 0,
     });
     INTEROP_EVENTS.lock().clear();
     narf_scheduler::block_on_spin(execute(
@@ -2395,6 +2398,7 @@ fn smoke_nl80211_passive_only_wiphy_scan_limit_and_connect_discovery() -> TestRe
         busy: true,
         results: Vec::new(),
         seen: Vec::new(),
+        generation: 0,
     });
     INTEROP_EVENTS.lock().clear();
     narf_scheduler::block_on_spin(execute(
@@ -2700,4 +2704,89 @@ fn smoke_nl80211_wps_enrollee_connect_classification() -> TestResult {
 kernel_test_in!(
     "wireless/nl80211",
     smoke_nl80211_wps_enrollee_connect_classification
+);
+
+/// `nl80211_dump_scan` in more than one datagram: each
+/// goes on behind the last entry of the one before, and a table that changed in
+/// between is marked with `NLM_F_DUMP_INTR` once.
+fn smoke_nl80211_scan_dump_goes_on_where_it_was() -> TestResult {
+    use narf_net::netlink_dump::{messages, Answer, NoSocket};
+    use narf_net::netlink_generic::{answer, DeferredReplySink, ReplyOptions};
+    /// The rest of the socket that asks.
+    #[derive(Debug)]
+    struct Asking;
+    impl DeferredReplySink for Asking {
+        fn current(&self) -> bool {
+            true
+        }
+        fn deliver(&self, _message: Vec<u8>) -> Result<(), i32> {
+            Ok(())
+        }
+    }
+    const NLM_F_DUMP_INTR: u16 = 0x10;
+    const COUNT: u8 = 60;
+    let bss = |number: u8| crate::BssInfo {
+        bssid: [2, 0x4c, 0, 0, 0, number],
+        ssid: b"dump".to_vec(),
+        frequency_mhz: 2412,
+        channel: 1,
+        rssi: -50,
+        security: crate::scan::BssSecurity::Open,
+    };
+    super::register();
+    let (_cleanup, iface, index) = cache_netdev("wifi-dump");
+    drop(begin_operation(iface.name(), 0, index).unwrap());
+    let merge = |results| {
+        let now = narf_time::wall::monotonic_ns();
+        let mut caches = CACHE.lock();
+        let cache = caches.iter_mut().find(|cache| cache.name == iface.name());
+        cache.unwrap().merge(results, None, now, false);
+    };
+    // Each with 100 bytes of elements: some twenty to a datagram.
+    let elements = [&[221u8, 98][..], &[0; 98]].concat();
+    merge((0..COUNT).map(|n| (bss(n), elements.clone())).collect());
+    let mut attrs = Vec::new();
+    push_attr(&mut attrs, 3, &index.to_ne_bytes());
+    let request = genl_request(NL80211_FAMILY_ID, GET_SCAN, 0x301, 5, &attrs);
+    let sink: Arc<dyn DeferredReplySink> = Arc::new(Asking);
+    for changed in [false, true] {
+        let context = RequestContext::default();
+        let Ok(Answer::Dump(mut dump)) = answer(&request, ReplyOptions::default(), context, &sink)
+        else {
+            return TestResult::Fail("GET_SCAN is a dump");
+        };
+        if dump.start(&NoSocket).is_err() {
+            return TestResult::Fail("GET_SCAN did not start");
+        }
+        let (mut listed, mut datagrams, mut marked) = (Vec::new(), 0, 0);
+        while !dump.ended() {
+            let datagram = dump.next_datagram(0, 0, false, &NoSocket);
+            datagrams += 1;
+            for message in messages(&datagram.messages) {
+                let flags = u16::from_ne_bytes([message[6], message[7]]);
+                marked += u32::from(flags & NLM_F_DUMP_INTR != 0);
+                if message[4..6] == 3u16.to_ne_bytes() {
+                    continue;
+                }
+                let nested = find_attr(&message[20..], 47 | NLA_F_NESTED);
+                let bssid = nested.and_then(|nested| find_attr(nested, 1));
+                listed.push(bssid.map_or(u8::MAX, |bssid| bssid[5]));
+            }
+            if changed && datagrams == 1 {
+                merge(alloc::vec![(bss(COUNT), elements.clone())]);
+            }
+        }
+        let expected: Vec<u8> = (0..COUNT + u8::from(changed)).collect();
+        if datagrams < 3 || listed != expected {
+            return TestResult::Fail("a scan dump lost or repeated an entry");
+        }
+        if marked != u32::from(changed) {
+            return TestResult::Fail("NLM_F_DUMP_INTR marks a table that changed, once");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/nl80211",
+    smoke_nl80211_scan_dump_goes_on_where_it_was
 );

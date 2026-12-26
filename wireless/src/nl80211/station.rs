@@ -1529,25 +1529,34 @@ fn put_regdom(out: &mut Vec<u8>, d: &crate::RegDomainInfo) {
 /// `nl80211_get_reg_do` (WIPHY selects that wiphy's own domain, else the
 /// global one) and `nl80211_get_reg_dump` (global, then each wiphy with
 /// its own domain, carrying WIPHY and `WIPHY_SELF_MANAGED_REG`).
-pub(super) fn get_reg(attrs: &[u8], dump: bool, namespace: u64) -> Result<Vec<GenlReply>, i32> {
+pub(super) fn get_reg(
+    attrs: &[u8],
+    dump: Option<&Window>,
+    namespace: u64,
+) -> Result<Vec<GenlReply>, i32> {
     let interfaces = crate::registry::list();
-    if dump {
+    if let Some(window) = dump {
         let mut out = Vec::new();
-        let mut global = Vec::new();
-        put_regdom(&mut global, &global_regdom()?);
-        out.push(GenlReply {
-            command: GET_REG,
-            attrs: global,
-        });
         // One entry per wiphy (`for_each_rdev`), labelled with its `phyN`
         // index, not one per virtual interface.
-        for (index, iface) in crate::registry::wiphys().iter().enumerate() {
-            if !interfaces.iter().any(|candidate| {
+        let wiphys = crate::registry::wiphys();
+        let own = wiphys.iter().enumerate().filter(|(_, iface)| {
+            interfaces.iter().any(|candidate| {
                 candidate.wiphy_id() == iface.wiphy_id()
                     && super::super::in_namespace(candidate.as_ref(), namespace)
-            }) {
+            })
+        });
+        // The global one is number zero.
+        for entry in window.of(core::iter::once(None).chain(own.map(Some))) {
+            let Some((index, iface)) = entry else {
+                let mut global = Vec::new();
+                put_regdom(&mut global, &global_regdom()?);
+                out.push(GenlReply {
+                    command: GET_REG,
+                    attrs: global,
+                });
                 continue;
-            }
+            };
             // A driver may report its own domain directly, or
             // register a self-managed one with the shared db
             // (#4072); either is dumped with WIPHY_SELF_MANAGED_REG.
@@ -1572,7 +1581,10 @@ pub(super) fn get_reg(attrs: &[u8], dump: bool, namespace: u64) -> Result<Vec<Ge
                             })
                             .collect(),
                     },
-                    None => continue,
+                    None => {
+                        out.push(Window::left_out());
+                        continue;
+                    }
                 },
             };
             let mut a = Vec::new();

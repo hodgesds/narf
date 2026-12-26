@@ -134,6 +134,9 @@ static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 /// addresses, which a lookup reads one after the other with interrupts off.
 pub(crate) const MAX_ENTRIES: usize = 4096;
 
+/// How many entries of a table a walk takes with the lock over it held.
+pub(crate) const WALKED: usize = 32;
+
 /// Whether namespace `net_ns_id`, with `held` states or policies, may have one
 /// more (`ENOMEM`, what `xfrm_state_alloc` and `xfrm_policy_alloc` failing
 /// becomes).

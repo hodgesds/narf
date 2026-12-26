@@ -1273,39 +1273,86 @@ pub fn snapshot() -> alloc::vec::Vec<UdpSocketSnapshot> {
 }
 
 pub fn snapshot_in(net_ns_id: u64) -> alloc::vec::Vec<UdpSocketSnapshot> {
-    // Clone the matching sockets out of every shard first, then read their
-    // per-socket fields with no shard lock held.
-    let socks: alloc::vec::Vec<Arc<UdpSocket>> = PORTS
-        .iter()
-        .flat_map(|shard| {
-            shard
-                .entries
-                .lock()
-                .iter()
-                .filter(|(_, socket)| socket.net_ns_id == net_ns_id)
-                .map(|(_, s)| s.clone())
-                .collect::<alloc::vec::Vec<_>>()
-        })
-        .collect();
-    let mut out = alloc::vec::Vec::with_capacity(socks.len());
-    for s in &socks {
-        let peer = *s.peer.lock();
-        let (remote_addr, remote_port, state_code) = match peer {
-            Some(p) => (p.ip, p.port, 0x01),
-            None => ([0u8; 4], 0u16, 0x07),
-        };
-        let rx_queue = s.rx_queue.lock().len() as u32;
-        out.push(UdpSocketSnapshot {
-            local_addr: s.local.ip,
-            local_port: s.local.port,
-            remote_addr,
-            remote_port,
-            state_code,
-            tx_queue: 0, // UDP has no kernel send queue (sync send)
-            rx_queue,
-        });
+    let mut out = Vec::new();
+    let mut place = SocketPlace::default();
+    while let Some(sockets) = sockets_from(net_ns_id, place) {
+        for (at, socket) in sockets {
+            place = at;
+            out.extend(socket);
+        }
     }
     out
+}
+
+/// A place in the table of bound sockets, for a listing that is made in pieces:
+/// behind the socket at the address `last`, which had the number `index` in
+/// `shard`. The default is before the first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SocketPlace {
+    shard: usize,
+    index: usize,
+    last: usize,
+}
+
+/// The next few sockets behind `place`, each with the place behind it, and `None`
+/// when there are no more. One of another namespace is there without what it is.
+pub fn sockets_from(
+    net_ns_id: u64,
+    place: SocketPlace,
+) -> Option<Vec<(SocketPlace, Option<UdpSocketSnapshot>)>> {
+    /// So many are taken with the lock over the shard held.
+    const TAKEN: usize = 32;
+    let mut from = place;
+    let taken = loop {
+        let entries = PORTS.get(from.shard)?.entries.lock();
+        let first = match from.last {
+            0 => 0,
+            last => crate::netlink_dump::behind(&entries, from.index, |(_, socket)| {
+                Arc::as_ptr(socket).addr() == last
+            }),
+        };
+        let behind = entries.iter().enumerate().skip(first).take(TAKEN);
+        let taken: Vec<_> = behind
+            .map(|(index, (_, socket))| (index, socket.clone()))
+            .collect();
+        if !taken.is_empty() {
+            break taken;
+        }
+        from = SocketPlace {
+            shard: from.shard + 1,
+            ..SocketPlace::default()
+        };
+    };
+    let of = |(index, socket): (usize, Arc<UdpSocket>)| {
+        let at = SocketPlace {
+            shard: from.shard,
+            index,
+            last: Arc::as_ptr(&socket).addr(),
+        };
+        (
+            at,
+            (socket.net_ns_id == net_ns_id).then(|| snapshot_of(&socket)),
+        )
+    };
+    Some(taken.into_iter().map(of).collect())
+}
+
+fn snapshot_of(socket: &UdpSocket) -> UdpSocketSnapshot {
+    let peer = *socket.peer.lock();
+    let (remote_addr, remote_port, state_code) = match peer {
+        Some(peer) => (peer.ip, peer.port, 0x01),
+        None => ([0u8; 4], 0u16, 0x07),
+    };
+    let rx_queue = socket.rx_queue.lock().len() as u32;
+    UdpSocketSnapshot {
+        local_addr: socket.local.ip,
+        local_port: socket.local.port,
+        remote_addr,
+        remote_port,
+        state_code,
+        tx_queue: 0, // UDP has no kernel send queue (sync send)
+        rx_queue,
+    }
 }
 
 /// Deliver an ICMP error to the socket whose local addr / port

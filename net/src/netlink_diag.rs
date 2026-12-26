@@ -6,14 +6,20 @@
 //!
 //! `ss` sends `SOCK_DIAG_BY_FAMILY` / `inet_diag_req_v2` dump requests.
 //! Replies are standard `inet_diag_msg` records sourced from the same TCP
-//! and UDP snapshots that back `/proc/net/{tcp,udp}`.
+//! and UDP tables that back `/proc/net/{tcp,udp}`.
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
+
+use crate::netlink_dump::{Answer, Callback, Dump, NoSocket, Reader, Skb, Walk};
+use crate::tcp::core::TcbPlace;
+use crate::udp_sock::SocketPlace;
 
 const NLMSG_HDRLEN: usize = 16;
 const NLMSG_ERROR: u16 = 2;
+#[cfg(any(test, feature = "kernel-test"))]
 const NLMSG_DONE: u16 = 3;
 const NLM_F_MULTI: u16 = 2;
 const NLM_F_REQUEST: u16 = 1;
@@ -57,8 +63,8 @@ struct DiagRecord {
 }
 
 /// One user datagram socket. User UDP sockets are owned by the Linux socket
-/// compatibility layer, so callers provide their namespace-filtered snapshot
-/// when building diagnostic replies. IPv4 addresses occupy the first word of
+/// compatibility layer, which gives them to a listing
+/// ([`UserSockets::udp`]). IPv4 addresses occupy the first word of
 /// the 16-byte field, as `inet_diag_sockid` carries them.
 #[derive(Copy, Clone, Debug)]
 pub struct UdpDiagRecord {
@@ -74,12 +80,27 @@ pub struct UdpDiagRecord {
     pub inode: u64,
 }
 
+/// A place among the user UDP sockets of a namespace: behind the socket with the
+/// inode `inode`, which was number `index` of those bound to `port`. The default is
+/// before the first.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct UserUdpPlace {
+    pub port: u16,
+    pub index: usize,
+    pub inode: u64,
+}
+
+/// A few user UDP sockets, each with the place behind it: one that is no longer
+/// bound is there without what it is.
+pub type UserUdpSockets = Vec<(UserUdpPlace, Option<UdpDiagRecord>)>;
+
 /// What the socket layer owns: its UDP sockets, and the `(uid, inode)` of the
 /// socket attached to a TCB id (`None` once the TCB has outlived it).
 #[derive(Copy, Clone, Debug)]
-pub struct UserSockets<'a> {
-    pub udp4: &'a [UdpDiagRecord],
-    pub udp6: &'a [UdpDiagRecord],
+pub struct UserSockets {
+    /// The next few UDP sockets of a namespace and an address family behind a
+    /// place, in the order of their ports, and none when there are no more.
+    pub udp: fn(net_ns_id: u64, family: u8, from: UserUdpPlace) -> UserUdpSockets,
     pub tcp_identity: fn(u32) -> Option<(u32, u64)>,
     /// `tcp_diag_put_ulp`: the `INET_DIAG_ULP_INFO` attribute of a TCP
     /// connection's upper-layer protocol (kTLS: [`crate::ktls::info`]),
@@ -88,11 +109,10 @@ pub struct UserSockets<'a> {
     pub tcp_ulp_info: fn(u32) -> Option<Vec<u8>>,
 }
 
-impl UserSockets<'_> {
+impl UserSockets {
     /// No user sockets: kernel endpoints only, every identity 0.
-    pub const NONE: UserSockets<'static> = UserSockets {
-        udp4: &[],
-        udp6: &[],
+    pub const NONE: UserSockets = UserSockets {
+        udp: |_, _, _| Vec::new(),
         tcp_identity: |_| None,
         tcp_ulp_info: |_| None,
     };
@@ -158,10 +178,102 @@ fn encode_record(record: DiagRecord, attrs: &[u8], seq: u32, multipart: bool) ->
     )
 }
 
-fn user_records(family: u8, rows: &[UdpDiagRecord]) -> Vec<DiagRecord> {
-    rows.iter()
-        .map(|socket| DiagRecord {
-            family,
+/// The sockets of a protocol and an address family in a namespace.
+struct Sockets {
+    net_ns_id: u64,
+    family: u8,
+    protocol: u8,
+    user: UserSockets,
+}
+
+/// Where a listing of [`Sockets`] is.
+#[derive(Clone, Copy)]
+enum Place {
+    Tcp(TcbPlace),
+    /// The UDP sockets of the kernel, and behind them those of programs.
+    KernelUdp(SocketPlace),
+    UserUdp(UserUdpPlace),
+}
+
+impl Sockets {
+    fn first(&self) -> Place {
+        match (self.protocol, self.family) {
+            (IPPROTO_TCP, _) => Place::Tcp(TcbPlace::default()),
+            // The kernel has IPv4 ones only.
+            (_, AF_INET) => Place::KernelUdp(SocketPlace::default()),
+            _ => Place::UserUdp(UserUdpPlace::default()),
+        }
+    }
+
+    /// The next few entries behind `place`, each with the place behind it and the
+    /// socket that it is, if it is one of these. `None`: there are no more.
+    fn behind(&self, place: Place) -> Option<Vec<(Place, Option<DiagRecord>)>> {
+        let place = match place {
+            Place::Tcp(place) => {
+                let ipv6 = self.family == AF_INET6;
+                let next = crate::tcp::core::connections_from(self.net_ns_id, ipv6, place)?;
+                let of = |(at, socket): (_, Option<_>)| {
+                    (Place::Tcp(at), socket.map(|socket| self.tcp(socket)))
+                };
+                return Some(next.into_iter().map(of).collect());
+            }
+            Place::KernelUdp(place) => {
+                if let Some(next) = crate::udp_sock::sockets_from(self.net_ns_id, place) {
+                    let of = |(at, socket): (_, Option<_>)| {
+                        (Place::KernelUdp(at), socket.map(|socket| self.udp(socket)))
+                    };
+                    return Some(next.into_iter().map(of).collect());
+                }
+                UserUdpPlace::default()
+            }
+            Place::UserUdp(place) => place,
+        };
+        let next = (self.user.udp)(self.net_ns_id, self.family, place);
+        let of = |(at, socket): (_, Option<_>)| {
+            let socket = socket.map(|socket| self.user_udp(socket));
+            (Place::UserUdp(at), socket)
+        };
+        (!next.is_empty()).then(|| next.into_iter().map(of).collect())
+    }
+
+    fn tcp(&self, socket: crate::tcp::core::Tcb6Snapshot) -> DiagRecord {
+        let (uid, inode) = (self.user.tcp_identity)(socket.id).unwrap_or((0, 0));
+        DiagRecord {
+            family: self.family,
+            state: socket.state_code,
+            local_addr: socket.local_addr,
+            local_port: socket.local_port,
+            remote_addr: socket.remote_addr,
+            remote_port: socket.remote_port,
+            tx_queue: socket.tx_queue,
+            rx_queue: socket.rx_queue,
+            retransmits: socket.retrnsmt,
+            uid,
+            inode,
+            tcb: Some(socket.id),
+        }
+    }
+
+    fn udp(&self, socket: crate::udp_sock::UdpSocketSnapshot) -> DiagRecord {
+        DiagRecord {
+            family: self.family,
+            state: socket.state_code,
+            local_addr: v4_addr(socket.local_addr),
+            local_port: socket.local_port,
+            remote_addr: v4_addr(socket.remote_addr),
+            remote_port: socket.remote_port,
+            tx_queue: socket.tx_queue,
+            rx_queue: socket.rx_queue,
+            retransmits: 0,
+            uid: 0,
+            inode: 0,
+            tcb: None,
+        }
+    }
+
+    fn user_udp(&self, socket: UdpDiagRecord) -> DiagRecord {
+        DiagRecord {
+            family: self.family,
             state: socket.state,
             local_addr: socket.local_addr,
             local_port: socket.local_port,
@@ -173,73 +285,59 @@ fn user_records(family: u8, rows: &[UdpDiagRecord]) -> Vec<DiagRecord> {
             uid: socket.uid,
             inode: socket.inode,
             tcb: None,
-        })
-        .collect()
+        }
+    }
 }
 
-fn records(net_ns_id: u64, family: u8, protocol: u8, user: &UserSockets<'_>) -> Vec<DiagRecord> {
-    let identity = |id: u32| (user.tcp_identity)(id).unwrap_or((0, 0));
-    match (family, protocol) {
-        (AF_INET, IPPROTO_TCP) => crate::tcp::core::snapshot_in(net_ns_id)
-            .into_iter()
-            .map(|socket| {
-                let (uid, inode) = identity(socket.id);
-                DiagRecord {
-                    family,
-                    state: socket.state_code,
-                    local_addr: v4_addr(socket.local_addr),
-                    local_port: socket.local_port,
-                    remote_addr: v4_addr(socket.remote_addr),
-                    remote_port: socket.remote_port,
-                    tx_queue: socket.tx_queue,
-                    rx_queue: socket.rx_queue,
-                    retransmits: socket.retrnsmt,
-                    uid,
-                    inode,
-                    tcb: Some(socket.id),
+/// What a request for [`Sockets`] asks.
+struct Asked {
+    sockets: Sockets,
+    /// `idiag_states`; zero asks for all.
+    states: u32,
+    /// `idiag_ext` has `INET_DIAG_INFO`.
+    info: bool,
+    seq: u32,
+}
+
+impl Asked {
+    fn has_state(&self, record: &DiagRecord) -> bool {
+        let state = 1u32.checked_shl(u32::from(record.state)).unwrap_or(0);
+        self.states == 0 || self.states & state != 0
+    }
+
+    /// `inet_sk_diag_fill`.
+    fn message(&self, record: DiagRecord, multipart: bool) -> Vec<u8> {
+        // `tcp_diag_get_aux` with `ext & (1 << (INET_DIAG_INFO - 1))`.
+        let attrs = match record.tcb {
+            Some(id) if self.info => (self.sockets.user.tcp_ulp_info)(id).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        encode_record(record, &attrs, self.seq, multipart)
+    }
+}
+
+/// `inet_diag_dump`.
+struct Listing {
+    asked: Asked,
+    place: Option<Place>,
+}
+
+impl Walk for Listing {
+    fn pass(&mut self, skb: &mut Skb, _cb: &mut Callback, reader: &dyn Reader) -> Result<(), i32> {
+        while let Some(place) = self.place {
+            let Some(entries) = self.asked.sockets.behind(place) else {
+                self.place = None;
+                break;
+            };
+            for (at, record) in entries {
+                if let Some(record) = record.filter(|record| self.asked.has_state(record)) {
+                    skb.put(&self.asked.message(record, true), 0)?;
                 }
-            })
-            .collect(),
-        (AF_INET, IPPROTO_UDP) => crate::udp_sock::snapshot_in(net_ns_id)
-            .into_iter()
-            .map(|socket| DiagRecord {
-                family,
-                state: socket.state_code,
-                local_addr: v4_addr(socket.local_addr),
-                local_port: socket.local_port,
-                remote_addr: v4_addr(socket.remote_addr),
-                remote_port: socket.remote_port,
-                tx_queue: socket.tx_queue,
-                rx_queue: socket.rx_queue,
-                retransmits: 0,
-                uid: 0,
-                inode: 0,
-                tcb: None,
-            })
-            .chain(user_records(family, user.udp4))
-            .collect(),
-        (AF_INET6, IPPROTO_TCP) => crate::tcp::core::snapshot6_in(net_ns_id)
-            .into_iter()
-            .map(|socket| {
-                let (uid, inode) = identity(socket.id);
-                DiagRecord {
-                    family,
-                    state: socket.state_code,
-                    local_addr: socket.local_addr,
-                    local_port: socket.local_port,
-                    remote_addr: socket.remote_addr,
-                    remote_port: socket.remote_port,
-                    tx_queue: socket.tx_queue,
-                    rx_queue: socket.rx_queue,
-                    retransmits: socket.retrnsmt,
-                    uid,
-                    inode,
-                    tcb: Some(socket.id),
-                }
-            })
-            .collect(),
-        (AF_INET6, IPPROTO_UDP) => user_records(family, user.udp6),
-        _ => Vec::new(),
+                self.place = Some(at);
+            }
+            reader.cond_resched();
+        }
+        Ok(())
     }
 }
 
@@ -249,7 +347,9 @@ fn v4_addr(addr: [u8; 4]) -> [u8; 16] {
     out
 }
 
-fn build_one(net_ns_id: u64, request: &[u8], user: &UserSockets<'_>) -> Result<Vec<Vec<u8>>, ()> {
+/// The answer to `request`, one whole message, for a socket of namespace
+/// `net_ns_id`.
+pub fn answer(net_ns_id: u64, request: &[u8], user: UserSockets) -> Result<Answer, ()> {
     if request.len() < NLMSG_HDRLEN {
         return Err(());
     }
@@ -261,8 +361,9 @@ fn build_one(net_ns_id: u64, request: &[u8], user: &UserSockets<'_>) -> Result<V
     let flags = u16::from_ne_bytes(request[6..8].try_into().map_err(|_| ())?);
     let seq = u32::from_ne_bytes(request[8..12].try_into().map_err(|_| ())?);
     let request = &request[..declared];
+    let refused = |errno| Ok(Answer::Messages(alloc::vec![error(errno, seq, request)]));
     if flags & NLM_F_REQUEST == 0 {
-        return Ok(alloc::vec![error(EINVAL, seq, request)]);
+        return refused(EINVAL);
     }
     // `sock_diag_rcv_msg` (net/core/sock_diag.c): TCPDIAG_GETSOCK needs the
     // legacy inet compat hook (-EOPNOTSUPP when absent, as here), and
@@ -271,30 +372,30 @@ fn build_one(net_ns_id: u64, request: &[u8], user: &UserSockets<'_>) -> Result<V
     match kind {
         SOCK_DIAG_BY_FAMILY => {}
         TCPDIAG_GETSOCK | SOCK_DESTROY => {
-            return Ok(alloc::vec![error(EOPNOTSUPP, seq, request)]);
+            return refused(EOPNOTSUPP);
         }
-        _ => return Ok(alloc::vec![error(EINVAL, seq, request)]),
+        _ => return refused(EINVAL),
     }
     // `__sock_diag_cmd`: a truncated `sock_diag_req` or a family >= AF_MAX
     // is -EINVAL; a family with no registered handler is -ENOENT.
     if request.len() < NLMSG_HDRLEN + 4 {
-        return Ok(alloc::vec![error(EINVAL, seq, request)]);
+        return refused(EINVAL);
     }
     let family = request[NLMSG_HDRLEN];
     let protocol = request[NLMSG_HDRLEN + 1];
     if family >= AF_MAX {
-        return Ok(alloc::vec![error(EINVAL, seq, request)]);
+        return refused(EINVAL);
     }
     if !matches!(family, AF_INET | AF_INET6) {
-        return Ok(alloc::vec![error(ENOENT, seq, request)]);
+        return refused(ENOENT);
     }
     // `inet_diag_handler_cmd`: short `inet_diag_req_v2` → -EINVAL.
     if request.len() < NLMSG_HDRLEN + 56 {
-        return Ok(alloc::vec![error(EINVAL, seq, request)]);
+        return refused(EINVAL);
     }
     // `inet_diag_lock_handler`: no `inet_diag_table[protocol]` → -ENOENT.
     if !matches!(protocol, IPPROTO_TCP | IPPROTO_UDP) {
-        return Ok(alloc::vec![error(ENOENT, seq, request)]);
+        return refused(ENOENT);
     }
 
     let requested_states = u32::from_ne_bytes(
@@ -302,60 +403,51 @@ fn build_one(net_ns_id: u64, request: &[u8], user: &UserSockets<'_>) -> Result<V
             .try_into()
             .map_err(|_| ())?,
     );
-    let dump = flags & NLM_F_DUMP == NLM_F_DUMP;
-    let requested_local_port = u16::from_be_bytes(
-        request[NLMSG_HDRLEN + 8..NLMSG_HDRLEN + 10]
-            .try_into()
-            .unwrap(),
-    );
-    let requested_remote_port = u16::from_be_bytes(
-        request[NLMSG_HDRLEN + 10..NLMSG_HDRLEN + 12]
-            .try_into()
-            .unwrap(),
-    );
-    let requested_local_addr: [u8; 16] = request[NLMSG_HDRLEN + 12..NLMSG_HDRLEN + 28]
-        .try_into()
-        .unwrap();
-    let requested_remote_addr: [u8; 16] = request[NLMSG_HDRLEN + 28..NLMSG_HDRLEN + 44]
-        .try_into()
-        .unwrap();
-    // `idiag_ext`: INET_DIAG_INFO (2) is bit 1.
-    let want_info = request[NLMSG_HDRLEN + 2] & (1 << (INET_DIAG_INFO - 1)) != 0;
+    let sockets = Sockets {
+        net_ns_id,
+        family,
+        protocol,
+        user,
+    };
+    let place = sockets.first();
+    let asked = Asked {
+        sockets,
+        states: requested_states,
+        // `idiag_ext`: INET_DIAG_INFO (2) is bit 1.
+        info: request[NLMSG_HDRLEN + 2] & (1 << (INET_DIAG_INFO - 1)) != 0,
+        seq,
+    };
+    if flags & NLM_F_DUMP == NLM_F_DUMP {
+        let place = Some(place);
+        return Ok(Answer::Dump(Dump::new(
+            seq,
+            Box::new(Listing { asked, place }),
+        )));
+    }
+    let id = &request[NLMSG_HDRLEN + 8..NLMSG_HDRLEN + 44];
+    let is_asked_for = |record: &DiagRecord| {
+        record.local_port.to_be_bytes() == id[..2]
+            && record.remote_port.to_be_bytes() == id[2..4]
+            && record.local_addr == id[4..20]
+            && record.remote_addr == id[20..36]
+    };
     let mut out = Vec::new();
-    for record in records(net_ns_id, family, protocol, user) {
-        let state_bit = 1u32.checked_shl(record.state as u32).unwrap_or(0);
-        let state_matches = requested_states == 0 || requested_states & state_bit != 0;
-        let id_matches = dump
-            || (record.local_port == requested_local_port
-                && record.remote_port == requested_remote_port
-                && record.local_addr == requested_local_addr
-                && record.remote_addr == requested_remote_addr);
-        if state_matches && id_matches {
-            // `inet_sk_diag_fill` → `tcp_diag_get_aux` with
-            // `ext & (1 << (INET_DIAG_INFO - 1))`.
-            let attrs = match record.tcb {
-                Some(id) if want_info => (user.tcp_ulp_info)(id).unwrap_or_default(),
-                _ => Vec::new(),
-            };
-            out.push(encode_record(record, &attrs, seq, dump));
+    let mut next = Some(place);
+    while let Some(entries) = next.and_then(|place| asked.sockets.behind(place)) {
+        next = entries.last().map(|(at, _)| *at);
+        for record in entries.into_iter().filter_map(|(_, record)| record) {
+            if asked.has_state(&record) && is_asked_for(&record) {
+                out.push(asked.message(record, false));
+            }
         }
     }
-    if dump {
-        out.push(frame(NLMSG_DONE, NLM_F_MULTI, seq, &0i32.to_ne_bytes()));
-    } else if out.is_empty() {
-        out.push(error(ENOENT, seq, request));
+    if out.is_empty() {
+        return refused(ENOENT);
     }
-    if flags & NLM_F_ACK != 0
-        && !out.iter().any(|message| {
-            message.get(4..6) == Some(&NLMSG_ERROR.to_ne_bytes())
-                && message
-                    .get(NLMSG_HDRLEN..NLMSG_HDRLEN + 4)
-                    .is_some_and(|raw| i32::from_ne_bytes(raw.try_into().unwrap_or([0; 4])) < 0)
-        })
-    {
+    if flags & NLM_F_ACK != 0 {
         out.push(error(0, seq, request));
     }
-    Ok(out)
+    Ok(Answer::Messages(out))
 }
 
 /// Build ordered replies for every aligned `inet_diag_req_v2` message.
@@ -364,13 +456,13 @@ pub fn build_replies(datagram: &[u8]) -> Result<Vec<Vec<u8>>, ()> {
 }
 
 pub fn build_replies_in(net_ns_id: u64, datagram: &[u8]) -> Result<Vec<Vec<u8>>, ()> {
-    build_replies_in_with(net_ns_id, datagram, &UserSockets::NONE)
+    build_replies_in_with(net_ns_id, datagram, UserSockets::NONE)
 }
 
 pub fn build_replies_in_with(
     net_ns_id: u64,
     datagram: &[u8],
-    user: &UserSockets<'_>,
+    user: UserSockets,
 ) -> Result<Vec<Vec<u8>>, ()> {
     let mut offset = 0;
     let mut replies = Vec::new();
@@ -383,7 +475,9 @@ pub fn build_replies_in_with(
         if len < NLMSG_HDRLEN || len > remaining.len() {
             return Err(());
         }
-        replies.extend(build_one(net_ns_id, &remaining[..len], user)?);
+        replies.append(
+            &mut answer(net_ns_id, &remaining[..len], user)?.into_messages(false, &NoSocket),
+        );
         let step = align(len);
         if step > remaining.len() {
             if len == remaining.len() {
@@ -463,29 +557,37 @@ mod tests {
     );
 
     fn udp6_dump_encodes_family_and_full_addresses() -> narf_kernel_test::TestResult {
-        let local_addr = [0x20, 1, 0xdb, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-        let rows = [UdpDiagRecord {
-            state: 7,
-            local_addr,
-            local_port: 5353,
-            remote_addr: [0; 16],
-            remote_port: 0,
-            tx_queue: 0,
-            rx_queue: 12,
-            uid: 1000,
-            inode: 4242,
-        }];
+        const LOCAL: [u8; 16] = [0x20, 1, 0xdb, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        fn one(net_ns_id: u64, family: u8, from: UserUdpPlace) -> UserUdpSockets {
+            if (net_ns_id, family, from) != (4, AF_INET6, UserUdpPlace::default()) {
+                return Vec::new();
+            }
+            let at = UserUdpPlace {
+                port: 5353,
+                index: 0,
+                inode: 4242,
+            };
+            let socket = UdpDiagRecord {
+                state: 7,
+                local_addr: LOCAL,
+                local_port: 5353,
+                remote_addr: [0; 16],
+                remote_port: 0,
+                tx_queue: 0,
+                rx_queue: 12,
+                uid: 1000,
+                inode: 4242,
+            };
+            alloc::vec![(at, Some(socket))]
+        }
         let user = UserSockets {
-            udp6: &rows,
+            udp: one,
             ..UserSockets::NONE
         };
-        let replies = build_replies_in_with(4, &request_for(AF_INET6, IPPROTO_UDP), &user).unwrap();
+        let replies = build_replies_in_with(4, &request_for(AF_INET6, IPPROTO_UDP), user).unwrap();
         narf_kernel_test::kt_assert_eq!(replies.len(), 2);
         narf_kernel_test::kt_assert_eq!(replies[0][NLMSG_HDRLEN], AF_INET6);
-        narf_kernel_test::kt_assert_eq!(
-            &replies[0][NLMSG_HDRLEN + 8..NLMSG_HDRLEN + 24],
-            &local_addr
-        );
+        narf_kernel_test::kt_assert_eq!(&replies[0][NLMSG_HDRLEN + 8..NLMSG_HDRLEN + 24], &LOCAL);
         // inet_diag_msg ends with idiag_uid, idiag_inode (offsets 64, 68):
         // what `ss -p` joins against /proc/<pid>/fd socket:[ino] links.
         let msg = &replies[0][NLMSG_HDRLEN..];
@@ -513,7 +615,7 @@ mod tests {
     }
     narf_kernel_test::kernel_test_in!("net/netlink_diag", unsupported_protocol_returns_enoent);
 
-    fn batched_dumps_preserve_sequences_and_ack() -> narf_kernel_test::TestResult {
+    fn batched_dumps_preserve_sequences() -> narf_kernel_test::TestResult {
         crate::tcp::core::__reset_for_test();
         let mut first = request(IPPROTO_TCP);
         let mut second = request(IPPROTO_TCP);
@@ -522,8 +624,9 @@ mod tests {
         second[8..12].copy_from_slice(&102u32.to_ne_bytes());
         first.extend_from_slice(&second);
 
+        // A dump ends with `NLMSG_DONE`, and its request gets no acknowledgement.
         let replies = build_replies(&first).unwrap();
-        narf_kernel_test::kt_assert_eq!(replies.len(), 3);
+        narf_kernel_test::kt_assert_eq!(replies.len(), 2);
         narf_kernel_test::kt_assert_eq!(
             u32::from_ne_bytes(replies[0][8..12].try_into().unwrap()),
             101
@@ -532,17 +635,9 @@ mod tests {
             u32::from_ne_bytes(replies[1][8..12].try_into().unwrap()),
             102
         );
-        narf_kernel_test::kt_assert_eq!(
-            i32::from_ne_bytes(
-                replies[2][NLMSG_HDRLEN..NLMSG_HDRLEN + 4]
-                    .try_into()
-                    .unwrap()
-            ),
-            0
-        );
         narf_kernel_test::TestResult::Pass
     }
-    narf_kernel_test::kernel_test_in!("net/netlink_diag", batched_dumps_preserve_sequences_and_ack);
+    narf_kernel_test::kernel_test_in!("net/netlink_diag", batched_dumps_preserve_sequences);
 
     fn request_flag_is_required() -> narf_kernel_test::TestResult {
         let mut message = request(IPPROTO_TCP);
@@ -559,4 +654,72 @@ mod tests {
         narf_kernel_test::TestResult::Pass
     }
     narf_kernel_test::kernel_test_in!("net/netlink_diag", request_flag_is_required);
+
+    /// The local ports that a dump of `protocol` lists, each datagram of it on
+    /// its own; `between` runs behind the first.
+    fn dumped_ports(protocol: u8, between: impl Fn()) -> Vec<Vec<u16>> {
+        let answer = answer(NS, &request(protocol), UserSockets::NONE).unwrap();
+        let Answer::Dump(mut dump) = answer else {
+            return Vec::new();
+        };
+        let mut datagrams = Vec::new();
+        while !dump.ended() {
+            let datagram = dump.next_datagram(0, 0, false, &NoSocket);
+            let sockets = crate::netlink_dump::messages(&datagram.messages)
+                .filter(|message| message[4..6] == SOCK_DIAG_BY_FAMILY.to_ne_bytes());
+            let port = |message: &[u8]| u16::from_be_bytes([message[20], message[21]]);
+            datagrams.push(sockets.map(port).collect());
+            if datagrams.len() == 1 {
+                between();
+            }
+        }
+        datagrams
+    }
+
+    const NS: u64 = 0x5D1A;
+    const FIRST: u16 = 21_000;
+    const COUNT: u16 = 100;
+
+    /// A listing goes on behind the last socket of the datagram before, also when
+    /// that socket has been closed since.
+    fn dump_goes_on_where_it_was() -> narf_kernel_test::TestResult {
+        use crate::udp_sock::{udp_bind_in, udp_close, SocketAddrV4, UdpOptions};
+        let ports = FIRST..FIRST + COUNT;
+        let listen = |port| crate::tcp::core::listen_in(NS, [127, 0, 0, 1], port, 1).unwrap();
+        let listeners: Vec<(u16, u32)> = ports.clone().map(|port| (port, listen(port))).collect();
+        let bind = |port| {
+            let address = SocketAddrV4::new([127, 0, 0, 1], port);
+            udp_bind_in(NS, address, UdpOptions::default()).unwrap()
+        };
+        let sockets: Vec<_> = ports.clone().map(bind).collect();
+        for protocol in [IPPROTO_TCP, IPPROTO_UDP] {
+            let whole: Vec<u16> = dumped_ports(protocol, || {}).concat();
+            let mut sorted = whole.clone();
+            sorted.sort_unstable();
+            narf_kernel_test::kt_assert!(sorted.iter().copied().eq(ports.clone()));
+            // The socket that the first datagram ended with goes, and the first
+            // one of all.
+            let datagrams = dumped_ports(protocol, || {
+                let first = dumped_ports(protocol, || {}).swap_remove(0);
+                for port in [first[0], first[first.len() - 1]] {
+                    let index = usize::from(port - FIRST);
+                    if protocol == IPPROTO_TCP {
+                        crate::tcp::core::remove_tcb(listeners[index].1);
+                    } else {
+                        udp_close(&sockets[index]);
+                    }
+                }
+            });
+            narf_kernel_test::kt_assert!(datagrams.len() > 2);
+            narf_kernel_test::kt_assert_eq!(datagrams.concat(), whole);
+        }
+        for (_, id) in &listeners {
+            crate::tcp::core::remove_tcb(*id);
+        }
+        for socket in &sockets {
+            udp_close(socket);
+        }
+        narf_kernel_test::TestResult::Pass
+    }
+    narf_kernel_test::kernel_test_in!("net/netlink_diag", dump_goes_on_where_it_was);
 }
