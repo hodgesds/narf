@@ -1379,6 +1379,8 @@ struct ModulePoller {
 
 struct ModuleNetIface {
     name: alloc::string::String,
+    /// What the module calls the interface: the ifindex that it was registered with.
+    /// The device may have another one since, after a move between namespaces.
     ifindex: u32,
     tx_callback: ModuleTxCallback,
     tx_queue: Option<alloc::sync::Arc<module_tx::ModuleTxQueue>>,
@@ -4489,25 +4491,25 @@ pub fn __module_dma_write_for_test(owner: u64, handle: u64, offset: u64, src: &[
 
 #[doc(hidden)]
 pub fn __module_netif_send_for_test(owner: u64, frame: &[u8]) -> bool {
-    let ifindex = {
+    let name = {
         let g = DEVICE_CTXS.lock();
         g.iter()
             .find(|ctx| ctx.owner == owner)
             .and_then(|ctx| ctx.net_iface.as_ref())
-            .map(|iface| iface.ifindex)
+            .map(|iface| iface.name.clone())
     };
-    ifindex.is_some_and(|ifindex| narf_net::iface::send_on_ifindex(ifindex, frame).is_ok())
+    name.is_some_and(|name| narf_net::iface::send_on(&name, frame).is_ok())
 }
 
 #[doc(hidden)]
 pub fn __module_netif_send_for_device_for_test(owner: u64, token: u64, frame: &[u8]) -> bool {
-    let ifindex = DEVICE_CTXS
+    let name = DEVICE_CTXS
         .lock()
         .iter()
         .find(|ctx| ctx.owner == owner && ctx.token == token)
         .and_then(|ctx| ctx.net_iface.as_ref())
-        .map(|iface| iface.ifindex);
-    ifindex.is_some_and(|index| narf_net::iface::send_on_ifindex(index, frame).is_ok())
+        .map(|iface| iface.name.clone());
+    name.is_some_and(|name| narf_net::iface::send_on(&name, frame).is_ok())
 }
 
 #[doc(hidden)]

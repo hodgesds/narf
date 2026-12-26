@@ -935,8 +935,9 @@ fn emit_tcb_frame_on(
             // answer is `NET_XMIT_CN`: lost, but sent as far as the sender is
             // concerned (`net_xmit_eval`). It retransmits with back-off, for
             // as long as `tcp_retries2` allows.
-            let running = iface::by_index_in(net_ns_id, dev.ifindex)
-                .is_some_and(|dev| dev.link_up && (dev.carrier || !dev.carrier_known));
+            let running = iface::lookup_uid(dev.uid).is_some_and(|dev| {
+                dev.net_ns_id == net_ns_id && dev.link_up && (dev.carrier || !dev.carrier_known)
+            });
             if !running {
                 return Ok(());
             }
@@ -4760,7 +4761,7 @@ fn iface_for_tcb(t: &Tcb) -> Option<crate::iface::NetIfaceSnapshot> {
     }
     if !t.is_ipv6 {
         if let Some(egress) = &t.egress {
-            return iface::by_index_in(t.net_ns_id, egress.dev.ifindex);
+            return iface::lookup_uid(egress.dev.uid).filter(|dev| dev.net_ns_id == t.net_ns_id);
         }
         if t.oif != 0 {
             return iface::by_index_in(t.net_ns_id, t.oif);
@@ -5580,7 +5581,7 @@ fn dst_reset(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     let same_dev = t
         .egress
         .as_ref()
-        .is_some_and(|egress| egress.dev.ifindex == dev.ifindex);
+        .is_some_and(|egress| egress.dev.uid == dev.uid);
     if same_dev && t.nexthop == nexthop {
         return;
     }
@@ -6405,7 +6406,7 @@ fn unsend(t: &mut Tcb, seq: u32, len: u32, fin: bool) -> bool {
 /// queue its frames actually use.
 fn tx_binding(
     arc: &Arc<IrqSafeSpinLock<Tcb>>,
-    ifindex: u32,
+    dev: crate::iface::DevUid,
     driver: &dyn crate::txq::TxBackpressure,
     frame: &[u8],
 ) -> Option<TxBinding> {
@@ -6416,7 +6417,7 @@ fn tx_binding(
         }
         tcb_skb_info(&t)
     };
-    let queue = crate::xps::netdev_pick_tx(ifindex, driver, frame, info);
+    let queue = crate::xps::netdev_pick_tx(dev, driver, frame, info);
     let state = driver.tx_queue(queue)?;
     let mut t = arc.lock();
     let id = t.id;
@@ -6472,7 +6473,7 @@ fn send_data_queued(
         csum_off,
         urgent_ptr,
     );
-    let bind = tx_binding(arc, egress.dev.ifindex, driver, frame.bytes());
+    let bind = tx_binding(arc, egress.dev.uid, driver, frame.bytes());
     let result = emit_tcb_frame_on(
         arc,
         &egress.dev,

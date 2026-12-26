@@ -81,7 +81,7 @@ pub fn bond_change_ioctl(name: &str, cmd: u32, slave: &str) -> Result<(), i32> {
     let dev = iface::dev_get_by_name(ns, slave).ok_or(ENODEV)?;
     match cmd {
         SIOCBONDENSLAVE => bond_enslave(&bond, &dev.name),
-        SIOCBONDRELEASE => bond_release_one(&bond, dev.ifindex, None, None, false, false),
+        SIOCBONDRELEASE => bond_release_one(&bond, dev.uid, None, None, false, false),
         SIOCBONDSETHWADDR => bond_set_dev_addr(&bond, dev.mac),
         SIOCBONDCHANGEACTIVE => {
             bond_opt_set(&bond, Opt::ActiveSlave, Input::Str(slave))?;

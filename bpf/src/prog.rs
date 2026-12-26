@@ -328,9 +328,9 @@ pub struct BpfProg {
     linux_prog_type: Option<u32>,
     /// `prog->aux->xdp_has_frags`: loaded with `BPF_F_XDP_HAS_FRAGS`.
     xdp_has_frags: bool,
-    /// `prog->aux->offload->netdev->ifindex` of a device-bound program
-    /// (`prog_ifindex` with `BPF_F_XDP_DEV_BOUND_ONLY`); 0 for none.
-    xdp_dev_bound_ifindex: u32,
+    /// `prog->aux->offload->netdev` ([`narf_net::iface::DevUid::raw`]) of a
+    /// device-bound program (`prog_ifindex` with `BPF_F_XDP_DEV_BOUND_ONLY`); 0 for none.
+    xdp_dev_bound_uid: u32,
     /// The validated instruction image. Verification does not rewrite
     /// instructions — lowering happens once, in the JIT (spec §1.7).
     insns: Vec<Insn>,
@@ -450,10 +450,10 @@ pub struct LoadMetadata {
     pub linux_prog_type: Option<u32>,
     /// `BPF_F_XDP_HAS_FRAGS` in `prog_flags` (`prog->aux->xdp_has_frags`).
     pub xdp_has_frags: bool,
-    /// The device a `BPF_F_XDP_DEV_BOUND_ONLY` program is bound to
-    /// (`prog_ifindex`, `bpf_prog_dev_bound_init`); 0 for none. Only a
+    /// The device ([`narf_net::iface::DevUid::raw`]) a `BPF_F_XDP_DEV_BOUND_ONLY`
+    /// program is bound to (`prog_ifindex`, `bpf_prog_dev_bound_init`); 0 for none. Only a
     /// device-bound program may call the `bpf_xdp_metadata_rx_*` kfuncs.
-    pub xdp_dev_bound_ifindex: u32,
+    pub xdp_dev_bound_uid: u32,
     /// The loader has no `CAP_PERFMON`, so the program may not hand on the
     /// address in a pointer (`!bpf_allow_ptr_leaks`).
     pub hides_pointers: bool,
@@ -585,7 +585,7 @@ impl BpfProg {
                 created_by_uid: 0,
                 linux_prog_type: None,
                 xdp_has_frags: false,
-                xdp_dev_bound_ifindex: 0,
+                xdp_dev_bound_uid: 0,
                 hides_pointers: false,
             },
         )
@@ -954,7 +954,7 @@ impl BpfProg {
                     .iter()
                     .any(|c| crate::kfuncs::is_xdp_intrinsic(c.id));
                 // bpf_dev_bound_kfunc_check.
-                if metadata.xdp_dev_bound_ifindex == 0
+                if metadata.xdp_dev_bound_uid == 0
                     && v.kfunc_calls
                         .iter()
                         .any(|c| crate::kfuncs::is_xdp_metadata(c.id))
@@ -1083,7 +1083,7 @@ impl BpfProg {
             created_by_uid: metadata.created_by_uid,
             linux_prog_type: metadata.linux_prog_type,
             xdp_has_frags: metadata.xdp_has_frags,
-            xdp_dev_bound_ifindex: metadata.xdp_dev_bound_ifindex,
+            xdp_dev_bound_uid: metadata.xdp_dev_bound_uid,
             insns: req.insns,
             context: req.context,
             struct_ops,
@@ -1244,11 +1244,12 @@ impl BpfProg {
         self.xdp_has_frags
     }
 
-    /// The ifindex a device-bound program is bound to (0: none).
+    /// The device ([`narf_net::iface::DevUid::raw`]) a device-bound program is
+    /// bound to (0: none).
     #[inline]
     #[must_use]
-    pub const fn xdp_dev_bound_ifindex(&self) -> u32 {
-        self.xdp_dev_bound_ifindex
+    pub const fn xdp_dev_bound_uid(&self) -> u32 {
+        self.xdp_dev_bound_uid
     }
 
     /// The map named by this file descriptor, or `None`.

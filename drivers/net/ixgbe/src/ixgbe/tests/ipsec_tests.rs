@@ -501,7 +501,7 @@ fn state(spi: u32, family: u16, daddr: [u8; 16], replay_window: u8) -> Option<Ar
 
 fn xso(dir: u8, handle: u32) -> DevOffload {
     DevOffload {
-        ifindex: 7,
+        dev: narf_net::iface::DevUid::from_raw(7),
         net_ns_id: 0,
         dir,
         ty: XFRM_DEV_OFFLOAD_CRYPTO,
@@ -724,7 +724,7 @@ fn rx_tx_checks(bank: &mut FakeBank, t: &mut IpsecTables, x_in: &Arc<XfrmState>)
     let frame = esp_frame(false, &V4, 0x5566_7789, 9);
     let len = frame.len();
     let xo = XfrmTxOffload {
-        ifindex: NonZeroU32::new(7).expect("ifindex"),
+        dev: NonZeroU32::new(7).expect("device"),
         handle: 1025,
         esp_offset: 20,
         proto: 6,

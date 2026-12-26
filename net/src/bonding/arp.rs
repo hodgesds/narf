@@ -28,7 +28,7 @@ use super::{
     BondDev, BondParams, BondState, Slave, BOND_LINK_BACK, BOND_LINK_DOWN, BOND_LINK_FAIL,
     BOND_LINK_UP, BOND_MAX_ARP_TARGETS, BOND_MODE_ACTIVEBACKUP, BOND_MODE_XOR,
 };
-use crate::iface::{self, NetIfaceSnapshot};
+use crate::iface::{self, DevUid, NetIfaceSnapshot};
 use crate::ipv4::Ipv4Addr;
 use crate::netdev_adj;
 use crate::pkt::{self, ARP_OP_REPLY, ARP_PAYLOAD_LEN, ETH_HDR_LEN};
@@ -125,7 +125,7 @@ pub(super) fn reseed_slaves(s: &mut BondState, up: &UpSet) {
         }
     };
     for sl in &mut s.slaves {
-        if sl.link == BOND_LINK_UP && up.has(sl.ifindex) {
+        if sl.link == BOND_LINK_UP && up.has(sl.uid) {
             seed_slave(&s.params, sl);
             continue;
         }
@@ -187,7 +187,7 @@ pub(super) fn ns_maddrs(p: &BondParams) -> Vec<([u8; 6], bool)> {
 
 /// `bond_verify_device_path`: the VLAN tags, outermost first, of the devices
 /// between `start` and `end` above it; `None` when `end` is not there.
-pub(super) fn device_path(start: u32, end: u32, level: usize) -> Option<Vec<(u16, u16)>> {
+pub(super) fn device_path(start: DevUid, end: DevUid, level: usize) -> Option<Vec<(u16, u16)>> {
     if start == end {
         return Some(Vec::new());
     }
@@ -198,7 +198,7 @@ pub(super) fn device_path(start: u32, end: u32, level: usize) -> Option<Vec<(u16
         let Some(mut tags) = device_path(upper, end, level + 1) else {
             continue;
         };
-        let vlan = iface::lookup_ifindex(upper).and_then(|d| crate::vlan::vlan_dev_info(&d.name));
+        let vlan = iface::lookup_uid(upper).and_then(|d| crate::vlan::vlan_dev_info(&d.name));
         if let Some((_, vid, proto, _)) = vlan.filter(|(_, vid, ..)| *vid != 0) {
             tags.insert(0, (proto, vid));
         }
@@ -210,7 +210,7 @@ pub(super) fn device_path(start: u32, end: u32, level: usize) -> Option<Vec<(u16
 /// The tags of a probe that leaves through device `name`, the bond or one
 /// above it. `None`: "Not our device - skip".
 fn path_tags(bond: &BondDev, name: &str) -> Option<Vec<(u16, u16)>> {
-    device_path(bond.ifindex, iface::ifindex_of(name)?, 0)
+    device_path(bond.uid, iface::uid_of(name)?, 0)
 }
 
 /// `bond_confirm_addr(dev, dst, 0)`: the device's address in the subnet of
@@ -237,16 +237,16 @@ fn send_probe(bond: &BondDev, dev: &NetIfaceSnapshot, mut frame: Vec<u8>, tags: 
         // Behind the addresses.
         drop(frame.splice(12..12, [p0, p1, v0, v1]));
     }
-    if let Some(sl) = bond.state.lock().slave_mut(dev.ifindex) {
+    if let Some(sl) = bond.state.lock().slave_mut(dev.uid) {
         sl.arp.last_tx = now();
     }
     let _ = dev.xmit(&frame);
 }
 
-/// `bond_send_validate`: a request to every target on slave `ifindex`, with
+/// `bond_send_validate`: a request to every target on slave `uid`, with
 /// the source the route to it gives, or none without a route.
-fn send_validate(bond: &BondDev, ifindex: u32) {
-    let Some(dev) = iface::lookup_ifindex(ifindex) else {
+fn send_validate(bond: &BondDev, uid: DevUid) {
+    let Some(dev) = iface::lookup_uid(uid) else {
         return;
     };
     let (arp_targets, ns_targets) = {
@@ -320,13 +320,13 @@ const ALL_NODES: [u8; 16] = [0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
 
 /// Whether the bond or a device above it is one that `f` looks for.
 fn any_device(bond: &BondDev, f: impl Fn(&NetIfaceSnapshot) -> bool) -> bool {
-    let mut seen = BTreeSet::from([bond.ifindex]);
-    let mut todo = alloc::vec![bond.ifindex];
-    while let Some(ifindex) = todo.pop() {
-        if iface::lookup_ifindex(ifindex).is_some_and(|dev| f(&dev)) {
+    let mut seen = BTreeSet::from([bond.uid]);
+    let mut todo = alloc::vec![bond.uid];
+    while let Some(uid) = todo.pop() {
+        if iface::lookup_uid(uid).is_some_and(|dev| f(&dev)) {
             return true;
         }
-        let uppers = netdev_adj::netdev_upper_devs(ifindex);
+        let uppers = netdev_adj::netdev_upper_devs(uid);
         todo.extend(uppers.into_iter().filter(|upper| seen.insert(*upper)));
     }
     false
@@ -386,7 +386,7 @@ pub(super) fn rcv_validate(bond: &BondDev, slave: &NetIfaceSnapshot, frame: &[u8
     let is_ipv6 = frame[12..14] == [0x86, 0xdd];
     let mut s = bond.state.lock();
     let validate = s.params.arp_validate;
-    let Some(sl) = s.slave_mut(slave.ifindex) else {
+    let Some(sl) = s.slave_mut(slave.uid) else {
         return;
     };
     let backup = sl.backup;
@@ -429,7 +429,7 @@ pub(super) fn rcv_validate(bond: &BondDev, slave: &NetIfaceSnapshot, frame: &[u8
     };
     if let Some(slot) = slot {
         let now = now();
-        if let Some(sl) = bond.state.lock().slave_mut(slave.ifindex) {
+        if let Some(sl) = bond.state.lock().slave_mut(slave.uid) {
             sl.arp.last_rx = now;
             sl.arp.target_last_rx[slot] = now;
         }
@@ -506,7 +506,7 @@ pub(super) fn bond_arp_monitor(bond: &Arc<BondDev>) -> Option<u64> {
 fn loadbalance_arp_mon(bond: &Arc<BondDev>, up: &UpSet) {
     let mut do_failover = false;
     let mut state_changed = false;
-    let probers: Vec<u32> = {
+    let probers: Vec<DevUid> = {
         let mut guard = bond.state.lock();
         let s = &mut *guard;
         let p = &s.params;
@@ -521,20 +521,20 @@ fn loadbalance_arp_mon(bond: &Arc<BondDev>, up: &UpSet) {
                 if heard(1) {
                     sl.link_new_state = Some(BOND_LINK_UP);
                     state_changed = true;
-                    do_failover |= s.curr_active == 0;
+                    do_failover |= s.curr_active == DevUid::NONE;
                 }
             } else if !heard(missed_max) {
                 sl.link_new_state = Some(BOND_LINK_DOWN);
                 state_changed = true;
                 sl.link_failure_count = sl.link_failure_count.saturating_add(1);
-                do_failover |= sl.ifindex == s.curr_active;
+                do_failover |= sl.uid == s.curr_active;
             }
         }
-        let slaves = s.slaves.iter().map(|sl| sl.ifindex);
+        let slaves = s.slaves.iter().map(|sl| sl.uid);
         slaves.filter(|i| up.has(*i)).collect()
     };
-    for ifindex in probers {
-        send_validate(bond, ifindex);
+    for uid in probers {
+        send_validate(bond, uid);
     }
     if !state_changed {
         return;
@@ -627,7 +627,7 @@ fn ab_arp_inspect(s: &mut BondState) -> bool {
             // While a new active slave is searched for, a backup is not taken
             // down before it had its turn.
             let silent = !time_in_interval(p, heard, missed_max + 1);
-            (s.curr_arp_slave == 0 && silent).then_some(BOND_LINK_DOWN)
+            (s.curr_arp_slave == DevUid::NONE && silent).then_some(BOND_LINK_DOWN)
         } else {
             let silent = !time_in_interval(p, sl.arp.last_tx, missed_max)
                 || !time_in_interval(p, heard, missed_max);
@@ -650,20 +650,20 @@ fn ab_arp_commit(bond: &Arc<BondDev>) {
             let Some(new) = sl.link_new_state.take() else {
                 continue;
             };
-            let ifindex = sl.ifindex;
+            let uid = sl.uid;
             match new {
                 BOND_LINK_UP => {
-                    if s.curr_active == ifindex {
+                    if s.curr_active == uid {
                         continue;
                     }
                     sl.link = BOND_LINK_UP;
                     let prio = sl.prio;
                     let prober = core::mem::take(&mut s.curr_arp_slave);
-                    if let Some(prober) = s.slaves.iter_mut().find(|sl| sl.ifindex == prober) {
+                    if let Some(prober) = s.slaves.iter_mut().find(|sl| sl.uid == prober) {
                         set_slave_inactive_flags(&s.params, prober);
                     }
                     let active_prio = s.slave(s.curr_active).map(|active| active.prio);
-                    if active_prio.is_none_or(|active| prio > active) || ifindex == s.primary {
+                    if active_prio.is_none_or(|active| prio > active) || uid == s.primary {
                         do_failover = true;
                     }
                 }
@@ -671,8 +671,8 @@ fn ab_arp_commit(bond: &Arc<BondDev>) {
                     sl.link_failure_count = sl.link_failure_count.saturating_add(1);
                     sl.link = BOND_LINK_DOWN;
                     set_slave_inactive_flags(&s.params, sl);
-                    if s.curr_active == ifindex {
-                        s.curr_arp_slave = 0;
+                    if s.curr_active == uid {
+                        s.curr_arp_slave = DevUid::NONE;
                         do_failover = true;
                     }
                 }
@@ -680,8 +680,8 @@ fn ab_arp_commit(bond: &Arc<BondDev>) {
                 _ => {
                     sl.link = BOND_LINK_FAIL;
                     set_slave_inactive_flags(&s.params, sl);
-                    if s.curr_active != 0 {
-                        s.curr_arp_slave = 0;
+                    if s.curr_active != DevUid::NONE {
+                        s.curr_arp_slave = DevUid::NONE;
                     }
                 }
             }
@@ -703,13 +703,13 @@ fn ab_arp_probe(bond: &BondDev, up: &UpSet) -> bool {
     let (prober, notify) = {
         let mut guard = bond.state.lock();
         let s = &mut *guard;
-        if s.curr_active != 0 {
+        if s.curr_active != DevUid::NONE {
             (s.curr_active, false)
         } else {
-            let Some(first) = s.slaves.first().map(|sl| sl.ifindex) else {
+            let Some(first) = s.slaves.first().map(|sl| sl.uid) else {
                 return false;
             };
-            let current = if s.curr_arp_slave != 0 {
+            let current = if s.curr_arp_slave != DevUid::NONE {
                 s.curr_arp_slave
             } else {
                 first
@@ -717,7 +717,7 @@ fn ab_arp_probe(bond: &BondDev, up: &UpSet) -> bool {
             // The next one behind the current one, else the first.
             let (mut found, mut before, mut next) = (false, None, None);
             for (at, sl) in s.slaves.iter_mut().enumerate() {
-                let running = up.has(sl.ifindex);
+                let running = up.has(sl.uid);
                 if running && !found {
                     before = before.or(Some(at));
                 }
@@ -732,24 +732,24 @@ fn ab_arp_probe(bond: &BondDev, up: &UpSet) -> bool {
                     let params = &s.params;
                     notify_later(sl, |sl| set_slave_inactive_flags(params, sl));
                 }
-                found |= sl.ifindex == current;
+                found |= sl.uid == current;
             }
-            let prober = next.or(before).map_or(0, |at| {
+            let prober = next.or(before).map_or(DevUid::NONE, |at| {
                 let sl = &mut s.slaves[at];
                 sl.link = BOND_LINK_BACK;
                 sl.should_notify_link = !sl.should_notify_link;
                 notify_later(sl, set_slave_active_flags);
                 sl.arp.last_link_up = now();
-                sl.ifindex
+                sl.uid
             });
-            if prober != 0 {
+            if prober != DevUid::NONE {
                 s.curr_arp_slave = prober;
             }
             let notify = |sl: &Slave| sl.should_notify || sl.should_notify_link;
             (prober, s.slaves.iter().any(notify))
         }
     };
-    if prober != 0 {
+    if prober != DevUid::NONE {
         send_validate(bond, prober);
     }
     notify

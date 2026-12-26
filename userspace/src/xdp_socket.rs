@@ -779,8 +779,9 @@ pub fn parse_sockaddr_xdp(net_ns_id: u64, body: &[u8]) -> Result<SockAddrXdp, Xd
         let ifindex = u32::from_ne_bytes([body[2], body[3], body[4], body[5]]);
         let queue_id = u32::from_ne_bytes([body[6], body[7], body[8], body[9]]);
         let shared_umem_fd = u32::from_ne_bytes([body[10], body[11], body[12], body[13]]);
+        // `xsk_bind` refuses an unknown flag before it looks for the device.
         // `XDP_SHARED_UMEM` (flag 1) is not yet supported; non-shared binds ignore `sxdp_shared_umem_fd`.
-        if flags & 1 != 0 {
+        if flags & !6 != 0 {
             let _ = shared_umem_fd;
             return Err(XdpOpError::InvalidArg);
         }
@@ -917,4 +918,25 @@ mod tests {
         "syscall_abi",
         smoke_xdp_failed_restart_preserves_queue_claim
     );
+
+    /// `xsk_bind`: a flag that is not supported is refused before the device is
+    /// looked for.
+    fn smoke_xdp_bind_flags_come_before_the_device() -> TestResult {
+        // `sockaddr_xdp` past its family, for a device that no namespace has.
+        let mut body = [0u8; 14];
+        body[2..6].copy_from_slice(&0x7fff_fff0u32.to_ne_bytes());
+        for (flags, want) in [
+            (2u16, XdpOpError::NoDevice),
+            (4, XdpOpError::NoDevice),
+            (1, XdpOpError::InvalidArg),
+            (0x4000, XdpOpError::InvalidArg),
+        ] {
+            body[..2].copy_from_slice(&flags.to_ne_bytes());
+            if parse_sockaddr_xdp(0, &body).err() != Some(want) {
+                return TestResult::Fail("a bind has another error than xsk_bind");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("syscall_abi", smoke_xdp_bind_flags_come_before_the_device);
 }

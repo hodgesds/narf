@@ -274,7 +274,7 @@ fn a_rule_names_a_device_as_programs_do() -> TestResult {
             table: 100,
             protocol: 4,
         });
-        dev_change_net_namespace_as(&own, OTHER, Some("rulename2")).map_err(|_| "no move")?;
+        dev_change_net_namespace_as(&own, OTHER, Some("rulename2"), None).map_err(|_| "no move")?;
         if detached() != Some(true) {
             return Err("a rule kept a device that moved away");
         }

@@ -57,8 +57,9 @@ pub const XDP_OP_SETUP: u32 = 1;
 /// `u64` words, `c` the flags (`XDP_XMIT_FLUSH`).
 pub const XDP_OP_XMIT: u32 = 2;
 
-/// [`xdp_run`]'s verdicts (low byte; the redirect ifindex or cpumap CPU in
-/// bits 32..63).
+/// [`xdp_run`]'s verdicts (low byte; the redirect target, for [`redirect`], or the
+/// cpumap CPU in bits 32..63). The top bit of a target may be set, so only -4095 to
+/// -1 is an errno.
 pub const ACT_PASS: i64 = 0;
 pub const ACT_DROP: i64 = 1;
 pub const ACT_ABORTED: i64 = 2;
@@ -369,7 +370,7 @@ pub unsafe fn xdp_run(owner: u64, h: u64, hard: &mut [u8], rec: &mut [u64]) -> i
     // thread gets is a copy.
     let cpumap = match act {
         XdpAction::RedirectCpu { cpu } => {
-            let dev_rx = narf_net::iface::ifindex_of(&iface).unwrap_or(0);
+            let dev_rx = narf_net::iface::port_of(&iface).unwrap_or(0);
             let r = xb.check_convert_to_frame().and_then(|()| {
                 classifier::xdp_frame_copy(&xb.as_frame(), dev_rx)
                     .ok_or(-12)
@@ -401,7 +402,8 @@ pub fn take_broadcast(out: &mut [u32]) -> (usize, bool) {
     classifier::take_xdp_broadcast(out)
 }
 
-/// `xdp_do_redirect(ifindex)` for a `len`-byte frame: the target's handle
+/// `xdp_do_redirect(ifindex)` for a `len`-byte frame, `ifindex` being a target from
+/// [`xdp_run`] or [`take_broadcast`]: the target's handle
 /// (the module's, like a `bq` entry's device reference), or
 /// `xdp_do_redirect`'s errno (`-EINVAL`, `-EOPNOTSUPP`, `-ENETDOWN`,
 /// `-EMSGSIZE`).

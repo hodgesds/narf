@@ -12,6 +12,7 @@ use core::any::Any;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::nsid;
+use crate::iface::DevUid;
 
 const EPERM: i32 = 1;
 const EINVAL: i32 = 22;
@@ -269,7 +270,7 @@ pub struct RtnlLinkOps {
     pub owns: fn(&str) -> bool,
     /// `ops->fill_info`: the `IFLA_INFO_DATA` attributes.
     pub fill_info: fn(&str) -> Option<Vec<u8>>,
-    /// `dev_get_iflink`.
+    /// `dev_get_iflink`: the number of the link in its own namespace.
     pub get_iflink: fn(&str) -> Option<u32>,
     /// `ops->get_link_net`: the namespace of that link, `None` for a kind that has
     /// no link in another one.
@@ -307,9 +308,10 @@ fn slave_ops_of(kind: &str) -> Option<&'static RtnlSlaveOps> {
 }
 
 /// `netdev_master_upper_dev_get(dev)` and its `rtnl_link_ops`.
-fn master_of(ifindex: u32) -> Option<(String, &'static RtnlLinkOps)> {
-    let master = crate::netdev_adj::netdev_master_upper_dev_get(ifindex)?;
-    let master = crate::iface::lookup_ifindex(master)?.name;
+fn master_of(name: &str) -> Option<(String, &'static RtnlLinkOps)> {
+    let dev = crate::iface::uid_of(name)?;
+    let master = crate::netdev_adj::netdev_master_upper_dev_get(dev)?;
+    let master = crate::iface::lookup_uid(master)?.name;
     let ops = ops_of(&master)?;
     Some((master, ops))
 }
@@ -321,8 +323,8 @@ pub fn linkxstats(name: &str) -> Option<Vec<u8>> {
 }
 
 /// `IFLA_STATS_LINK_XSTATS_SLAVE` of device `name`: from its master's kind.
-pub fn linkxstats_slave(name: &str, ifindex: u32) -> Option<Vec<u8>> {
-    let ops = slave_ops_of(master_of(ifindex)?.1.kind)?;
+pub fn linkxstats_slave(name: &str) -> Option<Vec<u8>> {
+    let ops = slave_ops_of(master_of(name)?.1.kind)?;
     (ops.fill_linkxstats)(name, true)
 }
 
@@ -331,8 +333,8 @@ pub fn linkxstats_slave(name: &str, ifindex: u32) -> Option<Vec<u8>> {
 /// have no options.
 pub fn slave_changelink(name: &str, data: &[u8]) -> Result<(), i32> {
     let _rtnl = crate::rtnl::rtnl_lock();
-    let ifindex = crate::iface::ifindex_of(name).ok_or(19)?;
-    let (master, ops) = master_of(ifindex).ok_or(95)?;
+    crate::iface::uid_of(name).ok_or(19)?;
+    let (master, ops) = master_of(name).ok_or(95)?;
     let ops = slave_ops_of(ops.kind).ok_or(95)?;
     (ops.slave_changelink)(&master, name, data)
 }
@@ -397,7 +399,7 @@ pub(crate) fn remove_namespace(net_ns_id: u64) {
     // The namespace's own `lo` is not among these.
     for dev in crate::iface::snapshot_all_in(net_ns_id) {
         let pat = crate::iface::exit_pattern(dev.ifindex);
-        if super::change_net_namespace(&dev.name, 0, Some(&pat)).is_ok() {
+        if super::change_net_namespace(&dev.name, 0, Some(&pat), None).is_ok() {
             super::rtmsg_ifinfo(0, &dev.name, super::RTM_NEWLINK);
         }
     }
@@ -410,10 +412,23 @@ fn push(body: &mut Vec<u8>, ty: u16, data: &[u8]) {
     body.resize((body.len() + 3) & !3, 0);
 }
 
-/// The namespace of the device that `get_iflink` tells of, for a kind whose link
-/// is a device (`dev_net(real_dev)`).
-pub fn net_of_iflink(iflink: Option<u32>) -> Option<u64> {
-    crate::iface::lookup_ifindex(iflink?).map(|dev| dev.net_ns_id)
+/// `get_iflink` for a kind whose link is a device (`real_dev->ifindex`).
+pub fn iflink_of(link: Option<DevUid>) -> Option<u32> {
+    crate::iface::lookup_uid(link?).map(|dev| dev.ifindex)
+}
+
+/// `dev_get_iflink`: what a device's kind says, else its own number. It is one of
+/// the namespace of the device's link.
+#[must_use]
+pub fn dev_get_iflink(dev: &crate::iface::NetIfaceSnapshot) -> u32 {
+    ops_of(&dev.name)
+        .and_then(|ops| (ops.get_iflink)(&dev.name))
+        .unwrap_or(dev.ifindex)
+}
+
+/// `get_link_net` for a kind whose link is a device (`dev_net(real_dev)`).
+pub fn net_of_link(link: Option<DevUid>) -> Option<u64> {
+    crate::iface::lookup_uid(link?).map(|dev| dev.net_ns_id)
 }
 
 /// The attributes of `raw` except those of `types`.
@@ -471,7 +486,7 @@ pub fn fill_link(
             push(&mut info, IFLA_INFO_DATA, &data);
         }
     }
-    if let Some((master, ops)) = master_of(ifindex) {
+    if let Some((master, ops)) = master_of(name) {
         push_kind(&mut info, IFLA_INFO_SLAVE_KIND, ops.kind);
         let data = slave_ops_of(ops.kind).and_then(|ops| (ops.fill_slave_info)(&master, name));
         if let Some(data) = data {

@@ -449,15 +449,15 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   (`gro_cells_receive`; GRO on from creation), clones and frames an offload
   decrypted through `__netif_rx` / `RX_HANDLER_ANOTHER`, all with the RX
   queue, hash and timestamp kept and, decrypted, `CHECKSUM_NONE`.
-  *Live SecY*: `SecY` (sci, netdev name + `ifindex`, mac, key/icv length,
+  *Live SecY*: `SecY` (sci, netdev name + `uid`, mac, key/icv length,
   validate_frames, xpn, `operational()`, protect_frames,
   replay_protect/window, `TxSc { active, encoding_sa, encrypt, send_sci,
   end_station, scb, sa[4] }`, the `RxSc { sci, active, sa[4] }` list newest
   first) is a view: every clone shares the device's live state — an SA's
   `next_pn()` / `next_pn_halves()` / `set_next_pn()` (`tx_sa->lock`) and
   `active()`, and the SecY's operational flag. `SecYHandle` (from
-  `MacsecContext::live`, `secy_by_ifindex`) is a durable reference to the
-  device, as drivers keep `ctx->secy`: `ifindex()`, `netif_running()`,
+  `MacsecContext::live`, `secy_by_ifindex(net_ns_id, ifindex)`) is a durable
+  reference to the device, as drivers keep `ctx->secy`: `ifindex()`, `netif_running()`,
   `secy()` (a view), `with(f)`, `is_dead()`. `macsec_pn_wrapped(&secy,
   &tx_sa)` is Linux's. Write-backs therefore take effect at once.
   `TxSa::new` / `RxSa::new` build stand-alone SAs (driver fixtures).
@@ -575,8 +575,8 @@ receiving driver's `xdp_metadata_ops` answer for the frame, which the BPF
 metadata kfuncs return; `bpf_prog_run_xdp_slice_meta` / `XdpProgram::run_meta`
 carry it for the slice entry. `XdpDevice::xdp_rx_metadata_features()`
 (`NETDEV_XDP_RX_METADATA_*`) and `xdp_zc_max_segs()` (default 1) feed
-`NETDEV_CMD_DEV_GET`. `XdpProgram::dev_bound_ifindex()` is a device-bound
-program's device: `dev_xdp_install` refuses it on another device ("Program
+`NETDEV_CMD_DEV_GET`. `XdpProgram::dev_bound_uid()` is a device-bound
+program's device (`DevUid::raw`): `dev_xdp_install` refuses it on another device ("Program
 bound to different device") and in generic mode (`-EINVAL`).
 
 **cpumap (`bypass::cpumap`).** `cpu_map_enqueue(cpu, XdpFrameBuf)` is a
@@ -618,7 +618,13 @@ drops); `xdp_enqueue_multi_frames(targets, frame)` is `dev_map_enqueue_multi`'s
 hand-out (`xdpf_clone` for all but the last target, `-EOPNOTSUPP` for a frame
 with frags, `-ENOMEM`); `xdpf_clone` copies into a fresh order-0 page.
 
-**Redirect.** `xdp_do_redirect(ifindex, len, has_frags) -> Result<XdpRedirectTarget,
+**Redirect.** A target is a `u32` that `iface::lookup_port` takes: a plain ifindex is
+one of the initial namespace, and `DevUid::port()` (its top bit is set) names a device
+wherever that is. `iface::redirect_port(key, ifindex)` turns the number of a program
+that runs on a frame of the device `key` into one: a device of that device's
+namespace (`dev_get_by_index_rcu(dev_net(dev), ifindex)`), else 0.
+`XdpFrameBuf::dev_rx` and the ports of a broadcast are such numbers too
+(`iface::port_of(key)`). `xdp_do_redirect(ifindex, len, has_frags) -> Result<XdpRedirectTarget,
 i32>` is `xdp_do_redirect` for a `bpf_redirect` target: `-EINVAL` for an
 unknown ifindex, then `__xdp_enqueue` — `-EOPNOTSUPP` without
 `NETDEV_XDP_ACT_NDO_XMIT` in the target's `xdp_features` (a device without an
@@ -726,9 +732,9 @@ falls back to an available unpinned name if the mapped name is occupied.
 Explicit driver names and rebind reservations keep their existing semantics.
 
 The `try_` forms are `register_netdevice` with its result: a non-zero
-`ifindex` is the index the device must get (`dev_index_reserve`: -EBUSY when
-any device, in any namespace, holds it, -EINVAL above `INT_MAX`; NARF keeps
-ifindexes unique across namespaces), and a NETDEV_REGISTER notifier's errno
+`ifindex` is the index the device must get (`dev_index_reserve`: -EBUSY when a
+device of its namespace holds it, -EINVAL above `INT_MAX`), and a
+NETDEV_REGISTER notifier's errno
 unregisters the new device again (`unregister_netdevice_queue`, so listeners
 see NETDEV_UNREGISTER) and is returned. The name must be one that a device may
 have (`dev_valid_name`: 1 to 15 bytes, not `.` or `..`, no `/`, `:` or white
@@ -738,7 +744,7 @@ next name has more than 15 bytes is -ENFILE. User space makes devices through
 these forms only. The infallible forms are for drivers: they return the name
 either way, and one that registers a name again takes over its earlier entry;
 where user space has a device of that name it gets another name (`eth%d`), which
-it is told. Allocated ifindexes skip indexes in use.
+it is told. Allocated ifindexes skip those in use in the namespace.
 
 `register_requested` is for a driver that makes a device for user space
 (`NL80211_CMD_NEW_INTERFACE`), with the rules of the `try_` forms. The caller
@@ -752,8 +758,30 @@ NUL. `try_register_with_context` makes the device in the network namespace
 `net_ns_id`: no other one, the initial one included, sees it, hears of it by
 `NETDEV_REGISTER` or gets an event. Sysfs has the devices of every namespace, each
 in the view of its own (`snapshot_for_sysfs`, `snapshot_by_sysfs_key`). It calls them
-by `sysfs_key`, the key but for the `lo` of a namespace. `rps::queue_dev` tells the
-receive queues of that `lo` from those of the others.
+by `sysfs_key`, the key but for the `lo` of a namespace.
+
+```rust
+/// Unique over all namespaces, never reused while the device exists.
+pub struct DevUid(/* u32 */);
+impl DevUid {
+    pub const NONE: Self;
+    pub const fn raw(self) -> u32;
+    pub const fn from_raw(raw: u32) -> Self;
+    pub const fn port(self) -> u32;
+}
+pub fn lookup_uid(uid: DevUid) -> Option<NetIfaceSnapshot>;
+pub fn uid_of(key: &str) -> Option<DevUid>;
+pub fn by_index_in(net_ns_id: u64, ifindex: u32) -> Option<NetIfaceSnapshot>;
+pub fn lookup_port(port: u32) -> Option<NetIfaceSnapshot>;
+pub fn port_of(key: &str) -> Option<u32>;
+pub fn redirect_port(key: &str, ifindex: u32) -> u32;
+```
+
+An ifindex is a number that programs see and give. It means nothing without its
+network namespace, and a move may change it. What the kernel keeps for a device, or
+about one, has the device's `DevUid` (`NetIfaceSnapshot::uid`), which is its
+`struct net_device *`: it stays the same for as long as the device exists, and no
+program sees it.
 
 `register_with_context` stores only an opaque cookie and a permanent in-tree
 trampoline. It never stores module text directly. A snapshot may outlive
@@ -1633,12 +1661,16 @@ also in the namespace that `NETNSA_TARGET_NSID` names, or lists all. The kernel
 assigns the lowest free id where a message has to name a namespace
 (`peernet2id_alloc`): `IFLA_LINK_NETNSID` of a device whose lower device or peer is in
 another one (`RtnlLinkOps::get_link_net`), and `IFLA_NEW_NETNSID` in the `RTM_DELLINK`
-of a device that moved. `RTNLGRP_NSID` hears of each new id and of the end of one
-with its namespace, which is the first that the others hear of that. `RTM_GETLINK`, `RTM_DELLINK` and the link and address dumps take
+of a device that moved. `IFLA_LINK` is the number of the lower device or peer in its
+own namespace (`link_ops::dev_get_iflink`, also sysfs `iflink`). `RTNLGRP_NSID` hears
+of each new id and of the end of one with its namespace, which is the first that the
+others hear of that. `RTM_GETLINK`, `RTM_DELLINK` and the link and address dumps take
 `IFLA_TARGET_NETNSID` (`IFA_TARGET_NETNSID`) for the namespace to look in, which the
-sender must administer (`EACCES`). `IFLA_NEW_IFINDEX` names the ifindex that the
-device has: one that a device there has is `EBUSY`, any other is `EOPNOTSUPP`, for
-an ifindex never changes.
+sender must administer (`EACCES`). `IFLA_NEW_IFINDEX` is the ifindex that a device
+that moves gets there (`ERANGE` below 1, `EBUSY` for one that a device there has).
+Without it the device keeps its number if that is free there, and gets the next free
+one if it is not. The `RTM_DELLINK` in the old namespace has the new number in
+`IFLA_NEW_IFINDEX`.
 
 The peer of a `veth` device takes its name, address, MTU, namespace, index and
 `IFF_UP` from `VETH_INFO_PEER`; one that names no namespace is in that of the link
@@ -1646,7 +1678,8 @@ The peer of a `veth` device takes its name, address, MTU, namespace, index and
 device (`EINVAL` for `lo`), or the lower device of the macvlan that `IFLA_LINK`
 names; stacks are limited to `MAX_NEST_DEV` (`EMLINK`). Its name is checked by
 `dev_valid_name` and its MTU is at most that of the lower device (`EINVAL`),
-which must have no `rx_handler` (`EBUSY`). A `macvlan` goes with its lower device.
+which must have no `rx_handler` (`EBUSY`). A `macvlan` goes with its lower device,
+and a `vxlan` device when the one of `IFLA_VXLAN_LINK` ends or leaves the namespace.
 
 Each network namespace has its own lists of routes, rules and IPv6 addresses
 (`per_net::PerNet`), so what one configures costs the others' packets nothing, and
@@ -1696,14 +1729,15 @@ it is the primary no longer, and one that gets it is. A link request that asks f
 several changes makes them in the order of `do_setlink`: namespace, address, MTU,
 name, flags, master, queue length. One that fails leaves those before it.
 
-Interface identity follows Linux `register_netdevice`. `lo` is ifindex 1;
-every other device takes the next unused ifindex when it registers
-(`dev_new_index`) and keeps it for its lifetime, including across a
-re-registration under the same name; a device known only to the frame-ring
-registry gets one from the same counter on first sight. The link dump,
-`SIOCGIFINDEX`, its inverse `SIOCGIFNAME`, `/sys/class/net/<dev>/ifindex`, the
-BPF XDP attach path and
-`iface::send_on_ifindex` all use that one number. A name containing `%d` takes
+Interface identity follows Linux `register_netdevice`. An ifindex belongs to the
+network namespace (`net->ifindex`, `net->dev_by_index`): `lo` is number 1 in each,
+and every other device takes the next unused one of its namespace, from 2 on, when it
+registers (`dev_index_reserve`). It keeps the number while it is there, including
+across a re-registration under the same name; a device known only to the frame-ring
+registry gets one of the initial namespace on first sight. The link dump,
+`SIOCGIFINDEX`, its inverse `SIOCGIFNAME`, `/sys/class/net/<dev>/ifindex`, socket
+options, `sin6_scope_id`, `sockaddr_ll`, `sockaddr_xdp` and the BPF XDP attach path
+all use that one number, each in the namespace of its socket or task. A name containing `%d` takes
 the lowest unused number (`dev_alloc_name`): e1000 and virtio-net register as
 `eth%d` and wireless drivers as `wlan%d`, each device under one name in both
 registries (a driver needing its name before registering reserves it, and gives
@@ -2026,7 +2060,7 @@ wait on hardware under it; a waiter yields its stackful task
 `IrqSafeSpinLock` or from an interrupt handler. The MACsec core
 (`macsec::dev::rtnl_lock`) uses it.
 
-`netdev_adj` is Linux's `dev->adj_list`, keyed by ifindex:
+`netdev_adj` is Linux's `dev->adj_list`, keyed by `DevUid`:
 `netdev_upper_dev_link(dev, upper)` / `netdev_master_upper_dev_link` /
 `netdev_upper_dev_unlink` take the two `NetIfaceSnapshot`s and run under
 `rtnl_lock`, with `__netdev_upper_dev_link`'s errnos (-EBUSY self or loop,
@@ -2035,7 +2069,7 @@ an upper already reachable, -EEXIST / -EBUSY for a second master) and
 NETDEV_PRECHANGEUPPER / NETDEV_CHANGEUPPER carrying `ChangeUpperInfo {
 upper_dev, master, linking }` (either refuses a link; the second rolls it
 back; unlink notifies both and cannot fail). The master link is first on the
-upper list; a repeated insert counts `ref_nr`. Queries by ifindex:
+upper list; a repeated insert counts `ref_nr`. Queries by `DevUid`:
 `netdev_has_upper_dev` (= `_all_rcu`, the whole upper stack, as Linux's
 implementation), `netdev_has_any_upper_dev`, `netdev_has_any_lower_dev`,
 `netdev_master_upper_dev_get`, `netdev_upper_devs` / `netdev_lower_devs`
@@ -2860,7 +2894,7 @@ packet socket itself (`xmit_from(frame, protocol, origin)`). `xmit_direct`
 is `dev_direct_xmit` (`PACKET_QDISC_BYPASS`, no taps); modern `packet_snd`
 maps a driver/qdisc drop to packet-socket `ENOBUFS`, while legacy
 `packet_sendmsg_spkt` ignores it as Linux does. XDP `XDP_TX`/redirect
-(`send_on`, `send_on_ifindex`) bypass the taps as in Linux. `set_link_state`
+(`send_on`, `send_on_in`) bypass the taps as in Linux. `set_link_state`
 and `set_net_ns` raise `netdev_event` (`NETDEV_UP`/`DOWN`/`UNREGISTER`).
 Hook order is Linux's: a hook registered (`dev_add_pack`: socket creation,
 bind, `NETDEV_UP`, a fanout group's first member) goes to the head of its
@@ -3195,7 +3229,7 @@ encapsulations).
   `state_advance_esn`, `state_update_stats`, `has_policy_ops` /
   `policy_add` / `policy_delete` / `policy_free`) and installs it with
   `set_xfrmdev_ops(name, ops)` before it advertises `NETIF_F_HW_ESP`
-  (`clear_xfrmdev_ops` first deletes what is bound; `xfrmdev_ops(ifindex)`).
+  (`clear_xfrmdev_ops` first deletes what is bound; `xfrmdev_ops(uid)`).
   `XFRMA_OFFLOAD_DEV` (`UserOffload`, `struct xfrm_user_offload`) on
   NEWSA/UPDSA calls `state_add` after Linux's checks and errnos (unknown
   flags, `XFRM_OFFLOAD_INBOUND` against `XFRMA_SA_DIR`, inbound with an
@@ -3216,7 +3250,7 @@ encapsulations).
   without extension headers, the driver's `offload_ok`) hands the driver
   the ESP packet with its payload in the clear, the IV set to the 64-bit
   sequence number and an empty ICV, and `TxMeta::xfrm` (`XfrmTxOffload`,
-  12 bytes: the bound ifindex, the driver's `u32` handle, the ESP offset
+  12 bytes: the bound device's `DevUid::raw`, the driver's `u32` handle, the ESP offset
   from the network header, next header and offload type; `seq(frame)`
   reads `xo->seq` back from the IV). Otherwise the stack encrypts.
   `validate_xmit(dev, frame, xo)` (`validate_xmit_xfrm`) encrypts a
@@ -3759,7 +3793,7 @@ receiving CPU, so a backlog carries merged frames.
   switching CPU only once the old CPU's `input_queue_head` passed the
   flow's `last_qtail`); else `map[reciprocal_scale(hash, len)]`; an offline
   CPU → no steering.
-- `rps::store_rps_map(ifindex, queue, text)` / `show_rps_map`:
+- `rps::store_rps_map(uid, queue, text)` / `show_rps_map`:
   `bitmap_parse` over `nr_cpu_ids` bits (`EINVAL` bad characters,
   `EOVERFLOW` a chunk over 32 bits or bits past `nr_cpu_ids`), the online
   CPUs of the mask, an empty mask removes the map; read as `%*pb`.
@@ -3793,7 +3827,7 @@ receiving CPU, so a backlog carries merged frames.
 - `rps_default_mask` per namespace (`rps::show_rps_default_mask(ns)` /
   `store_rps_default_mask(ns, text)`, `rps_default_mask_sysctl`; no
   isolated CPUs, so `rps_cpumask_housekeeping` keeps the mask):
-  `rps::rx_queue_default_mask(ns, ifindex, queue)` gives a queue created
+  `rps::rx_queue_default_mask(ns, uid, queue)` gives a queue created
   afterwards the mask as its map when it is not empty
   (`rx_queue_add_kobject` → `rx_queue_default_mask`; sysfs calls it for
   every `queues/rx-<n>` it creates).
@@ -3815,14 +3849,14 @@ reach `write(2)` unchanged), `/proc/sys/net/core/rps_sock_flow_entries`,
 
 - Accelerated RFS (`CONFIG_RFS_ACCEL`): a driver registers
   `rps::RxFlowSteer` (`rx_cpu_rmap_lookup` = `cpu_rmap_lookup_index`,
-  `ndo_rx_flow_steer`) with `rps::netif_set_rx_flow_steer(ifindex, ..)`.
+  `ndo_rx_flow_steer`) with `rps::netif_set_rx_flow_steer(uid, ..)`.
   When RFS switches a flow to a CPU (`set_rps_cpu`) for a frame with a
   recorded queue on a device with `NETIF_F_NTUPLE` active, and the CPU's
   queue differs and has a flow table whose entry for the hash holds no
   active filter of another flow (`rps_flow_is_active`: fewer than `10 <<
   log` packets processed since), the driver is asked to steer the flow
   there; on success the entry of that queue's table takes the filter id
-  and hash and becomes the flow's entry. `rps::rps_may_expire_flow(ifindex,
+  and hash and becomes the flow's entry. `rps::rps_may_expire_flow(uid,
   rxq, flow_id, filter_id)` tells a driver whether a filter may go.
 
 - UDP: `__udp_queue_rcv_skb` / `__udpv6_queue_rcv_skb` save the frame's
@@ -4231,8 +4265,10 @@ netdevs (`ARPHRD_CAN`, MTU 16 classic / 72 FD, down at registration);
 `IFF_UP`/`IFF_DOWN` reach the driver's `CanDevice::set_up` with the
 configured nominal/data bitrates (`can::set_bitrate`, refused while
 up), and carrier follows administrative state and bus-off
-(`can::report_state`). Received frames enter via `can::deliver_rx`
-and controller error events via `can::deliver_error`. The socket
+(`can::report_state(uid, state)`, which also tells the sockets).
+Received frames enter via `can::deliver_rx(uid, frame)`. The sockets
+are those of the initial network namespace: one bound to a device
+that ends or leaves it gets `ENODEV` and is unbound. The socket
 surface is the whole registered `PF_CAN` family (`can_create`
 errnos for the reserved TP16/TP20/MCNET numbers): `CAN_RAW`
 (bind by `sockaddr_can` ifindex, 0 = all devices; frame-sized
@@ -4445,9 +4481,9 @@ rec_seq sizes, crypto-info length, crypto API name).
   socket) and installs it with `set_tlsdev_ops(name, ops)`
   (`clear_tlsdev_ops`, `has_tlsdev_ops`); a netdevice notifier
   (`tls_device_init`, at network init) refuses TLS features without ops
-  (`NETDEV_REGISTER` / `FEAT_CHANGE`) and runs `tls_device_down(ns, ifindex)` on `NETDEV_DOWN` / `NETDEV_UNREGISTER`
-  (TX to the fallback, RX degraded, driver contexts deleted, ops dropped
-  on unregister). `TlsDevCtx::new(ns, flow)` is a socket's context;
+  (`NETDEV_REGISTER` / `FEAT_CHANGE`) and runs `tls_device_down(uid)` on
+  `NETDEV_DOWN` / `NETDEV_UNREGISTER` (TX to the fallback, RX degraded,
+  driver contexts deleted, ops dropped when the device ends). `TlsDevCtx::new(ns, flow)` is a socket's context;
   `set_tx_offload(dev, info, write_seq)` / `set_rx_offload(dev, info,
   copied_seq)` follow `tls_set_device_offload{,_rx}` (`EEXIST`,
   `EOPNOTSUPP` without the feature bit / ops, not TLS 1.2, or the other

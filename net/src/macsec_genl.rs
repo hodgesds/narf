@@ -414,8 +414,8 @@ fn get_dev_from_nl(
 ) -> core::result::Result<Arc<MacsecDev>, i32> {
     let ifindex = get_u32(attrs[usize::from(MACSEC_ATTR_IFINDEX)].ok_or(EINVAL)?);
     // `__dev_get_by_index(genl_info_net(info), ifindex)`.
-    crate::iface::by_index_in(ctx.net_ns_id, ifindex).ok_or(ENODEV)?;
-    let dev = dev::by_ifindex(ifindex).ok_or(ENODEV)?;
+    let netdev = crate::iface::by_index_in(ctx.net_ns_id, ifindex).ok_or(ENODEV)?;
+    let dev = dev::by_uid(netdev.uid).ok_or(ENODEV)?;
     if !ctx.capable && ctx.admin.is_none_or(|a| a.iface_name() != dev.name) {
         return Err(EPERM);
     }
@@ -649,9 +649,9 @@ fn pn_bytes(secy: &SecY, pn: u64) -> Vec<u8> {
 /// `dump_secy`: one `MACSEC_CMD_GET_TXSC` message.
 fn dump_secy(dev: &Arc<MacsecDev>) -> core::result::Result<GenlReply, i32> {
     let secy = dev.secy.lock().clone();
-    let (offload, _) = dev::link_info(dev);
+    let offload = dev.offload();
     let mut msg = Attrs::default();
-    msg.u32(MACSEC_ATTR_IFINDEX, dev.ifindex);
+    msg.u32(MACSEC_ATTR_IFINDEX, dev.ifindex());
     let mut off = Attrs::default();
     off.u8(MACSEC_OFFLOAD_ATTR_TYPE, offload as u8);
     msg.nest(MACSEC_ATTR_OFFLOAD, off);
@@ -764,7 +764,7 @@ fn macsec_dump_txsc(
     cb.seq = dev::generation();
     for netdev in crate::iface::snapshot_all_in(ctx.net_ns_id) {
         if d >= dev_idx {
-            if let Some(m) = dev::by_ifindex(netdev.ifindex) {
+            if let Some(m) = dev::by_uid(netdev.uid) {
                 // `dump_secy(...) < 0` → `goto done`: this device starts
                 // the next pass.
                 let Ok(msg) = dump_secy(&m) else {
@@ -841,7 +841,7 @@ pub(crate) fn parse_link_data(raw: &[u8]) -> core::result::Result<LinkData, i32>
 
 /// `macsec_fill_info`: the `IFLA_INFO_DATA` attributes of a device.
 pub(crate) fn macsec_fill_info(dev: &MacsecDev) -> Option<Vec<u8>> {
-    let (offload, _) = dev::link_info(dev);
+    let offload = dev.offload();
     let secy = dev.secy.lock();
     let csid = secy.cipher_suite()?;
     let tx = &secy.tx_sc;

@@ -41,6 +41,7 @@ pub mod attach_xdp;
 #[cfg(feature = "bench")]
 pub mod bench;
 mod creator;
+pub mod devmap;
 pub mod domain;
 pub mod idreg;
 pub mod inflight;

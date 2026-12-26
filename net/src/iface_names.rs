@@ -20,7 +20,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::rename::NET_NAME_RENAMED;
 use super::{
-    boot_names, snapshot, Claim, NetIfaceEntry, NetIfaceSnapshot, Reserved, IFACES,
+    boot_names, index, snapshot, Claim, NetIfaceEntry, NetIfaceSnapshot, Reserved, IFACES,
     LOOPBACK_IFINDEX, NAMESPACE_LOOPBACKS, RESERVED, RETIRED,
 };
 
@@ -149,6 +149,17 @@ impl Held<'_> {
             return Err(EEXIST);
         }
         Ok(name)
+    }
+
+    /// The name in namespace `net_ns_id` of a device that moves there, now `ifname`:
+    /// that one if it is free there, else what `pat` gives (`EEXIST` without one).
+    fn name_for(&self, net_ns_id: u64, ifname: &str, pat: Option<&str>) -> Result<String, i32> {
+        if !self.in_use(net_ns_id, ifname) {
+            return Ok(String::from(ifname));
+        }
+        let pat = pat.ok_or(EEXIST)?;
+        check_new(pat)?;
+        self.valid_name(net_ns_id, pat)
     }
 
     /// The key of a new device of the name `name`: the same text, or one that no
@@ -429,20 +440,32 @@ pub fn keep_name(want: &str) -> Result<KeptName, i32> {
         net_ns_id: 0,
         name,
         requested: true,
+        ifindex: None,
     });
     Ok(KeptName(key))
 }
 
-/// The name in namespace `net_ns_id` of the device `key`, now `ifname`, that is
-/// about to move there: `ifname` if it is free there, else what `pat` gives
-/// (`EEXIST` without one). It is the device's until the [`KeptName`] is dropped.
+/// The name and the number that a device gets in the namespace that it is about to
+/// move to. Nobody else there gets them until this is dropped.
+#[derive(Debug)]
+pub(super) struct KeptPlace {
+    _kept: KeptName,
+    /// [`NetIfaceEntry::ifname`] there.
+    pub(super) ifname: String,
+    /// [`NetIfaceEntry::ifindex`] there.
+    pub(super) ifindex: u32,
+}
+
+/// The place in namespace `net_ns_id` of the device `dev` that is about to move
+/// there: its name if that is free there, else what `pat` gives (`EEXIST` without
+/// one), and its number ([`index::reserve_for_move`]).
 #[inline(never)]
 pub(super) fn keep_in(
     net_ns_id: u64,
-    key: &str,
-    ifname: &str,
+    dev: &NetIfaceSnapshot,
     pat: Option<&str>,
-) -> Result<(KeptName, String), i32> {
+    new_ifindex: Option<u32>,
+) -> Result<KeptPlace, i32> {
     let typed = crate::registry().inner.lock();
     let g = IFACES.lock();
     let mut reserved = RESERVED.lock();
@@ -451,20 +474,21 @@ pub(super) fn keep_in(
         drivers: &typed,
         reserved: &reserved,
     };
-    let name = if held.in_use(net_ns_id, ifname) {
-        let pat = pat.ok_or(EEXIST)?;
-        check_new(pat)?;
-        held.valid_name(net_ns_id, pat)?
-    } else {
-        String::from(ifname)
-    };
+    let ifname = held.name_for(net_ns_id, &dev.ifname, pat)?;
+    let ifindex =
+        index::reserve_for_move(held.entries, &reserved, net_ns_id, dev.ifindex, new_ifindex)?;
     reserved.push(Reserved {
-        key: String::from(key),
+        key: dev.name.clone(),
         net_ns_id,
-        name: name.clone(),
+        name: ifname.clone(),
         requested: true,
+        ifindex: Some(ifindex),
     });
-    Ok((KeptName(String::from(key)), name))
+    Ok(KeptPlace {
+        _kept: KeptName(dev.name.clone()),
+        ifname,
+        ifindex,
+    })
 }
 
 /// The name part of `dev_change_name`: the device `key` of namespace `net_ns_id`
@@ -489,6 +513,7 @@ pub(super) fn rename(net_ns_id: u64, key: &str, want: &str) -> Result<KeptName, 
         net_ns_id,
         name: String::from(&*old),
         requested: true,
+        ifindex: None,
     });
     Ok(KeptName(String::from(key)))
 }
@@ -532,13 +557,30 @@ fn write_in(
 }
 
 /// What [`keep_in`] says for the registered device `key`, before anything is
-/// changed for the move.
-pub(crate) fn check_ifname_in(net_ns_id: u64, key: &str, pat: Option<&str>) -> Result<(), i32> {
+/// changed for the move. It takes no number.
+pub(crate) fn check_move(
+    net_ns_id: u64,
+    key: &str,
+    pat: Option<&str>,
+    new_ifindex: Option<u32>,
+) -> Result<(), i32> {
     let dev = super::lookup(key).ok_or(ENODEV)?;
     if dev.net_ns_id == net_ns_id {
         return Ok(());
     }
-    keep_in(net_ns_id, key, &dev.ifname, pat).map(drop)
+    let typed = crate::registry().inner.lock();
+    let g = IFACES.lock();
+    let reserved = RESERVED.lock();
+    let held = Held {
+        entries: g.as_deref().unwrap_or(&[]),
+        drivers: &typed,
+        reserved: &reserved,
+    };
+    held.name_for(net_ns_id, &dev.ifname, pat)?;
+    match new_ifindex {
+        Some(new) => index::dev_index_reserve(held.entries, &reserved, net_ns_id, new).map(drop),
+        None => Ok(()),
+    }
 }
 
 /// `default_device_exit_net`: what a device whose namespace ends takes for a name
@@ -712,11 +754,11 @@ mod tests {
                 let made = dev_get_by_name(NET, CARD).ok_or("the new device is not found")?;
                 let now = dev_get_by_name(0, CARD).ok_or("the card is gone")?;
                 if made.name == card.name
-                    || made.ifindex == card.ifindex
+                    || made.uid == card.uid
                     || *made.ifname != *CARD
                     || made.stats.name != CARD
                     || now.name != card.name
-                    || now.ifindex != card.ifindex
+                    || now.uid != card.uid
                 {
                     return Err("two devices of one name are not told apart");
                 }
@@ -758,29 +800,31 @@ mod tests {
             let card = dev_get_by_name(0, CARD).ok_or("no card")?;
             let there = dev_get_by_name(NET, CARD).ok_or("no dummy")?;
             let move_to = iface::dev_change_net_namespace_as;
-            if move_to(CARD, NET, None) != Err(EEXIST)
-                || move_to(CARD, NET, Some(CARD)) != Err(EEXIST)
-                || move_to(CARD, NET, Some("a/b")) != Err(EINVAL)
+            if move_to(CARD, NET, None, None) != Err(EEXIST)
+                || move_to(CARD, NET, Some(CARD), None) != Err(EEXIST)
+                || move_to(CARD, NET, Some("a/b"), None) != Err(EINVAL)
             {
                 return Err("a move to a taken name was not refused");
             }
-            if dev_get_by_name(0, CARD).map(|dev| dev.ifindex) != Some(card.ifindex) {
+            let now = dev_get_by_name(0, CARD);
+            if now.map(|dev| (dev.uid, dev.ifindex)) != Some((card.uid, card.ifindex)) {
                 return Err("a refused move changed the device");
             }
-            move_to(CARD, NET, Some("namemv%d")).map_err(|_| "a move with a template refused")?;
+            move_to(CARD, NET, Some("namemv%d"), None)
+                .map_err(|_| "a move with a template refused")?;
             let moved = dev_get_by_name(NET, "namemv0").ok_or("the template gave no name")?;
-            if moved.name != CARD || moved.ifindex != card.ifindex || moved.link_up {
+            if moved.name != CARD || moved.uid != card.uid || moved.link_up {
                 return Err("the moved device is another one");
             }
             if dev_get_by_name(0, CARD).is_some()
-                || dev_get_by_name(NET, CARD).map(|dev| dev.ifindex) != Some(there.ifindex)
+                || dev_get_by_name(NET, CARD).map(|dev| dev.uid) != Some(there.uid)
             {
                 return Err("the move touched a device of the name");
             }
             // The name is free here, so the template is not used.
-            move_to(CARD, 0, Some("nameback%d")).map_err(|_| "the move back failed")?;
-            let back = dev_get_by_name(0, "namemv0").map(|dev| dev.ifindex);
-            if back != Some(card.ifindex) {
+            move_to(CARD, 0, Some("nameback%d"), None).map_err(|_| "the move back failed")?;
+            let back = dev_get_by_name(0, "namemv0").map(|dev| dev.uid);
+            if back != Some(card.uid) {
                 return Err("a device with a free name lost it");
             }
             Ok(())

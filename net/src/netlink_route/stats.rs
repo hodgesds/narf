@@ -95,7 +95,7 @@ pub(super) fn fill(link: &LinkInfo, filter: u32, seq: u32, flags: u16) -> Vec<u8
         }
     }
     if wanted(IFLA_STATS_LINK_XSTATS_SLAVE) {
-        if let Some(stats) = link_ops::linkxstats_slave(&link.name, link.ifindex) {
+        if let Some(stats) = link_ops::linkxstats_slave(&link.name) {
             push_rtattr(&mut body, IFLA_STATS_LINK_XSTATS_SLAVE, &stats);
         }
     }

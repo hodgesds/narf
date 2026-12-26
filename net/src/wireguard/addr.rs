@@ -54,7 +54,8 @@ pub struct Endpoint {
     pub scope_id: u32,
     /// The cached local source address.
     pub src: Option<IpAddr>,
-    /// The cached egress interface of the source.
+    /// The cached egress interface of the source, by its number in the namespace of
+    /// the device's socket.
     pub src_ifindex: u32,
 }
 

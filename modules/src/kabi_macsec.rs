@@ -126,7 +126,7 @@ fn encode_rx_sc(w: &mut abi::Writer, sc: &m::RxSc) {
 fn encode_secy(w: &mut abi::Writer, y: &m::SecY) {
     w.pod(&macsec_abi::CSecYRec {
         sci: y.sci,
-        ifindex: y.ifindex,
+        ifindex: narf_net::iface::lookup_uid(y.uid).map_or(0, |dev| dev.ifindex),
         n_rx_sc: y.n_rx_sc,
         replay_window: y.replay_window,
         netdev_len: y.netdev.len() as u32,

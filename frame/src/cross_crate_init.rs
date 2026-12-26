@@ -222,6 +222,10 @@ fn install_proc_ext_hooks() {
         let nic = narf_net::iface::snapshot_by_sysfs_key(key)?;
         Some(net_iface_info(nic, &narf_wireless::registry::list()))
     });
+    narf_filesystem::sysfs::install_net_iflink_hook(|key| {
+        let nic = narf_net::iface::snapshot_by_sysfs_key(key)?;
+        Some(narf_net::netlink_route::link_ops::dev_get_iflink(&nic))
+    });
     // /sys/bus/pci/devices/<PF>/sriov_numvfs: resolve the function
     // to its netdev (the driver_info bus_info match the snapshot
     // hook above uses for pci_parent), in whatever network namespace it
@@ -576,8 +580,7 @@ fn install_procfs_net_hooks() {
             narf_net::bonding::bonding_sysfs_store(bond, attr, buf).map_err(bond_store_errno)
         },
         flags: |name| {
-            narf_net::iface::ifindex_of(name)
-                .map_or(0, |ifindex| narf_net::bonding::dev_flags(name, ifindex))
+            narf_net::iface::uid_of(name).map_or(0, |uid| narf_net::bonding::dev_flags(name, uid))
         },
         slave_attrs: narf_net::bonding::BOND_SLAVE_SYSFS_ATTRS,
         slave_show: narf_net::bonding::bonding_slave_sysfs_show,

@@ -516,9 +516,9 @@ fn tunnel(a: &mut Side, b: &mut Side) -> R {
 /// it; B's device was moved to init_net first, so it stays, without a
 /// socket, and cannot come up.
 fn teardown(a: &Side, b: &Side) -> R {
-    let (ia, ib) = (a.dev()?.ifindex, b.dev()?.ifindex);
+    let (ia, ib) = (a.dev()?.uid, b.dev()?.uid);
     crate::iface::dev_change_net_namespace(&b.wg, 0).map_err(|_| "move b")?;
-    if device::by_ifindex(ib).is_none() {
+    if device::by_uid(ib).is_none() {
         return Err("a namespace move destroyed the device");
     }
     if b.dev()?.creating_net() != Some(b.ns) {
@@ -526,7 +526,7 @@ fn teardown(a: &Side, b: &Side) -> R {
     }
     crate::release_network_namespace(a.ns);
     crate::release_network_namespace(b.ns);
-    if device::by_ifindex(ia).is_some() || crate::iface::lookup(&a.wg).is_some() {
+    if device::by_uid(ia).is_some() || crate::iface::lookup(&a.wg).is_some() {
         return Err("device outlived its namespace");
     }
     if b.dev()?.creating_net().is_some() {
@@ -535,7 +535,7 @@ fn teardown(a: &Side, b: &Side) -> R {
     if crate::iface::try_set_link_state(&b.wg, true).is_ok() {
         return Err("device without a socket namespace came up");
     }
-    if ip_link_del(0, &b.wg) != Some(0) || device::by_ifindex(ib).is_some() {
+    if ip_link_del(0, &b.wg) != Some(0) || device::by_uid(ib).is_some() {
         return Err("ip link del");
     }
     Ok(())
@@ -575,11 +575,12 @@ fn netlink(name: &str) -> R {
     let k3 = x25519_pub(&[0x33; 32]);
     let psk = [0x44; 32];
     let dev = device::by_name_in(0, name).ok_or("device")?;
+    let index = dev.snapshot().ifindex;
     let base = || SetDeviceBuilder::default().ifname(name);
 
     // Lookup errors (`lookup_interface`) and permissions.
     if set(0, SetDeviceBuilder::default().fwmark(1)) != Some(53)
-        || set(0, base().ifindex(dev.ifindex).fwmark(1)) != Some(53)
+        || set(0, base().ifindex(index).fwmark(1)) != Some(53)
         || set(0, SetDeviceBuilder::default().ifname("nowg0")) != Some(19)
         || set(0, SetDeviceBuilder::default().ifname("lo")) != Some(95)
     {
@@ -650,7 +651,7 @@ fn netlink(name: &str) -> R {
     let mut clamped = [0x30; 32];
     super::noise::clamp(&mut clamped);
     if d.ifname.as_deref() != Some(name)
-        || d.ifindex != Some(dev.ifindex)
+        || d.ifindex != Some(index)
         || d.listen_port != Some(40000)
         || d.fwmark != Some(0x77)
         || d.public_key != Some(own)

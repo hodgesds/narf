@@ -972,7 +972,7 @@ fn set_op(name: &str, driver: &dyn nic::NicControl, cmd: u32, b: &[u8]) -> nic::
                 let tx = dev
                     .tx_backpressure()
                     .map_or(0, |driver| driver.tx_queue_count());
-                crate::xps::netif_set_real_num_tx_queues(dev.ifindex, tx);
+                crate::xps::netif_set_real_num_tx_queues(dev.uid, tx);
             }
             Ok(())
         }
