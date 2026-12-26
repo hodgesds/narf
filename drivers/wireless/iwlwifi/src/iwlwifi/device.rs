@@ -43,7 +43,9 @@ pub struct Device {
     ap_host: ap::Host,
     p2p: p2p::Host,
     monitor: Box<monitor::Host>,
-    state: Mutex<State>,
+    // Keep the station state in its allocation when the device is
+    // published or unwrapped. State alone exceeds the 8 KiB frame budget.
+    state: Mutex<Box<State>>,
     control: Mutex<Option<Work>>,
     publication: AtomicBool,
     source: super::runtime::source::Fence,
@@ -365,7 +367,7 @@ impl Device {
             ap_host: ap::Host::new(),
             p2p: p2p::Host::new(),
             monitor: Box::new(monitor::Host::new(monitor_capable)),
-            state: Mutex::new(State {
+            state: Mutex::new(Box::new(State {
                 hardware: *hardware,
                 scan_uid: 0,
                 scheduled: None,
@@ -387,7 +389,7 @@ impl Device {
                 pending_next: core::array::from_fn(|_| None),
                 tx_progress: false,
                 mlme: None,
-            }),
+            })),
             control: Mutex::new(None),
             publication: AtomicBool::new(false),
             source,
@@ -894,7 +896,7 @@ impl Device {
         *slot = Some(Work::new(async move {
             let mut state = device.state.lock().await;
             if device.closing.load(Ordering::Acquire) {
-                let _ = device.close_locked(&mut state).await;
+                let _ = crate::future_heap::build(|| device.close_locked(&mut state)).await;
             }
         }));
     }
@@ -1146,7 +1148,7 @@ impl Device {
             ap,
             ap_probes,
             ..
-        } = &mut *state;
+        } = state.as_mut();
         hardware.retire_transmits();
         self.ftm_receive(hardware);
         if let Some(ap) = ap {
@@ -1482,7 +1484,7 @@ impl Device {
                     eapol,
                     scheduled,
                     ..
-                } = &mut *state;
+                } = state.as_mut();
                 if let Some(connection) = connection {
                     connection.set_scheduled_scan_busy(scheduled.is_some());
                     for _ in 0..16 {
@@ -2760,7 +2762,7 @@ impl WirelessNetIface for Device {
                 beacons,
                 scan_seen,
                 ..
-            } = &mut *state;
+            } = state.as_mut();
             scan_seen.clear();
             let version = hw.version(1, 0xd).ok_or(WirelessError::NotSupported)?.0;
             let mut result: Vec<BssInfo> = Vec::new();

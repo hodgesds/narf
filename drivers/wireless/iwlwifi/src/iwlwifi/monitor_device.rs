@@ -274,7 +274,7 @@ impl Device {
         }
         let State {
             hardware, monitor, ..
-        } = &mut *state;
+        } = state.as_mut();
         if hardware.poll().is_err() {
             self.monitor.refused.store(true, Ordering::Release);
             drop(state);

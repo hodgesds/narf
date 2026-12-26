@@ -8,7 +8,7 @@
 use super::{power, Owner};
 #[cfg(feature = "module")]
 use crate::iwlwifi::module::kernel::*;
-use alloc::{format, string::String, sync::Arc};
+use alloc::{boxed::Box, format, string::String, sync::Arc};
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_wireless::reg::RegulatoryDomain;
 
@@ -68,7 +68,9 @@ impl Fence {
 }
 pub(in crate::iwlwifi) struct Plan {
     pub(super) fence: Arc<Fence>,
-    prepared: power::Prepared,
+    // The MLME state is nearly 4 KiB. Keep it in one allocation across
+    // preparation, the caller's poll and the eventual firmware commands.
+    prepared: Box<power::Prepared>,
 }
 impl Plan {
     pub(in crate::iwlwifi) fn new(
@@ -77,7 +79,7 @@ impl Plan {
         channel: u8,
         domain: &RegulatoryDomain,
     ) -> Result<Self, &'static str> {
-        let prepared = power::prepare_for(source, own, channel, power::Emission::P2pDevice)?;
+        let prepared = power::parse_retained(source, own, channel, power::Emission::P2pDevice)?;
         let planned = prepared.host_ceiling(domain)?;
         let (cap, maximum, gain) = prepared.ap_source();
         let fence = Arc::new(Fence {

@@ -129,7 +129,7 @@ impl Device {
             self.prepare_pending(&mut state, &req, domain.as_ref())
                 .await?;
         }
-        let State { mlme, hardware, .. } = &mut *state;
+        let State { mlme, hardware, .. } = state.as_mut();
         let pending = mlme.as_mut().ok_or(WirelessError::HardwareError)?;
         pending.done = false;
         let result =
@@ -417,7 +417,7 @@ impl Device {
                 return Err(WirelessError::InvalidArgs);
             }
             if tx {
-                let State { mlme, hardware, .. } = &mut *state;
+                let State { mlme, hardware, .. } = state.as_mut();
                 if let Some(pending) = mlme.as_mut() {
                     pending.prepared.send_leave(hardware, &frame).await;
                 }
