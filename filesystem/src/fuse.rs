@@ -495,6 +495,7 @@ pub const FATTR_ATIME: u32 = 1 << 4;
 pub const FATTR_MTIME: u32 = 1 << 5;
 /// `fh` is the open file that the change was made through.
 pub const FATTR_FH: u32 = 1 << 6;
+/// The time is the current one: the server takes it from its own clock.
 pub const FATTR_ATIME_NOW: u32 = 1 << 7;
 pub const FATTR_MTIME_NOW: u32 = 1 << 8;
 pub const FATTR_LOCKOWNER: u32 = 1 << 9;

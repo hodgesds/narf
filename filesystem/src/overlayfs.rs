@@ -26,8 +26,8 @@ use crate::overlay_redirect::{parse_redirect, Redirect, REDIRECT_MAX};
 pub use crate::overlay_redirect::{OverlayOpts, OverlayRequest, RedirectMode};
 use crate::{
     AclType, DirEntry, DirOps, FileAttr, FileOps, FileType, FsError, FsFuture, FsInstance,
-    FsIoctlReply, FsMappingRange, FsStatx, InodeAttrs, InodeKey, NewDirAttrs, Stat, WallNs,
-    FS_PRIVILEGED_FL,
+    FsIoctlReply, FsMappingRange, FsStatx, InodeAttrs, InodeKey, NewDirAttrs, NewTimes, Stat,
+    StatSync, WallNs, FS_PRIVILEGED_FL,
 };
 
 /// Prefix used by NARF's backing-store whiteout representation.
@@ -2155,7 +2155,6 @@ fn lower_key(key: InodeKey, layer_dev: u64) -> InodeKey {
 /// The key of the file that shows `lower`, with the name `name` in the directory
 /// `dir` of an overlay. A copy-up breaks the hard links of a lower file, so each
 /// of its names is an inode of its own from the start (`ovl_hash_bylower`).
-/// LINUX-GAP: a FUSE layer does not say here that a file has several names.
 fn split_key(dir: InodeKey, name: &str, lower: &dyn FileOps) -> InodeKey {
     const SPLIT: u64 = 1 << 62;
     let attrs = lower.inode_attrs();
@@ -2440,6 +2439,21 @@ impl DirOps for OverlayDir {
         self.top_dir().map_or(0, |dir| dir.dir_mtime_ns())
     }
 
+    // `ovl_getattr` asks the real inode with `vfs_getattr`.
+    fn dir_attrs_due(&self, mask: u32, sync: StatSync) -> bool {
+        self.top_dir()
+            .is_some_and(|dir| dir.dir_attrs_due(mask, sync))
+    }
+
+    fn refresh_mode<'a>(&'a self) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            match self.top_dir() {
+                Some(dir) => dir.refresh_mode().await,
+                None => Ok(()),
+            }
+        })
+    }
+
     /// `ovl_copyflags` from the real inode.
     fn dir_inode_flags(&self) -> u32 {
         self.top_dir().map_or(0, |dir| dir.dir_inode_flags())
@@ -2454,6 +2468,14 @@ impl DirOps for OverlayDir {
             let upper = self.upper.ensure().await?;
             self.mount.access.own(upper.dir_owners())?;
             upper.set_dir_times_async(atime_ns, mtime_ns).await
+        })
+    }
+
+    fn set_new_dir_times<'a>(&'a self, times: NewTimes) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let upper = self.upper.ensure().await?;
+            self.mount.access.own(upper.dir_owners())?;
+            upper.set_new_dir_times(times).await
         })
     }
 
@@ -3311,18 +3333,6 @@ impl FileOps for OverlayFile {
         }
     }
 
-    /// `ovl_getattr` asks the file below.
-    fn refresh_attrs<'a>(&'a self, flags: u32) -> Option<FsFuture<'a, ()>> {
-        let inode = self.inode();
-        inode.refresh_attrs(flags)?;
-        Some(Box::pin(async move {
-            match inode.refresh_attrs(flags) {
-                Some(refresh) => refresh.await,
-                None => Ok(()),
-            }
-        }))
-    }
-
     fn stat_async<'a>(&'a self) -> FsFuture<'a, Stat> {
         Box::pin(async move {
             let Some(stub) = self.stub() else {
@@ -3372,6 +3382,29 @@ impl FileOps for OverlayFile {
         Box::pin(async move {
             let upper = self.ensure_copied_up().await?;
             upper.set_times_async(atime_ns, mtime_ns).await
+        })
+    }
+
+    fn set_new_times<'a>(&'a self, times: NewTimes) -> FsFuture<'a, ()> {
+        Box::pin(async move { self.ensure_copied_up().await?.set_new_times(times).await })
+    }
+
+    // `ovl_getattr`: of the real inode, and of the lower one as well where that
+    // has the data.
+    fn attrs_due(&self, mask: u32, sync: StatSync) -> bool {
+        match self.stub() {
+            Some(stub) => stub.attrs_due(mask, sync) || self.lower.attrs_due(mask, sync),
+            None => self.active().attrs_due(mask, sync),
+        }
+    }
+
+    fn refresh_attrs<'a>(&'a self) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let Some(stub) = self.stub() else {
+                return self.active().refresh_attrs().await;
+            };
+            self.lower.refresh_attrs().await?;
+            stub.refresh_attrs().await
         })
     }
 
@@ -3469,6 +3502,10 @@ impl FileOps for OverlayFile {
 
     fn seek<'a>(&'a self, offset: u64, whence: u32) -> FsFuture<'a, u64> {
         Box::pin(async move { self.active().seek(offset, whence).await })
+    }
+
+    fn seek_end<'a>(&'a self) -> FsFuture<'a, u64> {
+        Box::pin(async move { self.active().seek_end().await })
     }
 
     fn bmap<'a>(&'a self, block: u64, block_size: u32) -> FsFuture<'a, u64> {

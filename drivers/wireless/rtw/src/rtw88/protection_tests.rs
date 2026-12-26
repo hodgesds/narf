@@ -40,19 +40,21 @@ fn setup<F: Fixture>(protected: bool, mode: u8) -> Result<Qualified<F>, &'static
     let f = F::make(protected, 255, true, true)?;
     let mut bases = Vec::new();
     if mode > 0 {
-        let cap = Cap::bootstrap();
+        let cap =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         f.stage_ba(super::rx_ba_tests::record(&f)?, cap)
             .map_err(|_| "X base R")?;
         bases.push(cap);
     }
     if mode > 1 {
-        let cap = Cap::bootstrap();
+        let cap =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         f.peer().lock().tx_ba_window = Some(64);
         f.stage_tx(super::tx_ba_tests::record(&f)?, cap)
             .map_err(|_| "X base T")?;
         bases.push(cap);
     }
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     f.stage_rts(record(&f)?, cap, true)
         .map_err(|_| "distinct synthetic X qualification")?;
     Ok((f, cap, bases))
@@ -211,14 +213,24 @@ pub(super) fn assets_and_old_profiles<F: Fixture>() -> Result<(), &'static str> 
             11 => b.truncate(127),
             _ => {}
         };
-        if f.stage_rts(b, Cap::bootstrap(), case != 12).is_ok() {
+        if f.stage_rts(
+            b,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            case != 12,
+        )
+        .is_ok()
+        {
             return Err("invalid/unsigned X record granted native RTS");
         }
     }
     let mut b = record(&f)?;
     b[70..72].copy_from_slice(&256u16.to_le_bytes());
-    f.stage_rts(b, Cap::bootstrap(), true)
-        .map_err(|_| "X malformed refusal not retryable")?;
+    f.stage_rts(
+        b,
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        true,
+    )
+    .map_err(|_| "X malformed refusal not retryable")?;
     ht::join(&f)?;
     if f.device().set_rts_threshold(255) != Err(narf_wireless::EOPNOTSUPP)
         || f.device().rts_threshold() != Some(u32::MAX)
@@ -238,20 +250,39 @@ pub(super) fn assets_and_old_profiles<F: Fixture>() -> Result<(), &'static str> 
     for at in [60, 62, 64] {
         rb[at..at + 2].copy_from_slice(&76i16.to_le_bytes());
     }
-    f.stage_ba(rb, Cap::bootstrap())
-        .map_err(|_| "X prior high-peak R")?;
-    if f.stage_rts(old, Cap::bootstrap(), true).is_ok() {
+    f.stage_ba(
+        rb,
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+    )
+    .map_err(|_| "X prior high-peak R")?;
+    if f.stage_rts(
+        old,
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        true,
+    )
+    .is_ok()
+    {
         return Err("H-only X asset also granted changed R program");
     }
     let mut narrowed = record(&f)?;
     narrowed[58..60].copy_from_slice(&68i16.to_le_bytes());
-    if f.stage_rts(narrowed, Cap::bootstrap(), true).is_ok() {
+    if f.stage_rts(
+        narrowed,
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        true,
+    )
+    .is_ok()
+    {
         return Err("X ceiling ignored prior automatic-BA peak");
     }
     drop(f);
     let f = F::make(false, 255, true, true)?;
-    f.stage_rts(record(&f)?, Cap::bootstrap(), true)
-        .map_err(|_| "X actual response-rate fixture")?;
+    f.stage_rts(
+        record(&f)?,
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        true,
+    )
+    .map_err(|_| "X actual response-rate fixture")?;
     f.peer().lock().response_rates = Some(vec![0x82, 12, 24]);
     ht::join(&f)?;
     if f.device().rts_threshold().is_some()

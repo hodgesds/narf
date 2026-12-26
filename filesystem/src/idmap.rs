@@ -41,8 +41,8 @@ use crate::{
     FileOps, FileType, FsDqBlk, FsDqInfo, FsError, FsFuture, FsInstance, FsIoctlReply,
     FsMappingRange, FsQuotaInherit, FsStat, FsStatx, InodeAttrs, InodeKey, InstallFdError,
     IoctlContext, MessageOps, MmapBacking, MmapLifetime, MmapVmFlags, ModeCheck, NewDirAttrs,
-    OpenedFile, PrivatePfnMap, QuotaKind, ReadOptions, ReaddirEntry, RemoteMm, ReservedFd,
-    ServedCreate, Stat, UserIo, WallNs,
+    NewTimes, OpenedFile, PrivatePfnMap, QuotaKind, ReadOptions, ReaddirEntry, RemoteMm,
+    ReservedFd, ServedCreate, Stat, StatSync, UserIo, WallNs,
 };
 
 /// `INVALID_UID` / `INVALID_GID`: the owner of an inode whose own id has no
@@ -339,12 +339,16 @@ impl DirOps for IdmappedDir {
         self.inner.mode_check()
     }
 
+    fn dir_attrs_due(&self, mask: u32, sync: StatSync) -> bool {
+        self.inner.dir_attrs_due(mask, sync)
+    }
+
     fn refresh_mode<'a>(&'a self) -> FsFuture<'a, ()> {
         self.inner.refresh_mode()
     }
 
-    fn refresh_attrs<'a>(&'a self, flags: u32) -> Option<FsFuture<'a, ()>> {
-        self.inner.refresh_attrs(flags)
+    fn dir_allow_utime(&self) -> u16 {
+        self.inner.dir_allow_utime()
     }
 
     fn dir_access<'a>(&'a self, mask: u32, real_ids: bool) -> FsFuture<'a, ()> {
@@ -471,10 +475,10 @@ impl DirOps for IdmappedDir {
         })
     }
 
-    fn touch_dir_times<'a>(&'a self, now: WallNs) -> FsFuture<'a, ()> {
+    fn set_new_dir_times<'a>(&'a self, times: NewTimes) -> FsFuture<'a, ()> {
         Box::pin(async move {
             self.map.check_owned(self.inner.dir_owners())?;
-            self.inner.touch_dir_times(now).await
+            self.inner.set_new_dir_times(times).await
         })
     }
 
@@ -913,6 +917,25 @@ impl FileOps for IdmappedFile {
         })
     }
 
+    fn set_new_times<'a>(&'a self, times: NewTimes) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            self.map.check_owned(self.inner.owners())?;
+            self.inner.set_new_times(times).await
+        })
+    }
+
+    fn attrs_due(&self, mask: u32, sync: StatSync) -> bool {
+        self.inner.attrs_due(mask, sync)
+    }
+
+    fn refresh_attrs<'a>(&'a self) -> FsFuture<'a, ()> {
+        self.inner.refresh_attrs()
+    }
+
+    fn allow_utime(&self) -> u16 {
+        self.inner.allow_utime()
+    }
+
     fn ino(&self) -> u64 {
         self.inner.ino()
     }
@@ -927,10 +950,6 @@ impl FileOps for IdmappedFile {
 
     fn show_fdinfo(&self, out: &mut alloc::string::String) {
         self.inner.show_fdinfo(out)
-    }
-
-    fn refresh_attrs<'a>(&'a self, flags: u32) -> Option<FsFuture<'a, ()>> {
-        self.inner.refresh_attrs(flags)
     }
 
     fn refresh_mode<'a>(&'a self) -> Option<FsFuture<'a, ()>> {
@@ -1094,6 +1113,10 @@ impl FileOps for IdmappedFile {
 
     fn seek<'a>(&'a self, offset: u64, whence: u32) -> FsFuture<'a, u64> {
         self.inner.seek(offset, whence)
+    }
+
+    fn seek_end<'a>(&'a self) -> FsFuture<'a, u64> {
+        self.inner.seek_end()
     }
 
     fn llseek(&self, offset: i64, whence: u32) -> Option<Result<u64, i64>> {
@@ -1531,13 +1554,6 @@ impl FileOps for IdmappedFile {
 
     fn kills_suidgid(&self) -> bool {
         self.inner.kills_suidgid()
-    }
-
-    fn touch_times<'a>(&'a self, now: WallNs) -> FsFuture<'a, ()> {
-        Box::pin(async move {
-            self.map.check_owned(self.inner.owners())?;
-            self.inner.touch_times(now).await
-        })
     }
 
     fn user_io(&self) -> Option<&dyn UserIo> {

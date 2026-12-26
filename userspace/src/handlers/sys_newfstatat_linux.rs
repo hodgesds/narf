@@ -77,7 +77,7 @@ pub(crate) fn sys_newfstatat_linux(ctx: &mut dyn TrapContext) {
         let ops = fd::with_table(task, |t| t.get(dirfd as u32).map(|e| e.ops.clone()));
         // As in `sys_fstat_linux`.
         if let Some(Some(ops)) = &ops {
-            if let Err(errno) = attr_permission(&**ops) {
+            if let Err(errno) = getattr(&**ops, StatRequest::STAT) {
                 ctx.set_return(errno_ret(errno));
                 return;
             }
@@ -126,6 +126,7 @@ pub(crate) fn sys_newfstatat_linux(ctx: &mut dyn TrapContext) {
     // symlink itself" — don't follow the final component. Without it,
     // fstatat follows like plain stat.
     let follow_final = flags & linux_compat::AT_SYMLINK_NOFOLLOW == 0;
+    let request = StatRequest::new(narf_filesystem::STATX_BASIC_STATS, flags);
 
     if empty {
         // dirfd >= 0 was handled above. What is left is AT_EMPTY_PATH with a
@@ -134,7 +135,7 @@ pub(crate) fn sys_newfstatat_linux(ctx: &mut dyn TrapContext) {
         // other negative value is `path_init`'s fdget failure.
         if dirfd == linux_compat::AT_FDCWD {
             let start = WalkStart::cwd(current_task_id());
-            stat_linux_path(ctx, ".", start, stat_out, follow_final);
+            stat_linux_path(ctx, ".", start, stat_out, follow_final, request);
         } else {
             ctx.set_return(errno_ret(EBADF));
         }
@@ -172,5 +173,5 @@ pub(crate) fn sys_newfstatat_linux(ctx: &mut dyn TrapContext) {
     // `newfstatat(AT_FDCWD, "/missing", NULL, 0)` is -ENOENT. (This file
     // carried a LINUX-GAP saying the opposite until the shared helper was
     // reordered.)
-    stat_linux_path(ctx, &effective, start, stat_out, follow_final);
+    stat_linux_path(ctx, &effective, start, stat_out, follow_final, request);
 }

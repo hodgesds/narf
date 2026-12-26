@@ -66,7 +66,8 @@ impl Io for Fake {
 fn engine(profile: Profile) -> Engine<Fake> {
     Engine {
         io: Fake::new(profile),
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         profile,
     }
 }

@@ -2994,7 +2994,7 @@ impl<B: Backend> Session<B> {
         let mut ap_associated = false;
         let mut installed_ptk = false;
         let mut protect_teardown = false;
-        let result = async {
+        let result = crate::future_heap::build(|| async {
             if setup {
                 self.stage(Stage::ScanSetup);
                 self.scan_setup(info).await?;
@@ -3574,7 +3574,7 @@ impl<B: Backend> Session<B> {
 
             self.check_station_tx()?;
             Ok(aid)
-        }
+        })
         .await;
 
         match result {

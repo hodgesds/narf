@@ -498,7 +498,8 @@ mod tests {
             Ok(ring) => ring,
             Err(_) => return TestResult::Fail("model DMA allocation"),
         };
-        let authority = Cap::<BusDeviceCap, Write>::bootstrap();
+        let authority = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         ring.bind_authority(authority);
         ring.start();
         for _ in 0..COUNT - 1 {
@@ -642,7 +643,10 @@ mod tests {
             Ok(ring) => ring,
             Err(_) => return TestResult::Fail("model DMA allocation"),
         };
-        ring.bind_authority(Cap::<BusDeviceCap, Write>::bootstrap());
+        ring.bind_authority(
+            Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
+        );
         ring.start();
         let reply = [0x8000_0000, 0, 0x0400_2002, 0x1234_5678];
         for kind in [1u32, 2, 3, 5] {

@@ -205,7 +205,7 @@ fn exchange(fd: u64, req: &[u8]) -> Result<alloc::vec::Vec<alloc::vec::Vec<u8>>,
     )?;
     let mut out = alloc::vec::Vec::new();
     for _ in 0..512 {
-        let mut buf = [0u8; 8192];
+        let mut buf = alloc::vec![0u8; 8192];
         let n = match sys(
             Syscall::SocketRecv,
             a3(fd, buf.as_mut_ptr() as u64, buf.len() as u64, MSG_DONTWAIT),
@@ -825,7 +825,7 @@ fn smoke_abi_netns_lo_route_on_lo_stays_in_namespace() -> TestResult {
                     prefix_len: 24,
                 },
                 "lo",
-                RT_TABLE_MAIN,
+                narf_net::route::TABLE_MAIN,
             );
         }
         expect(

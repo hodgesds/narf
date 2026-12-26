@@ -684,6 +684,10 @@ pub(crate) fn report_allocation_failure(size: usize, align: usize) {
         &mut buf,
         format_args!("frame: heap allocation of {size} bytes (align {align}) failed\n"),
     );
+    let domain = narf_lib::assert::current_domain();
+    if crate::slab::domain::enabled() && crate::slab::domain::has_own_slab(domain) {
+        let _ = crate::slab::domain::write_quota(&mut buf, domain);
+    }
     let _ = write_free_state(&mut buf);
     let _ = fmt::Write::write_str(&mut buf, "\n");
     console_write(&buf.bytes[..buf.len]);
@@ -1199,6 +1203,15 @@ struct HotplugRange {
 
 static HOTPLUG_RANGES: IrqSafeSpinLock<Vec<HotplugRange>> = IrqSafeSpinLock::new(Vec::new());
 static BOOT_MEMORY_RANGES: IrqSafeSpinLock<Vec<(u64, u64)>> = IrqSafeSpinLock::new(Vec::new());
+
+/// Boot usable-RAM ranges `(start, len)` as donated to the
+/// allocator — the e820 usable entries a kexec loader stamps
+/// into the next kernel's zero page (#4274). Reserved/NVS
+/// ranges are not recorded here; the loader adds the low
+/// reserved hole itself.
+pub fn boot_memory_ranges() -> Vec<(u64, u64)> {
+    BOOT_MEMORY_RANGES.lock().clone()
+}
 /// Known RAM, including kernel/ACPI ranges never donated to the allocator.
 static BOOT_KNOWN_RAM: IrqSafeSpinLock<Vec<(u64, u64)>> = IrqSafeSpinLock::new(Vec::new());
 static BOOT_KNOWN_RAM_SET: AtomicBool = AtomicBool::new(false);

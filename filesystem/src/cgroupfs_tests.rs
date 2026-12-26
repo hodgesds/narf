@@ -1683,7 +1683,9 @@ fn smoke_cgroup_uncharge_is_allocation_free() -> TestResult {
             return TestResult::Fail("setup charge was denied");
         }
         let charged = read_current(cg);
-        let cap: Cap<HeapAuthority, Grant> = Cap::<HeapAuthority, Grant>::bootstrap();
+        let cap: Cap<HeapAuthority, Grant> =
+            Cap::<HeapAuthority, Grant>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
         if install_heap_backend(&cap, &UNCHARGE_COUNTING_HEAP).is_err() {
             let _ = memory::charge_hook_for_test(pid, -4096);
             task_exited(pid);

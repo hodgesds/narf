@@ -13,9 +13,10 @@ fn smoke_realtek_revoked_pci_authority_never_enters_control_operation() -> TestR
     // intact. The callback is the exact seam used for map/power/EFUSE and
     // each native firmware read/write, with no hardware in this fixture.
     // Fresh live BusDevice/Write fixture cap, minted via the safe
-    // `Cap::bootstrap` path (SEC-B5, #1293: `Cap::mint` is
+    // `Cap::bootstrap_with` path (SEC-B5, #1293: `Cap::mint` is
     // crate-private to `capabilities/`).
-    let cap: Cap<BusDeviceCap, Write> = Cap::bootstrap();
+    let cap: Cap<BusDeviceCap, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let calls = Cell::new(0);
     if invoke(&cap, || calls.set(calls.get() + 1)).is_err() || calls.get() != 1 {
         return TestResult::Fail("live PCI control operation not executed");

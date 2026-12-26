@@ -162,7 +162,8 @@ pub fn init() {
     // Ensure the bus is initialised before we mint a topic on it.
     narf_event_bus::init();
 
-    let reg: Cap<TopicRegistry, Write> = Cap::bootstrap();
+    let reg: Cap<TopicRegistry, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     match create_topic::<NotifyEvent>(&reg, TOPIC, CAPACITY) {
         Ok((_id, publisher)) => {
             *PUBLISHER.lock() = Some(publisher);

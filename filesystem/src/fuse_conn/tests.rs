@@ -333,12 +333,13 @@ fn smoke_fs_fuse_names_and_attributes_hold() -> TestResult {
         asked(1, "a missing name that holds was asked for again")?;
         serve(&conn, again.stat_async(), &server)?.map_err(|_| "stat failed")?;
         check(
-            getattrs.get() == 0 && again.refresh_attrs(AT_STATX_FORCE_SYNC).is_some(),
+            getattrs.get() == 0 && again.attrs_due(STATX_BASIC_STATS, StatSync::Force),
             "attributes that hold were asked for, or not even where statx wants it",
         )?;
         let node = conn.ilookup(2).map_err(|_| "no inode")?;
         node.outdate(STATX_ATIME);
-        let after_read = again.refresh_mode().is_none() && again.refresh_attrs(0).is_some();
+        let after_read =
+            again.refresh_mode().is_none() && again.attrs_due(STATX_BASIC_STATS, StatSync::AsStat);
         node.known.lock().stale = 0;
         drop(node);
         check(
@@ -1132,7 +1133,7 @@ fn smoke_fs_fuse_mapped_stores_reach_the_server() -> TestResult {
                     attr: node_attr(2, S_IFREG | 0o644),
                     ..Default::default()
                 }))),
-                false => (header.opcode == FuseOpcode::Flush as u32).then(|| Err(38)),
+                false => (header.opcode == FuseOpcode::Flush as u32).then_some(Err(38)),
             }
         };
         let cut = serve(&conn, cut, &server)?;

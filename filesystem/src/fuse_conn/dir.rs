@@ -181,7 +181,7 @@ impl FuseDir {
             if caches {
                 if offset == 0
                     && self.conn.has(FuseInitFlag::AutoInvalData)
-                    && inode.outdated(STATX_MTIME, 0)
+                    && inode.outdated(STATX_MTIME, crate::StatSync::AsStat)
                 {
                     inode.getattr(None).await?;
                 }

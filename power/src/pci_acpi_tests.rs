@@ -166,7 +166,8 @@ fn smoke_power_acpi_pci_endpoint_companion_arms_its_own_gpe() -> TestResult {
     let _ = model.taken();
     // PciDevPm: pci_pm_init then pci_acpi_setup (wakeup-capable, wake
     // disabled: enable_count 0, so no firmware call).
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let writes = Arc::new(IrqSafeSpinLock::new(Vec::new()));
     let io: Arc<dyn PciSleepIo> = Arc::new(Io(IrqSafeSpinLock::new(0), writes.clone()));
     let dev = PciDevPm::with_io(cap, *p.device(), io, Some(p.clone()), true);
@@ -258,7 +259,8 @@ fn smoke_power_acpi_pci_d3cold_through_the_platform() -> TestResult {
     if !p.power_manageable() {
         return TestResult::Fail("_PS0 / _PR0 make the companion power-manageable");
     }
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let writes = Arc::new(IrqSafeSpinLock::new(Vec::new()));
     // PME from D0, D3hot and D3cold.
     struct Pme(IrqSafeSpinLock<u16>, Arc<IrqSafeSpinLock<Vec<u16>>>);
@@ -434,7 +436,11 @@ fn smoke_power_acpi_pci_platform_waits_for_the_power_grant() -> TestResult {
     use crate::pci_pm::PciState;
     let saved = crate::pci_wake::AUTHORITY.lock().take();
     let before = pending_count();
-    let p = DeferredAcpiPciPlatform::new(Cap::<BusDeviceCap, Write>::bootstrap(), device(9, 0));
+    let p = DeferredAcpiPciPlatform::new(
+        Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
+        device(9, 0),
+    );
     let r = if p.resolved()
         || pending_count() != before + 1
         || p.set_wakeup(true) != 0

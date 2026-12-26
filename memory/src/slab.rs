@@ -1052,10 +1052,10 @@ pub fn alloc(layout: Layout) -> Result<NonNull<u8>, SlabError> {
         return Err(SlabError::LayoutUnsupported);
     }
 
-    // Slice 2 of #4165: with `domain_slab` on, an allocation made in the scope
-    // of a domain that has a slab of its own (`has_own_slab`) is served from
-    // its pages, with its quota charged and no shared-heap fallback. One
-    // relaxed load when the flag is off.
+    // Slice 2 of #4165: with `domain_slab` on, an allocation made inside the
+    // scope of a domain that has its own slab is served from that domain's
+    // pages, with its quota charged and no shared-heap fallback. One relaxed
+    // load when the flag is off.
     if domain::enabled() {
         let dom = narf_lib::assert::current_domain();
         if domain::has_own_slab(dom) {
@@ -1175,10 +1175,9 @@ pub fn try_alloc_atomic(layout: Layout) -> Option<NonNull<u8>> {
     if layout.align() > PAGE_SIZE_USIZE {
         return None;
     }
-    // Domain slab has no magazines yet, so there is no lock-free atomic path in
-    // the scope of a domain with a slab of its own; refuse rather than serve a
-    // shared block that would silently break segregation. Callers defer to
-    // sleepable.
+    // Domain slab has no magazines yet, so there is no lock-free atomic
+    // path inside a domain scope; refuse rather than serve a shared block
+    // that would silently break segregation. Callers defer to sleepable.
     if domain::enabled() && domain::has_own_slab(narf_lib::assert::current_domain()) {
         return None;
     }

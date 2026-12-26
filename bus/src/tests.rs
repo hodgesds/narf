@@ -548,7 +548,8 @@ fn smoke_bus_acpi_notify_dispatch() -> TestResult {
     acpi_notify::init();
 
     // Mint a registry-read cap for the subscriber path.
-    let reg_r: Cap<TopicRegistry, Read> = Cap::bootstrap();
+    let reg_r: Cap<TopicRegistry, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let mut sub = match acpi_notify::subscribe(&reg_r) {
         Ok(s) => s,
         Err(_) => return TestResult::Fail("subscribe failed on live cap"),
@@ -1673,7 +1674,8 @@ fn smoke_pci_express_parent_link_control_uses_current_child_authority() -> TestR
         cfg_phys: narf_memory::PhysAddr::new(child_cfg.phys),
     };
     crate::registry::install(alloc::vec![parent, child]);
-    let cap = Cap::<crate::BusDeviceCap, Read>::bootstrap();
+    let cap = Cap::<crate::BusDeviceCap, Read>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     if parent_link_control(&cap, &child) != Ok(Some(0x42)) || parent_cfg.read32(0x90) != 0x1234_0042
     {
         return TestResult::Fail("parent Link Control missing or read changed shared policy");
@@ -2222,7 +2224,8 @@ fn smoke_pci_read_command_revoked_cap_rejected() -> TestResult {
     use crate::pci::{read_command, PciError};
     use crate::registry::BusDeviceCap;
     use narf_capabilities::{Cap, Write};
-    let cap: Cap<BusDeviceCap, Write> = Cap::bootstrap();
+    let cap: Cap<BusDeviceCap, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     cap.revoke();
     let pcie = PcieAddr::new(0, 0, 0, 0);
     let dev = BusDevice {
@@ -2272,7 +2275,8 @@ fn smoke_hotplug_register_rejects_revoked_authority() -> TestResult {
         fn on_event(&self, _: HotplugEvent) {}
     }
 
-    let auth: Cap<BusRegistryCap, Grant> = Cap::bootstrap();
+    let auth: Cap<BusRegistryCap, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     auth.revoke();
     match register_listener(&auth, Arc::new(NoOp)) {
         Err(HotplugError::AuthorityRevoked) => TestResult::Pass,
@@ -2317,7 +2321,8 @@ fn smoke_hotplug_dispatch_fans_out_to_listeners() -> TestResult {
     ATTACH_HITS.store(0, Ordering::Relaxed);
     DETACH_HITS.store(0, Ordering::Relaxed);
 
-    let auth: Cap<BusRegistryCap, Grant> = Cap::bootstrap();
+    let auth: Cap<BusRegistryCap, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if register_listener(&auth, Arc::new(Counter)).is_err() {
         return TestResult::Fail("register failed on live authority");
     }
@@ -2886,7 +2891,8 @@ fn smoke_recovery_with_flr_reset_arm() -> TestResult {
         }
     }
 
-    let cap: Cap<BusDeviceCap, Write> = Cap::bootstrap();
+    let cap: Cap<BusDeviceCap, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let bdf = BusAddr::Pcie(PcieAddr::new(0, 7, 8, 0));
 
     // CanRecover: reset arm never runs, so an empty device table is
@@ -4122,7 +4128,8 @@ fn smoke_msi_programmed_data_is_independent_of_cpu_vector() -> TestResult {
         cfg.write32(0x34, 0x80);
         cfg.write32(0x80, (if wide { 0x0080_0000 } else { 0 }) | 0x05);
         let device = fake_pcie(0x7fa9, 0, 0x17cb, 0x1103, 0x028000, cfg.phys);
-        let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+        let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let mut msi = enable_msi(&cap, &device, 1).expect("discover synthetic MSI");
         let addr = if wide { 0x1_fee0_0000 } else { 0xfee0_0000 };
         // A remapping entry index need not equal the allocated CPU vector

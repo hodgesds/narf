@@ -3871,14 +3871,16 @@ type RetainedMountIdentity = (Option<u64>, bool);
 /// What a path stat learns of the object it lands on besides the metadata.
 #[derive(Default)]
 struct StatLanding {
-    /// The metadata is for a caller of stat(2), so what a file shows is
-    /// brought up to date first ([`update_attributes`]), with these `AT_STATX_*`
-    /// flags.
-    getattr: Option<u32>,
+    /// The metadata is for a stat that asks for this, so a server is asked first
+    /// where what is shown may be out of date ([`update_attributes`]).
+    getattr: Option<StatRequest>,
     mount: Option<RetainedMountIdentity>,
     /// The filesystem does not admit the caller. The object is there all the
     /// same: only `vfs_getattr` asks this, not the lookup.
     refused: bool,
+    /// What `vfs_getattr` failed with otherwise, after the lookup, as a positive
+    /// errno.
+    failed: Option<i64>,
 }
 
 /// On failure, the error the path's lookup failed with (Linux
@@ -3898,10 +3900,10 @@ fn stat_ino_path_dir_aware_ext(
 fn stat_path_landing(
     path: &str,
     follow_final: bool,
-    flags: u32,
+    request: StatRequest,
 ) -> Result<(PathStat, StatLanding), narf_filesystem::FsError> {
     let mut landing = StatLanding {
-        getattr: Some(flags),
+        getattr: Some(request),
         ..Default::default()
     };
     let stat = stat_ino_path_dir_aware_depth(path, follow_final, 0, &mut landing)?;
@@ -3909,38 +3911,35 @@ fn stat_path_landing(
 }
 
 /// [`stat_path_landing`] of a path that was walked: the link of a descriptor is
-/// one in any procfs, wherever that is mounted. `flags` as for
+/// one in any procfs, wherever that is mounted. `request` as for
 /// [`update_attributes`].
 fn stat_walked(
     walked: &CheckedPath,
     follow_final: bool,
-    flags: u32,
+    request: StatRequest,
 ) -> Result<(PathStat, StatLanding), narf_filesystem::FsError> {
     let landing = walked.link_landing(PtraceCreds::Fs).filter(|_| follow_final);
     match landing {
         Some(ProcFdLanding::Object(ops)) => {
             let mut landing = StatLanding {
-                getattr: Some(flags),
+                getattr: Some(request),
                 ..Default::default()
             };
-            let stat = stat_open_file(&*ops, &mut landing)?;
+            let stat = stat_open_file(&*ops, &mut landing);
             Ok((stat, landing))
         }
         Some(ProcFdLanding::Refused) => Err(narf_filesystem::FsError::PermissionDenied),
-        _ => stat_path_landing(walked, follow_final, flags),
+        _ => stat_path_landing(walked, follow_final, request),
     }
 }
 
-/// The metadata of an open file that a walk landed on.
-fn stat_open_file(
-    ops: &dyn narf_filesystem::FileOps,
-    found: &mut StatLanding,
-) -> Result<PathStat, narf_filesystem::FsError> {
+/// The metadata of a file that a walk landed on.
+fn stat_open_file(ops: &dyn narf_filesystem::FileOps, found: &mut StatLanding) -> PathStat {
     found.refused = !ops.admits_caller();
-    if let Some(flags) = found.getattr.filter(|_| !found.refused) {
-        update_attributes(ops, flags)?;
+    if let Some(request) = found.getattr.filter(|_| !found.refused) {
+        found.failed = update_attributes(ops, request).err().map(copy_fs_errno);
     }
-    Ok(path_stat_of(ops))
+    path_stat_of(ops)
 }
 
 /// `depth` bounds the two magic-link retries below. Each rewrites the path
@@ -3955,7 +3954,7 @@ fn stat_ino_path_dir_aware_depth(
 ) -> Result<PathStat, narf_filesystem::FsError> {
     const MAX_STAT_RETRY: u8 = 2;
     if let Some((ops, _)) = checked_path::open_file_at(path) {
-        return stat_open_file(&*ops, found);
+        return Ok(stat_open_file(&*ops, found));
     }
     // A FOLLOWED proc-fd magic link lands on the descriptor's own file and
     // stops there (`proc_fd_link` -> `nd_jump_link`): describe that file, by
@@ -3977,7 +3976,7 @@ fn stat_ino_path_dir_aware_depth(
                 ProcFdLanding::Path(host) => {
                     stat_ino_path_dir_aware_depth(&host, false, depth + 1, found)
                 }
-                ProcFdLanding::Object(ops) => stat_open_file(&*ops, found),
+                ProcFdLanding::Object(ops) => Ok(stat_open_file(&*ops, found)),
                 ProcFdLanding::Refused => Err(narf_filesystem::FsError::PermissionDenied),
             };
         }
@@ -3985,7 +3984,6 @@ fn stat_ino_path_dir_aware_depth(
     // The first walk's error, if it failed.
     let mut first: Option<narf_filesystem::FsError> = None;
     let mut refused_link = false;
-    let mut failed_getattr = false;
     let file = current_resolve_absolute(path, |fs, root, rel| {
         // Inspect the final inode before following its link text, as
         // namei's step_into/pick_link does. This is the ordinary file's
@@ -4028,9 +4026,7 @@ fn stat_ino_path_dir_aware_depth(
                         }
                     }
                     found.mount = Some((target.mount_id, target.mount_root));
-                    let stat = stat_open_file(&*target.ops, found);
-                    failed_getattr = stat.is_err();
-                    return stat.map_err(|error| first = Some(error)).ok();
+                    return Some(stat_open_file(&*target.ops, found));
                 }
                 Err(error) => {
                     first = Some(error);
@@ -4052,19 +4048,13 @@ fn stat_ino_path_dir_aware_depth(
                 root, rel, true,
             ))
             .and_then(|result| result.map_err(|error| first = Some(error)).ok())
-            .and_then(|target| {
-                let stat = stat_open_file(&*target, found);
-                failed_getattr = stat.is_err();
-                stat.map_err(|error| first = Some(error)).ok()
-            });
+            .map(|target| stat_open_file(&*target, found));
         }
         if checked_path::is_replaced(path, &ops) {
             first = Some(narf_filesystem::FsError::NotFound);
             return None;
         }
-        let stat = stat_open_file(&*ops, found);
-        failed_getattr = stat.is_err();
-        stat.map_err(|error| first = Some(error)).ok()
+        Some(stat_open_file(&*ops, found))
     })
     .flatten();
     if let Some(file) = file {
@@ -4075,7 +4065,6 @@ fn stat_ino_path_dir_aware_depth(
     // turn it into a wrong ENOENT.
     if let Some(error) = first.filter(|error| {
         refused_link
-            || failed_getattr
             || error.stops_lookup()
             || *error == narf_filesystem::FsError::PermissionDenied
     }) {
@@ -4114,8 +4103,10 @@ fn stat_ino_path_dir_aware_depth(
     }
     if let Some(dir) = resolve_dir_absolute(path) {
         found.refused = !dir.admits_caller();
-        if let Some(flags) = found.getattr.filter(|_| !found.refused) {
-            update_dir_attributes(&*dir, flags)?;
+        if let Some(request) = found.getattr.filter(|_| !found.refused) {
+            if dir.dir_attrs_due(request.mask, request.sync) {
+                found.failed = refresh_dir_mode(&*dir).err().map(copy_fs_errno);
+            }
         }
         let (uid, gid) = dir.dir_owners();
         let attrs = dir.inode_attrs();
@@ -4319,6 +4310,21 @@ impl narf_filesystem::FileOps for DirFdFile {
         mtime_ns: Option<narf_filesystem::WallNs>,
     ) -> narf_filesystem::FsFuture<'a, ()> {
         self.dir.set_dir_times_async(atime_ns, mtime_ns)
+    }
+    fn set_new_times<'a>(
+        &'a self,
+        times: narf_filesystem::NewTimes,
+    ) -> narf_filesystem::FsFuture<'a, ()> {
+        self.dir.set_new_dir_times(times)
+    }
+    fn attrs_due(&self, mask: u32, sync: narf_filesystem::StatSync) -> bool {
+        self.dir.dir_attrs_due(mask, sync)
+    }
+    fn refresh_attrs<'a>(&'a self) -> narf_filesystem::FsFuture<'a, ()> {
+        self.dir.refresh_mode()
+    }
+    fn allow_utime(&self) -> u16 {
+        self.dir.dir_allow_utime()
     }
     fn as_dir(&self) -> Option<alloc::sync::Arc<dyn narf_filesystem::DirOps>> {
         Some(self.dir.clone())
@@ -17650,6 +17656,9 @@ fn signal_delivery_with(
     if !ctx.returning_to_user() {
         return false;
     }
+    // get_signal runs the task work before it looks for a signal, whose frame
+    // is not part of what a deferred call chain has to tell.
+    crate::perf_event::deferred::tell_frames();
     // Take the notification BEFORE testing the global empty fast path. A
     // later raise sets it again and survives this return; clearing it after
     // the empty check could erase that raise. Clear stale notifications even
@@ -20201,6 +20210,7 @@ fn install_netlink_ancillary(
     msg_ptr: u64,
     cred: Option<crate::socket::Ucred>,
     pktinfo_group: Option<u32>,
+    listen_all_nsid: Option<(i32, i32)>,
 ) -> bool {
     const SOL_SOCKET: i32 = 1;
     const SCM_CREDENTIALS: i32 = 2;
@@ -20216,6 +20226,9 @@ fn install_netlink_ancillary(
             NETLINK_PKTINFO,
             group.to_ne_bytes().to_vec(),
         ));
+    }
+    if let Some((kind, nsid)) = listen_all_nsid {
+        records.push((SOL_NETLINK, kind, nsid.to_ne_bytes().to_vec()));
     }
     if let Some(cred) = cred {
         let mut data = alloc::vec::Vec::with_capacity(12);
@@ -21218,6 +21231,7 @@ pub fn install_core_syscalls(table: &mut SyscallTable) {
     table.install_raw(Syscall::Unshare, "unshare", RawFnHandler(sys_unshare));
     table.install_raw(Syscall::Setns, "setns", RawFnHandler(sys_setns));
     table.install_raw(Syscall::Chroot, "chroot", RawFnHandler(sys_chroot));
+    table.install_raw(Syscall::Fchroot, "fchroot", RawFnHandler(sys_fchroot));
     table.install_raw(
         Syscall::PivotRoot,
         "pivot_root",
@@ -21320,7 +21334,13 @@ pub fn install_core_syscalls(table: &mut SyscallTable) {
         "timerfd_gettime",
         RawFnHandler(sys_timerfd_gettime),
     );
-    table.install_raw(Syscall::Signalfd, "signalfd", RawFnHandler(sys_signalfd));
+    table.install_raw(Syscall::Signalfd, "signalfd4", RawFnHandler(sys_signalfd));
+    #[cfg(target_arch = "x86_64")]
+    table.install_raw(
+        Syscall::SignalfdLegacy,
+        "signalfd",
+        RawFnHandler(handler_sys_signalfd::sys_signalfd_legacy),
+    );
     table.install_raw(Syscall::Tcgetattr, "tcgetattr", RawFnHandler(sys_tcgetattr));
     table.install_raw(Syscall::Tcsetattr, "tcsetattr", RawFnHandler(sys_tcsetattr));
     table.install_raw(Syscall::Flock, "flock", RawFnHandler(sys_flock));
@@ -23992,7 +24012,7 @@ pub(crate) use {
     handler_sys_readlink::sys_readlink,
     handler_sys_readlinkat::sys_readlinkat,
     handler_sys_readv::sys_readv,
-    handler_sys_kexec::{sys_kexec_file_load, sys_kexec_load},
+    handler_sys_kexec::{kexec_execute, sys_kexec_file_load, sys_kexec_load},
     handler_sys_reboot::{cad_pid_released, sys_reboot},
     handler_sys_removexattr::{sys_lremovexattr, sys_removexattr},
     handler_sys_rename::{rename_at, sys_rename},

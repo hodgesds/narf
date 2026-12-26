@@ -369,10 +369,12 @@ fn jit_cap() -> &'static Cap<Jit, Grant> {
     static SLOT: IrqSafeSpinLock<Option<&'static Cap<Jit, Grant>>> = IrqSafeSpinLock::new(None);
     let mut g = SLOT.lock();
     if g.is_none() {
-        // `Cap::bootstrap()` allocates an object-table slot per call, so it is
+        // `Cap::bootstrap_with` allocates an object-table slot per call, so it is
         // minted once and leaked rather than called per program load.
-        let c: &'static _ =
-            alloc::boxed::Box::leak(alloc::boxed::Box::new(Cap::<Jit, Grant>::bootstrap()));
+        let c: &'static _ = alloc::boxed::Box::leak(alloc::boxed::Box::new(
+            Cap::<Jit, Grant>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
+        ));
         *g = Some(c);
     }
     g.expect("just installed")

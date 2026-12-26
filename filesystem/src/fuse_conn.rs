@@ -66,8 +66,8 @@ use crate::writeback::{BackingDevInfo, InodeWritebackOps, WbInode};
 use crate::{
     DirEntry, DirOps, FileAttr, FileLock, FileOps, FileType, FsError, FsFuture, FsInstance,
     FsIoctlReply, FsMappingRange, FsStat, FsStatx, FsStatxTimestamp, InodeAttrs, InodeKey,
-    MessageFetch, MessageOps, Mode, ModeCheck, NsOwner, OpenedFile, ServedCreate, Stat, PAGE_SIZE,
-    POLL_ERR, POLL_IN, POLL_OUT,
+    MessageFetch, MessageOps, Mode, ModeCheck, NewTimes, NsOwner, OpenedFile, ServedCreate, Stat,
+    StatSync, WallNs, PAGE_SIZE, POLL_ERR, POLL_IN, POLL_OUT,
 };
 
 /// `FS_IOC_GETFLAGS`, whose argument is an `unsigned int` for a server too, and
@@ -284,10 +284,6 @@ const STATX_BASIC_STATS: u32 = 0x7ff;
 const STATX_PERMISSION: u32 = STATX_MODE | STATX_UID | STATX_GID;
 /// `FUSE_STATX_MODSIZE`: what a write changes.
 const STATX_MODSIZE: u32 = STATX_MTIME | STATX_CTIME | STATX_SIZE | STATX_BLOCKS;
-/// `fcntl.h`: what a caller of `statx(2)` wants of a remote filesystem.
-const AT_STATX_FORCE_SYNC: u32 = 0x2000;
-const AT_STATX_DONT_SYNC: u32 = 0x4000;
-
 const EIO: FsError = FsError::Io(narf_block::BlockError::IOError);
 
 /// `fuse_invalid_attr`.
@@ -410,14 +406,14 @@ impl FuseInode {
         self.known.lock().stale |= bits;
     }
 
-    /// `fuse_update_get_attr`: whether the server has to say again what the
-    /// attributes `wanted` are, for `flags` of `statx(2)`.
-    fn outdated(&self, wanted: u32, flags: u32) -> bool {
-        if flags & AT_STATX_FORCE_SYNC != 0 {
-            return true;
-        }
-        if flags & AT_STATX_DONT_SYNC != 0 {
-            return false;
+    /// Whether the attributes requested by statx need another GETATTR.
+    fn outdated(&self, wanted: u32, sync: StatSync) -> bool {
+        let wanted = wanted & STATX_BASIC_STATS;
+        match sync {
+            _ if wanted == 0 => return false,
+            StatSync::Force => return true,
+            StatSync::Dont => return false,
+            StatSync::AsStat => {}
         }
         let here = match self.keeps_size() {
             true => STATX_SIZE | STATX_MTIME | STATX_CTIME,
@@ -499,25 +495,28 @@ impl FuseInode {
         Ok(())
     }
 
-    /// `vfs_utimes`: the times to set, `now` for those of this moment, which the
-    /// server lets everybody set who may write.
-    async fn set_times(
-        &self,
-        atime: Option<crate::WallNs>,
-        mtime: Option<crate::WallNs>,
-        now: bool,
-        fh: Option<u64>,
-    ) -> Result<(), FsError> {
+    /// `vfs_utimes` on the open file `fh` if there is one.
+    async fn set_times(&self, times: NewTimes, fh: Option<u64>) -> Result<(), FsError> {
+        // `timestamp_truncate`.
+        let gran = WallNs::from(self.conn.time_gran.load(Ordering::Acquire).max(1));
+        let split = |ns: WallNs| {
+            let (secs, nsecs) = crate::wall_ns_split(ns - ns.rem_euclid(gran));
+            (secs as u64, nsecs)
+        };
         let mut input = FuseSetattrIn::default();
-        if let Some(atime) = atime {
-            let (secs, nanos) = crate::wall_ns_split(atime);
-            input.valid |= FATTR_ATIME | if now { FATTR_ATIME_NOW } else { 0 };
-            (input.atime, input.atimensec) = (secs as u64, nanos);
+        if let Some(ns) = times.atime_ns {
+            input.valid |= FATTR_ATIME;
+            (input.atime, input.atimensec) = split(ns);
+            if times.atime_now {
+                input.valid |= FATTR_ATIME_NOW;
+            }
         }
-        if let Some(mtime) = mtime {
-            let (secs, nanos) = crate::wall_ns_split(mtime);
-            input.valid |= FATTR_MTIME | if now { FATTR_MTIME_NOW } else { 0 };
-            (input.mtime, input.mtimensec) = (secs as u64, nanos);
+        if let Some(ns) = times.mtime_ns {
+            input.valid |= FATTR_MTIME;
+            (input.mtime, input.mtimensec) = split(ns);
+            if times.mtime_now {
+                input.valid |= FATTR_MTIME_NOW;
+            }
         }
         if input.valid == 0 {
             return Ok(());
@@ -3162,13 +3161,16 @@ impl FileOps for FuseFile {
         self.inode.inode_attrs()
     }
 
-    fn refresh_attrs<'a>(&'a self, flags: u32) -> Option<FsFuture<'a, ()>> {
-        let outdated = self.inode.outdated(STATX_BASIC_STATS, flags);
-        outdated.then(|| Box::pin(self.getattr()) as FsFuture<'a, ()>)
+    fn attrs_due(&self, mask: u32, sync: StatSync) -> bool {
+        self.inode.outdated(mask, sync)
+    }
+
+    fn refresh_attrs<'a>(&'a self) -> FsFuture<'a, ()> {
+        Box::pin(self.getattr())
     }
 
     fn refresh_mode<'a>(&'a self) -> Option<FsFuture<'a, ()>> {
-        let outdated = self.inode.outdated(STATX_PERMISSION, 0);
+        let outdated = self.inode.outdated(STATX_PERMISSION, StatSync::AsStat);
         outdated.then(|| Box::pin(self.getattr()) as FsFuture<'a, ()>)
     }
 
@@ -3222,16 +3224,18 @@ impl FileOps for FuseFile {
 
     fn set_times_async<'a>(
         &'a self,
-        atime_ns: Option<crate::WallNs>,
-        mtime_ns: Option<crate::WallNs>,
+        atime_ns: Option<WallNs>,
+        mtime_ns: Option<WallNs>,
     ) -> FsFuture<'a, ()> {
-        let fh = self.writable_fh();
-        Box::pin(self.inode.set_times(atime_ns, mtime_ns, false, fh))
+        self.set_new_times(NewTimes {
+            atime_ns,
+            mtime_ns,
+            ..Default::default()
+        })
     }
 
-    fn touch_times<'a>(&'a self, now: crate::WallNs) -> FsFuture<'a, ()> {
-        let fh = self.writable_fh();
-        Box::pin(self.inode.set_times(Some(now), Some(now), true, fh))
+    fn set_new_times<'a>(&'a self, times: NewTimes) -> FsFuture<'a, ()> {
+        Box::pin(self.inode.set_times(times, self.writable_fh()))
     }
 
     /// `fuse_setattr`: a server that takes the set-user-ID and set-group-ID bits
@@ -3281,8 +3285,8 @@ impl FileOps for FuseFile {
     fn stat_async<'a>(&'a self) -> FsFuture<'a, Stat> {
         Box::pin(async move {
             // Refresh via FUSE_GETATTR so size reflects daemon-side writes.
-            if let Some(refresh) = self.refresh_attrs(0) {
-                refresh.await?;
+            if self.attrs_due(STATX_BASIC_STATS, StatSync::AsStat) {
+                self.refresh_attrs().await?;
             }
             Ok(self.inode.stat())
         })
@@ -3580,6 +3584,15 @@ impl FileOps for FuseFile {
         Box::pin(async move {
             let handle = self.opened(true).await?;
             handle.fallocate(mode, offset, len).await
+        })
+    }
+
+    fn seek_end<'a>(&'a self) -> FsFuture<'a, u64> {
+        Box::pin(async move {
+            if self.attrs_due(STATX_SIZE, StatSync::AsStat) {
+                self.refresh_attrs().await?;
+            }
+            Ok(self.stat().size)
         })
     }
 
@@ -4200,7 +4213,7 @@ impl DirOps for FuseDir {
             ModeCheck::Vfs
         } else if self.conn.server_decides() {
             ModeCheck::Server
-        } else if self.inode.outdated(STATX_PERMISSION, 0) {
+        } else if self.inode.outdated(STATX_PERMISSION, StatSync::AsStat) {
             ModeCheck::Refresh
         } else {
             ModeCheck::Cached
@@ -4212,10 +4225,8 @@ impl DirOps for FuseDir {
         Box::pin(self.inode.getattr(None))
     }
 
-    fn refresh_attrs<'a>(&'a self, flags: u32) -> Option<FsFuture<'a, ()>> {
-        self.conn.access.get()?;
-        let outdated = self.inode.outdated(STATX_BASIC_STATS, flags);
-        outdated.then(|| self.refresh_mode())
+    fn dir_attrs_due(&self, mask: u32, sync: StatSync) -> bool {
+        self.conn.access.get().is_some() && self.inode.outdated(mask, sync)
     }
 
     fn inode_attrs(&self) -> InodeAttrs {
@@ -4312,14 +4323,18 @@ impl DirOps for FuseDir {
 
     fn set_dir_times_async<'a>(
         &'a self,
-        atime_ns: Option<crate::WallNs>,
-        mtime_ns: Option<crate::WallNs>,
+        atime_ns: Option<WallNs>,
+        mtime_ns: Option<WallNs>,
     ) -> FsFuture<'a, ()> {
-        Box::pin(self.inode.set_times(atime_ns, mtime_ns, false, None))
+        self.set_new_dir_times(NewTimes {
+            atime_ns,
+            mtime_ns,
+            ..Default::default()
+        })
     }
 
-    fn touch_dir_times<'a>(&'a self, now: crate::WallNs) -> FsFuture<'a, ()> {
-        Box::pin(self.inode.set_times(Some(now), Some(now), true, None))
+    fn set_new_dir_times<'a>(&'a self, times: NewTimes) -> FsFuture<'a, ()> {
+        Box::pin(self.inode.set_times(times, None))
     }
 
     fn dir_owners(&self) -> (u32, u32) {

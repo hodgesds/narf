@@ -75,7 +75,7 @@ fn driver_pm_runtime_system_and_retirement() -> TestResult {
     };
     let pm = create(
         "pm-nic-fixture",
-        Cap::bootstrap(),
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
         device,
         hw.clone(),
         env.clone(),

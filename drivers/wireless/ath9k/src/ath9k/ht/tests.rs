@@ -147,7 +147,8 @@ pub(in crate::ath9k) fn qualify(model: &Arc<Model>, mcs: u8) -> Result<(), &'sta
     let g = Source::Verified {
         bytes: b,
         signer: Some([0x85; 32]),
-        cap: Cap::<FirmwareBlob, Read>::bootstrap(),
+        cap: Cap::<FirmwareBlob, Read>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
     }
     .load(f)
     .map_err(|_| "model measured HT record")?;
@@ -257,19 +258,40 @@ fn smoke_ar9285_ht20_factory_disable_flags_and_exact_new_measured_identity() -> 
         if at == 62 {
             bad[at] = 0;
         }
-        if Grant::decode(&bad, Some([1; 32]), Cap::bootstrap(), f.clone()).is_ok() {
+        if Grant::decode(
+            &bad,
+            Some([1; 32]),
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            f.clone(),
+        )
+        .is_ok()
+        {
             return TestResult::Fail("foreign/incomplete HT measurement record");
         }
     }
-    if Grant::decode(&b, None, Cap::bootstrap(), f.clone()).is_ok() {
+    if Grant::decode(
+        &b,
+        None,
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        f.clone(),
+    )
+    .is_ok()
+    {
         return TestResult::Fail("unsigned HT record admitted");
     }
     let mut changed = f.clone();
     changed.request.identity[0] ^= 1;
-    if Grant::decode(&b, Some([1; 32]), Cap::bootstrap(), changed).is_ok() {
+    if Grant::decode(
+        &b,
+        Some([1; 32]),
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        changed,
+    )
+    .is_ok()
+    {
         return TestResult::Fail("calibration/recipe identity not bound");
     }
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let g = Grant::decode(&b, Some([1; 32]), cap, f).unwrap();
     if g.check().is_err() {
         return TestResult::Fail("current valid model record");

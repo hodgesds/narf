@@ -45,7 +45,7 @@ fn owner() -> Owner {
     };
     Owner::new(
         device,
-        Cap::bootstrap(),
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
         super::super::chip_config_for_pci_id(0x8086, 0xe340).unwrap(),
     )
 }

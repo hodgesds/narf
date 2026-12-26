@@ -967,7 +967,8 @@ pub(crate) mod tests {
         );
         let slot_key: &[u8; 64] = slot_key.as_slice().try_into().expect("64-byte key");
         narf_crypto::aes_xts_256_encrypt(
-            &Cap::<Key<AesXts256>, Grant>::bootstrap(),
+            &Cap::<Key<AesXts256>, Grant>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             slot_key,
             0,
             &mut material,

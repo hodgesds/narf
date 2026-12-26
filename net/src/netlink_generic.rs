@@ -1039,7 +1039,8 @@ mod authority_tests {
             .unwrap();
             i32::from_ne_bytes(replies[0][16..20].try_into().unwrap())
         };
-        let cap = Cap::<crate::AdminCap, Invoke>::bootstrap();
+        let cap = Cap::<crate::AdminCap, Invoke>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let admin = crate::AdminHandle::new(cap, "lo".into());
         if errno(None, 0) != -1 || errno(Some(&admin), 1) != -1 || errno(Some(&admin), 0) != 0 {
             return TestResult::Fail("generic netlink lost capability/namespace context");
@@ -1234,7 +1235,8 @@ mod authority_tests {
         }
         // A delegated handle passes the layer without a capability; the
         // handler is told the capability check did not apply.
-        let cap = Cap::<crate::AdminCap, Invoke>::bootstrap();
+        let cap = Cap::<crate::AdminCap, Invoke>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let admin = crate::AdminHandle::new(cap, "lo".into());
         let delegated = RequestContext {
             admin: Some(&admin),

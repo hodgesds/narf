@@ -49,6 +49,7 @@ mod port;
 mod stp;
 mod sysfs;
 pub(crate) use port::{default_pvid, port_info, set_port_attrs, set_port_state};
+pub(crate) use sysfs::renamed as sysfs_renamed;
 pub use sysfs::{
     brport_sysfs_show, brport_sysfs_store, install_port_sysfs_hook, BRPORT_SYSFS_ATTRS,
 };
@@ -696,6 +697,7 @@ pub static BRIDGE_LINK_OPS: RtnlLinkOps = RtnlLinkOps {
     owns: bridge_owns,
     fill_info: bridge_fill_info,
     get_iflink: |_| None,
+    get_link_net: |_| None,
 };
 
 /// The ports' side of `br_link_ops`.

@@ -479,7 +479,8 @@ fn isp_fixture_device(vendor: u16, device: u16) -> narf_bus::BusDevice {
 }
 
 fn fresh_probe_cap() -> narf_capabilities::Cap<narf_bus::BusDeviceCap, narf_capabilities::Write> {
-    narf_capabilities::Cap::bootstrap()
+    narf_capabilities::Cap::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)")
 }
 
 // ── Smoke 10: every ISP platform probe refuses honestly ──────────────

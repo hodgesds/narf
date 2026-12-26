@@ -600,7 +600,8 @@ fn production_huc_ptes() {
         },
     };
     let cap: narf_capabilities::Cap<narf_bus::BusDeviceCap, narf_capabilities::Write> =
-        narf_capabilities::Cap::bootstrap();
+        narf_capabilities::Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
     let arena = SharedArena::new(GgttArena::for_gt(bar, cap, huc::PLATFORM));
     let bytes = css();
     let mut boot = GuCBoot::stage_images(
