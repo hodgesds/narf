@@ -42,8 +42,11 @@ peers before same-NUMA and remote donors, and bounds concurrent searches within
 a described LLC by idle demand and possible local donors (one searcher for a
 remote-only search). Its permit spans actual queue probes and releases on return.
 No search permit is touched when there are no possible donors. Cache geometry
-is discovered once on each x86 CPU during startup and cached; other architectures
-and unsupported CPUs report unknown LLC topology and retain NUMA fallback.
+is discovered once on each x86 CPU during startup and cached. On arm64 the
+devicetree describes the caches: the sysfs code reads it for each CPU after that
+has started and hands the last level to the scheduler
+(`steal::publish_firmware_llc`). CPUs without either report unknown LLC topology
+and retain NUMA fallback.
 `steal::llc_id(cpu)` publishes that per-CPU LLC identity for other subsystems
 (e.g. the sysfs per-LLC speculation-policy files); it returns `None` where the
 identity is unknown, which callers treat as "no LLC distinction", never as a
@@ -212,7 +215,8 @@ pub fn run_after_initcalls(start: impl FnOnce() + Send + 'static);
 pub fn select_fork_cpu(allowed: CpuSet, first: CpuId) -> Option<CpuId>;
 /// The same for a child of the running user task, whose memory NUMA balancing
 /// found on `node`.
-pub fn select_fork_cpu_near(allowed: CpuSet, first: CpuId, node: Option<u32>)
+pub fn select_fork_cpu_near(allowed: CpuSet, first: CpuId, node: Option<u32>,
+                            footprint: Option<u64>)
     -> Option<CpuId>;
 /// Move the running task, which is about to exec, to the best CPU for it.
 pub fn sched_exec(node: Option<u32>) -> bool;
@@ -514,20 +518,24 @@ IPI. The conditions are those of Linux `select_task_rq_fair` and
 - neither CPU is isolated, their nodes are no further apart than
   `node_reclaim_distance` (beyond it Linux clears `SD_WAKE_AFFINE`), the waker's
   CPU is online and `Active` or `Idle`, and it is inside the wakee's live
-  hard-affinity mask.
+  hard-affinity mask;
+- where CPUs are of unequal capacity, the waker's CPU is big enough for the
+  wakee (`asym_fits_cpu`).
 
 As in Linux, that only chooses the side; `select_idle_sibling` then chooses the
 CPU. The wakee stays on its own CPU if that is idle and shares the waker's
 cache, else it goes to an idle CPU of the waker's cache (`select_idle_in_cache`:
 the search of §3.3 within that cache, under the same `SIS_UTIL` bound), and only
-if there is none does it queue on the waker's CPU. One difference is deliberate:
-a waker that is about to block and switches to the wakee directly takes it to its
-own CPU without looking for an idle one, because that switch costs no IPI and no
-idle exit. Such a waker is itself direct-eligible on a uniform queue, and the
-last time it woke a partner synchronously it slept within 100 µs
-(`WakeeFlips::sleeps_soon`). One that ran on for longer is treated as in Linux
-until it sleeps soon after such a wake again. Linux's per-task `recent_used_cpu`
-does not exist here.
+if there is none does it queue on the waker's CPU. On CPUs of unequal capacity
+the first of these has to be big enough, and the second is the one that
+`select_idle_capacity` finds from the waker's CPU on. One difference is
+deliberate: a waker that is about to block and switches to the wakee directly
+takes it to its own CPU without looking for an idle one, because that switch
+costs no IPI and no idle exit. Such a waker is itself direct-eligible on a
+uniform queue, and the last time it woke a partner synchronously it slept within
+100 µs (`WakeeFlips::sleeps_soon`). One that ran on for longer is treated as in
+Linux until it sleeps soon after such a wake again. Linux's per-task
+`recent_used_cpu` does not exist here.
 
 The source policy and ready-queue locks must also be immediately available, and
 both CPUs must use built-in direct-handoff policies. The slot is
@@ -1252,13 +1260,25 @@ loads afterwards:
 | Mask | Linux | Source |
 |------|-------|--------|
 | SMT siblings | `cpu_smt_mask(cpu)` | `arch` `cache_topology::current_core_id()` (x86_64; other architectures: one thread per core) |
-| last-level cache | `sched_domain_span(sd_llc)` | `cache_topology::current_llc_id()` (zero when unknown) |
+| last-level cache | `sched_domain_span(sd_llc)` | `cache_topology::current_llc_id()`, on arm64 the devicetree (zero when unknown) |
+| L2 cluster | `cpu_clustergroup_mask(cpu)` | `cache_topology::cpu_cluster_id()` (Intel, Centaur, Zhaoxin; zero elsewhere, where an L2 belongs to one core) |
 | NUMA node | node span | ACPI SRAT (`narf_acpi::cpu_node`; zero when unknown) |
+
+`llc_bytes(cpu)` is the size of the CPU's last-level cache. Every CPU reads
+CPUID leaf 4 or 8000_001Dh for itself, so the dies of an AMD part with extra L3
+on one of them, and the cores of an Intel part that have no L3 (their cache is
+the L2), are told apart. `llc_sizes_differ()` is true once two sizes are known;
+code that compares sizes looks at it first. `cluster_active()` (Linux
+`sched_cluster_active`) is true once an L2 is shared by several cores.
+`several_llcs()` (Linux `sched_cache_present`) is true once a cache of several
+CPUs is known not to be the only one. CPUs whose cache is not known do not count,
+since on arm64 every CPU starts that way.
 
 `smt_active()` (Linux `sched_smt_active()`) is true once two registered CPUs
 share a core. Each LLC has one cache line of shared state (Linux
 `sched_domain_shared`). It holds `nr_idle_scan`, the `SIS_UTIL` bound on the
-wake-time search (§3.3), and `has_idle_cores`: a CPU that enters its idle
+wake-time search (§3.3), with it, where `several_llcs()`, `util_avg` and
+`capacity`, the sums over the CPUs of the LLC, and `has_idle_cores`: a CPU that enters its idle
 wait with every SMT sibling idle sets it (`__update_idle_core`), raised
 after the final resched check and the deadline check, so a CPU whose
 deadline already passed never raises it; and a wake-time search that
@@ -1279,13 +1299,61 @@ pub fn sched_clear_itmt_support();
 The cpufreq driver is the caller: `power/`'s amd-pstate path passes each
 CPU's CPPC highest performance (the preferred-core ranking) and enables
 support once every online CPU has reported and the rankings differ (Linux
-`amd_pstate_init_prefcore`, `amd_pstate_register_driver`). Priorities are
+`amd_pstate_init_prefcore`, `amd_pstate_register_driver`). On Intel it is the
+highest performance of `_CPC` or HWP (`intel_pstate_set_itmt_prio`), except
+where capacities take the place of the ranking (below). Priorities are
 plain per-CPU values read on demand; nothing caches a "preferred CPU", so a
 ranking the platform changes at run time takes effect at the next pass.
 Priorities are compared across the CPUs of one NUMA node (Linux: the
 levels up to the package carry `SD_ASYM_PACKING`), and with SMT a CPU's
 priority counts only while the rest of its core is idle
 (`sched_use_asym_prio`).
+
+**CPUs of unequal capacity (`scheduler/src/cpu_capacity.rs`).** Big and LITTLE
+cores, or P and E cores: each CPU has a capacity from 1 to 1024, the best CPU's
+(Linux `arch_scale_cpu_capacity`).
+
+```rust
+/// Linux `topology_set_cpu_scale`, `arch_set_cpu_capacity`: in any unit.
+pub fn set_cpu_capacity(cpu: u32, capacity: u64, max_capacity: u64);
+/// Linux `arch_rebuild_sched_domains`: call it when all CPUs are set.
+pub fn rebuild_sched_domains();
+/// Linux `arch_scale_cpu_capacity`; sysfs `cpu<N>/cpu_capacity`.
+pub fn cpu_capacity(cpu: u32) -> u32;
+```
+
+The callers are the devicetree's `capacity-dmips-mhz` on aarch64
+(`filesystem/src/sysfs/arch_topology.rs`) and Intel's HWP on hybrid parts
+without SMT (`power/src/hybrid_capacity.rs`). `SchedTopology::asym_capacity()`
+(Linux `sched_asym_cpucap_active`) is true once two CPUs differ. A machine of
+equal CPUs pays for one relaxed load of it at each decision and each time a CPU
+turns to something else, and its placement is the one described below,
+unchanged. Where the flag is up, the domain of a CPU (`sd_asym_cpucapacity`) is
+the smallest of its last-level cache, its node and the machine that has a CPU of
+every capacity.
+A task's size is its PELT utilisation (`task_util_est`), and the PELT clock of a
+CPU runs slower by its capacity, so that the same work is the same size on every
+CPU. What a CPU has left (`capacity_of`) is its capacity less the PELT averages
+of its realtime and deadline tasks, and of interrupt and stolen time
+(`scale_rt_capacity`), and less what a frequency limit takes (`set_cpu_limit`,
+Linux `cpufreq_update_pressure`; the HWP driver reports it). A task fits when a
+fifth of that stays free (`fits_capacity`). No PMU counter is used. There are no
+utilisation clamps (Linux without `CONFIG_UCLAMP_TASK`), and no energy model, so
+`find_energy_efficient_cpu` has nothing to work with, as in Linux without one.
+Deadline admission counts a CPU for its capacity (`total_capacity`, Linux
+`dl_bw_capacity`). A deadline task needs a CPU of `runtime * 1024 / deadline`
+(`dl_task_fits_capacity`). When it wakes up on a smaller one it goes to a CPU
+that is big enough and runs no deadline task, idle ones first, or else to the
+biggest such CPU (`cpudl_find`). A wake with interrupts masked, such as a
+timer's, is not placed; there the enqueue sends the task on when its CPU
+activates it, as it does with a task that has outgrown the CPU that it ran on
+(`push_dl_task`), but only to a bigger CPU. On a CPU that is big enough its
+runtime is used up slower the less the CPU gets done (`dl_scaled_delta_exec`,
+without its part for the frequency), and the window of a dispatch is longer by
+the same factor.
+On one that is too small the runtime runs at full speed, unlike in Linux: slowed
+down, it would never be used up before the deadline fills it up again, and there
+is no deadline server here that would let ordinary tasks run.
 
 **Extensibility by default (sched_ext posture).** The scheduler is
 extensible by default, in the shape of Linux `sched_ext`: a
@@ -1508,6 +1576,11 @@ pub struct TaskSpec {
   takes no tick and sends no kick, so the tick-side kick is only a second
   line: wakers and enqueuers act first (next item), and nothing relies on the
   stalled CPU's own tick or on any periodic backstop.
+  One case is left out of the next item, and of the lifted floor above: a
+  deadline task that was sent to a bigger CPU is not taken back by a smaller
+  one, also when the bigger one is inside a long system call. It waits until
+  that call ends or reaches a scheduling point, as it does in Linux without
+  kernel preemption.
 - **A wake or enqueue never waits behind a CPU that is not rescheduling**
   (Linux `try_to_wake_up` → `select_task_rq` → `select_idle_sibling`, and
   `nohz_balancer_kick` → `kick_ilb`). The waker classifies the wakee's
@@ -1525,6 +1598,21 @@ pub struct TaskSpec {
     non-default class or priority, a budget, a donation), the waker IPIs that
     idle CPU and its steal pass pulls the wake under the rules above.
 
+  On CPUs of unequal capacity the core first looks at the size of the wakee
+  (`wake_by_capacity`; Linux `asym_fits_cpu`, `select_idle_capacity`). An idle
+  `home` keeps it only if it is big enough. Otherwise, and when `home` is busy,
+  the wakee goes to the first idle CPU of the asymmetric domain that is big
+  enough; if none is, to one on an idle core, then to a thread that is big
+  enough beside a busy one, then to any, and among equals to the one with the
+  most capacity. When no other CPU is better, the rules here go on. The
+  built-in policies are not asked, because `select_task_rq` does not say how big
+  the task is. Any other policy is asked as on equal CPUs, and finds the sizes in
+  `SchedTopology::cpu_capacity`. A synchronous wake brings the wakee to the
+  waker's CPU, or keeps it there, only if that CPU is big enough for it.
+  `home` is told of a parked wakee before this (`parked_wake_push`), so a halted
+  `home` may run it once although it is too small; if the task stays busy there,
+  the misfit balance below moves it.
+
   A wake whose `home` is the waker's own CPU, and a self-wake, keep `home`.
   An idle sibling is a halted, online, `Active`/`Idle` CPU inside the task's
   hard affinity: the policy's `select_task_rq` chooses it, and when the
@@ -1535,7 +1623,8 @@ pub struct TaskSpec {
   the first CPU after `home` whose whole core is idle (`select_idle_core`),
   else the first idle thread that scan passed, clearing the flag; while it is
   clear, an idle thread of `home`'s own core (`select_idle_smt`), then the
-  first idle CPU (`select_idle_cpu`); then the NUMA node and then any CPU,
+  first idle CPU (`select_idle_cpu`), both looking at the cores that share
+  `home`'s L2 first (`SD_CLUSTER`); then the NUMA node and then any CPU,
   where Linux's fast path does not look, again a fully idle core first.
   Without SMT this is the nearest idle CPU, as before. The search takes no
   lock and writes only the LLC's flag. It does not read core priorities:
@@ -1653,7 +1742,8 @@ pub struct TaskSpec {
   (`wake_up_new_task` passes `WF_FORK` for both) and for unpreferred kernel
   spawns. It goes down the scheduling domains of the CPU that forks
   (`sched_balance_find_dst_cpu`): the nodes within `node_reclaim_distance`
-  (30, on AMD Zen 32), the node, the last-level cache, the core. At each level
+  (30, on AMD Zen 32), the node, the last-level cache, the cores that share an
+  L2 (`SD_CLUSTER`), the core. At each level
   it compares the groups one level below (`sched_balance_find_dst_group`): the
   one with the most idle CPUs wins, then the least used one; when none has
   room, the one with the lowest load. It stays in its own group when no other
@@ -1674,12 +1764,34 @@ pub struct TaskSpec {
   random; here the caller's rotation does (per parent for user forks), which
   keeps a burst of siblings spread when earlier children park during setup.
   Core priorities are not read (`update_pick_idlest`: `group_asym_packing` is
-  "not used in the slow wakeup path"). A CPU of an isolated partition has no
+  "not used in the slow wakeup path"). On CPUs of unequal capacity a group
+  counts for the sum of what its CPUs have left, and one with no CPU that is big
+  enough for the task (`group_misfit_task`) comes after one that is merely busy.
+  That is for an exec: a fork has used nothing yet and fits everywhere, so the
+  number of idle CPUs decides, as in Linux. A CPU of an isolated partition has no
   domain: what is forked there starts there. Kernel tasks spawned there start
   from the rotation's CPU instead, as Linux forks them from `kthreadd`.
   The result is only an `Affinity.preferred` hint; admission, hard affinity,
   CPU lifecycle, and dispatch-time security-state restoration remain
   authoritative.
+- **Caches of different size** (not in Linux, whose slow path takes every
+  last-level cache as equal). A new thread whose process has more memory
+  resident than the smaller of two caches of a node holds prefers the larger
+  one. The preference counts as `sched/llc_size_bias_pct` percent (25; 0 is
+  off) of the smaller group's CPUs, at least one, on top of the larger one's
+  idle CPUs. It applies only while the larger group has a wholly idle core, so
+  no task waits or shares a core for it. The core ranking comes first: while
+  asym packing is on and the group with the smaller cache has a more preferred
+  core, there is no preference. On AMD parts with extra L3 on one die the
+  firmware ranks that die first in the `amd_x3d_mode` "cache" and the other one
+  in "frequency", so the mode decides. Nor is there a preference where the group
+  with the smaller cache has a CPU of more capacity. The resident memory is an
+  upper bound for what a process works with, which is why the weight is small. It
+  is the only signal; no performance counter and no cache monitoring is read. New
+  processes (fork, and vfork and posix_spawn, which share the memory only until
+  the child executes a program), execs, wakes and stealing do not look at sizes.
+  On a machine with equal caches the search makes the same choices as without.
+  Threads that already run are moved by cache-aware scheduling, below.
 - **Exec placement** is the same search with `WF_EXEC` (`sched_exec`, Linux
   `kernel/sched/core.c`). `execve` calls it where `bprm_execve` does: after
   the checks that depend on the old program, before the image is loaded. The
@@ -1700,7 +1812,12 @@ pub struct TaskSpec {
   with a task staged in its wake inbox does not count as an idle core. Under
   asym packing it is the most preferred idle core of the node. Without SMT
   and without a ranking the choice is unchanged (the nearest halted CPU
-  above the victim).
+  above the victim). On CPUs of unequal capacity one that is not smaller than
+  the victim comes first, and a smaller one is asked when no such CPU is idle:
+  queued work never waits for a big CPU while another one idles. Deadline tasks
+  are the exception: a thief leaves one that gets more done on the victim, even
+  when the victim runs another deadline task. Linux would then take a smaller
+  CPU that is free (`find_later_rq`).
 - **A task running alone is moved when a better core is idle** (active
   balance; Linux `need_active_balance` → `active_load_balance_cpu_stop`). A
   running task is in no queue, so no idle CPU can pull it. Its own CPU's tick
@@ -1713,12 +1830,20 @@ pub struct TaskSpec {
     core has exactly one busy CPU, and an allowed CPU on a fully idle core of
     the node outranks the core's most preferred CPU. The most preferred such
     CPU is the destination. The move is immediate.
+  - *Cache balance* (`group_llc_balance`): the task's process prefers another
+    last-level cache, and an allowed CPU there sits on a fully idle core. See
+    *Cache-aware scheduling* below. The move is immediate.
   - *SMT balance* (`group_smt_balance`): another CPU of the task's core is
     running a task, and an allowed CPU in the LLC sits on a fully idle core.
     Under asym packing the destination is the most preferred such core and
     the move is immediate; otherwise it is the nearest one and the move
     happens on the fourth consecutive pass that finds the same imbalance
     (`imbalanced_active_balance`: `nr_balance_failed > cache_nice_tries + 2`).
+  - *Misfit* (`update_misfit_status`, `group_misfit_task`): on CPUs of unequal
+    capacity, the task no longer fits its CPU, it may use a bigger one, and a
+    CPU on an idle core has more than about 5% more left than any CPU of the
+    task's core. The one with the most is the destination, at once
+    (`migrate_misfit`).
 
   Nothing moves when every core is busy: siblings stay paired, and a task is
   never moved to a lower ranked core except to leave a shared one. The tick
@@ -1735,6 +1860,63 @@ pub struct TaskSpec {
   reaches the best ranked idle core through successive pulls by whichever
   idle CPU balances next; here the source names it directly, so the resting
   place is the same and the task moves once.
+- **Cache-aware scheduling** (`scheduler/src/cache_aware.rs`, Linux
+  `CONFIG_SCHED_CACHE`) gathers the threads of one process on one last-level
+  cache while that has room. It acts on machines with more than one such cache;
+  others pay one load per tick. Process data is in the address space
+  (`narf_memory::sched_cache::SchedCacheGroup`), made when the second thread
+  starts.
+  - Each tick adds the time since the last one to the process that runs there
+    and to its CPU, as series that halve with every epoch
+    (`epoch_period`, 10 jiffies). Linux adds the exact run time; a tick is a
+    sample of it. Once per epoch the first tick of the process sums up its
+    share of each CPU per cache (`task_cache_work`). The cache with the largest
+    sum becomes the preferred one if that is more than twice the present
+    one's. CPUs not visited for `epoch_affinity_timeout` (5) epochs are
+    forgotten, and so is the preference of a process that did not run as long.
+  - No cache is preferred by a process with one user, or by one whose running
+    threads, averaged, times the threads per core, reach 80% of the cache's
+    CPUs times `aggr_tolerance` (`invalid_llc_nr`).
+  - A move towards or away from the preferred cache follows `can_migrate_llc`:
+    a cache has room below `overaggr_pct` (50; half as much again without SMT)
+    percent utilisation, and may be `imb_pct` (20) percent busier than the
+    other. The utilisation and the capacity of a cache are sums that are
+    refreshed together with its scan bound, once per millisecond and CPU of the
+    cache, by its own CPUs or, when they all sleep, by who compares it. No
+    balancing decision adds them up under a lock of the victim. Asym packing
+    comes first.
+  - *Nothing waits on one cache while only CPUs of others are idle.* An idle CPU
+    of another cache leaves a waiting thread that `can_migrate_llc` keeps where
+    it is only while another CPU of the thread's cache is idle, in its affinity,
+    on a core that takes its cookie (§3.3.1) and, where CPUs are of unequal
+    capacity, big enough for it. It then wakes
+    such a CPU for the thread. It does so for at most 10 ms, counted from the
+    first time and not from when the thread began to wait, since each of two
+    busy threads that share a CPU is dispatched every few milliseconds; for the
+    70 ms after that any CPU may take the thread. A CPU that does not reschedule
+    keeps nothing. Linux refuses as long as the averages say so
+    (`LBF_LLC_PINNED` keeps `nr_balance_failed` from growing).
+  - On CPUs of unequal capacity a thread that fits its CPU neither goes to the
+    preferred cache on a CPU that is too small for it, nor is it taken by one
+    while its own cache has an idle CPU for it (`task_misfits_asym_cpu`, within
+    the limits of a refusal above). A thread that is too big for its CPU goes to
+    a bigger one first (*Misfit*, `llc_balance`), and for its cache only to a CPU
+    that is not smaller (`capacity_greater`). Linux lets it go to a smaller one
+    as well, from where the balancing of misfits brings it back, so that it goes
+    to and fro. The capacity of a cache is what its CPUs have left
+    (`capacity_of`).
+  - NUMA balancing comes first (`get_pref_llc`): a thread whose memory was found
+    on another node than that of the preferred cache has no preferred cache. The
+    process layer tells the scheduler that node with
+    `TaskCputime::set_numa_preferred` (`p->numa_preferred_nid`) when a pass of
+    faults ends, when a thread starts and when one takes over its process.
+  - On a node whose caches differ in size, a process with more memory resident
+    than its cache holds prefers the largest cache that its running threads fit
+    in, whose best core is not ranked lower and whose biggest CPU is no smaller.
+    Not in Linux; `sched/llc_size_bias_pct` of 0 turns it off.
+  - The switch and the values are in `sched/llc_balancing/`. Not taken over:
+    the limit by the pages that NUMA balancing saw in use
+    (`exceed_llc_capacity`).
 - Runtime affinity updates are published in a task-identity registry so
   a currently-polled slot cannot miss them. A parked slot whose queue is
   excluded is moved immediately; a running cooperative continuation is
@@ -1836,7 +2018,12 @@ them, as Linux's kernel threads are.
   (`MIN_NR_TASKS_DURING_FORCEIDLE`), and every 100 ms. It needs no tick of the
   sibling, so a sibling without a tick starves nobody.
 - **Balancing** (`sched_core_cookie_match`): a CPU steals, and an idle CPU is
-  woken for, only a task that its core lets it run. Fork and exec placement
+  woken for, only a task that its core lets it run: by the enqueuer or waker
+  (`kick_idle_puller`) and by the tick (`idle_pull_mask`) alike. On CPUs of unequal
+  capacity a wakee goes only to an idle CPU that it fits by its cookie too
+  (`select_idle_by_capacity`). A misfit or packed task is pushed to an idle core,
+  which takes any cookie. A deadline task goes by capacity and deadline alone, as
+  in Linux, for it takes the core from every other class. Fork and exec placement
   skips groups and CPUs that the task does not fit (`sched_group_cookie_match`,
   `fork_balance::Request::fits`). A kernel task is placed without a cookie,
   whoever spawns it, as Linux forks it from `kthreadd`. A forced idle CPU is not an
@@ -2100,11 +2287,16 @@ pub fn cputime::cputime_adjust(stime: u64, utime: u64, rtime: u64,
   clock falls behind by is made up when the CPU becomes idle, unless it was fully
   used (`lost_idle_time`). A task's run loses its share of that, its wait is
   scaled by the current frequency, and its sleep gets back what the CPU made up.
-  Without a hook, and on aarch64, nothing is scaled.
+  Without a hook, and on aarch64, the frequency always counts as the highest. A
+  hook that cannot tell in one tick leaves the last one in force. The capacity of
+  the CPU comes on top (§3, "CPUs of unequal capacity").
 - A new task starts with its full load and, once it comes to a CPU, with the use
   that the tasks there have for its weight, but at most half of what they leave
-  (`post_init_entity_util_avg`). `/proc/<pid>/sched` shows a task's averages, and
-  no scheduling decision reads them.
+  (`post_init_entity_util_avg`). `/proc/<pid>/sched` shows a task's averages.
+  Fork and exec placement read those of the CPUs, and on CPUs of unequal capacity
+  so does every placement.
+- A kernel task with a realtime reservation is no fair task, like one with
+  `SCHED_FIFO`: it is in the CPU's realtime average, not in its load.
 - Writers are the owning CPU only, with interrupts masked, inside a
   sequence-count section; a transition costs one TSC read and stores to the
   CPU's own cache lines — no lock, allocation or I/O. Readers on other CPUs
@@ -2717,19 +2909,11 @@ Default budgets:
 
 ### 8.4 E-core / P-core (resolved)
 
-**Decision:** **`CpuInfo::class` enumerates {`Performance`,
-`Efficient`, `Mixed`}**, populated by `bus/` from CPUID +
-ACPI on x86_64 / DT `cpu-capacity` on aarch64. Tasks declare
-`pref: Option<CpuClass>` in `TaskSpec`; default is `None` =
-"don't care."
-
-Scheduler policy:
-- Realtime tasks → P cores when available.
-- Interactive tasks → P cores preferred, E cores acceptable
-  when P cores are saturated.
-- Batch / Idle tasks → E cores preferred.
-- Driver tasks → P core, can be relocated under thermal
-  pressure (signalled by `power/`).
+**Decision:** as Linux. CPUs have no class and tasks declare no
+preference. A CPU has a capacity (§3, "CPUs of unequal capacity") or, on
+parts with SMT, a core priority, and a task has the size that its load
+average shows. An earlier version of this section planned a `CpuClass` in
+`TaskSpec`. It was never built.
 
 ### 8.5 Gang scheduling (resolved)
 

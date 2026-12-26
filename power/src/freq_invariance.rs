@@ -47,6 +47,9 @@ const FULL: u64 = 1 << SHIFT;
 /// while that is not known (`arch_scale_freq_key`).
 static TURBO_RATIO: AtomicU64 = AtomicU64::new(0);
 static TURBO_DISABLED: AtomicBool = AtomicBool::new(false);
+/// `arch_cpu_scale->freq_ratio`: a CPU's own highest frequency in 1/1024 of its
+/// base one, where the CPUs are of unequal capacity. 0 elsewhere.
+static CPU_RATIO: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 
 /// What a CPU's counters were at its last tick, and how far they went in it
 /// (`cpu_samples`). Only the CPU itself writes, with interrupts masked. Other
@@ -139,6 +142,14 @@ pub(crate) fn set_turbo_disabled(disabled: bool) {
     TURBO_DISABLED.store(disabled, Ordering::Relaxed);
 }
 
+/// The `freq_ratio` part of `arch_set_cpu_capacity`. It is that of what the CPU
+/// may reach now, with turbo or without.
+pub(crate) fn set_cpu_ratio(cpu: usize, ratio: Option<u32>) {
+    if let Some(own) = CPU_RATIO.get(cpu) {
+        own.store(ratio.unwrap_or(0), Ordering::Relaxed);
+    }
+}
+
 /// `scale_freq_tick`: the frequency in 1/1024 of the highest one. `None` if the
 /// counters make no sense.
 fn scale(aperf: u64, mperf: u64, max_ratio: u64) -> Option<u32> {
@@ -198,7 +209,11 @@ fn measure(cpu: usize) -> Option<u32> {
         return Some(FULL as u32);
     }
     let (aperf, mperf) = counts?;
+    let own = CPU_RATIO
+        .get(cpu)
+        .map_or(0, |own| own.load(Ordering::Relaxed));
     let max_ratio = match TURBO_DISABLED.load(Ordering::Relaxed) {
+        _ if own != 0 => u64::from(own),
         true => FULL,
         false => turbo,
     };

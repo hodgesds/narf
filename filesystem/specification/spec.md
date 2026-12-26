@@ -78,13 +78,18 @@ writes parse as `simple_attr_write`: 23 bytes, `kstrtoull` base 0,
 fair slice that `sched_getattr` and `sched_rr_get_interval` report
 (`debugfs::sched_base_slice_ns()`); a write is clamped to 0.1–100 ms and
 reads back clamped. `sched/tunable_scaling` (`0`, the slice does not scale
-with CPUs) is 0444.
+with CPUs) is 0444. `sched/llc_size_bias_pct` (0644, NARF's own) is
+`tunables::llc_size_bias_pct`, 0 to 100; more is `EINVAL`.
 `sched/boost/` has one 0644 file per value of the boost policy that can be tuned
 (`narf_scheduler::BOOST_TUNABLES`: `name()`, `range()`, `get()`, `set(u64) ->
 bool`). They parse as the `u32` files do, but a value outside the file's range
 fails with `EINVAL` and changes nothing: none is truncated or clamped. The files
 exist under every policy, and only the boost policy uses them. What each does is
 in `scheduler/specification/scheduling-policies.md` §5.1.
+`sched/llc_balancing/` is Linux's directory for cache-aware scheduling
+(`narf_scheduler::cache_aware`): `enabled` (`%d`, `kstrtobool`) and the
+`debugfs_create_u32` files `aggr_tolerance`, `epoch_period`,
+`epoch_affinity_timeout`, `overaggr_pct` and `imb_pct`, all 0644.
 Instruction-mode admission and limits are defined in
 `scheduler/specification/spec.md` §3.1.1.
 
@@ -3217,9 +3222,11 @@ because uaccess does no pointer masking, and the x86-only issues read
 from the CPU's CLIDR plus DT-only unified levels; geometry, `id` and sharing
 from the DT `next-level-cache` chain; and the `use_arch_info` fallback
 (no geometry, L1 private, other levels shared by all online CPUs) when that
-description is missing or incomplete. `cpu<N>/cpu_capacity` is
-`capacity-dmips-mhz` from the CPUs `cpu-map` references, scaled to 1024,
-else 1024. `cpu<N>/regs/identification/{midr_el1,revidr_el1,aidr_el1}` are the
+description is missing or incomplete. `cpu<N>/cpu_capacity`, on both
+architectures, is the capacity that the scheduler uses
+(`narf_scheduler::cpu_capacity`), 1024 for the best CPU and for equal ones. On
+arm64 it is `capacity-dmips-mhz` from the CPUs `cpu-map` references, scaled to
+1024. `cpu<N>/regs/identification/{midr_el1,revidr_el1,aidr_el1}` are the
 registers the CPU recorded, by the first of which perf finds its event tables;
 `smidr_el1` is absent. The global `cpufreq/` exists with no driver.
 

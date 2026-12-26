@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux CPU capacity ABI: drivers/base/topology.c (cpu_capacity_show) and
-// drivers/base/arch_topology.c (parse_dt_topology, get_cpu_for_node,
-// topology_parse_cpu_capacity, topology_normalize_cpu_scale).
+// Linux CPU capacity: drivers/base/arch_topology.c (parse_dt_topology,
+// get_cpu_for_node, topology_parse_cpu_capacity,
+// topology_normalize_cpu_scale).
 // Linux kernel credits: see LICENSES.md.
 
-//! `/sys/devices/system/cpu/cpu<N>/cpu_capacity` on aarch64.
+//! The capacity of aarch64's CPUs, for the scheduler
+//! (`narf_scheduler::cpu_capacity`) and
+//! `/sys/devices/system/cpu/cpu<N>/cpu_capacity`.
 //!
 //! Linux arm64 reads `capacity-dmips-mhz` from the CPU nodes `cpu-map`
 //! references, in `cpu-map` order, and scales the largest to
@@ -16,11 +18,12 @@
 //! (`of_clk_get` + `clk_get_rate`) and later by the cpufreq policy's
 //! `max_freq`. NARF has no clock framework and no aarch64 cpufreq driver,
 //! so the reference frequency is 1 for every CPU, which is what Linux
-//! uses for a CPU without a clock. The value is reported only; NARF's
-//! executor does no capacity-aware placement.
+//! uses for a CPU without a clock. Nor does it read the ACPI `_CPC` there,
+//! from which Linux takes the capacities of a machine without a devicetree
+//! (`topology_init_cpu_capacity_cppc`).
 
-use super::{get_or_create_child, kobject_add_attr, Kobject};
-use alloc::{format, sync::Arc, vec, vec::Vec};
+use super::{add_cpu_capacity, get_or_create_child, Kobject};
+use alloc::{format, vec, vec::Vec};
 use narf_bus::of_cpu;
 
 /// `SCHED_CAPACITY_SHIFT`.
@@ -68,21 +71,19 @@ fn capacities(blob: Option<&[u8]>, n: u32, aff_of: &dyn Fn(u32) -> Option<u32>) 
         .collect()
 }
 
-/// `cpu<N>/cpu_capacity` for every CPU.
-pub(super) fn populate(cpu_dir: &Arc<Kobject>, n: u32) {
+/// Tell the scheduler what the devicetree says of the `n` CPUs
+/// (`update_topology_flags_workfn`).
+pub(super) fn init_capacities(n: u32) {
+    use narf_scheduler::cpu_capacity::{rebuild_sched_domains, set_cpu_capacity};
     let caps = capacities(
         of_cpu::boot_blob(),
         n,
         &narf_arch::aarch64::cpu::mpidr_aff_of,
     );
-    publish(cpu_dir, &caps);
-}
-
-fn publish(cpu_dir: &Arc<Kobject>, caps: &[u64]) {
-    for (cpu, &cap) in caps.iter().enumerate() {
-        let kobj = get_or_create_child(cpu_dir, &format!("cpu{cpu}"));
-        kobject_add_attr(&kobj, "cpu_capacity", move || format!("{cap}\n"));
+    for (cpu, &capacity) in (0u32..).zip(&caps) {
+        set_cpu_capacity(cpu, capacity, SCHED_CAPACITY_SCALE);
     }
+    rebuild_sched_domains();
 }
 
 fn cpu_map_blob(dmips: &[Option<u32>], cluster_of: &[u32]) -> Vec<u8> {
@@ -180,7 +181,9 @@ fn smoke_sysfs_cpu_capacity_dt() -> narf_kernel_test::TestResult {
         return TestResult::Fail("no cpu-map must leave every CPU at 1024");
     }
     let root = Kobject::new_root("cpu");
-    publish(&root, &[512, 1024]);
+    for (name, capacity) in [("cpu0", 512), ("cpu1", 1024)] {
+        add_cpu_capacity(&get_or_create_child(&root, name), move || capacity);
+    }
     if root
         .get_child("cpu0")
         .and_then(|c| c.attr_show("cpu_capacity"))

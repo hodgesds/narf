@@ -28,7 +28,7 @@ kernel_test_in!("scheduler", smoke_scheduler_direct_handoff_is_local_only);
 /// dispatch. Pins the allowlist so a future default-policy flip cannot
 /// silently disable #3112's pipe sync handoff again.
 fn smoke_scheduler_direct_handoff_gate_admits_eevdf() -> TestResult {
-    use crate::policy::policy_allows_direct_handoff;
+    use crate::policy::{policy_allows_direct_handoff, uses_core_placement};
     use crate::TaskHandle;
     use crate::{ClassScheduler, CpuId, EevdfScheduler, FifoScheduler, RunQueue, Scheduler};
 
@@ -58,6 +58,10 @@ fn smoke_scheduler_direct_handoff_gate_admits_eevdf() -> TestResult {
     }
     if policy_allows_direct_handoff(Some(&ExternalPolicy)) {
         return TestResult::Fail("direct-handoff gate admitted an external policy");
+    }
+    // On CPUs of unequal capacity the core places wakees by itself.
+    if !uses_core_placement(Some(&EevdfScheduler)) || uses_core_placement(Some(&ExternalPolicy)) {
+        return TestResult::Fail("the core placed wakees past a policy that does so itself");
     }
     TestResult::Pass
 }
@@ -1750,6 +1754,7 @@ fn smoke_scheduler_fork_balance_counts_run_queues() -> TestResult {
     let own = crate::ExecLoad {
         load: u64::MAX,
         util: u64::MAX,
+        util_est: 0,
     };
     let exec = crate::balance_run_queue(me, me, Some(own), now);
     if exec.nr_running != 0 || exec.load != 0 || exec.util != 0 {

@@ -82,6 +82,15 @@ impl TaskMm {
         Some(seen)
     }
 
+    /// Look at the held address space, under the same condition as
+    /// [`Self::snapshot`] and without a second reference.
+    pub(crate) fn with<R>(&self, look: impl FnOnce(&AddressSpace) -> R) -> Option<R> {
+        let space = self.take()?;
+        let seen = look(&space);
+        self.put(Some(space));
+        Some(seen)
+    }
+
     /// Whether this is a user task's cell, including while the task runs.
     #[inline]
     pub(crate) fn is_user(&self) -> bool {

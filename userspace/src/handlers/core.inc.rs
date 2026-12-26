@@ -13060,7 +13060,9 @@ pub fn handle_numa_hint_fault(va: u64) -> bool {
                 rss_pages,
             };
             let visible = task_to_linux_tid_raw(task).unwrap_or(task);
-            t.numa.fault(task, visible, &touch, numa_nearest_with_cpus)
+            let wait = t.numa.fault(task, visible, &touch, numa_nearest_with_cpus);
+            t.cputime.set_numa_preferred(t.numa.preferred());
+            wait
         })
         .flatten();
         if let Some(period_ms) = wait {
@@ -13424,6 +13426,7 @@ pub(crate) fn numa_fork(parent_task: u64, child_task: u64) {
     };
     if Arc::ptr_eq(&parent.process_cputime, &child.process_cputime) {
         child.numa.start_thread(&parent.numa);
+        child.cputime.set_numa_preferred(child.numa.preferred());
         // `init_numa_balancing` of a new thread: stagger when scans start.
         let users = thread_group_live_count(task_to_pid_raw(parent_task).unwrap_or(parent_task));
         let rss = current_address_space().map_or(0, |space| space.memory_stats().resident_pages);
@@ -17086,6 +17089,8 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // fallible step separates this from the spawn, so it can't leak.
     if share_thread {
         thread_group_live_inc(child_visible_pid);
+        // `mm_init_sched`, when there is a second thread to keep together.
+        narf_scheduler::cache_aware::prepare(&child_as);
     }
     // Reserve and register the child now, but do not enqueue it until all
     // inherited state below has been installed.  A vfork/posix_spawn child may
@@ -17110,7 +17115,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // The CPUs of the creator's cpuset, which the child will be in as well.
     let place = narf_scheduler::task_affinity(narf_scheduler::TaskId(parent_pid))
         .unwrap_or(child_spec.affinity.allowed);
-    if let Some(cpu) = handler_sys_fork::fork_cpu(place, share_vm) {
+    if let Some(cpu) = handler_sys_fork::fork_cpu(place, share_vm, share_thread) {
         child_spec.affinity.preferred = Some(cpu);
     }
     let mut pending_child = match child_state {
@@ -20537,6 +20542,7 @@ pub(crate) fn exec_adopt_thread(task: u64, leader: u64) {
     crate::seccomp::fork(task, leader);
     numa_fork(task, leader);
     to.numa.take_over(&from.numa);
+    to.cputime.set_numa_preferred(to.numa.preferred());
     mount_ns_inherit(task, leader);
     #[cfg(feature = "container")]
     crate::namespaces::inherit_into_child(task, leader);

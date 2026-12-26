@@ -5,8 +5,8 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! The aarch64 parts of `/sys/devices/system/cpu/`: `vulnerabilities/`,
-//! the (driverless) `cpufreq/`, `cpu<N>/cpu_capacity`, `cpu<N>/cache/` and
-//! `cpu<N>/regs/identification/`.
+//! the (driverless) `cpufreq/`, `cpu<N>/cache/` and
+//! `cpu<N>/regs/identification/`, and what `cpu<N>/cpu_capacity` shows.
 //!
 //! Per-CPU identification (MIDR, ID registers, CLIDR, the firmware's
 //! Spectre answers) can only be read on the CPU it describes, so the boot
@@ -41,7 +41,7 @@ fn populate_regs(cpu_kobj: &Arc<Kobject>, facts: &CpuFacts) {
 /// that has already recorded.
 pub(super) fn populate(cpu_dir: &Arc<Kobject>, n: u32, online_mask: fn() -> CpuMask) {
     vulnerabilities_arm64::populate(cpu_dir, online_mask);
-    arch_topology::populate(cpu_dir, n);
+    arch_topology::init_capacities(n);
     // cpufreq_core_init: the global directory exists without a driver.
     // LINUX-GAP: no aarch64 cpufreq driver (SCMI perf, cppc_cpufreq,
     // cpufreq-dt), so it stays empty and no cpu<N>/cpufreq link exists,

@@ -36,9 +36,16 @@
 //!   the steal policies already use;
 //! - its **NUMA node** span, from the ACPI SRAT.
 //!
-//! And one number per CPU: its **core priority** (Linux
+//! On machines with clusters of cores that share an L2 (Linux `SD_CLUSTER`,
+//! the efficiency cores of Intel hybrid parts) also its **cluster**, and
+//! everywhere the **size** of its last-level cache, which the CPUs of one
+//! machine need not have in common.
+//!
+//! And two numbers per CPU: its **core priority** (Linux
 //! `sched_core_priority`, `arch_asym_cpu_priority`), which the cpufreq
-//! driver sets from the platform's preferred-core ranking.
+//! driver sets from the platform's preferred-core ranking, and its
+//! **capacity** (Linux `cpu_scale`), of which [`crate::cpu_capacity`] tells
+//! what it is for.
 //!
 //! Placement reads them the way Linux's fair class does:
 //!
@@ -111,6 +118,7 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, 
 use narf_lib::cpumask::{AtomicCpuMask, CpuMask};
 
 use crate::affinity::CpuId;
+use crate::cpu_capacity::CpuCapacities;
 
 /// The number of CPUs a topology mask can name (`narf_lib`'s `MAX_CPUS`).
 /// Masks never hold CPUs at or above this bound.
@@ -142,6 +150,21 @@ struct LlcShared {
     /// in nanoseconds.
     scan_busy_ns: AtomicU64,
     scan_total_ns: AtomicU64,
+    /// Linux `util_avg` and `capacity`: the utilisation and the capacity of the
+    /// LLC's CPUs at the last refresh. A capacity of zero is not known.
+    util_avg: AtomicU64,
+    capacity: AtomicU64,
+}
+
+/// What a refresh of [`LlcShared`] reads of one CPU.
+#[derive(Copy, Clone, Debug, Default)]
+pub(crate) struct LlcSample {
+    /// The busy and the accounted time so far, in nanoseconds.
+    pub busy_ns: u64,
+    pub total_ns: u64,
+    /// `cpu_util` and `capacity_of`, zero where nothing compares the caches.
+    pub util: u64,
+    pub capacity: u64,
 }
 
 /// NUMA nodes the distance table names (Linux `CONFIG_NODES_SHIFT` 6). A node
@@ -279,10 +302,31 @@ pub struct SchedTopology {
     registered: AtomicCpuMask,
     /// Linux `sched_core_priority`.
     priority: [AtomicI32; MAX_CPUS],
+    /// Linux `cpu_l2c_id`: which CPUs share an L2, where `arch` finds that they
+    /// may be more than the threads of one core.
+    cluster_id: [AtomicU64; MAX_CPUS],
+    /// Linux `cpu_clustergroup_mask(cpu)`. Empty where the L2 is not known.
+    cluster: [AtomicCpuMask; MAX_CPUS],
+    /// The size of each CPU's last-level cache in bytes (`get_cpu_cacheinfo_llc`
+    /// as that CPU reports it); zero when it is unknown.
+    llc_bytes: [AtomicU64; MAX_CPUS],
+    /// Linux `cpu_scale`, see [`crate::cpu_capacity`].
+    pub(crate) capacities: CpuCapacities,
     /// Indexed by the lowest CPU of the LLC.
     shared: [LlcShared; MAX_CPUS],
     /// Linux `sched_smt_present`: some core has more than one thread.
     smt_present: AtomicBool,
+    /// Linux `cpu_smt_num_threads`: the most threads that a core has.
+    smt_threads: AtomicU32,
+    /// Linux `sched_cache_present`: a last-level cache of several CPUs is not
+    /// the only one.
+    several_llcs: AtomicBool,
+    /// Linux `sched_cluster_active`: some L2 is shared by several cores.
+    cluster_active: AtomicBool,
+    /// Two last-level caches of different size are known. Everything that
+    /// compares cache sizes looks at this first, so it costs other machines
+    /// one load.
+    llc_sizes_differ: AtomicBool,
     /// Linux `sched_itmt_capable`.
     itmt_capable: AtomicBool,
     /// Linux `sysctl_sched_itmt_enabled`: the multi-core levels carry
@@ -311,6 +355,15 @@ pub(crate) fn register_current_cpu(llc: Option<u64>) {
     #[cfg(not(target_arch = "x86_64"))]
     let core = None;
     TOPOLOGY.register(cpu, core, llc);
+    #[cfg(target_arch = "x86_64")]
+    {
+        use narf_arch::x86_64::cache_topology::{cpu_cluster_id, current_llc};
+        TOPOLOGY.register_cache(
+            cpu,
+            cpu_cluster_id(cpu).map(u64::from),
+            current_llc().map_or(0, |llc| llc.bytes),
+        );
+    }
     // The SRAT map is keyed through the MADT, which a later CPU start may
     // have completed: rebuild rather than extend.
     TOPOLOGY.set_nodes(|cpu| narf_acpi::cpu_node(cpu as u32));
@@ -325,6 +378,7 @@ pub(crate) fn register_current_cpu(llc: Option<u64>) {
             TOPOLOGY.reclaim_distance.store(32, Ordering::Release);
         }
     }
+    TOPOLOGY.rebuild_capacity_domains();
 }
 
 /// Record one identity and link the CPUs that share it. Concurrent
@@ -380,6 +434,10 @@ impl SchedTopology {
             with_node: AtomicCpuMask::new(),
             registered: AtomicCpuMask::new(),
             priority: [const { AtomicI32::new(0) }; MAX_CPUS],
+            cluster_id: [const { AtomicU64::new(UNKNOWN) }; MAX_CPUS],
+            cluster: [const { AtomicCpuMask::new() }; MAX_CPUS],
+            llc_bytes: [const { AtomicU64::new(0) }; MAX_CPUS],
+            capacities: CpuCapacities::new(),
             shared: [const {
                 LlcShared {
                     has_idle_cores: AtomicBool::new(false),
@@ -388,16 +446,22 @@ impl SchedTopology {
                     scan_due: AtomicU64::new(0),
                     scan_busy_ns: AtomicU64::new(0),
                     scan_total_ns: AtomicU64::new(0),
+                    util_avg: AtomicU64::new(0),
+                    capacity: AtomicU64::new(0),
                 }
             }; MAX_CPUS],
             smt_present: AtomicBool::new(false),
+            smt_threads: AtomicU32::new(0),
+            several_llcs: AtomicBool::new(false),
+            cluster_active: AtomicBool::new(false),
+            llc_sizes_differ: AtomicBool::new(false),
             itmt_capable: AtomicBool::new(false),
             itmt_enabled: AtomicBool::new(false),
         }
     }
 
     /// [`Self::new`] on the heap, never materialised on the stack: with
-    /// `MAX_CPUS` = 1024 a topology is ~470 KiB, more than a kernel stack
+    /// `MAX_CPUS` = 1024 a topology is ~620 KiB, more than a kernel stack
     /// and a sizeable share of a host test thread's. For tests and models
     /// that need a topology of their own outside a `static`.
     pub fn new_boxed() -> alloc::boxed::Box<Self> {
@@ -420,6 +484,7 @@ impl SchedTopology {
             .core_id
             .iter_mut()
             .chain(topology.llc_id.iter_mut())
+            .chain(topology.cluster_id.iter_mut())
         {
             *id.get_mut() = UNKNOWN;
         }
@@ -445,8 +510,59 @@ impl SchedTopology {
         }
         link(&self.llc_id, &self.llc, cpu, llc);
         if !self.llc_span(cpu).is_empty() {
-            self.with_llc.set(cpu, Ordering::Release);
+            self.with_llc.set(cpu, Ordering::AcqRel);
         }
+        let threads = self.smt_mask(cpu).count() as u32;
+        self.smt_threads.fetch_max(threads, Ordering::Release);
+        // `sd_in_multi_llcs`: "it does not make sense to aggregate to 1 CPU".
+        // Only among the CPUs whose cache is known: on arm64 every CPU
+        // registers without one first, and learns it from the firmware later.
+        if !self.several_llcs.load(Ordering::Relaxed) {
+            let known = self.with_llc.load(Ordering::Acquire);
+            let several = |cpu: usize| {
+                let llc = self.llc_span(cpu);
+                llc.count() > 1 && !known.is_subset_of(&llc)
+            };
+            if known.iter().any(several) {
+                self.several_llcs.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    /// Publish what else is known about `cpu`'s caches: the identity of the L2
+    /// it shares with other cores, and the size of its last-level cache in
+    /// bytes, zero when it is unknown. Call it after [`Self::register`] for the
+    /// same CPU; bring-up and test entry point like that one.
+    pub fn register_cache(&self, cpu: usize, cluster: Option<u64>, llc_bytes: u64) {
+        if cpu >= MAX_CPUS {
+            return;
+        }
+        // Linux drops a cluster domain that is no more than the core
+        // (`sd_parent_degenerate`).
+        if link(&self.cluster_id, &self.cluster, cpu, cluster)
+            && self.cluster_span(cpu) != self.smt_mask(cpu)
+        {
+            self.cluster_active.store(true, Ordering::Release);
+        }
+        // `SeqCst`, as in `link`: of two CPUs that start together, one sees the
+        // size of the other.
+        self.llc_bytes[cpu].store(llc_bytes, Ordering::SeqCst);
+        let differs = |other: &AtomicU64| {
+            let other = other.load(Ordering::SeqCst);
+            other != 0 && other != llc_bytes
+        };
+        if llc_bytes != 0 && self.llc_bytes.iter().any(differs) {
+            self.llc_sizes_differ.store(true, Ordering::Release);
+        }
+    }
+
+    /// The firmware's tables tell the last-level cache of a CPU that registered
+    /// without one: see [`crate::steal::publish_firmware_llc`].
+    pub(crate) fn learn_llc(&self, cpu: usize, id: u64, bytes: u64) {
+        self.register(cpu, None, Some(id));
+        self.register_cache(cpu, None, bytes);
+        // Which CPUs a search by capacity covers depends on the caches.
+        self.rebuild_capacity_domains();
     }
 
     /// Rebuild every CPU's NUMA node span from `node_of`.
@@ -568,6 +684,57 @@ impl SchedTopology {
             .map_or(CpuMask::EMPTY, |mask| mask.load(Ordering::Relaxed))
     }
 
+    /// Linux `cpu_clustergroup_mask(cpu)`: the CPUs that share `cpu`'s L2;
+    /// empty when they are unknown.
+    #[inline]
+    pub fn cluster_span(&self, cpu: usize) -> CpuMask {
+        self.cluster
+            .get(cpu)
+            .map_or(CpuMask::EMPTY, |mask| mask.load(Ordering::Relaxed))
+    }
+
+    /// Linux `cpu_smt_num_threads`.
+    #[inline]
+    pub(crate) fn smt_threads(&self) -> u32 {
+        self.smt_threads.load(Ordering::Relaxed).max(1)
+    }
+
+    /// Linux `sched_cache_present`: there is more than one last-level cache,
+    /// and one of several CPUs.
+    #[inline]
+    pub(crate) fn several_llcs(&self) -> bool {
+        self.several_llcs.load(Ordering::Relaxed)
+    }
+
+    /// Linux `cpus_share_cache(a, b)`; false when a cache is not known.
+    #[inline]
+    pub(crate) fn share_llc(&self, a: usize, b: usize) -> bool {
+        self.llc
+            .get(a)
+            .is_some_and(|mask| mask.contains(b, Ordering::Relaxed))
+    }
+
+    /// Linux `sched_cluster_active`: some cores share an L2.
+    #[inline]
+    pub fn cluster_active(&self) -> bool {
+        self.cluster_active.load(Ordering::Relaxed)
+    }
+
+    /// The size in bytes of `cpu`'s last-level cache as that CPU reports it;
+    /// zero when it is unknown.
+    #[inline]
+    pub fn llc_bytes(&self, cpu: usize) -> u64 {
+        self.llc_bytes
+            .get(cpu)
+            .map_or(0, |bytes| bytes.load(Ordering::Relaxed))
+    }
+
+    /// Whether the machine has last-level caches of different sizes.
+    #[inline]
+    pub fn llc_sizes_differ(&self) -> bool {
+        self.llc_sizes_differ.load(Ordering::Relaxed)
+    }
+
     /// The CPUs of `cpu`'s NUMA node; empty when it is unknown.
     #[inline]
     pub fn node_span(&self, cpu: usize) -> CpuMask {
@@ -631,14 +798,20 @@ impl SchedTopology {
         }
     }
 
+    /// Every CPU that ever registered.
+    #[inline]
+    pub(crate) fn registered_cpus(&self) -> CpuMask {
+        self.registered.load(Ordering::Relaxed)
+    }
+
     /// The CPU ids worth scanning when no span narrows a search: every CPU
     /// that registered, plus every id below `cpu_id_bound` (Linux
     /// `nr_cpu_ids`: each id the firmware reported or that was ever marked
     /// online). Walking the complement of a span over all `MAX_CPUS` ids
     /// instead would cost a closure call per absent CPU on a wake.
     #[inline]
-    fn present_ids(&self) -> CpuMask {
-        self.registered.load(Ordering::Relaxed) | CpuMask::first_n(narf_lib::smp::cpu_id_bound())
+    pub(crate) fn present_ids(&self) -> CpuMask {
+        self.registered_cpus() | CpuMask::first_n(narf_lib::smp::cpu_id_bound())
     }
 
     /// Linux `sched_smt_active()`.
@@ -699,7 +872,7 @@ impl SchedTopology {
 
     /// The scan bound of `cpu`'s LLC, [`NOT_MEASURED`] without one.
     #[inline]
-    fn nr_idle_scan(&self, cpu: usize) -> u32 {
+    pub(crate) fn nr_idle_scan(&self, cpu: usize) -> u32 {
         self.llc_shared(cpu).map_or(NOT_MEASURED, |shared| {
             shared.nr_idle_scan.load(Ordering::Relaxed)
         })
@@ -712,10 +885,20 @@ impl SchedTopology {
             .is_some_and(|shared| now >= shared.scan_due.load(Ordering::Relaxed))
     }
 
+    /// Linux `get_llc_stats`: the utilisation and the capacity of the CPUs of
+    /// `cpu`'s LLC, as of the last [`Self::update_idle_scan`]. `None` while they
+    /// are not known.
+    #[inline]
+    pub(crate) fn llc_stats(&self, cpu: usize) -> Option<(u64, u64)> {
+        let shared = self.llc_shared(cpu)?;
+        let capacity = shared.capacity.load(Ordering::Relaxed);
+        (capacity != 0).then(|| (shared.util_avg.load(Ordering::Relaxed), capacity))
+    }
+
     /// Linux `update_idle_cpu_scan`: set the scan bound of `cpu`'s LLC from how
-    /// busy its CPUs were since the last refresh. `sample(c)` is the busy and
-    /// the accounted time of CPU `c` so far, in nanoseconds, or `None` if `c`
-    /// takes no part in scheduling.
+    /// busy its CPUs were since the last refresh, and its utilisation and
+    /// capacity (`record_sg_llc_stats`). `sample(c)` is what CPU `c` adds, or
+    /// `None` if `c` takes no part in scheduling.
     ///
     /// One CPU does it, once per `interval` cycles, and writes the bound only
     /// when it changes: every wake in the LLC reads that cache line.
@@ -724,7 +907,7 @@ impl SchedTopology {
         cpu: usize,
         now: u64,
         interval: u64,
-        sample: &dyn Fn(usize) -> Option<(u64, u64)>,
+        sample: &dyn Fn(usize) -> Option<LlcSample>,
     ) {
         let Some(shared) = self.llc_shared(cpu) else {
             return;
@@ -734,11 +917,16 @@ impl SchedTopology {
         }
         if now >= shared.scan_due.load(Ordering::Relaxed) {
             let (mut busy, mut total, mut weight) = (0u64, 0u64, 0u32);
-            for (b, t) in self.llc_span(cpu).iter().filter_map(sample) {
-                busy = busy.saturating_add(b);
-                total = total.saturating_add(t);
+            let (mut util, mut capacity) = (0u64, 0u64);
+            for sample in self.llc_span(cpu).iter().filter_map(sample) {
+                busy = busy.saturating_add(sample.busy_ns);
+                total = total.saturating_add(sample.total_ns);
+                util = util.saturating_add(sample.util);
+                capacity = capacity.saturating_add(sample.capacity);
                 weight += 1;
             }
+            shared.util_avg.store(util, Ordering::Relaxed);
+            shared.capacity.store(capacity, Ordering::Relaxed);
             let last_busy = shared.scan_busy_ns.swap(busy, Ordering::Relaxed);
             let last_total = shared.scan_total_ns.swap(total, Ordering::Relaxed);
             // The first sample has nothing to compare with, and a CPU that
@@ -818,28 +1006,71 @@ impl SchedTopology {
         }
         let mut budget = limit;
         let mut cpus = span.without(target);
-        for cpu in cpus.iter_wrap(target + 1) {
+        // "Scan cluster first": `sched_cluster_active` and `SD_CLUSTER`.
+        if self.cluster_active() {
+            let cluster = self.cluster_span(target) & cpus;
+            if self.scan_idle(
+                &cluster,
+                &mut cpus,
+                has_idle_core,
+                target,
+                &mut budget,
+                scan,
+                &mut found,
+            ) {
+                return found;
+            }
+            cpus = cpus.and_not(&cluster);
+        }
+        let rest = cpus;
+        self.scan_idle(
+            &rest,
+            &mut cpus,
+            has_idle_core,
+            target,
+            &mut budget,
+            scan,
+            &mut found,
+        );
+        found
+    }
+
+    /// One `for_each_cpu_wrap` loop of `select_idle_cpu`, over `span`. `cpus`
+    /// are the CPUs not judged yet. Returns whether the search is over: a core
+    /// or CPU was found, or `budget` is used up.
+    #[allow(clippy::too_many_arguments)]
+    fn scan_idle(
+        &self,
+        span: &CpuMask,
+        cpus: &mut CpuMask,
+        has_idle_core: bool,
+        target: usize,
+        budget: &mut u32,
+        scan: &Scan<'_>,
+        found: &mut Found,
+    ) -> bool {
+        for cpu in span.iter_wrap(target + 1) {
             // A core already judged took its threads out of `cpus`.
             if !cpus.contains(cpu) || !(scan.usable)(cpu) {
                 continue;
             }
             if has_idle_core {
-                if self.select_idle_core(cpu, &mut cpus, &mut found.idle, scan) {
+                if self.select_idle_core(cpu, cpus, &mut found.idle, scan) {
                     found.core = Some(cpu);
-                    break;
+                    return true;
                 }
             } else {
-                if budget == 0 {
-                    break;
+                if *budget == 0 {
+                    return true;
                 }
-                budget -= 1;
+                *budget -= 1;
                 if (scan.idle)(cpu) {
                     found.idle = Some(cpu);
-                    break;
+                    return true;
                 }
             }
         }
-        found
+        false
     }
 
     /// The part of Linux `select_idle_sibling` that searches one last-level
@@ -910,7 +1141,8 @@ impl SchedTopology {
     ///    scan passed, clearing the flag; when it is clear, an idle thread of
     ///    `prev_cpu`'s own core (`select_idle_smt`), then the first idle CPU
     ///    (`select_idle_cpu`), looking at no more CPUs than the LLC's scan
-    ///    bound. Without SMT this is the first idle CPU. An LLC busy beyond
+    ///    bound. The CPUs that share `prev_cpu`'s L2 are scanned before the
+    ///    others. Without SMT this is the first idle CPU. An LLC busy beyond
     ///    85% is not scanned.
     /// 3. Outside the LLC, where Linux's fast path does not look: the node,
     ///    then any CPU, a fully idle core before an idle thread. This keeps
@@ -1196,12 +1428,30 @@ impl SchedTopology {
     /// Forget everything (smokes build a topology of their own).
     #[doc(hidden)]
     pub(crate) fn __reset_for_test(&self) {
-        for id in self.core_id.iter().chain(&self.llc_id) {
+        for id in self
+            .core_id
+            .iter()
+            .chain(&self.llc_id)
+            .chain(&self.cluster_id)
+        {
             id.store(UNKNOWN, Ordering::SeqCst);
         }
-        for mask in self.smt.iter().chain(&self.llc).chain(&self.node) {
+        for mask in self
+            .smt
+            .iter()
+            .chain(&self.llc)
+            .chain(&self.node)
+            .chain(&self.cluster)
+        {
             mask.store(&CpuMask::EMPTY, Ordering::SeqCst);
         }
+        for bytes in &self.llc_bytes {
+            bytes.store(0, Ordering::SeqCst);
+        }
+        self.smt_threads.store(0, Ordering::SeqCst);
+        self.several_llcs.store(false, Ordering::SeqCst);
+        self.cluster_active.store(false, Ordering::SeqCst);
+        self.llc_sizes_differ.store(false, Ordering::SeqCst);
         for id in &self.node_id {
             id.store(0, Ordering::SeqCst);
         }
@@ -1215,6 +1465,7 @@ impl SchedTopology {
         for priority in &self.priority {
             priority.store(0, Ordering::SeqCst);
         }
+        self.capacities.reset();
         for shared in &self.shared {
             shared.has_idle_cores.store(false, Ordering::SeqCst);
             shared.nr_idle_scan.store(NOT_MEASURED, Ordering::SeqCst);
@@ -1222,6 +1473,8 @@ impl SchedTopology {
             shared.scan_due.store(0, Ordering::SeqCst);
             shared.scan_busy_ns.store(0, Ordering::SeqCst);
             shared.scan_total_ns.store(0, Ordering::SeqCst);
+            shared.util_avg.store(0, Ordering::SeqCst);
+            shared.capacity.store(0, Ordering::SeqCst);
         }
         self.smt_present.store(false, Ordering::SeqCst);
         self.itmt_capable.store(false, Ordering::SeqCst);
@@ -1387,7 +1640,7 @@ mod tests {
     /// A wake looks at no more CPUs than the LLC's utilisation allows (Linux
     /// `SIS_UTIL`), and at none in an LLC busy beyond 85%.
     fn smoke_sched_wake_scan_bounded_by_llc_utilisation() -> TestResult {
-        use super::{sis_util_nr_scan, NOT_MEASURED};
+        use super::{sis_util_nr_scan, LlcSample, NOT_MEASURED};
         for (pct, nr) in [(0, 12), (25, 10), (50, 7), (85, 0), (100, 0)] {
             if sis_util_nr_scan(12, pct, 100) != nr {
                 return TestResult::Fail("the scan bound is not Linux's");
@@ -1400,7 +1653,20 @@ mod tests {
         if topology.nr_idle_scan(0) != NOT_MEASURED || wake(&topology, 0, busy, ONLINE) != Some(9) {
             return TestResult::Fail("an LLC that was not measured bounded the scan");
         }
-        topology.update_idle_scan(0, 1_000, 500, &|_| Some((10, 100)));
+        let sample = |busy_ns: u64, total_ns: u64| LlcSample {
+            busy_ns,
+            total_ns,
+            util: 256,
+            capacity: 1024,
+        };
+        if topology.llc_stats(0).is_some() {
+            return TestResult::Fail("an LLC that was not measured has a utilisation");
+        }
+        topology.update_idle_scan(0, 1_000, 500, &|_| Some(sample(10, 100)));
+        // Of twelve CPUs, and all of them read the same.
+        if topology.llc_stats(5) != Some((12 * 256, 12 * 1024)) {
+            return TestResult::Fail("the utilisation is not the sum of the CPUs'");
+        }
         if topology.nr_idle_scan(0) != NOT_MEASURED {
             return TestResult::Fail("one sample gave a bound");
         }
@@ -1408,7 +1674,7 @@ mod tests {
             return TestResult::Fail("the next refresh is not due one interval later");
         }
         // Busy for 50 of the 100 ns since.
-        topology.update_idle_scan(3, 1_500, 500, &|_| Some((60, 200)));
+        topology.update_idle_scan(3, 1_500, 500, &|_| Some(sample(60, 200)));
         if topology.nr_idle_scan(0) != 7 {
             return TestResult::Fail("a half-busy LLC of twelve CPUs is not bounded to seven");
         }
@@ -1418,7 +1684,7 @@ mod tests {
         if wake(&topology, 0, ONLINE & !(1 << 5), ONLINE) != Some(5) {
             return TestResult::Fail("the scan missed an idle CPU within its bound");
         }
-        topology.update_idle_scan(0, 2_000, 500, &|_| Some((2_200, 2_340)));
+        topology.update_idle_scan(0, 2_000, 500, &|_| Some(sample(2_200, 2_340)));
         if topology.nr_idle_scan(0) != 0 {
             return TestResult::Fail("an overloaded LLC is still scanned");
         }

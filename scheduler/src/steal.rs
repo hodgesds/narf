@@ -95,8 +95,25 @@ pub(crate) fn register_current_cpu() {
     );
 }
 
+/// Publish the last-level cache of `cpu` where the firmware's tables describe
+/// it and not the CPU, as on arm64, and they are read after the CPU started:
+/// an identity that is equal exactly for the CPUs that share the cache, and its
+/// size in bytes, zero when it is unknown. Linux `cacheinfo_cpu_online` with
+/// `update_siblings_masks` (`last_level_cache_is_shared`). Call it once for
+/// each CPU.
+pub fn publish_firmware_llc(cpu: u32, id: u64, bytes: u64) {
+    let index = cpu as usize;
+    let Some(cell) = LLC_IDS.get(index).filter(|_| id != UNKNOWN_LLC) else {
+        return;
+    };
+    cell.store(id, Ordering::Release);
+    crate::topology::current().learn_llc(index, id, bytes);
+    TOPOLOGY_GENERATION.fetch_add(1, Ordering::Release);
+}
+
 /// Last-level-cache identity of one logical CPU, as published by
-/// [`register_current_cpu`] during BSP/AP scheduler startup.
+/// [`register_current_cpu`] during BSP/AP scheduler startup or by
+/// [`publish_firmware_llc`].
 ///
 /// The identity is the opaque value from
 /// `narf_arch::x86_64::cache_topology::current_llc_id` (or `None` where the

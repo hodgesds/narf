@@ -575,6 +575,8 @@ pub fn capture() {
 // (after `wwan-usb-mbim`) and `acpi-gpes` (after `acpi-input`), Device gains
 // `pstore` (after `psmouse-extensions`), Late gains `perf-pmus` (before
 // `measured-boot`). Derived from the registration sites.
+// DELTA (2026-12-25, amd_x3d_vcache): Subsys gains `amd_x3d_vcache` (after
+// `samsung-galaxybook`).
 // DELTA (2026-12-24, AC'97 and AudioPCI): Subsys gains `snd-intel8x0` and
 // `snd-ens137x` (after `hda-pci`, their order in `audio/src/lib.rs`).
 // DELTA (2026-12-24, Fusion MPT): Subsys gains `mptfusion` (after `mpt3sas`),
@@ -756,6 +758,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "acpi-battery",
         "acpi-ac-adapter",
         "samsung-galaxybook",
+        "amd_x3d_vcache",
         "acpi-thermal",
         "acpi-fan",
         "pwm-fan-dt",
