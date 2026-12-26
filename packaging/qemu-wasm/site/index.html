@@ -1,0 +1,57 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
+<!-- SPDX-FileCopyrightText: NARF contributors -->
+<!-- Linux kernel credits: see LICENSES.md. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NARF · Serial console</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="./xterm.css">
+<style>
+* {box-sizing:border-box}
+:root {color-scheme:dark; --mint:#7ff0bd; --border:#303b42}
+body {margin:0;background:#11181d;color:#e5ecee;font:14px system-ui,sans-serif}
+main {width:min(1100px,94%); margin:0 auto; padding:4vh 0}
+header,footer,.tools,.row {display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+header,footer,.row {justify-content:space-between}
+header {margin-bottom:22px}
+h1 {font-size:22px;margin:0;display:flex;align-items:center;gap:12px;letter-spacing:1.5px}
+h1 span {font-weight:400;letter-spacing:0;color:#abb9bf;font-size:16px}
+svg {color:var(--mint)}
+button {cursor:pointer;border:1px solid #41525c;color:#dce7ec;background:#202b32;border-radius:6px;
+        padding:7px 13px;font:inherit}
+button:hover {border-color:var(--mint)}
+.row {padding:12px 18px;border-bottom:1px solid var(--border);background:#182127}
+#status {color:var(--mint)}
+.detail,footer {color:#a6b7c0;font-size:13px}
+section {background:#080f13;border:1px solid var(--border);border-radius:10px;overflow:hidden}
+#terminal {height:clamp(330px,70dvh,800px);padding:16px;overflow:hidden}
+footer {margin-top:15px}
+code {color:#c2d8e4}
+a {color:inherit}
+@media(max-width:600px){.detail,h1 span{display:none}#terminal{padding:8px}main{padding:16px 0}}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1><svg viewBox="0 0 32 32" width="32" height="32" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true">
+    <rect x="2" y="2" width="28" height="28" rx="7"/><path d="M8 10l6 6-6 6m8-1h8"/>
+  </svg>NARF <span>Serial console</span></h1>
+  <div class="tools"><span class="detail">x86_64 &nbsp; / &nbsp; 1 vCPU &nbsp; / &nbsp; 1 GiB RAM</span>
+    <button id="restart" title="Discard this session and reboot">Restart VM</button></div>
+</header>
+<section>
+  <div class="row"><code>ttyS0</code><span id="status" role="status">Preparing browser…</span></div>
+  <div id="terminal"></div>
+</section>
+<footer>
+  <span>Runs in this tab. No network or persistent disk.</span>
+  <a href="https://github.com/ktock/qemu-wasm" target="_blank" rel="noopener">QEMU Wasm</a>
+</footer>
+</main>
+<script type="module" src="./boot.js"></script>
+</body>
+</html>
