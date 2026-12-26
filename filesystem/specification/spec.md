@@ -197,8 +197,10 @@ transport. Each write is one `struct uhid_event`, zero where it is cut short.
 `UHID_CREATE2` registers the device with `narf_input::hid_device` and binds a
 driver (`HidDevice::bind`), so it has a hidraw node and the evdev nodes its
 descriptor asks for; a second one is `EALREADY` (`FsError::AlreadyStarted`),
-an empty descriptor or one above 4096 bytes `EINVAL`. A descriptor that does
-not parse makes a device no driver takes. `UHID_INPUT2` and the older
+an empty descriptor or one above 4096 bytes `EINVAL`. The descriptor is
+corrected as any transport's is (`narf_hid::fixup`). One that does not parse,
+and a device that `narf_hid::quirks` says no HID driver is for, makes a device
+no driver takes. `UHID_INPUT2` and the older
 `UHID_INPUT` deliver a report, dropped when it is empty or its id is not an
 input report of the descriptor. `UHID_DESTROY` or the last close removes the
 device. Without one these are `EINVAL`, and an event that is not the
