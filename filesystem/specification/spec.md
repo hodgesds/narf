@@ -5272,7 +5272,8 @@ coverage are recorded in
 
 `procfs::sys_net` serves `/proc/sys/net`. The keys below `conf/<device>/` are a
 device's, and those that the socket layer registers for itself
-(`net/core/rps_default_mask`, `net/ipv4/ping_group_range`) are its reader's network
+(`net/core/rps_default_mask`, `net/ipv4/ping_group_range`,
+`net/vsock/child_ns_mode`) are its reader's network
 namespace's; the others hold for the machine, where Linux has them once for each
 network namespace. The initial namespace may write everything, another one the keys
 of its own devices (`lo`'s are shared). Any other write is `EPERM`, and one to a
