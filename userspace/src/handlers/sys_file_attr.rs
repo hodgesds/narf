@@ -239,7 +239,11 @@ pub(super) fn fileattr_ioctl(
         return Some(Err(-errno));
     }
     let sb_flags = file.map_or(0, crate::fd::OpenFileDescription::sb_flags);
-    vfs_fileattr_set(&target, ask, sb_flags)
+    let set = vfs_fileattr_set(&target, ask, sb_flags);
+    if let (Some(Ok(())), Some(file)) = (&set, file) {
+        crate::fsnotify::hooks::changed_name(file, crate::fsnotify::bits::ATTRIB);
+    }
+    set
 }
 
 /// Both syscalls open with this, BEFORE the `usize` checks:
@@ -509,6 +513,13 @@ pub(crate) fn sys_file_setattr(ctx: &mut dyn TrapContext) {
         FileAttrPlace::Open(file) => file.sb_flags(),
     };
     let set = no_ioctl(vfs_fileattr_set(&target, ask, sb_flags));
+    if set.is_ok() {
+        use crate::fsnotify::{bits, hooks};
+        match &place {
+            FileAttrPlace::Path(path) => hooks::changed(path, bits::ATTRIB),
+            FileAttrPlace::Open(file) => hooks::changed_name(file, bits::ATTRIB),
+        }
+    }
     ctx.set_return(match set {
         Ok(()) => SyscallReturn::ok(0),
         Err(errno) => errno_ret(errno),

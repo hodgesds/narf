@@ -288,8 +288,10 @@ pub mod nr {
     pub const PERF_EVENT_OPEN: u32 = 336;
     pub const RECVMMSG: u32 = 337;
     pub const FANOTIFY_INIT: u32 = 338;
+    pub const FANOTIFY_MARK: u32 = 339;
     pub const PRLIMIT64: u32 = 340;
     pub const NAME_TO_HANDLE_AT: u32 = 341;
+    pub const OPEN_BY_HANDLE_AT: u32 = 342;
     pub const SYNCFS: u32 = 344;
     pub const SENDMMSG: u32 = 345;
     pub const SETNS: u32 = 346;
@@ -739,6 +741,7 @@ pub fn dispatch(nr: u32, ctx: &mut dyn TrapContext) -> Option<Syscall> {
         PERF_EVENT_OPEN => forward_sx(ctx, Syscall::PerfEventOpen, 0b1110),
         FANOTIFY_INIT => forward(ctx, Syscall::FanotifyInit),
         NAME_TO_HANDLE_AT => forward_sx(ctx, Syscall::NameToHandleAt, 0b10001),
+        OPEN_BY_HANDLE_AT => forward_sx(ctx, Syscall::OpenByHandleAt, 0b1),
         SYNCFS => forward_sx(ctx, Syscall::Syncfs, 0b1),
         SETNS => forward_sx(ctx, Syscall::Setns, 0b11),
         KCMP => forward_sx(ctx, Syscall::Kcmp, 0b111),
@@ -823,7 +826,7 @@ pub fn dispatch(nr: u32, ctx: &mut dyn TrapContext) -> Option<Syscall> {
         FSTATFS64 => super::misc::statfs(ctx, true, true),
         SYSINFO => super::misc::sysinfo(ctx),
         TRUNCATE | FTRUNCATE | TRUNCATE64 | FTRUNCATE64 | FALLOCATE | FADVISE64 | FADVISE64_64
-        | READAHEAD | SYNC_FILE_RANGE => super::misc::split_offsets(ctx, nr),
+        | READAHEAD | SYNC_FILE_RANGE | FANOTIFY_MARK => super::misc::split_offsets(ctx, nr),
         PREADV => super::misc::preadv(ctx, Syscall::Preadv, false),
         PWRITEV => super::misc::preadv(ctx, Syscall::Pwritev, false),
         PREADV2 => super::misc::preadv(ctx, Syscall::Preadv2, true),

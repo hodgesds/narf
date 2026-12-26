@@ -422,7 +422,7 @@ fn smoke_perf_records_use_linux_thread_ids() -> TestResult {
         let frames = ring.frames.clone();
         crate::perf_event::on_fork(FAKE_TASK, CHILD_PID, FAKE_TASK, CHILD_TASK);
         crate::perf_event::on_comm(CHILD_TASK, "perf-thread");
-        crate::perf_event::on_mmap(CHILD_TASK, -1, 0x4000, 4096, 0, 5, 2);
+        crate::perf_event::on_mmap(CHILD_TASK, None, 0x4000, 4096, 0, 5, 2);
         if !crate::perf_event::sample_fd_for_test(fd, CHILD_TASK, 0x4000) {
             return Err("perf identity conversion broke raw task membership");
         }

@@ -336,6 +336,13 @@ pub async fn sync_filesystem(fs: &Arc<dyn FsInstance>) -> Result<(), FsError> {
     crate::sync_all::sync_one(fs).await
 }
 
+/// Whether an active superblock shows the inodes `inodes`.
+fn shows(inodes: usize) -> bool {
+    let live: Vec<Arc<SuperActive>> = ACTIVE.lock().values().filter_map(Weak::upgrade).collect();
+    // Released outside the lock, as in `active_filesystems`.
+    live.iter().any(|active| active.inodes == inodes)
+}
+
 static SHUTDOWNS: AtomicU64 = AtomicU64::new(0);
 
 /// Superblock shutdowns completed this boot.
@@ -346,6 +353,11 @@ pub fn shutdowns() -> u64 {
 /// `generic_shutdown_super`: the dentries go, then its sync, the writeback context's teardown
 /// (`bdi_unregister`), then the module release.
 async fn run(shutdown: Shutdown) {
+    // `fsnotify_sb_delete`, while the inodes that are watched are held.
+    let inodes = shutdown.fs.inode_identity();
+    if !shows(inodes) {
+        crate::watch::tell_gone(inodes);
+    }
     // `security_sb_delete`. Before the sync, which writes out what an inode
     // whose last reference goes here leaves to be freed.
     let held = core::mem::take(&mut *shutdown.held.lock());
