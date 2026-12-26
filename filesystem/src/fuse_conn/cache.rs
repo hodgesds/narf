@@ -273,8 +273,9 @@ impl FuseInode {
             return;
         }
         let mut known = self.known.lock();
-        if version >= known.version && end < known.attr.size && !known.unstable {
+        if version >= known.version.max(known.taken) && end < known.attr.size && !known.unstable {
             known.version = self.conn.next_attr_version();
+            known.resized = known.version;
             known.attr.size = end;
         }
     }

@@ -223,6 +223,7 @@ impl FuseInode {
             // `fuse_truncate_update_attr`.
             let mut known = self.known.lock();
             known.version = self.conn.next_attr_version();
+            known.resized = known.version;
             known.attr.size = 0;
             known.stale |= STATX_MODSIZE;
             drop(known);

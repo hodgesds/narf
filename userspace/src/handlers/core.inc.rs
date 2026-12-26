@@ -12735,7 +12735,7 @@ pub(crate) fn do_utimes(
             return;
         }
     }
-    crate::fsnotify::hooks::changed(&path, utimes_event(atime.is_some(), mtime.is_some()));
+    crate::fsnotify::hooks::changed(&path, utimes_event(new_times));
     ctx.set_return(SyscallReturn::ok(0));
 }
 
@@ -12753,9 +12753,9 @@ fn has_modelled_owner(ops: &dyn narf_filesystem::FileOps) -> bool {
 
 /// `fsnotify_change` for a change of the times: of both it is `utimes(2)`, and of
 /// one what else changes that.
-fn utimes_event(atime: bool, mtime: bool) -> u32 {
+fn utimes_event(times: narf_filesystem::NewTimes) -> u32 {
     use crate::fsnotify::bits;
-    match (atime, mtime) {
+    match (times.atime_ns.is_some(), times.mtime_ns.is_some()) {
         (true, true) => bits::ATTRIB,
         (true, false) => bits::ACCESS,
         (false, true) => bits::MODIFY,
@@ -12796,7 +12796,7 @@ fn utimes_fd(
         ctx.set_return(errno_ret(errno));
         return;
     }
-    let event = utimes_event(atime.is_some(), mtime.is_some());
+    let event = utimes_event(new_times);
     crate::fsnotify::hooks::changed_file(&description, &*ops, event);
     ctx.set_return(SyscallReturn::ok(0));
 }
