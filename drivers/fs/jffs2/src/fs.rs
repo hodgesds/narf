@@ -34,14 +34,17 @@
 //! (`jffs2_garbage_collect_deletion_dirent`).
 
 use alloc::collections::{BTreeMap, BTreeSet};
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use narf_drivers_storage_mtd::{MtdError, MtdInfo};
 use narf_filesystem::FsError;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::compr::{self, ComprMode};
 use crate::format::*;
+use crate::scan::kill_inode;
 
 /// State of one eraseblock (`jffs2_eraseblock` and the list it is on).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -167,7 +170,9 @@ pub struct Inode {
     pub dents: BTreeMap<Vec<u8>, Dent>,
     /// Obsolete dirents of this directory still on flash.
     pub stale_dents: BTreeSet<u32>,
-    /// Dirents that link to this inode (directories: 1 while linked).
+    /// Dirents that link to this inode (directories: 1 while linked). 0 is
+    /// an inode that was removed while it is open ([`OpenInode`]), or the
+    /// root.
     pub nlink: u32,
     /// Parent of a directory.
     pub parent: u32,
@@ -208,6 +213,70 @@ impl Inode {
 
     pub fn isize(&self) -> u32 {
         self.attrs.map_or(0, |a| a.isize)
+    }
+}
+
+/// Held by whatever has an inode open. An inode that lost its last link while
+/// something does goes when nothing does any more (`jffs2_evict_inode`).
+#[derive(Debug)]
+pub(crate) struct OpenInode {
+    ino: u32,
+    /// Its last link went.
+    removed: AtomicBool,
+    all: Arc<OpenInodes>,
+}
+
+impl Drop for OpenInode {
+    /// Dropping cannot wait for the filesystem, so whoever locks it next
+    /// deletes the inode ([`Jffs2::evict_removed`]).
+    fn drop(&mut self) {
+        if self.removed.load(Ordering::Acquire) {
+            self.all.closed.lock().push(self.ino);
+        }
+    }
+}
+
+/// The inodes that something has open.
+#[derive(Debug)]
+pub(crate) struct OpenInodes {
+    by_ino: IrqSafeSpinLock<BTreeMap<u32, Weak<OpenInode>>>,
+    /// Those that were removed, and then closed.
+    closed: IrqSafeSpinLock<Vec<u32>>,
+    /// How many were removed and are still there (`s_remove_count`).
+    removed: AtomicUsize,
+}
+
+impl OpenInodes {
+    fn new() -> Self {
+        Self {
+            by_ino: IrqSafeSpinLock::new(BTreeMap::new()),
+            closed: IrqSafeSpinLock::new(Vec::new()),
+            removed: AtomicUsize::new(0),
+        }
+    }
+
+    /// Open inode `ino`, which is there: the caller has the filesystem locked,
+    /// or means the root.
+    pub(crate) fn open(self: &Arc<Self>, ino: u32) -> Arc<OpenInode> {
+        let mut by_ino = self.by_ino.lock();
+        if let Some(open) = by_ino.get(&ino).and_then(Weak::upgrade) {
+            return open;
+        }
+        if by_ino.len() >= 256 && by_ino.len().is_power_of_two() {
+            by_ino.retain(|_, open| open.strong_count() != 0);
+        }
+        let open = Arc::new(OpenInode {
+            ino,
+            removed: AtomicBool::new(false),
+            all: Arc::clone(self),
+        });
+        by_ino.insert(ino, Arc::downgrade(&open));
+        open
+    }
+
+    /// Whether an inode that lost its last link is still there.
+    pub(crate) fn any_removed(&self) -> bool {
+        self.removed.load(Ordering::Acquire) != 0
     }
 }
 
@@ -290,6 +359,7 @@ pub struct Jffs2 {
     pub(crate) max_chunk: u32,
     /// One decompressed node: (flash offset, data).
     pub(crate) cache: Option<(u32, Vec<u8>)>,
+    pub(crate) open: Arc<OpenInodes>,
 }
 
 pub(crate) fn mtd_err(e: MtdError) -> FsError {
@@ -362,7 +432,43 @@ impl Jffs2 {
             gc_passes: 0,
             max_chunk,
             cache: None,
+            open: Arc::new(OpenInodes::new()),
         })
+    }
+
+    // ── Removed inodes ────────────────────────────────────────────
+
+    /// The last link of `ino` went: delete it, now or when nothing has it open
+    /// any more. A mount deletes one that is left then.
+    pub(crate) fn remove_inode(&mut self, ino: u32) {
+        let open = self.open.by_ino.lock().remove(&ino);
+        let Some(open) = open.and_then(|open| open.upgrade()) else {
+            kill_inode(self, ino);
+            return;
+        };
+        self.open.removed.fetch_add(1, Ordering::AcqRel);
+        open.removed.store(true, Ordering::Release);
+        drop(open);
+        self.evict_removed();
+    }
+
+    /// Delete the inodes that were removed and are not open any more. On a
+    /// read-only mount they wait.
+    pub(crate) fn evict_removed(&mut self) {
+        if self.read_only {
+            return;
+        }
+        let closed = core::mem::take(&mut *self.open.closed.lock());
+        for ino in closed {
+            kill_inode(self, ino);
+            self.open.removed.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Whether `ino` is a directory that was removed while it is open
+    /// (`IS_DEADDIR`).
+    pub(crate) fn is_dead_dir(&self, ino: u32) -> bool {
+        ino != 1 && (self.inodes.get(&ino)).is_some_and(|i| i.is_dir() && i.nlink == 0)
     }
 
     pub(crate) fn block_of(&self, ofs: u32) -> usize {
@@ -716,7 +822,11 @@ impl Jffs2 {
                 .values()
                 .filter(|d| d.ino != 0 && d.dtype == DT_DIR)
                 .count() as u32;
-            2 + subdirs + u32::from(ino == 1)
+            if self.is_dead_dir(ino) {
+                0
+            } else {
+                2 + subdirs + u32::from(ino == 1)
+            }
         } else {
             inode.nlink
         };
@@ -761,6 +871,9 @@ impl Jffs2 {
     /// it serves as the `readdir` position; Linux counts list entries
     /// instead, which shifts when an entry is removed mid-listing.
     pub fn readdir(&self, dir: u32) -> Option<Vec<ReaddirItem>> {
+        if self.is_dead_dir(dir) {
+            return None;
+        }
         let inode = self.inodes.get(&dir)?;
         let mut out: Vec<_> = inode
             .dents

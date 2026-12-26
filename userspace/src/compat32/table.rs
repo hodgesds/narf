@@ -1498,6 +1498,9 @@ fn compat_sys_ioctl(ctx: &mut dyn TrapContext) -> Option<Syscall> {
     let native_cmd = match cmd {
         FS_IOC32_GETFLAGS => FS_IOC_GETFLAGS,
         FS_IOC32_SETFLAGS => FS_IOC_SETFLAGS,
+        // GIO_UNIMAP, PIO_UNIMAP and KDFONTOP (`vt_compat_ioctl`): the VT layer reads
+        // the structure of the i386 ABI.
+        c @ (0x4B66 | 0x4B67 | 0x4B72) => c | narf_filesystem::console_tty::COMPAT_VT_IOCTL,
         c if ioctl_layout_compatible(c) => c,
         _ => {
             let fd = ctx.args().arg0 as u32;
@@ -1544,8 +1547,12 @@ fn ioctl_layout_compatible(cmd: u32) -> bool {
         | 0x8004_5440
         | 0x5441
         // KIOCSOUND .. KDSKBLED and KDGKBDIACRUC, KDSKBDIACRUC
-        // (`vt_compat_ioctl`; KDFONTOP has a pointer in it)
+        // (`vt_compat_ioctl`)
         | 0x4B2F..=0x4B65
+        // PIO_UNIMAPCLR, GIO_UNISCRNMAP, PIO_UNISCRNMAP, GIO_CMAP, PIO_CMAP
+        | 0x4B68..=0x4B6A
+        | 0x4B70
+        | 0x4B71
         | 0x4BFA
         | 0x4BFB
         // VT_OPENQRY .. VT_SETACTIVATE, VT_GETCONSIZECSRPOS

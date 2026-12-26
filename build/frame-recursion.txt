@@ -83,7 +83,6 @@ narf_drivers_thunderbolt::xdomain::prop_block_len::total # Thunderbolt property-
 narf_drivers_wireless_ath10k::ath10k::wmi_runtime::ap_wire::Plan::new_role # AP wire plan role construction; depth is the role nesting in the plan
 narf_drivers_wireless_iwlwifi::iwlwifi::sc_security::Profile::negotiate # security profile negotiation fallback chain; depth is the profile candidate count
 narf_filesystem::sysfs::coldplug_walk # device-tree coldplug walk; depth is device nesting
-narf_graphics::console::FbConsole::write_byte # console escape-sequence handling re-entry; depth is the escape nesting in one write
 narf_memory::address_space::region_index::RegionIndex<V>::build_balanced_sorted_range # balanced region-index tree recursion; depth is tree height, O(log n) in region count
 narf_memory::address_space::region_index::RegionIndex<V>::remove_index # balanced region-index tree recursion; depth is tree height, O(log n) in region count
 narf_memory::address_space::region_index::RegionIndex<V>::visit_mut # balanced region-index tree recursion; depth is tree height, O(log n) in region count
