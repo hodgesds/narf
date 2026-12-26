@@ -247,9 +247,11 @@ fn harness() -> Result<Harness, &'static str> {
     );
     let factory = fixture::be_factory();
     let bytes = fixture::be_napc_fixture(1, 0, 80, &[(6, 20, 0, fixture::be_rising)]);
-    let base_cap = Cap::bootstrap();
-    let fw_cap = Cap::bootstrap();
-    let cap = Cap::bootstrap();
+    let base_cap =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+    let fw_cap =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let base = Arc::new(
         envelope::Calibration::from_verified(&bytes, Some([1; 32]), &factory)
             .map_err(|_| "NBTH original NAPC")?

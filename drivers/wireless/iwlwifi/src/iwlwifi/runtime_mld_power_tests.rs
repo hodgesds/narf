@@ -207,7 +207,8 @@ fn source_snapshot() -> Result<Inputs, &'static str> {
     bridge.put(0x18, 0x0003_0300);
     let child = endpoint.device(3, 0);
     narf_bus::registry::install(vec![bridge.device(0, 1), child]);
-    let cap = Cap::<narf_bus::BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<narf_bus::BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let power = narf_power::bootstrap_power_authority();
     // SAFETY: actual scoped fixture grant, restored only after all metadata
     // transactions complete; no wake owner or physical firmware is involved.

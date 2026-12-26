@@ -188,7 +188,7 @@ pub fn is_jit_code(perms: RegionPerms) -> bool {
 // inventing a second mechanism, and it is revoked on task exit through the
 // existing exit-observer fan-out.
 //
-// `Cap::bootstrap()` allocates an object-table slot per call, so it is called
+// `Cap::bootstrap_with` allocates an object-table slot per call, so it is called
 // **once per grant**, never per `mprotect` — see `feedback_cap_bootstrap_hot_path`.
 
 /// A task's standing with respect to the JIT authority.
@@ -234,7 +234,8 @@ pub fn grant_jit(task: u64) -> JitCap {
     if let Some(JitState::Granted(c)) = map.get(&task) {
         return *c;
     }
-    let cap = JitCap::bootstrap();
+    let cap =
+        JitCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     map.insert(task, JitState::Granted(cap));
     cap
 }
@@ -430,7 +431,7 @@ fn smoke_wx_jit_grant_lifecycle() -> TestResult {
     let first = grant_jit(TASK);
     let second = grant_jit(TASK);
     if first.slot().index != second.slot().index {
-        // `Cap::bootstrap()` allocates an object-table slot per call — minting
+        // `Cap::bootstrap_with` allocates an object-table slot per call — minting
         // a second one per grant would leak slots and make revocation
         // ambiguous about which authority it killed.
         return TestResult::Fail("re-granting minted a second object-table entry");
@@ -510,7 +511,8 @@ fn smoke_wx_jit_mprotect_rwx_needs_live_cap() -> TestResult {
     {
         return TestResult::Fail("map_region failed");
     }
-    let cap = JitCap::bootstrap();
+    let cap =
+        JitCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let rwx = RegionPerms::READ | RegionPerms::WRITE | RegionPerms::EXEC;
     if jit_mprotect(&cap, &space, base, 0x1000, rwx).is_err() {
         return TestResult::Fail("a live JIT cap could not make an RX mapping RWX");

@@ -1317,7 +1317,7 @@ fn smoke_abi_fdio_pipe_size_errno_and_rounding() -> TestResult {
         if call(Syscall::Fcntl.raw(), a2(wr as u64, F_SETPIPE_SZ, 8192)) != Some(8192) {
             return Err("F_SETPIPE_SZ could not grow to two pages");
         }
-        let payload = [0x5au8; 8192];
+        let payload = alloc::vec![0x5au8; 8192];
         if call(
             Syscall::Write.raw(),
             a2(wr as u64, payload.as_ptr() as u64, payload.len() as u64),
@@ -4269,7 +4269,7 @@ fn smoke_abi_fdio_fifo_write_errno_order_and_rollback() -> TestResult {
         let rd = open_fd_flags(path, O_NONBLOCK)?;
         let wr = open_fd_flags(path, O_WRONLY | O_NONBLOCK)?;
 
-        let page = [0xA5u8; 4096];
+        let page = alloc::vec![0xA5u8; 4096];
         for _ in 0..16 {
             if call(
                 Syscall::Write.raw(),
@@ -4283,7 +4283,7 @@ fn smoke_abi_fdio_fifo_write_errno_order_and_rollback() -> TestResult {
             return Err("full named FIFO did not prioritize EAGAIN over EFAULT");
         }
 
-        let mut drain = [0u8; 4096];
+        let mut drain = alloc::vec![0u8; 4096];
         if call(
             Syscall::Read.raw(),
             a2(rd as u64, drain.as_mut_ptr() as u64, drain.len() as u64),

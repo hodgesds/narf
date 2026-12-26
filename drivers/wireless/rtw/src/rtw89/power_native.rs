@@ -289,7 +289,8 @@ mod tests {
     fn smoke_rtw89_native_power_authority_and_bounds() -> TestResult {
         let mut words = vec![0u32; 16384];
         words[0] = 0x1122_aabb;
-        let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+        let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         // An aligned, owned register-memory model stays live for every access.
         let mut io = NativeIo {
             region: MmioRegion {

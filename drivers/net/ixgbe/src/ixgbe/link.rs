@@ -293,8 +293,12 @@ impl Delay for AsyncDelay {
 /// Drive `fut` to completion on the calling thread. Only for
 /// futures whose every await is a [`BusyDelay`] (always-ready)
 /// sleep: they finish on the first poll. Anything else spins.
+#[inline(never)]
 pub fn run_sync<F: Future>(fut: F) -> F::Output {
-    let mut fut = core::pin::pin!(fut);
+    // Type-erased poll (#4035): pin!(fut) inlined the reset/link
+    // state machine into every caller.
+    let mut fut: core::pin::Pin<alloc::boxed::Box<dyn Future<Output = F::Output>>> =
+        alloc::boxed::Box::pin(fut);
     let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
     loop {
         if let core::task::Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
@@ -697,6 +701,7 @@ pub fn check_reset_blocked<B: RegBank>(bank: &mut B) -> bool {
 /// Fill the probe-time facts for this port into `info` (which the
 /// first reset already gave its saved AUTOC values). Reads NVM
 /// words, so it runs after that reset.
+#[inline(never)]
 pub fn probe_info<B: RegBank, D: Delay>(
     bank: &mut B,
     d: &mut D,
@@ -1151,6 +1156,7 @@ async fn restore_autoc<B: RegBank, D: Delay>(
 /// RX DMA runs outside the configuration the hardware requires.
 /// Every MAC this driver binds is 82599-or-newer, where Linux does
 /// the same.
+#[inline(never)]
 pub fn init_datapath<B: RegBank>(bank: &mut B) {
     let rscdbu = bank.read32(REG_RSCDBU);
     bank.write32(REG_RSCDBU, rscdbu | RSCDBU_RSCACKDIS);

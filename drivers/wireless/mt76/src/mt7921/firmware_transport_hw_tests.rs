@@ -105,7 +105,8 @@ fn rig_with(
             beacon_monitor: Default::default(),
             mmio,
             device,
-            authority: Cap::bootstrap(),
+            authority: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             owner: super::super::Retained {
                 storage: Some(storage),
                 published: false,

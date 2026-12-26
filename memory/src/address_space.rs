@@ -60,7 +60,7 @@ pub use device_revoke::{
 use guard_ranges::GuardRanges;
 pub(crate) use ksm_vm::{ksm_compatible, KsmCursor};
 pub use map_count::{max_map_count, set_max_map_count, DEFAULT_MAX_MAP_COUNT};
-pub use nofault::NofaultReader;
+pub use nofault::{kernel_page_size, kernel_phys_addr, NofaultReader};
 pub use page_monitor::{pagemap, ClearRefs, MemSizeStats, PageView};
 use region_index::RegionIndex;
 pub use remote_access::{RemoteAccess, RemoteBuf};
@@ -1514,8 +1514,11 @@ fn resident_count(phys: &RegionBacking) -> u64 {
 /// snapshot: concurrent DMA into the pinned page after this point is the
 /// parent's, exactly as Linux's copy_present_page.
 fn copy_pinned_for_child(source: PhysAddr) -> Result<PhysAddr, AddressSpaceError> {
-    let frame =
-        crate::frame::alloc_user_frame_urgent().map_err(|_| AddressSpaceError::AllocationFailed)?;
+    // Under the region lock, so it cannot wait as `copy_present_page` does. Pinned
+    // pages are few: what is missing comes from the kernel's reserve.
+    let frame = crate::frame::alloc_user_frame_urgent()
+        .or_else(|_| crate::frame::alloc_frame())
+        .map_err(|_| AddressSpaceError::AllocationFailed)?;
     let copy = frame.start_address();
     // SAFETY: both frames are resident RAM reached through the kernel map; the
     // source is retained by its pin and the destination is exclusively ours.
@@ -3095,7 +3098,7 @@ pub enum AddressSpaceError {
     StackLimit,
     /// Anonymous demand backing hit the protected userspace-allocation
     /// reserve. The fault path may wake reclaim, park outside every
-    /// address-space/allocator lock, and retry once; this is distinct from a
+    /// address-space/allocator lock, and retry; this is distinct from a
     /// missing VMA (`Unmapped`) or invalid placement (`OutOfRange`).
     ReclaimPressure(crate::reclaim::ReclaimTicket),
     /// The requested NUMA node is outside the allocator's node table.
@@ -3249,9 +3252,7 @@ fn mlock_population_error(error: AddressSpaceError) -> AddressSpaceError {
             // explicitly scoped non-fault OOM path before returning, otherwise
             // the waiter requirement expires and repeated mlock failures can
             // leave every hog resident while kernel work drains the reserve.
-            if crate::reclaim::user_pressure_arms_oom() {
-                crate::reclaim::request_reclaim_with_oom(ticket.node, 1);
-            }
+            crate::reclaim::request_reclaim_with_oom(ticket.node, 1);
             AddressSpaceError::LockFailed
         }
         error => error,
@@ -10988,6 +10989,7 @@ impl AddressSpace {
                         if region.phys[i].raw() == 0
                             || table.swap_pages.contains_key(&va)
                             || swap_must_keep(region.phys[i])
+                            || !scan.covers(region.phys[i])
                             || !scope.takes(region.phys[i])
                         {
                             i += 1;
@@ -11014,6 +11016,7 @@ impl AddressSpace {
                             if region.phys[i].raw() == 0
                                 || table.swap_pages.contains_key(&cva)
                                 || swap_must_keep(region.phys[i])
+                                || !scan.covers(region.phys[i])
                                 || !scope.takes(region.phys[i])
                             {
                                 break;
@@ -15787,7 +15790,8 @@ impl AddressSpace {
     /// `Bus` if the owner of a shared file page refuses the store.
     /// Returns `Ok(())` if the split succeeded OR if the frame
     /// already had refcount 1 (sole owner — no split needed,
-    /// just regain WRITE).
+    /// just regain WRITE). `ReclaimPressure`: no page for the copy above the
+    /// `min` watermark; the caller waits for reclaim and tries again.
     ///
     /// The x86_64 #PF handler in `frame/src/x86_64/trap.rs` calls
     /// this routine on user-mode write-to-RO faults (P+W+U bits
@@ -15806,6 +15810,33 @@ impl AddressSpace {
         unsafe { self.cow_split_mode(vaddr, false) }
     }
 
+    /// [`Self::cow_split_mode`] outside a page fault (`get_user_pages`): waits for
+    /// memory as the fault does.
+    ///
+    /// # Safety
+    /// As [`Self::cow_split_mode`].
+    pub(crate) unsafe fn cow_split_waiting(
+        &self,
+        vaddr: VirtAddr,
+        force: bool,
+    ) -> Result<(), AddressSpaceError> {
+        let mut waits = 0;
+        loop {
+            // SAFETY: the caller's contract.
+            match unsafe { self.cow_split_mode(vaddr, force) } {
+                Err(AddressSpaceError::ReclaimPressure(ticket))
+                    if crate::reclaim::wait_to_retry(
+                        crate::FrameAllocError::ReservePressure(ticket),
+                        waits,
+                    ) =>
+                {
+                    waits += 1;
+                }
+                result => return result,
+            }
+        }
+    }
+
     /// [`Self::cow_split_on_write`] with Linux's `FOLL_FORCE | FOLL_WRITE`
     /// admission (`check_vma_flags`: a forced write to a `!VM_WRITE` VMA is
     /// allowed when `is_cow_mapping`, i.e. any private mapping). `force`
@@ -15814,54 +15845,12 @@ impl AddressSpace {
     /// debugger plants a breakpoint without writing through to the frame the
     /// tracee's parent (or the vDSO master) still maps.
     ///
-    /// When the nodes the mapping's memory policy allows are full, this waits
-    /// for one reclaim cycle there if the caller may sleep.
-    ///
     /// # Safety
     /// As [`Self::cow_split_on_write`].
     pub(crate) unsafe fn cow_split_mode(
         &self,
         vaddr: VirtAddr,
         force: bool,
-    ) -> Result<(), AddressSpaceError> {
-        // SAFETY: forwarded caller contract.
-        let first = unsafe { self.cow_split_attempt(vaddr, force, false) };
-        let Err(AddressSpaceError::ReclaimPressure(ticket)) = first else {
-            return first;
-        };
-        let pressure = crate::FrameAllocError::ReservePressure(ticket);
-        let _ = crate::reclaim::wait_to_retry(pressure, 0);
-        // SAFETY: forwarded caller contract.
-        unsafe { self.cow_split_attempt(vaddr, force, true) }
-    }
-
-    /// [`Self::cow_split_on_write`] for a page fault, which does its own
-    /// waiting: `ReclaimPressure` carries the ticket of a reclaim cycle on a
-    /// node the mapping's memory policy allows, and nothing has changed. After
-    /// the wait the fault asks again with `waited`, and that takes the copy from
-    /// any node before it fails.
-    ///
-    /// # Safety
-    /// As [`Self::cow_split_on_write`].
-    pub unsafe fn cow_split_for_fault(
-        &self,
-        vaddr: VirtAddr,
-        waited: bool,
-    ) -> Result<(), AddressSpaceError> {
-        // SAFETY: forwarded caller contract.
-        unsafe { self.cow_split_attempt(vaddr, false, waited) }
-    }
-
-    /// One try of [`Self::cow_split_mode`]; see [`Self::cow_split_for_fault`]
-    /// for `waited`.
-    ///
-    /// # Safety
-    /// As [`Self::cow_split_on_write`].
-    unsafe fn cow_split_attempt(
-        &self,
-        vaddr: VirtAddr,
-        force: bool,
-        waited: bool,
     ) -> Result<(), AddressSpaceError> {
         let splittable = |perms: RegionPerms| {
             if force {
@@ -15938,13 +15927,10 @@ impl AddressSpace {
             (ticket, old_phys)
         };
 
-        // A CoW break must not be refused at the `min` watermark: the faulting
-        // task already owns this shared page and is doing a legitimate write, so
-        // failing here would deliver a spurious SIGSEGV on writable memory.
-        // `AllocContext::UserReserve` stays `Movable` (frees in bulk on teardown)
-        // but may consume the reserve, matching Linux's CoW-break policy.
-        // The copy goes where the mapping's memory policy puts it.
-        let new_frame = match crate::mempolicy::alloc_cow_frame(self.identity(), v, waited) {
+        // As `wp_page_copy`, the copy leaves the kernel its reserve, and goes where
+        // the mapping's memory policy puts it. The caller waits for reclaim and tries
+        // again: the page is there, so a shortage of memory is no reason for a signal.
+        let new_frame = match crate::mempolicy::alloc_cow_frame(self.identity(), v) {
             Ok(frame) => frame,
             Err(error) => {
                 let mut regions = self.regions.lock();
@@ -17069,10 +17055,10 @@ impl AddressSpace {
             // A clean shared file-cache page is read-only until its owner
             // records it dirty: the same call takes its write-notify path.
             // SAFETY: forwarded to the callees' documented contract.
-            if unsafe { self.cow_split_on_write(vaddr) }.is_err() {
+            if unsafe { self.cow_split_waiting(vaddr, false) }.is_err() {
                 return false;
             }
-            // SAFETY: cow_split_on_write just touched this region's page.
+            // SAFETY: cow_split_waiting just touched this region's page.
             match unsafe { self.remap_page(vaddr) } {
                 // Reclaim took the private copy: the write faults it back in,
                 // writable.
@@ -17163,7 +17149,7 @@ impl AddressSpace {
             // SAFETY: `pin_page` reports a shared page only for a live root,
             // which `self` keeps, and such a page came from the allocator
             // through a fork or a merge, so both and the direct map are up.
-            if unsafe { self.cow_split_mode(vaddr, true) }.is_err() {
+            if unsafe { self.cow_split_waiting(vaddr, true) }.is_err() {
                 return None;
             }
             // SAFETY: as above. Without a leaf the next access faults the
@@ -18359,6 +18345,7 @@ const TEST_FAULT_TICKET: crate::reclaim::ReclaimTicket = crate::reclaim::Reclaim
     node: crate::frame::MAX_NUMA_NODES - 1,
     sequence: 77,
     memcg: false,
+    constraint: crate::reclaim::Constraint::None,
 };
 
 fn test_file_fault_hook(address_space_id: u64, vaddr: u64) -> Result<u64, FileFaultError> {
@@ -19350,6 +19337,7 @@ fn smoke_memory_demand_pressure_is_distinct_from_range_failure() -> TestResult {
         node: 0,
         sequence: 1,
         memcg: false,
+        constraint: crate::reclaim::Constraint::None,
     };
     if anonymous_demand_alloc_error(crate::FrameAllocError::ReservePressure(ticket))
         != AddressSpaceError::ReclaimPressure(ticket)
@@ -19379,6 +19367,7 @@ fn smoke_memory_mlock_population_error_is_typed() -> TestResult {
         node: NODE,
         sequence: 1,
         memcg: false,
+        constraint: crate::reclaim::Constraint::None,
     };
     if mlock_population_error(AddressSpaceError::OutOfRange) != AddressSpaceError::LockFailed
         || mlock_population_error(AddressSpaceError::ReclaimPressure(ticket))

@@ -333,7 +333,8 @@ fn engine(variant: Variant) -> Engine<Pmfw> {
     Engine {
         variant,
         io: Pmfw::new(),
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         memory,
         state: State::Prepared,
         runtime_error: None,

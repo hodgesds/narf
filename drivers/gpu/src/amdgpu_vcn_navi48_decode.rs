@@ -90,7 +90,7 @@ pub fn prove_decode_dominant_phase(
     Some((name, (count.saturating_mul(1000) / total) as u32))
 }
 
-impl<I: Io> Engine<I> {
+impl<I: Io + Send> Engine<I> {
     pub(super) async fn prove_decode(
         &mut self,
         observer: &mut impl Observer,

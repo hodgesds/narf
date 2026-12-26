@@ -1038,6 +1038,38 @@ impl FileOps for MountObjectFile {
         })
     }
 
+    fn attrs_due(&self, mask: u32, sync: narf_filesystem::StatSync) -> bool {
+        match self.root() {
+            MountRoot::Directory(dir) => dir.dir_attrs_due(mask, sync),
+            MountRoot::File(file) => file.attrs_due(mask, sync),
+        }
+    }
+
+    fn refresh_attrs<'a>(&'a self) -> FsFuture<'a, ()> {
+        alloc::boxed::Box::pin(async move {
+            match self.root() {
+                MountRoot::Directory(dir) => dir.refresh_mode().await,
+                MountRoot::File(file) => file.refresh_attrs().await,
+            }
+        })
+    }
+
+    fn set_new_times<'a>(&'a self, times: narf_filesystem::NewTimes) -> FsFuture<'a, ()> {
+        alloc::boxed::Box::pin(async move {
+            match self.root() {
+                MountRoot::Directory(dir) => dir.set_new_dir_times(times).await,
+                MountRoot::File(file) => file.set_new_times(times).await,
+            }
+        })
+    }
+
+    fn allow_utime(&self) -> u16 {
+        match self.root() {
+            MountRoot::Directory(dir) => dir.dir_allow_utime(),
+            MountRoot::File(file) => file.allow_utime(),
+        }
+    }
+
     fn setattr_forced(&self) -> bool {
         match self.root() {
             MountRoot::Directory(dir) => dir.mode_check() == narf_filesystem::ModeCheck::Server,

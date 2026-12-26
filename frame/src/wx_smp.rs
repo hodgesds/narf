@@ -94,7 +94,8 @@ fn smoke_bpf_text_seal_splits_under_concurrent_execution() -> TestResult {
     PEER_BAD.store(0, Ordering::Release);
     PEER_RUNS.store(0, Ordering::Release);
 
-    let cap = JitCap::bootstrap();
+    let cap =
+        JitCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let Some(target) = seal_stub(&cap) else {
         return TestResult::Fail("could not seal the stub the peer executes");
     };

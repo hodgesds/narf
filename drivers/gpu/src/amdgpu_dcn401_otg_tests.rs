@@ -418,7 +418,8 @@ pub(super) fn engine() -> Engine<Fake> {
             encoder_stall: 0,
             guarded: true,
         },
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         layout: harvest::note_layout(Layout::resolve(&gpu).unwrap()),
         status: Box::new(Status::new()),
         displays: Displays::new(),
@@ -946,7 +947,7 @@ fn dcn401_otg_constructor_checks_native_discovery_without_writes() -> TestResult
     let mut words = vec![0; 0x80000 / 4];
     let mut gpu = descriptor(&mut words);
     let before = words.clone();
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     assert_eq!(
         // SAFETY: isolated model RAM; constructor never starts hardware.
         unsafe { Otg::new(&gpu, cap) }.unwrap().status().state,

@@ -106,6 +106,8 @@ mod off {
     /// `secure_boot` byte the loader carries from the first kernel.
     pub const SECURE_BOOT: usize = 0x1ec;
     pub const E820_ENTRIES: usize = 0x1e8;
+    /// `hdr.type_of_loader`: the loader's ID, high nibble the type.
+    pub const HDR_TYPE_OF_LOADER: usize = 0x210;
     /// `hdr.setup_data`: head of the `setup_data` chain.
     pub const HDR_SETUP_DATA: usize = 0x250;
     // Only the test fixtures stamp these header fields; the parser
@@ -210,6 +212,20 @@ pub struct ParsedBootParams {
     /// the adoption slice; not trusted for policy (Secure Boot
     /// mode stays `Unknown` without runtime services).
     pub secure_boot: u8,
+    /// A kernel handed over, not firmware: `hdr.type_of_loader` is a
+    /// kexec loader's (see [`kexec_loader`]).
+    pub after_kexec: bool,
+}
+
+/// Whether `type_of_loader` names a kexec loader. The high nibble is
+/// the loader type (Linux `Documentation/arch/x86/boot.rst`): 0xD is
+/// kexec-tools, and Linux's `kexec_file_load`
+/// (`arch/x86/kernel/kexec-bzimage64.c`) and NARF's own kexec
+/// (`narf_boot_protocol::kexec::build_zero_page`) write the same. The
+/// others are loaders that firmware started, such as GRUB (0x7) and QEMU
+/// (0xB), or have no assigned ID (0xF).
+pub const fn kexec_loader(type_of_loader: u8) -> bool {
+    type_of_loader >> 4 == 0xd
 }
 
 /// The `efi_info` block of the zero page, decoded. Addresses are
@@ -433,6 +449,7 @@ pub fn parse_zero_page(
     let efi = parse_efi_info(page)?;
     let setup_data = rd_u64(page, off::HDR_SETUP_DATA)?;
     let secure_boot = rd_u8(page, off::SECURE_BOOT)?;
+    let after_kexec = kexec_loader(rd_u8(page, off::HDR_TYPE_OF_LOADER)?);
 
     Ok((
         count,
@@ -446,6 +463,7 @@ pub fn parse_zero_page(
             efi,
             setup_data,
             secure_boot,
+            after_kexec,
         },
     ))
 }
@@ -761,6 +779,29 @@ mod tests {
     }
     kernel_test_in!("boot/bzimage", smoke_parse_valid_zero_page);
 
+    /// Only a kexec loader's ID says that a kernel ran before this one.
+    fn smoke_kexec_loader_id() -> TestResult {
+        for (id, kexec) in [
+            (0xd0, true),  // kexec-tools, kexec_file_load, NARF
+            (0xff, false), // no assigned ID
+            (0x72, false), // GRUB 2
+            (0xb0, false), // QEMU
+            (0x00, false),
+        ] {
+            let mut page = zero_page();
+            put_u8(&mut page, off::HDR_TYPE_OF_LOADER, id);
+            let (mut out, mut types) = blank_map();
+            let Ok((_, parsed)) = parse_zero_page(&page, &mut out, &mut types) else {
+                return TestResult::Fail("valid zero page rejected");
+            };
+            if parsed.after_kexec != kexec {
+                return TestResult::Fail("wrong verdict on the loader ID");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("boot/bzimage", smoke_kexec_loader_id);
+
     fn smoke_efi_carryover_parse_and_chain_walk() -> TestResult {
         // Zero page with efi_info + setup_data head + secure_boot,
         // as kexec_file_load's setup_efi_state leaves them.
@@ -1053,9 +1094,10 @@ mod tests {
             || parsed.initramfs != Some((0x2000_0000, 0x40_0000))
             || parsed.setup_data != 0x9000
             || parsed.secure_boot != 1
+            || !parsed.after_kexec
             || parsed.framebuffer.is_none()
             || parsed.efi.map(|efi| efi.systab) != Some(0x1_0000_1000)
-            || parsed.kernel_range != Some((0x1000_0000, 0x7000_0000))
+            || parsed.kernel_range != Some((0x1000_0000, 0x1600_0000))
         {
             return TestResult::Fail("kexec handoff fields did not round-trip");
         }

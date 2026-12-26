@@ -4,8 +4,8 @@
 
 //! Migration of `NO_CPU_ACCESS` buffers between VRAM past the BAR and private
 //! system backing (`amdgpu_gem::VramTransfer`), as the RX 6000 path does:
-//! SDMA0 copies each chunk through a CPU-visible stage. Copies share the
-//! clear FIFO, so one never overtakes an earlier clear of the same range,
+//! SDMA0 copies each chunk through a stage that the CPU reaches. Copies share
+//! the clear FIFO, so one never overtakes an earlier clear of the same range,
 //! and an SDMA0 reset requeues (and re-stages) them like skipped clears.
 //! GFX12 DCC buffers move the same way from any VRAM (visible or past the
 //! BAR), with amdgpu_ttm_copy_mem_to_mem's copy flags: SDMA0 reads VRAM
@@ -17,12 +17,10 @@ use narf_filesystem::{dma_buf::DmaResvUsage, FsError};
 
 /// The kernel's CPU-mapped transfer window. Each queued/inflight request
 /// retains it independently of its mover or caller. Once its last owner
-/// drops, the published reservation stays retired until a proven reset.
+/// drops, its pages stay held until a flush of VMID 0, and a published
+/// reservation stays retired until a proven reset.
 struct Stage {
-    _window: crate::amdgpu_vram::Reservation,
-    address: u64,
-    virt: usize,
-    len: u64,
+    memory: crate::amdgpu_gart::Stage,
     /// One migration uses the window at a time.
     access: Mutex<()>,
     /// The last chunk queued through the window, cancelled waiter or not.
@@ -36,22 +34,16 @@ struct Mover {
 impl core::fmt::Debug for Mover {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Mover")
-            .field("stage", &self.stage.address)
+            .field("stage", &self.stage.memory)
             .finish_non_exhaustive()
     }
 }
 pub(super) fn mover(
     clearer: VramClearer,
-    mut window: crate::amdgpu_vram::Reservation,
+    memory: crate::amdgpu_gart::Stage,
 ) -> Arc<dyn crate::amdgpu_gem::VramTransfer> {
-    // Published for good: SDMA0 may reach it after any waiter is dropped.
-    window.publish();
-    let map = window.mapping();
     let stage = Stage {
-        address: window.address(),
-        virt: map.virt as usize,
-        len: map.len.min(window.size()),
-        _window: window,
+        memory,
         access: Mutex::new(()),
         last: narf_lib::sync::IrqSafeSpinLock::new(None),
     };
@@ -180,11 +172,11 @@ impl Mover {
         self.settle().await?;
         let mut offset = 0;
         while offset < source.byte_len {
-            let bytes = (source.byte_len - offset).min(self.stage.len);
+            let bytes = (source.byte_len - offset).min(self.stage.memory.size());
             let held = Arc::new((object.clone(), source.clone())) as Arc<dyn Send + Sync>;
             let work = Work::Copy {
                 src: address + offset,
-                dst: self.stage.address,
+                dst: self.stage.memory.address(),
                 bytes,
                 flags,
                 upload: None,
@@ -206,11 +198,7 @@ impl Mover {
                     // fence completed and OWNER excludes reset. Both ranges
                     // are bounded and privately retained.
                     unsafe {
-                        destination.read_staging(
-                            offset,
-                            self.stage.virt as *const u8,
-                            bytes as usize,
-                        )
+                        destination.read_staging(offset, self.stage.memory.cpu(), bytes as usize)
                     }
                 })?;
             }
@@ -233,15 +221,15 @@ impl Mover {
         self.settle().await?;
         let mut offset = 0;
         while offset < source.byte_len {
-            let bytes = (source.byte_len - offset).min(self.stage.len);
+            let bytes = (source.byte_len - offset).min(self.stage.memory.size());
             let held = Arc::new((object.clone(), source.clone(), destination.clone()))
                 as Arc<dyn Send + Sync>;
             let work = Work::Copy {
-                src: self.stage.address,
+                src: self.stage.memory.address(),
                 dst: address + offset,
                 bytes,
                 flags,
-                upload: Some((source.clone(), offset, self.stage.virt)),
+                upload: Some((source.clone(), offset, self.stage.memory.cpu() as usize)),
             };
             let done = self.queue(object, work, held)?;
             await_done(&self.clearer, &done).await?;

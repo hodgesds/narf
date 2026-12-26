@@ -104,6 +104,7 @@ impl<I: Io> Engine<I> {
     }
     /// As `fetchers_stopped`, except that the one owned live scanout must show
     /// exactly its connected, unblanked fetch of the owned surface.
+    #[inline(never)]
     pub(in crate::amdgpu_dcn401_otg) fn fetchers_stopped_except(
         &mut self,
         live: Option<ScanoutRunning>,

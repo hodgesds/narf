@@ -6479,7 +6479,7 @@ kernel_test_in!("syscall_abi/socket", smoke_abi_socket_scm_rights_fd_passing);
 /// (sd-bus/dbus-broker) mis-handle as no-progress or a broken stream. Returns
 /// the total bytes the ring accepted before it filled.
 fn fill_stream_ring_until_eagain(fd: u64) -> Result<i64, &'static str> {
-    let chunk = [0x5au8; 8192];
+    let chunk = alloc::vec![0x5au8; 8192];
     let mut total: i64 = 0;
     for _ in 0..256 {
         let r = call(
@@ -6512,7 +6512,7 @@ fn smoke_abi_socket_send_full_ring_reports_eagain() -> TestResult {
             return Err("ring accepted no bytes before EAGAIN");
         }
         // Drain one chunk on the peer; the sender must then make progress.
-        let mut sink = [0u8; 8192];
+        let mut sink = alloc::vec![0u8; 8192];
         let got = call(
             Syscall::SocketRecv.raw(),
             a3(fd1, sink.as_mut_ptr() as u64, sink.len() as u64, 0),
@@ -6927,7 +6927,7 @@ fn smoke_abi_socket_sendmsg_fd_full_ring_eagain_preserves_fd() -> TestResult {
         }
 
         // Drain the peer completely so the ring has room again.
-        let mut sink = [0u8; 8192];
+        let mut sink = alloc::vec![0u8; 8192];
         for _ in 0..256 {
             let got = call(
                 Syscall::SocketRecv.raw(),

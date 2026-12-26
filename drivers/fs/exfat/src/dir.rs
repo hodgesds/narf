@@ -166,19 +166,26 @@ pub fn exfat_time_to_unix_ns(tz: u8, timestamp: u32, time_cs: u8, tz_offset_min:
 /// for it). Nanoseconds since the epoch.
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
 pub struct ExfatTimes {
+    /// To 10 ms. What is shown and stored of it is even seconds
+    /// ([`Self::shown_atime`]).
     pub atime_ns: u64,
     pub mtime_ns: u64,
+    /// Only in memory: an entry has none, and what is read from one starts
+    /// with its mtime.
+    pub ctime_ns: u64,
 }
 
 impl ExfatTimes {
     pub fn from_entry(e: &FileDirectoryEntry, tz_offset_min: i64) -> Self {
+        let mtime_ns = exfat_time_to_unix_ns(
+            e.last_modified_utc_offset,
+            e.last_modified_timestamp,
+            e.last_modified_10ms_increment,
+            tz_offset_min,
+        );
         Self {
-            mtime_ns: exfat_time_to_unix_ns(
-                e.last_modified_utc_offset,
-                e.last_modified_timestamp,
-                e.last_modified_10ms_increment,
-                tz_offset_min,
-            ),
+            mtime_ns,
+            ctime_ns: mtime_ns,
             atime_ns: exfat_time_to_unix_ns(
                 e.last_accessed_utc_offset,
                 e.last_accessed_timestamp,
@@ -193,13 +200,38 @@ impl ExfatTimes {
     /// 10 ms `s_time_gran`) and rounds atime down to 2 seconds
     /// (`exfat_truncate_inode_atime`).
     pub fn root_at(now_ns: u64) -> Self {
-        const NS: u64 = 1_000_000_000;
-        let mtime_ns = now_ns - now_ns % 10_000_000;
-        let secs = mtime_ns / NS;
-        Self {
-            mtime_ns,
-            atime_ns: (secs - secs % 2) * NS,
-        }
+        let mut times = Self::default();
+        times.init(now_ns - now_ns % 10_000_000);
+        times
+    }
+
+    /// `simple_inode_init_ts` and `exfat_truncate_inode_atime`.
+    pub fn init(&mut self, now_ns: u64) {
+        self.modify(now_ns);
+        self.atime_ns = now_ns;
+        self.atime_ns = self.shown_atime();
+    }
+
+    /// mtime and ctime are `now_ns`.
+    pub fn modify(&mut self, now_ns: u64) {
+        self.mtime_ns = now_ns;
+        self.ctime_ns = now_ns;
+    }
+
+    /// `exfat_truncate_atime`.
+    pub fn shown_atime(&self) -> u64 {
+        self.atime_ns - self.atime_ns % 2_000_000_000
+    }
+
+    /// Put them into the bytes of a file entry (`__exfat_write_inode`).
+    pub fn store(&self, entry: &mut [u8]) {
+        let (ts, cs) = unix_ns_to_exfat(self.mtime_ns);
+        entry[12..16].copy_from_slice(&ts.to_le_bytes());
+        entry[21] = cs;
+        entry[23] = EXFAT_TZ_VALID;
+        let (ts, _) = unix_ns_to_exfat(self.shown_atime());
+        entry[16..20].copy_from_slice(&ts.to_le_bytes());
+        entry[24] = EXFAT_TZ_VALID;
     }
 }
 

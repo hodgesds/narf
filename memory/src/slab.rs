@@ -1052,13 +1052,13 @@ pub fn alloc(layout: Layout) -> Result<NonNull<u8>, SlabError> {
         return Err(SlabError::LayoutUnsupported);
     }
 
-    // Slice 2 of #4165: with `domain_slab` on, an allocation made inside a
-    // non-FRAME domain scope is served from that domain's own slab pages,
-    // with its quota charged and no shared-heap fallback. One relaxed load
-    // when the flag is off.
+    // Slice 2 of #4165: with `domain_slab` on, an allocation made inside the
+    // scope of a domain that has its own slab is served from that domain's
+    // pages, with its quota charged and no shared-heap fallback. One relaxed
+    // load when the flag is off.
     if domain::enabled() {
         let dom = narf_lib::assert::current_domain();
-        if dom.raw() != 0 {
+        if domain::has_own_slab(dom) {
             let p = domain::alloc_in_domain(layout, dom)?;
             #[cfg(feature = "kasan")]
             if let Some(c) = class_for(layout.size().max(layout.align()).max(MIN_BLOCK)) {
@@ -1067,6 +1067,12 @@ pub fn alloc(layout: Layout) -> Result<NonNull<u8>, SlabError> {
             return Ok(p);
         }
     }
+    alloc_shared(layout)
+}
+
+/// [`alloc`] from the shared heap, whatever domain is current. The layout's
+/// alignment is at most a page.
+pub(crate) fn alloc_shared(layout: Layout) -> Result<NonNull<u8>, SlabError> {
     let need = layout.size().max(layout.align()).max(MIN_BLOCK);
     let class = class_for(need);
     match class {
@@ -1172,7 +1178,7 @@ pub fn try_alloc_atomic(layout: Layout) -> Option<NonNull<u8>> {
     // Domain slab has no magazines yet, so there is no lock-free atomic
     // path inside a domain scope; refuse rather than serve a shared block
     // that would silently break segregation. Callers defer to sleepable.
-    if domain::enabled() && narf_lib::assert::current_domain().raw() != 0 {
+    if domain::enabled() && domain::has_own_slab(narf_lib::assert::current_domain()) {
         return None;
     }
     let need = layout.size().max(layout.align()).max(MIN_BLOCK);

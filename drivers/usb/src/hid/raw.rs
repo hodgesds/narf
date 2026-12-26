@@ -31,6 +31,7 @@ use alloc::vec::Vec;
 
 use async_trait::async_trait;
 use narf_input::hid_device::{self, HidDevice, HidInfo, HidIoError, HidTransport, ReportType};
+use narf_lib::mutex::Mutex;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::usbdev::{Owner, UsbDev};
@@ -262,6 +263,10 @@ pub struct UsbHidTransport {
     generation: u64,
     iface: u8,
     out_ep: Option<EndpointConfig>,
+    /// Held for an interrupt-OUT transfer: the endpoint has one buffer, and
+    /// a driver's reports may meet those of a hidraw client. The length of a
+    /// report whose sender gave up on it, which still has that buffer.
+    sending: Mutex<u32>,
 }
 
 impl UsbHidTransport {
@@ -271,6 +276,23 @@ impl UsbHidTransport {
             return Err(HidIoError::NoDevice);
         }
         Ok(x)
+    }
+
+    /// Wait for the report of `left` bytes that is under way on `dci`.
+    async fn finish_out(&self, dci: u8, left: &mut u32) -> Result<usize, HidIoError> {
+        let deadline = now_ns().saturating_add(OUT_TIMEOUT_NS);
+        loop {
+            // The slot may belong to another device after a wait.
+            let sent = self.xhci()?.poll_interrupt_out(self.slot, dci, *left);
+            if let Some(sent) = sent.transpose() {
+                *left = 0;
+                return sent.map_err(io_error);
+            }
+            if now_ns() >= deadline {
+                return Err(HidIoError::Timeout);
+            }
+            narf_scheduler::yield_now().await;
+        }
     }
 }
 
@@ -282,7 +304,6 @@ impl HidTransport for UsbHidTransport {
         let Some(ep) = self.out_ep else {
             return Err(HidIoError::Unsupported);
         };
-        let xhci = self.xhci()?;
         let (payload, skipped) = match data.first() {
             Some(0) => (&data[1..], 1),
             _ => (data, 0),
@@ -290,21 +311,21 @@ impl HidTransport for UsbHidTransport {
         if payload.is_empty() || payload.len() > MAX_TRANSFER {
             return Err(HidIoError::InvalidArgs);
         }
+        let mut left = self.sending.lock().await;
         let dci = ep.dci();
-        xhci.arm_interrupt_out(self.slot, dci, payload)
-            .map_err(io_error)?;
-        let deadline = now_ns().saturating_add(OUT_TIMEOUT_NS);
-        loop {
-            match xhci.poll_interrupt_out(self.slot, dci, payload.len() as u32) {
-                Ok(Some(n)) => return Ok(n + skipped),
-                Ok(None) => {}
-                Err(e) => return Err(io_error(e)),
+        if *left != 0 {
+            // What became of it is nobody's concern any more, if it is over.
+            if let Err(why @ (HidIoError::Timeout | HidIoError::NoDevice)) =
+                self.finish_out(dci, &mut left).await
+            {
+                return Err(why);
             }
-            if now_ns() >= deadline {
-                return Err(HidIoError::Timeout);
-            }
-            narf_scheduler::yield_now().await;
         }
+        self.xhci()?
+            .arm_interrupt_out(self.slot, dci, payload)
+            .map_err(io_error)?;
+        *left = payload.len() as u32;
+        self.finish_out(dci, &mut left).await.map(|n| n + skipped)
     }
 
     /// `usbhid_raw_request` → `usbhid_get_raw_report` /
@@ -499,6 +520,7 @@ async fn bind_claimed(
         generation,
         iface: hi.number,
         out_ep: hi.out_ep,
+        sending: Mutex::new(0),
     });
     let dev = hid_device::register(info, transport);
     RAW.lock().push(RawBinding {
@@ -520,6 +542,11 @@ async fn bind_claimed(
             usb.name(),
             dev.info().name
         );
+    }
+    // After the pump can find it, since a driver asks the device things.
+    // Other devices stay raw: the input binders have had their chance.
+    if narf_input_driver::playstation::handles(dev.info()) {
+        dev.bind();
     }
     Ok(dev)
 }
@@ -719,6 +746,7 @@ pub async fn register_binder_interface(xhci: &Xhci, slot: u8, iface: u8) -> Opti
         generation: usb.generation,
         iface,
         out_ep: None,
+        sending: Mutex::new(0),
     });
     Some(RawHidHandle(hid_device::register(info, transport)))
 }

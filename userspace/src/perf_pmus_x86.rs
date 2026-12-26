@@ -724,7 +724,8 @@ fn check_pmu(
     attr: &PerfEventAttr,
     cpu_context: bool,
 ) -> Result<(), i64> {
-    attr_rules::check_sampled_state(attr)?;
+    attr_rules::check_branches(attr)?;
+    attr_rules::check_extended_regs(attr)?;
     if caps.no_exclude && attr.flags & ANY_EXCLUDE != 0 {
         return Err(EINVAL);
     }

@@ -38,8 +38,12 @@ shared stream/BDL types; native HDA and ACP hardware engines live in
 
 `register_hardware_card(CardInfo, Arc<dyn hardware::PcmDevice>) -> u32`
 assigns a card index. `unregister_hardware_card(index)` prevents new opens
-without invalidating outstanding stream leases. `default_hw_params(card,
-capture)` returns a backend's supported starting configuration.
+without invalidating outstanding stream leases. It stops the streams of open
+files and puts them in the state DISCONNECTED; as in Linux, whoever waits for one
+gets `EBADFD` (`ENODEV` from a drain), and every later call on the card's PCM and
+control files fails with `ENODEV`, where poll reports `POLLERR | POLLNVAL`.
+`default_hw_params(card, capture)` returns a backend's supported starting
+configuration.
 `register_hardware_card_at(info, backend, Option<BusAddr>)` associates a card
 with its physical bus parent. HDA, ACP and VirtIO use this entry point; the
 parentless entry point remains available for virtual cards and for USB
@@ -65,12 +69,14 @@ teardown emits REMOVE events. Repeated bridge initialization is idempotent.
 `PcmDevice: Send + Sync + Debug` provides `open(capture, device)`,
 `default_params(capture)`, side-effect-free `capabilities(capture)`, and mixer
 `controls/control_info/get_control/set_control`. `PcmCapabilities` describes
-finite format/rate/channel sets, period-frame and period-count bounds, buffer
-byte bounds, period-byte alignment, and `batch` — set when the pointer moves
+finite format/rate/channel sets, period-frame, period-byte (`ANY_BYTES`: none)
+and period-count bounds, buffer byte bounds, period-byte alignment, and `batch` — set when the pointer moves
 in whole transfer blocks (virtio-snd message completions), which makes
 HW_PARAMS report `SNDRV_PCM_INFO_BATCH | SNDRV_PCM_INFO_BLOCK_TRANSFER` so
 PipeWire keeps an extra period of headroom. The default restricts negotiation
-to the backend's default configuration; native backends override it.
+to the backend's default configuration; native backends override it. Opening a
+PCM file reserves the stream and configures nothing: `default_params` come with
+the first read or write of a program that has set none.
 `PcmHardware: Send + Debug` is an exclusive lease with `configure(HwParams)`,
 `prepare`, `start`, `stop`, `pointer` (cumulative frames), `write`, `read`
 (byte counts), and `drain`. Its Drop must stop DMA or retain its storage.
@@ -116,7 +122,15 @@ index and name (Linux's per-PCM jack, ELD, IEC958 set and channel map);
 ELEM_LIST reports and name lookups resolve those ids. `PcmDevice::device_capabilities`
 (default: `capabilities`) answers HW_REFINE and HW_PARAMS for the PCM device
 the file opened (`pcm_device_capabilities`), so each HDMI PCM follows its own
-sink. `PcmDevice` gains three defaulted
+sink. `PcmDevice::supports(capture, device, params)` (default: true) refuses
+combinations of a format, a rate and a channel count that each are in the
+capabilities; HW_REFINE and HW_PARAMS drop what no combination is left for.
+`PcmDevice::sample_bits` fills HW_PARAMS `msbits` for hardware that uses
+fewer bits than the format has. `PcmDevice::{proc_files, proc_text}` are
+text files that a driver has under `/proc/asound/cardN/`, in directories if
+their names say so (`codec97#0/ac97#0-0`); a card with any has no `codec#A`.
+`card_id_from_name` makes a card id of a card's name as Linux's
+`snd_card_set_id` does. `PcmDevice` gains three defaulted
 hooks: `long_name` (`card->longname`: the second `cards` line and control
 CARD_INFO `longname`), `mixer_name` (CARD_INFO `mixername`) and `codec_proc`
 (one `codec#A` body per codec address, rendered by the codec driver; a card
@@ -224,6 +238,14 @@ then release by the RT711 jack consumer) on CARD, `ELD` on PCM as a read-only vo
 element whose count is the current ELD length (at most 128 bytes),
 `Playback Channel Map` on PCM as eight INTEGER elements in 0..=36
 (`SNDRV_CHMAP_*`, `ControlValue::Integers`), and everything else on MIXER:
+`ControlKind::{NamedInteger, NamedSwitch, NamedEnum}` are controls that the
+card names (`ControlWire::name`) and describes (`control_info`; the items of
+an enumeration with `control_items`), as AC'97 mixers differ from chip to
+chip. With one or two channels their value is `ControlValue::Integer`, with
+more `ControlValue::Integers`; ELEM_WRITE checks it against the range first.
+`ControlWire::iface` puts a control on another interface than its kind's.
+`PcmDevice::has_fixed_tlv` marks controls with a constant TLV, a dB scale:
+they report TLV_READ alone, answered from `control_tlv`.
 `IEC958 Playback {Con Mask, Pro Mask, Default}` are IEC958 elements whose
 24 status bytes lead the value union (`ControlValue::Iec958`; subcode bytes are
 not carried, the masks are read-only) and `IEC958 Playback Switch` is Boolean.

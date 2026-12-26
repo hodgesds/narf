@@ -896,7 +896,9 @@ dependencies = [
  "narf-drivers",
  "narf-drivers-audio-acp",
  "narf-drivers-audio-core",
+ "narf-drivers-audio-ens137x",
  "narf-drivers-audio-hda",
+ "narf-drivers-audio-intel8x0",
  "narf-drivers-sound",
  "narf-drivers-virtio",
  "narf-filesystem",
@@ -1001,6 +1003,7 @@ dependencies = [
  "narf-crypto",
  "narf-filesystem",
  "narf-init",
+ "narf-interrupts",
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
@@ -1063,6 +1066,7 @@ dependencies = [
  "narf-bpf",
  "narf-bpf-isa",
  "narf-bpf-verifier",
+ "narf-capabilities",
  "narf-drivers-leds",
  "narf-init",
  "narf-kernel-test",
@@ -1255,6 +1259,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "narf-drivers-audio-ac97"
+version = "7.0.0"
+dependencies = [
+ "narf-console",
+ "narf-drivers-sound",
+ "narf-kernel-test",
+ "narf-lib",
+ "narf-scheduler",
+ "narf-time",
+]
+
+[[package]]
 name = "narf-drivers-audio-acp"
 version = "7.0.0"
 dependencies = [
@@ -1279,6 +1295,7 @@ version = "7.0.0"
 dependencies = [
  "narf-acpi",
  "narf-aml",
+ "narf-arch",
  "narf-bus",
  "narf-capabilities",
  "narf-drivers-sound",
@@ -1287,7 +1304,28 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
+ "narf-power",
  "narf-scheduler",
+ "narf-time",
+]
+
+[[package]]
+name = "narf-drivers-audio-ens137x"
+version = "7.0.0"
+dependencies = [
+ "narf-bus",
+ "narf-capabilities",
+ "narf-console",
+ "narf-drivers",
+ "narf-drivers-audio-ac97",
+ "narf-drivers-audio-core",
+ "narf-drivers-sound",
+ "narf-interrupts",
+ "narf-io",
+ "narf-kernel-test",
+ "narf-lib",
+ "narf-memory",
+ "narf-power",
  "narf-time",
 ]
 
@@ -1313,6 +1351,25 @@ dependencies = [
  "narf-memory",
  "narf-power",
  "narf-scheduler",
+ "narf-time",
+]
+
+[[package]]
+name = "narf-drivers-audio-intel8x0"
+version = "7.0.0"
+dependencies = [
+ "narf-bus",
+ "narf-capabilities",
+ "narf-console",
+ "narf-drivers",
+ "narf-drivers-audio-ac97",
+ "narf-drivers-audio-core",
+ "narf-drivers-sound",
+ "narf-interrupts",
+ "narf-kernel-test",
+ "narf-lib",
+ "narf-memory",
+ "narf-power",
  "narf-time",
 ]
 
@@ -1954,6 +2011,7 @@ dependencies = [
  "narf-drivers-net-cxgb4",
  "narf-drivers-net-e100",
  "narf-drivers-net-e1000",
+ "narf-drivers-net-ena",
  "narf-drivers-net-enic",
  "narf-drivers-net-forcedeth",
  "narf-drivers-net-genet",
@@ -2130,6 +2188,27 @@ dependencies = [
  "narf-drivers",
  "narf-drivers-net-core",
  "narf-filesystem",
+ "narf-interrupts",
+ "narf-io",
+ "narf-ipc",
+ "narf-kernel-test",
+ "narf-lib",
+ "narf-memory",
+ "narf-net",
+ "narf-power",
+ "narf-scheduler",
+ "narf-time",
+]
+
+[[package]]
+name = "narf-drivers-net-ena"
+version = "7.0.0"
+dependencies = [
+ "narf-bus",
+ "narf-capabilities",
+ "narf-console",
+ "narf-drivers",
+ "narf-drivers-net-core",
  "narf-interrupts",
  "narf-io",
  "narf-ipc",
@@ -2799,7 +2878,9 @@ dependencies = [
  "narf-drivers-storage-core",
  "narf-drivers-storage-megaraid",
  "narf-drivers-storage-mpt3sas",
+ "narf-drivers-storage-mptfusion",
  "narf-drivers-storage-mtd",
+ "narf-drivers-storage-nbd",
  "narf-drivers-storage-pvscsi",
  "narf-drivers-storage-rtsx",
  "narf-drivers-storage-sdhci",
@@ -2926,6 +3007,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "narf-drivers-storage-mptfusion"
+version = "7.0.0"
+dependencies = [
+ "narf-arch",
+ "narf-block",
+ "narf-bus",
+ "narf-capabilities",
+ "narf-console",
+ "narf-drivers-storage-core",
+ "narf-filesystem",
+ "narf-interrupts",
+ "narf-io",
+ "narf-kernel-test",
+ "narf-lib",
+ "narf-memory",
+ "narf-power",
+ "narf-scheduler",
+ "narf-time",
+]
+
+[[package]]
 name = "narf-drivers-storage-mtd"
 version = "7.0.0"
 dependencies = [
@@ -2941,6 +3043,23 @@ dependencies = [
  "narf-lib",
  "narf-memory",
  "narf-regulator",
+ "narf-time",
+]
+
+[[package]]
+name = "narf-drivers-storage-nbd"
+version = "7.0.0"
+dependencies = [
+ "narf-block",
+ "narf-boot",
+ "narf-console",
+ "narf-filesystem",
+ "narf-io",
+ "narf-kernel-test",
+ "narf-lib",
+ "narf-memory",
+ "narf-net",
+ "narf-scheduler",
  "narf-time",
 ]
 
@@ -3119,6 +3238,7 @@ dependencies = [
  "narf-drivers-extcon",
  "narf-drivers-fingerprint",
  "narf-drivers-leds",
+ "narf-drivers-net-core",
  "narf-drivers-sound",
  "narf-drivers-usb-ax88179",
  "narf-drivers-usb-cdc-acm",
@@ -4541,6 +4661,7 @@ version = "7.0.0"
 dependencies = [
  "async-trait",
  "narf-abi",
+ "narf-acpi",
  "narf-arch",
  "narf-block",
  "narf-boot",
@@ -4548,6 +4669,7 @@ dependencies = [
  "narf-bpf-btf",
  "narf-bpf-isa",
  "narf-bpf-verifier",
+ "narf-bus",
  "narf-capabilities",
  "narf-console",
  "narf-crypto",
@@ -4568,6 +4690,7 @@ dependencies = [
  "narf-initramfs",
  "narf-input",
  "narf-interrupts",
+ "narf-io",
  "narf-ipc",
  "narf-kernel-test",
  "narf-lib",

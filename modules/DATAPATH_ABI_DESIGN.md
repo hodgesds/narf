@@ -736,7 +736,7 @@ All five require `BlockDevice`. They are implemented in the modules crate
 reach both the bus DMA table and the block registry.
 
 - **A real disk.** `narf_blk_register` validates the name (lowercase ASCII,
-  at most 31 bytes, unused) and geometry (`[block size 512..=4096, capacity,
+  at most 31 bytes, unused) and geometry (`[block size 512..=65536, capacity,
   max blocks <= 1 MiB of data, flags]`; bit 0 volatile write cache, bit 1
   read-only), checks that the caller holds a live probe context for `dev`
   (`narf_bus::module_device_live` for PCI, `module_usb::context_live` for

@@ -64,7 +64,6 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::task::Poll;
 
@@ -166,6 +165,8 @@ struct Backing {
     rdevice: u64,
     /// The loop device that `file` is, or is a partition of.
     lower: Option<u32>,
+    /// `lo_min_dio_size`: the alignment that direct I/O on `file` needs.
+    min_dio: u32,
 }
 
 impl Backing {
@@ -176,6 +177,9 @@ impl Backing {
             inode: file.ino(),
             rdevice: file.rdev(),
             lower: lower_loop(&*file),
+            min_dio: file
+                .block_limits()
+                .map_or(DEFAULT_BLOCK_SIZE, |l| l.logical),
             file,
             _description: opened.description,
             file_name: IrqSafeSpinLock::new(file_name),
@@ -226,6 +230,37 @@ impl LoopState {
 
     fn read_only(&self) -> bool {
         self.backing.is_none() || self.flags & LO_FLAGS_READ_ONLY != 0
+    }
+
+    /// `loop_default_blocksize`.
+    fn default_block_size(&self) -> u32 {
+        match &self.backing {
+            Some(backing) if self.flags & LO_FLAGS_DIRECT_IO != 0 => backing.min_dio,
+            _ => DEFAULT_BLOCK_SIZE,
+        }
+    }
+
+    /// `lo_can_use_dio`: whether every block of the device is whole blocks of
+    /// what is below.
+    fn can_use_dio(&self) -> bool {
+        self.backing.as_ref().is_some_and(|backing| {
+            self.block_size >= backing.min_dio
+                && self.offset % u64::from(backing.min_dio.max(1)) == 0
+        })
+    }
+
+    /// `loop_update_dio`: stop direct I/O where it can not be used any more.
+    fn update_dio(&mut self) {
+        if !self.can_use_dio() {
+            self.flags &= !LO_FLAGS_DIRECT_IO;
+        }
+    }
+
+    /// `loop_update_limits`: take on `block_size`, or the default for `None`.
+    fn set_block_size(&mut self, block_size: Option<u32>) {
+        self.block_size = block_size.unwrap_or_else(|| self.default_block_size());
+        self.update_dio();
+        self.refresh_capacity();
     }
 
     /// The bytes of `file` that the device shows (`lo_calculate_size`): from
@@ -375,6 +410,7 @@ pub fn lookup_loop_file(name: &str) -> Option<Arc<dyn FileOps>> {
     let number = parse_loop_name(name)?;
     let device = find_device(number)?;
     Some(Arc::new(LoopFile {
+        _node: crate::block_node::BlockNode::of(device.name),
         device,
         counted_open: false,
     }))
@@ -418,9 +454,8 @@ impl Default for LoopInfo {
 }
 
 fn validate_block_size(block_size: u32) -> Result<(), FsError> {
-    // Linux `loop_set_block_size`: a power of two between 512 and
-    // the page size.
-    if !(512..=4096).contains(&block_size) || !block_size.is_power_of_two() {
+    // `blk_validate_block_size`.
+    if !narf_block::is_valid_block_size(block_size) {
         return Err(FsError::InvalidData);
     }
     Ok(())
@@ -493,37 +528,14 @@ fn publish(device: &Arc<LoopDevice>) {
     crate::sysfs::refresh_block_devices();
 }
 
-/// (Re)run the GPT/MBR partition scan, replacing the partitions the device
-/// has, unless one is in use (`loop_reread_partitions`). A scan failure (no
-/// valid partition table) registers nothing, as on Linux.
+/// (Re)run the GPT/MBR partition scan (`loop_reread_partitions`).
 fn scan_partitions(device: &Arc<LoopDevice>) {
-    let nodes = crate::sysfs::partition_nodes(device.name);
-    let Some(disk) = narf_block::block_devices()
-        .into_iter()
-        .find(|entry| entry.name == device.name)
-    else {
-        return;
-    };
-    match narf_block::partition::rescan(&disk) {
-        Ok((change, _)) => crate::sysfs::partitions_changed(device.name, &nodes, &change),
-        Err(error) => {
-            let _ = writeln!(
-                narf_console::Writer,
-                "{}: partition scan failed: {error:?}",
-                device.name
-            );
-        }
-    }
+    crate::devfs_block::read_partitions(device.name);
 }
 
 /// Withdraw a device from the block registry, partitions first.
 fn unpublish(device: &LoopDevice) {
-    let nodes = crate::sysfs::partition_nodes(device.name);
-    let change = narf_block::partition::drop_partitions(device.name);
-    crate::sysfs::partitions_changed(device.name, &nodes, &change);
-    drop(change);
-    narf_block::unregister_block_device(device.name);
-    crate::sysfs::refresh_block_devices();
+    crate::devfs_block::del_disk(device.name);
 }
 
 /// Bind `file` to `device` (`LOOP_SET_FD` / `LOOP_CONFIGURE`). Unless it is
@@ -557,12 +569,39 @@ fn bind(
         if !writable {
             state.flags |= LO_FLAGS_READ_ONLY;
         }
-        if let Some(block_size) = block_size {
-            state.block_size = block_size;
-        }
-        state.refresh_capacity();
+        // Not that of an earlier binding.
+        state.set_block_size(block_size);
     }
     publish(device);
+    Ok(())
+}
+
+/// `loop_set_block_size`: other logical blocks for a bound device that
+/// nothing has claimed; 0 stands for the default. Partitions count in the
+/// disk's blocks, so they are read again.
+fn set_block_size(device: &Arc<LoopDevice>, block_size: u64) -> Result<(), FsError> {
+    if narf_block::is_disk_claimed(device.name) {
+        return Err(FsError::Busy);
+    }
+    {
+        let mut state = device.state.lock();
+        if state.backing.is_none() {
+            return Err(FsError::NoDeviceAddress);
+        }
+        let block_size = match block_size {
+            0 => state.default_block_size(),
+            size => u32::try_from(size).map_err(|_| FsError::InvalidData)?,
+        };
+        if state.block_size == block_size {
+            return Ok(());
+        }
+        validate_block_size(block_size)?;
+        state.set_block_size(Some(block_size));
+    }
+    if !crate::sysfs::partition_nodes(device.name).is_empty() {
+        scan_partitions(device);
+    }
+    crate::sysfs::refresh_block_devices();
     Ok(())
 }
 
@@ -637,6 +676,7 @@ fn change_backing(device: &Arc<LoopDevice>, file: OpenedFile) -> Result<(), FsEr
             *backing.file_name.lock() = *old.file_name.lock();
         }
         let old = state.backing.replace(Arc::new(backing));
+        state.update_dio();
         (old, state.flags & LO_FLAGS_PARTSCAN != 0)
     };
     if let Some(old) = old {
@@ -1069,6 +1109,8 @@ fn set_status(device: &Arc<LoopDevice>, info: LoopInfo) -> Result<(), FsError> {
         state.size_limit = info.size_limit;
         state.flags = (info.flags & SET_STATUS_SETTABLE)
             | (state.flags & !(SET_STATUS_SETTABLE & SET_STATUS_CLEARABLE));
+        // For the new offset.
+        state.update_dio();
         state.refresh_capacity();
         info.flags & LO_FLAGS_PARTSCAN != 0 && !was_partscan
     };
@@ -1174,6 +1216,9 @@ fn loop_ioctl(
                 return Err(FsError::NoDeviceAddress);
             }
             if arg != 0 {
+                if !state.can_use_dio() {
+                    return Err(FsError::InvalidData);
+                }
                 state.flags |= LO_FLAGS_DIRECT_IO;
             } else {
                 state.flags &= !LO_FLAGS_DIRECT_IO;
@@ -1181,14 +1226,7 @@ fn loop_ioctl(
             Ok(0)
         }
         LOOP_SET_BLOCK_SIZE => {
-            let block_size = u32::try_from(arg).map_err(|_| FsError::InvalidData)?;
-            validate_block_size(block_size)?;
-            let mut state = device.state.lock();
-            if state.backing.is_none() {
-                return Err(FsError::NoDeviceAddress);
-            }
-            state.block_size = block_size;
-            state.refresh_capacity();
+            set_block_size(device, arg)?;
             Ok(0)
         }
         _ => Err(FsError::Unsupported),
@@ -1259,6 +1297,8 @@ pub struct LoopFile {
     /// This instance came from [`LoopFile::open`] and counts toward the
     /// device's open count until dropped.
     counted_open: bool,
+    /// Keeps what [`LoopFile::block_file`] shares while this is open.
+    _node: Arc<crate::block_node::BlockNode>,
 }
 
 impl core::fmt::Debug for LoopFile {
@@ -1302,6 +1342,7 @@ impl LoopFile {
     fn open(device: Arc<LoopDevice>) -> Self {
         device.opens.fetch_add(1, Ordering::AcqRel);
         Self {
+            _node: crate::block_node::BlockNode::of(device.name),
             device,
             counted_open: true,
         }
@@ -1312,10 +1353,8 @@ impl LoopFile {
         // queue knobs apply exactly as for a mount of this device.
         let dev: Arc<dyn BlockDeviceSync> = narf_block::find_block_device(self.device.name)
             .unwrap_or_else(|| self.device.clone() as Arc<dyn BlockDeviceSync>);
-        let mut file = crate::devfs_block::BlockFile::from_dev(dev);
-        file.rdev = crate::devfs::linux_makedev(LOOP_MAJOR, self.device.number);
-        file.name = Some(self.device.name.to_string());
-        file
+        let rdev = crate::devfs::linux_makedev(LOOP_MAJOR, self.device.number);
+        crate::devfs_block::BlockFile::named(dev, self.device.name, rdev)
     }
 }
 
@@ -1358,6 +1397,10 @@ impl FileOps for LoopFile {
 
     fn rdev(&self) -> u64 {
         crate::devfs::linux_makedev(LOOP_MAJOR, self.device.number)
+    }
+
+    fn block_limits(&self) -> Option<crate::block_node::BlockLimits> {
+        self.block_file().block_limits()
     }
 
     fn ino(&self) -> u64 {

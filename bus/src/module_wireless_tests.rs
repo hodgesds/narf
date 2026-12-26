@@ -122,7 +122,7 @@ fn install() -> (Cleanup, Cap<BusDeviceCap, Write>) {
             device_id: 1,
         },
     };
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     install_device_ctx(OWNER, TOKEN, device, cap);
     let _ = service::register(&HOST);
     (Cleanup, cap)

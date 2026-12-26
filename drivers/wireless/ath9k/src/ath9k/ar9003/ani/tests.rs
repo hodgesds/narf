@@ -177,7 +177,8 @@ fn smoke_ar9003_ani_ignored_program_and_current_p_latch_are_terminal() -> TestRe
         let ini = Settings::read(&io, 0x0032).unwrap();
         let base = Base::new(grant, permission, &report, &plan, ini)
             .map_err(|_| "P actual completed binding")?;
-        let cap = narf_capabilities::Cap::bootstrap();
+        let cap = narf_capabilities::Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let source =
             qualification::synthetic(base.clone(), cap).map_err(|_| "P distinct format")?;
         let latch = super::super::antenna::manual::Latch::new();
@@ -205,7 +206,8 @@ fn smoke_ar9003_ani_ignored_program_and_current_p_latch_are_terminal() -> TestRe
         }
         // Independent healthy latch: this refusal must come from the real
         // P capability, rather than the ignored-write failure above.
-        let cap = narf_capabilities::Cap::bootstrap();
+        let cap = narf_capabilities::Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let source = qualification::synthetic(base, cap).map_err(|_| "fresh P distinct format")?;
         let latch = super::super::antenna::manual::Latch::new();
         let old = latch.clone();

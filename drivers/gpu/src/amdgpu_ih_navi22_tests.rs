@@ -123,7 +123,8 @@ fn fixture() -> (Pool, Arc<Shared<Fake>>, Handle) {
             gone: false,
             forbid_self_iv: false,
         },
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         layout: Layout {
             oss: OSS,
             nbio: NBIO,
