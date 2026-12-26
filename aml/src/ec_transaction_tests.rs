@@ -198,3 +198,50 @@ fn ec_event_is_submitted_once_until_queried() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("aml/ec", ec_event_is_submitted_once_until_queried);
+
+/// `acpi_ec_dispatch_gpe`: suspend-to-idle looks at the EC only for a latched
+/// GPE, and clears that first, so that the interrupt can come again.
+#[cfg(target_arch = "x86_64")]
+fn ec_dispatch_in_band_takes_a_latched_event() -> TestResult {
+    static SUBMITTED: AtomicU32 = AtomicU32::new(0);
+    SUBMITTED.store(0, Ordering::Release);
+    // GPE 3 of an 8-GPE block: a status byte, then an enable byte.
+    let mut bytes = [0u8, 1 << 3];
+    let block = narf_acpi::GpeBlockInfo {
+        address: 0x7f00,
+        byte_count: 2,
+        base_gsi: 0,
+        address_space: 1,
+        bit_offset: 0,
+        access_size: 1,
+    };
+    // SAFETY: kernel tests run one at a time, and no wake lease is live or the
+    // fixture refuses.
+    let Ok(mut registers) = (unsafe { narf_acpi::gpe_wake::__test_registers(block, &mut bytes) })
+    else {
+        return TestResult::Skip("the GPE registers are in use");
+    };
+    let mut ec = with_events(|| {
+        SUBMITTED.fetch_add(1, Ordering::AcqRel);
+    });
+    if let Some(events) = ec.events.as_mut() {
+        events.gpe = Some(3);
+    }
+    let mut io = Model::new(0);
+    io.ec.queue_query(0x21);
+    ec.dispatch_in_band(&mut io);
+    let unlatched = SUBMITTED.load(Ordering::Acquire);
+    registers.set_byte(0, 1 << 3);
+    ec.dispatch_in_band(&mut io);
+    let (latched, status) = (SUBMITTED.load(Ordering::Acquire), registers.byte(0));
+    drop(registers);
+    if unlatched != 0 {
+        return TestResult::Fail("the EC was asked although its GPE was not latched");
+    }
+    if latched != 1 || status != 0 {
+        return TestResult::Fail("the event behind a latched GPE was not taken");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("aml/ec", ec_dispatch_in_band_takes_a_latched_event);

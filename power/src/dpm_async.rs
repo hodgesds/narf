@@ -54,9 +54,9 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{
     callback_failed, complete_prepared, device_async_suspend_enabled, hibernate_is_recovering,
-    note, prepare_transition, set_hibernate_recovering, stat_step, DevicePmEntry,
-    DeviceSuspendError, FanoutReport, Phase, Transition, DIRECT, LATE, NOIRQ, PREPARED, REGISTRY,
-    SUSPENDED,
+    note, platform_prepare_noirq, platform_restore_noirq, prepare_transition,
+    set_hibernate_recovering, stat_step, DevicePmEntry, DeviceSuspendError, FanoutReport, Phase,
+    Transition, DIRECT, LATE, NOIRQ, PREPARED, REGISTRY, SUSPENDED,
 };
 
 /// Most helper tasks one phase starts.
@@ -549,6 +549,7 @@ pub(super) fn suspend_transition(t: Transition) -> Option<FanoutReport> {
         }
         if noirq {
             resume_phase(&graph, t.resume[0], NOIRQ, report);
+            platform_restore_noirq();
             narf_bus::wakeup::device_wakeup_disarm_wake_irqs();
         }
         resume_phase(&graph, t.resume[1], LATE, report);
@@ -570,6 +571,7 @@ pub(super) fn suspend_transition(t: Transition) -> Option<FanoutReport> {
         return Some(report);
     }
     narf_bus::wakeup::device_wakeup_arm_wake_irqs();
+    platform_prepare_noirq();
     if !phase(&graph, t.suspend[2], NOIRQ, true, LATE, false, &mut report) {
         unwind(&mut report, true);
         return Some(report);
@@ -587,6 +589,7 @@ pub(super) fn resume_transition(t: Transition) -> Option<FanoutReport> {
         wakeup_pending: false,
     };
     resume_phase(&graph, t.resume[0], NOIRQ, &mut report);
+    platform_restore_noirq();
     narf_bus::wakeup::device_wakeup_disarm_wake_irqs();
     resume_phase(&graph, t.resume[1], LATE, &mut report);
     resume_phase(&graph, t.resume[2], SUSPENDED, &mut report);

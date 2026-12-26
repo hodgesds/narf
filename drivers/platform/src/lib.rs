@@ -79,6 +79,8 @@ pub mod bcm2835_mbox;
 /// `narf_pwm` controller registry by DT phandle.
 pub mod bcm2835_pwm;
 #[cfg(target_arch = "x86_64")]
+mod button_pm;
+#[cfg(target_arch = "x86_64")]
 pub mod buttons;
 #[cfg(target_arch = "x86_64")]
 mod creator;
@@ -462,6 +464,7 @@ pub fn register_initcalls() {
     });
     #[cfg(target_arch = "x86_64")]
     narf_init::register(Stage::Subsys, "acpi-buttons", || {
+        button_pm::init();
         buttons::init();
         InitResult::Ok
     });

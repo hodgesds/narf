@@ -2353,7 +2353,8 @@ fn pci_wakeup_sysfs_change(device: &narf_bus::BusDevice, capable: bool) {
 /// `wakeup_count`, `expire_count`, `relax_count`, `active_time_ms`,
 /// `total_time_ms`, `max_time_ms`, `last_change_ms` and
 /// `prevent_suspend_time_ms` (0: no autosleep), plus `device` (the PCI
-/// function, platform device or ACPI device object) and `subsystem` links.
+/// function, platform device, ACPI device object or USB device) and
+/// `subsystem` links.
 /// NARF keeps the node in the class directory instead of below the device.
 fn wakeup_class_change(device: narf_bus::wakeup::WakeupDevice, id: u32, add: bool) {
     use narf_bus::wakeup::WakeupDevice;
@@ -2428,8 +2429,12 @@ fn wakeup_class_change(device: narf_bus::wakeup::WakeupDevice, id: u32, add: boo
         WakeupDevice::Bus(narf_bus::BusAddr::Pcie(addr)) => {
             format!("devices/{}/{}", pci_host_name(addr), pci_slot_name(addr))
         }
+        WakeupDevice::Platform(name) if name.starts_with("serio") => {
+            format!("bus/serio/devices/{name}")
+        }
         WakeupDevice::Platform(name) => format!("bus/platform/devices/{name}"),
         WakeupDevice::Acpi(name) => format!("bus/acpi/devices/{name}"),
+        WakeupDevice::Usb(name) => format!("bus/usb/devices/{name}"),
         WakeupDevice::Bus(_) => return,
     };
     node.add_symlink("device", format!("../../../{parent}"));
@@ -6625,7 +6630,40 @@ pub fn add_rtc_device(name: &'static str) {
     let path = format!("devices/platform/{name}");
     class_device_register(class_register("rtc"), "rtc0")
         .add_symlink("device", format!("../../../{path}"));
-    platform_device_add(&device, &path, name, name);
+    platform_device_add(&device, &path, name, name, &format!("platform:{name}"));
+}
+
+/// The platform device of a fixed ACPI button (`LNXPWRBN:00`, `LNXSLPBN:00`),
+/// which has no namespace object ([`acpi_bus::acpi_platform_device`] is for the
+/// buttons that have one). `name` is its `dev_name`, `hid` its id.
+pub fn add_acpi_fixed_button(name: &'static str, hid: &str) {
+    let platform = get_or_create_child(&get_or_create_child(&get_root(), "devices"), "platform");
+    platform_device_add(
+        &get_or_create_child(&platform, name),
+        &format!("devices/platform/{name}"),
+        name,
+        "acpi-button",
+        &format!("acpi:{hid}:"),
+    );
+}
+
+/// `serio_add_port` for a port of the i8042 controller (`serio0`, `serio1`):
+/// the controller's platform device, the port below it and on the `serio` bus.
+///
+/// LINUX-GAP: no `id/`, `drvctl` or `bind_mode`, and no driver links.
+pub fn add_serio_port(name: &'static str, description: &'static str) {
+    let root = get_root();
+    let platform = get_or_create_child(&get_or_create_child(&root, "devices"), "platform");
+    let controller = get_or_create_child(&platform, "i8042");
+    let port = get_or_create_child(&controller, name);
+    kobject_add_attr(&port, "description", move || format!("{description}\n"));
+    pm_wakeup_attr_group(&port, narf_bus::wakeup::WakeupDevice::Platform(name), true);
+    let bus = get_or_create_child(&root, "bus");
+    get_or_create_child(&get_or_create_child(&bus, "platform"), "devices")
+        .add_symlink("i8042", "../../../devices/platform/i8042");
+    get_or_create_child(&get_or_create_child(&bus, "serio"), "devices")
+        .add_symlink(name, format!("../../../devices/platform/i8042/{name}"));
+    port.add_symlink("subsystem", "../../../../bus/serio");
 }
 
 /// The `alarmtimer` platform device that `alarmtimer_rtc_add_device` makes for
@@ -6640,14 +6678,21 @@ pub fn add_alarmtimer_device(name: &'static str) {
         &format!("class/rtc/rtc0/{name}"),
         name,
         "alarmtimer",
+        "platform:alarmtimer",
     );
 }
 
 /// `device_add` for a platform device that may wake the system, at `path` below
 /// `/sys` and bound to `driver`: its files, and its links to the platform bus and
 /// the driver and theirs to it. `name` is its `dev_name`.
-fn platform_device_add(device: &Arc<Kobject>, path: &str, name: &'static str, driver: &str) {
-    let modalias = format!("platform:{driver}\n");
+fn platform_device_add(
+    device: &Arc<Kobject>,
+    path: &str,
+    name: &'static str,
+    driver: &str,
+    modalias: &str,
+) {
+    let modalias = format!("{modalias}\n");
     let uevent = format!("DRIVER={driver}\nMODALIAS={modalias}");
     kobject_add_attr(device, "modalias", move || modalias.clone());
     add_writable_uevent(device, uevent);

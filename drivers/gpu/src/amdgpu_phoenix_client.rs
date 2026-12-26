@@ -370,6 +370,12 @@ fn start_service(epoch: u64, card: u32, engine: &Arc<submit::Navi31Submitter>) {
                 return;
             }
             let Some(engine) = weak.upgrade() else { return };
+            // amdgpu_irq_suspend: the rings are empty, and a vector that comes
+            // meanwhile stays in the IH ring until the resume.
+            if engine.held() {
+                narf_time::SleepUntil::new(narf_time::Deadline::after_ms(1).as_instant()).await;
+                continue;
+            }
             let result = {
                 let mut owner = crate::amdgpu_platform::graphics_owner().await;
                 if SERVICE.load(Ordering::Acquire) != epoch {

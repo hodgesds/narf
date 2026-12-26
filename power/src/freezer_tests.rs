@@ -205,6 +205,63 @@ fn suspend_freezes_the_tasks_first() -> TestResult {
 }
 kernel_test_in!("power/freezer", suspend_freezes_the_tasks_first);
 
+static PREPARED: AtomicUsize = AtomicUsize::new(0);
+/// A device that is prepared for the sleep, as a USB bus is.
+struct Bus;
+impl crate::system_pm::AsyncSystemPm for Bus {
+    fn prepare_suspend(&self) -> crate::system_pm::SystemPmFuture<'_> {
+        alloc::boxed::Box::pin(async {
+            PREPARED.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        })
+    }
+    fn resume_from_suspend(&self) -> crate::system_pm::SystemPmFuture<'_> {
+        alloc::boxed::Box::pin(async { Ok(()) })
+    }
+}
+
+/// The kernel's own work is finished before any device is prepared: writeback
+/// to a disk on a bus that is down would not end. If it does not finish, no
+/// device hears of the suspend, and the tasks run again.
+fn suspend_freezes_kernel_work_before_the_devices() -> TestResult {
+    use crate::suspend::{suspend_frozen, SuspendError};
+    use crate::system_pm::SystemSleepState::S0Idle;
+    let saved = __test_reset();
+    let stats = crate::suspend_stats::snapshot();
+    let timeout = freeze_timeout_msecs();
+    // SAFETY: kernel tests run one at a time, and no suspend is under way.
+    let registry = unsafe { crate::system_pm::__test_registry_scope() };
+    crate::system_pm::register_async_system_pm("freezer-test", Arc::new(Bus));
+    PREPARED.store(0, Ordering::Release);
+    set_freeze_timeout_msecs(5);
+    let busy = narf_aml::sync::__test_while_evaluating(|| {
+        drive(core::pin::pin!(suspend_frozen(S0Idle, || Ok(()))))
+    });
+    let prepared = PREPARED.load(Ordering::Acquire);
+    let thawed = !freezing();
+    set_freeze_timeout_msecs(1_000);
+    let idle = drive(core::pin::pin!(suspend_frozen(S0Idle, || Ok(()))));
+    let then = PREPARED.load(Ordering::Acquire);
+    set_freeze_timeout_msecs(timeout);
+    drop(registry);
+    crate::suspend_stats::__restore_for_test(stats);
+    __test_restore(saved);
+    if busy != Some(Err(SuspendError::Aborted)) || !thawed {
+        return TestResult::Fail("kernel work that does not finish must abort the suspend");
+    }
+    if prepared != 0 {
+        return TestResult::Fail("a device was prepared while kernel work still ran");
+    }
+    if idle != Some(Ok(())) || then != 1 {
+        return TestResult::Fail("the suspend did not go on once the work was done");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "power/freezer",
+    suspend_freezes_kernel_work_before_the_devices
+);
+
 /// A wakeup event while the tasks freeze ends the freeze, which thaws them. One
 /// from before the freeze does not.
 fn a_wakeup_ends_the_freeze() -> TestResult {

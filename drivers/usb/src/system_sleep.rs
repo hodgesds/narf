@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux sources for this file:
+// - drivers/usb/core/driver.c (GPL-2.0): usb_suspend, choose_wakeup,
+//   usb_resume.
+// - drivers/usb/core/hub.c (GPL-2.0): usb_port_suspend, usb_port_resume,
+//   finish_port_resume.
+// Linux kernel credits: see LICENSES.md.
+
+//! System sleep of the USB buses: suspend-to-idle and S3.
+//!
+//! This runs once every class driver has prepared, and undoes itself before
+//! the first one resumes. Each xHCI controller is held first, so that its
+//! supervisor, its disks and the drivers start nothing new. Then the devices
+//! whose `power/wakeup` allows it may wake the system, and the bus goes down
+//! (`xhci::sleep`). The controllers themselves follow in the device phase.
+//!
+//! Hibernation leaves the buses up, because the image may go to a USB disk.
+
+use alloc::boxed::Box;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_power::device_pm::DevicePmError;
+use narf_power::system_pm::{AsyncSystemPm, SystemPmFuture, SystemSleepState};
+
+use crate::attach::HUBS;
+use crate::hub::UsbHub;
+use crate::usb_power::Sleeper;
+use crate::xhci::{self, PortSpeed, Xhci};
+use crate::{attach, control, msc, usb_power};
+
+/// `USB_RESUME_TIMEOUT` and TRSMRCY: a hub port signals the resume, then
+/// the device has time to recover (`usb_port_resume`).
+const PORT_RESUME_MS: u64 = 40 + 10;
+/// `usb_port_suspend`: a device has up to 10 ms to suspend.
+const PORT_SUSPEND_MS: u64 = 10;
+
+/// What wakes the system on one controller.
+#[derive(Debug, Default)]
+struct Armed {
+    /// The devices with remote wakeup set.
+    devices: Vec<Sleeper>,
+    /// Hub ports with PORT_SUSPEND set, in the order they went down.
+    ports: Vec<(u8, u8)>,
+}
+
+/// The hub ports between the devices in `slots` and the root hub, each
+/// after every port behind it. `port_of` gives the hub port of a slot.
+fn ports_above(slots: &[u8], port_of: impl Fn(u8) -> Option<(u8, u8)>) -> Vec<(u8, u8)> {
+    let port_of = &port_of;
+    // USB allows five hubs in a row.
+    let above =
+        |slot: u8| core::iter::successors(port_of(slot), move |&(hub, _)| port_of(hub)).take(5);
+    let mut ports: Vec<(usize, (u8, u8))> = slots
+        .iter()
+        .flat_map(|&slot| above(slot))
+        .map(|port| (above(port.0).count(), port))
+        .collect();
+    ports.sort_unstable_by(|a, b| b.cmp(a));
+    ports.dedup();
+    ports.into_iter().map(|(_, port)| port).collect()
+}
+
+fn hub(xhci: &Xhci, slot: u8) -> Option<UsbHub> {
+    let hubs = HUBS.of(xhci.id()).lock();
+    hubs.iter().find(|h| h.hub.slot_id == slot).map(|h| h.hub)
+}
+
+/// `usb_enable_remote_wakeup` and `usb_disable_remote_wakeup`. Whether the
+/// device took it.
+async fn set_remote_wakeup(xhci: &Xhci, device: &Sleeper, on: bool) -> bool {
+    let setup = control::remote_wakeup(device.super_speed, on);
+    xhci.control_out(
+        device.slot,
+        setup.bm_request_type,
+        setup.b_request,
+        setup.w_value,
+        setup.w_index,
+        &[],
+    )
+    .await
+    .is_ok()
+}
+
+/// `choose_wakeup`: a device that runtime PM has suspended sleeps with the
+/// remote wakeup that its driver wanted then. It resumes, so that [`arm`] can
+/// follow its `power/wakeup`. A driver that parked such a device takes it up
+/// again after the sleep (`attach::parked_port_woke`).
+async fn resume_idle_devices(xhci: &Xhci) {
+    for device in usb_power::suspended_devices(xhci.id()) {
+        match device.hub_port {
+            Some((hub, port)) => attach::resume_port(xhci, hub, port).await,
+            None => {
+                if xhci.root_port_resume(device.root_port).await {
+                    usb_power::note_root_port_suspend(xhci.id(), device.root_port, false);
+                }
+            }
+        }
+        narf_time::sleep_ms(PORT_RESUME_MS).await;
+        if device.remote_wakeup {
+            // One that is gone is found after the sleep.
+            set_remote_wakeup(xhci, &device, false).await;
+        }
+    }
+}
+
+/// `usb_port_suspend` for every device whose `power/wakeup` allows it to wake
+/// the system. Many hubs pass a wakeup on only from a suspended port, so the
+/// ports above such a device suspend too.
+async fn arm(xhci: &Xhci) -> Armed {
+    let mut armed = Armed::default();
+    for device in usb_power::wakeup_devices(xhci.id()) {
+        // A device that refuses does not prevent the suspend.
+        if set_remote_wakeup(xhci, &device, true).await {
+            armed.devices.push(device);
+        }
+    }
+    let slots: Vec<u8> = armed.devices.iter().map(|d| d.slot).collect();
+    for (slot, port) in ports_above(&slots, |s| usb_power::hub_port_of(xhci.id(), s)) {
+        // LINUX-GAP: a SuperSpeed hub's port would go to U3 on its own.
+        let Some(hub) = hub(xhci, slot)
+            .filter(|hub| !matches!(hub.speed, PortSpeed::Super | PortSpeed::SuperPlus))
+        else {
+            continue;
+        };
+        if hub.port_suspend(xhci, port).await.is_ok() {
+            armed.ports.push((slot, port));
+            narf_time::sleep_ms(PORT_SUSPEND_MS).await;
+        }
+    }
+    armed
+}
+
+/// `usb_port_resume` and `finish_port_resume` for what [`arm`] did.
+async fn disarm(xhci: &Xhci, armed: &Armed) {
+    for &(slot, port) in armed.ports.iter().rev() {
+        if let Some(hub) = hub(xhci, slot) {
+            if attach::hub_port_suspend_change(xhci, slot, port).await == Some(true) {
+                usb_power::hub_port_woke(xhci.id(), slot, port);
+            }
+            if hub.port_resume(xhci, port).await.is_ok() {
+                narf_time::sleep_ms(PORT_RESUME_MS).await;
+            }
+        }
+    }
+    for device in &armed.devices {
+        // The supervisor finds out if the device is gone.
+        set_remote_wakeup(xhci, device, false).await;
+    }
+}
+
+async fn suspend(xhci: &Xhci) -> Result<Armed, DevicePmError> {
+    xhci.hold_for_sleep().await?;
+    let armed = if xhci.needs_recovery() {
+        Some(Armed::default())
+    } else {
+        let _user = xhci.sleep_user();
+        resume_idle_devices(xhci).await;
+        if msc::flush_for_sleep(xhci).await {
+            Some(arm(xhci).await)
+        } else {
+            None
+        }
+    };
+    let Some(armed) = armed else {
+        // The bus is still up, and nothing is armed.
+        resume(xhci, &Armed::default()).await;
+        return Err(DevicePmError::DriverError);
+    };
+    if let Err(error) = xhci.suspend_bus().await {
+        resume(xhci, &armed).await;
+        return Err(error);
+    }
+    Ok(armed)
+}
+
+async fn resume(xhci: &Xhci, armed: &Armed) {
+    if xhci.resume_bus().await {
+        let _user = xhci.sleep_user();
+        disarm(xhci, armed).await;
+    } else {
+        // The slots are gone with the reset. The class drivers resume next
+        // and must not use them.
+        attach::detach_all_bindings(xhci.id());
+    }
+    // hub_activate(HUB_RESUME) looks at every port of every hub.
+    for hub in HUBS.of(xhci.id()).lock().iter_mut() {
+        hub.walk_pending = true;
+    }
+    xhci.release_after_sleep();
+}
+
+struct UsbSystemPm {
+    armed: IrqSafeSpinLock<Vec<(u8, Armed)>>,
+}
+
+impl UsbSystemPm {
+    async fn resume_all(&self) {
+        let armed = core::mem::take(&mut *self.armed.lock());
+        for xhci in xhci::controllers() {
+            if !xhci.held_for_sleep() {
+                continue;
+            }
+            match armed.iter().find(|(id, _)| *id == xhci.id()) {
+                Some((_, armed)) => resume(&xhci, armed).await,
+                None => resume(&xhci, &Armed::default()).await,
+            }
+        }
+    }
+}
+
+impl AsyncSystemPm for UsbSystemPm {
+    fn prepare_suspend<'a>(&'a self) -> SystemPmFuture<'a> {
+        self.prepare_suspend_target(SystemSleepState::S3)
+    }
+
+    fn prepare_suspend_target<'a>(&'a self, target: SystemSleepState) -> SystemPmFuture<'a> {
+        Box::pin(async move {
+            if !matches!(target, SystemSleepState::S0Idle | SystemSleepState::S3) {
+                return Ok(());
+            }
+            for xhci in xhci::controllers() {
+                match suspend(&xhci).await {
+                    Ok(armed) => self.armed.lock().push((xhci.id(), armed)),
+                    Err(error) => {
+                        self.resume_all().await;
+                        return Err(error);
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn resume_from_suspend<'a>(&'a self) -> SystemPmFuture<'a> {
+        Box::pin(async move {
+            self.resume_all().await;
+            Ok(())
+        })
+    }
+}
+
+pub(crate) fn register() {
+    narf_power::system_pm::register_async_system_pm(
+        "usb-bus",
+        Arc::new(UsbSystemPm {
+            armed: IrqSafeSpinLock::new(Vec::new()),
+        }),
+    );
+}
+
+#[cfg(feature = "kernel-test")]
+#[path = "system_sleep_tests.rs"]
+mod tests;

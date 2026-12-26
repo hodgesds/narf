@@ -73,7 +73,11 @@ so a CPU never replaces an earlier event with one it chose before.
 `timer_pump::resume()` brings the HPET back after S3 or a restored hibernation
 image: `hpet::resume()` (`hpet_resume_counter`: comparators off, the counter
 from zero), the periodic tick when the HPET is the primary clock event, then
-the broadcast (`tick_resume_broadcast`). With a one-shot ARAT LAPIC,
+the broadcast (`tick_resume_broadcast`). `timer_pump::tick_suspend()` and
+`tick_resume()` (Linux names) stop and restart the calling CPU's LAPIC timer, the
+HPET's periodic tick and the broadcast around a suspend-to-idle halt, while
+CLOCK_MONOTONIC stands still: an event that is due then could never expire and
+would raise its interrupt for ever. With a one-shot ARAT LAPIC,
 `uses_hpet_fallback()` is false and HPET takes no interrupts. The aarch64 generic timer runs
 `hrtimer_interrupt` each tick and re-arms for `min(period, next event)`. Local
 timer transitions serialize against their ISR with IRQ masking and restore the
@@ -365,6 +369,7 @@ pub enum gic::SpiError { OutOfRange(u32) }
 
 pub fn vector::reserve(vector: u8) -> Result<(), VectorError>; // claim one fixed slot
 pub fn vector::alloc() -> Result<u8, VectorError>;
+pub fn vector::alloc_for_cpus() -> Result<u8, VectorError>; // no device's: runs during a system sleep
 pub fn vector::alloc_block(n: u8) -> Result<u8, VectorError>;
 pub fn vector::alloc_block_aligned(n: u8, align: u8) -> Result<u8, VectorError>;
 pub fn vector::free(vector: u8) -> Result<(), VectorError>;
@@ -681,19 +686,39 @@ wake depth (`Err(InvalidVector)` for an x86_64 exception vector below 32;
 every aarch64 slot, LPI or SPI, is an interrupt; `Err(Unbalanced)` for a disable
 without an enable, `Err(Unsupported)` on an architecture without a backend).
 Both in-tree controllers are `IRQCHIP_SKIP_SET_WAKE` in Linux (IO-APIC,
-GICv3), so arming programs no controller state. `armed_vectors()` is the
-allowlist the system-PM owner keeps unmasked across a suspend; it holds
-`set_suspend_window(true)` around the park, during which a delivery on an
-armed vector (`note_delivery`, called by the oneshot hard half) latches
-`wakeup_pending()` and records `last_wakeup()` (Linux `pm_system_irq_wakeup`
-/ `pm_wakeup_irq`); closing the window consumes the latch. Outside the window
-deliveries latch nothing. `oneshot::Line::set_wake(on)` is the per-owner,
+GICv3), so arming programs no controller state.
+
+The system-PM owner calls `suspend_device_irqs()` before the devices' noirq
+suspend and `resume_device_irqs()` after their noirq resume. In between no
+device line (a vector `vector::allocatable` admits) runs a handler or a waker;
+the CPUs' own interrupts, the local timer, the IPIs and the vectors of
+`vector::alloc_for_cpus()` (calls to another CPU, the PMU's overflow), always do,
+and so does a line marked with `set_no_suspend(vector, true)`
+(`IRQF_NO_SUSPEND`: the HPET broadcast; a new owner of the vector starts without
+it). The first call returns once every handler that ran already is done:
+`on_irq` counts a delivery in `in_flight` before it looks at the line's state. A
+delivery in that time is
+remembered (`IRQS_PENDING`) and the line masked at its source (the vector's
+`HwMask`, else its IO-APIC entries or GIC SPI), again on each delivery. On an
+armed line the first one also records the vector and calls the
+`set_wakeup_hook` function (`irq_pm_handle_wakeup`, `pm_system_irq_wakeup`;
+`narf-bus` installs `pm_system_wakeup`), whether or not the driver soft-masked
+it. `is_wakeup_armed(vector)` is then false until `rearm_wake_irq(vector)`, for an
+owner that goes back to sleep. That and `resume_device_irqs` unmask a line that
+was delivered and send its edge once more (`check_irq_resend`), so the handlers
+run after the resume; a level line still asserted is delivered by itself. The
+edge is sent also when the vector has no handler or waker at that moment: it
+moves the fire count, which `WaitForIrq` compares. One
+lock per line, Linux's `desc->lock`, covers its state and its mask at the source.
+LINUX-GAP: aarch64 sends no edge again. `last_wakeup()` is Linux `pm_wakeup_irq`,
+and `pm_wakeup_clear(irq)` forgets it. `oneshot::Line::set_wake(on)` is the
+per-owner,
 idempotent wrapper (one wake user per line); `Drop` disarms it. Whether a
 given sleep state then resumes on that vector is the platform's: the
-`narf-power` s2idle park consumes the latch (x86_64), ACPI S3 wake is
+`narf-power` s2idle loop does (x86_64), ACPI S3 wake is
 firmware-owned GPE/PME routing (`narf-power` `pci_wake`), and an aarch64
-system-PM owner must keep armed SPIs enabled and consume the latch the same
-way before it offers a wake-capable sleep state.
+system-PM owner must keep armed SPIs enabled the same way before it offers a
+wake-capable sleep state.
 
 **Soft-mask arrivals** (`dispatch`, for the stall watchdog's hard-IRQ share).
 

@@ -870,12 +870,12 @@ fn s2idle_fixture_reset() -> crate::device_pm::TestRegistryGuard {
     registry
 }
 
-/// Park-step hook: latch a wake event on the third park iteration —
+/// Park-step hook: raise a wakeup on the third park iteration —
 /// a wake source firing while the CPU is parked.
 fn s2idle_hook_wake_on_third_step() {
     let n = S2IDLE_HOOK_STEPS.fetch_add(1, core::sync::atomic::Ordering::SeqCst) + 1;
     if n == 3 {
-        crate::s2idle::note_wake_event(crate::s2idle::WakeSource::TestInjected);
+        narf_bus::wakeup_count::pm_system_wakeup();
     }
 }
 
@@ -888,7 +888,7 @@ fn s2idle_hook_record_phase() {
 
 /// Park-step hook: try to start a second sleep transition from
 /// inside the park (must be refused — the transition is claimed),
-/// then latch a wake event so the outer park can exit. The bounded
+/// then raise a wakeup so the outer park can exit. The bounded
 /// entry reaches the claim on aarch64 too, where the production one
 /// refuses the state first.
 fn s2idle_hook_reenter() {
@@ -903,7 +903,7 @@ fn s2idle_hook_reenter() {
             S2IDLE_HOOK_REENTRANT.store(2, core::sync::atomic::Ordering::SeqCst);
         }
     }
-    crate::s2idle::note_wake_event(crate::s2idle::WakeSource::TestInjected);
+    narf_bus::wakeup_count::pm_system_wakeup();
 }
 
 fn smoke_s2idle_unarmed_walks_phases() -> TestResult {
@@ -936,7 +936,7 @@ kernel_test_in!("power/s2idle", smoke_s2idle_unarmed_walks_phases);
 
 fn smoke_s2idle_wake_event_resumes() -> TestResult {
     // Armed, and a wake source fires while parked (the step hook
-    // latches it on the third iteration): the park exits via the
+    // raises it on the third iteration): the park exits via the
     // wake, the resume fan-out runs, and the call returns Ok.
     // Entered through the bounded test entry so the fixture
     // exercises the shared machinery on aarch64 too, where the
@@ -962,9 +962,6 @@ fn smoke_s2idle_wake_event_resumes() -> TestResult {
     {
         return TestResult::Fail("s2idle stats do not record one woken park");
     }
-    if crate::s2idle::last_wake_source() != Some(crate::s2idle::WakeSource::TestInjected) {
-        return TestResult::Fail("wake source was not recorded");
-    }
     if S2IDLE_DEV_SUSPENDS.load(core::sync::atomic::Ordering::SeqCst) != 1
         || S2IDLE_DEV_RESUMES.load(core::sync::atomic::Ordering::SeqCst) != 1
     {
@@ -972,9 +969,6 @@ fn smoke_s2idle_wake_event_resumes() -> TestResult {
     }
     if crate::suspend::current_phase() != crate::SuspendPhase::Idle {
         return TestResult::Fail("phase did not return to Idle after s2idle resume");
-    }
-    if crate::s2idle::wake_event_pending() {
-        return TestResult::Fail("wake latch left set after resume");
     }
     TestResult::Pass
 }
@@ -1150,8 +1144,8 @@ kernel_test_in!("power/s2idle", smoke_s2idle_reentrant_request_refused);
 #[cfg(target_arch = "x86_64")]
 fn smoke_s2idle_supported_on_x86_64() -> TestResult {
     // The inverse of the aarch64 pin below: x86_64 has a wake
-    // source deliverable under the park mask (the ACPI SCI,
-    // exempted via the installed-vector allowlist), so s2idle
+    // source that ends the park (the ACPI SCI, armed with
+    // `enable_irq_wake`), so s2idle
     // reports supported there. `freeze` is offered only while
     // it can be entered: once armed, or for a `pm_test` run. If
     // the predicate is ever narrowed by accident, this fixture
@@ -1191,10 +1185,8 @@ kernel_test_in!("power/s2idle", smoke_s2idle_supported_on_x86_64);
 
 #[cfg(target_arch = "aarch64")]
 fn smoke_s2idle_unsupported_on_aarch64() -> TestResult {
-    // aarch64 has no allowlistable wake source yet: the wake
-    // allowlist is empty there, so a park's IRQ snapshot masks
-    // every SPI (INTID 32..=255) and the wake latch — whose only
-    // setters are IRQ handlers — could never be set during a
+    // aarch64 has no wake source yet: every device interrupt is
+    // held back in a park there, and nothing could end a
     // production (unbounded) park. s2idle must therefore fail
     // closed on aarch64: report unsupported, refuse even an
     // armed production request with NotImplemented (never enter
@@ -1230,83 +1222,6 @@ fn smoke_s2idle_unsupported_on_aarch64() -> TestResult {
 }
 #[cfg(target_arch = "aarch64")]
 kernel_test_in!("power/s2idle", smoke_s2idle_unsupported_on_aarch64);
-
-#[cfg(target_arch = "x86_64")]
-fn smoke_s2idle_allowlist_matches_installed_sci_vector() -> TestResult {
-    // Pin the wake allowlist to the vector the platform ACTUALLY
-    // installed the SCI handler on. The install
-    // (drivers/platform `init_sci`) resolves SCI_INT through the
-    // MADT interrupt-source-override table — a matching entry
-    // remaps the line to a different GSI — and installs
-    // `dispatch_sci` at a dynamically allocated vector, so no
-    // FADT/GSI arithmetic (`32 + sci_int`, `32 + gsi`) can name the
-    // live vector. The old allowlist used `32 + sci_int`: it
-    // exempted a vector nothing wakes on while the real SCI stayed
-    // masked, and no park could ever wake. This fixture models the
-    // install's effect — allocate a vector exactly as `init_sci`
-    // does and record it exactly where `init_sci` records it — and
-    // pins the allowlist to the record.
-    let _pm_registry = s2idle_fixture_reset();
-    let saved = narf_acpi::sci_vector();
-    let mut fail: Option<&'static str> = None;
-
-    // Pre-install shape: with no install recorded, nothing is
-    // exempted — there is no FADT-derived fallback guess.
-    narf_acpi::record_sci_vector(0);
-    if !crate::s2idle::wake_irq_allowlist().is_empty() {
-        fail = Some("allowlist not empty with no SCI install recorded");
-    }
-
-    // Model the install: dynamic allocation, as in `init_sci`.
-    let installed = match narf_interrupts::vector::alloc() {
-        Ok(v) => Some(v),
-        Err(_) => {
-            fail = Some("vector::alloc failed modelling the SCI install");
-            None
-        }
-    };
-    if let Some(installed) = installed {
-        narf_acpi::record_sci_vector(installed);
-        if narf_acpi::sci_vector() != Some(installed) {
-            fail = Some("installed SCI vector not readable from narf_acpi");
-        }
-        let allowlist = crate::s2idle::wake_irq_allowlist();
-        if allowlist.len() != 1 || allowlist[0] != installed {
-            fail = Some("allowlist does not exempt exactly the installed SCI vector");
-        }
-        // The FADT-derived vector must NOT be the exempted one
-        // (the allocator's range starts above the legacy
-        // `32 + sci_int` window, so the two can never coincide).
-        if fail.is_none() {
-            if let Some(pm) = narf_acpi::fadt_pm() {
-                if pm.sci_int != 0 {
-                    let naive = 32u32 + pm.sci_int as u32;
-                    if naive != installed as u32 {
-                        if let Ok(naive) = u8::try_from(naive) {
-                            if allowlist.contains(&naive) {
-                                fail =
-                                    Some("allowlist exempts the FADT-derived vector, not the installed one");
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let _ = narf_interrupts::vector::free(installed);
-    }
-
-    // Restore whatever install state the environment had.
-    narf_acpi::record_sci_vector(saved.unwrap_or(0));
-    match fail {
-        None => TestResult::Pass,
-        Some(msg) => TestResult::Fail(msg),
-    }
-}
-#[cfg(target_arch = "x86_64")]
-kernel_test_in!(
-    "power/s2idle",
-    smoke_s2idle_allowlist_matches_installed_sci_vector
-);
 
 #[cfg(target_arch = "x86_64")]
 fn smoke_s3_resume_context_save_captures_cr3() -> TestResult {
@@ -3551,69 +3466,6 @@ kernel_test_in!(
     "power/suspend",
     smoke_pci_config_save_restore_round_trip_via_ops
 );
-
-// ── IRQ-mask snapshot encoder ──────────────────────────────────────
-
-fn smoke_irq_mask_snapshot_encoder() -> TestResult {
-    use crate::suspend::IrqMaskSnapshot;
-
-    // Bit-pack encoder over the [0..=255] vector range. Walking a
-    // handful of representative vectors and checking pack/unpack
-    // covers the layout invariants the suspend snapshot relies on.
-    let mut s = IrqMaskSnapshot::default();
-    if s.is_masked(0) {
-        return TestResult::Fail("default snapshot was not all-zero");
-    }
-
-    // Vector 0 → word 0 bit 0.
-    s.set(0, true);
-    if !s.is_masked(0) {
-        return TestResult::Fail("vector 0 didn't set");
-    }
-    if s.words[0] != 1u64 {
-        return TestResult::Fail("vector 0 packed to wrong bit");
-    }
-
-    // Vector 63 → word 0 bit 63 (highest bit of first word).
-    s.set(63, true);
-    if !s.is_masked(63) {
-        return TestResult::Fail("vector 63 didn't set");
-    }
-    if s.words[0] & (1u64 << 63) == 0 {
-        return TestResult::Fail("vector 63 didn't land in word 0 bit 63");
-    }
-
-    // Vector 64 → word 1 bit 0.
-    s.set(64, true);
-    if !s.is_masked(64) {
-        return TestResult::Fail("vector 64 didn't set");
-    }
-    if s.words[1] != 1u64 {
-        return TestResult::Fail("vector 64 didn't land in word 1 bit 0");
-    }
-
-    // Vector 255 → word 3 bit 63.
-    s.set(255, true);
-    if !s.is_masked(255) {
-        return TestResult::Fail("vector 255 didn't set");
-    }
-    if s.words[3] & (1u64 << 63) == 0 {
-        return TestResult::Fail("vector 255 didn't land in word 3 bit 63");
-    }
-
-    // Clearing should toggle back.
-    s.set(0, false);
-    if s.is_masked(0) {
-        return TestResult::Fail("clearing vector 0 didn't take effect");
-    }
-
-    // All other set bits should survive the clear.
-    if !s.is_masked(63) || !s.is_masked(64) || !s.is_masked(255) {
-        return TestResult::Fail("clearing v0 disturbed other vectors");
-    }
-    TestResult::Pass
-}
-kernel_test_in!("power/suspend", smoke_irq_mask_snapshot_encoder);
 
 // ── TSC backwards-jump detection ───────────────────────────────────
 

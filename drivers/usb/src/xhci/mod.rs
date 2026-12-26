@@ -124,6 +124,8 @@ pub mod lpm;
 pub mod op;
 pub mod probe;
 pub mod scratchpad;
+mod sleep;
+pub(crate) use sleep::User;
 pub mod slot;
 pub mod streams;
 pub mod transfer_ring;
@@ -702,6 +704,8 @@ pub struct Xhci {
     /// command-ring abort failed, or USBSTS reported HSE/HCE): the
     /// supervisor runs `recover_controller` (Linux `xhci_hc_died`).
     fatal_error: core::sync::atomic::AtomicBool,
+    /// System sleep of this controller.
+    sleep: sleep::Sleep,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1130,6 +1134,19 @@ pub(crate) fn endpoint_context_params_ss(
     Some(params)
 }
 
+/// Zero every entry of a stopped event ring. An entry that stays has the
+/// cycle bit of an earlier lap, and would pass for a new event.
+fn clear_event_ring(ring: &DmaBuffer) {
+    let base = ring.cpu_mut_ptr::<u32>();
+    for word in 0..ER_SEG_TRBS * 4 {
+        // SAFETY: `word` is inside the ring page, which the controller does
+        // not write while it is halted.
+        unsafe { core::ptr::write_volatile(base.add(word), 0) };
+    }
+    ring.sync(0, ER_SEG_TRBS * 16);
+    device_dma_barrier();
+}
+
 impl core::fmt::Debug for Xhci {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Xhci")
@@ -1156,59 +1173,6 @@ impl Xhci {
     /// producer/consumer cursors and clears the command-ring TRBs
     /// so the next `submit_command` sees a fresh ring matching
     /// `cmd_pcs = 1`. Defensive: every known cause of HCE in this
-    /// Halt the controller for system suspend — clear USBCMD.R/S
-    /// and wait for USBSTS.HCH. Endpoint state is preserved in DRAM;
-    /// `run_for_resume` re-asserts R/S so the controller picks
-    /// up where it left off.
-    ///
-    /// Returns true if the controller halted cleanly within the
-    /// poll budget. Real D3 handling additionally saves the
-    /// Operational + Doorbell register windows; this minimal
-    /// shape works for systems that stay in S2 / S0i3 (RAM
-    /// retains MMIO writes).
-    ///
-    /// # Safety
-    /// Caller owns BAR0 exclusively + no Transfer Rings are being
-    /// modified concurrently.
-    pub unsafe fn halt_for_suspend(&self) -> bool {
-        let mmio = &self.mmio;
-        let op_off = self.op_off;
-        // SAFETY: caller-asserted ownership.
-        let cmd = unsafe { mmio.read32(op_off + OP_USBCMD) };
-        // SAFETY: same.
-        unsafe {
-            mmio.write32(op_off + OP_USBCMD, cmd & !USBCMD_RS);
-        }
-        narf_scheduler::responsive_spin_until(
-            // SAFETY: same.
-            || unsafe { mmio.read32(op_off + OP_USBSTS) } & USBSTS_HCH != 0,
-            narf_time::Deadline::after_ms(100),
-        )
-    }
-
-    /// Resume the controller after system wake — set USBCMD.R/S
-    /// so the controller resumes fetching from Transfer Rings.
-    /// The supervisor's per-port retry loop re-attaches devices
-    /// the platform's wake firmware may have re-enumerated.
-    ///
-    /// # Safety
-    /// Caller owns BAR0 exclusively.
-    pub unsafe fn run_for_resume(&self) -> bool {
-        let mmio = &self.mmio;
-        let op_off = self.op_off;
-        // SAFETY: caller-asserted ownership.
-        let cmd = unsafe { mmio.read32(op_off + OP_USBCMD) };
-        // SAFETY: same.
-        unsafe {
-            mmio.write32(op_off + OP_USBCMD, cmd | USBCMD_RS);
-        }
-        narf_scheduler::responsive_spin_until(
-            // SAFETY: same.
-            || unsafe { mmio.read32(op_off + OP_USBSTS) } & USBSTS_HCH == 0,
-            narf_time::Deadline::after_ms(100),
-        )
-    }
-
     /// driver was fixed (CRCR/ERSTBA write order, IMAN re-write
     /// after MSI-X enable), but a transient hardware fault on real
     /// silicon could still trip HCE — recover instead of giving up.
@@ -1329,6 +1293,8 @@ impl Xhci {
             mmio.write32(op_off + OP_CRCR + 4, (cmd_phys >> 32) as u32);
         }
 
+        self.reset_event_ring();
+
         // Re-program IR0.
         let er_phys = self.event_ring.dma_addr().raw();
         let erst_phys = self._erst.dma_addr().raw();
@@ -1346,72 +1312,9 @@ impl Xhci {
             mmio.write32(ir0 + IR_IMAN, IMAN_IP | IMAN_IE);
         }
 
-        // Reset producer/consumer cursors. Post-HCRST the controller's
-        // internal dequeue + cycle state for both rings is reset to the
-        // values we just programmed (CRCR.RCS=1, ERDP=ring_base with
-        // CCS=1), so we mirror that here.
-        *self.cmd_pcs.lock() = 1;
-        *self.cmd_enqueue.lock() = 0;
-        {
-            // Both halves of the event cursor change as one step: an
-            // interrupt or a waiter on another CPU may be demuxing.
-            let _publication = self.demux_publication.lock();
-            let mut dequeue = self.er_dequeue.lock();
-            *self.er_ccs.lock() = 1;
-            *dequeue = 0;
-        }
-
-        // Zero the command-ring data TRBs (preserve the Link TRB at
-        // slot N-1). All-zero data TRBs have cycle=0; with PCS=1 the
-        // controller stops at the first unwritten slot until we
-        // submit a real command with the correct cycle.
-        let n_data = CMD_RING_TRBS - 1;
-        for i in 0..n_data {
-            let trb_addr = cmd_phys + (i * 16) as u64;
-            // SAFETY: identity-mapped DMA, in-page.
-            unsafe {
-                core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(trb_addr).kernel_mut_ptr::<u32>(),
-                    0,
-                );
-                core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(trb_addr + 4).kernel_mut_ptr::<u32>(),
-                    0,
-                );
-                core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(trb_addr + 8).kernel_mut_ptr::<u32>(),
-                    0,
-                );
-                core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(trb_addr + 12).kernel_mut_ptr::<u32>(),
-                    0,
-                );
-            }
-        }
-        // Re-plant the Link TRB (cycle=0; submit_command toggles
-        // its cycle on first wrap to match PCS).
-        let cmd_link_off = ((CMD_RING_TRBS - 1) * 16) as u64;
-        let cmd_link_addr = cmd_phys + cmd_link_off;
-        let cmd_link_d3 = (TRB_TYPE_LINK << TRB_TYPE_SHIFT) | TRB_TC;
-        // SAFETY: same.
-        unsafe {
-            core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(cmd_link_addr).kernel_mut_ptr::<u32>(),
-                cmd_phys as u32,
-            );
-            core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(cmd_link_addr + 4).kernel_mut_ptr::<u32>(),
-                (cmd_phys >> 32) as u32,
-            );
-            core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(cmd_link_addr + 8).kernel_mut_ptr::<u32>(),
-                0,
-            );
-            core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(cmd_link_addr + 12).kernel_mut_ptr::<u32>(),
-                cmd_link_d3,
-            );
-        }
+        // Post-HCRST the controller starts the command ring over at the
+        // values we just programmed (CRCR.RCS=1), so we mirror that here.
+        self.reset_command_ring();
 
         // Drain any queued events — they're stale (controller-reset
         // wiped its internal state).
@@ -1438,6 +1341,52 @@ impl Xhci {
             return Err(XhciError::StartFailed);
         }
         Ok(())
+    }
+
+    /// Empty the command ring of a halted controller and start over at its
+    /// first entry with cycle 1 (Linux `xhci_clear_command_ring`). The
+    /// caller points CRCR there.
+    fn reset_command_ring(&self) {
+        *self.cmd_pcs.lock() = 1;
+        *self.cmd_enqueue.lock() = 0;
+        // All-zero TRBs have cycle 0, so the controller stops at the first
+        // entry that no command was written to. The Link TRB gets cycle 0
+        // too; `submit_command_record` sets it when it wraps.
+        let words = CMD_RING_TRBS * 4;
+        let ring = self.cmd_ring.cpu_mut_ptr::<u32>();
+        let base = self.cmd_ring.dma_addr().raw();
+        let link = [
+            base as u32,
+            (base >> 32) as u32,
+            0,
+            (TRB_TYPE_LINK << TRB_TYPE_SHIFT) | TRB_TC,
+        ];
+        for word in 0..words {
+            let value = match word.checked_sub(words - link.len()) {
+                Some(i) => link[i],
+                None => 0,
+            };
+            // SAFETY: `word` is inside the ring page, which this controller
+            // owns and does not read while it is halted.
+            unsafe { core::ptr::write_volatile(ring.add(word), value) };
+        }
+        self.cmd_ring.sync(0, words * 4);
+        device_dma_barrier();
+    }
+
+    /// Empty the event ring of a halted controller and start over at its
+    /// first entry with cycle 1 (Linux `xhci_resume`, after its reset). The
+    /// caller points ERDP there.
+    fn reset_event_ring(&self) {
+        // Both halves of the event cursor change as one step: an interrupt or
+        // a waiter on another CPU may be demuxing.
+        let _publication = self.demux_publication.lock();
+        let mut dequeue = self.er_dequeue.lock();
+        let mut cycle = self.er_ccs.lock();
+        clear_event_ring(&self.event_ring);
+        *dequeue = 0;
+        *cycle = 1;
+        self.er_unpublished.store(0, Ordering::Release);
     }
 
     /// Whether the controller has signalled an internal error
@@ -2320,6 +2269,7 @@ impl Xhci {
             cmd_abort_active: core::sync::atomic::AtomicBool::new(false),
             cmd_last_completion: AtomicU64::new(0),
             fatal_error: core::sync::atomic::AtomicBool::new(false),
+            sleep: sleep::Sleep::new(sleep::Quirks::of(device.id.vendor, device.id.device)),
         })
     }
 
@@ -2866,15 +2816,18 @@ impl Xhci {
     }
 
     /// Resume a suspended root port: USB2 ports take resume
-    /// signalling (PLS=Resume for 20 ms, USB 2.0 §7.1.7.6)
+    /// signalling (PLS=Resume for 40 ms, USB 2.0 §7.1.7.6)
     /// then U0; USB3 links go straight to U0. Polls for
-    /// PED+U0 within 50 ms. Idempotent: a port not in U3
+    /// PED+U0 within 50 ms. A port that its device wakes is
+    /// finished the same way. Idempotent: any other port
     /// reports success without a write.
     pub async fn root_port_resume(&self, port: u8) -> bool {
         let Some(v) = self.portsc(port) else {
             return false;
         };
-        if !op::port_is_suspended(v) {
+        if !op::port_is_suspended(v)
+            && op::PortLinkState::from_portsc(v) != Some(op::PortLinkState::Resume)
+        {
             return true;
         }
         let usb3 = self.port_protocols[port as usize] == 3;
@@ -2884,15 +2837,15 @@ impl Xhci {
                 // SAFETY: identity-mapped MMIO; range checked.
                 unsafe { self.mmio.write32(off, write) };
             }
-            Self::settle(20).await;
+            // USB_RESUME_TIMEOUT.
+            Self::settle(40).await;
         }
-        // Re-read: PLS may have moved to Resume/U0 already.
+        // The host ends the signalling: a USB 2 port stays in Resume until
+        // software moves it to U0.
         if let Some(cur) = self.portsc(port) {
-            if op::port_is_suspended(cur) {
-                if let Some(write) = op::port_resume_write_value(cur, usb3, false) {
-                    // SAFETY: identity-mapped MMIO; range checked.
-                    unsafe { self.mmio.write32(off, write) };
-                }
+            if let Some(write) = op::port_resume_write_value(cur, usb3, false) {
+                // SAFETY: identity-mapped MMIO; range checked.
+                unsafe { self.mmio.write32(off, write) };
             }
         }
         let deadline = narf_time::Deadline::after_ms(50);
@@ -3376,6 +3329,9 @@ impl Xhci {
     /// waiter, or drop it. `publication` is the demux reservation held
     /// since the event was popped.
     fn route_event(&self, ev: [u32; 4], publication: narf_lib::sync::IrqSafeSpinLockGuard<'_, ()>) {
+        if self.sleep.take_stopped(&ev) {
+            return;
+        }
         // Short, blocking ownership locks are deliberate: falling back to
         // the lossy queues on another CPU's lock contention loses live TDs.
         // poll_event released its ring locks before this call. No await or
@@ -4118,6 +4074,7 @@ impl Xhci {
         // One stream ring's recovery target: (stream, dequeue
         // target, canonical enqueue, canonical cycle).
         type StreamTarget = (u32, u64, usize, u32);
+        let _user = self.begin_operation().await;
         // Claim the slot's configuration window and capture the ring
         // cursor(s), before any command is published.
         let (claim, target, new_enq, new_pcs, stream_targets) = {
@@ -4975,13 +4932,14 @@ impl Xhci {
     /// [31:16] (xHCI 1.2 §5.6, Linux `DB_STREAM`).
     fn ring_slot_doorbell_stream(&self, slot_id: u8, dci: u32, stream_id: u32) {
         let off = self.db_off + (slot_id as u64) * 4;
-        // SAFETY: identity-mapped MMIO; slot_id < MaxSlots so the
-        // doorbell array entry exists.
-        // SAFETY: Valid MMIO bounds or trusted driver environment
-        unsafe {
-            self.mmio
-                .write32(off, streams::doorbell_word(dci, stream_id));
-        }
+        self.sleep.ring(|| {
+            // SAFETY: identity-mapped MMIO; slot_id < MaxSlots so the
+            // doorbell array entry exists.
+            unsafe {
+                self.mmio
+                    .write32(off, streams::doorbell_word(dci, stream_id));
+            }
+        });
     }
 
     /// Enqueue a TRB on the control transfer ring of `slot_id` and
@@ -5398,6 +5356,7 @@ impl Xhci {
         if out.len() > 4096 {
             return Err(XhciError::CmdFailed(0xF9));
         }
+        let _user = self.begin_operation().await;
         let w_length = out.len() as u16;
         // Audit F-45: reuse the per-slot persistent control-data
         // buffer instead of alloc_coherent every call. The buffer
@@ -5591,6 +5550,7 @@ impl Xhci {
         if data.len() > 4096 {
             return Err(XhciError::CmdFailed(0xF9));
         }
+        let _user = self.begin_operation().await;
         let w_length = data.len() as u16;
         let (data_phys, ctrl_tr_phys, data_cpu) = self.begin_control(slot_id, generation)?;
         // Stage caller's bytes into the persistent control-data
@@ -5934,6 +5894,7 @@ impl Xhci {
         if endpoints.is_empty() {
             return Ok(());
         }
+        let _user = self.begin_operation().await;
 
         let mut seen = 0u32;
         for ep in endpoints {
@@ -6310,6 +6271,7 @@ impl Xhci {
         if dcis.is_empty() {
             return Ok(());
         }
+        let _user = self.begin_operation().await;
         let mut drop_mask = 0u32;
         for &dci in dcis {
             if !(2..=31).contains(&dci) || drop_mask & (1u32 << dci) != 0 {
@@ -6722,6 +6684,7 @@ impl Xhci {
     /// proves Stop + Set TR Dequeue completion and output-context readback;
     /// errors/cancellation keep the endpoint/page and slot claim closed.
     pub async fn stop_isoch(&self, token: &IsochToken) -> Result<(), XhciError> {
+        let _user = self.begin_operation().await;
         bulk_stop::run(self, token).await
     }
 
@@ -7372,6 +7335,7 @@ impl Xhci {
     /// proves Stop + Set TR Dequeue completion and output-context readback;
     /// errors/cancellation keep the endpoint/page and slot claim closed.
     pub async fn stop_bulk(&self, token: &BulkToken) -> Result<(), XhciError> {
+        let _user = self.begin_operation().await;
         bulk_stop::run(self, token).await
     }
 
@@ -8536,26 +8500,13 @@ fn register_controller(
         );
     }
     narf_drivers::record_bound(narf_drivers::BoundDriver {
-        name,
+        name: name.clone(),
         kind: narf_drivers::BoundKind::UsbHost,
         pci_vid: Some(device.id.vendor),
         pci_did: Some(device.id.device),
         domain: narf_drivers::BoundKind::UsbHost.default_domain(),
     });
-    // Register against the device PM registry. xHCI suspend stops
-    // the controller; resume re-enables it and re-arms interrupts.
-    // Real D3 handling for xHCI also needs to save/restore the
-    // Operational + Doorbell register windows, which the
-    // current shape doesn't do — registered as best-effort.
-    // One registration covers every controller: the handlers walk the
-    // whole registry (the PM hooks are plain `fn`s with no context).
-    if controller.id() == 0 {
-        narf_power::device_pm::register_device_pm(
-            "xhci",
-            xhci_suspend_handler,
-            xhci_resume_handler,
-        );
-    }
+    register_pm(&name, &controller, device, cap);
     // xhci_ext_cap_init: devices behind vendor extended capabilities.
     ext_caps::ext_cap_init(device, &controller);
     if let Some(hook) = hook {
@@ -8612,63 +8563,30 @@ pub fn probe_platform(base: u64, len: u64) -> Result<(), narf_bus::ProbeError> {
     register_controller(dev, &device, &cap)
 }
 
-/// xHCI suspend handler — halts the controller (R/S bit cleared
-/// in USBCMD) so it stops fetching from Transfer Rings. The
-/// per-endpoint state is left in DRAM; resume re-asserts R/S.
-/// On real silicon a fuller path would also disable interrupts
-/// and snapshot Operational registers.
-///
-/// Each controller is its own PCI device in Linux, and `dpm_suspend`
-/// takes them last-probed first and stops at the first failure.
-/// `xhci_suspend` clears Run/Stop and, when HCHalted does not follow,
-/// returns `-ETIMEDOUT` with Run/Stop left cleared (`handshake_error`
-/// undoes nothing); `dpm_resume` then resumes the controllers that did
-/// suspend and skips the failed one (`power.is_suspended`). One
-/// registration covers every controller here, so this handler does the
-/// same: it halts in reverse probe order, stops at the controller that
-/// does not halt, leaves that one halted as Linux does, and runs the
-/// ones it already halted again, in probe order, before failing.
-fn xhci_suspend_handler() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
-    // The controller may not be probed (e.g. no xHCI on the box).
-    if !is_probed() {
-        return Ok(());
-    }
-    let controllers = controllers();
-    for (i, c) in controllers.iter().enumerate().rev() {
-        // SAFETY: BAR mapped, exclusive owner.
-        if !unsafe { c.halt_for_suspend() } {
-            for halted in &controllers[i + 1..] {
-                // SAFETY: same.
-                let _ = unsafe { halted.run_for_resume() };
-                halted.kick_supervisor();
-            }
-            return Err(narf_power::device_pm::DeviceSuspendError::DriverError);
-        }
-    }
-    Ok(())
-}
-
-/// xHCI resume handler — re-asserts USBCMD.R/S so the controller
-/// resumes fetching from Transfer Rings. The supervisor's
-/// per-port retry loop catches any devices that may have been
-/// re-enumerated by the platform's wake firmware.
-fn xhci_resume_handler() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
-    if !is_probed() {
-        return Ok(());
-    }
-    let resumed = controllers().iter().fold(true, |ok, c| {
-        // SAFETY: same.
-        let running = unsafe { c.run_for_resume() };
-        // The supervisor parks until kicked: after resume it re-checks
-        // its ports and resumes bound hub ports (Linux `hub_resume` →
-        // `hub_activate(HUB_RESUME)` kicks `hub_wq`).
-        c.kick_supervisor();
-        running && ok
-    });
-    if resumed {
-        Ok(())
+/// Register the controller's system sleep (Linux `usb_hcd_pci_pm_ops`). A
+/// PCI controller sleeps in D3 behind the PCI layer and may wake the system
+/// from there by default (`usb_hcd_pci_probe`: `device_wakeup_enable`).
+fn register_pm(
+    name: &str,
+    controller: &Arc<Xhci>,
+    device: &BusDevice,
+    cap: &Cap<BusDeviceCap, Write>,
+) {
+    let pm = |pci| {
+        Arc::new(sleep::ControllerPm {
+            xhci: controller.clone(),
+            device: *device,
+            pci,
+        })
+    };
+    if matches!(device.kind, BusKind::Pcie { .. }) {
+        let pci = narf_power::pci_pm::PciDevPm::new(*cap, *device);
+        // A function without PME cannot wake; that is no error.
+        let _ = narf_bus::wakeup::device_set_wakeup_enable(cap, device, true);
+        let pm = pm(Some(pci.clone()));
+        narf_power::pci_pm::register_pci_driver_pm(name, pci, pm);
     } else {
-        Err(narf_power::device_pm::DeviceSuspendError::DriverError)
+        narf_power::device_pm::register_device_pm_ops(name, pm(None));
     }
 }
 
@@ -8787,6 +8705,10 @@ fn xhci_isr() {
 }
 
 fn service_interrupt(xhci: &Xhci) {
+    // In D3 every register reads as all ones, which would look fatal.
+    if xhci.sleep.asleep() {
+        return;
+    }
     // Demux into the per-class queues so any waiter (await_event) sees
     // its event regardless of whether the ISR or the waiter dequeued it
     // from the ring (audit #11), acknowledging in Linux's order

@@ -184,7 +184,6 @@ fn native_owner_uses_real_grants_routes_and_terminal_rollback() -> Result<(), &'
     // SAFETY: exact scoped byte-register model; no live production lease.
     let mut registers = unsafe { narf_acpi::gpe_wake::__test_registers(block, &mut bytes) }
         .map_err(|_| "native fixed-GPE fixture could not be installed")?;
-    let latch = crate::s2idle::wake_test_latch::Snapshot::capture();
     let mut owner =
         PciWake::discover(&cap, child).map_err(|_| "actual endpoint/ancestor route rejected")?;
     let mut successor = PciWake::discover(&cap2, child2)
@@ -216,9 +215,10 @@ fn native_owner_uses_real_grants_routes_and_terminal_rollback() -> Result<(), &'
     {
         return Err("second-owner Busy erased the first lease's observed wake or ownership");
     }
-    latch.clear(); // exact generic clear performed just before s2idle park
+    // A clear of the wakeups counted so far, as when a suspend begins.
+    narf_bus::wakeup_count::pm_wakeup_clear();
     if !wake_event_pending() || !crate::s2idle::wake_event_pending() {
-        return Err("pre-park generic clear erased a real leased-GPE event");
+        return Err("clearing the counted wakeups erased a real leased-GPE event");
     }
     let evidence = owner
         .disarm()

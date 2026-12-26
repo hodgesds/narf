@@ -289,6 +289,22 @@ impl ImageFile {
     pub fn store(&self) -> ExtentStore<BlockStore> {
         ExtentStore::new(self.dev.clone(), self.locator.clone())
     }
+
+    /// [`Self::store`] on the registered device that has this file's locator
+    /// now, the newest first. A disk whose bus was reset comes back as a new
+    /// device.
+    pub fn find_again(&self) -> Option<ExtentStore<BlockStore>> {
+        let has_locator = |dev: &BlockStore| {
+            read_raw(dev, self.resume_offset())
+                .is_ok_and(|page| Locator::decode(&page).is_ok_and(|found| found == self.locator))
+        };
+        narf_block::registry::block_devices()
+            .into_iter()
+            .rev()
+            .map(|registered| BlockStore::new(registered.dev))
+            .find(has_locator)
+            .map(|dev| ExtentStore::new(dev, self.locator.clone()))
+    }
 }
 
 /// Write `data` at `offset` through the filesystem, all of it.

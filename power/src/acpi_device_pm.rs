@@ -165,7 +165,7 @@ impl AcpiFirmware for Firmware {
         narf_aml::power_resource_info(path)
     }
     fn setup_gpe_for_wake(&self, gpe: u32) -> bool {
-        narf_acpi::gpe_wake::supported(gpe)
+        narf_acpi::gpe_wake::acpi_mark_gpe_for_wake(gpe).is_ok()
     }
     fn enable_gpe(&self, gpe: u32) -> bool {
         narf_acpi::gpe_wake::acpi_enable_gpe(gpe).is_ok()

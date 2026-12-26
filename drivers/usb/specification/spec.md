@@ -216,8 +216,8 @@ also consult upstream Linux GPL sources.
   (devfs, block, net, sound, video) reach their own controller via
   `controller_by_id`. One supervisor task runs per controller; a controller
   bound after the supervisors start gets its own. The interrupt handler
-  services every controller. System PM halts/resumes every controller, and
-  class resume replays run per controller.
+  services every controller. Each controller has its own system sleep (see
+  below), and class resume replays run per controller.
 - The VIA VL805 (`1106:3483`, Pi 4 USB behind the BCM2711 PCIe
   host) binds by explicit ID ahead of the `0c0330` class backstop.
   Before bring-up the probe runs `narf_bus::vl805::init_vl805`
@@ -250,6 +250,91 @@ also consult upstream Linux GPL sources.
   a deadline or a controller error runs a full cycle. A cycle does not
   park while a root port or a hub port still has an attempt to make.
   System resume kicks every supervisor (Linux `hub_activate(HUB_RESUME)`).
+- System sleep, suspend-to-idle and S3 (Linux `usb_suspend`,
+  `xhci_bus_suspend`, `xhci_suspend` and their resumes):
+  - The `usb-bus` system-PM hook (`system_sleep`) registers in the PostCore
+    stage, before the hook of any driver of a USB device, also one in another
+    crate. So it prepares after them and resumes before them. For each xHCI
+    controller it stops new work first and waits up to
+    10 s for the work in progress; a controller that stays busy refuses the
+    suspend. The supervisor's cycles are such work (Linux freezes
+    `hub_wq`), and so are control transfers, endpoint configuration and
+    endpoint stops of the class drivers, the packets of a USB audio stream,
+    and every disk command from its first transfer to its status
+    (`usb_stor_suspend`, `uas_suspend`). Work that starts later waits for
+    the resume without a timer. The block layer keeps new disk requests back
+    (`UsbMscBlockDevice::held_back`). A disk command from the task that runs
+    the suspend, or the power-down of a hibernation, fails at once instead
+    (`device_pm::in_transition`), and one from another caller that cannot
+    leave its CPU does after 2 s.
+  - A disk whose mode pages say that it has a write cache in use writes it to
+    the medium first (`sd_suspend`, `sd_read_cache_type`). It has 60 s for it,
+    while other tasks run, and may fail three times (`sd_sync_cache`). After
+    that the suspend is refused, so that no data is left in the cache of a disk
+    that may lose its power.
+  - A device wakes the system if its `power/wakeup` says so
+    (`narf_bus::wakeup::WakeupDevice::Usb`). The file exists for a device
+    whose configuration offers remote wakeup, and is `enabled` at first for a
+    boot keyboard only (`usbhid_start`). Such a device gets
+    DEVICE_REMOTE_WAKEUP, or FUNCTION_SUSPEND at SuperSpeed
+    (`control::remote_wakeup`), and the USB 2 hub ports between it and the
+    root port are suspended, the nearest to the device first. What woke is
+    counted in its wakeup source.
+  - Devices that runtime PM had suspended resume first, so that their
+    `power/wakeup` counts and not what their driver armed (`choose_wakeup`).
+    The driver that parked one takes it up again after the sleep
+    (`attach::parked_port_woke`).
+  - The bus suspend stops every running endpoint (Stop Endpoint with the
+    suspend bit) and sends every enabled root port in U0 to U3. Queued
+    transfers stay queued: their Stopped events are dropped, new transfers
+    are queued without a doorbell, and the resume rings every endpoint. An
+    over-current port refuses the suspend. Connect, disconnect and
+    over-current do not wake the system, because Linux does not let a root
+    hub wake it by default.
+  - The controller itself sleeps in the device phase, one `xhci<N>` entry
+    each, a PCI one behind `narf_power::pci_pm` (D3, PME; wake is enabled by
+    default as in `usb_hcd_pci_probe`). It refuses when its bus is not
+    suspended, so a sleep without the asynchronous phase is refused too. It
+    halts, empties the command ring, keeps its registers and saves its state
+    (CSS). A port that a device wakes at that moment refuses the suspend.
+    AMD Renoir may not go to D3cold in suspend-to-idle
+    (`XHCI_BROKEN_D3COLD_S2I`), and may in S3.
+    The interrupt handler leaves a sleeping controller alone.
+  - The resume restores the registers and the state (CRS) and runs the
+    controller; the hook then brings the ports to U0. After a save or
+    restore error, a timeout, or on a model that Linux resets on resume, the
+    hook runs `recover_controller`, powers the ports, and drops every binding,
+    and the supervisor enumerates all devices again. The reset empties the
+    event ring: the controller starts over with cycle 1, and an entry of an
+    earlier lap would pass for a new event.
+  - A device whose port is off after the sleep, on a root port or on a hub,
+    was replaced or lost its power. The supervisor detaches it and finds it
+    again (`Xhci::root_port_enabled`, `PortWalk::dropped`). A USB 3 port
+    turns itself on for a new device, so every other device has to answer
+    with the device descriptor it had (`usbdev::still_there`,
+    `finish_port_resume`). After a new connection on a port that is on, in a
+    sleep or not, its configurations count too, and so does its serial number
+    if the enumeration could read it (`PortWalk::reconnected`,
+    `descriptors_changed`).
+  - USB audio: the `snd-usb-audio` hook stops the open streams before the bus
+    goes down, and they do not refuse the sleep. Their users get `ESTRPIPE`
+    until they resume or prepare them, which selects the interface and the
+    rate again (`StreamState::need_setup`). The mixer gets its values back at
+    the resume (`usb_audio_suspend`, `usb_audio_resume`).
+  - Hibernation leaves the buses up, since the image may go to a USB disk:
+    the controllers only halt and run around the snapshot. The resumed image
+    resets every controller. A power-off that failed runs them again
+    instead, because the image that is then dropped may be on a USB disk.
+  - LINUX-GAP: there is no reset-resume (`power/persist`), so a disk that
+    has to be enumerated again is a new disk. These controller quirks are
+    missing: Intel's stuck PME, unused SSIC ports, missing CAS and Panther
+    Point port switch, ASMedia's flow control, and the compliance mode timer.
+    SuperSpeed devices behind a hub get no U3 of their own, so one that may
+    wake the system relies on its hub's link. The root hubs have no
+    `power/wakeup`, so a connect cannot be made to wake the system. The
+    drivers of a loadable module (`usb-storage.ko`) count only their single
+    transfers as work. The Wake-on-LAN setting of a USB NIC does not change
+    its `power/wakeup`.
 - Which CPU: supervisors, class pumps without completions of their own and
   module requests run on any CPU. The slot table lock is waited for when
   another CPU holds it; `NotReady` from it means a controller reset only.
@@ -320,7 +405,12 @@ also consult upstream Linux GPL sources.
   C_PORT_LINK_STATE and C_PORT_CONFIG_ERROR, and C_PORT_SUSPEND on a port
   not in `suspended` (the hub's `suspended_downstream`): there it only
   marks a host resume completing (Linux `port_event`). A suspended port's
-  C_PORT_SUSPEND is a remote wakeup and stays with the wake watches. `HubBinding::walk_pending` marks a hub whose ports must be walked
+  C_PORT_SUSPEND is a remote wakeup and stays with the wake watches. A
+  connected port with a C_PORT_CONNECTION or C_PORT_ENABLE change that is not
+  enabled is reported as `PortWalk::dropped`, and the supervisor detaches the
+  device bound there and attaches the port anew. One that is enabled after a
+  C_PORT_CONNECTION is reported as `PortWalk::reconnected`, and its device is
+  looked at first (`usbdev::still_there`). `HubBinding::walk_pending` marks a hub whose ports must be walked
   (set at bind, by a status-change report, and kept while a port attempt
   failed with retry budget left; `attach::set_walk_pending`);
   `attach::hubs_to_walk` selects the hubs a cycle walks: those with a walk
@@ -473,7 +563,8 @@ also consult upstream Linux GPL sources.
   window) wakes a parked device for traffic, following Linux
   usbnet runtime-PM semantics. The supervisor's wake-watch
   step (`wake_suspended_nic_ports`, after `resume_bound_ports`
-  and before the pumps) resumes a parked NIC port only on an
+  and before the pumps) resumes a parked NIC port only when a system
+  sleep woke the port already, or on an
   observed remote-wakeup edge — the `C_PORT_SUSPEND` change
   bit (bit 2 of the high half, i.e. bit 18) of the hub port
   status word — because an unconditional resume would defeat
@@ -1132,7 +1223,8 @@ also consult upstream Linux GPL sources.
   disabled and reclaimed (`Xhci::reclaim_slot`) so a replug re-runs
   attach from scratch. A controller recovery epoch change drops every
   binding wholesale (`attach::detach_all_bindings`) and re-enumeration
-  follows; on that path the pumped classes are cleared from their
+  follows; on that path the `UsbUnbindFn` hooks run first for every device
+  of the controller, the pumped classes are cleared from their
   registries and every MSC device is removed and unpublished
   (`msc::unbind_all_msc`), every CDC-NCM / r8152 / CDC-ECM binding is
   tombstoned and its net iface unregistered
@@ -1672,7 +1764,9 @@ also consult upstream Linux GPL sources.
     (`descriptors_changed`) or the port stays empty for 2 s
     (`HUB_DEBOUNCE_TIMEOUT`). A device whose port reports a connect change
     is detached unless the port is enabled and the device still answers with
-    its device descriptor (`hub_port_connect_change`). The
+    its device descriptor, configurations and serial number
+    (`hub_port_connect_change`). After a system sleep each device is asked
+    for its device descriptor. The
     supervisor applies written values in place (`run_pending`):
     `attach::unconfigure_in_place` (usbfs claims dropped, classes and hub
     subtree unbound, endpoints dropped, SET_CONFIGURATION 0; slot and

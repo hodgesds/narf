@@ -458,10 +458,11 @@ impl DevicePmEntry {
         if crate::pm_debug::debug_messages() {
             narf_console::write_str(&alloc::format!("PM: {} {} ...\n", phase.label(), self.name));
         }
-        crate::pm_debug::trace_device(&self.name, phase.label());
+        crate::pm_trace::device_begin(&self.name, phase.label());
         let _transition = TransitionTask::enter();
         let start = narf_time::wall::monotonic_ns();
         let result = self.run_inner(phase);
+        crate::pm_trace::device_done(phase.label(), result.map_or_else(|e| e.errno(), |()| 0));
         crate::pm_debug::show_device_time(
             &self.name,
             phase.label(),
@@ -812,6 +813,50 @@ pub fn restore_all_devices() -> FanoutReport {
     resume_transition(HIBERNATE)
 }
 
+/// The platform's part of a sleep transition, between the devices' late and
+/// noirq phases (`suspend_enter`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PlatformNoirq {
+    /// `platform_suspend_prepare_late`, then `suspend_device_irqs`.
+    pub prepare: fn(),
+    /// `resume_device_irqs`, then `platform_resume_early`.
+    pub restore: fn(),
+}
+
+/// The one of the transition in progress, and whether it was prepared.
+static PLATFORM_NOIRQ: IrqSafeSpinLock<(Option<PlatformNoirq>, bool)> =
+    IrqSafeSpinLock::new((None, false));
+
+/// Set the platform's part for the sleep transition that begins, or none for
+/// the next ones. The passes run it at its place and undo it exactly when they
+/// got that far.
+pub(crate) fn set_platform_noirq(platform: Option<PlatformNoirq>) {
+    *PLATFORM_NOIRQ.lock() = (platform, false);
+}
+
+fn platform_prepare_noirq() {
+    let prepare = {
+        let mut platform = PLATFORM_NOIRQ.lock();
+        platform.1 = true;
+        platform.0.map(|p| p.prepare)
+    };
+    if let Some(prepare) = prepare {
+        prepare();
+    }
+}
+
+fn platform_restore_noirq() {
+    let restore = {
+        let mut platform = PLATFORM_NOIRQ.lock();
+        core::mem::take(&mut platform.1)
+            .then_some(platform.0.map(|p| p.restore))
+            .flatten()
+    };
+    if let Some(restore) = restore {
+        restore();
+    }
+}
+
 /// Record `result` for `entry`: the first error of any phase is the
 /// device's outcome.
 fn note(report: &mut FanoutReport, entry: &DevicePmEntry, result: Result<(), DeviceSuspendError>) {
@@ -957,8 +1002,13 @@ fn complete_prepared(snap: &[DevicePmEntry]) {
     }
 }
 
+/// `is_async`: the trace knows one device at a time.
+fn async_allowed() -> bool {
+    crate::pm_sync::pm_async_enabled() != 0 && !crate::pm_trace::enabled()
+}
+
 fn suspend_transition(t: Transition) -> FanoutReport {
-    if crate::pm_sync::pm_async_enabled() != 0 {
+    if async_allowed() {
         if let Some(report) = dpm_async::suspend_transition(t) {
             return report;
         }
@@ -1030,10 +1080,12 @@ fn suspend_transition(t: Transition) -> FanoutReport {
     // dpm_suspend_noirq: device_wakeup_arm_wake_irqs first; its unwind,
     // dpm_resume_noirq, disarms them after the noirq resumes.
     narf_bus::wakeup::device_wakeup_arm_wake_irqs();
+    platform_prepare_noirq();
     if !suspend_phase(&snap, t.suspend[2], NOIRQ, LATE, &mut report) {
         unwind(
             &|report| {
                 resume_flagged(&snap, t.resume[0], NOIRQ, report);
+                platform_restore_noirq();
                 narf_bus::wakeup::device_wakeup_disarm_wake_irqs();
                 resume_flagged(&snap, t.resume[1], LATE, report);
             },
@@ -1045,7 +1097,7 @@ fn suspend_transition(t: Transition) -> FanoutReport {
 }
 
 fn resume_transition(t: Transition) -> FanoutReport {
-    if crate::pm_sync::pm_async_enabled() != 0 {
+    if async_allowed() {
         if let Some(report) = dpm_async::resume_transition(t) {
             return report;
         }
@@ -1059,6 +1111,7 @@ fn resume_transition(t: Transition) -> FanoutReport {
     // dpm_resume_start: dpm_resume_noirq (then device_wakeup_disarm_wake_irqs),
     // then dpm_resume_early.
     resume_flagged(&snap, t.resume[0], NOIRQ, &mut report);
+    platform_restore_noirq();
     narf_bus::wakeup::device_wakeup_disarm_wake_irqs();
     resume_flagged(&snap, t.resume[1], LATE, &mut report);
     // dpm_resume: the devices whose suspend succeeded (device_resume's

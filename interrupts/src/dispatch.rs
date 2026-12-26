@@ -227,7 +227,7 @@ pub struct Slot {
     /// often) a level-triggered IRQ that never gets acked at the
     /// device.
     pub spurious: AtomicU64,
-    /// Concurrent in-flight handler count. `on_irq` increments at
+    /// Concurrent in-flight delivery count. `on_irq` increments at
     /// entry, decrements at exit. `synchronize_irq` busy-waits
     /// until this hits zero.
     pub in_flight: AtomicU32,
@@ -568,6 +568,19 @@ fn publish_interrupted_state(
 fn dispatch_irq(vector: u8) {
     let s = &SLOTS[vector as usize];
 
+    // Counted before the looks below, so that `synchronize_irq` after a change
+    // to what they see waits for a delivery that did not see it.
+    s.in_flight.fetch_add(1, Ordering::SeqCst);
+    // Linux `irq_can_handle_pm`: a suspended device's handlers run once it has
+    // resumed. Before the soft mask, as a wake line wakes the system also while
+    // its driver has it disabled.
+    if !crate::wake::hold_back(vector) {
+        handle_irq(vector, s);
+    }
+    s.in_flight.fetch_sub(1, Ordering::AcqRel);
+}
+
+fn handle_irq(vector: u8, s: &'static Slot) {
     // Soft mask check FIRST — gives `disable_irq` strict semantics: no
     // handler, waker or fire count. The arrival itself is still counted,
     // apart, because the soft mask leaves the source firing.
@@ -579,7 +592,6 @@ fn dispatch_irq(vector: u8) {
 
     narf_lib::context::enter_irq();
     narf_lib::context::set_current_irq_vector(vector);
-    s.in_flight.fetch_add(1, Ordering::AcqRel);
 
     s.fired.fetch_add(1, Ordering::Release);
     // Per-CPU bump — current_cpu may return out-of-range during
@@ -682,7 +694,6 @@ fn dispatch_irq(vector: u8) {
         // _dispatch drops here → clears the per-CPU marker.
     }
 
-    s.in_flight.fetch_sub(1, Ordering::AcqRel);
     narf_lib::context::clear_current_irq_vector();
     narf_lib::context::exit_irq();
 }
@@ -1016,6 +1027,7 @@ pub fn hw_mask(vector: u8) -> Option<HwMask> {
 /// request).
 pub(crate) fn reset_vector_state(vector: u8) {
     clear_hw_mask(vector);
+    crate::wake::set_no_suspend(vector, false);
     let s = &SLOTS[vector as usize];
     s.unhandled.reset();
     s.spurious_disabled.store(false, Ordering::Relaxed);
@@ -1095,6 +1107,51 @@ fn mask_in_hardware(vector: u8) -> &'static str {
     }
     "no hardware mask known; soft-disabled only"
 }
+
+/// Mask or unmask `vector`'s source in hardware, as [`mask_in_hardware`] finds
+/// it, for the line alone: the soft mask stays as it is. It may wait for the
+/// registration's lock, which is only ever held to copy the entry.
+pub(crate) fn mask_source(vector: u8, masked: bool) {
+    if let Some(m) = hw_mask(vector) {
+        (m.mask)(m.cookie, masked);
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: the IOAPICs are mapped once the MADT is parsed (an unparsed MADT
+    // lists none); the system-PM owner turns these lines off and on again.
+    unsafe {
+        narf_acpi::ioapic::set_vector_masked(vector, masked);
+    }
+    // An MSI without a mask bit cannot be masked, and its slot is no INTID.
+    #[cfg(target_arch = "aarch64")]
+    if !crate::irq_desc::is_msi(vector) {
+        // A wired line's slot is its INTID; anything else is out of range.
+        let intid = u32::from(vector);
+        let _ = if masked {
+            crate::aarch64::gic::mask_spi(intid)
+        } else {
+            crate::aarch64::gic::unmask_spi(intid)
+        };
+    }
+}
+
+/// Linux `check_irq_resend`: deliver an edge again whose handlers did not run,
+/// and whose source may have been off meanwhile. A level line raises its
+/// interrupt itself. A vector without a handler or a waker is only counted, and
+/// it needs that: a task between its check of [`fire_count`] and its waker finds
+/// out by it.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn resend_edge(vector: u8) {
+    // SAFETY: as in `mask_source`; this only reads.
+    if !unsafe { narf_acpi::ioapic::vector_is_level(vector) } {
+        narf_lib::sync::without_interrupts(|| crate::x86_64::apic::raise_on_self(vector));
+    }
+}
+
+/// LINUX-GAP: nothing is sent again here (`gic_retrigger`). No sleep state of
+/// these platforms runs on past its interrupts.
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) fn resend_edge(_vector: u8) {}
 
 /// Whether the unhandled-IRQ detector disabled `vector`.
 pub fn spurious_disabled(vector: u8) -> bool {

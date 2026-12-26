@@ -14,8 +14,7 @@
 //!   `prepare`. On AMD the vendor entry runs before the Microsoft Modern
 //!   Standby pair; on Intel, after it.
 //! - **Each park iteration.** Each handler's `check`, with interrupts
-//!   enabled as `s2idle_loop` runs it (the park loop masks them; see
-//!   [`check`]).
+//!   enabled, as `s2idle_loop` runs it.
 //! - **Restore.** Each handler's `restore`; then LPS0 exit; then the
 //!   Microsoft exit, display-on intent and Modern Standby exit; then
 //!   screen on.
@@ -193,8 +192,8 @@ pub trait Handler: Sync {
     /// After the LPS0 entry.
     fn prepare(&self) {}
     /// Before each park iteration, with interrupts enabled but every
-    /// non-wake vector masked, and `CLOCK_MONOTONIC` frozen: no timer
-    /// sleep can end here, so a wait must run on the raw counter.
+    /// non-wake vector masked: no timer interrupt can end a sleep here, so a
+    /// wait must poll a clock.
     fn check(&self) {}
     /// Before the LPS0 exit.
     fn restore(&self) {}
@@ -295,35 +294,14 @@ pub fn prepare_late() {
         handler.prepare();
     }
 }
-/// `acpi_s2idle_check_lps0`. Linux's `s2idle_loop` calls it in process
-/// context with interrupts enabled. NARF's park loop calls it with them
-/// masked (its race-free halt), so a handler's wait (amd_pmc's 2.5 s delay,
-/// its mailbox polls) would run masked; the handlers run with interrupts
-/// enabled again instead. A wake interrupt taken meanwhile latches, and the
-/// park loop re-checks the latch masked before it halts. Never from an
-/// interrupt handler: there the state is left as it is.
+/// `acpi_s2idle_check_lps0`, before each halt of the suspend-to-idle loop. A
+/// wakeup that comes meanwhile is seen before the CPU halts.
 pub fn check() {
     if !attached() {
         return;
     }
-    let handlers = handlers();
-    if handlers.is_empty() {
-        return;
-    }
-    let unmask = !narf_arch::interrupts_enabled() && !narf_lib::context::in_irq();
-    if unmask {
-        // SAFETY: task context on the suspending CPU (not a handler), and
-        // the caller (the park loop) holds no interrupt-masking lock: it
-        // masked interrupts itself and unmasks them in every halt anyway.
-        // Masked again below before returning to it.
-        unsafe { narf_arch::enable_interrupts() };
-    }
-    for handler in handlers {
+    for handler in handlers() {
         handler.check();
-    }
-    if unmask {
-        // SAFETY: restores the masked state the park loop entered with.
-        unsafe { narf_arch::disable_interrupts() };
     }
 }
 /// `acpi_s2idle_restore_early_lps0`.

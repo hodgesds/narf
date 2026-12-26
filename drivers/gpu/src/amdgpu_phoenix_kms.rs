@@ -18,7 +18,7 @@ use crate::{
     amdgpu_dcn_hubp::Hubp,
 };
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use narf_bus::BusDeviceCap;
 use narf_capabilities::{Cap, Write};
 use narf_filesystem::FsError;
@@ -43,8 +43,12 @@ const RUNNING: u8 = 1;
 /// A GPU reset has the hardware. Commits are accepted and wait for its end.
 const PAUSED: u8 = 2;
 static STATE: AtomicU8 = AtomicU8::new(OFF);
+/// A system suspend has the display. Kept apart from [`STATE`], since a reset
+/// may begin behind the suspend, and neither may end the other's pause.
+static SUSPENDED: AtomicBool = AtomicBool::new(false);
+/// Whether commits reach the hardware.
 fn running() -> bool {
-    STATE.load(Ordering::Acquire) == RUNNING
+    STATE.load(Ordering::Acquire) == RUNNING && !SUSPENDED.load(Ordering::Acquire)
 }
 #[derive(Clone, Copy, Debug)]
 struct Meta {
@@ -191,6 +195,15 @@ impl Display {
             result => result,
         }
     }
+    /// Turn the pipe dark once the flip in flight has landed or was given up
+    /// (`drm_atomic_helper_wait_for_flip_done`).
+    async fn darken(&mut self) -> Result<(), Error> {
+        while self.flight.is_some() {
+            narf_time::SleepUntil::new(narf_time::Deadline::after_ms(1).as_instant()).await;
+            self.land()?;
+        }
+        self.blank().await
+    }
     /// Send the event of the flip in flight without waiting for it.
     fn give_up(&mut self) {
         complete(self.flight.take().and_then(|flight| flight.ticket));
@@ -220,6 +233,9 @@ struct Clock {
     last_ns: u64,
     period: u64,
     stamp: VblankTime,
+    /// The frame counter went on while nobody read it. The next reading is the
+    /// new base, as after `drm_crtc_vblank_on`.
+    stale: bool,
 }
 static CLOCK: IrqSafeSpinLock<Option<Clock>> = IrqSafeSpinLock::new(None);
 /// Prepared while the graphics owner holds this GPU. No queue is advertised.
@@ -511,6 +527,42 @@ pub(crate) fn resume() {
         kick();
     }
 }
+/// The display, dark and left alone for a system suspend ([`suspend`]).
+/// Dropping it brings the picture back.
+#[derive(Debug)]
+pub(crate) struct Suspended(());
+impl Drop for Suspended {
+    fn drop(&mut self) {
+        if let Some(clock) = CLOCK.lock().as_mut() {
+            clock.stale = true;
+        }
+        SUSPENDED.store(false, Ordering::Release);
+        kick();
+    }
+}
+/// `dm_suspend` for the inherited mode: the last flip has landed, no commit
+/// reaches the hardware, and the pipe is blank. The link and the panel stay as
+/// firmware set them. `None` without a running display. A pipe that does not go
+/// dark fails the suspend, and the display goes on. A GPU reset that begins
+/// meanwhile keeps the pipe, and the caller finds out by its rings.
+pub(crate) async fn suspend() -> Result<Option<Suspended>, Error> {
+    if !running() {
+        return Ok(None);
+    }
+    SUSPENDED.store(true, Ordering::Release);
+    let suspended = Suspended(());
+    // The worker finishes the commit it has begun.
+    let mut owner = OWNER.lock().await;
+    let ours = STATE.load(Ordering::Acquire) == RUNNING;
+    if let Some(display) = owner.current.as_mut().filter(|_| ours) {
+        // The resume lights the pipe again, or leaves a dark display dark.
+        let released = MAILBOX.lock().put_back(None);
+        release(released);
+        display.darken().await?;
+    }
+    drop(owner);
+    Ok(Some(suspended))
+}
 /// Withdraw a display whose card could not be published.
 pub(crate) async fn withdraw() {
     quiesce().await;
@@ -792,7 +844,11 @@ fn vblank(crtc: u32) -> Option<VblankTime> {
                     ns: now,
                     period_ns: 0,
                 },
+                stale: false,
             });
+            if core::mem::take(&mut clock.stale) {
+                (clock.last_frame, clock.last_ns) = (pos.frame, now);
+            }
             let delta = pos.frame.wrapping_sub(clock.last_frame) & 0xffffff;
             if delta != 0 {
                 clock.period = now.saturating_sub(clock.last_ns) / u64::from(delta);

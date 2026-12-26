@@ -27,6 +27,7 @@ pub mod ac;
 pub mod acpi_device_pm;
 mod acpi_supply_glue;
 pub mod acpi_thermal;
+pub mod acpi_work;
 pub mod alarmtimer;
 #[cfg(target_arch = "x86_64")]
 pub mod amd_pstate;
@@ -67,6 +68,7 @@ pub mod pci_wake;
 pub mod pcie_aspm_param;
 pub mod pm_debug;
 pub mod pm_sync;
+pub mod pm_trace;
 pub mod power_supply_ext;
 pub mod psci;
 #[cfg(target_arch = "aarch64")]
@@ -199,17 +201,15 @@ pub fn cpu_status_line() -> Option<alloc::string::String> {
 
 /// Force-link hook.
 /// Resume hook the wake trampoline calls after CR3/GDT/IDT are
-/// restored. Runs the device-PM fan-out so drivers can re-arm
-/// their controllers before control returns to the suspending
-/// thread. Registered with the arch crate at boot so arch doesn't
-/// need a power dependency.
+/// restored: what Linux does in `syscore_resume`. Registered with the
+/// arch crate at boot so arch doesn't need a power dependency.
 ///
 /// Order matters: LAPIC LVTs restored first (so the timer / IPIs
-/// can dispatch when interrupts come back), then the clock, which stopped
-/// before the sleep and which drivers wait on, then device_pm fan-
-/// out (drivers re-program their controllers, MSI-X tables, etc.),
-/// then IRQ mask restore (re-apply pre-suspend masks for each
-/// vector), then the FB resume hook (repaint the framebuffer).
+/// can dispatch when interrupts come back), then interrupt remapping and
+/// the IOAPICs, then the clock, which stopped before the sleep and which
+/// drivers wait on. The devices resume after it, in the suspending thread
+/// (`suspend::suspend_devices_and_enter`), once the firmware has left the
+/// sleep state and the other CPUs run, as after a suspend that failed.
 #[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
 extern "C" fn s3_resume_hook_entry() {
     // SAFETY: wake continuation runs at CPL=0 on the boot CPU with
@@ -249,9 +249,6 @@ extern "C" fn s3_resume_hook_entry() {
     // next event is in the resumed clock.
     #[cfg(target_arch = "x86_64")]
     narf_interrupts::x86_64::timer_pump::resume();
-    let _ = device_pm::resume_all_devices();
-    suspend::restore_irq_masks();
-    suspend::invoke_fb_resume();
     // Check for TSC backwards-jump and latch the diagnostic flag.
     #[cfg(target_arch = "x86_64")]
     {
@@ -270,6 +267,11 @@ pub fn register_initcalls() {
     // `pm_debugfs_init`: /sys/kernel/debug/suspend_stats.
     narf_init::register(Stage::Late, "suspend-stats-debugfs", || {
         suspend_stats::debugfs::register();
+        InitResult::Ok
+    });
+    // `late_resume_init`, once the drivers have registered their devices.
+    narf_init::register(Stage::Late, "pm-trace", || {
+        pm_trace::report();
         InitResult::Ok
     });
     narf_init::register(Stage::PostCore, "cpu-idle", || {
@@ -322,8 +324,8 @@ pub fn register_initcalls() {
     // first and every registration fails NotInitialised (the registry
     // was previously created only from tests, so the whole
     // sense→decide→actuate loop could never run in production).
-    // Syscore ops (#4086): the phase both suspend cores run
-    // after platform prepare. Registration only.
+    // Syscore ops (#4086): the phase that the S3 core runs after platform
+    // prepare. Registration only.
     narf_init::register(Stage::PostCore, "syscore-ops", || {
         syscore::register_builtin_ops();
         InitResult::Ok

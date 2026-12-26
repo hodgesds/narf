@@ -17,7 +17,7 @@
 //! (`cargo narf build build-module` compiles + `nm -u` gate) and by
 //! the KABI-side smokes in `modules/src/kabi_input.rs`.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -34,6 +34,7 @@ struct FakeBackend {
     last_key: AtomicU32,
     switches: AtomicU32,
     last_switch: AtomicU32,
+    suspended: AtomicBool,
 }
 
 impl FakeBackend {
@@ -44,6 +45,7 @@ impl FakeBackend {
             last_key: AtomicU32::new(u32::MAX),
             switches: AtomicU32::new(0),
             last_switch: AtomicU32::new(u32::MAX),
+            suspended: AtomicBool::new(false),
         }
     }
 }
@@ -69,6 +71,10 @@ impl Backend for FakeBackend {
             2 => Some(true),
             _ => None,
         }
+    }
+
+    fn suspended(&self) -> bool {
+        self.suspended.load(Ordering::Relaxed)
     }
 }
 
@@ -165,6 +171,12 @@ fn smoke_acpi_input_button_pairs() -> TestResult {
     driver::on_notify(&backend, Kind::PowerButton, "\\_SB.PWRB", 0x81);
     if backend.keys.load(Ordering::Relaxed) != 4 {
         return TestResult::Fail("non-0x80 button notify must be ignored");
+    }
+    // The press that wakes the system up is not a key press.
+    backend.suspended.store(true, Ordering::Relaxed);
+    driver::on_notify(&backend, Kind::PowerButton, "\\_SB.PWRB", 0x80);
+    if backend.keys.load(Ordering::Relaxed) != 4 {
+        return TestResult::Fail("a suspended button must not report a key");
     }
     TestResult::Pass
 }

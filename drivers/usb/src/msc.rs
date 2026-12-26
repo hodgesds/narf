@@ -120,6 +120,7 @@ const CBW_FLAG_IN: u8 = 0x80;
 const SCSI_TEST_UNIT_READY: u8 = 0x00;
 const SCSI_REQUEST_SENSE: u8 = 0x03;
 const SCSI_INQUIRY: u8 = 0x12;
+const SCSI_MODE_SENSE_6: u8 = 0x1A;
 const SCSI_START_STOP_UNIT: u8 = 0x1B;
 const SCSI_READ_CAPACITY_10: u8 = 0x25;
 const SCSI_READ_10: u8 = 0x28;
@@ -725,6 +726,59 @@ fn host_status_of(err: &MscError) -> u8 {
         err if is_gone(err) => host_status::DID_NO_CONNECT,
         _ => host_status::DID_ERROR,
     }
+}
+
+/// `SD_TIMEOUT`, in milliseconds.
+const SD_TIMEOUT_MS: u32 = 30_000;
+/// How long a disk may take to empty its cache: twice as long as for any other
+/// command (`SD_FLUSH_TIMEOUT_MULTIPLIER`).
+const SD_FLUSH_TIMEOUT_MS: u32 = 2 * SD_TIMEOUT_MS;
+
+/// `sd_read_cache_type`: whether the answer to MODE SENSE(6) says that the disk
+/// has a write cache in use. One that does not say has none. A write protected
+/// disk is not to be flushed.
+fn write_cache_on(mode: &[u8]) -> bool {
+    let &[length, _, device, descriptors, ..] = mode else {
+        return false;
+    };
+    if device & 0x80 != 0 {
+        return false;
+    }
+    let mode = &mode[..mode.len().min(usize::from(length) + 1)];
+    let mut at = 4 + usize::from(descriptors);
+    while let Some(&[page, size, flags]) = mode.get(at..).and_then(|rest| rest.first_chunk::<3>()) {
+        match page & 0x3f {
+            // Caching.
+            0x08 => return flags & 0x04 != 0,
+            // Write parameters of a simplified disk (RBC), the other way round.
+            0x06 => return flags & 0x01 == 0,
+            _ => {}
+        }
+        at += if page & 0x40 != 0 {
+            let low = mode.get(at + 3).copied().unwrap_or(0);
+            4 + usize::from(u16::from_be_bytes([flags, low]))
+        } else {
+            2 + usize::from(size)
+        };
+    }
+    false
+}
+
+/// `sd_sync_cache`: whether `r`, the end of a SYNCHRONIZE CACHE, lets a suspend
+/// go on. What the disk cannot do, and a disk that is gone, do not prevent it.
+fn cache_is_out(r: &ScsiResult) -> bool {
+    r.is_good()
+        || matches!(
+            r.host,
+            host_status::DID_BAD_TARGET | host_status::DID_NO_CONNECT
+        )
+        || r.sense_header().is_some_and(|sense| {
+            // Not a command for it; no medium; an unknown command; access not
+            // authorized; a format in progress.
+            sense.key == 5
+                || matches!(sense.asc, 0x3a | 0x20)
+                || matches!((sense.asc, sense.ascq), (0x74, 0x71) | (0x04, 0x04))
+        })
 }
 
 /// How a bulk-only exchange went.
@@ -1577,6 +1631,33 @@ impl MscDevice {
         self.cmd_no_data(t, &encode_synchronize_cache10()).await
     }
 
+    /// `sd_suspend`: a disk that has a write cache writes it to the medium.
+    /// False if the data may still be in the cache.
+    pub(crate) async fn flush_for_sleep<T: BotTransport>(&self, t: &T, ways: &DeviceWays) -> bool {
+        // All pages, in the 192 bytes that every other host asks for: some
+        // devices do not survive a request for the caching page alone.
+        let mut mode = [0u8; 192];
+        let ask = [SCSI_MODE_SENSE_6, 0, 0x3f, 0, mode.len() as u8, 0];
+        let r = self
+            .scsi_command(t, &ask, ScsiData::In(&mut mode), SD_TIMEOUT_MS, ways)
+            .await;
+        let got = mode.len().saturating_sub(r.resid as usize);
+        if !r.is_good() || !write_cache_on(&mode[..got]) {
+            return true;
+        }
+        let sync = encode_synchronize_cache10();
+        // It may fail three times.
+        for _ in 0..4 {
+            let r = self
+                .scsi_command(t, &sync, ScsiData::None, SD_FLUSH_TIMEOUT_MS, ways)
+                .await;
+            if cache_is_out(&r) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// `INQUIRY` (SPC-4 §6.5). Returns the standard 36-byte INQUIRY
     /// response (vendor / product / revision / etc.).
     pub async fn inquiry<T: BotTransport>(&self, t: &T) -> Result<[u8; 36], MscError> {
@@ -2412,6 +2493,10 @@ impl ScsiTransport for UsbMscBlockDevice {
         let Ok((xhci, dev)) = self.transport_snapshot() else {
             return ScsiResult::host(host_status::DID_NO_CONNECT, len);
         };
+        // `_request` drops last, so a suspend finds the interface free.
+        let Some(_request) = begin_request(&xhci) else {
+            return ScsiResult::host(host_status::DID_BUS_BUSY, len);
+        };
         let claim = match dev.uas {
             Some(_) => None,
             None => {
@@ -2474,10 +2559,10 @@ impl ScsiTransport for UsbMscBlockDevice {
         let (ResetScope::Device, Ok((xhci, dev))) = (scope, self.transport_snapshot()) else {
             return false;
         };
-        let Some(claim) = io_claim(&dev) else {
+        let Some(claim) = io_claim(&xhci, &dev) else {
             return false;
         };
-        if let Some(claim) = &claim {
+        if let Some(claim) = &claim.interface {
             // The device may take its time over each step.
             claim.hold_long();
         }
@@ -3248,16 +3333,82 @@ impl Drop for MscIoClaim {
     }
 }
 
-/// The I/O claim a block op needs: BOT serialises per slot;
-/// UAS queues by tag, so taking the claim would defeat the
-/// transport — UAS ops run unclaimed (admission is the bound).
-fn io_claim(dev: &MscDevice) -> Option<Option<MscIoClaim>> {
-    if dev.uas.is_some() {
-        Some(None)
+/// Start a request, which counts as work on the controller: a system suspend
+/// waits for its end, as `usb_stor_suspend` and `uas_suspend` do. While a
+/// suspend holds the controller, a caller that can leave its CPU waits. Any
+/// other gives up after a while, and one that the suspend itself waits for
+/// gives up at once. (Requests from the block layer wait in `held_back`, and
+/// do not get here meanwhile.)
+fn begin_request(xhci: &Xhci) -> Option<xhci::User<'_>> {
+    let deadline = narf_time::Deadline::after_ms(MSC_IO_CLAIM_MS);
+    loop {
+        if let Some(request) = xhci.try_begin_operation() {
+            return Some(request);
+        }
+        if narf_power::device_pm::in_transition() {
+            return None;
+        }
+        if !narf_scheduler::cooperative_yield() {
+            if deadline.expired() {
+                return None;
+            }
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// What a block op holds. The fields drop in this order.
+struct IoClaim<'a> {
+    /// BOT serialises per slot. UAS queues by tag, so taking the claim would
+    /// defeat the transport: its ops run without one (admission is the
+    /// bound).
+    interface: Option<MscIoClaim>,
+    _request: xhci::User<'a>,
+}
+
+fn io_claim<'a>(xhci: &'a Xhci, dev: &MscDevice) -> Option<IoClaim<'a>> {
+    let request = begin_request(xhci)?;
+    let interface = if dev.uas.is_some() {
+        None
     } else {
         let _waiting = Waiting::new(dev.controller, dev.slot_id);
-        MscIoClaim::acquire(dev.controller, dev.slot_id, MSC_IO_CLAIM_MS, false).map(Some)
+        Some(MscIoClaim::acquire(
+            dev.controller,
+            dev.slot_id,
+            MSC_IO_CLAIM_MS,
+            false,
+        )?)
+    };
+    Some(IoClaim {
+        interface,
+        _request: request,
+    })
+}
+
+/// [`MscDevice::flush_for_sleep`] for every disk of `xhci`, which the caller
+/// holds. False ends the suspend, as the error of `sd_suspend` does. Other tasks
+/// run while a disk writes.
+pub(crate) async fn flush_for_sleep(xhci: &Xhci) -> bool {
+    let count = MSC_DEVICES.lock().len();
+    for idx in 0..count {
+        if with_device(idx, |dev| dev.controller == xhci.id()) != Some(true) {
+            continue;
+        }
+        let Some(disk) = UsbMscBlockDevice::from_index(idx) else {
+            continue;
+        };
+        // One that is gone has nothing to write.
+        let Ok((_, dev)) = disk.transport_snapshot() else {
+            continue;
+        };
+        let Some(_claim) = io_claim(xhci, &dev) else {
+            return false;
+        };
+        if !dev.flush_for_sleep(xhci, &disk.ways).await {
+            return false;
+        }
     }
+    true
 }
 
 /// Keep each BOT command within the xHCI endpoint's single-page DMA buffer,
@@ -3313,16 +3464,17 @@ impl narf_block::BlockDeviceSync for UsbMscBlockDevice {
             ..Default::default()
         }
     }
-    /// While a user's command has the interface.
+    /// While a user's command has the interface, or the system sleeps.
     fn held_back(&self) -> Option<narf_block::registry::HeldBack> {
-        let (_, dev) = self.transport_snapshot().ok()?;
+        let (xhci, dev) = self.transport_snapshot().ok()?;
         let (controller, slot_id) = (dev.controller, dev.slot_id);
-        if !has_long_command(controller, slot_id) {
+        if !has_long_command(controller, slot_id) && !xhci.held_for_sleep() {
             return None;
         }
         let waiting = Waiting::new(controller, slot_id);
         Some(alloc::boxed::Box::pin(async move {
             let _waiting = waiting;
+            drop(xhci.begin_work().await);
             while has_long_command(controller, slot_id) {
                 narf_time::sleep_ms(1).await;
             }
@@ -3350,7 +3502,7 @@ impl narf_block::BlockDeviceSync for UsbMscBlockDevice {
     /// as an error, never as success (#829).
     fn flush(&self) -> Result<(), narf_block::BlockIoError> {
         let (c, dev_snapshot) = self.transport_snapshot()?;
-        let Some(_claim) = io_claim(&dev_snapshot) else {
+        let Some(_claim) = io_claim(&c, &dev_snapshot) else {
             return Err(narf_block::BlockIoError::DriverError);
         };
         let result = sync_bridge(async { dev_snapshot.synchronize_cache(&*c).await });
@@ -3385,7 +3537,7 @@ impl narf_block::BlockDeviceSync for UsbMscBlockDevice {
             return Err(narf_block::BlockIoError::BufferTooSmall);
         }
         let (c, dev_snapshot) = self.transport_snapshot()?;
-        let Some(_claim) = io_claim(&dev_snapshot) else {
+        let Some(_claim) = io_claim(&c, &dev_snapshot) else {
             return Err(narf_block::BlockIoError::DriverError);
         };
         sync_bridge(async {
@@ -3419,7 +3571,7 @@ impl narf_block::BlockDeviceSync for UsbMscBlockDevice {
         // snapshots carry the shared transport and skip the
         // serialising claim so commands queue by tag (#833).
         let (c, dev_snapshot) = self.transport_snapshot()?;
-        let Some(_claim) = io_claim(&dev_snapshot) else {
+        let Some(_claim) = io_claim(&c, &dev_snapshot) else {
             return Err(narf_block::BlockIoError::DriverError);
         };
         sync_bridge(async {
@@ -3447,7 +3599,7 @@ impl narf_block::BlockDeviceSync for UsbMscBlockDevice {
         }
         // Identity gate + claim, identical to `read`.
         let (c, dev_snapshot) = self.transport_snapshot()?;
-        let Some(_claim) = io_claim(&dev_snapshot) else {
+        let Some(_claim) = io_claim(&c, &dev_snapshot) else {
             return Err(narf_block::BlockIoError::DriverError);
         };
         sync_bridge(async {
@@ -3537,6 +3689,72 @@ mod block_tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/usb/msc", smoke_msc_fua_preflights_whole_request);
+
+    /// A system suspend waits for a command that runs, and the block layer
+    /// keeps new ones back until the resume. The disk is on no slot, and no
+    /// command is sent.
+    fn smoke_msc_commands_wait_for_the_resume() -> TestResult {
+        use core::task::{Context, Waker};
+        use narf_block::BlockDeviceSync;
+        let Some(xhci) = xhci::first_controller() else {
+            return TestResult::Skip("no controller");
+        };
+        if xhci.held_for_sleep() {
+            return TestResult::Skip("the controller sleeps");
+        }
+        let idx = insert_device(MscDevice {
+            slot_id: 0,
+            bulk_in: 3,
+            bulk_out: 2,
+            lun: 0,
+            interface: 0,
+            lba_bytes: 512,
+            last_lba: 2047,
+            cmd16: false,
+            generation: 0,
+            tag: IrqSafeSpinLock::new(1),
+            hub_port: None,
+            controller: xhci.id(),
+            uas: None,
+        });
+        let result = (|| {
+            let disk = UsbMscBlockDevice::from_index(idx).ok_or("the disk is gone")?;
+            if disk.held_back().is_some() {
+                return Err("a command waited without a suspend");
+            }
+            let (_, dev) = disk.transport_snapshot().map_err(|_| "no transport")?;
+            let command = io_claim(&xhci, &dev).ok_or("the interface is taken")?;
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut hold = alloc::boxed::Box::pin(xhci.hold_for_sleep());
+            let suspend_waits = hold.as_mut().poll(&mut cx).is_pending();
+            drop(hold);
+            let mut wait = disk.held_back();
+            let mut command_waits = || {
+                wait.as_mut()
+                    .is_some_and(|wait| wait.as_mut().poll(&mut cx).is_pending())
+            };
+            let before = command_waits();
+            drop(command);
+            let during = command_waits();
+            xhci.release_after_sleep();
+            let after = command_waits();
+            if !suspend_waits {
+                return Err("the suspend went on below a running command");
+            }
+            if !before || !during {
+                return Err("a new command started during the suspend");
+            }
+            if after || disk.held_back().is_some() {
+                return Err("a command still waits after the resume");
+            }
+            Ok(())
+        })();
+        if let Some(entry) = MSC_DEVICES.lock().get_mut(idx) {
+            *entry = None;
+        }
+        result.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    }
+    kernel_test_in!("drivers/usb/msc", smoke_msc_commands_wait_for_the_resume);
 }
 
 /// The built-in binder and `usb-storage.ko` must put identical bytes on the

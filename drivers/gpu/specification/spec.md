@@ -17015,8 +17015,46 @@ GATE: RLC power gating on, `AllowGfxOff` 100 ms later through the
 ring and doorbell writes wake GFX, and the client path reads no GC register
 (writeback fences, packet TLB flushes, cached `GB_ADDR_CONFIG` for
 `READ_MMR_REG`, SMUIO timestamps). Reset UNGATEs first. Model-tested only;
-no APU hardware ran it. Phoenix suspend/resume remains unsupported and is
-refused before hardware changes when clients exist.
+no APU hardware ran it.
+
+Suspend-to-idle leaves a natively driven Phoenix powered, as a Raphael without
+s0ix. Nothing runs on it meanwhile (`prepare_phoenix_idle`, the async phase
+`amdgpu-phoenix-graphics`):
+- a bring-up or reset that still runs ends first (`graphics_owner`), so that its
+  queues and its display are there to be stopped;
+- sink discovery is held back (`amdgpu_usbc::hold_scans`), and runs afresh after
+  the resume;
+- `amdgpu_gfx11_submit::hold_for_suspend` waits for the jobs on both rings, 10 s
+  at most. Jobs not on a ring yet stay queued, and so does what they fence. A
+  job that hangs meanwhile is the hang watcher's. Once the rings are empty the
+  watcher and the IH service stand still, and a reset that was asked for waits
+  for the resume. Host IH interrupts stay disabled, as they always are here;
+- `amdgpu_phoenix_kms::suspend` stops the commits, lets the flip in flight land
+  and blanks the pipe. Timing, link, panel power and backlight level stay. New
+  commits wait in the mailbox. The vblank count goes on after the resume where
+  it was. The pause for a suspend and the pause for a GPU reset are apart
+  (`SUSPENDED`, `STATE`): commits reach the hardware when neither holds, and the
+  end of one leaves the other alone;
+- a delayed GFXOFF allow is delivered (`amdgpu_device_prepare`), so GFX powers
+  itself down.
+
+If one of these fails, the ones before it are undone and the suspend is refused
+with `Busy`. The state is kept in `LEFT_ON`. While it is there the synchronous
+PM callbacks (`left_on`) touch nothing: no stream, no firmware, no PMFW message.
+They refuse only if a GPU reset began behind the held rings. The resume drops
+the state, which lets the jobs run, brings the picture back and looks for sinks.
+It runs also if another device refused the suspend.
+
+No PMFW gets a message to power GFX down or up around a suspend, on this chip or
+an older APU. Linux sends none: ids 0x14 and 0x15 are other messages there.
+
+LINUX-GAP: Linux takes its s0ix path on this chip (`amdgpu_acpi_is_s0ix_active`,
+`amdgpu_device_suspend` with `in_s0ix`): `dm_suspend` turns the panel off and
+puts DCN and DMCUB to idle, IH, MMHUB, HDP and the doorbells are stopped, and
+GFX, SDMA, MES and PSP stay as they are. NARF does none of it. The SoC cannot
+enter S0i3 with the display engine on, so the machine sleeps in S0 and saves
+less power. S3 and S4 are refused before the hardware is touched. The entry
+without the async phase (`s2idle::suspend_to_idle`) is refused too.
 
 A generation-bound service polls/drains the selected IH6 rings in bounded batches
 (Phoenix ring0 only)

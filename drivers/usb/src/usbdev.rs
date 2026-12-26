@@ -903,6 +903,69 @@ pub fn find(controller: u8, slot: u8) -> Option<Arc<UsbDev>> {
         .cloned()
 }
 
+/// `USB_CTRL_GET_TIMEOUT`: how long a device may take to answer after a sleep.
+const ANSWER_MS: u64 = 5_000;
+/// `usb_get_descriptor` asks this often after an error.
+const DESCRIPTOR_TRIES: usize = 3;
+
+/// Whether the device that was enumerated in `slot` is still there, as
+/// `finish_port_resume` asks after a sleep. A port with a new connection
+/// (`reconnected`) may have another device of the same kind, so there the
+/// configurations and the serial number count too (`descriptors_changed`).
+pub(crate) async fn still_there(xhci: &Xhci, slot: u8, reconnected: bool) -> bool {
+    let deadline = narf_time::Deadline::after_ms(ANSWER_MS);
+    // Another transfer on endpoint 0 (usbfs) goes first.
+    let patience = narf_time::Deadline::after_ms(2_000);
+    let mut errors = 0;
+    let descriptor = loop {
+        match xhci.get_device_descriptor(slot).await {
+            Ok(descriptor) => break descriptor,
+            Err(crate::xhci::XhciError::CmdTimeout) if !deadline.expired() => {}
+            Err(crate::xhci::XhciError::CmdTimeout) => return false,
+            Err(crate::xhci::XhciError::NotReady) if !patience.expired() => {
+                narf_time::sleep_ms(5).await;
+            }
+            // Still in use, so the device answers somebody.
+            Err(crate::xhci::XhciError::NotReady) => return true,
+            Err(_) => {
+                errors += 1;
+                if errors >= DESCRIPTOR_TRIES {
+                    return false;
+                }
+            }
+        }
+    };
+    let Some(dev) = find(xhci.id(), slot) else {
+        return true;
+    };
+    if !crate::usb_authorization::same_descriptor(&dev.descriptor, &descriptor) {
+        return false;
+    }
+    if !reconnected {
+        return true;
+    }
+    for (index, config) in dev.configs.iter().enumerate() {
+        if fetch_config(xhci, slot, index as u8).await.as_ref() != Some(config) {
+            return false;
+        }
+    }
+    let serial = crate::hid::identity::fetch_product_string(xhci, slot, descriptor[16]);
+    same_serial(dev.serial.as_deref(), serial).await
+}
+
+/// `descriptors_changed`: whether the serial number is the `known` one, by
+/// `read`ing it again. One that the enumeration could not read tells nothing,
+/// and is not read.
+pub(crate) async fn same_serial(
+    known: Option<&str>,
+    read: impl core::future::Future<Output = Option<String>>,
+) -> bool {
+    match known {
+        Some(known) => read.await.as_deref() == Some(known),
+        None => true,
+    }
+}
+
 /// The record named by bus and device number (usbfs's `BBB/DDD`).
 pub fn find_by_number(busnum: u8, devnum: u8) -> Option<Arc<UsbDev>> {
     DEVICES

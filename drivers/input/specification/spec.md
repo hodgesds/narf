@@ -334,12 +334,21 @@ N24 cycle: on a reconnect whose SMBIOS Type-1 vendor/product
 matches LENOVO/81AF, an Elantech pad gets the disable (0xF5) /
 enable (0xF4) cycle after its info queries and before its
 absolute-mode writes; a plain probe never runs the cycle.
-Wakeup source: the AUX port is wakeup-capable once IRQ 12 is
-routed (the vector stashed in `I8042_MOUSE_IRQ_VECTOR` is the
-record); suspend arms it (`enable_irq_wake`) when the port may
-wake, resume disarms it before any channel bring-up, and
-each AUX byte delivered on IRQ 12 records a wakeup event. The
-keyboard port's wakeup marking is out of scope (atkbd item).
+Wakeup (`i8042_pm`): the keyboard port `serio0` and the AUX port
+`serio1` are wakeup devices, below `/sys/devices/platform/i8042`,
+each with a `power/wakeup` file. The keyboard's is `enabled` from
+the start where `mem` means suspend-to-idle
+(`pm_suspend_default_s2idle`), the mouse's is `disabled`. Suspend
+arms the interrupt line of a port that may wake the system
+(`enable_irq_wake`) and resume disarms it before any channel
+bring-up. Both channels are turned off when the firmware takes over.
+In suspend-to-idle the keyboard's stays on, and the mouse's only if
+it may wake the system: the controller holds one byte for both, and
+an unfetched one of the mouse's would block every key. From the suspend on, a byte
+is a wakeup event and is dropped, also the one that woke the
+machine (`i8042_pm_resume_noirq`), and the keys that were down are
+released first (`input_dev_release_keys`). While the resume talks
+to the devices the interrupt handlers do not read the port.
 
 Elan vendor-format caps (issue #2850, Linux v7.4-rc5
 `drivers/hid/hid-elan.c`): `build_elan_caps` publishes the

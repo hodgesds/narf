@@ -568,7 +568,10 @@ pub fn capture() {
 // DELTA (2026-12-22, pvpanic): Subsys gains `pvpanic` (after `tpm`),
 // Device gains `pvpanic-acpi` (before `intel-pmc-core`).
 // DELTA (2026-12-24, sleep states): PostCore gains `sleep-state-gates`
-// (after `cpu-idle`).
+// (after `cpu-idle`), Late gains `pm-trace` (after
+// `suspend-stats-debugfs`).
+// DELTA (2026-12-24, sleep order): `usb-bus-pm` moves from Subsys to
+// PostCore (before `cpu-idle`).
 // DELTA (2026-12-24, vmgenid): Device gains `vmgenid` (after `pvpanic-acpi`).
 // DELTA (2026-12-25, five merges at once): Subsys gains
 // `usb-hid-touchpad-pm` (after `usb-serial-pm`), `fingerprint-bus-bind`
@@ -613,11 +616,12 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "dmi-scan",
     ], // core: 4
     &[
+        "usb-bus-pm",
         "cpu-idle",
         "sleep-state-gates",
         "syscore-ops",
         "thermal-registry",
-    ], // postcore: 4
+    ], // postcore: 5
     &["mce"], // arch: 1
     &[
         "modules-abi",
@@ -982,6 +986,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "bluetooth-sysfs",
         "bluetooth-mgmt",
         "suspend-stats-debugfs",
+        "pm-trace",
         "hibernate-resume",
         "hibernate-e2e",
         "power-monitor",
@@ -1031,7 +1036,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "virtio-gpu-splash",
         "mt76-firmware",
         "amdgpu-discrete-firmware",
-    ], // late: 109
+    ], // late: 110
 ];
 
 /// The recorded baseline for the running arch, if one has been

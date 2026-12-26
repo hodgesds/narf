@@ -5890,7 +5890,7 @@ fn ensure_pmi_vector() -> Result<u8, ()> {
     if let Some(vector) = *slot {
         return Ok(vector);
     }
-    let vector = narf_interrupts::vector::alloc().map_err(|_| ())?;
+    let vector = narf_interrupts::vector::alloc_for_cpus().map_err(|_| ())?;
     narf_interrupts::install_handler_named(vector, "perf-pmi", 0, pmi_handler);
     // Before any CPU is routed: every LVT-PC is then programmed the same.
     if narf_interrupts::add_nmi_handler(pmi_nmi_handler, 0).is_some() {

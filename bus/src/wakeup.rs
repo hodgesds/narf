@@ -9,7 +9,8 @@
 //! `device_init_wakeup`).
 //!
 //! Per device ([`WakeupDevice`]: one of the bus registry, by [`BusAddr`], a
-//! platform device on no bus, by name, or an ACPI device object, by name) this
+//! platform device on no bus, by name, an ACPI device object, by name, or a USB
+//! device, by its place on the bus) this
 //! keeps Linux's `dev->power.can_wakeup` and the attached wakeup source
 //! (`dev->power.wakeup`) with its statistics ([`WakeupStats`],
 //! [`pm_wakeup_event`]), and serves the device's `power/wakeup*` sysfs
@@ -30,7 +31,8 @@
 //! reading one needs nothing. A platform device has no entry in the registry
 //! and so no such capability: whoever creates it makes it a wakeup device
 //! ([`platform_device_init_wakeup`]), and only its `power/wakeup` file can
-//! change that.
+//! change that. The same goes for a USB device and the USB core
+//! ([`usb_device_init_wakeup`]).
 
 extern crate alloc;
 
@@ -66,6 +68,37 @@ impl WakeupError {
     }
 }
 
+/// The place of a USB device: its bus, and the port on the root hub and on each
+/// hub below it. It displays as the `dev_name` (`1-2.3`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct UsbName {
+    bus: u8,
+    /// 0 behind the last one. USB allows five hubs in a row.
+    ports: [u8; 6],
+}
+
+impl UsbName {
+    /// The device of bus `bus` behind `ports`: the root hub's, then one of each
+    /// hub below it.
+    pub fn new(bus: u8, ports: impl IntoIterator<Item = u8>) -> Self {
+        let mut name = Self { bus, ports: [0; 6] };
+        for (at, port) in name.ports.iter_mut().zip(ports) {
+            *at = port;
+        }
+        name
+    }
+}
+
+impl core::fmt::Display for UsbName {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}-{}", self.bus, self.ports[0])?;
+        for port in self.ports.iter().skip(1).take_while(|port| **port != 0) {
+            write!(f, ".{port}")?;
+        }
+        Ok(())
+    }
+}
+
 /// A device that may wake the system.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum WakeupDevice {
@@ -76,6 +109,8 @@ pub enum WakeupDevice {
     /// An ACPI device object (`struct acpi_device`), by its `dev_name`
     /// (e.g. `PNP0C0A:00`); see [`acpi_device_init_wakeup`].
     Acpi(&'static str),
+    /// A USB device; see [`usb_device_init_wakeup`].
+    Usb(UsbName),
 }
 
 impl From<&BusDevice> for WakeupDevice {
@@ -233,6 +268,35 @@ pub fn platform_device_init_wakeup(name: &'static str) -> Result<WakeupDevice, W
     Ok(device)
 }
 
+/// `device_set_wakeup_capable(&pdev->dev, true)` for a device on no bus that may
+/// not wake the system before its `power/wakeup` file, or its driver, says so.
+pub fn platform_device_set_wakeup_capable(name: &'static str) -> WakeupDevice {
+    let device = WakeupDevice::Platform(name);
+    update_flags(device, |f| f.can_wakeup = true);
+    device
+}
+
+/// The wakeup half of `usb_new_device`: `device_init_wakeup(&udev->dev, 0)`,
+/// then what the configuration and the interface drivers say. `capable` when
+/// the device offers remote wakeup, `enable` when it may use it before its
+/// `power/wakeup` file says so.
+pub fn usb_device_init_wakeup(name: UsbName, capable: bool, enable: bool) -> WakeupDevice {
+    usb_device_remove_wakeup(name);
+    let device = WakeupDevice::Usb(name);
+    update_flags(device, |f| f.can_wakeup = capable);
+    if capable && enable {
+        unregistered_device_set_wakeup_enable(device, true);
+    }
+    device
+}
+
+/// `device_del` of a USB device: the next one at its place starts anew.
+pub fn usb_device_remove_wakeup(name: UsbName) {
+    let device = WakeupDevice::Usb(name);
+    unregistered_device_set_wakeup_enable(device, false);
+    update_flags(device, |f| f.can_wakeup = false);
+}
+
 /// The wakeup-capable ACPI device object named `name`, if one was made so.
 pub fn acpi_wakeup_device(name: &str) -> Option<WakeupDevice> {
     TABLE.lock().iter().find_map(|(d, _)| match d {
@@ -281,21 +345,39 @@ pub fn acpi_device_init_wakeup(name: &str, enable: bool) -> Option<WakeupDevice>
     Some(device)
 }
 
+/// `s2idle_wakeup` (`drivers/acpi/sleep.c`).
+static ACPI_S2IDLE_WAKEUP: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// `acpi_s2idle_wakeup()`: ACPI events are handled for suspend-to-idle now, so
+/// those of a wakeup source end it.
+pub fn acpi_s2idle_wakeup() -> bool {
+    ACPI_S2IDLE_WAKEUP.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// Set [`acpi_s2idle_wakeup`]: `acpi_s2idle_prepare` and `acpi_s2idle_restore`.
+pub fn set_acpi_s2idle_wakeup(on: bool) {
+    ACPI_S2IDLE_WAKEUP.store(on, core::sync::atomic::Ordering::Release);
+}
+
 /// `acpi_pm_wakeup_event(&adev->dev)` for the ACPI device object named `name`:
-/// `pm_wakeup_dev_event(dev, 0, acpi_s2idle_wakeup())`. NARF runs no ACPI
-/// event handling inside the suspend-to-idle loop (there is no
-/// `acpi_s2idle_wake` window, so `acpi_s2idle_wakeup()` is always false) and
-/// the event is never hard: it ends a suspend only when userspace saved the
-/// wakeup count, as in Linux outside that window. Nothing for a device
-/// without a source.
+/// `pm_wakeup_dev_event(dev, 0, acpi_s2idle_wakeup())`. In suspend-to-idle it
+/// wakes the system; at any other time it ends a suspend only when userspace
+/// saved the wakeup count. Nothing for a device without a source.
 pub fn acpi_pm_wakeup_event(name: &str) {
     if let Some(device) = acpi_wakeup_device(name) {
-        pm_wakeup_dev_event(device, 0, false);
+        acpi_pm_wakeup_dev_event(device);
     }
 }
 
-/// `device_set_wakeup_enable` for a platform device.
-fn platform_device_set_wakeup_enable(device: WakeupDevice, enable: bool) {
+/// [`acpi_pm_wakeup_event`] for any device, such as the platform device of an
+/// ACPI button.
+pub fn acpi_pm_wakeup_dev_event(device: WakeupDevice) {
+    pm_wakeup_dev_event(device, 0, acpi_s2idle_wakeup());
+}
+
+/// `device_set_wakeup_enable` for a device that is not in the bus registry.
+fn unregistered_device_set_wakeup_enable(device: WakeupDevice, enable: bool) {
     if enable {
         if update_flags(device, attach_source).is_ok() {
             wakeup_source_sysfs(device, true);
@@ -342,6 +424,7 @@ fn ws_name(device: WakeupDevice) -> alloc::string::String {
         ),
         WakeupDevice::Bus(other) => alloc::format!("{other:?}"),
         WakeupDevice::Platform(name) | WakeupDevice::Acpi(name) => name.into(),
+        WakeupDevice::Usb(name) => alloc::format!("{name}"),
     }
 }
 
@@ -709,7 +792,7 @@ pub fn wakeup_store(device: impl Into<WakeupDevice>, buf: &[u8]) -> Result<(), W
         _ => return Err(WakeupError::NotCapable),
     };
     let WakeupDevice::Bus(addr) = device else {
-        platform_device_set_wakeup_enable(device, enable);
+        unregistered_device_set_wakeup_enable(device, enable);
         return Ok(());
     };
     let authority = crate::registry::bootstrap_registry_authority();

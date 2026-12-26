@@ -41,14 +41,14 @@
 //!     read (`usb_get_configuration`).
 //!   - `WINDOWS_CONFIG_REQ_SIZE`: the first configuration request asks
 //!     for 255 bytes (`usb_get_configuration`).
+//!   - `IGNORE_REMOTE_WAKEUP`: the device is never asked to wake the host
+//!     (`usb_power::wakeup_devices`).
 //!   - `DEVICE_QUALIFIER` / `CONFIG_INTF_STRINGS`: they stop reads NARF
 //!     never makes (the qualifier in `check_highspeed`, configuration
 //!     and interface strings).
 //! - Recorded only (LINUX-GAP):
 //!   - `NO_LPM`: it forces the device's LPM capability to "no", and NARF
 //!     enables no USB link power management.
-//!   - `IGNORE_REMOTE_WAKEUP`: NARF publishes no `power/wakeup` and does
-//!     not mark devices wakeup-capable from their configuration.
 //!   - `DISCONNECT_SUSPEND`: system suspend halts the controller without
 //!     disabling the quirked device's port (`usb_port_disable`).
 //!   - `SHORT_SET_ADDRESS_REQ_TIMEOUT`: Address Device runs with the

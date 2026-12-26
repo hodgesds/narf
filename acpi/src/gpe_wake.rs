@@ -8,7 +8,7 @@
 //! GPE handler. Its armed mask is suitable for the SCI's allocation-free
 //! hard-IRQ observer. It does not turn a firmware _PRW into device authority.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -37,6 +37,8 @@ struct Slot {
     /// ACPICA `gpe_event_info->runtime_count`: the [`acpi_enable_gpe`]
     /// references held by ACPI device wakeup (`__acpi_device_wakeup_enable`).
     run_refs: u8,
+    /// ACPICA `ACPI_GPE_CAN_WAKE` ([`acpi_mark_gpe_for_wake`]).
+    can_wake: bool,
     /// ACPICA `enable_for_wake` ([`acpi_set_gpe_wake_mask`]).
     wake: bool,
     /// ACPICA `mask_for_run` ([`acpi_mask_gpe`]): run-time enable-register
@@ -54,6 +56,7 @@ impl Slot {
         claimed: false,
         runtime_enabled: false,
         run_refs: 0,
+        can_wake: false,
         wake: false,
         masked: false,
         dispatching: None,
@@ -79,6 +82,10 @@ impl Slot {
 }
 
 static CONTROL: IrqSafeSpinLock<[Slot; MAX_GPES]> = IrqSafeSpinLock::new([Slot::EMPTY; MAX_GPES]);
+/// Only the wake GPEs are on ([`enable_all_wakeup_gpes`]): ACPICA's
+/// `enable_mask` holds `enable_for_wake`, not `enable_for_run`. Written under
+/// `CONTROL`.
+static WAKE_ONLY: AtomicBool = AtomicBool::new(false);
 static ARMED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 // FADT parsing is a boot-time operation. Tokens also retain the exact block
 // identity so a reparse can never make cleanup target a different register.
@@ -125,6 +132,8 @@ pub enum WakeGpeError {
     Busy,
     Stale,
     Readback,
+    /// The GPE is not one that can wake the system.
+    NotWake,
 }
 
 /// Opaque, retained register ownership. Dropping the token does not change
@@ -441,12 +450,27 @@ pub fn acpi_disable_gpe(number: u32) -> Result<(), WakeGpeError> {
     Ok(())
 }
 
+/// ACPICA `acpi_mark_gpe_for_wake(NULL, number)`: the GPE may wake the system,
+/// so [`acpi_set_gpe_wake_mask`] accepts it. A device's `_PRW` does this for its
+/// GPE (`acpi_setup_gpe_for_wake`).
+pub fn acpi_mark_gpe_for_wake(number: u32) -> Result<(), WakeGpeError> {
+    block(number).ok_or(WakeGpeError::Unsupported)?;
+    CONTROL.lock()[number as usize].can_wake = true;
+    Ok(())
+}
+
 /// ACPICA `acpi_set_gpe_wake_mask(NULL, number, ACPI_GPE_ENABLE /
 /// ACPI_GPE_DISABLE)`: the GPE's `enable_for_wake` bit, written to the
 /// hardware only by [`enable_all_wakeup_gpes`] before a sleep state.
+/// [`WakeGpeError::NotWake`] is `AE_TYPE`, for a GPE nothing marked with
+/// [`acpi_mark_gpe_for_wake`].
 pub fn acpi_set_gpe_wake_mask(number: u32, enable: bool) -> Result<(), WakeGpeError> {
     block(number).ok_or(WakeGpeError::Unsupported)?;
-    CONTROL.lock()[number as usize].wake = enable;
+    let slot = &mut CONTROL.lock()[number as usize];
+    if !slot.can_wake {
+        return Err(WakeGpeError::NotWake);
+    }
+    slot.wake = enable;
     Ok(())
 }
 
@@ -647,8 +671,9 @@ pub fn begin_dispatch_irq(block: GpeBlockInfo, number: u32, kind: GpeDispatch) -
 
 /// ACPICA `acpi_ev_finish_gpe`, once the method or the notify handlers have
 /// run: clear a level GPE's status and turn the GPE on again if it still has a
-/// runtime enable. Does nothing for a GPE [`begin_dispatch_irq`] did not turn
-/// off.
+/// runtime enable, or, while only the wake GPEs are on, if it is one of those
+/// (`ACPI_GPE_CONDITIONAL_ENABLE`). Does nothing for a GPE
+/// [`begin_dispatch_irq`] did not turn off.
 ///
 /// `claimed` is false when nothing serves the GPE. It then loses its runtime
 /// enable and stays off, so that a pointless event does not keep firing, until
@@ -667,7 +692,12 @@ pub fn finish_dispatch(number: u32, claimed: bool) -> bool {
     if off {
         slot.runtime_enabled = false;
     }
-    let on = slot.runs() && !slot.masked && !slot.polled;
+    let wanted = if WAKE_ONLY.load(Ordering::Acquire) {
+        slot.wakes()
+    } else {
+        slot.runs()
+    };
+    let on = wanted && !slot.masked && !slot.polled;
     #[cfg(target_arch = "x86_64")]
     {
         let (status_port, enable_port, bit) = ports(descriptor, number);
@@ -701,9 +731,11 @@ pub fn in_wake_mask(number: u32) -> bool {
 }
 
 /// Write every enable byte of every valid FADT block from `mask(slot)`.
-/// `status` additionally clears every status byte first (W1C all ones).
-fn write_all_enables(clear_status: bool, mask: impl Fn(&Slot) -> bool) {
+/// `clear_status` clears every status byte first (W1C all ones). `wake_only`
+/// says that these are the wake GPEs.
+fn write_all_enables(clear_status: bool, wake_only: bool, mask: impl Fn(&Slot) -> bool) {
     let slots = CONTROL.lock();
+    WAKE_ONLY.store(wake_only, Ordering::Release);
     for candidate in [super::gpe0_block(), super::gpe1_block()]
         .into_iter()
         .flatten()
@@ -741,13 +773,13 @@ fn write_all_enables(clear_status: bool, mask: impl Fn(&Slot) -> bool) {
 /// byte (`acpi_hw_clear_gpe_block`). The software enables are kept, so
 /// [`enable_all_runtime_gpes`] can bring them back.
 pub fn disable_all_gpes() {
-    write_all_enables(true, |_| false);
+    write_all_enables(true, false, |_| false);
 }
 
 /// ACPICA `acpi_hw_enable_all_wakeup_gpes`: only the wake mask enabled
 /// (`acpi_hw_enable_wakeup_gpe_block`), right before SLP_EN.
 pub fn enable_all_wakeup_gpes() {
-    write_all_enables(false, Slot::wakes);
+    write_all_enables(false, true, Slot::wakes);
 }
 
 /// ACPICA `acpi_hw_enable_all_runtime_gpes` (`acpi_enable_all_runtime_gpes`):
@@ -755,7 +787,9 @@ pub fn enable_all_wakeup_gpes() {
 pub fn enable_all_runtime_gpes() {
     // `enable_for_run & ~mask_for_run`. One that its handler polls stays off
     // as well: that handler turns it on again.
-    write_all_enables(false, |slot| slot.runs() && !slot.masked && !slot.polled);
+    write_all_enables(false, false, |slot| {
+        slot.runs() && !slot.masked && !slot.polled
+    });
 }
 
 /// ACPICA `acpi_hw_clear_gpe_block` over every block.
@@ -778,6 +812,39 @@ pub fn clear_all_gpe_status() {
             let _ = byte;
         }
     }
+}
+
+/// ACPICA `acpi_any_gpe_status_set(skip)` (`acpi_hw_check_all_gpes`): whether a
+/// GPE other than `skip` is latched and on, and so can have raised the SCI.
+pub fn any_gpe_status_set(skip: Option<u32>) -> bool {
+    let _slots = CONTROL.lock();
+    #[cfg(target_arch = "x86_64")]
+    for candidate in [super::gpe0_block(), super::gpe1_block()]
+        .into_iter()
+        .flatten()
+    {
+        if !super::gpe_byte_ports_valid(candidate) {
+            continue;
+        }
+        let half = u64::from(candidate.byte_count / 2);
+        for byte in 0..half {
+            let status = candidate.address + byte;
+            // SAFETY: bounded by gpe_byte_ports_valid; reads have no side
+            // effects.
+            let mut active =
+                unsafe { read_port(status as u16) & read_port((status + half) as u16) };
+            let first = candidate.base_gsi + byte as u32 * 8;
+            if let Some(bit) = skip.and_then(|n| n.checked_sub(first)).filter(|&b| b < 8) {
+                active &= !(1 << bit);
+            }
+            if active != 0 {
+                return true;
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = skip;
+    false
 }
 
 /// Hard-IRQ read, atomics only. The platform SCI handler calls the power
@@ -917,6 +984,7 @@ pub unsafe fn __test_registers(
 impl Drop for TestGpeRegisters<'_> {
     fn drop(&mut self) {
         *CONTROL.lock() = self.slots;
+        WAKE_ONLY.store(false, Ordering::Release);
         *super::GPE0_BLOCK.lock() = self.blocks[0];
         *super::GPE1_BLOCK.lock() = self.blocks[1];
         ARMED[0].store(self.armed[0], Ordering::Release);

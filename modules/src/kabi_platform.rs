@@ -642,7 +642,14 @@ static NOTIFY_SHIMS: IrqSafeSpinLock<Vec<NotifyShimEntry>> = IrqSafeSpinLock::ne
 /// handlers (`aml/src/sync.rs:325`), so the gate's state lock is the
 /// only lock in play — and `call_in_module_context` drops it before
 /// entering module text.
+///
+/// A module is not told of a suspend. So it does not hear of a button that is
+/// pressed during one either, as that only wakes the system
+/// (`acpi_button_notify`: `if (button->suspended) return`).
 fn kabi_notify_shim(target: &str, value: u64) {
+    if narf_aml::buttons::suspended() && is_button(target) {
+        return;
+    }
     let entries: Vec<(u64, usize, u64)> = {
         let g = NOTIFY_SHIMS.lock();
         g.iter()
@@ -662,6 +669,15 @@ fn kabi_notify_shim(target: &str, value: u64) {
             0
         });
     }
+}
+
+/// Whether the device at `path` is an ACPI power or sleep button.
+fn is_button(path: &str) -> bool {
+    use narf_aml::buttons::{PNP0C0C_POWER, PNP0C0E_SLEEP};
+    narf_aml::device_hid(path)
+        .into_iter()
+        .chain(narf_aml::device_cids(path))
+        .any(|id| id == PNP0C0C_POWER || id == PNP0C0E_SLEEP)
 }
 
 /// Register a notify subscription for `owner`. `-EEXIST` when the

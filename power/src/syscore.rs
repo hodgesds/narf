@@ -8,8 +8,8 @@
 //!
 //! Syscore ops are the platform/system devices that must suspend
 //! after every regular device and resume before any of them:
-//! interrupt controllers, timekeeping, IOMMU. Both suspend cores
-//! (S3 and s2idle) run [`syscore_suspend`] after the platform
+//! interrupt controllers, timekeeping, IOMMU. The S3 suspend core
+//! runs [`syscore_suspend`] after the platform
 //! prepare and before the platform-off step, and
 //! [`syscore_resume`] on every exit from that point, before the
 //! device resume fan-out. That phase is what makes the
@@ -22,16 +22,15 @@
 //! suspended (reverse order) and reports the failure, so the
 //! caller unwinds devices with syscore back up.
 //!
-//! Registrants today: the IRQ wake window
-//! (`narf_interrupts::wake::set_suspend_window`, Linux
-//! `suspend_device_irqs` shape), and perf on the boot CPU
-//! (`narf_lib::perf::cpu_down`), registered from
-//! [`register_builtin_ops`]. Timekeeping and the IRQ mask
-//! snapshot stay hand-sequenced inside the platform steps for
-//! the reasons recorded there (AML may sleep and needs the
-//! clock; the s2idle latch clear must sit immediately before
-//! the park) — migrating them is the remainder, not a silent
-//! omission.
+//! Registrant today: perf on the boot CPU (`narf_lib::perf::cpu_down`),
+//! registered from [`register_builtin_ops`]. Timekeeping, the IOAPICs, the
+//! LAPIC and interrupt remapping stay hand-sequenced inside the platform
+//! steps (`suspend::enter_s3_prepared` and the wake hook) for the reasons
+//! recorded there (AML may sleep and needs the clock). Migrating them is
+//! the remainder, not a silent omission. The device interrupts are no
+//! syscore op: Linux turns them off earlier, before the devices' noirq
+//! suspend (`device_pm::set_platform_noirq`). Suspend-to-idle has no
+//! syscore phase, as in Linux; it tells perf itself (`s2idle`).
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -57,7 +56,7 @@ static SUSPENDED: AtomicBool = AtomicBool::new(false);
 
 /// Register syscore ops (Linux `register_syscore_ops`).
 /// Re-registering the same name replaces the entry in place,
-/// so initcall re-runs under the test harness stay idempotent.
+/// so a repeated registration stays idempotent.
 /// Returns false when the registry is full.
 pub fn register_syscore_ops(ops: SyscoreOps) -> bool {
     let mut registry = OPS.lock();
@@ -117,15 +116,6 @@ pub fn syscore_resume() {
     }
 }
 
-fn irq_wake_window_suspend() -> Result<(), i32> {
-    narf_interrupts::wake::set_suspend_window(true);
-    Ok(())
-}
-
-fn irq_wake_window_resume() {
-    narf_interrupts::wake::set_suspend_window(false);
-}
-
 /// The boot CPU leaves its perf counters, which a sleep state may clear, while
 /// it can still fold them. Its events only wait: nothing unplugs it.
 fn perf_suspend() -> Result<(), i32> {
@@ -140,11 +130,6 @@ fn perf_resume() {
 /// Register the built-in syscore ops. Called from the power
 /// initcalls; idempotent by name.
 pub fn register_builtin_ops() {
-    let _ = register_syscore_ops(SyscoreOps {
-        name: "irq-wake-window",
-        suspend: irq_wake_window_suspend,
-        resume: irq_wake_window_resume,
-    });
     let _ = register_syscore_ops(SyscoreOps {
         name: "perf",
         suspend: perf_suspend,

@@ -778,10 +778,13 @@ Flow of `suspend_async` and the s2idle equivalent (`suspend_frozen`):
    notifiers): the hwrng feeder finishes its read and starts no other.
    Hibernation does the same before its filesystem sync, and
    `software_resume` before it reads the image (`PM_RESTORE_PREPARE`).
-2. Freeze user tasks (`freeze_processes`). One that does not freeze aborts the
-   suspend: `SuspendError::Aborted`, with the failure at `SuspendStep::Freeze`.
-3. Prepare the `AsyncSystemPm` devices, then freeze the kernel threads
-   (`freeze_kernel_threads`).
+2. Freeze user tasks (`freeze_processes`), then the kernel's freezable work
+   (`freeze_kernel_threads`), as `suspend_freeze_processes` does. One that does
+   not freeze aborts the suspend: `SuspendError::Aborted`, with the failure at
+   `SuspendStep::Freeze`. Hibernation freezes in the same order.
+3. Prepare the `AsyncSystemPm` devices, and wait for the AML evaluations that
+   other tasks began meanwhile (`freezer::wait_for_aml`). A USB bus goes down
+   here, so writeback to a disk on it has to be finished.
 4. Suspend every device (`device_pm`, reverse registration order).
 5. Save the remaining CPU state, suspend the timekeeper and enter the
    low-power state (arch-specific). For S3 the wake sources' interrupts stay on
@@ -828,7 +831,7 @@ slots and firmware enters them in different modes:
   the boot CPU's speculation-control MSRs that
   `save_resume_context` saved (`narf_arch::x86_64::pm_msr`, Linux
   `msr_restore_context`; `arch/specification/cpu-security.md`,
-  "System sleep"), and only then runs the device resume hook.
+  "System sleep"), and only then runs the resume hook.
 - `FirmwareWakingVector` (+12): firmware enters it in real mode,
   at a sub-1 MiB address. The kernel copies a real-mode stub to
   phys 0x8000 (the AP trampoline page, dead after bring-up) and
@@ -1035,7 +1038,7 @@ above 0x3 left by one and set bit 0. Calls after function 0 use revision 0
 on AMD and 1 on Intel, and a function runs only if its mask lists it.
 
 Suspend-to-idle calls `prepare_late` after the device fan-out and the
-framebuffer blank, before the IRQ mask:
+framebuffer blank, before the other CPUs stop:
 - screen off;
 - LPS0 entry (on AMD the vendor entry comes before the Microsoft Modern
   Standby pair, on Intel after it);
@@ -1181,9 +1184,8 @@ claim/release handoff, so failed second claims and old host cleanup cannot
 erase another generation's observed wake.
 
 The SCI hard-IRQ path calls `note_gpe_irq` before deferring AML. It performs
-atomic recording and latches s2idle wake only for a currently leased GPE.
-Recorded leased-GPE evidence survives the park entry's generic-latch clear
-until terminal cleanup; SCI has already W1C-cleared its physical status and
+atomic recording and ends a suspend in progress only for a currently leased
+GPE. Recorded leased-GPE evidence stays until terminal cleanup; SCI has already W1C-cleared its physical status and
 must not be assumed to retrigger it. This adds no aarch64 wake route: fixed
 FADT byte-port GPE/SCI ownership is currently x86_64-only, and the existing
 aarch64 production s2idle gate remains closed. A route alone does not
@@ -1205,7 +1207,8 @@ pub fn suspend_to_idle(cap: &Cap<Power, Invoke>) -> Result<(), SuspendError>;
 pub async fn suspend_to_idle_async(cap: &Cap<Power, Invoke>) -> Result<(), SuspendError>;
 pub fn s2idle_supported() -> bool;   // the platform could park
 pub fn s2idle_available() -> bool;   // the state can be entered now
-pub fn note_wake_event(source: WakeSource);
+pub struct S2idleOps { pub prepare: fn(), pub wake: fn() -> bool, pub restore: fn() }
+pub fn s2idle_set_ops(ops: S2idleOps);
 pub fn enable_production_s2idle(cap: &Cap<Power, Invoke>) -> Result<bool, SuspendError>;
 ```
 
@@ -1216,20 +1219,55 @@ semantics differ: no `\_S3_` / FADT requirement (`s2idle_supported()` needs
 an arch park primitive plus a wake source deliverable under the park mask),
 no CPU context save or resume trampoline (the
 CPU never loses power — execution stays in the caller's frame), no TSC
-snapshot, no `\_PTS` / FACS / PM1 write. The platform step masks every IRQ
-vector except the wake allowlist (`wake_irq_allowlist()`: the vector the
-platform installed the ACPI SCI handler on, recorded in `narf_acpi` by the
-install path — not a FADT-derived value — plus every driver line armed with
-`narf_interrupts::wake::enable_irq_wake`, Linux's `IRQD_WAKEUP_ARMED` lines
-left enabled by `suspend_device_irqs`) and
-parks via `narf_arch::idle_halt_then_disable` until a wake source latches an
-event with `note_wake_event`, or an armed driver line fires inside the
-`narf_interrupts::wake::set_suspend_window` the park holds open
-(`wake_event_pending()` also reads `narf_interrupts::wake::wakeup_pending()`).
-A hard wakeup event (`narf_bus::wakeup::pm_wakeup_hard_event`) since the suspend
-began ends the park as well, so an RTC alarm that goes off while the devices
-suspend is not slept through. Both kinds of event interrupt the parked CPU if
-they arrive at another one (`s2idle_wake`).
+snapshot, no `\_PTS` / FACS / PM1 write.
+
+The order is `suspend_enter`'s: the devices' suspend and late suspend, the
+platform's `prepare`, the devices' noirq suspend, the LPS0 entry, the
+`pm_test` level `platform`, the loop, and all of it back in reverse
+(`device_pm::set_platform_noirq` puts `prepare` and `restore` between the late
+and the noirq phase). `pm_test` `devices` leaves the platform alone.
+LINUX-GAP: the devices' phases are one pass, so that level also runs their
+late and noirq suspend. LINUX-GAP: the other CPUs are stopped for the loop,
+where Linux keeps them online and idle.
+
+From the devices' noirq suspend to their noirq resume no device interrupt runs a
+handler (`narf_interrupts::wake::suspend_device_irqs`), and what arrives is
+delivered at `resume_device_irqs`, before any device's `resume_early`: the
+drivers wait for their interrupts in their resume, and a device that raises none
+before its last is served, such as the i8042, would stay silent otherwise. A line
+armed with `narf_interrupts::wake::enable_irq_wake`, the SCI among them, ends the
+sleep (`pm_system_wakeup`). The loop halts through
+`narf_arch::idle_halt_then_disable`, with the CPU's timers off
+(`timer_pump::tick_suspend`) as the clock stands still. A wakeup event at another
+CPU interrupts the parked one (`s2idle_wake`).
+
+S3 suspends the device interrupts at the same place and resumes them there on
+every way out, after a sleep and after an attempt that stopped before it. The SCI
+stays on (`set_no_suspend`; its vector is the one its handler was installed on,
+recorded in `narf_acpi`, not a FADT-derived value), since an event before the
+sleep must still end the suspend. The wake hook brings back only what
+`syscore_resume` does in Linux: the LAPIC, interrupt remapping, the IOAPICs and
+the clocks. The firmware leaves the sleep state, the other CPUs start, and then
+the devices resume, with their interrupts, in the thread that suspended them.
+
+`s2idle_loop` asks the platform's `wake` before each halt, with interrupts
+enabled and the clocks running; only the halt itself stands outside
+CLOCK_MONOTONIC. No task runs there, so `wake` does in place what the interrupt
+was about, and answers whether to wake up. The ACPI operations are the EC
+driver's (`drivers/` §3, `ec_s2idle.rs`). What they need of deferred work goes
+through `acpi_work`: `acpi_os_execute` queues work for a task of its own,
+except while the suspend path holds the work and runs it itself (`hold`,
+`run_queued`, `release`). An interrupt handler cannot allocate, so one with ACPI
+work of its own (the GPIO events of `_AEI`) marks it pending for its task and
+registers how to run it (`register_source`). The battery's check after a notification is such
+work, so a battery at its critical level or at its alarm ends the sleep. A
+suspend whose loop would start while a task that was stopped is inside an AML
+method aborts: the loop could not get that task's mutexes.
+
+A hard wakeup event (`narf_bus::wakeup::pm_wakeup_hard_event`, or
+`acpi_pm_wakeup_event` while ACPI events are handled for suspend-to-idle) at any
+time since the suspend began ends it, so an RTC alarm that goes off while the
+devices suspend is not slept through.
 
 A sleep state is offered only while it can be entered: `s2idle_available()` /
 `s3_available()`, that is supported and armed. LINUX-GAP: Linux always offers
@@ -1252,11 +1290,8 @@ sleeps. Suspend-to-idle has no step for `processors` and `core`. As in Linux's
 `request_sleep`, with a warning and `-EAGAIN`, which `suspend_stats` records.
 
 Platform scope: the s2idle park is x86_64-only today. No aarch64 wake source
-exists yet — the allowlist is empty there, so the park snapshot would mask
-every SPI (INTID 32..=255) while the wake latch's only setters are IRQ
-handlers, and a production park could never observe a wake event.
-`s2idle_supported()` therefore returns `false` on aarch64 until an aarch64
-wake source (allowlist entry plus a latching handler) lands (#868); the
+exists yet, so nothing could end the park there. `s2idle_supported()` therefore
+returns `false` on aarch64 until a wake line is armed there (#868); the
 `/sys/power/state` surface below inherits the gate, so `freeze` is neither
 listed nor accepted there. The park machinery itself is arch-neutral and
 stays exercised on aarch64 through the bounded test entry only.
@@ -1289,13 +1324,7 @@ capability model, since the writer holds no Power cap.
 
 As built: the hook is installed by the platform power-service
 composition (`drivers/platform`, Stage::Late, alongside the action
-executor), and the wake latch's production callers are the
-platform EC SCI funnel (`PlatformEvent` → the matching
-`WakeSource`, latched before the event fans out to subscribers),
-the CMOS RTC's alarm (in the SCI's handler itself, `drivers/` §3.13),
-the button drivers (power / sleep press), and the lid driver
-(open only — a close requests suspend through the service, it is
-not a wake source). With no composition installed the store keeps
+executor). With no composition installed the store keeps
 its fail-closed shape: a supported state's write is refused
 `ENODEV`, never silently dropped.
 
@@ -1310,7 +1339,9 @@ current state alone, `off`; a written `mem` becomes the `mem_sleep` choice;
 `reboot`, `suspend`, `test_resume`; `[disabled]` / `EPERM` without
 hibernation; `system::current_hibernation_mode` drives the S4 power-down:
 `suspend` restarts the secondary CPUs after the write and runs the
-`mem_sleep` suspend core inside the hibernation's claim, a wake drops the
+`mem_sleep` suspend core inside the hibernation's claim, with the async
+prepare bracket resumed from S4 and prepared again for that state (and for S4
+again if the suspend fails); a wake drops the
 image and a failure powers down as `platform`/`shutdown`, which stays the
 mode; `test_resume` reads the written image back through the resume path
 (`resume_from` with the CPUs already stopped) and restores it without a
@@ -1341,13 +1372,31 @@ offers `none freezer devices platform core`, and takes `processors` with more
 than one CPU online — the abort points of the S3 core; the s2idle core has
 those up to `platform` — waits 5 s at the level, unwinds and reports
 success; `pm_print_times` times device-PM callbacks, `pm_debug_messages`
-gates the PM core's extra console lines).
+gates the PM core's extra console lines), and `pm_trace` / `pm_trace_dev_match`
+(`pm_trace`).
+
+`pm_trace` (off by default; `drivers/base/power/trace.c`) leaves a trace of a
+suspend in the CMOS RTC's date and time, which a hard reset keeps. While it is
+on, each device callback of a suspend or resume writes a user part (0 before it,
+its error after it, modulo 16), a hash of the step (modulo 997) and a hash of
+the device's registered name (modulo 1009), in Linux's encoding; the devices
+then suspend one after the other. Suspend-to-idle adds steps of its own between
+the devices' suspend and resume, which Linux does not have: the platform's
+prepare and restore, the LPS0 entry and exit, the other CPUs, each wakeup check
+and each halt. The next boot prints `Magic number: user:step:device`, a
+`hash matches file:line` with the step's name for the line in `pm_trace.rs`, and
+the devices with the hash, which `pm_trace_dev_match` lists too. It has to start
+within three minutes of the hang. From the first trace to the end of the suspend
+the RTC is no clock: reading it is `EIO`, so no alarm can be set, and the
+persistent clock is absent. The driver of the CMOS RTC provides the clock
+(`pm_trace::init`); without one nothing is traced.
 
 ```rust
 pub fn mem_sleep::current() -> MemSleep;  pub fn mem_sleep::set(MemSleep) -> Result<(), ()>;
 pub fn suspend_stats::pm_report_hw_sleep_time(us: u64);  pub fn suspend_stats::pm_report_max_hw_sleep(us: u64);
 pub async fn pm_sync::pm_sleep_fs_sync() -> Result<(), ()>;  pub fn pm_sync::{sync_on_suspend_enabled, pm_async_enabled};
 pub fn pm_debug::{test_level, set_test_level, suspend_test, print_times, debug_messages};
+pub fn pm_trace::{enabled, rtc_valid}() -> bool;  pub fn pm_trace::init(time: &MagicTime, write: fn(&MagicTime));
 pub fn hibernate::snapshot::{image_size, reserved_size, set_image_size, set_reserved_size, image_target};
 pub fn narf_bus::wakeup_count::{pm_get_wakeup_count, pm_save_wakeup_count, pm_wakeup_pending};
 pub fn narf_bus::wakeup_count::{arm_wait, disarm_wait}(id: u64 /* , &Waker */);
@@ -2942,7 +2991,16 @@ device then rolls the hibernation back with the image consumed
 (`power_down`'s `swsusp_unmark`), any other failure powers off as
 `HIBERNATION_SHUTDOWN`. The restored image returns from step 4 with
 `Captured::Restored`. It frees its copy frames, runs `restore_all_devices`,
-thaws, consumes the image and returns `Ok(())`.
+consumes the image, thaws and returns `Ok(())`.
+
+Every way out of `hibernate` consumes the image once the asynchronous hooks have
+resumed and before the tasks thaw (`discard_image`): only then is a disk on a USB
+bus within reach again. The disk of a controller that lost its registers is a new
+one after the reset, so for up to 10 s the image file is also looked for by its
+locator on every registered device. Before the suspend of the `suspend` mode, as
+before any other sleep, the preparation of the drivers ends with a wait for AML
+evaluations (`freezer::wait_for_aml`); one that does not end powers the machine
+down instead.
 
 `software_resume` is Linux's `software_resume`: a late initcall, reading
 through the normal block and TPM drivers. It follows `narf.resume=<device>
@@ -2978,7 +3036,8 @@ virtual address (`set_resume_context_virt`), reloads the image's EFER, CR3,
 FS/GS bases, RSP, GDT, IDT, CR0 and CR4, and long-jumps back into
 `capture`. Nothing depends on the image's page table identity-mapping its
 text. The S3
-wake hook skips its device resume while `restoring_image()`. The wake
+wake hook brings back only the LAPIC and the CPU while `restoring_image()`.
+The wake
 continuation writes the image's saved speculation-control MSRs back first,
 as for S3: the CPU arrives holding the boot kernel's `IA32_SPEC_CTRL`,
 including the SSBD bit of whichever task that kernel was running.
@@ -3005,8 +3064,8 @@ own secondary CPUs before the jump, so none of them runs code the image
 overwrites.
 
 Every CPU leaves its perf counters before it loses them
-(`narf_lib::perf::cpu_down`): the boot CPU in the syscore phase of S3 and
-s2idle and around the capture and the jump of a hibernation, each secondary CPU
+(`narf_lib::perf::cpu_down`): the boot CPU in the syscore phase of S3,
+around the loop of s2idle and around the capture and the jump of a hibernation, each secondary CPU
 before it stops. `cpu_up` puts its events back on counters. For S3 and
 hibernation the secondary CPUs are unplugged, which ends the perf events of
 those CPUs as Linux's CPU hotplug does; s2idle, where Linux keeps them online,

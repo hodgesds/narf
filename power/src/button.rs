@@ -105,6 +105,15 @@ pub fn report_press_on(node: &DeviceNode) -> PressOutcome {
     PressOutcome::Delivered { readers }
 }
 
+/// `acpi_button_resume` of the power button: `KEY_WAKEUP` tells userspace that
+/// the system woke up.
+pub fn report_wakeup() {
+    if let Some(node) = input_device() {
+        evdev::dispatch_key_to_node(&node, evdev::key::KEY_WAKEUP, true);
+        evdev::dispatch_key_to_node(&node, evdev::key::KEY_WAKEUP, false);
+    }
+}
+
 /// The ACPI power-button notify path: report one press on the registered
 /// device (registering it first if the button fires before the initcall).
 pub fn report_power_button() -> PressOutcome {

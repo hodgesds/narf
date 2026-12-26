@@ -1684,6 +1684,73 @@ kernel_test_in!(
     phoenix_hang_watcher_times_out_jobs_and_takes_reset_requests
 );
 
+/// A system suspend waits for the job on the ring, and the one behind it stays
+/// queued until the resume. No hang or reset is looked after meanwhile. A
+/// suspend that ends too early or meets lost queues holds nothing.
+fn phoenix_suspend_drains_the_rings_and_holds_new_jobs() -> TestResult {
+    use crate::amdgpu_cs::Submitter as _;
+    use core::task::{Context, Waker};
+    const CARD: u32 = 0x9d31_0850;
+    const VA: u64 = 0xffff_8001_0009_0000;
+    let (engine, backend) = phoenix_engine(CARD, 60);
+    let (_gem, vm, _) = client_space(CARD, VA, 0x2000);
+    let health = Arc::new(Health::default());
+    let submit = || run(engine.submit(&vm, &gfx_submission(40, VA), &health, &[])).unwrap();
+    let running = submit();
+    run(engine.clone().drain(0));
+    assert_eq!(backend.emitted_count(Ring::Gfx), 2);
+
+    assert!(run(engine.hold(0)).is_none());
+    assert_eq!(engine.hold.load(Ordering::Acquire), OPEN);
+
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut hold = Box::pin(engine.hold(10_000));
+    assert!(hold.as_mut().poll(&mut cx).is_pending());
+    let queued = submit();
+    let mut drain = Box::pin(engine.clone().drain(0));
+    assert!(drain.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(backend.emitted_count(Ring::Gfx), 2);
+    // The hang watcher still looks after the job that is waited for.
+    assert!(!engine.held());
+    let mut watched = [None; RING_IDS];
+    assert_eq!(engine.check_hang(&mut watched, 5), Verdict::Healthy);
+    assert!(watched[0].is_some());
+
+    backend.complete(Ring::Gfx, 1);
+    crate::amdgpu_fence_navi22::notify_all();
+    let held = run(hold).unwrap();
+    assert!(engine.held() && held.intact() && engine.retired(running));
+    assert!(drain.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(backend.emitted_count(Ring::Gfx), 2);
+    assert!(!engine.signalled(queued));
+    engine.request_reset();
+    assert_eq!(engine.check_hang(&mut watched, 6), Verdict::Healthy);
+
+    drop(held);
+    run(drain);
+    assert_eq!(backend.emitted_count(Ring::Gfx), 3);
+    assert_eq!(engine.check_hang(&mut watched, 7), Verdict::Reset);
+    backend.complete(Ring::Gfx, 2);
+    crate::amdgpu_fence_navi22::notify_all();
+    assert!(engine.retired(queued));
+
+    // A reset that began behind the held rings is seen.
+    let held = run(engine.hold(0)).unwrap();
+    engine.jobs.lock().finish(FsError::Canceled);
+    assert!(!held.intact());
+    drop(held);
+    assert!(run(engine.hold(0)).is_none());
+    assert!(matches!(run(hold_for_suspend(0)), Err(FsError::Busy)));
+    Navi31Submitter::unregister(CARD);
+    // Withdrawn queues have no job to wait for.
+    assert!(matches!(run(hold_for_suspend(0)), Ok(None)));
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-suspend",
+    phoenix_suspend_drains_the_rings_and_holds_new_jobs
+);
+
 /// A published Phoenix submitter and its backend.
 fn phoenix_engine(card: u32, epoch: u64) -> (Arc<Navi31Submitter>, Arc<FixtureBackend>) {
     let gpu = crate::amdgpu_phoenix_client::tests::gpu();

@@ -743,9 +743,56 @@ pub unsafe fn set_gsi_masked(gsi: u32, masked: bool) -> bool {
 /// MADT IOAPIC mappings must be initialized and live, and the caller must
 /// own the decision to silence every line routed to `vector`.
 pub unsafe fn mask_entries_for_vector(vector: u8) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe { set_vector_masked(vector, true) }
+}
+
+/// [`mask_entries_for_vector`], or the reverse: set or clear the mask of every
+/// redirection entry that delivers `vector` (`mask_ioapic_irq`,
+/// `unmask_ioapic_irq`). Returns how many entries changed. A level-triggered
+/// line that is still asserted is delivered again once unmasked.
+///
+/// # Safety
+/// As [`mask_entries_for_vector`]; to unmask, the caller must have masked these
+/// lines itself.
+pub unsafe fn set_vector_masked(vector: u8, masked: bool) -> u32 {
+    let mut changed = 0;
+    // SAFETY: the caller's contract.
+    unsafe {
+        for_each_entry_of(vector, |base_phys, index, low| {
+            let new = if masked { low | MASKED } else { low & !MASKED };
+            if new != low {
+                write_reg_locked(base_phys, index, new);
+                changed += 1;
+            }
+        });
+    }
+    changed
+}
+
+/// Whether a redirection entry that delivers `vector` is level-triggered
+/// (`irq_settings_is_level`). False for a vector no IOAPIC delivers.
+///
+/// # Safety
+/// MADT IOAPIC mappings must be initialized and live.
+pub unsafe fn vector_is_level(vector: u8) -> bool {
+    let mut level = false;
+    // SAFETY: the caller's contract; nothing is written.
+    unsafe {
+        for_each_entry_of(vector, |_, _, low| level |= low & TRIGGER_LEVEL != 0);
+    }
+    level
+}
+
+/// Call `f` with the IOAPIC, the register index and the low dword of every
+/// redirection entry that delivers `vector`, under `IOAPIC_LOCK`.
+///
+/// # Safety
+/// MADT IOAPIC mappings must be initialized and live. `f` must not take
+/// `IOAPIC_LOCK`.
+unsafe fn for_each_entry_of(vector: u8, mut f: impl FnMut(u64, u32, u32)) {
     let mut ioapics = [crate::IoApic::default(); crate::MAX_IOAPICS];
     let n = crate::copy_ioapics(&mut ioapics);
-    let mut masked = 0;
     for io in &ioapics[..n] {
         // SAFETY: IOAPIC base comes from the validated MADT.
         let h = unsafe { probe(io.address as u64, io.gsi_base) };
@@ -753,18 +800,12 @@ pub unsafe fn mask_entries_for_vector(vector: u8) -> u32 {
         for gsi in h.gsi_base..=h.gsi_end {
             let index = IDX_IOREDTBL_BASE + 2 * (gsi - h.gsi_base);
             // SAFETY: in-range redirection entry, selector/window pair locked.
-            unsafe {
-                let low = read_reg_locked(h.base_phys, index);
-                if real_vector_locked(h.base_phys, gsi - h.gsi_base, low) == vector
-                    && low & MASKED == 0
-                {
-                    write_reg_locked(h.base_phys, index, low | MASKED);
-                    masked += 1;
-                }
+            let low = unsafe { read_reg_locked(h.base_phys, index) };
+            if real_vector_locked(h.base_phys, gsi - h.gsi_base, low) == vector {
+                f(h.base_phys, index, low);
             }
         }
     }
-    masked
 }
 
 /// Read the existing routing of a GSI without reprogramming it. Drivers use

@@ -277,13 +277,13 @@ impl ImageStore for MemImageStore {
 /// stores have different contracts, and a fixture that only models
 /// the permissive one cannot see alignment failures in the other.
 #[derive(Debug)]
-struct RamBlockDevice {
+pub(crate) struct RamBlockDevice {
     lba_size: u32,
     data: IrqSafeSpinLock<Vec<u8>>,
 }
 
 impl RamBlockDevice {
-    fn new(lba_size: u32, bytes: usize) -> Self {
+    pub(crate) fn new(lba_size: u32, bytes: usize) -> Self {
         Self {
             lba_size,
             data: IrqSafeSpinLock::new(alloc::vec![0u8; bytes]),

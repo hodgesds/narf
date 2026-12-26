@@ -4547,10 +4547,13 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             // narf_power queues an orderly kernel power-off that a
             // task-context worker runs (sync every filesystem, then
             // the device shutdown hooks). Never a power-off from the
-            // notifying context: it runs under the subscriber lock.
+            // notifying context: it runs under the subscriber lock. A press
+            // that ends a system sleep is not reported.
             #[cfg(target_arch = "x86_64")]
             narf_drivers_platform::ec::subscribe_platform_event(|event| {
-                if event == narf_drivers_platform::ec::PlatformEvent::PowerButton {
+                if event == narf_drivers_platform::ec::PlatformEvent::PowerButton
+                    && !narf_aml::buttons::suspended()
+                {
                     let _ = narf_power::button::report_power_button();
                 }
             });

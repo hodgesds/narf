@@ -144,6 +144,13 @@ layout), mask, then Multi-Message Enable and Enable last; it reads the whole
 capability back and fails unless it equals the snapshot. Drivers use it after
 a D3hot->D0 transition that kept the function owner (e.g. rtw89 WoW).
 
+The vectors of a multi-message function share one Mask Bits register. The bus
+layer keeps what each register holds (Linux `msi_desc::pci.msi_mask`) and
+changes it under one lock (`dev->msi_lock`): masking or unmasking a vector
+writes that value and never reads the register back. `restore_msi` writes it
+too, in place of the snapshot's mask, for a function whose vectors
+`activate_msi` set up. The vectors start unmasked.
+
 The bus layer keeps every mapped MSI-X table reachable (Linux
 `dev->msix_base` + the MSI descriptors): the first `MsixTable` access that
 maps the table BAR registers it by bus address; dropping the table forgets
@@ -1089,8 +1096,15 @@ pub fn wakeup::device_may_wakeup(device: impl Into<WakeupDevice>) -> bool;
 // wakeup sources and the power/wakeup* sysfs group:
 pub struct wakeup::WakeupStats { event_count, active_count, relax_count, expire_count,
     wakeup_count, active, total_time_ns, max_time_ns, last_time_ns, timer_expires_ns }
-pub enum wakeup::WakeupDevice { Bus(BusAddr), Platform(&'static str /* dev_name */) } // From<&BusDevice>
+pub enum wakeup::WakeupDevice { Bus(BusAddr), Platform(&'static str /* dev_name */),
+    Acpi(&'static str /* dev_name */), Usb(UsbName) }                                  // From<&BusDevice>
 pub fn wakeup::platform_device_init_wakeup(name: &'static str) -> Result<WakeupDevice, WakeupError>;
+pub fn wakeup::platform_device_set_wakeup_capable(name: &'static str) -> WakeupDevice; // no source yet
+// a USB device, by its place: bus, root port, route string. Displays as its dev_name (`1-2.3`).
+pub fn wakeup::UsbName::new(bus: u8, root_port: u8, route: u32) -> UsbName;
+// starts anew at each new device; `enable` counts only for a capable one
+pub fn wakeup::usb_device_init_wakeup(name: UsbName, capable: bool, enable: bool) -> WakeupDevice;
+pub fn wakeup::usb_device_remove_wakeup(name: UsbName);
 pub fn wakeup::pm_wakeup_event(device: impl Into<WakeupDevice>, msec: u32);
 pub fn wakeup::pm_wakeup_hard_event(device: impl Into<WakeupDevice>);
 pub fn wakeup::wakeup_stats(device: impl Into<WakeupDevice>) -> Option<WakeupStats>;
@@ -1134,8 +1148,11 @@ device capability's epoch; queries need none.
 A platform device (`WakeupDevice::Platform`) is on no bus, so the registry has
 no capability for it. The code that creates it calls
 `platform_device_init_wakeup`, which is `device_init_wakeup(dev, true)`, and
-after that only its `power/wakeup` file changes it. There are two:
-`alarmtimer.0.auto` (`power/` §3.3) and `rtc_cmos` (`drivers/` §3.13).
+after that only its `power/wakeup` file changes it.
+`platform_device_set_wakeup_capable` leaves it `disabled` until the file, or the
+driver, enables it. These are `alarmtimer.0.auto` (`power/` §3.3), `rtc_cmos`
+(`drivers/` §3.13), the ACPI buttons and lids (`drivers/` §3.16) and the PS/2
+ports `serio0` and `serio1` (`drivers/input/`).
 
 An attached source carries `struct wakeup_source`'s statistics, reset with
 the source. `pm_wakeup_event(dev, msec)` is `pm_wakeup_ws_event`: the event
@@ -1152,7 +1169,12 @@ Such an event ends a suspend only if userspace saved the event count before
 (`wakeup_count::pm_system_wakeup`): it counts in `pm_abort_suspend`, which
 `pm_wakeup_pending()` reads and `pm_wakeup_clear()` resets when a suspend begins,
 and calls the hook of `set_s2idle_wake`, which wakes the CPU that waits in
-suspend-to-idle.
+suspend-to-idle. An interrupt of a wake-armed line does the same
+(`pm_system_irq_wakeup`; `pm_wakeup_clear()` installs the hook in
+`narf_interrupts::wake`). `pm_system_cancel_wakeup()` takes one wakeup back.
+`acpi_pm_wakeup_event(name)` is a hard event only while `acpi_s2idle_wakeup()`
+is set, that is, while suspend-to-idle handles ACPI events
+(`set_acpi_s2idle_wakeup`).
 
 `wakeup_show` / `wakeup_store` are `power/wakeup`
 (`enabled` / `disabled`, an empty line or `-EINVAL` without the

@@ -6,7 +6,8 @@
 //! drivers/base/power/sysfs.c (through
 //! [`narf_power::runtime_pm_sysfs`]) plus drivers/usb/core/sysfs.c's
 //! `power_attr_group` (`autosuspend`, `level`, `connected_duration`,
-//! `active_duration`) and `persist`.
+//! `active_duration`) and `persist`, and the wakeup group: whether the device
+//! may wake the system from sleep ([`crate::system_sleep`]).
 //!
 //! NARF's USB runtime suspend is the supervisor's idle pass
 //! ([`crate::attach::idle_suspend_pass`]), which selectively suspends the
@@ -32,8 +33,8 @@
 //! Gaps against Linux (each `// LINUX-GAP` below): "auto" on a HID
 //! device behind a hub is recorded but the pass still leaves the
 //! device running; `persist` is recorded but NARF has no
-//! reset-resume across system sleep, which re-enumerates every
-//! device.
+//! reset-resume across system sleep: a device whose port lost its
+//! power is enumerated again.
 
 use alloc::format;
 use alloc::string::String;
@@ -41,8 +42,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI32, Ordering};
 
+use narf_bus::wakeup::{self, UsbName, WakeupDevice};
 use narf_filesystem::sysfs::{
-    get_or_create_child, kobject_add_attr, kobject_add_writable_attr, Kobject,
+    get_or_create_child, kobject_add_attr, kobject_add_writable_attr, pm_wakeup_attr_group, Kobject,
 };
 use narf_filesystem::FsError;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -50,6 +52,7 @@ use narf_power::runtime_pm::RpmStatus;
 use narf_power::runtime_pm_sysfs::{self, RpmSysfsState, RuntimePmSysfs};
 
 use crate::usbdev::UsbDev;
+use crate::xhci::PortSpeed;
 
 /// `usbcore.autosuspend`: the idle delay, in seconds, a newly attached
 /// device starts with (`usb_autosuspend_delay`). NARF's default is its
@@ -70,8 +73,13 @@ struct Entry {
     root_port: u8,
     /// Device slot (for remote-wakeup arming on root suspend).
     slot: u8,
-    /// Config `bmAttributes` remote-wakeup bit, when known.
+    /// The holder of the device's wakeup source.
+    name: UsbName,
+    /// The device can wake the host (`device_can_wakeup(&udev->dev)`): the
+    /// remote-wakeup bit of its config `bmAttributes`, without
+    /// `USB_QUIRK_IGNORE_REMOTE_WAKEUP`.
     remote_wakeup: bool,
+    super_speed: bool,
     /// Explicit `control` / `level` choice; `None` keeps NARF's default.
     runtime_auto: Option<bool>,
     delay_ms: i32,
@@ -126,8 +134,28 @@ fn key_of(dev: &UsbDev) -> (u8, u8, u64) {
     (dev.controller, dev.slot, dev.generation)
 }
 
+fn name_of(dev: &UsbDev) -> UsbName {
+    let ports = dev.devpath.split('.').map(|port| port.parse().unwrap_or(0));
+    UsbName::new(dev.busnum, ports)
+}
+
+/// `usbhid_start`: a boot keyboard may wake the system unless its
+/// `power/wakeup` says otherwise.
+fn is_boot_keyboard(dev: &UsbDev) -> bool {
+    dev.configs.first().is_some_and(|config| {
+        crate::usbdev::interfaces_of(config)
+            .iter()
+            .any(|i| (i.class, i.subclass, i.protocol) == (3, 1, 1))
+    })
+}
+
 fn entry(key: (u8, u8, u64)) -> Option<Entry> {
     DEVICES.lock().iter().find(|e| e.key == key).copied()
+}
+
+fn matching(which: impl Fn(&Entry) -> bool) -> Vec<Entry> {
+    let g = DEVICES.lock();
+    g.iter().filter(|e| which(e)).copied().collect()
 }
 
 fn update(key: (u8, u8, u64), f: impl FnOnce(&mut Entry)) -> Result<Entry, FsError> {
@@ -159,10 +187,13 @@ pub(crate) fn track(dev: &UsbDev) {
         hub_port,
         root_port: dev.root_port,
         slot: dev.slot,
-        remote_wakeup: dev
-            .configs
-            .first()
-            .is_some_and(|c| c.get(7).is_some_and(|a| a & 0x20 != 0)),
+        name: name_of(dev),
+        remote_wakeup: quirks & crate::usb_quirks::flags::IGNORE_REMOTE_WAKEUP == 0
+            && dev
+                .configs
+                .first()
+                .is_some_and(|c| c.get(7).is_some_and(|a| a & 0x20 != 0)),
+        super_speed: matches!(dev.speed, PortSpeed::Super | PortSpeed::SuperPlus),
         runtime_auto: None,
         delay_ms: AUTOSUSPEND_DELAY_S
             .load(Ordering::Relaxed)
@@ -177,6 +208,7 @@ pub(crate) fn track(dev: &UsbDev) {
         active_ns: 0,
         suspended_ns: 0,
     };
+    wakeup::usb_device_init_wakeup(e.name, e.remote_wakeup, is_boot_keyboard(dev));
     let mut g = DEVICES.lock();
     g.retain(|x| !(x.key.0 == e.key.0 && x.key.1 == e.key.1));
     g.push(e);
@@ -185,7 +217,14 @@ pub(crate) fn track(dev: &UsbDev) {
 /// Stop tracking `dev` (disconnect).
 pub(crate) fn forget(dev: &UsbDev) {
     let key = key_of(dev);
-    DEVICES.lock().retain(|e| e.key != key);
+    let gone = {
+        let mut g = DEVICES.lock();
+        let at = g.iter().position(|e| e.key == key);
+        at.map(|at| g.remove(at))
+    };
+    if let Some(gone) = gone {
+        wakeup::usb_device_remove_wakeup(gone.name);
+    }
 }
 
 /// The idle pass suspended (`true`) or resumed (`false`) port `port` of
@@ -283,6 +322,80 @@ pub(crate) fn note_root_port_suspend(controller: u8, root_port: u8, suspended: b
         e.suspended = suspended;
         e.since_ns = now;
     }
+}
+
+/// One device in a system sleep.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Sleeper {
+    pub(crate) slot: u8,
+    /// Parent hub slot and port, `None` on a root port.
+    pub(crate) hub_port: Option<(u8, u8)>,
+    pub(crate) root_port: u8,
+    pub(crate) super_speed: bool,
+    /// The device offers remote wakeup.
+    pub(crate) remote_wakeup: bool,
+}
+
+impl From<&Entry> for Sleeper {
+    fn from(e: &Entry) -> Self {
+        Self {
+            slot: e.slot,
+            hub_port: e.hub_port,
+            root_port: e.root_port,
+            super_speed: e.super_speed,
+            remote_wakeup: e.remote_wakeup,
+        }
+    }
+}
+
+/// The devices of `controller` that runtime PM has suspended, each hub before
+/// what is behind it.
+pub(crate) fn suspended_devices(controller: u8) -> Vec<Sleeper> {
+    let mut devices: Vec<Sleeper> = matching(|e| e.key.0 == controller && e.suspended)
+        .iter()
+        .map(Sleeper::from)
+        .collect();
+    devices.sort_by_key(|d| {
+        core::iter::successors(d.hub_port, |&(hub, _)| hub_port_of(controller, hub))
+            .take(5)
+            .count()
+    });
+    devices
+}
+
+/// The devices of `controller` that may wake the system (`device_may_wakeup`).
+pub(crate) fn wakeup_devices(controller: u8) -> Vec<Sleeper> {
+    matching(|e| e.key.0 == controller)
+        .iter()
+        .filter(|e| wakeup::device_may_wakeup(WakeupDevice::Usb(e.name)))
+        .map(Sleeper::from)
+        .collect()
+}
+
+/// `pm_wakeup_event` of `usb_port_resume`: the device on a root port, or on a
+/// hub's port, ended the sleep.
+fn device_woke(at: impl Fn(&Entry) -> bool) {
+    for e in matching(at) {
+        wakeup::pm_wakeup_event(WakeupDevice::Usb(e.name), 0);
+    }
+}
+
+pub(crate) fn root_port_woke(controller: u8, port: u8) {
+    device_woke(|e| e.key.0 == controller && e.hub_port.is_none() && e.root_port == port);
+}
+
+pub(crate) fn hub_port_woke(controller: u8, hub_slot: u8, port: u8) {
+    device_woke(|e| e.key.0 == controller && e.hub_port == Some((hub_slot, port)));
+}
+
+/// The hub slot and port that the device in `slot` sits on; `None` on a
+/// root port.
+pub(crate) fn hub_port_of(controller: u8, slot: u8) -> Option<(u8, u8)> {
+    DEVICES
+        .lock()
+        .iter()
+        .find(|e| (e.key.0, e.slot) == (controller, slot))
+        .and_then(|e| e.hub_port)
 }
 
 /// Resume every suspended device of `xhci` whose policy no longer allows
@@ -406,6 +519,10 @@ pub(crate) fn publish_device(k: &Arc<Kobject>, dev: &Arc<UsbDev>) {
         );
     }
     let key = key_of(dev);
+    // wakeup_sysfs_add: only a device that can wake has the files.
+    if let Some(e) = entry(key).filter(|e| e.remote_wakeup) {
+        pm_wakeup_attr_group(k, WakeupDevice::Usb(e.name), true);
+    }
     // autosuspend_show / autosuspend_store: the delay in whole seconds.
     {
         let dev = dev.clone();
@@ -486,5 +603,8 @@ pub fn __note_port_suspend_for_test(controller: u8, hub_slot: u8, port: u8, susp
 
 #[doc(hidden)]
 pub fn __reset_for_test() {
-    DEVICES.lock().clear();
+    let gone = core::mem::take(&mut *DEVICES.lock());
+    for e in gone {
+        wakeup::usb_device_remove_wakeup(e.name);
+    }
 }

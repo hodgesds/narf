@@ -247,6 +247,25 @@ kernel_test_in!(
     phoenix_cursor_framebuffer_creation_is_independent_of_scanout
 );
 
+/// The owner of the fixture's pipe 2, showing the console.
+fn pipe(gpu: &AmdGpu, cap: Cap<BusDeviceCap, Write>, card: u32) -> Display {
+    Display {
+        meta: Meta {
+            generation: 999,
+            card,
+            fb: GenericFb::new(0x90000000, 64, 16, 256, 32),
+            boot_mc: 0x8000002000,
+        },
+        // SAFETY: exclusively owned inert register fixture, no hardware fetches it.
+        flip: unsafe { Flip::new_phoenix(gpu, cap, 2) }.unwrap(),
+        // SAFETY: same inert pipe, already modeled as enabled by fixture().
+        hubp: unsafe { Hubp::adopt_phoenix(gpu, cap, 2) }.unwrap(),
+        shown: None,
+        pending: Vec::new(),
+        number: 0,
+        flight: None,
+    }
+}
 /// Real pinned buffers and an owned pipe over inert registers. The pipe shows
 /// `buffers[0]`.
 struct Scanout {
@@ -304,25 +323,8 @@ impl Scanout {
         words[Self::CNTL] |= Self::NO_OUTSTANDING;
         let cap =
             Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
-        // SAFETY: exclusively owned inert register fixture, no hardware fetches it.
-        let flip = unsafe { Flip::new_phoenix(&gpu, cap, 2) }.unwrap();
-        // SAFETY: same inert pipe, already modeled as enabled by fixture().
-        let hubp = unsafe { Hubp::adopt_phoenix(&gpu, cap, 2) }.unwrap();
         let mut scanout = Self {
-            display: Display {
-                meta: Meta {
-                    generation: 999,
-                    card,
-                    fb: GenericFb::new(0x90000000, 64, 16, 256, 32),
-                    boot_mc: 0x8000002000,
-                },
-                flip,
-                hubp,
-                shown: None,
-                pending: Vec::new(),
-                number: 0,
-                flight: None,
-            },
+            display: pipe(&gpu, cap, card),
             words,
             cap,
             buffers,
@@ -647,6 +649,111 @@ fn phoenix_stopped_display_lets_go_of_the_workers_frame() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/phoenix-kms",
     phoenix_stopped_display_lets_go_of_the_workers_frame
+);
+
+/// A system suspend turns the pipe dark only after the flip in flight has
+/// landed, and its event is sent.
+fn phoenix_suspend_waits_for_the_flip_in_flight() -> TestResult {
+    use core::{
+        future::Future,
+        task::{Context, Waker},
+    };
+    let mut s = Scanout::new(0xfefe_1908);
+    let ticket = reserve();
+    let work = show(s.surface(1, Some(ticket)));
+    assert_eq!(s.apply(work, false), Ok(()));
+    let address = s.pin(1).address();
+    {
+        let mut dark = core::pin::pin!(s.display.darken());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(dark.as_mut().poll(&mut cx).is_pending());
+        assert!(s.words[Scanout::CNTL] & 1 == 0 && !completed(ticket));
+        s.words[Scanout::IN_USE] = address as u32;
+        s.words[Scanout::IN_USE + 1] = (address >> 32) as u32;
+        assert_eq!(narf_scheduler::block_on_spin(dark), Ok(()));
+    }
+    assert!(s.blanked() && completed(ticket));
+    assert_eq!(s.pinned(), [false, true, false]);
+    // The resume lights the same picture again.
+    let on = Work {
+        on: true,
+        surface: None,
+    };
+    assert_eq!(s.apply(on, false), Ok(()));
+    assert!(!s.blanked());
+    assert_eq!(s.pinned(), [false, true, false]);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-suspend",
+    phoenix_suspend_waits_for_the_flip_in_flight
+);
+
+/// While the system sleeps no commit and no vblank query reaches the pipe. The
+/// resume asks for the picture, and the vblank count goes on where it was.
+fn phoenix_suspended_display_is_left_alone_until_the_resume() -> TestResult {
+    if active() || META.lock().is_some() {
+        return TestResult::Skip("a native display runs");
+    }
+    struct Stopped;
+    impl Drop for Stopped {
+        fn drop(&mut self) {
+            STATE.store(OFF, Ordering::Release);
+            SUSPENDED.store(false, Ordering::Release);
+            narf_scheduler::block_on_spin(OWNER.lock()).current = None;
+            *CLOCK.lock() = None;
+            *MAILBOX.lock() = Mailbox::new();
+        }
+    }
+    let run = |future| narf_scheduler::block_on_spin(future);
+    assert!(matches!(run(suspend()), Ok(None)), "nothing to suspend");
+    let (gpu, mut words, _, _) = fixture();
+    words[Scanout::CNTL] |= Scanout::NO_OUTSTANDING;
+    let frames = 0x34c0 + 0x1b4c + 2 * 0x80;
+    let _stopped = Stopped;
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+    narf_scheduler::block_on_spin(OWNER.lock()).current = Some(pipe(&gpu, cap, 0xfefe_1909));
+    // Only the test applies work.
+    MAILBOX.lock().working = true;
+    STATE.store(RUNNING, Ordering::Release);
+    words[frames] = 7;
+    let before = vblank(CRTC).unwrap();
+
+    let suspended = run(suspend()).unwrap().unwrap();
+    assert!(!running() && active());
+    assert_eq!(words[Scanout::CNTL] & 1, 1);
+    assert!(vblank(CRTC).is_none());
+    assert!(MAILBOX.lock().has_work());
+
+    // The frame counter went on during the sleep.
+    words[frames] = 50_007;
+    drop(suspended);
+    assert!(running());
+    let work = MAILBOX.lock().take().unwrap();
+    assert!(work.on && work.surface.is_none());
+    assert_eq!(vblank(CRTC).unwrap().count, before.count);
+    words[frames] = 50_008;
+    assert_eq!(vblank(CRTC).unwrap().count, before.count + 1);
+
+    // A GPU reset that begins behind the suspend keeps the pipe when the
+    // suspend is undone, and its end does not end a suspend.
+    let suspended = run(suspend()).unwrap().unwrap();
+    STATE.store(PAUSED, Ordering::Release);
+    drop(suspended);
+    assert!(!running(), "the resume took the pipe from the reset");
+    STATE.store(RUNNING, Ordering::Release);
+    assert!(running());
+    let suspended = run(suspend()).unwrap().unwrap();
+    STATE.store(PAUSED, Ordering::Release);
+    resume();
+    assert!(!running(), "the reset lit a suspended display");
+    drop(suspended);
+    assert!(running());
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-suspend",
+    phoenix_suspended_display_is_left_alone_until_the_resume
 );
 
 /// `hubp2_set_blank_regs` logs requests that do not retire and blanks anyway.

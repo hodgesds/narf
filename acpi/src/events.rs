@@ -426,6 +426,20 @@ pub fn fixed_events_fired(status: u16, enable: u16) -> u8 {
     fired
 }
 
+/// Whether any fixed event has both its status and its enable bit set.
+fn any_fixed_event_active(status: u16, enable: u16) -> bool {
+    FIXED_EVENT_BITS
+        .iter()
+        .any(|&(sts, en)| status & sts != 0 && enable & en != 0)
+}
+
+/// ACPICA `acpi_any_fixed_event_status_set`: a fixed event is latched and on,
+/// and so can have raised the SCI.
+#[cfg(target_arch = "x86_64")]
+pub fn any_fixed_event_status_set() -> bool {
+    any_fixed_event_active(super::pm1_status_read(), pm1_enable_read())
+}
+
 /// What one SCI's fixed-event pass found.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct FixedEventPass {
@@ -502,6 +516,14 @@ fn smoke_acpi_event_counters() -> narf_kernel_test::TestResult {
         || fixed_events_fired(PM1_STS_GBL, 0) != 0
     {
         return TestResult::Fail("fixed-event detection rules");
+    }
+    // acpi_any_fixed_event_status_set needs both bits for every event: an RTC
+    // alarm nobody armed does not wake the system.
+    if any_fixed_event_active(all, 0)
+        || any_fixed_event_active(PM1_STS_RTC, PM1_EN_PWRBTN)
+        || !any_fixed_event_active(PM1_STS_PWRBTN, PM1_EN_PWRBTN)
+    {
+        return TestResult::Fail("a fixed event wakes only when it is latched and on");
     }
     let saved = num_gpes();
     let before = (

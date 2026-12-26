@@ -48,6 +48,9 @@ use narf_input::{
 extern crate alloc;
 use alloc::sync::Arc;
 
+use crate::i8042_pm;
+use narf_power::device_pm::{DevicePmError, DevicePmOps};
+
 /// PS/2 keyboard reply bytes (post-command).
 const KBD_ACK: u8 = 0xFA;
 const KBD_BAT_OK: u8 = 0xAA;
@@ -477,9 +480,10 @@ pub unsafe fn init() -> Result<(), InitError> {
 // covered by the same "i8042" entry because both channels share
 // the one controller.
 //
-// Suspend: disable both channels (so no IRQ-1/IRQ-12 bytes arrive
-// while the machine sleeps) + drain the output buffer — mirrors
-// `init()` steps 1-2.
+// Suspend: where the firmware takes over (S3, S4), disable both
+// channels + drain the output buffer, mirrors `init()` steps 1-2. In
+// suspend-to-idle the keyboard's stays on, so that a key can wake the
+// system ([`crate::i8042_pm`]), and the mouse's if it may wake it too.
 // Resume: drop stale decode state (a partial scancode frame can
 // never complete — the keyboard is reset below), park any
 // in-flight LED exchange (its ACK will never arrive post-reset),
@@ -487,45 +491,96 @@ pub unsafe fn init() -> Result<(), InitError> {
 // channel re-enable (enable + config + reset + scanning) and the
 // mouse channel re-enable. IRQ routing is NOT
 // redone here: the platform resume path restores IRQ masks /
-// IOAPIC routing (`power/src/suspend.rs::restore_irq_masks`).
+// IOAPIC routing. In suspend-to-idle the interrupts are back before
+// the resume runs (`narf_interrupts::wake::resume_device_irqs`).
 // The evdev nodes are NOT re-registered: they survive suspend.
 //
 // The handlers run under the device-PM contract (boot CPU, other
 // CPUs quiesced, interrupts gated), which supplies the exclusive
 // port ownership `init()` requires from its caller.
 
-/// device-PM suspend hook: quiesce both PS/2 channels.
-pub(crate) fn pm_suspend() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
+/// `i8042_pm_suspend`: hand the controller to the firmware, if that takes over,
+/// and arm the interrupt of each port that may wake the system.
+pub(crate) fn pm_suspend() -> Result<(), DevicePmError> {
     if !STATE.initialized.load(Ordering::Acquire) && !crate::i8042_mouse::is_initialized() {
         return Ok(());
     }
-    suspend_channels();
+    i8042_pm::set_suspended();
     // The release of a key that is down now may never come.
     ROUTER.release_keys();
-    // Arm the AUX wake vector (issue #2840): Linux
-    // `i8042_pm_suspend` arms `enable_irq_wake(irq)` for every
-    // port whose device may wake. The keyboard port is out of
-    // scope here (atkbd wakeup is its own item).
-    crate::i8042_mouse::arm_wake_for_suspend();
+    i8042_pm::KBD.arm_wake();
+    i8042_pm::AUX.arm_wake();
+    if !narf_power::suspend::pm_suspend_no_platform() {
+        suspend_channels();
+    } else if !i8042_pm::AUX.wake_armed() {
+        // The controller holds one byte for both ports. One of the mouse's
+        // that nobody fetches would keep every key from arriving. LINUX-GAP:
+        // Linux leaves the port on.
+        disable_aux_channel();
+    }
     Ok(())
 }
 
-/// device-PM resume hook: re-scan + re-enable both channels.
-pub(crate) fn pm_resume() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
+/// `i8042_pm_resume_noirq`: take the byte that woke the system. The interrupt
+/// that brought it ran no handler, and an edge line does not come again.
+pub(crate) fn pm_resume_noirq() {
+    if narf_power::suspend::pm_suspend_no_platform()
+        && (STATE.initialized.load(Ordering::Acquire) || crate::i8042_mouse::is_initialized())
+    {
+        let _port = PORT_LOCK.lock();
+        i8042_pm::drop_bytes_locked();
+    }
+}
+
+/// `i8042_pm_resume` and the ports' `serio_resume`: re-scan + re-enable both
+/// channels.
+pub(crate) fn pm_resume() -> Result<(), DevicePmError> {
     // Disarm first, as Linux `i8042_pm_resume` disables the wake
     // IRQs before the controller resume — including on the
     // early-return path below, so a keyboard bring-up failure
-    // cannot leave the AUX wake depth armed (issue #2840).
-    crate::i8042_mouse::disarm_wake_after_resume();
+    // cannot leave a wake depth armed (issue #2840).
+    i8042_pm::KBD.disarm_wake();
+    i8042_pm::AUX.disarm_wake();
+    i8042_pm::set_resuming();
+    let result = resume_channels();
+    i8042_pm::set_active();
+    // A byte that came while the resume had the port raised its interrupt in
+    // vain, and none follows while it is still there, for either port.
+    if STATE.initialized.load(Ordering::Acquire) || crate::i8042_mouse::is_initialized() {
+        poll();
+    }
+    result
+}
+
+/// The part of [`pm_resume`] that talks to the devices. The interrupt handlers
+/// leave the ports alone meanwhile.
+fn resume_channels() -> Result<(), DevicePmError> {
     resume_decode_state();
     if STATE.initialized.load(Ordering::Acquire) {
         if enable_keyboard_channel().is_err() {
-            return Err(narf_power::device_pm::DeviceSuspendError::DriverError);
+            return Err(DevicePmError::DriverError);
         }
         redrive_desired_leds();
     }
     crate::i8042_mouse::resume();
     Ok(())
+}
+
+/// `i8042_pm_ops`.
+#[derive(Debug)]
+struct I8042Pm;
+
+impl DevicePmOps for I8042Pm {
+    fn suspend(&self) -> Result<(), DevicePmError> {
+        pm_suspend()
+    }
+    fn resume_noirq(&self) -> Result<(), DevicePmError> {
+        pm_resume_noirq();
+        Ok(())
+    }
+    fn resume(&self) -> Result<(), DevicePmError> {
+        pm_resume()
+    }
 }
 
 /// The keyboard reset cleared its LED state; re-drive the desired
@@ -559,8 +614,13 @@ fn suspend_channels() {
     unsafe {
         outb(PS2_CMD, CMD_DISABLE_KBD);
     }
+    disable_aux_channel();
+}
+
+/// The AUX half of [`suspend_channels`].
+fn disable_aux_channel() {
     let _ = wait_input_clear_ms(CONFIG_WAIT_MS);
-    // SAFETY: same.
+    // SAFETY: as in `suspend_channels`.
     unsafe {
         outb(PS2_CMD, CMD_DISABLE_AUX);
     }
@@ -589,7 +649,7 @@ fn resume_decode_state() {
 /// registry. Called once from `register_i8042_initcalls` after
 /// keyboard init succeeds; idempotent on the name.
 pub fn register_device_pm() {
-    narf_power::device_pm::register_device_pm("i8042", pm_suspend, pm_resume);
+    narf_power::device_pm::register_device_pm_ops("i8042", Arc::new(I8042Pm));
 }
 
 /// Return the evdev `DeviceNode` for the i8042 keyboard if registered.
@@ -1168,6 +1228,9 @@ fn process_byte(byte: u8) {
 /// IRQ context only.
 pub unsafe fn on_irq1() {
     let port = PORT_LOCK.lock();
+    if i8042_pm::interrupt_locked() {
+        return;
+    }
     // `i8042_interrupt`: an interrupt whose byte another reader (`poll`
     // on another CPU) already took carries no data.
     let Some((status, byte)) = read_byte_locked() else {
@@ -1175,9 +1238,11 @@ pub unsafe fn on_irq1() {
     };
     if status & STATUS_AUX_DATA != 0 {
         drop(port);
+        i8042_pm::AUX.wakeup_event();
         crate::i8042_mouse::feed_aux_byte(byte);
         return;
     }
+    i8042_pm::KBD.wakeup_event();
     keyboard_byte(byte);
 }
 

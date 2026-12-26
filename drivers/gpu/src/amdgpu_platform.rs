@@ -1911,7 +1911,7 @@ pub(crate) enum GraphicsPm {
     Stopped,
     /// Suspend-to-idle without s0ix: graphics and the display are left
     /// running through the park, and the PSP keeps its TMR, as Linux's
-    /// amdgpu does when `amdgpu_acpi_is_s0ix_active` is false.
+    /// amdgpu does when `amdgpu_acpi_is_s0ix_active` is false ([`LEFT_ON`]).
     Idle,
     /// Prepared for hibernation: as `Quiesced`, with every unpinned client
     /// buffer moved out of the carve-out.
@@ -2058,10 +2058,112 @@ async fn prepare_graphics_idle() {
         return;
     }
     display.graphics_pm = GraphicsPm::Idle;
+    *LEFT_ON.lock() = Some(LeftOn::default());
     let _ = writeln!(
         narf_console::Writer,
         "amdgpu: raphael s2idle without s0ix ({why:?}): graphics and display stay up"
     );
+}
+/// A GPU that a suspend-to-idle leaves powered, and what is held back on it
+/// until the resume. The synchronous phase then has nothing to do. The fields
+/// drop in the order of the resume: jobs, picture, sink discovery.
+#[derive(Default)]
+struct LeftOn {
+    jobs: Option<crate::amdgpu_gfx11_submit::Held>,
+    _display: Option<crate::amdgpu_phoenix_kms::Suspended>,
+    _scans: Option<crate::amdgpu_usbc::ScansHeld>,
+}
+static LEFT_ON: narf_lib::sync::IrqSafeSpinLock<Option<LeftOn>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
+/// How the synchronous suspend answers for a GPU that stays powered: `None` if
+/// this GPU is not left on, else whether the suspend may go on. It may not
+/// after a GPU reset began behind the held rings.
+pub(crate) fn left_on() -> Option<bool> {
+    LEFT_ON.lock().as_ref().map(|left| {
+        left.jobs
+            .as_ref()
+            .is_none_or(crate::amdgpu_gfx11_submit::Held::intact)
+    })
+}
+/// How long a suspend waits for a sink discovery that has begun.
+const SCAN_END_MS: u64 = 5_000; // linux: n/a (NARF policy)
+/// Phoenix's suspend-to-idle. The GPU stays powered, but nothing runs on it
+/// and nothing reaches it until the resume:
+/// - sink discovery is held back (`amdgpu_dm_hpd_rx_irq_work_suspend`);
+/// - the rings are empty and new jobs stay queued;
+/// - the last flip has landed and the pipe is dark, with its mode and link as
+///   they were;
+/// - a delayed GFXOFF allow is delivered now (`amdgpu_device_prepare`), so GFX
+///   powers itself down before the park.
+///
+/// LINUX-GAP: Linux takes its s0ix path here (`amdgpu_acpi_is_s0ix_active`),
+/// which also turns the panel off and stops DCN, IH, the GC hub and the
+/// doorbells. The SoC enters S0i3 only after that. With the display engine on
+/// it stays in S0, so this suspend saves less power.
+async fn prepare_phoenix_idle() -> Result<(), narf_power::device_pm::DevicePmError> {
+    use core::fmt::Write as _;
+    use narf_power::device_pm::DevicePmError;
+    let refused = |what: &str| {
+        let _ = writeln!(
+            narf_console::Writer,
+            "amdgpu: phoenix suspend refused: {what}"
+        );
+        DevicePmError::Busy
+    };
+    // A bring-up that still runs publishes its queues and its display first,
+    // or they would run through the sleep.
+    drop(graphics_owner().await);
+    // An early return drops what is held already, which undoes it.
+    let scans = crate::amdgpu_usbc::hold_scans(SCAN_END_MS)
+        .await
+        .ok_or_else(|| refused("sink discovery still runs"))?;
+    let jobs = crate::amdgpu_gfx11_submit::hold_for_suspend(RING_DRAIN_MS)
+        .await
+        .map_err(|_| refused("the rings are still busy"))?;
+    let picture = crate::amdgpu_phoenix_kms::suspend()
+        .await
+        .map_err(|_| refused("the display does not turn dark"))?;
+    if let Some(boot) = graphics_owner().await.get_phoenix() {
+        if let Err(error) = boot.flush_gfx_off().await {
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: phoenix GFXOFF flush {error:?}"
+            );
+        }
+    }
+    *LEFT_ON.lock() = Some(LeftOn {
+        jobs,
+        _display: picture,
+        _scans: Some(scans),
+    });
+    let _ = writeln!(
+        narf_console::Writer,
+        "amdgpu: phoenix s2idle without s0ix: graphics and display stay powered"
+    );
+    Ok(())
+}
+/// The async system-PM phase of the native Phoenix owner. There is none for S3
+/// and S4: the synchronous [`suspend`] refuses those.
+struct PhoenixSystemPm;
+impl narf_power::system_pm::AsyncSystemPm for PhoenixSystemPm {
+    fn prepare_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {
+        alloc::boxed::Box::pin(core::future::ready(Ok(())))
+    }
+    fn prepare_suspend_target<'a>(
+        &'a self,
+        target: narf_power::system_pm::SystemSleepState,
+    ) -> narf_power::system_pm::SystemPmFuture<'a> {
+        if target != narf_power::system_pm::SystemSleepState::S0Idle {
+            return self.prepare_suspend();
+        }
+        alloc::boxed::Box::pin(prepare_phoenix_idle())
+    }
+    fn resume_from_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {
+        // Dropped without the lock: that starts the work held back.
+        let left = LEFT_ON.lock().take();
+        drop(left);
+        alloc::boxed::Box::pin(core::future::ready(Ok(())))
+    }
 }
 /// The async half of Linux's s0ix suspend (`amdgpu_device_suspend` with
 /// `in_s0ix`):
@@ -2249,6 +2351,7 @@ async fn resume_graphics() {
     let work = resume_work(display.graphics_pm);
     if work == ResumeWork::Nothing {
         // A suspend-to-idle left everything running.
+        *LEFT_ON.lock() = None;
         display.graphics_pm = GraphicsPm::Running;
         return;
     }
@@ -2464,7 +2567,8 @@ fn serve_clients(graphics: &mut crate::amdgpu_raphael_boot::ColdBoot) {
     );
 }
 /// Publish the native Phoenix submitter after fresh preamble/frame proofs.
-/// S3/s0ix remain unavailable. GFX is gated afterwards, clients or not
+/// Suspend-to-idle leaves it powered ([`prepare_phoenix_idle`]); S3 and s0ix
+/// remain unavailable. GFX is gated afterwards, clients or not
 /// ([`gate_graphics_phoenix`]).
 async fn serve_clients_phoenix(
     graphics: &mut crate::amdgpu_phoenix_boot::PhoenixColdBoot,
@@ -3339,6 +3443,13 @@ pub(crate) fn start() -> bool {
     // drm_dp_aux_register), with the display owner released.
     crate::amdgpu_dm_aux::install_apu();
     crate::amdgpu_usbc::observe_connectors();
+    let family = crate::amdgpu::with_controller(|gpu| gpu.chip.family);
+    if family == Some(crate::amdgpu::Family::Phoenix) {
+        narf_power::system_pm::register_async_system_pm(
+            "amdgpu-phoenix-graphics",
+            alloc::sync::Arc::new(PhoenixSystemPm),
+        );
+    }
     narf_scheduler::spawn(async {
         {
             let mut guard = DISPLAY.lock().await;
@@ -3472,6 +3583,7 @@ pub(crate) fn start() -> bool {
                     Err(error) => {
                         use core::fmt::Write as _;
                         crate::amdgpu_usbc::publish_sinks(Vec::new());
+                        crate::amdgpu_usbc::abandon_cycle();
                         let _ = writeln!(
                             narf_console::Writer,
                             "amdgpu-usbc: owned DMUB discovery failed: {error:?}"
@@ -3487,8 +3599,9 @@ pub(crate) fn start() -> bool {
     true
 }
 
-/// Synchronous PM bridge. No IRQ-safe lock is held and the polled hardware
-/// futures depend only on device completion/time, never another executor task.
+/// Synchronous PM bridge, not called for a GPU that is [`left_on`]. No IRQ-safe
+/// lock is held and the polled hardware futures depend only on device
+/// completion/time, never another executor task.
 pub(crate) fn suspend() -> bool {
     let Some(mut guard) = DISPLAY.try_lock() else {
         return false;
@@ -3496,8 +3609,9 @@ pub(crate) fn suspend() -> bool {
     let Some(display) = guard.as_mut() else {
         return true;
     };
-    // Phoenix has no S3/s0ix queue/scanout resume owner. Refuse before
-    // touching its stream, firmware or client admission.
+    // Phoenix has no S3/S4 queue/scanout resume owner, and its suspend-to-idle
+    // needs the async phase ([`left_on`]). Refuse before touching its stream,
+    // firmware or client admission.
     if display
         .graphics_phoenix
         .as_ref()
@@ -3515,10 +3629,6 @@ pub(crate) fn suspend() -> bool {
         graphics_pm,
         ..
     } = display;
-    if *graphics_pm == GraphicsPm::Idle {
-        // s2idle without s0ix: Linux suspends nothing, the display included.
-        return true;
-    }
     // Stop the stream before the firmware: a pipe left fetching across a GPU
     // suspend would read scanout memory the resume path has not re-established.
     // The stream itself is kept, with the mode it was validated for, so resume
@@ -3600,10 +3710,6 @@ pub(crate) fn resume() -> bool {
         hdmi_detector,
         ..
     } = display;
-    if *graphics_pm == GraphicsPm::Idle {
-        // Nothing was suspended (see `prepare_graphics_idle`).
-        return true;
-    }
     if let Some(power) = display_power.as_mut() {
         if narf_scheduler::block_on_spin(power.enable()).is_err() {
             return false;
@@ -3869,6 +3975,44 @@ mod tests {
     kernel_test_in!(
         "drivers/gpu/raphael-reset",
         raphael_s3_resume_work_follows_the_suspend_state
+    );
+    /// Phoenix's suspend-to-idle leaves the GPU on and succeeds. The resume,
+    /// also the one of a suspend that a later device refused, lets the work go
+    /// on. Other targets prepare nothing, so the synchronous suspend refuses.
+    fn phoenix_suspend_to_idle_leaves_the_gpu_on() -> TestResult {
+        use narf_power::system_pm::{AsyncSystemPm, SystemSleepState};
+        if crate::amdgpu::is_probed() {
+            return TestResult::Skip("a real GPU is bound");
+        }
+        let pm = PhoenixSystemPm;
+        let run = |future| narf_scheduler::block_on_spin(future);
+        assert_eq!(left_on(), None);
+        for target in [SystemSleepState::S3, SystemSleepState::S4] {
+            assert_eq!(run(pm.prepare_suspend_target(target)), Ok(()));
+            assert_eq!(left_on(), None);
+        }
+        assert_eq!(
+            run(pm.prepare_suspend_target(SystemSleepState::S0Idle)),
+            Ok(())
+        );
+        assert_eq!(left_on(), Some(true));
+        assert!(!crate::amdgpu_usbc::begin_cycle());
+        assert_eq!(run(pm.resume_from_suspend()), Ok(()));
+        assert_eq!(left_on(), None);
+        assert!(crate::amdgpu_usbc::begin_cycle());
+        // Refused while a discovery runs that does not end: nothing stays held.
+        assert!(run_hold_scans().is_none());
+        crate::amdgpu_usbc::finish_cycle();
+        assert!(crate::amdgpu_usbc::begin_cycle());
+        crate::amdgpu_usbc::finish_cycle();
+        TestResult::Pass
+    }
+    fn run_hold_scans() -> Option<crate::amdgpu_usbc::ScansHeld> {
+        narf_scheduler::block_on_spin(crate::amdgpu_usbc::hold_scans(0))
+    }
+    kernel_test_in!(
+        "drivers/gpu/phoenix-suspend",
+        phoenix_suspend_to_idle_leaves_the_gpu_on
     );
     kernel_test_in!(
         "drivers/gpu/raphael-reset",
