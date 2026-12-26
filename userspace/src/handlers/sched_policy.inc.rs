@@ -600,7 +600,8 @@ fn sched_dl_param_changed(state: &SchedState, attr: &SchedAttr) -> bool {
 ///
 /// One root domain spanning every online CPU, so `dl_b->total_bw` is the
 /// sum over every SCHED_DEADLINE row and the capacity is
-/// `cap_scale(dl_b->bw, cpus << SCHED_CAPACITY_SHIFT)` = `bw * cpus`.
+/// `cap_scale(dl_b->bw, dl_bw_capacity(cpu))`: `bw * cpus` where the CPUs are
+/// equal, and less where some of them can do less.
 fn sched_dl_overflow(state: &SchedState, policy: i32, attr: &SchedAttr) -> bool {
     let period = if attr.period != 0 {
         attr.period
@@ -621,8 +622,10 @@ fn sched_dl_overflow(state: &SchedState, policy: i32, attr: &SchedAttr) -> bool 
     if new_bw == old_bw && dl_policy(state.policy) {
         return false;
     }
-    let cpus = u64::from(narf_scheduler::online_cpu_set().len().max(1));
-    let capacity = dl_bw() * cpus;
+    let online = narf_scheduler::online_cpu_set().mask();
+    let cpus = narf_scheduler::cpu_capacity::total_capacity(&online);
+    let scale = u64::from(narf_scheduler::cpu_capacity::SCHED_CAPACITY_SCALE);
+    let capacity = dl_bw() * cpus.max(1) / scale;
     let total_bw: u64 = SCHED_STATE_TABLE
         .lock()
         .as_ref()

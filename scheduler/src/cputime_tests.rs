@@ -533,3 +533,49 @@ fn smoke_ssbd_follows_the_running_task() -> TestResult {
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("scheduler/speculation", smoke_ssbd_follows_the_running_task);
+
+/// `init_entity_runnable_average`: a kernel task is new like any other one, and
+/// counts as a heavy task until it is known better. It used to count as nothing.
+fn smoke_cputime_kernel_task_starts_heavy() -> TestResult {
+    let id = crate::alloc_task_id();
+    let cell = crate::new_wake_cell(id, 0, false);
+    let load = cell.cputime.as_deref().map(TaskCputime::contribution);
+    match load {
+        Some((1024, _)) => TestResult::Pass,
+        _ => TestResult::Fail("a new kernel task does not have the load of a new task"),
+    }
+}
+kernel_test_in!("scheduler/cputime", smoke_cputime_kernel_task_starts_heavy);
+
+/// A kernel task with a realtime reservation is no fair task: it adds nothing to
+/// the load that fair tasks are placed by.
+fn smoke_cputime_realtime_kernel_task_is_not_fair() -> TestResult {
+    use narf_capabilities::{Cap, Spend};
+    crate::__reset_queues_for_test();
+    let authority: Cap<crate::CpuBudget, Spend> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+    let me = narf_lib::percpu::current_cpu();
+    let deadline = narf_time::now_cycles().saturating_add(10_000_000);
+    let spec = crate::TaskSpec {
+        affinity: crate::Affinity::pinned(crate::CpuId(me as u32)),
+        ..crate::TaskSpec::realtime_periodic(1, 1_000, deadline)
+    };
+    let Ok(id) = crate::spawn_realtime(async {}, spec, &authority) else {
+        crate::__reset_queues_for_test();
+        return TestResult::Fail("realtime task admission failed");
+    };
+    let load = crate::READY[me].lock().as_ref().and_then(|queue| {
+        let slot = queue.iter().find(|slot| slot.id == id)?;
+        Some(slot.awake.cputime.as_deref()?.contribution().0)
+    });
+    crate::__reset_queues_for_test();
+    match load {
+        Some(0) => TestResult::Pass,
+        Some(_) => TestResult::Fail("a realtime kernel task counts as a fair one"),
+        None => TestResult::Fail("the realtime task is not in this CPU's queue"),
+    }
+}
+kernel_test_in!(
+    "scheduler/cputime",
+    smoke_cputime_realtime_kernel_task_is_not_fair
+);

@@ -414,7 +414,7 @@ fn scan_uint(data: &[u8]) -> Option<u32> {
 pub fn store_no_turbo(data: &[u8]) -> Result<(), FsError> {
     let input = scan_uint(data).ok_or(FsError::InvalidData)?;
     driver_init();
-    let _guard = LOCK.lock();
+    let guard = LOCK.lock();
     let mut no_turbo = (input as i32).clamp(0, 1) != 0;
     if turbo_is_disabled() && !no_turbo {
         if NO_TURBO.load(Ordering::Acquire) {
@@ -432,6 +432,9 @@ pub fn store_no_turbo(data: &[u8]) -> Result<(), FsError> {
             let _ = crate::cpufreq::set_turbo_cap(cpu as u32, no_turbo);
         }
     }
+    drop(guard);
+    // Its second half: what the CPUs reach has changed.
+    crate::hybrid_capacity::refresh();
     Ok(())
 }
 

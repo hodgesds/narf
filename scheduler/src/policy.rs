@@ -748,6 +748,11 @@ pub trait Scheduler: Any + Send + Sync + 'static {
     /// or not rescheduling it applies `select_idle_sibling` itself, so a
     /// policy cannot strand a wake. `waker_cpu` is the CPU issuing the wake.
     ///
+    /// On CPUs of unequal capacity ([`SchedTopology::asym_capacity`]) the core
+    /// places the wakees of the built-in policies by their size, also those
+    /// whose `prev_cpu` is idle but too small. Any other policy places its own:
+    /// it finds each CPU's size in [`SchedTopology::cpu_capacity`].
+    ///
     /// The core supplies `is_online`, `is_idle`, and an affinity predicate.
     /// Implementations must honor `allowed`; the core still validates affinity
     /// and CPU state before migrating, and notifies the existing owner if
@@ -1864,6 +1869,17 @@ pub(crate) fn with_scheduler<R>(cpu: CpuId, f: impl FnOnce(Option<&dyn Scheduler
 /// `BoostScheduler` is admitted on the same terms; a block or a yield goes
 /// through the executor while a boosted task waits (`crate::boost::wants_pick`).
 pub(crate) fn policy_allows_direct_handoff(scheduler: Option<&dyn Scheduler>) -> bool {
+    is_built_in(scheduler)
+}
+
+/// Whether [`Scheduler::select_task_rq`] of this policy is [`select_idle_sibling`]
+/// or nothing, so that the core may place a wakee without asking it. So it is
+/// for the built-in policies. Of another one the core does not know.
+pub(crate) fn uses_core_placement(scheduler: Option<&dyn Scheduler>) -> bool {
+    is_built_in(scheduler)
+}
+
+fn is_built_in(scheduler: Option<&dyn Scheduler>) -> bool {
     scheduler.is_none_or(|scheduler| {
         scheduler.type_id() == TypeId::of::<ClassScheduler>()
             || scheduler.type_id() == TypeId::of::<FifoScheduler>()

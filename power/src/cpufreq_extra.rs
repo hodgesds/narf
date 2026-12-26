@@ -835,6 +835,37 @@ pub(crate) fn cpc_perf_caps() -> Vec<(usize, PerfCaps)> {
         .collect()
 }
 
+/// `cppc_get_perf_caps` for every processor object with a `_CPC`, whose
+/// registers are read as MSRs of the CPU itself (`cpc_read_ffh`), as
+/// intel_pstate needs them.
+pub(crate) fn cpc_perf_caps_by_msr() -> Vec<(usize, PerfCaps)> {
+    processor_paths()
+        .into_iter()
+        .filter_map(|(path, cpu)| {
+            let value =
+                narf_aml::eval::strict::evaluate_object(&format!("{path}._CPC"), &[]).ok()?;
+            let mut cpc = decode_cpc(&value)?;
+            for at in [
+                HIGHEST_PERF,
+                NOMINAL_PERF,
+                LOW_NON_LINEAR_PERF,
+                LOWEST_PERF,
+                REFERENCE_PERF,
+            ] {
+                let register = |entry: &CpcEntry| matches!(entry, CpcEntry::Register(_));
+                let entry = cpc.regs[at].filter(|entry| register(entry) && entry.supported());
+                if entry.is_some() {
+                    let value = read_counter(cpu, entry).ok()?;
+                    cpc.regs[at] = Some(CpcEntry::Integer(value));
+                }
+            }
+            // Not asked for, and not always an MSR.
+            cpc.regs[GUARANTEED_PERF] = None;
+            Some((cpu, perf_caps(&cpc, None).ok()?))
+        })
+        .collect()
+}
+
 /// Register everything once the CPPC backend runs and every online CPU's
 /// CAP1 is known (called after the driver's bring-up and from the cpufreq
 /// sysfs registration).

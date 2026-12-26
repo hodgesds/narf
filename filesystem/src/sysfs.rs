@@ -5143,6 +5143,14 @@ pub(super) fn populate_test_cpu_devices() {
     populate_cpu_devices_with(&get_root(), &locations, || CpuMask::FULL);
 }
 
+/// `cpu<N>/cpu_capacity` (`cpu_capacity_show`, drivers/base/topology.c), which
+/// every architecture has.
+fn add_cpu_capacity(cpu_kobj: &Kobject, capacity: impl Fn() -> u32 + Send + Sync + 'static) {
+    kobject_add_attr(cpu_kobj, "cpu_capacity", move || {
+        format!("{}\n", capacity())
+    });
+}
+
 fn populate_cpu_devices_with(
     root: &Arc<Kobject>,
     locations: &[CpuLocation],
@@ -5202,6 +5210,9 @@ fn populate_cpu_devices_with(
         cacheinfo::populate(&cpu_kobj, cpu, n, online_mask);
         #[cfg(target_arch = "x86_64")]
         speculation_control::populate_cpu(&cpu_kobj, cpu, &speculation_cores);
+        add_cpu_capacity(&cpu_kobj, move || {
+            narf_scheduler::cpu_capacity::cpu_capacity(cpu)
+        });
 
         if let Some(node) = sysfs_cpu_node(cpu) {
             // Match Linux's cpuN/nodeM backlink.  The node-side cpuN link is

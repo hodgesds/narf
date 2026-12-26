@@ -302,6 +302,14 @@ impl TaskCputime {
         (load.load(weight), u64::from(load.util()))
     }
 
+    /// Linux `task_util_est(p)`, for a task that runs as for one that is being
+    /// woken.
+    pub(crate) fn util_est(&self) -> u64 {
+        let fair = self.fair.load(Ordering::Relaxed);
+        let ran_ns = self.sample().total_ns();
+        u64::from(self.load.util_est(ran_ns, fair, &QUEUES))
+    }
+
     /// Whether the task has a policy that Linux tracks the load of: not a
     /// real-time or deadline one.
     pub fn set_fair(&self, fair: bool) {
@@ -712,7 +720,8 @@ fn excluded_cycles(cell: &CpuCell) -> u64 {
 pub(crate) fn load_tick() {
     masked(|| {
         let cpu = this_cpu();
-        let scale = crate::pelt::measured_frequency(cpu);
+        let frequency = crate::pelt::measured_frequency(cpu);
+        let scale = frequency.map(|at| crate::topology::current().scale_clock(cpu, at));
         QUEUES[cpu].tick(narf_time::now_cycles(), excluded_cycles(&CELLS[cpu]), scale);
     });
     if tracepoint::enabled(Tp::SchedStatRuntime) {
