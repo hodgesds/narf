@@ -309,7 +309,8 @@ fn smoke_fat_esp_rw_stages_image_on_own_esp() -> TestResult {
     })();
 
     let cleanup: narf_capabilities::Cap<narf_filesystem::MountPoint, narf_capabilities::Write> =
-        narf_capabilities::Cap::bootstrap();
+        narf_capabilities::Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
     let _ = narf_filesystem::registry()
         .unmount(&cleanup, INSTALLED_ROOT_EFI_SYSTEM_PARTITION_MOUNTPOINT);
     let _ = narf_filesystem::registry().unmount(&cleanup, EFI_SYSTEM_PARTITION_MOUNTPOINT);

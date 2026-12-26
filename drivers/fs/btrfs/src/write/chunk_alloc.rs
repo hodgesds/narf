@@ -345,6 +345,7 @@ pub(crate) async fn alloc_chunk<B: BlockDevice + 'static>(
             added_meta: Vec::new(),
             dropped_meta: Vec::new(),
             new_data: Vec::new(),
+            new_csums: BTreeMap::new(),
             root_flags: None,
             extra_trees: alloc::vec![ExtraTree {
                 owner: format::DEV_TREE_OBJECTID,

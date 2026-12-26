@@ -98,11 +98,11 @@ All driver code is derived strictly from the references below.
   op encoding of `drivers/spi/spi-mem.c` and
   `include/linux/spi/spi-mem.h`. The
   "no GPL source" note above covers the other drivers only (and not
-  ata_piix, the SCSI layer and PVSCSI below).
+  ata_piix, the SCSI layer, PVSCSI and Fusion-MPT below).
 - **Devicetree `mtd/partitions/fixed-partitions.yaml`** and
   **`mtd/mtd-physmap.yaml`** bindings.
 
-### ata_piix and SCSI disk layer (`core::scsi_cmd`, `core::scsi_disk`) with PVSCSI
+### ata_piix and SCSI disk layer (`core::scsi_cmd`, `core::scsi_disk`) with PVSCSI and Fusion-MPT
 
 - **Linux v6.8** `drivers/ata/ata_piix.c`, `libata-core.c`,
   `libata-eh.c`, `libata-sff.c`, `libata-scsi.c`, `include/linux/ata.h`
@@ -118,6 +118,10 @@ All driver code is derived strictly from the references below.
   cache, FUA and discard rules.
 - **Linux v6.8** `drivers/scsi/vmw_pvscsi.c`, `drivers/scsi/vmw_pvscsi.h`
   (GPL-2.0-only): credited derived work.
+- **Linux v6.8** `drivers/message/fusion/{mptbase,mptscsih,mptspi,mptsas}.c`,
+  `drivers/message/fusion/lsi/mpi*.h` (GPL-2.0-only) and
+  `drivers/scsi/scsi_transport_spi.c` (GPL-2.0-or-later): credited derived
+  work.
 - **T10 SPC-4 / SBC-3** — CDB, mode page, VPD page and sense layouts.
 
 ## Scope
@@ -159,6 +163,14 @@ All driver code is derived strictly from the references below.
   long the command may take and enforces its timeout without help from another
   task, and offers `reset()` for `SG_SCSI_RESET`. A command moves 512 KiB at
   most.
+  `ScsiHost::address()` says which channel and id users know a target by; the
+  default is channel 0 and the target number.
+- **Unit scan** (`core::scsi_scan`): `units(host, target)` lists a target's
+  logical units, by REPORT LUNS or one after the other. `Units` has their
+  numbers and says whether the list is `complete`; if not, some of them could
+  not be asked, and units that are published and not on it stay.
+  `ScanError::NoTarget` means that nobody answered, `Unknown` that the host could
+  not ask, and then what is published stays too.
 - **Waiting for a lock across a command** (`core::req_gate`): a holder that
   spins for the device takes `KeepCpu` before the lock, so that it is neither
   preempted nor has a task polled on top of it, and whoever waits for the lock
@@ -190,6 +202,41 @@ All driver code is derived strictly from the references below.
   the device offers it, MSI-X / MSI / INTx with a polled fallback,
   hot-plug, abort → device → bus → adapter reset escalation, suspend,
   resume and shutdown. Built in only.
+- **Fusion-MPT** (`mptfusion`): the parallel 53C1030 and 53C1035 (Linux
+  `mptspi`, ATTO's board included) and the serial SAS1064 to SAS1078
+  (`mptsas`). Up to 117 commands of up to 128 segments, as many per unit as
+  the target takes; INTx, or MSI / MSI-X where no line is routed, with a
+  polled fallback. A command that times out is aborted, then its unit, target
+  and bus are reset, then the controller's queues, then the chip, which the
+  two functions of a dual chip share. A controller without flash gets its
+  firmware back. Parallel SCSI: transfer parameters from what adapter, board
+  settings and target allow, then domain validation, again after each reset of
+  the controller; enclosure processors are made known to the RAID firmware.
+  SAS: devices, expanders and volumes that come and go, commands held back
+  during discovery and kept while a device may return, queue depths, and
+  commands that a target dropped. Members of an integrated RAID volume are SCSI
+  units for tools only, on channel 1. Suspend, resume and shutdown. Built in
+  only.
+- **Network block devices** (`nbd`): `/dev/nbd<N>` (block major 43, 32 minors
+  each), a disk behind a stream socket that a user program connected. Set-up by
+  the `NBD_*` ioctls (`NBD_DO_IT` returns when the device is disconnected) and by
+  the generic netlink family `nbd` (connect, disconnect, reconfigure, status, and
+  the multicast group for dead connections). Reads, writes, flush, FUA and trim
+  as far as the server has them; 128 commands per connection, up to 32 MiB
+  each, without a bounce buffer; several connections, with a command of a
+  dead one sent again on another, or once a new socket arrives within the
+  dead-connection timeout; command timeouts; devices that go when they are
+  disconnected or closed; partitions; `pid` and `backend` in sysfs, and
+  `/sys/kernel/debug/nbd`. The sockets are the device's until it is disconnected,
+  whatever becomes of the program that connected it. A mount, a partition, a swap
+  area or a mapping has the device open (`BlockDeviceSync::open`), as whoever has
+  the node open does. LINUX-GAP: an unconnected device is a node without a disk
+  in the block layer, as an unbound loop device is; a disk that was opened before a disconnect stays dead and does
+  not lead to the next server; `NBD_SET_SOCK` on a running device is `EBUSY`,
+  where v6.8 adds a socket that nothing receives from. Boot parameters
+  `nbd.nbds_max` (16) and `nbd.max_part` (16; 0 for no partitions). As in Linux
+  there is no driver at all with values that need more minors than there are.
+  Built in only.
 - **MTD core** (`mtd`): the `mtd_info` model (`MtdInfo` over a
   driver's `MtdOps`: read with ECC report, write, erase, OOB, bad
   blocks, lock/unlock, sync) with `mtdcore.c`'s bounds, read-only,
@@ -442,6 +489,10 @@ All driver code is derived strictly from the references below.
   `AhciBlockSync` is per-disk (controller + port); its transfers chunk
   at the per-controller 128 KiB DMA transfer buffer, so the block
   surface takes any request size the registry contract allows (#930).
+  Its block is the disk's logical sector (`DiskInfo::sector_bytes`,
+  `identify_sector_bytes`: IDENTIFY words 106, 117 and 118), 512 bytes to
+  64 KiB, which every LBA, count and range counts; a disk with sectors of
+  another size has a capacity of zero.
   IDENTIFY features (`AtaFeatures` via `identify_ata_features`) drive
   real FLUSH CACHE / FLUSH CACHE EXT, WRITE DMA FUA EXT (write + flush
   emulation where unsupported), and DATA SET MANAGEMENT TRIM, with the
@@ -449,7 +500,7 @@ All driver code is derived strictly from the references below.
   The driver registers `ahci` with the `power` device_pm fan-out:
   suspend flushes + idles every published disk (failure aborts the
   suspend), resume re-runs the HBA init sequence and revalidates each
-  disk's capacity + model + serial (`disk_identity_matches`) before
+  disk's capacity + sector size + model + serial (`disk_identity_matches`) before
   serving I/O again; a mismatch keeps the controller suspended
   rather than serving a stranger's disk under the old name (#932, #981). Only the
   first installed HBA owns an IRQ (the ISR is a single-controller

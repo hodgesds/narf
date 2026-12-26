@@ -13,6 +13,7 @@ use super::{
 use crate::platform::capabilities::{Cap, CapError, CapOp, Read};
 use crate::platform::firmware::{FirmwareBlob, FirmwareError};
 use alloc::{format, string::String, sync::Arc};
+use core::future::Future;
 use narf_wireless::{
     association::phy::{LocalHt, LocalPhy},
     reg::RegulatoryDomain,
@@ -446,7 +447,7 @@ pub(super) async fn wait<F: core::future::Future<Output = Result<(), Error>>>(
     environment: &impl super::prepare::station::Environment,
     future: F,
 ) -> Result<(), Error> {
-    let mut future = core::pin::pin!(future);
+    let mut future = crate::future_heap::build(move || future); // dyn poll (#4035)
     core::future::poll_fn(|cx| {
         let mut operation = || {
             let domain = environment

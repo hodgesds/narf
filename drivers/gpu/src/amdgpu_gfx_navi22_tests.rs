@@ -279,7 +279,8 @@ fn navi22_graphics_set_checks_ip_and_live_registry_authority() -> TestResult {
             return TestResult::Fail("foreign/missing/duplicate graphics IP accepted");
         }
     }
-    let authority = Cap::bootstrap();
+    let authority =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     authority.revoke();
     if !matches!(Firmware::open(&gpu(), &authority), Err(Error::Revoked)) {
         return TestResult::Fail("firmware read ignored registry revocation");
@@ -308,7 +309,8 @@ fn rdna2_graphics_preparation_checks_every_asic_and_discovered_block() -> TestRe
             if check_rdna2_device(&gpu) != Ok(profile) {
                 return TestResult::Fail("RDNA2 graphics preparation refused matching IPs");
             }
-            let authority = Cap::bootstrap();
+            let authority = Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
             authority.revoke();
             if !matches!(Firmware::open_rdna2(&gpu, &authority), Err(Error::Revoked)) {
                 return TestResult::Fail("RDNA2 graphics preparation bypassed registry authority");

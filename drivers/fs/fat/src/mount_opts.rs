@@ -25,8 +25,7 @@
 //! unconditionally and has no NLS table set), `shortname=` (the 8.3 name is
 //! only ever a lookup fallback, never what readdir reports),
 //! `usefree`/`nfs=`/`dos1xfloppy`/`quiet`/`debug`/
-//! `check=`, `allow_utime=` (NARF's `utime` path does not consult
-//! it) and `sys_immutable`. Linux accepts each of them, so refusing them
+//! `check=` and `sys_immutable`. Linux accepts each of them, so refusing them
 //! would break a legitimate mount line; applying them needs subsystems NARF
 //! does not have. `nocase` and `dots`/`nodots`/`dotsOK` belong to the msdos
 //! dialect and are accepted for the same reason.
@@ -61,6 +60,10 @@ pub struct FatOpts {
     /// `tz=UTC` / `time_offset=`: seconds to ADD to an on-disk local time to
     /// get UTC (`fat_tz_offset`, negated minutes).
     pub tz_offset_secs: i64,
+    /// `allow_utime=`: the permission bits that let those who do not own a
+    /// file set its times (`fat_allow_set_time`). Without the option they are
+    /// those that `dmask` leaves.
+    pub allow_utime: Option<u16>,
     /// `flush`: sync the volume when a file is closed
     /// (`sbi->options.flush`; Linux `fat_file_release` flushes the
     /// inode's data and metadata on last close so removable media can
@@ -84,10 +87,16 @@ impl FatOpts {
             showexec: false,
             rodir: false,
             tz_offset_secs: 0,
+            allow_utime: None,
             flush: false,
             discard: false,
             errors: ErrorsMode::Continue,
         }
+    }
+
+    /// [`Self::allow_utime`] as `parse_options` leaves it.
+    pub fn allow_utime(&self) -> u16 {
+        self.allow_utime.unwrap_or(!self.owners.dmask) & 0o022
     }
 
     /// `fat_make_mode(sbi, attrs, base)`:
@@ -200,10 +209,10 @@ fn apply(opts: &mut FatOpts, opt: Opt<'_>) -> Result<(), FsError> {
             }
             opts.tz_offset_secs = i64::from(-minutes) * 60;
         }
-        // Accepted, not modelled — see the module LINUX-GAP.
         "allow_utime" => {
-            let _ = fsopts::uint_value(opt.value, 8)?;
+            opts.allow_utime = Some((fsopts::uint_value(opt.value, 8)? & 0o022) as u16);
         }
+        // Accepted, not modelled — see the module LINUX-GAP.
         "codepage" | "blocksize" | "fat" => {
             let _ = fsopts::uint_value(opt.value, 0)?;
         }
@@ -308,6 +317,18 @@ fn smoke_fat_opts_accept_removable_media_lines() -> TestResult {
     }
     if FatOpts::defaults(0, 0, 0o022).discard {
         return TestResult::Fail("discard must default off");
+    }
+    // `parse_options`: by default those that may write to a directory.
+    for (line, want) in [
+        ("dmask=0022", 0),
+        ("dmask=0002", 0o020),
+        ("umask=0", 0o022),
+        ("dmask=0,allow_utime=0002", 0o002),
+        ("allow_utime=0777", 0o022),
+    ] {
+        if parse(line, 0, 0, 0o022).map(|opts| opts.allow_utime()) != Ok(want) {
+            return TestResult::Fail("allow_utime= is not Linux's");
+        }
     }
     TestResult::Pass
 }

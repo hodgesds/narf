@@ -171,15 +171,9 @@ impl narf_block::BlockDeviceSync for Disk {
         Ok(())
     }
     fn topology(&self) -> BlockTopology {
-        let mut t = ata_id::ata_topology(&self.facts.features);
-        // That assumes 512-byte sectors; scale to this disk's.
-        let k = self.facts.sector_bytes / 512;
-        t.physical_block_size *= k;
-        t.alignment_offset *= k;
+        let mut t = ata_id::ata_topology(&self.facts.features, self.facts.sector_bytes);
         if !self.facts.trim {
             t.max_discard_sectors = 0;
-        } else {
-            t.max_discard_sectors = t.max_discard_sectors.saturating_mul(k);
         }
         t
     }

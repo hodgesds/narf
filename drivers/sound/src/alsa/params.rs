@@ -23,6 +23,7 @@ pub(super) const INFO_BATCH: u32 = 0x10 | 0x1_0000;
 
 pub(super) fn format_id(format: SampleFormat) -> u32 {
     match format {
+        SampleFormat::U8 => 1,
         SampleFormat::S16LE => 2,
         SampleFormat::S20LE => 25,
         SampleFormat::S24LE => 6,
@@ -94,6 +95,8 @@ pub(super) fn refine(
     caps: &PcmCapabilities,
     choose: bool,
     noninterleaved: bool,
+    supports: &dyn Fn(&HwParams) -> bool,
+    sample_bits: &dyn Fn(&HwParams) -> Option<u32>,
 ) -> Result<Option<(HwParams, u32)>, FsError> {
     if b.len() != HW_BYTES {
         return Err(FsError::InvalidData);
@@ -128,7 +131,16 @@ pub(super) fn refine(
             }
             for &channels in &caps.channels {
                 let frame = channels.count() as u64 * format.bytes_per_sample() as u64;
-                if !ranges[2].contains(channels.count() as u64) || !ranges[1].contains(frame * 8) {
+                if !ranges[2].contains(channels.count() as u64)
+                    || !ranges[1].contains(frame * 8)
+                    || !supports(&HwParams {
+                        format,
+                        rate,
+                        channels,
+                        period_size: caps.period_frames.0,
+                        periods: caps.periods.0,
+                    })
+                {
                     continue;
                 }
                 let first = (caps.periods.0 as u64).max(ranges[7].lo);
@@ -136,6 +148,11 @@ pub(super) fn refine(
                 for count in first..=last {
                     let mut lo = caps.period_frames.0 as u64;
                     let mut hi = caps.period_frames.1 as u64;
+                    let bytes = Range {
+                        lo: caps.period_bytes.0 as u64,
+                        hi: caps.period_bytes.1 as u64,
+                    };
+                    bound(&mut lo, &mut hi, bytes, frame, 1);
                     bound(&mut lo, &mut hi, ranges[5], 1, 1);
                     bound(&mut lo, &mut hi, ranges[6], frame, 1);
                     bound(&mut lo, &mut hi, ranges[4], 1_000_000, rate.hz() as u64);
@@ -233,11 +250,11 @@ pub(super) fn refine(
     put32(
         b,
         524,
-        match params.format {
+        sample_bits(&params).unwrap_or(match params.format {
             SampleFormat::S20LE => 20,
             SampleFormat::S24LE => 24,
             _ => params.format.bytes_per_sample() as u32 * 8,
-        },
+        }),
     );
     put32(b, 528, params.rate.hz());
     put32(b, 532, 1);

@@ -590,7 +590,7 @@ fn smoke_abi_mempolicy_cache_page_takes_task_position() -> TestResult {
         let start = position();
         let cache = narf_memory::alloc_cache_frame();
         let after_cache = position();
-        let shared = narf_memory::alloc_shared_anonymous_frame(None, 7);
+        let shared = narf_memory::frame::alloc_shmem_frame(None, 7);
         let after_shared = position();
         let _ = call(Syscall::SetMempolicy.raw(), a2(MPOL_DEFAULT, 0, 0));
         let got = cache.is_ok() && shared.is_ok();
@@ -612,6 +612,39 @@ fn smoke_abi_mempolicy_cache_page_takes_task_position() -> TestResult {
 kernel_test_in!(
     "syscall_abi",
     smoke_abi_mempolicy_cache_page_takes_task_position
+);
+
+/// When some nodes are full, only a task that can have memory there is killed for
+/// it (`oom_cpuset_eligible`): one whose own binding has none of them is spared, one
+/// without a binding is not.
+fn smoke_abi_mempolicy_oom_spares_tasks_of_other_nodes() -> TestResult {
+    use narf_memory::reclaim::Constraint;
+    with_setup(|| {
+        let may_die = |nodes| crate::oom::may_use_nodes(FAKE_TASK, Constraint::MemoryPolicy(nodes));
+        let unbound = may_die(NODE0 << 5);
+        let nodes = [NODE0];
+        let set = call(
+            Syscall::SetMempolicy.raw(),
+            a2(MPOL_BIND, nodes.as_ptr() as u64, 64),
+        );
+        let (same, other) = (may_die(NODE0), may_die(NODE0 << 5));
+        let machine = crate::oom::may_use_nodes(FAKE_TASK, Constraint::None);
+        let _ = call(Syscall::SetMempolicy.raw(), a2(MPOL_DEFAULT, 0, 0));
+        if set != Some(0) {
+            return Err("set_mempolicy(MPOL_BIND) failed");
+        }
+        if !unbound || !same || !machine {
+            return Err("a task that can have memory on the full nodes is spared");
+        }
+        if other {
+            return Err("a task bound to other nodes is killed for the full ones");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_mempolicy_oom_spares_tasks_of_other_nodes
 );
 
 /// The task's binding places page-cache pages, shared anonymous ones and the
@@ -640,9 +673,9 @@ fn smoke_abi_mempolicy_binds_cache_and_shared_pages() -> TestResult {
         }
         let frames = [
             narf_memory::alloc_cache_frame(),
-            narf_memory::alloc_shared_anonymous_frame(None, 0),
+            narf_memory::frame::alloc_shmem_frame(None, 0),
             narf_memory::alloc_private_file_frame(u64::MAX, 0x1000),
-            narf_memory::alloc_new_mapping_frame(None, 0, true),
+            narf_memory::alloc_new_mapping_frame(None, 0),
         ];
         let _ = call(Syscall::SetMempolicy.raw(), a2(MPOL_DEFAULT, 0, 0));
         // `MAP_POPULATE` of a private mapping of a tmpfs file that has a policy.
@@ -651,7 +684,7 @@ fn smoke_abi_mempolicy_binds_cache_and_shared_pages() -> TestResult {
             nodemask: nodes[0],
             home_node: u32::MAX,
         };
-        let by_file = narf_memory::alloc_new_mapping_frame(Some(own), 0, true).map(node_of);
+        let by_file = narf_memory::alloc_new_mapping_frame(Some(own), 0).map(node_of);
         if by_file != Ok(1) {
             return Err("a private copy filled at mmap ignored the file's own policy");
         }

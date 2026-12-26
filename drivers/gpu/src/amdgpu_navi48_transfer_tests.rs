@@ -221,13 +221,8 @@ fn navi48_transfer_queued_copy_retains_stage_until_proven_retirement() -> TestRe
     };
     // SAFETY: test RAM lives beyond every pool, stage and queued request.
     let pool = unsafe { crate::amdgpu_vram::Pool::from_owned_range(map, 0x8_0000_0000) }.unwrap();
-    let mut window = pool.reserve(4096).unwrap();
-    window.publish();
     let stage = Arc::new(Stage {
-        address: window.address(),
-        virt: map.virt as usize,
-        len: 4096,
-        _window: window,
+        memory: crate::amdgpu_gart::Stage::vram(pool.reserve(4096).unwrap()),
         access: Mutex::new(()),
         last: narf_lib::sync::IrqSafeSpinLock::new(None),
     });
@@ -252,8 +247,8 @@ fn navi48_transfer_queued_copy_retains_stage_until_proven_retirement() -> TestRe
         .queue(
             &object,
             Work::Copy {
-                src: mover.stage.address,
-                dst: mover.stage.address + 8192,
+                src: mover.stage.memory.address(),
+                dst: mover.stage.memory.address() + 8192,
                 bytes: 4096,
                 flags: 0,
                 upload: None,
@@ -517,7 +512,7 @@ fn navi48_lost_upload_keeps_actual_placement_and_gpu_ptes() -> TestResult {
         unsafe { crate::amdgpu_vram::Pool::from_owned_range(stage_map, 0xa_0000_0000) }.unwrap();
     let native = mover(
         VramClearer::new(Arc::new(|| None)),
-        stage_pool.reserve(4096).unwrap(),
+        crate::amdgpu_gart::Stage::vram(stage_pool.reserve(4096).unwrap()),
     );
     let _stage_registered = Registered;
     crate::amdgpu_gem::register_vram_transfer(CARD, Some(native.clone()));

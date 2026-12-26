@@ -957,6 +957,9 @@ pub async fn register(boot: &mut crate::amdgpu_navi22_boot::ColdBoot) {
     let Some(reader) = boot.client_fence_reader() else {
         return;
     };
+    // Before any queue takes a job, the kernel's included.
+    let window = boot.memory().ok().and_then(|gmc| gmc.gart_window());
+    crate::amdgpu_gart::attach(card, window);
     // Publish the SDMA copy/clear engine whenever the stage can be
     // reserved, independent of the unmapped pool: on a ReBAR system there
     // is no VRAM past the BAR, but visible VRAM still moves and clears
@@ -1033,8 +1036,6 @@ pub async fn register(boot: &mut crate::amdgpu_navi22_boot::ColdBoot) {
             );
         }
     }
-    let window = boot.memory().ok().and_then(|gmc| gmc.gart_window());
-    crate::amdgpu_gart::attach(card, window);
     crate::amdgpu_vcn_navi22_cs::register(boot, first, last);
     crate::amdgpu_rdna2_client::set_backend(crate::amdgpu_rdna2_client::Backend::Navi22);
     install(card, reader, vmids);

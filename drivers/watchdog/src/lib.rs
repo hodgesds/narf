@@ -52,6 +52,8 @@ extern crate alloc;
 
 pub mod bcm2835;
 pub mod class;
+#[cfg(target_arch = "x86_64")]
+mod creator;
 pub mod dev;
 pub mod i6300esb;
 pub mod itco;

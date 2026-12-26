@@ -360,6 +360,44 @@ console note naming the platform, the Linux selection and the
 firmware path a DSP body would load. Binding the links is #869,
 not a gap in the bus layer, which is controller-agnostic.
 
+**AC'97 and AudioPCI.** The PCI sound cards from before HD Audio, which
+virtual machines still offer, are ports of Linux v6.8. Each registers one
+card with Linux's driver name, PCM device numbers, control names and
+`/proc/asound/cardN` files.
+
+- `narf-drivers-audio-ac97` is the codec side for any AC'97 controller:
+  `Codec::bring_up` over a controller's `BusOps`, the slot allocation of
+  `ac97_pcm.c` (`Bus::{assign, open_stream, close_stream}`), the generic and
+  the chip-specific controls, board tuning, `codec97#0/` proc files, and
+  `CardBus`, which answers the mixer half of `PcmDevice`.
+- `narf-drivers-audio-intel8x0` drives Intel's ICH to ICH7 and 440MX, and the
+  AC'97 functions of AMD, SiS, nVidia (nForce) and ALi. Playback has two to
+  eight channels, 20-bit samples on the ICH4 and later, and 88.2/96 kHz in
+  stereo where codec and controller can; further streams are the microphone
+  and second converters and the digital output. A board without a known clock
+  has it measured at probe, except under a hypervisor.
+- `narf-drivers-audio-ens137x` drives the Ensoniq AudioPCI: ES1370 with its
+  AK4531 mixer, and ES1371, ES1373, CT5880 and EV1938 with an AC'97 codec and
+  a sample rate converter for each channel. PCM 0 is the front DAC and the
+  ADC, PCM 1 the other DAC. On the ES1370 the ADC and DAC2 have one clock:
+  while one of them has a rate, HW_REFINE offers the other nothing else.
+  (Linux plays the second at the first one's rate.)
+
+Both sit on `narf_drivers_audio_core::cyclic`: a driver implements `Engine`
+(limits, converter set-up, DMA start and stop, position) for its streams, and
+`cyclic::open` hands out leases that keep the buffer and count frames. A lap
+that nobody looked at is an xrun. The interrupt line is INTx
+(`narf_power::pci_intx`); without one, the service timer moves the streams.
+Across a system sleep a paused stream keeps its place: resume restores
+the controller, the codecs' registers and the DMA pointers. When a driver is
+detached (`pci_card::Cards::remove`), the card leaves the sound core, its DMA
+stops and its interrupt handler goes; a program that still has a stream or the
+mixer open gets errors, and none of its calls reaches the hardware. What waits
+on a codec is under a `DeviceLock`, with interrupts on. Port BARs are reached on
+x86_64 only: on aarch64 the AudioPCI does not bind, and of the intel8x0
+controllers only Intel's from the ICH4 on do. MIDI and joystick ports are not
+covered. Both are built in only.
+
 ### 3.3 Registration and service
 
 The registered `PcmDevice::capabilities` supplies ALSA negotiation constraints.
@@ -519,6 +557,10 @@ polling. Physical Phoenix is an x86_64 target.
 
 Consumes bus, capabilities, IO/DMA, scheduler, time, interrupts, ACPI/AML and
 drivers/sound. Supplies kernel clients and the sound file bridge.
+
+Ported from Linux v6.8:
+- sound/pci/ac97/{ac97_codec,ac97_patch,ac97_pcm,ac97_proc}.c;
+- sound/pci/intel8x0.c, sound/pci/ens1370.c and sound/pci/ak4531_codec.c.
 
 Implementation checked against local /usr/src/linux:
 - sound/hda/controllers/intel.c (AMD IDs and snooping);

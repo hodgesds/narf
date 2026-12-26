@@ -20,6 +20,7 @@ pub mod amd_vi;
 mod amd_vi_tests;
 pub mod coherent_pool;
 mod coherent_pool_tests;
+mod creator;
 pub mod dma_device_scope;
 pub mod dma_streaming;
 pub mod iommu;
@@ -109,12 +110,13 @@ enum Registered {
 /// `slot.index` is the registry slot, so devices can `resolve()`
 /// back to the buffer from a `BlockRequest::buffer` field.
 pub fn register_with_cap(mut buf: DmaBuffer) -> Cap<DmaBuffer, narf_capabilities::Write> {
-    // `Cap::bootstrap` registers a DmaBuffer object-table entry (a
+    // `Cap::bootstrap_with` registers a DmaBuffer object-table entry (a
     // released index under a greater generation, or a fresh one) and
     // mints the cap for it (SEC-B5, #1293: `Cap::mint` is crate-private
     // to `capabilities/`, so this is the only way to mint from outside
     // the crate); `slot.index` is the registry index.
-    let cap: Cap<DmaBuffer, narf_capabilities::Write> = Cap::bootstrap();
+    let cap: Cap<DmaBuffer, narf_capabilities::Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let index = cap.slot().index;
     buf.slot_index = Some(index);
     let mut r = REGISTRY.lock();
@@ -129,7 +131,8 @@ pub fn register_with_cap(mut buf: DmaBuffer) -> Cap<DmaBuffer, narf_capabilities
 /// scatter-gather sibling of [`register_with_cap`]: the cap's `slot.index`
 /// is the registry slot a block device resolves back to the list.
 pub fn register_pages_with_cap(list: sg::PageList) -> Cap<sg::PageList, narf_capabilities::Write> {
-    let cap: Cap<sg::PageList, narf_capabilities::Write> = Cap::bootstrap();
+    let cap: Cap<sg::PageList, narf_capabilities::Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let index = cap.slot().index;
     let mut r = REGISTRY.lock();
     if (index as usize) >= r.len() {

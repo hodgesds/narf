@@ -467,8 +467,10 @@ fn smoke_net_stack_attach_cap_bootstrap() -> TestResult {
     use crate::{NetIface, StackAttach, StackDaemon};
     use narf_capabilities::{Cap, Invoke, Write};
 
-    let iface: Cap<NetIface, Write> = Cap::bootstrap();
-    let daemon: Cap<StackDaemon, Invoke> = Cap::bootstrap();
+    let iface: Cap<NetIface, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+    let daemon: Cap<StackDaemon, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let _req = StackAttach { iface, daemon };
     // Full attach requires bypass XDP plumbing (out of scope here).
     TestResult::Pass
@@ -6210,7 +6212,8 @@ fn smoke_bypass_daemon_attach_succeeds() -> TestResult {
     let iface_cap = crate::registry()
         .with_handle("lo.bypass-attach", |handle| *handle)
         .expect("registered interface handle");
-    let daemon_cap: Cap<StackDaemon, Invoke> = Cap::bootstrap();
+    let daemon_cap: Cap<StackDaemon, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let req = StackAttach {
         iface: iface_cap,
         daemon: daemon_cap,
@@ -6223,7 +6226,8 @@ fn smoke_bypass_daemon_attach_succeeds() -> TestResult {
     let socket = parts.socket.clone();
 
     let forged_req = StackAttach {
-        iface: Cap::<NetIface, Write>::bootstrap(),
+        iface: Cap::<NetIface, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         daemon: daemon_cap,
     };
     if !matches!(
@@ -6255,7 +6259,10 @@ fn smoke_admin_handle_is_interface_bound() -> TestResult {
 
     let name = "admin-control-test0";
     crate::iface::register(name, [0x02, 0, 0, 0, 0, 1], discard);
-    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap();
+    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap_with(
+        &crate::creator::creator(),
+    )
+    .expect("creator-gated mint (#1538)");
     let admin = crate::AdminHandle::new(cap, alloc::string::String::from(name));
     if admin.iface_name() != name {
         return TestResult::Fail("admin handle lost its interface binding");
@@ -6292,8 +6299,10 @@ fn smoke_bypass_daemon_attach_twice_fails() -> TestResult {
     use crate::{AttachError, NetIface, StackAttach, StackDaemon};
     use narf_capabilities::{Cap, Invoke, Write};
 
-    let iface_cap: Cap<NetIface, Write> = Cap::bootstrap();
-    let daemon_cap: Cap<StackDaemon, Invoke> = Cap::bootstrap();
+    let iface_cap: Cap<NetIface, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+    let daemon_cap: Cap<StackDaemon, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let req = StackAttach {
         iface: iface_cap,
         daemon: daemon_cap,
@@ -6335,8 +6344,10 @@ fn smoke_bypass_daemon_attach_revoked_iface() -> TestResult {
     use crate::{AttachError, NetIface, StackAttach, StackDaemon};
     use narf_capabilities::{Cap, Invoke, Write};
 
-    let iface_cap: Cap<NetIface, Write> = Cap::bootstrap();
-    let daemon_cap: Cap<StackDaemon, Invoke> = Cap::bootstrap();
+    let iface_cap: Cap<NetIface, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+    let daemon_cap: Cap<StackDaemon, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let req = StackAttach {
         iface: iface_cap,
         daemon: daemon_cap,
@@ -6369,7 +6380,8 @@ kernel_test_in!("net/bypass", smoke_bypass_daemon_attach_revoked_iface);
 fn smoke_bypass_poll_mode_toggle() -> TestResult {
     use narf_capabilities::{Cap, Invoke};
     let _bypass = BypassReset::start();
-    let admin: Cap<crate::AdminCap, Invoke> = Cap::bootstrap();
+    let admin: Cap<crate::AdminCap, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if !crate::bypass::rx_irq_enabled("eth-poll") {
         return TestResult::Fail("rx_irq should default enabled");
     }
@@ -6391,7 +6403,8 @@ kernel_test_in!("net/bypass", smoke_bypass_poll_mode_toggle);
 fn smoke_bypass_poll_mode_revoked_cap() -> TestResult {
     use narf_capabilities::{Cap, Invoke};
     let _bypass = BypassReset::start();
-    let admin: Cap<crate::AdminCap, Invoke> = Cap::bootstrap();
+    let admin: Cap<crate::AdminCap, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     admin.revoke();
     match crate::bypass::set_poll_mode(&admin, "eth-poll-rev", true) {
         Err(crate::bypass::PollModeError::AdminCapRevoked) => TestResult::Pass,
@@ -7258,7 +7271,8 @@ fn smoke_pluggable_tcp_cc() -> TestResult {
     }
 
     // Cap-gated swap to Reno.
-    let cap = Cap::<Cc, Grant>::bootstrap();
+    let cap = Cap::<Cc, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let reno = match install(&cap, Reno) {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("install(Reno) failed on a fresh cap"),
@@ -8862,7 +8876,8 @@ fn smoke_control_grant_keeps_frame_owner_and_revokes() -> TestResult {
     let name = "lo.wireless-control";
     bypass_register_loopback_for_test(name);
     let iface = crate::registry().with_handle(name, |h| *h).unwrap();
-    let daemon = Cap::<crate::StackDaemon, Invoke>::bootstrap();
+    let daemon = Cap::<crate::StackDaemon, Invoke>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let req = crate::StackAttach { iface, daemon };
     let reply = crate::stack::control_registered(&req).expect("control grant");
     if crate::bypass::is_attached(name)
@@ -8873,7 +8888,8 @@ fn smoke_control_grant_keeps_frame_owner_and_revokes() -> TestResult {
         return TestResult::Fail("control delegation changed frame routing or escaped scope");
     }
     let forged = crate::StackAttach {
-        iface: Cap::<crate::NetIface, Write>::bootstrap(),
+        iface: Cap::<crate::NetIface, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         daemon,
     };
     if !matches!(

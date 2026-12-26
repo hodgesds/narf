@@ -57,7 +57,8 @@ fn engine(replies: &[Option<(u32, u32)>]) -> Engine<Fake> {
             log: Vec::new(),
             reads: 0,
         },
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         first: true,
         hung: false,
         versions: None,

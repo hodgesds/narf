@@ -43,19 +43,22 @@ macro_rules! pod {
 
 // ── codes ───────────────────────────────────────────────────────────
 
-/// Sample-format codes (mask bit = code): S16_LE, S20_LE (24-bit
-/// container), S24_LE, S32_LE — the sound facade's `SampleFormat` set,
-/// in declaration order.
+/// Sample-format codes (mask bit = code), append-only: S16_LE, S20_LE
+/// (24-bit container), S24_LE, S32_LE, U8 — the sound facade's
+/// `SampleFormat` set.
 pub const SND_FORMAT_S16LE: u32 = 0;
 pub const SND_FORMAT_S20LE: u32 = 1;
 pub const SND_FORMAT_S24LE: u32 = 2;
 pub const SND_FORMAT_S32LE: u32 = 3;
+pub const SND_FORMAT_U8: u32 = 4;
 /// Every format code a registration may name.
-pub const SND_FORMAT_MASK_ALL: u32 = 0b1111;
+pub const SND_FORMAT_MASK_ALL: u32 = 0b1_1111;
 
-/// Sample rates by mask bit, Hz: the HDA `SDxFMT` table the facade's
+/// Sample rates by mask bit, Hz, append-only: the rates the facade's
 /// `SampleRate` carries (44.1 kHz and 48 kHz families).
-pub const SND_RATES_HZ: [u32; 6] = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000];
+pub const SND_RATES_HZ: [u32; 12] = [
+    44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 5_512, 8_000, 11_025, 16_000, 22_050, 32_000,
+];
 
 /// Channel counts by mask bit: mono, stereo, quad, 5.1, 7.1.
 pub const SND_CHANNELS: [u32; 5] = [1, 2, 4, 6, 8];

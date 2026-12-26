@@ -253,10 +253,11 @@ async fn provision_checked(
         .lock()
         .and_then(narf_net::iface::rebind_name)
         .unwrap_or_else(|| narf_net::iface::reserve_name("wlan%d"));
-    let device =
+    let device = crate::future_heap::build(move || {
         crate::cyw43439::interface::attach_runtime(name, alloc::boxed::Box::new(adapter), &[])
-            .await
-            .map_err(|_| "BCM43602 station attachment failed")?;
+    })
+    .await
+    .map_err(|_| "BCM43602 station attachment failed")?;
     *LAST_NAME.lock() = Some(name);
     let generation = Arc::new(PcieGeneration::with_publisher(
         device,
@@ -270,7 +271,7 @@ async fn provision_checked(
     ));
     *owner.generation.lock() = Some(generation.clone());
     // brcmf_fw_crashed -> brcmf_pcie_reset, as a supervised generation swap.
-    narf_scheduler::spawn(generation.supervise());
+    narf_scheduler::spawn(crate::future_heap::build(move || generation.supervise()));
     owner
         .state
         .store(ProvisionState::Ready as u8, Ordering::Release);
@@ -898,7 +899,8 @@ mod provision_tests {
         let narf_bus::BusAddr::Pcie(address) = host.address else {
             return TestResult::Fail("PCI fixture identity");
         };
-        let cap = Cap::<narf_bus::BusDeviceCap, Write>::bootstrap();
+        let cap = Cap::<narf_bus::BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let region = narf_bus::MmioRegion {
             phys: narf_memory::PhysAddr::new(0),
             virt: 0,

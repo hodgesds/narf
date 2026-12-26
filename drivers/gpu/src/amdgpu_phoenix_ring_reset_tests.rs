@@ -280,7 +280,12 @@ fn phoenix_compute_dequeue_waits_for_the_selected_queue() -> TestResult {
         busy_reads: 3,
         ..Default::default()
     };
-    let result = run(dequeue_hqd(&mut mec, Cap::bootstrap(), banks(), selection));
+    let result = run(dequeue_hqd(
+        &mut mec,
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        banks(),
+        selection,
+    ));
     assert_eq!(result, Ok(()));
     assert_eq!((mec.busy_reads, mec.selected), (0, 0));
     assert_eq!(mec.writes, expected);
@@ -288,7 +293,12 @@ fn phoenix_compute_dequeue_waits_for_the_selected_queue() -> TestResult {
         busy_reads: usize::MAX,
         ..Default::default()
     };
-    let result = run(dequeue_hqd(&mut mec, Cap::bootstrap(), banks(), selection));
+    let result = run(dequeue_hqd(
+        &mut mec,
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        banks(),
+        selection,
+    ));
     assert_eq!(result, Err(Error::Busy));
     assert_eq!(mec.selected, 0);
     assert_eq!(mec.writes, expected);

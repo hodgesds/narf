@@ -64,6 +64,20 @@ pub const BPF_PROG_TYPE_CGROUP_DEVICE: u32 = 15;
 /// Linux `BPF_PROG_TYPE_TRACEPOINT`.
 pub const BPF_PROG_TYPE_TRACEPOINT: u32 = 5;
 
+/// Linux `BPF_PROG_TYPE_PERF_EVENT`.
+pub const BPF_PROG_TYPE_PERF_EVENT: u32 = 7;
+
+/// The words of `bpf_user_pt_regs_t`: x86's `struct pt_regs`, arm64's
+/// `struct user_pt_regs`.
+#[cfg(target_arch = "x86_64")]
+pub const PERF_REGS_WORDS: usize = 21;
+#[cfg(not(target_arch = "x86_64"))]
+pub const PERF_REGS_WORDS: usize = 34;
+
+/// The words of `struct bpf_perf_event_data`: the registers, `sample_period`
+/// and `addr`.
+pub const PERF_EVENT_CTX_WORDS: usize = PERF_REGS_WORDS + 2;
+
 const SKB_PACKET_KEY: narf_bpf_verifier::TypeKey = narf_bpf_verifier::TypeKey(
     narf_bpf_verifier::kfunc::fnv1a32_nonzero("narf_bpf::skb_packet"),
 );
@@ -195,7 +209,8 @@ pub enum LoadError {
     NoRegistry,
     /// Empty program, or more than [`MAX_INSNS`] slots.
     BadSize(usize),
-    /// The memory cgroup of the task that loads is at its limit. `ENOMEM`.
+    /// The memory cgroup of the task that loads is at its limit, or there is no
+    /// memory for what a perf event program needs to run. `ENOMEM`.
     NoMemory,
     /// The verifier rejected it.
     Rejected(VerifyError),
@@ -229,6 +244,15 @@ pub enum LoadError {
     /// verifier's "unknown func" for a helper the program type's
     /// `func_proto` does not offer.
     SockmapHelper,
+    /// A perf event helper that the program type does not have, that only a
+    /// GPL-compatible program may call, or that takes none of the program's
+    /// maps (`check_helper_call`, `check_map_func_compatibility`); or a
+    /// sleepable program with a perf event array or a stack map
+    /// (`check_map_prog_compatibility`).
+    PerfHelper,
+    /// A perf event program runs atomically, and where a counter overflows: it
+    /// cannot sleep.
+    PerfEventContext,
     /// The load request and struct-ops method declare different contexts.
     StructOpsContextMismatch,
     /// A struct-ops contract was malformed or exposed a non-scalar context.
@@ -321,6 +345,11 @@ pub struct BpfProg {
     sk_changes_pkt_data: bool,
     /// [`Self::max_ctx_offset`].
     max_ctx_offset: u32,
+    /// `prog->call_get_stack`, with the longest stack and what keeps that limit
+    /// as it is (`get_callchain_buffers`).
+    stacks: Option<(u32, narf_filesystem::procfs::sys_kernel::PerfCallchainUser)>,
+    /// [`Self::reads_perf_events`].
+    reads_perf_events: bool,
     /// Whether the program calls `bpf_xdp_adjust_head`/`_tail`.
     ///
     /// Set at load from the verifier's resolved kfunc-call sites. When true the
@@ -425,6 +454,9 @@ pub struct LoadMetadata {
     /// program is bound to (`prog_ifindex`, `bpf_prog_dev_bound_init`); 0 for none. Only a
     /// device-bound program may call the `bpf_xdp_metadata_rx_*` kfuncs.
     pub xdp_dev_bound_uid: u32,
+    /// The loader has no `CAP_PERFMON`, so the program may not hand on the
+    /// address in a pointer (`!bpf_allow_ptr_leaks`).
+    pub hides_pointers: bool,
 }
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
@@ -554,6 +586,7 @@ impl BpfProg {
                 linux_prog_type: None,
                 xdp_has_frags: false,
                 xdp_dev_bound_uid: 0,
+                hides_pointers: false,
             },
         )
     }
@@ -744,6 +777,13 @@ impl BpfProg {
         if (sk_msg || sk_skb) && (req.context != Context::Atomic || struct_ops.is_some()) {
             return Err(LoadError::SockmapContext);
         }
+        let perf_event = metadata.linux_prog_type == Some(BPF_PROG_TYPE_PERF_EVENT);
+        if perf_event && req.context != Context::Atomic {
+            return Err(LoadError::PerfEventContext);
+        }
+        if perf_event && !crate::vmslot::ensure() {
+            return Err(LoadError::NoMemory);
+        }
         if req.insns.is_empty() || req.insns.len() > MAX_INSNS {
             return Err(LoadError::BadSize(req.insns.len()));
         }
@@ -845,12 +885,15 @@ impl BpfProg {
                 &crate::sockmap::SK_SKB_CTX
             } else if tracepoint {
                 &TRACEPOINT_CTX
+            } else if perf_event {
+                &PERF_EVENT_CTX
             } else {
                 &CTX_SCALARS
             },
             kfuncs: &descs,
             maps: &map_descs,
             objects: &typed_object_storage,
+            allow_ptr_leaks: !metadata.hides_pointers,
         };
 
         let mut subprogs: Vec<SubprogInfo> = Vec::new();
@@ -872,6 +915,18 @@ impl BpfProg {
         let mut uses_xdp_adjust = false;
         let mut sk_changes_pkt_data = false;
         let mut max_ctx_offset = 0;
+        let mut walks_stack = false;
+        let mut reads_perf_events = false;
+        let kinds: Vec<crate::map::MapKind> = req
+            .maps
+            .iter()
+            .map(|(_, map)| map)
+            .chain(req.map_indices.iter().map(|indexed| &indexed.map))
+            .map(|map| map.attr().kind)
+            .collect();
+        if crate::perf::sleeps_with(req.context, &kinds) {
+            return Err(LoadError::PerfHelper);
+        }
         let stack_bytes = match narf_bpf_verifier::verify(&prog) {
             Ok(v) => {
                 if v.max_stack_bytes > MAX_STACK_BYTES {
@@ -935,9 +990,25 @@ impl BpfProg {
                     return Err(LoadError::SockmapContext);
                 }
                 sk_changes_pkt_data = calls(crate::sockmap::changes_pkt_data);
+                if crate::perf::refused_call(
+                    &v.kfunc_calls,
+                    metadata.linux_prog_type,
+                    metadata.gpl_compatible,
+                    &kinds,
+                )
+                .is_some()
+                {
+                    return Err(LoadError::PerfHelper);
+                }
+                walks_stack = calls(crate::perf::walks_stack);
+                reads_perf_events = calls(crate::perf::reads_events);
+                // Only the interpreter can add the packet to an output.
+                if (xdp || sk_filter || sk_skb) && calls(|id| id == crate::perf::OUTPUT_ID) {
+                    jit = None;
+                }
                 // bpf_tracing_func_proto has no helper for a packet: "program
                 // of this type cannot use helper".
-                if tracepoint {
+                if tracepoint || perf_event {
                     let mut calls = v.kfunc_calls.iter();
                     if let Some(call) = calls.find(|c| crate::kfuncs::is_xdp_only(c.id)) {
                         return Err(LoadError::Rejected(VerifyError::UnknownKfunc {
@@ -976,9 +1047,9 @@ impl BpfProg {
                 if sk_msg || sk_skb {
                     return Err(LoadError::SockmapContext);
                 }
-                if tracepoint {
+                if tracepoint || perf_event {
                     return Err(LoadError::Rejected(VerifyError::NotImplemented(
-                        "tracepoint programs require complete verification",
+                        "tracing programs require complete verification",
                     )));
                 }
                 if struct_ops.is_some() {
@@ -991,6 +1062,16 @@ impl BpfProg {
                 STUB_STACK_BYTES as u32
             }
             Err(e) => return Err(LoadError::Rejected(e)),
+        };
+
+        // check_helper_call: get_callchain_buffers(sysctl_perf_event_max_stack).
+        let stacks = if walks_stack {
+            use narf_filesystem::procfs::sys_kernel::{perf_event_max_stack, PerfCallchainUser};
+            let max = perf_event_max_stack();
+            let limit = PerfCallchainUser::new(max).ok_or(LoadError::PerfHelper)?;
+            Some((u32::try_from(max).unwrap_or(0), limit))
+        } else {
+            None
         };
 
         let prog = Arc::new(Self {
@@ -1008,6 +1089,8 @@ impl BpfProg {
             struct_ops,
             sk_changes_pkt_data,
             max_ctx_offset,
+            stacks,
+            reads_perf_events,
             uses_xdp_adjust,
             typed_probe,
             typed_load_sites,
@@ -1385,6 +1468,7 @@ impl BpfProg {
             || self.linux_prog_type == Some(BPF_PROG_TYPE_SOCKET_FILTER)
             || self.linux_prog_type == Some(BPF_PROG_TYPE_CGROUP_DEVICE)
             || self.linux_prog_type == Some(BPF_PROG_TYPE_TRACEPOINT)
+            || self.linux_prog_type == Some(BPF_PROG_TYPE_PERF_EVENT)
             || self.is_sockmap_prog()
             || self.struct_ops.is_some()
         {
@@ -1417,13 +1501,22 @@ impl BpfProg {
         if !self.is_sockmap_prog() || self.context != Context::Atomic {
             return None;
         }
-        self.run_wide(ctx, ctx_len, region)
+        self.run_wide(ctx, ctx_len, region, None)
     }
 
     /// Run a `BPF_PROG_TYPE_TRACEPOINT` program on a tracepoint's `record`, of
     /// which it can load the first words (`trace_call_bpf`). For any context but
     /// an NMI; `None` as for [`Self::run_atomic`].
     pub fn run_tracepoint(&self, record: &[u8]) -> Option<Outcome> {
+        self.run_tracepoint_at(record, None)
+    }
+
+    /// [`Self::run_tracepoint`], called at `site`.
+    pub fn run_tracepoint_at(
+        &self,
+        record: &[u8],
+        site: Option<&dyn crate::perf::Site>,
+    ) -> Option<Outcome> {
         if self.linux_prog_type != Some(BPF_PROG_TYPE_TRACEPOINT) || self.context != Context::Atomic
         {
             return None;
@@ -1434,8 +1527,125 @@ impl BpfProg {
             word[..from.len()].copy_from_slice(from);
             *to = u64::from_ne_bytes(word);
         }
-        self.run_wide(ctx, MAX_HOOK_CTX_WORDS, &mut [])
+        self.run_wide(ctx, MAX_HOOK_CTX_WORDS, &mut [], site)
             .map(|(outcome, _)| outcome)
+    }
+
+    /// Run a `BPF_PROG_TYPE_PERF_EVENT` program on the `struct
+    /// bpf_perf_event_data` in `ctx`, called at `site`
+    /// (`bpf_overflow_handler`). For any context, an NMI too; the caller stays
+    /// on its CPU. `None` as for [`Self::run_atomic`].
+    pub fn run_perf_event(
+        &self,
+        ctx: &[u64; PERF_EVENT_CTX_WORDS],
+        site: &dyn crate::perf::Site,
+    ) -> Option<Outcome> {
+        if self.linux_prog_type != Some(BPF_PROG_TYPE_PERF_EVENT) || self.context != Context::Atomic
+        {
+            return None;
+        }
+        let _confined = crate::domain::enter();
+        crate::perf::at(site, self.max_stack(), || {
+            self.run_native(ctx)
+                .unwrap_or_else(|| self.run_perf_event_interpreted(ctx))
+        })
+    }
+
+    /// [`Self::run_perf_event`] of a program that has no native code. The state of
+    /// the interpreter is not on the stack, which may be that of an NMI
+    /// ([`crate::vmslot`]).
+    #[inline(never)]
+    pub(crate) fn run_perf_event_interpreted(
+        &self,
+        ctx: &[u64; PERF_EVENT_CTX_WORDS],
+    ) -> Option<Outcome> {
+        let stats_start = crate::stats::run_start();
+        let outcome = crate::vmslot::run(|| {
+            let frame = self.acquire_atomic_frame()?;
+            let vm = Vm::new(
+                crate::interp::VmProgram {
+                    insns: &self.insns,
+                    subprogs: &self.subprogs,
+                    context: self.context,
+                    fuel: self.initial_fuel,
+                    maps: &self.maps,
+                },
+                [0; MAX_CTX_WORDS],
+                0,
+                frame,
+                crate::kfunc::registry()?,
+            );
+            Some(
+                vm.with_wide_ctx(ctx)
+                    .with_arenas(self.arenas())
+                    .with_map_indices(&self.map_indices),
+            )
+        })?;
+        self.record(outcome, stats_start);
+        Some(outcome)
+    }
+
+    /// Run the native image, if there is one that may run, on the context `ctx`,
+    /// which has all the words that the program's type has. The result of the
+    /// run, if there was one, is itself `None` when the per-CPU stack declined.
+    fn run_native(&self, ctx: &[u64]) -> Option<Option<Outcome>> {
+        let image = self.jit.as_ref()?;
+        let slot_base = self.arenas.as_ref().map_or(0, |g| g.slot_base());
+        if !self.native_path_admits(image, slot_base) {
+            return None;
+        }
+        let entry_base = self.arenas.as_ref().map_or(0, |g| g.slot_base_tagged());
+        let Some(mut frame) = self.acquire_atomic_frame() else {
+            return Some(None);
+        };
+        let stats_start = crate::stats::run_start();
+        let mut continuation = narf_bpf_jit::NativeContinuation::default();
+        let (value, status) =
+            self.invoke_native_on_stack(ctx, entry_base, &mut frame, &mut continuation)?;
+        let outcome = Self::native_terminal_outcome(value, status);
+        self.record(outcome, stats_start);
+        Some(Some(outcome))
+    }
+
+    /// The longest stack that the program may ask for.
+    fn max_stack(&self) -> u32 {
+        self.stacks.as_ref().map_or(0, |(max, _)| *max)
+    }
+
+    /// Whether the program calls `bpf_get_stack` or `bpf_get_stackid`
+    /// (`prog->call_get_stack`).
+    #[must_use]
+    pub const fn walks_stack(&self) -> bool {
+        self.stacks.is_some()
+    }
+
+    /// The longest call stack that the program walks, 0 for one that walks none.
+    #[must_use]
+    pub fn stack_depth(&self) -> u32 {
+        self.max_stack()
+    }
+
+    /// Whether the program calls `bpf_perf_event_read` or `_read_value`, which
+    /// `bpf_base_func_proto` offers only to a loader with `CAP_PERFMON`.
+    #[must_use]
+    pub const fn reads_perf_events(&self) -> bool {
+        self.reads_perf_events
+    }
+
+    /// Whether the program refers to a map of this kind.
+    #[must_use]
+    pub fn has_map_of(&self, kind: crate::map::MapKind) -> bool {
+        self.maps
+            .iter()
+            .map(|(_, map)| map)
+            .chain(self.map_indices.iter().map(|indexed| &indexed.map))
+            .any(|map| map.attr().kind == kind)
+    }
+
+    /// Count a run that did not happen, because the CPU was running another
+    /// program (`bpf_prog_inc_misses_counter`).
+    pub fn count_miss(&self) {
+        self.recursion_misses.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The end of what the program loads from its context
@@ -1445,12 +1655,13 @@ impl BpfProg {
         self.max_ctx_offset as usize
     }
 
-    /// Run with up to [`MAX_HOOK_CTX_WORDS`] words of context.
+    /// Run with up to [`MAX_HOOK_CTX_WORDS`] words of context, called at `site`.
     fn run_wide(
         &self,
         ctx: [u64; MAX_HOOK_CTX_WORDS],
         ctx_len: usize,
         region: &mut [u8],
+        site: Option<&dyn crate::perf::Site>,
     ) -> Option<(Outcome, [u64; MAX_HOOK_CTX_WORDS])> {
         let ctx_len = ctx_len.min(MAX_HOOK_CTX_WORDS);
         let mut ctx = ctx;
@@ -1458,21 +1669,25 @@ impl BpfProg {
             *w = 0;
         }
         let _confined = crate::domain::enter();
-        if let Some(image) = self.jit.as_ref() {
-            let slot_base = self.arenas.as_ref().map_or(0, |g| g.slot_base());
-            if self.native_path_admits(image, slot_base) {
-                let entry_base = self.arenas.as_ref().map_or(0, |g| g.slot_base_tagged());
-                let mut frame = self.acquire_atomic_frame()?;
-                let stats_start = crate::stats::run_start();
-                let mut continuation = narf_bpf_jit::NativeContinuation::default();
-                let (value, status) =
-                    self.invoke_native_on_stack(&ctx, entry_base, &mut frame, &mut continuation)?;
-                let outcome = Self::native_terminal_outcome(value, status);
-                self.record(outcome, stats_start);
-                // The JIT refuses the intrinsics that rewrite the context, so
-                // native code leaves it as it was.
-                return Some((outcome, ctx));
-            }
+        match site {
+            Some(site) => crate::perf::at(site, self.max_stack(), || {
+                self.run_wide_here(ctx, ctx_len, region)
+            }),
+            None => self.run_wide_here(ctx, ctx_len, region),
+        }
+    }
+
+    /// [`Self::run_wide`], confined and with the site in place.
+    fn run_wide_here(
+        &self,
+        ctx: [u64; MAX_HOOK_CTX_WORDS],
+        ctx_len: usize,
+        region: &mut [u8],
+    ) -> Option<(Outcome, [u64; MAX_HOOK_CTX_WORDS])> {
+        if let Some(outcome) = self.run_native(&ctx) {
+            // The JIT refuses the intrinsics that rewrite the context, so native
+            // code leaves it as it was.
+            return outcome.map(|outcome| (outcome, ctx));
         }
         let frame = self.acquire_atomic_frame()?;
         let registry = crate::kfunc::registry()?;
@@ -1491,8 +1706,10 @@ impl BpfProg {
         )
         .with_hook_ctx(ctx, ctx_len)
         .with_arenas(self.arenas())
-        .with_map_indices(&self.map_indices)
-        .with_packet_region(region);
+        .with_map_indices(&self.map_indices);
+        if self.is_sockmap_prog() {
+            vm = vm.with_packet_region(region);
+        }
         if self.linux_prog_type == Some(crate::sockmap::BPF_PROG_TYPE_SK_MSG) {
             vm = vm.with_sk_msg();
         }
@@ -1906,6 +2123,7 @@ impl BpfProg {
             || self.linux_prog_type == Some(BPF_PROG_TYPE_XDP)
             || self.linux_prog_type == Some(BPF_PROG_TYPE_SOCKET_FILTER)
             || self.linux_prog_type == Some(BPF_PROG_TYPE_TRACEPOINT)
+            || self.linux_prog_type == Some(BPF_PROG_TYPE_PERF_EVENT)
             || self.is_sockmap_prog()
             || self.struct_ops.is_some()
         {
@@ -2557,14 +2775,27 @@ impl narf_net::raw_sock::SkFilterProg for BpfProg {
 /// record, whose fields have 1, 2, 4 or 8 bytes. No tracepoint has a longer
 /// fixed part.
 static TRACEPOINT_CTX: [narf_bpf_verifier::ArgDesc; MAX_HOOK_CTX_WORDS] =
-    [narf_bpf_verifier::ArgDesc {
-        kind: narf_bpf_verifier::TypeKind::Scalar {
-            bits: 64,
-            signed: false,
-        },
-        domain: narf_bpf_verifier::ValidityDomain::Static,
-        flags: narf_bpf_verifier::ArgFlags::PACKED_CTX,
-    }; MAX_HOOK_CTX_WORDS];
+    [TRACEPOINT_WORD; MAX_HOOK_CTX_WORDS];
+
+/// A word of which a load may take a part.
+const TRACEPOINT_WORD: narf_bpf_verifier::ArgDesc = narf_bpf_verifier::ArgDesc {
+    kind: narf_bpf_verifier::TypeKind::Scalar {
+        bits: 64,
+        signed: false,
+    },
+    domain: narf_bpf_verifier::ValidityDomain::Static,
+    flags: narf_bpf_verifier::ArgFlags::PACKED_CTX,
+};
+
+/// The context of a `BPF_PROG_TYPE_PERF_EVENT` program
+/// (`pe_prog_is_valid_access`): a register can only be loaded whole, a part of
+/// `sample_period` and `addr` too.
+static PERF_EVENT_CTX: [narf_bpf_verifier::ArgDesc; PERF_EVENT_CTX_WORDS] = {
+    let mut words = [narf_bpf_verifier::ArgDesc::SCALAR64; PERF_EVENT_CTX_WORDS];
+    words[PERF_REGS_WORDS] = TRACEPOINT_WORD;
+    words[PERF_REGS_WORDS + 1] = TRACEPOINT_WORD;
+    words
+};
 
 /// The four scalar fields of the probe context tuple.
 static CTX_SCALARS: [narf_bpf_verifier::ArgDesc; MAX_CTX_WORDS] =

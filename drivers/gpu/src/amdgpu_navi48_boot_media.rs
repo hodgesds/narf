@@ -115,16 +115,8 @@ impl ColdBoot {
         if hw.pool.available() < request.bytes() {
             return Err(Error::Allocation);
         }
-        let image = hw
-            .firmware
-            .gfx
-            .images()
-            .map_err(Error::Firmware)?
-            .into_iter()
-            .zip(gfx::Source::ALL)
-            .find(|(_, source)| *source == gfx::Source::Vcn)
-            .ok_or(Error::Invalid)?
-            .0;
+        // One image, not the `[Image; 11]` set (#4035).
+        let image = hw.firmware.image(gfx::Source::Vcn)?;
         let bytes = image.payloads().next().ok_or(Error::Invalid)?.bytes().len();
         // SAFETY: the retained exclusive device owns its mapped doorbells;
         // constructors perform bounded validation and unpublished allocation.
@@ -212,9 +204,13 @@ impl ColdBoot {
             let vcn = hw.vcn.as_mut().ok_or(Error::Invalid)?;
             // SAFETY: SMU power-up completed; matching PSP TMR and GMC stay
             // alive and no client can access the ring or its backing memory.
-            unsafe { vcn.start(firmware, power).await }.map_err(Error::Vcn)?;
+            crate::out_of_line::boxed!(unsafe { vcn.start(firmware, power) })
+                .await
+                .map_err(Error::Vcn)?;
             // SAFETY: same retained prerequisites and exclusive transport.
-            unsafe { vcn.prove().await }.map_err(Error::Vcn)?;
+            crate::out_of_line::boxed!(unsafe { vcn.prove() })
+                .await
+                .map_err(Error::Vcn)?;
             // Retain the registration before enabling the VCPU master IRQ.
             // Failure/cancellation leaves the extra owner live, so the
             // three-queue fault re-arm path cannot assume media quiescence.
@@ -228,43 +224,65 @@ impl ColdBoot {
             );
             // SAFETY: matching retained registration, independent IH service,
             // drained kernel transport, exclusive OWNER and enabled CPU IRQs.
-            let mut proof = unsafe { vcn.prove_interrupts().await }.map_err(Error::Vcn)?;
+            let mut proof = crate::out_of_line::boxed!(unsafe { vcn.prove_interrupts() })
+                .await
+                .map_err(Error::Vcn)?;
             if keep_running || decode || encode || jpeg {
                 // SAFETY: no client publication yet; matching kernel VMID0,
                 // retained firmware and live registered source owner.
-                proof = unsafe { vcn.prove_ibs().await }.map_err(Error::Vcn)?;
+                proof = crate::out_of_line::boxed!(unsafe { vcn.prove_ibs() })
+                    .await
+                    .map_err(Error::Vcn)?;
             }
             if decode {
                 // SAFETY: same retained kernel VMID0/firmware/source owner,
                 // no intervening client publication and a drained IB proof.
-                unsafe { vcn.prove_decode().await }.map_err(Error::Vcn)?;
+                crate::out_of_line::boxed!(unsafe { vcn.prove_decode() })
+                    .await
+                    .map_err(Error::Vcn)?;
                 // SAFETY: the AVC proof drained the same retained transport;
                 // clients remain excluded through this independent Main8 proof.
-                unsafe { vcn.prove_hevc().await }.map_err(Error::Vcn)?;
+                crate::out_of_line::boxed!(unsafe { vcn.prove_hevc() })
+                    .await
+                    .map_err(Error::Vcn)?;
                 // SAFETY: no client publication; fresh drained Main8 transport.
-                unsafe { vcn.prove_hevc10().await }.map_err(Error::Vcn)?;
+                crate::out_of_line::boxed!(unsafe { vcn.prove_hevc10() })
+                    .await
+                    .map_err(Error::Vcn)?;
                 // SAFETY: retained kernel VMID0 and drained Main10 predecessor.
-                unsafe { vcn.prove_vp9().await }.map_err(Error::Vcn)?;
+                crate::out_of_line::boxed!(unsafe { vcn.prove_vp9() })
+                    .await
+                    .map_err(Error::Vcn)?;
                 // SAFETY: retained VMID0 and drained Profile0 predecessor.
-                unsafe { vcn.prove_vp9_10().await }.map_err(Error::Vcn)?;
+                crate::out_of_line::boxed!(unsafe { vcn.prove_vp9_10() })
+                    .await
+                    .map_err(Error::Vcn)?;
                 // SAFETY: retained VMID0 and drained Profile2 predecessor.
-                unsafe { vcn.prove_av1().await }.map_err(Error::Vcn)?;
+                crate::out_of_line::boxed!(unsafe { vcn.prove_av1() })
+                    .await
+                    .map_err(Error::Vcn)?;
                 // SAFETY: retained VMID0 and drained AV1 Main8 predecessor;
                 // clients remain excluded through the full P010 precision proof.
-                proof = unsafe { vcn.prove_av1_10().await }
+                proof = crate::out_of_line::boxed!(unsafe { vcn.prove_av1_10() })
+                    .await
                     .map_err(Error::Vcn)?
                     .completion;
             }
             if encode {
                 // SAFETY: same exclusive retained transport and kernel VMID0;
                 // no client can publish before this requested proof finishes.
-                unsafe { vcn.prove_encode().await }.map_err(Error::Vcn)?;
+                crate::out_of_line::boxed!(unsafe { vcn.prove_encode() })
+                    .await
+                    .map_err(Error::Vcn)?;
                 // SAFETY: same retained owner; exact encode output remains pinned
                 // through the independent decoder and per-component fidelity check.
-                unsafe { vcn.prove_hevc_encode().await }.map_err(Error::Vcn)?;
+                crate::out_of_line::boxed!(unsafe { vcn.prove_hevc_encode() })
+                    .await
+                    .map_err(Error::Vcn)?;
                 // SAFETY: same retained native owner; both AV1 arenas remain
                 // published through encode, fresh decode and fidelity validation.
-                proof = unsafe { vcn.prove_av1_encode().await }
+                proof = crate::out_of_line::boxed!(unsafe { vcn.prove_av1_encode() })
+                    .await
                     .map_err(Error::Vcn)?
                     .decoded
                     .completion;
@@ -272,14 +290,19 @@ impl ColdBoot {
             if jpeg {
                 // SAFETY: VCN retains the shared media range and GMC, no
                 // clients can publish, and IH/CPU delivery remains active.
-                unsafe { hw.prove_jpeg(doorbells, jpeg_decode, keep_running).await }?;
+                crate::out_of_line::boxed!(unsafe {
+                    hw.prove_jpeg(doorbells, jpeg_decode, keep_running)
+                })
+                .await?;
             }
             if keep_running {
-                hw.configure_media_power().await?;
+                crate::out_of_line::boxed!(hw.configure_media_power()).await?;
                 return Ok(proof);
             }
             // SAFETY: no client publication; the proof drained its whole ring.
-            unsafe { hw.vcn.as_mut().ok_or(Error::Invalid)?.stop().await }.map_err(Error::Vcn)?;
+            crate::out_of_line::boxed!(unsafe { hw.vcn.as_mut().expect("vcn prepared").stop() })
+                .await
+                .map_err(Error::Vcn)?;
             hw.power = Some({
                 let mut slot = smu::lock().await;
                 // SAFETY: stop proved VCPU/LMI retirement before domain power-down.

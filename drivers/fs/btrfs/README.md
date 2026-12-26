@@ -79,7 +79,8 @@ real laptop's btrfs root looks like.
   (target stored inline), `mknod` /
   `create_socket` (char/block device — raw-kernel-`dev_t` `rdev` — FIFO, socket),
   and hard links (`link` / `link_to`, same- or cross-directory, appending to the
-  shared `INODE_REF` and bumping `nlink`), each a COW mini-transaction that keeps
+  shared `INODE_REF` and bumping `nlink`), and `O_TMPFILE` (an unnamed file under
+  an orphan item, which `linkat` gives its first name), each a COW mini-transaction that keeps
   the directory `i_size`, back-refs, extent tree and free-space tree consistent —
   Linux-interoperable and `btrfs check`-clean.
 - Hash-colliding directory names share packed `DIR_ITEM` buckets and are handled
@@ -104,10 +105,10 @@ real laptop's btrfs root looks like.
   (`BtrfsVolume`) over one shared `VolCore`. The core holds the devices, the
   superblock, the node cache, the running transaction and its allocator, the
   pinned extents, the staged superblock and one commit timer (`registry`). One
-  batch takes operations of every subvolume; two trees that share blocks (a
-  subvolume and its snapshot) commit it first when both would change one
-  extent's references. Mounts of the same subvolume share its live root. A
-  mounted subvolume cannot be deleted (`Busy`). A read-only view of a
+  batch takes operations of every subvolume, and counts the references its trees
+  change in one place, so a subvolume and its snapshot are written side by side.
+  Mounts of the same subvolume share its live root. A
+  mounted subvolume can be deleted, and goes on for its mounts. A read-only view of a
   writable core refuses writes, and a read-write mount of a read-only core
   makes it writable unless a member device or the feature set forbids that.
   The core is freed when its last mount goes. `compress=` is recorded, but new
@@ -160,12 +161,14 @@ real laptop's btrfs root looks like.
   un-shares only the blocks on its own path (`backref.rs`,
   `update_ref_for_cow`).
 - Legacy `BTRFS_IOC_SNAP_DESTROY` and V2 deletion by name or subvolume id.
-  The parent namespace, root refs/item, UUID index, checksums, extent tree and
-  free-space tree update in one transaction. The tree is walked and reclaimed;
-  shared data loses only the deleted root's backref and is reclaimed with its
-  checksum/free space only after the final reference disappears. A tree that
-  still shares metadata blocks with another — a snapshot, or a subvolume that
-  has one — is refused as `Unsupported` until those blocks are un-shared.
+  As in Linux (`btrfs_delete_subvolume`) that takes the name, the root refs and
+  the UUID index entries away and marks the root item deleted, in one small
+  transaction. The tree stays readable and writable while a file or directory
+  of it is open or mapped or it is mounted. After that the reaper drops it
+  (`btrfs_drop_snapshot`): a bounded number of references per transaction, its
+  progress in the root item, so a mount goes on where the last one stopped.
+  Blocks a snapshot shares only lose the deleted tree's reference; a data
+  extent goes, with its checksums, with its last one.
   A target that still owns nested subvolumes returns `Busy`/`ENOTEMPTY`; deleting
   those children first and retrying removes the hierarchy bottom-up.
 - **statfs** reports total/free blocks (free approximated from the superblock's
@@ -332,18 +335,16 @@ items into a log tree and rewrites the last committed superblock to name it
 log does not carry (directories, renamed files, `notreelog`, no free-space
 tree, errors) commit instead. `write::log_replay::replay_log` runs once at
 mount: if the superblock names a log (`log_root != 0`, as a crash between an
-fsync and the next commit leaves it) it preloads every mapped subvolume log,
-replays each into its own fs tree in Linux's order (inode items, then names
-and file extents with their checksums, then link counts) as one transaction,
-and clears the pointer with that transaction's commit. A read-write mount
-fails if its log cannot be replayed. `write_log` is a test
-vehicle that writes an arbitrary log — the mounted subvolume's log tree plus
-the `log_root` tree mapping `subvolid → log`, in currently-free space — so
-directory replay is exercised in-kernel (`smoke_btrfs_tree_log_replay` and
-the nested-subvolume replay smoke). `DIR_LOG_INDEX` authoritative ranges
-replay missing entries through the normal unlink/rmdir transactions; logged
-directory indexes also reconstruct their hash-keyed `DIR_ITEM` twins;
-log-only range markers never leak into the FS tree.
+fsync and the next commit leaves it) it reads every subvolume's log and replays
+them stage by stage in Linux's order (inode items, directory entries, then
+names and file extents with their checksums, then link counts) as one
+transaction, and clears the pointer with that transaction's commit. Logs that
+Linux wrote are replayed as well as this driver's: directories, renamed and
+deleted names, extended references. A mount fails if its log cannot be
+replayed. `write_log` is a test vehicle that writes an arbitrary log, the
+mounted subvolume's log tree plus the `log_root` tree mapping
+`subvolid → log`, in currently-free space, so what only Linux logs is exercised
+in-kernel (`tests/log_replay.rs`).
 
 Bound (fails loudly): trees grow to at most `BTRFS_MAX_LEVEL` (8) levels. Trees
 taller than two levels are exercised in-kernel (`smoke_btrfs_tall_tree` writes and

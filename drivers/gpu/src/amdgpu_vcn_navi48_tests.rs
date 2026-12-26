@@ -754,7 +754,8 @@ fn fixture_capacity(capacity: u64) -> (Pool, Engine<Fake>) {
             fence_gone: false,
             fence_reads: 0,
         },
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         layout: Layout {
             vcn: VCN,
             nbio: NBIO,

@@ -102,7 +102,7 @@ fn phoenix_boot_refuses_other_gpus_before_allocation() -> TestResult {
     let result = unsafe {
         PhoenixColdBoot::new(
             &gpu,
-            Cap::bootstrap(),
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
             &pool,
             &device,
             [0x1000, 0x2000],
@@ -132,7 +132,7 @@ fn phoenix_boot_refuses_strix_before_allocation() -> TestResult {
     let result = unsafe {
         PhoenixColdBoot::new(
             &gpu,
-            Cap::bootstrap(),
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
             &pool,
             &device,
             [0x1000, 0x2000],
@@ -425,7 +425,11 @@ fn resource_page() -> (Box<ResourcePage>, Pool) {
 fn phoenix_mes_resource1_zeroes_and_quarantines_its_owned_page() -> TestResult {
     let (page, pool) = resource_page();
     let mut memory = pool.reserve(4096).unwrap();
-    let packet = prepare_mes_resource1(&mut memory, Cap::bootstrap()).unwrap();
+    let packet = prepare_mes_resource1(
+        &mut memory,
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+    )
+    .unwrap();
     assert!(page.0.iter().all(|&v| v == 0));
     assert_eq!((packet[13], packet[14]), (0x0040_0000, 8));
     assert!(!memory.reusable_for_test());
@@ -448,7 +452,8 @@ kernel_test_in!(
 fn phoenix_mes_resource1_revocation_prevents_writes_and_publication() -> TestResult {
     let (page, pool) = resource_page();
     let mut memory = pool.reserve(4096).unwrap();
-    let cap: Cap<BusDeviceCap, Write> = Cap::bootstrap();
+    let cap: Cap<BusDeviceCap, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     cap.revoke();
     assert_eq!(prepare_mes_resource1(&mut memory, cap), Err(Error::Revoked));
     assert!(page.0.iter().all(|&v| v == 0xa5a5_5a5a));
@@ -703,7 +708,8 @@ fn rlc_banks() -> Banks {
 }
 
 fn phoenix_power_gating_accepts_self_clearing_safe_mode_commands() -> TestResult {
-    let authority = Cap::bootstrap();
+    let authority =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let mut smu = rlc_smu(authority);
     for delay_reads in [0, 1, 3] {
         let mut hw = GcPower {
@@ -775,7 +781,8 @@ fn phoenix_power_gating_enters_safe_mode_only_under_cg_mask() -> TestResult {
     if phoenix_cg_flags(&BootOptions::parse("quiet amdgpu.cg_mask=0 splash")) != 0 {
         return TestResult::Fail("amdgpu.cg_mask=0 kept Phoenix clock-gating flags");
     }
-    let authority = Cap::bootstrap();
+    let authority =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let mut smu = rlc_smu(authority);
     for (cmdline, cntl, safe) in cases {
         let mut hw = GcPower {

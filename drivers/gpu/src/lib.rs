@@ -180,6 +180,11 @@ pub mod amdgpu_poll_caps;
 #[path = "amdgpu_cp_navi22.rs"]
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_rdna2_cp;
+#[cfg(all(
+    any(test, feature = "kernel-test"),
+    any(feature = "amdgpu", feature = "intel")
+))]
+mod creator;
 pub mod fixture_deadline;
 pub mod fixture_poll_budget;
 #[cfg(feature = "amdgpu")]

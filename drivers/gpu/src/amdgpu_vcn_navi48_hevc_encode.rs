@@ -8,7 +8,7 @@ use crate::amdgpu_navi48_interrupts::{Observer, Source};
 use alloc::vec::Vec;
 use hevc_encode_words as e;
 
-impl<I: Io> Engine<I> {
+impl<I: Io + Send> Engine<I> {
     pub(super) async fn prove_hevc_encode(
         &mut self,
         observer: &mut impl Observer,

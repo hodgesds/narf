@@ -477,7 +477,7 @@ impl Owner {
     /// The maintenance operation's channel-switch step.
     pub(super) async fn service_channel_switch(
         &mut self,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<(), &'static str> {
         if self.phase != super::Phase::DataPrepared || !self.channel_switch_pending() {
             return Ok(());
@@ -490,7 +490,7 @@ impl Owner {
 
     async fn service_channel_switch_inner(
         &mut self,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<(), &'static str> {
         if let Some(id) = self.switch_mut().and_then(|s| s.cancel.take()) {
             // iwl_mvm_cancel_channel_switch: CMD_ASYNC, a failure is only
@@ -565,7 +565,7 @@ impl Owner {
     async fn switch_disable_tx(
         &mut self,
         disable: bool,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<(), &'static str> {
         self.check_link_power(&policy()?)?;
         let reply = self
@@ -581,7 +581,7 @@ impl Owner {
     /// -> `iwl_mvm_mld_switch_vif_chanctx` (SWAP_CONTEXTS on PHY 0).
     async fn switch_channel(
         &mut self,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<(), &'static str> {
         let (target, base) = {
             let switch = self.switch_ref().ok_or("no MVM channel switch owner")?;

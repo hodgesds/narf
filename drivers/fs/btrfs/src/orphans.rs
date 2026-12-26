@@ -60,6 +60,10 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// Discover persisted orphans when opening a writable subvolume. Live
     /// nodes on other views of this core still pin their inode anchors.
     pub(crate) async fn recover_orphans(&self) -> Result<(), FsError> {
+        if self.admits_admin_writes() {
+            let _op = self.begin_admin().await?;
+            alloc::boxed::Box::pin(self.find_dead_roots()).await?;
+        }
         if !self.admits_writes() {
             return Ok(());
         }
@@ -98,7 +102,8 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             return Evicted::Held;
         }
         let view = Self::view_for_tree(self.core(), tree);
-        if !view.supports_writes() {
+        // With a deleted subvolume that is being dropped its inodes go too.
+        if !view.supports_writes() || view.subvol_is_dropped(tree) {
             self.end_eviction(tree, ino);
             return Evicted::Held;
         }
@@ -235,7 +240,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             after = Some(last);
             for (tree, ino) in batch {
                 let view = Self::view_for_tree(self.core(), tree);
-                if !view.supports_writes() {
+                if !view.supports_writes() || view.subvol_is_dropped(tree) {
                     continue;
                 }
                 if !self.claim_for_eviction(tree, ino) {

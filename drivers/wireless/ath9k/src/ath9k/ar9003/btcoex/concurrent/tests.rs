@@ -86,7 +86,8 @@ pub(in crate::ath9k) fn fixture(device: u16, frequency: u16) -> Result<Fixture, 
     };
     let gain = image[eeprom::modal_base(frequency >= 4800) + eeprom::modal::ANTENNA_GAIN] as i8;
     bytes[54..60].copy_from_slice(&[channel, 20, mask, mask, gain.max(0) as u8, 40]);
-    let cap = Cap::<FirmwareBlob, Read>::bootstrap();
+    let cap = Cap::<FirmwareBlob, Read>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let grant = Source::Verified {
         bytes,
         signer: Some([0x46; 32]),
@@ -132,7 +133,8 @@ struct Model {
 impl Model {
     fn new() -> Self {
         Self {
-            pci: Cap::bootstrap(),
+            pci: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             regs: RefCell::new(BTreeMap::from([(0x7044, 2)])),
             writes: RefCell::new(Vec::new()),
             corrupt: Cell::new(None),
