@@ -209,9 +209,9 @@ kernel_test_in!(
     gart_navi22_binds_snooped_system_pages_and_unbinds_after_ack
 );
 
-/// The user fences' window is the table's last 510 entries and the addresses
-/// that they translate. It does not stop a restart, and ends with the GART.
-fn gart_navi22_window_is_the_end_of_the_gart() -> TestResult {
+/// `amdgpu_gart` has the GART from its fifth MiB on. That does not stop a
+/// restart, and ends with the GART.
+fn gart_navi22_window_is_the_rest_of_the_gart() -> TestResult {
     use crate::amdgpu_gart::tests::{place, Flushes};
     let window = |engine: &Engine<Fake>| {
         let gart = engine.gart.as_ref()?;
@@ -222,10 +222,10 @@ fn gart_navi22_window_is_the_end_of_the_gart() -> TestResult {
     let Some((first, info)) = window(&engine) else {
         return TestResult::Fail("an enabled GART has no window");
     };
-    let page = GART_SIZE / 4096 - 510;
+    let (page, pages) = (1024, (512 << 20) / 4096);
     let entries = bar(physical(info.table)) + page * 8;
-    if first != (entries, 510 * 8, info.start + page * 4096) {
-        return TestResult::Fail("the window is not the end of the GART");
+    if first != (entries, (pages - page) * 8, info.start + page * 4096) {
+        return TestResult::Fail("the window is not the rest of the GART");
     }
     // SAFETY: the engine and its registers are fakes; nothing runs on it.
     if unsafe { engine.rearm() }.is_err() || window(&engine).is_some() {
@@ -235,7 +235,7 @@ fn gart_navi22_window_is_the_end_of_the_gart() -> TestResult {
 }
 kernel_test_in!(
     "drivers/gpu/gmc-navi22",
-    gart_navi22_window_is_the_end_of_the_gart
+    gart_navi22_window_is_the_rest_of_the_gart
 );
 
 fn gart_navi22_timeout_cancel_and_order_fail_closed() -> TestResult {

@@ -570,12 +570,14 @@ pub fn capture() {
 // DELTA (2026-12-24, sleep states): PostCore gains `sleep-state-gates`
 // (after `cpu-idle`), Late gains `pm-trace` (after
 // `suspend-stats-debugfs`).
-// DELTA (2026-12-24, ACPI GPEs, USB touchpads, pstore): Subsys gains
-// `acpi-gpes` (after `acpi-input`) and `usb-hid-touchpad-pm` (after
-// `usb-serial-pm`), Device gains `pstore` (after `psmouse-extensions`).
 // DELTA (2026-12-24, sleep order): `usb-bus-pm` moves from Subsys to
 // PostCore (before `cpu-idle`).
 // DELTA (2026-12-24, vmgenid): Device gains `vmgenid` (after `pvpanic-acpi`).
+// DELTA (2026-12-25, five merges at once): Subsys gains
+// `usb-hid-touchpad-pm` (after `usb-serial-pm`), `fingerprint-bus-bind`
+// (after `wwan-usb-mbim`) and `acpi-gpes` (after `acpi-input`), Device gains
+// `pstore` (after `psmouse-extensions`), Late gains `perf-pmus` (before
+// `measured-boot`). Derived from the registration sites.
 // DELTA (2026-12-24, AC'97 and AudioPCI): Subsys gains `snd-intel8x0` and
 // `snd-ens137x` (after `hda-pci`, their order in `audio/src/lib.rs`).
 // DELTA (2026-12-24, Fusion MPT): Subsys gains `mptfusion` (after `mpt3sas`),
@@ -738,6 +740,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "media-rtl2832",
         "media-tc358743",
         "wwan-usb-mbim",
+        "fingerprint-bus-bind",
         "ext-fs-factory",
         "ext4-fs-features",
         "fat-fs-factory",
@@ -846,7 +849,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "itco_wdt",
         "pl011",
         "psmouse",
-    ], // subsys: 209
+    ], // subsys: 227
     &[
         "modules-sysfs",
         "dynamic-debug-control",
@@ -918,7 +921,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "ina226",
         "ina219",
         "sht3x",
-    ], // device: 55
+    ], // device: 58
     &[
         "bpf-leds/worker",
         "nvme-aer-supervisor",
@@ -1001,6 +1004,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "cpufreq-init",
         "freq-invariance",
         "initramfs-mount-at-boot",
+        "perf-pmus",
         "measured-boot",
         "fb-console-install",
         "fb-wc-remap",
@@ -1029,7 +1033,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "virtio-gpu-splash",
         "mt76-firmware",
         "amdgpu-discrete-firmware",
-    ], // late: 104
+    ], // late: 110
 ];
 
 /// The recorded baseline for the running arch, if one has been

@@ -220,6 +220,60 @@ pub mod conntrack {
     }
 }
 
+/// `net.{ipv4,ipv6}.fib_multipath_*`: which of the next hops of a route a packet
+/// takes, `narf-net` decides by them.
+pub mod multipath {
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    /// `net.ipv4.fib_multipath_hash_policy`, as [`IPV6_HASH_POLICY`]; IPv4 has no
+    /// flow label, and 0 is the addresses alone. Linux default 0.
+    pub static IPV4_HASH_POLICY: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv4.fib_multipath_hash_fields`.
+    pub static IPV4_HASH_FIELDS: AtomicU32 = AtomicU32::new(DEFAULT_FIELDS);
+
+    /// `net.ipv4.fib_multipath_use_neigh`: give no flow to a next hop whose
+    /// neighbour has not answered. Linux default 0.
+    pub static IPV4_USE_NEIGH: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv4.fib_multipath_hash_seed`, for IPv6 too: what the hashes of flows
+    /// start from, so that hosts with one seed hash alike. Linux default 0: a
+    /// random number of this boot.
+    pub static HASH_SEED: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv6.fib_multipath_hash_policy`: the hash of a flow is that of its
+    /// addresses, flow label and protocol (0), of its addresses, protocol and
+    /// ports (1), as 0 but of what a tunnel carries (2), or of
+    /// [`IPV6_HASH_FIELDS`] (3). Linux default 0.
+    pub static IPV6_HASH_POLICY: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv6.fib_multipath_hash_fields`.
+    pub static IPV6_HASH_FIELDS: AtomicU32 = AtomicU32::new(DEFAULT_FIELDS);
+
+    /// `FIB_MULTIPATH_HASH_FIELD_DEFAULT_MASK`: the addresses and the protocol.
+    const DEFAULT_FIELDS: u32 = 0x7;
+    /// `FIB_MULTIPATH_HASH_FIELD_ALL_MASK`.
+    pub const ALL_FIELDS: u32 = 0xfff;
+
+    /// `fib_multipath_hash_policy` and `fib_multipath_hash_fields` of an address
+    /// family.
+    pub fn hash_policy(v6: bool) -> (u32, u32) {
+        let (policy, fields) = if v6 {
+            (&IPV6_HASH_POLICY, &IPV6_HASH_FIELDS)
+        } else {
+            (&IPV4_HASH_POLICY, &IPV4_HASH_FIELDS)
+        };
+        (
+            policy.load(Ordering::Relaxed),
+            fields.load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn ipv4_uses_neigh() -> bool {
+        IPV4_USE_NEIGH.load(Ordering::Relaxed) != 0
+    }
+}
+
 /// `net.ipv4.*` tunables.
 pub mod ipv4 {
     use alloc::collections::BTreeMap;
@@ -272,6 +326,14 @@ pub mod ipv4 {
 
     /// `net.ipv4.conf.default.accept_local`, seeding new devices.
     pub static ACCEPT_LOCAL_DEFAULT: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv4.conf.all.src_valid_mark`: the way back that `rp_filter` asks
+    /// for is looked up with the packet's mark. On for a device when this or its
+    /// own value is (`IN_DEV_ORCONF`). Linux default 0.
+    pub static SRC_VALID_MARK_ALL: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv4.conf.default.src_valid_mark`, seeding new devices.
+    pub static SRC_VALID_MARK_DEFAULT: AtomicU32 = AtomicU32::new(0);
 
     /// `net.ipv4.conf.all.route_localnet`: 127.0.0.0/8 is not martian on a
     /// device other than `lo`. On for a device when this or its own value is
@@ -336,6 +398,7 @@ pub mod ipv4 {
         send_redirects: u32,
         rp_filter: u32,
         accept_local: u32,
+        src_valid_mark: u32,
         route_localnet: u32,
         log_martians: u32,
         ignore_linkdown: u32,
@@ -349,6 +412,7 @@ pub mod ipv4 {
                 send_redirects: SEND_REDIRECTS_DEFAULT.load(Ordering::Relaxed),
                 rp_filter: RP_FILTER_DEFAULT.load(Ordering::Relaxed),
                 accept_local: ACCEPT_LOCAL_DEFAULT.load(Ordering::Relaxed),
+                src_valid_mark: SRC_VALID_MARK_DEFAULT.load(Ordering::Relaxed),
                 route_localnet: ROUTE_LOCALNET_DEFAULT.load(Ordering::Relaxed),
                 log_martians: LOG_MARTIANS_DEFAULT.load(Ordering::Relaxed),
                 ignore_linkdown: IGNORE_LINKDOWN_DEFAULT.load(Ordering::Relaxed),
@@ -731,6 +795,35 @@ pub mod ipv4 {
         }
     }
 
+    /// `IN_DEV_SRC_VMARK`: `conf.all` or the device's own value.
+    pub fn src_valid_mark(iface: &str) -> bool {
+        SRC_VALID_MARK_ALL.load(Ordering::Relaxed) != 0 || device_src_valid_mark_value(iface) != 0
+    }
+
+    /// The raw per-interface `src_valid_mark` value, as procfs prints it.
+    pub fn device_src_valid_mark_value(iface: &str) -> u32 {
+        let g = DEV_CONF.lock();
+        match g.get(iface) {
+            Some(d) => d.src_valid_mark,
+            None => SRC_VALID_MARK_DEFAULT.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Set one interface's `conf.<dev>.src_valid_mark`.
+    pub fn set_device_src_valid_mark(iface: &str, v: u32) {
+        let mut g = DEV_CONF.lock();
+        match g.get_mut(iface) {
+            Some(d) => d.src_valid_mark = v,
+            None => {
+                let conf = DevConf {
+                    src_valid_mark: v,
+                    ..DevConf::seeded()
+                };
+                g.insert(String::from(iface), conf);
+            }
+        }
+    }
+
     /// `IN_DEV_ROUTE_LOCALNET`: `conf.all` or the device's own value.
     pub fn route_localnet(iface: &str) -> bool {
         ROUTE_LOCALNET_ALL.load(Ordering::Relaxed) != 0 || device_route_localnet_value(iface) != 0
@@ -844,6 +937,8 @@ pub mod ipv4 {
         RP_FILTER_DEFAULT.store(0, Ordering::Relaxed);
         ACCEPT_LOCAL_ALL.store(0, Ordering::Relaxed);
         ACCEPT_LOCAL_DEFAULT.store(0, Ordering::Relaxed);
+        SRC_VALID_MARK_ALL.store(0, Ordering::Relaxed);
+        SRC_VALID_MARK_DEFAULT.store(0, Ordering::Relaxed);
         ROUTE_LOCALNET_ALL.store(0, Ordering::Relaxed);
         ROUTE_LOCALNET_DEFAULT.store(0, Ordering::Relaxed);
         LOG_MARTIANS_ALL.store(0, Ordering::Relaxed);
@@ -886,9 +981,11 @@ pub mod ipv6 {
         MaxAddresses,
         AcceptDad,
         DadTransmits,
+        KeepAddrOnDown,
+        IgnoreRoutesWithLinkdown,
     }
 
-    const KEYS: usize = 12;
+    const KEYS: usize = 14;
 
     impl Key {
         /// Every key, in procfs order.
@@ -905,6 +1002,8 @@ pub mod ipv6 {
             Key::MaxAddresses,
             Key::AcceptDad,
             Key::DadTransmits,
+            Key::KeepAddrOnDown,
+            Key::IgnoreRoutesWithLinkdown,
         ];
 
         /// The file name under `conf/<dev>/`.
@@ -922,6 +1021,8 @@ pub mod ipv6 {
                 Key::MaxAddresses => "max_addresses",
                 Key::AcceptDad => "accept_dad",
                 Key::DadTransmits => "dad_transmits",
+                Key::KeepAddrOnDown => "keep_addr_on_down",
+                Key::IgnoreRoutesWithLinkdown => "ignore_routes_with_linkdown",
             }
         }
 
@@ -958,6 +1059,7 @@ pub mod ipv6 {
                 Key::AcceptRa | Key::Autoconf | Key::AcceptRedirects => 1,
                 Key::AcceptDad | Key::DadTransmits => 1,
                 Key::UseTempaddr | Key::DisableIpv6 | Key::AddrGenMode | Key::Forwarding => 0,
+                Key::KeepAddrOnDown | Key::IgnoreRoutesWithLinkdown => 0,
                 Key::HopLimit => 64,
                 Key::Mtu => 1280,
                 // IPV6_MAX_ADDRESSES.
@@ -980,6 +1082,8 @@ pub mod ipv6 {
             AtomicI32::new(Key::MaxAddresses.linux_default()),
             AtomicI32::new(Key::AcceptDad.linux_default()),
             AtomicI32::new(Key::DadTransmits.linux_default()),
+            AtomicI32::new(Key::KeepAddrOnDown.linux_default()),
+            AtomicI32::new(Key::IgnoreRoutesWithLinkdown.linux_default()),
         ]
     }
 
@@ -1002,10 +1106,14 @@ pub mod ipv6 {
     /// Write `conf.all.<key>`. `disable_ipv6` reaches every device, as
     /// `addrconf_disable_ipv6` writes it into each `inet6_dev`;
     /// `forwarding` likewise (`addrconf_sysctl_forwarding` writes
-    /// every device's `cnf.forwarding` and the default).
+    /// every device's `cnf.forwarding` and the default), and
+    /// `ignore_routes_with_linkdown` (`addrconf_fixup_linkdown`).
     pub fn set_all(key: Key, v: i32) {
         ALL[key.index()].store(v, Ordering::Relaxed);
-        if key == Key::DisableIpv6 || key == Key::Forwarding {
+        if matches!(
+            key,
+            Key::DisableIpv6 | Key::Forwarding | Key::IgnoreRoutesWithLinkdown
+        ) {
             DEFAULT[key.index()].store(v, Ordering::Relaxed);
             for values in DEV_CONF.lock().values_mut() {
                 values[key.index()] = v;
@@ -1087,6 +1195,23 @@ pub mod ipv6 {
     /// does not arise until the forwarding datapath lands.
     pub fn accept_ra(iface: &str) -> bool {
         device(iface, Key::AcceptRa) != 0
+    }
+
+    /// Whether the addresses of `iface` without an end stay when it is set down:
+    /// `keep_addr_on_down` for all or, where that is 0, of the device is above 0,
+    /// and IPv6 is not disabled for it (`addrconf_ifdown`).
+    pub fn keep_addr_on_down(iface: &str) -> bool {
+        let keep = match all(Key::KeepAddrOnDown) {
+            0 => device(iface, Key::KeepAddrOnDown),
+            keep => keep,
+        };
+        keep > 0 && device(iface, Key::DisableIpv6) == 0
+    }
+
+    /// `ip6_ignore_linkdown`: whether IPv6 routes out of `iface` go unused while it
+    /// has no carrier.
+    pub fn ignores_routes_with_linkdown(iface: &str) -> bool {
+        device(iface, Key::IgnoreRoutesWithLinkdown) != 0
     }
 
     /// `in6_dev->cnf.autoconf`: whether a prefix makes SLAAC addresses.

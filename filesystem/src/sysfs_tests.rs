@@ -759,6 +759,7 @@ fn smoke_sysfs_class_net_attrs_are_linuxs() -> TestResult {
     fn two_devices() -> Vec<NetIfaceInfo> {
         alloc::vec![
             NetIfaceInfo {
+                key: "lo".to_string(),
                 name: "lo".to_string(),
                 mac: [0; 6],
                 mtu: 65536,
@@ -773,6 +774,7 @@ fn smoke_sysfs_class_net_attrs_are_linuxs() -> TestResult {
                 ..NetIfaceInfo::default()
             },
             NetIfaceInfo {
+                key: "eth0".to_string(),
                 name: "eth0".to_string(),
                 mac: [0x52, 0x54, 0, 0x12, 0x34, 0x56],
                 mtu: 1500,
@@ -946,6 +948,7 @@ fn smoke_sysfs_net_boot_add_uses_canonical_device_paths() -> TestResult {
     fn three_devices() -> Vec<NetIfaceInfo> {
         let mut devices = alloc::vec![
             NetIfaceInfo {
+                key: "lo".to_string(),
                 name: "lo".to_string(),
                 mac: [0; 6],
                 mtu: 65536,
@@ -960,6 +963,7 @@ fn smoke_sysfs_net_boot_add_uses_canonical_device_paths() -> TestResult {
                 ..NetIfaceInfo::default()
             },
             NetIfaceInfo {
+                key: "eth0".to_string(),
                 name: "eth0".to_string(),
                 mac: [0x52, 0x54, 0, 0x12, 0x34, 0x56],
                 mtu: 1500,
@@ -1113,6 +1117,7 @@ fn smoke_sysfs_net_wireless_phy80211_symlink_and_devtype() -> TestResult {
     crate::uevent::__reset_for_test();
     fn wireless_device() -> Vec<NetIfaceInfo> {
         alloc::vec![NetIfaceInfo {
+            key: "wlan0".to_string(),
             name: "wlan0".to_string(),
             mac: [0x14, 0x5a, 0xfc, 0x12, 0x34, 0x56],
             mtu: 1500,
@@ -1211,6 +1216,155 @@ kernel_test_in!(
     smoke_sysfs_net_wireless_phy80211_symlink_and_devtype
 );
 
+/// `device_rename`: a device that gets another name has a `move` event with the
+/// old path. `net_class.namespace`: every network namespace has its own devices in
+/// `/sys/class/net`, and hears of those alone.
+fn smoke_sysfs_net_devices_by_name_and_namespace() -> TestResult {
+    use crate::sysfs::NetIfaceInfo;
+    use crate::uevent::UeventScope;
+
+    fn dev(key: &str, net_ns: u64, name: &str, ifindex: u32) -> NetIfaceInfo {
+        NetIfaceInfo {
+            key: key.to_string(),
+            net_ns,
+            name: name.to_string(),
+            ifindex,
+            ..NetIfaceInfo::default()
+        }
+    }
+    fn first() -> Vec<NetIfaceInfo> {
+        alloc::vec![dev("eth0", 0, "eth0", 2), dev("eth0:1", 7, "eth0", 3)]
+    }
+    fn renamed() -> Vec<NetIfaceInfo> {
+        alloc::vec![dev("eth0", 0, "lan0", 2), dev("eth0:1", 7, "eth0", 3)]
+    }
+    fn moved() -> Vec<NetIfaceInfo> {
+        alloc::vec![dev("eth0", 7, "lan0", 2), dev("eth0:1", 7, "eth0", 3)]
+    }
+    fn read(net_ns: u64, name: &str) -> Option<String> {
+        let mut dir = SysFs::of_net_ns(net_ns).root();
+        for component in ["devices", "virtual", "net", name] {
+            dir = dir.lookup_dir(component)?;
+        }
+        let file = dir.lookup("ifindex")?;
+        let mut buf = [0u8; 16];
+        let n = narf_scheduler::block_on_spin(file.read(0, &mut buf)).ok()?;
+        core::str::from_utf8(&buf[..n]).ok().map(String::from)
+    }
+    fn class(net_ns: u64) -> Vec<String> {
+        let root = SysFs::of_net_ns(net_ns).root();
+        let class = root
+            .lookup_dir("class")
+            .and_then(|dir| dir.lookup_dir("net"));
+        let mut names: Vec<String> = class.map_or_else(Vec::new, |dir| {
+            let entries = dir.enumerate(0, usize::MAX).into_iter();
+            entries.map(|(name, _)| name).collect()
+        });
+        names.sort();
+        names
+    }
+
+    crate::sysfs::__reset_for_test();
+    crate::uevent::__reset_for_test();
+    crate::sysfs::install_net_snapshot_hook(first);
+    crate::sysfs::populate_net_class();
+    let mut readers = [UeventScope::Initial, UeventScope::Namespace(7)].map(|scope| {
+        let mut reader = crate::uevent::UeventReader::new();
+        reader.set_scope(scope);
+        reader
+    });
+    let mut heard = |who: usize| -> Vec<(UeventAction, String, Option<String>)> {
+        let events = readers[who].drain(16).into_iter();
+        let old = |event: &crate::uevent::UeventEnv| {
+            let old = event.extras.iter().find(|(key, _)| key == "DEVPATH_OLD");
+            old.map(|(_, path)| path.clone())
+        };
+        events
+            .map(|event| (event.action, event.devpath.clone(), old(&event)))
+            .collect()
+    };
+    let path = |name: &str| alloc::format!("/devices/virtual/net/{name}");
+    let result = (|| {
+        if read(0, "eth0").as_deref() != Some("2\n") || read(7, "eth0").as_deref() != Some("3\n") {
+            return Err("two devices of one name are not told apart");
+        }
+        if class(0) != ["eth0"] || class(7) != ["eth0"] || !class(8).is_empty() {
+            return Err("/sys/class/net has devices of another namespace");
+        }
+        crate::sysfs::install_net_snapshot_hook(renamed);
+        crate::sysfs::sync_net_iface("eth0", true);
+        if heard(0) != [(UeventAction::Move, path("lan0"), Some(path("eth0")))]
+            || !heard(1).is_empty()
+        {
+            return Err("a renamed device has no move event of its namespace");
+        }
+        if class(0) != ["lan0"] || read(0, "eth0").is_some() || class(7) != ["eth0"] {
+            return Err("a renamed device did not move in sysfs");
+        }
+        crate::sysfs::install_net_snapshot_hook(moved);
+        crate::sysfs::sync_net_iface("eth0", true);
+        if heard(0) != [(UeventAction::Remove, path("lan0"), None)]
+            || heard(1) != [(UeventAction::Add, path("lan0"), None)]
+        {
+            return Err("a device that went to a namespace is not removed here and new there");
+        }
+        if !class(0).is_empty() || class(7) != ["eth0", "lan0"] {
+            return Err("a device is not in the sysfs of its namespace alone");
+        }
+        // One that is not in sysfs takes nothing of its name along.
+        crate::sysfs::unpublish_net_iface("lan0");
+        if class(7) != ["eth0", "lan0"] {
+            return Err("a device was removed by the name of another one");
+        }
+        Ok(())
+    })();
+    crate::sysfs::install_net_snapshot_hook(Vec::new);
+    crate::sysfs::__reset_for_test();
+    crate::uevent::__reset_for_test();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(message) => TestResult::Fail(message),
+    }
+}
+kernel_test_in!("filesystem", smoke_sysfs_net_devices_by_name_and_namespace);
+
+/// `netdev_class_create_file_ns`: the file of a sysfs is about the network
+/// namespace of that sysfs, whoever reads or writes it.
+fn smoke_sysfs_attribute_of_each_network_namespace() -> TestResult {
+    use narf_scheduler::block_on_spin;
+
+    let kobj = Kobject::new_root("net-attr-smoke");
+    crate::sysfs::kobject_add_net_attr(
+        &kobj,
+        "masters",
+        |net_ns| alloc::format!("{net_ns}\n"),
+        |net_ns, _| match net_ns {
+            7 => Ok(()),
+            _ => Err(crate::FsError::InvalidData),
+        },
+    );
+    for (net_ns, text) in [(0, "0\n"), (7, "7\n")] {
+        let Some(file) = crate::sysfs::__net_dir_for_test(&kobj, net_ns).lookup("masters") else {
+            return TestResult::Fail("no attribute");
+        };
+        // As open(2) does.
+        let file = file.open_instance().unwrap_or(file);
+        let mut buf = [0u8; 16];
+        let n = block_on_spin(file.read(0, &mut buf)).unwrap_or(0);
+        if &buf[..n] != text.as_bytes() || file.stat().size != text.len() as u64 {
+            return TestResult::Fail("the file is about another namespace");
+        }
+        if block_on_spin(file.write(0, b"x")).is_ok() != (net_ns == 7) {
+            return TestResult::Fail("a write went to another namespace");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem",
+    smoke_sysfs_attribute_of_each_network_namespace
+);
+
 fn smoke_sysfs_net_sync_and_unpublish_late_wireless() -> TestResult {
     use crate::sysfs::{NetIfaceInfo, NetPciParent};
 
@@ -1223,6 +1377,7 @@ fn smoke_sysfs_net_sync_and_unpublish_late_wireless() -> TestResult {
 
     fn virtual_wlan() -> Vec<NetIfaceInfo> {
         alloc::vec![NetIfaceInfo {
+            key: "wlan0".to_string(),
             name: "wlan0".to_string(),
             mac: [0xf0, 0xa6, 0x54, 0x13, 0x95, 0x7b],
             mtu: 1500,
@@ -3771,6 +3926,7 @@ fn smoke_sysfs_bonding_slave_dir() -> TestResult {
 
     fn device() -> Vec<NetIfaceInfo> {
         alloc::vec![NetIfaceInfo {
+            key: "slave0".to_string(),
             name: "slave0".to_string(),
             mtu: 1500,
             ifindex: 5,
@@ -3850,6 +4006,7 @@ fn smoke_sysfs_net_adjacency_links() -> TestResult {
     fn devices() -> Vec<NetIfaceInfo> {
         alloc::vec![
             NetIfaceInfo {
+                key: "adj0".to_string(),
                 name: "adj0".to_string(),
                 ifindex: 6,
                 pci_parent: Some(NetPciParent {
@@ -3867,6 +4024,7 @@ fn smoke_sysfs_net_adjacency_links() -> TestResult {
                 ..NetIfaceInfo::default()
             },
             NetIfaceInfo {
+                key: "adjbond".to_string(),
                 name: "adjbond".to_string(),
                 ifindex: 7,
                 ..NetIfaceInfo::default()
@@ -3949,9 +4107,16 @@ fn smoke_sysfs_bridge_port_dir() -> TestResult {
     static PORT: AtomicBool = AtomicBool::new(false);
 
     fn devices() -> Vec<NetIfaceInfo> {
-        ["br0", "port0"]
+        named("br0", "port0")
+    }
+    fn renamed() -> Vec<NetIfaceInfo> {
+        named("lan", "wan")
+    }
+    fn named(bridge: &str, port: &str) -> Vec<NetIfaceInfo> {
+        [("br0", bridge), ("port0", port)]
             .into_iter()
-            .map(|name| NetIfaceInfo {
+            .map(|(key, name)| NetIfaceInfo {
+                key: key.to_string(),
                 name: name.to_string(),
                 mtu: 1500,
                 ..NetIfaceInfo::default()
@@ -4012,9 +4177,28 @@ fn smoke_sysfs_bridge_port_dir() -> TestResult {
         {
             return Err("the port and the bridge do not lead to each other");
         }
+        // `br_sysfs_renameif`: the links follow the names.
+        crate::sysfs::install_net_snapshot_hook(renamed);
+        crate::sysfs::sync_net_iface("port0", false);
+        crate::sysfs::sync_net_iface("br0", false);
+        crate::sysfs::sync_bridge_port("port0");
+        let port = net.get_child("wan").ok_or("the port is not renamed")?;
+        let bridge = net.get_child("lan").ok_or("the bridge is not renamed")?;
+        let brif = bridge
+            .get_child("brif")
+            .ok_or("a renamed bridge without brif")?;
+        let dir = port
+            .get_child("brport")
+            .ok_or("a renamed port without brport")?;
+        if dir.get_symlink("bridge").as_deref() != Some("../../lan")
+            || brif.symlink_names() != ["wan"]
+            || brif.get_symlink("wan").as_deref() != Some("../../wan/brport")
+        {
+            return Err("the links do not follow the names");
+        }
         PORT.store(false, Ordering::Relaxed);
         crate::sysfs::sync_bridge_port("port0");
-        if port.get_child("brport").is_some() || brif.get_symlink("port0").is_some() {
+        if port.get_child("brport").is_some() || brif.get_symlink("wan").is_some() {
             return Err("brport stays when the port leaves");
         }
         Ok(())

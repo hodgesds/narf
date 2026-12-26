@@ -678,6 +678,8 @@ pub enum Udp6SendError {
     NeighborPending,
     NoSourceAddress,
     DeviceFailure,
+    /// The errno of a rule that refuses the datagram.
+    Refused(i32),
     /// `udp_v6_send_skb`'s -EINVAL for a GSO send: more than
     /// `UDP_MAX_SEGMENTS` segments, or `UDP_NO_CHECK6_TX` set.
     GsoInvalid,
@@ -703,6 +705,10 @@ pub struct Udp6TxOpts {
     /// by which one of several equal routes is taken; 0 where the source comes
     /// from the route.
     pub route_src: [u8; 16],
+    /// `flowi6_mark` and `flowi6_uid`: the mark and the user of the socket, by
+    /// which the rules route the datagram.
+    pub mark: u32,
+    pub uid: u32,
 }
 
 /// A UDP segment awaiting neighbor resolution.
@@ -963,7 +969,7 @@ struct PendingIcmp6 {
     destination: [u8; 16],
     hop_limit: u8,
     body: Vec<u8>,
-    /// [`Icmp6Mtu::device`].
+    /// [`Icmp6TxOpts::device_mtu`].
     device_mtu: bool,
     priority: u32,
 }
@@ -1069,13 +1075,21 @@ pub fn send_udp_tstamped(
     if bound_ifindex != 0 && scoped_iface.is_none() {
         return Err(Udp6SendError::NetworkUnreachable);
     }
-    let next_hop = crate::ipv6::route::lookup_from_in(
-        net_ns_id,
-        &destination,
-        scoped_iface.as_deref(),
-        tx.route_src,
-        NEXT_HEADER_UDP,
-    );
+    let flow = crate::ipv6::route::Flow6 {
+        by: crate::route::RouteBy {
+            mark: tx.mark,
+            uid: tx.uid,
+            tos: traffic_class,
+        },
+        src: tx.route_src,
+        proto: NEXT_HEADER_UDP,
+        sport: source_port,
+        dport: destination_port,
+        ..Default::default()
+    };
+    let next_hop =
+        crate::ipv6::route::find_in(net_ns_id, &destination, scoped_iface.as_deref(), &flow)
+            .map_err(|why| why.map_or(Udp6SendError::NetworkUnreachable, Udp6SendError::Refused))?;
     let (iface_name, neighbor_ip) = match next_hop {
         crate::ipv6::route::NextHop::Direct(iface) => (iface, destination),
         crate::ipv6::route::NextHop::Gateway { iface, gateway } => (iface, gateway),
@@ -1540,6 +1554,25 @@ pub(crate) fn send_dad_probe(probe: &crate::ipv6::addrs::DadProbe) {
     );
 }
 
+/// `ndisc_send_rs`: ask the routers on `iface` for their advertisement, from the
+/// link-local address `source`.
+pub(crate) fn send_router_solicitation(net_ns_id: u64, iface: &str, source: [u8; 16]) {
+    let Some(dev) = crate::iface::lookup_in(net_ns_id, iface) else {
+        return;
+    };
+    let mut all_routers = crate::ipv6::addrs::ALL_NODES_MULTICAST;
+    all_routers[15] = 2;
+    let body = ndp::build_rs(dev.mac);
+    let _ = send_icmp6_in(
+        net_ns_id,
+        iface,
+        source,
+        all_routers,
+        &body,
+        ICMPV6_ND_HOP_LIMIT,
+    );
+}
+
 /// Build an ICMPv6 Echo Request, set the checksum, return the body.
 pub fn build_echo_request(
     src_ip: [u8; 16],
@@ -1697,7 +1730,7 @@ fn icmp6_out(
 }
 
 /// Send what [`icmp6_out`] made, in fragments if it exceeds the MTU
-/// (`ip6_finish_output`), with [`Icmp6Mtu::device`] and `skb->priority`.
+/// (`ip6_finish_output`), with [`Icmp6TxOpts::device_mtu`] and `skb->priority`.
 #[allow(clippy::too_many_arguments)]
 fn xmit_icmp6(
     iface: &crate::iface::NetIfaceSnapshot,
@@ -1754,15 +1787,20 @@ fn xmit_icmp6(
     Ok(())
 }
 
-/// What a socket wants of the MTU for its ICMPv6 messages
-/// (`IPV6_MTU_DISCOVER`, `IPV6_DONTFRAG`; `ip6_setup_cork`).
+/// What a socket wants for its ICMPv6 messages (`IPV6_MTU_DISCOVER`,
+/// `IPV6_DONTFRAG`; `ip6_setup_cork`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Icmp6Mtu {
-    /// Refuse a message that exceeds it instead of sending fragments.
+pub struct Icmp6TxOpts {
+    /// Refuse a message that exceeds the MTU instead of sending fragments.
     pub dontfrag: bool,
-    /// It is the device's, whatever the path is known to carry
+    /// The MTU is the device's, whatever the path is known to carry
     /// (`IPV6_PMTUDISC_PROBE` and above).
-    pub device: bool,
+    pub device_mtu: bool,
+    /// The mark, the user and the traffic class, by which the rules route it.
+    pub by: crate::route::RouteBy,
+    /// The neighbour that the route leads to, where the sender has looked it up;
+    /// else it is looked up for the device.
+    pub nexthop: Option<[u8; 16]>,
 }
 
 /// The MTU for a message out of `iface`: the device's or, unless `device_mtu`,
@@ -1857,7 +1895,7 @@ pub fn send_icmp6_in(
         body,
         hop_limit,
         0,
-        Icmp6Mtu::default(),
+        Icmp6TxOpts::default(),
     )
 }
 
@@ -1870,7 +1908,11 @@ fn icmp6_neighbor(
     source: [u8; 16],
     destination: &[u8; 16],
     body: &[u8],
+    tx: &Icmp6TxOpts,
 ) -> [u8; 16] {
+    if let Some(nexthop) = tx.nexthop {
+        return nexthop;
+    }
     let discovery = body
         .first()
         .is_some_and(|typ| (ICMPV6_ROUTER_SOLICITATION..=ICMPV6_REDIRECT).contains(typ));
@@ -1878,15 +1920,14 @@ fn icmp6_neighbor(
         return *destination;
     }
     let quoted = body
-        .get(8..8 + IPV6_HDR_LEN)
-        .filter(|_| matches!(body[0], 1..=4));
-    let flow = match quoted {
-        Some(ip) => crate::ipv6::route::Flow6::of_header(ip, true),
-        None => crate::ipv6::route::Flow6 {
-            src: source,
-            proto: NEXT_HEADER_ICMPV6,
-            ..Default::default()
-        },
+        .get(8..)
+        .filter(|quoted| quoted.len() >= IPV6_HDR_LEN && matches!(body[0], 1..=4));
+    let flow = crate::ipv6::route::Flow6 {
+        by: tx.by,
+        src: source,
+        proto: NEXT_HEADER_ICMPV6,
+        packet: quoted,
+        ..Default::default()
     };
     match crate::ipv6::route::lookup_flow_in(net_ns_id, destination, Some(iface_name), &flow) {
         crate::ipv6::route::NextHop::Gateway { iface, gateway } if iface == iface_name => gateway,
@@ -1895,8 +1936,8 @@ fn icmp6_neighbor(
 }
 
 /// [`send_icmp6_in`] with `skb->priority` (a ping socket's
-/// `ipc6.sockc.priority`: `sk_priority` or the `SO_PRIORITY` cmsg) and what the
-/// socket wants of the MTU.
+/// `ipc6.sockc.priority`: `sk_priority` or the `SO_PRIORITY` cmsg) and what
+/// else the socket wants.
 #[allow(clippy::too_many_arguments)]
 pub fn send_icmp6_prio_in(
     net_ns_id: u64,
@@ -1906,16 +1947,16 @@ pub fn send_icmp6_prio_in(
     body: &[u8],
     hop_limit: u8,
     priority: u32,
-    mtu: Icmp6Mtu,
+    tx: Icmp6TxOpts,
 ) -> Result<(), Icmp6SendError> {
     let iface =
         crate::iface::lookup_in(net_ns_id, iface_name).ok_or(Icmp6SendError::NetworkUnreachable)?;
-    if mtu.dontfrag
-        && IPV6_HDR_LEN + body.len() > icmp6_path_mtu(&iface, &dst_ip, mtu.device) as usize
+    if tx.dontfrag
+        && IPV6_HDR_LEN + body.len() > icmp6_path_mtu(&iface, &dst_ip, tx.device_mtu) as usize
     {
         return Err(Icmp6SendError::MessageTooLong);
     }
-    let neighbor = icmp6_neighbor(net_ns_id, iface_name, src_ip, &dst_ip, body);
+    let neighbor = icmp6_neighbor(net_ns_id, iface_name, src_ip, &dst_ip, body, &tx);
     // Before the neighbour is looked up, as in `send_udp_tstamped`.
     let body = icmp6_out(&iface, src_ip, dst_ip, hop_limit, body)?;
     let dst_mac = if dst_ip[0] == 0xff {
@@ -1932,7 +1973,7 @@ pub fn send_icmp6_prio_in(
             destination: dst_ip,
             hop_limit,
             body,
-            device_mtu: mtu.device,
+            device_mtu: tx.device_mtu,
             priority,
         };
         queue_pending6(net_ns_id, iface_name, neighbor, len, Pending6::Icmp(packet));
@@ -1940,7 +1981,14 @@ pub fn send_icmp6_prio_in(
         return Err(Icmp6SendError::NeighborPending);
     };
     xmit_icmp6(
-        &iface, dst_mac, src_ip, dst_ip, hop_limit, &body, mtu.device, priority,
+        &iface,
+        dst_mac,
+        src_ip,
+        dst_ip,
+        hop_limit,
+        &body,
+        tx.device_mtu,
+        priority,
     )
 }
 
@@ -3298,7 +3346,13 @@ fn update_path_mtu(net_ns_id: u64, iface: &str, ifindex: u32, body: &[u8]) {
     if !ours {
         return;
     }
-    let out = match crate::ipv6::route::lookup_in(net_ns_id, &sent.dst_ip, Some(iface)) {
+    // `ip6_update_pmtu`.
+    let flow = crate::ipv6::route::Flow6 {
+        src: sent.src_ip,
+        ..Default::default()
+    };
+    let route = crate::ipv6::route::lookup_flow_in(net_ns_id, &sent.dst_ip, Some(iface), &flow);
+    let out = match route {
         crate::ipv6::route::NextHop::Direct(out)
         | crate::ipv6::route::NextHop::Gateway { iface: out, .. } => out,
         crate::ipv6::route::NextHop::Unreachable => return,

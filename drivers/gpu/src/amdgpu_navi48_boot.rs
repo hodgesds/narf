@@ -1488,7 +1488,7 @@ impl ColdBoot {
         unsafe { sdma.submit(job) }
     }
     /// Queue a kernel job of fills and copies on SDMA0 (VMID0 addresses),
-    /// in the client jobs' sequence.
+    /// in the client jobs' sequence, after `amdgpu_gart::kernel_flush`.
     /// # Safety
     /// As `Sdma::submit_kernel`: the platform serializes ring users under
     /// OWNER, and every range named is client VRAM no one uses until the
@@ -1496,6 +1496,7 @@ impl ColdBoot {
     pub(crate) unsafe fn submit_client_sdma_kernel(
         &mut self,
         ops: &[sdma::KernelOp],
+        gart_flush: Option<(u64, u64)>,
     ) -> Result<u32, sdma::Error> {
         if !self.media_submission_ready() {
             return Err(sdma::Error::Busy);
@@ -1507,7 +1508,7 @@ impl ColdBoot {
             .as_mut()
             .ok_or(sdma::Error::Invalid)?;
         // SAFETY: the caller's obligations.
-        unsafe { sdma.submit_kernel(ops) }
+        unsafe { sdma.submit_kernel(ops, gart_flush) }
     }
     /// A reader of SDMA0's client-job fence. Jobs are refused (busy)
     /// until both SDMA proofs pass, which the platform runs after boot.

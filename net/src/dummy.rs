@@ -188,6 +188,7 @@ pub static DUMMY_LINK_OPS: RtnlLinkOps = RtnlLinkOps {
     owns: dummy_owns,
     fill_info: |_| None,
     get_iflink: |_| None,
+    get_link_net: |_| None,
 };
 
 /// Every dummy device, for tests.

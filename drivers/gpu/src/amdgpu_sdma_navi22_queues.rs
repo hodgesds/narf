@@ -600,13 +600,14 @@ impl Sdma {
     pub(crate) fn submit_kernel(
         &mut self,
         ops: &[crate::amdgpu_navi22_submit::KernelOp],
+        gart_flush: Option<(u64, u64)>,
     ) -> Result<u32, Error> {
         if self.engine.state != State::Verified {
             return Err(Error::Busy);
         }
         let e = &mut self.engine;
         let queue = e.queues.first_mut().ok_or(Error::Invalid)?;
-        crate::amdgpu_navi22_submit::submit_kernel(&mut e.hw, queue, ops)
+        crate::amdgpu_navi22_submit::submit_kernel(&mut e.hw, queue, ops, gart_flush)
     }
 
     pub fn fences(&mut self, instance: u8) -> Result<(u32, u32), Error> {

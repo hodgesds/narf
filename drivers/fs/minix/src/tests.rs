@@ -706,6 +706,10 @@ fn smoke_minix_new_file_is_born_with_owner_and_mode() -> TestResult {
             Some(Ok(node)) if node.owners() == (1000, gid) && node.stat().mode.perms == 0o620 => {}
             _ => return TestResult::Fail("the new FIFO has another owner or mode"),
         }
+        match poll_once(root.symlink_with_owner("link", "own", 1000, gid)) {
+            Some(Ok(link)) if link.owners() == (1000, gid) => {}
+            _ => return TestResult::Fail("the new symlink has another owner"),
+        }
         // A mount of its own reads the disk.
         let again = match poll_once(MinixVolume::mount(device, DomainId::DRIVER_0)) {
             Some(Ok(v)) => v,
@@ -971,6 +975,135 @@ kernel_test_in!(
     "drivers/fs/minix",
     smoke_minix_removed_open_file_keeps_its_zones
 );
+
+/// `O_TMPFILE`: the file has no name, and all of it is free again after the last
+/// close; `linkat` makes it an ordinary file. `O_EXCL` rules a name out, as does
+/// the last unlink.
+fn unnamed_files() -> Result<(), &'static str> {
+    use alloc::sync::Arc;
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{sb_flags::RDONLY, FileOps, FsError, FsInstance};
+    use narf_lib::id::DomainId;
+
+    use super::volume::MinixVolume;
+
+    let mount = |device: Arc<RamBlockDevice>| {
+        poll_once(MinixVolume::mount(device, DomainId::DRIVER_0))
+            .and_then(|r| r.ok())
+            .ok_or("mount failed")
+    };
+    let device = RamBlockDevice::from_image(512, build_minix3_image_writable());
+    let volume = mount(device.clone())?;
+    let other = mount(RamBlockDevice::from_image(
+        512,
+        build_minix3_image_writable(),
+    ))?;
+    let root = volume.root();
+    let free = |volume: &Arc<MinixVolume<RamBlockDevice>>| {
+        poll_once(volume.statfs())
+            .and_then(|r| r.ok())
+            .map(|stat| (stat.blocks_free, stat.files_free))
+            .ok_or("statfs failed")
+    };
+    let make = |body: &[u8]| -> Result<Arc<dyn FileOps>, &'static str> {
+        let file = poll_once(root.tmpfile(0o640, 7, 8))
+            .and_then(|r| r.ok())
+            .ok_or("O_TMPFILE failed")?;
+        match poll_once(file.write(0, body)) {
+            Some(Ok(n)) if n == body.len() => Ok(file),
+            _ => Err("write failed"),
+        }
+    };
+    let link = |name: &str, file: &Arc<dyn FileOps>| poll_once(root.link_node(name, file.clone()));
+    let holds = |file: &Arc<dyn FileOps>, body: &[u8]| {
+        let mut read = vec![0u8; body.len() + 1];
+        matches!(poll_once(file.read(0, &mut read)), Some(Ok(n)) if read[..n] == *body)
+    };
+
+    if !root.supports_tmpfile() {
+        return Err("no O_TMPFILE on MINIX");
+    }
+    let before = free(&volume)?;
+    let body = [b't'; 3000];
+    let file = make(&body)?;
+    if file.inode_attrs().nlink != 0
+        || file.owners() != (7, 8)
+        || file.stat().mode.perms != 0o640
+        || !holds(&file, &body)
+    {
+        return Err("the file was not born with its mode, its owner and no link");
+    }
+    if !matches!(
+        wait_rcu(volume.reconfigure_sb_async(RDONLY, RDONLY, "")),
+        Some(Err(FsError::Busy))
+    ) {
+        return Err("a remount read-only worked with an unnamed file open");
+    }
+    drop(file);
+    if !matches!(wait_rcu(root.syncfs()), Some(Ok(()))) || free(&volume)? != before {
+        return Err("the closed file kept zones or its inode");
+    }
+
+    let exclusive = make(b"exclusive")?;
+    exclusive.forbid_first_link();
+    if link("excl", &exclusive) != Some(Err(FsError::NotFound)) {
+        return Err("a file of O_EXCL got a name");
+    }
+    drop(exclusive);
+    let file = make(&body)?;
+    if link("hi.txt", &file) != Some(Err(FsError::Busy)) {
+        return Err("linkat replaced a name");
+    }
+    if poll_once(other.root().link_node("far", file.clone())) != Some(Err(FsError::CrossDevice)) {
+        return Err("a name was made on another filesystem");
+    }
+    if link("named", &file) != Some(Ok(())) || link("again", &file) != Some(Ok(())) {
+        return Err("linkat failed");
+    }
+    if file.inode_attrs().nlink != 2 {
+        return Err("the names were not counted");
+    }
+    let ino = file.ino();
+    drop(file);
+    if !matches!(wait_rcu(root.syncfs()), Some(Ok(()))) {
+        return Err("syncfs failed");
+    }
+
+    let after = mount(RamBlockDevice::from_image(512, device.snapshot()))?;
+    for name in ["named", "again"] {
+        let found = poll_once(after.root().lookup_async(name))
+            .and_then(|r| r.ok())
+            .ok_or("a name is not on the disk")?;
+        if found.ino() != ino || !holds(&found, &body) {
+            return Err("the named file does not read back");
+        }
+    }
+
+    let file = poll_once(root.lookup_async("named"))
+        .and_then(|r| r.ok())
+        .ok_or("lookup failed")?;
+    for name in ["named", "again"] {
+        if !matches!(poll_once(root.unlink(name)), Some(Ok(()))) {
+            return Err("unlink failed");
+        }
+    }
+    if link("late", &file) != Some(Err(FsError::NotFound)) {
+        return Err("an unlinked file got a new name");
+    }
+    drop(file);
+    if !matches!(wait_rcu(root.syncfs()), Some(Ok(()))) || free(&volume)? != before {
+        return Err("the unlinked file kept zones or its inode");
+    }
+    Ok(())
+}
+
+fn smoke_minix_tmpfile() -> TestResult {
+    match unnamed_files() {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!("drivers/fs/minix", smoke_minix_tmpfile);
 
 /// An unmount frees a removed file although its node is still there: only a
 /// dentry that is gone can hold one by then.
@@ -3223,7 +3356,7 @@ fn smoke_minix_rename_replace_link_exchange() -> TestResult {
 kernel_test_in!("drivers/fs/minix", smoke_minix_rename_replace_link_exchange);
 
 fn smoke_minix_mknod_and_metadata() -> TestResult {
-    use narf_filesystem::FileType;
+    use narf_filesystem::{FileType, FsError};
 
     let Some(root) = mount_minix3() else {
         return TestResult::Fail("mount failed");
@@ -3286,7 +3419,7 @@ fn smoke_minix_mknod_and_metadata() -> TestResult {
         return TestResult::Fail("times not persisted");
     }
     // An id the 16-bit format cannot hold is refused, not truncated.
-    if poll_once(file.set_owners(70_000, 0)).is_some_and(|r| r.is_ok()) {
+    if poll_once(file.set_owners(70_000, 0)) != Some(Err(FsError::Overflow)) {
         return TestResult::Fail("oversize uid accepted");
     }
     TestResult::Pass
