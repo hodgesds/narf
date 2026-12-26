@@ -79,7 +79,7 @@ impl FuseHandle {
         // any other one before a read past the end, which may have moved.
         let end = offset + buf.len() as u64;
         if (inode.conn.has(FuseInitFlag::AutoInvalData) || end > inode.size())
-            && inode.outdated(STATX_SIZE, 0)
+            && inode.outdated(STATX_SIZE, crate::StatSync::AsStat)
         {
             inode.getattr(Some(self.fh)).await?;
         }

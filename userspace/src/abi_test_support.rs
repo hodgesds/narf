@@ -120,6 +120,7 @@ impl TrapContext for AbiCtx {
 /// SUCCESS paths are reachable and the tests cover real behavior, not
 /// just the "state-missing" error branches. Call at the top of every
 /// test; pair with [`teardown`].
+#[inline(never)]
 pub fn setup() {
     TASK_SLOT.store(FAKE_TASK, Ordering::Relaxed);
     TASK_CPU.store(narf_lib::percpu::current_cpu(), Ordering::Relaxed);
@@ -221,6 +222,7 @@ pub fn setup() {
     }
 }
 
+#[inline(never)]
 pub fn teardown() {
     fd::__test_clear_nofile_limit_lookup();
     // Signal state was the hole in the fresh-view promise `setup` makes.
@@ -927,6 +929,17 @@ pub fn flush_deactivations_for_test() {
     let _ = narf_filesystem::__test_flush_deactivations();
 }
 
+/// Run a test body through a type-erased box (#4035): generic
+/// `body` inlined the largest test closure into `with_setup` /
+/// `with_memfs` (~8.5 KiB frames). The closure now runs in its own
+/// (test-excluded) frame.
+#[inline(never)]
+fn run_body(body: impl FnOnce() -> Result<(), &'static str>) -> Result<(), &'static str> {
+    let body: alloc::boxed::Box<dyn FnOnce() -> Result<(), &'static str>> =
+        alloc::boxed::Box::new(body);
+    crate::handlers::with_kernel_buffers(body)
+}
+
 /// Mount a fresh MemFs (named `fs_name`) at `mount` with `seeds`, run
 /// `body`, unmount + teardown. The mountpoint directory is created first,
 /// as `mount(2)` needs: a mount grafted where no directory exists has no
@@ -975,7 +988,7 @@ fn with_mounted(
             return TestResult::Fail("memfs mount failed");
         }
     };
-    let outcome = crate::handlers::with_kernel_buffers(body);
+    let outcome = run_body(body);
     let _ = registry().unmount(&handle, mount);
     narf_filesystem::__test_remove_mount_target(&made);
     teardown();
@@ -1011,7 +1024,7 @@ pub fn with_tmpfs(
             return TestResult::Fail("tmpfs mount failed");
         }
     };
-    let outcome = crate::handlers::with_kernel_buffers(body);
+    let outcome = run_body(body);
     let _ = registry().unmount(&handle, mount);
     narf_filesystem::__test_remove_mount_target(&made);
     teardown();
@@ -1040,11 +1053,52 @@ pub fn with_tmpfs(
 /// Tests whose subject *is* the boundary use [`with_setup_strict`].
 pub fn with_setup(body: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
     setup();
-    let outcome = crate::handlers::with_kernel_buffers(body);
+    let outcome = run_body(body);
     teardown();
     match outcome {
         Ok(()) => TestResult::Pass,
         Err(msg) => TestResult::Fail(msg),
+    }
+}
+
+/// A guest with only loopback has no route to 255.255.255.255. Linux
+/// v7.3 net/ipv4/{datagram.c,udp.c} looks up the route before testing
+/// SO_BROADCAST, so the tests otherwise stop at ENETUNREACH. The multicast
+/// leg also needs an actual lo device for the egress MTU lookup.
+/// Follow the test NIC setup in github.com/hodgesds/narf
+/// userspace/src/abi_udp_tests.rs at a7fe24a1c.
+pub fn broadcast_devices() -> Result<BroadcastDevices, &'static str> {
+    use narf_net::iface;
+
+    let mut devices = BroadcastDevices {
+        added_lo: iface::lookup_in(0, "lo").is_none(),
+        ethernet: None,
+    };
+    if devices.added_lo {
+        iface::register_loopback_iface();
+    }
+    if iface::primary_in(0).is_none() {
+        let name = iface::try_register("abibcast%d", [2, 0, 0, 0, 0xbc, 1], |_, _| Ok(()), 0)
+            .map_err(|_| "could not register the broadcast test device")?;
+        iface::set_iface_ipv4_fields(&name, [192, 0, 2, 1], [0; 4]);
+        devices.ethernet = Some(name);
+    }
+    Ok(devices)
+}
+
+pub struct BroadcastDevices {
+    added_lo: bool,
+    ethernet: Option<alloc::string::String>,
+}
+
+impl Drop for BroadcastDevices {
+    fn drop(&mut self) {
+        if let Some(name) = &self.ethernet {
+            narf_net::iface::unregister(name);
+        }
+        if self.added_lo {
+            narf_net::iface::unregister("lo");
+        }
     }
 }
 
@@ -1058,6 +1112,8 @@ pub fn with_setup(body: impl FnOnce() -> Result<(), &'static str>) -> TestResult
 /// the opt-in precisely so kernel scratch buffers pass.
 pub fn with_setup_strict(body: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
     setup();
+    let body: alloc::boxed::Box<dyn FnOnce() -> Result<(), &'static str>> =
+        alloc::boxed::Box::new(body);
     let outcome = body();
     teardown();
     match outcome {

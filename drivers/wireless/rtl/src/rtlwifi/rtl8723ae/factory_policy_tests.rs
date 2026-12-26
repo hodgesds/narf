@@ -71,7 +71,8 @@ impl Port {
                 data_error: false,
                 lost_status: false,
             })),
-            cap: Cap::bootstrap(),
+            cap: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
         }
     }
     fn operation<T>(

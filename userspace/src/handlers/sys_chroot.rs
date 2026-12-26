@@ -186,3 +186,57 @@ pub(crate) fn sys_chroot(ctx: &mut dyn TrapContext) {
     set_root_dir(task, resolved, pin);
     ctx.set_return(SyscallReturn::ok(0));
 }
+
+/// Linux v7.3 fs/open.c, fchroot. Take the file and its description in
+/// one fd-table lookup so a concurrent close and reuse cannot change the
+/// target between checking its permissions and installing the root.
+/// Uses the root pin and open-file names from github.com/hodgesds/narf
+/// userspace/src/{handlers/compat.inc.rs,fd/names.rs} at a7fe24a1c.
+pub(crate) fn sys_fchroot(ctx: &mut dyn TrapContext) {
+    let args = *ctx.args();
+    ctx.set_return(match fchroot(args.arg0 as i32, args.arg1 as u32) {
+        Ok(()) => SyscallReturn::ok(0),
+        Err(errno) => errno_ret(errno),
+    });
+}
+
+fn fchroot(fd: i32, flags: u32) -> Result<(), i64> {
+    use narf_filesystem::HeldInode;
+
+    // Linux v7.3 include/uapi/linux/fcntl.h.
+    const FD_FAILFS_ROOT: i32 = -10004;
+    if flags != 0 {
+        return Err(EINVAL);
+    }
+    if fd == FD_FAILFS_ROOT {
+        // LINUX-GAP: NARF has no failfs root (Linux fs/failfs.c).
+        return Err(ENOSYS);
+    }
+    let task = current_task_id();
+    let (ops, description) = linked_file(task, OpenLink::Fd(fd as u32)).ok_or(EBADF)?;
+    let dir = ops.as_dir().ok_or(ENOTDIR)?;
+    dir_enter_permission(&*dir, task)?;
+    if !capable_in_own_ns(CAP_SYS_CHROOT) {
+        return Err(EPERM);
+    }
+
+    // LINUX-GAP: NARF still needs a host path alongside the root pin.
+    // Follow renames via the open description. If that path now reaches
+    // another mount or directory, never make the replacement the root.
+    let name = description
+        .name()
+        .filter(|n| n.leads_there())
+        .ok_or(ENOENT)?;
+    let (dentry, mount_id) = resolve_dir_dentry_absolute(&name.path).ok_or(ENOENT)?;
+    let found = dentry.directory().ok_or(ENOENT)?;
+    if name.mount_id != Some(mount_id) || !HeldInode::Dir(dir).is(&HeldInode::Dir(found)) {
+        return Err(ENOENT);
+    }
+    set_fs_root(
+        task,
+        alloc::string::String::from(&*name.path),
+        description.mount_reference(),
+        Some((dentry, mount_id)),
+    );
+    Ok(())
+}

@@ -119,7 +119,8 @@ fn fixture_with(
         pool,
         Engine {
             io,
-            authority: Cap::bootstrap(),
+            authority: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             allocation,
             layout,
             placement,
@@ -420,7 +421,8 @@ fn dmub_mailbox_authority_checked_at_every_poll() -> TestResult {
             Poll::Pending
         }
     }
-    let cap: Cap<BusDeviceCap, Write> = Cap::bootstrap();
+    let cap: Cap<BusDeviceCap, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let revoke = cap;
     let mut polls = 0;
     let mut future = alloc::boxed::Box::pin(authorized(&cap, Pending(&mut polls)));

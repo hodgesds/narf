@@ -1006,20 +1006,28 @@ impl Layout {
         self.base + (0x530 + u64::from(self.inst(pipe))) * 4
     }
 }
-trait Io {
+trait Io: Send {
     fn firmware_timing(&self) -> bool {
         false
     }
-    async fn drr_update(&mut self, _otg: u8, _timing: drr::DrrTiming) -> Result<(), Error> {
-        Err(Error::Busy)
+    fn drr_update(
+        &mut self,
+        _otg: u8,
+        _timing: drr::DrrTiming,
+    ) -> impl core::future::Future<Output = Result<(), Error>> + Send {
+        async { Err(Error::Busy) }
     }
     fn read(&mut self, at: u64) -> u32;
     fn write(&mut self, at: u64, value: u32);
     /// Source ownership is independent of this timing owner. Native code
     /// awaits SERVICE with no IRQ-safe lock held; models may pause here to
     /// prove no timing/clock write precedes confirmed IRQ retirement.
-    async fn vupdate(&mut self, _pipe: u8, _enable: bool) -> Result<(), Error> {
-        Ok(())
+    fn vupdate(
+        &mut self,
+        _pipe: u8,
+        _enable: bool,
+    ) -> impl core::future::Future<Output = Result<(), Error>> + Send {
+        async { Ok(()) }
     }
     /// Models can suspend at a missing acknowledgement without racing the
     /// host clock. Real MMIO never requests this test-only suspension.

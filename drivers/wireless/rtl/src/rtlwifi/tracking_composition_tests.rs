@@ -49,7 +49,7 @@ pub(super) fn sources(h: &Harness) -> Result<Sources, &'static str> {
 }
 pub(super) fn qualify(h: &Harness) -> Result<Cap<FirmwareBlob, Read>, &'static str> {
     let (base, ht, protection) = sources(h)?;
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let bytes = tracking::artifact(
         &base,
         h.firmware.identity().unwrap(),
@@ -126,7 +126,8 @@ fn smoke_rtl8188ee_thermal_signed_full_dimensional_identity_unknown_and_current_
         super::protection_tests::qualify(&h)?;
         let (base, ht, protection) = sources(&h)?;
         let fw = h.firmware.identity().unwrap();
-        let cap = Cap::bootstrap();
+        let cap =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         let bytes = tracking::artifact(&base, fw, 1, ht.as_deref(), protection.as_deref());
         let parse = |b: &[u8], signer| {
             tracking::Grant::parse(

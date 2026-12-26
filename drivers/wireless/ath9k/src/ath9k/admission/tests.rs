@@ -64,7 +64,8 @@ fn load(facts: Facts, bytes: Vec<u8>, signed: bool) -> Result<Arc<Grant>, BringU
     Source::Verified {
         bytes,
         signer: signed.then_some([0x87; 32]),
-        cap: Cap::<FirmwareBlob, Read>::bootstrap(),
+        cap: Cap::<FirmwareBlob, Read>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
     }
     .load(facts)
 }
@@ -201,7 +202,8 @@ fn smoke_ath9k_ar9287_native_profile_binds_admission_and_chains() -> TestResult 
     };
     let profile = Profile::ar9287(3, 3, true);
     let build_mask = |id, frequency, profile, map: &[u8], mask| {
-        let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+        let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         cap.revoke();
         // SAFETY: the revoked fixture capability makes every config, DMA and
         // BAR path unreachable; no physical device is touched.
@@ -475,7 +477,8 @@ fn smoke_ath9k_ar9280_native_profile_binds_band_admission_and_chains() -> TestRe
         return TestResult::Fail("dual-band channel bits");
     };
     let build = |id, report: Report, profile, tune, mask: u64| {
-        let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+        let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         cap.revoke();
         // SAFETY: the revoked fixture capability makes every config, DMA and
         // BAR path unreachable; no physical device is touched.
@@ -787,7 +790,8 @@ fn smoke_ath9k_ar5008_native_profile_binds_chip_band_and_masks() -> TestResult {
         frac_n: false,
     };
     let build = |id, grant: &Arc<Grant>, report: Report, profile, tune, mask: u64| {
-        let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+        let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         cap.revoke();
         // SAFETY: the revoked fixture capability makes every config, DMA and
         // BAR path unreachable; no physical device is touched.

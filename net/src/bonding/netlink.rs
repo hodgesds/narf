@@ -180,16 +180,17 @@ fn changelink(bond: &Arc<BondDev>, tb: &Tb<'_>) -> Result<(), i32> {
     };
     // `__dev_get_by_index(dev_net(bond_dev), ifindex)->name`.
     let ns = bond.dev().map_or(0, |d| d.net_ns_id);
-    let name_of = |ifindex: u64| iface::by_index_in(ns, ifindex as u32).map(|d| d.name);
+    let name_of = |ifindex: u64| iface::by_index_in(ns, ifindex as u32).map(|d| d.ifname);
 
     set(Opt::Mode, u8_of(IFLA_BOND_MODE))?;
     if let Some(ifindex) = u32_of(IFLA_BOND_ACTIVE_SLAVE) {
         let name = if ifindex == 0 {
-            alloc::string::String::new()
+            None
         } else {
-            name_of(ifindex).ok_or(ENODEV)?
+            Some(name_of(ifindex).ok_or(ENODEV)?)
         };
-        bond_opt_set(bond, Opt::ActiveSlave, Input::Str(&name))?;
+        let name = name.as_deref().unwrap_or("");
+        bond_opt_set(bond, Opt::ActiveSlave, Input::Str(name))?;
     }
     let miimon = u32_of(IFLA_BOND_MIIMON);
     set(Opt::Miimon, miimon)?;
@@ -244,8 +245,9 @@ fn changelink(bond: &Arc<BondDev>, tb: &Tb<'_>) -> Result<(), i32> {
     set(Opt::ArpValidate, arp_validate)?;
     set(Opt::ArpAllTargets, u32_of(IFLA_BOND_ARP_ALL_TARGETS))?;
     if let Some(ifindex) = u32_of(IFLA_BOND_PRIMARY) {
-        let name = name_of(ifindex).unwrap_or_default();
-        bond_opt_set(bond, Opt::Primary, Input::Str(&name))?;
+        let name = name_of(ifindex);
+        let name = name.as_deref().unwrap_or("");
+        bond_opt_set(bond, Opt::Primary, Input::Str(name))?;
     }
     set(Opt::PrimaryReselect, u8_of(IFLA_BOND_PRIMARY_RESELECT))?;
     set(Opt::FailOverMac, u8_of(IFLA_BOND_FAIL_OVER_MAC))?;

@@ -1017,6 +1017,7 @@ pub static VLAN_LINK_OPS: RtnlLinkOps = RtnlLinkOps {
     owns: vlan_owns,
     fill_info: vlan_fill_info,
     get_iflink: vlan_get_iflink,
+    get_link_net: |name| crate::netlink_route::link_ops::net_of_iflink(vlan_get_iflink(name)),
 };
 
 /// What [`vlan_do_receive`] did with a tagged frame.
@@ -1604,6 +1605,11 @@ fn vlan_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
         return nn::NOTIFY_DONE;
     }
     let name = info.dev.name.as_str();
+    // `__vlan_device_event`: the file of a renamed VLAN device goes and comes back
+    // (`vlan_proc_add_dev`), next to /proc/net/vlan/config.
+    if event == nn::NETDEV_CHANGENAME && is_vlan_dev(name) && *info.dev.ifname == *"config" {
+        return nn::notifier_from_errno(-EINVAL);
+    }
     // `__vlan_device_event` of a VLAN device that moves: its
     // `/proc/net/vlan` file goes with NETDEV_UNREGISTER and comes back with
     // NETDEV_REGISTER; "twiddle thumbs on netns device moves" for the rest.
@@ -1735,11 +1741,11 @@ fn register_vlan_device(real: &NetIfaceSnapshot, vid: u16) -> Result<(), i32> {
     }
     let name = ifnamsiz(match name_type(real.net_ns_id) {
         // eth1.0005
-        VLAN_NAME_TYPE_RAW_PLUS_VID => alloc::format!("{}.{:04}", real.name, vid),
+        VLAN_NAME_TYPE_RAW_PLUS_VID => alloc::format!("{}.{:04}", real.ifname, vid),
         // vlan5
         VLAN_NAME_TYPE_PLUS_VID_NO_PAD => alloc::format!("vlan{vid}"),
         // eth0.5
-        VLAN_NAME_TYPE_RAW_PLUS_VID_NO_PAD => alloc::format!("{}.{vid}", real.name),
+        VLAN_NAME_TYPE_RAW_PLUS_VID_NO_PAD => alloc::format!("{}.{vid}", real.ifname),
         // vlan0005
         _ => alloc::format!("vlan{vid:04}"),
     });
@@ -1792,7 +1798,7 @@ pub fn vlan_ioctl_handler(
         | DEL_VLAN_CMD
         | GET_VLAN_REALDEV_NAME_CMD
         | GET_VLAN_VID_CMD => {
-            let dev = iface::lookup_in(net_ns_id, &device1).ok_or(ENODEV)?;
+            let dev = iface::dev_get_by_name(net_ns_id, &device1).ok_or(ENODEV)?;
             if cmd != ADD_VLAN_CMD && !is_vlan_dev(&dev.name) {
                 return Err(EINVAL);
             }
@@ -1859,7 +1865,7 @@ pub fn vlan_ioctl_handler(
             // `vlan_dev_get_realdev_name`: `strscpy_pad` into device2.
             let real = vlan_dev_info(&dev.name)
                 .and_then(|(r, _, _, _)| iface::lookup_ifindex(r))
-                .map(|r| r.name)
+                .map(|r| String::from(&*r.ifname))
                 .unwrap_or_default();
             args[28..52].fill(0);
             let n = real.len().min(23);
@@ -1887,7 +1893,8 @@ const VLAN_NAME_TYPE_STR: [&str; 4] = [
 
 /// The hooks that add and remove `/proc/net/vlan/<dev>`
 /// (`vlan_proc_add_dev` / `vlan_proc_rem_dev`); the procfs owner installs
-/// them ([`install_proc_hooks`]).
+/// them ([`install_proc_hooks`]). They get the kernel's own name of the device,
+/// and procfs shows the one that programs see.
 /// `(register, unregister)` for a VLAN device's `/proc/net/vlan/<dev>` file.
 type ProcHooks = (fn(&str), fn(&str));
 static PROC_HOOKS: IrqSafeSpinLock<Option<ProcHooks>> = IrqSafeSpinLock::new(None);
@@ -1930,7 +1937,7 @@ pub fn proc_config_show(net_ns_id: u64) -> String {
             .copied()
             .unwrap_or("UNKNOWN")
     );
-    let mut devs: Vec<(u32, String, u16, String)> = VLANS
+    let mut devs: Vec<(u32, Arc<str>, u16, Arc<str>)> = VLANS
         .lock()
         .iter()
         .map(|v| (v.name.clone(), v.vid, v.real_ifindex))
@@ -1938,8 +1945,8 @@ pub fn proc_config_show(net_ns_id: u64) -> String {
         .into_iter()
         .filter_map(|(name, vid, real)| {
             let dev = iface::lookup(&name).filter(|d| d.net_ns_id == net_ns_id)?;
-            let real = iface::lookup_ifindex(real)?.name;
-            Some((dev.ifindex, name, vid, real))
+            let real = iface::lookup_ifindex(real)?.ifname;
+            Some((dev.ifindex, dev.ifname, vid, real))
         })
         .collect();
     devs.sort_by_key(|d| d.0);
@@ -1962,7 +1969,7 @@ pub fn proc_dev_show(name: &str) -> String {
         return String::new();
     };
     let real = iface::lookup_ifindex(v.real_ifindex)
-        .map(|r| r.name)
+        .map(|r| String::from(&*r.ifname))
         .unwrap_or_default();
     const PRIV_FLAGS: u32 = 1 | (1 << 12) | (1 << 19);
     let s = &dev.stats;
@@ -1970,7 +1977,7 @@ pub fn proc_dev_show(name: &str) -> String {
     let _ = writeln!(
         out,
         "{}  VID: {}\t REORDER_HDR: {}  dev->priv_flags: {:x}",
-        name,
+        dev.ifname,
         v.vid,
         v.flags & 1,
         PRIV_FLAGS

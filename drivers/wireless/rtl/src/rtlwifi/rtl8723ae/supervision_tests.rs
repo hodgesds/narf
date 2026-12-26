@@ -40,7 +40,10 @@ fn registered() -> Registered {
     let (port, owner, root) = initialized();
     let inputs = run(root.state.lock()).factory.inputs().unwrap();
     let op = envelope::Operating::twenty(6);
-    let caps = [Cap::bootstrap(), Cap::bootstrap()];
+    let caps = [
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+    ];
     let bytes = radio_policy::tests::napc(&inputs, op, radio_policy::tests::curves());
     let base = envelope::Calibration::from_verified(&bytes, Some([1; 32]), inputs.factory())
         .unwrap()

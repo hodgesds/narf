@@ -94,13 +94,20 @@ pub(crate) fn sys_lseek(ctx: &mut dyn TrapContext) {
     }
     const SEEK_DATA: u64 = 3;
     const SEEK_HOLE: u64 = 4;
-    // `fuse_file_llseek`: these go by the size, which the server has.
-    if [SEEK_END, SEEK_DATA, SEEK_HOLE].contains(&whence) {
-        if let Err(error) = update_attributes(&*ops, 0) {
-            ctx.set_return(errno_ret(copy_fs_errno(error)));
-            return;
-        }
-    }
+    let eof = match whence {
+        SEEK_END | SEEK_DATA | SEEK_HOLE => match poll_blocking(ops.seek_end()) {
+            Some(Ok(eof)) => eof,
+            Some(Err(error)) => {
+                ctx.set_return(errno_ret(copy_fs_errno(error)));
+                return;
+            }
+            None => {
+                ctx.set_return(errno_ret(EIO));
+                return;
+            }
+        },
+        _ => 0,
+    };
     if whence == SEEK_DATA || whence == SEEK_HOLE {
         // `fs/read_write.c::must_set_pos`:
         //
@@ -115,7 +122,6 @@ pub(crate) fn sys_lseek(ctx: &mut dyn TrapContext) {
         // relies on: -EINVAL means "this kernel has no SEEK_DATA at all, use
         // a whole-file copy", while -ENXIO means "supported, and there is no
         // more data" — the loop-termination condition of a sparse copy.
-        let eof = ops.stat().size;
         if (offset as u64) >= eof {
             ctx.set_return(errno_ret(ENXIO));
             return;
@@ -137,7 +143,11 @@ pub(crate) fn sys_lseek(ctx: &mut dyn TrapContext) {
         }
         // Generic model: the whole file is data and the only hole is the
         // virtual one at EOF.
-        let new_off = if whence == SEEK_HOLE { eof } else { offset as u64 };
+        let new_off = if whence == SEEK_HOLE {
+            eof
+        } else {
+            offset as u64
+        };
         description.set_offset(new_off);
         ctx.set_return(SyscallReturn::ok(new_off));
         return;
@@ -146,7 +156,7 @@ pub(crate) fn sys_lseek(ctx: &mut dyn TrapContext) {
         let base = match whence {
             SEEK_SET => 0i64,
             SEEK_CUR => current as i64,
-            SEEK_END => ops.stat().size as i64,
+            SEEK_END => eof as i64,
             _ => {
                 ctx.set_return(errno_ret(EINVAL));
                 return;

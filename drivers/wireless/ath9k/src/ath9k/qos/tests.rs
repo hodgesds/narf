@@ -32,7 +32,7 @@ fn record(base: &ht::Grant) -> Vec<u8> {
 }
 pub(in crate::ath9k) fn qualify(model: &Arc<Model>) -> Cap<FirmwareBlob, Read> {
     let base = model.ht.borrow().clone().unwrap();
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let g = Source::Verified {
         bytes: record(&base),
         signer: Some([0x85; 32]),
@@ -192,14 +192,33 @@ fn smoke_ar9285_qos_signed_contract_and_missing_source_keeps_be_queue0() -> Test
     for at in [0, 4, 6, 8, 12, 14, 16, 48, 54, 55, 56, 57, 60, 61, 64, 95] {
         let mut bad = b.clone();
         bad[at] ^= 1;
-        if Grant::decode(&bad, Some([1; 32]), Cap::bootstrap(), base.clone()).is_ok() {
+        if Grant::decode(
+            &bad,
+            Some([1; 32]),
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            base.clone(),
+        )
+        .is_ok()
+        {
             return TestResult::Fail("foreign QoS contract accepted");
         }
     }
     let mut hot = b.clone();
     hot[58..60].copy_from_slice(&300i16.to_le_bytes());
-    if Grant::decode(&b, None, Cap::bootstrap(), base.clone()).is_ok()
-        || Grant::decode(&hot, Some([1; 32]), Cap::bootstrap(), base.clone()).is_ok()
+    if Grant::decode(
+        &b,
+        None,
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        base.clone(),
+    )
+    .is_ok()
+        || Grant::decode(
+            &hot,
+            Some([1; 32]),
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            base.clone(),
+        )
+        .is_ok()
         || b.len() != 96
     {
         return TestResult::Fail("unsigned or out-of-range QoS record");
@@ -207,8 +226,13 @@ fn smoke_ar9285_qos_signed_contract_and_missing_source_keeps_be_queue0() -> Test
     // Peak plus antenna above the signed ceiling never authorizes.
     let mut over = b.clone();
     over[58..60].copy_from_slice(&200i16.to_le_bytes());
-    if Grant::decode(&over, Some([1; 32]), Cap::bootstrap(), base.clone())
-        .is_ok_and(|g| g.check().is_ok())
+    if Grant::decode(
+        &over,
+        Some([1; 32]),
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        base.clone(),
+    )
+    .is_ok_and(|g| g.check().is_ok())
     {
         return TestResult::Fail("peak above ceiling authorized QoS");
     }

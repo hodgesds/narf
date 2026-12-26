@@ -116,7 +116,8 @@ kernel_test_in!(
 
 fn smoke_ath10k_recovery_real_cap_revocation_before_and_after_master_disable() -> TestResult {
     for during in [false, true] {
-        let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+        let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let revoke = cap.derive::<Write>().unwrap();
         let mut mmio = Mmio {
             cap,
@@ -180,7 +181,8 @@ fn smoke_ath10k_recovery_retired_physical_drop_preserves_successor_and_pins_dma(
     ];
     let mut owner = PciBoot {
         mmio: Mmio {
-            cap: Cap::bootstrap(),
+            cap: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             sources: None,
             power: None,
             io: RawMmio(MmioRegion {
@@ -269,7 +271,8 @@ fn smoke_ath10k_recovery_reclaimable_retired_drop_frees_without_hardware_access(
     };
     let make = |words: &mut Vec<u32>, reclaimable: bool| PciBoot {
         mmio: Mmio {
-            cap: Cap::bootstrap(),
+            cap: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             sources: None,
             power: None,
             io: RawMmio(MmioRegion {
@@ -453,7 +456,8 @@ fn smoke_ath10k_failed_scan_expired_firmware_still_uses_live_pci_to_reset() -> T
     };
     let mut owner = PciBoot {
         mmio: Mmio {
-            cap: Cap::bootstrap(),
+            cap: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             sources: Some(source.clone()),
             power: None,
             io: RawMmio(MmioRegion {

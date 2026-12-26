@@ -1275,6 +1275,7 @@ fn smoke_uevent_one_record_per_variable() -> TestResult {
         subsystem: "net".to_string(),
         seqnum: 7,
         extras: alloc::vec![("INTERFACE".to_string(), "one\0TWO=2".to_string())],
+        net_ns: Some(0),
     };
     let expect: &[u8] = b"add@/devices/virtual/one\0ACTION=add\0DEVPATH=/devices/virtual/one\0\
         SUBSYSTEM=net\0SEQNUM=7\0INTERFACE=one\0";
@@ -1291,13 +1292,13 @@ kernel_test_in!("uevent_e2e", smoke_uevent_one_record_per_variable);
 
 /// `kobject_uevent_net_broadcast`: the events of the initial namespace's network
 /// devices are its own, the others go to every namespace that the initial user
-/// namespace owns, and one of another user namespace gets none.
+/// namespace owns, and one of another user namespace gets those of its devices.
 fn smoke_uevent_scopes_of_network_namespaces() -> TestResult {
     use crate::uevent::UeventScope;
     let mut readers = [
         UeventScope::Initial,
-        UeventScope::Untagged,
-        UeventScope::Nothing,
+        UeventScope::Namespace(7),
+        UeventScope::OwnDevices(8),
     ]
     .map(|scope| {
         let mut reader = UeventReader::new();
@@ -1311,6 +1312,15 @@ fn smoke_uevent_scopes_of_network_namespaces() -> TestResult {
             subsystem.to_string(),
         );
     }
+    for net_ns in [7, 8] {
+        uevent::emit_in(
+            Some(net_ns),
+            UeventAction::Change,
+            "/devices/virtual/net/scope-smoke".to_string(),
+            alloc::format!("net{net_ns}"),
+            Vec::new(),
+        );
+    }
     let got = readers.each_mut().map(|reader| {
         let mut seen = Vec::new();
         // One at a time, as a socket reads.
@@ -1319,10 +1329,135 @@ fn smoke_uevent_scopes_of_network_namespaces() -> TestResult {
         }
         seen
     });
-    let expect: [&[&str]; 3] = [&["net", "scope-smoke", "ieee80211"], &["scope-smoke"], &[]];
+    let expect: [&[&str]; 3] = [
+        &["net", "scope-smoke", "ieee80211"],
+        &["scope-smoke", "net7"],
+        &["net8"],
+    ];
     if got.iter().zip(expect).any(|(got, expect)| got != expect) {
         return TestResult::Fail("a network namespace got events that are not its own");
     }
     TestResult::Pass
 }
 kernel_test_in!("uevent_e2e", smoke_uevent_scopes_of_network_namespaces);
+
+/// Events of a network namespace that is not the initial one.
+fn emit_of_namespace(net_ns: u64, count: usize) {
+    for _ in 0..count {
+        uevent::emit_in(
+            Some(net_ns),
+            UeventAction::Change,
+            "/devices/virtual/net/lane-smoke".to_string(),
+            "net".to_string(),
+            Vec::new(),
+        );
+    }
+}
+
+/// Each socket has a queue of its own: many events of one namespace are no loss to
+/// another one, and the reader that they are for is told of what it lost.
+fn smoke_uevent_namespace_does_not_crowd_out_another() -> TestResult {
+    use crate::uevent::UeventScope;
+    let mut initial = UeventReader::new();
+    let mut own = UeventReader::new();
+    own.set_scope(UeventScope::OwnDevices(7));
+    uevent::emit(
+        UeventAction::Change,
+        "/devices/virtual/lane-smoke".to_string(),
+        "lane-smoke".to_string(),
+    );
+    emit_of_namespace(7, uevent::UEVENT_RING_N + 44);
+    let kept = initial
+        .drain(uevent::UEVENT_RING_N)
+        .iter()
+        .any(|event| event.subsystem == "lane-smoke");
+    if initial.take_overrun() || !kept {
+        return TestResult::Fail("the events of another namespace took the place of an event");
+    }
+    if !own.has_pending() || !own.take_overrun() {
+        return TestResult::Fail("the namespace's own reader is not told of its loss");
+    }
+    if own.drain(usize::MAX).len() != uevent::UEVENT_RING_N || own.has_pending() {
+        return TestResult::Fail("the namespace's own reader did not get the newest events");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "uevent_e2e",
+    smoke_uevent_namespace_does_not_crowd_out_another
+);
+
+/// A reader that hears several namespaces gets each event as often as it is heard,
+/// after those that it had not read yet.
+fn smoke_uevent_reader_that_listens_to_all() -> TestResult {
+    #[derive(Debug)]
+    struct Two;
+    impl uevent::UeventEar for Two {
+        fn heard_from(&self, net_ns: Option<u64>) -> Vec<Option<i32>> {
+            match net_ns {
+                None => alloc::vec![None, Some(4)],
+                Some(7) => alloc::vec![Some(4)],
+                Some(_) => Vec::new(),
+            }
+        }
+    }
+    let emit = |subsystem: &str| {
+        uevent::emit(
+            UeventAction::Change,
+            "/devices/virtual/ear-smoke".to_string(),
+            subsystem.to_string(),
+        );
+    };
+    let mut reader = UeventReader::new();
+    emit("ear-one");
+    reader.listen_all(Some(Arc::new(Two)));
+    emit("ear-two");
+    emit_of_namespace(7, 1);
+    emit_of_namespace(8, 1);
+    let first = reader.drain_heard(1);
+    reader.listen_all(None);
+    emit("ear-three");
+    let mut got = first;
+    while reader.has_pending() {
+        got.extend(reader.drain_heard(1));
+    }
+    let got: Vec<(&str, Option<i32>)> = got
+        .iter()
+        .map(|(event, nsid)| (event.subsystem.as_str(), *nsid))
+        .collect();
+    let expect = [
+        ("ear-one", None),
+        ("ear-two", None),
+        ("ear-two", Some(4)),
+        ("net", Some(4)),
+        ("ear-three", None),
+    ];
+    if got != expect {
+        return TestResult::Fail("a reader that listens to all got other events");
+    }
+    reader.listen_all(Some(Arc::new(Two)));
+    emit_of_namespace(7, uevent::UEVENT_RING_N + 1);
+    if !reader.take_overrun() || reader.take_overrun() {
+        return TestResult::Fail("a full queue is not told of once");
+    }
+    if reader.drain(usize::MAX).len() != uevent::UEVENT_RING_N {
+        return TestResult::Fail("a full queue lost the events that it had");
+    }
+    emit_of_namespace(7, 1);
+    if reader.drain(usize::MAX).len() != 1 || reader.take_overrun() {
+        return TestResult::Fail("an empty queue takes no event");
+    }
+    // Turned off and on again without a read, it holds no more than two queues do.
+    for _ in 0..4 {
+        reader.listen_all(None);
+        for _ in 0..uevent::UEVENT_RING_N {
+            emit("ear-many");
+        }
+        reader.listen_all(Some(Arc::new(Two)));
+    }
+    if reader.drain(usize::MAX).len() != 2 * uevent::UEVENT_RING_N || !reader.take_overrun() {
+        return TestResult::Fail("the queue has no limit");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("uevent_e2e", smoke_uevent_reader_that_listens_to_all);

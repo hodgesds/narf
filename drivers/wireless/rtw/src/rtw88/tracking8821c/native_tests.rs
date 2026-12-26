@@ -53,19 +53,25 @@ fn prepare(
     if bound {
         let mut b = native::record(&f.request()?, 255, true, true);
         b[68] = 30;
-        f.stage(b, Cap::bootstrap())
-            .map_err(|_| "W independent nonselected MCS0 factory boundary")?;
+        f.stage(
+            b,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        )
+        .map_err(|_| "W independent nonselected MCS0 factory boundary")?;
     }
     if full {
         f.stage_kind(
             &crate::rtw88::qos::KIND,
             crate::rtw88::qos_tests::record(&f, 7)?,
-            Cap::bootstrap(),
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
             true,
         )
         .map_err(|_| "W Q")?;
-        f.stage_ba(crate::rtw88::rx_ba_tests::record(&f)?, Cap::bootstrap())
-            .map_err(|_| "W R")?;
+        f.stage_ba(
+            crate::rtw88::rx_ba_tests::record(&f)?,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        )
+        .map_err(|_| "W R")?;
         {
             let mut p = f.peer().lock();
             p.tx_ba_window = Some(64);
@@ -76,7 +82,11 @@ fn prepare(
         b[4] = 2;
         b[16..48].copy_from_slice(&r.all_tids_identity);
         b[108..110].copy_from_slice(&[0x3f, 3]);
-        f.stage_tx(b, Cap::bootstrap()).map_err(|_| "W T2")?;
+        f.stage_tx(
+            b,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        )
+        .map_err(|_| "W T2")?;
         let r = f.rts_request().map_err(|_| "W actual T2 RTS request")?;
         let mut b = vec![0; 128];
         b[..4].copy_from_slice(b"N21X");
@@ -91,10 +101,14 @@ fn prepare(
             b[60 + i * 2..62 + i * 2].copy_from_slice(&40i16.to_le_bytes());
         }
         b[69] = 63;
-        f.stage_rts(b, Cap::bootstrap(), true)
-            .map_err(|_| "W RTS")?;
+        f.stage_rts(
+            b,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            true,
+        )
+        .map_err(|_| "W RTS")?;
     }
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     stage(&f, record(&f)?, cap, true).map_err(|_| "W signed model program")?;
     native::join(&f)?;
     f.pump();
@@ -259,14 +273,20 @@ fn assets() -> Result<(), &'static str> {
         if narrow == 0 {
             r[58..60].copy_from_slice(&70i16.to_le_bytes());
         }
-        f.stage_ba(r, Cap::bootstrap())
-            .map_err(|_| "W narrow R setup")?;
+        f.stage_ba(
+            r,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        )
+        .map_err(|_| "W narrow R setup")?;
         let mut t = crate::rtw88::tx_ba_tests::record(&f)?;
         if narrow == 1 {
             t[58..60].copy_from_slice(&70i16.to_le_bytes());
         }
-        f.stage_tx(t, Cap::bootstrap())
-            .map_err(|_| "W narrow T setup")?;
+        f.stage_tx(
+            t,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        )
+        .map_err(|_| "W narrow T setup")?;
         let request = f.rts_request().map_err(|_| "W narrow RTS request")?;
         let mut x = vec![0; 128];
         x[..4].copy_from_slice(b"N21X");
@@ -281,14 +301,26 @@ fn assets() -> Result<(), &'static str> {
             x[at..at + 2].copy_from_slice(&40i16.to_le_bytes());
         }
         x[69] = 63;
-        f.stage_rts(x, Cap::bootstrap(), true)
-            .map_err(|_| "W narrow RTS setup")?;
+        f.stage_rts(
+            x,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            true,
+        )
+        .map_err(|_| "W narrow RTS setup")?;
         let mut w = record(&f)?;
         for at in (66..98).step_by(2) {
             w[at..at + 2].copy_from_slice(&68i16.to_le_bytes());
         }
         let calls = f.e.h.port.0.lock().calls;
-        if stage(&f, w, Cap::bootstrap(), true).is_ok() || f.e.h.port.0.lock().calls != calls {
+        if stage(
+            &f,
+            w,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            true,
+        )
+        .is_ok()
+            || f.e.h.port.0.lock().calls != calls
+        {
             return Err("W program bypassed original signed R/T/RTS ceiling");
         }
     }
@@ -314,7 +346,14 @@ fn assets() -> Result<(), &'static str> {
             11 => b[96..98].copy_from_slice(&100i16.to_le_bytes()),
             _ => (),
         }
-        if stage(&f, b, Cap::bootstrap(), case != 12).is_ok() {
+        if stage(
+            &f,
+            b,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            case != 12,
+        )
+        .is_ok()
+        {
             return Err("W unqualified/foreign/unsigned full program admitted");
         }
     }
@@ -446,8 +485,13 @@ fn coding_fallback_dm() -> Result<(), &'static str> {
             )?,
         ),
     ] {
-        f.stage_kind(kind, b, Cap::bootstrap(), true)
-            .map_err(|_| "W exact C/F/D source")?;
+        f.stage_kind(
+            kind,
+            b,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            true,
+        )
+        .map_err(|_| "W exact C/F/D source")?;
     }
     let mut elements = native::elements(true);
     elements[2] |= 1;
@@ -465,7 +509,13 @@ fn coding_fallback_dm() -> Result<(), &'static str> {
         .lock()
         .packet_model
         .receive(&beacon, false, false);
-    stage(&f, record(&f)?, Cap::bootstrap(), true).map_err(|_| "W C/F/D composed grant")?;
+    stage(
+        &f,
+        record(&f)?,
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        true,
+    )
+    .map_err(|_| "W C/F/D composed grant")?;
     native::join(&f)?;
     f.pump();
     // Actual C2H0c7-byte RA report: native RX decoder, MACID0, MCS7.

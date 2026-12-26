@@ -244,7 +244,9 @@ fn queue_recovery(request: RecoveryRequest, crash: bool) {
     if !start {
         return;
     }
-    crate::ath10k::platform::spawn(async {
+    // Dyn heap future (#4035): the recovery loop state machine was
+    // built by value in this frame and inlined supervise_scoped.
+    crate::ath10k::platform::spawn(crate::ath10k::platform::future_heap::build(|| async {
         loop {
             let request = {
                 let mut pending = PENDING_RECOVERY.lock();
@@ -264,11 +266,13 @@ fn queue_recovery(request: RecoveryRequest, crash: bool) {
                 // Let it get there, so that its frames go out first.
                 crate::ath10k::platform::time::sleep_ns(delay).await;
             }
-            let outcome = super::restart::supervise_scoped(
-                || recover_scoped(&request),
-                || crate::ath10k::platform::time::sleep_ns(delay),
-                super::restart::BUSY_RETRIES,
-            )
+            let outcome = crate::ath10k::platform::future_heap::build(|| {
+                super::restart::supervise_scoped(
+                    || recover_scoped(&request),
+                    || crate::ath10k::platform::time::sleep_ns(delay),
+                    super::restart::BUSY_RETRIES,
+                )
+            })
             .await;
             let _ = writeln!(
                 crate::ath10k::platform::Console,
@@ -277,7 +281,7 @@ fn queue_recovery(request: RecoveryRequest, crash: bool) {
             );
             *LAST_RECOVERY.lock() = Some(outcome);
         }
-    });
+    }));
 }
 
 /// Firmware crash notification keeps its Linux crash-counter meaning while
@@ -411,13 +415,15 @@ async fn recover_inner(
     let Some(attempt) = attempt else {
         return Err(RecoveryError::Exhausted);
     };
-    crate::ath10k::platform::spawn(boot_task(
-        restart.device,
-        restart.cap,
-        restart.mmio,
-        restart.hardware,
-        revision,
-    ));
+    crate::ath10k::platform::spawn(crate::ath10k::platform::future_heap::build(move || {
+        boot_task(
+            restart.device,
+            restart.cap,
+            restart.mmio,
+            restart.hardware,
+            revision,
+        )
+    }));
     Ok(Some(RecoveryScheduled { attempt }))
 }
 
@@ -610,13 +616,15 @@ fn restart_parked(parked: super::boot::Restart, revision: u32) {
             });
         }
     }
-    crate::ath10k::platform::spawn(boot_task(
-        parked.device,
-        parked.cap,
-        parked.mmio,
-        parked.hardware,
-        revision,
-    ));
+    crate::ath10k::platform::spawn(crate::ath10k::platform::future_heap::build(move || {
+        boot_task(
+            parked.device,
+            parked.cap,
+            parked.mmio,
+            parked.hardware,
+            revision,
+        )
+    }));
 }
 
 /// Clear per-generation controller facts; returns the chip revision.
@@ -653,7 +661,7 @@ async fn activate_runtime(
 ) -> (DriverSession, Result<HtcReady, super::control::Error>) {
     let handoff = async {
         boot.bmi.transport.prepare_hif()?;
-        boot.bmi.done().await
+        crate::ath10k::platform::future_heap::build(|| boot.bmi.done()).await
     }
     .await;
     if let Err(error) = handoff {
@@ -664,11 +672,13 @@ async fn activate_runtime(
         image: boot.image,
         profile: boot.profile,
     };
-    let ready = runtime.htc.start().await.map(|()| HtcReady {
-        wmi_endpoint: runtime.htc.wmi,
-        htt_endpoint: runtime.htc.htt,
-        credit_size: runtime.htc.credit_size,
-    });
+    let ready = crate::ath10k::platform::future_heap::build(|| runtime.htc.start())
+        .await
+        .map(|()| HtcReady {
+            wmi_endpoint: runtime.htc.wmi,
+            htt_endpoint: runtime.htc.htt,
+            credit_size: runtime.htc.credit_size,
+        });
     (DriverSession::Runtime(runtime), ready)
 }
 
@@ -691,7 +701,7 @@ async fn initialize_wmi(
         image: runtime.image,
         profile: runtime.profile,
     };
-    let result = owner.wmi.start().await;
+    let result = crate::ath10k::platform::future_heap::build(|| owner.wmi.start()).await;
     (DriverSession::Wmi(owner), result)
 }
 
@@ -732,7 +742,7 @@ async fn initialize_htt(
         image: wmi.image,
         profile: wmi.profile,
     };
-    let ready = runtime.htt.start().await;
+    let ready = crate::ath10k::platform::future_heap::build(|| runtime.htt.start()).await;
     (DriverSession::Htt(runtime), ready)
 }
 
@@ -760,7 +770,7 @@ async fn initialize_radio(
     // firmware without RAW_MODE_SUPPORT) has no software data crypto.
     let mut radio = super::wmi_runtime::Radio::new(htt.htt, dialect, htt.image.features)
         .with_hardware_keys(true);
-    let result = radio.start_from_hardware().await;
+    let result = crate::ath10k::platform::future_heap::build(|| radio.start_from_hardware()).await;
     let owner = RadioSession {
         quarantine: alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(false)),
         radio: alloc::sync::Arc::new(crate::ath10k::platform::Mutex::new(radio)),
@@ -1177,7 +1187,9 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         device,
         alloc::sync::Arc::new(|| WOW.lock().is_some()),
     );
-    crate::ath10k::platform::spawn(boot_task(device, cap, mmio, hw_rev, revision));
+    crate::ath10k::platform::spawn(crate::ath10k::platform::future_heap::build(move || {
+        boot_task(device, cap, mmio, hw_rev, revision)
+    }));
 
     Ok(())
 }
@@ -1312,6 +1324,92 @@ pub(super) unsafe fn identify(
     })
 }
 
+/// BMI bootstrap stage of [`boot_task`], split out so its future can be
+/// heap-built and type-erased instead of inlining into the boot task.
+async fn bmi_bootstrap(
+    device: BusDevice,
+    cap: Cap<BusDeviceCap, Write>,
+    mmio: MmioRegion,
+    hw: HwRev,
+    revision: u32,
+) -> Result<
+    (
+        super::bmi::Bmi<super::boot::PciBoot>,
+        super::bmi::TargetInfo,
+    ),
+    super::bmi::BmiError,
+> {
+    let mut transport = super::boot::PciBoot::new(device, cap, mmio, hw)?;
+    crate::ath10k::platform::future_heap::build(|| transport.power_up(revision)).await?;
+    let mut bmi = super::bmi::Bmi::new(transport);
+    let info = crate::ath10k::platform::future_heap::build(|| bmi.target_info()).await?;
+    Ok((bmi, info))
+}
+
+/// Firmware preparation stage of [`boot_task`] (see [`bmi_bootstrap`]).
+async fn prepare_boot(
+    device: BusDevice,
+    info: super::bmi::TargetInfo,
+    mut bmi: super::bmi::Bmi<super::boot::PciBoot>,
+) -> Result<(BootSession, FirmwarePrepared), super::firmware::Error> {
+    let profile = super::profile::Profile::select(device.id.device, info.version)
+        .ok_or(super::firmware::Error::Unsupported)?;
+    let mut files =
+        crate::ath10k::platform::future_heap::build(super::firmware::RegistryFiles::wait_authority)
+            .await?;
+    bmi.transport.bind_sources(files.source());
+    let image = crate::ath10k::platform::future_heap::build(|| {
+        super::firmware::Image::wait_load(&mut files, profile)
+    })
+    .await?;
+    let identity = super::firmware::Identity {
+        vendor: device.id.vendor,
+        device: device.id.device,
+        subsystem_vendor: device.id.subsystem_vendor,
+        subsystem_device: device.id.subsystem_id,
+    };
+    // Linux `ath10k_core_check_smbios` then `ath10k_core_check_dt`,
+    // whose variant (when present) replaces the SMBIOS one. The
+    // function's DT/NVMEM calibration sources are read once here.
+    let sources = super::firmware::Platform::for_device(&device);
+    let variant = sources
+        .variant
+        .clone()
+        .unwrap_or_else(|| crate::ath10k::platform::check_smbios().bdf_ext);
+    let variant =
+        core::str::from_utf8(&variant).map_err(|_| super::firmware::Error::Unsupported)?;
+    let address = match device.addr {
+        crate::ath10k::platform::pci::BusAddr::Pcie(address) => address,
+        _ => return Err(super::firmware::Error::Unsupported),
+    };
+    crate::ath10k::platform::future_heap::build(|| {
+        super::firmware::prepare_for_address(
+            &mut bmi,
+            &mut files,
+            profile,
+            identity,
+            variant,
+            &image,
+            Some(address),
+            &sources,
+        )
+    })
+    .await?;
+    files.seal()?;
+    let status = FirmwarePrepared {
+        directory: profile.directory,
+        api: image.api,
+        wmi_operations: image.wmi,
+        htt_operations: image.htt,
+    };
+    let boot = BootSession {
+        bmi,
+        image,
+        profile,
+    };
+    Ok((boot, status))
+}
+
 pub(super) async fn boot_task(
     device: BusDevice,
     cap: Cap<BusDeviceCap, Write>,
@@ -1319,70 +1417,20 @@ pub(super) async fn boot_task(
     hw: HwRev,
     revision: u32,
 ) {
-    let result = async {
-        let mut transport = super::boot::PciBoot::new(device, cap, mmio, hw)?;
-        transport.power_up(revision).await?;
-        let mut bmi = super::bmi::Bmi::new(transport);
-        let info = bmi.target_info().await?;
-        Ok::<_, super::bmi::BmiError>((bmi, info))
-    }
+    // Dyn heap futures per stage (#4035): awaiting the stages directly
+    // inlined every sub-poll into this closure (35 KiB frame).
+    let result = crate::ath10k::platform::future_heap::build(move || {
+        bmi_bootstrap(device, cap, mmio, hw, revision)
+    })
     .await;
     match result {
-        Ok((mut bmi, info)) => {
+        Ok((bmi, info)) => {
             if let Some(controller) = CONTROLLER.lock().as_mut() {
                 controller.target_info = Some(info);
             }
-            let prepared = async {
-                let profile = super::profile::Profile::select(device.id.device, info.version)
-                    .ok_or(super::firmware::Error::Unsupported)?;
-                let mut files = super::firmware::RegistryFiles::wait_authority().await?;
-                bmi.transport.bind_sources(files.source());
-                let image = super::firmware::Image::wait_load(&mut files, profile).await?;
-                let identity = super::firmware::Identity {
-                    vendor: device.id.vendor,
-                    device: device.id.device,
-                    subsystem_vendor: device.id.subsystem_vendor,
-                    subsystem_device: device.id.subsystem_id,
-                };
-                // Linux `ath10k_core_check_smbios` then `ath10k_core_check_dt`,
-                // whose variant (when present) replaces the SMBIOS one. The
-                // function's DT/NVMEM calibration sources are read once here.
-                let sources = super::firmware::Platform::for_device(&device);
-                let variant = sources
-                    .variant
-                    .clone()
-                    .unwrap_or_else(|| crate::ath10k::platform::check_smbios().bdf_ext);
-                let variant = core::str::from_utf8(&variant)
-                    .map_err(|_| super::firmware::Error::Unsupported)?;
-                let address = match device.addr {
-                    crate::ath10k::platform::pci::BusAddr::Pcie(address) => address,
-                    _ => return Err(super::firmware::Error::Unsupported),
-                };
-                super::firmware::prepare_for_address(
-                    &mut bmi,
-                    &mut files,
-                    profile,
-                    identity,
-                    variant,
-                    &image,
-                    Some(address),
-                    &sources,
-                )
-                .await?;
-                files.seal()?;
-                let status = FirmwarePrepared {
-                    directory: profile.directory,
-                    api: image.api,
-                    wmi_operations: image.wmi,
-                    htt_operations: image.htt,
-                };
-                let boot = BootSession {
-                    bmi,
-                    image,
-                    profile,
-                };
-                Ok::<_, super::firmware::Error>((boot, status))
-            }
+            let prepared = crate::ath10k::platform::future_heap::build(move || {
+                prepare_boot(device, info, bmi)
+            })
             .await;
             match prepared {
                 Ok((boot, status)) => {
@@ -1397,7 +1445,10 @@ pub(super) async fn boot_task(
                         status.wmi_operations,
                         status.htt_operations
                     );
-                    let (owner, ready) = activate_runtime(boot, hw).await;
+                    let (owner, ready) = crate::ath10k::platform::future_heap::build(move || {
+                        activate_runtime(boot, hw)
+                    })
+                    .await;
                     match ready {
                         Ok(ready) => {
                             if let Some(controller) = CONTROLLER.lock().as_mut() {
@@ -1409,20 +1460,32 @@ pub(super) async fn boot_task(
                                 ready.wmi_endpoint,
                                 ready.htt_endpoint
                             );
-                            let (owner, result) = initialize_wmi(owner, hw).await;
+                            let (owner, result) =
+                                crate::ath10k::platform::future_heap::build(move || {
+                                    initialize_wmi(owner, hw)
+                                })
+                                .await;
                             match result {
                                 Ok(ready) => {
                                     if let Some(controller) = CONTROLLER.lock().as_mut() {
                                         controller.wmi_ready = Some(ready);
                                     }
-                                    let (owner, result) = initialize_htt(owner, hw).await;
+                                    let (owner, result) =
+                                        crate::ath10k::platform::future_heap::build(move || {
+                                            initialize_htt(owner, hw)
+                                        })
+                                        .await;
                                     match result {
                                         Ok(ready) => {
                                             if let Some(controller) = CONTROLLER.lock().as_mut() {
                                                 controller.htt_ready = Some(ready);
                                             }
                                             let _=writeln!(crate::ath10k::platform::Console,"  ath10k: HTT {}.{} with retained packet DMA; station registration pending",ready.major,ready.minor);
-                                            let (owner, result) = initialize_radio(owner).await;
+                                            let (owner, result) =
+                                                crate::ath10k::platform::future_heap::build(
+                                                    move || initialize_radio(owner),
+                                                )
+                                                .await;
                                             let radio = match (&owner, &result) {
                                                 (DriverSession::Radio(radio), Ok(_)) => Some((
                                                     radio.radio.clone(),
@@ -1448,7 +1511,10 @@ pub(super) async fn boot_task(
                                                 Ok(ready) => {
                                                     let _=writeln!(crate::ath10k::platform::Console,"  ath10k: retained passive scan vdev with {} receive-only channels; station closed",ready.channels);
                                                     if let Some((radio, quarantine)) = radio {
-                                                        match wait_publish(radio, quarantine).await
+                                                        match crate::ath10k::platform::future_heap::build(move || {
+                                                            wait_publish(radio, quarantine)
+                                                        })
+                                                        .await
                                                         {
                                                             Ok(_) => {
                                                                 RECOVERY_BUDGET.lock().published();

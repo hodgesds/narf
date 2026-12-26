@@ -1044,7 +1044,10 @@ fn smoke_abi_inode_anon_family_shares_one_inode_pos() -> TestResult {
             new_fd("epoll_create1", call(Syscall::EpollCreate.raw(), a0(0)))?,
             new_fd(
                 "signalfd",
-                call(Syscall::Signalfd.raw(), a3((-1i64) as u64, 0, 8, 0)),
+                call(
+                    Syscall::Signalfd.raw(),
+                    a3(u64::MAX, &0u64 as *const u64 as u64, 8, 0),
+                ),
             )?,
             new_fd(
                 "timerfd_create",

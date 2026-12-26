@@ -187,7 +187,10 @@ impl RamBar {
 
 fn arena(bar: &RamBar, platform: GtPlatform, configure: bool) -> SharedArena {
     let cap =
-        narf_capabilities::Cap::<narf_bus::BusDeviceCap, narf_capabilities::Write>::bootstrap();
+        narf_capabilities::Cap::<narf_bus::BusDeviceCap, narf_capabilities::Write>::bootstrap_with(
+            &crate::creator::creator(),
+        )
+        .expect("creator-gated mint (#1538)");
     let arena = SharedArena::new(GgttArena::for_gt(bar.region, cap, platform));
     if configure {
         let mut seed = arena.clone().alloc(1).expect("fixture seed page");

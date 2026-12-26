@@ -105,7 +105,8 @@ fn smoke_nvme_probe_stub_surfaces_not_implemented() -> TestResult {
     use super::{Controller, NvmeError};
     use narf_capabilities::{Cap, Write};
     let mut ctrl = Controller::new(0x8000_0000);
-    let cap: Cap<narf_bus::BusDeviceCap, Write> = Cap::bootstrap();
+    let cap: Cap<narf_bus::BusDeviceCap, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     match ctrl.probe(&cap) {
         Err(NvmeError::NotImplemented) => {}
         _ => return TestResult::Fail("probe should surface NotImplemented"),
@@ -1319,7 +1320,8 @@ fn smoke_nvme_params_typed_round_trip() -> TestResult {
     if !PARAMS.is_installed() {
         return TestResult::Fail("PARAMS not installed by probe");
     }
-    let driver_cap: Cap<DriverHandle, Write> = Cap::bootstrap();
+    let driver_cap: Cap<DriverHandle, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let read_cap: Cap<DriverHandle, narf_capabilities::Read> = match driver_cap.derive() {
         Ok(c) => c,
         Err(_) => return TestResult::Fail("Read derivation from Write failed"),

@@ -13698,7 +13698,9 @@ fn smoke_pluggable_frame_alloc() -> TestResult {
     // cursor. Reset before installing.
     BUMP.__test_reset();
 
-    let cap: Cap<MemAlloc, Grant> = Cap::<MemAlloc, Grant>::bootstrap();
+    let cap: Cap<MemAlloc, Grant> =
+        Cap::<MemAlloc, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
     if install_frame_alloc(&cap, &BUMP).is_err() {
         return TestResult::Fail("install_frame_alloc(bump) failed");
     }
@@ -13813,7 +13815,9 @@ fn smoke_pluggable_heap_backend() -> TestResult {
     let allocs_before = COUNTER.alloc_count();
     let deallocs_before = COUNTER.dealloc_count();
 
-    let cap: Cap<HeapAuthority, Grant> = Cap::<HeapAuthority, Grant>::bootstrap();
+    let cap: Cap<HeapAuthority, Grant> =
+        Cap::<HeapAuthority, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
     if install_heap_backend(&cap, &COUNTER).is_err() {
         return TestResult::Fail("install_heap_backend(counting) failed");
     }
@@ -13962,7 +13966,9 @@ fn smoke_pluggable_pager() -> TestResult {
 
     // Installed dispatch witness: name flips to the real pager and
     // back to the default.
-    let cap: Cap<PagerAuthority, Grant> = Cap::<PagerAuthority, Grant>::bootstrap();
+    let cap: Cap<PagerAuthority, Grant> =
+        Cap::<PagerAuthority, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
     if install_pager(&cap, ZpoolPager::new()).is_err() {
         return TestResult::Fail("install_pager(zpool) failed");
     }

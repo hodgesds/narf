@@ -2122,6 +2122,45 @@ pub async fn sync_inode_metadata(inode: &Arc<WbInode>, wait: bool) -> Result<(),
     writeback_single_inode(inode, &mut wbc).await
 }
 
+/// The writeback context of a filesystem that has no dirty pages and writes
+/// names and sizes at once, but the times of an inode later, as
+/// `mark_inode_dirty` leaves them to the flusher. All its inodes count as one,
+/// whose [`InodeWritebackOps::write_inode`] writes every one that waits.
+#[derive(Debug)]
+pub struct LateInodes {
+    bdi: Arc<BackingDevInfo>,
+    wb: Arc<WbInode>,
+}
+
+impl LateInodes {
+    /// `name` labels the superblock and `ops` is its volume, which has to be
+    /// the owner of this: a volume with something to write is kept until it is
+    /// written, or [`BackingDevInfo::unregister_and_wait`] lets it go.
+    pub fn new(name: &str, ops: Weak<dyn InodeWritebackOps>) -> Self {
+        let bdi = BackingDevInfo::register(name);
+        let cache = Arc::new(PageCache::new());
+        cache.attach_bdi(&bdi);
+        let wb = WbInode::new(&bdi, cache, 0, 0, ops);
+        Self { bdi, wb }
+    }
+
+    /// Some inode waits to be written.
+    pub fn mark_dirty(&self) {
+        self.wb.mark_dirty(I_DIRTY_SYNC);
+    }
+
+    /// For `FsInstance::bdi`.
+    pub fn bdi(&self) -> Arc<BackingDevInfo> {
+        self.bdi.clone()
+    }
+}
+
+impl Drop for LateInodes {
+    fn drop(&mut self) {
+        self.bdi.unregister();
+    }
+}
+
 // ── mm/filemap.c: writing and waiting on one mapping ────────────────────
 
 /// `filemap_fdatawrite_wbc`: start writeback of the mapping as `wbc` says.

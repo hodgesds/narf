@@ -574,7 +574,7 @@ fn parse_bitset(raw: &[u8], names: &[&str]) -> Result<(u128, u128), i32> {
 fn reply_header(name: &str, index: u32) -> Vec<u8> {
     let mut h = Vec::new();
     push_nla(&mut h, 1, &index.to_ne_bytes());
-    let mut n = name.as_bytes().to_vec();
+    let mut n = crate::iface::ifname_of(name).as_bytes().to_vec();
     n.push(0);
     push_nla(&mut h, 2, &n);
     let mut out = Vec::new();

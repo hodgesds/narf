@@ -216,7 +216,7 @@ impl FuseHandle {
         if !inode.keeps_size() {
             return Ok(false);
         }
-        if inode.outdated(STATX_SIZE | STATX_MODE, 0) {
+        if inode.outdated(STATX_SIZE | STATX_MODE, crate::StatSync::AsStat) {
             inode.getattr(Some(self.fh)).await?;
         }
         let mode = inode.attr().mode;

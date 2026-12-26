@@ -944,10 +944,10 @@ struct ViewState {
 /// What a mount that brings a filesystem up was asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Request {
-    ReadWrite,
+    Writable,
     ReadOnly,
     /// Read-only, and a pending log stays as it is (`rescue=nologreplay`).
-    ReadOnlyNoReplay,
+    KeepLog,
 }
 
 /// A mounted btrfs filesystem as one mount sees it: a subvolume root over the
@@ -3969,7 +3969,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             input,
             domain,
             verify_checksums,
-            Request::ReadWrite
+            Request::Writable
         ))
         .await
     }
@@ -3986,7 +3986,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             input,
             domain,
             verify_checksums,
-            Request::ReadOnlyNoReplay
+            Request::KeepLog
         ))
         .await
     }
@@ -4401,7 +4401,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         verify_checksums: bool,
         request: Request,
     ) -> Result<Arc<Self>, FsError> {
-        let read_only_requested = request != Request::ReadWrite;
+        let read_only_requested = request != Request::Writable;
         let source_device = input.first().cloned().ok_or(FsError::NotFound)?;
         let mut scanned = Vec::new();
         for (index, device) in input.into_iter().enumerate() {
@@ -5269,7 +5269,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             .values()
             .any(|member| member.device.is_read_only());
         if guarded {
-            return Err(self.log_not_replayed(if request == Request::ReadWrite {
+            return Err(self.log_not_replayed(if request == Request::Writable {
                 FsError::ReadOnly
             } else {
                 FsError::Io(narf_block::BlockError::IOError)
@@ -5449,7 +5449,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         //     the mount.
         let sb = self.superblock();
         let read_only = (self.core_read_only(), self.view_read_only());
-        let replay = sb.log_root != 0 && request != Request::ReadOnlyNoReplay;
+        let replay = sb.log_root != 0 && request != Request::KeepLog;
         if replay {
             self.open_for_replay(request)?;
         }

@@ -507,7 +507,12 @@ fn smoke_abi_async_epoll_ctl_close_reuse() -> TestResult {
             .ok_or("epoll_create1 failed")? as u64;
         let old_fd = call(
             Syscall::Signalfd.raw(),
-            a3((-1i64) as u64, 0, 8, crate::fd::O_CLOEXEC as u64),
+            a3(
+                u64::MAX,
+                &0u64 as *const u64 as u64,
+                8,
+                crate::fd::O_CLOEXEC as u64,
+            ),
         )
         .filter(|fd| *fd >= 0)
         .ok_or("first signalfd failed")? as u64;
@@ -525,7 +530,12 @@ fn smoke_abi_async_epoll_ctl_close_reuse() -> TestResult {
         }
         let new_fd = call(
             Syscall::Signalfd.raw(),
-            a3((-1i64) as u64, 0, 8, crate::fd::O_CLOEXEC as u64),
+            a3(
+                u64::MAX,
+                &0u64 as *const u64 as u64,
+                8,
+                crate::fd::O_CLOEXEC as u64,
+            ),
         )
         .filter(|fd| *fd >= 0)
         .ok_or("replacement signalfd failed")? as u64;
@@ -614,7 +624,12 @@ fn smoke_abi_async_epoll_exclusive_mod_einval() -> TestResult {
             .ok_or("epoll_create1 failed")? as u64;
         let target = call(
             Syscall::Signalfd.raw(),
-            a3((-1i64) as u64, 0, 8, crate::fd::O_CLOEXEC as u64),
+            a3(
+                u64::MAX,
+                &0u64 as *const u64 as u64,
+                8,
+                crate::fd::O_CLOEXEC as u64,
+            ),
         )
         .filter(|fd| *fd >= 0)
         .ok_or("signalfd failed")? as u64;

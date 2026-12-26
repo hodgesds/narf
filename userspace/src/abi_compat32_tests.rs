@@ -3418,3 +3418,15 @@ kernel_test_in!(
     "userspace/compat32",
     smoke_compat32_table_time32_and_uid16_calls
 );
+
+fn smoke_compat32_fchroot() -> TestResult {
+    with_setup_strict(|| {
+        if call32(472, [u32::MAX as u64, 1, 0, 0, 0, 0]) != EINVAL
+            || call32(472, [u32::MAX as u64, 0, 0, 0, 0, 0]) != EBADF
+        {
+            return Err("i386 fchroot must forward fd and flags");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/fchroot", smoke_compat32_fchroot);

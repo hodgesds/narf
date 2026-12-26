@@ -110,7 +110,8 @@ impl Io for Fake {
 fn engine(asic: Asic, sdma_count: usize) -> Engine<Fake> {
     Engine {
         io: Fake::new(),
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         cg_flags: asic.cg_flags(),
         sdma_count,
         in_safe_mode: false,
@@ -435,7 +436,13 @@ fn gc11_gating_resolves_each_part() -> TestResult {
         gpu
     };
     // SAFETY: resolution performs no register access.
-    let resolve = |gpu: &AmdGpu, mask| unsafe { Gating::new(gpu, Cap::bootstrap(), mask) };
+    let resolve = |gpu: &AmdGpu, mask| unsafe {
+        Gating::new(
+            gpu,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            mask,
+        )
+    };
     for (asic, sdmas) in [
         (Asic::Navi31, &[d::HW_ID_SDMA0, d::HW_ID_SDMA1][..]),
         (Asic::Phoenix, &[d::HW_ID_SDMA0][..]),

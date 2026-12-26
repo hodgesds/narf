@@ -12,6 +12,7 @@ use core::sync::atomic::Ordering;
 use narf_capabilities::{Cap, CapError, CapKind, CapType, Grant};
 use narf_lib::sync::IrqSafeSpinLock;
 
+mod creator;
 pub mod executor;
 mod tests;
 pub use executor::{IdleContext, IdleDecision, IdleEntry, IdleHints, IdlePlan, IdleState};
@@ -415,10 +416,10 @@ pub fn current_idle_governor_name() -> Option<&'static str> {
 }
 
 pub fn bootstrap_power_authority() -> Cap<Power, Grant> {
-    Cap::bootstrap()
+    Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)")
 }
 pub fn bootstrap_idle_governor_authority() -> Cap<IdleGov, Grant> {
-    Cap::bootstrap()
+    Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)")
 }
 pub fn init() {
     executor::reset();

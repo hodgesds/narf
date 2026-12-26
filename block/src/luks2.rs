@@ -1270,7 +1270,8 @@ pub(crate) mod tests {
         );
         let slot_key: &[u8; 32] = slot_key.as_slice().try_into().expect("32-byte key");
         aes_xts_128_encrypt(
-            &Cap::<Key<AesXts128>, Grant>::bootstrap(),
+            &Cap::<Key<AesXts128>, Grant>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             slot_key,
             0,
             512,
@@ -1306,7 +1307,8 @@ pub(crate) mod tests {
         }
         let mut ciphertext = plaintext;
         aes_xts_128_encrypt(
-            &Cap::<Key<AesXts128>, Grant>::bootstrap(),
+            &Cap::<Key<AesXts128>, Grant>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             &volume_key,
             0,
             4096,

@@ -1069,6 +1069,16 @@ const RESET_START_MS: u64 = 10_000;
 /// `NoDevice` once the card is lost, or its engine is and no reset brings a
 /// new one; `Restart` if the calling task has a signal to take or must freeze.
 pub(crate) async fn wait_gone(card: u32, jobs: &[u64]) -> Result<(), FsError> {
+    wait_gone_or(card, jobs, true).await
+}
+
+/// [`wait_gone`] for what has to be finished: only a kill ends it early, with
+/// `Restart`.
+pub(crate) async fn wait_gone_unless_killed(card: u32, jobs: &[u64]) -> Result<(), FsError> {
+    wait_gone_or(card, jobs, false).await
+}
+
+async fn wait_gone_or(card: u32, jobs: &[u64], signals: bool) -> Result<(), FsError> {
     let mut lost = None;
     loop {
         crate::amdgpu_gem::ensure_placement_live(card)?;
@@ -1098,9 +1108,13 @@ pub(crate) async fn wait_gone(card: u32, jobs: &[u64]) -> Result<(), FsError> {
             // the job's: an error is reported before the hardware has stopped.
             if error.is_none() {
                 let deadline = narf_time::monotonic_ns().saturating_add(100_000_000);
-                let _ = interruptible(engine.wait(ticket, deadline))
-                    .await
-                    .ok_or(FsError::Restart)?;
+                let wait = engine.wait(ticket, deadline);
+                let ended = if signals {
+                    interruptible(wait).await
+                } else {
+                    killable(wait).await
+                };
+                let _ = ended.ok_or(FsError::Restart)?;
                 if engine.gone(ticket) {
                     continue;
                 }
@@ -1108,7 +1122,12 @@ pub(crate) async fn wait_gone(card: u32, jobs: &[u64]) -> Result<(), FsError> {
         } else if !reset {
             return Err(FsError::NoDevice);
         }
-        interruptible(nap()).await.ok_or(FsError::Restart)?;
+        if signals {
+            interruptible(nap()).await
+        } else {
+            killable(nap()).await
+        }
+        .ok_or(FsError::Restart)?;
     }
 }
 
@@ -1240,6 +1259,15 @@ struct SubmissionAdmission<'a> {
     implicit: Vec<Arc<dyn narf_filesystem::DrmFence>>,
 }
 
+/// `amdgpu_sync_test_fence`: whether a job of the space `own` waits for a fence
+/// of `owner` that it finds on a buffer. A move, a clear or another device's
+/// work has no owner, and every job waits for it. Of the others a job skips
+/// those of its own space (`AMDGPU_SYNC_NE_OWNER`), and for an `explicit`
+/// buffer all (`AMDGPU_SYNC_EXPLICIT`).
+fn syncs_to(owner: Option<u64>, own: u64, explicit: bool) -> bool {
+    owner.is_none_or(|owner| !explicit && owner != own)
+}
+
 /// Sample foreign fences outside placement admission. Validate every sampled
 /// generation under the card gate before publishing the job's own fences.
 async fn admit_submission<'a>(
@@ -1260,14 +1288,13 @@ async fn admit_submission<'a>(
         for &object in objects {
             let snapshot = object.dma_buf().resv.snapshot();
             pending.extend(snapshot.pending(DmaResvUsage::Kernel).cloned());
-            if object.flags & u64::from(uapi::AMDGPU_GEM_CREATE_EXPLICIT_SYNC) == 0 {
-                implicit.extend(
-                    snapshot
-                        .pending(DmaResvUsage::Bookkeep)
-                        .filter(|f| f.owner() != Some(vm.owner()))
-                        .cloned(),
-                );
-            }
+            let explicit = object.flags & u64::from(uapi::AMDGPU_GEM_CREATE_EXPLICIT_SYNC) != 0;
+            implicit.extend(
+                snapshot
+                    .pending(DmaResvUsage::Read)
+                    .filter(|f| syncs_to(f.owner(), vm.owner(), explicit))
+                    .cloned(),
+            );
             snapshots.push(snapshot);
         }
         if pending.is_empty() {
@@ -1547,6 +1574,8 @@ async fn dispatch_on(
         }
     };
     deps.append(&mut admission.implicit);
+    // One time for all buffers: the card's other clients wait for this gate.
+    let moves_until = narf_time::monotonic_ns().saturating_add(crate::amdgpu_vm::RELOCATE_WAIT_NS);
     for object in &listed {
         if engine.resetting() {
             // The reset needs the gate held here.
@@ -1556,7 +1585,9 @@ async fn dispatch_on(
         if object.system() == to_vram && object.cpu_visible() {
             // Failed promotion preserves the current valid placement. A
             // successful move rewrites every affected VM before this job.
-            match crate::amdgpu_vm::relocate(&admission.guard, object, to_vram).await {
+            match crate::amdgpu_vm::relocate_until(&admission.guard, object, to_vram, moves_until)
+                .await
+            {
                 Ok(()) => {}
                 // These refusals leave the source valid and any submitted
                 // move still covered by the real KERNEL-fence wait below.

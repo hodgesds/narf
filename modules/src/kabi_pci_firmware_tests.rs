@@ -185,8 +185,10 @@ fn native_endpoint() -> Result<(), &'static str> {
     let device = endpoint.device(0);
     let absent = missing.device(1);
     narf_bus::registry::install(vec![device, absent]);
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
-    let absent_cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
+    let absent_cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     narf_bus::driver_match::__install_module_pci_device_for_test(OWNER, TOKEN, device, cap);
     narf_bus::driver_match::__install_module_pci_device_for_test(
         OWNER,
@@ -227,7 +229,8 @@ fn native_endpoint() -> Result<(), &'static str> {
     }
     let response = query(OWNER, TOKEN, abi::ACPI, 1).map_err(|_| "pre-retirement query")?;
     narf_bus::driver_match::__remove_module_device_for_test(TOKEN);
-    let replacement = Cap::<BusDeviceCap, Write>::bootstrap();
+    let replacement = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     narf_bus::driver_match::__install_module_pci_device_for_test(OWNER, TOKEN, device, replacement);
     let mut out = [0xa5; 64];
     let mut needed = usize::MAX;
