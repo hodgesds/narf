@@ -516,6 +516,21 @@ pub enum OvercommitMode { Heuristic = 0, Always = 1, Never = 2 }
 pub const DEFAULT_OVERCOMMIT_MODE: OvercommitMode;
 pub fn set_overcommit_mode(raw: u8);
 pub fn overcommit_mode() -> OvercommitMode;
+/// `vm_committed_as`, the limit of mode 2 (`vm_commit_limit`), both in pages, and
+/// the settings behind it: `vm.overcommit_ratio`, `vm.overcommit_kbytes`,
+/// `vm.admin_reserve_kbytes`, `vm.user_reserve_kbytes`.
+pub fn commit::memory_committed() -> u64;
+pub fn commit::commit_limit() -> u64;
+/// A holder's part of `vm_committed_as`, which goes when the holder does. `charge`
+/// is `security_vm_enough_memory_mm`.
+pub struct commit::Committed { .. }
+impl commit::Committed {
+    pub fn charge(&mut self, pages: u64, total_vm: Option<u64>) -> Result<(), NotEnough>;
+    pub fn settle(&mut self, pages: u64);
+}
+/// The same for shared memory: its size, or its pages one by one.
+pub struct commit::SharedCommit { .. }
+pub struct commit::CommittedPage(..);
 
 /// Cache reclaim is denominated exclusively in 4 KiB base pages. `count`
 /// returns an upper bound; `scan(n)` may free fewer pages but must neither free
@@ -546,6 +561,11 @@ pub fn wake_flushers();
 /// dependency in this crate.
 pub fn set_kswapd_wake_hook(hook: fn(node: usize));
 pub fn wake_kswapd(node: usize);
+/// `vm.zone_reclaim_mode`: before an allocation leaves a node that is below its
+/// low mark, take clean cache there. For callers that hold no lock.
+pub fn node_reclaim(node: usize, zone: Zone) -> usize;
+/// The memory that lies on `node`, for a walk over its frames.
+pub fn node_ranges(node: usize) -> Vec<(u64, u64)>;
 /// Publish bounded allocation-failure work. Concurrent requests for one node
 /// coalesce to their maximum target rather than accumulating without bound.
 pub fn request_reclaim(node: usize, target_pages: usize);
@@ -567,7 +587,7 @@ pub fn reclaim::user_memory_is_short(constraint: Constraint) -> bool;
 pub fn reclaim::could_reclaim_enough(constraint: Constraint, unwritten: usize) -> bool;
 /// The last look before a kill, with `ReclaimFlags::LAST_TRY`: every node, or
 /// each of `constraint`, every cache as a whole, pages in active use too. Returns
-/// the number freed; with a `constraint` only the pages of programs on its nodes.
+/// the number freed; with a `constraint` only what its nodes have got.
 /// kswapd only.
 pub fn reclaim::reclaim_last_try(constraint: Constraint, target: usize) -> usize;
 /// Rounds of reclaim that freed nothing, counted before a kill: sixteen in a row
@@ -1597,7 +1617,9 @@ impl AddressSpace {
     /// `__access_remote_vm`'s `expand_stack` under the caller's limits.
     /// Lazy, file and swapped pages fault in through the demand path (a
     /// forced PROT_NONE page gets a frame but no leaf); a write breaks COW
-    /// in this AS only and repoints its leaf with a broadcast flush.
+    /// in this AS only and repoints its leaf with a broadcast flush. A write to
+    /// a clean page of a shared file takes the write notify first, as the
+    /// owner's own does.
     pub unsafe fn access_remote(&self, addr: u64, buf: RemoteBuf<'_>,
         access: RemoteAccess) -> usize;
     /// Linux `get_dump_page`: read within one page of RAM, whatever its
@@ -1914,7 +1936,9 @@ pub fn install_shared_frame_hooks(retain: fn(u64), release: fn(u64));
 /// region carries the write bit only while `write_enabled(phys)` says so; a
 /// store to a read-only one reaches `cow_split_on_write`, which calls
 /// `write_notify(phys)` instead of copying, and the fault path re-installs
-/// the PTE, or raises SIGBUS where the hook answers false. Both hooks run under the region lock and must not re-enter this
+/// the PTE, or raises SIGBUS where the hook answers false. A page that left the
+/// mapping before its fault was handled is no refusal: the access is made again.
+/// Both hooks run under the region lock and must not re-enter this
 /// crate. Uninstalled, such PTEs are writable as before.
 pub fn install_shared_page_write_hooks(write_enabled: fn(u64) -> bool, write_notify: fn(u64) -> bool);
 impl AddressSpace {
@@ -3102,9 +3126,22 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   another cycle. Once a node enters the low band, kswapd keeps
   balancing against the live deficit to high rather than treating gross page
   eviction as net watermark progress; one zero-yield CLOCK ageing pass is
-  retried before declaring no progress. A `brk` extension
+  retried before declaring no progress. It takes pages of its own node alone,
+  as Linux's does from its `pglist_data`: a cache that knows the node of its
+  pages looks at those, and the pages of programs are found by a walk over the
+  frames of the node with the reverse map. An allocation that may use any node
+  wakes the kswapd of each. A `brk` extension
   reserves virtual address space only; physical user frames are allocated
   lazily by the demand-fault path and inherit the same watermark policy.
+- `vm.overcommit_memory` decides what may be promised (`commit`). A private
+  writable mapping without `NORESERVE` is `RegionPerms::ACCOUNT` and holds its size
+  of `vm_committed_as`, from `mmap`, `brk`, stack growth, `mremap`, or the
+  `mprotect` that made it writable; a fork child holds as much as its parent.
+  Shared anonymous and SysV memory holds its size, tmpfs and memfd each page they
+  have. Hugetlb has its own reservations. A refusal is `ENOMEM` (`ENOSPC` for a
+  page of tmpfs, SIGSEGV for the stack) and changes nothing. The part of an address
+  space is held by its region table and equals `account_bytes` whenever the region
+  lock is free, so it goes with the mappings on every path.
 - OOM victim execution liveness is independent of allocation lifetime. Each
   scheduler slot increments its address space's atomic live-task count before
   publication, exec attaches the replacement before exposing it and detaches

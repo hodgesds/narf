@@ -4334,6 +4334,7 @@ fn smoke_fs_fuse_request_context() -> TestResult {
             uid: 1001,
             gid: 1002,
             pid: 1003,
+            umask: 0o22,
         }
     }
 
@@ -4567,9 +4568,9 @@ fn smoke_fs_fuse_cache_notifications() -> TestResult {
 }
 kernel_test_in!("filesystem", smoke_fs_fuse_cache_notifications);
 
-/// What a server stores is in the page cache of the file: reads take it from
-/// there, until it is invalidated or the file changes, and so does
-/// FUSE_NOTIFY_RETRIEVE.
+/// What a server stores is in the page cache of the file, beside what was read:
+/// reads take it from there, until it is invalidated or the file changes, and so
+/// does FUSE_NOTIFY_RETRIEVE.
 fn smoke_fs_fuse_store_fills_the_page_cache() -> TestResult {
     use crate::fuse::*;
     use crate::fuse_conn::{FuseConnection, FuseFs};
@@ -4653,19 +4654,22 @@ fn smoke_fs_fuse_store_fills_the_page_cache() -> TestResult {
                 }
             })
         };
-        // Read the whole file. `expected` is what the server is asked for, and
-        // so what comes from it.
+        // Read the whole file. `expected` is what the server is asked for, in
+        // pages, and `bytes` where the file has `SERVED` ones.
         let read = |file: &dyn crate::FileOps,
-                    expected: &[(usize, usize)]|
+                    expected: &[(usize, usize)],
+                    bytes: &[(usize, usize)]|
          -> Result<(), &'static str> {
             reads.borrow_mut().clear();
             let mut data = alloc::vec![0u8; SIZE];
             let n = fuse_served(&conn, file.read(0, &mut data), &answer)?;
-            if *reads.borrow() != expected {
+            let asked = reads.borrow();
+            let whole = |&(at, len): &(usize, usize)| (at * PAGE, len * PAGE);
+            if !asked.iter().copied().eq(expected.iter().map(whole)) {
                 return Err("a read asked the server for other bytes than are missing");
             }
             let served = |at: usize| {
-                expected
+                bytes
                     .iter()
                     .any(|&(from, len)| (from..from + len).contains(&at))
             };
@@ -4678,10 +4682,19 @@ fn smoke_fs_fuse_store_fills_the_page_cache() -> TestResult {
         let root = fs.root();
         let lookup = || fuse_served(&conn, root.lookup_async("file"), &answer);
 
+        let inval = |offset: usize, len: i64| {
+            conn.complete_reply(&fuse_inval_inode(NODE, offset as i64, len))
+                .map(|_| ())
+                .map_err(|_| "FUSE_NOTIFY_INVAL_INODE refused")
+        };
+        let whole = (0, SIZE);
+
         let file = lookup()?;
-        read(&*file, &[(0, SIZE)])?;
+        read(&*file, &[(0, 3)], &[whole])?;
+        read(&*file, &[], &[whole])?;
+        inval(0, 0)?;
         if retrieved(0, SIZE as u32)? != 0 {
-            return Err("something was stored that the server did not store");
+            return Err("an invalidated page is still there");
         }
         // The second page, then the first. The part of a page that is not
         // there does not get there.
@@ -4693,22 +4706,26 @@ fn smoke_fs_fuse_store_fills_the_page_cache() -> TestResult {
         if retrieved(10, 20)? != 0 || retrieved(SIZE + 1, 10)? != 0 {
             return Err("FUSE_NOTIFY_RETRIEVE found what was not stored");
         }
-        read(&*file, &[(0, PAGE), (2 * PAGE, 100)])?;
+        read(&*file, &[(0, 1), (2, 1)], &[(0, PAGE), (2 * PAGE, 100)])?;
         store(0, PAGE)?;
         // The end of the file, where no page is whole.
         store(2 * PAGE, 100)?;
-        read(&*file, &[])?;
+        read(&*file, &[], &[])?;
 
         // The server says that some of it is out of date, or somebody writes.
-        let inval = conn.complete_reply(&fuse_inval_inode(NODE, PAGE as i64 + 7, 1));
-        if inval.is_err() {
-            return Err("FUSE_NOTIFY_INVAL_INODE refused");
-        }
-        read(&*file, &[(PAGE, PAGE)])?;
+        inval(PAGE + 7, 1)?;
+        read(&*file, &[(1, 1)], &[(PAGE, PAGE)])?;
         if fuse_served(&conn, file.write(3, b"new"), &answer)? != 3 {
             return Err("a write failed");
         }
-        read(&*file, &[(0, 2 * PAGE)])?;
+        reads.borrow_mut().clear();
+        let mut start = [0u8; 7];
+        let n = fuse_served(&conn, file.read(0, &mut start), &answer)?;
+        if n != 7 || start != *b"ZZZnewZ" || !reads.borrow().is_empty() {
+            return Err("a write did not go through the page cache");
+        }
+        inval(0, 1)?;
+        read(&*file, &[(0, 1)], &[(0, 2 * PAGE)])?;
         // The file is as long as before, and then it is not.
         let stat = || fuse_served(&conn, file.stat_async(), &answer).map(|_| ());
         stat()?;
@@ -4719,7 +4736,7 @@ fn smoke_fs_fuse_store_fills_the_page_cache() -> TestResult {
         stat()?;
         size.set(SIZE);
         stat()?;
-        read(&*file, &[(0, SIZE)])?;
+        read(&*file, &[(0, 3)], &[whole])?;
 
         // An answer from before a change does not undo it, a later one counts.
         let mut cx = Context::from_waker(Waker::noop());
@@ -4747,12 +4764,17 @@ fn smoke_fs_fuse_store_fills_the_page_cache() -> TestResult {
         store(0, PAGE)?;
         open_flags.set(0);
         let second = lookup()?;
-        read(&*second, &[(0, SIZE)])?;
+        read(&*second, &[(0, 3)], &[whole])?;
         store(0, PAGE)?;
         open_flags.set(FOPEN_KEEP_CACHE | FOPEN_DIRECT_IO);
         let third = lookup()?;
-        read(&*third, &[(0, SIZE)])?;
-        read(&*file, &[(PAGE, PAGE + 100)])?;
+        reads.borrow_mut().clear();
+        let mut data = alloc::vec![0u8; SIZE];
+        let n = fuse_served(&conn, third.read(0, &mut data), &answer)?;
+        if n != SIZE || data.iter().any(|&byte| byte != SERVED) || *reads.borrow() != [whole] {
+            return Err("FOPEN_DIRECT_IO did not go to the server");
+        }
+        read(&*file, &[], &[(PAGE, PAGE + 100)])?;
 
         // The pages are the inode's: they stay while something refers to it.
         drop((file, second));
@@ -5120,6 +5142,16 @@ fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
         ..Default::default()
     };
 
+    // Nodes 1 and 3 are the directories, and 5 is a symlink.
+    let node_attr = |nodeid: u64| match nodeid {
+        FUSE_ROOT_ID | 3 => dir_attr,
+        5 => FuseAttr {
+            mode: S_IFLNK | 0o777,
+            ..file_attr
+        },
+        _ => file_attr,
+    };
+
     match opcode {
         // FUSE_INIT (26): echo version + a plausible negotiated reply.
         26 => {
@@ -5128,7 +5160,8 @@ fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
                 major: FUSE_KERNEL_VERSION,
                 minor: FUSE_KERNEL_MINOR_VERSION,
                 max_readahead: 0,
-                flags: init.flags,
+                // Its writes are counted when they are made.
+                flags: init.flags & !(FuseInitFlag::WritebackCache as u32),
                 max_background: 0,
                 congestion_threshold: 0,
                 max_write: 256 * 1024,
@@ -5174,12 +5207,11 @@ fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
         }
         // FUSE_GETATTR (3).
         3 => {
-            let attr = if hdr.nodeid == 2 { file_attr } else { dir_attr };
             let out = FuseAttrOut {
                 attr_valid: 0,
                 attr_valid_nsec: 0,
                 dummy: 0,
-                attr,
+                attr: node_attr(hdr.nodeid),
             };
             Some(fuse_reply(unique, 0, &pod_as_bytes(&out)))
         }
@@ -5195,7 +5227,7 @@ fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
             }
             let backing = hdr.nodeid.saturating_sub(FUSE_BACKED_NODE);
             let out = FuseOpenOut {
-                fh: 0x42,
+                fh: if hdr.nodeid == 4 { 0x44 } else { 0x42 },
                 open_flags: if backing != 0 { FOPEN_PASSTHROUGH } else { 0 },
                 padding: backing as u32,
             };
@@ -5499,7 +5531,7 @@ fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
         // FUSE_SETATTR (4): return refreshed attributes.
         4 => {
             let input: FuseSetattrIn = pod_from_bytes(body)?;
-            let mut attr = file_attr;
+            let mut attr = node_attr(hdr.nodeid);
             if input.valid & FATTR_SIZE != 0 {
                 attr.size = input.size;
             }
@@ -5516,8 +5548,8 @@ fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
         35 | 51 => {
             if opcode == 51 {
                 let input: FuseCreateIn = pod_from_bytes(body)?;
-                if hdr.nodeid != FUSE_ROOT_ID || input.flags != 2 || input.mode != (S_IFREG | 0o600)
-                {
+                let read_write = input.flags & 3 == 2;
+                if hdr.nodeid != FUSE_ROOT_ID || !read_write || input.mode != (S_IFREG | 0o600) {
                     return Some(fuse_reply(unique, -22, &[]));
                 }
             }
@@ -5542,9 +5574,15 @@ fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
             if opcode == 8 {
                 // The node is of the type that was asked for.
                 attr.mode = pod_from_bytes::<FuseMknodIn>(body)?.mode;
+            } else if opcode == 6 {
+                attr.mode = S_IFLNK | 0o777;
             }
             let entry = FuseEntryOut {
-                nodeid: if is_dir { 3 } else { 4 },
+                nodeid: match opcode {
+                    9 => 3,
+                    6 => 5,
+                    _ => 4,
+                },
                 generation: 1,
                 attr,
                 ..Default::default()
@@ -6491,7 +6529,15 @@ fn smoke_fs_fuse_create_sends_the_mode() -> TestResult {
     narf_scheduler::__reset_queues_for_test();
     spawn_fuse_daemon_with(conn, &OUTCOME, answer);
     narf_scheduler::spawn(async move {
-        let made = fs.root().create_with_attrs("new", 0o600, 1000, 1000).await;
+        let root = fs.root();
+        let what = crate::ServedCreate::Open {
+            name: "new",
+            flags: 0o302,
+        };
+        let made = match root.create_served(what, 0o600) {
+            Some(made) => made.await,
+            None => Err(crate::FsError::Unsupported),
+        };
         let right = matches!(
             made,
             Ok(file) if file.owners() == (77, 78) && file.stat().mode.perms == 0o600
@@ -6557,7 +6603,12 @@ fn smoke_fs_fuse_server_without_create_gets_mknod() -> TestResult {
     narf_scheduler::spawn(async move {
         let mut right = true;
         for name in ["first", "second"] {
-            let made = fs.root().create_with_attrs(name, 0o4640, 0, 0).await;
+            let root = fs.root();
+            let what = crate::ServedCreate::Open { name, flags: 0o302 };
+            let made = match root.create_served(what, 0o4640) {
+                Some(made) => made.await,
+                None => Err(crate::FsError::Unsupported),
+            };
             right &= matches!(made, Ok(file) if file.stat().mode.perms == 0o4640);
         }
         OUTCOME.store(if right { 1 } else { 2 }, Ordering::Relaxed);
@@ -7137,7 +7188,10 @@ fn smoke_fs_fuse_dev_clone_endpoint() -> TestResult {
 kernel_test_in!("filesystem", smoke_fs_fuse_dev_clone_endpoint);
 
 /// `file` as the server's descriptor for it, open for writing or not.
-fn opened(file: alloc::sync::Arc<dyn crate::FileOps>, writable: bool) -> crate::OpenedFile {
+pub(crate) fn opened(
+    file: alloc::sync::Arc<dyn crate::FileOps>,
+    writable: bool,
+) -> crate::OpenedFile {
     crate::OpenedFile {
         file,
         writable,
@@ -7575,7 +7629,13 @@ fn smoke_fs_fuse_admits_the_mounter_or_allow_other() -> TestResult {
     static IN_USER_NS: AtomicU8 = AtomicU8::new(1);
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
 
-    static CALLER: FuseCallerProvider = FuseCallerProvider { ids, in_user_ns };
+    static CALLER: FuseCallerProvider = FuseCallerProvider {
+        ids,
+        in_user_ns,
+        keeps_suidgid: || true,
+        lock_owner: || 0,
+        in_group: |_| false,
+    };
 
     fn ids() -> FuseCaller {
         let uid = UID.load(Ordering::Relaxed);

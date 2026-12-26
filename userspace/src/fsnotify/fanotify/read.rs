@@ -388,6 +388,7 @@ impl Listener {
         };
         reservation.deny_landlock(denied);
         reservation.set_unnotified();
+        let ops = handlers::open_served(ops, u64::from(self.file_flags))?;
         let entry = fd::FdEntry {
             ops,
             offset: 0,

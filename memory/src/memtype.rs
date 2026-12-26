@@ -111,7 +111,7 @@ pub(crate) const REGION_MEMTYPE_SHIFT: u32 = 24;
 /// The 3-bit memory-type field inside [`RegionPerms`] (bits 24..=26).
 /// Outside `PROT_MASK`, so `mprotect`, VMA splits, `mremap` and fork carry
 /// it like every other internal flag.
-pub(crate) const REGION_MEMTYPE_MASK: u32 = 0b111 << REGION_MEMTYPE_SHIFT;
+pub(crate) const REGION_MEMTYPE_MASK: u64 = 0b111 << REGION_MEMTYPE_SHIFT;
 
 impl RegionPerms {
     /// The memory type this region requested (Linux `vm_page_prot` cache
@@ -119,7 +119,7 @@ impl RegionPerms {
     /// [`with_memory_type`](Self::with_memory_type).
     #[inline]
     pub const fn memory_type(self) -> MemoryType {
-        MemoryType::from_bits((self.0 & REGION_MEMTYPE_MASK) >> REGION_MEMTYPE_SHIFT)
+        MemoryType::from_bits(((self.0 & REGION_MEMTYPE_MASK) >> REGION_MEMTYPE_SHIFT) as u32)
     }
 
     /// These permissions requesting `memory_type` for every leaf. Whether
@@ -127,7 +127,7 @@ impl RegionPerms {
     #[inline]
     pub const fn with_memory_type(self, memory_type: MemoryType) -> RegionPerms {
         RegionPerms(
-            (self.0 & !REGION_MEMTYPE_MASK) | ((memory_type as u32) << REGION_MEMTYPE_SHIFT),
+            (self.0 & !REGION_MEMTYPE_MASK) | ((memory_type as u64) << REGION_MEMTYPE_SHIFT),
         )
     }
 }

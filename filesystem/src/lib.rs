@@ -1208,6 +1208,13 @@ pub enum FsError {
     /// What the request would start is there already: a second device on one
     /// `/dev/uhid` file. Linux returns `-EALREADY`. Maps to `EALREADY`.
     AlreadyStarted,
+    /// The server of the filesystem and the kernel did not come to an agreement
+    /// (`fuse_conn::conn_error`). Linux returns `-ECONNREFUSED`. Maps to
+    /// `ECONNREFUSED`.
+    ConnectionRefused,
+    /// Somebody ended the connection from outside it (`fuse_conn_abort_write`).
+    /// Linux returns `-ECONNABORTED`. Maps to `ECONNABORTED`.
+    ConnectionAborted,
     /// An address the device cannot take: a slave that refuses the bond's
     /// (`bond_enslave`). Linux returns `-EADDRNOTAVAIL`. Maps to
     /// `EADDRNOTAVAIL`.
@@ -2153,6 +2160,13 @@ pub trait FileOps: Send + Sync {
         true
     }
 
+    /// [`Self::refresh_attrs`] ahead of a check of the mode: only what that goes by
+    /// has to hold (`fuse_perm_getattr`).
+    fn refresh_mode<'a>(&'a self) -> Option<FsFuture<'a, ()>> {
+        self.attrs_due(STATX_BASIC_STATS, StatSync::AsStat)
+            .then(|| self.refresh_attrs())
+    }
+
     /// Whether a change of the owner or the mode is for the filesystem's server
     /// to allow, which gets it with the caller's ids, and not for the VFS
     /// (`ATTR_FORCE` in `fuse_setattr`). Such a file may also be executed as
@@ -2293,6 +2307,22 @@ pub trait FileOps: Send + Sync {
     /// Synchronous stat — every Stage-3 FS knows its file size + mtime
     /// cheaply.
     fn stat(&self) -> Stat;
+
+    /// How many pages a filesystem that reads ahead itself does at most
+    /// (`bdi->ra_pages`). The caller keeps the state of the open file and says
+    /// before a read what else to get ([`Self::read_ahead`]). `None`: nothing is
+    /// read ahead that way.
+    fn read_ahead_pages(&self) -> Option<u32> {
+        None
+    }
+
+    /// Get what the page cache lacks of the `len` bytes from `offset` on, as far
+    /// as the file goes (`->readahead`). The bytes before `needed` are for a read
+    /// that follows, and the others may be left out. This does not wait for data
+    /// that can come later.
+    fn read_ahead<'a>(&'a self, _offset: u64, _len: u64, _needed: u64) -> FsFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
 
     /// Set the file's access/modification times, in wall-clock
     /// nanoseconds since the epoch (`None` = leave unchanged — the
@@ -3496,6 +3526,44 @@ pub trait FileOps: Send + Sync {
         self.open_instance_checked(flags & 3 != 0)
     }
 
+    /// The `->open` of a file that a server keeps, with the flags of open(2):
+    /// the open file that takes the place of this one. The VFS asks after its
+    /// checks of the mode and before `O_TRUNC` cuts the file off. `None` if there
+    /// is nothing to open, and for a file that this open has `made` if it came
+    /// open ([`DirOps::create_served`]).
+    fn open_file<'a>(&'a self, _flags: u32, _made: bool) -> Option<FsFuture<'a, Arc<dyn FileOps>>> {
+        None
+    }
+
+    /// Whether [`Self::open_file`] has cut the file off already, as `O_TRUNC`
+    /// asked for (`FUSE_ATOMIC_O_TRUNC`).
+    fn truncated_by_open(&self) -> bool {
+        false
+    }
+
+    /// The inode alone, for a file that a server has open ([`Self::open_file`]):
+    /// who keeps that does not keep the server's file open. `None` if it is not.
+    fn unopened(&self) -> Option<Arc<dyn FileOps>> {
+        None
+    }
+
+    /// `F_SETFL` set the status flags in `mask` to those in `flags`.
+    fn status_flags_changed(&self, _flags: u32, _mask: u32) {}
+
+    /// Whether lseek(2), pread(2) and pwrite(2) may choose a position
+    /// (`FMODE_LSEEK`, `FMODE_PREAD`, `FMODE_PWRITE`): `ESPIPE` if not. Pipes and
+    /// sockets are known by their type.
+    fn positioned(&self) -> bool {
+        true
+    }
+
+    /// Whether the filesystem's server takes the set-user-ID and set-group-ID
+    /// bits off a file that is written to, cut off or given to somebody else
+    /// (`FUSE_HANDLE_KILLPRIV`), so that the VFS leaves the mode alone.
+    fn kills_suidgid(&self) -> bool {
+        false
+    }
+
     /// The caller's memory is this file's to use in a `read(2)` or `write(2)`
     /// ([`UserIo`]). Asked for only where [`Self::sync_io`] is true.
     fn user_io(&self) -> Option<&dyn UserIo> {
@@ -3758,6 +3826,21 @@ pub const POLL_WRNORM: u32 = 0x0100;
 /// to #4124's band-bit note); `tcp_poll` does not. `POLLRDBAND`
 /// (0x0080) stays absent: neither reports it for ordinary data.
 pub const POLL_WRBAND: u32 = 0x0200;
+
+/// What [`DirOps::create_served`] makes.
+#[derive(Copy, Clone, Debug)]
+pub enum ServedCreate<'a> {
+    /// A regular file that open(2) makes and opens with these flags.
+    Open { name: &'a str, flags: u32 },
+    /// One without a name (`O_TMPFILE`), opened with these flags.
+    Tmpfile { flags: u32 },
+    /// A node of this type, for this device.
+    Node {
+        name: &'a str,
+        file_type: FileType,
+        rdev: u64,
+    },
+}
 
 /// Names one inode of a superblock: what Linux compares when it compares two
 /// `struct inode *` of the same `s_inodes`.
@@ -4091,6 +4174,23 @@ pub trait DirOps: Send + Sync {
         Box::pin(readdir_by_ordinal(self, pos, max))
     }
 
+    /// `->open` of a directory where that is more than taking a reference: a
+    /// server opens it for an open(2) with these flags. The answer is the
+    /// directory as that open file has it. `None`: there is nothing to do.
+    fn open_dir<'a>(&'a self, _flags: u32) -> Option<FsFuture<'a, Arc<dyn DirOps>>> {
+        None
+    }
+
+    /// [`FileOps::unopened`] for a directory ([`Self::open_dir`]).
+    fn unopened(&self) -> Option<Arc<dyn DirOps>> {
+        None
+    }
+
+    /// [`FileOps::positioned`] for an open directory.
+    fn positioned(&self) -> bool {
+        true
+    }
+
     /// [`Self::readdir_async`] for an open directory whose per-open state
     /// is `stream` — `->iterate_shared` with the file's `private_data`.
     /// `getdents64` calls this one. A directory whose positions are not
@@ -4309,6 +4409,18 @@ pub trait DirOps: Send + Sync {
         })
     }
 
+    /// Have the filesystem's server make a file or a node: it gives it an owner,
+    /// and gets the `mode` as the caller of the system call gave it, with the
+    /// umask beside it (`fuse_create_open`, `fuse_mknod`). `None` where the VFS
+    /// sees to both ([`Self::create_with_attrs`], [`Self::mknod_with_attrs`]).
+    fn create_served<'a>(
+        &'a self,
+        _what: ServedCreate<'a>,
+        _mode: u16,
+    ) -> Option<FsFuture<'a, Arc<dyn FileOps>>> {
+        None
+    }
+
     /// Create an S_IFSOCK node named `name` (the inode Linux materialises
     /// for a pathname AF_UNIX `bind()`), with the given permission bits.
     /// Default: unsupported — `bind` to a pathname on a filesystem that can't
@@ -4420,7 +4532,7 @@ pub trait DirOps: Send + Sync {
 
     /// [`Self::mkdir`] where it is a server that gives the new directory its
     /// owner and mode (`fuse_mkdir`): `mode` is the one asked for, less `umask`.
-    /// `None` leaves both to be set after a [`Self::mkdir`].
+    /// `None` where [`Self::mkdir_with_attrs`] gives it both.
     fn mkdir_with_mode<'a>(
         &'a self,
         _name: &'a str,
@@ -5818,10 +5930,12 @@ impl core::fmt::Debug for HeldInode {
 }
 
 impl HeldInode {
+    /// The inode of `file`, which stays without what a server has open for that
+    /// file ([`FileOps::unopened`]).
     pub fn of_file(file: Arc<dyn FileOps>) -> Self {
         match file.as_dir() {
-            Some(dir) => Self::Dir(dir),
-            None => Self::File(file),
+            Some(dir) => Self::Dir(dir.unopened().unwrap_or(dir)),
+            None => Self::File(file.unopened().unwrap_or(file)),
         }
     }
 

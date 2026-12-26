@@ -35,6 +35,7 @@ pub mod bpf_text;
 pub mod buddy;
 #[cfg(feature = "cgroup")]
 pub mod cgroup_charge;
+pub mod commit;
 pub mod compress;
 pub mod compressed_ramdisk;
 pub mod context;

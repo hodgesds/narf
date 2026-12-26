@@ -369,7 +369,7 @@ fn smoke_memory_carve_exact_private_region_splits_coalesced_vma() -> TestResult 
     if head.base.as_u64() != base
         || head.len != 4096
         || head.phys.iter().copied().collect::<alloc::vec::Vec<_>>() != [PhysAddr::new(0x10_000)]
-        || head.perms != perms
+        || head.perms != perms | RegionPerms::ACCOUNT
     {
         return TestResult::Fail("carve head lost shape or backing");
     }
@@ -377,7 +377,7 @@ fn smoke_memory_carve_exact_private_region_splits_coalesced_vma() -> TestResult 
         || mid.len != 2 * 4096
         || mid.phys.iter().copied().collect::<alloc::vec::Vec<_>>()
             != [PhysAddr::new(0x11_000), PhysAddr::new(0x12_000)]
-        || mid.perms != perms
+        || mid.perms != perms | RegionPerms::ACCOUNT
     {
         return TestResult::Fail("carved interval lost shape or backing");
     }
@@ -8935,6 +8935,34 @@ fn smoke_memory_collect_anon_reclaim_candidates() -> TestResult {
         if bounded.first().map(|c| c.pages) != Some(1) {
             return TestResult::Fail("max_pages=1 did not bound the first run to 1 page");
         }
+
+        // The same for pages that the reverse map named: the hole, the shared page
+        // and an address with no mapping are passed over.
+        let named = [
+            base_a.as_u64(),
+            base_a.as_u64() + 4096,
+            base_a.as_u64() + 2 * 4096,
+            base_a.as_u64() + 3 * 4096,
+            base_a.as_u64() + 9 * 4096,
+            base_b.as_u64(),
+        ];
+        let scan = crate::reclaim::AnonScan::ALL;
+        let mut at = alloc::vec::Vec::new();
+        aspace.collect_anon_reclaim_candidates_at(&mut at, &named, scan);
+        let runs: alloc::vec::Vec<_> = at.iter().map(|c| (c.base.as_u64(), c.pages)).collect();
+        if runs != [(named[0], 2), (named[3], 1)] {
+            return TestResult::Fail("the pages named were not taken as two runs");
+        }
+        // No test machine has as many nodes.
+        let far = crate::reclaim::AnonScan {
+            node: Some(crate::frame::MAX_NUMA_NODES - 1),
+            ..scan
+        };
+        at.clear();
+        aspace.collect_anon_reclaim_candidates_at(&mut at, &named, far);
+        if !at.is_empty() {
+            return TestResult::Fail("reclaim for a node took the pages of another");
+        }
         TestResult::Pass
     })();
 
@@ -9368,6 +9396,28 @@ fn smoke_memory_brk_shrink_punches_demand_paged() -> TestResult {
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("memory", smoke_memory_brk_shrink_punches_demand_paged);
+
+/// A walk over the memory of a node meets every frame that lies there, once.
+fn smoke_memory_node_ranges_hold_their_frames() -> TestResult {
+    let Ok(frame) = crate::alloc_frame() else {
+        return TestResult::Skip("frame allocator drained");
+    };
+    let phys = frame.start_address().raw();
+    let ranges = crate::frame::node_ranges(crate::frame::node_for_phys(phys));
+    crate::free_frame(frame);
+    if ranges.is_empty() {
+        return TestResult::Skip("the memory map is not known");
+    }
+    let holding = (ranges.iter()).filter(|&&(start, end)| (start..end).contains(&phys));
+    if holding.count() != 1 {
+        return TestResult::Fail("a frame is not in the memory of its node once");
+    }
+    if ranges.windows(2).any(|pair| pair[0].1 >= pair[1].0) {
+        return TestResult::Fail("the ranges of a node overlap or touch");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("memory/numa", smoke_memory_node_ranges_hold_their_frames);
 
 /// The rmap wiring must record a `(root, va) → phys` reverse mapping for every
 /// resident page when a region is materialized, and drop it on unmap.
@@ -10110,8 +10160,12 @@ fn smoke_memory_stack_growth_skipped_gap_is_demand_paged() -> TestResult {
     let new_guard = address_space
         .lookup(VirtAddr::new(fault - 0x1000))
         .is_some_and(|region| region.perms.contains(RegionPerms::STACK_GUARD));
+    let committed = address_space.committed_pages();
     core::mem::forget(address_space);
 
+    if committed != 16 {
+        return TestResult::Fail("the pages of a grown stack do not count as committed");
+    }
     if metadata_is_lazy && fault_present && skipped_absent && new_guard {
         TestResult::Pass
     } else {
@@ -10170,8 +10224,11 @@ fn smoke_memory_stack_growth_preserves_eager_and_onfault_lock_modes() -> TestRes
             return TestResult::Fail("locked skipped-gap growth failed");
         }
         let grown = address_space.lookup(VirtAddr::new(fault));
+        let above = address_space.lookup(VirtAddr::new(guard + 0x1000));
         let bits_preserved = grown.as_ref().is_some_and(|region| {
-            region.perms.contains(RegionPerms::LOCKED)
+            // One mapping on Linux, which `vm.max_map_count` counts as such.
+            above.is_some_and(|above| above.perms == region.perms)
+                && region.perms.contains(RegionPerms::LOCKED)
                 && region.perms.contains(RegionPerms::LOCK_ONFAULT)
                     == lock_bits.contains(RegionPerms::LOCK_ONFAULT)
         });
@@ -12819,6 +12876,48 @@ fn smoke_memory_cow_fault_path_outside_region_fails() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("memory", smoke_memory_cow_fault_path_outside_region_fails);
+
+/// A store to a page of a shared file that left the mapping between the access
+/// and its fault is not refused: there is nothing to install, and the access that
+/// is made again faults the page in.
+fn smoke_memory_store_to_a_shared_page_that_left_is_made_again() -> TestResult {
+    use crate::address_space::{AddressSpace, AddressSpaceError, Region, RegionPerms};
+    use crate::VirtAddr;
+
+    const BASE: u64 = 0x0000_0080_0046_6000;
+    // SAFETY: the kernel's own root is live, whose upper half the new one shares.
+    let Ok(space) = (unsafe { AddressSpace::new_for_user() }) else {
+        return TestResult::Skip("AddressSpace::new_for_user not available");
+    };
+    let mapped = space.map_region(Region {
+        base: VirtAddr::new(BASE),
+        len: 4096,
+        perms: RegionPerms::READ
+            | RegionPerms::WRITE
+            | RegionPerms::SHARED
+            | RegionPerms::FILE_DEMAND
+            | RegionPerms::EXTERNAL_REFS,
+        phys: alloc::vec::Vec::new().into(),
+    });
+    if mapped.is_err() {
+        return TestResult::Fail("map_region");
+    }
+    // SAFETY: the space has a live root, and the frame allocator is up.
+    let split = unsafe { space.cow_split_on_write(VirtAddr::new(BASE)) };
+    // SAFETY: as above.
+    let remapped = unsafe { space.remap_page(VirtAddr::new(BASE)) };
+    if split != Ok(()) {
+        return TestResult::Fail("a store to a page that left the mapping was refused");
+    }
+    if remapped != Err(AddressSpaceError::Unmapped) {
+        return TestResult::Fail("a page that is not there was installed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "memory",
+    smoke_memory_store_to_a_shared_page_that_left_is_made_again
+);
 
 // ---------------------------------------------------------------
 // diag — fixed-region status state. Bare-metal bring-up surface;

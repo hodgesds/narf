@@ -724,16 +724,11 @@ impl ControllerState for CpuState {
     }
 
     /// The task has joined, and this is the nearest level that has the controller.
-    /// It was another one if the controller was turned on or off, or the task was
-    /// moved, meanwhile.
+    /// It gives the task its settings, if another level was the last to do so.
     fn post_fork(&self, tid: u64) {
         if !is_leaf_of(self.id, tid) {
             self.adopt(tid);
         }
-    }
-
-    fn has(&self, id: u64) -> Option<bool> {
-        Some(self.members.lock().contains(&id))
     }
 
     fn on_detach(&self, pid: u64) {

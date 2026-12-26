@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! The names that a server gave with a time for which they hold
+//! (`fuse_dentry_time`), those that are not there included. Linux keeps them in
+//! the dentry cache, which has no say from a filesystem here
+//! ([`crate::DirOps::rcu_walkable`]).
+
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
+
+use super::{FuseConnection, FuseInode};
+
+/// The most names that one connection keeps, as many as the dentry cache is made
+/// for: the least recently used go first.
+const MAX_ENTRIES: usize = 16384;
+/// And the most bytes of all these names. Reclaim cannot take them back.
+const MAX_NAME_BYTES: usize = MAX_ENTRIES * 128;
+
+/// A directory's node and a name in it.
+type Name = (u64, String);
+
+struct Entry {
+    /// Keeps the node of the directory known while it has names here.
+    parent: Arc<FuseInode>,
+    /// `None`: the server said that there is no such name.
+    node: Option<Arc<FuseInode>>,
+    /// Until when that holds, as [`FuseConnection::valid_until`].
+    valid: u64,
+    /// [`FuseConnection::notify_epoch`] when the server said so.
+    epoch: u64,
+    /// The key in [`EntryCache::ages`].
+    stamp: u64,
+}
+
+/// Entries that left the cache. The last use of a node takes locks, so they go
+/// off the lock of the cache.
+type Gone = Vec<Entry>;
+
+#[derive(Default)]
+pub(super) struct EntryCache {
+    entries: BTreeMap<Name, Entry>,
+    /// The names in the order of their last use.
+    ages: BTreeMap<u64, Name>,
+    /// Of the names in `entries`.
+    bytes: usize,
+    last_stamp: u64,
+    /// Counts what makes an answer that is on its way out of date.
+    changes: u64,
+}
+
+impl EntryCache {
+    fn remove(&mut self, name: &Name) -> Option<Entry> {
+        let entry = self.entries.remove(name)?;
+        self.ages.remove(&entry.stamp);
+        self.bytes -= name.1.len();
+        Some(entry)
+    }
+
+    fn insert(&mut self, name: Name, mut entry: Entry) -> Gone {
+        let mut gone: Gone = self.remove(&name).into_iter().collect();
+        self.bytes += name.1.len();
+        while self.entries.len() >= MAX_ENTRIES || self.bytes > MAX_NAME_BYTES {
+            let Some((_, oldest)) = self.ages.pop_first() else {
+                break;
+            };
+            self.bytes -= oldest.1.len();
+            gone.extend(self.entries.remove(&oldest));
+        }
+        self.last_stamp += 1;
+        entry.stamp = self.last_stamp;
+        self.ages.insert(entry.stamp, name.clone());
+        self.entries.insert(name, entry);
+        gone
+    }
+
+    fn touch(&mut self, name: &Name) {
+        if let Some(entry) = self.entries.get_mut(name) {
+            self.last_stamp += 1;
+            self.ages.remove(&entry.stamp);
+            entry.stamp = self.last_stamp;
+            self.ages.insert(entry.stamp, name.clone());
+        }
+    }
+}
+
+impl FuseConnection {
+    /// To be asked before a request whose answer names a node, for
+    /// [`FuseInode::remember`].
+    pub(super) fn entry_changes(&self) -> u64 {
+        self.entries.lock().changes
+    }
+
+    /// Forget every name. The names keep the nodes, and those the connection.
+    pub(super) fn clear_entries(&self) {
+        let gone = {
+            let mut cache = self.entries.lock();
+            cache.changes += 1;
+            cache.ages.clear();
+            cache.bytes = 0;
+            core::mem::take(&mut cache.entries)
+        };
+        drop(gone);
+    }
+
+    /// `fuse_try_prune_one_inode`: forget the names of `nodes`.
+    pub(super) fn prune_entries(&self, nodes: &[u64]) {
+        let gone: Vec<Entry> = {
+            let mut cache = self.entries.lock();
+            let names: Vec<Name> = cache
+                .entries
+                .iter()
+                .filter(|(_, entry)| {
+                    (entry.node.as_ref()).is_some_and(|node| nodes.contains(&node.nodeid))
+                })
+                .map(|(name, _)| name.clone())
+                .collect();
+            names.iter().filter_map(|name| cache.remove(name)).collect()
+        };
+        drop(gone);
+    }
+}
+
+impl FuseInode {
+    fn name(&self, name: &str) -> Name {
+        (self.nodeid, String::from(name))
+    }
+
+    /// What is known of `name` in this directory: its node, or that there is
+    /// none, and whether that still holds (`fuse_dentry_revalidate`). The caller
+    /// keeps a node that does not until the server has said more: most likely it
+    /// is still the one, and so are its pages.
+    pub(super) fn known_entry(
+        self: &Arc<Self>,
+        name: &str,
+    ) -> Option<(Option<Arc<FuseInode>>, bool)> {
+        let key = self.name(name);
+        let epoch = self.conn.notify_epoch.load(Ordering::Acquire);
+        let mut cache = self.conn.entries.lock();
+        let entry = cache.entries.get(&key)?;
+        if Arc::ptr_eq(&entry.parent, self) {
+            let holds = entry.epoch >= epoch
+                && FuseConnection::holds(entry.valid)
+                && entry.node.as_ref().is_none_or(|node| !node.is_bad());
+            let node = entry.node.clone();
+            cache.touch(&key);
+            return Some((node, holds));
+        }
+        let gone = cache.remove(&key);
+        drop(cache);
+        drop(gone);
+        None
+    }
+
+    /// `fuse_change_entry_timeout`: `name` in this directory is `node` until
+    /// `valid`. `changes` is [`FuseConnection::entry_changes`] from before the
+    /// server was asked: if a name went since then, it may have been this one.
+    /// With `None` the caller has made the name itself, and what was asked for
+    /// before is out of date.
+    pub(super) fn remember(
+        self: &Arc<Self>,
+        name: &str,
+        node: Option<&Arc<FuseInode>>,
+        valid: u64,
+        changes: Option<u64>,
+    ) {
+        let key = self.name(name);
+        let entry = Entry {
+            parent: Arc::clone(self),
+            node: node.cloned(),
+            valid,
+            epoch: self.conn.notify_epoch.load(Ordering::Acquire),
+            stamp: 0,
+        };
+        let mut cache = self.conn.entries.lock();
+        match changes {
+            Some(changes) if changes != cache.changes => return,
+            Some(_) => {}
+            None => cache.changes += 1,
+        }
+        // What does not hold at all is not kept (`fuse_dentry_delete`), nor is
+        // anything of a filesystem that is mounted no more.
+        let kept = valid != 0 && self.conn.mounts.load(Ordering::Acquire) != 0;
+        let gone = match kept {
+            true => cache.insert(key, entry),
+            false => cache.remove(&key).into_iter().chain([entry]).collect(),
+        };
+        drop(cache);
+        drop(gone);
+    }
+
+    /// `fuse_invalidate_entry`: `name` in this directory is to be asked for
+    /// again. Returns the node it had, `None` if the name was not known.
+    pub(super) fn forget_entry(&self, name: &str) -> Option<Option<Arc<FuseInode>>> {
+        let key = self.name(name);
+        let gone = {
+            let mut cache = self.conn.entries.lock();
+            cache.changes += 1;
+            cache.remove(&key)
+        };
+        gone.map(|mut entry| entry.node.take())
+    }
+
+    /// `fuse_invalidate_entry_cache`: `name` in this directory is to be asked for
+    /// again, and what it was may still be so. Returns whether it was known.
+    pub(super) fn expire_entry(&self, name: &str) -> bool {
+        let key = self.name(name);
+        let mut cache = self.conn.entries.lock();
+        cache.changes += 1;
+        let known = cache.entries.get_mut(&key);
+        known.map(|entry| entry.valid = 0).is_some()
+    }
+
+    /// `d_move` after a rename: `name` here is `new_name` in `target` now, for
+    /// as long as it held before.
+    pub(super) fn move_entry(&self, name: &str, target: &Arc<FuseInode>, new_name: &str) {
+        let (key, new_key) = (self.name(name), target.name(new_name));
+        let mut cache = self.conn.entries.lock();
+        cache.changes += 1;
+        let moved = cache.remove(&key);
+        let gone = match moved {
+            Some(mut entry) => {
+                let old = core::mem::replace(&mut entry.parent, Arc::clone(target));
+                let gone = cache.insert(new_key, entry);
+                drop(cache);
+                drop(old);
+                gone
+            }
+            None => {
+                let gone: Gone = cache.remove(&new_key).into_iter().collect();
+                drop(cache);
+                gone
+            }
+        };
+        drop(gone);
+    }
+}

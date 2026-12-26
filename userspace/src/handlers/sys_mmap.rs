@@ -356,6 +356,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     const MAP_HUGE_SHIFT: u32 = 26;
     const MAP_HUGE_MASK: u32 = 0x3f;
     const MAP_GROWSDOWN: u32 = 0x0100;
+    const MAP_NORESERVE: u32 = 0x4000;
     // include/linux/mman.h LEGACY_MAP_MASK: MAP_SHARED, MAP_PRIVATE,
     // MAP_FIXED, MAP_ANONYMOUS, MAP_DENYWRITE, MAP_EXECUTABLE,
     // MAP_UNINITIALIZED, MAP_GROWSDOWN, MAP_LOCKED, MAP_NORESERVE,
@@ -369,7 +370,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         | 0x0400_0000
         | MAP_GROWSDOWN
         | MAP_LOCKED
-        | 0x4000
+        | MAP_NORESERVE
         | MAP_POPULATE
         | MAP_NONBLOCK
         | 0x0002_0000
@@ -864,6 +865,13 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     if perms == RegionPerms::EXEC {
         perms = perms.with_pkey(execute_only_pkey(&as_ref));
     }
+    // `do_mmap`: "We honor MAP_NORESERVE if allowed to overcommit".
+    let no_reserve = flags & MAP_NORESERVE != 0
+        && narf_memory::reclaim::overcommit_mode()
+            != narf_memory::reclaim::OvercommitMode::Never;
+    if no_reserve {
+        perms = perms | RegionPerms::NORESERVE;
+    }
     // `VM_MAYWRITE` and `VM_MAYEXEC`, which every branch below publishes with
     // the mapping: "if (!(file->f_mode & FMODE_WRITE)) vm_flags &=
     // ~(VM_MAYWRITE | VM_SHARED);", "if (path_noexec(&file->f_path)) vm_flags
@@ -924,6 +932,9 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     }
     let admitted_perms = if shared {
         perms | RegionPerms::SHARED
+    } else if huge_size.is_some() {
+        // `accountable_mapping`: "hugetlb has its own accounting".
+        perms | RegionPerms::NORESERVE
     } else {
         perms
     };
@@ -1551,7 +1562,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     // mapping-held Arc is cloned by fork and VMA splits, so every alias faults
     // the same page at a given offset and the last owner drop frees it.
     let anonymous_shared_ops = if flags & MAP_SHARED != 0 && anonymous {
-        match crate::mapped_file::new_anonymous_shared_file(len) {
+        match crate::mapped_file::new_anonymous_shared_file(len, no_reserve, &as_ref) {
             Ok(ops) => {
                 narf_memory::install_file_fault_hook(crate::mapped_file::demand_frame);
                 narf_memory::install_file_batch_fault_hook(crate::mapped_file::demand_frames_batch);
@@ -4662,6 +4673,53 @@ mod tests {
     kernel_test_in!(
         "userspace/writeback",
         smoke_reclaim_frees_clean_mapped_pages_and_keeps_stores
+    );
+
+    /// A store that another process makes in a shared file mapping
+    /// (`process_vm_writev`, and forced `PTRACE_POKEDATA`) dirties the page as the
+    /// owner's own does (`faultin_page` with `FAULT_FLAG_WRITE`), so it reaches the
+    /// file, also when the page was written back before.
+    fn smoke_remote_store_to_a_shared_page_reaches_the_file() -> TestResult {
+        let (aspace, file, fd) = match fallback_test_setup(vec![0; 4096]) {
+            Ok(setup) => setup,
+            Err(result) => return result,
+        };
+        let (base, _) = match mmap_shared_faulted(&aspace, fd, 4096) {
+            Ok(pair) => pair,
+            Err(result) => {
+                fallback_test_teardown();
+                return result;
+            }
+        };
+        let mut stored = true;
+        for (at, force, bytes) in [(0u64, false, b"vm"), (8, true, b"pt")] {
+            let access = narf_memory::RemoteAccess {
+                write: true,
+                force,
+                expand_stack: None,
+            };
+            let bytes = narf_memory::RemoteBuf::Write(bytes);
+            // SAFETY: the test owns this live user root; the address lies in the
+            // mapping published by sys_mmap.
+            stored &= unsafe { aspace.access_remote(base + at, bytes, access) } == 2;
+            stored &= call_syscall(crate::handlers::sys_sync, SyscallArgs::default()).is_ok();
+        }
+        let written = {
+            let bytes = file.bytes.lock();
+            bytes[..2] == *b"vm" && bytes[8..10] == *b"pt"
+        };
+        fallback_test_teardown();
+        if !stored {
+            return TestResult::Fail("a store to another process's shared mapping failed");
+        }
+        if !written {
+            return TestResult::Fail("a store by another process never reached the file");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "userspace/writeback",
+        smoke_remote_store_to_a_shared_page_reaches_the_file
     );
 
     /// Store `bytes` at user address `va` of `aspace` through the page

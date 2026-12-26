@@ -998,7 +998,7 @@ kernel_test_in!(
 /// levels above, with the limits there.
 #[cfg(all(feature = "cgroup-pids", feature = "cgroup-cpu"))]
 fn smoke_cgroup_controllers_take_over_the_tasks() -> TestResult {
-    use crate::cgroupfs::{fork_thread_inherit, thread_exited};
+    use crate::cgroupfs::{fork_thread_inherit, thread_becomes_leader, thread_exited};
 
     const PID: u64 = 4_100_000_031;
     const THREAD: u64 = 4_100_000_032;
@@ -1047,6 +1047,10 @@ fn smoke_cgroup_controllers_take_over_the_tasks() -> TestResult {
                 if count(top).unwrap_or_default().trim() != "2" {
                     return Err("pids.current of the level above changed");
                 }
+            }
+            thread_becomes_leader(THREAD, PID);
+            if weight(PID) != Some(200) || weight(THREAD).is_some() {
+                return Err("an exec by a thread left its settings with the old id");
             }
             thread_exited(THREAD);
             task_exited(PID);
@@ -4142,8 +4146,8 @@ kernel_test_in!(
 /// write is `ESRCH`, for a thread and for a process.
 fn smoke_cgroup_move_of_a_task_that_exits() -> TestResult {
     use crate::cgroupfs::{
-        __test_swap_current_cred_hook, fork_thread_inherit, task_cgroup, thread_exited, Credential,
-        CurrentCredHook,
+        __test_swap_current_cred_hook, attach_to_root, fork_thread_inherit, task_cgroup,
+        thread_exited, Credential, CurrentCredHook,
     };
     const PID: u64 = 3_300_000_741;
     const TID: u64 = 3_300_000_742;
@@ -4208,6 +4212,14 @@ fn smoke_cgroup_move_of_a_task_that_exits() -> TestResult {
         if task_cgroup(PID).is_some() || read_attr(&to, "cgroup.threads").as_deref() != Some("") {
             return Err("a task that exited was placed again");
         }
+        // Nor does it matter that it was in the root, where all start.
+        attach_to_root(PID);
+        if write_as(&dom, "cgroup.procs", PID, process_exits) != Some(Err(FsError::NoSuchProcess)) {
+            return Err("moving a process that exited in the root was not ESRCH");
+        }
+        if task_cgroup(PID).is_some() {
+            return Err("a process that exited in the root was placed again");
+        }
         Ok(())
     })();
     thread_exited(TID);
@@ -4226,6 +4238,146 @@ kernel_test_in!(
     "filesystem/cgroupfs",
     smoke_cgroup_move_of_a_task_that_exits
 );
+
+/// What each controller counts and where a process is stay right when its
+/// controllers are turned on and off around it, and when a thread in another
+/// cgroup of its threaded subtree runs a new program as the process.
+#[cfg(feature = "cgroup-pids")]
+fn smoke_cgroup_counts_follow_the_tasks() -> TestResult {
+    use crate::cgroupfs::{
+        cgroup_path_of, fork_thread_inherit, thread_becomes_leader, thread_exited,
+    };
+    const PID: u64 = 3_300_000_751;
+    const TID: u64 = 3_300_000_752;
+    const OTHER: u64 = 3_300_000_753;
+
+    let count = |dir: &Arc<dyn DirOps>| {
+        read_attr(dir, "pids.current").and_then(|text| text.trim().parse::<u64>().ok())
+    };
+    let root = root_dir();
+    let delegated = read_attr(&root, "cgroup.subtree_control")
+        .is_some_and(|names| names.split_whitespace().any(|name| name == "pids"));
+    let result = (|| {
+        if write_attr(&root, "cgroup.subtree_control", b"+pids").is_err() {
+            return Err("+pids on the root was refused");
+        }
+        let Some(Ok(dom)) = poll_once(root.mkdir("t_counts")) else {
+            return Err("mkdir of the thread root failed");
+        };
+        let (Some(Ok(a)), Some(Ok(b))) = (poll_once(dom.mkdir("a")), poll_once(dom.mkdir("b")))
+        else {
+            return Err("mkdir of the threaded cgroups failed");
+        };
+        for dir in [&a, &b] {
+            write_attr(dir, "cgroup.type", b"threaded")
+                .map_err(|()| "a cgroup could not become threaded")?;
+        }
+        attach_pid(&dom, PID).map_err(|()| "attaching the process failed")?;
+        fork_thread_inherit(PID, PID, TID);
+        fork_thread_inherit(PID, PID, OTHER);
+        for (dir, id) in [(&a, PID), (&b, TID), (&b, OTHER)] {
+            write_attr(dir, "cgroup.threads", id.to_string().as_bytes())
+                .map_err(|()| "moving a thread failed")?;
+        }
+        if count(&dom) != Some(3) || count(&a).is_some() {
+            return Err("the thread root did not count its three threads");
+        }
+
+        // Twice, since what one round leaves behind shows in the next.
+        for _ in 0..2 {
+            write_attr(&dom, "cgroup.subtree_control", b"+pids")
+                .map_err(|()| "+pids on the thread root was refused")?;
+            if [count(&a), count(&b), count(&dom)] != [Some(1), Some(2), Some(3)] {
+                return Err("a controller that was turned on did not count who was there");
+            }
+            write_attr(&dom, "cgroup.subtree_control", b"-pids")
+                .map_err(|()| "-pids on the thread root was refused")?;
+            if count(&dom) != Some(3) {
+                return Err("turning a controller off below changed the count above");
+            }
+        }
+        write_attr(&dom, "cgroup.subtree_control", b"+pids")
+            .map_err(|()| "+pids on the thread root was refused")?;
+
+        // The other threads are gone by the time one becomes the leader.
+        thread_exited(OTHER);
+        if [count(&b), count(&dom)] != [Some(1), Some(2)] {
+            return Err("a thread that exited is still counted");
+        }
+        thread_becomes_leader(TID, PID);
+        if cgroup_path_of(PID) != "/sys/fs/cgroup/t_counts/b" {
+            return Err("the process did not go on where the thread was");
+        }
+        if [count(&a), count(&b), count(&dom)] != [Some(0), Some(1), Some(1)] {
+            return Err("an exec by a thread left a count behind");
+        }
+        // Its own exit comes later and finds nothing.
+        thread_exited(TID);
+        if [count(&b), count(&dom)] != [Some(1), Some(1)] {
+            return Err("a thread was counted out twice");
+        }
+        task_exited(PID);
+        if [count(&a), count(&b), count(&dom)] != [Some(0), Some(0), Some(0)] {
+            return Err("a process that exited is still counted");
+        }
+        Ok(())
+    })();
+    thread_exited(OTHER);
+    thread_exited(TID);
+    task_exited(PID);
+    if let Some(dom) = root.lookup_dir("t_counts") {
+        let _ = write_attr(&dom, "cgroup.subtree_control", b"-pids");
+        let _ = poll_once(dom.rmdir("a"));
+        let _ = poll_once(dom.rmdir("b"));
+    }
+    let _ = poll_once(root.rmdir("t_counts"));
+    if !delegated {
+        let _ = write_attr(&root, "cgroup.subtree_control", b"-pids");
+    }
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+#[cfg(feature = "cgroup-pids")]
+kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_counts_follow_the_tasks);
+
+/// `post_fork` freezes a new thread whose cgroup is frozen: when it was placed,
+/// nothing could reach it.
+fn smoke_cgroup_post_fork_freezes() -> TestResult {
+    use crate::cgroupfs::{__test_swap_freeze_hook, post_fork};
+    const PID: u64 = 3_300_000_471;
+
+    let root = root_dir();
+    let previous = __test_swap_freeze_hook(Some(record_freeze));
+    let _ = take_freeze_calls();
+    let result = (|| {
+        let Some(Ok(dir)) = poll_once(root.mkdir("t_post_fork")) else {
+            return Err("mkdir failed");
+        };
+        attach_pid(&dir, PID).map_err(|()| "attaching the process failed")?;
+        post_fork(PID);
+        if !take_freeze_calls().is_empty() {
+            return Err("a task whose cgroup is not frozen was told to freeze");
+        }
+        write_attr(&dir, "cgroup.freeze", b"1").map_err(|()| "cgroup.freeze failed")?;
+        let _ = take_freeze_calls();
+        post_fork(PID);
+        if take_freeze_calls() != [(PID, true)] {
+            return Err("a new task did not freeze with its cgroup");
+        }
+        Ok(())
+    })();
+    task_exited(PID);
+    let _ = poll_once(root.rmdir("t_post_fork"));
+    let _ = __test_swap_freeze_hook(previous);
+    let _ = take_freeze_calls();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_post_fork_freezes);
 
 fn smoke_clone_thread_cgroup_domain_rules() -> TestResult {
     let root = root_dir();

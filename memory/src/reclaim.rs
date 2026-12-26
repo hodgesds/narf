@@ -181,6 +181,7 @@ pub fn init_watermarks_from_allocator() {
         crate::frame::zone_total(Zone::Dma32),
         crate::frame::zone_total(Zone::Normal),
     );
+    crate::commit::init();
 }
 
 /// Compute + install the free-memory watermarks from the total usable
@@ -1468,10 +1469,13 @@ static OVERCOMMIT: core::sync::atomic::AtomicU8 =
     core::sync::atomic::AtomicU8::new(DEFAULT_OVERCOMMIT_MODE as u8);
 
 /// Set the overcommit mode from a raw sysctl value (0/1/2). Out-of-range
-/// values are ignored. Backs a future `/proc/sys/vm/overcommit_memory`.
+/// values are ignored. What the modes do is in [`crate::commit`].
 pub fn set_overcommit_mode(raw: u8) {
     if raw <= 2 {
         OVERCOMMIT.store(raw, Ordering::Relaxed);
+        if raw == OvercommitMode::Never as u8 {
+            crate::commit::sync();
+        }
     }
 }
 
@@ -1498,6 +1502,92 @@ narf_kernel_test::kernel_test_in!(
     "memory/reclaim",
     smoke_overcommit_boot_default_matches_linux
 );
+
+// ── Reclaim of the local node before another is used (vm.zone_reclaim_mode) ──
+
+/// `RECLAIM_ZONE`: reclaim there at all.
+const RECLAIM_ZONE: u32 = 1 << 0;
+/// `RECLAIM_WRITE`: write dirty pages out.
+const RECLAIM_WRITE: u32 = 1 << 1;
+/// `RECLAIM_UNMAP`: unmap pages and swap them out.
+const RECLAIM_UNMAP: u32 = 1 << 2;
+
+static ZONE_RECLAIM_MODE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// `vm.zone_reclaim_mode`; 0 is off, as at boot.
+#[inline]
+pub fn zone_reclaim_mode() -> u32 {
+    ZONE_RECLAIM_MODE.load(Ordering::Relaxed)
+}
+
+/// Set `vm.zone_reclaim_mode`. Linux takes any number and looks at the three bits
+/// it knows.
+pub fn set_zone_reclaim_mode(mode: u32) {
+    ZONE_RECLAIM_MODE.store(mode, Ordering::Relaxed);
+}
+
+/// `vm.min_unmapped_ratio`: how many hundredths of a node its unmapped cache must
+/// exceed before `zone_reclaim_mode` reclaims there.
+static MIN_UNMAPPED_RATIO: AtomicU64 = AtomicU64::new(1);
+
+/// The live `vm.min_unmapped_ratio`.
+pub fn min_unmapped_ratio() -> u64 {
+    MIN_UNMAPPED_RATIO.load(Ordering::Relaxed)
+}
+
+/// Set `vm.min_unmapped_ratio`, at most 100.
+pub fn set_min_unmapped_ratio(percent: u64) {
+    MIN_UNMAPPED_RATIO.store(percent.min(100), Ordering::Relaxed);
+}
+
+/// The nodes that [`node_reclaim`] works on (`PGDAT_RECLAIM_LOCKED`), as a mask.
+static NODES_IN_RECLAIM: AtomicU64 = AtomicU64::new(0);
+
+/// `node_reclaim`: with `vm.zone_reclaim_mode` set, make room on `node`, which
+/// `zone` ran low on, before the allocation goes to another node. For a caller that
+/// holds no lock; does nothing for others. Takes clean cache at once, and leaves
+/// what it must write or unmap to the flusher and to kswapd. Returns the pages freed.
+#[cold]
+#[inline(never)]
+pub fn node_reclaim(node: usize, zone: Zone) -> usize {
+    /// `SWAP_CLUSTER_MAX`.
+    const PAGES: usize = 32;
+    let mode = zone_reclaim_mode() & (RECLAIM_ZONE | RECLAIM_WRITE | RECLAIM_UNMAP);
+    // Nothing to do but for the node of a task that may wait (`NODE_RECLAIM_NOSCAN`).
+    if mode == 0
+        || node >= crate::frame::MAX_NUMA_NODES
+        || !under_low_watermark_node_zone(node, zone)
+        || narf_lib::context::in_irq()
+        || crate::context::may_hold_spinlock()
+    {
+        return 0;
+    }
+    let ctx = ReclaimCtx {
+        flags: ReclaimFlags::DIRECT,
+        ..ReclaimCtx::for_node(node, PAGES)
+    };
+    let bit = 1u64 << node;
+    if NODES_IN_RECLAIM.fetch_or(bit, Ordering::AcqRel) & bit != 0 {
+        return 0;
+    }
+    let least = crate::frame::node_total(node) as u64 * min_unmapped_ratio() / 100;
+    // Below that: `NODE_RECLAIM_FULL`.
+    let freed = if shrinkable_pages_ctx(&ctx) as u64 > least {
+        shrink_all_ctx(&ctx)
+    } else {
+        0
+    };
+    NODES_IN_RECLAIM.fetch_and(!bit, Ordering::AcqRel);
+    if freed < PAGES {
+        if mode & RECLAIM_WRITE != 0 {
+            wake_flushers();
+        }
+        if mode & RECLAIM_UNMAP != 0 {
+            request_reclaim(node, PAGES);
+        }
+    }
+    freed
+}
 
 /// Install the reclaimer wake hook (the kernel binary passes a `fn(usize)` that
 /// wakes the parked `kswapd<node>` kthread for the given NUMA node). Call once
@@ -1767,8 +1857,8 @@ impl ReclaimFlags {
     /// Background pass from a per-node kswapd.
     pub const KSWAPD: ReclaimFlags = ReclaimFlags(1 << 1);
     /// Foreground/direct reclaim by the allocating context.
-    /// Reserved: GlobalAlloc still only publishes a request and
-    /// never reclaims inline (see `GLOBAL_ALLOC_RUNS_SHRINKERS`).
+    /// [`node_reclaim`] alone: GlobalAlloc still only publishes a request
+    /// and never reclaims inline (see `GLOBAL_ALLOC_RUNS_SHRINKERS`).
     pub const DIRECT: ReclaimFlags = ReclaimFlags(1 << 2);
     /// `drop_caches`: shed everything reclaimable, not a target.
     pub const DROP_CACHES: ReclaimFlags = ReclaimFlags(1 << 3);
@@ -2306,7 +2396,17 @@ pub fn could_reclaim_enough(constraint: Constraint, unwritten: usize) -> bool {
     let zone = crate::frame::default_zone();
     // With `LAST_TRY`: a cache whose lock is taken just now must not read as empty.
     let ctx = ReclaimCtx::global(0).last_try();
-    let reclaimable = shrinkable_pages_ctx(&ctx).saturating_add(unwritten);
+    let reclaimable = match constraint.nodes() {
+        None => shrinkable_pages_ctx(&ctx),
+        Some(nodes) => (0..crate::frame::MAX_NUMA_NODES)
+            .filter(|node| (nodes >> node) & 1 != 0)
+            .map(|node| {
+                let node = Some(node);
+                shrinkable_pages_ctx(&ReclaimCtx { node, ..ctx })
+            })
+            .fold(0usize, usize::saturating_add),
+    };
+    let reclaimable = reclaimable.saturating_add(unwritten);
     let (free, min) = match constraint.nodes() {
         None => (crate::frame::zone_free(zone), watermark_min_zone(zone)),
         Some(nodes) => (0..crate::frame::MAX_NUMA_NODES)
@@ -2325,27 +2425,29 @@ pub fn could_reclaim_enough(constraint: Constraint, unwritten: usize) -> bool {
 
 /// The last look for up to `target` pages before the OOM killer is asked: on all
 /// nodes, in every cache as a whole, and among pages in active use too (Linux
-/// `do_try_to_free_pages` at priority 0). With a `constraint`, as many pages of
-/// programs on each of its nodes. Returns the number freed; with a `constraint`
-/// only the pages of programs on its nodes. For kswapd: it does I/O and may
-/// allocate.
+/// `do_try_to_free_pages` at priority 0). With a `constraint`, as many pages on
+/// each of its nodes. Returns the number freed, with a `constraint` on its nodes.
+/// For kswapd: it does I/O and may allocate.
 pub fn reclaim_last_try(constraint: Constraint, target: usize) -> usize {
     let mut ctx = ReclaimCtx::global(target).last_try();
     if !crate::swap::has_free_slots() {
         // Pages userspace gave up with MADV_FREE still go.
         ctx.flags = ctx.flags.union(ReclaimFlags::NO_SWAP);
     }
-    let freed = try_to_free_ctx(&ctx);
     let Some(nodes) = constraint.nodes() else {
+        let freed = try_to_free_ctx(&ctx);
         return freed + reclaim_anon_pages_ctx(&ctx.with_target(target.saturating_sub(freed)));
     };
-    // The caches do not know nodes: what they gave may lie elsewhere, so it does
-    // not count.
+    // Not every cache knows the node of what it holds, so what counts of them is
+    // what the node has more than before.
     (0..crate::frame::MAX_NUMA_NODES)
         .filter(|node| (nodes >> node) & 1 != 0)
         .map(|node| {
+            let before = crate::frame::node_free(node);
             ctx.node = Some(node);
-            reclaim_anon_pages_ctx(&ctx)
+            let cache = try_to_free_ctx(&ctx);
+            let cache = cache.min(crate::frame::node_free(node).saturating_sub(before));
+            cache + reclaim_anon_pages_ctx(&ctx.with_target(target.saturating_sub(cache)))
         })
         .sum()
 }
@@ -2467,8 +2569,7 @@ pub fn reclaim_anon_pages(target_pages: usize) -> usize {
 }
 
 /// [`reclaim_anon_pages`] with an explicit scope; kswapd passes
-/// its node so the policy can scope the aspace scan (the current
-/// policy is still node-blind — tracker remainder).
+/// its node, and the policy takes pages that lie there alone.
 pub fn reclaim_anon_pages_ctx(ctx: &ReclaimCtx) -> usize {
     if ctx.target_pages == 0 {
         return 0;

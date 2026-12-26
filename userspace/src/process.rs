@@ -505,7 +505,7 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
                 interp_refused = Some(crate::handlers::EACCES);
                 return None;
             }
-            let opened = resolve_exec_file(&resolved)?;
+            let mut opened = resolve_exec_file(&resolved)?;
             let open = crate::landlock::OpenFor {
                 read: true,
                 write: false,
@@ -527,6 +527,14 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
                 }
             }
             interp_mount = crate::handlers::mount_active_at(task, &resolved);
+            let flags = crate::handlers::FMODE_EXEC;
+            match crate::handlers::open_served_file(opened.0, flags, false) {
+                Ok(served) => opened.0 = served,
+                Err(errno) => {
+                    interp_refused = Some(errno);
+                    return None;
+                }
+            }
             _interp_run = match crate::fd::deny_write_access(&opened.0, interp_mount.as_deref()) {
                 Ok(run) => run,
                 Err(errno) => {

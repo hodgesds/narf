@@ -345,6 +345,10 @@ fn access_file(
         ctx.set_return(errno_ret(EPERM));
         return false;
     }
+    if let Err(errno) = update_permission(&**file) {
+        ctx.set_return(errno_ret(errno));
+        return false;
+    }
     let st = file.stat();
     // `fs/namei.c::acl_permission_check` consults the inode's
     // ACCESS ACL between the owner test and the group/other

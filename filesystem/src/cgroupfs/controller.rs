@@ -137,12 +137,6 @@ pub trait ControllerState: Send + Sync + core::fmt::Debug + 'static {
         self.on_detach(id);
     }
 
-    /// Whether the task `id` is at this level, if the state knows its tasks by
-    /// name.
-    fn has(&self, _id: u64) -> Option<bool> {
-        None
-    }
-
     /// Downcast hook for parent-state inheritance (see module docs).
     fn as_any(&self) -> &dyn Any;
 }
