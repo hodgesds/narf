@@ -12,13 +12,10 @@
 # address-space teardown -> printk/panic tail), dominated by the
 # ath11k bring-up closure frames. Census: kernel-test images at
 # 662b5dbd (#4035); lowered after boxing the pci_start core/hooks
-# and heap-building its sub-futures (ci 50838322944). On aarch64 the
-# deepest path is now the bring-up of a Navi 48 display (amdgpu_boot ->
-# OutOfLine polls -> interrupt drain -> spawn -> the same teardown).
-# On x86_64 it is now a system call that ends its task: coredump ->
-# usermode helper -> opening its program -> closing a socket -> tcp,
-# xfrm and ipv6 transmit.
+# and heap-building its sub-futures (ci 50838322944).
+# Both default kernel-test paths now run from a test syscall through
+# task exit, coredump, the usermode helper, socket close and TCP transmit.
 x86_64 83376 # task exit through coredump, umh and socket close to TCP and ESP-in-TCP after separating SYN child installation from transmit (#4035)
-aarch64 77168 # the display bring-up of a Navi 48 card (ci 51793273057); shrink the frames of its boxed futures to lower it
+aarch64 72976 # test syscall through process exit and exec teardown after shrinking Navi 48 display bring-up (#4035)
 x86_64 native-ring 87280 # native-ring inlining of the same system call path; shrink the frames of the tcp and umh code to lower it
 aarch64 native-ring 78272 # native-ring inlining of the same display bring-up path (ci 51677768021)
