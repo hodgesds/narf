@@ -297,8 +297,12 @@ impl Delay for AsyncDelay {
 pub fn run_sync<F: Future>(fut: F) -> F::Output {
     // Type-erased poll (#4035): pin!(fut) inlined the reset/link
     // state machine into every caller.
+    #[cfg(feature = "builtin")]
     let mut fut: core::pin::Pin<alloc::boxed::Box<dyn Future<Output = F::Output>>> =
         alloc::boxed::Box::pin(fut);
+    // The loadable driver has no allocator. Pin locally for the synchronous poll.
+    #[cfg(feature = "module")]
+    let mut fut: core::pin::Pin<&mut dyn Future<Output = F::Output>> = core::pin::pin!(fut);
     let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
     loop {
         if let core::task::Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
