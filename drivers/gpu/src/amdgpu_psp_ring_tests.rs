@@ -181,7 +181,8 @@ fn fixture() -> (Pool, Engine<Fake>) {
         pool,
         Engine {
             io,
-            authority: Cap::bootstrap(),
+            authority: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             memory,
             state: State::Prepared,
             sequence: 0,
@@ -806,7 +807,14 @@ fn psp_phoenix_constructor_keeps_bios_pmfw_resident() -> TestResult {
     // constructor reads only the separate array-backed register mapping.
     let pool = unsafe { Pool::from_owned_range(gpu.fb_bar, 0x8_0000_0000) }.unwrap();
     // SAFETY: exclusive array-backed register fixture; no hardware is present.
-    let mut psp = unsafe { Psp::new(&gpu, Cap::bootstrap(), &pool) }.unwrap();
+    let mut psp = unsafe {
+        Psp::new(
+            &gpu,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            &pool,
+        )
+    }
+    .unwrap();
     assert!(psp.is_phoenix());
     assert!(psp.session.smc_resident);
     assert!(psp.session.smc_ready());

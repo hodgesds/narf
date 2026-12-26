@@ -45,7 +45,12 @@ inside the kernel. `nic_protocol` defines the endian-stable version 1 layout.
 reject unsupported operations and report actual ring maxima. Driver-specific
 `set_eee`, `eee_supported_modes` and `eee_tx_lpi_timer` preserve per-driver EEE
 rules. `pause_status` reports negotiated pause while settings retain the
-configured advertisement. Netlink EEE uses the full 64-bit link-mode set, including 2500baseT;
+configured advertisement. `adaptive_rx` / `set_adaptive_rx` carry
+`use_adaptive_rx_coalesce` for a driver whose `coalesce_supported` has that
+bit, and `rss_hash_function` the hash `ETHTOOL_GRSSH` reports (Toeplitz unless
+the driver says otherwise). `tx_push` / `set_ringparam_push` carry the
+transmit push mode of `ETHTOOL_MSG_RINGS` (`tx-push`, `tx-push-buf-len`): one
+call takes the ring sizes and the mode, after both passed the codec's limits. Netlink EEE uses the full 64-bit link-mode set, including 2500baseT;
 it does not truncate through the older 32-bit ioctl format.
 
 Native NIC extensions live in `net::nic::NicControl`, reached through
@@ -1977,8 +1982,9 @@ and of the sender, in the initial user namespace and over the socket's
 network namespace respectively.
 
 Families may additionally register a `ContextHandler` receiving
-`RequestContext { net_ns_id, admin, init_net_admin, net_admin, capable,
-portid, ack_cookie }`. `portid` is the sender's port (`info->snd_portid`;
+`RequestContext { net_ns_id, admin, init_net_admin, init_sys_admin, net_admin,
+capable, portid, ack_cookie }`. `init_sys_admin` is `netlink_capable(skb,
+CAP_SYS_ADMIN)`, for families that ask for it themselves, as `nbd` does. `portid` is the sender's port (`info->snd_portid`;
 the socket bridge assigns it before dispatch, `netlink_autobind`);
 `ack_cookie` is where a doit leaves `nl_set_extack_cookie_u64`'s value,
 which the layer appends to the success ACK as `NLMSGERR_ATTR_COOKIE` (with

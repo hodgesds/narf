@@ -21,9 +21,10 @@ NARF.
 ## 2. Assumptions
 
 - The underlying block device exposes a `BlockDevice` whose
-  `logical_block_size()` divides 1024. (The ext2 superblock starts at
+  `logical_block_size()` is a power of two no larger than the
+  filesystem's block, else the mount is `EINVAL`. (The ext2 superblock starts at
   byte 1024; with a 512-byte LBS the superblock sits at LBA 2; with a
-  1024-byte or 4096-byte LBS it sits at LBA 1 or LBA 0 respectively.)
+  1024-byte LBS it sits at LBA 1, and with a larger one inside LBA 0.)
 - The VFS wrapper handles path resolution and capability derivation.
 - Variable-size metadata and data buffers use heap `Vec<u8>` slices copied
   through the volume's registered cap-bound `DmaBuffer`. Fixed 1024-byte
@@ -192,7 +193,9 @@ A device without `BlockFeature::Discard` fails the ioctl with
   asynchronous cache-fill future; the common FileOps fault bridge parks the
   caller on that fill's waker and retries after publication, never
   spin-polling a folio owned by another task. `fsync` writes back dirty pages
-  and flushes the device cache. `truncate` first publishes the smaller size
+  and flushes the device cache. `truncate` first brings the page that holds the
+  new end into the cache and keeps it there, waiting for memory if need be; if
+  that fails, the file stays as it was. It then publishes the smaller size
   and revokes every mapped page wholly beyond it, then zeroes the new last
   block's tail in the cache and on the device (`block_truncate_page`): with
   a journal as ordered data of the running transaction, which a shrinking
@@ -326,6 +329,14 @@ A device without `BlockFeature::Discard` fails the ioctl with
   - `rmdir` of a directory still open (a cwd) empties it (`i_size = 0`) and
     records it the same way; nothing can be created in it (ENOENT, as
     `IS_DEADDIR`). A directory a `rename` replaces is released likewise.
+  - `O_TMPFILE` (`ext4_tmpfile`, `Ext2Volume::create_tmpfile`) makes a regular
+    file with no link and records it in the same transaction; its directory
+    does not change (a removed one is EPERM). `linkat` of the open file
+    (`DirOps::link_node`) gives it its first name and takes it off the record
+    in one transaction (`ext4_link`), after which writeback keeps the inode
+    again (`WbInode::restore_nlink`). ENOENT for one opened with `O_EXCL` and
+    for a file whose names are gone. In an encrypted directory the file is
+    encrypted, and takes a name only where its policy allows (EXDEV).
   - At mount `ext4_init_orphan_info` reads every orphan file block; a bad
     magic or checksum fails the mount with EIO before anything is written.
   - Then `ext4_orphan_cleanup`, in Linux's order: nothing on a device that
@@ -568,8 +579,11 @@ A device without `BlockFeature::Discard` fails the ioctl with
     - Recovery holds at most 2^20 revoke records (ENOMEM beyond).
     - On a read-only device an `s_errno` is noted in memory only; Linux
       attempts the superblock write.
-- **Block-size flexibility.** Block size is `1024 << s_log_block_size`;
-  the driver does not hard-code 4096.
+- **Block-size flexibility.** Block size is `1024 << s_log_block_size`,
+  up to 64 KiB; the driver does not hard-code 4096. A `rec_len` of 0 or
+  0xFFFF is 65536. The `verity` and `encrypt` features take no block above
+  the page (`EINVAL`), as in Linux. Writes that touch one block take turns
+  (`BlockClaims`), so pages of one block written back at once lose nothing.
 - **Damaged-group containment.** Allocation scans treat a checksum-invalid
   bitmap as unavailable space in that group; targeted frees still fail closed
   because silently leaking a known allocation is safer than clearing an

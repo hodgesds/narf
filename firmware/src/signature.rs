@@ -226,7 +226,8 @@ fn verify_key_cap() -> Option<Cap<Key<Ed25519Verify>, Read>> {
         // crypto crate doesn't gate verification on cap rights
         // beyond `check_live`, so a kernel-bootstrapped Read is
         // sufficient. Stage-7 swaps this for a daemon-minted cap.
-        let write: Cap<Key<Ed25519Verify>, narf_capabilities::Write> = Cap::bootstrap();
+        let write: Cap<Key<Ed25519Verify>, narf_capabilities::Write> =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         let read = write.derive().ok();
         *g = read;
     }

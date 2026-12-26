@@ -341,6 +341,25 @@ pub(crate) fn pcm_names(
     }
 }
 
+/// The id Linux derives from a card's short name when its driver sets none
+/// (sound/core/init.c `retrieve_id_from_card_name`, `copy_valid_id_string`):
+/// the last word's letters and digits, after the name's first letter if it
+/// starts with a digit. "Intel 82801AA-ICH" is "I82801AAICH".
+pub fn card_id_from_name(name: &str) -> alloc::string::String {
+    let word = name
+        .rsplit(char::is_whitespace)
+        .find(|word| word.starts_with(|c: char| c.is_ascii_alphanumeric()))
+        .unwrap_or(name)
+        .trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+    let first = name.chars().next().filter(char::is_ascii_alphabetic);
+    word.starts_with(|c: char| c.is_ascii_digit())
+        .then_some(first.unwrap_or('D'))
+        .into_iter()
+        .chain(word.chars().filter(char::is_ascii_alphanumeric))
+        .take(15)
+        .collect()
+}
+
 /// Linux `snd_card_set_id_no_lock` (sound/core/init.c): "Default" for an
 /// empty id or one starting with "card" (it would shadow the proc
 /// directories), then `_1`, `_2`, ... (hex, as Linux prints it) until no
@@ -400,20 +419,23 @@ pub fn unregister_hardware_card(index: u32) {
             .map(|pos| cards.remove(pos))
     };
     if let Some(card) = removed {
-        unpublish_card(&card.info);
+        let streams = unpublish_card(&card.info);
         PCM_DEVICES.lock().retain(|devices| devices.card != index);
-        // A backend's Drop can quiesce hardware. Release the publication lock
-        // before letting the last registry-owned reference go.
+        // Stopping a stream and a backend's Drop can quiesce hardware. Release
+        // the publication lock before either.
         drop(_publication);
+        alsa::disconnect(streams);
         drop(card);
     }
 }
 
-fn unpublish_card(info: &CardInfo) {
-    alsa::remove_card(info.index);
+#[must_use = "programs may be waiting on the card's streams"]
+fn unpublish_card(info: &CardInfo) -> Vec<alloc::sync::Arc<alsa::Pcm>> {
+    let streams = alsa::remove_card(info.index);
     sysfs_bridge::unregister_card_sysfs(info);
     devfs_bridge::remove_card_node_metadata(info);
     narf_filesystem::procfs::unregister_proc(&alloc::format!("asound/card{}", info.index));
+    streams
 }
 
 /// List every probed sound card. Mirrors `cat /proc/asound/cards`.
@@ -434,12 +456,14 @@ pub fn card_count() -> usize {
 pub fn __reset_for_test() {
     let _publication = CARD_PUBLICATION.lock();
     let cards = core::mem::take(&mut *CARD_REGISTRY.lock());
+    let mut streams = Vec::new();
     for card in &cards {
-        unpublish_card(&card.info);
+        streams.extend(unpublish_card(&card.info));
     }
     PCM_DEVICES.lock().clear();
     NEXT_CARD_INDEX.store(0, Ordering::SeqCst);
     drop(_publication);
+    alsa::disconnect(streams);
     drop(cards);
 }
 
@@ -665,10 +689,22 @@ impl Mixer {
             .and_then(|hardware| hardware.control_wire(id))
     }
 
+    /// Whether a control has TLV words.
+    pub fn has_tlv(&self, id: ControlId) -> bool {
+        id.kind.has_tlv() || self.hardware.as_ref().is_some_and(|h| h.has_fixed_tlv(id))
+    }
+
+    /// The items of an enumerated control.
+    pub fn control_items(&self, id: ControlId) -> Vec<&'static str> {
+        self.hardware
+            .as_ref()
+            .map_or(Vec::new(), |hardware| hardware.control_items(id))
+    }
+
     /// A TLV-carrying control's current TLV words.
     pub fn control_tlv(&self, id: ControlId) -> Result<Vec<u32>, SoundError> {
         match &self.hardware {
-            Some(hardware) if id.kind.has_tlv() => hardware.control_tlv(id),
+            Some(hardware) if self.has_tlv(id) => hardware.control_tlv(id),
             _ => Err(SoundError::NoSuchControl),
         }
     }
@@ -748,6 +784,7 @@ fn pcm_capabilities_of(
         rates: alloc::vec![SampleRate::R44100, SampleRate::R48000, SampleRate::R96000],
         channels: alloc::vec![ChannelCount::Mono, ChannelCount::Stereo],
         period_frames: (32, 8192),
+        period_bytes: hardware::PcmCapabilities::ANY_BYTES,
         periods: (2, 32),
         buffer_bytes: (256, 256 * 1024),
         period_byte_alignment: 1,
@@ -811,11 +848,12 @@ pub fn sound_fs_initcall() {
 /// Helpers used by `devfs_bridge` and `sysfs_bridge` unit tests to
 /// drive `FsFuture` without a full async executor.
 pub mod tests_support {
-    /// Synchronously poll `fut` once with a no-op waker.
+    /// Synchronously poll `fut` with a no-op waker.
     ///
-    /// `FsFuture` values produced by the bridge `FileOps` impls are always
-    /// immediately ready — they do not yield to the executor.  The no-op
-    /// waker is therefore correct: we never need to wake it.
+    /// `FsFuture` values produced by the bridge `FileOps` impls do not yield
+    /// to the executor. They are ready at once, or as soon as the pump, which
+    /// looks at every stream on every idle CPU, has let go of the stream's
+    /// lock. So polling again is enough, and nothing needs to be woken.
     pub fn poll_once<T>(fut: impl core::future::Future<Output = T>) -> T {
         use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
         fn raw_waker() -> RawWaker {
@@ -835,9 +873,13 @@ pub mod tests_support {
         let waker = unsafe { Waker::from_raw(raw_waker()) };
         let mut cx = Context::from_waker(&waker);
         let mut boxed = alloc::boxed::Box::pin(fut);
-        match boxed.as_mut().poll(&mut cx) {
-            Poll::Ready(v) => v,
-            Poll::Pending => panic!("poll_once: future is pending"),
+        let patience = narf_time::Deadline::after_ms(1000);
+        loop {
+            match boxed.as_mut().poll(&mut cx) {
+                Poll::Ready(v) => return v,
+                Poll::Pending if !patience.expired() => core::hint::spin_loop(),
+                Poll::Pending => panic!("poll_once: future is pending"),
+            }
         }
     }
 }

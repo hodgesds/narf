@@ -132,7 +132,7 @@ fn smoke_btrfs_plain_cache_preserves_checksum_errors() -> TestResult {
     }
     let handle = cache_handle(&vol);
     for _ in 0..2 {
-        if poll_once(file.read(0, &mut bytes)) != Some(Err(FsError::InvalidData)) {
+        if poll_once(file.read(0, &mut bytes)) != Some(Err(crate::volume::DAMAGED)) {
             return TestResult::Fail("cache hid a checksum failure");
         }
         if crate::decompress_cache::cached_bytes_for(&handle) != 0 {
@@ -239,7 +239,7 @@ fn smoke_btrfs_plain_cache_does_not_trust_missing_checksums() -> TestResult {
     if poll_once(file.fsync(false)) != Some(Ok(())) {
         return TestResult::Fail("pending checksum commit failed");
     }
-    if poll_once(file.read(0, &mut bytes)) != Some(Err(FsError::InvalidData)) {
+    if poll_once(file.read(0, &mut bytes)) != Some(Err(crate::volume::DAMAGED)) {
         return TestResult::Fail("unchecked cache fill hid the newly committed checksum");
     }
     TestResult::Pass

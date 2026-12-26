@@ -269,6 +269,7 @@ pub const PERF_RECORD_KSYMBOL: u32 = 17;
 pub const PERF_RECORD_BPF_EVENT: u32 = 18;
 pub const PERF_RECORD_CGROUP: u32 = 19;
 pub const PERF_RECORD_TEXT_POKE: u32 = 20;
+pub const PERF_RECORD_CALLCHAIN_DEFERRED: u32 = 22;
 
 /// `PERF_RECORD_KSYMBOL_TYPE_BPF` and `PERF_RECORD_KSYMBOL_FLAGS_UNREGISTER`.
 pub const PERF_RECORD_KSYMBOL_TYPE_BPF: u16 = 1;
@@ -296,6 +297,9 @@ pub const PERF_SAMPLE_REGS_ABI_64: u64 = 2;
 /// addresses follow.
 pub const PERF_CONTEXT_KERNEL: u64 = -128i64 as u64;
 pub const PERF_CONTEXT_USER: u64 = -512i64 as u64;
+/// The next entry is the cookie of the `PERF_RECORD_CALLCHAIN_DEFERRED` that
+/// has the user's part.
+pub const PERF_CONTEXT_USER_DEFERRED: u64 = -640i64 as u64;
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default)]

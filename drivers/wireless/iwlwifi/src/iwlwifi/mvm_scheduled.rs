@@ -37,7 +37,7 @@ pub(in crate::iwlwifi) struct Report {
 }
 async fn checked<T>(
     schedule: &Scheduled,
-    policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+    policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     future: impl Future<Output = Result<T, &'static str>>,
 ) -> Result<T, &'static str> {
     let mut future = pin!(future);
@@ -141,7 +141,7 @@ impl Owner {
         channels: &[u8],
         request: SchedScanRequest,
         source: Option<TxPowerSource>,
-        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send,
     ) -> Result<Scheduled, &'static str> {
         if self.phase != Phase::Configured || self.hardware.is_failed() {
             return Err("MVM scheduled scan requires idle configured owner");

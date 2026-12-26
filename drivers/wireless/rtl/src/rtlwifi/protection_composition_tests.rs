@@ -52,7 +52,7 @@ pub(super) fn qualify(h: &Harness) -> Result<Cap<FirmwareBlob, Read>, &'static s
             .map_err(|_| "NERT actual RTS24 peer rate offer")?;
     }
     let (base, ht) = source(h)?;
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let channel = h.device.channel_for_test();
     let bytes = protection::artifact(
         &base,
@@ -97,7 +97,8 @@ fn smoke_rtl8188ee_rts_cts_signed_full_program_identity_and_unknown_bounds() -> 
         let h = Harness::new_profile(true, true);
         let (base, ht) = source(&h)?;
         let fw = h.firmware.identity().unwrap();
-        let cap = Cap::bootstrap();
+        let cap =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         let bytes = protection::artifact(&base, fw, 1, ht.as_deref());
         let q =
             protection::Grant::parse(base.clone(), fw, 1, ht.clone(), &bytes, Some([7; 32]), cap)

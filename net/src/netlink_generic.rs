@@ -113,6 +113,9 @@ pub struct RequestContext<'a> {
     /// sender both hold CAP_NET_ADMIN over the user namespace that owns the
     /// socket's network namespace.
     pub net_admin: bool,
+    /// `netlink_capable(skb, CAP_SYS_ADMIN)`, for a family whose requests
+    /// need that instead.
+    pub init_sys_admin: bool,
     /// Set by the generic-netlink layer before a family handler runs: the
     /// sender passed the Linux permission check of the dispatched op's flags
     /// (always true for an op without `GENL_*ADMIN_PERM`). A handler that
@@ -1036,7 +1039,8 @@ mod authority_tests {
             .unwrap();
             i32::from_ne_bytes(replies[0][16..20].try_into().unwrap())
         };
-        let cap = Cap::<crate::AdminCap, Invoke>::bootstrap();
+        let cap = Cap::<crate::AdminCap, Invoke>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let admin = crate::AdminHandle::new(cap, "lo".into());
         if errno(None, 0) != -1 || errno(Some(&admin), 1) != -1 || errno(Some(&admin), 0) != 0 {
             return TestResult::Fail("generic netlink lost capability/namespace context");
@@ -1231,7 +1235,8 @@ mod authority_tests {
         }
         // A delegated handle passes the layer without a capability; the
         // handler is told the capability check did not apply.
-        let cap = Cap::<crate::AdminCap, Invoke>::bootstrap();
+        let cap = Cap::<crate::AdminCap, Invoke>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let admin = crate::AdminHandle::new(cap, "lo".into());
         let delegated = RequestContext {
             admin: Some(&admin),

@@ -91,7 +91,10 @@ fn discard(_: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
 fn rtnl_admin(name: &'static str, mac_tail: u8) -> Option<(crate::AdminHandle, u32)> {
     crate::iface::register(name, [0x02, 0, 0, 0, 0x7e, mac_tail], discard);
     let ifindex = crate::netlink_route::ifindex_for_name(name)?;
-    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap();
+    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap_with(
+        &crate::creator::creator(),
+    )
+    .expect("creator-gated mint (#1538)");
     Some((crate::AdminHandle::new(cap, String::from(name)), ifindex))
 }
 

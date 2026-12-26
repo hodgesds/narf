@@ -241,7 +241,7 @@ kernel_test_in!(
 );
 
 fn smoke_xhci_bulk_preflight_never_publishes_invalid_transfer() -> TestResult {
-    for length in [0, 4097] {
+    for length in [0, 65537] {
         let mut state = State::new();
         if !matches!(
             state.begin(id(), Direction::In, length, || panic!(

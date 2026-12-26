@@ -4513,7 +4513,8 @@ fn smoke_abi_fsx2_mount_listings_drop_an_orphaned_old_root() -> TestResult {
             let handle = narf_capabilities::Cap::<
                 narf_filesystem::MountPoint,
                 narf_capabilities::Write,
-            >::bootstrap();
+            >::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
             let _ = registry().unmount(&handle, path);
         };
         root_mount_points(&["/abi-pvo-new"]);

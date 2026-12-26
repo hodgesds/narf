@@ -94,7 +94,8 @@ fn source() -> Result<(), &'static str> {
             Source::Verified {
                 bytes: bad,
                 signer: Some([1; 32]),
-                cap: Cap::bootstrap()
+                cap: Cap::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)")
             }
             .load(base.clone())
             .is_err(),
@@ -105,13 +106,15 @@ fn source() -> Result<(), &'static str> {
         Source::Verified {
             bytes: record.clone(),
             signer: None,
-            cap: Cap::bootstrap()
+            cap: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)")
         }
         .load(base.clone())
         .is_err(),
         "unsigned periodic source admitted"
     );
-    let revoked = Cap::bootstrap();
+    let revoked =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     revoked.revoke();
     check!(
         Source::Verified {
@@ -128,7 +131,8 @@ fn source() -> Result<(), &'static str> {
         Source::Verified {
             bytes: old,
             signer: Some([1; 32]),
-            cap: Cap::bootstrap()
+            cap: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)")
         }
         .load(base)
         .is_err(),

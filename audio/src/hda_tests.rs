@@ -304,7 +304,10 @@ fn smoke_hda_writer_submit_round_trip() -> TestResult {
         return TestResult::Fail("streaming playback across ring wrap");
     }
     let read_cap =
-        narf_capabilities::Cap::<crate::AudioStreamCap, narf_capabilities::Read>::bootstrap();
+        narf_capabilities::Cap::<crate::AudioStreamCap, narf_capabilities::Read>::bootstrap_with(
+            &crate::creator::creator(),
+        )
+        .expect("creator-gated mint (#1538)");
     let mut reader = match crate::AudioReader::open(read_cap) {
         Ok(reader) => reader,
         Err(_) => return TestResult::Fail("HDA capture open"),

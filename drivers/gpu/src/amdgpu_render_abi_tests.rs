@@ -1364,6 +1364,7 @@ fn userptr_object(card: Option<u32>, frames: &[narf_memory::PhysFrame], flags: u
             byte_len,
             backing: Backing::User(pins),
             gart: crate::amdgpu_gart::Entry::default(),
+            wipe: None,
         })),
         byte_len,
         alignment: PAGE_SIZE,

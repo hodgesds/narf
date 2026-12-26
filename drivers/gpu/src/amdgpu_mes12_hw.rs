@@ -728,13 +728,14 @@ impl Mes {
             return Err(Error::Invalid);
         }
         let layout = Layout::resolve(gpu)?;
-        let images = firmware.images().map_err(|_| Error::Invalid)?;
+        // One image at a time (#4035): `images()` materializes the
+        // whole `[Image; 11]` set (~3.9 KiB) in this frame.
         let mut starts = [0; 2];
         for (pipe, source) in [Source::Mes, Source::Mes1].iter().enumerate() {
-            starts[pipe] = images
-                .iter()
-                .find(|i| i.source() == *source)
-                .and_then(|i| i.entry_points())
+            starts[pipe] = firmware
+                .image(*source)
+                .map_err(|_| Error::Invalid)?
+                .entry_points()
                 .map(|p| p.code)
                 .ok_or(Error::Invalid)?;
             if starts[pipe] == 0 || starts[pipe] % 4 != 0 {

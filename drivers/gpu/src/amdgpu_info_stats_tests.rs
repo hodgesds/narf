@@ -88,7 +88,8 @@ fn stats_rdna2_clock_uses_discovery_and_current_authority() -> TestResult {
             gpu.ip_blocks.push(block);
             memory[0x500 + 0x102] = 0x1234_5678;
             memory[0x500 + 0x103] = 0x9abc_def0;
-            let cap = Cap::bootstrap();
+            let cap = Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
             assert_eq!(timestamp_rdna2(&gpu, &cap), Ok(0x1234_5678_9abc_def0));
             memory[0xf20 + 0xd1] = u32::MAX;
             assert_eq!(timestamp_rdna2(&gpu, &cap), Err(FsError::NoDevice));
@@ -150,7 +151,8 @@ fn stats_rdna4_clock_uses_smuio14_and_current_authority() -> TestResult {
             (hdp.major, hdp.minor, hdp.revision) = version;
             memory[0x500 + 0x2d] = 1;
             memory[0x500 + 0x2e] = u32::MAX;
-            let cap = Cap::bootstrap();
+            let cap = Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
             let reader = crate::amdgpu_smuio14::ClockReader::new(&gpu, cap).unwrap();
             assert_eq!(reader.read(), Some(0x1_ffff_ffff));
             memory[0x500 + 0x2d] = u32::MAX;
@@ -163,7 +165,11 @@ fn stats_rdna4_clock_uses_smuio14_and_current_authority() -> TestResult {
         }
         let hdp = gpu.ip_blocks.last_mut().unwrap();
         hdp.major = 5;
-        assert!(crate::amdgpu_smuio14::ClockReader::new(&gpu, Cap::bootstrap()).is_err());
+        assert!(crate::amdgpu_smuio14::ClockReader::new(
+            &gpu,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)")
+        )
+        .is_err());
     }
     TestResult::Pass
 }

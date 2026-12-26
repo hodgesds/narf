@@ -48,7 +48,12 @@ fn limits() -> Limits {
     }
 }
 fn engine() -> Engine<Fake> {
-    Engine::new(Fake::default(), Cap::bootstrap(), L, limits())
+    Engine::new(
+        Fake::default(),
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        L,
+        limits(),
+    )
 }
 fn event(client: u8, source: u8, context: u32) -> ih::Event {
     ih::Event {
@@ -163,15 +168,25 @@ fn rdna4_thermal_irq_layout_is_discovery_bound_and_optional_without_limits() -> 
     for profile in Profile::ALL {
         profile.apply(&mut gpu);
         let before = words.clone();
-        let monitor = Monitor::new(&gpu, Cap::bootstrap(), Some(limits())).unwrap();
+        let monitor = Monitor::new(
+            &gpu,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            Some(limits()),
+        )
+        .unwrap();
         assert_eq!(monitor.0.layout.thm, 0x7000 * 4);
         assert_eq!(monitor.status().state, State::Prepared);
         assert_eq!(words, before);
     }
-    assert!(Monitor::new(&gpu, Cap::bootstrap(), None).is_none());
     assert!(Monitor::new(
         &gpu,
-        Cap::bootstrap(),
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        None
+    )
+    .is_none());
+    assert!(Monitor::new(
+        &gpu,
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
         Some(Limits {
             software_shutdown_c: 0,
             ..limits()
@@ -179,7 +194,12 @@ fn rdna4_thermal_irq_layout_is_discovery_bound_and_optional_without_limits() -> 
     )
     .is_none());
     gpu.ip_blocks.last_mut().unwrap().base_addrs[0] = 0x80000 / 4;
-    assert!(Monitor::new(&gpu, Cap::bootstrap(), Some(limits())).is_none());
+    assert!(Monitor::new(
+        &gpu,
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        Some(limits())
+    )
+    .is_none());
     TestResult::Pass
 }
 kernel_test_in!(

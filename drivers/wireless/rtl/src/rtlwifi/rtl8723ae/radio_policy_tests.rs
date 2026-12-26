@@ -67,7 +67,11 @@ fn program(
     op: envelope::Operating,
     values: [[i16; 64]; 3],
 ) -> (Program, [Cap<FirmwareBlob, Read>; 3]) {
-    let caps = [Cap::bootstrap(), Cap::bootstrap(), Cap::bootstrap()];
+    let caps = [
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+    ];
     let bytes = napc(&input, op, values);
     let base = envelope::Calibration::from_verified(&bytes, Some([1; 32]), input.factory())
         .expect("inert NAPC")

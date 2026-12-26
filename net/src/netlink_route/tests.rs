@@ -748,7 +748,10 @@ fn ipv6_ra_and_requested_routes_keep_protocol_metric_and_pref() -> narf_kernel_t
     let now = narf_scheduler::narf_time::monotonic_ns();
     let _ = crate::ipv6::ndp::on_ra_in(0, name, router, &ra, now);
 
-    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap();
+    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap_with(
+        &crate::creator::creator(),
+    )
+    .expect("creator-gated mint (#1538)");
     let admin = crate::AdminHandle::new(cap, alloc::string::String::from(name));
     let prefix = [0x20, 1, 0x0d, 0xb8, 0, 0x45, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let mut body = vec![
@@ -1302,7 +1305,10 @@ fn delegated_admin_can_set_mtu_but_unprivileged_socket_gets_eperm() -> narf_kern
     narf_kernel_test::kt_assert_eq!(capped_hdr.flags & NLM_F_ACK_TLVS, 0);
     narf_kernel_test::kt_assert_eq!(find_rtattr(&capped[0], 20, NLMSGERR_ATTR_MSG), None);
 
-    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap();
+    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap_with(
+        &crate::creator::creator(),
+    )
+    .expect("creator-gated mint (#1538)");
     let admin = crate::AdminHandle::new(cap, alloc::string::String::from(name));
     let allowed = build_replies_authorized(&request, Some(&admin)).unwrap();
     narf_kernel_test::kt_assert_eq!(
@@ -1349,7 +1355,10 @@ fn setlink_notification_reports_complete_post_mutation_link_state() -> narf_kern
     body.extend_from_slice(&IFF_UP.to_ne_bytes());
     let request = frame_message(RTM_SETLINK, NLM_F_REQUEST | NLM_F_ACK, 100, 42, &body);
 
-    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap();
+    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap_with(
+        &crate::creator::creator(),
+    )
+    .expect("creator-gated mint (#1538)");
     let admin = crate::AdminHandle::new(cap, alloc::string::String::from(name));
     let replies = build_replies_authorized(&request, Some(&admin)).unwrap();
     let notifications = successful_mutation_notifications_in(0, &request, &replies);
@@ -1437,7 +1446,10 @@ fn delegated_admin_can_add_and_delete_ipv4_route() -> narf_kernel_test::TestResu
     crate::iface::register(name, [0x02, 0, 0, 0, 2, 1], discard);
     crate::iface::set_link_state(name, true);
     let ifindex = crate::iface::ifindex_of(name).unwrap();
-    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap();
+    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap_with(
+        &crate::creator::creator(),
+    )
+    .expect("creator-gated mint (#1538)");
     let admin = crate::AdminHandle::new(cap, alloc::string::String::from(name));
 
     let route_request = |kind| {
@@ -1529,7 +1541,10 @@ fn ipv4_noprefixroute_address_installs_no_prefix_route() -> narf_kernel_test::Te
     // `fib_add_ifaddr` gives only a device that is up a prefix route.
     crate::iface::set_link_state(name, true);
     let ifindex = crate::iface::ifindex_of(name).unwrap();
-    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap();
+    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap_with(
+        &crate::creator::creator(),
+    )
+    .expect("creator-gated mint (#1538)");
     let admin = crate::AdminHandle::new(cap, alloc::string::String::from(name));
     let addr = [10, 41, 3, 165];
     let net = crate::route::Ipv4Net {
@@ -1627,7 +1642,10 @@ fn delegated_admin_can_add_and_delete_ipv6_address_and_route() -> narf_kernel_te
     let name = "rtnl-v6-admin0";
     crate::iface::register(name, [0x02, 0, 0, 0, 6, 1], discard);
     let ifindex = crate::iface::ifindex_of(name).unwrap();
-    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap();
+    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap_with(
+        &crate::creator::creator(),
+    )
+    .expect("creator-gated mint (#1538)");
     let admin = crate::AdminHandle::new(cap, alloc::string::String::from(name));
     let addr = [0x20, 1, 0x0d, 0xb8, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
     let prefix = [0x20, 1, 0x0d, 0xb8, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -1741,7 +1759,10 @@ fn ipv6_address_events_follow_duplicate_detection() -> narf_kernel_test::TestRes
     let name = "rtnl-v6-dad0";
     crate::iface::register(name, [0x02, 0, 0, 0, 6, 2], discard);
     let ifindex = crate::iface::ifindex_of(name).unwrap();
-    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap();
+    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap_with(
+        &crate::creator::creator(),
+    )
+    .expect("creator-gated mint (#1538)");
     let admin = crate::AdminHandle::new(cap, alloc::string::String::from(name));
     let addr = [0x20, 1, 0x0d, 0xb8, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
     let mut body = vec![AF_INET6, 64, 0, 0];
@@ -1834,7 +1855,10 @@ fn ipv6_address_used_at_once_is_announced() -> narf_kernel_test::TestResult {
     }
     set_all(Key::AcceptDad, accept_all);
     let ifindex = crate::iface::ifindex_of(name).unwrap();
-    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap();
+    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap_with(
+        &crate::creator::creator(),
+    )
+    .expect("creator-gated mint (#1538)");
     let admin = crate::AdminHandle::new(cap, alloc::string::String::from(name));
     let lasting = [0x20, 1, 0x0d, 0xb8, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7];
     let ask = |preferred: u32, valid: u32| {
@@ -1886,7 +1910,10 @@ fn delegated_admin_can_add_and_delete_ipv4_neighbor() -> narf_kernel_test::TestR
     let name = "rtnl-neigh-admin0";
     crate::iface::register(name, [0x02, 0, 0, 0, 3, 1], discard);
     let ifindex = crate::iface::ifindex_of(name).unwrap();
-    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap();
+    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap_with(
+        &crate::creator::creator(),
+    )
+    .expect("creator-gated mint (#1538)");
     let admin = crate::AdminHandle::new(cap, alloc::string::String::from(name));
 
     let neighbor_request = |kind| {

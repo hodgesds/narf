@@ -6,7 +6,7 @@
 use super::*;
 use crate::amdgpu_navi48_interrupts::{Observer, Source};
 use av1_320_words as d;
-impl<I: Io> Engine<I> {
+impl<I: Io + Send> Engine<I> {
     fn av1_320_bytes(&mut self, map: MmioRegion, at: u64, bytes: &[u8]) -> Result<(), Error> {
         self.access(|io, l| {
             for (i, word) in bytes.chunks(4).enumerate() {

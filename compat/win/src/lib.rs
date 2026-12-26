@@ -22,6 +22,7 @@
 
 extern crate alloc;
 
+mod creator;
 pub mod dll;
 pub mod entry;
 pub mod pe;

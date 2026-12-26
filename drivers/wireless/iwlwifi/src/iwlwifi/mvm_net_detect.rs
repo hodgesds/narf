@@ -27,7 +27,7 @@ impl Owner {
         channels: &[u8],
         request: SchedScanRequest,
         source: Option<TxPowerSource>,
-        policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send,
     ) -> Result<super::scheduled::Scheduled, &'static str> {
         if self.phase != Phase::Configured {
             return Err("MVM net-detect requires an idle configured owner");

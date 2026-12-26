@@ -152,9 +152,10 @@ mod tests {
     fn smoke_rtw89_native_pcie_policy_requires_current_authority() -> TestResult {
         let mut words = vec![0u32; 16384];
         // Fresh live BusDevice/Write fixture authority, minted via the
-        // safe `Cap::bootstrap` path (SEC-B5, #1293: `Cap::mint` is
+        // safe `Cap::bootstrap_with` path (SEC-B5, #1293: `Cap::mint` is
         // crate-private to `capabilities/`).
-        let authority = Cap::<BusDeviceCap, Write>::bootstrap();
+        let authority = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let address = narf_bus::PcieAddr::new(0, 0, 7, 0);
         let device = BusDevice {
             addr: narf_bus::BusAddr::Pcie(address),

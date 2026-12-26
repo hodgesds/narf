@@ -174,10 +174,10 @@ fn load_cap() -> &'static Cap<BpfProgLoad, Grant> {
         IrqSafeSpinLock::new(None);
     let mut g = SLOT.lock();
     if g.is_none() {
-        let c: &'static _ = alloc::boxed::Box::leak(alloc::boxed::Box::new(Cap::<
-            BpfProgLoad,
-            Grant,
-        >::bootstrap()));
+        let c: &'static _ = alloc::boxed::Box::leak(alloc::boxed::Box::new(
+            Cap::<BpfProgLoad, Grant>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
+        ));
         *g = Some(c);
     }
     g.expect("just installed")
@@ -330,7 +330,7 @@ pub(crate) fn sys_bpf(ctx: &mut dyn TrapContext) {
     // euid 0 is a placeholder for the per-task capability table NARF does not
     // have yet (`sys_bootstrap` still hands out ad-hoc integer ids). It is
     // coarse, but it is a real check against real per-task state, which
-    // `Cap::bootstrap()` is not. Spec §4.10 — there is no unprivileged mode.
+    // `Cap::bootstrap_with` is not. Spec §4.10 — there is no unprivileged mode.
     if !task_may_load_bpf() {
         ctx.set_return(SyscallReturn::ok((-EPERM) as u64));
         return;
@@ -438,21 +438,46 @@ const TFQ_FD_TYPE: usize = 28;
 const TFQ_PROBE_OFFSET: usize = 32;
 const TFQ_PROBE_ADDR: usize = 40;
 
-/// Resolve the program `(id, fd_type)` behind a task fd, and the name of what it
-/// is attached to if that has one. Backed by the
-/// perf-event layer, a `linux-compat` feature; without it there is no fd kind
-/// that carries a program, so this is `None` and the query returns `ENOTSUP`.
-fn task_fd_prog_id(fd: u32) -> Option<(u32, u32, Option<alloc::string::String>)> {
-    crate::perf_event::bpf_task_fd_query(fd)
+/// `enum bpf_task_fd_type`: "tp name", of a raw tracepoint's link.
+const BPF_FD_TYPE_RAW_TRACEPOINT: u32 = 0;
+
+/// The program's id, the `fd_type` and the name of what the program is attached
+/// to, if that has one, for the file `fd` of the caller.
+///
+/// # Errors
+/// `-EBADF` without such a file, `-ENOENT` for a perf event without a program,
+/// `-EOPNOTSUPP` for one with a `BPF_PROG_TYPE_PERF_EVENT` program, and
+/// `-ENOTSUPP` for every other link and file.
+fn task_fd_prog_id(fd: u32) -> Result<crate::perf_event::TaskFdAnswer, i64> {
+    let ops = match fd::with_table(current_task_id(), |t| t.get(fd).map(|e| e.ops.clone())) {
+        Some(Some(ops)) => ops,
+        _ => return Err(-EBADF),
+    };
+    let link = ops
+        .as_any()
+        .and_then(|any| any.downcast_ref::<narf_bpf::link::LinkFile>())
+        .map(narf_bpf::link::LinkFile::link);
+    if let Some(link) = link {
+        // "if (link->ops == &bpf_raw_tp_link_lops)". One without a program is
+        // detached, which a raw tracepoint's link is not in Linux.
+        let (Some((name, _)), Some(prog)) = (link.raw_tracepoint(), link.prog()) else {
+            return Err(-ENOTSUPP);
+        };
+        return Ok((prog.id, BPF_FD_TYPE_RAW_TRACEPOINT, Some(name.into())));
+    }
+    match crate::perf_event::bpf_task_fd_query(&ops) {
+        Some(answer) => answer.map_err(|errno| -errno),
+        None => Err(-ENOTSUPP),
+    }
 }
 
 /// `BPF_TASK_FD_QUERY` — given a task's fd that carries a BPF program, report
 /// which program and what kind of fd it is.
 ///
 /// NARF answers for the *calling* process's fds: `pid` must name the caller or
-/// another thread of its process. The one fd kind that carries a program is a
-/// tracepoint event with one attached through `PERF_EVENT_IOC_SET_BPF`; the name
-/// buffer gets the tracepoint's name. // LINUX-GAP: no cross-process query.
+/// another thread of its process. The kinds that have an answer are a tracepoint
+/// event with a program and the link of a raw tracepoint; the name buffer gets
+/// the tracepoint's name. // LINUX-GAP: no cross-process query.
 fn task_fd_query(attr_uptr: u64, size: usize) -> i64 {
     let attr = match read_attr(attr_uptr, size) {
         Ok(a) => a,
@@ -477,12 +502,11 @@ fn task_fd_query(attr_uptr: u64, size: usize) -> i64 {
     // LINUX-GAP: only the caller's own fd table (shared by its thread group)
     // can be queried; another process's fds are refused with ENOTSUPP.
     if !same_thread_group(target, caller) {
-        return -ENOTSUP;
+        return -ENOTSUPP;
     }
     let (prog_id, fd_type, name) = match task_fd_prog_id(u32_at(&attr, TFQ_FD)) {
-        Some(x) => x,
-        // An fd with no BPF program attached — Linux's `ENOTSUPP`.
-        None => return -ENOTSUP,
+        Ok(x) => x,
+        Err(e) => return e,
     };
     let name = name.unwrap_or_default();
 
@@ -568,6 +592,7 @@ fn prog_type_capability(prog_type: u32) -> Option<u32> {
         | narf_bpf::sockmap::BPF_PROG_TYPE_SK_SKB
         | narf_bpf::sockmap::BPF_PROG_TYPE_SK_MSG => Some(CAP_NET_ADMIN),
         narf_bpf::prog::BPF_PROG_TYPE_TRACEPOINT
+        | narf_bpf::prog::BPF_PROG_TYPE_PERF_EVENT
         | BPF_PROG_TYPE_RAW_TRACEPOINT
         | BPF_PROG_TYPE_TRACING => Some(CAP_PERFMON),
         _ => None,
@@ -599,6 +624,7 @@ fn prog_load(attr_uptr: u64, size: usize) -> i64 {
     let context = match prog_type {
         BPF_PROG_TYPE_XDP
         | narf_bpf::prog::BPF_PROG_TYPE_TRACEPOINT
+        | narf_bpf::prog::BPF_PROG_TYPE_PERF_EVENT
         | BPF_PROG_TYPE_RAW_TRACEPOINT
         | BPF_PROG_TYPE_TRACING
         | BPF_PROG_TYPE_SOCKET_FILTER => Context::Atomic,
@@ -703,9 +729,19 @@ fn prog_load(attr_uptr: u64, size: usize) -> i64 {
             // `prog->aux->xdp_has_frags = attr->prog_flags & BPF_F_XDP_HAS_FRAGS`.
             xdp_has_frags: u32_at(&attr, PL_PROG_FLAGS) & BPF_F_XDP_HAS_FRAGS != 0,
             xdp_dev_bound_uid,
+            // bpf_allow_ptr_leaks: "bpf_token_capable(token, CAP_PERFMON)".
+            hides_pointers: !bpf_token_capable(CAP_PERFMON),
         },
     );
     let prog = match load_result {
+        // `bpf_base_func_proto`: "if (!bpf_token_capable(prog->aux->token,
+        // CAP_PERFMON)) return NULL;", for a program type without the capability.
+        Ok(p) if p.reads_perf_events() && !bpf_token_capable(CAP_PERFMON) => {
+            return log
+                .emit("verification rejected: reading perf events takes CAP_PERFMON\n")
+                .err()
+                .unwrap_or(-EINVAL);
+        }
         Ok(p) => {
             let message = alloc::format!("verification accepted: {} instructions\n", p.len());
             if let Err(e) = log.emit(&message) {
@@ -735,7 +771,9 @@ fn prog_load(attr_uptr: u64, size: usize) -> i64 {
     let ops: alloc::sync::Arc<dyn narf_filesystem::FileOps> =
         alloc::sync::Arc::new(ProgFile::new(prog));
     let task = current_task_id();
-    match fd::install(task, crate::fd::FdEntry {
+    match fd::install(
+        task,
+        crate::fd::FdEntry {
             ops,
             offset: 0,
             // Linux always sets close-on-exec on a bpf fd
@@ -743,7 +781,8 @@ fn prog_load(attr_uptr: u64, size: usize) -> i64 {
             // because a leaked program fd is a leaked capability.
             flags: crate::fd::FD_CLOEXEC,
             status_flags: 0,
-        }) {
+        },
+    ) {
         Some(n) => {
             super::note_bpf_opener(task, n);
             n as i64
@@ -777,18 +816,20 @@ fn prog_test_run(attr_uptr: u64, size: usize) -> i64 {
     if prog.linux_prog_type() == Some(BPF_PROG_TYPE_SOCKET_FILTER) {
         return prog_test_run_skb(&prog, attr_uptr, size, &attr);
     }
-    // `sk_msg_prog_ops` and `tracepoint_prog_ops` have no `test_run`.
+    // `sk_msg_prog_ops`, `tracepoint_prog_ops` and `perf_event_prog_ops` have no
+    // `test_run`: "int ret = -ENOTSUPP;".
     // LINUX-GAP: Linux runs an SK_SKB program through `bpf_prog_test_run_skb`;
     // NARF builds its context only from a socket in a sockmap.
     if matches!(
         prog.linux_prog_type(),
         Some(
             narf_bpf::prog::BPF_PROG_TYPE_TRACEPOINT
+                | narf_bpf::prog::BPF_PROG_TYPE_PERF_EVENT
                 | narf_bpf::sockmap::BPF_PROG_TYPE_SK_SKB
                 | narf_bpf::sockmap::BPF_PROG_TYPE_SK_MSG
         )
     ) {
-        return -ENOTSUP;
+        return -ENOTSUPP;
     }
 
     // The context tuple. Linux's `ctx_in` is a program-type-specific struct;
@@ -1058,7 +1099,7 @@ fn prog_test_run_xdp(prog: &BpfProg, attr_uptr: u64, size: usize, attr: &[u8; AT
 ///
 /// Minted and cached once, for the same two reasons as [`load_cap`]: it is
 /// plumbing rather than the authorisation check ([`task_may_load_bpf`] is
-/// that), and `Cap::bootstrap()` allocates an object-table slot per call, so
+/// that), and `Cap::bootstrap_with` allocates an object-table slot per call, so
 /// minting per syscall would leak one per `BPF_MAP_CREATE`.
 fn map_cap() -> &'static Cap<BpfMapCap, Grant> {
     use narf_lib::sync::IrqSafeSpinLock;
@@ -1066,8 +1107,10 @@ fn map_cap() -> &'static Cap<BpfMapCap, Grant> {
         IrqSafeSpinLock::new(None);
     let mut g = SLOT.lock();
     if g.is_none() {
-        let c: &'static _ =
-            alloc::boxed::Box::leak(alloc::boxed::Box::new(Cap::<BpfMapCap, Grant>::bootstrap()));
+        let c: &'static _ = alloc::boxed::Box::leak(alloc::boxed::Box::new(
+            Cap::<BpfMapCap, Grant>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
+        ));
         *g = Some(c);
     }
     g.expect("just installed")
@@ -1131,14 +1174,17 @@ pub(crate) fn install_map_fd(map: alloc::sync::Arc<BpfMap>, access: MapAccess) -
     };
     let ops: alloc::sync::Arc<dyn narf_filesystem::FileOps> =
         alloc::sync::Arc::new(MapFile::with_access(map, access));
-    match fd::install(current_task_id(), crate::fd::FdEntry {
+    match fd::install(
+        current_task_id(),
+        crate::fd::FdEntry {
             ops,
             offset: 0,
             // Linux's `bpf_map_new_fd` always adds `O_CLOEXEC`: a leaked map
             // fd is a leaked authority, regardless of its access mode.
             flags: crate::fd::FD_CLOEXEC,
             status_flags,
-        }) {
+        },
+    ) {
         Some(n) => n as i64,
         None => -EMFILE,
     }
@@ -1157,8 +1203,7 @@ fn map_create(attr_uptr: u64, size: usize) -> i64 {
     // bloom filters, queues/stacks, map-in-map, and the whole
     // graph-data-structure API — is deliberately absent (spec §3.4). Those
     // become arena + kfunc libraries, not kernel map types, so `ENOTSUP` is the
-    // permanent answer rather than a placeholder. `RINGBUF` is the one that will
-    // arrive later.
+    // permanent answer rather than a placeholder.
     let Some(kind) = MapKind::from_linux(map_type) else {
         return -ENOTSUP;
     };
@@ -1167,7 +1212,16 @@ fn map_create(attr_uptr: u64, size: usize) -> i64 {
     } else {
         0
     };
-    if map_flags & !(BPF_F_NO_PREALLOC | BPF_F_RDONLY | BPF_F_WRONLY | BPF_F_ZERO_SEED) != 0 {
+    let allowed_flags = BPF_F_RDONLY
+        | BPF_F_WRONLY
+        | match kind {
+            // ARRAY_CREATE_FLAG_MASK and fd_array_map_alloc_check, and
+            // STACK_CREATE_FLAG_MASK.
+            MapKind::PerfEventArray => narf_bpf::map::BPF_F_PRESERVE_ELEMS,
+            MapKind::StackTrace => narf_bpf::map::BPF_F_STACK_BUILD_ID,
+            _ => BPF_F_NO_PREALLOC | BPF_F_ZERO_SEED,
+        };
+    if map_flags & !allowed_flags != 0 {
         // Every remaining flag changes observable behaviour — mmapability,
         // NUMA placement, LRU tuning — so accepting one silently
         // would be a lie about what the map does. `EINVAL` is what Linux
@@ -1208,7 +1262,7 @@ fn map_create(attr_uptr: u64, size: usize) -> i64 {
         alloc::string::String::new()
     };
 
-    let map = match BpfMap::create(map_cap(), map_attr, name) {
+    let map = match BpfMap::create_with_flags(map_cap(), map_attr, map_flags, name) {
         Ok(m) => m,
         Err(e) => return -(i64::from(e.errno())),
     };
@@ -1216,8 +1270,18 @@ fn map_create(attr_uptr: u64, size: usize) -> i64 {
     install_map_fd(map, access)
 }
 
-/// Recover the map and descriptor-local access behind a file descriptor.
-fn map_file_from_fd(fd: u32) -> Result<(alloc::sync::Arc<narf_bpf::map::BpfMap>, MapAccess), i64> {
+/// A map's file, which stays open for as long as this is there, as the one that
+/// a syscall got with `fdget()`.
+struct OpenMap {
+    map: alloc::sync::Arc<narf_bpf::map::BpfMap>,
+    access: MapAccess,
+    /// [`MapFile::token`].
+    token: u64,
+    _file: alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+}
+
+/// `__bpf_map_get(fd)`: `-EBADF`, or `-EINVAL` for an fd that is not a map.
+fn open_map_from_fd(fd: u32) -> Result<OpenMap, i64> {
     let ops = match fd::with_table(current_task_id(), |t| t.get(fd).map(|e| e.ops.clone())) {
         Some(Some(o)) => o,
         _ => return Err(-EBADF),
@@ -1226,7 +1290,17 @@ fn map_file_from_fd(fd: u32) -> Result<(alloc::sync::Arc<narf_bpf::map::BpfMap>,
         .as_any()
         .and_then(|a| a.downcast_ref::<MapFile>())
         .ok_or(-EINVAL)?;
-    Ok((file.map(), file.access()))
+    Ok(OpenMap {
+        map: file.map(),
+        access: file.access(),
+        token: file.token(),
+        _file: alloc::sync::Arc::clone(&ops),
+    })
+}
+
+/// Recover the map and descriptor-local access behind a file descriptor.
+fn map_file_from_fd(fd: u32) -> Result<(alloc::sync::Arc<narf_bpf::map::BpfMap>, MapAccess), i64> {
+    open_map_from_fd(fd).map(|open| (open.map, open.access))
 }
 
 /// Recover the object without applying descriptor-local syscall permissions.
@@ -1316,12 +1390,15 @@ fn enable_stats(attr_uptr: u64, size: usize) -> i64 {
         Err(narf_bpf::stats::StatsError::Busy) => return -EBUSY,
     };
     let ops: alloc::sync::Arc<dyn narf_filesystem::FileOps> = alloc::sync::Arc::new(file);
-    match fd::install(current_task_id(), crate::fd::FdEntry {
+    match fd::install(
+        current_task_id(),
+        crate::fd::FdEntry {
             ops,
             offset: 0,
             flags: crate::fd::FD_CLOEXEC,
             status_flags: 0,
-        }) {
+        },
+    ) {
         Some(n) => n as i64,
         None => -EMFILE,
     }
@@ -1335,6 +1412,9 @@ fn enable_stats(attr_uptr: u64, size: usize) -> i64 {
 /// key — and copies of that order are how one of them ends up different.
 struct ElemArgs {
     map: alloc::sync::Arc<narf_bpf::map::BpfMap>,
+    /// Which file of the map the command came through.
+    token: u64,
+    _file: alloc::sync::Arc<dyn narf_filesystem::FileOps>,
     key: alloc::vec::Vec<u8>,
     value_uptr: u64,
     flags: u64,
@@ -1350,7 +1430,12 @@ fn elem_args_from(
     if size < ME_VALUE + 8 {
         return Err(-EINVAL);
     }
-    let (map, access) = map_file_from_fd(u32_at(attr, ME_MAP_FD))?;
+    let OpenMap {
+        map,
+        access,
+        token,
+        _file,
+    } = open_map_from_fd(u32_at(attr, ME_MAP_FD))?;
     require_map_access(access, read, write)?;
     let key_uptr = u64_at(attr, ME_KEY);
     let value_uptr = u64_at(attr, ME_VALUE);
@@ -1366,6 +1451,8 @@ fn elem_args_from(
     let key = unsafe { copy_from_user_vec(key_uptr, key_size) }.map_err(|e| -(e as i64))?;
     Ok(ElemArgs {
         map,
+        token,
+        _file,
         key,
         value_uptr,
         flags: if size >= ME_FLAGS + 8 {
@@ -1523,6 +1610,37 @@ fn sock_map_update(a: &ElemArgs, value: &[u8]) -> i64 {
     }
 }
 
+/// `bpf_fd_array_map_update_elem` for a `BPF_MAP_TYPE_PERF_EVENT_ARRAY`: the value
+/// is the fd of a perf event. `-EBADF` for another file or none, once the flags
+/// and the index are right.
+fn perf_event_array_update(
+    events: &narf_bpf::perf_array::PerfEventArray,
+    a: &ElemArgs,
+    value: &[u8],
+) -> i64 {
+    // A frozen map refuses syscall writes; hold the write open across the
+    // update as every other map kind does.
+    let _write = match a.map.begin_sys_write() {
+        Ok(w) => w,
+        Err(e) => return -(i64::from(e.errno())),
+    };
+    let &[b0, b1, b2, b3] = value else {
+        return -EINVAL;
+    };
+    let event_fd = u32::from_ne_bytes([b0, b1, b2, b3]);
+    let event = || {
+        fd::with_table(current_task_id(), |t| {
+            t.get(event_fd).map(|e| e.ops.clone())
+        })
+        .flatten()
+        .ok_or(EBADF)
+    };
+    match events.set(&a.key, a.flags, event, a.token) {
+        Ok(()) => 0,
+        Err(e) => -e,
+    }
+}
+
 fn map_update_elem(attr_uptr: u64, size: usize) -> i64 {
     let a = match elem_args(attr_uptr, size, true, false, true) {
         Ok(a) => a,
@@ -1538,6 +1656,9 @@ fn map_update_elem(attr_uptr: u64, size: usize) -> i64 {
     }
     if a.map.attr().kind.is_sockmap() {
         return sock_map_update(&a, &value);
+    }
+    if let Some(events) = a.map.perf_events() {
+        return perf_event_array_update(events, &a, &value);
     }
     let write = match a.map.begin_sys_write() {
         Ok(w) => w,
@@ -1706,6 +1827,23 @@ const BA_MAP_FD: usize = 36;
 const BA_ELEM_FLAGS: usize = 40;
 const BA_FLAGS: usize = 48;
 
+/// `bpf_map_do_batch`: "if (!fn) err = -ENOTSUPP;", for a kind whose operations
+/// have none for batches: no writer gets that far with a map that is frozen.
+fn refuses_batches(map: &BpfMap, writes: bool) -> Option<i64> {
+    if !matches!(
+        map.attr().kind,
+        MapKind::PerfEventArray | MapKind::StackTrace
+    ) {
+        return None;
+    }
+    if writes {
+        if let Err(e) = map.begin_sys_write() {
+            return Some(-(i64::from(e.errno())));
+        }
+    }
+    Some(-ENOTSUPP)
+}
+
 /// `BPF_MAP_LOOKUP_BATCH` and `BPF_MAP_LOOKUP_AND_DELETE_BATCH`.
 ///
 /// Walks the map with its own `next_key`, resuming *after* the caller's
@@ -1731,6 +1869,9 @@ fn map_batch_read(attr_uptr: u64, size: usize, and_delete: bool) -> i64 {
         Err(e) => return e,
     };
     if let Err(e) = require_map_access(access, true, and_delete) {
+        return e;
+    }
+    if let Some(e) = refuses_batches(&map, and_delete) {
         return e;
     }
     // No batch-level flags, and no per-element `BPF_F_LOCK`: NARF has no
@@ -1880,6 +2021,9 @@ fn map_batch_write(attr_uptr: u64, size: usize, delete: bool) -> i64 {
         Err(e) => return e,
     };
     if let Err(e) = require_map_access(access, false, true) {
+        return e;
+    }
+    if let Some(e) = refuses_batches(&map, true) {
         return e;
     }
     if u64_at(&attr, BA_FLAGS) != 0 {

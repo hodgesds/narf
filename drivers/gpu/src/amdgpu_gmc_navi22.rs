@@ -26,7 +26,7 @@ mod vm;
 pub use fault::{
     fault_client, ClientFaultReport, ContextRegs, FaultCause, FaultStatus, StatusLine,
 };
-pub use gart::{GartInfo, Gtt, GART_SIZE};
+pub use gart::{GartInfo, Gtt, APU_GART_SIZE, GART_SIZE};
 use regs::{HubRegs, GFX, MM, MM23};
 pub use vm::{
     Buffer, ClientVmids, Fault, FaultInfo, FaultOwner, Mapping, Vm, VmInfo, FIRST_KFD_VMID,
@@ -375,7 +375,7 @@ impl Geometry {
     /// (RCC_CONFIG_MEMSIZE); FB_LOCATION_TOP is never consulted. The boot
     /// aperture is the first 2 MiB of the range Linux gives the GART, so
     /// enabling the GART later keeps its pages at the same addresses.
-    fn new(fields: [u32; 2], bytes: u64, allocation: u64) -> Result<Self, Error> {
+    fn new(fields: [u32; 2], bytes: u64, allocation: u64, gart: u64) -> Result<Self, Error> {
         if fields.contains(&u32::MAX) {
             return Err(Error::DeviceGone);
         }
@@ -392,9 +392,9 @@ impl Geometry {
         {
             return Err(Error::Invalid);
         }
-        let start = gart_location(base, end, gart::GART_SIZE).ok_or(Error::Invalid)?;
-        if start.checked_add(gart::GART_SIZE).is_none_or(|v| v > LIMIT)
-            || (start < end && base < start + gart::GART_SIZE)
+        let start = gart_location(base, end, gart).ok_or(Error::Invalid)?;
+        if start.checked_add(gart).is_none_or(|v| v > LIMIT)
+            || (start < end && base < start + gart)
             || offset.checked_add(bytes).is_none_or(|v| v > LIMIT)
         {
             return Err(Error::Invalid);
@@ -617,6 +617,8 @@ struct Engine<I: Io> {
     layout: Layout,
     memory: Reservation,
     vram_size: u64,
+    /// `gmc.gart_size`.
+    gart_size: u64,
     state: State,
     aperture: Option<Aperture>,
     pool: Pool,
@@ -643,6 +645,7 @@ impl<I: Io> Engine<I> {
             layout,
             memory: pool.reserve(BYTES).map_err(|_| Error::Allocation)?,
             vram_size,
+            gart_size: GART_SIZE,
             state: State::Prepared,
             aperture: None,
             pool: pool.clone(),
@@ -789,6 +792,7 @@ impl<I: Io> Engine<I> {
         let layout = self.layout;
         let address = self.memory.address();
         let size = self.vram_size;
+        let gart = self.gart_size;
         let geometry = self.access(|io| {
             // linux-lit: 0x12d=mmREMAP_HDP_MEM_FLUSH_CNTL
             // linux: n/a (0x7f000 = MMIO_REG_HOLE_OFFSET + KFD_MMIO_REMAP_HDP_MEM_FLUSH_CNTL, nbio_v2_3.c)
@@ -803,6 +807,7 @@ impl<I: Io> Engine<I> {
                 ],
                 size,
                 address,
+                gart,
             )?;
             for (base, r) in layout.bases.into_iter().zip(layout.hubs) {
                 // Both hubs must agree on the inherited FB base. TOP is not
@@ -891,9 +896,7 @@ impl Gmc {
         pool: &Pool,
     ) -> Result<Self, Error> {
         let layout = Layout::resolve(gpu)?;
-        Ok(Self {
-            engine: Engine::new(Mmio(gpu.regs), authority, layout, pool, gpu.vram.size)?,
-        })
+        Self::with_gart(gpu, authority, layout, pool, GART_SIZE)
     }
     /// Reserve backing for shared discrete RDNA2 VMID0/GART/GPUVM support.
     /// Exact PCI/GC identity and discovered MMHUB2.1.x, NBIO2.3 and HDP5
@@ -909,18 +912,12 @@ impl Gmc {
         pool: &Pool,
     ) -> Result<Self, Error> {
         let layout = Layout::resolve_rdna2(gpu)?;
-        Ok(Self {
-            engine: Engine::new(Mmio(gpu.regs), authority, layout, pool, gpu.vram.size)?,
-        })
+        Self::with_gart(gpu, authority, layout, pool, GART_SIZE)
     }
     /// Reserve backing for Raphael's VMID0/GART/GPUVM support: GC 10.3.6's
     /// gfxhub_v2_1, mmhub_v2_3 (MMHUB 2.3.0/2.4.x), NBIO 7.2 and HDP 5.2.0/5.2.1 are
     /// validated before allocation. Construction performs no I/O. VRAM is the
     /// BIOS carve-out (`RCC_CONFIG_MEMSIZE`, as on Navi22).
-    ///
-    /// LINUX-GAP: Linux gives the APU group a 1 GiB GART for display
-    /// scatter-gather (`gmc_v10_0_mc_init`, "DCE SG support"); NARF's display
-    /// scans out of the carve-out, and this keeps the 512 MiB discrete GART.
     ///
     /// # Safety
     /// As `new_rdna2`, for Raphael: exclusive hubs, HDP, carve-out and
@@ -932,9 +929,7 @@ impl Gmc {
         pool: &Pool,
     ) -> Result<Self, Error> {
         let layout = Layout::resolve_raphael(gpu)?;
-        Ok(Self {
-            engine: Engine::new(Mmio(gpu.regs), authority, layout, pool, gpu.vram.size)?,
-        })
+        Self::with_gart(gpu, authority, layout, pool, APU_GART_SIZE)
     }
     /// Build Rembrandt's hub owner: GC 10.3.3's gfxhub_v2_1, mmhub_v2_3,
     /// NBIO 7.2 and HDP 5.2.1.
@@ -947,9 +942,20 @@ impl Gmc {
         pool: &Pool,
     ) -> Result<Self, Error> {
         let layout = Layout::resolve_rembrandt(gpu)?;
-        Ok(Self {
-            engine: Engine::new(Mmio(gpu.regs), authority, layout, pool, gpu.vram.size)?,
-        })
+        Self::with_gart(gpu, authority, layout, pool, APU_GART_SIZE)
+    }
+    /// The owner with the generation's GART of `default` bytes, or the one of
+    /// the boot argument.
+    fn with_gart(
+        gpu: &AmdGpu,
+        authority: Cap<BusDeviceCap, Write>,
+        layout: Layout,
+        pool: &Pool,
+        default: u64,
+    ) -> Result<Self, Error> {
+        let mut engine = Engine::new(Mmio(gpu.regs), authority, layout, pool, gpu.vram.size)?;
+        engine.gart_size = crate::amdgpu_gart::size(default);
+        Ok(Self { engine })
     }
     /// # Safety
     /// Requires trained VRAM, completed PSP/RLC startup and the same exclusive
@@ -973,7 +979,7 @@ impl Gmc {
     pub fn aperture(&self) -> Option<Aperture> {
         self.engine.aperture
     }
-    /// Reserve the 1 MiB GART table and the shared empty user root before
+    /// Reserve the GART table and the shared empty user root before
     /// any hub programming. No I/O; dropping it unused returns the VRAM.
     pub fn prepare_gart(&mut self) -> Result<(), Error> {
         self.engine.prepare_gart()
@@ -992,7 +998,8 @@ impl Gmc {
     pub fn gart(&self) -> Option<GartInfo> {
         self.engine.gart.as_ref().and_then(gart::Gart::info)
     }
-    /// The GART's last pages, for `amdgpu_gart`. `None` before `enable_gart`.
+    /// The GART past its first pages, for `amdgpu_gart`. `None` before
+    /// `enable_gart`.
     pub(crate) fn gart_window(&self) -> Option<crate::amdgpu_gart::Table> {
         let hdp = alloc::sync::Arc::new(self.hdp_flusher());
         self.engine.gart.as_ref()?.window(hdp)

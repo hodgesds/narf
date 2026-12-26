@@ -1152,6 +1152,48 @@ kernel_test_in!(
     smoke_writeback_mmap_store_survives_sync
 );
 
+/// Reclaim is offered a mapped page to unmap while it is clean, and not while it
+/// holds a store that is not written.
+fn smoke_writeback_mapped_page_is_offered_to_reclaim_when_clean() -> TestResult {
+    let fx = Fixture::new("wb-test-mapped-reclaim");
+    let node = Node::new(&fx, 1);
+    let Some(folio) = node.folio(0) else {
+        return TestResult::Fail("could not fill the page");
+    };
+    let phys = node.mapping.mmap_frame(&folio, 0x5eed_0002);
+    // Other pages may be mapped too: go on from this one.
+    let offered = || {
+        let mut pages = [page_cache::MappedPage::default(); 1];
+        let (found, next) = page_cache::mapped_clean_pages(phys, &mut pages);
+        (found == 1 && pages[0].phys == phys && next == phys + 4096)
+            .then_some((pages[0].anchor, pages[0].offset))
+    };
+    let clean = offered();
+    let stored = page_cache::mapped_folio_write_fault(phys);
+    let dirty = offered();
+    let synced = poll(writeback::sync_inodes_sb(&fx.bdi)).is_some();
+    let written = offered();
+    page_cache::release_mapped_folio(phys);
+    let unmapped = offered();
+    if clean != Some((0x5eed_0002, 0)) {
+        return TestResult::Fail("a clean mapped page is not offered to reclaim");
+    }
+    if !stored || dirty.is_some() {
+        return TestResult::Fail("a page with an unwritten store is offered to reclaim");
+    }
+    if !synced || written.is_none() {
+        return TestResult::Fail("a written page is not offered to reclaim");
+    }
+    if unmapped.is_some() {
+        return TestResult::Fail("a page that nobody maps is offered to be unmapped");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/writeback",
+    smoke_writeback_mapped_page_is_offered_to_reclaim_when_clean
+);
+
 /// Truncate under writeback: the filesystem must not free or reuse the
 /// blocks of a folio under writeback, and a page truncated away while its
 /// write is in flight is still written once — the write owns its bytes
@@ -1707,6 +1749,12 @@ fn smoke_writeback_unlinked_inode_is_not_kept() -> TestResult {
     if Arc::strong_count(&node) != 1 {
         return TestResult::Fail("an unlinked inode is still held for writeback");
     }
+    // A name for it (`linkat` of an `O_TMPFILE` file), and gone again.
+    node.wb.restore_nlink();
+    if Arc::strong_count(&node) != 2 {
+        return TestResult::Fail("a dirty inode that got a link is not held for writeback");
+    }
+    node.wb.clear_nlink();
     drop(node);
     if fx.bdi.__listed_inodes() != 0 || fx.bdi.stat_sum(WbStat::Reclaimable) != 0 {
         return TestResult::Fail("an evicted inode left dirty state behind");
