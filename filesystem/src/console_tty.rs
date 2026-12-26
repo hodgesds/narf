@@ -295,15 +295,17 @@ impl TtyPort {
     /// `tty_do_resize` (`drivers/tty/tty_io.c`): an unchanged size returns
     /// early, otherwise `kill_pgrp(pgrp, SIGWINCH, 1)` and store. The early
     /// return keeps a program that re-sends its size from storming SIGWINCH.
-    pub fn resize(&self, ws: WinSize) {
+    /// The answer is whether the size changed.
+    pub fn resize(&self, ws: WinSize) -> bool {
         {
             let mut cur = self.winsize.lock();
             if *cur == ws {
-                return;
+                return false;
             }
             *cur = ws;
         }
         crate::devfs_pty::pty_deliver_signal(self.fg_pgrp(), crate::devfs_pty::SIGWINCH);
+        true
     }
 
     /// Run `bytes` through OPOST and put the result on this port's device
@@ -600,6 +602,23 @@ impl TtyPort {
             }
             self.feed(state, &t, b);
         }
+        crate::vt_select::note_room();
+    }
+
+    /// Queue as many of `bytes` as there is room for, as if they had been typed. The
+    /// answer is how many.
+    pub(crate) fn type_bytes(&self, bytes: &[u8]) -> usize {
+        let typed = {
+            let mut keys = self.keys.lock();
+            let room = VT_KEYS_MAX.saturating_sub(keys.queue.len());
+            let typed = bytes.len().min(room);
+            keys.queue.extend(&bytes[..typed]);
+            typed
+        };
+        if typed != 0 {
+            narf_input::CONSOLE_INPUT_WAIT.wake(crate::POLL_IN);
+        }
+        typed
     }
 
     /// Move the bytes that the UART received for `ttyS0` to [`Self::keys`],
@@ -688,6 +707,7 @@ impl TtyPort {
             }
             self.feed(&mut state, &t, b);
         }
+        crate::vt_select::note_room();
     }
 
     /// A `read(2)` of the tty: `Some(n)` with the bytes produced, `Some(0)`
@@ -760,6 +780,7 @@ impl TtyPort {
                 break;
             }
         }
+        crate::vt_select::note_room();
     }
 
     /// `__tty_hangup`: every file open on the tty is hung up, but those of
@@ -1070,6 +1091,7 @@ pub(crate) fn deliver_keys(active: u32) {
         let Some(k) = narf_input::pop_key() else {
             break;
         };
+        crate::vt_blank::ask_poke();
         if let Some(act) = crate::vt::press_key(active, &k, &mut typed) {
             ACT_KEYS.lock().push((active, act));
         }
@@ -1110,6 +1132,44 @@ pub(crate) enum SwitchKey {
 /// them.
 static ACT_KEYS: IrqSafeSpinLock<Vec<(u32, ActKey)>> = IrqSafeSpinLock::new(Vec::new());
 
+/// What a control function in the output of `vt` asks for (installed by the userspace
+/// crate as `narf_console`'s event hook). The CPU may hold the line discipline's lock of
+/// `vt`, so [`keyboard_work`] does what needs more than the keyboard's state.
+pub fn vt_event(vt: u32, event: narf_console::vt::VtEvent) {
+    use narf_console::vt::VtEvent;
+    match event {
+        // `respond_string`: input like what is typed, all of it or nothing.
+        VtEvent::Answer(answer) => {
+            let answer = answer.as_bytes();
+            let mut keys = vt_port(vt).keys.lock();
+            if keys.queue.len() + answer.len() > VT_KEYS_MAX {
+                return;
+            }
+            keys.queue.extend(answer);
+        }
+        VtEvent::Keyboard { on, off } => {
+            crate::vt::set_kbd_modes(vt, on, off);
+            return;
+        }
+        VtEvent::ResetKeyboard => crate::vt::reset_keyboard(vt),
+        VtEvent::Lamps(lamps) => crate::vt::choose_lamps(vt, usize::from(lamps)),
+        VtEvent::Switch(to) => {
+            let to = to.map_or(SwitchKey::Last, SwitchKey::To);
+            let mut acts = ACT_KEYS.lock();
+            // `want_console`: the last switch counts.
+            match acts.last_mut() {
+                Some((_, ActKey::Switch(before))) => *before = to,
+                _ => acts.push((vt, ActKey::Switch(to))),
+            }
+        }
+        VtEvent::BlankAfter(seconds) => crate::vt_blank::set_interval(seconds),
+        VtEvent::Unblank => crate::vt_blank::ask_poke(),
+        // There is no speaker, and nothing powers the monitor down.
+        VtEvent::Bell { .. } | VtEvent::PowerDownAfter(_) => return,
+    }
+    narf_input::CONSOLE_INPUT_WAIT.wake(crate::POLL_IN);
+}
+
 /// What the keyboard handler does with a key whether or not anybody reads: the
 /// key goes to the VT in the foreground, an INTR, QUIT or SUSP character signals
 /// that VT's foreground process group (`n_tty_receive_signal_char`), a STOP or
@@ -1131,6 +1191,7 @@ pub fn keyboard_work() {
         }
     }
     crate::vt::show_lamps();
+    crate::vt_blank::poke_if_asked();
     let asked = |want: ActKey| acts.iter().any(|&(_, act)| act == want);
     let switches = acts.iter().filter_map(|&(_, act)| match act {
         ActKey::Switch(to) => Some(to),
@@ -1589,8 +1650,8 @@ pub fn vt_perm(port: &TtyPort) -> bool {
     is_callers_ctty(port) || crate::caller_capable(CAP_SYS_TTY_CONFIG)
 }
 
-/// `VT_WAITACTIVE` and `VT_WAITEVENT` on the tty `port`, which sleep; `None` for any
-/// other ioctl.
+/// `VT_WAITACTIVE`, `VT_WAITEVENT` and the paste of `TIOCLINUX` on the tty `port`, which
+/// sleep; `None` for any other ioctl.
 pub fn wait_ioctl(port: &TtyPort, cmd: u32, arg: u64) -> Option<crate::FsFuture<'static, u64>> {
     match cmd {
         crate::devfs_pty::VT_WAITACTIVE => {
@@ -1607,9 +1668,15 @@ pub fn wait_ioctl(port: &TtyPort, cmd: u32, arg: u64) -> Option<crate::FsFuture<
         crate::devfs_vt::VT_WAITEVENT => {
             Some(Box::pin(crate::devfs_vt::wait_event_ioctl(arg as usize)))
         }
+        crate::devfs_vt::TIOCLINUX => crate::devfs_vt::paste_ioctl(port, arg as usize),
         _ => None,
     }
 }
+
+/// Set in the number of a VT's ioctl whose structure is that of an i386 program
+/// (`vt_compat_ioctl`): the system call layer sets it for such a call, and refuses a
+/// number that has it from the program.
+pub const COMPAT_VT_IOCTL: u32 = 0x8000_0000;
 
 /// The ioctls about the keyboard and the font of a VT that `vt_k_ioctl` has
 /// beside the modes. A UART has none.
@@ -1663,21 +1730,41 @@ pub fn tiocgsid() -> u64 {
     hook()
 }
 
+/// `TIOCSWINSZ` on `port` (`tiocswinsz`). The text of a VT gets the size (`vt_resize`),
+/// 0 for the columns or rows it has, `EINVAL` if the screen has no room for them; its
+/// pixels are no matter. Any other tty takes what it is told.
+pub fn set_winsize(port: &TtyPort, ws: WinSize) -> Result<(), crate::FsError> {
+    match port.vt() {
+        Some(vt) => crate::vt::resize(vt, ws.cols, ws.rows),
+        None => {
+            port.resize(ws);
+            Ok(())
+        }
+    }
+}
+
 /// The framebuffer console's text grid changed (installed by the userspace
-/// crate as `narf_console`'s grid hook). Linux's `vc_do_resize` does the
-/// same for each VT: rows and columns become its winsize, its foreground
-/// process group gets SIGWINCH, and `VT_WAITEVENT` a `VT_EVENT_RESIZE`. The serial
+/// crate as `narf_console`'s grid hook): it is the size of every VT. The serial
 /// line is unaffected.
 pub fn grid_changed(cols: u16, rows: u16) {
-    for port in vt_ports() {
-        port.resize(WinSize {
-            rows,
-            cols,
-            xpixel: 0,
-            ypixel: 0,
-        });
+    for vt in 1..=crate::vt::MAX_VT {
+        vt_size_changed(vt, cols, rows);
     }
-    crate::vt::post_resize();
+}
+
+/// The text of `vt` has another size (`narf_console::vt::set_size_hook`). As in
+/// `vc_do_resize`, rows and columns become its winsize, its foreground process group
+/// gets SIGWINCH, and `VT_WAITEVENT` a `VT_EVENT_RESIZE`.
+pub fn vt_size_changed(vt: u32, cols: u16, rows: u16) {
+    let size = WinSize {
+        rows,
+        cols,
+        xpixel: 0,
+        ypixel: 0,
+    };
+    if vt_port(vt).resize(size) {
+        crate::vt::post_resize(vt);
+    }
 }
 
 /// Test-only: clear the line disciplines of `ttyS0` and the VTs and set them
@@ -1700,12 +1787,31 @@ pub fn __test_reset_raw() {
 
 // ── Tests ────────────────────────────────────────────────────────────────────
 
-/// Capture sink for the output tests: the framebuffer fan-out receives what
-/// the VT draws, which makes it the one place a test can see VT output.
+/// Capture sink for the output tests: what the VTs write to their screens.
 static CAPTURE: IrqSafeSpinLock<Vec<u8>> = IrqSafeSpinLock::new(Vec::new());
 
-fn capture_hook(bytes: &[u8]) {
-    CAPTURE.lock().extend_from_slice(bytes);
+/// Have VT output go to [`CAPTURE`] for as long as the value is there.
+struct Capture((usize, usize));
+
+impl Capture {
+    fn install() -> Self {
+        let before = narf_console::__test_swap_vt_screen_hooks((0, 0));
+        CAPTURE.lock().clear();
+        narf_console::set_vt_screen_hooks(
+            |_| {},
+            |_, bytes| {
+                CAPTURE.lock().extend_from_slice(bytes);
+                (bytes.len(), None)
+            },
+        );
+        Self(before)
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        let _ = narf_console::__test_swap_vt_screen_hooks(self.0);
+    }
 }
 
 /// A userspace write to the VT is processed by OPOST, not by the UART
@@ -1720,8 +1826,7 @@ fn capture_hook(bytes: &[u8]) {
 fn smoke_console_userspace_write_honours_opost() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
     let saved_termios = VT.termios();
-    let prior = narf_console::take_fb_hook();
-    narf_console::set_fb_hook(capture_hook);
+    let capture = Capture::install();
 
     // Default cooked termios carries OPOST|ONLCR: the newline expands.
     let mut t = Termios::default();
@@ -1740,7 +1845,7 @@ fn smoke_console_userspace_write_honours_opost() -> narf_kernel_test::TestResult
     let raw = CAPTURE.lock().clone();
 
     VT.set_termios(saved_termios);
-    narf_console::restore_fb_hook(prior);
+    drop(capture);
 
     if n != 3 {
         return TestResult::Fail("write_user must report the caller's byte count");
@@ -1764,8 +1869,7 @@ narf_kernel_test::kernel_test_in!(
 fn smoke_console_log_replay_does_not_generate_kernel_records() -> narf_kernel_test::TestResult {
     use narf_console::klog::{self, KmsgRead};
     use narf_kernel_test::TestResult;
-    let prior = narf_console::take_fb_hook();
-    narf_console::set_fb_hook(capture_hook);
+    let _capture = Capture::install();
     let mut passed = true;
     for kind in [PortKind::Vt(1), PortKind::Serial] {
         let tty = TtyPort::new(kind);
@@ -1786,7 +1890,6 @@ fn smoke_console_log_replay_does_not_generate_kernel_records() -> narf_kernel_te
         let end = klog::kmsg_read(&mut cursor, &mut record);
         passed &= written == n && before == after && end == KmsgRead::Empty;
     }
-    narf_console::restore_fb_hook(prior);
     if !passed {
         return TestResult::Fail("printing a kernel log record to a tty generated another record");
     }
@@ -1806,15 +1909,13 @@ fn smoke_console_serial_and_vt_are_separate_ttys() -> narf_kernel_test::TestResu
     use narf_kernel_test::TestResult;
     narf_input::__reset_global_ring_for_test();
     __test_reset_raw();
-    let prior = narf_console::take_fb_hook();
-    narf_console::set_fb_hook(capture_hook);
-    CAPTURE.lock().clear();
+    let capture = Capture::install();
     SERIAL.write_user(b"serial-only");
     let fb_after_serial = CAPTURE.lock().clone();
     CAPTURE.lock().clear();
     VT.write_user(b"vt");
     let fb_after_vt = CAPTURE.lock().clone();
-    narf_console::restore_fb_hook(prior);
+    drop(capture);
 
     SERIAL.set_fg_pgrp(41);
     VT.set_fg_pgrp(42);

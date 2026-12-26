@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
+# The crate that `run.sh` builds, runs and tests on NARF. It has one of each
+# thing a build of NARF itself needs: a library crate, a build script (a
+# program that cargo builds and runs during the build) and a procedural macro
+# (a shared library that rustc loads). Nothing comes from a registry, so the
+# guest needs no network.
+[package]
+name = "hello"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[dependencies]
+answer = { path = "answer" }
+shout = { path = "shout" }
+
+# Not a member of NARF's workspace.
+[workspace]
+members = ["answer", "shout"]

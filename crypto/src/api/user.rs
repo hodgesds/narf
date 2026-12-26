@@ -368,7 +368,8 @@ pub fn alloc_rng_user(name: &str) -> Result<RngTfm, CryptoError> {
 pub trait UserTfm: Sized {
     /// Whether the algorithm takes a key at all.
     fn takes_key(&self) -> bool;
-    /// Whether it takes one and has none yet (`CRYPTO_TFM_NEED_KEY`).
+    /// Whether it cannot run without one and has none yet
+    /// (`CRYPTO_TFM_NEED_KEY`).
     fn needs_key(&self) -> bool;
     /// A second handle on the same implementation with the same key
     /// (and, for an AEAD, the same tag length).
@@ -384,8 +385,10 @@ impl UserTfm for HashTfm {
         hash_keyed(&self.entry.info)
     }
 
+    /// `crypto_shash_alg_needs_key`: not for a hash whose key is optional
+    /// (`CRYPTO_ALG_OPTIONAL_KEY`).
     fn needs_key(&self) -> bool {
-        self.takes_key() && self.key.is_none()
+        self.digest_key().is_err()
     }
 
     fn duplicate(&self) -> Self {

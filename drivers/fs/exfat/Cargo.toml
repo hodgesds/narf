@@ -13,7 +13,7 @@ path = "src/lib.rs"
 
 [features]
 default = ["builtin"]
-builtin = ["dep:narf-scheduler", "dep:narf-lib", "dep:narf-arch", "dep:narf-drivers", "dep:narf-driver-runtime", "dep:narf-capabilities", "dep:narf-memory", "dep:narf-block", "dep:narf-filesystem", "dep:narf-io", "dep:narf-time", "dep:narf-kernel-test"]
+builtin = ["dep:narf-scheduler", "dep:narf-lib", "dep:narf-rcu", "dep:narf-arch", "dep:narf-drivers", "dep:narf-driver-runtime", "dep:narf-capabilities", "dep:narf-memory", "dep:narf-block", "dep:narf-filesystem", "dep:narf-io", "dep:narf-time", "dep:narf-kernel-test"]
 # Loadable `exfat.ko` (read-only intermediate): no kernel crates.
 module = []
 # Built-in present but unregistered: the `.ko` owns `exfat`.
@@ -23,6 +23,7 @@ module-only = []
 narf-driver-macros = { path = "../../../driver-macros" }
 narf-scheduler = { optional = true, path = "../../../scheduler" }
 narf-lib          = { optional = true, path = "../../../lib" }
+narf-rcu          = { optional = true, path = "../../../rcu" }
 narf-arch         = { optional = true, path = "../../../arch" }
 narf-drivers      = { optional = true, path = "../../" }
 narf-driver-runtime = { optional = true, path = "../../runtime" }

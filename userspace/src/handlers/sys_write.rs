@@ -19,7 +19,7 @@ pub(super) fn write_message(
             fetch(at, part).map_err(|_| narf_filesystem::FsError::BadAddress)
         })
         .map_err(copy_fs_errno)?;
-    crate::mqueue::notify_modify_description(&endpoint.description, &*endpoint.ops);
+    endpoint.modified();
     Ok(written)
 }
 
@@ -67,6 +67,12 @@ fn park_for_write_now(
 }
 
 pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
+    let fd = ctx.args().arg0 as u32;
+    vfs_write(ctx);
+    socket_transferred(ctx, fd, crate::fsnotify::bits::MODIFY);
+}
+
+fn vfs_write(ctx: &mut dyn TrapContext) {
     let args = *ctx.args();
     let fd_num = args.arg0 as u32;
     let user_ptr = args.arg1;
@@ -126,7 +132,12 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
             }
             let context = handler_sys_ioctl::DeviceIoctlContext::new(endpoint.status_flags);
             match io.write_user(user_ptr, count, &context) {
-                Ok(written) => ctx.set_return(SyscallReturn::ok(written)),
+                Ok(written) => {
+                    if written != 0 {
+                        endpoint.modified();
+                    }
+                    ctx.set_return(SyscallReturn::ok(written));
+                }
                 Err(errno) => ctx.set_return(errno_ret(errno)),
             }
             return;
@@ -292,6 +303,21 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
             }
         }
     };
+    // rw_verify_area(WRITE, file, &f_pos, count) runs in vfs_write before
+    // the filesystem sees the write: f_pos + count past LLONG_MAX is -EINVAL.
+    // It tests f_pos even for O_APPEND (i_size is only substituted later, in
+    // generic_write_checks); streams pass ppos == NULL.
+    if !endpoint.ops.is_stream() {
+        let at = endpoint.description.offset();
+        let verified = rw_verify_area_file(endpoint.ops.as_ref(), at, requested)
+            .and_then(|()| endpoint.may_write(Some(at), requested));
+        if let Err(errno) = verified {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    }
+    // Not before the question above is answered: files share these locks, and whoever
+    // answers may append to one.
     let append = appends(&endpoint, 0);
     let _append_guard = match lock_append(&endpoint, append) {
         Ok(guard) => guard,
@@ -300,20 +326,6 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    // rw_verify_area(WRITE, file, &f_pos, count) runs in vfs_write before
-    // the filesystem sees the write: f_pos + count past LLONG_MAX is -EINVAL.
-    // It tests f_pos even for O_APPEND (i_size is only substituted later, in
-    // generic_write_checks); streams pass ppos == NULL.
-    if !endpoint.ops.is_stream() {
-        if let Err(errno) = rw_verify_area_file(
-            endpoint.ops.as_ref(),
-            endpoint.description.offset(),
-            requested,
-        ) {
-            ctx.set_return(errno_ret(errno));
-            return;
-        }
-    }
 
     // An immutable file is not opened for writing. Whether a descriptor from
     // before still writes is up to the filesystem (`ext4_write_checks`).
@@ -536,7 +548,7 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
         endpoint.description.set_offset(offset);
     }
     if total != 0 {
-        crate::mqueue::notify_modify_description(&endpoint.description, &*endpoint.ops);
+        endpoint.transferred(crate::fsnotify::bits::MODIFY);
         // Re-enqueue a FIFO reader parked on the empty buffer (see the helper).
         wake_fifo_io_waiters(endpoint.ops.as_ref());
     }

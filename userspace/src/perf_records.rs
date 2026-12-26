@@ -417,8 +417,16 @@ fn anonymous_name(label: &str) -> &str {
 }
 
 /// `perf_event_mmap` for a mapping that the current task `task` made with
-/// `mmap`, after it is in place.
-pub(crate) fn on_mmap(task: u64, fd: i32, addr: u64, len: u64, pgoff: u64, prot: u32, flags: u32) {
+/// `mmap`, after it is in place. `file` is what it mapped, and the open file of that.
+pub(crate) fn on_mmap(
+    task: u64,
+    file: Option<(&Arc<dyn FileOps>, &crate::fd::OpenFileDescription)>,
+    addr: u64,
+    len: u64,
+    pgoff: u64,
+    prot: u32,
+    flags: u32,
+) {
     // This hook is called after every successful mmap. With no perf event that
     // it can concern, skip before anything is allocated or looked up.
     if perf_hook_idle(task) {
@@ -429,22 +437,8 @@ pub(crate) fn on_mmap(task: u64, fd: i32, addr: u64, len: u64, pgoff: u64, prot:
         return;
     }
     let (pid, tid) = perf_task_identity(task);
-    let file = if fd >= 0 {
-        crate::fd::with_table(task, |table| {
-            let path = table
-                .description(fd as u32)
-                .and_then(|description| description.name())
-                .map(|name| String::from(&*name.path));
-            table
-                .get(fd as u32)
-                .map(|entry| (Arc::clone(&entry.ops), path))
-        })
-        .flatten()
-    } else {
-        None
-    };
     let placed = mapping_at(pid, addr);
-    let (dev, ino, filename) = match (&file, placed) {
+    let (dev, ino, filename) = match (file, placed) {
         // d_path of the file as the mapping holds it.
         (
             _,
@@ -455,17 +449,20 @@ pub(crate) fn on_mmap(task: u64, fd: i32, addr: u64, len: u64, pgoff: u64, prot:
                 ..
             }),
         ) => (device, inode, path),
-        (Some((ops, path)), _) => (
+        (Some((ops, opened)), _) => (
             ops.inode_attrs().dev,
             ops.ino(),
-            path.clone().unwrap_or_else(|| String::from("//unknown")),
+            opened.name().map_or_else(
+                || String::from("//unknown"),
+                |name| String::from(&*name.path),
+            ),
         ),
         (None, placed) => {
             let label = placed.map_or("", |vma| vma.label);
             (0, 0, String::from(anonymous_name(label)))
         }
     };
-    let build_id = match &file {
+    let build_id = match file {
         Some((ops, _)) if wants_build_ids(task, cpu) => build_id_of(&**ops),
         _ => None,
     };

@@ -49,7 +49,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use super::dir::{
     attr, calculate_checksum, DirEntry as RawDirEntry, FatTimes, LfnEntry, LFN_ENTRY_LAST_MASK,
 };
-use super::volume::FatVolume;
+use super::volume::{EntryLocator, FatVolume};
 
 #[derive(Debug, Copy, Clone)]
 pub struct FatNodeState {
@@ -83,19 +83,15 @@ impl ChainPosition {
 pub struct FatNode<B: BlockDevice> {
     pub volume: Arc<FatVolume<B>>,
     dcache_cluster: u32,
-    pub state: IrqSafeSpinLock<FatNodeState>,
+    /// Shared with the file's other nodes (see [`EntryLocator`]).
+    pub state: Arc<IrqSafeSpinLock<FatNodeState>>,
     position: IrqSafeSpinLock<Option<ChainPosition>>,
     /// Shared locator for this file's directory entry — `(LBA,
     /// offset in sector)` as currently keyed on the volume — or
     /// `None` for the root. Shared across every node of the file and
     /// re-keyed by `rename` / detached by `unlink`, so a metadata
     /// sync never stamps a slot the entry has moved away from (#697).
-    entry_locator: Option<Arc<crate::volume::EntryLocator>>,
-    /// This file's volume-anchored `MAP_SHARED` identity, resolved
-    /// once from the volume's anchor table (see
-    /// `FatVolume::mmap_anchor`). Every node minted for the same
-    /// directory entry shares the one anchor.
-    mmap_anchor: narf_lib::sync::OnceLock<Arc<crate::volume::MmapAnchor>>,
+    entry_locator: Option<Arc<EntryLocator>>,
 }
 
 const DIR_ENTRY_SIZE: usize = 32;
@@ -421,22 +417,40 @@ impl<B: BlockDevice + 'static> FatNode<B> {
         times: FatTimes,
         entry_location: Option<(u64, usize)>,
     ) -> Self {
+        let file = FatNodeState {
+            first_cluster,
+            stat,
+            metadata_dirty: false,
+        };
         // Resolve the shared locator while the volume is at hand:
         // all nodes minted for one entry share it (see EntryLocator).
         let entry_locator =
-            entry_location.map(|(lba, offset)| volume.entry_locator(lba, offset, times));
+            entry_location.map(|(lba, offset)| volume.entry_locator(lba, offset, file, times));
         Self {
             volume,
             dcache_cluster: first_cluster,
-            state: IrqSafeSpinLock::new(FatNodeState {
-                first_cluster,
-                stat,
-                metadata_dirty: false,
-            }),
+            state: match &entry_locator {
+                Some(locator) => locator.file(),
+                None => Arc::new(IrqSafeSpinLock::new(file)),
+            },
             entry_locator,
             position: IrqSafeSpinLock::new(None),
-            mmap_anchor: narf_lib::sync::OnceLock::new(),
         }
+    }
+
+    /// Whether this file or directory was removed (`IS_DEADDIR`).
+    fn is_removed(&self) -> bool {
+        (self.entry_locator.as_ref()).is_some_and(|locator| locator.is_removed())
+    }
+
+    /// Before the names in this directory are looked at or changed. One that
+    /// was removed while it is open has none any more, and gets none. Whoever
+    /// changes one holds `names`.
+    fn live_dir(&self) -> Result<(), FsError> {
+        if self.is_removed() {
+            return Err(FsError::NotFound);
+        }
+        Ok(())
     }
 
     /// Seek from a known cluster on a forward access. The saved generation
@@ -485,14 +499,6 @@ impl<B: BlockDevice + 'static> FatNode<B> {
         Ok(next)
     }
 
-    /// This file's directory-entry position as currently keyed, or
-    /// `None` for the root and for a file unlinked while open.
-    fn entry_location(&self) -> Option<(u64, usize)> {
-        self.entry_locator
-            .as_ref()
-            .and_then(|locator| locator.get())
-    }
-
     /// Device plus exact times; ctime is mtime (one shared on-disk field).
     fn attrs(&self) -> narf_filesystem::InodeAttrs {
         let t = self.times();
@@ -502,6 +508,9 @@ impl<B: BlockDevice + 'static> FatNode<B> {
             ctime_ns: t.mtime_ns.into(),
             mtime_ns: t.mtime_ns.into(),
             has_times: true,
+            // `drop_nlink`. The links that it had are not tracked.
+            tracked: self.is_removed(),
+            nlink: 0,
             ..Default::default()
         }
     }
@@ -518,26 +527,25 @@ impl<B: BlockDevice + 'static> FatNode<B> {
     /// has no inode cache to keep an `iunique` number stable across
     /// lookups, so it reports `i_pos` itself: unique per entry on the
     /// volume, never 0 or 1 (sector 0 is the boot sector, never a
-    /// directory), and the same on every lookup.
+    /// directory), and the same on every lookup. A file that is removed while
+    /// it is open gets another number (`FatVolume::file_ino`).
     pub fn inode_number(&self) -> u64 {
         const MSDOS_ROOT_INO: u64 = 1;
-        match self.entry_location() {
+        match &self.entry_locator {
             None => MSDOS_ROOT_INO,
-            Some((lba, offset)) => {
-                let entries_per_sector =
-                    u64::from(self.volume.bpb.bytes_per_sec) / DIR_ENTRY_SIZE as u64;
-                lba * entries_per_sector + (offset / DIR_ENTRY_SIZE) as u64
-            }
+            Some(locator) => self.volume.file_ino(locator),
         }
     }
 
     /// The slot of a directory entry can move with a rename, and another file
     /// can get it. The locator belongs to the file, whichever slot it is in.
     fn key(&self) -> narf_filesystem::InodeKey {
-        narf_filesystem::InodeKey {
+        use narf_filesystem::InodeKey;
+        InodeKey {
             dev: 0,
-            space: (self.entry_locator.as_ref())
-                .map_or(0, |locator| Arc::as_ptr(locator) as usize as u64),
+            space: (self.entry_locator.as_ref()).map_or(0, |locator| {
+                InodeKey::stand_in([Arc::as_ptr(locator) as usize as u64, 0, 0])
+            }),
             ino: 1,
         }
     }
@@ -574,19 +582,13 @@ impl<B: BlockDevice + 'static> FatNode<B> {
         }
     }
 
-    /// This node's `FileOps::mmap_cache_generation` value, or `None`
-    /// when this node must stay on the conservative map-lifetime-only
-    /// cache behaviour: directories, and the root (which has no
-    /// directory entry to key a generation on). Only regular files
-    /// with an entry location qualify — the generation is keyed by
-    /// that location in the volume, so every node minted for the same
-    /// on-disk file reports the same value.
-    fn cache_generation(&self) -> Option<u64> {
-        let (lba, offset) = self.entry_location()?;
-        if self.state.lock().stat.mode.file_type != FileType::File {
-            return None;
-        }
-        Some(self.volume.cache_generation(lba, offset))
+    /// This file's locator if its pages can be retained: that of a regular
+    /// file. Directories stay on the conservative map-lifetime-only cache
+    /// behaviour, and so does the root, which has no locator to key a
+    /// generation on.
+    fn cached_file(&self) -> Option<&Arc<EntryLocator>> {
+        (self.entry_locator.as_ref())
+            .filter(|_| self.state.lock().stat.mode.file_type == FileType::File)
     }
 
     /// Bump this file's volume generation ahead of a content mutation
@@ -594,9 +596,8 @@ impl<B: BlockDevice + 'static> FatNode<B> {
     /// partial mutations that end in an error; a spurious bump only
     /// costs a retained page its reuse, never correctness.
     fn note_content_mutation(&self) {
-        if self.cache_generation().is_some() {
-            let (lba, offset) = self.entry_location().expect("gated above");
-            self.volume.bump_cache_generation(lba, offset);
+        if let Some(locator) = self.cached_file() {
+            self.volume.bump_file_generation(locator);
         }
     }
 
@@ -1340,32 +1341,49 @@ impl<B: BlockDevice + 'static> FatNode<B> {
     /// detached with the SFN, with the times of its removal at `removed`, and
     /// its generation is over.
     ///
-    /// Returns the first of the clusters that it had by then, if any, for
-    /// [`Self::free_removed`]: a truncate since the caller's scan has freed the
-    /// others.
+    /// Returns the file, for [`Self::let_go`].
     async fn remove_entry(
         &self,
         lba: u64,
         offset: usize,
         lfn_run: &[(u64, usize)],
         removed: Option<WallNs>,
-    ) -> Result<Option<u32>, FsError> {
-        let last = {
+    ) -> Result<Arc<EntryLocator>, FsError> {
+        let file = {
             let _rmw = self.volume.rmw.lock().await;
             let last = self.tombstone_slot_locked(lba, offset).await?;
-            // The chain is about to be freed under any node still holding
-            // this file open: its retained cache pages no longer describe
-            // what a read through that node would return.
+            // The slot's next tenant must not find the pages of this file.
             self.volume.bump_cache_generation(lba, offset);
             // A still-open node must never stamp metadata into this slot's
             // next tenant (#697).
-            self.volume.detach_entry_locator((lba, offset), removed);
-            last
+            let first_cluster = last.first_cluster(self.volume.version);
+            let file = self.volume.detach_entry_locator(
+                (lba, offset),
+                FatNodeState {
+                    first_cluster,
+                    stat: self.stat_from_entry(&last),
+                    metadata_dirty: false,
+                },
+                self.times_from_entry(&last),
+                removed,
+            );
+            if last.is_directory() {
+                // `shrink_dcache_parent`: what was looked up in the directory
+                // holds a node of it.
+                let dir = Self {
+                    volume: self.volume.clone(),
+                    dcache_cluster: first_cluster,
+                    state: file.file(),
+                    entry_locator: Some(Arc::clone(&file)),
+                    position: IrqSafeSpinLock::new(None),
+                };
+                drop(narf_filesystem::begin_path_mutation(&dir, &[]));
+            }
+            file
         };
         self.tombstone_run(lfn_run).await;
         self.entry_removed();
-        let first = last.first_cluster(self.volume.version);
-        Ok((first >= 2).then_some(first))
+        Ok(file)
     }
 
     /// Tombstone the long name of an entry that is gone. A slot that cannot be
@@ -1378,26 +1396,13 @@ impl<B: BlockDevice + 'static> FatNode<B> {
         }
     }
 
-    /// Free the clusters of a file whose entry is gone. Names can come and go
-    /// meanwhile, as in `fat_evict_inode`.
-    async fn free_removed(
-        &self,
-        first: Option<u32>,
-        names: MutexGuard<'_, ()>,
-    ) -> Result<(), FsError> {
+    /// Let go of a file whose entry is gone. Its clusters are free now if
+    /// nothing else has it: an open file, or a dentry until its grace period
+    /// ends. Names can come and go meanwhile, as in `fat_evict_inode`.
+    async fn let_go(&self, file: Option<Arc<EntryLocator>>, names: MutexGuard<'_, ()>) {
         drop(names);
-        match first {
-            Some(first) => self.free_chain(first).await,
-            None => Ok(()),
-        }
-    }
-
-    /// Free the cluster chain starting at `start` and write the FAT back.
-    /// EndOfChain or Free terminates. Bad/Reserved entries are left in
-    /// place.
-    async fn free_chain(&self, start: u32) -> Result<(), FsError> {
-        self.volume.free_chain(start).await?;
-        self.volume.writeback_fat().await
+        drop(file);
+        self.volume.free_removed().await;
     }
 
     /// Write `bytes` (whole sectors of one cluster) from `lba` on, as few
@@ -1454,7 +1459,7 @@ impl<B: BlockDevice + 'static> FileOps for FatNode<B> {
     }
 
     fn syncfs<'a>(&'a self) -> FsFuture<'a, ()> {
-        Box::pin(self.volume.sync())
+        Box::pin(self.volume.sync_fs())
     }
 
     fn ino(&self) -> u64 {
@@ -1655,32 +1660,28 @@ impl<B: BlockDevice + 'static> FileOps for FatNode<B> {
     }
 
     /// Generic-fallback mmap opt-in: this file's bytes change only
-    /// through `write`, `truncate` and `unlink` (which frees the
-    /// chain), and each of those bumps the volume generation keyed by
-    /// this file's directory-entry position — see
-    /// `FatVolume::cache_generations`. A node for the same file minted
-    /// by a later lookup therefore reports the same generation, and a
-    /// mutation through any one open invalidates pages retained
-    /// through any other.
+    /// through `write` and `truncate`, and each of those bumps the
+    /// volume generation keyed by this file's directory-entry
+    /// position — see `FatVolume::cache_generations`. A node for the
+    /// same file minted by a later lookup therefore reports the same
+    /// generation, and a mutation through any one open invalidates
+    /// pages retained through any other. `unlink` gives the file that
+    /// is still open a generation of its own.
     fn mmap_cache_generation(&self) -> Option<u64> {
-        self.cache_generation()
+        self.cached_file()
+            .map(|locator| self.volume.file_generation(locator))
     }
 
-    /// The shared-page cache key for this file: the volume anchor for
-    /// its directory-entry position (the btrfs construction), stable
-    /// across opens, so retained pages are keyed by the file and not
-    /// by whichever node object an open happened to mint. The root
-    /// has no directory entry to anchor to; it keeps the default
-    /// per-object identity, which is safe because it reports no cache
-    /// generation and never enters the retained set.
+    /// The shared-page cache key for this file: its locator, which
+    /// every open shares and which stays the file's through a rename
+    /// or its removal, so retained pages are keyed by the file and
+    /// not by whichever node object an open happened to mint, nor by
+    /// a slot that another file can get. The root has none; it keeps
+    /// the default per-object identity, which is safe because it
+    /// reports no cache generation and never enters the retained set.
     fn mmap_backing_identity(&self) -> usize {
-        match self.entry_location() {
-            Some((lba, offset)) => {
-                let anchor = self
-                    .mmap_anchor
-                    .get_or_init(|| self.volume.mmap_anchor(lba, offset));
-                Arc::as_ptr(anchor) as usize
-            }
+        match &self.entry_locator {
+            Some(locator) => Arc::as_ptr(locator) as usize,
             None => self as *const Self as *const () as usize,
         }
     }
@@ -1692,7 +1693,7 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
     }
 
     fn syncfs<'a>(&'a self) -> FsFuture<'a, ()> {
-        Box::pin(self.volume.sync())
+        Box::pin(self.volume.sync_fs())
     }
 
     fn ino(&self) -> u64 {
@@ -1772,6 +1773,7 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
     fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
             let _names = self.volume.names.lock().await;
+            self.live_dir()?;
             let mut scanner = DirectoryScanner::new(self.volume.clone(), {
                 let g = self.state.lock();
                 g.first_cluster
@@ -1799,6 +1801,7 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
     fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
         Box::pin(async move {
             let _names = self.volume.names.lock().await;
+            self.live_dir()?;
             let mut scanner = DirectoryScanner::new(self.volume.clone(), {
                 let g = self.state.lock();
                 g.first_cluster
@@ -1835,6 +1838,7 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
         max: usize,
     ) -> FsFuture<'a, Vec<(String, FileType)>> {
         Box::pin(async move {
+            self.live_dir()?;
             let mut scanner = DirectoryScanner::new(self.volume.clone(), {
                 let g = self.state.lock();
                 g.first_cluster
@@ -1874,6 +1878,7 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
         max: usize,
     ) -> FsFuture<'a, Vec<narf_filesystem::ReaddirEntry>> {
         Box::pin(async move {
+            self.live_dir()?;
             let start = if pos <= narf_filesystem::DIR_POS_FIRST {
                 0
             } else if pos % DIR_ENTRY_SIZE as u64 != 0 {
@@ -1913,8 +1918,13 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             let _names = self.volume.names.lock().await;
+            self.live_dir()?;
             let now = now_ns();
             let template = RawDirEntry::made_at(attr::ARCHIVE, now, self.volume.tz_offset_secs);
+            let made = RawDirEntry {
+                name: self.generate_sfn(name),
+                ..template
+            };
             let slots = self.build_slot_run(name, template);
             let (lba, offset) = self.find_free_slots(slots.len() as u32).await?;
             self.write_dir_slots(lba, offset, &slots).await?;
@@ -1938,14 +1948,7 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
             Ok(Arc::new(FatNode::new(
                 self.volume.clone(),
                 0,
-                Stat {
-                    size: 0,
-                    blocks: 0,
-                    mode: Mode::FILE_RW,
-                    mtime_cycles: narf_time::ns_to_cycles(
-                        self.times_from_entry(&template).mtime_ns,
-                    ),
-                },
+                self.stat_from_entry(&made),
                 self.times_from_entry(&template),
                 Some((sfn_lba, sfn_off_in_sector)),
             )) as Arc<dyn FileOps>)
@@ -1956,6 +1959,7 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             let _names = self.volume.names.lock().await;
+            self.live_dir()?;
             let new_clus = self.volume.allocate_cluster().await?;
             let lbs = self.volume.bpb.bytes_per_sec as usize;
             let now = now_ns();
@@ -2003,14 +2007,7 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
             Ok(Arc::new(FatNode::new(
                 self.volume.clone(),
                 new_clus,
-                Stat {
-                    size: 0,
-                    blocks: self.volume.bpb.sec_per_clus as u64,
-                    mode: Mode::DIR_RW,
-                    mtime_cycles: narf_time::ns_to_cycles(
-                        self.times_from_entry(&template).mtime_ns,
-                    ),
-                },
+                self.stat_from_entry(&template),
                 self.times_from_entry(&template),
                 Some((sfn_lba, sfn_off_in_sector)),
             )) as Arc<dyn DirOps>)
@@ -2021,6 +2018,7 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             let names = self.volume.names.lock().await;
+            self.live_dir()?;
             let mut scanner = DirectoryScanner::new(self.volume.clone(), {
                 let g = self.state.lock();
                 g.first_cluster
@@ -2031,10 +2029,11 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
                         return Err(FsError::InvalidPath);
                     }
                     let lfn_run = scanner.last_lfn_run().to_vec();
-                    let first = self
+                    let file = self
                         .remove_entry(lba, offset, &lfn_run, Some(now_ns()))
                         .await?;
-                    return self.free_removed(first, names).await;
+                    self.let_go(Some(file), names).await;
+                    return Ok(());
                 }
             }
             Err(FsError::NotFound)
@@ -2045,6 +2044,7 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             let names = self.volume.names.lock().await;
+            self.live_dir()?;
             let mut scanner = DirectoryScanner::new(self.volume.clone(), {
                 let g = self.state.lock();
                 g.first_cluster
@@ -2064,10 +2064,11 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
                         }
                     }
                     let lfn_run = scanner.last_lfn_run().to_vec();
-                    let first = self
+                    let file = self
                         .remove_entry(lba, offset, &lfn_run, Some(now_ns()))
                         .await?;
-                    return self.free_removed(first, names).await;
+                    self.let_go(Some(file), names).await;
+                    return Ok(());
                 }
             }
             Err(FsError::NotFound)
@@ -2078,6 +2079,7 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[old_name, new_name]);
             let names = self.volume.names.lock().await;
+            self.live_dir()?;
             // Locate source.
             let mut scanner = DirectoryScanner::new(self.volume.clone(), {
                 let g = self.state.lock();
@@ -2199,12 +2201,14 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
             // window FAT already has without a journal (#3687).
             let mut replaced = None;
             if let Some((_, dst_lba, dst_offset, dst_lfn_run)) = dst {
-                replaced = self
-                    .remove_entry(dst_lba, dst_offset, &dst_lfn_run, None)
-                    .await?;
+                replaced = Some(
+                    self.remove_entry(dst_lba, dst_offset, &dst_lfn_run, None)
+                        .await?,
+                );
             }
             self.entry_removed();
-            self.free_removed(replaced, names).await
+            self.let_go(replaced, names).await;
+            Ok(())
         })
     }
 }
