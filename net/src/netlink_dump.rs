@@ -317,7 +317,7 @@ impl Dump {
 
     /// All messages from here to `NLMSG_DONE`, one by one, for a caller that is
     /// no socket.
-    pub fn into_messages(mut self: Box<Self>, ext_ack: bool, reader: &dyn Reader) -> Vec<Vec<u8>> {
+    pub fn into_messages(mut self, ext_ack: bool, reader: &dyn Reader) -> Vec<Vec<u8>> {
         #[cfg(any(test, feature = "kernel-test"))]
         let (room, between) = *TEST_KNOBS.lock();
         #[cfg(not(any(test, feature = "kernel-test")))]

@@ -1654,7 +1654,7 @@ mod notify_tests {
                     capable: true,
                     ..RequestContext::default()
                 };
-                handle(16, &raw, false, context)
+                handle(16, &raw, context)
             };
             rings_set(1024).map_err(|_| "RINGS_SET same")?;
             if !take().is_empty() {
@@ -1782,7 +1782,7 @@ mod push_tests {
                 capable: true,
                 ..RequestContext::default()
             };
-            handle(command, &raw, false, context)
+            handle(command, &raw, context)
         };
         let has = |reply: &Result<Vec<GenlReply>, i32>, kind: usize, value: &[u8]| {
             let mut want = Vec::new();

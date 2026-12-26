@@ -604,7 +604,7 @@ fn smoke_stack_map() -> TestResult {
             }
         }
         let write = map.begin_sys_write().map_err(|_| "no write")?;
-        if write.update(&0u32.to_ne_bytes(), &value, 0) != Err(MapError::Invalid)
+        if write.update(0, &0u32.to_ne_bytes(), &value, 0) != Err(MapError::Invalid)
             || write.delete(&1u32.to_ne_bytes()) != Err(MapError::NotFound)
             || write.delete(&4u32.to_ne_bytes()) != Err(MapError::TooBig)
             || write.delete(&2u32.to_ne_bytes()).is_err()
