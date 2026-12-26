@@ -84,6 +84,22 @@ impl WriteCount {
         Self::take(file, active, -1)
     }
 
+    /// `inode_is_open_for_write`, for `file` on the superblock `active`.
+    pub fn is_written(file: &dyn FileOps, active: Option<&SuperActive>) -> bool {
+        let mut key = file.inode_key();
+        if key.ino == 0 {
+            return false;
+        }
+        let table = match active {
+            Some(active) => active.write_counts(),
+            None => {
+                key.dev = file.inode_attrs().dev;
+                &UNMOUNTED
+            }
+        };
+        table.0.lock().get(&key).is_some_and(|count| *count > 0)
+    }
+
     fn take(
         file: &Arc<dyn FileOps>,
         active: Option<&SuperActive>,

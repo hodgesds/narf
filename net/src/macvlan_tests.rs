@@ -126,6 +126,8 @@ fn smoke_macvlan_belongs_to_one_namespace() -> TestResult {
             let req = LinkReq {
                 ifname: Some(name),
                 net_ns_id,
+                // The two devices have two numbers.
+                ifindex: if net_ns_id == 0 { 0 } else { 0x6d76 },
                 ..LinkReq::default()
             };
             (dummy.newlink)(&req, None).map_err(|_| "dummy newlink")?;

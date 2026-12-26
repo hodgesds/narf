@@ -1,0 +1,106 @@
+name: rust-on-narf
+
+# NARF compiles a Rust crate itself: a guest boots NARF with an Ubuntu disk
+# that holds gcc and the pinned Rust toolchain, and cargo and rustc build, run
+# and test a small crate there. This is the first step towards running NARF's
+# own CI jobs on NARF. verification/data/rust-on-narf/ has the parts.
+#
+# Daily and on demand, because it builds the kernel and then compiles in an
+# emulated guest. A PR runs it only when it changes the test.
+on:
+  schedule:
+    - cron: "23 8 * * *"
+  workflow_dispatch: {}
+  pull_request:
+    paths:
+      - ".github/workflows/rust-on-narf.yml"
+      - "verification/data/rust-on-narf/**"
+      - "rust-toolchain.toml"
+
+concurrency:
+  group: rust-on-narf-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: ""
+  # As in ci.yml: the runner's QEMU crashes on virtio-balloon.
+  XTASK_QEMU_NO_BALLOON: "1"
+
+jobs:
+  compile:
+    name: cargo and rustc on NARF (x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Rust + shared compiler cache
+        uses: ./.github/actions/setup-rust-cache
+        with:
+          components: rust-src llvm-tools-preview
+
+      - name: Install host build deps
+        # musl-tools, clang and lld are for verification/build.rs, as in the
+        # other jobs that boot with `boot-init`; debootstrap is for the image.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 cpio mtools dosfstools e2fsprogs ovmf \
+            musl-tools clang lld linux-libc-dev debootstrap
+
+      - name: Set up newer QEMU (past the 8.2 instability)
+        uses: ./.github/actions/setup-qemu
+
+      # Also runs the test's script in the image's tree on Linux, so a red step
+      # here is about the image and the next one is about NARF.
+      - name: Build the disk with gcc and the Rust toolchain
+        run: verification/data/rust-on-narf/REGEN_rust_rootfs.sh
+
+      - name: Compile, run and test a crate on NARF
+        env:
+          NARF_VBLK_IMG: "${{ github.workspace }}/target/narf-rust-vblk.img"
+          # The guest writes to a copy that QEMU throws away.
+          XTASK_QEMU_SNAPSHOT: "1"
+          # rustc maps about 340 MB of shared libraries.
+          NARF_QEMU_MEM_MB: "4096"
+          NARF_QEMU_SMP: "4"
+          XTASK_QEMU_ACCEL: "tcg,thread=multi"
+          XTASK_RI_PROMPT_TIMEOUT_SECS: "900"
+          # Longer than all the steps' limits in run.sh together. A guest whose
+          # run.sh fails powers off, and the harness ends there.
+          XTASK_RI_ECHO_TIMEOUT_SECS: "4500"
+          # A CPU exception in the kernel leaves a core here
+          # (frame/src/x86_64/trap.rs).
+          NARF_QEMU_COM2_FILE: "${{ runner.temp }}/rust-on-narf.core"
+        run: |
+          set -o pipefail
+          cargo narf run run-interactive --arch=x86_64 \
+            --cmd "chroot_run /bin/sh /run.sh || poweroff" \
+            --expect RUST-ON-NARF-DONE 2>&1 |
+            tee "${{ runner.temp }}/rust-on-narf.log"
+
+      # QEMU creates the core's file also when nothing is written to it. A core
+      # needs the kernel it came from.
+      - name: Collect the kernel of a core
+        if: failure() || cancelled()
+        run: |
+          if [ -s "$RUNNER_TEMP/rust-on-narf.core" ]; then
+            cp target/x86_64-unknown-none/release/narf-frame "$RUNNER_TEMP/"
+          else
+            rm -f "$RUNNER_TEMP/rust-on-narf.core"
+          fi
+
+      - name: Upload the guest's log
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-on-narf
+          path: |
+            ${{ runner.temp }}/rust-on-narf.log
+            ${{ runner.temp }}/rust-on-narf.core
+            ${{ runner.temp }}/narf-frame
+          if-no-files-found: ignore

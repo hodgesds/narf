@@ -116,7 +116,7 @@ fn smoke_module_block_register_validates() -> TestResult {
         (
             &b"mblkt"[..],
             DiskSpec {
-                lba_size: 8192,
+                lba_size: 1 << 17,
                 ..spec(64, 8, 0)
             },
         ),

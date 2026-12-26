@@ -59,6 +59,7 @@ pub(super) fn write_at(
     // vfs_write -> rw_verify_area: offset + count past LLONG_MAX is -EINVAL
     // (`pwrite(fd, buf, 1, INT64_MAX)`), checked on the uncapped count.
     rw_verify_area_file(endpoint.ops.as_ref(), offset, requested)?;
+    endpoint.may_write(Some(offset), requested)?;
     let count = core::cmp::min(requested, LINUX_MAX_RW_COUNT);
     if let Some(device) = endpoint.ops.message_ops() {
         return handler_sys_write::write_message(endpoint, device, count, |at, part| {
@@ -74,9 +75,14 @@ pub(super) fn write_at(
     // why a single copy the size of the request is not an option.
     const CHUNK: usize = 64 * 1024;
     let mut total = 0usize;
+    let segment = ImportedRwIovec {
+        base: ptr,
+        len: count,
+    };
     let append = appends(endpoint, 0);
     let _append_guard = lock_append(endpoint, append)?;
     let (mut offset, count) = begin_write_at(task, endpoint, offset, count, append)?;
+    direct_io_check(endpoint, offset, &[segment])?;
     while total < count {
         let want = core::cmp::min(CHUNK, count - total);
         // SAFETY: the complete source range passed validate_rw_user_range;
@@ -137,7 +143,7 @@ pub(super) fn write_at(
     }
 
     if total != 0 {
-        crate::mqueue::notify_modify_description(&endpoint.description, &*endpoint.ops);
+        endpoint.modified();
     }
     Ok(total)
 }

@@ -1136,6 +1136,7 @@ impl VtState {
     /// on remove, the PF entry is cleaned up when the PF monitors
     /// the VID or VLAN promiscuous mode is on. `pf_monitors`
     /// answers whether the PF's filter holds a VID.
+    #[inline(never)]
     pub fn set_vf_vlan(
         &mut self,
         vid: u16,
@@ -1293,6 +1294,7 @@ pub struct DispatchOutcome {
 impl VtState {
     /// Append `other` onto `prog` (shared by reset/admin paths that
     /// compose several sub-programs).
+    #[inline(never)]
     pub fn append_program(prog: &mut Program, other: Program) -> Result<(), VmdqError> {
         for w in other.writes.iter().take(other.n_writes) {
             prog.push_write(w.addr, w.value)?;

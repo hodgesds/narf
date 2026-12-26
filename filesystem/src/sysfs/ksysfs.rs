@@ -20,11 +20,9 @@
 //!
 //! - `kexec_loaded` / `kexec_crash_loaded` (0444): Linux
 //!   `kernel/kexec.c::kexec_loaded_show` / `kexec_crash_loaded_show`.
-//!   The `kexec_load`/`kexec_file_load` ABI validates requests
-//!   (#4008/#4274) but staging is not implemented and the crash slot
-//!   is refused by name, so both truthfully read `0` until an image
-//!   can actually be staged; publishing them now lets `kexec-tools`
-//!   probe state instead of treating the kernel as no-KEXEC_CORE.
+//!   `kexec_loaded` reads the staged-image bit the syscall surface
+//!   publishes (`narf_boot::kexec_state`); the crash slot is refused
+//!   by name at load and truthfully reads `0`.
 //!
 //! Left out as Linux leaves them out in the equivalent configuration:
 //! `profiling` (no `CONFIG_PROFILING`: NARF has no `/proc/profile` sampling
@@ -77,6 +75,16 @@ fn add_panic_params() {
     );
 }
 
+/// `core_param(consoleblank, blankinterval, int, 0444)`.
+fn add_console_params() {
+    add_core_param_rw(
+        "consoleblank",
+        0o444,
+        || format!("{}\n", crate::vt_blank::interval()),
+        |_| Err(FsError::PermissionDenied),
+    );
+}
+
 /// `address_bits_show`: `sizeof(void *) * 8`.
 fn address_bits() -> String {
     format!("{}\n", core::mem::size_of::<*const u8>() * 8)
@@ -112,10 +120,18 @@ pub(super) fn populate(kernel: &Arc<Kobject>) {
     gp_mode::apply_boot_params(narf_boot::cmdline());
     super::rcutree::add_params();
     kobject_add_attr(kernel, "address_bits", address_bits);
-    // Nothing can be staged yet (#4274): both slots read 0, never a
-    // fabricated loaded image.
-    kobject_add_attr(kernel, "kexec_loaded", || String::from("0\n"));
-    kobject_add_attr(kernel, "kexec_crash_loaded", || String::from("0\n"));
+    // Staged truth (#4274): 1 only while the syscall surface
+    // holds an image in owned staging pages; the crash slot is
+    // refused by name at load and honestly reads 0.
+    kobject_add_attr(kernel, "kexec_loaded", || {
+        format!("{}\n", u8::from(narf_boot::kexec_state::kexec_loaded()))
+    });
+    kobject_add_attr(kernel, "kexec_crash_loaded", || {
+        format!(
+            "{}\n",
+            u8::from(narf_boot::kexec_state::kexec_crash_loaded())
+        )
+    });
     kobject_add_attr(kernel, "cpu_byteorder", cpu_byteorder);
     kobject_add_writable_attr(
         kernel,
@@ -139,6 +155,7 @@ pub(super) fn populate(kernel: &Arc<Kobject>) {
         int_text(gp_mode::normal_after_boot())
     });
     add_panic_params();
+    add_console_params();
     super::kernel_irq::populate(kernel);
     #[cfg(feature = "cgroup")]
     {

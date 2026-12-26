@@ -125,7 +125,7 @@ fn valid_name(name: &[u8]) -> Option<&str> {
 /// Geometry and callback a module registers a disk with.
 #[derive(Clone, Copy, Debug)]
 pub struct DiskSpec {
-    /// Bytes per logical block: a power of two in 512..=4096.
+    /// Bytes per logical block: a power of two in 512..=65536.
     pub lba_size: u32,
     /// Capacity in logical blocks.
     pub capacity: u64,
@@ -163,8 +163,7 @@ pub(crate) fn register_unchecked(owner: u64, token: u64, name: &[u8], spec: Disk
         flags,
         ..
     } = spec;
-    if !lba_size.is_power_of_two()
-        || !(512..=4096).contains(&lba_size)
+    if !narf_block::is_valid_block_size(lba_size)
         || capacity == 0
         || max_blocks == 0
         || u64::from(max_blocks) * u64::from(lba_size) > MAX_REQUEST_BYTES

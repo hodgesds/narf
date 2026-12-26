@@ -107,7 +107,7 @@ pub(crate) fn local_out(net_ns_id: u64, pkt: &[u8], mtu: u32) -> Out {
         Resolved::Drop => Out::Consumed,
         Resolved::States(xs) => {
             for seg in segments(pkt, mtu) {
-                send_through(&n, &xs, seg, true, 0);
+                send_through(&n, &xs, &fl, seg, true);
             }
             Out::Consumed
         }
@@ -131,7 +131,7 @@ pub(crate) fn forward(net_ns_id: u64, pkt: &[u8]) -> Out {
         Resolved::Pass => Out::Pass,
         Resolved::Drop => Out::Consumed,
         Resolved::States(xs) => {
-            send_through(&n, &xs, pkt.to_vec(), false, 0);
+            send_through(&n, &xs, &fl, pkt.to_vec(), false);
             Out::Consumed
         }
     }
@@ -216,20 +216,179 @@ pub(crate) fn resolve_for_test(n: &NetXfrm, fl: &Flow) -> Result<Vec<Arc<XfrmSta
     bundle(n, fl, 0)
 }
 
-/// `xfrm_get_saddr`: the address that packets to `daddr` leave from.
-fn get_saddr(net_ns_id: u64, daddr: &XAddr, family: u16) -> Option<XAddr> {
+/// What the packets of an SA are routed by, besides where they go
+/// (`struct xfrm_dst_lookup_params`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Way {
+    /// All 0 where it is not known.
+    pub(super) src: XAddr,
+    /// 0 is any device.
+    pub(super) oif: u32,
+    pub(super) mark: u32,
+    pub(super) tos: u8,
+    pub(super) proto: u8,
+    pub(super) sport: u16,
+    pub(super) dport: u16,
+}
+
+impl Way {
+    /// `xfrm_bundle_create`: the packet `pkt` of `fl` keeps its route in transport
+    /// mode. Each SA of `xs` in another mode looks one up for its own packets, and
+    /// they leave by that of the last.
+    pub(super) fn of(fl: &Flow, pkt: &[u8], xs: &[Arc<XfrmState>]) -> Self {
+        let has_ports = matches!(fl.proto, IPPROTO_TCP | IPPROTO_UDP | 33 | 132 | 136);
+        let (sport, dport) = if has_ports {
+            (fl.sport, fl.dport)
+        } else {
+            (0, 0)
+        };
+        let own = Self {
+            src: fl.saddr,
+            oif: u32::try_from(fl.oif).unwrap_or(0),
+            mark: fl.mark,
+            tos: if pkt[0] >> 4 == 4 {
+                pkt[1]
+            } else {
+                (pkt[0] << 4) | (pkt[1] >> 4)
+            },
+            proto: fl.proto,
+            sport,
+            dport,
+        };
+        let last = xs.iter().rev().find(|x| x.mode != XFRM_MODE_TRANSPORT);
+        last.map_or(own, |x| own.through(x))
+    }
+
+    /// `xfrm_dst_lookup`: that of the packets that `x` makes. They have the mark
+    /// that XFRMA_SET_MARK gives them (`xfrm_smark_get`), else none.
+    pub(super) fn through(self, x: &XfrmState) -> Self {
+        let (encap, smark) = {
+            let d = x.dynm.lock();
+            (d.encap, d.smark)
+        };
+        let (proto, sport, dport) = match encap {
+            Some(e) if e.encap_type == TCP_ENCAP_ESPINTCP => (IPPROTO_TCP, e.sport, e.dport),
+            Some(e) => (IPPROTO_UDP, e.sport, e.dport),
+            None => (x.proto, 0, 0),
+        };
+        let mark = if (smark.v | smark.m) == 0 {
+            0
+        } else {
+            (smark.v & smark.m) | (self.mark & !smark.m)
+        };
+        Self {
+            src: x.saddr,
+            mark,
+            proto,
+            sport,
+            dport,
+            ..self
+        }
+    }
+
+    fn by(&self) -> crate::route::RouteBy {
+        crate::route::RouteBy {
+            mark: self.mark,
+            uid: 0,
+            tos: self.tos,
+        }
+    }
+
+    /// `xfrm4_dst_lookup`, but for the device.
+    pub(super) fn flow4(&self, ns: u64, dst: [u8; 4]) -> crate::route::Flow4<'static> {
+        let sent = crate::route::SocketFlow {
+            by: self.by(),
+            src: v4(&self.src),
+            proto: self.proto,
+            sport: self.sport,
+            dport: self.dport,
+        };
+        crate::route::Flow4::sent(ns, dst, &sent)
+    }
+
+    fn egress4(&self, ns: u64, dst: [u8; 4]) -> Option<crate::iface::Ipv4Egress> {
+        crate::iface::ethernet_route_for(self.flow4(ns, dst), self.oif).ok()
+    }
+
+    /// `xfrm6_dst_lookup`: the device and the neighbour that packets to `dst` go
+    /// to.
+    #[inline(never)]
+    pub(super) fn egress6(
+        &self,
+        ns: u64,
+        dst: &XAddr,
+    ) -> Option<(crate::iface::NetIfaceSnapshot, XAddr)> {
+        use crate::ipv6::route::{lookup_flow_in, Flow6, NextHop};
+        let flow = Flow6 {
+            by: self.by(),
+            src: self.src,
+            proto: self.proto,
+            sport: self.sport,
+            dport: self.dport,
+            ..Flow6::default()
+        };
+        let bound = match self.oif {
+            0 => None,
+            oif => Some(crate::iface::by_index_in(ns, oif)?.name),
+        };
+        let (name, nexthop) = match lookup_flow_in(ns, dst, bound.as_deref(), &flow) {
+            NextHop::Direct(name) => (name, *dst),
+            NextHop::Gateway { iface, gateway } => (iface, gateway),
+            NextHop::Unreachable => return None,
+        };
+        // RT6_LOOKUP_F_IFACE (`ip6_route_output_flags`).
+        if self.src == [0; 16] && bound.is_some_and(|bound| bound != name) {
+            return None;
+        }
+        Some((crate::iface::lookup_in(ns, &name)?, nexthop))
+    }
+
+    /// The device that packets to `daddr` leave by (`dst->dev` of the bundle).
+    #[inline(never)]
+    pub(super) fn dev(
+        &self,
+        ns: u64,
+        daddr: &XAddr,
+        family: u16,
+    ) -> Option<crate::iface::NetIfaceSnapshot> {
+        if family == AF_INET {
+            let dst = v4(daddr);
+            if crate::iface::is_local_addr_in(ns, dst) {
+                return crate::iface::lookup_in(ns, "lo");
+            }
+            return self.egress4(ns, dst).map(|route| route.dev);
+        }
+        if crate::ipv6::addrs::is_local_in(ns, daddr) {
+            return crate::iface::lookup_in(ns, "lo");
+        }
+        self.egress6(ns, daddr).map(|(dev, _)| dev)
+    }
+}
+
+/// `xfrm_get_saddr`: the address that packets to `daddr` leave from, out of the
+/// device `oif` unless that is 0.
+fn get_saddr(net_ns_id: u64, oif: u32, daddr: &XAddr, family: u16) -> Option<XAddr> {
+    let way = Way {
+        oif,
+        ..Way::default()
+    };
     if family == AF_INET {
         let dst = v4(daddr);
         if crate::iface::is_local_addr_in(net_ns_id, dst) {
             return Some(*daddr);
         }
-        let route = crate::route::route_lookup_in(net_ns_id, crate::ipv4::Ipv4Addr(dst))?;
-        return Some(a4(route.src.0)).filter(|src| !addr_any(src, AF_INET));
+        let src = if oif == 0 {
+            let route = crate::route::route_lookup_in(net_ns_id, crate::ipv4::Ipv4Addr(dst))?;
+            route.src.0
+        } else {
+            way.egress4(net_ns_id, dst)?.src
+        };
+        return Some(a4(src)).filter(|src| !addr_any(src, AF_INET));
     }
     if crate::ipv6::addrs::is_local_in(net_ns_id, daddr) {
         return Some(*daddr);
     }
-    let dev = super::device::route_dev(net_ns_id, family, daddr)?;
+    let (dev, _) = way.egress6(net_ns_id, daddr)?;
     crate::ipv6::addrs::pick_source_in(net_ns_id, &dev.name, daddr)
 }
 
@@ -248,7 +407,8 @@ fn resolve_one(
             remote = t.id.daddr;
             local = t.saddr;
             if addr_any(&local, t.encap_family) {
-                local = get_saddr(n.net_ns_id, &remote, t.encap_family).ok_or(())?;
+                let oif = u32::try_from(fl.oif).unwrap_or(0);
+                local = get_saddr(n.net_ns_id, oif, &remote, t.encap_family).ok_or(())?;
             }
         }
         match n.state_find(&remote, &local, fl, t, pol, fl.family, pol.if_id) {
@@ -354,22 +514,23 @@ fn fix_l4_csum(pkt: &mut [u8]) {
     pkt[off + at..off + at + 2].copy_from_slice(&c.to_be_bytes());
 }
 
-/// Transmit the packet `pkt` an xfrm interface routed (`dst_output` of
-/// [`bundle`]'s result, the outer IPv4 route bound to `oif` when it is
-/// nonzero): `false` when it was not sent.
-pub(crate) fn send_bundle(n: &NetXfrm, xs: &[Arc<XfrmState>], pkt: Vec<u8>, oif: u32) -> bool {
-    send_through(n, xs, pkt, false, oif)
+/// Transmit the packet `pkt` of `fl` an xfrm interface routed (`dst_output` of
+/// [`bundle`]'s result, the outer route bound to `fl.oif` when it is nonzero):
+/// `false` when it was not sent.
+pub(crate) fn send_bundle(n: &NetXfrm, xs: &[Arc<XfrmState>], fl: &Flow, pkt: Vec<u8>) -> bool {
+    send_through(n, xs, fl, pkt, false)
 }
 
-/// Apply `xs` in order to `pkt` and transmit the result: `false` when it
-/// was dropped.
+/// Apply `xs` in order to `pkt`, which is of `fl`, and transmit the result:
+/// `false` when it was dropped.
 fn send_through(
     n: &NetXfrm,
     xs: &[Arc<XfrmState>],
+    fl: &Flow,
     mut pkt: Vec<u8>,
     local: bool,
-    oif: u32,
 ) -> bool {
+    let way = Way::of(fl, &pkt, xs);
     fix_l4_csum(&mut pkt);
     let inner_df = pkt[0] >> 4 == 4 && pkt[6] & 0x40 != 0;
     let inner_len = pkt.len();
@@ -378,7 +539,8 @@ fn send_through(
     // device the packet leaves through (`xfrm_dev_offload_ok`).
     if let [x] = xs {
         if let Some(xso) = x.offload().filter(|o| o.dir == XFRM_DEV_OFFLOAD_OUT) {
-            let ok = egress_dev(n.net_ns_id, x, oif)
+            let ok = way
+                .dev(n.net_ns_id, &x.daddr, x.family)
                 .is_some_and(|d| super::device::offload_ok(x, &xso, &pkt, &d, d.mtu));
             if xso.is_packet() {
                 // LINUX-GAP: the clear packet is routed in its own family,
@@ -401,7 +563,7 @@ fn send_through(
                     inner_df,
                     inner_len,
                     inner.as_deref(),
-                    oif,
+                    &way,
                     Some(&hw),
                 );
             }
@@ -425,7 +587,7 @@ fn send_through(
                         inner_df,
                         inner_len,
                         inner.as_deref(),
-                        oif,
+                        &way,
                         Some(&hw),
                     );
                 }
@@ -455,7 +617,7 @@ fn send_through(
         inner_df,
         inner_len,
         inner.as_deref(),
-        oif,
+        &way,
         None,
     )
 }
@@ -472,27 +634,14 @@ struct HwTx {
 /// The `xfrm_offload` of a packet for the SA bound as `xso`.
 fn tx_offload(xso: &DevOffload, esp: Option<&HwEsp>) -> XfrmTxOffload {
     XfrmTxOffload {
-        // A bound device's ifindex is never 0; `MAX` would name no device
-        // (the packet is then encrypted in software or dropped).
-        ifindex: NonZeroU32::new(xso.ifindex).unwrap_or(NonZeroU32::MAX),
+        // A bound device is never 0; `MAX` would name none (the packet is then
+        // encrypted in software or dropped).
+        dev: NonZeroU32::new(xso.dev.raw()).unwrap_or(NonZeroU32::MAX),
         handle: xso.handle,
         esp_offset: esp.map_or(0, |e| e.esp_offset as u16),
         proto: esp.map_or(0, |e| e.proto),
         ty: xso.ty,
     }
-}
-
-/// The device the outer packet of SA `x` leaves through (`xfrm_dst_path(dst)->dev`),
-/// as [`xmit`] routes it.
-fn egress_dev(ns: u64, x: &XfrmState, oif: u32) -> Option<crate::iface::NetIfaceSnapshot> {
-    if x.family != AF_INET {
-        return super::device::route_dev(ns, x.family, &x.daddr);
-    }
-    let d = [x.daddr[0], x.daddr[1], x.daddr[2], x.daddr[3]];
-    if crate::iface::is_local_addr_in(ns, d) {
-        return crate::iface::lookup_in(ns, "lo");
-    }
-    crate::iface::ethernet_route_in(ns, d, oif).map(|r| r.dev)
 }
 
 /// The transport-mode split of `pkt`: the IP headers that stay in front
@@ -668,7 +817,9 @@ fn output_x(x: &XfrmState, pkt: Vec<u8>, hw: bool) -> Result<(Vec<u8>, Option<Hw
                 return Err(Mib::OutStateProtoError);
             }
             let tfclen = if x.tfcpad != 0 && x.mode == XFRM_MODE_TUNNEL {
-                let mtu = route_mtu(x.net_ns_id, &x.daddr, x.family).unwrap_or(1500) as usize;
+                let way = Way::default().through(x);
+                let dev = way.dev(x.net_ns_id, &x.daddr, x.family);
+                let mtu = dev.map_or(1500, |dev| dev.mtu) as usize;
                 let encap_len = match encap {
                     Some(e) if e.encap_type == TCP_ENCAP_ESPINTCP => 2,
                     Some(_) => 8,
@@ -772,25 +923,11 @@ fn output_x(x: &XfrmState, pkt: Vec<u8>, hw: bool) -> Result<(Vec<u8>, Option<Hw
     Ok((out, hw_esp))
 }
 
-fn route_mtu(net_ns_id: u64, dst: &XAddr, family: u16) -> Option<u32> {
-    if family == AF_INET {
-        let d = [dst[0], dst[1], dst[2], dst[3]];
-        return crate::iface::ethernet_route_in(net_ns_id, d, 0).map(|r| r.dev.mtu);
-    }
-    let name = match crate::ipv6::route::lookup_in(net_ns_id, dst, None) {
-        crate::ipv6::route::NextHop::Direct(i) => i,
-        crate::ipv6::route::NextHop::Gateway { iface, .. } => iface,
-        crate::ipv6::route::NextHop::Unreachable => return None,
-    };
-    crate::iface::lookup_in(net_ns_id, &name).map(|d| d.mtu)
-}
-
 /// Transmit a transformed packet (`xfrm_output_resume` → `dst_output`).
 /// `local`: generated here, so an IPv4 packet over the MTU is fragmented
 /// even with DF set; a forwarded tunnel-mode packet with DF answers with
-/// "fragmentation needed" (`xfrm4_tunnel_check_size`). `oif` binds the
-/// outer IPv4 route to a device (an xfrm interface's `link`; 0: any).
-/// Returns `false` when the packet was dropped.
+/// "fragmentation needed" (`xfrm4_tunnel_check_size`). `way` is what the
+/// outer route is looked up by. Returns `false` when the packet was dropped.
 /// `hw`: the packet is for the device of an offloaded SA (it carries
 /// [`crate::TxMeta::xfrm`]; a fragment of it is never sent).
 #[allow(clippy::too_many_arguments)]
@@ -801,7 +938,7 @@ fn xmit(
     inner_df: bool,
     inner_len: usize,
     inner: Option<&[u8]>,
-    oif: u32,
+    way: &Way,
     hw: Option<&HwTx>,
 ) -> bool {
     let ns = n.net_ns_id;
@@ -822,7 +959,7 @@ fn xmit(
                 src: dst,
             })
         } else {
-            crate::iface::ethernet_route_in(ns, dst, oif)
+            way.egress4(ns, dst)
         };
         let Some(route) = route else {
             n.inc(Mib::OutError);
@@ -908,31 +1045,23 @@ fn xmit(
         }
         return true;
     }
-    let (name, nexthop) = match crate::ipv6::route::lookup_in(ns, &dst, None) {
-        crate::ipv6::route::NextHop::Direct(i) => (i, dst),
-        crate::ipv6::route::NextHop::Gateway { iface, gateway } => (iface, gateway),
-        crate::ipv6::route::NextHop::Unreachable => {
-            n.inc(Mib::OutError);
-            return false;
-        }
-    };
-    let Some(dev) = crate::iface::lookup_in(ns, &name) else {
+    let Some((dev, nexthop)) = way.egress6(ns, &dst) else {
         n.inc(Mib::OutError);
         return false;
     };
-    if !passes(&name, &pkt) {
+    if !passes(&dev.name, &pkt) {
         return false;
     }
     if pkt.len() > dev.mtu as usize {
         n.inc(Mib::OutError);
         return false;
     }
-    let Some(mac) = crate::ipv6::ndp::neigh_lookup_in(ns, &name, &nexthop) else {
+    let Some(mac) = crate::ipv6::ndp::neigh_lookup_in(ns, &dev.name, &nexthop) else {
         // Resolve for the next packet; this one is lost, as with an
         // unresolved neighbour on Linux's full arp_queue.
         let mut src = [0u8; 16];
         src.copy_from_slice(&pkt[8..24]);
-        crate::ipv6_stack::start_neighbor_resolution(ns, &name, src, nexthop);
+        crate::ipv6_stack::start_neighbor_resolution(ns, &dev.name, src, nexthop);
         n.inc(Mib::OutError);
         return false;
     };
@@ -999,7 +1128,8 @@ pub(crate) fn nat_keepalive(n: &NetXfrm, x: &XfrmState, now: u64) {
         let c = l4_csum(&pkt, IPPROTO_UDP, &pkt[hl..]);
         pkt[hl + 6..hl + 8].copy_from_slice(&c.to_be_bytes());
     }
-    xmit(n, pkt, true, false, 0, None, 0, None);
+    let way = Way::default().through(x);
+    xmit(n, pkt, true, false, 0, None, &way, None);
 }
 
 /// [`local_out`] for an IPv6 packet the transmit path holds as parts

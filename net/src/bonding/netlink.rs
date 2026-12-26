@@ -13,8 +13,8 @@ use alloc::vec::Vec;
 use super::main::bond_sync_rx_mode;
 use super::options::{bond_opt_set, Input, Opt};
 use super::{
-    ad, arp, bond_by_name, bond_of_ifindex, valid_ether_addr, BondDev, BOND_MODE_8023AD,
-    EADDRNOTAVAIL, EINVAL, ENODEV, ERANGE,
+    ad, arp, bond_by_name, bond_of_uid, valid_ether_addr, BondDev, BOND_MODE_8023AD, EADDRNOTAVAIL,
+    EINVAL, ENODEV, ERANGE,
 };
 use crate::iface;
 use crate::netlink_route::link_ops::{self, LinkReq};
@@ -180,16 +180,17 @@ fn changelink(bond: &Arc<BondDev>, tb: &Tb<'_>) -> Result<(), i32> {
     };
     // `__dev_get_by_index(dev_net(bond_dev), ifindex)->name`.
     let ns = bond.dev().map_or(0, |d| d.net_ns_id);
-    let name_of = |ifindex: u64| iface::by_index_in(ns, ifindex as u32).map(|d| d.name);
+    let name_of = |ifindex: u64| iface::by_index_in(ns, ifindex as u32).map(|d| d.ifname);
 
     set(Opt::Mode, u8_of(IFLA_BOND_MODE))?;
     if let Some(ifindex) = u32_of(IFLA_BOND_ACTIVE_SLAVE) {
         let name = if ifindex == 0 {
-            alloc::string::String::new()
+            None
         } else {
-            name_of(ifindex).ok_or(ENODEV)?
+            Some(name_of(ifindex).ok_or(ENODEV)?)
         };
-        bond_opt_set(bond, Opt::ActiveSlave, Input::Str(&name))?;
+        let name = name.as_deref().unwrap_or("");
+        bond_opt_set(bond, Opt::ActiveSlave, Input::Str(name))?;
     }
     let miimon = u32_of(IFLA_BOND_MIIMON);
     set(Opt::Miimon, miimon)?;
@@ -244,8 +245,9 @@ fn changelink(bond: &Arc<BondDev>, tb: &Tb<'_>) -> Result<(), i32> {
     set(Opt::ArpValidate, arp_validate)?;
     set(Opt::ArpAllTargets, u32_of(IFLA_BOND_ARP_ALL_TARGETS))?;
     if let Some(ifindex) = u32_of(IFLA_BOND_PRIMARY) {
-        let name = name_of(ifindex).unwrap_or_default();
-        bond_opt_set(bond, Opt::Primary, Input::Str(&name))?;
+        let name = name_of(ifindex);
+        let name = name.as_deref().unwrap_or("");
+        bond_opt_set(bond, Opt::Primary, Input::Str(name))?;
     }
     set(Opt::PrimaryReselect, u8_of(IFLA_BOND_PRIMARY_RESELECT))?;
     set(Opt::FailOverMac, u8_of(IFLA_BOND_FAIL_OVER_MAC))?;
@@ -292,7 +294,7 @@ pub(super) fn bond_slave_changelink(bond: &str, slave: &str, raw: &[u8]) -> Resu
     })?;
     let _rtnl = rtnl_lock();
     let bond = bond_by_name(bond).ok_or(ENODEV)?;
-    let ifindex = iface::ifindex_of(slave).ok_or(ENODEV)?;
+    let uid = iface::uid_of(slave).ok_or(ENODEV)?;
     if let Some(queue) = tb.get(&IFLA_BOND_SLAVE_QUEUE_ID) {
         // "queue_id option setting expects slave_name:queue_id".
         let text = alloc::format!("{slave}:{}\n", number(queue));
@@ -303,7 +305,7 @@ pub(super) fn bond_slave_changelink(bond: &str, slave: &str, raw: &[u8]) -> Resu
         (IFLA_BOND_SLAVE_ACTOR_PORT_PRIO, Opt::ActorPortPrio),
     ] {
         if let Some(value) = tb.get(&kind) {
-            bond_opt_set(&bond, opt, Input::Slave(ifindex, number(value) as u32))?;
+            bond_opt_set(&bond, opt, Input::Slave(uid, number(value) as u32))?;
         }
     }
     Ok(())
@@ -349,9 +351,11 @@ pub(super) fn bond_fill_info(name: &str) -> Option<Vec<u8>> {
         let aggregator = ad::active_agg_info(&s.slaves);
         (s.params.clone(), s.curr_active, s.primary, aggregator)
     };
+    let active = link_ops::iflink_of(Some(active));
+    let primary = link_ops::iflink_of(Some(primary));
     let mut out = Vec::new();
     put_u8(&mut out, IFLA_BOND_MODE, p.mode);
-    if p.uses_primary() && active != 0 {
+    if let Some(active) = active.filter(|_| p.uses_primary()) {
         put_u32(&mut out, IFLA_BOND_ACTIVE_SLAVE, active);
     }
     for (kind, val) in [
@@ -368,7 +372,7 @@ pub(super) fn bond_fill_info(name: &str) -> Option<Vec<u8>> {
     put_u32(&mut out, IFLA_BOND_ARP_VALIDATE, p.arp_validate);
     put_u32(&mut out, IFLA_BOND_ARP_ALL_TARGETS, p.arp_all_targets);
     put_targets(&mut out, IFLA_BOND_NS_IP6_TARGET, &p.ns_targets);
-    if primary != 0 {
+    if let Some(primary) = primary {
         put_u32(&mut out, IFLA_BOND_PRIMARY, primary);
     }
     put_u8(&mut out, IFLA_BOND_PRIMARY_RESELECT, p.primary_reselect);
@@ -421,10 +425,10 @@ pub(super) fn bond_fill_info(name: &str) -> Option<Vec<u8>> {
 /// `bond_fill_slave_info`: the `IFLA_INFO_SLAVE_DATA` attributes.
 pub(super) fn bond_fill_slave_info(bond: &str, slave: &str) -> Option<Vec<u8>> {
     let bond = bond_by_name(bond)?;
-    let ifindex = iface::ifindex_of(slave)?;
+    let uid = iface::uid_of(slave)?;
     let (sl, ad, aggregator) = {
         let s = bond.state.lock();
-        let sl = s.slave(ifindex)?;
+        let sl = s.slave(uid)?;
         let ad = s.params.mode == BOND_MODE_8023AD;
         (sl.clone(), ad, ad::aggregator_id(&s.slaves, sl))
     };
@@ -468,7 +472,7 @@ pub(super) fn bond_fill_linkxstats(dev: &str, slave: bool) -> Option<Vec<u8>> {
     const LINK_XSTATS_TYPE_BOND: u16 = 2;
     const BOND_XSTATS_3AD: u16 = 1;
     let bond = if slave {
-        bond_of_ifindex(iface::ifindex_of(dev)?)?
+        bond_of_uid(iface::uid_of(dev)?)?
     } else {
         bond_by_name(dev)?
     };

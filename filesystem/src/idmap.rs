@@ -41,8 +41,8 @@ use crate::{
     FileOps, FileType, FsDqBlk, FsDqInfo, FsError, FsFuture, FsInstance, FsIoctlReply,
     FsMappingRange, FsQuotaInherit, FsStat, FsStatx, InodeAttrs, InodeKey, InstallFdError,
     IoctlContext, MessageOps, MmapBacking, MmapLifetime, MmapVmFlags, ModeCheck, NewDirAttrs,
-    OpenedFile, PrivatePfnMap, QuotaKind, ReadOptions, ReaddirEntry, RemoteMm, ReservedFd, Stat,
-    UserIo, WallNs,
+    NewTimes, OpenedFile, PrivatePfnMap, QuotaKind, ReadOptions, ReaddirEntry, RemoteMm,
+    ReservedFd, Stat, StatSync, UserIo, WallNs,
 };
 
 /// `INVALID_UID` / `INVALID_GID`: the owner of an inode whose own id has no
@@ -339,8 +339,16 @@ impl DirOps for IdmappedDir {
         self.inner.mode_check()
     }
 
+    fn dir_attrs_due(&self, mask: u32, sync: StatSync) -> bool {
+        self.inner.dir_attrs_due(mask, sync)
+    }
+
     fn refresh_mode<'a>(&'a self) -> FsFuture<'a, ()> {
         self.inner.refresh_mode()
+    }
+
+    fn dir_allow_utime(&self) -> u16 {
+        self.inner.dir_allow_utime()
     }
 
     fn dir_access<'a>(&'a self, mask: u32, real_ids: bool) -> FsFuture<'a, ()> {
@@ -451,6 +459,13 @@ impl DirOps for IdmappedDir {
         Box::pin(async move {
             self.map.check_owned(self.inner.dir_owners())?;
             self.inner.set_dir_times_async(atime_ns, mtime_ns).await
+        })
+    }
+
+    fn set_new_dir_times<'a>(&'a self, times: NewTimes) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            self.map.check_owned(self.inner.dir_owners())?;
+            self.inner.set_new_dir_times(times).await
         })
     }
 
@@ -637,6 +652,20 @@ impl DirOps for IdmappedDir {
 
     fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move { Ok(self.file(self.inner.symlink(name, target).await?)) })
+    }
+
+    fn symlink_with_owner<'a>(
+        &'a self,
+        name: &'a str,
+        target: &'a str,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        Box::pin(async move {
+            let (uid, gid) = self.map.owners_from(uid, gid)?;
+            let made = self.inner.symlink_with_owner(name, target, uid, gid);
+            Ok(self.file(made.await?))
+        })
     }
 
     fn rename<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> FsFuture<'a, ()> {
@@ -866,6 +895,25 @@ impl FileOps for IdmappedFile {
         })
     }
 
+    fn set_new_times<'a>(&'a self, times: NewTimes) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            self.map.check_owned(self.inner.owners())?;
+            self.inner.set_new_times(times).await
+        })
+    }
+
+    fn attrs_due(&self, mask: u32, sync: StatSync) -> bool {
+        self.inner.attrs_due(mask, sync)
+    }
+
+    fn refresh_attrs<'a>(&'a self) -> FsFuture<'a, ()> {
+        self.inner.refresh_attrs()
+    }
+
+    fn allow_utime(&self) -> u16 {
+        self.inner.allow_utime()
+    }
+
     fn ino(&self) -> u64 {
         self.inner.ino()
     }
@@ -1041,6 +1089,10 @@ impl FileOps for IdmappedFile {
         self.inner.seek(offset, whence)
     }
 
+    fn seek_end<'a>(&'a self) -> FsFuture<'a, u64> {
+        self.inner.seek_end()
+    }
+
     fn llseek(&self, offset: i64, whence: u32) -> Option<Result<u64, i64>> {
         self.inner.llseek(offset, whence)
     }
@@ -1071,6 +1123,10 @@ impl FileOps for IdmappedFile {
 
     fn swap_device(&self) -> Option<Arc<dyn narf_block::BlockDeviceSync>> {
         self.inner.swap_device()
+    }
+
+    fn block_limits(&self) -> Option<crate::block_node::BlockLimits> {
+        self.inner.block_limits()
     }
 
     fn pin_blocks<'a>(&'a self) -> FsFuture<'a, ()> {
@@ -1722,6 +1778,9 @@ impl FsInstance for IdmappedFs {
 
     fn root_parent_ino<'a>(&'a self) -> FsFuture<'a, u64> {
         self.inner.root_parent_ino()
+    }
+    fn root_parent<'a>(&'a self) -> FsFuture<'a, Arc<dyn DirOps>> {
+        self.inner.root_parent()
     }
 
     fn statfs<'a>(&'a self) -> FsFuture<'a, FsStat> {

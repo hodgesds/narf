@@ -1525,7 +1525,7 @@ fn install_boxed_policy(policy: Box<dyn Scheduler>) -> Result<(), SchedulerError
 /// `scheduler/specification/scheduling-policies.md` §6). Unknown names are
 /// refused with [`SchedulerError::UnknownPolicy`] before any state changes.
 ///
-/// This deliberately does NOT mint a fresh `Cap::bootstrap()` per call:
+/// This deliberately does NOT mint a fresh `Cap::bootstrap_with` per call:
 /// each mint consumes a fresh object-table entry
 /// (`capabilities/src/object_table.rs::register`, which panics on
 /// exhaustion), so a write loop could panic the kernel. Instead the swap

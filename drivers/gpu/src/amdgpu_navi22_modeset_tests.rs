@@ -134,7 +134,15 @@ fn run<T>(f: impl Future<Output = T>) -> T {
 }
 fn pipeline(bench: &Bench, connector: Connector, route: Route) -> Pipeline {
     // SAFETY: the bench's model owns every register the pipeline reaches.
-    unsafe { Pipeline::new(&bench.gpu, Cap::bootstrap(), connector, route) }.unwrap()
+    unsafe {
+        Pipeline::new(
+            &bench.gpu,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            connector,
+            route,
+        )
+    }
+    .unwrap()
 }
 fn route(pipe: u8, stream: u8, signal: Signal, pll: u8) -> Route {
     Route {

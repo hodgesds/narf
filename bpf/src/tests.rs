@@ -68,9 +68,10 @@ unsafe impl narf_tracing::TypedProbe for OtherTypedTraceSample {
 /// `load`/`asm`/`diff_run` helpers the hand-written cases use — there is one
 /// comparison in this crate and the fuzzer goes through it.
 mod jit_fuzz;
+mod perf;
 mod sockmap;
 
-// Minted once, at first use, and cached — `Cap::bootstrap()` allocates an
+// Minted once, at first use, and cached — `Cap::bootstrap_with` allocates an
 // object-table slot per call, so calling it per test would leak a slot per
 // smoke run.
 fn load_cap() -> &'static Cap<BpfProgLoad, Grant> {
@@ -79,10 +80,10 @@ fn load_cap() -> &'static Cap<BpfProgLoad, Grant> {
         IrqSafeSpinLock::new(None);
     let mut g = SLOT.lock();
     if g.is_none() {
-        let c: &'static _ = alloc::boxed::Box::leak(alloc::boxed::Box::new(Cap::<
-            BpfProgLoad,
-            Grant,
-        >::bootstrap()));
+        let c: &'static _ = alloc::boxed::Box::leak(alloc::boxed::Box::new(
+            Cap::<BpfProgLoad, Grant>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
+        ));
         *g = Some(c);
     }
     g.expect("just installed")
@@ -274,12 +275,12 @@ fn load_xdp(
     load_xdp_with_maps(name, insns, alloc::vec::Vec::new())
 }
 
-/// An XDP program bound to device `ifindex` (`BPF_F_XDP_DEV_BOUND_ONLY`
+/// An XDP program bound to device `uid` (`BPF_F_XDP_DEV_BOUND_ONLY`
 /// with `prog_ifindex`).
 fn load_xdp_dev_bound(
     name: &str,
     insns: Vec<Insn>,
-    ifindex: u32,
+    uid: u32,
 ) -> Result<alloc::sync::Arc<BpfProg>, crate::prog::LoadError> {
     BpfProg::load_with_metadata(
         load_cap(),
@@ -293,7 +294,7 @@ fn load_xdp_dev_bound(
         },
         crate::prog::LoadMetadata {
             linux_prog_type: Some(crate::prog::BPF_PROG_TYPE_XDP),
-            xdp_dev_bound_ifindex: ifindex,
+            xdp_dev_bound_uid: uid,
             ..crate::prog::LoadMetadata::default()
         },
     )
@@ -1473,8 +1474,11 @@ fn smoke_bpf_probe_attach_fires() -> TestResult {
         return TestResult::Fail("load rejected the probe program");
     };
 
-    let attach_cap = Cap::<crate::prog::BpfAttach, Grant>::bootstrap();
-    let install_cap = Cap::<ProbeHandlerInstall, Grant>::bootstrap();
+    let attach_cap =
+        Cap::<crate::prog::BpfAttach, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
+    let install_cap = Cap::<ProbeHandlerInstall, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let probe_id = dispatch::reserve_probe_id();
 
     if crate::attach::attach_probe(&attach_cap, &install_cap, probe_id, prog.clone()).is_err() {
@@ -1540,8 +1544,11 @@ fn smoke_bpf_typed_probe_reads_declared_field() -> TestResult {
         return TestResult::Fail("typed program accepted a raw context execution");
     }
 
-    let attach_cap = Cap::<crate::prog::BpfAttach, Grant>::bootstrap();
-    let install_cap = Cap::<ProbeHandlerInstall, Grant>::bootstrap();
+    let attach_cap =
+        Cap::<crate::prog::BpfAttach, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
+    let install_cap = Cap::<ProbeHandlerInstall, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let probe_id = dispatch::reserve_probe_id();
     if crate::attach::attach_probe(&attach_cap, &install_cap, probe_id, prog.clone()).is_err() {
         return TestResult::Fail("typed attach failed");
@@ -1595,8 +1602,11 @@ fn smoke_bpf_typed_probe_direct_field_load_reads_bytes() -> TestResult {
         return TestResult::Fail("direct typed program accepted a raw context execution");
     }
 
-    let attach_cap = Cap::<crate::prog::BpfAttach, Grant>::bootstrap();
-    let install_cap = Cap::<ProbeHandlerInstall, Grant>::bootstrap();
+    let attach_cap =
+        Cap::<crate::prog::BpfAttach, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
+    let install_cap = Cap::<ProbeHandlerInstall, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let probe_id = dispatch::reserve_probe_id();
     if crate::attach::attach_probe(&attach_cap, &install_cap, probe_id, prog.clone()).is_err() {
         return TestResult::Fail("direct typed attach failed");
@@ -1667,8 +1677,11 @@ fn smoke_bpf_probe_attach_rejects_sleepable_program() -> TestResult {
     let Ok(prog) = load("sleepy", insns, Context::Sleepable) else {
         return TestResult::Fail("load rejected a sleepable program");
     };
-    let attach_cap = Cap::<crate::prog::BpfAttach, Grant>::bootstrap();
-    let install_cap = Cap::<ProbeHandlerInstall, Grant>::bootstrap();
+    let attach_cap =
+        Cap::<crate::prog::BpfAttach, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
+    let install_cap = Cap::<ProbeHandlerInstall, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let probe_id = dispatch::reserve_probe_id();
     // A probe site runs with IRQs masked, so it provides `Atomic` and only
     // `Atomic`. The mismatch is a type error at attach (spec §4.5).
@@ -4347,7 +4360,7 @@ use crate::map::{
     BpfMap, BpfMapCap, MapAttr, MapError, MapKind, BPF_ANY, BPF_EXIST, BPF_F_LOCK, BPF_NOEXIST,
 };
 
-/// Cached for the same reason [`load_cap`] is: `Cap::bootstrap()` allocates an
+/// Cached for the same reason [`load_cap`] is: `Cap::bootstrap_with` allocates an
 /// object-table slot per call.
 fn map_cap() -> &'static Cap<BpfMapCap, Grant> {
     use narf_lib::sync::IrqSafeSpinLock;
@@ -4355,8 +4368,10 @@ fn map_cap() -> &'static Cap<BpfMapCap, Grant> {
         IrqSafeSpinLock::new(None);
     let mut g = SLOT.lock();
     if g.is_none() {
-        let c: &'static _ =
-            alloc::boxed::Box::leak(alloc::boxed::Box::new(Cap::<BpfMapCap, Grant>::bootstrap()));
+        let c: &'static _ = alloc::boxed::Box::leak(alloc::boxed::Box::new(
+            Cap::<BpfMapCap, Grant>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
+        ));
         *g = Some(c);
     }
     g.expect("just installed")
@@ -4967,7 +4982,8 @@ fn smoke_bpf_map_create_needs_live_cap() -> TestResult {
     checked(|| {
         // Possession is not authority: the cap is checked live at every entry,
         // so a revoked one fails even though the caller still holds it.
-        let cap = Cap::<BpfMapCap, Grant>::bootstrap();
+        let cap = Cap::<BpfMapCap, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let attr = MapAttr {
             kind: MapKind::Array,
             key_size: 4,
@@ -5022,7 +5038,7 @@ fn smoke_bpf_map_freeze_separates_syscall_and_program_writes() -> TestResult {
             return Err("freeze did not report an active syscall writer as Busy");
         }
         writer
-            .update(&key, &before, BPF_ANY)
+            .update(0, &key, &before, BPF_ANY)
             .map_err(|_| "admitted syscall writer could not update")?;
         drop(writer);
 
@@ -5347,6 +5363,80 @@ fn smoke_bpf_devmap_shape_and_lookup() -> TestResult {
     })
 }
 kernel_test_in!("bpf", smoke_bpf_devmap_shape_and_lookup);
+
+/// `dev_map_update_elem`: a number is one of the writer's network namespace, the slot
+/// keeps the device, and is empty once that is gone (`dev_map_notification`).
+/// `bpf_redirect` takes a number of the receiving device's namespace.
+fn smoke_bpf_redirects_go_to_devices_of_one_namespace() -> TestResult {
+    use narf_net::bypass::classifier::{XdpAction, XdpProgram};
+    use narf_net::iface::{by_index_in, NetIfaceSnapshot};
+    use narf_net::netlink_route::link_ops::{rtnl_link_ops_get, LinkReq};
+    const NET: u64 = 0x6465_766d;
+    /// A number that no device of the initial namespace has.
+    const NUMBER: u32 = 0x6465_766d;
+    let dummy = |name: &str| -> Result<NetIfaceSnapshot, &'static str> {
+        let ops = rtnl_link_ops_get("dummy").ok_or("no dummy kind")?;
+        let req = LinkReq {
+            ifname: Some(name),
+            net_ns_id: NET,
+            ifindex: NUMBER,
+            ..LinkReq::default()
+        };
+        (ops.newlink)(&req, None).map_err(|_| "no dummy")?;
+        by_index_in(NET, NUMBER).ok_or("the dummy is not found")
+    };
+    narf_net::create_network_namespace(NET);
+    let result = checked(|| {
+        let dev = dummy("bpfdevm0")?;
+        let m = mk(MapKind::DevMap, 4, 4, 4).map_err(|_| "DevMap create failed")?;
+        let write = m.begin_sys_write().map_err(|_| "no writer")?;
+        let value = NUMBER.to_le_bytes();
+        if write.update(0, &k32(1), &value, BPF_ANY) != Err(MapError::Invalid) {
+            return Err("a number of another namespace was taken");
+        }
+        write
+            .update(NET, &k32(1), &value, BPF_ANY)
+            .map_err(|_| "a device of the namespace refused")?;
+        let mut out = [0u8; 4];
+        if m.devmap_lookup(1) != Some(dev.uid.port())
+            || m.ops().lookup(&k32(1), &mut out).is_err()
+            || out != value
+        {
+            return Err("the slot does not hold the device and its number");
+        }
+        let mut next = [0u8; 4];
+        if m.ops().next_key(Some(&k32(1)), &mut next).is_err() || next != k32(2) {
+            return Err("the key after 1 is not 2");
+        }
+
+        let redirect = asm(&[
+            mov_imm(1, NUMBER as i32),
+            mov_imm(2, 0),
+            call("bpf_redirect"),
+            EXIT,
+        ]);
+        let prog = load_xdp("xdp-redir-net", redirect).map_err(|_| "load rejected")?;
+        let xdp = crate::attach_xdp::BpfXdp::for_test(prog, &dev.name);
+        let port = dev.uid.port();
+        if xdp.run(&dev.name, &mut [0u8; 64]).0 != (XdpAction::Redirect { ifindex: port }) {
+            return Err("bpf_redirect does not name the device of the frame's namespace");
+        }
+
+        let ops = rtnl_link_ops_get("dummy").ok_or("no dummy kind")?;
+        ops.dellink.ok_or("no dellink")?(&dev.name).map_err(|_| "dellink refused")?;
+        let later = dummy("bpfdevm1")?;
+        if later.uid == dev.uid || m.devmap_lookup(1).is_some() {
+            return Err("a slot went on to the next device of the number");
+        }
+        if m.ops().lookup(&k32(1), &mut out) != Err(MapError::NotFound) {
+            return Err("an empty slot has a value");
+        }
+        Ok(())
+    });
+    narf_net::release_network_namespace(NET);
+    result
+}
+kernel_test_in!("bpf", smoke_bpf_redirects_go_to_devices_of_one_namespace);
 
 fn smoke_bpf_redirect_map_arms_target() -> TestResult {
     use crate::kfuncs::{clear_xdp_redirect_target, take_xdp_redirect_target, RedirectTarget};

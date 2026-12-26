@@ -32,7 +32,7 @@ fn hdr_of(msg: &[u8]) -> (u32, u16, u16, u32, u32) {
 
 /// Walk a message's rtattrs (starting after `ifhdr_len` bytes of fixed
 /// header) and return the payload of the first attribute of `want_type`.
-fn find_rtattr(msg: &[u8], ifhdr_len: usize, want_type: u16) -> Option<Vec<u8>> {
+pub(super) fn find_rtattr(msg: &[u8], ifhdr_len: usize, want_type: u16) -> Option<Vec<u8>> {
     let mut off = NLMSG_HDRLEN + ifhdr_len;
     let end = u32::from_le_bytes([msg[0], msg[1], msg[2], msg[3]]) as usize;
     while off + 4 <= end {
@@ -212,7 +212,7 @@ fn getroute_dump_has_loopback_and_terminates() -> narf_kernel_test::TestResult {
     // runs, so the loopback route is found by content, not position.
     let Some(lo) = msgs.iter().find(|m| {
         m.len() > NLMSG_HDRLEN + 12
-            && m[NLMSG_HDRLEN + 4] == crate::route::TABLE_LOCAL
+            && m[NLMSG_HDRLEN + 4] == crate::route::TABLE_LOCAL as u8
             && find_rtattr(m, 12, RTA_DST).as_deref() == Some(&[127, 0, 0, 0][..])
     }) else {
         return narf_kernel_test::TestResult::Fail("no 127.0.0.0/8 local route in the dump");
@@ -227,7 +227,7 @@ fn getroute_dump_has_loopback_and_terminates() -> narf_kernel_test::TestResult {
     // is AF_INET 127.0.0.0/8, local-table, host-scope, with oif=1.
     narf_kernel_test::kt_assert_eq!(lo[NLMSG_HDRLEN], AF_INET);
     narf_kernel_test::kt_assert_eq!(lo[NLMSG_HDRLEN + 1], 8);
-    narf_kernel_test::kt_assert_eq!(lo[NLMSG_HDRLEN + 4], crate::route::TABLE_LOCAL);
+    narf_kernel_test::kt_assert_eq!(lo[NLMSG_HDRLEN + 4], crate::route::TABLE_LOCAL as u8);
     narf_kernel_test::kt_assert_eq!(lo[NLMSG_HDRLEN + 6], crate::route::Scope::Host as u8);
     narf_kernel_test::kt_assert_eq!(lo[NLMSG_HDRLEN + 7], RTN_LOCAL);
     narf_kernel_test::kt_assert_eq!(
@@ -384,7 +384,7 @@ fn getroute_point_query_uses_longest_prefix_match() -> narf_kernel_test::TestRes
     }
 
     // `ip route get fibmatch`: RTM_F_FIB_MATCH asks for the FIB entry itself.
-    let mut body = vec![AF_INET, 32, 0, 0, crate::route::TABLE_MAIN, 0, 0, 0];
+    let mut body = vec![AF_INET, 32, 0, 0, crate::route::TABLE_MAIN as u8, 0, 0, 0];
     body.extend_from_slice(&0x2000u32.to_ne_bytes());
     push_rtattr(&mut body, RTA_DST, &[198, 18, 7, 99]);
     let request = frame_message(RTM_GETROUTE, NLM_F_REQUEST, 62, 8, &body);
@@ -433,19 +433,19 @@ narf_kernel_test::kernel_test_in!(
 fn getroute_dump_honors_table_filter() -> narf_kernel_test::TestResult {
     let mut body = [0u8; 12];
     body[0] = AF_INET;
-    body[4] = crate::route::TABLE_MAIN;
+    body[4] = crate::route::TABLE_MAIN as u8;
     let request = frame_message(RTM_GETROUTE, NLM_F_REQUEST | NLM_F_DUMP, 63, 0, &body);
     // `inet_dump_fib` applies rtm_table only under NETLINK_GET_STRICT_CHK
     // (`ip_valid_fib_dump_req`); a legacy dump ignores it and lets the caller
     // filter, as iproute2 does.
-    let replies = build_get_in(0, &request, true, false, true);
+    let replies = build_get_in(0, &request, true, false, None, true);
     narf_kernel_test::kt_assert_eq!(
         parse_hdr(replies.last().unwrap()).unwrap().msg_type,
         NLMSG_DONE
     );
     for reply in &replies[..replies.len() - 1] {
         narf_kernel_test::kt_assert_eq!(parse_hdr(reply).unwrap().msg_type, RTM_NEWROUTE);
-        narf_kernel_test::kt_assert_eq!(reply[NLMSG_HDRLEN + 4], crate::route::TABLE_MAIN);
+        narf_kernel_test::kt_assert_eq!(reply[NLMSG_HDRLEN + 4], crate::route::TABLE_MAIN as u8);
     }
     narf_kernel_test::TestResult::Pass
 }
@@ -483,7 +483,7 @@ fn getroute_dump_filters_by_the_routes_protocol() -> narf_kernel_test::TestResul
         body[0] = AF_INET;
         body[5] = protocol;
         let request = frame_message(RTM_GETROUTE, NLM_F_REQUEST | NLM_F_DUMP, 64, 0, &body);
-        build_get_in(0, &request, true, false, true)
+        build_get_in(0, &request, true, false, None, true)
             .into_iter()
             .filter(|m| {
                 parse_hdr(m).is_some_and(|h| h.msg_type == RTM_NEWROUTE)
@@ -748,7 +748,10 @@ fn ipv6_ra_and_requested_routes_keep_protocol_metric_and_pref() -> narf_kernel_t
     let now = narf_scheduler::narf_time::monotonic_ns();
     let _ = crate::ipv6::ndp::on_ra_in(0, name, router, &ra, now);
 
-    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap();
+    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap_with(
+        &crate::creator::creator(),
+    )
+    .expect("creator-gated mint (#1538)");
     let admin = crate::AdminHandle::new(cap, alloc::string::String::from(name));
     let prefix = [0x20, 1, 0x0d, 0xb8, 0, 0x45, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let mut body = vec![
@@ -756,7 +759,7 @@ fn ipv6_ra_and_requested_routes_keep_protocol_metric_and_pref() -> narf_kernel_t
         64,
         0,
         0,
-        crate::route::TABLE_MAIN,
+        crate::route::TABLE_MAIN as u8,
         RTPROT_RA,
         0,
         RTN_UNICAST,
@@ -846,7 +849,20 @@ fn ipv6_route_message_reports_gateway_and_oif() -> narf_kernel_test::TestResult 
         protocol: crate::ipv6::route::RTPROT_KERNEL,
         pref: crate::ipv6::route::PREF_MEDIUM,
     };
-    let msg = build_newroute_v6(&[(&route, 7)], 47, 0);
+    let node = Node6 {
+        table: crate::route::TABLE_MAIN,
+        kind: RTN_UNICAST,
+        rtm_flags: 0,
+        mtu: None,
+        hops: &[Hop6 {
+            route: &route,
+            ifindex: 7,
+            weight: 1,
+            flags: 0,
+        }],
+        packets: None,
+    };
+    let msg = build_route_v6(&node, 47, 0);
     narf_kernel_test::kt_assert_eq!(hdr_of(&msg).1, RTM_NEWROUTE);
     narf_kernel_test::kt_assert_eq!(msg[NLMSG_HDRLEN], AF_INET6);
     narf_kernel_test::kt_assert_eq!(
@@ -1009,34 +1025,33 @@ fn getneigh_dump_honors_ifindex_filter() -> narf_kernel_test::TestResult {
 }
 narf_kernel_test::kernel_test_in!("net/netlink_route", getneigh_dump_honors_ifindex_filter);
 
-fn getrule_dump_has_linux_default_ipv4_rules() -> narf_kernel_test::TestResult {
+fn getrule_dump_has_linux_default_rules() -> narf_kernel_test::TestResult {
     let msgs = build_dump(&req(RTM_GETRULE, 52, 9));
-    narf_kernel_test::kt_assert_eq!(msgs.len(), 4);
+    narf_kernel_test::kt_assert_eq!(msgs.len(), 6);
     let expected = [
-        (crate::route::TABLE_LOCAL, 0u32),
-        (crate::route::TABLE_MAIN, 32_766u32),
-        (crate::route::TABLE_DEFAULT, 32_767u32),
+        (AF_INET, crate::route::TABLE_LOCAL, 0u32),
+        (AF_INET, crate::route::TABLE_MAIN, 32_766u32),
+        (AF_INET, crate::route::TABLE_DEFAULT, 32_767u32),
+        (AF_INET6, crate::route::TABLE_LOCAL, 0u32),
+        (AF_INET6, crate::route::TABLE_MAIN, 32_766u32),
     ];
-    for (msg, (table, priority)) in msgs.iter().zip(expected) {
+    for (msg, (family, table, priority)) in msgs.iter().zip(expected) {
         narf_kernel_test::kt_assert_eq!(hdr_of(msg).1, RTM_NEWRULE);
-        narf_kernel_test::kt_assert_eq!(msg[NLMSG_HDRLEN], AF_INET);
-        narf_kernel_test::kt_assert_eq!(msg[NLMSG_HDRLEN + 4], table);
+        narf_kernel_test::kt_assert_eq!(msg[NLMSG_HDRLEN], family);
+        narf_kernel_test::kt_assert_eq!(u32::from(msg[NLMSG_HDRLEN + 4]), table);
         narf_kernel_test::kt_assert_eq!(
-            find_rtattr(msg, 12, FRA_PRIORITY).as_deref(),
-            Some(&priority.to_ne_bytes()[..])
+            find_rtattr(msg, 12, FRA_PRIORITY),
+            (priority != 0).then(|| priority.to_ne_bytes().to_vec())
         );
         narf_kernel_test::kt_assert_eq!(
             find_rtattr(msg, 12, FRA_TABLE).as_deref(),
-            Some(&(table as u32).to_ne_bytes()[..])
+            Some(&table.to_ne_bytes()[..])
         );
     }
     narf_kernel_test::kt_assert_eq!(hdr_of(msgs.last().unwrap()).1, NLMSG_DONE);
     narf_kernel_test::TestResult::Pass
 }
-narf_kernel_test::kernel_test_in!(
-    "net/netlink_route",
-    getrule_dump_has_linux_default_ipv4_rules
-);
+narf_kernel_test::kernel_test_in!("net/netlink_route", getrule_dump_has_linux_default_rules);
 
 fn getqdisc_reports_noqueue_for_loopback() -> narf_kernel_test::TestResult {
     // `tc_dump_qdisc` parses a full struct tcmsg; a shorter request is -EINVAL.
@@ -1290,7 +1305,10 @@ fn delegated_admin_can_set_mtu_but_unprivileged_socket_gets_eperm() -> narf_kern
     narf_kernel_test::kt_assert_eq!(capped_hdr.flags & NLM_F_ACK_TLVS, 0);
     narf_kernel_test::kt_assert_eq!(find_rtattr(&capped[0], 20, NLMSGERR_ATTR_MSG), None);
 
-    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap();
+    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap_with(
+        &crate::creator::creator(),
+    )
+    .expect("creator-gated mint (#1538)");
     let admin = crate::AdminHandle::new(cap, alloc::string::String::from(name));
     let allowed = build_replies_authorized(&request, Some(&admin)).unwrap();
     narf_kernel_test::kt_assert_eq!(
@@ -1337,7 +1355,10 @@ fn setlink_notification_reports_complete_post_mutation_link_state() -> narf_kern
     body.extend_from_slice(&IFF_UP.to_ne_bytes());
     let request = frame_message(RTM_SETLINK, NLM_F_REQUEST | NLM_F_ACK, 100, 42, &body);
 
-    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap();
+    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap_with(
+        &crate::creator::creator(),
+    )
+    .expect("creator-gated mint (#1538)");
     let admin = crate::AdminHandle::new(cap, alloc::string::String::from(name));
     let replies = build_replies_authorized(&request, Some(&admin)).unwrap();
     let notifications = successful_mutation_notifications_in(0, &request, &replies);
@@ -1425,7 +1446,10 @@ fn delegated_admin_can_add_and_delete_ipv4_route() -> narf_kernel_test::TestResu
     crate::iface::register(name, [0x02, 0, 0, 0, 2, 1], discard);
     crate::iface::set_link_state(name, true);
     let ifindex = crate::iface::ifindex_of(name).unwrap();
-    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap();
+    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap_with(
+        &crate::creator::creator(),
+    )
+    .expect("creator-gated mint (#1538)");
     let admin = crate::AdminHandle::new(cap, alloc::string::String::from(name));
 
     let route_request = |kind| {
@@ -1434,7 +1458,7 @@ fn delegated_admin_can_add_and_delete_ipv4_route() -> narf_kernel_test::TestResu
             24,
             0,
             0,
-            crate::route::TABLE_MAIN,
+            crate::route::TABLE_MAIN as u8,
             RTPROT_KERNEL,
             crate::route::Scope::Link as u8,
             RTN_UNICAST,
@@ -1517,7 +1541,10 @@ fn ipv4_noprefixroute_address_installs_no_prefix_route() -> narf_kernel_test::Te
     // `fib_add_ifaddr` gives only a device that is up a prefix route.
     crate::iface::set_link_state(name, true);
     let ifindex = crate::iface::ifindex_of(name).unwrap();
-    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap();
+    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap_with(
+        &crate::creator::creator(),
+    )
+    .expect("creator-gated mint (#1538)");
     let admin = crate::AdminHandle::new(cap, alloc::string::String::from(name));
     let addr = [10, 41, 3, 165];
     let net = crate::route::Ipv4Net {
@@ -1615,7 +1642,10 @@ fn delegated_admin_can_add_and_delete_ipv6_address_and_route() -> narf_kernel_te
     let name = "rtnl-v6-admin0";
     crate::iface::register(name, [0x02, 0, 0, 0, 6, 1], discard);
     let ifindex = crate::iface::ifindex_of(name).unwrap();
-    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap();
+    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap_with(
+        &crate::creator::creator(),
+    )
+    .expect("creator-gated mint (#1538)");
     let admin = crate::AdminHandle::new(cap, alloc::string::String::from(name));
     let addr = [0x20, 1, 0x0d, 0xb8, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
     let prefix = [0x20, 1, 0x0d, 0xb8, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -1654,7 +1684,7 @@ fn delegated_admin_can_add_and_delete_ipv6_address_and_route() -> narf_kernel_te
             64,
             0,
             0,
-            crate::route::TABLE_MAIN,
+            crate::route::TABLE_MAIN as u8,
             RTPROT_KERNEL,
             0,
             RTN_UNICAST,
@@ -1729,7 +1759,10 @@ fn ipv6_address_events_follow_duplicate_detection() -> narf_kernel_test::TestRes
     let name = "rtnl-v6-dad0";
     crate::iface::register(name, [0x02, 0, 0, 0, 6, 2], discard);
     let ifindex = crate::iface::ifindex_of(name).unwrap();
-    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap();
+    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap_with(
+        &crate::creator::creator(),
+    )
+    .expect("creator-gated mint (#1538)");
     let admin = crate::AdminHandle::new(cap, alloc::string::String::from(name));
     let addr = [0x20, 1, 0x0d, 0xb8, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
     let mut body = vec![AF_INET6, 64, 0, 0];
@@ -1822,7 +1855,10 @@ fn ipv6_address_used_at_once_is_announced() -> narf_kernel_test::TestResult {
     }
     set_all(Key::AcceptDad, accept_all);
     let ifindex = crate::iface::ifindex_of(name).unwrap();
-    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap();
+    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap_with(
+        &crate::creator::creator(),
+    )
+    .expect("creator-gated mint (#1538)");
     let admin = crate::AdminHandle::new(cap, alloc::string::String::from(name));
     let lasting = [0x20, 1, 0x0d, 0xb8, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7];
     let ask = |preferred: u32, valid: u32| {
@@ -1874,7 +1910,10 @@ fn delegated_admin_can_add_and_delete_ipv4_neighbor() -> narf_kernel_test::TestR
     let name = "rtnl-neigh-admin0";
     crate::iface::register(name, [0x02, 0, 0, 0, 3, 1], discard);
     let ifindex = crate::iface::ifindex_of(name).unwrap();
-    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap();
+    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap_with(
+        &crate::creator::creator(),
+    )
+    .expect("creator-gated mint (#1538)");
     let admin = crate::AdminHandle::new(cap, alloc::string::String::from(name));
 
     let neighbor_request = |kind| {
@@ -2237,6 +2276,7 @@ impl link_ops::LinkNets for NamedNets {
             link_ops::NetNsRef::Fd(1) => (NET_BY_FD, true),
             link_ops::NetNsRef::Pid(1) => (NET_BY_PID, true),
             link_ops::NetNsRef::Fd(2) => (NET_BY_PID, false),
+            link_ops::NetNsRef::Net(id) => (id, id != NET_BY_PID),
             link_ops::NetNsRef::Fd(_) => return Err(9),
             link_ops::NetNsRef::Pid(_) => return Err(ESRCH),
         };
@@ -2343,6 +2383,9 @@ fn link_requests_name_a_network_namespace() -> narf_kernel_test::TestResult {
         }
         if peer.mac != PEER_MAC || peer.mtu != 1400 || !peer.link_up {
             return Err("the peer's address, MTU or IFF_UP not applied");
+        }
+        if peer.name_assign_type != crate::iface::NET_NAME_USER {
+            return Err("the peer's name is not one that user space gave");
         }
         if crate::iface::lookup(DEV).is_none_or(|dev| dev.mtu == 1400 || dev.link_up) {
             return Err("the peer's attributes applied to the device");
@@ -2475,7 +2518,7 @@ narf_kernel_test::kernel_test_in!(
 );
 
 /// The answer to `request` from a socket of namespace `net_ns_id`.
-fn request_in(net_ns_id: u64, msg_type: u16, flags: u16, body: &[u8]) -> i32 {
+pub(super) fn request_in(net_ns_id: u64, msg_type: u16, flags: u16, body: &[u8]) -> i32 {
     let request = frame_message(msg_type, NLM_F_REQUEST | NLM_F_ACK | flags, 7, 0, body);
     let options = ReplyOptions {
         net_admin: true,
@@ -2527,7 +2570,7 @@ fn a_namespace_keeps_its_configuration_to_itself() -> narf_kernel_test::TestResu
                 len,
                 0,
                 0,
-                crate::route::TABLE_MAIN,
+                crate::route::TABLE_MAIN as u8,
                 4,
                 0,
                 1,
@@ -2575,7 +2618,7 @@ fn a_namespace_keeps_its_configuration_to_itself() -> narf_kernel_test::TestResu
 
         set_device_forwarding(DEV, true);
         crate::release_network_namespace(NET);
-        if crate::route::held_in(NET) != 0 || !crate::route::fib_rules_in(NET).is_empty() {
+        if crate::route::held_in(NET) != 0 || crate::route::fib_rules_in(NET).len() != 3 {
             return Err("routes or rules outlived their namespace");
         }
         if device_forwarding_value(DEV)
@@ -2603,6 +2646,8 @@ fn rule_and_table_requests_do_as_in_linux() -> narf_kernel_test::TestResult {
     const NET: u64 = 0x6e73_7275;
     const DEV: &str = "nsrule0";
     const EXCL: u16 = NLM_F_CREATE | NLM_F_EXCL;
+    /// A table whose number needs FRA_TABLE and RTA_TABLE.
+    const WIDE: u32 = 51_820;
     let rule = |table: u8, attrs: &[(u16, u32)]| {
         let mut body = vec![AF_INET, 0, 0, 0, table, 0, 0, 1, 0, 0, 0, 0];
         for (kind, value) in attrs {
@@ -2610,9 +2655,10 @@ fn rule_and_table_requests_do_as_in_linux() -> narf_kernel_test::TestResult {
         }
         body
     };
-    let rules = || -> Vec<(u32, u32, u8)> {
+    let rules = || -> Vec<(u32, u32, u32)> {
         crate::route::fib_rules_in(NET)
             .iter()
+            .filter(|r| r.protocol != RTPROT_KERNEL)
             .map(|r| (r.priority, r.mark, r.table))
             .collect()
     };
@@ -2628,13 +2674,14 @@ fn rule_and_table_requests_do_as_in_linux() -> narf_kernel_test::TestResult {
             return Err("a rule without a priority does not go ahead of the others");
         }
         let same = [(FRA_FWMARK, 3), (FRA_PRIORITY, 32_765)];
+        let wide = [(FRA_FWMARK, 9), (FRA_PRIORITY, 50), (FRA_TABLE, WIDE)];
         let answers = [
             request_in(NET, RTM_NEWRULE, EXCL, &rule(100, &same)),
             request_in(NET, RTM_NEWRULE, EXCL, &rule(100, &same)),
             request_in(NET, RTM_NEWRULE, EXCL, &rule(101, &same)),
-            request_in(NET, RTM_NEWRULE, EXCL, &rule(0, &[(FRA_TABLE, 256)])),
+            request_in(NET, RTM_NEWRULE, EXCL, &rule(0, &wide)),
         ];
-        if answers != [0, -EEXIST, 0, -EINVAL] {
+        if answers != [0, -EEXIST, 0, 0] {
             return Err("several rules of one priority, or the same one twice");
         }
         let answers = [
@@ -2642,22 +2689,15 @@ fn rule_and_table_requests_do_as_in_linux() -> narf_kernel_test::TestResult {
             request_in(NET, RTM_DELRULE, 0, &rule(0, &[(FRA_PRIORITY, 7)])),
             request_in(NET, RTM_DELRULE, 0, &rule(0, &[(FRA_PRIORITY, 32_765)])),
         ];
-        if answers != [0, -ENOENT, 0] || rules() != [(32_764, 2, 100), (32_765, 3, 101)] {
+        let left = [(50, 9, WIDE), (32_764, 2, 100), (32_765, 3, 101)];
+        if answers != [0, -ENOENT, 0] || rules() != left {
             return Err("a delete takes another rule than the first it names");
         }
-        // FRA_L3MDEV, FRA_IP_PROTO; a source of 24 bits; `not`.
+        // FRA_L3MDEV, and a source of 24 bits that the request does not give.
         let mut from = rule(100, &[(FRA_FWMARK, 4)]);
         from[2] = 24;
-        let mut not = rule(100, &[(FRA_FWMARK, 4)]);
-        not[8..12].copy_from_slice(&2u32.to_ne_bytes());
-        let others = [
-            rule(100, &[(FRA_FWMARK, 4), (19, 1)]),
-            rule(100, &[(FRA_FWMARK, 4), (22, 17)]),
-            from,
-            not,
-        ];
-        for body in others {
-            if request_in(NET, RTM_NEWRULE, EXCL, &body) != -EOPNOTSUPP {
+        for body in [rule(100, &[(FRA_FWMARK, 4), (19, 1)]), from] {
+            if request_in(NET, RTM_NEWRULE, EXCL, &body) != -EINVAL {
                 return Err("a rule for other packets than asked for was added");
             }
         }
@@ -2678,6 +2718,24 @@ fn rule_and_table_requests_do_as_in_linux() -> narf_kernel_test::TestResult {
             || crate::route::snapshot_in(NET).len() != 1
         {
             return Err("a route for table 0 is not in the main table");
+        }
+        push_rtattr(&mut body, RTA_TABLE, &WIDE.to_ne_bytes());
+        let added = request_in(NET, RTM_NEWROUTE, EXCL, &body);
+        let told = crate::route::alias_list_in(NET)
+            .iter()
+            .map(|alias| build_newroute(alias, oif, 0, 0))
+            .filter(|m| find_rtattr(m, 12, RTA_TABLE).as_deref() == Some(&WIDE.to_ne_bytes()[..]))
+            .map(|m| m[NLMSG_HDRLEN + 4])
+            .collect::<Vec<u8>>();
+        let to = crate::ipv4::Ipv4Addr([192, 0, 2, 7]);
+        let marked = crate::route::Flow4 {
+            mark: 9,
+            ..crate::route::Flow4::to(NET, to)
+        };
+        let taken = crate::route::lookup_raw(&marked).map(|alias| alias.route.table);
+        let gone = request_in(NET, RTM_DELROUTE, 0, &body);
+        if added != 0 || told != [252] || taken != Some(WIDE) || gone != 0 {
+            return Err("a route in a table above 255 is not added, told or deleted");
         }
         Ok(())
     })();
@@ -2717,7 +2775,7 @@ fn the_gateway_of_a_new_route_is_looked_up() -> narf_kernel_test::TestResult {
             AF_INET => (8, vec![10, 0, 0, 0]),
             _ => (48, v6(9, 0).to_vec()),
         };
-        let mut body = vec![family, len, 0, 0, crate::route::TABLE_MAIN, 4, 0, 1];
+        let mut body = vec![family, len, 0, 0, crate::route::TABLE_MAIN as u8, 4, 0, 1];
         body.extend_from_slice(&flags.to_ne_bytes());
         push_rtattr(&mut body, RTA_DST, &dst);
         if let Some(gateway) = gateway {
@@ -2878,7 +2936,7 @@ fn an_address_with_a_peer_leads_to_the_peer() -> narf_kernel_test::TestResult {
             push_rtattr(&mut body, IFA_ADDRESS, peer);
             body
         };
-        let mut default = vec![AF_INET, 0, 0, 0, crate::route::TABLE_MAIN, 4, 0, 1];
+        let mut default = vec![AF_INET, 0, 0, 0, crate::route::TABLE_MAIN as u8, 4, 0, 1];
         default.extend_from_slice(&0u32.to_ne_bytes());
         push_rtattr(&mut default, RTA_GATEWAY, &PEER);
         push_rtattr(&mut default, RTA_OIF, &oif.to_ne_bytes());
@@ -2967,3 +3025,120 @@ narf_kernel_test::kernel_test_in!(
     "net/netlink_route",
     devices_of_the_initial_namespace_come_first
 );
+
+/// `do_setlink`: a name with an ifindex is the device's new one, and the change is
+/// an `RTM_NEWLINK`; a name without one finds the device. A move to a namespace
+/// where the name is taken needs another name.
+fn setlink_renames_and_moves_with_a_name() -> narf_kernel_test::TestResult {
+    fn discard(_: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
+        Ok(())
+    }
+    static SEEN: narf_lib::sync::IrqSafeSpinLock<Vec<Vec<u8>>> =
+        narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+    fn capture(net_ns_id: u64, group_mask: u32, message: &[u8]) {
+        if net_ns_id == 0 && group_mask == 1 {
+            SEEN.lock().push(message.to_vec());
+        }
+    }
+    const DEV: &str = "nlrename0";
+    const NEW: &[u8] = b"nlrename1\0";
+    let mac = [0x02, 0, 0, 0, 0x72, 0x31];
+    crate::create_network_namespace(NET_BY_FD);
+    let prior = install_event_sink(capture);
+    crate::iface::register(DEV, mac, discard);
+    let index_in = |net: u64, name: &str| {
+        crate::iface::dev_get_by_name(net, name).map_or(0, |dev| dev.ifindex)
+    };
+    let index = index_in(0, DEV);
+    let result = (|| {
+        SEEN.lock().clear();
+        let body = ifinfo_with(index, 0, &[(IFLA_IFNAME, NEW)]);
+        let request = frame_message(RTM_SETLINK, NLM_F_REQUEST | NLM_F_ACK, 7, 0, &body);
+        let _ = build_replies_with_options(&request, None, ReplyOptions::default());
+        if index_in(0, DEV) != index {
+            return Err("a rename without CAP_NET_ADMIN");
+        }
+        if link_request(RTM_SETLINK, 0, &body) != 0 || index_in(0, "nlrename1") != index {
+            return Err("IFLA_IFNAME with an ifindex did not rename the device");
+        }
+        let told = SEEN.lock().iter().any(|message| {
+            hdr_of(message).1 == RTM_NEWLINK
+                && find_rtattr(message, 16, IFLA_IFNAME).as_deref() == Some(NEW)
+        });
+        if !told {
+            return Err("no RTM_NEWLINK with the new name");
+        }
+        // A name alone finds the device; an empty one changes nothing.
+        let by_name = ifinfo_with(0, 0, &[(IFLA_IFNAME, NEW)]);
+        let empty = ifinfo_with(index, 0, &[(IFLA_IFNAME, b"\0")]);
+        let old = ifinfo_with(0, 0, &[(IFLA_IFNAME, b"nlrename0\0")]);
+        if link_request(RTM_SETLINK, 0, &by_name) != 0
+            || link_request(RTM_SETLINK, 0, &empty) != 0
+            || index_in(0, "nlrename1") != index
+            || link_request(RTM_SETLINK, 0, &old) != -ENODEV
+        {
+            return Err("a request names a device by its old name");
+        }
+        // `do_setlink`: the MTU is before the name, and the name before the flags.
+        let state = || crate::iface::lookup(DEV).map(|dev| (dev.mtu, dev.link_up));
+        let (mtu, small) = (1400u32.to_ne_bytes(), 10u32.to_ne_bytes());
+        let bad_name = [(IFLA_IFNAME, &b"a/b\0"[..]), (IFLA_MTU, &mtu[..])];
+        let bad_mtu = [(IFLA_IFNAME, &b"nlrename3\0"[..]), (IFLA_MTU, &small[..])];
+        if link_request(RTM_SETLINK, 0, &ifinfo_with(index, IFF_UP, &bad_name)) != -EINVAL
+            || state() != Some((1400, false))
+            || link_request(RTM_SETLINK, 0, &ifinfo_with(index, IFF_UP, &bad_mtu)) != -EINVAL
+            || index_in(0, "nlrename1") != index
+        {
+            return Err("a request's changes were not made in Linux's order");
+        }
+        // The namespace has a device of the name.
+        let fd = 1u32.to_ne_bytes();
+        let dummy = [(link_ops::IFLA_LINKINFO, &b"\x0a\0\x01\0dummy\0\0\0"[..])];
+        let there = [
+            (IFLA_IFNAME, NEW),
+            dummy[0],
+            (link_ops::IFLA_NET_NS_FD, &fd[..]),
+        ];
+        let there = ifinfo_with(0, 0, &there);
+        if link_request(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &there) != 0 {
+            return Err("a name of the initial namespace is taken in another");
+        }
+        let theirs = index_in(NET_BY_FD, "nlrename1");
+        let plain = ifinfo_with(index, 0, &[(link_ops::IFLA_NET_NS_FD, &fd)]);
+        if theirs == 0
+            || link_request(RTM_SETLINK, 0, &plain) != -EEXIST
+            || index_in(0, "nlrename1") != index
+        {
+            return Err("a move to a namespace with a device of the name not -EEXIST");
+        }
+        let named = [
+            (link_ops::IFLA_NET_NS_FD, &fd[..]),
+            (IFLA_IFNAME, &b"nlrename2\0"[..]),
+        ];
+        let moved = link_request(RTM_SETLINK, 0, &ifinfo_with(index, 0, &named));
+        let number = index_in(NET_BY_FD, "nlrename2");
+        // It keeps its number unless the other device has that one.
+        if moved != 0
+            || number == 0
+            || number == theirs
+            || (number != index && theirs != index)
+            || index_in(NET_BY_FD, "nlrename1") != theirs
+        {
+            return Err("a move with a new name failed");
+        }
+        Ok(())
+    })();
+    match prior {
+        Some(sink) => {
+            install_event_sink(sink);
+        }
+        None => clear_event_sink(),
+    }
+    crate::release_network_namespace(NET_BY_FD);
+    crate::iface::unregister(DEV);
+    match result {
+        Ok(()) => narf_kernel_test::TestResult::Pass,
+        Err(e) => narf_kernel_test::TestResult::Fail(e),
+    }
+}
+narf_kernel_test::kernel_test_in!("net/netlink_route", setlink_renames_and_moves_with_a_name);

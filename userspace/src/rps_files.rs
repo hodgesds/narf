@@ -16,6 +16,8 @@ extern crate alloc;
 
 use alloc::string::String;
 
+use narf_net::iface::DevUid;
+
 /// `CAP_NET_ADMIN`.
 const CAP_NET_ADMIN: u32 = 12;
 
@@ -23,13 +25,19 @@ fn rx_queue_count(dev: &str) -> u16 {
     narf_net::rps::real_num_rx_queues(dev)
 }
 
+/// What the stack calls the device of the sysfs key `dev`, which may be a
+/// namespace's own `lo`.
+fn queue_dev(dev: &str) -> Option<DevUid> {
+    narf_net::iface::snapshot_by_sysfs_key(dev).map(|dev| dev.uid)
+}
+
 fn rx_queue_show(dev: &str, queue: u16, attr: &str) -> String {
-    let Some(ifindex) = narf_net::iface::ifindex_of(dev) else {
+    let Some(dev) = queue_dev(dev) else {
         return String::new();
     };
     match attr {
-        "rps_cpus" => narf_net::rps::show_rps_map(ifindex, queue),
-        "rps_flow_cnt" => narf_net::rps::show_rps_flow_cnt(ifindex, queue),
+        "rps_cpus" => narf_net::rps::show_rps_map(dev, queue),
+        "rps_flow_cnt" => narf_net::rps::show_rps_flow_cnt(dev, queue),
         _ => String::new(),
     }
 }
@@ -40,11 +48,11 @@ fn rx_queue_store(dev: &str, queue: u16, attr: &str, data: &[u8]) -> Result<(), 
     if !crate::handlers::capable(CAP_NET_ADMIN) {
         return Err(1);
     }
-    let ifindex = narf_net::iface::ifindex_of(dev).ok_or(19)?;
+    let dev = queue_dev(dev).ok_or(19)?;
     let text = core::str::from_utf8(data).map_err(|_| 22)?;
     match attr {
-        "rps_cpus" => narf_net::rps::store_rps_map(ifindex, queue, text),
-        "rps_flow_cnt" => narf_net::rps::store_rps_flow_cnt(ifindex, queue, text),
+        "rps_cpus" => narf_net::rps::store_rps_map(dev, queue, text),
+        "rps_flow_cnt" => narf_net::rps::store_rps_flow_cnt(dev, queue, text),
         _ => Err(22),
     }
 }
@@ -52,8 +60,8 @@ fn rx_queue_store(dev: &str, queue: u16, attr: &str, data: &[u8]) -> Result<(), 
 /// `rx_queue_add_kobject` → `rx_queue_default_mask` for `queues/rx-<queue>`
 /// of `dev`, in the device's namespace.
 fn rx_queue_added(dev: &str, queue: u16) {
-    if let Some(d) = narf_net::iface::lookup(dev) {
-        narf_net::rps::rx_queue_default_mask(d.net_ns_id, d.ifindex, queue);
+    if let Some(d) = narf_net::iface::snapshot_by_sysfs_key(dev) {
+        narf_net::rps::rx_queue_default_mask(d.net_ns_id, d.uid, queue);
     }
 }
 

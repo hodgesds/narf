@@ -114,7 +114,7 @@ fn schedule(cpu: u32) {
 /// fields and no recorded RX queue. A frame whose device went away is
 /// returned. The frame is returned once the stack has it.
 fn build_and_receive(xdpf: XdpFrameBuf) {
-    let Some(dev) = crate::iface::lookup_ifindex(xdpf.dev_rx) else {
+    let Some(dev) = crate::iface::lookup_port(xdpf.dev_rx) else {
         return;
     };
     let mut bytes = xdpf.view().to_vec();

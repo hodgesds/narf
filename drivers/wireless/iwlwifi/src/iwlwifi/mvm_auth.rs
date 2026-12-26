@@ -76,7 +76,7 @@ impl Owner {
 
     pub(super) async fn authenticate_open_using(
         &mut self,
-        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send,
     ) -> Result<AuthenticationStatus, &'static str> {
         let link = self
             .prepared_active_link()
@@ -125,7 +125,7 @@ impl Owner {
         channel: u8,
         queue: u16,
         rate: u32,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<(AuthenticationStatus, alloc::vec::Vec<u8>), &'static str> {
         if let Some((version, request)) = self.mcc_request()? {
             let reply = self
@@ -180,7 +180,7 @@ impl Owner {
         queue: u16,
         frame: &[u8],
         rate: u32,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<(), &'static str> {
         let power = self
             .power
@@ -204,7 +204,7 @@ impl Owner {
         queue: u16,
         frame: &[u8],
         rate: u32,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<(), &'static str> {
         let power = self
             .power
@@ -230,7 +230,7 @@ impl Owner {
         bssid: [u8; 6],
         channel: u8,
         algorithm: u16,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<(u16, alloc::vec::Vec<u8>), &'static str> {
         let deadline = narf_time::Deadline::after_ms(2000);
         loop {

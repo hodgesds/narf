@@ -52,6 +52,7 @@ mod ktls;
 #[cfg(feature = "kernel-test")]
 mod lock_order_tests;
 mod netlink_groups;
+mod netlink_nsid;
 mod netlink_port;
 mod netlink_queue;
 mod optmem;
@@ -118,6 +119,7 @@ pub const NETLINK_DROP_MEMBERSHIP: u32 = 2;
 pub const NETLINK_PKTINFO: u32 = 3;
 pub const NETLINK_BROADCAST_ERROR: u32 = 4;
 pub const NETLINK_NO_ENOBUFS: u32 = 5;
+pub const NETLINK_LISTEN_ALL_NSID: u32 = 8;
 pub const NETLINK_LIST_MEMBERSHIPS: u32 = 9;
 pub const NETLINK_CAP_ACK: u32 = 10;
 pub const NETLINK_EXT_ACK: u32 = 11;
@@ -1429,6 +1431,9 @@ pub struct SocketFile {
     /// with the endpoint so close/listen unregister the same inode even if an
     /// fd crossed into a different mount namespace.
     bound_unix_path: IrqSafeSpinLock<Option<UnixPathKey>>,
+    /// Kernel services that use the socket, whether a descriptor is left or
+    /// not (`narf_filesystem::stream_socket`).
+    keepers: core::sync::atomic::AtomicUsize,
     /// The inode that `bound_unix_path` names (`u->path`). For as long as this
     /// socket has it, no other inode gets that key.
     bound_unix_node: IrqSafeSpinLock<Option<InodeHold>>,
@@ -1552,13 +1557,18 @@ pub struct SocketFile {
     netlink_cap_ack: AtomicBool,
     netlink_ext_ack: AtomicBool,
     netlink_strict_check: AtomicBool,
-    /// Multicast group associated with each kernel-originated queued
-    /// datagram. Kept parallel to the protocol-specific reply queue so
+    /// `NETLINK_F_LISTEN_ALL_NSID`.
+    netlink_listen_all_nsid: AtomicBool,
+    /// Multicast group, and namespace, associated with each kernel-originated
+    /// queued datagram. Kept parallel to the protocol-specific reply queue so
     /// NETLINK_PKTINFO can report the group of the datagram actually read.
-    netlink_reply_groups: IrqSafeSpinLock<VecDeque<u32>>,
+    netlink_reply_groups: IrqSafeSpinLock<VecDeque<netlink_nsid::Origin>>,
     /// Numeric multicast group for the record each task most recently
     /// dequeued. recvmsg consumes its own entry when constructing pktinfo.
     netlink_recv_groups: IrqSafeSpinLock<BTreeMap<u64, u32>>,
+    /// The same for the namespace that a message is from
+    /// (`NETLINK_LISTEN_ALL_NSID`).
+    netlink_recv_nsids: IrqSafeSpinLock<BTreeMap<u64, i32>>,
     /// Send-time credentials for a userspace-originated netlink datagram,
     /// held between dequeue and recvmsg ancillary construction. Kernel
     /// replies/notifications deliberately have no entry and therefore use
@@ -1581,6 +1591,9 @@ pub struct SocketFile {
     /// `file_ns_capable(file, &init_user_ns, ...)` half of Linux
     /// `netlink_capable`, which generic netlink's `GENL_ADMIN_PERM` ops use.
     opener_init_net_admin: AtomicBool,
+    /// The same for CAP_SYS_ADMIN, which some generic netlink families ask
+    /// for (`netlink_capable(skb, CAP_SYS_ADMIN)`).
+    opener_init_sys_admin: AtomicBool,
     /// The opener's credential, for `file_ns_capable` over the network
     /// namespaces that a request names.
     #[cfg(feature = "container")]
@@ -1684,7 +1697,6 @@ pub struct SockOptions {
     pub linger_sec: u32,
     pub rcvbuf: u32,
     pub sndbuf: u32,
-    pub bindtodevice: Option<String>,
     /// The resolved `sk_bound_dev_if`. Linux stores the INDEX, not the
     /// name, and resolves it back for getsockopt — an index survives a
     /// rename, which a stored string would not.
@@ -1784,7 +1796,6 @@ impl Default for SockOptions {
             linger_sec: 0,
             rcvbuf: 212_992,
             sndbuf: 212_992,
-            bindtodevice: None,
             bindtodevice_index: 0,
             timestamp_enabled: false,
             timestamp_ns: false,
@@ -2352,6 +2363,33 @@ fn ifreq_prefix(dev: &narf_net::iface::NetIfaceSnapshot) -> Result<u8, FsError> 
     }
 }
 
+impl SocketFile {
+    /// `dev_ifsioc(SIOCSIFNAME)`: `ifr_newname` for the device `name` of the
+    /// socket's namespace.
+    #[inline(never)]
+    fn change_ifname(&self, name: &str, new: &[u8]) -> Result<u64, FsError> {
+        if !self.task_net_admin(crate::handlers::current_task_id()) {
+            return Err(FsError::OperationNotPermitted);
+        }
+        let _rtnl = narf_net::rtnl::rtnl_lock();
+        let net_ns_id = self.net_ns_id();
+        let dev = narf_net::iface::dev_get_by_name(net_ns_id, name).ok_or(FsError::NoDevice)?;
+        // "ifr->ifr_newname[IFNAMSIZ-1] = '\0'". Names are text here.
+        let end = new.iter().take(15).position(|byte| *byte == 0);
+        let new = core::str::from_utf8(&new[..end.unwrap_or(15)]);
+        let new = new.map_err(|_| FsError::InvalidPath)?;
+        narf_net::iface::dev_change_name(net_ns_id, &dev.name, new)
+            .map(|()| 0)
+            .map_err(|errno| match errno {
+                17 => FsError::AlreadyExists,
+                19 => FsError::NoDevice,
+                // ENFILE, as `sys_ioctl` returns it for this request.
+                23 => FsError::TooManyOpenFiles,
+                _ => FsError::InvalidPath,
+            })
+    }
+}
+
 fn map_admin_ioctl_error(error: narf_net::AdminError) -> FsError {
     match error {
         narf_net::AdminError::DeviceError(22 | 34) => FsError::InvalidPath,
@@ -2438,6 +2476,8 @@ struct NetlinkUserPacket {
     /// from the monitor's trusted sender. Dropping this field would make
     /// every udev broadcast silently ignored by its listeners.
     group_mask: u32,
+    /// The id of the sender's namespace, for `NETLINK_LISTEN_ALL_NSID`.
+    nsid: Option<i32>,
 }
 
 /// The options that a TCB takes as a number, as `options` stores them.
@@ -2512,15 +2552,29 @@ impl SocketFile {
         }
     }
 
+    /// What the packets of this socket, whose options are `options`, are routed
+    /// by.
+    fn route_by(&self, options: &SockOptions) -> narf_net::route::RouteBy {
+        narf_net::route::RouteBy {
+            mark: options.ext.mark,
+            uid: self.sk_uid,
+            tos: options.ip_tos as u8,
+        }
+    }
+
+    /// [`Self::route_by`] for the IPv6 packets of this socket: the traffic class
+    /// is that of IPV6_TCLASS.
+    fn route_by6(&self, options: &SockOptions) -> narf_net::route::RouteBy {
+        narf_net::route::RouteBy {
+            tos: options.ext.ipv6_tclass as u8,
+            ..self.route_by(options)
+        }
+    }
+
     /// Bind the socket to the device `ifindex`, 0 for none
     /// (`sk->sk_bound_dev_if`), as `SO_BINDTODEVICE` reports it.
     fn set_device_option(&self, ifindex: u32) {
-        let name = (ifindex != 0)
-            .then(|| sockopt::ifindex_name(self.net_ns_id(), ifindex))
-            .flatten();
-        let mut o = self.options.lock();
-        o.bindtodevice_index = ifindex;
-        o.bindtodevice = name;
+        self.options.lock().bindtodevice_index = ifindex;
     }
 
     /// `ipv6_iface_scope_id(addr, sk->sk_bound_dev_if)`: the `sin6_scope_id`
@@ -2569,7 +2623,7 @@ impl SocketFile {
         }
         // `sk->sk_priority`: every segment's `skb->priority`.
         let _ = narf_net::tcp::core::set_priority(id, opts.ext.priority);
-        let _ = narf_net::tcp::core::set_mark(id, opts.ext.mark);
+        let _ = narf_net::tcp::core::set_route_by(id, self.route_by(&opts));
         narf_net::tcp_stack::set_oobinline(id, opts.ext.oobinline);
         // `sk->sk_max_pacing_rate` (`SO_MAX_PACING_RATE` set before
         // connect): the EDT pacing ceiling.
@@ -2864,6 +2918,7 @@ impl SocketFile {
             net_ns_id: core::sync::atomic::AtomicU64::new(net_ns_id),
             icmp_echo: IrqSafeSpinLock::new(IcmpEchoState::default()),
             bound_unix_path: IrqSafeSpinLock::new(None),
+            keepers: core::sync::atomic::AtomicUsize::new(0),
             bound_unix_node: IrqSafeSpinLock::new(None),
             connected_unix_path: IrqSafeSpinLock::new(None),
             peer_unix_addr: IrqSafeSpinLock::new(None),
@@ -2905,8 +2960,10 @@ impl SocketFile {
             netlink_cap_ack: AtomicBool::new(false),
             netlink_ext_ack: AtomicBool::new(false),
             netlink_strict_check: AtomicBool::new(false),
+            netlink_listen_all_nsid: AtomicBool::new(false),
             netlink_reply_groups: IrqSafeSpinLock::new(VecDeque::new()),
             netlink_recv_groups: IrqSafeSpinLock::new(BTreeMap::new()),
+            netlink_recv_nsids: IrqSafeSpinLock::new(BTreeMap::new()),
             netlink_user_recv_creds: IrqSafeSpinLock::new(BTreeMap::new()),
             netlink_admin: IrqSafeSpinLock::new(None),
             netlink_controls: IrqSafeSpinLock::new(Vec::new()),
@@ -2914,6 +2971,7 @@ impl SocketFile {
             opener_init_net_admin: AtomicBool::new(false),
             #[cfg(feature = "container")]
             opener_cred: IrqSafeSpinLock::new(crate::handlers::CapCred::default()),
+            opener_init_sys_admin: AtomicBool::new(false),
             netfilter_admin: IrqSafeSpinLock::new(None),
             netlink_user_inbox: IrqSafeSpinLock::new(VecDeque::new()),
             netlink_rmem: core::sync::atomic::AtomicUsize::new(0),
@@ -3026,7 +3084,9 @@ impl SocketFile {
         if old.is_none() && !query && !net_admin {
             return Err(FsError::OperationNotPermitted);
         }
-        narf_net::iface::lookup_in(self.net_ns_id(), &name).ok_or(FsError::NoDevice)?;
+        let name = narf_net::iface::dev_get_by_name(self.net_ns_id(), &name)
+            .ok_or(FsError::NoDevice)?
+            .name;
         if !bonding::is_bond_master(&name) {
             // `dev_siocbond`: no `ndo_siocbond`.
             return if named {
@@ -3073,8 +3133,8 @@ impl SocketFile {
         Ok(Some(0))
     }
 
-    /// Record the opener's CAP_NET_ADMIN verdicts (see `opener_net_admin`
-    /// and `opener_init_net_admin`).
+    /// Record the opener's capability verdicts (see `opener_net_admin`,
+    /// `opener_init_net_admin` and `opener_init_sys_admin`).
     pub(crate) fn record_opener_net_admin(&self, task: u64) {
         self.opener_net_admin
             .store(self.task_net_admin(task), Ordering::Release);
@@ -3086,6 +3146,10 @@ impl SocketFile {
         {
             *self.opener_cred.lock() = crate::handlers::CapCred::of(task);
         }
+        self.opener_init_sys_admin.store(
+            crate::handlers::task_capable(task, crate::handlers::CAP_SYS_ADMIN),
+            Ordering::Release,
+        );
     }
 
     /// `ioctl(fd, SIOCETHTOOL, &ifreq)` — Linux `dev_ioctl` + `dev_ethtool`.
@@ -3161,10 +3225,13 @@ impl SocketFile {
             .unwrap_or(15);
         let name = core::str::from_utf8(&ifreq[..name_len]).map_err(|_| FsError::NotFound)?;
         // Every network namespace has its own `lo`.
-        let iface = narf_net::iface::lookup_in(self.net_ns_id(), name);
-        if iface.is_none() && name != "lo" {
-            return Err(FsError::NotFound);
-        }
+        let iface = narf_net::iface::dev_get_by_name(self.net_ns_id(), name);
+        // From here on `name` is the kernel's own name of the device.
+        let name = match &iface {
+            Some(dev) => dev.name.as_str(),
+            None if name == "lo" => name,
+            None => return Err(FsError::NotFound),
+        };
         let sub_cmd = if ethcmd == ETHTOOL_PERQUEUE {
             let mut sub = [0u8; 4];
             // SAFETY: as above; the sub-command follows the command word.
@@ -3229,8 +3296,8 @@ impl SocketFile {
             ETHTOOL_GLINK => {
                 // `ethtool_get_link`: netif_running && the driver's carrier;
                 // `lo` is always on.
-                let link =
-                    u32::from(name == "lo" || iface.is_some_and(|nic| nic.link_up && nic.carrier));
+                let on = |nic: &narf_net::iface::NetIfaceSnapshot| nic.link_up && nic.carrier;
+                let link = u32::from(name == "lo" || iface.as_ref().is_some_and(on));
                 let mut value = [0u8; 8];
                 value[0..4].copy_from_slice(&ETHTOOL_GLINK.to_ne_bytes());
                 value[4..8].copy_from_slice(&link.to_ne_bytes());
@@ -3290,6 +3357,15 @@ impl SocketFile {
             )
     }
 
+    /// `netlink_capable(skb, CAP_SYS_ADMIN)`; see [`Self::netlink_init_net_admin`].
+    fn netlink_init_sys_admin(&self) -> bool {
+        self.opener_init_sys_admin.load(Ordering::Acquire)
+            && crate::handlers::task_capable(
+                crate::handlers::current_task_id(),
+                crate::handlers::CAP_SYS_ADMIN,
+            )
+    }
+
     pub fn delegate_netlink_admin(&self, admin: narf_net::AdminHandle) -> Result<(), SockError> {
         if self.domain != AF_NETLINK || !matches!(self.protocol, NETLINK_ROUTE | NETLINK_GENERIC) {
             return Err(SockError::InvalidArg);
@@ -3326,18 +3402,20 @@ impl SocketFile {
     }
 
     /// Kernel-originated `NETLINK_ROUTE` multicast (`rtnl_notify` →
-    /// `netlink_broadcast`): queue `message` on every route socket of
-    /// `net_ns_id`, the device's namespace, that is a member of the group
-    /// `group_mask` names (`sock_net(sk) == net` in `do_one_broadcast`).
+    /// `netlink_broadcast`): queue `message` on every route socket that hears
+    /// `net_ns_id`, the device's namespace, and is a member of the group
+    /// `group_mask` names.
     fn broadcast_netlink_route_kernel(net_ns_id: u64, group_mask: u32, message: &[u8]) {
         for socket in netlink_port::netlink_sockets() {
             if socket.protocol != NETLINK_ROUTE
-                || socket.net_ns_id() != net_ns_id
                 || socket.netlink_groups.load(Ordering::Acquire) & group_mask == 0
             {
                 continue;
             }
-            socket.queue_netlink_message(group_mask.trailing_zeros() + 1, message);
+            let group = group_mask.trailing_zeros() + 1;
+            if let Some(origin) = socket.hear_namespace(net_ns_id, group) {
+                socket.queue_netlink_multicast(origin, message);
+            }
         }
         narf_net::readiness::notify(0);
     }
@@ -3433,6 +3511,7 @@ impl SocketFile {
             register_uevent_readiness(&self.uevent_readiness);
         }
         self.netlink_uevent_subscribed.store(on, Ordering::Release);
+        self.listen_to_uevents();
     }
 
     /// The uevents of this socket's network namespace.
@@ -3448,9 +3527,9 @@ impl SocketFile {
             .as_ref()
             .is_some_and(|ns| ns.owner_user_ns().is_initial())
         {
-            return UeventScope::Untagged;
+            return UeventScope::Namespace(self.net_ns_id());
         }
-        UeventScope::Nothing
+        UeventScope::OwnDevices(self.net_ns_id())
     }
 
     fn bind_netlink(&self, addr: &SockAddr) -> SocketOpResult {
@@ -3615,6 +3694,7 @@ impl SocketFile {
                 sender_cred,
                 group: 0,
                 group_mask: 0,
+                nsid: None,
             });
         // Durable targeted wake: fire BOTH the target's `uevent_readiness` cell
         // (a NetlinkUevent monitor arms this one — the load-bearing logind
@@ -3669,7 +3749,7 @@ impl SocketFile {
         let sender = self.ensure_netlink_portid();
         let mut delivered = 0usize;
         for target in netlink_port::netlink_sockets() {
-            if target.protocol != self.protocol || target.net_ns_id() != self.net_ns_id() {
+            if target.protocol != self.protocol {
                 continue;
             }
             // Never loop a broadcast back to its sender, and leave the socket
@@ -3682,6 +3762,9 @@ impl SocketFile {
             if !target.netlink_memberships.lock().contains(&group) {
                 continue;
             }
+            let Some(origin) = target.hear_namespace(self.net_ns_id(), group) else {
+                continue;
+            };
             // `do_one_broadcast`: a member that reads too slowly loses the
             // message and learns of it.
             if !target.netlink_charge(buf.len()) {
@@ -3697,6 +3780,7 @@ impl SocketFile {
                     sender_cred,
                     group,
                     group_mask,
+                    nsid: origin.nsid,
                 });
             // Durable, targeted, lost-wake-proof wake on ARRIVAL. Fire BOTH the
             // target's `uevent_readiness` cell — armed by a NetlinkUevent
@@ -3730,6 +3814,7 @@ impl SocketFile {
                     sender_cred: packet.sender_cred,
                     group: packet.group,
                     group_mask: packet.group_mask,
+                    nsid: packet.nsid,
                 })
             } else {
                 inbox.pop_front()
@@ -3750,6 +3835,7 @@ impl SocketFile {
         self.netlink_recv_groups
             .lock()
             .insert(crate::handlers::current_task_id(), packet.group);
+        self.record_netlink_nsid(packet.nsid);
         self.netlink_user_recv_creds
             .lock()
             .insert(crate::handlers::current_task_id(), packet.sender_cred);
@@ -3785,7 +3871,7 @@ impl SocketFile {
     /// queue, or only looked at with `MSG_PEEK`. Returns its group.
     fn record_queued_netlink_group(&self, flags: u32, len: usize) -> u32 {
         let peek = flags & MSG_PEEK != 0;
-        let group = {
+        let netlink_nsid::Origin { group, nsid } = {
             let mut groups = self.netlink_reply_groups.lock();
             if peek {
                 groups.front().copied()
@@ -3793,7 +3879,8 @@ impl SocketFile {
                 groups.pop_front()
             }
         }
-        .unwrap_or(0);
+        .unwrap_or_default();
+        self.record_netlink_nsid(nsid);
         if !peek {
             self.netlink_uncharge(len);
         }
@@ -4534,7 +4621,12 @@ impl SocketFile {
     /// Lets `sys_close` keep its expensive cross-process ownership scan off
     /// the hot path: only a bound or listening socket can strand a name, and
     /// those are a vanishing fraction of the sockets a system closes.
+    ///
+    /// Nothing is given back while a kernel service keeps the socket.
     pub fn has_registration(&self) -> bool {
+        if self.keepers.load(Ordering::Acquire) != 0 {
+            return false;
+        }
         let registered = match &*self.state.lock() {
             SocketState::UnixBound { .. }
             | SocketState::UnixListener { .. }
@@ -4950,7 +5042,71 @@ pub fn parse_sockaddr_in(addr: &SockAddr) -> Option<(u32, u16)> {
     Some((ip, port))
 }
 
+/// A TCP or `AF_UNIX` stream socket in the hands of a kernel service.
+impl narf_filesystem::stream_socket::StreamSocket for SocketFile {
+    fn recv_now(&self, buf: &mut [u8]) -> Result<usize, FsError> {
+        let me = self.self_weak.upgrade().ok_or(FsError::NotConnected)?;
+        match me.dispatch_op(SocketOp::Recv { buf, flags: 0 }) {
+            SocketOpResult::Received { n, .. } => {
+                // The service has no use for descriptors or credentials sent
+                // along.
+                drop(self.unix_take_recv_fds());
+                let _ = self.recvmsg_cred();
+                Ok(n)
+            }
+            SocketOpResult::Err(e) => Err(stream_error(e)),
+            _ => Err(FsError::Unsupported),
+        }
+    }
+
+    fn send_now(&self, buf: &[u8], more: bool) -> Result<usize, FsError> {
+        let me = self.self_weak.upgrade().ok_or(FsError::NotConnected)?;
+        let flags = MSG_NOSIGNAL | if more { MSG_MORE } else { 0 };
+        match me.dispatch_op(SocketOp::Send {
+            buf,
+            flags,
+            addr: None,
+        }) {
+            SocketOpResult::Ok(n) => Ok(n as usize),
+            SocketOpResult::Err(e) => Err(stream_error(e)),
+            _ => Err(FsError::Unsupported),
+        }
+    }
+
+    fn shutdown(&self) {
+        if let Some(me) = self.self_weak.upgrade() {
+            let _ = me.dispatch_op(SocketOp::Shutdown { how: SHUT_RDWR });
+        }
+    }
+
+    fn keep(&self) {
+        self.keepers.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn let_go(&self, file: &Arc<dyn FileOps>) {
+        if self.keepers.fetch_sub(1, Ordering::AcqRel) == 1 {
+            crate::fd::release_unopened(file);
+        }
+    }
+}
+
+/// What a kernel service has to tell apart.
+fn stream_error(e: SockError) -> FsError {
+    match e {
+        SockError::WouldBlock => FsError::WouldBlock,
+        SockError::NotConnected => FsError::NotConnected,
+        _ => FsError::BrokenPipe,
+    }
+}
+
 impl FileOps for SocketFile {
+    /// `sk_is_tcp` or `sk_is_stream_unix`.
+    fn stream_socket(&self) -> Option<&dyn narf_filesystem::stream_socket::StreamSocket> {
+        let tcp =
+            matches!(self.domain, AF_INET | AF_INET6) && matches!(self.protocol, 0 | IPPROTO_TCP);
+        (self.kind == SOCK_STREAM && (tcp || self.domain == AF_UNIX)).then_some(self)
+    }
+
     fn as_any(&self) -> Option<&dyn core::any::Any> {
         Some(self)
     }
@@ -5150,7 +5306,10 @@ impl FileOps for SocketFile {
                 .position(|b| *b == 0 || *b == b':')
                 .unwrap_or(15);
             let name = core::str::from_utf8(&req[..end]).map_err(|_| FsError::InvalidPath)?;
-            narf_net::iface::lookup_in(self.net_ns_id(), name).ok_or(FsError::NoDevice)?;
+            let dev = narf_net::iface::dev_get_by_name(self.net_ns_id(), name)
+                .ok_or(FsError::NoDevice)?;
+            // The kernel's own name of the device.
+            let name = dev.name.as_str();
             let ptr = u64::from_ne_bytes(req[16..24].try_into().unwrap());
             let config = if cmd == 0x89b0 {
                 if !self.task_net_admin(crate::handlers::current_task_id()) {
@@ -5265,6 +5424,7 @@ impl FileOps for SocketFile {
         const SIOCSIFNETMASK: u32 = 0x891c;
         const SIOCGIFMTU: u32 = 0x8921;
         const SIOCSIFMTU: u32 = 0x8922;
+        const SIOCSIFNAME: u32 = 0x8923;
         const SIOCSIFHWADDR: u32 = 0x8924;
         const SIOCGIFHWADDR: u32 = 0x8927;
         const SIOCGIFINDEX: u32 = 0x8933;
@@ -5280,6 +5440,7 @@ impl FileOps for SocketFile {
                 | SIOCSIFNETMASK
                 | SIOCGIFMTU
                 | SIOCSIFMTU
+                | SIOCSIFNAME
                 | SIOCSIFHWADDR
                 | SIOCGIFHWADDR
                 | SIOCGIFINDEX
@@ -5307,13 +5468,13 @@ impl FileOps for SocketFile {
                     .ok()
                     .and_then(|index| narf_net::iface::by_index_in(self.net_ns_id(), index))
                     .ok_or(FsError::NoDevice)?;
-                if iface.name.len() >= 16 {
+                if iface.ifname.len() >= 16 {
                     // `register_netdevice` caps names at IFNAMSIZ - 1, so a
                     // larger registry entry cannot be represented by ifreq.
                     return Err(FsError::InvalidData);
                 }
                 ifreq[..16].fill(0);
-                ifreq[..iface.name.len()].copy_from_slice(iface.name.as_bytes());
+                ifreq[..iface.ifname.len()].copy_from_slice(iface.ifname.as_bytes());
                 // SAFETY: the same validated fixed-size ifreq is copied back.
                 if unsafe { crate::handlers::copy_to_user(arg as u64, &ifreq) }.is_err() {
                     return Err(FsError::InvalidData);
@@ -5324,6 +5485,9 @@ impl FileOps for SocketFile {
             let name = String::from(
                 core::str::from_utf8(&ifreq[..name_len]).map_err(|_| FsError::NotFound)?,
             );
+            if cmd == SIOCSIFNAME {
+                return self.change_ifname(&name, &ifreq[16..32]);
+            }
             // The setters need a delegated handle for this very device, or
             // Linux `dev_ioctl`'s `ns_capable(net->user_ns, CAP_NET_ADMIN)`
             // for the caller, which reaches any device of the socket's
@@ -5335,10 +5499,14 @@ impl FileOps for SocketFile {
                 SIOCGIFADDR | SIOCSIFADDR | SIOCGIFNETMASK | SIOCSIFNETMASK
             )
             .then(narf_net::rtnl::rtnl_lock);
+            let iface = narf_net::iface::dev_get_by_name(self.net_ns_id(), &name);
             let delegated = if set_ipv4 || matches!(cmd, SIOCSIFFLAGS | SIOCSIFMTU | SIOCSIFHWADDR)
             {
                 let delegated = self.netlink_admin.lock().clone().filter(|admin| {
-                    admin.iface_name() == name && admin.net_ns_id().ok() == Some(self.net_ns_id())
+                    let named =
+                        |dev: &narf_net::iface::NetIfaceSnapshot| dev.name == admin.iface_name();
+                    iface.as_ref().is_some_and(named)
+                        && admin.net_ns_id().ok() == Some(self.net_ns_id())
                 });
                 if delegated.is_none() && !self.task_net_admin(crate::handlers::current_task_id()) {
                     return Err(FsError::OperationNotPermitted);
@@ -5350,8 +5518,9 @@ impl FileOps for SocketFile {
             if set_ipv4 && ifreq[16..18] != AF_INET.to_ne_bytes() {
                 return Err(FsError::InvalidPath);
             }
-            let iface =
-                narf_net::iface::lookup_in(self.net_ns_id(), &name).ok_or(FsError::NotFound)?;
+            let iface = iface.ok_or(FsError::NotFound)?;
+            // The kernel's own name of the device.
+            let name = iface.name.clone();
             match cmd {
                 SIOCGIFFLAGS => {
                     const IFF_UP: i16 = 0x1;
@@ -5379,7 +5548,7 @@ impl FileOps for SocketFile {
                         flags |= IFF_ALLMULTI;
                     }
                     // IFF_MASTER and IFF_SLAVE.
-                    flags |= narf_net::bonding::dev_flags(&name, iface.ifindex) as i16;
+                    flags |= narf_net::bonding::dev_flags(&name, iface.uid) as i16;
                     ifreq[16..18].copy_from_slice(&flags.to_ne_bytes());
                 }
                 SIOCSIFADDR | SIOCSIFNETMASK => {
@@ -9328,7 +9497,13 @@ impl SocketFile {
                     if let Err(error) = self.queue_netlink_replies(request, msgs) {
                         return SocketOpResult::Err(error);
                     }
-                    for (group, message) in notifications {
+                    for (group, mut message) in notifications {
+                        // `rtnl_net_notifyid` names the sender of the request.
+                        let kind = narf_net::netlink_route::RTM_NEWNSID.to_ne_bytes();
+                        if message.get(4..6) == Some(&kind[..]) {
+                            let messages = core::slice::from_mut(&mut message);
+                            Self::stamp_netlink_reply_portid(messages, dest_portid);
+                        }
                         Self::broadcast_netlink_route_kernel(self.net_ns_id(), group, &message);
                     }
                 }
@@ -9386,12 +9561,13 @@ impl SocketFile {
         };
         for socket in targets {
             if socket.protocol != NETLINK_GENERIC
-                || socket.net_ns_id() != net_ns_id
                 || !socket.netlink_memberships.lock().contains(&group)
             {
                 continue;
             }
-            socket.queue_netlink_message(group, message);
+            if let Some(origin) = socket.hear_namespace(net_ns_id, group) {
+                socket.queue_netlink_multicast(origin, message);
+            }
         }
         narf_net::readiness::notify(0);
     }
@@ -9443,6 +9619,7 @@ impl SocketFile {
                                 admin: admin.as_ref(),
                                 init_net_admin: self.netlink_init_net_admin(),
                                 net_admin: self.netlink_net_admin(),
+                                init_sys_admin: self.netlink_init_sys_admin(),
                                 // Derived per op by the generic-netlink layer.
                                 capable: false,
                                 portid: dest_portid,
@@ -9875,16 +10052,16 @@ impl SocketFile {
                     match &mut *g {
                         SocketState::NetlinkUevent { reader } => {
                             if flags & MSG_PEEK != 0 {
-                                reader.peek(1).into_iter().next()
+                                reader.peek_heard(1).into_iter().next()
                             } else {
-                                reader.drain(1).into_iter().next()
+                                reader.drain_heard(1).into_iter().next()
                             }
                         }
                         _ => return SocketOpResult::Err(SockError::InvalidArg),
                     }
                 };
                 match ev {
-                    Some(env) => {
+                    Some((env, nsid)) => {
                         // Boot-bringup diagnostic: WHO consumes each coldplug
                         // uevent. "udevd was never handed the DRM add" and
                         // "udevd read it and wrote no database" are the two
@@ -9922,6 +10099,7 @@ impl SocketFile {
                             }
                         }
                         self.record_kernel_netlink_group(1);
+                        self.record_netlink_nsid(nsid);
                         // Kernel netlink uevent wire format (NUL-separated,
                         // `action@devpath` header) so libudev/udevd parse it.
                         let bytes = env.to_netlink_bytes();
@@ -10167,6 +10345,11 @@ impl SocketFile {
                     self.netlink_broadcast_error.store(flag, Ordering::Release)
                 }
                 NETLINK_NO_ENOBUFS => self.netlink_no_enobufs.store(flag, Ordering::Release),
+                NETLINK_LISTEN_ALL_NSID => {
+                    if !self.set_listen_all_nsid(flag) {
+                        return SocketOpResult::Err(SockError::PermDenied);
+                    }
+                }
                 NETLINK_CAP_ACK => self.netlink_cap_ack.store(flag, Ordering::Release),
                 NETLINK_EXT_ACK => self.netlink_ext_ack.store(flag, Ordering::Release),
                 NETLINK_GET_STRICT_CHK => self.netlink_strict_check.store(flag, Ordering::Release),
@@ -10402,18 +10585,11 @@ impl SocketFile {
                 }
 
                 if name.is_empty() {
-                    opts.bindtodevice = None;
                     opts.bindtodevice_index = 0;
                 } else {
-                    // Loopback owns ifindex 1 even when the link is synthetic.
-                    let idx = if name == "lo" {
-                        1
-                    } else if let Some(dev) = narf_net::iface::lookup_in(self.net_ns_id(), name) {
-                        dev.ifindex
-                    } else {
+                    let Some(idx) = sockopt::ifindex_by_ifname(self.net_ns_id(), name) else {
                         return SocketOpResult::Err(SockError::NoDevice);
                     };
-                    opts.bindtodevice = Some(String::from(name));
                     opts.bindtodevice_index = idx;
                 }
                 drop(opts);
@@ -10711,7 +10887,7 @@ impl SocketFile {
                         drop(opts);
                         self.update_tcb(|id, opts| {
                             let _ = narf_net::tcp::core::set_priority(id, opts.ext.priority);
-                            let _ = narf_net::tcp::core::set_mark(id, opts.ext.mark);
+                            let _ = narf_net::tcp::core::set_route_by(id, self.route_by(opts));
                         });
                     }
                     SocketOpResult::Ok(0)
@@ -10913,13 +11089,18 @@ impl SocketFile {
             (SOL_SOCKET, SO_RCVBUF) => write_u32(buf, opts.rcvbuf),
             (SOL_SOCKET, SO_SNDBUF) => write_u32(buf, opts.sndbuf),
             (SOL_SOCKET, SO_BINDTODEVICE) => {
-                let Some(name) = opts.bindtodevice.as_deref() else {
+                if opts.bindtodevice_index == 0 {
                     return SocketOpResult::OptValue { n: 0 };
-                };
+                }
                 const IFNAMSIZ: usize = 16;
                 if buf.len() < IFNAMSIZ {
                     return SocketOpResult::Err(SockError::InvalidArg);
                 }
+                // `netdev_get_name`: what the device is called now.
+                let index = opts.bindtodevice_index;
+                let Some(name) = sockopt::ifindex_ifname(self.net_ns_id(), index) else {
+                    return SocketOpResult::Err(SockError::NoDevice);
+                };
                 let bytes = name.as_bytes();
                 // `sock_getbindtodevice`: a name in an array of IFNAMSIZ.
                 let bytes = &bytes[..bytes.len().min(IFNAMSIZ - 1)];
@@ -11302,6 +11483,7 @@ impl SocketFile {
                             o.ext.ip_uc_index
                         },
                         priority,
+                        route_by: self.route_by(&o),
                     }
                 };
                 let sent = narf_net::icmp_sock::icmp_echo_send_tstamped(
@@ -11338,6 +11520,9 @@ impl SocketFile {
                     Err(narf_net::icmp_sock::IcmpError2::LocalMsgSize { info }) => {
                         self.ip_local_error(errno::EMSGSIZE as u32, target, 0, info);
                         SocketOpResult::Err(SockError::MsgSize)
+                    }
+                    Err(narf_net::icmp_sock::IcmpError2::Route(errno)) => {
+                        SocketOpResult::Err(SockError::from_stack(errno))
                     }
                     Err(narf_net::icmp_sock::IcmpError2::NoInterface)
                     | Err(narf_net::icmp_sock::IcmpError2::NetworkUnreachable) => {
@@ -11736,25 +11921,36 @@ impl SocketFile {
                     } else {
                         None
                     };
-                    let iface_name = match iface_name {
-                        Some(name) => name,
-                        None => match narf_net::ipv6::route::lookup_from_in(
-                            net_ns_id,
-                            &dest.0,
-                            None,
-                            local_addr,
-                            IPPROTO_ICMPV6 as u8,
-                        ) {
-                            narf_net::ipv6::route::NextHop::Direct(iface)
-                            | narf_net::ipv6::route::NextHop::Gateway { iface, .. } => iface,
-                            narf_net::ipv6::route::NextHop::Unreachable => {
-                                narf_net::iface::snapshot_all_in(net_ns_id)
-                                    .into_iter()
-                                    .find(|e| e.name != "lo")
-                                    .map(|e| e.name)
-                                    .unwrap_or_else(|| alloc::string::String::from("eth0"))
+                    // `rawv6_sendmsg`.
+                    let flow = narf_net::ipv6::route::Flow6 {
+                        by: self.route_by6(&options),
+                        src: local_addr,
+                        proto: IPPROTO_ICMPV6 as u8,
+                        ..Default::default()
+                    };
+                    let (iface_name, nexthop) = match iface_name {
+                        Some(name) => (name, None),
+                        None => {
+                            match narf_net::ipv6::route::find_in(net_ns_id, &dest.0, None, &flow) {
+                                Ok(narf_net::ipv6::route::NextHop::Direct(iface)) => {
+                                    (iface, Some(dest.0))
+                                }
+                                Ok(narf_net::ipv6::route::NextHop::Gateway { iface, gateway }) => {
+                                    (iface, Some(gateway))
+                                }
+                                Err(Some(errno)) => {
+                                    return SocketOpResult::Err(SockError::from_stack(errno));
+                                }
+                                Ok(narf_net::ipv6::route::NextHop::Unreachable) | Err(None) => {
+                                    let first = narf_net::iface::snapshot_all_in(net_ns_id)
+                                        .into_iter()
+                                        .find(|e| e.name != "lo")
+                                        .map(|e| e.name)
+                                        .unwrap_or_else(|| alloc::string::String::from("eth0"));
+                                    (first, None)
+                                }
                             }
-                        },
+                        }
                     };
                     let source = if local_addr != [0u8; 16] {
                         local_addr
@@ -11783,13 +11979,15 @@ impl SocketFile {
                         buf,
                         hop_limit,
                         self.send_priority(),
-                        narf_net::ipv6_stack::Icmp6Mtu {
+                        narf_net::ipv6_stack::Icmp6TxOpts {
                             // `ip6_sk_ignore_df`: IPV6_PMTUDISC_DO, PROBE and
                             // INTERFACE keep a message whole.
                             dontfrag: options.ipv6_dontfrag
                                 || matches!(options.ipv6_mtu_discover, 2..=4),
                             // PROBE, INTERFACE and OMIT.
-                            device: options.ipv6_mtu_discover >= 3,
+                            device_mtu: options.ipv6_mtu_discover >= 3,
+                            by: flow.by,
+                            nexthop,
                         },
                     ) {
                         Ok(()) | Err(narf_net::ipv6_stack::Icmp6SendError::NeighborPending) => {
@@ -12872,14 +13070,14 @@ impl SocketFile {
                         let is_loopback = (ip >> 24) == 127;
                         if !is_loopback {
                             let ip_bytes = ip.to_be_bytes();
-                            let (syn_retries, port_range, oif, priority, mark) = {
+                            let (syn_retries, port_range, oif, priority, route_by) = {
                                 let o = self.options.lock();
                                 (
                                     o.tcp_syncnt as u8,
                                     o.ext.ip_local_port_range,
                                     o.bindtodevice_index,
                                     o.ext.priority,
-                                    o.ext.mark,
+                                    self.route_by(&o),
                                 )
                             };
                             // `tcp_v4_connect`: a bound socket keeps its
@@ -12902,7 +13100,7 @@ impl SocketFile {
                                 port_range,
                                 oif,
                                 priority,
-                                mark,
+                                route_by,
                                 port_sharing: self.tcp_port_sharing(),
                                 ..Default::default()
                             };
@@ -14831,13 +15029,13 @@ impl SocketFile {
         if inet6_dgram::mapped_v4(&peer_addr).is_some() {
             return SocketOpResult::Err(SockError::NetUnreach);
         }
-        let (syn_retries, port_range, priority, mark) = {
+        let (syn_retries, port_range, priority, route_by) = {
             let o = self.options.lock();
             (
                 o.tcp_syncnt as u8,
                 o.ext.ip_local_port_range,
                 o.ext.priority,
-                o.ext.mark,
+                self.route_by6(&o),
             )
         };
         // As for IPv4, a bound socket keeps its name.
@@ -14857,7 +15055,7 @@ impl SocketFile {
             port_range,
             oif,
             priority,
-            mark,
+            route_by,
             port_sharing: self.tcp_port_sharing(),
             ..Default::default()
         };
@@ -17826,6 +18024,53 @@ kernel_test_in!(
     smoke_socket_ioctl_reports_network_interface
 );
 
+/// `SIOCSIFNAME`: `ifr_newname` for the device `ifr_name`; -EPERM comes before the
+/// device is looked up.
+fn smoke_socket_ioctl_renames_an_interface() -> TestResult {
+    let _kernel_buffers = crate::handlers::kernel_buffers_guard();
+    const SIOCSIFNAME: u32 = 0x8923;
+    const DEV: &str = "nioren0";
+    narf_net::iface::register_loopback_iface();
+    narf_net::iface::register(DEV, [0x02, 1, 2, 3, 4, 6], |_, _| Ok(()));
+    let request = |admin: bool, from: &str, to: &str| {
+        let full = crate::handlers::CAP_FULL_SET;
+        let without = full & !(1 << crate::handlers::CAP_NET_ADMIN);
+        let caps = if admin { full } else { without };
+        crate::handlers::__test_set_caps(crate::handlers::current_task_id(), caps, full);
+        let sock = SocketFile::new(AF_INET, SOCK_DGRAM);
+        let mut ifreq = [0u8; 40];
+        ifreq[..from.len()].copy_from_slice(from.as_bytes());
+        ifreq[16..16 + to.len()].copy_from_slice(to.as_bytes());
+        sock.ioctl(SIOCSIFNAME, ifreq.as_mut_ptr() as usize)
+    };
+    let found = |name| narf_net::iface::dev_get_by_name(0, name).map(|dev| dev.name);
+    let result = (|| {
+        if request(false, "nioren-none", "nioren1") != Err(FsError::OperationNotPermitted) {
+            return Err("SIOCSIFNAME without CAP_NET_ADMIN was not EPERM");
+        }
+        if request(true, "nioren-none", "nioren1") != Err(FsError::NoDevice)
+            || request(true, DEV, "a/b") != Err(FsError::InvalidPath)
+            || request(true, DEV, "lo") != Err(FsError::AlreadyExists)
+        {
+            return Err("SIOCSIFNAME did not refuse a name as Linux does");
+        }
+        if request(true, DEV, "nioren1") != Ok(0)
+            || found("nioren1").as_deref() != Some(DEV)
+            || found(DEV).is_some()
+        {
+            return Err("SIOCSIFNAME did not rename the device");
+        }
+        Ok(())
+    })();
+    crate::handlers::__test_caps_reset();
+    narf_net::iface::unregister(DEV);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("userspace/socket", smoke_socket_ioctl_renames_an_interface);
+
 fn smoke_socket_mutation_ioctl_needs_net_admin() -> TestResult {
     let _kernel_buffers = crate::handlers::kernel_buffers_guard();
     narf_net::iface::register_loopback_iface();
@@ -19671,6 +19916,104 @@ fn smoke_wired_tcp_drop_closes_tcb() -> TestResult {
     result
 }
 kernel_test_in!("userspace/socket", smoke_wired_tcp_drop_closes_tcb);
+
+/// A connection that a program handed to a kernel service (`NBD_SET_SOCK`)
+/// outlives the program's descriptors, and closes with the service.
+fn smoke_kept_socket_outlives_its_descriptor() -> TestResult {
+    use narf_filesystem::stream_socket::KeptSocket;
+    use narf_net::tcp::core::{__install_test_tcb, __with_tcb, remove_tcb};
+    use narf_net::tcp_stack::{release, TcpState};
+
+    use crate::abi_test_support::{a0, call, with_setup, FAKE_TASK};
+    use crate::syscall::Syscall;
+
+    let peer = [10, 0, 2, 2];
+    let id = __install_test_tcb([10, 0, 2, 15], 31_127, peer, 10_809, TcpState::Established);
+    let state = || __with_tcb(id, |t| (t.state, t.fin_sent));
+    let result = with_setup(|| {
+        // `close` before the service is done, and after.
+        let socket = SocketFile::new(AF_INET, SOCK_STREAM);
+        *socket.state.lock() = SocketState::InetWired {
+            tcb_id: id,
+            peer_addr: u32::from_be_bytes(peer),
+            peer_port: 10_809,
+        };
+        let entry = || crate::fd::FdEntry {
+            ops: socket.clone(),
+            offset: 0,
+            flags: 0,
+            status_flags: crate::fd::O_RDWR,
+        };
+        let fd = crate::fd::install(FAKE_TASK, entry()).ok_or("no descriptor")?;
+        let first = KeptSocket::new(socket.clone()).ok_or("no stream socket")?;
+        let second = KeptSocket::new(socket.clone()).ok_or("no stream socket")?;
+        drop(second);
+        if state() != Some((TcpState::Established, false)) {
+            return Err("a service let go of an open socket, and that closed it");
+        }
+        if call(Syscall::Close.raw(), a0(fd as u64)) != Some(0) {
+            return Err("close failed");
+        }
+        if state() != Some((TcpState::Established, false)) {
+            return Err("close took the connection from the service");
+        }
+        drop(first);
+        drop(socket);
+        if state() != Some((TcpState::FinWait1, true)) {
+            return Err("the connection outlived the service");
+        }
+        Ok(())
+    });
+    remove_tcb(id);
+    release(id);
+    result
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_kept_socket_outlives_its_descriptor
+);
+
+/// The same for one of an `AF_UNIX` pair: it carries data after the program has
+/// closed it, and its peer sees the end when the service is done.
+fn smoke_kept_unix_socket_carries_on() -> TestResult {
+    use narf_filesystem::stream_socket::KeptSocket;
+
+    use crate::abi_test_support::{a0, call, with_setup, FAKE_TASK};
+    use crate::syscall::Syscall;
+
+    with_setup(|| {
+        let (near, far) = SocketFile::unix_stream_pair();
+        let fd = crate::fd::install(
+            FAKE_TASK,
+            crate::fd::FdEntry {
+                ops: near.clone(),
+                offset: 0,
+                flags: 0,
+                status_flags: crate::fd::O_RDWR,
+            },
+        )
+        .ok_or("no descriptor")?;
+        let kept = KeptSocket::new(near.clone()).ok_or("no stream socket")?;
+        drop(near);
+        if call(Syscall::Close.raw(), a0(fd as u64)) != Some(0) {
+            return Err("close failed");
+        }
+        let far = KeptSocket::new(far).ok_or("no stream socket")?;
+        let peer = far.stream_socket().ok_or("no stream socket")?;
+        let sent = peer.send_now(b"hello", false);
+        let mut buf = [0; 8];
+        let got = kept.stream_socket().map(|s| s.recv_now(&mut buf));
+        if sent != Ok(5) || got != Some(Ok(5)) || buf[..5] != *b"hello" {
+            return Err("the pair is broken after close");
+        }
+        drop(kept);
+        match peer.recv_now(&mut buf) {
+            Ok(0) => Ok(()),
+            _ => Err("the peer did not see the end of the stream"),
+        }
+    })
+}
+kernel_test_in!("userspace/socket", smoke_kept_unix_socket_carries_on);
 
 /// A connection accepted off the NIC (sshd's): the child's names are the
 /// TCB's four-tuple — `inet_getname` reads `inet_daddr`/`inet_dport` for the

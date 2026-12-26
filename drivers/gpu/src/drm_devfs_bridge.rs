@@ -911,6 +911,22 @@ impl FileOps for DriCardFile {
                     {
                         return result;
                     }
+                    // Closing a handle ends the buffer's mappings.
+                    if let Some(handle) =
+                        crate::amdgpu_vm::closed_handle(cmd, arg as usize, /*dumb*/ true)
+                    {
+                        let handle = handle?;
+                        if !self.virtgpu.holds(handle)
+                            && crate::amdgpu_vm::close_handle(
+                                handle,
+                                &self.amdgpu_vm,
+                                &self.amdgpu_gem,
+                            )
+                            .await
+                        {
+                            return Ok(0);
+                        }
+                    }
                     if let Some(result) = crate::drm_ioctl_bridge::amdgpu_create_dumb_async(
                         self.index,
                         cmd,
@@ -2270,6 +2286,20 @@ impl FileOps for DriRenderFile {
                         crate::amdgpu_gem::dispatch_async(cmd, arg as usize, &self.amdgpu_gem).await
                     {
                         return result;
+                    }
+                    // Closing a handle ends the buffer's mappings.
+                    if let Some(handle) =
+                        crate::amdgpu_vm::closed_handle(cmd, arg as usize, /*dumb*/ false)
+                    {
+                        if crate::amdgpu_vm::close_handle(
+                            handle?,
+                            &self.amdgpu_vm,
+                            &self.amdgpu_gem,
+                        )
+                        .await
+                        {
+                            return Ok(0);
+                        }
                     }
                     if let Some(result) = crate::amdgpu_vm::dispatch_async(
                         cmd,

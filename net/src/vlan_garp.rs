@@ -34,6 +34,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::narf_time::timer::{self, TimerList, TimerRef};
 
+use crate::iface::DevUid;
+
 /// `GARP_GVRP_ADDRESS`.
 pub const GARP_GVRP_ADDRESS: [u8; 6] = [0x01, 0x80, 0xc2, 0x00, 0x00, 0x21];
 /// `GVRP_ATTR_VID`, `GVRP_ATTR_MAX`.
@@ -263,19 +265,19 @@ struct State {
 #[repr(C)]
 struct GarpApplicant {
     join_timer: TimerList,
-    ifindex: u32,
+    uid: DevUid,
     /// `app->lock`.
     state: IrqSafeSpinLock<State>,
 }
 
-/// `dev->garp_port->applicants[GARP_APPLICATION_GVRP]`, by real ifindex.
-static PORTS: IrqSafeSpinLock<Vec<(u32, Arc<GarpApplicant>)>> = IrqSafeSpinLock::new(Vec::new());
+/// `dev->garp_port->applicants[GARP_APPLICATION_GVRP]`, by real device.
+static PORTS: IrqSafeSpinLock<Vec<(DevUid, Arc<GarpApplicant>)>> = IrqSafeSpinLock::new(Vec::new());
 
-fn applicant(ifindex: u32) -> Option<Arc<GarpApplicant>> {
+fn applicant(uid: DevUid) -> Option<Arc<GarpApplicant>> {
     PORTS
         .lock()
         .iter()
-        .find(|(i, _)| *i == ifindex)
+        .find(|(i, _)| *i == uid)
         .map(|(_, a)| a.clone())
 }
 
@@ -308,8 +310,8 @@ fn join_timer_arm(app: &Arc<GarpApplicant>) {
 }
 
 /// `garp_pdu_init`.
-fn pdu_init(ifindex: u32) -> Option<Pdu> {
-    let mtu = crate::iface::lookup_ifindex(ifindex)?.mtu as usize;
+fn pdu_init(uid: DevUid) -> Option<Pdu> {
+    let mtu = crate::iface::lookup_uid(uid)?.mtu as usize;
     // `skb_reserve(skb, LL_RESERVED_SPACE(dev) + LLC_RESERVE)`: the LLC
     // header comes out of the MTU.
     let cap = mtu.saturating_sub(LLC_PDU_UN_LEN);
@@ -334,13 +336,13 @@ fn append_end_mark(pdu: &mut Pdu) -> Result<(), ()> {
 /// `garp_pdu_queue`: two EndMarks, the LLC UI header
 /// (`llc_pdu_header_init` + `llc_pdu_init_as_ui_cmd`) and the 802.3 MAC
 /// header with the length of what follows (`llc_mac_hdr_init`).
-fn pdu_queue(ifindex: u32, st: &mut State) {
+fn pdu_queue(uid: DevUid, st: &mut State) {
     let Some(mut pdu) = st.pdu.take() else {
         return;
     };
     let _ = append_end_mark(&mut pdu);
     let _ = append_end_mark(&mut pdu);
-    let Some(dev) = crate::iface::lookup_ifindex(ifindex) else {
+    let Some(dev) = crate::iface::lookup_uid(uid) else {
         return;
     };
     let len = LLC_PDU_UN_LEN + pdu.buf.len();
@@ -354,8 +356,8 @@ fn pdu_queue(ifindex: u32, st: &mut State) {
 }
 
 /// `garp_queue_xmit`.
-fn queue_xmit(ifindex: u32, frames: Vec<Vec<u8>>) {
-    let Some(dev) = crate::iface::lookup_ifindex(ifindex) else {
+fn queue_xmit(uid: DevUid, frames: Vec<Vec<u8>>) {
+    let Some(dev) = crate::iface::lookup_uid(uid) else {
         return;
     };
     for frame in frames {
@@ -393,10 +395,10 @@ fn try_append_attr(pdu: &mut Pdu, key: &AttrKey, event: u8) -> Result<(), ()> {
 }
 
 /// `garp_pdu_append_attr`.
-fn append_attr(ifindex: u32, st: &mut State, key: &AttrKey, event: u8) -> Result<(), ()> {
+fn append_attr(uid: DevUid, st: &mut State, key: &AttrKey, event: u8) -> Result<(), ()> {
     loop {
         if st.pdu.is_none() {
-            st.pdu = Some(pdu_init(ifindex).ok_or(())?);
+            st.pdu = Some(pdu_init(uid).ok_or(())?);
         }
         let pdu = st.pdu.as_mut().ok_or(())?;
         if try_append_attr(pdu, key, event).is_ok() {
@@ -406,12 +408,12 @@ fn append_attr(ifindex: u32, st: &mut State, key: &AttrKey, event: u8) -> Result
             st.pdu = None;
             return Err(());
         }
-        pdu_queue(ifindex, st);
+        pdu_queue(uid, st);
     }
 }
 
 /// `garp_attr_event`.
-fn attr_event(ifindex: u32, st: &mut State, key: &AttrKey, event: GarpEvent) {
+fn attr_event(uid: DevUid, st: &mut State, key: &AttrKey, event: GarpEvent) {
     let Some(&cur) = st.gid.get(key) else {
         return;
     };
@@ -429,12 +431,12 @@ fn attr_event(ifindex: u32, st: &mut State, key: &AttrKey, event: GarpEvent) {
         Action::SJoinIn => {
             // "When appending the attribute fails, don't update state in
             // order to retry on next TRANSMIT_PDU event."
-            if append_attr(ifindex, st, key, GARP_JOIN_IN).is_err() {
+            if append_attr(uid, st, key, GARP_JOIN_IN).is_err() {
                 return;
             }
         }
         Action::SLeaveEmpty => {
-            let _ = append_attr(ifindex, st, key, GARP_LEAVE_EMPTY);
+            let _ = append_attr(uid, st, key, GARP_LEAVE_EMPTY);
             // "As a pure applicant, sending a leave message implies that
             // the attribute was unregistered and can be destroyed."
             st.gid.remove(key);
@@ -447,27 +449,27 @@ fn attr_event(ifindex: u32, st: &mut State, key: &AttrKey, event: GarpEvent) {
 }
 
 /// `garp_gid_event`.
-fn gid_event(ifindex: u32, st: &mut State, event: GarpEvent) {
+fn gid_event(uid: DevUid, st: &mut State, event: GarpEvent) {
     let keys: Vec<AttrKey> = st.gid.keys().cloned().collect();
     for key in keys {
-        attr_event(ifindex, st, &key, event);
+        attr_event(uid, st, &key, event);
     }
 }
 
 /// `garp_request_join` (`garp_attr_create`: new attributes start in VO).
-pub fn garp_request_join(ifindex: u32, data: &[u8], attrtype: u8) -> Result<(), i32> {
-    let app = applicant(ifindex).ok_or(19)?;
+pub fn garp_request_join(uid: DevUid, data: &[u8], attrtype: u8) -> Result<(), i32> {
+    let app = applicant(uid).ok_or(19)?;
     let len = u8::try_from(data.len()).map_err(|_| 12)?;
     let key = (attrtype, len, data.to_vec());
     let mut st = app.state.lock();
     st.gid.entry(key.clone()).or_insert(GARP_APPLICANT_VO);
-    attr_event(ifindex, &mut st, &key, GarpEvent::ReqJoin);
+    attr_event(uid, &mut st, &key, GarpEvent::ReqJoin);
     Ok(())
 }
 
 /// `garp_request_leave`.
-pub fn garp_request_leave(ifindex: u32, data: &[u8], attrtype: u8) {
-    let Some(app) = applicant(ifindex) else {
+pub fn garp_request_leave(uid: DevUid, data: &[u8], attrtype: u8) {
+    let Some(app) = applicant(uid) else {
         return;
     };
     let Ok(len) = u8::try_from(data.len()) else {
@@ -475,18 +477,18 @@ pub fn garp_request_leave(ifindex: u32, data: &[u8], attrtype: u8) {
     };
     let key = (attrtype, len, data.to_vec());
     let mut st = app.state.lock();
-    attr_event(ifindex, &mut st, &key, GarpEvent::ReqLeave);
+    attr_event(uid, &mut st, &key, GarpEvent::ReqLeave);
 }
 
 /// The join timer's work (`garp_join_timer`); it always re-arms.
 fn join_timer_run(app: &Arc<GarpApplicant>) {
     let frames = {
         let mut st = app.state.lock();
-        gid_event(app.ifindex, &mut st, GarpEvent::TransmitPdu);
-        pdu_queue(app.ifindex, &mut st);
+        gid_event(app.uid, &mut st, GarpEvent::TransmitPdu);
+        pdu_queue(app.uid, &mut st);
         core::mem::take(&mut st.queue)
     };
-    queue_xmit(app.ifindex, frames);
+    queue_xmit(app.uid, frames);
     join_timer_arm(app);
 }
 
@@ -498,28 +500,28 @@ fn join_timer_fn(r: TimerRef) {
 }
 
 /// `garp_init_applicant(dev, &vlan_gvrp_app)`.
-pub fn garp_init_applicant(ifindex: u32) -> Result<(), i32> {
-    if applicant(ifindex).is_some() {
+pub fn garp_init_applicant(uid: DevUid) -> Result<(), i32> {
+    if applicant(uid).is_some() {
         return Err(17);
     }
-    let dev = crate::iface::lookup_ifindex(ifindex).ok_or(19)?;
-    crate::iface::dev_hw_addr_add(dev.net_ns_id, ifindex, GARP_GVRP_ADDRESS, false)?;
+    let dev = crate::iface::lookup_uid(uid).ok_or(19)?;
+    crate::iface::dev_hw_addr_add(dev.net_ns_id, dev.ifindex, GARP_GVRP_ADDRESS, false)?;
     let app = Arc::new(GarpApplicant {
         join_timer: TimerList::new(join_timer_fn, 0),
-        ifindex,
+        uid,
         state: IrqSafeSpinLock::new(State::default()),
     });
-    PORTS.lock().push((ifindex, app.clone()));
+    PORTS.lock().push((uid, app.clone()));
     join_timer_arm(&app);
     Ok(())
 }
 
 /// `garp_uninit_applicant`: stop the join timer, flush with a final
 /// `GARP_EVENT_TRANSMIT_PDU`, forget every attribute, leave the group.
-pub fn garp_uninit_applicant(ifindex: u32) {
+pub fn garp_uninit_applicant(uid: DevUid) {
     let app = {
         let mut ports = PORTS.lock();
-        let Some(i) = ports.iter().position(|(x, _)| *x == ifindex) else {
+        let Some(i) = ports.iter().position(|(x, _)| *x == uid) else {
             return;
         };
         ports.remove(i).1
@@ -530,14 +532,14 @@ pub fn garp_uninit_applicant(ifindex: u32) {
     }
     let frames = {
         let mut st = app.state.lock();
-        gid_event(ifindex, &mut st, GarpEvent::TransmitPdu);
+        gid_event(uid, &mut st, GarpEvent::TransmitPdu);
         st.gid.clear();
-        pdu_queue(ifindex, &mut st);
+        pdu_queue(uid, &mut st);
         core::mem::take(&mut st.queue)
     };
-    queue_xmit(ifindex, frames);
-    if let Some(dev) = crate::iface::lookup_ifindex(ifindex) {
-        let _ = crate::iface::dev_hw_addr_del(dev.net_ns_id, ifindex, GARP_GVRP_ADDRESS, false);
+    queue_xmit(uid, frames);
+    if let Some(dev) = crate::iface::lookup_uid(uid) {
+        let _ = crate::iface::dev_hw_addr_del(dev.net_ns_id, dev.ifindex, GARP_GVRP_ADDRESS, false);
     }
 }
 
@@ -556,7 +558,7 @@ fn parse_end_mark(pdu: &[u8], off: &mut usize) -> bool {
 
 /// `garp_pdu_parse_attr`.
 fn parse_attr(
-    ifindex: u32,
+    uid: DevUid,
     st: &mut State,
     pdu: &[u8],
     off: &mut usize,
@@ -577,7 +579,7 @@ fn parse_attr(
             if !data.is_empty() {
                 return Err(());
             }
-            gid_event(ifindex, st, GarpEvent::RLeaveEmpty);
+            gid_event(uid, st, GarpEvent::RLeaveEmpty);
             return Ok(());
         }
         GARP_JOIN_EMPTY => GarpEvent::RJoinEmpty,
@@ -590,19 +592,19 @@ fn parse_attr(
         return Err(());
     }
     let key = (attrtype, data.len() as u8, data.to_vec());
-    attr_event(ifindex, st, &key, event);
+    attr_event(uid, st, &key, event);
     Ok(())
 }
 
 /// `garp_pdu_parse_msg`.
-fn parse_msg(ifindex: u32, st: &mut State, pdu: &[u8], off: &mut usize) -> Result<(), ()> {
+fn parse_msg(uid: DevUid, st: &mut State, pdu: &[u8], off: &mut usize) -> Result<(), ()> {
     let attrtype = *pdu.get(*off).ok_or(())?;
     if attrtype == 0 {
         return Err(());
     }
     *off += 1;
     while pdu.len() > *off {
-        parse_attr(ifindex, st, pdu, off, attrtype)?;
+        parse_attr(uid, st, pdu, off, attrtype)?;
         if parse_end_mark(pdu, off) {
             break;
         }
@@ -610,9 +612,9 @@ fn parse_msg(ifindex: u32, st: &mut State, pdu: &[u8], off: &mut usize) -> Resul
     Ok(())
 }
 
-/// `garp_pdu_rcv`: a GARP PDU (from its protocol id) for `ifindex`.
-fn garp_pdu_rcv(ifindex: u32, pdu: &[u8]) {
-    let Some(app) = applicant(ifindex) else {
+/// `garp_pdu_rcv`: a GARP PDU (from its protocol id) for `uid`.
+fn garp_pdu_rcv(uid: DevUid, pdu: &[u8]) {
+    let Some(app) = applicant(uid) else {
         return;
     };
     match pdu.get(..2) {
@@ -622,7 +624,7 @@ fn garp_pdu_rcv(ifindex: u32, pdu: &[u8]) {
     let mut off = 2;
     let mut st = app.state.lock();
     while pdu.len() > off {
-        if parse_msg(ifindex, &mut st, pdu, &mut off).is_err() {
+        if parse_msg(uid, &mut st, pdu, &mut off).is_err() {
             break;
         }
         if parse_end_mark(pdu, &mut off) {
@@ -673,26 +675,26 @@ pub fn stp_llc_rcv(
     if !(GARP_ADDR_MIN..=GARP_ADDR_MAX).contains(&dest[5]) || dest != GARP_GVRP_ADDRESS {
         return;
     }
-    garp_pdu_rcv(dev.ifindex, data);
+    garp_pdu_rcv(dev.uid, data);
 }
 
-/// The applicant state of `data` on `ifindex` (tests, diagnostics).
-pub fn attr_state(ifindex: u32, data: &[u8], attrtype: u8) -> Option<u8> {
-    let app = applicant(ifindex)?;
+/// The applicant state of `data` on `uid` (tests, diagnostics).
+pub fn attr_state(uid: DevUid, data: &[u8], attrtype: u8) -> Option<u8> {
+    let app = applicant(uid)?;
     let len = u8::try_from(data.len()).ok()?;
     let st = app.state.lock();
     st.gid.get(&(attrtype, len, data.to_vec())).copied()
 }
 
-/// Whether `ifindex` has an applicant.
-pub fn has_applicant(ifindex: u32) -> bool {
-    applicant(ifindex).is_some()
+/// Whether `uid` has an applicant.
+pub fn has_applicant(uid: DevUid) -> bool {
+    applicant(uid).is_some()
 }
 
-/// Run `ifindex`'s join timer now (tests).
+/// Run `uid`'s join timer now (tests).
 #[doc(hidden)]
-pub fn __join_timer_fire(ifindex: u32) {
-    if let Some(app) = applicant(ifindex) {
+pub fn __join_timer_fire(uid: DevUid) {
+    if let Some(app) = applicant(uid) {
         join_timer_run(&app);
     }
 }

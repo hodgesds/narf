@@ -25,7 +25,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use narf_filesystem::write_count::WriteCount;
 use narf_filesystem::{FileOps, FsError, FsFuture, Mode, Stat, SuperActive};
@@ -132,9 +132,10 @@ pub(crate) struct OpenFileDescription {
     fasync: IrqSafeSpinLock<FasyncConfig>,
     /// Persistent-readiness subscription key reserved for this description.
     fasync_waiter_id: u64,
-    /// Used only to remove the persistent readiness callback when the last
-    /// alias closes. Weak avoids a description -> file -> waker -> description
-    /// cycle; the callback itself also retains only a Weak description.
+    /// Used only when the last alias closes: to remove the persistent readiness
+    /// callback, and to tell of the close of a pipe or a socket. Weak avoids a
+    /// description -> file -> waker -> description cycle; the callback itself also
+    /// retains only a Weak description.
     fasync_ops: Weak<dyn FileOps>,
     /// What the file names — Linux `file::f_path`, kept as [`names`]
     /// describes. Set when the file is opened by path and read by everything
@@ -142,10 +143,14 @@ pub(crate) struct OpenFileDescription {
     /// `*at` syscall's directory, the inotify/fanotify close event `__fput`
     /// sends (`fsnotify_close`).
     name: IrqSafeSpinLock<Option<names::FileName>>,
+    /// [`Self::is_unnotified`].
+    unnotified: AtomicBool,
+    /// [`Self::is_asked_about`].
+    asked_about: AtomicBool,
     /// The file is open for writing (`FMODE_WRITER`), or it is the one that a
-    /// program runs from: until the last use of the description is gone. Before
-    /// the superblock, as it holds the inode.
-    write_count: Option<Arc<WriteCount>>,
+    /// program runs from: until the last use of the description is gone. Held for
+    /// its drop, before the superblock, as it holds the inode.
+    _write_count: Option<Arc<WriteCount>>,
     /// The active reference on the superblock of the mount the file was
     /// opened through — Linux's `file::f_path.mnt`, whose reference keeps a
     /// lazily detached mount, and so its superblock, alive until `__fput`
@@ -256,14 +261,13 @@ impl Drop for OpenFileDescription {
         // O_WRONLY and O_RDWR but not access mode 3), IN_CLOSE_NOWRITE
         // otherwise, and nothing for O_PATH (FMODE_NONOTIFY).
         let flags = self.status_flags.load(Ordering::Acquire);
-        // The file stops being listed under its name either way; an unlinked
-        // one has no name left for the event to carry.
-        if let Some(name) = names::unbind(self).filter(|name| name.leads_there()) {
-            if flags & O_PATH == 0 {
-                let accmode = flags & O_ACCMODE;
-                let writable = accmode == O_WRONLY || accmode == O_RDWR;
-                crate::mqueue::notify_close(&name, writable);
-            }
+        let accmode = flags & O_ACCMODE;
+        let writable = accmode == O_WRONLY || accmode == O_RDWR;
+        if let Some(name) = names::unbind(self) {
+            crate::fsnotify::hooks::closed(&name, writable, self.is_unnotified());
+        } else if !self.is_unnotified() {
+            // The descriptor lets go of the file after this.
+            crate::fsnotify::hooks::closed_unnamed(&self.fasync_ops, writable);
         }
     }
 }
@@ -271,18 +275,19 @@ impl Drop for OpenFileDescription {
 pub(crate) type Description = Arc<OpenFileDescription>;
 
 /// An open file that no descriptor leads to: the one a program runs from
-/// (`mm->exe_file`). It has no name until it is bound to one, and like an
-/// `O_PATH` file it sends no close event. `run` is what [`deny_write_access`]
-/// said of it.
+/// (`mm->exe_file`), opened with `O_RDONLY`, or a place alone (`struct path`), with
+/// `O_PATH`. It has no name until it is bound to one. `run` is what
+/// [`deny_write_access`] said of it.
 pub(crate) fn open_without_descriptor(
     ops: &Arc<dyn FileOps>,
     run: Option<Arc<WriteCount>>,
+    status_flags: u32,
 ) -> Description {
     let entry = FdEntry {
         ops: Arc::clone(ops),
         offset: 0,
         flags: 0,
-        status_flags: O_PATH,
+        status_flags,
     };
     FdTable::description_with(&entry, 0, run)
 }
@@ -402,6 +407,43 @@ impl OpenFileDescription {
         }
     }
 
+    /// Whether it was opened by path.
+    pub(crate) fn has_name(&self) -> bool {
+        self.name.lock().is_some()
+    }
+
+    /// [`names::FileName::is_watched_for`] of the name this file has.
+    pub(crate) fn is_watched_for(&self, mask: u32) -> bool {
+        (self.name.lock().as_ref()).is_some_and(|name| name.is_watched_for(mask))
+    }
+
+    /// `FMODE_NONOTIFY`: what is done by this file is told to nobody. So it is for
+    /// an `O_PATH` file, and for one that a fanotify event handed out.
+    pub(crate) fn is_unnotified(&self) -> bool {
+        self.unnotified.load(Ordering::Relaxed) || self.status_flags() & O_PATH != 0
+    }
+
+    /// Whether it is to be one ([`Self::is_unnotified`]): for good, before anybody
+    /// else has it, or for as long as its open is not done.
+    pub(crate) fn set_unnotified(&self, unnotified: bool) {
+        self.unnotified.store(unnotified, Ordering::Relaxed);
+    }
+
+    /// Whether somebody wants to be asked before this file is read or written. That
+    /// is settled when it is opened, and it is false (`FMODE_NONOTIFY_PERM`) for a
+    /// file that was open before anybody wanted to.
+    pub(crate) fn is_asked_about(&self) -> bool {
+        self.asked_about.load(Ordering::Relaxed)
+    }
+
+    /// `file_set_fsnotify_mode_from_watchers`, once the file has its name.
+    fn settle_asking(&self) {
+        use crate::fsnotify::{bits, mark};
+        const ASKED: u32 = bits::ACCESS_PERM | bits::PRE_ACCESS;
+        let is_asked = mark::interested(ASKED) && self.is_watched_for(ASKED);
+        self.asked_about.store(is_asked, Ordering::Relaxed);
+    }
+
     /// Hold `active`, the superblock of the mount this file was opened
     /// through, for as long as the description lives. A file opened on one
     /// path has one mount; naming it again replaces the reference.
@@ -430,12 +472,6 @@ impl OpenFileDescription {
     /// (`vma->vm_file`) or an executable (`mm->exe_file`).
     pub(crate) fn mount_reference(&self) -> Option<Arc<narf_filesystem::SuperActive>> {
         self.mount.lock().clone()
-    }
-
-    /// What makes the file count as open for writing, for a mapping of it to hold
-    /// as well (`vma->vm_file`).
-    pub(crate) fn write_count(&self) -> Option<Arc<WriteCount>> {
-        self.write_count.clone()
     }
 
     /// The `s_flags` of the superblock this file was opened through
@@ -473,10 +509,8 @@ impl OpenFileDescription {
     }
 
     /// The flags of the mount that it was opened on. A file on the kernel's own
-    /// mount of a filesystem (`kern_mount`), as a memfd is, has none.
-    ///
-    /// LINUX-GAP: a fanotify event's descriptor does not know which mount it
-    /// is on, so reads through it move no time.
+    /// mount of a filesystem (`kern_mount`), as a memfd is, has none. Where it is not
+    /// known which mount it is, reads move no time.
     fn atime_policy(&self) -> u64 {
         let named = (self.name.lock().as_ref()).map(names::FileName::own_mount_flags);
         named.unwrap_or_else(|| match self.mount_reference() {
@@ -1022,12 +1056,14 @@ impl FdTable {
         entry: FdEntry,
         landlock_denied: u32,
         writer: Option<Arc<WriteCount>>,
+        unnotified: bool,
     ) -> bool {
         if !self.reserved.contains(&fd) || self.slots.get(fd as usize).is_some_and(Option::is_some)
         {
             return false;
         }
         let description = Self::description_with(&entry, landlock_denied, writer);
+        description.set_unnotified(unnotified);
         self.set_with_description(fd, entry, description);
         true
     }
@@ -1089,12 +1125,14 @@ impl FdTable {
             fasync_waiter_id: next_fasync_waiter_id(),
             fasync_ops: Arc::downgrade(&entry.ops),
             name: IrqSafeSpinLock::new(None),
+            unnotified: AtomicBool::new(false),
+            asked_about: AtomicBool::new(false),
             mount: IrqSafeSpinLock::new(None),
             landlock_denied,
             signal_domain: IrqSafeSpinLock::new(None),
             cred: IrqSafeSpinLock::new(None),
             locked_file: IrqSafeSpinLock::new(None),
-            write_count,
+            _write_count: write_count,
             dir_stream: narf_filesystem::DirStream::new(),
         })
     }
@@ -1462,11 +1500,10 @@ fn fresh_table() -> FdTable {
         if let Some(description) = t.description(fd) {
             names::bind(
                 &description,
+                &console,
                 String::from("/dev/console"),
                 names::OpenedOn::default(),
                 false,
-                false,
-                console.inode_key(),
             );
         }
     }
@@ -1603,6 +1640,7 @@ pub(crate) struct FdReservation {
     active: bool,
     landlock_denied: u32,
     writer: Option<Arc<WriteCount>>,
+    unnotified: bool,
     kept: Option<Arc<KeptFile>>,
 }
 
@@ -1627,6 +1665,12 @@ impl FdReservation {
         self.landlock_denied = rights;
     }
 
+    /// The file to be installed is one that nobody is told of
+    /// ([`OpenFileDescription::is_unnotified`]).
+    pub(crate) fn set_unnotified(&mut self) {
+        self.unnotified = true;
+    }
+
     /// The reserved descriptor number, for ioctls that copy it out to the
     /// caller before `fd_install` (Linux `sync_file_ioctl_merge`,
     /// `dma_buf_export_sync_file`).
@@ -1642,7 +1686,14 @@ impl FdReservation {
             return None;
         }
         let installed = with_table(self.task_id, |table| {
-            table.install_reserved(self.fd, entry, self.landlock_denied, self.writer.take())
+            let writer = self.writer.take();
+            table.install_reserved(
+                self.fd,
+                entry,
+                self.landlock_denied,
+                writer,
+                self.unnotified,
+            )
         })
         .unwrap_or(false);
         if installed {
@@ -1672,6 +1723,7 @@ pub(crate) fn reserve(task_id: u64) -> Option<FdReservation> {
         active: true,
         landlock_denied: 0,
         writer: None,
+        unnotified: false,
         kept: None,
     })
 }
@@ -2013,13 +2065,14 @@ pub fn console_winsize() -> Winsize {
 
 /// Set the console window size (TIOCSWINSZ); SIGWINCH to the foreground
 /// process group when it changed.
-pub fn set_console_winsize(ws: Winsize) {
-    console_port().resize(narf_filesystem::devfs_pty::WinSize {
+pub fn set_console_winsize(ws: Winsize) -> Result<(), FsError> {
+    let size = narf_filesystem::devfs_pty::WinSize {
         rows: ws.ws_row,
         cols: ws.ws_col,
         xpixel: ws.ws_xpixel,
         ypixel: ws.ws_ypixel,
-    });
+    };
+    narf_filesystem::console_tty::set_winsize(console_port(), size)
 }
 
 /// Reset terminal state — test hook. The console's foreground pgrp +
@@ -2293,7 +2346,7 @@ impl FileOps for ConsoleFile {
                 // round-trip from `[u8; 8]` is sound.
                 // SAFETY: Valid memory or trusted environment
                 let ws: Winsize = unsafe { core::mem::transmute(bytes) };
-                set_console_winsize(ws);
+                set_console_winsize(ws)?;
                 Ok(0)
             }
             FIONREAD => {
@@ -2706,7 +2759,7 @@ fn release_closed(task: u64, file: ClosedFile) {
 /// waits forever for an accept that never comes.
 ///
 /// A file still open in this task's table or any other task's (a fork or
-/// SCM_RIGHTS sharer) stays bound.
+/// SCM_RIGHTS sharer) stays bound, and so does one that a kernel service keeps.
 fn release_registration(task: u64, ops: &Arc<dyn FileOps>) {
     let Some(sock) = ops
         .as_any()
@@ -2730,6 +2783,14 @@ fn release_registration(task: u64, ops: &Arc<dyn FileOps>) {
     if !has_duplicate && !ops_held_by_other_task(task, ops) {
         sock.unregister();
     }
+}
+
+/// The last kernel service that kept the socket `ops` let go of it: do what the
+/// close of its last descriptor would have done, if that is past already.
+pub(crate) fn release_unopened(ops: &Arc<dyn FileOps>) {
+    /// No task has this id, so every table is looked at.
+    const NOBODY: u64 = u64::MAX;
+    release_registration(NOBODY, ops);
 }
 
 /// Whether any fd table OTHER than `closing_task`'s still holds `ops`.

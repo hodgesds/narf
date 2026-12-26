@@ -2047,7 +2047,8 @@ fn smoke_fs_root_mount_walker_yields_no_mountable_on_empty_registry() -> TestRes
     __reset_for_test();
     // No FS factories registered → walker can't find a mount even
     // if block devices have known FS magic.
-    let auth: Cap<MountPoint, Grant> = Cap::bootstrap();
+    let auth: Cap<MountPoint, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // This test covers factory exhaustion, independent of any `root=` selector
     // the QEMU harness may have supplied for its own boot disk.
     match try_mount_root_with(&auth, None) {
@@ -2209,7 +2210,8 @@ fn smoke_root_mount_selector_no_match_refuses() -> TestResult {
     use crate::MountPoint;
     use narf_capabilities::{Cap, Grant};
     __reset_for_test();
-    let auth: Cap<MountPoint, Grant> = Cap::bootstrap();
+    let auth: Cap<MountPoint, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // No registered block device named "doesnt-exist" — walker
     // must refuse rather than fall through to a different device.
     let sel = RootSelector::ByName(alloc::string::String::from("doesnt-exist-p1"));
@@ -5060,7 +5062,7 @@ fn smoke_fs_fuse_batches_forgets() -> TestResult {
 kernel_test_in!("filesystem", smoke_fs_fuse_batches_forgets);
 
 /// Encode a `fuse_out_header` + `body` reply for `unique`.
-fn fuse_reply(unique: u64, error: i32, body: &[u8]) -> alloc::vec::Vec<u8> {
+pub(crate) fn fuse_reply(unique: u64, error: i32, body: &[u8]) -> alloc::vec::Vec<u8> {
     use crate::fuse::*;
     let total = core::mem::size_of::<FuseOutHeader>() + body.len();
     let hdr = FuseOutHeader {
@@ -8023,7 +8025,10 @@ kernel_test_in!("filesystem", smoke_fs_fuse_sysfs_connection_controls);
 fn unmount_for_test_fuse(path: &str) -> Result<(), crate::FsError> {
     use narf_capabilities::Cap;
     let handle: Cap<crate::MountPoint, narf_capabilities::Write> =
-        Cap::<crate::MountPoint, narf_capabilities::Write>::bootstrap();
+        Cap::<crate::MountPoint, narf_capabilities::Write>::bootstrap_with(
+            &crate::creator::creator(),
+        )
+        .expect("creator-gated mint (#1538)");
     crate::registry().unmount(&handle, path)
 }
 
@@ -9207,11 +9212,28 @@ fn open_dev_node_for_test(name: &str) -> Option<alloc::sync::Arc<dyn crate::File
         .flatten()
 }
 
+/// No VT has a text for as long as the value is there.
+struct NoTextConsole(Option<&'static narf_console::VtTextOps>);
+
+impl NoTextConsole {
+    fn new() -> Self {
+        Self(narf_console::__test_swap_vt_text_ops(None))
+    }
+}
+
+impl Drop for NoTextConsole {
+    fn drop(&mut self) {
+        let _ = narf_console::__test_swap_vt_text_ops(self.0);
+    }
+}
+
 // /dev/tty1 exists and is VT 1's tty — getty@tty1 opens it. Also exercises TIOCGWINSZ + the
 // TIOCSWINSZ→TIOCGWINSZ round-trip glibc's `TIOCGWINSZ`/`resize` use.
 fn smoke_devfs_tty1_is_console_and_winsize_roundtrip() -> TestResult {
     use crate::devfs_pty::{TIOCGWINSZ, TIOCSWINSZ};
     crate::console_tty::__test_reset_cooked();
+    // Without a text console any size will do.
+    let _console = NoTextConsole::new();
     let tty1 = match open_dev_tty1_for_test() {
         Some(t) => t,
         None => return TestResult::Fail("resolve /dev/tty1 failed"),
@@ -9297,6 +9319,7 @@ fn smoke_console_resize_raises_sigwinch_once() -> TestResult {
     }
 
     crate::console_tty::__test_reset_cooked();
+    let _console = NoTextConsole::new();
     CALLS.store(0, Ordering::Release);
     LAST.store(0, Ordering::Release);
     install_pty_signal_hook(hook);
@@ -9808,7 +9831,8 @@ fn smoke_root_mount_boot_only_skips_unidentified_disks() -> TestResult {
         Arc::new(Zeros),
         Some(esp_meta),
     );
-    let auth: Cap<MountPoint, Grant> = Cap::bootstrap();
+    let auth: Cap<MountPoint, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let selector = RootSelector::ByName(alloc::string::String::from("dp-fs-disk0p1"));
 
     let result = (|| {

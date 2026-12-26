@@ -107,7 +107,8 @@ fn fixture(pg: bool, mgcg: bool) -> (Pool, Engine<Fake>) {
             delays: Arc::new(AtomicU32::new(0)),
             advance: true,
         },
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         layout: Layout {
             vcn: VCN,
             nbio: NBIO,
@@ -341,7 +342,16 @@ fn jpeg4_new_rejects_short_doorbells() -> TestResult {
         kind: narf_bus::BarKind::Mmio64 { prefetchable: true },
     };
     // SAFETY: cold owner on the descriptor; no live hardware.
-    let short_new = unsafe { Jpeg::new(&gpu, Cap::bootstrap(), &pool, short, true, false) };
+    let short_new = unsafe {
+        Jpeg::new(
+            &gpu,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            &pool,
+            short,
+            true,
+            false,
+        )
+    };
     if !matches!(short_new, Err(Error::Invalid)) {
         return TestResult::Fail("short doorbell BAR accepted");
     }
@@ -352,7 +362,18 @@ fn jpeg4_new_rejects_short_doorbells() -> TestResult {
         kind: narf_bus::BarKind::Mmio64 { prefetchable: true },
     };
     // SAFETY: cold owner on the descriptor; no live hardware.
-    if unsafe { Jpeg::new(&gpu, Cap::bootstrap(), &pool, doorbells, true, false) }.is_err() {
+    if unsafe {
+        Jpeg::new(
+            &gpu,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            &pool,
+            doorbells,
+            true,
+            false,
+        )
+    }
+    .is_err()
+    {
         return TestResult::Fail("valid Jpeg::new rejected");
     }
     TestResult::Pass

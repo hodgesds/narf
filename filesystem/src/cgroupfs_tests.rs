@@ -993,6 +993,208 @@ kernel_test_in!(
     smoke_cgroup_pids_fork_is_counted_before_it_joins
 );
 
+/// A controller that is turned on for cgroups with tasks takes the tasks over
+/// (`cgroup_update_dfl_csses`), and one that is turned off leaves them to the
+/// levels above, with the limits there.
+#[cfg(all(feature = "cgroup-pids", feature = "cgroup-cpu"))]
+fn smoke_cgroup_controllers_take_over_the_tasks() -> TestResult {
+    use crate::cgroupfs::{fork_thread_inherit, thread_exited};
+
+    const PID: u64 = 4_100_000_031;
+    const THREAD: u64 = 4_100_000_032;
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::pids::PidsController));
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::cpu::CpuController));
+    let weight = |id: u64| narf_scheduler::cgroup_cpu_config_for_key(id).map(|cfg| cfg.weight);
+    let limited =
+        |id: u64| narf_scheduler::cgroup_cpu_config_for_key(id).is_some_and(|cfg| cfg.quota != 0);
+    with_root_controller("pids", "t_take_over", |top| {
+        let root = root_dir();
+        let result = (|| {
+            let err = |what: &'static str| move |()| what;
+            write_attr(&root, "cgroup.subtree_control", b"+cpu")
+                .map_err(err("enabling cpu in the root failed"))?;
+            write_attr(top, "cpu.weight", b"200").map_err(err("setting cpu.weight failed"))?;
+            write_attr(top, "cpu.max", b"50000 100000").map_err(err("setting cpu.max failed"))?;
+            let Some(Ok(child)) = poll_once(top.mkdir("c")) else {
+                return Err("mkdir of the child failed");
+            };
+            let Some(Ok(leaf)) = poll_once(child.mkdir("leaf")) else {
+                return Err("mkdir of the leaf failed");
+            };
+            attach_pid(&leaf, PID).map_err(err("attaching the pid failed"))?;
+            fork_thread_inherit(PID, PID, THREAD);
+            for _ in 0..2 {
+                write_attr(top, "cgroup.subtree_control", b"+pids +cpu")
+                    .map_err(err("enabling the controllers failed"))?;
+                let count = |dir: &Arc<dyn DirOps>| read_attr(dir, "pids.current");
+                if count(&child).unwrap_or_default().trim() != "2"
+                    || count(top).unwrap_or_default().trim() != "2"
+                {
+                    return Err("pids.current misses tasks that were there before");
+                }
+                write_attr(&child, "cpu.weight", b"50")
+                    .map_err(err("setting the weight failed"))?;
+                if [PID, THREAD].map(weight) != [Some(100); 2] {
+                    return Err("a new cpu.weight does not reach tasks that were there before");
+                }
+                write_attr(top, "cgroup.subtree_control", b"-pids -cpu")
+                    .map_err(err("disabling the controllers failed"))?;
+                if [PID, THREAD].map(weight) != [Some(200); 2]
+                    || ![PID, THREAD].into_iter().all(limited)
+                {
+                    return Err("the levels above lost tasks with the controller");
+                }
+                if count(top).unwrap_or_default().trim() != "2" {
+                    return Err("pids.current of the level above changed");
+                }
+            }
+            thread_exited(THREAD);
+            task_exited(PID);
+            if weight(PID).is_some() || weight(THREAD).is_some() {
+                return Err("an exited task left its limits behind");
+            }
+            if read_attr(top, "pids.current").unwrap_or_default().trim() != "0" {
+                return Err("the exits did not take the counts back");
+            }
+            Ok(())
+        })();
+        thread_exited(THREAD);
+        task_exited(PID);
+        if let Some(child) = top.lookup_dir("c") {
+            let _ = poll_once(child.rmdir("leaf"));
+        }
+        let _ = poll_once(top.rmdir("c"));
+        let _ = write_attr(&root, "cgroup.subtree_control", b"-cpu");
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(msg) => TestResult::Fail(msg),
+        }
+    })
+}
+#[cfg(all(feature = "cgroup-pids", feature = "cgroup-cpu"))]
+kernel_test_in!(
+    "filesystem/cgroupfs",
+    smoke_cgroup_controllers_take_over_the_tasks
+);
+
+/// A task that was being forked while `cpu` was turned off for its cgroup has the
+/// limits of the levels above, whichever of the two ends first.
+#[cfg(feature = "cgroup-cpu")]
+fn smoke_cgroup_cpu_fork_meets_a_controller_that_goes() -> TestResult {
+    use crate::cgroupfs::controller::{Controller, ControllerState};
+
+    const PID: u64 = 4_100_371_103;
+    let controller = crate::cgroupfs::cpu::CpuController;
+    let limited =
+        || narf_scheduler::cgroup_cpu_config_for_key(PID).is_some_and(|config| config.quota != 0);
+    for level_goes_first in [true, false] {
+        let top: Arc<dyn ControllerState> = controller.new_state(None);
+        let level = controller.new_state(Some(top.clone()));
+        let written = top.write("cpu.max", b"50000 100000").is_ok();
+        // The fork saw both levels, and the one that goes does not know of it.
+        level.on_attach(PID);
+        top.on_attach(PID);
+        if level_goes_first {
+            drop(level);
+            top.post_fork(PID);
+        } else {
+            top.post_fork(PID);
+            drop(level);
+        }
+        let held = limited();
+        top.on_detach(PID);
+        if !written || !held {
+            return TestResult::Fail("a forked task lost the limits of the levels above");
+        }
+        if limited() {
+            return TestResult::Fail("a task that went left its limit behind");
+        }
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "cgroup-cpu")]
+kernel_test_in!(
+    "filesystem/cgroupfs",
+    smoke_cgroup_cpu_fork_meets_a_controller_that_goes
+);
+
+/// A task that is moved has the limits of the cgroup that it leaves until it has
+/// those of the next one, and one that exits has none.
+#[cfg(feature = "cgroup-cpu")]
+fn smoke_cgroup_cpu_move_keeps_a_limit() -> TestResult {
+    use crate::cgroupfs::with_chain_states;
+
+    const PID: u64 = 4_100_371_105;
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::cpu::CpuController));
+    let limited =
+        || narf_scheduler::cgroup_cpu_config_for_key(PID).is_some_and(|config| config.quota != 0);
+    with_root_controller("cpu", "t_cpu_move", |cg| {
+        let ready = write_attr(cg, "cpu.max", b"50000 100000").is_ok()
+            && attach_pid(cg, PID).is_ok()
+            && limited();
+        // The first half of a move, and the way back.
+        with_chain_states(PID, "cpu", |state| state.on_detach(PID));
+        let held = limited();
+        with_chain_states(PID, "cpu", |state| state.on_attach(PID));
+        task_exited(PID);
+        if !ready {
+            return TestResult::Fail("the cgroup with a limit could not be set up");
+        }
+        if !held {
+            return TestResult::Fail("a task that is being moved has no limit");
+        }
+        if limited() {
+            return TestResult::Fail("an exited task left its limit behind");
+        }
+        TestResult::Pass
+    })
+}
+#[cfg(feature = "cgroup-cpu")]
+kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_cpu_move_keeps_a_limit);
+
+/// A task that is moved while its fork ends has the settings of the cgroup that
+/// it is in, whichever of the two looks last, and none of the one it left.
+#[cfg(feature = "cgroup-cpu")]
+fn smoke_cgroup_cpu_fork_meets_a_move() -> TestResult {
+    use crate::cgroupfs::controller::{Controller, ControllerState};
+
+    const PID: u64 = 4_100_371_104;
+    let controller = crate::cgroupfs::cpu::CpuController;
+    let weight = || narf_scheduler::cgroup_cpu_config_for_key(PID).map(|config| config.weight);
+    for fork_looks_first in [true, false] {
+        let top: Arc<dyn ControllerState> = controller.new_state(None);
+        let from = controller.new_state(Some(top.clone()));
+        let to = controller.new_state(Some(top.clone()));
+        let set =
+            from.write("cpu.weight", b"200").is_ok() && to.write("cpu.weight", b"300").is_ok();
+        if fork_looks_first {
+            from.post_fork(PID);
+            to.on_attach(PID);
+        } else {
+            to.on_attach(PID);
+            from.post_fork(PID);
+            from.on_detach(PID);
+        }
+        to.post_fork(PID);
+        let arrived = weight();
+        let written = from.write("cpu.weight", b"400").is_ok();
+        let kept = weight();
+        to.on_detach(PID);
+        if !set || !written || arrived != Some(300) {
+            return TestResult::Fail("a moved task does not have the weight of its cgroup");
+        }
+        if kept != Some(300) {
+            return TestResult::Fail("the cgroup that a task left still reaches it");
+        }
+        if weight().is_some() {
+            return TestResult::Fail("a task that went left its weight behind");
+        }
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "cgroup-cpu")]
+kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_cpu_fork_meets_a_move);
+
 /// `cgroup.kill` reaches a child that is not in the cgroup yet: the fork sees
 /// the write, at this level or above, until it has ended.
 fn smoke_cgroup_kill_is_seen_by_a_fork() -> TestResult {
@@ -1481,7 +1683,9 @@ fn smoke_cgroup_uncharge_is_allocation_free() -> TestResult {
             return TestResult::Fail("setup charge was denied");
         }
         let charged = read_current(cg);
-        let cap: Cap<HeapAuthority, Grant> = Cap::<HeapAuthority, Grant>::bootstrap();
+        let cap: Cap<HeapAuthority, Grant> =
+            Cap::<HeapAuthority, Grant>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
         if install_heap_backend(&cap, &UNCHARGE_COUNTING_HEAP).is_err() {
             let _ = memory::charge_hook_for_test(pid, -4096);
             task_exited(pid);
@@ -3631,19 +3835,21 @@ kernel_test_in!(
 /// a fix that fired only for the emptied cgroup would still hang the
 /// parent slice's job.
 fn smoke_cgroup_events_emits_inotify_modify() -> TestResult {
-    use core::sync::atomic::{AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     static HITS: AtomicUsize = AtomicUsize::new(0);
     static SAW_CHILD: AtomicUsize = AtomicUsize::new(0);
     static SAW_ROOT: AtomicUsize = AtomicUsize::new(0);
+    // The directories, by inode number.
+    static CHILD: AtomicU64 = AtomicU64::new(0);
+    static ROOT: AtomicU64 = AtomicU64::new(0);
 
     fn record(file: &crate::ModifiedFile<'_>) {
-        let path = file.path;
         HITS.fetch_add(1, Ordering::AcqRel);
-        if !path.ends_with("/cgroup.events") {
+        if file.name != "cgroup.events" || file.inodes != crate::shared_inodes::CGROUP2 {
             return;
         }
-        if path == "/sys/fs/cgroup/t_evt_p/t_evt/cgroup.events" {
+        if file.dir == CHILD.load(Ordering::Acquire) {
             SAW_CHILD.fetch_add(1, Ordering::AcqRel);
         }
         // The ancestor watched is an intermediate cgroup this test CREATES,
@@ -3653,7 +3859,7 @@ fn smoke_cgroup_events_emits_inotify_modify() -> TestResult {
         // anywhere in the tree — and not emitting IN_MODIFY is then correct
         // Linux behaviour, not a bug. Watching the root made this test pass
         // alone and fail in the full suite purely on test ordering.
-        if path == "/sys/fs/cgroup/t_evt_p/cgroup.events" {
+        if file.dir == ROOT.load(Ordering::Acquire) {
             SAW_ROOT.fetch_add(1, Ordering::AcqRel);
         }
     }
@@ -3674,6 +3880,9 @@ fn smoke_cgroup_events_emits_inotify_modify() -> TestResult {
         Some(Ok(d)) => d,
         _ => return TestResult::Fail("mkdir t_evt_p/t_evt failed"),
     };
+
+    CHILD.store(child.ino(), Ordering::Release);
+    ROOT.store(parent.ino(), Ordering::Release);
 
     // Empty → populated.
     const PID: u64 = 909_101;
@@ -3718,82 +3927,21 @@ kernel_test_in!(
     smoke_cgroup_events_emits_inotify_modify
 );
 
-/// inotify watches are keyed by the watcher's host-view path. A distro PID 1
-/// chrooted at /mnt watches `/mnt/sys/fs/cgroup/<unit>/cgroup.events`, so the
-/// populated edge must also be published under every other mount point of the
-/// hierarchy. Published only under `/sys/fs/cgroup`, systemd never saw a
-/// session scope empty and every power-off waited out the scope's stop
-/// timeout.
-fn smoke_cgroup_events_inotify_reaches_every_mount_point() -> TestResult {
-    use core::sync::atomic::{AtomicUsize, Ordering};
-    static SAW_ALT: AtomicUsize = AtomicUsize::new(0);
-    const ALT: &str = "/t-cgroup-chroot/sys/fs/cgroup";
-
-    fn record(file: &crate::ModifiedFile<'_>) {
-        let path = file.path;
-        if path == "/t-cgroup-chroot/sys/fs/cgroup/t_evt_alt/cgroup.events" {
-            SAW_ALT.fetch_add(1, Ordering::AcqRel);
-        }
-    }
-
-    SAW_ALT.store(0, Ordering::Release);
-    let auth = crate::bootstrap_mount_authority();
-    let handle = match crate::registry().mount(&auth, ALT, CgroupFs::new()) {
-        Ok(h) => h,
-        Err(_) => return TestResult::Fail("mounting cgroup2 at the alternate path failed"),
-    };
-    crate::set_modify_notifier(record);
-
-    let root = root_dir();
-    let _ = poll_once(root.rmdir("t_evt_alt"));
-    let result = (|| {
-        let child = match poll_once(root.mkdir("t_evt_alt")) {
-            Some(Ok(d)) => d,
-            _ => return Err("mkdir t_evt_alt failed"),
-        };
-        const PID: u64 = 909_211;
-        if attach_pid(&child, PID).is_err() {
-            return Err("attaching a pid to t_evt_alt failed");
-        }
-        let after_attach = SAW_ALT.load(Ordering::Acquire);
-        task_exited(PID);
-        let after_exit = SAW_ALT.load(Ordering::Acquire);
-        if after_attach == 0 {
-            return Err("populated 0->1 was not published under the second mount point");
-        }
-        if after_exit <= after_attach {
-            return Err("populated 1->0 was not published under the second mount point");
-        }
-        Ok(())
-    })();
-    let _ = poll_once(root.rmdir("t_evt_alt"));
-    let _ = crate::registry().unmount(&handle, ALT);
-    match result {
-        Ok(()) => TestResult::Pass,
-        Err(msg) => TestResult::Fail(msg),
-    }
-}
-kernel_test_in!(
-    "filesystem/cgroupfs",
-    smoke_cgroup_events_inotify_reaches_every_mount_point
-);
-
 /// A mount made in a cgroup namespace starts at the namespace's root, and a
-/// watch on a `cgroup.events` there is told of its changes by the name that
-/// the file has there, below whatever directory the mount namespace's tasks
-/// have as their root, for as long as the mount lives. A mount outlives its
-/// root's `rmdir`, but nothing is made in that cgroup any more.
+/// change of a `cgroup.events` below it is told once, by the file's inode, which
+/// every mount shows. A mount outlives its root's `rmdir`, but nothing is made in
+/// that cgroup any more.
 fn smoke_cgroup_namespace_mount_root_and_events() -> TestResult {
     use crate::cgroupfs::{cgroup_namespace_of, unshare_cgroup_ns};
-    use core::sync::atomic::{AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     static SEEN: AtomicUsize = AtomicUsize::new(0);
+    static INNER: AtomicU64 = AtomicU64::new(0);
     const READER: u64 = 3_300_000_721;
     const PID: u64 = 3_300_000_722;
     const POINT: &str = "/t-cgroup-pivot/sys/fs/cgroup";
 
     fn record(file: &crate::ModifiedFile<'_>) {
-        let path = file.path;
-        if path == "/t-cgroup-pivot/sys/fs/cgroup/t_evt_inner/cgroup.events" {
+        if file.name == "cgroup.events" && file.dir == INNER.load(Ordering::Acquire) {
             SEEN.fetch_add(1, Ordering::AcqRel);
         }
     }
@@ -3810,6 +3958,7 @@ fn smoke_cgroup_namespace_mount_root_and_events() -> TestResult {
             Some(Ok(dir)) => dir,
             _ => return Err("mkdir t_evt_ns/t_evt_inner failed"),
         };
+        INNER.store(inner.ino(), Ordering::Release);
         attach_pid(&top, READER).map_err(|()| "attaching the namespace's process failed")?;
         unshare_cgroup_ns(READER);
         let mount_ns = crate::MountNamespace::snapshot_global();
@@ -3828,17 +3977,12 @@ fn smoke_cgroup_namespace_mount_root_and_events() -> TestResult {
         let populated = SEEN.load(Ordering::Acquire);
         task_exited(PID);
         let emptied = SEEN.load(Ordering::Acquire);
-        if populated == 0 || emptied <= populated {
-            return Err("a populated change was not published under the mount's own name");
+        if (populated, emptied) != (1, 2) {
+            return Err("a populated change was not told of once");
         }
         mount_ns
             .unmount(POINT)
             .map_err(|_| "unmounting cgroup2 failed")?;
-        attach_pid(&inner, PID).map_err(|()| "attaching a pid to t_evt_inner failed")?;
-        if SEEN.load(Ordering::Acquire) != emptied {
-            return Err("a change was published for a mount that is gone");
-        }
-        task_exited(PID);
         if poll_once(root.rmdir("t_evt_ns")) != Some(Err(FsError::Busy)) {
             return Err("a cgroup with a child or a process was removed");
         }

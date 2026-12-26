@@ -18,7 +18,7 @@ use super::{
     BOND_LINK_DOWN, BOND_LINK_FAIL, BOND_LINK_UP, BOND_MODE_8023AD, BOND_MODE_ACTIVEBACKUP,
     BOND_MODE_ALB, BOND_MODE_BROADCAST, BOND_MODE_ROUNDROBIN, BOND_MODE_TLB, BOND_MODE_XOR,
 };
-use crate::iface::LinkDuplex;
+use crate::iface::{DevUid, LinkDuplex};
 
 /// The kernel release (`UTS_RELEASE`) `uname(2)` reports, see userspace's
 /// `sys_uname`.
@@ -99,14 +99,14 @@ pub fn proc_dev_show(name: &str, net_admin: bool) -> String {
         if ad {
             let _ = show_ad_master(&mut out, name, &s, net_admin);
         }
-        let slaves: Vec<u32> = s.slaves.iter().map(|sl| sl.ifindex).collect();
+        let slaves: Vec<DevUid> = s.slaves.iter().map(|sl| sl.uid).collect();
         (ad, slaves)
     };
     // One slave at a time: the lock keeps interrupts off.
-    for ifindex in slaves {
+    for uid in slaves {
         let (slave, aggregator) = {
             let s = bond.state.lock();
-            let Some(slave) = s.slave(ifindex) else {
+            let Some(slave) = s.slave(uid) else {
                 continue;
             };
             (slave.clone(), ad::aggregator_id(&s.slaves, slave))
@@ -141,7 +141,8 @@ fn show_master(out: &mut String, s: &BondState, carrier: bool) -> core::fmt::Res
             }
             None => writeln!(out, "Primary Slave: None")?,
         }
-        let active = s.slave_name(s.curr_active).unwrap_or("None");
+        let active = s.slave_name(s.curr_active);
+        let active = active.as_deref().unwrap_or("None");
         writeln!(out, "Currently Active Slave: {active}")?;
     }
     writeln!(out, "MII Status: {}", if carrier { "up" } else { "down" })?;
@@ -173,7 +174,7 @@ fn show_master(out: &mut String, s: &BondState, carrier: bool) -> core::fmt::Res
 
 /// `bond_info_show_slave`.
 fn show_slave(out: &mut String, slave: &Slave) -> core::fmt::Result {
-    writeln!(out, "\nSlave Interface: {}", slave.name)?;
+    writeln!(out, "\nSlave Interface: {}", slave.ifname())?;
     writeln!(out, "MII Status: {}", link_status(slave.link))?;
     match slave.speed {
         Some(speed) => writeln!(out, "Speed: {speed} Mbps")?,

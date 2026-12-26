@@ -16,7 +16,11 @@ fn fixture() -> (Snapshot, Published) {
     raw.rb_disable[0][0] = 1 << 4;
     raw.tcc_disable = 1 << 19;
     let topology = derive(Limits::from_gc(&snap.gc.unwrap()).unwrap(), &raw).unwrap();
-    let clock = crate::amdgpu_smuio14::ClockReader::new_phoenix(&gpu, Cap::bootstrap()).unwrap();
+    let clock = crate::amdgpu_smuio14::ClockReader::new_phoenix(
+        &gpu,
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+    )
+    .unwrap();
     let p = Published {
         card: 0x9d11_7001,
         did: snap.did,

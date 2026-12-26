@@ -742,13 +742,16 @@ pub fn probe_all(
         candidates.sort_by_key(|m| core::cmp::Reverse(m.kind.specificity()));
 
         for m in candidates {
-            // Inherited-state reset gate (#4268): an armed
-            // reset-first function (storage/network/display)
+            // Inherited-state reset gate (#4268): after a kexec, an
+            // armed reset-first function (storage/network/display)
             // may only be probed by a reset-declared driver;
             // bus-reset declarations reset + re-park first.
             match crate::reset_audit::probe_gate(d, m.name) {
                 crate::reset_audit::GateDecision::Allow => {}
-                crate::reset_audit::GateDecision::Refuse => continue,
+                crate::reset_audit::GateDecision::Refuse => {
+                    probe_refused(m.name, d);
+                    continue;
+                }
                 crate::reset_audit::GateDecision::AllowAfterBusReset => {
                     let reset = crate::pci_reset::reset_function(authority, d);
                     let ok = reset.is_ok()
@@ -758,6 +761,7 @@ pub fn probe_all(
                         });
                     crate::reset_audit::note_bus_reset(d.addr, ok);
                     if !ok {
+                        probe_refused(m.name, d);
                         continue;
                     }
                 }
@@ -884,6 +888,30 @@ fn probe_log(name: &str, vid: u16, did: u16, pre: bool, err: Option<ProbeError>)
             }
         }
     }
+    f(w.as_str());
+}
+
+/// The probe trace's line for a match the reset gate turned down, so that
+/// a device without its driver has a reason in the log.
+fn probe_refused(name: &str, device: &BusDevice) {
+    if !PROBE_LOG.load(core::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let h = PROBE_LOG_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if h == 0 {
+        return;
+    }
+    // SAFETY: `h` was stored as `ProbeLogHook as usize` via
+    // `set_probe_log_hook`.
+    let f: ProbeLogHook = unsafe { core::mem::transmute(h) };
+    let mut buf = [0u8; 256];
+    let mut w = TruncatingWriter::new(&mut buf);
+    use core::fmt::Write;
+    let _ = write!(
+        &mut w,
+        "probe: {} [{:04x}:{:04x}] refused: armed before kexec, and not reset",
+        name, device.id.vendor, device.id.device
+    );
     f(w.as_str());
 }
 
@@ -1351,6 +1379,8 @@ struct ModulePoller {
 
 struct ModuleNetIface {
     name: alloc::string::String,
+    /// What the module calls the interface: the ifindex that it was registered with.
+    /// The device may have another one since, after a move between namespaces.
     ifindex: u32,
     tx_callback: ModuleTxCallback,
     tx_queue: Option<alloc::sync::Arc<module_tx::ModuleTxQueue>>,
@@ -1499,7 +1529,8 @@ pub fn install_dt_device_ctx(owner: u64, info: DtCtxInfo) -> Option<u64> {
             len: info.reg_len,
         },
     };
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     install_device_ctx(owner, token, device, cap);
     let mut g = DEVICE_CTXS.lock();
     let ctx = g
@@ -4460,25 +4491,25 @@ pub fn __module_dma_write_for_test(owner: u64, handle: u64, offset: u64, src: &[
 
 #[doc(hidden)]
 pub fn __module_netif_send_for_test(owner: u64, frame: &[u8]) -> bool {
-    let ifindex = {
+    let name = {
         let g = DEVICE_CTXS.lock();
         g.iter()
             .find(|ctx| ctx.owner == owner)
             .and_then(|ctx| ctx.net_iface.as_ref())
-            .map(|iface| iface.ifindex)
+            .map(|iface| iface.name.clone())
     };
-    ifindex.is_some_and(|ifindex| narf_net::iface::send_on_ifindex(ifindex, frame).is_ok())
+    name.is_some_and(|name| narf_net::iface::send_on(&name, frame).is_ok())
 }
 
 #[doc(hidden)]
 pub fn __module_netif_send_for_device_for_test(owner: u64, token: u64, frame: &[u8]) -> bool {
-    let ifindex = DEVICE_CTXS
+    let name = DEVICE_CTXS
         .lock()
         .iter()
         .find(|ctx| ctx.owner == owner && ctx.token == token)
         .and_then(|ctx| ctx.net_iface.as_ref())
-        .map(|iface| iface.ifindex);
-    ifindex.is_some_and(|index| narf_net::iface::send_on_ifindex(index, frame).is_ok())
+        .map(|iface| iface.name.clone());
+    name.is_some_and(|name| narf_net::iface::send_on(&name, frame).is_ok())
 }
 
 #[doc(hidden)]
@@ -4514,7 +4545,8 @@ pub fn __install_module_netif_for_test(
         owner,
         token,
         device,
-        Cap::<BusDeviceCap, Write>::bootstrap(),
+        Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
     );
     let ifindex = module_netif_register_with_context(owner, token, mac, discard_tx).ok()?;
     Some((module_netif_name(owner, token, ifindex)?, ifindex))
@@ -4589,7 +4621,8 @@ fn smoke_module_dma_quarantine_survives_context_teardown() -> narf_kernel_test::
             owner,
             token,
             device,
-            Cap::<BusDeviceCap, Write>::bootstrap(),
+            Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
         );
         let handle = module_dma_alloc(owner, token, 4096, narf_lib::id::DomainId::DRIVER_0);
         if handle == 0 {

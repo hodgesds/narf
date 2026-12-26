@@ -38,6 +38,7 @@ extern crate alloc;
 
 pub mod client;
 pub mod cmd_ring;
+mod creator;
 pub mod cursor;
 pub mod drain_task;
 pub mod fbdev;
@@ -45,6 +46,7 @@ pub mod gop;
 pub mod registry;
 pub mod status;
 pub mod vbe;
+pub mod vt_cursor;
 
 mod tests;
 pub use client::{allocate_singleton_ring, FbClient};
@@ -943,7 +945,8 @@ impl CapType for FbScanoutCap {
 /// authority. Later cap holders narrow rights via the lattice
 /// (e.g. derive `Read` from this `Write`).
 pub fn bootstrap_writer() -> Cap<FbScanoutCap, Write> {
-    Cap::<FbScanoutCap, Write>::bootstrap()
+    Cap::<FbScanoutCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)")
 }
 
 // ── bounds-checked drawing primitives ───────────────────────────────
@@ -1179,7 +1182,7 @@ pub fn info() -> Option<ScanoutInfo> {
 /// it through `UnsafeCell` because `FbWriter` is not `Sync` —
 /// safety relies on the pump-call discipline below.
 ///
-/// Why static: `Cap::bootstrap()` allocates a fresh object-table
+/// Why static: `Cap::bootstrap_with` allocates a fresh object-table
 /// slot on every call. The pump fires from `sys_sleep`'s busy-
 /// wait at ~3 kHz; minting a cap per call grows the cap table
 /// without bound and eventually wedges allocation.
@@ -1246,7 +1249,7 @@ fn init_pump_writer(writer: FbWriter) {
 /// Borrow the boot-cached pump writer if one was installed.
 /// `None` before `fb-drain-task` runs, or when no scanout was
 /// active. Used by the cursor sleep-pump tick to avoid minting a
-/// fresh `Cap::bootstrap()` per call.
+/// fresh `Cap::bootstrap_with` per call.
 pub(crate) fn pump_writer_ref() -> Option<&'static FbWriter> {
     if drawing_paused() {
         return None;
@@ -1434,8 +1437,11 @@ pub fn register_initcalls() {
             loop {
                 // Suppress the kernel status panel while a userspace
                 // compositor (DRM master) owns the scanout — otherwise it
-                // bleeds kernel chrome over the desktop.
-                if !narf_console::fb_user_owned() {
+                // bleeds kernel chrome over the desktop. A blank screen has none
+                // either.
+                if narf_console::fb_user_owned() || narf_console::vt::blanked() {
+                    status::note_covered();
+                } else {
                     status::paint(&writer);
                 }
                 narf_time::sleep_cycles(800_000_000).await;

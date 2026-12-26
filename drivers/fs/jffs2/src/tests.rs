@@ -1184,6 +1184,165 @@ fn vfs_layer() -> TestResult {
     TestResult::Pass
 }
 
+/// An inode that lost its last link stays whole for those who have it open
+/// (`jffs2_evict_inode`), garbage collection included. The last close deletes
+/// it, and so does a mount after a power cut.
+fn removed_open_inode_goes_at_the_last_close() -> TestResult {
+    use narf_filesystem::sb_flags::RDONLY;
+    use narf_filesystem::FsInstance;
+
+    fn done<T>(result: Option<Result<T, FsError>>, want: Result<(), FsError>) -> bool {
+        result.map(|result| result.map(drop)) == Some(want)
+    }
+    let gone = Err(FsError::NotFound);
+
+    for replaced in [false, true] {
+        let nor = blank(16);
+        let vol = ok!(
+            crate::Jffs2Volume::mount(nor_device(&nor), false, ""),
+            "volume mount"
+        );
+        let root = vol.root();
+        let inodes = || vol.fs.try_lock().map(|fs| fs.inodes.len());
+        let used = || vol.fs.try_lock().map(|fs| fs.usage().used);
+        if replaced {
+            check!(done(poll_once(root.create("new")), Ok(())), "create new");
+            check!(done(poll_once(root.mkdir("newdir")), Ok(())), "mkdir new");
+        }
+        let left = inodes();
+        let Some(Ok(file)) = poll_once(root.create("file")) else {
+            return TestResult::Fail("create");
+        };
+        let Some(Ok(dir)) = poll_once(root.mkdir("dir")) else {
+            return TestResult::Fail("mkdir");
+        };
+        let data = noise(7, 6000);
+        check!(poll_once(file.write(0, &data)) == Some(Ok(6000)), "write");
+        let second = ok!(root.try_lookup("file"), "second open");
+        if replaced {
+            check!(
+                done(poll_once(root.rename("new", "file")), Ok(()))
+                    && done(poll_once(root.rename("newdir", "dir")), Ok(())),
+                "rename over open ones"
+            );
+        } else {
+            check!(
+                done(poll_once(root.unlink("file")), Ok(()))
+                    && done(poll_once(root.rmdir("dir")), Ok(())),
+                "remove open ones"
+            );
+        }
+        check!(
+            file.inode_attrs().nlink == 0 && dir.inode_attrs().nlink == 0,
+            "a removed inode has links"
+        );
+        let holds = |data: &[u8]| {
+            let mut buf = vec![0u8; data.len() + 1];
+            poll_once(second.read(0, &mut buf)) == Some(Ok(data.len()))
+                && &buf[..data.len()] == data
+        };
+        check!(holds(&data), "a removed file lost its data");
+        check!(
+            done(poll_once(dir.create("x")), gone)
+                && done(poll_once(dir.mkdir("x")), gone)
+                && done(poll_once(dir.lookup_async("x")), gone)
+                && done(poll_once(dir.readdir_async(0, 8)), gone)
+                && done(poll_once(root.rename_to("file", &*dir, "x", 0)), gone),
+            "a removed directory still has names"
+        );
+        // Every block is collected several times meanwhile.
+        let Some(Ok(hot)) = poll_once(root.create("hot")) else {
+            return TestResult::Fail("create hot");
+        };
+        for round in 0..100 {
+            check!(
+                poll_once(hot.write(0, &noise(round + 1, 3000))) == Some(Ok(3000)),
+                "overwrite under GC"
+            );
+        }
+        check!(
+            vol.fs.try_lock().is_some_and(|fs| fs.gc_passes > 16),
+            "garbage collection never ran"
+        );
+        check!(holds(&data), "garbage collection lost a removed file");
+        let more = noise(8, 6000);
+        check!(
+            poll_once(file.write(0, &more)) == Some(Ok(6000)) && holds(&more),
+            "write to a removed file"
+        );
+        check!(
+            done(poll_once(file.truncate(100)), Ok(())) && holds(&more[..100]),
+            "truncate of a removed file"
+        );
+        check!(
+            done(
+                poll_once(vol.reconfigure_sb_async(RDONLY, RDONLY, "")),
+                Err(FsError::Busy)
+            ),
+            "remount read-only with a removed file open"
+        );
+
+        // The power goes now.
+        let after = Nor::new(nor.image());
+        let fs = ok!(mount(&after, false), "mount after a power cut");
+        check!(
+            Some(fs.inodes.len() - 1) == left,
+            "a mount kept a removed inode"
+        );
+        check!(
+            walk(&fs, "file").is_some() == replaced && walk(&fs, "dir").is_some() == replaced,
+            "names after a power cut"
+        );
+
+        drop((file, dir));
+        let with_file = used();
+        check!(
+            done(poll_once(vol.statfs()), Ok(())) && holds(&more[..100]),
+            "a removed file went before its last close"
+        );
+        drop(second);
+        check!(
+            done(poll_once(vol.statfs()), Ok(())) && used() < with_file,
+            "a removed file kept its nodes after the last close"
+        );
+        check!(
+            inodes().map(|n| n - 1) == left,
+            "a removed inode is still there after the last close"
+        );
+        check!(
+            done(
+                poll_once(vol.reconfigure_sb_async(RDONLY, RDONLY, "")),
+                Ok(())
+            ),
+            "remount read-only after the last close"
+        );
+    }
+    TestResult::Pass
+}
+
+/// A removed inode that is closed is deleted by the unmount if nothing else came
+/// before it.
+fn unmount_deletes_a_closed_inode() -> TestResult {
+    use narf_filesystem::FsInstance;
+
+    let nor = blank(16);
+    let vol = ok!(
+        crate::Jffs2Volume::mount(nor_device(&nor), false, ""),
+        "volume mount"
+    );
+    let root = vol.root();
+    let Some(Ok(file)) = poll_once(root.create("file")) else {
+        return TestResult::Fail("create");
+    };
+    check!(poll_once(root.unlink("file")) == Some(Ok(())), "unlink");
+    drop(file);
+    let inodes = || vol.fs.try_lock().map(|fs| fs.inodes.len());
+    check!(inodes() == Some(2), "the inode went with its last close");
+    vol.kill_sb();
+    check!(inodes() == Some(1), "the unmount left it");
+    TestResult::Pass
+}
+
 kernel_test_in!("drivers/fs/jffs2", format_crc_and_nodes);
 kernel_test_in!("drivers/fs/jffs2", format_compressors_round_trip);
 kernel_test_in!("drivers/fs/jffs2", fixture_read_only_contents);
@@ -1199,3 +1358,8 @@ kernel_test_in!("drivers/fs/jffs2", mount_geometry_rules);
 kernel_test_in!("drivers/fs/jffs2", mount_compr_none_writes_raw);
 kernel_test_in!("drivers/fs/jffs2", options_and_sources);
 kernel_test_in!("drivers/fs/jffs2", vfs_layer);
+kernel_test_in!(
+    "drivers/fs/jffs2",
+    removed_open_inode_goes_at_the_last_close
+);
+kernel_test_in!("drivers/fs/jffs2", unmount_deletes_a_closed_inode);

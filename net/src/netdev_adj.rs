@@ -14,7 +14,7 @@
 //! `netdev_walk_all_upper_dev_rcu` / `netdev_walk_all_lower_dev`, with the
 //! nesting levels (`upper_level` / `lower_level`, `MAX_NEST_DEV`).
 //!
-//! A device is named by its ifindex, which NARF keeps for the device's
+//! A device is named by its [`DevUid`], which it keeps for its
 //! lifetime and across namespace moves; link and unlink take the device
 //! snapshots their `NETDEV_PRECHANGEUPPER` / `NETDEV_CHANGEUPPER`
 //! notifications carry (`struct netdev_notifier_changeupper_info`), as
@@ -40,7 +40,7 @@ use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::iface::NetIfaceSnapshot;
+use crate::iface::{DevUid, NetIfaceSnapshot};
 use crate::netdev_notifier as nn;
 
 /// Linux `MAX_NEST_DEV`: the deepest stack of devices.
@@ -53,8 +53,8 @@ const EMLINK: i32 = 31;
 /// Linux `struct netdev_adjacent`: one neighbour on an upper or lower list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Adjacent {
-    /// The neighbour's ifindex (`adj->dev`).
-    pub ifindex: u32,
+    /// The neighbour's uid (`adj->dev`).
+    pub uid: DevUid,
     /// `adj->master`: the master link, always first on the upper list.
     pub master: bool,
     /// `adj->ref_nr`.
@@ -94,9 +94,9 @@ impl Node {
     }
 }
 
-type Graph = BTreeMap<u32, Node>;
+type Graph = BTreeMap<DevUid, Node>;
 
-/// Every device with a neighbour (or a non-initial level), by ifindex.
+/// Every device with a neighbour (or a non-initial level), by uid.
 static GRAPH: IrqSafeSpinLock<Graph> = IrqSafeSpinLock::new(BTreeMap::new());
 
 /// `struct netdev_notifier_changeupper_info` beyond `info.dev` (the lower
@@ -111,7 +111,7 @@ pub struct ChangeUpperInfo {
 
 const EMPTY: &[Adjacent] = &[];
 
-fn list(g: &Graph, dev: u32, upper: bool) -> &[Adjacent] {
+fn list(g: &Graph, dev: DevUid, upper: bool) -> &[Adjacent] {
     match g.get(&dev) {
         Some(n) if upper => &n.upper,
         Some(n) => &n.lower,
@@ -119,16 +119,16 @@ fn list(g: &Graph, dev: u32, upper: bool) -> &[Adjacent] {
     }
 }
 
-fn levels(g: &Graph, dev: u32) -> (u8, u8) {
+fn levels(g: &Graph, dev: DevUid) -> (u8, u8) {
     g.get(&dev)
         .map_or((1, 1), |n| (n.upper_level, n.lower_level))
 }
 
-fn node_mut(g: &mut Graph, dev: u32) -> &mut Node {
+fn node_mut(g: &mut Graph, dev: DevUid) -> &mut Node {
     g.entry(dev).or_insert_with(Node::new)
 }
 
-fn prune(g: &mut Graph, dev: u32) {
+fn prune(g: &mut Graph, dev: DevUid) {
     if g.get(&dev).is_some_and(Node::is_default) {
         g.remove(&dev);
     }
@@ -142,12 +142,12 @@ fn prune(g: &mut Graph, dev: u32) {
 /// backtracks to it, and so does this.
 fn walk(
     g: &Graph,
-    dev: u32,
+    dev: DevUid,
     upper: bool,
     skip_ignored: bool,
-    f: &mut dyn FnMut(u32) -> i32,
+    f: &mut dyn FnMut(DevUid) -> i32,
 ) -> i32 {
-    let mut stack: Vec<(u32, usize)> = Vec::new();
+    let mut stack: Vec<(DevUid, usize)> = Vec::new();
     let (mut now, mut iter) = (dev, 0usize);
     loop {
         if now != dev {
@@ -166,7 +166,7 @@ fn walk(
             }
             // `dev_stack[cur] = now; iter_stack[cur++] = iter;`
             stack.push((now, iter));
-            next = Some((a.ifindex, 0));
+            next = Some((a.uid, 0));
             break;
         }
         let (n, i) = match next {
@@ -182,23 +182,23 @@ fn walk(
 }
 
 /// `__netdev_has_upper_dev`: `upper` is reachable upwards from `dev`.
-fn has_upper(g: &Graph, dev: u32, upper: u32, skip_ignored: bool) -> bool {
+fn has_upper(g: &Graph, dev: DevUid, upper: DevUid, skip_ignored: bool) -> bool {
     walk(g, dev, true, skip_ignored, &mut |d| i32::from(d == upper)) != 0
 }
 
 /// `__netdev_master_upper_dev_get`: the master link unless disabled.
-fn master_get(g: &Graph, dev: u32, skip_ignored: bool) -> Option<u32> {
+fn master_get(g: &Graph, dev: DevUid, skip_ignored: bool) -> Option<DevUid> {
     let first = list(g, dev, true).first()?;
-    (first.master && !(skip_ignored && first.ignore)).then_some(first.ifindex)
+    (first.master && !(skip_ignored && first.ignore)).then_some(first.uid)
 }
 
 /// `__netdev_upper_depth` / `__netdev_lower_depth`.
-fn depth(g: &Graph, dev: u32, upper: bool) -> u8 {
+fn depth(g: &Graph, dev: DevUid, upper: bool) -> u8 {
     list(g, dev, upper)
         .iter()
         .filter(|a| !a.ignore)
         .map(|a| {
-            let (up, low) = levels(g, a.ifindex);
+            let (up, low) = levels(g, a.uid);
             if upper {
                 up
             } else {
@@ -212,7 +212,7 @@ fn depth(g: &Graph, dev: u32, upper: bool) -> u8 {
 /// `__netdev_update_upper_level(dev)` + `__netdev_walk_all_lower_dev(dev,
 /// __netdev_update_upper_level)`, then `__netdev_update_lower_level(upper)`
 /// + `__netdev_walk_all_upper_dev(upper, __netdev_update_lower_level)`.
-fn update_levels(g: &mut Graph, dev: u32, upper: u32) {
+fn update_levels(g: &mut Graph, dev: DevUid, upper: DevUid) {
     let mut lowers = alloc::vec![dev];
     walk(g, dev, false, true, &mut |d| {
         lowers.push(d);
@@ -237,19 +237,19 @@ fn update_levels(g: &mut Graph, dev: u32, upper: u32) {
 
 /// `__netdev_adjacent_dev_insert`: one more reference on an existing
 /// neighbour, else a new one, the master link at the head of the list.
-fn insert(g: &mut Graph, dev: u32, adj: u32, upper: bool, master: bool) {
+fn insert(g: &mut Graph, dev: DevUid, adj: DevUid, upper: bool, master: bool) {
     let node = node_mut(g, dev);
     let list = if upper {
         &mut node.upper
     } else {
         &mut node.lower
     };
-    if let Some(a) = list.iter_mut().find(|a| a.ifindex == adj) {
+    if let Some(a) = list.iter_mut().find(|a| a.uid == adj) {
         a.ref_nr += 1;
         return;
     }
     let a = Adjacent {
-        ifindex: adj,
+        uid: adj,
         master,
         ref_nr: 1,
         ignore: false,
@@ -263,7 +263,7 @@ fn insert(g: &mut Graph, dev: u32, adj: u32, upper: bool, master: bool) {
 
 /// `__netdev_adjacent_dev_remove`: drop `ref_nr` references (a missing
 /// neighbour is Linux's "Adjacency does not exist" WARN and nothing else).
-fn remove(g: &mut Graph, dev: u32, adj: u32, ref_nr: u16, upper: bool) {
+fn remove(g: &mut Graph, dev: DevUid, adj: DevUid, ref_nr: u16, upper: bool) {
     let Some(node) = g.get_mut(&dev) else {
         return;
     };
@@ -272,7 +272,7 @@ fn remove(g: &mut Graph, dev: u32, adj: u32, ref_nr: u16, upper: bool) {
     } else {
         &mut node.lower
     };
-    let Some(i) = list.iter().position(|a| a.ifindex == adj) else {
+    let Some(i) = list.iter().position(|a| a.uid == adj) else {
         return;
     };
     if list[i].ref_nr > ref_nr {
@@ -284,13 +284,13 @@ fn remove(g: &mut Graph, dev: u32, adj: u32, ref_nr: u16, upper: bool) {
 }
 
 /// `__netdev_adjacent_dev_link_neighbour`.
-fn link_neighbour(g: &mut Graph, dev: u32, upper: u32, master: bool) {
+fn link_neighbour(g: &mut Graph, dev: DevUid, upper: DevUid, master: bool) {
     insert(g, dev, upper, true, master);
     insert(g, upper, dev, false, false);
 }
 
 /// `__netdev_adjacent_dev_unlink_neighbour`.
-fn unlink_neighbour(g: &mut Graph, dev: u32, upper: u32) {
+fn unlink_neighbour(g: &mut Graph, dev: DevUid, upper: DevUid) {
     remove(g, dev, upper, 1, true);
     remove(g, upper, dev, 1, false);
 }
@@ -313,20 +313,21 @@ fn sysfs_sync(names: &[&str]) {
     }
 }
 
-/// `netdev_adjacent_del_links` / `netdev_adjacent_add_links`: device `dev`
-/// changed its network namespace.
+/// `netdev_adjacent_del_links` / `netdev_adjacent_add_links` for device `dev`
+/// that changed its network namespace, `netdev_adjacent_rename_links` for one
+/// that changed its name.
 pub(crate) fn sysfs_resync(dev: &NetIfaceSnapshot) {
-    let mut near = netdev_upper_devs(dev.ifindex);
-    near.extend(netdev_lower_devs(dev.ifindex));
-    for other in near.into_iter().filter_map(crate::iface::lookup_ifindex) {
+    let mut near = netdev_upper_devs(dev.uid);
+    near.extend(netdev_lower_devs(dev.uid));
+    for other in near.into_iter().filter_map(crate::iface::lookup_uid) {
         sysfs_sync(&[&dev.name, &other.name]);
     }
 }
 
-/// The adjacency links in the sysfs directory of device `name`, each with the
-/// device it leads to: `upper_<name>` and `lower_<name>` for its neighbours
-/// in the same network namespace (`netdev_adjacent_is_neigh_list`), and
-/// `master`.
+/// The adjacency links in the sysfs directory of the device that the kernel calls
+/// `name`, each with the device it leads to by its `ifname`: `upper_<ifname>` and
+/// `lower_<ifname>` for its neighbours in the same network namespace
+/// (`netdev_adjacent_is_neigh_list`), and `master`.
 pub fn sysfs_links(name: &str) -> Vec<(String, String)> {
     let mut links = Vec::new();
     let Some(dev) = crate::iface::lookup(name) else {
@@ -334,20 +335,22 @@ pub fn sysfs_links(name: &str) -> Vec<(String, String)> {
     };
     let (upper, lower) = {
         let g = GRAPH.lock();
-        let upper = list(&g, dev.ifindex, true).to_vec();
-        (upper, list(&g, dev.ifindex, false).to_vec())
+        let upper = list(&g, dev.uid, true).to_vec();
+        (upper, list(&g, dev.uid, false).to_vec())
     };
     for (prefix, adjacent) in [("upper", upper), ("lower", lower)] {
         for a in adjacent {
-            let Some(other) = crate::iface::lookup_ifindex(a.ifindex) else {
+            let Some(other) = crate::iface::lookup_uid(a.uid) else {
                 continue;
             };
+            if other.net_ns_id != dev.net_ns_id {
+                continue;
+            }
             if a.master && prefix == "upper" {
-                links.push((String::from("master"), other.name.clone()));
+                links.push((String::from("master"), String::from(&*other.ifname)));
             }
-            if other.net_ns_id == dev.net_ns_id {
-                links.push((alloc::format!("{prefix}_{}", other.name), other.name));
-            }
+            let link = alloc::format!("{prefix}_{}", other.ifname);
+            links.push((link, String::from(&*other.ifname)));
         }
     }
     links
@@ -370,7 +373,7 @@ fn upper_dev_link(
     master: bool,
 ) -> Result<(), i32> {
     let _rtnl = crate::rtnl::rtnl_lock();
-    let (d, u) = (dev.ifindex, upper_dev.ifindex);
+    let (d, u) = (dev.uid, upper_dev.uid);
     if d == u {
         return Err(EBUSY);
     }
@@ -451,7 +454,7 @@ fn unlink_info(upper_dev: &NetIfaceSnapshot, master: bool) -> Box<ChangeUpperInf
 /// recomputed.
 pub fn netdev_upper_dev_unlink(dev: &NetIfaceSnapshot, upper_dev: &NetIfaceSnapshot) {
     let _rtnl = crate::rtnl::rtnl_lock();
-    let (d, u) = (dev.ifindex, upper_dev.ifindex);
+    let (d, u) = (dev.uid, upper_dev.uid);
     let master = netdev_master_upper_dev_get(d) == Some(u);
     let info = unlink_info(upper_dev, master);
     changeupper(nn::NETDEV_PRECHANGEUPPER, dev, &info);
@@ -463,50 +466,50 @@ pub fn netdev_upper_dev_unlink(dev: &NetIfaceSnapshot, upper_dev: &NetIfaceSnaps
 
 /// Linux `netdev_has_upper_dev`: `upper_dev` is above `dev` (the walk is
 /// over the whole upper stack, as Linux's implementation does).
-pub fn netdev_has_upper_dev(dev: u32, upper_dev: u32) -> bool {
+pub fn netdev_has_upper_dev(dev: DevUid, upper_dev: DevUid) -> bool {
     has_upper(&GRAPH.lock(), dev, upper_dev, false)
 }
 
 /// Linux `netdev_has_upper_dev_all_rcu`.
-pub fn netdev_has_upper_dev_all_rcu(dev: u32, upper_dev: u32) -> bool {
+pub fn netdev_has_upper_dev_all_rcu(dev: DevUid, upper_dev: DevUid) -> bool {
     netdev_has_upper_dev(dev, upper_dev)
 }
 
 /// Linux `netdev_has_any_upper_dev`.
-pub fn netdev_has_any_upper_dev(dev: u32) -> bool {
+pub fn netdev_has_any_upper_dev(dev: DevUid) -> bool {
     !list(&GRAPH.lock(), dev, true).is_empty()
 }
 
 /// Linux `netdev_has_any_lower_dev`.
-pub fn netdev_has_any_lower_dev(dev: u32) -> bool {
+pub fn netdev_has_any_lower_dev(dev: DevUid) -> bool {
     !list(&GRAPH.lock(), dev, false).is_empty()
 }
 
-/// Linux `netdev_master_upper_dev_get`: the master upper device's ifindex.
-pub fn netdev_master_upper_dev_get(dev: u32) -> Option<u32> {
+/// Linux `netdev_master_upper_dev_get`: the master upper device's uid.
+pub fn netdev_master_upper_dev_get(dev: DevUid) -> Option<DevUid> {
     master_get(&GRAPH.lock(), dev, false)
 }
 
 /// The immediate upper devices of `dev` in list order (master first):
 /// `netdev_for_each_upper_dev_rcu`.
-pub fn netdev_upper_devs(dev: u32) -> Vec<u32> {
+pub fn netdev_upper_devs(dev: DevUid) -> Vec<DevUid> {
     list(&GRAPH.lock(), dev, true)
         .iter()
-        .map(|a| a.ifindex)
+        .map(|a| a.uid)
         .collect()
 }
 
 /// The immediate lower devices of `dev` in list order:
 /// `netdev_for_each_lower_dev`.
-pub fn netdev_lower_devs(dev: u32) -> Vec<u32> {
+pub fn netdev_lower_devs(dev: DevUid) -> Vec<DevUid> {
     list(&GRAPH.lock(), dev, false)
         .iter()
-        .map(|a| a.ifindex)
+        .map(|a| a.uid)
         .collect()
 }
 
 /// `dev`'s upper list as Linux keeps it (neighbour, master, `ref_nr`).
-pub fn netdev_upper_adjacent(dev: u32) -> Vec<Adjacent> {
+pub fn netdev_upper_adjacent(dev: DevUid) -> Vec<Adjacent> {
     list(&GRAPH.lock(), dev, true).to_vec()
 }
 
@@ -514,20 +517,20 @@ pub fn netdev_upper_adjacent(dev: u32) -> Vec<Adjacent> {
 /// (depth first; see [`walk`] for the repeat visit of intermediate
 /// devices); a non-zero return stops the walk and is returned. `f` runs
 /// with no lock held, over the lists as they were when the walk began.
-pub fn netdev_walk_all_upper_dev(dev: u32, f: &mut dyn FnMut(u32) -> i32) -> i32 {
+pub fn netdev_walk_all_upper_dev(dev: DevUid, f: &mut dyn FnMut(DevUid) -> i32) -> i32 {
     let g = GRAPH.lock().clone();
     walk(&g, dev, true, false, f)
 }
 
 /// Linux `netdev_walk_all_lower_dev`: as [`netdev_walk_all_upper_dev`]
 /// downwards.
-pub fn netdev_walk_all_lower_dev(dev: u32, f: &mut dyn FnMut(u32) -> i32) -> i32 {
+pub fn netdev_walk_all_lower_dev(dev: DevUid, f: &mut dyn FnMut(DevUid) -> i32) -> i32 {
     let g = GRAPH.lock().clone();
     walk(&g, dev, false, false, f)
 }
 
 /// `dev->upper_level` / `dev->lower_level`.
-pub fn netdev_levels(dev: u32) -> (u8, u8) {
+pub fn netdev_levels(dev: DevUid) -> (u8, u8) {
     levels(&GRAPH.lock(), dev)
 }
 
@@ -535,25 +538,25 @@ pub fn netdev_levels(dev: u32) -> (u8, u8) {
 /// / `WARN_ON(netdev_has_any_lower_dev)`, run after `NETDEV_UNREGISTER`:
 /// the notifiers must have unlinked the device. Whatever links remain are
 /// dropped (with the neighbours' levels recomputed) so a later device with
-/// a reused ifindex starts with none. Returns whether any remained.
-pub(crate) fn netdev_unregistered(dev: u32) -> bool {
+/// a reused uid starts with none. Returns whether any remained.
+pub(crate) fn netdev_unregistered(dev: DevUid) -> bool {
     let mut g = GRAPH.lock();
     let Some(node) = g.remove(&dev) else {
         return false;
     };
     let had = !node.upper.is_empty() || !node.lower.is_empty();
     for a in &node.upper {
-        remove(&mut g, a.ifindex, dev, u16::MAX, false);
+        remove(&mut g, a.uid, dev, u16::MAX, false);
     }
     for a in &node.lower {
-        remove(&mut g, a.ifindex, dev, u16::MAX, true);
+        remove(&mut g, a.uid, dev, u16::MAX, true);
     }
     for a in node.upper.iter().chain(node.lower.iter()) {
-        update_levels(&mut g, a.ifindex, a.ifindex);
+        update_levels(&mut g, a.uid, a.uid);
     }
     drop(g);
     for a in node.upper.iter().chain(node.lower.iter()) {
-        if let Some(other) = crate::iface::lookup_ifindex(a.ifindex) {
+        if let Some(other) = crate::iface::lookup_uid(a.uid) {
             sysfs_sync(&[&other.name]);
         }
     }
@@ -647,38 +650,38 @@ mod tests {
             if netdev_upper_dev_link(&c, &a) != Err(EBUSY) {
                 return Err("a loop not -EBUSY");
             }
-            if !netdev_has_upper_dev(a.ifindex, c.ifindex)
-                || netdev_has_upper_dev(c.ifindex, a.ifindex)
-                || !netdev_has_any_upper_dev(a.ifindex)
-                || netdev_has_any_upper_dev(c.ifindex)
-                || !netdev_has_any_lower_dev(c.ifindex)
-                || netdev_upper_devs(a.ifindex) != [b.ifindex]
-                || netdev_lower_devs(c.ifindex) != [b.ifindex]
+            if !netdev_has_upper_dev(a.uid, c.uid)
+                || netdev_has_upper_dev(c.uid, a.uid)
+                || !netdev_has_any_upper_dev(a.uid)
+                || netdev_has_any_upper_dev(c.uid)
+                || !netdev_has_any_lower_dev(c.uid)
+                || netdev_upper_devs(a.uid) != [b.uid]
+                || netdev_lower_devs(c.uid) != [b.uid]
             {
                 return Err("adjacency queries wrong");
             }
             // Levels: a is 3 below the top, c 3 above the bottom.
-            if netdev_levels(a.ifindex) != (3, 1)
-                || netdev_levels(b.ifindex) != (2, 2)
-                || netdev_levels(c.ifindex) != (1, 3)
+            if netdev_levels(a.uid) != (3, 1)
+                || netdev_levels(b.uid) != (2, 2)
+                || netdev_levels(c.uid) != (1, 3)
             {
                 return Err("upper_level / lower_level wrong");
             }
             // The walk from a visits b, c, then b again on the way back.
             let mut order = Vec::new();
-            netdev_walk_all_upper_dev(a.ifindex, &mut |x| {
+            netdev_walk_all_upper_dev(a.uid, &mut |x| {
                 order.push(x);
                 0
             });
-            if order != [b.ifindex, c.ifindex, b.ifindex] {
+            if order != [b.uid, c.uid, b.uid] {
                 return Err("upper walk order not Linux's");
             }
             order.clear();
-            if netdev_walk_all_lower_dev(c.ifindex, &mut |x| {
+            if netdev_walk_all_lower_dev(c.uid, &mut |x| {
                 order.push(x);
-                i32::from(x == a.ifindex) * 7
+                i32::from(x == a.uid) * 7
             }) != 7
-                || order != [b.ifindex, a.ifindex]
+                || order != [b.uid, a.uid]
             {
                 return Err("lower walk / early stop wrong");
             }
@@ -694,8 +697,8 @@ mod tests {
             {
                 return Err("the sysfs links do not follow the adjacency");
             }
-            if netdev_master_upper_dev_get(a.ifindex) != Some(d.ifindex)
-                || netdev_upper_devs(a.ifindex) != [d.ifindex, b.ifindex]
+            if netdev_master_upper_dev_get(a.uid) != Some(d.uid)
+                || netdev_upper_devs(a.uid) != [d.uid, b.uid]
                 || netdev_master_upper_dev_link(&a, &d) != Err(EEXIST)
                 || netdev_master_upper_dev_link(&a, &c) != Err(EBUSY)
             {
@@ -710,7 +713,7 @@ mod tests {
             // A CHANGEUPPER veto rolls back; a PRECHANGEUPPER one links
             // nothing.
             *VETO.lock() = Some((nn::NETDEV_CHANGEUPPER, d.name.clone()));
-            if netdev_upper_dev_link(&c, &d) != Err(95) || netdev_has_any_upper_dev(c.ifindex) {
+            if netdev_upper_dev_link(&c, &d) != Err(95) || netdev_has_any_upper_dev(c.uid) {
                 return Err("CHANGEUPPER veto not rolled back");
             }
             *VETO.lock() = Some((nn::NETDEV_PRECHANGEUPPER, d.name.clone()));
@@ -721,12 +724,12 @@ mod tests {
             *VETO.lock() = None;
             // Unlink b -> c: levels fall back.
             netdev_upper_dev_unlink(&b, &c);
-            if netdev_levels(a.ifindex) != (2, 1) || netdev_levels(c.ifindex) != (1, 1) {
+            if netdev_levels(a.uid) != (2, 1) || netdev_levels(c.uid) != (1, 1) {
                 return Err("levels not recomputed on unlink");
             }
             // Unregistering b drops its remaining link to a.
             crate::iface::unregister(&b.name);
-            if netdev_has_any_upper_dev(a.ifindex) || netdev_levels(a.ifindex) != (1, 1) {
+            if netdev_has_any_upper_dev(a.uid) || netdev_levels(a.uid) != (1, 1) {
                 return Err("unregistration left a link behind");
             }
             Ok(())
@@ -795,12 +798,12 @@ mod tests {
             };
             vlan.push((vlan_ops.newlink)(&req("adjvlan7"), Some(&vid(7))).map_err(|_| "vlan 7")?);
             let macsec = (macsec_ops.newlink)(&req("adjmacsec0"), None).map_err(|_| "macsec")?;
-            let index = |n: &str| crate::iface::ifindex_of(n).unwrap_or(0);
+            let index = |n: &str| crate::iface::uid_of(n).unwrap_or(DevUid::NONE);
             let (v7, m) = (index(&vlan[0]), index(&macsec));
-            if netdev_upper_devs(r.ifindex) != [v7, m]
-                || netdev_lower_devs(v7) != [r.ifindex]
-                || netdev_lower_devs(m) != [r.ifindex]
-                || netdev_levels(r.ifindex) != (2, 1)
+            if netdev_upper_devs(r.uid) != [v7, m]
+                || netdev_lower_devs(v7) != [r.uid]
+                || netdev_lower_devs(m) != [r.uid]
+                || netdev_levels(r.uid) != (2, 1)
             {
                 return Err("VLAN / MACsec devices not upper devices of the real one");
             }
@@ -814,7 +817,7 @@ mod tests {
                 return Err("XDP attach / detach after the upper's program went failed");
             }
             (vlan_ops.dellink.ok_or("vlan dellink")?)(&vlan[0]).map_err(|_| "vlan del")?;
-            if netdev_upper_devs(r.ifindex) != [m] || netdev_has_any_lower_dev(v7) {
+            if netdev_upper_devs(r.uid) != [m] || netdev_has_any_lower_dev(v7) {
                 return Err("VLAN dellink did not unlink");
             }
             vlan.clear();
@@ -825,7 +828,7 @@ mod tests {
             if crate::iface::lookup(&vlan[0]).is_some() || crate::iface::lookup(&macsec).is_some() {
                 return Err("upper devices outlived the real device");
             }
-            if [r.ifindex, v8, m]
+            if [r.uid, v8, m]
                 .iter()
                 .any(|d| netdev_has_any_upper_dev(*d) || netdev_has_any_lower_dev(*d))
             {

@@ -197,8 +197,10 @@ transport. Each write is one `struct uhid_event`, zero where it is cut short.
 `UHID_CREATE2` registers the device with `narf_input::hid_device` and binds a
 driver (`HidDevice::bind`), so it has a hidraw node and the evdev nodes its
 descriptor asks for; a second one is `EALREADY` (`FsError::AlreadyStarted`),
-an empty descriptor or one above 4096 bytes `EINVAL`. A descriptor that does
-not parse makes a device no driver takes. `UHID_INPUT2` and the older
+an empty descriptor or one above 4096 bytes `EINVAL`. The descriptor is
+corrected as any transport's is (`narf_hid::fixup`). One that does not parse,
+and a device that `narf_hid::quirks` says no HID driver is for, makes a device
+no driver takes. `UHID_INPUT2` and the older
 `UHID_INPUT` deliver a report, dropped when it is empty or its id is not an
 input report of the descriptor. `UHID_DESTROY` or the last close removes the
 device. Without one these are `EINVAL`, and an event that is not the
@@ -257,6 +259,9 @@ options, creator uid/gid and whether this is the initial mount namespace.
 - `register_fs_type(FileSystemType)` registers a contextual constructor.
 - `register_fstype(name, FsBuilder)` adapts the existing source/options
   callback; `register_block_fstype` also records the block-device requirement.
+- `check_disk_blocks(dev, most, complaint)` refuses (`InvalidData`, `EINVAL`)
+  a disk whose logical blocks are above the `most` bytes that a type takes,
+  with the line that Linux prints then on the console.
 - Duplicate registration replaces the descriptor. Exact names precede
   explicitly enabled `name.subtype` matches. Aliases are separate entries.
 - `FileSystemType::owner` (`MountOwner`, set with `owned_by`) says whose
@@ -410,6 +415,28 @@ away, where the next one of that name has them).
 LINUX-GAP: `BLKRRPART` does not look for an exclusive opener of the whole disk,
 `BLKPG_RESIZE_PARTITION` past the end of the disk is `EINVAL`, where v6.8
 accepts it, and `BLKPG` takes the 64-bit layout of its argument only.
+
+A driver of another crate whose disks come and go on demand (`loop` and `nbd`
+do it this way) uses `devfs_block`:
+
+```rust
+pub struct BlockMajor { major: u32, name: &'static str,
+                        number: fn(&str) -> Option<(u32, u32)> }
+pub fn register_blkdev(major: BlockMajor);        // numbers, /proc/devices
+pub fn add_disk(name: &'static str, dev: Arc<dyn BlockDeviceSync>); // does not read
+pub fn del_disk(name: &str);                      // its partitions first
+pub fn disk_changed(name: &str, resized: bool);   // sysfs, uevent `change`
+pub fn read_partitions(name: &str);               // reads the disk: may wait
+```
+
+`add_disk` returns without reading the disk, whose requests may need the very
+task that adds it. The driver calls `narf_block::check_block_device(name)`, from
+a task that can wait, as soon as the disk can be read: until then the write
+policy knows the disk by its name alone.
+
+`sysfs::register_disk_attrs(add: fn(&'static str, &Kobject))` lets it add
+attributes to `/sys/block/<disk>/`; it is asked about every disk whenever the
+tree is refreshed.
 
 A target may announce a condition of its own in a CHANGE uevent of the mapping
 (`EventSink::uevent`): `verity` names a corrupt block.
@@ -623,10 +650,12 @@ mounting a new view never repopulates it or emits device ADD events.
 teardown, returning whether an entry was removed; a second call is a
 no-op, and readers holding the kobject keep it alive.
 For network interfaces registered or updated after boot population,
-`sysfs::sync_net_iface(name, emit)` publishes or reparents `/sys/class/net/<name>`,
+`sysfs::sync_net_iface(key, emit)` publishes or reparents `/sys/class/net/<name>`,
 its canonical `/sys/devices/.../net/<name>` kobject, and any wireless
 `/sys/class/ieee80211/phy0` entry (emitting `ADD`/`CHANGE` when `emit` is set),
-and `sysfs::unpublish_net_iface(name)` tears them down with `REMOVE`.
+and `sysfs::unpublish_net_iface(key)` tears them down with `REMOVE`. `key` is
+`NetIfaceInfo::key`, which a device keeps when it is renamed: then its directory
+moves, with a `move` event that has the old path in `DEVPATH_OLD`.
 
 `sysfs::populate_power_supply()` creates the class without inventing an AC
 adapter or BAT0. Driver-owned supplies, their live attributes and writable
@@ -846,7 +875,17 @@ where files on it are still open.
 
 `/dev` block nodes (`BlockFile`) split a request into device calls of at
 most `max_chunk_lbas(block_size)` LBAs (≤ 65 535, ≤ 1 MiB) and return the
-short count when a later chunk fails. `efivarfs` is read-only (EROFS, mounted
+short count when a later chunk fails. A write of a part of a logical block
+reads the block first; the writes of one device that meet in a block take
+turns, whatever node they come through, so neither undoes the other.
+`FileOps::block_limits() -> Option<block_node::BlockLimits>` gives the logical
+block, `io_min` and the memory alignment of the disk behind a block node (`None`
+for any other file), and `block_node::limits_of(rdev)` the same for a device
+number. `BLKBSZGET` reports a block size of up to a page that the size of the
+device allows, or what `BLKBSZSET` set since the device was first opened.
+`block_node::BlockClaims` is what makes the writes take turns, for a
+filesystem that writes parts of blocks as well.
+`efivarfs` is read-only (EROFS, mounted
 `ro`) only under `narf.disks=root-ro`; every other policy mounts it
 read-write, matching Linux (`efivarfs::efivars_writable`). pstore (§3.9) asks
 the same function before it writes or erases a record.
@@ -1190,10 +1229,24 @@ pub async fn evict_inode_dentries(targets: &[usize]) -> usize;
   `space` is a btrfs subvolume, or what tells a file from an earlier one with
   the same number (FAT, exFAT, minix, devpts, `/proc/<pid>`), and `dev` tells
   the layers of an overlay apart. An `ino` of 0 says that the filesystem
-  cannot name its inodes. Landlock rules are kept by this key.
+  cannot name its inodes. Landlock rules are kept by this key. Programs see it
+  in file handles, so what the kernel alone knows an inode by, as the address of
+  an object, is in a key as `InodeKey::stand_in` makes of it, a keyed hash that
+  is another after each boot.
 - `write_count::WriteCount` is one open for writing or one run of a regular file
   (`i_writecount`), by its `InodeKey` in a table that the `SuperActive`s with one `inode_identity` share. A file
   that is run is refused to a writer, and the other way round (`TextFileBusy`).
+  `WriteCount::is_written` says whether an inode is open for writing.
+- `watch` tells the one `Watcher` that `watch::watch` installs of what happens to mounts
+  and filesystems as a whole: `mounts` of every mount that came to a mount namespace,
+  left it or was moved in it (`MountChange`, collected under the mount table's lock if
+  `wants_changes` says that somebody has a use for them, and told without it), `gone` of
+  an `inode_identity` that no active superblock shows any more, while the inodes that
+  are held are there still, and `error` of what a filesystem reports by
+  `watch::tell_error` (`FilesystemError`). Until somebody watches nothing is collected.
+- `MountView::superblock` and `MountView::filesystem` are the superblock and the
+  filesystem object of the mount; `WeakMountView::is_gone` says that it is mounted nowhere
+  and no open file is on it.
 - `SuperActive::hold_inode` keeps an inode in use, and so its key from naming
   another, until the `InodeHold` is dropped. It does not keep the superblock
   active: the shutdown lets every held inode go before its final sync, as
@@ -1241,6 +1294,13 @@ pub trait DirOps {
         gid: u32,
     ) -> FsFuture<'_, Arc<dyn FileOps>>;
     fn mkdir_with_attrs(&self, name: &str, attrs: NewDirAttrs) -> FsFuture<'_, Arc<dyn DirOps>>;
+    fn symlink_with_owner(
+        &self,
+        name: &str,
+        target: &str,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'_, Arc<dyn FileOps>>;
 }
 pub struct ReadOptions { pub nonblocking: bool } // Default: false
 pub trait FileOps {
@@ -1443,9 +1503,15 @@ opens it to no one too early; what is refused removes the node again. A tmpfs
 directory, FIFO or device node counts against the inode quota of its owner, and
 a chown moves the charge. FIFOs and device nodes there keep an access ACL
 (`shmem_special_inode_operations`), and a FIFO keeps its special mode bits.
+`DirOps::symlink_with_owner(name, target, uid, gid)` is `DirOps::symlink` with
+the owner of the link, in the same way; a FUSE server gives the owner itself.
 
 `DirOps::tmpfile(mode, uid, gid)` makes the inode of an `O_TMPFILE` in the same
 way: with its mode and owner and charged to that owner's quota, or not at all.
+tmpfs, Btrfs, ext2/ext3/ext4, MINIX, overlayfs (its upper layer) and FUSE have
+it (`DirOps::supports_tmpfile`); elsewhere the open is EOPNOTSUPP.
+`DirOps::link_node` gives the open file its first name, and an open file that
+has one another.
 
 `DirOps::create_socket_with_attrs` carries the resolved filesystem owner and
 mode for a pathname Unix socket. `MemFs` / tmpfs initialise both ownership and
@@ -1690,11 +1756,37 @@ task of its own where the stack of its submitter runs low, charged to the same
 process, and is an I/O error when there is no memory for a stack or when it has
 been handed on more often than there are loop devices. `LOOP_CHANGE_FD`
 takes only a file that gives the device the same number of sectors.
+`LOOP_SET_BLOCK_SIZE` takes any logical block of the block layer (512 to 65536,
+0 for the default) while nothing has claimed the disk (`EBUSY`), and reads its
+partitions again; `LO_FLAGS_DIRECT_IO` needs blocks no smaller than those of the
+disk that backs the device.
 Its default FileOps implementation delegates to the existing ioctl hook;
 overlay forwards it to the active file of a special file, and refuses one on a
 regular file that was in a lower layer when it was looked up, as
 `ovl_file_operations` has no ioctl handler.
 Drivers never dereference process addresses themselves.
+`caller_file(fd: i32) -> Result<Arc<dyn FileOps>, FsError>` is the lookup for a
+request that names a descriptor and arrives without an `IoctlContext`, such as
+a netlink message: the calling process's table, `BadFd` for a descriptor that is
+not open or is `O_PATH`. The syscall layer installs it
+(`install_caller_file_hook`).
+
+`FileOps::stream_socket() -> Option<&dyn StreamSocket>` is a connected TCP or
+`AF_UNIX` stream socket as a kernel service uses one (Linux `sock_sendmsg` on a
+`struct socket`; default `None`). `StreamSocket` has `recv_now(buf)`,
+`send_now(buf, more)`, neither of which waits (`WouldBlock`; 0 bytes received
+is the end of the stream), and `shutdown()`. `stream_socket::recv_exact` and
+`send_all` wait on the file's readiness and move a whole message, whose bytes a
+callback hands out piece by piece; a `stop` condition ends the wait
+(`Canceled`), and a stream that ends in the middle is `BrokenPipe`.
+`KeptSocket::new(file)` (`None` for no stream socket) is for a service that
+goes on with the socket after the program that handed it over has closed its
+descriptors or ended: the connection stays up until the `KeptSocket` is
+dropped, which closes it if no descriptor is left. It must be dropped where no
+lock is held. A socket implements `StreamSocket::{keep, let_go}` for it.
+
+`killable::interruptible(future)` gives up (`None`) when the calling task has a
+signal to take while it waits.
 
 A device that overrides plain `FileOps::ioctl(cmd, arg)` gets `arg` as the
 caller passed it and copies through `uaccess`:
@@ -1938,7 +2030,8 @@ is not left: `VT_ACTIVATE` is 0 and changes nothing. An open file of a console
 tty holds a `console_tty::OpenTty`, by which `VT_OPENQRY` finds the lowest VT
 that nobody has open and `VT_GETSTATE` the VTs in use. `VT_DISALLOCATE`
 (`vt::disallocate`) forgets a VT and its text, `EBUSY` for one that is open or in
-the foreground. `/dev/vcs<n>`, `/dev/vcsa<n>` and `/dev/vcsu<n>` are the cells of
+the foreground. `/dev/vcs<n>`, `/dev/vcsa<n>` and `/dev/vcsu<n>` are the glyphs, the glyphs
+with their attributes and the Unicode characters of
 VT n's text (`narf_console::vt_text`), n = 0 or none the VT in the foreground;
 the first two can be written. `poll` reports `POLLPRI` when that text changed since
 the last read through the file, and `POLLHUP` once the VT is forgotten, when read,
@@ -1980,7 +2073,9 @@ restart the tty's output, for which a write and `POLL_OUT` wait
 and a key that asks for a VT (Alt+Fn, Ctrl+Alt+Fn, Alt+Left and Alt+Right at boot)
 switches to it if it was opened before (`set_console`), `Boot` (Ctrl+Alt+Del) calls
 the hook of `install_ctrl_alt_del_hook`, and `KeyboardSignal` sends the signal of
-`KDSIGACCEPT`. While `VT_LOCKSWITCH` holds, no key
+`KDSIGACCEPT`. `console_tty::vt_event` is what the output of a VT asks for
+(`narf_console::vt::VtEvent`): an answer is input of its tty, and the modes of its
+keyboard, its lamps and a switch are as keys and ioctls set them. While `VT_LOCKSWITCH` holds, no key
 and no `VT_ACTIVATE` switches. `/dev/tty0`, and
 `/dev/console` when that is `tty0`, name the foreground VT when they are opened,
 and the open file stays with that VT (`FileOps::open_instance`);
@@ -1989,10 +2084,23 @@ and the open file stays with that VT (`FileOps::open_instance`);
 its mode (`vt::kd_mode`), and `EINVAL` is anything but the four `KD_*` values.
 `VT_SETACTIVATE` sets the mode of a VT and switches to it, `VT_GETCONSIZECSRPOS` is
 the size of the text and the cursor, and `TIOCLINUX` answers the subcodes that ask
-for the state of the console.
-`VT_RESIZE` and `VT_RESIZEX` give the text of every VT a size, `EINVAL` for one that
-the screen has no room for (`vt::resize`); it is every VT's `winsize` then.
-`VT_WAITEVENT` waits for a switch or a change of the size, whatever made it
+for the state of the console, selects text on the VT in the foreground, pastes it, and
+says where kernel messages go. A paste waits for room in the input of its tty
+(`console_tty::wait_ioctl`), and a signal ends it with `EINTR`. The screen goes blank
+`consoleblank=` seconds after the last key, or for a program, until a key or a program
+shows the text again (`vt_blank::spawn_task`), or the VT comes back from graphics mode;
+`VT_WAITEVENT` hears of both. `KDFONTOP`, `GIO_UNIMAP`, `PIO_UNIMAP` and `PIO_UNIMAPCLR` are
+about the font of the VT and its Unicode map, and `GIO_CMAP`, `GIO_SCRNMAP`, `GIO_UNISCRNMAP`
+and their `PIO_` counterparts about the colors and the screen map of all VTs
+(`narf_console::vt::VtFontOps`); `ENOSYS` where that needs a framebuffer console and there is
+none. `console_tty::COMPAT_VT_IOCTL` in the number of the three with a pointer in their
+structure says that the structure is an i386 program's; the syscall layer sets it.
+`VT_RESIZE` and `VT_RESIZEX` give the text of every allocated VT a size, `EINVAL` for one
+that the screen has no room for (`vt::resize_all`); it is the VT's `winsize` then
+(`console_tty::vt_size_changed`). `TIOCSWINSZ` on a VT does the same for that VT alone
+(`console_tty::set_winsize`). `/sys/class/graphics/fbcon` (`sysfs::populate_fbcon`) says
+whether the cursor of the text console blinks.
+`VT_WAITEVENT` waits for a switch, a blank screen or a change of the size, whatever made it
 (`vt::wait_event`, `console_tty::grid_changed`). Init's descriptors 0, 1 and 2 wait
 as `/dev/console` does (`console_tty::wait_ioctl`).
 `VT_WAITACTIVE` through `FileOps::ioctl_user` sleeps on a registered wake and
@@ -2025,7 +2133,8 @@ it lives with the syscall layer's tables, reached through the hooks of
 is-it-the-caller's, detach, session id). Other objects retain the default
 `None`/`false` behavior. The VT ioctls that change something (`VT_ACTIVATE`,
 `VT_WAITACTIVE`, `VT_SETACTIVATE`, `VT_SETMODE`, `VT_RELDISP`, `KDSETMODE`, `KDSKBMODE`,
-`KDSKBLED`, `KDSETLED`, `KDSKBDIACR`, `KDSKBDIACRUC`, `KDSIGACCEPT` and every `KDFONTOP` but the get)
+`KDSKBLED`, `KDSETLED`, `KDSKBDIACR`, `KDSKBDIACRUC`, `KDSIGACCEPT`, `PIO_CMAP`, `PIO_SCRNMAP`,
+`PIO_UNISCRNMAP`, `PIO_UNIMAP`, `PIO_UNIMAPCLR` and every `KDFONTOP` but the get)
 need `console_tty::vt_perm`: the terminal is the caller's controlling one, or
 `CAP_SYS_TTY_CONFIG`, else `EPERM`. `KDSIGACCEPT` needs `CAP_KILL` as well, and
 `KDSKBENT` and `KDSKBSENT`, whose tables every VT shares, need
@@ -2057,8 +2166,9 @@ machine does not have is refused. It is pushed into the scheduler's per-task
 allowed-node table on attach and on a write at the task's level or above it.
 Both masks reach the leader and the other threads of a process alike, by their
 Linux ids (`install_process_task_resolver`). A new thread or process is placed
-before its ids are published, so `cgroupfs::post_fork(tid, tgid)` gives it the
-masks of its cgroup before it first runs (`cpuset_fork`).
+before its ids are published, so `cgroupfs::post_fork(tid)` gives it the
+masks of its cgroup before it first runs (`cpuset_fork`), and the `cpu` settings
+if `cgroup.subtree_control` was written or the task was moved during the fork.
 The legacy cgroup-v1 `cpuset.memory_migrate` file is not exposed on the
 cgroup-v2 mount. Effective-memory-mask changes affect subsequent placement;
 they do not implicitly migrate already-resident pages.
@@ -2095,11 +2205,10 @@ hierarchical accounting reaches the root while limit files remain absent there.
 `cgroup.events` advances its `POLLPRI` generation and emits inotify
 `IN_MODIFY` whenever its `populated` value changes, including changes caused
 by descendants. Kernel-side content changes cross the filesystem/userspace
-dependency boundary through `set_modify_notifier(ModifyNotifier)`; for every mount
-of the hierarchy the boot-installed notifier gets a `ModifiedFile` (the absolute
-`cgroup.events` path there, the mounted filesystem's `backing_identity`, and the
-inode numbers of the directory and the file) and queues the event for watches at
-that path that are on that filesystem and inode.
+dependency boundary through `set_modify_notifier(ModifyNotifier)`; the
+boot-installed notifier gets a `ModifiedFile` (the hierarchy's `inode_identity`,
+the inode numbers of the directory and the file, and the file's name) once for all
+mounts and queues the event for watches on that inode and on its directory.
 The callback runs after the filesystem notifier lock is released.
 A cgroup's directory and files keep `trusted.*`, `security.*` and `user.*`
 extended attributes in memory until the cgroup is removed, `user.*` ones within
@@ -2108,8 +2217,14 @@ the limits of `simple_xattr`.
 `cgroup.subtree_control` validates a write atomically, applies repeated
 controller operations in input order (the last operation wins), enforces the
 no-internal-process rule, and refuses to withdraw a controller still delegated
-by a child. Cgroup-namespace paths are relative to the namespace root and use
-`..` components for visible sibling cgroups. The writable `cgroup.type`
+by a child. A controller that is turned on takes over the tasks that the
+children have (`ControllerState::on_enable`), and one that is turned off leaves
+them to the levels above, whose limits hold on (`on_disable`). One change of the
+hierarchy goes on at a time, as under Linux's `cgroup_mutex`: `mkdir`, `rmdir`,
+and the writes to the `cgroup.*`, `cpu.*` and `cpuset.*` files. Forks and exits
+do not wait for it.
+Cgroup-namespace paths are relative to the namespace root and use `..` components
+for visible sibling cgroups. The writable `cgroup.type`
 transition rejects populated groups and domain-controller conflicts.
 `fork_thread_inherit(parent_tid, parent_tgid, child_tid)` inherits a creating
 thread's css-set override. `clone_into(dst, parent_tid, parent_tgid, child,
@@ -2619,6 +2734,7 @@ pub trait FsInstance {
     fn magic(&self) -> u64; // default: super_magic::for_fs_type(self.fs_type())
     fn statfs_fsid(&self) -> Option<u64>; // default None: the encoded st_dev
     fn root_parent_ino(&self) -> FsFuture<'_, u64>; // default NotFound: own parent
+    fn root_parent(&self) -> FsFuture<'_, Arc<dyn DirOps>>; // the directory above it
     fn statfs(&self) -> impl Future<Output = Result<FsStat, FsError>>;
     fn reconfigure(&self, options: &str) -> Result<(), FsError>;
 }
@@ -2793,7 +2909,8 @@ ext2, UDF and 9p still answer with the trait default.
 labelled MemFs `tmpfs`). `FileSystemType::listed` is false for the aliases
 mount(2) accepts beside a Linux type; `/proc/filesystems` leaves them out.
 `root_parent_ino` is `parent_ino(mnt_root)`: a bind of a subdirectory
-reports the directory above it in the source filesystem.
+reports the directory above it in the source filesystem. `root_parent` is that
+directory, also for a mount of a single file.
 FUSE offers FUSE_ATOMIC_O_TRUNC (NARF still truncates an `O_TRUNC` open with
 SETATTR); a request on a disconnected connection is `NotConnected`
 (ENOTCONN), and a daemon's error reply maps to the FsError of that errno.
@@ -3541,7 +3658,11 @@ securityfs and mqueue. Advisory locks and `write_count` go by it.
   A folio someone holds is in use *as the cache's copy* (a writer updating
   it, a reader copying out, a user mapping) — evicting it would let the next
   lookup refill a second, divergent copy (Linux reclaim likewise fails to
-  freeze such a folio's refcount).
+  freeze such a folio's refcount). `mapped_clean_pages(from, &mut pages)` names
+  clean pages that user mappings hold, as `MappedPage { anchor, offset, phys }`,
+  for the layer that owns the mappings to unmap when memory is short
+  (`try_to_unmap`); `is_mapped_page(phys)` tells whether that went well, and
+  `mapped_pages()` counts all mapped ones.
 - Lock order / reclaim: the cache lock is an `IrqSafeSpinLock` never held
   across `.await` or while waking; allocation under it relies on
   `narf_memory::reclaim::GLOBAL_ALLOC_RUNS_SHRINKERS == false`, which the
@@ -3603,7 +3724,8 @@ nothing below runs for it.
    `sync_inodes_sb(&bdi)`, then the filesystem's `sync_fs`, reporting
    `bdi.check_errors()`.
 6. The node's drop calls `wb.evict()`; the last unlink calls
-   `wb.clear_nlink()`; the superblock's teardown awaits
+   `wb.clear_nlink()`, and the first name of a file made without one
+   `wb.restore_nlink()`; the superblock's teardown awaits
    `bdi.unregister_and_wait()` (the VFS does so after the final
    `sync_filesystem` of a deactivated superblock, §3.5.2), so unmount does
    not return while a flusher pass is still writing. The sync
@@ -3655,6 +3777,7 @@ impl WbInode {
                ino: u64, ops: Weak<dyn InodeWritebackOps>) -> Arc<Self>;
     pub fn mark_dirty(self: &Arc<Self>, flags: u32);  // __mark_inode_dirty
     pub fn clear_nlink(&self);                        // i_nlink reached 0
+    pub fn restore_nlink(&self);                      // and left it again
     pub fn evict(&self);                              // from the node's drop
     pub fn set_error(&self, error: FsError);          // mapping_set_error
     pub fn check_errors(&self) -> Result<(), FsError>;// filemap_check_errors
@@ -4650,12 +4773,29 @@ it.
 An event takes its variables from the lines of the device's `uevent` attribute.
 `uevent::uevent_value(text)` makes a string that a device, its firmware or user
 space supplied (an input or HID device's name, an ACPI ID) a value of one line.
+Every network namespace has its own network devices in sysfs (`net_class.namespace`):
+`NetIfaceInfo::net_ns` tags a device's directory and its link in `/sys/class/net`, and
+a sysfs shows the untagged directories and those of the namespace of the task that
+mounted it (`SysFs::new`, `install_mounter_net_ns`; `SysFs::of_net_ns` for a given
+one). The functions of `Kobject` see it as the initial namespace does. A device that
+moves is removed from the old namespace and added to the new one, with the queues'
+settings as they were.
 `uevent::UeventReader::set_scope(UeventScope)` says which events a reader gets, by
-the network namespace of its socket: `Initial` all of them; `Untagged`, for another
-namespace that the initial user namespace owns, all but those of the classes `net`
-and `ieee80211`; `Nothing` for the rest.
+the network namespace of its socket: `Initial` and `Namespace`, for one that the
+initial user namespace owns, those of its network devices and of everything that has
+no network namespace; `OwnDevices`, for the rest, those of its network devices. The
+events of a namespace's devices are kept apart while a reader listens there, so many
+of them push out none of another namespace. `UeventReader::listen_all(ear)` is for a
+socket with `NETLINK_LISTEN_ALL_NSID`: the `UeventEar` says from which namespaces an
+event is heard, and `drain_heard` gives it once for each with the id of the
+namespace. What was unread before goes into its queue, up to 512 events; the reader is
+told of a loss. `install_net_device_hook(fn(&str) -> Option<NetIfaceInfo>)` tells of one
+device by its key, and `install_net_iflink_hook(fn(&str) -> Option<u32>)` of the
+number that `iflink` shows. `bonding_masters` is an attribute that every namespace has for
+itself: its functions get the namespace of the sysfs that the file is in.
 Each device carries Linux's net-sysfs attributes —
-`ifindex` and `iflink` (the rtnetlink ifindex udev keys its database on),
+`ifindex` (the rtnetlink ifindex udev keys its database on), `iflink` (the lower
+device's number in its own network namespace, else the device's own; read live),
 `type` (`ARPHRD_ETHER`/`ARPHRD_LOOPBACK`), `addr_len`, `dev_id`, `address`,
 `broadcast`, `operstate` (`unknown` for `lo`), `mtu`, `flags` (`dev->flags`,
 never the volatile `IFF_RUNNING`; `IFF_PROMISC`/`IFF_ALLMULTI` while the
@@ -4680,7 +4820,7 @@ interfaces have no `dev_t` and therefore no per-interface devfs node (Linux
 also controls them through sockets, ioctl, and rtnetlink). `/dev/net/tun`
 (`devfs_misc::DevTun`, mode 0666) makes a file per open, which keeps the
 opener's network namespace (`IoctlContext::net_ns`). The device core is reached
-through `install_tun_hooks(TunHooks { set_iff, detach, read, write,
+through `install_tun_hooks(TunHooks { set_iff, detach, name, read, write,
 set_persist, set_owner_group, readable })`: `set_iff(name, flags,
 &TunIffCaller { net_ns_id, net_admin, euid, in_egroup }) -> (id, name)` decides
 who may create or attach (net spec, "TUN/TAP devices"), and the file uses the
@@ -5170,13 +5310,15 @@ coverage are recorded in
 
 `procfs::sys_net` serves `/proc/sys/net`. The keys below `conf/<device>/` are a
 device's, and those that the socket layer registers for itself
-(`net/core/rps_default_mask`, `net/ipv4/ping_group_range`) are its reader's network
+(`net/core/rps_default_mask`, `net/ipv4/ping_group_range`,
+`net/vsock/child_ns_mode`) are its reader's network
 namespace's; the others hold for the machine, where Linux has them once for each
 network namespace. The initial namespace may write everything, another one the keys
 of its own devices (`lo`'s are shared). Any other write is `EPERM`, and one to a
 device that is gone is `ENOENT`; reads are not restricted. `conf` has the
 directories of the devices of the reader's namespace, `all`, `default` and `lo`
-only: `install_device_net(fn(&str) -> Option<u64>)` tells where a device is. A
+only: `install_device_names(DeviceNames { net, key, shown })` tells the namespace of a
+device, its key from its name, and its name from its key. A
 device's file in `/proc/net/bonding` and `/proc/net/vlan` is in that of its
 namespace only (`ProcFile::net_ns_id`).
 

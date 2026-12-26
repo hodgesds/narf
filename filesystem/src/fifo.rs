@@ -711,6 +711,16 @@ impl FileOps for FifoHandle {
         self.ino
     }
 
+    /// The named FIFO's, as [`Self::inode_attrs`].
+    fn inode_key(&self) -> crate::InodeKey {
+        let unnamed = crate::InodeKey {
+            dev: 0,
+            space: 0,
+            ino: self.ino,
+        };
+        (self.inode_owner.as_ref()).map_or(unnamed, |inode| inode.inode_key())
+    }
+
     /// The named FIFO's: `fstat` of the open file and `stat` of its name
     /// report one inode.
     fn inode_attrs(&self) -> crate::InodeAttrs {
@@ -728,6 +738,25 @@ impl FileOps for FifoHandle {
     fn update_atime(&self) {
         if let Some(inode) = &self.inode_owner {
             inode.update_atime();
+        }
+    }
+
+    fn attrs_due(&self, mask: u32, sync: crate::StatSync) -> bool {
+        let inode = self.inode_owner.as_ref();
+        inode.is_some_and(|inode| inode.attrs_due(mask, sync))
+    }
+
+    fn refresh_attrs<'a>(&'a self) -> FsFuture<'a, ()> {
+        match &self.inode_owner {
+            Some(inode) => inode.refresh_attrs(),
+            None => Box::pin(async { Ok(()) }),
+        }
+    }
+
+    fn set_new_times<'a>(&'a self, times: crate::NewTimes) -> FsFuture<'a, ()> {
+        match &self.inode_owner {
+            Some(inode) => inode.set_new_times(times),
+            None => Box::pin(async { Err(FsError::Unsupported) }),
         }
     }
 

@@ -27,7 +27,9 @@ narf-io           = { path = "../io" }
 narf-drivers      = { path = "../drivers" }
 narf-drivers-sound = { path = "../drivers/sound" }
 narf-drivers-audio-core = { path = "../drivers/audio/core" }
+narf-drivers-audio-ens137x = { path = "../drivers/audio/ens137x" }
 narf-drivers-audio-hda  = { path = "../drivers/audio/hda" }
+narf-drivers-audio-intel8x0 = { path = "../drivers/audio/intel8x0" }
 narf-drivers-audio-acp  = { path = "../drivers/audio/acp" }
 narf-filesystem   = { path = "../filesystem" }
 narf-interrupts   = { path = "../interrupts" }
@@ -48,7 +50,9 @@ snd-dummy-no-builtin = []
 kernel-test = [
     "narf-drivers-sound/kernel-test",
     "narf-drivers-audio-core/kernel-test",
+    "narf-drivers-audio-ens137x/kernel-test",
     "narf-drivers-audio-hda/kernel-test",
+    "narf-drivers-audio-intel8x0/kernel-test",
     "narf-drivers-audio-acp/kernel-test",
 ]
 

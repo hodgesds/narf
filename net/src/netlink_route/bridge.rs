@@ -9,6 +9,8 @@
 
 use alloc::vec::Vec;
 
+use crate::iface::{by_index_in, lookup_uid, uid_of, DevUid};
+
 use super::dump::AF_BRIDGE;
 use super::{
     clear_multipart, enumerate_in, frame_message, link_ops, push_rtattr, LinkInfo, EINVAL, ENODEV,
@@ -40,7 +42,7 @@ const RTEXT_FILTER_BRVLAN_COMPRESSED: u32 = 1 << 2;
 /// (`br_getlink`).
 fn fill_ifinfo(link: &LinkInfo, msg_type: u16, seq: u32, filter: u32) -> Option<Vec<u8>> {
     let vlans = filter & (RTEXT_FILTER_BRVLAN | RTEXT_FILTER_BRVLAN_COMPRESSED) != 0;
-    let port = crate::bridge::port_info(link.ifindex);
+    let port = uid_of(&link.name).and_then(crate::bridge::port_info);
     let (master, pvid) = match &port {
         Some(port) => (port.bridge, port.pvid),
         None if vlans => (link.ifindex, crate::bridge::default_pvid(&link.name)?),
@@ -58,7 +60,7 @@ fn fill_ifinfo(link: &LinkInfo, msg_type: u16, seq: u32, filter: u32) -> Option<
     };
     body.extend_from_slice(&(link.flags | lower_up).to_ne_bytes());
     body.extend_from_slice(&0u32.to_ne_bytes());
-    let mut name = Vec::from(link.name.as_bytes());
+    let mut name = Vec::from(link.ifname.as_bytes());
     name.push(0);
     push_rtattr(&mut body, IFLA_IFNAME, &name);
     push_rtattr(&mut body, IFLA_MASTER, &master.to_ne_bytes());
@@ -99,22 +101,22 @@ pub(super) fn getlink(links: &[LinkInfo], seq: u32, filter: u32) -> Vec<Vec<u8>>
         .collect()
 }
 
-/// `br_ifinfo_notify` for the bridge port that is device `ifindex`.
-pub(crate) fn ifinfo_notify(msg_type: u16, ifindex: u32) {
+/// `br_ifinfo_notify` for the bridge port that is device `uid`.
+pub(crate) fn ifinfo_notify(msg_type: u16, uid: DevUid) {
     let Some(sink) = *super::ROUTE_EVENT_SINK.lock() else {
         return;
     };
-    let Some(net_ns_id) = crate::iface::lookup_ifindex(ifindex).map(|dev| dev.net_ns_id) else {
+    let Some(dev) = lookup_uid(uid) else {
         return;
     };
-    let (links, _) = enumerate_in(net_ns_id);
-    let link = links.iter().find(|link| link.ifindex == ifindex);
+    let (links, _) = enumerate_in(dev.net_ns_id);
+    let link = links.iter().find(|link| link.ifindex == dev.ifindex);
     let message =
         link.and_then(|link| fill_ifinfo(link, msg_type, 0, RTEXT_FILTER_BRVLAN_COMPRESSED));
     if let Some(mut message) = message {
         clear_multipart(&mut message);
         // RTNLGRP_LINK.
-        sink(net_ns_id, 1, &message);
+        sink(dev.net_ns_id, 1, &message);
     }
 }
 
@@ -139,7 +141,7 @@ fn find_attr(attrs: &[u8], kind: u16) -> Option<(u16, &[u8])> {
 /// What a request holds; the flags are `IFLA_BRIDGE_FLAGS`.
 #[derive(Debug)]
 struct Request<'a> {
-    ifindex: u32,
+    uid: DevUid,
     protinfo: Option<(u16, &'a [u8])>,
     af_spec: Option<&'a [u8]>,
     flags: u16,
@@ -156,11 +158,10 @@ fn parse<'a>(
     let attrs = request.get(NLMSG_HDRLEN + 16..).ok_or(EINVAL)?;
     let index = &request[NLMSG_HDRLEN + 4..NLMSG_HDRLEN + 8];
     let ifindex = u32::from_ne_bytes([index[0], index[1], index[2], index[3]]);
-    let dev = crate::iface::lookup_ifindex(ifindex).filter(|dev| dev.net_ns_id == net_ns_id);
-    if dev.is_none() {
+    let Some(dev) = by_index_in(net_ns_id, ifindex) else {
         *msg = Some("unknown ifindex");
         return Err(ENODEV);
-    }
+    };
     let af_spec = find_attr(attrs, IFLA_AF_SPEC).map(|(_, payload)| payload);
     let mut flags = None;
     for (kind, payload) in attributes(af_spec.unwrap_or_default()) {
@@ -177,7 +178,7 @@ fn parse<'a>(
         }
     }
     Ok(Request {
-        ifindex,
+        uid: dev.uid,
         protinfo: find_attr(attrs, IFLA_PROTINFO),
         af_spec,
         flags: flags.unwrap_or(0),
@@ -209,23 +210,23 @@ fn br_setlink(request: &Request<'_>) -> Result<(), i32> {
     if request.protinfo.is_none() && request.af_spec.is_none() {
         return Ok(());
     }
-    let port = crate::bridge::port_info(request.ifindex).is_some();
+    let port = crate::bridge::port_info(request.uid).is_some();
     if !port && request.af_spec.is_none() {
         return Err(EINVAL);
     }
     let mut changed = false;
     if let Some((kind, raw)) = request.protinfo.filter(|_| port) {
         if kind & NLA_F_NESTED != 0 {
-            crate::bridge::set_port_attrs(request.ifindex, raw)?;
+            crate::bridge::set_port_attrs(request.uid, raw)?;
         } else {
             let state = raw.first().ok_or(EINVAL)?;
-            crate::bridge::set_port_state(request.ifindex, *state)?;
+            crate::bridge::set_port_state(request.uid, *state)?;
         }
         changed = true;
     }
     let result = request.af_spec.map_or(Ok(()), af_spec);
     if changed {
-        ifinfo_notify(RTM_NEWLINK, request.ifindex);
+        ifinfo_notify(RTM_NEWLINK, request.uid);
     }
     result
 }
@@ -252,7 +253,7 @@ pub(super) fn change(
     };
     let mut result = Err(EOPNOTSUPP);
     if request.flags == 0 || request.flags & BRIDGE_FLAGS_MASTER != 0 {
-        if crate::bridge::port_info(request.ifindex).is_none() {
+        if crate::bridge::port_info(request.uid).is_none() {
             return Err(EOPNOTSUPP);
         }
         result = op();
@@ -260,8 +261,8 @@ pub(super) fn change(
     if (result.is_ok() || request.flags & BRIDGE_FLAGS_MASTER == 0)
         && request.flags & BRIDGE_FLAGS_SELF != 0
     {
-        let bridge = crate::iface::lookup_ifindex(request.ifindex)
-            .is_some_and(|dev| crate::bridge::is_bridge_master(&dev.name));
+        let bridge =
+            lookup_uid(request.uid).is_some_and(|dev| crate::bridge::is_bridge_master(&dev.name));
         result = if bridge { op() } else { Err(EOPNOTSUPP) };
     }
     if result.is_err() {

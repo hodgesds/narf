@@ -265,6 +265,55 @@ mod kernel_smoke {
         }
     }
     kernel_test_in!("net/vxlan", smoke_vxlan_fdb_limit_and_ageing);
+
+    /// `vxlan_handle_lowerdev_unregister`: a device over `IFLA_VXLAN_LINK` goes when
+    /// that one leaves the network namespace, and it is found by its number there.
+    fn smoke_vxlan_goes_with_its_lower_device() -> TestResult {
+        const DEV: &str = "vxlowt1";
+        const LOWER: &str = "vxlowt0";
+        const NET: u64 = 0x7678_6c00;
+        fn discard(_: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
+            Ok(())
+        }
+        crate::create_network_namespace(NET);
+        let run = (|| -> Result<(), &'static str> {
+            iface::register(LOWER, mac(9), discard);
+            let lower = iface::ifindex_of(LOWER).ok_or("no lower device")?;
+            let newlink = |net_ns_id, link: u32| {
+                let mut data = Vec::new();
+                put_attr(&mut data, IFLA_VXLAN_ID, &(VNI + 1).to_ne_bytes());
+                put_attr(&mut data, IFLA_VXLAN_PORT, &(PORT + 1).to_be_bytes());
+                put_attr(&mut data, IFLA_VXLAN_LINK, &link.to_ne_bytes());
+                let req = LinkReq {
+                    ifname: Some(DEV),
+                    net_ns_id,
+                    ..LinkReq::default()
+                };
+                vxlan_newlink(&req, Some(&data))
+            };
+            if newlink(NET, lower) != Err(ENODEV) {
+                return Err("a number names a device of another namespace");
+            }
+            newlink(0, lower).map_err(|_| "could not create the device")?;
+            let ops = link_ops::ops_of(DEV).ok_or("no kind")?;
+            if (ops.get_iflink)(DEV) != Some(lower) {
+                return Err("the device is not over the lower one");
+            }
+            iface::dev_change_net_namespace(LOWER, NET).map_err(|_| "the move failed")?;
+            if iface::lookup(DEV).is_some() || iface::lookup_in(NET, LOWER).is_none() {
+                return Err("the device stayed when its lower device left");
+            }
+            Ok(())
+        })();
+        let _ = vxlan_dellink(DEV);
+        iface::unregister(LOWER);
+        crate::release_network_namespace(NET);
+        match run {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+    kernel_test_in!("net/vxlan", smoke_vxlan_goes_with_its_lower_device);
 }
 
 // ── link kind + datapath ─────────────────────────────────────────
@@ -290,12 +339,13 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::iface;
+use crate::iface::{self, DevUid};
 use crate::l2_fdb::{self, Fdb, FdbLimits};
+use crate::netdev_notifier::{self, NetdevNotifierInfo};
 use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps};
 use crate::netlink_route::{rtmsg_ifinfo, RTM_DELLINK};
 
@@ -347,7 +397,8 @@ struct VxlanDev {
     params: VxlanParams,
     local: Option<[u8; 4]>,
     remote: Option<[u8; 4]>,
-    link: u32,
+    /// `dst->remote_ifindex`: the device of `net_ns_id` that it sends on.
+    link: DevUid,
     udp_csum: bool,
     /// Shared with the per-frame copies of this structure.
     fdb: Arc<VxlanFdb>,
@@ -514,6 +565,17 @@ fn vxlan_validate(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<(), i32> {
 
 fn vxlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
     let data = parse_data(data.ok_or(EINVAL)?)?;
+    // `vxlan_config_validate`: `__dev_get_by_index(src_net, remote_ifindex)`.
+    let link = match data.link {
+        0 => DevUid::NONE,
+        number => match iface::by_index_in(req.net_ns_id, number) {
+            Some(lower) => lower.uid,
+            None => {
+                link_ops::set_extack("Invalid local interface, device not found");
+                return Err(ENODEV);
+            }
+        },
+    };
     let pattern = req.ifname.unwrap_or("vxlan%d");
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let mac = req.address.unwrap_or_else(|| random_mac(id));
@@ -545,7 +607,7 @@ fn vxlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> 
             params: data.params,
             local: data.local,
             remote: data.remote,
-            link: data.link,
+            link,
             udp_csum: data.udp_csum,
             fdb: Arc::new(Fdb::new()),
             local6: data.local6,
@@ -557,7 +619,40 @@ fn vxlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> 
         });
         NR_DEVS.store(g.len(), Ordering::Release);
     }
+    ensure_notifier();
     Ok(name)
+}
+
+/// `vxlan_netdevice_event`: a device that sends on one that goes away, or that
+/// moves to another namespace, goes with it (`vxlan_handle_lowerdev_unregister`).
+fn vxlan_netdevice_event(event: u32, info: &NetdevNotifierInfo<'_>) -> i32 {
+    if event == netdev_notifier::NETDEV_UNREGISTER && active() {
+        let names: Vec<String> = {
+            let devs = DEVS.lock();
+            let on_it = devs.iter().filter(|d| d.link == info.dev.uid);
+            on_it.map(|d| d.name.clone()).collect()
+        };
+        for name in names {
+            if let Some(dev) = iface::lookup(&name) {
+                rtmsg_ifinfo(dev.net_ns_id, &name, RTM_DELLINK);
+            }
+            let _ = vxlan_dellink(&name);
+        }
+    }
+    netdev_notifier::NOTIFY_DONE
+}
+
+/// `register_netdevice_notifier(&vxlan_notifier_block)` (`vxlan_init_module`),
+/// done when the first device is created.
+fn ensure_notifier() {
+    static NOTIFIER: netdev_notifier::NotifierBlock = netdev_notifier::NotifierBlock {
+        notifier_call: vxlan_netdevice_event,
+        priority: 0,
+    };
+    static REGISTERED: AtomicBool = AtomicBool::new(false);
+    if !REGISTERED.swap(true, Ordering::AcqRel) {
+        let _ = netdev_notifier::register_netdevice_notifier(&NOTIFIER);
+    }
 }
 
 fn vxlan_dellink(name: &str) -> Result<(), i32> {
@@ -604,8 +699,8 @@ fn vxlan_fill_info(name: &str) -> Option<Vec<u8>> {
     if let Some(remote) = dev.remote {
         put_attr(&mut out, IFLA_VXLAN_GROUP, &remote);
     }
-    if dev.link != 0 {
-        put_attr(&mut out, IFLA_VXLAN_LINK, &dev.link.to_ne_bytes());
+    if let Some(link) = link_ops::iflink_of(Some(dev.link)) {
+        put_attr(&mut out, IFLA_VXLAN_LINK, &link.to_ne_bytes());
     }
     if let Some(local) = dev.local {
         put_attr(&mut out, IFLA_VXLAN_LOCAL, &local);
@@ -648,11 +743,12 @@ pub static VXLAN_LINK_OPS: RtnlLinkOps = RtnlLinkOps {
     owns: is_vxlan,
     fill_info: vxlan_fill_info,
     get_iflink: |name| {
-        DEVS.lock()
-            .iter()
-            .find(|d| d.name == name)
-            .map(|d| d.link)
-            .filter(|l| *l != 0)
+        let link = DEVS.lock().iter().find(|d| d.name == name).map(|d| d.link);
+        link_ops::iflink_of(link)
+    },
+    get_link_net: |name| {
+        let devs = DEVS.lock();
+        devs.iter().find(|d| d.name == name).map(|d| d.net_ns_id)
     },
 };
 
@@ -678,6 +774,11 @@ fn vxlan_hard_start_xmit(
         .cloned()
         .ok_or(())?;
     let dst_mac: [u8; 6] = frame[..6].try_into().unwrap();
+    let bind_to_device = if dev.link == DevUid::NONE {
+        0
+    } else {
+        iface::lookup_uid(dev.link).ok_or(())?.ifindex
+    };
     let dst_ip = dev.fdb.lookup(&dst_mac).or(dev.remote).ok_or(())?;
     let header = encode_header(dev.params.vni).ok_or(())?;
     let mut payload = Vec::with_capacity(HEADER_LEN + frame.len());
@@ -696,7 +797,7 @@ fn vxlan_hard_start_xmit(
         broadcast: true,
         ip_ttl: dev.params.ttl,
         ip_tos: dev.params.tos,
-        bind_to_device: dev.link,
+        bind_to_device,
         ip_src_override: dev.local,
         no_check_tx: !dev.udp_csum,
         ..crate::udp_sock::UdpOptions::default()

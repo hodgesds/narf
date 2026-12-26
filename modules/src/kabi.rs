@@ -2891,7 +2891,8 @@ kernel_abi! {
     /// `frag_size`, `nr_frags`, `data_meta` — `data + 1` without metadata
     /// room — then address / length / size per frag; see
     /// `kabi_data_xdp::RUN_HDR_WORDS`). Returns the verdict
-    /// (`kabi_data_xdp::ACT_*`, target in bits 32..63) or `-EINVAL`.
+    /// (`kabi_data_xdp::ACT_*`, target in bits 32..63, whose top bit may be set)
+    /// or `-EINVAL`: only -4095 to -1 is an errno.
     ///
     /// # Safety
     /// `hard`, `rec` and every frag address name writable, non-overlapping
@@ -2932,7 +2933,8 @@ kernel_abi! {
         n as i32
     }
 
-    /// `xdp_do_redirect(ifindex)` for a `len`-byte frame (`has_frags` 0/1):
+    /// `xdp_do_redirect(ifindex)` for a `len`-byte frame (`has_frags` 0/1), with a
+    /// target that `narf_xdp_run` or `narf_xdp_take_broadcast` gave:
     /// the target's handle through `out_target`, or its errno.
     ///
     /// # Safety
@@ -3809,7 +3811,7 @@ kernel_abi! {
 
     /// Register a module-backed disk `name` (lowercase ASCII, digits, `_`,
     /// `-`; at most 31 bytes) for the device behind `dev`. `geometry` names
-    /// four `u64`s: bytes per block (512..=4096, a power of two), capacity
+    /// four `u64`s: bytes per block (512..=65536, a power of two), capacity
     /// in blocks, the largest request in blocks (at most 1 MiB of data), and
     /// flags (bit 0 volatile write cache, bit 1 read-only). `request` is an
     /// `extern "C" fn(cookie: u64, request: u64, op: u32, lba: u64,

@@ -498,3 +498,57 @@ fn smoke_dm_limits() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("block/dm", smoke_dm_limits);
+
+/// A mapped device has the largest block of the disks under it, also above
+/// the page, and its requests are whole blocks of each.
+fn smoke_dm_limits_large_blocks() -> TestResult {
+    let disks = [
+        Arc::new(Disk::new(512, 512)),
+        Arc::new(Disk::new(512, 16384)),
+        Arc::new(Disk::new(512, 65536)),
+    ];
+    let bind = |lines: &[Line<'_>]| {
+        build(&disks, lines).and_then(|t| t.calculate_limits().map(|l| (t, l)))
+    };
+    check!(
+        bind(&[(0, 32, "linear", "8:1 8")]).err().map(|e| e.message)
+            == Some("start not aligned to h/w logical block size"),
+        "misaligned start"
+    );
+    let Ok((table, limits)) = bind(&[
+        (0, 128, "linear", "8:1 32"),
+        (128, 128, "linear", "8:2 128"),
+    ]) else {
+        return TestResult::Fail("large blocks refused");
+    };
+    check!(
+        limits.logical_block_size == 65536
+            && limits.physical_block_size == 65536
+            && limits.io_min == 65536
+            && limits.max_hw_sectors % 128 == 0,
+        "stacked limits"
+    );
+    for disk in &disks {
+        disk.number();
+    }
+    let mut out = alloc::vec![0u8; 256 * 512];
+    check!(
+        table.read(0, &mut out).is_ok() && out[0] == 32 && out[128 * 512] == 128,
+        "read over both targets"
+    );
+    check!(
+        table.write(128, &alloc::vec![0xee; 65536], false).is_ok()
+            && disks[2].at(127) == 127
+            && disks[2].at(128) == 0xee
+            && disks[2].at(255) == 0xee
+            && disks[2].at(256) == 0,
+        "a write of one block"
+    );
+    check!(
+        bind(&[(0, 256, "striped", "2 128 8:0 0 8:2 0")])
+            .is_ok_and(|(_, l)| l.logical_block_size == 65536 && l.io_opt == 131072),
+        "stripes of 64 KiB"
+    );
+    TestResult::Pass
+}
+kernel_test_in!("block/dm", smoke_dm_limits_large_blocks);

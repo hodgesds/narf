@@ -3600,6 +3600,22 @@ pub(crate) fn user_path_lookup(
     })
 }
 
+/// The namespace that following `raw` ends at, a link of `/proc/<pid>/ns`: as no
+/// name leads to it, [`user_path_lookup`] does not find it. Errors are positive errnos.
+#[cfg(feature = "container")]
+pub(crate) fn namespace_at(
+    task: u64,
+    dirfd: i64,
+    raw: &str,
+) -> Result<Option<alloc::sync::Arc<dyn narf_filesystem::FileOps>>, i64> {
+    let Ok(path) = walk_path_at(task, dirfd, raw) else {
+        return Ok(None);
+    };
+    let proc_prefix = apply_chroot("/proc");
+    let namespace = proc_namespace_fd_from_path(task, &path, &proc_prefix, PtraceCreds::Fs)?;
+    Ok(namespace.map(|namespace| namespace as _))
+}
+
 /// `path_permission(&path, mask)` on a node [`user_path_lookup`] found:
 /// mode bits plus the file's ACCESS ACL. Errors are POSITIVE errnos.
 pub(crate) fn looked_up_permission(
@@ -3852,13 +3868,16 @@ type RetainedMountIdentity = (Option<u64>, bool);
 /// What a path stat learns of the object it lands on besides the metadata.
 #[derive(Default)]
 struct StatLanding {
-    /// The metadata is for a caller of stat(2), so what a directory shows is
-    /// brought up to date first ([`update_dir_attributes`]).
-    getattr: bool,
+    /// The metadata is for a stat that asks for this, so a server is asked first
+    /// where what is shown may be out of date ([`update_attributes`]).
+    getattr: Option<StatRequest>,
     mount: Option<RetainedMountIdentity>,
     /// The filesystem does not admit the caller. The object is there all the
     /// same: only `vfs_getattr` asks this, not the lookup.
     refused: bool,
+    /// What `vfs_getattr` failed with otherwise, after the lookup, as a positive
+    /// errno.
+    failed: Option<i64>,
 }
 
 /// On failure, the error the path's lookup failed with (Linux
@@ -3878,9 +3897,10 @@ fn stat_ino_path_dir_aware_ext(
 fn stat_path_landing(
     path: &str,
     follow_final: bool,
+    request: StatRequest,
 ) -> Result<(PathStat, StatLanding), narf_filesystem::FsError> {
     let mut landing = StatLanding {
-        getattr: true,
+        getattr: Some(request),
         ..Default::default()
     };
     let stat = stat_ino_path_dir_aware_depth(path, follow_final, 0, &mut landing)?;
@@ -3892,34 +3912,30 @@ fn stat_path_landing(
 fn stat_walked(
     walked: &CheckedPath,
     follow_final: bool,
+    request: StatRequest,
 ) -> Result<(PathStat, StatLanding), narf_filesystem::FsError> {
     let landing = walked.link_landing(PtraceCreds::Fs).filter(|_| follow_final);
     match landing {
         Some(ProcFdLanding::Object(ops)) => {
             let mut landing = StatLanding {
-                getattr: true,
+                getattr: Some(request),
                 ..Default::default()
             };
-            let stat = stat_open_file(&*ops, &mut landing)?;
+            let stat = stat_open_file(&*ops, &mut landing);
             Ok((stat, landing))
         }
         Some(ProcFdLanding::Refused) => Err(narf_filesystem::FsError::PermissionDenied),
-        _ => stat_path_landing(walked, follow_final),
+        _ => stat_path_landing(walked, follow_final, request),
     }
 }
 
-/// The metadata of an open file that a walk landed on.
-fn stat_open_file(
-    ops: &dyn narf_filesystem::FileOps,
-    found: &mut StatLanding,
-) -> Result<PathStat, narf_filesystem::FsError> {
+/// The metadata of a file that a walk landed on.
+fn stat_open_file(ops: &dyn narf_filesystem::FileOps, found: &mut StatLanding) -> PathStat {
     found.refused = !ops.admits_caller();
-    if found.getattr && !found.refused {
-        if let Some(dir) = ops.as_dir() {
-            update_dir_attributes(&*dir)?;
-        }
+    if let Some(request) = found.getattr.filter(|_| !found.refused) {
+        found.failed = update_attributes(ops, request).err().map(copy_fs_errno);
     }
-    Ok(path_stat_of(ops))
+    path_stat_of(ops)
 }
 
 /// `depth` bounds the two magic-link retries below. Each rewrites the path
@@ -3934,7 +3950,7 @@ fn stat_ino_path_dir_aware_depth(
 ) -> Result<PathStat, narf_filesystem::FsError> {
     const MAX_STAT_RETRY: u8 = 2;
     if let Some((ops, _)) = checked_path::open_file_at(path) {
-        return stat_open_file(&*ops, found);
+        return Ok(stat_open_file(&*ops, found));
     }
     // A FOLLOWED proc-fd magic link lands on the descriptor's own file and
     // stops there (`proc_fd_link` -> `nd_jump_link`): describe that file, by
@@ -3956,7 +3972,7 @@ fn stat_ino_path_dir_aware_depth(
                 ProcFdLanding::Path(host) => {
                     stat_ino_path_dir_aware_depth(&host, false, depth + 1, found)
                 }
-                ProcFdLanding::Object(ops) => stat_open_file(&*ops, found),
+                ProcFdLanding::Object(ops) => Ok(stat_open_file(&*ops, found)),
                 ProcFdLanding::Refused => Err(narf_filesystem::FsError::PermissionDenied),
             };
         }
@@ -4006,8 +4022,7 @@ fn stat_ino_path_dir_aware_depth(
                         }
                     }
                     found.mount = Some((target.mount_id, target.mount_root));
-                    found.refused = !target.ops.admits_caller();
-                    return Some(path_stat_of(&*target.ops));
+                    return Some(stat_open_file(&*target.ops, found));
                 }
                 Err(error) => {
                     first = Some(error);
@@ -4029,18 +4044,13 @@ fn stat_ino_path_dir_aware_depth(
                 root, rel, true,
             ))
             .and_then(|result| result.map_err(|error| first = Some(error)).ok())
-            .map(|target| {
-                found.refused = !target.admits_caller();
-                path_stat_of(&*target)
-            });
+            .map(|target| stat_open_file(&*target, found));
         }
         if checked_path::is_replaced(path, &ops) {
             first = Some(narf_filesystem::FsError::NotFound);
             return None;
         }
-        found.refused = !ops.admits_caller();
-        let (uid, gid) = ops.owners();
-        Some((stat, ops.ino(), ops.rdev(), uid, gid, ops.inode_attrs()))
+        Some(stat_open_file(&*ops, found))
     })
     .flatten();
     if let Some(file) = file {
@@ -4089,8 +4099,10 @@ fn stat_ino_path_dir_aware_depth(
     }
     if let Some(dir) = resolve_dir_absolute(path) {
         found.refused = !dir.admits_caller();
-        if found.getattr && !found.refused {
-            update_dir_attributes(&*dir)?;
+        if let Some(request) = found.getattr.filter(|_| !found.refused) {
+            if dir.dir_attrs_due(request.mask, request.sync) {
+                found.failed = refresh_dir_mode(&*dir).err().map(copy_fs_errno);
+            }
         }
         let (uid, gid) = dir.dir_owners();
         let attrs = dir.inode_attrs();
@@ -4202,6 +4214,13 @@ struct DirFdFile {
     dir: alloc::sync::Arc<dyn narf_filesystem::DirOps>,
 }
 
+/// The directory `dir` as an open file of it.
+pub(crate) fn directory_file(
+    dir: alloc::sync::Arc<dyn narf_filesystem::DirOps>,
+) -> alloc::sync::Arc<dyn narf_filesystem::FileOps> {
+    alloc::sync::Arc::new(DirFdFile { dir })
+}
+
 impl narf_filesystem::FileOps for DirFdFile {
     fn admits_caller(&self) -> bool {
         self.dir.admits_caller()
@@ -4283,6 +4302,21 @@ impl narf_filesystem::FileOps for DirFdFile {
         mtime_ns: Option<narf_filesystem::WallNs>,
     ) -> narf_filesystem::FsFuture<'a, ()> {
         self.dir.set_dir_times_async(atime_ns, mtime_ns)
+    }
+    fn set_new_times<'a>(
+        &'a self,
+        times: narf_filesystem::NewTimes,
+    ) -> narf_filesystem::FsFuture<'a, ()> {
+        self.dir.set_new_dir_times(times)
+    }
+    fn attrs_due(&self, mask: u32, sync: narf_filesystem::StatSync) -> bool {
+        self.dir.dir_attrs_due(mask, sync)
+    }
+    fn refresh_attrs<'a>(&'a self) -> narf_filesystem::FsFuture<'a, ()> {
+        self.dir.refresh_mode()
+    }
+    fn allow_utime(&self) -> u16 {
+        self.dir.dir_allow_utime()
     }
     fn as_dir(&self) -> Option<alloc::sync::Arc<dyn narf_filesystem::DirOps>> {
         Some(self.dir.clone())
@@ -4659,19 +4693,18 @@ const _: () = assert!(BRK_ARENA_TOP <= narf_memory::AddressSpace::MMAP_CURSOR_BA
 /// How much of an exec image is read before anything decides what it is: a
 /// `#!` line, or an ELF header. Linux fills `bprm->buf` with exactly this much
 /// (`BINPRM_BUF_SIZE`, fs/exec.c) before consulting a binfmt handler.
-const EXEC_PREFIX_BYTES: usize = 256;
+pub(crate) const EXEC_PREFIX_BYTES: usize = 256;
 
 /// What opening an exec image yields: the sniffing prefix, the resolved file,
-/// the file's size at open time, its resolved host path for mount policy,
-/// the mount identity selected together with that opened file, and what keeps
-/// the file from being written to.
+/// the file's size at open time, its resolved host path for mount policy, and
+/// the open file, on the mount selected together with it, which keeps the file
+/// from being written to.
 type ExecOpen = (
     alloc::vec::Vec<u8>,
     alloc::sync::Arc<dyn narf_filesystem::FileOps>,
     u64,
     alloc::string::String,
-    (u64, bool),
-    Option<Arc<narf_filesystem::write_count::WriteCount>>,
+    crate::proc_identity::ExecutableFile,
 );
 
 /// The image an `execve` is loading, as something the ELF loader can READ from
@@ -5072,6 +5105,8 @@ fn do_execve_resolved(
         };
         let image = crate::landlock::Found::File(&*ops);
         crate::landlock::file_open(current_task_id(), ep, image, open).map_err(|errno| -errno)?;
+        crate::fsnotify::hooks::may_open(current_task_id(), &ops, ep, true)
+            .map_err(|errno| -errno)?;
         // `do_open_execat` opens the image through `->open`, so the
         // directory it was found in checks it as an open would
         // (`fscrypt_file_open`: EPERM for a file not of an encrypted
@@ -5089,6 +5124,12 @@ fn do_execve_resolved(
         // `do_open_execat` -> `exe_file_deny_write_access`.
         let active = mount_active_at(current_task_id(), ep);
         let run = crate::fd::deny_write_access(&ops, active.as_deref()).map_err(|errno| -errno)?;
+        // `open_exec`'s `f_path.mnt`: the mount the image was found on, if it is
+        // still the one covering its path.
+        let active = crate::mqueue::mount_reference(current_task_id(), ep, Some(mount.0))
+            .map(|(_, active)| active);
+        let file = opened_executable(alloc::sync::Arc::clone(&ops), ep, Some(mount), active, run);
+        file.opened_to_run();
         // `bprm_execve`: `if (retval || bprm->is_check) goto out;`.
         if check {
             return Err(0);
@@ -5118,6 +5159,7 @@ fn do_execve_resolved(
         // all. Linux does the same: `bprm->buf` is `BINPRM_BUF_SIZE` = 256
         // bytes, filled before any binfmt handler is consulted.
         let prefix_len = core::cmp::min(file_size, EXEC_PREFIX_BYTES);
+        file.may_read(prefix_len).map_err(|errno| -errno)?;
         let mut buf = alloc::vec![0u8; prefix_len];
         let epoch = crate::mapped_file::read_epoch();
         let mut off = 0usize;
@@ -5155,9 +5197,9 @@ fn do_execve_resolved(
             }
         }
         buf.truncate(off);
+        file.accessed();
         crate::mapped_file::overlay_dirty(&ops, 0, &mut buf, epoch);
-        accessed_at(&*ops, ep);
-        Ok((buf, ops, file_size as u64, walked.into_path(), mount, run))
+        Ok((buf, ops, file_size as u64, walked.into_path(), file))
     };
 
     // Step 3: read the image. A leading `#!` is an interpreter directive
@@ -5202,17 +5244,17 @@ fn do_execve_resolved(
             return;
         };
         let mut depth = 0u32;
-        // Nobody writes to a script before its interpreter was opened.
-        let mut _script = None;
+        // A script is open, and nobody writes to it, until its interpreter is.
+        let mut script = None;
         loop {
-            let (prefix, resolved_ops, file_size, mount_path, mount, run) = match read_exec(walked)
-            {
+            let (prefix, resolved_ops, file_size, mount_path, file) = match read_exec(walked) {
                 Ok(b) => b,
                 Err(code) => {
                     ctx.set_return(SyscallReturn::ok(code as u64));
                     return;
                 }
             };
+            drop(script.take());
             if prefix.len() >= 2 && &prefix[..2] == b"#!" {
                 if depth >= 4 {
                     ctx.set_return(errno_ret(ELOOP)); // -ELOOP
@@ -5256,7 +5298,7 @@ fn do_execve_resolved(
                 };
                 cur_name = interp.into();
                 cur_argv = new_argv;
-                _script = run;
+                script = Some(file);
                 continue;
             }
             if file_size < 64 {
@@ -5268,18 +5310,7 @@ fn do_execve_resolved(
                 ops: alloc::sync::Arc::clone(&resolved_ops),
                 size: file_size,
             };
-            // `open_exec`'s `f_path.mnt`: the mount the image was found on, if
-            // it is still the one covering its path.
-            let active =
-                crate::mqueue::mount_reference(current_task_id(), &mount_path, Some(mount.0))
-                    .map(|(_, active)| active);
-            exe_identity = Some(opened_executable(
-                resolved_ops.clone(),
-                &mount_path,
-                Some(mount),
-                active,
-                run,
-            ));
+            exe_identity = Some(file);
             exec_file = Some(resolved_ops);
             // Where the links that were followed led to.
             cur_path = name_for(current_task_id(), &mount_path);
@@ -6205,6 +6236,7 @@ pub(crate) fn read_linked_image(
     }
     may_exec_inode(task, &*ops)?;
     crate::landlock::reopen_to_execute(task, &description, &*ops)?;
+    crate::fsnotify::hooks::may_open_again(&description, true)?;
     let run = crate::fd::deny_write_access(&ops, description.mount_reference().as_deref())?;
     Ok(read_file_image(ops, &description, run, check))
 }
@@ -6220,18 +6252,22 @@ fn read_file_image(
     let name = description.name();
     // `execveat(fd, "", AT_EMPTY_PATH)` runs the descriptor's own file, on the
     // mount it was opened through.
-    let opened = crate::fd::open_without_descriptor(&ops, run);
+    let opened = crate::fd::open_without_descriptor(&ops, run, crate::fd::O_RDONLY);
     crate::fd::names::bind_again(&opened, description);
-    // As a file of its own, it does not have the descriptor's `O_NOATIME`.
-    opened.accessed(&*ops);
     let file = crate::proc_identity::ExecutableFile {
         ops: ops.clone(),
         mount_id: name.as_ref().and_then(|name| name.mount_id),
         mount_root: name.is_some_and(|name| name.mount_root),
         opened: Some(opened),
     };
+    file.opened_to_run();
+    // For a check nobody reads it. As a file of its own, it does not have the
+    // descriptor's `O_NOATIME`.
+    if !check {
+        file.accessed();
+    }
     // A file of a mounted filesystem is read as it is needed, like one that a
-    // path leads to. For a check nobody reads it.
+    // path leads to.
     if check || !crate::landlock::is_internal(&*ops) {
         let size = ops.stat().size;
         return Some(ExecOverride {
@@ -7175,6 +7211,13 @@ fn statfs_f_flags(mnt: u64, sb: u64) -> u64 {
     flags
 }
 
+/// `statfs`'s `f_fsid` of the filesystem `fs`, whose files have the `st_dev`
+/// `dev`: `u64_to_fsid(huge_encode_dev(sb->s_dev))`, which is encoded as `st_dev`
+/// is, unless the filesystem derives its own.
+pub(crate) fn fsid_of(fs: &dyn narf_filesystem::FsInstance, dev: u64) -> u64 {
+    fs.statfs_fsid().unwrap_or(dev)
+}
+
 /// Errors are POSITIVE errnos. The destination is only touched after the
 /// filesystem answered — `user_statfs`/`fd_statfs` run `vfs_statfs` first and
 /// `copy_to_user` last — so a bad `buf` never hides a lookup error. `path` is
@@ -7204,13 +7247,8 @@ fn fill_statfs_for_path(path: &str, buf_ptr: u64) -> Result<(), i64> {
         current_mount_flags_at(path),
         narf_filesystem::sb_flags::of(&fs),
     );
-    // `u64_to_fsid(huge_encode_dev(sb->s_dev))` unless the filesystem
-    // derives its own; `huge_encode_dev` is the encoding `st_dev` reports.
-    let f_fsid = fs.statfs_fsid().unwrap_or_else(|| {
-        stat_ino_path_dir_aware(path)
-            .map(|stat| stat.5.dev)
-            .unwrap_or(0)
-    });
+    let dev = stat_ino_path_dir_aware(path).map_or(0, |stat| stat.5.dev);
+    let f_fsid = fsid_of(&*fs, dev);
     let stat = StatfsBuf {
         f_type: fs.magic(),
         f_fsid,
@@ -8156,6 +8194,11 @@ pub fn proc_ns_readlink(pid: u64, tag: u8) -> Option<alloc::string::String> {
 /// cannot use a driver to reach past its namespace.
 pub fn caller_capable(cap: u32) -> bool {
     task_capable(current_task_id(), cap)
+}
+
+/// Answer [`narf_filesystem::caller_file`] for the task currently running.
+pub fn caller_file(fd: i32) -> Result<Arc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError> {
+    handler_sys_ioctl::fget(fd).map(|opened| opened.file)
 }
 
 /// Answer `narf_filesystem::caller_in_group_or_capable` for the task
@@ -11778,10 +11821,23 @@ pub fn set_proc_exe_at(task: u64, path: &str) {
     set_proc_exe_image(task, &alloc::format!("{HOST_ANCHORED}{path}"), file);
 }
 
-/// [`opened_executable`] on the mount that the host path `path` is on.
+/// [`opened_executable`] on the mount that the host path `path` is on, for a program
+/// that runs already. Who starts it (`umh`) asked before, and nobody writes to the
+/// program that the system boots with.
 fn executable_at(
     ops: Arc<dyn narf_filesystem::FileOps>,
     path: &str,
+) -> crate::proc_identity::ExecutableFile {
+    let active = mount_active_at(current_task_id(), path);
+    let run = crate::fd::deny_write_access(&ops, active.as_deref());
+    executable_running(ops, path, run.ok().flatten())
+}
+
+/// [`opened_executable`] on the mount that the host path `path` is on.
+pub(crate) fn executable_running(
+    ops: Arc<dyn narf_filesystem::FileOps>,
+    path: &str,
+    run: Option<Arc<narf_filesystem::write_count::WriteCount>>,
 ) -> crate::proc_identity::ExecutableFile {
     let mount = match current_mount_namespace() {
         Some(ns) => ns.mount_reference_at(path),
@@ -11791,10 +11847,7 @@ fn executable_at(
         Some((id, root, active)) => (Some((id, root)), Some(active)),
         None => (None, None),
     };
-    // This one runs already. Who starts it (`umh`) asked before, and nobody writes to
-    // the program that the system boots with.
-    let run = crate::fd::deny_write_access(&ops, active.as_deref());
-    opened_executable(ops, path, mount, active, run.ok().flatten())
+    opened_executable(ops, path, mount, active, run)
 }
 
 /// `do_open_execat`: the program `ops` was found at the host path `path`, on the
@@ -11810,11 +11863,11 @@ fn opened_executable(
 ) -> crate::proc_identity::ExecutableFile {
     use crate::fd::names;
     let (mount_id, mount_root) = mount.map_or((None, false), |(id, root)| (Some(id), root));
-    let opened = crate::fd::open_without_descriptor(&ops, run);
+    let opened = crate::fd::open_without_descriptor(&ops, run, crate::fd::O_RDONLY);
     opened.hold_mount(active);
     let on = names::OpenedOn::of(current_task_id(), mount_id);
     let path = alloc::string::String::from(path);
-    names::bind(&opened, path, on, mount_root, false, ops.inode_key());
+    names::bind(&opened, &ops, path, on, mount_root);
     crate::proc_identity::ExecutableFile {
         ops,
         mount_id,
@@ -17589,6 +17642,9 @@ fn signal_delivery_with(
     if !ctx.returning_to_user() {
         return false;
     }
+    // get_signal runs the task work before it looks for a signal, whose frame
+    // is not part of what a deferred call chain has to tell.
+    crate::perf_event::deferred::tell_frames();
     // Take the notification BEFORE testing the global empty fast path. A
     // later raise sets it again and survives this return; clearing it after
     // the empty check could erase that raise. Clear stale notifications even
@@ -20140,6 +20196,7 @@ fn install_netlink_ancillary(
     msg_ptr: u64,
     cred: Option<crate::socket::Ucred>,
     pktinfo_group: Option<u32>,
+    listen_all_nsid: Option<(i32, i32)>,
 ) -> bool {
     const SOL_SOCKET: i32 = 1;
     const SCM_CREDENTIALS: i32 = 2;
@@ -20155,6 +20212,9 @@ fn install_netlink_ancillary(
             NETLINK_PKTINFO,
             group.to_ne_bytes().to_vec(),
         ));
+    }
+    if let Some((kind, nsid)) = listen_all_nsid {
+        records.push((SOL_NETLINK, kind, nsid.to_ne_bytes().to_vec()));
     }
     if let Some(cred) = cred {
         let mut data = alloc::vec::Vec::with_capacity(12);
@@ -21157,6 +21217,7 @@ pub fn install_core_syscalls(table: &mut SyscallTable) {
     table.install_raw(Syscall::Unshare, "unshare", RawFnHandler(sys_unshare));
     table.install_raw(Syscall::Setns, "setns", RawFnHandler(sys_setns));
     table.install_raw(Syscall::Chroot, "chroot", RawFnHandler(sys_chroot));
+    table.install_raw(Syscall::Fchroot, "fchroot", RawFnHandler(sys_fchroot));
     table.install_raw(
         Syscall::PivotRoot,
         "pivot_root",
@@ -21259,7 +21320,13 @@ pub fn install_core_syscalls(table: &mut SyscallTable) {
         "timerfd_gettime",
         RawFnHandler(sys_timerfd_gettime),
     );
-    table.install_raw(Syscall::Signalfd, "signalfd", RawFnHandler(sys_signalfd));
+    table.install_raw(Syscall::Signalfd, "signalfd4", RawFnHandler(sys_signalfd));
+    #[cfg(target_arch = "x86_64")]
+    table.install_raw(
+        Syscall::SignalfdLegacy,
+        "signalfd",
+        RawFnHandler(handler_sys_signalfd::sys_signalfd_legacy),
+    );
     table.install_raw(Syscall::Tcgetattr, "tcgetattr", RawFnHandler(sys_tcgetattr));
     table.install_raw(Syscall::Tcsetattr, "tcsetattr", RawFnHandler(sys_tcsetattr));
     table.install_raw(Syscall::Flock, "flock", RawFnHandler(sys_flock));
@@ -21540,34 +21607,34 @@ pub fn install_core_syscalls(table: &mut SyscallTable) {
         table.install_raw(
             Syscall::InotifyInit1,
             "inotify_init1",
-            RawFnHandler(crate::mqueue::sys_inotify_init1),
+            RawFnHandler(crate::fsnotify::inotify::sys_inotify_init1),
         );
         table.install_raw(
             Syscall::InotifyInit,
             "inotify_init",
-            RawFnHandler(crate::mqueue::sys_inotify_init_no_flags),
+            RawFnHandler(crate::fsnotify::inotify::sys_inotify_init_no_flags),
         );
         table.install_raw(
             Syscall::InotifyAddWatch,
             "inotify_add_watch",
-            RawFnHandler(crate::mqueue::sys_inotify_add_watch),
+            RawFnHandler(crate::fsnotify::inotify::sys_inotify_add_watch),
         );
         table.install_raw(
             Syscall::InotifyRmWatch,
             "inotify_rm_watch",
-            RawFnHandler(crate::mqueue::sys_inotify_rm_watch),
+            RawFnHandler(crate::fsnotify::inotify::sys_inotify_rm_watch),
         );
         // Batch 23: fanotify — events delivered through the same fs_notify
         // dispatch as inotify, each carrying an open fd to the object.
         table.install_raw(
             Syscall::FanotifyInit,
             "fanotify_init",
-            RawFnHandler(crate::mqueue::sys_fanotify_init),
+            RawFnHandler(crate::fsnotify::fanotify::syscalls::sys_fanotify_init),
         );
         table.install_raw(
             Syscall::FanotifyMark,
             "fanotify_mark",
-            RawFnHandler(crate::mqueue::sys_fanotify_mark),
+            RawFnHandler(crate::fsnotify::fanotify::syscalls::sys_fanotify_mark),
         );
         // Batch 24: Landlock — path-based access control, enforced at open.
         table.install_raw(
@@ -23931,7 +23998,7 @@ pub(crate) use {
     handler_sys_readlink::sys_readlink,
     handler_sys_readlinkat::sys_readlinkat,
     handler_sys_readv::sys_readv,
-    handler_sys_kexec::{sys_kexec_file_load, sys_kexec_load},
+    handler_sys_kexec::{kexec_execute, sys_kexec_file_load, sys_kexec_load},
     handler_sys_reboot::{cad_pid_released, sys_reboot},
     handler_sys_removexattr::{sys_lremovexattr, sys_removexattr},
     handler_sys_rename::{rename_at, sys_rename},

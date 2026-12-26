@@ -26,7 +26,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::iface;
+use crate::iface::{self, DevUid};
 use crate::netdev_notifier as nn;
 use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps};
 use crate::netlink_route::{rtmsg_ifinfo, RTM_DELLINK};
@@ -48,7 +48,7 @@ pub const MACVLAN_MODE_SOURCE: u32 = 16;
 struct Macvlan {
     id: u64,
     name: String,
-    lower_ifindex: u32,
+    lower_uid: DevUid,
     mode: u32,
 }
 
@@ -65,8 +65,8 @@ pub fn is_macvlan(name: &str) -> bool {
     active() && MACVLANS.lock().iter().any(|m| m.name == name)
 }
 
-/// The lower ifindex of macvlan `name` (`dev_get_iflink`).
-pub fn lower_ifindex(name: &str) -> Option<u32> {
+/// The lower device of macvlan `name` (`macvlan_dev_real_dev`).
+pub fn lower_uid(name: &str) -> Option<DevUid> {
     if !active() {
         return None;
     }
@@ -74,13 +74,13 @@ pub fn lower_ifindex(name: &str) -> Option<u32> {
         .lock()
         .iter()
         .find(|m| m.name == name)
-        .map(|m| m.lower_ifindex)
+        .map(|m| m.lower_uid)
 }
 
-/// `netif_is_macvlan_port`: whether a macvlan is on the device `ifindex`.
+/// `netif_is_macvlan_port`: whether a macvlan is on the device `uid`.
 /// Its `rx_handler` is taken on Linux; here the macvlan registers none.
-pub(crate) fn is_macvlan_port(ifindex: u32) -> bool {
-    active() && MACVLANS.lock().iter().any(|m| m.lower_ifindex == ifindex)
+pub(crate) fn is_macvlan_port(uid: DevUid) -> bool {
+    active() && MACVLANS.lock().iter().any(|m| m.lower_uid == uid)
 }
 
 fn valid_mode(mode: u32) -> bool {
@@ -162,8 +162,8 @@ fn macvlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32
     let mut lower = iface::by_index_in(req.net_ns_id, req.link.ok_or(EINVAL)?).ok_or(ENODEV)?;
     // "When creating macvlans or macvtaps on top of other macvlans - use the
     // real device as the lowerdev."
-    if let Some(real) = lower_ifindex(&lower.name) {
-        lower = iface::lookup_ifindex(real).ok_or(ENODEV)?;
+    if let Some(real) = lower_uid(&lower.name) {
+        lower = iface::lookup_uid(real).ok_or(ENODEV)?;
     }
     if lower.hatype() != crate::raw_sock::ARPHRD_ETHER {
         return Err(EINVAL);
@@ -200,7 +200,7 @@ fn macvlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32
         g.push(Macvlan {
             id,
             name: name.clone(),
-            lower_ifindex: lower.ifindex,
+            lower_uid: lower.uid,
             mode,
         });
         NR_MACVLANS.store(g.len(), Ordering::Release);
@@ -209,7 +209,7 @@ fn macvlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32
         .ok_or(ENODEV)
         .and_then(|dev| crate::netdev_adj::netdev_upper_dev_link(&lower, &dev))
         // The lower device may have left before the notifier knew this one.
-        .and_then(|()| iface::lookup_ifindex(lower.ifindex).ok_or(ENODEV));
+        .and_then(|()| iface::lookup_uid(lower.uid).ok_or(ENODEV));
     if let Err(e) = linked {
         let _ = macvlan_dellink(&name);
         return Err(e);
@@ -219,15 +219,11 @@ fn macvlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32
 }
 
 /// `macvlan_device_event`: a macvlan device goes with its lower device
-/// (NETDEV_UNREGISTER), so its frames never leave through another device
-/// that gets the same ifindex later. One unregistered by another path than
+/// (NETDEV_UNREGISTER). One unregistered by another path than
 /// `dellink` is forgotten.
 fn macvlan_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
     // "twiddle thumbs on netns device moves": the device is registered still.
-    if event != nn::NETDEV_UNREGISTER
-        || !active()
-        || iface::lookup_ifindex(info.dev.ifindex).is_some()
-    {
+    if event != nn::NETDEV_UNREGISTER || !active() || iface::lookup_uid(info.dev.uid).is_some() {
         return nn::NOTIFY_DONE;
     }
     let above: Vec<String> = {
@@ -235,7 +231,7 @@ fn macvlan_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
         g.retain(|m| m.name != info.dev.name);
         NR_MACVLANS.store(g.len(), Ordering::Release);
         g.iter()
-            .filter(|m| m.lower_ifindex == info.dev.ifindex)
+            .filter(|m| m.lower_uid == info.dev.uid)
             .map(|m| m.name.clone())
             .collect()
     };
@@ -276,13 +272,13 @@ fn macvlan_hard_start_xmit(
     if !active() {
         return Err(());
     }
-    let lower_ifindex = MACVLANS
+    let lower_uid = MACVLANS
         .lock()
         .iter()
         .find(|m| m.id == cookie)
-        .map(|m| m.lower_ifindex)
+        .map(|m| m.lower_uid)
         .ok_or(())?;
-    let lower = iface::lookup_ifindex(lower_ifindex).ok_or(())?;
+    let lower = iface::lookup_uid(lower_uid).ok_or(())?;
     lower.xmit_meta_info(frame, meta, info)
 }
 
@@ -323,7 +319,8 @@ pub static MACVLAN_LINK_OPS: RtnlLinkOps = RtnlLinkOps {
     dellink: Some(macvlan_dellink),
     owns: is_macvlan,
     fill_info: macvlan_fill_info,
-    get_iflink: lower_ifindex,
+    get_iflink: |name| link_ops::iflink_of(lower_uid(name)),
+    get_link_net: |name| link_ops::net_of_link(lower_uid(name)),
 };
 
 /// Every macvlan device, for tests.

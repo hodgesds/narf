@@ -501,6 +501,7 @@ fn smoke_abi_nft_filters_broadcast_copies() -> TestResult {
     const IPPROTO_IP: u64 = 0;
     const IP_MULTICAST_IF: u64 = 32;
     with_hooks(|| {
+        let _devices = broadcast_devices()?;
         let [(family, mut addr), _] = loopback(47_125);
         let on = |call_nr: Syscall, fd: u64, addr: &[u8]| {
             let args = a2(fd, addr.as_ptr() as u64, addr.len() as u64);
@@ -514,7 +515,9 @@ fn smoke_abi_nft_filters_broadcast_copies() -> TestResult {
         let sender = socket(family, SOCK_DGRAM, 0)?;
         let one = 1u32.to_ne_bytes();
         let args = a4(sender, SOL_SOCKET, SO_BROADCAST, one.as_ptr() as u64, 4);
-        let _ = call(Syscall::SocketSetSockOpt.raw(), args);
+        if call(Syscall::SocketSetSockOpt.raw(), args) != Some(0) {
+            return Err("SO_BROADCAST failed");
+        }
         addr[4..8].fill(255);
         if on(Syscall::SocketConnect, sender, &addr) != Some(0) {
             return Err("connect to the broadcast address failed");

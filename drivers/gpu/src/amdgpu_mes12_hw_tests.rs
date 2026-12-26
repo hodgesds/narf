@@ -287,7 +287,8 @@ fn fixture() -> (Pool, Engine<Fake>) {
     };
     let engine = Engine {
         io,
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         layout: Layout {
             gc: GC,
             hyp: HYP,

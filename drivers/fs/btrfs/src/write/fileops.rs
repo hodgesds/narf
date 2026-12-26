@@ -113,10 +113,7 @@ impl FileItem {
             len: le64(&self.body, FE_DISK_NUM)?,
             ref_root: root,
             objectid: ino,
-            offset: self
-                .start
-                .checked_sub(le64(&self.body, FE_OFFSET)?)
-                .ok_or(FsError::InvalidData)?,
+            offset: self.start.wrapping_sub(le64(&self.body, FE_OFFSET)?),
         })
     }
 

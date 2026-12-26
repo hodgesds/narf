@@ -151,15 +151,13 @@ pub fn recoveries() -> u64 {
 }
 
 /// Firmware progress only, never an acceleration-ready indication.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(
-    clippy::large_enum_variant,
-    reason = "diagnostic snapshots must remain allocation-free"
-)]
+// Boxed (#4035): `Diagnostics` is several KiB of proof snapshots;
+// carrying it by value put `status()` at ~18 KiB of stack.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
     Absent,
     Running,
-    Retained(Diagnostics),
+    Retained(alloc::boxed::Box<Diagnostics>),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Diagnostics {
@@ -216,11 +214,12 @@ pub struct Diagnostics {
     pub display_timing: Result<crate::amdgpu_dcn401_otg::Status, crate::amdgpu_dcn401_otg::Error>,
     pub power: Option<crate::amdgpu_navi48_power::Snapshot>,
 }
+#[inline(never)]
 pub fn status() -> Status {
     match OWNER.try_lock() {
         None => Status::Running,
         Some(owner) => owner.as_ref().map_or(Status::Absent, |boot| {
-            Status::Retained(Diagnostics {
+            Status::Retained(alloc::boxed::Box::new(Diagnostics {
                 gfxoff: crate::amdgpu_navi48_gfxoff::status(),
                 state: boot.state(),
                 report: boot.report(),
@@ -253,7 +252,7 @@ pub fn status() -> Status {
                 display_pipe_clocks: boot.display_pipe_clock_status(),
                 display_timing: boot.display_timing_status().copied(),
                 power: crate::amdgpu_navi48_power::snapshot(),
-            })
+            }))
         }),
     }
 }
@@ -339,6 +338,62 @@ fn training_clients(protected: &[vram::Protected]) -> Result<(), Error> {
     Ok(())
 }
 
+/// Firmware validation, VRAM plan and ColdBoot construction for
+/// [`prepare`], out of line so none of it lands in `claim_navi48`'s
+/// frame (#4035).
+///
+/// # Safety
+/// Same contract as [`prepare`].
+#[inline(never)]
+unsafe fn prepare_owner(
+    gpu: &amdgpu::AmdGpu,
+    registry: &Cap<narf_firmware::FirmwareRegistry, Read>,
+    authority: Cap<narf_driver_runtime::BusDeviceCap, narf_driver_runtime::Write>,
+    pci: narf_driver_runtime::BusDevice,
+    framebuffer: Option<GenericFb>,
+    owner: &mut Option<alloc::boxed::Box<boot::ColdBoot>>,
+) -> Result<Option<bool>, Error> {
+    // Validate/copy every file before inspecting hardware or claiming VRAM.
+    let firmware = boot::Firmware::open(
+        gpu,
+        registry,
+        crate::amdgpu_navi48_firmware::MesMode::Unified,
+    )
+    .map_err(Error::Firmware)?;
+    publish_cp_firmware(&firmware)?;
+    let end = gpu
+        .vram
+        .base
+        .checked_add(gpu.vram.visible_size)
+        .ok_or(Error::InvalidFramebuffer)?;
+    let range = framebuffer_range(gpu.vram.base..end, framebuffer)?;
+    let affected = range.is_some();
+    // SAFETY: caller's boot ownership, no active NARF clients. Plan refuses
+    // live VM contexts and accounts for firmware, all pipes and cursors.
+    let plan =
+        unsafe { vram::Plan::read_navi48(gpu, &authority, range, &[]) }.map_err(Error::Memory)?;
+    let training = plan.training();
+    if training.is_some() {
+        training_clients(plan.protected())?;
+    }
+    // SAFETY: the immutable inventory covers every inherited client, and
+    // successful preparation excludes every later legacy MMIO accessor.
+    // Nothing the driver allocates lies past the BAR: every owner takes
+    // CPU-visible memory from `pool`, so that range is all clients'.
+    let (unmapped, pool) = unsafe { (plan.unmapped_pool(), plan.into_pool()) };
+    let (unmapped, pool) = (
+        unmapped.map_err(Error::Memory)?,
+        pool.map_err(Error::Memory)?,
+    );
+    // SAFETY: inventory covers every inherited client and CPU framebuffer
+    // writers are paused. Construction performs bounded reads, never writes.
+    let prepared =
+        unsafe { boot::ColdBoot::new(gpu, pci, authority, &pool, unmapped, firmware, training) }
+            .map_err(Error::Firmware)?;
+    *owner = Some(alloc::boxed::Box::new(prepared));
+    Ok(Some(affected))
+}
+
 /// Prepare all firmware and VRAM exclusions, then reserve exclusive MMIO
 /// ownership. `Ok(None)` means no Navi48. `Ok(Some(affected))` means the owner
 /// is retained and reports whether the boot framebuffer belongs to this GPU.
@@ -372,46 +427,10 @@ pub unsafe fn prepare(framebuffer: Option<GenericFb>) -> Result<Option<bool>, Er
             .derive()
             .map_err(|_| Error::Authority)?;
     amdgpu::claim_navi48(|gpu| {
-        // Validate/copy every file before inspecting hardware or claiming VRAM.
-        let firmware = boot::Firmware::open(
-            gpu,
-            &registry,
-            crate::amdgpu_navi48_firmware::MesMode::Unified,
-        )
-        .map_err(Error::Firmware)?;
-        publish_cp_firmware(&firmware)?;
-        let end = gpu
-            .vram
-            .base
-            .checked_add(gpu.vram.visible_size)
-            .ok_or(Error::InvalidFramebuffer)?;
-        let range = framebuffer_range(gpu.vram.base..end, framebuffer)?;
-        let affected = range.is_some();
-        // SAFETY: caller's boot ownership, no active NARF clients. Plan refuses
-        // live VM contexts and accounts for firmware, all pipes and cursors.
-        let plan = unsafe { vram::Plan::read_navi48(gpu, &authority, range, &[]) }
-            .map_err(Error::Memory)?;
-        let training = plan.training();
-        if training.is_some() {
-            training_clients(plan.protected())?;
-        }
-        // SAFETY: the immutable inventory covers every inherited client, and
-        // successful preparation excludes every later legacy MMIO accessor.
-        // Nothing the driver allocates lies past the BAR: every owner takes
-        // CPU-visible memory from `pool`, so that range is all clients'.
-        let (unmapped, pool) = unsafe { (plan.unmapped_pool(), plan.into_pool()) };
-        let (unmapped, pool) = (
-            unmapped.map_err(Error::Memory)?,
-            pool.map_err(Error::Memory)?,
-        );
-        // SAFETY: inventory covers every inherited client and CPU framebuffer
-        // writers are paused. Construction performs bounded reads, never writes.
-        let prepared = unsafe {
-            boot::ColdBoot::new(gpu, pci, authority, &pool, unmapped, firmware, training)
-        }
-        .map_err(Error::Firmware)?;
-        *owner = Some(alloc::boxed::Box::new(prepared));
-        Ok(Some(affected))
+        // Out of line (#4035): inlined here, firmware + plan + the
+        // ~7.8 KiB ColdBoot owner put claim_navi48 over budget.
+        // SAFETY: prepare's boot ownership contract, above.
+        unsafe { prepare_owner(gpu, &registry, authority, pci, framebuffer, &mut owner) }
     })
     .ok_or(Error::Busy)?
 }
@@ -465,6 +484,7 @@ pub async unsafe fn run() -> Result<boot::Report, boot::Error> {
     if let Some(seed) = boot.power_seed().await {
         crate::amdgpu_navi48_power::start(seed);
     }
+    attach_gart(boot);
     register_submitter(
         boot,
         [const { crate::amdgpu_ring_watch::RingWatch::new() }; RINGS],
@@ -487,12 +507,18 @@ pub async unsafe fn run() -> Result<boot::Report, boot::Error> {
     Ok(report)
 }
 
+/// Before any queue takes a job, the kernel's included.
+fn attach_gart(boot: &boot::ColdBoot) {
+    if let Some(card) = boot::ColdBoot::drm_card() {
+        crate::amdgpu_gart::attach(card, boot.gart_window());
+    }
+}
+
 fn register_submitter(
     boot: &boot::ColdBoot,
     watches: [crate::amdgpu_ring_watch::RingWatch; RINGS],
 ) {
     if let (Some(card), Some(fence)) = (boot::ColdBoot::drm_card(), boot.client_fence_reader()) {
-        crate::amdgpu_gart::attach(card, boot.gart_window());
         let submitter = Arc::new(Submitter {
             card,
             generation: *READ_GENERATION.lock(),
@@ -1357,6 +1383,7 @@ async unsafe fn restart(
     let done = core::array::from_fn(|i| watches[i].progress(0, 0));
     RECOVERIES.fetch_add(1, Ordering::AcqRel);
     boot.republish_client_vram();
+    attach_gart(boot);
     publish_clearer(boot);
     if let Some(card) = boot::ColdBoot::drm_card() {
         // Reset stopped every emitted job. The successor also remembers
@@ -1406,11 +1433,8 @@ async unsafe fn restart(
 unsafe fn after_reset_boxed(
     old: &mut boot::ColdBoot,
 ) -> Result<alloc::boxed::Box<boot::ColdBoot>, boot::Error> {
-    let mut slot = alloc::boxed::Box::<boot::ColdBoot>::new_uninit();
-    // SAFETY: the caller's.
-    slot.write(unsafe { old.after_reset() }?);
-    // SAFETY: `slot` was initialised by the `write` just above.
-    Ok(unsafe { slot.assume_init() })
+    // SAFETY: the caller's. `after_reset` boxes the new owner itself.
+    unsafe { old.after_reset() }
 }
 
 /// Linux `amdgpu.gpu_recovery` on a dGPU: a ring whose reset failed or a
@@ -2783,9 +2807,10 @@ fn publish_clearer(boot: &mut boot::ColdBoot) {
         });
         let clearer = VramClearer::new(progress);
         *CLEARER.lock() = Some(clearer.clone());
-        let mover = boot
-            .reserve_transfer_stage()
-            .ok()
+        let mover = boot::ColdBoot::drm_card()
+            .and_then(|card| {
+                crate::amdgpu_gart::Stage::new(card, || boot.reserve_transfer_stage().ok())
+            })
             .map(|stage| transfer::mover(clearer.clone(), stage));
         // GFX12 DCC buffers move through SDMA0 whether or not the card has
         // VRAM past the BAR (and while suspend withdraws the heap). Visible
@@ -3138,6 +3163,11 @@ impl VramClearer {
     /// or backing drop occurs while the IRQ-safe queue lock is held.
     fn retire_completed(&self, completed: u32) {
         let retired = self.0.state.lock().take_completed(completed);
+        if !retired.is_empty() {
+            if let Some(card) = boot::ColdBoot::drm_card() {
+                crate::amdgpu_gart::settle(card);
+            }
+        }
         drop(retired);
     }
     /// Under OWNER, before this generation ends: record the clears SDMA0
@@ -3231,6 +3261,7 @@ impl VramClearer {
                 }
                 _ => Ok(()),
             });
+            let flush = boot::ColdBoot::drm_card().and_then(crate::amdgpu_gart::kernel_flush);
             let result = match owner.as_mut() {
                 Some(_) if staged.is_err() => Err(crate::amdgpu_sdma_navi48::Error::Invalid),
                 // SAFETY: OWNER serializes SDMA0's ring; each range is a
@@ -3238,7 +3269,7 @@ impl VramClearer {
                 // before this job's fence (its KERNEL fence), or the
                 // transfer's private stage.
                 Some(boot) if (self.0.progress)().is_some() => unsafe {
-                    boot.submit_client_sdma_kernel(&ops)
+                    boot.submit_client_sdma_kernel(&ops, flush)
                 },
                 _ => Err(crate::amdgpu_sdma_navi48::Error::DeviceGone),
             };
@@ -4760,7 +4791,7 @@ async fn withdraw(boot: &boot::ColdBoot, m: &Modeset, lit: &[Option<Modeset>; 4]
 /// views of retained surfaces before entry. Exclude firmware/FAMS and
 /// concurrent display/hub/VM/IRQ/clock/reset/power/link writers.
 pub async unsafe fn modeset_displays(
-    fill: impl FnMut(u8, u32, &mut [u32]),
+    fill: impl FnMut(u8, u32, &mut [u32]) + Send,
 ) -> Result<crate::amdgpu_navi48_boot::Configuration, ModesetError> {
     use crate::amdgpu_navi48_boot::Error as BootError;
     let mut owner = OWNER.lock().await;
@@ -4780,7 +4811,7 @@ pub async unsafe fn modeset_displays(
 /// As for `modeset_displays`.
 async unsafe fn light_displays(
     boot: &mut boot::ColdBoot,
-    fill: impl FnMut(u8, u32, &mut [u32]),
+    fill: impl FnMut(u8, u32, &mut [u32]) + Send,
     current: &crate::amdgpu_dcn401_resource::DcState,
 ) -> Result<crate::amdgpu_navi48_boot::Configuration, ModesetError> {
     if pending_display_work(boot) {
@@ -10696,7 +10727,7 @@ fn beside_affected(boot: &boot::ColdBoot, lit_mask: u8) -> Option<u8> {
 async unsafe fn light_beside(
     boot: &mut boot::ColdBoot,
     lit: &[Option<Modeset>; 4],
-    fill: impl FnMut(u8, u32, &mut [u32]),
+    fill: impl FnMut(u8, u32, &mut [u32]) + Send,
     reprobe: bool,
 ) -> Result<Result<crate::amdgpu_navi48_boot::Configuration, boot::BesideRefusal>, ModesetError> {
     let lit_mask = lit.iter().flatten().fold(0u8, |acc, m| acc | 1 << m.crtc);

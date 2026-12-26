@@ -1422,7 +1422,7 @@ fn install(
         delivered: facts.delivered,
     });
     *NETDEV.lock() = Some(dev.clone());
-    platform::spawn(dev.clone().run());
+    platform::spawn(platform::future_heap::build(move || dev.clone().run()));
     dev
 }
 

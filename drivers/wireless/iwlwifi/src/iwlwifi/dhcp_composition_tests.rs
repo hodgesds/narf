@@ -1835,6 +1835,52 @@ impl Guard {
             hardware.bind_sources(firmware, Some(pnvm))?;
         }
         Device::validate_station_profile(&hardware)?;
+        let api109 = parsed.api.has_capability(109);
+        // Finish out of line (#4035): wire/state/device construction
+        // inlined here put this fixture over the frame budget.
+        Self::finish_guard(
+            secured,
+            fault,
+            name,
+            phy,
+            receive_model,
+            tx_model,
+            api89,
+            bz,
+            six,
+            eht,
+            wide_six,
+            alloc::boxed::Box::new(hardware),
+            firmware,
+            trace,
+            versions,
+            authored,
+            multi_receive,
+            api109,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn finish_guard(
+        secured: bool,
+        fault: Fault,
+        name: Option<&'static str>,
+        phy: Option<PhyModel>,
+        receive_model: ReceiveModel,
+        tx_model: Option<TxModel>,
+        api89: Option<gen3_station_tests::Case>,
+        bz: Option<super::super::bz_fixture::Case>,
+        six: Option<SixModel>,
+        eht: Option<eht_tests::Model>,
+        wide_six: Option<wide_six_tests::Model>,
+        mut hardware: alloc::boxed::Box<Hardware>,
+        firmware: model::Firmware,
+        trace: TxTrace,
+        versions: Vec<u8>,
+        authored: Vec<u8>,
+        multi_receive: bool,
+        api109: bool,
+    ) -> R<Self> {
         let channel = six.map_or_else(|| phy.map_or(6, PhyModel::channel), |six| six.channel);
         let legacy = if six.is_some() { 5 } else { channel };
         let ap = if secured {
@@ -1914,7 +1960,7 @@ impl Guard {
                 p2p_tests::Model::profile(
                     api89.is_some(),
                     api89.is_some_and(gen3_station_tests::Case::cdb),
-                    parsed.api.has_capability(109),
+                    api109,
                 )
             }),
         });
@@ -1924,14 +1970,14 @@ impl Guard {
             _ => {
                 // SAFETY: no host future remains and no physical DMA was armed.
                 unsafe {
-                    model::destroy(hardware);
+                    model::destroy(*hardware);
                 }
                 return Err(wire.error.unwrap_or("Sc post-INIT configure failed"));
             }
         };
         let (rx_producer, rx_consumer) = narf_ipc::channel();
-        let mut state = State {
-            hardware,
+        let mut state = alloc::boxed::Box::new(State {
+            hardware: *hardware,
             scan_uid: 0,
             scheduled: None,
             beacons: Vec::new(),
@@ -1952,7 +1998,7 @@ impl Guard {
             pending_next: core::array::from_fn(|_| None),
             tx_progress: false,
             mlme: None,
-        };
+        });
         let tx = core::array::from_fn(|category| {
             let (producer, consumer) = narf_ipc::channel();
             state.tx[category] = Some(consumer);
@@ -1994,7 +2040,7 @@ impl Guard {
             ap_host: ap::Host::new(),
             monitor: alloc::boxed::Box::new(super::monitor::Host::new(false)),
             p2p: p2p::Host::new(),
-            state: Mutex::new(state),
+            state: Mutex::new(*state),
             control: Mutex::new(None),
             publication: AtomicBool::new(true),
             source,
@@ -2100,11 +2146,25 @@ impl Drop for Guard {
             // SAFETY: all futures and fixture pointer views are gone; model
             // Hardware was never armed or published to a physical PCI device.
             unsafe {
-                model::destroy(device.state.into_inner().hardware);
+                destroy_device(device);
             }
         }
-        drop(wire);
+        drop_wire(wire);
     }
+}
+
+/// Out of line (#4035): `Device`/`Wire` drop glue inlined into
+/// `Guard::drop` put it over the frame budget.
+#[inline(never)]
+unsafe fn destroy_device(device: Device) {
+    // SAFETY: caller's contract, as in `Guard::drop`.
+    unsafe {
+        model::destroy(device.state.into_inner().hardware);
+    }
+}
+#[inline(never)]
+fn drop_wire(wire: Option<Box<Wire>>) {
+    drop(wire);
 }
 
 fn policy() -> narf_wireless::reg::RegulatoryDomain {

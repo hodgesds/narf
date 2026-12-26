@@ -1718,6 +1718,8 @@ pub fn init_per_task_state() {
     // `queues/rx-<n>/rps_*` and `net.core.rps_sock_flow_entries`; same
     // reasoning as the UTS hooks above.
     crate::rps_files::install();
+    // What BPF programs do with perf events; same reasoning.
+    crate::perf_event::install_bpf_ops();
     // `net.ipv4.ip_local_port_range` and its like; same reasoning.
     crate::local_port_files::install();
     // `no_file_caps` and `/sys/kernel/fscaps`; same reasoning.
@@ -1790,6 +1792,9 @@ pub fn init_per_task_state() {
         // grid (Linux `vc_do_resize` → `tty_do_resize`); applied at once if
         // the framebuffer console is already up.
         narf_console::set_text_grid_hook(narf_filesystem::console_tty::grid_changed);
+        narf_console::vt::set_size_hook(narf_filesystem::console_tty::vt_size_changed);
+        // What the output of a VT asks of its keyboard and its tty.
+        narf_console::vt::set_event_hook(narf_filesystem::console_tty::vt_event);
     }
 }
 
@@ -2514,53 +2519,7 @@ fn open_impl_reserved(
             ctx.set_return(errno_ret(EACCES));
             return;
         }
-        // An `O_PATH` open has no `security_file_open`.
-        if !opath {
-            if opens_w {
-                if let Err(errno) = reservation.get_write_access(&ops, source.mount_reference()) {
-                    ctx.set_return(errno_ret(errno));
-                    return;
-                }
-            }
-            match crate::landlock::reopen(task, &source, &*ops, landlock_open) {
-                Ok(denied) => {
-                    if flags & 0o1000 != 0 {
-                        let active = source.mount_reference();
-                        match truncate_on_open(task, &ops, None, active, denied) {
-                            Ok(true) => crate::mqueue::notify_modify_nameless(&*ops),
-                            Ok(false) => {}
-                            Err(errno) => {
-                                ctx.set_return(errno_ret(errno));
-                                return;
-                            }
-                        }
-                    }
-                    reservation.deny_landlock(denied);
-                }
-                Err(errno) => {
-                    ctx.set_return(errno_ret(errno));
-                    return;
-                }
-            }
-        }
-        let fd_flags = if flags & crate::fd::O_CLOEXEC as u64 != 0 {
-            crate::fd::FD_CLOEXEC
-        } else {
-            0
-        };
-        let new_fd = reservation.install(crate::fd::FdEntry {
-            ops,
-            offset: 0,
-            flags: fd_flags,
-            status_flags: open_status_flags,
-        });
-        match new_fd {
-            Some(fd) => {
-                crate::mqueue::register_fd_reopened(task, fd, &source);
-                ctx.set_return(SyscallReturn::ok(fd as u64));
-            }
-            None => ctx.set_return(errno_ret(EMFILE)), // -EMFILE
-        }
+        open_again(ctx, task, (ops, source), flags, reservation);
         return;
     }
 
@@ -2678,10 +2637,10 @@ fn open_impl_reserved(
     // O_TMPFILE: create an unnamed (nameless) regular inode inside the
     // directory named by `path`, and hand back a normal read/write fd to
     // it. The inode has no name until `linkat(fd, "", …, AT_EMPTY_PATH)`
-    // materialises it (see `sys_linkat`). It lives on the SAME tmpfs/memfs
-    // that backs the target directory, so `link_node` can file it in
+    // materialises it (see `sys_linkat`). It lives on the SAME filesystem
+    // as the target directory, so `link_node` can file it in
     // later. If the directory's filesystem can't hold such a node
-    // (`supports_tmpfile()` is false — ext2 / a read-only backing), report
+    // (`supports_tmpfile()` is false — FAT / a read-only backing), report
     // -EOPNOTSUPP so callers (systemd, Qt QSaveFile, libc tmpfile) fall
     // back to a named temp + rename. Linux ref: `vfs_tmpfile` →
     // `shmem_tmpfile`. `__O_TMPFILE` is set with O_DIRECTORY in the full
@@ -2718,6 +2677,12 @@ fn open_impl_reserved(
                 // `if (!(open_flag & O_EXCL)) inode_state_set(inode, I_LINKABLE)`.
                 if flags & O_EXCL != 0 {
                     node.forbid_first_link();
+                }
+                let asked =
+                    crate::fsnotify::hooks::may_open_tmpfile(task, &node, path, &dir);
+                if let Err(errno) = asked {
+                    ctx.set_return(errno_ret(errno));
+                    return;
                 }
                 if opens_w {
                     // Nothing runs a file that was made just now.
@@ -2902,7 +2867,10 @@ fn open_impl_reserved(
                             Some(file)
                         }
                         Err(error) => {
-                            if error.stops_lookup() {
+                            // A refusal is no miss either (`lookup_slow`).
+                            if error.stops_lookup()
+                                || error == narf_filesystem::FsError::PermissionDenied
+                            {
                                 walk_failure = Some(error);
                             }
                             None
@@ -2981,8 +2949,15 @@ fn open_impl_reserved(
                     }
                 }
             }
+            let dir = directory_file(dirops);
+            if flags & O_PATH == 0 {
+                if let Err(errno) = crate::fsnotify::hooks::may_open(task, &dir, path, false) {
+                    ctx.set_return(errno_ret(errno));
+                    return;
+                }
+            }
             let new_fd = reservation.install(crate::fd::FdEntry {
-                ops: alloc::sync::Arc::new(DirFdFile { dir: dirops }),
+                ops: dir,
                 offset: 0,
                 flags: open_fd_flags,
                 status_flags: open_status_flags,
@@ -3399,6 +3374,11 @@ fn open_impl_reserved(
         return;
     }
 
+    // `open_last_lookups` -> `fsnotify_create`.
+    if created {
+        crate::fsnotify::hooks::created(path, false);
+    }
+
     // `do_dentry_open` -> `get_write_access`.
     if opens_w && mnt_len == 0 {
         if let Err(errno) = reservation.get_write_access(&ops, mount_active_at(task, path)) {
@@ -3421,6 +3401,10 @@ fn open_impl_reserved(
         }
     };
     reservation.deny_landlock(landlock_denied);
+    if let Err(errno) = crate::fsnotify::hooks::may_open(task, &ops, path, false) {
+        ctx.set_return(errno_ret(errno));
+        return;
+    }
 
     // `fscrypt_file_open`, which Linux runs from `->open` (`vfs_open`) before
     // `handle_truncate`: the directory the walk found an existing file in
@@ -3456,6 +3440,7 @@ fn open_impl_reserved(
     // `truncate(2)`, the size change also clears set-user/group-ID. A
     // backend without a size op (`Unsupported` — synthetic attribute files
     // written with `echo > …`) keeps opening as before.
+    let mut truncated = 0;
     if flags & 0o1000 != 0 && !created {
         match truncate_on_open(
             task,
@@ -3464,8 +3449,7 @@ fn open_impl_reserved(
             mount_active_at(task, path),
             landlock_denied,
         ) {
-            Ok(true) => crate::mqueue::notify_modify_path(path),
-            Ok(false) => {}
+            Ok(done) => truncated = done,
             Err(errno) => {
                 ctx.set_return(errno_ret(errno));
                 return;
@@ -3575,7 +3559,6 @@ fn open_impl_reserved(
         return;
     }
 
-    let is_dir = ops.as_dir().is_some();
     let new_fd = match reservation.install(crate::fd::FdEntry {
         ops,
         offset: 0,
@@ -3588,18 +3571,13 @@ fn open_impl_reserved(
             return;
         }
     };
-    // Inotify: emit IN_CREATE (new file) + IN_OPEN against any matching
-    // watch, then record the normalized pathname in the fd identity table.
-    // All three publications finish before the syscall returns. The path is
-    // looked up there while its walk is still held, so that the file gets its
-    // reference on the mount it was found on.
+    // `fsnotify_open`, and `fsnotify_change` for a file that was truncated, which
+    // comes after that. The path is looked up while its walk is still held, so that
+    // the file gets its reference on the mount it was found on.
     {
         let fd_mount_id = fast_create_mount_id.or_else(|| current_mount_id_at(path));
-        if created {
-            crate::mqueue::notify_create(path, false);
-        }
-        crate::mqueue::notify_open(path, is_dir);
         crate::mqueue::register_fd_path(task, new_fd, path, fd_mount_id);
+        crate::fsnotify::hooks::changed_fd(task, new_fd, truncated);
     }
     ctx.set_return(SyscallReturn::ok(new_fd as u64));
 }
@@ -3732,7 +3710,8 @@ fn noatime_refuses_open(task: u64, flags: u64, (uid, gid): (u32, u32)) -> bool {
 
 /// `handle_truncate` for an `O_TRUNC` open of the file `ops`, which is at `path`
 /// if it has a name, on the superblock `active`, and which [`crate::landlock`]
-/// denied the rights `denied` with. Returns whether the file was truncated.
+/// denied the rights `denied` with. Returns what to tell of the truncation, if the
+/// file was truncated.
 /// Errors are POSITIVE errnos.
 #[inline(never)]
 fn truncate_on_open(
@@ -3741,10 +3720,10 @@ fn truncate_on_open(
     path: Option<&str>,
     active: Option<Arc<narf_filesystem::SuperActive>>,
     denied: u32,
-) -> Result<bool, i64> {
+) -> Result<u32, i64> {
     let stat = ops.stat();
     if stat.mode.file_type != narf_filesystem::FileType::File {
-        return Ok(false);
+        return Ok(0);
     }
     let _writer = crate::fd::get_write_access(ops, active.as_deref())?;
     // `security_file_truncate`.
@@ -3752,10 +3731,11 @@ fn truncate_on_open(
         return Err(EACCES);
     }
     swapfile_check(ops.as_ref())?;
-    file_remove_privs(ops.as_ref(), path, task).map_err(copy_fs_errno)?;
+    let changed_mode = file_remove_privs(ops.as_ref(), path, task).map_err(copy_fs_errno)?;
+    let truncated = truncate_event(changed_mode);
     // An empty file is truncated like any other, with nothing to cut off.
     if stat.size == 0 {
-        return Ok(true);
+        return Ok(truncated);
     }
     // Excluded from writeback, and followed by the cache invalidation:
     // see `mapped_file::size_change_serialized`.
@@ -3766,10 +3746,21 @@ fn truncate_on_open(
         Some(Ok(())) => {
             let sb_flags = active.as_ref().map_or(0, |sb| sb.sb_flags());
             XattrTarget::File(ops.clone()).sync_if_asked(sb_flags)?;
-            Ok(true)
+            Ok(truncated)
         }
-        Some(Err(narf_filesystem::FsError::Unsupported)) | None => Ok(false),
+        Some(Err(narf_filesystem::FsError::Unsupported)) | None => Ok(0),
         Some(Err(error)) => Err(copy_fs_errno(error)),
+    }
+}
+
+/// `fsnotify_change` for a truncation, which may have taken the set-user-ID bit
+/// away as well.
+fn truncate_event(changed_mode: bool) -> u32 {
+    use crate::fsnotify::bits;
+    if changed_mode {
+        bits::MODIFY | bits::ATTRIB
+    } else {
+        bits::MODIFY
     }
 }
 
@@ -3795,6 +3786,79 @@ fn read_only_mount_errno(
         return EPERM;
     }
     crate::fd::get_write_access(ops, active.as_deref()).map_or_else(|errno| errno, |_| EROFS)
+}
+
+/// The end of an open of the file `ops`, open as `source` already, when no path leads
+/// to it: what follows [`may_reopen`]. `flags` are those of the open.
+#[inline(never)]
+fn open_again(
+    ctx: &mut dyn TrapContext,
+    task: u64,
+    (ops, source): (Arc<dyn narf_filesystem::FileOps>, crate::fd::Description),
+    flags: u64,
+    mut reservation: fd::FdReservation,
+) {
+    use crate::fd::{O_ACCMODE, O_PATH, O_SETFL_MASK};
+    let opath = flags & u64::from(O_PATH) != 0;
+    let access_mode = (flags & 0o3) as u32;
+    let opens_w = crate::fd::opened_for_writing(access_mode);
+    let landlock_open = crate::landlock::OpenFor {
+        read: crate::fd::opened_for_reading(access_mode),
+        write: opens_w,
+        exec: false,
+    };
+    let mut truncated = 0;
+    // An `O_PATH` open has no `security_file_open`.
+    if !opath {
+        if opens_w {
+            if let Err(errno) = reservation.get_write_access(&ops, source.mount_reference()) {
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
+        }
+        let allowed = crate::landlock::reopen(task, &source, &*ops, landlock_open);
+        let asked = allowed.and_then(|denied| {
+            crate::fsnotify::hooks::may_open_again(&source, false).map(|()| denied)
+        });
+        match asked {
+            Ok(denied) => {
+                if flags & 0o1000 != 0 {
+                    let active = source.mount_reference();
+                    match truncate_on_open(task, &ops, None, active, denied) {
+                        Ok(done) => truncated = done,
+                        Err(errno) => {
+                            ctx.set_return(errno_ret(errno));
+                            return;
+                        }
+                    }
+                }
+                reservation.deny_landlock(denied);
+            }
+            Err(errno) => {
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
+        }
+    }
+    let fd_flags = if flags & crate::fd::O_CLOEXEC as u64 != 0 {
+        crate::fd::FD_CLOEXEC
+    } else {
+        0
+    };
+    let new_fd = reservation.install(crate::fd::FdEntry {
+        ops,
+        offset: 0,
+        flags: fd_flags,
+        status_flags: (flags as u32) & (O_ACCMODE | O_SETFL_MASK | O_PATH),
+    });
+    match new_fd {
+        Some(fd) => {
+            crate::mqueue::register_fd_reopened(task, fd, &source);
+            crate::fsnotify::hooks::changed_fd(task, fd, truncated);
+            ctx.set_return(SyscallReturn::ok(fd as u64));
+        }
+        None => ctx.set_return(errno_ret(EMFILE)), // -EMFILE
+    }
 }
 
 /// `may_open` and `mnt_want_write` for the open file `source` that is opened
@@ -3961,7 +4025,8 @@ fn open_fifo(
 
     // The file is open on `_path` from here on, whether or not this open
     // goes on to wait for a peer.
-    crate::mqueue::register_fd_path(task, new_fd, _path, current_mount_id_at(_path));
+    let path = alloc::string::String::from(_path);
+    crate::mqueue::register_fd_path_owned(task, new_fd, path, current_mount_id_at(_path));
 
     // Opening either direction changes the FIFO peer condition. Blocking
     // openers use the normal deduplicated I/O-waker registry below; publish
@@ -3975,10 +4040,16 @@ fn open_fifo(
         || (can_read && shared.writer_count() > 0)
         || (can_write && shared.reader_count() > 0);
     if peer_ready {
+        crate::fsnotify::hooks::opened(task, new_fd);
         ctx.set_return(SyscallReturn::ok(new_fd as u64));
         return;
     }
 
+    // `fsnotify_open` comes after `fifo_open`, so nobody is told of an open that
+    // a signal ends, nor of the close of it.
+    if let Some(file) = fd::lookup(task, new_fd) {
+        file.description.set_unnotified(true);
+    }
     // Blocking open with no peer yet: stash the fd and park until the peer
     // opens (or the ~1ms wheel backstop re-checks). The handle stays installed
     // so its open count is visible to the peer across the park.
@@ -4021,6 +4092,10 @@ fn resume_fifo_open(ctx: &mut dyn TrapContext, fd: u32) {
                     .store(0, core::sync::atomic::Ordering::Release);
             }
         }
+        if let Some(file) = fd::lookup(task, fd) {
+            file.description.set_unnotified(false);
+        }
+        crate::fsnotify::hooks::opened(task, fd);
         ctx.set_return(SyscallReturn::ok(fd as u64));
         return;
     }
@@ -4203,107 +4278,7 @@ fn fifo_park_or_finish(ctx: &mut dyn TrapContext, fd: u32) {
 
 // ── Read — arg0=fd, arg1=buf, arg2=len ─────────────────────────────
 
-/// Drain fanotify events and copy their metadata transactionally with respect
-/// to object-fd publication. Linux removes the event even when copy_to_user
-/// faults, but reserves and installs the embedded fd only after all event data
-/// copied successfully; an EFAULT must not leak a reachable descriptor.
-fn fanotify_read_to_user(
-    task: u64,
-    gid: u64,
-    max: usize,
-    copy: impl FnOnce(&[u8]) -> Result<(), u64>,
-) -> Result<usize, u64> {
-    let cap = max / crate::mqueue::FAN_EVENT_METADATA_LEN;
-    if cap == 0 {
-        return Ok(0);
-    }
-    let events = crate::mqueue::fanotify_drain(gid, cap);
-    let file_flags = crate::mqueue::fanotify_file_flags(gid);
-    let mut resolved = alloc::vec::Vec::with_capacity(events.len());
-    let mut fd_count = 0usize;
-    for event in events {
-        // `create_fd` opens the marked object itself as the reader
-        // (`dentry_open`), who may not be allowed to: the event then comes
-        // without a descriptor, as it does in a group that reports none.
-        let object = event.object.as_ref().and_then(|object| object.open());
-        let opened = object.and_then(|(ops, superblock)| {
-            let denied = fanotify_landlock(task, &event.path, &*ops).ok()?;
-            Some((ops, superblock, denied))
-        });
-        fd_count += usize::from(opened.is_some());
-        resolved.push((opened, event.mask, event.pid));
-    }
-    // Reserving the batch is `get_unused_fd_flags` repeated: if the task's
-    // RLIMIT_NOFILE cannot cover every object in this drain, the read fails
-    // -EMFILE and the queue keeps its events, rather than delivering metadata
-    // that names descriptors which were never installed.
-    let Some(reserved) = fd::with_table_alloc(task, |table| table.reserve_fds(fd_count)).flatten()
-    else {
-        return Err(EMFILE as u64);
-    };
-    if reserved.len() != fd_count {
-        let _ = fd::with_table(task, |table| table.release_reserved(&reserved));
-        return Err(EFAULT as u64);
-    }
-    let mut reserved_iter = reserved.iter().copied();
-    let mut installs = alloc::vec::Vec::with_capacity(fd_count);
-    let mut mounts = alloc::vec::Vec::with_capacity(fd_count);
-    let mut staging =
-        alloc::vec::Vec::with_capacity(resolved.len() * crate::mqueue::FAN_EVENT_METADATA_LEN);
-    for (opened, mask, pid) in resolved {
-        let fd = match opened {
-            Some((ops, superblock, denied)) => {
-                let fd = reserved_iter
-                    .next()
-                    .expect("one reservation per resolved fanotify object");
-                mounts.push((fd, superblock));
-                installs.push((fd, ops, denied));
-                fd as i32
-            }
-            None => -1,
-        };
-        let meta = crate::mqueue::build_fan_metadata(mask, fd, pid);
-        staging.extend_from_slice(&meta);
-    }
-    if let Err(errno) = copy(&staging) {
-        let _ = fd::with_table(task, |table| table.release_reserved(&reserved));
-        return Err(errno);
-    }
-    let installed = fd::with_table(task, |table| {
-        let entries = installs
-            .into_iter()
-            .map(|(fd, ops, denied)| {
-                let entry = fd::FdEntry {
-                    ops,
-                    offset: 0,
-                    flags: 0,
-                    status_flags: crate::fd::O_RDONLY | file_flags & crate::fd::O_NOATIME,
-                };
-                (fd, entry, denied)
-            })
-            .collect();
-        let installed = table.install_reserved_batch(entries);
-        if installed {
-            for (fd, superblock) in mounts {
-                if let Some(description) = table.description(fd) {
-                    description.hold_mount(Some(superblock));
-                }
-            }
-        }
-        installed
-    });
-    if installed != Some(true) {
-        let _ = fd::with_table(task, |table| table.release_reserved(&reserved));
-        return Err(EFAULT as u64);
-    }
-    // LINUX-GAP: these descriptors do not say which file they are
-    // (`file->f_path`). With a name they would make events of their own, which
-    // `FMODE_NONOTIFY` prevents in Linux, so Landlock lets nobody open one again.
-    // Everyone else is asked for the inode's own permissions (`may_reopen`).
-    Ok(staging.len())
-}
-
-/// Require every page in a fanotify metadata destination to belong to the
+/// Require every page that a fanotify event is copied to to belong to the
 /// active user address space before entering the guarded copy. x86 keeps a
 /// supervisor-only low-memory identity map live while user CR3 is active;
 /// STAC disables SMAP, so a shape-valid low pointer with no user VMA could
@@ -4342,88 +4317,6 @@ fn validate_fanotify_copy_range(ptr: u64, len: usize) -> Result<(), u64> {
         return Ok(());
     }
     Err(EFAULT as u64)
-}
-
-/// `security_file_open` for an object that `task` is to read by an event's
-/// descriptor or a file handle: which optional rights the open file does not get.
-fn fanotify_landlock(
-    task: u64,
-    abs: &str,
-    ops: &dyn narf_filesystem::FileOps,
-) -> Result<u32, i64> {
-    let open = crate::landlock::OpenFor {
-        read: true,
-        ..Default::default()
-    };
-    let dir = ops.as_dir();
-    let found = match dir.as_deref() {
-        Some(dir) => crate::landlock::Found::Dir(dir),
-        None => crate::landlock::Found::File(ops),
-    };
-    crate::landlock::file_open(task, abs, found, open)
-}
-
-/// Resolve `abs` and install a fresh read fd for open_by_handle_at. The path
-/// is looked up in the caller's mount namespace, where `name_to_handle_at`
-/// found it and where the descriptor's name is read. `Err` is a positive errno.
-///
-/// LINUX-GAP: of the flags that the caller gives, only `O_NOATIME` counts.
-fn fanotify_open_object(task: u64, abs: &str, flags: u64) -> Result<u32, i64> {
-    // Without symlinks, as the descriptor is to have it for a name.
-    let abs = resolve_vfs_symlink_path(abs, true).ok_or(ESTALE)?;
-    let abs = abs.as_str();
-    let ops = current_resolve_absolute(abs, |_fs, root, rel| {
-        poll_blocking(narf_filesystem::resolve_async_dentry(root, rel))?.ok()
-    })
-    .flatten()
-    // A directory that is no file to its filesystem, such as a cgroup.
-    .or_else(|| {
-        let dir = resolve_dir_absolute(abs)?;
-        Some(Arc::new(DirFdFile { dir }) as Arc<dyn narf_filesystem::FileOps>)
-    })
-    .ok_or(ESTALE)?;
-    // `do_open_by_handle_at` opens through `path_openat`, with its `may_open`
-    // and `security_file_open`.
-    if noatime_refuses_open(task, flags, ops.owners()) {
-        return Err(EPERM);
-    }
-    let landlock_denied = fanotify_landlock(task, abs, &*ops)?;
-    let mut reservation = fd::reserve(task).ok_or(EMFILE)?;
-    reservation.deny_landlock(landlock_denied);
-    let is_dir = ops.as_dir().is_some();
-    let entry = fd::FdEntry {
-        ops,
-        offset: 0,
-        flags: 0,
-        status_flags: crate::fd::O_RDONLY | flags as u32 & crate::fd::O_NOATIME,
-    };
-    let fd = reservation.install(entry).ok_or(EMFILE)?;
-    crate::mqueue::notify_open(abs, is_dir);
-    crate::mqueue::register_fd_path(task, fd, abs, current_mount_id_at(abs));
-    Ok(fd)
-}
-
-// ── File handles: name_to_handle_at / open_by_handle_at ─────────────
-//
-// Linux file handles are an opaque, FS-defined encoding of a file's
-// identity that `open_by_handle_at` later resolves. NARF's Stat carries no
-// inode number, so instead of an inode/fid encoding we store the file's
-// absolute path directly in `f_handle[]` — a self-contained, stateless
-// handle that round-trips through both syscalls. `handle_type` carries a
-// NARF marker so a foreign handle is rejected with ESTALE.
-
-const NARF_HANDLE_TYPE: i32 = 0x4e41; // "NA"
-
-/// `FILEID_KERNFS` (`include/linux/exportfs.h`): a handle on cgroupfs, which is
-/// the "64 bit unique kernfs id" of the file and nothing else. The id of a
-/// directory is its cgroup's.
-const FILEID_KERNFS: i32 = 0xfe;
-
-/// Whether the file at `path` has a [`FILEID_KERNFS`] handle. cgroupfs is the
-/// one kernfs that makes handles (`KERNFS_ROOT_SUPPORT_EXPORTOP`).
-fn has_kernfs_handle(path: &str) -> bool {
-    current_fs_arc_at(path)
-        .is_some_and(|fs| fs.magic() == narf_filesystem::super_magic::CGROUP2_SUPER_MAGIC)
 }
 
 // ── Dup family + fcntl ─────────────────────────────────────────────
@@ -4880,6 +4773,7 @@ fn mknod_create(
             if dirsync_parent(path, parent).is_err() {
                 return errno_ret(EIO);
             }
+            crate::fsnotify::hooks::created(path, false);
             SyscallReturn::ok(0)
         }
         // The filesystem has no such nodes: `vfs_mknod`'s EPERM without a
@@ -4993,7 +4887,7 @@ pub(crate) fn create_unix_socket_node(
             Ok(file) => {
                 // `IS_DIRSYNC(dir)`, best-effort.
                 let _ = dirsync_parent(path_ref, &*parent);
-                crate::mqueue::notify_create(path_ref, false);
+                crate::fsnotify::hooks::created(path_ref, false);
                 let inode = file.inode_key();
                 made = superblock.filter(|_| inode.ino != 0).map(|superblock| {
                     let key = unix_inode_key(&superblock, inode);
@@ -5188,6 +5082,7 @@ pub mod linux_compat {
     pub const STATX_BASIC_STATS: u32 = 0x07ff;
     pub const STATX_BTIME: u32 = 0x0800;
     pub const STATX_MNT_ID: u32 = 0x1000;
+    pub const STATX_DIOALIGN: u32 = 0x2000;
 
     // Linux 6.6+ uses this attribute for the cheap mount-point probe that
     // systemd runs before attempting to mount its API filesystems.
@@ -5249,6 +5144,17 @@ pub fn __test_linux_stat_mtim(
     (out.st_mtim.tv_sec, out.st_mtim.tv_nsec)
 }
 
+/// `st_blksize`: the page size, but `io_min` for a block device
+/// (`bdev_statx`).
+#[inline(never)]
+fn stat_block_size<T: From<u16> + TryFrom<u32>>(kind: narf_filesystem::FileType, rdev: u64) -> T {
+    (kind == narf_filesystem::FileType::Block)
+        .then(|| narf_filesystem::block_node::limits_of(rdev))
+        .flatten()
+        .and_then(|limits| T::try_from(limits.io_min).ok())
+        .unwrap_or_else(|| T::from(4096u16))
+}
+
 fn linux_stat_from_fs(
     s: narf_filesystem::Stat,
     uid: u32,
@@ -5292,7 +5198,7 @@ fn linux_stat_from_fs(
         st_gid: gid_to_user(current_task_id(), gid),
         st_rdev: rdev,
         st_size: s.size as i64,
-        st_blksize: 4096,
+        st_blksize: stat_block_size(s.mode.file_type, rdev),
         st_blocks: s.blocks as i64,
         st_atim: timespec(atime),
         st_mtim: timespec(mtime),
@@ -5399,7 +5305,8 @@ fn stat_linux_common(ctx: &mut dyn TrapContext, path_ptr: u64, out_arg: u64, fol
         ctx.set_return(errno_ret(ENOENT));
         return;
     }
-    stat_linux_path(ctx, &raw, WalkStart::default(), out_arg, follow_final);
+    let start = WalkStart::default();
+    stat_linux_path(ctx, &raw, start, out_arg, follow_final, StatRequest::STAT);
 }
 
 /// `cp_new_stat` of an already-resolved file object.
@@ -5409,8 +5316,7 @@ fn stat_linux_ops(
     ops: &Arc<dyn narf_filesystem::FileOps>,
     out_ptr: *mut linux_compat::Stat,
 ) {
-    // `fuse_getattr`.
-    if let Err(errno) = attr_permission(&**ops) {
+    if let Err(errno) = getattr(&**ops, StatRequest::STAT) {
         ctx.set_return(errno_ret(errno));
         return;
     }
@@ -5444,6 +5350,7 @@ fn stat_linux_path(
     start: WalkStart,
     out_arg: u64,
     follow_final: bool,
+    request: StatRequest,
 ) {
     let out_ptr = out_arg as *mut linux_compat::Stat;
     let task = current_task_id();
@@ -5522,11 +5429,15 @@ fn stat_linux_path(
     // `/tmp`, …) rel is empty and `resolve(_, "")` rejects with
     // InvalidPath. busybox `ls /bin` lands here, so synthesise a
     // directory-shaped stat for the mount root.
-    // `fuse_getattr` refuses after the lookup.
-    let found = match stat_walked(&walked, follow_final) {
-        Ok((_, landing)) if landing.refused => Err(narf_filesystem::FsError::PermissionDenied),
-        found => found,
-    };
+    let found = stat_walked(&walked, follow_final, request);
+    // `fuse_getattr` refuses or fails after the lookup.
+    if let Ok((_, landing)) = &found {
+        let failed = landing.refused.then_some(EACCES).or(landing.failed);
+        if let Some(errno) = failed {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    }
     let (s, ino, rdev, uid, gid, attrs) = match found {
         Ok((tuple, _)) => tuple,
         Err(error) => {
@@ -6667,7 +6578,7 @@ fn link_impl(
         )));
         match outcome {
             Some(Ok(())) => {
-                crate::mqueue::notify_create(&new_path, false);
+                crate::fsnotify::hooks::linked(&new_path);
                 ctx.set_return(SyscallReturn::ok(0));
             }
             Some(Err(narf_filesystem::FsError::NotFound)) => ctx.set_return(errno_ret(ENOENT)),
@@ -6702,7 +6613,7 @@ fn link_impl(
     ));
     match outcome {
         Some(Ok(())) => {
-            crate::mqueue::notify_create(&new_path, false);
+            crate::fsnotify::hooks::linked(&new_path);
             ctx.set_return(SyscallReturn::ok(0));
         }
         // link(2) errno map: missing source → ENOENT, existing dest →
@@ -6891,7 +6802,7 @@ fn link_fd_node_impl(
             if dirsync_parent(new_path, &*dir).is_err() {
                 return -EIO;
             }
-            crate::mqueue::notify_create(new_path, false);
+            crate::fsnotify::hooks::linked(new_path);
             0
         }
         // `fs/namei.c::vfs_link`, and `may_create_dentry` before it.
@@ -7211,6 +7122,31 @@ enum CopyFdError {
     Fs(narf_filesystem::FsError),
 }
 
+/// `fsnotify_access` or `fsnotify_modify`, which `mask` is, for a read or a write of
+/// the calling task's descriptor `fd` if that is a socket. The families have ways of
+/// their own to move the bytes, so it goes by what the call returns.
+#[inline]
+fn socket_transferred(ctx: &dyn TrapContext, fd: u32, mask: u32) {
+    use crate::fsnotify::mark;
+    if mark::interested(mask) && mark::watches_unmounted() {
+        tell_socket_transfer(ctx, fd, mask);
+    }
+}
+
+#[inline(never)]
+fn tell_socket_transfer(ctx: &dyn TrapContext, fd: u32, mask: u32) {
+    let returned = ctx.pending_return();
+    if !returned.is_some_and(|ret| ret.status == SyscallReturn::OK && ret.value as i64 > 0) {
+        return;
+    }
+    let Some(file) = fd::lookup(current_task_id(), fd) else {
+        return;
+    };
+    if file.ops.stat().mode.file_type == narf_filesystem::FileType::Socket {
+        crate::fsnotify::hooks::on_file(&file.description, &*file.ops, mask);
+    }
+}
+
 /// One fd-table snapshot held across a sendfile/splice transfer.  Linux's
 /// `fdget()` pins the open file while the syscall runs; cloning the FileOps
 /// Arc gives NARF the same lifetime even if a CLONE_FILES peer closes the
@@ -7247,6 +7183,38 @@ impl CopyFdEndpoint {
 
     fn append(&self) -> bool {
         self.status_flags & crate::fd::O_APPEND != 0
+    }
+
+    /// `fsnotify_access`: something was read.
+    fn accessed(&self) {
+        crate::fsnotify::hooks::accessed(&self.description, &*self.ops);
+    }
+
+    /// `fsnotify_modify`: something was written.
+    fn modified(&self) {
+        crate::fsnotify::hooks::modified(&self.description, &*self.ops);
+    }
+
+    /// [`Self::accessed`] or [`Self::modified`] in a call that has
+    /// [`socket_transferred`] tell of sockets.
+    fn transferred(&self, mask: u32) {
+        use crate::fsnotify::{hooks, mark};
+        let is_socket = || self.ops.stat().mode.file_type == narf_filesystem::FileType::Socket;
+        // Nobody is told of a socket while nobody watches one.
+        if mark::interested(mask) && !(mark::watches_unmounted() && is_socket()) {
+            hooks::on_file(&self.description, &*self.ops, mask);
+        }
+    }
+
+    /// The end of `rw_verify_area(READ, ..)`, from the position `at` on if the file
+    /// has one.
+    fn may_read(&self, at: Option<u64>, count: usize) -> Result<(), i64> {
+        crate::fsnotify::hooks::may_transfer(&self.description, true, at, count)
+    }
+
+    /// The end of `rw_verify_area(WRITE, ..)`.
+    fn may_write(&self, at: Option<u64>, count: usize) -> Result<(), i64> {
+        crate::fsnotify::hooks::may_transfer(&self.description, false, at, count)
     }
 
     fn is_pipe(&self) -> bool {
@@ -7349,9 +7317,12 @@ fn read_pipe_user(
     loop {
         match crate::pipe::read_endpoint(pipe, count, true, slept, &mut copy) {
             Ok(n) => {
-                // An anonymous pipe has no access time to show.
-                if n != 0 && matches!(pipe, crate::pipe::Endpoint::Named(_)) {
-                    endpoint.description.accessed(&*endpoint.ops);
+                if n != 0 {
+                    // An anonymous pipe has no access time to show.
+                    if matches!(pipe, crate::pipe::Endpoint::Named(_)) {
+                        endpoint.description.accessed(&*endpoint.ops);
+                    }
+                    endpoint.accessed();
                 }
                 ctx.set_return(SyscallReturn::ok(n as u64));
                 return;
@@ -7502,6 +7473,7 @@ unsafe fn write_pipe_user(
         slept = true;
     }
     if total != 0 {
+        endpoint.modified();
         wake_fifo_io_waiters(endpoint.ops.as_ref());
     }
     ctx.set_return(SyscallReturn::ok(total as u64));
@@ -7580,7 +7552,7 @@ fn write_tty(
     let (done, end) = write_tty_locked(ctx, target, lock, nonblocking, count, copy);
     lock.unlock();
     if done != 0 {
-        crate::mqueue::notify_modify_description(&endpoint.description, &*endpoint.ops);
+        endpoint.modified();
     }
     (done, end)
 }
@@ -7728,12 +7700,7 @@ fn copy_fd_to_tty(
     match end {
         Err(None) if total == 0 => None,
         Err(Some(error)) if total == 0 => Some(Err(CopyFdError::Fs(error))),
-        _ => {
-            if total != 0 {
-                crate::mqueue::notify_modify_description(&output.description, &*output.ops);
-            }
-            Some(Ok(total))
-        }
+        _ => Some(Ok(total)),
     }
 }
 
@@ -8223,10 +8190,6 @@ fn copy_fd_to_fd(
         }
     }
 
-    if total != 0 {
-        crate::mqueue::notify_modify_description(&output.description, &*output.ops);
-    }
-
     // `filemap_splice_read`; `pipe_read` where it gave something.
     if total != 0 || !input.ops.is_stream() {
         input.description.accessed(&*input.ops);
@@ -8312,6 +8275,7 @@ pub(crate) const CAP_SYS_MODULE: u32 = 16;
 pub(crate) const CAP_SYS_CHROOT: u32 = 18;
 pub(crate) const CAP_SYS_NICE: u32 = 23;
 pub(crate) const CAP_SYS_ADMIN: u32 = 21;
+pub(crate) const CAP_AUDIT_WRITE: u32 = 29;
 /// `CAP_SYS_BOOT` (`include/uapi/linux/capability.h`: 22) — `reboot(2)` and
 /// `kexec_load(2)`. `kernel/reboot.c` checks it against the caller's ACTIVE
 /// PID namespace's user namespace, so a container owner holds it over its own
@@ -8599,8 +8563,9 @@ impl CapCred {
         self.ns_capable(target, CAP_NET_ADMIN)
     }
 
+    /// `file_ns_capable` for the credential of a file's opener.
     #[cfg(feature = "container")]
-    fn ns_capable(self, target: &crate::namespaces::UserNamespace, cap: u32) -> bool {
+    pub(crate) fn ns_capable(self, target: &crate::namespaces::UserNamespace, cap: u32) -> bool {
         if u64::from(cap) > CAP_LAST_CAP {
             return false;
         }
@@ -8814,15 +8779,31 @@ pub(crate) enum SetnsVerdict {
 ///   own namespace to get them all back. The same goes for a caller whose
 ///   thread group is not empty, or whose `current->fs->users != 1`: the
 ///   capabilities are for its own root and working directory.
+///
+/// `new_user_ns` is the user namespace that the same call joins, which is then
+/// `nsset->cred->user_ns` for the other flavours.
+/// LINUX-GAP: with further namespaces, `mntns_install` looks at a copy of the
+/// root and working directory, and whoever shares them is taken along
+/// (`commit_nsset`). Here that is -EINVAL too: a root is known by its place in
+/// the mount namespace of its task, and the others stay in theirs.
 #[cfg(feature = "container")]
-pub(crate) fn setns_install_check(caller: u64, held: &crate::namespaces::HeldNs) -> SetnsVerdict {
+pub(crate) fn setns_install_check(
+    caller: u64,
+    held: &crate::namespaces::HeldNs,
+    new_user_ns: Option<&crate::namespaces::UserNamespace>,
+) -> SetnsVerdict {
     use crate::namespaces::HeldNs;
     // `timens_install`: `if (!current_is_single_threaded()) return -EUSERS;`
     if matches!(held, HeldNs::Time(_)) && !crate::time_ns::single_threaded(caller) {
         return SetnsVerdict::Eusers;
     }
-    // `ns_capable(nsset->cred->user_ns, CAP_SYS_ADMIN)` — the caller's own.
-    let own_admin = task_capable_in_own_ns(caller, CAP_SYS_ADMIN);
+    // `ns_capable(nsset->cred->user_ns, cap)` — the caller's own, or the one it
+    // joins.
+    let own = |cap| match new_user_ns {
+        Some(user_ns) => task_ns_capable(caller, user_ns, cap),
+        None => task_capable_in_own_ns(caller, cap),
+    };
+    let own_admin = own(CAP_SYS_ADMIN);
     // Authority over the namespace being joined. The `*Global` variants are
     // the initial namespaces, owned by the initial user namespace, so the
     // question there is the host one.
@@ -8876,7 +8857,7 @@ pub(crate) fn setns_install_check(caller: u64, held: &crate::namespaces::HeldNs)
 
     let extra = match held {
         // `!ns_capable(user_ns, CAP_SYS_CHROOT)` — mount only.
-        HeldNs::Mnt(_) => task_capable_in_own_ns(caller, CAP_SYS_CHROOT),
+        HeldNs::Mnt(_) => own(CAP_SYS_CHROOT),
         _ => true,
     };
     if target_admin && own_admin && extra {
@@ -10196,6 +10177,39 @@ pub(crate) fn swapfile_check(file: &dyn narf_filesystem::FileOps) -> Result<(), 
     Ok(())
 }
 
+/// `blkdev_dio_invalid`: an `O_DIRECT` transfer at `pos` of a block device
+/// starts at a logical block, moves whole blocks in every segment and has its
+/// memory aligned for the device, or it is -EINVAL. Only what lies on the
+/// device counts; a transfer past its end goes on to the answer for that.
+fn direct_io_check(
+    endpoint: &CopyFdEndpoint,
+    pos: u64,
+    segments: &[ImportedRwIovec],
+) -> Result<(), i64> {
+    if endpoint.status_flags & crate::fd::O_DIRECT == 0 {
+        return Ok(());
+    }
+    let Some(limits) = endpoint.ops.block_limits() else {
+        return Ok(());
+    };
+    let mut left = endpoint.ops.stat().size.saturating_sub(pos);
+    let aligned = |value: u64, to: u32| value % u64::from(to.max(1)) == 0;
+    if left != 0 && !aligned(pos, limits.logical) {
+        return Err(EINVAL);
+    }
+    for segment in segments {
+        let len = (segment.len as u64).min(left);
+        if len == 0 {
+            continue;
+        }
+        if !aligned(len, limits.logical) || !aligned(segment.base, limits.dma_align) {
+            return Err(EINVAL);
+        }
+        left -= len;
+    }
+    Ok(())
+}
+
 /// The inode flags `may_delete` looks at. `IS_SWAPFILE` refuses there just
 /// as `IS_IMMUTABLE` does.
 pub(crate) fn may_delete_flags(file: &dyn narf_filesystem::FileOps) -> u32 {
@@ -10252,33 +10266,47 @@ fn drop_file_caps(
 /// `fs/inode.c::file_remove_privs`, and what `do_truncate` asks of
 /// `notify_change` for the same reason: a regular file whose contents change
 /// loses its capabilities, and its set-user-ID and set-group-ID bits
-/// ([`kill_suidgid`]). `path` is where the file is, if it has a name.
+/// ([`kill_suidgid`]). `path` is where the file is, if it has a name. Whether its
+/// mode changed.
 #[inline(never)]
 fn file_remove_privs(
     file: &dyn narf_filesystem::FileOps,
     path: Option<&str>,
     task: u64,
-) -> Result<(), narf_filesystem::FsError> {
+) -> Result<bool, narf_filesystem::FsError> {
     let mode = file.stat().mode;
     // "!S_ISREG(inode->i_mode)" — only regular files carry these as
     // privilege, and only they are stripped.
     if mode.file_type != narf_filesystem::FileType::File {
-        return Ok(());
+        return Ok(false);
     }
     drop_file_caps(file, path)?;
     kill_suidgid(file, mode.perms, task)
 }
 
-/// [`file_remove_privs`] for a write through `endpoint`.
+/// [`file_remove_privs`] for a write through `endpoint`, whose `notify_change` is
+/// told of apart from the write.
 #[inline(never)]
 fn endpoint_remove_privs(
     endpoint: &CopyFdEndpoint,
     task: u64,
 ) -> Result<(), narf_filesystem::FsError> {
+    if endpoint_drop_privs(endpoint, task)? {
+        let attrib = crate::fsnotify::bits::ATTRIB;
+        crate::fsnotify::hooks::changed_file(&endpoint.description, &*endpoint.ops, attrib);
+    }
+    Ok(())
+}
+
+/// [`file_remove_privs`] for the file of `endpoint`.
+fn endpoint_drop_privs(
+    endpoint: &CopyFdEndpoint,
+    task: u64,
+) -> Result<bool, narf_filesystem::FsError> {
     let file = endpoint.ops.as_ref();
     let mode = file.stat().mode;
     if mode.file_type != narf_filesystem::FileType::File {
-        return Ok(());
+        return Ok(false);
     }
     endpoint.description.without_file_caps(file, || {
         let name = endpoint.description.name();
@@ -10320,17 +10348,18 @@ fn kill_suidgid(
     file: &dyn narf_filesystem::FileOps,
     mode: u16,
     task: u64,
-) -> Result<(), narf_filesystem::FsError> {
+) -> Result<bool, narf_filesystem::FsError> {
     let kill = droppable_suidgid(file, mode, task);
     // A CAP_FSETID holder keeps the bits — that is the capability's entire
     // definition.
     if kill == 0 || task_capable(task, CAP_FSETID) {
-        return Ok(());
+        return Ok(false);
     }
     match poll_blocking(file.set_perms(mode & !kill)) {
         // A filesystem that cannot change a mode shows one that no write
         // could take away.
-        Some(Ok(()) | Err(narf_filesystem::FsError::Unsupported)) => Ok(()),
+        Some(Ok(())) => Ok(true),
+        Some(Err(narf_filesystem::FsError::Unsupported)) => Ok(false),
         Some(Err(error)) => Err(error),
         None => Err(narf_filesystem::FsError::Interrupted),
     }
@@ -11396,6 +11425,13 @@ impl XattrTarget {
         }
     }
 
+    fn allow_utime(&self) -> u16 {
+        match self {
+            Self::File(file) => file.allow_utime(),
+            Self::Dir(dir) => dir.dir_allow_utime(),
+        }
+    }
+
     /// `(uid, gid, perms, is_dir)` — everything `xattr_permission` needs.
     fn meta(&self) -> (u32, u32, u16, bool) {
         match self {
@@ -11416,14 +11452,18 @@ impl XattrTarget {
     /// The filesystem's part of `notify_change` for a timestamp, with a
     /// positive errno. One that stores none keeps the lenient accept: the path
     /// was validated, and there is nothing to update.
-    fn set_times(
-        &self,
-        atime: Option<narf_filesystem::WallNs>,
-        mtime: Option<narf_filesystem::WallNs>,
-    ) -> Result<(), i64> {
+    fn set_times(&self, times: narf_filesystem::NewTimes) -> Result<(), i64> {
         let set = match self {
-            Self::File(file) => poll_blocking(file.set_times_async(atime, mtime)),
-            Self::Dir(dir) => poll_blocking(dir.set_dir_times_async(atime, mtime)),
+            Self::File(file) => {
+                // What was stored through a mapping before this moved mtime
+                // then (`file_update_time` in `page_mkwrite`), and must not
+                // when it is written back.
+                if times.mtime_ns.is_some() {
+                    crate::mapped_file::flush_file_for_read(file);
+                }
+                poll_blocking(file.set_new_times(times))
+            }
+            Self::Dir(dir) => poll_blocking(dir.set_new_dir_times(times)),
         };
         match set {
             Some(Ok(()) | Err(narf_filesystem::FsError::Unsupported)) => Ok(()),
@@ -11792,6 +11832,41 @@ fn xattr_set_core(
     args: XattrSetArgs,
     ctx: &mut dyn TrapContext,
 ) {
+    let place = xattr_place(&path, held.as_ref());
+    if xattr_store(path, held, args, ctx) {
+        xattr_changed(place);
+    }
+}
+
+/// What an xattr call changes, if somebody watches for that: the host path, and
+/// the open file for one that no path leads to.
+type XattrPlace = Option<(alloc::string::String, Option<fd::Description>)>;
+
+fn xattr_place(path: &str, held: Option<&HeldXattr>) -> XattrPlace {
+    use crate::fsnotify::{bits, mark};
+    mark::interested(bits::ATTRIB).then(|| {
+        let opened = held.and_then(|held| held.opened.clone());
+        (alloc::string::String::from(path), opened)
+    })
+}
+
+/// `fsnotify_xattr`.
+fn xattr_changed(place: XattrPlace) {
+    use crate::fsnotify::{bits, hooks};
+    match place {
+        Some((_, Some(opened))) => hooks::changed_name(&opened, bits::ATTRIB),
+        Some((path, None)) => hooks::changed(&path, bits::ATTRIB),
+        None => {}
+    }
+}
+
+/// What [`xattr_set_core`] does, and whether it was done.
+fn xattr_store(
+    path: CheckedPath,
+    held: Option<HeldXattr>,
+    args: XattrSetArgs,
+    ctx: &mut dyn TrapContext,
+) -> bool {
     let XattrSetArgs {
         name,
         mut value,
@@ -11802,7 +11877,7 @@ fn xattr_set_core(
     // the inode: an attribute is state on the filesystem like any other.
     if let Err(errno) = xattr_want_write(&path, held.as_ref()) {
         ctx.set_return(SyscallReturn::ok(errno as u64));
-        return;
+        return false;
     }
     let sb_flags = xattr_sb_flags(&path, held.as_ref());
     // A path can name a file or a directory; both are inodes with xattrs.
@@ -11820,14 +11895,14 @@ fn xattr_set_core(
     .and_then(|()| xattr_resolve_name(&name));
     if let Err(errno) = checked {
         ctx.set_return(SyscallReturn::ok(errno as u64));
-        return;
+        return false;
     }
     if name == XATTR_NAME_CAPS {
         value = match caps_from_user(task, value) {
             Ok(value) => value,
             Err(errno) => {
                 ctx.set_return(SyscallReturn::ok(errno as u64));
-                return;
+                return false;
             }
         };
     }
@@ -11837,7 +11912,7 @@ fn xattr_set_core(
     // happily accept the create.
     if flags & XATTR_CREATE != 0 && xattr_side_contains(&path, &name) {
         ctx.set_return(SyscallReturn::ok(XE_EXIST as u64));
-        return;
+        return false;
     }
     let stored = match &target {
         Some(XattrTarget::File(file)) => poll_blocking(file.set_xattr(&name, &value, flags as u32)),
@@ -11855,7 +11930,7 @@ fn xattr_set_core(
             }
             let synced = target.map_or(Ok(()), |target| target.sync_if_asked(sb_flags));
             ctx.set_return(synced.map_or_else(errno_ret, |()| SyscallReturn::ok(0)));
-            return;
+            return true;
         }
         // `XATTR_REPLACE` of a side-tabled value the real store does
         // not hold: the attribute exists, so the replace lands in the
@@ -11872,12 +11947,12 @@ fn xattr_set_core(
         // kernel refused.
         Some(Err(narf_filesystem::FsError::Unsupported)) if is_acl_xattr(&name) => {
             ctx.set_return(SyscallReturn::ok(XE_OPNOTSUPP as u64));
-            return;
+            return false;
         }
         Some(Err(error)) => {
             if let Some(errno) = xattr_errno(error) {
                 ctx.set_return(SyscallReturn::ok(errno as u64));
-                return;
+                return false;
             }
         }
         None => {}
@@ -11886,7 +11961,7 @@ fn xattr_set_core(
     // any name.
     if !xattr_side_contains(&path, &name) && !xattr_side_table_serves(&path, &name) {
         ctx.set_return(SyscallReturn::ok(XE_OPNOTSUPP as u64));
-        return;
+        return false;
     }
     let key = (path.into_path(), name);
     let mut g = XATTR_TABLE.lock();
@@ -11894,17 +11969,18 @@ fn xattr_set_core(
     let exists = m.contains_key(&key);
     if flags & XATTR_CREATE != 0 && exists {
         ctx.set_return(SyscallReturn::ok(XE_EXIST as u64));
-        return;
+        return false;
     }
     if flags & XATTR_REPLACE != 0 && !exists {
         ctx.set_return(SyscallReturn::ok(XE_NODATA as u64));
-        return;
+        return false;
     }
     if key.1 == XATTR_NAME_CAPS {
         note_caps_given(target.as_ref());
     }
     m.insert(key, value);
     ctx.set_return(SyscallReturn::ok(0));
+    true
 }
 
 /// `target` has just been given `security.capability`: a file whose attribute
@@ -12097,10 +12173,23 @@ fn xattr_remove_core(
     name: alloc::string::String,
     ctx: &mut dyn TrapContext,
 ) {
+    let place = xattr_place(&path, held.as_ref());
+    if xattr_forget(path, held, name, ctx) {
+        xattr_changed(place);
+    }
+}
+
+/// What [`xattr_remove_core`] does, and whether it was done.
+fn xattr_forget(
+    path: CheckedPath,
+    held: Option<HeldXattr>,
+    name: alloc::string::String,
+    ctx: &mut dyn TrapContext,
+) -> bool {
     let task = current_task_id();
     if let Err(errno) = xattr_want_write(&path, held.as_ref()) {
         ctx.set_return(SyscallReturn::ok(errno as u64));
-        return;
+        return false;
     }
     let sb_flags = xattr_sb_flags(&path, held.as_ref());
     let target = held
@@ -12113,7 +12202,7 @@ fn xattr_remove_core(
         .and_then(|()| xattr_resolve_name(&name))
     {
         ctx.set_return(SyscallReturn::ok(errno as u64));
-        return;
+        return false;
     }
     let removed = match &target {
         Some(XattrTarget::File(file)) => poll_blocking(file.remove_xattr(&name)),
@@ -12127,23 +12216,20 @@ fn xattr_remove_core(
             xattr_side_remove(&path, &name);
             let synced = target.map_or(Ok(()), |target| target.sync_if_asked(sb_flags));
             ctx.set_return(synced.map_or_else(errno_ret, |()| SyscallReturn::ok(0)));
-            return;
+            return true;
         }
         // The real store does not hold it, but the side table may
         // (overlay copy-up): removing that entry is the remove, and
         // only a miss in both stores is ENODATA.
         Some(Err(narf_filesystem::FsError::NotFound | narf_filesystem::FsError::NoData)) => {
-            if xattr_side_remove(&path, &name) {
-                ctx.set_return(SyscallReturn::ok(0));
-            } else {
-                ctx.set_return(SyscallReturn::ok(XE_NODATA as u64));
-            }
-            return;
+            let removed = xattr_side_remove(&path, &name);
+            ctx.set_return(SyscallReturn::ok(if removed { 0 } else { XE_NODATA as u64 }));
+            return removed;
         }
         Some(Err(error)) => {
             if let Some(errno) = xattr_errno(error) {
                 ctx.set_return(SyscallReturn::ok(errno as u64));
-                return;
+                return false;
             }
         }
         None => {}
@@ -12153,11 +12239,9 @@ fn xattr_remove_core(
         let mut g = XATTR_TABLE.lock();
         g.as_mut().map(|m| m.remove(&key).is_some())
     };
-    if removed == Some(true) {
-        ctx.set_return(SyscallReturn::ok(0));
-    } else {
-        ctx.set_return(SyscallReturn::ok(XE_NODATA as u64));
-    }
+    let removed = removed == Some(true);
+    ctx.set_return(SyscallReturn::ok(if removed { 0 } else { XE_NODATA as u64 }));
+    removed
 }
 
 // ── utime / utimes / futimesat / utimensat — real mtime updates ─────
@@ -12168,8 +12252,8 @@ fn xattr_remove_core(
 // scripts don't regress. tar -x, cp -p, and make's newer-than checks
 // are the consumers that need the real store.
 //
-// LINUX-GAP: that takes in FAT, FUSE and 9p, and devfs, sysfs and the other
-// kernel filesystems, which all keep the times they are given on Linux.
+// LINUX-GAP: that takes in devfs, sysfs and the other kernel filesystems, which
+// all keep the times they are given on Linux.
 
 /// Wall-clock now as ns since the epoch (the UTIME_NOW value).
 fn wall_now_ns() -> narf_filesystem::WallNs {
@@ -12187,20 +12271,22 @@ pub(crate) const UTIME_NOW: i64 = 0x3FFF_FFFF;
 pub(crate) const UTIME_OMIT: i64 = 0x3FFF_FFFE;
 
 /// What [`utimes_request`] makes of a [`UtimesSpec`].
-type UtimesRequest = (
-    Option<narf_filesystem::WallNs>,
-    Option<narf_filesystem::WallNs>,
-    bool,
-);
+type UtimesRequest = (narf_filesystem::NewTimes, bool);
 
-/// `fs/utimes.c::vfs_utimes`' reading of the times: `(atime, mtime,
-/// touch)`, with `None` for an omitted slot. `touch` is Linux's ATTR_TOUCH
+/// `fs/utimes.c::vfs_utimes`' reading of the times, and whether it is a
+/// `touch`. That is Linux's ATTR_TOUCH
 /// — times NULL, or both UTIME_NOW — which is the only form a non-owner
 /// with write permission may use. Returns a negative errno.
 fn utimes_request(times: UtimesSpec) -> Result<UtimesRequest, i64> {
     let now = wall_now_ns();
+    let touch = narf_filesystem::NewTimes {
+        atime_ns: Some(now),
+        mtime_ns: Some(now),
+        atime_now: true,
+        mtime_now: true,
+    };
     let Some(t) = times else {
-        return Ok((Some(now), Some(now), true));
+        return Ok((touch, true));
     };
     // `nsec_valid`: UTIME_NOW / UTIME_OMIT, or 0..=999_999_999.
     let nsec_valid = |n: i64| n == UTIME_NOW || n == UTIME_OMIT || (0..1_000_000_000).contains(&n);
@@ -12210,14 +12296,20 @@ fn utimes_request(times: UtimesSpec) -> Result<UtimesRequest, i64> {
     // "if (times && times[0].tv_nsec == UTIME_NOW && times[1].tv_nsec ==
     // UTIME_NOW) times = NULL;"
     if t[0].1 == UTIME_NOW && t[1].1 == UTIME_NOW {
-        return Ok((Some(now), Some(now), true));
+        return Ok((touch, true));
     }
     let slot = |(sec, nsec): (i64, i64)| match nsec {
         UTIME_OMIT => None,
         UTIME_NOW => Some(now),
         n => Some(narf_filesystem::wall_ns(sec, n as u32)),
     };
-    Ok((slot(t[0]), slot(t[1]), false))
+    let times = narf_filesystem::NewTimes {
+        atime_ns: slot(t[0]),
+        mtime_ns: slot(t[1]),
+        atime_now: t[0].1 == UTIME_NOW,
+        mtime_now: t[1].1 == UTIME_NOW,
+    };
+    Ok((times, false))
 }
 
 /// `fs/attr.c::may_setattr` + `setattr_prepare` for a timestamp change.
@@ -12251,7 +12343,13 @@ fn utimes_permission(target: &XattrTarget, touch: bool, task: u64) -> Result<(),
         if narf_filesystem::has_unmapped_id((uid, gid)) {
             return Err(-EOVERFLOW);
         }
-        return if forced || inode_owner_or_capable(task, uid, gid) {
+        // `fat_allow_set_time`: with `allow_utime`, those who do not own the
+        // file may do this as well.
+        let mut others = target.allow_utime();
+        if others != 0 && accessor_for_inode(task, uid, gid).in_group(gid) {
+            others >>= 3;
+        }
+        return if forced || inode_owner_or_capable(task, uid, gid) || others & 0o2 != 0 {
             Ok(())
         } else {
             Err(-EPERM)
@@ -12328,7 +12426,7 @@ pub(crate) fn do_utimes(
             .flatten()
         };
         match file {
-            Some(file) => utimes_fd(ctx, task, dfd as u32, file, times),
+            Some(file) => utimes_fd(ctx, task, file, times),
             None => ctx.set_return(errno_ret(EBADF)),
         }
         return;
@@ -12362,7 +12460,7 @@ pub(crate) fn do_utimes(
             })
             .flatten();
             match file {
-                Some(file) => utimes_fd(ctx, task, dfd as u32, file, times),
+                Some(file) => utimes_fd(ctx, task, file, times),
                 None => ctx.set_return(errno_ret(EBADF)),
             }
             return;
@@ -12405,7 +12503,7 @@ pub(crate) fn do_utimes(
             return;
         }
     }
-    let (atime, mtime, touch) = match utimes_request(times) {
+    let (new_times, touch) = match utimes_request(times) {
         Ok(req) => req,
         Err(errno) => {
             ctx.set_return(SyscallReturn::ok(errno as u64));
@@ -12417,7 +12515,6 @@ pub(crate) fn do_utimes(
         ctx.set_return(SyscallReturn::ok(errno as u64));
         return;
     }
-    let mut is_dir = false;
     if let Some(target) = target.as_ref() {
         // A pipe or a socket, which a `/proc` link led to: see `utimes_fd`.
         let modelled = open_file_at(&path).is_none_or(|(file, _)| has_modelled_owner(&*file));
@@ -12427,17 +12524,12 @@ pub(crate) fn do_utimes(
                 return;
             }
         }
-        if let Err(errno) = target.set_times(atime, mtime) {
+        if let Err(errno) = target.set_times(new_times) {
             ctx.set_return(errno_ret(errno));
             return;
         }
-        is_dir = match target {
-            XattrTarget::File(file) => file.as_dir().is_some(),
-            XattrTarget::Dir(_) => true,
-        };
     }
-    // inotify: a successful timestamp change is IN_ATTRIB on the path.
-    crate::mqueue::notify_attrib(&path, is_dir);
+    crate::fsnotify::hooks::changed(&path, utimes_event(new_times));
     ctx.set_return(SyscallReturn::ok(0));
 }
 
@@ -12453,18 +12545,29 @@ fn has_modelled_owner(ops: &dyn narf_filesystem::FileOps) -> bool {
         )
 }
 
+/// `fsnotify_change` for a change of the times: of both it is `utimes(2)`, and of
+/// one what else changes that.
+fn utimes_event(times: narf_filesystem::NewTimes) -> u32 {
+    use crate::fsnotify::bits;
+    match (times.atime_ns.is_some(), times.mtime_ns.is_some()) {
+        (true, true) => bits::ATTRIB,
+        (true, false) => bits::ACCESS,
+        (false, true) => bits::MODIFY,
+        (false, false) => 0,
+    }
+}
+
 /// `vfs_utimes` on the file behind a descriptor.
 fn utimes_fd(
     ctx: &mut dyn TrapContext,
     task: u64,
-    fd: u32,
     (ops, description): (
         alloc::sync::Arc<dyn narf_filesystem::FileOps>,
         alloc::sync::Arc<fd::OpenFileDescription>,
     ),
     times: UtimesSpec,
 ) {
-    let (atime, mtime, touch) = match utimes_request(times) {
+    let (new_times, touch) = match utimes_request(times) {
         Ok(req) => req,
         Err(errno) => {
             ctx.set_return(SyscallReturn::ok(errno as u64));
@@ -12483,12 +12586,12 @@ fn utimes_fd(
             return;
         }
     }
-    if let Err(errno) = target.set_times(atime, mtime) {
+    if let Err(errno) = target.set_times(new_times) {
         ctx.set_return(errno_ret(errno));
         return;
     }
-    // inotify: a timestamp change is IN_ATTRIB on the fd's file.
-    crate::mqueue::notify_attrib_fd(task, fd, &*ops);
+    let event = utimes_event(new_times);
+    crate::fsnotify::hooks::changed_file(&description, &*ops, event);
     ctx.set_return(SyscallReturn::ok(0));
 }
 
@@ -13764,6 +13867,22 @@ fn task_policy(task: u64) -> StoredPolicy {
         .unwrap_or(StoredPolicy::DEFAULT)
 }
 
+/// The nodes that an `MPOL_BIND` policy of `task` itself keeps it to; `None` without
+/// such a policy (`mempolicy_in_oom_domain`).
+pub(crate) fn bound_nodes(task: u64) -> Option<u64> {
+    if !custom_mempolicy_possible() {
+        return None;
+    }
+    let policy = task_policy(task);
+    (policy.mode & !MPOL_MODE_FLAGS == narf_memory::MPOL_BIND)
+        .then(|| mpol_effective_nodemask(policy, online_mems_allowed(task)))
+}
+
+/// The nodes that the cpuset of `task` gives it (`cpuset_mems_allowed`).
+pub(crate) fn cpuset_nodes(task: u64) -> u64 {
+    narf_scheduler::task_mems_allowed(task)
+}
+
 /// The node a `FUTEX2_MPOL` futex hashes to, or `FUTEX_NO_NODE` (-1).
 ///
 /// `kernel/futex/core.c::__futex_key_to_node`. Note what this deliberately
@@ -14542,6 +14661,11 @@ fn transfer_iovecs_at(
     // vector at MAX_RW_COUNT, but a SINGLE iovec may still be far larger than
     // NARF's 16-MiB copy limit, so each one is transferred a chunk at a time.
     const CHUNK: usize = 64 * 1024;
+    if is_write {
+        endpoint.may_write(Some(pos), count)?;
+    } else {
+        endpoint.may_read(Some(pos), count)?;
+    }
     let mut off = pos;
     let mut total = 0usize;
     // RLIMIT_FSIZE, against where the write goes. The limit bounds the whole
@@ -14559,6 +14683,7 @@ fn transfer_iovecs_at(
         count
     };
     let start = off;
+    direct_io_check(endpoint, off, iovecs)?;
     let mut pending: alloc::vec::Vec<ImportedRwIovec> = alloc::vec::Vec::new();
     let mut staged = 0usize;
     'stage: for iovec in iovecs {
@@ -14677,8 +14802,13 @@ fn transfer_iovecs_at(
 
     if !is_write {
         endpoint.description.accessed(&*endpoint.ops);
-    } else if total != 0 {
-        crate::mqueue::notify_modify_description(&endpoint.description, &*endpoint.ops);
+    }
+    if total != 0 {
+        if is_write {
+            endpoint.modified();
+        } else {
+            endpoint.accessed();
+        }
     }
     Ok((start, total))
 }
@@ -18363,6 +18493,8 @@ pub fn wait_init() {
         narf_scheduler::sleep_pumps::register(|| {
             narf_console::klog::flush_kmsg_wakeups();
             narf_console::flush_vt_text_wakeups();
+            // Echo is written under the line discipline's lock, and drawn here.
+            narf_console::draw_pending_vt();
         });
     }
     // The orderly power-off (power button with no logind, thermal trip)
@@ -18528,7 +18660,7 @@ pub(crate) fn cgroup_post_fork(
     child_tgid: u64,
     fork: Option<narf_filesystem::cgroupfs::Fork>,
 ) {
-    narf_filesystem::cgroupfs::post_fork(child_tid, child_tgid);
+    narf_filesystem::cgroupfs::post_fork(child_tid);
     if narf_filesystem::cgroupfs::thread_frozen(child_tid, child_tgid) {
         crate::jobctl::set_cgroup_freeze(child_task, true);
     }
@@ -22440,7 +22572,7 @@ pub(crate) fn gid_from_user(task: u64, gid: u32) -> Option<u32> {
     }
 }
 
-fn uid_to_user(task: u64, uid: u32) -> u32 {
+pub(crate) fn uid_to_user(task: u64, uid: u32) -> u32 {
     #[cfg(feature = "container")]
     {
         crate::namespaces::current_user_ns(task)
@@ -23327,8 +23459,60 @@ fn served_dir(file: &dyn narf_filesystem::FileOps) -> Option<Arc<dyn narf_filesy
         .filter(|dir| dir.mode_check() != narf_filesystem::ModeCheck::Vfs)
 }
 
-/// `fuse_update_get_attr` ahead of a look at the attributes of a directory: the
-/// ones that it shows may have expired.
+/// What a stat asks for: `STATX_*` bits, and how up to date.
+#[derive(Copy, Clone)]
+struct StatRequest {
+    mask: u32,
+    sync: narf_filesystem::StatSync,
+}
+
+impl StatRequest {
+    /// As stat(2).
+    const STAT: Self = Self {
+        mask: narf_filesystem::STATX_BASIC_STATS,
+        sync: narf_filesystem::StatSync::AsStat,
+    };
+
+    /// As `flags` with the bits of `AT_STATX_SYNC_TYPE` say.
+    fn new(mask: u32, flags: u32) -> Self {
+        const AT_STATX_FORCE_SYNC: u32 = 0x2000;
+        const AT_STATX_DONT_SYNC: u32 = 0x4000;
+        let sync = if flags & AT_STATX_FORCE_SYNC != 0 {
+            narf_filesystem::StatSync::Force
+        } else if flags & AT_STATX_DONT_SYNC != 0 {
+            narf_filesystem::StatSync::Dont
+        } else {
+            narf_filesystem::StatSync::AsStat
+        };
+        Self { mask, sync }
+    }
+}
+
+/// `->getattr` as far as it asks a server what a file is now.
+fn update_attributes(
+    file: &dyn narf_filesystem::FileOps,
+    request: StatRequest,
+) -> Result<(), narf_filesystem::FsError> {
+    if !file.attrs_due(request.mask, request.sync) {
+        return Ok(());
+    }
+    poll_blocking(file.refresh_attrs()).unwrap_or(Err(narf_filesystem::FsError::Io(
+        narf_block::BlockError::IOError,
+    )))
+}
+
+/// `vfs_getattr` of an open file, ahead of a look at what it shows:
+/// `fuse_getattr` can refuse the caller, or fetch it. The error is a positive
+/// errno.
+fn getattr(file: &dyn narf_filesystem::FileOps, request: StatRequest) -> Result<(), i64> {
+    if !file.admits_caller() {
+        return Err(EACCES);
+    }
+    update_attributes(file, request).map_err(copy_fs_errno)
+}
+
+/// `fuse_update_get_attr` ahead of a look at the owners and the mode of a
+/// directory: the ones that it shows may have expired.
 fn update_dir_attributes(
     dir: &dyn narf_filesystem::DirOps,
 ) -> Result<(), narf_filesystem::FsError> {
@@ -23366,7 +23550,7 @@ fn dir_attr_permission(dir: &dyn narf_filesystem::DirOps) -> Result<(), i64> {
 fn fresh_attr_permission(file: &dyn narf_filesystem::FileOps) -> Result<(), i64> {
     match file.as_dir() {
         Some(dir) => dir_fresh_attr_permission(&*dir),
-        None => attr_permission(file),
+        None => getattr(file, StatRequest::STAT),
     }
 }
 

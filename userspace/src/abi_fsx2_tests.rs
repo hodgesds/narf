@@ -946,7 +946,7 @@ kernel_test_in!("syscall_abi", smoke_abi_fsx2_name_to_handle_at_efault_neg);
 
 // ── open_by_handle_at: EINVAL on zero handle_bytes (right type) ───────
 //
-// htype matches NARF_HANDLE_TYPE, but handle_bytes == 0 → -EINVAL. The
+// htype is one that name_to_handle_at gives, but handle_bytes == 0 → -EINVAL. The
 // first file pins ESTALE (wrong type) and the success path, not this branch.
 // The correct handle type is whatever name_to_handle_at stamps, so we mint a
 // real header first then zero its handle_bytes field.
@@ -4513,7 +4513,8 @@ fn smoke_abi_fsx2_mount_listings_drop_an_orphaned_old_root() -> TestResult {
             let handle = narf_capabilities::Cap::<
                 narf_filesystem::MountPoint,
                 narf_capabilities::Write,
-            >::bootstrap();
+            >::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
             let _ = registry().unmount(&handle, path);
         };
         root_mount_points(&["/abi-pvo-new"]);

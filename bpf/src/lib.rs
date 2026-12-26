@@ -40,8 +40,11 @@ pub mod attach;
 pub mod attach_xdp;
 #[cfg(feature = "bench")]
 pub mod bench;
+mod creator;
+pub mod devmap;
 pub mod domain;
 pub mod idreg;
+pub mod inflight;
 pub mod interp;
 pub mod jit_glue;
 pub mod kfunc;
@@ -49,12 +52,17 @@ pub mod kfuncs;
 pub mod link;
 pub mod map;
 pub mod mem;
+pub mod nmi;
+pub mod perf;
+pub mod perf_array;
 pub mod prog;
 pub mod provisional;
 pub mod ringbuf;
 pub mod sockmap;
+pub mod stackmap;
 pub mod stats;
 pub mod types;
+mod vmslot;
 pub mod xdp_stage;
 
 #[cfg(feature = "kernel-test")]

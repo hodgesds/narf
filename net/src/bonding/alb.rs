@@ -28,7 +28,7 @@ use super::{
     ad, arp, hash, valid_ether_addr, BondDev, BondParams, BondState, Slave, BOND_LINK_UP,
     BOND_MODE_ALB, BOND_MODE_TLB, EADDRNOTAVAIL, EOPNOTSUPP, NET_ADDR_STOLEN,
 };
-use crate::iface;
+use crate::iface::{self, DevUid};
 use crate::netdev_adj;
 use crate::pkt::{self, ArpPacket, ARP_OP_REPLY, ARP_OP_REQUEST, ARP_PAYLOAD_LEN, ETH_HDR_LEN};
 use crate::rtnl::rtnl_trylock;
@@ -56,8 +56,7 @@ const MAC_V6_ALLMCAST: [u8; 6] = [0x33, 0x33, 0, 0, 0, 1];
 /// entries of a slave.
 #[derive(Clone, Copy, Debug, Default)]
 struct TlbClient {
-    /// The slave's ifindex, 0 for none.
-    tx_slave: u32,
+    tx_slave: DevUid,
     tx_bytes: u64,
     /// Bytes per second in the last balance interval.
     load_history: u64,
@@ -74,7 +73,7 @@ struct RlbClient {
     assigned: bool,
     /// Need to tell the client.
     ntt: bool,
-    slave: u32,
+    slave: DevUid,
     vlan_tci: u16,
 }
 
@@ -93,7 +92,7 @@ pub(super) struct Alb {
     /// last.
     used: Vec<u8>,
     rx_ntt: bool,
-    rx_slave: u32,
+    rx_slave: DevUid,
     /// The active slave takes the frames for a disabled one's address.
     pub(super) primary_is_promisc: bool,
     promisc_timeout: u32,
@@ -105,7 +104,7 @@ pub(super) struct Alb {
 /// What the tables need to know of a slave's device, looked up before the
 /// state lock is taken.
 struct SlaveDev {
-    ifindex: u32,
+    uid: DevUid,
     mac: [u8; 6],
     up: bool,
 }
@@ -113,47 +112,41 @@ struct SlaveDev {
 /// The slaves' devices, in the order of the bond's list.
 struct SlaveDevs {
     devs: Vec<SlaveDev>,
-    /// Where each is in `devs`, in the order of the ifindexes.
-    numbers: Vec<(u32, usize)>,
+    /// Where each is in `devs`, in the order of the uids.
+    numbers: Vec<(DevUid, usize)>,
 }
 
 impl SlaveDevs {
-    fn get(&self, ifindex: u32) -> Option<&SlaveDev> {
-        let at = self.numbers.binary_search_by_key(&ifindex, |(i, _)| *i);
+    fn get(&self, uid: DevUid) -> Option<&SlaveDev> {
+        let at = self.numbers.binary_search_by_key(&uid, |(i, _)| *i);
         Some(&self.devs[self.numbers[at.ok()?].1])
     }
 
-    fn mac_of(&self, ifindex: u32) -> Option<[u8; 6]> {
-        self.get(ifindex).map(|d| d.mac)
+    fn mac_of(&self, uid: DevUid) -> Option<[u8; 6]> {
+        self.get(uid).map(|d| d.mac)
     }
 
     /// `bond_slave_has_mac`: the slave whose device has address `mac`.
-    fn with_mac(&self, mac: [u8; 6]) -> Option<u32> {
-        self.devs.iter().find(|d| d.mac == mac).map(|d| d.ifindex)
+    fn with_mac(&self, mac: [u8; 6]) -> Option<DevUid> {
+        self.devs.iter().find(|d| d.mac == mac).map(|d| d.uid)
     }
 }
 
 fn slave_devs(bond: &BondDev) -> SlaveDevs {
-    let all: Vec<u32> = bond
-        .state
-        .lock()
-        .slaves
-        .iter()
-        .map(|sl| sl.ifindex)
-        .collect();
+    let all: Vec<DevUid> = bond.state.lock().slaves.iter().map(|sl| sl.uid).collect();
     let devs: Vec<SlaveDev> = all
         .into_iter()
-        .filter_map(iface::lookup_ifindex)
+        .filter_map(iface::lookup_uid)
         .map(|dev| SlaveDev {
-            ifindex: dev.ifindex,
+            uid: dev.uid,
             mac: dev.mac,
             up: slave_dev_is_up(&dev),
         })
         .collect();
-    let mut numbers: Vec<(u32, usize)> = devs
+    let mut numbers: Vec<(DevUid, usize)> = devs
         .iter()
         .enumerate()
-        .map(|(at, dev)| (dev.ifindex, at))
+        .map(|(at, dev)| (dev.uid, at))
         .collect();
     numbers.sort_unstable();
     SlaveDevs { devs, numbers }
@@ -161,13 +154,13 @@ fn slave_devs(bond: &BondDev) -> SlaveDevs {
 
 /// `bond_slave_can_tx`.
 fn can_tx(slave: &Slave, devs: &SlaveDevs) -> bool {
-    !slave.backup && slave.link == BOND_LINK_UP && devs.get(slave.ifindex).is_some_and(|dev| dev.up)
+    !slave.backup && slave.link == BOND_LINK_UP && devs.get(slave.uid).is_some_and(|dev| dev.up)
 }
 
-fn slave_can_tx(bond: &BondDev, ifindex: u32) -> bool {
+fn slave_can_tx(bond: &BondDev, uid: DevUid) -> bool {
     let devs = slave_devs(bond);
     let s = bond.state.lock();
-    s.slave(ifindex).is_some_and(|sl| can_tx(sl, &devs))
+    s.slave(uid).is_some_and(|sl| can_tx(sl, &devs))
 }
 
 /// `_simple_hash`.
@@ -176,11 +169,11 @@ fn simple_hash(bytes: &[u8]) -> usize {
 }
 
 /// Frames to send, each on its slave.
-type Frames = Vec<(u32, Vec<u8>)>;
+type Frames = Vec<(DevUid, Vec<u8>)>;
 
 fn send_all(frames: &Frames) {
-    for (ifindex, frame) in frames {
-        ad::send(*ifindex, frame);
+    for (uid, frame) in frames {
+        ad::send(*uid, frame);
     }
 }
 
@@ -194,16 +187,16 @@ impl TlbClient {
             self.load_history = 1 + self.tx_bytes / REBALANCE_INTERVAL;
             self.tx_bytes = 0;
         }
-        self.tx_slave = 0;
+        self.tx_slave = DevUid::NONE;
     }
 }
 
 /// `tlb_clear_slave`: the slave's entries are free again.
-fn tlb_clear_slave(s: &mut BondState, ifindex: u32, save_load: bool) {
-    for entry in s.alb.tx.iter_mut().filter(|e| e.tx_slave == ifindex) {
+fn tlb_clear_slave(s: &mut BondState, uid: DevUid, save_load: bool) {
+    for entry in s.alb.tx.iter_mut().filter(|e| e.tx_slave == uid) {
         entry.free(save_load);
     }
-    if let Some(sl) = s.slave_mut(ifindex) {
+    if let Some(sl) = s.slave_mut(uid) {
         sl.tlb_load = 0;
     }
 }
@@ -211,21 +204,21 @@ fn tlb_clear_slave(s: &mut BondState, ifindex: u32, save_load: bool) {
 /// `tlb_get_least_loaded_slave`: the slave with the largest gap between its
 /// speed and its load (`compute_gap`). An unknown speed counts as the
 /// highest, `SPEED_UNKNOWN` read as unsigned.
-fn least_loaded_slave(s: &BondState, devs: &SlaveDevs) -> u32 {
-    let mut best: Option<(i64, u32)> = None;
+fn least_loaded_slave(s: &BondState, devs: &SlaveDevs) -> DevUid {
+    let mut best: Option<(i64, DevUid)> = None;
     for sl in s.slaves.iter().filter(|sl| can_tx(sl, devs)) {
         let speed = i64::from(sl.speed.unwrap_or(u32::MAX));
         let gap = (speed << 20).wrapping_sub((sl.tlb_load as i64).wrapping_shl(3));
         if best.is_none_or(|(max_gap, _)| max_gap < gap) {
-            best = Some((gap, sl.ifindex));
+            best = Some((gap, sl.uid));
         }
     }
-    best.map_or(0, |(_, ifindex)| ifindex)
+    best.map_or(DevUid::NONE, |(_, uid)| uid)
 }
 
 /// `tlb_choose_channel`: the slave of entry `index`, chosen now if it has
-/// none; 0 when no slave can send.
-fn tlb_choose_channel(bond: &BondDev, index: usize, len: usize) -> u32 {
+/// none; [`DevUid::NONE`] when no slave can send.
+fn tlb_choose_channel(bond: &BondDev, index: usize, len: usize) -> DevUid {
     let count = |entry: &mut TlbClient| {
         entry.tx_bytes = entry.tx_bytes.saturating_add(len as u64);
         entry.tx_slave
@@ -233,9 +226,9 @@ fn tlb_choose_channel(bond: &BondDev, index: usize, len: usize) -> u32 {
     {
         let mut s = bond.state.lock();
         match s.alb.tx.get_mut(index) {
-            Some(entry) if entry.tx_slave != 0 => return count(entry),
+            Some(entry) if entry.tx_slave != DevUid::NONE => return count(entry),
             Some(_) => {}
-            None => return 0,
+            None => return DevUid::NONE,
         }
     }
     let devs = slave_devs(bond);
@@ -243,15 +236,15 @@ fn tlb_choose_channel(bond: &BondDev, index: usize, len: usize) -> u32 {
     let s = &mut *guard;
     let chosen = least_loaded_slave(s, &devs);
     let Some(entry) = s.alb.tx.get_mut(index) else {
-        return 0;
+        return DevUid::NONE;
     };
-    if entry.tx_slave == 0 {
-        if chosen == 0 {
-            return 0;
+    if entry.tx_slave == DevUid::NONE {
+        if chosen == DevUid::NONE {
+            return DevUid::NONE;
         }
         entry.tx_slave = chosen;
         let load = entry.load_history;
-        if let Some(sl) = s.slaves.iter_mut().find(|sl| sl.ifindex == chosen) {
+        if let Some(sl) = s.slaves.iter_mut().find(|sl| sl.uid == chosen) {
             sl.tlb_load = sl.tlb_load.saturating_add(load);
         }
     }
@@ -260,7 +253,7 @@ fn tlb_choose_channel(bond: &BondDev, index: usize, len: usize) -> u32 {
 
 /// The slave for a frame that may be balanced: by entry `index`, or by the
 /// transmit hash over the usable slaves with `tlb_dynamic_lb` 0.
-fn balanced(bond: &BondDev, frame: &[u8], meta: &crate::TxMeta, index: Option<usize>) -> u32 {
+fn balanced(bond: &BondDev, frame: &[u8], meta: &crate::TxMeta, index: Option<usize>) -> DevUid {
     let (dynamic, policy) = {
         let s = bond.state.lock();
         (s.params.tlb_dynamic_lb != 0, s.params.xmit_policy)
@@ -274,7 +267,7 @@ fn balanced(bond: &BondDev, frame: &[u8], meta: &crate::TxMeta, index: Option<us
     }
     let s = bond.state.lock();
     let count = s.usable.len().max(1);
-    s.usable.get(hash % count).copied().unwrap_or(0)
+    s.usable.get(hash % count).copied().unwrap_or(DevUid::NONE)
 }
 
 /// `alb_determine_nd`: a neighbour solicitation or advertisement, or a
@@ -287,11 +280,11 @@ fn determine_nd(packet: &[u8]) -> bool {
     }
 }
 
-/// A slave for a frame, 0 for the active one, and the sender's hardware
+/// A slave for a frame, [`DevUid::NONE`] for the active one, and the sender's hardware
 /// address an ARP message must name instead of its own.
 #[derive(Clone, Copy, Default)]
 struct Channel {
-    slave: u32,
+    slave: DevUid,
     arp_source: Option<[u8; 6]>,
 }
 
@@ -306,7 +299,7 @@ fn tlb_slave_get(bond: &BondDev, frame: &[u8], meta: &crate::TxMeta) -> Channel 
     let slave = if ip && frame[0] & 1 == 0 {
         balanced(bond, frame, meta, None)
     } else {
-        0
+        DevUid::NONE
     };
     Channel {
         slave,
@@ -339,7 +332,9 @@ fn alb_slave_get(bond: &BondDev, frame: &[u8], meta: &crate::TxMeta) -> Channel 
         _ => None,
     };
     Channel {
-        slave: index.map_or(0, |index| balanced(bond, frame, meta, Some(index))),
+        slave: index.map_or(DevUid::NONE, |index| {
+            balanced(bond, frame, meta, Some(index))
+        }),
         arp_source: None,
     }
 }
@@ -363,7 +358,7 @@ pub(super) fn choose(
         let mut guard = bond.state.lock();
         let s = &mut *guard;
         let mut slave = channel.slave;
-        if slave == 0 {
+        if slave == DevUid::NONE {
             // "unbalanced or unassigned, send through primary"
             slave = s.curr_active;
             if s.params.tlb_dynamic_lb != 0 {
@@ -373,10 +368,10 @@ pub(super) fn choose(
         let usable = |sl: &Slave| !sl.backup && sl.link == BOND_LINK_UP;
         (slave, s.curr_active, s.slave(slave).is_some_and(usable))
     };
-    let dev = iface::lookup_ifindex(slave).filter(|dev| usable && slave_dev_is_up(dev));
+    let dev = iface::lookup_uid(slave).filter(|dev| usable && slave_dev_is_up(dev));
     let Some(dev) = dev else {
         let mut s = bond.state.lock();
-        if slave != 0 && s.params.tlb_dynamic_lb != 0 {
+        if slave != DevUid::NONE && s.params.tlb_dynamic_lb != 0 {
             tlb_clear_slave(&mut s, slave, false);
         }
         return None;
@@ -399,26 +394,26 @@ pub(super) fn choose(
 
 /// The slaves [`next_rx_slave`] chooses from, those that can send, in the
 /// bond's order and with their speeds.
-fn rx_slaves(s: &BondState, devs: &SlaveDevs) -> Vec<(u32, u32)> {
+fn rx_slaves(s: &BondState, devs: &SlaveDevs) -> Vec<(DevUid, u32)> {
     s.slaves
         .iter()
         .filter(|sl| can_tx(sl, devs))
-        .map(|sl| (sl.ifindex, sl.speed.unwrap_or(u32::MAX)))
+        .map(|sl| (sl.uid, sl.speed.unwrap_or(u32::MAX)))
         .collect()
 }
 
 /// `rlb_next_rx_slave`: the next slave in turn behind `rx_slave`, a faster one
-/// first. 0 for none.
-fn next_rx_slave(slaves: &[(u32, u32)], rx_slave: &mut u32) -> u32 {
-    let mut before: Option<(u32, u32)> = None;
-    let mut next: Option<(u32, u32)> = None;
+/// first. [`DevUid::NONE`] for none.
+fn next_rx_slave(slaves: &[(DevUid, u32)], rx_slave: &mut DevUid) -> DevUid {
+    let mut before: Option<(DevUid, u32)> = None;
+    let mut next: Option<(DevUid, u32)> = None;
     let mut found = false;
-    for (ifindex, speed) in slaves {
+    for (uid, speed) in slaves {
         let best = if found { &mut next } else { &mut before };
         if best.is_none_or(|(_, most)| most < *speed) {
-            *best = Some((*ifindex, *speed));
+            *best = Some((*uid, *speed));
         }
-        found |= *ifindex == *rx_slave;
+        found |= *uid == *rx_slave;
     }
     // "we didn't find anything after the current or we have something better
     // before and up to the current slave"
@@ -427,8 +422,8 @@ fn next_rx_slave(slaves: &[(u32, u32)], rx_slave: &mut u32) -> u32 {
         (Some(next), _) => Some(next),
         (None, before) => before,
     };
-    let chosen = chosen.map_or(0, |(ifindex, _)| ifindex);
-    if chosen != 0 {
+    let chosen = chosen.map_or(DevUid::NONE, |(uid, _)| uid);
+    if chosen != DevUid::NONE {
         *rx_slave = chosen;
     }
     chosen
@@ -469,11 +464,11 @@ fn rlb_choose_channel(
     arp: &ArpPacket,
     vlan_tag: Option<u16>,
     frames: &mut Frames,
-) -> u32 {
+) -> DevUid {
     let index = simple_hash(&arp.tpa);
     let active = s.curr_active;
     let Some(client) = s.alb.rx.get_mut(index) else {
-        return 0;
+        return DevUid::NONE;
     };
     // A reply names the client; a request leaves its address open until the
     // answer comes.
@@ -485,10 +480,10 @@ fn rlb_choose_channel(
                 client.mac_dst = mac_dst;
             }
             client.mac_src = arp.sha;
-            if client.slave != 0 {
+            if client.slave != DevUid::NONE {
                 return client.slave;
             }
-        } else if active != 0 && client.slave != active {
+        } else if active != DevUid::NONE && client.slave != active {
             // "move the old client to primary (curr_active_slave) so that the
             // new client can be assigned to this entry"
             client.slave = active;
@@ -497,8 +492,8 @@ fn rlb_choose_channel(
     }
     let slaves = rx_slaves(s, devs);
     let assigned = next_rx_slave(&slaves, &mut s.alb.rx_slave);
-    if assigned == 0 {
-        return 0;
+    if assigned == DevUid::NONE {
+        return DevUid::NONE;
     }
     let ntt = valid_ether_addr(&mac_dst);
     let client = &mut s.alb.rx[index];
@@ -613,7 +608,7 @@ pub(super) fn rlb_arp_recv(bond: &BondDev, frame: &[u8]) {
 /// `rlb_init_table_entry_dst`.
 fn rlb_free(client: &mut RlbClient) {
     client.assigned = false;
-    client.slave = 0;
+    client.slave = DevUid::NONE;
     client.vlan_tci = 0;
 }
 
@@ -638,7 +633,7 @@ pub(super) fn clear_vlan(bond: &BondDev, vid: u16) {
 
 /// `rlb_clear_slave`: the clients of a slave that goes, or lost its link, get
 /// another one, and the switch learns that slave's address on the active one.
-fn rlb_clear_slave(bond: &BondDev, ifindex: u32) {
+fn rlb_clear_slave(bond: &BondDev, uid: DevUid) {
     let devs = slave_devs(bond);
     let is_active = {
         let mut guard = bond.state.lock();
@@ -646,22 +641,22 @@ fn rlb_clear_slave(bond: &BondDev, ifindex: u32) {
         let slaves = rx_slaves(s, &devs);
         for at in (0..s.alb.used.len()).rev() {
             let index = usize::from(s.alb.used[at]);
-            if s.alb.rx[index].slave != ifindex {
+            if s.alb.rx[index].slave != uid {
                 continue;
             }
             let assigned = next_rx_slave(&slaves, &mut s.alb.rx_slave);
             let client = &mut s.alb.rx[index];
             client.slave = assigned;
-            if assigned != 0 && valid_ether_addr(&client.mac_dst) {
+            if assigned != DevUid::NONE && valid_ether_addr(&client.mac_dst) {
                 client.ntt = true;
                 s.alb.rx_ntt = true;
                 s.alb.update_retry = RLB_UPDATE_RETRY;
             }
         }
-        s.curr_active == ifindex
+        s.curr_active == uid
     };
     if !is_active {
-        if let Some(dev) = iface::lookup_ifindex(ifindex) {
+        if let Some(dev) = iface::lookup_uid(uid) {
             rlb_teach_disabled_mac_on_primary(bond, dev.mac);
         }
     }
@@ -672,7 +667,7 @@ fn rlb_clear_slave(bond: &BondDev, ifindex: u32) {
 fn rlb_teach_disabled_mac_on_primary(bond: &BondDev, mac: [u8; 6]) {
     let active = {
         let mut s = bond.state.lock();
-        if s.curr_active == 0 {
+        if s.curr_active == DevUid::NONE {
             return;
         }
         s.alb.primary_is_promisc = true;
@@ -685,13 +680,13 @@ fn rlb_teach_disabled_mac_on_primary(bond: &BondDev, mac: [u8; 6]) {
 
 /// `rlb_req_update_slave_clients`: "The slave was assigned a new mac address
 /// - update the clients".
-fn rlb_req_update_slave_clients(bond: &BondDev, ifindex: u32) {
+fn rlb_req_update_slave_clients(bond: &BondDev, uid: DevUid) {
     let mut guard = bond.state.lock();
     let alb = &mut guard.alb;
     let mut ntt = false;
     for index in &alb.used {
         let client = &mut alb.rx[usize::from(*index)];
-        if client.slave == ifindex && valid_ether_addr(&client.mac_dst) {
+        if client.slave == uid && valid_ether_addr(&client.mac_dst) {
             client.ntt = true;
             ntt = true;
         }
@@ -713,7 +708,7 @@ fn rlb_tick(s: &mut BondState, devs: &SlaveDevs, frames: &mut Frames) {
             let index = usize::from(s.alb.used[at]);
             let assigned = next_rx_slave(&slaves, &mut s.alb.rx_slave);
             let client = &mut s.alb.rx[index];
-            if assigned != 0 && client.slave != assigned {
+            if assigned != DevUid::NONE && client.slave != assigned {
                 client.slave = assigned;
                 if client.mac_dst != [0; 6] {
                     client.ntt = true;
@@ -755,7 +750,7 @@ fn rlb_tick(s: &mut BondState, devs: &SlaveDevs, frames: &mut Frames) {
 /// the switch learns where it is; one more in each VLAN right above the bond,
 /// from that device's own address if it has one, and, unless `strict_match`,
 /// one from each MACVLAN device.
-fn send_learning_packets(bond: &BondDev, ifindex: u32, mac: [u8; 6], strict_match: bool) {
+fn send_learning_packets(bond: &BondDev, uid: DevUid, mac: [u8; 6], strict_match: bool) {
     let mut frames = Frames::new();
     // `alb_send_lp_vid`: ETH_P_LOOPBACK, ETH_ZLEN bytes.
     let mut push = |mac: [u8; 6], tag: Option<(u16, u16)>| {
@@ -768,11 +763,11 @@ fn send_learning_packets(bond: &BondDev, ifindex: u32, mac: [u8; 6], strict_matc
         }
         frame.extend_from_slice(&[0x90, 0x00]);
         frame.resize(frame.len() + 46, 0);
-        frames.push((ifindex, frame));
+        frames.push((uid, frame));
     };
     push(mac, None);
-    for upper in netdev_adj::netdev_upper_devs(bond.ifindex) {
-        let Some(dev) = iface::lookup_ifindex(upper) else {
+    for upper in netdev_adj::netdev_upper_devs(bond.uid) {
+        let Some(dev) = iface::lookup_uid(upper) else {
             continue;
         };
         if let Some((_, vid, proto, _)) = crate::vlan::vlan_dev_info(&dev.name) {
@@ -786,16 +781,16 @@ fn send_learning_packets(bond: &BondDev, ifindex: u32, mac: [u8; 6], strict_matc
     }
     if !strict_match {
         let mut macvlans: Vec<iface::NetIfaceSnapshot> = Vec::new();
-        let mut visit = |upper: u32| {
-            let dev = iface::lookup_ifindex(upper);
+        let mut visit = |upper: DevUid| {
+            let dev = iface::lookup_uid(upper);
             if let Some(dev) = dev.filter(|d| crate::macvlan::is_macvlan(&d.name)) {
                 macvlans.push(dev);
             }
             0
         };
-        netdev_adj::netdev_walk_all_upper_dev(bond.ifindex, &mut visit);
+        netdev_adj::netdev_walk_all_upper_dev(bond.uid, &mut visit);
         for dev in macvlans {
-            if let Some(tags) = arp::device_path(bond.ifindex, dev.ifindex, 0) {
+            if let Some(tags) = arp::device_path(bond.uid, dev.uid, 0) {
                 push(dev.mac, tags.first().copied());
             }
         }
@@ -830,9 +825,9 @@ fn set_slave_mac(mode: u8, name: &str, mac: [u8; 6]) -> Result<(), i32> {
 /// `alb_swap_mac_addr` and `alb_fasten_mac_swap`: two devices exchange their
 /// addresses, and the switch and the clients are told. `detached` is the
 /// first one when it just left the bond: its link's state then.
-fn swap_macs(bond: &BondDev, first: u32, second: u32, detached: Option<bool>) {
+fn swap_macs(bond: &BondDev, first: DevUid, second: DevUid, detached: Option<bool>) {
     let mode = bond.state.lock().params.mode;
-    let (Some(a), Some(b)) = (iface::lookup_ifindex(first), iface::lookup_ifindex(second)) else {
+    let (Some(a), Some(b)) = (iface::lookup_uid(first), iface::lookup_uid(second)) else {
         return;
     };
     let _ = set_slave_mac(mode, &a.name, b.mac);
@@ -845,11 +840,11 @@ fn swap_macs(bond: &BondDev, first: u32, second: u32, detached: Option<bool>) {
     let rlb = bond.state.lock().alb.rlb_enabled;
     let mut disabled = None;
     for (dev, can_tx) in [(&a, first_can_tx), (&b, second_can_tx)] {
-        let mac = iface::lookup_ifindex(dev.ifindex).map_or(dev.mac, |d| d.mac);
+        let mac = iface::lookup_uid(dev.uid).map_or(dev.mac, |d| d.mac);
         if can_tx {
-            send_learning_packets(bond, dev.ifindex, mac, false);
+            send_learning_packets(bond, dev.uid, mac, false);
             if rlb {
-                rlb_req_update_slave_clients(bond, dev.ifindex);
+                rlb_req_update_slave_clients(bond, dev.uid);
             }
         } else {
             disabled = Some(mac);
@@ -892,7 +887,7 @@ fn addr_collision_on_attach(
             let _ = set_slave_mac(mode, name, mac);
             Ok(())
         }
-        None if active != 0 || devs.with_mac(bond_mac).is_some() => Err(EFAULT),
+        None if active != DevUid::NONE || devs.with_mac(bond_mac).is_some() => Err(EFAULT),
         None => Ok(()),
     }
 }
@@ -923,37 +918,37 @@ fn order_rebalance(s: &mut BondState) {
 pub(super) fn deinit_slave(bond: &BondDev, slave: &Slave) {
     let devs = slave_devs(bond);
     let bond_mac = bond.dev().map(|d| d.mac);
-    let own = iface::lookup_ifindex(slave.ifindex).map(|d| d.mac);
+    let own = iface::lookup_uid(slave.uid).map(|d| d.mac);
     if own != Some(slave.perm_hwaddr) && bond_mac != Some(slave.perm_hwaddr) {
         if let Some(other) = devs.with_mac(slave.perm_hwaddr) {
             let link_up = slave.link == BOND_LINK_UP;
-            swap_macs(bond, slave.ifindex, other, Some(link_up));
+            swap_macs(bond, slave.uid, other, Some(link_up));
         }
     }
     let rlb = {
         let mut s = bond.state.lock();
-        tlb_clear_slave(&mut s, slave.ifindex, false);
-        s.alb.rx_slave = 0;
+        tlb_clear_slave(&mut s, slave.uid, false);
+        s.alb.rx_slave = DevUid::NONE;
         s.alb.rlb_enabled
     };
     if rlb {
-        rlb_clear_slave(bond, slave.ifindex);
+        rlb_clear_slave(bond, slave.uid);
     }
 }
 
 /// `bond_alb_handle_link_change`.
-pub(super) fn handle_link_change(bond: &BondDev, ifindex: u32, link_up: bool) {
+pub(super) fn handle_link_change(bond: &BondDev, uid: DevUid, link_up: bool) {
     let (rlb, nondyn) = {
         let mut s = bond.state.lock();
         if link_up {
             order_rebalance(&mut s);
         } else {
-            tlb_clear_slave(&mut s, ifindex, false);
+            tlb_clear_slave(&mut s, uid, false);
         }
         (s.alb.rlb_enabled, s.params.tlb_dynamic_lb == 0)
     };
     if rlb && !link_up {
-        rlb_clear_slave(bond, ifindex);
+        rlb_clear_slave(bond, uid);
     }
     if nondyn {
         bond_update_slave_arr(bond);
@@ -962,14 +957,14 @@ pub(super) fn handle_link_change(bond: &BondDev, ifindex: u32, link_up: bool) {
 
 /// `bond_alb_handle_active_change` once `new_active` is the active slave: it
 /// gets the bond's address, in exchange for its own.
-pub(super) fn handle_active_change(bond: &BondDev, new_active: u32, old_active: u32) {
-    if new_active == 0 {
+pub(super) fn handle_active_change(bond: &BondDev, new_active: DevUid, old_active: DevUid) {
+    if new_active == DevUid::NONE {
         return;
     }
     let Some(bond_mac) = bond.dev().map(|d| d.mac) else {
         return;
     };
-    let swap = if old_active != 0 {
+    let swap = if old_active != DevUid::NONE {
         Some(old_active)
     } else {
         slave_devs(bond).with_mac(bond_mac)
@@ -982,7 +977,7 @@ pub(super) fn handle_active_change(bond: &BondDev, new_active: u32, old_active: 
         tlb_clear_slave(&mut s, new_active, true);
         s.params.mode
     };
-    let Some(dev) = iface::lookup_ifindex(new_active) else {
+    let Some(dev) = iface::lookup_uid(new_active) else {
         return;
     };
     if mode == BOND_MODE_TLB {
@@ -1014,7 +1009,7 @@ pub(super) fn set_mac_address(bond: &BondDev, new: [u8; 6], old: [u8; 6]) -> Res
         // `alb_set_mac_address`: the hardware of every slave takes it.
         let devs = slave_devs(bond).devs;
         let set = |dev: &SlaveDev, mac: [u8; 6]| {
-            let Some(name) = iface::lookup_ifindex(dev.ifindex).map(|d| d.name) else {
+            let Some(name) = iface::lookup_uid(dev.uid).map(|d| d.name) else {
                 return Ok(());
             };
             let result = set_dev_mac(&name, mac);
@@ -1030,7 +1025,7 @@ pub(super) fn set_mac_address(bond: &BondDev, new: [u8; 6], old: [u8; 6]) -> Res
             }
         }
     }
-    let Some(dev) = iface::lookup_ifindex(active) else {
+    let Some(dev) = iface::lookup_uid(active) else {
         return Ok(());
     };
     match slave_devs(bond).with_mac(new) {
@@ -1087,7 +1082,7 @@ pub(super) fn no_tables() -> Tables {
 /// jiffies; `None` when the bond is closed or balances nothing.
 pub(super) fn bond_alb_monitor(bond: &Arc<BondDev>) -> Option<u64> {
     let next = Some(msecs_to_jiffies(ALB_TICK_MS).max(1));
-    let mut learn: Vec<(u32, bool)> = Vec::new();
+    let mut learn: Vec<(DevUid, bool)> = Vec::new();
     let promisc_over = {
         let mut guard = bond.state.lock();
         let s = &mut *guard;
@@ -1106,18 +1101,18 @@ pub(super) fn bond_alb_monitor(bond: &Arc<BondDev>) -> Option<u64> {
             // "If updating current_active, use all currently user mac
             // addresses (!strict_match). [...] In RLB mode, we always use
             // strict matches."
-            let strict = |sl: &Slave| sl.ifindex != s.curr_active || s.alb.rlb_enabled;
-            learn = s.slaves.iter().map(|sl| (sl.ifindex, strict(sl))).collect();
+            let strict = |sl: &Slave| sl.uid != s.curr_active || s.alb.rlb_enabled;
+            learn = s.slaves.iter().map(|sl| (sl.uid, strict(sl))).collect();
             s.alb.lp_counter = 0;
         }
         if s.alb.tx_rebalance_counter >= REBALANCE_TICKS {
             // `tlb_clear_slave` of every slave, in one pass.
-            for entry in s.alb.tx.iter_mut().filter(|e| e.tx_slave != 0) {
+            for entry in s.alb.tx.iter_mut().filter(|e| e.tx_slave != DevUid::NONE) {
                 entry.free(true);
             }
             for sl in &mut s.slaves {
                 sl.tlb_load = 0;
-                if sl.ifindex == s.curr_active {
+                if sl.uid == s.curr_active {
                     // `reset_unbalanced_load`.
                     let load = core::mem::take(&mut s.alb.unbalanced);
                     sl.tlb_load = load / REBALANCE_INTERVAL;
@@ -1130,9 +1125,9 @@ pub(super) fn bond_alb_monitor(bond: &Arc<BondDev>) -> Option<u64> {
             s.alb.promisc_timeout >= RLB_PROMISC_TIMEOUT
         }
     };
-    for (ifindex, strict) in learn {
-        if let Some(dev) = iface::lookup_ifindex(ifindex) {
-            send_learning_packets(bond, ifindex, dev.mac, strict);
+    for (uid, strict) in learn {
+        if let Some(dev) = iface::lookup_uid(uid) {
+            send_learning_packets(bond, uid, dev.mac, strict);
         }
     }
     if promisc_over {
@@ -1144,7 +1139,7 @@ pub(super) fn bond_alb_monitor(bond: &Arc<BondDev>) -> Option<u64> {
         {
             let mut s = bond.state.lock();
             s.alb.promisc_timeout = 0;
-            if s.curr_active != 0 {
+            if s.curr_active != DevUid::NONE {
                 s.alb.primary_is_promisc = false;
             }
         }

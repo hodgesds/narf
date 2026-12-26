@@ -180,7 +180,7 @@ pub(super) fn carrier(entry: &mut NetIfaceEntry, up: bool) {
 
 pub(super) fn invalidate(old: &NetIfaceSnapshot) {
     if old.link_layer == LinkLayer::Ieee80211Radiotap {
-        crate::raw_sock::netdev_unregister_moved(old.net_ns_id, old);
+        crate::raw_sock::netdev_unregister_moved(old.net_ns_id, old.ifindex, old);
     }
 }
 

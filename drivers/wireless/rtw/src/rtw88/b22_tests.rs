@@ -422,7 +422,8 @@ fn smoke_rtw8822be_n2bq_envelope_binds_board_and_refuses_unprovisioned() -> Test
         Source::Verified {
             bytes,
             signer,
-            cap: Cap::bootstrap(),
+            cap: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
         }
         .load(board)
     };
@@ -582,7 +583,7 @@ fn smoke_rtw8822be_n2bp_n2bs_records_bind_board_and_factory_limits() -> TestResu
     let calibration = match (calibration8822b::Source::Verified {
         bytes: b22_record(&board.request()),
         signer: Some([7; 32]),
-        cap: Cap::bootstrap(),
+        cap: Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
     })
     .load(board)
     {
@@ -606,7 +607,8 @@ fn smoke_rtw8822be_n2bp_n2bs_records_bind_board_and_factory_limits() -> TestResu
         Source::Verified {
             bytes,
             signer: Some([7; 32]),
-            cap: Cap::bootstrap(),
+            cap: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
         }
         .load(req.clone(), &factory, calibration.clone())
     };
@@ -676,7 +678,8 @@ fn smoke_rtw8822be_n2bp_n2bs_records_bind_board_and_factory_limits() -> TestResu
         StationSource::Verified {
             bytes,
             signer: Some([7; 32]),
-            cap: Cap::bootstrap(),
+            cap: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
         }
         .load(sreq.clone(), envelope.clone())
     };
@@ -778,7 +781,8 @@ fn b22_station_fixture_for(features: super::super::hardware::Features) -> Option
         calibration8822b::Source::Verified {
             bytes: b22_record(&board.request()),
             signer: Some([7; 32]),
-            cap: Cap::bootstrap(),
+            cap: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
         }
         .load(board)
         .ok()?,
@@ -795,7 +799,8 @@ fn b22_station_fixture_for(features: super::super::hardware::Features) -> Option
         Source::Verified {
             bytes: b22_power_record(&req),
             signer: Some([7; 32]),
-            cap: Cap::bootstrap(),
+            cap: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
         }
         .load(req.clone(), &factory, calibration)
         .ok()?,
@@ -826,7 +831,7 @@ fn b22_station_fixture_for(features: super::super::hardware::Features) -> Option
     let grant = StationSource::Verified {
         bytes: station,
         signer: Some([7; 32]),
-        cap: Cap::bootstrap(),
+        cap: Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
     }
     .load(sreq, envelope)
     .ok()?;
@@ -957,7 +962,8 @@ fn smoke_rtw8822be_n2bo_channel_record_binds_base_and_retunes() -> TestResult {
         qualification::Source::Verified {
             bytes,
             signer: Some([7; 32]),
-            cap: Cap::bootstrap(),
+            cap: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
         }
         .load(six, &base)
     };
@@ -1301,7 +1307,8 @@ fn smoke_rtw8822be_n2bl_legacy_wmm_binds_n2bs() -> TestResult {
         Source::Verified {
             bytes,
             signer: Some([7; 32]),
-            cap: Cap::bootstrap(),
+            cap: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             policy: db.clone(),
         }
         .load(gate.clone())
@@ -1416,7 +1423,7 @@ fn smoke_rtw8822be_n2bh_ht20_2ss_binds_n2bl() -> TestResult {
     let Ok(l) = (station_profile::Source::Verified {
         bytes: b22_legacy_record(&lr, 0xfff, true),
         signer: Some([7; 32]),
-        cap: Cap::bootstrap(),
+        cap: Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
         policy: db,
     })
     .load(gate.clone()) else {
@@ -1449,7 +1456,8 @@ fn smoke_rtw8822be_n2bh_ht20_2ss_binds_n2bl() -> TestResult {
         ht::Source::Verified {
             bytes,
             signer: Some([7; 32]),
-            cap: Cap::bootstrap(),
+            cap: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
         }
         .load(l.clone())
     };
@@ -1511,7 +1519,8 @@ fn smoke_rtw8822be_n2bh_ht20_2ss_binds_n2bl() -> TestResult {
         super::super::rx_ba_power::Source::Verified {
             bytes: b,
             signer: Some([7; 32]),
-            cap: Cap::bootstrap(),
+            cap: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
         }
         .load(h.clone())
     };

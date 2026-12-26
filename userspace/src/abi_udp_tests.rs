@@ -1045,6 +1045,7 @@ kernel_test_in!("syscall_abi/udp", smoke_abi_udp_sendto_msg_oob_eopnotsupp);
 /// (`net/ipv4/udp.c:1247-1250`) and connect (`net/ipv4/datagram.c:59-62`).
 fn smoke_abi_udp_broadcast_needs_so_broadcast() -> TestResult {
     with_setup(|| {
+        let _devices = broadcast_devices()?;
         let s = receiver(41037)?;
         if sendto(&s, b"b", [255, 255, 255, 255], 41038)? != EACCES {
             return Err("broadcast sendto without SO_BROADCAST is not EACCES");
@@ -1070,6 +1071,7 @@ kernel_test_in!(
 /// (`__udp_is_mcast_sock`, `net/ipv4/udp.c:590`).
 fn smoke_abi_udp_broadcast_loops_back_to_every_listener() -> TestResult {
     with_setup(|| {
+        let _devices = broadcast_devices()?;
         let a = udp()?;
         let b = udp()?;
         let lo = udp()?;

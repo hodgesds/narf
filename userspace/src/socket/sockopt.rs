@@ -437,8 +437,9 @@ impl Default for SockOptExt {
 // ── Host multicast membership (`in_device->mc_list` / `inet6_dev->mc_list`) ──
 
 /// Per-(netns, ifindex, group) join count: the device-level membership
-/// `____ip_mc_inc_group` / `ip_mc_dec_group` maintain. A group is "joined on
-/// the device" while any socket holds a membership there.
+/// `____ip_mc_inc_group` / `ip_mc_dec_group` maintain, for as long as the device is
+/// there ([`mc_netdev_event`]). A group is "joined on the device" while any socket
+/// holds a membership there.
 type McGroupTable<G> = IrqSafeSpinLock<BTreeMap<(u64, u32, G), u32>>;
 static IP_MC_GROUPS: McGroupTable<u32> = IrqSafeSpinLock::new(BTreeMap::new());
 static IP6_MC_GROUPS: McGroupTable<[u8; 16]> = IrqSafeSpinLock::new(BTreeMap::new());
@@ -456,13 +457,13 @@ fn multicast_groups<G: Ord + Copy>(
         .filter(|((owner, _, _), _)| *owner == ns)
         .map(|(&(_, index, group), &users)| ((index, group), users))
         .collect();
-    let mut devices: BTreeMap<u32, String> = narf_net::iface::snapshot_all_in(ns)
+    let mut devices: BTreeMap<u32, Arc<str>> = narf_net::iface::snapshot_all_in(ns)
         .into_iter()
-        .map(|iface| (iface.ifindex, iface.name))
+        .map(|iface| (iface.ifindex, iface.ifname))
         .collect();
-    devices
-        .entry(LOOPBACK_IFINDEX)
-        .or_insert_with(|| String::from("lo"));
+    if let Some(lo) = ifindex_ifname(ns, LOOPBACK_IFINDEX) {
+        devices.insert(LOOPBACK_IFINDEX, lo);
+    }
     for &index in devices.keys() {
         for &group in implicit {
             *groups.entry((index, group)).or_default() += 1;
@@ -471,7 +472,7 @@ fn multicast_groups<G: Ord + Copy>(
     groups
         .into_iter()
         .filter_map(|((index, group), users)| {
-            Some((index, devices.get(&index)?.clone(), group, users))
+            Some((index, String::from(&**devices.get(&index)?), group, users))
         })
         .collect()
 }
@@ -543,7 +544,35 @@ pub(super) fn host_joined_v6(ns: u64, ifindex: u32, group: &[u8; 16]) -> bool {
     all_nodes || IP6_MC_GROUPS.lock().contains_key(&(ns, ifindex, *group))
 }
 
+/// `ip_mc_destroy_dev` / `ipv6_mc_destroy_dev`: a device that ends or moves to
+/// another network namespace has no groups any more, and another one may have its
+/// number next.
+fn mc_netdev_event(event: u32, info: &narf_net::netdev_notifier::NetdevNotifierInfo<'_>) -> i32 {
+    if event == narf_net::netdev_notifier::NETDEV_UNREGISTER {
+        let gone = (info.dev.net_ns_id, info.dev.ifindex);
+        let stays = |ns: u64, ifindex: u32| (ns, ifindex) != gone;
+        IP_MC_GROUPS.lock().retain(|key, _| stays(key.0, key.1));
+        IP6_MC_GROUPS.lock().retain(|key, _| stays(key.0, key.1));
+    }
+    narf_net::netdev_notifier::NOTIFY_DONE
+}
+
+/// `register_netdevice_notifier(&ip_netdev_notifier)` (`devinet_init`) for the
+/// groups, done with the first one that is joined.
+fn mc_ensure_notifier() {
+    static NOTIFIER: narf_net::netdev_notifier::NotifierBlock =
+        narf_net::netdev_notifier::NotifierBlock {
+            notifier_call: mc_netdev_event,
+            priority: 0,
+        };
+    static REGISTERED: AtomicBool = AtomicBool::new(false);
+    if !REGISTERED.swap(true, Ordering::AcqRel) {
+        let _ = narf_net::netdev_notifier::register_netdevice_notifier(&NOTIFIER);
+    }
+}
+
 fn mc_inc_v4(ns: u64, ifindex: u32, group: u32) {
+    mc_ensure_notifier();
     *IP_MC_GROUPS.lock().entry((ns, ifindex, group)).or_insert(0) += 1;
 }
 
@@ -558,6 +587,7 @@ fn mc_dec_v4(ns: u64, ifindex: u32, group: u32) {
 }
 
 fn mc_inc_v6(ns: u64, ifindex: u32, group: [u8; 16]) {
+    mc_ensure_notifier();
     *IP6_MC_GROUPS
         .lock()
         .entry((ns, ifindex, group))
@@ -574,25 +604,37 @@ fn mc_dec_v6(ns: u64, ifindex: u32, group: [u8; 16]) {
     }
 }
 
-// ── Device lookups in NARF's ifindex space (1 = lo, 2.. = NICs) ──
+// ── Device lookups by a number of the socket's network namespace ──
 
 /// `dev_get_by_index` in `ns`.
 pub(super) fn ifindex_exists(ns: u64, ifindex: u32) -> bool {
-    ifindex == LOOPBACK_IFINDEX
-        || narf_net::iface::snapshot_all_in(ns)
-            .iter()
-            .any(|i| narf_net::iface::ifindex_of(&i.name) == Some(ifindex))
+    ifindex == LOOPBACK_IFINDEX || narf_net::iface::by_index_in(ns, ifindex).is_some()
 }
 
-/// The device name for `ifindex` (`netdev_get_name`).
+/// The device that programs in `ns` call `name` (`dev_get_by_name_rcu`). The
+/// loopback device is there before it is registered.
+pub(super) fn ifindex_by_ifname(ns: u64, name: &str) -> Option<u32> {
+    if let Some(dev) = narf_net::iface::dev_get_by_name(ns, name) {
+        return Some(dev.ifindex);
+    }
+    let early = || narf_net::iface::by_index_in(ns, LOOPBACK_IFINDEX).is_none();
+    (name == "lo" && early()).then_some(LOOPBACK_IFINDEX)
+}
+
+/// The name that programs in `ns` see for device `ifindex` (`netdev_get_name`).
+pub(super) fn ifindex_ifname(ns: u64, ifindex: u32) -> Option<Arc<str>> {
+    match narf_net::iface::by_index_in(ns, ifindex) {
+        Some(dev) => Some(dev.ifname),
+        None => (ifindex == LOOPBACK_IFINDEX).then(|| Arc::from("lo")),
+    }
+}
+
+/// The kernel's own name of device `ifindex`.
 pub(super) fn ifindex_name(ns: u64, ifindex: u32) -> Option<String> {
     if ifindex == LOOPBACK_IFINDEX {
         return Some(String::from("lo"));
     }
-    narf_net::iface::snapshot_all_in(ns)
-        .into_iter()
-        .find(|i| narf_net::iface::ifindex_of(&i.name) == Some(ifindex))
-        .map(|i| i.name)
+    narf_net::iface::by_index_in(ns, ifindex).map(|dev| dev.name)
 }
 
 /// `__ip_dev_find(net, addr, devref)`: the device owning local address
@@ -1063,4 +1105,45 @@ pub(super) fn mc_source_v4(ns: u64, ifindex: u32) -> u32 {
         .into_iter()
         .find(|i| narf_net::iface::ifindex_of(&i.name) == Some(ifindex))
         .map_or(0, |i| u32::from_be_bytes(i.ipv4))
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_net::iface;
+
+    /// `ip_mc_destroy_dev` and `ipv6_mc_destroy_dev`: the next device of a number
+    /// has none of the groups of the one before.
+    fn smoke_groups_end_with_their_device() -> TestResult {
+        const CARD: &str = "mcgone0";
+        const GROUP: u32 = 0xEF01_0203;
+        const GROUP6: [u8; 16] = [0xff, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x12, 0x34];
+        iface::register(CARD, [0x02, 0, 0, 0, 0x6d, 0x63], |_, _| Ok(()));
+        let Some(ifindex) = iface::ifindex_of(CARD) else {
+            return TestResult::Fail("no device");
+        };
+        mc_inc_v4(0, ifindex, GROUP);
+        mc_inc_v6(0, ifindex, GROUP6);
+        mc_inc_v4(0, LOOPBACK_IFINDEX, GROUP);
+        let joined = || {
+            (
+                host_joined_v4(0, ifindex, GROUP),
+                host_joined_v6(0, ifindex, &GROUP6),
+                host_joined_v4(0, LOOPBACK_IFINDEX, GROUP),
+            )
+        };
+        let before = joined();
+        iface::unregister(CARD);
+        let after = joined();
+        // What a socket does when it leaves a group whose device is gone.
+        mc_dec_v4(0, ifindex, GROUP);
+        mc_dec_v6(0, ifindex, GROUP6);
+        mc_dec_v4(0, LOOPBACK_IFINDEX, GROUP);
+        if before != (true, true, true) || after != (false, false, true) {
+            return TestResult::Fail("the groups are not those of the device");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/socket", smoke_groups_end_with_their_device);
 }

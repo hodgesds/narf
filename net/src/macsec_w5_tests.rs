@@ -556,7 +556,7 @@ fn smoke_macsec_genl_dump_continues() -> TestResult {
             devs.push(d);
         }
         let r = (|| {
-            let want: Vec<u32> = dev::all().iter().map(|d| d.ifindex).collect();
+            let want: Vec<u32> = dev::all().iter().map(|d| d.ifindex()).collect();
             // One SecY message per skb.
             crate::netlink_generic::__dump_test_knobs(Some(400), None);
             let (msgs, done) = dumped(&genl_in(0, MACSEC_CMD_GET_TXSC, &[], true));
@@ -680,7 +680,7 @@ fn smoke_macsec_netns() -> TestResult {
             return Err("MACsec device not in the sender's namespace");
         }
         let mut a = super::genl::Attrs::default();
-        a.u32(MACSEC_ATTR_IFINDEX, swd.ifindex);
+        a.u32(MACSEC_ATTR_IFINDEX, swd.ifindex());
         let mut rx = super::genl::Attrs::default();
         rx.sci(MACSEC_RXSC_ATTR_SCI, make_sci([2, 0, 0, 0, 0, 3], 1));
         a.nest(MACSEC_ATTR_RXSC_CONFIG, rx);
@@ -692,7 +692,7 @@ fn smoke_macsec_netns() -> TestResult {
         let (in_ns, _) = dumped(&genl_in(NS, MACSEC_CMD_GET_TXSC, &[], true));
         let (in_init, _) = dumped(&genl_in(0, MACSEC_CMD_GET_TXSC, &[], true));
         let has = |m: &[(u32, u16)], i: u32| m.iter().any(|x| x.0 == i);
-        if !has(&in_ns, swd.ifindex) || has(&in_init, swd.ifindex) {
+        if !has(&in_ns, swd.ifindex()) || has(&in_init, swd.ifindex()) {
             return Err("the dump crossed namespaces");
         }
         // The real device moves back: its MACsec device goes.
@@ -756,10 +756,10 @@ fn smoke_macsec_rx_mode_does_not_wait_for_rtnl() -> TestResult {
         let r = (|| {
             dev::dev_change_up(&d, true).map_err(|_| "macsec up")?;
             let other = crate::rtnl::__lock_as_other_for_test().ok_or("rtnl is taken")?;
-            let set = crate::iface::dev_hw_addr_add(0, d.ifindex, GROUP, false);
+            let set = crate::iface::dev_hw_addr_add(0, d.ifindex(), GROUP, false);
             let early = has_group(lower.ifindex());
             drop(other);
-            if set.is_err() || !has_group(d.ifindex) {
+            if set.is_err() || !has_group(d.ifindex()) {
                 return Err("the group address was refused while rtnl was taken");
             }
             if early {
@@ -803,16 +803,16 @@ fn smoke_macsec_busy_lower_gets_the_rx_mode_later() -> TestResult {
         let r = (|| {
             dev::dev_change_up(&d, true).map_err(|_| "macsec up")?;
             driver.0.store(1, Ordering::Relaxed);
-            crate::iface::dev_hw_addr_add(0, d.ifindex, GROUP, false).map_err(|_| "join")?;
+            crate::iface::dev_hw_addr_add(0, d.ifindex(), GROUP, false).map_err(|_| "join")?;
             if !passed_on() || !has_group() {
                 return Err("a busy lower device did not get the group later");
             }
             driver.0.store(1, Ordering::Relaxed);
-            crate::iface::dev_hw_addr_del(0, d.ifindex, GROUP, false).map_err(|_| "leave")?;
+            crate::iface::dev_hw_addr_del(0, d.ifindex(), GROUP, false).map_err(|_| "leave")?;
             if !passed_on() || has_group() {
                 return Err("a busy lower device kept the group");
             }
-            crate::iface::dev_hw_addr_add(0, d.ifindex, GROUP, false).map_err(|_| "again")?;
+            crate::iface::dev_hw_addr_add(0, d.ifindex(), GROUP, false).map_err(|_| "again")?;
             if !passed_on() || !has_group() {
                 return Err("the lower device did not get the group again");
             }

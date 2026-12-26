@@ -39,9 +39,10 @@ use zeroize::Zeroize;
 use super::addr::{Endpoint, AF_INET, AF_INET6};
 use super::allowedips::AllowedIp;
 use super::device::{
-    self, by_ifindex, DeviceSnapshot, PeerSnapshot, WgDevice, EBADR, EINVAL, ENODEV, EOPNOTSUPP,
-    EPERM, EPFNOSUPPORT,
+    self, by_uid, DeviceSnapshot, PeerSnapshot, WgDevice, EBADR, EINVAL, ENODEV, EOPNOTSUPP, EPERM,
+    EPFNOSUPPORT,
 };
+use crate::iface::DevUid;
 use crate::netlink_generic::{
     DumpSkb, GenlFamily, GenlOperation, GenlReply, NetlinkCallback, RequestContext,
     GENL_UNS_ADMIN_PERM,
@@ -333,10 +334,10 @@ fn lookup_interface(tb: &[Option<&[u8]>], ctx: &RequestContext<'_>) -> Result<Ar
     } else {
         ifname
             .and_then(ifname_of)
-            .and_then(|n| crate::iface::lookup_in(ctx.net_ns_id, n))
+            .and_then(|n| crate::iface::dev_get_by_name(ctx.net_ns_id, n))
     };
     let netdev = netdev.ok_or(ENODEV)?;
-    by_ifindex(netdev.ifindex).ok_or(EOPNOTSUPP)
+    by_uid(netdev.uid).ok_or(EOPNOTSUPP)
 }
 
 fn handle(
@@ -360,7 +361,7 @@ fn handle(
 // ── WG_CMD_GET_DEVICE ───────────────────────────────────────────────────
 
 /// `cb->args` layout of a dump in progress.
-const ARG_IFINDEX: usize = 0;
+const ARG_DEV: usize = 0;
 /// [`PHASE_HEAD`] (nothing sent yet), [`PHASE_PEERS`] or [`PHASE_DONE`].
 const ARG_PHASE: usize = 1;
 const PHASE_HEAD: u64 = 0;
@@ -423,7 +424,7 @@ fn device_head(d: &DeviceSnapshot) -> Attrs {
     a.put(WGDEVICE_A_LISTEN_PORT, &d.listen_port.to_ne_bytes());
     a.put(WGDEVICE_A_FWMARK, &d.fwmark.to_ne_bytes());
     a.put(WGDEVICE_A_IFINDEX, &d.ifindex.to_ne_bytes());
-    let mut name = Vec::from(d.name.as_bytes());
+    let mut name = Vec::from(crate::iface::ifname_of(&d.name).as_bytes());
     name.push(0);
     a.put(WGDEVICE_A_IFNAME, &name);
     if let (Some(private), Some(public)) = (&d.private_key, &d.public_key) {
@@ -450,13 +451,13 @@ fn get_device_dumpit(
     if !ctx.capable {
         return Err(EPERM);
     }
-    let dev = if cb.args[ARG_IFINDEX] == 0 {
+    let dev = if cb.args[ARG_DEV] == 0 {
         let tb = parse(raw, &DEVICE_POLICY)?;
         let dev = lookup_interface(&tb, &ctx)?;
-        cb.args[ARG_IFINDEX] = u64::from(dev.ifindex);
+        cb.args[ARG_DEV] = u64::from(dev.uid.raw());
         dev
     } else {
-        by_ifindex(cb.args[ARG_IFINDEX] as u32).ok_or(ENODEV)?
+        by_uid(DevUid::from_raw(cb.args[ARG_DEV] as u32)).ok_or(ENODEV)?
     };
     let snap = dev.snapshot();
     cb.seq = snap.update_gen;

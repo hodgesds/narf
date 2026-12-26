@@ -916,7 +916,8 @@ fn interface_attrs(wiphy: u32, iface: &dyn crate::WirelessNetIface, iftype: u32)
     if control.is_none() {
         push_attr(&mut attrs, NL80211_ATTR_IFINDEX, &ifindex.to_ne_bytes());
     }
-    named_attr(&mut attrs, NL80211_ATTR_IFNAME, &info.base_name);
+    let ifname = narf_net::iface::ifname_of(&info.base_name);
+    named_attr(&mut attrs, NL80211_ATTR_IFNAME, &ifname);
     push_attr(&mut attrs, NL80211_ATTR_IFTYPE, &iftype.to_ne_bytes());
     // nl80211_send_iface: NL80211_ATTR_WDEV = wdev_id(wdev) (u64).
     push_attr(
@@ -1870,15 +1871,15 @@ fn wiphy_from_attrs(
                 return Err(ENODEV);
             }
             let wdev_ifindex = wdev as u32;
-            let from_wdev_netdev = narf_net::netlink_route::iface_name_for_index(wdev_ifindex)
-                .filter(|name| narf_net::iface::lookup_in(namespace, name).is_some())
-                .and_then(|name| {
-                    interfaces
-                        .iter()
-                        .find(|iface| iface.name() == name)
-                        .and_then(|iface| crate::registry::wiphy_index(iface.wiphy_id()))
-                })
-                .ok_or(ENODEV)?;
+            let from_wdev_netdev =
+                narf_net::netlink_route::iface_name_for_index_in(namespace, wdev_ifindex)
+                    .and_then(|name| {
+                        interfaces
+                            .iter()
+                            .find(|iface| iface.name() == name)
+                            .and_then(|iface| crate::registry::wiphy_index(iface.wiphy_id()))
+                    })
+                    .ok_or(ENODEV)?;
             if from_wdev_netdev != from_wdev {
                 return Err(EINVAL);
             }
@@ -1890,9 +1891,7 @@ fn wiphy_from_attrs(
         wiphy = Some(from_wdev);
     }
     if let Some(ifindex) = ifindex {
-        if let Some(name) = narf_net::netlink_route::iface_name_for_index(ifindex)
-            .filter(|name| narf_net::iface::lookup_in(namespace, name).is_some())
-        {
+        if let Some(name) = narf_net::netlink_route::iface_name_for_index_in(namespace, ifindex) {
             let from_netdev = interfaces
                 .iter()
                 .find(|iface| iface.name() == name)
@@ -1936,9 +1935,8 @@ fn dump_wiphy_filter(
         };
     }
     if let Some(ifindex) = find_attr(attrs, NL80211_ATTR_IFINDEX).and_then(|raw| u32_of(raw).ok()) {
-        let name = narf_net::netlink_route::iface_name_for_index(ifindex)
-            .filter(|name| narf_net::iface::lookup_in(namespace, name).is_some())
-            .ok_or(ENODEV)?;
+        let name =
+            narf_net::netlink_route::iface_name_for_index_in(namespace, ifindex).ok_or(ENODEV)?;
         if let Some(index) = interfaces
             .iter()
             .find(|iface| iface.name() == name)
@@ -1998,8 +1996,9 @@ fn handle_in(command: u8, attrs: &[u8], dump: bool, namespace: u64) -> Result<Ve
                             &iface.get_wireless_info().base_name,
                         ) == Some(u32::from_ne_bytes(raw.try_into().unwrap_or([0; 4])))
                 }) || find_attr(attrs, NL80211_ATTR_IFNAME).is_some_and(|raw| {
+                    let key = iface.get_wireless_info().base_name;
                     raw.strip_suffix(&[0]).unwrap_or(raw)
-                        == iface.get_wireless_info().base_name.as_bytes()
+                        == narf_net::iface::ifname_of(&key).as_bytes()
                 })
             })
             .filter(|(_, iface)| {

@@ -6479,7 +6479,7 @@ kernel_test_in!("syscall_abi/socket", smoke_abi_socket_scm_rights_fd_passing);
 /// (sd-bus/dbus-broker) mis-handle as no-progress or a broken stream. Returns
 /// the total bytes the ring accepted before it filled.
 fn fill_stream_ring_until_eagain(fd: u64) -> Result<i64, &'static str> {
-    let chunk = [0x5au8; 8192];
+    let chunk = alloc::vec![0x5au8; 8192];
     let mut total: i64 = 0;
     for _ in 0..256 {
         let r = call(
@@ -6512,7 +6512,7 @@ fn smoke_abi_socket_send_full_ring_reports_eagain() -> TestResult {
             return Err("ring accepted no bytes before EAGAIN");
         }
         // Drain one chunk on the peer; the sender must then make progress.
-        let mut sink = [0u8; 8192];
+        let mut sink = alloc::vec![0u8; 8192];
         let got = call(
             Syscall::SocketRecv.raw(),
             a3(fd1, sink.as_mut_ptr() as u64, sink.len() as u64, 0),
@@ -6927,7 +6927,7 @@ fn smoke_abi_socket_sendmsg_fd_full_ring_eagain_preserves_fd() -> TestResult {
         }
 
         // Drain the peer completely so the ring has room again.
-        let mut sink = [0u8; 8192];
+        let mut sink = alloc::vec![0u8; 8192];
         for _ in 0..256 {
             let got = call(
                 Syscall::SocketRecv.raw(),
@@ -8655,7 +8655,7 @@ fn smoke_abi_netlink_route_point_lookup() -> TestResult {
         req[8..12].copy_from_slice(&14u32.to_ne_bytes());
         req[16] = AF_INET as u8;
         req[17] = 32;
-        req[20] = narf_net::route::TABLE_MAIN;
+        req[20] = narf_net::route::TABLE_MAIN as u8;
         // RTA_DST { len=8, type=1, address=198.19.7.42 }.
         req[28..30].copy_from_slice(&8u16.to_ne_bytes());
         req[30..32].copy_from_slice(&1u16.to_ne_bytes());
@@ -8717,11 +8717,12 @@ fn smoke_abi_netlink_route_getrule_dump() -> TestResult {
         if netlink_send(fd, &req).ok_or("send status")? != req.len() as i64 {
             return Err("send(RTM_GETRULE) did not echo the request length");
         }
-        for expected_priority in [0u32, 32_766, 32_767] {
+        // Those of IPv4, then those of IPv6.
+        for expected_priority in [0u32, 32_766, 32_767, 0, 32_766] {
             let mut buf = [0u8; 512];
             let n = netlink_recv(fd, &mut buf).ok_or("recv status")?;
             if n < (NLMSG_HDRLEN + 12) as i64 || nlmsg_type_of(&buf) != RTM_NEWRULE {
-                return Err("RTM_GETRULE did not return three RTM_NEWRULE entries");
+                return Err("RTM_GETRULE did not return the default RTM_NEWRULE entries");
             }
             if !window_contains(&buf[..n as usize], &expected_priority.to_ne_bytes()) {
                 return Err("RTM_NEWRULE priority was missing");

@@ -79,7 +79,7 @@ const MIN_HDR: usize = 20;
 /// ICMP error. `false` means the caller should drop it, which is also what
 /// happens whenever forwarding is disabled.
 pub fn try_forward(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> bool {
-    try_forward_from(net_ns_id, iface_in, packet, None, 0, None)
+    try_forward_from(net_ns_id, iface_in, packet, 0, None, 0, None)
 }
 
 /// [`try_forward`] for a packet whose RX queue the driver recorded
@@ -87,13 +87,15 @@ pub fn try_forward(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> bool {
 /// queue follows it (`netdev_pick_tx` → `skb_tx_hash` →
 /// `skb_get_rx_queue`). Its `skb->priority` is the TOS's
 /// (`ip_forward`: `skb->priority = rt_tos2priority(iph->tos)`, the
-/// `ip_forward_update_priority` default). A datagram that was reassembled
+/// `ip_forward_update_priority` default). `mark` is the packet's (`skb->mark`),
+/// which the rules may ask for. A datagram that was reassembled
 /// here has the length of its largest fragment as `frag_max_size`, any other
 /// 0. `ct` is the flow that PRE_ROUTING found the packet to be of.
 pub(crate) fn try_forward_from(
     net_ns_id: u64,
     iface_in: &str,
     packet: &[u8],
+    mark: u32,
     rx_queue: Option<u16>,
     frag_max_size: usize,
     ct: Option<CtRef>,
@@ -139,7 +141,6 @@ pub(crate) fn try_forward_from(
     }
     let icmp_ok = icmp_error_permitted(packet, ihl);
     let src = Ipv4Addr([packet[12], packet[13], packet[14], packet[15]]);
-    let dst = Ipv4Addr([packet[16], packet[17], packet[18], packet[19]]);
 
     // ── TTL ──
     //
@@ -160,21 +161,13 @@ pub(crate) fn try_forward_from(
     }
 
     // ── Route ──
-    let flow = route::Flow4 {
-        tos: packet[1],
-        input: true,
-        ..route::Flow4::to(net_ns_id, dst)
-    };
-    let route = match route::route_lookup_flow(&flow) {
-        Some(r) => r,
-        None => {
-            if icmp_ok {
-                send_icmp_error(
-                    net_ns_id,
-                    src,
-                    ct.as_ref(),
-                    build_error(ICMP_DEST_UNREACHABLE, DUR_NET_UNREACHABLE, 0, packet),
-                );
+    let flow = route::Flow4::received(net_ns_id, iface_in, packet, mark);
+    let route = match route::route_output(&flow) {
+        Ok(route) => route,
+        Err(why) => {
+            if let Some(code) = unreachable_code(route::no_route_errno(why)).filter(|_| icmp_ok) {
+                let error = build_error(ICMP_DEST_UNREACHABLE, code, 0, packet);
+                send_icmp_error(net_ns_id, src, ct.as_ref(), error);
             }
             return true;
         }
@@ -315,6 +308,22 @@ pub(crate) fn try_forward_from(
     true
 }
 
+/// `ip_error`: the code of the Destination Unreachable for a packet whose route
+/// says `errno`; none for one that is to go without a word.
+fn unreachable_code(errno: i32) -> Option<u8> {
+    use narf_lib::errno::{EACCES, EHOSTUNREACH, ENETUNREACH};
+    /// `ICMP_PKT_FILTERED`.
+    const PKT_FILTERED: u8 = 13;
+    /// `ICMP_HOST_UNREACH`.
+    const HOST_UNREACHABLE: u8 = 1;
+    match i64::from(errno) {
+        ENETUNREACH => Some(DUR_NET_UNREACHABLE),
+        EHOSTUNREACH => Some(HOST_UNREACHABLE),
+        EACCES => Some(PKT_FILTERED),
+        _ => None,
+    }
+}
+
 /// True iff an ICMP error may be sent about `packet` (header length `ihl`).
 ///
 /// RFC 1122 §3.2.2 / RFC 1812 §4.3.2.7: an ICMP error MUST NOT be sent in
@@ -440,8 +449,26 @@ fn send_icmp_error_with(
     about: Option<&CtRef>,
     icmp_body: Vec<u8>,
 ) {
-    let (egress, nexthop, src) = match route::route_lookup_in(net_ns_id, dst) {
-        Some(r) => match iface::lookup_in(net_ns_id, &r.iface) {
+    // `__icmp_send`: the type of service of the packet it is about, with
+    // IPTOS_PREC_INTERNETCONTROL.
+    let tos = icmp_body.get(9).map_or(0, |tos| (tos & 0x1e) | 0xc0);
+    // `icmp_route_lookup`: by both addresses, and with no mark
+    // (`fwmark_reflect` is off).
+    let sent = route::SocketFlow {
+        by: route::RouteBy {
+            tos,
+            ..Default::default()
+        },
+        src: src_override.unwrap_or([0; 4]),
+        proto: IP_PROTO_ICMP,
+        ..Default::default()
+    };
+    let flow = route::Flow4 {
+        packet: icmp_body.get(8..),
+        ..route::Flow4::sent(net_ns_id, dst.0, &sent)
+    };
+    let (egress, nexthop, src) = match route::route_output(&flow) {
+        Ok(r) => match iface::lookup_in(net_ns_id, &r.iface) {
             Some(e) => {
                 let src = if r.src.is_unspecified() {
                     e.ipv4
@@ -452,9 +479,11 @@ fn send_icmp_error_with(
             }
             None => return,
         },
+        // A rule wants no packets to the sender.
+        Err(Some(_)) => return,
         // No route to the sender either. Fall back to the interface that
         // would carry traffic toward it, treating the destination as on-link.
-        None => match iface::for_dst_in(net_ns_id, dst.0) {
+        Err(None) => match iface::for_dst_in(net_ns_id, dst.0) {
             Some(e) => {
                 let src = e.ipv4;
                 (e, dst, src)
@@ -474,6 +503,7 @@ fn send_icmp_error_with(
         src,
         dst.0,
     );
+    frame[ETH_HDR_LEN + 1] = tos;
     crate::pkt::set_ipv4_checksum(&mut frame[ETH_HDR_LEN..ETH_HDR_LEN + MIN_HDR]);
     frame[ETH_HDR_LEN + MIN_HDR..].copy_from_slice(&icmp_body);
     // `icmp_push_reply`: the error passes LOCAL_OUT and POST_ROUTING as one of the
@@ -790,15 +820,18 @@ fn ip6_forward_error(
     let _ = crate::ipv6_stack::send_icmp6_error_in(net_ns_id, iface_in, src, kind, packet);
 }
 
-/// `ip6_multipath_l3_keys`: what tells the flow of `packet`, a whole IPv6
-/// header or more, from others. An ICMPv6 error is of the flow of the packet it
-/// is about, so that it comes to the router that has to hear of it.
-fn multipath_flow6(packet: &[u8]) -> crate::ipv6::route::Flow6 {
-    // `icmpv6_is_err`: types 1 to 4, with the packet after eight bytes.
-    let inner = packet
-        .get(48..88)
-        .filter(|_| packet[6] == 58 && matches!(packet[40], 1..=4));
-    crate::ipv6::route::Flow6::of_header(inner.unwrap_or(packet), inner.is_some())
+/// `icmpv6_send` for a packet that has no route: the code for `why`, or `None`
+/// where the sender is told nothing (`ip6_rt_init_dst_reject`).
+fn unreachable_code6(why: crate::route::NoRoute) -> Option<u8> {
+    use narf_lib::errno::{EACCES, EINVAL};
+    match why {
+        // `ip6_pkt_prohibit`: ICMPV6_ADM_PROHIBITED.
+        Some(errno) if errno == EACCES as i32 => Some(1),
+        // `dst_discard`.
+        Some(errno) if errno == EINVAL as i32 => None,
+        // `ip6_pkt_discard`: ICMPV6_NOROUTE.
+        _ => Some(0),
+    }
 }
 
 /// Try to forward `packet` (an IPv6 packet, no Ethernet header)
@@ -814,7 +847,8 @@ fn multipath_flow6(packet: &[u8]) -> crate::ipv6::route::Flow6 {
 ///
 /// Order, as in Linux: forwarding gate, route lookup (no route is
 /// Destination Unreachable / no route, code 0 — the sender learns
-/// immediately rather than timing out), then the pure decision
+/// immediately rather than timing out; one that a rule refuses is
+/// answered as [`unreachable_code6`] says), then the pure decision
 /// against the egress MTU: hop limit before MTU, Packet Too Big
 /// carrying the egress MTU, never fragment. A link-local
 /// destination is never forwarded past its link (RFC 4291
@@ -872,30 +906,34 @@ pub(crate) fn try_forward6_csum(
     {
         return false;
     }
-    let flow = multipath_flow6(packet);
-    let (egress_name, next_hop) =
-        match crate::ipv6::route::lookup_flow_in(net_ns_id, &dst, None, &flow) {
-            NextHop::Direct(iface) => (iface, dst),
-            NextHop::Gateway { iface, gateway } => (iface, gateway),
-            NextHop::Unreachable => {
-                // Hop limit still wins over no-route reporting only
-                // when the packet is otherwise reportable; the pure
-                // decision with an unbounded MTU isolates that arm.
-                if ip6_forward_decision(true, packet, u32::MAX) == Ip6ForwardDecision::TimeExceeded
-                {
-                    IP6_TIME_EXCEEDED_COUNT.fetch_add(1, Ordering::Relaxed);
-                    ip6_forward_error(net_ns_id, iface_in, packet, Icmp6ErrorKind::TimeExceeded(0));
-                } else if ip6_forward_decision(true, packet, u32::MAX) != Ip6ForwardDecision::Drop {
-                    ip6_forward_error(
-                        net_ns_id,
-                        iface_in,
-                        packet,
-                        Icmp6ErrorKind::DestinationUnreachable(0),
-                    );
-                }
+    let flow = crate::ipv6::route::Flow6::received(iface_in, packet);
+    let found = match crate::ipv6::route::find_in(net_ns_id, &dst, None, &flow) {
+        Ok(NextHop::Direct(iface)) => Ok((iface, dst)),
+        Ok(NextHop::Gateway { iface, gateway }) => Ok((iface, gateway)),
+        Ok(NextHop::Unreachable) => Err(None),
+        Err(why) => Err(why),
+    };
+    let (egress_name, next_hop) = match found {
+        Ok(found) => found,
+        Err(why) => {
+            let Some(code) = unreachable_code6(why) else {
                 return true;
-            }
-        };
+            };
+            // Hop limit still wins over no-route reporting only
+            // when the packet is otherwise reportable; the pure
+            // decision with an unbounded MTU isolates that arm.
+            let kind = match ip6_forward_decision(true, packet, u32::MAX) {
+                Ip6ForwardDecision::Drop => return true,
+                Ip6ForwardDecision::TimeExceeded => {
+                    IP6_TIME_EXCEEDED_COUNT.fetch_add(1, Ordering::Relaxed);
+                    Icmp6ErrorKind::TimeExceeded(0)
+                }
+                _ => Icmp6ErrorKind::DestinationUnreachable(code),
+            };
+            ip6_forward_error(net_ns_id, iface_in, packet, kind);
+            return true;
+        }
+    };
     let Some(egress) = iface::lookup_in(net_ns_id, &egress_name) else {
         return false;
     };

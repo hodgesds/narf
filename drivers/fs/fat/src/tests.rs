@@ -402,7 +402,7 @@ fn noop_waker() -> core::task::Waker {
 /// Synchronous-only future poll. RamBlockDevice's `submit` returns
 /// `Ready` after the in-memory copy, so every FAT operation we
 /// drive here completes on the first poll.
-fn poll_once<F: core::future::Future>(mut fut: F) -> Option<F::Output> {
+pub(super) fn poll_once<F: core::future::Future>(mut fut: F) -> Option<F::Output> {
     use core::pin::Pin;
     use core::task::{Context, Poll};
     let waker = noop_waker();
@@ -422,7 +422,7 @@ fn poll_once<F: core::future::Future>(mut fut: F) -> Option<F::Output> {
 /// on [`DeferredDmaDevice`], whose submits pend exactly once, every
 /// op needs only a handful of polls; a future still pending after
 /// the bound is a harness failure, not a slow device.
-fn drive<F: core::future::Future>(mut fut: F) -> Option<F::Output> {
+pub(super) fn drive<F: core::future::Future>(mut fut: F) -> Option<F::Output> {
     use core::pin::Pin;
     use core::task::{Context, Poll};
     let waker = noop_waker();
@@ -495,7 +495,7 @@ fn fat12_set(fat: &mut [u8], idx: u32, val: u16) {
 /// Build a minimal valid FAT12 image with a single root-dir entry
 /// pointing at one cluster of `data`. `total_sectors` controls the
 /// volume size; FAT region is one sector × 2, root dir one sector.
-fn build_fat12_image(total_sectors: u32, data: &[u8]) -> alloc::vec::Vec<u8> {
+pub(super) fn build_fat12_image(total_sectors: u32, data: &[u8]) -> alloc::vec::Vec<u8> {
     build_fat12_image_fat_sectors(total_sectors, 1, data)
 }
 
@@ -833,6 +833,7 @@ fn smoke_fat_statfs_counts_clusters() -> TestResult {
         Some(Ok(stat)) if stat.blocks_free == 122 => {}
         _ => return TestResult::Fail("statfs did not see the cluster the write allocated"),
     }
+    drop(file);
     if !matches!(poll_once(root.unlink("HI.TXT")), Some(Ok(()))) {
         return TestResult::Fail("unlink failed");
     }
@@ -1129,8 +1130,7 @@ kernel_test_in!("drivers/fs/fat", smoke_fat_rename_replaces_destination);
 // of the write date/time with no 10 ms part; atime = the access date at
 // local midnight; the root (`fat_read_root`) is all zero. NARF decodes
 // with `fat_tz_offset` = 0 (no `tz=`/`time_offset=`, no kernel timezone).
-// The driver used to report mtime 0 for everything and stamp 1980-01-01
-// on every metadata flush.
+// How they change is in `time_tests.rs`.
 
 const NS: u64 = 1_000_000_000;
 /// 2023-11-14 22:13:20 UTC (1_700_000_000) as a DOS date / time.
@@ -1143,7 +1143,7 @@ const DOS_TIME_LEAP: u16 = (12 << 11) | (34 << 5) | (56 / 2);
 const UNIX_LEAP: u64 = 951_827_696;
 
 /// Root-directory slot `idx` of a [`build_fat12_image`] image.
-fn fat12_root_slot(img: &mut [u8], idx: usize) -> &mut [u8] {
+pub(super) fn fat12_root_slot(img: &mut [u8], idx: usize) -> &mut [u8] {
     let off = 3 * 512 + idx * 32;
     &mut img[off..off + 32]
 }
@@ -1161,8 +1161,7 @@ fn put_fat_times(e: &mut [u8], crt: (u8, u16, u16), adate: u16, wrt: (u16, u16))
 
 /// A file reports its write date/time exactly as mtime and ctime, its
 /// access date at midnight as atime; the create-time 10 ms byte does NOT
-/// leak into mtime; and a write's metadata flush leaves the on-disk write
-/// time alone instead of stamping a placeholder.
+/// leak into mtime.
 fn smoke_fat_file_reports_exact_times() -> TestResult {
     use narf_block::ram::RamBlockDevice;
     use narf_filesystem::FsInstance;
@@ -1200,17 +1199,6 @@ fn smoke_fat_file_reports_exact_times() -> TestResult {
     }
     if file.stat().mtime_cycles != narf_time::ns_to_cycles(UNIX_2023 * NS) {
         return TestResult::Fail("Stat::mtime_cycles does not encode the mtime");
-    }
-    // A write flushes the entry (size, cluster); the write time must survive.
-    if !matches!(poll_once(file.write(0, b"NARF\n")), Some(Ok(5))) {
-        return TestResult::Fail("write failed");
-    }
-    let again = match poll_once(root.lookup_async("NARF.TXT")) {
-        Some(Ok(f)) => f,
-        _ => return TestResult::Fail("re-lookup failed"),
-    };
-    if again.inode_attrs().mtime_ns != (UNIX_2023 * NS).into() {
-        return TestResult::Fail("metadata flush overwrote the on-disk write time");
     }
     TestResult::Pass
 }
@@ -1652,8 +1640,8 @@ kernel_test_in!(
 /// The shared page cache keys retained pages by
 /// `mmap_backing_identity`, so the identity must belong to the file,
 /// not to the node an open minted (issue #679): two opens of one file
-/// report the volume anchor for its directory entry, a different file
-/// reports a different anchor, and the value survives the first open.
+/// report the locator that they share, a different file reports a
+/// different one, and the value survives the first open.
 fn smoke_fat_mmap_identity_is_per_file() -> TestResult {
     use narf_block::ram::RamBlockDevice;
     use narf_filesystem::FsInstance;
@@ -1700,14 +1688,12 @@ fn smoke_fat_mmap_identity_is_per_file() -> TestResult {
 kernel_test_in!("drivers/fs/fat", smoke_fat_mmap_identity_is_per_file);
 
 /// Slot reuse after rename (issue #679): rename vacates a directory
-/// slot without re-keying the moved file's open nodes, and a later
-/// create reuses the tombstoned slot. The new tenant necessarily
-/// shares the slot's identity anchor — what must separate the two
-/// files is the generation: rename and create each issue a fresh
-/// one, so neither the moved file's retained pages nor the still-open
-/// pre-rename node's pages can validate against the new tenant (and
-/// vice versa). A fresh lookup of the renamed file keys by its new
-/// slot instead.
+/// slot, and a later create reuses it. The new tenant has an identity
+/// of its own, and rename and create each issue a fresh generation as
+/// well, for a page that outlives the nodes of its file: neither the
+/// moved file's retained pages nor the still-open pre-rename node's
+/// pages can validate against the new tenant (and vice versa). A
+/// fresh lookup of the renamed file finds the same pages.
 fn smoke_fat_mmap_identity_slot_reuse_after_rename() -> TestResult {
     use narf_block::ram::RamBlockDevice;
     use narf_filesystem::FsInstance;
@@ -1730,7 +1716,7 @@ fn smoke_fat_mmap_identity_slot_reuse_after_rename() -> TestResult {
     if poll_once(a.write(0, b"AAAA-DATA")).and_then(|r| r.ok()) != Some(9) {
         return TestResult::Fail("write through AAAA.TXT failed");
     }
-    let id_a = a.mmap_backing_identity();
+    let (id_a, ino_a) = (a.mmap_backing_identity(), a.ino());
     let gen_a = match a.mmap_cache_generation() {
         Some(g) => g,
         None => return TestResult::Fail("AAAA.TXT reports no cache generation"),
@@ -1749,27 +1735,32 @@ fn smoke_fat_mmap_identity_slot_reuse_after_rename() -> TestResult {
         Some(Ok(f)) => f,
         _ => return TestResult::Fail("create CCCC.TXT failed"),
     };
-    if c.mmap_backing_identity() != id_a {
+    if c.ino() != ino_a {
         return TestResult::Fail("create did not reuse the renamed-away slot (test premise)");
+    }
+    if c.mmap_backing_identity() == id_a {
+        return TestResult::Fail("new tenant of a reused slot has the old tenant's pages");
     }
     if c.mmap_cache_generation() == Some(gen_a) {
         return TestResult::Fail(
             "new tenant of a reused slot validates against the old tenant's generation",
         );
     }
-    // The still-open pre-rename node keeps the old slot's identity,
-    // but rename moved that slot's generation: its retained pages
-    // are retired too, not silently carried to the new tenant.
+    // Rename moved the generation: the pages retained before it are
+    // retired too, not silently carried to the new tenant.
     if a.mmap_cache_generation() == Some(gen_a) {
         return TestResult::Fail("rename did not invalidate the moved file's retained pages");
     }
-    // A fresh lookup of the renamed file keys by its new slot.
+    // A fresh lookup of the renamed file finds the open node's pages.
     let b = match poll_once(root.lookup_async("BBBB.TXT")) {
         Some(Ok(f)) => f,
         _ => return TestResult::Fail("lookup BBBB.TXT failed"),
     };
-    if b.mmap_backing_identity() == id_a {
-        return TestResult::Fail("renamed file kept its old slot identity on fresh lookup");
+    if a.mmap_backing_identity() != id_a
+        || b.mmap_backing_identity() != id_a
+        || a.mmap_cache_generation() != b.mmap_cache_generation()
+    {
+        return TestResult::Fail("two nodes of a renamed file have different pages");
     }
     // The inode key names the file, not the slot.
     if a.inode_key() != b.inode_key() {
@@ -1819,7 +1810,7 @@ kernel_test_in!(
 /// here rather than hidden: a pending submit never wakes its waker
 /// — the harness re-polls it directly (`drive` / `poll_two`).
 /// Test-only; never used outside this module.
-struct DeferredDmaDevice {
+pub(super) struct DeferredDmaDevice {
     storage: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<u8>>,
     fat_sector_reads: core::sync::atomic::AtomicUsize,
     writes: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<(u64, u32, bool)>>,
@@ -1831,7 +1822,7 @@ struct DeferredDmaDevice {
 }
 
 impl DeferredDmaDevice {
-    fn from_image(lbs: u32, image: alloc::vec::Vec<u8>) -> alloc::sync::Arc<Self> {
+    pub(super) fn from_image(lbs: u32, image: alloc::vec::Vec<u8>) -> alloc::sync::Arc<Self> {
         assert!(
             image.len() % lbs as usize == 0,
             "DeferredDmaDevice image length must be a multiple of lbs"
@@ -1849,7 +1840,7 @@ impl DeferredDmaDevice {
         })
     }
 
-    fn snapshot(&self) -> alloc::vec::Vec<u8> {
+    pub(super) fn snapshot(&self) -> alloc::vec::Vec<u8> {
         self.storage.lock().clone()
     }
 

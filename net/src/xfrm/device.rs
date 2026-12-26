@@ -83,12 +83,13 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
 use narf_lib::sync::IrqSafeSpinLock;
 
+use super::output::Way;
 use super::policy::XfrmPolicy;
 use super::selector::addr_equal;
 use super::state::{XfrmState, EINVAL, EOPNOTSUPP, KM_ACQ};
 use super::uapi::*;
 use super::{Mib, NetXfrm};
-use crate::iface::NetIfaceSnapshot;
+use crate::iface::{DevUid, NetIfaceSnapshot};
 use crate::netdev_notifier as nn;
 
 /// `NETIF_F_GSO_ESP_BIT` (ethtool `tx-esp-segmentation`).
@@ -166,8 +167,8 @@ impl UserOffload {
 /// (`xp->xdo`) binding to a device.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct DevOffload {
-    /// `xso->dev->ifindex`.
-    pub ifindex: u32,
+    /// `xso->dev`.
+    pub dev: DevUid,
     /// The device's namespace when the binding was made.
     pub net_ns_id: u64,
     /// `XFRM_DEV_OFFLOAD_IN` / `_OUT` / `_FWD`.
@@ -191,8 +192,9 @@ impl DevOffload {
         if self.ty == XFRM_DEV_OFFLOAD_PACKET {
             flags |= XFRM_OFFLOAD_PACKET;
         }
+        let dev = crate::iface::lookup_uid(self.dev);
         UserOffload {
-            ifindex: self.ifindex as i32,
+            ifindex: dev.map_or(0, |dev| dev.ifindex as i32),
             flags,
         }
     }
@@ -248,7 +250,7 @@ pub trait XfrmDevOps: Send + Sync {
 }
 
 struct OpsEntry {
-    ifindex: u32,
+    dev: DevUid,
     ops: Arc<dyn XfrmDevOps>,
 }
 
@@ -265,11 +267,8 @@ pub fn set_xfrmdev_ops(name: &str, ops: Arc<dyn XfrmDevOps>) -> bool {
     };
     ensure_notifier();
     let mut g = OPS.lock();
-    g.retain(|e| e.ifindex != dev.ifindex);
-    g.push(OpsEntry {
-        ifindex: dev.ifindex,
-        ops,
-    });
+    g.retain(|e| e.dev != dev.uid);
+    g.push(OpsEntry { dev: dev.uid, ops });
     true
 }
 
@@ -280,14 +279,14 @@ pub fn clear_xfrmdev_ops(name: &str) {
         return;
     };
     dev_flush(&dev);
-    OPS.lock().retain(|e| e.ifindex != dev.ifindex);
+    OPS.lock().retain(|e| e.dev != dev.uid);
 }
 
-/// The ops of the device with `ifindex`.
-pub fn xfrmdev_ops(ifindex: u32) -> Option<Arc<dyn XfrmDevOps>> {
+/// `dev->xfrmdev_ops`.
+pub fn xfrmdev_ops(dev: DevUid) -> Option<Arc<dyn XfrmDevOps>> {
     OPS.lock()
         .iter()
-        .find(|e| e.ifindex == ifindex)
+        .find(|e| e.dev == dev)
         .map(|e| e.ops.clone())
 }
 
@@ -296,28 +295,24 @@ fn dev_by_index(net_ns_id: u64, ifindex: i32) -> Option<NetIfaceSnapshot> {
     if ifindex <= 0 {
         return None;
     }
-    crate::iface::lookup_ifindex(ifindex as u32).filter(|d| d.net_ns_id == net_ns_id)
+    crate::iface::by_index_in(net_ns_id, ifindex as u32)
 }
 
-/// `__xfrm_dst_lookup(...)->dev`: the device of the route to `daddr`.
-pub(crate) fn route_dev(net_ns_id: u64, family: u16, daddr: &XAddr) -> Option<NetIfaceSnapshot> {
+/// `__xfrm_dst_lookup(...)->dev`: the device of the route to `daddr`, looked up by
+/// `way`.
+fn route_dev(net_ns_id: u64, family: u16, daddr: &XAddr, way: &Way) -> Option<NetIfaceSnapshot> {
     if family == AF_INET {
         let d = [daddr[0], daddr[1], daddr[2], daddr[3]];
         if crate::iface::is_local_addr_in(net_ns_id, d) {
             return crate::iface::lookup_in(net_ns_id, "lo");
         }
-        let r = crate::route::route_lookup_in(net_ns_id, crate::ipv4::Ipv4Addr(d))?;
+        let r = crate::route::route_output(&way.flow4(net_ns_id, d)).ok()?;
         return crate::iface::lookup_in(net_ns_id, &r.iface);
     }
     if crate::ipv6::addrs::is_local_in(net_ns_id, daddr) {
         return crate::iface::lookup_in(net_ns_id, "lo");
     }
-    let name = match crate::ipv6::route::lookup_in(net_ns_id, daddr, None) {
-        crate::ipv6::route::NextHop::Direct(i) => i,
-        crate::ipv6::route::NextHop::Gateway { iface, .. } => iface,
-        crate::ipv6::route::NextHop::Unreachable => return None,
-    };
-    crate::iface::lookup_in(net_ns_id, &name)
+    way.egress6(net_ns_id, daddr).map(|(dev, _)| dev)
 }
 
 // ── SAs ────────────────────────────────────────────────────────────────
@@ -345,18 +340,23 @@ pub fn state_add(n: &NetXfrm, x: &Arc<XfrmState>, xuo: &UserOffload) -> Result<(
     let dev = match dev_by_index(n.net_ns_id, xuo.ifindex) {
         Some(d) => d,
         None => {
-            let (_, daddr) = if inbound {
+            let (saddr, daddr) = if inbound {
                 (&x.daddr, &x.saddr)
             } else {
                 (&x.saddr, &x.daddr)
             };
-            match route_dev(n.net_ns_id, x.family, daddr) {
+            let way = Way {
+                src: *saddr,
+                mark: Way::default().through(x).mark,
+                ..Way::default()
+            };
+            match route_dev(n.net_ns_id, x.family, daddr, &way) {
                 Some(d) => d,
                 None => return if packet { Err(EINVAL) } else { Ok(()) },
             }
         }
     };
-    let Some(ops) = xfrmdev_ops(dev.ifindex) else {
+    let Some(ops) = xfrmdev_ops(dev.uid) else {
         return if packet { Err(EINVAL) } else { Ok(()) };
     };
     if !packet && x.esn() && !ops.has_advance_esn() {
@@ -368,7 +368,7 @@ pub fn state_add(n: &NetXfrm, x: &Arc<XfrmState>, xuo: &UserOffload) -> Result<(
     }
     ensure_notifier();
     let mut xso = DevOffload {
-        ifindex: dev.ifindex,
+        dev: dev.uid,
         net_ns_id: dev.net_ns_id,
         dir: if inbound {
             XFRM_DEV_OFFLOAD_IN
@@ -399,7 +399,7 @@ pub fn state_add(n: &NetXfrm, x: &Arc<XfrmState>, xuo: &UserOffload) -> Result<(
 /// `xfrm_state_find` for a packet-offload policy with no SA: the larval
 /// state goes to the policy's device with `XFRM_DEV_OFFLOAD_FLAG_ACQ`.
 pub(crate) fn state_add_acquire(x: &Arc<XfrmState>, xdo: &DevOffload) -> Result<(), i32> {
-    let ops = xfrmdev_ops(xdo.ifindex).ok_or(EINVAL)?;
+    let ops = xfrmdev_ops(xdo.dev).ok_or(EINVAL)?;
     let mut xso = DevOffload {
         ty: XFRM_DEV_OFFLOAD_PACKET,
         flags: XFRM_DEV_OFFLOAD_FLAG_ACQ,
@@ -417,7 +417,7 @@ pub fn state_release(x: &XfrmState) {
     let Some(xso) = x.xso.lock().take() else {
         return;
     };
-    if let Some(ops) = xfrmdev_ops(xso.ifindex) {
+    if let Some(ops) = xfrmdev_ops(xso.dev) {
         ops.state_delete(x, &xso);
         ops.state_free(x, &xso);
     }
@@ -428,7 +428,7 @@ pub fn state_update_stats(x: &XfrmState) {
     let Some(xso) = x.offload() else {
         return;
     };
-    if let Some(ops) = xfrmdev_ops(xso.ifindex) {
+    if let Some(ops) = xfrmdev_ops(xso.dev) {
         ops.state_update_stats(x, &xso);
     }
 }
@@ -441,7 +441,7 @@ pub(crate) fn state_advance_esn(x: &XfrmState) {
     let Some(xso) = x.offload() else {
         return;
     };
-    if let Some(ops) = xfrmdev_ops(xso.ifindex) {
+    if let Some(ops) = xfrmdev_ops(xso.dev) {
         ops.state_advance_esn(x, &xso);
     }
 }
@@ -462,7 +462,7 @@ pub fn policy_add(n: &NetXfrm, pol: &XfrmPolicy, xuo: &UserOffload, dir: u8) -> 
         return Err(EINVAL);
     }
     let dev = dev_by_index(n.net_ns_id, xuo.ifindex).ok_or(EINVAL)?;
-    let ops = xfrmdev_ops(dev.ifindex)
+    let ops = xfrmdev_ops(dev.uid)
         .filter(|o| o.has_policy_ops())
         .ok_or(EINVAL)?;
     let dir = match dir {
@@ -473,7 +473,7 @@ pub fn policy_add(n: &NetXfrm, pol: &XfrmPolicy, xuo: &UserOffload, dir: u8) -> 
     };
     ensure_notifier();
     let mut xdo = DevOffload {
-        ifindex: dev.ifindex,
+        dev: dev.uid,
         net_ns_id: dev.net_ns_id,
         dir,
         ty: XFRM_DEV_OFFLOAD_PACKET,
@@ -490,7 +490,7 @@ pub fn policy_release(pol: &XfrmPolicy) {
     let Some(xdo) = pol.xdo.lock().take() else {
         return;
     };
-    if let Some(ops) = xfrmdev_ops(xdo.ifindex) {
+    if let Some(ops) = xfrmdev_ops(xdo.dev) {
         ops.policy_delete(pol, &xdo);
         ops.policy_free(pol, &xdo);
     }
@@ -501,13 +501,13 @@ pub fn policy_release(pol: &XfrmPolicy) {
 /// The `xfrm_offload` of a transmitted packet ([`crate::TxMeta::xfrm`]):
 /// which SA the device works for and where the ESP header is. Kept to 12
 /// bytes (`Option` of it too): every [`crate::TxMeta`] carries one. The
-/// SA is the one bound to `ifindex` with `handle`; its IV and ICV lengths
+/// SA is the one bound to `dev` with `handle`; its IV and ICV lengths
 /// are in the driver's own table, and `xo->seq` is in the packet
 /// ([`Self::seq`]).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct XfrmTxOffload {
-    /// `xso.dev->ifindex`: the only device that may take the packet.
-    pub ifindex: NonZeroU32,
+    /// `xso.dev` ([`DevUid::raw`]): the only device that may take the packet.
+    pub dev: NonZeroU32,
     /// `xso.offload_handle`.
     pub handle: u32,
     /// Crypto offload: offset of the ESP header from the network (IP)
@@ -552,18 +552,17 @@ pub(crate) enum Validated {
 /// packet-offload packet on the wrong device is dropped: it would leave
 /// in the clear.
 pub(crate) fn validate_xmit(dev: &NetIfaceSnapshot, frame: &[u8], xo: &XfrmTxOffload) -> Validated {
-    let same = dev.ifindex == xo.ifindex.get();
+    let bound = DevUid::from_raw(xo.dev.get());
+    let same = dev.uid == bound;
     if xo.ty == XFRM_DEV_OFFLOAD_PACKET {
         return if same { Validated::Hw } else { Validated::Drop };
     }
-    if same && dev.driver_features & NETIF_F_HW_ESP != 0 && xfrmdev_ops(dev.ifindex).is_some() {
+    if same && dev.driver_features & NETIF_F_HW_ESP != 0 && xfrmdev_ops(dev.uid).is_some() {
         return Validated::Hw;
     }
     // The SA lives in the namespace of the device it is bound to.
-    let owner =
-        crate::iface::lookup_ifindex(xo.ifindex.get()).map_or(dev.net_ns_id, |d| d.net_ns_id);
-    let x = super::net_if_exists(owner)
-        .and_then(|n| n.state_find_offloaded(xo.ifindex.get(), xo.handle));
+    let owner = crate::iface::lookup_uid(bound).map_or(dev.net_ns_id, |d| d.net_ns_id);
+    let x = super::net_if_exists(owner).and_then(|n| n.state_find_offloaded(bound, xo.handle));
     match x.and_then(|x| sw_fallback(&x, frame, xo)) {
         Some(f) => Validated::Sw(f),
         None => {
@@ -632,7 +631,7 @@ pub(crate) fn offload_ok(
     route_dev: &NetIfaceSnapshot,
     mtu: u32,
 ) -> bool {
-    if x.proto != IPPROTO_ESP || route_dev.ifindex != xso.ifindex {
+    if x.proto != IPPROTO_ESP || route_dev.uid != xso.dev {
         return false;
     }
     // ESP-in-TCP leaves through a TCP connection, not the device; the
@@ -658,7 +657,7 @@ pub(crate) fn offload_ok(
         Some(4 | 6) => {}
         _ => return false,
     }
-    match xfrmdev_ops(xso.ifindex) {
+    match xfrmdev_ops(xso.dev) {
         Some(ops) => ops.offload_ok(x, xso, pkt),
         None => false,
     }
@@ -724,7 +723,7 @@ pub(crate) fn rx_pending() -> bool {
 
 /// Whether interface `iface` of namespace `ns` is the device of `xso`.
 fn received_on(ns: u64, iface: &str, xso: &DevOffload) -> bool {
-    crate::iface::lookup_in(ns, iface).is_some_and(|d| d.ifindex == xso.ifindex)
+    crate::iface::lookup_in(ns, iface).is_some_and(|d| d.uid == xso.dev)
 }
 
 /// The crypto-offload mark for the ESP packet with SPI `spi` to `daddr`
@@ -812,7 +811,7 @@ fn dev_flush(dev: &NetIfaceSnapshot) {
     let Some(n) = super::net_if_exists(dev.net_ns_id) else {
         return;
     };
-    let on_dev = |o: Option<DevOffload>| o.is_some_and(|o| o.ifindex == dev.ifindex);
+    let on_dev = |o: Option<DevOffload>| o.is_some_and(|o| o.dev == dev.uid);
     for x in n.states() {
         if !x.kern() && on_dev(x.offload()) {
             n.state_delete(&x);
@@ -835,7 +834,7 @@ fn api_check(dev: &NetIfaceSnapshot) -> i32 {
     if f & NETIF_F_HW_ESP_TX_CSUM != 0 && f & NETIF_F_HW_ESP == 0 {
         return nn::NOTIFY_BAD;
     }
-    if f & NETIF_F_HW_ESP != 0 && xfrmdev_ops(dev.ifindex).is_none() {
+    if f & NETIF_F_HW_ESP != 0 && xfrmdev_ops(dev.uid).is_none() {
         return nn::NOTIFY_BAD;
     }
     nn::NOTIFY_DONE
@@ -855,8 +854,8 @@ fn xfrm_dev_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
         nn::NETDEV_UNREGISTER => {
             dev_flush(dev);
             // The device itself went (not a namespace move): its ops too.
-            if crate::iface::lookup_ifindex(dev.ifindex).is_none() {
-                OPS.lock().retain(|e| e.ifindex != dev.ifindex);
+            if crate::iface::lookup_uid(dev.uid).is_none() {
+                OPS.lock().retain(|e| e.dev != dev.uid);
             }
             nn::NOTIFY_DONE
         }
@@ -890,15 +889,16 @@ mod tests {
             flags: XFRM_OFFLOAD_INBOUND | XFRM_OFFLOAD_PACKET,
         };
         assert_eq!(UserOffload::parse(&u.to_bytes()), u);
+        // No device is `dev`, so it has no number.
         let xso = DevOffload {
-            ifindex: 7,
+            dev: DevUid::NONE,
             net_ns_id: 0,
             dir: XFRM_DEV_OFFLOAD_IN,
             ty: XFRM_DEV_OFFLOAD_PACKET,
             flags: 0,
             handle: 3,
         };
-        assert_eq!(xso.to_user(), u);
+        assert_eq!(xso.to_user(), UserOffload { ifindex: 0, ..u });
         let out = DevOffload {
             dir: XFRM_DEV_OFFLOAD_OUT,
             ty: XFRM_DEV_OFFLOAD_CRYPTO,

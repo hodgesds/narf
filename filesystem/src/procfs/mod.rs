@@ -189,9 +189,10 @@ pub(crate) fn pid_entry_ino(pid: u64, name: &str) -> u64 {
 /// The key of the inode `ino` in the directory of the process or thread `task`:
 /// a later one with the same number has other inodes.
 fn process_inode_key(task: u64, ino: u64) -> crate::InodeKey {
+    let instance = task_ops::ops().map_or(0, |ops| ops.instance(task));
     crate::InodeKey {
         dev: 0,
-        space: task_ops::ops().map_or(0, |ops| ops.instance(task)),
+        space: crate::InodeKey::stand_in([instance, 0, 0]),
         ino,
     }
 }
@@ -606,7 +607,8 @@ pub fn process_vnr(pid: u64) -> u64 {
     pid_report(pid).unwrap_or(0)
 }
 
-pub(crate) fn current_pid() -> u64 {
+/// The process id of the caller, 0 when there is none.
+pub fn current_pid() -> u64 {
     let v = CURRENT_PID_HOOK.load(Ordering::Acquire);
     if v == 0 {
         return 0;
@@ -3557,7 +3559,8 @@ impl DirOps for ProcDynamicDir {
     }
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
         let mut path: Vec<&str> = self.path_components.iter().map(String::as_str).collect();
-        path.push(name);
+        let name = sys_net::component_of(&path, name)?;
+        path.push(&name);
         if !sys_net::is_here(&path) {
             return None;
         }
@@ -3575,13 +3578,14 @@ impl DirOps for ProcDynamicDir {
 
     fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
         let mut path: Vec<&str> = self.path_components.iter().map(String::as_str).collect();
-        path.push(name);
+        let name = sys_net::component_of(&path, name)?;
+        path.push(&name);
         if !sys_net::is_here(&path) {
             return None;
         }
         if matches!(lookup_registry(&path), Some(ProcNodeSnapshot::Dir(_))) {
             let mut child_components = self.path_components.clone();
-            child_components.push(String::from(name));
+            child_components.push(name);
             return Some(Arc::new(ProcDynamicDir {
                 path_components: child_components,
             }));
@@ -3620,7 +3624,7 @@ impl DirOps for ProcDynamicDir {
                     ProcNodeKind::Symlink => FileType::Symlink,
                 };
                 DirEntry {
-                    name: name.into(),
+                    name: sys_net::shown_in(&comps, name).into(),
                     file_type,
                 }
             })

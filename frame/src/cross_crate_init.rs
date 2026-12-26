@@ -66,7 +66,7 @@ fn install_proc_mountinfo_hook() {
     // ONLY via inotify_add_watch(..., "cgroup.events", IN_MODIFY)
     // (systemd src/core/cgroup.c). Without this, every Type=forking start
     // job hangs forever waiting for a notification that never comes.
-    narf_filesystem::set_modify_notifier(narf_userspace::mqueue::notify_modify_inode);
+    narf_filesystem::set_modify_notifier(narf_userspace::notify_modify_inode);
 }
 
 /// Wake poll/epoll waiters after a mount-table mutation. `/proc/*/mountinfo`
@@ -210,116 +210,26 @@ fn install_proc_ext_hooks() {
     narf_filesystem::procfs::set_sched_snapshot_hook(narf_userspace::handlers::proc_sched_snapshot);
     // /proc/sysvipc/{sem,msg,shm}: the SysV IPC tables ipcs/lsipc read.
     narf_filesystem::procfs::set_sysvipc_hook(narf_userspace::proc_sysvipc_table);
-    // /sys/class/net/<dev>: every interface the network stack has, under the
-    // name and ifindex rtnetlink reports, so udev's database (keyed on
+    // /sys/class/net/<dev>: every interface the network stack has, in its network
+    // namespace and under the name and ifindex rtnetlink reports, so udev's database (keyed on
     // ifindex) and NetworkManager agree about which device is which.
     narf_filesystem::install_net_snapshot_hook(|| {
-        let wireless_ifaces = narf_wireless::registry::list();
-        narf_net::iface::snapshot_all()
-            .into_iter()
-            .map(move |nic| {
-                let pci_parent = narf_net::iface::driver_info(&nic.name).and_then(
-                    |(driver, _version, bus_info)| {
-                        narf_bus::devices().into_iter().find_map(|device| {
-                            let narf_bus::BusAddr::Pcie(address) = device.addr else {
-                                return None;
-                            };
-                            let expected = alloc::format!("{address:?}");
-                            let bus_str = bus_info.strip_prefix("pcie:").unwrap_or(&bus_info);
-                            if bus_str != expected {
-                                return None;
-                            }
-                            Some(narf_filesystem::sysfs::NetPciParent {
-                                segment: address.segment,
-                                bus: address.bus,
-                                device: address.device,
-                                function: address.function,
-                                vendor_id: device.id.vendor,
-                                device_id: device.id.device,
-                                subsystem_vendor_id: device.id.subsystem_vendor,
-                                subsystem_device_id: device.id.subsystem_id,
-                                class: device.id.class,
-                                driver: alloc::string::String::from(driver),
-                            })
-                        })
-                    },
-                );
-                let is_wireless = nic.name.starts_with("wlan")
-                    || nic.name.starts_with("p2p-")
-                    || nic.link_layer == narf_net::iface::LinkLayer::Ieee80211Radiotap
-                    || wireless_ifaces.iter().any(|iface| iface.name() == nic.name);
-                narf_filesystem::sysfs::NetIfaceInfo {
-                    loopback: nic.name == "lo",
-                    name: nic.name,
-                    is_wireless,
-                    mac: nic.mac,
-                    mtu: nic.mtu,
-                    link_up: nic.link_up,
-                    carrier: nic.carrier,
-                    ifindex: nic.ifindex,
-                    promisc: nic.promisc,
-                    allmulti: nic.allmulti,
-                    name_assign_type: nic.name_assign_type,
-                    addr_assign_type: nic.addr_assign_type,
-                    dev_id: nic.dev_id,
-                    dev_port: nic.dev_port,
-                    link_mode: nic.link_mode,
-                    netdev_group: nic.netdev_group,
-                    dormant: nic.dormant,
-                    testing: nic.testing,
-                    carrier_changes: nic.carrier_changes,
-                    carrier_up_count: nic.carrier_up_count,
-                    carrier_down_count: nic.carrier_down_count,
-                    speed_mbps: nic.speed_mbps,
-                    duplex: nic.duplex.map(|duplex| match duplex {
-                        narf_net::iface::LinkDuplex::Half => {
-                            narf_filesystem::sysfs::NetDuplex::Half
-                        }
-                        narf_net::iface::LinkDuplex::Full => {
-                            narf_filesystem::sysfs::NetDuplex::Full
-                        }
-                    }),
-                    ifalias: nic.ifalias,
-                    tx_queue_len: nic.tx_queue_len,
-                    gro_flush_timeout_ns: nic.gro_flush_timeout_ns,
-                    napi_defer_hard_irqs: nic.napi_defer_hard_irqs,
-                    proto_down: nic.proto_down,
-                    threaded: nic.threaded,
-                    stats: narf_filesystem::sysfs::NetIfaceStats {
-                        rx_packets: nic.stats.rx_packets,
-                        tx_packets: nic.stats.tx_packets,
-                        rx_bytes: nic.stats.rx_bytes,
-                        tx_bytes: nic.stats.tx_bytes,
-                        rx_errors: nic.stats.rx_errs,
-                        tx_errors: nic.stats.tx_errs,
-                        rx_dropped: nic.stats.rx_drop,
-                        tx_dropped: nic.stats.tx_drop,
-                        multicast: nic.stats.rx_multicast,
-                        collisions: nic.stats.tx_colls,
-                        rx_length_errors: nic.stats.rx_length_errors,
-                        rx_over_errors: nic.stats.rx_over_errors,
-                        rx_crc_errors: nic.stats.rx_crc_errors,
-                        rx_frame_errors: nic.stats.rx_frame,
-                        rx_fifo_errors: nic.stats.rx_fifo,
-                        rx_missed_errors: nic.stats.rx_missed_errors,
-                        tx_aborted_errors: nic.stats.tx_aborted_errors,
-                        tx_carrier_errors: nic.stats.tx_carrier,
-                        tx_fifo_errors: nic.stats.tx_fifo,
-                        tx_heartbeat_errors: nic.stats.tx_heartbeat_errors,
-                        tx_window_errors: nic.stats.tx_window_errors,
-                        rx_compressed: nic.stats.rx_compressed,
-                        tx_compressed: nic.stats.tx_compressed,
-                        rx_nohandler: nic.stats.rx_nohandler,
-                    },
-                    pci_parent,
-                }
-            })
-            .collect()
+        let wireless = narf_wireless::registry::list();
+        let devices = narf_net::iface::snapshot_for_sysfs().into_iter();
+        devices.map(|nic| net_iface_info(nic, &wireless)).collect()
+    });
+    narf_filesystem::sysfs::install_net_device_hook(|key| {
+        let nic = narf_net::iface::snapshot_by_sysfs_key(key)?;
+        Some(net_iface_info(nic, &narf_wireless::registry::list()))
+    });
+    narf_filesystem::sysfs::install_net_iflink_hook(|key| {
+        let nic = narf_net::iface::snapshot_by_sysfs_key(key)?;
+        Some(narf_net::netlink_route::link_ops::dev_get_iflink(&nic))
     });
     // /sys/bus/pci/devices/<PF>/sriov_numvfs: resolve the function
     // to its netdev (the driver_info bus_info match the snapshot
-    // hook above uses for pci_parent) and drive the PF's
-    // NicControl SR-IOV admin path.
+    // hook above uses for pci_parent), in whatever network namespace it
+    // is, and drive the PF's NicControl SR-IOV admin path.
     narf_filesystem::install_sriov_hook(|segment, bus, device, function, set| {
         let address = narf_bus::PcieAddr {
             segment,
@@ -328,7 +238,7 @@ fn install_proc_ext_hooks() {
             function,
         };
         let expected = alloc::format!("{address:?}");
-        let name = narf_net::iface::snapshot_all()
+        let name = narf_net::iface::snapshot_every_namespace()
             .into_iter()
             .find_map(|nic| {
                 let (_, _, bus_info) = narf_net::iface::driver_info(&nic.name)?;
@@ -440,6 +350,7 @@ fn install_net_stack() {
     // only now, when the complete interface inventory exists, and place its
     // ADD events in the bounded replay window before PID 1 starts udevd.
     // Doing this from Stage::Late ran too early and queued zero devices.
+    narf_filesystem::sysfs::install_mounter_net_ns(caller_net_ns_id);
     narf_filesystem::sysfs::populate_net_class();
     narf_filesystem::uevent::begin_boot_udevd_replay();
     let events = narf_filesystem::sysfs::emit_net_device_add_events();
@@ -502,6 +413,107 @@ fn install_net_stack() {
 // per crate) and the FS surface (a single SnapshotXxx wire-format
 // type per file). Tiny adapter fns convert one to the other.
 
+/// What sysfs shows of the device `nic`.
+fn net_iface_info(
+    nic: narf_net::iface::NetIfaceSnapshot,
+    wireless: &[alloc::sync::Arc<dyn narf_wireless::WirelessNetIface>],
+) -> narf_filesystem::sysfs::NetIfaceInfo {
+    let pci_parent =
+        narf_net::iface::driver_info(&nic.name).and_then(|(driver, _version, bus_info)| {
+            narf_bus::devices().into_iter().find_map(|device| {
+                let narf_bus::BusAddr::Pcie(address) = device.addr else {
+                    return None;
+                };
+                let expected = alloc::format!("{address:?}");
+                let bus_str = bus_info.strip_prefix("pcie:").unwrap_or(&bus_info);
+                if bus_str != expected {
+                    return None;
+                }
+                Some(narf_filesystem::sysfs::NetPciParent {
+                    segment: address.segment,
+                    bus: address.bus,
+                    device: address.device,
+                    function: address.function,
+                    vendor_id: device.id.vendor,
+                    device_id: device.id.device,
+                    subsystem_vendor_id: device.id.subsystem_vendor,
+                    subsystem_device_id: device.id.subsystem_id,
+                    class: device.id.class,
+                    driver: alloc::string::String::from(driver),
+                })
+            })
+        });
+    // Every radio is one of the initial namespace.
+    let is_wireless = nic.net_ns_id == 0
+        && (nic.name.starts_with("wlan")
+            || nic.name.starts_with("p2p-")
+            || nic.link_layer == narf_net::iface::LinkLayer::Ieee80211Radiotap
+            || wireless.iter().any(|iface| iface.name() == nic.name));
+    narf_filesystem::sysfs::NetIfaceInfo {
+        loopback: nic.name == "lo",
+        key: narf_net::iface::sysfs_key(nic.net_ns_id, &nic.name).into_owned(),
+        net_ns: nic.net_ns_id,
+        name: alloc::string::String::from(&*nic.ifname),
+        is_wireless,
+        mac: nic.mac,
+        mtu: nic.mtu,
+        link_up: nic.link_up,
+        carrier: nic.carrier,
+        ifindex: nic.ifindex,
+        promisc: nic.promisc,
+        allmulti: nic.allmulti,
+        name_assign_type: nic.name_assign_type,
+        addr_assign_type: nic.addr_assign_type,
+        dev_id: nic.dev_id,
+        dev_port: nic.dev_port,
+        link_mode: nic.link_mode,
+        netdev_group: nic.netdev_group,
+        dormant: nic.dormant,
+        testing: nic.testing,
+        carrier_changes: nic.carrier_changes,
+        carrier_up_count: nic.carrier_up_count,
+        carrier_down_count: nic.carrier_down_count,
+        speed_mbps: nic.speed_mbps,
+        duplex: nic.duplex.map(|duplex| match duplex {
+            narf_net::iface::LinkDuplex::Half => narf_filesystem::sysfs::NetDuplex::Half,
+            narf_net::iface::LinkDuplex::Full => narf_filesystem::sysfs::NetDuplex::Full,
+        }),
+        ifalias: nic.ifalias,
+        tx_queue_len: nic.tx_queue_len,
+        gro_flush_timeout_ns: nic.gro_flush_timeout_ns,
+        napi_defer_hard_irqs: nic.napi_defer_hard_irqs,
+        proto_down: nic.proto_down,
+        threaded: nic.threaded,
+        stats: narf_filesystem::sysfs::NetIfaceStats {
+            rx_packets: nic.stats.rx_packets,
+            tx_packets: nic.stats.tx_packets,
+            rx_bytes: nic.stats.rx_bytes,
+            tx_bytes: nic.stats.tx_bytes,
+            rx_errors: nic.stats.rx_errs,
+            tx_errors: nic.stats.tx_errs,
+            rx_dropped: nic.stats.rx_drop,
+            tx_dropped: nic.stats.tx_drop,
+            multicast: nic.stats.rx_multicast,
+            collisions: nic.stats.tx_colls,
+            rx_length_errors: nic.stats.rx_length_errors,
+            rx_over_errors: nic.stats.rx_over_errors,
+            rx_crc_errors: nic.stats.rx_crc_errors,
+            rx_frame_errors: nic.stats.rx_frame,
+            rx_fifo_errors: nic.stats.rx_fifo,
+            rx_missed_errors: nic.stats.rx_missed_errors,
+            tx_aborted_errors: nic.stats.tx_aborted_errors,
+            tx_carrier_errors: nic.stats.tx_carrier,
+            tx_fifo_errors: nic.stats.tx_fifo,
+            tx_heartbeat_errors: nic.stats.tx_heartbeat_errors,
+            tx_window_errors: nic.stats.tx_window_errors,
+            rx_compressed: nic.stats.rx_compressed,
+            tx_compressed: nic.stats.tx_compressed,
+            rx_nohandler: nic.stats.rx_nohandler,
+        },
+        pci_parent,
+    }
+}
+
 /// The network namespace of the task reading or writing a file
 /// (`current->nsproxy->net_ns`).
 fn caller_net_ns_id() -> u64 {
@@ -555,10 +567,10 @@ fn install_procfs_net_hooks() {
     }
     narf_net::bonding::install_proc_hooks(bond_proc_add, bond_proc_remove);
     // /sys/class/net/bonding_masters (#4074): same ownership split. Linux
-    // has one per network namespace (`bond_create_sysfs`): the caller's.
+    // has one per network namespace (`bond_create_sysfs`).
     narf_filesystem::sysfs::install_bonding_masters(
-        || narf_net::bonding::masters_show(caller_net_ns_id()),
-        |buf| narf_net::bonding::masters_store(caller_net_ns_id(), buf).map_err(bond_store_errno),
+        narf_net::bonding::masters_show,
+        |net_ns_id, buf| narf_net::bonding::masters_store(net_ns_id, buf).map_err(bond_store_errno),
     );
     narf_filesystem::sysfs::install_bonding_attrs(narf_filesystem::sysfs::BondingAttrHooks {
         is_bond: narf_net::bonding::is_bond_netdev,
@@ -568,8 +580,7 @@ fn install_procfs_net_hooks() {
             narf_net::bonding::bonding_sysfs_store(bond, attr, buf).map_err(bond_store_errno)
         },
         flags: |name| {
-            narf_net::iface::ifindex_of(name)
-                .map_or(0, |ifindex| narf_net::bonding::dev_flags(name, ifindex))
+            narf_net::iface::uid_of(name).map_or(0, |uid| narf_net::bonding::dev_flags(name, uid))
         },
         slave_attrs: narf_net::bonding::BOND_SLAVE_SYSFS_ATTRS,
         slave_show: narf_net::bonding::bonding_slave_sysfs_show,
@@ -611,6 +622,7 @@ fn install_procfs_net_hooks() {
             )
         },
         detach: narf_net::tun_pi::tun_detach,
+        name: narf_net::tun_pi::tun_name,
         read: narf_net::tun_pi::tun_read,
         write: narf_net::tun_pi::tun_write,
         set_persist: narf_net::tun_pi::tun_set_persist,
@@ -649,7 +661,17 @@ fn install_procfs_net_hooks() {
     pn::register_all();
     // Register the system-wide /proc/sys/net/* sysctl keys.
     narf_filesystem::procfs::sys_net::register_all();
-    narf_filesystem::procfs::sys_net::install_device_net(narf_net::iface::net_ns_of);
+    narf_filesystem::procfs::sys_net::install_device_names(
+        narf_filesystem::procfs::sys_net::DeviceNames {
+            net: narf_net::iface::net_ns_of,
+            key: |net_ns_id, name| {
+                narf_net::iface::dev_get_by_name(net_ns_id, name).map(|dev| dev.name)
+            },
+            shown: |net_ns_id, key| {
+                narf_net::iface::net_ns_of(key).map(|_| device_name(net_ns_id, key))
+            },
+        },
+    );
 
     // The reverse direction: let `narf-net` publish each interface's
     // `/proc/sys/net/ipv4/conf/<dev>/*` keys as it registers the interface.
@@ -725,13 +747,18 @@ fn udp_adapter(net_ns_id: u64) -> alloc::vec::Vec<narf_filesystem::procfs::net::
         .collect()
 }
 
+/// The name that programs see of the device that the net stack calls `key`.
+fn device_name(net_ns_id: u64, key: &str) -> alloc::string::String {
+    alloc::string::String::from(&*narf_net::iface::ifname_in(net_ns_id, key))
+}
+
 fn arp_adapter(net_ns_id: u64) -> alloc::vec::Vec<narf_filesystem::procfs::net::ArpSnapshot> {
     narf_net::arp_cache::snapshot_in(net_ns_id)
         .into_iter()
         .map(|a| narf_filesystem::procfs::net::ArpSnapshot {
             ip: a.ip,
             mac: a.mac,
-            iface: a.iface,
+            iface: device_name(net_ns_id, &a.iface),
             flags: a.flags,
         })
         .collect()
@@ -741,7 +768,7 @@ fn route_adapter(net_ns_id: u64) -> alloc::vec::Vec<narf_filesystem::procfs::net
     narf_net::route::snapshot_in(net_ns_id)
         .into_iter()
         .map(|r| narf_filesystem::procfs::net::RouteSnapshot {
-            iface: r.iface,
+            iface: device_name(net_ns_id, &r.iface),
             dst: r.dst,
             gateway: r.gateway,
             flags: r.flags,
@@ -789,7 +816,7 @@ fn ipv6_ifaddr_adapter(
     narf_net::ipv6::addrs::snapshot_in(net_ns_id)
         .into_iter()
         .map(|a| narf_filesystem::procfs::net::Ipv6IfAddrSnapshot {
-            iface: a.iface,
+            iface: device_name(net_ns_id, &a.iface),
             addr: a.addr,
             ifindex: a.ifindex,
             prefix_len: a.prefix_len,
@@ -814,7 +841,7 @@ fn ipv6_route_adapter(
             refcnt: r.refcnt,
             use_count: r.use_count,
             flags: r.flags,
-            iface: r.iface,
+            iface: device_name(net_ns_id, &r.iface),
         })
         .collect()
 }

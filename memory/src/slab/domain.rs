@@ -4,10 +4,12 @@
 
 //! Per-domain slab backing — slice 2 of #4165 (Asterinas-style isolation).
 //!
-//! Behind the `domain_slab` boot flag (off by default; also toggleable at
-//! runtime through `/sys/kernel/mm/domain_slab/enabled`), an allocation made
-//! while a non-FRAME protection domain is current is served from that
-//! domain's own slab pages instead of the shared heap:
+//! Behind the `domain_slab` boot flag (on by default, `domain_slab=off` opts
+//! out; also toggleable at runtime through
+//! `/sys/kernel/mm/domain_slab/enabled`), an allocation made while a domain
+//! that has its own slab ([`has_own_slab`]) is current is served from that
+//! domain's pages instead of the shared heap. FRAME and USERSPACE_K, where
+//! the kernel's own code and every system call run, stay on the shared heap:
 //!
 //!   * One central free list per `(domain, class)` — 16 domains × 9 size
 //!     classes, each with its own lock, so allocation and reclaim for
@@ -41,18 +43,22 @@
 //!     until reboot; that is the deliberate price of never writing
 //!     through a foreign domain's key.
 //!   * Large allocations (> largest class) in a domain get domain-owned
-//!     contiguous buddy pages recorded in a fixed registry — no vmalloc
-//!     scatter and no silent shared-heap fallback. If the registry is full
-//!     the allocation fails rather than landing in shared memory.
+//!     contiguous buddy pages recorded in a fixed registry, with no vmalloc
+//!     scatter. If the registry is full the domain's slab refuses.
 //!   * Per-domain watermarks and quotas: `limit_bytes` is a hard cap on
-//!     both live usage and footprint (0 = unlimited); an allocation that
-//!     would cross it fails with `NoMemory` after first reclaiming the
-//!     domain's empty pages. `watermark_bytes` is the soft threshold that
+//!     both live usage and footprint of the domain's own pages (0 =
+//!     unlimited); an allocation that would cross it is refused with
+//!     `NoMemory`, once reclaiming the domain's empty pages cannot make room.
+//!     For a driver the global allocator then takes the memory from the
+//!     shared heap, uncharged and counted in `shared_fallbacks`
+//!     ([`alloc_past_quota`]): a null there is a kernel panic, and what runs
+//!     in a driver's scope includes the kernel's own code that the driver
+//!     called. `watermark_bytes` is the soft threshold that
 //!     flags the domain for background reclaim of its empty pages.
 //!     Both are root-writable through sysfs (`domain<N>/limit_bytes`,
 //!     `domain<N>/watermark_bytes`); lowering a limit below current usage
-//!     evicts nothing live — new allocations simply reject until usage
-//!     falls back under the cap.
+//!     evicts nothing live — new allocations are refused there until
+//!     usage falls back under the cap.
 //!   * Parallel reclaim hooks: `claim_reclaim_work` hands distinct
 //!     over-watermark domains to distinct callers (per-domain claim flag +
 //!     rotating cursor), so several CPUs can reclaim several domains
@@ -63,15 +69,15 @@
 //!     may allocate at all. `mark_domains_ready` — called once the standard
 //!     domains are installed, before any driver probe — runs the
 //!     transition (domain allocation refused, footprint verified zero by
-//!     construction) and opens the ready phase. With the flag on, a
-//!     non-FRAME allocation before ready fails closed with `NoMemory`
-//!     rather than silently landing in the shared heap; FRAME allocations
-//!     are unaffected in every phase.
+//!     construction) and opens the ready phase. With the flag on,
+//!     such an allocation before ready fails closed with `NoMemory`
+//!     rather than silently landing in the shared heap; FRAME and
+//!     USERSPACE_K allocations are unaffected in every phase.
 //!   * Small-machine footprint budget: domain pages are lazy (nothing is
 //!     preallocated per domain; an unused domain costs only its static
 //!     accounting), empty pages are reclaimed on watermark drain, quota
 //!     pressure and shrink, and the defaults are tight — 2 MiB limit /
-//!     1 MiB watermark per non-FRAME domain and a 16 MiB global domain
+//!     1 MiB watermark per domain with its own slab and a 16 MiB global domain
 //!     footprint budget — all root-raisable through sysfs when a driver
 //!     legitimately needs more (`quota_rejects` shows when it does).
 //!   * Footprint accounting: per-domain usage (live bytes charged at class
@@ -97,9 +103,10 @@ use crate::frame::{alloc_frame, alloc_pages_on, current_cpu_node, free_pages, Ph
 /// Protection domains are a 4-bit hardware budget (PKS keys / MTE tags).
 pub const N_DOMAINS: usize = 16;
 
-/// Master switch. Off by default; set from the `domain_slab` boot flag or
-/// sysfs. Turning it off stops new domain allocations; frees of existing
-/// domain blocks keep routing by owner regardless (see `ever_used`).
+/// Master switch. Off until boot sets it from the `domain_slab` flag, which
+/// defaults to on; sysfs can change it. Turning it off stops new domain
+/// allocations; frees of existing domain blocks keep routing by owner
+/// regardless (see `ever_used`).
 static ENABLED: AtomicBool = AtomicBool::new(false);
 /// Latched once any domain allocation has happened, so the free path knows
 /// it must consult the frame-owner record. Before that, frees pay nothing.
@@ -149,6 +156,40 @@ pub fn set_enabled(on: bool) {
         EVER_USED.store(true, Ordering::Relaxed);
     }
     ENABLED.store(on, Ordering::Relaxed);
+}
+
+/// Whether allocations made in `domain` come from slab pages of its own.
+///
+/// Not FRAME's, and not USERSPACE_K's: the kernel side of every user task
+/// runs in USERSPACE_K, so what it allocates are the kernel's own objects
+/// (mappings, page tables' metadata, open files, sockets, page-cache nodes).
+/// They live as long as any program needs them and are freed by whichever
+/// kernel task drops them last. A quota there would be one for all programs
+/// together, and reaching it is a failed kernel allocation, not an error for
+/// one program; frees from kernel tasks would fill the deferred ring and leak.
+/// What one program may use is limited by its memory cgroup and its rlimits.
+pub const fn has_own_slab(domain: DomainId) -> bool {
+    domain.raw() != DomainId::FRAME.raw() && domain.raw() != DomainId::USERSPACE_K.raw()
+}
+
+/// Print what `domain`'s quota stands at, for the report of a failed
+/// allocation. Loads only, no lock. Out of line, because that report ends the
+/// kernel's deepest call path.
+#[cold]
+#[inline(never)]
+pub(crate) fn write_quota(out: &mut impl core::fmt::Write, domain: DomainId) -> core::fmt::Result {
+    let st = state(domain);
+    writeln!(
+        out,
+        "frame: domain {} slab: usage {} footprint {} limit {}, all domains {} of {}, refused {}",
+        domain.raw(),
+        st.usage_bytes.load(Ordering::Relaxed),
+        st.footprint(),
+        st.limit_bytes.load(Ordering::Relaxed),
+        global_footprint(),
+        global_limit(),
+        st.quota_rejects.load(Ordering::Relaxed),
+    )
 }
 
 pub(crate) fn ever_used() -> bool {
@@ -303,17 +344,20 @@ struct DomainState {
     deferred_overflow: AtomicU64,
     deferred_leaked_bytes: AtomicU64,
     quota_rejects: AtomicU64,
+    shared_fallbacks: AtomicU64,
     reclaim_pages: AtomicU64,
     wants_reclaim: AtomicBool,
     reclaim_claimed: AtomicBool,
 }
 
 /// Tight small-machine defaults (root-raisable via sysfs): per-domain
-/// hard limit and soft watermark for every non-FRAME domain.
+/// hard limit and soft watermark, in force for every domain that has its
+/// own slab ([`has_own_slab`]).
 pub const DEFAULT_LIMIT_BYTES: usize = 2 * 1024 * 1024;
 pub const DEFAULT_WATERMARK_BYTES: usize = 1024 * 1024;
 /// Global cap on summed domain footprint, so 15 domains at their
-/// per-domain limits cannot collectively exhaust a small machine.
+/// per-domain limits cannot collectively exhaust a small machine with
+/// their own pages. What [`alloc_past_quota`] serves is not in it.
 pub const DEFAULT_GLOBAL_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 
 static GLOBAL_LIMIT_BYTES: AtomicUsize = AtomicUsize::new(DEFAULT_GLOBAL_LIMIT_BYTES);
@@ -365,12 +409,12 @@ fn uncharge_global(bytes: usize) {
 
 impl DomainState {
     const fn new(domain: usize) -> Self {
-        // FRAME (0) is the shared heap and is never charged; every other
-        // domain starts tight.
-        let (limit, watermark) = if domain == 0 {
-            (0, 0)
-        } else {
+        // A domain on the shared heap is never charged; every other one
+        // starts tight.
+        let (limit, watermark) = if has_own_slab(DomainId::new(domain as u8)) {
             (DEFAULT_LIMIT_BYTES, DEFAULT_WATERMARK_BYTES)
+        } else {
+            (0, 0)
         };
         Self {
             limit_bytes: AtomicUsize::new(limit),
@@ -389,6 +433,7 @@ impl DomainState {
             deferred_overflow: AtomicU64::new(0),
             deferred_leaked_bytes: AtomicU64::new(0),
             quota_rejects: AtomicU64::new(0),
+            shared_fallbacks: AtomicU64::new(0),
             reclaim_pages: AtomicU64::new(0),
             wants_reclaim: AtomicBool::new(false),
             reclaim_claimed: AtomicBool::new(false),
@@ -520,7 +565,8 @@ fn charge_slab_page(domain: DomainId) -> bool {
 
 /// Allocate `layout` from `domain`'s slab. The caller (the shared slab
 /// dispatcher) has already decided this allocation belongs to the domain;
-/// there is no shared-heap fallback from here — failure is `NoMemory`.
+/// there is no shared-heap fallback from here — failure is `NoMemory`. The
+/// global allocator has one, see [`alloc_past_quota`].
 pub fn alloc_in_domain(layout: Layout, domain: DomainId) -> Result<NonNull<u8>, SlabError> {
     if layout.align() > PAGE_SIZE_USIZE {
         return Err(SlabError::LayoutUnsupported);
@@ -543,14 +589,38 @@ pub fn alloc_in_domain(layout: Layout, domain: DomainId) -> Result<NonNull<u8>, 
     }
 }
 
+/// What the global allocator does when [`super::alloc`] refused `layout`: in
+/// the scope of a driver, whose own slab is at its limit, serve it from the
+/// shared heap instead, where the block is freed like any other. The limit
+/// still bounds the driver's own pages. The other domains (KEYS, BPF) are kept
+/// to their quota, and before the domains are ready the refusal stands too.
+pub(crate) fn alloc_past_quota(
+    layout: Layout,
+    refusal: SlabError,
+) -> Result<NonNull<u8>, SlabError> {
+    let domain = narf_lib::assert::current_domain();
+    if refusal != SlabError::NoMemory || !is_driver(domain) || phase() != BootstrapPhase::Ready {
+        return Err(refusal);
+    }
+    let block = super::alloc_shared(layout)?;
+    state(domain)
+        .shared_fallbacks
+        .fetch_add(1, Ordering::Relaxed);
+    Ok(block)
+}
+
+fn is_driver(domain: DomainId) -> bool {
+    (DomainId::DRIVER_0..=DomainId::DRIVER_4).contains(&domain)
+}
+
 fn alloc_class(domain: DomainId, c: usize) -> Result<NonNull<u8>, SlabError> {
     let d = usize::from(domain.raw()) % N_DOMAINS;
     let class = &DOMAIN_CLASSES[d][c];
     let block = class_size(c);
     if !charge_usage(domain, block) {
-        // Quota: shed empty pages so footprint drops, then fail honestly.
-        // (Usage itself cannot be reclaimed — those objects are live.)
-        let _ = reclaim_domain(domain, usize::MAX);
+        // Live objects cannot be reclaimed, so do not try on every refusal;
+        // the background drain sheds the empty pages.
+        state(domain).wants_reclaim.store(true, Ordering::Relaxed);
         return Err(SlabError::NoMemory);
     }
     // Fast path: pop from the domain's central list. The lock is per
@@ -783,7 +853,9 @@ fn alloc_large(domain: DomainId, layout: Layout) -> Result<NonNull<u8>, SlabErro
     if n_pages == 0 {
         return Err(SlabError::LayoutUnsupported);
     }
-    let order = pages_to_order(n_pages)?;
+    // Larger than any buddy block: not from here, but the shared heap has
+    // scattered pages for it.
+    let order = pages_to_order(n_pages).map_err(|_| SlabError::NoMemory)?;
     let bytes = (1usize << order) * PAGE_SIZE_USIZE;
     // Usage and footprint are the same pages here; charge both against the
     // limit (usage first, footprint checked before reserving).
@@ -1086,6 +1158,9 @@ pub struct DomainSlabStats {
     pub deferred_leaked_bytes: u64,
     pub deferred_pending: usize,
     pub quota_rejects: u64,
+    /// Allocations served from the shared heap because the domain's own slab
+    /// refused them.
+    pub shared_fallbacks: u64,
     pub reclaim_pages: u64,
 }
 
@@ -1121,6 +1196,7 @@ pub fn stats(domain: DomainId) -> DomainSlabStats {
         deferred_leaked_bytes: st.deferred_leaked_bytes.load(Ordering::Relaxed),
         deferred_pending: deferred_pending(domain),
         quota_rejects: st.quota_rejects.load(Ordering::Relaxed),
+        shared_fallbacks: st.shared_fallbacks.load(Ordering::Relaxed),
         reclaim_pages: st.reclaim_pages.load(Ordering::Relaxed),
     }
 }
@@ -1525,6 +1601,119 @@ fn smoke_domain_slab_deferred_overflow_leaks() -> TestResult {
     TestResult::Pass
 }
 
+/// Past its quota a domain's slab still refuses, but the global allocator
+/// serves the allocation, small and large, from the shared heap, and the block
+/// goes back there.
+fn smoke_domain_slab_quota_falls_back_to_shared_heap() -> TestResult {
+    use crate::heap_backend::{HeapBackend, SLAB_BACKEND};
+
+    mark_domains_ready();
+    let domain = DomainId::DRIVER_3;
+    let saved = stats(domain);
+    let was_enabled = enabled();
+    install_domain_policy(domain, 0, 0);
+    // One byte: refuses every size. Zero would be no limit.
+    let limited = set_limit(domain, 1).is_ok();
+    let before = stats(domain);
+    set_enabled(true);
+    let mut verdict = TestResult::Pass;
+    for size in [64usize, 4096, 3 * PAGE_SIZE_USIZE] {
+        let layout = Layout::from_size_align(size, 16).expect("layout");
+        // The domain is recorded per CPU, so this one is kept for the scope.
+        let (refused, block) = narf_lib::sync::without_interrupts(|| {
+            let previous = narf_arch::enter_domain_scope(domain.raw());
+            let refused = super::alloc(layout).is_err();
+            // SAFETY: a valid layout of nonzero size.
+            let block = NonNull::new(unsafe { SLAB_BACKEND.alloc(layout) });
+            narf_arch::exit_domain_scope(previous);
+            (refused, block)
+        });
+        let Some(block) = block else {
+            verdict = TestResult::Fail("an allocation past the quota was refused");
+            break;
+        };
+        // A large block has no slab frame; `large_live` below answers for it.
+        let own =
+            class_for(size).is_some() && owner(block).is_some_and(|(owner, _)| owner == domain);
+        // SAFETY: from this backend with this layout, freed once.
+        unsafe { SLAB_BACKEND.dealloc(block.as_ptr(), layout) };
+        if !refused {
+            verdict = TestResult::Fail("the domain's slab ignored its quota");
+        } else if own {
+            verdict = TestResult::Fail("a block past the quota is the domain's");
+        }
+    }
+    let after = stats(domain);
+    set_enabled(was_enabled);
+    install_domain_policy(domain, saved.limit_bytes, saved.watermark_bytes);
+    if !limited {
+        return TestResult::Fail("valid limit write was refused");
+    }
+    if matches!(verdict, TestResult::Pass)
+        && (after.shared_fallbacks < before.shared_fallbacks + 3
+            || after.large_live > before.large_live)
+    {
+        return TestResult::Fail("fallbacks were not counted, or charged to the domain");
+    }
+    verdict
+}
+
+/// What a system call allocates is the shared heap's, small and large, and no
+/// quota is asked: the domain that user tasks run in has no slab of its own.
+fn smoke_domain_slab_user_tasks_use_the_shared_heap() -> TestResult {
+    mark_domains_ready();
+    let domain = DomainId::USERSPACE_K;
+    let saved = stats(domain);
+    let was_enabled = enabled();
+    install_domain_policy(domain, 0, 0);
+    // One byte: a quota that was asked would refuse every size.
+    let limited = set_limit(domain, 1).is_ok();
+    let before = stats(domain);
+    set_enabled(true);
+    let mut verdict = TestResult::Pass;
+    for size in [64usize, 4096, 66 * PAGE_SIZE_USIZE] {
+        let layout = Layout::from_size_align(size, 16).expect("layout");
+        // The domain is recorded per CPU, so this one is kept for the scope.
+        let block = narf_lib::sync::without_interrupts(|| {
+            let previous = narf_arch::enter_domain_scope(domain.raw());
+            let block = super::alloc(layout);
+            narf_arch::exit_domain_scope(previous);
+            block
+        });
+        let Ok(block) = block else {
+            verdict = TestResult::Fail("a user task's allocation was refused");
+            break;
+        };
+        let own =
+            class_for(size).is_some() && owner(block).is_some_and(|(owner, _)| owner == domain);
+        // SAFETY: from this allocator with this layout, freed once.
+        unsafe { super::dealloc(block, layout) };
+        if own {
+            verdict = TestResult::Fail("a user task's block is not the shared heap's");
+        }
+    }
+    let after = stats(domain);
+    set_enabled(was_enabled);
+    install_domain_policy(domain, saved.limit_bytes, saved.watermark_bytes);
+    if !limited {
+        return TestResult::Fail("valid limit write was refused");
+    }
+    if matches!(verdict, TestResult::Pass)
+        && (after.allocs != before.allocs || after.quota_rejects != before.quota_rejects)
+    {
+        return TestResult::Fail("a user task's allocation was counted in its domain");
+    }
+    verdict
+}
+
+kernel_test_in!(
+    "memory/slab/domain",
+    smoke_domain_slab_user_tasks_use_the_shared_heap
+);
+kernel_test_in!(
+    "memory/slab/domain",
+    smoke_domain_slab_quota_falls_back_to_shared_heap
+);
 kernel_test_in!(
     "memory/slab/domain",
     smoke_domain_slab_segregation_and_cross_free

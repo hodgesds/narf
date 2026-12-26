@@ -12,6 +12,7 @@ name = "narf_bpf_leds"
 path = "src/lib.rs"
 
 [dependencies]
+narf-capabilities = { path = "../capabilities" }
 narf-bpf          = { path = "../bpf" }
 narf-drivers-leds = { path = "../drivers/leds" }
 narf-init         = { path = "../init" }

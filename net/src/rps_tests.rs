@@ -22,7 +22,7 @@ use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
-use crate::iface;
+use crate::iface::{self, DevUid};
 use crate::rps;
 
 const IFACE: &str = "rpstest0";
@@ -45,7 +45,7 @@ fn answered(sport: u16) -> bool {
     sent.iter().any(|f| crate::vlan_tests::synack_to(f, sport))
 }
 
-fn setup() -> u32 {
+fn setup() -> DevUid {
     rps::__reset_for_test();
     rps::__set_inline_for_test(true);
     crate::tcp::core::__reset_for_test();
@@ -60,13 +60,13 @@ fn setup() -> u32 {
     iface::add_addr(IFACE, LOCAL_IP, 24);
     crate::arp_cache::insert(IFACE, PEER_IP, PEER_MAC);
     crate::tcp_stack::init();
-    iface::ifindex_of(IFACE).unwrap_or(0)
+    iface::uid_of(IFACE).unwrap_or(DevUid::NONE)
 }
 
 /// Run `body`, then clear every RPS table whatever it returned.
-fn isolated(body: impl FnOnce(u32) -> TestResult) -> TestResult {
-    let ifindex = setup();
-    let r = body(ifindex);
+fn isolated(body: impl FnOnce(DevUid) -> TestResult) -> TestResult {
+    let uid = setup();
+    let r = body(uid);
     rps::__reset_for_test();
     let _ = rps::__drain_backlogs_for_test();
     rps::__set_inline_for_test(false);
@@ -110,25 +110,25 @@ fn skb_of<'a>(
 /// `store_rps_map` / `show_rps_map`: the online CPUs of the mask; parse
 /// errors from `bitmap_parse`; an empty mask removes the map.
 fn smoke_rps_cpus_store_and_show() -> TestResult {
-    isolated(|ifindex| {
-        if rps::show_rps_map(ifindex, 0) != pb(0) {
+    isolated(|uid| {
+        if rps::show_rps_map(uid, 0) != pb(0) {
             return TestResult::Fail("a queue without a map does not read as an empty mask");
         }
         let me = this_cpu();
         let text = alloc::format!("{:x}\n", 1u64 << me);
-        if rps::store_rps_map(ifindex, 0, &text).is_err() || !rps::rps_needed() {
+        if rps::store_rps_map(uid, 0, &text).is_err() || !rps::rps_needed() {
             return TestResult::Fail("storing this CPU's mask failed");
         }
-        if rps::show_rps_map(ifindex, 0) != pb(1 << me) {
+        if rps::show_rps_map(uid, 0) != pb(1 << me) {
             return TestResult::Fail("rps_cpus does not read back the stored CPU");
         }
-        if rps::store_rps_map(ifindex, 0, "zz") != Err(22) {
+        if rps::store_rps_map(uid, 0, "zz") != Err(22) {
             return TestResult::Fail("a non-hex mask must be -EINVAL");
         }
-        if rps::store_rps_map(ifindex, 0, "123456789") != Err(75) {
+        if rps::store_rps_map(uid, 0, "123456789") != Err(75) {
             return TestResult::Fail("a 9-digit chunk must be -EOVERFLOW");
         }
-        if rps::store_rps_map(ifindex, 0, "0\n").is_err() || rps::rps_needed() {
+        if rps::store_rps_map(uid, 0, "0\n").is_err() || rps::rps_needed() {
             return TestResult::Fail("an empty mask did not remove the map");
         }
         TestResult::Pass
@@ -140,18 +140,18 @@ kernel_test_in!("net/rps", smoke_rps_cpus_store_and_show);
 /// entry is `-EINVAL`, `kstrtoul` base 0; and `rps_sock_flow_sysctl`:
 /// rounded up, `1 << 29` the largest, 0 removes.
 fn smoke_rps_flow_table_sizes() -> TestResult {
-    isolated(|ifindex| {
+    isolated(|uid| {
         for (input, want) in [("3", "4\n"), ("0x10", "16\n"), ("2", "2\n"), ("0", "0\n")] {
-            if rps::store_rps_flow_cnt(ifindex, 0, input).is_err()
-                || rps::show_rps_flow_cnt(ifindex, 0) != want
+            if rps::store_rps_flow_cnt(uid, 0, input).is_err()
+                || rps::show_rps_flow_cnt(uid, 0) != want
             {
                 return TestResult::Fail("rps_flow_cnt does not round up as Linux does");
             }
         }
-        if rps::store_rps_flow_cnt(ifindex, 0, "1") != Err(22) {
+        if rps::store_rps_flow_cnt(uid, 0, "1") != Err(22) {
             return TestResult::Fail("a one-entry flow table must be -EINVAL");
         }
-        if rps::store_rps_flow_cnt(ifindex, 0, "abc") != Err(22) {
+        if rps::store_rps_flow_cnt(uid, 0, "abc") != Err(22) {
             return TestResult::Fail("a non-number must be -EINVAL");
         }
         if rps::set_sock_flow_entries(100).is_err() || rps::sock_flow_entries() != 128 {
@@ -219,7 +219,7 @@ kernel_test_in!("net/rps", smoke_rps_skb_get_hash);
 /// otherwise, for the recorded queue only; the computed software hash
 /// lands on the skb (`__skb_set_sw_hash`).
 fn smoke_rps_get_rps_cpu_map() -> TestResult {
-    isolated(|ifindex| {
+    isolated(|uid| {
         let Some(dev) = iface::lookup(IFACE) else {
             return TestResult::Fail("no device");
         };
@@ -229,7 +229,7 @@ fn smoke_rps_get_rps_cpu_map() -> TestResult {
             return TestResult::Fail("a queue without RPS state was steered");
         }
         let me = this_cpu();
-        let _ = rps::store_rps_map(ifindex, 0, &alloc::format!("{:x}", 1u64 << me));
+        let _ = rps::store_rps_map(uid, 0, &alloc::format!("{:x}", 1u64 << me));
         let mut skb = skb_of(&f, &meta, Some(0));
         match rps::get_rps_cpu(&dev, &mut skb) {
             Some(t) if t.cpu == me => {}
@@ -255,13 +255,13 @@ kernel_test_in!("net/rps", smoke_rps_get_rps_cpu_map);
 /// that is not running drops at `enqueue_to_backlog` and counts
 /// `rx_dropped`.
 fn smoke_rps_backlog_delivery() -> TestResult {
-    isolated(|ifindex| {
+    isolated(|uid| {
         const PORT: u16 = 24130;
         if crate::tcp::core::listen(LOCAL_IP, PORT, 8).is_err() {
             return TestResult::Fail("listen failed");
         }
         let me = this_cpu() as usize;
-        let _ = rps::store_rps_map(ifindex, 0, &alloc::format!("{:x}", 1u64 << me));
+        let _ = rps::store_rps_map(uid, 0, &alloc::format!("{:x}", 1u64 << me));
         let _ = answered(0);
         let mut f = tcp_frame(PEER_IP, LOCAL_IP, 40011, PORT);
         crate::tcp_stack::rx_handler(IFACE, &mut f);
@@ -299,13 +299,13 @@ kernel_test_in!("net/rps", smoke_rps_backlog_delivery);
 /// (`rps_record_sock_flow`, as `recvmsg` leaves it) wins over the map and
 /// is remembered in the queue's flow table.
 fn smoke_rfs_steers_to_recorded_cpu() -> TestResult {
-    isolated(|ifindex| {
+    isolated(|uid| {
         let Some(dev) = iface::lookup(IFACE) else {
             return TestResult::Fail("no device");
         };
         let me = this_cpu();
         let _ = rps::set_sock_flow_entries(256);
-        let _ = rps::store_rps_flow_cnt(ifindex, 0, "64");
+        let _ = rps::store_rps_flow_cnt(uid, 0, "64");
         let f = tcp_frame(PEER_IP, LOCAL_IP, 40021, 80);
         let meta = crate::RxMeta {
             rx_hash: 0x00ab_cd00,
@@ -370,9 +370,9 @@ fn rx_hashed(sport: u16, hash: u32) {
 /// and the flow-limit count (`softnet_stat` column 11). Without a table the
 /// same frame is queued.
 fn smoke_rps_flow_limit_drops_a_dominant_flow() -> TestResult {
-    isolated(|ifindex| {
+    isolated(|uid| {
         let me = this_cpu();
-        let _ = rps::store_rps_map(ifindex, 0, &alloc::format!("{:x}", 1u64 << me));
+        let _ = rps::store_rps_map(uid, 0, &alloc::format!("{:x}", 1u64 << me));
         if rps::store_flow_limit_cpu_bitmap(&alloc::format!("{:x}\n", 1u64 << me)).is_err()
             || rps::show_flow_limit_cpu_bitmap() != pb(1 << me)
         {
@@ -455,7 +455,7 @@ kernel_test_in!("net/rps", smoke_rps_softnet_stat_lines);
 /// read-back, and `rx_queue_default_mask` giving a new queue the mask as
 /// its map only in the mask's namespace and only when it is not empty.
 fn smoke_rps_default_mask_seeds_new_queues() -> TestResult {
-    isolated(|ifindex| {
+    isolated(|uid| {
         let me = this_cpu();
         if rps::show_rps_default_mask(0) != pb(0) {
             return TestResult::Fail("an unset rps_default_mask does not read as cpu_none_mask");
@@ -465,8 +465,8 @@ fn smoke_rps_default_mask_seeds_new_queues() -> TestResult {
         {
             return TestResult::Fail("rps_default_mask parse errors are not bitmap_parse's");
         }
-        rps::rx_queue_default_mask(0, ifindex, 3);
-        if rps::show_rps_map(ifindex, 3) != pb(0) || rps::rps_needed() {
+        rps::rx_queue_default_mask(0, uid, 3);
+        if rps::show_rps_map(uid, 3) != pb(0) || rps::rps_needed() {
             return TestResult::Fail("an empty default mask installed a map");
         }
         if rps::store_rps_default_mask(0, &alloc::format!("{:x}\n", 1u64 << me)).is_err()
@@ -474,18 +474,46 @@ fn smoke_rps_default_mask_seeds_new_queues() -> TestResult {
         {
             return TestResult::Fail("rps_default_mask does not read back the stored CPU");
         }
-        rps::rx_queue_default_mask(77, ifindex, 2);
-        if rps::show_rps_map(ifindex, 2) != pb(0) {
+        rps::rx_queue_default_mask(77, uid, 2);
+        if rps::show_rps_map(uid, 2) != pb(0) {
             return TestResult::Fail("another namespace's queue took this namespace's mask");
         }
-        rps::rx_queue_default_mask(0, ifindex, 3);
-        if rps::show_rps_map(ifindex, 3) != pb(1 << me) || !rps::rps_needed() {
+        rps::rx_queue_default_mask(0, uid, 3);
+        if rps::show_rps_map(uid, 3) != pb(1 << me) || !rps::rps_needed() {
             return TestResult::Fail("a new queue did not take rps_default_mask as its map");
         }
         TestResult::Pass
     })
 }
 kernel_test_in!("net/rps", smoke_rps_default_mask_seeds_new_queues);
+
+/// `dev->_rx` of a namespace's own `lo`: sysfs finds the device, and its queue is
+/// not that of another namespace's `lo`, whose ifindex is the same.
+fn smoke_rps_queues_of_a_namespace_loopback() -> TestResult {
+    const NET: u64 = 0x7270_7331;
+    isolated(|_| {
+        crate::create_network_namespace(NET);
+        let key = iface::sysfs_key(NET, "lo");
+        let dev = iface::snapshot_by_sysfs_key(&key);
+        let queue = dev.as_ref().map_or(DevUid::NONE, |dev| dev.uid);
+        let host = iface::uid_of("lo").unwrap_or(DevUid::NONE);
+        let stored = rps::store_rps_flow_cnt(queue, 0, "8");
+        let theirs = rps::show_rps_flow_cnt(queue, 0);
+        let ours = rps::show_rps_flow_cnt(host, 0);
+        crate::release_network_namespace(NET);
+        if !dev.is_some_and(|dev| dev.net_ns_id == NET && dev.name == "lo") {
+            return TestResult::Fail("sysfs does not find a namespace's own lo");
+        }
+        if stored.is_err() || theirs != "8\n" || ours != "0\n" {
+            return TestResult::Fail("two namespaces' lo share a receive queue");
+        }
+        if rps::show_rps_flow_cnt(queue, 0) != "0\n" {
+            return TestResult::Fail("the queue outlived its device");
+        }
+        TestResult::Pass
+    })
+}
+kernel_test_in!("net/rps", smoke_rps_queues_of_a_namespace_loopback);
 
 /// A driver whose channel count `ETHTOOL_SCHANNELS` changes.
 #[derive(Debug)]
@@ -532,7 +560,7 @@ impl crate::nic::NicControl for ChannelCtl {
 /// (`net_rx_queue_update_kobjects` → `rx_queue_release` frees their
 /// `rps_map` and flow table), the remaining queues keep theirs.
 fn smoke_rps_channel_change_releases_queues() -> TestResult {
-    isolated(|ifindex| {
+    isolated(|uid| {
         let me = this_cpu();
         let ctl = alloc::sync::Arc::new(ChannelCtl(core::sync::atomic::AtomicU32::new(4)));
         if !iface::set_device_control(IFACE, ctl.clone()) {
@@ -544,8 +572,8 @@ fn smoke_rps_channel_change_releases_queues() -> TestResult {
         }
         let mask = alloc::format!("{:x}", 1u64 << me);
         for q in [0, 3] {
-            let _ = rps::store_rps_map(ifindex, q, &mask);
-            let _ = rps::store_rps_flow_cnt(ifindex, q, "8");
+            let _ = rps::store_rps_map(uid, q, &mask);
+            let _ = rps::store_rps_flow_cnt(uid, q, "8");
         }
         let mut cmd = [0u8; 36];
         cmd[0..4].copy_from_slice(&0x3du32.to_ne_bytes());
@@ -554,9 +582,8 @@ fn smoke_rps_channel_change_releases_queues() -> TestResult {
         // Read through the driver before the device goes: once unregistered
         // it has no `DeviceControl`, and `real_num_rx_queues` falls back to 1.
         let queues = rps::real_num_rx_queues(IFACE);
-        let gone =
-            rps::show_rps_map(ifindex, 3) == pb(0) && rps::show_rps_flow_cnt(ifindex, 3) == "0\n";
-        let kept = rps::show_rps_map(ifindex, 0) == pb(1 << me);
+        let gone = rps::show_rps_map(uid, 3) == pb(0) && rps::show_rps_flow_cnt(uid, 3) == "0\n";
+        let kept = rps::show_rps_map(uid, 0) == pb(1 << me);
         // A fresh registration for the next smoke (`rps::remove_device`).
         iface::unregister(IFACE);
         if r.is_err() || queues != 2 {
@@ -599,19 +626,19 @@ impl rps::RxFlowSteer for Steer {
 /// `NETIF_F_NTUPLE`, for a frame already on that queue, or one whose queue
 /// was not recorded.
 fn smoke_rfs_accel_steers_to_the_cpus_queue() -> TestResult {
-    isolated(|ifindex| {
+    isolated(|uid| {
         let Some(dev) = iface::lookup(IFACE) else {
             return TestResult::Fail("no device");
         };
         let me = this_cpu();
         let _ = rps::set_sock_flow_entries(256);
-        let _ = rps::store_rps_flow_cnt(ifindex, 0, "64");
-        let _ = rps::store_rps_flow_cnt(ifindex, 1, "64");
+        let _ = rps::store_rps_flow_cnt(uid, 0, "64");
+        let _ = rps::store_rps_flow_cnt(uid, 1, "64");
         let steer = alloc::sync::Arc::new(Steer {
             rmap: 1,
             calls: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
         });
-        rps::netif_set_rx_flow_steer(ifindex, Some(steer.clone()));
+        rps::netif_set_rx_flow_steer(uid, Some(steer.clone()));
         let f = tcp_frame(PEER_IP, LOCAL_IP, 40031, 80);
         let meta = |hash| crate::RxMeta {
             rx_hash: hash,
@@ -638,8 +665,8 @@ fn smoke_rfs_accel_steers_to_the_cpus_queue() -> TestResult {
             if t.cpu != me || queue != 1 || *steer.calls.lock() != [(1, flow_id as u32)] {
                 return TestResult::Fail("ndo_rx_flow_steer was not asked for the CPU's queue");
             }
-            if rps::rps_may_expire_flow(ifindex, 1, flow_id as u32, 7)
-                || !rps::rps_may_expire_flow(ifindex, 1, flow_id as u32, 8)
+            if rps::rps_may_expire_flow(uid, 1, flow_id as u32, 7)
+                || !rps::rps_may_expire_flow(uid, 1, flow_id as u32, 8)
             {
                 return TestResult::Fail("rps_may_expire_flow does not keep the active filter");
             }
@@ -684,14 +711,14 @@ fn udp_frame(sport: u16, dport: u16) -> Vec<u8> {
 /// the reading CPU (`inet_recvmsg` → `sock_rps_record_flow`), so the flow is
 /// then steered there; an unconnected socket records nothing.
 fn smoke_rfs_udp_records_connected_flows() -> TestResult {
-    isolated(|ifindex| {
+    isolated(|uid| {
         use crate::udp_sock::{self, SocketAddrV4, UdpOptions};
         let Some(dev) = iface::lookup(IFACE) else {
             return TestResult::Fail("no device");
         };
         let me = this_cpu();
         let _ = rps::set_sock_flow_entries(256);
-        let _ = rps::store_rps_flow_cnt(ifindex, 0, "64");
+        let _ = rps::store_rps_flow_cnt(uid, 0, "64");
         let meta = |hash| crate::RxMeta {
             rx_hash: hash,
             rx_hash_type: crate::RxHashType::L4,

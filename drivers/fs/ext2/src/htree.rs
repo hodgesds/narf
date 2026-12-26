@@ -559,8 +559,8 @@ pub fn repack_leaf_block(block: &mut [u8], entries: &[LeafEntry]) -> Result<(), 
         block[pos..pos + len].copy_from_slice(&e.bytes);
         if i + 1 == entries.len() {
             // Stretch the last entry to fill the block.
-            let final_rec_len = (usable - pos) as u16;
-            block[pos + 4..pos + 6].copy_from_slice(&final_rec_len.to_le_bytes());
+            let final_rec_len = super::dir::rec_len_to_disk(usable - pos);
+            block[pos + 4..pos + 6].copy_from_slice(&final_rec_len);
         }
         pos += len;
     }
@@ -768,7 +768,7 @@ fn dx_block_names(
         // included: a malformed record is corruption, not the end
         // of the listing.
         let entry = check_dir_entry(block, off, inodes_count).ok_or(FsError::Corrupted)?;
-        off += usize::from(entry.rec_len);
+        off += entry.rec_len as usize;
         if entry.inode == 0 || entry.name == b"." || entry.name == b".." {
             continue;
         }
@@ -978,7 +978,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let block = self.read_block_view(phys).await?.to_vec();
         let bs = block.len();
         // A dx_node opens with a fake dirent spanning the block.
-        if block[0..4] != [0; 4] || usize::from(u16::from_le_bytes([block[4], block[5]])) != bs {
+        let span = super::dir::rec_len_from_disk([block[4], block[5]]) as usize;
+        if block[0..4] != [0; 4] || span != bs {
             return Ok(None);
         }
         let Some((count, limit)) = dx_node_head(&block) else {

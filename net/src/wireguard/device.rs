@@ -52,8 +52,8 @@
 //!   workqueue (Linux's per-device handshake queue); transport data is
 //!   decrypted in the receive path and encrypted in the transmit path,
 //!   with no lock held during the AEAD.
-//! * NARF has no policy routing, so `fwmark` is stored and reported but
-//!   does not steer the outer packets.
+//! * `fwmark` is the mark of the outer packets (`skb->mark = wg->fwmark`), by
+//!   which rules can lead them past the device.
 
 extern crate alloc;
 
@@ -72,6 +72,7 @@ use super::cookie::{self, CookieChecker, CookieMaker, MacState};
 use super::noise::{self, Handshake, HandshakeState, Keypair, Keypairs, StaticIdentity};
 use super::ratelimiter::{source_key, Ratelimiter};
 use super::timers::{self, Action, PeerTimers};
+use crate::iface::DevUid;
 
 pub const EPERM: i32 = 1;
 pub const E2BIG: i32 = 7;
@@ -183,7 +184,7 @@ struct QueuedHandshake {
 /// One `wireguard` device (`struct wg_device`).
 #[derive(Debug)]
 pub struct WgDevice {
-    pub ifindex: u32,
+    pub uid: DevUid,
     token: u64,
     mac: [u8; 6],
     creating_net: AtomicU64,
@@ -252,26 +253,21 @@ pub fn expire_all_sessions() {
     }
 }
 
-/// The device with ifindex `ifindex`.
-pub fn by_ifindex(ifindex: u32) -> Option<Arc<WgDevice>> {
+/// The device `uid`.
+pub fn by_uid(uid: DevUid) -> Option<Arc<WgDevice>> {
     if DEVICE_COUNT.load(Ordering::Acquire) == 0 {
         return None;
     }
-    DEVICES
-        .lock()
-        .iter()
-        .find(|d| d.ifindex == ifindex)
-        .cloned()
+    DEVICES.lock().iter().find(|d| d.uid == uid).cloned()
 }
 
 fn by_token(token: u64) -> Option<Arc<WgDevice>> {
     DEVICES.lock().iter().find(|d| d.token == token).cloned()
 }
 
-/// The device named `name` in `net_ns_id`.
+/// The device that programs call `name` in `net_ns_id`.
 pub fn by_name_in(net_ns_id: u64, name: &str) -> Option<Arc<WgDevice>> {
-    let ifindex = crate::iface::lookup_in(net_ns_id, name)?.ifindex;
-    by_ifindex(ifindex)
+    by_uid(crate::iface::dev_get_by_name(net_ns_id, name)?.uid)
 }
 
 /// Whether `name` is a `wireguard` device.
@@ -279,7 +275,7 @@ pub fn is_wireguard(name: &str) -> bool {
     if DEVICE_COUNT.load(Ordering::Acquire) == 0 {
         return false;
     }
-    crate::iface::lookup(name).is_some_and(|d| by_ifindex(d.ifindex).is_some())
+    crate::iface::lookup(name).is_some_and(|d| by_uid(d.uid).is_some())
 }
 
 /// `IFF_NOARP` for the neighbour layers: a `wireguard` device's neighbours
@@ -289,14 +285,13 @@ pub fn noarp_ha(iface_name: &str) -> Option<[u8; 6]> {
     if DEVICE_COUNT.load(Ordering::Acquire) == 0 {
         return None;
     }
-    let ifindex = crate::iface::lookup(iface_name)?.ifindex;
-    by_ifindex(ifindex).map(|d| d.mac)
+    by_uid(crate::iface::lookup(iface_name)?.uid).map(|d| d.mac)
 }
 
 impl WgDevice {
     /// The device's current name.
     pub fn name(&self) -> Option<String> {
-        crate::iface::lookup_ifindex(self.ifindex).map(|d| d.name)
+        crate::iface::lookup_uid(self.uid).map(|d| d.name)
     }
 
     /// The namespace holding the device's socket (`creating_net`), `None`
@@ -323,7 +318,7 @@ impl WgDevice {
     }
 
     fn mtu(&self) -> usize {
-        crate::iface::lookup_ifindex(self.ifindex).map_or(DEFAULT_MTU as usize, |d| d.mtu as usize)
+        crate::iface::lookup_uid(self.uid).map_or(DEFAULT_MTU as usize, |d| d.mtu as usize)
     }
 
     fn peer_by_id(&self, id: PeerId) -> Option<Arc<Peer>> {
@@ -381,6 +376,7 @@ pub static WG_LINK_OPS: crate::netlink_route::link_ops::RtnlLinkOps =
         owns: is_wireguard,
         fill_info: |_| None,
         get_iflink: |name| crate::iface::lookup(name).map(|d| d.ifindex),
+        get_link_net: |_| None,
     };
 
 fn wg_validate(
@@ -414,11 +410,11 @@ fn wg_netdev_event(event: u32, info: &crate::netdev_notifier::NetdevNotifierInfo
     // still registered; only a device that is gone is destroyed.
     if event == crate::netdev_notifier::NETDEV_UNREGISTER
         && DEVICE_COUNT.load(Ordering::Acquire) != 0
-        && crate::iface::lookup_ifindex(info.dev.ifindex).is_none()
+        && crate::iface::lookup_uid(info.dev.uid).is_none()
     {
         let gone = {
             let mut devs = DEVICES.lock();
-            let pos = devs.iter().position(|d| d.ifindex == info.dev.ifindex);
+            let pos = devs.iter().position(|d| d.uid == info.dev.uid);
             pos.map(|p| devs.remove(p))
         };
         if let Some(dev) = gone {
@@ -462,7 +458,7 @@ fn create(
     mac[0] = (mac[0] & 0xfe) | 0x02;
     let name =
         crate::iface::try_register_with_context(dev_net, pattern, mac, token, wg_xmit, ifindex)?;
-    let Some(ifindex) = crate::iface::lookup_in(dev_net, &name).map(|d| d.ifindex) else {
+    let Some(uid) = crate::iface::uid_of(&name) else {
         crate::iface::unregister(&name);
         return Err(ENOMEM);
     };
@@ -470,7 +466,7 @@ fn create(
     crate::iface::set_software_gro(&name, true);
     crate::iface::set_mtu(&name, mtu.unwrap_or(DEFAULT_MTU));
     let dev = Arc::new(WgDevice {
-        ifindex,
+        uid,
         token,
         mac,
         creating_net: AtomicU64::new(net_ns_id),
@@ -532,8 +528,7 @@ pub fn netns_pre_exit(net_ns_id: u64) {
         if dev.creating_net() != Some(net_ns_id) {
             continue;
         }
-        let here =
-            crate::iface::lookup_ifindex(dev.ifindex).is_some_and(|d| d.net_ns_id == net_ns_id);
+        let here = crate::iface::lookup_uid(dev.uid).is_some_and(|d| d.net_ns_id == net_ns_id);
         dev.creating_net.store(NO_NET, Ordering::Release);
         if here {
             if let Some(name) = dev.name() {
@@ -548,7 +543,7 @@ pub fn netns_pre_exit(net_ns_id: u64) {
 // ── open / stop and the socket ──────────────────────────────────────────
 
 fn wg_open_stop(name: &str, up: bool) -> Result<(), i32> {
-    let Some(dev) = crate::iface::lookup(name).and_then(|d| by_ifindex(d.ifindex)) else {
+    let Some(dev) = crate::iface::lookup(name).and_then(|d| by_uid(d.uid)) else {
         return Ok(());
     };
     if up {
@@ -924,22 +919,42 @@ fn send_to_peer(dev: &Arc<WgDevice>, peer: &Peer, msg: &[u8]) -> Result<(), i32>
 /// recurse).
 fn send_to_endpoint(dev: &Arc<WgDevice>, ep: &Endpoint, msg: &[u8]) -> Result<(), i32> {
     let ns = dev.creating_net().ok_or(ENODEV)?;
-    let port = dev.cfg.lock().bound_port;
+    let (port, mark) = {
+        let cfg = dev.cfg.lock();
+        (cfg.bound_port, cfg.fwmark)
+    };
     if port == 0 {
         return Err(ENODEV);
     }
+    let by = crate::route::RouteBy {
+        mark,
+        ..Default::default()
+    };
     match ep.addr.unmapped() {
         IpAddr::V4(ip) => {
-            let egress = crate::iface::ethernet_route_in(ns, ip, 0).ok_or(ENODEV)?;
-            if by_ifindex(egress.dev.ifindex).is_some() {
+            let src = match ep.src {
+                Some(IpAddr::V4(src)) => {
+                    Some(src).filter(|src| crate::iface::is_local_addr_in(ns, *src))
+                }
+                _ => None,
+            };
+            let sent = crate::route::SocketFlow {
+                by,
+                src: src.unwrap_or([0; 4]),
+                proto: crate::pkt::IP_PROTO_UDP,
+                sport: port,
+                dport: ep.port,
+            };
+            let flow = crate::route::Flow4::sent(ns, ip, &sent);
+            let egress = crate::iface::ethernet_route_for(flow, 0)?;
+            if by_uid(egress.dev.uid).is_some() {
                 return Err(ELOOP);
             }
-            let mut opts = crate::udp_sock::UdpOptions::default();
-            if let Some(IpAddr::V4(src)) = ep.src {
-                if crate::iface::is_local_addr_in(ns, src) {
-                    opts.ip_src_override = Some(src);
-                }
-            }
+            let opts = crate::udp_sock::UdpOptions {
+                mark,
+                ip_src_override: src,
+                ..Default::default()
+            };
             crate::udp_sock::udp_send_from(
                 ns,
                 port,
@@ -957,12 +972,20 @@ fn send_to_endpoint(dev: &Arc<WgDevice>, ep: &Endpoint, msg: &[u8]) -> Result<()
                 _ => None,
             };
             let route_src = src.unwrap_or([0; 16]);
-            let out = match crate::ipv6::route::lookup_from_in(ns, &ip, None, route_src, 17) {
+            let flow = crate::ipv6::route::Flow6 {
+                by,
+                src: route_src,
+                proto: crate::pkt::IP_PROTO_UDP,
+                sport: port,
+                dport: ep.port,
+                ..Default::default()
+            };
+            let out = match crate::ipv6::route::lookup_flow_in(ns, &ip, None, &flow) {
                 crate::ipv6::route::NextHop::Direct(i)
                 | crate::ipv6::route::NextHop::Gateway { iface: i, .. } => i,
                 crate::ipv6::route::NextHop::Unreachable => return Err(ENODEV),
             };
-            if crate::iface::lookup_in(ns, &out).is_some_and(|d| by_ifindex(d.ifindex).is_some()) {
+            if crate::iface::lookup_in(ns, &out).is_some_and(|d| by_uid(d.uid).is_some()) {
                 return Err(ELOOP);
             }
             crate::ipv6_stack::send_udp(
@@ -980,6 +1003,7 @@ fn send_to_endpoint(dev: &Arc<WgDevice>, ep: &Endpoint, msg: &[u8]) -> Result<()
                 false,
                 crate::ipv6_stack::Udp6TxOpts {
                     route_src,
+                    mark,
                     ..Default::default()
                 },
             )
@@ -1461,7 +1485,7 @@ fn receive_data(dev: &Arc<WgDevice>, src: &Endpoint, msg: &mut [u8]) {
 /// Hand a decrypted packet to the stack on the device (`napi_gro_receive`):
 /// after the encrypted one, when that is still being received.
 fn deliver(dev: &WgDevice, packet: &[u8], ethertype: u16) {
-    let Some(ndev) = crate::iface::lookup_ifindex(dev.ifindex) else {
+    let Some(ndev) = crate::iface::lookup_uid(dev.uid) else {
         return;
     };
     if !ndev.link_up {
@@ -1495,6 +1519,7 @@ pub struct PeerSnapshot {
 /// The device as `WG_CMD_GET_DEVICE` reports it.
 #[derive(Clone, Debug)]
 pub struct DeviceSnapshot {
+    /// The number in the device's network namespace.
     pub ifindex: u32,
     pub name: String,
     pub listen_port: u16,
@@ -1509,6 +1534,7 @@ pub struct DeviceSnapshot {
 impl WgDevice {
     /// Everything a dump reports.
     pub fn snapshot(&self) -> DeviceSnapshot {
+        let ndev = crate::iface::lookup_uid(self.uid);
         let identity = self.identity();
         let cfg = self.cfg.lock();
         let peers = cfg
@@ -1530,8 +1556,8 @@ impl WgDevice {
             })
             .collect();
         DeviceSnapshot {
-            ifindex: self.ifindex,
-            name: self.name().unwrap_or_default(),
+            ifindex: ndev.as_ref().map_or(0, |d| d.ifindex),
+            name: ndev.map(|d| d.name).unwrap_or_default(),
             listen_port: cfg.incoming_port,
             fwmark: cfg.fwmark,
             private_key: identity

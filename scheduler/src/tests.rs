@@ -770,7 +770,8 @@ fn smoke_scheduler_budget_cap_revokes_task() -> TestResult {
     RUNS.store(0, Ordering::Relaxed);
     crate::__reset_queues_for_test();
 
-    let cap: Cap<CpuBudget, narf_capabilities::Spend> = Cap::bootstrap();
+    let cap: Cap<CpuBudget, narf_capabilities::Spend> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // Spawn a second task that revokes the budget cap after a few
     // yields so the scheduler has a clear "alive, then dead" window.
     let revoke_cap = cap;
@@ -839,7 +840,8 @@ fn smoke_scheduler_cpu_lifecycle_take_offline() -> TestResult {
 
     crate::cpu_lifecycle::__test_reset_online_mask();
 
-    let cap: Cap<CpuLifecycle, Invoke> = Cap::bootstrap();
+    let cap: Cap<CpuLifecycle, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
 
     if !cpu_online(CpuId::BOOT) {
         return TestResult::Fail("boot CPU should be online after reset");
@@ -917,7 +919,8 @@ fn smoke_scheduler_donate_to_reorders_head() -> TestResult {
 
     crate::__reset_queues_for_test();
 
-    let donation: Cap<Task, Invoke> = Cap::bootstrap();
+    let donation: Cap<Task, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
 
     // Spawn A first, B second. Both record their own tag into
     // FIRST_TAG on first poll if the slot is still 0.
@@ -1122,7 +1125,8 @@ fn smoke_scheduler_cgroup_cpu_config_separate_from_rt_priority() -> TestResult {
     // demotes a Realtime/Deadline class label to Default (a class
     // label is not authority), so a fixture built on it never holds
     // the realtime class the cpu writes must preserve.
-    let authority: Cap<crate::CpuBudget, Spend> = Cap::bootstrap();
+    let authority: Cap<crate::CpuBudget, Spend> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let deadline = narf_time::now_cycles().saturating_add(10_000_000);
     let main = match crate::spawn_realtime(
         core::future::pending::<()>(),
@@ -1418,9 +1422,12 @@ fn smoke_scheduler_cpu_max_is_shared_by_all_cpus() -> TestResult {
         {
             return Err("three runs at once got more than one quota");
         }
-        if first.is_empty() || !third.is_empty() {
+        // What the rounding of a conversion left went to the third.
+        let fourth = take()?;
+        if first.is_empty() || !fourth.is_empty() {
             return Err("a slice does not say whether it holds time");
         }
+        fourth.settle(0, now);
         let view = quota_view(group, now)?;
         if view.eligibility != Throttled
             || view.replenish_at_cycles.is_none_or(|at| at > now + ms(6))
@@ -1671,7 +1678,8 @@ fn smoke_scheduler_donate_to_rejects_revoked_cap() -> TestResult {
     use narf_capabilities::{Cap, Invoke};
 
     crate::__reset_queues_for_test();
-    let cap: Cap<Task, Invoke> = Cap::bootstrap();
+    let cap: Cap<Task, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     cap.revoke();
     match donate_to(TaskId(1), &cap) {
         Err(DonateError::AuthorityRevoked) => TestResult::Pass,
@@ -1689,7 +1697,8 @@ fn smoke_scheduler_donate_to_missing_target() -> TestResult {
     use narf_capabilities::{Cap, Invoke};
 
     crate::__reset_queues_for_test();
-    let cap: Cap<Task, Invoke> = Cap::bootstrap();
+    let cap: Cap<Task, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // An id far past any live task's id — guaranteed not to match.
     match donate_to(TaskId(u64::MAX), &cap) {
         Err(DonateError::TargetNotFound) => TestResult::Pass,
@@ -2220,7 +2229,8 @@ fn smoke_scheduler_masked_wake_defers_placement() -> TestResult {
         return TestResult::Skip("requires exclusive scheduler policy ownership");
     }
     crate::__reset_queues_for_test();
-    let cap: Cap<crate::SchedPolicy, Grant> = Cap::bootstrap();
+    let cap: Cap<crate::SchedPolicy, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if crate::install_scheduler(&cap, PlacementProbe).is_err() {
         return TestResult::Fail("install placement probe failed");
     }
@@ -4505,7 +4515,8 @@ fn smoke_scheduler_cpu_take_offline_refuses_bsp() -> TestResult {
     use crate::cpu_lifecycle::{__test_reset_online_mask, cpu_take_offline, HotPlugError};
     use narf_capabilities::{Cap, Invoke};
     __test_reset_online_mask();
-    let cap: Cap<crate::cpu_lifecycle::CpuLifecycle, Invoke> = Cap::bootstrap();
+    let cap: Cap<crate::cpu_lifecycle::CpuLifecycle, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     match cpu_take_offline(CpuId::BOOT, &cap) {
         Err(HotPlugError::OutOfRange) => TestResult::Pass,
         _ => TestResult::Fail("BSP take-offline didn't surface OutOfRange"),
@@ -4521,7 +4532,8 @@ fn smoke_scheduler_cpu_bring_up_take_offline_lifecycle() -> TestResult {
     };
     use narf_capabilities::{Cap, Invoke};
     __test_reset_online_mask();
-    let cap: Cap<crate::cpu_lifecycle::CpuLifecycle, Invoke> = Cap::bootstrap();
+    let cap: Cap<crate::cpu_lifecycle::CpuLifecycle, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     cpu_bring_up(CpuId(3), &cap).expect("bring up");
     if !cpu_online(CpuId(3)) {
         return TestResult::Fail("CPU 3 not online after bring_up");
@@ -4554,7 +4566,8 @@ fn smoke_scheduler_cpu_bring_up_out_of_range() -> TestResult {
     use crate::cpu_lifecycle::{__test_reset_online_mask, cpu_bring_up, HotPlugError};
     use narf_capabilities::{Cap, Invoke};
     __test_reset_online_mask();
-    let cap: Cap<crate::cpu_lifecycle::CpuLifecycle, Invoke> = Cap::bootstrap();
+    let cap: Cap<crate::cpu_lifecycle::CpuLifecycle, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     match cpu_bring_up(CpuId(narf_lib::percpu::MAX_CPUS as u32), &cap) {
         Err(HotPlugError::OutOfRange) => TestResult::Pass,
         _ => TestResult::Fail("cpu_bring_up(MAX_CPUS) didn't surface OutOfRange"),
@@ -4567,7 +4580,8 @@ fn smoke_scheduler_cpu_lifecycle_revoked_cap_rejected() -> TestResult {
     use crate::cpu_lifecycle::{__test_reset_online_mask, cpu_bring_up, HotPlugError};
     use narf_capabilities::{Cap, Invoke};
     __test_reset_online_mask();
-    let cap: Cap<crate::cpu_lifecycle::CpuLifecycle, Invoke> = Cap::bootstrap();
+    let cap: Cap<crate::cpu_lifecycle::CpuLifecycle, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     cap.revoke();
     match cpu_bring_up(CpuId(2), &cap) {
         Err(HotPlugError::AuthorityRevoked) => TestResult::Pass,
@@ -4899,7 +4913,8 @@ fn smoke_scheduler_donate_to_revoked_cap_falls_back() -> TestResult {
         RAN.fetch_add(1, Ordering::Relaxed);
     });
 
-    let cap: Cap<Task, Invoke> = Cap::bootstrap();
+    let cap: Cap<Task, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if donate_to(target, &cap).is_err() {
         return TestResult::Fail("donate_to on live cap failed");
     }
@@ -4932,7 +4947,8 @@ fn smoke_scheduler_donate_to_credits_donee_account() -> TestResult {
     crate::__reset_donations_for_test();
 
     let target = spawn(async {});
-    let cap: Cap<Task, Invoke> = Cap::bootstrap();
+    let cap: Cap<Task, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
 
     for _ in 0..3 {
         if donate_to(target, &cap).is_err() {
@@ -4959,7 +4975,8 @@ fn smoke_scheduler_donate_to_head_enqueues() -> TestResult {
     crate::__reset_queues_for_test();
     crate::__reset_donations_for_test();
 
-    let donation: Cap<Task, Invoke> = Cap::bootstrap();
+    let donation: Cap<Task, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let _a = crate::spawn(async {
         let _ = FIRST_TAG.compare_exchange(0, 0xAAAA, Ordering::Relaxed, Ordering::Relaxed);
     });
@@ -5229,7 +5246,7 @@ fn smoke_pluggable_scheduler_policy() -> TestResult {
     //    via `current_scheduler_name` after a queue reset, which
     //    reinstalls the boot default.
     // 2) Install `PriorityScheduler` under a `Cap<SchedPolicy, Grant>`
-    //    minted from `Cap::bootstrap()`; spawn one HIGH and one LOW
+    //    minted from `Cap::bootstrap_with`; spawn one HIGH and one LOW
     //    priority task and drive one round. With priority enabled,
     //    the HIGH-priority task polls first.
     // 3) Reinstall `EevdfScheduler` so subsequent smokes start clean.
@@ -5250,7 +5267,8 @@ fn smoke_pluggable_scheduler_policy() -> TestResult {
         return TestResult::Fail("default scheduler is not 'eevdf'");
     }
 
-    let cap: Cap<SchedPolicy, Grant> = Cap::bootstrap();
+    let cap: Cap<SchedPolicy, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if install_scheduler(&cap, PriorityScheduler).is_err() {
         return TestResult::Fail("install_scheduler(Priority) failed");
     }
@@ -5363,8 +5381,10 @@ fn smoke_scheduler_strict_class_order() -> TestResult {
         seen.store(usize::MAX, Ordering::Relaxed);
     }
     crate::__reset_queues_for_test();
-    let cap: Cap<SchedPolicy, Grant> = Cap::bootstrap();
-    let budget_cap: Cap<crate::CpuBudget, Spend> = Cap::bootstrap();
+    let cap: Cap<SchedPolicy, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+    let budget_cap: Cap<crate::CpuBudget, Spend> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if install_scheduler(&cap, ClassScheduler).is_err() {
         return TestResult::Fail("install_scheduler(Class) failed");
     }
@@ -5544,7 +5564,8 @@ fn smoke_scheduler_faulty_policy_cannot_strand_work() -> TestResult {
     static RAN: AtomicBool = AtomicBool::new(false);
     RAN.store(false, Ordering::Relaxed);
     crate::__reset_queues_for_test();
-    let cap: Cap<SchedPolicy, Grant> = Cap::bootstrap();
+    let cap: Cap<SchedPolicy, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if install_scheduler(&cap, DeclinesEverything).is_err() {
         return TestResult::Fail("install_scheduler(DeclinesEverything) failed");
     }
@@ -5571,7 +5592,8 @@ fn smoke_scheduler_quantum_unit_default_nanos() -> TestResult {
     };
     use narf_capabilities::{Cap, Grant};
 
-    let cap: Cap<SchedPolicy, Grant> = Cap::bootstrap();
+    let cap: Cap<SchedPolicy, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if install_scheduler(&cap, ClassScheduler).is_err() {
         return TestResult::Fail("install_scheduler(Class) failed");
     }
@@ -5606,7 +5628,8 @@ fn smoke_scheduler_instruction_unit_availability() -> TestResult {
             queue.front()
         }
     }
-    let cap: Cap<SchedPolicy, Grant> = Cap::bootstrap();
+    let cap: Cap<SchedPolicy, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if install_scheduler(&cap, ClassScheduler).is_err() {
         return TestResult::Fail("could not install baseline policy");
     }
@@ -5660,7 +5683,8 @@ fn smoke_scheduler_cycles_unit_refused_without_pmu() -> TestResult {
         }
     }
 
-    let cap: Cap<SchedPolicy, Grant> = Cap::bootstrap();
+    let cap: Cap<SchedPolicy, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // Land on a known-good Nanos policy first.
     let _ = install_scheduler(&cap, ClassScheduler);
     let before = active_quantum_unit();
@@ -5761,7 +5785,8 @@ fn smoke_scheduler_policy_wants_tick_reflects_policy() -> TestResult {
         }
     }
 
-    let cap: Cap<SchedPolicy, Grant> = Cap::bootstrap();
+    let cap: Cap<SchedPolicy, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // A plain in-tree ZST policy (Fifo) rides the core slice mechanism → the
     // no-op tick hook is skipped.
     if install_scheduler(&cap, FifoScheduler).is_err() {
@@ -5878,7 +5903,8 @@ fn smoke_pmu_cycles_install_matches_availability() -> TestResult {
         }
     }
 
-    let cap: Cap<SchedPolicy, Grant> = Cap::bootstrap();
+    let cap: Cap<SchedPolicy, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let _ = install_scheduler(&cap, ClassScheduler);
     let avail = crate::pmu::available();
     let res = install_scheduler(&cap, CyclesPolicy);
@@ -5969,7 +5995,8 @@ fn smoke_scheduler_vruntime_accumulates_and_floor_inits() -> TestResult {
     LAST_VR.store(0, Ordering::Relaxed);
     OBSERVED.store(0, Ordering::Relaxed);
     crate::__reset_queues_for_test();
-    let cap: Cap<SchedPolicy, Grant> = Cap::bootstrap();
+    let cap: Cap<SchedPolicy, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if install_scheduler(&cap, ObserveVruntime).is_err() {
         return TestResult::Fail("install_scheduler(ObserveVruntime) failed");
     }
@@ -6309,7 +6336,8 @@ fn smoke_eevdf_dispatches_runnable() -> TestResult {
     RAN.store(0, Ordering::Relaxed);
 
     crate::__reset_queues_for_test();
-    let cap: Cap<SchedPolicy, Grant> = Cap::bootstrap();
+    let cap: Cap<SchedPolicy, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if install_scheduler(&cap, EevdfScheduler).is_err() {
         return TestResult::Fail("install_scheduler(EevdfScheduler) failed");
     }
@@ -6374,7 +6402,8 @@ fn smoke_scheduler_honors_policy_pick_order() -> TestResult {
     }
 
     crate::__reset_queues_for_test();
-    let cap: Cap<SchedPolicy, Grant> = Cap::bootstrap();
+    let cap: Cap<SchedPolicy, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if install_scheduler(&cap, PicksLast).is_err() {
         return TestResult::Fail("install_scheduler(PicksLast) failed");
     }
@@ -6481,7 +6510,8 @@ fn smoke_scheduler_urgent_next_buddy_runs_first() -> TestResult {
 
     crate::__reset_queues_for_test();
     crate::disable_wake_next();
-    let cap: Cap<SchedPolicy, Grant> = Cap::bootstrap();
+    let cap: Cap<SchedPolicy, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if install_scheduler(&cap, ClassScheduler).is_err() {
         return TestResult::Fail("install_scheduler(ClassScheduler) failed");
     }
@@ -6534,7 +6564,8 @@ fn smoke_scheduler_urgent_next_buddy_runs_first_under_eevdf() -> TestResult {
 
     crate::__reset_queues_for_test();
     crate::disable_wake_next();
-    let cap: Cap<SchedPolicy, Grant> = Cap::bootstrap();
+    let cap: Cap<SchedPolicy, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if install_scheduler(&cap, EevdfScheduler).is_err() {
         return TestResult::Fail("install_scheduler(EevdfScheduler) failed");
     }
@@ -6583,7 +6614,8 @@ fn smoke_scheduler_eevdf_buddy_respects_class_and_eligibility() -> TestResult {
     crate::disable_wake_next();
     let saved_default = crate::tunables::default_class();
     crate::tunables::set_default_class(SchedClass::Default);
-    let cap: Cap<SchedPolicy, Grant> = Cap::bootstrap();
+    let cap: Cap<SchedPolicy, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if install_scheduler(&cap, EevdfScheduler).is_err() {
         crate::tunables::set_default_class(saved_default);
         return TestResult::Fail("install_scheduler(EevdfScheduler) failed");
@@ -6846,7 +6878,8 @@ fn smoke_eevdf_idle_tiny_share_and_same_class_wake() -> TestResult {
     crate::__reset_queues_for_test();
     let saved_default = crate::tunables::default_class();
     crate::tunables::set_default_class(SchedClass::Default);
-    let cap: Cap<SchedPolicy, Grant> = Cap::bootstrap();
+    let cap: Cap<SchedPolicy, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if install_scheduler(&cap, EevdfScheduler).is_err() {
         crate::tunables::set_default_class(saved_default);
         return TestResult::Fail("install_scheduler(EevdfScheduler) failed");
@@ -6967,7 +7000,8 @@ fn smoke_scheduler_mid_round_wake_is_visible_to_policy() -> TestResult {
         }
     }
 
-    let cap: Cap<crate::SchedPolicy, Grant> = Cap::bootstrap();
+    let cap: Cap<crate::SchedPolicy, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // Exercise both dispatch loops, including the one used by nested pumps.
     // The queue reset reinstalls the boot default, so the class policy
     // this smoke exercises is installed after each reset.
@@ -7143,7 +7177,8 @@ fn smoke_scheduler_urgent_next_keeps_external_policy_observable() -> TestResult 
     crate::__reset_queues_for_test();
     crate::disable_wake_next();
     PICKS.store(0, Ordering::Relaxed);
-    let cap: Cap<SchedPolicy, Grant> = Cap::bootstrap();
+    let cap: Cap<SchedPolicy, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if install_scheduler(&cap, CountingPolicy).is_err() {
         return TestResult::Fail("install_scheduler(CountingPolicy) failed");
     }
@@ -7365,7 +7400,8 @@ fn smoke_scheduler_sync_wake_activates_locally_without_inbox() -> TestResult {
     use narf_capabilities::{Cap, Grant};
 
     crate::__reset_queues_for_test();
-    let cap: Cap<crate::SchedPolicy, Grant> = Cap::bootstrap();
+    let cap: Cap<crate::SchedPolicy, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if crate::install_scheduler(&cap, crate::ClassScheduler).is_err() {
         return TestResult::Fail("install_scheduler(Class) failed");
     }
@@ -7415,7 +7451,8 @@ fn smoke_scheduler_local_preempt_wake_keeps_indexed_owner() -> TestResult {
     use narf_capabilities::{Cap, Grant};
 
     crate::__reset_queues_for_test();
-    let cap: Cap<crate::SchedPolicy, Grant> = Cap::bootstrap();
+    let cap: Cap<crate::SchedPolicy, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if crate::install_scheduler(&cap, crate::ClassScheduler).is_err() {
         return TestResult::Fail("install_scheduler(Class) failed");
     }
@@ -7614,7 +7651,8 @@ fn smoke_scheduler_direct_claim_defers_on_mixed_priority_queue() -> TestResult {
     use core::sync::atomic::Ordering;
     use narf_capabilities::{Cap, Grant};
     crate::__reset_queues_for_test();
-    let cap: Cap<crate::SchedPolicy, Grant> = Cap::bootstrap();
+    let cap: Cap<crate::SchedPolicy, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if crate::install_scheduler(&cap, crate::ClassScheduler).is_err() {
         return TestResult::Fail("install_scheduler(Class) failed");
     }
@@ -7675,7 +7713,8 @@ kernel_test_in!(
 fn smoke_scheduler_urgent_buddy_respects_realtime_deadline() -> TestResult {
     use narf_capabilities::{Cap, Spend};
     crate::__reset_queues_for_test();
-    let authority: Cap<crate::CpuBudget, Spend> = Cap::bootstrap();
+    let authority: Cap<crate::CpuBudget, Spend> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let deadline = narf_time::now_cycles().saturating_add(10_000_000);
     let later = crate::TaskSpec::realtime_periodic(1, 1_000, deadline.saturating_add(10_000));
     let earlier = crate::TaskSpec::realtime_periodic(1, 1_000, deadline);
@@ -7713,7 +7752,8 @@ fn urgent_class_buddy_order(low: crate::TaskSpec, high: crate::TaskSpec) -> bool
     use narf_capabilities::{Cap, Grant};
     use narf_lib::sync::IrqSafeSpinLock;
     crate::__reset_queues_for_test();
-    let cap: Cap<crate::SchedPolicy, Grant> = Cap::bootstrap();
+    let cap: Cap<crate::SchedPolicy, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if crate::install_scheduler(&cap, crate::ClassScheduler).is_err() {
         return false;
     }
@@ -7777,7 +7817,8 @@ fn smoke_scheduler_pending_local_wake_precedes_idle() -> TestResult {
     WOKEN.store(false, Ordering::Release);
     FINISHED.store(false, Ordering::Release);
     IDLED_WITH_WORK.store(false, Ordering::Release);
-    let cap: Cap<crate::SchedPolicy, Grant> = Cap::bootstrap();
+    let cap: Cap<crate::SchedPolicy, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if crate::install_scheduler(&cap, WatchIdle).is_err() {
         return TestResult::Fail("install_scheduler(WatchIdle) failed");
     }
@@ -7875,7 +7916,8 @@ fn smoke_scheduler_donation_activates_parked_task() -> TestResult {
         .lock()
         .as_ref()
         .is_some_and(|parked| parked.contains_key(&target));
-    let donation: Cap<Task, Invoke> = Cap::bootstrap();
+    let donation: Cap<Task, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let donated = donate_to(target, &donation).is_ok();
     let ready_after = crate::READY[cpu.0 as usize]
         .lock()
@@ -8132,7 +8174,8 @@ kernel_test_in!(
 fn smoke_scheduler_parked_budget_cap_revocation_reaps_task() -> TestResult {
     use narf_capabilities::{Cap, Spend};
     crate::__reset_queues_for_test();
-    let cap: Cap<crate::CpuBudget, Spend> = Cap::bootstrap();
+    let cap: Cap<crate::CpuBudget, Spend> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let task = crate::spawn_with_spec(
         core::future::pending::<()>(),
         crate::TaskSpec {
@@ -8166,11 +8209,13 @@ fn smoke_scheduler_urgent_next_respects_strict_class_order() -> TestResult {
 
     crate::__reset_queues_for_test();
     crate::disable_wake_next();
-    let policy_cap: Cap<SchedPolicy, Grant> = Cap::bootstrap();
+    let policy_cap: Cap<SchedPolicy, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if crate::install_scheduler(&policy_cap, ClassScheduler).is_err() {
         return TestResult::Fail("install_scheduler(ClassScheduler) failed");
     }
-    let budget_cap: Cap<CpuBudget, Spend> = Cap::bootstrap();
+    let budget_cap: Cap<CpuBudget, Spend> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let deadline = narf_time::now_cycles().saturating_add(10_000_000);
     let realtime = match crate::spawn_realtime(
         async {},
@@ -8471,7 +8516,8 @@ fn smoke_scheduler_policy_observes_cpu_state_edges() -> TestResult {
     crate::__reset_queues_for_test();
     crate::cpu_lifecycle::__test_reset_online_mask();
 
-    let cap: Cap<SchedPolicy, Grant> = Cap::bootstrap();
+    let cap: Cap<SchedPolicy, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if install_scheduler(&cap, StateObserver).is_err() {
         return TestResult::Fail("install_scheduler(StateObserver) failed");
     }
@@ -8483,7 +8529,8 @@ fn smoke_scheduler_policy_observes_cpu_state_edges() -> TestResult {
     EXPECTED_RUNTIME_TASK.store(task.raw() as usize, Ordering::Relaxed);
     crate::run_until_empty();
 
-    let lifecycle_cap: Cap<CpuLifecycle, Invoke> = Cap::bootstrap();
+    let lifecycle_cap: Cap<CpuLifecycle, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if cpu_bring_up(CpuId(3), &lifecycle_cap).is_err()
         || cpu_take_offline(CpuId(3), &lifecycle_cap).is_err()
     {
@@ -8596,7 +8643,8 @@ fn smoke_scheduler_policy_replacement_rebalances_queued_tasks() -> TestResult {
     LEAVE_REPLACEMENT.store(0, Ordering::Relaxed);
     SELECTED.store(0, Ordering::Relaxed);
     crate::__reset_queues_for_test();
-    let cap: Cap<SchedPolicy, Grant> = Cap::bootstrap();
+    let cap: Cap<SchedPolicy, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if install_scheduler(&cap, Observer).is_err() {
         return TestResult::Fail("initial observer install failed");
     }
@@ -8641,8 +8689,10 @@ fn smoke_pluggable_donation_policy() -> TestResult {
         return TestResult::Fail("default donation policy is not 'head-queue'");
     }
 
-    let donation_cap: Cap<Donation, Grant> = Cap::bootstrap();
-    let invoke_cap: Cap<Task, Invoke> = Cap::bootstrap();
+    let donation_cap: Cap<Donation, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+    let invoke_cap: Cap<Task, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
 
     // ── Round 1: HeadQueueDonation (default) ─────────────────
     static FIRST_TAG: AtomicU32 = AtomicU32::new(0);
@@ -8734,7 +8784,8 @@ fn smoke_pluggable_steal_strategy() -> TestResult {
         return TestResult::Fail("default steal strategy is not 'numa-aware'");
     }
 
-    let cap: Cap<Steal, Grant> = Cap::bootstrap();
+    let cap: Cap<Steal, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
 
     // ── Round 1: install RandomSteal ─────────────────────────
     if install_steal_strategy(&cap, RandomSteal::new()).is_err() {
@@ -8815,7 +8866,8 @@ fn smoke_realtime_admission_is_bounded_and_released() -> TestResult {
     crate::__reset_queues_for_test();
     let cpu = crate::CpuId(narf_lib::percpu::current_cpu() as u32);
     let before = crate::realtime_bandwidth(cpu).cpu_reserved_ppm;
-    let authority: Cap<crate::CpuBudget, Spend> = Cap::bootstrap();
+    let authority: Cap<crate::CpuBudget, Spend> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let deadline = narf_time::now_cycles().saturating_add(10_000);
     let first = crate::TaskSpec::realtime_periodic(100, 1_000, deadline);
     if crate::spawn_realtime(async {}, first, &authority).is_err() {
@@ -9049,7 +9101,8 @@ fn smoke_scheduler_task_cap_table_bootstrap_and_lookup() -> TestResult {
 
     crate::__reset_queues_for_test();
     let id = crate::spawn(async {});
-    let grant: Cap<TestObj, Grant> = Cap::bootstrap();
+    let grant: Cap<TestObj, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let read: Cap<TestObj, Read> = grant.derive().unwrap();
 
     // First unpopulated bootstrap position: presentation fails closed.
@@ -9092,12 +9145,14 @@ fn smoke_scheduler_task_cap_table_bootstrap_and_lookup() -> TestResult {
     // Fill the rest of the 16-slot bootstrap region; the next
     // install past slot 15 is CapTableFull.
     for _ in 8..16 {
-        let filler: Cap<TestObj, Read> = Cap::bootstrap();
+        let filler: Cap<TestObj, Read> =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         if crate::install_task_bootstrap_cap(id, &filler).is_err() {
             return TestResult::Fail("bootstrap fill failed before slot 16");
         }
     }
-    let extra: Cap<TestObj, Read> = Cap::bootstrap();
+    let extra: Cap<TestObj, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if crate::install_task_bootstrap_cap(id, &extra) != Err(CapError::CapTableFull) {
         return TestResult::Fail("bootstrap install past slot 15 did not report CapTableFull");
     }
@@ -9133,7 +9188,8 @@ fn smoke_scheduler_task_cap_transfer_between_tasks() -> TestResult {
     crate::__reset_queues_for_test();
     let sender = crate::spawn(async {});
     let receiver = crate::spawn(async {});
-    let grant: Cap<TestObj, Grant> = Cap::bootstrap();
+    let grant: Cap<TestObj, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let read: Cap<TestObj, Read> = grant.derive().unwrap();
     crate::install_task_bootstrap_cap(sender, &grant).unwrap();
     crate::install_task_bootstrap_cap(sender, &read).unwrap();
@@ -9346,28 +9402,39 @@ fn smoke_wake_arriving_during_activation_keeps_notification() -> TestResult {
         return TestResult::Fail("activation race fixture did not park");
     };
     let wake = crate::make_waker(cell);
-    wake.wake_by_ref();
-    // Target claims a batch. A producer wakes again before the target drains
-    // the coalesced intrusive node; its notification belongs to the next pass.
-    let initial = crate::WAKE_PENDING[cpu].swap(false, Ordering::SeqCst);
-    wake.wake();
-    crate::activate_wake_list(cpu);
-    let retained = crate::wake_notification_pending(cpu);
-    crate::activate_pending_wakes(cpu);
-    let valid = initial
-        && retained
-        && !crate::wake_notification_pending(cpu)
-        && !crate::need_resched_pending(cpu)
-        && crate::READY[cpu]
+    // Masked, with no request of an earlier one left: an interrupt (a tick, an
+    // expedited grace period of another CPU) asks for a reschedule too, and
+    // the question here is what the two wakes do.
+    let result = narf_lib::sync::without_interrupts(|| {
+        crate::__test_clear_need_resched(cpu);
+        wake.wake_by_ref();
+        // Target claims a batch. A producer wakes again before the target drains
+        // the coalesced intrusive node; its notification belongs to the next pass.
+        let initial = crate::WAKE_PENDING[cpu].swap(false, Ordering::SeqCst);
+        wake.wake();
+        crate::activate_wake_list(cpu);
+        let retained = crate::wake_notification_pending(cpu);
+        crate::activate_pending_wakes(cpu);
+        let queued_once = crate::READY[cpu]
             .lock()
             .as_ref()
             .is_some_and(|queue| queue.len() == 1 && queue[0].id == task);
+        if !initial {
+            TestResult::Fail("a wake left no notification")
+        } else if !retained {
+            TestResult::Fail("activation erased a racing notification")
+        } else if crate::wake_notification_pending(cpu) {
+            TestResult::Fail("a notification outlived the pass that took it")
+        } else if crate::need_resched_pending(cpu) {
+            TestResult::Fail("a wake forced a reschedule")
+        } else if !queued_once {
+            TestResult::Fail("the woken task is not queued exactly once")
+        } else {
+            TestResult::Pass
+        }
+    });
     crate::__reset_queues_for_test();
-    if valid {
-        TestResult::Pass
-    } else {
-        TestResult::Fail("activation erased a racing notification or duplicated ownership")
-    }
+    result
 }
 kernel_test_in!(
     "scheduler",
