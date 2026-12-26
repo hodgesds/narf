@@ -1287,6 +1287,16 @@ impl DirOps for ModuleFsNode {
         (Arc::as_ptr(&self.entry) as usize, self.instance, node_key)
     }
 
+    /// The instance is the module's own handle, which no program is to see.
+    fn inode_key(&self) -> narf_filesystem::InodeKey {
+        use narf_filesystem::InodeKey;
+        InodeKey {
+            dev: 0,
+            space: InodeKey::stand_in([self.instance, 0, 0]),
+            ino: DirOps::ino(self),
+        }
+    }
+
     fn rcu_walkable(&self) -> bool {
         // Phase-1 empty root is immutable. A node directory may
         // change under the module; reference walk must run lookup.

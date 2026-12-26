@@ -46,6 +46,7 @@ pub mod gop;
 pub mod registry;
 pub mod status;
 pub mod vbe;
+pub mod vt_cursor;
 
 mod tests;
 pub use client::{allocate_singleton_ring, FbClient};
@@ -1436,8 +1437,11 @@ pub fn register_initcalls() {
             loop {
                 // Suppress the kernel status panel while a userspace
                 // compositor (DRM master) owns the scanout — otherwise it
-                // bleeds kernel chrome over the desktop.
-                if !narf_console::fb_user_owned() {
+                // bleeds kernel chrome over the desktop. A blank screen has none
+                // either.
+                if narf_console::fb_user_owned() || narf_console::vt::blanked() {
+                    status::note_covered();
+                } else {
                     status::paint(&writer);
                 }
                 narf_time::sleep_cycles(800_000_000).await;

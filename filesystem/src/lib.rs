@@ -105,6 +105,8 @@ pub mod devfs_pty;
 pub mod devfs_rtc;
 pub mod devfs_uhid;
 pub(crate) mod devfs_vt;
+mod devfs_vt_font;
+mod devfs_vt_font_tests;
 pub mod devfs_zram;
 pub mod device_mapper;
 pub mod dma_buf;
@@ -158,6 +160,7 @@ pub mod tracefs;
 pub mod uaccess;
 pub mod uevent;
 pub mod vt;
+pub mod watch;
 pub mod write_count;
 pub mod writeback;
 
@@ -192,6 +195,9 @@ mod sysfs_e2e_tests;
 mod sysfs_tests;
 mod tests;
 mod uevent_e2e_tests;
+pub mod vt_blank;
+mod vt_select;
+mod vt_select_tests;
 mod writeback_tests;
 #[cfg(feature = "cgroup")]
 pub use cgroupfs::CgroupFs;
@@ -551,15 +557,14 @@ static MODIFY_NOTIFIER: IrqSafeSpinLock<Option<ModifyNotifier>> = IrqSafeSpinLoc
 /// A file that the kernel changed the contents of.
 #[derive(Debug)]
 pub struct ModifiedFile<'a> {
-    /// Where it is in some mount namespace. The same path leads elsewhere in
-    /// another one, so it goes with what is there.
-    pub path: &'a str,
-    /// The filesystem it is on ([`FsInstance::backing_identity`]).
-    pub superblock: usize,
+    /// The filesystem it is on ([`FsInstance::inode_identity`]).
+    pub inodes: usize,
     /// The inode number of the directory it is in.
     pub dir: u64,
     /// Its own inode number.
     pub ino: u64,
+    /// Its name in that directory.
+    pub name: &'a str,
 }
 
 /// What [`set_modify_notifier`] takes.
@@ -3777,6 +3782,26 @@ pub struct InodeKey {
     pub ino: u64,
 }
 
+impl InodeKey {
+    /// A number for something that the kernel alone knows an inode by, such as the
+    /// object it keeps for it. Programs see keys (file handles), so a key has this and
+    /// never the thing itself. It is the same until the next boot.
+    pub fn stand_in(words: [u64; 3]) -> u64 {
+        use fscrypt::kdf::{siphash24, SipKey};
+        static SECRET: narf_lib::sync::OnceLock<SipKey> = narf_lib::sync::OnceLock::new();
+        let secret = SECRET.get_or_init(|| {
+            let mut secret = [0u8; 16];
+            csprng::fill(&mut secret);
+            SipKey::from_bytes(&secret)
+        });
+        let mut bytes = [0u8; 24];
+        for (to, word) in bytes.chunks_exact_mut(8).zip(words) {
+            to.copy_from_slice(&word.to_le_bytes());
+        }
+        siphash24(secret, &bytes)
+    }
+}
+
 /// Who says what a directory's mode allows a caller that the filesystem admits
 /// ([`DirOps::admits_caller`]). Only FUSE leaves the default (`fuse_permission`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -4813,6 +4838,14 @@ pub trait FsInstance: Send + Sync + 'static {
     /// is its own parent), which is the default `NotFound`; a bind of a
     /// subdirectory answers with the directory above it.
     fn root_parent_ino<'a>(&'a self) -> FsFuture<'a, u64> {
+        Box::pin(async { Err(FsError::NotFound) })
+    }
+
+    /// The directory above this mount's root inside its filesystem
+    /// (`mnt_root->d_parent`), where the root has the last component of
+    /// [`Self::show_root`] for a name. `NotFound` for a filesystem mounted at
+    /// its own root.
+    fn root_parent<'a>(&'a self) -> FsFuture<'a, Arc<dyn DirOps>> {
         Box::pin(async { Err(FsError::NotFound) })
     }
 
@@ -8929,6 +8962,8 @@ fn path_is_proper_descendant(path: &str, ancestor: &str) -> bool {
 #[derive(Clone)]
 pub struct MountView {
     root: Arc<Dentry>,
+    /// The mount's own filesystem object, which knows what it is a bind of.
+    fs: Weak<dyn FsInstance>,
     superblock: Weak<super_active::SuperActive>,
     /// The `MNT_*` flags of the mount, which a remount changes here as well.
     flags: Arc<core::sync::atomic::AtomicU64>,
@@ -8954,6 +8989,7 @@ impl MountView {
     fn of(mount: &MountLookup) -> Option<Self> {
         Some(Self {
             root: mount.root.upgrade()?,
+            fs: Weak::clone(&mount.fs),
             superblock: Weak::clone(&mount.active),
             flags: Arc::clone(&mount.flags),
             at: mount.path.len(),
@@ -8994,11 +9030,17 @@ impl MountView {
         Some((Arc::clone(&self.root), below.trim_start_matches('/')))
     }
 
-    /// [`FsInstance::backing_identity`] of the filesystem it is a mount of.
-    /// `None` once that is shut down.
-    pub fn superblock_id(&self) -> Option<usize> {
-        let active = self.superblock.upgrade()?;
-        active.filesystem().map(|fs| fs.backing_identity())
+    /// An active reference on the filesystem it is a mount of. `None` once that is
+    /// shut down.
+    pub fn superblock(&self) -> Option<Arc<SuperActive>> {
+        self.superblock.upgrade()
+    }
+
+    /// The mount's filesystem object: a bind mount's says where in the
+    /// filesystem it is from ([`FsInstance::show_root`]). `None` once the mount
+    /// is gone.
+    pub fn filesystem(&self) -> Option<Arc<dyn FsInstance>> {
+        self.fs.upgrade()
     }
 
     /// The same view, to compare others with.
@@ -9006,6 +9048,7 @@ impl MountView {
         WeakMountView {
             root: Arc::downgrade(&self.root),
             superblock: Weak::clone(&self.superblock),
+            flags: Arc::downgrade(&self.flags),
             at: self.at,
         }
     }
@@ -9016,6 +9059,8 @@ impl MountView {
 pub struct WeakMountView {
     root: Weak<Dentry>,
     superblock: Weak<super_active::SuperActive>,
+    /// The mount has it, and whoever has a view of it.
+    flags: Weak<core::sync::atomic::AtomicU64>,
     at: usize,
 }
 
@@ -9028,6 +9073,12 @@ impl core::fmt::Debug for WeakMountView {
 }
 
 impl WeakMountView {
+    /// Whether the mount is mounted nowhere and no file that was opened on it is
+    /// open (`cleanup_mnt`).
+    pub fn is_gone(&self) -> bool {
+        self.flags.strong_count() == 0
+    }
+
     /// [`MountView::is_same_mount`].
     pub fn is_same_mount(&self, other: &MountView) -> bool {
         self.at == other.at && core::ptr::eq(self.root.as_ptr(), Arc::as_ptr(&other.root))
@@ -9150,6 +9201,8 @@ pub struct VfsRegistry {
     /// The id of the user namespace that the mount namespace belongs to
     /// ([`MountNamespace::owner`]), 0 for the initial one.
     user_ns: u64,
+    /// The id of the mount namespace.
+    ns: u64,
 }
 
 /// One `pivot_root`: the old root's tree at `old_root`, minus the new root's
@@ -9181,6 +9234,7 @@ static REGISTRY: VfsRegistry = VfsRegistry {
     root: IrqSafeSpinLock::new(String::new()),
     entered: core::sync::atomic::AtomicBool::new(true),
     user_ns: 0,
+    ns: NS_INIT_ID_MNT,
 };
 
 static NEXT_MOUNT_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
@@ -9212,6 +9266,7 @@ pub static MOUNTINFO_WAIT: narf_lib::readiness::WaitQueue = narf_lib::readiness:
 /// `wake_up_interruptible(&ns->poll)`. Every caller bumps the generation the
 /// pollers compare against BEFORE calling this.
 fn notify_mount_change() {
+    watch::tell_mounts();
     MOUNTINFO_WAIT.wake(POLL_PRI | POLL_ERR | POLL_IN);
     let raw = MOUNT_CHANGE_HOOK.load(core::sync::atomic::Ordering::Acquire);
     if raw != 0 {
@@ -9664,35 +9719,6 @@ pub fn mount_flags_of(id: u64) -> Option<u64> {
     private.iter().find_map(|ns| ns.store().flags_of(id))
 }
 
-/// Every mount, in any mount namespace, of a filesystem called `name`, with its
-/// path. The copies of one that other namespaces have at the same path count
-/// once.
-#[cfg(feature = "cgroup")]
-pub(crate) fn mounts_of_type(name: &str) -> Vec<(String, Arc<dyn FsInstance>)> {
-    let mut found: Vec<(String, Arc<dyn FsInstance>)> = Vec::new();
-    let mut collect = |registry: &VfsRegistry| {
-        for mount in registry.inner.lock().iter() {
-            if mount.fs.name() == name
-                && !found
-                    .iter()
-                    .any(|(path, fs)| *path == mount.path && Arc::ptr_eq(fs, &mount.fs))
-            {
-                found.push((mount.path.clone(), mount.fs.clone()));
-            }
-        }
-    };
-    collect(&REGISTRY);
-    let private: Vec<Arc<MountNamespace>> = PRIVATE_MOUNT_NS
-        .lock()
-        .iter()
-        .filter_map(|ns| ns.upgrade())
-        .collect();
-    for ns in private {
-        collect(ns.store());
-    }
-    found
-}
-
 /// The dedupe rule of [`all_mounted_filesystems`], separated for tests.
 pub fn dedupe_superblocks(all: Vec<Arc<dyn FsInstance>>) -> Vec<Arc<dyn FsInstance>> {
     let (mut dirs, files): (Vec<_>, Vec<_>) =
@@ -9867,6 +9893,7 @@ impl MountNamespace {
                 root: IrqSafeSpinLock::new(String::new()),
                 entered: core::sync::atomic::AtomicBool::new(false),
                 user_ns: owner_id,
+                ns: id,
             }),
         });
         ns_tree_add(
@@ -10628,28 +10655,16 @@ impl FsInstance for BindMount {
     fn statfs_fsid(&self) -> Option<u64> {
         self.source.statfs_fsid()
     }
-    /// The bound directory's parent in the source filesystem: walk to it from
-    /// the source's root, or ask the source when this binds its root.
     fn root_parent_ino<'a>(&'a self) -> FsFuture<'a, u64> {
         Box::pin(async move {
-            let base = self.source.show_root();
-            let rel = self
-                .root_path
-                .strip_prefix(base.trim_end_matches('/'))
-                .unwrap_or("");
-            let mut components: Vec<&str> = rel.split('/').filter(|c| !c.is_empty()).collect();
-            if components.pop().is_none() {
-                return self.source.root_parent_ino().await;
-            }
-            let mut dir = self.source.root();
-            for component in components {
-                dir = dir.lookup_dir_async(component).await?;
-            }
-            match dir.ino() {
+            match self.root_parent().await?.ino() {
                 0 => Err(FsError::NotFound),
                 ino => Ok(ino),
             }
         })
+    }
+    fn root_parent<'a>(&'a self) -> FsFuture<'a, Arc<dyn DirOps>> {
+        bound_node_parent(&self.source, &self.root_path)
     }
     /// A bind is the source's superblock: `statfs_by_dentry` reaches the
     /// same `->statfs` through either path.
@@ -10683,6 +10698,30 @@ impl FsInstance for BindMount {
     fn show_root(&self) -> String {
         self.root_path.clone()
     }
+}
+
+/// The parent, in the filesystem that `source` is a mount of, of the node at
+/// `root_path` that was bound from it: walk there from the source's root, or ask
+/// the source when this binds its root.
+fn bound_node_parent<'a>(
+    source: &'a Arc<dyn FsInstance>,
+    root_path: &'a str,
+) -> FsFuture<'a, Arc<dyn DirOps>> {
+    Box::pin(async move {
+        let base = source.show_root();
+        let rel = root_path
+            .strip_prefix(base.trim_end_matches('/'))
+            .unwrap_or("");
+        let mut components: Vec<&str> = rel.split('/').filter(|c| !c.is_empty()).collect();
+        if components.pop().is_none() {
+            return source.root_parent().await;
+        }
+        let mut dir = source.root();
+        for component in components {
+            dir = dir.lookup_dir_async(component).await?;
+        }
+        Ok(dir)
+    })
 }
 
 /// A directory with no entries — the `root()` of a [`FileMount`], whose real
@@ -10785,6 +10824,9 @@ impl FsInstance for FileMount {
     }
     fn show_devname(&self) -> Option<String> {
         self.devname.clone()
+    }
+    fn root_parent<'a>(&'a self) -> FsFuture<'a, Arc<dyn DirOps>> {
+        bound_node_parent(&self.source, &self.root_path)
     }
     fn show_root(&self) -> String {
         self.root_path.clone()
@@ -11094,6 +11136,11 @@ impl VfsRegistry {
     fn publish_lookup_locked(&self, mounts: &[Mount]) {
         let next = RcuOwned::new(MountLookupTable::from_mounts(mounts));
         let guard = narf_rcu::pin();
+        let old = self.lookup.load(&guard);
+        let old = old
+            .as_ref()
+            .map_or(&[][..], |table| table.mounts.as_slice());
+        watch::note_mounts(self.ns, old, mounts);
         self.lookup.store(next, &guard);
     }
 

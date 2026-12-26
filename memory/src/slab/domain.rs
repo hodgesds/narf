@@ -168,8 +168,8 @@ pub fn set_enabled(on: bool) {
 /// together, and reaching it is a failed kernel allocation, not an error for
 /// one program; frees from kernel tasks would fill the deferred ring and leak.
 /// What one program may use is limited by its memory cgroup and its rlimits.
-pub fn has_own_slab(domain: DomainId) -> bool {
-    !matches!(domain, DomainId::FRAME | DomainId::USERSPACE_K)
+pub const fn has_own_slab(domain: DomainId) -> bool {
+    domain.raw() != DomainId::FRAME.raw() && domain.raw() != DomainId::USERSPACE_K.raw()
 }
 
 /// Print what `domain`'s quota stands at, for the report of a failed
@@ -409,12 +409,12 @@ fn uncharge_global(bytes: usize) {
 
 impl DomainState {
     const fn new(domain: usize) -> Self {
-        // FRAME (0) is the shared heap and is never charged; every other
-        // domain starts tight.
-        let (limit, watermark) = if domain == 0 {
-            (0, 0)
-        } else {
+        // A domain on the shared heap is never charged; every other one
+        // starts tight.
+        let (limit, watermark) = if has_own_slab(DomainId::new(domain as u8)) {
             (DEFAULT_LIMIT_BYTES, DEFAULT_WATERMARK_BYTES)
+        } else {
+            (0, 0)
         };
         Self {
             limit_bytes: AtomicUsize::new(limit),
@@ -1658,6 +1658,58 @@ fn smoke_domain_slab_quota_falls_back_to_shared_heap() -> TestResult {
     verdict
 }
 
+/// What a system call allocates is the shared heap's, small and large, and no
+/// quota is asked: the domain that user tasks run in has no slab of its own.
+fn smoke_domain_slab_user_tasks_use_the_shared_heap() -> TestResult {
+    mark_domains_ready();
+    let domain = DomainId::USERSPACE_K;
+    let saved = stats(domain);
+    let was_enabled = enabled();
+    install_domain_policy(domain, 0, 0);
+    // One byte: a quota that was asked would refuse every size.
+    let limited = set_limit(domain, 1).is_ok();
+    let before = stats(domain);
+    set_enabled(true);
+    let mut verdict = TestResult::Pass;
+    for size in [64usize, 4096, 66 * PAGE_SIZE_USIZE] {
+        let layout = Layout::from_size_align(size, 16).expect("layout");
+        // The domain is recorded per CPU, so this one is kept for the scope.
+        let block = narf_lib::sync::without_interrupts(|| {
+            let previous = narf_arch::enter_domain_scope(domain.raw());
+            let block = super::alloc(layout);
+            narf_arch::exit_domain_scope(previous);
+            block
+        });
+        let Ok(block) = block else {
+            verdict = TestResult::Fail("a user task's allocation was refused");
+            break;
+        };
+        let own =
+            class_for(size).is_some() && owner(block).is_some_and(|(owner, _)| owner == domain);
+        // SAFETY: from this allocator with this layout, freed once.
+        unsafe { super::dealloc(block, layout) };
+        if own {
+            verdict = TestResult::Fail("a user task's block is not the shared heap's");
+        }
+    }
+    let after = stats(domain);
+    set_enabled(was_enabled);
+    install_domain_policy(domain, saved.limit_bytes, saved.watermark_bytes);
+    if !limited {
+        return TestResult::Fail("valid limit write was refused");
+    }
+    if matches!(verdict, TestResult::Pass)
+        && (after.allocs != before.allocs || after.quota_rejects != before.quota_rejects)
+    {
+        return TestResult::Fail("a user task's allocation was counted in its domain");
+    }
+    verdict
+}
+
+kernel_test_in!(
+    "memory/slab/domain",
+    smoke_domain_slab_user_tasks_use_the_shared_heap
+);
 kernel_test_in!(
     "memory/slab/domain",
     smoke_domain_slab_quota_falls_back_to_shared_heap

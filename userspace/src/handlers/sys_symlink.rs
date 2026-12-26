@@ -110,8 +110,7 @@ pub(crate) fn symlink_absolute(
     }
     match outcome {
         Some(Some(Ok(()))) => {
-            // inotify: a new symlink is IN_CREATE on the link path.
-            crate::mqueue::notify_create(link_path, false);
+            crate::fsnotify::hooks::created(link_path, false);
             ctx.set_return(SyscallReturn::ok(0))
         }
         // An existing link name is EEXIST — systemd-tmpfiles creates symlinks

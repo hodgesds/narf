@@ -197,8 +197,10 @@ transport. Each write is one `struct uhid_event`, zero where it is cut short.
 `UHID_CREATE2` registers the device with `narf_input::hid_device` and binds a
 driver (`HidDevice::bind`), so it has a hidraw node and the evdev nodes its
 descriptor asks for; a second one is `EALREADY` (`FsError::AlreadyStarted`),
-an empty descriptor or one above 4096 bytes `EINVAL`. A descriptor that does
-not parse makes a device no driver takes. `UHID_INPUT2` and the older
+an empty descriptor or one above 4096 bytes `EINVAL`. The descriptor is
+corrected as any transport's is (`narf_hid::fixup`). One that does not parse,
+and a device that `narf_hid::quirks` says no HID driver is for, makes a device
+no driver takes. `UHID_INPUT2` and the older
 `UHID_INPUT` deliver a report, dropped when it is empty or its id is not an
 input report of the descriptor. `UHID_DESTROY` or the last close removes the
 device. Without one these are `EINVAL`, and an event that is not the
@@ -1227,10 +1229,24 @@ pub async fn evict_inode_dentries(targets: &[usize]) -> usize;
   `space` is a btrfs subvolume, or what tells a file from an earlier one with
   the same number (FAT, exFAT, minix, devpts, `/proc/<pid>`), and `dev` tells
   the layers of an overlay apart. An `ino` of 0 says that the filesystem
-  cannot name its inodes. Landlock rules are kept by this key.
+  cannot name its inodes. Landlock rules are kept by this key. Programs see it
+  in file handles, so what the kernel alone knows an inode by, as the address of
+  an object, is in a key as `InodeKey::stand_in` makes of it, a keyed hash that
+  is another after each boot.
 - `write_count::WriteCount` is one open for writing or one run of a regular file
   (`i_writecount`), by its `InodeKey` in a table that the `SuperActive`s with one `inode_identity` share. A file
   that is run is refused to a writer, and the other way round (`TextFileBusy`).
+  `WriteCount::is_written` says whether an inode is open for writing.
+- `watch` tells the one `Watcher` that `watch::watch` installs of what happens to mounts
+  and filesystems as a whole: `mounts` of every mount that came to a mount namespace,
+  left it or was moved in it (`MountChange`, collected under the mount table's lock if
+  `wants_changes` says that somebody has a use for them, and told without it), `gone` of
+  an `inode_identity` that no active superblock shows any more, while the inodes that
+  are held are there still, and `error` of what a filesystem reports by
+  `watch::tell_error` (`FilesystemError`). Until somebody watches nothing is collected.
+- `MountView::superblock` and `MountView::filesystem` are the superblock and the
+  filesystem object of the mount; `WeakMountView::is_gone` says that it is mounted nowhere
+  and no open file is on it.
 - `SuperActive::hold_inode` keeps an inode in use, and so its key from naming
   another, until the `InodeHold` is dropped. It does not keep the superblock
   active: the shutdown lets every held inode go before its final sync, as
@@ -2014,7 +2030,8 @@ is not left: `VT_ACTIVATE` is 0 and changes nothing. An open file of a console
 tty holds a `console_tty::OpenTty`, by which `VT_OPENQRY` finds the lowest VT
 that nobody has open and `VT_GETSTATE` the VTs in use. `VT_DISALLOCATE`
 (`vt::disallocate`) forgets a VT and its text, `EBUSY` for one that is open or in
-the foreground. `/dev/vcs<n>`, `/dev/vcsa<n>` and `/dev/vcsu<n>` are the cells of
+the foreground. `/dev/vcs<n>`, `/dev/vcsa<n>` and `/dev/vcsu<n>` are the glyphs, the glyphs
+with their attributes and the Unicode characters of
 VT n's text (`narf_console::vt_text`), n = 0 or none the VT in the foreground;
 the first two can be written. `poll` reports `POLLPRI` when that text changed since
 the last read through the file, and `POLLHUP` once the VT is forgotten, when read,
@@ -2056,7 +2073,9 @@ restart the tty's output, for which a write and `POLL_OUT` wait
 and a key that asks for a VT (Alt+Fn, Ctrl+Alt+Fn, Alt+Left and Alt+Right at boot)
 switches to it if it was opened before (`set_console`), `Boot` (Ctrl+Alt+Del) calls
 the hook of `install_ctrl_alt_del_hook`, and `KeyboardSignal` sends the signal of
-`KDSIGACCEPT`. While `VT_LOCKSWITCH` holds, no key
+`KDSIGACCEPT`. `console_tty::vt_event` is what the output of a VT asks for
+(`narf_console::vt::VtEvent`): an answer is input of its tty, and the modes of its
+keyboard, its lamps and a switch are as keys and ioctls set them. While `VT_LOCKSWITCH` holds, no key
 and no `VT_ACTIVATE` switches. `/dev/tty0`, and
 `/dev/console` when that is `tty0`, name the foreground VT when they are opened,
 and the open file stays with that VT (`FileOps::open_instance`);
@@ -2065,10 +2084,23 @@ and the open file stays with that VT (`FileOps::open_instance`);
 its mode (`vt::kd_mode`), and `EINVAL` is anything but the four `KD_*` values.
 `VT_SETACTIVATE` sets the mode of a VT and switches to it, `VT_GETCONSIZECSRPOS` is
 the size of the text and the cursor, and `TIOCLINUX` answers the subcodes that ask
-for the state of the console.
-`VT_RESIZE` and `VT_RESIZEX` give the text of every VT a size, `EINVAL` for one that
-the screen has no room for (`vt::resize`); it is every VT's `winsize` then.
-`VT_WAITEVENT` waits for a switch or a change of the size, whatever made it
+for the state of the console, selects text on the VT in the foreground, pastes it, and
+says where kernel messages go. A paste waits for room in the input of its tty
+(`console_tty::wait_ioctl`), and a signal ends it with `EINTR`. The screen goes blank
+`consoleblank=` seconds after the last key, or for a program, until a key or a program
+shows the text again (`vt_blank::spawn_task`), or the VT comes back from graphics mode;
+`VT_WAITEVENT` hears of both. `KDFONTOP`, `GIO_UNIMAP`, `PIO_UNIMAP` and `PIO_UNIMAPCLR` are
+about the font of the VT and its Unicode map, and `GIO_CMAP`, `GIO_SCRNMAP`, `GIO_UNISCRNMAP`
+and their `PIO_` counterparts about the colors and the screen map of all VTs
+(`narf_console::vt::VtFontOps`); `ENOSYS` where that needs a framebuffer console and there is
+none. `console_tty::COMPAT_VT_IOCTL` in the number of the three with a pointer in their
+structure says that the structure is an i386 program's; the syscall layer sets it.
+`VT_RESIZE` and `VT_RESIZEX` give the text of every allocated VT a size, `EINVAL` for one
+that the screen has no room for (`vt::resize_all`); it is the VT's `winsize` then
+(`console_tty::vt_size_changed`). `TIOCSWINSZ` on a VT does the same for that VT alone
+(`console_tty::set_winsize`). `/sys/class/graphics/fbcon` (`sysfs::populate_fbcon`) says
+whether the cursor of the text console blinks.
+`VT_WAITEVENT` waits for a switch, a blank screen or a change of the size, whatever made it
 (`vt::wait_event`, `console_tty::grid_changed`). Init's descriptors 0, 1 and 2 wait
 as `/dev/console` does (`console_tty::wait_ioctl`).
 `VT_WAITACTIVE` through `FileOps::ioctl_user` sleeps on a registered wake and
@@ -2101,7 +2133,8 @@ it lives with the syscall layer's tables, reached through the hooks of
 is-it-the-caller's, detach, session id). Other objects retain the default
 `None`/`false` behavior. The VT ioctls that change something (`VT_ACTIVATE`,
 `VT_WAITACTIVE`, `VT_SETACTIVATE`, `VT_SETMODE`, `VT_RELDISP`, `KDSETMODE`, `KDSKBMODE`,
-`KDSKBLED`, `KDSETLED`, `KDSKBDIACR`, `KDSKBDIACRUC`, `KDSIGACCEPT` and every `KDFONTOP` but the get)
+`KDSKBLED`, `KDSETLED`, `KDSKBDIACR`, `KDSKBDIACRUC`, `KDSIGACCEPT`, `PIO_CMAP`, `PIO_SCRNMAP`,
+`PIO_UNISCRNMAP`, `PIO_UNIMAP`, `PIO_UNIMAPCLR` and every `KDFONTOP` but the get)
 need `console_tty::vt_perm`: the terminal is the caller's controlling one, or
 `CAP_SYS_TTY_CONFIG`, else `EPERM`. `KDSIGACCEPT` needs `CAP_KILL` as well, and
 `KDSKBENT` and `KDSKBSENT`, whose tables every VT shares, need
@@ -2172,11 +2205,10 @@ hierarchical accounting reaches the root while limit files remain absent there.
 `cgroup.events` advances its `POLLPRI` generation and emits inotify
 `IN_MODIFY` whenever its `populated` value changes, including changes caused
 by descendants. Kernel-side content changes cross the filesystem/userspace
-dependency boundary through `set_modify_notifier(ModifyNotifier)`; for every mount
-of the hierarchy the boot-installed notifier gets a `ModifiedFile` (the absolute
-`cgroup.events` path there, the mounted filesystem's `backing_identity`, and the
-inode numbers of the directory and the file) and queues the event for watches at
-that path that are on that filesystem and inode.
+dependency boundary through `set_modify_notifier(ModifyNotifier)`; the
+boot-installed notifier gets a `ModifiedFile` (the hierarchy's `inode_identity`,
+the inode numbers of the directory and the file, and the file's name) once for all
+mounts and queues the event for watches on that inode and on its directory.
 The callback runs after the filesystem notifier lock is released.
 A cgroup's directory and files keep `trusted.*`, `security.*` and `user.*`
 extended attributes in memory until the cgroup is removed, `user.*` ones within
@@ -2702,6 +2734,7 @@ pub trait FsInstance {
     fn magic(&self) -> u64; // default: super_magic::for_fs_type(self.fs_type())
     fn statfs_fsid(&self) -> Option<u64>; // default None: the encoded st_dev
     fn root_parent_ino(&self) -> FsFuture<'_, u64>; // default NotFound: own parent
+    fn root_parent(&self) -> FsFuture<'_, Arc<dyn DirOps>>; // the directory above it
     fn statfs(&self) -> impl Future<Output = Result<FsStat, FsError>>;
     fn reconfigure(&self, options: &str) -> Result<(), FsError>;
 }
@@ -2876,7 +2909,8 @@ ext2, UDF and 9p still answer with the trait default.
 labelled MemFs `tmpfs`). `FileSystemType::listed` is false for the aliases
 mount(2) accepts beside a Linux type; `/proc/filesystems` leaves them out.
 `root_parent_ino` is `parent_ino(mnt_root)`: a bind of a subdirectory
-reports the directory above it in the source filesystem.
+reports the directory above it in the source filesystem. `root_parent` is that
+directory, also for a mount of a single file.
 FUSE offers FUSE_ATOMIC_O_TRUNC (NARF still truncates an `O_TRUNC` open with
 SETATTR); a request on a disconnected connection is `NotConnected`
 (ENOTCONN), and a daemon's error reply maps to the FsError of that errno.
@@ -5272,7 +5306,8 @@ coverage are recorded in
 
 `procfs::sys_net` serves `/proc/sys/net`. The keys below `conf/<device>/` are a
 device's, and those that the socket layer registers for itself
-(`net/core/rps_default_mask`, `net/ipv4/ping_group_range`) are its reader's network
+(`net/core/rps_default_mask`, `net/ipv4/ping_group_range`,
+`net/vsock/child_ns_mode`) are its reader's network
 namespace's; the others hold for the machine, where Linux has them once for each
 network namespace. The initial namespace may write everything, another one the keys
 of its own devices (`lo`'s are shared). Any other write is `EPERM`, and one to a

@@ -855,7 +855,7 @@ pub fn narf_cpu_node_opt(cpu: u32) -> u32 {
 ///
 /// On success, every later `console::Writer` write fans out to
 /// both UART and the FB via the hook installed in
-/// `console::set_fb_hook`. The Stage::Late `fb-console-install`
+/// `narf_graphics::console::install_hooks`. The Stage::Late `fb-console-install`
 /// initcall remains in place; it re-binds the hook to whichever
 /// scanout `narf_fb::select_active()` picks (potentially a real
 /// GPU driver instead of the bootloader-supplied generic FB).
@@ -946,13 +946,7 @@ fn try_install_early_fb_console(fb_info: narf_boot::info::FramebufferInfo) {
     // The installed grid can be smaller: a registered status-panel
     // footer shrinks it on install.
     let (cols, rows) = narf_graphics::install_fb_console(con).unwrap_or((cols, rows));
-    console::set_fb_hook(narf_graphics::console::write_bytes);
-    console::set_vt_switch_hook(narf_graphics::console::repaint_installed);
-    console::set_vt_screen_hooks(
-        narf_graphics::console::prepare_vt,
-        narf_graphics::console::write_vt,
-    );
-    console::set_vt_text_ops(&narf_graphics::console::VT_TEXT_OPS);
+    narf_graphics::console::install_hooks();
     let _ = writeln!(
         console::Writer,
         "  early-fb: console installed via {} ({}x{} → {}x{} chars; wc-mtrr={:?})",
@@ -4857,13 +4851,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     let view = unsafe { scanout.framebuffer() };
                     let con = FbConsole::new(view, Pixel32::NARF_FG, Pixel32::NARF_BG);
                     let _ = narf_graphics::install_fb_console(con);
-                    console::set_fb_hook(narf_graphics::console::write_bytes);
-                    console::set_vt_switch_hook(narf_graphics::console::repaint_installed);
-                    console::set_vt_screen_hooks(
-                        narf_graphics::console::prepare_vt,
-                        narf_graphics::console::write_vt,
-                    );
-                    console::set_vt_text_ops(&narf_graphics::console::VT_TEXT_OPS);
+                    narf_graphics::console::install_hooks();
                 }
                 let _ = writeln!(
                     console::Writer,
@@ -5193,13 +5181,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 // The installed grid can be smaller: the status
                 // panel's footer shrinks it on install.
                 let (cols, rows) = narf_graphics::install_fb_console(con).unwrap_or((cols, rows));
-                console::set_fb_hook(narf_graphics::console::write_bytes);
-                console::set_vt_switch_hook(narf_graphics::console::repaint_installed);
-                console::set_vt_screen_hooks(
-                    narf_graphics::console::prepare_vt,
-                    narf_graphics::console::write_vt,
-                );
-                console::set_vt_text_ops(&narf_graphics::console::VT_TEXT_OPS);
+                narf_graphics::console::install_hooks();
                 let _ = writeln!(
                     console::Writer,
                     "  splash: {}x{} {} framebuffer console installed \
@@ -6080,6 +6062,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             // TakeDevice, and the compositor cannot open /dev/dri/card0.
             narf_init::register(narf_init::Stage::Late, "sysfs-tty-class", || {
                 narf_filesystem::sysfs::populate_tty_class();
+                narf_filesystem::sysfs::populate_fbcon();
                 narf_init::InitResult::Ok
             });
 
@@ -7208,6 +7191,10 @@ fn boot_userspace_init() {
     // Alt+Fn, and ^C on a console, act when the key arrives.
     let keyboard = narf_filesystem::console_tty::spawn_keyboard_task();
     narf_userspace::handlers::set_proc_comm(keyboard.raw(), "kbd");
+    let blank = narf_filesystem::vt_blank::spawn_task();
+    narf_userspace::handlers::set_proc_comm(blank.raw(), "consoleblank");
+    let cursor = narf_fb::vt_cursor::spawn();
+    narf_userspace::handlers::set_proc_comm(cursor.raw(), "fbcon_cursor");
     // Install the process OOM policy so the kswapd pump can kill the
     // highest-badness process (and the reaper reclaim it) once in-kernel
     // reclaim can no longer hold the free pool above the emergency watermark.

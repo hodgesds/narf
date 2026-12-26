@@ -7,6 +7,7 @@
 use super::*;
 use crate::console_tty::{ActKey, SwitchKey};
 use alloc::vec::Vec;
+use narf_console::vt::{KBD_CURSOR, KBD_KEYPAD, KBD_NEWLINE, KBD_REPEAT};
 use narf_input::{KeyCode as K, KeyEvent, Modifiers as M};
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -284,3 +285,54 @@ fn smoke_vt_keyboard_modes_and_state() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem/vt", smoke_vt_keyboard_modes_and_state);
+
+/// DECCKM, DECKPAM, LNM and DECARM choose what the cursor keys, the keypad and Enter
+/// type and whether a held key repeats, and the screen map what a byte of the key map is.
+fn smoke_vt_keys_follow_the_modes_of_the_output() -> TestResult {
+    use narf_console::vt::{screen_map, set_screen_map};
+    let mut kb = Keyboard::new();
+    set_kbd_modes(VT, KBD_CURSOR | KBD_KEYPAD | KBD_NEWLINE, 0);
+    let cases: &[(&[K], &[u8])] = &[
+        (&[K::Up], b"\x1bOA"),
+        (&[K::Kp8], b"\x1bOx"),
+        (&[K::KpEnter], b"\x1bOM"),
+        (&[K::NumLock], b"\x1bOP"),
+        (&[K::LeftShift, K::Kp8], b"\x1bOA"),
+        (&[K::Enter], b"\r\n"),
+    ];
+    for &(keys, want) in cases {
+        if !kb.types(&[keys], want) {
+            return TestResult::Fail("a key does not type what the mode has for it");
+        }
+    }
+    reset_keyboard(VT);
+    if !kb.types(&[&[K::Up], &[K::Kp8], &[K::Enter]], b"\x1b[A\x1b[A\r") {
+        return TestResult::Fail("a reset did not switch the modes off");
+    }
+    let mut held = |modes: (u8, u8)| {
+        set_kbd_modes(VT, modes.0, modes.1);
+        kb.event(K::A, true);
+        kb.event(K::A, true);
+        kb.event(K::A, false);
+        core::mem::take(&mut kb.typed)
+    };
+    if held((0, KBD_REPEAT)) != b"a" || held((KBD_REPEAT, 0)) != b"aa" {
+        return TestResult::Fail("DECARM does not decide whether a held key repeats");
+    }
+    let before = screen_map();
+    let mut map = before;
+    map[usize::from(b'a')] = 0x3b1;
+    set_screen_map(&map);
+    let greek = kb.types(&[&[K::A]], "\u{3b1}".as_bytes());
+    let _ = set_kbd_mode(VT, K_XLATE);
+    let byte = kb.types(&[&[K::A]], b"a");
+    set_screen_map(&before);
+    if !greek || !byte {
+        return TestResult::Fail("the key map is not read through the screen map");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/vt",
+    smoke_vt_keys_follow_the_modes_of_the_output
+);

@@ -303,6 +303,7 @@ pub fn register_initcalls() {
     narf_init::register(Stage::Subsys, "usbcore-params", || {
         usb_authorization::register_module_params();
         usb_quirks::register_module_param();
+        hid::params::register_module_params();
         InitResult::Ok
     });
     narf_init::register(Stage::Subsys, "xhci", || {

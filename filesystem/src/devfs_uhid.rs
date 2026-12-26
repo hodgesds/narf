@@ -38,6 +38,8 @@ use core::task::{Poll, Waker};
 
 use async_trait::async_trait;
 use narf_hid::descriptor::{self, FieldKind, ReportDescriptor};
+use narf_hid::fixup;
+use narf_hid::quirks::{self, Details, Id};
 use narf_input::hid_device::{
     self, HidDevice, HidInfo, HidIoError, HidTransport, ReportType, HID_MAX_DESCRIPTOR_SIZE,
 };
@@ -522,17 +524,30 @@ impl UhidFile {
     }
 
     /// `uhid_dev_create2`.
-    fn create(&self, info: HidInfo) -> Result<(), FsError> {
+    fn create(&self, mut info: HidInfo) -> Result<(), FsError> {
         if self.device.lock().is_some() {
             return Err(FsError::AlreadyStarted);
         }
-        let descriptor = &info.report_descriptor;
+        let descriptor = &mut info.report_descriptor;
         if descriptor.is_empty() || descriptor.len() > HID_MAX_DESCRIPTOR_SIZE {
             return Err(FsError::InvalidData);
         }
+        // `hid_add_device`, whose refusal the caller does not see either.
+        let id = Id {
+            bus: info.bus,
+            vendor: info.vendor as u16,
+            product: info.product as u16,
+        };
+        let details = Details {
+            version: info.version as u16,
+            protocol: None,
+            name: &info.name,
+        };
+        let refused = quirks::ignored(id, &details);
+        fixup::apply(id, None, descriptor);
         let reports = descriptor::parse(descriptor)
             .ok()
-            .filter(|reports| reports.within_limits(DATA_MAX as u32 - 1));
+            .filter(|reports| !refused && reports.within_limits(DATA_MAX as u32 - 1));
         let link = Arc::new(DeviceLink {
             channel: self.channel.clone(),
             device: self.channel.start(),

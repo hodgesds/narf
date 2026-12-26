@@ -143,6 +143,19 @@ fn smoke_crypto_api_hash_and_hmac() -> TestResult {
             .count(),
         1
     );
+    // A user of the handle is asked for a key only where the hash cannot do
+    // without one, not where it is optional.
+    for (name, needed) in [
+        ("sha256", false),
+        ("blake2b-512", false),
+        ("blake2s-256", false),
+        ("crc32c", false),
+        ("hmac(sha256)", true),
+        ("cmac(aes)", true),
+    ] {
+        let needs = alloc_hash(name).map(|tfm| user::UserTfm::needs_key(&tfm));
+        kt_assert_eq!(needs, Ok(needed));
+    }
     // Plain hashes take no key; templates over keyed MACs are refused.
     let mut plain = alloc_hash("sha256").unwrap_or_else(|_| unreachable!());
     kt_assert_eq!(plain.setkey(b"k"), Err(CryptoError::BadKey));

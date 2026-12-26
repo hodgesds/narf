@@ -154,9 +154,10 @@ also consult upstream Linux GPL sources.
   skeleton QHs), runs the controller, and a per-controller
   supervisor enumerates root and hub downstream ports
   (debounce, reset, address assignment, descriptors,
-  `SET_CONFIGURATION`, endpoint configuration), pumps boot
-  keyboard/mouse reports, and offers other devices to the
-  class-driver registry. EHCI root ports that train
+  `SET_CONFIGURATION`, endpoint configuration), offers the
+  device to the class-driver registry, and binds its HID
+  interfaces through usbhid (`hid::raw::bind_unclaimed`) and
+  pumps them. EHCI root ports that train
   full/low-speed are released to a companion OHCI/UHCI via
   `PORTSC.PortOwner`; with no companion they are logged and
   left (EHCI has no TT of its own). UHCI is x86_64-only (I/O
@@ -1627,8 +1628,9 @@ also consult upstream Linux GPL sources.
   interface whose report descriptor declares the FIDO Alliance usage
   page (0xF1D0, usage 0x01) with 64-byte Input and Output fields and
   no report IDs (`ctap::descriptor_is_fido`).
-  - Like every HID interface no input binder takes, it binds as raw
-    HID in `attach::settle_outcome` and is served as `/dev/hidrawN`.
+  - Like every HID interface no touch or tablet binder takes, it binds
+    through usbhid in `attach::settle_outcome` and is served as
+    `/dev/hidrawN`.
   - `ctap::fido_devices` finds authenticators in the
     `narf_input::hid_device` registry.
   - `ctap::open_client(dev)` builds a `narf_ctap2::Client` over
@@ -1783,35 +1785,60 @@ also consult upstream Linux GPL sources.
   - **A binder took the device:** it records configuration index 0 (the
     binders' choice), claims the interfaces the binder holds (its one
     HID interface for HID binders, every non-HID interface otherwise),
-    then binds the remaining HID interfaces as raw HID.
+    then binds the remaining HID interfaces through usbhid.
   - **No binder took it:** the device is no longer released. Its
     configuration is chosen as `usb_choose_configuration` chooses (the
     first whose first interface is not vendor-specific on a non-vendor
-    device, else the first) and set. Its HID interfaces bind as raw HID
-    (`AttachOutcome::RawHid`), or the device stays addressed for usbfs
+    device, else the first) and set. Its HID interfaces bind through usbhid
+    (`AttachOutcome::RawHid`): keyboards, mice, consumer controls, game pads
+    and authenticators alike. A boot keyboard whose report descriptor cannot
+    be used is bound by the boot protocol. Else the device stays addressed for usbfs
     (`AttachOutcome::Unbound`). The supervisor counts both as claimed.
-- `hid::raw` is usbhid's raw half:
+- `hid::raw` is usbhid, on every host controller (`bind_interface`). An
+  xHCI's supervisor pumps it with `pump_all`, that of an EHCI, OHCI or UHCI
+  with `pump_legacy` (a halted endpoint is cleared and armed again). DWC2 has no
+  enumeration yet, so nothing binds there. The bound device is offered to
+  the input drivers (`HidDevice::bind`) for its evdev nodes:
+  `narf_input_driver::playstation` for Sony's controllers, else hid-generic.
+  - Before anything is sent, `narf_hid::quirks::ignored` says whether the
+    device is for HID drivers at all; `quirks::lookup` gives its flags, and
+    `narf_hid::fixup` corrects its descriptor. A boot keyboard or mouse is
+    never asked for a report (`NOGET`), and a boot keyboard starts with its
+    LEDs off.
+  - Parameters (`hid::params`): `hid.ignore_special_drivers` (0600),
+    `usbhid.quirks` (0444, `0xVID:0xPID:0xQUIRKS` of up to four devices),
+    and `usbhid.{mousepoll,jspoll,kbpoll}` (0644), the polling interval of
+    devices bound from then on.
   - `parse_interface` reads the HID class descriptor and the interrupt
     endpoints.
   - Binding: SET_IDLE(0), GET_DESCRIPTOR(REPORT), configure the
-    endpoints, arm interrupt IN for `hid_find_max_report` bytes (at
-    least the max packet). It then registers a `hid_device` with
-    usbhid's identity: name manufacturer + product or `HID vvvv:pppp`,
-    phys `usb-<pci slot>-<devpath>/input<n>`, uniq the serial, version
-    bcdHID, the country code, and `sysfs_parent` the interface's path.
+    endpoints, register the `hid_device`, bind its input driver once the
+    pump can find the device, arm interrupt IN for `hid_find_max_report`
+    bytes (at least the max packet). The device has usbhid's identity:
+    name manufacturer + product or `HID vvvv:pppp`, phys
+    `usb-<pci slot>-<devpath>/input<n>`, uniq the serial, version bcdHID,
+    the country code, and `sysfs_parent` the interface's path.
   - `UsbHidTransport` is `usbhid_output_report` (interrupt OUT, a
     leading 0 ID not sent but counted) and `usbhid_raw_request`
-    (GET/SET_REPORT, with ID 0 kept in `buf[0]` and counted).
+    (GET/SET_REPORT, with ID 0 kept in `buf[0]` and counted). Its
+    `request_output` puts that 0 in front of a report without an ID.
     Interrupt-OUT reports go one at a time: the endpoint has one buffer.
-  - A device that `narf_input_driver::playstation::handles` is also given to
-    that driver (`HidDevice::bind`), beside its hidraw node.
+    One that takes longer than 5 s is taken back on EHCI, OHCI and UHCI; on
+    xHCI the next one waits until it is over. Unbinding ends the wait.
+  - A boot keyboard whose report descriptor cannot be used is switched to
+    the boot protocol and has that protocol's report descriptor.
   - Raw-bound devices stay out of idle suspend.
-  - The boot-keyboard binding also registers its interface
-    (`register_binder_interface`) and tees every report, so a
-    keyboard's hidraw node exists beside its evdev node (a YubiKey's
-    OTP interface for ykman).
+  - The interfaces that a driver of their own takes are registered too, and
+    their reports teed: the boot-protocol keyboard with
+    `register_binder_interface`, PTP and RMI4 / Elan touch pads and Wacom
+    tablets with `publish` and `tee`. So every HID interface has a
+    `/dev/hidrawN`.
   - `unbind_interface` releases one interface's binding (usbfs
-    DISCONNECT).
+    DISCONNECT, a deauthorized interface) and `detach` those of a device.
+    The interface's pump gate stays closed from then on
+    (`PumpGate::UNBOUND`), and on EHCI, OHCI and UHCI the armed transfers
+    are taken back; on xHCI they go with the endpoints. `drivers_probe` and
+    usbfs CONNECT bind the interface again.
 - `usbfs` is Linux `drivers/usb/core/devio.c`:
   - **Nodes:** `/dev/bus/usb/BBB/DDD` for every root hub (devnum 1) and
     registered device, from a devfs provider (`usbfs-devfs`,
