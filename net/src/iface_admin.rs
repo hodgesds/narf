@@ -302,6 +302,11 @@ impl Effects {
         drop(_publish);
         if current {
             super::vlan_link_event(event.name(), event.up());
+            if event.up() {
+                crate::ipv6::addrs::device_up(event.snapshot.net_ns_id, event.name());
+            } else {
+                crate::ipv6::addrs::device_down(event.snapshot.net_ns_id, event.name());
+            }
             // `__dev_open` → NETDEV_UP / `__dev_close_many` → NETDEV_DOWN,
             // after the in-tree listeners above.
             nn::call_netdevice_notifiers(

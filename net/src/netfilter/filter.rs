@@ -982,6 +982,9 @@ struct Arrival<'a> {
     packet: nft_expr::Packet<'a>,
     /// For in-kernel rules, which match IPv4 packets.
     tuple: Option<Tuple>,
+    /// The kernel's own names of the devices, which in-kernel rules compare.
+    iface_in: &'a str,
+    iface_out: &'a str,
     /// `None` when no rule reads it.
     ct_state: Option<conntrack::CtState>,
 }
@@ -1046,6 +1049,8 @@ fn filter_with(filter: &Filter, ctx: &mut PktCtx<'_>, priorities: &RangeInclusiv
             .as_ref()
             .map_or(conntrack::CtState::Invalid, |ct| ct.state())
     });
+    let (iif, iifname) = crate::iface::meta_of(ctx.net_ns_id, ctx.iface_in);
+    let (oif, oifname) = crate::iface::meta_of(ctx.net_ns_id, ctx.iface_out);
     live.eval(
         chains,
         &Arrival {
@@ -1057,13 +1062,15 @@ fn filter_with(filter: &Filter, ctx: &mut PktCtx<'_>, priorities: &RangeInclusiv
                     offset: l4,
                     later_fragment: ipv4_is_later_fragment(packet),
                 }),
-                iif: crate::iface::ifindex_of_in(ctx.net_ns_id, ctx.iface_in).unwrap_or(0),
-                iifname: ctx.iface_in,
-                oif: crate::iface::ifindex_of_in(ctx.net_ns_id, ctx.iface_out).unwrap_or(0),
-                oifname: ctx.iface_out,
+                iif,
+                iifname,
+                oif,
+                oifname,
                 ct_state: ct_state_bit(ct_state),
             },
             tuple: Some(tuple),
+            iface_in: ctx.iface_in,
+            iface_out: ctx.iface_out,
             ct_state,
         },
     )
@@ -1100,6 +1107,8 @@ fn filter_ipv6(filter: &Filter, ctx: &mut PktCtx<'_>, priorities: &RangeInclusiv
             offset,
             later_fragment,
         });
+    let (iif, iifname) = crate::iface::meta_of(ctx.net_ns_id, ctx.iface_in);
+    let (oif, oifname) = crate::iface::meta_of(ctx.net_ns_id, ctx.iface_out);
     live.eval(
         chains,
         &Arrival {
@@ -1107,13 +1116,15 @@ fn filter_ipv6(filter: &Filter, ctx: &mut PktCtx<'_>, priorities: &RangeInclusiv
                 data,
                 nfproto: NFPROTO_IPV6,
                 transport,
-                iif: crate::iface::ifindex_of_in(ctx.net_ns_id, ctx.iface_in).unwrap_or(0),
-                iifname: ctx.iface_in,
-                oif: crate::iface::ifindex_of_in(ctx.net_ns_id, ctx.iface_out).unwrap_or(0),
-                oifname: ctx.iface_out,
+                iif,
+                iifname,
+                oif,
+                oifname,
                 ct_state,
             },
             tuple: None,
+            iface_in: ctx.iface_in,
+            iface_out: ctx.iface_out,
             ct_state: None,
         },
     )
@@ -1228,7 +1239,7 @@ fn eval_base_chain(table: &Table, base: &Chain, at: &Arrival<'_>) -> Verdict {
             if rule.handle == 0 {
                 let matches = at.tuple.as_ref().is_some_and(|tuple| {
                     rule.m
-                        .matches(tuple, packet.iifname, packet.oifname, at.ct_state)
+                        .matches(tuple, at.iface_in, at.iface_out, at.ct_state)
                 });
                 if matches {
                     return rule.verdict;

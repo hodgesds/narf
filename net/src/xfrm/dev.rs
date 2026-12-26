@@ -45,8 +45,7 @@
 //! refuses a packet without `xfrm_md_info`); the BPF kfuncs
 //! (`xfrm_interface_bpf.c`), which need SCHED_CLS programs NARF does not
 //! run; the IPIP/IPv6 tunnel handlers for IPComp's uncompressed packets;
-//! ICMP errors about the outer packets (`xfrmi4_err` / `xfrmi6_err`);
-//! `IFLA_LINK_NETNSID`.
+//! ICMP errors about the outer packets (`xfrmi4_err` / `xfrmi6_err`).
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -55,7 +54,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
-use super::selector::{v4, Flow};
+use super::selector::Flow;
 use super::state::XfrmState;
 use super::uapi::*;
 use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps};
@@ -97,7 +96,7 @@ pub struct XfrmIfParms {
 /// `struct xfrm_if`.
 #[derive(Copy, Clone, Debug)]
 struct XfrmIf {
-    /// The device (NARF ifindexes are unique across namespaces).
+    /// The device (NARF's ifindexes are unique across namespaces).
     ifindex: u32,
     /// The transmit hook's cookie.
     token: u64,
@@ -162,6 +161,7 @@ pub static XFRMI_LINK_OPS: RtnlLinkOps = RtnlLinkOps {
     owns: is_xfrmi,
     fill_info: xfrmi_fill_info,
     get_iflink: xfrmi_get_iflink,
+    get_link_net: |name| by_name(name).map(|d| d.net),
 };
 
 /// `IFLA_INFO_DATA` through `xfrmi_policy` (the deprecated nested parse:
@@ -249,11 +249,12 @@ fn xfrmi_netdev_event(event: u32, info: &crate::netdev_notifier::NetdevNotifierI
 }
 
 /// `xfrmi_newlink` + `xfrmi_create` + `xfrmi_dev_init`. The SAs and
-/// policies are those of the namespace the device is made in
-/// (`net = link_net ? : dev_net(dev)`; there is no `IFLA_LINK_NETNSID` here).
+/// policies are those of the namespace that `IFLA_LINK_NETNSID` names, else of the
+/// one the device is made in (`net = link_net ? : dev_net(dev)`).
 fn xfrmi_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
     let p = parse_parms(data)?;
-    let net = req.dev_net();
+    let dev_net = req.dev_net();
+    let net = req.link_net.unwrap_or(dev_net);
     check_new(net, &p)?;
     let pattern = req.ifname.unwrap_or("xfrm%d");
     ensure_notifier();
@@ -270,9 +271,15 @@ fn xfrmi_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> 
             }
         };
     let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
-    let name =
-        crate::iface::try_register_with_context(net, pattern, mac, token, xfrmi_xmit, req.ifindex)?;
-    let Some(ifindex) = crate::iface::lookup_in(net, &name).map(|d| d.ifindex) else {
+    let name = crate::iface::try_register_with_context(
+        dev_net,
+        pattern,
+        mac,
+        token,
+        xfrmi_xmit,
+        req.ifindex,
+    )?;
+    let Some(ifindex) = crate::iface::lookup_in(dev_net, &name).map(|d| d.ifindex) else {
         crate::iface::unregister(&name);
         return Err(ENOMEM);
     };
@@ -540,7 +547,8 @@ fn xmit(xi: &XfrmIf, dev: &crate::iface::NetIfaceSnapshot, frame: &[u8]) -> Resu
         return Err(());
     };
     let (daddr, family) = outer_daddr(&fl, &xs);
-    let Some(tdev) = outer_dev(xi.net, &daddr, family, xi.p.link) else {
+    let way = super::output::Way::of(&fl, pkt, &xs);
+    let Some(tdev) = way.dev(xi.net, &daddr, family) else {
         link_failure(dev, pkt);
         return Err(());
     };
@@ -563,7 +571,7 @@ fn xmit(xi: &XfrmIf, dev: &crate::iface::NetIfaceSnapshot, frame: &[u8]) -> Resu
             return Err(());
         }
     }
-    if super::output::send_bundle(&n, &xs, pkt.to_vec(), xi.p.link) {
+    if super::output::send_bundle(&n, &xs, &fl, pkt.to_vec()) {
         crate::iface::dev_sw_netstats_tx_add(&dev.name, 1, len);
     } else {
         crate::iface::note_tx_errors(&dev.name, 1);
@@ -582,31 +590,6 @@ fn outer_daddr(fl: &Flow, xs: &[Arc<XfrmState>]) -> (XAddr, u16) {
         }
     }
     (daddr, family)
-}
-
-/// The device the outer packet leaves by in `ns` (`dst->dev` of the
-/// bundle), the IPv4 route bound to `oif` when it is nonzero.
-fn outer_dev(
-    ns: u64,
-    daddr: &XAddr,
-    family: u16,
-    oif: u32,
-) -> Option<crate::iface::NetIfaceSnapshot> {
-    if family == AF_INET {
-        let d = v4(daddr);
-        if crate::iface::is_local_addr_in(ns, d) {
-            return crate::iface::lookup_in(ns, "lo");
-        }
-        return crate::iface::ethernet_route_in(ns, d, oif).map(|r| r.dev);
-    }
-    if crate::ipv6::addrs::is_local_in(ns, daddr) {
-        return crate::iface::lookup_in(ns, "lo");
-    }
-    match crate::ipv6::route::lookup_in(ns, daddr, None) {
-        crate::ipv6::route::NextHop::Direct(i)
-        | crate::ipv6::route::NextHop::Gateway { iface: i, .. } => crate::iface::lookup_in(ns, &i),
-        crate::ipv6::route::NextHop::Unreachable => None,
-    }
 }
 
 /// `x->props.header_len` as `esp_init_state` / `ah_init_state` /

@@ -4,12 +4,12 @@
 
 //! Per-domain slab backing — slice 2 of #4165 (Asterinas-style isolation).
 //!
-//! Unless the `domain_slab=off` boot flag is given (also toggleable at
-//! runtime through `/sys/kernel/mm/domain_slab/enabled`), an allocation made
-//! while a protection domain other than FRAME and USERSPACE_K is current is
-//! served from that domain's own slab pages instead of the shared heap.
-//! USERSPACE_K is what every system call runs as: its allocations are the
-//! kernel's own ([`has_own_slab`]).
+//! Behind the `domain_slab` boot flag (on by default, `domain_slab=off` opts
+//! out; also toggleable at runtime through
+//! `/sys/kernel/mm/domain_slab/enabled`), an allocation made while a domain
+//! that has its own slab ([`has_own_slab`]) is current is served from that
+//! domain's pages instead of the shared heap. FRAME and USERSPACE_K, where
+//! the kernel's own code and every system call run, stay on the shared heap:
 //!
 //!   * One central free list per `(domain, class)` — 16 domains × 9 size
 //!     classes, each with its own lock, so allocation and reclaim for
@@ -65,15 +65,14 @@
 //!     concurrently; `install_reclaim_hook` lets a subsystem replace the
 //!     default per-domain empty-page reclaim.
 //!   * Early-boot bootstrap: the allocator starts in a pre-domain phase
-//!     (bump allocator, then the shared FRAME slab) where no scope of a
-//!     domain with a slab of its own may allocate at all.
-//!     `mark_domains_ready` — called once the standard domains are
-//!     installed, before any driver probe — runs the transition (domain
-//!     allocation refused, footprint verified zero by construction) and
-//!     opens the ready phase. With the flag on, an allocation in such a
-//!     scope before ready fails closed with `NoMemory` rather than silently
-//!     landing in the shared heap; allocations in the other scopes are
-//!     unaffected in every phase.
+//!     (bump allocator, then the shared FRAME slab) where no domain scope
+//!     may allocate at all. `mark_domains_ready` — called once the standard
+//!     domains are installed, before any driver probe — runs the
+//!     transition (domain allocation refused, footprint verified zero by
+//!     construction) and opens the ready phase. With the flag on,
+//!     such an allocation before ready fails closed with `NoMemory`
+//!     rather than silently landing in the shared heap; FRAME and
+//!     USERSPACE_K allocations are unaffected in every phase.
 //!   * Small-machine footprint budget: domain pages are lazy (nothing is
 //!     preallocated per domain; an unused domain costs only its static
 //!     accounting), empty pages are reclaimed on watermark drain, quota
@@ -104,9 +103,10 @@ use crate::frame::{alloc_frame, alloc_pages_on, current_cpu_node, free_pages, Ph
 /// Protection domains are a 4-bit hardware budget (PKS keys / MTE tags).
 pub const N_DOMAINS: usize = 16;
 
-/// Master switch. Off by default; set from the `domain_slab` boot flag or
-/// sysfs. Turning it off stops new domain allocations; frees of existing
-/// domain blocks keep routing by owner regardless (see `ever_used`).
+/// Master switch. Off until boot sets it from the `domain_slab` flag, which
+/// defaults to on; sysfs can change it. Turning it off stops new domain
+/// allocations; frees of existing domain blocks keep routing by owner
+/// regardless (see `ever_used`).
 static ENABLED: AtomicBool = AtomicBool::new(false);
 /// Latched once any domain allocation has happened, so the free path knows
 /// it must consult the frame-owner record. Before that, frees pay nothing.
@@ -156,6 +156,40 @@ pub fn set_enabled(on: bool) {
         EVER_USED.store(true, Ordering::Relaxed);
     }
     ENABLED.store(on, Ordering::Relaxed);
+}
+
+/// Whether allocations made in `domain` come from slab pages of its own.
+///
+/// Not FRAME's, and not USERSPACE_K's: the kernel side of every user task
+/// runs in USERSPACE_K, so what it allocates are the kernel's own objects
+/// (mappings, page tables' metadata, open files, sockets, page-cache nodes).
+/// They live as long as any program needs them and are freed by whichever
+/// kernel task drops them last. A quota there would be one for all programs
+/// together, and reaching it is a failed kernel allocation, not an error for
+/// one program; frees from kernel tasks would fill the deferred ring and leak.
+/// What one program may use is limited by its memory cgroup and its rlimits.
+pub const fn has_own_slab(domain: DomainId) -> bool {
+    domain.raw() != DomainId::FRAME.raw() && domain.raw() != DomainId::USERSPACE_K.raw()
+}
+
+/// Print what `domain`'s quota stands at, for the report of a failed
+/// allocation. Loads only, no lock. Out of line, because that report ends the
+/// kernel's deepest call path.
+#[cold]
+#[inline(never)]
+pub(crate) fn write_quota(out: &mut impl core::fmt::Write, domain: DomainId) -> core::fmt::Result {
+    let st = state(domain);
+    writeln!(
+        out,
+        "frame: domain {} slab: usage {} footprint {} limit {}, all domains {} of {}, refused {}",
+        domain.raw(),
+        st.usage_bytes.load(Ordering::Relaxed),
+        st.footprint(),
+        st.limit_bytes.load(Ordering::Relaxed),
+        global_footprint(),
+        global_limit(),
+        st.quota_rejects.load(Ordering::Relaxed),
+    )
 }
 
 pub(crate) fn ever_used() -> bool {
@@ -317,7 +351,8 @@ struct DomainState {
 }
 
 /// Tight small-machine defaults (root-raisable via sysfs): per-domain
-/// hard limit and soft watermark for every domain with a slab of its own.
+/// hard limit and soft watermark, in force for every domain that has its
+/// own slab ([`has_own_slab`]).
 pub const DEFAULT_LIMIT_BYTES: usize = 2 * 1024 * 1024;
 pub const DEFAULT_WATERMARK_BYTES: usize = 1024 * 1024;
 /// Global cap on summed domain footprint, so 15 domains at their
@@ -572,18 +607,6 @@ pub(crate) fn alloc_past_quota(
         .shared_fallbacks
         .fetch_add(1, Ordering::Relaxed);
     Ok(block)
-}
-
-/// Whether what is allocated in the scope of `domain` comes from that domain's
-/// own slab, within its quota.
-///
-/// Not in USERSPACE_K, the domain that a user task's kernel side runs in. That
-/// is not one component to be kept apart but every system call of every process:
-/// the inodes, sockets, tasks and run queues it allocates are the kernel's and
-/// are freed from any context. RAM bounds them, and the limits that a system
-/// call checks, as they bound what Linux takes from `kmalloc`.
-pub(crate) const fn has_own_slab(domain: DomainId) -> bool {
-    domain.raw() != DomainId::FRAME.raw() && domain.raw() != DomainId::USERSPACE_K.raw()
 }
 
 fn is_driver(domain: DomainId) -> bool {

@@ -3555,9 +3555,10 @@ fn smoke_v6_large_echo_follows_the_path_mtu() -> TestResult {
     // 1448 bytes: more than the path carries, less than the device does.
     let body = crate::ipv6::icmp6_sock::build_echo_request(0x77, 3, &[0; 1400]);
     let whole = |device: bool| {
-        let mtu = ipv6_stack::Icmp6Mtu {
+        let mtu = ipv6_stack::Icmp6TxOpts {
             dontfrag: true,
-            device,
+            device_mtu: device,
+            ..Default::default()
         };
         ipv6_stack::send_icmp6_prio_in(0, hosts.iface, hosts.local, hosts.remote, &body, 64, 0, mtu)
     };

@@ -600,7 +600,7 @@ mod kernel_smoke {
     /// An attribute of the port's `IFLA_INFO_SLAVE_DATA` in a link message.
     fn get(port: &str, kind: u16) -> Result<Vec<u8>, &'static str> {
         let ifindex = iface::ifindex_of(port).ok_or("the port is gone")?;
-        let message = link_ops::fill_link(port, ifindex, false);
+        let message = link_ops::fill_link(port, ifindex, (0, 0), false);
         let info = find(&message, link_ops::IFLA_LINKINFO).ok_or("no IFLA_LINKINFO")?;
         let data = find(&info, link_ops::IFLA_INFO_SLAVE_DATA).ok_or("no slave data")?;
         find(&data, kind).ok_or("the attribute is missing")

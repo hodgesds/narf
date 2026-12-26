@@ -4,23 +4,21 @@
 
 //! VMID0 GART: gmc_v10_0_gart_init/gart_enable, amdgpu_gart.c bind/unbind,
 //! gfxhub_v2_1/mmhub_v2_0 init_gart_aperture_regs and setup_vmid_config.
-//! Like Linux, the 512 MiB table lives in owned VRAM; its entries point at
+//! Like Linux, the table lives in owned VRAM; its entries point at
 //! pinned system DMA pages. The first 2 MiB keep the boot `Aperture` pages.
 use super::*;
 use crate::amdgpu_vm::{with_mtype, MTYPE_UC, PTE_EXECUTABLE, PTE_READABLE, PTE_SNOOPED};
 use crate::amdgpu_vm::{PTE_SYSTEM, PTE_VALID, PTE_WRITEABLE};
-use alloc::vec::Vec;
 use narf_io::DmaBuffer;
 
-/// gmc_v10_0_mc_init default for GC 10.3.2 (`amdgpu_gart_size == -1`).
+/// gmc_v10_0_mc_init's default (`amdgpu_gart_size == -1`).
 pub const GART_SIZE: u64 = 512 << 20; // linux: n/a (literal 512ULL << 20 in gmc_v10_0_mc_init)
-const PAGES: u64 = GART_SIZE / 4096; // linux: n/a (AMDGPU_GPU_PAGE_SIZE pages)
-const TABLE: u64 = PAGES * 8; // linux: n/a (gart.table_size = num_gpu_pages * 8)
-/// Shared all-invalid PDB2 for unbound user VMIDs, after the GART table.
-const EMPTY_ROOT: u64 = TABLE;
+/// The same for GC 10.3.1, 10.3.3, 10.3.6 and 10.3.7 ("DCE SG support").
+pub const APU_GART_SIZE: u64 = 1024 << 20; // linux: n/a (literal 1024ULL << 20 in gmc_v10_0_mc_init)
 const BOOT_PAGES: u64 = APERTURE_SIZE / 4096; // linux: n/a (NARF boot aperture)
-/// The table's last pages are `amdgpu_gart`'s; `find` never sees them free.
-const WINDOW: u64 = PAGES - crate::amdgpu_gart::PAGES; // linux: n/a (NARF split of the GART)
+/// The pages from here on are `amdgpu_gart`'s. `bind_gtt` has those between
+/// the boot aperture and here.
+const WINDOW: u64 = 1024; // linux: n/a (NARF split of the GART)
 /// gmc_v10_0_sw_init: dma_set_mask_and_coherent(DMA_BIT_MASK(44)).
 // linux: n/a (DMA_BIT_MASK(44) literal in gmc_v10_0_sw_init)
 pub(super) const DMA_LIMIT: u64 = 1 << 44;
@@ -51,7 +49,8 @@ pub struct GartInfo {
 #[derive(Debug)]
 pub(super) struct Gart {
     memory: Reservation,
-    used: Vec<u64>,
+    /// By page before `WINDOW`.
+    used: [u64; WINDOW as usize / 64],
     info: GartInfo,
     enabled: bool,
 }
@@ -60,9 +59,7 @@ impl Gart {
     /// quarantined, so nothing would lose its entries when `enable_gart`
     /// zeroes the table again. The window makes its own again.
     pub(super) fn only_boot_pages(&self) -> bool {
-        (0..self.used.len() as u64 * 64)
-            .filter(|&page| self.used[(page / 64) as usize] & (1 << (page % 64)) != 0)
-            .all(|page| !(BOOT_PAGES..WINDOW).contains(&page))
+        !(BOOT_PAGES..WINDOW).any(|page| self.is_used(page))
     }
     /// Disabled on the same table; `enable_gart` zeroes it and maps the boot
     /// pages again.
@@ -79,20 +76,21 @@ impl Gart {
     ) -> Option<crate::amdgpu_gart::Table> {
         let info = self.info()?;
         // SAFETY: the table lives in published VRAM, which stays until the
-        // queues are withdrawn (`amdgpu_gart::detach`). `prepare_gart` took
-        // these pages out of `find`'s reach.
+        // queues are withdrawn (`amdgpu_gart::detach`). `enable_gart` zeroed
+        // it, and `find` gives out no page from `WINDOW` on.
         unsafe {
             crate::amdgpu_gart::Table::new(
                 self.memory.mapping(),
-                WINDOW,
+                WINDOW..info.size / 4096,
                 info.start + WINDOW * 4096,
                 crate::amdgpu_vm::PteFormat::Nv10,
                 hdp,
             )
         }
     }
+    /// Shared all-invalid PDB2 for unbound user VMIDs, after the GART table.
     pub(super) fn empty_root(&self) -> u64 {
-        self.memory.address() + EMPTY_ROOT
+        self.memory.address() + crate::amdgpu_gart::table_size(self.info.size)
     }
     fn is_used(&self, page: u64) -> bool {
         self.used[(page / 64) as usize] & (1 << (page % 64)) != 0
@@ -111,7 +109,7 @@ impl Gart {
     fn find(&self, pages: u64) -> Option<u64> {
         let mut start = BOOT_PAGES;
         let mut page = BOOT_PAGES;
-        while page < PAGES {
+        while page < WINDOW {
             if self.is_used(page) {
                 start = page + 1;
             } else if page + 1 - start == pages {
@@ -183,26 +181,21 @@ impl<I: Io> Engine<I> {
         if self.gart.is_some() || !matches!(self.state, State::Prepared | State::Ready) {
             return Err(Error::Busy);
         }
-        let mut used = Vec::new();
-        used.try_reserve_exact((PAGES / 64) as usize)
-            .map_err(|_| Error::Allocation)?;
-        used.resize((PAGES / 64) as usize, 0);
+        let size = self.gart_size;
         let memory = self
             .pool
-            .reserve(TABLE + 4096)
+            .reserve(crate::amdgpu_gart::table_size(size) + 4096)
             .map_err(|_| Error::Allocation)?;
-        let mut gart = Gart {
+        self.gart = Some(Gart {
             info: GartInfo {
                 start: 0,
-                size: GART_SIZE,
+                size,
                 table: memory.address(),
             },
             memory,
-            used,
+            used: [0; WINDOW as usize / 64],
             enabled: false,
-        };
-        gart.mark(WINDOW, PAGES - WINDOW, true);
-        self.gart = Some(gart);
+        });
         Ok(())
     }
     pub(super) async fn enable_gart(&mut self) -> Result<GartInfo, Error> {
@@ -215,11 +208,11 @@ impl<I: Io> Engine<I> {
         // The boot aperture already sits at Linux's BEST_FIT GART start
         // (amdgpu_gmc_gart_location: 0 for this board's 0x80_0000_0000 FB),
         // so its two pages keep their addresses. Re-check Linux's intent:
-        // 4 GiB aligned, no 4 GiB crossing, below the MC hole.
+        // 4 GiB aligned, below the MC hole.
         let start = geometry.aperture.start;
-        if start % FOUR_GB + GART_SIZE > FOUR_GB
+        if start % FOUR_GB != 0
             || start
-                .checked_add(GART_SIZE)
+                .checked_add(gart.info.size)
                 .is_none_or(|end| end > HOLE_START)
         {
             return Err(Error::Invalid);

@@ -28,8 +28,9 @@
 
 extern crate alloc;
 
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -81,6 +82,8 @@ pub enum UeventAction {
     Bind,
     /// The driver released it.      Linux: `KOBJ_UNBIND`.
     Unbind,
+    /// The device got another name. Linux: `KOBJ_MOVE`.
+    Move,
 }
 
 impl UeventAction {
@@ -92,6 +95,7 @@ impl UeventAction {
             UeventAction::Change => "change",
             UeventAction::Bind => "bind",
             UeventAction::Unbind => "unbind",
+            UeventAction::Move => "move",
         }
     }
 }
@@ -113,6 +117,9 @@ pub struct UeventEnv {
     pub seqnum: u64,
     /// Extra `KEY=value` pairs appended after the mandatory trio.
     pub extras: Vec<(String, String)>,
+    /// The network namespace whose event this is, `None` for one of all
+    /// (`kobj_ns_ops`).
+    pub net_ns: Option<u64>,
 }
 
 /// A string that a device, its firmware or user space supplied, as the value of
@@ -181,8 +188,22 @@ impl UeventEnv {
 
 // ── Global ring ───────────────────────────────────────────────────────
 
+/// The events of the network devices of one namespace that is not the initial one:
+/// they push none out of the ring that all others read.
+#[derive(Debug, Default)]
+struct Lane {
+    /// Whether a reader listens: each one holds this.
+    listener: Weak<()>,
+    entries: VecDeque<UeventEnv>,
+    /// As [`Ring::floor`].
+    floor: u64,
+}
+
 struct Ring {
     entries: VecDeque<UeventEnv>,
+    lanes: BTreeMap<u64, Lane>,
+    /// The readers that hear more than one namespace.
+    hearers: Vec<Weak<Hearing>>,
     next_seqnum: u64,
     /// Lowest seqnum still deliverable: one past the newest event the ring
     /// has ever evicted. A reader whose cursor sits below this missed
@@ -195,43 +216,84 @@ impl Ring {
     const fn new() -> Self {
         Self {
             entries: VecDeque::new(),
+            lanes: BTreeMap::new(),
+            hearers: Vec::new(),
             next_seqnum: 1,
             floor: 1,
         }
     }
 
-    fn push(&mut self, mut env: UeventEnv) {
+    /// Number the event `env` and keep it for the readers that come for it. The
+    /// others are returned with it: they get it once the ring's lock is dropped.
+    fn push(&mut self, mut env: UeventEnv) -> Option<(Arc<UeventEnv>, Vec<Arc<Hearing>>)> {
         env.seqnum = self.next_seqnum;
         self.next_seqnum += 1;
-        if self.entries.len() >= UEVENT_RING_N {
+        let hearers: Vec<Arc<Hearing>> = self.hearers.iter().filter_map(Weak::upgrade).collect();
+        let heard = (!hearers.is_empty()).then(|| (Arc::new(env.clone()), hearers));
+        let (entries, floor) = match env.net_ns.filter(|of| *of != 0) {
+            None => (&mut self.entries, &mut self.floor),
+            Some(net_ns) => match self.lanes.get_mut(&net_ns) {
+                Some(lane) if lane.listener.strong_count() != 0 => {
+                    (&mut lane.entries, &mut lane.floor)
+                }
+                // Nobody listens there.
+                _ => return heard,
+            },
+        };
+        if entries.len() >= UEVENT_RING_N {
             // The evicted event can never be delivered again; raise the
             // floor past it so every reader still below it learns it lost
-            // data. `pop_front` is the only way an entry leaves the ring,
+            // data. `pop_front` is the only way an entry leaves a queue,
             // so this is the complete record of what was dropped.
-            if let Some(dropped) = self.entries.pop_front() {
-                self.floor = dropped.seqnum + 1;
+            if let Some(dropped) = entries.pop_front() {
+                *floor = dropped.seqnum + 1;
             }
         }
-        self.entries.push_back(env);
+        entries.push_back(env);
+        heard
+    }
+
+    /// The queue that `scope` has besides the common one.
+    fn lane(&self, scope: UeventScope) -> Option<&Lane> {
+        match scope {
+            UeventScope::Initial => None,
+            UeventScope::Namespace(net_ns) | UeventScope::OwnDevices(net_ns) => {
+                self.lanes.get(&net_ns)
+            }
+        }
+    }
+
+    /// The floor for a reader of `scope`. What is lost of the common queue is no
+    /// loss to one that hears of its own devices only.
+    fn floor_of(&self, scope: UeventScope) -> u64 {
+        let own = self.lane(scope).map_or(0, |lane| lane.floor);
+        match scope {
+            UeventScope::OwnDevices(_) => own,
+            _ => own.max(self.floor),
+        }
     }
 
     /// Read up to `max` entries whose seqnum >= `from_seqnum` and that `scope`
     /// has. Returns them as a Vec and the next seqnum to read from.
     fn read_from(&self, from_seqnum: u64, max: usize, scope: UeventScope) -> (Vec<UeventEnv>, u64) {
-        let mut out = Vec::new();
-        let mut last_seqnum = from_seqnum;
-        for ev in &self.entries {
-            if ev.seqnum >= from_seqnum {
-                if scope.has(ev) {
-                    if out.len() >= max {
-                        break;
-                    }
-                    out.push(ev.clone());
-                }
-                last_seqnum = ev.seqnum + 1;
-            }
+        let wanted = |ev: &&UeventEnv| ev.seqnum >= from_seqnum && scope.has(ev);
+        let mut common = self.entries.iter().filter(wanted).peekable();
+        let own = self.lane(scope).into_iter().flat_map(|lane| &lane.entries);
+        let mut own = own.filter(wanted).peekable();
+        let mut out: Vec<UeventEnv> = Vec::new();
+        while out.len() < max {
+            let own_first = match (common.peek(), own.peek()) {
+                (Some(common), Some(own)) => own.seqnum < common.seqnum,
+                (common, _) => common.is_none(),
+            };
+            let next = if own_first { own.next() } else { common.next() };
+            let Some(event) = next else {
+                return (out, self.next_seqnum.max(from_seqnum));
+            };
+            out.push(event.clone());
         }
-        (out, last_seqnum)
+        let next = out.last().map_or(from_seqnum, |event| event.seqnum + 1);
+        (out, next)
     }
 
     fn len(&self) -> usize {
@@ -244,6 +306,72 @@ impl Ring {
 }
 
 static UEVENT_RING: IrqSafeSpinLock<Ring> = IrqSafeSpinLock::new(Ring::new());
+
+// ── Readers of several namespaces ─────────────────────────────────────
+
+/// What a socket with `NETLINK_LISTEN_ALL_NSID` hears.
+pub trait UeventEar: core::fmt::Debug + Send + Sync {
+    /// `kobject_uevent_net_broadcast` and `do_one_broadcast` for an event of
+    /// network namespace `net_ns`, or for one that has none and is sent once for
+    /// each: what the socket's namespace calls those that it is heard from. Called
+    /// wherever an event is emitted, so it must not wait or emit one itself.
+    fn heard_from(&self, net_ns: Option<u64>) -> Vec<Option<i32>>;
+}
+
+/// An event, and the id of the namespace that it was heard from.
+type Heard = (Arc<UeventEnv>, Option<i32>);
+
+/// The receive queue of such a socket.
+#[derive(Debug, Default)]
+struct HeardQueue {
+    entries: VecDeque<Heard>,
+    /// `NETLINK_S_CONGESTED`: an event found no room, and none is taken until the
+    /// queue is empty.
+    congested: bool,
+    /// The reader is not told of that yet.
+    overrun: bool,
+}
+
+/// The most events that a [`HeardQueue`] begins with: what the common queue and a
+/// lane hold.
+const HEARD_AT_FIRST: usize = 2 * UEVENT_RING_N;
+
+/// A reader that hears more than one namespace.
+#[derive(Debug)]
+struct Hearing {
+    ear: Arc<dyn UeventEar>,
+    /// Taken under the ring's lock or alone.
+    queue: IrqSafeSpinLock<HeardQueue>,
+}
+
+impl Hearing {
+    /// `netlink_broadcast_deliver`.
+    fn deliver(&self, event: &Arc<UeventEnv>) {
+        for nsid in self.ear.heard_from(event.net_ns) {
+            let mut queue = self.queue.lock();
+            if queue.congested || queue.entries.len() >= UEVENT_RING_N {
+                queue.overrun |= !queue.congested;
+                queue.congested = true;
+                continue;
+            }
+            // Two events may come here in another order than they were numbered.
+            let at = queue
+                .entries
+                .partition_point(|(held, _)| held.seqnum <= event.seqnum);
+            queue.entries.insert(at, (event.clone(), nsid));
+        }
+    }
+
+    /// The next `max` events.
+    fn take(&self, max: usize) -> Vec<Heard> {
+        let mut queue = self.queue.lock();
+        let n = max.min(queue.entries.len());
+        let taken = queue.entries.drain(..n).collect();
+        // `netlink_rcv_wake`.
+        queue.congested &= !queue.entries.is_empty();
+        taken
+    }
+}
 
 // First sequence number in the deliberately replayable boot-coldplug window.
 // It is set only after the relevant sysfs device model is complete. Earlier
@@ -267,14 +395,33 @@ pub fn emit_with_extras(
     subsystem: String,
     extras: Vec<(String, String)>,
 ) {
+    emit_in(None, action, devpath, subsystem, extras);
+}
+
+/// [`emit_with_extras`] for an object of network namespace `net_ns`. Every radio
+/// is one of the initial namespace, and so is a network device that names no other.
+pub(crate) fn emit_in(
+    net_ns: Option<u64>,
+    action: UeventAction,
+    devpath: String,
+    subsystem: String,
+    extras: Vec<(String, String)>,
+) {
+    let tagged = matches!(subsystem.as_str(), "net" | "ieee80211");
     let env = UeventEnv {
+        net_ns: net_ns.or(tagged.then_some(0)),
         action,
         devpath,
         subsystem,
         seqnum: 0, // filled in by Ring::push
         extras,
     };
-    UEVENT_RING.lock().push(env);
+    let heard = UEVENT_RING.lock().push(env);
+    if let Some((event, hearers)) = heard {
+        for hearing in hearers {
+            hearing.deliver(&event);
+        }
+    }
     // Wake any netlink monitor parked in poll/epoll (drop the ring lock
     // first — the hook may take other locks).
     fire_wake();
@@ -370,6 +517,9 @@ pub fn boot_udevd_replay_reader() -> UeventReader {
         UeventReader {
             next_seqnum: start,
             scope: UeventScope::Initial,
+            _listens: None,
+            hearing: None,
+            hears: false,
             overrun: false,
         }
     }
@@ -378,27 +528,26 @@ pub fn boot_udevd_replay_reader() -> UeventReader {
 // ── UeventReader ──────────────────────────────────────────────────────
 
 /// The events that a reader gets, by the network namespace of its socket
-/// (`kobject_uevent_net_broadcast`). Sysfs has the network devices of the initial
-/// one, so the events of those are its own.
+/// (`kobject_uevent_net_broadcast`): those of its own devices, and of everything
+/// that has no network namespace ("restrict uevents to initial user namespace") if
+/// the initial user namespace owns it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum UeventScope {
     /// The initial network namespace.
     #[default]
     Initial,
-    /// Another one that the initial user namespace owns: every event but those
-    /// of a class that has a network namespace.
-    Untagged,
-    /// One of another user namespace ("restrict uevents to initial user
-    /// namespace").
-    Nothing,
+    /// Another one that the initial user namespace owns.
+    Namespace(u64),
+    /// One of another user namespace.
+    OwnDevices(u64),
 }
 
 impl UeventScope {
     fn has(self, event: &UeventEnv) -> bool {
         match self {
-            Self::Initial => true,
-            Self::Untagged => !matches!(event.subsystem.as_str(), "net" | "ieee80211"),
-            Self::Nothing => false,
+            Self::Initial => event.net_ns.is_none_or(|of| of == 0),
+            Self::Namespace(net_ns) => event.net_ns.is_none_or(|of| of == net_ns),
+            Self::OwnDevices(net_ns) => event.net_ns == Some(net_ns),
         }
     }
 }
@@ -410,10 +559,16 @@ impl UeventScope {
 ///
 /// Linux analogue: `struct uevent_sock` (kobject_uevent.c:75) — each
 /// connected netlink socket gets independent delivery.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct UeventReader {
     next_seqnum: u64,
     scope: UeventScope,
+    /// Keeps the [`Lane`] of the reader's namespace.
+    _listens: Option<Arc<()>>,
+    /// The events of [`Self::listen_all`], which come before those of the ring.
+    hearing: Option<Arc<Hearing>>,
+    /// More come there, and none of the ring.
+    hears: bool,
     /// Sticky "you missed events" flag — the analogue of Linux's
     /// `NETLINK_S_CONGESTED` bit. Set when a drain finds the cursor below
     /// the ring's floor, cleared by [`UeventReader::take_overrun`], so an
@@ -436,6 +591,9 @@ impl UeventReader {
         Self {
             next_seqnum: next_seqnum(),
             scope: UeventScope::Initial,
+            _listens: None,
+            hearing: None,
+            hears: false,
             overrun: false,
         }
     }
@@ -451,25 +609,92 @@ impl UeventReader {
         Self {
             next_seqnum: oldest,
             scope: UeventScope::Initial,
+            _listens: None,
+            hearing: None,
+            hears: false,
             overrun: false,
         }
     }
 
     /// The reader gets the events of `scope` from here on.
     pub fn set_scope(&mut self, scope: UeventScope) {
+        let mut ring = UEVENT_RING.lock();
+        ring.lanes
+            .retain(|_, lane| lane.listener.strong_count() != 0);
+        self._listens = match scope {
+            UeventScope::Initial => None,
+            UeventScope::Namespace(net_ns) | UeventScope::OwnDevices(net_ns) => {
+                let lane = ring.lanes.entry(net_ns).or_default();
+                let listens = lane.listener.upgrade().unwrap_or_else(|| Arc::new(()));
+                lane.listener = Arc::downgrade(&listens);
+                Some(listens)
+            }
+        };
         self.scope = scope;
     }
 
-    /// Drain up to `max` pending events.  Returns a vec of
-    /// `(UeventEnv, rendered_text)` pairs in FIFO order.  Advances
+    /// From here on the reader gets what `ear` hears, or without one the events of
+    /// its scope again. It keeps those that it has not read.
+    pub fn listen_all(&mut self, ear: Option<Arc<dyn UeventEar>>) {
+        if ear.is_some() == self.hears {
+            return;
+        }
+        self.refresh_overrun();
+        let mut ring = UEVENT_RING.lock();
+        ring.hearers.retain(|held| held.strong_count() != 0);
+        if let Some(ear) = ear {
+            let mut queue = HeardQueue::default();
+            if let Some(before) = &self.hearing {
+                queue.entries = core::mem::take(&mut before.queue.lock().entries);
+            }
+            let (own, _) = ring.read_from(self.next_seqnum, usize::MAX, self.scope);
+            let own = own.into_iter().map(|event| (Arc::new(event), None));
+            queue.entries.extend(own);
+            // The newest are lost, as in [`Hearing::deliver`].
+            if queue.entries.len() > HEARD_AT_FIRST {
+                queue.entries.truncate(HEARD_AT_FIRST);
+                queue.congested = true;
+                queue.overrun = true;
+            }
+            let queue = IrqSafeSpinLock::new(queue);
+            let hearing = Arc::new(Hearing { ear, queue });
+            ring.hearers.push(Arc::downgrade(&hearing));
+            self.hearing = Some(hearing);
+            self.hears = true;
+        } else {
+            let own = self.hearing.as_ref().map(Arc::downgrade);
+            ring.hearers
+                .retain(|held| own.as_ref().is_none_or(|own| !own.ptr_eq(held)));
+            self.next_seqnum = ring.next_seqnum;
+            self.hears = false;
+        }
+    }
+
+    /// Drain up to `max` pending events, in FIFO order.  Advances
     /// the cursor so a subsequent call yields only newer events.
     pub fn drain(&mut self, max: usize) -> Vec<UeventEnv> {
+        let events = self.drain_heard(max).into_iter();
+        events.map(|(event, _)| event).collect()
+    }
+
+    /// [`Self::drain`], with the id of the namespace that each event was heard
+    /// from.
+    pub fn drain_heard(&mut self, max: usize) -> Vec<(UeventEnv, Option<i32>)> {
         self.refresh_overrun();
-        let ring = UEVENT_RING.lock();
-        let (evs, next) = ring.read_from(self.next_seqnum, max, self.scope);
-        drop(ring);
-        self.next_seqnum = next;
-        evs
+        let mut events = Vec::new();
+        if let Some(hearing) = &self.hearing {
+            let taken = hearing.take(max).into_iter();
+            events.extend(taken.map(|(event, nsid)| (Arc::unwrap_or_clone(event), nsid)));
+        }
+        if !self.hears && events.len() < max {
+            let left = max - events.len();
+            let (own, next) = UEVENT_RING
+                .lock()
+                .read_from(self.next_seqnum, left, self.scope);
+            self.next_seqnum = next;
+            events.extend(own.into_iter().map(|event| (event, None)));
+        }
+        events
     }
 
     /// Compare the cursor against the ring's floor and latch an overrun if
@@ -481,9 +706,15 @@ impl UeventReader {
     /// expected to re-enumerate /sys rather than replay — so the cursor
     /// resyncs to the floor instead of trying to recover them.
     fn refresh_overrun(&mut self) {
-        let floor = UEVENT_RING.lock().floor;
+        if let Some(hearing) = &self.hearing {
+            self.overrun |= core::mem::take(&mut hearing.queue.lock().overrun);
+        }
+        if self.hears {
+            return;
+        }
+        let floor = UEVENT_RING.lock().floor_of(self.scope);
         if self.next_seqnum < floor {
-            self.overrun = self.scope != UeventScope::Nothing;
+            self.overrun = true;
             self.next_seqnum = floor;
         }
     }
@@ -509,9 +740,26 @@ impl UeventReader {
 
     /// Peek without advancing.
     pub fn peek(&self, max: usize) -> Vec<UeventEnv> {
-        let ring = UEVENT_RING.lock();
-        let (evs, _) = ring.read_from(self.next_seqnum.max(ring.floor), max, self.scope);
-        evs
+        let events = self.peek_heard(max).into_iter();
+        events.map(|(event, _)| event).collect()
+    }
+
+    /// [`Self::peek`], with the id of the namespace that each event was heard
+    /// from.
+    pub fn peek_heard(&self, max: usize) -> Vec<(UeventEnv, Option<i32>)> {
+        let mut events = Vec::new();
+        if let Some(hearing) = &self.hearing {
+            let queue = hearing.queue.lock();
+            let held = queue.entries.iter().take(max);
+            events.extend(held.map(|(event, nsid)| (UeventEnv::clone(event), *nsid)));
+        }
+        if !self.hears && events.len() < max {
+            let ring = UEVENT_RING.lock();
+            let from = self.next_seqnum.max(ring.floor_of(self.scope));
+            let (own, _) = ring.read_from(from, max - events.len(), self.scope);
+            events.extend(own.into_iter().map(|event| (event, None)));
+        }
+        events
     }
 
     /// True if there are events waiting, or an overrun is waiting to be
@@ -526,8 +774,13 @@ impl UeventReader {
         // "nothing here", the reader never calls recv, and it never learns
         // it lost data. `&self` here, so compare without latching; the
         // latch happens in `take_overrun` on the recv that follows.
-        let floor = UEVENT_RING.lock().floor;
-        self.scope != UeventScope::Nothing && (self.next_seqnum < floor || !self.peek(1).is_empty())
+        let lost = if self.hears {
+            let queue = self.hearing.as_ref().map(|hearing| hearing.queue.lock());
+            queue.is_some_and(|queue| queue.overrun)
+        } else {
+            self.next_seqnum < UEVENT_RING.lock().floor_of(self.scope)
+        };
+        lost || !self.peek(1).is_empty()
     }
 }
 
@@ -564,6 +817,8 @@ pub fn coldplug() -> usize {
 pub fn __reset_for_test() {
     let mut ring = UEVENT_RING.lock();
     ring.entries.clear();
+    ring.lanes.clear();
+    ring.hearers.clear();
     ring.next_seqnum = 1;
     // The floor must rewind with the seqnum counter. Leaving it raised by a
     // previous test's eviction puts it ABOVE the restarted seqnums, so every

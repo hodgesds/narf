@@ -1278,6 +1278,78 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         self.iget(new_ino).await
     }
 
+    /// `ext4_tmpfile`: a new regular file with no link, recorded as an orphan
+    /// in the same transaction. Its directory `dir_no` does not change. With
+    /// `crypt_ctx` it is encrypted, as in [`Self::dir_create_leaf`].
+    pub(crate) async fn create_tmpfile(
+        &self,
+        dir_no: u32,
+        inode: Inode,
+        owner: (u32, u32),
+        crypt_ctx: Option<&[u8]>,
+    ) -> Result<Arc<Ext2Node<B>>, FsError> {
+        self.retry_alloc(|| self.try_create_tmpfile(dir_no, inode, owner, crypt_ctx))
+            .await
+    }
+
+    async fn try_create_tmpfile(
+        &self,
+        dir_no: u32,
+        mut inode: Inode,
+        (uid, gid): (u32, u32),
+        crypt_ctx: Option<&[u8]>,
+    ) -> Result<Arc<Ext2Node<B>>, FsError> {
+        let _update = self.lock_inode_updates().await?;
+        let dir = self.authoritative_inode(dir_no).await?;
+        // `__ext4_new_inode`: "if (!dir || !dir->i_nlink) return -EPERM".
+        if dir.links_count == 0 {
+            return Err(FsError::OperationNotPermitted);
+        }
+        dir.check_not_immutable()?;
+        let now = self.current_time();
+        let ino = self.alloc_inode().await?;
+        self.init_extent_root(&mut inode);
+        inode.links_count = 0;
+        inode.uid = uid;
+        inode.gid = gid;
+        inode.set_atime(now);
+        inode.touch_ctime_mtime(now);
+        self.stamp_new_inode(&mut inode, &dir, now);
+        if crypt_ctx.is_some() {
+            inode.flags |= super::volume::fscrypt::EXT4_ENCRYPT_FL;
+        }
+        // First the orphan record, whose list goes through the inode's
+        // `i_dtime`.
+        let mut written = false;
+        let made = async {
+            self.orphan_add(ino, &mut inode).await?;
+            self.write_new_inode(ino, &inode).await?;
+            written = true;
+            self.store_new_crypt_context(ino, crypt_ctx).await?;
+            self.read_inode(ino).await
+        }
+        .await;
+        match made {
+            Ok(inode) => {
+                // Still under the update lock: nothing else knows the inode.
+                let node = self.iget_with(ino, inode);
+                node.mark_orphaned();
+                node.linkable
+                    .store(true, core::sync::atomic::Ordering::Release);
+                Ok(node)
+            }
+            Err(error) => {
+                let _ = self.orphan_del(ino, &mut inode).await;
+                // The slot has a former owner's bytes until it is written.
+                if written {
+                    self.drop_new_crypt_context(ino, crypt_ctx).await;
+                }
+                let _ = self.abort_inode_allocation(ino).await;
+                Err(error)
+            }
+        }
+    }
+
     /// Create a fresh subdirectory inode, seed it with `.` and `..`,
     /// add the parent dirent, and bump parent's link count for the
     /// `..` back-link.
@@ -1565,8 +1637,15 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // "A link to an append-only or immutable file cannot be created."
         parent_inode.check_not_immutable()?;
         target.check_removable()?;
-        // `vfs_link`: ENOENT for an inode whose last name is gone.
-        if target.links_count == 0 {
+        // `vfs_link`: ENOENT for an inode whose last name is gone, but not
+        // for one of `O_TMPFILE` that never had one.
+        let unnamed = target.links_count == 0;
+        let node = self.icache_get(target_ino);
+        if unnamed
+            && !node
+                .as_ref()
+                .is_some_and(|node| node.linkable.load(core::sync::atomic::Ordering::Acquire))
+        {
             return Err(FsError::NotFound);
         }
         // `link(2)` onto an existing name is EEXIST (`filename_create`).
@@ -1586,7 +1665,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // the inode was unlinked (`write_ordered_data`): linking it
         // again makes that data reachable, so this transaction
         // orders it before the link can commit.
-        if let Some(node) = self.icache_get(target_ino) {
+        if let Some(node) = &node {
             node.queue_ordered();
         }
         // ctime changes on the target (link count changed); parent
@@ -1605,6 +1684,16 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         {
             let _ = self.write_inode(target_ino, &before).await;
             return Err(error);
+        }
+        // `ext4_link`: "this can happen only for tmpfile being linked the
+        // first time", `ext4_orphan_del`.
+        if unnamed {
+            // The entry is there: the inode stays, whatever fails from here on.
+            if let Some(node) = &node {
+                node.mark_linked();
+            }
+            self.orphan_del(target_ino, &mut target).await?;
+            self.write_inode(target_ino, &target).await?;
         }
         parent_inode.touch_ctime_mtime(now);
         self.write_inode(parent_inode_no, &parent_inode).await?;
