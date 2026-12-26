@@ -263,6 +263,10 @@ struct KnownAttr {
     /// [`FuseConnection::attr_version`] as of the last change here
     /// (`fi->attr_version`).
     version: u64,
+    /// Last local size change, which a late answer must not undo.
+    resized: u64,
+    /// Request that supplied the current attributes.
+    taken: u64,
     /// `FUSE_I_SIZE_UNSTABLE`: the size is about to change here.
     unstable: bool,
     /// How often the server named the node in an answer (`nlookup`). It is told
@@ -403,7 +407,11 @@ impl FuseInode {
     /// `fuse_invalidate_attr_mask`: the server is to be asked for these
     /// `STATX_*` bits before somebody sees them.
     fn outdate(&self, bits: u32) {
-        self.known.lock().stale |= bits;
+        let mut known = self.known.lock();
+        known.stale |= bits;
+        if bits != STATX_ATIME {
+            known.version = self.conn.next_attr_version();
+        }
     }
 
     /// Whether the attributes requested by statx need another GETATTR.
@@ -420,7 +428,11 @@ impl FuseInode {
             false => 0,
         };
         let known = self.known.lock();
-        known.stale & wanted & !here != 0 || !FuseConnection::holds(known.valid)
+        let mut stale = known.stale;
+        if known.taken < self.conn.names_version.load(Ordering::Acquire) {
+            stale |= crate::STATX_NLINK | STATX_CTIME;
+        }
+        stale & wanted & !here != 0 || !FuseConnection::holds(known.valid)
     }
 
     /// `fuse_do_getattr`, on the open file `fh` if there is one.
@@ -435,19 +447,19 @@ impl FuseInode {
         let reply = (self.conn)
             .request(FuseOpcode::Getattr, self.nodeid, body)
             .await?;
-        self.take_attr(&reply, version)
+        self.take_attr(&reply, version, false)
     }
 
     /// The answer to FUSE_GETATTR and FUSE_SETATTR. Attributes that cannot be, or
     /// those of another kind of node, make this one unusable.
-    fn take_attr(&self, reply: &[u8], version: u64) -> Result<(), FsError> {
+    fn take_attr(&self, reply: &[u8], version: u64, change: bool) -> Result<(), FsError> {
         let out: FuseAttrOut = pod_from_bytes(reply).ok_or(EIO)?;
         if invalid_attr(&out.attr) || out.attr.mode & S_IFMT != self.format {
             self.bad.store(true, Ordering::Release);
             return Err(EIO);
         }
         let valid = FuseConnection::valid_until(out.attr_valid, out.attr_valid_nsec);
-        self.set_attr(&out.attr, valid, version);
+        self.set_attr(&out.attr, valid, version, change);
         Ok(())
     }
 
@@ -479,6 +491,7 @@ impl FuseInode {
         if here {
             self.prepare_setattr(&mut input).await?;
         }
+        let version = self.conn.attr_version();
         let reply = (self.conn)
             .request(FuseOpcode::Setattr, self.nodeid, pod_as_bytes(&input))
             .await;
@@ -487,7 +500,7 @@ impl FuseInode {
             self.outdate(STATX_BASIC_STATS);
         }
         let reply = reply?;
-        self.take_attr(&reply, 0)?;
+        self.take_attr(&reply, version, true)?;
         if here {
             let out: FuseAttrOut = pod_from_bytes(&reply).ok_or(EIO)?;
             self.finish_setattr(&input, &out.attr);
@@ -535,25 +548,44 @@ impl FuseInode {
 
     /// `fuse_change_attributes`: the server says what the node is like, which
     /// holds until `valid`. `version` is [`FuseConnection::attr_version`] from
-    /// before it was asked: an answer older than what is known here does not
-    /// count. The answer to a change does in any case, and has a 0
-    /// (`fuse_do_setattr`).
+    /// before it was asked. A stat sees the reply it waited for, but an
+    /// intervening change makes that reply invalid for the next stat. A
+    /// SETATTR supplies the new attributes even if another reply got ahead
+    /// of it (`fuse_do_setattr`). A new entry may have no prior request (0).
     ///
     /// Another size says as much about the pages, unless the server tells of
     /// those itself (`FUSE_EXPLICIT_INVAL_DATA`). With `FUSE_AUTO_INVAL_DATA`
     /// another time does too.
-    fn set_attr(&self, attr: &FuseAttr, valid: u64, version: u64) {
+    fn set_attr(&self, attr: &FuseAttr, valid: u64, version: u64, change: bool) {
         let mut attr = checked_times(*attr);
         attr.mode = self.format | (attr.mode & 0o7777);
         let here = self.keeps_size();
         let old = {
             let mut known = self.known.lock();
-            if version != 0 && (known.version > version || known.unstable) {
-                return;
+            if change || version == 0 {
+                let raced = version != 0
+                    && (known.version.max(known.taken) > version
+                        || self.conn.names_version.load(Ordering::Acquire) > version);
+                known.version = self.conn.next_attr_version();
+                known.resized = known.version;
+                known.taken = known.version;
+                known.valid = if raced { 0 } else { valid };
+                known.stale = 0;
+            } else {
+                if known.taken > version || known.unstable {
+                    return;
+                }
+                if known.resized > version {
+                    attr.size = known.attr.size;
+                }
+                known.taken = version;
+                if known.version > version {
+                    known.valid = 0;
+                } else {
+                    known.valid = valid;
+                    known.stale = 0;
+                }
             }
-            known.version = self.conn.next_attr_version();
-            known.valid = valid;
-            known.stale = 0;
             if here {
                 // The server may not know of the last writes.
                 let kept = &known.attr;
@@ -571,7 +603,7 @@ impl FuseInode {
         if old_size != size {
             self.resized(size);
             // From the page on where the file ends or ended, if not all.
-            let from = match explicit && version != 0 {
+            let from = match explicit && version != 0 && !change {
                 true => old_size.min(size),
                 false => 0,
             };
@@ -586,6 +618,7 @@ impl FuseInode {
         let end = offset.saturating_add(written).min(MAX_FILE_SIZE);
         let mut known = self.known.lock();
         known.version = self.conn.next_attr_version();
+        known.resized = known.version;
         if written != 0 && end > known.attr.size {
             known.attr.size = end;
         }
@@ -1111,6 +1144,9 @@ pub struct FuseConnection {
     /// Counts the changes to attributes that are known here, and the times that
     /// the server declared some out of date (`fuse_conn::attr_version`).
     attr_version: AtomicU64,
+    /// Last removal or rename. A name outside the cache may have been a
+    /// link to any of the open inodes.
+    names_version: AtomicU64,
     /// The nodes that something here refers to.
     inodes: IrqSafeSpinLock<BTreeMap<u64, Weak<FuseInode>>>,
     /// The names that the server said for how long they hold.
@@ -1196,6 +1232,7 @@ impl FuseConnection {
             backing_files: IrqSafeSpinLock::new(BTreeMap::new()),
             max_stack_depth: AtomicU32::new(STACK_DEPTH_UNDECIDED),
             attr_version: AtomicU64::new(1),
+            names_version: AtomicU64::new(0),
             inodes: IrqSafeSpinLock::new(BTreeMap::new()),
             entries: IrqSafeSpinLock::new(entry::EntryCache::default()),
             dev: crate::inode_id::LazyAnonDev::new(),
@@ -1274,7 +1311,7 @@ impl FuseConnection {
         }
         inode.known.lock().lookups += 1;
         let valid = Self::valid_until(entry.attr_valid, entry.attr_valid_nsec);
-        inode.set_attr(&entry.attr, valid, version);
+        inode.set_attr(&entry.attr, valid, version, false);
         inode
     }
 
@@ -1313,7 +1350,13 @@ impl FuseConnection {
     /// `fuse_get_attr_version`, to be asked before the request that brings the
     /// attributes.
     fn attr_version(&self) -> u64 {
-        self.attr_version.load(Ordering::Acquire)
+        // Order two requests in flight as well as the changes between them.
+        self.next_attr_version()
+    }
+
+    fn names_changed(&self) {
+        self.names_version
+            .fetch_max(self.next_attr_version(), Ordering::AcqRel);
     }
 
     fn next_attr_version(&self) -> u64 {
@@ -2271,6 +2314,9 @@ impl FuseConnection {
         let node = node.ok_or(FsError::NotFound)?;
         parent.outdate(STATX_BASIC_STATS);
         parent.names_changed();
+        if child != 0 {
+            self.names_changed();
+        }
         match node.filter(|_| child != 0) {
             Some(node) if node.nodeid != child => Err(FsError::NotFound),
             Some(node) => {
@@ -3337,7 +3383,7 @@ impl FileOps for FuseFile {
                     return Err(EIO);
                 }
                 let valid = FuseConnection::valid_until(out.attr_valid, out.attr_valid_nsec);
-                self.inode.set_attr(&attr, valid, version);
+                self.inode.set_attr(&attr, valid, version, false);
             }
             let ts = |time: FuseSxTime| {
                 if time.tv_nsec >= 1_000_000_000 {
@@ -4115,6 +4161,7 @@ impl FuseDir {
 
     /// `name` in this directory is gone (`fuse_entry_unlinked`).
     fn unlinked(&self, name: &str) {
+        self.conn.names_changed();
         if let Some(Some(node)) = self.inode.forget_entry(name) {
             {
                 let mut known = node.known.lock();
@@ -4165,6 +4212,7 @@ impl FuseDir {
             return Err(error);
         }
         if flags & RENAME_EXCHANGE != 0 {
+            self.conn.names_changed();
             for node in [
                 self.inode.forget_entry(name),
                 target.inode.forget_entry(new_name),
@@ -4226,17 +4274,11 @@ impl DirOps for FuseDir {
     }
 
     fn dir_attrs_due(&self, mask: u32, sync: StatSync) -> bool {
-        self.conn.access.get().is_some() && self.inode.outdated(mask, sync)
+        self.inode.outdated(mask, sync)
     }
 
     fn inode_attrs(&self) -> InodeAttrs {
-        match self.shown_attr() {
-            Some(_) => self.inode.inode_attrs(),
-            None => InodeAttrs {
-                dev: self.conn.dev.get(),
-                ..Default::default()
-            },
-        }
+        self.inode.inode_attrs()
     }
 
     fn dir_mtime_ns(&self) -> crate::WallNs {
