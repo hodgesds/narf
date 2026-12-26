@@ -1068,3 +1068,56 @@ fn smoke_fat_io_umount_writes_fsinfo() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/fs/fat/io", smoke_fat_io_umount_writes_fsinfo);
+
+/// A volume is not shut down cleanly while a file that was removed is open: no
+/// entry has its clusters. The sync after they are free makes it clean.
+fn smoke_fat_io_removed_open_file_is_not_clean() -> TestResult {
+    let g = esp_like();
+    let image = Image::new(g);
+    let free0 = image.free_count();
+    let dev = image.install(Some((free0, 2)));
+    let Some(volume) = mount(&dev) else {
+        return TestResult::Fail("mount failed");
+    };
+    let root = volume.root();
+    let bytes = pattern_bytes(4 * g.cluster_bytes(), 0x5A);
+    let Some(Ok(file)) = drive(root.create("A.BIN")) else {
+        return TestResult::Fail("create failed");
+    };
+    if !matches!(drive(file.write(0, &bytes)), Some(Ok(n)) if n == bytes.len()) {
+        return TestResult::Fail("write failed");
+    }
+    let (first, _) = dir_entry(&dev, &g, 0);
+    let clean = || fat_entry(&dev, &g, 0, 1) & (1 << 27) != 0;
+    let fsync = || {
+        matches!(
+            drive(narf_filesystem::DirOps::fsync(&*root, false)),
+            Some(Ok(()))
+        )
+    };
+    if !fsync() || !clean() {
+        return TestResult::Fail("a sync did not make the volume clean (test premise)");
+    }
+    if !matches!(drive(root.unlink("A.BIN")), Some(Ok(()))) || !fsync() {
+        return TestResult::Fail("unlink or sync failed");
+    }
+    if device_chain(&dev, &g, first, 5).len() != 4 || clean() {
+        return TestResult::Fail("a sync hid clusters that no file has");
+    }
+    drop(file);
+    let mut statfs = volume.statfs();
+    if !(0..1000).any(|_| drive(statfs.as_mut()).is_some())
+        || device_chain(&dev, &g, first, 5).len() == 4
+        || clean()
+    {
+        return TestResult::Fail("statfs freed nothing, or on a clean volume");
+    }
+    if !fsync() || device_chain(&dev, &g, first, 5).len() == 4 || !clean() {
+        return TestResult::Fail("the last close did not let the volume be clean");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/fat/io",
+    smoke_fat_io_removed_open_file_is_not_clean
+);

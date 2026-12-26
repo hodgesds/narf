@@ -91,10 +91,12 @@ macro_rules! bitflags_local {
 }
 
 pub mod descriptor;
+pub mod fixup;
 pub mod group;
 pub mod keyboard;
 pub mod pen;
 pub mod ptp;
+pub mod quirks;
 pub mod report;
 pub mod sensor;
 pub mod touchscreen;

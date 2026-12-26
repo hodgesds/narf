@@ -105,6 +105,8 @@ pub mod devfs_pty;
 pub mod devfs_rtc;
 pub mod devfs_uhid;
 pub(crate) mod devfs_vt;
+mod devfs_vt_font;
+mod devfs_vt_font_tests;
 pub mod devfs_zram;
 pub mod device_mapper;
 pub mod dma_buf;
@@ -193,6 +195,9 @@ mod sysfs_e2e_tests;
 mod sysfs_tests;
 mod tests;
 mod uevent_e2e_tests;
+pub mod vt_blank;
+mod vt_select;
+mod vt_select_tests;
 mod writeback_tests;
 #[cfg(feature = "cgroup")]
 pub use cgroupfs::CgroupFs;

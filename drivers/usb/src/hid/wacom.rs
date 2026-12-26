@@ -1283,6 +1283,7 @@ pub async fn try_bind_wacom_already_addressed(
         evdev_id,
         evdev_node,
     });
+    super::raw::publish(xhci_dev, slot_id, iface).await;
     Ok(())
 }
 
@@ -1296,6 +1297,7 @@ impl WacomTablet {
             if n == 0 {
                 break;
             }
+            super::raw::tee(xhci_dev.id(), self.slot_id, &buf[..n.min(64)]);
             *EVDEV_SINK.lock() = Some(self.evdev_node.clone());
             total += self.state.handle_report(&buf[..n]);
             narf_input::evdev::dispatch_syn_report_to_node(&self.evdev_node);

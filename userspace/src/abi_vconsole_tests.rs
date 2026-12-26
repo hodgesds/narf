@@ -10,9 +10,9 @@
 //! allocation with `access("/dev/vcsN")`, and NARF had no `/dev/vcs*`. Past
 //! that it needs `KDGKBMODE` to say `K_XLATE`/`K_UNICODE` (NARF said 0,
 //! `K_RAW`), and `loadkeys -C /dev/ttyN` needs `KDGKBTYPE`, `KDSKBENT`,
-//! `KDSKBSENT` and `KDSKBDIACRUC` (all -ENOTTY). `KDFONTOP` answers
-//! -ENOSYS, as Linux does for a console driver without font support, which
-//! vconsole-setup treats as "no font support, skipping".
+//! `KDSKBSENT` and `KDSKBDIACRUC` (all -ENOTTY). Without a framebuffer console
+//! `KDFONTOP` answers -ENOSYS, as Linux does for a console driver without font
+//! support, which vconsole-setup treats as "no font support, skipping".
 
 use crate::abi_test_support::*;
 
@@ -109,16 +109,20 @@ fn smoke_abi_vconsole_keyboard_pos() -> TestResult {
         if ioctl(fd, KDGKBDIACRUC, out.as_mut_ptr() as u64) != Some(0) || out[..7] != dia[..] {
             return finish(Err("KDGKBDIACRUC did not read back the accent table"));
         }
-        // vconsole-setup's `verify_vc_support_font`: GET is -ENOSYS on a
-        // console without font operations, which it reads as "skip".
+        // vconsole-setup's `verify_vc_support_font`: GET is the size of the
+        // font, or -ENOSYS on a console without font operations, which it reads
+        // as "skip".
         let mut op = [0u8; 32];
         op[0..4].copy_from_slice(&1u32.to_ne_bytes()); // KD_FONT_OP_GET
         op[8..12].copy_from_slice(&u32::MAX.to_ne_bytes());
         op[12..16].copy_from_slice(&u32::MAX.to_ne_bytes());
         op[16..20].copy_from_slice(&u32::MAX.to_ne_bytes());
-        if ioctl(fd, KDFONTOP, op.as_mut_ptr() as u64) != Some(ENOSYS) {
+        let console = narf_console::vt_text_size(1).is_some();
+        let answer = ioctl(fd, KDFONTOP, op.as_mut_ptr() as u64);
+        if answer != Some(if console { 0 } else { ENOSYS }) || (console && op[8..20] == [0xff; 12])
+        {
             return finish(Err(
-                "KDFONTOP GET must be ENOSYS without console font support",
+                "KDFONTOP GET must be ENOSYS without console font support, only",
             ));
         }
         finish(Ok(()))

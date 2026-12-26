@@ -396,10 +396,15 @@ periodic fallback timer; only devices without a usable IRQ use timer polling.
 
 ### hid-generic
 
-`hid_generic` takes the HID devices whose transport calls `HidDevice::bind`
-(`/dev/uhid`); USB HID and I2C-HID keep their own decoders. As Linux with
-`HID_QUIRK_INPUT_PER_APP`, each application collection is one evdev node, with
-system and consumer controls joined to a keyboard's. Usages map to event codes
+`hid_generic` takes the HID devices whose transport calls `HidDevice::bind`:
+USB HID on every host controller and `/dev/uhid` (Bluetooth LE among others).
+I2C-HID and the USB touch pads and tablets keep their own decoders. As Linux
+with `HID_QUIRK_INPUT_PER_APP`, each application collection is one evdev node,
+with system and consumer controls joined to a keyboard's; `MULTI_INPUT` makes
+it one for each report id, and a device with a driver of its maker has one for
+all. The flags `HIDINPUT_FORCE`, `SKIP_OUTPUT_REPORTS`, `BADPAD`, `X_INVERT`,
+`Y_INVERT`, `INCREMENT_USAGE_ON_DUPLICATE` and `NOGET` do what they do in
+Linux. Usages map to event codes
 as in `hidinput_configure_usage`, reports to events as in
 `hid_report_raw_event` and `hidinput_hid_event`: array fields by difference
 with the report before, `ErrorRollOver` ignored, null-state values skipped, a
@@ -408,19 +413,36 @@ hat as two axes, a report cut short read as zeros. Key usages are scancodes for
 screens, touch pads and pens use the decoders of `i2c_hid_touch`. A node's
 first client opens the device and its last closes it; a device with ordinary
 keys is open while it is bound, because the console reads it, and keys down
-when it goes away are released there. A report is decoded with interrupts on;
+when it goes away are released there. A pen's tool follows Eraser, Invert, In
+Range and Tip Switch in this order, whatever their order in the report. A
+wheel with a Resolution Multiplier has it set to its largest value, and
+reports `REL_*_HI_RES` in 120ths of a detent. A battery is
+`/sys/class/power_supply/hid-<uniq>-battery` below the HID device
+(`hid_generic::battery`). A report is decoded with interrupts on;
 one that arrives meanwhile waits for it. Fingers that a touch device stops
 reporting are released after `STICKY_FINGERS_TIMEOUT_MS`, for the classes that
 have it. The differences from Linux are listed at the top of the file.
+
+`hid_generic::special` is what Linux's drivers for single makers' devices do
+with usages and reports (`input_mapping`, `input_mapped`, `raw_event`,
+`event`): a table of keys for Cherry, Chicony, Topseed, Petalynx, Sunplus,
+Monterey, Zydacron, Samsung, Logitech, ASUS and Lenovo devices, the keys of
+ThinkPad tablets by their place, `microsoft` for the Natural and Comfort
+keyboards, presenters and the Surface Dial, `wheels` for mice with one wheel
+usage for two wheels, and `apple` for Fn, the inner number pad and the ISO
+layout, with the parameters `hid_apple.{fnmode,iso_layout,swap_opt_cmd,
+swap_ctrl_cmd,swap_fn_leftctrl}`. `hid.ignore_special_drivers` turns all of it
+off, and `playstation` too.
 
 ### PlayStation controllers
 
 `playstation` is Linux v6.8 `drivers/hid/hid-playstation.c`: DualShock 4 (and
 its USB dongle), DualSense and DualSense Edge, over USB and Bluetooth.
-`hid_generic::probe` offers it every `HidDevice` first, so a controller that
-BlueZ makes through `/dev/uhid` gets it too; USB HID binds the devices for
-which `playstation::handles` is true and leaves all others to their own
-drivers.
+`hid_generic::probe` offers it every `HidDevice` first, so it gets those of
+usbhid on every host controller and those that BlueZ makes through
+`/dev/uhid`. A device for which `playstation::handles` is true never gets
+hid-generic. With `hid.ignore_special_drivers`, or that quirk of the device,
+it is not true, and hid-generic takes the controller as any other game pad.
 
 - **Starting** is a task, because the answers to its feature requests may come
   from a process: address, versions, calibration, then the nodes. Reports that

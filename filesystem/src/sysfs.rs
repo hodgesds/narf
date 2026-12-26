@@ -1465,6 +1465,36 @@ pub fn populate_tty_class() {
     dev_char.add_symlink("4:64", "../../devices/virtual/tty/ttyS0");
 }
 
+/// `/sys/class/graphics/fbcon`, the text console on the framebuffer (`fbcon_init_device`).
+/// The console does not turn its text, so `rotate` is 0 and takes nothing, as in a Linux
+/// without `CONFIG_FRAMEBUFFER_CONSOLE_ROTATION`.
+pub fn populate_fbcon() {
+    let fbcon = class_device_register(class_register("graphics"), "fbcon");
+    let blink = || alloc::format!("{}\n", narf_console::vt::cursor_blink());
+    kobject_add_writable_attr(&fbcon, "cursor_blink", blink, |text| {
+        narf_console::vt::set_cursor_blink(leading_number(text) != 0);
+        Ok(())
+    });
+    kobject_add_writable_attr(&fbcon, "rotate", || String::from("0\n"), |_| Ok(()));
+    kobject_add_writable_attr(&fbcon, "rotate_all", String::new, |_| Ok(()));
+    fbcon.modes.lock().insert("rotate_all", 0o200);
+}
+
+/// `simple_strtoul(text, NULL, 0)`: the number at the start, 0 if there is none.
+fn leading_number(text: &[u8]) -> u64 {
+    let text = core::str::from_utf8(text).unwrap_or_default();
+    let (digits, radix) = match text.strip_prefix("0x").or(text.strip_prefix("0X")) {
+        Some(digits) => (digits, 16),
+        None if text.starts_with('0') => (text, 8),
+        None => (text, 10),
+    };
+    let digits = digits.chars().map_while(|c| c.to_digit(radix));
+    digits.fold(0u64, |n, digit| {
+        n.wrapping_mul(u64::from(radix))
+            .wrapping_add(u64::from(digit))
+    })
+}
+
 /// Called after a logical VT switch, with the VT state lock released. logind
 /// watches this attribute with an empty epoll interest mask: POLL_ERR must
 /// still wake it so it can refresh the active session and device ACLs.
@@ -7682,6 +7712,39 @@ pub fn mount_sysfs() {
 }
 
 use narf_kernel_test::{kernel_test_in, TestResult};
+
+/// `cursor_blink` of the text console takes numbers as `strtoul` does.
+fn smoke_sysfs_fbcon_cursor_blink() -> TestResult {
+    use narf_console::vt::{cursor_may_blink, set_cursor_blink};
+    let before = cursor_may_blink();
+    populate_fbcon();
+    let fbcon = get_root()
+        .get_child("class")
+        .and_then(|class| class.get_child("graphics"))
+        .and_then(|class| class.get_child("fbcon"));
+    let Some(kobj) = fbcon else {
+        return TestResult::Fail("/sys/class/graphics/fbcon is not there");
+    };
+    let dir = SysKobjDir { kobj };
+    let (Some(blink), Some(rotate)) = (dir.lookup("cursor_blink"), dir.lookup("rotate")) else {
+        return TestResult::Fail("an attribute of fbcon is not there");
+    };
+    let blinks: Vec<bool> = [&b"0\n"[..], b"0x10", b"00", b"1\n", b"no"]
+        .into_iter()
+        .map(|text| crate::wait_sync(blink.write(0, text)) == Ok(text.len()) && cursor_may_blink())
+        .collect();
+    set_cursor_blink(before);
+    let mut buf = [0u8; 8];
+    let read = crate::wait_sync(rotate.read(0, &mut buf));
+    if blinks != [false, true, false, true, false] {
+        return TestResult::Fail("cursor_blink does not decide whether the cursor blinks");
+    }
+    if read != Ok(2) || &buf[..2] != b"0\n" {
+        return TestResult::Fail("the text console is turned");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/sysfs", smoke_sysfs_fbcon_cursor_blink);
 
 fn smoke_sysfs_active_vt_notifies_each_open() -> TestResult {
     crate::vt::__reset_for_test();

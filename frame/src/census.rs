@@ -583,6 +583,8 @@ pub fn capture() {
 // DELTA (2026-12-24, ENA): Subsys gains `ena` (after `e1000`).
 // DELTA (2026-12-24, ASIX): Subsys gains `usb-asix`, twice, each after
 // `usb-lan95xx` in `drivers/usb/src/lib.rs`.
+// DELTA (2026-12-25, hid-apple): Subsys gains `hid-apple-params` (before
+// `goodix-berlin-dt`, their order in `drivers/input/src/lib.rs`).
 //
 // The recording is reality, not an ideal: `itco_wdt`,
 // `usb-r8152`, `usb-ax88179`, `usb-lan95xx` and `usb-asix` each register twice at
@@ -815,6 +817,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "qxl-gpu-pci",
         "vmware-svga-pci",
         "nvidia-pci",
+        "hid-apple-params",
         "goodix-berlin-dt",
         "fb-intel-lnl-reset-exclusion",
         "fb-amdgpu-handoff-register",
@@ -845,7 +848,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "itco_wdt",
         "pl011",
         "psmouse",
-    ], // subsys: 215
+    ], // subsys: 228
     &[
         "modules-sysfs",
         "dynamic-debug-control",
@@ -917,7 +920,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "ina226",
         "ina219",
         "sht3x",
-    ], // device: 57
+    ], // device: 58
     &[
         "bpf-leds/worker",
         "nvme-aer-supervisor",
@@ -1028,7 +1031,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "virtio-gpu-splash",
         "mt76-firmware",
         "amdgpu-discrete-firmware",
-    ], // late: 107
+    ], // late: 109
 ];
 
 /// The recorded baseline for the running arch, if one has been
