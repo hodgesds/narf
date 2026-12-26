@@ -13,11 +13,14 @@
 //! same tick must not report.
 
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::PhysAddr;
+use narf_scheduler::{TaskCputime, TaskId};
 
 use crate::cputime_user::{run_process_with, FastTimer};
 use crate::freezer_user::{build_process, count, word, DATA_VADDR};
@@ -66,8 +69,12 @@ fn bounded_counting_loop() -> Vec<u8> {
 /// The program's data page and task, for [`note_hand_off`].
 static DATA: AtomicU64 = AtomicU64::new(0);
 static TASK: AtomicU64 = AtomicU64::new(0);
+/// Its CPU time, which has user time from its first stay in user mode on.
+static CPUTIME: IrqSafeSpinLock<Option<Arc<TaskCputime>>> = IrqSafeSpinLock::new(None);
 /// The program's count when RCU handed the retired object to its worker.
 static HANDED_OFF_AT: AtomicU64 = AtomicU64::new(NOT_HANDED_OFF);
+/// Whether the program had been in user mode by then.
+static HAD_RUN: AtomicBool = AtomicBool::new(false);
 
 /// Reclaim hook: note how far the program had got, and stop it.
 fn note_hand_off(_worker: usize) {
@@ -79,7 +86,17 @@ fn note_hand_off(_worker: usize) {
     } else {
         u64::from(TURNS)
     };
-    let _ = HANDED_OFF_AT.compare_exchange(NOT_HANDED_OFF, at, Ordering::AcqRel, Ordering::Relaxed);
+    let user_time = || {
+        let cputime = CPUTIME.lock();
+        cputime.as_ref().map_or(0, |task| task.sample().utime_ns)
+    };
+    let had_run = in_program && (at != 0 || user_time() != 0);
+    if HANDED_OFF_AT
+        .compare_exchange(NOT_HANDED_OFF, at, Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+    {
+        HAD_RUN.store(had_run, Ordering::Release);
+    }
     if in_program {
         // SAFETY: the stop flag of the running program's data frame; the
         // program only reads it.
@@ -90,8 +107,16 @@ fn note_hand_off(_worker: usize) {
 /// An object retired before the program starts must be reclaimable while the
 /// program is still in its loop. Without a report from the tick, this CPU
 /// next reports when the program exits, with all [`TURNS`] made.
+///
+/// How many turns it has made by then says nothing. A tick that is due when
+/// the kernel returns to user mode comes before the program's next
+/// instruction, and on a slow machine two of them, which are enough for a grace
+/// period, come before its first. Each found the CPU in user mode, and that is
+/// all `rcu_sched_clock_irq` asks. So what shows that the kernel did not report
+/// on the way there is that the program has user time.
 fn smoke_rcu_grace_period_completes_under_a_user_loop() -> TestResult {
     HANDED_OFF_AT.store(NOT_HANDED_OFF, Ordering::Release);
+    HAD_RUN.store(false, Ordering::Release);
     let build = || {
         let (process, data) = build_process(&bounded_counting_loop())?;
         DATA.store(data.as_u64(), Ordering::Release);
@@ -99,6 +124,7 @@ fn smoke_rcu_grace_period_completes_under_a_user_loop() -> TestResult {
     };
     let run = run_process_with(build, true, None, |task| {
         TASK.store(task, Ordering::Release);
+        *CPUTIME.lock() = narf_scheduler::user_task_cputime(TaskId(task));
         // Nothing older may trip the hook.
         narf_rcu::sync();
         narf_rcu::set_reclaim_offload(1, note_hand_off);
@@ -108,6 +134,8 @@ fn smoke_rcu_grace_period_completes_under_a_user_loop() -> TestResult {
     let handed_off_at = HANDED_OFF_AT.load(Ordering::Acquire);
     narf_rcu::clear_reclaim_offload();
     narf_rcu::sync();
+    let cputime = CPUTIME.lock().take();
+    drop(cputime);
     if let Err(why) = run {
         return TestResult::Fail(why);
     }
@@ -121,11 +149,11 @@ fn smoke_rcu_grace_period_completes_under_a_user_loop() -> TestResult {
     if handed_off_at == NOT_HANDED_OFF {
         return TestResult::Fail("the retired object was never handed to the worker");
     }
-    if handed_off_at == 0 {
-        return TestResult::Fail("the object was handed off before the program ran");
-    }
     if handed_off_at >= u64::from(TURNS) {
         return TestResult::Fail("no grace period completed while the program was in user mode");
+    }
+    if !HAD_RUN.load(Ordering::Acquire) {
+        return TestResult::Fail("the object was handed off before the program was in user mode");
     }
     TestResult::Pass
 }

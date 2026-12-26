@@ -1418,9 +1418,12 @@ fn smoke_scheduler_cpu_max_is_shared_by_all_cpus() -> TestResult {
         {
             return Err("three runs at once got more than one quota");
         }
-        if first.is_empty() || !third.is_empty() {
+        // What the rounding of a conversion left went to the third.
+        let fourth = take()?;
+        if first.is_empty() || !fourth.is_empty() {
             return Err("a slice does not say whether it holds time");
         }
+        fourth.settle(0, now);
         let view = quota_view(group, now)?;
         if view.eligibility != Throttled
             || view.replenish_at_cycles.is_none_or(|at| at > now + ms(6))
@@ -9394,28 +9397,39 @@ fn smoke_wake_arriving_during_activation_keeps_notification() -> TestResult {
         return TestResult::Fail("activation race fixture did not park");
     };
     let wake = crate::make_waker(cell);
-    wake.wake_by_ref();
-    // Target claims a batch. A producer wakes again before the target drains
-    // the coalesced intrusive node; its notification belongs to the next pass.
-    let initial = crate::WAKE_PENDING[cpu].swap(false, Ordering::SeqCst);
-    wake.wake();
-    crate::activate_wake_list(cpu);
-    let retained = crate::wake_notification_pending(cpu);
-    crate::activate_pending_wakes(cpu);
-    let valid = initial
-        && retained
-        && !crate::wake_notification_pending(cpu)
-        && !crate::need_resched_pending(cpu)
-        && crate::READY[cpu]
+    // Masked, with no request of an earlier one left: an interrupt (a tick, an
+    // expedited grace period of another CPU) asks for a reschedule too, and
+    // the question here is what the two wakes do.
+    let result = narf_lib::sync::without_interrupts(|| {
+        crate::__test_clear_need_resched(cpu);
+        wake.wake_by_ref();
+        // Target claims a batch. A producer wakes again before the target drains
+        // the coalesced intrusive node; its notification belongs to the next pass.
+        let initial = crate::WAKE_PENDING[cpu].swap(false, Ordering::SeqCst);
+        wake.wake();
+        crate::activate_wake_list(cpu);
+        let retained = crate::wake_notification_pending(cpu);
+        crate::activate_pending_wakes(cpu);
+        let queued_once = crate::READY[cpu]
             .lock()
             .as_ref()
             .is_some_and(|queue| queue.len() == 1 && queue[0].id == task);
+        if !initial {
+            TestResult::Fail("a wake left no notification")
+        } else if !retained {
+            TestResult::Fail("activation erased a racing notification")
+        } else if crate::wake_notification_pending(cpu) {
+            TestResult::Fail("a notification outlived the pass that took it")
+        } else if crate::need_resched_pending(cpu) {
+            TestResult::Fail("a wake forced a reschedule")
+        } else if !queued_once {
+            TestResult::Fail("the woken task is not queued exactly once")
+        } else {
+            TestResult::Pass
+        }
+    });
     crate::__reset_queues_for_test();
-    if valid {
-        TestResult::Pass
-    } else {
-        TestResult::Fail("activation erased a racing notification or duplicated ownership")
-    }
+    result
 }
 kernel_test_in!(
     "scheduler",

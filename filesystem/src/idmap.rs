@@ -1779,6 +1779,9 @@ impl FsInstance for IdmappedFs {
     fn root_parent_ino<'a>(&'a self) -> FsFuture<'a, u64> {
         self.inner.root_parent_ino()
     }
+    fn root_parent<'a>(&'a self) -> FsFuture<'a, Arc<dyn DirOps>> {
+        self.inner.root_parent()
+    }
 
     fn statfs<'a>(&'a self) -> FsFuture<'a, FsStat> {
         self.inner.statfs()

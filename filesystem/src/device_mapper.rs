@@ -451,6 +451,9 @@ impl MapperDir {
     }
 }
 impl DirOps for MapperDir {
+    fn ino(&self) -> u64 {
+        crate::devfs::named_inode("mapper", 3)
+    }
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
         if name == "control" {
             return Some(Arc::new(Control));

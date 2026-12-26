@@ -37,7 +37,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use narf_block::{BlockDevice, BlockError, BlockOp, BlockRequest, LbaRange, QosHint};
 use narf_capabilities::{Cap, Read, Write};
@@ -54,6 +54,7 @@ use super::dir::{
     DIR_ENTRY_SIZE,
 };
 use super::fat::{self, FatEntry};
+use super::node::ExfatNodeState;
 use super::upcase::UpcaseTable;
 
 /// The largest sector (§3.1.13).
@@ -183,26 +184,20 @@ pub struct ExfatVolume<B: BlockDevice> {
     /// first read and bumped ahead of every content mutation of
     /// that entry (write, truncate, unlink, rename, slot reuse),
     /// so retained pages from before a mutation never match.
-    /// Volume scope keyed by the entry's slot position (the node's
-    /// `st_ino`) is the one place all opens of a file share.
+    /// Volume scope keyed by the entry's slot position outlives the
+    /// nodes of a file; one that is removed has its own ([`FileId`]).
     cache_generations: IrqSafeSpinLock<CacheGenerations>,
-    /// Live `MAP_SHARED` identity anchors by entry slot position,
-    /// the other half of `FileOps::mmap_backing_identity`: the
-    /// generic page cache keys retained pages by the anchor's
-    /// address, so every open of one file must report the one live
-    /// anchor for its entry while any node of the file exists. Weak
-    /// so a file no open references gives its anchor up; a later open
-    /// mints a fresh one (safe: generations distinguish file
-    /// instances even if an anchor address is recycled).
-    mmap_anchors: IrqSafeSpinLock<BTreeMap<u64, Weak<MmapAnchor>>>,
     /// Which file has its entry at a slot position, for the files that
     /// something holds a node of ([`FileId`]).
     file_ids: IrqSafeSpinLock<BTreeMap<u64, Weak<FileId>>>,
+    /// Files that lost their entry and may still have clusters.
+    removed: Arc<RemovedFiles>,
+    /// `st_ino` of the next file that is removed while it is open (see
+    /// [`Place::Removed`]).
+    next_removed_ino: AtomicU32,
     /// Files whose times are not written yet, each kept until they are
     /// (`mark_inode_dirty`).
     dirty_times: IrqSafeSpinLock<VecDeque<Arc<FileId>>>,
-    /// Has the flusher write them.
-    late_inodes: LateInodes,
     /// The directories that went to another directory since the mount, by first
     /// cluster, each with the `ancestors` of the directory that it is in now.
     /// The list in a node is that of its lookup. Changed under `write_lock`.
@@ -222,32 +217,90 @@ struct RootMetadata {
     bitmap: (u32, u64),
 }
 
-/// One exFAT file's `MAP_SHARED` identity. Every lookup mints a
-/// fresh [`crate::node::ExfatNode`], but `MAP_SHARED` mappings of
-/// the same file must share pages across those opens. The address of
-/// the single live anchor per entry slot position is what
-/// `FileOps::mmap_backing_identity` reports; every node of the file
-/// holds it, so it cannot be reused while any mapping exists.
-#[derive(Debug)]
-pub struct MmapAnchor {
-    _key: u64,
-}
-
 /// Names one file for as long as something holds this, by its address: the
 /// position of the file's entry changes with a rename, and another file can get
 /// the old one.
 ///
 /// It has the file's times as well, which one open node has to see change by
 /// another, and by a read that nothing is written for yet.
+///
+/// The clusters of a file that is removed are free once nothing holds this any
+/// more (`exfat_evict_inode`).
 #[derive(Debug)]
 pub(crate) struct FileId {
     state: IrqSafeSpinLock<FileState>,
+    /// What its nodes know of it. They read the entry again before they do
+    /// anything.
+    node: Arc<IrqSafeSpinLock<ExfatNodeState>>,
+    /// Counted in [`RemovedFiles::open_count`].
+    counted: AtomicBool,
+    removed: Arc<RemovedFiles>,
+}
+
+/// Where a file's entry is.
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum Place {
+    /// The root has none.
+    Root,
+    At {
+        /// The volume-wide position of its first slot.
+        slot: u64,
+        home: Home,
+    },
+    /// Nowhere: the file is removed. What its entry said, and what is known by
+    /// the position of the entry, is its own now: another file can get the
+    /// slot. Its number counts down from the end of 32 bits, where only a
+    /// volume of 128 GiB has entries.
+    Removed {
+        ino: u64,
+        generation: u64,
+        stream: Stream,
+    },
+}
+
+/// What an entry says of the clusters and the attributes of its file.
+#[derive(Copy, Clone, Debug, Default)]
+pub(crate) struct Stream {
+    pub attrs: u16,
+    pub first_cluster: u32,
+    pub data_length: u64,
+    pub valid_data_length: u64,
+    pub no_fat_chain: bool,
+}
+
+/// The files that lost their entry.
+#[derive(Debug)]
+struct RemovedFiles {
+    /// Those that something still has a node of.
+    open: IrqSafeSpinLock<Vec<Weak<FileId>>>,
+    /// How many of them have not given up their clusters.
+    open_count: AtomicUsize,
+    /// The clusters of each of the others that has any, to be freed.
+    streams: IrqSafeSpinLock<Vec<Stream>>,
+    /// The flusher's side of the volume. It frees what waits here, and writes
+    /// the times that wait.
+    late_inodes: LateInodes,
+}
+
+impl RemovedFiles {
+    fn new(late_inodes: LateInodes) -> Self {
+        Self {
+            open: IrqSafeSpinLock::new(Vec::new()),
+            open_count: AtomicUsize::new(0),
+            streams: IrqSafeSpinLock::new(Vec::new()),
+            late_inodes,
+        }
+    }
+
+    /// Whether one still has clusters, or may have (`s_remove_count`).
+    fn any(&self) -> bool {
+        self.open_count.load(Ordering::Acquire) != 0 || !self.streams.lock().is_empty()
+    }
 }
 
 #[derive(Copy, Clone, Debug)]
 struct FileState {
-    /// `None` for the root, and for a file that is removed.
-    home: Option<Home>,
+    place: Place,
     times: ExfatTimes,
     /// The entry does not have the times yet.
     dirty: bool,
@@ -264,15 +317,77 @@ pub(crate) struct Home {
     pub index: u32,
 }
 
+impl Drop for FileId {
+    /// `iput_final` -> `exfat_evict_inode`. Dropping cannot do I/O, so the
+    /// flusher frees the clusters of a removed file, or a sync, or whatever
+    /// needs clusters before that.
+    fn drop(&mut self) {
+        if self.is_removed() {
+            self.give_up_clusters();
+        }
+    }
+}
+
 impl FileId {
-    fn new(home: Option<Home>, times: ExfatTimes) -> Self {
+    fn new(
+        place: Place,
+        node: ExfatNodeState,
+        times: ExfatTimes,
+        removed: &Arc<RemovedFiles>,
+    ) -> Self {
         Self {
             state: IrqSafeSpinLock::new(FileState {
-                home,
+                place,
                 times,
                 dirty: false,
                 queued: false,
             }),
+            node: Arc::new(IrqSafeSpinLock::new(node)),
+            counted: AtomicBool::new(false),
+            removed: Arc::clone(removed),
+        }
+    }
+
+    /// The state that every node of the file shares.
+    pub fn node(&self) -> Arc<IrqSafeSpinLock<ExfatNodeState>> {
+        Arc::clone(&self.node)
+    }
+
+    pub fn place(&self) -> Place {
+        self.state.lock().place
+    }
+
+    /// Whether the file or directory was removed (`IS_DEADDIR`).
+    pub fn is_removed(&self) -> bool {
+        matches!(self.place(), Place::Removed { .. })
+    }
+
+    /// What the entry of a removed file would say from now on.
+    pub fn set_removed_stream(&self, new: Stream) {
+        if let Place::Removed { stream, .. } = &mut self.state.lock().place {
+            *stream = new;
+        }
+    }
+
+    /// Leave the clusters of a removed file to be freed. A node that is left
+    /// over finds the file empty.
+    fn give_up_clusters(&self) {
+        let given = match &mut self.state.lock().place {
+            Place::Removed { stream, .. } => {
+                let empty = Stream {
+                    attrs: stream.attrs,
+                    ..Stream::default()
+                };
+                core::mem::replace(stream, empty)
+            }
+            _ => return,
+        };
+        if given.first_cluster >= FIRST_CLUSTER {
+            self.removed.streams.lock().push(given);
+            self.removed.late_inodes.mark_dirty();
+        }
+        if self.counted.swap(false, Ordering::AcqRel) {
+            self.removed.open_count.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
@@ -329,15 +444,20 @@ impl CacheGenerations {
         match self.values.get(&key) {
             Some(&generation) => generation,
             None => {
-                let generation = self.next_tick;
-                self.next_tick = self.next_tick.wrapping_add(1);
-                if self.next_tick == 0 {
-                    self.next_tick = 1;
-                }
+                let generation = self.fresh_tick();
                 self.values.insert(key, generation);
                 generation
             }
         }
+    }
+
+    fn fresh_tick(&mut self) -> u64 {
+        let tick = self.next_tick;
+        self.next_tick = self.next_tick.wrapping_add(1);
+        if self.next_tick == 0 {
+            self.next_tick = 1;
+        }
+        tick
     }
 }
 
@@ -439,35 +559,46 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
 
         let dev = narf_filesystem::inode_id::alloc_anon_dev();
         let now = narf_time::now_wall().as_nanos().max(0) as u64;
-        Ok(Arc::new_cyclic(|self_weak: &Weak<Self>| ExfatVolume {
-            device,
-            boot,
-            bytes_per_sector,
-            sectors_per_cluster,
-            bytes_per_cluster,
-            clusters_on_device,
-            upcase: Arc::new(root_meta.upcase),
-            domain,
-            self_weak: self_weak.clone(),
-            io: IrqSafeSpinLock::new(io),
-            dev,
-            tz_offset_min: opts.tz_offset_min as i64,
-            opts,
-            root_id: Arc::new(FileId::new(None, ExfatTimes::root_at(now))),
-            write_lock: Mutex::new(()),
-            bitmap_first_cluster,
-            bitmap_len,
-            writable,
-            poisoned: AtomicBool::new(false),
-            dirty_on_disk: AtomicBool::new(false),
-            mounted_dirty: volume_flags & VOLUME_DIRTY != 0,
-            cache_generations: IrqSafeSpinLock::new(CacheGenerations::new()),
-            mmap_anchors: IrqSafeSpinLock::new(BTreeMap::new()),
-            file_ids: IrqSafeSpinLock::new(BTreeMap::new()),
-            dirty_times: IrqSafeSpinLock::new(VecDeque::new()),
-            late_inodes: LateInodes::new(&alloc::format!("exfat-{dev}"), self_weak.clone()),
-            moved_dirs: IrqSafeSpinLock::new(BTreeMap::new()),
-            writable_epoch: AtomicU64::new(0),
+        Ok(Arc::new_cyclic(|self_weak: &Weak<Self>| {
+            let removed = Arc::new(RemovedFiles::new(LateInodes::new(
+                &alloc::format!("exfat-{dev}"),
+                self_weak.clone(),
+            )));
+            ExfatVolume {
+                device,
+                boot,
+                bytes_per_sector,
+                sectors_per_cluster,
+                bytes_per_cluster,
+                clusters_on_device,
+                upcase: Arc::new(root_meta.upcase),
+                domain,
+                self_weak: self_weak.clone(),
+                io: IrqSafeSpinLock::new(io),
+                dev,
+                tz_offset_min: opts.tz_offset_min as i64,
+                opts,
+                root_id: Arc::new(FileId::new(
+                    Place::Root,
+                    ExfatNodeState::root(boot.first_cluster_of_root_directory, &opts),
+                    ExfatTimes::root_at(now),
+                    &removed,
+                )),
+                write_lock: Mutex::new(()),
+                bitmap_first_cluster,
+                bitmap_len,
+                writable,
+                poisoned: AtomicBool::new(false),
+                dirty_on_disk: AtomicBool::new(false),
+                mounted_dirty: volume_flags & VOLUME_DIRTY != 0,
+                cache_generations: IrqSafeSpinLock::new(CacheGenerations::new()),
+                file_ids: IrqSafeSpinLock::new(BTreeMap::new()),
+                removed,
+                next_removed_ino: AtomicU32::new(u32::MAX),
+                dirty_times: IrqSafeSpinLock::new(VecDeque::new()),
+                moved_dirs: IrqSafeSpinLock::new(BTreeMap::new()),
+                writable_epoch: AtomicU64::new(0),
+            }
         }))
     }
 
@@ -480,8 +611,11 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
     /// anything. A volume that mounted dirty is never marked clean
     /// here: only fsck earns that.
     ///
+    /// The clusters of removed files go first.
+    ///
     /// The caller holds the write lock.
     pub async fn sync(&self) -> Result<(), FsError> {
+        self.free_removed_locked().await;
         // The first error, after all had their turn.
         let mut times = Ok(());
         while let Some(written) = self.write_a_time_locked().await {
@@ -506,6 +640,21 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
     /// between publish-order steps.
     pub async fn sync_flush(&self) -> Result<(), FsError> {
         self.device.flush_result().await.map_err(FsError::Io)
+    }
+
+    /// `sync_filesystem`: [`Self::sync`] with the clusters of every file that
+    /// was removed and is not open. What is there to write does not wait for
+    /// them.
+    pub(crate) async fn sync_fs(&self) -> Result<(), FsError> {
+        let result = {
+            let _guard = self.write_lock.lock().await;
+            self.sync().await
+        };
+        if self.wait_removed().await {
+            let _guard = self.write_lock.lock().await;
+            return result.and(self.sync().await);
+        }
+        result
     }
 
     /// Gate every mutation: refuse on a read-only device or an
@@ -582,10 +731,37 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
     /// folded with the volume's writable epoch.
     pub fn cache_generation(&self, key: u64) -> u64 {
         let tick = self.cache_generations.lock().value(key);
+        self.fold_epoch(tick)
+    }
+
+    fn fold_epoch(&self, tick: u64) -> u64 {
         tick ^ self
             .writable_epoch
             .load(Ordering::Relaxed)
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    }
+
+    /// [`Self::cache_generation`] of a file wherever its entry is, or was.
+    pub(crate) fn file_generation(&self, id: &FileId) -> u64 {
+        match id.place() {
+            Place::Root => self.cache_generation(super::node::EXFAT_ROOT_INO),
+            Place::At { slot, .. } => self.cache_generation(slot),
+            Place::Removed { generation, .. } => self.fold_epoch(generation),
+        }
+    }
+
+    /// [`Self::bump_cache_generation`] of a file wherever its entry is, or was.
+    pub(crate) fn bump_file_generation(&self, id: &FileId) {
+        match id.place() {
+            Place::Root => {}
+            Place::At { slot, .. } => self.bump_cache_generation(slot),
+            Place::Removed { .. } => {
+                let tick = self.cache_generations.lock().fresh_tick();
+                if let Place::Removed { generation, .. } = &mut id.state.lock().place {
+                    *generation = tick;
+                }
+            }
+        }
     }
 
     /// Advance the writable epoch, invalidating every page retained
@@ -603,11 +779,7 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
     /// end in an error; a spurious bump only costs reuse.
     pub fn bump_cache_generation(&self, key: u64) {
         let mut generations = self.cache_generations.lock();
-        let tick = generations.next_tick;
-        generations.next_tick = generations.next_tick.wrapping_add(1);
-        if generations.next_tick == 0 {
-            generations.next_tick = 1;
-        }
+        let tick = generations.fresh_tick();
         generations.values.insert(key, tick);
     }
 
@@ -615,17 +787,26 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
     /// `slot`, created on first use. Dead entries are pruned as the table
     /// grows.
     ///
-    /// `times` are the entry's. A live id may have newer ones.
-    pub(crate) fn file_id(&self, slot: u64, home: Home, times: ExfatTimes) -> Arc<FileId> {
+    /// `node` and `times` are the entry's. A live id may have newer times. The
+    /// caller holds the write lock.
+    pub(crate) fn file_id(
+        &self,
+        slot: u64,
+        home: Home,
+        node: ExfatNodeState,
+        times: ExfatTimes,
+    ) -> Arc<FileId> {
+        let place = Place::At { slot, home };
         let mut ids = self.file_ids.lock();
         if let Some(id) = ids.get(&slot).and_then(Weak::upgrade) {
-            id.state.lock().home = Some(home);
+            id.state.lock().place = place;
+            *id.node.lock() = node;
             return id;
         }
         if ids.len() >= 256 && ids.len().is_power_of_two() {
             ids.retain(|_, id| id.strong_count() != 0);
         }
-        let id = Arc::new(FileId::new(Some(home), times));
+        let id = Arc::new(FileId::new(place, node, times, &self.removed));
         ids.insert(slot, Arc::downgrade(&id));
         id
     }
@@ -641,7 +822,10 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
             if let Some(id) = id {
                 if let Some(id) = id.upgrade() {
                     let mut state = id.state.lock();
-                    state.home = Some(*home);
+                    state.place = Place::At {
+                        slot: *to,
+                        home: *home,
+                    };
                     state.times.ctime_ns = now;
                 }
                 ids.insert(*to, id);
@@ -649,30 +833,125 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
         }
     }
 
-    /// The file whose entry was at slot position `slot` is removed. Whoever has
-    /// it open sees the times of its removal, if that sets any.
-    pub(crate) fn forget_file_id(&self, slot: u64, removed: Option<u64>) {
-        let id = self.file_ids.lock().remove(&slot);
-        if let Some(id) = id.and_then(|id| id.upgrade()) {
-            let mut state = id.state.lock();
-            state.home = None;
-            if let Some(now) = removed {
-                state.times.init(now);
+    /// The file whose entry was at slot position `slot`, and said `stream` and
+    /// `times`, is removed. Whoever has it open sees the times of its removal,
+    /// if that sets any. When nothing holds its id any more, the caller
+    /// included, its clusters are left to [`Self::free_removed_locked`].
+    pub(crate) fn forget_file_id(
+        &self,
+        slot: u64,
+        stream: Stream,
+        times: ExfatTimes,
+        removed: Option<u64>,
+    ) -> Arc<FileId> {
+        let place = Place::Removed {
+            ino: self.next_removed_ino.fetch_sub(1, Ordering::Relaxed).into(),
+            generation: self.cache_generations.lock().fresh_tick(),
+            stream,
+        };
+        self.removed.open_count.fetch_add(1, Ordering::AcqRel);
+        let live = self.file_ids.lock().remove(&slot);
+        let id = match live.and_then(|id| id.upgrade()) {
+            Some(id) => {
+                {
+                    let mut state = id.state.lock();
+                    state.place = place;
+                    if let Some(now) = removed {
+                        state.times.init(now);
+                    }
+                }
+                // They need no writing any more, which would keep the file.
+                (self.dirty_times.lock()).retain(|waiting| !Arc::ptr_eq(waiting, &id));
+                id
             }
+            None => {
+                let node = stream.node_state(self.bytes_per_sector, &self.opts);
+                Arc::new(FileId::new(place, node, times, &self.removed))
+            }
+        };
+        id.counted.store(true, Ordering::Release);
+        let mut open = self.removed.open.lock();
+        open.retain(|id| id.strong_count() != 0);
+        open.push(Arc::downgrade(&id));
+        id
+    }
+
+    /// A function of its own so that the queue is not locked over an await.
+    fn pop_removed(&self) -> Option<Stream> {
+        self.removed.streams.lock().pop()
+    }
+
+    fn is_read_only(&self) -> bool {
+        use narf_filesystem::sb_flags;
+        let Some(volume) = self.self_weak.upgrade() else {
+            return false;
+        };
+        let volume: Arc<dyn FsInstance> = volume;
+        sb_flags::of(&volume) & sb_flags::RDONLY != 0
+    }
+
+    /// Free the clusters of the files that were removed and that nothing has
+    /// open any more (`exfat_evict_inode`). An error keeps nobody from going
+    /// on, but counts for `errors=`: what cannot be freed stays allocated, for
+    /// fsck to find. The caller holds the write lock.
+    pub(crate) async fn free_removed_locked(&self) {
+        if self.removed.streams.lock().is_empty()
+            || self.is_read_only()
+            || self.ensure_writable().await.is_err()
+        {
+            return;
         }
+        while let Some(stream) = self.pop_removed() {
+            let _ = self.mutation_result(self.free_stream(stream).await);
+        }
+    }
+
+    async fn free_stream(&self, stream: Stream) -> Result<(), FsError> {
+        let chain = self
+            .chain_clusters(
+                stream.first_cluster,
+                stream.no_fat_chain,
+                stream.data_length,
+            )
+            .await?;
+        self.free_cluster_list(&chain).await
+    }
+
+    /// Wait for the files that are removed and not open to be gone: a dentry
+    /// that is gone holds its file until its grace period ends. `false` if there
+    /// is no file to wait for, or none whose clusters could be freed.
+    ///
+    /// Never with the write lock held. This waits for destructors, one of which
+    /// can be writing to a file here, as the last of a filesystem on a loop
+    /// device.
+    pub(crate) async fn wait_removed(&self) -> bool {
+        if !self.removed.any() || self.poisoned.load(Ordering::Relaxed) {
+            return false;
+        }
+        if self.removed.open_count.load(Ordering::Acquire) != 0 {
+            narf_rcu::barrier().await;
+        }
+        true
+    }
+
+    /// Whether an operation that found no room is to be done again, since a file
+    /// that was removed may have given some back. It has changed nothing: each
+    /// allocates before it does anything else.
+    pub(crate) async fn try_again<T>(&self, result: &Result<T, FsError>) -> bool {
+        matches!(result, Err(FsError::NoSpace)) && self.wait_removed().await
     }
 
     /// Have the times written if the entry does not have them.
     pub(crate) fn queue_times(&self, id: &Arc<FileId>) {
         {
             let mut state = id.state.lock();
-            if !state.dirty || state.queued || state.home.is_none() {
+            if !state.dirty || state.queued || !matches!(state.place, Place::At { .. }) {
                 return;
             }
             state.queued = true;
         }
         self.dirty_times.lock().push_back(Arc::clone(id));
-        self.late_inodes.mark_dirty();
+        self.removed.late_inodes.mark_dirty();
     }
 
     /// Write the times of one of the files that wait for it, if there is one
@@ -683,10 +962,11 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
         let due = {
             let mut state = id.state.lock();
             state.queued = false;
-            core::mem::take(&mut state.dirty)
-                .then_some(state.home)
-                .flatten()
-                .map(|home| (home, state.times))
+            let dirty = core::mem::take(&mut state.dirty);
+            match state.place {
+                Place::At { home, .. } if dirty => Some((home, state.times)),
+                _ => None,
+            }
         };
         Some(match (due, self.self_weak.upgrade()) {
             (Some((home, times)), Some(volume)) => {
@@ -728,22 +1008,6 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
     /// What was at `cluster` is removed. Another directory may come to be there.
     pub(crate) fn forget_moved_dir(&self, cluster: u32) {
         self.moved_dirs.lock().remove(&cluster);
-    }
-
-    /// The live [`MmapAnchor`] for the file whose entry sits at slot
-    /// position `key`, created on first use. Dead entries are pruned
-    /// as the table grows.
-    pub fn mmap_anchor(&self, key: u64) -> Arc<MmapAnchor> {
-        let mut anchors = self.mmap_anchors.lock();
-        if let Some(anchor) = anchors.get(&key).and_then(Weak::upgrade) {
-            return anchor;
-        }
-        if anchors.len() >= 256 && anchors.len().is_power_of_two() {
-            anchors.retain(|_, anchor| anchor.strong_count() != 0);
-        }
-        let anchor = Arc::new(MmapAnchor { _key: key });
-        anchors.insert(key, Arc::downgrade(&anchor));
-        anchor
     }
 
     /// LBA of the first sector of `cluster` in the cluster heap.
@@ -1466,7 +1730,10 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
     /// then publishes the dirent. `NoSpace` allocates nothing; it is
     /// also the answer when the only free clusters are past the end of
     /// the device, where nothing can be stored.
+    ///
+    /// The caller holds the write lock.
     pub async fn alloc_cluster_list(&self, n: u32) -> Result<Vec<u32>, FsError> {
+        self.free_removed_locked().await;
         if n == 0 {
             return Ok(Vec::new());
         }
@@ -1636,6 +1903,8 @@ impl<B: BlockDevice + 'static> InodeWritebackOps for ExfatVolume<B> {
                 };
                 result = result.and(self.mutation_result(written));
             }
+            let _guard = self.write_lock.lock().await;
+            self.free_removed_locked().await;
             result
         })
     }
@@ -1643,7 +1912,7 @@ impl<B: BlockDevice + 'static> InodeWritebackOps for ExfatVolume<B> {
 
 impl<B: BlockDevice + 'static> FsInstance for ExfatVolume<B> {
     fn bdi(&self) -> Option<Arc<BackingDevInfo>> {
-        Some(self.late_inodes.bdi())
+        Some(self.removed.late_inodes.bdi())
     }
 
     fn root(&self) -> Arc<dyn DirOps> {
@@ -1664,6 +1933,48 @@ impl<B: BlockDevice + 'static> FsInstance for ExfatVolume<B> {
         !self.writable
     }
 
+    /// `evict_inodes`. No file, working directory or mapping is left, but a
+    /// dentry that is gone holds its node until the CPU that dropped it gets
+    /// to free it, and the sync that comes next is the last chance to write.
+    /// A node that is used after all, by an overlay, finds its file empty.
+    fn kill_sb(&self) {
+        let open: Vec<_> = {
+            let open = self.removed.open.lock();
+            open.iter().filter_map(Weak::upgrade).collect()
+        };
+        for id in open {
+            id.give_up_clusters();
+        }
+    }
+
+    /// `sb_prepare_remount_readonly`: a file that was removed while it is open
+    /// is EBUSY, for its last close writes. LINUX-GAP: the options of
+    /// `exfat_reconfigure` are refused.
+    fn reconfigure_sb_async<'a>(
+        &'a self,
+        sb_flags: u64,
+        sb_mask: u64,
+        options: &'a str,
+    ) -> FsFuture<'a, ()> {
+        use narf_filesystem::sb_flags::RDONLY;
+        alloc::boxed::Box::pin(async move {
+            if sb_mask & sb_flags & RDONLY != 0 && !self.is_read_only() {
+                self.wait_removed().await;
+                let _guard = self.write_lock.lock().await;
+                // A failure does not stop the remount, as in Linux. After one,
+                // `errors=remount-ro` has the volume read-only already.
+                let _ = self.sync().await;
+                if !self.poisoned.load(Ordering::Relaxed) && self.removed.any() {
+                    return Err(FsError::Busy);
+                }
+            }
+            if options.is_empty() {
+                return Ok(());
+            }
+            self.reconfigure(options)
+        })
+    }
+
     /// `exfat_statfs`: cluster-sized blocks, the heap's clusters, the free
     /// ones by the Allocation Bitmap, no inode table, and
     /// `EXFAT_MAX_FILE_LEN * NLS_MAX_CHARSET_SIZE`-byte names.
@@ -1671,6 +1982,9 @@ impl<B: BlockDevice + 'static> FsInstance for ExfatVolume<B> {
         alloc::boxed::Box::pin(async move {
             const EXFAT_MAX_FILE_LEN: u32 = 255;
             const NLS_MAX_CHARSET_SIZE: u32 = 6;
+            self.wait_removed().await;
+            let _guard = self.write_lock.lock().await;
+            self.free_removed_locked().await;
             let blocks = u64::from(self.boot.cluster_count);
             let used = u64::from(self.count_used_clusters().await?);
             let free = blocks.saturating_sub(used);

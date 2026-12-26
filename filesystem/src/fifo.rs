@@ -711,6 +711,16 @@ impl FileOps for FifoHandle {
         self.ino
     }
 
+    /// The named FIFO's, as [`Self::inode_attrs`].
+    fn inode_key(&self) -> crate::InodeKey {
+        let unnamed = crate::InodeKey {
+            dev: 0,
+            space: 0,
+            ino: self.ino,
+        };
+        (self.inode_owner.as_ref()).map_or(unnamed, |inode| inode.inode_key())
+    }
+
     /// The named FIFO's: `fstat` of the open file and `stat` of its name
     /// report one inode.
     fn inode_attrs(&self) -> crate::InodeAttrs {

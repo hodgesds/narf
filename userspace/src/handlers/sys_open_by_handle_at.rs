@@ -4,26 +4,18 @@
 
 #[allow(unused_imports)]
 use super::*;
+use crate::file_handle::{self, Found};
 
-/// `kernfs_fh_to_dentry`: open the cgroup that a [`FILEID_KERNFS`] handle of
-/// `len` bytes at `fid` names, on the cgroupfs that the directory `mount_fd` is
-/// of. `ESTALE` when it is gone, or when that mount does not show it.
+/// `kernfs_fh_to_dentry`: the path of the cgroup that a handle of the type
+/// [`file_handle::FILEID_KERNFS`] with these bytes names, on the cgroupfs that the
+/// directory `mount_fd` is of. `ESTALE` when it is gone, or when that mount does not
+/// show it.
 #[cfg(feature = "cgroup")]
-fn open_kernfs_handle(
-    task: u64,
-    mount_fd: i64,
-    fid: u64,
-    len: usize,
-    flags: u64,
-) -> Result<u32, i64> {
+fn kernfs_handle_path(task: u64, mount_fd: i64, fid: &[u8]) -> Result<alloc::string::String, i64> {
+    use alloc::string::String;
     use narf_filesystem::cgroupfs::{cgroup_by_id, cgroup_path};
-    if len < 8 {
-        return Err(ESTALE);
-    }
-    let mut id = [0u8; 8];
-    // SAFETY: copy_from_user validates the 8-byte read.
-    unsafe { copy_from_user(&mut id, fid) }.map_err(|_| EFAULT)?;
-    let id = u64::from_ne_bytes(id);
+    let id = fid.first_chunk::<8>().ok_or(ESTALE)?;
+    let id = u64::from_ne_bytes(*id);
     let target = cgroup_path(&cgroup_by_id(id).ok_or(ESTALE)?);
     let here = u32::try_from(mount_fd)
         .ok()
@@ -43,14 +35,41 @@ fn open_kernfs_handle(
     };
     let path = path.trim_end_matches('/');
     match stat_ino_path_dir_aware_ext(path, false) {
-        Ok((_, ino, ..)) if ino == id => fanotify_open_object(task, path, flags),
+        Ok((_, ino, ..)) if ino == id => Ok(String::from(path)),
         _ => Err(ESTALE),
+    }
+}
+
+/// `file_open_root` of a file without a name, which is open as `opened`.
+#[inline(never)]
+fn open_nameless(
+    ctx: &mut dyn TrapContext,
+    task: u64,
+    (file, opened): (Arc<dyn narf_filesystem::FileOps>, fd::Description),
+    flags: u64,
+) {
+    const O_DIRECTORY: u64 = 0o200000;
+    let allowed = open_build_flags(flags & !O_CREAT).and_then(|flags| {
+        let is_dir = file.stat().mode.file_type == narf_filesystem::FileType::Dir;
+        if flags & O_DIRECTORY != 0 && !is_dir {
+            return Err(ENOTDIR);
+        }
+        if flags & u64::from(fd::O_PATH) == 0 {
+            may_reopen(task, &file, &opened, flags)?;
+        }
+        let reservation = fd::reserve(task).ok_or(EMFILE)?;
+        Ok((flags, reservation))
+    });
+    match allowed {
+        Ok((flags, reservation)) => open_again(ctx, task, (file, opened), flags, reservation),
+        Err(errno) => ctx.set_return(errno_ret(errno)),
     }
 }
 
 /// `open_by_handle_at(mount_fd, handle, flags)`.
 pub(crate) fn sys_open_by_handle_at(ctx: &mut dyn TrapContext) {
     const AT_FDCWD: i64 = -100;
+    const O_NOFOLLOW: u64 = 0o400000;
     let a = *ctx.args();
     let mount_fd = a.arg0 as i64;
     if mount_fd != AT_FDCWD {
@@ -80,11 +99,8 @@ pub(crate) fn sys_open_by_handle_at(ctx: &mut dyn TrapContext) {
     //   if (f_handle.handle_type < 0 || FILEID_USER_FLAGS(...) & ~...)
     //           return -EINVAL;
     //
-    // so a malformed header is -EINVAL even when its type is foreign — it
-    // used to be -ESTALE for any unknown type first. NARF's path-carrying
-    // handles can exceed Linux's 128-byte MAX_HANDLE_SZ, hence the larger
-    // bound (see `sys_name_to_handle_at`).
-    if hbytes == 0 || hbytes > 4096 || htype < 0 {
+    // so a malformed header is -EINVAL even when its type is foreign.
+    if hbytes == 0 || hbytes > file_handle::MAX_HANDLE_SZ || htype < 0 {
         ctx.set_return(SyscallReturn::ok((-EINVAL) as u64));
         return;
     }
@@ -135,43 +151,43 @@ pub(crate) fn sys_open_by_handle_at(ctx: &mut dyn TrapContext) {
     //
     // Linux goes on to let a caller that is privileged in its own user
     // namespace, and over the filesystem or the mount namespace there, open
-    // directory handles below `mount_fd`, where decoding finds nothing else. A
-    // NARF handle is a path and is not confined to it, so that relaxation is
-    // not offered.
+    // directory handles below `mount_fd`, where decoding finds nothing else. That
+    // relaxation is not offered.
     if !task_capable(current_task_id(), CAP_DAC_READ_SEARCH) {
         ctx.set_return(errno_ret(EPERM));
         return;
     }
-    #[cfg(feature = "cgroup")]
-    if htype == FILEID_KERNFS {
-        let opened = open_kernfs_handle(current_task_id(), mount_fd, a.arg1 + 8, hbytes, a.arg2);
-        ctx.set_return(match opened {
-            Ok(fd) => SyscallReturn::ok(u64::from(fd)),
-            Err(errno) => errno_ret(errno),
-        });
-        return;
-    }
-    if htype != NARF_HANDLE_TYPE {
-        ctx.set_return(SyscallReturn::ok((-ESTALE) as u64));
-        return;
-    }
     // SAFETY: copy_from_user_vec validates the f_handle range.
-    let path_bytes = match unsafe { copy_from_user_vec(a.arg1 + 8, hbytes) } {
-        Ok(b) => b,
-        Err(_) => {
-            ctx.set_return(SyscallReturn::ok((-EFAULT) as u64));
-            return;
-        }
+    let Ok(fid) = (unsafe { copy_from_user_vec(a.arg1 + 8, hbytes) }) else {
+        ctx.set_return(errno_ret(EFAULT));
+        return;
     };
-    let path = match alloc::string::String::from_utf8(path_bytes) {
-        Ok(s) => s,
-        Err(_) => {
-            ctx.set_return(SyscallReturn::ok((-ESTALE) as u64));
-            return;
-        }
+    let task = current_task_id();
+    let find = || {
+        let mount = walk_empty_path(task, mount_fd).map_err(|_| ESTALE)?;
+        file_handle::find(&mount, htype, &fid)
     };
-    ctx.set_return(match fanotify_open_object(current_task_id(), &path, a.arg2) {
-        Ok(fd) => SyscallReturn::ok(u64::from(fd)),
-        Err(errno) => errno_ret(errno),
-    });
+    #[cfg(feature = "cgroup")]
+    let found = if htype == i32::from(file_handle::FILEID_KERNFS) {
+        kernfs_handle_path(task, mount_fd, &fid).map(Found::At)
+    } else {
+        find()
+    };
+    #[cfg(not(feature = "cgroup"))]
+    let found = find();
+    match found {
+        // `file_open_root`: the file itself, with the flags of an open.
+        Ok(Found::At(path)) => {
+            let flags = (a.arg2 & !O_CREAT) | O_NOFOLLOW;
+            if let Err(errno) = open_build_flags(flags) {
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
+            let path = name_for(task, &path);
+            let start = WalkStart::at(&path, None);
+            open_impl(ctx, path, start, flags, 0, 0, 0);
+        }
+        Ok(Found::Open(file, opened)) => open_nameless(ctx, task, (file, opened), a.arg2),
+        Err(errno) => ctx.set_return(errno_ret(errno)),
+    }
 }
