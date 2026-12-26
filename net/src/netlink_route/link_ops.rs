@@ -11,6 +11,8 @@ use alloc::{string::String, sync::Arc, vec::Vec};
 use core::any::Any;
 use narf_lib::sync::IrqSafeSpinLock;
 
+use super::nsid;
+
 const EPERM: i32 = 1;
 const EINVAL: i32 = 22;
 const EOPNOTSUPP: i32 = 95;
@@ -24,10 +26,10 @@ pub const IFLA_INFO_DATA: u16 = 2;
 pub const IFLA_INFO_SLAVE_KIND: u16 = 4;
 pub const IFLA_INFO_SLAVE_DATA: u16 = 5;
 /// The attributes that name a network namespace.
-const IFLA_NET_NS_PID: u16 = 19;
-const IFLA_NET_NS_FD: u16 = 28;
-const IFLA_LINK_NETNSID: u16 = 37;
-const IFLA_TARGET_NETNSID: u16 = 46;
+pub(super) const IFLA_NET_NS_PID: u16 = 19;
+pub(super) const IFLA_NET_NS_FD: u16 = 28;
+pub(super) const IFLA_LINK_NETNSID: u16 = 37;
+pub(super) const IFLA_TARGET_NETNSID: u16 = 46;
 
 /// How a request names a network namespace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +38,9 @@ pub enum NetNsRef {
     Pid(u32),
     /// `IFLA_NET_NS_FD`: that of an open namespace file of the sender.
     Fd(u32),
+    /// The namespace that the network stack calls so, which an id named
+    /// ([`super::nsid`]).
+    Net(u64),
 }
 
 /// A network namespace a request named.
@@ -50,9 +55,26 @@ pub struct LinkNet {
 
 /// The sender of a request, which its layer resolves namespaces for.
 pub trait LinkNets: core::fmt::Debug {
-    /// `get_net_ns_by_pid` (`ESRCH`) and `get_net_ns_by_fd` (`EBADF`, `EINVAL`
-    /// for a file that is no network namespace).
+    /// `get_net_ns_by_pid` (`ESRCH`), `get_net_ns_by_fd` (`EBADF`, `EINVAL` for a
+    /// file that is no network namespace) and `maybe_get_net` (`EINVAL`).
     fn link_net(&self, which: NetNsRef) -> Result<LinkNet, i32>;
+
+    /// `make_kuid(current_user_ns(), uid)` for a rule by user: `None` for one that
+    /// the sender's namespace has not, `EPERM` when the network namespace belongs
+    /// to another user namespace than the sender's.
+    fn uid_from_user(&self, uid: u32) -> Result<Option<u32>, i32> {
+        Ok((uid != u32::MAX).then_some(uid))
+    }
+
+    /// `current_uid()` of the sender, as the kernel numbers it.
+    fn sender_uid(&self) -> u32 {
+        0
+    }
+
+    /// `from_kuid_munged(current_user_ns(), uid)`.
+    fn uid_to_user(&self, uid: u32) -> u32 {
+        uid
+    }
 }
 
 /// The `rtnl_create_link` attributes a kind's `newlink` sees.
@@ -64,12 +86,18 @@ pub struct LinkReq<'a> {
     pub link: Option<u32>,
     /// `IFLA_ADDRESS`.
     pub address: Option<[u8; 6]>,
-    /// The sender's network namespace: `IFLA_LINK` names a device of it.
+    /// `rtnl_newlink_link_net`: `IFLA_LINK` names a device of this namespace, the
+    /// sender's or the one that `IFLA_LINK_NETNSID` names.
     pub net_ns_id: u64,
+    /// The namespace that `IFLA_LINK_NETNSID` names.
+    pub link_net: Option<u64>,
     /// Resolves the namespaces that the kind's own attributes name.
     pub nets: Option<&'a dyn LinkNets>,
-    /// The other namespace that the request names for the device.
+    /// The namespace of the device, if it is not `net_ns_id`.
     pub target_ns: Option<u64>,
+    /// No process and no file names `target_ns` (`IFLA_NET_NS_PID`,
+    /// `IFLA_NET_NS_FD`): it is there by an id, or because of `link_net`.
+    pub target_by_id: bool,
     /// `IFLA_ADDRESS` as given, whatever its length (a kind's `validate`
     /// checks it).
     pub address_raw: Option<&'a [u8]>,
@@ -86,22 +114,49 @@ impl LinkReq<'_> {
     pub fn dev_net(&self) -> u64 {
         self.target_ns.unwrap_or(self.net_ns_id)
     }
+
+    /// `rtnl_newlink_peer_net` for a peer whose attributes name no namespace: that
+    /// of the link (`rtnl_newlink_link_net`). Without attributes of its own
+    /// (`described`) those of the device count, if they name one by a process or a
+    /// file (`rtnl_get_peer_net`).
+    pub fn peer_net(&self, described: bool) -> u64 {
+        if described || self.target_by_id {
+            self.net_ns_id
+        } else {
+            self.dev_net()
+        }
+    }
 }
 
 /// `rtnl_ensure_unique_netns` and `rtnl_link_get_net_capable`: the namespace
-/// the link attributes in `attrs` name, `None` for the sender's own. NARF
-/// assigns no namespace ids, so an `IFLA_TARGET_NETNSID` names nothing.
-pub fn requested_net(nets: Option<&dyn LinkNets>, attrs: &[u8]) -> Result<Option<LinkNet>, i32> {
-    let pid = find_u32(attrs, IFLA_NET_NS_PID).map(NetNsRef::Pid);
-    let fd = find_u32(attrs, IFLA_NET_NS_FD).map(NetNsRef::Fd);
+/// the link attributes in `attrs` name, `None` for the sender's own, `net`.
+pub(super) fn requested_net(
+    nets: Option<&dyn LinkNets>,
+    net: u64,
+    attrs: &[u8],
+) -> Result<Option<LinkNet>, i32> {
+    let pid = find(attrs, IFLA_NET_NS_PID).is_some();
+    let fd = find(attrs, IFLA_NET_NS_FD).is_some();
     let target = find_u32(attrs, IFLA_TARGET_NETNSID);
-    if usize::from(pid.is_some()) + usize::from(fd.is_some()) + usize::from(target.is_some()) > 1 {
+    if usize::from(pid) + usize::from(fd) + usize::from(target.is_some()) > 1 {
         set_extack("multiple netns identifying attributes specified");
         return Err(EINVAL);
     }
-    if target.is_some() {
-        return Err(EINVAL);
+    let Some(id) = target else {
+        return peer_net(nets, attrs);
+    };
+    let net = nsid::net_by_id(nets, net, id as i32).ok_or(EINVAL)?;
+    if !net.net_admin {
+        return Err(EPERM);
     }
+    Ok(Some(net))
+}
+
+/// `rtnl_link_get_net_ifla` with the sender's capability over the namespace: the
+/// attributes of a peer (`rtnl_get_peer_net`) name one by a process or a file.
+pub fn peer_net(nets: Option<&dyn LinkNets>, attrs: &[u8]) -> Result<Option<LinkNet>, i32> {
+    let pid = find_u32(attrs, IFLA_NET_NS_PID).map(NetNsRef::Pid);
+    let fd = find_u32(attrs, IFLA_NET_NS_FD).map(NetNsRef::Fd);
     let Some(which) = pid.or(fd) else {
         return Ok(None);
     };
@@ -112,26 +167,41 @@ pub fn requested_net(nets: Option<&dyn LinkNets>, attrs: &[u8]) -> Result<Option
     Ok(Some(net))
 }
 
-/// `rtnl_newlink`: an `IFLA_LINK_NETNSID` names no namespace either.
-pub(super) fn check_link_netnsid(attrs: &[u8]) -> Result<(), i32> {
-    if find(attrs, IFLA_LINK_NETNSID).is_some() {
+/// `rtnl_newlink`: the namespace of the device's link, which is an id of the
+/// namespace `target` that the device is made in.
+pub(super) fn requested_link_net(
+    nets: Option<&dyn LinkNets>,
+    target: u64,
+    attrs: &[u8],
+) -> Result<Option<LinkNet>, i32> {
+    let Some(id) = find_u32(attrs, IFLA_LINK_NETNSID) else {
+        return Ok(None);
+    };
+    let Some(net) = nsid::net_by_id(nets, target, id as i32) else {
         set_extack("Unknown network namespace id");
         return Err(EINVAL);
+    };
+    if !net.net_admin {
+        return Err(EPERM);
     }
-    Ok(())
+    Ok(Some(net))
 }
 
-/// `rtnl_ensure_unique_netns` and `rtnl_get_net_ns_capable` for a request that
-/// names a namespace by its id only; there are no ids.
-pub(super) fn refuse_net_attrs(attrs: &[u8]) -> Result<(), i32> {
+/// `rtnl_ensure_unique_netns` for a request that names a namespace by its id only,
+/// and `rtnl_get_net_ns_capable`: the namespace and the id.
+pub(super) fn target_net(
+    nets: Option<&dyn LinkNets>,
+    net: u64,
+    attrs: &[u8],
+) -> Result<Option<(LinkNet, i32)>, i32> {
     if find(attrs, IFLA_NET_NS_PID).is_some() || find(attrs, IFLA_NET_NS_FD).is_some() {
         set_extack("specified netns attribute not supported");
         return Err(EOPNOTSUPP);
     }
-    if find(attrs, IFLA_TARGET_NETNSID).is_some() {
-        return Err(EINVAL);
-    }
-    Ok(())
+    let Some(id) = find_u32(attrs, IFLA_TARGET_NETNSID).map(|id| id as i32) else {
+        return Ok(None);
+    };
+    nsid::net_by_id_capable(nets, net, id).map(|net| Some((net, id)))
 }
 
 /// Attribute `kind` of `attrs`, a `u32`; the last one counts (`nla_parse`).
@@ -201,6 +271,9 @@ pub struct RtnlLinkOps {
     pub fill_info: fn(&str) -> Option<Vec<u8>>,
     /// `dev_get_iflink`.
     pub get_iflink: fn(&str) -> Option<u32>,
+    /// `ops->get_link_net`: the namespace of that link, `None` for a kind that has
+    /// no link in another one.
+    pub get_link_net: fn(&str) -> Option<u64>,
 }
 
 /// `ops->slave_changelink(dev, slave_dev, tb, data)` with the kind's
@@ -306,7 +379,8 @@ pub fn ops_of(dev: &str) -> Option<&'static RtnlLinkOps> {
 /// The end of network namespace `net_ns_id` for its devices. Every device of a
 /// link kind goes with it, through its kind's `dellink`
 /// (`default_device_exit_batch`); the others return to the initial namespace,
-/// closed and without their configuration (`default_device_exit_net`).
+/// closed and without their configuration, and with another name if theirs is
+/// taken there (`default_device_exit_net`).
 #[inline(never)] // Keeps `release_network_namespace`'s frame small.
 pub(crate) fn remove_namespace(net_ns_id: u64) {
     let _rtnl = crate::rtnl::rtnl_lock();
@@ -322,7 +396,8 @@ pub(crate) fn remove_namespace(net_ns_id: u64) {
     }
     // The namespace's own `lo` is not among these.
     for dev in crate::iface::snapshot_all_in(net_ns_id) {
-        if super::change_net_namespace(&dev.name, 0).is_ok() {
+        let pat = crate::iface::exit_pattern(dev.ifindex);
+        if super::change_net_namespace(&dev.name, 0, Some(&pat)).is_ok() {
             super::rtmsg_ifinfo(0, &dev.name, super::RTM_NEWLINK);
         }
     }
@@ -333,6 +408,12 @@ fn push(body: &mut Vec<u8>, ty: u16, data: &[u8]) {
     body.extend_from_slice(&ty.to_ne_bytes());
     body.extend_from_slice(data);
     body.resize((body.len() + 3) & !3, 0);
+}
+
+/// The namespace of the device that `get_iflink` tells of, for a kind whose link
+/// is a device (`dev_net(real_dev)`).
+pub fn net_of_iflink(iflink: Option<u32>) -> Option<u64> {
+    crate::iface::lookup_ifindex(iflink?).map(|dev| dev.net_ns_id)
 }
 
 /// The attributes of `raw` except those of `types`.
@@ -351,14 +432,20 @@ fn without_attrs(raw: &[u8], types: &[u16]) -> Vec<u8> {
     out
 }
 
-/// `rtnl_fill_link_ifindex` + `rtnl_link_fill` for device `name`
-/// (`ifindex`): `IFLA_LINK` when the device has another link, then
-/// `IFLA_LINKINFO { IFLA_INFO_KIND, IFLA_INFO_DATA }`, with
+/// `rtnl_fill_link_netnsid` + `rtnl_link_fill` for device `name` (`ifindex`) of
+/// namespace `dev_net` in a message to `src_net`: `IFLA_LINK_NETNSID` when the
+/// device's link is in another namespace, `IFLA_LINK` then or when the device has
+/// another link, and `IFLA_LINKINFO { IFLA_INFO_KIND, IFLA_INFO_DATA }`, with
 /// `IFLA_INFO_SLAVE_KIND` and `IFLA_INFO_SLAVE_DATA` for a device with a
 /// master (`rtnl_link_slave_info_fill`). Empty for a device of no registered
 /// kind without a master of one.
 /// A reader without `net_admin` does not get [`RtnlSlaveOps::admin_info`].
-pub fn fill_link(name: &str, ifindex: u32, net_admin: bool) -> Vec<u8> {
+pub fn fill_link(
+    name: &str,
+    ifindex: u32,
+    (dev_net, src_net): (u64, u64),
+    net_admin: bool,
+) -> Vec<u8> {
     let mut out = Vec::new();
     let mut info = Vec::new();
     let push_kind = |info: &mut Vec<u8>, ty: u16, kind: &str| {
@@ -367,7 +454,13 @@ pub fn fill_link(name: &str, ifindex: u32, net_admin: bool) -> Vec<u8> {
         push(info, ty, &kind);
     };
     if let Some(ops) = ops_of(name) {
-        if let Some(iflink) = (ops.get_iflink)(name).filter(|l| *l != ifindex) {
+        let link_net = (ops.get_link_net)(name).filter(|net| *net != dev_net);
+        if let Some(link_net) = link_net {
+            let id = nsid::peernet2id_alloc(src_net, link_net);
+            push(&mut out, IFLA_LINK_NETNSID, &id.to_ne_bytes());
+        }
+        let iflink = (ops.get_iflink)(name).unwrap_or(ifindex);
+        if link_net.is_some() || iflink != ifindex {
             push(&mut out, IFLA_LINK, &iflink.to_ne_bytes());
         }
         push_kind(&mut info, IFLA_INFO_KIND, ops.kind);

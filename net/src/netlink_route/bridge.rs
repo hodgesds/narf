@@ -58,7 +58,7 @@ fn fill_ifinfo(link: &LinkInfo, msg_type: u16, seq: u32, filter: u32) -> Option<
     };
     body.extend_from_slice(&(link.flags | lower_up).to_ne_bytes());
     body.extend_from_slice(&0u32.to_ne_bytes());
-    let mut name = Vec::from(link.name.as_bytes());
+    let mut name = Vec::from(link.ifname.as_bytes());
     name.push(0);
     push_rtattr(&mut body, IFLA_IFNAME, &name);
     push_rtattr(&mut body, IFLA_MASTER, &master.to_ne_bytes());

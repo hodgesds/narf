@@ -283,10 +283,14 @@ impl XdpSocket {
             rx_cons,
             tx_prod,
             comp_cons,
-            fill_cap: Cap::<FillRing, Invoke>::bootstrap(),
-            rx_cap: Cap::<RxRing, Invoke>::bootstrap(),
-            tx_cap: Cap::<TxRing, Invoke>::bootstrap(),
-            comp_cap: Cap::<CompletionRing, Invoke>::bootstrap(),
+            fill_cap: Cap::<FillRing, Invoke>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
+            rx_cap: Cap::<RxRing, Invoke>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
+            tx_cap: Cap::<TxRing, Invoke>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
+            comp_cap: Cap::<CompletionRing, Invoke>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
         }
     }
 

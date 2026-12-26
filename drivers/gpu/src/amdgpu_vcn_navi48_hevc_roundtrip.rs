@@ -6,7 +6,7 @@
 use super::*;
 use crate::amdgpu_navi48_interrupts::{Observer, Source};
 use hevc_roundtrip_words as d;
-impl<I: Io> Engine<I> {
+impl<I: Io + Send> Engine<I> {
     fn hevc_roundtrip_bytes(
         &mut self,
         map: MmioRegion,

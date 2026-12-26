@@ -787,7 +787,7 @@ fn inventory_routes_follow_discovery_and_generation_specific_dig() -> TestResult
     let mut regs = vec![0u32; (DCN_BASE + 0x28f6) as usize];
     gpu.regs.virt = regs.as_mut_ptr() as u64;
     gpu.regs.len = regs.len() as u64 * 4;
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // SAFETY: exclusively owned register model, alive throughout each probe.
     unsafe {
         regs[(DCN_BASE + 0x25b1) as usize] = 1;
@@ -914,7 +914,7 @@ fn inventory_dcn4_routes(profile: crate::amdgpu_rdna4::tests::Profile) -> TestRe
     {
         return TestResult::Fail("DCN4 routing confused identities or enabled DCN3 programming");
     }
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // SAFETY: owned register model, with the actual DCN4 addresses as oracle.
     unsafe {
         for (instance, reg) in [0x20bd, 0x21e1, 0x2305, 0x2429].into_iter().enumerate() {

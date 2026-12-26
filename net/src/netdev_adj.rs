@@ -313,8 +313,9 @@ fn sysfs_sync(names: &[&str]) {
     }
 }
 
-/// `netdev_adjacent_del_links` / `netdev_adjacent_add_links`: device `dev`
-/// changed its network namespace.
+/// `netdev_adjacent_del_links` / `netdev_adjacent_add_links` for device `dev`
+/// that changed its network namespace, `netdev_adjacent_rename_links` for one
+/// that changed its name.
 pub(crate) fn sysfs_resync(dev: &NetIfaceSnapshot) {
     let mut near = netdev_upper_devs(dev.ifindex);
     near.extend(netdev_lower_devs(dev.ifindex));
@@ -323,10 +324,10 @@ pub(crate) fn sysfs_resync(dev: &NetIfaceSnapshot) {
     }
 }
 
-/// The adjacency links in the sysfs directory of device `name`, each with the
-/// device it leads to: `upper_<name>` and `lower_<name>` for its neighbours
-/// in the same network namespace (`netdev_adjacent_is_neigh_list`), and
-/// `master`.
+/// The adjacency links in the sysfs directory of the device that the kernel calls
+/// `name`, each with the device it leads to by its `ifname`: `upper_<ifname>` and
+/// `lower_<ifname>` for its neighbours in the same network namespace
+/// (`netdev_adjacent_is_neigh_list`), and `master`.
 pub fn sysfs_links(name: &str) -> Vec<(String, String)> {
     let mut links = Vec::new();
     let Some(dev) = crate::iface::lookup(name) else {
@@ -342,12 +343,14 @@ pub fn sysfs_links(name: &str) -> Vec<(String, String)> {
             let Some(other) = crate::iface::lookup_ifindex(a.ifindex) else {
                 continue;
             };
+            if other.net_ns_id != dev.net_ns_id {
+                continue;
+            }
             if a.master && prefix == "upper" {
-                links.push((String::from("master"), other.name.clone()));
+                links.push((String::from("master"), String::from(&*other.ifname)));
             }
-            if other.net_ns_id == dev.net_ns_id {
-                links.push((alloc::format!("{prefix}_{}", other.name), other.name));
-            }
+            let link = alloc::format!("{prefix}_{}", other.ifname);
+            links.push((link, String::from(&*other.ifname)));
         }
     }
     links

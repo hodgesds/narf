@@ -79,7 +79,8 @@ fn fixture() -> Engine<Fake> {
             revoke: None,
             clear_latches: false,
         },
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         layout: Layout {
             gfx: 0x10000,
             mm: 0x20000,
@@ -491,7 +492,7 @@ kernel_test_in!(
 fn navi48_fault_monitor_constructor_checks_discovery_and_live_authority() -> TestResult {
     let mut words = vec![0; 0x80000 / 4];
     let gpu = crate::amdgpu_gmc_navi48::tests::descriptor(&mut words);
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // SAFETY: owned register fixture; construction does not access hardware.
     let monitor = unsafe { Monitor::new(&gpu, cap) }.unwrap();
     assert_eq!(monitor.status().state, State::Prepared);

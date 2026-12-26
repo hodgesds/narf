@@ -1718,6 +1718,8 @@ pub fn init_per_task_state() {
     // `queues/rx-<n>/rps_*` and `net.core.rps_sock_flow_entries`; same
     // reasoning as the UTS hooks above.
     crate::rps_files::install();
+    // What BPF programs do with perf events; same reasoning.
+    crate::perf_event::install_bpf_ops();
     // `net.ipv4.ip_local_port_range` and its like; same reasoning.
     crate::local_port_files::install();
     // `no_file_caps` and `/sys/kernel/fscaps`; same reasoning.
@@ -2678,10 +2680,10 @@ fn open_impl_reserved(
     // O_TMPFILE: create an unnamed (nameless) regular inode inside the
     // directory named by `path`, and hand back a normal read/write fd to
     // it. The inode has no name until `linkat(fd, "", …, AT_EMPTY_PATH)`
-    // materialises it (see `sys_linkat`). It lives on the SAME tmpfs/memfs
-    // that backs the target directory, so `link_node` can file it in
+    // materialises it (see `sys_linkat`). It lives on the SAME filesystem
+    // as the target directory, so `link_node` can file it in
     // later. If the directory's filesystem can't hold such a node
-    // (`supports_tmpfile()` is false — ext2 / a read-only backing), report
+    // (`supports_tmpfile()` is false — FAT / a read-only backing), report
     // -EOPNOTSUPP so callers (systemd, Qt QSaveFile, libc tmpfile) fall
     // back to a named temp + rename. Linux ref: `vfs_tmpfile` →
     // `shmem_tmpfile`. `__O_TMPFILE` is set with O_DIRECTORY in the full
@@ -2902,7 +2904,10 @@ fn open_impl_reserved(
                             Some(file)
                         }
                         Err(error) => {
-                            if error.stops_lookup() {
+                            // A refusal is no miss either (`lookup_slow`).
+                            if error.stops_lookup()
+                                || error == narf_filesystem::FsError::PermissionDenied
+                            {
                                 walk_failure = Some(error);
                             }
                             None
@@ -5188,6 +5193,7 @@ pub mod linux_compat {
     pub const STATX_BASIC_STATS: u32 = 0x07ff;
     pub const STATX_BTIME: u32 = 0x0800;
     pub const STATX_MNT_ID: u32 = 0x1000;
+    pub const STATX_DIOALIGN: u32 = 0x2000;
 
     // Linux 6.6+ uses this attribute for the cheap mount-point probe that
     // systemd runs before attempting to mount its API filesystems.
@@ -5249,6 +5255,17 @@ pub fn __test_linux_stat_mtim(
     (out.st_mtim.tv_sec, out.st_mtim.tv_nsec)
 }
 
+/// `st_blksize`: the page size, but `io_min` for a block device
+/// (`bdev_statx`).
+#[inline(never)]
+fn stat_block_size<T: From<u16> + TryFrom<u32>>(kind: narf_filesystem::FileType, rdev: u64) -> T {
+    (kind == narf_filesystem::FileType::Block)
+        .then(|| narf_filesystem::block_node::limits_of(rdev))
+        .flatten()
+        .and_then(|limits| T::try_from(limits.io_min).ok())
+        .unwrap_or_else(|| T::from(4096u16))
+}
+
 fn linux_stat_from_fs(
     s: narf_filesystem::Stat,
     uid: u32,
@@ -5292,7 +5309,7 @@ fn linux_stat_from_fs(
         st_gid: gid_to_user(current_task_id(), gid),
         st_rdev: rdev,
         st_size: s.size as i64,
-        st_blksize: 4096,
+        st_blksize: stat_block_size(s.mode.file_type, rdev),
         st_blocks: s.blocks as i64,
         st_atim: timespec(atime),
         st_mtim: timespec(mtime),
@@ -5399,7 +5416,8 @@ fn stat_linux_common(ctx: &mut dyn TrapContext, path_ptr: u64, out_arg: u64, fol
         ctx.set_return(errno_ret(ENOENT));
         return;
     }
-    stat_linux_path(ctx, &raw, WalkStart::default(), out_arg, follow_final);
+    let start = WalkStart::default();
+    stat_linux_path(ctx, &raw, start, out_arg, follow_final, StatRequest::STAT);
 }
 
 /// `cp_new_stat` of an already-resolved file object.
@@ -5409,8 +5427,7 @@ fn stat_linux_ops(
     ops: &Arc<dyn narf_filesystem::FileOps>,
     out_ptr: *mut linux_compat::Stat,
 ) {
-    // `fuse_getattr`.
-    if let Err(errno) = attr_permission(&**ops) {
+    if let Err(errno) = getattr(&**ops, StatRequest::STAT) {
         ctx.set_return(errno_ret(errno));
         return;
     }
@@ -5444,6 +5461,7 @@ fn stat_linux_path(
     start: WalkStart,
     out_arg: u64,
     follow_final: bool,
+    request: StatRequest,
 ) {
     let out_ptr = out_arg as *mut linux_compat::Stat;
     let task = current_task_id();
@@ -5522,11 +5540,15 @@ fn stat_linux_path(
     // `/tmp`, …) rel is empty and `resolve(_, "")` rejects with
     // InvalidPath. busybox `ls /bin` lands here, so synthesise a
     // directory-shaped stat for the mount root.
-    // `fuse_getattr` refuses after the lookup.
-    let found = match stat_walked(&walked, follow_final) {
-        Ok((_, landing)) if landing.refused => Err(narf_filesystem::FsError::PermissionDenied),
-        found => found,
-    };
+    let found = stat_walked(&walked, follow_final, request);
+    // `fuse_getattr` refuses or fails after the lookup.
+    if let Ok((_, landing)) = &found {
+        let failed = landing.refused.then_some(EACCES).or(landing.failed);
+        if let Some(errno) = failed {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    }
     let (s, ino, rdev, uid, gid, attrs) = match found {
         Ok((tuple, _)) => tuple,
         Err(error) => {
@@ -8599,8 +8621,9 @@ impl CapCred {
         self.ns_capable(target, CAP_NET_ADMIN)
     }
 
+    /// `file_ns_capable` for the credential of a file's opener.
     #[cfg(feature = "container")]
-    fn ns_capable(self, target: &crate::namespaces::UserNamespace, cap: u32) -> bool {
+    pub(crate) fn ns_capable(self, target: &crate::namespaces::UserNamespace, cap: u32) -> bool {
         if u64::from(cap) > CAP_LAST_CAP {
             return false;
         }
@@ -8814,15 +8837,31 @@ pub(crate) enum SetnsVerdict {
 ///   own namespace to get them all back. The same goes for a caller whose
 ///   thread group is not empty, or whose `current->fs->users != 1`: the
 ///   capabilities are for its own root and working directory.
+///
+/// `new_user_ns` is the user namespace that the same call joins, which is then
+/// `nsset->cred->user_ns` for the other flavours.
+/// LINUX-GAP: with further namespaces, `mntns_install` looks at a copy of the
+/// root and working directory, and whoever shares them is taken along
+/// (`commit_nsset`). Here that is -EINVAL too: a root is known by its place in
+/// the mount namespace of its task, and the others stay in theirs.
 #[cfg(feature = "container")]
-pub(crate) fn setns_install_check(caller: u64, held: &crate::namespaces::HeldNs) -> SetnsVerdict {
+pub(crate) fn setns_install_check(
+    caller: u64,
+    held: &crate::namespaces::HeldNs,
+    new_user_ns: Option<&crate::namespaces::UserNamespace>,
+) -> SetnsVerdict {
     use crate::namespaces::HeldNs;
     // `timens_install`: `if (!current_is_single_threaded()) return -EUSERS;`
     if matches!(held, HeldNs::Time(_)) && !crate::time_ns::single_threaded(caller) {
         return SetnsVerdict::Eusers;
     }
-    // `ns_capable(nsset->cred->user_ns, CAP_SYS_ADMIN)` — the caller's own.
-    let own_admin = task_capable_in_own_ns(caller, CAP_SYS_ADMIN);
+    // `ns_capable(nsset->cred->user_ns, cap)` — the caller's own, or the one it
+    // joins.
+    let own = |cap| match new_user_ns {
+        Some(user_ns) => task_ns_capable(caller, user_ns, cap),
+        None => task_capable_in_own_ns(caller, cap),
+    };
+    let own_admin = own(CAP_SYS_ADMIN);
     // Authority over the namespace being joined. The `*Global` variants are
     // the initial namespaces, owned by the initial user namespace, so the
     // question there is the host one.
@@ -8876,7 +8915,7 @@ pub(crate) fn setns_install_check(caller: u64, held: &crate::namespaces::HeldNs)
 
     let extra = match held {
         // `!ns_capable(user_ns, CAP_SYS_CHROOT)` — mount only.
-        HeldNs::Mnt(_) => task_capable_in_own_ns(caller, CAP_SYS_CHROOT),
+        HeldNs::Mnt(_) => own(CAP_SYS_CHROOT),
         _ => true,
     };
     if target_admin && own_admin && extra {
@@ -10196,6 +10235,39 @@ pub(crate) fn swapfile_check(file: &dyn narf_filesystem::FileOps) -> Result<(), 
     Ok(())
 }
 
+/// `blkdev_dio_invalid`: an `O_DIRECT` transfer at `pos` of a block device
+/// starts at a logical block, moves whole blocks in every segment and has its
+/// memory aligned for the device, or it is -EINVAL. Only what lies on the
+/// device counts; a transfer past its end goes on to the answer for that.
+fn direct_io_check(
+    endpoint: &CopyFdEndpoint,
+    pos: u64,
+    segments: &[ImportedRwIovec],
+) -> Result<(), i64> {
+    if endpoint.status_flags & crate::fd::O_DIRECT == 0 {
+        return Ok(());
+    }
+    let Some(limits) = endpoint.ops.block_limits() else {
+        return Ok(());
+    };
+    let mut left = endpoint.ops.stat().size.saturating_sub(pos);
+    let aligned = |value: u64, to: u32| value % u64::from(to.max(1)) == 0;
+    if left != 0 && !aligned(pos, limits.logical) {
+        return Err(EINVAL);
+    }
+    for segment in segments {
+        let len = (segment.len as u64).min(left);
+        if len == 0 {
+            continue;
+        }
+        if !aligned(len, limits.logical) || !aligned(segment.base, limits.dma_align) {
+            return Err(EINVAL);
+        }
+        left -= len;
+    }
+    Ok(())
+}
+
 /// The inode flags `may_delete` looks at. `IS_SWAPFILE` refuses there just
 /// as `IS_IMMUTABLE` does.
 pub(crate) fn may_delete_flags(file: &dyn narf_filesystem::FileOps) -> u32 {
@@ -11396,6 +11468,13 @@ impl XattrTarget {
         }
     }
 
+    fn allow_utime(&self) -> u16 {
+        match self {
+            Self::File(file) => file.allow_utime(),
+            Self::Dir(dir) => dir.dir_allow_utime(),
+        }
+    }
+
     /// `(uid, gid, perms, is_dir)` — everything `xattr_permission` needs.
     fn meta(&self) -> (u32, u32, u16, bool) {
         match self {
@@ -11416,14 +11495,18 @@ impl XattrTarget {
     /// The filesystem's part of `notify_change` for a timestamp, with a
     /// positive errno. One that stores none keeps the lenient accept: the path
     /// was validated, and there is nothing to update.
-    fn set_times(
-        &self,
-        atime: Option<narf_filesystem::WallNs>,
-        mtime: Option<narf_filesystem::WallNs>,
-    ) -> Result<(), i64> {
+    fn set_times(&self, times: narf_filesystem::NewTimes) -> Result<(), i64> {
         let set = match self {
-            Self::File(file) => poll_blocking(file.set_times_async(atime, mtime)),
-            Self::Dir(dir) => poll_blocking(dir.set_dir_times_async(atime, mtime)),
+            Self::File(file) => {
+                // What was stored through a mapping before this moved mtime
+                // then (`file_update_time` in `page_mkwrite`), and must not
+                // when it is written back.
+                if times.mtime_ns.is_some() {
+                    crate::mapped_file::flush_file_for_read(file);
+                }
+                poll_blocking(file.set_new_times(times))
+            }
+            Self::Dir(dir) => poll_blocking(dir.set_new_dir_times(times)),
         };
         match set {
             Some(Ok(()) | Err(narf_filesystem::FsError::Unsupported)) => Ok(()),
@@ -12168,8 +12251,8 @@ fn xattr_remove_core(
 // scripts don't regress. tar -x, cp -p, and make's newer-than checks
 // are the consumers that need the real store.
 //
-// LINUX-GAP: that takes in FAT, FUSE and 9p, and devfs, sysfs and the other
-// kernel filesystems, which all keep the times they are given on Linux.
+// LINUX-GAP: that takes in devfs, sysfs and the other kernel filesystems, which
+// all keep the times they are given on Linux.
 
 /// Wall-clock now as ns since the epoch (the UTIME_NOW value).
 fn wall_now_ns() -> narf_filesystem::WallNs {
@@ -12187,20 +12270,22 @@ pub(crate) const UTIME_NOW: i64 = 0x3FFF_FFFF;
 pub(crate) const UTIME_OMIT: i64 = 0x3FFF_FFFE;
 
 /// What [`utimes_request`] makes of a [`UtimesSpec`].
-type UtimesRequest = (
-    Option<narf_filesystem::WallNs>,
-    Option<narf_filesystem::WallNs>,
-    bool,
-);
+type UtimesRequest = (narf_filesystem::NewTimes, bool);
 
-/// `fs/utimes.c::vfs_utimes`' reading of the times: `(atime, mtime,
-/// touch)`, with `None` for an omitted slot. `touch` is Linux's ATTR_TOUCH
+/// `fs/utimes.c::vfs_utimes`' reading of the times, and whether it is a
+/// `touch`. That is Linux's ATTR_TOUCH
 /// — times NULL, or both UTIME_NOW — which is the only form a non-owner
 /// with write permission may use. Returns a negative errno.
 fn utimes_request(times: UtimesSpec) -> Result<UtimesRequest, i64> {
     let now = wall_now_ns();
+    let touch = narf_filesystem::NewTimes {
+        atime_ns: Some(now),
+        mtime_ns: Some(now),
+        atime_now: true,
+        mtime_now: true,
+    };
     let Some(t) = times else {
-        return Ok((Some(now), Some(now), true));
+        return Ok((touch, true));
     };
     // `nsec_valid`: UTIME_NOW / UTIME_OMIT, or 0..=999_999_999.
     let nsec_valid = |n: i64| n == UTIME_NOW || n == UTIME_OMIT || (0..1_000_000_000).contains(&n);
@@ -12210,14 +12295,20 @@ fn utimes_request(times: UtimesSpec) -> Result<UtimesRequest, i64> {
     // "if (times && times[0].tv_nsec == UTIME_NOW && times[1].tv_nsec ==
     // UTIME_NOW) times = NULL;"
     if t[0].1 == UTIME_NOW && t[1].1 == UTIME_NOW {
-        return Ok((Some(now), Some(now), true));
+        return Ok((touch, true));
     }
     let slot = |(sec, nsec): (i64, i64)| match nsec {
         UTIME_OMIT => None,
         UTIME_NOW => Some(now),
         n => Some(narf_filesystem::wall_ns(sec, n as u32)),
     };
-    Ok((slot(t[0]), slot(t[1]), false))
+    let times = narf_filesystem::NewTimes {
+        atime_ns: slot(t[0]),
+        mtime_ns: slot(t[1]),
+        atime_now: t[0].1 == UTIME_NOW,
+        mtime_now: t[1].1 == UTIME_NOW,
+    };
+    Ok((times, false))
 }
 
 /// `fs/attr.c::may_setattr` + `setattr_prepare` for a timestamp change.
@@ -12251,7 +12342,13 @@ fn utimes_permission(target: &XattrTarget, touch: bool, task: u64) -> Result<(),
         if narf_filesystem::has_unmapped_id((uid, gid)) {
             return Err(-EOVERFLOW);
         }
-        return if forced || inode_owner_or_capable(task, uid, gid) {
+        // `fat_allow_set_time`: with `allow_utime`, those who do not own the
+        // file may do this as well.
+        let mut others = target.allow_utime();
+        if others != 0 && accessor_for_inode(task, uid, gid).in_group(gid) {
+            others >>= 3;
+        }
+        return if forced || inode_owner_or_capable(task, uid, gid) || others & 0o2 != 0 {
             Ok(())
         } else {
             Err(-EPERM)
@@ -12405,7 +12502,7 @@ pub(crate) fn do_utimes(
             return;
         }
     }
-    let (atime, mtime, touch) = match utimes_request(times) {
+    let (new_times, touch) = match utimes_request(times) {
         Ok(req) => req,
         Err(errno) => {
             ctx.set_return(SyscallReturn::ok(errno as u64));
@@ -12427,7 +12524,7 @@ pub(crate) fn do_utimes(
                 return;
             }
         }
-        if let Err(errno) = target.set_times(atime, mtime) {
+        if let Err(errno) = target.set_times(new_times) {
             ctx.set_return(errno_ret(errno));
             return;
         }
@@ -12464,7 +12561,7 @@ fn utimes_fd(
     ),
     times: UtimesSpec,
 ) {
-    let (atime, mtime, touch) = match utimes_request(times) {
+    let (new_times, touch) = match utimes_request(times) {
         Ok(req) => req,
         Err(errno) => {
             ctx.set_return(SyscallReturn::ok(errno as u64));
@@ -12483,7 +12580,7 @@ fn utimes_fd(
             return;
         }
     }
-    if let Err(errno) = target.set_times(atime, mtime) {
+    if let Err(errno) = target.set_times(new_times) {
         ctx.set_return(errno_ret(errno));
         return;
     }
@@ -14575,6 +14672,7 @@ fn transfer_iovecs_at(
         count
     };
     let start = off;
+    direct_io_check(endpoint, off, iovecs)?;
     let mut pending: alloc::vec::Vec<ImportedRwIovec> = alloc::vec::Vec::new();
     let mut staged = 0usize;
     'stage: for iovec in iovecs {
@@ -22456,7 +22554,7 @@ pub(crate) fn gid_from_user(task: u64, gid: u32) -> Option<u32> {
     }
 }
 
-fn uid_to_user(task: u64, uid: u32) -> u32 {
+pub(crate) fn uid_to_user(task: u64, uid: u32) -> u32 {
     #[cfg(feature = "container")]
     {
         crate::namespaces::current_user_ns(task)
@@ -23343,8 +23441,60 @@ fn served_dir(file: &dyn narf_filesystem::FileOps) -> Option<Arc<dyn narf_filesy
         .filter(|dir| dir.mode_check() != narf_filesystem::ModeCheck::Vfs)
 }
 
-/// `fuse_update_get_attr` ahead of a look at the attributes of a directory: the
-/// ones that it shows may have expired.
+/// What a stat asks for: `STATX_*` bits, and how up to date.
+#[derive(Copy, Clone)]
+struct StatRequest {
+    mask: u32,
+    sync: narf_filesystem::StatSync,
+}
+
+impl StatRequest {
+    /// As stat(2).
+    const STAT: Self = Self {
+        mask: narf_filesystem::STATX_BASIC_STATS,
+        sync: narf_filesystem::StatSync::AsStat,
+    };
+
+    /// As `flags` with the bits of `AT_STATX_SYNC_TYPE` say.
+    fn new(mask: u32, flags: u32) -> Self {
+        const AT_STATX_FORCE_SYNC: u32 = 0x2000;
+        const AT_STATX_DONT_SYNC: u32 = 0x4000;
+        let sync = if flags & AT_STATX_FORCE_SYNC != 0 {
+            narf_filesystem::StatSync::Force
+        } else if flags & AT_STATX_DONT_SYNC != 0 {
+            narf_filesystem::StatSync::Dont
+        } else {
+            narf_filesystem::StatSync::AsStat
+        };
+        Self { mask, sync }
+    }
+}
+
+/// `->getattr` as far as it asks a server what a file is now.
+fn update_attributes(
+    file: &dyn narf_filesystem::FileOps,
+    request: StatRequest,
+) -> Result<(), narf_filesystem::FsError> {
+    if !file.attrs_due(request.mask, request.sync) {
+        return Ok(());
+    }
+    poll_blocking(file.refresh_attrs()).unwrap_or(Err(narf_filesystem::FsError::Io(
+        narf_block::BlockError::IOError,
+    )))
+}
+
+/// `vfs_getattr` of an open file, ahead of a look at what it shows:
+/// `fuse_getattr` can refuse the caller, or fetch it. The error is a positive
+/// errno.
+fn getattr(file: &dyn narf_filesystem::FileOps, request: StatRequest) -> Result<(), i64> {
+    if !file.admits_caller() {
+        return Err(EACCES);
+    }
+    update_attributes(file, request).map_err(copy_fs_errno)
+}
+
+/// `fuse_update_get_attr` ahead of a look at the owners and the mode of a
+/// directory: the ones that it shows may have expired.
 fn update_dir_attributes(
     dir: &dyn narf_filesystem::DirOps,
 ) -> Result<(), narf_filesystem::FsError> {
@@ -23382,7 +23532,7 @@ fn dir_attr_permission(dir: &dyn narf_filesystem::DirOps) -> Result<(), i64> {
 fn fresh_attr_permission(file: &dyn narf_filesystem::FileOps) -> Result<(), i64> {
     match file.as_dir() {
         Some(dir) => dir_fresh_attr_permission(&*dir),
-        None => attr_permission(file),
+        None => getattr(file, StatRequest::STAT),
     }
 }
 

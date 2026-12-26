@@ -535,8 +535,8 @@ pub fn tun_set_iff(
     caller: &TunCaller<'_>,
 ) -> Result<(u64, String), i32> {
     let _rtnl = crate::rtnl::rtnl_lock();
-    if iface::lookup_in(caller.net_ns_id, name_template).is_some() {
-        return tun_attach(name_template, flags, caller);
+    if let Some(dev) = iface::dev_get_by_name(caller.net_ns_id, name_template) {
+        return tun_attach(&dev.name, flags, caller);
     }
     if !caller.net_admin {
         return Err(EPERM);
@@ -569,8 +569,7 @@ pub fn tun_set_iff(
         // Linux); the registry carries the zero address.
         TunKind::Tun => [0; 6],
     };
-    // `dev_get_valid_name`. NARF names are unique across namespaces: one that
-    // another namespace uses is taken (-EEXIST).
+    // `dev_get_valid_name`.
     let name =
         iface::try_register_with_context(caller.net_ns_id, template, mac, id, tun_xmit_ctx, 0)?;
     iface::set_send_info(&name, id, tun_hard_start_xmit);
@@ -602,7 +601,7 @@ pub fn tun_set_iff(
     }
     // `register_netdevice`: the device as it is once set up.
     netlink_route::rtmsg_ifinfo(caller.net_ns_id, &name, netlink_route::RTM_NEWLINK);
-    Ok((id, name))
+    Ok((id, String::from(&*iface::ifname_of(&name))))
 }
 
 /// The half of `tun_set_iff` for a device that exists, with `tun_attach`.
@@ -640,7 +639,13 @@ fn tun_attach(name: &str, flags: u16, caller: &TunCaller<'_>) -> Result<(u64, St
     let name = dev.name.clone();
     drop(g);
     update_carrier(id);
-    Ok((id, name))
+    Ok((id, String::from(&*iface::ifname_of(&name))))
+}
+
+/// The name that programs see of the device `id` (`TUNGETIFF`).
+pub fn tun_name(id: u64) -> Option<String> {
+    let name = DEVS.lock().iter().find(|d| d.id == id)?.name.clone();
+    Some(String::from(&*iface::ifname_of(&name)))
 }
 
 /// `netif_carrier_on` for a device with a file attached, `netif_carrier_off`

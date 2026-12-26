@@ -2552,7 +2552,8 @@ fn e2e_intel_gpu_module_registration() -> TestResult {
         .iter()
         .find(|m| m.name == "intel-gpu-module" && m.kind.matches(&device))
         .is_some_and(|m| {
-            let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+            let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
             matches!((m.probe)(device, cap), Err(ProbeError::NotForThisDriver))
                 && cap.check_live().is_err()
                 && __module_device_context_count_for_test(module.id.0) == 0
@@ -2693,7 +2694,8 @@ fn e2e_amdgpu_module_registration() -> TestResult {
         .iter()
         .find(|m| m.name == "amdgpu-module" && m.kind.matches(&device))
         .is_some_and(|m| {
-            let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+            let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
             matches!((m.probe)(device, cap), Err(ProbeError::NotForThisDriver))
                 && cap.check_live().is_err()
                 && __module_device_context_count_for_test(module.id.0) == 0

@@ -688,7 +688,7 @@ impl super::Owner {
     }
     pub(super) async fn service_phy_actions(
         &mut self,
-        policy: &mut impl FnMut() -> Result<narf_wireless::reg::RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<narf_wireless::reg::RegulatoryDomain, &'static str> + Send),
     ) -> Result<(), &'static str> {
         if self.power.phy.actions.is_empty() {
             return Ok(());

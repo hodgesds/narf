@@ -916,7 +916,8 @@ fn interface_attrs(wiphy: u32, iface: &dyn crate::WirelessNetIface, iftype: u32)
     if control.is_none() {
         push_attr(&mut attrs, NL80211_ATTR_IFINDEX, &ifindex.to_ne_bytes());
     }
-    named_attr(&mut attrs, NL80211_ATTR_IFNAME, &info.base_name);
+    let ifname = narf_net::iface::ifname_of(&info.base_name);
+    named_attr(&mut attrs, NL80211_ATTR_IFNAME, &ifname);
     push_attr(&mut attrs, NL80211_ATTR_IFTYPE, &iftype.to_ne_bytes());
     // nl80211_send_iface: NL80211_ATTR_WDEV = wdev_id(wdev) (u64).
     push_attr(
@@ -1998,8 +1999,9 @@ fn handle_in(command: u8, attrs: &[u8], dump: bool, namespace: u64) -> Result<Ve
                             &iface.get_wireless_info().base_name,
                         ) == Some(u32::from_ne_bytes(raw.try_into().unwrap_or([0; 4])))
                 }) || find_attr(attrs, NL80211_ATTR_IFNAME).is_some_and(|raw| {
+                    let key = iface.get_wireless_info().base_name;
                     raw.strip_suffix(&[0]).unwrap_or(raw)
-                        == iface.get_wireless_info().base_name.as_bytes()
+                        == narf_net::iface::ifname_of(&key).as_bytes()
                 })
             })
             .filter(|(_, iface)| {

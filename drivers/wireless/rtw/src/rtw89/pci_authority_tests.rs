@@ -24,7 +24,8 @@ fn smoke_rtw89_revoked_diagnostic_cannot_touch_pci() -> TestResult {
             cfg_phys: narf_memory::PhysAddr::new(0),
         },
     };
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     cap.revoke();
     // SAFETY: this test is the sole owner of its private diagnostic fixture;
     // current authority must reject before the deliberately unmapped config.

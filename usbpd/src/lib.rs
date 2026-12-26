@@ -34,6 +34,7 @@
 
 extern crate alloc;
 
+mod creator;
 pub mod extended;
 pub mod message;
 pub mod sop_prime;
@@ -55,5 +56,6 @@ impl CapType for UsbPd {
 
 /// Mint a USB-PD authority cap. TCB-only entry.
 pub fn bootstrap_usbpd_authority() -> Cap<UsbPd, Grant> {
-    Cap::<UsbPd, Grant>::bootstrap()
+    Cap::<UsbPd, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)")
 }

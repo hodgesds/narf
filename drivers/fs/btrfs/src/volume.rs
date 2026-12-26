@@ -673,8 +673,8 @@ struct LiveSubvol {
     flags: u64,
     /// Mounts currently rooted at this subvolume.
     mounts: usize,
-    /// The subvolume was deleted. Its blocks are free or somebody else's, so
-    /// what is still open in it has no tree to read or write any more.
+    /// The subvolume was deleted. Its tree stays until nothing holds it
+    /// ([`VolCore::begin_drop`]).
     dead: bool,
 }
 
@@ -853,11 +853,23 @@ fn note_bad_copy(bad: &mut u32, copy: usize) {
     }
 }
 
+/// What a read of a tree block or of data ends with when no copy is what it
+/// should be: `-EIO`, as `btrfs_read_extent_buffer` and `btrfs_check_read_bio`
+/// have it.
+pub(crate) const DAMAGED: FsError = FsError::Io(BlockError::IOError);
+
+/// Whether a walk that ended with `error` may have gone through blocks that a
+/// commit freed and somebody else wrote since: another walk, from the tree's
+/// current root, can go well.
+pub(crate) fn may_be_stale(error: FsError) -> bool {
+    error == FsError::InvalidData || error == DAMAGED
+}
+
 /// What became of the copies a verified read tried, for the error it reports
 /// when none served.
 ///
 /// A copy that was read but failed verification is corruption
-/// (`InvalidData`, which `with_root_retry!` re-reads from a moved root).
+/// ([`DAMAGED`], which `with_root_retry!` re-reads from a moved root).
 /// Copies that could not be read at all report the device's error, as
 /// `btrfs_read_extent_buffer` returns `-EIO`: a failed device is not a
 /// corrupt tree. A killed caller's abandoned wait ends the read at once with
@@ -889,7 +901,7 @@ impl CopyFailure {
     fn into_error(self) -> FsError {
         match (self.mismatched, self.read_error) {
             (false, Some(error)) => error,
-            _ => FsError::InvalidData,
+            _ => DAMAGED,
         }
     }
 }
@@ -929,6 +941,15 @@ struct ViewState {
     subvol_path: Option<String>,
 }
 
+/// What a mount that brings a filesystem up was asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Request {
+    Writable,
+    ReadOnly,
+    /// Read-only, and a pending log stays as it is (`rescue=nologreplay`).
+    KeepLog,
+}
+
 /// A mounted btrfs filesystem as one mount sees it: a subvolume root over the
 /// shared [`VolCore`].
 ///
@@ -964,9 +985,21 @@ impl<B: BlockDevice> core::ops::Deref for BtrfsVolume<B> {
 
 impl<B: BlockDevice> Drop for BtrfsVolume<B> {
     fn drop(&mut self) {
-        let id = self.view.lock().fs_tree_id;
-        if let Some(live) = self.core.state.lock().subvols.get_mut(&id) {
-            live.mounts = live.mounts.saturating_sub(1);
+        let (id, mounted) = {
+            let view = self.view.lock();
+            (view.fs_tree_id, view.root_inode.is_some())
+        };
+        let dead = match self.core.state.lock().subvols.get_mut(&id) {
+            Some(live) => {
+                live.mounts = live.mounts.saturating_sub(1);
+                live.dead
+            }
+            None => false,
+        };
+        // A mount kept a deleted subvolume; an internal view does not wake the
+        // reaper, which takes such views itself.
+        if dead && mounted {
+            self.core.wake_reaper();
         }
         // The last view of the core: nothing else can commit for it now.
         if Arc::strong_count(&self.core) == 1 {
@@ -1341,6 +1374,7 @@ impl<B: BlockDevice> VolCore<B> {
             live_size: core::sync::atomic::AtomicU64::new(inode.size),
             update_seq: core::sync::atomic::AtomicU64::new(0),
             content_lock: Mutex::new(()),
+            linkable: core::sync::atomic::AtomicBool::new(false),
         });
         // Replaces at most a dead entry whose anchor's `Drop` has not run
         // yet; that `Drop` then finds this anchor in place and leaves both
@@ -1406,6 +1440,10 @@ impl<B: BlockDevice> VolCore<B> {
     /// Orphans not yet evicted.
     pub(crate) fn orphan_count(&self) -> usize {
         self.orphans.lock().len()
+    }
+
+    pub(crate) fn has_dead_roots(&self) -> bool {
+        !self.inode_tables.lock().dead_roots.is_empty()
     }
 
     /// One orphan evicted whole.
@@ -1595,6 +1633,9 @@ pub(crate) struct MmapAnchor {
     /// run between its steps; this keeps every other content change of the
     /// same inode out until it is done.
     pub(crate) content_lock: Mutex<()>,
+    /// The inode never had a name and may get one (Linux `I_LINKABLE`): it was
+    /// made by `O_TMPFILE` without `O_EXCL`.
+    pub(crate) linkable: core::sync::atomic::AtomicBool,
 }
 
 impl MmapAnchor {
@@ -1635,7 +1676,9 @@ impl Drop for MmapAnchor {
         // The last reference to an unlinked inode: queue its delayed iput
         // and wake the reaper (Linux `btrfs_add_delayed_iput` waking the
         // cleaner kthread).
-        let waker = if unlinked {
+        // The last reference to an inode of a deleted subvolume may be what
+        // its tree was kept for.
+        let waker = if unlinked || tables.dead_roots.contains_key(&self.tree) {
             tables.reap_wanted = true;
             tables.reap_waker.take()
         } else {
@@ -1697,6 +1740,9 @@ pub(crate) struct InodeTables {
     reap_wanted: bool,
     /// The reaper, asleep until then.
     reap_waker: Option<core::task::Waker>,
+    /// The deleted subvolumes whose trees are still there, and whether the
+    /// tree is being dropped: from then on nothing may take hold of it.
+    dead_roots: BTreeMap<u64, bool>,
 }
 
 /// Content-generation counters for one filesystem instance, backing
@@ -3419,8 +3465,8 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     }
 
     /// The checks a node read applies (`btrfs_validate_extent_buffer`): its
-    /// recorded bytenr, its checksum when the mount verifies them, and its
-    /// structure ([`btree::check_node`]).
+    /// recorded bytenr, its checksum when the mount verifies them, and what it
+    /// holds ([`crate::tree_checker::check_block`]).
     fn node_verifies_as_read(&self, logical: u64, buf: &[u8]) -> Result<bool, FsError> {
         if format::le64(buf, 48)? != logical {
             return Ok(false);
@@ -3431,11 +3477,16 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                 &buf[format::CSUM_SIZE..],
                 &buf[..format::CSUM_SIZE],
             )?;
-        Ok(intact && btree::check_node(buf, self.sectorsize).is_ok())
+        Ok(intact && crate::tree_checker::check_block(buf, &self.check_limits()).is_ok())
     }
 
-    /// A tree block's own checks: the bytenr it records, its checksum and its
-    /// structure.
+    /// What [`crate::tree_checker`] goes by on this filesystem.
+    fn check_limits(&self) -> crate::tree_checker::Limits {
+        crate::tree_checker::Limits::of(&self.state.lock().superblock)
+    }
+
+    /// A tree block's own checks: the bytenr it records, its checksum and what
+    /// it holds.
     fn node_verifies(&self, logical: u64, buf: &[u8]) -> bool {
         format::le64(buf, 48).ok() == Some(logical)
             && crate::checksum::verify(
@@ -3444,7 +3495,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                 &buf[..format::CSUM_SIZE],
             )
             .unwrap_or(false)
-            && btree::check_node(buf, self.sectorsize).is_ok()
+            && crate::tree_checker::check_block(buf, &self.check_limits()).is_ok()
     }
 
     /// [`Self::read_physical_on`] that a fatal signal does not end, for a
@@ -3581,7 +3632,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         // cache. A block that is genuinely bad fails every attempt.
         // Only a copy that failed verification is worth reading again; a
         // killed caller's abandoned wait ends the read at once.
-        let mut last = FsError::InvalidData;
+        let mut last = DAMAGED;
         for _ in 0..3 {
             match self.read_node_attempt(logical, expect).await {
                 Ok(node) => {
@@ -3743,7 +3794,9 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                 let (id, root, level, flags) = match sel {
                     Subvol::Id(n) => {
                         let (bytenr, level, flags) =
-                            boxed!(crate::roots::find_root_with_flags(self, root_tree, *n)).await?;
+                            boxed!(crate::roots::find_live_root(self, root_tree, *n))
+                                .await?
+                                .ok_or(FsError::NotFound)?;
                         (*n, bytenr, level, flags)
                     }
                     Subvol::Name(path) => boxed!(self.resolve_subvol_path(root_tree, path)).await?,
@@ -3764,8 +3817,10 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             }
             .await;
             match resolved {
-                Err(FsError::InvalidData)
-                    if attempt < 4 && self.root_tree_root().0 != root_tree =>
+                Err(error)
+                    if attempt < 4
+                        && may_be_stale(error)
+                        && self.root_tree_root().0 != root_tree =>
                 {
                     attempt += 1;
                 }
@@ -3777,6 +3832,10 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             let mut view = self.view.lock();
             view.root_inode = Some(root_inode);
             view.subvol_path = path.filter(|path| path != "/");
+        }
+        // Deleted since its root item was read.
+        if self.subvol_is_dead(subvol_id) {
+            return Err(FsError::NotFound);
         }
         Ok(())
     }
@@ -3861,7 +3920,9 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                 format::ROOT_ITEM_KEY => {
                     let subvol_id = entry.location.objectid;
                     let (bytenr, level, flags) =
-                        crate::roots::find_root_with_flags(self, root_tree, subvol_id).await?;
+                        crate::roots::find_live_root(self, root_tree, subvol_id)
+                            .await?
+                            .ok_or(FsError::NotFound)?;
                     if components.peek().is_none() {
                         return Ok((subvol_id, bytenr, level, flags));
                     }
@@ -3908,7 +3969,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             input,
             domain,
             verify_checksums,
-            false
+            Request::Writable
         ))
         .await
     }
@@ -3925,7 +3986,24 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             input,
             domain,
             verify_checksums,
-            true
+            Request::KeepLog
+        ))
+        .await
+    }
+
+    /// [`Self::mount_devices_opts`] for a mount asked for read-only. A pending
+    /// fsync log tree is replayed first, which writes, as Linux replays it; on
+    /// members that take no writes the mount fails.
+    pub(crate) async fn mount_devices_ro_replaying(
+        input: Vec<Arc<B>>,
+        domain: DomainId,
+        verify_checksums: bool,
+    ) -> Result<Arc<Self>, FsError> {
+        boxed!(Self::mount_devices_with(
+            input,
+            domain,
+            verify_checksums,
+            Request::ReadOnly
         ))
         .await
     }
@@ -4195,7 +4273,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         const LAST: BtrfsKey =
             BtrfsKey::new(format::DEV_ITEMS_OBJECTID, format::DEV_ITEM_KEY, u64::MAX);
         let superblock = &scanned[authority].2;
-        let chunk_map = ChunkMap::seed_from_sys_array(&superblock.sys_chunk_array)?;
+        let chunk_map = ChunkMap::seed_from_superblock(superblock)?;
         let root = Self::read_system_node(
             scanned,
             authority,
@@ -4275,6 +4353,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     ) -> Result<Vec<u8>, FsError> {
         let superblock = &scanned[authority].2;
         let stripes = chunk_map.map_logical_stripes(logical)?;
+        let limits = crate::tree_checker::Limits::of(superblock);
         let mut node = vec![0u8; superblock.nodesize as usize];
         let mut order: Vec<usize> = (0..scanned.len()).collect();
         order.swap(0, authority);
@@ -4307,21 +4386,22 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                 if intact
                     && format::le64(&node, format::SUPERBLOCK_BYTENR_OFFSET) == Ok(logical)
                     && format::le64(&node, 80) == Ok(generation)
-                    && btree::check_node(&node, superblock.sectorsize).is_ok()
+                    && crate::tree_checker::check_block(&node, &limits).is_ok()
                 {
                     return Ok(node);
                 }
             }
         }
-        Err(FsError::InvalidData)
+        Err(DAMAGED)
     }
 
     async fn mount_devices_with(
         input: Vec<Arc<B>>,
         domain: DomainId,
         verify_checksums: bool,
-        read_only_requested: bool,
+        request: Request,
     ) -> Result<Arc<Self>, FsError> {
+        let read_only_requested = request != Request::Writable;
         let source_device = input.first().cloned().ok_or(FsError::NotFound)?;
         let mut scanned = Vec::new();
         for (index, device) in input.into_iter().enumerate() {
@@ -4450,7 +4530,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         }
 
         // Seed the chunk map so the chunk tree is reachable by logical address.
-        let seed = ChunkMap::seed_from_sys_array(&superblock.sys_chunk_array)?;
+        let seed = ChunkMap::seed_from_superblock(&superblock)?;
         seed.map_logical(superblock.chunk_root)?;
 
         let node_cache = Arc::new(IrqSafeSpinLock::new(NodeCache::new(node_cache_budget())));
@@ -4461,6 +4541,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                 generations: CacheGenerations::new(),
                 reap_wanted: false,
                 reap_waker: None,
+                dead_roots: BTreeMap::new(),
             })),
             reaper_on: core::sync::atomic::AtomicBool::new(cfg!(not(feature = "kernel-test"))),
             orphans: IrqSafeSpinLock::new(BTreeSet::new()),
@@ -4556,7 +4637,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
 
         // Complete the chunk map and locate the FS tree now that the volume can
         // read nodes.
-        boxed!(volume.finish_mount()).await?;
+        boxed!(volume.finish_mount(request)).await?;
         if !volume.core_read_only() {
             volume.start_commit_timer();
         }
@@ -4624,7 +4705,8 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         }
     }
 
-    /// Whether subvolume `id` was deleted since the filesystem was mounted.
+    /// Whether subvolume `id` is deleted. Its id is not given to another
+    /// ([`VolCore::take_subvol_id`]), so the mark stays.
     pub(crate) fn subvol_is_dead(&self, id: u64) -> bool {
         self.state
             .lock()
@@ -4633,22 +4715,87 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             .is_some_and(|live| live.dead)
     }
 
-    /// Subvolume `id` was deleted. No other gets its id
-    /// ([`VolCore::take_subvol_id`]), so the mark stays. A write that is waiting
-    /// for the running operation to end finds the tree read-only.
-    pub(crate) fn note_subvol_deleted(&self, id: u64) {
-        let mut g = self.state.lock();
-        // Also where nobody tracks it yet: a lookup under way may have read its
-        // root item already.
-        let live = g.subvols.entry(id).or_insert(LiveSubvol {
-            root: 0,
-            level: 0,
-            flags: 0,
-            mounts: 0,
-            dead: true,
-        });
-        live.dead = true;
-        live.flags |= format::ROOT_SUBVOL_RDONLY;
+    /// Subvolume `id` is deleted (`btrfs_add_dead_root`), with the root, level
+    /// and flags of its root item. Whoever has it open goes on with the tree as
+    /// they have it.
+    pub(crate) fn note_subvol_deleted(&self, id: u64, (root, level): (u64, u8), flags: u64) {
+        // One found at mount too: its root item goes with the drop, its mark
+        // here does not.
+        self.retire_subvol_id(id);
+        {
+            let mut g = self.state.lock();
+            // Also where nobody tracks it yet: a lookup under way may have
+            // read its root item already.
+            let live = g.subvols.entry(id).or_insert(LiveSubvol {
+                root,
+                level,
+                flags,
+                mounts: 0,
+                dead: true,
+            });
+            live.dead = true;
+            live.flags = flags;
+        }
+        self.inode_tables.lock().dead_roots.entry(id).or_default();
+        self.wake_reaper();
+    }
+
+    /// The deleted subvolumes whose trees are still there.
+    pub(crate) fn dead_roots(&self) -> Vec<u64> {
+        self.inode_tables
+            .lock()
+            .dead_roots
+            .keys()
+            .copied()
+            .collect()
+    }
+
+    /// Whether the tree of the deleted subvolume `id` is being dropped, or is
+    /// gone.
+    pub(crate) fn subvol_is_dropped(&self, id: u64) -> bool {
+        self.subvol_is_dead(id)
+            && self
+                .inode_tables
+                .lock()
+                .dead_roots
+                .get(&id)
+                .is_none_or(|dropping| *dropping)
+    }
+
+    /// Take the deleted subvolume `id` for dropping its tree, unless something
+    /// holds it: a mount rooted in it, or an inode of it that is open or
+    /// mapped. The mark comes first: whoever takes hold of the subvolume does
+    /// so and then looks at the mark ([`Self::subvol_is_dropped`]), so one of
+    /// the two sees the other.
+    pub(crate) fn begin_drop(&self, id: u64) -> bool {
+        if let Some(dropping) = self.inode_tables.lock().dead_roots.get_mut(&id) {
+            if *dropping {
+                return true;
+            }
+            *dropping = true;
+        } else {
+            return false;
+        }
+        let mounted = self.subvol_mount_count(id) != 0;
+        let mut tables = self.inode_tables.lock();
+        let held = mounted
+            || tables
+                .anchors
+                .range((id, 0)..=(id, u64::MAX))
+                .any(|(_, inode)| inode.strong_count() != 0);
+        if held {
+            tables.dead_roots.insert(id, false);
+            return false;
+        }
+        drop(tables);
+        // Its unlinked inodes go with the tree.
+        self.prune_cache_generations(id);
+        true
+    }
+
+    /// The tree of the deleted subvolume `id` is dropped.
+    pub(crate) fn forget_dead_root(&self, id: u64) {
+        self.inode_tables.lock().dead_roots.remove(&id);
     }
 
     /// On-disk root-item flags of tracked subvolume `id`.
@@ -5065,8 +5212,8 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// any mount of a read-only superblock asks for rw. Refused when a member
     /// device itself refuses writes, the filesystem is degraded, or the
     /// superblock carries a compat_ro feature the writer does not maintain.
-    /// A pending tree-log CAN exist here — a read-only mount leaves an
-    /// unreplayed log in place — and only a writable mount replays it, so the
+    /// A pending tree-log CAN exist here — a `rescue=nologreplay` mount leaves
+    /// it in place — and only a new mount replays it, so the
     /// flip then fails with `InvalidData` (EINVAL), as `btrfs_remount_rw`'s
     /// does ("mount required to replay tree-log, cannot remount read-write").
     pub(crate) fn make_writable(self: &Arc<Self>) -> Result<(), FsError> {
@@ -5101,6 +5248,41 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         Ok(())
     }
 
+    /// Say that the mount fails because the log was not replayed, and why.
+    fn log_not_replayed(&self, error: FsError) -> FsError {
+        let sb = self.superblock();
+        let profile = crate::rw_gate::active_profile();
+        crate::rw_gate::report_unreplayed_log(&sb.fsid, profile, sb.log_root, error);
+        error
+    }
+
+    /// A pending log is replayed whatever kind of mount was asked for
+    /// (`btrfs_replay_log`), so the filesystem has to take writes until that
+    /// is done: with a member that takes none the mount fails, with EIO as
+    /// "log replay required on RO media", or with EROFS where the mount was to
+    /// be read-write, as opening the device for it does.
+    fn open_for_replay(&self, request: Request) -> Result<(), FsError> {
+        use core::sync::atomic::Ordering;
+        let guarded = self
+            .devices
+            .lock()
+            .values()
+            .any(|member| member.device.is_read_only());
+        if guarded {
+            return Err(self.log_not_replayed(if request == Request::Writable {
+                FsError::ReadOnly
+            } else {
+                FsError::Io(narf_block::BlockError::IOError)
+            }));
+        }
+        if self.degraded || self.superblock().compat_ro_unwritable() != 0 {
+            return Err(self.log_not_replayed(FsError::Unsupported));
+        }
+        self.read_only.store(false, Ordering::Release);
+        self.view_read_only.store(false, Ordering::Release);
+        Ok(())
+    }
+
     /// Run [`crate::rw_gate`] once per core and remember the verdict. A
     /// writable core that is refused turns read-only (logged); a read-only
     /// one keeps the verdict for [`Self::make_writable`].
@@ -5113,9 +5295,8 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     async fn apply_rw_gate(&self) -> Result<(), FsError> {
         let profile = crate::rw_gate::active_profile();
         let sb = self.superblock();
-        // A pending log is grounds for refusal only when its replay is not
-        // implemented in full here (`write::log_replay::replayable`): one
-        // this driver wrote is replayed, as Linux replays its own at mount.
+        // A pending log is grounds for refusal only when it is broken
+        // (`write::log_replay::replayable`): any other is replayed.
         let mut gate_sb = sb.clone();
         let mut log_error = None;
         if gate_sb.log_root != 0 && !self.core_read_only() {
@@ -5214,7 +5395,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
 
     /// Walk the chunk tree to complete the logical→physical map, then read the
     /// root tree to find the default FS tree. Requires the b-tree engine.
-    async fn finish_mount(self: &Arc<Self>) -> Result<(), FsError> {
+    async fn finish_mount(self: &Arc<Self>, request: Request) -> Result<(), FsError> {
         let (chunk_root, root_tree, root_level) = {
             let g = self.state.lock();
             (
@@ -5266,6 +5447,12 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         //     this core read-only for its lifetime, and later read-write
         //     mounts of it are refused; a log that cannot be replayed fails
         //     the mount.
+        let sb = self.superblock();
+        let read_only = (self.core_read_only(), self.view_read_only());
+        let replay = sb.log_root != 0 && request != Request::KeepLog;
+        if replay {
+            self.open_for_replay(request)?;
+        }
         boxed!(self.apply_rw_gate()).await?;
 
         // 2. Find the FS_TREE root item (5, ROOT_ITEM, *) in the root tree and
@@ -5281,41 +5468,34 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         // 2b. Replay a pending fsync tree-log (crash recovery) before anything
         //     reads the fs tree. The replay commits into the fs tree and publishes
         //     the recovered roots via `commit_roots`, so later steps see them.
-        let sb = self.superblock();
-        let log_failed = |error: FsError| {
-            let profile = crate::rw_gate::active_profile();
-            crate::rw_gate::report_unreplayed_log(&sb.fsid, profile, sb.log_root, error);
-            error
-        };
-        if sb.log_root != 0 && !self.supports_writes() {
-            // Replay mutates the fs tree and superblock, so it is permitted
-            // only when the core is writable. One that was to be written and
-            // cannot be (a member is missing) fails the mount like any other
-            // log that is not replayed.
-            if !self.core_read_only() {
-                return Err(log_failed(FsError::Unsupported));
+        if replay {
+            if self.core_read_only() {
+                // The gate refused the filesystem for something else: what
+                // cannot be written is not replayed, and does not mount.
+                return Err(self.log_not_replayed(FsError::Unsupported));
             }
-            // A read-only core mounts the committed trees and leaves the log
-            // alone (Linux `rescue=nologreplay`): the state as of the last
-            // full commit, consistent but without the fsyncs made since, and
-            // the log still there for the next writable mount (Linux's or
-            // NARF's) to replay. Refusing instead would leave a root that
-            // went down uncleanly unbootable read-only, the mode meant to be
-            // safe on it. `make_writable` and the rw gate keep refusing
-            // writes while the log exists.
+            boxed!(crate::write::log_replay::replay_log(self))
+                .await
+                .map_err(|error| self.log_not_replayed(error))?;
+            // Read-only again, if that is what was asked for.
+            use core::sync::atomic::Ordering;
+            self.read_only.store(read_only.0, Ordering::Release);
+            self.view_read_only.store(read_only.1, Ordering::Release);
+        } else if sb.log_root != 0 {
+            // `rescue=nologreplay`: the state as of the last full commit,
+            // consistent but without the fsyncs made since, and the log still
+            // there for the next mount to replay. `make_writable` and the rw
+            // gate keep refusing writes while the log exists.
             use core::fmt::Write as _;
             let _ = writeln!(
                 narf_console::Writer,
                 "btrfs: WARNING: unreplayed fsync log (log_root {:#x}); read-only mount \
                  without replay: files fsynced after the last commit show their \
-                 committed state until a read-write mount replays the log",
+                 committed state until a mount replays the log",
                 sb.log_root
             );
             return boxed!(self.select_default_root()).await;
         }
-        boxed!(crate::write::log_replay::replay_log(self))
-            .await
-            .map_err(log_failed)?;
         boxed!(self.select_default_root()).await?;
         boxed!(self.recover_orphans()).await
     }
@@ -5331,8 +5511,10 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         loop {
             let (root_tree, _) = self.root_tree_root();
             match boxed!(self.select_default_root_from(root_tree)).await {
-                Err(FsError::InvalidData)
-                    if attempt < 4 && self.root_tree_root().0 != root_tree =>
+                Err(error)
+                    if attempt < 4
+                        && may_be_stale(error)
+                        && self.root_tree_root().0 != root_tree =>
                 {
                     attempt += 1;
                 }
@@ -5554,6 +5736,19 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         };
         if refused {
             return Err(FsError::ReadOnly);
+        }
+        // `btree_csum_one_bio`: a block that no reader would take is not
+        // written, and the transaction it belongs to does not commit.
+        let limits = self.check_limits();
+        for &(logical, buf) in nodes {
+            if let Err(reason) = crate::tree_checker::check_block(buf, &limits) {
+                use core::fmt::Write as _;
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "btrfs: tree block {logical:#x} is not written: {reason}"
+                );
+                return Err(FsError::InvalidData);
+            }
         }
         // Nodes a frozen commit holds dirty in the cache: readers keep
         // finding them there through the write, and the write makes them

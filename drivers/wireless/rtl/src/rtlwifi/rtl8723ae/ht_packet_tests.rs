@@ -116,7 +116,7 @@ fn fixture(ht: bool) -> Result<PacketFixture, &'static str> {
     } else {
         record(&binding)
     };
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let program = Arc::new(
         StationProgram::parse(binding, &bytes, Some([1; 32]), cap)
             .map_err(|_| "AE actual NASR parser")?,

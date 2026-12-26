@@ -16,7 +16,9 @@ fn smoke_rtl8188ee_sgi20_peer_direction_native_txd_and_ra_mask() -> TestResult {
                         elements[2] |= 0x20;
                     }
                     h.peer.lock().ht = Some(elements);
-                    let fallback = narf_capabilities::Cap::bootstrap();
+                    let fallback =
+                        narf_capabilities::Cap::bootstrap_with(&crate::creator::creator())
+                            .expect("creator-gated mint (#1538)");
                     *h.env.fallback.lock() = Some((fallback, h.firmware.identity().unwrap(), true));
                     ht_join(&h)?;
                     if h.device.fallback_for_test() != Some(true) {

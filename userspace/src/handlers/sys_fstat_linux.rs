@@ -38,7 +38,7 @@ pub(crate) fn sys_fstat_linux(ctx: &mut dyn TrapContext) {
     let ops = fd::with_table(task, |t| t.get(fd).map(|e| e.ops.clone()));
     // `vfs_getattr`: `fuse_getattr` can refuse even on an open file.
     if let Some(Some(ops)) = &ops {
-        if let Err(errno) = attr_permission(&**ops) {
+        if let Err(errno) = getattr(&**ops, StatRequest::STAT) {
             ctx.set_return(errno_ret(errno));
             return;
         }

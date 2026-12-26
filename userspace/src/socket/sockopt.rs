@@ -456,13 +456,13 @@ fn multicast_groups<G: Ord + Copy>(
         .filter(|((owner, _, _), _)| *owner == ns)
         .map(|(&(_, index, group), &users)| ((index, group), users))
         .collect();
-    let mut devices: BTreeMap<u32, String> = narf_net::iface::snapshot_all_in(ns)
+    let mut devices: BTreeMap<u32, Arc<str>> = narf_net::iface::snapshot_all_in(ns)
         .into_iter()
-        .map(|iface| (iface.ifindex, iface.name))
+        .map(|iface| (iface.ifindex, iface.ifname))
         .collect();
-    devices
-        .entry(LOOPBACK_IFINDEX)
-        .or_insert_with(|| String::from("lo"));
+    if let Some(lo) = ifindex_ifname(ns, LOOPBACK_IFINDEX) {
+        devices.insert(LOOPBACK_IFINDEX, lo);
+    }
     for &index in devices.keys() {
         for &group in implicit {
             *groups.entry((index, group)).or_default() += 1;
@@ -471,7 +471,7 @@ fn multicast_groups<G: Ord + Copy>(
     groups
         .into_iter()
         .filter_map(|((index, group), users)| {
-            Some((index, devices.get(&index)?.clone(), group, users))
+            Some((index, String::from(&**devices.get(&index)?), group, users))
         })
         .collect()
 }
@@ -584,7 +584,25 @@ pub(super) fn ifindex_exists(ns: u64, ifindex: u32) -> bool {
             .any(|i| narf_net::iface::ifindex_of(&i.name) == Some(ifindex))
 }
 
-/// The device name for `ifindex` (`netdev_get_name`).
+/// The device that programs in `ns` call `name` (`dev_get_by_name_rcu`). The
+/// loopback device is there before it is registered.
+pub(super) fn ifindex_by_ifname(ns: u64, name: &str) -> Option<u32> {
+    if let Some(dev) = narf_net::iface::dev_get_by_name(ns, name) {
+        return Some(dev.ifindex);
+    }
+    let early = || narf_net::iface::by_index_in(ns, LOOPBACK_IFINDEX).is_none();
+    (name == "lo" && early()).then_some(LOOPBACK_IFINDEX)
+}
+
+/// The name that programs in `ns` see for device `ifindex` (`netdev_get_name`).
+pub(super) fn ifindex_ifname(ns: u64, ifindex: u32) -> Option<Arc<str>> {
+    match narf_net::iface::by_index_in(ns, ifindex) {
+        Some(dev) => Some(dev.ifname),
+        None => (ifindex == LOOPBACK_IFINDEX).then(|| Arc::from("lo")),
+    }
+}
+
+/// The kernel's own name of device `ifindex`.
 pub(super) fn ifindex_name(ns: u64, ifindex: u32) -> Option<String> {
     if ifindex == LOOPBACK_IFINDEX {
         return Some(String::from("lo"));

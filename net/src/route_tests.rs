@@ -11,10 +11,10 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use crate::ipv4::Ipv4Addr;
 use crate::prefix_trie::PrefixTrie;
 use crate::route::{
-    alias_list_in, carrier_changed, fib_rule_add, held_in, lookup_raw, only_through_gateway_in,
-    remove_namespace, route_add, route_delete_in, route_delete_matching_in, route_list_in,
-    route_lookup_marked_in, route_lookup_raw_in, snapshot_in, table_exists_in, table_insert,
-    FibAlias, FibRule, Flow4, Ipv4Net, Route, RouteMatch, Scope, RTPROT_KERNEL, TABLE_DEFAULT,
+    alias_list_in, carrier_changed, held_in, lookup_raw, only_through_gateway_in, remove_namespace,
+    route_add, route_delete_in, route_delete_matching_in, route_list_in, route_lookup_marked_in,
+    route_lookup_raw_in, snapshot_in, table_exists_in, table_insert, with_rules, FibAlias, FibRule,
+    Flow4, Ipv4Net, Route, RouteMatch, Scope, SocketFlow, RTPROT_KERNEL, TABLE_DEFAULT,
     TABLE_LOCAL, TABLE_MAIN,
 };
 
@@ -122,7 +122,7 @@ fn prefix_trie_agrees_with_a_list() -> TestResult {
 }
 kernel_test_in!("net/route", prefix_trie_agrees_with_a_list);
 
-fn route(net_ns_id: u64, addr: [u8; 4], prefix_len: u8, table: u8, metric: u32) -> Route {
+fn route(net_ns_id: u64, addr: [u8; 4], prefix_len: u8, table: u32, metric: u32) -> Route {
     Route {
         net_ns_id,
         dst: Ipv4Net {
@@ -131,7 +131,7 @@ fn route(net_ns_id: u64, addr: [u8; 4], prefix_len: u8, table: u8, metric: u32) 
         },
         gateway: None,
         iface: String::from("fibtest0"),
-        src_hint: Some(Ipv4Addr([192, 0, 2, table])),
+        src_hint: Some(Ipv4Addr([192, 0, 2, table as u8])),
         metric,
         scope: Scope::Link,
         table,
@@ -192,19 +192,22 @@ kernel_test_in!("net/route", many_routes_are_found_as_in_a_list);
 /// destination leaves it to the next, and one no rule names is not read.
 fn the_rules_order_the_tables() -> TestResult {
     const NS: u64 = 0x5eed_0007_0000_0011;
-    const FIRST: u8 = 100;
-    const SECOND: u8 = 101;
+    const FIRST: u32 = 100;
+    const SECOND: u32 = 101;
     let ip = Ipv4Addr([198, 51, 100, 9]);
-    let table = |mark| route_lookup_marked_in(NS, ip, mark).map(|r| r.src.0[3]);
+    let table = |mark| route_lookup_marked_in(NS, ip, mark).map(|r| u32::from(r.src.0[3]));
     let run = || {
         for (priority, mark, table) in [(200, 7, SECOND), (100, 7, FIRST), (50, 8, TABLE_DEFAULT)] {
-            fib_rule_add(FibRule {
-                net_ns_id: NS,
-                priority,
+            let rule = FibRule {
                 mark,
                 mask: u32::MAX,
                 table,
-            });
+                ..FibRule::default()
+            };
+            with_rules(NS, |rules| {
+                rules.insert(rule, Some(priority), true, &mut None)
+            })
+            .map_err(|_| "a rule was refused")?;
         }
         route_add(route(NS, [198, 51, 100, 0], 24, SECOND, 0));
         if table(0).is_some() || route_lookup_raw_in(NS, ip).is_some() {
@@ -364,7 +367,7 @@ fn type_of_service_and_scope_choose_a_route() -> TestResult {
         via.scope = Scope::Universe;
         let dst = via.dst;
         route_add(via);
-        if !only_through_gateway_in(NS, ip) || metric(0, true).is_some() {
+        if !only_through_gateway_in(NS, ip, &SocketFlow::default()) || metric(0, true).is_some() {
             return Err("a route through a gateway served a sender that wants none");
         }
         route_add(route(NS, [198, 51, 0, 0], 16, TABLE_MAIN, 2));
@@ -380,7 +383,7 @@ fn type_of_service_and_scope_choose_a_route() -> TestResult {
         if metric(TOS | 0xe3, false) != Some(9) || metric(0x08, false) != Some(1) {
             return Err("the type of service was not compared by its own bits");
         }
-        if metric(0, true) != Some(2) || only_through_gateway_in(NS, ip) {
+        if metric(0, true) != Some(2) || only_through_gateway_in(NS, ip, &SocketFlow::default()) {
             return Err("a shorter prefix on the link was not taken");
         }
         if alias_list_in(NS).iter().map(|a| a.tos).ne([0, TOS, 0]) {

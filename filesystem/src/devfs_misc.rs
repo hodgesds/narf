@@ -295,6 +295,8 @@ pub struct TunHooks {
     pub set_iff: TunSetIffFn,
     /// The attached file is closed.
     pub detach: fn(u64),
+    /// The name that the device has now; `None` when it is gone.
+    pub name: fn(u64) -> Option<alloc::string::String>,
     /// `tun_read(id, buf) -> bytes or errno` (EAGAIN when empty).
     pub read: fn(u64, &mut [u8]) -> Result<usize, i32>,
     /// `tun_write(id, packet) -> bytes or errno`.
@@ -360,8 +362,8 @@ pub struct DevTun {
     /// (`sock_net(&tfile->sk)`), which its devices belong to. The file keeps
     /// it. `None` for the node, which no one has opened.
     net: Option<alloc::sync::Arc<dyn crate::NetNs>>,
-    /// The device `TUNSETIFF` attached the file to: its id and name.
-    attached: narf_lib::sync::IrqSafeSpinLock<Option<(u64, alloc::string::String)>>,
+    /// The id of the device `TUNSETIFF` attached the file to.
+    attached: narf_lib::sync::IrqSafeSpinLock<Option<u64>>,
 }
 
 impl DevTun {
@@ -374,11 +376,8 @@ impl DevTun {
 
     /// The id of the attached device; -EBADFD without one.
     fn device(&self) -> Result<u64, FsError> {
-        self.attached
-            .lock()
-            .as_ref()
-            .map(|(id, _)| *id)
-            .ok_or(FsError::BadFileState)
+        let attached = *self.attached.lock();
+        attached.ok_or(FsError::BadFileState)
     }
 
     /// `TUNSETIFF`, with the ifreq it reports back.
@@ -411,7 +410,7 @@ impl DevTun {
             let mut attached = self.attached.lock();
             let taken = attached.is_some();
             if !taken {
-                *attached = Some((id, name));
+                *attached = Some(id);
             }
             taken
         };
@@ -435,7 +434,7 @@ impl Drop for DevTun {
     /// `tun_chr_close`.
     fn drop(&mut self) {
         let attached = self.attached.lock().take();
-        if let (Some((id, _)), Ok(hooks)) = (attached, tun_hooks()) {
+        if let (Some(id), Ok(hooks)) = (attached, tun_hooks()) {
             (hooks.detach)(id);
         }
     }
@@ -523,8 +522,8 @@ impl FileOps for DevTun {
                     let mut ifr = [0u8; 40];
                     context.read(arg, &mut ifr)?;
                     if cmd == TUNGETIFF {
-                        let attached = self.attached.lock().clone();
-                        let (_, name) = attached.ok_or(FsError::BadFileState)?;
+                        let id = self.device()?;
+                        let name = (tun_hooks()?.name)(id).ok_or(FsError::BadFileState)?;
                         put_ifr_name(&mut ifr, &name);
                     } else {
                         self.set_iff(&mut ifr, context)?;

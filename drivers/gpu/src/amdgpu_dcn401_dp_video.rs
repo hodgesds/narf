@@ -100,6 +100,7 @@ impl<I: Io> Engine<I> {
             live,
         )
     }
+    #[inline(never)]
     fn dp_video_verify_source(
         &mut self,
         w: Work,

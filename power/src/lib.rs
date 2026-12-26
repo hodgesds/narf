@@ -44,6 +44,7 @@ pub mod cpufreq_drivers;
 pub mod cpufreq_module_packaging;
 pub mod cpufreq_pss_fallback;
 pub mod cpufreq_scmi_admission;
+mod creator;
 pub mod devfreq;
 pub mod device_pm;
 pub mod driver_pm;
@@ -1013,27 +1014,32 @@ impl DeviceRuntimePm for NoopDev {
 /// this once at boot and hands the result to whichever subsystem is
 /// allowed to drive power policy.
 pub fn bootstrap_power_authority() -> Cap<Power, Grant> {
-    Cap::<Power, Grant>::bootstrap()
+    Cap::<Power, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)")
 }
 
 /// Mint a `Cap<Governor, Grant>`. TCB-only entry path.
 pub fn bootstrap_governor_authority() -> Cap<Governor, Grant> {
-    Cap::<Governor, Grant>::bootstrap()
+    Cap::<Governor, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)")
 }
 
 /// Mint a `Cap<DevicePm, Grant>`. TCB-only entry path.
 pub fn bootstrap_device_pm_authority() -> Cap<DevicePm, Grant> {
-    Cap::<DevicePm, Grant>::bootstrap()
+    Cap::<DevicePm, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)")
 }
 
 /// Mint a `Cap<IdleGov, Grant>`. TCB-only entry path.
 pub fn bootstrap_idle_governor_authority() -> Cap<IdleGov, Grant> {
-    Cap::<IdleGov, Grant>::bootstrap()
+    Cap::<IdleGov, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)")
 }
 
 /// Mint a `Cap<Thermal, Grant>`. TCB-only entry path.
 pub fn bootstrap_thermal_authority() -> Cap<Thermal, Grant> {
-    Cap::<Thermal, Grant>::bootstrap()
+    Cap::<Thermal, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)")
 }
 
 /// Initialise the power subsystem. Idempotent — safe to call from a

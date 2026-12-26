@@ -154,7 +154,7 @@ pub struct Identify {
 
 /// Decode an IDENTIFY DEVICE block. `None` when the capacity reads
 /// zero or the reported logical sector size is not a power of two
-/// in 512..=4096 — the module publishes only geometry it can serve
+/// in 512..=65536 — the module publishes only geometry it can serve
 /// exactly, never an invented one.
 pub fn parse_identify(id: &[u8; 512]) -> Option<Identify> {
     let word = |n: usize| u16::from_le_bytes([id[2 * n], id[2 * n + 1]]);
@@ -178,11 +178,12 @@ pub fn parse_identify(id: &[u8; 512]) -> Option<Identify> {
     }
     let w106 = word(106);
     let logical_sector_size = if w106 & 0xC000 == 0x4000 && w106 & (1 << 12) != 0 {
-        u32::from(word(117)) | (u32::from(word(118)) << 16)
+        // In 16-bit words (libata `ata_id_logical_sector_size`).
+        (u32::from(word(117)) | (u32::from(word(118)) << 16)).saturating_mul(2)
     } else {
         512
     };
-    if !(512..=4096).contains(&logical_sector_size) || !logical_sector_size.is_power_of_two() {
+    if !(512..=65536).contains(&logical_sector_size) || !logical_sector_size.is_power_of_two() {
         return None;
     }
     Some(Identify {
@@ -286,15 +287,18 @@ mod tests {
         id[212] = 0x00;
         id[213] = 0x50; // 0x5000 = valid signature + bit 12
         id[234] = 0x00;
-        id[235] = 0x10; // word 117 = 4096
+        id[235] = 0x08; // word 117 = 2048 words
         let parsed = parse_identify(&id).expect("4Kn parses");
         assert_eq!(parsed.logical_sector_size, 4096);
+        id[235] = 0x80;
+        let parsed = parse_identify(&id).expect("64 KiB sectors parse");
+        assert_eq!(parsed.logical_sector_size, 65536);
 
         // Zero capacity never publishes.
         assert_eq!(parse_identify(&[0u8; 512]), None);
         // A non-power-of-two logical size is refused, not rounded.
         id[234] = 0x01;
-        id[235] = 0x04; // 1025
+        id[235] = 0x02; // 513 words
         assert_eq!(parse_identify(&id), None);
     }
 

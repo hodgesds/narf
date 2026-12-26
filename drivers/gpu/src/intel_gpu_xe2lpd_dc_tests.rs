@@ -134,7 +134,10 @@ fn smoke_xe2lpd_dc_service_profile_and_firmware() -> TestResult {
             prefetchable: false,
         },
     };
-    let cap = Cap::<narf_bus::BusDeviceCap, narf_capabilities::Write>::bootstrap();
+    let cap = Cap::<narf_bus::BusDeviceCap, narf_capabilities::Write>::bootstrap_with(
+        &crate::creator::creator(),
+    )
+    .expect("creator-gated mint (#1538)");
     for (flush_reads, dummy) in [(true, 0), (false, 0xffff_ffff)] {
         memory[0x130030 / 4] = 0xffff_ffff;
         memory[DC_STATE_EN as usize / 4] = 0x802;

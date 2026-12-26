@@ -2442,7 +2442,8 @@ fn smoke_mvm_interface_one_shot_publication_requires_actual_network_capability()
         // configured owner's real one-shot production registration entry.
         narf_net::iface::unregister(h.device.name());
         h.device.publication.store(false, Ordering::Release);
-        let cap = Cap::<narf_net::NetIface, Grant>::bootstrap();
+        let cap = Cap::<narf_net::NetIface, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         cap.revoke();
         if h.device.publish(&cap, false).is_ok()
             || ACTIVE.lock().is_some()
@@ -2450,7 +2451,8 @@ fn smoke_mvm_interface_one_shot_publication_requires_actual_network_capability()
         {
             return Err("MVM revoked network cap published endpoints/carrier");
         }
-        let fresh = Cap::<narf_net::NetIface, Grant>::bootstrap();
+        let fresh = Cap::<narf_net::NetIface, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         if h.device.publish(&fresh, false).is_ok()
             || ACTIVE.lock().is_some()
             || h.retained() != (0, 0, 0)

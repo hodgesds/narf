@@ -119,7 +119,9 @@ fn record(base: &ar9003::ps::Base) -> Vec<u8> {
 }
 fn qualify(model: &Model, link: &SharedMciLink) -> Result<Cap<FirmwareBlob, Read>, &'static str> {
     let f = concurrent::tests::fixture(0x0034, 2412)?;
-    model.mci_pci.set(Some(Cap::bootstrap()));
+    model.mci_pci.set(Some(
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+    ));
     model.set(0x7044, 2);
     model.set(0x704c, 3);
     model.set(0x4004, WA);
@@ -139,7 +141,7 @@ fn qualify(model: &Model, link: &SharedMciLink) -> Result<Cap<FirmwareBlob, Read
     )
     .map_err(|_| "N46S actual base")?
     .ok_or("N46S missing base")?;
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let source = station_ps::Source::Verified {
         bytes: record(&base),
         signer: Some([0x46; 32]),
@@ -648,7 +650,8 @@ fn record_refusals() -> Result<(), &'static str> {
         if (station_ps::Source::Verified {
             bytes,
             signer: Some([0x46; 32]),
-            cap: Cap::bootstrap(),
+            cap: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
         })
         .load_ar9003(base.clone())
         .is_ok()
@@ -659,7 +662,7 @@ fn record_refusals() -> Result<(), &'static str> {
     if (station_ps::Source::Verified {
         bytes: good,
         signer: None,
-        cap: Cap::bootstrap(),
+        cap: Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
     })
     .load_ar9003(base.clone())
     .is_ok()

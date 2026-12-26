@@ -46,6 +46,7 @@ extern crate alloc;
 pub mod callback_scope;
 pub mod compression;
 pub mod config_resolve;
+mod creator;
 mod device_pm;
 pub mod domain;
 pub mod elf;

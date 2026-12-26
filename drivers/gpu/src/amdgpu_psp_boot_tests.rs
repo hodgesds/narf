@@ -325,7 +325,7 @@ fn psp14_profile_pins_firmware_revision_and_refuses_cross_target_loads() -> Test
     gpu.vram.visible_size = map().len;
     // SAFETY: bookkeeping only; profile and firmware mismatch reject all MMIO.
     let pool = unsafe { Pool::from_owned_range(map(), 0x2_0000_0000) }.unwrap();
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     cap.revoke();
     // SAFETY: permanent inert maps; revoked cap prevents device accesses.
     let mut boot = unsafe { Bootloader::new(&gpu, cap, &pool) }.unwrap();
@@ -444,7 +444,7 @@ fn psp13_profile_selects_each_rdna3_die_sos() -> TestResult {
     gpu.vram.visible_size = map().len;
     // SAFETY: bookkeeping only; profile and firmware mismatch reject all MMIO.
     let pool = unsafe { Pool::from_owned_range(map(), 0x2_0000_0000) }.unwrap();
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     cap.revoke();
     // SAFETY: permanent inert maps; revoked cap prevents device accesses.
     let mut boot = unsafe { Bootloader::new(&gpu, cap, &pool) }.unwrap();
@@ -640,7 +640,8 @@ fn fixture() -> (Pool, Engine<Fake>) {
         pool,
         Engine {
             io,
-            authority: Cap::bootstrap(),
+            authority: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             memory,
             state: State::Prepared,
             psp11: false,
@@ -930,18 +931,42 @@ fn psp_boot_exact_ip_and_aperture_gates() -> TestResult {
         }
     }
     // SAFETY: construction performs no MMIO; these are bookkeeping-only maps.
-    if unsafe { Bootloader::new(&gpu, Cap::bootstrap(), &pool) }.is_err() {
+    if unsafe {
+        Bootloader::new(
+            &gpu,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            &pool,
+        )
+    }
+    .is_err()
+    {
         return TestResult::Fail("valid owned aperture rejected");
     }
     gpu.vram.visible_size = STAGING_SIZE as u64;
     // SAFETY: same no-MMIO constructor; pool now deliberately exceeds visible VRAM.
-    if unsafe { Bootloader::new(&gpu, Cap::bootstrap(), &pool) }.is_ok() {
+    if unsafe {
+        Bootloader::new(
+            &gpu,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            &pool,
+        )
+    }
+    .is_ok()
+    {
         return TestResult::Fail("pool beyond visible VRAM accepted");
     }
     gpu.vram.visible_size = map().len;
     gpu.fb_bar.virt += 4096;
     // SAFETY: same no-MMIO constructor, with deliberately mismatched mappings.
-    if unsafe { Bootloader::new(&gpu, Cap::bootstrap(), &pool) }.is_ok() {
+    if unsafe {
+        Bootloader::new(
+            &gpu,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            &pool,
+        )
+    }
+    .is_ok()
+    {
         return TestResult::Fail("pool mapped for another aperture accepted");
     }
     TestResult::Pass
@@ -1020,7 +1045,8 @@ fn rdna2_psp_boot_rejects_cross_chip_firmware_before_loading() -> TestResult {
         (mp0.major, mp0.minor, mp0.revision) = chip.psp_version;
         let (pool, engine) = fixture();
         drop(engine);
-        let authority = Cap::bootstrap();
+        let authority =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         authority.revoke();
         // SAFETY: constructor only validates inert permanent maps and reserves
         // pool memory. Revocation prevents all load-time MMIO.

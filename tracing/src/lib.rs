@@ -42,6 +42,7 @@
 
 extern crate alloc;
 
+mod creator;
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests;
 
@@ -72,6 +73,16 @@ static EVENT_OBSERVER: AtomicUsize = AtomicUsize::new(0);
 /// Install one allocation-free observer for typed trace events.
 pub fn install_event_observer(observer: fn(u64, &[u8])) {
     EVENT_OBSERVER.store(observer as usize, Ordering::Release);
+}
+
+static TEXT_POKE_OBSERVER: AtomicUsize = AtomicUsize::new(0);
+
+/// Install what is told of a change of the kernel's running text, before it is
+/// made: the address, the old bytes and the new ones. It is called in the
+/// context of [`arm`] or [`disarm`]. Only on x86, as in Linux
+/// (`perf_event_text_poke` in `smp_text_poke_batch_finish`).
+pub fn install_text_poke_observer(observer: fn(u64, &[u8], &[u8])) {
+    TEXT_POKE_OBSERVER.store(observer as usize, Ordering::Release);
 }
 
 use alloc::boxed::Box;
@@ -469,6 +480,25 @@ impl CapType for ProbeArming {
     const KIND: CapKind = CapKind::Probe;
 }
 
+/// Put `word` at `target`, and tell [`TEXT_POKE_OBSERVER`].
+///
+/// # Safety
+/// Caller must uphold `arch::patch_word`'s preconditions on `target`.
+unsafe fn poke_word(target: *mut u32, word: u32) {
+    let observer = TEXT_POKE_OBSERVER.load(Ordering::Acquire);
+    if cfg!(target_arch = "x86_64") && observer != 0 {
+        // SAFETY: installed only from a function pointer with this signature.
+        let observer: fn(u64, &[u8], &[u8]) = unsafe { core::mem::transmute(observer) };
+        // SAFETY: the caller's contract makes it a mapped, aligned word.
+        let old = unsafe { ptr::read_volatile(target) };
+        observer(target as u64, &old.to_ne_bytes(), &word.to_ne_bytes());
+    }
+    // SAFETY: delegated to arch::patch_word per the caller's contract.
+    unsafe {
+        narf_arch::patch_word(target, word);
+    }
+}
+
 /// Arm the 4-byte patch slot at `target` with `word`, bumping the
 /// global armed count. The slot must be 4-byte aligned and live in
 /// writable+executable memory — see `arch::patch_word` for the full
@@ -482,9 +512,9 @@ pub unsafe fn arm(
     word: u32,
 ) -> Result<(), CapError> {
     cap.check_live()?;
-    // SAFETY: delegated to arch::patch_word per the caller's contract.
+    // SAFETY: the caller's contract is that of arch::patch_word.
     unsafe {
-        narf_arch::patch_word(target, word);
+        poke_word(target, word);
     }
     GLOBAL_ARMED.fetch_add(1, Ordering::Release);
     Ok(())
@@ -501,9 +531,9 @@ pub unsafe fn disarm(
     original: u32,
 ) -> Result<(), CapError> {
     cap.check_live()?;
-    // SAFETY: delegated to arch::patch_word.
+    // SAFETY: the caller's contract is that of arch::patch_word.
     unsafe {
-        narf_arch::patch_word(target, original);
+        poke_word(target, original);
     }
     GLOBAL_ARMED.fetch_sub(1, Ordering::Release);
     Ok(())
@@ -812,7 +842,9 @@ pub fn flush_event_sink() {
 /// — calling twice replaces the previous default with a fresh one
 /// (the prior box is dropped).
 pub fn init() {
-    let cap: Cap<SinkMarker, Grant> = Cap::<SinkMarker, Grant>::bootstrap();
+    let cap: Cap<SinkMarker, Grant> =
+        Cap::<SinkMarker, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
     // Default install can't meaningfully fail: bootstrap() returns a
     // live cap. If a downstream re-init races with itself, the second
     // call wins; that's the documented behaviour above.

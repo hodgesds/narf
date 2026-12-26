@@ -1720,6 +1720,16 @@ fn note_fault_event(frame: &TrapFrame, addr: u64, note: impl FnOnce()) {
     });
 }
 
+/// Run `serve`, which resolves the page fault of `frame` at `addr` and may sleep,
+/// so that the software events that count the fault have both.
+fn serve_fault<R>(frame: &TrapFrame, addr: u64, serve: impl FnOnce() -> R) -> R {
+    if !narf_lib::perf::enabled() {
+        return serve();
+    }
+    let state = interrupted_state(frame);
+    narf_userspace::perf_event::with_fault(&state, addr, serve)
+}
+
 /// Count a page fault of the running task that was healed without I/O.
 fn account_minor_fault() {
     narf_lib::kstat::account_fault(narf_userspace::handlers::current_task_id(), false);
@@ -1914,6 +1924,12 @@ pub extern "C" fn rust_trap_handler(frame: &mut TrapFrame) {
         // SAFETY: dispatch dropped IRQ guards and returned to the task stack;
         // common_trap keeps IRQs masked until its atomic return to user mode.
         unsafe { narf_scheduler::stackful::finish_user_return() };
+        // SAFETY: as above, before and after what perf has to do for the task,
+        // which takes interrupts.
+        while unsafe { narf_userspace::perf_event::finish_user_return() } {
+            // SAFETY: as above.
+            unsafe { narf_scheduler::stackful::finish_user_return() };
+        }
     }
 }
 
@@ -2465,7 +2481,9 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                 // finds nothing armed on the new CPU and panics, and this
                 // CPU's next task could consume a recovery into our stack.
                 let suspended = narf_arch::x86_64::smap::suspend_guarded_copy();
-                let r = crate::bare::reclaim_wait::demand_page(&as_arc, v, from_user);
+                let r = serve_fault(frame, cr2, || {
+                    crate::bare::reclaim_wait::demand_page(&as_arc, v, from_user)
+                });
                 if let Some(s) = suspended {
                     narf_arch::x86_64::smap::resume_guarded_copy(s);
                 }

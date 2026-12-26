@@ -21,6 +21,7 @@ pub mod addr;
 pub mod address_space;
 pub mod asid_alloc;
 pub mod atomic_pool;
+mod creator;
 // BPF memory: the executable-text allocator, the program heap, the recoverable
 // -fault table, and the per-CPU BPF stack. `bpf_text::reserve_kernel_slots` is
 // boot-order critical — see `bpf/specification/spec.md` §4.1.
@@ -117,13 +118,14 @@ mod tests;
 pub use address_space::{
     install_address_space_drop_hook, install_address_space_fork_hook,
     install_address_space_unused_hook, install_file_batch_fault_hook, install_file_fault_hook,
-    install_shared_frame_hooks, install_shared_page_write_hooks, max_map_count, pagemap,
-    set_max_map_count, with_address_space_shared_mapping_transaction,
-    with_shared_mapping_transaction, AddressSpace, AddressSpaceError, BrkUpdateResult, ClearRefs,
-    Conform, FileFaultError, FixedRelocationError, FutureLockPolicy, HugeRegion, MappingReceipt,
-    MemSizeStats, MmUser, MmapPlacement, MoveShared, MremapLimits, NofaultReader,
-    NumaRegionSnapshot, PageView, PlacePage, Region, RegionMetadata, RegionPerms, RemoteAccess,
-    RemoteBuf, SharedMremapMode, StackGrowthLimits, VmaAdvice, ZapOutcome, DEFAULT_MAX_MAP_COUNT,
+    install_shared_frame_hooks, install_shared_page_write_hooks, kernel_page_size,
+    kernel_phys_addr, max_map_count, pagemap, set_max_map_count,
+    with_address_space_shared_mapping_transaction, with_shared_mapping_transaction, AddressSpace,
+    AddressSpaceError, BrkUpdateResult, ClearRefs, Conform, FileFaultError, FixedRelocationError,
+    FutureLockPolicy, HugeRegion, MappingReceipt, MemSizeStats, MmUser, MmapPlacement, MoveShared,
+    MremapLimits, NofaultReader, NumaRegionSnapshot, PageView, PlacePage, Region, RegionMetadata,
+    RegionPerms, RemoteAccess, RemoteBuf, SharedMremapMode, StackGrowthLimits, VmaAdvice,
+    ZapOutcome, DEFAULT_MAX_MAP_COUNT,
 };
 pub use memtype::{ram_alias_refusals, MemoryType};
 
@@ -177,6 +179,7 @@ pub const KERNEL_PHYS_OFFSET: u64 = 0xFFFF_FF80_0000_0000;
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub const KERNEL_PHYS_OFFSET: u64 = 0;
 pub use frame::alloc_frame_on_strict;
+pub use frame::boot_memory_ranges;
 pub use frame::{
     alloc_frame, alloc_frame_anywhere, alloc_frame_on, alloc_pages, alloc_pages_below,
     alloc_pages_on, alloc_pages_on_zoned, alloc_pages_zoned, current_cpu_node,
