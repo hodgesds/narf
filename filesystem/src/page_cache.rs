@@ -103,6 +103,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
+use narf_scheduler::workqueue::{self, WorkFn, WorkRef, WorkStruct};
 
 use crate::writeback::{
     self, BackingDevInfo, NodeStat, WbInode, WbSyncMode, WritebackControl, I_DIRTY_PAGES,
@@ -664,7 +665,23 @@ impl Slot {
             SlotState::Filling { pages, .. } => *pages,
         }
     }
+
+    /// The folio, if a user mapping was offered it.
+    fn mapped_folio(&self) -> Option<Arc<CacheFolio>> {
+        match &self.state {
+            SlotState::Resident {
+                folio,
+                mapped: true,
+                ..
+            } => Some(Arc::clone(folio)),
+            _ => None,
+        }
+    }
 }
+
+/// Folios that left the cache while user mappings may have them, with the first
+/// page of each.
+type MappedFolios = Vec<(u64, Arc<CacheFolio>)>;
 
 #[derive(Debug)]
 struct Inner {
@@ -815,13 +832,108 @@ fn mkclean_hook() -> Option<fn(usize, u64, u64)> {
     Some(unsafe { core::mem::transmute::<usize, fn(usize, u64, u64)>(raw) })
 }
 
-/// The tracked owner of mapped frame `phys`, if it has one: its mapping, its
-/// file page and the folio the registry knows it by.
-fn mapped_owner(phys: u64) -> Option<(FileMapping, u64, Weak<CacheFolio>)> {
+/// `try_to_unmap`, as far as this crate can do it: take the frames `pages`, each
+/// with its byte offset in the file `anchor`, out of every user mapping.
+static UNMAP_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// `hook(anchor, pages)` of [`install_unmap_hook`].
+pub type UnmapHook = fn(anchor: usize, pages: &[(u64, u64)]);
+
+/// Install the reverse-map walk [`FileMapping::invalidate_range`] and
+/// [`FileMapping::truncate_range`] take pages away from user mappings with, so
+/// that the next access faults them in again. `hook(anchor, pages)` is as
+/// [`install_mkclean_hook`]'s, with the offsets and frames of several pages.
+pub fn install_unmap_hook(hook: UnmapHook) {
+    UNMAP_HOOK.store(hook as usize, Ordering::Release);
+}
+
+fn unmap_hook() -> Option<UnmapHook> {
+    let raw = UNMAP_HOOK.load(Ordering::Acquire);
+    // SAFETY: the slot is 0 or holds an `UnmapHook`.
+    (raw != 0).then(|| unsafe { core::mem::transmute::<usize, UnmapHook>(raw) })
+}
+
+/// Install `hook`, or none, and return the one it replaces (tests).
+#[doc(hidden)]
+pub fn __swap_unmap_hook(hook: Option<UnmapHook>) -> Option<UnmapHook> {
+    let old = unmap_hook();
+    UNMAP_HOOK.store(hook.map_or(0, |hook| hook as usize), Ordering::Release);
+    old
+}
+
+/// The frames that a store found in a user mapping after they had left the
+/// cache, for [`unmap_left_pages`]: the anchor, the byte offset in the file, and
+/// the frame.
+static ORPHANS: IrqSafeSpinLock<Vec<(usize, u64, u64)>> = IrqSafeSpinLock::new(Vec::new());
+/// Whether there are any. Changes under the lock of [`ORPHANS`].
+static ORPHANED: AtomicBool = AtomicBool::new(false);
+static ORPHAN_WORK: WorkStruct = WorkStruct::new(WorkFn::Sync(unmap_orphans));
+
+/// Have frame `phys`, page `page` of the file `anchor`, taken out of the user
+/// mappings. Called with an address-space lock held, which the reverse-map walk
+/// takes itself: a page fault does the walk after it, and the work item does it
+/// for who else resolves a store.
+fn unmap_orphan(anchor: usize, page: u64, phys: u64) {
+    if unmap_hook().is_none() {
+        return;
+    }
+    let orphan = (anchor, page * PAGE_SIZE as u64, phys);
+    {
+        let mut orphans = ORPHANS.lock();
+        if !orphans.contains(&orphan) {
+            orphans.push(orphan);
+        }
+        ORPHANED.store(true, Ordering::Release);
+    }
+    // SAFETY: the work is a static.
+    unsafe { workqueue::queue_work(workqueue::system_unbound_wq(), &ORPHAN_WORK) };
+}
+
+fn unmap_orphans(_: WorkRef) {
+    unmap_left_pages();
+}
+
+/// Take the pages that [`mapped_folio_write_fault`] found to be out of the cache
+/// out of the user mappings. A page fault calls this when it holds no lock any
+/// more, before the access is made again: a system call that makes it is not
+/// preempted, and a work item may have to wait for this very CPU.
+pub fn unmap_left_pages() {
+    if !ORPHANED.load(Ordering::Acquire) {
+        return;
+    }
+    let orphans = {
+        let mut orphans = ORPHANS.lock();
+        ORPHANED.store(false, Ordering::Release);
+        core::mem::take(&mut *orphans)
+    };
+    let Some(hook) = unmap_hook() else {
+        return;
+    };
+    for (anchor, offset, phys) in orphans {
+        hook(anchor, &[(offset, phys)]);
+    }
+}
+
+/// What the registry knows of a tracked mapped frame.
+struct TrackedFrame {
+    mapping: FileMapping,
+    /// The file page.
+    page: u64,
+    anchor: usize,
+    folio: Weak<CacheFolio>,
+}
+
+/// The tracked owner of mapped frame `phys`, if it has one.
+fn mapped_owner(phys: u64) -> Option<TrackedFrame> {
     let mapped = MAPPED_FILE_FOLIOS.lock();
     let entry = mapped.get(&(phys & !(PAGE_SIZE as u64 - 1)))?;
     let owner = entry.owner.as_ref()?;
-    Some((owner.mapping.clone(), owner.page, entry.folio.clone()))
+    Some(TrackedFrame {
+        mapping: owner.mapping.clone(),
+        page: owner.page,
+        anchor: owner.anchor,
+        folio: entry.folio.clone(),
+    })
 }
 
 /// A clean page of a file that user mappings hold in its cache; see
@@ -901,18 +1013,17 @@ pub fn mapped_clean_pages(from: u64, pages: &mut [MappedPage]) -> (usize, u64) {
 /// a page offered through [`FileMapping::mmap_frame`] of a mapping with
 /// writeback, so not this cache's to restrict.
 ///
+/// A folio that is not in the cache any more is not to be stored to: nobody
+/// would write that back. [`unmap_left_pages`] unmaps it.
+///
 /// Called by the memory crate's `write_enabled` hook with an address-space
 /// lock held: it takes only this crate's spinlocks.
 pub fn mapped_folio_write_enabled(phys: u64) -> Option<bool> {
-    let (mapping, page, folio) = mapped_owner(phys)?;
-    // A folio no longer in the cache (truncated away under the mapping) has
-    // no writeback to keep honest.
-    Some(
-        mapping
-            .cache
-            .folio_dirty(mapping.key(page), &folio)
-            .unwrap_or(true),
-    )
+    let owner = mapped_owner(phys)?;
+    let key = owner.mapping.key(owner.page);
+    let dirty = owner.mapping.cache.folio_dirty(key, &owner.folio);
+    // Without the hook nothing could take it out of the mappings.
+    Some(dirty.unwrap_or_else(|| unmap_hook().is_none()))
 }
 
 /// A store hit a read-only PTE that maps frame `phys` in a writable shared
@@ -921,19 +1032,27 @@ pub fn mapped_folio_write_enabled(phys: u64) -> Option<bool> {
 /// (see [`mapped_folio_write_enabled`]), or its file refuses the store
 /// ([`crate::writeback::InodeWritebackOps::refuses_mapped_stores`]); after `true`
 /// that function answers `Some(true)` and the fault path installs the PTE
-/// writable.
+/// writable, but for a page outside the cache, whose access is made again.
 ///
 /// Called by the memory crate's `write_notify` hook with an address-space
 /// lock held: it takes only spinlocks and never waits, so unlike Linux
 /// `fault_dirty_shared_page` it does not throttle the dirtier.
 pub fn mapped_folio_write_fault(phys: u64) -> bool {
-    let Some((mapping, page, folio)) = mapped_owner(phys) else {
+    let Some(owner) = mapped_owner(phys) else {
         return false;
     };
+    let mapping = &owner.mapping;
     if (mapping.host()).is_some_and(|host| host.refuses_mapped_stores()) {
         return false;
     }
-    mapping.dirty_folio(page, Some(&folio));
+    if !mapping.dirty_folio(owner.page, Some(&owner.folio)) {
+        // Taken out of the cache under the mapping (`do_page_mkwrite` sees
+        // another `folio->mapping` and has the access made again). The PTE stays
+        // read-only until `unmap_left_pages`, and the next fault finds the page
+        // that the file has now.
+        unmap_orphan(owner.anchor, owner.page, phys & !(PAGE_SIZE as u64 - 1));
+        return true;
+    }
     // A store through the mapping changed the file's data without
     // `write(2)`: Linux `page_mkwrite` updates the times. The hook runs
     // in fault context (spinlocks only); the filesystem persists the
@@ -1268,6 +1387,43 @@ impl PageCache {
             w.wake();
         }
         true
+    }
+
+    /// Install fill tickets of one page each for the first run of missing pages
+    /// in `[first, end)`, at most `most` of them. Returns the first page of the
+    /// run and the tickets, none if there is nothing to fill.
+    fn start_fills(&self, first: PageKey, end: u64, most: usize) -> (u64, Vec<u64>) {
+        let mut tickets = Vec::with_capacity(most.min((end - first.page_off) as usize));
+        let mut start = first.page_off;
+        let mut g = self.inner.lock();
+        for page_off in first.page_off..end {
+            let key = PageKey { page_off, ..first };
+            if Self::containing_key(&g, key).is_some() {
+                if tickets.is_empty() {
+                    continue;
+                }
+                break;
+            }
+            if tickets.is_empty() {
+                start = page_off;
+            }
+            if tickets.len() == most {
+                break;
+            }
+            let ticket = self.next_ticket.fetch_add(1, Ordering::Relaxed);
+            let slot = Slot {
+                state: SlotState::Filling {
+                    ticket,
+                    pages: 1,
+                    waiters: Vec::new(),
+                },
+                referenced: false,
+                queued: ticket,
+            };
+            g.folios.insert(key, slot);
+            tickets.push(ticket);
+        }
+        (start, tickets)
     }
 
     /// Remove our ticket after a failed or cancelled fill.
@@ -1981,8 +2137,23 @@ impl PageCache {
         first_page: u64,
         end_page: u64,
     ) -> usize {
+        self.invalidate_folios(fs_id, inode, first_page, end_page).0
+    }
+
+    /// [`Self::invalidate_range`], and the dropped folios that user mappings were
+    /// offered. They are collected as they leave: one that a page fault offers
+    /// meanwhile is among them, or that fault finds it gone
+    /// ([`FileMapping::mmap_cached_frame`]).
+    fn invalidate_folios(
+        &self,
+        fs_id: u32,
+        inode: u64,
+        first_page: u64,
+        end_page: u64,
+    ) -> (usize, MappedFolios) {
+        let mut mapped = MappedFolios::new();
         if first_page >= end_page {
-            return 0;
+            return (0, mapped);
         }
         let lo = PageKey {
             fs_id,
@@ -2022,6 +2193,7 @@ impl PageCache {
                 let Some(slot) = g.folios.remove(&key) else {
                     continue;
                 };
+                mapped.extend(slot.mapped_folio().map(|folio| (key.page_off, folio)));
                 let (folio, untagged) = g.untag(key, slot.state);
                 if let Some(folio) = folio {
                     let pages = folio.page_count();
@@ -2039,7 +2211,7 @@ impl PageCache {
         for w in wake {
             w.wake();
         }
-        dropped
+        (dropped, mapped)
     }
 
     /// Remove EVERY folio (dirty or not) and in-flight fill of
@@ -2064,8 +2236,21 @@ impl PageCache {
     /// only for pages dirtied after the writeback (a failed write, a
     /// concurrent fault) or dropped at inode eviction without a sync.
     pub fn remove_range(&self, fs_id: u32, inode: u64, first_page: u64, end_page: u64) -> usize {
+        self.remove_folios(fs_id, inode, first_page, end_page).0
+    }
+
+    /// [`Self::remove_range`], and the folios as [`Self::invalidate_folios`] has
+    /// them.
+    fn remove_folios(
+        &self,
+        fs_id: u32,
+        inode: u64,
+        first_page: u64,
+        end_page: u64,
+    ) -> (usize, MappedFolios) {
+        let mut mapped = MappedFolios::new();
         if first_page >= end_page {
-            return 0;
+            return (0, mapped);
         }
         let lo = PageKey {
             fs_id,
@@ -2093,6 +2278,7 @@ impl PageCache {
                 let Some(slot) = g.folios.remove(&key) else {
                     continue;
                 };
+                mapped.extend(slot.mapped_folio().map(|folio| (key.page_off, folio)));
                 let (folio, untagged) = g.untag(key, slot.state);
                 if let Some(folio) = folio {
                     let pages = folio.page_count();
@@ -2124,7 +2310,7 @@ impl PageCache {
         for w in wake {
             w.wake();
         }
-        dropped
+        (dropped, mapped)
     }
 
     /// Drop the CLEAN folios of `(fs_id, inode)` overlapping pages
@@ -2518,6 +2704,61 @@ impl FileMapping {
         Ok(Self::wrap(filled.into_folio(), published))
     }
 
+    /// Begin to fill the first run of missing pages in `[first, end)`, at most
+    /// `most` of them, from one read of the caller's (Linux `->readahead`, where
+    /// the pages are in the mapping, locked, before the read is issued). Whoever
+    /// needs one of them waits for it. `None` if no page is missing, or there is
+    /// no memory for one.
+    pub fn start_fills(&self, first: u64, end: u64, most: usize) -> Option<PageFills> {
+        if first >= end || most == 0 {
+            return None;
+        }
+        let (start, tickets) = self.cache.start_fills(self.key(first), end, most);
+        let mut fills = PageFills {
+            mapping: self.clone(),
+            first: start,
+            tickets,
+            folios: Vec::new(),
+        };
+        // The folios come from outside the lock, and those that there is no
+        // memory for are left to whoever needs them.
+        for _ in 0..fills.tickets.len() {
+            match CacheFolio::alloc_zeroed() {
+                Some(folio) => fills.folios.push(folio),
+                None => break,
+            }
+        }
+        let rest = fills.tickets.split_off(fills.folios.len());
+        for (page, ticket) in (fills.end()..).zip(rest) {
+            self.cache.abort_fill(self.key(page), ticket);
+        }
+        (!fills.folios.is_empty()).then_some(fills)
+    }
+
+    /// Wait for whoever fills page `page` now. `false` if nobody does.
+    pub async fn wait_fill(&self, page: u64) -> bool {
+        let filling = {
+            let g = self.cache.inner.lock();
+            PageCache::containing_key(&g, self.key(page)).and_then(|head| {
+                match g.folios.get(&head)?.state {
+                    SlotState::Filling { ticket, .. } => Some((head, ticket)),
+                    SlotState::Resident { .. } => None,
+                }
+            })
+        };
+        let Some((head, ticket)) = filling else {
+            return false;
+        };
+        let cache = &*self.cache;
+        WaitForFill {
+            cache,
+            head,
+            ticket,
+        }
+        .await;
+        true
+    }
+
     /// The resident page `page`, without filling.
     pub fn lookup(&self, page: u64) -> Option<FileFolio> {
         self.cache
@@ -2535,6 +2776,13 @@ impl FileMapping {
     /// it holds no lock writeback needs.
     pub fn mark_dirty(&self, page: u64) -> bool {
         self.dirty_folio(page, None)
+    }
+
+    /// [`Self::mark_dirty`] of the page `folio`, if it is still the one in the
+    /// cache: `false` if another one took its place, which does not have what was
+    /// written to this one.
+    pub fn mark_folio_dirty(&self, folio: &FileFolio) -> bool {
+        self.dirty_folio(folio.page, Some(&Arc::downgrade(&folio.data)))
     }
 
     /// [`Self::mark_dirty`], restricted with `same` to one particular folio.
@@ -2575,6 +2823,24 @@ impl FileMapping {
             self.cache.set_mapped(self.key(folio.page), &folio.data);
         }
         phys
+    }
+
+    /// [`Self::mmap_frame`] for a page fault: `None` if `folio` is not the page in
+    /// the cache any more. An invalidation from before the offer did not find it
+    /// in the mapping, which would show the old data from then on. One that comes
+    /// after it does. Linux holds the folio's lock until the PTE is there.
+    pub fn mmap_cached_frame(&self, folio: &FileFolio, anchor: usize) -> Option<u64> {
+        let phys = self.mmap_frame(folio, anchor);
+        let same = Arc::downgrade(&folio.data);
+        if self
+            .cache
+            .folio_dirty(self.key(folio.page), &same)
+            .is_some()
+        {
+            return Some(phys);
+        }
+        release_mapped_folio(phys);
+        None
     }
 
     /// `writeback_iter`: walk the dirty folios of this mapping that a
@@ -2640,11 +2906,110 @@ impl FileMapping {
             .remove_range(self.fs_id, self.inode, first_page, end_page)
     }
 
+    /// Take `folios`, which are out of the cache, away from user mappings. Call
+    /// it without a spinlock.
+    fn unmap_folios(folios: &[(u64, Arc<CacheFolio>)]) {
+        let Some(hook) = unmap_hook().filter(|_| !folios.is_empty()) else {
+            return;
+        };
+        let mut anchor = None;
+        let mut pages = Vec::new();
+        for (page, folio) in folios {
+            let base = folio.frame.start_address().raw();
+            for index in 0..folio.page_count() as u64 {
+                let phys = base + index * PAGE_SIZE as u64;
+                let mapped = MAPPED_FILE_FOLIOS.lock();
+                let entry = mapped.get(&phys).filter(|entry| entry.aliases != 0);
+                if let Some(owner) = entry.and_then(|entry| entry.owner.as_ref()) {
+                    anchor = Some(owner.anchor);
+                    pages.push(((page + index) * PAGE_SIZE as u64, phys));
+                }
+            }
+        }
+        if let Some(anchor) = anchor {
+            hook(anchor, &pages);
+        }
+    }
+
+    /// The pages `[first_page, end_page)` are out of date: drop the clean ones,
+    /// from user mappings too, and void fills of them (Linux
+    /// `invalidate_inode_pages2_range`). A page that still owes a writeback, or
+    /// is under one, stays, for it is newer than what is written over.
+    pub fn invalidate_range(&self, first_page: u64, end_page: u64) -> usize {
+        let (dropped, mapped) =
+            (self.cache).invalidate_folios(self.fs_id, self.inode, first_page, end_page);
+        Self::unmap_folios(&mapped);
+        dropped
+    }
+
+    /// [`Self::remove_range`] that takes the pages from user mappings too (Linux
+    /// `truncate_pagecache_range`).
+    pub fn truncate_range(&self, first_page: u64, end_page: u64) -> usize {
+        let (dropped, mapped) =
+            (self.cache).remove_folios(self.fs_id, self.inode, first_page, end_page);
+        Self::unmap_folios(&mapped);
+        dropped
+    }
+
     /// Drop the clean, unreferenced pages of `[first_page, end_page)` (see
     /// [`PageCache::drop_clean_range`]): `RWF_DONTCACHE`'s dropbehind.
     pub fn drop_clean_range(&self, first_page: u64, end_page: u64) -> usize {
         self.cache
             .drop_clean_range(self.fs_id, self.inode, first_page, end_page)
+    }
+}
+
+/// Successive pages of a [`FileMapping`] that one read is to fill
+/// ([`FileMapping::start_fills`]). Dropped, it leaves those that it did not
+/// publish to the next who needs them.
+#[derive(Debug)]
+pub struct PageFills {
+    mapping: FileMapping,
+    first: u64,
+    tickets: Vec<u64>,
+    folios: Vec<CacheFolio>,
+}
+
+impl PageFills {
+    /// The first page.
+    pub fn first(&self) -> u64 {
+        self.first
+    }
+
+    /// The page after the last.
+    pub fn end(&self) -> u64 {
+        self.first + self.folios.len() as u64
+    }
+
+    /// The bytes of the pages.
+    pub fn size(&self) -> usize {
+        self.folios.len() * PAGE_SIZE
+    }
+
+    /// The read is over and brought `data`. What it does not reach to is zeroes.
+    /// A page that was invalidated since the fill began is not published.
+    pub fn publish(mut self, data: &[u8]) {
+        let first = self.first;
+        let folios = core::mem::take(&mut self.folios);
+        let tickets = core::mem::take(&mut self.tickets);
+        for (index, (mut folio, ticket)) in folios.into_iter().zip(tickets).enumerate() {
+            let at = index * PAGE_SIZE;
+            if let Some(bytes) = data.get(at..data.len().min(at + PAGE_SIZE)) {
+                folio[..bytes.len()].copy_from_slice(bytes);
+            }
+            let key = self.mapping.key(first + index as u64);
+            self.mapping.cache.publish(key, ticket, Arc::new(folio));
+        }
+    }
+}
+
+impl Drop for PageFills {
+    fn drop(&mut self) {
+        for (page, ticket) in (self.first..).zip(self.tickets.iter().copied()) {
+            self.mapping
+                .cache
+                .abort_fill(self.mapping.key(page), ticket);
+        }
     }
 }
 

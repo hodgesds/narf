@@ -538,6 +538,17 @@ pub(super) fn unmap_pages(anchor: usize, pages: &[(u64, PhysAddr)]) {
 /// taken. Kernel tests read it to show which truncates take none.
 pub(crate) static TRUNCATE_SPACE_VISITS: AtomicU64 = AtomicU64::new(0);
 
+/// The filesystem page cache's `try_to_unmap` hook
+/// (`narf_filesystem::page_cache::install_unmap_hook`): the frames `pages`, each
+/// with its byte offset in the file `anchor`, are out of the cache.
+fn unmap_cached_pages(anchor: usize, pages: &[(u64, u64)]) {
+    let pages: Vec<(u64, PhysAddr)> = pages
+        .iter()
+        .map(|&(offset, phys)| (offset, PhysAddr::new(phys)))
+        .collect();
+    unmap_pages(anchor, &pages);
+}
+
 struct MappingOwner {
     /// This row's place in its file's reverse map.
     mapper: FileMapper,

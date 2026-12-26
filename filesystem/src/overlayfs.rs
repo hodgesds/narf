@@ -3276,6 +3276,14 @@ impl FileOps for OverlayFile {
         Box::pin(async move { self.active().read(offset, buffer).await })
     }
 
+    fn read_ahead_pages(&self) -> Option<u32> {
+        self.active().read_ahead_pages()
+    }
+
+    fn read_ahead<'a>(&'a self, offset: u64, len: u64, needed: u64) -> FsFuture<'a, ()> {
+        Box::pin(async move { self.active().read_ahead(offset, len, needed).await })
+    }
+
     fn write<'a>(&'a self, offset: u64, buffer: &'a [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move { self.ensure_copied_up().await?.write(offset, buffer).await })
     }

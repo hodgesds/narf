@@ -42,7 +42,7 @@ pub(crate) fn sys_pread64(ctx: &mut dyn TrapContext) {
     {
         use narf_filesystem::FileType;
         let ty = endpoint.ops.stat().mode.file_type;
-        if ty == FileType::Fifo || ty == FileType::Socket {
+        if ty == FileType::Fifo || ty == FileType::Socket || !endpoint.ops.positioned() {
             ctx.set_return(errno_ret(ESPIPE));
             return;
         }
@@ -109,6 +109,7 @@ pub(super) fn read_at(
     let mut staging = alloc::vec![0u8; core::cmp::min(CHUNK, count)];
     while total < count {
         let want = core::cmp::min(CHUNK, count - total);
+        handler_sys_read::read_ahead_of(endpoint, offset, want);
         // `filemap_read`: killable, see `killable_wait::read`.
         let outcome = match crate::killable_wait::read(
             &endpoint.ops,

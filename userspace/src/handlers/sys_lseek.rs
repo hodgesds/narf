@@ -87,7 +87,7 @@ pub(crate) fn sys_lseek(ctx: &mut dyn TrapContext) {
     {
         use narf_filesystem::FileType;
         let ty = ops.stat().mode.file_type;
-        if ty == FileType::Fifo || ty == FileType::Socket {
+        if ty == FileType::Fifo || ty == FileType::Socket || !ops.positioned() {
             ctx.set_return(errno_ret(ESPIPE));
             return;
         }
@@ -143,7 +143,11 @@ pub(crate) fn sys_lseek(ctx: &mut dyn TrapContext) {
         }
         // Generic model: the whole file is data and the only hole is the
         // virtual one at EOF.
-        let new_off = if whence == SEEK_HOLE { eof } else { offset as u64 };
+        let new_off = if whence == SEEK_HOLE {
+            eof
+        } else {
+            offset as u64
+        };
         description.set_offset(new_off);
         ctx.set_return(SyscallReturn::ok(new_off));
         return;
