@@ -520,6 +520,35 @@ fn choose_primary_or_current(s: &mut BondState) -> Option<u32> {
     }
 }
 
+/// `bond_slave_netdev_event(NETDEV_CHANGENAME)`: the primary slave is the one
+/// with the name that was set, so a renamed slave stops or starts to be it.
+#[inline(never)]
+pub(super) fn bond_slave_renamed(bond: &Arc<BondDev>, dev: &NetIfaceSnapshot) {
+    let primary = {
+        let mut s = bond.state.lock();
+        if !s.params.uses_primary() || s.params.primary.is_empty() {
+            return;
+        }
+        if s.primary == dev.ifindex {
+            s.primary = 0;
+            "none"
+        } else if *s.params.primary == *dev.ifname {
+            s.primary = dev.ifindex;
+            &*dev.ifname
+        } else {
+            return;
+        }
+    };
+    if let Some(master) = bond.dev() {
+        crate::netdev_info!(
+            &master.name,
+            "Primary slave changed to {}, reselecting active slave",
+            primary
+        );
+    }
+    bond_select_active_slave(bond);
+}
+
 /// `bond_find_best_slave`: else the slave whose up delay ends first. `up`
 /// are the slaves whose device is up. 0 for none.
 fn find_best_slave(s: &mut BondState, up: &UpSet) -> u32 {
@@ -935,7 +964,7 @@ fn add_slave(bond: &BondDev, slave: &NetIfaceSnapshot, vids: Vec<(u16, u16)>) {
         new.link = BOND_LINK_DOWN;
     }
     arp::seed_slave(&s.params, &mut new);
-    if s.params.uses_primary() && s.params.primary == new.name {
+    if s.params.uses_primary() && *s.params.primary == *new.ifname() {
         s.primary = new.ifindex;
         s.force_primary = true;
     }

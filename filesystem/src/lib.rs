@@ -4416,6 +4416,31 @@ pub trait DirOps: Send + Sync {
         Box::pin(async move { Err(FsError::Unsupported) })
     }
 
+    /// [`Self::symlink`] with the owner of the new link, as
+    /// [`Self::create_with_attrs`] is [`Self::create`] with it. The mode of a
+    /// link is always 0777. A filesystem that keeps an owner for each file
+    /// overrides this and gives it to the inode before its name is there;
+    /// elsewhere it is set afterwards, and if it is refused the link goes again.
+    fn symlink_with_owner<'a>(
+        &'a self,
+        name: &'a str,
+        target: &'a str,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        Box::pin(async move {
+            let link = self.symlink(name, target).await?;
+            match link.set_owners(uid, gid).await {
+                Ok(()) | Err(FsError::Unsupported) => Ok(link),
+                Err(error) => {
+                    drop(link);
+                    let _ = self.unlink(name).await;
+                    Err(error)
+                }
+            }
+        })
+    }
+
     /// Rename the entry `old_name` to `new_name` within this
     /// directory.
     fn rename<'a>(&'a self, _old_name: &'a str, _new_name: &'a str) -> FsFuture<'a, ()> {

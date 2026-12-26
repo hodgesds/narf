@@ -114,9 +114,15 @@ fn the_namespace_ends_at_its_root() -> Result<(), &'static str> {
     check(
         stat(c"../mark") == Some(0)
             && stat(c"../../../mark") == Some(0)
-            && stat(c"sub/../../../mark") == Some(0)
             && stat(c"../../abi-ns-root") == Some(ENOENT),
         "a .. from the working directory led out of the mount namespace",
+    )?;
+    // Linux v7.3 fs/namei.c::follow_dotdot checks the task's root
+    // at each step. Entering sub reaches that root even though the
+    // walk began at a working directory outside it.
+    check(
+        stat(c"sub/../../../mark") == Some(ENOENT),
+        "a .. climbed past the task root after entering it from cwd",
     )?;
     for up in [c"..", c"../..", c"../../../.."] {
         check(
@@ -375,6 +381,129 @@ kernel_test_in!(
     "syscall_abi/ns-root",
     smoke_abi_ns_root_new_user_ns_wants_the_root
 );
+
+/// Exercise Linux v7.3 syscall 472 through the actual number table.
+fn fchroot(fd: u64, flags: u64) -> Option<i64> {
+    call(472, a1(fd, flags))
+}
+
+fn smoke_abi_fchroot_errors() -> TestResult {
+    with_setup(|| {
+        const FD_FAILFS_ROOT: u64 = -10004i64 as u64;
+        new_root()?;
+        let fd = open_dir(AT_FDCWD, NEW)?;
+        let file = call(
+            Syscall::Openat.raw(),
+            a3(AT_FDCWD, c"/abi-ns-root/file".as_ptr() as u64, 0o102, 0o600),
+        )
+        .filter(|n| *n >= 0)
+        .ok_or("could not create a regular file")? as u64;
+        check(
+            Syscall::Fchroot.raw() == 472 && Syscall::from_raw(472) == Some(Syscall::Fchroot),
+            "wrong Linux fchroot number",
+        )?;
+        check(
+            fchroot(u64::MAX, 1) == Some(EINVAL)
+                && fchroot(FD_FAILFS_ROOT, 1) == Some(EINVAL)
+                && fchroot(FD_FAILFS_ROOT, 0) == Some(ENOSYS),
+            "flags must be checked first and failfs is unsupported",
+        )?;
+        crate::handlers::__test_set_caps(FAKE_TASK, 0, 0);
+        check(
+            fchroot(u64::MAX, 0) == Some(EBADF)
+                && fchroot(file, 0) == Some(ENOTDIR)
+                && fchroot(fd, 0) == Some(EPERM),
+            "descriptor and type checks must precede CAP_SYS_CHROOT",
+        )?;
+        check(
+            call(Syscall::Close.raw(), a0(fd)) == Some(0) && fchroot(fd, 0) == Some(EBADF),
+            "fchroot accepted a closed descriptor",
+        )?;
+        check(stat(NEW) == Some(0), "failed fchroot changed the root")
+    })
+}
+kernel_test_in!("syscall_abi/fchroot", smoke_abi_fchroot_errors);
+
+fn smoke_abi_fchroot_live_permissions() -> TestResult {
+    with_setup(|| {
+        new_root()?;
+        let sub = c"/abi-ns-root/sub";
+        let fd = open_dir(AT_FDCWD, sub)?;
+        check(
+            call_chmod(sub.as_ptr() as u64, 0) == Some(0),
+            "chmod failed",
+        )?;
+        crate::handlers::__test_set_caps(FAKE_TASK, 0, 0);
+        check(
+            fchroot(fd, 0) == Some(EACCES),
+            "live directory search permission must precede CAP_SYS_CHROOT",
+        )
+    })
+}
+kernel_test_in!("syscall_abi/fchroot", smoke_abi_fchroot_live_permissions);
+
+fn smoke_abi_fchroot_open_directory() -> TestResult {
+    with_setup(|| {
+        new_root()?;
+        let fd = open_dir(AT_FDCWD, NEW)?;
+        check(
+            fchroot(fd, 0) == Some(0) && call(Syscall::Close.raw(), a0(fd)) == Some(0),
+            "could not set the root from a directory fd",
+        )?;
+        check(
+            stat(c"/mark") == Some(0)
+                && stat(c"/../mark") == Some(0)
+                && stat(NEW) == Some(ENOENT)
+                && stat(c"abi-ns-root/mark") == Some(0),
+            "fchroot must change the root, retain it across close and leave cwd alone",
+        )
+    })
+}
+kernel_test_in!("syscall_abi/fchroot", smoke_abi_fchroot_open_directory);
+
+fn smoke_abi_fchroot_renamed_path_fd() -> TestResult {
+    with_setup(|| {
+        const O_PATH_DIRECTORY: u64 = 0o10000000 | 0o200000;
+        new_root()?;
+        let sub = c"/abi-ns-root/sub";
+        let fd = call(
+            Syscall::Openat.raw(),
+            a3(AT_FDCWD, sub.as_ptr() as u64, O_PATH_DIRECTORY, 0),
+        )
+        .filter(|n| *n >= 0)
+        .ok_or("could not open an O_PATH directory")? as u64;
+        check(
+            mkdir(c"/abi-ns-root/sub/inside")
+                && call_rename(sub.as_ptr() as u64, c"/abi-ns-root/moved".as_ptr() as u64)
+                    == Some(0)
+                && mkdir(sub),
+            "could not rename and replace the open directory",
+        )?;
+        check(
+            fchroot(fd | (1 << 32), 1 << 32) == Some(0) && stat(c"/inside") == Some(0),
+            "fchroot must take 32-bit arguments and follow the fd through rename",
+        )
+    })
+}
+kernel_test_in!("syscall_abi/fchroot", smoke_abi_fchroot_renamed_path_fd);
+
+fn smoke_abi_fchroot_unlinked_directory() -> TestResult {
+    with_setup(|| {
+        new_root()?;
+        let sub = c"/abi-ns-root/sub";
+        let fd = open_dir(AT_FDCWD, sub)?;
+        check(
+            call_rmdir(sub.as_ptr() as u64) == Some(0) && mkdir(sub),
+            "could not remove and replace a directory",
+        )?;
+        // LINUX-GAP: an unlinked root needs a pathless root pin.
+        check(
+            fchroot(fd, 0) == Some(ENOENT) && stat(NEW) == Some(0),
+            "fchroot must never install the replacement directory",
+        )
+    })
+}
+kernel_test_in!("syscall_abi/fchroot", smoke_abi_fchroot_unlinked_directory);
 
 /// `setns` with a pidfd: `check_setns_flags`, then `validate_nsset`. The caller
 /// joins every namespace of the process that it names, or none of them.

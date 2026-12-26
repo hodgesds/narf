@@ -3,14 +3,14 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! GFX11 (Navi31/32/33 + Phoenix + Strix Point) GMC v11 owner: VMID0
-//! bring-up for an owned VRAM test aperture, client VMID setup, TLB flush,
-//! and PASID mapping.
+//! bring-up with the GART's address range and its table in VRAM, client VMID
+//! setup, TLB flush, and PASID mapping.
 //!
 //! Linux `gmc_v11_0.c` / `gfxhub_v3_0.c` (+ `gfxhub_v3_0_3.c` for Navi32)
 //! / `mmhub_v3_0.c` (+ `mmhub_v3_0_1.c` for Phoenix) (+ `gfxhub_v11_5_0.c`
 //! / `mmhub_v3_0_1.c` or `mmhub_v3_0_2.c` for Strix Point). No clock
 //! gating, KIQ/MES invalidation, retry-fault recovery, GART bind/unbind, or
-//! implicit reset — the GART table and the GPUVM stack are the follow-up;
+//! implicit reset — `amdgpu_gart` makes the GART's entries;
 //! this owner brings up VMID0, arms the client VMIDs, and owns the
 //! TLB/PASID surface the submitter will use.
 //!
@@ -85,13 +85,11 @@ use regs::{HubRegs, GFX, GFX_11_0_3, GFX_11_5_0, MM, MM_3_0_2};
 
 /// `gmc_v11_0_mc_init`: `amdgpu_gmc_set_gart_size(adev, SZ_512M)`.
 pub const GART_SIZE: u64 = 512 << 20;
-/// GART table pages at 4 KiB: the table itself is 1 MiB.
-pub const GART_TABLE_PAGES: u64 = GART_SIZE / 4096;
-/// PT, default page, source page, destination page, then the empty root
-/// directory every idle client context points at.
-const BYTES: u64 = 20480;
-const EMPTY_ROOT: u64 = 16384;
-const APERTURE_SIZE: u64 = 2 << 20; // 512 flat PTEs; only two are present
+// Default page, the empty root directory every idle client context points at,
+// source page, destination page, then the GART's table.
+const EMPTY_ROOT: u64 = 4096;
+const TABLE: u64 = 16384;
+const FOUR_GB: u64 = 1 << 32;
 const LIMIT: u64 = 1 << 48;
 
 /// The GFX11 die discovery describes, by GC version.
@@ -349,7 +347,6 @@ impl Layout {
 trait Io {
     fn read(&mut self, address: u64) -> u32;
     fn write(&mut self, address: u64, value: u32);
-    fn memory(&mut self, map: MmioRegion, offset: u64, value: u32);
     /// One 64-bit BAR store (Linux `amdgpu_gmc_set_pte_pde` uses writeq), so
     /// the GPU never observes a torn PTE/PDE.
     fn memory64(&mut self, map: MmioRegion, offset: u64, value: u64);
@@ -365,11 +362,6 @@ impl Io for Mmio {
     fn write(&mut self, address: u64, value: u32) {
         // SAFETY: same bounded exclusive register mapping and live authority.
         unsafe { self.0.write32(address, value) };
-    }
-    fn memory(&mut self, map: MmioRegion, offset: u64, value: u32) {
-        // SAFETY: initialize bounds every write to its owned BYTES allocation,
-        // before publication and inside live authority.
-        unsafe { map.write32(offset, value) };
     }
     fn memory64(&mut self, map: MmioRegion, offset: u64, value: u64) {
         // SAFETY: callers bound each 8-byte entry inside an owned, published
@@ -412,7 +404,7 @@ struct Geometry {
     aperture: Aperture,
 }
 impl Geometry {
-    fn new(fields: [u32; 2], bytes: u64, allocation: u64) -> Result<Self, Error> {
+    fn new(fields: [u32; 2], bytes: u64, allocation: u64, gart: u64) -> Result<Self, Error> {
         if fields.contains(&u32::MAX) {
             return Err(Error::DeviceGone);
         }
@@ -426,14 +418,17 @@ impl Geometry {
             || bytes % 4096 != 0
             || end > LIMIT
             || allocation < base
-            || allocation.checked_add(BYTES).is_none_or(|v| v > end)
+            || allocation
+                .checked_add(TABLE + crate::amdgpu_gart::table_size(gart))
+                .is_none_or(|v| v > end)
             || allocation % 4096 != 0
         {
             return Err(Error::Invalid);
         }
-        let start =
-            end.checked_add(APERTURE_SIZE - 1).ok_or(Error::Invalid)? & !(APERTURE_SIZE - 1);
-        if start.checked_add(APERTURE_SIZE).is_none_or(|v| v > LIMIT)
+        // As `amdgpu_gmc_gart_location`, outside VRAM and 4 GiB aligned: the
+        // first such address past it.
+        let start = end.checked_add(FOUR_GB - 1).ok_or(Error::Invalid)? & !(FOUR_GB - 1);
+        if start.checked_add(gart).is_none_or(|v| v > LIMIT)
             || offset.checked_add(bytes).is_none_or(|v| v > LIMIT)
         {
             return Err(Error::Invalid);
@@ -444,7 +439,7 @@ impl Geometry {
             offset,
             aperture: Aperture {
                 start,
-                size: APERTURE_SIZE,
+                size: gart,
                 source: start,
                 destination: start + 4096,
             },
@@ -535,7 +530,7 @@ fn program<I: Io>(
 ) -> Result<(), Error> {
     let write = |io: &mut I, reg, value| io.write(base + u64::from(reg) * 4, value);
     // linux-lit: 1=AMDGPU_PTE_VALID
-    pair(io, base, r.pt_base, g.physical(address) | 1); // valid VRAM PDE, byte address
+    pair(io, base, r.pt_base, g.physical(address + TABLE) | 1); // valid VRAM PDE, byte address
     pair(io, base, r.pt_start, g.aperture.start >> 12);
     pair(
         io,
@@ -549,7 +544,7 @@ fn program<I: Io>(
     write(io, r.agp_top, 0);
     write(io, r.sys_low, (g.fb >> 18) as u32);
     write(io, r.sys_high, ((g.end - 1) >> 18) as u32);
-    let scratch = g.physical(address + 4096);
+    let scratch = g.physical(address);
     write(io, r.sys_default_lo, (scratch >> 12) as u32);
     write(io, r.sys_default_hi, (scratch >> 44) as u32);
     write(io, r.fault_lo, (scratch >> 12) as u32);
@@ -615,6 +610,8 @@ struct Engine<I: Io> {
     layout: Layout,
     memory: Reservation,
     vram_size: u64,
+    /// `gmc.gart_size`.
+    gart_size: u64,
     state: State,
     aperture: Option<Aperture>,
     geometry: Option<Geometry>,
@@ -826,6 +823,8 @@ impl<I: Io> Engine<I> {
         let layout = self.layout;
         let address = self.memory.address();
         let size = self.vram_size;
+        let gart = self.gart_size;
+        let backing = TABLE + crate::amdgpu_gart::table_size(gart);
         let geometry = self.access(|io| {
             // linux-lit: 0x12d=mmREMAP_HDP_MEM_FLUSH_CNTL
             // linux: n/a (0x7f000 = MMIO_REG_HOLE_OFFSET + KFD_MMIO_REMAP_HDP_MEM_FLUSH_CNTL)
@@ -838,10 +837,10 @@ impl<I: Io> Engine<I> {
                 io.read(mm + u64::from(r.fb_base) * 4),
                 io.read(mm + u64::from(r.fb_offset) * 4),
             ];
-            let g = Geometry::new(fields, size, address).inspect_err(|error| {
+            let g = Geometry::new(fields, size, address, gart).inspect_err(|error| {
                 use core::fmt::Write as _;
                 let _ = writeln!(narf_console::Writer,
-                    "amdgpu: GMC geometry {error:?} MM base={:#x} offset={:#x} MEMSIZE={size:#x} allocation={address:#x}+{BYTES:#x}",
+                    "amdgpu: GMC geometry {error:?} MM base={:#x} offset={:#x} MEMSIZE={size:#x} allocation={address:#x}+{backing:#x}",
                     fields[0], fields[1]);
             })?;
             for (base, r) in layout.bases.into_iter().zip(layout.hubs) {
@@ -860,15 +859,14 @@ impl<I: Io> Engine<I> {
         })?;
         let map = self.memory.mapping();
         self.access(|io| {
-            for offset in (0..BYTES).step_by(4) {
-                io.memory(map, offset, 0);
+            for offset in (0..backing).step_by(8) {
+                io.memory64(map, offset, 0);
             }
             // linux: n/a (NARF test-page layout)
             for (index, offset) in [8192, 12288].into_iter().enumerate() {
                 // linux-lit: 0x61=AMDGPU_PTE_VALID | AMDGPU_PTE_READABLE | AMDGPU_PTE_WRITEABLE
                 let pte = geometry.physical(address + offset) | 0x61; // V/R/W, NC VRAM
-                io.memory(map, index as u64 * 8, pte as u32);
-                io.memory(map, index as u64 * 8 + 4, (pte >> 32) as u32);
+                io.memory64(map, TABLE + index as u64 * 8, pte);
             }
             flush(io, layout.nbio)?;
             Ok(())
@@ -881,7 +879,7 @@ impl<I: Io> Engine<I> {
     fn verify_mmhub(&mut self, geometry: Geometry) -> Result<(), Error> {
         let base = self.layout.bases[1];
         let r = self.layout.hubs[1];
-        let address = geometry.physical(self.memory.address()) | 1;
+        let address = geometry.physical(self.memory.address() + TABLE) | 1;
         self.access(|io| {
             let end = geometry.aperture.start + geometry.aperture.size - 1;
             for (reg, mask, expected) in [
@@ -1081,13 +1079,17 @@ impl Gmc {
         // still current, so construction itself proves validity — a
         // revoked authority fails here, before any allocation.
         authority.invoke(Op(|| ())).map_err(|_| Error::Revoked)?;
+        let gart_size = crate::amdgpu_gart::size(GART_SIZE);
         Ok(Self {
             engine: Engine {
                 io: Mmio(gpu.regs),
                 authority,
                 layout,
-                memory: pool.reserve(BYTES).map_err(|_| Error::Allocation)?,
+                memory: pool
+                    .reserve(TABLE + crate::amdgpu_gart::table_size(gart_size))
+                    .map_err(|_| Error::Allocation)?,
                 vram_size: gpu.vram.size,
+                gart_size,
                 state: State::Prepared,
                 aperture: None,
                 geometry: None,
@@ -1142,14 +1144,16 @@ impl Gmc {
             return None;
         }
         let first = 2;
-        // SAFETY: the table is the first page of the published backing, which
-        // stays until the queues are withdrawn (`amdgpu_gart::detach`). Only
-        // its first two entries are this owner's.
+        let aperture = self.aperture()?;
+        // SAFETY: the table is the end of the published backing, which stays
+        // until the queues are withdrawn (`amdgpu_gart::detach`).
+        // `prepare_storage` zeroed it, and only its first two entries are this
+        // owner's.
         unsafe {
             crate::amdgpu_gart::Table::new(
                 self.engine.memory.mapping(),
-                first,
-                self.aperture()?.start + first * 4096,
+                TABLE / 8 + first..TABLE / 8 + aperture.size / 4096,
+                aperture.start + first * 4096,
                 crate::amdgpu_vm::PteFormat::Nv10,
                 alloc::sync::Arc::new(self.hdp_flusher()),
             )

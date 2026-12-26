@@ -2286,9 +2286,10 @@ pub fn slab::shrink() -> usize;
 pub fn reclaim::drop_slab() -> usize;
 
 /// Per-domain slab backing (#4165 slice 2), behind the `domain_slab` boot
-/// flag (off by default; runtime-toggleable via
+/// flag (on by default, `domain_slab=off` opts out; runtime-toggleable via
 /// `/sys/kernel/mm/domain_slab/enabled`). With it on, an allocation made
-/// inside a non-FRAME domain scope is served from that domain's own slab
+/// inside the scope of a domain other than FRAME and USERSPACE_K, where
+/// system calls run (`has_own_slab`), is served from that domain's own slab
 /// pages — one central list per (domain, class), no page ever shared
 /// between domains — and charged against the domain's quota. When that slab
 /// refuses, `alloc_in_domain` and `slab::alloc` fail. For a driver domain
@@ -2305,12 +2306,13 @@ pub fn reclaim::drop_slab() -> usize;
 /// probe. Domain pages are lazy (unused domain = no pages) and empty pages
 /// are reclaimed on watermark drain/quota pressure/shrink. Tight
 /// small-machine defaults, root-raisable via sysfs: 2 MiB limit / 1 MiB
-/// watermark per non-FRAME domain, 16 MiB global footprint budget
+/// watermark per domain with its own slab, 16 MiB global footprint budget
 /// (`total_limit_bytes`).
 pub fn slab::domain::mark_domains_ready();
 pub fn slab::domain::phase() -> BootstrapPhase;
 pub fn slab::domain::set_enabled(on: bool);
 pub fn slab::domain::enabled() -> bool;
+pub fn slab::domain::has_own_slab(domain: DomainId) -> bool;
 pub fn slab::domain::alloc_in_domain(layout: Layout, domain: DomainId)
     -> Result<NonNull<u8>, SlabError>;
 pub fn slab::domain::owner(ptr: NonNull<u8>) -> Option<(DomainId, usize)>;

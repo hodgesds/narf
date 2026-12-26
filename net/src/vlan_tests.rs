@@ -1061,6 +1061,32 @@ fn smoke_vlan_follows_real_device() -> TestResult {
 }
 kernel_test_in!("net/vlan", smoke_vlan_follows_real_device);
 
+/// `__vlan_device_event(NETDEV_CHANGENAME)`: a VLAN device has a file of its name
+/// in `/proc/net/vlan`, so it cannot be called like the `config` there.
+fn smoke_vlan_device_renamed() -> TestResult {
+    vlan_setup();
+    let name = "vlantest0.100";
+    if newlink(&vlan100(name)).0 != 0 {
+        return TestResult::Fail("VLAN device setup failed");
+    }
+    let shown = || iface::ifname_of(name);
+    let refused = iface::dev_change_name(0, name, "config") == Err(22) && *shown() == *name;
+    let renamed = iface::dev_change_name(0, name, "vlanren0") == Ok(()) && *shown() == *"vlanren0";
+    let real = iface::dev_change_name(0, IFACE, "vlanrealren0");
+    let kept = crate::vlan::is_vlan_dev(name) && *shown() == *"vlanren0";
+    let back = iface::dev_change_name(0, IFACE, IFACE);
+    let deleted = dellink("vlanren0") == 0 && iface::lookup(name).is_none();
+    iface::set_link_state(IFACE, false);
+    if !refused {
+        return TestResult::Fail("a VLAN device got the name config");
+    }
+    if !renamed || real.is_err() || back.is_err() || !kept || !deleted {
+        return TestResult::Fail("a renamed VLAN device is not the same one");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/vlan", smoke_vlan_device_renamed);
+
 /// `RTM_DELLINK` removes a VLAN device and its VID; a device without link
 /// ops is `-EOPNOTSUPP`, an unknown name `-ENODEV`; unregistering the real
 /// device takes its VLAN devices with it.

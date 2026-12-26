@@ -49,12 +49,13 @@ pub struct Packet<'a> {
     /// `None` where no transport protocol could be found
     /// (`NFT_PKTINFO_L4PROTO` is not set).
     pub transport: Option<Transport>,
-    /// Index and name of the device it came in by; 0 and empty without one.
+    /// Index and name ([`ifname`]) of the device it came in by; 0 and empty
+    /// without one.
     pub iif: u32,
-    pub iifname: &'a str,
+    pub iifname: [u8; IFNAMSIZ],
     /// Index and name of the device it leaves by.
     pub oif: u32,
-    pub oifname: &'a str,
+    pub oifname: [u8; IFNAMSIZ],
     /// The `NF_CT_STATE_BIT` of its connection state.
     pub ct_state: u32,
 }
@@ -571,15 +572,16 @@ fn eval_one(
     matches.then_some(Verdict::Continue)
 }
 
+/// The name of a device as `meta iifname` loads it (`strscpy_pad`).
+pub(crate) fn ifname(name: &str) -> [u8; IFNAMSIZ] {
+    let mut padded = [0u8; IFNAMSIZ];
+    let len = name.len().min(IFNAMSIZ - 1);
+    padded[..len].copy_from_slice(&name.as_bytes()[..len]);
+    padded
+}
+
 /// `nft_meta_get_eval`.
 fn load_meta(key: MetaKey, dreg: Reg, regs: &mut Regs, packet: &Packet<'_>) -> Option<()> {
-    let name = |regs: &mut Regs, name: &str| {
-        // `strscpy_pad`.
-        let mut padded = [0u8; IFNAMSIZ];
-        let len = name.len().min(IFNAMSIZ - 1);
-        padded[..len].copy_from_slice(&name.as_bytes()[..len]);
-        regs.store(dreg, &padded);
-    };
     match key {
         MetaKey::Len => regs.store(dreg, &(packet.data.len() as u32).to_ne_bytes()),
         MetaKey::Protocol => {
@@ -592,8 +594,8 @@ fn load_meta(key: MetaKey, dreg: Reg, regs: &mut Regs, packet: &Packet<'_>) -> O
         }
         MetaKey::Iif => regs.store(dreg, &packet.iif.to_ne_bytes()),
         MetaKey::Oif => regs.store(dreg, &packet.oif.to_ne_bytes()),
-        MetaKey::Iifname => name(regs, packet.iifname),
-        MetaKey::Oifname => name(regs, packet.oifname),
+        MetaKey::Iifname => regs.store(dreg, &packet.iifname),
+        MetaKey::Oifname => regs.store(dreg, &packet.oifname),
         MetaKey::Nfproto => regs.store(dreg, &[packet.nfproto]),
         MetaKey::L4proto => regs.store(dreg, &[packet.transport?.proto]),
     }

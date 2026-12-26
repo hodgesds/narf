@@ -20159,6 +20159,7 @@ fn install_netlink_ancillary(
     msg_ptr: u64,
     cred: Option<crate::socket::Ucred>,
     pktinfo_group: Option<u32>,
+    listen_all_nsid: Option<(i32, i32)>,
 ) -> bool {
     const SOL_SOCKET: i32 = 1;
     const SCM_CREDENTIALS: i32 = 2;
@@ -20174,6 +20175,9 @@ fn install_netlink_ancillary(
             NETLINK_PKTINFO,
             group.to_ne_bytes().to_vec(),
         ));
+    }
+    if let Some((kind, nsid)) = listen_all_nsid {
+        records.push((SOL_NETLINK, kind, nsid.to_ne_bytes().to_vec()));
     }
     if let Some(cred) = cred {
         let mut data = alloc::vec::Vec::with_capacity(12);
@@ -21176,6 +21180,7 @@ pub fn install_core_syscalls(table: &mut SyscallTable) {
     table.install_raw(Syscall::Unshare, "unshare", RawFnHandler(sys_unshare));
     table.install_raw(Syscall::Setns, "setns", RawFnHandler(sys_setns));
     table.install_raw(Syscall::Chroot, "chroot", RawFnHandler(sys_chroot));
+    table.install_raw(Syscall::Fchroot, "fchroot", RawFnHandler(sys_fchroot));
     table.install_raw(
         Syscall::PivotRoot,
         "pivot_root",
@@ -21278,7 +21283,13 @@ pub fn install_core_syscalls(table: &mut SyscallTable) {
         "timerfd_gettime",
         RawFnHandler(sys_timerfd_gettime),
     );
-    table.install_raw(Syscall::Signalfd, "signalfd", RawFnHandler(sys_signalfd));
+    table.install_raw(Syscall::Signalfd, "signalfd4", RawFnHandler(sys_signalfd));
+    #[cfg(target_arch = "x86_64")]
+    table.install_raw(
+        Syscall::SignalfdLegacy,
+        "signalfd",
+        RawFnHandler(handler_sys_signalfd::sys_signalfd_legacy),
+    );
     table.install_raw(Syscall::Tcgetattr, "tcgetattr", RawFnHandler(sys_tcgetattr));
     table.install_raw(Syscall::Tcsetattr, "tcsetattr", RawFnHandler(sys_tcsetattr));
     table.install_raw(Syscall::Flock, "flock", RawFnHandler(sys_flock));
@@ -23950,7 +23961,7 @@ pub(crate) use {
     handler_sys_readlink::sys_readlink,
     handler_sys_readlinkat::sys_readlinkat,
     handler_sys_readv::sys_readv,
-    handler_sys_kexec::{sys_kexec_file_load, sys_kexec_load},
+    handler_sys_kexec::{kexec_execute, sys_kexec_file_load, sys_kexec_load},
     handler_sys_reboot::{cad_pid_released, sys_reboot},
     handler_sys_removexattr::{sys_lremovexattr, sys_removexattr},
     handler_sys_rename::{rename_at, sys_rename},

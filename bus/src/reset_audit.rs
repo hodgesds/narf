@@ -10,8 +10,8 @@
 //! hold programmed rings, queues and firmware state. No driver
 //! may adopt that state. For the reset-first classes — storage
 //! (0x01), network (0x02), display (0x03) — a function observed
-//! armed at enumeration may only be probed by a driver with a
-//! reset declaration:
+//! armed at enumeration after a kexec may only be probed by a driver
+//! with a reset declaration:
 //!
 //! * [`ResetDeclaration::DriverResets`] — the driver's probe
 //!   resets the function before programming it (NVMe's
@@ -23,12 +23,16 @@
 //!   mastering, so inherited rings cannot be adopted.
 //!
 //! An undeclared driver is refused for that function (the next
-//! candidate is tried); on a clean firmware boot nothing was
-//! armed, so undeclared drivers probe as before and the audit
-//! records them as undeclared-clean rather than breaking boot.
-//! The same gate applies on re-probe: the armed evidence is
-//! retained, so a detach/rebind cycle cannot launder inherited
-//! state into an adopt-by-accident probe.
+//! candidate is tried). The same gate applies on re-probe: the
+//! armed evidence is retained, so a detach/rebind cycle cannot
+//! launder inherited state into an adopt-by-accident probe.
+//!
+//! On a firmware boot ([`narf_boot::after_kexec`] is false) the gate
+//! only records. Firmware may leave bus mastering on, as for a disk
+//! controller that it read the kernel from, but no kernel programmed the
+//! function, parking has stopped its DMA, and the PCI core in Linux
+//! resets nothing before a probe. So every driver probes as it did
+//! before the gate.
 //!
 //! Every enumerated PCIe function gets an [`AuditRecord`]:
 //! inherited armed state, park result, DMA-drain verdict
@@ -83,6 +87,8 @@ pub enum AuditVerdict {
     RefusedDrain,
     /// Clean boot, probed by an undeclared driver.
     UndeclaredCleanBoot,
+    /// Armed, but no kernel handed over: probed as it is.
+    FirmwareArmed,
 }
 
 /// One function's audit record.
@@ -254,6 +260,11 @@ pub enum GateDecision {
 /// The probe gate (#4268). Pure policy over the audit record;
 /// records the verdict and the would-be driver.
 pub fn probe_gate(device: &BusDevice, name: &'static str) -> GateDecision {
+    gate(device, name, narf_boot::after_kexec())
+}
+
+/// [`probe_gate`], told whether another kernel handed over.
+fn gate(device: &BusDevice, name: &'static str, after_kexec: bool) -> GateDecision {
     let declaration = declaration_of(name);
     let mut g = RECORDS.lock();
     let Some(r) = g.iter_mut().find(|r| r.addr == device.addr) else {
@@ -261,9 +272,13 @@ pub fn probe_gate(device: &BusDevice, name: &'static str) -> GateDecision {
         // test devices): no inherited evidence, probe as before.
         return GateDecision::Allow;
     };
-    if !r.armed() || !reset_first_class(r.class) {
-        if declaration.is_none() && !r.armed() {
-            r.verdict = AuditVerdict::UndeclaredCleanBoot;
+    if !after_kexec || !r.armed() || !reset_first_class(r.class) {
+        if !r.armed() {
+            if declaration.is_none() {
+                r.verdict = AuditVerdict::UndeclaredCleanBoot;
+            }
+        } else if !after_kexec {
+            r.verdict = AuditVerdict::FirmwareArmed;
         }
         r.driver = Some(name);
         r.declaration = declaration;
@@ -346,13 +361,13 @@ mod tests {
         // bus-reset allowed-after-reset, driver-resets allowed.
         let gpu = device(1, 0x03_00_00);
         record_inherited(&gpu, true, true, true, DrainVerdict::Drained);
-        if probe_gate(&gpu, "audit-undeclared") != GateDecision::Refuse {
+        if gate(&gpu, "audit-undeclared", true) != GateDecision::Refuse {
             return TestResult::Fail("undeclared armed GPU not refused");
         }
         if record_of(gpu.addr).map(|r| r.verdict) != Some(AuditVerdict::RefusedUndeclared) {
             return TestResult::Fail("refusal verdict not recorded");
         }
-        if probe_gate(&gpu, "amdgpu") != GateDecision::AllowAfterBusReset {
+        if gate(&gpu, "amdgpu", true) != GateDecision::AllowAfterBusReset {
             return TestResult::Fail("amdgpu not bus-reset gated");
         }
         note_bus_reset(gpu.addr, true);
@@ -360,19 +375,19 @@ mod tests {
             return TestResult::Fail("bus reset verdict not recorded");
         }
         // Re-probe: armed evidence retained, gate still applies.
-        if probe_gate(&gpu, "audit-undeclared") != GateDecision::Refuse {
+        if gate(&gpu, "audit-undeclared", true) != GateDecision::Refuse {
             return TestResult::Fail("re-probe gate laundered armed state");
         }
         // Armed NVMe: driver-resets declaration allows.
         let nvme = device(2, 0x01_08_02);
         record_inherited(&nvme, true, false, true, DrainVerdict::Drained);
-        if probe_gate(&nvme, "nvme-class") != GateDecision::Allow {
+        if gate(&nvme, "nvme-class", true) != GateDecision::Allow {
             return TestResult::Fail("nvme-class not allowed");
         }
         // Clean network function: undeclared probes, recorded.
         let nic = device(3, 0x02_00_00);
         record_inherited(&nic, false, false, true, DrainVerdict::NotChecked);
-        if probe_gate(&nic, "audit-undeclared") != GateDecision::Allow {
+        if gate(&nic, "audit-undeclared", true) != GateDecision::Allow {
             return TestResult::Fail("clean boot undeclared refused");
         }
         if record_of(nic.addr).map(|r| r.verdict) != Some(AuditVerdict::UndeclaredCleanBoot) {
@@ -381,14 +396,32 @@ mod tests {
         // Drain timeout refuses even a declared driver.
         let stuck = device(4, 0x02_80_00);
         record_inherited(&stuck, true, false, true, DrainVerdict::PendingTimeout);
-        if probe_gate(&stuck, "ath11k") != GateDecision::Refuse {
+        if gate(&stuck, "ath11k", true) != GateDecision::Refuse {
             return TestResult::Fail("drain timeout not refused");
         }
         // Non-reset-first class armed: allowed, still audited.
         let other = device(5, 0x0c_03_30);
         record_inherited(&other, true, true, true, DrainVerdict::Drained);
-        if probe_gate(&other, "audit-undeclared") != GateDecision::Allow {
+        if gate(&other, "audit-undeclared", true) != GateDecision::Allow {
             return TestResult::Fail("non-reset class refused");
+        }
+        // A firmware boot: the same armed functions probe without a
+        // reset, whatever the driver declares and the drain says.
+        for (function, name) in [
+            (&gpu, "audit-undeclared"),
+            (&gpu, "amdgpu"),
+            (&stuck, "audit-undeclared"),
+        ] {
+            if gate(function, name, false) != GateDecision::Allow {
+                return TestResult::Fail("firmware-armed function not probed as it is");
+            }
+            if record_of(function.addr).map(|r| r.verdict) != Some(AuditVerdict::FirmwareArmed) {
+                return TestResult::Fail("firmware-armed verdict not recorded");
+            }
+        }
+        // The refusal below is counted from the kexec verdict.
+        if gate(&gpu, "audit-undeclared", true) != GateDecision::Refuse {
+            return TestResult::Fail("armed GPU not refused after kexec");
         }
         let (total, armed, refused) = audit_counts();
         if total < 5 || armed < 4 || refused < 1 {

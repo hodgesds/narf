@@ -179,6 +179,7 @@ pub const KERNEL_PHYS_OFFSET: u64 = 0xFFFF_FF80_0000_0000;
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub const KERNEL_PHYS_OFFSET: u64 = 0;
 pub use frame::alloc_frame_on_strict;
+pub use frame::boot_memory_ranges;
 pub use frame::{
     alloc_frame, alloc_frame_anywhere, alloc_frame_on, alloc_pages, alloc_pages_below,
     alloc_pages_on, alloc_pages_on_zoned, alloc_pages_zoned, current_cpu_node,
