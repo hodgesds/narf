@@ -71,6 +71,7 @@ extern crate alloc;
 
 #[cfg(feature = "native-ring")]
 mod authority;
+mod creator;
 #[cfg(all(feature = "kernel-test", feature = "native-ring"))]
 pub use authority::__set_task_active_domain_for_test;
 #[cfg(feature = "native-ring")]
@@ -12087,6 +12088,7 @@ unsafe fn enter_idle_state(
     plan: narf_power_core::executor::IdlePlan,
     armed: u32,
 ) -> bool {
+    stackful::user_perf_idle();
     tracepoint::cpu_idle(plan.state_index(), cpu);
     let entered = !narf_lib::deferred_wake::has_pending_local()
         // SAFETY: the caller's contract.

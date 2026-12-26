@@ -1295,7 +1295,10 @@ pub(crate) mod tests {
     fn authority() -> Arc<UserSchedulingAuthority> {
         Arc::new(UserSchedulingAuthority::new(
             (0..narf_lib::percpu::MAX_CPUS)
-                .map(|_| Cap::bootstrap())
+                .map(|_| {
+                    Cap::bootstrap_with(&crate::creator::creator())
+                        .expect("creator-gated mint (#1538)")
+                })
                 .collect(),
         ))
     }
@@ -1835,7 +1838,8 @@ pub(crate) mod tests {
         crate::__reset_queues_for_test();
         let mut a = slot();
         let cpu = narf_lib::percpu::current_cpu();
-        let base = Cap::<CpuBudget, Spend>::bootstrap();
+        let base = Cap::<CpuBudget, Spend>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         a.spec.budget_cap = Some(base);
         a.user_scheduling.as_mut().unwrap().base_cap = Some(base);
         set_user_scheduling(

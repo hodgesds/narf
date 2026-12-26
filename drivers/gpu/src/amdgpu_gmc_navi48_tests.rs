@@ -9,6 +9,8 @@ use core::{
     task::{Context, Waker},
 };
 use narf_kernel_test::{kernel_test_in, TestResult};
+/// The owner's backing with a GART of the default size.
+const BYTES: u64 = TABLE + GART_SIZE / 512;
 struct Fake {
     registers: BTreeMap<u64, u32>,
     writes: Vec<(u64, u32)>,
@@ -71,10 +73,12 @@ fn fixture() -> (Pool, Engine<Fake>) {
             stall: None,
             revoke_on: None,
         },
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         layout,
         memory: pool.reserve(BYTES).unwrap(),
         vram_size: 16 << 30,
+        gart_size: GART_SIZE,
         state: State::Prepared,
         aperture: None,
         geometry: None,
@@ -85,10 +89,15 @@ fn fixture() -> (Pool, Engine<Fake>) {
 fn gmc_navi48_uses_vram_physical_ptes_and_bounds_vmid0() -> TestResult {
     let (pool, mut engine) = fixture();
     let aperture = run(engine.initialize()).unwrap();
+    let table = TABLE as usize / 4;
     if aperture.start != 0xc_0000_0000
+        || aperture.size != 512 << 20
         || aperture.destination != aperture.source + 4096
-        || engine.io.memory[..4] != [0x6061, 1, 0x7061, 1]
-        || engine.io.memory[4..].iter().any(|v| *v != 0)
+        // What the queues' and SDMA's own proofs ask of it.
+        || !aperture.follows(0xc_0000_0000)
+        || engine.io.memory[table..table + 4] != [0x6061, 1, 0x7061, 1]
+        || engine.io.memory[table + 4..].iter().any(|v| *v != 0)
+        || engine.io.memory[..table].iter().any(|v| *v != 0)
     {
         return TestResult::Fail("PTE encoded CPU BAR/GMC address or mapped unowned pages");
     }
@@ -100,7 +109,7 @@ fn gmc_navi48_uses_vram_physical_ptes_and_bounds_vmid0() -> TestResult {
         (0x20000, 0x5cf, 0x564, 0x4e4, 0x559, 0x55a, 0x4ec, 0x598),
     ] {
         for (reg, want) in [
-            (root, 0x4001),
+            (root, 0x8001),
             (root + 1, 1),
             (ctx, 0xaaa801),
             (l2, 0x80001),
@@ -163,9 +172,9 @@ fn gmc_navi48_display_context_requires_owned_live_geometry_and_root() -> TestRes
             fb_base: 0x8_0000_0000,
             fb_top: 0xb_ffff_ffff,
             fb_offset: 0x1_0000_0000,
-            root: 0x1_0000_4001,
+            root: 0x1_0000_8001,
             start: 0xc_0000_0000,
-            end: 0xc_001f_ffff,
+            end: 0xc_1fff_ffff,
         }
     );
     let writes = e.io.writes.len();
@@ -278,7 +287,7 @@ fn gmc_navi48_preflight_refuses_active_hubs_bad_geometry_and_revocation() -> Tes
         ([0xffff00, 0xffffff, 0], 4 << 30, 0xffff_0000_0000),
         ([0x800, 0xbff, 0xffff00], 16 << 30, 0x8_0000_4000),
     ] {
-        if Geometry::new(fields, size, address).is_ok() {
+        if Geometry::new(fields, size, address, GART_SIZE).is_ok() {
             return TestResult::Fail("GMC bounds/overflow accepted");
         }
     }
@@ -407,7 +416,7 @@ fn gmc_navi48_constructor_checks_exact_banks_and_pool_before_allocation() -> Tes
     };
     // SAFETY: initialization is not called; only metadata/backing ownership.
     let mapped = unsafe { Pool::from_owned_range(map, 0x8_0000_4000) }.unwrap();
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     for case in 0..10 {
         let old_blocks = gpu.ip_blocks.clone();
         let old_bar = gpu.fb_bar;
@@ -485,7 +494,7 @@ fn gmc_navi48_client_contexts_start_at_an_empty_root() -> TestResult {
         return TestResult::Fail("VMID0 users after the client contexts");
     }
     // The empty root: 512 entries of PDE_PTE (bit 63), none VALID.
-    let root = 16384 / 4;
+    let root = EMPTY_ROOT as usize / 4;
     if (0..512).any(|i| engine.io.memory[root + 2 * i..root + 2 * i + 2] != [0, 0x8000_0000]) {
         return TestResult::Fail("empty root pattern");
     }
@@ -503,8 +512,8 @@ fn gmc_navi48_client_contexts_start_at_an_empty_root() -> TestResult {
         let reg = |r: u64| engine.io.registers.get(&(hub + r * 4)).copied();
         for vmid in 1..16u64 {
             // The fixture's VRAM physical addresses carry a high word of 1
-            // (VMID0's root is 0x1_0000_4001).
-            if reg(base + 2 * vmid) != Some(0x8001)
+            // (VMID0's root is 0x1_0000_8001).
+            if reg(base + 2 * vmid) != Some(0x5001)
                 || reg(base + 2 * vmid + 1) != Some(1)
                 || reg(start + 2 * vmid) != Some(0)
                 || reg(end + 2 * vmid) != Some(u32::MAX)
@@ -577,8 +586,10 @@ fn gmc_navi48_shader_code_is_executable_only_after_tlb_ack() -> TestResult {
         run(e.prepare_shader_test()).unwrap();
         assert_eq!(e.state, prior);
         assert!(e.shader_executable);
-        assert_eq!(e.io.memory[0], before[0] | 0x10);
-        assert_eq!(&e.io.memory[1..], &before[1..]);
+        let source = TABLE as usize / 4;
+        assert_eq!(e.io.memory[source], before[source] | 0x10);
+        assert_eq!(&e.io.memory[..source], &before[..source]);
+        assert_eq!(&e.io.memory[source + 1..], &before[source + 1..]);
         assert_eq!(run(e.prepare_shader_test()), Err(Error::Busy));
     }
     let (pool, mut e) = fixture();
@@ -711,6 +722,7 @@ fn gmc_navi48_client_setup_hands_off_to_the_native_fault_monitor() -> TestResult
             layout: e.layout,
             memory: e.memory,
             vram_size: e.vram_size,
+            gart_size: e.gart_size,
             state: e.state,
             aperture: e.aperture,
             geometry: e.geometry,
@@ -756,7 +768,7 @@ kernel_test_in!(
 fn gmc_navi48_constructor_accepts_every_rdna4_profile() -> TestResult {
     use crate::amdgpu_rdna4::tests::Profile;
     let mut regs = vec![0; 0x80000 / 4];
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     for profile in Profile::ALL {
         let mut gpu = descriptor(&mut regs);
         profile.apply(&mut gpu);

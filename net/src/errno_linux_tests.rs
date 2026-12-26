@@ -91,7 +91,10 @@ fn discard(_: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
 fn rtnl_admin(name: &'static str, mac_tail: u8) -> Option<(crate::AdminHandle, u32)> {
     crate::iface::register(name, [0x02, 0, 0, 0, 0x7e, mac_tail], discard);
     let ifindex = crate::netlink_route::ifindex_for_name(name)?;
-    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap();
+    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap_with(
+        &crate::creator::creator(),
+    )
+    .expect("creator-gated mint (#1538)");
     Some((crate::AdminHandle::new(cap, String::from(name)), ifindex))
 }
 
@@ -110,7 +113,8 @@ fn ifaddrmsg(family: u8, prefix: u8, ifindex: u32, addr: &[u8]) -> Vec<u8> {
 fn rtmsg(family: u8, dst_len: u8, dst: Option<&[u8]>, oif: u32) -> Vec<u8> {
     // family, dst_len, src_len, tos, table=MAIN, proto=BOOT(3),
     // scope=LINK(253), type=UNICAST(1), flags.
-    let mut b = alloc::vec![family, dst_len, 0, 0, crate::route::TABLE_MAIN, 3, 253, 1];
+    let main = crate::route::TABLE_MAIN as u8;
+    let mut b = alloc::vec![family, dst_len, 0, 0, main, 3, 253, 1];
     b.extend_from_slice(&0u32.to_ne_bytes());
     if let Some(dst) = dst {
         push_attr(&mut b, crate::netlink_route::RTA_DST, dst);

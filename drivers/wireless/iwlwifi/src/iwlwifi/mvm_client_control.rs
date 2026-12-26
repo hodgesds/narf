@@ -11,7 +11,7 @@ impl Owner {
         request: &narf_wireless::MgmtTxRequest,
         permit: &super::super::p2p_client_request::Request,
         host: &super::super::mld_policy::Source,
-        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send,
     ) -> Result<bool, &'static str> {
         if self.phase != Phase::DataPrepared || !self.data_port_using(&mut policy) {
             return Err("API77 client FRAME lacks actual controlled port");

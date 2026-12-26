@@ -97,7 +97,8 @@ pub fn attach(
 
     classifier::attach_daemon(iface_name.clone(), socket.clone())
         .map_err(|_| AttachError::InterfaceBusy)?;
-    let admin = Cap::<AdminCap, Invoke>::bootstrap();
+    let admin = Cap::<AdminCap, Invoke>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     g.push(AttachRecord {
         iface_name: iface_name.clone(),
         socket,

@@ -629,7 +629,7 @@ impl Arena {
                 phys,
             });
         }
-        let frame = crate::frame::alloc_frame().map_err(|_| ArenaError::NoFrame)?;
+        let frame = crate::frame::alloc_frame_above_min().map_err(|_| ArenaError::NoFrame)?;
         // Zero on populate: arena memory is program-visible and must not leak
         // whatever the previous owner of the frame left behind.
         // SAFETY: freshly-allocated frame, reachable through the kernel RAM
@@ -918,7 +918,8 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 /// actually reads back what a program wrote — the live-MMU half of the arena
 /// that no host test can reach.
 fn smoke_bpf_arena_populate_and_roundtrip() -> TestResult {
-    let cap = ArenaCap::bootstrap();
+    let cap =
+        ArenaCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let arena = match Arena::new(&cap, 64) {
         Ok(a) => a,
         Err(_) => return TestResult::Fail("Arena::new failed"),
@@ -987,7 +988,8 @@ kernel_test_in!("memory", smoke_bpf_arena_populate_and_roundtrip);
 /// growth is now ordinary — and this test is what would go red if population
 /// were ever frozen again.
 fn smoke_bpf_arena_grows_after_its_frames_are_exposed() -> TestResult {
-    let cap = ArenaCap::bootstrap();
+    let cap =
+        ArenaCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let arena = match Arena::new(&cap, 8) {
         Ok(a) => a,
         Err(_) => return TestResult::Fail("Arena::new failed"),
@@ -1033,7 +1035,8 @@ kernel_test_in!("memory", smoke_bpf_arena_grows_after_its_frames_are_exposed);
 /// This is the property that makes one pinned base register enough: Linux needs
 /// one arena per program precisely because its handle is an absolute address.
 fn smoke_bpf_arena_slot_packs_several_arenas() -> TestResult {
-    let cap = ArenaCap::bootstrap();
+    let cap =
+        ArenaCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let slot = match ArenaSlot::reserve(&cap) {
         Ok(s) => s,
         Err(_) => return TestResult::Fail("ArenaSlot::reserve failed"),
@@ -1081,7 +1084,8 @@ kernel_test_in!("memory", smoke_bpf_arena_slot_packs_several_arenas);
 /// A slot refuses an arena that would run past its usable region, and a refusal
 /// does not consume the space it declined.
 fn smoke_bpf_arena_slot_refuses_oversize_without_consuming() -> TestResult {
-    let cap = ArenaCap::bootstrap();
+    let cap =
+        ArenaCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let slot = match ArenaSlot::reserve(&cap) {
         Ok(s) => s,
         Err(_) => return TestResult::Fail("ArenaSlot::reserve failed"),
@@ -1149,7 +1153,8 @@ kernel_test_in!(
 
 /// A revoked `Cap<BpfArena, Grant>` cannot create an arena — invariant #5.
 fn smoke_bpf_arena_revoked_cap_cannot_create() -> TestResult {
-    let cap = ArenaCap::bootstrap();
+    let cap =
+        ArenaCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if Arena::new(&cap, 4).is_err() {
         return TestResult::Fail("Arena::new failed with a live cap");
     }
@@ -1310,7 +1315,8 @@ mod tests {
 /// arithmetic — allocate-then-free returns to the original count. Bracketing
 /// the drop is what makes the delta mean "frames this drop returned".
 fn smoke_bpf_arena_drop_returns_frames_to_the_buddy() -> TestResult {
-    let cap = ArenaCap::bootstrap();
+    let cap =
+        ArenaCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let mut arena = match Arena::new(&cap, 4) {
         Ok(a) => Some(a),
         Err(_) => return TestResult::Fail("Arena::new failed"),
@@ -1343,7 +1349,8 @@ kernel_test_in!("memory", smoke_bpf_arena_drop_returns_frames_to_the_buddy);
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn smoke_bpf_arena_drop_unmaps_its_range() -> TestResult {
     const PAGES: usize = 96;
-    let cap = ArenaCap::bootstrap();
+    let cap =
+        ArenaCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let Ok(arena) = Arena::new(&cap, PAGES) else {
         return TestResult::Fail("Arena::new failed");
     };

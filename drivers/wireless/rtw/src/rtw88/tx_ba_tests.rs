@@ -45,7 +45,8 @@ type Qualified<F> = (F, Cap<FirmwareBlob, Read>, Option<Cap<FirmwareBlob, Read>>
 fn setup<F: Fixture>(protected: bool, recipient: bool) -> Result<Qualified<F>, &'static str> {
     let f = F::make(protected, 255, true, true)?;
     let r = if recipient {
-        let cap = Cap::bootstrap();
+        let cap =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         f.stage_ba(super::rx_ba_tests::record(&f)?, cap)
             .map_err(|_| "stage R before T")?;
         Some(cap)
@@ -53,7 +54,7 @@ fn setup<F: Fixture>(protected: bool, recipient: bool) -> Result<Qualified<F>, &
         None
     };
     f.peer().lock().tx_ba_window = Some(64);
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     f.stage_tx(record(&f)?, cap)
         .map_err(|_| "distinct synthetic T record")?;
     Ok((f, cap, r))
@@ -204,7 +205,11 @@ pub(super) fn refusal_and_legacy<F: Fixture>() -> Result<(), &'static str> {
             9 => b[58..60].copy_from_slice(&0i16.to_le_bytes()),
             _ => b.truncate(191),
         };
-        if f.stage_tx(b, Cap::bootstrap()).is_ok()
+        if f.stage_tx(
+            b,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        )
+        .is_ok()
             || (f.register(0x42a), f.register(0x455)) != original
         {
             return Err("invalid T wrote hardware or could authorize burst");
@@ -227,14 +232,27 @@ pub(super) fn refusal_and_legacy<F: Fixture>() -> Result<(), &'static str> {
     for at in [60, 62, 64] {
         r[at..at + 2].copy_from_slice(&76i16.to_le_bytes());
     }
-    f.stage_ba(r, Cap::bootstrap())
-        .map_err(|_| "valid high-peak R record")?;
-    if f.stage_tx(old, Cap::bootstrap()).is_ok() {
+    f.stage_ba(
+        r,
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+    )
+    .map_err(|_| "valid high-peak R record")?;
+    if f.stage_tx(
+        old,
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+    )
+    .is_ok()
+    {
         return Err("H-alone T identity also authorized changed R program");
     }
     let mut narrowed = record(&f)?;
     narrowed[58..60].copy_from_slice(&68i16.to_le_bytes());
-    if f.stage_tx(narrowed, Cap::bootstrap()).is_ok() {
+    if f.stage_tx(
+        narrowed,
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+    )
+    .is_ok()
+    {
         return Err("narrow T ceiling failed to include prior R automatic-response peaks");
     }
     Ok(())

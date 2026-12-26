@@ -1196,6 +1196,11 @@ impl VirtGpuRenderState {
     ) -> &narf_lib::sync::IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable> {
         &self.syncobjs
     }
+    /// Whether `handle` is one of this open's virtio-gpu buffers.
+    #[cfg(feature = "amdgpu")]
+    pub(crate) fn holds(&self, handle: u32) -> bool {
+        self.find(handle).is_some()
+    }
 }
 
 fn handle_syncobj(nr: u32, arg: usize, state: &VirtGpuRenderState) -> Result<u64, FsError> {
@@ -7890,7 +7895,8 @@ fn handle_create_dumb(
     };
 
     // Allocate contiguous physical pages via the buddy allocator.
-    let frame = narf_memory::frame::alloc_pages_on(0, order).map_err(|_| invalid_at(line!()))?;
+    let frame =
+        narf_memory::frame::alloc_pages_above_min(order).map_err(|_| invalid_at(line!()))?;
     let phys = frame.start_address().raw();
 
     // Zero the buffer so userspace doesn't see stale kernel data.

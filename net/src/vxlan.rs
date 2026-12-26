@@ -654,6 +654,10 @@ pub static VXLAN_LINK_OPS: RtnlLinkOps = RtnlLinkOps {
             .map(|d| d.link)
             .filter(|l| *l != 0)
     },
+    get_link_net: |name| {
+        let devs = DEVS.lock();
+        devs.iter().find(|d| d.name == name).map(|d| d.net_ns_id)
+    },
 };
 
 fn vxlan_xmit_ctx(cookie: u64, frame: &[u8], meta: crate::TxMeta) -> Result<(), ()> {

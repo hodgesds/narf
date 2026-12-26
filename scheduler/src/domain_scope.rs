@@ -247,4 +247,67 @@ mod tests {
         "scheduler/domain",
         smoke_builtin_domain_scope_nests_and_restores
     );
+
+    /// System calls run in USERSPACE_K and allocate from the shared heap,
+    /// past what the quota of one domain's slab would allow all programs
+    /// together; a driver domain keeps its own pages.
+    fn smoke_syscall_allocations_have_no_domain_quota() -> TestResult {
+        use alloc::vec::Vec;
+        use narf_memory::slab::{self, domain};
+
+        const SIZE: usize = 4096;
+        const COUNT: usize = domain::DEFAULT_LIMIT_BYTES / SIZE + 1;
+        let Ok(layout) = core::alloc::Layout::from_size_align(SIZE, 8) else {
+            return TestResult::Fail("bad layout");
+        };
+        let mut blocks = Vec::with_capacity(COUNT + 1);
+        domain::mark_domains_ready();
+        let enabled = domain::enabled();
+        domain::set_enabled(true);
+        let mut refused = false;
+        {
+            let _syscall = BuiltinDomainScope::enter(DomainId::USERSPACE_K);
+            for _ in 0..COUNT {
+                match slab::alloc(layout) {
+                    Ok(block) => blocks.push(block),
+                    Err(_) => {
+                        refused = true;
+                        break;
+                    }
+                }
+            }
+        }
+        let owned = |block| domain::owner(block).map(|(domain, _)| domain);
+        let shared = blocks
+            .iter()
+            .all(|&block| owned(block) != Some(DomainId::USERSPACE_K));
+        let driver = {
+            let _driver = BuiltinDomainScope::enter(DomainId::DRIVER_4);
+            slab::alloc(layout)
+        };
+        let segregated = driver.is_ok_and(|block| {
+            let own = owned(block) == Some(DomainId::DRIVER_4);
+            blocks.push(block);
+            own
+        });
+        domain::set_enabled(enabled);
+        for block in blocks {
+            // SAFETY: from `slab::alloc` with this layout, freed once.
+            unsafe { slab::dealloc(block, layout) };
+        }
+        if refused {
+            return TestResult::Fail("a system call's allocation met a domain quota");
+        }
+        if !shared {
+            return TestResult::Fail("a system call's allocation came from a domain's slab");
+        }
+        if !segregated {
+            return TestResult::Fail("a driver's allocation did not come from its own slab");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/domain",
+        smoke_syscall_allocations_have_no_domain_quota
+    );
 }

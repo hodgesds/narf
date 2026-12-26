@@ -69,8 +69,15 @@ fn strix_boot_refuses_other_gpus_before_allocation() -> TestResult {
     let available = pool.available();
     let device = device_for(0x73df);
     // SAFETY: inert fixture mappings; the identity check precedes any I/O.
-    let result =
-        unsafe { StrixColdBoot::new(&gpu, Cap::bootstrap(), &pool, &device, [0x1000, 0x2000]) };
+    let result = unsafe {
+        StrixColdBoot::new(
+            &gpu,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            &pool,
+            &device,
+            [0x1000, 0x2000],
+        )
+    };
     if !matches!(result, Err(Error::Unsupported)) || pool.available() != available {
         return TestResult::Fail("Strix cold boot accepted another GPU or allocated first");
     }
@@ -94,8 +101,15 @@ fn strix_boot_refuses_phoenix_before_allocation() -> TestResult {
     let available = pool.available();
     let device = device_for(crate::amdgpu::PHOENIX1);
     // SAFETY: inert fixture mappings; the identity check precedes any I/O.
-    let result =
-        unsafe { StrixColdBoot::new(&gpu, Cap::bootstrap(), &pool, &device, [0x1000, 0x2000]) };
+    let result = unsafe {
+        StrixColdBoot::new(
+            &gpu,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            &pool,
+            &device,
+            [0x1000, 0x2000],
+        )
+    };
     if !matches!(result, Err(Error::Unsupported)) || pool.available() != available {
         return TestResult::Fail("Strix cold boot accepted Phoenix or allocated first");
     }

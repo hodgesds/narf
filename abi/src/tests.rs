@@ -1510,7 +1510,8 @@ fn smoke_abi_dispatch_validates_caps_against_owner_table() -> TestResult {
     // slots 0..6, so positions are deterministic (grant -> 6,
     // read -> 7) because installs happen in this order before any
     // task runs.
-    let grant: Cap<TestObj, Grant> = Cap::bootstrap();
+    let grant: Cap<TestObj, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let read: Cap<TestObj, Read> = grant.derive().unwrap();
     let g = grant.slot();
     let r = read.slot();
@@ -1618,11 +1619,13 @@ fn smoke_abi_dispatch_cross_task_caps_fail() -> TestResult {
     narf_scheduler::__reset_queues_for_test();
 
     // A's caps (Endpoint kind) and B's own cap (Domain kind).
-    let grant_a: Cap<TestObj, Grant> = Cap::bootstrap();
+    let grant_a: Cap<TestObj, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let read_a: Cap<TestObj, Read> = grant_a.derive().unwrap();
     let ga = grant_a.slot();
     let a_presented = CapSlot::new(ga.generation, 6, ga.rights, ga.type_tag);
-    let cap_b: Cap<OtherObj, Read> = Cap::bootstrap();
+    let cap_b: Cap<OtherObj, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
 
     // A's ring: control — A presents its own cap, expects Ok.
     let (mut sq_a, sq_rx_a) = submission_channel::<4>();
@@ -1767,7 +1770,8 @@ fn smoke_abi_cap_transfer_end_to_end() -> TestResult {
 
     narf_scheduler::__reset_queues_for_test();
 
-    let grant: Cap<TestObj, Grant> = Cap::bootstrap();
+    let grant: Cap<TestObj, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let read: Cap<TestObj, Read> = grant.derive().unwrap();
     let g = grant.slot();
     let r = read.slot();

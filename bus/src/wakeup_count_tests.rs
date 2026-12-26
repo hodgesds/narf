@@ -27,7 +27,8 @@ fn smoke_bus_wakeup_count_save_and_pending() -> TestResult {
             cfg_phys: narf_memory::PhysAddr::new(0),
         },
     };
-    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let was_armed = wakeup::events_check_enabled();
     // A synthetic device must not reach the live sysfs projections.
     let saved_sysfs = wakeup::__test_swap_sysfs_hook(None);
@@ -111,7 +112,8 @@ fn smoke_bus_wakeup_count_wait_wakes_on_deactivate() -> TestResult {
             cfg_phys: narf_memory::PhysAddr::new(0),
         },
     };
-    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let saved_sysfs = wakeup::__test_swap_sysfs_hook(None);
     let saved_class = wakeup::__test_swap_class_hook(None);
     let count = Arc::new(Counter(AtomicUsize::new(0)));

@@ -196,7 +196,8 @@ pub struct Luks1Header {
 pub enum Luks1Error {
     /// Underlying block I/O failed.
     Io(BlockIoError),
-    /// The block device does not expose 512-byte logical sectors.
+    /// No disk has blocks of the size the device reports, or the payload does
+    /// not start at one.
     UnsupportedLogicalBlockSize,
     /// The header is shorter than 592 bytes.
     ShortHeader,
@@ -470,6 +471,9 @@ pub(crate) struct UnlockedLuks1 {
     /// The payload's engine, allocated and checked before any PBKDF2 work,
     /// not yet keyed.
     pub(crate) engine: CryptEngine,
+    /// 512-byte sectors in a block of the device, of which the payload's
+    /// offset is a multiple.
+    pub(crate) block_sectors: u64,
 }
 
 pub(crate) fn unlock(
@@ -477,15 +481,20 @@ pub(crate) fn unlock(
     passphrase: &[u8],
     policy: Luks1UnlockPolicy,
 ) -> Result<UnlockedLuks1, Luks1Error> {
-    if inner.lba_size() as usize != SECTOR_BYTES {
+    if !crate::is_valid_block_size(inner.lba_size()) {
         return Err(Luks1Error::UnsupportedLogicalBlockSize);
     }
-    let header_sectors = HEADER_BYTES.div_ceil(SECTOR_BYTES);
+    let block_sectors = u64::from(inner.lba_size()) / SECTOR_BYTES as u64;
+    let sectors = inner.capacity().saturating_mul(block_sectors);
     let mut serialized = [0u8; SECTOR_BYTES * 2];
-    inner.read(0, header_sectors as u16, &mut serialized)?;
+    crate::read_bytes(&*inner, 0, &mut serialized)?;
     let header = Luks1Header::parse(&serialized)?;
-    if u64::from(header.payload_offset) >= inner.capacity() {
+    if u64::from(header.payload_offset) >= sectors {
         return Err(Luks1Error::InvalidHeader);
+    }
+    // dm-crypt: "start not aligned to h/w logical block size".
+    if u64::from(header.payload_offset) % block_sectors != 0 {
+        return Err(Luks1Error::UnsupportedLogicalBlockSize);
     }
     if header.master_key_digest_iterations > policy.max_pbkdf2_iterations {
         return Err(Luks1Error::WorkFactorTooLarge);
@@ -529,7 +538,7 @@ pub(crate) fn unlock(
         let material_bytes = key_bytes * slot.stripes as usize;
         let material_sectors = material_bytes.div_ceil(SECTOR_BYTES);
         if material_sectors > u16::MAX as usize
-            || u64::from(slot.key_material_offset) + material_sectors as u64 > inner.capacity()
+            || u64::from(slot.key_material_offset) + material_sectors as u64 > sectors
         {
             return Err(Luks1Error::InvalidHeader);
         }
@@ -547,11 +556,8 @@ pub(crate) fn unlock(
         // starting its IV sector at zero regardless of the keyslot's
         // physical offset. AF_merge consumes only key_bytes * stripes.
         let mut material = Zeroizing::new(alloc::vec![0u8; material_sectors * SECTOR_BYTES]);
-        inner.read(
-            u64::from(slot.key_material_offset),
-            material_sectors as u16,
-            &mut material,
-        )?;
+        let offset = u64::from(slot.key_material_offset) * SECTOR_BYTES as u64;
+        crate::read_bytes(&*inner, offset, &mut material)?;
         keyslot
             .crypt(Dir::Decrypt, 0, &mut material)
             .map_err(api_crypto_error)?;
@@ -576,6 +582,7 @@ pub(crate) fn unlock(
                 header,
                 volume_key,
                 engine,
+                block_sectors,
             });
         }
     }
@@ -863,19 +870,19 @@ pub(crate) mod tests {
     }
     kernel_test_in!("block/luks1", smoke_luks1_af_merge_vector);
 
-    /// A read-only in-memory volume.
-    struct Image(Vec<u8>);
+    /// A read-only in-memory volume on a disk with blocks of the given size.
+    struct Image(Vec<u8>, usize);
 
     impl BlockDeviceSync for Image {
         fn lba_size(&self) -> u32 {
-            SECTOR_BYTES as u32
+            self.1 as u32
         }
         fn capacity(&self) -> u64 {
-            (self.0.len() / SECTOR_BYTES) as u64
+            (self.0.len() / self.1) as u64
         }
         fn read(&self, lba: u64, blocks: u16, out: &mut [u8]) -> Result<(), BlockIoError> {
-            let start = lba as usize * SECTOR_BYTES;
-            let len = usize::from(blocks) * SECTOR_BYTES;
+            let start = lba as usize * self.1;
+            let len = usize::from(blocks) * self.1;
             let bytes = self
                 .0
                 .get(start..start + len)
@@ -901,6 +908,13 @@ pub(crate) mod tests {
     /// with `slot0_iterations`. Slot 1 is enabled with `slot1_iterations`
     /// but no passphrase opens it.
     fn two_slot_volume(slot0_iterations: u32, slot1_iterations: u32) -> Arc<dyn BlockDeviceSync> {
+        Arc::new(Image(
+            two_slot_image(slot0_iterations, slot1_iterations),
+            SECTOR_BYTES,
+        ))
+    }
+
+    fn two_slot_image(slot0_iterations: u32, slot1_iterations: u32) -> Vec<u8> {
         const STRIPES: usize = 4;
         let mut header = header_fixture();
         header[104..108].copy_from_slice(&16u32.to_be_bytes()); // payload sector
@@ -953,7 +967,8 @@ pub(crate) mod tests {
         );
         let slot_key: &[u8; 64] = slot_key.as_slice().try_into().expect("64-byte key");
         narf_crypto::aes_xts_256_encrypt(
-            &Cap::<Key<AesXts256>, Grant>::bootstrap(),
+            &Cap::<Key<AesXts256>, Grant>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             slot_key,
             0,
             &mut material,
@@ -965,8 +980,28 @@ pub(crate) mod tests {
         image[8 * SECTOR_BYTES..9 * SECTOR_BYTES].copy_from_slice(&material);
         // Slot 1's sector stays zero: it decrypts to garbage that fails the
         // digest, as a keyslot the passphrase does not belong to does.
-        Arc::new(Image(image))
+        image
     }
+
+    /// A header and key material that are not at a block's start open on a
+    /// disk with larger blocks, if the payload is at one.
+    fn smoke_luks1_opens_on_large_blocks() -> TestResult {
+        let image = two_slot_image(SLOT0_ITERATIONS, SLOT0_ITERATIONS);
+        for block in [4096, 8192] {
+            let volume = Arc::new(Image(image.clone(), block));
+            match unlock(volume, PASSPHRASE, Luks1UnlockPolicy::default()) {
+                Ok(open) if open.block_sectors as usize * SECTOR_BYTES == block => {}
+                _ => return TestResult::Fail("a volume on large blocks did not open"),
+            }
+        }
+        // The payload starts at 8 KiB, inside this disk's first block.
+        let volume = Arc::new(Image(image, 16384));
+        match unlock(volume, PASSPHRASE, Luks1UnlockPolicy::default()) {
+            Err(Luks1Error::UnsupportedLogicalBlockSize) => TestResult::Pass,
+            _ => TestResult::Fail("a payload inside a block was accepted"),
+        }
+    }
+    kernel_test_in!("block/luks1", smoke_luks1_opens_on_large_blocks);
 
     /// The unlock budget counts only the slots it tries, as cryptsetup tries
     /// them: slot 1 costing 40 times the budget must not refuse a passphrase

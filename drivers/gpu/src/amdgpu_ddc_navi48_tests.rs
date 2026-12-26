@@ -237,7 +237,8 @@ fn fixture(blocks: usize) -> Engine<Fake> {
             busy_reads: 0,
             revoke: None,
         },
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         layout: Layout {
             clock: CLOCK,
             dio: DIO,

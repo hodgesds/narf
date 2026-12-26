@@ -1005,6 +1005,8 @@ pub struct VirtioBlkQueue {
     q: Arc<BlkQueue>,
     flush_supported: bool,
     discard: BlkDiscardLimits,
+    /// Bytes in a logical block, a multiple of the device's sector of 512.
+    lbs: u32,
 }
 
 impl core::fmt::Debug for VirtioBlkQueue {
@@ -1014,12 +1016,27 @@ impl core::fmt::Debug for VirtioBlkQueue {
 }
 
 impl VirtioBlkQueue {
-    pub fn new(q: Arc<BlkQueue>, flush_supported: bool, discard: BlkDiscardLimits) -> Self {
+    pub fn new(
+        q: Arc<BlkQueue>,
+        flush_supported: bool,
+        discard: BlkDiscardLimits,
+        lbs: u32,
+    ) -> Self {
         Self {
             q,
             flush_supported,
             discard,
+            lbs,
         }
+    }
+
+    /// `blocks` blocks at `lba` as the device's first sector and their count.
+    fn sectors(&self, lba: u64, blocks: u32) -> Option<(u64, u64)> {
+        let scale = u64::from(self.lbs / 512);
+        let count = u64::from(blocks) * scale;
+        let first = lba.checked_mul(scale)?;
+        first.checked_add(count)?;
+        Some((first, count))
     }
 }
 
@@ -1034,7 +1051,7 @@ fn map_status(status: u8) -> Result<(), narf_block::BlockError> {
 impl narf_block::BlockQueue for VirtioBlkQueue {
     fn limits(&self) -> narf_block::QueueLimits {
         narf_block::QueueLimits {
-            logical_block_size: 512,
+            logical_block_size: self.lbs,
             max_transfer_bytes: crate::blk_pci::MAX_IO_SECTORS as u32 * 512,
             max_segments: self.q.max_segments() as u32,
             max_segment_bytes: crate::blk_pci::MAX_IO_SECTORS as u32 * 512,
@@ -1058,16 +1075,17 @@ impl narf_block::BlockQueue for VirtioBlkQueue {
                     self.discard.max_write_zeroes_sectors,
                 )
             };
+            let max = max - max % (self.lbs / 512);
             if max == 0 {
                 return narf_block::queue::ready_completion(user_tag, Err(BlockError::IOError));
             }
-            if req.lba.checked_add(req.blocks as u64).is_none() {
+            let Some((first, count)) = self.sectors(req.lba, req.blocks) else {
                 return narf_block::queue::ready_completion(
                     user_tag,
                     Err(BlockError::InvalidRange),
                 );
-            }
-            let chunks = discard_chunks(req.lba, req.blocks as u64, max);
+            };
+            let chunks = discard_chunks(first, count, max);
             let q = Arc::clone(&self.q);
             let lba = req.lba;
             return Box::pin(async move {
@@ -1100,21 +1118,22 @@ impl narf_block::BlockQueue for VirtioBlkQueue {
                 Err(BlockError::PermissionDenied),
             );
         };
-        let len = req.blocks as usize * 512;
+        let len = req.blocks as usize * self.lbs as usize;
         if len == 0 {
             return narf_block::queue::ready_completion(user_tag, Ok(()));
         }
-        if len > buffer.len()
-            || req.blocks > crate::blk_pci::MAX_IO_SECTORS as u32
-            || req.lba.checked_add(req.blocks as u64).is_none()
-        {
-            return narf_block::queue::ready_completion(user_tag, Err(BlockError::InvalidRange));
-        }
+        let most = crate::blk_pci::MAX_IO_SECTORS as usize * 512;
+        let sector = match self.sectors(req.lba, req.blocks) {
+            Some((first, _)) if len <= buffer.len() && len <= most => first,
+            _ => {
+                return narf_block::queue::ready_completion(user_tag, Err(BlockError::InvalidRange))
+            }
+        };
         let q = Arc::clone(&self.q);
         let flush_after = fua && self.flush_supported;
         let lba = req.lba;
         Box::pin(async move {
-            let mut result = submit_async(Arc::clone(&q), op, lba, Some(buffer), len)
+            let mut result = submit_async(Arc::clone(&q), op, sector, Some(buffer), len)
                 .await
                 .map_err(|_| BlockError::IOError)
                 .and_then(map_status);
@@ -1179,7 +1198,10 @@ impl narf_block::BlockQueue for VirtioBlkQueue {
                 Err(BlockError::PermissionDenied),
             );
         };
-        let Some(segs) = req.segments(&list, 512) else {
+        let (Some(segs), Some((sector, _))) = (
+            req.segments(&list, self.lbs),
+            self.sectors(req.lba, req.blocks),
+        ) else {
             return narf_block::queue::ready_completion(user_tag, Err(BlockError::InvalidRange));
         };
         let segs: Vec<(u64, u32)> = segs.iter().map(|s| (s.dma, s.len)).collect();
@@ -1188,7 +1210,7 @@ impl narf_block::BlockQueue for VirtioBlkQueue {
         let flush_after = fua && self.flush_supported;
         let lba = req.lba;
         Box::pin(async move {
-            let mut result = submit_async_segments(Arc::clone(&q), op, lba, segs, list)
+            let mut result = submit_async_segments(Arc::clone(&q), op, sector, segs, list)
                 .await
                 .map_err(|_| BlockError::IOError)
                 .and_then(map_status);

@@ -61,7 +61,8 @@ const IFTYPE_P2P_CLIENT: u32 = 8;
 struct Made {
     wiphy: u64,
     name: String,
-    netdevs: Vec<String>,
+    /// The kernel's own name of each netdev, and the name its directory has.
+    netdevs: Vec<(String, Arc<str>)>,
 }
 
 static MADE: IrqSafeSpinLock<Vec<Made>> = IrqSafeSpinLock::new(Vec::new());
@@ -177,20 +178,24 @@ fn refresh() {
             continue;
         };
         let m = &mut made[slot];
-        m.netdevs.retain(|name| {
-            let keep = w.netdevs.iter().any(|(n, ..)| n == name);
+        // `ieee80211_debugfs_rename_netdev`: a directory follows the name that
+        // programs see.
+        m.netdevs.retain(|(name, shown)| {
+            let keep = w.netdevs.iter().any(|(n, ..)| n == name)
+                && narf_net::iface::ifname_of(name) == *shown;
             if !keep {
-                dir.remove(&format!("netdev:{name}"));
+                dir.remove(&format!("netdev:{shown}"));
             }
             keep
         });
         for (name, txpower, station) in &w.netdevs {
-            let Some(nd) = dir.dir(&format!("netdev:{name}")) else {
+            let shown = narf_net::iface::ifname_of(name);
+            let Some(nd) = dir.dir(&format!("netdev:{shown}")) else {
                 continue;
             };
             populate_netdev(&nd, w.wiphy, name, *txpower, *station);
-            if !m.netdevs.contains(name) {
-                m.netdevs.push(name.clone());
+            if !m.netdevs.iter().any(|(known, _)| known == name) {
+                m.netdevs.push((name.clone(), shown));
             }
         }
     }

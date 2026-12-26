@@ -110,7 +110,8 @@ fn fixture(slot: u8, pmc: u16, template: &str) -> Option<Fixture> {
             cfg_phys: narf_memory::PhysAddr::new(0),
         },
     };
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let io = Arc::new(Pmcsr {
         pmc,
         reg: IrqSafeSpinLock::new(0),

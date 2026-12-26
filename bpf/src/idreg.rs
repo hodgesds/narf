@@ -342,9 +342,10 @@ mod tests {
         use crate::map::{BpfMap, BpfMapCap, MapAttr, MapKind};
         use narf_capabilities::{Cap, Grant};
 
-        // One bootstrap for this smoke; `Cap::bootstrap()` allocates an
+        // One bootstrap for this smoke; `Cap::bootstrap_with` allocates an
         // object-table slot per call.
-        let cap: Cap<BpfMapCap, Grant> = Cap::bootstrap();
+        let cap: Cap<BpfMapCap, Grant> =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         let m = BpfMap::create(
             &cap,
             MapAttr {
@@ -402,7 +403,8 @@ mod tests {
         use crate::map::{BpfMap, BpfMapCap, MapAttr, MapKind};
         use narf_capabilities::{Cap, Grant};
 
-        let cap: Cap<BpfMapCap, Grant> = Cap::bootstrap();
+        let cap: Cap<BpfMapCap, Grant> =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         let attr = MapAttr {
             kind: MapKind::Array,
             key_size: 4,

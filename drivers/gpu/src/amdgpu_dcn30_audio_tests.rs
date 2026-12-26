@@ -117,7 +117,10 @@ fn engine() -> (Engine<Fake>, Wake) {
         writes: writes.clone(),
         gone: None,
     };
-    let mut e = Engine::new_with(fake, Cap::bootstrap());
+    let mut e = Engine::new_with(
+        fake,
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+    );
     // The host's codec: every port pin a jack (Pin Default 0x185600f0).
     for ep in 0..8 {
         e.io.ep[ep][AZ_CONFIG_DEFAULT as usize] = 0x1856_00f0;
@@ -524,7 +527,7 @@ fn dcn30_audio_failure_and_cancellation_retain_the_record() -> TestResult {
     // Revoked authority: nothing is written.
     let (mut e, mut wake) = engine();
     live(&mut e, 0, 0);
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     e.authority = cap;
     cap.revoke();
     if run(e.start(AudioStream::hdmi(0, 0, p1080()), sink(), &mut wake)) != Err(Error::Revoked)

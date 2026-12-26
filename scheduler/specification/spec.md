@@ -247,6 +247,9 @@ pub fn cpus_running_user(selects: impl FnMut(&AddressSpace) -> bool) -> CpuMask;
 pub fn set_user_perf_switch_hook(hook: fn(task: u64, running: bool));
 /// In that hook, when a task leaves the CPU: whether it was preempted.
 pub fn stackful::perf_switch_preempted() -> bool;
+/// Runs when a CPU goes idle, with interrupts masked, after the last look for
+/// work. What it leaves to `narf_lib::deferred_wake` is done before the CPU sleeps.
+pub fn set_user_perf_idle_hook(hook: fn());
 pub unsafe fn set_current_user_context(context: *mut ());
 pub fn current_user_context() -> *mut ();
 #[cfg(target_arch = "x86_64")]

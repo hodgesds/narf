@@ -91,6 +91,7 @@ impl Devices {
                 )
             },
             detach: narf_net::tun_pi::tun_detach,
+            name: narf_net::tun_pi::tun_name,
             read: narf_net::tun_pi::tun_read,
             write: narf_net::tun_pi::tun_write,
             set_persist: narf_net::tun_pi::tun_set_persist,
@@ -283,9 +284,19 @@ fn smoke_abi_tun_devices_belong_to_the_openers_net_namespace() -> TestResult {
         let ns = crate::namespaces::current_net_ns(FAKE_TASK)
             .ok_or("no private network namespace")?
             .id();
-        // NARF's device names are unique across namespaces: taken, not found.
-        if try_iff("abitun0", TUN)? != EEXIST {
+        // The name is free here: the file has a new device, which ends with it.
+        let before = narf_net::iface::dev_get_by_name(0, "abitun0").map(|dev| dev.ifindex);
+        let fd = open()?;
+        let made = set_iff(fd, "abitun0", TUN);
+        let theirs = narf_net::iface::dev_get_by_name(ns, "abitun0").map(|dev| dev.ifindex);
+        close(fd);
+        if made != 0 || theirs.is_none() || theirs == before {
             return Err("a device of another network namespace was reached");
+        }
+        if narf_net::iface::dev_get_by_name(0, "abitun0").map(|dev| dev.ifindex) != before
+            || narf_net::iface::dev_get_by_name(ns, "abitun0").is_some()
+        {
+            return Err("the end of a device touched the other one of its name");
         }
         if set_iff(host, "abitun1", TUN) != EPERM {
             return Err("a file of the initial namespace took the new one's authority");

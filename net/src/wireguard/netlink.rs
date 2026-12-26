@@ -333,7 +333,7 @@ fn lookup_interface(tb: &[Option<&[u8]>], ctx: &RequestContext<'_>) -> Result<Ar
     } else {
         ifname
             .and_then(ifname_of)
-            .and_then(|n| crate::iface::lookup_in(ctx.net_ns_id, n))
+            .and_then(|n| crate::iface::dev_get_by_name(ctx.net_ns_id, n))
     };
     let netdev = netdev.ok_or(ENODEV)?;
     by_ifindex(netdev.ifindex).ok_or(EOPNOTSUPP)
@@ -423,7 +423,7 @@ fn device_head(d: &DeviceSnapshot) -> Attrs {
     a.put(WGDEVICE_A_LISTEN_PORT, &d.listen_port.to_ne_bytes());
     a.put(WGDEVICE_A_FWMARK, &d.fwmark.to_ne_bytes());
     a.put(WGDEVICE_A_IFINDEX, &d.ifindex.to_ne_bytes());
-    let mut name = Vec::from(d.name.as_bytes());
+    let mut name = Vec::from(crate::iface::ifname_of(&d.name).as_bytes());
     name.push(0);
     a.put(WGDEVICE_A_IFNAME, &name);
     if let (Some(private), Some(public)) = (&d.private_key, &d.public_key) {

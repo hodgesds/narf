@@ -858,6 +858,32 @@ fn smoke_bond_primary_reselect() -> TestResult {
 }
 kernel_test_in!("net/bonding", smoke_bond_primary_reselect);
 
+/// `bond_slave_netdev_event(NETDEV_CHANGENAME)`: the primary is a name. The slave
+/// that loses it is the primary no longer, and the one that gets it is.
+fn smoke_bond_primary_follows_the_name() -> TestResult {
+    const NAME: &str = "bondtren0";
+    let outcome = (|| {
+        setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
+        enslave_and_up()?;
+        store("primary", S0).map_err(|_| "store primary")?;
+        expect_active(S0, "the primary is not active")?;
+        iface::dev_change_name(0, S0, NAME).map_err(|_| "rename")?;
+        iface::dev_change_name(0, S1, S0).map_err(|_| "rename to the primary's name")?;
+        // The slaves are named by their keys here: S1 has the name S0 now.
+        let active = bonding::bond_info(BOND).map(|(_, _, active, _)| active);
+        if active != iface::ifindex_of(S1) {
+            return Err("the slave that got the primary's name is not active");
+        }
+        iface::dev_change_name(0, S1, S1).map_err(|_| "rename back")?;
+        iface::dev_change_name(0, S0, S0).map_err(|_| "rename back")?;
+        expect_active(S0, "the slave that got its name back is not active")
+    })();
+    let _ = iface::dev_change_name(0, S1, S1);
+    let _ = iface::dev_change_name(0, S0, S0);
+    result(outcome)
+}
+kernel_test_in!("net/bonding", smoke_bond_primary_follows_the_name);
+
 /// `fail_over_mac` (`bond_do_fail_over_mac`): one address for all, the
 /// active slave's, or one that moves with the active slave.
 fn smoke_bond_fail_over_mac() -> TestResult {
@@ -2522,7 +2548,7 @@ fn find_attr(raw: &[u8], kind: u16) -> Option<Vec<u8>> {
 fn slave_data(name: &str) -> Result<Vec<u8>, &'static str> {
     use crate::netlink_route::link_ops as ops;
     let ifindex = iface::ifindex_of(name).ok_or("slave index")?;
-    let link = ops::fill_link(name, ifindex, true);
+    let link = ops::fill_link(name, ifindex, (0, 0), true);
     let info = find_attr(&link, ops::IFLA_LINKINFO).ok_or("linkinfo")?;
     if find_attr(&info, ops::IFLA_INFO_SLAVE_KIND).as_deref() != Some(&b"bond\0"[..]) {
         return Err("a slave's link message without IFLA_INFO_SLAVE_KIND");

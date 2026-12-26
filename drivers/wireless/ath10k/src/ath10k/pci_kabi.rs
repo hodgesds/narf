@@ -270,7 +270,9 @@ fn probe_device(dev: u64) -> i32 {
         );
     }
     let cap: Cap<BusDeviceCap, Write> = Cap::probe_grant();
-    platform::spawn(super::pci::boot_task(device, cap, mmio, hw_rev, revision));
+    platform::spawn(platform::future_heap::build(move || {
+        super::pci::boot_task(device, cap, mmio, hw_rev, revision)
+    }));
     let _ = platform::EXEC.run();
     0
 }
