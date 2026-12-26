@@ -616,7 +616,7 @@ fn socket_objects() -> Result<(), &'static str> {
     let open = |domain: u16| {
         as_member(|| {
             let args = a2(u64::from(domain), u64::from(SOCK_DGRAM), 0);
-            call(Syscall::Socket.raw(), args)
+            call(Syscall::SocketOpen.raw(), args)
         })
         .ok_or("no answer to socket")
     };
@@ -650,9 +650,9 @@ kernel_test_in!(
 fn epoll_watches() -> Result<(), &'static str> {
     const EPOLL_CTL_ADD: u64 = 1;
     const EPOLL_CTL_DEL: u64 = 2;
-    let epoll = call(Syscall::EpollCreate1.raw(), a0(0)).ok_or("no epoll")?;
+    let epoll = call(Syscall::EpollCreate.raw(), a0(0)).ok_or("no epoll")?;
     let args = a2(u64::from(AF_UNIX), u64::from(SOCK_DGRAM), 0);
-    let socket = call(Syscall::Socket.raw(), args).ok_or("no socket")?;
+    let socket = call(Syscall::SocketOpen.raw(), args).ok_or("no socket")?;
     // `struct epoll_event` with EPOLLIN.
     let mut event = [0u8; 16];
     event[0] = 1;
