@@ -833,6 +833,7 @@ fn smoke_fat_statfs_counts_clusters() -> TestResult {
         Some(Ok(stat)) if stat.blocks_free == 122 => {}
         _ => return TestResult::Fail("statfs did not see the cluster the write allocated"),
     }
+    drop(file);
     if !matches!(poll_once(root.unlink("HI.TXT")), Some(Ok(()))) {
         return TestResult::Fail("unlink failed");
     }
@@ -1639,8 +1640,8 @@ kernel_test_in!(
 /// The shared page cache keys retained pages by
 /// `mmap_backing_identity`, so the identity must belong to the file,
 /// not to the node an open minted (issue #679): two opens of one file
-/// report the volume anchor for its directory entry, a different file
-/// reports a different anchor, and the value survives the first open.
+/// report the locator that they share, a different file reports a
+/// different one, and the value survives the first open.
 fn smoke_fat_mmap_identity_is_per_file() -> TestResult {
     use narf_block::ram::RamBlockDevice;
     use narf_filesystem::FsInstance;
@@ -1687,14 +1688,12 @@ fn smoke_fat_mmap_identity_is_per_file() -> TestResult {
 kernel_test_in!("drivers/fs/fat", smoke_fat_mmap_identity_is_per_file);
 
 /// Slot reuse after rename (issue #679): rename vacates a directory
-/// slot without re-keying the moved file's open nodes, and a later
-/// create reuses the tombstoned slot. The new tenant necessarily
-/// shares the slot's identity anchor — what must separate the two
-/// files is the generation: rename and create each issue a fresh
-/// one, so neither the moved file's retained pages nor the still-open
-/// pre-rename node's pages can validate against the new tenant (and
-/// vice versa). A fresh lookup of the renamed file keys by its new
-/// slot instead.
+/// slot, and a later create reuses it. The new tenant has an identity
+/// of its own, and rename and create each issue a fresh generation as
+/// well, for a page that outlives the nodes of its file: neither the
+/// moved file's retained pages nor the still-open pre-rename node's
+/// pages can validate against the new tenant (and vice versa). A
+/// fresh lookup of the renamed file finds the same pages.
 fn smoke_fat_mmap_identity_slot_reuse_after_rename() -> TestResult {
     use narf_block::ram::RamBlockDevice;
     use narf_filesystem::FsInstance;
@@ -1717,7 +1716,7 @@ fn smoke_fat_mmap_identity_slot_reuse_after_rename() -> TestResult {
     if poll_once(a.write(0, b"AAAA-DATA")).and_then(|r| r.ok()) != Some(9) {
         return TestResult::Fail("write through AAAA.TXT failed");
     }
-    let id_a = a.mmap_backing_identity();
+    let (id_a, ino_a) = (a.mmap_backing_identity(), a.ino());
     let gen_a = match a.mmap_cache_generation() {
         Some(g) => g,
         None => return TestResult::Fail("AAAA.TXT reports no cache generation"),
@@ -1736,27 +1735,32 @@ fn smoke_fat_mmap_identity_slot_reuse_after_rename() -> TestResult {
         Some(Ok(f)) => f,
         _ => return TestResult::Fail("create CCCC.TXT failed"),
     };
-    if c.mmap_backing_identity() != id_a {
+    if c.ino() != ino_a {
         return TestResult::Fail("create did not reuse the renamed-away slot (test premise)");
+    }
+    if c.mmap_backing_identity() == id_a {
+        return TestResult::Fail("new tenant of a reused slot has the old tenant's pages");
     }
     if c.mmap_cache_generation() == Some(gen_a) {
         return TestResult::Fail(
             "new tenant of a reused slot validates against the old tenant's generation",
         );
     }
-    // The still-open pre-rename node keeps the old slot's identity,
-    // but rename moved that slot's generation: its retained pages
-    // are retired too, not silently carried to the new tenant.
+    // Rename moved the generation: the pages retained before it are
+    // retired too, not silently carried to the new tenant.
     if a.mmap_cache_generation() == Some(gen_a) {
         return TestResult::Fail("rename did not invalidate the moved file's retained pages");
     }
-    // A fresh lookup of the renamed file keys by its new slot.
+    // A fresh lookup of the renamed file finds the open node's pages.
     let b = match poll_once(root.lookup_async("BBBB.TXT")) {
         Some(Ok(f)) => f,
         _ => return TestResult::Fail("lookup BBBB.TXT failed"),
     };
-    if b.mmap_backing_identity() == id_a {
-        return TestResult::Fail("renamed file kept its old slot identity on fresh lookup");
+    if a.mmap_backing_identity() != id_a
+        || b.mmap_backing_identity() != id_a
+        || a.mmap_cache_generation() != b.mmap_cache_generation()
+    {
+        return TestResult::Fail("two nodes of a renamed file have different pages");
     }
     // The inode key names the file, not the slot.
     if a.inode_key() != b.inode_key() {
