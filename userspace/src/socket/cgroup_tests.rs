@@ -556,7 +556,6 @@ fn network_objects() -> Result<(), &'static str> {
     let add_addr = || ask(RTM_NEWADDR, &on, &addr4);
     let del_addr = || ask(RTM_DELADDR, &on, &addr4);
     charged_while_kept(add_addr, del_addr, ENOBUFS)?;
-    let mut on = on;
     on[..2].copy_from_slice(&[10, 64]);
     let ip6 = [0x20, 1, 0xd, 0xb8, 7, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
     let addr6: [(u16, &[u8]); 1] = [(2, &ip6)];
