@@ -257,6 +257,9 @@ options, creator uid/gid and whether this is the initial mount namespace.
 - `register_fs_type(FileSystemType)` registers a contextual constructor.
 - `register_fstype(name, FsBuilder)` adapts the existing source/options
   callback; `register_block_fstype` also records the block-device requirement.
+- `check_disk_blocks(dev, most, complaint)` refuses (`InvalidData`, `EINVAL`)
+  a disk whose logical blocks are above the `most` bytes that a type takes,
+  with the line that Linux prints then on the console.
 - Duplicate registration replaces the descriptor. Exact names precede
   explicitly enabled `name.subtype` matches. Aliases are separate entries.
 - `FileSystemType::owner` (`MountOwner`, set with `owned_by`) says whose
@@ -870,7 +873,17 @@ where files on it are still open.
 
 `/dev` block nodes (`BlockFile`) split a request into device calls of at
 most `max_chunk_lbas(block_size)` LBAs (≤ 65 535, ≤ 1 MiB) and return the
-short count when a later chunk fails. `efivarfs` is read-only (EROFS, mounted
+short count when a later chunk fails. A write of a part of a logical block
+reads the block first; the writes of one device that meet in a block take
+turns, whatever node they come through, so neither undoes the other.
+`FileOps::block_limits() -> Option<block_node::BlockLimits>` gives the logical
+block, `io_min` and the memory alignment of the disk behind a block node (`None`
+for any other file), and `block_node::limits_of(rdev)` the same for a device
+number. `BLKBSZGET` reports a block size of up to a page that the size of the
+device allows, or what `BLKBSZSET` set since the device was first opened.
+`block_node::BlockClaims` is what makes the writes take turns, for a
+filesystem that writes parts of blocks as well.
+`efivarfs` is read-only (EROFS, mounted
 `ro`) only under `narf.disks=root-ro`; every other policy mounts it
 read-write, matching Linux (`efivarfs::efivars_writable`). pstore (§3.9) asks
 the same function before it writes or erases a record.
@@ -1265,6 +1278,13 @@ pub trait DirOps {
         gid: u32,
     ) -> FsFuture<'_, Arc<dyn FileOps>>;
     fn mkdir_with_attrs(&self, name: &str, attrs: NewDirAttrs) -> FsFuture<'_, Arc<dyn DirOps>>;
+    fn symlink_with_owner(
+        &self,
+        name: &str,
+        target: &str,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'_, Arc<dyn FileOps>>;
 }
 pub struct ReadOptions { pub nonblocking: bool } // Default: false
 pub trait FileOps {
@@ -1467,9 +1487,15 @@ opens it to no one too early; what is refused removes the node again. A tmpfs
 directory, FIFO or device node counts against the inode quota of its owner, and
 a chown moves the charge. FIFOs and device nodes there keep an access ACL
 (`shmem_special_inode_operations`), and a FIFO keeps its special mode bits.
+`DirOps::symlink_with_owner(name, target, uid, gid)` is `DirOps::symlink` with
+the owner of the link, in the same way; a FUSE server gives the owner itself.
 
 `DirOps::tmpfile(mode, uid, gid)` makes the inode of an `O_TMPFILE` in the same
 way: with its mode and owner and charged to that owner's quota, or not at all.
+tmpfs, Btrfs, ext2/ext3/ext4, MINIX, overlayfs (its upper layer) and FUSE have
+it (`DirOps::supports_tmpfile`); elsewhere the open is EOPNOTSUPP.
+`DirOps::link_node` gives the open file its first name, and an open file that
+has one another.
 
 `DirOps::create_socket_with_attrs` carries the resolved filesystem owner and
 mode for a pathname Unix socket. `MemFs` / tmpfs initialise both ownership and
@@ -1714,6 +1740,10 @@ task of its own where the stack of its submitter runs low, charged to the same
 process, and is an I/O error when there is no memory for a stack or when it has
 been handed on more often than there are loop devices. `LOOP_CHANGE_FD`
 takes only a file that gives the device the same number of sectors.
+`LOOP_SET_BLOCK_SIZE` takes any logical block of the block layer (512 to 65536,
+0 for the default) while nothing has claimed the disk (`EBUSY`), and reads its
+partitions again; `LO_FLAGS_DIRECT_IO` needs blocks no smaller than those of the
+disk that backs the device.
 Its default FileOps implementation delegates to the existing ioctl hook;
 overlay forwards it to the active file of a special file, and refuses one on a
 regular file that was in a lower layer when it was looked up, as
@@ -3659,7 +3689,8 @@ nothing below runs for it.
    `sync_inodes_sb(&bdi)`, then the filesystem's `sync_fs`, reporting
    `bdi.check_errors()`.
 6. The node's drop calls `wb.evict()`; the last unlink calls
-   `wb.clear_nlink()`; the superblock's teardown awaits
+   `wb.clear_nlink()`, and the first name of a file made without one
+   `wb.restore_nlink()`; the superblock's teardown awaits
    `bdi.unregister_and_wait()` (the VFS does so after the final
    `sync_filesystem` of a deactivated superblock, §3.5.2), so unmount does
    not return while a flusher pass is still writing. The sync
@@ -3711,6 +3742,7 @@ impl WbInode {
                ino: u64, ops: Weak<dyn InodeWritebackOps>) -> Arc<Self>;
     pub fn mark_dirty(self: &Arc<Self>, flags: u32);  // __mark_inode_dirty
     pub fn clear_nlink(&self);                        // i_nlink reached 0
+    pub fn restore_nlink(&self);                      // and left it again
     pub fn evict(&self);                              // from the node's drop
     pub fn set_error(&self, error: FsError);          // mapping_set_error
     pub fn check_errors(&self) -> Result<(), FsError>;// filemap_check_errors

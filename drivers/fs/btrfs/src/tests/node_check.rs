@@ -11,7 +11,7 @@ const SECTOR: u64 = 4096;
 const LOGICAL: u64 = 1 << 40;
 
 fn key(objectid: u64) -> BtrfsKey {
-    BtrfsKey::new(objectid, format::INODE_ITEM_KEY, 0)
+    BtrfsKey::new(objectid, PLAIN_KEY, 0)
 }
 
 /// `btrfs_check_leaf` and `btrfs_check_node`: a node in order passes, one with
@@ -192,7 +192,7 @@ fn smoke_btrfs_commit_descends_to_a_leaf() -> TestResult {
             let cow = PathCow::new(&vol, gen, root, level).await?;
             cow.apply(&mut alloc, &edits).await.map(|_| ())
         });
-        if done != Some(Err(FsError::InvalidData)) {
+        if done != Some(Err(crate::volume::DAMAGED)) {
             return TestResult::Fail(what);
         }
     }

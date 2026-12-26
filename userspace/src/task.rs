@@ -187,6 +187,11 @@ pub struct Task {
     /// `task->perf_event_ctxp` is `TASK_TOMBSTONE`: the task is past
     /// `perf_event_exit_task` and no perf event can be opened on it.
     pub(crate) perf_exited: AtomicBool,
+    /// `task_struct::unwind_info`: the user's frames that samples of the task
+    /// in the kernel leave for its return to user mode.
+    pub(crate) unwind: crate::perf_event::Unwind,
+    /// The page fault that the task resolves now, for perf.
+    pub(crate) served_fault: crate::perf_event::ServedFault,
 
     /// An exec or exit of the whole group, shared by its threads.
     pub(crate) group_exec: Arc<crate::group_exec::GroupExec>,
@@ -334,6 +339,8 @@ impl Task {
             rlimits_rebound: AtomicBool::new(false),
             group_exiting: core::sync::atomic::AtomicBool::new(false),
             perf_exited: AtomicBool::new(false),
+            unwind: crate::perf_event::Unwind::new(),
+            served_fault: crate::perf_event::ServedFault::new(),
             group_exec,
             seccomp_work: AtomicU8::new(crate::seccomp::SECCOMP_WORK_UNKNOWN),
             spec_flags: AtomicU8::new(0),
@@ -751,6 +758,20 @@ pub(crate) fn refresh_cgroup_id(tid: u64) -> bool {
     }
 }
 
+/// Pass `f` the task that this CPU executes. `None` for a kernel task, and
+/// between two tasks. Takes no lock and may run in an NMI.
+pub(crate) fn with_running_task<R>(f: impl FnOnce(&Task) -> R) -> Option<R> {
+    let ptr = narf_scheduler::stackful::current_user_context().cast::<Task>();
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `publish_current_task` installs `Arc::as_ptr(task)`, and the
+    // future of the task that this CPU executes retains that Arc. The caller
+    // runs on the task's stack or has interrupted it, so it stays that long.
+    let task = unsafe { &*ptr };
+    (task.tid == narf_scheduler::current_task_id().raw()).then(|| f(task))
+}
+
 /// The cgroup id of `tid` ([`Task::cgroup_id`]) while it is what this CPU
 /// executes. `None` for a kernel task, and between two tasks. Takes no lock and
 /// may run in an NMI.
@@ -1036,10 +1057,9 @@ pub(crate) fn thread_group_cpu_ns_try(tid: u64) -> Option<u64> {
         .map(narf_scheduler::TaskTimes::total_ns)
 }
 
-/// Non-blocking form for timer-trap callers (the unix-latency-trace
-/// diagnostics). `None` means registry lock contention; an absent task is a
-/// successful zero snapshot.
-#[cfg(feature = "unix-latency-trace")]
+/// Non-blocking form for an interrupt or NMI (perf's clocks, and the
+/// unix-latency-trace diagnostics). `None` means registry lock contention; an
+/// absent task is a successful zero snapshot.
 pub(crate) fn cpu_times_try(tid: u64) -> Option<narf_scheduler::TaskTimes> {
     let tasks = task_registry_shard(tid).tasks.try_lock()?;
     Some(

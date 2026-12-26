@@ -171,6 +171,13 @@ also consult upstream Linux GPL sources.
   transfer may be outstanding per endpoint (isochronous
   pipeline depth 1, unlike xHCI), and stale handles fail
   closed by generation after disconnect.
+  A descriptor holds at most 16 KiB on EHCI, 4 KiB on OHCI and one
+  packet on UHCI, in whole packets. A short packet ends a bulk or
+  interrupt read, and takes a control read to its status stage, on all
+  three kinds (Linux `qtd_fill`, `td_submit_urb`, `ed_halted`,
+  `uhci_fixup_short_transfer`). A split control or bulk transfer that
+  fails without a stall or is cancelled is followed by
+  `CLEAR_TT_BUFFER` to the hub.
   An unlinked queue head, its descriptors and its transfer buffers
   stay allocated until a running controller has let go of them:
   three frame boundaries on all three kinds, on EHCI also an
@@ -1867,14 +1874,14 @@ the USB download itself remains a target-silicon gate.
   whose READ CAPACITY(10) saturates at 0xFFFFFFFF escalates to READ
   CAPACITY(16); LUNs past 2 TiB use the 16-byte READ(16) / WRITE(16)
   command forms with 64-bit LBAs throughout the driver and adapter.
-  A LUN's blocks are 512, 1024, 2048 or 4096 bytes, over BOT and UAS
+  A LUN's blocks are a power of two from 512 to 65536 bytes, over BOT and UAS
   alike; zero stands for 512, and a LUN that reports any other size is
   a disk of no size that only `/dev/sg*` reaches (`sd_read_capacity`).
   A LUN that saturates READ CAPACITY(10) and refuses READ CAPACITY(16)
   has 0xFFFFFFFF for its last block.
   The driver's read/write entry points chunk arbitrary-size requests
   internally into sequential BOT commands of at most 4 KiB (also at
-  most eight logical blocks), so no caller has to split; the
+  most eight logical blocks, and one block where a block is larger), so no caller has to split; the
   `BlockDeviceSync` adapter keeps one per-device claim held for the
   entire request. This supports 16 KiB btrfs metadata on both
   512-byte and 4 KiB logical-block media without exceeding the xHCI

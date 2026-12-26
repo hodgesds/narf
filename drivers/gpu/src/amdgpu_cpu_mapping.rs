@@ -323,7 +323,7 @@ pub(crate) fn relocate(object: &Arc<GemObject>, to_vram: bool) -> Result<(), FsE
             result => return result,
         },
     };
-    let source = {
+    let mut source = {
         let placement = object.placement.lock();
         if backing.moving.swap(true, Ordering::AcqRel) {
             return Err(FsError::Busy);
@@ -436,6 +436,9 @@ pub(crate) fn relocate(object: &Arc<GemObject>, to_vram: bool) -> Result<(), FsE
     // `moving` clears first, then `source` (possibly the old generation's
     // last lease) is released after every alias and row is retired.
     drop(moving);
+    if result.is_ok() {
+        super::replaced_by_cpu(&mut source);
+    }
     drop(source);
     result
 }
@@ -475,6 +478,7 @@ pub(crate) fn destination(object: &GemObject, to_vram: bool) -> Result<GemPlacem
             _held: Arc::new(held),
         },
         gart: crate::amdgpu_gart::Entry::default(),
+        wipe: super::wipe_on_release(object.card, object.flags),
     })
 }
 

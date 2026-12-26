@@ -34,7 +34,7 @@ discard/TRIM, flush, write-zeroes, zone management (deferred).
 
 ```rust
 pub trait BlockDevice: Send + Sync {
-    fn logical_block_size(&self) -> u32;          // e.g. 512 or 4096
+    fn logical_block_size(&self) -> u32;          // 512 to 65536, a power of two
     fn physical_block_size(&self) -> u32;
     fn capacity_blocks(&self) -> u64;
     fn supports(&self, feat: BlockFeature) -> bool;
@@ -94,6 +94,12 @@ no data, so there is nothing to encrypt), and `PolicyGuard` gates both
 on the write policy — a read-only guard neither advertises Discard nor
 forwards a trim, matching the queued path, which refuses
 `BlockOp::Trim` via `op_writes`.
+
+A logical block is a power of two from 512 bytes to `MAX_BLOCK_SIZE` (64 KiB,
+Linux `BLK_MAX_BLOCK_SIZE`), checked by `is_valid_block_size`
+(`blk_validate_block_size`). A device that reports any other size is not
+registered. Nothing here or above may assume that a block fits in a page:
+`read_bytes(dev, offset, &mut out)` reads a byte range whatever the block.
 
 Two more methods are for devices that keep their data in memory, like zram.
 `swap_blocks_freed(lba, n_blocks)` says that swap no longer needs those blocks
@@ -276,7 +282,12 @@ pub fn find_block_device(name: &str) -> Option<Arc<dyn BlockDeviceSync>>;
 pub fn find_block_device_indexed(
     name: &str,
 ) -> Option<(u32, Arc<dyn BlockDeviceSync>)>;
+pub fn is_disk_claimed(disk: &str) -> bool;
 ```
+
+`is_disk_claimed` tells whether someone holds the disk or one of its
+partitions: a filesystem, a stacked device, an open node of a partition. The
+logical block size of such a disk must stay (`LOOP_SET_BLOCK_SIZE`).
 
 Each registered device exposes a fresh `stats` handle. Its `linux_fields()`
 snapshot reports completed requests, transferred 512-byte sectors, requests
@@ -313,11 +324,11 @@ root-selection code after an encrypted adapter has been opened.
 The partition scanner (`partition::scan_and_register_partitions(parent,
 name)`) registers `{name}p{n}` for each MBR or GPT entry, in place of the
 partitions the disk had. It reads no disk whose logical block size is not a
-power of two between 512 and 4096. The GPT entry array
+power of two between 512 and 65536. The GPT entry array
 is read through `partition::read_gpt_entry_array(dev, &header)` in
 `GPT_ENTRY_READ_CHUNK_BYTES` (4 KiB) requests, retried one LBA at a time if a
 device refuses a chunk, so a standard 128-entry (16 KiB) table never needs a
-transfer larger than one page. Headers with an entry size other than
+transfer larger than one page or block. Headers with an entry size other than
 128 × 2^n fail with `GptError::BadEntrySize`; an array larger than
 `GPT_MAX_ENTRY_ARRAY_BYTES` (1 MiB) or past the device's capacity fails with
 `ScanError::EntriesTooLarge`; entries ending past the last LBA are skipped
@@ -429,7 +440,7 @@ meaningful only while `supports_trim()` is true. `PolicyGuard` forwards it,
 (and the device-mapper table over it) report the stacked view at the payload
 offset (`stacked`). NVMe reports DSM / Write Zeroes reach (OPTPERF hints are
 not decoded), AHCI decodes IDENTIFY words 106/209/217 and TRIM
-(`ata_topology`), virtio-blk is rotational. `DiskStats::inflight_rw()` splits
+(`ata_topology`, in the disk's logical sectors), virtio-blk is rotational. `DiskStats::inflight_rw()` splits
 the in-flight count into reads and writes (discards and flushes count as
 writes), for `/sys/block/<disk>/inflight`.
 

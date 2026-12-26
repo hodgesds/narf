@@ -110,6 +110,9 @@ pub struct Ext2Node<B: BlockDevice + 'static> {
     /// with references outstanding). The inode and its blocks are released
     /// when the node drops, not at unlink.
     orphaned: core::sync::atomic::AtomicBool,
+    /// It never had a link and may get one (Linux `I_LINKABLE`): made by
+    /// `O_TMPFILE` without `O_EXCL`.
+    pub(crate) linkable: core::sync::atomic::AtomicBool,
     /// An active swap area (Linux `S_SWAPFILE`): its data must not change and
     /// its blocks must stay. Set under the volume's inode-update lock, which
     /// every such change holds, but for a store through a mapping, which
@@ -165,6 +168,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
                 datasync_tid: core::sync::atomic::AtomicU32::new(tid),
                 remaps: core::sync::atomic::AtomicU64::new(0),
                 orphaned: core::sync::atomic::AtomicBool::new(false),
+                linkable: core::sync::atomic::AtomicBool::new(false),
                 swapfile: core::sync::atomic::AtomicBool::new(false),
                 crypt: IrqSafeSpinLock::new(None),
                 fifo: IrqSafeSpinLock::new(None),
@@ -214,6 +218,14 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         // its last reference, dirty pages and all, so writeback stops
         // keeping the node.
         self.wb.clear_nlink();
+    }
+
+    /// The inode has its first link: it stays when the node drops.
+    pub(crate) fn mark_linked(&self) {
+        use core::sync::atomic::Ordering;
+        self.orphaned.store(false, Ordering::Release);
+        self.linkable.store(false, Ordering::Release);
+        self.wb.restore_nlink();
     }
 
     /// The cached inode, if loaded. It is authoritative over the disk
@@ -579,11 +591,18 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
     /// size commits. Written in place instead, it needed that size
     /// committed first, a forced commit per truncate, or a crash could
     /// leave the old size over zeroed bytes; Linux leaves that window open
-    /// only to writeback racing the commit, as for any overwrite. A size
+    /// only to writeback racing the commit, as for any overwrite. The pages
+    /// after it in a block larger than a page are dropped from the cache, so
+    /// what the device has of them is zeroed in place. A size
     /// on a block boundary, or a hole under it, leaves nothing to zero on
     /// the device. Without a journal there is no commit to order it by:
     /// the page is written from `new_size` on at once.
     async fn zero_tail_after(&self, inode: &mut Inode, new_size: u64) -> Result<(), FsError> {
+        let next_page = new_size.next_multiple_of(PAGE_SIZE as u64);
+        let block_end = new_size.next_multiple_of(self.volume.block_size() as u64);
+        if next_page < block_end {
+            self.zero_mapped(inode, next_page, block_end).await?;
+        }
         let in_page = (new_size % PAGE_SIZE as u64) as usize;
         if in_page == 0 {
             return Ok(());
@@ -2320,7 +2339,13 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
         Ok(None)
     }
 
-    /// For a directory's [`DirOps::check_open_child`] to find its own node.
+    fn forbid_first_link(&self) {
+        self.linkable
+            .store(false, core::sync::atomic::Ordering::Release);
+    }
+
+    /// For a directory's [`DirOps::check_open_child`] and
+    /// [`DirOps::link_node`] to find its own node.
     fn as_any(&self) -> Option<&dyn core::any::Any> {
         Some(self)
     }
@@ -2752,6 +2777,40 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
         })
     }
 
+    /// `linkat(2)` of an open file: `vfs_link`, then `ext4_link`.
+    fn link_node<'a>(&'a self, name: &'a str, node: Arc<dyn FileOps>) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let source = node
+                .as_any()
+                .and_then(|any| any.downcast_ref::<Ext2Node<B>>())
+                .filter(|source| Arc::ptr_eq(&source.volume, &self.volume))
+                .ok_or(FsError::CrossDevice)?;
+            let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
+            let disk = self.prepare_link(source.inode_no, name).await?;
+            self.volume
+                .dir_hardlink(self.inode_no, &disk, source.inode_no)
+                .await
+        })
+    }
+
+    fn supports_tmpfile(&self) -> bool {
+        true
+    }
+
+    /// `ext4_tmpfile`: a file without a link on the orphan record, which the
+    /// last close releases unless [`Self::link_node`] gave it a name.
+    fn tmpfile<'a>(&'a self, mode: u32, uid: u32, gid: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
+        Box::pin(async move {
+            let ctx = self.unnamed_context().await?;
+            let inode = Inode::new_regular((mode & 0o7777) as u16);
+            let node = self
+                .volume
+                .create_tmpfile(self.inode_no, inode, (uid, gid), ctx.as_deref())
+                .await?;
+            Ok(node as Arc<dyn FileOps>)
+        })
+    }
+
     /// `ext4_rename` across directories of this volume. The VFS has already
     /// done `do_renameat2`'s checks (same mount, types, permissions);
     /// `dir_rename` decides whether a directory would go below itself, moves
@@ -2814,13 +2873,24 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
         })
     }
     fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+        self.symlink_with_owner(name, target, 0, 0)
+    }
+
+    fn symlink_with_owner<'a>(
+        &'a self,
+        name: &'a str,
+        target: &'a str,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             let parent_ino = self.state.lock().inode_no;
             let (disk, ctx) = self.new_entry(name, true).await?;
+            let target = target.as_bytes();
             let node = self
                 .volume
-                .dir_create_symlink_crypt(parent_ino, &disk, target.as_bytes(), ctx.as_deref())
+                .dir_create_symlink_crypt(parent_ino, &disk, target, (uid, gid), ctx.as_deref())
                 .await?;
             Ok(node as Arc<dyn FileOps>)
         })

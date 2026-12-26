@@ -912,8 +912,7 @@ fn run_inner(root: Arc<dyn FsInstance>) -> Result<(), String> {
     drop(boot_root);
     drop(root);
     let handle =
-        narf_capabilities::Cap::<narf_filesystem::MountPoint, narf_capabilities::Write>::bootstrap(
-        );
+        narf_capabilities::Cap::<narf_filesystem::MountPoint, narf_capabilities::Write>::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     narf_filesystem::registry()
         .unmount(&handle, "/")
         .map_err(|e| format!("umount /: {e:?}"))?;

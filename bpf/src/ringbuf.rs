@@ -171,6 +171,8 @@ impl RingBuf {
                 data_size as usize,
             );
         }
+        // For [`Self::output`], which cannot wait for the hook's own lock.
+        deferred_wake::set_work(Work::BpfRecords, wake_readers);
         Ok(Self {
             attr,
             data_size,
@@ -242,7 +244,9 @@ impl RingBuf {
         if need > self.data_size {
             return false;
         }
-        let _guard = self.producer_lock.lock();
+        let Some(_guard) = crate::nmi::lock(&self.producer_lock) else {
+            return false;
+        };
         let used = self
             .producer()
             .load(Ordering::Relaxed)
@@ -272,7 +276,10 @@ impl RingBuf {
             return Err(RingBufError::RecordTooBig);
         }
         {
-            let _guard = self.producer_lock.lock();
+            // __bpf_ringbuf_reserve: a lock that an NMI cannot have is "no room".
+            let Some(_guard) = crate::nmi::lock(&self.producer_lock) else {
+                return Err(RingBufError::Full);
+            };
             let ppos = self.producer().load(Ordering::Relaxed);
             let used = ppos.wrapping_sub(self.consumer().load(Ordering::Acquire));
             if need > self.data_size - used {
@@ -295,7 +302,6 @@ impl RingBuf {
         if narf_arch::interrupts_enabled() {
             wake_readers();
         } else {
-            deferred_wake::set_work(Work::BpfRecords, wake_readers);
             deferred_wake::raise_work(Work::BpfRecords);
         }
         Ok(())

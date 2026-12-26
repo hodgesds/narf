@@ -475,7 +475,8 @@ pub(super) fn refused_assets<F: Fixture>() -> Result<(), &'static str> {
     let retained = f.retained();
     for fault in 0..8 {
         let mut b = record(&r, 255, true, F::c21());
-        let cap = Cap::bootstrap();
+        let cap =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         match fault {
             0 => b[..4].copy_from_slice(b"N22L"),
             1 => b[16] ^= 1,

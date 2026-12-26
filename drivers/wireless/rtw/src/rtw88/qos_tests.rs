@@ -82,7 +82,7 @@ const CASES: [(u8, u8); 5] = [(0, 0), (0x20, 1), (0xa0, 5), (0xb8, 6), (0xe0, 7)
 /// Success, revocation and teardown through the actual station.
 pub(super) fn composition<F: Fixture>(protected: bool) -> Result<(), &'static str> {
     let f = F::make(protected, 255, true, true)?;
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     f.stage_kind(&qos::KIND, record(&f, ACS_BK | ACS_VI | ACS_VO)?, cap, true)
         .map_err(|_| "distinct synthetic N2xQ qualification")?;
     f.peer().lock().any_tid = true;
@@ -116,8 +116,13 @@ pub(super) fn not_granted<F: Fixture>() -> Result<(), &'static str> {
         }
     }
     let g = F::make(false, 255, true, true)?;
-    g.stage_kind(&qos::KIND, record(&g, ACS_VI)?, Cap::bootstrap(), true)
-        .map_err(|_| "N2xQ VI-only qualification")?;
+    g.stage_kind(
+        &qos::KIND,
+        record(&g, ACS_VI)?,
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        true,
+    )
+    .map_err(|_| "N2xQ VI-only qualification")?;
     g.peer().lock().any_tid = true;
     ht::join(&g)?;
     // VO steps down to the qualified VI (TID5); BK falls back to BE.
@@ -134,8 +139,13 @@ pub(super) fn not_granted<F: Fixture>() -> Result<(), &'static str> {
 pub(super) fn refusals<F: Fixture>() -> Result<(), &'static str> {
     let f = F::make(false, 255, true, true)?;
     let good = record(&f, ACS_VO)?;
-    if f.stage_kind(&qos::KIND, good.clone(), Cap::bootstrap(), false)
-        .is_ok()
+    if f.stage_kind(
+        &qos::KIND,
+        good.clone(),
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        false,
+    )
+    .is_ok()
     {
         return Err("unsigned N2xQ admitted");
     }
@@ -155,11 +165,19 @@ pub(super) fn refusals<F: Fixture>() -> Result<(), &'static str> {
     cases.push(record(&f, 0)?);
     cases.push(record(&f, 1 << 3)?);
     for b in cases {
-        if f.stage_kind(&qos::KIND, b, Cap::bootstrap(), true).is_ok() {
+        if f.stage_kind(
+            &qos::KIND,
+            b,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            true,
+        )
+        .is_ok()
+        {
             return Err("altered/foreign N2xQ admitted");
         }
     }
-    let revoked = Cap::bootstrap();
+    let revoked =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     revoked.revoke();
     if f.stage_kind(&qos::KIND, good, revoked, true).is_ok() {
         return Err("revoked N2xQ source admitted");

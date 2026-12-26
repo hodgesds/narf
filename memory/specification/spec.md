@@ -1588,6 +1588,7 @@ impl AddressSpace {
     /// a page whose protection key refuses it, a device or PFN mapping
     /// (SHARED | LOCK_EXEMPT without PINNABLE_RAM) and a frame past
     /// direct_map_phys_end(). It holds the tables' locks until dropped.
+    /// `NofaultReader::page_size` and `phys_addr` say what maps an address.
     pub fn nofault_reader(&self) -> Option<NofaultReader<'_>>;
     /// The same read from process context: it waits for the region tables.
     pub fn copy_user_bytes_nofault(&self, vaddr: VirtAddr, dst: &mut [u8])
@@ -1813,6 +1814,13 @@ impl AddressSpace {
     /// space; never returns VA. Runtime no-hint mappings use place_mmap_va.
     pub fn reserve_mmap_va_aligned(&self, bytes: u64, align: u64) -> u64;
 }
+
+/// The size of the page that maps a kernel address, 0 if none does or if the
+/// lock of the kernel's page tables is taken (but for the direct map and the
+/// image, whose tables stay); the frame address of one in the direct map or the
+/// image. Both for any context.
+pub fn kernel_page_size(address: u64) -> u64;
+pub fn kernel_phys_addr(address: u64) -> Option<PhysAddr>;
 
 /// An interval held by `place_mmap_va` for one mapping attempt. Every gap
 /// search treats it as occupied until it drops; publish at `base()` first,
@@ -2301,9 +2309,10 @@ pub fn slab::shrink() -> usize;
 pub fn reclaim::drop_slab() -> usize;
 
 /// Per-domain slab backing (#4165 slice 2), behind the `domain_slab` boot
-/// flag (off by default; runtime-toggleable via
+/// flag (on by default, `domain_slab=off` opts out; runtime-toggleable via
 /// `/sys/kernel/mm/domain_slab/enabled`). With it on, an allocation made
-/// inside a non-FRAME domain scope is served from that domain's own slab
+/// inside the scope of a domain other than FRAME and USERSPACE_K, where
+/// system calls run (`has_own_slab`), is served from that domain's own slab
 /// pages — one central list per (domain, class), no page ever shared
 /// between domains — and charged against the domain's quota. When that slab
 /// refuses, `alloc_in_domain` and `slab::alloc` fail. For a driver domain
@@ -2320,12 +2329,13 @@ pub fn reclaim::drop_slab() -> usize;
 /// probe. Domain pages are lazy (unused domain = no pages) and empty pages
 /// are reclaimed on watermark drain/quota pressure/shrink. Tight
 /// small-machine defaults, root-raisable via sysfs: 2 MiB limit / 1 MiB
-/// watermark per non-FRAME domain, 16 MiB global footprint budget
+/// watermark per domain with its own slab, 16 MiB global footprint budget
 /// (`total_limit_bytes`).
 pub fn slab::domain::mark_domains_ready();
 pub fn slab::domain::phase() -> BootstrapPhase;
 pub fn slab::domain::set_enabled(on: bool);
 pub fn slab::domain::enabled() -> bool;
+pub fn slab::domain::has_own_slab(domain: DomainId) -> bool;
 pub fn slab::domain::alloc_in_domain(layout: Layout, domain: DomainId)
     -> Result<NonNull<u8>, SlabError>;
 pub fn slab::domain::owner(ptr: NonNull<u8>) -> Option<(DomainId, usize)>;

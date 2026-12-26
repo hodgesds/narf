@@ -242,12 +242,15 @@ pub(crate) fn link_create(attr: &[u8], which: Which) -> i64 {
     // A failed install drops the file and with it the link, which empties
     // the slot again.
     let ops: Arc<dyn narf_filesystem::FileOps> = Arc::new(SockmapLinkFile::new(link));
-    match fd::install(current_task_id(), crate::fd::FdEntry {
+    match fd::install(
+        current_task_id(),
+        crate::fd::FdEntry {
             ops,
             offset: 0,
             flags: crate::fd::FD_CLOEXEC,
             status_flags: 0,
-        }) {
+        },
+    ) {
         Some(n) => n as i64,
         None => -EMFILE,
     }

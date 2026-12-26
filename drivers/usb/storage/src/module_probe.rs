@@ -18,7 +18,8 @@
 //! in, each a callback-less bulk request waited with `narf_usb_wait`, which
 //! polls the transfer inline. Read data is handed to the request with
 //! `narf_blk_fill`, write data taken with `narf_blk_fetch`, through one
-//! 4 KiB module buffer per device.
+//! 4 KiB module buffer per device: a block larger than that is one command
+//! whose data phase takes several transfers.
 //!
 //! Deliberately small, the module-ABI proof for USB storage: LUN 0 only,
 //! READ/WRITE(10) (media up to 2 TiB), and no BOT reset recovery. A stall or
@@ -40,8 +41,8 @@ const MATCH_INTERFACE: u16 = (1 << 1) | (1 << 2) | (1 << 3);
 /// Standard `SET_CONFIGURATION`.
 const STD_REQ_SET_CONFIGURATION: u8 = 0x09;
 
-/// Largest transfer one `narf_usb_submit` accepts, and so the largest data
-/// phase: one SCSI command moves at most this much.
+/// Largest transfer one `narf_usb_submit` accepts: one SCSI command moves at
+/// most this much, or one block where a block is larger.
 const XFER: usize = 4096;
 /// Configuration descriptor buffer.
 const CONFIG_BUF: usize = 512;
@@ -299,7 +300,50 @@ fn bulk(token: u64, endpoint: u8, data: &mut [u8]) -> Result<usize, i32> {
 enum Data<'a> {
     None,
     In(&'a mut [u8]),
-    Out(&'a mut [u8]),
+    /// `len` bytes between the device and block request `request`, staged
+    /// in `buf` one transfer at a time.
+    Request {
+        request: u64,
+        len: usize,
+        write: bool,
+        buf: &'a mut [u8; XFER],
+    },
+}
+
+/// The data phase of [`Data::Request`]. A short transfer ends it.
+fn request_data(
+    token: u64,
+    endpoint: u8,
+    request: u64,
+    len: usize,
+    write: bool,
+    buf: &mut [u8; XFER],
+) -> Result<usize, i32> {
+    let mut moved = 0usize;
+    while moved < len {
+        let step = len.saturating_sub(moved).min(XFER);
+        let (part, _) = buf.split_at_mut(step);
+        if write {
+            // SAFETY: `part` names `step` writable bytes of module memory.
+            let rc = unsafe { narf_blk_fetch(token, request, moved, part.as_mut_ptr(), step) };
+            if rc != 0 {
+                return Err(rc);
+            }
+        }
+        let n = bulk(token, endpoint, part)?.min(step);
+        if !write && n != 0 {
+            // SAFETY: `part` names at least `n` readable bytes of module memory.
+            let rc = unsafe { narf_blk_fill(token, request, moved, part.as_ptr(), n) };
+            if rc != 0 {
+                return Err(rc);
+            }
+        }
+        moved = moved.saturating_add(n);
+        if n < step {
+            break;
+        }
+    }
+    Ok(moved)
 }
 
 /// Run one BOT command: CBW, optional data phase, CSW. Returns the bytes
@@ -313,7 +357,7 @@ fn command(dev: &Device, cdb: &Cdb, data: Data<'_>) -> Result<usize, i32> {
     let (len, data_in) = match &data {
         Data::None => (0, false),
         Data::In(buf) => (buf.len(), true),
-        Data::Out(buf) => (buf.len(), false),
+        Data::Request { len, write, .. } => (*len, !*write),
     };
     let mut cbw = codec::cbw(tag, len as u32, data_in, 0, cdb);
     if bulk(token, bulk_out, &mut cbw)? != codec::CBW_LEN {
@@ -322,7 +366,15 @@ fn command(dev: &Device, cdb: &Cdb, data: Data<'_>) -> Result<usize, i32> {
     let moved = match data {
         Data::None => 0,
         Data::In(buf) => bulk(token, bulk_in, buf)?,
-        Data::Out(buf) => bulk(token, bulk_out, buf)?,
+        Data::Request {
+            request,
+            len,
+            write,
+            buf,
+        } => {
+            let endpoint = if write { bulk_out } else { bulk_in };
+            request_data(token, endpoint, request, len, write, buf)?
+        }
     };
     let mut csw = [0u8; codec::CSW_LEN];
     if bulk(token, bulk_in, &mut csw)? != codec::CSW_LEN {
@@ -392,7 +444,7 @@ fn scsi_bring_up(dev: &Device, slot: usize) -> Result<(u32, u64), i32> {
     };
     // 0xFFFF_FFFF means "use READ CAPACITY(16)": larger than this driver's
     // READ/WRITE(10) can address.
-    if last_lba == u32::MAX || !(512..=4096).contains(&block_len) || !block_len.is_power_of_two() {
+    if last_lba == u32::MAX || !(512..=65536).contains(&block_len) || !block_len.is_power_of_two() {
         return Err(ENODEV);
     }
     Ok((block_len, u64::from(last_lba) + 1))
@@ -419,7 +471,7 @@ fn publish(dev: &Device, slot: usize) {
     dev.stage.store(ST_READY, Ordering::Release);
 
     // Shift, not divide: the module cannot link the divide-by-zero panic.
-    let max_blocks = (XFER as u64) >> block_len.trailing_zeros();
+    let max_blocks = ((XFER as u64) >> block_len.trailing_zeros()).max(1);
     // Removable media may cache writes; flush sends SYNCHRONIZE CACHE.
     let geometry = [
         u64::from(block_len),
@@ -497,7 +549,6 @@ fn run_request(
     lba: u64,
     count: u32,
 ) -> Result<(), i32> {
-    let token = dev.token.load(Ordering::Acquire);
     if op == BLK_FLUSH {
         return command(dev, &codec::synchronize_cache10(), Data::None).map(|_| ());
     }
@@ -506,37 +557,32 @@ fn run_request(
     let (Ok(lba), Ok(blocks)) = (u32::try_from(lba), u16::try_from(count)) else {
         return Err(EINVAL);
     };
-    if count == 0 || len > XFER {
+    if count == 0 || (count > 1 && len > XFER) {
         return Err(EINVAL);
     }
-    with_buffer(slot, |buf| {
-        let (data, _) = buf.split_at_mut(len);
-        match op {
-            BLK_READ => {
-                if command(dev, &codec::read10(lba, blocks), Data::In(&mut *data))? != len {
-                    return Err(EIO);
-                }
-                // SAFETY: `data` names `len` readable bytes of module memory.
-                match unsafe { narf_blk_fill(token, request, 0, data.as_ptr(), len) } {
-                    0 => Ok(()),
-                    rc => Err(rc),
-                }
-            }
-            BLK_WRITE => {
-                // SAFETY: `data` names `len` writable bytes of module memory.
-                match unsafe { narf_blk_fetch(token, request, 0, data.as_mut_ptr(), len) } {
-                    0 => {}
-                    rc => return Err(rc),
-                }
-                if command(dev, &codec::write10(lba, blocks), Data::Out(&mut *data))? != len {
-                    return Err(EIO);
-                }
-                Ok(())
-            }
-            _ => Err(EINVAL),
-        }
+    let (cdb, write) = match op {
+        BLK_READ => (codec::read10(lba, blocks), false),
+        BLK_WRITE => (codec::write10(lba, blocks), true),
+        _ => return Err(EINVAL),
+    };
+    let moved = with_buffer(slot, |buf| {
+        command(
+            dev,
+            &cdb,
+            Data::Request {
+                request,
+                len,
+                write,
+                buf,
+            },
+        )
     })
-    .ok_or(ENODEV)?
+    .ok_or(ENODEV)??;
+    if moved == len {
+        Ok(())
+    } else {
+        Err(EIO)
+    }
 }
 
 const fn cookie(slot: usize) -> u64 {

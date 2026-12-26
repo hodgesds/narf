@@ -9,7 +9,8 @@ This driver provides a clean-room implementation of the FAT (File Allocation Tab
 
 ## 2. Assumptions
 
-- The underlying block device provides `BlockCap` with 512-byte or 4096-byte sector support.
+- The underlying block device provides `BlockCap` with 512-byte to 4096-byte sectors; a named
+  mount of one with larger blocks is `EINVAL`.
 - The VFS handles path resolution and capability derivation; this driver handles the on-disk format mapping.
 - Memory for metadata and data buffers is managed via NARF's DMA/Page Cache abstractions.
 

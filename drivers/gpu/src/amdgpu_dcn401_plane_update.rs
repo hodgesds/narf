@@ -571,7 +571,7 @@ impl Surfaces {
     /// supersedes are released once nothing fetches them. Refusals before the first register write leave the
     /// scanout as it was; later failure or cancellation quarantines it.
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::amdgpu_dcn401_otg) async fn update_live_planes<I: Io>(
+    pub(in crate::amdgpu_dcn401_otg) async fn update_live_planes<I: Io + Send>(
         &mut self,
         e: &mut Engine<I>,
         pool: &Pool,
@@ -868,15 +868,15 @@ impl Surfaces {
                         pipe: q,
                         powered: true,
                     };
-                    e.gate_hubp(on).await?;
+                    crate::out_of_line::boxed!(e.gate_hubp(on)).await?;
                     e.status.hubp_power[usize::from(q)] = Some(on);
                     e.hubp_transactions_stopped(q, false)?;
                     e.dpp_stopped(q, false)?;
                 }
-                e.enable_free_pipe(q, pipe, config).await?;
+                crate::out_of_line::boxed!(e.enable_free_pipe(q, pipe, config)).await?;
             }
             let crb = e.requestor_allocation(requestor(applied[0], new_overlays, 0))?;
-            e.prepare_det_space(crb).await?;
+            crate::out_of_line::boxed!(e.prepare_det_space(crb)).await?;
             // The display's records name the new planes from now on.
             let old_slots = core::iter::once(a.surface)
                 .chain(a.overlays.iter().flatten().copied())
@@ -901,8 +901,8 @@ impl Surfaces {
                 e.status.mpcs[k] = Some(p.mpc);
             }
             e.status.requestor = Some(requestor(applied[0], new_overlays, crb[0]));
-            e.apply_planes(&mut change, plan).await?;
-            e.settle_active_dets(crb).await?;
+            crate::out_of_line::boxed!(e.apply_planes(&mut change, plan)).await?;
+            crate::out_of_line::boxed!(e.settle_active_dets(crb)).await?;
             for p in &change.planes {
                 let k = usize::from(p.applied.request.pipe);
                 e.status.dpps[k] = Some(p.dpp);
@@ -919,7 +919,7 @@ impl Surfaces {
             // every DET_SIZE_CURRENT acknowledged its request), run on every
             // update as Linux; a grow a slow DET deferred is retried here
             // and by `retry_compbuf`.
-            let crb = e.increase_compbuf().await?;
+            let crb = crate::out_of_line::boxed!(e.increase_compbuf()).await?;
             e.settle_compbuf_minimum(plan.arbiter.compbuf_segments)
                 .await?;
             e.status.requestor = Some(requestor(applied[0], new_overlays, crb[0]));

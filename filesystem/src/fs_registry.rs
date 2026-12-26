@@ -78,6 +78,22 @@ pub fn block_source_name(source: &str) -> Option<&str> {
         .then_some(name)
 }
 
+/// `sb_min_blocksize` or `sb_set_blocksize` of a filesystem that takes blocks
+/// of at most `most` bytes: a disk with larger logical blocks is refused, with
+/// `complaint`, the line that the filesystem prints then, on the console.
+pub fn check_disk_blocks(
+    dev: &dyn narf_block::BlockDeviceSync,
+    most: u32,
+    complaint: core::fmt::Arguments<'_>,
+) -> Result<(), FsError> {
+    use core::fmt::Write as _;
+    if dev.lba_size() <= most {
+        return Ok(());
+    }
+    let _ = writeln!(narf_console::Writer, "{complaint}");
+    Err(FsError::InvalidData)
+}
+
 /// Source/options constructor retained for drivers and external filesystems.
 pub type FsBuilder = fn(source: &str, data: &str) -> Result<Arc<dyn FsInstance>, FsError>;
 pub type FsInit = fn(&MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError>;

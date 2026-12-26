@@ -744,9 +744,15 @@ pub(crate) enum Source {
     Vcn0,
     Jpeg0,
 }
-pub(crate) trait Observer {
-    async fn sample(&mut self, source: Source) -> Result<Sample, ih::Error>;
-    async fn observed(&mut self, sample: Sample) -> Result<bool, ih::Error>;
+pub(crate) trait Observer: Send {
+    fn sample(
+        &mut self,
+        source: Source,
+    ) -> impl core::future::Future<Output = Result<Sample, ih::Error>> + Send;
+    fn observed(
+        &mut self,
+        sample: Sample,
+    ) -> impl core::future::Future<Output = Result<bool, ih::Error>> + Send;
 }
 pub(crate) struct NativeObserver;
 impl Observer for NativeObserver {

@@ -22,7 +22,7 @@ use alloc::vec::Vec;
 use narf_filesystem::FsError;
 
 use crate::format::{
-    le16, le64, BtrfsKey, BLOCK_GROUP_DUP, BLOCK_GROUP_PROFILE_MASK, BLOCK_GROUP_RAID0,
+    le16, le64, BtrfsKey, Superblock, BLOCK_GROUP_DUP, BLOCK_GROUP_PROFILE_MASK, BLOCK_GROUP_RAID0,
     BLOCK_GROUP_RAID1, BLOCK_GROUP_RAID10, BLOCK_GROUP_RAID1C3, BLOCK_GROUP_RAID1C4,
     BLOCK_GROUP_RAID5, BLOCK_GROUP_RAID6, CHUNK_ITEM_KEY, DISK_KEY_SIZE,
 };
@@ -428,17 +428,14 @@ impl ChunkMap {
             0 => return Err(FsError::InvalidData),
             BLOCK_GROUP_DUP if num_stripes == 2 => ChunkProfile::Dup,
             BLOCK_GROUP_DUP => return Err(FsError::InvalidData),
-            BLOCK_GROUP_RAID0 if num_stripes >= 2 => ChunkProfile::Raid0,
-            BLOCK_GROUP_RAID0 => return Err(FsError::InvalidData),
+            BLOCK_GROUP_RAID0 => ChunkProfile::Raid0,
             BLOCK_GROUP_RAID1 if num_stripes >= 2 => ChunkProfile::Raid1,
             BLOCK_GROUP_RAID1 => return Err(FsError::InvalidData),
             BLOCK_GROUP_RAID1C3 if num_stripes == 3 => ChunkProfile::Raid1C3,
             BLOCK_GROUP_RAID1C3 => return Err(FsError::InvalidData),
             BLOCK_GROUP_RAID1C4 if num_stripes == 4 => ChunkProfile::Raid1C4,
             BLOCK_GROUP_RAID1C4 => return Err(FsError::InvalidData),
-            BLOCK_GROUP_RAID10
-                if num_stripes >= 4 && sub_stripes >= 2 && num_stripes % sub_stripes == 0 =>
-            {
+            BLOCK_GROUP_RAID10 if sub_stripes >= 2 && num_stripes % sub_stripes == 0 => {
                 ChunkProfile::Raid10
             }
             BLOCK_GROUP_RAID10 => return Err(FsError::InvalidData),
@@ -538,6 +535,13 @@ impl ChunkMap {
         Ok(())
     }
 
+    /// [`Self::seed_from_sys_array`] of superblock `sb`, whose system chunks
+    /// are checked first ([`crate::tree_checker::check_sys_chunks`]).
+    pub(crate) fn seed_from_superblock(sb: &Superblock) -> Result<Self, FsError> {
+        crate::tree_checker::check_sys_chunks(sb)?;
+        Self::seed_from_sys_array(&sb.sys_chunk_array)
+    }
+
     /// Seed the map from the superblock's embedded `sys_chunk_array`, a packed
     /// sequence of `(btrfs_disk_key, btrfs_chunk)` pairs. This provides enough
     /// mapping to reach the chunk-tree root; the full map is completed by
@@ -554,7 +558,7 @@ impl ChunkMap {
 
 /// Call `visit` with the logical start and item body of every chunk in a
 /// superblock's `sys_chunk_array`.
-fn for_each_sys_chunk(
+pub(crate) fn for_each_sys_chunk(
     sys: &[u8],
     mut visit: impl FnMut(u64, &[u8]) -> Result<(), FsError>,
 ) -> Result<(), FsError> {

@@ -2,24 +2,30 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! What a job's ring packets write in VMID 0 besides the driver's own fences:
-//! the job's user fence, at the GPU address its buffer has in the kernel's
-//! address space (`job->uf_addr`, `amdgpu_bo_gpu_offset`).
+//! The GART: system memory in the kernel's own address space, VMID 0. Its size
+//! is the generation's or the boot argument's ([`size`]), and its table lies in
+//! VRAM (`amdgpu_gart_table_vram_alloc`).
+//!
+//! Two things have entries in it. One is what a job's ring packets write in
+//! VMID 0 besides the driver's own fences: the job's user fence, at the GPU
+//! address that its buffer has there (`job->uf_addr`, `amdgpu_bo_gpu_offset`).
+//! The other is the driver's own memory ([`Range`]), such as the stage of the
+//! buffer moves.
 //!
 //! A buffer in VRAM is reached at its frame-buffer address. A buffer in system
 //! memory gets an entry in the card's VMID 0 page table
-//! (`amdgpu_ttm_alloc_gart`, `amdgpu_gart_map`/`amdgpu_gart_unbind`). Those
-//! entries form the card's window. Only this module writes them, and a client
+//! (`amdgpu_ttm_alloc_gart`, `amdgpu_gart_map`/`amdgpu_gart_unbind`). All
+//! entries past the ones that the bring-up made form the card's window, which
+//! is given out in ranges (`amdgpu_gtt_mgr_new`). Only this module writes them, and a client
 //! chooses neither the entry nor the address. A client's jobs run in another
 //! VMID, whose page tables do not hold the window.
 //!
 //! - An entry is made when a job is put on its ring, and the job holds the
 //!   buffer where it is until [`Submitter::gone`] says that no hardware can
-//!   write for it. The rings hold far fewer jobs than the window has entries;
-//!   on Navi 48, where only the ring's space limits them, a job that finds
-//!   every entry in use waits for one.
+//!   write for it. The rings hold far fewer jobs than [`FENCE_PAGES`]; a job
+//!   that finds so many entries in use waits for one.
 //! - An entry stays with its page for the next job. It is cleared when the
-//!   page is freed or moved, or given to another page when all are taken.
+//!   page is freed or moved, or when [`FENCE_PAGES`] others were used later.
 //! - The rings flush VMID 0's translations themselves, as `vm_flush` does for
 //!   a client's: a job that uses an entry carries the flush until one that ran
 //!   after the entry was written has reported so. The report is a write of the
@@ -31,7 +37,7 @@
 //!
 //! LINUX-GAP: Linux flushes from the CPU when it unbinds. Here the next job on
 //! any of the card's graphics, compute or SDMA rings does, and the freed pages,
-//! at most a window's worth, wait for it.
+//! at most [`FENCE_PAGES`] of clients, wait for it.
 //! Linux also flushes every hub. Here it is the GFX hub alone, so no engine
 //! of the MMHUB may ever be given an address of the window.
 
@@ -48,9 +54,26 @@ use narf_lib::sync::IrqSafeSpinLock;
 use crate::amdgpu_gem::GemMapping;
 use crate::amdgpu_vm::{self as vm, HdpFlush, PteFormat, GPU_PAGE_SIZE};
 
-/// Entries of a card's window: what a 2 MiB flat table has left after the
-/// driver's two test pages.
-pub(crate) const PAGES: u64 = 510;
+/// `gmc.gart_size` in bytes, where the generation's own is `default`:
+/// `amdgpu.gartsize`, in MiB, takes its place (`gmc_v*_mc_init`) unless it is
+/// below 32 (`amdgpu_device_check_arguments`).
+pub(crate) fn size(default: u64) -> u64 {
+    size_from(narf_boot::args().value("amdgpu.gartsize"), default)
+}
+fn size_from(argument: Option<&str>, default: u64) -> u64 {
+    argument
+        .and_then(|value| crate::amdgpu_navi22_power_profile::kstrtol(value).ok())
+        .and_then(|mib| i32::try_from(mib).ok())
+        .filter(|&mib| mib >= 32)
+        .map_or(default, |mib| u64::from(mib.unsigned_abs()) << 20)
+}
+/// `gart.table_size`, eight bytes for each page of `size`, in whole pages.
+pub(crate) const fn table_size(size: u64) -> u64 {
+    (size / GPU_PAGE_SIZE * 8).next_multiple_of(GPU_PAGE_SIZE)
+}
+
+/// Entries that clients' user fences have at most.
+const FENCE_PAGES: usize = 4096;
 
 /// What a frame writes in VMID 0 besides the driver's own fences.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -83,30 +106,33 @@ pub(crate) const fn pte_flags(format: PteFormat) -> u64 {
 /// The part of a card's VMID 0 page table that its window owns.
 #[derive(Clone, Debug)]
 pub(crate) struct Table {
-    /// The CPU's mapping of the first entry.
+    /// The CPU's mapping of the entries.
     entries: MmioRegion,
-    /// The GPU address that entry translates.
+    pages: u64,
+    /// The GPU address that the first entry translates.
     start: u64,
     flags: u64,
     hdp: Arc<dyn HdpFlush>,
 }
 impl Table {
-    /// The [`PAGES`] entries of `table`, a flat VMID 0 table, from entry
-    /// `first` on, which translates GPU address `start`. `None` if the table
-    /// is too short.
+    /// The entries `at` of `table`, a flat VMID 0 table, the first of which
+    /// translates GPU address `start`. `None` if the table is too short.
     ///
     /// # Safety
     /// `table` stays mapped and allocated until [`detach`] or the next
     /// [`attach`], no one else writes these entries, and only VMID 0 uses it.
+    /// Each entry is zero, or as the card's window left it.
     pub(crate) unsafe fn new(
         table: MmioRegion,
-        first: u64,
+        at: core::ops::Range<u64>,
         start: u64,
         format: PteFormat,
         hdp: Arc<dyn HdpFlush>,
     ) -> Option<Self> {
+        let pages = at.end.checked_sub(at.start).filter(|&pages| pages > 1)?;
         Some(Self {
-            entries: table.subregion(first * 8, PAGES * 8)?,
+            entries: table.subregion(at.start * 8, pages * 8)?,
+            pages,
             start,
             flags: pte_flags(format),
             hdp,
@@ -117,7 +143,7 @@ impl Table {
     }
     fn write(&self, entry: u64, value: u64) {
         // SAFETY: `new`'s caller gave these entries to the window, and
-        // `entry` is one of its `PAGES`.
+        // `entry` is one of its `pages`.
         unsafe { self.entries.write64(entry * 8, value) };
     }
 }
@@ -158,15 +184,69 @@ impl Drop for Use {
     }
 }
 
+/// The entries of a window that no one has: ranges of first entry and length,
+/// in order, none next to another.
+#[derive(Debug)]
+struct Free(Vec<(u64, u64)>);
+impl Free {
+    /// `amdgpu_gtt_mgr_new`'s `DRM_MM_INSERT_BEST`: the start of the smallest
+    /// range that holds `pages`.
+    fn take(&mut self, pages: u64) -> Option<u64> {
+        let (at, (first, len)) = self
+            .0
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, (_, len))| *len >= pages)
+            .min_by_key(|(_, (_, len))| *len)?;
+        if len == pages {
+            self.0.remove(at);
+        } else {
+            self.0[at] = (first + pages, len - pages);
+        }
+        Some(first)
+    }
+    fn give(&mut self, first: u64, pages: u64) {
+        let at = self.0.partition_point(|&(start, _)| start < first);
+        let next = self.0.get(at).filter(|next| next.0 == first + pages);
+        let next = next.map(|next| next.1);
+        if at > 0 && self.0[at - 1].0 + self.0[at - 1].1 == first {
+            self.0[at - 1].1 += pages + next.unwrap_or(0);
+            if next.is_some() {
+                self.0.remove(at);
+            }
+        } else if let Some(next) = next {
+            self.0[at] = (first, pages + next);
+        } else {
+            self.0.insert(at, (first, pages));
+        }
+    }
+}
+
+/// Where a [`Range`] lies.
+#[derive(Clone, Copy, Debug)]
+struct Extent {
+    entry: u64,
+    pages: u64,
+    /// The bus address of its memory.
+    memory: u64,
+}
+
 #[derive(Debug)]
 struct Window {
     /// `None` while the card's queues are withdrawn.
     table: Option<Table>,
+    /// The table's entries, which stay as many when the queues start again.
+    pages: u64,
     /// The page whose first word the rings report their flushes in. Entry 0
     /// maps it.
     report: DmaBuffer,
-    /// By entry, from entry 1 on.
-    bindings: Vec<Option<Arc<Binding>>>,
+    free: Free,
+    /// The entries from here on were never written.
+    fresh: u64,
+    /// The clients' pages that have an entry.
+    bindings: Vec<Arc<Binding>>,
+    ranges: Vec<Extent>,
     /// Counts the changes of entries.
     changed: u64,
     /// A flush ran after this many of them.
@@ -218,31 +298,39 @@ impl Window {
         self.uses += 1;
         if bound.as_ref().is_none_or(|binding| !binding.is_live()) {
             let pte = vm::make_pte(page, table.flags)?;
-            // An entry that is free, or the one unused for longest.
-            let at = (0..self.bindings.len())
-                .filter(|&at| {
-                    let binding = self.bindings[at].as_ref();
-                    binding.is_none_or(|b| b.users.load(Ordering::Acquire) == 0)
-                })
-                .min_by_key(|&at| {
-                    let binding = self.bindings[at].as_ref().filter(|b| b.is_live());
-                    binding.map_or(0, |b| b.last_use.load(Ordering::Relaxed))
-                })
-                .ok_or(FsError::OutOfMemory)?;
+            let free = if self.bindings.len() < FENCE_PAGES {
+                self.free.take(1)
+            } else {
+                None
+            };
             self.changed += 1;
-            if let Some(evicted) = self.bindings[at].take() {
-                evicted.end(self.changed);
-            }
+            let entry = match free {
+                Some(entry) => entry,
+                None => {
+                    // The one unused for longest.
+                    let (at, _) = self
+                        .bindings
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, b)| b.users.load(Ordering::Acquire) == 0)
+                        .min_by_key(|(_, b)| b.last_use.load(Ordering::Relaxed))
+                        .ok_or(FsError::OutOfMemory)?;
+                    let evicted = self.bindings.swap_remove(at);
+                    evicted.end(self.changed);
+                    evicted.entry
+                }
+            };
             let binding = Arc::new(Binding {
                 card,
-                entry: at as u64 + 1,
+                entry,
                 live: AtomicBool::new(true),
                 changed: AtomicU64::new(self.changed),
                 users: AtomicU32::new(0),
                 last_use: AtomicU64::new(0),
             });
-            table.write(binding.entry, pte);
-            self.bindings[at] = Some(binding.clone());
+            table.write(entry, pte);
+            self.fresh = self.fresh.max(entry + 1);
+            self.bindings.push(binding.clone());
             *bound = Some(binding);
             table.hdp.flush()?;
         }
@@ -257,35 +345,93 @@ impl Window {
         if binding.is_live() {
             self.changed += 1;
             binding.end(self.changed);
-            self.bindings[binding.entry as usize - 1] = None;
-            if let Some(table) = &self.table {
-                table.write(binding.entry, 0);
-                // It fails for a lost device alone: the page then stays held.
-                let _ = table.hdp.flush();
-            }
+            self.bindings
+                .retain(|bound| !core::ptr::eq(Arc::as_ptr(bound), binding));
+            self.clear(binding.entry, 1);
         }
-        let changed = binding.changed.load(Ordering::Acquire);
+        self.hold(binding.changed.load(Ordering::Acquire), page)
+    }
+    /// Clear `pages` entries from `entry` on, which are free from now on.
+    fn clear(&mut self, entry: u64, pages: u64) {
+        if let Some(table) = &self.table {
+            for entry in entry..entry + pages {
+                table.write(entry, 0);
+            }
+            // It fails for a lost device alone: the pages then stay held.
+            let _ = table.hdp.flush();
+        }
+        self.free.give(entry, pages);
+    }
+    /// Keep `page`, whose entries went with change `changed`, until a flush
+    /// ran that came later. Returns it if one has.
+    fn hold(&mut self, changed: u64, page: Held) -> Option<Held> {
         if changed <= self.flushed {
             return Some(page);
         }
         self.held.push((changed, page));
         None
     }
+    /// Entries for `pages` pages of the driver's own from bus address `memory`
+    /// on (`amdgpu_gart_map`). Returns their GPU address and the first entry.
+    fn map(&mut self, memory: u64, pages: u64) -> Result<(u64, u64), FsError> {
+        let table = self.table.as_ref().ok_or(FsError::NoDevice)?;
+        let entry = self.free.take(pages).ok_or(FsError::NoSpace)?;
+        self.changed += 1;
+        self.fresh = self.fresh.max(entry + pages);
+        let extent = Extent {
+            entry,
+            pages,
+            memory,
+        };
+        let result = extent.write(table).and_then(|()| table.hdp.flush());
+        let address = table.address(entry);
+        if let Err(error) = result {
+            self.clear(entry, pages);
+            return Err(error);
+        }
+        self.ranges.push(extent);
+        Ok((address, entry))
+    }
+    /// `memory`, which has the range from `entry` on, is about to be freed
+    /// (`amdgpu_gart_unbind`). Returns it if no translation of it can be left.
+    fn unmap(&mut self, entry: u64, memory: Held) -> Option<Held> {
+        if let Some(at) = self.ranges.iter().position(|r| r.entry == entry) {
+            let extent = self.ranges.swap_remove(at);
+            self.changed += 1;
+            self.clear(entry, extent.pages);
+        }
+        self.hold(self.changed, memory)
+    }
     /// Start on `table`, whose card runs no job of its earlier queues.
     fn attach(&mut self, table: Table) -> Result<(), FsError> {
         self.table = None;
-        self.changed += 1;
-        for binding in self.bindings.iter().flatten() {
-            if binding.is_live() {
-                binding.end(self.changed);
-            }
+        if table.pages != self.pages {
+            return Err(FsError::InvalidData);
         }
-        for entry in 1..PAGES {
+        self.changed += 1;
+        for binding in core::mem::take(&mut self.bindings) {
+            binding.end(self.changed);
+            self.free.give(binding.entry, 1);
+        }
+        for entry in 1..self.fresh {
             table.write(entry, 0);
+        }
+        for extent in &self.ranges {
+            extent.write(&table)?;
         }
         table.write(0, vm::make_pte(self.report.dma_addr().raw(), table.flags)?);
         table.hdp.flush()?;
         self.table = Some(table);
+        Ok(())
+    }
+}
+
+impl Extent {
+    fn write(&self, table: &Table) -> Result<(), FsError> {
+        for page in 0..self.pages {
+            let pte = vm::make_pte(self.memory + page * GPU_PAGE_SIZE, table.flags)?;
+            table.write(self.entry + page, pte);
+        }
         Ok(())
     }
 }
@@ -307,7 +453,7 @@ fn window(card: u32) -> Option<Shared> {
 pub(crate) fn attach(card: u32, table: Option<Table>) {
     let result = table
         .ok_or(FsError::Unsupported)
-        .and_then(|table| shared(card)?.lock().attach(table));
+        .and_then(|table| shared(card, table.pages)?.lock().attach(table));
     if let Err(error) = result {
         use core::fmt::Write;
         detach(card);
@@ -318,8 +464,8 @@ pub(crate) fn attach(card: u32, table: Option<Table>) {
     }
 }
 
-/// `card`'s window, made on its first use.
-fn shared(card: u32) -> Result<Shared, FsError> {
+/// `card`'s window, made of `pages` entries on its first use.
+fn shared(card: u32, pages: u64) -> Result<Shared, FsError> {
     if let Some(window) = window(card) {
         return Ok(window);
     }
@@ -327,15 +473,14 @@ fn shared(card: u32) -> Result<Shared, FsError> {
         .map_err(|_| FsError::OutOfMemory)?;
     // SAFETY: the new page is this window's alone; its first word is aligned.
     unsafe { core::ptr::write_volatile(report.cpu_mut_ptr_at::<u64>(0), 0) };
-    let mut bindings = Vec::new();
-    bindings
-        .try_reserve_exact(PAGES as usize - 1)
-        .map_err(|_| FsError::OutOfMemory)?;
-    bindings.resize_with(PAGES as usize - 1, || None);
     let new = Arc::new(IrqSafeSpinLock::new(Window {
         table: None,
+        pages,
         report,
-        bindings,
+        free: Free(alloc::vec![(1, pages - 1)]),
+        fresh: 1,
+        bindings: Vec::new(),
+        ranges: Vec::new(),
         changed: 0,
         flushed: 0,
         uses: 0,
@@ -357,18 +502,141 @@ pub(crate) fn detach(card: u32) {
     }
 }
 
-/// Free what a flush let go that ran before job `ticket` of card `card` ended.
+/// Free what the flushes let go that ran on card `card`.
+pub(crate) fn settle(card: u32) {
+    if let Some(window) = window(card) {
+        let freed = window.lock().settle();
+        drop(freed);
+    }
+}
+
+/// [`settle`] when job `ticket` of card `card` has ended.
 pub(crate) fn settle_after(card: u32, ticket: u64) {
     struct Settle(u32);
     impl Drop for Settle {
         fn drop(&mut self) {
-            if let Some(window) = window(self.0) {
-                let freed = window.lock().settle();
-                drop(freed);
-            }
+            settle(self.0);
         }
     }
     crate::amdgpu_cs::defer_until(card, alloc::vec![ticket], Box::new(Settle(card)));
+}
+
+/// The flush of VMID 0 that a job of the driver's own on card `card` runs
+/// first, as in [`RingWrites::flush`], unless one ran after the last change.
+/// Asked directly before the job is made, with [`settle`] once it has ended.
+pub(crate) fn kernel_flush(card: u32) -> Option<(u64, u64)> {
+    let shared = window(card)?;
+    let (freed, flush) = {
+        let mut window = shared.lock();
+        let freed = window.settle();
+        let table = window.table.as_ref();
+        let table = table.filter(|_| window.changed > window.flushed);
+        (freed, table.map(|table| (table.address(0), window.changed)))
+    };
+    drop(freed);
+    flush
+}
+
+/// System memory of the driver's own, with a range of a card's GART for as long
+/// as it lives (`amdgpu_bo_create_kernel` in the GTT domain). Its address stays
+/// the same when the card's queues start again.
+#[derive(Debug)]
+pub(crate) struct Range {
+    card: u32,
+    entry: u64,
+    address: u64,
+    /// `None` in its drop alone.
+    memory: Option<DmaBuffer>,
+}
+impl Range {
+    /// `bytes` of memory, in whole pages, with entries in `card`'s window.
+    /// ENOSPC when no range of the GART is long enough.
+    pub(crate) fn new(card: u32, bytes: u64) -> Result<Self, FsError> {
+        if bytes == 0 || bytes % GPU_PAGE_SIZE != 0 {
+            return Err(FsError::InvalidData);
+        }
+        let shared = window(card).ok_or(FsError::NoDevice)?;
+        let memory =
+            alloc_coherent(bytes as usize, DomainId::DRIVER_0).map_err(|_| FsError::OutOfMemory)?;
+        let bus = memory.dma_addr().raw();
+        let (address, entry) = shared.lock().map(bus, bytes / GPU_PAGE_SIZE)?;
+        Ok(Self {
+            card,
+            entry,
+            address,
+            memory: Some(memory),
+        })
+    }
+    /// The address in VMID 0. A job that uses it carries [`kernel_flush`].
+    pub(crate) fn address(&self) -> u64 {
+        self.address
+    }
+    pub(crate) fn size(&self) -> u64 {
+        self.memory.as_ref().map_or(0, |memory| memory.len() as u64)
+    }
+    /// The CPU's mapping of [`Range::size`] bytes.
+    pub(crate) fn cpu(&self) -> *mut u8 {
+        self.memory
+            .as_ref()
+            .map_or(core::ptr::null_mut(), |memory| {
+                memory.cpu_mut_ptr_at::<u8>(0)
+            })
+    }
+}
+impl Drop for Range {
+    fn drop(&mut self) {
+        // A range has a window, and windows stay.
+        if let (Some(memory), Some(window)) = (self.memory.take(), window(self.card)) {
+            let freed = window.lock().unmap(self.entry, Box::new(memory));
+            drop(freed);
+        }
+    }
+}
+
+/// What buffer moves go through: memory in the GART, which the CPU caches, or a
+/// part of VRAM that the CPU reaches, where the GART has no such range.
+#[derive(Debug)]
+pub(crate) enum Stage {
+    Gart(Range),
+    Vram(crate::amdgpu_vram::Reservation),
+}
+impl Stage {
+    const BYTES: u64 = 1 << 20;
+    /// Card `card`'s stage; `window` reserves the part of VRAM.
+    pub(crate) fn new(
+        card: u32,
+        window: impl FnOnce() -> Option<crate::amdgpu_vram::Reservation>,
+    ) -> Option<Self> {
+        match Range::new(card, Self::BYTES) {
+            Ok(range) => Some(Self::Gart(range)),
+            Err(_) => window().map(Self::vram),
+        }
+    }
+    pub(crate) fn vram(mut window: crate::amdgpu_vram::Reservation) -> Self {
+        // Published for good: SDMA may reach it after any waiter is dropped.
+        window.publish();
+        Self::Vram(window)
+    }
+    /// The address in VMID 0.
+    pub(crate) fn address(&self) -> u64 {
+        match self {
+            Self::Gart(range) => range.address(),
+            Self::Vram(window) => window.address(),
+        }
+    }
+    pub(crate) fn size(&self) -> u64 {
+        match self {
+            Self::Gart(range) => range.size(),
+            Self::Vram(window) => window.mapping().len.min(window.size()),
+        }
+    }
+    /// The CPU's mapping of [`Stage::size`] bytes.
+    pub(crate) fn cpu(&self) -> *mut u8 {
+        match self {
+            Self::Gart(range) => range.cpu(),
+            Self::Vram(window) => window.mapping().virt as *mut u8,
+        }
+    }
 }
 
 /// The entry of a one-page backing, if it had one.

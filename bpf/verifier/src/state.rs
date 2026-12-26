@@ -279,11 +279,11 @@ impl AbsValue {
     /// different regions, degrades to an unconstrained *scalar* rather than to
     /// a poison value. Memory safety is unaffected — a scalar cannot be
     /// dereferenced — but the pointer's numeric value becomes readable, which
-    /// Linux forbids under `!allow_ptr_leaks`. NARF has one privilege regime
-    /// (spec §1.9: loading requires `Cap<BpfProgLoad, Grant>`), so a loader
-    /// that can already run arbitrary verified code learns nothing from a
-    /// kernel address. The alternative — a fourth `AbsValue` variant that is
-    /// an error to read — buys nothing and costs a case in every match.
+    /// Linux forbids under `!allow_ptr_leaks`. A loader that can already run
+    /// arbitrary verified code learns little from a kernel address, and what
+    /// [`crate::Program::allow_ptr_leaks`] keeps from the others is a pointer
+    /// that is known to be one. The alternative — a fourth `AbsValue` variant
+    /// that is an error to read — buys little and costs a case in every match.
     #[must_use]
     pub fn join(&self, other: &AbsValue) -> AbsValue {
         match (self, other) {
@@ -567,6 +567,20 @@ impl Stack {
             }
         }
         true
+    }
+
+    /// Whether one of the bytes `[off, off + len)`, which are in the frame, is of
+    /// a spilled pointer.
+    #[must_use]
+    pub fn holds_pointer(&self, off: i64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        // As in `is_initialized`: the last byte names the first slot.
+        let first = Stack::slot_index(off + len as i64 - 1);
+        let last = Stack::slot_index(off);
+        let mut slots = self.slots.range(first..=last);
+        slots.any(|(_, slot)| slot.value.as_ptr().is_some())
     }
 
     /// Read `size` bytes at `off`, assuming [`Stack::is_initialized`] holds.
