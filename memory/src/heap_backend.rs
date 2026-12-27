@@ -64,6 +64,19 @@ pub trait HeapBackend: Send + Sync + 'static {
     fn try_alloc_atomic(&self, _layout: Layout) -> Option<NonNull<u8>> {
         None
     }
+
+    /// IRQ-safe try-deallocate: park the block without taking a
+    /// central/buddy lock (the slab's per-CPU magazine). `Err(())`
+    /// means the caller must defer the free to a sleepable context —
+    /// the global allocator's deferred-free ring does exactly that —
+    /// never that the block may be dropped on the floor silently.
+    ///
+    /// # Safety
+    /// `ptr` was returned by a prior `alloc`/`try_alloc_atomic` on
+    /// this backend with the same layout.
+    unsafe fn try_dealloc_atomic(&self, _ptr: *mut u8, _layout: Layout) -> Result<(), ()> {
+        Err(())
+    }
 }
 
 /// Reasons `install_heap_backend` can fail.
@@ -143,6 +156,10 @@ impl HeapBackend for BumpBackend {
         // loop inside is lock-free + IRQ-safe.
         NonNull::new(crate::heap::bump_alloc(layout))
     }
+    unsafe fn try_dealloc_atomic(&self, _ptr: *mut u8, _layout: Layout) -> Result<(), ()> {
+        // Bump semantics: nothing to reclaim, in any context.
+        Ok(())
+    }
 }
 
 /// The shipped slab backend. Backs allocations after
@@ -178,6 +195,13 @@ impl HeapBackend for SlabBackend {
     }
     fn try_alloc_atomic(&self, layout: Layout) -> Option<NonNull<u8>> {
         crate::slab::try_alloc_atomic(layout)
+    }
+    unsafe fn try_dealloc_atomic(&self, ptr: *mut u8, layout: Layout) -> Result<(), ()> {
+        match NonNull::new(ptr) {
+            // SAFETY: caller forwards the prior-alloc contract.
+            Some(nn) => unsafe { crate::slab::try_dealloc_atomic(nn, layout) }.map_err(|_| ()),
+            None => Ok(()),
+        }
     }
 }
 

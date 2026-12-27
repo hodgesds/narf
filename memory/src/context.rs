@@ -37,11 +37,34 @@ pub fn irqs_enabled() -> bool {
 }
 
 /// Whether somebody up the call chain may hold a spinlock, so that the caller
-/// must not sleep. The locks disable IRQs, so with IRQs on nobody holds one. An
-/// aarch64 system call has them off all along; there the locks are counted.
+/// must not sleep. An IRQ-safe lock disables IRQs, so with IRQs on nobody
+/// holds one of those; an aarch64 system call has them off all along, so
+/// there the IRQ-safe locks are counted. A plain spinlock leaves IRQs on,
+/// so plain locks are counted on both architectures and consulted first.
 #[inline]
 pub fn may_hold_spinlock() -> bool {
-    !irqs_enabled() && narf_lib::sync::irq_safe_locks_held() != Some(0)
+    narf_lib::sync::plain_spinlocks_held().is_some_and(|held| held != 0)
+        || (!irqs_enabled() && narf_lib::sync::irq_safe_locks_held() != Some(0))
+}
+
+/// Whether inline (direct) reclaim must not run in this context: an IRQ
+/// handler, a spinlock holder, or — on x86_64, where a masked IRQ flag is
+/// the only lock signal — any IRQ-masked section. Reclaim is not a leaf
+/// operation: returning a domain slab page unmaps it, which takes the
+/// page-table lock, so reclaim entered under `pt_lock` (or any lock the
+/// unmap/free path may take) deadlocks against itself; entered from an
+/// IRQ it can spin on a lock the interrupted context holds. Callers
+/// that see `true` publish a background reclaim request instead and let
+/// kswapd / the maintenance drain do the work in a clean context.
+///
+/// On aarch64 a system call runs with IRQs masked by entry design, so
+/// the mask alone does not gate there — `may_hold_spinlock` counts the
+/// locks instead. That is the same predicate as
+/// `!irqs_enabled() || may_hold_spinlock()` on x86_64, without disabling
+/// direct reclaim for every aarch64 system call.
+#[inline]
+pub fn inline_reclaim_unsafe() -> bool {
+    narf_lib::context::in_irq() || may_hold_spinlock()
 }
 
 /// True iff the calling context can sleep — i.e. is not

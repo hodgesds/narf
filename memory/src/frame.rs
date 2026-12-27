@@ -3655,8 +3655,11 @@ fn alloc_frame_on_inner_ctx(node: usize, ctx: AllocContext) -> Result<PhysFrame,
         // allocation fails although the memory is free — just trapped in the
         // slab. Pull empty slab frames back to the buddy and retry once before
         // surfacing the failure. Slab-only (never the anon/address-space
-        // shrinkers), so it is safe from any context, including a page fault
-        // holding the region lock or an IRQ-masked slab-grow. Linux does the
+        // shrinkers). The reclaim is context-gated: under `pt_lock`, a
+        // spinlock, or in IRQ context it defers to background reclaim and
+        // returns 0 (domain reclaim unmaps, which takes `pt_lock` — inline
+        // reclaim there deadlocks against the holder), so this retry simply
+        // does not happen and the failure surfaces. Linux does the
         // analogous direct reclaim of slab caches before failing an allocation.
         if crate::slab::reclaim_empty_frames_to_buddy(SLAB_DIRECT_RECLAIM_PAGES) > 0 {
             r = with_installed(|a| a.alloc_frame_on(node));
@@ -3818,10 +3821,12 @@ pub fn alloc_pages_on_ctx_zoned(
     // Return empty slab frames to the buddy before trying anything more
     // expensive: the slab hoards emptied frames per size-class rather than
     // freeing them to the buddy (see `slab::reclaim_empty_frames_to_buddy`), so
-    // a higher-order allocation can fail on a system that is mostly free. Unlike
-    // `direct_compact` below, this is safe under an IRQ mask, so it also unsticks
-    // the IRQ-masked slab-grow path. The freed frames additionally give
-    // compaction more room to coalesce.
+    // a higher-order allocation can fail on a system that is mostly free. The
+    // reclaim is context-gated (IRQ / spinlock / x86 IRQ-masked callers defer
+    // to background reclaim instead of unmapping domain pages under a lock
+    // they may hold); slab grow no longer masks IRQs across `alloc_frame`,
+    // so a lock-free heap grow still unsticks inline. The freed frames
+    // additionally give compaction more room to coalesce.
     let r = if r.is_err()
         && crate::slab::reclaim_empty_frames_to_buddy(SLAB_DIRECT_RECLAIM_PAGES) > 0
     {
@@ -7383,7 +7388,9 @@ fn smoke_min_watermark_keeps_the_kernels_reserve() -> narf_kernel_test::TestResu
         return TestResult::Skip("no room to remember the pages");
     }
     // What the slab keeps in empty pages would come back in between.
-    let _ = crate::slab::reclaim_empty_frames_to_buddy(usize::MAX);
+    // Explicit shrink, not gated direct reclaim: the harness may run
+    // IRQ-masked, where `reclaim_empty_frames_to_buddy` now defers.
+    let _ = crate::slab::shrink();
     // Move the mark up to 32 pages below what is free, rather than fill the
     // machine down to it.
     let mark = zone_free(zone) as u64 - 32;

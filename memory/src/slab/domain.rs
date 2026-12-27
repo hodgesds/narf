@@ -805,6 +805,62 @@ fn uncharge_usage(domain: DomainId, bytes: usize) {
         .fetch_sub(bytes, Ordering::Relaxed);
 }
 
+/// Pages one inline (allocation-path) domain reclaim may return.
+/// Inline reclaim runs inside somebody else's allocation, so its
+/// latency is that allocation's latency: one detach batch is enough
+/// to unstick a quota/global-budget refusal (the caller needs one
+/// page, or one large block's worth), and the rest is background
+/// work. This replaces the unbounded `usize::MAX` inline reclaim,
+/// which could unmap every empty domain page — each unmap taking
+/// `pt_lock` and shooting down TLBs — inside a single allocation.
+pub(crate) const DOMAIN_INLINE_RECLAIM_PAGES: usize = 64;
+
+/// Pages one background-drain visit may return across all claimed
+/// domains, so a maintenance tick cannot monopolise the executor
+/// unmapping a hoard; the remainder stays flagged for the next tick.
+const DOMAIN_DRAIN_RECLAIM_PAGES: usize = 256;
+
+/// Inline-reclaim calls deferred by the context gate.
+static DOMAIN_INLINE_RECLAIM_DEFERRED: AtomicU64 = AtomicU64::new(0);
+
+/// How many inline domain-reclaim calls the gate has deferred.
+pub fn inline_reclaim_deferred() -> u64 {
+    DOMAIN_INLINE_RECLAIM_DEFERRED.load(Ordering::Relaxed)
+}
+
+/// Bounded, gated inline reclaim of one domain's empty pages, for
+/// the allocation path (`charge_slab_page`, `alloc_large`). Domain
+/// reclaim unmaps window pages, which takes `pt_lock`: entered
+/// under `pt_lock`, any spinlock, or from IRQ context it deadlocks
+/// against the holder, so those contexts flag the domain for the
+/// background drain, publish a background reclaim request, and
+/// return 0 — the allocation then refuses/quarantines instead of
+/// hanging. A clean caller reclaims at most
+/// [`DOMAIN_INLINE_RECLAIM_PAGES`] pages inline.
+fn inline_reclaim_domain(domain: DomainId) -> usize {
+    if crate::context::inline_reclaim_unsafe() {
+        DOMAIN_INLINE_RECLAIM_DEFERRED.fetch_add(1, Ordering::Relaxed);
+        state(domain).wants_reclaim.store(true, Ordering::Relaxed);
+        crate::reclaim::request_reclaim(current_cpu_node(), DOMAIN_INLINE_RECLAIM_PAGES);
+        return 0;
+    }
+    reclaim_domain(domain, DOMAIN_INLINE_RECLAIM_PAGES)
+}
+
+/// [`inline_reclaim_domain`] across all domains, same bound and gate
+/// (the global-budget refusal path).
+fn inline_reclaim_all_domains() -> usize {
+    if crate::context::inline_reclaim_unsafe() {
+        DOMAIN_INLINE_RECLAIM_DEFERRED.fetch_add(1, Ordering::Relaxed);
+        for st in &DOMAINS {
+            st.wants_reclaim.store(true, Ordering::Relaxed);
+        }
+        crate::reclaim::request_reclaim(current_cpu_node(), DOMAIN_INLINE_RECLAIM_PAGES);
+        return 0;
+    }
+    reclaim_all_domains(DOMAIN_INLINE_RECLAIM_PAGES)
+}
+
 /// Reserve one slab page of footprint against the limit, reclaiming the
 /// domain's empty pages once before refusing.
 fn charge_slab_page(domain: DomainId) -> bool {
@@ -818,13 +874,13 @@ fn charge_slab_page(domain: DomainId) -> bool {
                 return true;
             }
             // Global budget exhausted: reclaim empty pages everywhere once.
-            if attempt == 0 && reclaim_all_domains(usize::MAX) > 0 {
+            if attempt == 0 && inline_reclaim_all_domains() > 0 {
                 continue;
             }
             st.quota_rejects.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        if attempt == 0 && reclaim_domain(domain, usize::MAX) > 0 {
+        if attempt == 0 && inline_reclaim_domain(domain) > 0 {
             continue;
         }
         st.quota_rejects.fetch_add(1, Ordering::Relaxed);
@@ -926,6 +982,14 @@ pub(crate) fn alloc_past_quota(
         || !enabled()
         || phase() != BootstrapPhase::Ready
     {
+        return Err(refusal);
+    }
+    if crate::context::inline_reclaim_unsafe() {
+        // Quarantine may map a fresh window page, which takes
+        // `pt_lock`; under a spinlock/IRQ that deadlocks against the
+        // holder. The refusal stands and the allocation fails
+        // instead of hanging.
+        state(domain).wants_reclaim.store(true, Ordering::Relaxed);
         return Err(refusal);
     }
     // Charge what the domain slab would have charged: the class size,
@@ -1048,6 +1112,15 @@ fn alloc_class(domain: DomainId, c: usize) -> Result<NonNull<u8>, SlabError> {
             st.allocs.fetch_add(1, Ordering::Relaxed);
             return Ok(blk.cast());
         }
+    }
+    // Grow maps a fresh window page, which takes `pt_lock`: under a
+    // spinlock/IRQ that deadlocks against the holder, so a central
+    // miss in such a context refuses instead of growing. (A central
+    // hit above only took the class lock and stays available.)
+    if crate::context::inline_reclaim_unsafe() {
+        uncharge_usage(domain, block);
+        state(domain).wants_reclaim.store(true, Ordering::Relaxed);
+        return Err(SlabError::NoMemory);
     }
     // Grow: reserve footprint, pull a frame with no lock held (the buddy
     // can re-enter the allocator), then carve it into this domain's class.
@@ -1281,6 +1354,12 @@ static LARGE_ENTRIES: IrqSafeSpinLock<[LargeEntry; LARGE_REGISTRY]> = IrqSafeSpi
 );
 
 fn alloc_large(domain: DomainId, layout: Layout) -> Result<NonNull<u8>, SlabError> {
+    // A large domain allocation always maps window pages (`pt_lock`);
+    // under a spinlock/IRQ that deadlocks against the holder.
+    if crate::context::inline_reclaim_unsafe() {
+        state(domain).wants_reclaim.store(true, Ordering::Relaxed);
+        return Err(SlabError::NoMemory);
+    }
     let n_pages = layout.size().div_ceil(PAGE_SIZE_USIZE);
     if n_pages == 0 {
         return Err(SlabError::LayoutUnsupported);
@@ -1298,7 +1377,7 @@ fn alloc_large(domain: DomainId, layout: Layout) -> Result<NonNull<u8>, SlabErro
     let st = state(domain);
     let limit = st.limit_bytes.load(Ordering::Relaxed);
     if limit != 0 && st.footprint().saturating_add(bytes) > limit {
-        let _ = reclaim_domain(domain, usize::MAX);
+        let _ = inline_reclaim_domain(domain);
         if st.footprint().saturating_add(bytes) > limit {
             uncharge_usage(domain, bytes);
             st.quota_rejects.fetch_add(1, Ordering::Relaxed);
@@ -1306,7 +1385,7 @@ fn alloc_large(domain: DomainId, layout: Layout) -> Result<NonNull<u8>, SlabErro
         }
     }
     if !charge_global(bytes) {
-        let _ = reclaim_all_domains(usize::MAX);
+        let _ = inline_reclaim_all_domains();
         if !charge_global(bytes) {
             uncharge_usage(domain, bytes);
             st.quota_rejects.fetch_add(1, Ordering::Relaxed);
@@ -1600,9 +1679,22 @@ pub fn finish_reclaim_claim(domain: DomainId) {
 /// caller. Called from the slab maintenance tick.
 pub fn drain_over_watermark() -> usize {
     let mut freed = 0usize;
-    while let Some(domain) = claim_reclaim_work() {
-        freed += (reclaim_hook())(domain, usize::MAX);
+    while freed < DOMAIN_DRAIN_RECLAIM_PAGES {
+        let Some(domain) = claim_reclaim_work() else {
+            break;
+        };
+        let budget = DOMAIN_DRAIN_RECLAIM_PAGES - freed;
+        let n = (reclaim_hook())(domain, budget);
+        freed += n;
         finish_reclaim_claim(domain);
+        if n >= budget {
+            // Budget exhausted with (possibly) empty pages left:
+            // keep the flag armed so the next maintenance tick
+            // continues, instead of unmapping the whole hoard in
+            // this one.
+            state(domain).wants_reclaim.store(true, Ordering::Relaxed);
+            break;
+        }
         // A domain still over its watermark after reclaiming every empty
         // page has live usage above the soft threshold; nothing more the
         // drain can do until frees arrive, and re-claiming it in this loop
@@ -2310,6 +2402,41 @@ kernel_test_in!(
 );
 kernel_test_in!("memory/slab/domain", smoke_domain_slab_quota_and_watermark);
 kernel_test_in!("memory/slab/domain", smoke_domain_slab_large);
+/// Inline domain reclaim is bounded and gated: under a spinlock it
+/// must not unmap anything (the unmap takes `pt_lock`), it flags the
+/// domain for the background drain, and the inline bound is one
+/// detach batch — never the old unbounded `usize::MAX`.
+fn smoke_domain_inline_reclaim_bounded_and_gated() -> TestResult {
+    if DOMAIN_INLINE_RECLAIM_PAGES == 0 || DOMAIN_INLINE_RECLAIM_PAGES > 64 {
+        return TestResult::Fail("inline domain reclaim bound is not one batch");
+    }
+    let domain = DomainId::DRIVER_4;
+    let was_wanted = state(domain).wants_reclaim.load(Ordering::Relaxed);
+    let before = inline_reclaim_deferred();
+    let lock = IrqSafeSpinLock::new(());
+    let freed = {
+        let _guard = lock.lock();
+        inline_reclaim_domain(domain)
+    };
+    let wanted = state(domain).wants_reclaim.load(Ordering::Relaxed);
+    if !was_wanted {
+        state(domain).wants_reclaim.store(false, Ordering::Relaxed);
+    }
+    if freed != 0 {
+        return TestResult::Fail("inline domain reclaim ran under a spinlock");
+    }
+    if inline_reclaim_deferred() <= before {
+        return TestResult::Fail("gated inline domain reclaim was not counted");
+    }
+    if !wanted {
+        return TestResult::Fail("gated inline reclaim did not flag background drain");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "memory/slab/domain",
+    smoke_domain_inline_reclaim_bounded_and_gated
+);
 kernel_test_in!(
     "memory/slab/domain",
     smoke_domain_slab_parallel_reclaim_claims

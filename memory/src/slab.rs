@@ -1325,6 +1325,33 @@ pub unsafe fn try_dealloc_atomic(
     })
 }
 
+/// Whether freeing `ptr`/`layout` can take a lock beyond the slab
+/// central locks or unmap pages — a large block (frames to the
+/// buddy), a domain block (owner central list, possibly an unmap on
+/// reclaim), or a quarantine block (registry lock, window unmap).
+/// Such a free must not run inline under a spinlock the free path
+/// may take (`pt_lock` above all); the global allocator defers it
+/// to the maintenance drain. A small shared block's free only
+/// touches its magazine/central list and is safe under a caller's
+/// lock.
+pub fn dealloc_needs_sleepable(ptr: *mut u8, layout: Layout) -> bool {
+    let need = layout.size().max(layout.align()).max(MIN_BLOCK);
+    if class_for(need).is_none() {
+        return true;
+    }
+    if crate::domain_heap::owns(ptr) {
+        return true;
+    }
+    if domain::ever_used() {
+        if let Some(nn) = NonNull::new(ptr) {
+            if let Some((dom, _)) = domain::owner(nn) {
+                return dom.raw() != 0;
+            }
+        }
+    }
+    false
+}
+
 /// Returned by `try_dealloc_atomic` when the per-CPU magazine
 /// is full. Caller defers the free to a sleepable context.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1332,7 +1359,7 @@ pub struct AtomicDeallocFull;
 
 fn alloc_class(c: usize) -> Result<NonNull<u8>, SlabError> {
     let class = &CLASSES[c];
-    // Mask IRQs for the whole magazine manipulation: the per-CPU
+    // Mask IRQs for the magazine manipulation: the per-CPU
     // magazine is also touched by IRQ-context slab calls
     // (`try_*_atomic`), so without masking an IRQ that allocs/frees the
     // same size class mid-update corrupts it (a `None` below `top`,
@@ -1341,19 +1368,32 @@ fn alloc_class(c: usize) -> Result<NonNull<u8>, SlabError> {
     // nested save/restore composes (its restore returns to "masked",
     // this call's restore returns to the caller's original IRQ state).
     //
+    // The mask covers only the two bounded magazine/central sections,
+    // NOT the grow: `alloc_frame()` runs in the caller's own context
+    // between them. Holding the mask across the grow made every
+    // slab-grow frame allocation look IRQ-masked, so direct reclaim
+    // on its failure path either ran masked (and, through domain
+    // reclaim's unmap, could take `pt_lock` under a caller already
+    // holding it) or, once gated, could never run for the heap at
+    // all. Unmasked, the gate in `reclaim_empty_frames_to_buddy`
+    // sees the caller's real context: a lock-free caller reclaims
+    // inline, a `pt_lock`/spinlock holder defers to background.
+    //
     // Reentrancy discipline: a `&mut MagazineInner` is only ever held
     // across straight-line, non-allocating code. `alloc_frame()` (the
     // grow path) can re-enter this allocator synchronously on the SAME
     // CPU — the buddy's free-list `Vec::push` growth, the cgroup charge
     // hook, and the NUMA rebalance path all route back through the
-    // global slab (`without_interrupts` masks IRQ preemption but does
-    // NOT stop a synchronous nested call). Holding a magazine borrow
-    // across that call would alias a second `&mut` to the same cell
-    // (UB) and let the compiler cache `mag.top` while the nested call
-    // mutates it — the observed `top == MAG_SIZE` index panic and the
-    // garbage-`next` `#GP`. So the frame is pulled with NO borrow live,
-    // then a fresh short-lived borrow does the bounded push.
-    narf_lib::sync::without_interrupts(|| {
+    // global slab. Holding a magazine borrow across that call would
+    // alias a second `&mut` to the same cell (UB) and let the compiler
+    // cache `mag.top` while the nested call mutates it — the observed
+    // `top == MAG_SIZE` index panic and the garbage-`next` `#GP`. So
+    // the frame is pulled with NO borrow live and NO mask held, then a
+    // fresh short-lived borrow under a fresh mask does the bounded
+    // push. The CPU is re-read for the second section: the grow may
+    // have migrated this task, and the magazine pushed to must be the
+    // executing CPU's own.
+    let first = narf_lib::sync::without_interrupts(|| {
         let cpu = current_cpu();
 
         // FAST PATH: pop from the per-CPU magazine. No shared atomics or
@@ -1371,7 +1411,7 @@ fn alloc_class(c: usize) -> Result<NonNull<u8>, SlabError> {
             class.magazines[cpu]
                 .hit_count
                 .fetch_add(1, Ordering::Relaxed);
-            return Ok(blk.cast());
+            return Some(Ok(blk.cast()));
         }
         // Magazine empty — every path from here touches the central
         // lock (refill) or the buddy (grow). Count once per miss event,
@@ -1385,64 +1425,64 @@ fn alloc_class(c: usize) -> Result<NonNull<u8>, SlabError> {
         // the lock cost amortises across the next ~8 allocs. Locking the
         // central head doesn't allocate (the buddy isn't touched), so
         // holding the magazine borrow here is safe.
-        {
-            let mut g = class.head.lock();
-            let take = MAG_SIZE / 2;
-            let mut taken = 0;
-            // Bound every push to MAG_SIZE regardless of `taken`: a
-            // slipped invariant (a stale `top`) must flush/return, never
-            // index off the end of the fixed 16-slot stack.
-            while taken < take && mag.top < MAG_SIZE {
-                // SAFETY: the class lock covers tracked and legacy lists.
-                match unsafe { g.front() } {
-                    Some(head) => {
-                        // Verify the block wasn't scribbled while free
-                        // BEFORE trusting its `next` link — a clobbered
-                        // block would otherwise splice garbage into the
-                        // central list.
-                        // SAFETY: `head` is on the central list we hold
-                        // the lock for.
-                        unsafe { canary_check_free(head, c) };
-                        // SAFETY: central blocks were inserted by this slab.
-                        // SAFETY: `head` is the live central queue head under
-                        // the class lock.
-                        let head = unsafe { g.pop_front() }.expect("head present");
-                        mag.stack[mag.top] = Some(head);
-                        mag.top += 1;
-                        taken += 1;
-                    }
-                    None => break,
+        let mut g = class.head.lock();
+        let take = MAG_SIZE / 2;
+        let mut taken = 0;
+        // Bound every push to MAG_SIZE regardless of `taken`: a
+        // slipped invariant (a stale `top`) must flush/return, never
+        // index off the end of the fixed 16-slot stack.
+        while taken < take && mag.top < MAG_SIZE {
+            // SAFETY: the class lock covers tracked and legacy lists.
+            match unsafe { g.front() } {
+                Some(head) => {
+                    // Verify the block wasn't scribbled while free
+                    // BEFORE trusting its `next` link — a clobbered
+                    // block would otherwise splice garbage into the
+                    // central list.
+                    // SAFETY: `head` is on the central list we hold
+                    // the lock for.
+                    unsafe { canary_check_free(head, c) };
+                    // SAFETY: central blocks were inserted by this slab.
+                    // SAFETY: `head` is the live central queue head under
+                    // the class lock.
+                    let head = unsafe { g.pop_front() }.expect("head present");
+                    mag.stack[mag.top] = Some(head);
+                    mag.top += 1;
+                    taken += 1;
                 }
-            }
-            if taken > 0 {
-                mag.top -= 1;
-                let blk = mag.stack[mag.top].take().expect("just pushed");
-                // SAFETY: `blk` was just popped; we hold the only reference.
-                unsafe { canary_on_alloc(blk, c) };
-                class.central_free.fetch_sub(taken, Ordering::Relaxed);
-                class.magazines[cpu]
-                    .available
-                    .store(mag.top, Ordering::Relaxed);
-                return Ok(blk.cast());
+                None => break,
             }
         }
+        if taken > 0 {
+            mag.top -= 1;
+            let blk = mag.stack[mag.top].take().expect("just pushed");
+            // SAFETY: `blk` was just popped; we hold the only reference.
+            unsafe { canary_on_alloc(blk, c) };
+            class.central_free.fetch_sub(taken, Ordering::Relaxed);
+            class.magazines[cpu]
+                .available
+                .store(mag.top, Ordering::Relaxed);
+            return Some(Ok(blk.cast()));
+        }
+        None
+    });
+    if let Some(result) = first {
+        return result;
+    }
 
-        // SLOW PATH 2: grow. Pull a fresh page, slab it into N blocks,
-        // push half into the magazine + the rest onto central, return
-        // the last block in the page.
-        //
-        // CRITICAL: drop the magazine borrow before `alloc_frame()`.
-        // The call can synchronously re-enter this allocator on this
-        // CPU (see the module-level reentrancy note), so no `&mut` to
-        // the cell may be live across it.
-        let _ = mag;
-        let frame: PhysFrame = alloc_frame()?;
-        let base = frame.start_address().kernel_mut_ptr::<u8>();
-        let block_size = class_size(c);
-        let n_blocks = PAGE_SIZE_USIZE / block_size;
-        // Re-borrow the magazine AFTER the (possibly reentrant) frame
-        // allocation. `top` may have moved if a nested alloc/free for
-        // this class ran during `alloc_frame`, so read it fresh and
+    // SLOW PATH 2: grow. Pull a fresh page in the caller's context
+    // (see the mask discipline above), slab it into N blocks, push
+    // half into the magazine + the rest onto central, return the last
+    // block in the page.
+    let frame: PhysFrame = alloc_frame()?;
+    let base = frame.start_address().kernel_mut_ptr::<u8>();
+    let block_size = class_size(c);
+    let n_blocks = PAGE_SIZE_USIZE / block_size;
+    narf_lib::sync::without_interrupts(|| {
+        let cpu = current_cpu();
+        // Borrow the magazine fresh: `top` may have moved if a nested
+        // or IRQ alloc/free for this class ran during `alloc_frame`,
+        // and the CPU itself may have changed, so read both fresh and
         // bound every push to the remaining capacity.
         // SAFETY: per-CPU access invariant; no other borrow is live and
         // IRQs are masked, so this is the sole reference to the cell.
@@ -1458,7 +1498,7 @@ fn alloc_class(c: usize) -> Result<NonNull<u8>, SlabError> {
             for i in 0..to_mag {
                 // Defensive: never index past the fixed stack. `to_mag`
                 // is already clamped to `room`, but re-check so a future
-                // refactor can't reintroduce the off-the-end write.
+                // refactor can't re-enter the off-the-end write.
                 if mag.top >= MAG_SIZE {
                     break;
                 }
@@ -2032,6 +2072,11 @@ const fn blocks_per_frame(c: usize) -> usize {
 /// the dealloc hot path (which may be nested under an arbitrary caller lock) —
 /// hence the flag-then-drain split.
 pub fn drain_over_watermark() {
+    // Deferred IRQ frees first: this maintenance point is the
+    // sleepable, lock-free context they were queued for, and
+    // completing them can make slab pages empty for the drain below.
+    // Near-free (one masked ring-length read) when none are pending.
+    crate::heap::drain_deferred_irq_frees();
     // A pending flush request costs one relaxed load and, after the first
     // `shrink`, one per-CPU compare. The executor's maintenance point is
     // pinned to its CPU, so `current_cpu()` is stable here without masking;
@@ -2133,6 +2178,9 @@ fn drain_class_over_watermark(c: usize) -> bool {
 /// drain down to [`min_empty_frames`]. Sleepable, lock-free context only — it
 /// calls the buddy, and must not be called from inside an allocator call.
 pub fn shrink() -> usize {
+    // Same sleepable, lock-free contract: complete deferred IRQ
+    // frees so their blocks are central-resident and reclaimable.
+    crate::heap::drain_deferred_irq_frees();
     let gen = MAG_FLUSH_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     // Generation 0 means "never requested"; skip it on (theoretical) wrap.
     let gen = if gen == 0 {
@@ -2289,6 +2337,20 @@ fn slab_shrink_tallied(target_pages: usize, per_class: &mut [usize; N_CLASSES]) 
 /// recurse indefinitely. Cross-CPU reclaim stays allowed (desirable under load).
 static DIRECT_RECLAIM_ACTIVE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 
+/// Direct-reclaim calls deferred to background reclaim by the
+/// context gate in [`reclaim_empty_frames_to_buddy`].
+static DIRECT_RECLAIM_DEFERRED: AtomicU64 = AtomicU64::new(0);
+
+/// Largest background target one gated direct-reclaim call publishes;
+/// requests coalesce by maximum, so this bounds the debt a burst of
+/// gated failures can manufacture.
+const DIRECT_RECLAIM_BACKGROUND_MAX_PAGES: usize = 512;
+
+/// How many direct-reclaim calls the context gate has deferred.
+pub fn direct_reclaim_deferred() -> u64 {
+    DIRECT_RECLAIM_DEFERRED.load(Ordering::Relaxed)
+}
+
 /// Direct reclaim for the frame allocator's failure path: return up to
 /// `target_pages` fully-empty slab frames to the buddy, then let the caller
 /// retry. Returns the number of frames actually freed.
@@ -2306,11 +2368,29 @@ static DIRECT_RECLAIM_ACTIVE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(
 /// reclaim before an allocation is allowed to fail.
 ///
 /// Slab-only on purpose: it touches only slab class locks and the buddy, never
-/// the anon/address-space shrinkers, so it is safe to call from ANY allocation
-/// failure — including a page fault that already holds the region lock, and an
-/// IRQ-masked slab-grow (where `direct_compact` refuses to run).
+/// the anon/address-space shrinkers. It is NOT safe from every allocation
+/// failure, though: the shrink also reclaims domain slab pages, and
+/// returning one unmaps it — taking `pt_lock`. Entered from a page-table
+/// walk that already holds `pt_lock` (`pt_lock` -> `alloc_frame` ->
+/// reclaim -> domain unmap -> same `pt_lock`), from an IRQ handler, or
+/// under any spinlock the unmap/free path may take, inline reclaim
+/// deadlocks against itself or the interrupted context. Those contexts
+/// (`context::inline_reclaim_unsafe`: IRQ, spinlock held, or IRQ-masked
+/// on x86_64) defer: this publishes a bounded background reclaim
+/// request for kswapd and returns 0, and the allocation fails (or its
+/// outer path parks and retries) instead of hanging. A lock-free
+/// caller — including slab grow, which no longer masks IRQs across
+/// `alloc_frame` — still reclaims inline exactly as before.
 pub fn reclaim_empty_frames_to_buddy(target_pages: usize) -> usize {
     if target_pages == 0 {
+        return 0;
+    }
+    if crate::context::inline_reclaim_unsafe() {
+        DIRECT_RECLAIM_DEFERRED.fetch_add(1, Ordering::Relaxed);
+        crate::reclaim::request_reclaim(
+            current_cpu_node(),
+            target_pages.min(DIRECT_RECLAIM_BACKGROUND_MAX_PAGES),
+        );
         return 0;
     }
     // Mask IRQs so `current_cpu()` and the guard flag refer to the same CPU for
@@ -2962,6 +3042,36 @@ fn smoke_slab_atomic_paths_masked_and_canaried() -> narf_kernel_test::TestResult
     TestResult::Pass
 }
 kernel_test_in!("memory", smoke_slab_atomic_paths_masked_and_canaried);
+
+/// Direct reclaim under a spinlock must defer, not run: domain
+/// reclaim unmaps pages under `pt_lock`, so reclaim entered holding
+/// a lock can deadlock against itself. The gate returns 0, counts
+/// the deferral, and publishes background reclaim instead.
+fn smoke_direct_reclaim_defers_under_spinlock() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    let lock = narf_lib::sync::IrqSafeSpinLock::new(());
+    let before = direct_reclaim_deferred();
+    let freed = {
+        let _guard = lock.lock();
+        reclaim_empty_frames_to_buddy(64)
+    };
+    if freed != 0 {
+        return TestResult::Fail("direct reclaim ran inline under a spinlock");
+    }
+    if direct_reclaim_deferred() <= before {
+        return TestResult::Fail("gated direct reclaim was not counted as deferred");
+    }
+    // In IRQ context the gate must defer too, lock or no lock.
+    let before = direct_reclaim_deferred();
+    narf_lib::context::enter_irq();
+    let freed = reclaim_empty_frames_to_buddy(64);
+    narf_lib::context::exit_irq();
+    if freed != 0 || direct_reclaim_deferred() <= before {
+        return TestResult::Fail("direct reclaim ran inline in IRQ context");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("memory", smoke_direct_reclaim_defers_under_spinlock);
 
 /// Stress: multi-class alloc/free churn asserting the no-double-issue
 /// invariants. Every live block carries an ownership tag (its own

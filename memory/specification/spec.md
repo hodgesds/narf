@@ -3108,7 +3108,27 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
 - `GlobalAlloc` invokes its selected backend exactly once. On failure it
   publishes a bounded per-node reclaim request, wakes kswapd, and returns null;
   it never invokes a shrinker, sleeps, or retries while its caller may hold an
-  arbitrary kernel lock. Concurrent requests coalesce to the largest target.
+  arbitrary kernel lock. In IRQ context it is magazine-only
+  (`try_alloc_atomic`, null on a miss): the full backend path takes central
+  locks, grows through the buddy, and can enter reclaim, each of which can
+  spin on a lock the interrupted context holds. An IRQ-context free parks in
+  the magazine or queues on the freeing CPU's bounded deferred-free ring
+  (overflow leaks, counted), completed by the executor maintenance drain —
+  never inline, where a large/domain free would unmap under `pt_lock`.
+- Direct (inline) reclaim is context-gated
+  (`context::inline_reclaim_unsafe`: IRQ context, a spinlock held — plain
+  locks counted, since they leave IRQs on — or, on x86_64, IRQs masked;
+  aarch64 system calls mask IRQs by entry design, so there the lock counts
+  decide). Returning a domain slab page unmaps it under `pt_lock`, so
+  reclaim entered under `pt_lock` deadlocks against itself
+  (`pt_lock` → `alloc_frame` → reclaim → domain unmap → `pt_lock`); gated
+  callers publish a bounded background reclaim request and return 0 instead.
+  Inline domain reclaim on the allocation path is additionally bounded to
+  one detach batch (64 pages), and one background-drain visit to 256 pages
+  across claimed domains, with the remainder left flagged for the next
+  tick. Slab grow does not mask IRQs across `alloc_frame`, so a lock-free
+  heap grow still reclaims inline; only the bounded magazine/central
+  sections run masked. Concurrent requests coalesce to the largest target.
   Kernel and user-backing frame allocations proactively wake local kswapd below
   the low watermark, and an explicit allocation-failure request is serviced
   even when aggregate free pages remain above that watermark. OOM policy runs
@@ -3526,7 +3546,8 @@ breakdown. Modules in tree:
   pool for IRQ-critical paths that can't tolerate even
   `try_alloc_atomic` failure.
 - `context.rs` — `is_sleepable()`, `irqs_enabled()`, `may_hold_spinlock()`
-  (IRQs off, and on aarch64 a held IRQ-safe lock too),
+  (a counted plain lock, IRQs off, and on aarch64 a held IRQ-safe lock too),
+  `inline_reclaim_unsafe()`,
   `AllocContext` enum, debug assert at slab-alloc entry.
 
 Stage 2 / 4 still owe: domain tagging through `SlabOpts` and per-domain
