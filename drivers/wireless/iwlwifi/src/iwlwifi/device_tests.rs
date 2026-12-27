@@ -55,7 +55,7 @@ impl Fixture {
             ap_host: ap::Host::new(),
             monitor: alloc::boxed::Box::new(super::monitor::Host::new(false)),
             p2p: p2p::Host::new(),
-            state: Mutex::new(State {
+            state: Mutex::new(Box::new(State {
                 hardware,
                 scan_uid: 0,
                 scheduled: None,
@@ -77,7 +77,7 @@ impl Fixture {
                 pending_next: core::array::from_fn(|_| None),
                 tx_progress: false,
                 mlme: None,
-            }),
+            })),
             control: Mutex::new(None),
             publication: AtomicBool::new(false),
             source,

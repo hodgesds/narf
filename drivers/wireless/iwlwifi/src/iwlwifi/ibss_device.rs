@@ -441,7 +441,7 @@ impl Device {
         let now = now_ms();
         let mut output = Vec::new();
         let management = {
-            let State { hardware, ibss, .. } = &mut *state;
+            let State { hardware, ibss, .. } = state.as_mut();
             let session = ibss.as_mut().unwrap();
             for _ in 0..64 {
                 let Some(packet) = hardware.notifications.pop_front() else {

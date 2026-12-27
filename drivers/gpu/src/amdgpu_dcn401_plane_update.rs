@@ -586,7 +586,15 @@ impl Surfaces {
         if e.status.state != State::ScanoutRunning(pipe) {
             return Err(Error::Busy);
         }
-        let running = e.status.scanout.ok_or(Error::Invalid)?;
+        // Retain only the fields that survive the update. Both the old
+        // and the new scanout carry a full DML plan.
+        let running = e.status.scanout.as_ref().ok_or(Error::Invalid)?;
+        let (address, stream, frame_before, frame_after) = (
+            running.address,
+            running.stream,
+            running.frame_before,
+            running.frame_after,
+        );
         let d = e.status.deadlines.ok_or(Error::Invalid)?;
         let a = e.status.requestor.ok_or(Error::Invalid)?;
         let timing = e.status.pipes[slot].ok_or(Error::Invalid)?;
@@ -680,7 +688,7 @@ impl Surfaces {
         // The live scanout is still the one its records name (another
         // display's update may have raised the shared watermarks).
         let old = self.scanout_bound_with(e, d, crystal_khz, current, WatermarkUpdate::Raise)?;
-        e.live_fetch(pipe, running.address)?;
+        e.live_fetch(pipe, address)?;
         e.flip_quiet(pipe)?;
         let old_mask = old.all_pipes().into_iter().fold(0u8, |m, q| m | bit(q));
         let enabled = used & !old_mask;
@@ -861,7 +869,7 @@ impl Surfaces {
         }
         e.status.state = State::UpdatingPlanes(pipe);
         let mut superseded: Vec<Surface> = Vec::new();
-        let result = async {
+        let result = crate::out_of_line::boxed!(async {
             for q in pipes.clone().filter(|&q| enabled & bit(q) != 0) {
                 if powered & bit(q) == 0 {
                     let on = HubpPower {
@@ -971,12 +979,12 @@ impl Surfaces {
                 pipe,
                 odm: t.odm,
                 mpc: primary.mpc,
-                stream: running.stream,
+                stream,
                 plan: *plan,
                 address: applied[0].address,
                 overlays: change.new.overlays,
-                frame_before: running.frame_before,
-                frame_after: running.frame_after,
+                frame_before,
+                frame_after,
             };
             e.status.scanout = Some(report);
             let current = owners()?;
@@ -995,11 +1003,11 @@ impl Surfaces {
             if let Some((c, segments)) = &change.cursor {
                 e.verify_cursor(*c, segments)?;
             }
-            Ok(report)
-        }
+            Ok(())
+        })
         .await;
         match result {
-            Ok(scanout) => {
+            Ok(()) => {
                 // Nothing fetches the superseded buffers: every plane's HUBP
                 // reports its new surface in use, the freed ones are blank
                 // and drained. Drain CPU writes before reuse.
@@ -1024,7 +1032,7 @@ impl Surfaces {
                     enabled,
                     disabled,
                     kept: used & old_mask,
-                    scanout,
+                    scanout: e.status.scanout.ok_or(Error::Invalid)?,
                     released,
                 }))
             }

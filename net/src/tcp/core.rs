@@ -7001,6 +7001,37 @@ impl InheritedTimers {
     }
 }
 
+// Finish building and publishing the TCB before sending the SYN-ACK.
+// Otherwise the by-value TCB temporaries stay on the kernel stack through
+// the whole transmit path, which can itself deliver another segment.
+#[inline(never)]
+fn install_syn_child(
+    parent_listener: u32,
+    hdr: &TcpHeader,
+    parsed: &ParsedOptions,
+    make: impl FnOnce() -> Tcb,
+) -> Arc<IrqSafeSpinLock<Tcb>> {
+    let mut child = make();
+    child.parent_listener = Some(parent_listener);
+    child.in_syn_queue = true;
+    child.state = TcpState::SynReceived;
+    child.irs = hdr.sequence;
+    child.rcv_nxt = hdr.sequence.wrapping_add(1);
+    // The handshake advertises the first window at this rcv_nxt.
+    child.first_window_advertised();
+    child.snd_wnd = parsed
+        .wscale
+        .map(|s| (hdr.window as u32) << s as u32)
+        .unwrap_or(hdr.window as u32);
+    child.opts.negotiate(parsed, DEFAULT_WSCALE);
+    if let Some((tsv, _)) = parsed.timestamps {
+        child.opts.ts_recent = tsv;
+        child.opts.ts_recent_at_cycles = narf_scheduler::narf_time::now_cycles();
+    }
+    child.cong.set_mss(child.opts.peer_mss as u32);
+    install_tcb(child).1
+}
+
 fn accept_into_listen(
     listen_arc: &Arc<IrqSafeSpinLock<Tcb>>,
     src: [u8; 4],
@@ -7060,37 +7091,22 @@ fn accept_into_listen(
     let id = fresh_tcb_id();
     // `tcp_v4_init_seq`: our address and port first.
     let iss = secure_tcp_seq(net_ns_id, dst, src, hdr.dst_port, hdr.src_port);
-    let mut child =
-        Tcb::new_active(id, dst, hdr.dst_port, src, hdr.src_port, mac, iss).with_net_ns(net_ns_id);
-    child.nexthop = nexthop;
-    child.priority = priority;
-    child.route_by = way.by;
-    child.max_pacing_rate = max_pacing_rate;
-    // `__inet_inherit_port`.
-    child.port_sharing = port_sharing;
-    child.port_bound = true;
-    child.oif = way.oif;
-    timers.apply(&mut child);
-    child.egress = Some(dev.into());
-    child.parent_listener = Some(parent_listener);
-    child.in_syn_queue = true;
-    child.state = TcpState::SynReceived;
-    child.irs = hdr.sequence;
-    child.rcv_nxt = hdr.sequence.wrapping_add(1);
-    // The handshake advertises the first window at this rcv_nxt.
-    child.first_window_advertised();
-    child.snd_wnd = parsed
-        .wscale
-        .map(|s| (hdr.window as u32) << s as u32)
-        .unwrap_or(hdr.window as u32);
-    child.opts.negotiate(&parsed, DEFAULT_WSCALE);
-    if let Some((tsv, _)) = parsed.timestamps {
-        child.opts.ts_recent = tsv;
-        child.opts.ts_recent_at_cycles = narf_scheduler::narf_time::now_cycles();
-    }
-    child.cong.set_mss(child.opts.peer_mss as u32);
-    let (_, child_arc) = install_tcb(child);
-    send_syn(&child_arc, true);
+    let child = install_syn_child(parent_listener, hdr, &parsed, || {
+        let mut child = Tcb::new_active(id, dst, hdr.dst_port, src, hdr.src_port, mac, iss)
+            .with_net_ns(net_ns_id);
+        child.nexthop = nexthop;
+        child.priority = priority;
+        child.route_by = way.by;
+        child.max_pacing_rate = max_pacing_rate;
+        // `__inet_inherit_port`.
+        child.port_sharing = port_sharing;
+        child.port_bound = true;
+        child.oif = way.oif;
+        timers.apply(&mut child);
+        child.egress = Some(dev.into());
+        child
+    });
+    send_syn(&child, true);
 }
 
 fn accept_into_listen6(
@@ -7147,35 +7163,20 @@ fn accept_into_listen6(
     };
     let id = fresh_tcb_id();
     let iss = secure_tcpv6_seq(net_ns_id, dst, src, hdr.dst_port, hdr.src_port);
-    let mut child =
-        Tcb::new_active6(id, dst, hdr.dst_port, src, hdr.src_port, mac, iss).with_net_ns(net_ns_id);
-    child.route_src6 = dst;
-    child.oif = oif;
-    child.route_by = by;
-    child.priority = priority;
-    child.max_pacing_rate = max_pacing_rate;
-    // `__inet_inherit_port`.
-    child.port_sharing = port_sharing;
-    child.port_bound = true;
-    timers.apply(&mut child);
-    child.parent_listener = Some(parent_listener);
-    child.in_syn_queue = true;
-    child.state = TcpState::SynReceived;
-    child.irs = hdr.sequence;
-    child.rcv_nxt = hdr.sequence.wrapping_add(1);
-    // The handshake advertises the first window at this rcv_nxt.
-    child.first_window_advertised();
-    child.snd_wnd = parsed
-        .wscale
-        .map(|shift| (hdr.window as u32) << shift as u32)
-        .unwrap_or(hdr.window as u32);
-    child.opts.negotiate(&parsed, DEFAULT_WSCALE);
-    if let Some((timestamp, _)) = parsed.timestamps {
-        child.opts.ts_recent = timestamp;
-        child.opts.ts_recent_at_cycles = narf_scheduler::narf_time::now_cycles();
-    }
-    child.cong.set_mss(child.opts.peer_mss as u32);
-    let (_, child) = install_tcb(child);
+    let child = install_syn_child(parent_listener, hdr, &parsed, || {
+        let mut child = Tcb::new_active6(id, dst, hdr.dst_port, src, hdr.src_port, mac, iss)
+            .with_net_ns(net_ns_id);
+        child.route_src6 = dst;
+        child.oif = oif;
+        child.route_by = by;
+        child.priority = priority;
+        child.max_pacing_rate = max_pacing_rate;
+        // `__inet_inherit_port`.
+        child.port_sharing = port_sharing;
+        child.port_bound = true;
+        timers.apply(&mut child);
+        child
+    });
     send_syn(&child, true);
 }
 

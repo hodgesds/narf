@@ -900,6 +900,12 @@ impl Startup {
             .ok_or(Error::Terminal)?
             .into_prepared()
             .map_err(Error::Cold)?;
+        self.install_native(prepared)
+    }
+    // The transport and its construction result are each over 2 KiB. The
+    // cold owner and its conversion result can leave the stack first.
+    #[inline(never)]
+    fn install_native(&mut self, prepared: cold::Prepared<Owned>) -> Result<Identity, Error> {
         let mut native = Native::from_cold(prepared, 64).map_err(Error::Command)?;
         native.set_lifecycle(self.lifecycle);
         let identity = native.identity().ok_or(Error::Terminal)?;

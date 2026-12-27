@@ -790,7 +790,7 @@ impl<I: Io> Engine<I> {
         }
         let mut plan = self.hdmi_link_plan(path, request, clock)?;
         self.status.state = State::PreparingHdmiLink(path.transmitter);
-        match self.hdmi_link_start(firmware, &mut plan).await {
+        match crate::out_of_line::boxed!(self.hdmi_link_start(firmware, &mut plan)).await {
             Ok(()) => {
                 self.status.hdmi_link_ready = Some(plan);
                 self.status.state = State::HdmiLinkReady(path.transmitter);
@@ -909,10 +909,9 @@ impl Otg {
             .retained_timing_clock(self.0.io.0, clocks, request.pipe)
             .map_err(Error::PipeClocks)?;
         let history = self.0.status.hdmi_link_ready;
-        let ready = self
-            .0
-            .prepare_hdmi_link(firmware, path, request, clock)
-            .await?;
+        let ready =
+            crate::out_of_line::boxed!(self.0.prepare_hdmi_link(firmware, path, request, clock))
+                .await?;
         match dccg.retained_timing_clock(self.0.io.0, clocks, request.pipe) {
             Ok(current) if current == clock => Ok(ready),
             result => {
