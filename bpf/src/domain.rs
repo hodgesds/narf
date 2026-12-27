@@ -16,6 +16,19 @@
 //! today a verified-but-wrong program is an arbitrary-Ring-0 primitive;
 //! confined, its blast radius is the domains `enter_domain` leaves open.
 //!
+//! The program's own memory is keyed to this domain where it has a window
+//! leaf to key: the per-CPU stack, the arena window and the JIT text
+//! window all carry `DomainId::BPF` on PKS (arena granules carry an MTE
+//! tag on aarch64), so a foreign domain scope cannot reach them through
+//! their window VAs and neutral FRAME state still can. Map storage is
+//! still on the general heap (FRAME) — keying it needs the cross-domain
+//! map-sharing call in `bpf/specification/domain-confinement.md` §5 — and
+//! the direct-map aliases of arena/text frames stay FRAME-keyed, as they
+//! do for the stack and the per-domain slab. A non-probe fault in native
+//! code is contained by the extable whole-body abort range and stops the
+//! program as `Trap::DomainFault`; faults in the interpreter or a kfunc
+//! shim remain fatal.
+//!
 //! FRAME stays read-*write*, not read-only: a read-only FRAME would fault
 //! the interpreter's own stack writes and the `#PF` handler's, cascading
 //! to a triple fault. Protection of a subsystem's state therefore comes

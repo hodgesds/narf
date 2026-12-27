@@ -178,6 +178,32 @@ pub mod status {
     /// Compiler-managed BPF call state was inconsistent or exceeded its fixed
     /// bound. The low half carries the rejected depth or return id.
     pub const BAD_CALL_STATE: u64 = 6;
+    /// A non-probe data fault inside the emitted body — a protection-key
+    /// fault from the BPF domain fence, or any other fault at an access the
+    /// verifier/JIT did not register — was recovered by the exception
+    /// table's whole-body abort range and stopped the program at the fault
+    /// epilogue. The low half is meaningless (zeroed). Distinct from
+    /// [`ARENA_FAULT`]: that one names an arena handle the interpreter
+    /// would also trap on; this one means native code touched memory it
+    /// had no registered right to touch, which interpreted execution
+    /// cannot reproduce, so it is its own trap.
+    pub const DOMAIN_FAULT: u64 = 7;
+}
+
+/// Whole-body abort recovery offsets for one compiled image, registered
+/// with `bpf_extable` beside the exact fault sites. Faults in
+/// `[lo_off, hi_off)` with no exact entry resume at `resume_off`, the
+/// fault epilogue. The span starts just past the prologue (entry stack
+/// anchored) and ends where the epilogues begin, so the epilogue can
+/// reset the stack pointer and unwind the entry frame from any depth.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AbortRange {
+    /// First covered body offset.
+    pub lo_off: u32,
+    /// First epilogue offset; not covered.
+    pub hi_off: u32,
+    /// Fault-epilogue offset to resume at.
+    pub resume_off: u32,
 }
 
 /// Maximum number of caller frames retained by a native continuation.
@@ -409,6 +435,10 @@ pub struct Compiled {
     /// Compiler-issued BPF-to-BPF return ids. Present only when the image uses
     /// explicit continuation call frames.
     pub return_points: Vec<ReturnPoint>,
+    /// Whole-body abort recovery, if the backend emitted a fault epilogue
+    /// and anchored the entry stack for the whole body. Both backends do;
+    /// `None` would mean a non-probe body fault stays fatal.
+    pub abort: Option<AbortRange>,
 }
 
 /// Why compilation failed.

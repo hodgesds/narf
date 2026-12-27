@@ -2367,6 +2367,13 @@ impl BpfProg {
                     what: "native BPF subprogram call state was invalid",
                 })
             }
+            // A non-probe fault in the native body, contained by the
+            // extable abort range. The program stops; it does not resume,
+            // and the kernel does not panic for a confined program's wild
+            // access.
+            narf_bpf_jit::status::DOMAIN_FAULT => {
+                Outcome::Trapped(crate::interp::Trap::DomainFault { at: 0 })
+            }
             // Unreachable: the emitters return one of the known statuses and
             // nothing else. Treated as a stop rather than a value, because the
             // one thing that must not happen is a status nobody understands

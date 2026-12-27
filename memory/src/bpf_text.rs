@@ -1300,6 +1300,28 @@ fn release_pack_backing(p: &mut Pack) {
 
 // ── Arch-specific mapping ──────────────────────────────────────────────
 
+/// The protection-key bits a BPF text leaf carries: `DomainId::BPF` when
+/// PKS is live, none otherwise (PK bits are meaningful only after PKS is
+/// enabled). PKS gates data loads/stores, not instruction fetch, so keying
+/// the leaf does not change who can *execute* the text — W^X and the seal
+/// still govern that. What it closes is the data path: a foreign domain
+/// scope can no longer read program text (or, before the seal, write it)
+/// through the text window VA, and a confined program's wild store into
+/// its own text faults on the key as well as on the read-only seal. The
+/// kernel writes text through the identity alias / poke window, never
+/// through this VA, so keying it costs the load path nothing. That alias
+/// stays FRAME-keyed (read-only after the seal); alias-complete tagging
+/// is the same named remainder as for the arena window.
+#[cfg(target_arch = "x86_64")]
+fn bpf_text_pk() -> crate::x86_64::paging::PtFlags {
+    use crate::x86_64::paging::PtFlags;
+    if narf_arch::x86_64::pks::is_active() {
+        PtFlags::pk(narf_lib::id::DomainId::BPF.raw())
+    } else {
+        PtFlags::EMPTY
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 unsafe fn map_pack_huge(root: PhysAddr, va: u64, phys: u64) -> Result<(), TextError> {
     use crate::x86_64::paging::{map_2mb, PtFlags};
@@ -1307,7 +1329,7 @@ unsafe fn map_pack_huge(root: PhysAddr, va: u64, phys: u64) -> Result<(), TextEr
     // identity alias), but leaving it non-executable until `seal` means a
     // half-built program is not reachable by instruction fetch at its final
     // address.
-    let flags = PtFlags::WRITABLE | PtFlags::NO_EXEC;
+    let flags = PtFlags::WRITABLE | PtFlags::NO_EXEC | bpf_text_pk();
     // SAFETY: caller's root contract; `va` is fresh and 2 MiB-aligned.
     unsafe {
         map_2mb(root, VirtAddr::new(va), PhysAddr::new(phys), flags)
@@ -1318,7 +1340,7 @@ unsafe fn map_pack_huge(root: PhysAddr, va: u64, phys: u64) -> Result<(), TextEr
 #[cfg(target_arch = "x86_64")]
 unsafe fn map_pack_page(root: PhysAddr, va: u64, phys: PhysAddr) -> Result<(), TextError> {
     use crate::x86_64::paging::{map_4kb, PtFlags};
-    let flags = PtFlags::WRITABLE | PtFlags::NO_EXEC;
+    let flags = PtFlags::WRITABLE | PtFlags::NO_EXEC | bpf_text_pk();
     // SAFETY: caller's root contract; `va` is fresh and page-aligned.
     unsafe { map_4kb(root, VirtAddr::new(va), phys, flags).map_err(|_| TextError::MapFailed) }
 }
@@ -1372,8 +1394,10 @@ unsafe fn seal_mapping(root: PhysAddr, p: &Pack) -> Result<(), TextError> {
             if !leaf_slot.is_present() {
                 return Err(TextError::MapFailed);
             }
-            // Preserve the physical address and PS bit; rewrite permissions.
-            const KEEP: u64 = 0x000f_ffff_ffff_f000 | (1 << 7);
+            // Preserve the physical address, PS bit and protection key;
+            // rewrite permissions. Dropping the key here would silently
+            // un-key every pack at the exact moment it becomes executable.
+            const KEEP: u64 = 0x000f_ffff_ffff_f000 | (1 << 7) | PtFlags::PK_MASK.bits();
             let kept = leaf_slot.raw() & KEEP;
             *leaf_slot =
                 PageTableEntry::from_raw(kept | (PtFlags::PRESENT | PtFlags::GLOBAL).bits());
@@ -1855,6 +1879,31 @@ fn smoke_bpf_text_alloc_seal_execute() -> TestResult {
         crate::bpf_extable::unregister_image(token);
         free(a);
         return TestResult::Fail("bpf_text::seal failed");
+    }
+    // The sealed leaf keeps the BPF domain key the pack was mapped with:
+    // `seal_mapping` rewrites permissions and must not drop the key.
+    #[cfg(target_arch = "x86_64")]
+    if narf_arch::x86_64::pks::is_active() {
+        let Some(root) = kernel_root_for_mapping() else {
+            crate::bpf_extable::unregister_image(token);
+            free(a);
+            return TestResult::Fail("text root disappeared after seal");
+        };
+        // SAFETY: `root` is the recorded kernel root and `a.va` is inside
+        // the pack this smoke just sealed through it. `leaf_flags_at`
+        // sees huge leaves, which `flags_at` deliberately does not.
+        let Some((flags, _)) =
+            (unsafe { crate::x86_64::paging::leaf_flags_at(root, VirtAddr::new(a.va)) })
+        else {
+            crate::bpf_extable::unregister_image(token);
+            free(a);
+            return TestResult::Fail("sealed text leaf flags are unavailable");
+        };
+        if flags.pk_of() != narf_lib::id::DomainId::BPF.raw() {
+            crate::bpf_extable::unregister_image(token);
+            free(a);
+            return TestResult::Fail("sealed BPF text is not tagged to DomainId::BPF");
+        }
     }
     // SAFETY: `a.va` holds a sealed, executable, `extern "C"` stub that takes
     // no arguments, clobbers only the return register, and returns.

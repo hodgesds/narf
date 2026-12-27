@@ -37,6 +37,22 @@
 //! Registration **precedes** `bpf_text::seal`. A fault at an address with no
 //! entry is fatal, by design — a missing entry is a JIT bug, and silently
 //! resuming would turn it into a corrupted register.
+//!
+//! ## Whole-body abort recovery (domain-fault containment)
+//!
+//! An image may additionally register an [`AbortRange`]: the span of its
+//! emitted body — after the prologue has anchored the entry stack, before
+//! the epilogues begin restoring it — plus the fault epilogue that stops
+//! the program with a named status. A fault inside that span with no exact
+//! entry resumes at the epilogue instead of panicking the kernel. This is
+//! what contains a protection-key fault (or any other data fault) from a
+//! non-probe access in a confined program: the verifier/JIT escape is
+//! stopped as a trapped program, which is the containment the BPF domain
+//! fence exists to provide. Exact entries still win, so probe/arena
+//! recovery is unchanged. Faults in the prologue or epilogues, and faults
+//! whose PC is in kernel text (the interpreter, a kfunc shim), are outside
+//! the span and stay fatal: there the entry frame is not yet, or no longer,
+//! in the shape the epilogue unwinds, and resuming would corrupt it.
 
 extern crate alloc as alloc_crate;
 
@@ -76,6 +92,23 @@ impl GpReg {
     }
 }
 
+/// Whole-body abort recovery for one image: faults in `[lo, hi)` with no
+/// exact entry resume at `resume_pc`, the image's fault epilogue.
+///
+/// The producer (the JIT) guarantees the entry stack is anchored for the
+/// whole span, so the epilogue can reset the stack pointer and unwind the
+/// single entry frame from any call depth. `resume_pc` itself is outside
+/// `[lo, hi)`: a fault *in* the epilogue is fatal, never a loop.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AbortRange {
+    /// First body PC covered (just past the prologue).
+    pub lo: u64,
+    /// First epilogue PC; faults at or past it are not covered.
+    pub hi: u64,
+    /// The fault epilogue to resume at.
+    pub resume_pc: u64,
+}
+
 /// An image's worth of entries, kept sorted by `fault_pc`.
 #[derive(Debug)]
 struct Image {
@@ -87,6 +120,7 @@ struct Image {
     /// knowing the text bounds it registered under.
     token: u64,
     entries: Vec<ExEntry>,
+    abort: Option<AbortRange>,
 }
 
 /// Images, sorted by `base`, non-overlapping.
@@ -121,7 +155,20 @@ pub fn register_image(
     token: u64,
     base: u64,
     end: u64,
+    entries: Vec<ExEntry>,
+) -> Result<(), ExError> {
+    register_image_with_abort(token, base, end, entries, None)
+}
+
+/// As [`register_image`], plus whole-body abort recovery ([`AbortRange`]).
+/// The abort span and its resume PC must lie inside `[base, end)`, the
+/// span must be non-empty, and the resume PC must not be inside the span.
+pub fn register_image_with_abort(
+    token: u64,
+    base: u64,
+    end: u64,
     mut entries: Vec<ExEntry>,
+    abort: Option<AbortRange>,
 ) -> Result<(), ExError> {
     if base >= end {
         return Err(ExError::BadRange);
@@ -131,6 +178,17 @@ pub fn register_image(
         .any(|e| e.fault_pc < base || e.fault_pc >= end)
     {
         return Err(ExError::BadRange);
+    }
+    if let Some(a) = abort {
+        if a.lo < base
+            || a.hi > end
+            || a.lo >= a.hi
+            || a.resume_pc < base
+            || a.resume_pc >= end
+            || (a.lo <= a.resume_pc && a.resume_pc < a.hi)
+        {
+            return Err(ExError::BadRange);
+        }
     }
     entries.sort_unstable_by_key(|e| e.fault_pc);
 
@@ -152,6 +210,7 @@ pub fn register_image(
             end,
             token,
             entries,
+            abort,
         },
     );
     IMAGE_COUNT.store(images.len(), core::sync::atomic::Ordering::Release);
@@ -215,11 +274,21 @@ pub fn lookup(fault_pc: u64) -> Option<ExEntry> {
     if fault_pc >= img.end {
         return None;
     }
-    let idx = img
-        .entries
-        .binary_search_by_key(&fault_pc, |e| e.fault_pc)
-        .ok()?;
-    Some(img.entries[idx])
+    if let Ok(idx) = img.entries.binary_search_by_key(&fault_pc, |e| e.fault_pc) {
+        return Some(img.entries[idx]);
+    }
+    // No exact site: whole-body abort recovery, if this image registered
+    // one and the fault is inside its covered span. The synthetic entry
+    // zeroes nothing — the program stops at the fault epilogue.
+    let abort = img.abort?;
+    if abort.lo <= fault_pc && fault_pc < abort.hi {
+        return Some(ExEntry {
+            fault_pc,
+            fixup_pc: abort.resume_pc,
+            dst: GpReg::NONE,
+        });
+    }
+    None
 }
 
 /// Diagnostics: (registered images, total entries).
@@ -251,8 +320,9 @@ pub struct Recovery {
     pub zero_reg: GpReg,
 }
 
-/// Decide whether a **kernel-mode** fault at `fault_pc` is a registered BPF
-/// probe fault.
+/// Decide whether a **kernel-mode** fault at `fault_pc` is recoverable:
+/// a registered probe/arena site, or a non-probe fault inside an image's
+/// abort span (see [`AbortRange`]).
 ///
 /// The caller must have established kernel mode already — a user-mode fault
 /// can never be in BPF text (the window is kernel-only at every level of the
@@ -321,6 +391,75 @@ mod tests {
         );
         // Abutting is fine.
         assert!(register_image(4, 0x2000, 0x3000, Vec::new()).is_ok());
+    }
+
+    #[test]
+    fn abort_range_recovers_unregistered_body_faults_only() {
+        __reset_for_test();
+        let abort = AbortRange {
+            lo: 0x1100,
+            hi: 0x1800,
+            resume_pc: 0x1F00,
+        };
+        register_image_with_abort(
+            1,
+            0x1000,
+            0x2000,
+            alloc_crate::vec![e(0x1200, 0x1208, 3)],
+            Some(abort),
+        )
+        .unwrap();
+        // Exact entry wins over the abort fallback.
+        let r = try_recover(0x1200).unwrap();
+        assert_eq!(r.resume_pc, 0x1208);
+        assert_eq!(r.zero_reg, GpReg(3));
+        // Unregistered body fault: contained at the fault epilogue.
+        let r = try_recover(0x1500).unwrap();
+        assert_eq!(r.resume_pc, 0x1F00);
+        assert!(r.zero_reg.is_none());
+        // Prologue (below the span) and epilogue (at/above `hi`) stay fatal.
+        assert!(try_recover(0x1050).is_none());
+        assert!(try_recover(0x1800).is_none());
+        assert!(try_recover(0x1F00).is_none());
+    }
+
+    #[test]
+    fn abort_range_outside_the_image_is_rejected() {
+        __reset_for_test();
+        for abort in [
+            AbortRange {
+                lo: 0x0800,
+                hi: 0x1800,
+                resume_pc: 0x1F00,
+            },
+            AbortRange {
+                lo: 0x1100,
+                hi: 0x2800,
+                resume_pc: 0x1F00,
+            },
+            AbortRange {
+                lo: 0x1800,
+                hi: 0x1100,
+                resume_pc: 0x1F00,
+            },
+            // Resume inside the covered span would loop on an epilogue fault.
+            AbortRange {
+                lo: 0x1100,
+                hi: 0x1800,
+                resume_pc: 0x1500,
+            },
+            AbortRange {
+                lo: 0x1100,
+                hi: 0x1800,
+                resume_pc: 0x2800,
+            },
+        ] {
+            assert_eq!(
+                register_image_with_abort(1, 0x1000, 0x2000, Vec::new(), Some(abort)),
+                Err(ExError::BadRange),
+                "{abort:?}"
+            );
+        }
     }
 
     #[test]

@@ -163,8 +163,8 @@ use narf_bpf_verifier::{KfuncCallSite, VerifiedProgram};
 
 use crate::blocks::{block_len, block_starts};
 use crate::{
-    return_points, status, suspend_points, Compiled, FaultEntry, FaultTable, JitError, ReturnPoint,
-    SuspendPoint, CALL_FRAME_BYTES, CALL_FRAME_RETURN_ID_OFF, CALL_FRAME_SAVED_OFF,
+    return_points, status, suspend_points, AbortRange, Compiled, FaultEntry, FaultTable, JitError,
+    ReturnPoint, SuspendPoint, CALL_FRAME_BYTES, CALL_FRAME_RETURN_ID_OFF, CALL_FRAME_SAVED_OFF,
     CONT_CALL_DEPTH_OFF, CONT_CALL_FRAMES_OFF, CONT_FUEL_OFF, CONT_REGS_OFF, CONT_RESUME_ID_OFF,
     MAX_NATIVE_CALL_FRAMES,
 };
@@ -193,6 +193,14 @@ mod hr {
     /// The link register. `BLR` writes it, so the prologue has to save it —
     /// which it did not need to do while nothing here emitted a call.
     pub const LR: u8 = 30;
+    /// The entry frame's `sp`, anchored by the prologue for whole-body
+    /// abort recovery: a non-probe body fault resumes at the fault
+    /// epilogue, which resets `sp` to this anchor before unwinding, so a
+    /// fault inside a subprogram (whose call moved `sp`) unwinds the
+    /// single entry frame. Caller-saved and absent from [`super::REGS`]
+    /// and every scratch role, so emitted body code never writes it; a
+    /// kfunc call would, so [`emit_kfunc_call`] saves and restores it.
+    pub const ANCHOR: u8 = 26;
     /// `sp` and `xzr` share encoding 31; which one an instruction means is
     /// fixed by the instruction, not by the field.
     pub const SP: u8 = 31;
@@ -577,6 +585,7 @@ const fn madd(rd: u8, rn: u8, rm: u8, ra: u8) -> u32 {
 struct Emit {
     buf: Vec<u8>,
     faults: Vec<FaultEntry>,
+    abort: Option<AbortRange>,
 }
 
 impl Emit {
@@ -837,6 +846,7 @@ pub fn compile_resolved(
         entry_off: 0,
         suspend_points,
         return_points,
+        abort: e.abort,
     })
 }
 
@@ -917,6 +927,12 @@ fn emit_pass(
     }
     out.push(e.len());
 
+    // The abort span is the emitted body: from the first instruction (the
+    // prologue has anchored `sp` in `x26` by then) to the first epilogue.
+    // A fault in the prologue itself is outside it and stays fatal, as is
+    // a fault in any epilogue.
+    let body_lo = out.first().copied().unwrap_or_else(|| e.len());
+    let body_hi = e.len();
     emit_epilogue(&mut e, frame_bytes);
     let oof_at = e.len();
     emit_oof_epilogue(&mut e, frame_bytes);
@@ -935,6 +951,15 @@ fn emit_pass(
     let bad_call_state_at = e.len();
     if !return_points.is_empty() {
         emit_bad_call_state_epilogue(&mut e, frame_bytes);
+    }
+    let fault_at = e.len();
+    emit_fault_epilogue(&mut e, frame_bytes);
+    if body_lo < body_hi {
+        e.abort = Some(AbortRange {
+            lo_off: body_lo,
+            hi_off: body_hi,
+            resume_off: fault_at,
+        });
     }
 
     // An arena fault site resumes at the arena epilogue, never at the next
@@ -1156,6 +1181,9 @@ fn emit_prologue(
     // beats two prologue shapes to reason about, and a program with no arena
     // simply never reads it back.
     e.w(stur(3, hr::SP, ARENA_BASE_SLOT));
+    // Anchor the entry `sp` in `x26` for abort recovery (see [`hr::ANCHOR`]).
+    // `add x26, sp, #0` — a register move cannot name `sp` as its source.
+    e.w(add_imm(hr::ANCHOR, hr::SP, 0));
     if !suspend_points.is_empty() {
         // AAPCS64 arg 5 is x4, which also maps BPF R4. Park it before initial
         // execution can overwrite R4.
@@ -1226,8 +1254,17 @@ fn emit_epilogue(e: &mut Emit, frame_bytes: i32) {
     emit_restore(e, frame_bytes);
 }
 
+/// Reset `sp` to the entry anchor before unwinding. Epilogues reached
+/// from a subprogram (fuel exhaustion, a fault) sit below the entry
+/// frame; the anchor puts the single entry-frame teardown back on the
+/// frame it tears down.
+fn emit_reset_sp_to_anchor(e: &mut Emit) {
+    e.w(add_imm(hr::SP, hr::ANCHOR, 0)); // add sp, x26, #0
+}
+
 /// The out-of-fuel epilogue: flag set, and `x0` left as-is (meaningless).
 fn emit_oof_epilogue(e: &mut Emit, frame_bytes: i32) {
+    emit_reset_sp_to_anchor(e);
     e.w(movz(true, 1, 0, status::OUT_OF_FUEL as u16));
     emit_restore(e, frame_bytes);
 }
@@ -1245,6 +1282,7 @@ fn emit_oof_epilogue(e: &mut Emit, frame_bytes: i32) {
 /// whether it cleared `jit_glue`'s gates. [`hr::AHANDLE`] still holds the handle
 /// because [`emit_arena_addr`] folded the displacement into it.
 fn emit_arena_epilogue(e: &mut Emit, frame_bytes: i32) {
+    emit_reset_sp_to_anchor(e);
     e.w(mov_rr(true, 0, hr::AHANDLE));
     e.w(movz(true, 1, 0, status::ARENA_FAULT as u16));
     emit_restore(e, frame_bytes);
@@ -1252,18 +1290,36 @@ fn emit_arena_epilogue(e: &mut Emit, frame_bytes: i32) {
 
 /// The arena-atomic alignment failure: status 3 and the offending handle.
 fn emit_arena_unaligned_epilogue(e: &mut Emit, frame_bytes: i32) {
+    emit_reset_sp_to_anchor(e);
     e.w(mov_rr(true, 0, hr::AHANDLE));
     e.w(movz(true, 1, 0, status::ARENA_UNALIGNED as u16));
     emit_restore(e, frame_bytes);
 }
 
 fn emit_suspend_epilogue(e: &mut Emit, frame_bytes: i32) {
+    emit_reset_sp_to_anchor(e);
     e.w(movz(true, 1, 0, status::SUSPEND as u16));
     emit_restore(e, frame_bytes);
 }
 
 fn emit_bad_call_state_epilogue(e: &mut Emit, frame_bytes: i32) {
+    emit_reset_sp_to_anchor(e);
     e.w(movz(true, 1, 0, status::BAD_CALL_STATE as u16));
+    emit_restore(e, frame_bytes);
+}
+
+/// The domain-fault epilogue: status `DOMAIN_FAULT` in `x1`, zero in `x0`.
+///
+/// Reached only through the exception table's whole-body abort range —
+/// nothing branches here. A non-probe data fault in the body (the BPF
+/// domain fence refusing a wild access is the designed case) stops the
+/// program here instead of panicking the kernel. `sp` is reset to the
+/// entry anchor first, so a fault at any BPF-to-BPF call depth unwinds
+/// the single entry frame.
+fn emit_fault_epilogue(e: &mut Emit, frame_bytes: i32) {
+    emit_reset_sp_to_anchor(e);
+    e.w(mov_rr(true, 0, hr::ZR));
+    e.w(movz(true, 1, 0, status::DOMAIN_FAULT as u16));
     emit_restore(e, frame_bytes);
 }
 
@@ -1507,9 +1563,13 @@ fn emit_kfunc_call(e: &mut Emit, addr: usize) {
     // exactly this, absent from [`REGS`], and caller-saved, so the callee is
     // welcome to destroy it.
     mov_imm64(e, hr::IMM, addr as i64);
+    // `x26` anchors the entry `sp` and is caller-saved, so the callee may
+    // destroy it; save it beside `x30` across the call.
+    e.w(str_pre(hr::ANCHOR, hr::SP, -16)); // str x26, [sp, #-16]!
     e.w(str_pre(hr::LR, hr::SP, -16)); // str x30, [sp, #-16]!
     e.w(blr(hr::IMM));
     e.w(ldr_post(hr::LR, hr::SP, 16)); // ldr x30, [sp], #16
+    e.w(ldr_post(hr::ANCHOR, hr::SP, 16)); // ldr x26, [sp], #16
 }
 
 /// An unconditional `B` to the BPF instruction `at + 1 + off`. Shared by `Jump`

@@ -777,7 +777,22 @@ unsafe fn map_arena_page(va: u64, phys: PhysAddr) -> Result<(), ArenaError> {
     // snapshot-copied top-level kernel entry / the shared page tables, not the
     // global bit. Never `USER`: userspace reaches arena pages through its own
     // SHARED mapping of the same frames, not through this window.
-    let flags = PtFlags::WRITABLE | PtFlags::NO_EXEC;
+    let mut flags = PtFlags::WRITABLE | PtFlags::NO_EXEC;
+    // Key the window leaf to the owning BPF domain, as `bpf_stack` does for
+    // the per-CPU stack: a confined program (FRAME+BPF) and neutral FRAME
+    // state (all keys allowed) reach it, every other domain scope takes a
+    // protection-key `#PF` instead of reading or scribbling another
+    // program's arena. PK bits are meaningful only after PKS is enabled.
+    // The userspace SHARED alias is a separate user leaf over the same
+    // frame and carries no supervisor key, so this does not change the
+    // user mapping. The direct-map alias of the frame stays FRAME-keyed,
+    // as it does for the BPF stack and the per-domain slab: alias-complete
+    // tagging (`pageattr`) is refused for pages under a live user mapping
+    // and costs an all-CPU flush per populate, so it is a named remainder,
+    // not silently claimed here.
+    if narf_arch::x86_64::pks::is_active() {
+        flags |= PtFlags::pk(narf_lib::id::DomainId::BPF.raw());
+    }
     // SAFETY: `root` is the recorded kernel root whose arena top-level entry
     // exists; `va` is fresh, page-aligned VA inside that window.
     unsafe { map_4kb(root, VirtAddr::new(va), phys, flags).map_err(|_| ArenaError::MapFailed) }
@@ -973,6 +988,23 @@ fn smoke_bpf_arena_populate_and_roundtrip() -> TestResult {
     }
     if arena.populate(64).is_ok() {
         return TestResult::Fail("populate accepted a page past max_pages");
+    }
+    // The populated leaf is keyed to the BPF domain when PKS is live, so a
+    // foreign domain scope cannot reach this arena through its window VA.
+    #[cfg(target_arch = "x86_64")]
+    if narf_arch::x86_64::pks::is_active() {
+        let Some(root) = crate::bpf_text::kernel_root_for_mapping() else {
+            return TestResult::Fail("arena root disappeared after populate");
+        };
+        // SAFETY: `root` is the recorded kernel root and `va` is the page
+        // this smoke just populated through it.
+        let Some(flags) = (unsafe { crate::x86_64::paging::flags_at(root, VirtAddr::new(va)) })
+        else {
+            return TestResult::Fail("arena leaf flags are unavailable");
+        };
+        if flags.pk_of() != narf_lib::id::DomainId::BPF.raw() {
+            return TestResult::Fail("arena page is not tagged to DomainId::BPF");
+        }
     }
     TestResult::Pass
 }
