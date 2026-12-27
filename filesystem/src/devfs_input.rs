@@ -601,6 +601,10 @@ impl FileOps for InputEventFile {
         Ok(Some(Arc::new(file)))
     }
 
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_3
+    }
+
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,

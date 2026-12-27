@@ -205,6 +205,10 @@ impl FileOps for RfkillFile {
         0xd001_0000_0000_0000 | self.rdev().wrapping_add(1)
     }
 
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_0
+    }
+
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,

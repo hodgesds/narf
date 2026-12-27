@@ -274,6 +274,10 @@ impl FileOps for SoundControlFile {
         crate::mixer(self.card_index).map_err(fs_error)?;
         Ok(Some(Arc::new(Self::new(self.card_index))))
     }
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_3
+    }
+
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -506,6 +510,10 @@ macro_rules! pcm_file {
             fn fsync<'a>(&'a self, _data_only: bool) -> FsFuture<'a, ()> {
                 self.pcm.flush()
             }
+            fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+                narf_lib::id::DomainId::DRIVER_3
+            }
+
             fn ioctl_user<'a>(
                 &'a self,
                 cmd: u32,

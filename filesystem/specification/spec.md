@@ -1773,6 +1773,12 @@ overlay forwards it to the active file of a special file, and refuses one on a
 regular file that was in a lower layer when it was looked up, as
 `ovl_file_operations` has no ioctl handler.
 Drivers never dereference process addresses themselves.
+A device file may declare `ioctl_domain()`; dispatch through
+`ioctl_user_scoped` (the syscall layer and forwarding wrappers) then runs
+the handler's prologue and every poll in that instance domain, while
+`IoctlContext` user copies and caller services cross back to the caller's
+domain (copies with the instance key unioned for the kernel buffer).
+`FRAME`, the default, is unscoped. See `filesystem/src/ioctl_domain.rs`.
 `caller_file(fd: i32) -> Result<Arc<dyn FileOps>, FsError>` is the lookup for a
 request that names a descriptor and arrives without an `IoctlContext`, such as
 a netlink message: the calling process's table, `BadFd` for a descriptor that is

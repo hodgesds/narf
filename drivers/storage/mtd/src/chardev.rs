@@ -915,6 +915,10 @@ impl FileOps for MtdFile {
         narf_filesystem::devfs::char_device_inode(rdev(self.minor))
     }
 
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_1
+    }
+
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,

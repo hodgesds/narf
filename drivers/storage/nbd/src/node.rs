@@ -125,6 +125,10 @@ impl FileOps for NbdFile {
         })))
     }
 
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_1
+    }
+
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,

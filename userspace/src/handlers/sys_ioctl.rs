@@ -2622,7 +2622,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
 
     let mut ioctl_context = DeviceIoctlContext::new(status_flags);
     ioctl_context.mount_read_only = file_want_write(file.as_deref()).is_err();
-    let ioctl_result = poll_blocking(ops.ioctl_user(cmd, arg as u64, &ioctl_context))
+    let ioctl_result = poll_blocking(ops.ioctl_user_scoped(cmd, arg as u64, &ioctl_context))
         .unwrap_or(Err(narf_filesystem::FsError::WouldBlock));
     // An interruptible driver wait (-ERESTARTSYS): park, then re-execute the
     // ioctl from its original arguments. Nothing above this point has a side

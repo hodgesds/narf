@@ -341,6 +341,42 @@ pub unsafe fn enter_domain(kernel_domain: u8, driver_domain: u8) -> SavedPkrs {
     SavedPkrs(saved)
 }
 
+/// PKRS for a crossing that must reach several named keys at once
+/// — an ioctl user copy, whose kernel buffer belongs to the device
+/// instance's domain while the user pages, fd table and credentials
+/// belong to the caller's — plus the executing stack's key, per
+/// [`pkrs_for_scope`]. Pure, so tests pin the encoding.
+#[inline]
+pub const fn pkrs_for_union(allow_mask: u16, stack_domain: Option<u8>) -> u64 {
+    let mut mask = allow_mask;
+    if let Some(domain) = stack_domain {
+        mask |= 1u16 << (domain & 0xF);
+    }
+    pkrs_for_keys(mask)
+}
+
+/// Enter the union scope of [`pkrs_for_union`]: save PKRS, then
+/// allow exactly `allow_mask` plus the caller's stack key. The
+/// matching [`exit_domain`] restores the saved value. Callers name
+/// every key they widen to; this is a crossing primitive, not a
+/// relax.
+///
+/// # Safety
+/// CR4.PKS must be enabled.
+#[inline]
+pub unsafe fn enter_union(allow_mask: u16) -> SavedPkrs {
+    // SAFETY: CR4.PKS is on.
+    let saved = unsafe { rdmsr(IA32_PKRS) };
+    // SAFETY: see save.
+    unsafe {
+        wrmsr(
+            IA32_PKRS,
+            pkrs_for_union(allow_mask, current_stack_domain()),
+        );
+    }
+    SavedPkrs(saved)
+}
+
 /// Enter the IRQ-handler scope for `domain` ([`pkrs_for_irq`]):
 /// save PKRS, then allow FRAME, the TCB key, `domain`, and the key
 /// of the stack the caller runs on (the hardirq stack is TCB-keyed,
@@ -507,6 +543,22 @@ mod tests {
             || pkrs_for_scope(FRAME_KEY, 6, Some(6)) != pkrs_for_irq(6)
         {
             return TestResult::Fail("scope entry does not union exactly the stack key");
+        }
+        // An ioctl copy crossing (FRAME + caller USERSPACE_K +
+        // instance DRIVER_2 + TCB, from a USERSPACE_K stack) allows
+        // exactly those keys and denies the neighbouring driver.
+        let union = pkrs_for_union(
+            (1u16 << FRAME_KEY) | (1u16 << 8) | (1u16 << 11) | (1u16 << FRAME_TCB_KEY),
+            Some(8),
+        );
+        if rights(union, FRAME_KEY) != DomainRights::ALLOW_ALL
+            || rights(union, 8) != DomainRights::ALLOW_ALL
+            || rights(union, 11) != DomainRights::ALLOW_ALL
+            || rights(union, FRAME_TCB_KEY) != DomainRights::ALLOW_ALL
+            || rights(union, 10) != DomainRights::DENY_ALL
+            || rights(union, 12) != DomainRights::DENY_ALL
+        {
+            return TestResult::Fail("union scope does not allow exactly its named keys");
         }
         TestResult::Pass
     }

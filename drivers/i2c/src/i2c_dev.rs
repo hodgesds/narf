@@ -889,6 +889,10 @@ impl FileOps for I2cDevFile {
 
     /// `i2cdev_ioctl`. Failures are returned as the negative errno the
     /// Linux handler returns (the syscall layer passes the value through).
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_3
+    }
+
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,

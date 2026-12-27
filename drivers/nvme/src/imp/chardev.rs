@@ -414,6 +414,10 @@ impl FileOps for NvmeCharDev {
         (u64::from(NVME_CHAR_MAJOR) << 8) | (self.instance as u64 & 0xFF)
     }
 
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_1
+    }
+
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -577,6 +581,10 @@ impl FileOps for NvmeNsCharDev {
             },
             mtime_cycles: 0,
         }
+    }
+
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_1
     }
 
     fn ioctl_user<'a>(

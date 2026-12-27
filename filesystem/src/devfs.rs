@@ -1073,6 +1073,11 @@ impl FileOps for DevNvmeCtrlProxy {
             mtime_cycles: 0,
         })
     }
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        self.node()
+            .map(|n| n.node.ioctl_domain())
+            .unwrap_or(narf_lib::id::DomainId::DRIVER_1)
+    }
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -1083,7 +1088,7 @@ impl FileOps for DevNvmeCtrlProxy {
         Box::pin(async move {
             match node {
                 Some(n) if !nvme_passthrough_allowed(&n, cmd) => Err(FsError::ReadOnly),
-                Some(n) => n.node.ioctl_user(cmd, arg, context).await,
+                Some(n) => n.node.ioctl_user_scoped(cmd, arg, context).await,
                 None => Err(FsError::NoDevice),
             }
         })
@@ -1145,9 +1150,9 @@ pub fn nvme_ns_ioctl<'a>(
     if cmd != NVME_IOCTL_ID && !writable {
         return Some(Box::pin(async { Err(FsError::ReadOnly) }));
     }
-    Some(Box::pin(
-        async move { node.ioctl_user(cmd, arg, context).await },
-    ))
+    Some(Box::pin(async move {
+        node.ioctl_user_scoped(cmd, arg, context).await
+    }))
 }
 
 // ── /dev/tpm0 + /dev/tpmrm0 ──────────────────────────────────────────

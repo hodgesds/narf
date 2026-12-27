@@ -1419,6 +1419,10 @@ impl FileOps for LoopFile {
         Ok(Some(Arc::new(Self::open(self.device.clone()))))
     }
 
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_1
+    }
+
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -1440,7 +1444,7 @@ impl FileOps for LoopFile {
         // The generic BLK* ioctls, via the block node.
         Box::pin(async move {
             let file = self.block_file();
-            file.ioctl_user(cmd, arg, context).await
+            file.ioctl_user_scoped(cmd, arg, context).await
         })
     }
 }
@@ -1482,6 +1486,10 @@ impl FileOps for DevLoopControl {
 
     fn ino(&self) -> u64 {
         0xd001_0000_0000_0000 | self.rdev().wrapping_add(1)
+    }
+
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_1
     }
 
     fn ioctl_user<'a>(

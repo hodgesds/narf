@@ -790,6 +790,10 @@ impl FileOps for BlockFile {
         crate::POLL_IN | crate::POLL_OUT
     }
 
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_1
+    }
+
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,

@@ -123,6 +123,7 @@ pub mod hidraw;
 pub mod idmap;
 pub mod inode_id;
 pub mod io_cost_model;
+pub mod ioctl_domain;
 pub mod memfs;
 pub mod mmap_relocation;
 pub mod mqueuefs;
@@ -2973,6 +2974,36 @@ pub trait FileOps: Send + Sync {
         Box::pin(async move { self.ioctl(cmd, arg as usize) })
     }
 
+    /// The protection domain this device instance owns, entered
+    /// around its ioctl handler by [`Self::ioctl_user_scoped`].
+    /// `FRAME` (the default) is unscoped: filesystems, tty/console,
+    /// sockets and syscall-object files whose state is shared
+    /// kernel state stay there until their census row in
+    /// `docs/BUILTIN_DOMAIN_SCOPING.md` says otherwise. A device
+    /// file declares its subsystem's driver domain only after the
+    /// audit in [`ioctl_domain`]'s module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
+
+    /// [`Self::ioctl_user`] dispatched in [`Self::ioctl_domain`]:
+    /// the handler's prologue and every poll run in the instance
+    /// domain, user copies and caller services cross back through
+    /// the context. Dispatch sites (the syscall layer, forwarding
+    /// wrappers) call this, never `ioctl_user` directly, so a
+    /// declared domain cannot be bypassed by a proxy that forgets
+    /// to forward it; proxies also forward `ioctl_domain` itself.
+    fn ioctl_user_scoped<'a>(
+        &'a self,
+        cmd: u32,
+        arg: u64,
+        context: &'a dyn IoctlContext,
+    ) -> FsFuture<'a, u64> {
+        ioctl_domain::scope_ioctl(self.ioctl_domain(), context, |context| {
+            self.ioctl_user(cmd, arg, context)
+        })
+    }
+
     /// Asynchronous ioctl transport for remote filesystems such as FUSE.
     ///
     /// `input` and `out_size` are derived from Linux `_IOC_DIR/_IOC_SIZE`;
@@ -4356,6 +4387,23 @@ pub trait DirOps: Send + Sync {
         _context: &'a dyn IoctlContext,
     ) -> FsFuture<'a, u64> {
         Box::pin(async { Err(FsError::Unsupported) })
+    }
+
+    /// [`FileOps::ioctl_domain`] for a directory descriptor.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
+
+    /// [`FileOps::ioctl_user_scoped`] for a directory descriptor.
+    fn ioctl_user_scoped<'a>(
+        &'a self,
+        cmd: u32,
+        arg: u64,
+        context: &'a dyn IoctlContext,
+    ) -> FsFuture<'a, u64> {
+        ioctl_domain::scope_ioctl(self.ioctl_domain(), context, |context| {
+            self.ioctl_user(cmd, arg, context)
+        })
     }
 
     /// Create a filesystem-native snapshot of `source` below this directory.

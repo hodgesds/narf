@@ -508,13 +508,17 @@ impl FileOps for ZramFile {
         })))
     }
 
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_1
+    }
+
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
         arg: u64,
         context: &'a dyn IoctlContext,
     ) -> FsFuture<'a, u64> {
-        Box::pin(async move { self.block_file().ioctl_user(cmd, arg, context).await })
+        Box::pin(async move { self.block_file().ioctl_user_scoped(cmd, arg, context).await })
     }
 }
 
