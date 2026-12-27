@@ -537,7 +537,8 @@ pub static IRQ_SCOPE_SKIPPED_USER_ROOT: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 /// Conditional per-handler clone swap: only from a kernel/domain
 /// clone (PCID tag <=16); a live user root is never stripped.
-/// # Safety: CPL0, hardirq stack, restore via exit_domain.
+/// # Safety
+/// CPL0, hardirq stack, restore via exit_domain.
 pub unsafe fn enter_irq_scope(domain: u8) -> Option<SavedPcid> {
     if !is_active() || !pcide_enabled() {
         return None;

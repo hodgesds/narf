@@ -301,10 +301,12 @@ pub extern "C" fn _ap_start_rust(logical: u64) -> ! {
     // latent corruption bug (two CPUs' trap frames collide on one stack), and
     // skipping OSXSAVE crashes the AP on its first `xsetbv`. The user-task
     // feature only gates *runtime* migration + the syscall IRQ window.
+    // Deferred TCB tagging range from init_ap; tagged below after APIC
+    // init, so it must outlive the setup block.
+    let ap_block;
     unsafe {
-        let (rsp0_top, irq_top, ap_block, ap_block_len) = super::gdt::init_ap();
-        // SAFETY: deferred TCB tagging range from init_ap; invoked below after APIC init.
-        let ap_block = (ap_block, ap_block_len);
+        let (rsp0_top, irq_top, block, block_len) = super::gdt::init_ap();
+        ap_block = (block, block_len);
         super::percpu::init_ap(id, rsp0_top, irq_top);
         super::percpu::guard_irq_stack();
         super::gdt::guard_ist_stacks();
