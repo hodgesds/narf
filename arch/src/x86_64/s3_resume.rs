@@ -104,6 +104,17 @@ pub struct ResumeContext {
     /// OSXSAVE (bit 18); a stored 0 means "unavailable, skip the
     /// restore", the same convention as `efer`.
     pub xcr0: u64,
+    /// `IA32_PKRS` at suspend time, meaningful only when the saved
+    /// CR4 has PKS (bit 24). Firmware resets PKRS across S3 (and a
+    /// hibernation image resumes on a boot kernel that seeded its
+    /// own neutral value), while the trampoline restores CR4 with
+    /// PKS set: without replaying PKRS the suspending context —
+    /// and, through kernel_switch's verbatim rights save, every
+    /// task it later dispatches at neutral rights — would run
+    /// all-allow for the rest of the boot. The trampoline replays
+    /// this immediately after the CR4 restore, before the first
+    /// push on the suspending stack under PKS.
+    pub pkrs: u64,
 }
 
 /// `IA32_EFER` MSR number.
@@ -153,6 +164,7 @@ pub mod ctx_offset {
     pub const GS_BASE: usize = offset_of!(ResumeContext, gs_base);
     pub const KERNEL_GS_BASE: usize = offset_of!(ResumeContext, kernel_gs_base);
     pub const XCR0: usize = offset_of!(ResumeContext, xcr0);
+    pub const PKRS: usize = offset_of!(ResumeContext, pkrs);
 }
 
 // The trampoline builds its 10-byte lgdt/lidt operands by pairing
@@ -178,6 +190,7 @@ const _: () = {
     assert!(ctx_offset::GS_BASE % 8 == 0);
     assert!(ctx_offset::KERNEL_GS_BASE % 8 == 0);
     assert!(ctx_offset::XCR0 % 8 == 0);
+    assert!(ctx_offset::PKRS % 8 == 0);
 };
 
 #[cfg(target_arch = "x86_64")]
@@ -197,6 +210,7 @@ static RESUME_CONTEXT: narf_lib::sync::IrqSafeSpinLock<ResumeContext> =
         gs_base: 0,
         kernel_gs_base: 0,
         xcr0: 0,
+        pkrs: 0,
     });
 
 /// True once `save_resume_context` has run on this boot.
@@ -275,6 +289,15 @@ pub unsafe fn save_resume_context() {
     } else {
         0
     };
+    // IA32_PKRS exists only with CR4.PKS (bit 24); reading it
+    // otherwise #GPs. The trampoline replays it only under the
+    // same condition on the saved CR4.
+    let pkrs = if cr4 & (1 << 24) != 0 {
+        // SAFETY: CR4.PKS was just read set, on this CPU.
+        unsafe { crate::x86_64::msr::rdmsr(0x6E1) }
+    } else {
+        0
+    };
     *RESUME_CONTEXT.lock() = ResumeContext {
         cr0,
         cr3,
@@ -290,6 +313,7 @@ pub unsafe fn save_resume_context() {
         gs_base,
         kernel_gs_base,
         xcr0,
+        pkrs,
     };
     // Linux `__save_processor_state` ends with `msr_save_context`: the
     // speculation-control MSRs, which the wake continuation writes back.
@@ -579,6 +603,21 @@ pub unsafe extern "C" fn s3_wake_entry() -> ! {
         "mov cr0, rbx",
         "mov rbx, [r8 + {ofs_cr4}]",
         "mov cr4, rbx",
+        // Replay IA32_PKRS when the restored CR4 has PKS (bit 24):
+        // firmware reset it across S3, and leaving the reset
+        // all-allow value live under a PKS CR4 silently drops
+        // domain enforcement for the suspending context and every
+        // neutral-rights dispatch after it. Before the pushfq
+        // below, the first push on the suspending (possibly
+        // domain-keyed) stack under PKS.
+        "bt rbx, 24",
+        "jnc 5f",
+        "mov rax, [r8 + {ofs_pkrs}]",
+        "mov rdx, rax",
+        "shr rdx, 32",
+        "mov ecx, 0x6e1",
+        "wrmsr",
+        "5:",
         // ── XCR0 (issue #2709) ───────────────────────────────────
         // XCR0 resets to 0x1 across S3 while CR4.OSXSAVE is
         // restored, so every VEX instruction would #UD after resume
@@ -615,6 +654,7 @@ pub unsafe extern "C" fn s3_wake_entry() -> ! {
         ofs_cr3 = const ctx_offset::CR3,
         ofs_cr4 = const ctx_offset::CR4,
         ofs_xcr0 = const ctx_offset::XCR0,
+        ofs_pkrs = const ctx_offset::PKRS,
         ofs_rflags = const ctx_offset::RFLAGS,
         ofs_gdt_base = const ctx_offset::GDT_BASE,
         ofs_gdt_limit = const ctx_offset::GDT_LIMIT,
@@ -922,9 +962,11 @@ core::arch::global_asm!(
     "mov ebx, offset S3_PARAM_CR3_OFF",
     "mov eax, [ebx + S3_TRAMPOLINE_PHYS]",
     "mov cr3, eax",
-    // CR4.PAE = 1 (bit 5).
-    "mov eax, cr4",
-    "or eax, 0x20",
+    // CR4 = PAE alone (bit 5), not read-modify-write: firmware may
+    // leave CR4.PKS set with a reset/stale IA32_PKRS, and this
+    // stub's stack must not fault on its key before s3_wake_entry
+    // replays the saved CR4+PKRS pair.
+    "mov eax, 0x20",
     "mov cr4, eax",
     // IA32_EFER.LME + NXE. NXE before CR0.PG (same trap as the AP
     // trampoline). SCE is restored later by s3_wake_entry.

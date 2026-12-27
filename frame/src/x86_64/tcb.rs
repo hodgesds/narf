@@ -109,6 +109,14 @@ fn tag_range(what: &str, va: u64, len: u64) {
 /// after the MMU handoff and the guarded-stack moves, when the
 /// kernel root and direct map are live for the alias walk.
 pub fn tag_bsp_trap_tables() {
+    // Scope entry (arch pks::enter_domain / enter_irq_scope) unions
+    // the caller's stack key into the scope rights; arch cannot
+    // consult the kstack registry itself, so publish the lookup.
+    // Registered here, after the MMU handoff and before userspace,
+    // and NOT gated on frame confinement: domain-keyed task stacks
+    // exist either way. Every scope entered before this runs on a
+    // FRAME boot/executor stack, which needs no union.
+    narf_arch::x86_64::pks::set_stack_domain_hook(stack_domain_of);
     if !frame_confinement_on() {
         return;
     }
@@ -127,6 +135,13 @@ pub fn tag_bsp_trap_tables() {
         swap_domain_trap_stacks,
         restore_domain_trap_stacks,
     );
+}
+
+/// Protection key of the kernel stack containing `sp`, or -1 for an
+/// ordinary FRAME stack. Lock-free registry lookup, safe from any
+/// scope-entry context.
+fn stack_domain_of(sp: u64) -> i32 {
+    narf_memory::kstack::stack_domain(sp).map_or(-1, |d| d.raw() as i32)
 }
 
 /// Tag one AP's GDT/TSS block `FRAME_TCB` at AP bring-up. The
@@ -218,9 +233,22 @@ fn swap_domain_trap_stacks(domain: u8) -> Option<([u64; 6], [u64; 6])> {
     let tops = domain_trap_tops(domain)?;
     // SAFETY: caller pinned, TCB writable before narrowing.
     let saved = unsafe { super::gdt::swap_trap_stacks(tops) };
+    // gs:[8] mirrors TSS.rsp0 for the entries that read it directly
+    // (SYSCALL, the #DB-from-CPL3 and bad-iret frame copies). Swap
+    // it with rsp0 or those entries would land on the displaced
+    // stack, whose key the closed scope denies.
+    // SAFETY: caller pinned with kernel GS, as for the TSS swap.
+    unsafe { super::percpu::set_kernel_stack_top(tops[0]) };
     Some((saved, tops))
 }
 fn restore_domain_trap_stacks(saved: [u64; 6], swapped: [u64; 6]) {
     // SAFETY: caller widened rights first, same CPU pinned.
     unsafe { super::gdt::restore_trap_stacks(saved, swapped) }
+    // Restore the gs:[8] mirror only if it still names the swapped
+    // top (a per-task retarget inside the scope owns it now), the
+    // same rule restore_trap_stacks applies to rsp0 itself.
+    if super::percpu::kernel_stack_top() == swapped[0] {
+        // SAFETY: same CPU pinned with kernel GS.
+        unsafe { super::percpu::set_kernel_stack_top(saved[0]) };
+    }
 }

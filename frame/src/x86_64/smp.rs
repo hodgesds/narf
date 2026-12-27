@@ -190,6 +190,37 @@ pub extern "C" fn _ap_start_rust(logical: u64) -> ! {
         narf_arch::x86_64::cpu::set_current_cpu(id);
     }
 
+    // 1.05 Mirror the BSP's domain-enforcer CR4 bits BEFORE the IDT
+    //     goes live on this AP. The trap prefix tests this CPU's
+    //     cached CR4.PKS/PCIDE to decide whether to neutralise rights:
+    //     with the IDT loaded but CR4.PKS not yet mirrored, an errata
+    //     #GP probe (step 1b) or an NMI would take the prefix's
+    //     IA32_PKRS path on a CPU where the MSR does not exist yet —
+    //     #GP inside the prefix, recursively. Arming here also means
+    //     every later write_cr4 on this AP read-modify-writes from a
+    //     value that already carries the bits, so the per-CPU cache
+    //     never reports a running CPU as un-enforced. The trampoline
+    //     stack is direct-map FRAME memory, which neutral rights
+    //     allow. PCIDE first (its CR3 cleanup must precede any
+    //     PCID-tagged root); a CPU that declines PCIDE simply never
+    //     sets the bit and its prefix skips the CR3 neutralisation.
+    // SAFETY: CPL=0, IRQs masked, TSC_AUX just programmed above so
+    // write_cr4 records this CPU's cache slot; CPUID gating for PKS
+    // already happened on the BSP (backend selection), and
+    // enable_pcide CPUID-gates itself. CR3 low bits are the
+    // trampoline's clean PML4 phys.
+    unsafe {
+        narf_arch::x86_64::pcid::enable_pcide();
+        if narf_arch::effective_backend() == narf_arch::DomainBackend::Pks {
+            let cr4 = narf_arch::x86_64::cr::read_cr4();
+            narf_arch::x86_64::cr::write_cr4(cr4 | narf_arch::x86_64::cr::CR4_PKS);
+            narf_arch::x86_64::msr::wrmsr(
+                narf_arch::x86_64::msr::IA32_PKRS,
+                narf_arch::x86_64::pks::pkrs_for_neutral_frame(),
+            );
+        }
+    }
+
     // 1.1 CR0.WP is per-CPU state: an AP that skipped this would keep
     //     ignoring read-only kernel mappings, so a BPF prog pack sealed by the
     //     BSP would still be writable from here. Set it before anything else
@@ -399,36 +430,9 @@ pub extern "C" fn _ap_start_rust(logical: u64) -> ! {
         }
     }
 
-    // 3b. Match the BSP's domain-enforcer state on this AP. CR4 is
-    //     per-CPU, so when the BSP picked the PCID backend at boot
-    //     each AP must also enable CR4.PCIDE to participate. CR3 was
-    //     loaded by the trampoline with PCID = 0 in its low bits, so
-    //     the PCIDE prerequisite is satisfied. The PML4 registry +
-    //     bootstrap PML4 are global state already armed by the BSP.
-    //
-    //     For the PKS path the same logic applies: AP CR4.PKS must
-    //     mirror BSP. We enable both per the BSP's effective backend.
-    // SAFETY: process address spaces use PCIDs independently of the domain
-    // enforcer, so this AP must enable CR4.PCIDE whatever the backend. The
-    // prerequisite holds: the trampoline loaded CR3 with PCID 0 in its low
-    // bits, which is what CR4.PCIDE requires at the moment it is set. A vCPU
-    // without PCID support, or with it masked, declines safely — see the
-    // block above for the full per-CPU CR4 argument.
-    unsafe { narf_arch::x86_64::pcid::enable_pcide() };
-
-    if narf_arch::effective_backend() == narf_arch::DomainBackend::Pks {
-        // Mirror CR4.PKS on this AP. CPUID gating already happened on
-        // the BSP — if PKS is selected we know the silicon supports it.
-        // SAFETY: BSP confirmed PKS support via CPUID.
-        unsafe {
-            let cr4 = narf_arch::x86_64::cr::read_cr4();
-            narf_arch::x86_64::cr::write_cr4(cr4 | narf_arch::x86_64::cr::CR4_PKS);
-            narf_arch::x86_64::msr::wrmsr(
-                narf_arch::x86_64::msr::IA32_PKRS,
-                narf_arch::x86_64::pks::pkrs_for_neutral_frame(),
-            );
-        }
-    }
+    // 3b. Domain-enforcer CR4 bits (PCIDE, and PKS + neutral PKRS
+    //     on the PKS backend) were mirrored at step 1.05, before the
+    //     IDT went live on this AP; nothing to do here.
 
     // Now x2APIC is live on this AP, so the tagging shootdown can
     // write the ICR MSR. Still before mark_online.
