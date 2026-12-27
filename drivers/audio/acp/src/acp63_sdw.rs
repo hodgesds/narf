@@ -626,81 +626,90 @@ fn report_jack(card: &CodecCard<AcpSdwTransport>, card_index: u32, status: u32) 
 /// not lose jack detection permanently; a failed alert read
 /// just skips the tick. The task ends when the card is dropped.
 fn spawn_rt711_jack_service(card: Weak<CodecCard<AcpSdwTransport>>, card_index: u32) {
-    narf_scheduler::spawn(async move {
-        let mut detector = soundwire_rt711::JackDetector::new();
-        let mut unmasked = false;
-        let mut jack_armed = false;
-        let mut btn_recheck: Option<Deadline> = None;
-        loop {
-            narf_time::SleepUntil::new(Deadline::after_ms(2).as_instant()).await;
-            let Some(card) = card.upgrade() else {
-                break;
-            };
-            let dev_num = card.dev_num();
-            // One bus-locked step: arm/unmask, service the alert,
-            // and run any button reads the outcome calls for.
-            // Returns the statuses to report, in order, and
-            // whether to (re-)arm the button re-check.
-            let (reports, recheck) = {
-                let bus = card.bus();
-                let bus = bus.lock();
-                if !unmasked {
-                    unmasked = bus.enable_impl_def_interrupt(dev_num).is_ok();
-                }
-                if !jack_armed {
-                    jack_armed =
-                        soundwire_rt711::jack_init(&bus, dev_num, soundwire_rt711::JdSrc::Jd1)
-                            .is_ok();
-                    if jack_armed {
-                        // Linux `jack_init` schedules the first
-                        // jack detection 250 ms out.
-                        detector.arm();
+    // Built-in domain scoping (#4011 S4): audio service tasks
+    // declare DRIVER_3, the census domain for audio/input. Audit:
+    // the loop services its own controller/codec over MMIO and the
+    // sound core's FRAME-heap card state; no foreign tagged heap,
+    // private slot or confined BPF window, and sleeping is between
+    // polls, so the per-poll scope never spans it.
+    narf_scheduler::spawn_in_domain(
+        async move {
+            let mut detector = soundwire_rt711::JackDetector::new();
+            let mut unmasked = false;
+            let mut jack_armed = false;
+            let mut btn_recheck: Option<Deadline> = None;
+            loop {
+                narf_time::SleepUntil::new(Deadline::after_ms(2).as_instant()).await;
+                let Some(card) = card.upgrade() else {
+                    break;
+                };
+                let dev_num = card.dev_num();
+                // One bus-locked step: arm/unmask, service the alert,
+                // and run any button reads the outcome calls for.
+                // Returns the statuses to report, in order, and
+                // whether to (re-)arm the button re-check.
+                let (reports, recheck) = {
+                    let bus = card.bus();
+                    let bus = bus.lock();
+                    if !unmasked {
+                        unmasked = bus.enable_impl_def_interrupt(dev_num).is_ok();
                     }
-                }
-                let mut reports = [None, None];
-                let mut recheck = false;
-                let outcome = soundwire_rt711::service_interrupt(&bus, dev_num, &mut detector);
-                if let Ok(soundwire_rt711::JackDetectOutcome::Done(Ok(state))) = outcome {
-                    // Button events only exist on a headset
-                    // (Linux reads them when the jack is, or
-                    // becomes, a headset); a failed button read
-                    // reports the jack type alone.
-                    let buttons = if state == soundwire_rt711::JackState::Headset {
-                        soundwire_rt711::button_detect(&bus, dev_num).unwrap_or(0)
-                    } else {
-                        0
-                    };
-                    let jack_type = jack_type_bits(state);
-                    reports[0] = Some(jack_type | buttons);
-                    if buttons != 0 {
-                        // Button released, then re-check in
-                        // 200 ms (Linux jack handler tail).
-                        reports[1] = Some(jack_type);
-                        recheck = true;
+                    if !jack_armed {
+                        jack_armed =
+                            soundwire_rt711::jack_init(&bus, dev_num, soundwire_rt711::JdSrc::Jd1)
+                                .is_ok();
+                        if jack_armed {
+                            // Linux `jack_init` schedules the first
+                            // jack detection 250 ms out.
+                            detector.arm();
+                        }
                     }
-                } else if btn_recheck.is_some_and(|deadline| deadline.expired()) {
-                    btn_recheck = None;
-                    if detector.last_state() == Some(soundwire_rt711::JackState::Headset) {
-                        if let Ok(buttons) = soundwire_rt711::button_check(&bus, dev_num) {
-                            let jack_type = jack_type_bits(soundwire_rt711::JackState::Headset);
-                            reports[0] = Some(jack_type | buttons);
-                            if buttons != 0 {
-                                reports[1] = Some(jack_type);
-                                recheck = true;
+                    let mut reports = [None, None];
+                    let mut recheck = false;
+                    let outcome = soundwire_rt711::service_interrupt(&bus, dev_num, &mut detector);
+                    if let Ok(soundwire_rt711::JackDetectOutcome::Done(Ok(state))) = outcome {
+                        // Button events only exist on a headset
+                        // (Linux reads them when the jack is, or
+                        // becomes, a headset); a failed button read
+                        // reports the jack type alone.
+                        let buttons = if state == soundwire_rt711::JackState::Headset {
+                            soundwire_rt711::button_detect(&bus, dev_num).unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        let jack_type = jack_type_bits(state);
+                        reports[0] = Some(jack_type | buttons);
+                        if buttons != 0 {
+                            // Button released, then re-check in
+                            // 200 ms (Linux jack handler tail).
+                            reports[1] = Some(jack_type);
+                            recheck = true;
+                        }
+                    } else if btn_recheck.is_some_and(|deadline| deadline.expired()) {
+                        btn_recheck = None;
+                        if detector.last_state() == Some(soundwire_rt711::JackState::Headset) {
+                            if let Ok(buttons) = soundwire_rt711::button_check(&bus, dev_num) {
+                                let jack_type = jack_type_bits(soundwire_rt711::JackState::Headset);
+                                reports[0] = Some(jack_type | buttons);
+                                if buttons != 0 {
+                                    reports[1] = Some(jack_type);
+                                    recheck = true;
+                                }
                             }
                         }
                     }
+                    (reports, recheck)
+                };
+                for status in reports.into_iter().flatten() {
+                    report_jack(&card, card_index, status);
                 }
-                (reports, recheck)
-            };
-            for status in reports.into_iter().flatten() {
-                report_jack(&card, card_index, status);
+                if recheck {
+                    btn_recheck = Some(Deadline::after_ms(soundwire_rt711::BUTTON_CHECK_DEFER_MS));
+                }
             }
-            if recheck {
-                btn_recheck = Some(Deadline::after_ms(soundwire_rt711::BUTTON_CHECK_DEFER_MS));
-            }
-        }
-    });
+        },
+        narf_lib::id::DomainId::DRIVER_3,
+    );
 }
 
 /// Bind SoundWire codecs on an ACP function the PDM probe already

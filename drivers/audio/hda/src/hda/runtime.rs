@@ -2934,7 +2934,12 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             device.id.vendor,
             device.id.device,
         ));
-        narf_scheduler::spawn(deferred_i915_probe(device, cap));
+        // Built-in domain scoping (#4011 S4): audio tasks declare
+        // DRIVER_3 (see the stream service below).
+        narf_scheduler::spawn_in_domain(
+            deferred_i915_probe(device, cap),
+            narf_lib::id::DomainId::DRIVER_3,
+        );
         return Ok(());
     }
     // SAFETY: Bus probing has exclusively claimed this function and its BAR.
@@ -2950,7 +2955,10 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             ));
             // Linux returns 0 from the probe and keeps the device ("keep
             // things up") while the delayed probe work retries.
-            narf_scheduler::spawn(retry_probe(device, cap));
+            narf_scheduler::spawn_in_domain(
+                retry_probe(device, cap),
+                narf_lib::id::DomainId::DRIVER_3,
+            );
             Ok(())
         }
         Err(error) => Err(probe_error(error)),
@@ -3105,12 +3113,25 @@ fn register_controller(device: &BusDevice, dev: IntelHda) -> Result<(), narf_bus
             dev.service();
         }
     };
+    // Built-in domain scoping (#4011 S4): the stream, jack and
+    // autosuspend services declare DRIVER_3, the census domain for
+    // audio/input. Audit: they service their own controller over
+    // MMIO/DMA rings (coherent buffers are not CPU-domain tagged)
+    // and the sound core's FRAME-heap card state, waking waiters
+    // rather than polling them inline; no foreign tagged heap,
+    // private slot or confined BPF window, and sleeping is between
+    // polls, so the per-poll scope never spans it. The deferred and
+    // retry probes above run the same bring-up in the same domain.
     match dev.irq_vector {
         Some(vector) => {
-            narf_interrupts::irq_thread::spawn_irq_thread(vector, streams);
+            narf_interrupts::irq_thread::spawn_irq_thread_in_domain(
+                vector,
+                streams,
+                narf_lib::id::DomainId::DRIVER_3,
+            );
         }
         None => {
-            narf_scheduler::spawn(streams);
+            narf_scheduler::spawn_in_domain(streams, narf_lib::id::DomainId::DRIVER_3);
         }
     }
     // The jack service is the bottom half of the controller's interrupt
@@ -3120,14 +3141,21 @@ fn register_controller(device: &BusDevice, dev: IntelHda) -> Result<(), narf_bus
     let jacks = jack_service(Arc::downgrade(&dev));
     match dev.irq_vector {
         Some(vector) => {
-            narf_interrupts::irq_thread::spawn_irq_thread(vector, jacks);
+            narf_interrupts::irq_thread::spawn_irq_thread_in_domain(
+                vector,
+                jacks,
+                narf_lib::id::DomainId::DRIVER_3,
+            );
         }
         None => {
-            narf_scheduler::spawn(jacks);
+            narf_scheduler::spawn_in_domain(jacks, narf_lib::id::DomainId::DRIVER_3);
         }
     }
     // Runtime PM: park the controller `power_save` after the last PCM closed.
-    narf_scheduler::spawn(autosuspend_service(Arc::downgrade(&dev)));
+    narf_scheduler::spawn_in_domain(
+        autosuspend_service(Arc::downgrade(&dev)),
+        narf_lib::id::DomainId::DRIVER_3,
+    );
     narf_drivers::record_bound(narf_drivers::BoundDriver {
         name: "hda".into(),
         kind: narf_drivers::BoundKind::Audio,

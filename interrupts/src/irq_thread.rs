@@ -103,6 +103,19 @@ pub fn spawn_irq_thread<F>(vector: u8, f: F) -> TaskId
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    spawn_irq_thread_in_domain(vector, f, narf_lib::id::DomainId::FRAME)
+}
+
+/// [`spawn_irq_thread`] for a bottom half that declares a domain
+/// (#4011 S4): the driver's loop runs each poll inside `domain`
+/// (per poll, never across an await), while the affinity check
+/// stays outside the scope. `FRAME` runs exactly as
+/// [`spawn_irq_thread`].
+#[track_caller]
+pub fn spawn_irq_thread_in_domain<F>(vector: u8, f: F, domain: narf_lib::id::DomainId) -> TaskId
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let cpu = irq_thread_cpu(vector).map_or(CpuId::BOOT, |c| CpuId(c as u32));
     let mut spec = TaskSpec::kernel_any().with_work_kind(WorkKind::KernelThread);
     spec.affinity = Affinity::pinned(cpu);
@@ -111,7 +124,7 @@ where
             vector,
             id: None,
             seen: None,
-            inner: Box::pin(f),
+            inner: Box::pin(narf_scheduler::domain_scope::DomainTask::new(f, domain)),
         },
         spec,
     );

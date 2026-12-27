@@ -82,7 +82,8 @@ impl Reference {
 impl Drop for Reference {
     fn drop(&mut self) {
         if let Some(epoch) = self.0.take() {
-            narf_scheduler::spawn(release(epoch));
+            // Built-in domain scoping (#4011 S4): DRIVER_2 ("graphics").
+            narf_scheduler::spawn_in_domain(release(epoch), narf_lib::id::DomainId::DRIVER_2);
         }
     }
 }
@@ -119,35 +120,38 @@ pub(crate) fn start() {
         return;
     }
     let generation = epoch();
-    narf_scheduler::spawn(async move {
-        let mut state = STATE.lock().await;
-        if epoch() != generation || MODE.load(Ordering::Acquire) != 0 {
-            return;
-        }
-        // Fresh controller per device incarnation; reset/suspend may start
-        // another one after the new owner has proved its queues.
-        state.epoch = generation;
-        state.controller = Controller::new();
-        let result = crate::amdgpu_navi48_platform::enable_gfxoff(generation).await;
-        if epoch() == generation {
-            use core::fmt::Write;
-            let _ = writeln!(
-                narf_console::Writer,
-                "amdgpu: rdna4 GFXOFF startup {result:?}"
-            );
-        }
-        let Some(work) = finish_start(
-            &mut state,
-            generation,
-            &EPOCH,
-            &MODE,
-            result.map_err(|_| ()),
-        ) else {
-            return;
-        };
-        drop(state);
-        delayed(generation, work).await;
-    });
+    narf_scheduler::spawn_in_domain(
+        async move {
+            let mut state = STATE.lock().await;
+            if epoch() != generation || MODE.load(Ordering::Acquire) != 0 {
+                return;
+            }
+            // Fresh controller per device incarnation; reset/suspend may start
+            // another one after the new owner has proved its queues.
+            state.epoch = generation;
+            state.controller = Controller::new();
+            let result = crate::amdgpu_navi48_platform::enable_gfxoff(generation).await;
+            if epoch() == generation {
+                use core::fmt::Write;
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "amdgpu: rdna4 GFXOFF startup {result:?}"
+                );
+            }
+            let Some(work) = finish_start(
+                &mut state,
+                generation,
+                &EPOCH,
+                &MODE,
+                result.map_err(|_| ()),
+            ) else {
+                return;
+            };
+            drop(state);
+            delayed(generation, work).await;
+        },
+        narf_lib::id::DomainId::DRIVER_2,
+    );
 }
 fn finish_start(
     state: &mut State,

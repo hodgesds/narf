@@ -1205,14 +1205,29 @@ static KBLOCKD: OnceLock<&'static Workqueue> = OnceLock::new();
 static KBLOCKD_POLL: OnceLock<&'static Workqueue> = OnceLock::new();
 /// `blk_mq_run_work_fn`, for the disks whose [`Stage::run`] is set. One for
 /// each CPU, so that one that is slow to run its own holds up no other.
+///
+/// Built-in domain scoping (#4011 S4): the kblockd works declare
+/// DRIVER_1 ("block"). The audit: a run picks requests off the
+/// stage's FRAME-heap queues and polls the driver's completion
+/// future once per dispatch — built-in NVMe/SCSI/virtio-blk/NBD
+/// queues, no module `BlockQueue` in tree — touching the driver's
+/// own MMIO and DMA rings (coherent buffers are not CPU-domain
+/// tagged) and the request payload pages the submitter handed over.
+/// Completions wake submitters; they do not poll them inline.
+/// Layered queues nest their own scope where they have one
+/// (dm-crypt enters KEYS inside this scope). No foreign tagged
+/// heap, private slot or confined BPF window is on the path; a
+/// poll returns `Pending` rather than sleeping, so the scope's
+/// preemption pin spans one bounded dispatch pass (`RUN_MAX`).
 static RUN: [WorkStruct; MAX_CPUS] =
-    [const { WorkStruct::new(WorkFn::Sync(run_queues)) }; MAX_CPUS];
+    [const { WorkStruct::new_in_domain(WorkFn::Sync(run_queues), DomainId::DRIVER_1) }; MAX_CPUS];
 /// The same, later (`blk_mq_delay_run_hw_queues`), for those whose
 /// [`Stage::later`] is set, and with their restless requests.
-static RERUN: DelayedWork = DelayedWork::new(WorkFn::Sync(rerun_queues), false);
+static RERUN: DelayedWork =
+    DelayedWork::new_in_domain(WorkFn::Sync(rerun_queues), false, DomainId::DRIVER_1);
 /// For the disks with [`Stage::restless`] requests. One for all, since it is
 /// queued again and again while there are any.
-static POLL: WorkStruct = WorkStruct::new(WorkFn::Sync(poll_queues));
+static POLL: WorkStruct = WorkStruct::new_in_domain(WorkFn::Sync(poll_queues), DomainId::DRIVER_1);
 /// The disks that had a request.
 static STAGES: IrqSafeSpinLock<Vec<Weak<QueueKnobs>>> = IrqSafeSpinLock::new(Vec::new());
 

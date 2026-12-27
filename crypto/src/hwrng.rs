@@ -1164,7 +1164,14 @@ fn start_feeder() {
         .compare_exchange(0, gen, Ordering::AcqRel, Ordering::Acquire)
         .is_ok()
     {
-        narf_scheduler::spawn(feeder_task(gen));
+        // Built-in domain scoping (#4011 S4): the feeder declares
+        // DRIVER_4 ("crypto"). Audit: it reads the selected hardware
+        // RNG source (built-in device state, FRAME heap) and credits
+        // the pool sink; a module RNG source's read nests its module
+        // scope through the call gate. No foreign tagged heap,
+        // private slot or confined BPF window; sleeping is between
+        // polls, so the per-poll scope never spans it.
+        narf_scheduler::spawn_in_domain(feeder_task(gen), narf_lib::id::DomainId::DRIVER_4);
     }
 }
 

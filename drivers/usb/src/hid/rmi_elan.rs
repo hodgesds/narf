@@ -2589,7 +2589,17 @@ fn queue_reset(binding: &RmiElanBinding) {
     let _ = unsafe { workqueue::queue_work(workqueue::system_long_wq(), &RESET_WORK) };
 }
 
-static RESET_WORK: WorkStruct = WorkStruct::new(WorkFn::Async(reset_work_fn));
+// Built-in domain scoping (#4011 S4): the reset work declares
+// DRIVER_3 ("input"), with the LED engine. Audit: it re-runs the
+// pad's RMI function configuration over its own HID transport
+// (FRAME-heap binding state, the transport's own endpoints) and
+// delivers aside reports into the input core; no foreign tagged
+// heap, private slot or confined BPF window, and the async work
+// is entered per poll, so bus waits never span the scope.
+static RESET_WORK: WorkStruct = WorkStruct::new_in_domain(
+    WorkFn::Async(reset_work_fn),
+    narf_lib::id::DomainId::DRIVER_3,
+);
 
 /// `rmi_reset_work`, for every pad that asked.
 fn reset_work_fn(_: WorkRef) -> WorkFuture {

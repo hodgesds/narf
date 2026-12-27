@@ -551,7 +551,11 @@ async fn media_timeout(hang: Hang, ring: MediaRing, generation: u64) -> bool {
 pub(crate) fn start() {
     let epoch = EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
     wake_detector();
-    narf_scheduler::spawn(monitor(epoch, crate::amdgpu_fence_navi22::generation()));
+    // Built-in domain scoping (#4011 S4): DRIVER_2 ("graphics").
+    narf_scheduler::spawn_in_domain(
+        monitor(epoch, crate::amdgpu_fence_navi22::generation()),
+        narf_lib::id::DomainId::DRIVER_2,
+    );
 }
 /// Stop the detector (recovery quiesce or device loss); a parked one is
 /// woken to exit.
