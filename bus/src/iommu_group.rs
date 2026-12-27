@@ -148,8 +148,34 @@ fn alloc_id(groups: &[(BusAddr, u32)]) -> u32 {
     id
 }
 
+/// The SMMU StreamID firmware assigns `d`, when it assigns one.
+/// Only segment 0 has a 16-bit requester ID.
+fn stream_id(d: &BusDevice) -> Option<u32> {
+    let a = pci_cfg::pcie_addr(d)?;
+    if a.segment != 0 {
+        return None;
+    }
+    narf_io::smmuv3::sid_for(narf_io::iommu::Bdf::new(a.bus, a.device, a.function))
+}
+
 /// `pci_device_group` for one function against the groups assigned so far.
 fn device_group(groups: &[(BusAddr, u32)], d: &BusDevice) -> u32 {
+    // Requesters firmware maps onto one SMMU StreamID are
+    // indistinguishable to the IOMMU (Linux groups them likewise:
+    // one `iommu_fwspec` stream, one group). They must share the
+    // default domain, or the second attach would have to overwrite
+    // the shared STE — the backend now refuses that, so grouping
+    // is what makes shared-SID devices usable at all.
+    if let Some(sid) = stream_id(d) {
+        let devices = crate::registry::devices();
+        for (addr, id) in groups {
+            if let Some(other) = devices.iter().find(|t| t.addr == *addr) {
+                if stream_id(other) == Some(sid) {
+                    return *id;
+                }
+            }
+        }
+    }
     // The DMA alias chain: an alias already in a group decides.
     let mut pdev = dma_alias_root(d);
     if let Some(g) = group_of(groups, pdev.addr) {

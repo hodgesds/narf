@@ -182,41 +182,120 @@ pub fn dt_unit() -> Option<DtUnit> {
     *DT_UNIT.lock()
 }
 
-/// Register one PCI `iommu-map` tuple.
+/// Register one PCI `iommu-map` tuple. Exact duplicates are dropped
+/// (discovery may run more than once); on overlap the first range
+/// registered wins, as in Linux's `iommu-map` list walk.
 pub fn register_iommu_map(rid_base: u32, sid_base: u32, length: u32, rid_mask: u32) {
     if length != 0 {
-        SID_RANGES
-            .lock()
-            .push((rid_base, sid_base, length, rid_mask));
+        let mut ranges = SID_RANGES.lock();
+        let entry = (rid_base, sid_base, length, rid_mask);
+        if !ranges.contains(&entry) {
+            ranges.push(entry);
+        }
     }
 }
 
 /// Register an ACPI IORT-discovered unit plus its ID mappings
 /// (`(input_base, id_count, output_base)` triples already filtered
 /// to this SMMU's node identifier by the caller). First unit wins,
-/// as with DT; mappings join the same SID ranges DT `iommu-map`
-/// feeds, so `sid_for` is discovery-source agnostic.
+/// as with DT: a second unit's mappings are not registered into the
+/// first unit's ranges (they name streams on other hardware).
+/// Mappings join the same SID ranges DT `iommu-map` feeds, so
+/// `sid_for` is discovery-source agnostic.
 pub fn register_iort_unit(base: u64, mappings: &[(u32, u32, u32)]) {
-    register_dt_unit(DtUnit {
-        reg_base: base,
-        reg_size: 0x1_0000,
-    });
+    if base == 0 {
+        return;
+    }
+    match dt_unit() {
+        Some(unit) if unit.reg_base != base => return,
+        Some(_) => {}
+        None => register_dt_unit(DtUnit {
+            reg_base: base,
+            reg_size: 0x1_0000,
+        }),
+    }
     for &(input_base, id_count, output_base) in mappings {
         register_iommu_map(input_base, output_base, id_count, 0xFFFF);
     }
 }
 
-/// StreamID for a PCI requester: the `iommu-map` translation when one
-/// covers the RID, else the RID itself (the common QEMU-virt wiring).
-pub fn sid_for(bdf: Bdf) -> u32 {
-    let rid = u32::from(bdf.raw());
-    for (rid_base, sid_base, length, mask) in SID_RANGES.lock().iter() {
+/// IORT ID mappings that target the SMMU node `identifier`, as
+/// `(input_base, id_count, output_base)` triples for
+/// [`register_iort_unit`]. The single-mapping flag (ACPI IORT
+/// §2.1.5) means `input_base` alone maps to `output_base`, whatever
+/// `id_count` says. Mappings to other nodes (an ITS group, another
+/// SMMU) are not this unit's streams and are dropped.
+fn iort_mappings_for(
+    identifier: u32,
+    mappings: &[narf_acpi::IortIdMapping],
+) -> Vec<(u32, u32, u32)> {
+    const IORT_SINGLE_MAPPING: u32 = 1;
+    mappings
+        .iter()
+        .filter(|m| m.output_ref == identifier && m.id_count != 0)
+        .map(|m| {
+            let count = if m.flags & IORT_SINGLE_MAPPING != 0 {
+                1
+            } else {
+                m.id_count
+            };
+            (m.input_base, count, m.output_base)
+        })
+        .collect()
+}
+
+/// Register the ACPI IORT SMMUv3 unit `narf_acpi` parsed at boot
+/// (Linux `iort_init_platform_devices` / `arm_smmu_v3` ACPI probe):
+/// the first SMMUv3 node plus the root-complex / named-component ID
+/// mappings that target it. Without this an ACPI aarch64 boot never
+/// registers a unit, `iommu::init` finds no backend, and DMA stays
+/// untranslated even though firmware described the SMMU. A
+/// DT-registered unit wins (the two descriptions name the same
+/// hardware on dual-description firmware; mixing their ranges could
+/// alias streams). Returns `true` when a unit is registered after
+/// the call. Multi-unit remains a remainder: later units' mappings
+/// are not registered, so their requesters fail attach closed
+/// instead of translating through the wrong unit.
+pub fn register_iort_from_acpi() -> bool {
+    if dt_unit().is_some() {
+        return true;
+    }
+    if !narf_acpi::is_iort_known() {
+        return false;
+    }
+    let mut smmus = [narf_acpi::IortSmmuv3::default(); narf_acpi::MAX_IORT_SMMUS];
+    let n_smmus = narf_acpi::copy_iort_smmuv3(&mut smmus);
+    let Some(unit) = smmus[..n_smmus].iter().find(|u| u.base != 0) else {
+        return false;
+    };
+    let mut mappings = [narf_acpi::IortIdMapping::default(); narf_acpi::MAX_IORT_ID_MAPPINGS];
+    let n_mappings = narf_acpi::copy_iort_id_mappings(&mut mappings);
+    let ranges = iort_mappings_for(unit.identifier, &mappings[..n_mappings]);
+    register_iort_unit(unit.base, &ranges);
+    dt_unit().is_some()
+}
+
+/// StreamID for a requester, from the firmware ranges alone: DT
+/// `iommu-map`, ACPI IORT ID mappings, or an explicit platform
+/// registration (`bus::dma::configure_platform`). `None` when no
+/// range covers the RID — the caller must refuse attach rather
+/// than guess SID == RID: a guessed stream can alias another
+/// device's STE (attaching over its domain) or abort a stream
+/// firmware never assigned to this requester. Linux likewise only
+/// attaches devices firmware described (`iommu_fwspec` from
+/// `of_iommu_configure` / `iort_iommu_configure`).
+pub fn sid_for(bdf: Bdf) -> Option<u32> {
+    sid_in_ranges(&SID_RANGES.lock(), u32::from(bdf.raw()))
+}
+
+fn sid_in_ranges(ranges: &[(u32, u32, u32, u32)], rid: u32) -> Option<u32> {
+    for (rid_base, sid_base, length, mask) in ranges {
         let masked = rid & mask;
         if masked >= *rid_base && masked - rid_base < *length {
-            return sid_base + (masked - rid_base);
+            return sid_base.checked_add(masked - rid_base);
         }
     }
-    rid
+    None
 }
 
 /// Why [`boot_enable`] gave up.
@@ -308,6 +387,7 @@ fn bring_up(regs: Box<dyn SmmuRegs>) -> Result<Smmuv3, EnableError> {
         cmdq_phys,
         cmdq_log2,
         prod: IrqSafeSpinLock::new(0),
+        owners: IrqSafeSpinLock::new(SidOwners::default()),
         coherent: idr0 & IDR0_COHACC != 0,
         oas_bits: match idr5 & 0x7 {
             0 => 32,
@@ -387,6 +467,78 @@ pub struct Smmuv3 {
     prod: IrqSafeSpinLock<u32>,
     coherent: bool,
     oas_bits: u8,
+    /// Live STE owners, refcounted per StreamID (see [`SidOwners`]).
+    owners: IrqSafeSpinLock<SidOwners>,
+}
+
+/// Which domain each live StreamID's STE points at, refcounted by
+/// attached requester. Firmware can map several requesters onto one
+/// SID (an `iommu-map-mask` collapsing functions, an IORT
+/// single-mapping); the SMMU cannot tell them apart, so they must
+/// share one domain — Linux puts them in one IOMMU group. Without
+/// this, a second attach overwrote the STE with its own domain
+/// (the first device silently translated through the second's
+/// table) and either detach aborted the stream for both.
+#[derive(Debug, Default)]
+struct SidOwners {
+    /// `(sid, domain_id, root, attached requesters)`.
+    entries: Vec<(u32, u16, u64, u32)>,
+}
+
+impl SidOwners {
+    /// Claim `sid` for `(domain_id, root)`. `Err` when another
+    /// domain owns the stream: the STE must not be overwritten.
+    fn claim(&mut self, sid: u32, domain_id: u16, root: u64) -> Result<(), IoError> {
+        match self.entries.iter_mut().find(|e| e.0 == sid) {
+            Some(entry) if entry.1 == domain_id && entry.2 == root => {
+                entry.3 = entry.3.saturating_add(1);
+                Ok(())
+            }
+            Some(_) => Err(IoError::DomainMismatch),
+            None => {
+                self.entries.push((sid, domain_id, root, 1));
+                Ok(())
+            }
+        }
+    }
+
+    /// Undo a [`Self::claim`] whose STE write never reached the
+    /// hardware (allocation failure before the write).
+    fn unclaim(&mut self, sid: u32, domain_id: u16) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.0 == sid && e.1 == domain_id)
+        {
+            entry.3 = entry.3.saturating_sub(1);
+            if entry.3 == 0 {
+                self.entries.retain(|e| e.0 != sid);
+            }
+        }
+    }
+
+    /// Whether detaching one requester of `sid` from `domain_id`
+    /// must abort the STE (`true`: it was the last owner) or leave
+    /// it translating for the remaining sharers (`false`).
+    /// `Err` when `domain_id` does not own the stream — detaching
+    /// must not abort another domain's STE. Does not mutate: the
+    /// caller commits with [`Self::release`] once the hardware
+    /// side completed, so a timed-out detach can be retried.
+    fn detach_aborts(&self, sid: u32, domain_id: u16) -> Result<bool, IoError> {
+        match self.entries.iter().find(|e| e.0 == sid) {
+            Some(entry) if entry.1 == domain_id => Ok(entry.3 <= 1),
+            Some(_) => Err(IoError::DomainMismatch),
+            // No owner recorded: the STE is abort already (bring-up
+            // / a completed detach). Aborting again is harmless and
+            // keeps detach idempotent for the block path.
+            None => Ok(true),
+        }
+    }
+
+    /// Commit one detach of `sid` from `domain_id`.
+    fn release(&mut self, sid: u32, domain_id: u16) {
+        self.unclaim(sid, domain_id);
+    }
 }
 
 impl core::fmt::Debug for Smmuv3 {
@@ -545,16 +697,27 @@ impl IommuHw for Smmuv3 {
         if levels != crate::iommu::PT_LEVELS {
             return Err(IoError::DomainMismatch);
         }
-        let sid = sid_for(bdf);
+        // No firmware range covers this requester: refuse rather
+        // than guess SID == RID (see `sid_for`).
+        let sid = sid_for(bdf).ok_or(IoError::NotMapped)?;
         if !self.sid_in_range(sid) {
             return Err(IoError::NotMapped);
         }
+        // Claim before touching the STE: a stream another domain
+        // owns is refused, never overwritten. The claim is kept on
+        // a CFGI timeout (the STE was written; hardware may be
+        // translating through it) and rolled back only when the
+        // write itself never happened.
+        self.owners.lock().claim(sid, domain_id, root)?;
         let mut words = [0u64; 8];
         words[0] = STE_0_V | STE_0_CFG_S2_TRANS;
         words[1] = STE_1_SHCFG_INCOMING;
         words[2] = u64::from(domain_id) | STE_2_VTCR | STE_2_S2AA64 | STE_2_S2PTW | STE_2_S2R;
         words[3] = root & STE_3_S2TTB_MASK;
-        self.write_ste(sid, words)?;
+        if let Err(e) = self.write_ste(sid, words) {
+            self.owners.lock().unclaim(sid, domain_id);
+            return Err(e);
+        }
         self.cfgi_ste(sid)
     }
 
@@ -567,17 +730,26 @@ impl IommuHw for Smmuv3 {
     }
 
     fn detach(&self, bdf: Bdf, domain_id: u16) -> Result<(), IoError> {
-        let sid = sid_for(bdf);
+        let sid = sid_for(bdf).ok_or(IoError::NotMapped)?;
         if !self.sid_in_range(sid) {
             return Err(IoError::NotMapped);
         }
-        let mut words = [0u64; 8];
-        words[0] = STE_0_V | STE_0_CFG_ABORT;
-        self.write_ste(sid, words)?;
-        self.cfgi_ste(sid)?;
-        // Drop the domain's cached stage-2 translations.
-        self.cmdq_submit(&[(CMDQ_OP_TLBI_S12_VMALL | (u64::from(domain_id) << 32), 0)])
-            .map_err(|_| IoError::Timeout)
+        // A shared stream keeps translating for its remaining
+        // owners: only the last detach aborts the STE. A detach
+        // naming a domain that does not own the stream is refused
+        // instead of aborting another domain's device.
+        let aborts = self.owners.lock().detach_aborts(sid, domain_id)?;
+        if aborts {
+            let mut words = [0u64; 8];
+            words[0] = STE_0_V | STE_0_CFG_ABORT;
+            self.write_ste(sid, words)?;
+            self.cfgi_ste(sid)?;
+            // Drop the domain's cached stage-2 translations.
+            self.cmdq_submit(&[(CMDQ_OP_TLBI_S12_VMALL | (u64::from(domain_id) << 32), 0)])
+                .map_err(|_| IoError::Timeout)?;
+        }
+        self.owners.lock().release(sid, domain_id);
+        Ok(())
     }
 
     fn flush_iotlb(&self, domain_id: u16, iova: u64, len: u64) -> Result<(), IoError> {
@@ -663,6 +835,64 @@ mod tests {
         assert_eq!(w[1] >> 48, 0x1234);
         assert_eq!(w[2], 0x80_0000);
         assert_eq!(w[4], 0xFF);
+    }
+
+    #[test]
+    fn sid_lookup_never_guesses_rid() {
+        let ranges = [(0x100, 0x1000, 0x100, 0xFFFF), (0x0, 0x40, 1, 0xFF00)];
+        assert_eq!(sid_in_ranges(&ranges, 0x100), Some(0x1000));
+        assert_eq!(sid_in_ranges(&ranges, 0x1FF), Some(0x10FF));
+        // Masked range: every function of device 0 shares SID 0x40.
+        assert_eq!(sid_in_ranges(&ranges, 0x0007), Some(0x40));
+        // Uncovered RID: no guess.
+        assert_eq!(sid_in_ranges(&ranges, 0x200), None);
+        assert_eq!(sid_in_ranges(&[], 0x100), None);
+    }
+
+    #[test]
+    fn shared_sid_ste_is_not_overwritten_or_aborted_early() {
+        let mut owners = SidOwners::default();
+        owners.claim(0x40, 7, 0x10_0000).unwrap();
+        // Same domain (one group): second sharer joins.
+        owners.claim(0x40, 7, 0x10_0000).unwrap();
+        // Another domain must not steal the stream.
+        assert_eq!(
+            owners.claim(0x40, 8, 0x20_0000),
+            Err(IoError::DomainMismatch)
+        );
+        assert_eq!(owners.detach_aborts(0x40, 8), Err(IoError::DomainMismatch));
+        // First detach leaves the STE translating for the sharer.
+        assert_eq!(owners.detach_aborts(0x40, 7), Ok(false));
+        owners.release(0x40, 7);
+        // Last detach aborts; after release the stream is free.
+        assert_eq!(owners.detach_aborts(0x40, 7), Ok(true));
+        owners.release(0x40, 7);
+        owners.claim(0x40, 8, 0x20_0000).unwrap();
+    }
+
+    #[test]
+    fn iort_mappings_filter_to_the_smmu_node() {
+        let m = |input_base, id_count, output_base, output_ref, flags| narf_acpi::IortIdMapping {
+            input_base,
+            id_count,
+            output_base,
+            output_ref,
+            flags,
+        };
+        let mappings = [
+            // Root complex RIDs -> this SMMU (identifier 5).
+            m(0, 0x10000, 0x1000, 5, 0),
+            // SMMU -> ITS group: not a stream of this unit.
+            m(0x1000, 0x10000, 0, 2, 0),
+            // Another SMMU's requesters.
+            m(0, 0x100, 0, 9, 0),
+            // Single-mapping named component.
+            m(0x42, 0xFFFF, 0x77, 5, 1),
+        ];
+        assert_eq!(
+            iort_mappings_for(5, &mappings),
+            alloc::vec![(0, 0x10000, 0x1000), (0x42, 1, 0x77)]
+        );
     }
 
     #[test]

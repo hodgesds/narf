@@ -1034,7 +1034,17 @@ impl BlockQueue for NvmeQueue {
             let Some(slot) = super::slot_of(self.instance) else {
                 return Self::ready(req.user_tag, Err(BlockError::DeviceRemoved));
             };
-            let pages = match slot.dma.map_buffer(buffer).map_err(|_| BlockError::IOError) {
+            // A read is device-writes (DMA_FROM_DEVICE), a write is
+            // device-reads: map only that direction.
+            let dir = match op {
+                ReqOp::Read => narf_io::DmaDirection::FromDevice,
+                _ => narf_io::DmaDirection::ToDevice,
+            };
+            let pages = match slot
+                .dma
+                .map_buffer_dir(buffer, dir)
+                .map_err(|_| BlockError::IOError)
+            {
                 Ok(pages) => pages,
                 Err(error) => return Self::ready(req.user_tag, Err(error)),
             };
@@ -1186,7 +1196,15 @@ impl BlockQueue for NvmeQueue {
         let Some(slot) = super::slot_of(self.instance) else {
             return Self::ready(req.user_tag, Err(BlockError::DeviceRemoved));
         };
-        let list = match slot.dma.map_pages(list).map_err(|_| BlockError::IOError) {
+        let dir = match op {
+            ReqOp::Read => narf_io::DmaDirection::FromDevice,
+            _ => narf_io::DmaDirection::ToDevice,
+        };
+        let list = match slot
+            .dma
+            .map_pages_dir(list, dir)
+            .map_err(|_| BlockError::IOError)
+        {
             Ok(list) => list,
             Err(error) => return Self::ready(req.user_tag, Err(error)),
         };

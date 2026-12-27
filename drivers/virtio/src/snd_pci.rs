@@ -1265,7 +1265,7 @@ impl VirtioSoundPci {
         }
         let mapped = self
             .dma
-            .map_pages(pages)
+            .map_pages_dir(pages, narf_io::DmaDirection::ToDevice)
             .map_err(|_| VirtioPciError::OutOfMemory)?;
         let segments = mapped
             .segments_in(offset, payload_len as usize)

@@ -543,6 +543,41 @@ kernel_test_in!(
     perdomain_dma_buffer_carries_iova_not_phys
 );
 
+fn perdomain_streaming_direction_narrows_perms() -> TestResult {
+    with_model(&MODEL, || {
+        use alloc::sync::Arc;
+        let staging = Arc::new(
+            crate::alloc_staging(4096, DomainId::DRIVER_0)
+                .map_err(|_| "frame allocator unavailable")?,
+        );
+        let phys = staging.phys_addr().raw();
+        let domain = iommu::default_domain(Bdf::new(0x78, 0, 0)).map_err(|_| "domain")?;
+        let dev = DmaDevice::coherent().with_iommu_domain(domain.clone());
+        // Disk-write direction: device reads, mapping is READ only.
+        let to_dev = dev
+            .map_buffer_dir(staging.clone(), crate::DmaDirection::ToDevice)
+            .map_err(|_| "to-device map")?;
+        let ia = to_dev.dma_addr(0).ok_or("to-device address")?;
+        if domain.translate(ia) != Some((phys, IommuPerms::READ)) {
+            return Err("DMA_TO_DEVICE mapping was not read-only");
+        }
+        drop(to_dev);
+        // Disk-read direction: device writes, mapping is WRITE only.
+        let from_dev = dev
+            .map_buffer_dir(staging.clone(), crate::DmaDirection::FromDevice)
+            .map_err(|_| "from-device map")?;
+        let ib = from_dev.dma_addr(0).ok_or("from-device address")?;
+        if domain.translate(ib) != Some((phys, IommuPerms::WRITE)) {
+            return Err("DMA_FROM_DEVICE mapping was not write-only");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "io/iommu/perdomain",
+    perdomain_streaming_direction_narrows_perms
+);
+
 fn perdomain_block_device_dma_blocks_then_restores() -> TestResult {
     with_model(&MODEL, || {
         let bdf = Bdf::new(0x7a, 0, 0);
