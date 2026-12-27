@@ -51,7 +51,10 @@
 //! Lock order: a CPU base lock is never held while another CPU base lock is
 //! taken (`switch_hrtimer_base` releases the old base before it locks the new
 //! one, with the timer marked migrating in between), and no callback runs
-//! with a base lock held. A sleeper's waker lock nests inside nothing.
+//! with a base lock held. A sleeper's waker lock nests inside nothing, and
+//! nothing nests inside it either: expiry clones the waker under it and
+//! wakes after dropping it, so scheduler/allocator locks never order
+//! inside the waker lock.
 
 extern crate alloc;
 
@@ -1622,10 +1625,16 @@ fn hrtimer_wakeup(t: &HrTimer) -> HrtimerRestart {
     // of a `repr(C)` struct, so this is `container_of`.
     let sl = unsafe { &*(t as *const HrTimer as *const HrTimerSleeper) };
     sl.fired.store(true, Ordering::Release);
-    // Wake by reference: the Waker stays owned by the sleeper, so no Arc is
-    // released here. On a hard base the predicate proved the waker's
-    // `wake_by_ref` IRQ-safe; soft bases run in executor context.
-    if let Some(w) = sl.waker.lock().as_ref() {
+    // Clone under the lock, wake by reference after dropping it: a
+    // wake takes scheduler locks and may allocate, which must not
+    // nest inside the sleeper's waker lock. The registered
+    // original stays owned by the sleeper, so dropping the clone
+    // after the wake is a refcount decrement, not an Arc release
+    // in hard-IRQ context. On a hard base the predicate proved the
+    // waker's `wake_by_ref` IRQ-safe; soft bases run in executor
+    // context.
+    let waker = sl.waker.lock().clone();
+    if let Some(w) = waker {
         w.wake_by_ref();
     }
     HrtimerRestart::NoRestart

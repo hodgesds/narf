@@ -43,11 +43,15 @@
 //! whoever calls it; overflow is a loud panic, as an allocation
 //! failure on the old `Vec` push was.
 //!
-//! `on_irq` reads handler / waker lists under each vector's
-//! `IrqSafeSpinLock`. Calls happen with IRQs disabled on the
-//! current CPU (interrupt gate clears IF), so the lock is
-//! uncontested in IRQ context on the same CPU. Cross-CPU concurrent
-//! delivery of the same vector serializes via the spinlock.
+//! `on_irq` snapshots the handler / waker lists under each
+//! vector's `IrqSafeSpinLock` and runs handlers and wakes after
+//! dropping it: both allocate and take allocator / workqueue /
+//! scheduler locks, which must never nest inside the dispatch
+//! locks. Calls happen with IRQs disabled on the current CPU
+//! (interrupt gate clears IF). Cross-CPU concurrent delivery of
+//! the same vector may run the same handler concurrently, as
+//! shared-INTx handlers must already tolerate; `in_flight` /
+//! `synchronize_irq` still bounds teardown.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use core::task::Waker;
@@ -171,6 +175,14 @@ impl HandlerChain {
         self.entries = [None; MAX_HANDLERS_PER_VECTOR];
         self.len = 0;
     }
+    /// Copy the chain out (entries are `Copy`) so dispatch can run the
+    /// handlers after dropping the lock: a handler allocates, queues
+    /// work and wakes tasks, none of which may nest inside the
+    /// dispatch lock (allocator/workqueue/scheduler locks would order
+    /// against every path that takes them before this one).
+    fn snapshot(&self) -> ([Option<HandlerEntry>; MAX_HANDLERS_PER_VECTOR], usize) {
+        (self.entries, self.len)
+    }
 }
 
 impl Default for HandlerChain {
@@ -233,6 +245,20 @@ impl WakerList {
             *slot = None;
         }
         self.len = 0;
+    }
+    /// Clone every waker out, in registration order, leaving the
+    /// registrations in place: trap dispatch wakes the clones after
+    /// dropping the lock (a wake takes scheduler locks and may
+    /// allocate; neither nests inside the waker lock). The registered
+    /// originals stay owned by the list, so dropping a clone after
+    /// the wake is a refcount decrement, not the free the old
+    /// wake-by-reference-under-lock was avoiding.
+    fn snapshot(&self) -> [Option<Waker>; MAX_WAKERS_PER_VECTOR] {
+        let mut out = [const { None }; MAX_WAKERS_PER_VECTOR];
+        for (dst, src) in out.iter_mut().zip(self.entries[..self.len].iter()) {
+            *dst = src.clone();
+        }
+        out
     }
     /// Take every waker out, in registration order (the synchronous
     /// dispatch path consumes them).
@@ -826,43 +852,55 @@ fn dispatch_irq(vector: u8) {
     {
         let _dispatch = DispatchGuard::new(vector);
 
-        // Walk the handler chain under the lock. No allocation
-        // (clone()) here because we're in IRQ context — the
-        // sleepable allocator path would panic. Same-vector
-        // re-entry from a handler is now a clear panic via
-        // check_no_reentry rather than a silent deadlock.
+        // Snapshot the handler chain under the lock, then run the
+        // handlers unlocked. A handler is arbitrary driver code: it
+        // allocates, queues work and wakes tasks, and holding the
+        // dispatch lock across it orders the allocator, workqueue
+        // and scheduler locks inside this one — the inverse of
+        // paths that reach dispatch state while holding them, and a
+        // same-vector install/remove from a handler would spin on
+        // its own lock. Entries are `Copy`, so the snapshot is a
+        // fixed stack array: no allocation in IRQ context.
+        // Same-vector re-entry from a handler is still a clear
+        // panic via check_no_reentry (the dispatch marker above is
+        // held for the whole walk), and `in_flight` still covers
+        // the walk, so `synchronize_irq` teardown semantics are
+        // unchanged: a handler removed mid-dispatch may still run
+        // for this delivery, exactly as one removed after the old
+        // lock was taken on another CPU could.
+        let (chain, chain_len) = s.handlers.lock().snapshot();
+        let chain_was_nonempty = chain_len != 0;
         let mut any_handled = false;
-        let chain_was_nonempty;
+        for h in chain[..chain_len].iter().flatten() {
+            tracepoint::irq_handler_entry(u32::from(vector), h.name);
+            // Each handler runs in its declared domain scope
+            // (FRAME for undeclared), never with the interrupted
+            // context's full rights and never with a chained
+            // neighbour's domain.
+            let status = with_irq_scope(h.domain, || (h.handler)(h.cookie));
+            let handled = matches!(status, IrqStatus::Handled);
+            tracepoint::irq_handler_exit(u32::from(vector), handled);
+            any_handled |= handled;
+        }
         let mut bad: Option<(u32, BadIrqHandlers)> = None;
-        {
+        // Linux `note_interrupt`, under the same lock that serialises
+        // the chain (Linux's `desc->lock`): a handled interrupt on a
+        // vector with no recent unhandled one costs one load. The
+        // lock is re-taken only for the accounting, after the
+        // handlers have run unlocked; the report copies the chain
+        // as it stands then.
+        if chain_was_nonempty && irqdebug_applies(vector) {
+            let now = if any_handled {
+                0
+            } else {
+                narf_time::now_cycles()
+            };
             let g = s.handlers.lock();
-            chain_was_nonempty = !g.is_empty();
-            for h in g.iter() {
-                tracepoint::irq_handler_entry(u32::from(vector), h.name);
-                // Each handler runs in its declared domain scope
-                // (FRAME for undeclared), never with the interrupted
-                // context's full rights and never with a chained
-                // neighbour's domain.
-                let status = with_irq_scope(h.domain, || (h.handler)(h.cookie));
-                let handled = matches!(status, IrqStatus::Handled);
-                tracepoint::irq_handler_exit(u32::from(vector), handled);
-                any_handled |= handled;
-            }
-            // Linux `note_interrupt`, under the same lock that serialises
-            // the chain (Linux's `desc->lock`): a handled interrupt on a
-            // vector with no recent unhandled one costs one load.
-            if chain_was_nonempty && irqdebug_applies(vector) {
-                let now = if any_handled {
-                    0
-                } else {
-                    narf_time::now_cycles()
-                };
-                if let Some(unhandled) =
-                    s.unhandled
-                        .note(any_handled, now, narf_time::ns_to_cycles(UNHANDLED_GAP_NS))
-                {
-                    bad = Some((unhandled, BadIrqHandlers::copy(&g)));
-                }
+            if let Some(unhandled) =
+                s.unhandled
+                    .note(any_handled, now, narf_time::ns_to_cycles(UNHANDLED_GAP_NS))
+            {
+                bad = Some((unhandled, BadIrqHandlers::copy(&g)));
             }
         }
         if chain_was_nonempty && !any_handled {
@@ -875,12 +913,15 @@ fn dispatch_irq(vector: u8) {
         // Wake registered futures. Two paths:
         //
         // 1. Real trap context (called from trap.rs which set
-        //    `in_trap_handler`) — use `wake_by_ref` so we don't
-        //    drop the Waker's Arc. Arc drops can trigger a
-        //    sleepable allocator free, which panics in IRQ
-        //    context. Wakers stay in the dispatch vec — futures
+        //    `in_trap_handler`) — snapshot-clone the wakers under
+        //    the lock and `wake_by_ref` the clones after dropping
+        //    it: a wake takes scheduler locks and may allocate,
+        //    which must not nest inside the waker lock. The
+        //    registered originals stay in the list — futures
         //    re-register on each poll and call `clear_waker` on
-        //    completion, so this doesn't leak in steady state.
+        //    completion — so dropping a clone after its wake is a
+        //    refcount decrement against the still-registered
+        //    original, not a free in IRQ context.
         // 2. Synchronous call (smoke tests, non-trap callers) —
         //    drain + wake() (consume), since the caller is
         //    allowed to allocate and expects "after on_irq
@@ -891,20 +932,22 @@ fn dispatch_irq(vector: u8) {
         // harness disables IRQs for some smokes which would
         // mis-identify them as real trap context.
         if narf_lib::context::in_trap_handler() {
-            let g = s.wakers.lock();
-            let count = g.len();
+            let snapshot = s.wakers.lock().snapshot();
+            let mut count = 0u64;
             // Waking is frame work (scheduler queues): FRAME scope,
             // no driver domain, whatever the handlers declared.
             with_irq_scope(0, || {
-                for w in g.iter() {
+                for w in snapshot.iter().flatten() {
                     w.wake_by_ref();
+                    count += 1;
                 }
             });
-            s.wakes_invoked.fetch_add(count as u64, Ordering::Relaxed);
-            // Don't drain — wake_by_ref kept the Wakers in place.
-            // Stale entries are cleaned up by `clear_waker` from
-            // the future's Drop path or by the next IRQ's wake
-            // (idempotent for already-completed tasks).
+            s.wakes_invoked.fetch_add(count, Ordering::Relaxed);
+            // Don't drain — the registrations stay in place; only
+            // the snapshot clones drop here. Stale entries are
+            // cleaned up by `clear_waker` from the future's Drop
+            // path or by the next IRQ's wake (idempotent for
+            // already-completed tasks).
         } else {
             // Synchronous: drain + consume.
             let mut count = 0u64;
