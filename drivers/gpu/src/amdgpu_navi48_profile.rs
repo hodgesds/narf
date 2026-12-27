@@ -118,7 +118,9 @@ pub fn request_profile(text: &str) -> Result<(), FsError> {
         start
     };
     if start {
-        narf_scheduler::spawn(worker());
+        // DRIVER_2: queued profile selections applied through the
+        // SMU owner; requests were queued by the syscall caller.
+        narf_scheduler::spawn_in_domain(worker(), narf_lib::id::DomainId::DRIVER_2);
     }
     Ok(())
 }

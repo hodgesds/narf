@@ -88,8 +88,8 @@ kernel_test_in!(
     phoenix_client_layout_uses_nbio77_and_no_hdp52_read_cache
 );
 fn fixture() -> (Arc<Backend>, DmaBuffer) {
-    let bar = alloc_coherent(4096, DomainId::DRIVER_0).unwrap();
-    let wb = alloc_coherent(4096, DomainId::DRIVER_0).unwrap();
+    let bar = alloc_coherent(4096, DomainId::DRIVER_2).unwrap();
+    let wb = alloc_coherent(4096, DomainId::DRIVER_2).unwrap();
     for i in (0..4096).step_by(8) {
         // SAFETY: exclusive coherent fixture allocations, bounded writes.
         unsafe {

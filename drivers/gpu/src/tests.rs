@@ -67,7 +67,7 @@ kernel_test_in!(
 /// otherwise a long-lived compositor leaks one buffer per GEM_CLOSE.
 fn smoke_virtgpu_render_resource_close_reclaims_dma() -> TestResult {
     let before = narf_memory::frame_stats().free;
-    let buffer = match narf_io::alloc_coherent(4096, narf_lib::id::DomainId::DRIVER_0) {
+    let buffer = match narf_io::alloc_coherent(4096, narf_lib::id::DomainId::DRIVER_2) {
         Ok(buffer) => buffer,
         Err(_) => return TestResult::Skip("no frame available for virtgpu resource lifecycle"),
     };

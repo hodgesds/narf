@@ -111,7 +111,7 @@ pub fn build_gsp_image(
     let mut elf_phys = Vec::new();
     for i in 0..n_pages {
         let mut frame = dma
-            .alloc_coherent(GSP_PAGE, DomainId::DRIVER_0)
+            .alloc_coherent(GSP_PAGE, DomainId::DRIVER_2)
             .map_err(|_| ImageError::Alloc)?;
         let off = i * GSP_PAGE;
         let end = (off + GSP_PAGE).min(elf_size);
@@ -123,13 +123,13 @@ pub fn build_gsp_image(
     // 2. RADIX3 tables (lvl0 → lvl1 → lvl2 → image pages).
     let lvl2_bytes = radix3_lvl2_bytes(elf_size as u64) as usize;
     let lvl2 = dma
-        .alloc_coherent(lvl2_bytes, DomainId::DRIVER_0)
+        .alloc_coherent(lvl2_bytes, DomainId::DRIVER_2)
         .map_err(|_| ImageError::Alloc)?;
     let lvl1 = dma
-        .alloc_coherent(GSP_PAGE, DomainId::DRIVER_0)
+        .alloc_coherent(GSP_PAGE, DomainId::DRIVER_2)
         .map_err(|_| ImageError::Alloc)?;
     let lvl0 = dma
-        .alloc_coherent(GSP_PAGE, DomainId::DRIVER_0)
+        .alloc_coherent(GSP_PAGE, DomainId::DRIVER_2)
         .map_err(|_| ImageError::Alloc)?;
     let lvl2_dma = lvl2.dma_addr().raw();
     let lvl2_page_phys: Vec<u64> = (0..lvl2_bytes / GSP_PAGE)
@@ -159,14 +159,14 @@ pub fn build_gsp_image(
         .get(riscv.ucode_start..riscv.ucode_start + riscv.ucode_len)
         .ok_or(ImageError::BadBootloader)?;
     let mut bootloader_buf = dma
-        .alloc_coherent(riscv.ucode_len, DomainId::DRIVER_0)
+        .alloc_coherent(riscv.ucode_len, DomainId::DRIVER_2)
         .map_err(|_| ImageError::Alloc)?;
     bootloader_buf.as_mut_slice()[..riscv.ucode_len].copy_from_slice(bl_src);
 
     // 4. Signature.
     let sig = sections.signatures;
     let mut sig_buf = dma
-        .alloc_coherent(sig.len(), DomainId::DRIVER_0)
+        .alloc_coherent(sig.len(), DomainId::DRIVER_2)
         .map_err(|_| ImageError::Alloc)?;
     sig_buf.as_mut_slice()[..sig.len()].copy_from_slice(sig);
 
@@ -190,7 +190,7 @@ pub fn build_gsp_image(
         sig.len() as u64,
     );
     let mut wpr_meta = dma
-        .alloc_coherent(WPR_META_SIZE, DomainId::DRIVER_0)
+        .alloc_coherent(WPR_META_SIZE, DomainId::DRIVER_2)
         .map_err(|_| ImageError::Alloc)?;
     wpr_meta.as_mut_slice()[..WPR_META_SIZE].copy_from_slice(&meta.to_bytes());
     let wpr_meta_phys = wpr_meta.dma_addr().raw();

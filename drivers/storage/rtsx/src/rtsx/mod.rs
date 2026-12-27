@@ -249,7 +249,7 @@ impl RtsxController {
         let dma = narf_bus::dma::configure_masked(device, u32::MAX.into())
             .map_err(|_| RtsxError::DmaAllocFailed)?;
         let cmd_buf = dma
-            .alloc_coherent(4096, DomainId::DRIVER_0)
+            .alloc_coherent(4096, DomainId::DRIVER_1)
             .map_err(|_| RtsxError::DmaAllocFailed)?;
 
         Ok(RtsxController {

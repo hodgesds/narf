@@ -127,7 +127,7 @@ pub fn parse_luns(b: &[u8]) -> Vec<u8> {
 /// target too old for that, those from zero on that answer to INQUIRY.
 /// Process context.
 pub fn units(host: &dyn ScsiHost, target: u32) -> Result<Units, ScanError> {
-    let buf = narf_io::dma_alloc_coherent(host.dma(), LIST, DomainId::DRIVER_0)
+    let buf = narf_io::dma_alloc_coherent(host.dma(), LIST, DomainId::DRIVER_1)
         .map_err(|_| ScanError::Unknown)?;
     let buf = Arc::new(buf);
     let inquire = |lun| {

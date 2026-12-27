@@ -369,7 +369,14 @@ fn controls_live(snapshot: Option<Snapshot>) -> bool {
 /// Accept a write and spawn the task that applies the oldest one.
 fn submit(request: Request) {
     CONTROLS.push(request);
-    narf_scheduler::spawn(CONTROLS.run_next(&LEVEL_CONTROL, apply));
+    // DRIVER_2 (graphics): as navi22's cap queue — SMU level/cap
+    // applies on this GPU, scalar snapshot updates, no escaping alloc.
+    // The thermal-alert spawns above stay unscoped: they can order
+    // the machine's protection shutdown.
+    narf_scheduler::spawn_in_domain(
+        CONTROLS.run_next(&LEVEL_CONTROL, apply),
+        narf_lib::id::DomainId::DRIVER_2,
+    );
 }
 /// Apply one accepted write; caller holds [`LEVEL_CONTROL`].
 async fn apply(request: Request) {

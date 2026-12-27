@@ -502,7 +502,12 @@ impl Submitter {
         }
         match switch_gfx_profile(true).await {
             Ok(()) => {
-                narf_scheduler::spawn(workload_idle_watch(self.epoch));
+                // DRIVER_2: as gfx11's idle watch — sleep, workload
+                // scalars, SMU profile switch; no client state.
+                narf_scheduler::spawn_in_domain(
+                    workload_idle_watch(self.epoch),
+                    narf_lib::id::DomainId::DRIVER_2,
+                );
             }
             Err(error) => {
                 use core::fmt::Write;

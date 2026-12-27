@@ -185,7 +185,7 @@ impl SdmaRing {
             SDMA0_DOORBELL_INDEX,
             crate::amdgpu_ring::DoorbellKind::Sdma,
         )?;
-        let wb = alloc_coherent(4096, DomainId::DRIVER_0)
+        let wb = alloc_coherent(4096, DomainId::DRIVER_2)
             .map_err(|_| crate::amdgpu_ring::RingError::NoMemory)?;
         // SAFETY: identity-mapped, exclusive owner, bounded by the page.
         unsafe {
@@ -654,7 +654,7 @@ impl StrixColdBoot {
             let compute = ComputeContext::new(0, 0, 0, 0).map_err(Error::Compute)?;
             let mes_sched = MesQueue::new(MES_FRAMES, MES_SCHED_DOORBELL_DW).map_err(Error::Mes)?;
             let mes_kiq = MesQueue::new(MES_FRAMES, MES_KIQ_DOORBELL_DW).map_err(Error::Mes)?;
-            let ib_buf = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| Error::Allocation)?;
+            let ib_buf = alloc_coherent(4096, DomainId::DRIVER_2).map_err(|_| Error::Allocation)?;
             // The four byte bases this coordinator writes through directly.
             // GC idx 0's highest dword touched is CP_HQD_PQ_DOORBELL_CONTROL
             // (0x1fb8, queue-init); GC idx 1's is the topology's

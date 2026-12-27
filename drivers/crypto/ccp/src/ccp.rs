@@ -241,7 +241,7 @@ pub enum InitError {
 }
 
 pub(crate) fn alloc_dma(dma: &narf_io::DmaDevice, len: usize) -> Result<DmaBuffer, InitError> {
-    dma.alloc_coherent_masked(len, DomainId::DRIVER_0, DMA_MASK)
+    dma.alloc_coherent_masked(len, DomainId::DRIVER_4, DMA_MASK)
         .map_err(|_| InitError::NoMemory)
 }
 
@@ -435,13 +435,13 @@ impl CcpDevice {
         let mut states = Vec::new();
         for (id, lsb) in plan {
             let ring = dma
-                .alloc_coherent(Q_RING_BYTES as usize, DomainId::DRIVER_0)
+                .alloc_coherent(Q_RING_BYTES as usize, DomainId::DRIVER_4)
                 .map_err(|_| InitError::NoMemory)?;
             let bounce = dma
-                .alloc_coherent(BOUNCE_BYTES, DomainId::DRIVER_0)
+                .alloc_coherent(BOUNCE_BYTES, DomainId::DRIVER_4)
                 .map_err(|_| InitError::NoMemory)?;
             let stage = dma
-                .alloc_coherent(STAGE_BYTES, DomainId::DRIVER_0)
+                .alloc_coherent(STAGE_BYTES, DomainId::DRIVER_4)
                 .map_err(|_| InitError::NoMemory)?;
             let ring_bus = ring.dma_addr().raw();
             // Ring base and size (ccp5_init's "configure size of each

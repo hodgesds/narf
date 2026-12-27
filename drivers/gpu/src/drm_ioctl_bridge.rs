@@ -184,7 +184,7 @@ fn alloc_guest_backing(dma: &narf_io::DmaDevice, size: usize) -> Result<GuestBac
     while remaining != 0 {
         let chunk = remaining.min(VIRTGPU_DMA_SEGMENT_MAX_BYTES);
         let segment = dma
-            .alloc_coherent(chunk, narf_lib::id::DomainId::DRIVER_0)
+            .alloc_coherent(chunk, narf_lib::id::DomainId::DRIVER_2)
             .map_err(|_| FsError::OutOfMemory)?;
         remaining = remaining.saturating_sub(segment.len());
         segments.push(segment);

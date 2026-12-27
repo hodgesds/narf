@@ -267,7 +267,7 @@ impl Scanout {
     fn new(card: u32) -> Self {
         use crate::amdgpu_gem::{self as gem, VramHeap};
         use narf_driver_runtime::{alloc_coherent, DomainId};
-        let memory = alloc_coherent(16 * 4096, DomainId::DRIVER_0).unwrap();
+        let memory = alloc_coherent(16 * 4096, DomainId::DRIVER_2).unwrap();
         let map = narf_bus::MmioRegion {
             phys: narf_memory::PhysAddr::new(memory.dma_addr().raw()),
             virt: memory.cpu_mut_ptr_at::<u8>(0) as u64,

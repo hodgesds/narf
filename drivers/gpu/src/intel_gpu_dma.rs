@@ -131,7 +131,7 @@ pub(crate) fn scratch(bar: u64) -> Option<u64> {
         }
         entry.dma.clone()
     };
-    let fresh = Arc::new(dma.alloc_coherent(4096, DomainId::DRIVER_0).ok()?);
+    let fresh = Arc::new(dma.alloc_coherent(4096, DomainId::DRIVER_2).ok()?);
     let mut entries = DEVICES.lock();
     let entry = entries.iter_mut().find(|entry| entry.bar == bar)?;
     let buffer = entry.scratch.get_or_insert_with(|| fresh.clone());

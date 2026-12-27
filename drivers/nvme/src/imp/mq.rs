@@ -389,7 +389,7 @@ impl IoQueue {
             prp_pool: DmaPool::new_for(
                 dma,
                 super::prp::NVME_CTRL_PAGE_SIZE,
-                DomainId::DRIVER_0,
+                DomainId::DRIVER_1,
                 tags.min(64),
             ),
             quiesced: AtomicBool::new(false),

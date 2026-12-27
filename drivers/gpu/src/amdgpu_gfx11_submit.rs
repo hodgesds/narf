@@ -1174,7 +1174,13 @@ impl Navi31Submitter {
         }
         match send_workload_mask(GFX_ACTIVE_MASK).await {
             Ok(()) => {
-                narf_scheduler::spawn(workload_idle_watch(self.epoch));
+                // DRIVER_2: the idle watch only sleeps, reads this
+                // submitter's workload scalars and sends the SMU
+                // workload mask; client queues stay with serve_queue.
+                narf_scheduler::spawn_in_domain(
+                    workload_idle_watch(self.epoch),
+                    narf_lib::id::DomainId::DRIVER_2,
+                );
             }
             Err(error) => {
                 use core::fmt::Write;

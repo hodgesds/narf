@@ -600,7 +600,7 @@ mod tests {
     impl Fixture {
         fn new(pgfsm_status: u32) -> Result<Self, SoundError> {
             let memory =
-                alloc_coherent(0x11000, DomainId::DRIVER_0).map_err(|_| SoundError::NoMemory)?;
+                alloc_coherent(0x11000, DomainId::DRIVER_3).map_err(|_| SoundError::NoMemory)?;
             let mmio = MmioRegion {
                 phys: memory.phys_addr(),
                 virt: memory.cpu_mut_ptr::<u8>() as u64,

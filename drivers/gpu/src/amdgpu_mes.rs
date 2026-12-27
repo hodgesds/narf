@@ -2262,7 +2262,7 @@ mod owned_tests {
     fn cancelled_mes_command_cannot_reuse_status_slots() -> TestResult {
         let mut queue = MesQueue::new(16, 0x16).unwrap();
         let backing =
-            crate::amdgpu_dma::alloc_coherent(4096, narf_driver_runtime::DomainId::DRIVER_0)
+            crate::amdgpu_dma::alloc_coherent(4096, narf_driver_runtime::DomainId::DRIVER_2)
                 .unwrap();
         let bar = MmioRegion {
             phys: narf_memory::PhysAddr::new(0),

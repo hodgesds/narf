@@ -1500,7 +1500,7 @@ impl GemPlacement {
         let mut pages = narf_io::sg::PageList::new(
             frames,
             self.byte_len as usize,
-            narf_lib::id::DomainId::DRIVER_0,
+            narf_lib::id::DomainId::DRIVER_2,
         )
         .map_err(|_| FsError::OutOfMemory)?;
         let result = crate::amdgpu_dma::map_sg(&mut pages);

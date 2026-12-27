@@ -2115,7 +2115,7 @@ impl GgttArena {
         let buffer = Arc::new(
             dma.alloc_coherent(
                 pages as usize * GTT_PAGE_SIZE as usize,
-                narf_lib::id::DomainId::DRIVER_0,
+                narf_lib::id::DomainId::DRIVER_2,
             )
             .map_err(|_| SubmitError::OutOfMemory)?,
         );

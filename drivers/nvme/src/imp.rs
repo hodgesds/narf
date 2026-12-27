@@ -586,7 +586,7 @@ pub struct Controller {
     /// `bring_up` requires it.
     device: Option<BusDevice>,
     /// PCI requester-scoped DMA configuration, shared by every queue and
-    /// staging buffer. DRIVER_0 labels CPU memory; it is not an IOMMU domain.
+    /// staging buffer. DRIVER_1 labels CPU memory; it is not an IOMMU domain.
     dma: DmaDevice,
     /// Set after a successful `bring_up`. Holds the live admin-queue
     /// state so subsequent admin commands can reuse it.
@@ -1458,7 +1458,7 @@ impl Controller {
             }
             for _ in 0..n_pages {
                 res.holds.push(Arc::new(
-                    dma_alloc_coherent(&self.dma, page, DomainId::DRIVER_0)
+                    dma_alloc_coherent(&self.dma, page, DomainId::DRIVER_1)
                         .map_err(|_| NvmeError::OutOfDmaMemory)?,
                 ));
             }
@@ -1486,7 +1486,7 @@ impl Controller {
                 1 => {}
                 2 => sqe.prp2 = res.holds[1].dma_addr().raw(),
                 _ => {
-                    let list = dma_alloc_coherent(&self.dma, page, DomainId::DRIVER_0)
+                    let list = dma_alloc_coherent(&self.dma, page, DomainId::DRIVER_1)
                         .map_err(|_| NvmeError::OutOfDmaMemory)?;
                     // SAFETY: as admin passthrough's PRP list.
                     unsafe {
@@ -2002,9 +2002,9 @@ impl Controller {
         wait_csts(&bar0, ready_ms, |s| (s & CSTS_RDY) == 0)?;
 
         // ── 3. Allocate admin queues ──────────────────────────────
-        let sq_buf = dma_alloc_coherent(&self.dma, 64 * ADMIN_Q_DEPTH as usize, DomainId::DRIVER_0)
+        let sq_buf = dma_alloc_coherent(&self.dma, 64 * ADMIN_Q_DEPTH as usize, DomainId::DRIVER_1)
             .map_err(|_| NvmeError::OutOfDmaMemory)?;
-        let cq_buf = dma_alloc_coherent(&self.dma, 16 * ADMIN_Q_DEPTH as usize, DomainId::DRIVER_0)
+        let cq_buf = dma_alloc_coherent(&self.dma, 16 * ADMIN_Q_DEPTH as usize, DomainId::DRIVER_1)
             .map_err(|_| NvmeError::OutOfDmaMemory)?;
         // alloc_coherent hands out fresh frames; the frame allocator's
         // documented contract zero-fills before handing out, so the
@@ -2131,7 +2131,7 @@ impl Controller {
         let admin = self.admin.as_mut().ok_or(NvmeError::NotReady)?;
 
         // ── 7. IDENTIFY CONTROLLER ────────────────────────────────
-        let id_buf = dma_alloc_coherent(&self.dma, 4096, DomainId::DRIVER_0)
+        let id_buf = dma_alloc_coherent(&self.dma, 4096, DomainId::DRIVER_1)
             .map_err(|_| NvmeError::OutOfDmaMemory)?;
         let mut sqe = Sqe::zero();
         sqe.cdw0 = AdminOpcode::Identify as u32;
@@ -2188,7 +2188,7 @@ impl Controller {
 
         // Persistent Dataset Management range-list page (see
         // `Controller::dsm_page`).
-        let dsm_page = dma_alloc_coherent(&self.dma, prp::NVME_CTRL_PAGE_SIZE, DomainId::DRIVER_0)
+        let dsm_page = dma_alloc_coherent(&self.dma, prp::NVME_CTRL_PAGE_SIZE, DomainId::DRIVER_1)
             .map_err(|_| NvmeError::OutOfDmaMemory)?;
 
         self.max_transfer = prp::max_transfer_bytes(id.mdts, caps.mpsmin);
@@ -2500,9 +2500,9 @@ impl Controller {
 
         // Allocate IOSQ + IOCQ DMA pages, sized from CAP.MQES.
         let depth = io_queue_depth_of(self.caps);
-        let sq_buf = dma_alloc_coherent(&self.dma, 64 * depth as usize, DomainId::DRIVER_0)
+        let sq_buf = dma_alloc_coherent(&self.dma, 64 * depth as usize, DomainId::DRIVER_1)
             .map_err(|_| NvmeError::OutOfDmaMemory)?;
-        let cq_buf = dma_alloc_coherent(&self.dma, 16 * depth as usize, DomainId::DRIVER_0)
+        let cq_buf = dma_alloc_coherent(&self.dma, 16 * depth as usize, DomainId::DRIVER_1)
             .map_err(|_| NvmeError::OutOfDmaMemory)?;
         let sq_phys = sq_buf.dma_addr().raw();
         let cq_phys = cq_buf.dma_addr().raw();
@@ -2702,7 +2702,7 @@ impl Controller {
         vector: u8,
     ) -> Result<Arc<IoQueue>, NvmeError> {
         let depth = io_queue_depth_of(self.caps);
-        let cq_buf = dma_alloc_coherent(&self.dma, 16 * depth as usize, DomainId::DRIVER_0)
+        let cq_buf = dma_alloc_coherent(&self.dma, 16 * depth as usize, DomainId::DRIVER_1)
             .map_err(|_| NvmeError::OutOfDmaMemory)?;
         let cq_phys = cq_buf.dma_addr().raw();
         // Create I/O CQ (§5.2.2, opcode 0x05):
@@ -2727,7 +2727,7 @@ impl Controller {
             return Err(e);
         }
 
-        let sq_buf = match dma_alloc_coherent(&self.dma, 64 * depth as usize, DomainId::DRIVER_0) {
+        let sq_buf = match dma_alloc_coherent(&self.dma, 64 * depth as usize, DomainId::DRIVER_1) {
             Ok(b) => b,
             Err(_) => {
                 self.in_flight_dma.push(cq_buf);
@@ -3254,7 +3254,7 @@ impl Controller {
             }
             for _ in 0..n_pages {
                 _data_pages.push(
-                    dma_alloc_coherent(&self.dma, page, DomainId::DRIVER_0)
+                    dma_alloc_coherent(&self.dma, page, DomainId::DRIVER_1)
                         .map_err(|_| NvmeError::OutOfDmaMemory)?,
                 );
             }
@@ -3280,7 +3280,7 @@ impl Controller {
                     // entries; the first data page is in PRP1, the remaining
                     // `n_pages - 1` go in the list. Capped at
                     // MAX_PASSTHRU_PAGES so the list never needs chaining.
-                    let list = dma_alloc_coherent(&self.dma, page, DomainId::DRIVER_0)
+                    let list = dma_alloc_coherent(&self.dma, page, DomainId::DRIVER_1)
                         .map_err(|_| NvmeError::OutOfDmaMemory)?;
                     // SAFETY: alloc_coherent zero-fills + page-aligns the
                     // buffer; the kernel-mapped pointer stays valid for the
@@ -3410,7 +3410,7 @@ impl Controller {
         }
         let (table, apste) = apst::build_apst_table(&self.apst_psd, ps_max_latency_us);
         let wire = apst::encode_apst_table(&table);
-        let page = dma_alloc_coherent(&self.dma, 4096, DomainId::DRIVER_0)
+        let page = dma_alloc_coherent(&self.dma, 4096, DomainId::DRIVER_1)
             .map_err(|_| NvmeError::OutOfDmaMemory)?;
         // SAFETY: `page` is a fresh 4 KiB coherent buffer no
         // command targets yet; the 256-byte table fits it.
@@ -3465,7 +3465,7 @@ impl Controller {
         if !self.is_ready() {
             return Err(NvmeError::NotReady);
         }
-        let buf = dma_alloc_coherent(&self.dma, 4096, DomainId::DRIVER_0)
+        let buf = dma_alloc_coherent(&self.dma, 4096, DomainId::DRIVER_1)
             .map_err(|_| NvmeError::OutOfDmaMemory)?;
         let mut sqe = Sqe::zero();
         sqe.cdw0 = AdminOpcode::Identify as u32;
@@ -3587,7 +3587,7 @@ impl Controller {
         if !self.is_ready() {
             return Err(NvmeError::NotReady);
         }
-        let buf = dma_alloc_coherent(&self.dma, 4096, DomainId::DRIVER_0)
+        let buf = dma_alloc_coherent(&self.dma, 4096, DomainId::DRIVER_1)
             .map_err(|_| NvmeError::OutOfDmaMemory)?;
         let mut sqe = Sqe::zero();
         sqe.cdw0 = AdminOpcode::Identify as u32;
@@ -3885,7 +3885,7 @@ impl Controller {
             return Ok(());
         }
         let tl = data.len() as u32;
-        let buf = dma_alloc_coherent(&self.dma, data.len(), DomainId::DRIVER_0)
+        let buf = dma_alloc_coherent(&self.dma, data.len(), DomainId::DRIVER_1)
             .map_err(|_| NvmeError::OutOfDmaMemory)?;
         // SAFETY: identity-mapped DMA buffer; exclusively owned here.
         unsafe {
@@ -3927,7 +3927,7 @@ impl Controller {
             return Ok(0);
         }
         let al = buf.len() as u32;
-        let dma = dma_alloc_coherent(&self.dma, buf.len(), DomainId::DRIVER_0)
+        let dma = dma_alloc_coherent(&self.dma, buf.len(), DomainId::DRIVER_1)
             .map_err(|_| NvmeError::OutOfDmaMemory)?;
         let sqe = build_security_sqe(
             admin::OPC_SECURITY_RECEIVE,
@@ -4871,7 +4871,7 @@ fn scan_namespaces(
     nn: u32,
 ) -> Result<Vec<ns::NamespaceInfo>, (NvmeError, Option<DmaBuffer>)> {
     use core::fmt::Write as _;
-    let page = dma_alloc_coherent(dma, 4096, DomainId::DRIVER_0)
+    let page = dma_alloc_coherent(dma, 4096, DomainId::DRIVER_1)
         .map_err(|_| (NvmeError::OutOfDmaMemory, None))?;
     let fatal = |e: NvmeError| !matches!(e, NvmeError::CommandFailed { .. });
 
@@ -5801,15 +5801,15 @@ const NVME_SYNC_SCRATCH_BYTES: usize = 128 * 1024;
 fn slot_scratch(slot: &InstalledController) -> Option<&'static DmaBuffer> {
     let mut g = slot.scratch.lock();
     if g.is_none() {
-        *g = dma_alloc_coherent(&slot.dma, NVME_SYNC_SCRATCH_BYTES, DomainId::DRIVER_0)
+        *g = dma_alloc_coherent(&slot.dma, NVME_SYNC_SCRATCH_BYTES, DomainId::DRIVER_1)
             .or_else(|_| {
                 dma_alloc_coherent(
                     &slot.dma,
                     narf_block::MAX_BLOCK_SIZE as usize,
-                    DomainId::DRIVER_0,
+                    DomainId::DRIVER_1,
                 )
             })
-            .or_else(|_| dma_alloc_coherent(&slot.dma, PAGE_SIZE as usize, DomainId::DRIVER_0))
+            .or_else(|_| dma_alloc_coherent(&slot.dma, PAGE_SIZE as usize, DomainId::DRIVER_1))
             .ok()
             .map(|b| &*alloc::boxed::Box::leak(alloc::boxed::Box::new(b)));
     }

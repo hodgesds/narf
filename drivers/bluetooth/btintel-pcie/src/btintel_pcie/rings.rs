@@ -296,7 +296,7 @@ impl Rings {
     ) -> Result<Self, BtPcieError> {
         #[cfg(feature = "builtin")]
         let alloc = |len| {
-            dma.alloc_coherent(len, DomainId::DRIVER_0)
+            dma.alloc_coherent(len, DomainId::DRIVER_3)
                 .map_err(|_| BtPcieError::NoMemory)
         };
         #[cfg(feature = "module")]

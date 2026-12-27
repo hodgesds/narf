@@ -340,7 +340,12 @@ impl Conversation<'_> {
             vdd.is_some() && !VDD_WORKER.swap(true, Ordering::AcqRel)
         };
         if spawn {
-            narf_scheduler::spawn(vdd_off_worker(self.display.clone()));
+            // DRIVER_2: eDP VDD-off timing on this display's AUX
+            // owner; scalar deadline state only.
+            narf_scheduler::spawn_in_domain(
+                vdd_off_worker(self.display.clone()),
+                narf_lib::id::DomainId::DRIVER_2,
+            );
         }
         Ok(settle)
     }
