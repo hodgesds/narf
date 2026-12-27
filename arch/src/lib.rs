@@ -434,6 +434,20 @@ pub unsafe fn signal_exit(code: u32) {
     unsafe { current::signal_exit(code) }
 }
 
+/// Whether this is a QEMU guest (x86_64 CPUID signature; no aarch64
+/// equivalent is claimed). QEMU-only fallbacks — the debug-exit
+/// device, the guessed S5 encoding — are gated on this.
+pub fn qemu_like() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        current::qemu_like()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 /// Disable interrupts on the current CPU. Stage 1 only — proper save/restore
 /// typestate comes with `frame/`'s IRQ context token.
 ///

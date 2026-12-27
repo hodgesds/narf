@@ -731,12 +731,23 @@ fn dispatch_sync(frame: &mut TrapFrame) {
         // the healing arm above so a demand-paged buffer isn't silently
         // zeroed.
         if let Some(rec) = narf_memory::bpf_extable::try_recover(frame.elr) {
-            // One label per program, no per-fault-site stub.
-            if !rec.zero_reg.is_none() {
-                zero_trap_frame_gpr(frame, rec.zero_reg.0);
+            // A resume PC that is not instruction-aligned would eret
+            // straight into a PC-alignment fault (ESR EC=0x22,
+            // FAR=ELR odd — the wild-PC shape seen in CI); refuse it
+            // and take the fatal path with the original frame instead.
+            if rec.resume_pc & 0b11 == 0 {
+                // One label per program, no per-fault-site stub.
+                if !rec.zero_reg.is_none() {
+                    zero_trap_frame_gpr(frame, rec.zero_reg.0);
+                }
+                frame.elr = rec.resume_pc;
+                return;
             }
-            frame.elr = rec.resume_pc;
-            return;
+            let _ = writeln!(
+                TrapWriter,
+                "aarch64: refusing misaligned BPF resume PC {:#x} from ELR {:#x}",
+                rec.resume_pc, frame.elr
+            );
         }
 
         // Domain-enforcement fault containment (#4011 S2, aarch64 parity
@@ -776,9 +787,16 @@ fn dispatch_sync(frame: &mut TrapFrame) {
         // instead of taking the fatal path. `consume` returns 0 when no probe
         // is armed, so ordinary kernel bugs still fall through to the printer.
         let recovery = narf_arch::aarch64::probe::consume(esr);
-        if recovery != 0 {
+        if recovery != 0 && recovery & 0b11 == 0 {
             frame.elr = recovery;
             return;
+        }
+        if recovery != 0 {
+            let _ = writeln!(
+                TrapWriter,
+                "aarch64: refusing misaligned probe recovery PC {recovery:#x} from ELR {:#x}",
+                frame.elr
+            );
         }
         // No entry / no armed probe — fatal, by design. A missing BPF entry is
         // a JIT bug, and resuming anyway would turn it into a corrupt register.
@@ -786,9 +804,10 @@ fn dispatch_sync(frame: &mut TrapFrame) {
 
     // The exit call at the end of a panic or of the kernel tests, with no
     // hypervisor to take it: step over it (`signal_exit` then returns).
-    if ec == EC_UNKNOWN && !from_el0 {
+    if ec == EC_UNKNOWN && !from_el0 && frame.elr & 0b11 == 0 {
         // SAFETY: the CPU has just fetched and refused this very instruction,
-        // so its address is mapped, aligned and readable at EL1.
+        // so its address is mapped, aligned and readable at EL1. The
+        // alignment check keeps a wild ELR from faulting this read.
         let insn = unsafe { (frame.elr as *const u32).read_volatile() };
         if insn == narf_arch::aarch64::SEMIHOSTING_HLT {
             frame.elr += 4;

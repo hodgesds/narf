@@ -17,9 +17,11 @@
 //! before its SMU stage): limits unknown, measurements empty, nothing
 //! faked. A live Navi31 boot calls `start` from its SMU stage instead,
 //! with the board limits and PMFW's current PPT limit, and the same node
-//! gains measurements and the writable cap. `thermal_alert`/`hw_ctf_alert`
-//! are the interrupt side, confirmed against the IRQ alone because the
-//! thermal owner that would confirm them has not landed.
+//! gains measurements and the writable cap. `thermal_alert` is the
+//! interrupt side: after Linux's 50 ms SW CTF delay it re-reads the
+//! hotspot through the SMU owner and only powers off if the reading
+//! still confirms the crossing (or cannot be read, Linux's fail-safe);
+//! `hw_ctf_alert` is a fault that already happened.
 use crate::amdgpu_dpm_level::ForcedLevel;
 use crate::amdgpu_smu_navi31 as smu;
 use crate::amdgpu_smu_navi31_telemetry::{Limits, Metrics, CRIT_HYST_MILLI};
@@ -73,11 +75,22 @@ async fn alert_delay<'a>(
     delay.await;
     lease
 }
+/// Whether a re-read hotspot confirms a software CTF, as Linux
+/// `smu_swctf_delayed_work_handler`: at or above the limit, or
+/// unreadable / out of range (fail-safe). A plausible reading below
+/// the limit refutes the IRQ — a stale or spurious crossing must not
+/// power the machine off on the interrupt alone.
+pub(crate) fn swctf_confirmed(limit_c: u16, hotspot_milli: Option<i32>) -> bool {
+    match hotspot_milli {
+        Some(milli) if (0..=150_000).contains(&milli) => milli / 1000 >= i32::from(limit_c),
+        _ => true,
+    }
+}
+
 /// The retained thermal IRQ controller captured a high-threshold event.
-/// One task per owner waits 50 ms, then orders the protection shutdown.
-/// No live sample exists yet to confirm against (no platform singleton),
-/// so the IRQ itself is the evidence: a known thermal-high IRQ is
-/// fail-safe if its confirmation cannot read the sensor.
+/// One task per owner waits 50 ms, re-reads the hotspot through the
+/// SMU owner, and orders the protection shutdown only if the reading
+/// confirms the crossing (or cannot be read).
 pub fn thermal_alert(limit: u16) {
     if limit == 0 {
         return;
@@ -95,7 +108,22 @@ pub fn thermal_alert(limit: u16) {
         if GENERATION.load(Ordering::Acquire) != generation {
             return;
         }
+        // Re-read, do not trust the IRQ alone.
+        let hotspot = read_metrics().await.ok().map(|m| m.hotspot_milli);
+        if !swctf_confirmed(limit, hotspot) {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: navi31 source=sw-ctf-irq refuted by re-read hotspot {hotspot:?} mC below limit {limit} C; not powering off"
+            );
+            return;
+        }
         if !HOT_NOTIFIED.swap(true, Ordering::AcqRel) {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: navi31 source=sw-ctf-irq confirmed by re-read hotspot {hotspot:?} mC at/above limit {limit} C (or unreadable)"
+            );
             narf_power::orderly::hw_protection_shutdown(
                 "RX 7000 GPU software critical temperature",
                 FORCED_POWEROFF_MS,

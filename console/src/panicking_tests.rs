@@ -147,17 +147,22 @@ fn smoke_panic_step_order() -> TestResult {
         ("panic dump", "console replay"),
         ("panic dump", "boot log"),
         ("console replay", "boot log"),
-        ("boot log", "hypervisor"),
         ("boot log", "restart"),
         ("restart", "end line"),
+        // The hypervisor exit is last: it must not pre-empt `panic=`.
+        ("restart", "hypervisor"),
+        ("end line", "hypervisor"),
     ] {
         match (at(first), at(then)) {
             (Some(first), Some(then)) if first < then => {}
             _ => return TestResult::Fail("the steps of a panic are in the wrong order"),
         }
     }
-    if at("end line") != Some(STEPS.len() - 1) {
-        return TestResult::Fail("the end line is not the last step");
+    if at("hypervisor") != Some(STEPS.len() - 1) {
+        return TestResult::Fail("the hypervisor exit is not the last step");
+    }
+    if !hypervisor_exit_allowed(0) || hypervisor_exit_allowed(-1) || hypervisor_exit_allowed(7) {
+        return TestResult::Fail("the hypervisor exit is not gated on panic=");
     }
     TestResult::Pass
 }

@@ -409,17 +409,15 @@ pub fn clear_fixed_event(event: u8) {
 pub fn clear_fixed_event(_event: u8) {}
 
 /// Which fixed events the SCI dispatches, from PM1 status and enable:
-/// ACPICA requires both bits (`acpi_ev_fixed_event_detect`); NARF also
-/// dispatches a latched power / sleep button or RTC status whose enable
-/// bit is clear (its boot path polls those bits without arming them all).
+/// ACPICA requires both bits (`acpi_ev_fixed_event_detect`). A status
+/// bit latched while its enable was clear — firmware leftovers from
+/// before the SCI was wired, a press in legacy mode — is stale, not
+/// a press: dispatching it manufactures a power-button event (and
+/// the power-off that follows) out of nothing.
 pub fn fixed_events_fired(status: u16, enable: u16) -> u8 {
     let mut fired = 0;
     for (event, (sts, en)) in (0u8..).zip(FIXED_EVENT_BITS) {
-        let platform = matches!(
-            event,
-            ACPI_EVENT_POWER_BUTTON | ACPI_EVENT_SLEEP_BUTTON | ACPI_EVENT_RTC
-        );
-        if status & sts != 0 && (platform || enable & en != 0) {
+        if status & sts != 0 && enable & en != 0 {
             fired |= 1 << event;
         }
     }
@@ -448,9 +446,16 @@ pub fn fixed_event_detect_irq() -> FixedEventPass {
     if status == 0 {
         return FixedEventPass::default();
     }
-    let fired = fixed_events_fired(status, pm1_enable_read());
+    let enable = pm1_enable_read();
+    let fired = fixed_events_fired(status, enable);
     let mut pass = FixedEventPass::default();
     for (event, (sts, en)) in (0u8..).zip(FIXED_EVENT_BITS) {
+        if status & sts != 0 && enable & en == 0 {
+            // Stale latch: clear it so arming the enable later cannot
+            // replay it as a fresh event (ACPICA clears fixed status
+            // on initialize and on enable for the same reason).
+            super::pm1_status_clear(sts);
+        }
         if fired & (1 << event) == 0 {
             continue;
         }
@@ -494,12 +499,14 @@ fn smoke_acpi_event_counters() -> narf_kernel_test::TestResult {
     {
         return TestResult::Fail("GPE count differs from acpi_ev_gpe_initialize");
     }
-    // Buttons and RTC fire on status alone; the timer and global lock
-    // need their enable bit too.
+    // No event fires on status alone: a stale PWRBTN latch with its
+    // enable clear must not manufacture a press.
     let all = FIXED_EVENT_BITS.iter().fold(0, |a, (s, _)| a | s);
-    if fixed_events_fired(all, 0) != 0b11100
-        || fixed_events_fired(all, PM1_EN_TMR | PM1_EN_GBL) != 0b11111
-        || fixed_events_fired(PM1_STS_GBL, 0) != 0
+    let all_en = FIXED_EVENT_BITS.iter().fold(0, |a, (_, e)| a | e);
+    if fixed_events_fired(all, 0) != 0
+        || fixed_events_fired(all, all_en) != 0b11111
+        || fixed_events_fired(PM1_STS_PWRBTN, 0) != 0
+        || fixed_events_fired(PM1_STS_PWRBTN, PM1_EN_PWRBTN) != 1 << ACPI_EVENT_POWER_BUTTON
     {
         return TestResult::Fail("fixed-event detection rules");
     }
