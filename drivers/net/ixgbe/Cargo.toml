@@ -24,7 +24,7 @@ builtin = [
     "dep:narf-filesystem", "dep:narf-memory", "dep:narf-net", "dep:narf-power",
     "dep:narf-scheduler", "dep:narf-time",
 ]
-module = []
+module = ["dep:narf-module-rt"]
 # Built-in only: leave the 82599/X540 ids (the set `ixgbe.ko` binds) unclaimed
 # so an early-loaded module owns them, and keep claiming X550/X550EM/E610,
 # which only the built-in driver supports.
@@ -51,6 +51,8 @@ narf-power        = { path = "../../../power", optional = true }
 narf-scheduler    = { path = "../../../scheduler", optional = true }
 narf-filesystem   = { path = "../../../filesystem", optional = true }
 narf-time         = { path = "../../../time", optional = true }
+# The module build's heap (`#[global_allocator]` over `narf_kmalloc`).
+narf-module-rt    = { path = "../../../modules/rt", optional = true }
 
 [lints]
 workspace = true

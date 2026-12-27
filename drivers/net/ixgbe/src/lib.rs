@@ -20,15 +20,17 @@
 
 use narf_driver_macros::narf_driver;
 
-// Built-in only: the loadable module is allocator-free (no
-// `narf-module-rt`, no `#[global_allocator]`), so linking `alloc`
-// into the `module` build fails with "no global memory allocator
-// found but one is required". The shared hardware files' one
-// `alloc` use (`link::run_sync`'s boxed future) is already
-// `#[cfg(feature = "builtin")]`, with a locally pinned future for
-// the module build.
-#[cfg(feature = "builtin")]
 extern crate alloc;
+
+// The module build's `#[global_allocator]` is `narf-module-rt`'s
+// `heap::KernelHeap` over the ambient `narf_kmalloc`/`narf_kfree`
+// KABI exports (the aqc1xx pattern), so `alloc` works in the `.ko`
+// exactly as built in — notably `link::run_sync`'s boxed future,
+// which keeps the reset/link state machine off the caller's stack
+// in both builds. Nothing else in the module build names the rt
+// crate yet, so anchor the dependency explicitly.
+#[cfg(feature = "module")]
+use narf_module_rt as _;
 
 #[cfg(feature = "builtin")]
 pub use narf_drivers_net_core::*;
