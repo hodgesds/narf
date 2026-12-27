@@ -28,10 +28,20 @@
 //! pages at all), and the remaining services with only the caller's
 //! rights, so objects they allocate for the caller (fd reservations,
 //! pins, sync files) are not charged to — or keyed for — the
-//! instance. Two methods stay in the instance domain because they
-//! invoke a driver-supplied closure (`install_sync_file`'s report,
-//! `restart_on`'s hint factory): that closure is handler code and
-//! may touch instance state.
+//! instance. Services whose argument is instance memory (an
+//! `Arc<dyn FileOps>` being installed, a fence vector) cross with
+//! the instance key unioned, like copies, so the service can touch
+//! the argument while allocating caller objects in the caller's
+//! domain. Driver-supplied closures (`install_sync_file`'s report,
+//! `restart_on`'s hint factory) re-enter the instance domain
+//! inside the crossing: the closure is handler code and may touch
+//! instance state, but the fd reservation / restart record around
+//! it is caller state. Objects handed back to the handler that
+//! later run caller code (`ReservedFd`, the restart hint future)
+//! are wrapped so their install/poll/drop cross correctly, and
+//! the ioctl future itself is dropped inside the instance domain:
+//! its state was allocated there, so dropping it in the caller's
+//! rights would fault on PKS/MTE hardware after every ioctl.
 //!
 //! Declaring a domain is an audit, as in
 //! `docs/BUILTIN_DOMAIN_SCOPING.md`: the handler must not touch
@@ -189,6 +199,58 @@ impl ScopedIoctlContext<'_> {
         let _crossing = CrossingScope::enter(self.caller, None);
         f(self.inner)
     }
+
+    /// Caller service whose argument is instance memory (an
+    /// installed file's `Arc` header, a fence vector): caller
+    /// domain for allocation/charging, instance key unioned so
+    /// the service may touch the argument.
+    fn service_instance<T>(&self, f: impl FnOnce(&dyn IoctlContext) -> T) -> T {
+        let _crossing = CrossingScope::enter(self.caller, Some(self.instance));
+        f(self.inner)
+    }
+}
+
+/// A caller-domain [`ReservedFd`] seen from the handler. Its
+/// reservation lives in the caller's fd table, so `install` and
+/// drop cross back (with the instance key unioned for the file
+/// being installed); without this, installing from the instance
+/// domain charges fd-table growth to the instance and can leave
+/// an instance-keyed table buffer the caller later faults on.
+struct ScopedReservedFd {
+    inner: Option<Box<dyn ReservedFd>>,
+    caller: DomainId,
+    instance: DomainId,
+}
+
+impl core::fmt::Debug for ScopedReservedFd {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ScopedReservedFd").finish_non_exhaustive()
+    }
+}
+
+impl ReservedFd for ScopedReservedFd {
+    fn fd(&self) -> i32 {
+        let _crossing = CrossingScope::enter(self.caller, None);
+        self.inner.as_ref().expect("reservation present").fd()
+    }
+    fn install(
+        mut self: Box<Self>,
+        file: Arc<dyn FileOps>,
+        status_flags: u32,
+    ) -> Result<i32, FsError> {
+        let inner = self.inner.take().expect("reservation present");
+        let _crossing = CrossingScope::enter(self.caller, Some(self.instance));
+        inner.install(file, status_flags)
+    }
+}
+
+impl Drop for ScopedReservedFd {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            let _crossing = CrossingScope::enter(self.caller, Some(self.instance));
+            drop(inner);
+        }
+    }
 }
 
 impl IoctlContext for ScopedIoctlContext<'_> {
@@ -272,10 +334,15 @@ impl IoctlContext for ScopedIoctlContext<'_> {
         self.service(|inner| inner.process_id())
     }
     fn install_file(&self, file: Arc<dyn FileOps>, cloexec: bool) -> Result<i32, FsError> {
-        self.service(|inner| inner.install_file(file, cloexec))
+        self.service_instance(|inner| inner.install_file(file, cloexec))
     }
     fn reserve_fd(&self, cloexec: bool) -> Result<Box<dyn ReservedFd>, FsError> {
-        self.service(|inner| inner.reserve_fd(cloexec))
+        let inner = self.service(|inner| inner.reserve_fd(cloexec))?;
+        Ok(Box::new(ScopedReservedFd {
+            inner: Some(inner),
+            caller: self.caller,
+            instance: self.instance,
+        }))
     }
     fn install_file_flags(
         &self,
@@ -283,7 +350,7 @@ impl IoctlContext for ScopedIoctlContext<'_> {
         cloexec: bool,
         status_flags: u32,
     ) -> Result<i32, FsError> {
-        self.service(|inner| inner.install_file_flags(file, cloexec, status_flags))
+        self.service_instance(|inner| inner.install_file_flags(file, cloexec, status_flags))
     }
     fn sync_file_fences(&self, fd: i32) -> Option<Vec<Arc<dyn DrmFence>>> {
         self.service(|inner| inner.sync_file_fences(fd))
@@ -293,10 +360,16 @@ impl IoctlContext for ScopedIoctlContext<'_> {
         fences: Vec<Arc<dyn DrmFence>>,
         report: &mut dyn FnMut(i32) -> Result<(), FsError>,
     ) -> Result<i32, InstallFdError> {
-        // `report` is handler code (it copies the reserved number
-        // through an instance buffer), so this stays in the
-        // instance domain; see the module docs.
-        self.inner.install_sync_file(fences, report)
+        // The reservation and the sync file are caller objects;
+        // only `report` is handler code. Cross for the service
+        // (instance key unioned for the fence vector), re-enter
+        // the instance domain for the report closure.
+        let instance = self.instance;
+        let mut report = |fd: i32| {
+            let _scope = narf_scheduler::domain_scope::BuiltinDomainScope::enter(instance);
+            report(fd)
+        };
+        self.service_instance(|inner| inner.install_sync_file(fences, &mut report))
     }
     fn restart_after(&self, repoll_ns: u64) -> bool {
         self.service(|inner| inner.restart_after(repoll_ns))
@@ -306,26 +379,79 @@ impl IoctlContext for ScopedIoctlContext<'_> {
         repoll_ns: u64,
         make_hint: &mut dyn FnMut() -> Option<FsFuture<'static, bool>>,
     ) -> bool {
-        // `make_hint` is handler code; stays, as above.
-        self.inner.restart_on(repoll_ns, make_hint)
+        // The restart record is caller state and the hint is
+        // later polled/dropped by the syscall layer in the
+        // caller's domain, so cross for the service, create the
+        // hint in the instance domain, and wrap it so its poll
+        // and drop re-enter there.
+        let instance = self.instance;
+        let mut make_hint = || {
+            let hint = {
+                let _scope = narf_scheduler::domain_scope::BuiltinDomainScope::enter(instance);
+                make_hint()
+            }?;
+            Some(Box::pin(ScopedFuture {
+                domain: instance,
+                inner: Some(hint),
+            }) as FsFuture<'static, bool>)
+        };
+        self.service(|inner| inner.restart_on(repoll_ns, &mut make_hint))
     }
 }
 
-/// An ioctl future that re-enters the instance domain around every
-/// poll. Owns the boxed [`ScopedIoctlContext`] the inner future
-/// borrows; the box's pointee never moves, and field order drops
-/// the inner future before the context it borrows.
-struct ScopedIoctlFuture<'a> {
+/// A future that re-enters the instance domain around every poll
+/// and around its drop. The inner future's state was allocated in
+/// the instance domain (the handler prologue ran there), so
+/// dropping it under the caller's rights — completion, timeout or
+/// cancellation in the syscall layer — would touch instance-keyed
+/// memory with the instance key denied.
+struct ScopedFuture<'a, T> {
     domain: DomainId,
-    inner: FsFuture<'a, u64>,
+    inner: Option<FsFuture<'a, T>>,
+}
+
+impl<T> core::fmt::Debug for ScopedFuture<'_, T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ScopedFuture")
+            .field("domain", &self.domain)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T> Future for ScopedFuture<'_, T> {
+    type Output = Result<T, FsError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let _scope = narf_scheduler::domain_scope::BuiltinDomainScope::enter(self.domain);
+        self.inner
+            .as_mut()
+            .expect("scoped future polled after drop")
+            .as_mut()
+            .poll(cx)
+    }
+}
+
+impl<T> Drop for ScopedFuture<'_, T> {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            let _scope = narf_scheduler::domain_scope::BuiltinDomainScope::enter(self.domain);
+            drop(inner);
+        }
+    }
+}
+
+/// An ioctl future: [`ScopedFuture`] plus ownership of the boxed
+/// [`ScopedIoctlContext`] the inner future borrows. The box's
+/// pointee never moves; the inner future is dropped (in the
+/// instance domain) before the context it borrows.
+struct ScopedIoctlFuture<'a> {
+    inner: ScopedFuture<'a, u64>,
     _context: Box<ScopedIoctlContext<'a>>,
 }
 
 impl core::fmt::Debug for ScopedIoctlFuture<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("ScopedIoctlFuture")
-            .field("domain", &self.domain)
-            .finish_non_exhaustive()
+        f.debug_struct("ScopedIoctlFuture").finish_non_exhaustive()
     }
 }
 
@@ -333,9 +459,16 @@ impl Future for ScopedIoctlFuture<'_> {
     type Output = Result<u64, FsError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let _scope = narf_scheduler::domain_scope::BuiltinDomainScope::enter(self.domain);
-        self.inner.as_mut().poll(cx)
+        // SAFETY: `inner` is structurally pinned with `self`.
+        unsafe { self.as_mut().map_unchecked_mut(|this| &mut this.inner) }.poll(cx)
     }
+}
+
+/// A declared domain must name a hardware key. Anything else is a
+/// driver bug; refuse the ioctl rather than shift past the key
+/// space or silently run unscoped.
+fn valid_instance(instance: DomainId) -> bool {
+    instance.raw() < 16
 }
 
 /// Run one ioctl dispatch in `instance`'s domain. `make` is the
@@ -351,6 +484,9 @@ pub fn scope_ioctl<'a>(
     context: &'a dyn IoctlContext,
     make: impl FnOnce(&'a dyn IoctlContext) -> FsFuture<'a, u64>,
 ) -> FsFuture<'a, u64> {
+    if !valid_instance(instance) {
+        return Box::pin(async { Err(FsError::InvalidData) });
+    }
     if instance == DomainId::FRAME || narf_arch::current_domain_byte() == instance.raw() {
         return make(context);
     }
@@ -374,9 +510,36 @@ pub fn scope_ioctl<'a>(
         make(context_ref)
     };
     Box::pin(ScopedIoctlFuture {
-        domain: instance,
-        inner,
+        inner: ScopedFuture {
+            domain: instance,
+            inner: Some(inner),
+        },
         _context: context,
+    })
+}
+
+/// [`scope_ioctl`] for the fixed-image transport
+/// (`ioctl_async`): no context to cross, but the handler prologue,
+/// polls and drop still belong to the instance domain. Without
+/// this, a declared device reachable through the async transport
+/// would run in the caller's domain — a dispatch bypass.
+pub fn scope_ioctl_async<'a, T: 'a>(
+    instance: DomainId,
+    make: impl FnOnce() -> FsFuture<'a, T>,
+) -> FsFuture<'a, T> {
+    if !valid_instance(instance) {
+        return Box::pin(async { Err(FsError::InvalidData) });
+    }
+    if instance == DomainId::FRAME || narf_arch::current_domain_byte() == instance.raw() {
+        return make();
+    }
+    let inner = {
+        let _scope = narf_scheduler::domain_scope::BuiltinDomainScope::enter(instance);
+        make()
+    };
+    Box::pin(ScopedFuture {
+        domain: instance,
+        inner: Some(inner),
     })
 }
 
@@ -404,6 +567,47 @@ mod tests {
         }
         fn nonblocking(&self) -> bool {
             false
+        }
+        fn install_sync_file(
+            &self,
+            _fences: Vec<Arc<dyn DrmFence>>,
+            report: &mut dyn FnMut(i32) -> Result<(), FsError>,
+        ) -> Result<i32, InstallFdError> {
+            self.0.store(
+                u64::from(narf_arch::current_domain_byte()),
+                Ordering::Release,
+            );
+            report(9).map_err(InstallFdError::Report)?;
+            Ok(9)
+        }
+        fn restart_on(
+            &self,
+            _repoll_ns: u64,
+            make_hint: &mut dyn FnMut() -> Option<FsFuture<'static, bool>>,
+        ) -> bool {
+            self.0.store(
+                u64::from(narf_arch::current_domain_byte()),
+                Ordering::Release,
+            );
+            // Poll and drop the hint here, in the caller's domain,
+            // as the syscall layer does after the ioctl returns.
+            if let Some(mut hint) = make_hint() {
+                let mut cx = Context::from_waker(Waker::noop());
+                let _ = hint.as_mut().poll(&mut cx);
+                drop(hint);
+            }
+            true
+        }
+    }
+
+    /// Records the domain its drop runs in.
+    struct DropRecorder(Arc<AtomicU64>);
+    impl Drop for DropRecorder {
+        fn drop(&mut self) {
+            self.0.store(
+                u64::from(narf_arch::current_domain_byte()),
+                Ordering::Release,
+            );
         }
     }
 
@@ -463,6 +667,77 @@ mod tests {
         }
         if narf_arch::current_domain_byte() != DomainId::USERSPACE_K.raw() {
             return TestResult::Fail("instance scope leaked past completion");
+        }
+        drop(future);
+        // The future's state is instance-allocated: its drop must
+        // run in the instance domain, not the caller's.
+        let drop_domain = Arc::new(AtomicU64::new(u64::MAX));
+        let seen_drop = drop_domain.clone();
+        let future = scope_ioctl(DomainId::DRIVER_2, &context, move |_| {
+            let recorder = DropRecorder(seen_drop);
+            Box::pin(async move {
+                let _recorder = recorder;
+                Ok(0)
+            })
+        });
+        drop(future);
+        if drop_domain.load(Ordering::Acquire) != u64::from(DomainId::DRIVER_2.raw()) {
+            return TestResult::Fail("ioctl future dropped outside the instance domain");
+        }
+        // install_sync_file: service in the caller domain, report
+        // closure in the instance domain.
+        let report_domain = Arc::new(AtomicU64::new(u64::MAX));
+        let seen_report = report_domain.clone();
+        let mut future = scope_ioctl(DomainId::DRIVER_2, &context, move |context| {
+            Box::pin(async move {
+                let mut report = |_fd: i32| {
+                    seen_report.store(
+                        u64::from(narf_arch::current_domain_byte()),
+                        Ordering::Release,
+                    );
+                    Ok(())
+                };
+                context
+                    .install_sync_file(Vec::new(), &mut report)
+                    .map_err(|_| FsError::Unsupported)?;
+                // restart_on: record in the caller domain; the
+                // hint is created, polled and dropped across the
+                // seam (its poll/drop re-enter the instance).
+                let hint_domain = Arc::new(AtomicU64::new(u64::MAX));
+                let seen_hint = hint_domain.clone();
+                let hint_drop = Arc::new(AtomicU64::new(u64::MAX));
+                let seen_hint_drop = hint_drop.clone();
+                let mut make_hint = move || {
+                    let seen_hint = seen_hint.clone();
+                    let recorder = DropRecorder(seen_hint_drop.clone());
+                    Some(Box::pin(async move {
+                        let _recorder = recorder;
+                        seen_hint.store(
+                            u64::from(narf_arch::current_domain_byte()),
+                            Ordering::Release,
+                        );
+                        Ok(true)
+                    }) as FsFuture<'static, bool>)
+                };
+                if !context.restart_on(1, &mut make_hint) {
+                    return Err(FsError::Unsupported);
+                }
+                if hint_domain.load(Ordering::Acquire) != u64::from(DomainId::DRIVER_2.raw())
+                    || hint_drop.load(Ordering::Acquire) != u64::from(DomainId::DRIVER_2.raw())
+                {
+                    return Err(FsError::Unsupported);
+                }
+                Ok(0)
+            })
+        });
+        if future.as_mut().poll(&mut cx) != Poll::Ready(Ok(0)) {
+            return TestResult::Fail("sync-file/restart crossing failed");
+        }
+        if copy_domain.load(Ordering::Acquire) != u64::from(DomainId::USERSPACE_K.raw()) {
+            return TestResult::Fail("caller service did not cross back to the caller domain");
+        }
+        if report_domain.load(Ordering::Acquire) != u64::from(DomainId::DRIVER_2.raw()) {
+            return TestResult::Fail("report closure did not run in the instance domain");
         }
         drop(future);
         drop(_caller);

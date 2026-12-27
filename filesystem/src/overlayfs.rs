@@ -3635,7 +3635,7 @@ impl FileOps for OverlayFile {
     ) -> FsFuture<'a, FsIoctlReply> {
         Box::pin(async move {
             self.ioctl_file()?
-                .ioctl_async(cmd, arg, input, out_size)
+                .ioctl_async_scoped(cmd, arg, input, out_size)
                 .await
         })
     }

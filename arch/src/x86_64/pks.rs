@@ -362,7 +362,11 @@ pub const fn pkrs_for_union(allow_mask: u16, stack_domain: Option<u8>) -> u64 {
 /// relax.
 ///
 /// # Safety
-/// CR4.PKS must be enabled.
+/// CR4.PKS must be enabled. `allow_mask` must name only keys the
+/// caller already holds rights to plus the one buffer key the
+/// crossing exists for; this primitive must never be used to
+/// widen into a domain the caller could not otherwise enter
+/// (KEYS/CAPS/BPF in particular).
 #[inline]
 pub unsafe fn enter_union(allow_mask: u16) -> SavedPkrs {
     // SAFETY: CR4.PKS is on.

@@ -4342,7 +4342,7 @@ impl narf_filesystem::FileOps for DirFdFile {
         input: &'a [u8],
         out_size: usize,
     ) -> narf_filesystem::FsFuture<'a, narf_filesystem::FsIoctlReply> {
-        self.dir.ioctl_async(cmd, arg, input, out_size)
+        self.dir.ioctl_async_scoped(cmd, arg, input, out_size)
     }
     fn ioctl_domain(&self) -> narf_lib::id::DomainId {
         self.dir.ioctl_domain()
@@ -4544,7 +4544,7 @@ impl narf_filesystem::FileOps for CurrentTtyFile {
         input: &'a [u8],
         out_size: usize,
     ) -> narf_filesystem::FsFuture<'a, narf_filesystem::FsIoctlReply> {
-        self.inner.ioctl_async(cmd, arg, input, out_size)
+        self.inner.ioctl_async_scoped(cmd, arg, input, out_size)
     }
 
     fn flush<'a>(&'a self, lock_owner: u64) -> narf_filesystem::FsFuture<'a, ()> {
