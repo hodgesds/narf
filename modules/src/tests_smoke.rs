@@ -2663,7 +2663,7 @@ fn smoke_aarch64_domain_fault_contained_by_trampoline() -> TestResult {
         load_plain(tagged)
     });
     crate::domain::exit(scope);
-    if !matches!(ok, Ok(_)) {
+    if ok.is_err() {
         // SAFETY: from `domain_heap::alloc` with this layout.
         unsafe { domain_heap::free(p, layout) };
         return TestResult::Fail("guarded tagged load did not return");
