@@ -19,7 +19,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 /// (space, address, write, attribute, access length, first 4 bytes in).
 type Call = (RegionSpace, u64, bool, u8, u8, [u8; 4]);
 
-static CALLS: IrqSafeSpinLock<Vec<Call>> = IrqSafeSpinLock::new(Vec::new());
+static CALLS: SharedRegistryLock<Vec<Call>> = SharedRegistryLock::new(Vec::new());
 
 fn record(region: &OpRegionInfo, access: SerialAccess, buffer: &mut [u8]) {
     let mut head = [0u8; 4];

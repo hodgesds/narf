@@ -14,19 +14,19 @@
 use crate::shared::{try_shared_vec_of, SharedString, SharedVec};
 use crate::{AmlError, NameValue, Value};
 use alloc::sync::{Arc, Weak};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_memory::SharedAlloc;
 
 // Interpreter objects escape the ACPI domain (live namespace
 // values, package elements, references held by callers), so
 // their descriptors and payloads allocate on the shared seam,
 // never ACPI-tagged. See `crate::shared`.
-pub(super) type Slot = Arc<IrqSafeSpinLock<Object>, SharedAlloc>;
-pub(super) type Bytes = Arc<IrqSafeSpinLock<SharedVec<u8>>, SharedAlloc>;
-type Elements = Arc<IrqSafeSpinLock<SharedVec<Object>>, SharedAlloc>;
+pub(super) type Slot = Arc<SharedRegistryLock<Object>, SharedAlloc>;
+pub(super) type Bytes = Arc<SharedRegistryLock<SharedVec<u8>>, SharedAlloc>;
+type Elements = Arc<SharedRegistryLock<SharedVec<Object>>, SharedAlloc>;
 // Serialize package edge admission with insertion, including stores into
 // different packages on different CPUs. No evaluation/region IO occurs here.
-static PACKAGE_STORE_GATE: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
+static PACKAGE_STORE_GATE: SharedRegistryLock<()> = SharedRegistryLock::new(());
 
 #[derive(Clone, Debug)]
 pub(crate) enum Object {
@@ -40,7 +40,7 @@ pub(crate) enum Object {
 
 #[derive(Clone, Debug)]
 pub(crate) enum Reference {
-    Slot(Weak<IrqSafeSpinLock<Object>, SharedAlloc>),
+    Slot(Weak<SharedRegistryLock<Object>, SharedAlloc>),
     Named(SharedString),
     Byte(Bytes, usize),
     Element(Elements, usize),
@@ -48,19 +48,19 @@ pub(crate) enum Reference {
 
 impl Object {
     pub(super) fn buffer(bytes: SharedVec<u8>) -> Self {
-        Self::Buffer(Arc::new_in(IrqSafeSpinLock::new(bytes), SharedAlloc))
+        Self::Buffer(Arc::new_in(SharedRegistryLock::new(bytes), SharedAlloc))
     }
     pub(super) fn string(string: SharedString) -> Self {
         Self::String(Arc::new_in(
-            IrqSafeSpinLock::new(string.into_bytes()),
+            SharedRegistryLock::new(string.into_bytes()),
             SharedAlloc,
         ))
     }
     pub(super) fn package(values: SharedVec<Self>) -> Self {
-        Self::Package(Arc::new_in(IrqSafeSpinLock::new(values), SharedAlloc))
+        Self::Package(Arc::new_in(SharedRegistryLock::new(values), SharedAlloc))
     }
     pub(super) fn slot(value: Self) -> Slot {
-        Arc::new_in(IrqSafeSpinLock::new(value), SharedAlloc)
+        Arc::new_in(SharedRegistryLock::new(value), SharedAlloc)
     }
     pub(super) fn from_value(value: Value) -> Result<Self, AmlError> {
         Self::from_value_at(value, 0)
@@ -163,7 +163,7 @@ impl Object {
             Self::Uninitialized => Self::Uninitialized,
             Self::Integer(value) => Self::Integer(*value),
             Self::String(bytes) => Self::String(Arc::new_in(
-                IrqSafeSpinLock::new(bytes.lock().clone()),
+                SharedRegistryLock::new(bytes.lock().clone()),
                 SharedAlloc,
             )),
             Self::Buffer(bytes) => Self::buffer(bytes.lock().clone()),

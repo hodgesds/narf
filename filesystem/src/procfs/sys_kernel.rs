@@ -5,7 +5,7 @@
 //! `/proc/sys/kernel/*` sysctl table — Linux-compatible kernel tunables.
 //!
 //! Every key is registered at boot via `register_all()`. Writable keys
-//! store their values in `IrqSafeSpinLock`-guarded statics; read-only
+//! store their values in `SharedRegistryLock`-guarded statics; read-only
 //! stubs return fixed strings.
 //!
 //! Linux ref: `kernel/sysctl.c` — the `kern_table[]` array. Values
@@ -29,7 +29,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_observability::watchdog::{LockupKnob, LOCKUP_CONFIG};
 
 use super::sys::{register_sysctl, SysctlEntry};
@@ -38,18 +38,18 @@ use crate::FsError;
 // ── Writable state storage ───────────────────────────────────────
 //
 // Each writable key gets its own static so reads and writes don't
-// contend on a single lock.  String fields use IrqSafeSpinLock<String>;
+// contend on a single lock.  String fields use SharedRegistryLock<String>;
 // numeric fields use atomics where possible.
 
-static HOSTNAME: IrqSafeSpinLock<String> = IrqSafeSpinLock::new(String::new());
-static DOMAINNAME: IrqSafeSpinLock<String> = IrqSafeSpinLock::new(String::new());
-static PRINTK_DEVKMSG: IrqSafeSpinLock<String> = IrqSafeSpinLock::new(String::new());
-static CORE_PATTERN: IrqSafeSpinLock<String> = IrqSafeSpinLock::new(String::new());
+static HOSTNAME: SharedRegistryLock<String> = SharedRegistryLock::new(String::new());
+static DOMAINNAME: SharedRegistryLock<String> = SharedRegistryLock::new(String::new());
+static PRINTK_DEVKMSG: SharedRegistryLock<String> = SharedRegistryLock::new(String::new());
+static CORE_PATTERN: SharedRegistryLock<String> = SharedRegistryLock::new(String::new());
 
 static CORE_USES_PID: AtomicI32 = AtomicI32::new(0);
 /// `kernel.poweroff_cmd` (`kernel/reboot.c::poweroff_cmd`); `None` until
 /// first written = [`DEFAULT_POWEROFF_CMD`].
-static POWEROFF_CMD: IrqSafeSpinLock<Option<String>> = IrqSafeSpinLock::new(None);
+static POWEROFF_CMD: SharedRegistryLock<Option<String>> = SharedRegistryLock::new(None);
 static CORE_PIPE_LIMIT: AtomicU32 = AtomicU32::new(0);
 
 static PID_MAX: AtomicU32 = AtomicU32::new(32768);
@@ -75,7 +75,7 @@ static PERF_EVENT_MLOCK_KB: AtomicI32 = AtomicI32::new(PERF_EVENT_MLOCK_KB_DEFAU
 
 // ── boot_id — generated once, then fixed ────────────────────────
 
-static BOOT_ID: IrqSafeSpinLock<String> = IrqSafeSpinLock::new(String::new());
+static BOOT_ID: SharedRegistryLock<String> = SharedRegistryLock::new(String::new());
 
 /// Format 16 bytes as an RFC-4122-shaped UUID string.
 /// Version bits (4) and variant bits (2) are set in the standard
@@ -749,7 +749,7 @@ struct PerfCallchain {
 }
 
 /// `callchain_mutex` and what it guards.
-static PERF_CALLCHAIN: IrqSafeSpinLock<PerfCallchain> = IrqSafeSpinLock::new(PerfCallchain {
+static PERF_CALLCHAIN: SharedRegistryLock<PerfCallchain> = SharedRegistryLock::new(PerfCallchain {
     events: 0,
     max_stack: PERF_EVENT_MAX_STACK_DEFAULT,
     max_contexts: PERF_EVENT_MAX_CONTEXTS_DEFAULT,

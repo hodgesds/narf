@@ -33,7 +33,7 @@ use narf_block::{
     encrypted::EncryptedBlockDevice,
     registry::{BlockDeviceSync, BlockIoError},
 };
-use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
+use narf_lib::{mutex::SharedMutex, sync::SharedRegistryLock};
 
 mod control;
 mod live;
@@ -69,17 +69,18 @@ pub const BOOT_ACTIVATION_COOKIE: u32 =
 
 // Serialize mutations across user copies and block/sysfs publication without
 // holding an IRQ-masking lock across allocation, callbacks, or backing I/O.
-static CONTROL: Mutex<()> = Mutex::new(());
-static DEVICES: IrqSafeSpinLock<Vec<Arc<Mapping>>> = IrqSafeSpinLock::new(Vec::new());
+static CONTROL: SharedMutex<()> = SharedMutex::new(());
+static DEVICES: SharedRegistryLock<Vec<Arc<Mapping>>> = SharedRegistryLock::new(Vec::new());
 /// `dm-<minor>` for every minor ever used.
-static NAMES: IrqSafeSpinLock<BTreeMap<u32, &'static str>> = IrqSafeSpinLock::new(BTreeMap::new());
+static NAMES: SharedRegistryLock<BTreeMap<u32, &'static str>> =
+    SharedRegistryLock::new(BTreeMap::new());
 /// Registry name of the mapping [`activate_boot_root`] published, while listed.
-static BOOT_ROOT: IrqSafeSpinLock<Option<&'static str>> = IrqSafeSpinLock::new(None);
+static BOOT_ROOT: SharedRegistryLock<Option<&'static str>> = SharedRegistryLock::new(None);
 /// Symlinks udev created in `/dev/mapper` (its `mapper/$env{DM_NAME}` link,
 /// written as a temporary name renamed into place). They shadow the
 /// synthesized link of the same name and are dropped with their mapping.
-static MAPPER_LINKS: IrqSafeSpinLock<crate::devfs::DynamicMap> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static MAPPER_LINKS: SharedRegistryLock<crate::devfs::DynamicMap> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 struct Metadata {
     name: String,
@@ -113,11 +114,11 @@ struct Mapping {
     // Keeping the registry's guard makes held opens/mounts countable. The
     // live adapter has no reference back to Mapping, so this is not a cycle.
     guarded: Arc<dyn BlockDeviceSync>,
-    metadata: IrqSafeSpinLock<Metadata>,
+    metadata: SharedRegistryLock<Metadata>,
     /// Held over a suspension or resume (`md->suspend_lock`), whose waits
     /// must not hold up the other mappings: the I/O waited for may itself
     /// wait for one of them to resume. Taken before [`CONTROL`].
-    suspending: Mutex<()>,
+    suspending: SharedMutex<()>,
     /// DM_COOKIE of the resume uevent still to be emitted (0: none). Set only
     /// by [`activate_boot_root`]; sysfs takes it after the mapping's ADD.
     activation_cookie: AtomicU32,
@@ -271,7 +272,7 @@ fn publish(
         minor,
         live,
         guarded,
-        metadata: IrqSafeSpinLock::new(Metadata {
+        metadata: SharedRegistryLock::new(Metadata {
             name,
             uuid,
             inactive: None,
@@ -279,7 +280,7 @@ fn publish(
             announced: false,
             deferred_remove: false,
         }),
-        suspending: Mutex::new(()),
+        suspending: SharedMutex::new(()),
         activation_cookie: AtomicU32::new(0),
     });
     DEVICES.lock().push(map.clone());

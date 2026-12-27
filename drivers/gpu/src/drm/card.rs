@@ -662,8 +662,8 @@ impl Drop for DrmEventWaitRegistration {
 /// log knows only its tickets, so it asks each file which ticket its front
 /// event waits for. Entries are added and removed in task context only, so a
 /// completion never drops one.
-static EVENT_WAITS: narf_lib::sync::IrqSafeSpinLock<Vec<Arc<DrmEventWait>>> =
-    narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+static EVENT_WAITS: narf_lib::sync::SharedRegistryLock<Vec<Arc<DrmEventWait>>> =
+    narf_lib::sync::SharedRegistryLock::new(Vec::new());
 
 /// Wake every file whose front event waits for a flip of `display` with a
 /// ticket up to `upto`. [`FlipLog::complete`] calls it under that display's
@@ -1020,14 +1020,14 @@ pub(crate) struct DrmEventQueueFull;
 #[cfg(feature = "intel")]
 #[derive(Debug)]
 pub(crate) struct FlipEventReservation {
-    queue: Arc<narf_lib::sync::IrqSafeSpinLock<DrmEventQueue>>,
+    queue: Arc<narf_lib::sync::SharedRegistryLock<DrmEventQueue>>,
     pending: bool,
 }
 
 #[cfg(feature = "intel")]
 impl FlipEventReservation {
     pub(crate) fn reserve(
-        queue: &Arc<narf_lib::sync::IrqSafeSpinLock<DrmEventQueue>>,
+        queue: &Arc<narf_lib::sync::SharedRegistryLock<DrmEventQueue>>,
     ) -> Result<Self, DrmEventQueueFull> {
         {
             let mut events = queue.lock();
@@ -1247,11 +1247,11 @@ impl FlipLog {
 const FLIP_DISPLAYS: usize = 4;
 
 /// Hardware flips of the native displays, one log per display (pipe).
-pub static FLIPS: [narf_lib::sync::IrqSafeSpinLock<FlipLog>; FLIP_DISPLAYS] = [
-    narf_lib::sync::IrqSafeSpinLock::new(FlipLog::for_display(0)),
-    narf_lib::sync::IrqSafeSpinLock::new(FlipLog::for_display(1)),
-    narf_lib::sync::IrqSafeSpinLock::new(FlipLog::for_display(2)),
-    narf_lib::sync::IrqSafeSpinLock::new(FlipLog::for_display(3)),
+pub static FLIPS: [narf_lib::sync::SharedRegistryLock<FlipLog>; FLIP_DISPLAYS] = [
+    narf_lib::sync::SharedRegistryLock::new(FlipLog::for_display(0)),
+    narf_lib::sync::SharedRegistryLock::new(FlipLog::for_display(1)),
+    narf_lib::sync::SharedRegistryLock::new(FlipLog::for_display(2)),
+    narf_lib::sync::SharedRegistryLock::new(FlipLog::for_display(3)),
 ];
 
 /// The index of display `display`'s flip log (the last one for an
@@ -1261,7 +1261,7 @@ fn flip_slot(display: u8) -> usize {
 }
 
 /// Display `display`'s flip log (the last one for an out-of-range index).
-pub fn flips(display: u8) -> &'static narf_lib::sync::IrqSafeSpinLock<FlipLog> {
+pub fn flips(display: u8) -> &'static narf_lib::sync::SharedRegistryLock<FlipLog> {
     &FLIPS[flip_slot(display)]
 }
 
@@ -1273,8 +1273,8 @@ pub const FLIP_STALL_NS: u64 = 1_000_000_000;
 
 /// The display driver's account of a stalled flip (its presenter's state),
 /// logged after the stall line.
-static FLIP_STALL_REPORTER: narf_lib::sync::IrqSafeSpinLock<Option<fn(u8)>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static FLIP_STALL_REPORTER: narf_lib::sync::SharedRegistryLock<Option<fn(u8)>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 
 /// Have `report(display)` log the display driver's state when a flip of
 /// one of its displays stalls. Returns the reporter it replaces.
@@ -4489,7 +4489,7 @@ pub mod tests {
     #[cfg(feature = "intel")]
     fn intel_flip_reservation_completion_wakes_the_poller() -> TestResult {
         let wait = DrmEventWait::new();
-        let queue = Arc::new(narf_lib::sync::IrqSafeSpinLock::new(
+        let queue = Arc::new(narf_lib::sync::SharedRegistryLock::new(
             DrmEventQueue::with_wait(wait.clone()),
         ));
         let Ok(reservation) = FlipEventReservation::reserve(&queue) else {

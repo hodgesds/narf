@@ -8,7 +8,7 @@ use crate::{FileOps, FsError, FsInstance};
 use alloc::{format, sync::Arc};
 use core::fmt::Write;
 use narf_console::{klog, Writer};
-use narf_lib::mutex::Mutex;
+use narf_lib::mutex::SharedMutex;
 
 const FILE_LIMIT: usize = 4 * 1024 * 1024;
 const CHUNK: usize = 32 * 1024;
@@ -19,7 +19,7 @@ struct Log {
     seq: u64,
 }
 
-static BOOT_LOG: Mutex<Option<Log>> = Mutex::new(None);
+static BOOT_LOG: SharedMutex<Option<Log>> = SharedMutex::new(None);
 
 /// Writable installed roots persist their boot log by default. Keep the
 /// original bare flag working and allow an explicit opt-out.

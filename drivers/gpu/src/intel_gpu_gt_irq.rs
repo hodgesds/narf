@@ -10,7 +10,7 @@
 use crate::intel_gpu_aux::MmioWindow;
 use crate::intel_gpu_engine::{Engine, EngineSet};
 use alloc::sync::Arc;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 const TILE: u64 = 0x190008;
 const MASTER: u64 = 0x190010;
@@ -184,7 +184,7 @@ struct State<M> {
     deadline: u64,
 }
 
-pub(crate) struct Controller<M>(IrqSafeSpinLock<State<M>>);
+pub(crate) struct Controller<M>(SharedRegistryLock<State<M>>);
 
 fn read(mmio: &impl MmioWindow, offset: u64) -> Result<u32, IrqError> {
     let value = mmio.read32(offset);
@@ -303,7 +303,7 @@ impl<M: MmioWindow> Controller<M> {
                 }
             }),
         };
-        Ok(Self(IrqSafeSpinLock::new(State {
+        Ok(Self(SharedRegistryLock::new(State {
             mmio,
             saved,
             compute,

@@ -25,7 +25,7 @@
 //! `ec_busy_polling` mode. By default Linux sleeps up to 550 us between two
 //! looks; the holder of the EC mutex does not leave its CPU here.
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::ec::{CMD_QR_EC, STATUS_IBF, STATUS_OBF, STATUS_SCI_EVT};
 use crate::oregion::{acquire_ec_txn_gate, EcTxnTimeout};
@@ -288,11 +288,11 @@ impl Ec {
     }
 }
 
-static EC: IrqSafeSpinLock<Ec> = IrqSafeSpinLock::new(Ec::new());
+static EC: SharedRegistryLock<Ec> = SharedRegistryLock::new(Ec::new());
 
 /// `ec_poll` and the rest of `acpi_ec_transaction_unlocked`.
 fn run(
-    ec: &IrqSafeSpinLock<Ec>,
+    ec: &SharedRegistryLock<Ec>,
     io: &mut dyn EcIo,
     transaction: Transaction,
     delay_ms: u64,

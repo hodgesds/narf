@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 use narf_capabilities::{Cap, Read};
 use narf_graphics_driver::generic::GenericFb;
-use narf_lib::mutex::Mutex;
+use narf_lib::mutex::SharedMutex;
 #[path = "amdgpu_navi48_client_draw.rs"]
 mod client_draw;
 #[path = "amdgpu_navi48_client_shader.rs"]
@@ -40,7 +40,7 @@ pub(crate) fn set_media_idle_reader(jpeg: bool, gated: bool) {
 pub(crate) async fn gc_owner() -> Result<
     (
         crate::amdgpu_navi48_gfxoff::Reference,
-        narf_lib::mutex::MutexGuard<'static, Option<alloc::boxed::Box<boot::ColdBoot>>>,
+        narf_lib::mutex::SharedMutexGuard<'static, Option<alloc::boxed::Box<boot::ColdBoot>>>,
     ),
     narf_filesystem::FsError,
 > {
@@ -130,20 +130,20 @@ pub fn set_shader_proof(enabled: bool) {
     SHADER_PROOF.store(enabled, core::sync::atomic::Ordering::Release);
 }
 
-static OWNER: Mutex<Option<alloc::boxed::Box<boot::ColdBoot>>> = Mutex::new(None);
+static OWNER: SharedMutex<Option<alloc::boxed::Box<boot::ColdBoot>>> = SharedMutex::new(None);
 // Spans each synchronous fence read. Reset freezes/unfreezes ledgers under
 // this lock, draining older samples before changing power or retiring replay.
 // Advancing generation excludes old readers from replacement hardware.
-static READ_GENERATION: narf_lib::sync::IrqSafeSpinLock<u64> =
-    narf_lib::sync::IrqSafeSpinLock::new(0);
-static SUBMITTER: narf_lib::sync::IrqSafeSpinLock<Option<Arc<Submitter>>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static READ_GENERATION: narf_lib::sync::SharedRegistryLock<u64> =
+    narf_lib::sync::SharedRegistryLock::new(0);
+static SUBMITTER: narf_lib::sync::SharedRegistryLock<Option<Arc<Submitter>>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 #[allow(
     clippy::vec_box,
     reason = "retain large owners without moving them onto the kernel stack"
 )]
-static QUARANTINED: narf_lib::sync::IrqSafeSpinLock<Vec<alloc::boxed::Box<boot::ColdBoot>>> =
-    narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+static QUARANTINED: narf_lib::sync::SharedRegistryLock<Vec<alloc::boxed::Box<boot::ColdBoot>>> =
+    narf_lib::sync::SharedRegistryLock::new(Vec::new());
 static RECOVERY_STATE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 static RECOVERIES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub fn recoveries() -> u64 {
@@ -534,25 +534,24 @@ fn register_submitter(
             generation: *READ_GENERATION.lock(),
             fence,
             sdma_fence: boot.client_sdma_fence_reader(),
-            media_fence: narf_lib::sync::IrqSafeSpinLock::new(boot.client_media_fence_reader()),
-            jpeg_fence: narf_lib::sync::IrqSafeSpinLock::new(boot.client_jpeg_fence_reader()),
-            jpeg_slots: narf_lib::sync::IrqSafeSpinLock::new(
+            media_fence: narf_lib::sync::SharedRegistryLock::new(boot.client_media_fence_reader()),
+            jpeg_fence: narf_lib::sync::SharedRegistryLock::new(boot.client_jpeg_fence_reader()),
+            jpeg_slots: narf_lib::sync::SharedRegistryLock::new(
                 [None; crate::amdgpu_jpeg_navi48::SLOTS],
             ),
-            contexts: [const { narf_lib::sync::IrqSafeSpinLock::new((0, 0)) }; RINGS],
-            vmids: narf_lib::sync::IrqSafeSpinLock::new(crate::amdgpu_vmid::VmidManager::new(
+            contexts: [const { narf_lib::sync::SharedRegistryLock::new((0, 0)) }; RINGS],
+            vmids: narf_lib::sync::SharedRegistryLock::new(crate::amdgpu_vmid::VmidManager::new(
                 CLIENT_VMIDS.0,
                 CLIENT_VMIDS.1,
             )),
-            mm_vmids: narf_lib::sync::IrqSafeSpinLock::new(crate::amdgpu_vmid::VmidManager::new(
-                CLIENT_VMIDS.0,
-                CLIENT_VMIDS.1,
-            )),
-            watch: narf_lib::sync::IrqSafeSpinLock::new(watches),
+            mm_vmids: narf_lib::sync::SharedRegistryLock::new(
+                crate::amdgpu_vmid::VmidManager::new(CLIENT_VMIDS.0, CLIENT_VMIDS.1),
+            ),
+            watch: narf_lib::sync::SharedRegistryLock::new(watches),
             queues: (0..RINGS)
                 .map(|_| crate::amdgpu_cs::SubmitQueue::new())
                 .collect(),
-            gangs: narf_lib::sync::IrqSafeSpinLock::new(gangs::Ledger::new()),
+            gangs: narf_lib::sync::SharedRegistryLock::new(gangs::Ledger::new()),
             gang_queue: gangs::GangQueue::new(),
             device_recovery: core::sync::atomic::AtomicBool::new(false),
             last_change: core::sync::atomic::AtomicU64::new(0),
@@ -648,8 +647,8 @@ pub struct Baco {
 // SAFETY: only moved between prepare_suspend and resume_from_suspend; the
 // retained owner is never polled while parked here.
 unsafe impl Send for Suspended {}
-static SUSPENDED: narf_lib::sync::IrqSafeSpinLock<Option<Suspended>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static SUSPENDED: narf_lib::sync::SharedRegistryLock<Option<Suspended>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 /// Whether the async prepare (system or runtime) parked this card.
 pub fn system_suspended() -> bool {
     SUSPENDED.lock().is_some()
@@ -745,7 +744,7 @@ pub fn native_display_running() -> bool {
 static PRESENT_GATED: AtomicBool = AtomicBool::new(false);
 /// The operation retains the transition even if its caller cancels.
 /// Resume waits for suspend/rollback before taking the parked owner.
-static PM_TRANSITION: Mutex<()> = Mutex::new(());
+static PM_TRANSITION: SharedMutex<()> = SharedMutex::new(());
 /// Hold DRM presentation off (`gate`) or let it run again. Holding it off
 /// completes every queued frame without showing it (its event fires; its
 /// framebuffers never show), as its commit is dropped.
@@ -1152,9 +1151,9 @@ struct ResetPlacement {
     restarted: bool,
     quarantine: fn(crate::amdgpu_gem::PlacementGuard),
 }
-static QUARANTINED_PLACEMENTS: narf_lib::sync::IrqSafeSpinLock<
+static QUARANTINED_PLACEMENTS: narf_lib::sync::SharedRegistryLock<
     Vec<crate::amdgpu_gem::PlacementGuard>,
-> = narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+> = narf_lib::sync::SharedRegistryLock::new(Vec::new());
 impl ResetPlacement {
     /// # Safety
     /// A whole-device reset completed; no old DMA can reach its resources.
@@ -1183,8 +1182,8 @@ struct ResetClearer {
     clearer: Option<VramClearer>,
     quarantine: fn(VramClearer),
 }
-static QUARANTINED_CLEARERS: narf_lib::sync::IrqSafeSpinLock<Vec<VramClearer>> =
-    narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+static QUARANTINED_CLEARERS: narf_lib::sync::SharedRegistryLock<Vec<VramClearer>> =
+    narf_lib::sync::SharedRegistryLock::new(Vec::new());
 impl ResetClearer {
     /// # Safety
     /// A whole-device reset completed; no old DMA can reach its resources.
@@ -1483,8 +1482,8 @@ pub unsafe fn set_automatic_recovery(enabled: bool) {
 /// Pauses (`true`) and resumes (`false`) every kernel CPU writer of the boot
 /// framebuffer; installed by the fb owner.
 type ConsoleHook = fn(bool);
-static CONSOLE_HOOK: narf_lib::sync::IrqSafeSpinLock<Option<ConsoleHook>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static CONSOLE_HOOK: narf_lib::sync::SharedRegistryLock<Option<ConsoleHook>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 pub fn set_recovery_console_hook(hook: ConsoleHook) {
     *CONSOLE_HOOK.lock() = Some(hook);
 }
@@ -1595,31 +1594,31 @@ struct Submitter {
     /// SDMA0's job fence (no DMA ring without SDMA0). Its jobs are refused
     /// as busy until both SDMA proofs pass, as the GC12 queues' are.
     sdma_fence: Option<crate::amdgpu_sdma_navi48::FenceReader>,
-    media_fence: narf_lib::sync::IrqSafeSpinLock<Option<crate::amdgpu_vcn_navi48::FenceReader>>,
+    media_fence: narf_lib::sync::SharedRegistryLock<Option<crate::amdgpu_vcn_navi48::FenceReader>>,
     /// JPEG0's decode ring fence, once its proofs reopened it for clients.
-    jpeg_fence: narf_lib::sync::IrqSafeSpinLock<Option<crate::amdgpu_jpeg_navi48::FenceReader>>,
+    jpeg_fence: narf_lib::sync::SharedRegistryLock<Option<crate::amdgpu_jpeg_navi48::FenceReader>>,
     /// The ticket of the job whose validated IB copies occupy each kernel
     /// slot. A slot is reused only once that ticket completed; replay after
     /// a reset reuses the retained copy. Touched only under OWNER.
-    jpeg_slots: narf_lib::sync::IrqSafeSpinLock<[Option<u64>; crate::amdgpu_jpeg_navi48::SLOTS]>,
+    jpeg_slots: narf_lib::sync::SharedRegistryLock<[Option<u64>; crate::amdgpu_jpeg_navi48::SLOTS]>,
     /// Touched only under OWNER, beside the submission it grants.
-    vmids: narf_lib::sync::IrqSafeSpinLock<crate::amdgpu_vmid::VmidManager>,
+    vmids: narf_lib::sync::SharedRegistryLock<crate::amdgpu_vmid::VmidManager>,
     /// MMHUB VMIDs are independent of the graphics/compute/SDMA namespace.
-    mm_vmids: narf_lib::sync::IrqSafeSpinLock<crate::amdgpu_vmid::VmidManager>,
+    mm_vmids: narf_lib::sync::SharedRegistryLock<crate::amdgpu_vmid::VmidManager>,
     /// Each ring's last job's context, `(VmState::owner, ctx_id)`: the
     /// scheduler entity Linux compares for AMDGPU_HAVE_CTX_SWITCH. One
     /// lock per ring: a submit on GFX never waits on a submit on SDMA.
     /// Touched only under OWNER.
-    contexts: [narf_lib::sync::IrqSafeSpinLock<(u64, u32)>; RINGS],
+    contexts: [narf_lib::sync::SharedRegistryLock<(u64, u32)>; RINGS],
     /// Each ring's jobs in flight and whether it hung. A single short
     /// lock: the ledger is only read and translated here, never sampled
     /// under it, and splitting it would touch every reset/replay path.
     /// The emit path (OWNER + per-ring contexts) is per-ring.
-    watch: narf_lib::sync::IrqSafeSpinLock<[crate::amdgpu_ring_watch::RingWatch; RINGS]>,
+    watch: narf_lib::sync::SharedRegistryLock<[crate::amdgpu_ring_watch::RingWatch; RINGS]>,
     /// One hardware emitter per ring selects ready context heads.
     queues: alloc::boxed::Box<[crate::amdgpu_cs::SubmitQueue]>,
     /// Every unfinished graphics/compute gang and its aggregate leader.
-    gangs: narf_lib::sync::IrqSafeSpinLock<gangs::Ledger>,
+    gangs: narf_lib::sync::SharedRegistryLock<gangs::Ledger>,
     /// Gangs waiting to emit, served by one drainer in reservation
     /// order; `submit` only reserves both tickets and enqueues.
     gang_queue: gangs::GangQueue,
@@ -2855,7 +2854,7 @@ struct VramClearer(Arc<ClearQueue>);
 struct ClearQueue {
     generation: u64,
     progress: SdmaProgress,
-    state: narf_lib::sync::IrqSafeSpinLock<ClearState>,
+    state: narf_lib::sync::SharedRegistryLock<ClearState>,
 }
 /// The clears waiting for SDMA0 and those on its ring.
 #[derive(Debug, Default)]
@@ -2930,8 +2929,8 @@ impl ClearState {
 }
 /// The platform's VRAM clearer, which an SDMA0 reset hands its skipped
 /// clears back to.
-static CLEARER: narf_lib::sync::IrqSafeSpinLock<Option<VramClearer>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static CLEARER: narf_lib::sync::SharedRegistryLock<Option<VramClearer>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 /// After SDMA0's ring was reset at `completed`, run its skipped clears
 /// again (`ClearState::requeue`).
 fn requeue_clears(completed: u32) {
@@ -3147,7 +3146,7 @@ impl VramClearer {
         Self(Arc::new(ClearQueue {
             generation: *READ_GENERATION.lock(),
             progress,
-            state: narf_lib::sync::IrqSafeSpinLock::new(ClearState::default()),
+            state: narf_lib::sync::SharedRegistryLock::new(ClearState::default()),
         }))
     }
     fn current_generation(&self) -> bool {
@@ -4155,8 +4154,8 @@ impl Outputs {
         self.mst.clone()
     }
 }
-static OUTPUTS: narf_lib::sync::IrqSafeSpinLock<Outputs> =
-    narf_lib::sync::IrqSafeSpinLock::new(Outputs::new());
+static OUTPUTS: narf_lib::sync::SharedRegistryLock<Outputs> =
+    narf_lib::sync::SharedRegistryLock::new(Outputs::new());
 
 /// The connector set: every lightable board port, then each `mst` root's
 /// end-device slots that hold a device (drm_dp_mst adds a connector per
@@ -4214,7 +4213,8 @@ fn board_ports(boot: &boot::ColdBoot) -> Vec<usize> {
 /// shown sink whose CRTC DRM switched off stays connected with its CRTC off.
 /// A published CRTC's sink EDID, scanned-out timing and offered modes.
 type Shown = ([u8; 128], Timing, Vec<Timing>);
-static PUBLISHING: narf_lib::sync::IrqSafeSpinLock<()> = narf_lib::sync::IrqSafeSpinLock::new(());
+static PUBLISHING: narf_lib::sync::SharedRegistryLock<()> =
+    narf_lib::sync::SharedRegistryLock::new(());
 fn publish_outputs() {
     // Snapshot under OUTPUTS, then publish with it released: SETCRTC holds
     // the card lock while it asks OUTPUTS (display_offers, request_*), so
@@ -5191,14 +5191,14 @@ struct PresentSlot {
     /// format wait for the relight that switches it.
     format: core::sync::atomic::AtomicU32,
     /// The planes it shows.
-    shown: narf_lib::sync::IrqSafeSpinLock<PlanesShown>,
-    next: narf_lib::sync::IrqSafeSpinLock<Option<Frame>>,
+    shown: narf_lib::sync::SharedRegistryLock<PlanesShown>,
+    next: narf_lib::sync::SharedRegistryLock<Option<Frame>>,
     /// The pinned client framebuffers its HUBPs may fetch: the planes
     /// scanned out in place, until `retire_scanout_pins` sees them no
     /// longer fetched.
-    pins: narf_lib::sync::IrqSafeSpinLock<Vec<Arc<crate::amdgpu_gem::ScanoutPin>>>,
+    pins: narf_lib::sync::SharedRegistryLock<Vec<Arc<crate::amdgpu_gem::ScanoutPin>>>,
     /// What the primary's staged buffers hold, for damaged (DIRTYFB) frames.
-    damage: narf_lib::sync::IrqSafeSpinLock<crate::amdgpu_present_damage::Damage>,
+    damage: narf_lib::sync::SharedRegistryLock<crate::amdgpu_present_damage::Damage>,
 }
 impl PresentSlot {
     const fn new() -> Self {
@@ -5206,13 +5206,13 @@ impl PresentSlot {
             native: AtomicBool::new(false),
             presenting: AtomicBool::new(false),
             format: core::sync::atomic::AtomicU32::new(SurfaceFormat::Xrgb8888.fourcc()),
-            shown: narf_lib::sync::IrqSafeSpinLock::new(PlanesShown {
+            shown: narf_lib::sync::SharedRegistryLock::new(PlanesShown {
                 planes: boot::PlaneSetup::NONE,
                 overlay_pipes: [None; crate::amdgpu_dcn401_otg::MAX_OVERLAYS],
             }),
-            next: narf_lib::sync::IrqSafeSpinLock::new(None),
-            pins: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
-            damage: narf_lib::sync::IrqSafeSpinLock::new(
+            next: narf_lib::sync::SharedRegistryLock::new(None),
+            pins: narf_lib::sync::SharedRegistryLock::new(Vec::new()),
+            damage: narf_lib::sync::SharedRegistryLock::new(
                 crate::amdgpu_present_damage::Damage::new(),
             ),
         }
@@ -5363,11 +5363,11 @@ struct VblankClock {
     read_ns: u64,
 }
 
-static VBLANK_CLOCKS: [narf_lib::sync::IrqSafeSpinLock<Option<VblankClock>>; 4] = [
-    narf_lib::sync::IrqSafeSpinLock::new(None),
-    narf_lib::sync::IrqSafeSpinLock::new(None),
-    narf_lib::sync::IrqSafeSpinLock::new(None),
-    narf_lib::sync::IrqSafeSpinLock::new(None),
+static VBLANK_CLOCKS: [narf_lib::sync::SharedRegistryLock<Option<VblankClock>>; 4] = [
+    narf_lib::sync::SharedRegistryLock::new(None),
+    narf_lib::sync::SharedRegistryLock::new(None),
+    narf_lib::sync::SharedRegistryLock::new(None),
+    narf_lib::sync::SharedRegistryLock::new(None),
 ];
 
 /// Fold a reading into the clock: the 24-bit count advances the 64-bit
@@ -6234,9 +6234,9 @@ impl DrmCursor {
         !self.running && self.pending.is_none()
     }
 }
-static DRM_CURSORS: [narf_lib::sync::IrqSafeSpinLock<DrmCursor>; 4] =
-    [const { narf_lib::sync::IrqSafeSpinLock::new(DrmCursor::OFF) }; 4];
-fn gate_cursor(slot: &narf_lib::sync::IrqSafeSpinLock<DrmCursor>) {
+static DRM_CURSORS: [narf_lib::sync::SharedRegistryLock<DrmCursor>; 4] =
+    [const { narf_lib::sync::SharedRegistryLock::new(DrmCursor::OFF) }; 4];
+fn gate_cursor(slot: &narf_lib::sync::SharedRegistryLock<DrmCursor>) {
     // A pending commit was never shown; keep the previous CPU image for
     // replay, but let eviction move the pending framebuffer too. A task's
     // clone stays pinned until the gated task drains.
@@ -9089,7 +9089,7 @@ mod tests {
             height: 1,
             pixels: alloc::vec![0xffff_ffff],
         });
-        let slot = narf_lib::sync::IrqSafeSpinLock::new(DrmCursor {
+        let slot = narf_lib::sync::SharedRegistryLock::new(DrmCursor {
             image: Some(image.clone()),
             pending: Some((
                 GemCursor {

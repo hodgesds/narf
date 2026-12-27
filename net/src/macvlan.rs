@@ -32,7 +32,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::iface::{self, DevUid, NetIfaceSnapshot};
 use crate::netdev_notifier as nn;
@@ -100,7 +100,7 @@ struct Dev {
     port: Arc<Port>,
 }
 
-static DEVS: IrqSafeSpinLock<BTreeMap<u64, Dev>> = IrqSafeSpinLock::new(BTreeMap::new());
+static DEVS: SharedRegistryLock<BTreeMap<u64, Dev>> = SharedRegistryLock::new(BTreeMap::new());
 static NR_DEVS: AtomicUsize = AtomicUsize::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 

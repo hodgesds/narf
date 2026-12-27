@@ -32,7 +32,7 @@
 //! Keys are [`SaKey`]s: zeroed on drop, never printed by `Debug`.
 use alloc::{string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use zeroize::Zeroize;
 
 use crate::iface::DevUid;
@@ -213,7 +213,7 @@ pub struct MacsecKeyId {
 /// `active`. Shared by every view of the SA.
 #[derive(Debug)]
 struct SaState {
-    next_pn: IrqSafeSpinLock<u64>,
+    next_pn: SharedRegistryLock<u64>,
     active: AtomicBool,
     /// The SA object's identity ([`RxSa::object_id`]), never reused.
     id: u64,
@@ -223,7 +223,7 @@ static NEXT_SA_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64
 impl SaState {
     fn new(next_pn: u64) -> Arc<Self> {
         Arc::new(Self {
-            next_pn: IrqSafeSpinLock::new(next_pn),
+            next_pn: SharedRegistryLock::new(next_pn),
             active: AtomicBool::new(false),
             id: NEXT_SA_ID.fetch_add(1, Ordering::Relaxed),
         })
@@ -444,7 +444,7 @@ impl RxSa {
     pub(crate) fn tfm(&self) -> &SaTfm {
         &self.tfm
     }
-    pub(crate) fn pn_lock(&self) -> narf_lib::sync::IrqSafeSpinLockGuard<'_, u64> {
+    pub(crate) fn pn_lock(&self) -> narf_lib::sync::SharedRegistryLockGuard<'_, u64> {
         self.state.next_pn.lock()
     }
 }
@@ -480,7 +480,7 @@ impl TxSa {
     pub(crate) fn tfm(&self) -> &SaTfm {
         &self.tfm
     }
-    pub(crate) fn pn_lock(&self) -> narf_lib::sync::IrqSafeSpinLockGuard<'_, u64> {
+    pub(crate) fn pn_lock(&self) -> narf_lib::sync::SharedRegistryLockGuard<'_, u64> {
         self.state.next_pn.lock()
     }
 }
@@ -782,7 +782,7 @@ pub(crate) fn rx_md_dst() -> Option<Sci> {
 }
 
 type Registry = Vec<(String, Arc<dyn MacsecOffload>)>;
-static OFFLOADS: IrqSafeSpinLock<Registry> = IrqSafeSpinLock::new(Vec::new());
+static OFFLOADS: SharedRegistryLock<Registry> = SharedRegistryLock::new(Vec::new());
 
 /// Install `ops` as interface `iface`'s MAC-level MACsec offload (Linux
 /// `netdev->macsec_ops`). `NETIF_F_HW_MACSEC` is the driver's feature bit:

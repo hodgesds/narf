@@ -10,7 +10,7 @@ use alloc::{format, string::String};
 use core::sync::atomic::{AtomicU32, Ordering};
 use narf_ipc::{Consumer, Producer};
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 #[path = "stack_child_tests.rs"]
 mod child;
 #[path = "stack_metadata_tests.rs"]
@@ -20,15 +20,15 @@ mod native;
 
 struct Device {
     name: String,
-    rx: IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>,
-    tx: IrqSafeSpinLock<Option<Producer<Frame, TX_RING_N>>>,
+    rx: SharedRegistryLock<Option<Consumer<Frame, RX_RING_N>>>,
+    tx: SharedRegistryLock<Option<Producer<Frame, TX_RING_N>>>,
 }
 impl Device {
     fn new(name: String) -> Self {
         Self {
             name,
-            rx: IrqSafeSpinLock::new(None),
-            tx: IrqSafeSpinLock::new(None),
+            rx: SharedRegistryLock::new(None),
+            tx: SharedRegistryLock::new(None),
         }
     }
 }
@@ -45,10 +45,10 @@ impl Interface for Device {
     fn link_up(&self) -> bool {
         false
     }
-    fn rx_ring(&self) -> &IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>> {
+    fn rx_ring(&self) -> &SharedRegistryLock<Option<Consumer<Frame, RX_RING_N>>> {
         &self.rx
     }
-    fn tx_ring(&self) -> &IrqSafeSpinLock<Option<Producer<Frame, TX_RING_N>>> {
+    fn tx_ring(&self) -> &SharedRegistryLock<Option<Producer<Frame, TX_RING_N>>> {
         &self.tx
     }
 }

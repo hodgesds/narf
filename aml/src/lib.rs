@@ -8,11 +8,11 @@
 //! tables carry. A real interpreter — ACPICA, uACPI — runs into
 //! the tens of thousands of lines because it has to evaluate
 //! arbitrary methods, walk OpRegions in SystemMemory / SystemIO /
-//! PCI_Config, mediate Mutex / Event / Notify, and dispatch GPEs.
+//! PCI_Config, mediate SharedMutex / Event / Notify, and dispatch GPEs.
 //!
 //! Today's scope is intentionally narrow: parse the tables enough
 //! to enumerate the *namespace* — the tree of declared objects
-//! (Scope, Device, Processor, Method, Name, Mutex, PowerResource,
+//! (Scope, Device, Processor, Method, Name, SharedMutex, PowerResource,
 //! ThermalZone). Method bodies are skipped via PkgLength rather
 //! than evaluated. Constant `Name(...)` values are resolved when
 //! the body is a single-byte / DWord / QWord / String literal so
@@ -54,7 +54,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use narf_acpi::AcpiError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_memory::PhysAddr;
 
 pub mod acpi_scan;
@@ -323,7 +323,7 @@ pub enum NodeKind {
     /// `Name(...)` — flat-constant Name values store the literal in
     /// `value`.
     Name,
-    Mutex,
+    SharedMutex,
     Event,
     Field,
     /// `OpRegion(...)` declared. Body unparsed today.
@@ -381,7 +381,7 @@ pub struct AmlNode {
     /// Bits[2:0] = ArgCount, bit 3 = SerializeFlag, bits[7:4] =
     /// SyncLevel. The evaluator reads bits[2:0] to know how many
     /// TermArgs to consume from the byte stream when this method
-    /// is invoked, and `interpreter` the rest to serialize it. For `Mutex`:
+    /// is invoked, and `interpreter` the rest to serialize it. For `SharedMutex`:
     /// raw `SyncFlags`, bits[3:0] = SyncLevel. 0 for every other node.
     pub method_flags: u8,
     /// For `BufferField`: full path of the source Buffer + bit
@@ -414,7 +414,7 @@ pub struct BufferFieldRef {
 /// holds it sees them, and the field reads later stores to the object.
 #[derive(Clone, Debug)]
 struct BoundBuffer {
-    buffer: alloc::sync::Arc<IrqSafeSpinLock<SharedVec<u8>>, narf_memory::SharedAlloc>,
+    buffer: alloc::sync::Arc<SharedRegistryLock<SharedVec<u8>>, narf_memory::SharedAlloc>,
     /// Evaluator frame that created the field and removes it on return.
     frame: u64,
 }
@@ -440,7 +440,7 @@ impl Eq for BoundBuffer {}
 pub const MAX_AML_STORE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Backing storage. We collect every parsed node into one Vec
-/// behind an `IrqSafeSpinLock` — namespace builds are one-shot at
+/// behind an `SharedRegistryLock` — namespace builds are one-shot at
 /// boot and reads are typically cold.
 #[derive(Debug)]
 struct Namespace {
@@ -481,7 +481,7 @@ impl Namespace {
     }
 }
 
-pub(crate) static NAMESPACE: IrqSafeSpinLock<Namespace> = IrqSafeSpinLock::new(Namespace {
+pub(crate) static NAMESPACE: SharedRegistryLock<Namespace> = SharedRegistryLock::new(Namespace {
     nodes: SharedVec::new_in(narf_memory::SharedAlloc),
     live_values: LiveValues::new(),
     integer_width: None,
@@ -645,7 +645,7 @@ static BOOT_DEVICE_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::At
 /// LOCK-FREE — the previous `find_all_devices_by_hid` × 5 path
 /// took NAMESPACE.lock 5 times AND cloned every device path,
 /// which on real silicon with 100s of AML devices was both slow
-/// and a lock-contention hazard (IrqSafeSpinLock disables IF on
+/// and a lock-contention hazard (SharedRegistryLock disables IF on
 /// the waiter; the executor would freeze).
 static BOOT_I2C_CTRL_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static BOOT_PNP0C50_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -1316,11 +1316,11 @@ pub unsafe fn parse_namespace(rsdp_phys: PhysAddr) -> Result<u32, AmlError> {
         g.resolved_osi_names.clear();
     }
     table_load::namespace_rebuilt();
-    // ACPICA's predefined `\_GL_` Mutex (acpi_gbl_pre_defined_names), so
+    // ACPICA's predefined `\_GL_` SharedMutex (acpi_gbl_pre_defined_names), so
     // AML can name the global lock (`sync::GLOBAL_LOCK`).
     push_node(AmlNode {
         path: SharedString::from(sync::GLOBAL_LOCK),
-        kind: NodeKind::Mutex,
+        kind: NodeKind::SharedMutex,
         processor_id: None,
         value: None,
         method_body: (0, 0),
@@ -2113,7 +2113,7 @@ fn parse_term_list_inner(
                         let sync_flags = p.read_u8()?;
                         push_node(AmlNode {
                             path,
-                            kind: NodeKind::Mutex,
+                            kind: NodeKind::SharedMutex,
                             processor_id: None,
                             value: None,
                             method_body: (0, 0),
@@ -2786,7 +2786,7 @@ pub fn register_buffer_field(path: &str, source_path: &str, bit_offset: u64, bit
 /// buffer, where ACPICA fails with `AE_ALREADY_EXISTS`.
 pub(crate) fn register_bound_buffer_field(
     path: &str,
-    buffer: alloc::sync::Arc<IrqSafeSpinLock<SharedVec<u8>>, narf_memory::SharedAlloc>,
+    buffer: alloc::sync::Arc<SharedRegistryLock<SharedVec<u8>>, narf_memory::SharedAlloc>,
     frame: u64,
     bit_offset: u64,
     bit_length: u64,
@@ -2843,7 +2843,7 @@ pub(crate) fn remove_bound_fields(paths: &[String], frame: u64) {
 /// The bound Buffer object of a method-created field, if `field` is one.
 pub(crate) fn bound_field_buffer(
     field: &BufferFieldRef,
-) -> Option<alloc::sync::Arc<IrqSafeSpinLock<SharedVec<u8>>, narf_memory::SharedAlloc>> {
+) -> Option<alloc::sync::Arc<SharedRegistryLock<SharedVec<u8>>, narf_memory::SharedAlloc>> {
     field.bound.as_ref().map(|b| b.buffer.clone())
 }
 

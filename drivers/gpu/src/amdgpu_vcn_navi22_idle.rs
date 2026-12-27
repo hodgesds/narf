@@ -534,8 +534,8 @@ pub(crate) struct GateTrace {
 /// A gate attempt slower than this is reported above debug level.
 const GATE_SLOW_NS: u64 = 100_000_000;
 
-static LAST_GATE: narf_lib::sync::IrqSafeSpinLock<Option<GateTrace>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static LAST_GATE: narf_lib::sync::SharedRegistryLock<Option<GateTrace>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 
 /// The most recent gate attempt (read by the kernel tests).
 #[cfg(feature = "kernel-test")]
@@ -583,8 +583,8 @@ static EPOCH: AtomicU64 = AtomicU64::new(0);
 /// The media engines are gated: the idle work has nothing to do until the
 /// next `begin_use`, so its task parks instead of polling.
 static MEDIA_ASLEEP: AtomicBool = AtomicBool::new(false);
-static IDLE_WAKER: narf_lib::sync::IrqSafeSpinLock<Option<core::task::Waker>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static IDLE_WAKER: narf_lib::sync::SharedRegistryLock<Option<core::task::Waker>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 
 fn wake_idle_work() {
     MEDIA_ASLEEP.store(false, Ordering::Release);

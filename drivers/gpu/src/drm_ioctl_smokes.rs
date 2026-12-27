@@ -3877,9 +3877,9 @@ impl narf_filesystem::DrmFence for PendingTestFence {
 /// Offset-addressed ioctl memory plus the syscall layer's sync_file seam:
 /// fd 7 is a sync_file holding `import`; exports are captured.
 struct DmaBufCtx {
-    bytes: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<u8>>,
+    bytes: narf_lib::sync::SharedRegistryLock<alloc::vec::Vec<u8>>,
     import: Arc<dyn narf_filesystem::DrmFence>,
-    exported: narf_lib::sync::IrqSafeSpinLock<
+    exported: narf_lib::sync::SharedRegistryLock<
         Option<alloc::vec::Vec<Arc<dyn narf_filesystem::DrmFence>>>,
     >,
 }
@@ -3891,9 +3891,9 @@ impl DmaBufCtx {
 
     fn with_len(len: usize, import: Arc<dyn narf_filesystem::DrmFence>) -> Self {
         Self {
-            bytes: narf_lib::sync::IrqSafeSpinLock::new(vec![0u8; len]),
+            bytes: narf_lib::sync::SharedRegistryLock::new(vec![0u8; len]),
             import,
-            exported: narf_lib::sync::IrqSafeSpinLock::new(None),
+            exported: narf_lib::sync::SharedRegistryLock::new(None),
         }
     }
 
@@ -4182,7 +4182,7 @@ fn smoke_drm_ioctl_vblank_waits_and_sequences() -> TestResult {
         return TestResult::Fail("no mode state");
     };
     let caps = crate::drm_ioctl_bridge::DrmClientCaps::new();
-    let events = narf_lib::sync::IrqSafeSpinLock::new(crate::drm::card::DrmEventQueue::new());
+    let events = narf_lib::sync::SharedRegistryLock::new(crate::drm::card::DrmEventQueue::new());
     let call = |nr: u32, buf: &mut [u8; 24], render: bool| {
         crate::drm_ioctl_bridge::dispatch_card_for_file(
             idx,

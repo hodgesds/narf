@@ -52,7 +52,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::selector::Flow;
 use super::state::XfrmState;
@@ -109,7 +109,7 @@ struct XfrmIf {
     p: XfrmIfParms,
 }
 
-static DEVS: IrqSafeSpinLock<Vec<XfrmIf>> = IrqSafeSpinLock::new(Vec::new());
+static DEVS: SharedRegistryLock<Vec<XfrmIf>> = SharedRegistryLock::new(Vec::new());
 /// `DEVS.len()`, read without the lock on the packet paths.
 static COUNT: AtomicUsize = AtomicUsize::new(0);
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);

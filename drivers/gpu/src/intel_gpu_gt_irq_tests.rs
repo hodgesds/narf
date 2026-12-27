@@ -28,7 +28,7 @@ struct Registers {
     no_tile: bool,
 }
 #[derive(Clone)]
-struct Window(Arc<IrqSafeSpinLock<Registers>>);
+struct Window(Arc<SharedRegistryLock<Registers>>);
 impl Window {
     fn new() -> Self {
         let words = [
@@ -54,7 +54,7 @@ impl Window {
         ]
         .into_iter()
         .collect();
-        Self(Arc::new(IrqSafeSpinLock::new(Registers {
+        Self(Arc::new(SharedRegistryLock::new(Registers {
             words,
             // The actual hard-IRQ dispatcher calls this register model.
             // Reserve its bounded trace before interrupt context; recording

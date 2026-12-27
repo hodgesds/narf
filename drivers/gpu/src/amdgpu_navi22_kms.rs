@@ -480,15 +480,15 @@ impl Default for Kms {
     }
 }
 
-pub(crate) static KMS: narf_lib::sync::IrqSafeSpinLock<Kms> =
-    narf_lib::sync::IrqSafeSpinLock::new(Kms::new());
+pub(crate) static KMS: narf_lib::sync::SharedRegistryLock<Kms> =
+    narf_lib::sync::SharedRegistryLock::new(Kms::new());
 /// The Navi22 card is published: DRM's native-display calls route here.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// A DRM request (or a recovery) is waiting for the display monitor.
 static PENDING: AtomicBool = AtomicBool::new(false);
 /// The display monitor while it waits for a request.
-static MONITOR_WAKER: narf_lib::sync::IrqSafeSpinLock<Option<core::task::Waker>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static MONITOR_WAKER: narf_lib::sync::SharedRegistryLock<Option<core::task::Waker>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 
 pub fn active() -> bool {
     ACTIVE.load(Ordering::Acquire)
@@ -682,7 +682,7 @@ fn apply_card_vrr(
     card.gfx12_modifiers = false;
 }
 
-type CardState = alloc::sync::Arc<narf_lib::sync::IrqSafeSpinLock<Card>>;
+type CardState = alloc::sync::Arc<narf_lib::sync::SharedRegistryLock<Card>>;
 fn amdgpu_card() -> Option<(u32, Option<CardState>)> {
     let index = crate::amdgpu_navi22_cs::drm_card()?;
     Some((index, crate::drm_registry::mode_state(index)))

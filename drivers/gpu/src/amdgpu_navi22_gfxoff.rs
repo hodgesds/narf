@@ -27,7 +27,7 @@
 //! controller before the platform owner; never acquire with that lock held.
 use core::future::Future;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use narf_lib::mutex::Mutex;
+use narf_lib::mutex::SharedMutex;
 
 /// `GFX_OFF_DELAY_ENABLE`: `msecs_to_jiffies(100)`.
 // linux: n/a (GFX_OFF_DELAY_ENABLE = msecs_to_jiffies(100) in amdgpu_gfx.c)
@@ -206,7 +206,7 @@ impl Controller {
     }
 }
 
-static CONTROLLER: Mutex<Controller> = Mutex::new(Controller::new());
+static CONTROLLER: SharedMutex<Controller> = SharedMutex::new(Controller::new());
 /// Fast path: false makes references inert unless a transition failed.
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static ACTIVE_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -230,7 +230,7 @@ impl Control for Platform {
     }
 }
 
-async fn controller() -> narf_lib::mutex::MutexGuard<'static, Controller> {
+async fn controller() -> narf_lib::mutex::SharedMutexGuard<'static, Controller> {
     let mut c = CONTROLLER.lock().await;
     let resets = RESETS.load(Ordering::Acquire);
     if c.resets != resets {

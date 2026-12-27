@@ -26,7 +26,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::controller::{Controller, ControllerState};
 use crate::FsError;
@@ -42,8 +42,8 @@ const FILES: &[&str] = &[
 
 /// Global registry of misc resource keys → capacity. Populated by the
 /// platform when it exposes a misc resource; empty otherwise.
-static CAPACITY: IrqSafeSpinLock<BTreeMap<&'static str, u64>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static CAPACITY: SharedRegistryLock<BTreeMap<&'static str, u64>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// Register a misc resource and its total capacity (e.g.
 /// `register_misc_resource("sev", 509)`). Call at boot.
@@ -61,9 +61,9 @@ impl Controller for MiscController {
 
     fn new_state(&self, _parent: Option<Arc<dyn ControllerState>>) -> Arc<dyn ControllerState> {
         Arc::new(MiscState {
-            max: IrqSafeSpinLock::new(BTreeMap::new()),
-            current: IrqSafeSpinLock::new(BTreeMap::new()),
-            peak: IrqSafeSpinLock::new(BTreeMap::new()),
+            max: SharedRegistryLock::new(BTreeMap::new()),
+            current: SharedRegistryLock::new(BTreeMap::new()),
+            peak: SharedRegistryLock::new(BTreeMap::new()),
         })
     }
 }
@@ -71,12 +71,12 @@ impl Controller for MiscController {
 #[derive(Debug)]
 pub struct MiscState {
     /// Per-key `max`. Absent key ⇒ "max" (capacity).
-    max: IrqSafeSpinLock<BTreeMap<&'static str, u64>>,
+    max: SharedRegistryLock<BTreeMap<&'static str, u64>>,
     /// Per-key current usage.
-    current: IrqSafeSpinLock<BTreeMap<&'static str, u64>>,
+    current: SharedRegistryLock<BTreeMap<&'static str, u64>>,
     /// Per-key high-water mark. NARF has no misc-resource charging seam yet,
     /// so registered resources truthfully remain at zero.
-    peak: IrqSafeSpinLock<BTreeMap<&'static str, u64>>,
+    peak: SharedRegistryLock<BTreeMap<&'static str, u64>>,
 }
 
 impl ControllerState for MiscState {

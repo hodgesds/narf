@@ -45,7 +45,7 @@ use crate::pkt_dns::{
 };
 use crate::pkt_udp;
 use crate::pkt_udp::UDP_HDR_LEN;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// DNS record type the caller can request.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -206,7 +206,7 @@ impl DnsCache {
     }
 }
 
-static DNS_CACHE: IrqSafeSpinLock<DnsCache> = IrqSafeSpinLock::new(DnsCache::new_empty());
+static DNS_CACHE: SharedRegistryLock<DnsCache> = SharedRegistryLock::new(DnsCache::new_empty());
 
 /// Flush the entire DNS cache. Useful after a DHCP lease change that
 /// switches to different DNS servers.
@@ -307,7 +307,7 @@ struct DnsReplySlot {
     data: alloc::vec::Vec<u8>,
 }
 
-static DNS_REPLY: IrqSafeSpinLock<Option<DnsReplySlot>> = IrqSafeSpinLock::new(None);
+static DNS_REPLY: SharedRegistryLock<Option<DnsReplySlot>> = SharedRegistryLock::new(None);
 
 /// Called from the UDP dispatch layer when a datagram arrives on
 /// port 53 from a DNS server. Stashes the raw wire bytes for

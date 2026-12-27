@@ -5,7 +5,7 @@
 //! `___ratelimit` with `printk_ratelimit`'s defaults, for messages that a
 //! client's own work can cause.
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// `DEFAULT_RATELIMIT_INTERVAL` (5 s).
 const INTERVAL_NS: u64 = 5_000_000_000;
@@ -14,7 +14,7 @@ const BURST: u32 = 10;
 
 /// At most ten messages in five seconds.
 #[derive(Debug)]
-pub(crate) struct RateLimit(IrqSafeSpinLock<Window>);
+pub(crate) struct RateLimit(SharedRegistryLock<Window>);
 
 #[derive(Debug)]
 struct Window {
@@ -24,7 +24,7 @@ struct Window {
 
 impl RateLimit {
     pub(crate) const fn new() -> Self {
-        Self(IrqSafeSpinLock::new(Window {
+        Self(SharedRegistryLock::new(Window {
             start_ns: None,
             printed: 0,
         }))

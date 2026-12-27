@@ -1391,7 +1391,7 @@ fn read_field_source(
                 return Err(AmlError::TypeMismatch);
             };
             Arc::new_in(
-                narf_lib::sync::IrqSafeSpinLock::new(bytes),
+                narf_lib::sync::SharedRegistryLock::new(bytes),
                 narf_memory::SharedAlloc,
             )
         }

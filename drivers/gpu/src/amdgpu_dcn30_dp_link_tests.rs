@@ -9,7 +9,7 @@
 use super::*;
 use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Ev {
@@ -23,7 +23,7 @@ enum Ev {
     Drive(u8, u8),
     Disable,
 }
-type Log = Arc<IrqSafeSpinLock<Vec<Ev>>>;
+type Log = Arc<SharedRegistryLock<Vec<Ev>>>;
 
 /// A DP sink (with an optional repeater chain) at the far end of AUX.
 struct Sink {
@@ -231,7 +231,7 @@ impl Source for Src {
 }
 
 fn bench() -> (Log, Sink, Src) {
-    let log: Log = Arc::new(IrqSafeSpinLock::new(Vec::new()));
+    let log: Log = Arc::new(SharedRegistryLock::new(Vec::new()));
     (log.clone(), Sink::new(log.clone()), Src(log))
 }
 fn run<T>(f: impl core::future::Future<Output = T>) -> T {

@@ -93,7 +93,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::iface::{self, DevUid, NetIfaceSnapshot};
 use crate::netdev_notifier as nn;
@@ -191,11 +191,11 @@ struct VlanRxState {
 /// The references of a VLAN device on its real device's receive mode. It
 /// outlives the entry in [`VLANS`], so that all of them are given back.
 #[derive(Debug)]
-struct VlanRxMode(IrqSafeSpinLock<VlanRxState>);
+struct VlanRxMode(SharedRegistryLock<VlanRxState>);
 
 impl VlanRxMode {
     fn new() -> Self {
-        Self(IrqSafeSpinLock::new(VlanRxState::default()))
+        Self(SharedRegistryLock::new(VlanRxState::default()))
     }
 
     /// `vlan_dev_change_rx_flags` and `vlan_dev_set_rx_mode` (`dev_mc_sync`,
@@ -263,7 +263,7 @@ fn push_rx_mode(real_uid: DevUid, have: &mut RxMode, want: &RxMode) -> Result<()
     crate::rx_mode::push_addrs(ns, ifindex, &mut have.addrs, &want.addrs)
 }
 
-static VLANS: IrqSafeSpinLock<Vec<Vlan>> = IrqSafeSpinLock::new(Vec::new());
+static VLANS: SharedRegistryLock<Vec<Vlan>> = SharedRegistryLock::new(Vec::new());
 /// Number of VLAN devices: the receive and notifier paths skip all work
 /// while it is zero.
 static NR_VLANS: AtomicUsize = AtomicUsize::new(0);
@@ -733,7 +733,7 @@ pub const NETIF_F_CSUM_MASK: u64 = (1 << 1) | (1 << 3) | (1 << 4);
 pub const NETIF_F_TSO_BOTH: u64 = (1 << 16) | (1 << 20);
 
 /// `dev->vlan_features` the drivers published, by device.
-static VLAN_FEATURES: IrqSafeSpinLock<Vec<(DevUid, u64)>> = IrqSafeSpinLock::new(Vec::new());
+static VLAN_FEATURES: SharedRegistryLock<Vec<(DevUid, u64)>> = SharedRegistryLock::new(Vec::new());
 
 /// Publish interface `name`'s `dev->vlan_features` (`NETIF_F_*_BIT`
 /// numbering): the offloads its transmit path performs on a frame that
@@ -1700,7 +1700,7 @@ const EPERM: i32 = 1;
 
 /// `vlan_net->name_type` per network namespace
 /// (`VLAN_NAME_TYPE_RAW_PLUS_VID_NO_PAD` until set, `vlan_init_net`).
-static NAME_TYPES: IrqSafeSpinLock<Vec<(u64, u32)>> = IrqSafeSpinLock::new(Vec::new());
+static NAME_TYPES: SharedRegistryLock<Vec<(u64, u32)>> = SharedRegistryLock::new(Vec::new());
 
 fn name_type(net_ns_id: u64) -> u32 {
     NAME_TYPES
@@ -1901,7 +1901,7 @@ const VLAN_NAME_TYPE_STR: [&str; 4] = [
 /// and procfs shows the one that programs see.
 /// `(register, unregister)` for a VLAN device's `/proc/net/vlan/<dev>` file.
 type ProcHooks = (fn(&str), fn(&str));
-static PROC_HOOKS: IrqSafeSpinLock<Option<ProcHooks>> = IrqSafeSpinLock::new(None);
+static PROC_HOOKS: SharedRegistryLock<Option<ProcHooks>> = SharedRegistryLock::new(None);
 
 /// Install the `/proc/net/vlan/<dev>` add / remove hooks, and add the
 /// files of the VLAN devices that already exist.

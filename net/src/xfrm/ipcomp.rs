@@ -55,7 +55,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::state::{StateConfig, XfrmState, EINVAL};
 use super::uapi::*;
@@ -204,7 +204,7 @@ pub fn threshold(name: &str) -> Option<usize> {
 pub struct IpcompData {
     pub threshold: usize,
     pub tfm: &'static dyn Compressor,
-    tunnel: IrqSafeSpinLock<Option<TunnelRef>>,
+    tunnel: SharedRegistryLock<Option<TunnelRef>>,
 }
 
 impl core::fmt::Debug for IpcompData {
@@ -267,7 +267,7 @@ pub(crate) fn init_state(
     let data = IpcompData {
         threshold,
         tfm,
-        tunnel: IrqSafeSpinLock::new(None),
+        tunnel: SharedRegistryLock::new(None),
     };
     if p.mode == XFRM_MODE_TUNNEL {
         let t = tunnel_attach(net_ns_id, cfg, sel)?;
@@ -369,7 +369,7 @@ struct Spi6Table {
     last: BTreeMap<u64, u32>,
 }
 
-static SPI6: IrqSafeSpinLock<Spi6Table> = IrqSafeSpinLock::new(Spi6Table {
+static SPI6: SharedRegistryLock<Spi6Table> = SharedRegistryLock::new(Spi6Table {
     by_addr: BTreeMap::new(),
     by_spi: BTreeSet::new(),
     last: BTreeMap::new(),

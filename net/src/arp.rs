@@ -28,7 +28,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 // ── Cache entry + ring buffer ───────────────────────────────────────
 
@@ -148,7 +148,7 @@ impl fmt::Debug for IfaceArp {
     }
 }
 
-static ARP_CACHES: IrqSafeSpinLock<Vec<IfaceArp>> = IrqSafeSpinLock::new(Vec::new());
+static ARP_CACHES: SharedRegistryLock<Vec<IfaceArp>> = SharedRegistryLock::new(Vec::new());
 
 /// Look up an IP → MAC mapping in the named interface's ARP cache.
 pub fn lookup(iface_name: &str, ip: [u8; 4]) -> Option<[u8; 6]> {

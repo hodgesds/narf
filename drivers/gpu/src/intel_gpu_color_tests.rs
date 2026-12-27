@@ -5,10 +5,10 @@
 use super::*;
 use alloc::{collections::BTreeMap, sync::Arc};
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 #[derive(Clone)]
-struct Registers(Arc<IrqSafeSpinLock<BTreeMap<u64, u32>>>);
+struct Registers(Arc<SharedRegistryLock<BTreeMap<u64, u32>>>);
 impl MmioWindow for Registers {
     fn read32(&self, r: u64) -> u32 {
         self.0.lock().get(&r).copied().unwrap_or(0)
@@ -18,7 +18,7 @@ impl MmioWindow for Registers {
     }
 }
 fn registers() -> Registers {
-    let io = Registers(Arc::new(IrqSafeSpinLock::new(BTreeMap::new())));
+    let io = Registers(Arc::new(SharedRegistryLock::new(BTreeMap::new())));
     io.write32(0x70180, 0x84000000);
     io.write32(0x701cc, 1 << 13);
     io.write32(FRAME, 10);

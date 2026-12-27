@@ -11,10 +11,10 @@
 //! every other configuration path waits for it. NARF's stand-in keeps those
 //! two properties without masking interrupts:
 //!
-//! * The lock is an owner word (no `IrqSafeSpinLock`), so interrupts keep
+//! * The lock is an owner word (no `SharedRegistryLock`), so interrupts keep
 //!   the holder's state while it is held: a driver op under it may wait for
 //!   an IRQ or tick the sleep pumps. It must not be taken with an
-//!   `IrqSafeSpinLock` held, nor from an interrupt handler (Linux forbids
+//!   `SharedRegistryLock` held, nor from an interrupt handler (Linux forbids
 //!   both: `might_sleep()` in `mutex_lock`).
 //! * A waiter spins briefly, then yields its stackful task to the executor
 //!   (`cooperative_yield`), so a holder descheduled on the same CPU runs and
@@ -65,7 +65,7 @@ fn current_owner() -> u64 {
 
 /// A held [`rtnl_lock`]. Not `Send`: an `async fn` that keeps it across
 /// an `.await` cannot be spawned (the same compile-time guard
-/// `IrqSafeSpinLockGuard` gives), since another task could then take a lock
+/// `SharedRegistryLockGuard` gives), since another task could then take a lock
 /// its owner word says this task holds.
 #[must_use = "dropping the guard releases rtnl_lock"]
 #[derive(Debug)]

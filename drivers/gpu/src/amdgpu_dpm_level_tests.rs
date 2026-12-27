@@ -312,10 +312,10 @@ fn dpm_level_control_queue_applies_in_acceptance_order() -> TestResult {
         future::Future,
         task::{Context, Poll, Waker},
     };
-    use narf_lib::mutex::Mutex;
+    use narf_lib::mutex::SharedMutex;
     use ForcedLevel::*;
     let queue: ControlQueue<ForcedLevel> = ControlQueue::new();
-    let serial = Mutex::new(());
+    let serial = SharedMutex::new(());
     let applied = RefCell::new(Vec::new());
     let record = |level: ForcedLevel| {
         applied.borrow_mut().push(level);

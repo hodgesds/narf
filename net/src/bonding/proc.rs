@@ -10,7 +10,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::options::{opt_val_name, Opt};
 use super::{
@@ -27,7 +27,7 @@ const UTS_RELEASE: &str = "7.0.0-narf";
 /// What adds the file of a bond, by name and network namespace, and what
 /// removes it.
 type ProcHooks = (fn(&str, u64), fn(&str));
-static PROC_HOOKS: IrqSafeSpinLock<Option<ProcHooks>> = IrqSafeSpinLock::new(None);
+static PROC_HOOKS: SharedRegistryLock<Option<ProcHooks>> = SharedRegistryLock::new(None);
 
 /// Install the `/proc/net/bonding/<bond>` add / remove hooks, and add files
 /// for bonds that already exist.

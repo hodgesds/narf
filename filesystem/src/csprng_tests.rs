@@ -824,7 +824,7 @@ kernel_test_in!("filesystem/csprng", csprng_seed_gets_a_minute_old);
 /// pool after a seed and after a slice of output, and only then does the pool's
 /// key change (`crng_make_state`).
 fn csprng_processors_have_keys_of_their_own() -> TestResult {
-    let pool = IrqSafeSpinLock::new(PoolState::uninit());
+    let pool = SharedRegistryLock::new(PoolState::uninit());
     let generation = AtomicU64::new(1);
     pool.lock().install(&[0x21; 32], SeedClass::SeedGrade);
     let (mut one, mut two) = (CpuCrng::new(), CpuCrng::new());

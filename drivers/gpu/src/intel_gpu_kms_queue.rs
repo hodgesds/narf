@@ -8,10 +8,11 @@
 use super::*;
 use alloc::collections::{BTreeMap, VecDeque};
 use narf_filesystem::{DrmFence, InstallFdError};
-use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
+use narf_lib::{mutex::SharedMutex, sync::SharedRegistryLock};
 
 const MAX_COMMITS: usize = 32;
-static QUEUES: IrqSafeSpinLock<BTreeMap<u32, Arc<Queue>>> = IrqSafeSpinLock::new(BTreeMap::new());
+static QUEUES: SharedRegistryLock<BTreeMap<u32, Arc<Queue>>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 pub(super) fn for_card(index: u32, mode: ModeState) -> Arc<Queue> {
     QUEUES
@@ -22,12 +23,12 @@ pub(super) fn for_card(index: u32, mode: ModeState) -> Arc<Queue> {
 }
 
 pub(super) struct Completion {
-    result: IrqSafeSpinLock<Option<Result<FlipStamp, FsError>>>,
+    result: SharedRegistryLock<Option<Result<FlipStamp, FsError>>>,
 }
 impl Completion {
     fn new() -> Self {
         Self {
-            result: IrqSafeSpinLock::new(None),
+            result: SharedRegistryLock::new(None),
         }
     }
     fn finish(&self, result: Result<FlipStamp, FsError>) {
@@ -141,8 +142,8 @@ struct State {
 }
 pub(super) struct Queue {
     mode: ModeState,
-    admission: Mutex<()>,
-    state: IrqSafeSpinLock<State>,
+    admission: SharedMutex<()>,
+    state: SharedRegistryLock<State>,
 }
 #[derive(Debug)]
 pub(super) enum SubmitError {
@@ -159,8 +160,8 @@ impl Queue {
     pub(super) fn new(mode: ModeState) -> Self {
         Self {
             mode,
-            admission: Mutex::new(()),
-            state: IrqSafeSpinLock::new(State {
+            admission: SharedMutex::new(()),
+            state: SharedRegistryLock::new(State {
                 jobs: VecDeque::new(),
                 running: false,
                 projected: None,

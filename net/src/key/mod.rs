@@ -49,7 +49,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use zeroize::Zeroize;
 
 use self::msg::{proto2satype, set_hdr, Hdr};
@@ -164,8 +164,8 @@ struct Inner {
 /// A PF_KEY socket (`struct pfkey_sock`).
 pub struct PfkeySock {
     net_ns_id: u64,
-    inner: IrqSafeSpinLock<Inner>,
-    dump: IrqSafeSpinLock<Option<Dump>>,
+    inner: SharedRegistryLock<Inner>,
+    dump: SharedRegistryLock<Option<Dump>>,
     /// POLL_IN while a message is queued; POLL_OUT always.
     readiness: Readiness,
 }
@@ -179,7 +179,7 @@ impl core::fmt::Debug for PfkeySock {
 }
 
 /// Every PF_KEY socket (`net_pfkey->table`, all namespaces).
-static SOCKS: IrqSafeSpinLock<Vec<Weak<PfkeySock>>> = IrqSafeSpinLock::new(Vec::new());
+static SOCKS: SharedRegistryLock<Vec<Weak<PfkeySock>>> = SharedRegistryLock::new(Vec::new());
 
 /// The live PF_KEY sockets of `net_ns_id`.
 fn socks_in(net_ns_id: u64) -> Vec<Arc<PfkeySock>> {
@@ -242,7 +242,7 @@ impl PfkeySock {
     pub fn create(net_ns_id: u64, rcvbuf: usize, sndbuf: usize) -> Arc<Self> {
         let sock = Arc::new(Self {
             net_ns_id,
-            inner: IrqSafeSpinLock::new(Inner {
+            inner: SharedRegistryLock::new(Inner {
                 queue: VecDeque::new(),
                 rmem: 0,
                 rcvbuf,
@@ -250,7 +250,7 @@ impl PfkeySock {
                 registered: 0,
                 promisc: false,
             }),
-            dump: IrqSafeSpinLock::new(None),
+            dump: SharedRegistryLock::new(None),
             readiness: Readiness::new(POLL_OUT),
         });
         let mut v = SOCKS.lock();

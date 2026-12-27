@@ -77,7 +77,7 @@ use narf_filesystem::dma_buf::{DmaBufAttachOps, DmaBufCpuAccess, DmaDataDirectio
 use narf_filesystem::FsError;
 use narf_io::p2pdma::{P2pMapType, P2pTopology};
 use narf_io::sg::Segment;
-use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
+use narf_lib::{mutex::SharedMutex, sync::SharedRegistryLock};
 
 use crate::intel_gpu_gem::{GemObject, GemState};
 use crate::intel_gpu_gt::GtPlatform;
@@ -165,14 +165,14 @@ pub(crate) struct MoveNotify {
     /// built at an older count is stale.
     moves: AtomicU64,
     /// The cached table (`ttm_bo->sg`).
-    sg: IrqSafeSpinLock<Option<Arc<SgTable>>>,
+    sg: SharedRegistryLock<Option<Arc<SgTable>>>,
 }
 
 impl MoveNotify {
     fn new() -> Self {
         Self {
             moves: AtomicU64::new(0),
-            sg: IrqSafeSpinLock::new(None),
+            sg: SharedRegistryLock::new(None),
         }
     }
 }
@@ -201,9 +201,9 @@ pub(crate) struct Attachment {
     /// dma-buf, mapped without a pin.
     dynamic: bool,
     /// Serializes this attachment's pin and map.
-    serial: Mutex<()>,
+    serial: SharedMutex<()>,
     pinned: AtomicBool,
-    wakeref: IrqSafeSpinLock<Option<Box<dyn core::any::Any + Send>>>,
+    wakeref: SharedRegistryLock<Option<Box<dyn core::any::Any + Send>>>,
     mapping: Arc<MoveNotify>,
 }
 
@@ -309,9 +309,9 @@ fn attach_with<T: P2pTopology>(
         exporter,
         peer2peer,
         dynamic,
-        serial: Mutex::new(()),
+        serial: SharedMutex::new(()),
         pinned: AtomicBool::new(false),
-        wakeref: IrqSafeSpinLock::new(None),
+        wakeref: SharedRegistryLock::new(None),
         mapping,
     })
 }

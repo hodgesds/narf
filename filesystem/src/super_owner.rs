@@ -19,7 +19,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::{FsInstance, NsOwner};
 
@@ -36,7 +36,7 @@ impl Owned {
 }
 
 /// By [`FsInstance::backing_identity`].
-static OWNED: IrqSafeSpinLock<BTreeMap<usize, Owned>> = IrqSafeSpinLock::new(BTreeMap::new());
+static OWNED: SharedRegistryLock<BTreeMap<usize, Owned>> = SharedRegistryLock::new(BTreeMap::new());
 
 /// `fs`, which was just made, belongs to `owner`; `None` is the initial user
 /// namespace. One that exists already keeps the owner it has.

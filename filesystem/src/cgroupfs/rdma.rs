@@ -31,7 +31,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::controller::{Controller, ControllerState};
 use crate::FsError;
@@ -40,7 +40,8 @@ const FILES: &[&str] = &["rdma.current", "rdma.max"];
 
 /// Registered RDMA device names (e.g. `mlx5_0`). Populated by
 /// an RDMA driver at probe; empty on machines without one.
-static DEVICES: IrqSafeSpinLock<BTreeMap<&'static str, ()>> = IrqSafeSpinLock::new(BTreeMap::new());
+static DEVICES: SharedRegistryLock<BTreeMap<&'static str, ()>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// Register an RDMA device name so `rdma.current`/`rdma.max`
 /// carry its row. Call at probe.
@@ -105,7 +106,7 @@ impl Controller for RdmaController {
 
     fn new_state(&self, _parent: Option<Arc<dyn ControllerState>>) -> Arc<dyn ControllerState> {
         Arc::new(RdmaState {
-            max: IrqSafeSpinLock::new(BTreeMap::new()),
+            max: SharedRegistryLock::new(BTreeMap::new()),
         })
     }
 }
@@ -113,7 +114,7 @@ impl Controller for RdmaController {
 #[derive(Debug)]
 pub struct RdmaState {
     /// Per-device stored limits. Absent device ⇒ both `max`.
-    max: IrqSafeSpinLock<BTreeMap<&'static str, RdmaLimits>>,
+    max: SharedRegistryLock<BTreeMap<&'static str, RdmaLimits>>,
 }
 
 impl ControllerState for RdmaState {
@@ -220,7 +221,7 @@ mod tests {
         // Unregistered device: write refused, files stay empty
         // of its row (no inert stored limit).
         let state = RdmaState {
-            max: IrqSafeSpinLock::new(BTreeMap::new()),
+            max: SharedRegistryLock::new(BTreeMap::new()),
         };
         if state
             .write("rdma.max", b"no_such_dev0 hca_handle=1\n")

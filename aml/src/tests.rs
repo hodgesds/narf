@@ -2063,7 +2063,7 @@ kernel_test_in!("aml", smoke_aml_oregion_update_rule_write_as_zeros);
 
 // ── AML sync smoke tests ──────────────────────────────────────────────────────
 //
-// These tests add synthetic Mutex/Event/Method nodes to the global namespace
+// These tests add synthetic SharedMutex/Event/Method nodes to the global namespace
 // (no __reset_for_test call on the namespace) using unique 4-char NameSegs
 // SM1..SM6 / TGT to avoid collisions with any other test nodes.
 
@@ -2076,7 +2076,7 @@ fn name_seg_root(seg: &[u8; 4]) -> alloc::vec::Vec<u8> {
 }
 
 fn smoke_aml_sync_mutex_acquire_release() -> TestResult {
-    // Declare Mutex(\SM1_, 0) then Method(\SM2_, 0) {
+    // Declare SharedMutex(\SM1_, 0) then Method(\SM2_, 0) {
     //   Acquire(\SM1, 0xFFFF); Release(\SM1); Return(One)
     // }
     use alloc::vec::Vec;

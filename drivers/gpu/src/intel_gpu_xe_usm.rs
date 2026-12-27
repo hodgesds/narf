@@ -65,7 +65,7 @@ use core::{
     task::{Context, Poll, Waker},
 };
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// `XE_MAX_ASID` (`xe_device_types.h`): `BIT(20)`.
 pub(crate) const MAX_ASID: u32 = 1 << 20;
@@ -154,8 +154,8 @@ struct Queue {
 /// `xe->usm` of one device.
 #[derive(Debug)]
 pub struct Usm {
-    asids: IrqSafeSpinLock<Asids>,
-    queue: IrqSafeSpinLock<Queue>,
+    asids: SharedRegistryLock<Asids>,
+    queue: SharedRegistryLock<Queue>,
 }
 
 /// A VM's ASID (`vm->usm.asid`). Dropping it erases the ASID from the device
@@ -183,8 +183,8 @@ impl Drop for Asid {
 impl Usm {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
-            asids: IrqSafeSpinLock::new(Asids::default()),
-            queue: IrqSafeSpinLock::new(Queue::default()),
+            asids: SharedRegistryLock::new(Asids::default()),
+            queue: SharedRegistryLock::new(Queue::default()),
         })
     }
 

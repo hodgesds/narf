@@ -982,10 +982,10 @@ pub fn set_plane_format(crtc: u8, format: otg::SurfaceFormat) {
         slot.store(index as u8, core::sync::atomic::Ordering::Relaxed);
     }
 }
-static OUTPUT_COLOR: [narf_lib::sync::IrqSafeSpinLock<(
+static OUTPUT_COLOR: [narf_lib::sync::SharedRegistryLock<(
     u32,
     Option<crate::amdgpu_hdr::HdrOutputMetadata>,
-)>; 4] = [const { narf_lib::sync::IrqSafeSpinLock::new((0, None)) }; 4];
+)>; 4] = [const { narf_lib::sync::SharedRegistryLock::new((0, None)) }; 4];
 /// Light CRTC `crtc` with DRM's Colorspace `colorspace` and HDR metadata
 /// `hdr` (its connector's) from its next lighting on.
 pub fn set_output_color(
@@ -1003,8 +1003,8 @@ pub fn output_color(crtc: u8) -> (u32, Option<crate::amdgpu_hdr::HdrOutputMetada
         .get(usize::from(crtc))
         .map_or((0, None), |slot| *slot.lock())
 }
-static PLANE_SETUPS: [narf_lib::sync::IrqSafeSpinLock<PlaneSetup>; 4] =
-    [const { narf_lib::sync::IrqSafeSpinLock::new(PlaneSetup::NONE) }; 4];
+static PLANE_SETUPS: [narf_lib::sync::SharedRegistryLock<PlaneSetup>; 4] =
+    [const { narf_lib::sync::SharedRegistryLock::new(PlaneSetup::NONE) }; 4];
 /// Light CRTC `crtc` with DRM's planes `setup` from its next lighting on.
 pub fn set_plane_setup(crtc: u8, setup: PlaneSetup) {
     if let Some(slot) = PLANE_SETUPS.get(usize::from(crtc)) {
@@ -1017,8 +1017,8 @@ pub fn plane_setup(crtc: u8) -> PlaneSetup {
         .get(usize::from(crtc))
         .map_or(PlaneSetup::NONE, |slot| *slot.lock())
 }
-type CrtcColor = narf_lib::sync::IrqSafeSpinLock<Option<alloc::sync::Arc<otg::ColorProgram>>>;
-static CRTC_COLORS: [CrtcColor; 4] = [const { narf_lib::sync::IrqSafeSpinLock::new(None) }; 4];
+type CrtcColor = narf_lib::sync::SharedRegistryLock<Option<alloc::sync::Arc<otg::ColorProgram>>>;
+static CRTC_COLORS: [CrtcColor; 4] = [const { narf_lib::sync::SharedRegistryLock::new(None) }; 4];
 /// Light CRTC `crtc` with DRM's CRTC color `program` (its CTM and
 /// GAMMA_LUT; None: bypass), on whichever head pipe its stream acquires.
 pub fn set_crtc_color(crtc: u8, program: Option<alloc::sync::Arc<otg::ColorProgram>>) {
@@ -1227,8 +1227,8 @@ type PinnedSearch = (
     u8,
     bool,
 );
-static PINNED_SEARCH: narf_lib::sync::IrqSafeSpinLock<Option<PinnedSearch>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static PINNED_SEARCH: narf_lib::sync::SharedRegistryLock<Option<PinnedSearch>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 
 /// A selected sink's whole scanned EDID (extensions included).
 fn edid_of(ports: &[display::Port], paths: &[inventory::Path], s: &Selection) -> Vec<u8> {

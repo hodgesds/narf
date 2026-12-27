@@ -37,7 +37,7 @@ use alloc::vec::Vec;
 
 use narf_drivers_i2c::registry::{self, I2cAdapter};
 use narf_drivers_i2c::I2cBus;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// `"AMDGPU DM i2c hw bus %d"` for DC link `link_index`.
 pub fn amdgpu_dm_i2c_name(link_index: u32) -> String {
@@ -68,7 +68,7 @@ pub fn pci_parent(device: &narf_bus::BusDevice) -> Option<String> {
 }
 
 /// Adapters registered per card, keyed by the card's BAR physical address.
-static CARDS: IrqSafeSpinLock<Vec<(u64, Arc<I2cAdapter>)>> = IrqSafeSpinLock::new(Vec::new());
+static CARDS: SharedRegistryLock<Vec<(u64, Arc<I2cAdapter>)>> = SharedRegistryLock::new(Vec::new());
 
 /// `i2c_add_adapter` for one DDC bus of card `card`. `None` when a bus with
 /// the same registry key ([`I2cBus::name`]) is already registered: a
@@ -123,8 +123,8 @@ pub fn adapters_of(card: u64) -> Vec<Arc<I2cAdapter>> {
 
 /// Each connector's DDC adapter (`drm_connector_init_with_ddc`'s
 /// `connector->ddc`), by DRM card index and connector id.
-static CONNECTOR_DDC: IrqSafeSpinLock<Vec<(u32, u32, Arc<I2cAdapter>)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static CONNECTOR_DDC: SharedRegistryLock<Vec<(u32, u32, Arc<I2cAdapter>)>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// Record `adapter` as the DDC bus of connector `connector` of DRM card
 /// `card` and link it from the connector's sysfs device (`ddc`), now or

@@ -15,7 +15,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::{get_root, pci_host_name, pci_slot_name, Kobject};
 
@@ -23,7 +23,7 @@ use super::{get_root, pci_host_name, pci_slot_name, Kobject};
 /// populate calls it again.
 pub type PciFunctionHook = fn(&Arc<Kobject>, narf_bus::BusDevice);
 
-static HOOKS: IrqSafeSpinLock<Vec<PciFunctionHook>> = IrqSafeSpinLock::new(Vec::new());
+static HOOKS: SharedRegistryLock<Vec<PciFunctionHook>> = SharedRegistryLock::new(Vec::new());
 
 /// Install `hook` (once; a second install of the same function is a
 /// no-op) and run it for every PCI function already in sysfs.

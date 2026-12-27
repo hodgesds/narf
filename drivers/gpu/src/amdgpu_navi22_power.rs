@@ -24,7 +24,7 @@ use crate::amdgpu_smu_navi22 as smu;
 use crate::amdgpu_smu_navi22_telemetry::{Limits, Metrics, Sensor, Value, CRIT_HYST_MILLI};
 use alloc::{format, string::String, vec::Vec};
 use narf_filesystem::FsError;
-use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
+use narf_lib::{mutex::SharedMutex, sync::SharedRegistryLock};
 
 /// What sensor reads are answered from besides the hardware, for hwmon and
 /// diagnostics.
@@ -55,7 +55,7 @@ impl Snapshot {
     }
 }
 
-static SNAPSHOT: IrqSafeSpinLock<Option<Snapshot>> = IrqSafeSpinLock::new(None);
+static SNAPSHOT: SharedRegistryLock<Option<Snapshot>> = SharedRegistryLock::new(None);
 
 pub fn snapshot() -> Option<Snapshot> {
     *SNAPSHOT.lock()
@@ -207,7 +207,7 @@ pub(crate) fn power_cap_request(limits: Option<Limits>, bytes: &[u8]) -> Result<
 /// Accepted `power1_cap` writes, applied one at a time in acceptance order.
 static CAP_WRITES: crate::amdgpu_dpm_level::ControlQueue<u32> =
     crate::amdgpu_dpm_level::ControlQueue::new();
-static CAP_CONTROL: Mutex<()> = Mutex::new(());
+static CAP_CONTROL: SharedMutex<()> = SharedMutex::new(());
 
 async fn apply_power_cap(watts: u32) {
     if let Err(e) = crate::amdgpu_navi22_platform::set_power_cap(watts).await {

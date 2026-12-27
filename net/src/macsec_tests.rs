@@ -34,7 +34,7 @@ fn hex(text: &str) -> Vec<u8> {
         .collect()
 }
 
-static CAPTURED: IrqSafeSpinLock<Vec<(u64, Vec<u8>)>> = IrqSafeSpinLock::new(Vec::new());
+static CAPTURED: SharedRegistryLock<Vec<(u64, Vec<u8>)>> = SharedRegistryLock::new(Vec::new());
 fn cap_send(cookie: u64, frame: &[u8], _: crate::TxMeta) -> core::result::Result<(), ()> {
     CAPTURED.lock().push((cookie, frame.to_vec()));
     Ok(())
@@ -472,7 +472,7 @@ type OpRecord = (&'static str, u8, usize, Option<Sci>);
 /// Records each op as an [`OpRecord`].
 #[derive(Debug)]
 struct Recorder {
-    calls: IrqSafeSpinLock<Vec<OpRecord>>,
+    calls: SharedRegistryLock<Vec<OpRecord>>,
     fail: AtomicBool,
 }
 impl Recorder {
@@ -562,7 +562,7 @@ fn send(_: &[u8], _: crate::TxMeta) -> core::result::Result<(), ()> {
 }
 fn recorder() -> Arc<Recorder> {
     Arc::new(Recorder {
-        calls: IrqSafeSpinLock::new(Vec::new()),
+        calls: SharedRegistryLock::new(Vec::new()),
         fail: AtomicBool::new(false),
     })
 }

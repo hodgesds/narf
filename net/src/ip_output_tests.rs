@@ -30,7 +30,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::ip_output::{
     self, frag_stats_in, FragStats, OutputError, IP_PMTUDISC_DO, IP_PMTUDISC_DONT,
@@ -59,7 +59,7 @@ const DF: u16 = 0x4000;
 const MF: u16 = 0x2000;
 const OFFSET: u16 = 0x1FFF;
 
-static TX: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
+static TX: SharedRegistryLock<Vec<Vec<u8>>> = SharedRegistryLock::new(Vec::new());
 
 fn capture(frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
     TX.lock().push(frame.to_vec());
@@ -971,7 +971,7 @@ fn smoke_mac_addresses_go_into_the_random_pool() -> TestResult {
     const NAME: &str = "ipout-mac0";
     const FIRST: [u8; 6] = [0x02, 0x72, 0x6e, 0x64, 0, 1];
     const SECOND: [u8; 6] = [0x02, 0x72, 0x6e, 0x64, 0, 2];
-    static SEEN: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
+    static SEEN: SharedRegistryLock<Vec<Vec<u8>>> = SharedRegistryLock::new(Vec::new());
     SEEN.lock().clear();
     crate::iface::register(NAME, FIRST, capture);
     let mut after_open = false;

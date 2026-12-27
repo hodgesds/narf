@@ -32,9 +32,9 @@ use narf_input::evdev::{
 };
 use narf_input::ff::{self, FfDevice, FfDriver, FfEffect, FfError, FfFuture};
 use narf_input::{abs, AxisInfo};
-use narf_lib::mutex::Mutex;
+use narf_lib::mutex::SharedMutex;
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_time::timer::{jiffies, msecs_to_jiffies, TimeoutHandle};
 
 use super::{has_type, ioc, pack_record, unpack_linux_event, LINUX_INPUT_EVENT_SIZE};
@@ -204,7 +204,7 @@ struct ChannelInner {
 
 /// The file's read side, which the device holds on to as well.
 struct Channel {
-    inner: IrqSafeSpinLock<ChannelInner>,
+    inner: SharedRegistryLock<ChannelInner>,
     /// `uinput_poll`: always writable, readable while events are queued.
     readiness: Readiness,
 }
@@ -212,7 +212,7 @@ struct Channel {
 impl Channel {
     fn new() -> Self {
         Self {
-            inner: IrqSafeSpinLock::new(ChannelInner {
+            inner: SharedRegistryLock::new(ChannelInner {
                 device: None,
                 devices: 0,
                 requests: 0,
@@ -563,8 +563,8 @@ impl Draft {
 
 /// `/dev/uinput`. Each open is one device to be.
 pub struct UinputControlFile {
-    draft: Mutex<Draft>,
-    created: IrqSafeSpinLock<Option<(DeviceId, Arc<DeviceNode>)>>,
+    draft: SharedMutex<Draft>,
+    created: SharedRegistryLock<Option<(DeviceId, Arc<DeviceNode>)>>,
     channel: Arc<Channel>,
 }
 
@@ -594,8 +594,8 @@ impl UinputControlFile {
     /// `uinput_open`.
     pub fn new() -> Self {
         Self {
-            draft: Mutex::new(Draft::default()),
-            created: IrqSafeSpinLock::new(None),
+            draft: SharedMutex::new(Draft::default()),
+            created: SharedRegistryLock::new(None),
             channel: Arc::new(Channel::new()),
         }
     }

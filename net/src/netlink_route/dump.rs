@@ -2214,8 +2214,8 @@ type AddrLabel = ([u8; 16], u8, u32);
 /// keyed by namespace id.
 type AddrLabelTables = alloc::collections::BTreeMap<u64, Vec<AddrLabel>>;
 
-static ADDRLABELS: narf_lib::sync::IrqSafeSpinLock<AddrLabelTables> =
-    narf_lib::sync::IrqSafeSpinLock::new(alloc::collections::BTreeMap::new());
+static ADDRLABELS: narf_lib::sync::SharedRegistryLock<AddrLabelTables> =
+    narf_lib::sync::SharedRegistryLock::new(alloc::collections::BTreeMap::new());
 
 /// Linux's default label table (`ip6addrlbl_init_table`).
 fn addrlabel_defaults() -> Vec<AddrLabel> {

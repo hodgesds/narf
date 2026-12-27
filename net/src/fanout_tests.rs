@@ -400,7 +400,7 @@ kernel_test_in!("net/fanout", smoke_fanout_hooks_run_newest_first);
 struct Filter {
     keep: u32,
     pick: u32,
-    seen: narf_lib::sync::IrqSafeSpinLock<Vec<(usize, u16, u8)>>,
+    seen: narf_lib::sync::SharedRegistryLock<Vec<(usize, u16, u8)>>,
 }
 impl crate::raw_sock::SkFilterProg for Filter {
     fn run(&self, skb: &crate::raw_sock::SkFilterSkb<'_>) -> u32 {
@@ -433,7 +433,7 @@ fn smoke_fanout_ebpf_filter_and_demux() -> TestResult {
         let filter = Arc::new(Filter {
             keep: 20,
             pick: 0,
-            seen: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
+            seen: narf_lib::sync::SharedRegistryLock::new(Vec::new()),
         });
         s.set_sk_filter(Some(SkFilter::Ebpf(filter.clone())));
         let f = udp_frame(A, B, 1000, 2000);
@@ -457,7 +457,7 @@ fn smoke_fanout_ebpf_filter_and_demux() -> TestResult {
         let demux = Arc::new(Filter {
             keep: 0,
             pick: 3,
-            seen: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
+            seen: narf_lib::sync::SharedRegistryLock::new(Vec::new()),
         });
         if a.fanout_add(u16::from(PACKET_FANOUT_LB), 0x77, 0).is_err()
             || a.fanout_set_data_ebpf(demux.clone()) != Err(22)

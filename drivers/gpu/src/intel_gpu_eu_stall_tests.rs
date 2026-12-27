@@ -28,8 +28,8 @@ struct Registers {
     fail_restore: bool,
 }
 struct Shared {
-    state: IrqSafeSpinLock<Registers>,
-    memory: IrqSafeSpinLock<Option<Arc<Memory>>>,
+    state: SharedRegistryLock<Registers>,
+    memory: SharedRegistryLock<Option<Arc<Memory>>>,
     live: AtomicUsize,
     allocations: AtomicUsize,
     freed: AtomicUsize,
@@ -41,11 +41,11 @@ struct Shared {
 impl Shared {
     fn new(group: u8) -> Arc<Self> {
         Arc::new(Self {
-            state: IrqSafeSpinLock::new(Registers {
+            state: SharedRegistryLock::new(Registers {
                 selector: 0x80000605,
                 ..Default::default()
             }),
-            memory: IrqSafeSpinLock::new(None),
+            memory: SharedRegistryLock::new(None),
             live: AtomicUsize::new(0),
             allocations: AtomicUsize::new(0),
             freed: AtomicUsize::new(0),
@@ -540,15 +540,15 @@ kernel_test_in!(
 );
 
 struct Wire {
-    bytes: IrqSafeSpinLock<Vec<u8>>,
-    installed: IrqSafeSpinLock<Option<Arc<dyn FileOps>>>,
+    bytes: SharedRegistryLock<Vec<u8>>,
+    installed: SharedRegistryLock<Option<Arc<dyn FileOps>>>,
     fail_install: AtomicBool,
 }
 impl Wire {
     fn new() -> Self {
         Self {
-            bytes: IrqSafeSpinLock::new(alloc::vec![0;1024]),
-            installed: IrqSafeSpinLock::new(None),
+            bytes: SharedRegistryLock::new(alloc::vec![0;1024]),
+            installed: SharedRegistryLock::new(None),
             fail_install: AtomicBool::new(false),
         }
     }
@@ -740,7 +740,7 @@ struct Backend {
     layout: Info,
     shared: Arc<Shared>,
     io: Window,
-    collector: IrqSafeSpinLock<Option<Collector<Allocator>>>,
+    collector: SharedRegistryLock<Option<Collector<Allocator>>>,
     pending_attach: AtomicBool,
     revoke: AtomicBool,
     calls: AtomicUsize,
@@ -758,7 +758,7 @@ impl Backend {
             layout,
             shared,
             io,
-            collector: IrqSafeSpinLock::new(Some(collector)),
+            collector: SharedRegistryLock::new(Some(collector)),
             pending_attach: AtomicBool::new(false),
             revoke: AtomicBool::new(false),
             calls: AtomicUsize::new(0),

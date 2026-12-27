@@ -91,7 +91,7 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_memory::frame::MAX_NUMA_NODES;
 use narf_memory::memcg::{MemcgOps, MemcgUsage, ReclaimRounds};
 use narf_memory::MemcgPageKind;
@@ -455,7 +455,7 @@ struct MemcgEntry {
 
 #[derive(Debug)]
 struct MemcgSlot {
-    entry: IrqSafeSpinLock<Option<MemcgEntry>>,
+    entry: SharedRegistryLock<Option<MemcgEntry>>,
 }
 
 /// Slot `id - 1` describes memory cgroup `id`. Allocated with the first
@@ -465,8 +465,8 @@ static MEMCG_SLOTS: narf_lib::sync::OnceLock<alloc::boxed::Box<[MemcgSlot]>> =
     narf_lib::sync::OnceLock::new();
 /// Ids returned by released cgroups. Capacity for every id is reserved up
 /// front, so a release (which runs on the frame-free path) never allocates.
-static MEMCG_FREE_IDS: IrqSafeSpinLock<Vec<narf_memory::MemcgId>> =
-    IrqSafeSpinLock::new(Vec::new());
+static MEMCG_FREE_IDS: SharedRegistryLock<Vec<narf_memory::MemcgId>> =
+    SharedRegistryLock::new(Vec::new());
 /// Next never-used id.
 static MEMCG_NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
@@ -477,9 +477,15 @@ fn memcg_slots() -> Option<&'static [MemcgSlot]> {
 /// Allocate the id table. Runs once, from `ensure_hook_installed`, in the
 /// context of creating a cgroup, where allocation is fine.
 fn init_memcg_ids() {
+    // Both tables are read from reclaim/frame-free paths in any
+    // domain: build them shared, not in the creating domain.
+    narf_lib::sync::with_shared_alloc(init_memcg_ids_shared);
+}
+
+fn init_memcg_ids_shared() {
     let mut slots = Vec::with_capacity(MEMCG_ID_MAX);
     slots.resize_with(MEMCG_ID_MAX, || MemcgSlot {
-        entry: IrqSafeSpinLock::new(None),
+        entry: SharedRegistryLock::new(None),
     });
     let _ = MEMCG_SLOTS.set(slots.into_boxed_slice());
     let mut free = Vec::with_capacity(MEMCG_ID_MAX);
@@ -1218,18 +1224,18 @@ impl Controller for MemoryController {
                 pins: AtomicU64::new(0),
                 sock_pressure_until: AtomicU64::new(0),
                 zswap_current: AtomicU64::new(0),
-                min: IrqSafeSpinLock::new(0),
-                low: IrqSafeSpinLock::new(0),
-                high: IrqSafeSpinLock::new(None),
-                max: IrqSafeSpinLock::new(None),
-                swap_high: IrqSafeSpinLock::new(None),
-                swap_max: IrqSafeSpinLock::new(None),
-                zswap_max: IrqSafeSpinLock::new(None),
+                min: SharedRegistryLock::new(0),
+                low: SharedRegistryLock::new(0),
+                high: SharedRegistryLock::new(None),
+                max: SharedRegistryLock::new(None),
+                swap_high: SharedRegistryLock::new(None),
+                swap_max: SharedRegistryLock::new(None),
+                zswap_max: SharedRegistryLock::new(None),
                 events: [const { AtomicU64::new(0) }; MEMORY_EVENTS],
                 events_local: [const { AtomicU64::new(0) }; MEMORY_EVENTS],
                 pages: [const { [const { AtomicU64::new(0) }; PAGE_KINDS] }; MAX_NUMA_NODES],
                 oom_group: AtomicBool::new(false),
-                oom_victim: IrqSafeSpinLock::new(None),
+                oom_victim: SharedRegistryLock::new(None),
                 zswap_writeback: AtomicBool::new(true),
             });
         register_memcg(&state, parent.as_ref());
@@ -1262,18 +1268,18 @@ pub struct MemoryState {
     /// `memory.zswap.current` — accounting-only (no zswap seam in the
     /// allocator), so this stays 0 like `swap_current`.
     zswap_current: AtomicU64,
-    min: IrqSafeSpinLock<u64>,
-    low: IrqSafeSpinLock<u64>,
+    min: SharedRegistryLock<u64>,
+    low: SharedRegistryLock<u64>,
     /// `None` = "max".
-    high: IrqSafeSpinLock<Option<u64>>,
-    max: IrqSafeSpinLock<Option<u64>>,
+    high: SharedRegistryLock<Option<u64>>,
+    max: SharedRegistryLock<Option<u64>>,
     /// `memory.swap.high` — going over it only counts an event.
-    swap_high: IrqSafeSpinLock<Option<u64>>,
-    swap_max: IrqSafeSpinLock<Option<u64>>,
+    swap_high: SharedRegistryLock<Option<u64>>,
+    swap_max: SharedRegistryLock<Option<u64>>,
     /// `memory.zswap.max` — stored limit, accounting-only (no effect),
     /// mirroring `swap_max`. Present so systemd can read it back rather
     /// than seeing ENOENT and logging a spurious debug error.
-    zswap_max: IrqSafeSpinLock<Option<u64>>,
+    zswap_max: SharedRegistryLock<Option<u64>>,
     zswap_writeback: AtomicBool,
     /// `memory.events` and `memory.swap.events`: this cgroup's events and
     /// every descendant's (Linux `memory_events`).
@@ -1290,7 +1296,7 @@ pub struct MemoryState {
     oom_group: AtomicBool,
     /// The last process killed here or below for lack of memory, and until when
     /// (`CLOCK_MONOTONIC`, ns) its exit is waited for before another is.
-    oom_victim: IrqSafeSpinLock<Option<(u64, u64)>>,
+    oom_victim: SharedRegistryLock<Option<(u64, u64)>>,
 }
 
 impl Drop for MemoryState {
@@ -1349,7 +1355,7 @@ fn max_line(v: &Option<u64>) -> String {
 /// memory controller's `high`/`max` locks, so even a tiny `format!` under one
 /// of these guards can self-deadlock on a slab refill.
 fn locked_max_line_with(
-    limit: &IrqSafeSpinLock<Option<u64>>,
+    limit: &SharedRegistryLock<Option<u64>>,
     after_snapshot: impl FnOnce(),
 ) -> String {
     let value = *limit.lock();
@@ -1357,11 +1363,11 @@ fn locked_max_line_with(
     max_line(&value)
 }
 
-fn locked_max_line(limit: &IrqSafeSpinLock<Option<u64>>) -> String {
+fn locked_max_line(limit: &SharedRegistryLock<Option<u64>>) -> String {
     locked_max_line_with(limit, || {})
 }
 
-fn locked_u64_line(value: &IrqSafeSpinLock<u64>) -> String {
+fn locked_u64_line(value: &SharedRegistryLock<u64>) -> String {
     let value = *value.lock();
     match value {
         u64::MAX => "max\n".into(),

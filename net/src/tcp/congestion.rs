@@ -441,7 +441,7 @@ pub struct AckSample {
 ///
 /// `Send + Sync + 'static` matches the other pluggable-policy traits
 /// (`power::GovernorPolicy`, `sched::Policy`, …) and lets the box live
-/// inside a `Tcb` that's stored behind an `IrqSafeSpinLock`.
+/// inside a `Tcb` that's stored behind an `SharedRegistryLock`.
 pub trait CongestionControl: Send + Sync + 'static {
     /// Stable identifier surfaced through `TCP_CONGESTION` getsockopt.
     fn name(&self) -> &'static str;

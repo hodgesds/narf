@@ -32,7 +32,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use narf_block::BlockDeviceSync;
 use narf_lib::readiness::WaitQueue;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_memory::swap::{RemoveSwapError, SwapTier};
 use narf_memory::swap_block::{
     parse_swap_header, BlockSwapBackend, SwapBlockIo, SwapHeaderError, SWAP_SECTOR_SIZE,
@@ -126,7 +126,7 @@ struct Area {
     mount: Option<Arc<SuperActive>>,
 }
 
-static AREAS: IrqSafeSpinLock<Vec<Area>> = IrqSafeSpinLock::new(Vec::new());
+static AREAS: SharedRegistryLock<Vec<Area>> = SharedRegistryLock::new(Vec::new());
 /// `AREAS.len()`, for [`is_active`] on the write path.
 static AREA_COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -706,7 +706,7 @@ mod tests {
     struct Recorder {
         block: u32,
         capacity: u64,
-        reads: IrqSafeSpinLock<Vec<(u64, u64)>>,
+        reads: SharedRegistryLock<Vec<(u64, u64)>>,
     }
 
     impl Recorder {
@@ -714,7 +714,7 @@ mod tests {
             Arc::new(Self {
                 block,
                 capacity,
-                reads: IrqSafeSpinLock::new(Vec::new()),
+                reads: SharedRegistryLock::new(Vec::new()),
             })
         }
     }

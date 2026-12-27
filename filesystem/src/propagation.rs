@@ -44,7 +44,7 @@ use core::ops::Range;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use narf_capabilities::{Cap, Write};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::{
     alloc_mount_id, attach_child_dentry, attach_index, build_bind_fs, build_clone_fs,
@@ -57,7 +57,7 @@ use crate::{
 /// `namespace_sem`: serialises changes to mount topology and propagation
 /// across every mount table. Taken before a table's own lock. Nothing that
 /// can wait runs under it.
-pub(crate) static TOPOLOGY: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
+pub(crate) static TOPOLOGY: SharedRegistryLock<()> = SharedRegistryLock::new(());
 
 /// `mnt_group_ida`. Ids start at 1: 0 is "in no group".
 static NEXT_GROUP_ID: AtomicU64 = AtomicU64::new(1);
@@ -72,7 +72,7 @@ struct PeerGroup {
     id: u64,
     /// The group this one receives from (`mnt_master` of its members). Read
     /// it with [`PeerGroup::master`], which skips groups that emptied.
-    master: IrqSafeSpinLock<Option<Arc<PeerGroup>>>,
+    master: SharedRegistryLock<Option<Arc<PeerGroup>>>,
     /// Mounts in the group, detached ones included.
     members: AtomicUsize,
 }
@@ -86,7 +86,7 @@ impl PeerGroup {
         }
         Arc::new(Self {
             id: NEXT_GROUP_ID.fetch_add(1, Ordering::Relaxed),
-            master: IrqSafeSpinLock::new(master),
+            master: SharedRegistryLock::new(master),
             members: AtomicUsize::new(0),
         })
     }

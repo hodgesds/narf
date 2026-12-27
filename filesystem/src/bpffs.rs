@@ -68,7 +68,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, Mode, Stat};
 
@@ -208,7 +208,7 @@ pub struct BpfDir {
     ino: u64,
     /// The mount's `st_dev`, shared by everything created in it.
     dev: u64,
-    entries: IrqSafeSpinLock<BTreeMap<String, BpfEntry>>,
+    entries: SharedRegistryLock<BTreeMap<String, BpfEntry>>,
     perms: AtomicU32,
     uid: AtomicU32,
     gid: AtomicU32,
@@ -228,7 +228,7 @@ impl BpfDir {
         Self {
             ino,
             dev,
-            entries: IrqSafeSpinLock::new(BTreeMap::new()),
+            entries: SharedRegistryLock::new(BTreeMap::new()),
             perms: AtomicU32::new(u32::from(perms)),
             uid: AtomicU32::new(0),
             gid: AtomicU32::new(0),

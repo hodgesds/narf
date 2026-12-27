@@ -28,7 +28,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::iface::walk::by_ifindex_from;
 use crate::netlink_generic::{
@@ -570,7 +570,7 @@ pub struct NapiInfo {
     pub irq_suspend_timeout: u64,
 }
 
-static NAPIS: IrqSafeSpinLock<Vec<NapiInfo>> = IrqSafeSpinLock::new(Vec::new());
+static NAPIS: SharedRegistryLock<Vec<NapiInfo>> = SharedRegistryLock::new(Vec::new());
 static NEXT_NAPI_ID: AtomicU32 = AtomicU32::new(MIN_NAPI_ID);
 
 /// `netif_napi_add` + `napi_hash_add` for a NAPI instance of `ifname`: its
@@ -615,7 +615,8 @@ pub fn napi_by_id(napi_id: u32) -> Option<NapiInfo> {
 
 /// `(ifname, queue type, queue index, napi id)` set by
 /// `netif_queue_set_napi`.
-static QUEUE_NAPI: IrqSafeSpinLock<Vec<(String, u32, u32, u32)>> = IrqSafeSpinLock::new(Vec::new());
+static QUEUE_NAPI: SharedRegistryLock<Vec<(String, u32, u32, u32)>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// `netif_queue_set_napi(dev, queue_index, type, napi)`; `None` clears it.
 pub fn netif_queue_set_napi(ifname: &str, queue: u32, qtype: u32, napi_id: Option<u32>) {

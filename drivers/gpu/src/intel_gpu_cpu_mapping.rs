@@ -16,13 +16,14 @@
 use super::*;
 use alloc::sync::Weak;
 use core::sync::atomic::{AtomicBool, AtomicUsize};
+use narf_lib::sync::SharedRegistryLock;
 
 #[derive(Debug)]
 struct CpuBacking {
     object: Arc<GemObject>,
     /// The CPU frames of the object's current placement; [`relocate`]
     /// replaces them.
-    frames: IrqSafeSpinLock<Vec<u64>>,
+    frames: SharedRegistryLock<Vec<u64>>,
     owners: AtomicUsize,
     pending: AtomicUsize,
     /// A [`relocate`] is moving the aliases: no retire until it settles.
@@ -35,8 +36,8 @@ struct CpuMap {
     published: AtomicBool,
 }
 type FrameOwners = BTreeMap<u64, (Arc<CpuBacking>, usize)>;
-static FRAMES: IrqSafeSpinLock<FrameOwners> = IrqSafeSpinLock::new(BTreeMap::new());
-static BACKINGS: IrqSafeSpinLock<Vec<Weak<CpuBacking>>> = IrqSafeSpinLock::new(Vec::new());
+static FRAMES: SharedRegistryLock<FrameOwners> = SharedRegistryLock::new(BTreeMap::new());
+static BACKINGS: SharedRegistryLock<Vec<Weak<CpuBacking>>> = SharedRegistryLock::new(Vec::new());
 
 fn retire(backing: &Arc<CpuBacking>) {
     if backing.owners.load(Ordering::Acquire) != 0 || backing.moving.load(Ordering::Acquire) {
@@ -218,7 +219,7 @@ pub(super) fn backing(
                 index.try_reserve(1).map_err(|_| FsError::OutOfMemory)?;
                 let backing = Arc::new(CpuBacking {
                     object: object.clone(),
-                    frames: IrqSafeSpinLock::new(keys),
+                    frames: SharedRegistryLock::new(keys),
                     owners: AtomicUsize::new(0),
                     pending: AtomicUsize::new(0),
                     moving: AtomicBool::new(false),
@@ -391,7 +392,7 @@ struct KernelMap {
     /// a mapped one does.
     _mapping: Option<Arc<dyn narf_filesystem::MmapLifetime>>,
     /// The LMEM BAR answers only while the card is awake.
-    _awake: IrqSafeSpinLock<Option<alloc::boxed::Box<dyn core::any::Any + Send>>>,
+    _awake: SharedRegistryLock<Option<alloc::boxed::Box<dyn core::any::Any + Send>>>,
 }
 
 impl narf_filesystem::dma_buf::DmaBufVmap for KernelMap {
@@ -423,7 +424,7 @@ pub(crate) async fn vmap(
     Ok(Arc::new(KernelMap {
         object,
         _mapping: mapping,
-        _awake: IrqSafeSpinLock::new(awake),
+        _awake: SharedRegistryLock::new(awake),
     }))
 }
 

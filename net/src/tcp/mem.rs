@@ -24,7 +24,7 @@
 
 use core::sync::atomic::{AtomicI64, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_lib::sysctl::ipv4::{TCP_MAX_ORPHANS, TCP_WMEM_MIN};
 use narf_memory::PAGE_SIZE;
 use narf_scheduler::narf_time;
@@ -117,7 +117,7 @@ fn wait_for_memory(t: &mut Tcb) {
 /// ([`wait_for_memory`]) and there is some now, because its cgroup gave clean
 /// page cache back. Linux reclaims within the charge (GFP_KERNEL).
 #[cold]
-pub(super) fn made_room(t: &IrqSafeSpinLock<Tcb>) -> bool {
+pub(super) fn made_room(t: &SharedRegistryLock<Tcb>) -> bool {
     /// Pages for [`super::socket_buf`]'s next growth, or a part of it.
     const ROOM: u32 = 16;
     let memcg = {

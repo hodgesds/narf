@@ -84,7 +84,7 @@
 //! rather than guessed.
 
 use core::sync::atomic::{AtomicU8, Ordering};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::dp_aux::{AuxChannel, AuxCommand, AuxError, AuxRequest, AuxStatus};
 use crate::intel_gpu_aux::MmioWindow;
@@ -670,7 +670,7 @@ impl VbtPsr {
     }
 }
 
-static VBT: IrqSafeSpinLock<VbtPsr> = IrqSafeSpinLock::new(VbtPsr::Missing);
+static VBT: SharedRegistryLock<VbtPsr> = SharedRegistryLock::new(VbtPsr::Missing);
 
 /// Install the probe's VBT facts ([`VbtPsr::Missing`] without a VBT).
 pub fn install_vbt(vbt: VbtPsr) {
@@ -1995,7 +1995,8 @@ fn replay_refusal(refusal: panel_replay::Refusal) -> Refusal {
 /// KMS install.
 pub type WmLevelProvider = fn() -> Option<bool>;
 
-static WM_LEVEL_DISABLED: IrqSafeSpinLock<Option<WmLevelProvider>> = IrqSafeSpinLock::new(None);
+static WM_LEVEL_DISABLED: SharedRegistryLock<Option<WmLevelProvider>> =
+    SharedRegistryLock::new(None);
 
 /// Register (or clear) the Wa_14015648006 input: the Pipe-A
 /// `wm_level_disabled` that `skl_wm_check_vblank` computes. Returns the

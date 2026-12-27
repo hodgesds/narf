@@ -86,7 +86,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
 
 use crate::strparser::{StrParser, StrpCallbacks};
@@ -599,8 +599,8 @@ pub struct Psock {
     cookie: u64,
     listener: bool,
     sock: Weak<dyn PsockSocket>,
-    inner: IrqSafeSpinLock<PsockInner>,
-    tx: IrqSafeSpinLock<TxState>,
+    inner: SharedRegistryLock<PsockInner>,
+    tx: SharedRegistryLock<TxState>,
     /// One sender at a time runs the send verdict (`lock_sock`).
     tx_busy: AtomicBool,
     /// One drainer at a time works the backlog; `rx_again` tells it that
@@ -611,7 +611,7 @@ pub struct Psock {
     work: DelayedWork,
     /// The last reference to the socket, left to the work item by
     /// [`put_socket`].
-    last_ref: IrqSafeSpinLock<Option<Arc<dyn PsockSocket>>>,
+    last_ref: SharedRegistryLock<Option<Arc<dyn PsockSocket>>>,
     /// Id of the psock whose `waiters` hold this one, or 0.
     parked_on: AtomicU32,
     /// Released: the socket closed or left every map.
@@ -647,13 +647,13 @@ impl Psock {
             cookie,
             listener,
             sock,
-            inner: IrqSafeSpinLock::new(PsockInner::default()),
-            tx: IrqSafeSpinLock::new(TxState::default()),
+            inner: SharedRegistryLock::new(PsockInner::default()),
+            tx: SharedRegistryLock::new(TxState::default()),
             tx_busy: AtomicBool::new(false),
             rx_busy: AtomicBool::new(false),
             rx_again: AtomicBool::new(false),
             work: DelayedWork::new(WorkFn::Sync(backlog_work), false),
-            last_ref: IrqSafeSpinLock::new(None),
+            last_ref: SharedRegistryLock::new(None),
             parked_on: AtomicU32::new(0),
             dead: AtomicBool::new(false),
             drops: AtomicU64::new(0),

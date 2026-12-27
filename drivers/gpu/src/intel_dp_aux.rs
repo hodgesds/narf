@@ -99,7 +99,7 @@ use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
 use async_trait::async_trait;
 use narf_drivers_i2c::xfer::errno::{EBUSY, EIO, ENODEV, ENXIO};
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::drm_dp_helper::{AuxMsg, DpAux, DpAuxBus, DpAuxTransfer};
 use crate::intel_gpu_aux::{
@@ -411,7 +411,7 @@ struct Vdd {
     off_at: u64,
 }
 
-static VDD: IrqSafeSpinLock<Option<Vdd>> = IrqSafeSpinLock::new(None);
+static VDD: SharedRegistryLock<Option<Vdd>> = SharedRegistryLock::new(None);
 /// The delayed-off worker is running.
 static VDD_WORKER: AtomicBool = AtomicBool::new(false);
 /// `pps.panel_power_off_time`: the last VDD drop that left the panel

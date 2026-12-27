@@ -155,13 +155,13 @@ impl Fixture {
     fn registered_backend(&self) -> (Arc<RecoveryBackend>, DeviceInfo, u32) {
         let (platform, engines, _) = self.gt.recovery_identity().unwrap();
         let mailbox = Arc::new(Mailbox {
-            status: IrqSafeSpinLock::new(Some(UserStatus {
+            status: SharedRegistryLock::new(Some(UserStatus {
                 epoch: self.gt.user_epoch().unwrap(),
                 platform,
                 submission_version: self.gt.submission_version(),
                 engines,
             })),
-            pending: IrqSafeSpinLock::new(Vec::new()),
+            pending: SharedRegistryLock::new(Vec::new()),
         });
         let backend = Arc::new(RecoveryBackend {
             mailbox,

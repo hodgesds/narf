@@ -8,7 +8,7 @@ use alloc::collections::BTreeMap;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum JobError {
@@ -29,7 +29,7 @@ struct State {
 
 #[derive(Debug)]
 pub struct CompletionFence {
-    state: IrqSafeSpinLock<State>,
+    state: SharedRegistryLock<State>,
 }
 
 impl Default for CompletionFence {
@@ -41,7 +41,7 @@ impl Default for CompletionFence {
 impl CompletionFence {
     pub fn new() -> Self {
         Self {
-            state: IrqSafeSpinLock::new(State {
+            state: SharedRegistryLock::new(State {
                 submitted: false,
                 result: None,
                 waiters: BTreeMap::new(),

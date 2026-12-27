@@ -118,11 +118,11 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Poll, Waker};
+use narf_lib::sync::SharedRegistryLock;
 
 use narf_lib::cpumask::CpuMask;
 use narf_lib::readiness::Readiness;
 use narf_lib::smp;
-use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::uevent::UeventAction;
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, Mode, Stat};
@@ -430,7 +430,7 @@ pub struct NetIfaceInfo {
 /// Hook type: the interface of a [`NetIfaceInfo::key`].
 type NetDeviceFn = fn(&str) -> Option<NetIfaceInfo>;
 
-static NET_DEVICE_HOOK: IrqSafeSpinLock<Option<NetDeviceFn>> = IrqSafeSpinLock::new(None);
+static NET_DEVICE_HOOK: SharedRegistryLock<Option<NetDeviceFn>> = SharedRegistryLock::new(None);
 
 /// Install the hook that tells of one interface by its [`NetIfaceInfo::key`],
 /// after [`install_net_snapshot_hook`]; without it all are asked for.
@@ -452,7 +452,7 @@ fn net_snapshot(key: &str) -> Option<NetIfaceInfo> {
 /// `dev_get_iflink` of the interface of a [`NetIfaceInfo::key`].
 type NetIflinkFn = fn(&str) -> Option<u32>;
 
-static NET_IFLINK_HOOK: IrqSafeSpinLock<Option<NetIflinkFn>> = IrqSafeSpinLock::new(None);
+static NET_IFLINK_HOOK: SharedRegistryLock<Option<NetIflinkFn>> = SharedRegistryLock::new(None);
 
 /// Install the hook for `iflink`, after [`install_net_snapshot_hook`]: the number, in
 /// the namespace that it is in, of the device that an interface is stacked on, else
@@ -565,43 +565,43 @@ pub struct Kobject {
     /// Kernfs ids of this directory's attribute and symlink nodes, keyed
     /// by entry name. Each is assigned from the same id space on first
     /// lookup and kept for the life of the kobject.
-    node_inos: IrqSafeSpinLock<BTreeMap<String, u64>>,
+    node_inos: SharedRegistryLock<BTreeMap<String, u64>>,
     /// Strong reference to parent so we can compute the full path.
     /// `None` for the tree root.
     parent: Option<Arc<Kobject>>,
     /// Direct children.
-    children: IrqSafeSpinLock<Vec<Arc<Kobject>>>,
+    children: SharedRegistryLock<Vec<Arc<Kobject>>>,
     /// Text attribute files (`show` callbacks).
-    attrs: IrqSafeSpinLock<BTreeMap<&'static str, FallibleAttrShow>>,
+    attrs: SharedRegistryLock<BTreeMap<&'static str, FallibleAttrShow>>,
     /// Lazily allocated kernfs notification state, shared by all opens of an
     /// attribute. The observed event is separate in each `SysAttrFile`.
-    attr_events: IrqSafeSpinLock<BTreeMap<&'static str, Arc<AttrEvents>>>,
+    attr_events: SharedRegistryLock<BTreeMap<&'static str, Arc<AttrEvents>>>,
     /// Write callbacks for read-write attributes.
     /// Linux ref: `struct attribute / store` (include/linux/sysfs.h:26).
-    store_attrs: IrqSafeSpinLock<BTreeMap<&'static str, AttrStore>>,
+    store_attrs: SharedRegistryLock<BTreeMap<&'static str, AttrStore>>,
     /// Binary attribute files.
-    bin_attrs: IrqSafeSpinLock<BTreeMap<&'static str, BinAttrRead>>,
+    bin_attrs: SharedRegistryLock<BTreeMap<&'static str, BinAttrRead>>,
     /// The `mode` an attribute was declared with, where it is not the
     /// default (0444, or 0644 with a store; 0444 for a binary one) — a
     /// root-only 0400 one, say. Linux ref: `struct attribute::mode`.
-    modes: IrqSafeSpinLock<BTreeMap<&'static str, u16>>,
+    modes: SharedRegistryLock<BTreeMap<&'static str, u16>>,
     /// Attributes whose show callback changes something
     /// ([`kobject_add_read_effect_attr`]).
-    read_effects: IrqSafeSpinLock<BTreeMap<&'static str, FallibleAttrShow>>,
+    read_effects: SharedRegistryLock<BTreeMap<&'static str, FallibleAttrShow>>,
     /// `bin_attribute::size` of a binary attribute that has one (its
     /// `st_size`; 0 when absent).
-    bin_sizes: IrqSafeSpinLock<BTreeMap<&'static str, u64>>,
+    bin_sizes: SharedRegistryLock<BTreeMap<&'static str, u64>>,
     /// Symlink children: name → target path (verbatim, as `readlink`
     /// returns it). udev relies on `subsystem`/`device`/`driver` links and
     /// the `/sys/dev/char/<maj>:<min>` layout.
-    symlinks: IrqSafeSpinLock<BTreeMap<String, String>>,
+    symlinks: SharedRegistryLock<BTreeMap<String, String>>,
     /// `kernfs_node::ns` of a network device's directory: the network namespace
     /// whose sysfs has it. `None` is in every sysfs.
     net_ns: Option<u64>,
     /// The symlinks to such directories, by the namespace and the name.
-    net_symlinks: IrqSafeSpinLock<BTreeMap<(u64, String), NetSymlink>>,
+    net_symlinks: SharedRegistryLock<BTreeMap<(u64, String), NetSymlink>>,
     /// The attributes that every network namespace has for itself.
-    net_attrs: IrqSafeSpinLock<BTreeMap<&'static str, NetAttr>>,
+    net_attrs: SharedRegistryLock<BTreeMap<&'static str, NetAttr>>,
 }
 
 /// A symlink to a network device's directory.
@@ -639,20 +639,20 @@ impl Kobject {
             // `kernfs_create_root`: the root is the first node of its
             // hierarchy, id 1.
             ino: SYSFS_ROOT_INO,
-            node_inos: IrqSafeSpinLock::new(BTreeMap::new()),
+            node_inos: SharedRegistryLock::new(BTreeMap::new()),
             parent: None,
-            children: IrqSafeSpinLock::new(Vec::new()),
-            attrs: IrqSafeSpinLock::new(BTreeMap::new()),
-            attr_events: IrqSafeSpinLock::new(BTreeMap::new()),
-            store_attrs: IrqSafeSpinLock::new(BTreeMap::new()),
-            bin_attrs: IrqSafeSpinLock::new(BTreeMap::new()),
-            modes: IrqSafeSpinLock::new(BTreeMap::new()),
-            read_effects: IrqSafeSpinLock::new(BTreeMap::new()),
-            bin_sizes: IrqSafeSpinLock::new(BTreeMap::new()),
-            symlinks: IrqSafeSpinLock::new(BTreeMap::new()),
+            children: SharedRegistryLock::new(Vec::new()),
+            attrs: SharedRegistryLock::new(BTreeMap::new()),
+            attr_events: SharedRegistryLock::new(BTreeMap::new()),
+            store_attrs: SharedRegistryLock::new(BTreeMap::new()),
+            bin_attrs: SharedRegistryLock::new(BTreeMap::new()),
+            modes: SharedRegistryLock::new(BTreeMap::new()),
+            read_effects: SharedRegistryLock::new(BTreeMap::new()),
+            bin_sizes: SharedRegistryLock::new(BTreeMap::new()),
+            symlinks: SharedRegistryLock::new(BTreeMap::new()),
             net_ns: None,
-            net_symlinks: IrqSafeSpinLock::new(BTreeMap::new()),
-            net_attrs: IrqSafeSpinLock::new(BTreeMap::new()),
+            net_symlinks: SharedRegistryLock::new(BTreeMap::new()),
+            net_attrs: SharedRegistryLock::new(BTreeMap::new()),
         })
     }
 
@@ -672,20 +672,20 @@ impl Kobject {
         let child = Arc::new(Self {
             name: name.into(),
             ino: kernfs_next_ino(),
-            node_inos: IrqSafeSpinLock::new(BTreeMap::new()),
+            node_inos: SharedRegistryLock::new(BTreeMap::new()),
             parent: Some(parent.clone()),
-            children: IrqSafeSpinLock::new(Vec::new()),
-            attrs: IrqSafeSpinLock::new(BTreeMap::new()),
-            attr_events: IrqSafeSpinLock::new(BTreeMap::new()),
-            store_attrs: IrqSafeSpinLock::new(BTreeMap::new()),
-            bin_attrs: IrqSafeSpinLock::new(BTreeMap::new()),
-            modes: IrqSafeSpinLock::new(BTreeMap::new()),
-            read_effects: IrqSafeSpinLock::new(BTreeMap::new()),
-            bin_sizes: IrqSafeSpinLock::new(BTreeMap::new()),
-            symlinks: IrqSafeSpinLock::new(BTreeMap::new()),
+            children: SharedRegistryLock::new(Vec::new()),
+            attrs: SharedRegistryLock::new(BTreeMap::new()),
+            attr_events: SharedRegistryLock::new(BTreeMap::new()),
+            store_attrs: SharedRegistryLock::new(BTreeMap::new()),
+            bin_attrs: SharedRegistryLock::new(BTreeMap::new()),
+            modes: SharedRegistryLock::new(BTreeMap::new()),
+            read_effects: SharedRegistryLock::new(BTreeMap::new()),
+            bin_sizes: SharedRegistryLock::new(BTreeMap::new()),
+            symlinks: SharedRegistryLock::new(BTreeMap::new()),
             net_ns,
-            net_symlinks: IrqSafeSpinLock::new(BTreeMap::new()),
-            net_attrs: IrqSafeSpinLock::new(BTreeMap::new()),
+            net_symlinks: SharedRegistryLock::new(BTreeMap::new()),
+            net_attrs: SharedRegistryLock::new(BTreeMap::new()),
         });
         parent.children.lock().push(child.clone());
         child
@@ -954,7 +954,7 @@ impl Kobject {
 
 /// The single sysfs root kobject.
 /// Linux: `sysfs_root_kobj` (fs/sysfs/mount.c:43).
-static SYSFS_ROOT: IrqSafeSpinLock<Option<Arc<Kobject>>> = IrqSafeSpinLock::new(None);
+static SYSFS_ROOT: SharedRegistryLock<Option<Arc<Kobject>>> = SharedRegistryLock::new(None);
 
 fn ensure_root() -> Arc<Kobject> {
     let mut g = SYSFS_ROOT.lock();
@@ -1540,8 +1540,8 @@ struct BlockProjection {
 }
 
 // Serializes graph refreshes, never held by the block or device-mapper registries.
-static BLOCK_PUBLICATION: IrqSafeSpinLock<BTreeMap<&'static str, BlockProjection>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static BLOCK_PUBLICATION: SharedRegistryLock<BTreeMap<&'static str, BlockProjection>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 fn block_node(
     devices: &Arc<Kobject>,
@@ -1565,7 +1565,7 @@ pub fn populate_block_class() {
 /// Adds the attributes that a driver's disks have in `/sys/block/<disk>/`. It
 /// is asked about every disk, as often as the tree is refreshed.
 pub type DiskAttrs = fn(name: &'static str, disk: &Kobject);
-static DISK_ATTRS: IrqSafeSpinLock<Vec<DiskAttrs>> = IrqSafeSpinLock::new(Vec::new());
+static DISK_ATTRS: SharedRegistryLock<Vec<DiskAttrs>> = SharedRegistryLock::new(Vec::new());
 
 /// The disks of a driver of another crate have attributes of their own.
 pub fn register_disk_attrs(add: DiskAttrs) {
@@ -2722,8 +2722,8 @@ pub fn dm_activated(registry_name: &str) {
 // Callers in `narf-net` must release `IFACES` before invoking sysfs sync hooks.
 /// The network namespaces and names that the interfaces are published under, by
 /// their [`NetIfaceInfo::key`].
-static NET_PUBLICATION: IrqSafeSpinLock<BTreeMap<String, (u64, String)>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static NET_PUBLICATION: SharedRegistryLock<BTreeMap<String, (u64, String)>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// The network stack's `queues/rx-<n>/` attributes (Linux
 /// `net-sysfs.c` `rx_queue_default_groups`: `rps_cpus`, `rps_flow_cnt`):
@@ -2739,7 +2739,8 @@ pub struct NetRxQueueHooks {
     pub added: fn(&str, u16),
 }
 
-static NET_RX_QUEUE_HOOKS: IrqSafeSpinLock<Option<NetRxQueueHooks>> = IrqSafeSpinLock::new(None);
+static NET_RX_QUEUE_HOOKS: SharedRegistryLock<Option<NetRxQueueHooks>> =
+    SharedRegistryLock::new(None);
 
 /// Install the `queues/rx-<n>/` hooks and add the directories to every
 /// network device already published.
@@ -2822,7 +2823,8 @@ pub struct NetTxQueueHooks {
     pub store: fn(&str, u16, &str, &[u8]) -> Result<(), i32>,
 }
 
-static NET_TX_QUEUE_HOOKS: IrqSafeSpinLock<Option<NetTxQueueHooks>> = IrqSafeSpinLock::new(None);
+static NET_TX_QUEUE_HOOKS: SharedRegistryLock<Option<NetTxQueueHooks>> =
+    SharedRegistryLock::new(None);
 
 /// Install the `queues/tx-<n>/` hooks and add the directories to every
 /// network device already published.
@@ -3054,8 +3056,8 @@ pub struct BondingAttrHooks {
     pub slave_show: fn(&str, &str) -> Option<String>,
 }
 
-static BONDING_ATTR_HOOKS: narf_lib::sync::IrqSafeSpinLock<Option<BondingAttrHooks>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static BONDING_ATTR_HOOKS: narf_lib::sync::SharedRegistryLock<Option<BondingAttrHooks>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 
 /// Install the per-bond bonding sysfs hooks.
 pub fn install_bonding_attrs(hooks: BondingAttrHooks) {
@@ -3150,8 +3152,8 @@ pub struct BridgePortHooks {
     pub store: fn(&str, &str, &[u8]) -> Result<(), crate::FsError>,
 }
 
-static BRIDGE_PORT_HOOKS: narf_lib::sync::IrqSafeSpinLock<Option<BridgePortHooks>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static BRIDGE_PORT_HOOKS: narf_lib::sync::SharedRegistryLock<Option<BridgePortHooks>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 
 /// Install the bridge port sysfs hooks, returning the ones before them.
 pub fn install_bridge_port_attrs(hooks: Option<BridgePortHooks>) -> Option<BridgePortHooks> {
@@ -3231,8 +3233,8 @@ pub fn sync_bridge_port(key: &str) {
 /// the device of the same network namespace that it leads to.
 type NetLinksFn = fn(&str) -> Vec<(String, String)>;
 
-static NET_LINKS_HOOK: narf_lib::sync::IrqSafeSpinLock<Option<NetLinksFn>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static NET_LINKS_HOOK: narf_lib::sync::SharedRegistryLock<Option<NetLinksFn>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 
 /// Install what tells the adjacency links of a device, returning the one
 /// before it.
@@ -4030,7 +4032,7 @@ pub(crate) fn evdev_caps_uevent(caps: &narf_input::evdev::DeviceCaps) -> alloc::
 
 // Serialize the initial snapshot with late registration/removal, including
 // notification order. The router never holds its device lock in this callback.
-static INPUT_PUBLICATION: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
+static INPUT_PUBLICATION: SharedRegistryLock<()> = SharedRegistryLock::new(());
 
 pub fn populate_input_class() {
     class_register("input");
@@ -5520,7 +5522,7 @@ pub(crate) mod perf_x86 {
         cpu_list, get_or_create_child, kobject_add_attr, kobject_add_writable_attr, smp, Kobject,
     };
     use crate::FsError;
-    use narf_lib::sync::IrqSafeSpinLock;
+    use narf_lib::sync::SharedRegistryLock;
 
     /// The cpu PMU's `rdpmc` attribute as the perf core serves it: Linux
     /// `get_attr_rdpmc` and the part of `set_attr_rdpmc` after `kstrtoul`.
@@ -5533,7 +5535,8 @@ pub(crate) mod perf_x86 {
         pub store: fn(u64) -> Result<(), FsError>,
     }
 
-    static PERF_RDPMC_HOOKS: IrqSafeSpinLock<Option<PerfRdpmcHooks>> = IrqSafeSpinLock::new(None);
+    static PERF_RDPMC_HOOKS: SharedRegistryLock<Option<PerfRdpmcHooks>> =
+        SharedRegistryLock::new(None);
 
     /// Install the `rdpmc` attribute's hooks. The attribute is published
     /// with the PMU directories whether or not they are installed yet; until
@@ -6508,8 +6511,8 @@ pub fn populate_leds() {
         // trigger (rw) — a real kernel lists available triggers with the active
         // one in [brackets]; we accept any write and store the trimmed verb.
         {
-            let cur: Arc<IrqSafeSpinLock<String>> =
-                Arc::new(IrqSafeSpinLock::new("none".to_string()));
+            let cur: Arc<SharedRegistryLock<String>> =
+                Arc::new(SharedRegistryLock::new("none".to_string()));
             let show = cur.clone();
             let store = cur.clone();
             kobject_add_writable_attr(
@@ -6817,7 +6820,7 @@ pub struct SysfsProvider {
     pub populate: fn(),
 }
 
-static PROVIDERS: IrqSafeSpinLock<Option<Vec<SysfsProvider>>> = IrqSafeSpinLock::new(None);
+static PROVIDERS: SharedRegistryLock<Option<Vec<SysfsProvider>>> = SharedRegistryLock::new(None);
 
 fn builtin_providers() -> Vec<SysfsProvider> {
     alloc::vec![
@@ -7506,7 +7509,7 @@ struct SysAttrFile {
     observed: AtomicU64,
     /// What the last read from the start gave, of an attribute that does
     /// something when it is read.
-    effect: IrqSafeSpinLock<String>,
+    effect: SharedRegistryLock<String>,
 }
 
 impl SysAttrFile {
@@ -7528,7 +7531,7 @@ impl SysAttrFile {
             net_ns,
             events,
             observed: AtomicU64::new(0),
-            effect: IrqSafeSpinLock::new(String::new()),
+            effect: SharedRegistryLock::new(String::new()),
         }
     }
 

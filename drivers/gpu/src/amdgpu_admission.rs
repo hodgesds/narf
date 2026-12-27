@@ -9,7 +9,7 @@ use core::{
     pin::Pin,
     task::{Context, Poll, Waker},
 };
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 #[derive(Debug)]
 struct Entry {
@@ -23,12 +23,12 @@ struct State {
 }
 #[derive(Debug)]
 pub(crate) struct Queue {
-    state: IrqSafeSpinLock<State>,
+    state: SharedRegistryLock<State>,
 }
 impl Queue {
     pub(crate) const fn new() -> Self {
         Self {
-            state: IrqSafeSpinLock::new(State {
+            state: SharedRegistryLock::new(State {
                 next: 0,
                 waiters: VecDeque::new(),
             }),

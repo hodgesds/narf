@@ -77,7 +77,7 @@ use crate::{
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_filesystem::{FsError, IoctlContext, RemoteMm};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_memory::{
     address_space::UserPagePin,
     mmu_notifier::{
@@ -471,10 +471,10 @@ pub(crate) struct Svm {
     discrete: bool,
     /// The CPU-address-mirror VMAs, sorted and disjoint from the VM's
     /// mappings. Published with them, with the VM's `state` held.
-    vmas: IrqSafeSpinLock<Vec<MirrorVma>>,
+    vmas: SharedRegistryLock<Vec<MirrorVma>>,
     /// Changed only with the VM's `state` held; the lock is held only to move
     /// the list in or out, never across a pin or a notifier insert or drop.
-    ranges: IrqSafeSpinLock<Vec<Range>>,
+    ranges: SharedRegistryLock<Vec<Range>>,
 }
 
 impl Svm {
@@ -488,8 +488,8 @@ impl Svm {
             space,
             remote: remote.filter(|mm| mm.identity() == space),
             discrete,
-            vmas: IrqSafeSpinLock::new(Vec::new()),
-            ranges: IrqSafeSpinLock::new(Vec::new()),
+            vmas: SharedRegistryLock::new(Vec::new()),
+            ranges: SharedRegistryLock::new(Vec::new()),
         }
     }
 

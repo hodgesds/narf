@@ -19,7 +19,7 @@ use core::{
     task::{Context, Waker},
 };
 use narf_filesystem::{FileOps, FsError, FsFuture, IoctlContext, ReadOptions};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 fn lnl_gt(did: u16) -> (EuStallWindow, Arena, GuCGt<EuStallWindow, Arena>, u32) {
     let platform = GtPlatform::Integrated(crate::intel_gpu::Generation::LunarLake);
@@ -135,7 +135,7 @@ fn stop(gt: &mut GuCGt<EuStallWindow, Arena>, io: &EuStallWindow, base: u32) {
 
 #[derive(Debug)]
 struct Reply {
-    result: IrqSafeSpinLock<Option<Result<(), FsError>>>,
+    result: SharedRegistryLock<Option<Result<(), FsError>>>,
 }
 #[derive(Debug)]
 struct Request {
@@ -145,9 +145,9 @@ struct Request {
 }
 #[derive(Debug)]
 struct Mailbox {
-    status: IrqSafeSpinLock<Option<UserStatus>>,
+    status: SharedRegistryLock<Option<UserStatus>>,
     info: Info,
-    pending: IrqSafeSpinLock<Option<Request>>,
+    pending: SharedRegistryLock<Option<Request>>,
 }
 impl Mailbox {
     fn accept(&self, gt: &mut GuCGt<EuStallWindow, Arena>) {
@@ -169,7 +169,7 @@ impl UserBackend for Mailbox {
     fn eu_stall_control(&self, session: Arc<Session>, operation: Operation) -> FsFuture<'_, ()> {
         Box::pin(async move {
             let reply = Arc::new(Reply {
-                result: IrqSafeSpinLock::new(None),
+                result: SharedRegistryLock::new(None),
             });
             let request = Request {
                 session,
@@ -194,14 +194,14 @@ impl UserBackend for Mailbox {
 }
 struct Cpu {
     wire: User,
-    file: IrqSafeSpinLock<Option<Arc<dyn FileOps>>>,
+    file: SharedRegistryLock<Option<Arc<dyn FileOps>>>,
     install: AtomicBool,
 }
 impl Cpu {
     fn new() -> Self {
         Self {
             wire: User::new(),
-            file: IrqSafeSpinLock::new(None),
+            file: SharedRegistryLock::new(None),
             install: AtomicBool::new(true),
         }
     }
@@ -267,14 +267,14 @@ fn smoke_lnl_eu_stall_raw_query_open_cancel_reopen_and_full_reset_owner() -> Tes
     for did in [0x6420, 0x64a0, 0x64b0] {
         let (io, arena, mut gt, base) = lnl_gt(did);
         let backend = Arc::new(Mailbox {
-            status: IrqSafeSpinLock::new(Some(UserStatus {
+            status: SharedRegistryLock::new(Some(UserStatus {
                 epoch: gt.user_epoch().unwrap(),
                 platform: GtPlatform::Integrated(crate::intel_gpu::Generation::LunarLake),
                 submission_version: gt.submission_version(),
                 engines: gt.engines().unwrap(),
             })),
             info: gt.eu_stall_info().unwrap(),
-            pending: IrqSafeSpinLock::new(None),
+            pending: SharedRegistryLock::new(None),
         });
         let card = Arc::new(crate::drm_devfs_bridge::IntelGpuCard::new(
             alloc::string::String::new(),

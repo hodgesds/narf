@@ -20,7 +20,7 @@ use narf_filesystem::{
     sysfs::{get_or_create_child, kobject_add_attr, kobject_add_writable_attr, Kobject},
     FsError,
 };
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_power::runtime_pm::{RpmError, RpmStatus, RuntimePmDevice};
 
 #[derive(Clone, Copy, Debug)]
@@ -57,9 +57,10 @@ pub(crate) struct Control {
     device: Arc<RuntimePmDevice>,
     epoch: Arc<AtomicU64>,
     auto_eligible: bool,
-    state: IrqSafeSpinLock<State>,
+    state: SharedRegistryLock<State>,
 }
-static CONTROLS: IrqSafeSpinLock<Vec<(u32, Weak<Control>)>> = IrqSafeSpinLock::new(Vec::new());
+static CONTROLS: SharedRegistryLock<Vec<(u32, Weak<Control>)>> =
+    SharedRegistryLock::new(Vec::new());
 
 impl Control {
     pub(crate) fn register(
@@ -75,7 +76,7 @@ impl Control {
             device,
             epoch,
             auto_eligible,
-            state: IrqSafeSpinLock::new(State {
+            state: SharedRegistryLock::new(State {
                 epoch: 0,
                 next: 1,
                 autosuspend_ready: false,

@@ -28,7 +28,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::Waker;
 
 use narf_lib::percpu::MAX_CPUS;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::xdp_frame::XdpFrameBuf;
 
@@ -42,8 +42,8 @@ const CPUMAP_BATCH: usize = 8;
 const EINVAL: i32 = 22;
 
 struct CpuQueue {
-    queue: IrqSafeSpinLock<VecDeque<XdpFrameBuf>>,
-    waker: IrqSafeSpinLock<Option<Waker>>,
+    queue: SharedRegistryLock<VecDeque<XdpFrameBuf>>,
+    waker: SharedRegistryLock<Option<Waker>>,
     spawned: AtomicBool,
     /// `stats.drops` of the entry (queue full).
     drops: AtomicU64,
@@ -53,8 +53,8 @@ struct CpuQueue {
 
 static QUEUES: [CpuQueue; MAX_CPUS] = [const {
     CpuQueue {
-        queue: IrqSafeSpinLock::new(VecDeque::new()),
-        waker: IrqSafeSpinLock::new(None),
+        queue: SharedRegistryLock::new(VecDeque::new()),
+        waker: SharedRegistryLock::new(None),
         spawned: AtomicBool::new(false),
         drops: AtomicU64::new(0),
         passed: AtomicU64::new(0),

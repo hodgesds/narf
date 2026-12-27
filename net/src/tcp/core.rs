@@ -23,7 +23,7 @@
 //!
 //! All entrypoints take a `TcbId: u32` token returned by
 //! `listen` / `connect` / `accept`. The TCB table maps tokens to
-//! `Arc<IrqSafeSpinLock<Tcb>>` so callers can share connection
+//! `Arc<SharedRegistryLock<Tcb>>` so callers can share connection
 //! handles without juggling lifetimes.
 //!
 //! Linux refs (with the structural map to where we put each
@@ -51,7 +51,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_capabilities::{Cap, Grant};
 use narf_lib::errno;
-use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
+use narf_lib::sync::{SharedRegistryLock, SharedRegistryLockGuard};
 use narf_memory::SockMemcg;
 
 use crate::iface;
@@ -215,7 +215,7 @@ pub const TCP_RTO_MIN_US: i32 = 45;
 
 // ── TCB ─────────────────────────────────────────────────────────────
 
-/// Per-connection state. Carried inside `Arc<IrqSafeSpinLock<_>>`
+/// Per-connection state. Carried inside `Arc<SharedRegistryLock<_>>`
 /// so the table and any caller share the same lock.
 pub struct Tcb {
     /// The connection's wheel timer, armed for the earliest of its timer
@@ -619,7 +619,7 @@ fn offload_meta(dev: &iface::NetIfaceSnapshot, tso_mss: Option<u16>, more: bool)
 /// its first segment size. `pump_send` needs that ordering: choosing chunks
 /// while `Tcb::egress` is still `None` makes the first congestion window use
 /// MSS-sized software segments even when the selected NIC supports TSO.
-fn cached_egress_for_tcb(arc: &Arc<IrqSafeSpinLock<Tcb>>) -> Option<CachedEgress> {
+fn cached_egress_for_tcb(arc: &Arc<SharedRegistryLock<Tcb>>) -> Option<CachedEgress> {
     if let Some(egress) = arc.lock().egress.clone() {
         return Some(egress);
     }
@@ -704,7 +704,7 @@ fn segment_span(frame: &[u8], v6: bool) -> Option<(u32, usize, usize)> {
 }
 
 fn emit_tcb_frame(
-    arc: &Arc<IrqSafeSpinLock<Tcb>>,
+    arc: &Arc<SharedRegistryLock<Tcb>>,
     dev: &iface::NetIfaceSnapshot,
     frame: TxFrame,
     meta: crate::TxMeta,
@@ -723,7 +723,7 @@ fn emit_tcb_frame(
 /// [`TxRefusal::Dropped`]. A frame a netfilter rule discarded, the
 /// neighbour layer queued or a device without a link lost counts as taken.
 fn emit_tcb_frame_on(
-    arc: &Arc<IrqSafeSpinLock<Tcb>>,
+    arc: &Arc<SharedRegistryLock<Tcb>>,
     dev: &iface::NetIfaceSnapshot,
     mut frame: TxFrame,
     meta: crate::TxMeta,
@@ -1032,7 +1032,7 @@ fn nexthop6(
 /// back to its socket as an ICMP host, or ICMPv6 address, unreachable
 /// (`tcp_v4_err`, `tcp_v6_err`): fatal in SYN-SENT (connect fails with
 /// EHOSTUNREACH), a soft error once established.
-fn neigh_failed(arc: &Arc<IrqSafeSpinLock<Tcb>>, frame: &[u8]) {
+fn neigh_failed(arc: &Arc<SharedRegistryLock<Tcb>>, frame: &[u8]) {
     let v6 = arc.lock().is_ipv6;
     let Some((seq, ..)) = segment_span(frame, v6) else {
         return;
@@ -1060,7 +1060,7 @@ fn neigh_failed(arc: &Arc<IrqSafeSpinLock<Tcb>>, frame: &[u8]) {
 struct TcpTimer {
     timer: narf_scheduler::narf_time::timer::TimerList,
     /// `Arc::as_ptr` of the owning TCB; null until it is published.
-    owner: core::sync::atomic::AtomicPtr<IrqSafeSpinLock<Tcb>>,
+    owner: core::sync::atomic::AtomicPtr<SharedRegistryLock<Tcb>>,
 }
 
 /// Owning handle to a [`TcpTimer`]. Not a `Box`: the wheel updates the
@@ -1089,7 +1089,7 @@ impl TcpTimerHandle {
         unsafe { self.0.as_ref() }
     }
 
-    fn set_owner(&self, owner: *const IrqSafeSpinLock<Tcb>) {
+    fn set_owner(&self, owner: *const SharedRegistryLock<Tcb>) {
         self.get().owner.store(owner as *mut _, Ordering::Release);
     }
 
@@ -1500,8 +1500,8 @@ impl Tcb {
 const TCB_SHARDS: usize = 32;
 
 #[allow(clippy::type_complexity)]
-static TCB_TABLE: [IrqSafeSpinLock<Option<BTreeMap<u32, Arc<IrqSafeSpinLock<Tcb>>>>>; TCB_SHARDS] =
-    [const { IrqSafeSpinLock::new(None) }; TCB_SHARDS];
+static TCB_TABLE: [SharedRegistryLock<Option<BTreeMap<u32, Arc<SharedRegistryLock<Tcb>>>>>;
+    TCB_SHARDS] = [const { SharedRegistryLock::new(None) }; TCB_SHARDS];
 
 #[inline]
 fn tcb_shard(id: u32) -> usize {
@@ -1541,7 +1541,7 @@ type ConnKey6 = (u64, [u8; 16], u16, [u8; 16], u16);
 /// Connected TCBs by 4-tuple and bound device (`Tcb::oif`, 0 for none). The
 /// same 4-tuple on two devices is two connections (`inet_match` compares the
 /// device).
-type ConnMap<K> = BTreeMap<(K, u32), Arc<IrqSafeSpinLock<Tcb>>>;
+type ConnMap<K> = BTreeMap<(K, u32), Arc<SharedRegistryLock<Tcb>>>;
 
 /// The connection that takes a segment for `key` that arrived on `dif`
 /// (`inet_sk_bound_dev_eq`): one bound to no device, or to that one. 0 is an
@@ -1550,7 +1550,7 @@ fn conn_map_get<K: Ord + Copy>(
     map: &ConnMap<K>,
     key: K,
     dif: u32,
-) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
+) -> Option<Arc<SharedRegistryLock<Tcb>>> {
     map.get(&(key, 0))
         .or_else(|| match dif {
             0 => map
@@ -1566,7 +1566,7 @@ fn conn_map_get<K: Ord + Copy>(
 fn conn_map_device<K: Ord + Copy>(
     map: &ConnMap<K>,
     key: K,
-    arc: &Arc<IrqSafeSpinLock<Tcb>>,
+    arc: &Arc<SharedRegistryLock<Tcb>>,
 ) -> Option<u32> {
     map.range((key, 0)..=(key, u32::MAX))
         .find(|(_, entry)| Arc::ptr_eq(entry, arc))
@@ -1574,7 +1574,11 @@ fn conn_map_device<K: Ord + Copy>(
 }
 
 /// Take `arc` out of `map`, and no other connection.
-fn conn_map_remove<K: Ord + Copy>(map: &mut ConnMap<K>, key: K, arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+fn conn_map_remove<K: Ord + Copy>(
+    map: &mut ConnMap<K>,
+    key: K,
+    arc: &Arc<SharedRegistryLock<Tcb>>,
+) {
     if let Some(oif) = conn_map_device(map, key, arc) {
         map.remove(&(key, oif));
     }
@@ -1585,7 +1589,7 @@ fn conn_map_remove<K: Ord + Copy>(map: &mut ConnMap<K>, key: K, arc: &Arc<IrqSaf
 fn conn_map_rebind<K: Ord + Copy>(
     map: &mut ConnMap<K>,
     key: K,
-    arc: &Arc<IrqSafeSpinLock<Tcb>>,
+    arc: &Arc<SharedRegistryLock<Tcb>>,
     oif: u32,
 ) {
     if let Some(old) = conn_map_device(map, key, arc) {
@@ -1630,44 +1634,44 @@ fn conn_shard(k: &ConnKey) -> usize {
     (h as usize) & (CONN_SHARDS - 1)
 }
 
-static CONN_INDEX: [IrqSafeSpinLock<Option<ConnMap<ConnKey>>>; CONN_SHARDS] =
-    [const { IrqSafeSpinLock::new(None) }; CONN_SHARDS];
+static CONN_INDEX: [SharedRegistryLock<Option<ConnMap<ConnKey>>>; CONN_SHARDS] =
+    [const { SharedRegistryLock::new(None) }; CONN_SHARDS];
 
-static CONN_INDEX6: IrqSafeSpinLock<Option<ConnMap<ConnKey6>>> = IrqSafeSpinLock::new(None);
+static CONN_INDEX6: SharedRegistryLock<Option<ConnMap<ConnKey6>>> = SharedRegistryLock::new(None);
 
 /// Listener index: (local_ip, local_port) → SO_REUSEPORT group. Far
 /// lower frequency than the connected path (per-SYN, not per-segment),
 /// so a single lock is fine.
 #[allow(clippy::type_complexity)]
-static LISTEN_INDEX: IrqSafeSpinLock<
-    Option<BTreeMap<(u64, u32, u16), alloc::vec::Vec<Arc<IrqSafeSpinLock<Tcb>>>>>,
-> = IrqSafeSpinLock::new(None);
+static LISTEN_INDEX: SharedRegistryLock<
+    Option<BTreeMap<(u64, u32, u16), alloc::vec::Vec<Arc<SharedRegistryLock<Tcb>>>>>,
+> = SharedRegistryLock::new(None);
 
 #[allow(clippy::type_complexity)]
-static LISTEN_INDEX6: IrqSafeSpinLock<
-    Option<BTreeMap<(u64, [u8; 16], u16), alloc::vec::Vec<Arc<IrqSafeSpinLock<Tcb>>>>>,
-> = IrqSafeSpinLock::new(None);
+static LISTEN_INDEX6: SharedRegistryLock<
+    Option<BTreeMap<(u64, [u8; 16], u16), alloc::vec::Vec<Arc<SharedRegistryLock<Tcb>>>>>,
+> = SharedRegistryLock::new(None);
 
-fn conn_index6_insert(key: ConnKey6, oif: u32, arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+fn conn_index6_insert(key: ConnKey6, oif: u32, arc: &Arc<SharedRegistryLock<Tcb>>) {
     CONN_INDEX6
         .lock()
         .get_or_insert_with(BTreeMap::new)
         .insert((key, oif), arc.clone());
 }
 
-fn conn_index6_remove(key: ConnKey6, arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+fn conn_index6_remove(key: ConnKey6, arc: &Arc<SharedRegistryLock<Tcb>>) {
     if let Some(map) = CONN_INDEX6.lock().as_mut() {
         conn_map_remove(map, key, arc);
     }
 }
 
 /// [`conn_index6_on`] for an arrival device that is not known.
-fn conn_index6_lookup(key: ConnKey6) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
+fn conn_index6_lookup(key: ConnKey6) -> Option<Arc<SharedRegistryLock<Tcb>>> {
     conn_index6_on(key, 0)
 }
 
 /// See [`conn_map_get`].
-fn conn_index6_on(key: ConnKey6, dif: u32) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
+fn conn_index6_on(key: ConnKey6, dif: u32) -> Option<Arc<SharedRegistryLock<Tcb>>> {
     CONN_INDEX6
         .lock()
         .as_ref()
@@ -1678,7 +1682,7 @@ fn listen_index6_insert(
     net_ns_id: u64,
     local: [u8; 16],
     local_port: u16,
-    arc: &Arc<IrqSafeSpinLock<Tcb>>,
+    arc: &Arc<SharedRegistryLock<Tcb>>,
 ) {
     LISTEN_INDEX6
         .lock()
@@ -1692,7 +1696,7 @@ fn listen_index6_remove(
     net_ns_id: u64,
     local: [u8; 16],
     local_port: u16,
-    arc: &Arc<IrqSafeSpinLock<Tcb>>,
+    arc: &Arc<SharedRegistryLock<Tcb>>,
 ) {
     let key = (net_ns_id, local, local_port);
     let mut index = LISTEN_INDEX6.lock();
@@ -1710,7 +1714,7 @@ fn listen_index6_group(
     net_ns_id: u64,
     dst: [u8; 16],
     port: u16,
-) -> alloc::vec::Vec<Arc<IrqSafeSpinLock<Tcb>>> {
+) -> alloc::vec::Vec<Arc<SharedRegistryLock<Tcb>>> {
     let mut out = Vec::new();
     let index = LISTEN_INDEX6.lock();
     let Some(map) = index.as_ref() else {
@@ -1727,13 +1731,13 @@ fn listen_index6_group(
     out
 }
 
-fn conn_index_insert(key: ConnKey, oif: u32, arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+fn conn_index_insert(key: ConnKey, oif: u32, arc: &Arc<SharedRegistryLock<Tcb>>) {
     let mut g = CONN_INDEX[conn_shard(&key)].lock();
     g.get_or_insert_with(BTreeMap::new)
         .insert((key, oif), arc.clone());
 }
 
-fn conn_index_remove(key: ConnKey, arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+fn conn_index_remove(key: ConnKey, arc: &Arc<SharedRegistryLock<Tcb>>) {
     let mut g = CONN_INDEX[conn_shard(&key)].lock();
     if let Some(m) = g.as_mut() {
         conn_map_remove(m, key, arc);
@@ -1741,12 +1745,12 @@ fn conn_index_remove(key: ConnKey, arc: &Arc<IrqSafeSpinLock<Tcb>>) {
 }
 
 /// [`conn_index_on`] for an arrival device that is not known.
-fn conn_index_lookup(key: ConnKey) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
+fn conn_index_lookup(key: ConnKey) -> Option<Arc<SharedRegistryLock<Tcb>>> {
     conn_index_on(key, 0)
 }
 
 /// See [`conn_map_get`].
-fn conn_index_on(key: ConnKey, dif: u32) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
+fn conn_index_on(key: ConnKey, dif: u32) -> Option<Arc<SharedRegistryLock<Tcb>>> {
     let g = CONN_INDEX[conn_shard(&key)].lock();
     g.as_ref().and_then(|m| conn_map_get(m, key, dif))
 }
@@ -1755,7 +1759,7 @@ fn listen_index_insert(
     net_ns_id: u64,
     local: [u8; 4],
     local_port: u16,
-    arc: &Arc<IrqSafeSpinLock<Tcb>>,
+    arc: &Arc<SharedRegistryLock<Tcb>>,
 ) {
     let key = (net_ns_id, u32::from_be_bytes(local), local_port);
     let mut g = LISTEN_INDEX.lock();
@@ -1769,7 +1773,7 @@ fn listen_index_remove(
     net_ns_id: u64,
     local: [u8; 4],
     local_port: u16,
-    arc: &Arc<IrqSafeSpinLock<Tcb>>,
+    arc: &Arc<SharedRegistryLock<Tcb>>,
 ) {
     let key = (net_ns_id, u32::from_be_bytes(local), local_port);
     let mut g = LISTEN_INDEX.lock();
@@ -1794,8 +1798,8 @@ fn listen_index_group(
     net_ns_id: u64,
     dst: [u8; 4],
     port: u16,
-) -> alloc::vec::Vec<Arc<IrqSafeSpinLock<Tcb>>> {
-    let mut out: alloc::vec::Vec<Arc<IrqSafeSpinLock<Tcb>>> = alloc::vec::Vec::new();
+) -> alloc::vec::Vec<Arc<SharedRegistryLock<Tcb>>> {
+    let mut out: alloc::vec::Vec<Arc<SharedRegistryLock<Tcb>>> = alloc::vec::Vec::new();
     let g = LISTEN_INDEX.lock();
     let m = match g.as_ref() {
         Some(m) => m,
@@ -1813,7 +1817,7 @@ fn listen_index_group(
 }
 
 /// Internal: register a TCB and return its id.
-fn install_tcb(tcb: Tcb) -> (u32, Arc<IrqSafeSpinLock<Tcb>>) {
+fn install_tcb(tcb: Tcb) -> (u32, Arc<SharedRegistryLock<Tcb>>) {
     let id = tcb.id;
     // Compute the index key from immutable fields BEFORE moving `tcb`.
     let is_listen = tcb.state == TcpState::Listen;
@@ -1839,7 +1843,7 @@ fn install_tcb(tcb: Tcb) -> (u32, Arc<IrqSafeSpinLock<Tcb>>) {
         (is_listen && !tcb.is_ipv6).then_some((tcb.net_ns_id, tcb.local_addr, tcb.local_port));
     let listen_k6 =
         (is_listen && tcb.is_ipv6).then_some((tcb.net_ns_id, tcb.local_addr6, tcb.local_port));
-    let arc = Arc::new(IrqSafeSpinLock::new(tcb));
+    let arc = Arc::new(SharedRegistryLock::new(tcb));
     {
         // The timer's reference names the TCB from now on; arm it for any
         // deadline set before publication.
@@ -1910,7 +1914,7 @@ fn addr6_words(addr: &[u8; 16]) -> [u64; 2] {
 
 /// Serialises an active open's last look at its 4-tuple with its index
 /// insertion.
-static CONNECT_BIND_LOCK: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
+static CONNECT_BIND_LOCK: SharedRegistryLock<()> = SharedRegistryLock::new(());
 
 /// The port `connect()` gives `local`'s end of a connection to
 /// `remote:rport`, of those that are not `taken` (`tcp_v4_connect` →
@@ -2044,7 +2048,7 @@ fn pick_local_port6(
 }
 
 /// Look up a TCB by id.
-pub fn lookup_tcb(id: u32) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
+pub fn lookup_tcb(id: u32) -> Option<Arc<SharedRegistryLock<Tcb>>> {
     let g = TCB_TABLE[tcb_shard(id)].lock();
     g.as_ref().and_then(|m| m.get(&id).cloned())
 }
@@ -2080,7 +2084,7 @@ pub fn endpoints6(id: u32) -> Option<([u8; 16], u16, [u8; 16], u16)> {
 /// transition, or `remove_tcb`) decrements the listener's count. Must
 /// not be called with the child's lock held (lock order is
 /// listener → child elsewhere).
-fn release_syn_charge(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+fn release_syn_charge(arc: &Arc<SharedRegistryLock<Tcb>>) {
     let parent = {
         let mut t = arc.lock();
         if !core::mem::take(&mut t.in_syn_queue) {
@@ -2102,7 +2106,7 @@ fn release_syn_charge(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
 /// the peer's SYN retransmit retries once a slot frees. The check and
 /// the charge are one critical section, so concurrent SYNs cannot
 /// over-admit.
-fn claim_syn_slot(listen_arc: &Arc<IrqSafeSpinLock<Tcb>>) -> Option<u32> {
+fn claim_syn_slot(listen_arc: &Arc<SharedRegistryLock<Tcb>>) -> Option<u32> {
     let mut l = listen_arc.lock();
     if l.state != TcpState::Listen
         || l.listen_stopped
@@ -2125,7 +2129,7 @@ fn claim_syn_slot(listen_arc: &Arc<IrqSafeSpinLock<Tcb>>) -> Option<u32> {
 /// cannot also take it. `expected_parent` is the listener that must
 /// still own it; `None` accepts any owning listener (the overflow
 /// path, where `SO_REUSEPORT` steering may have moved ownership).
-fn reset_and_remove_child(arc: &Arc<IrqSafeSpinLock<Tcb>>, expected_parent: Option<u32>) {
+fn reset_and_remove_child(arc: &Arc<SharedRegistryLock<Tcb>>, expected_parent: Option<u32>) {
     let (id, seq, ack, state, owner, syn_charge_taken) = {
         let mut t = arc.lock();
         match (expected_parent, t.parent_listener) {
@@ -2169,7 +2173,7 @@ fn reset_and_remove_child(arc: &Arc<IrqSafeSpinLock<Tcb>>, expected_parent: Opti
 /// and `listen_stopped` is claimed (no in-flight SYN can claim a
 /// queue slot, and a second teardown does not purge twice).
 fn purge_listener_children(listen_id: u32, accept_queue: &[u32]) {
-    let mut children: Vec<Arc<IrqSafeSpinLock<Tcb>>> = Vec::new();
+    let mut children: Vec<Arc<SharedRegistryLock<Tcb>>> = Vec::new();
     for shard in TCB_TABLE.iter() {
         // Clone the arcs out under the shard lock; lock TCBs only
         // after dropping it (no shard → TCB nesting).
@@ -2330,13 +2334,14 @@ struct Tombstone {
 
 const MAX_TOMBSTONES: usize = 4096;
 
-static TOMBSTONES: IrqSafeSpinLock<Option<BTreeMap<u32, Tombstone>>> = IrqSafeSpinLock::new(None);
+static TOMBSTONES: SharedRegistryLock<Option<BTreeMap<u32, Tombstone>>> =
+    SharedRegistryLock::new(None);
 
 /// Linux `tcp_done_with_error`: record `err` as the socket error, move to
 /// CLOSED, and free the TCB. `err` is a positive errno from
 /// `narf_lib::errno`; 0 ends the connection without one. Unread received
 /// bytes stay readable until the socket is closed.
-fn abort_tcb(arc: &Arc<IrqSafeSpinLock<Tcb>>, err: i32, cause: DropCause) {
+fn abort_tcb(arc: &Arc<SharedRegistryLock<Tcb>>, err: i32, cause: DropCause) {
     let (id, done, unread, mut mem) = {
         let mut t = arc.lock();
         t.sk_err = err;
@@ -2783,7 +2788,7 @@ pub fn connections_from(
         wide[..4].copy_from_slice(&addr);
         wide
     };
-    let of = |(id, tcb): (u32, Arc<IrqSafeSpinLock<Tcb>>)| {
+    let of = |(id, tcb): (u32, Arc<SharedRegistryLock<Tcb>>)| {
         let tcb = tcb.lock();
         let (local_addr, remote_addr) = if ipv6 {
             (tcb.local_addr6, tcb.remote_addr6)
@@ -2894,7 +2899,7 @@ pub fn listen6_on_in(
 /// of being handed to userspace as a bogus fd or keeping `poll`
 /// readable on a corpse. Caller holds the listener lock (lock order
 /// listener → child).
-fn accept_child_live(listen_id: u32, child_id: u32) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
+fn accept_child_live(listen_id: u32, child_id: u32) -> Option<Arc<SharedRegistryLock<Tcb>>> {
     let child = lookup_tcb(child_id)?;
     let live = {
         let t = child.lock();
@@ -2983,7 +2988,7 @@ pub struct ConnectOptions {
 /// The ports of a namespace that sockets above this stack were bound to.
 pub type BoundPorts = fn(u64) -> PortSet;
 
-static BOUND_PORTS: IrqSafeSpinLock<Option<BoundPorts>> = IrqSafeSpinLock::new(None);
+static BOUND_PORTS: SharedRegistryLock<Option<BoundPorts>> = SharedRegistryLock::new(None);
 
 /// Let the socket layer say which ports are bound. The choice of a port for
 /// an active open passes over them, whoever they connect to
@@ -4155,7 +4160,7 @@ pub fn close(id: u32) -> Result<(), ()> {
 pub fn close_linger_wait(id: u32, linger_on: bool, linger_secs: u32) -> Result<(), ()> {
     if linger_on && linger_secs > 0 {
         if let Some(arc) = lookup_tcb(id) {
-            let drained = |arc: &Arc<IrqSafeSpinLock<Tcb>>| {
+            let drained = |arc: &Arc<SharedRegistryLock<Tcb>>| {
                 let t = arc.lock();
                 t.send_buf.is_empty() && t.snd_una == t.snd_nxt
                     || matches!(t.state, TcpState::Closed | TcpState::TimeWait)
@@ -4242,7 +4247,7 @@ pub fn close_linger(id: u32, zero_linger: bool) -> Result<(), ()> {
 /// `tcp_check_oom` for orphan `arc`, in `tcp_close` and whenever it sends
 /// something again (`tcp_out_of_resources`): past the limits its connection is
 /// reset and gone. Whether that happened.
-fn abort_orphan_past_limits(arc: &Arc<IrqSafeSpinLock<Tcb>>) -> bool {
+fn abort_orphan_past_limits(arc: &Arc<SharedRegistryLock<Tcb>>) -> bool {
     let past = orphan_past_limits(&mut arc.lock());
     if past {
         reset_orphan(arc);
@@ -4262,7 +4267,7 @@ fn orphan_past_limits(t: &mut Tcb) -> bool {
     past
 }
 
-fn reset_orphan(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+fn reset_orphan(arc: &Arc<SharedRegistryLock<Tcb>>) {
     let (id, seq, ack) = {
         let t = arc.lock();
         (t.id, t.snd_nxt, t.rcv_nxt)
@@ -5093,7 +5098,7 @@ fn build_tcb_frame(
     }
 }
 
-fn send_syn(arc: &Arc<IrqSafeSpinLock<Tcb>>, ack_too: bool) {
+fn send_syn(arc: &Arc<SharedRegistryLock<Tcb>>, ack_too: bool) {
     let iface = match iface_for_tcb(&arc.lock()) {
         Some(i) => i,
         None => return,
@@ -5175,7 +5180,7 @@ fn record_syn(t: &mut Tcb, flags: u8) {
     queue_retransmit(t, iss, 1, flags);
 }
 
-fn send_ack(arc: &Arc<IrqSafeSpinLock<Tcb>>, extra_flags: u8) {
+fn send_ack(arc: &Arc<SharedRegistryLock<Tcb>>, extra_flags: u8) {
     let iface = match iface_for_tcb(&arc.lock()) {
         Some(i) => i,
         None => return,
@@ -5240,7 +5245,7 @@ fn acceptable_seq(t: &Tcb) -> u32 {
     }
 }
 
-fn send_rst(arc: &Arc<IrqSafeSpinLock<Tcb>>, seq: u32, ack: u32, ack_flag: bool) {
+fn send_rst(arc: &Arc<SharedRegistryLock<Tcb>>, seq: u32, ack: u32, ack_flag: bool) {
     let iface = match iface_for_tcb(&arc.lock()) {
         Some(i) => i,
         None => return,
@@ -5285,7 +5290,7 @@ fn segment_urgent_ptr(t: &Tcb, seq: u32, payload_len: usize) -> u16 {
 /// dropped it: it is not sent then, and in no retransmit queue
 /// (`tcp_write_xmit` stops at an error of `tcp_transmit_skb`).
 fn send_data(
-    arc: &Arc<IrqSafeSpinLock<Tcb>>,
+    arc: &Arc<SharedRegistryLock<Tcb>>,
     seq: u32,
     payload: &[u8],
     extra_flags: u8,
@@ -5622,7 +5627,7 @@ fn retransmit_at(t: &Tcb, seq: u32) -> (u32, Vec<u8>, u8) {
 }
 
 /// `tcp_rack_reo_timeout`: the reordering window is over.
-fn rack_reo_timeout(arc: &Arc<IrqSafeSpinLock<Tcb>>, mut t: IrqSafeSpinLockGuard<'_, Tcb>) {
+fn rack_reo_timeout(arc: &Arc<SharedRegistryLock<Tcb>>, mut t: SharedRegistryLockGuard<'_, Tcb>) {
     let lost = recovery::rack_reo_timeout(&mut t);
     drop(t);
     if lost {
@@ -5638,7 +5643,7 @@ fn rack_reo_timeout(arc: &Arc<IrqSafeSpinLock<Tcb>>, mut t: IrqSafeSpinLockGuard
 /// `tcp_send_loss_probe`: two round trips without an ACK. New data, if the
 /// peer's window takes it, else the last segment again, to get an ACK that
 /// shows what is missing before the timeout does.
-fn send_loss_probe(arc: &Arc<IrqSafeSpinLock<Tcb>>, mut t: IrqSafeSpinLockGuard<'_, Tcb>) {
+fn send_loss_probe(arc: &Arc<SharedRegistryLock<Tcb>>, mut t: SharedRegistryLockGuard<'_, Tcb>) {
     let probe = recovery::loss_probe(&mut t);
     drop(t);
     match probe {
@@ -5677,7 +5682,7 @@ fn write_err(t: &Tcb) -> i32 {
 /// The handler decides in the lock hold that takes the deadline. A second
 /// caller finds nothing due, and an ACK that arms the timer again comes either
 /// before, and it is not due any more, or after the decision.
-fn write_timer(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+fn write_timer(arc: &Arc<SharedRegistryLock<Tcb>>) {
     let mut t = arc.lock();
     let deadline = t.retx_deadline_cycles;
     if deadline == 0 || narf_scheduler::narf_time::now_cycles() < deadline {
@@ -5694,7 +5699,7 @@ fn write_timer(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
 }
 
 /// Run whatever is due on this connection.
-pub fn tick_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+pub fn tick_retransmit(arc: &Arc<SharedRegistryLock<Tcb>>) {
     write_timer(arc);
     // A connection still waiting on its device after the probe interval
     // tries again by itself.
@@ -5713,7 +5718,7 @@ pub fn tick_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
 
 /// `__sk_dst_reset`: the route has not worked for a while, look it up again.
 /// Another path may have come up since the connection was made.
-fn dst_reset(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+fn dst_reset(arc: &Arc<SharedRegistryLock<Tcb>>) {
     let (way, local, peer) = {
         let mut t = arc.lock();
         t.loss.route_stale = false;
@@ -5767,7 +5772,7 @@ fn dst_reset(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
 
 /// `tcp_retransmit_timer`: resend the oldest segment and back off, or give
 /// the connection up. The decisions are in `tcp::recovery`.
-fn fire_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>, mut t: IrqSafeSpinLockGuard<'_, Tcb>) {
+fn fire_retransmit(arc: &Arc<SharedRegistryLock<Tcb>>, mut t: SharedRegistryLockGuard<'_, Tcb>) {
     match recovery::retransmit_timer(&mut t) {
         RtoAction::Idle => return,
         RtoAction::GiveUp => {
@@ -5875,7 +5880,7 @@ fn fire_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>, mut t: IrqSafeSpinLockGuard<
     recovery::rto_sent(&mut t, una, refused);
 }
 
-fn tick_delayed_ack(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+fn tick_delayed_ack(arc: &Arc<SharedRegistryLock<Tcb>>) {
     let due = {
         let t = arc.lock();
         t.delayed_ack_deadline_cycles != 0
@@ -5888,7 +5893,7 @@ fn tick_delayed_ack(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
 
 /// `tcp_probe_timer` and `tcp_write_wakeup`: ask the peer for its window, or
 /// give the connection up.
-fn tick_persist(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+fn tick_persist(arc: &Arc<SharedRegistryLock<Tcb>>) {
     let (action, open, err) = {
         let mut t = arc.lock();
         let deadline = t.persist_deadline_cycles;
@@ -5969,7 +5974,7 @@ fn tick_persist(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
 }
 
 /// A writer that found no memory may try again.
-fn tick_memory_wait(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+fn tick_memory_wait(arc: &Arc<SharedRegistryLock<Tcb>>) {
     let id = {
         let mut t = arc.lock();
         if t.mem_wait_deadline_cycles == 0 {
@@ -5984,7 +5989,7 @@ fn tick_memory_wait(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     crate::readiness::notify(id as u64);
 }
 
-fn tick_keepalive(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+fn tick_keepalive(arc: &Arc<SharedRegistryLock<Tcb>>) {
     let (enabled, idle, intvl, cnt, probes, last_prog, state) = {
         let t = arc.lock();
         (
@@ -6055,7 +6060,7 @@ fn tick_keepalive(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     emit_tcb_frame(arc, &iface, frame, offload_meta(&iface, None, false));
 }
 
-fn tick_time_wait(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+fn tick_time_wait(arc: &Arc<SharedRegistryLock<Tcb>>) {
     let due = {
         let t = arc.lock();
         (t.state == TcpState::TimeWait || (t.state == TcpState::FinWait2 && t.orphan))
@@ -6086,7 +6091,7 @@ fn usable_window(t: &Tcb, probe: bool, mss: u32) -> u32 {
 /// Drain the send buffer to the wire, honouring cwnd / receiver
 /// window / MSS. Called on each `tcp_send` and after each ACK. It sends new
 /// data only; [`retransmit_lost`] resends.
-pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+pub fn pump_send(arc: &Arc<SharedRegistryLock<Tcb>>) {
     let (id, writable_before) = {
         let t = arc.lock();
         (t.id, t.user_can_write())
@@ -6258,7 +6263,7 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
 /// probe timer. `false` if another sender has gone on from their end
 /// meanwhile: then the first one counts as sent, and is repaired as if the
 /// network had lost it.
-fn take_back(arc: &Arc<IrqSafeSpinLock<Tcb>>, seq: u32, chunks: &[Vec<u8>], fin: bool) -> bool {
+fn take_back(arc: &Arc<SharedRegistryLock<Tcb>>, seq: u32, chunks: &[Vec<u8>], fin: bool) -> bool {
     let mut t = arc.lock();
     let len: u32 = chunks.iter().map(|c| c.len() as u32).sum();
     if unsend(&mut t, seq, len, fin) {
@@ -6293,7 +6298,7 @@ struct Marked {
 /// no timer covers it — and the connection waits for the queue's wake. The
 /// send order on the wire is the order in the send buffer.
 fn pump_send_queued(
-    arc: &Arc<IrqSafeSpinLock<Tcb>>,
+    arc: &Arc<SharedRegistryLock<Tcb>>,
     egress: &CachedEgress,
     driver: &dyn crate::txq::TxBackpressure,
 ) {
@@ -6318,7 +6323,7 @@ fn pump_send_queued(
 }
 
 fn pump_send_queued_once(
-    arc: &Arc<IrqSafeSpinLock<Tcb>>,
+    arc: &Arc<SharedRegistryLock<Tcb>>,
     egress: &CachedEgress,
     driver: &dyn crate::txq::TxBackpressure,
 ) {
@@ -6603,7 +6608,7 @@ fn unsend(t: &mut Tcb, seq: u32, len: u32, fin: bool) -> bool {
 /// (`sk_tx_queue_set`), so its waits and its byte account are on the
 /// queue its frames actually use.
 fn tx_binding(
-    arc: &Arc<IrqSafeSpinLock<Tcb>>,
+    arc: &Arc<SharedRegistryLock<Tcb>>,
     dev: crate::iface::DevUid,
     driver: &dyn crate::txq::TxBackpressure,
     frame: &[u8],
@@ -6633,7 +6638,7 @@ fn tx_binding(
 /// [`TxRefusal::Busy`] nothing was sent: no retransmit record, no timer,
 /// and the acknowledgement the segment would have carried is still owed.
 fn send_data_queued(
-    arc: &Arc<IrqSafeSpinLock<Tcb>>,
+    arc: &Arc<SharedRegistryLock<Tcb>>,
     egress: &CachedEgress,
     driver: &dyn crate::txq::TxBackpressure,
     marked: &Marked,
@@ -6723,7 +6728,7 @@ pub(crate) fn tx_resume(id: u32) {
 /// The bound on a lost wake: a connection that has waited a full probe
 /// interval offers its next segment again. If the queue is still stopped it
 /// is refused and keeps waiting; if the wake was lost it resumes.
-fn tick_tx_wait(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+fn tick_tx_wait(arc: &Arc<SharedRegistryLock<Tcb>>) {
     let now = narf_scheduler::narf_time::now_cycles();
     let due = {
         let mut t = arc.lock();
@@ -6772,10 +6777,10 @@ pub fn handle_segment_in(net_ns_id: u64, src: [u8; 4], dst: [u8; 4], segment: &[
 /// unbound one. One bound to another device takes nothing. `dif` 0 is a
 /// caller that does not know the arrival device, and matches any listener.
 fn select_listener(
-    group: Vec<Arc<IrqSafeSpinLock<Tcb>>>,
+    group: Vec<Arc<SharedRegistryLock<Tcb>>>,
     dif: u32,
-) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
-    let mut best: Option<(u8, Arc<IrqSafeSpinLock<Tcb>>)> = None;
+) -> Option<Arc<SharedRegistryLock<Tcb>>> {
+    let mut best: Option<(u8, Arc<SharedRegistryLock<Tcb>>)> = None;
     for listener in group {
         let (bound, wildcard) = {
             let l = listener.lock();
@@ -7069,7 +7074,7 @@ fn install_syn_child(
     hdr: &TcpHeader,
     parsed: &ParsedOptions,
     make: impl FnOnce() -> Tcb,
-) -> Arc<IrqSafeSpinLock<Tcb>> {
+) -> Arc<SharedRegistryLock<Tcb>> {
     let mut child = make();
     child.parent_listener = Some(parent_listener);
     child.in_syn_queue = true;
@@ -7092,7 +7097,7 @@ fn install_syn_child(
 }
 
 fn accept_into_listen(
-    listen_arc: &Arc<IrqSafeSpinLock<Tcb>>,
+    listen_arc: &Arc<SharedRegistryLock<Tcb>>,
     src: [u8; 4],
     dst: [u8; 4],
     hdr: &TcpHeader,
@@ -7169,7 +7174,7 @@ fn accept_into_listen(
 }
 
 fn accept_into_listen6(
-    listen_arc: &Arc<IrqSafeSpinLock<Tcb>>,
+    listen_arc: &Arc<SharedRegistryLock<Tcb>>,
     src: [u8; 16],
     dst: [u8; 16],
     hdr: &TcpHeader,
@@ -7246,7 +7251,11 @@ fn accept_into_listen6(
 /// kills the timewait sock and hands the SYN to the listener. Peers reuse a
 /// port quickly under connection churn (a NAT forwarding many short
 /// connections from one host); dropping such a SYN left the connection hung.
-fn time_wait_accepts_syn(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, segment: &[u8]) -> bool {
+fn time_wait_accepts_syn(
+    arc: &Arc<SharedRegistryLock<Tcb>>,
+    hdr: &TcpHeader,
+    segment: &[u8],
+) -> bool {
     if hdr.flags & (FLAG_SYN | FLAG_ACK | FLAG_RST) != FLAG_SYN {
         return false;
     }
@@ -7274,7 +7283,7 @@ fn time_wait_accepts_syn(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, segme
 
 /// State-aware processing of an arrived segment.
 fn process_in_state(
-    arc: &Arc<IrqSafeSpinLock<Tcb>>,
+    arc: &Arc<SharedRegistryLock<Tcb>>,
     src: [u8; 4],
     dst: [u8; 4],
     hdr: &TcpHeader,
@@ -7523,7 +7532,7 @@ fn oow_rate_limited(t: &mut Tcb) -> bool {
 
 /// `tcp_send_challenge_ack`: our current ACK, at most one per
 /// [`TCP_INVALID_RATELIMIT_NS`].
-fn send_challenge_ack(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+fn send_challenge_ack(arc: &Arc<SharedRegistryLock<Tcb>>) {
     let limited = oow_rate_limited(&mut arc.lock());
     if !limited {
         send_ack(arc, 0);
@@ -7575,7 +7584,7 @@ fn check_req(t: &Tcb, hdr: &TcpHeader, payload_len: usize) -> ReqCheck {
     }
 }
 
-fn handle_rst(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, payload_len: usize) {
+fn handle_rst(arc: &Arc<SharedRegistryLock<Tcb>>, hdr: &TcpHeader, payload_len: usize) {
     let t = arc.lock();
     // A half-open child of a listener takes a reset only from a segment
     // `tcp_check_req` accepts.
@@ -7640,7 +7649,7 @@ fn handle_rst(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, payload_len: usi
 }
 
 fn handle_in_syn_sent(
-    arc: &Arc<IrqSafeSpinLock<Tcb>>,
+    arc: &Arc<SharedRegistryLock<Tcb>>,
     hdr: &TcpHeader,
     parsed: &ParsedOptions,
     payload: &[u8],
@@ -7732,7 +7741,7 @@ fn handle_in_syn_sent(
 }
 
 fn handle_in_syn_received(
-    arc: &Arc<IrqSafeSpinLock<Tcb>>,
+    arc: &Arc<SharedRegistryLock<Tcb>>,
     hdr: &TcpHeader,
     parsed: &ParsedOptions,
     payload: &[u8],
@@ -7827,7 +7836,7 @@ fn reuseport_flow_hash6(remote_addr: [u8; 16], remote_port: u16, local_port: u16
 
 /// Steer a completed passive-open onto a listener's accept queue and
 /// return that listener's TCB id (for the targeted accept-ready wake).
-fn add_to_listener_accept_queue(arc: &Arc<IrqSafeSpinLock<Tcb>>, has_data: bool) -> Option<u32> {
+fn add_to_listener_accept_queue(arc: &Arc<SharedRegistryLock<Tcb>>, has_data: bool) -> Option<u32> {
     let (
         net_ns_id,
         ipv6,
@@ -7870,7 +7879,7 @@ fn add_to_listener_accept_queue(arc: &Arc<IrqSafeSpinLock<Tcb>>, has_data: bool)
     };
     // `reuseport_select_sock`: the group is the listeners like the one that
     // took the SYN, on the same address and device.
-    let place = |listener: &Arc<IrqSafeSpinLock<Tcb>>| {
+    let place = |listener: &Arc<SharedRegistryLock<Tcb>>| {
         let l = listener.lock();
         (l.oif, l.local_addr, l.local_addr6)
     };
@@ -7930,7 +7939,7 @@ fn add_to_listener_accept_queue(arc: &Arc<IrqSafeSpinLock<Tcb>>, has_data: bool)
     None
 }
 
-fn complete_deferred_accept(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+fn complete_deferred_accept(arc: &Arc<SharedRegistryLock<Tcb>>) {
     let (listener_id, child_id) = {
         let mut child = arc.lock();
         let Some(listener_id) = child.defer_accept_listener.take() else {
@@ -7961,7 +7970,7 @@ fn complete_deferred_accept(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     }
 }
 
-fn tick_deferred_accept(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+fn tick_deferred_accept(arc: &Arc<SharedRegistryLock<Tcb>>) {
     let due = {
         let t = arc.lock();
         t.defer_accept_deadline_cycles != 0
@@ -7974,7 +7983,7 @@ fn tick_deferred_accept(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
 
 /// `tcp_urg`: record an URG segment's urgent byte/mark and owe
 /// SIGURG when the mark advances (#4124).
-fn note_urgent(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, payload: &[u8]) {
+fn note_urgent(arc: &Arc<SharedRegistryLock<Tcb>>, hdr: &TcpHeader, payload: &[u8]) {
     if hdr.flags & FLAG_URG == 0 || hdr.urgent_ptr == 0 {
         return;
     }
@@ -7992,7 +8001,7 @@ fn note_urgent(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, payload: &[u8])
 }
 
 fn handle_in_established(
-    arc: &Arc<IrqSafeSpinLock<Tcb>>,
+    arc: &Arc<SharedRegistryLock<Tcb>>,
     hdr: &TcpHeader,
     parsed: &ParsedOptions,
     payload: &[u8],
@@ -8070,7 +8079,7 @@ fn enter_time_wait(t: &mut Tcb) {
 }
 
 fn handle_in_fin_wait1(
-    arc: &Arc<IrqSafeSpinLock<Tcb>>,
+    arc: &Arc<SharedRegistryLock<Tcb>>,
     hdr: &TcpHeader,
     parsed: &ParsedOptions,
     payload: &[u8],
@@ -8116,7 +8125,7 @@ fn handle_in_fin_wait1(
 /// write side and then reads the answer. Only ESTABLISHED used to wake, so a
 /// reader parked in FIN-WAIT never learned of new data or of the peer's FIN
 /// and slept forever with a full receive queue.
-fn notify_rx(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, payload: &[u8]) {
+fn notify_rx(arc: &Arc<SharedRegistryLock<Tcb>>, hdr: &TcpHeader, payload: &[u8]) {
     if !payload.is_empty() || hdr.flags & FLAG_FIN != 0 {
         let id = arc.lock().id as u64;
         crate::readiness::notify(id);
@@ -8124,7 +8133,7 @@ fn notify_rx(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, payload: &[u8]) {
 }
 
 fn handle_in_fin_wait2(
-    arc: &Arc<IrqSafeSpinLock<Tcb>>,
+    arc: &Arc<SharedRegistryLock<Tcb>>,
     hdr: &TcpHeader,
     parsed: &ParsedOptions,
     payload: &[u8],
@@ -8149,13 +8158,17 @@ fn handle_in_fin_wait2(
     notify_rx(arc, hdr, payload);
 }
 
-fn handle_in_close_wait(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, parsed: &ParsedOptions) {
+fn handle_in_close_wait(
+    arc: &Arc<SharedRegistryLock<Tcb>>,
+    hdr: &TcpHeader,
+    parsed: &ParsedOptions,
+) {
     handle_ack(arc, hdr, parsed, 0);
     reack_retransmitted_fin(arc, hdr);
     pump_send(arc);
 }
 
-fn handle_in_closing(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, parsed: &ParsedOptions) {
+fn handle_in_closing(arc: &Arc<SharedRegistryLock<Tcb>>, hdr: &TcpHeader, parsed: &ParsedOptions) {
     handle_ack(arc, hdr, parsed, 0);
     reack_retransmitted_fin(arc, hdr);
     let our_fin_acked = {
@@ -8172,7 +8185,7 @@ fn handle_in_closing(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, parsed: &
     }
 }
 
-fn handle_in_last_ack(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, parsed: &ParsedOptions) {
+fn handle_in_last_ack(arc: &Arc<SharedRegistryLock<Tcb>>, hdr: &TcpHeader, parsed: &ParsedOptions) {
     handle_ack(arc, hdr, parsed, 0);
     reack_retransmitted_fin(arc, hdr);
     let our_fin_acked = {
@@ -8194,7 +8207,7 @@ fn handle_in_last_ack(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, parsed: 
     }
 }
 
-fn handle_in_time_wait(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader) {
+fn handle_in_time_wait(arc: &Arc<SharedRegistryLock<Tcb>>, hdr: &TcpHeader) {
     // Restart the 2*MSL timer on any new segment; ACK if it was
     // a retransmitted FIN.
     let mut t = arc.lock();
@@ -8210,7 +8223,7 @@ fn handle_in_time_wait(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader) {
 // ── ACK + retransmit queue cleanup ──────────────────────────────────
 
 fn handle_ack(
-    arc: &Arc<IrqSafeSpinLock<Tcb>>,
+    arc: &Arc<SharedRegistryLock<Tcb>>,
     hdr: &TcpHeader,
     parsed: &ParsedOptions,
     payload_len: usize,
@@ -8476,7 +8489,7 @@ pub(crate) fn may_update_send_window(
 
 /// `tcp_xmit_retransmit_queue`: resend what is lost, oldest first, as far as
 /// the congestion window allows. The next ACK goes on where it stops.
-fn retransmit_lost(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+fn retransmit_lost(arc: &Arc<SharedRegistryLock<Tcb>>) {
     for _ in 0..MAX_OUTSTANDING {
         if !resend_segment(arc, None) {
             return;
@@ -8487,7 +8500,7 @@ fn retransmit_lost(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
 /// Resend one MSS: from `tail` on as a tail loss probe, or without that the
 /// oldest lost segment the congestion window has room for. Whether there was
 /// one and the device took it.
-fn resend_segment(arc: &Arc<IrqSafeSpinLock<Tcb>>, tail: Option<u32>) -> bool {
+fn resend_segment(arc: &Arc<SharedRegistryLock<Tcb>>, tail: Option<u32>) -> bool {
     let probe = tail.is_some();
     let (seq, end, payload, fin, window, ack, opt_bytes, counter) = {
         let mut t = arc.lock();
@@ -8613,7 +8626,7 @@ fn arrived_before(t: &Tcb, seq: u32, end: u32) -> Option<SackBlock> {
 /// Queue an arrived payload. Returns `true` if it advanced `rcv_nxt`
 /// (in-order new data); `false` for out-of-order or duplicate data.
 fn enqueue_recv(
-    arc: &Arc<IrqSafeSpinLock<Tcb>>,
+    arc: &Arc<SharedRegistryLock<Tcb>>,
     seq: u32,
     payload: &[u8],
     tsecr: Option<u32>,
@@ -8679,7 +8692,7 @@ fn enqueue_recv(
 /// ignored — the peer retransmits it with the lost bytes — because
 /// accepting it would advance `rcv_nxt` over the hole and signal EOF with
 /// data still outstanding. Returns `true` if the FIN was accepted now.
-fn process_fin(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, payload_len: usize) -> bool {
+fn process_fin(arc: &Arc<SharedRegistryLock<Tcb>>, hdr: &TcpHeader, payload_len: usize) -> bool {
     let mut t = arc.lock();
     if t.fin_received {
         return false;
@@ -8703,7 +8716,7 @@ fn process_fin(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, payload_len: us
 
 /// A peer that retransmits its FIN never got our ACK of it; acknowledge it
 /// again (RFC 9293 §3.10.7.4, CLOSE-WAIT / CLOSING / LAST-ACK).
-fn reack_retransmitted_fin(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader) {
+fn reack_retransmitted_fin(arc: &Arc<SharedRegistryLock<Tcb>>, hdr: &TcpHeader) {
     if hdr.flags & FLAG_FIN != 0 {
         {
             // Nothing follows a FIN, so RCV.NXT is its end.
@@ -8730,7 +8743,7 @@ enum AckNeed {
 }
 
 /// Receive window as it stood when the segment arrived: `(rcv_nxt, free)`.
-fn rcv_window(arc: &Arc<IrqSafeSpinLock<Tcb>>) -> (u32, u32) {
+fn rcv_window(arc: &Arc<SharedRegistryLock<Tcb>>) -> (u32, u32) {
     let t = arc.lock();
     (t.rcv_nxt, t.recv_buf.window())
 }
@@ -8785,7 +8798,7 @@ fn rcv_mss(t: &Tcb) -> u32 {
 /// NARF advertises the raw free space, where the same comparison is true
 /// only after the application reads — it would suppress exactly those ACKs.
 /// Omitting it reproduces Linux's behaviour rather than its formula.
-fn schedule_ack(arc: &Arc<IrqSafeSpinLock<Tcb>>, need: AckNeed) {
+fn schedule_ack(arc: &Arc<SharedRegistryLock<Tcb>>, need: AckNeed) {
     let immediate = match need {
         AckNeed::None => return,
         AckNeed::Now => true,
@@ -9266,7 +9279,7 @@ pub(crate) fn packet_too_big6(
     true
 }
 
-fn apply_icmp_error(arc: &Arc<IrqSafeSpinLock<Tcb>>, err: i32, seq: u32) {
+fn apply_icmp_error(arc: &Arc<SharedRegistryLock<Tcb>>, err: i32, seq: u32) {
     let fatal = {
         let mut t = arc.lock();
         if t.state == TcpState::Closed {

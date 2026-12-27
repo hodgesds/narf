@@ -11,7 +11,7 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::{snapshot, NetIfaceSnapshot, IFACES};
 
@@ -28,7 +28,8 @@ pub(crate) enum Counted {
 
 /// Those of each namespace, by [`Counted`]. A namespace that is not in it had no
 /// change.
-static CHANGES: IrqSafeSpinLock<BTreeMap<u64, [u32; 3]>> = IrqSafeSpinLock::new(BTreeMap::new());
+static CHANGES: SharedRegistryLock<BTreeMap<u64, [u32; 3]>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// Something changed in namespace `net_ns_id`. Called behind the change, or with
 /// the lock over it held.

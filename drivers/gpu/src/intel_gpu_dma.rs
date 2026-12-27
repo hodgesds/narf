@@ -15,7 +15,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_bus::{BusAddr, BusDevice, MmioRegion};
 use narf_io::{DmaBuffer, DmaDevice, IoError};
-use narf_lib::{id::DomainId, sync::IrqSafeSpinLock};
+use narf_lib::{id::DomainId, sync::SharedRegistryLock};
 
 struct Entry {
     function: BusAddr,
@@ -29,7 +29,7 @@ struct Entry {
     consoles: Vec<Arc<DmaBuffer>>,
 }
 
-static DEVICES: IrqSafeSpinLock<Vec<Entry>> = IrqSafeSpinLock::new(Vec::new());
+static DEVICES: SharedRegistryLock<Vec<Entry>> = SharedRegistryLock::new(Vec::new());
 
 /// Replacing a requester's translation root cannot preserve an inherited
 /// Nova firmware plane without proving and retaining every GGTT backing page.

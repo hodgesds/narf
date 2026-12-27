@@ -43,7 +43,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::policy::{validate_tmpls, verify_policy_info, XfrmPolicy};
 use super::selector::{addr_any, addr_equal, selector_match, Flow};
@@ -215,7 +215,7 @@ impl Socks {
 }
 
 /// Innermost: see the module's lock order.
-static SOCKS: IrqSafeSpinLock<Socks> = IrqSafeSpinLock::new(Socks::new());
+static SOCKS: SharedRegistryLock<Socks> = SharedRegistryLock::new(Socks::new());
 
 /// The key of a socket's entry: its address, which no other socket gets while
 /// the entry has a reference to it, if only a weak one.
@@ -567,7 +567,7 @@ mod tests {
     struct Probe {
         seen: Arc<Seen>,
         /// The descriptor: gone once the socket was asked with `close` set.
-        open: IrqSafeSpinLock<Option<Arc<Probe>>>,
+        open: SharedRegistryLock<Option<Arc<Probe>>>,
         close: AtomicBool,
         proto: Option<u8>,
     }
@@ -576,7 +576,7 @@ mod tests {
         fn new(seen: &Arc<Seen>, proto: Option<u8>) -> Arc<Self> {
             Arc::new(Self {
                 seen: seen.clone(),
-                open: IrqSafeSpinLock::new(None),
+                open: SharedRegistryLock::new(None),
                 close: AtomicBool::new(false),
                 proto,
             })

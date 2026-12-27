@@ -531,14 +531,14 @@ kernel_test_in!(
 
 struct Fds {
     wire: User,
-    files: IrqSafeSpinLock<BTreeMap<i32, Vec<Arc<dyn DrmFence>>>>,
+    files: SharedRegistryLock<BTreeMap<i32, Vec<Arc<dyn DrmFence>>>>,
     fail_report: core::sync::atomic::AtomicBool,
 }
 impl Fds {
     fn new() -> Self {
         Self {
             wire: User::new(),
-            files: IrqSafeSpinLock::new(BTreeMap::new()),
+            files: SharedRegistryLock::new(BTreeMap::new()),
             fail_report: core::sync::atomic::AtomicBool::new(false),
         }
     }

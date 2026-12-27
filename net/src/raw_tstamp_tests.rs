@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::{
     errno, pending_tx_timestamps, PacketSock, TxTstamp, SOCK_RAW, SOF_TIMESTAMPING_OPT_TX_SWHW,
@@ -33,9 +33,9 @@ const KEEP: u8 = 3;
 
 static MODE: AtomicU8 = AtomicU8::new(DROP);
 /// References the fake driver kept (`skb_get`).
-static HELD: IrqSafeSpinLock<Vec<Arc<TxTstamp>>> = IrqSafeSpinLock::new(Vec::new());
+static HELD: SharedRegistryLock<Vec<Arc<TxTstamp>>> = SharedRegistryLock::new(Vec::new());
 /// Cookies the fake driver will complete later.
-static COOKIES: IrqSafeSpinLock<Vec<u64>> = IrqSafeSpinLock::new(Vec::new());
+static COOKIES: SharedRegistryLock<Vec<u64>> = SharedRegistryLock::new(Vec::new());
 
 fn tx(_cookie: u64, frame: crate::Frame, _: crate::TxMeta) -> Result<(), ()> {
     match MODE.load(Ordering::SeqCst) {

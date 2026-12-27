@@ -33,7 +33,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::{get_or_create_child, get_root, kobject_add_attr, kobject_add_sized_bin_attr, Kobject};
 
@@ -75,10 +75,10 @@ struct Source {
     dynamic: Vec<Arc<[u8]>>,
 }
 
-static SOURCE: IrqSafeSpinLock<Option<Source>> = IrqSafeSpinLock::new(None);
+static SOURCE: SharedRegistryLock<Option<Source>> = SharedRegistryLock::new(None);
 
 /// Installs reported before [`publish_acpi_tables`] stored its source.
-static PENDING: IrqSafeSpinLock<Vec<Arc<[u8]>>> = IrqSafeSpinLock::new(Vec::new());
+static PENDING: SharedRegistryLock<Vec<Arc<[u8]>>> = SharedRegistryLock::new(Vec::new());
 
 /// Publish the firmware's ACPI tables: `xsdt_entries` are the RSDT/XSDT
 /// child pointers in table order, `dsdt` the DSDT address chosen from the
@@ -256,8 +256,8 @@ fn table_names(list: &[[u8; 4]]) -> Vec<String> {
 /// Attribute names are `&'static str`: keep one copy of each name ever
 /// published.
 pub(super) fn intern(name: &str) -> &'static str {
-    static NAMES: IrqSafeSpinLock<BTreeMap<String, &'static str>> =
-        IrqSafeSpinLock::new(BTreeMap::new());
+    static NAMES: SharedRegistryLock<BTreeMap<String, &'static str>> =
+        SharedRegistryLock::new(BTreeMap::new());
     let mut names = NAMES.lock();
     if let Some(&n) = names.get(name) {
         return n;

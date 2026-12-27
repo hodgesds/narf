@@ -11,7 +11,7 @@
 use crate::{FsError, FsInstance};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 mod builtins;
 
@@ -206,7 +206,7 @@ impl FileSystemType {
 
 // Lazy installation also makes the core catalog available to early boot and
 // kernel tests. Initializing this Vec only copies descriptors, never calls init.
-static FSTYPES: IrqSafeSpinLock<Option<Vec<FileSystemType>>> = IrqSafeSpinLock::new(None);
+static FSTYPES: SharedRegistryLock<Option<Vec<FileSystemType>>> = SharedRegistryLock::new(None);
 
 /// Register or replace a descriptor. Replacement never accumulates duplicates.
 pub fn register_fs_type(fs_type: FileSystemType) {

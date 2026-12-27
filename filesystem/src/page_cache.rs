@@ -38,7 +38,7 @@
 //!
 //! # Lock order and reclaim (load-bearing)
 //!
-//! * `Inner` is an [`IrqSafeSpinLock`]. It is **never held across an
+//! * `Inner` is an [`SharedRegistryLock`]. It is **never held across an
 //!   `.await`** (the fill runs unlocked) and **never held while calling a
 //!   waker** (waiters are collected under the lock and woken after it drops).
 //! * Allocation while `Inner` is held (BTreeMap / VecDeque / waiter-Vec
@@ -112,7 +112,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 
-use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
+use narf_lib::sync::{OnceLock, SharedRegistryLock};
 use narf_scheduler::workqueue::{self, WorkFn, WorkRef, WorkStruct};
 
 use crate::writeback::{
@@ -127,7 +127,7 @@ use narf_memory::memcg::FileReclaimed;
 // owns the lock that would deadlock.
 const _: () = assert!(
     !narf_memory::reclaim::GLOBAL_ALLOC_RUNS_SHRINKERS,
-    "page_cache allocates under its IrqSafeSpinLock; a GlobalAlloc that runs \
+    "page_cache allocates under its SharedRegistryLock; a GlobalAlloc that runs \
      shrinkers inline would re-enter PageCache::inner from the shrinker"
 );
 
@@ -193,7 +193,7 @@ pub fn low_watermark_pages() -> usize {
 /// Test-injectable free-page source. Production leaves this null and
 /// the cache reads the real frame allocator; tests install a closure
 /// so they can simulate memory pressure deterministically.
-static FREE_PAGES_HOOK: IrqSafeSpinLock<Option<fn() -> usize>> = IrqSafeSpinLock::new(None);
+static FREE_PAGES_HOOK: SharedRegistryLock<Option<fn() -> usize>> = SharedRegistryLock::new(None);
 
 /// Override the free-page source (tests only). `None` restores the
 /// real frame-allocator reading.
@@ -232,8 +232,8 @@ fn free_pages_available() -> Option<usize> {
 /// cap a cache is simply not shrinker-registered; its pages are
 /// still evicted by its own pressure paths.
 pub const MAX_PAGE_CACHES: usize = 128;
-static PAGE_CACHE_REGISTRY: IrqSafeSpinLock<[Option<Weak<PageCache>>; MAX_PAGE_CACHES]> =
-    IrqSafeSpinLock::new([const { None }; MAX_PAGE_CACHES]);
+static PAGE_CACHE_REGISTRY: SharedRegistryLock<[Option<Weak<PageCache>>; MAX_PAGE_CACHES]> =
+    SharedRegistryLock::new([const { None }; MAX_PAGE_CACHES]);
 static SHRINKER_REGISTERED: AtomicBool = AtomicBool::new(false);
 
 /// Physical pages which have been offered by [`FileFolio::mmap_frame`]. A
@@ -259,8 +259,8 @@ struct MappedOwner {
     anchor: usize,
 }
 
-static MAPPED_FILE_FOLIOS: IrqSafeSpinLock<BTreeMap<u64, MappedFileFolio>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static MAPPED_FILE_FOLIOS: SharedRegistryLock<BTreeMap<u64, MappedFileFolio>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// Retain a page-cache folio for one shared PTE alias. Returns false when
 /// `phys` does not identify a page offered by [`FileFolio::mmap_frame`].
@@ -906,7 +906,7 @@ pub fn __swap_unmap_hook(hook: Option<UnmapHook>) -> Option<UnmapHook> {
 /// The frames that a store found in a user mapping after they had left the
 /// cache, for [`unmap_left_pages`]: the anchor, the byte offset in the file, and
 /// the frame.
-static ORPHANS: IrqSafeSpinLock<Vec<(usize, u64, u64)>> = IrqSafeSpinLock::new(Vec::new());
+static ORPHANS: SharedRegistryLock<Vec<(usize, u64, u64)>> = SharedRegistryLock::new(Vec::new());
 /// Whether there are any. Changes under the lock of [`ORPHANS`].
 static ORPHANED: AtomicBool = AtomicBool::new(false);
 static ORPHAN_WORK: WorkStruct = WorkStruct::new(WorkFn::Sync(unmap_orphans));
@@ -1115,7 +1115,7 @@ const WATERMARK_CHECK_INTERVAL: usize = 64;
 /// watermark. See the module docs for the fill protocol and lock order.
 #[derive(Debug)]
 pub struct PageCache {
-    inner: IrqSafeSpinLock<Inner>,
+    inner: SharedRegistryLock<Inner>,
     /// Hard resident-page ceiling backstop. Clean folios are evicted once
     /// their total constituent page count would exceed this.
     max_pages: usize,
@@ -1181,7 +1181,7 @@ impl PageCache {
     /// default ceiling; any other value is an explicit fixed ceiling.
     pub const fn with_capacity(max_pages: usize) -> Self {
         Self {
-            inner: IrqSafeSpinLock::new(Inner {
+            inner: SharedRegistryLock::new(Inner {
                 folios: BTreeMap::new(),
                 resident_pages: 0,
                 clock: VecDeque::new(),

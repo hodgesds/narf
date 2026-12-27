@@ -11,7 +11,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 #[path = "device_mapper/control_tests.rs"]
 mod control_tests;
 
-struct Ram(IrqSafeSpinLock<Vec<u8>>);
+struct Ram(SharedRegistryLock<Vec<u8>>);
 impl BlockDeviceSync for Ram {
     fn lba_size(&self) -> u32 {
         512
@@ -80,7 +80,7 @@ impl Drop for Cleanup {
 }
 fn lifecycle() -> Result<(), &'static str> {
     let _cleanup = Cleanup;
-    let ram = Arc::new(Ram(IrqSafeSpinLock::new(vec![0x5a; 1024 * 1024])));
+    let ram = Arc::new(Ram(SharedRegistryLock::new(vec![0x5a; 1024 * 1024])));
     narf_block::register_block_device("dm-test-backing", ram.clone());
     let mut b = request("narf-dm-test");
     text_field(&mut b, 176, 129, "CRYPT-LUKS2-test");
@@ -161,7 +161,7 @@ fn lifecycle() -> Result<(), &'static str> {
         return Err("readonly crypt mapping writable");
     }
     let node = crate::devfs_block::lookup_block_file(name).ok_or("readonly node")?;
-    let context = Context(IrqSafeSpinLock::new(vec![0u8; 4]));
+    let context = Context(SharedRegistryLock::new(vec![0u8; 4]));
     narf_scheduler::block_on_spin(node.ioctl_user(0x125e, 0, &context))
         .map_err(|_| "cryptsetup BLKROGET")?;
     if u32_at(&context.0.lock(), 0) != 1 {
@@ -190,7 +190,7 @@ fn dm_crypt_lifecycle() -> TestResult {
 }
 kernel_test_in!("filesystem/device_mapper", dm_crypt_lifecycle);
 
-struct Context(IrqSafeSpinLock<Vec<u8>>);
+struct Context(SharedRegistryLock<Vec<u8>>);
 impl IoctlContext for Context {
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
         let g = self.0.lock();
@@ -240,7 +240,7 @@ impl Drop for CapabilityRestore {
 fn dm_control_permissions_and_secure_errors() -> TestResult {
     let old = crate::__test_swap_caller_capable_hook(Some(|_| false));
     let _restore = CapabilityRestore(old);
-    let ctx = Context(IrqSafeSpinLock::new(request("missing-dm-device")));
+    let ctx = Context(SharedRegistryLock::new(request("missing-dm-device")));
     if !matches!(
         narf_scheduler::block_on_spin(Control.ioctl_user(0xc138fd00, 0, &ctx)),
         Err(FsError::PermissionDenied)
@@ -262,7 +262,7 @@ fn dm_control_permissions_and_secure_errors() -> TestResult {
     let mut b = request("missing-dm-device");
     put32(&mut b, 28, SECURE);
     b[HEADER..].fill(0x5b);
-    let fault = FaultingReadContext(Context(IrqSafeSpinLock::new(b)));
+    let fault = FaultingReadContext(Context(SharedRegistryLock::new(b)));
     let result = narf_scheduler::block_on_spin(Control.ioctl_user(0xc138fd09, 0, &fault));
     let buffer = &fault.0;
     if !matches!(result, Err(FsError::BadAddress)) || buffer.0.lock().iter().any(|b| *b != 0) {
@@ -313,7 +313,7 @@ impl BootRootFixture {
         policy::__set_root_arg_for_test(Some(Some("UUID=01234567-89ab-cdef-0123-456789abcdef")));
         registry::register_block_device(
             "dmroot-disk",
-            Arc::new(Ram(IrqSafeSpinLock::new(vec![0; 512 * 1024]))),
+            Arc::new(Ram(SharedRegistryLock::new(vec![0; 512 * 1024]))),
         );
         registry::register_partition_device(
             "dmroot-diskp2",

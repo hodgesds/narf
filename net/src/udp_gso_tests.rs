@@ -30,7 +30,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::AtomicU16;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::ip_output::{IP_PMTUDISC_DO, IP_PMTUDISC_DONT, IP_PMTUDISC_WANT};
 use crate::pkt::{ip_checksum, ETHERTYPE_IPV4, ETH_HDR_LEN, IPV4_HDR_LEN, IP_PROTO_UDP};
@@ -51,7 +51,7 @@ const DPORT: u16 = 39302;
 const DF: u16 = 0x4000;
 const MF: u16 = 0x2000;
 
-static TX: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
+static TX: SharedRegistryLock<Vec<Vec<u8>>> = SharedRegistryLock::new(Vec::new());
 
 fn capture(frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
     TX.lock().push(frame.to_vec());

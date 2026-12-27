@@ -321,7 +321,7 @@ fn scoped_mutex_event_notify_operands() -> TestResult {
             }
         }
         if crate::eval::evaluate_method_value("\\DEVC.MUTX", &[]) != Ok(Value::Integer(0)) {
-            return Err("scoped Mutex/Event opcode evaluation");
+            return Err("scoped SharedMutex/Event opcode evaluation");
         }
         if crate::eval::evaluate_method_value("\\DEVC.MISS", &[]) != Err(AmlError::NameNotFound) {
             return Err("missing synchronization name ignored");

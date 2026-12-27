@@ -52,7 +52,7 @@ use crate::intel_gpu_rcs::GpuBacking;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::task::Poll;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// regs/xe_gsc_regs.h at the absolute MTL_GSC_HECI1/2 bases.
 const HECI1_FWSTS1: u64 = 0x116000 + 0xc40;
@@ -282,8 +282,8 @@ pub trait CsmeProxy {
 
 /// The bound CSME component (Linux: `gsc->proxy.component`, set by
 /// gsc_proxy_component_bind). Empty until a MEI GSC proxy client registers.
-static CSME: IrqSafeSpinLock<(Option<Box<dyn CsmeProxy + Send>>, u64)> =
-    IrqSafeSpinLock::new((None, 0));
+static CSME: SharedRegistryLock<(Option<Box<dyn CsmeProxy + Send>>, u64)> =
+    SharedRegistryLock::new((None, 0));
 
 struct GscProxyCsme(narf_drivers::gsc_proxy::GscProxyBinding);
 

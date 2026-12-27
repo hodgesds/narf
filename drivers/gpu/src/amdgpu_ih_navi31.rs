@@ -61,7 +61,7 @@ use core::{
 };
 use narf_bus::{BusDevice, BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, CapError, CapOp, Write};
-use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
+use narf_lib::{mutex::SharedMutex, sync::SharedRegistryLock};
 
 /// linux: IH_RING_SIZE (both v6 rings; ring 1 is a real 256 KiB retry ring,
 /// not the disabled stub the Navi22 owner leaves behind).
@@ -1173,7 +1173,7 @@ struct Table {
 /// IRQ-visible state. The handler records the interrupt and wakes one drain task.
 struct Hub {
     service: crate::amdgpu_ih::DrainWake,
-    table: IrqSafeSpinLock<Table>,
+    table: SharedRegistryLock<Table>,
     closed: AtomicU8,
     pending: AtomicBool,
     vector: AtomicU16,
@@ -1200,7 +1200,7 @@ impl Hub {
     fn new() -> Self {
         Self {
             service: crate::amdgpu_ih::DrainWake::new(),
-            table: IrqSafeSpinLock::new(Table::default()),
+            table: SharedRegistryLock::new(Table::default()),
             closed: AtomicU8::new(0),
             pending: AtomicBool::new(false),
             vector: AtomicU16::new(NO_VECTOR),
@@ -1338,7 +1338,7 @@ trait Port: Send + Sync {
 }
 struct Shared<I: Io> {
     hub: Hub,
-    engine: Mutex<Engine<I>>,
+    engine: SharedMutex<Engine<I>>,
 }
 impl<I: Io> Port for Shared<I> {
     fn hub(&self) -> &Hub {
@@ -1764,7 +1764,7 @@ impl Ih {
         Ok(Self {
             shared: Arc::new(Shared {
                 hub: Hub::new(),
-                engine: Mutex::new(engine),
+                engine: SharedMutex::new(engine),
             }),
             device,
             authority,

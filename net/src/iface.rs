@@ -15,9 +15,9 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use narf_lib::sync::SharedRegistryLock;
 
 use narf_io::pool::DmaPool;
-use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::obj_memory::ObjMemory;
 
@@ -1046,7 +1046,7 @@ struct Reserved {
 
 /// Names handed out by [`reserve_name`] and [`keep_name`] that are not
 /// registered yet. They count as taken (`netdev_name_in_use`).
-static RESERVED: IrqSafeSpinLock<Vec<Reserved>> = IrqSafeSpinLock::new(Vec::new());
+static RESERVED: SharedRegistryLock<Vec<Reserved>> = SharedRegistryLock::new(Vec::new());
 
 /// Allocate a device name before registration. The name stays reserved until registered.
 pub fn reserve_name(pattern: &str) -> &'static str {
@@ -1086,7 +1086,7 @@ pub fn release_reserved_name(name: &str) {
 /// Interfaces retired by [`retire_for_rebind`]: their exact names stay
 /// reserved and their entries (ifindex, userspace configuration, counters)
 /// are restored when the same name registers again.
-static RETIRED: IrqSafeSpinLock<Vec<NetIfaceEntry>> = IrqSafeSpinLock::new(Vec::new());
+static RETIRED: SharedRegistryLock<Vec<NetIfaceEntry>> = SharedRegistryLock::new(Vec::new());
 
 /// Retire a registered interface so a later driver generation can rebind
 /// the same netdev (a firmware/driver recovery that Linux performs without
@@ -1185,7 +1185,7 @@ pub fn install_dev_conf_hook(hook: DevConfFn) {
 
 /// `fn(name)`: whether device `name` belongs to a registered wiphy.
 pub type WirelessDevFn = fn(&str) -> bool;
-static WIRELESS_DEV_HOOK: IrqSafeSpinLock<Option<WirelessDevFn>> = IrqSafeSpinLock::new(None);
+static WIRELESS_DEV_HOOK: SharedRegistryLock<Option<WirelessDevFn>> = SharedRegistryLock::new(None);
 
 /// Install the wireless layer's answer to [`is_wireless`]. Idempotent.
 pub fn install_wireless_dev_hook(hook: WirelessDevFn) {
@@ -1274,7 +1274,10 @@ fn next_ownership_epoch() -> u64 {
 /// writer bumps so a receive path that cached a snapshot ([`RxHandle`])
 /// knows when to read the registry again.
 pub(crate) struct Registry {
-    entries: IrqSafeSpinLock<Option<Vec<NetIfaceEntry>>>,
+    // Shared-registry lock: a netdev registered from a module or
+    // driver domain must not key the entry table (or entries built
+    // under the lock) to that domain for syscall/DRIVER_0 readers.
+    entries: SharedRegistryLock<Option<Vec<NetIfaceEntry>>>,
     generation: AtomicU64,
     /// Lock acquisitions, so a test can show a path takes none.
     locks: AtomicU64,
@@ -1282,7 +1285,7 @@ pub(crate) struct Registry {
 
 /// The registry lock; a mutable borrow marks the registry changed.
 pub(crate) struct RegistryGuard<'a> {
-    guard: narf_lib::sync::IrqSafeSpinLockGuard<'a, Option<Vec<NetIfaceEntry>>>,
+    guard: narf_lib::sync::SharedRegistryLockGuard<'a, Option<Vec<NetIfaceEntry>>>,
     generation: &'a AtomicU64,
     /// Whether a mutable borrow counts as a change of the device view.
     tracked: bool,
@@ -1292,7 +1295,7 @@ pub(crate) struct RegistryGuard<'a> {
 impl Registry {
     const fn new() -> Self {
         Self {
-            entries: IrqSafeSpinLock::new(None),
+            entries: SharedRegistryLock::new(None),
             generation: AtomicU64::new(0),
             locks: AtomicU64::new(0),
         }
@@ -1314,7 +1317,10 @@ impl Registry {
     fn lock_counters(&self) -> RegistryGuard<'_> {
         self.locks.fetch_add(1, Ordering::Relaxed);
         RegistryGuard {
-            guard: self.entries.lock(),
+            // Counter updates allocate and grow nothing; the buffer
+            // was born shared under `lock`, so the per-frame path
+            // skips the routing swap.
+            guard: self.entries.lock_without_shared_window(),
             generation: &self.generation,
             tracked: false,
             changed: false,
@@ -2484,7 +2490,7 @@ pub fn set_send_info(name: &str, cookie: u64, send: SendInfoCtxFn) -> bool {
 /// The retransmit primitive behind XDP `XDP_TX` (reflect out the ingress
 /// iface) and `XDP_REDIRECT` (send out a target iface). We look the send fn up
 /// under the lock and release it before calling — the driver's send path may
-/// re-enter the registry, and holding the `IrqSafeSpinLock` across it would
+/// re-enter the registry, and holding the `SharedRegistryLock` across it would
 /// deadlock. The classifier is the sole XDP caller and invokes this only after
 /// its own `XDP_PROGS` lock is released, so no BPF-side lock is held here.
 pub fn send_on(iface_name: &str, frame: &[u8]) -> Result<(), ()> {
@@ -2901,9 +2907,9 @@ struct LoopbackAddr {
     _memory: ObjMemory,
 }
 
-static NAMESPACE_LOOPBACKS: IrqSafeSpinLock<
+static NAMESPACE_LOOPBACKS: SharedRegistryLock<
     alloc::collections::BTreeMap<u64, NamespaceLoopbackEntry>,
-> = IrqSafeSpinLock::new(alloc::collections::BTreeMap::new());
+> = SharedRegistryLock::new(alloc::collections::BTreeMap::new());
 
 /// A non-initial namespace's `lo` as its control plane reports it.
 #[derive(Clone, Debug)]
@@ -5784,8 +5790,8 @@ pub enum RxHandlerResult {
 pub type NetdevRxHandler =
     fn(&NetIfaceSnapshot, &mut [u8], &crate::RxMeta, Option<u16>) -> RxHandlerResult;
 
-static RX_HANDLERS: IrqSafeSpinLock<Vec<(String, NetdevRxHandler)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static RX_HANDLERS: SharedRegistryLock<Vec<(String, NetdevRxHandler)>> =
+    SharedRegistryLock::new(Vec::new());
 static ANY_RX_HANDLER: AtomicBool = AtomicBool::new(false);
 
 /// Linux `netdev_rx_handler_register(dev, handler, data)`: -EBUSY when
@@ -6215,7 +6221,7 @@ pub fn on_rx_frame(frame: &mut [u8]) {
 
 type DrainFn = fn() -> bool;
 
-static DRAIN_FNS: IrqSafeSpinLock<Vec<DrainFn>> = IrqSafeSpinLock::new(Vec::new());
+static DRAIN_FNS: SharedRegistryLock<Vec<DrainFn>> = SharedRegistryLock::new(Vec::new());
 
 pub fn install_rx_drain(f: DrainFn) {
     let mut g = DRAIN_FNS.lock();
@@ -6578,7 +6584,7 @@ mod zc_tx_tests {
             Updated(String, Option<String>),
             Removed(String),
         }
-        static EVENTS: IrqSafeSpinLock<Vec<Ev>> = IrqSafeSpinLock::new(Vec::new());
+        static EVENTS: SharedRegistryLock<Vec<Ev>> = SharedRegistryLock::new(Vec::new());
         fn record(event: NetSysfsEvent<'_>) {
             let ev = match event {
                 NetSysfsEvent::Added(name) => {
@@ -6648,7 +6654,7 @@ mod device_control_tests {
     #[derive(Debug)]
     struct ControlModel {
         name: String,
-        observed: IrqSafeSpinLock<Option<DeviceConfig>>,
+        observed: SharedRegistryLock<Option<DeviceConfig>>,
         reentrant_rejected: core::sync::atomic::AtomicBool,
     }
     impl DeviceControl for ControlModel {
@@ -6739,7 +6745,7 @@ mod device_control_tests {
         let name = register("ctl-test%d", [2, 0, 0, 0, 0, 1], send);
         let model = Arc::new(ControlModel {
             name: name.clone(),
-            observed: IrqSafeSpinLock::new(None),
+            observed: SharedRegistryLock::new(None),
             reentrant_rejected: core::sync::atomic::AtomicBool::new(false),
         });
         if !set_device_control(&name, model.clone()) || !set_mtu(&name, 9000) {
@@ -6840,9 +6846,9 @@ mod device_control_tests {
     #[derive(Debug)]
     struct JoinsMeanwhile {
         ifindex: u32,
-        joined: IrqSafeSpinLock<Option<Result<(), i32>>>,
+        joined: SharedRegistryLock<Option<Result<(), i32>>>,
         /// The addresses of the last call.
-        seen: IrqSafeSpinLock<Vec<[u8; 6]>>,
+        seen: SharedRegistryLock<Vec<[u8; 6]>>,
     }
     impl DeviceControl for JoinsMeanwhile {
         fn configures_under_rtnl(&self) -> bool {
@@ -6868,8 +6874,8 @@ mod device_control_tests {
             let ifindex = ifindex_of(&name).unwrap_or(0);
             let model = Arc::new(JoinsMeanwhile {
                 ifindex,
-                joined: IrqSafeSpinLock::new(None),
-                seen: IrqSafeSpinLock::new(Vec::new()),
+                joined: SharedRegistryLock::new(None),
+                seen: SharedRegistryLock::new(Vec::new()),
             });
             set_device_control(&name, model.clone());
             let set = if mtu {

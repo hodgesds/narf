@@ -66,7 +66,7 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use narf_block::IoDir;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::controller::{Controller, ControllerState};
 use crate::FsError;
@@ -152,14 +152,14 @@ impl Controller for IoController {
     fn new_state(&self, _parent: Option<Arc<dyn ControllerState>>) -> Arc<dyn ControllerState> {
         install_hook_once();
         Arc::new(IoState {
-            weight: IrqSafeSpinLock::new(DEFAULT_WEIGHT),
-            stats: IrqSafeSpinLock::new(BTreeMap::new()),
-            limits: IrqSafeSpinLock::new(BTreeMap::new()),
-            pace: IrqSafeSpinLock::new(BTreeMap::new()),
-            latency: IrqSafeSpinLock::new(BTreeMap::new()),
-            dev_weight: IrqSafeSpinLock::new(BTreeMap::new()),
-            cost_qos: IrqSafeSpinLock::new(BTreeMap::new()),
-            cost_model: IrqSafeSpinLock::new(BTreeMap::new()),
+            weight: SharedRegistryLock::new(DEFAULT_WEIGHT),
+            stats: SharedRegistryLock::new(BTreeMap::new()),
+            limits: SharedRegistryLock::new(BTreeMap::new()),
+            pace: SharedRegistryLock::new(BTreeMap::new()),
+            latency: SharedRegistryLock::new(BTreeMap::new()),
+            dev_weight: SharedRegistryLock::new(BTreeMap::new()),
+            cost_qos: SharedRegistryLock::new(BTreeMap::new()),
+            cost_model: SharedRegistryLock::new(BTreeMap::new()),
         })
     }
 }
@@ -167,29 +167,29 @@ impl Controller for IoController {
 #[derive(Debug)]
 pub struct IoState {
     /// `io.weight` default (1..=10000).
-    weight: IrqSafeSpinLock<u64>,
+    weight: SharedRegistryLock<u64>,
     /// Per-device charged counters, keyed by `dev` (MAJ:MIN packed).
-    stats: IrqSafeSpinLock<BTreeMap<u64, DevStats>>,
+    stats: SharedRegistryLock<BTreeMap<u64, DevStats>>,
     /// Per-device `io.max` limits.
-    limits: IrqSafeSpinLock<BTreeMap<u64, DevLimits>>,
+    limits: SharedRegistryLock<BTreeMap<u64, DevLimits>>,
     /// Per-device pacing under `limits`: `[read, write]`.
-    pace: IrqSafeSpinLock<BTreeMap<u64, [Pace; 2]>>,
+    pace: SharedRegistryLock<BTreeMap<u64, [Pace; 2]>>,
     /// Per-device `io.latency` targets in µs (systemd
     /// `IODeviceLatencyTargetSec=`); caps pacing delay in
     /// `charge_io`.
-    latency: IrqSafeSpinLock<BTreeMap<u64, u64>>,
+    latency: SharedRegistryLock<BTreeMap<u64, u64>>,
     /// Per-device `io.weight` overrides (`MAJ:MIN WEIGHT` rows),
     /// keyed by packed `dev`; scales pacing delay in `charge_io`.
-    dev_weight: IrqSafeSpinLock<BTreeMap<u64, u64>>,
+    dev_weight: SharedRegistryLock<BTreeMap<u64, u64>>,
     /// Per-device `io.cost.qos` rows (#4117). Enforced through the
     /// same pacing budget as `io.max`: the row's rates bound the
     /// request start exactly like a bps/iops limit, so publishing
     /// the file is not a stored-and-ignored knob.
-    cost_qos: IrqSafeSpinLock<BTreeMap<u64, IoCostQos>>,
+    cost_qos: SharedRegistryLock<BTreeMap<u64, IoCostQos>>,
     /// Per-device `io.cost.model` rows; a model row without a qos
     /// row paces nothing (Linux: qos enables cost control), a qos
     /// row's own coefficients pace when present.
-    cost_model: IrqSafeSpinLock<BTreeMap<u64, crate::io_cost_model::IoCostModel>>,
+    cost_model: SharedRegistryLock<BTreeMap<u64, crate::io_cost_model::IoCostModel>>,
 }
 
 impl IoState {

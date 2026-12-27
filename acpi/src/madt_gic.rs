@@ -20,7 +20,7 @@
 //! tolerates length variation by revision.
 
 use alloc::vec::Vec;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// MADT subtable type: GIC CPU Interface (GICC).
 pub const MADT_TYPE_GICC: u8 = 0x0b;
@@ -295,8 +295,8 @@ pub fn parse_gtdt(table: &[u8]) -> Option<Gtdt> {
 /// ACPI described a usable distributor. `None` keeps every
 /// consumer on the device-tree path, as Linux falls back when
 /// `acpi_disabled` / the MADT has no GICD.
-static DISCOVERED: IrqSafeSpinLock<Option<MadtGic>> = IrqSafeSpinLock::new(None);
-static DISCOVERED_GTDT: IrqSafeSpinLock<Option<Gtdt>> = IrqSafeSpinLock::new(None);
+static DISCOVERED: SharedRegistryLock<Option<MadtGic>> = SharedRegistryLock::new(None);
+static DISCOVERED_GTDT: SharedRegistryLock<Option<Gtdt>> = SharedRegistryLock::new(None);
 
 /// Publish boot discovery. Refused (returns `false`, nothing
 /// stored) when the MADT carries no usable distributor: a

@@ -17,7 +17,7 @@ use narf_input::evdev::{
 };
 use narf_input::{abs, AxisInfo};
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::{evdev_ioctl as uapi, DevInputDir, DeviceKind, InputEventFile, LINUX_INPUT_EVENT_SIZE};
 use crate::{
@@ -34,13 +34,13 @@ const fn eviocsabs(axis: u16) -> u32 {
 
 /// A flat stretch of caller memory; an ioctl argument is an offset into it.
 /// Offset 0 is a real address here, so arguments start at [`ARG`].
-pub(super) struct Memory(IrqSafeSpinLock<Vec<u8>>);
+pub(super) struct Memory(SharedRegistryLock<Vec<u8>>);
 
 pub(super) const ARG: u64 = 64;
 
 impl Memory {
     pub(super) fn new() -> Self {
-        Self(IrqSafeSpinLock::new(vec![0xaa; 2048]))
+        Self(SharedRegistryLock::new(vec![0xaa; 2048]))
     }
 
     pub(super) fn put(&self, address: u64, bytes: &[u8]) {

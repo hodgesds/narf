@@ -29,10 +29,10 @@ impl Interface for Control {
         self.callbacks.fetch_add(1, Ordering::AcqRel);
         Some(self.namespace)
     }
-    fn rx_ring(&self) -> &IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>> {
+    fn rx_ring(&self) -> &SharedRegistryLock<Option<Consumer<Frame, RX_RING_N>>> {
         self.device.rx_ring()
     }
-    fn tx_ring(&self) -> &IrqSafeSpinLock<Option<Producer<Frame, TX_RING_N>>> {
+    fn tx_ring(&self) -> &SharedRegistryLock<Option<Producer<Frame, TX_RING_N>>> {
         self.device.tx_ring()
     }
 }

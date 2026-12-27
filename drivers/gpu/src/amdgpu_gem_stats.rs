@@ -6,7 +6,7 @@
 //! relocation commit only updates existing storage: no allocation or callbacks.
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Counters {
@@ -32,7 +32,7 @@ impl CardStats {
         &self.failures
     }
 }
-static CARDS: IrqSafeSpinLock<Vec<(u32, Arc<CardStats>)>> = IrqSafeSpinLock::new(Vec::new());
+static CARDS: SharedRegistryLock<Vec<(u32, Arc<CardStats>)>> = SharedRegistryLock::new(Vec::new());
 
 pub(super) fn register(card: u32) -> Arc<CardStats> {
     let mut cards = CARDS.lock();

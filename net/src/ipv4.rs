@@ -24,7 +24,7 @@
 //!
 //! `ipv4_send` builds the frame on a fixed 1600-byte stack buffer and
 //! calls the `iface::send` function-pointer. No heap is touched in the
-//! fast path. Bindings are stored in a global `IrqSafeSpinLock<Vec<_>>`
+//! fast path. Bindings are stored in a global `SharedRegistryLock<Vec<_>>`
 //! (rare writes, rare reads — no contention concern in the kernel).
 //!
 //! ## Relationship to `pkt.rs`
@@ -39,7 +39,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::fmt;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::iface;
 use crate::pkt::{
@@ -159,7 +159,7 @@ pub enum SendError {
     DriverError,
 }
 
-static BINDINGS: IrqSafeSpinLock<Vec<Binding>> = IrqSafeSpinLock::new(Vec::new());
+static BINDINGS: SharedRegistryLock<Vec<Binding>> = SharedRegistryLock::new(Vec::new());
 
 /// Install or replace the IPv4 binding on `iface_name`. Called by the
 /// DHCP client after a successful ACK, or by the static-config path.

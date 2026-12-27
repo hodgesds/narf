@@ -31,7 +31,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_scheduler::narf_time::timer::{self, TimerList, TimerRef};
 
 use crate::iface::DevUid;
@@ -204,13 +204,14 @@ struct MrpApplicant {
     periodic_timer: TimerList,
     uid: DevUid,
     /// `app->lock`.
-    state: IrqSafeSpinLock<State>,
+    state: SharedRegistryLock<State>,
     /// Join timer runs (tests).
     joins: AtomicU64,
 }
 
 /// `dev->mrp_port->applicants[MRP_APPLICATION_MVRP]`, by real device.
-static PORTS: IrqSafeSpinLock<Vec<(DevUid, Arc<MrpApplicant>)>> = IrqSafeSpinLock::new(Vec::new());
+static PORTS: SharedRegistryLock<Vec<(DevUid, Arc<MrpApplicant>)>> =
+    SharedRegistryLock::new(Vec::new());
 
 fn applicant(uid: DevUid) -> Option<Arc<MrpApplicant>> {
     PORTS
@@ -557,7 +558,7 @@ pub fn mrp_init_applicant(uid: DevUid) -> Result<(), i32> {
         join_timer: TimerList::new(join_timer_fn, 0),
         periodic_timer: TimerList::new(periodic_timer_fn, 0),
         uid,
-        state: IrqSafeSpinLock::new(State {
+        state: SharedRegistryLock::new(State {
             active: true,
             ..State::default()
         }),

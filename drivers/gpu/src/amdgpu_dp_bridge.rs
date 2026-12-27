@@ -73,7 +73,7 @@ use core::fmt;
 use narf_drivers_usbpd::dp_gpu_bridge::{
     self, ConnectorId, DpAltModeGpuBridge, DpBridgeError, DpLinkCaps, DpLinkConfig,
 };
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_usbpd::vdm::DpPinAssignment;
 
 use crate::amdgpu;
@@ -176,7 +176,7 @@ impl EnteredTable {
     }
 }
 
-static ENTERED: IrqSafeSpinLock<EnteredTable> = IrqSafeSpinLock::new(EnteredTable {
+static ENTERED: SharedRegistryLock<EnteredTable> = SharedRegistryLock::new(EnteredTable {
     entries: Vec::new(),
 });
 

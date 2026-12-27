@@ -41,7 +41,7 @@ use narf_capabilities::{Cap, CapKind, CapType, Invoke};
 use narf_io::DmaBuffer;
 use narf_ipc::{channel, Consumer, Producer, Retag};
 use narf_lib::id::DomainId;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::umem::{Umem, UmemRegion};
 
@@ -170,12 +170,12 @@ pub enum XdpError {
 /// Linux `AF_XDP` `mmap(2)` compatibility.
 ///
 /// Lock layout: each ring half lives behind its own
-/// `IrqSafeSpinLock<Option<…>>` — the classifier uses the RX
+/// `SharedRegistryLock<Option<…>>` — the classifier uses the RX
 /// producer in IRQ context, the TX path uses the TX consumer in the
 /// driver's send pump, and the daemon may rebind at any time.
 pub struct XdpSocket {
     umem: Arc<Umem>,
-    iface_name: IrqSafeSpinLock<Option<alloc::string::String>>,
+    iface_name: SharedRegistryLock<Option<alloc::string::String>>,
     /// Network namespace of the bound device (`sock_net(sk)`): every
     /// namespace has a `lo`, and a device can move to another one.
     net_ns_id: AtomicU64,
@@ -183,16 +183,16 @@ pub struct XdpSocket {
     bound: AtomicBool,
     closed: AtomicBool,
     /// FILL ring consumer — kernel pops indices userspace posted.
-    fill_cons: IrqSafeSpinLock<Option<Consumer<u64, XDP_RING_N>>>,
+    fill_cons: SharedRegistryLock<Option<Consumer<u64, XDP_RING_N>>>,
     /// RX ring producer — kernel pushes (frame_idx, len) for the
     /// daemon to read.
-    rx_prod: IrqSafeSpinLock<Option<Producer<u64, XDP_RING_N>>>,
+    rx_prod: SharedRegistryLock<Option<Producer<u64, XDP_RING_N>>>,
     /// TX ring consumer — kernel pops indices userspace queued for
     /// transmission.
-    tx_cons: IrqSafeSpinLock<Option<Consumer<u64, XDP_RING_N>>>,
+    tx_cons: SharedRegistryLock<Option<Consumer<u64, XDP_RING_N>>>,
     /// COMPLETION ring producer — kernel pushes indices the driver
     /// finished DMAing.
-    comp_prod: IrqSafeSpinLock<Option<Producer<u64, XDP_RING_N>>>,
+    comp_prod: SharedRegistryLock<Option<Producer<u64, XDP_RING_N>>>,
     /// Shared mmap ring pages (4096 bytes each) for Linux AF_XDP ABI.
     rx_page: Option<DmaBuffer>,
     tx_page: Option<DmaBuffer>,
@@ -252,15 +252,15 @@ impl XdpSocket {
         };
         let socket = Arc::new(Self {
             umem,
-            iface_name: IrqSafeSpinLock::new(None),
+            iface_name: SharedRegistryLock::new(None),
             net_ns_id: AtomicU64::new(0),
             queue_id: AtomicU32::new(0),
             bound: AtomicBool::new(false),
             closed: AtomicBool::new(false),
-            fill_cons: IrqSafeSpinLock::new(Some(fill_cons)),
-            rx_prod: IrqSafeSpinLock::new(Some(rx_prod)),
-            tx_cons: IrqSafeSpinLock::new(Some(tx_cons)),
-            comp_prod: IrqSafeSpinLock::new(Some(comp_prod)),
+            fill_cons: SharedRegistryLock::new(Some(fill_cons)),
+            rx_prod: SharedRegistryLock::new(Some(rx_prod)),
+            tx_cons: SharedRegistryLock::new(Some(tx_cons)),
+            comp_prod: SharedRegistryLock::new(Some(comp_prod)),
             rx_page: alloc_ring_page(),
             tx_page: alloc_ring_page(),
             fill_page: alloc_ring_page(),

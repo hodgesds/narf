@@ -31,7 +31,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_scheduler::narf_time::timer::{self, TimerList, TimerRef};
 
 use crate::iface::DevUid;
@@ -267,11 +267,12 @@ struct GarpApplicant {
     join_timer: TimerList,
     uid: DevUid,
     /// `app->lock`.
-    state: IrqSafeSpinLock<State>,
+    state: SharedRegistryLock<State>,
 }
 
 /// `dev->garp_port->applicants[GARP_APPLICATION_GVRP]`, by real device.
-static PORTS: IrqSafeSpinLock<Vec<(DevUid, Arc<GarpApplicant>)>> = IrqSafeSpinLock::new(Vec::new());
+static PORTS: SharedRegistryLock<Vec<(DevUid, Arc<GarpApplicant>)>> =
+    SharedRegistryLock::new(Vec::new());
 
 fn applicant(uid: DevUid) -> Option<Arc<GarpApplicant>> {
     PORTS
@@ -509,7 +510,7 @@ pub fn garp_init_applicant(uid: DevUid) -> Result<(), i32> {
     let app = Arc::new(GarpApplicant {
         join_timer: TimerList::new(join_timer_fn, 0),
         uid,
-        state: IrqSafeSpinLock::new(State::default()),
+        state: SharedRegistryLock::new(State::default()),
     });
     PORTS.lock().push((uid, app.clone()));
     join_timer_arm(&app);

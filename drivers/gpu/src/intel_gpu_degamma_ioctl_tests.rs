@@ -57,7 +57,7 @@ fn fixture() -> (MockPlatform, ModeState, queue::Queue, Worker, Cpu, Events) {
         queue,
         worker,
         Cpu::new(),
-        Events::new(IrqSafeSpinLock::new(Default::default())),
+        Events::new(SharedRegistryLock::new(Default::default())),
     )
 }
 fn admit_as(queue: &queue::Queue, cpu: &Cpu, events: &Events, open: u64) -> Arc<queue::Completion> {

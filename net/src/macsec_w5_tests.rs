@@ -22,8 +22,8 @@ fn quiet_send(_: u64, _: &[u8], _: crate::TxMeta) -> core::result::Result<(), ()
     Ok(())
 }
 
-static LOWER_INFO: IrqSafeSpinLock<Vec<(u64, crate::iface::TxSkbInfo)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static LOWER_INFO: SharedRegistryLock<Vec<(u64, crate::iface::TxSkbInfo)>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// The lower device's send hook with the skb fields.
 fn info_send(
@@ -40,7 +40,7 @@ fn info_send(
 /// refuses one VID.
 #[derive(Debug)]
 struct VidLog {
-    calls: IrqSafeSpinLock<Vec<(bool, u16, u16)>>,
+    calls: SharedRegistryLock<Vec<(bool, u16, u16)>>,
     fail: AtomicU32,
 }
 impl crate::iface::DeviceControl for VidLog {
@@ -104,7 +104,7 @@ impl Lower {
         crate::iface::set_mtu(&name, 1500);
         crate::iface::set_link_metadata(&name, true, None, None);
         let ctl = Arc::new(VidLog {
-            calls: IrqSafeSpinLock::new(Vec::new()),
+            calls: SharedRegistryLock::new(Vec::new()),
             fail: AtomicU32::new(u32::MAX),
         });
         crate::iface::set_device_control(&name, ctl.clone());
@@ -293,8 +293,8 @@ fn smoke_macsec_vlan_filter_handover() -> TestResult {
 }
 kernel_test_in!("net/macsec", smoke_macsec_vlan_filter_handover);
 
-static PROBE: IrqSafeSpinLock<Vec<(Option<u16>, crate::RxMeta, usize)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static PROBE: SharedRegistryLock<Vec<(Option<u16>, crate::RxMeta, usize)>> =
+    SharedRegistryLock::new(Vec::new());
 fn probe(
     _: &crate::iface::NetIfaceSnapshot,
     frame: &mut [u8],

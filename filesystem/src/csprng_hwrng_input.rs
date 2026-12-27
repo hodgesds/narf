@@ -33,7 +33,7 @@
 //! it) is throttled instead of feeding a pool that cannot take it.
 
 use narf_crypto::sha256::Sha256;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// Credited bits a seed draw needs (Linux `CRNG_INIT_CNT_BITS`).
 pub const SEED_BITS: u32 = 256;
@@ -123,7 +123,7 @@ impl Drop for HwInput {
     }
 }
 
-static INPUT: IrqSafeSpinLock<HwInput> = IrqSafeSpinLock::new(HwInput::new());
+static INPUT: SharedRegistryLock<HwInput> = SharedRegistryLock::new(HwInput::new());
 
 /// Mix `buf` from a hardware RNG into the pool's input with a credit
 /// of `entropy_bits` (Linux `add_hwgenerator_randomness`); seeds an

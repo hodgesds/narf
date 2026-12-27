@@ -2,14 +2,14 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! AML Mutex / Event runtime + Notify dispatch.
+//! AML SharedMutex / Event runtime + Notify dispatch.
 //!
-//! Provides the runtime state for AML `Mutex` and `Event` objects,
+//! Provides the runtime state for AML `SharedMutex` and `Event` objects,
 //! plus a simple `Notify` dispatch table. All state is held in
-//! `IrqSafeSpinLock<Vec<...>>` statics; entries are lazily created on
+//! `SharedRegistryLock<Vec<...>>` statics; entries are lazily created on
 //! first use by looking up the corresponding namespace node.
 //!
-//! Mutex recursion belongs to one scheduler task (or one tagged boot CPU),
+//! SharedMutex recursion belongs to one scheduler task (or one tagged boot CPU),
 //! not to every firmware caller. Owner and depth change together under the
 //! runtime table lock. Outer evaluation scopes release abandoned acquisitions
 //! on normal/error return, as ACPICA's acquired-mutex list does.
@@ -34,7 +34,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::task::{Context, Poll};
 
 use narf_lib::readiness::WaitQueue;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::shared::{shared_vec, SharedString, SharedVec};
 use crate::{AmlError, NodeKind};
@@ -68,13 +68,13 @@ pub(crate) fn execution_owner() -> ExecutionOwner {
 /// `acpi_ex_release_mutex_object` on the global-lock mutex).
 pub const GLOBAL_LOCK: &str = "\\_GL";
 
-/// Resource bound for AML 0xffff indefinite Mutex/Event waits. Expiry is an
+/// Resource bound for AML 0xffff indefinite SharedMutex/Event waits. Expiry is an
 /// evaluation error, distinct from an explicitly requested finite timeout.
 pub const MAX_INDEFINITE_WAIT_MS: u64 = 5_000;
 
 // ── MutexState ────────────────────────────────────────────────────────────────
 
-/// Runtime state for a single AML Mutex object.
+/// Runtime state for a single AML SharedMutex object.
 pub struct MutexState {
     pub path: SharedString,
     /// `SyncLevel` of the declaration.
@@ -143,16 +143,16 @@ impl core::fmt::Debug for NotifyEntry {
 // Every runtime registry allocates on the shared seam: entries
 // are created by whichever domain evaluates or registers first
 // and read by all of them.
-static MUTEXES: IrqSafeSpinLock<SharedVec<MutexState>> =
-    IrqSafeSpinLock::new(SharedVec::new_in(SharedAlloc));
-static EVENTS: IrqSafeSpinLock<SharedVec<EventState>> =
-    IrqSafeSpinLock::new(SharedVec::new_in(SharedAlloc));
-static EVALUATIONS: IrqSafeSpinLock<Evaluations> = IrqSafeSpinLock::new(Evaluations {
+static MUTEXES: SharedRegistryLock<SharedVec<MutexState>> =
+    SharedRegistryLock::new(SharedVec::new_in(SharedAlloc));
+static EVENTS: SharedRegistryLock<SharedVec<EventState>> =
+    SharedRegistryLock::new(SharedVec::new_in(SharedAlloc));
+static EVALUATIONS: SharedRegistryLock<Evaluations> = SharedRegistryLock::new(Evaluations {
     running: SharedVec::new_in(SharedAlloc),
     closed: None,
 });
-static HANDLERS: IrqSafeSpinLock<SharedVec<NotifyEntry>> =
-    IrqSafeSpinLock::new(SharedVec::new_in(SharedAlloc));
+static HANDLERS: SharedRegistryLock<SharedVec<NotifyEntry>> =
+    SharedRegistryLock::new(SharedVec::new_in(SharedAlloc));
 
 /// `struct acpi_thread_state`, one per owner that is evaluating AML.
 #[derive(Debug)]
@@ -196,7 +196,7 @@ impl Evaluations {
     }
 }
 
-/// Tasks asleep until a Mutex or method mutex is free, an Event is signaled, or
+/// Tasks asleep until a SharedMutex or method mutex is free, an Event is signaled, or
 /// evaluations are allowed again.
 static WAITERS: WaitQueue = WaitQueue::new();
 /// [`WAITERS`]' only event.
@@ -205,7 +205,7 @@ const CHANGED: u32 = 1;
 /// failed attempt and going to sleep.
 static CHANGES: AtomicU32 = AtomicU32::new(0);
 
-/// A Mutex or method mutex was freed, or an Event signaled.
+/// A SharedMutex or method mutex was freed, or an Event signaled.
 pub(crate) fn released() {
     CHANGES.fetch_add(1, Ordering::AcqRel);
     WAITERS.wake(CHANGED);
@@ -459,7 +459,7 @@ pub(crate) fn set_sync_level(level: u8) {
 
 /// Ensure a `MutexState` entry exists for `path`, creating it if not.
 /// Returns `AmlError::Truncated` if the namespace node exists but is
-/// not a Mutex kind.
+/// not a SharedMutex kind.
 fn ensure_mutex(path: &str) -> Result<(), AmlError> {
     {
         let g = MUTEXES.lock();
@@ -473,7 +473,7 @@ fn ensure_mutex(path: &str) -> Result<(), AmlError> {
         0
     } else {
         let node = crate::find_node(path).ok_or(AmlError::Truncated)?;
-        if node.kind != NodeKind::Mutex {
+        if node.kind != NodeKind::SharedMutex {
             return Err(AmlError::Truncated);
         }
         node.method_flags & 0x0F
@@ -516,7 +516,7 @@ fn ensure_event(path: &str) -> Result<(), AmlError> {
 }
 
 /// Whether the caller may give its CPU to another task: not with interrupts
-/// masked (an `IrqSafeSpinLock` guard may be live), not from an interrupt, not
+/// masked (an `SharedRegistryLock` guard may be live), not from an interrupt, not
 /// with preemption disabled.
 pub(crate) fn may_leave_cpu() -> bool {
     narf_arch::interrupts_enabled()
@@ -618,7 +618,7 @@ pub(crate) fn contention_yield() {
     nesting.store(false, Ordering::Release);
 }
 
-/// A task asleep for a Mutex or Event looks again this often even without a
+/// A task asleep for a SharedMutex or Event looks again this often even without a
 /// wake: the firmware gives the global lock back without one here.
 const LOOK_AGAIN_MS: u64 = 10;
 
@@ -718,7 +718,7 @@ fn try_acquire_owned(path: &str, owner: ExecutionOwner) -> Result<bool, AmlError
     }
 }
 
-/// Acquire the named Mutex. Finite timeout returns Ok(false); an exhausted
+/// Acquire the named SharedMutex. Finite timeout returns Ok(false); an exhausted
 /// indefinite-wait resource bound aborts evaluation with ExecutionLimit.
 pub fn acquire(path: &str, timeout_ms: u16) -> Result<bool, AmlError> {
     ensure_mutex(path)?;
@@ -753,7 +753,7 @@ fn release_owned(path: &str, owner: ExecutionOwner) -> Result<bool, AmlError> {
     Ok(free)
 }
 
-/// Only the real owner can decrement recursion or release this Mutex.
+/// Only the real owner can decrement recursion or release this SharedMutex.
 pub fn release(path: &str) -> Result<(), AmlError> {
     ensure_mutex(path)?;
     release_owned(path, execution_owner()).map(|_| ())
@@ -973,12 +973,12 @@ struct Notifies {
     events: VecDeque<(SharedString, u64), SharedAlloc>,
 }
 
-static NOTIFIES: IrqSafeSpinLock<SharedVec<Notifies>> =
-    IrqSafeSpinLock::new(SharedVec::new_in(SharedAlloc));
+static NOTIFIES: SharedRegistryLock<SharedVec<Notifies>> =
+    SharedRegistryLock::new(SharedVec::new_in(SharedAlloc));
 
 /// The AML `Notify` operator (`acpi_ev_queue_notify_request`). As in ACPICA
 /// the handlers do not run inside the method: they run when the evaluation is
-/// over, with no interpreter, Mutex or method mutex held, so that a handler
+/// over, with no interpreter, SharedMutex or method mutex held, so that a handler
 /// may evaluate AML or wait for a lock whose holder evaluates AML. ACPICA has
 /// a work queue run them; here the evaluating task does, before its call
 /// returns.

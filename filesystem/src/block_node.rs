@@ -16,7 +16,7 @@ use core::task::{Poll, Waker};
 
 use narf_block::knobs::DeviceLimits;
 use narf_block::registry::BlockDeviceSync;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// What a program has to know of a block device to do direct I/O on it, in
 /// bytes.
@@ -59,7 +59,7 @@ struct Writing {
 
 /// Which blocks of a device are being written, for whoever writes parts of
 /// blocks past the page cache.
-pub struct BlockClaims(IrqSafeSpinLock<Writing>);
+pub struct BlockClaims(SharedRegistryLock<Writing>);
 
 impl core::fmt::Debug for BlockClaims {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -75,7 +75,7 @@ impl Default for BlockClaims {
 
 impl BlockClaims {
     pub const fn new() -> Self {
-        Self(IrqSafeSpinLock::new(Writing {
+        Self(SharedRegistryLock::new(Writing {
             ranges: Vec::new(),
             waiters: Vec::new(),
         }))
@@ -139,8 +139,8 @@ pub(crate) struct BlockNode {
     pub(crate) claims: BlockClaims,
 }
 
-static NODES: IrqSafeSpinLock<BTreeMap<String, Weak<BlockNode>>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static NODES: SharedRegistryLock<BTreeMap<String, Weak<BlockNode>>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 impl BlockNode {
     /// For a device that has no name, and so no other node.

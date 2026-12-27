@@ -16,7 +16,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use narf_lib::mutex::{Mutex, MutexGuard};
+use narf_lib::mutex::{SharedMutex, SharedMutexGuard};
 
 use crate::netfilter::conntrack::{self, ConntrackSnapshot, TcpSnapshot};
 use crate::netfilter::filter::{Filter, Ruleset};
@@ -94,7 +94,7 @@ pub trait Sender {
     fn rest(&self) -> bool;
 
     /// `mutex_lock`.
-    fn lock<'a>(&self, mutex: &'a Mutex<()>) -> MutexGuard<'a, ()>;
+    fn lock<'a>(&self, mutex: &'a SharedMutex<()>) -> SharedMutexGuard<'a, ()>;
 
     /// `task_pid_nr` and `get_task_comm`.
     fn task(&self) -> (u32, String);
@@ -827,7 +827,7 @@ impl Sender for Alone {
         false
     }
 
-    fn lock<'a>(&self, mutex: &'a Mutex<()>) -> MutexGuard<'a, ()> {
+    fn lock<'a>(&self, mutex: &'a SharedMutex<()>) -> SharedMutexGuard<'a, ()> {
         loop {
             if let Some(guard) = mutex.try_lock() {
                 return guard;

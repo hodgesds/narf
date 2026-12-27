@@ -26,7 +26,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::{
     get_or_create_child, get_root, kobject_add_fallible_attr, kobject_emit_uevent_from_write,
@@ -35,7 +35,7 @@ use super::{
 use crate::FsError;
 
 /// Names of the built-in modules that published a parameter.
-static BUILTIN: IrqSafeSpinLock<Vec<String>> = IrqSafeSpinLock::new(Vec::new());
+static BUILTIN: SharedRegistryLock<Vec<String>> = SharedRegistryLock::new(Vec::new());
 
 fn kset() -> Arc<Kobject> {
     get_or_create_child(&get_root(), "module")
@@ -269,7 +269,7 @@ mod tests {
     fn sysfs_builtin_module_params() -> TestResult {
         const M: &str = "fs_test_builtin";
         add_builtin_param(M, "ro", 0o444, || String::from("1\n"));
-        let value = Arc::new(IrqSafeSpinLock::new(0i32));
+        let value = Arc::new(SharedRegistryLock::new(0i32));
         let (show, store) = (value.clone(), value.clone());
         add_builtin_param_rw(
             M,
@@ -361,7 +361,7 @@ mod tests {
                 return Err("only an opening quote's closing one is dropped (next_arg)");
             }
             const M: &str = "fs_test_cmdline";
-            let value = Arc::new(IrqSafeSpinLock::new(0i32));
+            let value = Arc::new(SharedRegistryLock::new(0i32));
             let (show, store) = (value.clone(), value.clone());
             add_builtin_param_rw(
                 M,

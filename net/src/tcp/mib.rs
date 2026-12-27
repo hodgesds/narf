@@ -11,7 +11,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::core::Tcb;
 
@@ -135,8 +135,8 @@ const NAMES: [&str; COUNT] = [
     "TCPWinProbe",
 ];
 
-static TABLE: IrqSafeSpinLock<BTreeMap<u64, Box<[u64; COUNT]>>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static TABLE: SharedRegistryLock<BTreeMap<u64, Box<[u64; COUNT]>>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// `__NET_ADD_STATS(sock_net(sk), counter, n)`. A timer may still run for a
 /// connection that was removed, and its namespace with it: nothing is counted

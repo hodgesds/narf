@@ -8,7 +8,7 @@
 //! (`unlink`, `create`, `mkdir`, `rmdir`, `rename`, `symlink`).
 //! Designed for the `/tmp` mount in the validate harness — small
 //! files, nested directories, no persistence. Concurrency: a single
-//! `IrqSafeSpinLock` per directory keeps mutations atomic; the VFS RCU dentry
+//! `SharedRegistryLock` per directory keeps mutations atomic; the VFS RCU dentry
 //! cache serves warmed pathname reads without taking that writer lock.
 //!
 //! Layout: each directory owns a `DirMap` — refcounted files, directories,
@@ -33,8 +33,8 @@ use core::any::Any;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
-use narf_lib::mutex::Mutex;
-use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
+use narf_lib::mutex::SharedMutex;
+use narf_lib::sync::{OnceLock, SharedRegistryLock};
 
 use crate::posix_acl::{
     AclType, PosixAcl, XATTR_NAME_POSIX_ACL_ACCESS, XATTR_NAME_POSIX_ACL_DEFAULT,
@@ -666,13 +666,13 @@ struct MemSuper {
     /// so the overwhelmingly common quota-free mount never takes the lock at
     /// all on an allocation.
     quota_active: core::sync::atomic::AtomicBool,
-    quotas: IrqSafeSpinLock<QuotaState>,
+    quotas: SharedRegistryLock<QuotaState>,
     /// Held over a rename between two directories, from the look at how they
     /// stand to each other to the move: Linux's `s_vfs_rename_mutex`. Nothing
     /// else changes a [`MemDir::parent`].
-    rename_lock: Mutex<()>,
+    rename_lock: SharedMutex<()>,
     /// `sbinfo->mpol`: the policy that a new regular file starts with.
-    mpol: IrqSafeSpinLock<Option<narf_memory::RangePolicy>>,
+    mpol: SharedRegistryLock<Option<narf_memory::RangePolicy>>,
     /// True for a superblock minted by [`new_anon_file`] — an inode that
     /// belongs to no MOUNTED filesystem.
     ///
@@ -741,9 +741,9 @@ impl MemSuper {
             max_inodes: AtomicU64::new(max_inodes.unwrap_or(0)),
             used_ispace: AtomicU64::new(0),
             quota_active: core::sync::atomic::AtomicBool::new(usrquota || grpquota),
-            quotas: IrqSafeSpinLock::new(QuotaState { usr, grp }),
-            rename_lock: Mutex::new(()),
-            mpol: IrqSafeSpinLock::new(None),
+            quotas: SharedRegistryLock::new(QuotaState { usr, grp }),
+            rename_lock: SharedMutex::new(()),
+            mpol: SharedRegistryLock::new(None),
         })
     }
 
@@ -1390,13 +1390,13 @@ type XattrMap = Box<BTreeMap<String, Vec<u8>>>;
 
 #[derive(Debug)]
 struct Xattrs {
-    entries: IrqSafeSpinLock<Option<XattrMap>>,
+    entries: SharedRegistryLock<Option<XattrMap>>,
 }
 
 impl Xattrs {
     const fn new() -> Self {
         Self {
-            entries: IrqSafeSpinLock::new(None),
+            entries: SharedRegistryLock::new(None),
         }
     }
 
@@ -1936,7 +1936,7 @@ struct MemFile {
     /// construction — a plain `u64`, not an atomic, per the per-node
     /// heap-cost note on the metadata fields below.
     ino: u64,
-    data: IrqSafeSpinLock<FileData>,
+    data: SharedRegistryLock<FileData>,
     _inode_lease: InodeLease,
     /// DAC metadata as lock-free atomics — kept deliberately small: a
     /// MemFs node is created for every file in the kernel-test suite, so
@@ -2001,7 +2001,7 @@ impl MemFile {
         let inode_lease = superblock.reserve_inode(uid, gid)?;
         let file = MemFile {
             ino: alloc_ino(),
-            data: IrqSafeSpinLock::new(FileData::empty()),
+            data: SharedRegistryLock::new(FileData::empty()),
             _inode_lease: inode_lease,
             perms: AtomicU32::new((perms & 0o7777) as u32),
             uid: AtomicU32::new(uid),
@@ -2037,7 +2037,7 @@ impl MemFile {
         let superblock = MemSuper::new(MemFsKind::Generic, None, None);
         let file = MemFile {
             ino: alloc_ino(),
-            data: IrqSafeSpinLock::new(FileData::empty()),
+            data: SharedRegistryLock::new(FileData::empty()),
             _inode_lease: superblock
                 .reserve_inode(uid, gid)
                 .expect("unlimited memfs inode reservation"),
@@ -2068,7 +2068,7 @@ impl MemFile {
     ) -> Result<Self, FsError> {
         Ok(MemFile {
             ino: alloc_ino(),
-            data: IrqSafeSpinLock::new(FileData::empty()),
+            data: SharedRegistryLock::new(FileData::empty()),
             _inode_lease: superblock.reserve_inode(uid, gid)?,
             perms: AtomicU32::new((perms & 0o7777) as u32),
             uid: AtomicU32::new(uid),
@@ -2447,7 +2447,9 @@ pub fn new_anon_file() -> Arc<dyn FileOps> {
 /// maps or preallocates it, and a hole takes none.
 pub fn new_shmem_file() -> Arc<dyn FileOps> {
     static SHM_MNT: OnceLock<Arc<MemSuper>> = OnceLock::new();
-    let superblock = SHM_MNT.get_or_init(|| MemSuper::new(MemFsKind::Tmpfs, None, None));
+    let superblock = SHM_MNT.get_or_init(|| {
+        narf_lib::sync::with_shared_alloc(|| MemSuper::new(MemFsKind::Tmpfs, None, None))
+    });
     Arc::new(MemFile::new(superblock, &[]).expect("shm_mnt has no inode limit"))
 }
 
@@ -3666,13 +3668,13 @@ struct MemDir {
     ino: u64,
     superblock: Arc<MemSuper>,
     _inode_lease: InodeLease,
-    entries: IrqSafeSpinLock<DirMap>,
+    entries: SharedRegistryLock<DirMap>,
     /// This directory, for the [`Self::parent`] of its children.
     this: Weak<MemDir>,
     /// The directory it was made in or moved to last (`d_parent`); none for
     /// the root. Changed under both parents' `entries` and
     /// [`MemSuper::rename_lock`].
-    parent: IrqSafeSpinLock<Weak<MemDir>>,
+    parent: SharedRegistryLock<Weak<MemDir>>,
     /// Directory permission bits (low 12). Defaults to 0o777; `chmod(2)`
     /// on the directory updates it so `stat` reflects the real mode —
     /// dbus/systemd require `XDG_RUNTIME_DIR` to not be group/other-
@@ -4340,9 +4342,9 @@ impl DirOps for MemDir {
                 ino: alloc_ino(),
                 superblock: Arc::clone(&self.superblock),
                 _inode_lease: lease,
-                entries: IrqSafeSpinLock::new(DirMap::new()),
+                entries: SharedRegistryLock::new(DirMap::new()),
                 this: Weak::clone(this),
-                parent: IrqSafeSpinLock::new(Weak::clone(&self.this)),
+                parent: SharedRegistryLock::new(Weak::clone(&self.this)),
                 perms: AtomicU32::new(u32::from(perms & 0o7777)),
                 uid: AtomicU32::new(uid),
                 gid: AtomicU32::new(gid),
@@ -4845,9 +4847,9 @@ impl MemFs {
             ino: alloc_ino(),
             superblock: Arc::clone(&superblock),
             _inode_lease: lease,
-            entries: IrqSafeSpinLock::new(DirMap::new()),
+            entries: SharedRegistryLock::new(DirMap::new()),
             this: Weak::clone(this),
-            parent: IrqSafeSpinLock::new(Weak::new()),
+            parent: SharedRegistryLock::new(Weak::new()),
             perms: AtomicU32::new(root_mode as u32),
             uid: AtomicU32::new(root_uid),
             gid: AtomicU32::new(root_gid),

@@ -59,14 +59,14 @@ use core::future::Future;
 use core::pin::Pin;
 
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::amdgpu_cp_navi22::FenceReader;
 use crate::amdgpu_navi22_submit::{Ib, Ring, RingState, VmRef};
 use crate::amdgpu_uapi as uapi;
 
 use crate::amdgpu_jobs as jobs;
-static CURRENT: IrqSafeSpinLock<Option<Weak<Submitter>>> = IrqSafeSpinLock::new(None);
+static CURRENT: SharedRegistryLock<Option<Weak<Submitter>>> = SharedRegistryLock::new(None);
 
 /// How many times every client submission was abandoned (kernel tests).
 #[cfg(feature = "kernel-test")]
@@ -330,15 +330,15 @@ pub struct Submitter {
     /// GFXHUB client VMIDs (gfx, compute and both SDMA engines all
     /// translate through GFXHUB on GC 10.3). Touched only under the
     /// platform owner, beside the submission it grants.
-    vmids: IrqSafeSpinLock<crate::amdgpu_vmid::VmidManager>,
+    vmids: SharedRegistryLock<crate::amdgpu_vmid::VmidManager>,
     /// One lock per ring, not one for all ten: a submit on the GFX ring
     /// never waits on a submit (or a fence sample) on an SDMA ring, and a
     /// fence sample never blocks another ring's emit.
-    rings: [IrqSafeSpinLock<RingState>; RING_IDS],
+    rings: [SharedRegistryLock<RingState>; RING_IDS],
     admission: [crate::amdgpu_admission::Queue; RING_IDS],
     /// One hardware emitter per ring selects ready context heads.
     queues: [crate::amdgpu_cs::SubmitQueue; RING_IDS],
-    jobs: IrqSafeSpinLock<jobs::Jobs<RING_IDS>>,
+    jobs: SharedRegistryLock<jobs::Jobs<RING_IDS>>,
     /// `amdgpu_fence_navi22::change_sequence()` at the last full sample,
     /// and the monotonic instant of that sample: `progress()` returns the
     /// cached per-ring sequences without touching the device while neither
@@ -349,7 +349,7 @@ pub struct Submitter {
     /// Linux sends on first GFX use and clears after a second idle.
     /// GFX submissions own it; the idle watch task drives the clear
     /// side. No other ring touches it.
-    workload: IrqSafeSpinLock<crate::amdgpu_workload_profile::WorkloadProfile>,
+    workload: SharedRegistryLock<crate::amdgpu_workload_profile::WorkloadProfile>,
 }
 
 /// The writeback remains authoritative even when the fence IRQ is delayed.
@@ -927,17 +927,17 @@ impl crate::amdgpu_cs::Submitter for Submitter {
 
 /// The client VRAM chunk, retained across recoveries (it is published, so no
 /// later owner recycles it), with the heap it backs.
-static CLIENT_VRAM: IrqSafeSpinLock<
+static CLIENT_VRAM: SharedRegistryLock<
     Option<(crate::amdgpu_vram::Reservation, crate::amdgpu_gem::VramHeap)>,
-> = IrqSafeSpinLock::new(None);
+> = SharedRegistryLock::new(None);
 /// The client heap, for a hibernation that must put it back after a refused
 /// eviction.
 pub(crate) fn client_heap() -> Option<crate::amdgpu_gem::VramHeap> {
     CLIENT_VRAM.lock().as_ref().map(|(_, heap)| heap.clone())
 }
 /// The client VMIDs lent by the memory owner, kept for its lifetime.
-static CLIENT_VMIDS: IrqSafeSpinLock<Option<crate::amdgpu_gmc_navi22::ClientVmids>> =
-    IrqSafeSpinLock::new(None);
+static CLIENT_VMIDS: SharedRegistryLock<Option<crate::amdgpu_gmc_navi22::ClientVmids>> =
+    SharedRegistryLock::new(None);
 
 /// The DRM card index of the bound RDNA2 card: a discrete part or Raphael.
 pub fn drm_card() -> Option<u32> {
@@ -1241,14 +1241,14 @@ fn install(
         // registers this submitter. The recovery counter advances later.
         epoch: crate::amdgpu_fence_navi22::generation(),
         reader,
-        vmids: IrqSafeSpinLock::new(vmids),
-        rings: [const { IrqSafeSpinLock::new(RingState::new()) }; RING_IDS],
+        vmids: SharedRegistryLock::new(vmids),
+        rings: [const { SharedRegistryLock::new(RingState::new()) }; RING_IDS],
         admission: [const { crate::amdgpu_admission::Queue::new() }; RING_IDS],
         queues: [const { crate::amdgpu_cs::SubmitQueue::new() }; RING_IDS],
-        jobs: IrqSafeSpinLock::new(jobs::Jobs::new(crate::amdgpu_fence_navi22::generation())),
+        jobs: SharedRegistryLock::new(jobs::Jobs::new(crate::amdgpu_fence_navi22::generation())),
         last_change: core::sync::atomic::AtomicU64::new(0),
         sampled_at: core::sync::atomic::AtomicU64::new(0),
-        workload: IrqSafeSpinLock::new(crate::amdgpu_workload_profile::WorkloadProfile::new()),
+        workload: SharedRegistryLock::new(crate::amdgpu_workload_profile::WorkloadProfile::new()),
     });
     *CURRENT.lock() = Some(Arc::downgrade(&submitter));
     crate::amdgpu_cs::register_submitter(card, submitter);

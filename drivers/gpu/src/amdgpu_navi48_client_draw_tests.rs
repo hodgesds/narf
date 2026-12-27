@@ -61,7 +61,7 @@ struct Model {
     issued: AtomicU32,
     stopped: AtomicBool,
     interrupts: Arc<AtomicU32>,
-    first: IrqSafeSpinLock<Option<Arc<gem::GemPlacement>>>,
+    first: SharedRegistryLock<Option<Arc<gem::GemPlacement>>>,
 }
 impl Model {
     fn fault(&self) -> Fault {
@@ -329,7 +329,7 @@ fn model(owned: &Owned) -> Arc<Model> {
         issued: AtomicU32::new(0),
         stopped: AtomicBool::new(false),
         interrupts: Arc::new(AtomicU32::new(0)),
-        first: IrqSafeSpinLock::new(None),
+        first: SharedRegistryLock::new(None),
     })
 }
 fn run(owned: &Owned, m: &Model, fault: Fault) -> Result<Proof, FsError> {

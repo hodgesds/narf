@@ -31,7 +31,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::sysfs::BinAttrRead;
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat};
@@ -88,7 +88,7 @@ struct Registry {
     dirs: Vec<(&'static str, u64)>,
 }
 
-static REGISTRY: IrqSafeSpinLock<Registry> = IrqSafeSpinLock::new(Registry {
+static REGISTRY: SharedRegistryLock<Registry> = SharedRegistryLock::new(Registry {
     files: Vec::new(),
     dirs: Vec::new(),
 });

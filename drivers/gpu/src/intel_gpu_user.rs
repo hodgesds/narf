@@ -17,7 +17,7 @@ use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::{future::Future, pin::Pin};
 use narf_filesystem::{FsError, FsFuture, InstallFdError, IoctlContext};
-use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
+use narf_lib::{mutex::SharedMutex, sync::SharedRegistryLock};
 
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 static STATE_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -481,7 +481,7 @@ impl CapturePolicy {
 #[derive(Debug)]
 pub struct UserContext {
     /// Orders callers while allowing GT/timer tasks to run during waits.
-    pub(crate) serial: Mutex<()>,
+    pub(crate) serial: SharedMutex<()>,
     engine: crate::intel_gpu_engine::Engine,
     placements: crate::intel_gpu_engine::EngineSet,
     parallel: Option<ParallelPlacements>,
@@ -489,7 +489,7 @@ pub struct UserContext {
     /// The process that created the context (`task->comm`, `task->pid` of
     /// the ioctl caller), which a devcoredump names for its hang.
     owner: Option<narf_filesystem::caller::Caller>,
-    state: IrqSafeSpinLock<State>,
+    state: SharedRegistryLock<State>,
 }
 
 impl UserContext {
@@ -607,13 +607,13 @@ impl UserContext {
         capture_policy: Option<Arc<CapturePolicy>>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            serial: Mutex::new(()),
+            serial: SharedMutex::new(()),
             engine,
             placements,
             parallel,
             capture_policy,
             owner: narf_filesystem::caller::current(),
-            state: IrqSafeSpinLock::new(State {
+            state: SharedRegistryLock::new(State {
                 epoch: 0,
                 busy: false,
                 banned: false,

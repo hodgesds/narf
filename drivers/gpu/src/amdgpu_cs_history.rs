@@ -8,7 +8,7 @@
 use super::JobFence;
 use alloc::{sync::Arc, vec::Vec};
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 type Ip = (u32, u32, u32);
 /// Completed history retained per logical entity; pending fences are never
@@ -24,10 +24,10 @@ struct Entity {
     recycled: Vec<(u64, u64)>,
 }
 #[derive(Debug)]
-pub(crate) struct History(IrqSafeSpinLock<Vec<Entity>>);
+pub(crate) struct History(SharedRegistryLock<Vec<Entity>>);
 impl History {
     pub const fn new() -> Self {
-        Self(IrqSafeSpinLock::new(Vec::new()))
+        Self(SharedRegistryLock::new(Vec::new()))
     }
     pub fn forget(&self, context: u32) {
         let mut removed = Vec::new();

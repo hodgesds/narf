@@ -30,7 +30,7 @@ use narf_filesystem::{
     FileOps, FileType, FsError, FsFuture, IoctlContext, MmapBacking, MmapLifetime, Mode,
     PrivatePfnMap, ReadOptions, Stat, POLL_ERR, POLL_HUP, POLL_IN,
 };
-use narf_lib::{mutex::Mutex, readiness::Readiness, sync::IrqSafeSpinLock};
+use narf_lib::{mutex::SharedMutex, readiness::Readiness, sync::SharedRegistryLock};
 
 /// DEFAULT_POLL_FREQUENCY_HZ 200.
 pub(crate) const POLL_NS: u64 = 1_000_000_000 / 200;
@@ -705,7 +705,7 @@ pub(crate) struct QuerySampler {
     /// (next slot, next report ID). Slots rotate 0..slots; report IDs
     /// run 1, 2, ... and wrap to 1, never 0 (0 means "no report" to the
     /// OA read path's unlanded-report detection).
-    state: IrqSafeSpinLock<(u32, u32)>,
+    state: SharedRegistryLock<(u32, u32)>,
 }
 
 impl QuerySampler {
@@ -719,7 +719,7 @@ impl QuerySampler {
             address,
             size,
             report_size,
-            state: IrqSafeSpinLock::new((0, 1)),
+            state: SharedRegistryLock::new((0, 1)),
         }
     }
     /// PPGTT address of the query buffer, for the exec path's residency
@@ -841,8 +841,8 @@ impl Registry {
     }
 }
 /// xe_oa::metrics_idr, one per card for the device lifetime.
-static REGISTRY: [IrqSafeSpinLock<Registry>; 64] = [const {
-    IrqSafeSpinLock::new(Registry {
+static REGISTRY: [SharedRegistryLock<Registry>; 64] = [const {
+    SharedRegistryLock::new(Registry {
         configs: BTreeMap::new(),
         regs: 0,
     })
@@ -1156,7 +1156,7 @@ pub(crate) async fn observation(
     param: u64,
     user: &dyn IoctlContext,
     queues: QueueLookup<'_>,
-    syncobjs: Option<Arc<IrqSafeSpinLock<SyncObjTable>>>,
+    syncobjs: Option<Arc<SharedRegistryLock<SyncObjTable>>>,
 ) -> Result<u64, FsError> {
     errno(match op {
         0 => open(backend, param, user, queues, Gate::PHYSICAL, syncobjs).await,
@@ -1182,7 +1182,7 @@ pub(crate) async fn open(
     user: &dyn IoctlContext,
     queues: QueueLookup<'_>,
     gate: Gate,
-    syncobjs: Option<Arc<IrqSafeSpinLock<SyncObjTable>>>,
+    syncobjs: Option<Arc<SharedRegistryLock<SyncObjTable>>>,
 ) -> Result<u64, Error> {
     let device = device_of(backend.as_deref())?;
     let backend = backend.ok_or(FsError::NoDevice)?;
@@ -1648,10 +1648,10 @@ pub(crate) fn add_config(
 
 /// xe_oa_register: `metrics` and `oa` telemetry under the card's primary-minor node.
 /// NARF publishes them only with the OA opt-in, when the unit can exist.
-static METRICS: [IrqSafeSpinLock<Option<Arc<narf_filesystem::sysfs::Kobject>>>; 64] =
-    [const { IrqSafeSpinLock::new(None) }; 64];
-static OA_NODES: [IrqSafeSpinLock<Option<Arc<narf_filesystem::sysfs::Kobject>>>; 64] =
-    [const { IrqSafeSpinLock::new(None) }; 64];
+static METRICS: [SharedRegistryLock<Option<Arc<narf_filesystem::sysfs::Kobject>>>; 64] =
+    [const { SharedRegistryLock::new(None) }; 64];
+static OA_NODES: [SharedRegistryLock<Option<Arc<narf_filesystem::sysfs::Kobject>>>; 64] =
+    [const { SharedRegistryLock::new(None) }; 64];
 
 pub(crate) fn populate_card(card: u32, node: &Arc<narf_filesystem::sysfs::Kobject>) {
     if enabled() {
@@ -1934,13 +1934,13 @@ pub struct Session {
     circ: u32,
     hwe: Engine,
     permit: Permit,
-    config: IrqSafeSpinLock<Arc<Config>>,
-    stream: IrqSafeSpinLock<Stream>,
+    config: SharedRegistryLock<Arc<Config>>,
+    stream: SharedRegistryLock<Stream>,
     ready: Readiness,
     stop: AtomicBool,
-    lock: Mutex<()>,
+    lock: SharedMutex<()>,
     /// The attached unit's host pages, for xe_oa_mmap.
-    pages: IrqSafeSpinLock<Option<Arc<Pages>>>,
+    pages: SharedRegistryLock<Option<Arc<Pages>>>,
     pub(crate) is_i915: bool,
     exec_queue: Option<u32>,
     /// The retained exec-queue binding (Linux `stream->exec_q`), validated
@@ -1958,11 +1958,11 @@ pub struct Session {
     /// The pinned gem context for a single-context i915 stream, with the
     /// release callback the stream's close runs. None for global and Xe
     /// streams. Set once by `i915_open` after the pin lookup succeeds.
-    pin: IrqSafeSpinLock<Option<(PinnedContext, PinRelease)>>,
+    pin: SharedRegistryLock<Option<(PinnedContext, PinRelease)>>,
     /// The pinned gem context's GuC `UserContext`, when the pin knows it.
     /// The OA layer programs this context's saved LRC image at stream
     /// enable (see `Unit::enable`); cleared with the pin on close.
-    pin_user: IrqSafeSpinLock<Option<Arc<UserContext>>>,
+    pin_user: SharedRegistryLock<Option<Arc<UserContext>>>,
 }
 impl core::fmt::Debug for Session {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -2005,12 +2005,12 @@ impl Session {
             circ,
             hwe,
             permit,
-            config: IrqSafeSpinLock::new(config),
-            stream: IrqSafeSpinLock::new(Stream::default()),
+            config: SharedRegistryLock::new(config),
+            stream: SharedRegistryLock::new(Stream::default()),
             ready: Readiness::new(0),
             stop: AtomicBool::new(false),
-            lock: Mutex::new(()),
-            pages: IrqSafeSpinLock::new(None),
+            lock: SharedMutex::new(()),
+            pages: SharedRegistryLock::new(None),
             is_i915,
             exec_queue,
             binding,
@@ -2018,8 +2018,8 @@ impl Session {
             query_address,
             query_size,
             privileged,
-            pin: IrqSafeSpinLock::new(None),
-            pin_user: IrqSafeSpinLock::new(None),
+            pin: SharedRegistryLock::new(None),
+            pin_user: SharedRegistryLock::new(None),
         })
     }
     #[allow(dead_code)]
@@ -2225,7 +2225,7 @@ impl Session {
 pub(crate) struct Pages {
     /// Physical page addresses; empty when the backing has no host frames.
     frames: Vec<u64>,
-    state: IrqSafeSpinLock<PageState>,
+    state: SharedRegistryLock<PageState>,
 }
 #[derive(Default)]
 struct PageState {
@@ -2334,7 +2334,7 @@ impl Pages {
     fn new(frames: Vec<u64>) -> Arc<Self> {
         Arc::new(Self {
             frames,
-            state: IrqSafeSpinLock::new(PageState::default()),
+            state: SharedRegistryLock::new(PageState::default()),
         })
     }
     /// The first `pages` pages and a token that keeps them unreturned.
@@ -2408,7 +2408,7 @@ pub(crate) struct File {
     session: Arc<Session>,
     backend: Arc<dyn UserBackend>,
     gate: Gate,
-    syncobjs: Option<Arc<IrqSafeSpinLock<SyncObjTable>>>,
+    syncobjs: Option<Arc<SharedRegistryLock<SyncObjTable>>>,
 }
 impl core::fmt::Debug for File {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {

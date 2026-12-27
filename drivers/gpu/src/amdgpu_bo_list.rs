@@ -22,7 +22,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::amdgpu_gem::{GemObject, GemState};
 use crate::amdgpu_uapi as uapi;
@@ -99,7 +99,7 @@ pub fn create(gem: &GemState, entries: &[(u32, u32)]) -> Result<BoList, FsError>
 /// Per-open BO lists (`fpriv->bo_list_handles`, an IDR from 1).
 #[derive(Debug)]
 pub struct BoListTable {
-    lists: IrqSafeSpinLock<Vec<(u32, BoList)>>,
+    lists: SharedRegistryLock<Vec<(u32, BoList)>>,
 }
 
 impl Default for BoListTable {
@@ -111,7 +111,7 @@ impl Default for BoListTable {
 impl BoListTable {
     pub const fn new() -> Self {
         BoListTable {
-            lists: IrqSafeSpinLock::new(Vec::new()),
+            lists: SharedRegistryLock::new(Vec::new()),
         }
     }
 

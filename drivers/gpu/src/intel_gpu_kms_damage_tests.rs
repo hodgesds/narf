@@ -38,7 +38,7 @@ fn put_clips(cpu: &Cpu, at: usize, rects: &[[u16; 4]]) {
 /// One DIRTYFB admission: `None` when admitted, else its error.
 #[cfg(target_arch = "x86_64")]
 fn admit_dirty(queue: &queue::Queue, open: u64, arg: u64, cpu: &Cpu) -> Option<FsError> {
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(SharedRegistryLock::new(Default::default()));
     let geometry = Geometry {
         width: 64,
         height: 32,

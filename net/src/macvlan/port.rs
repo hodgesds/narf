@@ -15,7 +15,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::filter::{McFilter, RxMode};
 use super::queue::Queued;
@@ -113,12 +113,13 @@ pub(super) struct Port {
     pub(super) dev: DevUid,
     /// The kernel's own name of the lower device.
     pub(super) dev_name: String,
-    pub(super) state: IrqSafeSpinLock<PortState>,
+    pub(super) state: SharedRegistryLock<PortState>,
     /// `bc_queue`: broadcasts, and frames for groups that many joined.
-    pub(super) bc_queue: IrqSafeSpinLock<VecDeque<Queued>>,
+    pub(super) bc_queue: SharedRegistryLock<VecDeque<Queued>>,
 }
 
-static PORTS: IrqSafeSpinLock<BTreeMap<DevUid, Arc<Port>>> = IrqSafeSpinLock::new(BTreeMap::new());
+static PORTS: SharedRegistryLock<BTreeMap<DevUid, Arc<Port>>> =
+    SharedRegistryLock::new(BTreeMap::new());
 static NR_PORTS: AtomicUsize = AtomicUsize::new(0);
 
 /// `macvlan_port_get_rcu`.
@@ -147,7 +148,7 @@ pub(super) fn port_create(lower: &NetIfaceSnapshot) -> Result<Arc<Port>, i32> {
     let port = Arc::new(Port {
         dev: lower.uid,
         dev_name: lower.name.clone(),
-        state: IrqSafeSpinLock::new(PortState {
+        state: SharedRegistryLock::new(PortState {
             passthru: false,
             addr_change: false,
             perm_addr: lower.mac,
@@ -159,7 +160,7 @@ pub(super) fn port_create(lower: &NetIfaceSnapshot) -> Result<Arc<Port>, i32> {
             bc_queue_len_used: 0,
             sources: BTreeMap::new(),
         }),
-        bc_queue: IrqSafeSpinLock::new(VecDeque::new()),
+        bc_queue: SharedRegistryLock::new(VecDeque::new()),
     });
     iface::netdev_rx_handler_register(&lower.name, macvlan_handle_frame)?;
     let mut ports = PORTS.lock();

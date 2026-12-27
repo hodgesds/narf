@@ -419,7 +419,7 @@ fn va_edits_keep_new_jobs_of_their_space_out() -> TestResult {
     cs[..4].copy_from_slice(&ctx.alloc(0).unwrap().to_le_bytes());
     cs[8..12].copy_from_slice(&1u32.to_le_bytes());
     cs[16..].copy_from_slice(&(chunks.as_ptr() as u64).to_le_bytes());
-    let syncobjs = IrqSafeSpinLock::new(crate::drm::syncobj::SyncObjTable::new());
+    let syncobjs = SharedRegistryLock::new(crate::drm::syncobj::SyncObjTable::new());
     let lists = crate::amdgpu_bo_list::BoListTable::new();
     let open = |vm, gem| crate::amdgpu_cs::CsOpen {
         vm,
@@ -581,7 +581,7 @@ fn va_input_wait_allows_producer_admission_and_retains_snapshots() -> TestResult
     let fence = BinaryFence::new();
     let mut table = SyncObjTable::new();
     let id = table.create_with_fence(fence.clone()).unwrap();
-    let table = IrqSafeSpinLock::new(table);
+    let table = SharedRegistryLock::new(table);
     let mut inputs = [id];
     let mut req = input_request(handle, other_va, &inputs);
     let mut cx = Context::from_waker(Waker::noop());
@@ -633,7 +633,7 @@ fn va_input_wait_cancellation_and_card_loss_preserve_translations() -> TestResul
     let before = vm.leaf_entry(strip_hole(VA));
     let mut table = SyncObjTable::new();
     let id = table.create_with_fence(BinaryFence::new()).unwrap();
-    let table = IrqSafeSpinLock::new(table);
+    let table = SharedRegistryLock::new(table);
     let inputs = [id];
     let req = input_request(handle, VA + 0x20_0000, &inputs);
     let mut cx = Context::from_waker(Waker::noop());
@@ -671,7 +671,7 @@ fn va_input_fence_validation_rejects_missing_dependencies() -> TestResult {
     use crate::drm::syncobj::SyncObjTable;
     let mut table = SyncObjTable::new();
     let empty = table.create(0).unwrap();
-    let table = IrqSafeSpinLock::new(table);
+    let table = SharedRegistryLock::new(table);
     for (handle, expected) in [
         (0, FsError::InvalidData),
         (empty, FsError::InvalidData),
@@ -853,7 +853,7 @@ fn va_requests_are_checked_before_they_wait_or_change_anything() -> TestResult {
     let mut table = SyncObjTable::new();
     let pending = table.create_with_fence(BinaryFence::new()).unwrap();
     let out = table.create(0).unwrap();
-    let table = IrqSafeSpinLock::new(table);
+    let table = SharedRegistryLock::new(table);
     let inputs = [pending];
     let mut cx = Context::from_waker(Waker::noop());
     let unknown = u32::MAX;

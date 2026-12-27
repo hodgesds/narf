@@ -61,7 +61,7 @@ use core::sync::atomic::{compiler_fence, Ordering};
 use narf_drivers_sound::display_audio::{
     self as acomp, ComponentError, DisplayAudioComponent, DisplayAudioPublication,
 };
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::intel_gpu_audio::{
     aud_cfg_off, aud_eld_valid, aud_output_enable, dp_audio_config_update, AUD_CONFIG_LOWER_N_MASK,
@@ -839,7 +839,7 @@ struct Audio {
     freq_cntrl: u32,
 }
 
-static AUDIO: IrqSafeSpinLock<Audio> = IrqSafeSpinLock::new(Audio {
+static AUDIO: SharedRegistryLock<Audio> = SharedRegistryLock::new(Audio {
     state: [None; 4],
     aud_sample_rate: [0; 9],
     power_refcount: 0,

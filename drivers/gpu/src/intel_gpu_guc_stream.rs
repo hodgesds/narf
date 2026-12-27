@@ -24,7 +24,7 @@ use core::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicU8, Ordering};
 use narf_filesystem::{
     FileOps, FileType, FsError, FsFuture, Mode, Stat, POLL_ERR, POLL_HUP, POLL_IN,
 };
-use narf_lib::{readiness::Readiness, sync::IrqSafeSpinLock};
+use narf_lib::{readiness::Readiness, sync::SharedRegistryLock};
 
 const MAX_CARDS: usize = 64;
 const HEADER: usize = 256;
@@ -56,10 +56,10 @@ impl Publication {
     }
 }
 static NEXT_PUBLICATION: AtomicU64 = AtomicU64::new(1);
-static PUBLICATIONS: IrqSafeSpinLock<[Weak<Publication>; MAX_CARDS]> =
-    IrqSafeSpinLock::new([const { Weak::new() }; MAX_CARDS]);
-static ROOTS: IrqSafeSpinLock<[Weak<StreamSession>; MAX_CARDS]> =
-    IrqSafeSpinLock::new([const { Weak::new() }; MAX_CARDS]);
+static PUBLICATIONS: SharedRegistryLock<[Weak<Publication>; MAX_CARDS]> =
+    SharedRegistryLock::new([const { Weak::new() }; MAX_CARDS]);
+static ROOTS: SharedRegistryLock<[Weak<StreamSession>; MAX_CARDS]> =
+    SharedRegistryLock::new([const { Weak::new() }; MAX_CARDS]);
 
 fn opted_in(args: narf_boot::args::KernelCmdline<'_>) -> bool {
     let mut values = args
@@ -129,7 +129,7 @@ struct Queue {
 /// One privileged open-file description. Dup shares the same FIFO; copied
 /// records remain readable after reset, followed by an explicit terminal error.
 pub struct StreamSession {
-    queue: IrqSafeSpinLock<Queue>,
+    queue: SharedRegistryLock<Queue>,
     ready: Readiness,
     attached: AtomicBool,
     stop: AtomicBool,
@@ -143,14 +143,14 @@ pub struct StreamSession {
     publication: Option<Arc<Publication>>,
     request_serial: u64,
     request_incarnation: u64,
-    followers: IrqSafeSpinLock<[Weak<StreamSession>; READERS - 1]>,
+    followers: SharedRegistryLock<[Weak<StreamSession>; READERS - 1]>,
     retained_followers: AtomicU8,
     /// Independent producer storage prevents a slow/partial reader from
     /// blocking source cursor/ACK progress. Allocated before actor attachment.
-    staging: IrqSafeSpinLock<Option<Buffer>>,
+    staging: SharedRegistryLock<Option<Buffer>>,
     /// One spare rotates through all reader queues. Copy outside their locks,
     /// then commit data, eviction accounting and terminal ordering together.
-    fanout_spare: IrqSafeSpinLock<Option<Buffer>>,
+    fanout_spare: SharedRegistryLock<Option<Buffer>>,
     // Drop storage before returning either quota. A retained revoked/closed
     // reader consumes its slot until its copied buffers are actually freed.
     _follower_quota: Option<FollowerQuota>,
@@ -208,7 +208,7 @@ impl StreamSession {
         };
         let follower_quota = root.as_ref().map(|root| FollowerQuota(root.clone()));
         Ok(Arc::new(Self {
-            queue: IrqSafeSpinLock::new(Queue {
+            queue: SharedRegistryLock::new(Queue {
                 free,
                 ready: [None, None],
                 head: 0,
@@ -229,9 +229,9 @@ impl StreamSession {
             request_serial: 0,
             request_incarnation: 0,
             retained_followers: AtomicU8::new(0),
-            followers: IrqSafeSpinLock::new([const { Weak::new() }; READERS - 1]),
-            staging: IrqSafeSpinLock::new(staging),
-            fanout_spare: IrqSafeSpinLock::new(fanout_spare),
+            followers: SharedRegistryLock::new([const { Weak::new() }; READERS - 1]),
+            staging: SharedRegistryLock::new(staging),
+            fanout_spare: SharedRegistryLock::new(fanout_spare),
             _follower_quota: follower_quota,
             permit,
         }))

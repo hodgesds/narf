@@ -662,8 +662,8 @@ pub(crate) fn takeover<M: MmioWindow + ?Sized>(
 /// probe. `pps_init_delays` reads the firmware-programmed `PP_ON_DELAYS`,
 /// `PP_OFF_DELAYS` and the `PP_CONTROL` cycle field once and keeps them for
 /// every later `pps_init_registers`, the resume one included.
-static PANEL_DELAYS: narf_lib::sync::IrqSafeSpinLock<Option<crate::intel_gpu_edp::PanelDelays>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static PANEL_DELAYS: narf_lib::sync::SharedRegistryLock<Option<crate::intel_gpu_edp::PanelDelays>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 
 /// Read and keep the lit panel's sequencer delays (read-only). The owned
 /// route's probe calls this after a successful [`takeover`].

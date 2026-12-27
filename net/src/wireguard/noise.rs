@@ -37,7 +37,7 @@ extern crate alloc;
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::primitives::{
@@ -327,7 +327,7 @@ pub struct Keypair {
     sending_key: Zeroizing<[u8; KEY_LEN]>,
     receiving_key: Zeroizing<[u8; KEY_LEN]>,
     sending_counter: AtomicU64,
-    receiving_counter: IrqSafeSpinLock<ReplayCounter>,
+    receiving_counter: SharedRegistryLock<ReplayCounter>,
     sending_valid: AtomicBool,
     receiving_valid: AtomicBool,
     /// Monotonic time the session was derived.
@@ -717,7 +717,7 @@ impl Handshake {
             sending_key,
             receiving_key,
             sending_counter: AtomicU64::new(0),
-            receiving_counter: IrqSafeSpinLock::new(ReplayCounter::new()),
+            receiving_counter: SharedRegistryLock::new(ReplayCounter::new()),
             sending_valid: AtomicBool::new(true),
             receiving_valid: AtomicBool::new(true),
             birthdate_ns: now,

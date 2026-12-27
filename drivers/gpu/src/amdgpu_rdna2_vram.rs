@@ -8,7 +8,7 @@ use crate::amdgpu_navi22_submit::{KernelOp, MAX_PACKET_BYTES};
 use alloc::{collections::VecDeque, sync::Arc};
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_filesystem::{DrmFence, FsError};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 #[derive(Debug)]
 struct Completion(AtomicBool);
@@ -94,16 +94,16 @@ impl Request {
 }
 #[derive(Debug)]
 pub(crate) struct Engine {
-    state: IrqSafeSpinLock<State>,
+    state: SharedRegistryLock<State>,
     active: AtomicBool,
 }
 struct Binding {
     card: u32,
     stage: crate::amdgpu_gart::Stage,
-    access: narf_lib::mutex::Mutex<()>,
-    last: IrqSafeSpinLock<Option<Arc<dyn DrmFence>>>,
+    access: narf_lib::mutex::SharedMutex<()>,
+    last: SharedRegistryLock<Option<Arc<dyn DrmFence>>>,
 }
-static BINDING: IrqSafeSpinLock<Option<Arc<Binding>>> = IrqSafeSpinLock::new(None);
+static BINDING: SharedRegistryLock<Option<Arc<Binding>>> = SharedRegistryLock::new(None);
 
 pub(crate) fn publish(
     card: u32,
@@ -121,8 +121,8 @@ pub(crate) fn publish(
         *BINDING.lock() = Some(Arc::new(Binding {
             card,
             stage,
-            access: narf_lib::mutex::Mutex::new(()),
-            last: IrqSafeSpinLock::new(None),
+            access: narf_lib::mutex::SharedMutex::new(()),
+            last: SharedRegistryLock::new(None),
         }));
     }
     engine().active.store(true, Ordering::Release);
@@ -133,14 +133,14 @@ pub(crate) fn suspend() {
         engine.active.store(false, Ordering::Release);
     }
 }
-static ENGINE: IrqSafeSpinLock<Option<Arc<Engine>>> = IrqSafeSpinLock::new(None);
+static ENGINE: SharedRegistryLock<Option<Arc<Engine>>> = SharedRegistryLock::new(None);
 
 pub(crate) fn engine() -> Arc<Engine> {
     ENGINE
         .lock()
         .get_or_insert_with(|| {
             Arc::new(Engine {
-                state: IrqSafeSpinLock::new(State::default()),
+                state: SharedRegistryLock::new(State::default()),
                 active: AtomicBool::new(false),
             })
         })

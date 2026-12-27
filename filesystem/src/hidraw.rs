@@ -63,7 +63,7 @@ use narf_input::hid_device::{
     self, Change, HidDevice, HidIoError, ReportType, HID_MAX_BUFFER_SIZE, HID_MAX_DESCRIPTOR_SIZE,
 };
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::sysfs::{
     class_register, get_or_create_child, get_root, kobject_add_attr, kobject_add_bin_attr,
@@ -211,7 +211,7 @@ impl NodeMeta {
 
 /// One open of a hidraw node (`struct hidraw_list`).
 struct HidrawList {
-    reports: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
+    reports: SharedRegistryLock<VecDeque<Vec<u8>>>,
     revoked: AtomicBool,
     /// Level: `POLLOUT | POLLWRNORM` always ("hidraw is always
     /// writable"), `POLLIN | POLLRDNORM` while a report is queued,
@@ -224,7 +224,7 @@ struct HidrawList {
 impl HidrawList {
     fn new() -> Self {
         Self {
-            reports: IrqSafeSpinLock::new(VecDeque::new()),
+            reports: SharedRegistryLock::new(VecDeque::new()),
             revoked: AtomicBool::new(false),
             readiness: Readiness::new(POLL_OUT | POLL_WRNORM),
         }
@@ -275,10 +275,10 @@ struct NodeState {
 pub struct HidrawNode {
     minor: u32,
     hid: Arc<HidDevice>,
-    state: IrqSafeSpinLock<NodeState>,
+    state: SharedRegistryLock<NodeState>,
     /// The report-sink subscription on `hid`.
     sink: AtomicU64,
-    meta: IrqSafeSpinLock<NodeMeta>,
+    meta: SharedRegistryLock<NodeMeta>,
 }
 
 impl core::fmt::Debug for HidrawNode {
@@ -293,8 +293,8 @@ impl core::fmt::Debug for HidrawNode {
 /// `hidraw_table[HIDRAW_MAX_DEVICES]`. A slot is taken at connect and
 /// freed only once the device is gone *and* its last open has closed
 /// (`drop_ref`), so a minor is never reused under an open fd.
-static TABLE: IrqSafeSpinLock<[Option<Arc<HidrawNode>>; HIDRAW_MAX_DEVICES]> =
-    IrqSafeSpinLock::new([const { None }; HIDRAW_MAX_DEVICES]);
+static TABLE: SharedRegistryLock<[Option<Arc<HidrawNode>>; HIDRAW_MAX_DEVICES]> =
+    SharedRegistryLock::new([const { None }; HIDRAW_MAX_DEVICES]);
 
 impl HidrawNode {
     /// The minor (`/dev/hidraw<minor>`).
@@ -924,9 +924,9 @@ struct Published {
     parent: Arc<Kobject>,
 }
 
-static PUBLISHED: IrqSafeSpinLock<Vec<Published>> = IrqSafeSpinLock::new(Vec::new());
+static PUBLISHED: SharedRegistryLock<Vec<Published>> = SharedRegistryLock::new(Vec::new());
 /// Serialises publication and removal, uevent order included.
-static PUBLICATION: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
+static PUBLICATION: SharedRegistryLock<()> = SharedRegistryLock::new(());
 
 /// `kobj`'s path below `/sys`, e.g. `devices/platform/narf-hid/...`.
 fn sys_rel(kobj: &Kobject) -> String {
@@ -992,13 +992,13 @@ fn connect(hid: &Arc<HidDevice>) -> Option<Arc<HidrawNode>> {
         let node = Arc::new(HidrawNode {
             minor: minor as u32,
             hid: hid.clone(),
-            state: IrqSafeSpinLock::new(NodeState {
+            state: SharedRegistryLock::new(NodeState {
                 exist: true,
                 open: 0,
                 lists: Vec::new(),
             }),
             sink: AtomicU64::new(0),
-            meta: IrqSafeSpinLock::new(NodeMeta::DEFAULT),
+            meta: SharedRegistryLock::new(NodeMeta::DEFAULT),
         });
         table[minor] = Some(node.clone());
         node

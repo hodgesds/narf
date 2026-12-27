@@ -24,7 +24,7 @@ use narf_block::registry::{BlockDeviceSync, BlockIoError};
 /// - `lba_size`: configurable (default 512).
 /// - capacity: `data.len() / lba_size` LBAs.
 struct FakeBlockDevice {
-    data: narf_lib::sync::IrqSafeSpinLock<Vec<u8>>,
+    data: narf_lib::sync::SharedRegistryLock<Vec<u8>>,
     lba_size: u32,
 }
 
@@ -40,7 +40,7 @@ impl FakeBlockDevice {
     /// Create a `n_blocks`-block device with `lba_size`-byte sectors.
     fn new(n_blocks: usize, lba_size: u32) -> Arc<Self> {
         Arc::new(FakeBlockDevice {
-            data: narf_lib::sync::IrqSafeSpinLock::new(vec![0u8; n_blocks * lba_size as usize]),
+            data: narf_lib::sync::SharedRegistryLock::new(vec![0u8; n_blocks * lba_size as usize]),
             lba_size,
         })
     }
@@ -48,7 +48,7 @@ impl FakeBlockDevice {
     /// Pre-fill with `fill_byte`.
     fn filled(n_blocks: usize, lba_size: u32, fill_byte: u8) -> Arc<Self> {
         Arc::new(FakeBlockDevice {
-            data: narf_lib::sync::IrqSafeSpinLock::new(vec![
+            data: narf_lib::sync::SharedRegistryLock::new(vec![
                 fill_byte;
                 n_blocks * lba_size as usize
             ]),
@@ -869,7 +869,7 @@ kernel_test_in!(
 /// test can see how a large request was split.
 struct CountingDev {
     inner: Arc<FakeBlockDevice>,
-    calls: narf_lib::sync::IrqSafeSpinLock<Vec<u16>>,
+    calls: narf_lib::sync::SharedRegistryLock<Vec<u16>>,
 }
 
 impl core::fmt::Debug for CountingDev {
@@ -909,7 +909,7 @@ fn smoke_devfs_block_large_request_is_chunked() -> TestResult {
     let fake = FakeBlockDevice::filled(LBAS + 2, BS, 0x5A);
     let dev = Arc::new(CountingDev {
         inner: fake.clone(),
-        calls: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
+        calls: narf_lib::sync::SharedRegistryLock::new(Vec::new()),
     });
     let bf = BlockFile::from_dev(dev.clone());
     if BlockFile::max_chunk_lbas(BS) != u64::from(u16::MAX)

@@ -1040,8 +1040,8 @@ kernel_test_in!(
 
 /// The address spaces the substitute VM owner freezes; the userspace one
 /// (`mapped_file::relocate_device_frames`) takes every process root.
-static MAPPED_SPACES: IrqSafeSpinLock<Vec<Arc<narf_memory::AddressSpace>>> =
-    IrqSafeSpinLock::new(Vec::new());
+static MAPPED_SPACES: SharedRegistryLock<Vec<Arc<narf_memory::AddressSpace>>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// `relocate_device_frames` over [`MAPPED_SPACES`].
 fn relocate_named_spaces(

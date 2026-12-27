@@ -31,7 +31,7 @@ use alloc::vec::Vec;
 #[cfg(any(test, feature = "kernel-test"))]
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_scheduler::narf_time::timer::msecs_to_jiffies;
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
 
@@ -42,7 +42,7 @@ const ENOENT: i32 = 2;
 const EBUSY: i32 = 16;
 
 /// The devices whose mode is still to be passed on, each once.
-static PENDING: IrqSafeSpinLock<Vec<DevUid>> = IrqSafeSpinLock::new(Vec::new());
+static PENDING: SharedRegistryLock<Vec<DevUid>> = SharedRegistryLock::new(Vec::new());
 static WORK: DelayedWork = DelayedWork::new(WorkFn::Sync(work_fn), false);
 
 /// Pass the receive mode of device `uid` on to its lower devices from a

@@ -26,7 +26,7 @@ use alloc::{
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Read, Write};
-use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
+use narf_lib::{mutex::SharedMutex, sync::SharedRegistryLock};
 use narf_power::runtime_pm::{RpmError, RpmFuture, RpmStatus, RuntimePmOps, SchedulerEnv};
 
 #[path = "intel_gpu_d3cold.rs"]
@@ -349,9 +349,9 @@ struct Owner {
     autosuspend: AtomicBool,
     /// The runtime-PM reference a system sleep holds from preparation to
     /// resume (`pci_pm_suspend` resumes a runtime-suspended function first).
-    system_awake: IrqSafeSpinLock<Option<Awake>>,
+    system_awake: SharedRegistryLock<Option<Awake>>,
     runtime_power: Arc<crate::intel_gpu_power_controls::runtime::Control>,
-    state: Mutex<State>,
+    state: SharedMutex<State>,
     suspended: AtomicBool,
     user_epoch: Arc<AtomicU64>,
     log_publication: Arc<crate::intel_gpu_guc_log::stream::Publication>,
@@ -359,12 +359,12 @@ struct Owner {
     user_version: Arc<AtomicU32>,
     user_engines: Arc<core::sync::atomic::AtomicU32>,
     /// Published standalone media GT (native Xe gt_id 1), opt-in only.
-    user_media: Arc<IrqSafeSpinLock<Option<crate::intel_gpu_user::MediaGtStatus>>>,
+    user_media: Arc<SharedRegistryLock<Option<crate::intel_gpu_user::MediaGtStatus>>>,
     /// `xe->pxp` once xe_pxp_init succeeded (`narf.intel.pxp=1`).
-    user_pxp: IrqSafeSpinLock<Option<Arc<crate::intel_gpu_gt::media::pxp::Pxp>>>,
-    user_facts: Arc<IrqSafeSpinLock<Option<crate::intel_gpu_user::DeviceFacts>>>,
-    eu_info: IrqSafeSpinLock<Option<crate::intel_gpu_eu_stall::Info>>,
-    oa_info: IrqSafeSpinLock<Option<crate::intel_gpu_oa::Device>>,
+    user_pxp: SharedRegistryLock<Option<Arc<crate::intel_gpu_gt::media::pxp::Pxp>>>,
+    user_facts: Arc<SharedRegistryLock<Option<crate::intel_gpu_user::DeviceFacts>>>,
+    eu_info: SharedRegistryLock<Option<crate::intel_gpu_eu_stall::Info>>,
+    oa_info: SharedRegistryLock<Option<crate::intel_gpu_oa::Device>>,
     power_controls: Arc<crate::intel_gpu_power_controls::PowerControls>,
     hwmon: Option<Arc<crate::intel_gpu_hwmon::Monitor>>,
     ccs_control: Option<Arc<crate::intel_gpu_ccs_control::Control>>,
@@ -384,13 +384,13 @@ struct Backend {
     epoch: Arc<AtomicU64>,
     version: Arc<AtomicU32>,
     engines: Arc<core::sync::atomic::AtomicU32>,
-    media: Arc<IrqSafeSpinLock<Option<crate::intel_gpu_user::MediaGtStatus>>>,
+    media: Arc<SharedRegistryLock<Option<crate::intel_gpu_user::MediaGtStatus>>>,
     platform: GtPlatform,
-    facts: Arc<IrqSafeSpinLock<Option<crate::intel_gpu_user::DeviceFacts>>>,
+    facts: Arc<SharedRegistryLock<Option<crate::intel_gpu_user::DeviceFacts>>>,
     power_controls: Arc<crate::intel_gpu_power_controls::PowerControls>,
     ccs_control: Option<Arc<crate::intel_gpu_ccs_control::Control>>,
     usm: Option<Arc<crate::intel_gpu_xe_usm::Usm>>,
-    rc6_residency: IrqSafeSpinLock<crate::intel_gpu_rc6::EpochResidency>,
+    rc6_residency: SharedRegistryLock<crate::intel_gpu_rc6::EpochResidency>,
 }
 
 impl crate::intel_gpu_user::UserBackend for Backend {
@@ -1593,7 +1593,7 @@ impl Backend {
 
 /// Runtime-PM callbacks, bound to the owner once it exists. Until then (and
 /// after the owner is gone) suspension is refused and resume is a no-op.
-struct PmOps(IrqSafeSpinLock<Weak<Owner>>);
+struct PmOps(SharedRegistryLock<Weak<Owner>>);
 impl RuntimePmOps for PmOps {
     fn runtime_suspend(&self) -> RpmFuture<'_> {
         let owner = self.0.lock().upgrade();
@@ -1722,8 +1722,8 @@ impl narf_filesystem::mmap_relocation::DeviceFrameRefault for VramRefault {
     }
 }
 
-static PENDING: IrqSafeSpinLock<Vec<Pending>> = IrqSafeSpinLock::new(Vec::new());
-static OWNERS: IrqSafeSpinLock<Vec<Arc<Owner>>> = IrqSafeSpinLock::new(Vec::new());
+static PENDING: SharedRegistryLock<Vec<Pending>> = SharedRegistryLock::new(Vec::new());
+static OWNERS: SharedRegistryLock<Vec<Arc<Owner>>> = SharedRegistryLock::new(Vec::new());
 
 /// The PCI function behind DRM card `card`, when a GT owner (started or
 /// still pending) holds it: the provider or client of a cross-device dma-buf
@@ -1925,7 +1925,7 @@ pub(crate) fn start_pending() {
     let pending = core::mem::take(&mut *PENDING.lock());
     for p in pending {
         let name = alloc::format!("intel-gt-{}", p.index);
-        let ops = Arc::new(PmOps(IrqSafeSpinLock::new(Weak::new())));
+        let ops = Arc::new(PmOps(SharedRegistryLock::new(Weak::new())));
         // The probe and forbid references keep the function in D0 until a
         // running, eligible GT explicitly allows autosuspend. The gated
         // ACPI platform provider lets the PCI layer remove power after
@@ -2027,9 +2027,9 @@ pub(crate) fn start_pending() {
             pme_enabled: AtomicBool::new(false),
             profile,
             autosuspend: AtomicBool::new(false),
-            system_awake: IrqSafeSpinLock::new(None),
+            system_awake: SharedRegistryLock::new(None),
             runtime_power,
-            state: Mutex::new(State {
+            state: SharedMutex::new(State {
                 coredump,
                 coredump_enabled: crate::intel_gpu_error::coredump::enabled(),
                 coredump_retry_ns: 0,
@@ -2075,11 +2075,11 @@ pub(crate) fn start_pending() {
             log_publication: Arc::new(crate::intel_gpu_guc_log::stream::Publication::new()),
             user_version: Arc::new(AtomicU32::new(0)),
             user_engines: Arc::new(core::sync::atomic::AtomicU32::new(0)),
-            user_media: Arc::new(IrqSafeSpinLock::new(None)),
-            user_pxp: IrqSafeSpinLock::new(None),
-            user_facts: Arc::new(IrqSafeSpinLock::new(None)),
-            eu_info: IrqSafeSpinLock::new(None),
-            oa_info: IrqSafeSpinLock::new(None),
+            user_media: Arc::new(SharedRegistryLock::new(None)),
+            user_pxp: SharedRegistryLock::new(None),
+            user_facts: Arc::new(SharedRegistryLock::new(None)),
+            eu_info: SharedRegistryLock::new(None),
+            oa_info: SharedRegistryLock::new(None),
             power_controls: Arc::new(crate::intel_gpu_power_controls::PowerControls::new()),
             hwmon,
             ccs_control,
@@ -2103,7 +2103,7 @@ pub(crate) fn start_pending() {
             power_controls: owner.power_controls.clone(),
             ccs_control: owner.ccs_control.clone(),
             usm: owner.usm.clone(),
-            rc6_residency: IrqSafeSpinLock::new(crate::intel_gpu_rc6::EpochResidency::new()),
+            rc6_residency: SharedRegistryLock::new(crate::intel_gpu_rc6::EpochResidency::new()),
         });
         if owner.pending.card.install_user_backend(backend).is_err() {
             log(
@@ -4426,7 +4426,7 @@ impl Owner {
         }
     }
 
-    async fn lock_running(&self) -> narf_lib::mutex::MutexGuard<'_, State> {
+    async fn lock_running(&self) -> narf_lib::mutex::SharedMutexGuard<'_, State> {
         loop {
             let state = self.state.lock().await;
             if !self.resuming(&state) {

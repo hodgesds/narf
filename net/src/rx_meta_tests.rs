@@ -26,7 +26,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::iface;
 use crate::pkt::{
@@ -42,7 +42,7 @@ const LOCAL_IP: [u8; 4] = [10, 0, 93, 1];
 const PEER_IP: [u8; 4] = [10, 0, 93, 2];
 const PEER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0x5d, 0x02];
 
-static TX: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
+static TX: SharedRegistryLock<Vec<Vec<u8>>> = SharedRegistryLock::new(Vec::new());
 
 fn capture(frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
     TX.lock().push(frame.to_vec());
@@ -448,9 +448,9 @@ kernel_test_in!("net/rx-meta", smoke_rx_meta_xsk_map_device_binding);
 fn smoke_rx_meta_per_queue_ring_contract() -> TestResult {
     use crate::{Consumer, Frame, Producer, RX_RING_N, TX_RING_N};
     struct TwoQueues {
-        rx: IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>,
-        tx: IrqSafeSpinLock<Option<Producer<Frame, TX_RING_N>>>,
-        q1: IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>,
+        rx: SharedRegistryLock<Option<Consumer<Frame, RX_RING_N>>>,
+        tx: SharedRegistryLock<Option<Producer<Frame, TX_RING_N>>>,
+        q1: SharedRegistryLock<Option<Consumer<Frame, RX_RING_N>>>,
     }
     impl crate::Interface for TwoQueues {
         fn name(&self) -> &str {
@@ -465,10 +465,10 @@ fn smoke_rx_meta_per_queue_ring_contract() -> TestResult {
         fn link_up(&self) -> bool {
             true
         }
-        fn rx_ring(&self) -> &IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>> {
+        fn rx_ring(&self) -> &SharedRegistryLock<Option<Consumer<Frame, RX_RING_N>>> {
             &self.rx
         }
-        fn tx_ring(&self) -> &IrqSafeSpinLock<Option<Producer<Frame, TX_RING_N>>> {
+        fn tx_ring(&self) -> &SharedRegistryLock<Option<Producer<Frame, TX_RING_N>>> {
             &self.tx
         }
         fn num_rx_queues(&self) -> u16 {
@@ -477,7 +477,7 @@ fn smoke_rx_meta_per_queue_ring_contract() -> TestResult {
         fn rx_queue_ring(
             &self,
             q: u16,
-        ) -> Option<&IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>> {
+        ) -> Option<&SharedRegistryLock<Option<Consumer<Frame, RX_RING_N>>>> {
             (q == 1).then_some(&self.q1)
         }
     }
@@ -490,9 +490,9 @@ fn smoke_rx_meta_per_queue_ring_contract() -> TestResult {
         let (t, _tc) = narf_ipc::channel::<Frame, TX_RING_N>();
         let (_p1, c1) = narf_ipc::channel::<Frame, RX_RING_N>();
         let dev = TwoQueues {
-            rx: IrqSafeSpinLock::new(Some(c0)),
-            tx: IrqSafeSpinLock::new(Some(t)),
-            q1: IrqSafeSpinLock::new(Some(c1)),
+            rx: SharedRegistryLock::new(Some(c0)),
+            tx: SharedRegistryLock::new(Some(t)),
+            q1: SharedRegistryLock::new(Some(c1)),
         };
         if crate::registry().register(&authority, dev).is_err() {
             return TestResult::Fail("registration failed");
@@ -561,8 +561,8 @@ impl crate::bypass::classifier::XdpProgram for PassProg {
 /// A native-XDP driver that records `ndo_bpf` (as the program's
 /// `xdp_has_frags`, `None` for a detach) and `ndo_xdp_xmit` calls.
 struct RecDev {
-    setups: IrqSafeSpinLock<Vec<Option<bool>>>,
-    xmits: IrqSafeSpinLock<Vec<(Vec<u8>, u32)>>,
+    setups: SharedRegistryLock<Vec<Option<bool>>>,
+    xmits: SharedRegistryLock<Vec<(Vec<u8>, u32)>>,
     refuse: core::sync::atomic::AtomicI32,
     xmit: bool,
     features: u64,
@@ -598,8 +598,8 @@ impl crate::bypass::classifier::XdpDevice for RecDev {
 fn rec_dev(xmit: bool) -> alloc::sync::Arc<RecDev> {
     use crate::bypass::classifier::{NETDEV_XDP_ACT_BASIC, NETDEV_XDP_ACT_NDO_XMIT};
     alloc::sync::Arc::new(RecDev {
-        setups: IrqSafeSpinLock::new(Vec::new()),
-        xmits: IrqSafeSpinLock::new(Vec::new()),
+        setups: SharedRegistryLock::new(Vec::new()),
+        xmits: SharedRegistryLock::new(Vec::new()),
         refuse: core::sync::atomic::AtomicI32::new(0),
         xmit,
         features: if xmit {

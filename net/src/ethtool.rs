@@ -1249,12 +1249,12 @@ fn rxfh_indir(
 
 /// Interfaces with an identify window running (`dev->ethtool->phys_id_busy`)
 /// and the window's cancel flag.
-static PHYS_ID_BUSY: narf_lib::sync::IrqSafeSpinLock<
+static PHYS_ID_BUSY: narf_lib::sync::SharedRegistryLock<
     alloc::vec::Vec<(
         alloc::string::String,
         alloc::sync::Arc<core::sync::atomic::AtomicBool>,
     )>,
-> = narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+> = narf_lib::sync::SharedRegistryLock::new(alloc::vec::Vec::new());
 
 fn phys_id_claim(name: &str) -> nic::Result<alloc::sync::Arc<core::sync::atomic::AtomicBool>> {
     let mut busy = PHYS_ID_BUSY.lock();

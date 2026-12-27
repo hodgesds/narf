@@ -59,7 +59,7 @@ pub(crate) fn render_rdev(index: u32) -> u64 {
 /// `setxattr` writes is the same one a later `open()` permission check reads.
 const DRM_ACL_XATTR: &str = "system.posix_acl_access";
 
-type DrmMeta = Arc<narf_lib::sync::IrqSafeSpinLock<crate::drm_registry::DrmNodeMetadata>>;
+type DrmMeta = Arc<narf_lib::sync::SharedRegistryLock<crate::drm_registry::DrmNodeMetadata>>;
 
 fn drm_node_get_xattr(meta: &DrmMeta, name: &str) -> Result<Vec<u8>, FsError> {
     if name == DRM_ACL_XATTR {
@@ -121,7 +121,7 @@ pub struct DriCardFile {
     /// from [`NEXT_OPEN_ID`] at open, so two compositors opening the same
     /// `card<N>` get distinct ids and only one can be master at a time.
     open_id: u64,
-    metadata: Arc<narf_lib::sync::IrqSafeSpinLock<crate::drm_registry::DrmNodeMetadata>>,
+    metadata: Arc<narf_lib::sync::SharedRegistryLock<crate::drm_registry::DrmNodeMetadata>>,
     /// Per-open virtio-gpu resource namespace, mirroring [`DriRenderFile`].
     /// Every VIRTGPU ioctl is `DRM_RENDER_ALLOW` in Linux, which the PRIMARY
     /// (card) node also serves for an authenticated client — and Mesa's
@@ -154,7 +154,7 @@ pub struct DriCardFile {
     /// Per-open flip-complete queue. The event's opaque `user_data` belongs to
     /// this opener's address space, so it must never be visible to another
     /// compositor across a greeter-to-session handoff.
-    events: Arc<narf_lib::sync::IrqSafeSpinLock<crate::drm::card::DrmEventQueue>>,
+    events: Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::DrmEventQueue>>,
     /// `drm_file::event_wait`: what `poll`, `epoll` and a blocking `read`
     /// wait on, woken by every transition that makes an event in `events`
     /// readable.
@@ -166,7 +166,7 @@ pub struct DriCardFile {
     /// [`FileOps::drm_take_out_fences`] right after the ioctl returns and
     /// mints the sync_file fds — fd tables belong to that layer, exactly
     /// like EXECBUFFER's FENCE_FD_OUT.
-    pending_out_fences: narf_lib::sync::IrqSafeSpinLock<Vec<(u64, u64)>>,
+    pending_out_fences: narf_lib::sync::SharedRegistryLock<Vec<(u64, u64)>>,
     /// This open on the device's file list (`drm_file`, `dev->filelist`).
     drm_file: crate::drm_file::DrmFileHandle,
     /// Declared last so every per-file namespace drops before reconfiguration
@@ -276,12 +276,12 @@ impl DriCardFile {
             #[cfg(feature = "amdgpu")]
             amdgpu_bo_lists: crate::amdgpu_bo_list::BoListTable::new(),
             client_caps: crate::drm_ioctl_bridge::DrmClientCaps::new(),
-            events: Arc::new(narf_lib::sync::IrqSafeSpinLock::new(
+            events: Arc::new(narf_lib::sync::SharedRegistryLock::new(
                 crate::drm::card::DrmEventQueue::with_wait(event_wait.clone()),
             )),
             _event_wait_registration: event_wait.register(),
             event_wait,
-            pending_out_fences: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
+            pending_out_fences: narf_lib::sync::SharedRegistryLock::new(Vec::new()),
             drm_file: crate::drm_file::DrmFileHandle::open(index, index, open_id),
             #[cfg(feature = "intel")]
             _intel_client: intel_client,
@@ -2099,7 +2099,7 @@ pub(crate) fn prime_export_dumb(
 #[derive(Debug)]
 pub struct DriRenderFile {
     index: u32,
-    metadata: Arc<narf_lib::sync::IrqSafeSpinLock<crate::drm_registry::DrmNodeMetadata>>,
+    metadata: Arc<narf_lib::sync::SharedRegistryLock<crate::drm_registry::DrmNodeMetadata>>,
     /// Per-open virtio-gpu resource namespace. Kept even for a non-virtio
     /// card; its dispatcher is selected by the DRM driver's advertised name.
     virtgpu: crate::drm_ioctl_bridge::VirtGpuRenderState,
@@ -3471,12 +3471,14 @@ pub struct IntelGpuCard {
     pub subsystem_vid: u16,
     pub subsystem_did: u16,
     hwconfig:
-        narf_lib::sync::IrqSafeSpinLock<Option<Arc<crate::intel_gpu_hwconfig::HardwareConfig>>>,
-    topology: narf_lib::sync::IrqSafeSpinLock<Option<Arc<crate::intel_gpu_topology::GtTopology>>>,
-    backend: narf_lib::sync::IrqSafeSpinLock<Option<Arc<dyn crate::intel_gpu_user::UserBackend>>>,
+        narf_lib::sync::SharedRegistryLock<Option<Arc<crate::intel_gpu_hwconfig::HardwareConfig>>>,
+    topology:
+        narf_lib::sync::SharedRegistryLock<Option<Arc<crate::intel_gpu_topology::GtTopology>>>,
+    backend:
+        narf_lib::sync::SharedRegistryLock<Option<Arc<dyn crate::intel_gpu_user::UserBackend>>>,
     /// The function's LMEM BAR, mapped write-combining at discrete probe.
-    lmem_bar: narf_lib::sync::IrqSafeSpinLock<Option<narf_bus::MmioRegion>>,
-    vram: narf_lib::sync::IrqSafeSpinLock<Option<Arc<crate::intel_gpu_vram::Vram>>>,
+    lmem_bar: narf_lib::sync::SharedRegistryLock<Option<narf_bus::MmioRegion>>,
+    vram: narf_lib::sync::SharedRegistryLock<Option<Arc<crate::intel_gpu_vram::Vram>>>,
 }
 
 #[cfg(feature = "intel")]
@@ -3494,11 +3496,11 @@ impl IntelGpuCard {
             did,
             subsystem_vid,
             subsystem_did,
-            hwconfig: narf_lib::sync::IrqSafeSpinLock::new(None),
-            topology: narf_lib::sync::IrqSafeSpinLock::new(None),
-            backend: narf_lib::sync::IrqSafeSpinLock::new(None),
-            lmem_bar: narf_lib::sync::IrqSafeSpinLock::new(None),
-            vram: narf_lib::sync::IrqSafeSpinLock::new(None),
+            hwconfig: narf_lib::sync::SharedRegistryLock::new(None),
+            topology: narf_lib::sync::SharedRegistryLock::new(None),
+            backend: narf_lib::sync::SharedRegistryLock::new(None),
+            lmem_bar: narf_lib::sync::SharedRegistryLock::new(None),
+            vram: narf_lib::sync::SharedRegistryLock::new(None),
         }
     }
 

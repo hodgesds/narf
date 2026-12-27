@@ -43,7 +43,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_lib::sysctl::ipv6 as sysctl;
 use narf_scheduler::narf_time::monotonic_ns;
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
@@ -423,8 +423,8 @@ impl Redirect {
 const MAX_REDIRECTORS: usize = 4;
 
 // Lock order: never held together with `ROUTES`.
-static REDIRECTS: IrqSafeSpinLock<ExceptionTable<Vec<Redirect>>> =
-    IrqSafeSpinLock::new(ExceptionTable::new());
+static REDIRECTS: SharedRegistryLock<ExceptionTable<Vec<Redirect>>> =
+    SharedRegistryLock::new(ExceptionTable::new());
 /// Whether `REDIRECTS` holds anything: a lookup takes its lock only then.
 static REDIRECTED: AtomicBool = AtomicBool::new(false);
 

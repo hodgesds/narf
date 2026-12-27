@@ -36,7 +36,7 @@ use narf_bus::pci_events::PciEvent;
 use narf_bus::registry::BusRegistryCap;
 use narf_bus::{BusDevice, BusKind, PcieAddr};
 use narf_capabilities::{Cap, Grant};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_scheduler::workqueue::{self, WorkFn, WorkRef, WorkStruct};
 
 use super::pci_dev::{add_store_attr, device_kobj, errno};
@@ -340,7 +340,7 @@ enum Pending {
     Msi(PcieAddr),
 }
 
-static PENDING: IrqSafeSpinLock<Vec<Pending>> = IrqSafeSpinLock::new(Vec::new());
+static PENDING: SharedRegistryLock<Vec<Pending>> = SharedRegistryLock::new(Vec::new());
 
 /// Held by the one context applying [`PENDING`], so updates land in the
 /// order they were reported.

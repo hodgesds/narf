@@ -96,8 +96,8 @@ impl VmHub {
 pub type Pasid = u16;
 
 /// The PASIDs in use, one bit each (`amdgpu_pasid_alloc`'s IDA, 16 bits).
-static PASIDS: narf_lib::sync::IrqSafeSpinLock<[u64; 1024]> =
-    narf_lib::sync::IrqSafeSpinLock::new([0; 1024]);
+static PASIDS: narf_lib::sync::SharedRegistryLock<[u64; 1024]> =
+    narf_lib::sync::SharedRegistryLock::new([0; 1024]);
 
 /// The last VM fault charged to a PASID, as Linux caches it per VM
 /// (`amdgpu_vm_update_fault_cache`): the faulting address, the hub's
@@ -110,8 +110,8 @@ pub struct FaultInfo {
     pub vmhub: u32,
 }
 
-static FAULTS: narf_lib::sync::IrqSafeSpinLock<alloc::collections::BTreeMap<Pasid, FaultInfo>> =
-    narf_lib::sync::IrqSafeSpinLock::new(alloc::collections::BTreeMap::new());
+static FAULTS: narf_lib::sync::SharedRegistryLock<alloc::collections::BTreeMap<Pasid, FaultInfo>> =
+    narf_lib::sync::SharedRegistryLock::new(alloc::collections::BTreeMap::new());
 
 /// Charge a fault to `pasid` if it is allocated. As Linux, a zero status
 /// (a follow-on fault of the same burst) does not replace a useful one.
@@ -140,8 +140,8 @@ static IH_TRACKING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicB
 /// before release may still sit in the IH ring; reusing the PASID before
 /// they are processed would charge them to its next owner. An empty-ring
 /// pass that started after release is the second increment past the mark.
-static RETIRING: narf_lib::sync::IrqSafeSpinLock<Vec<(Pasid, u64)>> =
-    narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+static RETIRING: narf_lib::sync::SharedRegistryLock<Vec<(Pasid, u64)>> =
+    narf_lib::sync::SharedRegistryLock::new(Vec::new());
 /// An interrupt service drained its ring to empty after reading the write
 /// pointer: every IV written before that read has been attributed.
 pub fn ih_drained() {

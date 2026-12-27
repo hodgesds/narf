@@ -87,7 +87,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use narf_filesystem::killable::killable;
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::amdgpu_uapi as uapi;
 use crate::drm_ioctl_bridge::{copy_in, copy_out};
@@ -175,8 +175,8 @@ pub trait VramTransfer: Send + Sync + core::fmt::Debug {
 /// Each card's engine for moves that must not be CPU copies (a GFX12 DCC
 /// buffer's, `moves_by_engine`), by card index. Unlike the heap it stays
 /// registered while suspend's evict_all runs with the heap withdrawn.
-static TRANSFERS: IrqSafeSpinLock<Vec<(u32, Arc<dyn VramTransfer>)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static TRANSFERS: SharedRegistryLock<Vec<(u32, Arc<dyn VramTransfer>)>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// Let DRM card `card` move buffers through `transfer` (None: no engine)
 /// when its heap has no transfer past the BAR, or while the heap is
@@ -296,7 +296,8 @@ pub trait VramClear: Send + Sync + core::fmt::Debug {
 /// pool carries its own clearer, while visible-VRAM fills come from the
 /// card's registered clearer, if it has one. Stays registered while
 /// suspend's evict_all runs with the heap withdrawn.
-static CLEARERS: IrqSafeSpinLock<Vec<(u32, Arc<dyn VramClear>)>> = IrqSafeSpinLock::new(Vec::new());
+static CLEARERS: SharedRegistryLock<Vec<(u32, Arc<dyn VramClear>)>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// Let DRM card `card` clear visible VRAM through `clearer` (None: no
 /// engine; callers fall back to a CPU zero).
@@ -324,7 +325,7 @@ pub(crate) fn vram_clearer(card: u32) -> Option<Arc<dyn VramClear>> {
 }
 
 /// Each DRM card's client VRAM heap, by card index.
-static HEAPS: IrqSafeSpinLock<Vec<(u32, VramHeap)>> = IrqSafeSpinLock::new(Vec::new());
+static HEAPS: SharedRegistryLock<Vec<(u32, VramHeap)>> = SharedRegistryLock::new(Vec::new());
 
 /// Let clients of DRM card `card` place buffers in `heap`, replacing any
 /// earlier heap. Buffers already created keep their placement.
@@ -374,7 +375,7 @@ fn vram_heap(card: u32) -> Option<VramHeap> {
 /// 0), by card index. Any other card treats the flag as Linux's
 /// pre-GFX12 parts do: no DCC placement, plain copies. Kept across heap
 /// withdrawal (suspend), so evict_all still knows what it moves.
-static DCC_ALIGNMENT: IrqSafeSpinLock<Vec<(u32, u64)>> = IrqSafeSpinLock::new(Vec::new());
+static DCC_ALIGNMENT: SharedRegistryLock<Vec<(u32, u64)>> = SharedRegistryLock::new(Vec::new());
 
 /// Make DRM card `card` a GFX12 card whose GFX12_DCC buffers take VRAM
 /// alignment `alignment` ([`gmc_v12_dcc_alignment`]; None: not GFX12).
@@ -667,7 +668,7 @@ pub(crate) const BO_GPU_READONLY: u64 = 1 << 63;
 #[derive(Debug)]
 pub struct GemObject {
     /// Address leases pin this storage, independently of shared handles.
-    placement: IrqSafeSpinLock<Arc<GemPlacement>>,
+    placement: SharedRegistryLock<Arc<GemPlacement>>,
     /// Rounded allocation size, invariant across moves.
     pub byte_len: u64,
     /// `alignment` as requested, reported back by `GEM_OP`.
@@ -677,7 +678,7 @@ pub struct GemObject {
     pub flags: u64,
     /// `GEM_METADATA`: what a DRI client tells its peer about the buffer,
     /// kept with the buffer so every handle to it sees the same.
-    metadata: IrqSafeSpinLock<Metadata>,
+    metadata: SharedRegistryLock<Metadata>,
     /// The DRM card whose open created it (None outside a card).
     card: Option<u32>,
     /// The reservation and name every PRIME export of it shares, as Linux
@@ -694,7 +695,7 @@ pub struct GemObject {
     /// flight: the old backing must stay allocated until those jobs signal,
     /// or the GPU reads freed memory. Pruned by [`GemObject::prune_retired`]
     /// once the reservation has no outstanding fences.
-    retired: IrqSafeSpinLock<Vec<Arc<GemPlacement>>>,
+    retired: SharedRegistryLock<Vec<Arc<GemPlacement>>>,
     /// monotonic_ns before which a lookup does not try to move the buffer
     /// again (0: no such time): set when a move was refused at publication.
     retry_ns: AtomicU64,
@@ -1732,7 +1733,8 @@ fn replaced_by_cpu(replaced: &mut Arc<GemPlacement>) {
 }
 
 /// VRAM that an engine still wipes for its release, by card.
-static WIPES: IrqSafeSpinLock<Vec<(u32, Weak<dyn Send + Sync>)>> = IrqSafeSpinLock::new(Vec::new());
+static WIPES: SharedRegistryLock<Vec<(u32, Weak<dyn Send + Sync>)>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// `amdgpu_bo_release_notify`, and `amdgpu_move_blit` for the VRAM that a
 /// buffer leaves: the card's engine zeroes the range, which goes back to its
@@ -1800,26 +1802,27 @@ impl Drop for GemPlacement {
 /// One open's GEM handles, and the open's identity for accounting.
 #[derive(Debug)]
 struct GemTable {
-    handles: IrqSafeSpinLock<BTreeMap<u32, Arc<GemObject>>>,
+    handles: SharedRegistryLock<BTreeMap<u32, Arc<GemObject>>>,
     client: accounting::Client,
 }
 impl core::ops::Deref for GemTable {
-    type Target = IrqSafeSpinLock<BTreeMap<u32, Arc<GemObject>>>;
+    type Target = SharedRegistryLock<BTreeMap<u32, Arc<GemObject>>>;
     fn deref(&self) -> &Self::Target {
         &self.handles
     }
 }
-static GEM_TABLES: IrqSafeSpinLock<Vec<(u32, Weak<GemTable>)>> = IrqSafeSpinLock::new(Vec::new());
+static GEM_TABLES: SharedRegistryLock<Vec<(u32, Weak<GemTable>)>> =
+    SharedRegistryLock::new(Vec::new());
 
 // DRM registration is append-only. One permanent cell per card makes a
 // quarantined reset exclude only that device, including after 16 cards.
 // The publication lock makes every concurrent lookup share one gate.
-static PLACEMENT_STATES: IrqSafeSpinLock<Vec<(u32, &'static PlacementState)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static PLACEMENT_STATES: SharedRegistryLock<Vec<(u32, &'static PlacementState)>> =
+    SharedRegistryLock::new(Vec::new());
 static NEXT_PLACEMENT_WAITER: AtomicU64 = AtomicU64::new(1);
 
 struct PlacementState {
-    gate: narf_lib::mutex::Mutex<()>,
+    gate: narf_lib::mutex::SharedMutex<()>,
     ready: narf_lib::readiness::Readiness,
 }
 impl PlacementState {
@@ -1844,7 +1847,7 @@ fn placement_state(card: u32) -> Result<&'static PlacementState, FsError> {
     cell.try_reserve_exact(1)
         .map_err(|_| FsError::OutOfMemory)?;
     cell.push(PlacementState {
-        gate: narf_lib::mutex::Mutex::new(()),
+        gate: narf_lib::mutex::SharedMutex::new(()),
         ready: narf_lib::readiness::Readiness::new(0),
     });
     let state = &alloc::boxed::Box::leak(cell.into_boxed_slice())[0];
@@ -1881,7 +1884,7 @@ impl Drop for PlacementLossWaiter {
 #[derive(Debug)]
 pub(crate) struct PlacementGuard {
     card: u32,
-    _held: narf_lib::mutex::MutexGuard<'static, ()>,
+    _held: narf_lib::mutex::SharedMutexGuard<'static, ()>,
 }
 impl PlacementGuard {
     pub(crate) fn card(&self) -> u32 {
@@ -1951,11 +1954,11 @@ pub(crate) fn try_placement_live(card: u32) -> Result<Option<PlacementGuard>, Fs
 /// Every live buffer created on each card, whatever holds it (a handle, a
 /// framebuffer, a CPU mapping, a PRIME export): TTM's view of the device's
 /// buffers, which its LRU walk evicts from.
-static CARD_OBJECTS: IrqSafeSpinLock<Vec<(u32, Weak<GemObject>)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static CARD_OBJECTS: SharedRegistryLock<Vec<(u32, Weak<GemObject>)>> =
+    SharedRegistryLock::new(Vec::new());
 /// The cards whose evictions walk every live buffer (`CARD_OBJECTS`) rather
 /// than the opens' handle tables.
-static LRU_CARDS: IrqSafeSpinLock<Vec<u32>> = IrqSafeSpinLock::new(Vec::new());
+static LRU_CARDS: SharedRegistryLock<Vec<u32>> = SharedRegistryLock::new(Vec::new());
 
 /// Make DRM card `card`'s evictions (suspend's `evict_all`, pressure's
 /// `evict_visible_locked` and `reclaim_vram_locked`) walk every live buffer of the card,
@@ -2534,7 +2537,7 @@ async fn relocate_for_scanout(
 /// Per-open GEM state. One of these per `/dev/dri/*` open on an amdgpu card.
 #[derive(Debug)]
 pub struct GemState {
-    objects: IrqSafeSpinLock<Option<Arc<GemTable>>>,
+    objects: SharedRegistryLock<Option<Arc<GemTable>>>,
     next_handle: AtomicU32,
     /// The DRM card whose VRAM heap this open may place buffers in.
     card: Option<u32>,
@@ -2571,7 +2574,7 @@ impl GemState {
     /// An open with no VRAM heap: every buffer is system memory.
     pub const fn new() -> Self {
         GemState {
-            objects: IrqSafeSpinLock::new(None),
+            objects: SharedRegistryLock::new(None),
             next_handle: AtomicU32::new(HANDLE_BASE),
             card: None,
         }
@@ -2581,7 +2584,7 @@ impl GemState {
     /// one is registered.
     pub const fn for_card(index: u32) -> Self {
         GemState {
-            objects: IrqSafeSpinLock::new(None),
+            objects: SharedRegistryLock::new(None),
             next_handle: AtomicU32::new(HANDLE_BASE),
             card: Some(index),
         }
@@ -2687,7 +2690,7 @@ impl GemState {
         let first = frames[0];
         let gtt = u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT);
         self.insert(GemObject {
-            placement: IrqSafeSpinLock::new(Arc::new(
+            placement: SharedRegistryLock::new(Arc::new(
                 GemPlacement {
                     phys: first,
                     gpu: first,
@@ -2708,12 +2711,12 @@ impl GemState {
             preferred_domains: AtomicU64::new(gtt),
             allowed_domains: AtomicU64::new(gtt),
             flags: 0,
-            metadata: IrqSafeSpinLock::new(Metadata::default()),
+            metadata: SharedRegistryLock::new(Metadata::default()),
             card: self.card,
             dma_buf,
             pin_count: AtomicU32::new(0),
             leases: AtomicU64::new(0),
-            retired: IrqSafeSpinLock::new(Vec::new()),
+            retired: SharedRegistryLock::new(Vec::new()),
             retry_ns: AtomicU64::new(0),
             last_used_ns: AtomicU64::new(narf_time::monotonic_ns()),
             clear: None,
@@ -2725,7 +2728,7 @@ impl GemState {
         let mut table = self.objects.lock();
         Arc::clone(table.get_or_insert_with(|| {
             let table = Arc::new(GemTable {
-                handles: IrqSafeSpinLock::new(BTreeMap::new()),
+                handles: SharedRegistryLock::new(BTreeMap::new()),
                 client: accounting::Client::new(),
             });
             if let Some(card) = self.card {
@@ -2880,7 +2883,7 @@ impl GemState {
         let flags = (DUMB_CREATE_FLAGS | u64::from(uapi::AMDGPU_GEM_CREATE_VRAM_WIPE_ON_RELEASE))
             & !u64::from(uapi::AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED);
         let mut object = GemObject {
-            placement: IrqSafeSpinLock::new(Arc::new(GemPlacement {
+            placement: SharedRegistryLock::new(Arc::new(GemPlacement {
                 phys: map.phys.raw(),
                 gpu,
                 system: false,
@@ -2896,12 +2899,12 @@ impl GemState {
             preferred_domains: AtomicU64::new(DUMB_DOMAIN),
             allowed_domains: AtomicU64::new(initial_allowed_domains(DUMB_DOMAIN, flags)),
             flags,
-            metadata: IrqSafeSpinLock::new(Metadata::default()),
+            metadata: SharedRegistryLock::new(Metadata::default()),
             card: self.card,
             dma_buf: Arc::new(narf_filesystem::dma_buf::DmaBufObject::default()),
             pin_count: AtomicU32::new(0),
             leases: AtomicU64::new(0),
-            retired: IrqSafeSpinLock::new(Vec::new()),
+            retired: SharedRegistryLock::new(Vec::new()),
             retry_ns: AtomicU64::new(0),
             last_used_ns: AtomicU64::new(narf_time::monotonic_ns()),
             clear: None,
@@ -2925,18 +2928,18 @@ impl GemState {
             return Err(FsError::InvalidData);
         }
         let object = GemObject {
-            placement: IrqSafeSpinLock::new(Arc::new(GemPlacement::new_system(bytes)?)),
+            placement: SharedRegistryLock::new(Arc::new(GemPlacement::new_system(bytes)?)),
             byte_len: bytes,
             alignment: PAGE_SIZE,
             preferred_domains: AtomicU64::new(u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT)),
             allowed_domains: AtomicU64::new(u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT)),
             flags: 0,
-            metadata: IrqSafeSpinLock::new(Metadata::default()),
+            metadata: SharedRegistryLock::new(Metadata::default()),
             card: self.card,
             dma_buf: Arc::new(narf_filesystem::dma_buf::DmaBufObject::default()),
             pin_count: AtomicU32::new(0),
             leases: AtomicU64::new(0),
-            retired: IrqSafeSpinLock::new(Vec::new()),
+            retired: SharedRegistryLock::new(Vec::new()),
             retry_ns: AtomicU64::new(0),
             last_used_ns: AtomicU64::new(narf_time::monotonic_ns()),
             clear: None,
@@ -3168,18 +3171,18 @@ impl CreateRequest {
     /// The buffer over `placement`.
     fn object(&self, card: Option<u32>, placement: GemPlacement) -> GemObject {
         GemObject {
-            placement: IrqSafeSpinLock::new(Arc::new(placement)),
+            placement: SharedRegistryLock::new(Arc::new(placement)),
             byte_len: self.byte_len,
             alignment: self.alignment,
             preferred_domains: AtomicU64::new(self.domains),
             allowed_domains: AtomicU64::new(initial_allowed_domains(self.domains, self.flags)),
             flags: self.flags,
-            metadata: IrqSafeSpinLock::new(Metadata::default()),
+            metadata: SharedRegistryLock::new(Metadata::default()),
             card,
             dma_buf: Arc::new(narf_filesystem::dma_buf::DmaBufObject::default()),
             pin_count: AtomicU32::new(0),
             leases: AtomicU64::new(0),
-            retired: IrqSafeSpinLock::new(Vec::new()),
+            retired: SharedRegistryLock::new(Vec::new()),
             retry_ns: AtomicU64::new(0),
             last_used_ns: AtomicU64::new(narf_time::monotonic_ns()),
             clear: None,
@@ -3448,7 +3451,7 @@ fn userptr(state: &GemState, arg: usize) -> Result<u64, FsError> {
     let first = pins[0].phys().raw();
     let gtt = u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT);
     let object = GemObject {
-        placement: IrqSafeSpinLock::new(Arc::new(
+        placement: SharedRegistryLock::new(Arc::new(
             GemPlacement {
                 phys: first,
                 gpu: first,
@@ -3470,12 +3473,12 @@ fn userptr(state: &GemState, arg: usize) -> Result<u64, FsError> {
         } else {
             0
         },
-        metadata: IrqSafeSpinLock::new(Metadata::default()),
+        metadata: SharedRegistryLock::new(Metadata::default()),
         card: state.card,
         dma_buf: Arc::new(narf_filesystem::dma_buf::DmaBufObject::default()),
         pin_count: AtomicU32::new(0),
         leases: AtomicU64::new(0),
-        retired: IrqSafeSpinLock::new(Vec::new()),
+        retired: SharedRegistryLock::new(Vec::new()),
         retry_ns: AtomicU64::new(0),
         last_used_ns: AtomicU64::new(narf_time::monotonic_ns()),
         clear: None,
@@ -3715,8 +3718,8 @@ mod placement_liveness_tests;
 
 /// Test probe run where a synchronous relocation copies a buffer's bytes.
 #[cfg(feature = "kernel-test")]
-pub(crate) static RELOCATE_COPY_HOOK: IrqSafeSpinLock<Option<Arc<dyn Fn() + Send + Sync>>> =
-    IrqSafeSpinLock::new(None);
+pub(crate) static RELOCATE_COPY_HOOK: SharedRegistryLock<Option<Arc<dyn Fn() + Send + Sync>>> =
+    SharedRegistryLock::new(None);
 #[cfg(feature = "kernel-test")]
 fn relocate_copy_hook() {
     let hook = RELOCATE_COPY_HOOK.lock().clone();

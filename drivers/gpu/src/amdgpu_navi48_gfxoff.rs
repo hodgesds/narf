@@ -7,7 +7,7 @@
 use crate::amdgpu_navi22_gfxoff::{Control, Controller};
 pub use crate::amdgpu_navi22_gfxoff::{Error, Status};
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use narf_lib::mutex::Mutex;
+use narf_lib::mutex::SharedMutex;
 // 0: known powered, controller disabled; 1: active; 2: uncertain/transition.
 static MODE: AtomicU8 = AtomicU8::new(0);
 static EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -16,7 +16,7 @@ struct State {
     epoch: u64,
     controller: Controller,
 }
-static STATE: Mutex<State> = Mutex::new(State {
+static STATE: SharedMutex<State> = SharedMutex::new(State {
     epoch: 0,
     controller: Controller::new(),
 });

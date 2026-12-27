@@ -16,7 +16,7 @@ use core::{
     pin::Pin,
     task::{Context, Poll, Waker},
 };
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_time::Deadline;
 
 pub const SLOTS: usize = 16;
@@ -724,7 +724,7 @@ impl Table {
 /// Resolves when the target's version moves past `seen`. Dropping it (for
 /// example on watchdog expiry) removes its waker.
 struct Change<'a> {
-    table: &'a IrqSafeSpinLock<Table>,
+    table: &'a SharedRegistryLock<Table>,
     target: Target,
     seen: u64,
     id: u64,
@@ -751,7 +751,7 @@ impl Drop for Change<'_> {
 /// during the check is never lost; a watchdog bounds every sleep. Faults,
 /// staleness and terminal errors are reported instead of waiting further.
 pub async fn wait_in<T>(
-    table: &IrqSafeSpinLock<Table>,
+    table: &SharedRegistryLock<Table>,
     handle: Handle,
     deadline: Deadline,
     mut check: impl FnMut() -> Option<T>,
@@ -810,7 +810,7 @@ pub async fn wait_in<T>(
 /// moves past the version returned by an earlier call, or `deadline` passes.
 /// Returns the new version; the first call should pass `None`.
 pub async fn wait_display_in(
-    table: &IrqSafeSpinLock<Table>,
+    table: &SharedRegistryLock<Table>,
     mask: u32,
     since: Option<u64>,
     deadline: Deadline,
@@ -843,7 +843,7 @@ pub async fn wait_display_in(
 }
 
 /// The single native Navi48's delivery table.
-pub(crate) static TABLE: IrqSafeSpinLock<Table> = IrqSafeSpinLock::new(Table::new());
+pub(crate) static TABLE: SharedRegistryLock<Table> = SharedRegistryLock::new(Table::new());
 
 pub fn register(owner: Owner) -> Result<Handle, RegisterError> {
     TABLE.lock().register(owner)
@@ -885,7 +885,7 @@ pub const HOTPLUG_MIN_MS: u64 = 50;
 /// `since`. A terminal interrupt error degrades to the plain period, so a
 /// polling consumer keeps working. Returns whether an event woke it.
 pub async fn wait_hotplug_in(
-    table: &IrqSafeSpinLock<Table>,
+    table: &SharedRegistryLock<Table>,
     since: &mut Option<u64>,
     period_ms: u64,
 ) -> bool {

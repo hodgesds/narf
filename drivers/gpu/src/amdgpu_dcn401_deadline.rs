@@ -506,8 +506,8 @@ type PstateAdmitted = (
     alloc::vec::Vec<dml::Mode>,
     alloc::vec::Vec<dml::Plan>,
 );
-static PSTATE_ADMITTED: narf_lib::sync::IrqSafeSpinLock<Option<PstateAdmitted>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static PSTATE_ADMITTED: narf_lib::sync::SharedRegistryLock<Option<PstateAdmitted>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 /// [`dml::Plan::readmits`], remembering the last P-state configuration's
 /// search: every flip binds the running plan again, and the P-state search
 /// runs mode support once per candidate and level. The search is a pure

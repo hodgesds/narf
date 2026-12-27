@@ -18,7 +18,7 @@ use narf_block::dm::{EventSink, Limits, Table, TableError, SECTOR};
 use narf_block::registry::{BlockCaps, BlockDeviceSync, BlockIoError, HeldBack};
 use narf_block::BlockTopology;
 use narf_lib::readiness::WaitQueue;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::FsError;
 
@@ -56,9 +56,9 @@ struct State {
 pub(super) struct LiveDevice {
     /// The device itself, for what outlives a borrow of it.
     this: Weak<LiveDevice>,
-    state: IrqSafeSpinLock<State>,
+    state: SharedRegistryLock<State>,
     /// `dm-<minor>`, once it is registered.
-    name: IrqSafeSpinLock<Option<&'static str>>,
+    name: SharedRegistryLock<Option<&'static str>>,
     removed: AtomicBool,
     /// Woken when I/O may enter again and when the last request leaves a
     /// suspended device (`md->wait`).
@@ -182,8 +182,8 @@ impl LiveDevice {
     pub(super) fn new() -> Arc<Self> {
         Arc::new_cyclic(|this| Self {
             this: this.clone(),
-            state: IrqSafeSpinLock::new(State::default()),
-            name: IrqSafeSpinLock::new(None),
+            state: SharedRegistryLock::new(State::default()),
+            name: SharedRegistryLock::new(None),
             removed: AtomicBool::new(false),
             gate: WaitQueue::new(),
             event_nr: AtomicU32::new(0),

@@ -51,7 +51,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::pkt::ip_checksum;
 
@@ -338,7 +338,7 @@ impl Fqdir {
     }
 }
 
-static FQDIRS: IrqSafeSpinLock<BTreeMap<u64, Fqdir>> = IrqSafeSpinLock::new(BTreeMap::new());
+static FQDIRS: SharedRegistryLock<BTreeMap<u64, Fqdir>> = SharedRegistryLock::new(BTreeMap::new());
 /// Live queues across all namespaces (diagnostic).
 static QUEUE_COUNT: AtomicUsize = AtomicUsize::new(0);
 

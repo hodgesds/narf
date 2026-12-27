@@ -13,7 +13,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::iface;
 use crate::ipvlan::{
@@ -33,7 +33,7 @@ const IP_B: [u8; 4] = [192, 0, 2, 2];
 const IP_OUTSIDE: [u8; 4] = [192, 0, 2, 99];
 const IP_FAR: [u8; 4] = [198, 51, 100, 7];
 
-static WIRE: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
+static WIRE: SharedRegistryLock<Vec<Vec<u8>>> = SharedRegistryLock::new(Vec::new());
 
 fn capture(_cookie: u64, frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
     WIRE.lock().push(frame.to_vec());

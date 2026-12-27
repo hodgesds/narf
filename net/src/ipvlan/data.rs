@@ -15,7 +15,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_scheduler::workqueue::{self, WorkFn, WorkRef, WorkStruct};
 
 use super::{
@@ -86,12 +86,13 @@ pub(super) struct Port {
     pub(super) dev: DevUid,
     /// The kernel's own name of the lower device.
     pub(super) dev_name: String,
-    pub(super) state: IrqSafeSpinLock<PortState>,
+    pub(super) state: SharedRegistryLock<PortState>,
     /// `backlog`: groups and broadcasts, of either direction.
-    backlog: IrqSafeSpinLock<VecDeque<Queued>>,
+    backlog: SharedRegistryLock<VecDeque<Queued>>,
 }
 
-static PORTS: IrqSafeSpinLock<BTreeMap<DevUid, Arc<Port>>> = IrqSafeSpinLock::new(BTreeMap::new());
+static PORTS: SharedRegistryLock<BTreeMap<DevUid, Arc<Port>>> =
+    SharedRegistryLock::new(BTreeMap::new());
 static NR_PORTS: AtomicUsize = AtomicUsize::new(0);
 
 /// `ipvlan_port_get_rcu`.
@@ -112,13 +113,13 @@ pub(super) fn port_create(lower: &NetIfaceSnapshot) -> Result<Arc<Port>, i32> {
     let port = Arc::new(Port {
         dev: lower.uid,
         dev_name: lower.name.clone(),
-        state: IrqSafeSpinLock::new(PortState {
+        state: SharedRegistryLock::new(PortState {
             mode: IPVLAN_MODE_L3,
             flags: 0,
             dev_id_start: 1,
             slaves: Vec::new(),
         }),
-        backlog: IrqSafeSpinLock::new(VecDeque::new()),
+        backlog: SharedRegistryLock::new(VecDeque::new()),
     });
     let mut ports = PORTS.lock();
     ports.insert(lower.uid, port.clone());

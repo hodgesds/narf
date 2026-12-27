@@ -45,7 +45,7 @@ use narf_lib::errno::{
     EAGAIN, EBUSY, EDOM, EFAULT, EINVAL, EIO, EMSGSIZE, ENODEV, ENOMEM, ENOSYS, EPERM,
 };
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::scsi_ioctl::{
     masked_status, refused, scsi_ioctl, zeroed, Answer, SgIoHdr, UserPieces, DRIVER_SENSE,
@@ -189,7 +189,7 @@ struct SgFile {
     node: Arc<SgNode>,
     /// Opened with `O_RDWR`.
     read_write: bool,
-    state: IrqSafeSpinLock<FileState>,
+    state: SharedRegistryLock<FileState>,
     readiness: Readiness,
 }
 
@@ -868,16 +868,16 @@ struct OpenState {
 struct SgNode {
     minor: u32,
     device: Arc<ScsiDevice>,
-    open: IrqSafeSpinLock<OpenState>,
-    jobs: IrqSafeSpinLock<Jobs>,
-    meta: IrqSafeSpinLock<NodeMeta>,
+    open: SharedRegistryLock<OpenState>,
+    jobs: SharedRegistryLock<Jobs>,
+    meta: SharedRegistryLock<NodeMeta>,
     /// Its class device, once it is there.
-    kobject: IrqSafeSpinLock<Option<Arc<Kobject>>>,
+    kobject: SharedRegistryLock<Option<Arc<Kobject>>>,
 }
 
 /// `sg_index_idr`. A minor is free again once its device is gone and nobody
 /// has it open any more.
-static NODES: IrqSafeSpinLock<Vec<Arc<SgNode>>> = IrqSafeSpinLock::new(Vec::new());
+static NODES: SharedRegistryLock<Vec<Arc<SgNode>>> = SharedRegistryLock::new(Vec::new());
 
 /// Carry out what is queued for a device, in a task of its own: a command may
 /// take minutes, and the drivers let other tasks run while they wait only
@@ -949,7 +949,7 @@ impl SgNode {
         let file = Arc::new(SgFile {
             node: self.clone(),
             read_write: flags & O_ACCMODE == O_RDWR,
-            state: IrqSafeSpinLock::new(FileState {
+            state: SharedRegistryLock::new(FileState {
                 requests: Vec::new(),
                 next_id: 0,
                 timeout: 60 * 100,
@@ -1329,23 +1329,23 @@ fn attach(device: &Arc<ScsiDevice>) {
         let node = Arc::new(SgNode {
             minor,
             device: device.clone(),
-            open: IrqSafeSpinLock::new(OpenState {
+            open: SharedRegistryLock::new(OpenState {
                 files: Vec::new(),
                 exclusive: false,
                 detached: false,
             }),
-            jobs: IrqSafeSpinLock::new(Jobs {
+            jobs: SharedRegistryLock::new(Jobs {
                 queue: VecDeque::new(),
                 running: false,
             }),
             // `devtmpfs` makes it `root:root 0600`.
-            meta: IrqSafeSpinLock::new(NodeMeta {
+            meta: SharedRegistryLock::new(NodeMeta {
                 uid: 0,
                 gid: 0,
                 perms: 0o600,
                 access_acl: None,
             }),
-            kobject: IrqSafeSpinLock::new(None),
+            kobject: SharedRegistryLock::new(None),
         });
         nodes.push(node.clone());
         node

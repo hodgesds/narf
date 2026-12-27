@@ -16,7 +16,7 @@ use core::future::Future;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::Poll;
 use narf_lib::readiness::WaitQueue;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::vt::{active_vt, kd_mode, KD_TEXT, VT_EVENT_BLANK, VT_EVENT_UNBLANK};
 
@@ -37,7 +37,7 @@ struct State {
     deadline: Option<u64>,
 }
 
-static STATE: IrqSafeSpinLock<State> = IrqSafeSpinLock::new(State {
+static STATE: SharedRegistryLock<State> = SharedRegistryLock::new(State {
     interval: 0,
     blanked: 0,
     graphics: false,

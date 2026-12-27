@@ -27,7 +27,7 @@ use alloc::string::String;
 use core::fmt::Write as _;
 
 use narf_graphics_driver::generic::GenericFb;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::drm::card::{
     Card, Connector, ConnectorStatus, ConnectorType, Crtc, Encoder, EncoderType, NativeOutput,
@@ -69,7 +69,7 @@ struct State {
     card: Option<u32>,
 }
 
-static STATE: IrqSafeSpinLock<State> = IrqSafeSpinLock::new(State {
+static STATE: SharedRegistryLock<State> = SharedRegistryLock::new(State {
     boot: None,
     claimed: false,
     card: None,

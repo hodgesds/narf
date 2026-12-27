@@ -26,7 +26,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat};
 
@@ -183,8 +183,8 @@ type Refresh = fn();
 
 pub(super) struct DirNode {
     ino: u64,
-    entries: IrqSafeSpinLock<Vec<(String, Node)>>,
-    refresh: IrqSafeSpinLock<Vec<(&'static str, Refresh)>>,
+    entries: SharedRegistryLock<Vec<(String, Node)>>,
+    refresh: SharedRegistryLock<Vec<(&'static str, Refresh)>>,
 }
 
 #[derive(Clone)]
@@ -218,8 +218,8 @@ impl DirNode {
     pub(super) fn new(ino: u64) -> Self {
         Self {
             ino,
-            entries: IrqSafeSpinLock::new(Vec::new()),
-            refresh: IrqSafeSpinLock::new(Vec::new()),
+            entries: SharedRegistryLock::new(Vec::new()),
+            refresh: SharedRegistryLock::new(Vec::new()),
         }
     }
 
@@ -259,7 +259,7 @@ fn valid_name(name: &str) -> bool {
 }
 
 /// The tree under `/sys/kernel/debug` (beside the fixed `sched/`).
-static ROOT: IrqSafeSpinLock<Option<Arc<DirNode>>> = IrqSafeSpinLock::new(None);
+static ROOT: SharedRegistryLock<Option<Arc<DirNode>>> = SharedRegistryLock::new(None);
 
 pub(super) fn root_node() -> Arc<DirNode> {
     ROOT.lock()
@@ -485,7 +485,7 @@ impl DirOps for TreeDir {
         match self.0.get(name)? {
             Node::File(file) => Some(Arc::new(OpenFile {
                 node: file,
-                text: IrqSafeSpinLock::new(None),
+                text: SharedRegistryLock::new(None),
             })),
             Node::Symlink(link) => Some(Arc::new(LinkFile(link))),
             Node::Dir(_) | Node::Mounted(_) => None,
@@ -517,7 +517,7 @@ impl DirOps for TreeDir {
 /// offset 0 made, so reading on continues the same text (`seq_read`).
 struct OpenFile {
     node: Arc<FileNode>,
-    text: IrqSafeSpinLock<Option<Arc<String>>>,
+    text: SharedRegistryLock<Option<Arc<String>>>,
 }
 
 impl OpenFile {

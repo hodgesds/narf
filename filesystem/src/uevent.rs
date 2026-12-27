@@ -34,7 +34,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 // ── Poller wake hook ──────────────────────────────────────────────────
 //
@@ -305,7 +305,7 @@ impl Ring {
     }
 }
 
-static UEVENT_RING: IrqSafeSpinLock<Ring> = IrqSafeSpinLock::new(Ring::new());
+static UEVENT_RING: SharedRegistryLock<Ring> = SharedRegistryLock::new(Ring::new());
 
 // ── Readers of several namespaces ─────────────────────────────────────
 
@@ -341,7 +341,7 @@ const HEARD_AT_FIRST: usize = 2 * UEVENT_RING_N;
 struct Hearing {
     ear: Arc<dyn UeventEar>,
     /// Taken under the ring's lock or alone.
-    queue: IrqSafeSpinLock<HeardQueue>,
+    queue: SharedRegistryLock<HeardQueue>,
 }
 
 impl Hearing {
@@ -656,7 +656,7 @@ impl UeventReader {
                 queue.congested = true;
                 queue.overrun = true;
             }
-            let queue = IrqSafeSpinLock::new(queue);
+            let queue = SharedRegistryLock::new(queue);
             let hearing = Arc::new(Hearing { ear, queue });
             ring.hearers.push(Arc::downgrade(&hearing));
             self.hearing = Some(hearing);

@@ -54,7 +54,7 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 // ── _WDG descriptor format ─────────────────────────────────────────
 
@@ -313,8 +313,8 @@ pub struct WmiEvent {
 
 /// All WMI GUIDs enumerated from every `PNP0C14` device in the
 /// namespace. Populated by `enumerate_guids()`.
-static WMI_GUIDS: IrqSafeSpinLock<crate::shared::SharedVec<WmiGuid>> =
-    IrqSafeSpinLock::new(crate::shared::SharedVec::new_in(narf_memory::SharedAlloc));
+static WMI_GUIDS: SharedRegistryLock<crate::shared::SharedVec<WmiGuid>> =
+    SharedRegistryLock::new(crate::shared::SharedVec::new_in(narf_memory::SharedAlloc));
 
 // ── Event-handler registry (GUID → handler dispatcher) ────────────
 
@@ -328,8 +328,8 @@ struct WmiRegistration {
     handler: WmiEventHandler,
 }
 
-static WMI_HANDLERS: IrqSafeSpinLock<crate::shared::SharedVec<WmiRegistration>> =
-    IrqSafeSpinLock::new(crate::shared::SharedVec::new_in(narf_memory::SharedAlloc));
+static WMI_HANDLERS: SharedRegistryLock<crate::shared::SharedVec<WmiRegistration>> =
+    SharedRegistryLock::new(crate::shared::SharedVec::new_in(narf_memory::SharedAlloc));
 
 // ── Public API ─────────────────────────────────────────────────────
 
@@ -624,8 +624,8 @@ struct LegacyRegistration {
     handler: fn(u64),
 }
 
-static LEGACY_HANDLERS: IrqSafeSpinLock<crate::shared::SharedVec<LegacyRegistration>> =
-    IrqSafeSpinLock::new(crate::shared::SharedVec::new_in(narf_memory::SharedAlloc));
+static LEGACY_HANDLERS: SharedRegistryLock<crate::shared::SharedVec<LegacyRegistration>> =
+    SharedRegistryLock::new(crate::shared::SharedVec::new_in(narf_memory::SharedAlloc));
 
 // ── Test helpers ───────────────────────────────────────────────────
 

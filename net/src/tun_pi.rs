@@ -321,7 +321,7 @@ mod kernel_smoke {
     fn smoke_tun_link_messages_and_carrier() -> TestResult {
         use crate::netlink_route::{RTM_DELLINK, RTM_NEWLINK};
         const NAME: &str = "tunlink-msg0";
-        static SEEN: IrqSafeSpinLock<Vec<(u64, u16)>> = IrqSafeSpinLock::new(Vec::new());
+        static SEEN: SharedRegistryLock<Vec<(u64, u16)>> = SharedRegistryLock::new(Vec::new());
         fn sink(net_ns_id: u64, _group_mask: u32, message: &[u8]) {
             // Only this device's messages.
             if message.windows(NAME.len()).any(|w| w == NAME.as_bytes()) {
@@ -395,7 +395,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::{iface, netlink_route};
 
@@ -465,7 +465,7 @@ struct TunDev {
     queue: Vec<Vec<u8>>,
 }
 
-static DEVS: IrqSafeSpinLock<Vec<TunDev>> = IrqSafeSpinLock::new(Vec::new());
+static DEVS: SharedRegistryLock<Vec<TunDev>> = SharedRegistryLock::new(Vec::new());
 static NR_DEVS: AtomicUsize = AtomicUsize::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 

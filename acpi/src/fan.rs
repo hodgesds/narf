@@ -197,11 +197,11 @@ pub enum FanRuntimeError {
 // ── Registry ───────────────────────────────────────────────────────
 
 use alloc::sync::Arc;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// Globally-registered fans. Power / thermal subsystems iterate
 /// this list to find every fan on the system.
-static FANS: IrqSafeSpinLock<Vec<Arc<dyn Fan>>> = IrqSafeSpinLock::new(Vec::new());
+static FANS: SharedRegistryLock<Vec<Arc<dyn Fan>>> = SharedRegistryLock::new(Vec::new());
 
 /// Register a `Fan` implementation against the global registry.
 /// Idempotent on `name` — re-registering replaces the prior entry.

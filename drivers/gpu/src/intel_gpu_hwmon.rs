@@ -16,7 +16,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use narf_filesystem::sysfs::{
     class_device_register, class_register, kobject_add_attr, kobject_add_writable_attr,
 };
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::{intel_gpu_aux::MmioWindow, intel_gpu_gt::GtPlatform};
 
@@ -150,7 +150,7 @@ pub(crate) struct Monitor {
     platform: GtPlatform,
     bar_len: u64,
     admission: AtomicU64,
-    state: IrqSafeSpinLock<State>,
+    state: SharedRegistryLock<State>,
     power: power::Power,
     bmg_power: bmg_power::Power,
     card_power: bmg_power::Power,
@@ -165,7 +165,7 @@ impl Monitor {
             platform,
             bar_len,
             admission: AtomicU64::new(0),
-            state: IrqSafeSpinLock::new(State {
+            state: SharedRegistryLock::new(State {
                 epoch: 0,
                 sampled: None,
                 reading: None,

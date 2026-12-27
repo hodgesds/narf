@@ -32,8 +32,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicUsize, Ordering};
-
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// Thread ids of a thread group, for `/proc/<pid>/task/`.
 ///
@@ -1817,8 +1816,8 @@ impl core::fmt::Debug for ProcNode {
     }
 }
 
-pub(crate) static REGISTRY: IrqSafeSpinLock<Option<BTreeMap<String, ProcNode>>> =
-    IrqSafeSpinLock::new(None);
+pub(crate) static REGISTRY: SharedRegistryLock<Option<BTreeMap<String, ProcNode>>> =
+    SharedRegistryLock::new(None);
 
 /// Register a procfs file at `path` (relative to `/proc`, e.g.
 /// `"net/tcp"` not `"/proc/net/tcp"`). Intermediate directories
@@ -2222,11 +2221,11 @@ struct ProcPidFile {
     /// probe — and stress-ng --madvise, which rereads /proc/self/smaps on
     /// every MADV_FREE advice roll (~500 reads per bogo-op), turned procfs
     /// rendering into the entire benchmark.
-    rendered: narf_lib::sync::IrqSafeSpinLock<Option<String>>,
+    rendered: narf_lib::sync::SharedRegistryLock<Option<String>>,
     /// The in-progress `maps` pass, rendered incrementally: see
     /// [`MapsPass`]. Only the maps field uses it; the other fields keep
     /// the whole-body `rendered` cache above.
-    maps_pass: narf_lib::sync::IrqSafeSpinLock<Option<MapsPass>>,
+    maps_pass: narf_lib::sync::SharedRegistryLock<Option<MapsPass>>,
     /// For the files that show memory.
     mm: task_ops::BoundMm,
 }
@@ -2404,8 +2403,8 @@ impl ProcPidFile {
             thread,
             field,
             ino,
-            rendered: narf_lib::sync::IrqSafeSpinLock::new(None),
-            maps_pass: narf_lib::sync::IrqSafeSpinLock::new(None),
+            rendered: narf_lib::sync::SharedRegistryLock::new(None),
+            maps_pass: narf_lib::sync::SharedRegistryLock::new(None),
             mm: task_ops::BoundMm::new(),
         }
     }

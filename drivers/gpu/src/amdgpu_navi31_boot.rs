@@ -279,7 +279,7 @@ fn thermal_event(iv: ih::Iv) -> crate::amdgpu_ih7::Event {
 /// task; the outcomes defer to the power module's own tasks, never
 /// powering off from an IH call frame.
 fn spawn_thermal(monitor: power::thermal::Monitor, subscriptions: Vec<ih::Subscription>) {
-    let monitor = alloc::sync::Arc::new(narf_lib::mutex::Mutex::new(monitor));
+    let monitor = alloc::sync::Arc::new(narf_lib::mutex::SharedMutex::new(monitor));
     for mut subscription in subscriptions {
         let monitor = monitor.clone();
         narf_scheduler::spawn(async move {

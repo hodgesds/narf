@@ -7,7 +7,7 @@ use crate::amdgpu_info_navi22::{Firmware, Version};
 use crate::amdgpu_uapi as u;
 use alloc::vec::Vec;
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Published {
@@ -22,7 +22,7 @@ pub(crate) struct Published {
     pub imu: u32,
     pub clock: crate::amdgpu_smuio14::ClockReader,
 }
-static CURRENT: IrqSafeSpinLock<Option<Published>> = IrqSafeSpinLock::new(None);
+static CURRENT: SharedRegistryLock<Option<Published>> = SharedRegistryLock::new(None);
 pub(crate) fn publish(info: Published) {
     *CURRENT.lock() = Some(info);
 }

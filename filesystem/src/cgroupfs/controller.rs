@@ -37,7 +37,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::FsError;
 
@@ -149,7 +149,8 @@ pub trait ControllerState: Send + Sync + core::fmt::Debug + 'static {
 
 // ── Registry ────────────────────────────────────────────────────────
 
-static CONTROLLERS: IrqSafeSpinLock<Vec<Arc<dyn Controller>>> = IrqSafeSpinLock::new(Vec::new());
+static CONTROLLERS: SharedRegistryLock<Vec<Arc<dyn Controller>>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// Register a controller. Call at boot (e.g. from an initcall) before
 /// userspace mounts cgroupfs. Idempotent on name: a second registration

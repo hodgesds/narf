@@ -22,9 +22,9 @@ const BASE: u32 = 0x0100_0000;
 const HOST: u64 = 0x0000_0040_0000_0000;
 
 struct Hw {
-    regs: IrqSafeSpinLock<BTreeMap<u64, u32>>,
-    writes: IrqSafeSpinLock<Vec<(u64, u32)>>,
-    memory: IrqSafeSpinLock<BTreeMap<u32, u32>>,
+    regs: SharedRegistryLock<BTreeMap<u64, u32>>,
+    writes: SharedRegistryLock<Vec<(u64, u32)>>,
+    memory: SharedRegistryLock<BTreeMap<u32, u32>>,
     live: AtomicUsize,
     freed: AtomicUsize,
     coherent: AtomicBool,
@@ -34,9 +34,9 @@ struct Hw {
 impl Hw {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            regs: IrqSafeSpinLock::new(BTreeMap::new()),
-            writes: IrqSafeSpinLock::new(Vec::new()),
-            memory: IrqSafeSpinLock::new(BTreeMap::new()),
+            regs: SharedRegistryLock::new(BTreeMap::new()),
+            writes: SharedRegistryLock::new(Vec::new()),
+            memory: SharedRegistryLock::new(BTreeMap::new()),
             live: AtomicUsize::new(0),
             freed: AtomicUsize::new(0),
             coherent: AtomicBool::new(true),
@@ -158,14 +158,14 @@ impl BootAllocator for Allocator {
 }
 
 struct Wire {
-    bytes: IrqSafeSpinLock<Vec<u8>>,
-    installed: IrqSafeSpinLock<Option<Arc<dyn FileOps>>>,
+    bytes: SharedRegistryLock<Vec<u8>>,
+    installed: SharedRegistryLock<Option<Arc<dyn FileOps>>>,
 }
 impl Wire {
     fn new() -> Self {
         Self {
-            bytes: IrqSafeSpinLock::new(vec![0; 0x20000]),
-            installed: IrqSafeSpinLock::new(None),
+            bytes: SharedRegistryLock::new(vec![0; 0x20000]),
+            installed: SharedRegistryLock::new(None),
         }
     }
     fn put(&self, at: u64, bytes: &[u8]) {
@@ -267,10 +267,10 @@ fn device(card: u32, platform: GtPlatform, graphics: u16) -> Device {
 struct Backend {
     device: Device,
     hw: Arc<Hw>,
-    unit: IrqSafeSpinLock<Option<Unit<Allocator>>>,
-    oam: IrqSafeSpinLock<Option<Unit<Allocator>>>,
-    configs: IrqSafeSpinLock<Vec<Arc<Config>>>,
-    jobs: IrqSafeSpinLock<Vec<Vec<u32>>>,
+    unit: SharedRegistryLock<Option<Unit<Allocator>>>,
+    oam: SharedRegistryLock<Option<Unit<Allocator>>>,
+    configs: SharedRegistryLock<Vec<Arc<Config>>>,
+    jobs: SharedRegistryLock<Vec<Vec<u32>>>,
     now: AtomicU64,
 }
 impl core::fmt::Debug for Backend {
@@ -308,15 +308,15 @@ impl Backend {
         Arc::new(Self {
             device,
             hw,
-            unit: IrqSafeSpinLock::new(Some(unit)),
-            oam: IrqSafeSpinLock::new(oam),
-            configs: IrqSafeSpinLock::new(Vec::new()),
-            jobs: IrqSafeSpinLock::new(Vec::new()),
+            unit: SharedRegistryLock::new(Some(unit)),
+            oam: SharedRegistryLock::new(oam),
+            configs: SharedRegistryLock::new(Vec::new()),
+            jobs: SharedRegistryLock::new(Vec::new()),
             now: AtomicU64::new(0),
         })
     }
     /// The lock holding the unit a session owns (OAM when `unit == 1`).
-    fn unit_for(&self, unit: u32) -> &IrqSafeSpinLock<Option<Unit<Allocator>>> {
+    fn unit_for(&self, unit: u32) -> &SharedRegistryLock<Option<Unit<Allocator>>> {
         if unit == 1 && self.oam.lock().is_some() {
             &self.oam
         } else {
@@ -2127,15 +2127,15 @@ kernel_test_in!(
 /// hardware id is the gem handle, matching the production lookup's model
 /// until the engine layer carries a distinct LRC tag.
 struct PinModel {
-    pinned: Arc<IrqSafeSpinLock<Vec<u32>>>,
-    released: Arc<IrqSafeSpinLock<Vec<u32>>>,
+    pinned: Arc<SharedRegistryLock<Vec<u32>>>,
+    released: Arc<SharedRegistryLock<Vec<u32>>>,
 }
 
 impl PinModel {
     fn new() -> Self {
         Self {
-            pinned: Arc::new(IrqSafeSpinLock::new(Vec::new())),
-            released: Arc::new(IrqSafeSpinLock::new(Vec::new())),
+            pinned: Arc::new(SharedRegistryLock::new(Vec::new())),
+            released: Arc::new(SharedRegistryLock::new(Vec::new())),
         }
     }
 
@@ -2481,7 +2481,7 @@ fn smoke_execbuffer_extension_table_is_timeline_fences_only() -> TestResult {
     use crate::drm::syncobj::SyncObjTable;
     use crate::intel_gpu_exec_sync::SyncRequest;
     let wire = Wire::new();
-    let table = IrqSafeSpinLock::new(SyncObjTable::new());
+    let table = SharedRegistryLock::new(SyncObjTable::new());
     // The proposed ext_perf (name 1) never merged into Linux: like every
     // name outside execbuf_extensions[] it is -EINVAL, whatever trailing
     // words a fictitious flags/oa_format layout would have read.
@@ -3189,7 +3189,7 @@ fn smoke_oa_syncs_infence_outfence_and_user_fence() -> TestResult {
     let backend = Backend::new(device(35, MTL, 1270));
     let wire = Wire::new();
     let config = add(&backend, &wire, 1, &[(0x9888, 1)]);
-    let table = Arc::new(IrqSafeSpinLock::new(SyncObjTable::new()));
+    let table = Arc::new(SharedRegistryLock::new(SyncObjTable::new()));
 
     // 1. Create in-fence (pre-signalled) and out-fence syncobjs:
     let in_fence = BinaryFence::signalled();
@@ -3711,7 +3711,7 @@ fn smoke_oa_oactxcontrol_pinned_image_lifecycle() -> TestResult {
     let config = add(&backend, &wire, 1, &[(0x9888, 1)]);
     let ctx = crate::intel_gpu_user::UserContext::for_engine(Engine::Rcs0);
     let pinned_ctx = ctx.clone();
-    let released = Arc::new(IrqSafeSpinLock::new(Vec::new()));
+    let released = Arc::new(SharedRegistryLock::new(Vec::new()));
     let pin = |id: u32, _hold: bool| -> Option<PinToken> {
         if id != 3 {
             return None;

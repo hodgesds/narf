@@ -14,18 +14,18 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::{QdiscKind, TxBackpressure, TxCharge, TxQueue, TxQueueGeometry, TxRefusal};
 use crate::iface::{self, TxSkbInfo};
 
 /// Frames the interface's ordinary copy hook was handed.
-static HOOKED: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
+static HOOKED: SharedRegistryLock<Vec<Vec<u8>>> = SharedRegistryLock::new(Vec::new());
 /// The ordinary hook refuses.
 static HOOK_REFUSES: AtomicBool = AtomicBool::new(false);
 /// The queue a refusing hook stops first (`netif_tx_stop_queue` before
 /// `NETDEV_TX_BUSY`).
-static STOP_ON_REFUSE: IrqSafeSpinLock<Option<Arc<TxQueue>>> = IrqSafeSpinLock::new(None);
+static STOP_ON_REFUSE: SharedRegistryLock<Option<Arc<TxQueue>>> = SharedRegistryLock::new(None);
 
 fn hook(frame: &[u8], _: crate::TxMeta) -> Result<(), ()> {
     if HOOK_REFUSES.load(Ordering::SeqCst) {
@@ -43,21 +43,21 @@ fn hook(frame: &[u8], _: crate::TxMeta) -> Result<(), ()> {
 /// answers busy (`NETDEV_TX_BUSY` after `netif_tx_stop_queue`).
 #[derive(Debug)]
 struct QdiscNic {
-    queue: IrqSafeSpinLock<Arc<TxQueue>>,
-    posted: IrqSafeSpinLock<Vec<Vec<u8>>>,
+    queue: SharedRegistryLock<Arc<TxQueue>>,
+    posted: SharedRegistryLock<Vec<Vec<u8>>>,
     room: AtomicU32,
     hand_back: AtomicBool,
     picked: AtomicBool,
     /// Every `netdev_core_pick_tx` the stack asked for, with its frame's
     /// IP protocol (0 for a non-IPv4 frame).
-    picks: IrqSafeSpinLock<Vec<(u8, TxSkbInfo)>>,
+    picks: SharedRegistryLock<Vec<(u8, TxSkbInfo)>>,
     /// `(buffer length, lent)` of every frame offered: owned frames keep
     /// their DMA buffer, lent ones (`try_xmit_copy`) have none.
-    offered: IrqSafeSpinLock<Vec<(usize, bool)>>,
+    offered: SharedRegistryLock<Vec<(usize, bool)>>,
     /// With no room, answer busy without stopping the queue.
     busy_without_stop: AtomicBool,
     /// `xmit_more` of every frame posted.
-    more: IrqSafeSpinLock<Vec<bool>>,
+    more: SharedRegistryLock<Vec<bool>>,
     /// Report each posted frame to BQL (`netdev_tx_sent_queue`).
     bql: AtomicBool,
 }
@@ -65,18 +65,18 @@ struct QdiscNic {
 impl QdiscNic {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            queue: IrqSafeSpinLock::new(TxQueue::new(TxQueueGeometry {
+            queue: SharedRegistryLock::new(TxQueue::new(TxQueueGeometry {
                 ring_len: 64,
                 max_frame_descs: 2,
             })),
-            posted: IrqSafeSpinLock::new(Vec::new()),
+            posted: SharedRegistryLock::new(Vec::new()),
             room: AtomicU32::new(u32::MAX),
             hand_back: AtomicBool::new(true),
             picked: AtomicBool::new(false),
-            picks: IrqSafeSpinLock::new(Vec::new()),
-            offered: IrqSafeSpinLock::new(Vec::new()),
+            picks: SharedRegistryLock::new(Vec::new()),
+            offered: SharedRegistryLock::new(Vec::new()),
             busy_without_stop: AtomicBool::new(false),
-            more: IrqSafeSpinLock::new(Vec::new()),
+            more: SharedRegistryLock::new(Vec::new()),
             bql: AtomicBool::new(false),
         })
     }
@@ -787,7 +787,7 @@ kernel_test_in!(
 #[derive(Debug)]
 struct MqNic {
     queues: Vec<Arc<TxQueue>>,
-    posted: IrqSafeSpinLock<Vec<(u16, u8)>>,
+    posted: SharedRegistryLock<Vec<(u16, u8)>>,
 }
 
 impl MqNic {
@@ -801,7 +801,7 @@ impl MqNic {
                     })
                 })
                 .collect(),
-            posted: IrqSafeSpinLock::new(Vec::new()),
+            posted: SharedRegistryLock::new(Vec::new()),
         })
     }
 }
@@ -2019,7 +2019,7 @@ fn tx_skb_udp_datagram_built_in_the_pool() -> TestResult {
 kernel_test_in!("net/tx-skb", tx_skb_udp_datagram_built_in_the_pool);
 
 /// What the info-carrying hook saw.
-static INFO_SEEN: IrqSafeSpinLock<Vec<TxSkbInfo>> = IrqSafeSpinLock::new(Vec::new());
+static INFO_SEEN: SharedRegistryLock<Vec<TxSkbInfo>> = SharedRegistryLock::new(Vec::new());
 
 fn ctx_hook(_: u64, _: &[u8], _: crate::TxMeta) -> Result<(), ()> {
     Ok(())

@@ -14,7 +14,7 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
     task::{Context, Poll, Waker},
 };
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// Kernel queues that emit fences. The index is the hook slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,8 +35,8 @@ pub(crate) const ENGINES: usize = 10; // linux: n/a (NARF hook slot count)
 /// Interval between memory samples when no interrupt arrives.
 pub const POLL_US: u64 = 1000; // linux: n/a (NARF poll policy)
 
-static WAKERS: [IrqSafeSpinLock<Option<Waker>>; ENGINES] =
-    [const { IrqSafeSpinLock::new(None) }; ENGINES];
+static WAKERS: [SharedRegistryLock<Option<Waker>>; ENGINES] =
+    [const { SharedRegistryLock::new(None) }; ENGINES];
 static INTERRUPTS: [AtomicU64; ENGINES] = [const { AtomicU64::new(0) }; ENGINES];
 /// Bumped when the device is reset or lost: work emitted before it can
 /// never signal, so every waiter that started earlier completes with error.
@@ -52,8 +52,8 @@ static NEXT_CHANGE_WAITER: AtomicU64 = AtomicU64::new(1);
 /// registered and completes on its hard deadline instead — the
 /// polling path that is always mandatory here.
 pub const MAX_CHANGE_WAITERS: usize = 128;
-static CHANGE_WAITERS: IrqSafeSpinLock<[Option<(u64, Waker)>; MAX_CHANGE_WAITERS]> =
-    IrqSafeSpinLock::new([const { None }; MAX_CHANGE_WAITERS]);
+static CHANGE_WAITERS: SharedRegistryLock<[Option<(u64, Waker)>; MAX_CHANGE_WAITERS]> =
+    SharedRegistryLock::new([const { None }; MAX_CHANGE_WAITERS]);
 
 pub(crate) fn change_sequence() -> u64 {
     CHANGE.load(Ordering::Acquire)

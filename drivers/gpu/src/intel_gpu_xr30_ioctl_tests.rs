@@ -105,7 +105,7 @@ fn fixture() -> (MockPlatform, ModeState, queue::Queue, Worker, Cpu, Events) {
             platform: p.clone(),
         },
         Cpu::new(),
-        Events::new(IrqSafeSpinLock::new(Default::default())),
+        Events::new(SharedRegistryLock::new(Default::default())),
     )
 }
 fn object(wc: bool) -> Result<Arc<crate::intel_gpu_gem::GemObject>, FsError> {

@@ -5315,8 +5315,8 @@ impl MtlExternalService {
 /// The process-wide service's published route presence.
 static PRESENCE: RoutePresence = RoutePresence::new();
 
-static SERVICE: narf_lib::mutex::Mutex<MtlExternalService> =
-    narf_lib::mutex::Mutex::new(MtlExternalService::with_presence(&PRESENCE));
+static SERVICE: narf_lib::mutex::SharedMutex<MtlExternalService> =
+    narf_lib::mutex::SharedMutex::new(MtlExternalService::with_presence(&PRESENCE));
 
 /// DC-off bracket for every hardware touch of the MTL external route:
 /// hotplug service, Type-C connect/disconnect, probe, activate, stop and

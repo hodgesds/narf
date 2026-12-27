@@ -13,7 +13,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 
 static CALLER: AtomicU64 = AtomicU64::new(100);
 static DEAD: AtomicU64 = AtomicU64::new(0);
-static SIGNALS: IrqSafeSpinLock<Vec<(u64, u32)>> = IrqSafeSpinLock::new(Vec::new());
+static SIGNALS: SharedRegistryLock<Vec<(u64, u32)>> = SharedRegistryLock::new(Vec::new());
 
 fn caller() -> u64 {
     CALLER.load(Ordering::Relaxed)
@@ -144,8 +144,9 @@ fn smoke_vt_text_devices_and_disallocate() -> TestResult {
     use crate::devfs_vt::{DevVcs, VcsKind};
     use crate::{FileOps, FsError};
     use narf_console::{VtText, VtTextOps};
-    static TEXT: IrqSafeSpinLock<([u16; 6], (u32, u32))> = IrqSafeSpinLock::new(([0; 6], (0, 0)));
-    static FREED: IrqSafeSpinLock<Vec<u32>> = IrqSafeSpinLock::new(Vec::new());
+    static TEXT: SharedRegistryLock<([u16; 6], (u32, u32))> =
+        SharedRegistryLock::new(([0; 6], (0, 0)));
+    static FREED: SharedRegistryLock<Vec<u32>> = SharedRegistryLock::new(Vec::new());
     static OPS: VtTextOps = VtTextOps {
         size: |_| Some((3, 2)),
         read: |_| {
@@ -339,7 +340,7 @@ kernel_test_in!(
 );
 
 /// The VT-switch repaint hook (narf_console) records completed switches.
-static REPAINT_TARGETS: IrqSafeSpinLock<Vec<u32>> = IrqSafeSpinLock::new(Vec::new());
+static REPAINT_TARGETS: SharedRegistryLock<Vec<u32>> = SharedRegistryLock::new(Vec::new());
 
 fn record_switch(vt: u32) {
     REPAINT_TARGETS.lock().push(vt);
@@ -420,7 +421,8 @@ kernel_test_in!("filesystem/vt/process", smoke_vt_switch_sets_every_lamp);
 /// graphics mode. Leaving graphics mode paints the VT again. A program that has
 /// the framebuffer loses it to a text VT that comes to the foreground.
 fn smoke_vt_output_is_drawn_only_in_the_foreground() -> TestResult {
-    static KEPT: IrqSafeSpinLock<Vec<(u32, Vec<u8>, bool)>> = IrqSafeSpinLock::new(Vec::new());
+    static KEPT: SharedRegistryLock<Vec<(u32, Vec<u8>, bool)>> =
+        SharedRegistryLock::new(Vec::new());
 
     if narf_console::fb_user_owned() {
         return TestResult::Skip("a program has the framebuffer");
@@ -540,7 +542,7 @@ fn smoke_vt_events_and_resize() -> TestResult {
     use crate::FsError;
     use narf_console::VtTextOps;
     /// Of VT 2, the last that is resized.
-    static GRID: IrqSafeSpinLock<(u32, u32)> = IrqSafeSpinLock::new((3, 2));
+    static GRID: SharedRegistryLock<(u32, u32)> = SharedRegistryLock::new((3, 2));
     static OPS: VtTextOps = VtTextOps {
         size: |_| Some(*GRID.lock()),
         resize: |vt, cols, rows| {

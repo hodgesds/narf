@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use zeroize::Zeroizing;
 
 use super::device::*;
@@ -121,7 +121,7 @@ struct Model {
     tx: Vec<Option<XfrmTxOffload>>,
 }
 
-static MODEL: IrqSafeSpinLock<Model> = IrqSafeSpinLock::new(Model {
+static MODEL: SharedRegistryLock<Model> = SharedRegistryLock::new(Model {
     sas: Vec::new(),
     pols: Vec::new(),
     next: 0,
@@ -344,7 +344,7 @@ fn hw_encap(s: &mut HwSa, f: &[u8]) -> Result<Vec<u8>, ()> {
     Ok(out)
 }
 
-static WIRE: IrqSafeSpinLock<Vec<(u64, Vec<u8>)>> = IrqSafeSpinLock::new(Vec::new());
+static WIRE: SharedRegistryLock<Vec<(u64, Vec<u8>)>> = SharedRegistryLock::new(Vec::new());
 
 /// The model NIC's transmit hook.
 fn model_send(cookie: u64, frame: &[u8], meta: crate::TxMeta) -> Result<(), ()> {

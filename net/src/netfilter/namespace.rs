@@ -12,7 +12,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 
 use narf_capabilities::{Cap, CapKind, CapType, Invoke};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::conntrack::Conntrack;
 use super::filter::Filter;
@@ -131,8 +131,8 @@ impl NetfilterNamespace {
     }
 }
 
-static NAMESPACES: IrqSafeSpinLock<BTreeMap<u64, Arc<NetfilterNamespace>>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static NAMESPACES: SharedRegistryLock<BTreeMap<u64, Arc<NetfilterNamespace>>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// Resolve (and, on first use, create) the state for `id`.
 pub fn get(id: u64) -> Arc<NetfilterNamespace> {

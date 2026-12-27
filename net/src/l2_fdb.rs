@@ -18,7 +18,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_scheduler::narf_time;
 use narf_scheduler::workqueue;
 
@@ -73,7 +73,7 @@ pub(crate) struct FdbLimits {
 
 #[derive(Debug)]
 pub(crate) struct Fdb<D> {
-    table: IrqSafeSpinLock<Table<D>>,
+    table: SharedRegistryLock<Table<D>>,
 }
 
 /// The clock of [`Fdb::learn`] and [`Fdb::age`].
@@ -85,7 +85,7 @@ impl<D: Copy> Fdb<D> {
     pub(crate) fn new() -> Self {
         TABLES.fetch_add(1, Ordering::Relaxed);
         Self {
-            table: IrqSafeSpinLock::new(Table {
+            table: SharedRegistryLock::new(Table {
                 entries: BTreeMap::new(),
                 learned: 0,
             }),

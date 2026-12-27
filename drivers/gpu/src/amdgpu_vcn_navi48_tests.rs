@@ -702,7 +702,7 @@ fn fixture_capacity(capacity: u64) -> (Pool, Engine<Fake>) {
     ]);
     let e = Engine {
         io: Fake {
-            sram: Arc::new(narf_lib::sync::IrqSafeSpinLock::new(None)),
+            sram: Arc::new(narf_lib::sync::SharedRegistryLock::new(None)),
             encoding: encode_tests::Model::default(),
             hevc_encoding: hevc_encode_tests::Model::default(),
             av1_encoding: av1_encode_tests::Model::default(),

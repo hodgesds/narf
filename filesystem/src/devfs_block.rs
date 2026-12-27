@@ -44,7 +44,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_block::{partition, registry::BlockDeviceSync, BlockError};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::block_node::{BlockLimits, BlockNode};
 use crate::{FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat};
@@ -76,8 +76,8 @@ struct BlockNodeAttr {
     perms: u16,
 }
 
-static BLOCK_NODE_ATTRS: IrqSafeSpinLock<BTreeMap<String, BlockNodeAttr>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static BLOCK_NODE_ATTRS: SharedRegistryLock<BTreeMap<String, BlockNodeAttr>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// Persisted owners for `name`, if a chown/chmod has ever touched it.
 fn block_attr_owners(name: &str) -> Option<(u32, u32)> {
@@ -881,7 +881,7 @@ pub struct BlockMajor {
     pub number: fn(&str) -> Option<(u32, u32)>,
 }
 
-static MAJORS: IrqSafeSpinLock<Vec<BlockMajor>> = IrqSafeSpinLock::new(Vec::new());
+static MAJORS: SharedRegistryLock<Vec<BlockMajor>> = SharedRegistryLock::new(Vec::new());
 
 /// `register_blkdev`. A major that is taken keeps its driver.
 pub fn register_blkdev(major: BlockMajor) {
@@ -985,16 +985,16 @@ use crate::{DirEntry, DirOps};
 // devtmpfs dynamic-node machinery) that outlives the transient dir object, so
 // udev-created aliases persist, resolve on lookup, and appear in readdir
 // alongside the synthesised entries.
-static BY_UUID_LINKS: IrqSafeSpinLock<crate::devfs::DynamicMap> =
-    IrqSafeSpinLock::new(BTreeMap::new());
-static BY_PARTUUID_LINKS: IrqSafeSpinLock<crate::devfs::DynamicMap> =
-    IrqSafeSpinLock::new(BTreeMap::new());
-static BY_LABEL_LINKS: IrqSafeSpinLock<crate::devfs::DynamicMap> =
-    IrqSafeSpinLock::new(BTreeMap::new());
-static BY_ID_LINKS: IrqSafeSpinLock<crate::devfs::DynamicMap> =
-    IrqSafeSpinLock::new(BTreeMap::new());
-static BY_PATH_LINKS: IrqSafeSpinLock<crate::devfs::DynamicMap> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static BY_UUID_LINKS: SharedRegistryLock<crate::devfs::DynamicMap> =
+    SharedRegistryLock::new(BTreeMap::new());
+static BY_PARTUUID_LINKS: SharedRegistryLock<crate::devfs::DynamicMap> =
+    SharedRegistryLock::new(BTreeMap::new());
+static BY_LABEL_LINKS: SharedRegistryLock<crate::devfs::DynamicMap> =
+    SharedRegistryLock::new(BTreeMap::new());
+static BY_ID_LINKS: SharedRegistryLock<crate::devfs::DynamicMap> =
+    SharedRegistryLock::new(BTreeMap::new());
+static BY_PATH_LINKS: SharedRegistryLock<crate::devfs::DynamicMap> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// Drop all udev-created by-* symlinks (test isolation).
 #[doc(hidden)]
@@ -1010,7 +1010,7 @@ pub fn __reset_disk_links_for_test() {
 /// for symlink(2), just like an overlay entry; either reports EEXIST. Atomic
 /// replacement uses a temporary overlay name followed by rename(2).
 fn disk_symlink<'a>(
-    overlay: &'static IrqSafeSpinLock<crate::devfs::DynamicMap>,
+    overlay: &'static SharedRegistryLock<crate::devfs::DynamicMap>,
     generated_exists: bool,
     name: &'a str,
     target: &'a str,
@@ -1027,7 +1027,7 @@ fn disk_symlink<'a>(
 /// udev-created overlay symlinks, then paginated by `cursor`/`max`.
 fn disk_enumerate(
     mut generated: Vec<(String, FileType)>,
-    overlay: &IrqSafeSpinLock<crate::devfs::DynamicMap>,
+    overlay: &SharedRegistryLock<crate::devfs::DynamicMap>,
     cursor: usize,
     max: usize,
 ) -> Vec<(String, FileType)> {
@@ -1385,7 +1385,7 @@ impl DevDiskByPartUuid {
 pub struct DevDiskByIdentity {
     ino: u64,
     names: fn(&narf_block::DiskIdentity) -> Vec<String>,
-    overlay: &'static IrqSafeSpinLock<crate::devfs::DynamicMap>,
+    overlay: &'static SharedRegistryLock<crate::devfs::DynamicMap>,
 }
 
 impl core::fmt::Debug for DevDiskByIdentity {
@@ -1558,7 +1558,7 @@ impl BlockDeviceSync for MockBlk {
 
 /// Captures the bytes a device ioctl writes back to "user" memory.
 struct CaptureCtx {
-    buf: IrqSafeSpinLock<Vec<u8>>,
+    buf: SharedRegistryLock<Vec<u8>>,
 }
 impl IoctlContext for CaptureCtx {
     fn read(&self, _address: u64, destination: &mut [u8]) -> Result<(), FsError> {
@@ -1584,7 +1584,7 @@ fn smoke_block_ioctl_sizes() -> TestResult {
 
     // BLKGETSIZE64 → byte capacity (u64) = 2048 * 512 = 1 MiB.
     let ctx = CaptureCtx {
-        buf: IrqSafeSpinLock::new(Vec::new()),
+        buf: SharedRegistryLock::new(Vec::new()),
     };
     match poll_ready(file.ioctl_user(BLKGETSIZE64, 0x1000, &ctx)) {
         Some(Ok(0)) => {}
@@ -1599,7 +1599,7 @@ fn smoke_block_ioctl_sizes() -> TestResult {
     // Linux BLKBSZGET encodes an eight-byte size_t but writes a four-byte
     // int. libblkid places that int immediately before its stack canary.
     let ctx = CaptureCtx {
-        buf: IrqSafeSpinLock::new(Vec::new()),
+        buf: SharedRegistryLock::new(Vec::new()),
     };
     match poll_ready(file.ioctl_user(BLKBSZGET, 0x1000, &ctx)) {
         Some(Ok(0)) => {}
@@ -1617,7 +1617,7 @@ fn smoke_block_ioctl_sizes() -> TestResult {
 
     // BLKSSZGET → logical sector size (int) = 512.
     let ctx = CaptureCtx {
-        buf: IrqSafeSpinLock::new(Vec::new()),
+        buf: SharedRegistryLock::new(Vec::new()),
     };
     match poll_ready(file.ioctl_user(BLKSSZGET, 0x1000, &ctx)) {
         Some(Ok(0)) => {}
@@ -1631,7 +1631,7 @@ fn smoke_block_ioctl_sizes() -> TestResult {
 
     // BLKGETSIZE → 512-byte sector count (long) = 2048.
     let ctx = CaptureCtx {
-        buf: IrqSafeSpinLock::new(Vec::new()),
+        buf: SharedRegistryLock::new(Vec::new()),
     };
     match poll_ready(file.ioctl_user(BLKGETSIZE, 0x1000, &ctx)) {
         Some(Ok(0)) => {}
@@ -1679,7 +1679,7 @@ impl BlockDeviceSync for WrappedKeyBlk {
 }
 
 /// "User" memory: a byte window at [`USER_BASE`].
-struct UserMem(IrqSafeSpinLock<Vec<u8>>);
+struct UserMem(SharedRegistryLock<Vec<u8>>);
 const USER_BASE: u64 = 0x4000;
 
 impl IoctlContext for UserMem {
@@ -1719,7 +1719,7 @@ fn smoke_block_ioctl_blk_crypto_keys() -> TestResult {
     };
     let profile = narf_block::blk_crypto::CryptoProfile::new(engine, caps.num_slots, caps.caps);
     let file = BlockFile::from_dev(Arc::new(WrappedKeyBlk(profile)));
-    let mem = UserMem(IrqSafeSpinLock::new(alloc::vec![0; 1024]));
+    let mem = UserMem(SharedRegistryLock::new(alloc::vec![0; 1024]));
     let set = |words: &[u64]| {
         let mut m = mem.0.lock();
         m[..64].fill(0);
@@ -1761,7 +1761,7 @@ fn smoke_block_ioctl_blk_crypto_keys() -> TestResult {
 kernel_test_in!("filesystem/devfs", smoke_block_ioctl_blk_crypto_keys);
 
 /// A disk of 64 sectors that keeps its data and discards to zeroes.
-struct DiscardBlk(IrqSafeSpinLock<Vec<u8>>);
+struct DiscardBlk(SharedRegistryLock<Vec<u8>>);
 
 impl BlockDeviceSync for DiscardBlk {
     fn lba_size(&self) -> u32 {
@@ -1826,7 +1826,7 @@ fn smoke_block_ioctl_erase_needs_a_writer() -> TestResult {
     const BLKDISCARD: u32 = 0x1277;
     const BLKSECDISCARD: u32 = 0x127D;
     const BLKZEROOUT: u32 = 0x127F;
-    let disk = Arc::new(DiscardBlk(IrqSafeSpinLock::new(
+    let disk = Arc::new(DiscardBlk(SharedRegistryLock::new(
         alloc::vec![0x5a; 64 * 512],
     )));
     let file = BlockFile::from_dev(disk.clone());
@@ -1834,7 +1834,7 @@ fn smoke_block_ioctl_erase_needs_a_writer() -> TestResult {
         let mut m = alloc::vec![0u8; 16];
         m[..8].copy_from_slice(&1024u64.to_le_bytes());
         m[8..].copy_from_slice(&512u64.to_le_bytes());
-        UserMem(IrqSafeSpinLock::new(m))
+        UserMem(SharedRegistryLock::new(m))
     };
     let reader = range();
     for cmd in [BLKDISCARD, BLKSECDISCARD, BLKZEROOUT] {

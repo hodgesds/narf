@@ -12,12 +12,12 @@ use crate::{
     amdgpu_navi48_msi as msi, amdgpu_navi48_power::thermal, amdgpu_navi48_ras as ras,
     amdgpu_navi48_sources as src,
 };
-use narf_lib::mutex::Mutex;
+use narf_lib::mutex::SharedMutex;
 
 #[path = "amdgpu_dcn401_vupdate.rs"]
 pub(crate) mod vupdate;
 
-static SERVICE: Mutex<Option<Service>> = Mutex::new(None);
+static SERVICE: SharedMutex<Option<Service>> = SharedMutex::new(None);
 static HALTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static BLOCKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static FAILED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);

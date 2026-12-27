@@ -18,7 +18,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 use narf_lib::id::DomainId;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_memory::SharedAlloc;
 
 use crate::shared::{shared_bytes, SharedString, SharedVec};
@@ -185,8 +185,8 @@ struct RegionArgs {
     offset: core::ops::Range<usize>,
     length: core::ops::Range<usize>,
 }
-static DEFERRED_REGIONS: IrqSafeSpinLock<SharedVec<RegionArgs>> =
-    IrqSafeSpinLock::new(SharedVec::new_in(SharedAlloc));
+static DEFERRED_REGIONS: SharedRegistryLock<SharedVec<RegionArgs>> =
+    SharedRegistryLock::new(SharedVec::new_in(SharedAlloc));
 // Bound nested operand/Field cycles as well as concurrent unresolved accesses.
 static REGION_RESOLUTIONS: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
@@ -197,11 +197,11 @@ impl Drop for Resolution {
     }
 }
 
-static REGIONS: IrqSafeSpinLock<SharedVec<OpRegionInfo>> =
-    IrqSafeSpinLock::new(SharedVec::new_in(SharedAlloc));
+static REGIONS: SharedRegistryLock<SharedVec<OpRegionInfo>> =
+    SharedRegistryLock::new(SharedVec::new_in(SharedAlloc));
 
-static FIELDS: IrqSafeSpinLock<SharedVec<FieldInfo>> =
-    IrqSafeSpinLock::new(SharedVec::new_in(SharedAlloc));
+static FIELDS: SharedRegistryLock<SharedVec<FieldInfo>> =
+    SharedRegistryLock::new(SharedVec::new_in(SharedAlloc));
 
 /// The `Connection()` in force for a Field unit (ACPI 6.5 §19.6.15):
 /// the resource template a GeneralPurposeIo / GenericSerialBus field
@@ -226,8 +226,8 @@ pub struct FieldConnectionInfo {
 
 /// Field path -> connection, kept beside `FIELDS` so `FieldInfo`'s
 /// shape is unchanged.
-static FIELD_CONNECTIONS: IrqSafeSpinLock<SharedVec<(SharedString, FieldConnectionInfo)>> =
-    IrqSafeSpinLock::new(SharedVec::new_in(SharedAlloc));
+static FIELD_CONNECTIONS: SharedRegistryLock<SharedVec<(SharedString, FieldConnectionInfo)>> =
+    SharedRegistryLock::new(SharedVec::new_in(SharedAlloc));
 
 /// A GeneralPurposeIo OpRegion handler (Linux
 /// `acpi_gpio_adr_space_handler`): `region_path` names the region (its
@@ -243,8 +243,8 @@ pub type GpioRegionHandler = fn(
     write: Option<u64>,
 ) -> Result<u64, FieldAccessError>;
 
-static GPIO_REGION_HANDLER: IrqSafeSpinLock<Option<(GpioRegionHandler, DomainId)>> =
-    IrqSafeSpinLock::new(None);
+static GPIO_REGION_HANDLER: SharedRegistryLock<Option<(GpioRegionHandler, DomainId)>> =
+    SharedRegistryLock::new(None);
 
 /// Install the GeneralPurposeIo OpRegion handler (the GPIO driver does
 /// this once its controllers are registered). It runs nested in
@@ -280,8 +280,8 @@ pub struct FieldAccessAttrib {
 /// Field path -> `AccessAs` attribute, for units declared after an
 /// `AccessAs` with a nonzero attribute. Kept beside `FIELDS` like
 /// `FIELD_CONNECTIONS`.
-static FIELD_ATTRIBS: IrqSafeSpinLock<SharedVec<(SharedString, FieldAccessAttrib)>> =
-    IrqSafeSpinLock::new(SharedVec::new_in(SharedAlloc));
+static FIELD_ATTRIBS: SharedRegistryLock<SharedVec<(SharedString, FieldAccessAttrib)>> =
+    SharedRegistryLock::new(SharedVec::new_in(SharedAlloc));
 
 /// The `AccessAs` attribute recorded for the Field unit at `path`.
 pub fn field_access_attrib(path: &str) -> Option<FieldAccessAttrib> {
@@ -324,10 +324,10 @@ pub type SerialRegionHandler = fn(
     buffer: &mut [u8],
 ) -> Result<(), FieldAccessError>;
 
-static SMBUS_REGION_HANDLER: IrqSafeSpinLock<Option<(SerialRegionHandler, DomainId)>> =
-    IrqSafeSpinLock::new(None);
-static IPMI_REGION_HANDLER: IrqSafeSpinLock<Option<(SerialRegionHandler, DomainId)>> =
-    IrqSafeSpinLock::new(None);
+static SMBUS_REGION_HANDLER: SharedRegistryLock<Option<(SerialRegionHandler, DomainId)>> =
+    SharedRegistryLock::new(None);
+static IPMI_REGION_HANDLER: SharedRegistryLock<Option<(SerialRegionHandler, DomainId)>> =
+    SharedRegistryLock::new(None);
 
 /// Install the SMBus OpRegion handler (the SMBus host driver does this
 /// once its controller is up). It runs nested in DRIVER_3, the
@@ -465,13 +465,13 @@ pub fn write_serial_field(
 pub type PccRegionHandler =
     fn(region: &OpRegionInfo, buffer: &mut [u8]) -> Result<(), FieldAccessError>;
 
-static PCC_REGION_HANDLER: IrqSafeSpinLock<Option<(PccRegionHandler, DomainId)>> =
-    IrqSafeSpinLock::new(None);
+static PCC_REGION_HANDLER: SharedRegistryLock<Option<(PccRegionHandler, DomainId)>> =
+    SharedRegistryLock::new(None);
 
 /// Region path -> internal buffer. ACPICA gives each PCC region one
 /// zeroed buffer of the region's length; field reads and writes go to it.
-static PCC_BUFFERS: IrqSafeSpinLock<SharedVec<(SharedString, SharedVec<u8>)>> =
-    IrqSafeSpinLock::new(SharedVec::new_in(SharedAlloc));
+static PCC_BUFFERS: SharedRegistryLock<SharedVec<(SharedString, SharedVec<u8>)>> =
+    SharedRegistryLock::new(SharedVec::new_in(SharedAlloc));
 
 /// Largest PCC region buffered; PCC regions are a subspace's
 /// communication space, a page or so.
@@ -899,8 +899,8 @@ const EC_SC_BURST: u8 = 1 << 4;
 /// host issues QR_EC and drains the response.
 pub const EC_SC_SCI_EVT: u8 = 1 << 5;
 
-static EC_PORTS: narf_lib::sync::IrqSafeSpinLock<Option<(u16, u16)>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static EC_PORTS: narf_lib::sync::SharedRegistryLock<Option<(u16, u16)>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 
 /// Configure the EC's (data, status_cmd) port addresses. Called
 /// once during parse_namespace from `discover_ec_ports`.

@@ -24,7 +24,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use core::fmt;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::{FileOps, FileType, InodeKey, SuperActive};
 
@@ -34,11 +34,11 @@ pub struct TextFileBusy;
 
 /// The files of a superblock that are written to or run. No other lock is taken
 /// under this one.
-pub(crate) struct WriteCounts(IrqSafeSpinLock<BTreeMap<InodeKey, i64>>);
+pub(crate) struct WriteCounts(SharedRegistryLock<BTreeMap<InodeKey, i64>>);
 
 impl WriteCounts {
     pub(crate) const fn new() -> Self {
-        Self(IrqSafeSpinLock::new(BTreeMap::new()))
+        Self(SharedRegistryLock::new(BTreeMap::new()))
     }
 }
 

@@ -1057,7 +1057,7 @@ impl<const RING_IDS: usize> Jobs<RING_IDS> {
 }
 
 pub(crate) fn record_progress<const N: usize>(
-    ledger: &narf_lib::sync::IrqSafeSpinLock<Jobs<N>>,
+    ledger: &narf_lib::sync::SharedRegistryLock<Jobs<N>>,
     card: u32,
     observe: impl FnOnce(&mut Jobs<N>),
 ) -> Option<[u32; N]> {

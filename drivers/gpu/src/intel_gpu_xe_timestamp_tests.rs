@@ -7,13 +7,13 @@ use crate::{intel_gpu_engine::Engine, intel_gpu_timestamp::EngineCycles};
 
 #[derive(Debug)]
 struct StampReply {
-    result: IrqSafeSpinLock<Option<Result<EngineCycles, FsError>>>,
-    waker: IrqSafeSpinLock<Option<Waker>>,
+    result: SharedRegistryLock<Option<Result<EngineCycles, FsError>>>,
+    waker: SharedRegistryLock<Option<Waker>>,
 }
 #[derive(Debug)]
 struct Timestamps {
     backend: Arc<dyn UserBackend>,
-    pending: IrqSafeSpinLock<Vec<(Engine, i32, Arc<StampReply>)>>,
+    pending: SharedRegistryLock<Vec<(Engine, i32, Arc<StampReply>)>>,
 }
 impl UserBackend for Timestamps {
     fn native_xe(&self) -> bool {
@@ -28,8 +28,8 @@ impl UserBackend for Timestamps {
     fn engine_cycles(&self, engine: Engine, clock: i32) -> FsFuture<'_, EngineCycles> {
         Box::pin(async move {
             let reply = Arc::new(StampReply {
-                result: IrqSafeSpinLock::new(None),
-                waker: IrqSafeSpinLock::new(None),
+                result: SharedRegistryLock::new(None),
+                waker: SharedRegistryLock::new(None),
             });
             self.pending.lock().push((engine, clock, reply.clone()));
             core::future::poll_fn(|cx| {
@@ -83,7 +83,7 @@ fn smoke_xe_engine_cycles_live_owner_and_query_snapshot() -> TestResult {
         let (mailbox, mut info) = setup(&mut gt, &w, platform);
         let sampler = Arc::new(Timestamps {
             backend: info.backend.take().unwrap(),
-            pending: IrqSafeSpinLock::new(Vec::new()),
+            pending: SharedRegistryLock::new(Vec::new()),
         });
         info.backend = Some(sampler.clone());
         // Distinct per-engine RING_TIMESTAMP banks; the query must select.
@@ -233,7 +233,7 @@ kernel_test_in!(
 #[derive(Debug)]
 struct MediaStamps {
     backend: Arc<dyn UserBackend>,
-    pending: IrqSafeSpinLock<Vec<(Engine, i32, Arc<StampReply>)>>,
+    pending: SharedRegistryLock<Vec<(Engine, i32, Arc<StampReply>)>>,
 }
 impl UserBackend for MediaStamps {
     fn native_xe(&self) -> bool {
@@ -251,8 +251,8 @@ impl UserBackend for MediaStamps {
     fn media_engine_cycles(&self, engine: Engine, clock: i32) -> FsFuture<'_, EngineCycles> {
         Box::pin(async move {
             let reply = Arc::new(StampReply {
-                result: IrqSafeSpinLock::new(None),
-                waker: IrqSafeSpinLock::new(None),
+                result: SharedRegistryLock::new(None),
+                waker: SharedRegistryLock::new(None),
             });
             self.pending.lock().push((engine, clock, reply.clone()));
             core::future::poll_fn(|cx| {
@@ -353,7 +353,7 @@ fn smoke_xe_mtl_media_gt1_engine_cycles_and_topology() -> TestResult {
     let (_, mut info) = setup_media(&mut gt, &w, platform, Some(status));
     let sampler = Arc::new(MediaStamps {
         backend: info.backend.take().unwrap(),
-        pending: IrqSafeSpinLock::new(Vec::new()),
+        pending: SharedRegistryLock::new(Vec::new()),
     });
     info.backend = Some(sampler.clone());
     // query_gt_topology: GT0's entries unchanged, then GT1's geometry,

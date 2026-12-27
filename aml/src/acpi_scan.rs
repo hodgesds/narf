@@ -58,7 +58,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::{AmlNode, NameValue, NodeKind, Value};
 
@@ -989,7 +989,7 @@ pub fn scan_namespace(fadt_flags: Option<u32>) -> Vec<AcpiDevice> {
 /// The recorded scan; `None` before the first one.
 pub(crate) type Scanned = Option<Arc<Vec<AcpiDevice>>>;
 
-static SCANNED: IrqSafeSpinLock<Scanned> = IrqSafeSpinLock::new(None);
+static SCANNED: SharedRegistryLock<Scanned> = SharedRegistryLock::new(None);
 
 /// Test-only: replace the recorded scan, returning the old one.
 #[cfg(feature = "kernel-test")]

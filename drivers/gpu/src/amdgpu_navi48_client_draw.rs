@@ -12,7 +12,7 @@ use crate::{amdgpu_ctx, amdgpu_gem as gem, amdgpu_uapi as uapi, amdgpu_vm as vm}
 use alloc::{vec, vec::Vec};
 use core::sync::atomic::Ordering;
 use narf_filesystem::FsError;
-use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
+use narf_lib::{mutex::SharedMutex, sync::SharedRegistryLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Proof {
@@ -56,8 +56,9 @@ struct Owned {
     fixture: Fixture,
     clients: [Client; 2],
 }
-static RETAINED: Mutex<Option<Owned>> = Mutex::new(None);
-static RESULT: IrqSafeSpinLock<Option<(u64, Result<Proof, FsError>)>> = IrqSafeSpinLock::new(None);
+static RETAINED: SharedMutex<Option<Owned>> = SharedMutex::new(None);
+static RESULT: SharedRegistryLock<Option<(u64, Result<Proof, FsError>)>> =
+    SharedRegistryLock::new(None);
 pub(super) fn result(generation: u64) -> Option<Result<Proof, FsError>> {
     RESULT
         .lock()

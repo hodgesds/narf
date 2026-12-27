@@ -25,7 +25,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::bitmap::Bitmap;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_rcu::{Atomic as RcuAtomic, Owned as RcuOwned, ReadGuard};
 
 use crate::{DirOps, FileOps, FileType, FsError};
@@ -488,8 +488,8 @@ fn select_unused_dentries(entries: &mut Vec<Arc<Dentry>>, replace: &mut usize) -
 
 static DENTRY_BUCKETS: [RcuAtomic<DentryBucket>; DENTRY_BUCKET_COUNT] =
     [const { RcuAtomic::null() }; DENTRY_BUCKET_COUNT];
-static DENTRY_WRITERS: [IrqSafeSpinLock<()>; DENTRY_BUCKET_COUNT] =
-    [const { IrqSafeSpinLock::new(()) }; DENTRY_BUCKET_COUNT];
+static DENTRY_WRITERS: [SharedRegistryLock<()>; DENTRY_BUCKET_COUNT] =
+    [const { SharedRegistryLock::new(()) }; DENTRY_BUCKET_COUNT];
 
 // The bucket sequence closes the lookup-vs-create race when no dentry existed
 // at mutation start. Existing objects also carry their own sequence, as Linux
@@ -1955,7 +1955,7 @@ mod tests {
     /// caller was killed — and otherwise answer from a MemFs root.
     struct FaultyDir {
         inner: Arc<dyn DirOps>,
-        fault: IrqSafeSpinLock<Option<FsError>>,
+        fault: SharedRegistryLock<Option<FsError>>,
     }
 
     impl FaultyDir {
@@ -2016,7 +2016,7 @@ mod tests {
         }
         let dir = Arc::new(FaultyDir {
             inner,
-            fault: IrqSafeSpinLock::new(None),
+            fault: SharedRegistryLock::new(None),
         });
         let root = Dentry::root(Arc::clone(&dir) as Arc<dyn DirOps>);
         Ok((dir, root))

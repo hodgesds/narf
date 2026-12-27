@@ -979,8 +979,8 @@ impl EdpVbt {
     }
 }
 
-static EDP_VBT: narf_lib::sync::IrqSafeSpinLock<EdpVbt> =
-    narf_lib::sync::IrqSafeSpinLock::new(EdpVbt::Missing);
+static EDP_VBT: narf_lib::sync::SharedRegistryLock<EdpVbt> =
+    narf_lib::sync::SharedRegistryLock::new(EdpVbt::Missing);
 
 /// Install the probe's eDP VBT facts ([`EdpVbt::Missing`] without a VBT).
 pub fn install_edp_vbt(vbt: EdpVbt) {

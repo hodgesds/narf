@@ -28,7 +28,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::iface;
 use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps};
@@ -45,7 +45,7 @@ struct Dummy {
     name: String,
 }
 
-static DUMMIES: IrqSafeSpinLock<Vec<Dummy>> = IrqSafeSpinLock::new(Vec::new());
+static DUMMIES: SharedRegistryLock<Vec<Dummy>> = SharedRegistryLock::new(Vec::new());
 static NR_DUMMIES: AtomicUsize = AtomicUsize::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 

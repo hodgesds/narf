@@ -583,6 +583,221 @@ pub fn plain_spinlocks_held() -> Option<u32> {
     None
 }
 
+// ──────────────────────────────────────────────────────────────────
+// Shared-allocation window + registry lock
+// ──────────────────────────────────────────────────────────────────
+//
+// The global allocator routes by the caller's current domain
+// (FRAME/USERSPACE_K shared, every other domain its own PKS/MTE-keyed
+// slab). That is ownership by caller, not by object: a kernel-global
+// registry lazily allocated — or a shared `Vec`/`BTreeMap`/`String`
+// buffer grown — inside a driver/module/KEYS/BPF domain is keyed to
+// that domain, and the foreign reader (FRAME executor, syscall
+// neutralisation, trap dispatch, another domain's work) faults on
+// the key. See `docs/SHARED_ALLOCATION_CENSUS.md`.
+//
+// `with_shared_alloc` is the ownership declaration for one
+// synchronous stretch: allocations inside it land in shared
+// (FRAME-keyed) memory whatever domain is current. It swaps only
+// the allocator-routing domain byte; hardware rights are untouched
+// (FRAME is reachable inside every admitted scope, so nothing
+// widens), and a domain/module/BPF scope opened inside the window
+// still routes its own allocations to its domain, restoring FRAME
+// on exit. The window must not span a context switch or `.await`
+// (the byte is per-CPU, like a domain scope), and the closure must
+// allocate only the shared object it declares — no callbacks into
+// domain code that expect domain-keyed private allocation, which
+// would silently become shared and uncharged. Only the routing
+// byte swaps: the scheduler's authority domain and hardware rights
+// still name the caller's domain, so capability checks under the
+// window see the true caller; `current_domain()` readers see
+// FRAME and must not make authority decisions from it here. Where a typed
+// container can carry the ownership instead, prefer
+// `narf_memory::SharedAlloc` (the `alloc_shared` seam); this window
+// exists for the containers that cannot (`BTreeMap`, `String`,
+// `Arc`/`Box` elements constructed at registration).
+
+#[cfg(not(test))]
+extern "Rust" {
+    fn narf_arch_shared_alloc_enter();
+    fn narf_arch_shared_alloc_exit();
+}
+
+/// Open one shared-allocation window. Host tests have no domain
+/// routing (everything is shared).
+#[inline]
+pub(crate) fn shared_alloc_enter() {
+    #[cfg(not(test))]
+    {
+        // SAFETY: supplied by narf-arch via `#[no_mangle] pub
+        // extern "Rust" fn …`, the same hook pattern as
+        // `narf_arch_current_domain`. It bumps one per-CPU depth.
+        unsafe { narf_arch_shared_alloc_enter() }
+    }
+}
+
+/// Close one window opened by [`shared_alloc_enter`].
+#[inline]
+pub(crate) fn shared_alloc_exit() {
+    #[cfg(not(test))]
+    {
+        // SAFETY: as above; pairs with `shared_alloc_enter`.
+        unsafe { narf_arch_shared_alloc_exit() }
+    }
+}
+
+/// Run `f` with the global allocator routing to shared (FRAME-keyed)
+/// memory, whatever domain is current. See the section comment
+/// above for the contract: synchronous, no context switch, allocate
+/// only the declared shared object.
+#[inline]
+pub fn with_shared_alloc<R>(f: impl FnOnce() -> R) -> R {
+    shared_alloc_enter();
+    // Restore on panic too: a leaked window would route the
+    // panicking domain's later private allocations shared and
+    // uncharged. The guard is a plain value, dropped in order.
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            shared_alloc_exit();
+        }
+    }
+    let _restore = Restore;
+    f()
+}
+
+/// An [`IrqSafeSpinLock`] for kernel-global registries: every
+/// allocation made while the guard is held lands in shared
+/// (FRAME-keyed) memory, whoever registered first.
+///
+/// This is the registry-granularity ownership declaration. A plain
+/// `IrqSafeSpinLock<Vec<…>>` registry grown by a foreign domain
+/// migrates its buffer into that domain's keyed slab and faults for
+/// every other reader; converting the static to this type fixes the
+/// buffer, its `BTreeMap`/`String` interiors, and any element
+/// constructed under the lock, with no call-site change. Elements
+/// constructed *before* taking the lock (an `Arc::new` argument)
+/// are still caller-keyed — construct those inside
+/// [`with_shared_alloc`] or under the guard.
+///
+/// The guard masks IRQs (inherited) and is `!Send`, so the
+/// shared-allocation window cannot span a context switch through
+/// the normal spawn surface. Code under the guard that opens a
+/// domain/module/BPF scope routes that scope's allocations to its
+/// domain as usual. Do not use this for domain-private state whose
+/// allocations must stay domain-keyed and quota-charged.
+pub struct SharedRegistryLock<T: ?Sized> {
+    inner: IrqSafeSpinLock<T>,
+}
+
+impl<T> SharedRegistryLock<T> {
+    pub const fn new(data: T) -> Self {
+        Self {
+            inner: IrqSafeSpinLock::new(data),
+        }
+    }
+
+    pub fn into_inner(self) -> T {
+        self.inner.into_inner()
+    }
+}
+
+impl<T: ?Sized> SharedRegistryLock<T> {
+    /// Raw pointer to the guarded value, without acquiring the lock.
+    /// Same narrow contract as [`IrqSafeSpinLock::as_ptr`]; note the
+    /// shared-allocation window is *not* open through this pointer.
+    #[inline]
+    pub const fn as_ptr(&self) -> *mut T {
+        self.inner.as_ptr()
+    }
+
+    #[inline]
+    pub fn lock(&self) -> SharedRegistryLockGuard<'_, T> {
+        // Acquire first (IRQs masked, no allocation while spinning),
+        // then open the window: the byte swap itself allocates
+        // nothing, and a contended spin must not run with routing
+        // already swapped if the spin hook allocates.
+        let guard = self.inner.lock();
+        shared_alloc_enter();
+        SharedRegistryLockGuard {
+            guard: Some(guard),
+            window: true,
+        }
+    }
+
+    /// Lock *without* opening the shared-allocation window, for a
+    /// hot path that provably allocates nothing and grows nothing
+    /// under the guard (per-frame counter updates on an
+    /// already-shared registry buffer). Allocating or growing
+    /// under this guard reintroduces the caller-keyed bug for that
+    /// allocation; when in doubt use [`Self::lock`].
+    #[inline]
+    pub fn lock_without_shared_window(&self) -> SharedRegistryLockGuard<'_, T> {
+        SharedRegistryLockGuard {
+            guard: Some(self.inner.lock()),
+            window: false,
+        }
+    }
+
+    #[inline]
+    pub fn try_lock(&self) -> Option<SharedRegistryLockGuard<'_, T>> {
+        let guard = self.inner.try_lock()?;
+        shared_alloc_enter();
+        Some(SharedRegistryLockGuard {
+            guard: Some(guard),
+            window: true,
+        })
+    }
+}
+
+impl<T: ?Sized + fmt::Debug> fmt::Debug for SharedRegistryLock<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedRegistryLock").finish_non_exhaustive()
+    }
+}
+
+/// Guard for [`SharedRegistryLock`]: restores the caller's
+/// allocator-routing domain before releasing the lock.
+pub struct SharedRegistryLockGuard<'a, T: ?Sized> {
+    guard: Option<IrqSafeSpinLockGuard<'a, T>>,
+    window: bool,
+}
+
+impl<T: ?Sized> fmt::Debug for SharedRegistryLockGuard<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedRegistryLockGuard")
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: ?Sized> Deref for SharedRegistryLockGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        self.guard.as_ref().expect("guard held until drop")
+    }
+}
+
+impl<T: ?Sized> DerefMut for SharedRegistryLockGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        self.guard.as_mut().expect("guard held until drop")
+    }
+}
+
+impl<T: ?Sized> Drop for SharedRegistryLockGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        // Restore routing while still holding the lock with IRQs
+        // masked, then release: no allocation by this CPU can slip
+        // into the wrong heap on either side of the boundary.
+        if self.window {
+            shared_alloc_exit();
+        }
+        drop(self.guard.take());
+    }
+}
+
 /// How many locks that disable IRQs each CPU holds. Counted on both
 /// architectures: the IRQ flag alone does not tell a caller that holds a
 /// lock from one that may sleep -- an aarch64 system call runs with IRQs

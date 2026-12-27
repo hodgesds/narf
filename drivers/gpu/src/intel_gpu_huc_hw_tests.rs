@@ -18,7 +18,7 @@ use core::{
     task::{Context, Waker},
 };
 use narf_filesystem::{FsError, FsFuture};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 // Kernel smokes run sequentially. Modes independently withhold ACK/status;
 // production never sees these controls or a synthetic status register.
@@ -220,8 +220,8 @@ struct QueryReply {
 }
 #[derive(Debug)]
 struct Backend {
-    status: IrqSafeSpinLock<Option<UserStatus>>,
-    query: IrqSafeSpinLock<QueryReply>,
+    status: SharedRegistryLock<Option<UserStatus>>,
+    query: SharedRegistryLock<QueryReply>,
 }
 impl UserBackend for Backend {
     fn status(&self) -> Option<UserStatus> {
@@ -262,13 +262,13 @@ impl Backend {
 }
 fn raw_info(gt: &GuCGt<Window, Arena>) -> (Arc<Backend>, DeviceInfo) {
     let backend = Arc::new(Backend {
-        status: IrqSafeSpinLock::new(Some(UserStatus {
+        status: SharedRegistryLock::new(Some(UserStatus {
             epoch: gt.user_epoch().unwrap(),
             platform: huc::PLATFORM,
             submission_version: gt.submission_version(),
             engines: gt.engines().unwrap(),
         })),
-        query: IrqSafeSpinLock::new(QueryReply {
+        query: SharedRegistryLock::new(QueryReply {
             requested: false,
             result: None,
             waker: None,

@@ -9,7 +9,7 @@
 //! either the existing `iface::register` + synchronous
 //! `tcp::core::handle_segment` / `udp_sock::deliver` injection path, or
 //! a `FakeIface` that captures outbound Ethernet frames in a
-//! `IrqSafeSpinLock<Vec<Vec<u8>>>` TX queue for assertion.
+//! `SharedRegistryLock<Vec<Vec<u8>>>` TX queue for assertion.
 //!
 //! ## Why synchronous injection instead of async loopback forwarder
 //!
@@ -42,7 +42,7 @@ use alloc::vec::Vec;
 use ::core::sync::atomic::Ordering;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::arp_cache;
 use crate::iface;
@@ -70,7 +70,7 @@ use crate::udp_sock::{
 // to avoid cross-test contamination. This mirrors how Linux test modules
 // use `loopback` vs. `dummy` net devices as controlled TX sinks.
 
-static TX_CAPTURE: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
+static TX_CAPTURE: SharedRegistryLock<Vec<Vec<u8>>> = SharedRegistryLock::new(Vec::new());
 
 fn capture_send(frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
     TX_CAPTURE.lock().push(frame.to_vec());
@@ -1510,7 +1510,7 @@ kernel_test_in!("net/e2e", smoke_e2e_iface_unregister_cleanup);
 /// Drop-counter for the "primary" iface in the routing smokes. If a send
 /// path correctly consults the FIB, this counter stays at zero — the
 /// frame went through capture_send instead.
-static PRIMARY_TX_COUNT: IrqSafeSpinLock<usize> = IrqSafeSpinLock::new(0);
+static PRIMARY_TX_COUNT: SharedRegistryLock<usize> = SharedRegistryLock::new(0);
 
 fn primary_send(_frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
     *PRIMARY_TX_COUNT.lock() += 1;
@@ -3129,7 +3129,7 @@ fn smoke_arp_reply_leaves_the_ingress_device() -> TestResult {
     const B_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x31, 0x0b];
     const ROUTER_MAC: [u8; 6] = [0x86, 0x43, 0x42, 0xa5, 0x25, 0x61];
     const PROBER_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x31, 0x99];
-    static B_TX: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
+    static B_TX: SharedRegistryLock<Vec<Vec<u8>>> = SharedRegistryLock::new(Vec::new());
     fn capture_b(frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
         B_TX.lock().push(frame.to_vec());
         Ok(())
@@ -3355,7 +3355,7 @@ fn check_udp_egress_neighbor(bound: bool) -> TestResult {
     const B_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x32, 0x0b];
     const B_GW_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x00, 0x32, 0xfe];
     const DST: [u8; 4] = [9, 9, 9, 9];
-    static B_TX: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
+    static B_TX: SharedRegistryLock<Vec<Vec<u8>>> = SharedRegistryLock::new(Vec::new());
     fn capture_b(frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
         B_TX.lock().push(frame.to_vec());
         Ok(())
@@ -3988,7 +3988,7 @@ fn smoke_tcp_bound_device_matches_only_its_own_arrivals() -> TestResult {
     const B_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x35, 0x0b];
     const GW_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x00, 0x35, 0xfe];
     const REMOTE: [u8; 4] = [1, 1, 1, 1];
-    static B_TX: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
+    static B_TX: SharedRegistryLock<Vec<Vec<u8>>> = SharedRegistryLock::new(Vec::new());
     fn capture_b(frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
         B_TX.lock().push(frame.to_vec());
         Ok(())

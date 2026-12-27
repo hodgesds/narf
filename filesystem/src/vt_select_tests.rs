@@ -16,12 +16,12 @@ use core::task::{Context, Poll, Waker};
 use narf_console::vt::VtSelectOps;
 use narf_console::{VtText, VtTextOps};
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// The screen of every VT: three rows of five columns.
 const TEXT: &[u8; 15] = b"ab, cde     f-g";
 /// What is shown as selected.
-static SHOWN: IrqSafeSpinLock<Range<usize>> = IrqSafeSpinLock::new(0..0);
+static SHOWN: SharedRegistryLock<Range<usize>> = SharedRegistryLock::new(0..0);
 /// `vc_report_mouse` of every VT; brackets go with a mouse here.
 static MOUSE: AtomicU32 = AtomicU32::new(0);
 

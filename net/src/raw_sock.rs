@@ -40,7 +40,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::cbpf;
 use crate::iface::NetIfaceSnapshot;
@@ -351,7 +351,7 @@ pub struct PacketSock {
     pub net_ns_id: u64,
     /// `sock->type`: `SOCK_RAW`, `SOCK_DGRAM` or `SOCK_PACKET`.
     pub sock_type: u32,
-    inner: IrqSafeSpinLock<Inner>,
+    inner: SharedRegistryLock<Inner>,
     /// `po->tp_drops`.
     tp_drops: AtomicU32,
     /// POLL_IN while the queue is non-empty, POLL_OUT always (a packet
@@ -363,7 +363,7 @@ pub struct PacketSock {
 }
 
 /// `net->packet.sklist`: every live packet socket.
-static SKLIST: IrqSafeSpinLock<Vec<Arc<PacketSock>>> = IrqSafeSpinLock::new(Vec::new());
+static SKLIST: SharedRegistryLock<Vec<Arc<PacketSock>>> = SharedRegistryLock::new(Vec::new());
 /// Number of sockets with a registered hook; lets the per-frame paths skip
 /// all work when nobody is listening.
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
@@ -401,7 +401,7 @@ impl PacketSock {
         let sock = Arc::new_cyclic(|me| Self {
             net_ns_id,
             sock_type,
-            inner: IrqSafeSpinLock::new(Inner {
+            inner: SharedRegistryLock::new(Inner {
                 num,
                 ifindex: 0,
                 bound_dev: None,
@@ -1952,7 +1952,7 @@ pub struct Fanout {
     /// `prot_hook.ignore_outgoing`.
     ignore_outgoing: bool,
     rr_cur: AtomicU32,
-    state: IrqSafeSpinLock<FanoutState>,
+    state: SharedRegistryLock<FanoutState>,
 }
 
 #[derive(Debug, Default)]
@@ -1995,7 +1995,7 @@ impl Fanout {
 }
 
 /// `fanout_list`.
-static FANOUTS: IrqSafeSpinLock<Vec<Arc<Fanout>>> = IrqSafeSpinLock::new(Vec::new());
+static FANOUTS: SharedRegistryLock<Vec<Arc<Fanout>>> = SharedRegistryLock::new(Vec::new());
 /// `fanout_next_id`.
 static FANOUT_NEXT_ID: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
 
@@ -2325,7 +2325,7 @@ impl PacketSock {
                     dev,
                     ignore_outgoing: type_flags & PACKET_FANOUT_FLAG_IGNORE_OUTGOING != 0,
                     rr_cur: AtomicU32::new(0),
-                    state: IrqSafeSpinLock::new(FanoutState::default()),
+                    state: SharedRegistryLock::new(FanoutState::default()),
                 });
                 all.push(f.clone());
                 f

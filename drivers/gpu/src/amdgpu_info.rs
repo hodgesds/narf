@@ -129,8 +129,8 @@ pub(crate) struct Rdna4Identity {
     /// `adev->gmc.mall_size`, from discovery MALL_INFO.
     pub mall_size: u64,
 }
-static RDNA4_IDENTITY: narf_lib::sync::IrqSafeSpinLock<Option<Rdna4Identity>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static RDNA4_IDENTITY: narf_lib::sync::SharedRegistryLock<Option<Rdna4Identity>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 pub(crate) fn publish_rdna4_identity(identity: Rdna4Identity) {
     *RDNA4_IDENTITY.lock() = Some(identity);
 }
@@ -171,8 +171,8 @@ pub struct Snapshot {
 
 /// Navi 22 topology, PCI revision and boot observations, published by the
 /// owners that read them (the Navi48 `publish_navi48_topology` pattern).
-static NAVI22: narf_lib::sync::IrqSafeSpinLock<crate::amdgpu_info_navi22::Published> =
-    narf_lib::sync::IrqSafeSpinLock::new(crate::amdgpu_info_navi22::Published {
+static NAVI22: narf_lib::sync::SharedRegistryLock<crate::amdgpu_info_navi22::Published> =
+    narf_lib::sync::SharedRegistryLock::new(crate::amdgpu_info_navi22::Published {
         vram_module: None,
         pcie: None,
         memory_khz: None,
@@ -480,17 +480,17 @@ fn heap_info(total: u64) -> uapi::DrmAmdgpuHeapInfo {
 /// A field this driver cannot source is left at its zero rather than filled
 /// with a plausible number, because Mesa makes code-generation decisions from
 /// several of them and a wrong value is worse than an absent one.
-static NAVI48_TOPOLOGY: narf_lib::sync::IrqSafeSpinLock<
+static NAVI48_TOPOLOGY: narf_lib::sync::SharedRegistryLock<
     Option<crate::amdgpu_gfx12_topology::Topology>,
-> = narf_lib::sync::IrqSafeSpinLock::new(None);
+> = narf_lib::sync::SharedRegistryLock::new(None);
 pub(crate) fn publish_navi48_topology(topology: crate::amdgpu_gfx12_topology::Topology) {
     *NAVI48_TOPOLOGY.lock() = Some(topology);
 }
 /// Navi48's CP firmware, `(fw_type, ver, feature)` for ME, PFP and MEC, as
 /// amdgpu_firmware_info reports them — published when the platform opens
 /// the firmware set.
-static NAVI48_FIRMWARE: narf_lib::sync::IrqSafeSpinLock<Option<[(u32, u32, u32); 3]>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static NAVI48_FIRMWARE: narf_lib::sync::SharedRegistryLock<Option<[(u32, u32, u32); 3]>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 pub(crate) fn publish_navi48_firmware(firmware: [(u32, u32, u32); 3]) {
     *NAVI48_FIRMWARE.lock() = Some(firmware);
 }
@@ -563,8 +563,9 @@ fn read_mmr_reg(
     Ok(out)
 }
 /// Navi48's GPU clock counter, published once its platform owns the device.
-static NAVI48_CLOCK: narf_lib::sync::IrqSafeSpinLock<Option<crate::amdgpu_smuio14::ClockReader>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static NAVI48_CLOCK: narf_lib::sync::SharedRegistryLock<
+    Option<crate::amdgpu_smuio14::ClockReader>,
+> = narf_lib::sync::SharedRegistryLock::new(None);
 pub(crate) fn publish_navi48_clock(clock: crate::amdgpu_smuio14::ClockReader) {
     *NAVI48_CLOCK.lock() = Some(clock);
 }
@@ -580,8 +581,8 @@ struct Navi48MediaInfo {
     proven: u8,
     vcn_firmware: Option<u32>,
 }
-static NAVI48_MEDIA: narf_lib::sync::IrqSafeSpinLock<Navi48MediaInfo> =
-    narf_lib::sync::IrqSafeSpinLock::new(Navi48MediaInfo {
+static NAVI48_MEDIA: narf_lib::sync::SharedRegistryLock<Navi48MediaInfo> =
+    narf_lib::sync::SharedRegistryLock::new(Navi48MediaInfo {
         proven: 0,
         vcn_firmware: None,
     });
@@ -607,8 +608,8 @@ fn video_caps(snap: &Snapshot, kind: u32, proven: u8) -> Result<Vec<u8>, FsError
 }
 /// DEV_INFO's `[min_engine, max_engine, min_memory, max_memory]` clocks in
 /// kHz, published by the Navi48 SMU owner whenever its DPM state changes.
-static NAVI48_CLOCKS: narf_lib::sync::IrqSafeSpinLock<Option<[u32; 4]>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static NAVI48_CLOCKS: narf_lib::sync::SharedRegistryLock<Option<[u32; 4]>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 pub(crate) fn publish_navi48_clocks(clocks: [u32; 4]) {
     *NAVI48_CLOCKS.lock() = Some(clocks);
 }
@@ -987,8 +988,8 @@ pub fn dispatch_for(
 /// shares. Log the query and its first argument word (the firmware type,
 /// IP type or video-caps kind) once per pair. Refusals only.
 fn note_refused_query(arg: usize) {
-    static SEEN: narf_lib::sync::IrqSafeSpinLock<Vec<(u32, u32)>> =
-        narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+    static SEEN: narf_lib::sync::SharedRegistryLock<Vec<(u32, u32)>> =
+        narf_lib::sync::SharedRegistryLock::new(Vec::new());
     // SAFETY: the same guarded copy of the ioctl argument `dispatch_query`
     // made; `copy_in` bounds-checks the length.
     let Ok(bytes) = (unsafe {

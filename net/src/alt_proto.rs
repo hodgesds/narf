@@ -43,7 +43,7 @@ use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::ip_output::{get_random_u32, get_random_u32_below};
 use crate::local_ports::{LocalPorts, PortSet};
@@ -484,7 +484,8 @@ const GLOBAL_VSOCK_NET: VsockNet = VsockNet {
 };
 
 /// The namespaces that differ from [`GLOBAL_VSOCK_NET`].
-static VSOCK_NETS: IrqSafeSpinLock<BTreeMap<u64, VsockNet>> = IrqSafeSpinLock::new(BTreeMap::new());
+static VSOCK_NETS: SharedRegistryLock<BTreeMap<u64, VsockNet>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 fn vsock_net(net_ns_id: u64) -> VsockNet {
     let nets = VSOCK_NETS.lock();
@@ -542,7 +543,7 @@ pub fn vsock_name_ns(net_ns_id: u64) -> u64 {
     }
 }
 
-static ENDPOINTS: IrqSafeSpinLock<Registry> = IrqSafeSpinLock::new(BTreeMap::new());
+static ENDPOINTS: SharedRegistryLock<Registry> = SharedRegistryLock::new(BTreeMap::new());
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
 /// Create an endpoint (`socket(AF_VSOCK/IPPROTO_SCTP/...)`).

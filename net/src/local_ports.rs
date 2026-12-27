@@ -22,7 +22,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_lib::errno;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::ip_output::{get_random_u32, get_random_u32_below};
 
@@ -56,7 +56,8 @@ impl Default for Sysctls {
 }
 
 /// The namespaces that differ, or once differed, from the defaults.
-static SYSCTLS: IrqSafeSpinLock<BTreeMap<u64, Sysctls>> = IrqSafeSpinLock::new(BTreeMap::new());
+static SYSCTLS: SharedRegistryLock<BTreeMap<u64, Sysctls>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 fn sysctls(net_ns_id: u64) -> Sysctls {
     SYSCTLS.lock().get(&net_ns_id).cloned().unwrap_or_default()
