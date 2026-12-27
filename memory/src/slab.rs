@@ -41,6 +41,7 @@
 
 use core::alloc::Layout;
 use core::cell::UnsafeCell;
+use core::num::NonZeroU64;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -246,7 +247,7 @@ unsafe fn double_free_confirmed(
         for si in 0..MAG_SIZE {
             // SAFETY: fixed-size array read inside the cell.
             let slot = unsafe { core::ptr::addr_of!((*inner).stack[si]).read_volatile() };
-            if slot.is_some_and(|b| core::ptr::eq(b.as_ptr(), target)) {
+            if slot.is_some_and(|addr| addr.get() == target as u64) {
                 return true;
             }
         }
@@ -610,9 +611,127 @@ struct Magazine {
     available: AtomicUsize,
 }
 
+/// Per-CPU magazine stack of free-block addresses.
+///
+/// Entries are plain nonzero integers, not `NonNull<FreeBlock>`: the
+/// magazine itself carries no pointer provenance, and every push/pop
+/// goes through the bounds-checked accessors below. A block address
+/// is only turned back into a pointer at pop time, after validation
+/// (nonzero by construction, class-size aligned, and at a legal
+/// block offset within its page). An entry that fails validation —
+/// corruption, a scribbled `top`, a misaligned free — is rejected:
+/// pushes return `false` (caller spills/defers) and pops discard the
+/// entry, leaking that block rather than ever handing it out. The
+/// remaining unsafe is outside this type: per-CPU `UnsafeCell`
+/// access, the one guarded pointer reconstruction in `pop`, and the
+/// canary reads/writes on the block itself.
 struct MagazineInner {
-    stack: [Option<NonNull<FreeBlock>>; MAG_SIZE],
+    stack: [Option<NonZeroU64>; MAG_SIZE],
     top: usize,
+}
+
+impl MagazineInner {
+    /// Is `addr` a plausible block address for size class `c`?
+    /// Blocks are carved at `class_size(c)` offsets within a page,
+    /// so a genuine block is class-aligned and its page offset is a
+    /// multiple of the class size. This rejects null (already
+    /// excluded by `NonZeroU64`), misaligned, and mid-block
+    /// addresses without dereferencing anything.
+    #[inline]
+    fn entry_valid(addr: u64, c: usize) -> bool {
+        // Class sizes are powers of two dividing the page, so the
+        // alignment test is a mask — no division on the hot path.
+        // Class alignment also implies a legal in-page block offset.
+        let mask = class_size(c) as u64 - 1;
+        addr != 0 && addr & mask == 0
+    }
+
+    /// Could `blk` be pushed right now? Lets callers validate
+    /// before arming the canary / publishing the block as free.
+    #[inline]
+    fn can_push(&self, blk: NonNull<FreeBlock>, c: usize) -> bool {
+        self.top < MAG_SIZE && Self::entry_valid(blk.as_ptr() as u64, c)
+    }
+
+    /// Push a free block. Returns `false` — parking nothing — if
+    /// the magazine is full (or `top` is corrupt past capacity) or
+    /// the address fails validation.
+    #[inline]
+    fn push(&mut self, blk: NonNull<FreeBlock>, c: usize) -> bool {
+        if !self.can_push(blk, c) {
+            return false;
+        }
+        // `can_push` bounds `top < MAG_SIZE`; the array index
+        // bounds-checks again.
+        self.stack[self.top] = NonZeroU64::new(blk.as_ptr() as u64);
+        self.top += 1;
+        true
+    }
+
+    /// Pop the top free block, reconstructing its pointer only
+    /// after validation. Empty magazine returns `None`. A corrupt
+    /// `top` past capacity is clamped, and entries failing
+    /// validation are discarded (leaked, never reused) until a
+    /// valid entry or an empty stack is reached — bounded by
+    /// `MAG_SIZE` iterations, so the atomic path stays O(1).
+    #[inline]
+    fn pop(&mut self, c: usize) -> Option<NonNull<FreeBlock>> {
+        if self.top == 0 || self.top > MAG_SIZE {
+            return self.pop_slow(c);
+        }
+        self.top -= 1;
+        let Some(entry) = self.stack[self.top].take() else {
+            return self.pop_slow(c);
+        };
+        match Self::reconstruct(entry, c) {
+            Some(blk) => Some(blk),
+            // Invalid entry discarded; scan for a valid one.
+            None => self.pop_slow(c),
+        }
+    }
+
+    /// Cold pop path: empty/corrupt magazine. Clamps a corrupt
+    /// `top` and discards invalid entries (leaked, never reused)
+    /// until a valid entry or an empty stack is reached.
+    #[cold]
+    fn pop_slow(&mut self, c: usize) -> Option<NonNull<FreeBlock>> {
+        if self.top > MAG_SIZE {
+            self.top = MAG_SIZE;
+        }
+        while self.top > 0 {
+            self.top -= 1;
+            let Some(entry) = self.stack[self.top].take() else {
+                continue;
+            };
+            if let Some(blk) = Self::reconstruct(entry, c) {
+                return Some(blk);
+            }
+        }
+        None
+    }
+
+    /// Take the entry at slot `i` (flush/spill paths), with the
+    /// same validation as `pop`. Out-of-range or invalid slots
+    /// yield `None` and are cleared.
+    #[inline]
+    fn take_at(&mut self, i: usize, c: usize) -> Option<NonNull<FreeBlock>> {
+        let entry = self.stack.get_mut(i).and_then(|slot| slot.take())?;
+        Self::reconstruct(entry, c)
+    }
+
+    /// The one place a magazine entry becomes a pointer again:
+    /// validate, then reconstruct. Invalid entries yield `None`.
+    #[inline]
+    fn reconstruct(entry: NonZeroU64, c: usize) -> Option<NonNull<FreeBlock>> {
+        if !Self::entry_valid(entry.get(), c) {
+            return None;
+        }
+        // SAFETY: the entry was validated nonzero and class-aligned
+        // above, and magazine entries are only ever written by
+        // `push` from a live free block of this class; ownership
+        // transfers to the caller.
+        Some(unsafe { NonNull::new_unchecked(entry.get() as usize as *mut FreeBlock) })
+    }
 }
 
 /// Central free objects for one size class.
@@ -1259,16 +1378,15 @@ pub fn try_alloc_atomic(layout: Layout) -> Option<NonNull<u8>> {
         // touches its own magazine cell, and IRQs are masked above so
         // no same-CPU re-entry can alias this borrow.
         let mag = unsafe { &mut *class.magazines[cpu].inner.get() };
-        if mag.top == 0 {
-            // Atomic path never touches the central lock, so an empty
-            // magazine is a permanent miss for this caller.
+        // Bounds-checked pop: empty magazine, or only invalid
+        // entries (discarded), is a miss. The atomic path never
+        // touches the central lock, so a miss is permanent here.
+        let Some(blk) = mag.pop(c) else {
             class.magazines[cpu]
                 .miss_count
                 .fetch_add(1, Ordering::Relaxed);
             return None;
-        }
-        mag.top -= 1;
-        let blk = mag.stack[mag.top].take().expect("magazine top non-null");
+        };
         // SAFETY: `blk` was just popped; we hold the only reference.
         unsafe { canary_on_alloc(blk, c) };
         class.magazines[cpu]
@@ -1328,9 +1446,10 @@ pub unsafe fn try_dealloc_atomic(
         let cpu = current_cpu();
         // SAFETY: per-CPU access invariant, IRQs masked above.
         let mag = unsafe { &mut *class.magazines[cpu].inner.get() };
-        if mag.top >= MAG_SIZE {
-            // Full magazine in atomic context — we can't drain to the
-            // central lock here, so count this as a miss for the caller.
+        // Bounds-check BEFORE arming the canary: a full magazine (or
+        // an address that fails class validation) defers the free
+        // with the block still live-owned by the caller.
+        if !mag.can_push(ptr.cast::<FreeBlock>(), c) {
             class.magazines[cpu]
                 .miss_count
                 .fetch_add(1, Ordering::Relaxed);
@@ -1348,8 +1467,10 @@ pub unsafe fn try_dealloc_atomic(
         unsafe { canary_on_free(blk, c, false) };
         #[cfg(feature = "kasan")]
         kasan_free(ptr, c);
-        mag.stack[mag.top] = Some(blk);
-        mag.top += 1;
+        // Validated by `can_push` above; nothing between there and
+        // here mutates this magazine (IRQs masked, no re-entry).
+        let pushed = mag.push(blk, c);
+        debug_assert!(pushed);
         class.magazines[cpu]
             .available
             .store(mag.top, Ordering::Relaxed);
@@ -1435,9 +1556,7 @@ fn alloc_class(c: usize) -> Result<NonNull<u8>, SlabError> {
         // lock — only the active CPU updates this magazine's cache lines.
         // SAFETY: per-CPU access invariant, IRQs masked above.
         let mag = unsafe { &mut *class.magazines[cpu].inner.get() };
-        if mag.top > 0 {
-            mag.top -= 1;
-            let blk = mag.stack[mag.top].take().expect("magazine top non-null");
+        if let Some(blk) = mag.pop(c) {
             // SAFETY: `blk` was just popped; we hold the only reference.
             unsafe { canary_on_alloc(blk, c) };
             class.magazines[cpu]
@@ -1481,23 +1600,34 @@ fn alloc_class(c: usize) -> Result<NonNull<u8>, SlabError> {
                     // SAFETY: `head` is the live central queue head under
                     // the class lock.
                     let head = unsafe { g.pop_front() }.expect("head present");
-                    mag.stack[mag.top] = Some(head);
-                    mag.top += 1;
                     taken += 1;
+                    if !mag.push(head, c) {
+                        // Full (loop bound makes this unreachable)
+                        // or a central entry failing validation:
+                        // leak it rather than park a bad address.
+                        break;
+                    }
                 }
                 None => break,
             }
         }
         if taken > 0 {
-            mag.top -= 1;
-            let blk = mag.stack[mag.top].take().expect("just pushed");
-            // SAFETY: `blk` was just popped; we hold the only reference.
-            unsafe { canary_on_alloc(blk, c) };
             class.central_free.fetch_sub(taken, Ordering::Relaxed);
+            if let Some(blk) = mag.pop(c) {
+                // SAFETY: `blk` was just popped; we hold the only
+                // reference.
+                unsafe { canary_on_alloc(blk, c) };
+                class.magazines[cpu]
+                    .available
+                    .store(mag.top, Ordering::Relaxed);
+                return Some(Ok(blk.cast()));
+            }
+            // Every refilled entry failed validation and was
+            // discarded by `pop`; fall through to the grow path
+            // with the central accounting already settled.
             class.magazines[cpu]
                 .available
                 .store(mag.top, Ordering::Relaxed);
-            return Some(Ok(blk.cast()));
         }
         None
     });
@@ -1539,8 +1669,9 @@ fn alloc_class(c: usize) -> Result<NonNull<u8>, SlabError> {
                 }
                 let blk = NonNull::new_unchecked(base.add(i * block_size) as *mut FreeBlock);
                 canary_set_fresh(blk);
-                mag.stack[mag.top] = Some(blk);
-                mag.top += 1;
+                if !mag.push(blk, c) {
+                    break;
+                }
             }
             // Everything not parked in the magazine (including any
             // blocks skipped because the magazine was already full)
@@ -1602,9 +1733,7 @@ unsafe fn dealloc_class(c: usize, ptr: NonNull<u8>) {
         // FAST PATH: push onto the per-CPU magazine.
         // SAFETY: per-CPU access invariant, IRQs masked above.
         let mag = unsafe { &mut *class.magazines[cpu].inner.get() };
-        if mag.top < MAG_SIZE {
-            mag.stack[mag.top] = Some(ptr.cast::<FreeBlock>());
-            mag.top += 1;
+        if mag.push(ptr.cast::<FreeBlock>(), c) {
             class.magazines[cpu]
                 .available
                 .store(mag.top, Ordering::Relaxed);
@@ -1623,19 +1752,24 @@ unsafe fn dealloc_class(c: usize, ptr: NonNull<u8>) {
         // freshly-freed block.
         let flush = MAG_SIZE / 2;
         let mut g = class.head.lock();
+        let mut flushed = 0usize;
         for i in 0..flush {
-            let blk = mag.stack[i].expect("magazine full");
+            // Bounds/validity-checked take: an invalid slot is
+            // discarded (leaked), never linked onto central.
+            let Some(blk) = mag.take_at(i, c) else {
+                continue;
+            };
             // The block stays free across the magazine → central
             // move; its canary must still be intact.
             // SAFETY: `blk` is a free block only we can reach.
             unsafe { canary_check_free(blk, c) };
             // SAFETY: blocks were originally allocated from this slab,
             // so overwriting `next` re-links them onto the central head.
-            // SAFETY: Valid memory or trusted environment
             unsafe { g.push_back(blk) };
+            flushed += 1;
         }
         // Refill/reclaim cannot consume these blocks before their count exists.
-        let central_free = class.central_free.fetch_add(flush, Ordering::Relaxed) + flush;
+        let central_free = class.central_free.fetch_add(flushed, Ordering::Relaxed) + flushed;
         let (_, empty_frames) = g.frames.counts();
         drop(g);
         // Compact: shift the surviving half down to slots 0..flush.
@@ -1643,8 +1777,16 @@ unsafe fn dealloc_class(c: usize, ptr: NonNull<u8>) {
             mag.stack[i] = mag.stack[i + flush].take();
         }
         mag.top = MAG_SIZE - flush;
-        mag.stack[mag.top] = Some(ptr.cast::<FreeBlock>());
-        mag.top += 1;
+        // Room exists after compaction; only a validation failure
+        // (a freed address that is not a block of this class) can
+        // reject this push, and parking it anywhere would corrupt
+        // the free pool — fail closed.
+        assert!(
+            mag.push(ptr.cast::<FreeBlock>(), c),
+            "slab: dealloc of non-block address {:p} (class {} B)",
+            ptr.as_ptr(),
+            class_size(c)
+        );
         class.magazines[cpu]
             .available
             .store(mag.top, Ordering::Relaxed);
@@ -2041,23 +2183,29 @@ fn flush_local_magazines() -> usize {
             if mag.top == 0 {
                 continue;
             }
-            let n = mag.top;
+            // Clamp a corrupt `top`; slots are taken through the
+            // validating accessor, invalid entries are discarded.
+            let n = mag.top.min(MAG_SIZE);
             let mut g = class.head.lock();
-            for slot in mag.stack.iter_mut().take(n) {
-                let blk = slot.take().expect("magazine slot below top");
+            let mut moved_class = 0usize;
+            for i in 0..n {
+                let Some(blk) = mag.take_at(i, c) else {
+                    continue;
+                };
                 // SAFETY: `blk` is a free block parked in this magazine; only
                 // this CPU can reach it. Its canary must still be intact.
                 unsafe { canary_check_free(blk, c) };
                 // SAFETY: the block came from this class and is exclusively
                 // owned here; the class lock covers both central lists.
                 unsafe { g.push_back(blk) };
+                moved_class += 1;
             }
             mag.top = 0;
             // Publish the inventory under the lock, like the dealloc spill.
-            class.central_free.fetch_add(n, Ordering::Relaxed);
+            class.central_free.fetch_add(moved_class, Ordering::Relaxed);
             drop(g);
             class.magazines[cpu].available.store(0, Ordering::Relaxed);
-            moved += n;
+            moved += moved_class;
         }
         moved
     })
@@ -2634,8 +2782,7 @@ pub unsafe fn _test_magazine_push(class_idx: usize, cpu: usize, ptr: NonNull<u8>
     // every other free-list entry so the eventual pop verifies clean.
     // SAFETY: caller hands us ownership of the block; test context.
     unsafe { canary_on_free(ptr.cast::<FreeBlock>(), class_idx, true) };
-    mag.stack[mag.top] = Some(ptr.cast::<FreeBlock>());
-    mag.top += 1;
+    assert!(mag.push(ptr.cast::<FreeBlock>(), class_idx));
     CLASSES[class_idx].magazines[cpu]
         .available
         .store(mag.top, Ordering::Relaxed);
@@ -2712,8 +2859,7 @@ fn smoke_slab_magazine_per_cpu_isolation() -> narf_kernel_test::TestResult {
     let class = &CLASSES[class_idx];
     // SAFETY: the pointer is non-null, aligned, and points to a live value for this access.
     let mag = unsafe { &mut *class.magazines[1].inner.get() };
-    mag.top -= 1;
-    let blk = mag.stack[mag.top].take().expect("planted block present");
+    let blk = mag.pop(class_idx).expect("planted block present");
     class.magazines[1]
         .available
         .store(mag.top, Ordering::Relaxed);
@@ -2726,6 +2872,58 @@ fn smoke_slab_magazine_per_cpu_isolation() -> narf_kernel_test::TestResult {
     TestResult::Pass
 }
 kernel_test_in!("memory", smoke_slab_magazine_per_cpu_isolation);
+
+/// Test: magazine push/pop bounds checks reject invalid entries.
+/// Pure `MagazineInner` exercise — addresses are never dereferenced,
+/// only validated as integers.
+fn smoke_slab_magazine_bounds_checks() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    let c = class_for(64).expect("class");
+    let mut mag = MagazineInner {
+        stack: [None; MAG_SIZE],
+        top: 0,
+    };
+    let blk = |addr: usize| NonNull::new(addr as *mut FreeBlock).expect("non-null");
+
+    // Misaligned / mid-block push is rejected, parking nothing.
+    if mag.push(blk(0x1008), c) || mag.top != 0 {
+        return TestResult::Fail("misaligned push accepted");
+    }
+    // Valid push/pop round-trips the exact address.
+    if !mag.push(blk(0x1040), c) {
+        return TestResult::Fail("valid push rejected");
+    }
+    match mag.pop(c) {
+        Some(p) if p.as_ptr() as usize == 0x1040 => {}
+        _ => return TestResult::Fail("pop did not round-trip"),
+    }
+    if mag.pop(c).is_some() {
+        return TestResult::Fail("empty pop returned a block");
+    }
+    // Capacity bound: MAG_SIZE pushes land, the next is rejected.
+    for i in 0..MAG_SIZE {
+        if !mag.push(blk(0x1000 + i * 64), c) {
+            return TestResult::Fail("push below capacity rejected");
+        }
+    }
+    if mag.push(blk(0x2000), c) || mag.top != MAG_SIZE {
+        return TestResult::Fail("push past capacity accepted");
+    }
+    // Corrupt entry on top is discarded by pop, valid one below it
+    // still comes out.
+    mag.stack[MAG_SIZE - 1] = NonZeroU64::new(0x1008);
+    match mag.pop(c) {
+        Some(p) if p.as_ptr() as usize == 0x1000 + (MAG_SIZE - 2) * 64 => {}
+        _ => return TestResult::Fail("pop did not discard corrupt entry"),
+    }
+    // Corrupt `top` past capacity is clamped, not indexed blindly.
+    mag.top = MAG_SIZE + 99;
+    if mag.pop(c).is_none() || mag.top > MAG_SIZE {
+        return TestResult::Fail("corrupt top not clamped");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("memory", smoke_slab_magazine_bounds_checks);
 
 /// Test: magazine spill to global. Push more than `MAG_SIZE`
 /// blocks back into the per-CPU magazine in quick succession;
