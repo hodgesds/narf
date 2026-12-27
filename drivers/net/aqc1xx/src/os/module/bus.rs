@@ -254,7 +254,10 @@ pub mod narf_io {
     }
 
     /// `alloc_coherent(len, domain)`: zeroed, below 2^64, charged to the
-    /// module's DMA device (see `rt`); small sizes come from the [`cache`].
+    /// module's unambiguous DMA device (see `rt::dma_token`; refused when
+    /// more than one function is bound, never charged to the first
+    /// probed function on another function's behalf); small sizes come
+    /// from the [`cache`].
     pub fn alloc_coherent(len: usize, _domain: DomainId) -> Result<DmaBuffer, IoError> {
         let dev = rt::dma_token();
         if dev == 0 || len == 0 {
@@ -379,8 +382,10 @@ pub mod narf_io {
         }
 
         impl DmaPool {
-            /// 0 handle (an empty pool nothing can use) when the kernel
-            /// refused the sizes or the module's domain.
+            /// Unscoped pool: 0 handle (an empty pool nothing can use)
+            /// when the kernel refused the sizes or the module's domain,
+            /// and always under per-domain IOMMU translation, where no
+            /// requester means no usable pool. Prefer [`Self::new_for`].
             pub fn new(buf_len: usize, _domain: DomainId, capacity: usize) -> Self {
                 // SAFETY: plain values.
                 let handle = unsafe { ffi::narf_txpool_create(buf_len, capacity) };

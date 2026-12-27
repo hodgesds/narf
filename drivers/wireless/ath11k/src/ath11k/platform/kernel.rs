@@ -59,20 +59,43 @@ pub mod dma {
         IrqSafeSpinLock::new(None);
 
     pub fn configure(device: &narf_bus::BusDevice) -> Result<(), IoError> {
+        // A second, distinct radio is still refused: this frontend owns
+        // one. The same function is always re-configured, never served
+        // from the cache: `pci_remove` blocks the device and releases
+        // its default IOMMU domain, so after a rescan/reprobe the cached
+        // `DmaDevice` would map into the detached old domain while the
+        // function is attached to a fresh one (every ring/refill would
+        // fault).
         if let Some((address, _)) = DEVICE.lock().as_ref() {
-            return if *address == device.addr {
-                Ok(())
-            } else {
-                Err(IoError::DomainMismatch)
-            };
+            if *address != device.addr {
+                return Err(IoError::DomainMismatch);
+            }
         }
-        let mut dma = narf_bus::dma::configure(device)?;
-        dma.dma_set_mask_and_coherent(super::super::super::mhi::ATH11K_PCI_COHERENT_DMA_MASK)?;
+        let configured = narf_bus::dma::configure(device).and_then(|mut dma| {
+            dma.dma_set_mask_and_coherent(super::super::super::mhi::ATH11K_PCI_COHERENT_DMA_MASK)?;
+            Ok(dma)
+        });
+        let dma = match configured {
+            Ok(dma) => dma,
+            Err(error) => {
+                // Do not keep serving the stale requester after a failed
+                // re-configure (e.g. the function is still DMA-blocked).
+                let mut current = DEVICE.lock();
+                if current
+                    .as_ref()
+                    .is_some_and(|(address, _)| *address == device.addr)
+                {
+                    *current = None;
+                }
+                return Err(error);
+            }
+        };
         let mut current = DEVICE.lock();
         match current.as_ref() {
             Some((address, _)) if *address != device.addr => Err(IoError::DomainMismatch),
-            Some(_) => Ok(()),
-            None => {
+            // Same function: replace unconditionally with the fresh
+            // context (current default domain, mask and coherence).
+            _ => {
                 *current = Some((device.addr, dma));
                 Ok(())
             }
