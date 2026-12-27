@@ -626,7 +626,17 @@ pub fn try_compile(
         })
         .collect();
     let arena = compiled.faults.0.iter().any(|f| f.arena);
-    if narf_memory::bpf_extable::register_image(lo, lo, hi, entries).is_err() {
+    // Whole-body abort recovery rides the same registration: a non-probe
+    // fault in the body (a domain-fence refusal is the designed case)
+    // stops the program at the fault epilogue instead of panicking.
+    let abort = compiled
+        .abort
+        .map(|a| narf_memory::bpf_extable::AbortRange {
+            lo: lo + u64::from(a.lo_off),
+            hi: lo + u64::from(a.hi_off),
+            resume_pc: lo + u64::from(a.resume_off),
+        });
+    if narf_memory::bpf_extable::register_image_with_abort(lo, lo, hi, entries, abort).is_err() {
         bpf_text::free(a);
         return Err(JitSkip::TextUnavailable);
     }

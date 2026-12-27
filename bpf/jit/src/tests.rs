@@ -320,7 +320,10 @@ fn the_arena_fixup_is_the_epilogue_and_not_the_next_instruction() {
     // `mov rsp, r10` resets to the entry frame so a fault inside a subprogram
     // unwinds correctly.
     let arena_epilogue_len = 3 + 3 + 10 + RESTORE.len();
-    let arena_epi = c.code.len() - 2 * arena_epilogue_len;
+    // The fault epilogue (`mov rsp, r10; mov rax, 0; mov rdx, 7; RESTORE`)
+    // is last in the image, after the arena and unaligned epilogues.
+    let fault_epilogue_len = 3 + 10 + 10 + RESTORE.len();
+    let arena_epi = c.code.len() - 2 * arena_epilogue_len - fault_epilogue_len;
     assert_eq!(
         f.fixup_off as usize, arena_epi,
         "the fixup must name the arena epilogue"
@@ -333,6 +336,40 @@ fn the_arena_fixup_is_the_epilogue_and_not_the_next_instruction() {
             0x48, 0xBA, 0x02, 0, 0, 0, 0, 0, 0, 0, // mov rdx, 2 (ARENA_FAULT)
         ],
         "the arena epilogue must reset rsp then return the handle and the arena status"
+    );
+}
+
+#[test]
+fn the_abort_range_covers_the_body_and_names_the_fault_epilogue() {
+    // Whole-body abort recovery: a non-probe fault in the body must stop
+    // the program at the fault epilogue, and a fault in the prologue or
+    // epilogues must not be claimed. The span is exactly the body, and
+    // the resume offset is the fault epilogue with the DOMAIN_FAULT
+    // status — checked as bytes so a status renumbering cannot drift.
+    let c = compile(&verified(&[mov(0, 42), EXIT])).expect("should compile");
+    let abort = c.abort.expect("every image carries abort recovery");
+    assert_eq!(
+        abort.lo_off as usize,
+        PROLOGUE.len(),
+        "the span starts at the first body instruction, past the prologue"
+    );
+    assert!(
+        abort.lo_off < abort.hi_off && abort.hi_off < abort.resume_off,
+        "span {abort:?} must be a non-empty body before the epilogues"
+    );
+    assert_eq!(
+        &c.code[abort.resume_off as usize..abort.resume_off as usize + 23],
+        &[
+            0x4C, 0x89, 0xD4, // mov rsp, r10  — reset to the entry frame
+            0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, // mov rax, 0
+            0x48, 0xBA, 7, 0, 0, 0, 0, 0, 0, 0, // mov rdx, 7 (DOMAIN_FAULT)
+        ],
+        "the fault epilogue must reset rsp and return the domain-fault status"
+    );
+    assert_eq!(
+        abort.resume_off as usize + 23 + RESTORE.len(),
+        c.code.len(),
+        "the fault epilogue ends the image"
     );
 }
 
@@ -1008,9 +1045,10 @@ fn a_fetching_bitwise_arena_atomic_with_r0_source_still_lowers() {
 /// `r12` holds the fuel counter and is likewise callee-saved. `mov r12, rdx`
 /// runs before anything can write rdx, which R3 maps to.
 ///
-/// This is the prologue of a program with **no arena**. An arena program adds a
-/// single `mov r10, rcx` here (pinning the slot base in `r10`) right after the
-/// `sub rsp`, before anything can write `rcx`.
+/// This is the prologue of a program with **no arena**. An arena program adds
+/// the slot-base park (`mov [rsp], rcx`) right after the `sub rsp`, before
+/// anything can write `rcx`. The `mov r10, rsp` anchor is unconditional:
+/// whole-body abort recovery unwinds from it at any call depth.
 const PROLOGUE: &[u8] = &[
     0x55, // push rbp
     0x53, // push rbx
@@ -1019,6 +1057,7 @@ const PROLOGUE: &[u8] = &[
     0x41, 0x56, // push r14
     0x41, 0x57, // push r15
     0x48, 0x83, 0xEC, 0x08, // sub rsp, 8     (SysV alignment; see STACK_ALIGN_PAD)
+    0x49, 0x89, 0xE2, // mov r10, rsp    (anchor the entry rsp)
     0x49, 0x89, 0xD4, // mov r12, rdx   (fuel)
     0x48, 0x89, 0xFD, // mov rbp, rdi
     0x48, 0x89, 0xF7, // mov rdi, rsi
@@ -1456,10 +1495,14 @@ fn golden_kfunc_call_sequence() {
         &[kcall(7), EXIT],
         &[(0, 7, SHIM)],
         &[
+            0x48, 0x83, 0xEC, 0x10, // sub rsp, 16
+            0x4C, 0x89, 0x14, 0x24, // mov [rsp], r10  (preserve the rsp anchor)
             0x4C, 0x89, 0xC1, // mov rcx, r8        SysV arg3 := BPF R4
             0x4D, 0x89, 0xC8, // mov r8, r9         SysV arg4 := BPF R5
             0x49, 0xBB, 0x78, 0x56, 0x34, 0x12, 0xEF, 0xBE, 0xAD, 0xDE, // movabs r11, SHIM
             0x41, 0xFF, 0xD3, // call r11
+            0x4C, 0x8B, 0x14, 0x24, // mov r10, [rsp]
+            0x48, 0x83, 0xC4, 0x10, // add rsp, 16
             0xE9, 0, 0, 0, 0, // jmp -> epilogue
         ],
     );
@@ -1664,12 +1707,16 @@ fn each_call_site_gets_its_own_address() {
         &[kcall(1), kcall(2), EXIT],
         &[(0, 1, 0x1111_2222_3333_4444), (1, 2, 0x5555_6666_7777_8888)],
         &[
+            0x48, 0x83, 0xEC, 0x10, 0x4C, 0x89, 0x14, 0x24, // save r10 anchor
             0x4C, 0x89, 0xC1, 0x4D, 0x89, 0xC8, //
             0x49, 0xBB, 0x44, 0x44, 0x33, 0x33, 0x22, 0x22, 0x11, 0x11, //
             0x41, 0xFF, 0xD3, //
+            0x4C, 0x8B, 0x14, 0x24, 0x48, 0x83, 0xC4, 0x10, // restore r10 anchor
+            0x48, 0x83, 0xEC, 0x10, 0x4C, 0x89, 0x14, 0x24, // save r10 anchor
             0x4C, 0x89, 0xC1, 0x4D, 0x89, 0xC8, //
             0x49, 0xBB, 0x88, 0x88, 0x77, 0x77, 0x66, 0x66, 0x55, 0x55, //
             0x41, 0xFF, 0xD3, //
+            0x4C, 0x8B, 0x14, 0x24, 0x48, 0x83, 0xC4, 0x10, // restore r10 anchor
             0xE9, 0, 0, 0, 0,
         ],
     );

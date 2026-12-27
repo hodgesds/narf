@@ -55,6 +55,7 @@ fn a64_words(code: &[u8]) -> Vec<u32> {
 ///   stp  x24, x25, [sp, #32]
 ///   stur x30, [sp, #48]      ; the link register, which BLR clobbers
 ///   stur x3,  [sp, #56]      ; the arena slot base, in the frame's padding
+///   add x26, sp, #0  ; anchor the entry sp for abort recovery
 ///   mov x24, x2      ; fuel, before anything writes x2 (R2)
 ///   mov x25, x0      ; frame top, before anything writes x0 (R0)
 ///   mov x0, xzr      ; R0 := 0, so an unset R0 cannot return frame_top
@@ -71,12 +72,13 @@ fn a64_words(code: &[u8]) -> Vec<u32> {
 /// by *executing* it rather than by matching these bytes, because a golden
 /// constant pins a bug as faithfully as it pins a fix — which is exactly how
 /// the x86-64 prologue once shipped without `push rbp` and its test passed.
-const A64_PROLOGUE: [u32; 8] = [
+const A64_PROLOGUE: [u32; 9] = [
     0xa9bc_53f3,
     0xa901_5bf5,
     0xa902_67f8,
     0xf803_03fe,
     0xf803_83e3,
+    0x9100_03fa, // add x26, sp, #0 (anchor)
     0xaa02_03f8,
     0xaa00_03f9,
     0xaa1f_03e0,
@@ -102,8 +104,13 @@ const A64_EPILOGUE: [u32; 6] = [
     A64_RESTORE[4],
 ];
 
-/// The out-of-fuel epilogue: `mov x1, #1` then the same restore.
-const A64_OOF_EPILOGUE: [u32; 6] = [
+/// `add sp, x26, #0` — reset `sp` to the entry anchor before unwinding an
+/// epilogue reached from a subprogram or a fault.
+const A64_RESET_SP: u32 = 0x9100_035f;
+
+/// The out-of-fuel epilogue: reset `sp`, `mov x1, #1`, then the restore.
+const A64_OOF_EPILOGUE: [u32; 7] = [
+    A64_RESET_SP,
     0xd280_0021,
     A64_RESTORE[0],
     A64_RESTORE[1],
@@ -118,7 +125,8 @@ const A64_OOF_EPILOGUE: [u32; 6] = [
 /// Reached only through the exception table — nothing branches here. Returning
 /// the handle is why the emitter folds `off16` into `x9` instead of leaving it
 /// in the `LDUR`.
-const A64_ARENA_EPILOGUE: [u32; 7] = [
+const A64_ARENA_EPILOGUE: [u32; 8] = [
+    A64_RESET_SP,
     0xaa09_03e0,
     0xd280_0041,
     A64_RESTORE[0],
@@ -129,11 +137,24 @@ const A64_ARENA_EPILOGUE: [u32; 7] = [
 ];
 
 /// The arena-unaligned epilogue: the same handle return, with status 3.
-/// This is last in the image because ordinary arena faults retain their older
-/// exception-table target while explicit alignment guards branch here.
-const A64_ARENA_UNALIGNED_EPILOGUE: [u32; 7] = [
+const A64_ARENA_UNALIGNED_EPILOGUE: [u32; 8] = [
+    A64_RESET_SP,
     0xaa09_03e0,
     0xd280_0061,
+    A64_RESTORE[0],
+    A64_RESTORE[1],
+    A64_RESTORE[2],
+    A64_RESTORE[3],
+    A64_RESTORE[4],
+];
+
+/// The domain-fault epilogue: reset `sp`, `mov x0, xzr`, `mov x1, #7`
+/// (`status::DOMAIN_FAULT`), then the restore. Last in the image; reached
+/// only through the exception table's whole-body abort range.
+const A64_FAULT_EPILOGUE: [u32; 8] = [
+    A64_RESET_SP,
+    0xaa1f_03e0,
+    0xd280_00e1,
     A64_RESTORE[0],
     A64_RESTORE[1],
     A64_RESTORE[2],
@@ -175,9 +196,9 @@ fn a64_image(items: &[Decoded]) -> (Vec<u32>, core::ops::Range<usize>) {
         &w[..A64_PROLOGUE.len()]
     );
     assert_eq!(
-        &w[w.len() - A64_ARENA_UNALIGNED_EPILOGUE.len()..],
-        &A64_ARENA_UNALIGNED_EPILOGUE,
-        "the image must end with the arena-unaligned epilogue"
+        &w[w.len() - A64_FAULT_EPILOGUE.len()..],
+        &A64_FAULT_EPILOGUE,
+        "the image must end with the domain-fault epilogue"
     );
     let start = A64_PROLOGUE.len() + 2; // the first block's `subs` + `b.lo`
     let end = w
@@ -215,12 +236,33 @@ fn a64_golden_prologue_and_epilogues() {
         "the flag-clearing epilogue is missing"
     );
     assert_ne!(
-        A64_EPILOGUE[0], A64_OOF_EPILOGUE[0],
+        A64_EPILOGUE[0], A64_OOF_EPILOGUE[1],
         "the two epilogues must disagree about the exhaustion flag"
     );
     assert_ne!(
-        A64_ARENA_EPILOGUE[1], A64_ARENA_UNALIGNED_EPILOGUE[1],
+        A64_ARENA_EPILOGUE[2], A64_ARENA_UNALIGNED_EPILOGUE[2],
         "arena faults and unaligned atomics need distinct statuses"
+    );
+}
+
+#[test]
+fn a64_the_abort_range_covers_the_body_and_names_the_fault_epilogue() {
+    let c = aarch64::compile(&verified(&[mov(0, 42), EXIT])).expect("should compile");
+    let abort = c.abort.expect("every image carries abort recovery");
+    assert_eq!(
+        abort.lo_off as usize,
+        A64_PROLOGUE.len() * 4,
+        "the span starts at the first body instruction, past the prologue"
+    );
+    assert!(
+        abort.lo_off < abort.hi_off && abort.hi_off < abort.resume_off,
+        "span {abort:?} must be a non-empty body before the epilogues"
+    );
+    let w = a64_words(&c.code);
+    assert_eq!(
+        &w[abort.resume_off as usize / 4..],
+        &A64_FAULT_EPILOGUE,
+        "the resume offset must name the domain-fault epilogue"
     );
 }
 
@@ -1324,7 +1366,10 @@ fn a64_the_arena_fixup_is_the_epilogue_and_not_the_next_instruction() {
         0,
         None,
     );
-    let arena_epi = w.len() - A64_ARENA_UNALIGNED_EPILOGUE.len() - A64_ARENA_EPILOGUE.len();
+    let arena_epi = w.len()
+        - A64_FAULT_EPILOGUE.len()
+        - A64_ARENA_UNALIGNED_EPILOGUE.len()
+        - A64_ARENA_EPILOGUE.len();
     assert_eq!(
         &w[arena_epi..arena_epi + A64_ARENA_EPILOGUE.len()],
         &A64_ARENA_EPILOGUE,
@@ -2812,9 +2857,11 @@ fn a64_golden_kfunc_call_sequence() {
             0xf2a2_4690, // movk x16, #0x1234, lsl #16
             0xf2d7_ddf0, // movk x16, #0xbeef, lsl #32
             0xf2fb_d5b0, // movk x16, #0xdead, lsl #48
+            0xf81f_0ffa, // str  x26, [sp, #-16]!  (preserve the sp anchor)
             0xf81f_0ffe, // str  x30, [sp, #-16]!  (preserve the return address)
             0xd63f_0200, // blr  x16
             0xf841_07fe, // ldr  x30, [sp], #16
+            0xf841_07fa, // ldr  x26, [sp], #16
             0x1400_0001, // b -> epilogue
         ],
     );

@@ -116,8 +116,8 @@ use narf_bpf_verifier::{KfuncCallSite, VerifiedProgram};
 
 use crate::blocks::{block_len, block_starts};
 use crate::{
-    return_points, status, suspend_points, Compiled, FaultEntry, FaultTable, JitError, ReturnPoint,
-    SuspendPoint, CALL_FRAME_BYTES, CALL_FRAME_RETURN_ID_OFF, CALL_FRAME_SAVED_OFF,
+    return_points, status, suspend_points, AbortRange, Compiled, FaultEntry, FaultTable, JitError,
+    ReturnPoint, SuspendPoint, CALL_FRAME_BYTES, CALL_FRAME_RETURN_ID_OFF, CALL_FRAME_SAVED_OFF,
     CONT_CALL_DEPTH_OFF, CONT_CALL_FRAMES_OFF, CONT_FUEL_OFF, CONT_REGS_OFF, CONT_RESUME_ID_OFF,
     MAX_NATIVE_CALL_FRAMES,
 };
@@ -200,6 +200,7 @@ const fn host(r: Reg) -> u8 {
 struct Emit {
     buf: Vec<u8>,
     faults: Vec<FaultEntry>,
+    abort: Option<AbortRange>,
 }
 
 impl Emit {
@@ -927,6 +928,7 @@ pub fn compile_resolved(
         entry_off: 0,
         suspend_points,
         return_points,
+        abort: e.abort,
     })
 }
 
@@ -960,10 +962,16 @@ fn emit_pass(
     let state_slot = (!suspend_points.is_empty()).then_some(base_reserve);
     let reserve = base_reserve + if state_slot.is_some() { 16 } else { 0 };
 
-    // Whether the program touches an arena at all — if so the base is pinned in
-    // `r10` by the prologue and kfunc calls are wrapped to preserve it.
+    // Whether the program touches an arena at all — if so the base is parked
+    // in the entry frame by the prologue.
     let uses_arena = arena.iter().any(|&a| a);
-    let needs_anchor = uses_arena || state_slot.is_some();
+    // The entry `rsp` is anchored in `r10` for *every* program now, not only
+    // arena/continuation ones: whole-body abort recovery (see
+    // [`crate::AbortRange`]) resumes a non-probe body fault at the fault
+    // epilogue, which resets `rsp` to the anchor before unwinding. Without
+    // an anchor a fault inside a subprogram would unwind from the wrong
+    // frame. Kfunc calls are wrapped to preserve `r10` accordingly.
+    let needs_anchor = true;
 
     emit_prologue(
         &mut e,
@@ -1035,6 +1043,12 @@ fn emit_pass(
     }
     out.push(e.len());
 
+    // The abort span is the emitted body: from the first instruction (the
+    // prologue has anchored `rsp` in `r10` by then) to the first epilogue.
+    // A fault in the prologue itself — a stack push against the guard — is
+    // outside it and stays fatal, as is a fault in any epilogue.
+    let body_lo = out.first().copied().unwrap_or_else(|| e.len());
+    let body_hi = e.len();
     emit_epilogue(&mut e, reserve);
     let oof_at = e.len();
     emit_oof_epilogue(&mut e, reserve, needs_anchor);
@@ -1058,6 +1072,15 @@ fn emit_pass(
     let bad_call_state_at = e.len();
     if !return_points.is_empty() {
         emit_bad_call_state_epilogue(&mut e, reserve, needs_anchor);
+    }
+    let fault_at = e.len();
+    emit_fault_epilogue(&mut e, reserve, needs_anchor);
+    if body_lo < body_hi {
+        e.abort = Some(AbortRange {
+            lo_off: body_lo,
+            hi_off: body_hi,
+            resume_off: fault_at,
+        });
     }
 
     // An arena fault site resumes at the arena epilogue, never at the next
@@ -1515,6 +1538,22 @@ fn emit_suspend_epilogue(e: &mut Emit, reserve: i32, needs_anchor: bool) {
 fn emit_bad_call_state_epilogue(e: &mut Emit, reserve: i32, needs_anchor: bool) {
     emit_reset_rsp_to_anchor(e, needs_anchor);
     mov_reg_imm64(e, hr::RDX, status::BAD_CALL_STATE as i64);
+    emit_restore(e, reserve);
+}
+
+/// The domain-fault epilogue: `rdx = DOMAIN_FAULT`, `rax = 0`.
+///
+/// Reached only through the exception table's whole-body abort range —
+/// nothing branches here. A non-probe data fault in the body (the BPF
+/// domain fence refusing a wild access is the designed case) stops the
+/// program here instead of panicking the kernel. `rsp` is reset to the
+/// entry anchor first, so a fault at any BPF-to-BPF call depth unwinds
+/// the single entry frame; the anchor is set unconditionally in the
+/// prologue and preserved across kfunc calls for exactly this.
+fn emit_fault_epilogue(e: &mut Emit, reserve: i32, needs_anchor: bool) {
+    emit_reset_rsp_to_anchor(e, needs_anchor);
+    mov_reg_imm64(e, hr::RAX, 0);
+    mov_reg_imm64(e, hr::RDX, status::DOMAIN_FAULT as i64);
     emit_restore(e, reserve);
 }
 
@@ -2065,12 +2104,12 @@ fn emit_insn(
                 emit_suspend_checkpoint(e, point, slot, relocs);
                 return Ok(());
             }
-            // `r10` pins the arena base and is caller-saved, so a kfunc call
-            // would destroy it. Save it below `rsp` across the call and reload
-            // it after — 16 bytes so the `call` still sees `rsp % 16 == 0`, and
-            // balanced so nothing downstream sees `rsp` move. Only when the
-            // program uses an arena or continuation; otherwise `r10` holds
-            // nothing.
+            // `r10` anchors the entry `rsp` and is caller-saved, so a kfunc
+            // call would destroy it. Save it below `rsp` across the call and
+            // reload it after — 16 bytes so the `call` still sees
+            // `rsp % 16 == 0`, and balanced so nothing downstream sees `rsp`
+            // move. Unconditional: the anchor is set for every program so
+            // abort recovery can unwind from any depth.
             if needs_anchor {
                 emit_rsp_adjust(e, 5, 16); // sub rsp, 16
                                            // mov [rsp], r10

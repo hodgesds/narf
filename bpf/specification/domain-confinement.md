@@ -82,10 +82,12 @@ Two nuances that make PKS the *right* primitive here:
    per-domain PML4 is needed (that is the AMD-PCID story, §7).
 
 The runtime now enters `DomainId::BPF`; on PKS the dedicated per-CPU atomic
-stack is tagged with that key. JIT text at shared slot 273, maps on the global
-heap, arena slot 275, and sleepable heap stacks remain FRAME-visible. The
-current property is therefore containment from other private subsystem domains,
-with further allocator tagging strengthening the boundary incrementally.
+stack, the arena window (slot 275) and the JIT text window (slot 273) are
+tagged with that key. Maps on the global heap and sleepable heap stacks remain
+FRAME-visible, as do the direct-map aliases of arena/text frames. The current
+property is therefore containment from other private subsystem domains, plus
+BPF-private window memory that foreign domain scopes cannot reach, with
+further allocator tagging strengthening the boundary incrementally.
 
 ## 3. Threat model
 
@@ -126,10 +128,15 @@ store — only the memory that other subsystems have tagged into *their own*
 domains. That is the correct framekernel shape (protection is per-domain, not
 per-privilege), and it means:
 
-- BPF maps, arena frames (slot 275), JIT text, and sleepable heap stacks can
-  stay in FRAME for the core fence. Atomic per-CPU stack pages are now tagged
-  `DomainId::BPF` on PKS, proving that the BPF-owned mapping works without
-  requiring a general domain-aware heap allocator.
+- BPF maps and sleepable heap stacks stay in FRAME for the core fence.
+  Atomic per-CPU stack pages, arena window leaves (slot 275) and JIT text
+  leaves (slot 273, preserved across the seal) are now tagged
+  `DomainId::BPF` on PKS; arena granules carry a per-arena MTE tag on
+  aarch64. That proves the BPF-owned mappings work without requiring a
+  general domain-aware heap allocator. The direct-map aliases of those
+  frames remain FRAME-keyed — alias-complete tagging is refused for pages
+  under a live user mapping (arena) and costs an all-CPU flush per
+  populate, so it is a named remainder, not claimed.
 - The isolation the fence buys today is BPF-from-every-other-subsystem-domain.
   Optionally tagging BPF's private memory into `DOMAIN_BPF` is *hardening* (so a
   confined driver cannot read a map/arena either); it is not needed for the
@@ -363,9 +370,19 @@ The struct_ops consumer and the confinement fence have both landed on PKS.
   the Stage-3 MTE-tag-aware allocator). Validated under KVM: the boot reports
   `domain enforcer: pcid` and the full bpf suite runs green with every
   `run_atomic` behind a real CR3 swap into the BPF PML4.
-- **Non-breaking.** Every page BPF touches today is FRAME (arena/text are mapped
-  with no `pk()`), so no memory-tagging was needed and all runtime smokes pass
-  with the fence live under real PKS.
+- **Arena/text keying.** Arena and text window leaves carry
+  `DomainId::BPF` on PKS (`map_arena_page`, `map_pack_huge`/`map_pack_page`;
+  `seal_mapping` preserves the key), joining the per-CPU stack. Neutral
+  FRAME state allows every key, so syscall, populate, load and introspection
+  paths are unchanged; a foreign domain scope faults on the key. PKS does
+  not gate instruction fetch, so text executability is still W^X/seal.
+- **Fault containment.** Both JIT backends anchor the entry stack for every
+  program (`r10` / `x26`, preserved across kfunc calls) and emit a fault
+  epilogue; `jit_glue` registers a whole-body abort range with the extable
+  beside the exact probe/arena sites. A non-probe data fault in the body —
+  the domain fence refusing a wild access is the designed case — stops the
+  program as `Trap::DomainFault` instead of panicking. Prologue/epilogue
+  faults and faults in kernel text (interpreter, kfunc shims) stay fatal.
 - **Proof.** `smoke_bpf_domain_confines_cross_domain_writes` (`bpf`, x86_64):
   under `crate::domain::enter()`, a store into a `SCHED`-tagged page takes a
   PK-`#PF` (vector 14, error-code bit 5) while a store into a `BPF`-tagged page
@@ -385,6 +402,8 @@ unnecessary. The AMD PCID and aarch64 MTE backends are now wired (the x86_64 sea
 dispatches PKS/PCID; the aarch64 seam does a structural MTE save). Remaining:
 subsystem memory-tagging (which turns the fence from "isolates BPF from other
 domains" into "protects the cap table", once `capabilities/` tags its table into
-`CAPS`), optional BPF-private-memory tagging into `DOMAIN_BPF` (hardening), and —
+`CAPS`), map-storage keying (needs the §5/§10.4 cross-domain map-sharing call:
+native consumers in another domain would fault on BPF-keyed map bytes),
+alias-complete tagging of arena/text frames, sleepable heap-stack keying, and —
 for MTE — the Stage-3 tag-aware allocator that upgrades the structural save into
 real tag-fault enforcement.
