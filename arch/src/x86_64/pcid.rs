@@ -105,6 +105,18 @@ pub fn process_pcid_cpu_count() -> u64 {
 #[unsafe(no_mangle)]
 pub(crate) static NARF_X86_FRAME_PML4: AtomicU64 = AtomicU64::new(0);
 
+/// Range of [`NARF_X86_FRAME_PML4`], for `FRAME_TCB` tagging
+/// (frame/ `tcb`): trap/syscall/`kernel_switch` entry read it
+/// before neutralising rights, in the same prefix as the CR4
+/// cache (`cr::tcb_ranges`), so it carries the same key.
+pub fn tcb_range() -> (&'static str, u64, u64) {
+    (
+        "FRAME PML4",
+        core::ptr::addr_of!(NARF_X86_FRAME_PML4) as u64,
+        core::mem::size_of_val(&NARF_X86_FRAME_PML4) as u64,
+    )
+}
+
 /// Per-domain PML4 registry. Zero = "no per-domain PML4; fall back to
 /// bootstrap." Populated lazily by `set_domain_pml4` once `memory/`
 /// can hand back cloned PML4s.

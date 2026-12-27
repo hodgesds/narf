@@ -115,17 +115,30 @@ built-in drivers except boundary types on the NVMe pilot:
    prerequisite bit for it is still not flipped, because closure
    also needs the allocation sites of a closed domain to be the
    ones that actually run scoped;
-2. domain-keyed stack — else first push/call faults (stack is
-   key 0 today, `memory/src/kstack.rs`);
-3. `FRAME_TCB` tagging + direct-map alias audit
-   (`FRAME_CONFINEMENT.md` slice 1 landed gated; tagging not done);
-4. traps survive a closed scope: trap entry saves rights and
-   switches to FRAME before Rust (x86_64 `trap_entry.S` does), and
-   on PKS the IDT, GDT, TSS and trap stacks are on a key the scope
-   leaves open. The CPU uses those before the first instruction of
-   the entry stub, with the interrupted rights, and today they are
-   FRAME memory: an IRQ, NMI or fault in a closed scope triple
-   faults (also the blocker for IRQ-context scoping);
+2. domain-keyed stack — mechanism landed (`kstack::alloc_in_domain`,
+   domain-declared stackful tasks, gated entry verifies the
+   executing stack's key and refuses otherwise); a domain sets the
+   bit only when its dispatch actually runs on such a stack;
+3. `FRAME_TCB` tagging + direct-map alias audit — IDT, BSP/AP
+   GDT+TSS, guarded trap stacks, BSP GS block, NMI GS table,
+   entry-prefix statics (CR4 cache, FRAME PML4), early page tables
+   and the PT registry are tagged on every alias when frame
+   confinement is on, and gated entry additionally requires that
+   tagging to be live-verified (a failed range, BSP or AP, leaves
+   the gate refused — a prerequisite record alone cannot close
+   FRAME). AP GS heap blocks, capability tables and the remaining
+   registries are not tagged, so the record bit stays false;
+4. traps survive a closed scope — trap entry saves rights and
+   switches to FRAME+TCB plus the interrupted keys before Rust
+   (no all-allow relax; syscall/`kernel_switch` install neutral
+   FRAME+TCB, IRQ handlers narrow to FRAME+TCB+declared domain),
+   the closed value leaves the TCB key read-only for the
+   IDT/GDT/TSS reads, and gated entry swaps domain-keyed
+   IST/rsp0 trap stacks (plus the `gs:[8]` mirror) into the TSS
+   under transition rights before narrowing. What remains is
+   execution: IRQ/NMI/#MC and a deliberate fault taken with FRAME
+   closed have not been verified on PKS hardware, so the bit
+   stays false;
 5. built-in fault containment — module trampoline + quarantine
    exist on x86_64 (`modules::fault_guard`); built-in has neither,
    and aarch64 has no trampoline at all;
@@ -136,8 +149,9 @@ built-in drivers except boundary types on the NVMe pilot:
 `nvme_frame_close_gate(true)` therefore returns
 `Refused { missing_mask: 0b011_1111 }`. That is the honest
 slice-4 state: mechanism ready, pilot gated, closure unsafe
-until 1-6 land. Enabling the flag in production today would
-change nothing except log the refusal — by design.
+until the remaining prerequisites land and the trap path is
+verified on PKS hardware. Enabling the flag in production today
+would change nothing except log the refusal — by design.
 
 Deliberate-fault fixture:
 `smoke_frame_close_deliberate_fault` (nvme/boundary) proves on
@@ -145,10 +159,11 @@ live PKS that the FRAME-closed PKRS value goes live and is
 restored from a register in a scope that touches no memory, and
 that a load a scope denies (another domain's page, FRAME open)
 raises #PF on its protection key and recovers the same way; skips
-where PKS is inactive. It cannot fault with FRAME closed: the CPU
-reads the IDT, GDT and TSS and pushes the trap frame with the
-rights in force, so the #PF is undeliverable and the CPU triple
-faults (prerequisite 4).
+where PKS is inactive. It does not fault with FRAME closed: it
+installs the domain-only value that also denies the TCB key, so
+the trap would be undeliverable. Faulting under the production
+closed shape (TCB read-only, domain trap stacks swapped in) is
+the outstanding PKS-hardware verification (prerequisite 4).
 `smoke_nvme_boundary_pilot_classification` pins the pilot
 classification and the gate refusal mask.
 

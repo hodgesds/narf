@@ -190,13 +190,16 @@ mod tests {
     ///   from a register. The load is of a page keyed to another driver
     ///   domain, with FRAME open.
     ///
-    /// No fault can be taken with FRAME closed: the CPU reads the IDT, GDT
-    /// and TSS and pushes the trap frame with supervisor data accesses,
-    /// which IA32_PKRS checks as any other, and all of those are FRAME
-    /// memory. The #PF of a FRAME load there cannot be delivered, nor the
-    /// #DF after it, and the CPU shuts down (triple fault). Those tables
-    /// and stacks need a key the scope leaves open first, which is part of
-    /// `FrameClosePrerequisites::trap_entry_switch`.
+    /// No fault is taken with FRAME closed here: this fixture installs
+    /// `pkrs_for_only`, which denies the TCB key too, so the CPU could
+    /// not read the `FRAME_TCB`-tagged IDT/GDT/TSS or push the trap
+    /// frame onto the read-only TCB stacks — the #PF would be
+    /// undeliverable and the CPU would triple fault. The production
+    /// closed value (`pkrs_for_frame_closed`) leaves the TCB key
+    /// read-only and gated entry swaps in domain-keyed trap stacks;
+    /// exercising a fault under that shape is the PKS-hardware
+    /// verification `FrameClosePrerequisites::trap_entry_switch`
+    /// still waits on, and this fixture does not claim it.
     ///
     /// Skips without live PKS (PCID/MTE cannot express closure;
     /// `enter_domain_only` refuses there).

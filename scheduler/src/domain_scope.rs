@@ -211,6 +211,22 @@ impl BuiltinDomainScope {
         if !current_stack_keyed_to(domain) {
             return (Self::enter(domain), FrameCloseDecision::BackendCannotClose);
         }
+        // The record is caller-asserted; the trap-table half is
+        // checked against live state frame recorded at boot/AP
+        // bring-up (every trap-table range tagged FRAME_TCB and
+        // the swap hooks installed). A record claiming those
+        // bits over an untagged IDT/GDT/TSS — or with frame
+        // confinement off — refuses here instead of triple
+        // faulting on the first trap in the closed scope.
+        let live_missing = narf_lib::boundary::frame_close_live_missing_mask();
+        if live_missing != 0 {
+            return (
+                Self::enter(domain),
+                FrameCloseDecision::Refused {
+                    missing_mask: live_missing,
+                },
+            );
+        }
         // Close: same pinning/logical-scope dance as `enter`, but
         // hardware rights allow only `domain`.
         let preempt = crate::preempt_disable();
@@ -916,8 +932,9 @@ mod tests {
     kernel_test_in!("scheduler/domain", smoke_domain_task_enters_per_poll);
     /// Even a gate record claiming every prerequisite cannot close
     /// FRAME on a stack that is not keyed to the domain: the gated
-    /// entry verifies the executing stack itself and downgrades to
-    /// the ordinary scope. This is the refusal that keeps a false
+    /// entry verifies the executing stack itself (and then the
+    /// live trap-table verification) and downgrades to the
+    /// ordinary scope. This is the refusal that keeps a false
     /// record from triple-faulting on the first push.
     fn smoke_gated_close_refuses_on_unkeyed_stack() -> TestResult {
         use narf_lib::boundary::{FrameCloseDecision, FrameCloseGate, FrameClosePrerequisites};

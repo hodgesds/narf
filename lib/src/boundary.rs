@@ -27,12 +27,15 @@
 //! This module is types and policy only. It does not switch hardware
 //! rights: that is `DomainPrimitive::enter_domain` (FRAME + domain)
 //! and `enter_domain_only` (domain only, FRAME closed), gated by
-//! [`FrameCloseGate`]. Closing FRAME inside a domain today would
-//! fault on the first stack push: built-in stacks, globals and the
-//! ordinary heap are all key 0 / untagged. The gate therefore
-//! refuses until every prerequisite in [`FrameClosePrerequisites`]
-//! is actually true, and the refusal names what is missing. A flag
-//! alone never closes FRAME.
+//! [`FrameCloseGate`]. The mechanism and several prerequisites
+//! exist (domain-keyed stacks and trap stacks, `FRAME_TCB` trap
+//! tables, scoped trap/IRQ/syscall entry), but no domain has the
+//! whole record verified — built-in fault containment, enumerated
+//! ABI crossings and per-domain boundary types among them — so
+//! the gate refuses everywhere today, and the refusal names what
+//! is missing. A flag alone never closes FRAME, and neither does
+//! a prerequisite record alone: the trap-table half must also be
+//! live-verified ([`frame_close_live_missing_mask`]).
 
 use crate::id::DomainId;
 
@@ -411,22 +414,26 @@ pub struct FrameClosePrerequisites {
     /// TCB pages tagged `FRAME_TCB` (key 15) with the direct-map
     /// alias audit done, so "FRAME closed" denies something real
     /// instead of only denying key 0 while aliases stay open. The
-    /// IDT, BSP/AP GDT+TSS blocks and guarded trap stacks are
-    /// tagged on every alias when frame confinement is on; the
-    /// per-CPU GS block, page tables, capability tables and
+    /// IDT, BSP/AP GDT+TSS blocks, guarded trap stacks, BSP GS
+    /// block, entry-prefix statics (CR4 cache, FRAME PML4, NMI GS
+    /// table), early page tables and the PT registry are tagged
+    /// on every alias when frame confinement is on, and that half
+    /// is live-verified ([`frame_close_live_missing_mask`]); the
+    /// AP GS heap blocks, capability tables and the remaining
     /// registries are not, so this stays false until they are.
     pub frame_tcb_tagged: bool,
     /// A trap survives a FRAME-closed scope: trap entry saves domain
     /// rights and switches to FRAME+TCB (plus the interrupted
     /// keys) before Rust runs, IRQ handlers run in their declared
-    /// domain scope, and the closed rights leave the TCB key
+    /// domain scope, the closed rights leave the TCB key
     /// read-only so the CPU can read the IDT/GDT/TSS with the
-    /// interrupted rights. What remains: the CPU pushes the trap
-    /// frame before the stub widens rights, so the TSS IST/rsp0
-    /// stacks must be domain-keyed for the scope (swapped in on
-    /// entry), and the whole path must be verified on PKS
-    /// hardware. Until then an interrupt or fault in a closed
-    /// scope can still triple fault, and this stays false.
+    /// interrupted rights, and gated entry swaps domain-keyed
+    /// IST/rsp0 trap stacks into the TSS before narrowing (the CPU
+    /// pushes the trap frame before the stub widens rights).
+    /// What remains is verification: the whole path — IRQ, NMI,
+    /// #MC and a deliberate fault taken with FRAME closed — has
+    /// not been executed on PKS hardware, so this stays false
+    /// until it has. An unverified path can still triple fault.
     pub trap_entry_switch: bool,
     /// A domain fault quarantines the domain instead of panicking
     /// the kernel, for built-in drivers (module containment exists
@@ -522,6 +529,45 @@ pub enum FrameCloseDecision {
     /// closure (PCID shared FRAME slots, MTE untagged FRAME, or no
     /// backend active). Ordinary scope; never claim closure.
     BackendCannotClose,
+}
+
+/// Live-verified half of the FRAME-close prerequisites, as a
+/// [`FrameClosePrerequisites::missing_mask`]-shaped bitmask.
+///
+/// The prerequisite record is caller-asserted; for the two bits
+/// the kernel can check itself it must not be trusted alone.
+/// Frame records bit 2 (`frame_tcb_tagged`) and bit 3
+/// (`trap_entry_switch`) here only after every trap-table range
+/// actually tagged `FRAME_TCB` on every alias *and* the
+/// domain trap-stack swap hooks are installed; any tagging
+/// failure (BSP or a later AP) clears them again. Verified here
+/// means exactly that — it does not verify the AP GS blocks,
+/// capability tables or registries the record's bit 2 also
+/// covers, the other five prerequisites, or PKS hardware
+/// behaviour. `BuiltinDomainScope::enter_gated` refuses a
+/// `Close` verdict while [`frame_close_live_missing_mask`] is
+/// non-zero, so a false record cannot close FRAME on an
+/// untagged IDT/GDT/TSS.
+static FRAME_CLOSE_LIVE_VERIFIED: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
+/// Record live-verified prerequisite bits (frame boot / AP
+/// bring-up only; see [`FRAME_CLOSE_LIVE_VERIFIED`]).
+pub fn record_frame_close_live_verified(mask: u32) {
+    FRAME_CLOSE_LIVE_VERIFIED.fetch_or(mask, core::sync::atomic::Ordering::AcqRel);
+}
+
+/// Clear live-verified prerequisite bits after a tagging failure:
+/// the gate must fail closed again, not keep a stale verification.
+pub fn clear_frame_close_live_verified(mask: u32) {
+    FRAME_CLOSE_LIVE_VERIFIED.fetch_and(!mask, core::sync::atomic::Ordering::AcqRel);
+}
+
+/// Bits 2 and 3 of the prerequisite mask that are not
+/// live-verified. Zero only once frame has recorded both.
+pub fn frame_close_live_missing_mask() -> u32 {
+    const LIVE_BITS: u32 = (1 << 2) | (1 << 3);
+    LIVE_BITS & !FRAME_CLOSE_LIVE_VERIFIED.load(core::sync::atomic::Ordering::Acquire)
 }
 
 impl FrameCloseGate {
@@ -946,6 +992,25 @@ mod tests {
             ..ready
         };
         assert_eq!(off.decide(DomainId::DRIVER_1), FrameCloseDecision::Disabled);
+    }
+
+    #[test]
+    fn frame_close_live_verification_fails_closed() {
+        // Whatever boot recorded, clearing both live bits must
+        // report both missing, recording must clear the report,
+        // and a later failure must re-arm the refusal. Restore
+        // the prior state so the test leaves no trace.
+        let prior = frame_close_live_missing_mask();
+        clear_frame_close_live_verified((1 << 2) | (1 << 3));
+        assert_eq!(frame_close_live_missing_mask(), (1 << 2) | (1 << 3));
+        record_frame_close_live_verified(1 << 2);
+        assert_eq!(frame_close_live_missing_mask(), 1 << 3);
+        record_frame_close_live_verified(1 << 3);
+        assert_eq!(frame_close_live_missing_mask(), 0);
+        clear_frame_close_live_verified((1 << 2) | (1 << 3));
+        assert_eq!(frame_close_live_missing_mask(), (1 << 2) | (1 << 3));
+        record_frame_close_live_verified(((1 << 2) | (1 << 3)) & !prior);
+        assert_eq!(frame_close_live_missing_mask(), prior);
     }
 
     #[test]

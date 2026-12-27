@@ -23,20 +23,35 @@
 //! * the IDT page and the BSP GDT/TSS pages are tagged key 15 on
 //!   every kernel alias ([`tag_bsp_trap_tables`], after the MMU
 //!   handoff), and each AP's GDT/TSS block is tagged at AP
-//!   bring-up ([`tag_ap_block`]).
+//!   bring-up ([`tag_ap_block`]);
+//! * the BSP GS block, the NMI GS table, the entry-prefix
+//!   statics trap/syscall/`kernel_switch` entry read before
+//!   widening rights (CR4 cache, FRAME PML4), the early page
+//!   tables and the PT registry are tagged the same way — an
+//!   untagged one faults in the entry prefix of the first trap
+//!   taken with FRAME closed, recursively;
+//! * only when every one of those ranges tagged successfully
+//!   are the domain trap-stack swap hooks installed and the
+//!   trap-table half of the FRAME-close gate recorded
+//!   live-verified (`narf_lib::boundary`); any failure, BSP or
+//!   AP, leaves/clears the verification so the gate fails
+//!   closed instead of trusting a prerequisite record.
 //!
 //! What it does not do: close FRAME. Every admitted scope still
 //! allows the TCB key read-write (domain scopes, trap scope, IRQ
-//! scope) or runs all-allow (FRAME context), so tagging changes
-//! no access today — it is the prerequisite that lets a future
-//! closed scope leave key 15 read-only for the tables while its
-//! trap stacks are domain-keyed. The per-CPU GS block is not
-//! tagged yet: it is a 64-byte allocation sharing a slab page
-//! with neighbours, and tagging that page would key them too;
-//! it needs a dedicated TCB page first. Co-located neighbours on
-//! the BSP table pages are tagged with the tables for the same
-//! reason in reverse — the pages are the unit PKS can name, and
-//! every scope that touches them allows the key today.
+//! scope), the closed scope leaves it read-only, and neutral
+//! FRAME context allows it — so tagging changes no access today;
+//! it is the prerequisite that lets a closed scope take a trap
+//! while its trap stacks are domain-keyed. The AP GS blocks are
+//! not tagged yet: each is a 64-byte heap allocation sharing a
+//! slab page with neighbours, and tagging that page would key
+//! them too; they need a dedicated TCB page first (they are only
+//! touched after trap entry widens to FRAME+TCB, so they do not
+//! block trap delivery, but they do block the gate record's
+//! `frame_tcb_tagged` bit). Co-located neighbours on the tagged
+//! pages are keyed with them for the same reason in reverse —
+//! the pages are the unit PKS can name, and every scope that
+//! touches them allows the key today.
 
 use core::fmt::Write;
 
@@ -77,9 +92,11 @@ pub fn alloc_trap_stack(
 }
 
 /// Tag one VA range's pages `FRAME_TCB` on every kernel alias,
-/// logging the outcome. Failure leaves the range FRAME-keyed and
-/// is reported, never silently claimed as tagged.
-fn tag_range(what: &str, va: u64, len: u64) {
+/// logging the outcome and returning whether it tagged. Failure
+/// leaves the range FRAME-keyed and is reported, never silently
+/// claimed as tagged — callers must not record live verification
+/// or install the trap-stack hooks on a partial tagging.
+fn tag_range(what: &str, va: u64, len: u64) -> bool {
     // SAFETY: the range names leaked trap-table pages that are
     // never freed or reused; every scope touching them allows
     // key 15 or runs all-allow (module header).
@@ -95,15 +112,22 @@ fn tag_range(what: &str, va: u64, len: u64) {
                 narf_console::Writer,
                 "  tcb: {what} tagged FRAME_TCB ({pages} page(s) newly keyed)"
             );
+            true
         }
         Err(e) => {
             let _ = writeln!(
                 narf_console::Writer,
                 "  tcb: {what} stays FRAME-keyed: {e:?}"
             );
+            false
         }
     }
 }
+
+/// Prerequisite-mask bits (see `narf_lib::boundary`) this module
+/// live-verifies: `frame_tcb_tagged` (2) and `trap_entry_switch`
+/// (3), in the narrow trap-table sense documented there.
+const LIVE_VERIFIED_BITS: u32 = (1 << 2) | (1 << 3);
 
 /// Tag the BSP's IDT and GDT/TSS pages `FRAME_TCB`. Called once
 /// after the MMU handoff and the guarded-stack moves, when the
@@ -120,21 +144,40 @@ pub fn tag_bsp_trap_tables() {
     if !frame_confinement_on() {
         return;
     }
+    let mut all_tagged = true;
     let (va, len) = super::idt::idt_range();
-    tag_range("IDT", va, len);
+    all_tagged &= tag_range("IDT", va, len);
     for (what, va, len) in super::gdt::bsp_table_ranges() {
-        tag_range(what, va, len);
+        all_tagged &= tag_range(what, va, len);
     }
     for (what, va, len) in super::percpu::tcb_ranges() {
-        tag_range(what, va, len);
+        all_tagged &= tag_range(what, va, len);
     }
+    // Entry-prefix statics: read before rights widen, so an
+    // untagged page here is a recursive fault in a closed scope.
+    for (what, va, len) in narf_arch::x86_64::cr::tcb_ranges() {
+        all_tagged &= tag_range(what, va, len);
+    }
+    let (what, va, len) = narf_arch::x86_64::pcid::tcb_range();
+    all_tagged &= tag_range(what, va, len);
     for (what, va, len) in narf_memory::tcb_static_ranges() {
-        tag_range(what, va, len);
+        all_tagged &= tag_range(what, va, len);
+    }
+    if !all_tagged {
+        // Fail closed: no swap hooks, no live verification, so
+        // gated entry downgrades instead of closing FRAME over
+        // an untagged trap table.
+        let _ = writeln!(
+            narf_console::Writer,
+            "  tcb: trap-table tagging incomplete; FRAME-close gate stays refused"
+        );
+        return;
     }
     narf_scheduler::domain_scope::set_trap_stack_hooks(
         swap_domain_trap_stacks,
         restore_domain_trap_stacks,
     );
+    narf_lib::boundary::record_frame_close_live_verified(LIVE_VERIFIED_BITS);
 }
 
 /// Protection key of the kernel stack containing `sp`, or -1 for an
@@ -153,7 +196,13 @@ pub fn tag_ap_block(va: u64, len: u64) {
     if !frame_confinement_on() {
         return;
     }
-    tag_range("AP GDT/TSS block", va, len);
+    if !tag_range("AP GDT/TSS block", va, len) {
+        // This CPU's trap tables stayed FRAME-keyed: a closed
+        // scope here could not take a trap. Clear the live
+        // verification globally rather than let the gate close
+        // FRAME on the strength of the BSP's tagging.
+        narf_lib::boundary::clear_frame_close_live_verified(LIVE_VERIFIED_BITS);
+    }
 }
 
 /// Per-(CPU,domain) domain-keyed trap stacks, leaked: a trap may be
@@ -224,6 +273,15 @@ fn domain_trap_tops(domain: u8) -> Option<[u64; 6]> {
             .ok()?;
             *top = stack.top() & !0xF;
             core::mem::forget(stack);
+            // Same verification the cached path applies: a top
+            // the registry does not key to this domain would
+            // fault on the CPU's trap-frame push in a closed
+            // scope, so refuse the swap instead.
+            if narf_memory::kstack::stack_domain(*top - 1)
+                != Some(narf_lib::id::DomainId::new(domain))
+            {
+                return None;
+            }
         }
         Some(tops)
     }
