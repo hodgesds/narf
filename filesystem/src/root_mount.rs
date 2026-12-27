@@ -478,12 +478,105 @@ pub fn try_mount_root(
         || narf_boot::args().value("rd.luks.prompt").is_some())
         && result.is_err()
     {
+        let (blocks, bus, storage, bound, failed) =
+            report_root_failure(spec.selector.as_ref(), &result);
         panic!(
-            "encrypted root required; refusing initramfs fallback: {:?}",
+            "encrypted root required; refusing initramfs fallback: {:?}\n\
+             root inventory: block={blocks} bus={bus} storage={storage} \
+             storage_bound={bound} failed_probes={failed}",
             result
         );
     }
     result
+}
+
+/// Failure-only inventory: root selection can fail before a filesystem exists
+/// to persist a boot log. Use cached registry metadata, without more disk I/O.
+fn report_root_failure(
+    selector: Option<&crate::root_selector::RootSelector>,
+    result: &Result<MountReport, RootMountError>,
+) -> (usize, usize, usize, usize, usize) {
+    use core::fmt::Write as _;
+    let devices = narf_block::block_devices();
+    let _ = writeln!(
+        narf_console::Writer,
+        "root-mount: {selector:?}: {result:?}; {} registered block device(s)",
+        devices.len()
+    );
+    for entry in devices.iter().take(32) {
+        let uuid = entry.partition.as_ref().map(|meta| meta.fs_uuid.as_str());
+        let _ = writeln!(
+            narf_console::Writer,
+            "root-mount: device={} volume_uuid={uuid:?} eligible={}",
+            entry.name,
+            narf_block::disk_policy::automount_allowed(entry.name)
+        );
+    }
+    if devices.len() > 32 {
+        let _ = writeln!(narf_console::Writer, "root-mount: further devices omitted");
+    }
+    let bus_devices = narf_bus::devices();
+    let bound = narf_bus::driver_match::bound_devices();
+    let failed = narf_bus::driver_match::failed_count();
+    let _ = writeln!(
+        narf_console::Writer,
+        "root-mount: bus devices={} bound={} failed probes={}",
+        bus_devices.len(),
+        bound.len(),
+        failed
+    );
+    for device in bus_devices
+        .iter()
+        .filter(|device| device.id.class >> 16 == 0x01)
+        .take(16)
+    {
+        let driver = bound
+            .iter()
+            .find(|(candidate, _)| candidate.addr == device.addr)
+            .map(|(_, name)| *name);
+        let _ = writeln!(
+            narf_console::Writer,
+            "root-mount: storage {:?} {:04x}:{:04x} class={:06x} driver={driver:?}",
+            device.addr,
+            device.id.vendor,
+            device.id.device,
+            device.id.class
+        );
+    }
+    (
+        devices.len(),
+        bus_devices.len(),
+        bus_devices
+            .iter()
+            .filter(|device| device.id.class >> 16 == 0x01)
+            .count(),
+        bound
+            .iter()
+            .filter(|(device, _)| device.id.class >> 16 == 0x01)
+            .count(),
+        failed,
+    )
+}
+
+/// Identify the container before filesystem signatures: encrypted keyslot
+/// bytes may themselves happen to contain a filesystem magic value.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RootVolumeKind {
+    Luks,
+    Filesystem(FsType),
+}
+
+pub(crate) fn root_volume_kind(
+    dev: &Arc<dyn BlockDeviceSync>,
+) -> Result<Option<RootVolumeKind>, RootMountError> {
+    match narf_block::encrypted::probe_luks_volume(dev.as_ref()) {
+        Ok(Some(_)) => Ok(Some(RootVolumeKind::Luks)),
+        Ok(None) => Ok(detect_filesystem(dev)
+            .ok()
+            .flatten()
+            .map(RootVolumeKind::Filesystem)),
+        Err(error) => Err(RootMountError::LuksUnlock(error)),
+    }
 }
 
 /// The boot-root mapping published for this candidate, withdrawn unless the
@@ -612,9 +705,9 @@ pub fn try_mount_root_with_options(
         }
         let mut dev = entry.dev.clone();
         let mut unlocked_luks = None;
-        let detect = match detect_filesystem(&dev) {
-            Ok(Some(t)) => t,
-            Ok(None) | Err(_) => {
+        let detect = match root_volume_kind(&dev) {
+            Ok(Some(RootVolumeKind::Filesystem(t))) => t,
+            Ok(Some(RootVolumeKind::Luks)) => {
                 match narf_block::encrypted::open_luks_with_provider(dev.clone()) {
                     Ok(unlocked) => {
                         let detected = narf_block::fs_detect::detect_filesystem_sync(&unlocked);
@@ -630,6 +723,11 @@ pub fn try_mount_root_with_options(
                         continue;
                     }
                 }
+            }
+            Ok(None) => continue,
+            Err(error) => {
+                last_error = Some(error);
+                continue;
             }
         };
         if unlocked_luks.is_none()

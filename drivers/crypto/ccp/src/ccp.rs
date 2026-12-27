@@ -23,8 +23,9 @@
 // - drivers/crypto/ccp/sp-dev.c (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/drivers/crypto/ccp/sp-dev.c
 //   Original authors: Tom Lendacky, Gary R Hook, Brijesh Singh (Advanced Micro Devices, Inc.)
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
 // Modified for NARF. Attribution updated 2026-12-15.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! AMD CCP v5 bound as a device: queue bring-up, the per-device
 //! request queue, interrupt-driven command completion, and the
@@ -205,6 +206,7 @@ pub struct QueueStats {
 
 /// One bound CCP.
 pub struct CcpDevice {
+    dma: narf_io::DmaDevice,
     name: String,
     variant: Variant,
     queues: Vec<QueueInfo>,
@@ -238,8 +240,8 @@ pub enum InitError {
     NoMemory,
 }
 
-pub(crate) fn alloc_dma(len: usize) -> Result<DmaBuffer, InitError> {
-    narf_io::alloc_coherent_masked(len, DomainId::DRIVER_0, DMA_MASK)
+pub(crate) fn alloc_dma(dma: &narf_io::DmaDevice, len: usize) -> Result<DmaBuffer, InitError> {
+    dma.alloc_coherent_masked(len, DomainId::DRIVER_0, DMA_MASK)
         .map_err(|_| InitError::NoMemory)
 }
 
@@ -354,6 +356,16 @@ impl CcpDevice {
     /// configuration, then `ccp5_init` for every exposed queue that
     /// gets an LSB region of its own.
     pub fn init(
+        mmio: Box<dyn CcpMmio + Send>,
+        variant: Variant,
+        name: String,
+    ) -> Result<Arc<Self>, InitError> {
+        Self::init_for(narf_io::DmaDevice::coherent(), mmio, variant, name)
+    }
+
+    /// Initialize queues in the probed requester's address space.
+    pub fn init_for(
+        dma: narf_io::DmaDevice,
         mut mmio: Box<dyn CcpMmio + Send>,
         variant: Variant,
         name: String,
@@ -422,9 +434,15 @@ impl CcpDevice {
         let mut queues = Vec::new();
         let mut states = Vec::new();
         for (id, lsb) in plan {
-            let ring = alloc_dma(Q_RING_BYTES as usize)?;
-            let bounce = alloc_dma(BOUNCE_BYTES)?;
-            let stage = alloc_dma(STAGE_BYTES)?;
+            let ring = dma
+                .alloc_coherent(Q_RING_BYTES as usize, DomainId::DRIVER_0)
+                .map_err(|_| InitError::NoMemory)?;
+            let bounce = dma
+                .alloc_coherent(BOUNCE_BYTES, DomainId::DRIVER_0)
+                .map_err(|_| InitError::NoMemory)?;
+            let stage = dma
+                .alloc_coherent(STAGE_BYTES, DomainId::DRIVER_0)
+                .map_err(|_| InitError::NoMemory)?;
             let ring_bus = ring.dma_addr().raw();
             // Ring base and size (ccp5_init's "configure size of each
             // virtual queue").
@@ -461,6 +479,7 @@ impl CcpDevice {
             });
         }
         Ok(Arc::new(Self {
+            dma,
             name,
             variant,
             queues,
@@ -1260,6 +1279,9 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
     };
     // ccp_alloc_struct numbers every CCP, usable or not.
     let rng_name = crate::ccp_rng::next_name();
+    narf_bus::pci::prepare_memory_probe(&cap, &device).map_err(|_| ProbeError::BadDevice)?;
+    let dma =
+        narf_bus::dma::configure_masked(&device, DMA_MASK).map_err(|_| ProbeError::BadDevice)?;
     use narf_bus::pci::cmd;
     narf_bus::pci::set_command(
         &cap,
@@ -1279,7 +1301,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
         }
         _ => String::from("ccp"),
     };
-    let dev = match CcpDevice::init(Box::new(BarMmio(bar)), variant, name.clone()) {
+    let dev = match CcpDevice::init_for(dma, Box::new(BarMmio(bar)), variant, name.clone()) {
         Ok(d) => d,
         Err(InitError::NoAccess) => {
             log(format_args!(
@@ -1342,7 +1364,8 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
 /// leaving the guard bytes past the end untouched.
 pub fn memcpy_selftest(dev: &Arc<CcpDevice>) -> bool {
     const LEN: usize = 4096;
-    let (Ok(mut src), Ok(mut dst)) = (alloc_dma(LEN), alloc_dma(LEN + 64)) else {
+    let (Ok(mut src), Ok(mut dst)) = (alloc_dma(&dev.dma, LEN), alloc_dma(&dev.dma, LEN + 64))
+    else {
         return false;
     };
     for (i, b) in src.as_mut_slice().iter_mut().enumerate() {

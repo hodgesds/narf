@@ -29,6 +29,13 @@ such controllers; it never starts, resets, or speaks to the ICM firmware.
 
 ## 3. Public interface
 
+The native connection manager constructs its control ring with the NHI's
+requester-scoped DMA context. `Ring::new_for(dma, bar, hops, intel)` retains
+it; `DataRingPair::new(&dma, ...)` uses it for descriptor and packet buffers.
+An XDomain CPU delivery copy uses staging storage. Control/data ring owners
+retain mappings through their existing confirmed-stop or quarantine paths.
+
+
 - `nhi::matches_controller(vendor, device, class)` accepts the USB4 class and
   known Intel NHI IDs; xHCI and PCIe tunnel bridges are separate drivers.
 - `topology::domains() -> Vec<Domain>` snapshots live per-NHI router/adapter

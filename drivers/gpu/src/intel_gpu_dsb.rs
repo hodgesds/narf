@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+// Modified 2026-12-26: separate Intel CPU backing from requester DMA addresses.
 
 //! Fixed Gen12/13 and MTL/Arrow Pipe-A DSB transport. MIT Linux b90c984d:
 //! intel_dsb.c (evasion, chain, DEwake, interrupt, idle/disable),
@@ -191,6 +192,7 @@ pub(crate) struct Owner<M: DisplayAccess + Clone> {
     io: M,
     lease: Option<Lease>,
     object: Option<Arc<GemObject>>,
+    dma: Option<Arc<narf_io::sg::PageList>>,
     installed: bool,
     armed: bool,
     chain: bool,
@@ -322,6 +324,7 @@ impl<M: DisplayAccess + Clone> Owner<M> {
             io,
             lease: Some(lease),
             object: Some(object),
+            dma: None,
             installed: false,
             armed: false,
             chain: false,
@@ -612,13 +615,14 @@ impl<M: DisplayAccess + Clone> Owner<M> {
         }
         // Validate every DMA address before the first mapping mutation.
         let (format, pat) = self.pte;
-        let pages: Vec<u64> = object
-            .pages()
-            .map(|phys| {
-                crate::intel_gpu_gtt::encode_display_pte(format, phys, pat)
-                    .map_err(|_| FsError::InvalidData)
-            })
-            .collect::<Result<_, _>>()?;
+        let pages: Vec<u64> =
+            crate::intel_gpu::dma::object_pages(self.io.ggtt_key(), object, &mut self.dma)?
+                .into_iter()
+                .map(|phys| {
+                    crate::intel_gpu_gtt::encode_display_pte(format, phys, pat)
+                        .map_err(|_| FsError::InvalidData)
+                })
+                .collect::<Result<_, _>>()?;
         // From the first PTE write every failure retains the BO and lease.
         self.installed = true;
         for (page, pte) in pages.into_iter().enumerate() {
@@ -763,6 +767,9 @@ impl<M: DisplayAccess + Clone> Drop for Owner<M> {
             }
             if let Some(lease) = self.lease.take() {
                 core::mem::forget(lease);
+            }
+            if let Some(mapping) = self.dma.take() {
+                core::mem::forget(mapping);
             }
             core::mem::forget(self.io.clone());
         }

@@ -27,6 +27,13 @@ ring-buffer message transport (`ipc/`), interrupt delivery (`interrupts/`).
 
 ## 3. Public interface
 
+`GetBuffer` is a capability operation returning `Arc<DmaBuffer>` from the
+registry during `Cap::invoke`. `resolve_cap` invokes it and returns `None`
+for revoked/stale authority. The cloned owner pins CPU backing; device
+submission additionally maps a requester-owned view and retains it until
+completion.
+
+
 ```rust
 pub struct DmaBuffer<T> { pa: PhysAddr, va: VirtAddr, size: usize, _m: PhantomData<T> }
 
@@ -72,6 +79,19 @@ impl CoherentPool {
 /// `struct device` DMA facts, built by `narf_bus::dma::configure`.
 pub struct DmaDevice { /* coherence + selected pool */ }
 impl DmaDevice {
+    // Domain, device-mask and coherent-pool compatibility; does not grant
+    // capability authority or establish that a device has completed DMA.
+    pub fn can_access_buffer(&self, buffer: &DmaBuffer) -> bool;
+    pub fn alloc_coherent(&self, len: usize, domain: DomainId) -> Result<DmaBuffer, IoError>;
+    // Extra masks only narrow the negotiated coherent mask.
+    pub fn alloc_coherent_masked(&self, len: usize, domain: DomainId, mask: u64)
+        -> Result<DmaBuffer, IoError>;
+    pub fn alloc_coherent_masked_unzeroed(&self, len: usize, domain: DomainId, mask: u64)
+        -> Result<DmaBuffer, IoError>;
+    // Private requester view; keeps original backing pinned, leaving shared
+    // caller mappings untouched. Strict-unmap failure retains the owner.
+    pub fn map_buffer(&self, buffer: Arc<DmaBuffer>) -> Result<Arc<PageList>, IoError>;
+    pub fn map_pages(&self, pages: Arc<PageList>) -> Result<Arc<PageList>, IoError>;
     pub const fn coherent() -> Self;
     /// Device pool wins; else a NonCoherent device takes the default
     /// (`linux,dma-default`) pool; a Coherent device never does.
@@ -111,6 +131,9 @@ pub fn dma_alloc_coherent(dev: &DmaDevice, len: usize, domain: DomainId)
 pub fn alloc_coherent_for(dev: &DmaDevice, len: usize, domain: DomainId,
                           dma_mask: u64) -> Result<DmaBuffer, IoError>;
 impl DmaBuffer {
+    /// An unmapped buffer has no device address in PerDomain mode; calling
+    /// dma_addr in that state panics rather than exposing a physical address.
+    pub fn dma_addr(&self) -> DmaAddr;
     /// Pool buffers resolve `cpu_ptr*`/`as_slice` through the pool mapping.
     pub fn is_pool_backed(&self) -> bool;
     /// Streaming maintenance, Linux `arch_sync_dma_for_device` (clean,
@@ -120,6 +143,14 @@ impl DmaBuffer {
     pub fn sync_for_device(&self, offset: usize, len: usize, dir: DmaDirection);
     pub fn sync_for_cpu(&self, offset: usize, len: usize, dir: DmaDirection);
 }
+/// CPU-only staging for block requests (Linux bio pages), without exposing a
+/// physical DMA address or preventing IOMMU initialization. Hardware consumers
+/// map the pages into their requester's domain; software devices use CPU views.
+pub fn alloc_staging(len: usize, domain: DomainId) -> Result<DmaBuffer, IoError>;
+// An explicit firmware physical-address ABI may constrain CPU backing.
+// This supplies no requester mapping or device address.
+pub fn alloc_staging_masked(len: usize, domain: DomainId, physical_mask: u64)
+    -> Result<DmaBuffer, IoError>;
 pub enum DmaDirection { Bidirectional, ToDevice, FromDevice }
 pub enum IoError { /* … */ NoCoherentPool, PoolRejected, MaskUnsupported }
 
@@ -137,6 +168,9 @@ impl DmaPool {
     /// Fresh buffers from dma_alloc_coherent(&dev, buf_len) (its coherent
     /// mask and pool) instead of alloc_coherent.
     pub fn new_for(dev: DmaDevice, buf_len: usize, domain: DomainId, cap: usize) -> Self;
+    pub fn device(&self) -> Option<&DmaDevice>;
+    // Recycle only compatible buffers: CPU label, capacity, requester,
+    // negotiated masks and required coherent pool must match.
     pub fn prepare(&self) -> bool;
     pub fn prefill(&self, n: usize) -> usize;
     pub fn try_acquire(&self) -> Option<DmaBuffer>;
@@ -236,7 +270,20 @@ still owns after a timeout, a killed waiter's abandoned request — fails
 what keeps them allocated in the list itself (a bio's page references): the
 owner drops with the list, after the last command over it completed, so a
 waiter that gives up early (a killable read) can drop its future without
-freeing frames a device is still writing.
+freeing frames a device is still writing. Strict invalidation failure retains
+both the domain and the owner; it never returns those frames to reuse.
+`PageList::unmap(&mut self) -> Result<(), IoError>` permits an external
+backing owner to tear down a quiesced list before freeing its pages. An
+error requires retaining that backing, and the list must never be submitted
+again: `dma_addr` yields `None` and `is_mapped` is false. A failed unmap is
+terminal, including for Drop, so successfully released IOVAs are never retried
+after another request reuses them. Partial mapping failures retain their
+mappings for this same teardown. `iommu_model::ModelIommu` supports failing a
+selected one-based flush call to exercise mixed successful/failed retirement.
+A map timeout also poisons the list and retains its owner, even if no page
+completed mapping; `ModelIommu::set_fail_sync_map` tests publication and
+rollback timeouts on that first page.
+
 
 **Per-domain IOMMU translation** (module `iommu`, `iova`; Linux
 `iommu.c` + `dma-iommu.c` + `iova.c` + `generic_pt/fmt/{amdv1,vtdss}.h`).
@@ -289,6 +336,16 @@ impl DmaDevice { pub fn with_iommu_domain(self, d: Arc<IommuDomain>) -> Self;
                  pub fn iommu_domain(&self) -> Option<&Arc<IommuDomain>>; }
 impl DmaBuffer { pub fn iommu_domain_id(&self) -> Option<u16>; }
 ```
+
+IOVA allocation uses separate cached downward-search positions for 32-bit and
+wider windows (Linux `cached32_node` / `cached_node`). A missed fit below the
+cursor retries the complete mask-bounded window, including upper alignment
+gaps. Failed searches are cached by limit, size and alignment until a completed
+free within that window; a quarantined range never advances reuse. Thus
+page-by-page GPU mappings do not repeatedly scan the occupied prefix,
+including an exhausted PCI 32-bit
+window. A completed free moves the appropriate cursor up and invalidates failed
+searches; reservation and invalidation ordering are unchanged.
 
 In `PerDomain`, `alloc_coherent_for(dev, ..)` with a domain allocates frames
 anywhere, maps them read/write at a size-aligned top-down IOVA `<= dma_mask`

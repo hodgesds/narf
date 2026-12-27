@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! narf-drivers-gpu — GPU driver skeleton.
 //!
@@ -174,6 +175,8 @@ pub mod amdgpu_clearstate_gfx10;
 pub mod amdgpu_compute;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_cp_fw;
+#[cfg(feature = "amdgpu")]
+mod amdgpu_dma;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_panel_backlight;
 pub mod amdgpu_poll_caps;

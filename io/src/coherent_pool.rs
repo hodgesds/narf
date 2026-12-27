@@ -314,6 +314,91 @@ pub fn dma_direct_supported(mask: u64, ram_end: u64) -> bool {
 }
 
 impl DmaDevice {
+    /// Whether this buffer's published address is valid in this requester's
+    /// domain and negotiated mask. This does not replace a capability check.
+    pub fn can_access_buffer(&self, buffer: &DmaBuffer) -> bool {
+        if self.coherence == DmaCoherence::NonCoherent
+            && !matches!((&self.pool, &buffer.pool),
+                (Some(device), Some((mapped, _))) if Arc::ptr_eq(device, mapped))
+        {
+            return false;
+        }
+        let address = match (&self.iommu, buffer.iommu.as_deref()) {
+            (Some(device), Some((mapped, iova))) if Arc::ptr_eq(device, mapped) => *iova,
+            (None, None) if crate::iommu::mode() != crate::iommu::IommuMode::PerDomain => {
+                buffer.phys_addr().raw()
+            }
+            _ => return false,
+        };
+        address
+            .checked_add(buffer.len().saturating_sub(1) as u64)
+            .is_some_and(|end| end <= self.dma_mask.min(self.coherent_dma_mask))
+    }
+
+    /// Zeroed coherent storage in this requester's DMA domain, under its
+    /// coherent mask. `domain` labels the CPU allocation, not the requester.
+    pub fn alloc_coherent(&self, len: usize, domain: DomainId) -> Result<DmaBuffer, IoError> {
+        dma_alloc_coherent(self, len, domain)
+    }
+
+    /// An additional address ceiling may narrow, never raise, the device's
+    /// negotiated coherent mask.
+    pub fn alloc_coherent_masked(
+        &self,
+        len: usize,
+        domain: DomainId,
+        mask: u64,
+    ) -> Result<DmaBuffer, IoError> {
+        alloc_coherent_for(self, len, domain, mask.min(self.coherent_dma_mask))
+    }
+
+    /// As `alloc_coherent_masked`, without zeroing buddy storage. Every byte
+    /// read by the CPU or device must first be initialized by its producer.
+    pub fn alloc_coherent_masked_unzeroed(
+        &self,
+        len: usize,
+        domain: DomainId,
+        mask: u64,
+    ) -> Result<DmaBuffer, IoError> {
+        alloc_coherent_for_unzeroed(self, len, domain, mask.min(self.coherent_dma_mask))
+    }
+
+    /// A request-owned view of CPU transfer pages, mapped for this device.
+    /// The original owner stays pinned through completion and failed unmap.
+    pub fn map_buffer(&self, buffer: Arc<DmaBuffer>) -> Result<Arc<crate::sg::PageList>, IoError> {
+        let page = narf_memory::PAGE_SIZE as usize;
+        let frames = (0..buffer.len().div_ceil(page))
+            .map(|index| crate::PhysAddr::new(buffer.phys_addr().raw() + (index * page) as u64))
+            .collect();
+        let views = (0..buffer.len().div_ceil(page))
+            .map(|index| buffer.cpu_mut_ptr_at::<u8>((index * page) as u64) as usize)
+            .collect();
+        let list = crate::sg::PageList::new(frames, buffer.len(), buffer.domain())?
+            .with_cpu_views(views)
+            .with_owner(alloc::boxed::Box::new(buffer));
+        self.map_pages(Arc::new(list))
+    }
+
+    /// Map a private view without changing the caller's mappings. This is
+    /// required when one page list is submitted to several requesters.
+    pub fn map_pages(
+        &self,
+        list: Arc<crate::sg::PageList>,
+    ) -> Result<Arc<crate::sg::PageList>, IoError> {
+        if crate::iommu::mode() != crate::iommu::IommuMode::PerDomain {
+            self.check_direct_pages(&list)?;
+            return Ok(list);
+        }
+        let frames = (0..list.page_count())
+            .map(|index| list.page(index).ok_or(IoError::InvalidPageList))
+            .collect::<Result<alloc::vec::Vec<_>, _>>()?;
+        let mut mapped = crate::sg::PageList::new(frames, list.len(), list.domain())?
+            .copy_cpu_views_from(&list)
+            .with_owner(alloc::boxed::Box::new(list));
+        self.map_sg(&mut mapped)?;
+        Ok(Arc::new(mapped))
+    }
+
     /// A snooping device with no pool: exactly [`crate::alloc_coherent`].
     /// Its masks are all-ones, so [`dma_alloc_coherent`] is that too.
     pub const fn coherent() -> Self {
@@ -440,8 +525,23 @@ impl DmaDevice {
             None if crate::iommu::mode() == crate::iommu::IommuMode::PerDomain => {
                 Err(IoError::NotMapped)
             }
-            None => Ok(()),
+            None => self.check_direct_pages(list),
         }
+    }
+
+    fn check_direct_pages(&self, list: &crate::sg::PageList) -> Result<(), IoError> {
+        let segments = list.segments();
+        if segments.is_empty()
+            || segments.iter().any(|segment| {
+                segment
+                    .dma
+                    .checked_add(segment.len as u64 - 1)
+                    .is_none_or(|end| end > self.dma_mask)
+            })
+        {
+            return Err(IoError::MaskUnsupported);
+        }
+        Ok(())
     }
 
     pub fn coherence(&self) -> DmaCoherence {
@@ -496,6 +596,7 @@ fn alloc_coherent_for_zeroed(
     dma_mask: u64,
     zero: bool,
 ) -> Result<DmaBuffer, IoError> {
+    let dma_mask = dma_mask.min(dev.coherent_dma_mask);
     let phys_mask = match &dev.iommu {
         Some(_) => u64::MAX,
         None if crate::iommu::mode() == crate::iommu::IommuMode::PerDomain => {

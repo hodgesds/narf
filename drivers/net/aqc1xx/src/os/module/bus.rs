@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! `narf_bus`, `narf_io`, `narf_driver_runtime`, `narf_interrupts`,
 //! `narf_power`, `narf_drivers` and the platform-table crates for the
@@ -385,15 +386,18 @@ pub mod narf_io {
                 let handle = unsafe { ffi::narf_txpool_create(buf_len, capacity) };
                 Self { handle, buf_len }
             }
-            /// `DmaPool::new_for`: the kernel creates the pool (its buffers
-            /// are the kernel stack's), so the device adds nothing here.
+            /// Retain the actual requester token for kernel-owned TX pages.
             pub fn new_for(
-                _dev: super::DmaDevice,
+                dev: super::DmaDevice,
                 buf_len: usize,
                 domain: DomainId,
                 capacity: usize,
             ) -> Self {
-                Self::new(buf_len, domain, capacity)
+                let _ = domain;
+                // SAFETY: plain values; the kernel validates the device
+                // token, effective CPU domain and bounded pool geometry.
+                let handle = unsafe { ffi::narf_txpool_create_for(dev.token, buf_len, capacity) };
+                Self { handle, buf_len }
             }
             /// The kernel pool's handle (`narf_netif_set_tx_pools`).
             pub(crate) fn handle(&self) -> u64 {

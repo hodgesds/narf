@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: separate requester IOVAs from the owned CPU mapping.
 
 //! virtio-iommu over modern virtio-PCI transport (VirtIO 1.2 §5.16).
 //!   <https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html>
@@ -575,24 +576,15 @@ impl VirtioIommuPci {
         let pool_phys = self.pool.dma_addr().raw();
         let req_phys = pool_phys;
         let tail_phys = pool_phys + 0x800;
-        // SAFETY: identity-mapped DMA buffer.
+        // SAFETY: owned DMA buffer CPU mapping.
         unsafe {
             for (i, &b) in req.iter().enumerate() {
-                core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(req_phys + i as u64).kernel_mut_ptr::<u8>(),
-                    b,
-                );
+                core::ptr::write_volatile(self.pool.cpu_mut_ptr_at::<u8>(i as u64), b);
             }
             // Mark the tail slot so a stale 0 can't masquerade as OK.
-            core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(tail_phys).kernel_mut_ptr::<u8>(),
-                0xFF,
-            );
+            core::ptr::write_volatile(self.pool.cpu_mut_ptr_at::<u8>(0x800), 0xFF);
             for i in 1..REQ_TAIL_LEN {
-                core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(tail_phys + i as u64).kernel_mut_ptr::<u8>(),
-                    0,
-                );
+                core::ptr::write_volatile(self.pool.cpu_mut_ptr_at::<u8>(0x800 + i as u64), 0);
             }
         }
         let descs = [
@@ -646,10 +638,8 @@ impl VirtioIommuPci {
         if !done {
             return Err(VirtioPciError::QueueTooSmall);
         }
-        // SAFETY: identity-mapped DMA.
-        let status = unsafe {
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(tail_phys).kernel_ptr::<u8>())
-        };
+        // SAFETY: the owned coherent allocation supplies this in-bounds CPU view.
+        let status = unsafe { core::ptr::read_volatile(self.pool.cpu_ptr_at::<u8>(0x800)) };
         let mut g = self.requestq.lock();
         if let Some(q) = g.as_mut() {
             q.free_chain(head as u32);

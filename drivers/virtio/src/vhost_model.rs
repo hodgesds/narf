@@ -552,10 +552,10 @@ mod device_tests {
             userspace_addr: 0x7f00_0000,
         }];
         dev.ioctl(VHOST_SET_MEM_TABLE, 0, Some(&mem), None).unwrap();
-        dev.ioctl(VHOST_SET_VRING_NUM, (256u64 << 32) | 0, None, None)
+        dev.ioctl(VHOST_SET_VRING_NUM, 256u64 << 32, None, None)
             .unwrap();
         assert!(dev
-            .ioctl(VHOST_SET_VRING_NUM, (100u64 << 32) | 0, None, None)
+            .ioctl(VHOST_SET_VRING_NUM, 100u64 << 32, None, None)
             .is_err());
         let addr = VringAddr {
             index: 0,

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! amdgpu GEM buffer objects — `amdgpu_gem.c`.
 //!
@@ -37,7 +38,7 @@
 //! SYSTEM, and the CPU maps it through the BAR. Anything else — every APU
 //! buffer, a GTT buffer, or VRAM falling back to GTT when the heap is full —
 //! is system memory from the buddy allocator, which the GPU reaches as
-//! SYSTEM pages (the IOMMU runs identity mappings): power-of-two chunks
+//! SYSTEM pages through its requester DMA domain: power-of-two chunks
 //! covering exactly its pages, as TTM backs a GTT BO with scattered pages,
 //! within a GTT limit of half of RAM (TTM's default page limit).
 //!
@@ -265,6 +266,7 @@ pub(crate) fn hidden_destination(card: u32, object: &GemObject) -> Result<GemPla
         backing: Backing::Unmapped {
             _held: Arc::new(held),
         },
+        dma: None,
         gart: crate::amdgpu_gart::Entry::default(),
         wipe: wipe_on_release(object.card, object.flags),
     })
@@ -715,8 +717,8 @@ pub struct GemPlacement {
     /// chunk, or the buffer's BAR window (0 for a buffer past the BAR,
     /// which the CPU cannot map). [`frames`](Self::frames) gives the rest.
     pub phys: u64,
-    /// What the GPU's page-table entries carry for the first page: the
-    /// first system chunk's address, or the physical VRAM address.
+    /// What the GPU's page-table entries carry for the first page: its
+    /// requester-mapped DMA address, or the physical VRAM address.
     /// [`gpu_at`](Self::gpu_at) gives any page.
     pub gpu: u64,
     /// The GPU reaches it as system memory (SYSTEM/SNOOPED entries).
@@ -724,6 +726,7 @@ pub struct GemPlacement {
     /// Rounded up to a page, as `bo_size` is reported back.
     pub byte_len: u64,
     backing: Backing,
+    dma: Option<narf_io::sg::PageList>,
     /// Where the card's VMID 0 reaches a one-page buffer in system memory.
     gart: crate::amdgpu_gart::Entry,
     /// The card whose engine zeroes this VRAM before it goes back to its pool.
@@ -1142,6 +1145,21 @@ impl GemObject {
     pub fn gpu_at(&self, offset: u64) -> Option<u64> {
         self.placement().gpu_at(offset)
     }
+
+    /// Attach the isolated model requester's mapping to fixture backing.
+    /// This requires an exclusive placement, before any VM or CPU lease.
+    #[cfg(feature = "kernel-test")]
+    pub(crate) fn __map_dma_for_test(
+        &self,
+        domain: &Arc<narf_io::iommu::IommuDomain>,
+    ) -> Result<(), narf_io::IoError> {
+        let mut placement = self.placement.lock();
+        let placement = Arc::get_mut(&mut placement).ok_or(narf_io::IoError::DomainMismatch)?;
+        let pages = placement.dma.as_mut().ok_or(narf_io::IoError::NotMapped)?;
+        pages.map_into_masked(domain, u32::MAX as u64, true)?;
+        placement.gpu = pages.dma_addr(0).ok_or(narf_io::IoError::NotMapped)?;
+        Ok(())
+    }
     pub fn load_u64(&self, offset: u64) -> Option<u64> {
         self.placement().load_u64(offset)
     }
@@ -1208,6 +1226,7 @@ impl GemPlacement {
             system: true,
             byte_len,
             backing: Backing::System(chunks),
+            dma: None,
             gart: crate::amdgpu_gart::Entry::default(),
             wipe: None,
         };
@@ -1216,7 +1235,7 @@ impl GemPlacement {
                 crate::amdgpu_vm::make_pte(at + (PAGE_SIZE << order) - PAGE_SIZE, 0)?;
             }
         }
-        Ok(placement)
+        placement.with_dma()
     }
     /// # Safety
     /// `source` names `bytes` CPU-readable bytes in a live, exclusively held
@@ -1351,6 +1370,7 @@ impl GemPlacement {
                 backing: Backing::Vram {
                     _held: Arc::new(reservation),
                 },
+                dma: None,
                 gart: crate::amdgpu_gart::Entry::default(),
                 wipe: wipe_on_release(card, flags),
             })
@@ -1417,7 +1437,82 @@ impl GemPlacement {
     /// The address page-table entries carry for byte `offset` of the
     /// buffer, which must lie inside it.
     pub fn gpu_at(&self, offset: u64) -> Option<u64> {
-        self.locate(offset).map(|(at, _)| at)
+        if offset >= self.byte_len {
+            return None;
+        }
+        match &self.dma {
+            Some(pages) => pages
+                .dma_addr((offset / PAGE_SIZE) as usize)
+                .map(|addr| addr + offset % PAGE_SIZE),
+            None if self.system
+                && narf_io::iommu::mode() == narf_io::iommu::IommuMode::PerDomain =>
+            {
+                None
+            }
+            None => self.locate(offset).map(|(at, _)| at),
+        }
+    }
+
+    /// Device address and verified contiguous device bytes at `offset`.
+    /// GPU PTE builders must use this view, never `locate`'s CPU backing.
+    /// Adjacent physical pages need not have adjacent requester IOVAs.
+    pub(super) fn gpu_run(&self, offset: u64) -> Option<(u64, u64)> {
+        if offset >= self.byte_len {
+            return None;
+        }
+        match &self.dma {
+            Some(pages) => {
+                let first = (offset / PAGE_SIZE) as usize;
+                let within = offset % PAGE_SIZE;
+                let address = pages.dma_addr(first)?.checked_add(within)?;
+                let remaining = self.byte_len - offset;
+                let mut bytes = (PAGE_SIZE - within).min(remaining);
+                while bytes < remaining {
+                    let page = ((offset + bytes) / PAGE_SIZE) as usize;
+                    if pages.dma_addr(page)? != address.checked_add(bytes)? {
+                        break;
+                    }
+                    bytes += PAGE_SIZE.min(remaining - bytes);
+                }
+                Some((address, bytes))
+            }
+            None if self.system
+                && narf_io::iommu::mode() == narf_io::iommu::IommuMode::PerDomain =>
+            {
+                None
+            }
+            None => self.locate(offset),
+        }
+    }
+
+    fn with_dma(mut self) -> Result<Self, FsError> {
+        if !self.system {
+            return Ok(self);
+        }
+        let mut frames = Vec::new();
+        frames
+            .try_reserve_exact((self.byte_len / PAGE_SIZE) as usize)
+            .map_err(|_| FsError::OutOfMemory)?;
+        for offset in (0..self.byte_len).step_by(PAGE_SIZE as usize) {
+            let (phys, _) = self.locate(offset).ok_or(FsError::InvalidData)?;
+            frames.push(narf_memory::PhysAddr::new(phys));
+        }
+        let mut pages = narf_io::sg::PageList::new(
+            frames,
+            self.byte_len as usize,
+            narf_lib::id::DomainId::DRIVER_0,
+        )
+        .map_err(|_| FsError::OutOfMemory)?;
+        let result = crate::amdgpu_dma::map_sg(&mut pages);
+        // Publish even a partial mapping to our teardown path before errors.
+        self.dma = Some(pages);
+        result.map_err(|_| FsError::OutOfMemory)?;
+        self.gpu = self
+            .dma
+            .as_ref()
+            .and_then(|p| p.dma_addr(0))
+            .ok_or(FsError::InvalidData)?;
+        Ok(self)
     }
 
     /// The CPU address of byte `offset` of the buffer, if 8 bytes from
@@ -1602,12 +1697,23 @@ fn free_backing(backing: &Backing, byte_len: u64) {
 /// translation of it left (`amdgpu_gart::release`).
 struct Unbound {
     backing: Backing,
+    dma: Option<narf_io::sg::PageList>,
     byte_len: u64,
 }
 impl Drop for Unbound {
     fn drop(&mut self) {
-        free_backing(&self.backing, self.byte_len);
+        release_dma_backing(&mut self.dma, &mut self.backing, self.byte_len);
     }
+}
+
+// Strict invalidation must finish before freeing buddy pages, user pins or
+// an imported exporter's lease. Failed invalidation retains all of them.
+fn release_dma_backing(dma: &mut Option<narf_io::sg::PageList>, backing: &mut Backing, bytes: u64) {
+    if dma.as_mut().is_some_and(|pages| pages.unmap().is_err()) {
+        core::mem::forget(core::mem::replace(backing, Backing::System(Vec::new())));
+        return;
+    }
+    free_backing(backing, bytes);
 }
 
 /// `VRAM_WIPE_ON_RELEASE`: what [`GemPlacement::wipe`] is for VRAM of a buffer
@@ -1679,10 +1785,11 @@ impl Drop for GemPlacement {
         // Address leases outlive CPU/GPU mappings and the ring's user-fence
         // writes; the last lease returns this backing to its allocator.
         let Some(binding) = self.gart.take() else {
-            free_backing(&self.backing, self.byte_len);
+            release_dma_backing(&mut self.dma, &mut self.backing, self.byte_len);
             return;
         };
         let unbound = Unbound {
+            dma: self.dma.take(),
             backing: core::mem::replace(&mut self.backing, Backing::System(Vec::new())),
             byte_len: self.byte_len,
         };
@@ -2580,18 +2687,22 @@ impl GemState {
         let first = frames[0];
         let gtt = u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT);
         self.insert(GemObject {
-            placement: IrqSafeSpinLock::new(Arc::new(GemPlacement {
-                phys: first,
-                gpu: first,
-                system: true,
-                byte_len,
-                backing: Backing::Foreign {
-                    frames,
-                    _lease: lease,
-                },
-                gart: crate::amdgpu_gart::Entry::default(),
-                wipe: None,
-            })),
+            placement: IrqSafeSpinLock::new(Arc::new(
+                GemPlacement {
+                    phys: first,
+                    gpu: first,
+                    system: true,
+                    byte_len,
+                    backing: Backing::Foreign {
+                        frames,
+                        _lease: lease,
+                    },
+                    dma: None,
+                    gart: crate::amdgpu_gart::Entry::default(),
+                    wipe: None,
+                }
+                .with_dma()?,
+            )),
             byte_len,
             alignment: PAGE_SIZE,
             preferred_domains: AtomicU64::new(gtt),
@@ -2775,6 +2886,7 @@ impl GemState {
                 system: false,
                 byte_len,
                 backing: Backing::Vram { _held: reservation },
+                dma: None,
                 gart: crate::amdgpu_gart::Entry::default(),
                 wipe: wipe_on_release(self.card, flags),
             })),
@@ -3183,6 +3295,7 @@ fn place_vram(
                 backing: Backing::Unmapped {
                     _held: reservation.clone(),
                 },
+                dma: None,
                 gart: crate::amdgpu_gart::Entry::default(),
                 wipe: wipe_on_release(state.card, req.flags),
             },
@@ -3224,6 +3337,7 @@ fn place_vram(
             backing: Backing::Vram {
                 _held: reservation.clone(),
             },
+            dma: None,
             gart: crate::amdgpu_gart::Entry::default(),
             wipe: wipe_on_release(state.card, req.flags),
         },
@@ -3334,15 +3448,19 @@ fn userptr(state: &GemState, arg: usize) -> Result<u64, FsError> {
     let first = pins[0].phys().raw();
     let gtt = u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT);
     let object = GemObject {
-        placement: IrqSafeSpinLock::new(Arc::new(GemPlacement {
-            phys: first,
-            gpu: first,
-            system: true,
-            byte_len: size,
-            backing: Backing::User(pins),
-            gart: crate::amdgpu_gart::Entry::default(),
-            wipe: None,
-        })),
+        placement: IrqSafeSpinLock::new(Arc::new(
+            GemPlacement {
+                phys: first,
+                gpu: first,
+                system: true,
+                byte_len: size,
+                backing: Backing::User(pins),
+                dma: None,
+                gart: crate::amdgpu_gart::Entry::default(),
+                wipe: None,
+            }
+            .with_dma()?,
+        )),
         byte_len: size,
         alignment: PAGE_SIZE,
         preferred_domains: AtomicU64::new(gtt),

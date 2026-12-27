@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! The generic amdgpu render ABI additions Mesa 26.2.4 needs on GFX10.3
 //! (docs/MESA_AMD.md): the user fence chunk end to end through
@@ -1363,6 +1364,7 @@ fn userptr_object(card: Option<u32>, frames: &[narf_memory::PhysFrame], flags: u
             system: true,
             byte_len,
             backing: Backing::User(pins),
+            dma: None,
             gart: crate::amdgpu_gart::Entry::default(),
             wipe: None,
         })),

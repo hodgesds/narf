@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/ethernet/intel/i40e/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Memory-backed PF/firmware model. Exercises real AQ, HMC, RSS, queue and
 //! recovery code without accessing PCI configuration or a host NIC.
@@ -305,6 +306,7 @@ impl Fixture {
             promiscuous: 0,
         });
         let hardware = Hardware {
+            dma_device: narf_io::DmaDevice::coherent(),
             csr,
             atq: ManuallyDrop::new(atq),
             arq: ManuallyDrop::new(arq),
@@ -324,11 +326,22 @@ impl Fixture {
             vsi: vsi::VsiParams::default(),
             // SAFETY: fixture MMIO reports bounded, supported HMC geometry.
             hmc: ManuallyDrop::new(unsafe {
-                hmc::LanHmc::alloc(&csr, 0, queues as u32, queues as u32).unwrap()
+                hmc::LanHmc::alloc(
+                    &narf_io::DmaDevice::coherent(),
+                    &csr,
+                    0,
+                    queues as u32,
+                    queues as u32,
+                )
+                .unwrap()
             }),
             queues: ManuallyDrop::new(
                 (0..queues)
-                    .map(|q| IrqSafeSpinLock::new(ring::QueuePair::alloc(q).unwrap()))
+                    .map(|q| {
+                        IrqSafeSpinLock::new(
+                            ring::QueuePair::alloc(narf_io::DmaDevice::coherent(), q).unwrap(),
+                        )
+                    })
                     .collect(),
             ),
             mtu: IrqSafeSpinLock::new(mtu::STD_MTU),

@@ -93,7 +93,7 @@ kernel_test_in!(
 
 fn smoke_e2e_mt7921_wfdma0_nine_ring_allocation() -> TestResult {
     use crate::mt76::mt7921::dma::{allocate_ring_set, RingSet};
-    let rings: RingSet = match allocate_ring_set() {
+    let rings: RingSet = match allocate_ring_set(&narf_io::DmaDevice::coherent()) {
         Ok(r) => r,
         Err(e) => {
             let _ = e;

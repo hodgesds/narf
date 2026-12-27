@@ -492,6 +492,58 @@ impl Frame {
         &self.buf
     }
 
+    /// Keep a same-domain frame in place; copy a CPU-only or foreign-domain
+    /// frame into this device's coherent allocation before publishing its
+    /// address. The original mapping belongs to its source and is not
+    /// retargeted. Only initialized payload bytes are copied.
+    pub fn prepare_dma(&mut self, device: &narf_io::DmaDevice) -> Result<(), narf_io::IoError> {
+        self.prepare_dma_at(device, self.offset)
+    }
+
+    /// Prepare the payload at the destination's required headroom. The
+    /// payload and packet metadata survive a copy; new headroom is zeroed.
+    /// Failure leaves this frame unchanged.
+    pub fn prepare_dma_at(
+        &mut self,
+        device: &narf_io::DmaDevice,
+        offset: u32,
+    ) -> Result<(), narf_io::IoError> {
+        self.prepare_dma_in_at(device, self.buf.domain(), offset)
+    }
+
+    /// Prepare storage with the receiving CPU allocation label as well as
+    /// its DMA requester. The caller owns the frame and must have authority
+    /// to transfer its initialized bytes to the recipient.
+    pub fn prepare_dma_in(
+        &mut self,
+        device: &narf_io::DmaDevice,
+        domain: narf_lib::id::DomainId,
+    ) -> Result<(), narf_io::IoError> {
+        self.prepare_dma_in_at(device, domain, self.offset)
+    }
+
+    fn prepare_dma_in_at(
+        &mut self,
+        device: &narf_io::DmaDevice,
+        domain: narf_lib::id::DomainId,
+        offset: u32,
+    ) -> Result<(), narf_io::IoError> {
+        if offset == self.offset
+            && self.buf.domain() == domain
+            && device.can_access_buffer(&self.buf)
+        {
+            return Ok(());
+        }
+        let end = (offset as usize)
+            .checked_add(self.len as usize)
+            .ok_or(narf_io::IoError::NoMemory)?;
+        let mut replacement = device.alloc_coherent(self.buf.len().max(end), domain)?;
+        replacement.as_mut_slice()[offset as usize..end].copy_from_slice(self.payload());
+        self.buf = replacement;
+        self.offset = offset;
+        Ok(())
+    }
+
     /// Offset of the first payload byte within `buf`. Always 0 for
     /// frames built via [`Frame::new`]; can be non-zero for frames
     /// produced by a driver via [`Frame::with_offset`].

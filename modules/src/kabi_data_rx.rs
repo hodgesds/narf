@@ -344,7 +344,7 @@ pub fn ring_rx(
             None => return ENOENT,
         }
     };
-    let Ok(buf) = narf_io::alloc_coherent(bytes.len().max(1), s.domain) else {
+    let Ok(buf) = narf_io::alloc_staging(bytes.len().max(1), s.domain) else {
         return -12;
     };
     let mut frame = Frame::with_offset_on_queue(buf, 0, bytes.len() as u32, queue);

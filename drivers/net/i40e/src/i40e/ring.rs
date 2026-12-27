@@ -11,6 +11,7 @@
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/drivers/net/ethernet/intel/i40e/i40e_common.c
 //   Original authors: Intel Corporation
 // Modified for NARF. Attribution updated 2026-12-04.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! i40e TX/RX rings — descriptor formats, queue contexts, and the
 //! data path.
@@ -344,6 +345,7 @@ pub fn pack_rx_context(cfg: RxQueueContext) -> [u8; OBJ_SIZE_RXQ as usize] {
 /// A configured and enabled TX/RX queue pair.
 #[derive(Debug)]
 pub struct QueuePair {
+    dma_device: narf_io::DmaDevice,
     /// PF-relative queue index.
     pub pf_q: u16,
     tx_ring: DmaBuffer,
@@ -416,10 +418,12 @@ impl QueuePair {
     }
 
     /// Allocate both rings and their buffers.
-    pub fn alloc(pf_q: u16) -> Result<Self, I40eError> {
-        let tx_ring = alloc_coherent(RING_BYTES as usize, DomainId::DRIVER_0)
+    pub fn alloc(dma_device: narf_io::DmaDevice, pf_q: u16) -> Result<Self, I40eError> {
+        let tx_ring = dma_device
+            .alloc_coherent(RING_BYTES as usize, DomainId::DRIVER_0)
             .map_err(|_| I40eError::NoMemory)?;
-        let rx_ring = alloc_coherent(RING_BYTES as usize, DomainId::DRIVER_0)
+        let rx_ring = dma_device
+            .alloc_coherent(RING_BYTES as usize, DomainId::DRIVER_0)
             .map_err(|_| I40eError::NoMemory)?;
         // The context `base` is stored in 128-byte units, so a ring
         // that is not 128-byte aligned cannot be described at all.
@@ -434,7 +438,8 @@ impl QueuePair {
         for _ in 0..RING_LEN {
             tx_bufs.push(None);
             rx_bufs.push(
-                alloc_coherent(RX_BUF_BYTES, DomainId::DRIVER_0)
+                dma_device
+                    .alloc_coherent(RX_BUF_BYTES, DomainId::DRIVER_0)
                     .map_err(|_| I40eError::NoMemory)?,
             );
         }
@@ -447,19 +452,22 @@ impl QueuePair {
         let mut tx_small_free = alloc::vec::Vec::with_capacity(RING_LEN as usize);
         for _ in 0..RING_LEN {
             tx_small_free.push(
-                alloc_coherent(TX_SMALL_BUF_BYTES, DomainId::DRIVER_0)
+                dma_device
+                    .alloc_coherent(TX_SMALL_BUF_BYTES, DomainId::DRIVER_0)
                     .map_err(|_| I40eError::NoMemory)?,
             );
         }
         let mut tx_large_free = alloc::vec::Vec::with_capacity(TX_LARGE_POOL_LEN);
         for _ in 0..TX_LARGE_POOL_LEN {
             tx_large_free.push(
-                alloc_coherent(super::offload::MAX_TSO_BYTES, DomainId::DRIVER_0)
+                dma_device
+                    .alloc_coherent(super::offload::MAX_TSO_BYTES, DomainId::DRIVER_0)
                     .map_err(|_| I40eError::NoMemory)?,
             );
         }
 
         let pair = Self {
+            dma_device,
             pf_q,
             tx_ring,
             tx_bufs,
@@ -1033,7 +1041,10 @@ impl QueuePair {
         // in hand, so the slot is never left empty. On a refill failure, bail
         // before mutating any state so the frame is retried next poll.
         let (payload, phys) = if deliver {
-            let replacement = match alloc_coherent(RX_BUF_BYTES, DomainId::DRIVER_0) {
+            let replacement = match self
+                .dma_device
+                .alloc_coherent(RX_BUF_BYTES, DomainId::DRIVER_0)
+            {
                 Ok(b) => b,
                 Err(_) => return None,
             };
@@ -1241,7 +1252,7 @@ pub(super) mod runtime_tests {
 
     fn smoke_i40e_tso_wrap_and_dma_ownership() -> TestResult {
         let (_memory, csr) = fake_csr();
-        let mut queue = QueuePair::alloc(0).unwrap();
+        let mut queue = QueuePair::alloc(narf_io::DmaDevice::coherent(), 0).unwrap();
         let small = super::super::tests::tcp_packet(false, 0);
         for index in 0..62 {
             // SAFETY: MMIO and DMA are backed by test-owned memory, no live device.
@@ -1290,7 +1301,7 @@ pub(super) mod runtime_tests {
 
     fn smoke_i40e_tx_credit_and_bad_head() -> TestResult {
         let (_memory, csr) = fake_csr();
-        let mut queue = QueuePair::alloc(0).unwrap();
+        let mut queue = QueuePair::alloc(narf_io::DmaDevice::coherent(), 0).unwrap();
         let packet = super::super::tests::tcp_packet(false, 10);
         for _ in 0..RING_LEN - 1 {
             // SAFETY: test-owned simulated MMIO and descriptors.
@@ -1325,7 +1336,7 @@ pub(super) mod runtime_tests {
 
     fn smoke_i40e_copy_tx_reuses_queue_local_dma() -> TestResult {
         let (_memory, csr) = fake_csr();
-        let mut queue = QueuePair::alloc(0).unwrap();
+        let mut queue = QueuePair::alloc(narf_io::DmaDevice::coherent(), 0).unwrap();
         let packet = super::super::tests::tcp_packet(false, 10);
         let free_before = queue.tx_small_free.len();
 
@@ -1356,7 +1367,7 @@ pub(super) mod runtime_tests {
 
     fn smoke_i40e_submit_frame_zero_copy() -> TestResult {
         let (_memory, csr) = fake_csr();
-        let mut queue = QueuePair::alloc(0).unwrap();
+        let mut queue = QueuePair::alloc(narf_io::DmaDevice::coherent(), 0).unwrap();
         let packet = super::super::tests::tcp_packet(false, 100);
         let len = packet.len();
         // The frame's own DMA buffer — what the stack would have built into.
@@ -1406,7 +1417,7 @@ pub(super) mod runtime_tests {
     /// `i40e_lan_xmit_frame` -> `skb_put_padto`).
     fn smoke_i40e_tx_pads_short_frames() -> TestResult {
         let (_memory, csr) = fake_csr();
-        let mut queue = QueuePair::alloc(0).unwrap();
+        let mut queue = QueuePair::alloc(narf_io::DmaDevice::coherent(), 0).unwrap();
         let bsz =
             |queue: &QueuePair, slot: u16| (descriptor(queue, slot).1 >> 34 & 0x3fff) as usize;
         // Dirty the LIFO cache's head buffer with a full-size frame.
@@ -1465,7 +1476,7 @@ pub(super) mod runtime_tests {
 
     fn smoke_i40e_rx_fragment_discard_and_metadata() -> TestResult {
         let (_memory, csr) = fake_csr();
-        let mut queue = QueuePair::alloc(0).unwrap();
+        let mut queue = QueuePair::alloc(narf_io::DmaDevice::coherent(), 0).unwrap();
         for slot in 0..3u16 {
             let status = 1 | if slot == 0 { 0 } else { 2 } | (1 << 3) | (26 << 30) | (64u64 << 38);
             // SAFETY: simulated device completes these RX slots in order.

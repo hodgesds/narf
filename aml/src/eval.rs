@@ -97,8 +97,6 @@ const PARENT_PREFIX: u8 = b'^';
 const DUAL_NAME_PREFIX: u8 = 0x2E;
 const MULTI_NAME_PREFIX: u8 = 0x2F;
 
-const MAX_WHILE_ITERATIONS: u32 = 1_000_000;
-
 // ── Evaluator state ───────────────────────────────────────────────────────────
 
 /// Control-flow signal returned from inner TermList walks.
@@ -115,6 +113,7 @@ enum Signal {
 }
 
 struct EvalState {
+    budget: Arc<crate::budget::ExecutionBudget>,
     locals: [Slot; 8],
     args: Vec<Slot>,
     /// Current method's scope path. Audit #15: ACPI 6.5 §5.3
@@ -182,6 +181,7 @@ impl EvalState {
         // Rust doesn't let us `[Value::Integer(0); 8]` (non-Copy), so build
         // the array manually.
         Self {
+            budget: crate::sync::execution_budget(),
             locals: core::array::from_fn(|_| Object::slot(Value::Integer(0))),
             args: args.iter().cloned().map(Object::slot).collect(),
             scope: alloc::string::String::from(scope),
@@ -405,7 +405,9 @@ fn evaluate_method_completion_with_depth(
     let mut state = EvalState::with_scope(args, path);
     state.call_depth = depth + 1;
     let mut cur = 0usize;
-    match walk_term_list(&body, &mut cur, body.len(), &mut state)? {
+    let completion = walk_term_list(&body, &mut cur, body.len(), &mut state)?;
+    state.budget.check_deadline()?;
+    match completion {
         Signal::Return(v) => Ok(MethodCompletion::Value(v)),
         _ => Ok(MethodCompletion::Void),
     }
@@ -778,7 +780,9 @@ pub fn decode_value(bytes: &[u8]) -> Result<PublicValue, AmlError> {
 fn decode_object(bytes: &[u8]) -> Result<Value, AmlError> {
     let mut state = EvalState::new(&[]);
     let mut cur = 0usize;
-    eval_term_arg(bytes, &mut cur, &mut state)
+    let value = eval_term_arg(bytes, &mut cur, &mut state)?;
+    state.budget.check_deadline()?;
+    Ok(value)
 }
 
 /// Advance `cur` past exactly one TermArg in `bytes`. Discards
@@ -810,6 +814,7 @@ pub(crate) fn load_argument(bytes: &[u8], scope: &str) -> Result<PublicValue, Am
     if cur != bytes.len() {
         return Err(AmlError::OutOfPkg);
     }
+    state.budget.check_deadline()?;
     value.snapshot()
 }
 
@@ -861,6 +866,7 @@ fn eval_term(
     end: usize,
     state: &mut EvalState,
 ) -> Result<Signal, AmlError> {
+    state.budget.step()?;
     let op = next_u8(buf, cur)?;
     match op {
         // ── Constants ──────────────────────────────────────────────────────
@@ -1124,15 +1130,10 @@ fn eval_term(
 
             // Remember where the predicate starts (just after PkgLength).
             let pred_start = *cur;
-            let mut iters: u32 = 0;
             loop {
-                if iters >= MAX_WHILE_ITERATIONS {
-                    // Refuse infinite loop — break out.
-                    break;
-                }
-                iters += 1;
-
                 // Re-evaluate predicate each iteration.
+                // The predicate consumes the shared budget even for an empty
+                // body. Exhaustion aborts the method, never acts as Break.
                 *cur = pred_start;
                 let pred = eval_term_arg(buf, cur, state)?.as_integer();
                 if pred == 0 { break; }
@@ -1548,6 +1549,7 @@ fn eval_term_arg_raw(
     cur: &mut usize,
     state: &mut EvalState,
 ) -> Result<Value, AmlError> {
+    state.budget.step()?;
     if state.nest_depth >= crate::MAX_EVAL_NESTING {
         return Err(AmlError::RecursionDepthExceeded);
     }

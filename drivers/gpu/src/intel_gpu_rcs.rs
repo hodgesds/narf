@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+// Modified 2026-12-26: separate Intel CPU backing from requester DMA addresses.
 
 //! RCS0 command submission — execlists path for Gen12 (TGL / ADL / RPL).
 //!
@@ -1499,6 +1500,11 @@ pub trait GpuBacking {
     fn host_frame(&self, _page: u32) -> Option<u64> {
         None
     }
+    /// Device address for firmware interfaces that bypass GGTT. This is
+    /// separate from `host_frame`, which is reserved for CPU mappings.
+    fn device_frame(&self, _page: u32) -> Option<u64> {
+        None
+    }
     /// Zero `bytes` at `byte_off` (both dword-aligned, inside the
     /// allocation). The default is the dword loop; the production
     /// backing overrides it with a bulk fill, because its `write32` is
@@ -1535,6 +1541,11 @@ pub trait GpuBacking {
 pub trait GpuAllocator {
     /// The backing type this allocator hands out.
     type Backing: GpuBacking;
+    /// Retained hardware requester; isolated register/byte-vector models
+    /// may omit it. Production PerDomain submissions refuse a missing one.
+    fn dma_device(&self) -> Option<narf_io::DmaDevice> {
+        None
+    }
     /// Allocate `pages` 4 KiB pages, zero-filled.
     fn alloc(&mut self, pages: u32) -> Result<Self::Backing, SubmitError>;
     /// Allocate `pages` (a power of two) physically contiguous, naturally
@@ -1566,17 +1577,14 @@ pub const GGTT_ARENA_BASE: u32 = 0x1000_0000;
 /// firmware, CT and private execution objects share the remaining capacity.
 pub const GGTT_ARENA_PAGES: u32 = 8192;
 
-/// A production allocation: host frames the CPU reaches through
-/// the kernel direct map and the GPU reaches through the GGTT.
+/// A production allocation: zeroed coherent backing with separate CPU,
+/// physical and requester-DMA views; the GGTT contains the requester view.
 pub struct FrameBacking {
     ggtt: u32,
     pages: u32,
-    frames: Vec<narf_memory::frame::PhysFrame>,
+    buffer: ManuallyDrop<Arc<narf_io::DmaBuffer>>,
     coherent: bool,
     mapped: bool,
-    /// Buddy order when `frames` is one contiguous block from
-    /// `alloc_pages`, to be returned with `free_pages` as a block.
-    order: Option<u8>,
 }
 
 impl core::fmt::Debug for FrameBacking {
@@ -1584,7 +1592,7 @@ impl core::fmt::Debug for FrameBacking {
         f.debug_struct("FrameBacking")
             .field("ggtt_offset", &self.ggtt)
             .field("pages", &self.pages)
-            .field("frames", &self.frames.len())
+            .field("capacity", &self.buffer.len())
             .finish()
     }
 }
@@ -1594,7 +1602,15 @@ impl FrameBacking {
     /// After a device write this is valid only if the CPU has not dirtied any
     /// line since the pre-DMA clean. It does not make live CT memory coherent.
     pub(crate) fn publish_for_device(&self) -> bool {
-        crate::intel_gpu_gtt::publish_system_pages(self.frames.iter())
+        // SAFETY: this backing retains the buffer and its actual CPU alias;
+        // each requested page lies inside the allocation. The firmware/queue
+        // owner enforces the exclusive publication contract above.
+        unsafe {
+            crate::intel_gpu_gtt::publish_system_cpu((0..self.pages).map(|page| {
+                self.buffer
+                    .cpu_ptr_at::<u8>(u64::from(page) * GTT_PAGE_SIZE)
+            }))
+        }
     }
 
     /// Raw pointer to the dword at `byte_off` inside the backing.
@@ -1606,9 +1622,11 @@ impl FrameBacking {
     unsafe fn dword_ptr(&self, byte_off: u64) -> *mut u32 {
         let page = (byte_off / GTT_PAGE_SIZE) as usize;
         let within = byte_off % GTT_PAGE_SIZE;
-        debug_assert!(page < self.frames.len());
+        debug_assert!(page < self.pages as usize);
         debug_assert!(within % 4 == 0 && within <= GTT_PAGE_SIZE - 4);
-        let base = self.frames[page].start_address().kernel_mut_ptr::<u8>();
+        let base = self
+            .buffer
+            .cpu_mut_ptr_at::<u8>(page as u64 * GTT_PAGE_SIZE);
         // SAFETY: `page` indexes a frame this backing owns and
         // `within` is an in-page dword offset, so the pointer
         // lands inside that frame's direct-map page.
@@ -1621,9 +1639,10 @@ impl GpuBacking for FrameBacking {
         self.coherent
     }
     fn host_frame(&self, page: u32) -> Option<u64> {
-        self.frames
-            .get(page as usize)
-            .map(|frame| frame.start_address().raw())
+        (page < self.pages).then(|| self.buffer.phys_addr().raw() + u64::from(page) * GTT_PAGE_SIZE)
+    }
+    fn device_frame(&self, page: u32) -> Option<u64> {
+        (page < self.pages).then(|| self.buffer.dma_addr().raw() + u64::from(page) * GTT_PAGE_SIZE)
     }
     fn ggtt_offset(&self) -> u32 {
         self.ggtt
@@ -1644,7 +1663,7 @@ impl GpuBacking for FrameBacking {
     }
     fn zero_range(&self, byte_off: u64, bytes: u64) {
         // Non-volatile bulk fill over the direct map, page by page (the
-        // frames are not contiguous). Callers publish with
+        // coherent backing is contiguous). Callers publish with
         // sync_for_device before the GPU or firmware reads the range,
         // exactly as after the volatile dword loop this replaces; the
         // bytes written are identical.
@@ -1688,13 +1707,14 @@ impl GpuBacking for FrameBacking {
     }
 }
 
-/// First-fit GGTT arena + frame allocator (production
+/// First-fit GGTT arena + scoped coherent allocator (production
 /// [`GpuAllocator`]). Owns the BAR0 handle for GGTT PTE writes;
 /// PTE programming follows [`crate::intel_gpu_gtt`]'s pattern
 /// (64-bit PTE as two 32-bit writes into the array at BAR0 +
 /// 8 MiB), using the Gen12 system-memory GGTT encoding (no PPGTT RW/PAT bits).
 pub struct GgttArena {
     bar: narf_bus::bar::MmioRegion,
+    dma: Option<narf_io::DmaDevice>,
     free_list: Vec<(u32, u32)>,
     live: usize,
     live_pages: u32,
@@ -1730,9 +1750,7 @@ type GuCTlbTracker = crate::intel_gpu_ggtt_tlb::Tracker<RetainedRange>;
 struct RetainedRange {
     ggtt: u32,
     pages: u32,
-    frames: Vec<narf_memory::frame::PhysFrame>,
-    /// Buddy order of a contiguous block, as `FrameBacking::order`.
-    order: Option<u8>,
+    buffer: ManuallyDrop<Arc<narf_io::DmaBuffer>>,
 }
 
 impl core::fmt::Debug for GgttArena {
@@ -1781,6 +1799,7 @@ impl GgttArena {
         );
         Self {
             bar,
+            dma: crate::intel_gpu::dma::for_bar(bar.phys.raw()),
             free_list: alloc::vec![(GGTT_ARENA_BASE, GGTT_ARENA_PAGES)],
             live: 0,
             live_pages: 0,
@@ -2078,52 +2097,31 @@ impl GgttArena {
         if self.ggtt_va_size != 0 && off as u64 + pages as u64 * GTT_PAGE_SIZE > self.ggtt_va_size {
             return Err(SubmitError::OutOfMemory);
         }
-        // Secure the frames before carving the block, so a frame
-        // failure leaves the arena untouched. A contiguous request
-        // takes one buddy block (`alloc_pages`), never a run of
-        // order-0 frames that merely happens to line up.
-        let order = if contiguous {
-            if !pages.is_power_of_two() {
-                return Err(SubmitError::OutOfMemory);
-            }
-            Some(pages.trailing_zeros() as u8)
-        } else {
-            None
-        };
-        let mut frames = Vec::with_capacity(pages as usize);
-        match order {
-            Some(order) => match narf_memory::frame::alloc_pages(order) {
-                Ok(base) => {
-                    for page in 0..u64::from(pages) {
-                        frames.push(narf_memory::frame::PhysFrame::new(
-                            narf_memory::PhysAddr::new(
-                                base.start_address().raw() + page * GTT_PAGE_SIZE,
-                            ),
-                        ));
-                    }
-                }
-                Err(_) => return Err(SubmitError::OutOfMemory),
-            },
-            None => {
-                for _ in 0..pages {
-                    match narf_memory::frame::alloc_frame() {
-                        Ok(f) => frames.push(f),
-                        Err(_) => {
-                            for f in frames.drain(..) {
-                                narf_memory::frame::free_frame(f);
-                            }
-                            return Err(SubmitError::OutOfMemory);
-                        }
-                    }
-                }
-            }
-        }
-        if frames
-            .iter()
-            .any(|f| self.encode_pte(f.start_address().raw()).is_err())
-        {
-            release_frames(frames, order);
+        // Allocate in the requester's address space before publishing any
+        // GGTT entry. Coherent allocations have contiguous CPU and device
+        // views; the two bases need not have the same numeric value.
+        if contiguous && !pages.is_power_of_two() {
             return Err(SubmitError::OutOfMemory);
+        }
+        let direct;
+        let dma = match &self.dma {
+            Some(dma) => dma,
+            None if narf_io::iommu::mode() != narf_io::iommu::IommuMode::PerDomain => {
+                direct = narf_io::DmaDevice::coherent();
+                &direct
+            }
+            None => return Err(SubmitError::NoEngine),
+        };
+        let buffer = Arc::new(
+            dma.alloc_coherent(
+                pages as usize * GTT_PAGE_SIZE as usize,
+                narf_lib::id::DomainId::DRIVER_0,
+            )
+            .map_err(|_| SubmitError::OutOfMemory)?,
+        );
+        for page in 0..pages {
+            self.encode_pte(buffer.dma_addr().raw() + u64::from(page) * GTT_PAGE_SIZE)
+                .map_err(|_| SubmitError::OutOfMemory)?;
         }
         if len == pages {
             self.free_list.remove(i);
@@ -2133,24 +2131,20 @@ impl GgttArena {
         let backing = FrameBacking {
             ggtt: off,
             pages,
-            frames,
+            buffer: ManuallyDrop::new(buffer),
             coherent: self.policy.is_some() && cfg!(target_arch = "x86_64"),
             mapped: self.authority.is_none() || self.policy.is_some(),
-            order,
         };
         self.live_ranges.insert(off, pages);
         self.live += 1;
         self.live_pages += pages;
         if backing.mapped {
             let mut failed = false;
-            for (p, frame) in backing.frames.iter().enumerate() {
+            for p in 0..backing.pages {
                 let pte = self
-                    .encode_pte(frame.start_address().raw())
+                    .encode_pte(backing.device_frame(p).expect("owned DMA page"))
                     .expect("validated frame extent");
-                if self
-                    .write_pte(off + (p as u32) * GTT_PAGE_SIZE as u32, pte)
-                    .is_err()
-                {
+                if self.write_pte(off + p * GTT_PAGE_SIZE as u32, pte).is_err() {
                     // A partially published allocation remains retained and its
                     // range reserved. Authority loss is not DMA retirement.
                     failed = true;
@@ -2158,7 +2152,7 @@ impl GgttArena {
                 }
             }
             if failed {
-                core::mem::forget(backing);
+                // FrameBacking keeps the DMA owner in ManuallyDrop.
                 return Err(SubmitError::NoEngine);
             }
             self.flush_pte_writes(off + (pages - 1) * GTT_PAGE_SIZE as u32);
@@ -2182,7 +2176,7 @@ impl GgttArena {
                     .write_pte(backing.ggtt + p * GTT_PAGE_SIZE as u32, cleared)
                     .is_err()
                 {
-                    core::mem::forget(backing);
+                    // Unconfirmed retirement keeps the ManuallyDrop DMA owner.
                     return;
                 }
             }
@@ -2191,8 +2185,7 @@ impl GgttArena {
         let range = RetainedRange {
             ggtt: backing.ggtt,
             pages: backing.pages,
-            frames: backing.frames,
-            order: backing.order,
+            buffer: backing.buffer,
         };
         if !published {
             self.release(range);
@@ -2215,6 +2208,10 @@ impl GgttArena {
 impl GpuAllocator for GgttArena {
     type Backing = FrameBacking;
 
+    fn dma_device(&self) -> Option<narf_io::DmaDevice> {
+        self.dma.clone()
+    }
+
     fn alloc(&mut self, pages: u32) -> Result<FrameBacking, SubmitError> {
         self.alloc_inner(pages, false)
     }
@@ -2229,23 +2226,6 @@ impl GpuAllocator for GgttArena {
     }
     fn live_pages(&self) -> u32 {
         self.live_pages
-    }
-}
-
-/// Return frames secured by `alloc_inner`: a contiguous block goes back
-/// to the buddy allocator whole (`free_pages`), never page by page.
-fn release_frames(frames: Vec<narf_memory::frame::PhysFrame>, order: Option<u8>) {
-    match order {
-        Some(order) => {
-            if let Some(base) = frames.first() {
-                narf_memory::frame::free_pages(*base, order);
-            }
-        }
-        None => {
-            for frame in frames {
-                narf_memory::frame::free_frame(frame);
-            }
-        }
     }
 }
 
@@ -2286,15 +2266,20 @@ impl GgttArena {
     /// that access where an invalid PTE raises NOTIFY_MEMORY_CAT_ERROR and
     /// loses the GT. Without a scratch frame the clear falls back to 0.
     pub(crate) fn cleared_pte(&self) -> u64 {
-        ggtt_scratch()
-            .and_then(|phys| self.encode_pte(phys).ok())
+        crate::intel_gpu::dma::scratch(self.bar.phys.raw())
+            .or_else(|| {
+                (narf_io::iommu::mode() != narf_io::iommu::IommuMode::PerDomain)
+                    .then(ggtt_scratch)
+                    .flatten()
+            })
+            .and_then(|address| self.encode_pte(address).ok())
             .unwrap_or(0)
     }
 
     /// Return a range whose clear every GuC has invalidated: its frames to
     /// the frame allocator and its GGTT pages to the free list.
     fn release(&mut self, range: RetainedRange) {
-        release_frames(range.frames, range.order);
+        drop(ManuallyDrop::into_inner(range.buffer));
         self.live -= 1;
         self.live_pages -= range.pages;
         self.live_ranges.remove(&range.ggtt);
@@ -2513,11 +2498,11 @@ impl SharedArena {
         arena.policy = Some(policy);
         // Retain the backing on every partially published failure path.
         backing.mapped = true;
-        for (i, frame) in backing.frames.iter().enumerate() {
+        for i in 0..backing.pages {
             let pte = arena
-                .encode_pte(frame.start_address().raw())
+                .encode_pte(backing.device_frame(i).expect("owned DMA page"))
                 .map_err(|_| SubmitError::OutOfMemory)?;
-            arena.write_pte(backing.ggtt + i as u32 * 4096, pte)?;
+            arena.write_pte(backing.ggtt + i * 4096, pte)?;
         }
         arena.flush_pte_writes(backing.ggtt + (backing.pages - 1) * 4096);
         // The hardware policy requests snooped system-memory access. The ARM
@@ -2530,6 +2515,10 @@ impl SharedArena {
 
 impl GpuAllocator for SharedArena {
     type Backing = FrameBacking;
+
+    fn dma_device(&self) -> Option<narf_io::DmaDevice> {
+        self.inner.lock().dma_device()
+    }
 
     fn alloc(&mut self, pages: u32) -> Result<FrameBacking, SubmitError> {
         self.inner.lock().alloc(pages)
@@ -3404,7 +3393,7 @@ impl<M: MmioWindow, A: GpuAllocator> RcsEngine<M, A> {
     pub fn submit_resident(
         &mut self,
         id: ContextId,
-        batch: ResidentBatch,
+        mut batch: ResidentBatch,
     ) -> Result<ResidentSubmission, SubmitError> {
         if self.completion_lost {
             return Err(SubmitError::CompletionLost);
@@ -3428,6 +3417,9 @@ impl<M: MmioWindow, A: GpuAllocator> RcsEngine<M, A> {
         if self.ctx_covered(slot) || self.queue.iter().any(|r| r.ctx_slot == slot) {
             return Err(SubmitError::ContextBusy);
         }
+        batch
+            .prepare_dma(self.alloc.dma_device())
+            .map_err(|_| SubmitError::NoEngine)?;
         let completion = Arc::new(CompletionFence::new());
         batch
             .reserve(&completion)
@@ -3435,7 +3427,7 @@ impl<M: MmioWindow, A: GpuAllocator> RcsEngine<M, A> {
         let ready = if !batch.publish_for_device() {
             Err(SubmitError::CacheUnavailable)
         } else {
-            self.attach_ppgtt(id, batch.space().root_phys())
+            self.attach_ppgtt(id, batch.space().root_dma())
         };
         if let Err(error) = ready {
             drop(batch);

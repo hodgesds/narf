@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Renoir / Lucienne / Cezanne ACP 3.x PDM capture, native (no DSP
 //! firmware). The ACP on these APUs is the 3.x generation of the same
@@ -81,6 +82,7 @@ struct Capture {
 #[derive(Debug)]
 struct Controller {
     mmio: MmioRegion,
+    dma: narf_io::DmaDevice,
     irq: Arc<State>,
     route: Option<Route>,
     capture: IrqSafeSpinLock<Capture>,
@@ -109,7 +111,11 @@ impl Controller {
         // SAFETY: Controller owns this live BAR; fixed register offsets are inside the validated window.
         wait(|| unsafe { mmio.read32(RESET) } == 0)
     }
+    #[cfg(feature = "kernel-test")]
     fn init(mmio: MmioRegion) -> Result<Self, SoundError> {
+        Self::init_for(mmio, narf_io::DmaDevice::coherent())
+    }
+    fn init_for(mmio: MmioRegion, dma: narf_io::DmaDevice) -> Result<Self, SoundError> {
         if mmio.len < SCRATCH + 64 {
             return Err(SoundError::NoSuchDevice);
         }
@@ -148,6 +154,7 @@ impl Controller {
         }
         Ok(Self {
             mmio,
+            dma,
             irq: State::new(mmio, Kind::Acp3x),
             route: None,
             capture: IrqSafeSpinLock::new(Capture::default()),
@@ -324,7 +331,7 @@ impl PcmHardware for Pcm {
         {
             return Err(SoundError::InvalidParams);
         }
-        let ring = Ring::new(params)?;
+        let ring = Ring::new_for(&self.0.dma, params, u64::MAX)?;
         let mut state = self.0.capture.lock();
         self.0.stop(&mut state)?;
         state.ring = Some(ring);
@@ -487,6 +494,10 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         return Err(ProbeError::NotForThisDriver);
     }
     crate::native_pci::power_on(&device, &cap)?;
+    narf_bus::pci::prepare_memory_probe(&cap, &device)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let dma =
+        narf_bus::dma::configure_masked(&device, u64::MAX).map_err(|_| ProbeError::BadDevice)?;
     narf_bus::pci::set_command(
         &cap,
         &device,
@@ -497,7 +508,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     .map_err(|_| ProbeError::BadDevice)?;
     // SAFETY: Bus probing has exclusively claimed this function and its BAR.
     let mmio = unsafe { narf_bus::bar::map_bar(&device, 0) }.map_err(|_| ProbeError::BadDevice)?;
-    let mut dev = Controller::init(mmio).map_err(|_| ProbeError::BadDevice)?;
+    let mut dev = Controller::init_for(mmio, dma).map_err(|_| ProbeError::BadDevice)?;
     dev.route = Route::new(&device, &cap, dev.irq.clone());
     let dev = Arc::new(dev);
     let info = narf_drivers_sound::CardInfo {

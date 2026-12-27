@@ -57,6 +57,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::PhysAddr;
 
 pub mod acpi_scan;
+mod budget;
 pub mod buttons;
 mod creator;
 pub mod ec;
@@ -177,6 +178,10 @@ pub enum AmlError {
     /// finite Acquire timeout, this aborts evaluation; callers must not proceed
     /// as though an unacquired AML mutex protects subsequent hardware access.
     ExecutionLimit,
+    /// The interpreter remained owned by another evaluation until the wait
+    /// deadline. No firmware was executed by this attempt; a later attempt
+    /// may succeed. Distinct from exhaustion of firmware execution resources.
+    InterpreterTimeout,
     /// A TermArg-position opcode the evaluator does not implement
     /// (unknown bare opcode, unknown `0x5B`-extended opcode, or a
     /// malformed SuperName byte). The silent-zero sweep: an

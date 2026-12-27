@@ -1142,7 +1142,7 @@ impl PacketSock {
                 None => (None, None),
             };
             let mut buffer =
-                match narf_io::alloc_coherent(frame.len(), narf_lib::id::DomainId::DRIVER_0) {
+                match narf_io::alloc_staging(frame.len(), narf_lib::id::DomainId::DRIVER_0) {
                     Ok(b) => b,
                     Err(_) => return Err(errno::ENOBUFS),
                 };

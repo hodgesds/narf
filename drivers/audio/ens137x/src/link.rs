@@ -7,7 +7,8 @@
 //   snd_ensoniq_chip_init) (GPL-2.0-or-later)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v6.8/sound/pci/ens1370.c
 // Modified 2026-12-24: rewritten in Rust, with waits limited by time.
-// Linux kernel credits: see LICENSES.md.
+// Modified 2026-12-26: retain requester-scoped DMA contexts for audio rings.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
 
 //! The registers: chip start-up, the codecs, and the ES1371's sample rate
 //! converter.
@@ -64,6 +65,7 @@ pub struct Shared {
 }
 
 pub struct Registers {
+    pub dma: narf_io::DmaDevice,
     pub io: Box<dyn RegisterIo>,
     pub platform: Box<dyn Platform>,
     pub id: Identity,
@@ -107,6 +109,7 @@ impl Registers {
             }
         }
         Self {
+            dma: narf_io::DmaDevice::coherent(),
             io,
             platform,
             id,

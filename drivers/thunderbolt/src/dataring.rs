@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! NHI high-speed DMA data rings for the ThunderboltIP netdev:
 //! one frame-mode TX/RX ring pair per bound peer, implementing
@@ -40,7 +41,7 @@ use core::{
 };
 use narf_bus::{BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, Write};
-use narf_io::{alloc_coherent, DmaBuffer};
+use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
 
 use super::{
@@ -125,6 +126,7 @@ impl DataRingPair {
     /// ring 0's constructor) and the two HopIDs for the life of
     /// the pair.
     pub(crate) unsafe fn new(
+        dma: &narf_io::DmaDevice,
         bar: MmioRegion,
         nhi_hops: u16,
         tx_hop: u16,
@@ -146,18 +148,22 @@ impl DataRingPair {
         {
             return Err(Error::Invalid);
         }
-        let tx_descriptors =
-            alloc_coherent(RING_SIZE * 16, DomainId::DRIVER_0).map_err(|_| Error::Allocation)?;
-        let rx_descriptors =
-            alloc_coherent(RING_SIZE * 16, DomainId::DRIVER_0).map_err(|_| Error::Allocation)?;
+        let tx_descriptors = dma
+            .alloc_coherent(RING_SIZE * 16, DomainId::DRIVER_0)
+            .map_err(|_| Error::Allocation)?;
+        let rx_descriptors = dma
+            .alloc_coherent(RING_SIZE * 16, DomainId::DRIVER_0)
+            .map_err(|_| Error::Allocation)?;
         let mut tx_buffers = Vec::with_capacity(RING_SIZE);
         let mut rx_buffers = Vec::with_capacity(RING_SIZE);
         for _ in 0..RING_SIZE {
             tx_buffers.push(
-                alloc_coherent(FRAME_SIZE, DomainId::DRIVER_0).map_err(|_| Error::Allocation)?,
+                dma.alloc_coherent(FRAME_SIZE, DomainId::DRIVER_0)
+                    .map_err(|_| Error::Allocation)?,
             );
             rx_buffers.push(
-                alloc_coherent(FRAME_SIZE, DomainId::DRIVER_0).map_err(|_| Error::Allocation)?,
+                dma.alloc_coherent(FRAME_SIZE, DomainId::DRIVER_0)
+                    .map_err(|_| Error::Allocation)?,
             );
         }
         Ok(Self {
@@ -549,7 +555,16 @@ mod tests {
         // SAFETY: the model owns the backing array; all DMA
         // buffers are real coherent allocations only this test
         // and the pair touch.
-        unsafe { DataRingPair::new(fake.bar(), 32, tx_hop, rx_hop) }.ok()
+        unsafe {
+            DataRingPair::new(
+                &narf_io::DmaDevice::coherent(),
+                fake.bar(),
+                32,
+                tx_hop,
+                rx_hop,
+            )
+        }
+        .ok()
     }
 
     fn desc_flags(pair: &DataRingPair, rx: bool, index: usize) -> u32 {

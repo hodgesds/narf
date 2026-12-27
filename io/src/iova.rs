@@ -6,7 +6,8 @@
 //!
 //! A simplified Linux `drivers/iommu/iova.c` (`struct iova_domain`):
 //! allocations are page-frame ranges, searched top-down from a caller
-//! limit (`__alloc_and_insert_iova_range`), and size-aligned to the next
+//! limit (`__alloc_and_insert_iova_range`), using cached search positions,
+//! and size-aligned to the next
 //! power of two when asked (`alloc_iova(.., size_aligned = true)`, the
 //! mode `iommu_dma_alloc_iova` always uses). The rbtree becomes a
 //! `BTreeMap<pfn_lo, pfn_hi>`; the per-CPU rcache is not modelled.
@@ -24,6 +25,21 @@ extern crate alloc;
 
 use alloc::collections::BTreeMap;
 
+const DMA32_PFN: u64 = u32::MAX as u64 >> 12;
+
+/// Linux iovad->{cached_node,cached32_node,max32_alloc_size}, represented by
+/// scalar bounds so removing/merging a tree entry cannot leave a stale node.
+/// Reference: Linux b90c984d615e, drivers/iommu/iova.c
+/// __alloc_and_insert_iova_range and __cached_rbnode_{insert,delete}_update.
+#[derive(Debug, Clone, Copy)]
+struct SearchCache {
+    /// Exclusive upper bound of the next downward search.
+    upper: u64,
+    /// A complete failed search, reusable until a range is freed. Alignment
+    /// matters: failure of an aligned request cannot reject an unaligned one.
+    failed: Option<(u64, u64, bool)>,
+}
+
 /// IOVA page-frame allocator for one translation domain.
 #[derive(Debug, Clone)]
 pub struct IovaAllocator {
@@ -36,6 +52,10 @@ pub struct IovaAllocator {
     ranges: BTreeMap<u64, u64>,
     /// Ranges parked forever because their invalidation did not complete.
     quarantined: u64,
+    /// Separate cursors for PCI's initial 32-bit search and wider mappings.
+    search: [SearchCache; 2],
+    #[cfg(feature = "kernel-test")]
+    search_steps: u64,
 }
 
 impl IovaAllocator {
@@ -47,6 +67,18 @@ impl IovaAllocator {
             end_pfn,
             ranges: BTreeMap::new(),
             quarantined: 0,
+            search: [
+                SearchCache {
+                    upper: end_pfn.min(DMA32_PFN + 1),
+                    failed: None,
+                },
+                SearchCache {
+                    upper: end_pfn,
+                    failed: None,
+                },
+            ],
+            #[cfg(feature = "kernel-test")]
+            search_steps: 0,
         }
     }
 
@@ -75,7 +107,8 @@ impl IovaAllocator {
     }
 
     /// Allocate `pages` pfns whose last pfn is `<= limit_pfn`, highest
-    /// fit first. With `size_aligned`, the start is aligned to
+    /// fit below a cached cursor first, then retry above it if needed, as
+    /// Linux does. With `size_aligned`, the start is aligned to
     /// `pages.next_power_of_two()` (Linux `iova_get_pad`-free variant of
     /// `__alloc_and_insert_iova_range`). Returns the first pfn.
     pub fn alloc(&mut self, pages: u64, limit_pfn: u64, size_aligned: bool) -> Option<u64> {
@@ -88,11 +121,45 @@ impl IovaAllocator {
             1
         };
         let limit = limit_pfn.min(self.end_pfn.checked_sub(1)?);
+        let index = usize::from(limit > DMA32_PFN);
+        let cache = self.search[index];
+        if cache
+            .failed
+            .is_some_and(|(failed_limit, failed_pages, aligned)| {
+                limit <= failed_limit && pages >= failed_pages && (!aligned || size_aligned)
+            })
+        {
+            return None;
+        }
+        let upper = cache.upper.min(limit + 1);
+        let found = upper
+            .checked_sub(1)
+            .and_then(|top| self.alloc_from(pages, top, align))
+            .or_else(|| {
+                // A larger/aligned request may not fit below the cursor even
+                // though a gap above it is usable. Never report exhaustion
+                // until the complete caller-bounded window has been checked.
+                (upper < limit + 1)
+                    .then(|| self.alloc_from(pages, limit, align))
+                    .flatten()
+            });
+        match found {
+            Some(start) => self.search[index].upper = start,
+            None => self.search[index].failed = Some((limit, pages, size_aligned)),
+        }
+        found
+    }
+
+    fn alloc_from(&mut self, pages: u64, limit: u64, align: u64) -> Option<u64> {
         // Walk gaps from the top down: each gap is (gap_lo, gap_hi).
         let mut gap_hi = limit;
         let mut iter = self.ranges.range(..=limit).rev().peekable();
         // A range straddling `limit` caps the first gap below it.
         loop {
+            #[cfg(feature = "kernel-test")]
+            {
+                self.search_steps += 1;
+            }
             let (gap_lo, next_hi) = match iter.peek() {
                 Some((&lo, &hi)) => {
                     if hi >= gap_hi {
@@ -127,7 +194,12 @@ impl IovaAllocator {
         if pages == 0 || pfn < self.start_pfn || last >= self.end_pfn {
             return false;
         }
-        if self.ranges.range(..=last).any(|(_, &h)| h >= pfn) {
+        if self
+            .ranges
+            .range(..=last)
+            .next_back()
+            .is_some_and(|(_, &h)| h >= pfn)
+        {
             return false;
         }
         self.ranges.insert(pfn, last);
@@ -138,7 +210,24 @@ impl IovaAllocator {
     /// must already have completed IOTLB invalidation for it. Returns the
     /// freed page count, or `None` if `pfn` does not start a range.
     pub fn free(&mut self, pfn: u64) -> Option<u64> {
-        self.ranges.remove(&pfn).map(|hi| hi - pfn + 1)
+        let hi = self.ranges.remove(&pfn)?;
+        // Called only after completed invalidation. Move the cursor up so
+        // higher released gaps are immediately reusable, and drop negative
+        // search results because freeing can make a previously failed fit work.
+        if pfn <= DMA32_PFN {
+            self.search[0].upper = self.search[0]
+                .upper
+                .max(hi.saturating_add(1).min(DMA32_PFN + 1));
+        }
+        self.search[1].upper = self.search[1].upper.max(hi.saturating_add(1));
+        for cache in &mut self.search {
+            if cache.failed.is_some_and(|(limit, _, _)| pfn <= limit) {
+                // Releasing a wide IOVA cannot make space in an exhausted
+                // narrower window. Keep its failure cached during wide churn.
+                cache.failed = None;
+            }
+        }
+        Some(hi - pfn + 1)
     }
 
     /// Keep the range starting at `pfn` allocated forever: its IOTLB
@@ -163,5 +252,10 @@ impl IovaAllocator {
     /// Number of ranges (allocations + reservations).
     pub fn range_count(&self) -> usize {
         self.ranges.len()
+    }
+
+    #[cfg(feature = "kernel-test")]
+    pub(crate) fn search_steps(&self) -> u64 {
+        self.search_steps
     }
 }

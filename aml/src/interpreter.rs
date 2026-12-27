@@ -137,10 +137,17 @@ fn leave(owner: ExecutionOwner, levels: u32) -> u32 {
 
 /// Take the lock for `owner` at `depth` levels, waiting until it is free.
 fn wait_to_enter(owner: ExecutionOwner, depth: u32) -> Result<(), AmlError> {
+    wait_to_enter_until(owner, depth, narf_time::Deadline::after_ms(WAIT_MS))
+}
+
+fn wait_to_enter_until(
+    owner: ExecutionOwner,
+    depth: u32,
+    deadline: narf_time::Deadline,
+) -> Result<(), AmlError> {
     if try_enter(owner, depth) {
         return Ok(());
     }
-    let deadline = narf_time::Deadline::after_ms(WAIT_MS);
     while sync::sleep_on(&WAITERS, FREE, deadline, || {
         INTERPRETER.lock().owner.is_none()
     }) {
@@ -148,7 +155,7 @@ fn wait_to_enter(owner: ExecutionOwner, depth: u32) -> Result<(), AmlError> {
             return Ok(());
         }
         if deadline.expired() {
-            return Err(AmlError::ExecutionLimit);
+            return Err(AmlError::InterpreterTimeout);
         }
     }
     // The owner runs on another CPU: it never leaves its own with the lock.
@@ -167,7 +174,7 @@ fn wait_to_enter(owner: ExecutionOwner, depth: u32) -> Result<(), AmlError> {
     if entered {
         Ok(())
     } else {
-        Err(AmlError::ExecutionLimit)
+        Err(AmlError::InterpreterTimeout)
     }
 }
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+// Modified 2026-12-26: separate Intel CPU backing from requester DMA addresses.
 
 //! Per-open Intel GEM storage. Host pages are owned by the object, not its
 //! handle: CPU mappings, VM bindings and submitted jobs retain the same Arc.
@@ -44,8 +45,8 @@ struct GemBacking {
     /// Saved Flat-CCS auxiliary metadata retained while an Alchemist VRAM
     /// object is evicted to system memory.
     ccs_backup: Option<Arc<GemObject>>,
-    /// A foreign dma-buf's mapped DMA addresses, one per 4 KiB page, once
-    /// its attachment is mapped (`xe_bo_move` of a `ttm_bo_type_sg` BO). The
+    /// A foreign dma-buf's CPU backing addresses, one per 4 KiB page, once
+    /// its attachment is validated (`xe_bo_move` of a `ttm_bo_type_sg` BO). The
     /// exporter owns the memory; nothing here is freed.
     foreign: Vec<u64>,
     /// The attachment's move count `foreign` was mapped at: a later move
@@ -136,6 +137,8 @@ pub struct GemObject {
     preferred_vram: AtomicBool,
     migrating: Mutex<()>,
     private_staging: bool,
+    /// Requester mapping owners hold placement stable through invalidation.
+    dma_pins: core::sync::atomic::AtomicU32,
     /// Opted-in pending allocation quota follows the actual BO/job graph,
     /// independently of the ioctl waiter and without a back-reference cycle.
     pending_quota: IrqSafeSpinLock<Option<PendingCharge>>,
@@ -251,6 +254,18 @@ fn charge(size: u64) -> Result<(), FsError> {
         .map_err(|_| FsError::OutOfMemory)
 }
 
+/// A requester mapping pins both an import and its exporter. Keeping an Arc
+/// alone does not prevent an in-place placement move from freeing old pages.
+#[derive(Debug)]
+struct DmaPlacementPin(Vec<Arc<GemObject>>);
+impl Drop for DmaPlacementPin {
+    fn drop(&mut self) {
+        for object in &self.0 {
+            object.dma_pins.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 impl GemObject {
     fn storage_of(vram: &crate::intel_gpu_vram::VramAllocation) -> u8 {
         if vram.cpu_address().is_none() {
@@ -306,6 +321,7 @@ impl GemObject {
             preferred_vram: AtomicBool::new(false),
             migrating: Mutex::new(()),
             private_staging: false,
+            dma_pins: core::sync::atomic::AtomicU32::new(0),
             pending_quota: IrqSafeSpinLock::new(None),
             pins: Vec::new(),
             ccs: AtomicU8::new(0),
@@ -570,6 +586,7 @@ impl GemObject {
             if backing.vram.is_some()
                 || !backing.foreign.is_empty()
                 || backing.frames.is_empty()
+                || self.dma_pins.load(Ordering::Acquire) != 0
                 || self.purgeable.load(Ordering::Acquire) != 1
             {
                 return 0;
@@ -720,8 +737,9 @@ impl GemObject {
             .as_ref()
             .map(|import| (import.card(), import.exporter_object().clone()))
     }
-    /// The mapped attachment's pages are installed (see `GemBacking::foreign`)
-    /// and no move notification has made them stale since.
+    /// Validated attachment backing is installed (see `GemBacking::foreign`)
+    /// and no move notification has made it stale since. A consuming requester
+    /// still needs its own DMA mapping.
     pub(crate) fn import_mapped(&self) -> bool {
         let backing = self.backing.lock();
         !backing.foreign.is_empty() && self.import_current(backing.foreign_generation)
@@ -731,9 +749,9 @@ impl GemObject {
             .as_ref()
             .is_some_and(|import| import.attachment().current(generation))
     }
-    /// Install an import's pages, mapped at the attachment's move count
-    /// `generation`; they must cover the object. A move notified since that
-    /// mapping refuses with `WouldBlock`: the caller maps again. Checked
+    /// Install an import's backing at the attachment's move count
+    /// `generation`; it must cover the object. A move notified since that
+    /// validation refuses with `WouldBlock`: the caller validates again. Checked
     /// under the backing lock that [`Self::pages`] reads under, so a
     /// notification either precedes the check or makes the installed pages
     /// stale.
@@ -776,7 +794,7 @@ impl GemObject {
     }
     /// Pinned by a dma-buf importer (`xe_bo_pin_external`).
     pub(crate) fn externally_pinned(&self) -> bool {
-        self.prime.lock().pins != 0
+        self.dma_pins.load(Ordering::Acquire) != 0 || self.prime.lock().pins != 0
     }
     /// The CPU (and PCI bus) address of a wholly CPU-visible VRAM object
     /// through the LMEM BAR; `None` for system memory or any nonvisible part
@@ -1065,6 +1083,50 @@ impl GemObject {
             index: 0,
             stale,
         }
+    }
+
+    /// A private requester mapping of system/WC/USERPTR backing. The list
+    /// owns this object, so failed invalidation retains the backing and pins.
+    /// CPU readers continue using `pages`/the WC or USERPTR CPU view.
+    /// Identity-mode peer BAR imports retain their existing direct resource
+    /// addresses and masks; translated resource mapping remains unsupported.
+    pub(crate) fn map_system_for_device(
+        self: &Arc<Self>,
+        dma: &narf_io::DmaDevice,
+    ) -> Result<Arc<narf_io::sg::PageList>, FsError> {
+        let (pages, pin) = {
+            // Placement commits also take RESERVATIONS and check dma_pins.
+            // Snapshot and pin before releasing it; map/invalidate outside it.
+            let _reservation = RESERVATIONS.lock();
+            if self.is_vram()
+                || (narf_io::iommu::mode() == narf_io::iommu::IommuMode::PerDomain
+                    && self
+                        .import
+                        .as_ref()
+                        .is_some_and(|import| import.exporter_object().is_vram()))
+            {
+                return Err(FsError::Unsupported);
+            }
+            let mut owners = alloc::vec![self.clone()];
+            if let Some(import) = &self.import {
+                owners.push(import.exporter_object().clone());
+            }
+            for object in &owners {
+                object.dma_pins.fetch_add(1, Ordering::AcqRel);
+            }
+            let pin = DmaPlacementPin(owners);
+            let pages: Vec<_> = self.pages().map(narf_memory::PhysAddr::new).collect();
+            (pages, pin)
+        };
+        if pages.len() as u64 * PAGE != self.size || pages.is_empty() {
+            return Err(FsError::WouldBlock);
+        }
+        let list =
+            narf_io::sg::PageList::new(pages, self.size as usize, narf_lib::id::DomainId::DRIVER_0)
+                .map_err(|_| FsError::InvalidData)?
+                .with_owner(alloc::boxed::Box::new(pin));
+        dma.map_pages(Arc::new(list))
+            .map_err(|_| FsError::OutOfMemory)
     }
 
     /// i915 render-class reader (upper bits) and writer (lower bits).
@@ -1433,6 +1495,8 @@ impl GemObject {
                 return Ok(0);
             }
             if !self.idle(true)
+                || self.dma_pins.load(Ordering::Acquire) != 0
+                || staging.dma_pins.load(Ordering::Acquire) != 0
                 || (!allow_scanout && self.scanout())
                 || cpu_mapping::has_active_aliases(self)
             {
@@ -1642,7 +1706,10 @@ impl GemObject {
             if backing.vram.is_some() {
                 return Ok(());
             }
-            if !self.idle(true) || cpu_mapping::has_active_aliases(self) {
+            if !self.idle(true)
+                || self.dma_pins.load(Ordering::Acquire) != 0
+                || cpu_mapping::has_active_aliases(self)
+            {
                 return Err(FsError::Busy);
             }
             let vram = target

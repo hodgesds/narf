@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+// Modified 2026-12-26: separate Intel CPU backing from requester DMA addresses.
 
 //! Owned GuC scheduling for kernel GGTT/PPGTT and nonsecure userspace work.
 //!
@@ -1323,7 +1325,7 @@ impl<A: BootAllocator> GuCScheduler<A> {
         &mut self,
         now: u64,
         engine: Engine,
-        resident: Option<ResidentBatch>,
+        mut resident: Option<ResidentBatch>,
         prefix: Option<Vec<u32>>,
         user: Option<crate::intel_gpu_user::ContextClaim>,
         output: Option<&crate::intel_gpu_user::UserOutput<'_>>,
@@ -1355,6 +1357,11 @@ impl<A: BootAllocator> GuCScheduler<A> {
         };
         let deadline = now.checked_add(TIMEOUT).ok_or(SchedulingError::Timeout)?;
         let golden_ready = self.golden_ready(engine);
+        if let Some(batch) = resident.as_mut() {
+            batch
+                .prepare_dma(self.resources.allocator.dma_device())
+                .map_err(SchedulingError::Residency)?;
+        }
         let r = &mut *self.resources;
         r.contexts
             .try_reserve(1)

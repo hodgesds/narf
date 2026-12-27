@@ -62,6 +62,13 @@ bind. Register and descriptor definitions are referenced against Linux's
 every engine above, the TRNG and the interrupt line) that the
 `drivers/crypto` kernel tests run the driver against.
 
+PCI probe attaches the requester's DMA domain before enabling bus mastering
+and calls `CcpDevice::init_for(dma, mmio, variant, name)`. The device retains
+that context for queue rings, bounce buffers, staging and later self-tests;
+device descriptors contain its IOVAs and CPU copies use each buffer's CPU
+view. `CcpDevice::init` is the direct-address register-model convenience
+constructor and fails allocation under per-domain translation.
+
 The crate was split out of `drivers/crypto`, which depends on it and
 re-exports it, so the kernel's built-in binding is unchanged.
 

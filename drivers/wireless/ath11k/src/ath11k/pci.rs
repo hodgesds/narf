@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! ath11k PCI probe.
 //!
@@ -1484,9 +1485,8 @@ fn spawn_mhi_task(s: MhiStart) {
 /// the post-reset bus-master step enable what they own. The module build
 /// gets the same from `narf_pci_prepare_probe`.
 fn pci_enable_device(device: &BusDevice, cap: &Cap<BusDeviceCap, Write>) -> Result<(), ProbeError> {
-    narf_bus::pci::prepare_memory_probe(cap, device)
-        .map(|_| ())
-        .map_err(|_| ProbeError::PciConfiguration)
+    narf_bus::pci::prepare_memory_probe(cap, device).map_err(|_| ProbeError::PciConfiguration)?;
+    super::platform::dma::configure(device).map_err(|_| ProbeError::PciConfiguration)
 }
 
 #[cfg(feature = "builtin")]

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! One task and one control channel per PCI NHI function.
 use super::{
@@ -109,18 +110,22 @@ pub(crate) fn start() -> narf_init::InitResult {
     for (domain, pending) in native {
         narf_scheduler::spawn(async move {
             let Pending { device, cap, nhi } = pending;
+            let Ok(dma) = narf_bus::dma::configure_masked(&device, u64::MAX) else {
+                return;
+            };
             // SAFETY: probe owns this PCI function; platform granted native CM.
-            let mut ring =
-                match unsafe { Ring::new(nhi.bar0, nhi.hop_count, device.id.vendor == 0x8086) } {
-                    Ok(r) => r,
-                    Err(e) => {
-                        let _ = writeln!(
-                            narf_console::Writer,
-                            "usb4: domain {domain} ring allocation: {e:?}"
-                        );
-                        return;
-                    }
-                };
+            let mut ring = match unsafe {
+                Ring::new_for(dma, nhi.bar0, nhi.hop_count, device.id.vendor == 0x8086)
+            } {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "usb4: domain {domain} ring allocation: {e:?}"
+                    );
+                    return;
+                }
+            };
             ring.bind_authority(cap);
             // Native-CM controllers only: firmware-managed fabrics were
             // stood down above and are never reset or started.

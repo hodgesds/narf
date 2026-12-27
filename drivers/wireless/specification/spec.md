@@ -180,6 +180,19 @@ path implements; nl80211 advertises only what is overridden.
 
 ## 3. Queue Management (Access Categories)
 
+Requester-scoped allocation is independent of RF/chip admission. Native
+firmware/packet owners retain their PCI DMA context across boot, command,
+RX, TX and recovery allocations. `iwlwifi::{runtime, data_queue}` retain it
+in command queues, boot/PNVM images, RX queues and data queues; its
+`DmaAllocatorImpl::new_for` takes an explicit context. Ath10k's `PciBoot`
+passes its context into BMI, runtime CE, codeswap, WMI and HTT allocation
+closures. MT76's baseline ring constructors and RTL's TX/RX ring constructors
+require a `&DmaDevice`; a ring retains it for later buffers. Native rtw89
+RX adapters resolve their PCI requester while register models use an
+identity-only fixture context. CPU-only IPC packet copies use staging pages.
+These allocation changes do not supply missing silicon, reset or RF proofs.
+
+
 The built-in ath11k PCI owner reads its programmed MSI message data through
 `bus::msi::MsiConfig::message_data` after activation, matching Linux's
 `pci_read_msi_msg`. CE/DP ring interrupts use that data plus their vector

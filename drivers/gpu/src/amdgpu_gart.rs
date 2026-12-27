@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! The GART: system memory in the kernel's own address space, VMID 0. Its size
 //! is the generation's or the boot argument's ([`size`]), and its table lies in
@@ -46,8 +47,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+use crate::amdgpu_dma::alloc_coherent;
 use narf_bus::MmioRegion;
-use narf_driver_runtime::{alloc_coherent, DmaBuffer, DomainId};
+use narf_driver_runtime::{DmaBuffer, DomainId};
 use narf_filesystem::FsError;
 use narf_lib::sync::IrqSafeSpinLock;
 

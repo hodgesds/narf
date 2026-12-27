@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+// Modified 2026-12-26: separate Intel CPU backing from requester DMA addresses.
 
 //! Cross-device Intel PRIME: the dma-buf ops of an exported Intel GEM object
 //! (attach, pin, map) and the foreign import that consumes them.
@@ -120,16 +121,17 @@ impl core::fmt::Debug for Exporter {
     }
 }
 
-/// Where a mapped attachment's addresses point.
+/// Where a private attachment backing description points.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SgPlacement {
-    /// Exporter system pages, as the importer's DMA sees them.
+    /// Exporter CPU backing pages, mapped by the consuming requester.
     System,
     /// The exporter's LMEM BAR, reached over `P2pMapType`.
     PeerVram(P2pMapType),
 }
 
-/// A mapped attachment (Linux `struct sg_table` from `map_dma_buf`).
+/// Private attachment backing description (the physical-page side of Linux
+/// `struct sg_table`). Consumers own their requester DMA mappings separately.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SgTable {
     pub(crate) placement: SgPlacement,
@@ -139,7 +141,8 @@ pub(crate) struct SgTable {
 }
 
 impl SgTable {
-    /// The importer's per-page DMA addresses.
+    /// Private per-page backing description. System pages are CPU physical;
+    /// execution/scanout maps them in the consuming requester's domain.
     pub(crate) fn pages(&self) -> Vec<u64> {
         self.segments
             .iter()
@@ -464,6 +467,9 @@ impl Attachment {
     /// pinned or validated placement, at move count `generation`.
     fn build_sg(&self, generation: u64) -> Result<SgTable, FsError> {
         if self.object.is_vram() {
+            if narf_io::iommu::mode() == narf_io::iommu::IommuMode::PerDomain {
+                return Err(FsError::Unsupported); // no requester-scoped BAR resource-map ABI
+            }
             // Fail closed where Linux would hand a non-P2P importer a VRAM
             // table: a non-P2P pin either migrated the object or refused.
             let map = self.peer2peer.ok_or(FsError::InvalidData)?;
@@ -487,11 +493,12 @@ impl Attachment {
                 generation,
             });
         }
-        // drm_prime_pages_to_sg merges physically contiguous pages;
-        // dma_map_sgtable failure is -EBUSY (`error_free`).
+        // drm_prime_pages_to_sg merges physically contiguous backing pages.
+        // The consuming batch/plane performs requester mapping and retains
+        // its owner; this private table never publishes a system-memory IOVA.
         let mut segments: Vec<Segment> = Vec::new();
         for page in self.object.pages() {
-            let dma = narf_io::iommu::map_phys(page).map_err(|_| FsError::Busy)?;
+            let dma = page; // private CPU backing; mapped at the consuming requester
             match segments.last_mut() {
                 Some(last)
                     if last.dma + u64::from(last.len) == dma
@@ -517,8 +524,9 @@ impl Attachment {
 }
 
 impl Drop for Attachment {
-    /// `dma_buf_detach`: leave the dynamic attachment list, unmap (identity
-    /// here), unpin a pin-on-map, then `xe_dma_buf_detach`'s runtime-PM put.
+    /// `dma_buf_detach`: leave the dynamic attachment list, drop the private
+    /// backing description, unpin a pin-on-map, then release runtime PM.
+    /// Consuming requests retain their independent DMA mappings and pins.
     fn drop(&mut self) {
         if self.dynamic {
             let weak: Weak<MoveNotify> = Arc::downgrade(&self.mapping);

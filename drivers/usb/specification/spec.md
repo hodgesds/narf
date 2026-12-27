@@ -142,6 +142,11 @@ also consult upstream Linux GPL sources.
 
 ## 3. Public interface
 
+Each xHCI host owns its PCI requester's `DmaDevice`. All command/event and
+transfer rings, contexts, scratchpads, endpoint streams and transfer staging
+allocate under that domain and coherent mask. No controller uses another
+host's IOVAs. PCI probe attaches the requester before enabling mastering.
+
 - Legacy host controllers (EHCI prog-if `0x20`, OHCI `0x10`,
   UHCI `0x00` under PCI class `0c03`) are live drivers
   (`legacy` module, #749), not structural stubs: probe claims

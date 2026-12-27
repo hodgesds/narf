@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+// Modified 2026-12-26: separate Intel CPU backing from requester DMA addresses.
 
 //! Retained unchanged-bandwidth Gen12 internal primary. MIT Linux b90c984d:
 //! gen8_ggtt_pte_encode/xelp_ggtt_pte_flags, intel_display_regs.h,
@@ -278,6 +279,8 @@ impl Owner {
             let address = console
                 .phys_base
                 .checked_add(page * 4096)
+                .ok_or(FsError::NoDevice)?;
+            let address = crate::intel_gpu::dma::console_address(io.ggtt_key(), address)
                 .ok_or(FsError::NoDevice)?;
             // Gen12 GGTT system PTEs are address|PRESENT. PAT indices belong
             // to PPGTT, not this display mapping; no MTL PAT read is used.

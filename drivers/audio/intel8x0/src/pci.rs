@@ -6,7 +6,8 @@
 //   __snd_intel8x0_probe) (GPL-2.0-or-later)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v6.8/sound/pci/intel8x0.c
 // Modified 2026-12-24: rewritten in Rust for NARF's bus and sound APIs.
-// Linux kernel credits: see LICENSES.md.
+// Modified 2026-12-26: retain requester-scoped DMA contexts for audio rings.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
 
 //! PCI probe, and the sound card.
 
@@ -318,26 +319,28 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
         return Ok(());
     }
     power_on(&device, &cap)?;
+    narf_bus::pci::prepare_memory_probe(&cap, &device)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     let (codecs, io) = windows(&device, family).ok_or(ProbeError::BadDevice)?;
     let command = narf_bus::pci::cmd::BUS_MASTER
         | narf_bus::pci::cmd::MEM_SPACE
         | narf_bus::pci::cmd::IO_SPACE;
-    narf_bus::pci::set_command(&cap, &device, command).map_err(|_| ProbeError::BadDevice)?;
-    let mut dma = narf_bus::dma::configure(&device).map_err(|_| ProbeError::BadDevice)?;
-    dma.dma_set_mask_and_coherent(u64::from(u32::MAX))
+    let dma = narf_bus::dma::configure_masked(&device, u64::from(u32::MAX))
         .map_err(|_| ProbeError::BadDevice)?;
+    narf_bus::pci::set_command(&cap, &device, command).map_err(|_| ProbeError::BadDevice)?;
     let function = PciFunction {
         config: EcamSleepIo::new(cap, device),
         device,
         cap,
     };
-    let registers = Registers::new(
+    let mut registers = Registers::new(
         family,
         (device.id.subsystem_vendor, device.id.subsystem_id),
         codecs.map(|w| Box::new(w) as Box<dyn RegisterIo>),
         Box::new(io),
         Box::new(function),
     );
+    registers.dma = dma;
     let chip = Chip::bring_up(registers, (vendor, id) == INTEL_440MX).map_err(|error| {
         let _ = writeln!(narf_console::Writer, "intel8x0: {name}: {error:?}");
         ProbeError::Other("no working AC'97 codec")

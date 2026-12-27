@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! GPU virtual memory for GMC 11 — `amdgpu_vm.c`, `amdgpu_vm_pt.c`,
 //! `gmc_v11_0.c`.
@@ -1697,7 +1698,7 @@ impl VmInner {
         self.insert(mapping, Some(object.clone()), false)?;
         if let Err(error) = self.materialise(
             &mapping,
-            &|offset| placement.locate(offset),
+            &|offset| placement.gpu_run(offset),
             placement.system,
             object.flags,
         ) {
@@ -2247,7 +2248,7 @@ fn dispatch_inner(
             // The buffer's creation flags can force the memory type (and on
             // GMC 12 set DCC), whatever the mapping asked for; its placement
             // decides the entry address and whether it is system memory.
-            let at = |offset| placement.locate(offset);
+            let at = |offset| placement.gpu_run(offset);
             if let Err(error) = vm.materialise(&mapping, &at, placement.system, object.flags) {
                 // Leave neither half-written tables nor a mapping record
                 // claiming translations that do not exist.
@@ -2416,6 +2417,7 @@ struct VramTable {
 #[derive(Debug)]
 struct PageTable {
     phys: u64,
+    memory: narf_io::DmaBuffer,
     order: u8,
     entries: u64,
     vram: Option<VramTable>,
@@ -2460,12 +2462,16 @@ impl PageTable {
             order += 1;
         }
         crate::amdgpu_gem::charge_table(GPU_PAGE_SIZE << order)?;
-        let Ok(frame) = narf_memory::frame::alloc_pages_on(0, order) else {
+        let Ok(memory) = crate::amdgpu_dma::alloc_coherent(
+            (GPU_PAGE_SIZE << order) as usize,
+            narf_lib::id::DomainId::DRIVER_0,
+        ) else {
             crate::amdgpu_gem::uncharge_table(GPU_PAGE_SIZE << order);
             return Err(FsError::OutOfMemory);
         };
         let mut table = PageTable {
-            phys: frame.start_address().raw(),
+            phys: memory.phys_addr().raw(),
+            memory,
             order,
             entries,
             vram: None,
@@ -2528,7 +2534,7 @@ impl PageTable {
     fn pde(&self) -> Result<u64, FsError> {
         match &self.vram {
             Some(vram) => Ok(vram.device | PTE_VALID),
-            None => make_pde(self.phys),
+            None => make_pde(self.memory.dma_addr().raw()),
         }
     }
 
@@ -2567,7 +2573,7 @@ impl PageTable {
         // SAFETY: physical memory is kernel-mapped at a fixed offset, and the
         // caller bounds `index` against the allocation.
         let entry = unsafe {
-            let base = narf_memory::PhysAddr::new(self.phys).kernel_mut_ptr::<u64>();
+            let base = self.memory.cpu_mut_ptr::<u64>();
             let entry = base.add(index as usize);
             entry.write_volatile(value);
             entry
@@ -2602,7 +2608,7 @@ impl PageTable {
     unsafe fn read(&self, index: u64) -> u64 {
         // SAFETY: as above.
         unsafe {
-            let base = narf_memory::PhysAddr::new(self.phys).kernel_ptr::<u64>();
+            let base = self.memory.cpu_ptr::<u64>();
             base.add(index as usize).read_volatile()
         }
     }
@@ -2610,8 +2616,6 @@ impl PageTable {
 
 impl Drop for PageTable {
     fn drop(&mut self) {
-        let frame = narf_memory::PhysFrame::containing(narf_memory::PhysAddr::new(self.phys));
-        narf_memory::frame::free_pages(frame, self.order);
         crate::amdgpu_gem::uncharge_table(GPU_PAGE_SIZE << self.order);
     }
 }
@@ -2883,9 +2887,13 @@ where
 
     // An address space with nothing mapped has no root directory. Binding a
     // VMID to address 0 would point the MMU at physical page 0.
-    let root = vm.root_phys().ok_or(ActivateError::NoPageTables)?;
+    let root = vm.root_pde().ok_or(ActivateError::NoPageTables)?;
     let geometry = vm.geometry();
-    let vmid = pool.bind(pasid, root).map_err(ActivateError::Vmid)?;
+    // The pool tracks the aligned device address. The hub registers need the
+    // complete directory descriptor, including SYSTEM/SNOOPED/VALID below.
+    let vmid = pool
+        .bind(pasid, root & !(GPU_PAGE_SIZE - 1))
+        .map_err(ActivateError::Vmid)?;
 
     let depth = geometry.num_level();
     let block_size = geometry.block_size as u8;
@@ -2918,6 +2926,10 @@ where
 #[cfg(feature = "kernel-test")]
 #[path = "amdgpu_vm_tables_tests.rs"]
 mod tables_tests;
+
+#[cfg(feature = "kernel-test")]
+#[path = "amdgpu_dma_vm_tests.rs"]
+mod dma_vm_tests;
 
 #[cfg(feature = "kernel-test")]
 #[path = "amdgpu_vm_retirement_tests.rs"]

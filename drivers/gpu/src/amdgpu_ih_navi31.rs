@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Navi31/32/33 OSSSYS 6.0.0 interrupt handler rings, host delivery and
 //! SOC21 IV dispatch. Linux ih_v6_0.c, amdgpu_ih.c, amdgpu_irq.c,
@@ -1743,7 +1744,10 @@ impl Ih {
         layout: Layout,
     ) -> Result<Self, Error> {
         let memory = pool.reserve(BYTES).map_err(|_| Error::Allocation)?;
-        let dummy = narf_io::alloc_coherent(4096, narf_lib::id::DomainId::DRIVER_0)
+        let dma =
+            narf_bus::dma::configure_masked(&device, u64::MAX).map_err(|_| Error::Allocation)?;
+        let dummy = dma
+            .alloc_coherent(4096, narf_lib::id::DomainId::DRIVER_0)
             .map_err(|_| Error::Allocation)?;
         // SAFETY: freshly allocated, exclusively owned 4 KiB page.
         unsafe { core::ptr::write_bytes(dummy.cpu_mut_ptr::<u8>(), 0, 4096) };

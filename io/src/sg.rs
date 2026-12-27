@@ -43,11 +43,15 @@ pub struct Segment {
 /// A list of page frames that together carry `len` bytes of payload: page
 /// `i` holds bytes `i * PAGE_SIZE ..`, the last page possibly partially.
 pub struct PageList {
+    // Explicit views for reserved coherent pools outside the RAM direct map.
+    cpu_views: Option<Vec<usize>>,
     pages: Vec<PhysAddr>,
     len: usize,
     domain: DomainId,
     /// Per-domain IOMMU mapping: the domain and one IOVA per page.
     iommu: Option<Box<(Arc<iommu::IommuDomain>, Vec<u64>)>>,
+    /// Terminal teardown failure: never retry already-released IOVAs.
+    unmap_error: Option<IoError>,
     /// What keeps the frames allocated, dropped with the list (a bio's page
     /// references: the pages go only after the last command over them).
     owner: Option<Box<dyn core::any::Any + Send + Sync>>,
@@ -81,12 +85,24 @@ impl PageList {
             return Err(IoError::InvalidPageList);
         }
         Ok(Self {
+            cpu_views: None,
             pages,
             len,
             domain,
             iommu: None,
+            unmap_error: None,
             owner: None,
         })
+    }
+
+    pub(crate) fn with_cpu_views(mut self, views: Vec<usize>) -> Self {
+        assert_eq!(views.len(), self.pages.len());
+        self.cpu_views = Some(views);
+        self
+    }
+    pub(crate) fn copy_cpu_views_from(mut self, other: &Self) -> Self {
+        self.cpu_views = other.cpu_views.clone();
+        self
     }
 
     /// Give the list ownership of what keeps its frames allocated: `owner`
@@ -123,7 +139,11 @@ impl PageList {
 
     /// Whether every frame is mapped into a per-domain IOMMU domain.
     pub fn is_mapped(&self) -> bool {
-        self.iommu.is_some()
+        self.unmap_error.is_none()
+            && self
+                .iommu
+                .as_ref()
+                .is_some_and(|mapping| mapping.1.len() == self.pages.len())
     }
 
     /// Device address of frame `i`: the IOVA when mapped, the physical
@@ -132,6 +152,9 @@ impl PageList {
     /// would fault on an attached device or, worse, reach RAM through
     /// an unattached one.
     pub fn dma_addr(&self, i: usize) -> Option<u64> {
+        if self.unmap_error.is_some() {
+            return None;
+        }
         match &self.iommu {
             Some(m) => m.1.get(i).copied(),
             None if iommu::mode() == iommu::IommuMode::PerDomain => None,
@@ -139,8 +162,11 @@ impl PageList {
         }
     }
 
-    /// CPU pointer to frame `i`'s bytes (identity / kernel map).
+    /// CPU view of frame `i`: retained pool mapping or the RAM direct map.
     pub fn cpu_ptr(&self, i: usize) -> Option<*mut u8> {
+        if let Some(views) = &self.cpu_views {
+            return views.get(i).map(|&p| p as *mut u8);
+        }
         self.pages.get(i).map(|p| p.kernel_mut_ptr::<u8>())
     }
 
@@ -202,8 +228,14 @@ impl PageList {
             ) {
                 Ok(iova) => iovas.push(iova),
                 Err(e) => {
-                    for iova in iovas {
-                        let _ = domain.unmap(iova, PAGE_SIZE);
+                    // Retain the partial mapping so teardown can retain the
+                    // backing owner if strict invalidation fails.
+                    self.iommu = Some(Box::new((Arc::clone(domain), iovas)));
+                    if e == IoError::Timeout {
+                        // As for DmaBuffer::map_into, a timed-out map may
+                        // have left a cached translation, including when
+                        // this was the first page and no IOVA was returned.
+                        self.unmap_error = Some(e);
                     }
                     return Err(e);
                 }
@@ -217,16 +249,45 @@ impl PageList {
     pub fn map_into(&mut self, domain: &Arc<iommu::IommuDomain>, pci: bool) -> Result<(), IoError> {
         self.map_into_masked(domain, u64::MAX, pci)
     }
+
+    /// Tear down a quiesced device's mappings before releasing externally
+    /// owned frames. On failure the caller must retain those frames and
+    /// must never submit this list again. The mapping remains pinned.
+    pub fn unmap(&mut self) -> Result<(), IoError> {
+        if let Some(error) = self.unmap_error {
+            return Err(error);
+        }
+        let Some(mapping) = self.iommu.take() else {
+            return Ok(());
+        };
+        let mut error = None;
+        for &iova in &mapping.1 {
+            if let Err(e) = mapping.0.unmap(iova, PAGE_SIZE) {
+                error.get_or_insert(e);
+            }
+        }
+        if let Some(error) = error {
+            // Successful entries are already reusable by another request.
+            // A later Drop must retain this failed list without retrying
+            // those addresses and tearing down their new owners.
+            self.unmap_error = Some(error);
+            self.iommu = Some(mapping);
+            return Err(error);
+        }
+        Ok(())
+    }
 }
 
 impl Drop for PageList {
     fn drop(&mut self) {
-        if let Some(m) = self.iommu.take() {
-            let (domain, iovas) = *m;
-            for iova in iovas {
-                // A failed invalidation leaks the IOVA; the frames are the
-                // caller's and are not freed here either way.
-                let _ = domain.unmap(iova, PAGE_SIZE);
+        if self.unmap().is_err() {
+            if let Some(m) = self.iommu.take() {
+                // Unconfirmed invalidation may still reach these frames.
+                // Retain both the mapping's table and its backing owner.
+                core::mem::forget(m);
+            }
+            if let Some(owner) = self.owner.take() {
+                core::mem::forget(owner);
             }
         }
     }

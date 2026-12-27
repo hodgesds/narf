@@ -12830,7 +12830,7 @@ fn smoke_amdgpu_vm_page_tables_are_walkable() -> TestResult {
     if state.table_count() != 4 {
         return TestResult::Fail("a 3-page map in one leaf should need exactly four tables");
     }
-    let Some(root) = state.root_phys() else {
+    let Some(root) = state.root_pde() else {
         return TestResult::Fail("the root page directory was not allocated");
     };
     if root % GPU_PAGE_SIZE != 0 {

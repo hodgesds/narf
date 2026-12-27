@@ -7,7 +7,8 @@
 //   snd_ensoniq_create, __snd_audiopci_probe) (GPL-2.0-or-later)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v6.8/sound/pci/ens1370.c
 // Modified 2026-12-24: rewritten in Rust for NARF's bus and sound APIs.
-// Linux kernel credits: see LICENSES.md.
+// Modified 2026-12-26: retain requester-scoped DMA contexts for audio rings.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
 
 //! PCI probe, and the sound card.
 
@@ -256,15 +257,16 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
         return Ok(());
     }
     power_on(&device, &cap)?;
+    narf_bus::pci::prepare_memory_probe(&cap, &device)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     // SAFETY: probe owns the function.
     let io = unsafe { Window::map(&device, 0) }.ok_or(ProbeError::BadDevice)?;
     let command = narf_bus::pci::cmd::BUS_MASTER
         | narf_bus::pci::cmd::MEM_SPACE
         | narf_bus::pci::cmd::IO_SPACE;
-    narf_bus::pci::set_command(&cap, &device, command).map_err(|_| ProbeError::BadDevice)?;
-    let mut dma = narf_bus::dma::configure(&device).map_err(|_| ProbeError::BadDevice)?;
-    dma.dma_set_mask_and_coherent(u64::from(u32::MAX))
+    let dma = narf_bus::dma::configure_masked(&device, u64::from(u32::MAX))
         .map_err(|_| ProbeError::BadDevice)?;
+    narf_bus::pci::set_command(&cap, &device, command).map_err(|_| ProbeError::BadDevice)?;
     let identity = Identity {
         vendor,
         device: id,
@@ -274,7 +276,9 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
     };
     let port = io.address();
     let platform = Box::new(EcamSleepIo::new(cap, device));
-    let chip = Chip::bring_up(Registers::new(Box::new(io), platform, identity)).map_err(|e| {
+    let mut registers = Registers::new(Box::new(io), platform, identity);
+    registers.dma = dma;
+    let chip = Chip::bring_up(registers).map_err(|e| {
         let _ = writeln!(narf_console::Writer, "ens137x: {identity:x?}: {e:?}");
         ProbeError::Other("the card did not come up")
     })?;

@@ -8,6 +8,7 @@
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/drivers/bluetooth/btintel_pcie.h
 //   Original authors: Intel Corporation
 // Modified for NARF. Attribution updated 2026-12-04.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Intel PCIe Bluetooth DMA rings — the HCI transport.
 //!
@@ -67,7 +68,7 @@ use crate::platform::{responsive_spin_until, Deadline, MmioRegion};
 #[cfg(feature = "module")]
 use crate::platform::DmaBuffer;
 #[cfg(feature = "builtin")]
-use narf_io::{alloc_coherent, DmaBuffer};
+use narf_io::DmaBuffer;
 #[cfg(feature = "builtin")]
 use narf_lib::id::DomainId;
 
@@ -289,10 +290,15 @@ pub struct Rings {
 
 impl Rings {
     /// Allocate everything and fill in the context-information block.
-    pub fn alloc(#[cfg(feature = "module")] token: u64) -> Result<Self, BtPcieError> {
+    pub fn alloc(
+        #[cfg(feature = "module")] token: u64,
+        #[cfg(feature = "builtin")] dma: &narf_io::DmaDevice,
+    ) -> Result<Self, BtPcieError> {
         #[cfg(feature = "builtin")]
-        let alloc =
-            |len| alloc_coherent(len, DomainId::DRIVER_0).map_err(|_| BtPcieError::NoMemory);
+        let alloc = |len| {
+            dma.alloc_coherent(len, DomainId::DRIVER_0)
+                .map_err(|_| BtPcieError::NoMemory)
+        };
         #[cfg(feature = "module")]
         let alloc = |len| DmaBuffer::alloc(token, len);
 

@@ -7,6 +7,7 @@
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/ethernet/realtek/r8169_main.c
 //   Original authors: ShuChen, Francois Romieu
 // Modified for NARF. Attribution updated 2026-12-04.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Realtek RTL8125 family: revision-specific firmware/PHY initialization,
 //! bounded TX/RX rings, MSI-X polling, checksum/TSO/VLAN offloads, jumbo MTU,
@@ -592,10 +593,10 @@ use core::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
 const TX_TIMEOUT_MS: u64 = 5_000;
 
 use alloc::sync::Arc;
+#[cfg(all(feature = "builtin", target_arch = "x86_64"))]
+use narf_driver_runtime::alloc_coherent;
 #[cfg(feature = "builtin")]
-use narf_driver_runtime::{
-    alloc_coherent, BusDeviceCap, Cap, DomainId, Lock as IrqSafeSpinLock, Write,
-};
+use narf_driver_runtime::{BusDeviceCap, Cap, DomainId, Lock as IrqSafeSpinLock, Write};
 #[cfg(feature = "builtin")]
 use narf_ipc::{channel, Consumer, Producer};
 #[cfg(feature = "builtin")]
@@ -2663,6 +2664,12 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // descriptor rings + frame buffers, and we map BAR2 as MMIO.
     // INTX_DISABLE silences the legacy line so MSI-X can take over
     // cleanly later.
+    // Attach the requester before permitting PCI DMA; constructors
+    // retain this same domain for initial rings and later refills.
+    narf_bus::pci::prepare_memory_probe(&cap, &device)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    narf_bus::dma::configure_masked(&device, u64::MAX)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     narf_bus::pci::set_command(
         &cap,
         &device,
@@ -2864,7 +2871,7 @@ fn rtl8125_receive_one(device: &RtlNic) -> bool {
     if pkt.is_empty() {
         return true;
     }
-    let Ok(dma_buf) = alloc_coherent(pkt.len(), DomainId::DRIVER_0) else {
+    let Ok(dma_buf) = narf_io::alloc_staging(pkt.len(), DomainId::DRIVER_0) else {
         return true;
     };
     let mut frame = Frame::new(dma_buf, pkt.len() as u32);

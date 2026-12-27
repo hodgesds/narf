@@ -22,6 +22,7 @@
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/include/linux/net/intel/libie/adminq.h
 //   Original authors: Intel Corporation
 // Modified for NARF. Attribution updated 2026-12-04.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Intel Ethernet 700-series (`i40e`) — X710 / XL710 / XXV710 /
 //! X722 — RSS, checksum/TSO and automatic PF recovery.
@@ -1338,6 +1339,7 @@ pub enum I40eError {
 /// A probed 700-series PF, brought up far enough to talk to its
 /// firmware.
 pub(super) struct Hardware {
+    dma_device: narf_io::DmaDevice,
     csr: MmioRegion,
     /// ATQ descriptor ring.
     atq: ManuallyDrop<DmaBuffer>,
@@ -1465,6 +1467,8 @@ impl Hardware {
         device: &BusDevice,
         cap: &Cap<BusDeviceCap, Write>,
     ) -> Result<Self, I40eError> {
+        let dma_device =
+            narf_bus::dma::configure_masked(device, u64::MAX).map_err(|_| I40eError::NoMemory)?;
         // SAFETY: forwarded — caller owns BAR0.
         let csr = unsafe { map_bar(device, I40E_BAR_CSR) }.map_err(|_| I40eError::BarMapFailed)?;
         // Every register this driver touches lives below 0x1C_0500;
@@ -1504,19 +1508,23 @@ impl Hardware {
 
         // Admin Queue rings. `alloc_coherent` hands back page-aligned
         // memory, which satisfies `I40E_ADMINQ_DESC_ALIGNMENT`.
-        let atq = alloc_coherent(AQ_RING_BYTES.max(AQ_RING_ALIGN), DomainId::DRIVER_0)
+        let atq = dma_device
+            .alloc_coherent(AQ_RING_BYTES.max(AQ_RING_ALIGN), DomainId::DRIVER_0)
             .map_err(|_| I40eError::NoMemory)?;
-        let arq = alloc_coherent(AQ_RING_BYTES.max(AQ_RING_ALIGN), DomainId::DRIVER_0)
+        let arq = dma_device
+            .alloc_coherent(AQ_RING_BYTES.max(AQ_RING_ALIGN), DomainId::DRIVER_0)
             .map_err(|_| I40eError::NoMemory)?;
         let mut atq_bufs = alloc::vec::Vec::with_capacity(AQ_RING_LEN as usize);
         let mut arq_bufs = alloc::vec::Vec::with_capacity(AQ_RING_LEN as usize);
         for _ in 0..AQ_RING_LEN {
             atq_bufs.push(
-                alloc_coherent(AQ_BUF_BYTES, DomainId::DRIVER_0)
+                dma_device
+                    .alloc_coherent(AQ_BUF_BYTES, DomainId::DRIVER_0)
                     .map_err(|_| I40eError::NoMemory)?,
             );
             arq_bufs.push(
-                alloc_coherent(AQ_BUF_BYTES, DomainId::DRIVER_0)
+                dma_device
+                    .alloc_coherent(AQ_BUF_BYTES, DomainId::DRIVER_0)
                     .map_err(|_| I40eError::NoMemory)?,
             );
         }
@@ -1556,13 +1564,18 @@ impl Hardware {
         let interrupts = interrupts::Interrupts::new(cap, device, csr, requested)?;
         let count = interrupts.queue_count();
         // SAFETY: owned, size-validated BAR; no HMC addresses published yet.
-        let hmc = unsafe { hmc::LanHmc::alloc(&csr, pf_id, count as u32, count as u32)? };
+        let hmc =
+            unsafe { hmc::LanHmc::alloc(&dma_device, &csr, pf_id, count as u32, count as u32)? };
         let mut queues = alloc::vec::Vec::new();
         for q in 0..count {
-            queues.push(IrqSafeSpinLock::new(ring::QueuePair::alloc(q)?));
+            queues.push(IrqSafeSpinLock::new(ring::QueuePair::alloc(
+                dma_device.clone(),
+                q,
+            )?));
         }
 
         let mut nic = Self {
+            dma_device,
             csr,
             atq: ManuallyDrop::new(atq),
             atq_bufs: ManuallyDrop::new(atq_bufs),

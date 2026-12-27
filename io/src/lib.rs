@@ -75,6 +75,16 @@ impl<R: narf_capabilities::Rights> CapOp<DmaBuffer, R> for GetPhysAddr {
     }
 }
 
+/// Resolve and pin the CPU backing inside a current capability invocation.
+#[derive(Debug)]
+pub struct GetBuffer;
+impl<R: narf_capabilities::Rights> CapOp<DmaBuffer, R> for GetBuffer {
+    type Output = Arc<DmaBuffer>;
+    fn execute(self, cap: &Cap<DmaBuffer, R>) -> Result<Self::Output, CapError> {
+        resolve(cap.slot().index).ok_or(CapError::Revoked)
+    }
+}
+
 // ── Registry ────────────────────────────────────────────────────────
 //
 // The registry is the cap → buffer indirection that makes
@@ -240,8 +250,7 @@ pub fn resolve(index: u32) -> Option<Arc<DmaBuffer>> {
 pub fn resolve_cap<R: narf_capabilities::Rights>(
     cap: &Cap<DmaBuffer, R>,
 ) -> Option<Arc<DmaBuffer>> {
-    cap.check_live().ok()?;
-    resolve(cap.slot().index)
+    cap.invoke(GetBuffer).ok()
 }
 
 // ── Errors ──────────────────────────────────────────────────────────
@@ -397,7 +406,11 @@ impl DmaBuffer {
     pub fn dma_addr(&self) -> DmaAddr {
         match self.iommu.as_deref() {
             Some((_, iova)) => DmaAddr(*iova),
-            None => DmaAddr(self.phys.raw()),
+            None => {
+                refuse_unscoped_dma().expect("unmapped staging buffer has no device address");
+                iommu::note_dma_issued();
+                DmaAddr(self.phys.raw())
+            }
         }
     }
 
@@ -809,6 +822,25 @@ pub fn alloc_coherent(len: usize, domain: DomainId) -> Result<DmaBuffer, IoError
     alloc_with(len, domain, Coherency::Coherent, None, true)
 }
 
+/// Zeroed CPU staging for capability-bound block requests. This does not
+/// publish a device address or select a requester domain. A hardware driver
+/// must map these pages for its own device before submission in PerDomain
+/// mode; software devices may use the CPU view directly (Linux bio pages).
+pub fn alloc_staging(len: usize, domain: DomainId) -> Result<DmaBuffer, IoError> {
+    alloc_backing(len, domain, Coherency::Coherent, None, true)
+}
+
+/// CPU transfer storage below a physical ceiling required by an explicit
+/// firmware ABI (for example an SMC argument). This is not a device DMA
+/// mapping: `dma_addr()` still refuses it in PerDomain mode.
+pub fn alloc_staging_masked(
+    len: usize,
+    domain: DomainId,
+    physical_mask: u64,
+) -> Result<DmaBuffer, IoError> {
+    alloc_backing(len, domain, Coherency::Coherent, Some(physical_mask), true)
+}
+
 /// `alloc_coherent` for a device whose coherent DMA mask is `dma_mask`
 /// (Linux `dma_set_coherent_mask(dev, dma_mask)` + `dma_alloc_coherent`):
 /// every byte of the returned buffer lies at a bus address `<= dma_mask`.
@@ -886,13 +918,21 @@ fn alloc_with(
     dma_mask: Option<u64>,
     zero: bool,
 ) -> Result<DmaBuffer, IoError> {
+    iommu::note_dma_issued();
+    alloc_backing(len, domain, coherency, dma_mask, zero)
+}
+
+fn alloc_backing(
+    len: usize,
+    domain: DomainId,
+    coherency: Coherency,
+    dma_mask: Option<u64>,
+    zero: bool,
+) -> Result<DmaBuffer, IoError> {
     let page = PAGE_SIZE as usize;
     if len == 0 {
         return Err(IoError::NoMemory);
     }
-    // Gate for the late per-domain opt-in (`iommu::init`): physical DMA
-    // addresses may now be in a device's hands.
-    iommu::note_dma_issued();
     // Round the request up to a power-of-two page count and allocate that
     // many PHYSICALLY-CONTIGUOUS frames from the buddy, so a device can DMA
     // the whole buffer through a single (phys, len) descriptor — the block

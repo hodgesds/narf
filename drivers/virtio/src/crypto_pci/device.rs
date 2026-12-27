@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source (v7.3-rc4): drivers/crypto/virtio/virtio_crypto_core.c,
 // drivers/crypto/virtio/virtio_crypto_mgr.c, drivers/virtio/virtio_pci_common.c.
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! virtio-crypto over the modern virtio-PCI transport (VirtIO 1.2
 //! §4.1, §5.9.2–§5.9.6): bring-up, queues, interrupts, teardown.
@@ -36,7 +37,7 @@ use core::task::{Context, Poll, Waker};
 
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
-use narf_io::{alloc_coherent, DmaBuffer};
+use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 use zeroize::{Zeroize, Zeroizing};
@@ -136,6 +137,7 @@ impl Drop for ReqState {
 
 /// Register state shared with the handlers.
 struct Regs {
+    dma: narf_io::DmaDevice,
     common: VirtioRegion,
     notify: VirtioRegion,
     device_cfg: VirtioRegion,
@@ -223,8 +225,11 @@ impl HwQueue {
         if total > MAX_REQUEST || out.is_empty() || in_len == 0 {
             return Err(XportError::TooLarge);
         }
-        let mut buf =
-            alloc_coherent(total, DomainId::DRIVER_0).map_err(|_| XportError::NoMemory)?;
+        let mut buf = self
+            .regs
+            .dma
+            .alloc_coherent(total, DomainId::DRIVER_0)
+            .map_err(|_| XportError::NoMemory)?;
         let base = buf.dma_addr().raw();
         {
             let b = buf.as_mut_slice();
@@ -656,7 +661,10 @@ impl VirtioCryptoPci {
 
         // SAFETY: caller owns the device.
         let plan = unsafe { plan_msix(&cap, &device, indices.len()) };
+        let dma = narf_bus::dma::configure_masked(&device, u64::MAX)
+            .map_err(|_| VirtioPciError::OutOfMemory)?;
         let regs = Arc::new(Regs {
+            dma,
             common,
             notify,
             device_cfg,
@@ -790,8 +798,10 @@ impl VirtioCryptoPci {
             let s = depth.min(qmax);
             1u16 << (15 - s.leading_zeros() as u16)
         };
-        let ring =
-            alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| VirtioPciError::OutOfMemory)?;
+        let ring = regs
+            .dma
+            .alloc_coherent(4096, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::OutOfMemory)?;
         let layout = VirtqueueLayout::new(size, ring.dma_addr().raw())
             .ok_or(VirtioPciError::QueueTooSmall)?;
         let irq = msix_slot.is_some_and(|slot| {

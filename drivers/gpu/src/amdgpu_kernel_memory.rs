@@ -1,10 +1,13 @@
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 //! Shared AMD kernel queue storage. CPU pointers and GPU addresses are separate.
 //! The VRAM allocator uses only the device owner's excluded, CPU-visible pool;
 //! it never substitutes a DMA address for an unmapped GPU virtual address.
+use crate::amdgpu_dma::alloc_coherent;
 use crate::amdgpu_vm::HdpFlush;
 use crate::amdgpu_vram::{Pool, Reservation};
 use alloc::sync::Arc;
-use narf_driver_runtime::{alloc_coherent, DmaBuffer, DomainId};
+use narf_driver_runtime::{DmaBuffer, DomainId};
 
 #[derive(Clone, Debug)]
 pub(crate) enum Allocator {
@@ -116,7 +119,7 @@ mod tests {
         }
     }
     fn vram_queues_keep_gpu_addresses_visibility_and_quarantine() -> TestResult {
-        let backing = narf_driver_runtime::alloc_coherent(2 << 20, DomainId::DRIVER_0).unwrap();
+        let backing = crate::amdgpu_dma::alloc_coherent(2 << 20, DomainId::DRIVER_0).unwrap();
         let map = narf_bus::MmioRegion {
             phys: narf_memory::PhysAddr::new(backing.dma_addr().raw()),
             virt: backing.cpu_ptr_at::<u8>(0) as u64,

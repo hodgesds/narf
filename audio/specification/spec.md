@@ -37,6 +37,16 @@ alone does not establish which codec or amplifier a laptop contains.
 
 ## 3. Public interface
 
+Every native PCI controller attaches its requester DMA domain before bus
+mastering. HDA CORB/RIRB and PCM rings, ACP PDM/SoundWire sample buffers,
+and AC'97/Ensoniq cyclic rings retain that controller's `DmaDevice`.
+HDA intersects GCAP.64OK and preset limits when selecting its DMA mask.
+`native_pcm::Ring::{new_for, allocate_for}` take `&DmaDevice`, `HwParams`
+and a mask; legacy constructors supply an unscoped test/identity context
+and remain refused under translated DMA. `cyclic::Engine::dma` and
+SoundWire `DmaRegs::dma` return the controller context for ring allocation.
+The SoundWire factory takes a `DmaDevice` shared by its stream engines.
+
 ### 3.1 Kernel PCM API
 
 `AudioWriter::open(Cap<AudioStreamCap, Write>, AudioFormat)` selects an active
@@ -48,6 +58,12 @@ and stops the native output stream. Its result is frames in this submission,
 not a cumulative position. HDA accepts submissions longer than its cyclic
 buffer. Native HDA `submit_shmem` returns UnsupportedFormat until pinned
 shared-memory lifetime management is implemented.
+Virtio `submit_shmem` retains a `shmem::Pinned` owner and submits a private
+requester-mapped page view through `snd_pci::play_buffer_pages`; the physical
+shmem address is never published directly under translated DMA. The view
+survives terminal completion or confirmed reset, and failed invalidation
+retains the pin. ALSA mmap exports CPU physical frames from staging storage,
+independent of device IOVAs.
 
 `AudioReader::open(Cap<AudioStreamCap, Read>)` explicitly starts capture,
 preferring ACP PDM over HDA analog input. `format()` reports the selected

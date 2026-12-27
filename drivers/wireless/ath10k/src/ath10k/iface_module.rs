@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! The module build's netdev (`ath10k.ko`): the station data path and
 //! control plane behind the KABI.
@@ -1422,7 +1423,8 @@ fn install(
         delivered: facts.delivered,
     });
     *NETDEV.lock() = Some(dev.clone());
-    platform::spawn(platform::future_heap::build(|| dev.clone().run()));
+    let worker = dev.clone();
+    platform::spawn(platform::future_heap::build(move || worker.run()));
     dev
 }
 

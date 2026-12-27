@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! AMD GFX (CP — Command Processor) ring bring-up.
 //!
@@ -2104,7 +2105,7 @@ mod boot_probe_tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
     fn gc11_startup_has_linux_headroom_and_scratch_proof() -> TestResult {
         let barbuf =
-            narf_driver_runtime::alloc_coherent(4096, narf_driver_runtime::DomainId::DRIVER_0)
+            crate::amdgpu_dma::alloc_coherent(4096, narf_driver_runtime::DomainId::DRIVER_0)
                 .unwrap();
         let bar = narf_driver_runtime::MmioRegion {
             phys: narf_memory::PhysAddr::new(0),
@@ -2166,9 +2167,8 @@ mod boot_probe_tests {
     );
 
     fn gc11_modulo_reports_cross_wrap_and_full_publications_are_atomic() -> TestResult {
-        let bar =
-            narf_driver_runtime::alloc_coherent(4096, narf_driver_runtime::DomainId::DRIVER_0)
-                .unwrap();
+        let bar = crate::amdgpu_dma::alloc_coherent(4096, narf_driver_runtime::DomainId::DRIVER_0)
+            .unwrap();
         let map = narf_driver_runtime::MmioRegion {
             phys: narf_memory::PhysAddr::new(bar.dma_addr().raw()),
             virt: bar.cpu_mut_ptr_at::<u8>(0) as u64,
@@ -2221,7 +2221,7 @@ mod boot_probe_tests {
 
     fn gc11_boot_probes_use_padded_release_fences() -> TestResult {
         let barbuf =
-            narf_driver_runtime::alloc_coherent(4096, narf_driver_runtime::DomainId::DRIVER_0)
+            crate::amdgpu_dma::alloc_coherent(4096, narf_driver_runtime::DomainId::DRIVER_0)
                 .unwrap();
         let bar = narf_driver_runtime::MmioRegion {
             phys: narf_memory::PhysAddr::new(0),
@@ -2276,9 +2276,8 @@ mod boot_probe_tests {
     );
 
     fn gc11_emit_writes_frame_and_nop_header_not_padding_body() -> TestResult {
-        let bar =
-            narf_driver_runtime::alloc_coherent(4096, narf_driver_runtime::DomainId::DRIVER_0)
-                .unwrap();
+        let bar = crate::amdgpu_dma::alloc_coherent(4096, narf_driver_runtime::DomainId::DRIVER_0)
+            .unwrap();
         let map = narf_driver_runtime::MmioRegion {
             phys: narf_memory::PhysAddr::new(bar.dma_addr().raw()),
             virt: bar.cpu_mut_ptr_at::<u8>(0) as u64,

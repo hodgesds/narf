@@ -105,6 +105,7 @@ fn smoke_aml_synthetic_scope_and_name() -> TestResult {
                 crate::AmlError::OperandValue => "stall operand too large",
                 crate::AmlError::UninitializedElement => "uninitialized package element",
                 crate::AmlError::ExecutionLimit => "execution resource limit",
+                crate::AmlError::InterpreterTimeout => "interpreter contention timeout",
                 crate::AmlError::UnsupportedOpcode => "unsupported opcode",
                 crate::AmlError::NoReturnValue => "no return value",
                 crate::AmlError::FieldAccess => "field access failed",

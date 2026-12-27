@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Owned runtime CE storage. CE0/1 remain in the original BMI owner;
 //! these allocations must be retained before BMI_DONE can activate firmware.
@@ -320,7 +321,7 @@ impl PciBoot {
         if !self.power_ready || self.poisoned || self.hif.is_some() {
             return Err(BmiError::BadResponse);
         }
-        let runtime = Runtime::allocate(self.hardware, allocate)?;
+        let runtime = Runtime::allocate(self.hardware, |len| allocate(&self.dma, len))?;
         // Store all allocations under fail-safe Drop before the first fallible
         // ring-base write. A partially initialized attempt must never free them.
         *self.hif = Some(runtime);

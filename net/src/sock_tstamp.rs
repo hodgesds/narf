@@ -867,7 +867,7 @@ pub fn tstamp_frame(
     req: &TxReq,
 ) -> Option<crate::Frame> {
     let mut buffer =
-        narf_io::alloc_coherent(bytes.len().max(1), narf_lib::id::DomainId::DRIVER_0).ok()?;
+        narf_io::alloc_staging(bytes.len().max(1), narf_lib::id::DomainId::DRIVER_0).ok()?;
     buffer.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
     let mut frame = crate::Frame::new(buffer, bytes.len() as u32);
     attach_tstamp(dev, &mut frame, req);

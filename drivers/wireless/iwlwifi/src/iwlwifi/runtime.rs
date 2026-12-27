@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Owned DMA transport for AX210/Bz/Sc. Buffers belong to the transport
 //! until a matching completion, or until bus mastering is stopped.
@@ -9,7 +10,7 @@
 use crate::iwlwifi::module::kernel::*;
 use alloc::{vec, vec::Vec};
 use core::sync::atomic::{compiler_fence, Ordering};
-use narf_io::DmaBuffer;
+use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
 
 use super::{boot_context, rx, rx_rfh, transport::IwlMmio, tx_gen2, ParsedUcode};
@@ -65,7 +66,15 @@ pub fn dma_barrier() {
 }
 
 pub(super) fn dma_alloc(size: usize) -> Result<DmaBuffer, &'static str> {
-    narf_io::alloc_coherent(size, DomainId::DRIVER_0).map_err(|_| "iwlwifi DMA allocation failed")
+    DmaDevice::coherent()
+        .alloc_coherent(size, DomainId::DRIVER_0)
+        .map_err(|_| "iwlwifi DMA allocation failed")
+}
+
+pub(super) fn dma_alloc_for(device: &DmaDevice, size: usize) -> Result<DmaBuffer, &'static str> {
+    device
+        .alloc_coherent(size, DomainId::DRIVER_0)
+        .map_err(|_| "iwlwifi DMA allocation failed")
 }
 
 pub(super) fn write_dma(buffer: &DmaBuffer, offset: usize, bytes: &[u8]) {
@@ -163,6 +172,14 @@ impl ReceiveQueue {
         id: u8,
         depth: usize,
     ) -> Result<Self, &'static str> {
+        Self::for_queue_for(&DmaDevice::coherent(), format, id, depth)
+    }
+    fn for_queue_for(
+        dma_device: &DmaDevice,
+        format: rx_rfh::CompletionFormat,
+        id: u8,
+        depth: usize,
+    ) -> Result<Self, &'static str> {
         if id >= 16 {
             return Err("RFH queue outside native sender mask");
         }
@@ -173,9 +190,9 @@ impl ReceiveQueue {
         let mut queue = Self {
             id,
             depth,
-            free: dma_alloc(depth * format.free_size())?,
-            used: dma_alloc(depth * format.size())?,
-            status: dma_alloc(16)?,
+            free: dma_alloc_for(dma_device, depth * format.free_size())?,
+            used: dma_alloc_for(dma_device, depth * format.size())?,
+            status: dma_alloc_for(dma_device, 16)?,
             buffers: Vec::with_capacity(depth - 1),
             tracker: rx_rfh::CompletionTracker::new(format, depth),
             format,
@@ -187,7 +204,9 @@ impl ReceiveQueue {
         };
         // One descriptor remains empty to distinguish full from empty.
         for _ in 0..depth - 1 {
-            queue.buffers.push(dma_alloc(RX_BUFFER_BYTES)?);
+            queue
+                .buffers
+                .push(dma_alloc_for(dma_device, RX_BUFFER_BYTES)?);
         }
         for index in 0..queue.buffers.len() {
             queue.restock(index);
@@ -350,6 +369,7 @@ impl Drop for PendingCommand {
 
 #[derive(Debug)]
 pub struct CommandQueue {
+    dma_device: DmaDevice,
     descriptors: DmaBuffer,
     pending: Vec<Option<PendingCommand>>,
     // The hardware pointer is 16 bits; the response sequence carries
@@ -362,8 +382,12 @@ pub struct CommandQueue {
 
 impl CommandQueue {
     pub fn new() -> Result<Self, &'static str> {
+        Self::new_for(DmaDevice::coherent())
+    }
+    pub fn new_for(dma_device: DmaDevice) -> Result<Self, &'static str> {
         Ok(Self {
-            descriptors: dma_alloc(COMMAND_DEPTH * 256)?,
+            descriptors: dma_alloc_for(&dma_device, COMMAND_DEPTH * 256)?,
+            dma_device,
             pending: (0..COMMAND_DEPTH).map(|_| None).collect(),
             write: 0,
             outstanding: 0,
@@ -398,7 +422,7 @@ impl CommandQueue {
         boot_context::put16(&mut bytes, 4, payload.len() as u16);
         bytes[7] = version;
         bytes[8..].copy_from_slice(payload);
-        let dma = dma_alloc(bytes.len())?;
+        let dma = dma_alloc_for(&self.dma_device, bytes.len())?;
         write_dma(&dma, 0, &bytes);
         let mut tfd = tx_gen2::TfhTfd::default();
         let first = bytes.len().min(20);
@@ -473,6 +497,7 @@ impl CommandQueue {
 /// Retain paging, info/scratch, and rings until the device is stopped.
 #[derive(Debug)]
 pub struct BootImage {
+    dma_device: DmaDevice,
     pub context: DmaBuffer,
     pub scratch: Option<DmaBuffer>,
     pub iml: Option<DmaBuffer>,
@@ -504,12 +529,12 @@ impl BootImage {
         if fragmented {
             let mut addresses = [0; 64 * 8];
             for (i, chunk) in chunks.iter().enumerate() {
-                let buffer = dma_alloc(chunk.len())?;
+                let buffer = dma_alloc_for(&self.dma_device, chunk.len())?;
                 write_dma(&buffer, 0, chunk);
                 boot_context::put64(&mut addresses, i * 8, buffer.dma_addr().raw());
                 self._sections.push(buffer);
             }
-            let descriptors = dma_alloc(addresses.len())?;
+            let descriptors = dma_alloc_for(&self.dma_device, addresses.len())?;
             write_dma(&descriptors, 0, &addresses);
             address = descriptors.dma_addr().raw();
             self._sections.push(descriptors);
@@ -517,7 +542,7 @@ impl BootImage {
             if chunks.len() != 2 {
                 return Err("unfragmented PNVM requires two chunks");
             }
-            let buffer = dma_alloc(total as usize)?;
+            let buffer = dma_alloc_for(&self.dma_device, total as usize)?;
             let mut offset = 0;
             for chunk in chunks {
                 write_dma(&buffer, offset, chunk);
@@ -549,11 +574,11 @@ impl BootImage {
         }
         let iml_bytes = parsed.api.iml.ok_or("firmware has no IML TLV")?;
         let map = boot_context::section_map(parsed)?;
-        let iml = dma_alloc(iml_bytes.len())?;
+        let iml = dma_alloc_for(&command.dma_device, iml_bytes.len())?;
         write_dma(&iml, 0, iml_bytes);
-        let scratch = dma_alloc(boot_context::SCRATCH_BYTES)?;
-        let info = dma_alloc(4096)?;
-        let context = dma_alloc(boot_context::CONTEXT_BYTES)?;
+        let scratch = dma_alloc_for(&command.dma_device, boot_context::SCRATCH_BYTES)?;
+        let info = dma_alloc_for(&command.dma_device, 4096)?;
+        let context = dma_alloc_for(&command.dma_device, boot_context::CONTEXT_BYTES)?;
         let mut scratch_bytes = boot_context::scratch(hw_rev, rx.free.dma_addr().raw());
         let mut sections = Vec::with_capacity(map.len());
         // The paging map follows the UMAC and LMAC maps.
@@ -564,7 +589,7 @@ impl BootImage {
             .count();
         for (index, offset) in map {
             let payload = parsed.rt_sections[index].payload;
-            let buffer = dma_alloc(payload.len())?;
+            let buffer = dma_alloc_for(&command.dma_device, payload.len())?;
             write_dma(&buffer, 0, payload);
             boot_context::put64(&mut scratch_bytes, offset, buffer.dma_addr().raw());
             sections.push(buffer);
@@ -584,6 +609,7 @@ impl BootImage {
             &boot_context::context(queues, info.dma_addr().raw(), scratch.dma_addr().raw())?,
         );
         Ok(Self {
+            dma_device: command.dma_device.clone(),
             context,
             scratch: Some(scratch),
             iml: Some(iml),
@@ -623,7 +649,7 @@ impl BootImage {
         let mut sections = Vec::with_capacity(map.len());
         for (index, offset) in map {
             let payload = parsed.rt_sections[index].payload;
-            let buffer = dma_alloc(payload.len())?;
+            let buffer = dma_alloc_for(&command.dma_device, payload.len())?;
             super::context_v1::set_section(
                 &mut bytes,
                 offset,
@@ -634,7 +660,7 @@ impl BootImage {
             write_dma(&buffer, 0, payload);
             sections.push(buffer);
         }
-        let context = dma_alloc(super::context_v1::CONTEXT_BYTES)?;
+        let context = dma_alloc_for(&command.dma_device, super::context_v1::CONTEXT_BYTES)?;
         if !super::context_v1::dma_extent(
             context.dma_addr().raw(),
             super::context_v1::CONTEXT_BYTES,
@@ -643,6 +669,7 @@ impl BootImage {
         }
         write_dma(&context, 0, &bytes);
         Ok(Self {
+            dma_device: command.dma_device.clone(),
             context,
             scratch: None,
             iml: None,
@@ -701,6 +728,7 @@ impl super::gen2_prepare::Io for Gen2PrepareIo<'_> {
 pub const TX_FAILED: &str = "frame transmission failed";
 
 pub struct Hardware {
+    dma_device: DmaDevice,
     mmio: super::IwlMmioImpl,
     resources: core::mem::ManuallyDrop<Resources>,
     device: narf_bus::BusDevice,
@@ -891,8 +919,10 @@ impl Hardware {
                 return Err("unsupported MVM initialization command versions");
             }
         }
-        let rx = ReceiveQueue::new(format)?;
-        let commands = CommandQueue::new()?;
+        let dma_device = narf_bus::dma::configure_masked(&device, u32::MAX.into())
+            .map_err(|_| "iwlwifi requester configuration failed")?;
+        let rx = ReceiveQueue::for_queue_for(&dma_device, format, 0, format.rx_depth())?;
+        let commands = CommandQueue::new_for(dma_device.clone())?;
         let boot = BootImage::new(
             parsed,
             mmio.read(super::regs::CSR_HW_REV) as u16,
@@ -900,6 +930,7 @@ impl Hardware {
             &commands,
         )?;
         Ok(Self {
+            dma_device,
             mmio,
             resources: core::mem::ManuallyDrop::new(Resources {
                 rx,
@@ -1784,7 +1815,8 @@ impl Hardware {
         if self.version(5, 0x17).map(|v| v.0) != Some(3) {
             return Err("unsupported queue allocation version");
         }
-        let mut queue = super::data_queue::DataQueue::for_format(self.format)?;
+        let mut queue =
+            super::data_queue::DataQueue::for_format_for(self.dma_device.clone(), self.format)?;
         #[cfg(any(test, feature = "kernel-test"))]
         queue.trace_for_model(self.resources.commands.trace.clone());
         let body = queue.configure(station, tid)?;
@@ -2199,8 +2231,9 @@ impl Hardware {
             self.poll_register(register, done, done, 100).await?;
         }
         super::mmio::set_master(&self.device, &self.cap, false)?;
-        let rx = ReceiveQueue::new(self.format)?;
-        let commands = CommandQueue::new()?;
+        let rx =
+            ReceiveQueue::for_queue_for(&self.dma_device, self.format, 0, self.format.rx_depth())?;
+        let commands = CommandQueue::new_for(self.dma_device.clone())?;
         let boot = BootImage::new(
             parsed,
             self.mmio.read(super::regs::CSR_HW_REV) as u16,

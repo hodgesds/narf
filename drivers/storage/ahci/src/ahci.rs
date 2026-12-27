@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
 //
 // Interrupt vector placement follows Linux drivers/ata/ahci.c
 // (ahci_init_irq), at ~/git/linux ecd997b0189a.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! AHCI HBA driver (Intel ICH9 + compatible).
 //!
@@ -78,7 +79,7 @@ use crate::satl::{self, AtaEnd, AtaFailure, AtaPort, Taskfile};
 use narf_block::scsi_device::{ScsiData, ScsiInfo};
 use narf_bus::{enable_msix, map_bar, BusDevice, BusDeviceCap, MmioRegion, MsixTable};
 use narf_capabilities::{Cap, Write};
-use narf_io::{alloc_coherent, DmaBuffer};
+use narf_io::{DmaBuffer, DmaDevice};
 
 pub use narf_drivers_storage_core::ata_id::*;
 
@@ -114,7 +115,12 @@ pub struct DmaStage {
 /// controllers. Returns 0 only on allocation failure (call sites
 /// treat it as a programming error via debug_assert, matching the
 /// pre-DmaBuffer behaviour).
-fn persistent_dma_phys(slot: &IrqSafeSpinLock<Option<DmaBuffer>>, cap: u32, bytes: usize) -> u64 {
+fn persistent_dma_phys(
+    dma: &DmaDevice,
+    slot: &IrqSafeSpinLock<Option<DmaBuffer>>,
+    cap: u32,
+    bytes: usize,
+) -> u64 {
     let mut g = slot.lock();
     if g.is_none() {
         let mask = if cap & CAP_S64A != 0 {
@@ -122,7 +128,9 @@ fn persistent_dma_phys(slot: &IrqSafeSpinLock<Option<DmaBuffer>>, cap: u32, byte
         } else {
             u32::MAX as u64
         };
-        *g = narf_io::alloc_coherent_masked(bytes, DomainId::DRIVER_0, mask).ok();
+        *g = dma
+            .alloc_coherent_masked(bytes, DomainId::DRIVER_0, mask)
+            .ok();
     }
     let phys = g.as_ref().map(|b| b.dma_addr().raw()).unwrap_or(0);
     debug_assert!(phys != 0, "AHCI persistent DMA allocation failed");
@@ -408,6 +416,7 @@ pub enum AhciError {
 /// port list. Per-port command-list / FIS-receive structures are
 /// allocated by `claim_port` (a follow-up).
 pub struct Ahci {
+    dma: DmaDevice,
     mmio: MmioRegion,
     /// Bus address this controller was probed at. The controller
     /// registry deduplicates on it (#931): a repeat probe of the
@@ -1038,7 +1047,17 @@ impl Ahci {
         // HBA only sees the low address dword, so the area must sit
         // below 4 GiB; skip the per-port bring-up rather than point the
         // device at the wrong memory.
-        let init_dma = alloc_coherent(INIT_DMA_BYTES, DomainId::DRIVER_0)
+        let dma = narf_bus::dma::configure_masked(
+            device,
+            if cap & CAP_S64A != 0 {
+                u64::MAX
+            } else {
+                u32::MAX.into()
+            },
+        )
+        .map_err(|_| AhciError::BarMapFailed)?;
+        let init_dma = dma
+            .alloc_coherent(INIT_DMA_BYTES, DomainId::DRIVER_0)
             .ok()
             .filter(|b| {
                 cap & CAP_S64A != 0 || b.dma_addr().raw() + INIT_DMA_BYTES as u64 <= 1u64 << 32
@@ -1054,6 +1073,7 @@ impl Ahci {
 
         let mut dev = Self {
             mmio,
+            dma,
             addr: device.addr,
             cap,
             cap2: cfg.cap2,
@@ -1331,13 +1351,13 @@ impl Ahci {
     /// 32` and the port's PortKind was Sata at probe.
     pub unsafe fn identify_device(&self, port_idx: u8) -> Result<[u8; 512], AhciError> {
         // SAFETY: forwarded caller contract.
-        unsafe { identify_device(&Abar(&self.mmio), self.cap, port_idx) }
+        unsafe { identify_device_for(&self.dma, &Abar(&self.mmio), self.cap, port_idx) }
     }
 
     /// Physical address of this controller's persistent 4 KiB
     /// command scratch, allocating it on first use.
     fn scratch_phys(&self) -> u64 {
-        persistent_dma_phys(&self.scratch, self.cap, 4096)
+        persistent_dma_phys(&self.dma, &self.scratch, self.cap, 4096)
     }
 
     /// Physical address of this controller's persistent
@@ -1345,7 +1365,29 @@ impl Ahci {
     /// first use. The block path's PRDT points here for transfers
     /// larger than the scratch page's data area (#930).
     fn xfer_phys(&self) -> u64 {
-        persistent_dma_phys(&self.xfer, self.cap, AHCI_XFER_BYTES)
+        persistent_dma_phys(&self.dma, &self.xfer, self.cap, AHCI_XFER_BYTES)
+    }
+
+    /// CPU view of a checked range in this controller's persistent DMA.
+    /// The controller/request gate pins the backing for every caller.
+    fn cpu_range(&self, address: u64, len: usize) -> Option<usize> {
+        for slot in [&self.scratch, &self.xfer] {
+            let guard = slot.lock();
+            let Some(buffer) = guard.as_ref() else {
+                continue;
+            };
+            let Some(offset) = address.checked_sub(buffer.dma_addr().raw()) else {
+                continue;
+            };
+            let offset = usize::try_from(offset).ok()?;
+            if offset
+                .checked_add(len)
+                .is_some_and(|end| end <= buffer.len())
+            {
+                return Some(buffer.cpu_mut_ptr_at::<u8>(offset as u64) as usize);
+            }
+        }
+        None
     }
 
     /// Snapshot of the disks published for this controller (#931).
@@ -1389,7 +1431,7 @@ impl Ahci {
     /// surface holds the request gate); `port_idx < 32`.
     pub unsafe fn flush_cache(&self, port_idx: u8, ext: bool) -> Result<(), AhciError> {
         // SAFETY: forwarded caller contract.
-        unsafe { flush_cache(&Abar(&self.mmio), self.cap, port_idx, ext) }
+        unsafe { flush_cache_for(&self.dma, &Abar(&self.mmio), self.cap, port_idx, ext) }
     }
 
     /// Issue DATA SET MANAGEMENT/TRIM for `ranges` on a port of
@@ -1403,8 +1445,18 @@ impl Ahci {
         ranges: &[(u64, u16)],
         max_blocks: u16,
     ) -> Result<(), AhciError> {
-        // SAFETY: forwarded caller contract.
-        unsafe { dsm_trim(&Abar(&self.mmio), self.cap, port_idx, ranges, max_blocks) }
+        // SAFETY: The caller exclusively owns the HBA and SATA port;
+        // self.dma is the context retained for this controller.
+        unsafe {
+            dsm_trim_for(
+                &self.dma,
+                &Abar(&self.mmio),
+                self.cap,
+                port_idx,
+                ranges,
+                max_blocks,
+            )
+        }
     }
 }
 
@@ -1425,6 +1477,21 @@ pub unsafe fn identify_device(
     cap: u32,
     port_idx: u8,
 ) -> Result<[u8; 512], AhciError> {
+    // SAFETY: forwarded exclusive register/port ownership from the caller.
+    unsafe { identify_device_for(&DmaDevice::coherent(), regs, cap, port_idx) }
+}
+
+/// Requester-scoped register-model variant.
+///
+/// # Safety
+/// The caller exclusively owns `regs` and the named port, and retains the
+/// requester's DMA authority through completion, as for the identity helper.
+pub unsafe fn identify_device_for(
+    dma: &DmaDevice,
+    regs: &impl AhciRegs,
+    cap: u32,
+    port_idx: u8,
+) -> Result<[u8; 512], AhciError> {
     let off = port_off(port_idx);
 
     // Stop the port; never reprogram CLB / FB under a running engine.
@@ -1435,7 +1502,17 @@ pub unsafe fn identify_device(
     //   +0x400  Received FIS  (256 bytes)
     //   +0x500  Command Table (128 bytes — 64 cfis + 0 acmd + 16 PRDT0)
     //   +0x600  Data buffer   (512 bytes for IDENTIFY response)
-    let scratch = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| AhciError::BarMapFailed)?;
+    let scratch = dma
+        .alloc_coherent_masked(
+            4096,
+            DomainId::DRIVER_0,
+            if cap & CAP_S64A != 0 {
+                u64::MAX
+            } else {
+                u32::MAX.into()
+            },
+        )
+        .map_err(|_| AhciError::BarMapFailed)?;
     // Without CAP.S64A the HBA sees only the low address dword.
     if cap & CAP_S64A == 0 && scratch.dma_addr().raw() + 4096 > 1u64 << 32 {
         return Err(AhciError::BarMapFailed);
@@ -1607,13 +1684,39 @@ pub unsafe fn flush_cache(
     port_idx: u8,
     ext: bool,
 ) -> Result<(), AhciError> {
+    // SAFETY: forwarded exclusive register/port ownership from the caller.
+    unsafe { flush_cache_for(&DmaDevice::coherent(), regs, cap, port_idx, ext) }
+}
+
+/// Requester-scoped register-model variant.
+///
+/// # Safety
+/// The caller exclusively owns `regs` and the named port, and retains the
+/// requester's DMA authority through completion, as for the identity helper.
+pub unsafe fn flush_cache_for(
+    dma: &DmaDevice,
+    regs: &impl AhciRegs,
+    cap: u32,
+    port_idx: u8,
+    ext: bool,
+) -> Result<(), AhciError> {
     let off = port_off(port_idx);
     port_idle(regs, port_idx)?;
 
     // One 4 KiB DMA page: cmd_list@0x000, fis_recv@0x400,
     // cmd_tbl@0x500. No data buffer — FLUSH CACHE is non-data
     // (PRDT length 0).
-    let scratch = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| AhciError::BarMapFailed)?;
+    let scratch = dma
+        .alloc_coherent_masked(
+            4096,
+            DomainId::DRIVER_0,
+            if cap & CAP_S64A != 0 {
+                u64::MAX
+            } else {
+                u32::MAX.into()
+            },
+        )
+        .map_err(|_| AhciError::BarMapFailed)?;
     if cap & CAP_S64A == 0 && scratch.dma_addr().raw() + 4096 > 1u64 << 32 {
         return Err(AhciError::BarMapFailed);
     }
@@ -1708,6 +1811,32 @@ pub unsafe fn dsm_trim(
     ranges: &[(u64, u16)],
     max_blocks: u16,
 ) -> Result<(), AhciError> {
+    // SAFETY: forwarded exclusive register/port ownership from the caller.
+    unsafe {
+        dsm_trim_for(
+            &DmaDevice::coherent(),
+            regs,
+            cap,
+            port_idx,
+            ranges,
+            max_blocks,
+        )
+    }
+}
+
+/// Requester-scoped register-model variant.
+///
+/// # Safety
+/// `regs` is the HBA the caller owns exclusively; `port_idx < 32`
+/// and the port's PortKind was Sata at probe. `dma` belongs to that HBA.
+pub unsafe fn dsm_trim_for(
+    dma: &DmaDevice,
+    regs: &impl AhciRegs,
+    cap: u32,
+    port_idx: u8,
+    ranges: &[(u64, u16)],
+    max_blocks: u16,
+) -> Result<(), AhciError> {
     if ranges.is_empty() {
         return Ok(());
     }
@@ -1715,8 +1844,17 @@ pub unsafe fn dsm_trim(
     let alloc_bytes = 0x600 + blocks_per_cmd * 512;
     let off = port_off(port_idx);
 
-    let scratch =
-        alloc_coherent(alloc_bytes, DomainId::DRIVER_0).map_err(|_| AhciError::BarMapFailed)?;
+    let scratch = dma
+        .alloc_coherent_masked(
+            alloc_bytes,
+            DomainId::DRIVER_0,
+            if cap & CAP_S64A != 0 {
+                u64::MAX
+            } else {
+                u32::MAX.into()
+            },
+        )
+        .map_err(|_| AhciError::BarMapFailed)?;
     if cap & CAP_S64A == 0 && scratch.dma_addr().raw() + alloc_bytes as u64 > 1u64 << 32 {
         return Err(AhciError::BarMapFailed);
     }
@@ -1892,6 +2030,9 @@ pub unsafe fn ahci_write_lba_xfer(
     fua: bool,
 ) -> Result<(), AhciError> {
     let data_buf = stage.phys;
+    let data_cpu = ahci
+        .cpu_range(data_buf, stage.cap)
+        .ok_or(AhciError::BarMapFailed)?;
     let sector = ahci.sector_bytes(port_idx);
     let bytes =
         transfer_bytes(sector, n_sectors, stage.cap, data.len()).ok_or(AhciError::BarMapFailed)?;
@@ -1904,6 +2045,7 @@ pub unsafe fn ahci_write_lba_xfer(
     // page could be reused while AHCI still had a delayed DMA in
     // flight under AMD-Vi).
     let base = ahci.scratch_phys();
+    let scratch_cpu = ahci.cpu_range(base, 4096).ok_or(AhciError::BarMapFailed)?;
     if base == 0 {
         return Err(AhciError::BarMapFailed);
     }
@@ -1915,35 +2057,27 @@ pub unsafe fn ahci_write_lba_xfer(
     // rather than per-byte volatile loops — the scratch is coherent
     // DMA memory, not MMIO, and the fence before the CI doorbell below
     // is what publishes these stores before the device can look.
-    // SAFETY: coherent DMA reached through the kernel direct map; `data` is a kernel slice that
-    // cannot overlap the staging region, and the entry check
-    // `bytes <= stage.cap` keeps the copy inside it.
+    // SAFETY: cpu_range validated the owned scratch and staging CPU views;
+    // `data` is a kernel slice that cannot overlap the staging region.
+    // The entry check `bytes <= stage.cap` keeps the copy inside it.
     unsafe {
-        core::ptr::write_bytes(
-            narf_memory::PhysAddr::new(base).kernel_mut_ptr::<u8>(),
-            0,
-            0x600,
-        );
-        core::ptr::copy_nonoverlapping(
-            data.as_ptr(),
-            narf_memory::PhysAddr::new(data_buf).kernel_mut_ptr::<u8>(),
-            bytes,
-        );
+        core::ptr::write_bytes(scratch_cpu as *mut u8, 0, 0x600);
+        core::ptr::copy_nonoverlapping(data.as_ptr(), data_cpu as *mut u8, bytes);
     }
 
     // Cmd list slot 0: PRDT length = 1, CFL = 5, W bit = 1 (write).
     // SAFETY: coherent DMA reached through the kernel direct map.
     unsafe {
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_list).kernel_mut_ptr::<u32>(),
+            (scratch_cpu + ((cmd_list) - base) as usize) as *mut u32,
             (1u32 << 16) | (1u32 << 6) | 5,
         ); // bit 6 = W
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_list + 4).kernel_mut_ptr::<u32>(),
+            (scratch_cpu + ((cmd_list + 4) - base) as usize) as *mut u32,
             0,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_list + 8).kernel_mut_ptr::<u64>(),
+            (scratch_cpu + ((cmd_list + 8) - base) as usize) as *mut u64,
             cmd_tbl,
         );
     }
@@ -1952,56 +2086,53 @@ pub unsafe fn ahci_write_lba_xfer(
     // (0x3D) when `fua` — identical FIS layout, FUA semantics.
     // SAFETY: coherent DMA reached through the kernel direct map.
     unsafe {
+        core::ptr::write_volatile((scratch_cpu + ((cmd_tbl) - base) as usize) as *mut u8, 0x27);
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl).kernel_mut_ptr::<u8>(),
-            0x27,
-        );
-        core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 1).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 1) - base) as usize) as *mut u8,
             0x80,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 2).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 2) - base) as usize) as *mut u8,
             if fua { 0x3D } else { 0x35 },
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 3).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 3) - base) as usize) as *mut u8,
             0,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 4).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 4) - base) as usize) as *mut u8,
             (lba & 0xFF) as u8,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 5).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 5) - base) as usize) as *mut u8,
             ((lba >> 8) & 0xFF) as u8,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 6).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 6) - base) as usize) as *mut u8,
             ((lba >> 16) & 0xFF) as u8,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 7).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 7) - base) as usize) as *mut u8,
             0x40,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 8).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 8) - base) as usize) as *mut u8,
             ((lba >> 24) & 0xFF) as u8,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 9).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 9) - base) as usize) as *mut u8,
             ((lba >> 32) & 0xFF) as u8,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 10).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 10) - base) as usize) as *mut u8,
             ((lba >> 40) & 0xFF) as u8,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 12).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 12) - base) as usize) as *mut u8,
             (n_sectors & 0xFF) as u8,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 13).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 13) - base) as usize) as *mut u8,
             ((n_sectors >> 8) & 0xFF) as u8,
         );
     }
@@ -2009,15 +2140,12 @@ pub unsafe fn ahci_write_lba_xfer(
     // SAFETY: same.
     unsafe {
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(prdt).kernel_mut_ptr::<u64>(),
+            (scratch_cpu + ((prdt) - base) as usize) as *mut u64,
             data_buf,
         );
+        core::ptr::write_volatile((scratch_cpu + ((prdt + 8) - base) as usize) as *mut u32, 0);
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(prdt + 8).kernel_mut_ptr::<u32>(),
-            0,
-        );
-        core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(prdt + 12).kernel_mut_ptr::<u32>(),
+            (scratch_cpu + ((prdt + 12) - base) as usize) as *mut u32,
             (bytes - 1) as u32,
         );
     }
@@ -2111,6 +2239,9 @@ pub unsafe fn ahci_read_lba_xfer(
     stage: DmaStage,
 ) -> Result<(), AhciError> {
     let data_buf = stage.phys;
+    let data_cpu = ahci
+        .cpu_range(data_buf, stage.cap)
+        .ok_or(AhciError::BarMapFailed)?;
     let sector = ahci.sector_bytes(port_idx);
     let bytes =
         transfer_bytes(sector, n_sectors, stage.cap, out.len()).ok_or(AhciError::BarMapFailed)?;
@@ -2123,6 +2254,7 @@ pub unsafe fn ahci_read_lba_xfer(
     // page could be reused while AHCI still had a delayed DMA in
     // flight under AMD-Vi).
     let base = ahci.scratch_phys();
+    let scratch_cpu = ahci.cpu_range(base, 4096).ok_or(AhciError::BarMapFailed)?;
     if base == 0 {
         return Err(AhciError::BarMapFailed);
     }
@@ -2140,35 +2272,27 @@ pub unsafe fn ahci_read_lba_xfer(
     // separately: identical coverage when the staging region is the
     // scratch's own data area, correct when it is the separate
     // transfer buffer.
-    // SAFETY: identity-mapped DMA; the prefix extent is the
-    // scratch's first 0x600 bytes and the data extent is
-    // `bytes <= stage.cap` (checked at entry).
+    // SAFETY: cpu_range validated the owned scratch and staging CPU views;
+    // the prefix covers the scratch's first 0x600 bytes and the data extent
+    // is `bytes <= stage.cap` (checked at entry).
     unsafe {
-        core::ptr::write_bytes(
-            narf_memory::PhysAddr::new(base).kernel_mut_ptr::<u8>(),
-            0,
-            0x600,
-        );
-        core::ptr::write_bytes(
-            narf_memory::PhysAddr::new(data_buf).kernel_mut_ptr::<u8>(),
-            0,
-            bytes,
-        );
+        core::ptr::write_bytes(scratch_cpu as *mut u8, 0, 0x600);
+        core::ptr::write_bytes(data_cpu as *mut u8, 0, bytes);
     }
 
     // Cmd list slot 0: PRDT length = 1, CFL = 5 (H2D FIS).
     // SAFETY: identity-mapped DMA.
     unsafe {
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_list).kernel_mut_ptr::<u32>(),
+            (scratch_cpu + ((cmd_list) - base) as usize) as *mut u32,
             (1u32 << 16) | 5,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_list + 4).kernel_mut_ptr::<u32>(),
+            (scratch_cpu + ((cmd_list + 4) - base) as usize) as *mut u32,
             0,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_list + 8).kernel_mut_ptr::<u64>(),
+            (scratch_cpu + ((cmd_list + 8) - base) as usize) as *mut u64,
             cmd_tbl,
         );
     }
@@ -2192,56 +2316,53 @@ pub unsafe fn ahci_read_lba_xfer(
     //   +15 Control = 0
     // SAFETY: identity-mapped DMA.
     unsafe {
+        core::ptr::write_volatile((scratch_cpu + ((cmd_tbl) - base) as usize) as *mut u8, 0x27);
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl).kernel_mut_ptr::<u8>(),
-            0x27,
-        );
-        core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 1).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 1) - base) as usize) as *mut u8,
             0x80,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 2).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 2) - base) as usize) as *mut u8,
             0x25,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 3).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 3) - base) as usize) as *mut u8,
             0,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 4).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 4) - base) as usize) as *mut u8,
             (lba & 0xFF) as u8,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 5).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 5) - base) as usize) as *mut u8,
             ((lba >> 8) & 0xFF) as u8,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 6).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 6) - base) as usize) as *mut u8,
             ((lba >> 16) & 0xFF) as u8,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 7).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 7) - base) as usize) as *mut u8,
             0x40,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 8).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 8) - base) as usize) as *mut u8,
             ((lba >> 24) & 0xFF) as u8,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 9).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 9) - base) as usize) as *mut u8,
             ((lba >> 32) & 0xFF) as u8,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 10).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 10) - base) as usize) as *mut u8,
             ((lba >> 40) & 0xFF) as u8,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 12).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 12) - base) as usize) as *mut u8,
             (n_sectors & 0xFF) as u8,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 13).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 13) - base) as usize) as *mut u8,
             ((n_sectors >> 8) & 0xFF) as u8,
         );
     }
@@ -2249,15 +2370,12 @@ pub unsafe fn ahci_read_lba_xfer(
     // SAFETY: same.
     unsafe {
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(prdt).kernel_mut_ptr::<u64>(),
+            (scratch_cpu + ((prdt) - base) as usize) as *mut u64,
             data_buf,
         );
+        core::ptr::write_volatile((scratch_cpu + ((prdt + 8) - base) as usize) as *mut u32, 0);
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(prdt + 8).kernel_mut_ptr::<u32>(),
-            0,
-        );
-        core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(prdt + 12).kernel_mut_ptr::<u32>(),
+            (scratch_cpu + ((prdt + 12) - base) as usize) as *mut u32,
             (bytes - 1) as u32,
         );
     }
@@ -2316,11 +2434,7 @@ pub unsafe fn ahci_read_lba_xfer(
     // DMA memory, not MMIO, and per-byte volatility defeats
     // vectorisation on the hottest path in the system.
     unsafe {
-        core::ptr::copy_nonoverlapping(
-            narf_memory::PhysAddr::new(data_buf).kernel_ptr::<u8>(),
-            out.as_mut_ptr(),
-            bytes,
-        );
+        core::ptr::copy_nonoverlapping(data_cpu as *const u8, out.as_mut_ptr(), bytes);
     }
     // SAFETY: caller-asserted.
     let _ = unsafe { ahci.port_idle(port_idx) };
@@ -2439,6 +2553,7 @@ pub async unsafe fn ahci_read_lba_async_xfer(
     // could be reused while AHCI still had a delayed DMA in
     // flight under AMD-Vi).
     let base = ahci.scratch_phys();
+    let scratch_cpu = ahci.cpu_range(base, 4096).ok_or(AhciError::BarMapFailed)?;
     if base == 0 {
         return Err(AhciError::BarMapFailed);
     }
@@ -2446,85 +2561,81 @@ pub async unsafe fn ahci_read_lba_async_xfer(
     let fis_recv = base + 0x400;
     let cmd_tbl = base + 0x500;
     let data_buf = stage.phys;
+    let data_cpu = ahci
+        .cpu_range(data_buf, stage.cap)
+        .ok_or(AhciError::BarMapFailed)?;
     // Bulk zero of the command structures only — the payload area
     // is the stage itself, filled by the device; see
     // `ahci_read_lba` for why this is not a per-byte volatile loop.
-    // SAFETY: identity-mapped DMA; extent 0x600 is inside the
-    // scratch page.
+    // SAFETY: cpu_range validated the owned scratch CPU view;
+    // extent 0x600 is inside the scratch page.
     unsafe {
-        core::ptr::write_bytes(
-            narf_memory::PhysAddr::new(base).kernel_mut_ptr::<u8>(),
-            0,
-            0x600,
-        );
+        core::ptr::write_bytes(scratch_cpu as *mut u8, 0, 0x600);
     }
     // SAFETY: identity-mapped DMA.
     unsafe {
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_list).kernel_mut_ptr::<u32>(),
+            (scratch_cpu + ((cmd_list) - base) as usize) as *mut u32,
             (1u32 << 16) | 5,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_list + 4).kernel_mut_ptr::<u32>(),
+            (scratch_cpu + ((cmd_list + 4) - base) as usize) as *mut u32,
             0,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_list + 8).kernel_mut_ptr::<u64>(),
+            (scratch_cpu + ((cmd_list + 8) - base) as usize) as *mut u64,
             cmd_tbl,
         );
     }
     // SAFETY: identity-mapped DMA.
     unsafe {
+        core::ptr::write_volatile((scratch_cpu + ((cmd_tbl) - base) as usize) as *mut u8, 0x27);
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl).kernel_mut_ptr::<u8>(),
-            0x27,
-        );
-        core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 1).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 1) - base) as usize) as *mut u8,
             0x80,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 2).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 2) - base) as usize) as *mut u8,
             0x25,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 3).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 3) - base) as usize) as *mut u8,
             0,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 4).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 4) - base) as usize) as *mut u8,
             (lba & 0xFF) as u8,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 5).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 5) - base) as usize) as *mut u8,
             ((lba >> 8) & 0xFF) as u8,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 6).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 6) - base) as usize) as *mut u8,
             ((lba >> 16) & 0xFF) as u8,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 7).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 7) - base) as usize) as *mut u8,
             0x40,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 8).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 8) - base) as usize) as *mut u8,
             ((lba >> 24) & 0xFF) as u8,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 9).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 9) - base) as usize) as *mut u8,
             ((lba >> 32) & 0xFF) as u8,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 10).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 10) - base) as usize) as *mut u8,
             ((lba >> 40) & 0xFF) as u8,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 12).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 12) - base) as usize) as *mut u8,
             (n_sectors & 0xFF) as u8,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 13).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 13) - base) as usize) as *mut u8,
             ((n_sectors >> 8) & 0xFF) as u8,
         );
     }
@@ -2532,15 +2643,12 @@ pub async unsafe fn ahci_read_lba_async_xfer(
     // SAFETY: same.
     unsafe {
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(prdt).kernel_mut_ptr::<u64>(),
+            (scratch_cpu + ((prdt) - base) as usize) as *mut u64,
             data_buf,
         );
+        core::ptr::write_volatile((scratch_cpu + ((prdt + 8) - base) as usize) as *mut u32, 0);
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(prdt + 8).kernel_mut_ptr::<u32>(),
-            0,
-        );
-        core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(prdt + 12).kernel_mut_ptr::<u32>(),
+            (scratch_cpu + ((prdt + 12) - base) as usize) as *mut u32,
             (bytes - 1) as u32,
         );
     }
@@ -2579,11 +2687,7 @@ pub async unsafe fn ahci_read_lba_async_xfer(
     // the staging region. Bulk copy rather than a per-byte volatile
     // loop — see `ahci_read_lba`.
     unsafe {
-        core::ptr::copy_nonoverlapping(
-            narf_memory::PhysAddr::new(data_buf).kernel_ptr::<u8>(),
-            out.as_mut_ptr(),
-            bytes,
-        );
+        core::ptr::copy_nonoverlapping(data_cpu as *const u8, out.as_mut_ptr(), bytes);
     }
     // SAFETY: caller-asserted.
     let _ = unsafe { ahci.port_idle(port_idx) };
@@ -2664,6 +2768,7 @@ pub async unsafe fn ahci_write_lba_async_xfer(
     // could be reused while AHCI still had a delayed DMA in
     // flight under AMD-Vi).
     let base = ahci.scratch_phys();
+    let scratch_cpu = ahci.cpu_range(base, 4096).ok_or(AhciError::BarMapFailed)?;
     if base == 0 {
         return Err(AhciError::BarMapFailed);
     }
@@ -2671,91 +2776,83 @@ pub async unsafe fn ahci_write_lba_async_xfer(
     let fis_recv = base + 0x400;
     let cmd_tbl = base + 0x500;
     let data_buf = stage.phys;
+    let data_cpu = ahci
+        .cpu_range(data_buf, stage.cap)
+        .ok_or(AhciError::BarMapFailed)?;
     // Bulk zero + payload copy — see `ahci_write_lba` for why these
     // are not per-byte volatile loops.
-    // SAFETY: identity-mapped DMA; bytes ≤ stage.cap
-    // (checked at entry) keeps the copy inside the staging region,
+    // SAFETY: cpu_range validated the owned scratch and staging CPU views;
+    // bytes ≤ stage.cap (checked at entry) keeps the copy inside the staging region,
     // and `data` is a kernel slice that cannot overlap it.
     unsafe {
-        core::ptr::write_bytes(
-            narf_memory::PhysAddr::new(base).kernel_mut_ptr::<u8>(),
-            0,
-            0x600,
-        );
-        core::ptr::copy_nonoverlapping(
-            data.as_ptr(),
-            narf_memory::PhysAddr::new(data_buf).kernel_mut_ptr::<u8>(),
-            bytes,
-        );
+        core::ptr::write_bytes(scratch_cpu as *mut u8, 0, 0x600);
+        core::ptr::copy_nonoverlapping(data.as_ptr(), data_cpu as *mut u8, bytes);
     }
     // SAFETY: identity-mapped DMA.
     unsafe {
         // bit 6 = W (write).
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_list).kernel_mut_ptr::<u32>(),
+            (scratch_cpu + ((cmd_list) - base) as usize) as *mut u32,
             (1u32 << 16) | (1u32 << 6) | 5,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_list + 4).kernel_mut_ptr::<u32>(),
+            (scratch_cpu + ((cmd_list + 4) - base) as usize) as *mut u32,
             0,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_list + 8).kernel_mut_ptr::<u64>(),
+            (scratch_cpu + ((cmd_list + 8) - base) as usize) as *mut u64,
             cmd_tbl,
         );
     }
     // SAFETY: identity-mapped DMA.
     unsafe {
+        core::ptr::write_volatile((scratch_cpu + ((cmd_tbl) - base) as usize) as *mut u8, 0x27);
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl).kernel_mut_ptr::<u8>(),
-            0x27,
-        );
-        core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 1).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 1) - base) as usize) as *mut u8,
             0x80,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 2).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 2) - base) as usize) as *mut u8,
             0x35,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 3).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 3) - base) as usize) as *mut u8,
             0,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 4).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 4) - base) as usize) as *mut u8,
             (lba & 0xFF) as u8,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 5).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 5) - base) as usize) as *mut u8,
             ((lba >> 8) & 0xFF) as u8,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 6).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 6) - base) as usize) as *mut u8,
             ((lba >> 16) & 0xFF) as u8,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 7).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 7) - base) as usize) as *mut u8,
             0x40,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 8).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 8) - base) as usize) as *mut u8,
             ((lba >> 24) & 0xFF) as u8,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 9).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 9) - base) as usize) as *mut u8,
             ((lba >> 32) & 0xFF) as u8,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 10).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 10) - base) as usize) as *mut u8,
             ((lba >> 40) & 0xFF) as u8,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 12).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 12) - base) as usize) as *mut u8,
             (n_sectors & 0xFF) as u8,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 13).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 13) - base) as usize) as *mut u8,
             ((n_sectors >> 8) & 0xFF) as u8,
         );
     }
@@ -2763,15 +2860,12 @@ pub async unsafe fn ahci_write_lba_async_xfer(
     // SAFETY: same.
     unsafe {
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(prdt).kernel_mut_ptr::<u64>(),
+            (scratch_cpu + ((prdt) - base) as usize) as *mut u64,
             data_buf,
         );
+        core::ptr::write_volatile((scratch_cpu + ((prdt + 8) - base) as usize) as *mut u32, 0);
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(prdt + 8).kernel_mut_ptr::<u32>(),
-            0,
-        );
-        core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(prdt + 12).kernel_mut_ptr::<u32>(),
+            (scratch_cpu + ((prdt + 12) - base) as usize) as *mut u32,
             (bytes - 1) as u32,
         );
     }
@@ -2942,6 +3036,7 @@ unsafe fn ahci_lba_ncq(
     // could be reused while AHCI still had a delayed DMA in
     // flight under AMD-Vi).
     let base = ahci.scratch_phys();
+    let scratch_cpu = ahci.cpu_range(base, 4096).ok_or(AhciError::BarMapFailed)?;
     if base == 0 {
         return Err(AhciError::BarMapFailed);
     }
@@ -2949,25 +3044,20 @@ unsafe fn ahci_lba_ncq(
     let fis_recv = base + 0x400;
     let cmd_tbl = base + 0x500;
     let data_buf = stage.phys;
+    let data_cpu = ahci
+        .cpu_range(data_buf, stage.cap)
+        .ok_or(AhciError::BarMapFailed)?;
     // Zero scratch + (for writes) copy caller payload in. Bulk ops —
     // see `ahci_read_lba` for why these are not per-byte volatile
     // loops.
-    // SAFETY: identity-mapped DMA; bytes ≤ stage.cap and
-    // ≤ data_in.len() (checked at entry), keeping the copy inside
+    // SAFETY: cpu_range validated the owned scratch and staging CPU views;
+    // bytes ≤ stage.cap and ≤ data_in.len() (checked at entry), keeping the copy inside
     // the staging region, and `data_in` is a kernel slice that
     // cannot overlap it.
     unsafe {
-        core::ptr::write_bytes(
-            narf_memory::PhysAddr::new(base).kernel_mut_ptr::<u8>(),
-            0,
-            0x600,
-        );
+        core::ptr::write_bytes(scratch_cpu as *mut u8, 0, 0x600);
         if write {
-            core::ptr::copy_nonoverlapping(
-                data_in.as_ptr(),
-                narf_memory::PhysAddr::new(data_buf).kernel_mut_ptr::<u8>(),
-                bytes,
-            );
+            core::ptr::copy_nonoverlapping(data_in.as_ptr(), data_cpu as *mut u8, bytes);
         }
     }
 
@@ -2980,15 +3070,12 @@ unsafe fn ahci_lba_ncq(
     // SAFETY: identity-mapped DMA.
     unsafe {
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(slot).kernel_mut_ptr::<u32>(),
+            (scratch_cpu + ((slot) - base) as usize) as *mut u32,
             header_w0,
         );
+        core::ptr::write_volatile((scratch_cpu + ((slot + 4) - base) as usize) as *mut u32, 0);
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(slot + 4).kernel_mut_ptr::<u32>(),
-            0,
-        );
-        core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(slot + 8).kernel_mut_ptr::<u64>(),
+            (scratch_cpu + ((slot + 8) - base) as usize) as *mut u64,
             cmd_tbl,
         );
     }
@@ -3010,56 +3097,53 @@ unsafe fn ahci_lba_ncq(
     let sec_hi = ((n_sectors >> 8) & 0xFF) as u8;
     // SAFETY: identity-mapped DMA.
     unsafe {
+        core::ptr::write_volatile((scratch_cpu + ((cmd_tbl) - base) as usize) as *mut u8, 0x27);
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl).kernel_mut_ptr::<u8>(),
-            0x27,
-        );
-        core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 1).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 1) - base) as usize) as *mut u8,
             0x80 | (pmp & 0x0F),
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 2).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 2) - base) as usize) as *mut u8,
             opcode,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 3).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 3) - base) as usize) as *mut u8,
             sec_lo,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 4).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 4) - base) as usize) as *mut u8,
             (lba & 0xFF) as u8,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 5).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 5) - base) as usize) as *mut u8,
             ((lba >> 8) & 0xFF) as u8,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 6).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 6) - base) as usize) as *mut u8,
             ((lba >> 16) & 0xFF) as u8,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 7).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 7) - base) as usize) as *mut u8,
             0x40,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 8).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 8) - base) as usize) as *mut u8,
             ((lba >> 24) & 0xFF) as u8,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 9).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 9) - base) as usize) as *mut u8,
             ((lba >> 32) & 0xFF) as u8,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 10).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 10) - base) as usize) as *mut u8,
             ((lba >> 40) & 0xFF) as u8,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 11).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 11) - base) as usize) as *mut u8,
             sec_hi,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 12).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 12) - base) as usize) as *mut u8,
             tag << 3,
         );
     }
@@ -3067,15 +3151,12 @@ unsafe fn ahci_lba_ncq(
     // SAFETY: same.
     unsafe {
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(prdt).kernel_mut_ptr::<u64>(),
+            (scratch_cpu + ((prdt) - base) as usize) as *mut u64,
             data_buf,
         );
+        core::ptr::write_volatile((scratch_cpu + ((prdt + 8) - base) as usize) as *mut u32, 0);
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(prdt + 8).kernel_mut_ptr::<u32>(),
-            0,
-        );
-        core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(prdt + 12).kernel_mut_ptr::<u32>(),
+            (scratch_cpu + ((prdt + 12) - base) as usize) as *mut u32,
             (bytes - 1) as u32,
         );
     }
@@ -3139,11 +3220,7 @@ unsafe fn ahci_lba_ncq(
         // Bulk copy rather than a per-byte volatile loop — see
         // `ahci_read_lba`.
         unsafe {
-            core::ptr::copy_nonoverlapping(
-                narf_memory::PhysAddr::new(data_buf).kernel_ptr::<u8>(),
-                out.as_mut_ptr(),
-                bytes,
-            );
+            core::ptr::copy_nonoverlapping(data_cpu as *const u8, out.as_mut_ptr(), bytes);
         }
     }
     // SAFETY: caller-asserted.
@@ -3226,6 +3303,7 @@ pub unsafe fn pmp_read_gscr(ahci: &Ahci, port_idx: u8, reg: u8) -> Result<u32, A
     // Use the persistent scratch at the same layout as identify_device
     // (cmd_list@0x000, fis_recv@0x400, cmd_tbl@0x500, data_buf@0x600).
     let base = ahci.scratch_phys();
+    let scratch_cpu = ahci.cpu_range(base, 4096).ok_or(AhciError::BarMapFailed)?;
     if base == 0 {
         return Err(AhciError::BarMapFailed);
     }
@@ -3235,28 +3313,22 @@ pub unsafe fn pmp_read_gscr(ahci: &Ahci, port_idx: u8, reg: u8) -> Result<u32, A
 
     // Zero the used range. Bulk `write_bytes` — coherent DMA, not
     // MMIO; the fence before the CI doorbell publishes it.
-    // SAFETY: identity-mapped DMA, extent within the 4 KiB scratch.
+    // SAFETY: cpu_range validated the owned scratch CPU view;
+    // the extent is within the 4 KiB scratch.
     unsafe {
-        core::ptr::write_bytes(
-            narf_memory::PhysAddr::new(base).kernel_mut_ptr::<u8>(),
-            0,
-            0x500 + 64,
-        );
+        core::ptr::write_bytes(scratch_cpu as *mut u8, 0, 0x500 + 64);
     }
 
     // Command-list header 0: PRDT length = 0 (NODATA), CFL = 5.
     // SAFETY: identity-mapped DMA.
     unsafe {
+        core::ptr::write_volatile((scratch_cpu + ((cmd_list) - base) as usize) as *mut u32, 5); // PRDT_LEN=0, CFL=5
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_list).kernel_mut_ptr::<u32>(),
-            5,
-        ); // PRDT_LEN=0, CFL=5
-        core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_list + 4).kernel_mut_ptr::<u32>(),
+            (scratch_cpu + ((cmd_list + 4) - base) as usize) as *mut u32,
             0,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_list + 8).kernel_mut_ptr::<u64>(),
+            (scratch_cpu + ((cmd_list + 8) - base) as usize) as *mut u64,
             cmd_tbl,
         );
     }
@@ -3268,20 +3340,17 @@ pub unsafe fn pmp_read_gscr(ahci: &Ahci, port_idx: u8, reg: u8) -> Result<u32, A
     //   +3  features = GSCR register index
     // SAFETY: identity-mapped DMA.
     unsafe {
+        core::ptr::write_volatile((scratch_cpu + ((cmd_tbl) - base) as usize) as *mut u8, 0x27);
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl).kernel_mut_ptr::<u8>(),
-            0x27,
-        );
-        core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 1).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 1) - base) as usize) as *mut u8,
             0x80 | PMP_CTRL_PORT,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 2).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 2) - base) as usize) as *mut u8,
             0xE4,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 3).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 3) - base) as usize) as *mut u8,
             reg,
         );
     }
@@ -3356,13 +3425,17 @@ pub unsafe fn pmp_read_gscr(ahci: &Ahci, port_idx: u8, reg: u8) -> Result<u32, A
     // SAFETY: Valid MMIO bounds or trusted driver environment
     let val = unsafe {
         let nsect =
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(d2h + 4).kernel_ptr::<u8>()) as u32;
+            core::ptr::read_volatile((scratch_cpu + ((d2h + 4) - base) as usize) as *const u8)
+                as u32;
         let lbal =
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(d2h + 5).kernel_ptr::<u8>()) as u32;
+            core::ptr::read_volatile((scratch_cpu + ((d2h + 5) - base) as usize) as *const u8)
+                as u32;
         let lbam =
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(d2h + 6).kernel_ptr::<u8>()) as u32;
+            core::ptr::read_volatile((scratch_cpu + ((d2h + 6) - base) as usize) as *const u8)
+                as u32;
         let lbah =
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(d2h + 8).kernel_ptr::<u8>()) as u32;
+            core::ptr::read_volatile((scratch_cpu + ((d2h + 8) - base) as usize) as *const u8)
+                as u32;
         nsect | (lbal << 8) | (lbam << 16) | (lbah << 24)
     };
 
@@ -3477,6 +3550,7 @@ pub unsafe fn atapi_send_cdb(
     let _ = unsafe { ahci.port_idle(port_idx) };
 
     let base = ahci.scratch_phys();
+    let scratch_cpu = ahci.cpu_range(base, 4096).ok_or(AhciError::BarMapFailed)?;
     if base == 0 {
         return Err(AhciError::BarMapFailed);
     }
@@ -3487,13 +3561,10 @@ pub unsafe fn atapi_send_cdb(
     // Zero command-list + FIS receive area + command table. Bulk
     // `write_bytes` — coherent DMA, not MMIO; the fence before the CI
     // doorbell publishes it.
-    // SAFETY: identity-mapped DMA, extent within the 4 KiB scratch.
+    // SAFETY: cpu_range validated the owned scratch CPU view;
+    // the extent is within the 4 KiB scratch.
     unsafe {
-        core::ptr::write_bytes(
-            narf_memory::PhysAddr::new(base).kernel_mut_ptr::<u8>(),
-            0,
-            0x500 + 0x90,
-        );
+        core::ptr::write_bytes(scratch_cpu as *mut u8, 0, 0x500 + 0x90);
     }
 
     // Command-list header 0.
@@ -3511,15 +3582,15 @@ pub unsafe fn atapi_send_cdb(
                                                                   // SAFETY: coherent DMA page, reached through the kernel direct map.
     unsafe {
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_list).kernel_mut_ptr::<u32>(),
+            (scratch_cpu + ((cmd_list) - base) as usize) as *mut u32,
             header_w0,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_list + 4).kernel_mut_ptr::<u32>(),
+            (scratch_cpu + ((cmd_list + 4) - base) as usize) as *mut u32,
             0,
         );
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_list + 8).kernel_mut_ptr::<u64>(),
+            (scratch_cpu + ((cmd_list + 8) - base) as usize) as *mut u64,
             cmd_tbl,
         );
     }
@@ -3534,20 +3605,17 @@ pub unsafe fn atapi_send_cdb(
     };
     // SAFETY: identity-mapped DMA.
     unsafe {
+        core::ptr::write_volatile((scratch_cpu + ((cmd_tbl) - base) as usize) as *mut u8, 0x27);
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl).kernel_mut_ptr::<u8>(),
-            0x27,
-        );
-        core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 1).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 1) - base) as usize) as *mut u8,
             0x80,
         ); // C=1, PMP=0
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 2).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 2) - base) as usize) as *mut u8,
             0xA0,
         ); // ATA PACKET
         core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(cmd_tbl + 3).kernel_mut_ptr::<u8>(),
+            (scratch_cpu + ((cmd_tbl + 3) - base) as usize) as *mut u8,
             feat,
         );
     }
@@ -3557,7 +3625,7 @@ pub unsafe fn atapi_send_cdb(
     unsafe {
         for (i, &b) in cdb.iter().enumerate() {
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(cmd_tbl + 0x40 + i as u64).kernel_mut_ptr::<u8>(),
+                (scratch_cpu + ((cmd_tbl + 0x40 + i as u64) - base) as usize) as *mut u8,
                 b,
             );
         }
@@ -3569,15 +3637,12 @@ pub unsafe fn atapi_send_cdb(
         // SAFETY: same DMA page.
         unsafe {
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(prdt).kernel_mut_ptr::<u64>(),
+                (scratch_cpu + ((prdt) - base) as usize) as *mut u64,
                 buf_phys,
             );
+            core::ptr::write_volatile((scratch_cpu + ((prdt + 8) - base) as usize) as *mut u32, 0);
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(prdt + 8).kernel_mut_ptr::<u32>(),
-                0,
-            );
-            core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(prdt + 12).kernel_mut_ptr::<u32>(),
+                (scratch_cpu + ((prdt + 12) - base) as usize) as *mut u32,
                 buf_bytes - 1,
             );
         }
@@ -3648,6 +3713,7 @@ pub unsafe fn read_atapi_capacity(ahci: &Ahci, port_idx: u8) -> Result<(u32, u32
     // Allocate the 8-byte response in the persistent scratch at
     // data_buf (offset 0x600, safe since scratch is 4 KiB).
     let base = ahci.scratch_phys();
+    let scratch_cpu = ahci.cpu_range(base, 4096).ok_or(AhciError::BarMapFailed)?;
     if base == 0 {
         return Err(AhciError::BarMapFailed);
     }
@@ -3658,7 +3724,7 @@ pub unsafe fn read_atapi_capacity(ahci: &Ahci, port_idx: u8) -> Result<(u32, u32
     unsafe {
         for i in 0..8u64 {
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(data_buf + i).kernel_mut_ptr::<u8>(),
+                (scratch_cpu + ((data_buf + i) - base) as usize) as *mut u8,
                 0,
             );
         }
@@ -3675,16 +3741,16 @@ pub unsafe fn read_atapi_capacity(ahci: &Ahci, port_idx: u8) -> Result<(u32, u32
     // SAFETY: identity-mapped DMA.
     let (last_lba, block_size) = unsafe {
         let last_lba = u32::from_be_bytes([
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(data_buf).kernel_ptr::<u8>()),
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(data_buf + 1).kernel_ptr::<u8>()),
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(data_buf + 2).kernel_ptr::<u8>()),
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(data_buf + 3).kernel_ptr::<u8>()),
+            core::ptr::read_volatile((scratch_cpu + ((data_buf) - base) as usize) as *const u8),
+            core::ptr::read_volatile((scratch_cpu + ((data_buf + 1) - base) as usize) as *const u8),
+            core::ptr::read_volatile((scratch_cpu + ((data_buf + 2) - base) as usize) as *const u8),
+            core::ptr::read_volatile((scratch_cpu + ((data_buf + 3) - base) as usize) as *const u8),
         ]);
         let block_size = u32::from_be_bytes([
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(data_buf + 4).kernel_ptr::<u8>()),
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(data_buf + 5).kernel_ptr::<u8>()),
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(data_buf + 6).kernel_ptr::<u8>()),
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(data_buf + 7).kernel_ptr::<u8>()),
+            core::ptr::read_volatile((scratch_cpu + ((data_buf + 4) - base) as usize) as *const u8),
+            core::ptr::read_volatile((scratch_cpu + ((data_buf + 5) - base) as usize) as *const u8),
+            core::ptr::read_volatile((scratch_cpu + ((data_buf + 6) - base) as usize) as *const u8),
+            core::ptr::read_volatile((scratch_cpu + ((data_buf + 7) - base) as usize) as *const u8),
         ]);
         (last_lba, block_size)
     };
@@ -4621,9 +4687,10 @@ impl Ahci {
         } else {
             u64::from(u32::MAX)
         };
-        let page =
-            narf_io::alloc_coherent_masked(SCRATCH_DATA_OFF + room, DomainId::DRIVER_0, mask)
-                .map_err(|_| AtaFailure::NotSent)?;
+        let page = self
+            .dma
+            .alloc_coherent_masked(SCRATCH_DATA_OFF + room, DomainId::DRIVER_0, mask)
+            .map_err(|_| AtaFailure::NotSent)?;
 
         let mut header = 5u32;
         if tf.packet.is_some() {
@@ -5383,6 +5450,11 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // because no per-port IS bit will translate into an INTx
     // assertion under the device's MSI-mode behaviour (PCIe spec
     // §6.8: MSI/MSI-X enable in cfg-space suppresses INTx).
+    // Attach the requester before enabling DMA; bring-up negotiates
+    // the hardware mask and retains the same default domain.
+    narf_bus::pci::prepare_memory_probe(&cap, &device)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    narf_bus::dma::configure(&device).map_err(|_| narf_bus::ProbeError::BadDevice)?;
     narf_bus::pci::set_command(
         &cap,
         &device,

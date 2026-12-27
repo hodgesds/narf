@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! CID-matched completion tracking smokes (#1619): a fake controller
 //! wired to RAM (BAR = coherent page, after `tests_dsm`) with
@@ -116,6 +117,7 @@ pub(super) fn fake_cid_controller_with(vector: Option<u8>) -> Option<FakeCidCtrl
         aer_cids_len: 0,
     });
     ctrl.io_queues.push(IoQueue::new(
+        narf_io::DmaDevice::coherent(),
         1,
         CID_FAKE_DEPTH,
         sq_io,

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! VMware vmxnet3 paravirtual NIC driver — runs inside a VMware-ESX /
 //! Workstation guest. The host advertises `1ad:07b0` and presents two
@@ -85,8 +86,8 @@ use core::fmt::Write;
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use narf_driver_runtime::{
-    alloc_coherent, map_bar, BusDevice, BusDeviceCap, Cap, DmaBuffer, DomainId,
-    Lock as IrqSafeSpinLock, MmioRegion, Write as WriteCap,
+    map_bar, BusDevice, BusDeviceCap, Cap, DmaBuffer, DomainId, Lock as IrqSafeSpinLock,
+    MmioRegion, Write as WriteCap,
 };
 use narf_ipc::{channel, Consumer, Producer};
 use narf_net::{Frame, Interface, RX_RING_N, TX_RING_N};
@@ -418,6 +419,9 @@ impl Vmxnet3Nic {
         device: &BusDevice,
         _cap: &Cap<BusDeviceCap, WriteCap>,
     ) -> Result<(Self, Producer<Frame, RX_RING_N>, Consumer<Frame, TX_RING_N>), Vmxnet3Error> {
+        let dma_device = narf_bus::dma::configure_masked(device, u64::MAX)
+            .map_err(|_| Vmxnet3Error::NoMemory)?;
+
         // 1. Map BAR0 (PT — doorbells) + BAR1 (VD — control plane).
         //    `vmxnet3_defs.h` reserves 4 KiB at each (`VMXNET3_PT_REG_
         //    SIZE` / `VMXNET3_VD_REG_SIZE`).
@@ -456,11 +460,12 @@ impl Vmxnet3Nic {
         //    sits at the head of a contiguous DMA page; the device
         //    polls `cu.cmdInfo` + `devRead` on each command. Stage 0
         //    only stamps the magic + size; Stage 1+ fills `devRead`.
-        let shared = alloc_coherent(
-            core::mem::size_of::<Vmxnet3DriverShared>(),
-            DomainId::DRIVER_0,
-        )
-        .map_err(|_| Vmxnet3Error::NoMemory)?;
+        let shared = dma_device
+            .alloc_coherent(
+                core::mem::size_of::<Vmxnet3DriverShared>(),
+                DomainId::DRIVER_0,
+            )
+            .map_err(|_| Vmxnet3Error::NoMemory)?;
         // SAFETY: alloc_coherent returns a zeroed identity-mapped page.
         let shared_ptr = shared.cpu_mut_ptr::<Vmxnet3DriverShared>();
         // SAFETY: shared_ptr fits an identity-mapped DMA page sized
@@ -475,21 +480,28 @@ impl Vmxnet3Nic {
         //    descriptor rings, plus the queue-descriptor table (one
         //    TxQueueDesc + one RxQueueDesc back-to-back, 128-byte
         //    aligned per `VMXNET3_QUEUE_DESC_ALIGN`).
-        let tx_ring = alloc_coherent(TX_RING_BYTES, DomainId::DRIVER_0)
+        let tx_ring = dma_device
+            .alloc_coherent(TX_RING_BYTES, DomainId::DRIVER_0)
             .map_err(|_| Vmxnet3Error::NoMemory)?;
-        let tx_comp_ring = alloc_coherent(TX_COMP_RING_BYTES, DomainId::DRIVER_0)
+        let tx_comp_ring = dma_device
+            .alloc_coherent(TX_COMP_RING_BYTES, DomainId::DRIVER_0)
             .map_err(|_| Vmxnet3Error::NoMemory)?;
-        let rx_ring1 = alloc_coherent(RX_RING_BYTES, DomainId::DRIVER_0)
+        let rx_ring1 = dma_device
+            .alloc_coherent(RX_RING_BYTES, DomainId::DRIVER_0)
             .map_err(|_| Vmxnet3Error::NoMemory)?;
-        let rx_ring2 = alloc_coherent(RX_RING_BYTES, DomainId::DRIVER_0)
+        let rx_ring2 = dma_device
+            .alloc_coherent(RX_RING_BYTES, DomainId::DRIVER_0)
             .map_err(|_| Vmxnet3Error::NoMemory)?;
-        let rx_comp_ring = alloc_coherent(RX_COMP_RING_BYTES, DomainId::DRIVER_0)
+        let rx_comp_ring = dma_device
+            .alloc_coherent(RX_COMP_RING_BYTES, DomainId::DRIVER_0)
             .map_err(|_| Vmxnet3Error::NoMemory)?;
-        let queue_desc = alloc_coherent(
-            core::mem::size_of::<Vmxnet3TxQueueDesc>() + core::mem::size_of::<Vmxnet3RxQueueDesc>(),
-            DomainId::DRIVER_0,
-        )
-        .map_err(|_| Vmxnet3Error::NoMemory)?;
+        let queue_desc = dma_device
+            .alloc_coherent(
+                core::mem::size_of::<Vmxnet3TxQueueDesc>()
+                    + core::mem::size_of::<Vmxnet3RxQueueDesc>(),
+                DomainId::DRIVER_0,
+            )
+            .map_err(|_| Vmxnet3Error::NoMemory)?;
 
         // 6. RX buffer pool — one DMA buffer per ring-1 descriptor.
         //    Each is `RX_BUF_LEN` bytes, matching the standard
@@ -498,7 +510,8 @@ impl Vmxnet3Nic {
             alloc::vec::Vec::with_capacity(RX_RING_LEN);
         for _ in 0..RX_RING_LEN {
             rx_buffers.push(
-                alloc_coherent(RX_BUF_LEN, DomainId::DRIVER_0)
+                dma_device
+                    .alloc_coherent(RX_BUF_LEN, DomainId::DRIVER_0)
                     .map_err(|_| Vmxnet3Error::NoMemory)?,
             );
         }
@@ -506,7 +519,8 @@ impl Vmxnet3Nic {
             alloc::vec::Vec::with_capacity(TX_RING_LEN);
         for _ in 0..TX_RING_LEN {
             tx_buffers.push(
-                alloc_coherent(TX_BUF_LEN, DomainId::DRIVER_0)
+                dma_device
+                    .alloc_coherent(TX_BUF_LEN, DomainId::DRIVER_0)
                     .map_err(|_| Vmxnet3Error::NoMemory)?,
             );
         }
@@ -1401,6 +1415,12 @@ pub fn probe(
     // MEM_SPACE + BUS_MASTER + INTX_DISABLE — same shape as the other
     // PCI NIC drivers in this crate. BUS_MASTER is required because
     // the device DMAs every ring + the DriverShared structure.
+    // Attach the requester before permitting PCI DMA; constructors
+    // retain this same domain for initial rings and later refills.
+    narf_bus::pci::prepare_memory_probe(&cap, &device)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    narf_bus::dma::configure_masked(&device, u64::MAX)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     narf_bus::pci::set_command(
         &cap,
         &device,
@@ -1527,7 +1547,7 @@ async fn vmxnet3_tx_pump(device: Arc<Vmxnet3Nic>, mut tx_cons: Consumer<Frame, T
 /// packet, and with no consumer attached no copy is made at all.
 fn dispatch_rx_frame(device: &Vmxnet3Nic, frame: &mut [u8]) {
     if device.rx_mirror_enabled.load(Ordering::Acquire) {
-        if let Ok(dma_buf) = alloc_coherent(frame.len(), DomainId::DRIVER_0) {
+        if let Ok(dma_buf) = narf_io::alloc_staging(frame.len(), DomainId::DRIVER_0) {
             let mut mirror = Frame::new(dma_buf, frame.len() as u32);
             mirror.payload_mut().copy_from_slice(frame);
             if let Some(prod) = device.rx_ipc_prod.lock().as_mut() {

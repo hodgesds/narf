@@ -805,6 +805,14 @@ names it, from `/dev/mapper/<name>`; `MountReport::device_name` is the
 registry name. Missing credentials and authenticated
 unlock failures surface as `RootMountError::LuksUnlock`; they never fall
 through to an unrelated disk.
+Root classification checks the LUKS header before plaintext filesystem
+signatures: ciphertext that resembles an ext or other superblock never skips
+the credential provider. A required encrypted-root failure reports a bounded
+inventory of registered block devices, their cached volume UUIDs and policy
+eligibility, bus/probe counts and storage-controller bindings before panicking;
+this diagnostic uses cached metadata and performs no further device I/O.
+The panic message retains the inventory counts even when its backtrace scrolls
+the detailed inventory off the display.
 The decrypted view is registered before named filesystem construction so
 `ro` and `rootflags=` work. Failed construction or attachment withdraws the
 mapping. In root-ro/root-rw policy, selection uses the outer container UUID

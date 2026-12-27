@@ -26,6 +26,27 @@ blk/net/console/rng.
 
 ## 3. Public interface
 
+All DMA addresses, including guest backing and request scatterlists, belong
+to the transport's retained `DmaDevice`. `VirtioBlkDevice::new_for(mmio,
+dma)` supplies an MMIO requester's firmware-resolved context; its legacy
+`new` supports direct-DMA fixtures and cannot allocate under PerDomain mode.
+Block requests pin capability-resolved backing and a private mapped page
+list through used-ring completion. `VirtioGpuPci::dma_device()` lends the
+context to the DRM bridge: memory entries use IOVAs, CPU GEM mappings use
+physical frames. Owned network frames are prepared at the negotiated
+virtio-header offset before submission, including foreign/CPU-only frames.
+Sound control/status/event slots, 9P and virtiofs request/reply pools, vsock
+payloads and virtio-IOMMU command tails use their owning buffer's CPU view
+for loads/stores. Descriptor addresses remain IOVAs; a field historically
+named `*_phys` is not evidence that it can be used as a CPU pointer.
+`snd_pci::play_buffer_pages(params, Arc<PageList>, offset, len)` maps retained
+PCM backing into the selected audio requester and holds the mapped view until
+completion or confirmed reset. It accepts one contiguous device segment; a
+non-coherent requester copies shared write-back pages into its own coherent
+scratch. `play_buffer_phys` remains a
+direct-DMA convenience and rejects PerDomain mode.
+
+
 The PCI transport maps common configuration, notification, ISR and device
 configuration BARs once through `bus::map_bar_control`, with Device attributes
 even when the BAR is prefetchable. Each capability uses the returned BAR VA

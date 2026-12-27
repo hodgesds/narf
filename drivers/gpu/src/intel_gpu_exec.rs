@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+// Modified 2026-12-26: separate Intel CPU backing from requester DMA addresses.
 
 //! Intel softpin execbuffer admission and immutable PPGTT residency.
 //!
@@ -9,7 +10,7 @@
 //! queue: generation-specific GT setup, nonsecure context execution, terminal
 //! completion and reset/loss ownership must precede queue publication.
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -464,6 +465,8 @@ impl ExecRequest {
             objects: Vec::new(),
             asynchronous: Vec::new(),
             dumpable: Vec::new(),
+            dma_leaves: BTreeMap::new(),
+            dma_mappings: Vec::new(),
         };
         space
             .dumpable
@@ -737,6 +740,8 @@ impl ResidentBatch {
             objects: Vec::new(),
             asynchronous: Vec::new(),
             dumpable: Vec::new(),
+            dma_leaves: BTreeMap::new(),
+            dma_mappings: Vec::new(),
         };
         space
             .dumpable
@@ -958,6 +963,9 @@ impl ResidentBatch {
             }
             let mut written = 0u64;
             if let Some(object) = &m.object {
+                if let Some(dma) = self.space.memory.requester().cloned() {
+                    self.space.map_object(object, &dma)?;
+                }
                 // A 64 KiB VRAM page (DG2 only, no USM) is never rebound in
                 // place, nor VRAM on an iGPU; every page must fit the DMA mask.
                 if m.offset
@@ -970,7 +978,11 @@ impl ResidentBatch {
                         .pages()
                         .skip((m.offset / PAGE) as usize)
                         .take((m.length / PAGE) as usize)
-                        .any(|phys| phys >> bits != 0)
+                        .any(|physical| {
+                            self.space
+                                .device_page(object, physical)
+                                .is_none_or(|address| address >> bits != 0)
+                        })
                 {
                     return Err(FsError::InvalidData);
                 }
@@ -1005,6 +1017,10 @@ impl ResidentBatch {
                     .enumerate()
                 {
                     pages += 1;
+                    let phys = self
+                        .space
+                        .device_page(object, phys)
+                        .ok_or(FsError::NoDevice)?;
                     let page = if object.is_vram() {
                         crate::intel_gpu_ppgtt::Rebind::Device(phys)
                     } else {
@@ -1100,6 +1116,58 @@ impl ResidentBatch {
             crate::intel_gpu_gem::reserve_gpu_explicit(&self.space.objects, completion);
             Ok(())
         }
+    }
+
+    /// Bind the complete private graph before root/context publication. This
+    /// consumes its one binding opportunity; no live graph can be retargeted.
+    pub(crate) fn prepare_dma(&mut self, dma: Option<narf_io::DmaDevice>) -> Result<(), FsError> {
+        let Some(dma) = dma else {
+            return if narf_io::iommu::mode() == narf_io::iommu::IommuMode::PerDomain {
+                Err(FsError::NoDevice)
+            } else {
+                Ok(())
+            };
+        };
+        if let Some(old) = self.space.memory.requester() {
+            let same_domain = match (old.iommu_domain(), dma.iommu_domain()) {
+                (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+                (None, None) => narf_io::iommu::mode() != narf_io::iommu::IommuMode::PerDomain,
+                _ => false,
+            };
+            return if same_domain
+                && old.dma_mask() == dma.dma_mask()
+                && old.coherent_dma_mask() == dma.coherent_dma_mask()
+                && old.coherence() == dma.coherence()
+            {
+                Ok(())
+            } else {
+                Err(FsError::InvalidData)
+            };
+        }
+        let objects: Vec<_> = self
+            .space
+            .objects
+            .iter()
+            .map(|(object, _)| object.clone())
+            .collect();
+        for object in objects {
+            self.space.map_object(&object, &dma)?;
+        }
+        self.space
+            .memory
+            .bind_requester(
+                self.space.tables.as_mut().expect("owned tables"),
+                &dma,
+                &self.space.dma_leaves,
+            )
+            .map_err(map_error)?;
+        if self
+            .platform
+            .is_some_and(|platform| !self.space.within_dma_bits(platform))
+        {
+            return Err(FsError::InvalidData);
+        }
+        Ok(())
     }
 
     /// Tables are private and immutable; CPU WB mappings therefore need a
@@ -1268,6 +1336,8 @@ pub struct AddressSpace {
     // globally explicit path and leaves this empty.
     asynchronous: Vec<bool>,
     dumpable: Vec<VmMapping>,
+    dma_leaves: BTreeMap<u64, u64>,
+    dma_mappings: Vec<Arc<narf_io::sg::PageList>>,
 }
 
 impl AddressSpace {
@@ -1275,17 +1345,59 @@ impl AddressSpace {
     // Validate the entire owned graph before publishing its root to GuC.
     fn within_dma_bits(&self, platform: GtPlatform) -> bool {
         let bits = platform.physical_bits();
-        self.memory
-            .diagnostic_tables()
-            .all(|phys| phys >> bits == 0)
+        let translated = narf_io::iommu::mode() == narf_io::iommu::IommuMode::PerDomain;
+        // CPU physical backing is not limited by the requester's address mask.
+        // Private unbound graphs are checked again after requester binding.
+        ((translated && self.memory.requester().is_none()) || self.memory.addresses_fit(bits))
             && self.objects.iter().all(|(object, _)| {
                 (!platform.is_gen12()
                     || platform == GtPlatform::Gen12(crate::intel_gpu_gt::Gen12Platform::Dg1)
                     || !object.is_vram())
-                    && object.pages().all(|phys| phys >> bits == 0)
+                    && object.pages().all(|physical| {
+                        if object.is_vram() || !translated {
+                            physical >> bits == 0
+                        } else if self.memory.requester().is_some() {
+                            self.dma_leaves
+                                .get(&physical)
+                                .is_some_and(|address| address >> bits == 0)
+                        } else {
+                            true
+                        }
+                    })
             })
     }
+
+    fn map_object(
+        &mut self,
+        object: &Arc<GemObject>,
+        dma: &narf_io::DmaDevice,
+    ) -> Result<(), FsError> {
+        if object.is_vram() {
+            return Ok(());
+        }
+        let mapping = object.map_system_for_device(dma)?;
+        for index in 0..mapping.page_count() {
+            let physical = mapping.page(index).ok_or(FsError::BadAddress)?.raw();
+            let address = mapping.dma_addr(index).ok_or(FsError::NoDevice)?;
+            self.dma_leaves.entry(physical).or_insert(address);
+        }
+        self.dma_mappings.push(mapping);
+        Ok(())
+    }
+
+    fn device_page(&self, object: &GemObject, physical: u64) -> Option<u64> {
+        if object.is_vram() || self.memory.requester().is_none() {
+            Some(physical)
+        } else {
+            self.dma_leaves.get(&physical).copied()
+        }
+    }
+
+    /// CPU physical backing, for inspection only; hardware uses root_dma.
     pub fn root_phys(&self) -> u64 {
+        self.memory.cpu_table_address(self.root_dma())
+    }
+    pub(crate) fn root_dma(&self) -> u64 {
         self.tables.as_ref().expect("owned tables").root_phys()
     }
     pub fn root_descriptor(&self) -> u64 {
@@ -1314,6 +1426,135 @@ impl Drop for AddressSpace {
 pub mod tests {
     use super::*;
     use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_intel_requester_graph_model_iommu_lifetime_and_fault_tables() -> TestResult {
+        use narf_io::iommu::{self, Bdf, IommuPerms, PageTableFormat};
+        use narf_io::iommu_model::ModelIommu;
+        static MODEL: ModelIommu = ModelIommu::new(PageTableFormat::VtdSecondStage);
+        if MODEL.install().is_err() {
+            return TestResult::Fail("model IOMMU install");
+        }
+        let result = (|| -> Result<(), &'static str> {
+            let object =
+                GemObject::private_system(8192).map_err(|_| "frame allocator unavailable")?;
+            let physical = object.pages().next().ok_or("system page")?;
+            let retained = Arc::downgrade(&object);
+            let mappings = vec![VmMapping {
+                object: Some(object.clone()),
+                va: 0x100000,
+                offset: 0,
+                length: 8192,
+                writable: true,
+                pat: 0,
+                dumpable: false,
+            }];
+            let platform = GtPlatform::Gen12(crate::intel_gpu_gt::Gen12Platform::TigerLake);
+            let mut batch =
+                ResidentBatch::from_vm(platform, &mappings, Some(0x100000), false, None)
+                    .map_err(|_| "private graph")?;
+            let cpu_root = batch.space().root_phys();
+            let bdf = Bdf::new(0x71, 2, 0);
+            let domain = iommu::default_domain(bdf).map_err(|_| "requester domain")?;
+            let mut dma = narf_io::DmaDevice::coherent().with_iommu_domain(domain.clone());
+            dma.dma_set_mask_and_coherent(narf_io::dma_bit_mask(39))
+                .map_err(|_| "requester mask")?;
+            batch
+                .prepare_dma(Some(dma.clone()))
+                .map_err(|_| "bind graph")?;
+            let device_root = batch.space().root_dma();
+            if device_root == cpu_root
+                || batch.space().root_phys() != cpu_root
+                || domain.translate(device_root) != Some((cpu_root, IommuPerms::READ_WRITE))
+            {
+                return Err("root did not separate CPU and requester views");
+            }
+            let leaf = match batch.space().translate(0x100000).map_err(|_| "GPU walk")? {
+                WalkOutcome::Mapped(address) => address,
+                _ => return Err("GPU leaf missing"),
+            };
+            if leaf == physical
+                || domain.translate(leaf) != Some((physical, IommuPerms::READ_WRITE))
+            {
+                return Err("GEM leaf did not map through requester");
+            }
+            let count = domain.mapping_count();
+            batch
+                .prepare_dma(Some(dma.clone()))
+                .map_err(|_| "same requester retry")?;
+            if domain.mapping_count() != count {
+                return Err("same requester remapped live graph");
+            }
+            let other_bdf = Bdf::new(0x70, 2, 0);
+            let other = iommu::default_domain(other_bdf).map_err(|_| "other requester")?;
+            if batch
+                .prepare_dma(Some(
+                    narf_io::DmaDevice::coherent().with_iommu_domain(other.clone()),
+                ))
+                .is_ok()
+                || domain.mapping_count() != count
+                || other.mapping_count() != 0
+            {
+                return Err("graph was retargeted to a foreign requester");
+            }
+            let old_tables = batch.space.memory.diagnostic_tables().len();
+            batch.set_fault_vm(7, false, &mappings);
+            let fault_object = GemObject::private_system(4096).map_err(|_| "fault backing")?;
+            let fault_physical = fault_object.pages().next().ok_or("fault page")?;
+            let completion = Arc::new(crate::intel_gpu_fence::CompletionFence::new());
+            batch
+                .fault_map(
+                    &[VmMapping {
+                        object: Some(fault_object.clone()),
+                        va: 0x2345_0000_0000,
+                        offset: 0,
+                        length: 4096,
+                        writable: true,
+                        pat: 0,
+                        dumpable: false,
+                    }],
+                    &completion,
+                )
+                .map_err(|_| "fault rebind")?;
+            let fault_dma = match batch
+                .space()
+                .translate(0x2345_0000_0000)
+                .map_err(|_| "fault GPU walk")?
+            {
+                WalkOutcome::Mapped(address) => address,
+                _ => return Err("fault leaf missing"),
+            };
+            if batch.space.memory.diagnostic_tables().len() <= old_tables
+                || domain.translate(fault_dma) != Some((fault_physical, IommuPerms::READ_WRITE))
+            {
+                return Err("fault allocations lost requester mapping");
+            }
+            completion.signal(Ok(()));
+            drop(mappings);
+            drop(object);
+            drop(fault_object);
+            if retained.upgrade().is_none() {
+                return Err("mapping did not retain backing");
+            }
+            drop(batch);
+            if retained.upgrade().is_some() || domain.mapping_count() != 0 {
+                return Err("terminal release retained mappings or backing");
+            }
+            iommu::release_default_domain(bdf).map_err(|_| "release requester")?;
+            iommu::release_default_domain(other_bdf).map_err(|_| "release other requester")?;
+            Ok(())
+        })();
+        iommu::__reset_for_test();
+        MODEL.clear();
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err("frame allocator unavailable") => TestResult::Skip("frame allocator unavailable"),
+            Err(error) => TestResult::Fail(error),
+        }
+    }
+    kernel_test_in!(
+        "drivers/gpu/intel/dma",
+        smoke_intel_requester_graph_model_iommu_lifetime_and_fault_tables
+    );
 
     fn smoke_gen9_gen11_exec_maps_to_gen8_and_gen12_unchanged() -> TestResult {
         // `ResidentBatch::from_vm` builds the platform's address space,

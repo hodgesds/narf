@@ -4219,10 +4219,18 @@ mod tests {
     use super::*;
     use alloc::sync::Arc as StdArc;
 
-    #[derive(Debug, Default)]
+    #[derive(Debug)]
     struct FakeDevice {
         sent: IrqSafeSpinLock<Vec<CanFrame>>,
         up: IrqSafeSpinLock<bool>,
+    }
+    impl Default for FakeDevice {
+        fn default() -> Self {
+            Self {
+                sent: IrqSafeSpinLock::new(Vec::new()),
+                up: IrqSafeSpinLock::new(false),
+            }
+        }
     }
 
     impl CanDevice for FakeDevice {

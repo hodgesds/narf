@@ -29,6 +29,7 @@ extern crate alloc;
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -149,6 +150,7 @@ struct Evaluation {
     depth: u32,
     /// `current_sync_level` of the innermost evaluation.
     sync_level: u8,
+    budget: Arc<crate::budget::ExecutionBudget>,
 }
 
 #[derive(Debug)]
@@ -214,6 +216,20 @@ pub(crate) fn evaluation_scope() -> Result<EvaluationScope, AmlError> {
     let mut scope = begin_evaluation()?;
     scope.interpreter = Some(crate::interpreter::enter()?);
     Ok(scope)
+}
+
+/// Snapshot once per evaluator frame, outside the opcode loop. Public reentry
+/// (including a region helper evaluating AML) shares its owner's budget.
+/// Parser-only decoding outside an evaluation gets a separate bounded walk.
+pub(crate) fn execution_budget() -> Arc<crate::budget::ExecutionBudget> {
+    let owner = execution_owner();
+    let budget = EVALUATIONS
+        .lock()
+        .running
+        .iter()
+        .find(|evaluation| evaluation.owner == owner)
+        .map(|evaluation| Arc::clone(&evaluation.budget));
+    budget.unwrap_or_else(|| Arc::new(crate::budget::ExecutionBudget::new()))
 }
 
 /// An [`EvaluationScope`] without the interpreter. Waits while a system sleep
@@ -282,6 +298,7 @@ fn try_begin_evaluation(owner: ExecutionOwner, synchronous: bool) -> Option<Eval
             owner,
             depth: 1,
             sync_level: 0,
+            budget: Arc::new(crate::budget::ExecutionBudget::new()),
         });
         0
     };

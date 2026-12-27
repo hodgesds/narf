@@ -326,9 +326,9 @@ pub enum BatteryError {
     EvalFailed,
     /// A mandatory integer has the wrong type or an unsupported unit.
     InvalidField,
-    /// The evaluation aborted because an OpRegion access timed out —
-    /// in practice an EC transaction ([`AmlError::Timeout`], ACPICA
-    /// `AE_TIME`). Unlike every other error here this one is
+    /// An EC/OpRegion access timed out ([`AmlError::Timeout`], ACPICA
+    /// `AE_TIME`), or another evaluation held the interpreter past its
+    /// wait deadline ([`AmlError::InterpreterTimeout`]). This is
     /// transient: the method and the battery are fine and the next
     /// read may succeed, so callers keep their last good reading
     /// (Linux `acpi_battery_update` returns the error and keeps the
@@ -342,8 +342,8 @@ pub enum BatteryError {
 
 impl BatteryError {
     /// Whether a later read may succeed with nothing else changing —
-    /// only an AML timeout. A caller holding a previous good reading
-    /// keeps it across a transient error and drops it on any other
+    /// an EC or interpreter-contention timeout. A caller holding a previous
+    /// good reading keeps it across a transient error and drops it on any other
     /// (missing method, malformed return, battery removed).
     pub const fn is_transient(self) -> bool {
         matches!(self, Self::Timeout)
@@ -351,12 +351,13 @@ impl BatteryError {
 
     /// Classify a failed AML evaluation of a battery method: absent
     /// (`MethodMissing`), timed out (`Timeout`), or present but
-    /// broken (`EvalFailed`). Malformed returns are classified by the
-    /// decoders instead.
+    /// broken (`EvalFailed`). Execution-budget exhaustion remains a firmware
+    /// failure, not a retryable contention timeout. Malformed returns are
+    /// classified by the decoders instead.
     pub fn from_aml(error: AmlError) -> Self {
         match error {
             AmlError::MethodNotFound => Self::MethodMissing,
-            AmlError::Timeout => Self::Timeout,
+            AmlError::Timeout | AmlError::InterpreterTimeout => Self::Timeout,
             _ => Self::EvalFailed,
         }
     }
@@ -1173,6 +1174,8 @@ mod tests {
     fn smoke_battery_error_taxonomy_keeps_timeout_distinct() -> TestResult {
         if BatteryError::from_aml(AmlError::MethodNotFound) != BatteryError::MethodMissing
             || BatteryError::from_aml(AmlError::Timeout) != BatteryError::Timeout
+            || BatteryError::from_aml(AmlError::InterpreterTimeout) != BatteryError::Timeout
+            || BatteryError::from_aml(AmlError::ExecutionLimit) != BatteryError::EvalFailed
             || BatteryError::from_aml(AmlError::FieldAccess) != BatteryError::EvalFailed
             || BatteryError::from_aml(AmlError::NoReturnValue) != BatteryError::EvalFailed
         {

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
 // SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 // Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! RTL8852B AP frontend: native terminal-completion AP controls on the one
@@ -580,7 +582,7 @@ impl<I: Io + 'static> Device<I> {
         {
             return Err(());
         }
-        let memory = narf_io::alloc_coherent(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
+        let memory = narf_io::alloc_staging(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
             .map_err(|_| ())?;
         let mut frame = Frame::new(memory, bytes.len() as u32);
         frame.payload_mut().copy_from_slice(bytes);
@@ -678,7 +680,7 @@ impl<I: Io + 'static> Device<I> {
                 for event in &inbound {
                     if let Inbound::Ethernet(bytes) = event {
                         if let Ok(memory) =
-                            narf_io::alloc_coherent(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
+                            narf_io::alloc_staging(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
                         {
                             let mut frame = Frame::new(memory, bytes.len() as u32);
                             frame.payload_mut().copy_from_slice(bytes);

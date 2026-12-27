@@ -10,7 +10,8 @@
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v6.8/drivers/net/usb/asix_devices.c
 // Modified 2026-12-24: rewritten in Rust for NARF; the transfers and the
 // deferred work are tasks, with one transfer at a time on each endpoint.
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! The network interface over a [`Chip`].
 //!
@@ -531,7 +532,7 @@ impl Port {
 
     /// A copy of `bytes`, as a frame.
     fn copy(bytes: &[u8]) -> Result<Frame, TxRefusal> {
-        let buf = narf_io::alloc_coherent(bytes.len().max(1), narf_lib::id::DomainId::DRIVER_0)
+        let buf = narf_io::alloc_staging(bytes.len().max(1), narf_lib::id::DomainId::DRIVER_0)
             .map_err(|_| TxRefusal::Dropped)?;
         let mut frame = Frame::new(buf, bytes.len() as u32);
         frame.payload_mut().copy_from_slice(bytes);

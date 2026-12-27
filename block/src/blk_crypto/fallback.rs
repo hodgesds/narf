@@ -112,7 +112,7 @@ pub(super) async fn submit<D: BlockDevice>(
             }
         }
         BlockOp::Write { .. } => {
-            let Ok(mut bounce) = narf_io::alloc_coherent(bytes, buffer.domain()) else {
+            let Ok(mut bounce) = narf_io::alloc_staging(bytes, buffer.domain()) else {
                 return failed(user_tag);
             };
             let out = &mut bounce.as_mut_slice()[..bytes];

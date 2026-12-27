@@ -65,7 +65,8 @@ pub enum AcError {
     EvalFailed,
     /// `_PSR` must return an integer, never a fabricated zero.
     InvalidValue,
-    /// `_PSR` aborted because its EC read timed out (ACPICA `AE_TIME`):
+    /// `_PSR`'s EC read timed out (ACPICA `AE_TIME`), or its attempt to
+    /// enter the interpreter timed out behind another evaluation:
     /// transient, unlike the errors above — the adapter is fine and the
     /// next read may succeed. Callers report the state as unknown and keep
     /// their cached line state, as Linux's `acpi_ac_get_state` does
@@ -79,7 +80,7 @@ impl AcError {
     pub fn from_aml(error: narf_aml::AmlError) -> Self {
         match error {
             narf_aml::AmlError::MethodNotFound => Self::MethodMissing,
-            narf_aml::AmlError::Timeout => Self::Timeout,
+            narf_aml::AmlError::Timeout | narf_aml::AmlError::InterpreterTimeout => Self::Timeout,
             _ => Self::EvalFailed,
         }
     }
@@ -654,6 +655,8 @@ mod tests {
         use narf_aml::AmlError;
         if AcError::from_aml(AmlError::MethodNotFound) != AcError::MethodMissing
             || AcError::from_aml(AmlError::Timeout) != AcError::Timeout
+            || AcError::from_aml(AmlError::InterpreterTimeout) != AcError::Timeout
+            || AcError::from_aml(AmlError::ExecutionLimit) != AcError::EvalFailed
             || AcError::from_aml(AmlError::FieldAccess) != AcError::EvalFailed
             || AcError::from_aml(AmlError::NoReturnValue) != AcError::EvalFailed
         {

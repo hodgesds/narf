@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! AR9380/AR9390 (`0x0030` PCIe, `hw.h::AR9300_DEVID_PCIE`), AR9580
 //! (`0x0033`, `hw.h::AR9300_DEVID_AR9580`), AR9462 (`0x0034`,
@@ -60,8 +61,8 @@ use super::{
 };
 #[cfg(feature = "module")]
 use crate::ath9k::platform::compat::{
-    narf_bus, narf_capabilities, narf_console, narf_io, narf_lib, narf_net, narf_power,
-    narf_scheduler, narf_time,
+    narf_bus, narf_capabilities, narf_console, narf_lib, narf_net, narf_power, narf_scheduler,
+    narf_time,
 };
 // The singleton reservation probe takes and remove releases.
 use super::CLAIMED_ADDRESS;
@@ -667,14 +668,16 @@ pub(super) fn bring_up(
     ar9003::btcoex::init_scheme(&mut btcoex, true, identified.hw_caps);
     ar9003::btcoex::init_mci(&mut btcoex);
     let mut mci_dma = None;
-    if btcoex.scheme == ar9003::btcoex::Scheme::Mci
-        && narf_io::iommu::mode() != narf_io::iommu::IommuMode::PerDomain
-    {
-        match narf_io::alloc_coherent_masked(
-            ar9003::mci::MCI_DMA_BUF_BYTES,
-            narf_lib::id::DomainId::DRIVER_0,
-            u64::from(u32::MAX),
-        ) {
+    if btcoex.scheme == ar9003::btcoex::Scheme::Mci {
+        let allocation =
+            narf_bus::dma::configure_masked(&device, u32::MAX.into()).and_then(|dma| {
+                dma.alloc_coherent_masked(
+                    ar9003::mci::MCI_DMA_BUF_BYTES,
+                    narf_lib::id::DomainId::DRIVER_0,
+                    u64::from(u32::MAX),
+                )
+            });
+        match allocation {
             Ok(mut buffer) => {
                 buffer
                     .as_mut_slice()

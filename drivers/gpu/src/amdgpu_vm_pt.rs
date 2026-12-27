@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: GPU mappings use requester DMA runs, not CPU backing.
 
 //! Walks and updates of a client's page tables, after Linux's
 //! `amdgpu_vm_pt.c`.
@@ -66,8 +67,8 @@ pub(super) struct Fragment {
     pub(super) phys: u64,
 }
 
-/// The fragments of `mapping`, in order. `address` gives the physical address
-/// of a byte of the buffer and how many bytes from there are contiguous.
+/// The fragments of `mapping`, in order. `address` gives the device address
+/// of a byte of the buffer and how many device bytes from there are contiguous.
 pub(super) fn fragments<'a>(
     mapping: &'a Mapping,
     address: &'a dyn Fn(u64) -> Option<(u64, u64)>,
@@ -413,7 +414,7 @@ impl VmInner {
             mapping.vm_flags,
             bo_flags,
         );
-        let address = |offset| placement.locate(offset);
+        let address = |offset| placement.gpu_run(offset);
         self.write_fragments(&mut fragments(mapping, &address), flags, false)
             .expect("relocation validates addresses and prepares page tables");
     }
