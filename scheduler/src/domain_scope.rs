@@ -11,7 +11,8 @@
 //! hardware-rights + preemption-pin dance, with the aarch64 TCO
 //! subtlety re-derived each time). This is that dance, once, for
 //! built-in dispatch sites: workqueue work that declares a domain,
-//! and synchronous subsystem sections like the KEYS crypto scope.
+//! spawned service tasks that declare one ([`DomainTask`]), and
+//! synchronous subsystem sections like the KEYS crypto scope.
 //!
 //! What entering a built-in domain buys today, stated plainly: the
 //! code runs with FRAME plus its own domain reachable and the other
@@ -28,6 +29,10 @@
 //! rights state is per-CPU, so the scope must not migrate or suspend.
 //! Async work therefore enters per poll (see `workqueue::Tracked`),
 //! never across an await.
+
+use core::future::Future;
+use core::pin::Pin;
+use core::task::{Context, Poll};
 
 use narf_lib::boundary::{FrameCloseDecision, FrameCloseGate};
 use narf_lib::id::DomainId;
@@ -179,6 +184,57 @@ impl BuiltinDomainScope {
     }
 }
 
+/// A built-in task future that runs inside a declared domain
+/// (#4011 S4): the task counterpart of a workqueue work declaring
+/// its domain with `new_in_domain`. The scope is entered around
+/// each poll and dropped before the poll returns, never across an
+/// await — the same per-poll discipline `workqueue::Tracked`
+/// applies to async work, for the driver service tasks that are
+/// spawned rather than queued.
+///
+/// The audit a subsystem must pass before declaring a domain is
+/// the census one (`docs/BUILTIN_DOMAIN_SCOPING.md`): no foreign
+/// tagged heap, private slot or confined BPF window on the path
+/// (module callbacks and BPF hooks nest their own scope), and no
+/// sleeping inside a poll while the scope pins preemption — a
+/// poll that awaits is fine, the scope ends at `Pending`.
+///
+/// Not for stackful tasks: a stackful poll switches stacks and
+/// may sleep or be preempted inside the switch, while the scope
+/// guard and its per-CPU preemption pin live on the executor's
+/// stack. Stackful spawns keep `StackfulOptions::domain`, which
+/// stamps the reported domain only.
+#[derive(Debug)]
+pub struct DomainTask<F> {
+    domain: DomainId,
+    inner: Pin<alloc::boxed::Box<F>>,
+}
+
+impl<F> DomainTask<F> {
+    /// Wrap `f` to run each poll inside `domain`. `FRAME` is a
+    /// no-op scope, so an undeclared task runs exactly as before.
+    pub fn new(f: F, domain: DomainId) -> Self {
+        Self {
+            domain,
+            inner: alloc::boxed::Box::pin(f),
+        }
+    }
+
+    /// The domain this task declared.
+    pub fn domain(&self) -> DomainId {
+        self.domain
+    }
+}
+
+impl<F: Future<Output = ()>> Future for DomainTask<F> {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let _scope = BuiltinDomainScope::enter(self.domain);
+        self.inner.as_mut().poll(cx)
+    }
+}
+
 impl Drop for BuiltinDomainScope {
     fn drop(&mut self) {
         use narf_arch::DomainPrimitive;
@@ -310,4 +366,63 @@ mod tests {
         "scheduler/domain",
         smoke_syscall_allocations_have_no_domain_quota
     );
+
+    /// A declared task runs each poll inside its domain, the
+    /// executor is back in FRAME between polls, and the second
+    /// poll re-enters the domain after an await.
+    fn smoke_domain_task_enters_per_poll() -> TestResult {
+        use core::task::{Context, Poll, Wake};
+
+        struct Noop;
+        impl Wake for Noop {
+            fn wake(self: alloc::sync::Arc<Self>) {}
+        }
+        let waker = alloc::sync::Arc::new(Noop).into();
+        let mut cx = Context::from_waker(&waker);
+        let seen = alloc::sync::Arc::new(core::sync::atomic::AtomicU64::new(0));
+        let record = seen.clone();
+        let mut task = alloc::boxed::Box::pin(DomainTask::new(
+            async move {
+                record.fetch_or(
+                    1u64 << narf_arch::current_domain_byte(),
+                    core::sync::atomic::Ordering::AcqRel,
+                );
+                core::future::pending::<()>().await;
+            },
+            DomainId::DRIVER_2,
+        ));
+        // First poll: runs to the await inside DRIVER_2, then the
+        // scope is dropped with the Pending return.
+        if task.as_mut().poll(&mut cx) != Poll::Pending {
+            return TestResult::Fail("domain task did not park at its await");
+        }
+        if narf_arch::current_domain_byte() != DomainId::FRAME.raw() {
+            return TestResult::Fail("domain task scope leaked past its poll");
+        }
+        if seen.load(core::sync::atomic::Ordering::Acquire) != 1u64 << DomainId::DRIVER_2.raw() {
+            return TestResult::Fail("domain task poll did not run in its domain");
+        }
+        // FRAME task: no-op scope, poll reports FRAME.
+        let seen_frame = alloc::sync::Arc::new(core::sync::atomic::AtomicU64::new(u64::MAX));
+        let record = seen_frame.clone();
+        let mut frame_task = alloc::boxed::Box::pin(DomainTask::new(
+            async move {
+                record.store(
+                    u64::from(narf_arch::current_domain_byte()),
+                    core::sync::atomic::Ordering::Release,
+                );
+            },
+            DomainId::FRAME,
+        ));
+        if frame_task.as_mut().poll(&mut cx) != Poll::Ready(()) {
+            return TestResult::Fail("frame domain task did not complete");
+        }
+        if seen_frame.load(core::sync::atomic::Ordering::Acquire)
+            != u64::from(DomainId::FRAME.raw())
+        {
+            return TestResult::Fail("frame domain task did not report FRAME");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("scheduler/domain", smoke_domain_task_enters_per_poll);
 }

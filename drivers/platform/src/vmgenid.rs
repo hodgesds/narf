@@ -106,7 +106,16 @@ const COMPATIBLE: &str = "microsoft,vmgenid";
 static LINES: IrqSafeSpinLock<Vec<SharedLine>> = IrqSafeSpinLock::new(Vec::new());
 
 /// Looks at every ID. A new one makes it allocate, so not in the interrupt.
-static CHANGED: WorkStruct = WorkStruct::new(WorkFn::Sync(look_at_all));
+// Built-in domain scoping (#4011 S4): the changed-ID work declares
+// KEYS. Audit: its product is entropy — a new generation ID goes
+// into the random pool and the pool reseeds — plus a change uevent
+// on its own sysfs node; it reads the firmware ID mapping and
+// FRAME-heap state, runs no driver, module or BPF callback, and
+// does not sleep. The ACPI notify path itself stays unscoped:
+// AML evaluation sleeps on its own stack, which a
+// preemption-pinned scope cannot span.
+static CHANGED: WorkStruct =
+    WorkStruct::new_in_domain(WorkFn::Sync(look_at_all), narf_lib::id::DomainId::KEYS);
 
 fn look_at_all(_: WorkRef) {
     let paths: Vec<String> = GENERATIONS
