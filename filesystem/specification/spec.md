@@ -4149,10 +4149,17 @@ has read and not answered at the head of the queue again, the oldest first
 (`fuse_resend`). The ID of such a request has `FUSE_UNIQUE_RESEND` (bit 63), and
 only an answer with that ID counts from then on.
 
-`FUSE_SUPPORTED_INIT_FLAGS` is what `FUSE_INIT` offers. LINUX-GAP: it leaves out
+`FUSE_SUPPORTED_INIT_FLAGS` is what `FUSE_INIT` offers, including
+`FUSE_HAS_IOCTL_DIR` and `FUSE_POSIX_ACL` (the latter forces
+`default_permissions`, as in Linux). LINUX-GAP: it leaves out
 `FUSE_EXPORT_SUPPORT`, `FUSE_NO_EXPORT_SUPPORT`, the three `FUSE_SPLICE_*`,
-`FUSE_HAS_IOCTL_DIR`, `FUSE_POSIX_ACL`, `FUSE_ALLOW_IDMAP`, `FUSE_OVER_IO_URING` and
-those for DAX.
+`FUSE_ALLOW_IDMAP`, `FUSE_OVER_IO_URING` (no io_uring) and those for DAX
+(no virtiofs DAX window). Without `default_permissions` the server decides
+at `FUSE_OPEN`/`FUSE_ACCESS`; the mode is not checked first. With
+`FUSE_ASYNC_DIO` the pieces of a long direct read or write are submitted
+together. `RWF_DSYNC`/`RWF_SYNC` appear as `O_DSYNC`/`O_SYNC` in
+`fuse_write_in.flags`. Closing a mapping writes its dirty pages and waits
+(`fuse_vma_close`); `INVAL_INODE` launders dirty pages before dropping them.
 
 NARF advertises Linux's `FUSE_NO_OPEN_SUPPORT` and
 `FUSE_NO_OPENDIR_SUPPORT` negotiation bits. An `ENOSYS` response to the first
@@ -4583,8 +4590,8 @@ reclaimed like any other). A daemon's notification about any other node is
   `default_permissions`. Impossible attributes, or those of another type of node, are
   `EIO` and make the inode unusable (`fuse_make_bad`).
 - A name holds for its `entry_valid`, and one that is not there for that of an answer
-  with node 0. The connection keeps up to 16384 of them and 2 MiB of names, the least
-  recently used go first. One that no longer holds is asked for again, and its node stays what it was if
+  with node 0. Names are kept without a per-connection cap and shed by a
+  shrinker under memory pressure, least recently used first. One that no longer holds is asked for again, and its node stays what it was if
   the server says so. An answer that was on its way when a name was invalidated, made or
   removed is used, but not kept.
 - A node id that comes back with another generation or type gets a new inode, and a

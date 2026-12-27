@@ -276,6 +276,40 @@ impl FuseConnection {
         }
     }
 
+    /// Submit every request before waiting for any answer
+    /// (`fuse_async_req_send` for FUSE_ASYNC_DIO), bounded by the
+    /// background queue. Answers in request order.
+    pub(super) async fn parallel_requests(
+        self: &Arc<Self>,
+        opcode: FuseOpcode,
+        nodeid: u64,
+        bodies: Vec<Vec<u8>>,
+    ) -> Vec<Result<Vec<u8>, FsError>> {
+        self.admit().await.ok();
+        let slots: Arc<IrqSafeSpinLock<Vec<Option<Result<Vec<u8>, FsError>>>>> =
+            Arc::new(IrqSafeSpinLock::new(
+                core::iter::repeat_with(|| None)
+                    .take(bodies.len())
+                    .collect(),
+            ));
+        for (index, body) in bodies.into_iter().enumerate() {
+            let slots = Arc::clone(&slots);
+            let conn = Arc::clone(self);
+            let end: BackgroundEnd = Box::new(move |answer| {
+                slots.lock()[index] = Some(answer.map_err(errno_to_fs_error));
+                conn.request_wait.wake(POLL_IN);
+            });
+            self.submit_background(request_context(), opcode, nodeid, &[&body], Some(end));
+        }
+        let done = || slots.lock().iter().all(Option::is_some);
+        let _ = self.wait_until(&self.request_wait, &done).await;
+        let mut slots = slots.lock();
+        slots
+            .iter_mut()
+            .map(|slot| slot.take().unwrap_or(Err(FsError::Interrupted)))
+            .collect()
+    }
+
     /// End the background requests of a connection that is gone.
     pub(super) fn abort_background(&self) {
         let (active, deferred) = {

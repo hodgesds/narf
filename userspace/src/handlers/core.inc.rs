@@ -3700,6 +3700,15 @@ pub(crate) fn may_open_inode(
         // `inode_permission`: "Nobody gets write access to an immutable file",
         // before its mode. What the mode allows is refused later
         // ([`inode_flags_refuse_open`]).
+        None if ops.setattr_forced() => {
+            // Without default_permissions the server decides at FUSE_OPEN;
+            // only immutable-write is refused here (fuse_permission).
+            if may_write && ops.inode_flags() & narf_filesystem::FS_IMMUTABLE_FL != 0 {
+                Err(EPERM)
+            } else {
+                Ok(())
+            }
+        }
         None => {
             update_permission(ops)?;
             mode_permits_open(task, ops, want_r, may_write).map_err(|errno| {

@@ -1455,11 +1455,20 @@ pub(crate) async fn write_and_note(
     offset: u64,
     bytes: Vec<u8>,
 ) -> (Result<usize, FsError>, Vec<u8>) {
+    write_and_note_with_options(ops, offset, bytes, narf_filesystem::WriteOptions::default()).await
+}
+
+pub(crate) async fn write_and_note_with_options(
+    ops: Arc<dyn FileOps>,
+    offset: u64,
+    bytes: Vec<u8>,
+    options: narf_filesystem::WriteOptions,
+) -> (Result<usize, FsError>, Vec<u8>) {
     // A pipe, socket or anon-inode file has no pages to keep in step with:
     // Linux reaches `generic_perform_write` only through a file's
     // `address_space`, and `eventfd_write` or `sock_write_iter` never does.
     if !super::holds_file_pages(ops.as_ref()) {
-        let result = ops.write(offset, &bytes).await;
+        let result = ops.write_with_options(offset, &bytes, options).await;
         return (result, bytes);
     }
     let entry = entry_identity(ops.as_ref())
@@ -1484,7 +1493,7 @@ pub(crate) async fn write_and_note(
     } else {
         write_stamp()
     };
-    let result = ops.write(offset, &bytes).await;
+    let result = ops.write_with_options(offset, &bytes, options).await;
     if let Ok(written) = result {
         if written != 0 && written <= bytes.len() {
             super::note_file_written(&ops, offset, &bytes[..written], stamp);

@@ -4637,14 +4637,9 @@ kernel_test_in!(
 
 /// Whoever `allow_other` admits, a file of the mount is opened as its mode
 /// allows, and access(2) says the same.
-fn smoke_abi_fsx_fuse_files_go_by_their_mode() -> TestResult {
+fn smoke_abi_fsx_fuse_server_decides_without_default_permissions() -> TestResult {
     use crate::handlers::may_open_inode;
-    use narf_filesystem::fuse::{pod_from_bytes, FuseInHeader};
     use narf_filesystem::fuse_conn::{DevFuse, FuseConnection};
-
-    const FUSE_INIT: u32 = 26;
-    const AT_EMPTY_PATH: u64 = 0x1000;
-    const W_OK: u64 = 2;
 
     fn run(conn: &FuseConnection) -> Result<(), &'static str> {
         let dir = crate::handlers::current_resolve_absolute("/abi-fuse-files", |_, root, _| {
@@ -4661,36 +4656,12 @@ fn smoke_abi_fsx_fuse_files_go_by_their_mode() -> TestResult {
         if may_open_inode(FAKE_TASK, &*shared, true, false).is_err() {
             return Err("another user may not read a file with mode 0644");
         }
-        if may_open_inode(FAKE_TASK, &*shared, false, true) != Err(-EACCES) {
-            return Err("another user may write to a file with mode 0644");
+        if may_open_inode(FAKE_TASK, &*shared, false, true).is_err() {
+            return Err("mode 0644 refused a write the server might allow");
         }
-        if may_open_inode(FAKE_TASK, &*private, true, false) != Err(-EACCES) {
-            return Err("another user may read a file with mode 0600");
+        if may_open_inode(FAKE_TASK, &*private, true, false).is_err() {
+            return Err("mode 0600 refused a read the server might allow");
         }
-        let fd = crate::fd::install(
-            FAKE_TASK,
-            crate::fd::FdEntry {
-                ops: alloc::sync::Arc::clone(&shared),
-                offset: 0,
-                flags: 0,
-                status_flags: 0,
-            },
-        )
-        .ok_or("could not install the file")?;
-        let empty = c"".as_ptr() as u64;
-        let args = a3(u64::from(fd), empty, W_OK, AT_EMPTY_PATH);
-        if call(Syscall::Faccessat2.raw(), args) != Some(EACCES) {
-            return Err("access(W_OK) by another user is not EACCES for a file with mode 0644");
-        }
-        while let Some(request) = conn.dequeue_request() {
-            let header: FuseInHeader =
-                pod_from_bytes(&request).ok_or("the server got a malformed request")?;
-            // The mount's own FUSE_INIT is sent in the background.
-            if header.opcode != FUSE_INIT {
-                return Err("the server was asked about what the mode forbids");
-            }
-        }
-
         crate::handlers::__test_set_all_ids(FAKE_TASK, 1000, 1000);
         if may_open_inode(FAKE_TASK, &*private, true, true).is_err() {
             return Err("the owner may not open a file with mode 0600");
@@ -4713,7 +4684,10 @@ fn smoke_abi_fsx_fuse_files_go_by_their_mode() -> TestResult {
         outcome
     })
 }
-kernel_test_in!("syscall_abi", smoke_abi_fsx_fuse_files_go_by_their_mode);
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_fsx_fuse_server_decides_without_default_permissions
+);
 
 /// With `default_permissions` the VFS needs the server's word on the owner and
 /// the mode of the root. A server that is gone is ENOTCONN, and no refusal.
