@@ -736,9 +736,12 @@ pub fn register_initcalls() {
         // #4165: per-domain slab backing on by default (Daniel
         // most-secure call); `domain_slab=off` opts out, sysfs
         // (/sys/kernel/mm/domain_slab/enabled) toggles at runtime.
-        // Pages are segregated per domain, except USERSPACE_K: system
-        // calls allocate from the shared heap. PKS/MTE keying of slab
-        // pages is the FRAME-close slice, not claimed here.
+        // Pages are segregated per domain and keyed/tagged in the
+        // slab window where a backend is live, except USERSPACE_K:
+        // system calls allocate from the shared heap. Past a driver
+        // quota the global allocator quarantines in the domain's
+        // module-heap window, charged — no shared-heap fallback.
+        // FRAME closure remains the gated slice, not claimed here.
         narf_memory::slab::domain::set_enabled(isolation_default_on(
             narf_boot::cmdline(),
             "domain_slab",
