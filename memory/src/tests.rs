@@ -8048,6 +8048,38 @@ fn smoke_context_sees_a_held_spinlock() -> TestResult {
 }
 kernel_test_in!("memory/context", smoke_context_sees_a_held_spinlock);
 
+/// A plain spinlock leaves IRQs enabled, so the mask bit cannot reveal
+/// it; the per-CPU plain-lock count must. Inline reclaim entered under
+/// one could take a lock the holder owns, so `may_hold_spinlock` and
+/// the reclaim gate must both see it.
+fn smoke_context_sees_a_held_plain_spinlock() -> TestResult {
+    use crate::context::{inline_reclaim_unsafe, may_hold_spinlock};
+    use narf_lib::sync::{plain_spinlocks_held, IrqsEnabled, SpinLock, TicketSpinLock};
+
+    let before = plain_spinlocks_held();
+    let more = |locks: u32| before.map(|held| held + locks);
+    let lock = SpinLock::new(());
+    let ticket_lock = TicketSpinLock::new(());
+    let guard = lock.lock(IrqsEnabled);
+    let ticket_guard = ticket_lock.lock(IrqsEnabled);
+    if plain_spinlocks_held() != more(2) {
+        return TestResult::Fail("held plain spinlocks were not counted");
+    }
+    if !may_hold_spinlock() || !inline_reclaim_unsafe() {
+        return TestResult::Fail("reclaim gate does not see a held plain spinlock");
+    }
+    if lock.try_lock(IrqsEnabled).is_some() || plain_spinlocks_held() != more(2) {
+        return TestResult::Fail("a refused plain try_lock counted as a lock");
+    }
+    drop(guard);
+    drop(ticket_guard);
+    if plain_spinlocks_held() != before {
+        return TestResult::Fail("a plain lock let go is still counted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("memory/context", smoke_context_sees_a_held_plain_spinlock);
+
 fn smoke_context_enter_exit_round_trip() -> TestResult {
     // enter_irq increments, in_irq becomes true, is_sleepable
     // becomes false, exit_irq restores. The depth counter

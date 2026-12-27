@@ -17,7 +17,7 @@ use core::cell::UnsafeCell;
 use core::fmt;
 use core::hint::spin_loop;
 use core::ops::{Deref, DerefMut};
-#[cfg(all(not(test), target_os = "none", target_arch = "aarch64"))]
+#[cfg(all(not(test), target_os = "none"))]
 use core::sync::atomic::AtomicU32;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
@@ -236,6 +236,7 @@ impl<T: ?Sized> SpinLock<T> {
         wait.end();
         SpinLockGuard {
             lock: self,
+            held: HeldPlainLock::take(),
             _irq: IrqsEnabled,
         }
     }
@@ -265,6 +266,7 @@ impl<T: ?Sized> SpinLock<T> {
             .ok()
             .map(|_| SpinLockGuard {
                 lock: self,
+                held: HeldPlainLock::take(),
                 _irq: IrqsEnabled,
             })
     }
@@ -276,6 +278,7 @@ impl<T: ?Sized> SpinLock<T> {
 /// helper — compile error).
 pub struct SpinLockGuard<'a, T: ?Sized, I: IrqState> {
     lock: &'a SpinLock<T>,
+    held: HeldPlainLock,
     _irq: I,
 }
 
@@ -309,6 +312,7 @@ impl<T: ?Sized, I: IrqState> Drop for SpinLockGuard<'_, T, I> {
     #[inline]
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::Release);
+        self.held.release();
     }
 }
 
@@ -526,6 +530,59 @@ impl<T: ?Sized> Drop for IrqSafeSpinLockGuard<'_, T> {
     }
 }
 
+/// How many plain (IRQ-enabled) spinlocks each CPU holds. Unlike the
+/// IRQ-safe locks, a plain `SpinLock`/`TicketSpinLock` leaves IRQs
+/// enabled, so the IRQ-mask bit cannot reveal that one is held — yet a
+/// holder is exactly as unable to sleep, or to run inline reclaim that
+/// may take a lock the holder already owns, as an IRQ-safe holder.
+/// Counted on both architectures (plain locks are not on the
+/// allocation hot path the way IRQ-safe locks are, so the per-CPU
+/// counter write is affordable here). The guard records its CPU:
+/// guards are `!Send` and unlocking must happen on the CPU that
+/// locked, so take and release count on the same cell.
+#[cfg(all(not(test), target_os = "none"))]
+static PLAIN_LOCKS_HELD: [HeldCount; crate::percpu::MAX_CPUS] =
+    [const { HeldCount(AtomicU32::new(0)) }; crate::percpu::MAX_CPUS];
+
+/// A plain-lock guard's part in its CPU's held count.
+struct HeldPlainLock {
+    #[cfg(all(not(test), target_os = "none"))]
+    cpu: usize,
+}
+
+impl HeldPlainLock {
+    #[inline(always)]
+    fn take() -> Self {
+        #[cfg(all(not(test), target_os = "none"))]
+        {
+            let cpu = crate::percpu::current_cpu();
+            PLAIN_LOCKS_HELD[cpu].0.fetch_add(1, Ordering::Relaxed);
+            Self { cpu }
+        }
+        #[cfg(not(all(not(test), target_os = "none")))]
+        Self {}
+    }
+
+    #[inline(always)]
+    fn release(&self) {
+        #[cfg(all(not(test), target_os = "none"))]
+        PLAIN_LOCKS_HELD[self.cpu].0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// How many plain [`SpinLock`]s and [`TicketSpinLock`]s this CPU
+/// holds, or `None` where that is not counted (host builds).
+#[inline]
+pub fn plain_spinlocks_held() -> Option<u32> {
+    #[cfg(all(not(test), target_os = "none"))]
+    {
+        let cpu = crate::percpu::current_cpu();
+        Some(PLAIN_LOCKS_HELD[cpu].0.load(Ordering::Relaxed))
+    }
+    #[cfg(not(all(not(test), target_os = "none")))]
+    None
+}
+
 /// How many locks that disable IRQs each CPU holds. Counted on aarch64 alone: a
 /// system call runs there with IRQs off from its entry on, so that the flag does
 /// not tell a caller that holds a lock from one that may sleep.
@@ -534,7 +591,7 @@ static IRQ_LOCKS_HELD: [HeldCount; crate::percpu::MAX_CPUS] =
     [const { HeldCount(AtomicU32::new(0)) }; crate::percpu::MAX_CPUS];
 
 /// A cache line of its own, since every lock of its CPU writes it.
-#[cfg(all(not(test), target_os = "none", target_arch = "aarch64"))]
+#[cfg(all(not(test), target_os = "none"))]
 #[repr(align(64))]
 struct HeldCount(AtomicU32);
 
@@ -826,6 +883,7 @@ impl<T: ?Sized> TicketSpinLock<T> {
         self.wait_for_ticket(ticket);
         TicketSpinLockGuard {
             lock: self,
+            held: HeldPlainLock::take(),
             _irq: IrqsEnabled,
         }
     }
@@ -836,6 +894,7 @@ impl<T: ?Sized> TicketSpinLock<T> {
     pub fn try_lock(&self, _: IrqsEnabled) -> Option<TicketSpinLockGuard<'_, T, IrqsEnabled>> {
         self.try_take_ticket().then(|| TicketSpinLockGuard {
             lock: self,
+            held: HeldPlainLock::take(),
             _irq: IrqsEnabled,
         })
     }
@@ -846,6 +905,7 @@ impl<T: ?Sized> TicketSpinLock<T> {
 /// as [`SpinLockGuard`] does.
 pub struct TicketSpinLockGuard<'a, T: ?Sized, I: IrqState> {
     lock: &'a TicketSpinLock<T>,
+    held: HeldPlainLock,
     _irq: I,
 }
 
@@ -880,6 +940,7 @@ impl<T: ?Sized, I: IrqState> Drop for TicketSpinLockGuard<'_, T, I> {
     #[inline]
     fn drop(&mut self) {
         self.lock.release_ticket();
+        self.held.release();
     }
 }
 
