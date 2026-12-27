@@ -31,6 +31,10 @@ use crate::{FsError, POLL_IN};
 /// or the end of the connection came in, and does not wait for anything.
 pub(super) type BackgroundEnd = Box<dyn FnOnce(Result<Vec<u8>, i32>) + Send>;
 
+/// Answer slots of the parallel requests in flight, in request order: `None`
+/// until that request's answer (or error) has come in.
+type ReplySlots = Arc<IrqSafeSpinLock<Vec<Option<Result<Vec<u8>, FsError>>>>>;
+
 /// A request that nobody waits for in a [`super::ReplyFuture`].
 pub(super) struct Background {
     /// [`answer_sizes`] of the request.
@@ -286,12 +290,11 @@ impl FuseConnection {
         bodies: Vec<Vec<u8>>,
     ) -> Vec<Result<Vec<u8>, FsError>> {
         self.admit().await.ok();
-        let slots: Arc<IrqSafeSpinLock<Vec<Option<Result<Vec<u8>, FsError>>>>> =
-            Arc::new(IrqSafeSpinLock::new(
-                core::iter::repeat_with(|| None)
-                    .take(bodies.len())
-                    .collect(),
-            ));
+        let slots: ReplySlots = Arc::new(IrqSafeSpinLock::new(
+            core::iter::repeat_with(|| None)
+                .take(bodies.len())
+                .collect(),
+        ));
         for (index, body) in bodies.into_iter().enumerate() {
             let slots = Arc::clone(&slots);
             let conn = Arc::clone(self);
