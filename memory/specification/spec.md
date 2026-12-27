@@ -2366,6 +2366,18 @@ pub fn slab::domain::has_own_slab(domain: DomainId) -> bool;
 pub fn slab::domain::alloc_in_domain(layout: Layout, domain: DomainId)
     -> Result<NonNull<u8>, SlabError>;
 pub fn slab::domain::owner(ptr: NonNull<u8>) -> Option<(DomainId, usize)>;
+/// Shared (FRAME-keyed) allocation for kernel-global objects that
+/// foreign domains lock or dereference (per-CPU timer/hrtimer bases,
+/// workqueue pools/workqueues): served from the bootstrap bump arena
+/// before slab promotion and the shared slab after it, whatever
+/// domain is current, charging no domain quota and never falling
+/// back to a domain window. A global-allocator allocation of such an
+/// object inside a domain scope lands in that domain's keyed window
+/// and faults for every other domain. `SharedAlloc` is the same seam
+/// as an `Allocator` for buffers inside those objects.
+pub fn alloc_shared(layout: Layout) -> *mut u8;
+pub unsafe fn dealloc_shared(ptr: *mut u8, layout: Layout);
+pub struct SharedAlloc; // impl Allocator
 /// Hard per-domain cap on live usage and footprint (0 = unlimited) and
 /// soft reclaim watermark (0 = disabled; must not exceed a nonzero
 /// limit). Root-writable via `/sys/kernel/mm/domain_slab/domain<N>/`

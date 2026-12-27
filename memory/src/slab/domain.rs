@@ -157,7 +157,9 @@ const fn slab_window_base(domain: DomainId) -> u64 {
 }
 
 /// Whether `addr` (tagged or not) names a page of the slab window.
-pub(crate) fn in_slab_window(addr: usize) -> bool {
+/// Public so owners of kernel-global objects can assert in smokes
+/// that a shared allocation did not land in a domain window.
+pub fn in_slab_window(addr: usize) -> bool {
     let a = crate::domain_heap::canonical(addr as u64);
     (SLAB_BASE..SLAB_BASE + (N_DOMAINS as u64) * SLAB_STRIDE).contains(&a)
 }

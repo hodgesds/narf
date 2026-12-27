@@ -393,18 +393,23 @@ pub fn timers_prepare_cpu(cpu: usize) {
     // zeroed `WheelInner` (empty pending map and bucket vectors).
     // The writes below set every field whose initial value is
     // non-zero before the allocation is published.
-    // (`Box::new_zeroed` needs the unstable `new_zeroed_alloc`
-    // feature, so zero the uninitialised allocation by hand.)
-    let mut boxed = Box::<CpuTimerBases>::new_uninit();
-    // SAFETY: `boxed` is a fresh, uniquely owned allocation of
-    // exactly one `CpuTimerBases`; zeroing it yields the valid
+    // The allocation is SHARED (FRAME-keyed), never the global
+    // allocator: `timers_prepare_cpu` can run inside a domain scope
+    // (the KEYS crypto scope was the main #PF 0x23), and a base in
+    // that domain's keyed slab window faults for every foreign
+    // domain that locks it. See `narf_memory::alloc_shared`.
+    let layout = core::alloc::Layout::new::<CpuTimerBases>();
+    let raw = narf_memory::alloc_shared(layout);
+    assert!(!raw.is_null(), "timer bases allocation failed");
+    let boxed = raw.cast::<CpuTimerBases>();
+    // SAFETY: `boxed` is a fresh, uniquely owned shared allocation
+    // of exactly one `CpuTimerBases`; zeroing it yields the valid
     // value described above.
-    let mut boxed = unsafe {
-        ptr::write_bytes(boxed.as_mut_ptr(), 0, 1);
-        boxed.assume_init()
-    };
+    unsafe { ptr::write_bytes(boxed, 0, 1) };
+    // SAFETY: unpublished and uniquely owned until the CAS below.
+    let boxed_ref = unsafe { &mut *boxed };
     for (i, index) in [BASE_LOCAL, BASE_GLOBAL, BASE_DEF].into_iter().enumerate() {
-        let base = &mut boxed.bases[i];
+        let base = &mut boxed_ref.bases[i];
         base.cpu = cpu as u32;
         base.index = index;
         base.next_expiry.store(u64::MAX, Ordering::Relaxed);
@@ -415,14 +420,26 @@ pub fn timers_prepare_cpu(cpu: usize) {
         inner.clk = clk;
         inner.next_expiry = clk + NEXT_TIMER_MAX_DELTA;
     }
-    let fresh = Box::into_raw(boxed);
     if CPU_TIMER_BASES[cpu]
-        .compare_exchange(ptr::null_mut(), fresh, Ordering::AcqRel, Ordering::Acquire)
+        .compare_exchange(ptr::null_mut(), boxed, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
-        // SAFETY: never published; still ours.
-        drop(unsafe { Box::from_raw(fresh) });
+        // SAFETY: never published; still ours. Drop in place, then
+        // return the block to the shared heap it came from.
+        unsafe {
+            ptr::drop_in_place(boxed);
+            narf_memory::dealloc_shared(boxed.cast::<u8>(), layout);
+        }
     }
+}
+
+/// Address of `cpu`'s published bases, 0 when unprepared (tests:
+/// a shared base must not sit in a domain slab window).
+#[doc(hidden)]
+pub fn __cpu_timer_bases_addr_for_test(cpu: usize) -> usize {
+    CPU_TIMER_BASES
+        .get(cpu)
+        .map_or(0, |p| p.load(Ordering::Acquire) as usize)
 }
 
 #[inline]

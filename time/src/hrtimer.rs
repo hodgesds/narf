@@ -450,14 +450,35 @@ pub fn hrtimers_prepare_cpu(cpu: usize) {
     if cpu >= MAX_CPUS || !CPU_BASES[cpu].load(Ordering::Acquire).is_null() {
         return;
     }
-    let fresh = Box::into_raw(Box::new(HrTimerCpuBase::new(cpu as u32)));
+    // Shared (FRAME-keyed) allocation, never the global allocator:
+    // a base allocated inside a domain scope would land in that
+    // domain's keyed slab window and fault for foreign domains
+    // locking it. See `narf_memory::alloc_shared`.
+    let layout = core::alloc::Layout::new::<HrTimerCpuBase>();
+    let raw = narf_memory::alloc_shared(layout);
+    assert!(!raw.is_null(), "hrtimer base allocation failed");
+    let fresh = raw.cast::<HrTimerCpuBase>();
+    // SAFETY: fresh, uniquely owned shared allocation of one base.
+    unsafe { ptr::write(fresh, HrTimerCpuBase::new(cpu as u32)) };
     if CPU_BASES[cpu]
         .compare_exchange(ptr::null_mut(), fresh, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
         // SAFETY: `fresh` was never published; we still own it.
-        drop(unsafe { Box::from_raw(fresh) });
+        unsafe {
+            ptr::drop_in_place(fresh);
+            narf_memory::dealloc_shared(fresh.cast::<u8>(), layout);
+        }
     }
+}
+
+/// Address of `cpu`'s published base, 0 when unprepared (tests:
+/// a shared base must not sit in a domain slab window).
+#[doc(hidden)]
+pub fn __cpu_hrtimer_base_addr_for_test(cpu: usize) -> usize {
+    CPU_BASES
+        .get(cpu)
+        .map_or(0, |p| p.load(Ordering::Acquire) as usize)
 }
 
 /// Base of `cpu`, if it has been prepared.
