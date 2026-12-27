@@ -238,8 +238,26 @@ common_trap:
 
     /* Read CR4 from its cached copy (write_cr4 maintains it): a live
      * `mov rax, cr4` VMEXITs under KVM/SVM on every trap, and this only needs
-     * the boot-stable PKS(24)/PCIDE(17) bits. */
+     * the PKS(24)/PCIDE(17) bits. The cache is PER-CPU: an AP mirrors
+     * PKS/PCIDE during bring-up after its IDT is live, and a CPU whose
+     * CPUID masks PCID never sets it, so a global cache would either
+     * RDMSR IA32_PKRS with CR4.PKS=0 (#GP in this prefix, recursively)
+     * or skip neutralisation on a CPU that has PKS. Index by TSC_AUX
+     * (RDTSCP) once frame has published that RDTSCP exists and TSC_AUX
+     * is programmed (before any AP loads this IDT); before that this
+     * is BSP-only early boot and the scalar cache is this CPU's own.
+     * RAX/RCX/RDX are already pushed above. */
+    cmp qword ptr [rip + NARF_X86_NMI_GS_READY], 0
+    je .Lcr4_cache_scalar
+    rdtscp                             /* ecx = TSC_AUX; zero-extends */
+    cmp rcx, qword ptr [rip + NARF_X86_PER_CPU_CR4_LEN]
+    jae .Lcr4_cache_scalar
+    lea rax, [rip + NARF_X86_PER_CPU_CR4]
+    mov rax, qword ptr [rax + rcx * 8]
+    jmp .Lcr4_cache_done
+.Lcr4_cache_scalar:
     mov rax, qword ptr [rip + NARF_X86_CACHED_CR4]
+.Lcr4_cache_done:
     bt rax, 24                         /* CR4.PKS */
     jc .Ldomain_enter_pks
     bt rax, 17                         /* CR4.PCIDE */

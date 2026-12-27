@@ -194,12 +194,31 @@ pub unsafe extern "C" fn kernel_switch(out: *mut KernelContext, incoming: *const
         "pushfq",
         "pop r11",
         "cli",
+        // Stash the return PC BEFORE neutralising rights: the outgoing
+        // stack may be domain-keyed (a nested poll's executor is the
+        // outer task, on its USERSPACE_K stack), and neutral FRAME+TCB
+        // rights deny that key, so reading [rsp] after the WRMSR below
+        // would fault on the very stack being switched away from. The
+        // saved RSP itself is arithmetic (`lea`) and needs no access.
+        "mov r10, [rsp]",
         // Capture task-local domain rights and enter neutral FRAME state before
         // writing `out`. This ordering lets a confined task yield safely even
-        // when its current rights deny scheduler/arch storage. CR4.PKS/PCIDE
-        // are boot-stable; use the maintained cache because a live CR4 read
-        // exits under KVM/SVM.
+        // when its current rights deny scheduler/arch storage. Use the
+        // maintained per-CPU CR4 cache (indexed by TSC_AUX, as in
+        // trap_entry.S) because a live CR4 read exits under KVM/SVM and
+        // the PKS/PCIDE bits are not identical on every CPU during AP
+        // bring-up. Clobbers rax/rcx/rdx only.
+        "cmp qword ptr [rip + NARF_X86_NMI_GS_READY], 0",
+        "je 71f",
+        "rdtscp",
+        "cmp rcx, qword ptr [rip + NARF_X86_PER_CPU_CR4_LEN]",
+        "jae 71f",
+        "lea rax, [rip + NARF_X86_PER_CPU_CR4]",
+        "mov rax, qword ptr [rax + rcx * 8]",
+        "jmp 72f",
+        "71:",
         "mov rax, qword ptr [rip + NARF_X86_CACHED_CR4]",
+        "72:",
         "bt rax, 24",
         "jc 3f",
         "bt rax, 17",
@@ -218,9 +237,10 @@ pub unsafe extern "C" fn kernel_switch(out: *mut KernelContext, incoming: *const
         // 1..=16; a larger tag is a process tag), because doing so strips the
         // user half that the handler still needs. Preserve that root across
         // the context save for the same reason: kind 0, no restore, no swap.
-        "mov r10, r9",
-        "and r10, 0xFFF",
-        "cmp r10, 16",
+        // rax, not r10: r10 holds the stashed return PC.
+        "mov rax, r9",
+        "and rax, 0xFFF",
+        "cmp rax, 16",
         "ja 5f",
         "bts r8, 63",
         "mov cr3, r8",
@@ -261,11 +281,11 @@ pub unsafe extern "C" fn kernel_switch(out: *mut KernelContext, incoming: *const
         // above our current rsp which holds the return-PC).
         "lea rax, [rsp + 8]",
         "mov [rdi + 48], rax",
-        // Save the caller's return-PC as `rip`. When something else
+        // Save the caller's return-PC as `rip` (stashed in r10 before
+        // rights were neutralised; see above). When something else
         // later switches back to us, the restore-jump below uses
         // this as the target.
-        "mov rax, [rsp]",
-        "mov [rdi + 56], rax",
+        "mov [rdi + 56], r10",
         // Save current RFLAGS. Only the IF bit is functionally
         // restored on the load side; other bits are caller-saved
         // per SysV. Critical for the preempt-from-trap path where
@@ -308,6 +328,28 @@ pub unsafe extern "C" fn kernel_switch(out: *mut KernelContext, incoming: *const
         "je 8f",
         "jmp 9f",
         "7:",
+        // Only write IA32_PKRS when CR4.PKS is live on THIS CPU (per-CPU
+        // cache, as on the save side): a context seeded before PKS was
+        // armed, or saved on a PKS CPU and resumed where the bit is
+        // not yet mirrored, must not #GP here. rdx holds the incoming
+        // RFLAGS; stash it in r10 across the RDTSCP sequence, which
+        // clobbers rax/rcx/rdx. No stack is touched: rsp already names
+        // the incoming stack, whose key neutral rights may deny.
+        "mov r10, rdx",
+        "cmp qword ptr [rip + NARF_X86_NMI_GS_READY], 0",
+        "je 71f",
+        "rdtscp",
+        "cmp rcx, qword ptr [rip + NARF_X86_PER_CPU_CR4_LEN]",
+        "jae 71f",
+        "lea rax, [rip + NARF_X86_PER_CPU_CR4]",
+        "mov rax, qword ptr [rax + rcx * 8]",
+        "jmp 72f",
+        "71:",
+        "mov rax, qword ptr [rip + NARF_X86_CACHED_CR4]",
+        "72:",
+        "mov rdx, r10",
+        "bt rax, 24",
+        "jnc 9f",
         "mov rax, r8",
         "mov r10, rdx",
         "shr rdx, 32",
@@ -316,6 +358,26 @@ pub unsafe extern "C" fn kernel_switch(out: *mut KernelContext, incoming: *const
         "mov rdx, r10",
         "jmp 9f",
         "8:",
+        // Same guard for the PCID restore: a CR3 write with the
+        // NOFLUSH bit #GPs where CR4.PCIDE is clear (a CPU whose CPUID
+        // masks PCID, resumed onto after saving on a PCIDE CPU).
+        // Skipping leaves the current root live; its kernel half is
+        // shared, so the incoming stack stays reachable.
+        "mov r10, rdx",
+        "cmp qword ptr [rip + NARF_X86_NMI_GS_READY], 0",
+        "je 71f",
+        "rdtscp",
+        "cmp rcx, qword ptr [rip + NARF_X86_PER_CPU_CR4_LEN]",
+        "jae 71f",
+        "lea rax, [rip + NARF_X86_PER_CPU_CR4]",
+        "mov rax, qword ptr [rax + rcx * 8]",
+        "jmp 72f",
+        "71:",
+        "mov rax, qword ptr [rip + NARF_X86_CACHED_CR4]",
+        "72:",
+        "mov rdx, r10",
+        "bt rax, 17",
+        "jnc 9f",
         "bts r8, 63",
         "mov cr3, r8",
         "9:",

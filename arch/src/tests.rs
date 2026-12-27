@@ -9301,7 +9301,7 @@ fn smoke_s3_resume_context_offsets_match_trampoline() -> TestResult {
     // consumes `ctx_offset::*` as `const` operands, so it cannot
     // disagree with the struct — but a field reorder would move all
     // of them together and invalidate the documented layout).
-    let want: [(usize, usize, &'static str); 11] = [
+    let want: [(usize, usize, &'static str); 12] = [
         (ctx_offset::CR0, 0, "ResumeContext.cr0 moved off +0"),
         (ctx_offset::CR3, 8, "ResumeContext.cr3 moved off +8"),
         (ctx_offset::CR4, 16, "ResumeContext.cr4 moved off +16"),
@@ -9329,6 +9329,7 @@ fn smoke_s3_resume_context_offsets_match_trampoline() -> TestResult {
         (ctx_offset::RSP, 64, "ResumeContext.rsp moved off +64"),
         (ctx_offset::EFER, 72, "ResumeContext.efer moved off +72"),
         (ctx_offset::XCR0, 104, "ResumeContext.xcr0 moved off +104"),
+        (ctx_offset::PKRS, 112, "ResumeContext.pkrs moved off +112"),
     ];
     for (got, expect, msg) in want {
         if got != expect {

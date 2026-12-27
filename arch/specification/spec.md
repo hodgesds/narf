@@ -146,6 +146,16 @@ pub trait DomainPrimitive {
     /// performance-equivalent.
     unsafe fn set_rights(domain: u8, rights: Self::Rights);
 
+    /// FRAME-open scope: `frame` + FRAME_TCB + `target` reachable,
+    /// plus — on PKS — the protection key of the kernel stack the
+    /// caller is running on. Scope entry is routinely reached from
+    /// a third domain's stack (a USERSPACE_K syscall stack entering
+    /// KEYS, a driver task entering a module/BPF scope); a scope
+    /// that denied its own stack would fault on its first push.
+    /// This is the same stack-key invariant trap entry (union of
+    /// interrupted rights), syscall entry (stack-domain admission)
+    /// and `kernel_switch` (return PC stashed before neutralising)
+    /// maintain: live rights always allow the current stack's key.
     unsafe fn enter_domain(frame: u8, target: u8) -> Self::SavedState;
     unsafe fn exit_domain(saved: Self::SavedState);
 

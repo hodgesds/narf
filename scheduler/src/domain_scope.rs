@@ -48,6 +48,11 @@ pub struct BuiltinDomainScope {
     /// entered from LED work already in its domain).
     previous: Option<u8>,
     saved: Option<<narf_arch::Domain as narf_arch::DomainPrimitive>::SavedState>,
+    /// FRAME-closed entry only: the transition rights
+    /// (FRAME+TCB+domain+stack) installed before the trap-stack swap
+    /// and restored after the matching restore on drop, so no trap
+    /// in either swap window lands on a stack the live rights deny.
+    transition: Option<<narf_arch::Domain as narf_arch::DomainPrimitive>::SavedState>,
     trap_stacks: Option<([u64; 6], [u64; 6])>,
     #[cfg(target_arch = "aarch64")]
     tco: Option<bool>,
@@ -95,6 +100,7 @@ impl BuiltinDomainScope {
             return Self {
                 previous: None,
                 saved: None,
+                transition: None,
                 trap_stacks: None,
                 #[cfg(target_arch = "aarch64")]
                 tco: None,
@@ -133,6 +139,7 @@ impl BuiltinDomainScope {
         Self {
             previous: Some(previous),
             saved,
+            transition: None,
             trap_stacks: None,
             #[cfg(target_arch = "aarch64")]
             tco,
@@ -191,6 +198,7 @@ impl BuiltinDomainScope {
                 Self {
                     previous: None,
                     saved: None,
+                    transition: None,
                     trap_stacks: None,
                     #[cfg(target_arch = "aarch64")]
                     tco: None,
@@ -200,22 +208,40 @@ impl BuiltinDomainScope {
                 FrameCloseDecision::BackendCannotClose,
             );
         }
+        // Widen to transition rights (FRAME+TCB+domain+stack key)
+        // BEFORE swapping the trap stacks: a trap in the swap window
+        // lands on a domain-keyed IST/rsp0 stack, and the CPU pushes
+        // its frame with the interrupted rights, which the outer
+        // scope may not grant the domain at all. The transition
+        // rights allow both the displaced (FRAME/TCB) and the domain
+        // stacks, and keep the TSS writable for the swap itself.
+        // SAFETY: preemption pinned above; exited in Drop after the
+        // matching trap-stack restore, or below on refusal.
+        let transition = unsafe { narf_arch::Domain::enter_irq_scope(domain.raw()) };
         // Swap TSS IST/rsp0 to domain-keyed trap stacks while TCB
         // is still writable; no hook/stacks = cannot close.
         let Some(trap_stacks) = trap_swap(domain.raw()) else {
+            if let Some(transition) = transition {
+                // SAFETY: matching entry above, same CPU pinned.
+                unsafe { narf_arch::Domain::exit_domain(transition) };
+            }
+            drop(preempt);
             return (Self::enter(domain), FrameCloseDecision::BackendCannotClose);
         };
         let previous = crate::enter_domain_scope(domain.raw());
         #[cfg(target_arch = "aarch64")]
         let tco = None;
         // SAFETY: caller asserted the gate record (see above);
-        // preemption pinned until Drop restores rights.
+        // preemption pinned until Drop restores rights. This saves
+        // the transition rights; Drop restores them, restores the
+        // trap stacks under them, then exits the transition.
         let saved = unsafe { narf_arch::Domain::enter_domain_only(domain.raw()) };
         match saved {
             Some(saved) => (
                 Self {
                     previous: Some(previous),
                     saved: Some(saved),
+                    transition,
                     trap_stacks: Some(trap_stacks),
                     #[cfg(target_arch = "aarch64")]
                     tco,
@@ -226,6 +252,10 @@ impl BuiltinDomainScope {
             ),
             None => {
                 trap_restore(trap_stacks.0, trap_stacks.1);
+                if let Some(transition) = transition {
+                    // SAFETY: matching entry above, same CPU pinned.
+                    unsafe { narf_arch::Domain::exit_domain(transition) };
+                }
                 crate::exit_domain_scope(previous);
                 drop(preempt);
                 (Self::enter(domain), FrameCloseDecision::BackendCannotClose)
@@ -322,7 +352,19 @@ impl Drop for BuiltinDomainScope {
             unsafe { narf_arch::Domain::exit_domain(saved) };
         }
         if let Some((saved_tops, swapped_tops)) = self.trap_stacks {
+            // Still under the transition rights restored above
+            // (FRAME+TCB+domain+stack): a trap in this window lands
+            // on either the domain or the displaced trap stacks,
+            // both of which those rights allow. Restoring the outer
+            // rights first would deny the domain stacks still
+            // installed in the TSS.
             trap_restore(saved_tops, swapped_tops);
+        }
+        if let Some(transition) = self.transition {
+            // SAFETY: matching entry in enter_gated, still pinned;
+            // the trap stacks are restored, so the outer rights the
+            // transition saved are safe to reinstall.
+            unsafe { narf_arch::Domain::exit_domain(transition) };
         }
         #[cfg(target_arch = "aarch64")]
         if let Some(tco) = self.tco {

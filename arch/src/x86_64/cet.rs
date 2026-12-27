@@ -75,13 +75,11 @@ fn read_cr4() -> u64 {
 
 #[inline]
 unsafe fn write_cr4(v: u64) {
-    // SAFETY: caller-asserted CPL=0; writing CR4 is architecturally
-    // legal but careful: enabling reserved bits faults. We only
-    // OR in CR4_CET so this is benign.
-    // SAFETY: Valid memory or trusted environment
-    unsafe {
-        core::arch::asm!("mov cr4, {}", in(reg) v, options(nomem, nostack));
-    }
+    // Route through cr::write_cr4 so the per-CPU CR4 cache the entry
+    // assembly tests for CR4.PKS/PCIDE stays in step with the register;
+    // a private `mov cr4` here would leave the cache stale.
+    // SAFETY: caller-asserted CPL=0, as before.
+    unsafe { crate::x86_64::cr::write_cr4(v) }
 }
 
 /// Enable CET globally (sets CR4.CET if not already on).

@@ -21,7 +21,7 @@
 //!     other 15 domains' rights.
 
 use core::fmt;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::x86_64::msr::{rdmsr, wrmsr, IA32_PKRS};
 
@@ -260,10 +260,61 @@ pub const fn pkrs_for_trap_entry(saved: u64) -> u64 {
     pkrs
 }
 
+/// Stack-domain lookup installed by frame: maps a stack pointer to
+/// the protection key of the kernel stack containing it, or -1 for
+/// an ordinary FRAME stack / unknown stack. `arch` cannot consult
+/// `memory::kstack` itself (memory depends on arch), so frame
+/// registers the registry lookup once at boot, before any user task
+/// can enter a scope from a domain-keyed stack.
+static STACK_DOMAIN_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the stack-domain lookup (frame boot, once).
+pub fn set_stack_domain_hook(f: fn(u64) -> i32) {
+    STACK_DOMAIN_HOOK.store(f as usize, Ordering::Release);
+}
+
+/// Protection key of the stack this CPU is currently running on, if
+/// it is a domain/TCB-keyed kernel stack.
+fn current_stack_domain() -> Option<u8> {
+    let p = STACK_DOMAIN_HOOK.load(Ordering::Acquire);
+    if p == 0 {
+        return None;
+    }
+    let sp: u64;
+    // SAFETY: reading RSP has no preconditions.
+    unsafe {
+        core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags));
+    }
+    // SAFETY: only set_stack_domain_hook stores a valid fn pointer.
+    let f: fn(u64) -> i32 = unsafe { core::mem::transmute(p) };
+    u8::try_from(f(sp)).ok().filter(|d| *d < 16)
+}
+
+/// PKRS for a domain scope entered from a stack keyed to
+/// `stack_domain`: FRAME-side `kernel_domain`, the target
+/// `driver_domain`, the TCB key, and the caller's own stack key.
+/// The stack key is not optional widening: scope entry is routinely
+/// reached from a third domain's stack (a USERSPACE_K syscall stack
+/// entering the KEYS scope, a driver task entering a module/BPF
+/// scope), and a scope that denies the stack it runs on faults on
+/// its first push — the same invariant trap entry's union and
+/// syscall entry's stack-domain admission already encode. Pure, so
+/// tests pin the encoding.
+#[inline]
+pub const fn pkrs_for_scope(kernel_domain: u8, driver_domain: u8, stack_domain: Option<u8>) -> u64 {
+    let mut mask =
+        (1u16 << (kernel_domain & 0xF)) | (1u16 << (driver_domain & 0xF)) | (1u16 << FRAME_TCB_KEY);
+    if let Some(domain) = stack_domain {
+        mask |= 1u16 << (domain & 0xF);
+    }
+    pkrs_for_keys(mask)
+}
+
 /// Enter a domain scope: save the current PKRS, then write a new
-/// PKRS that DENIES access to every domain except the two passed in
-/// and the TCB key (see [`FRAME_TCB_KEY`]). Returns the saved state
-/// for restoration by `exit_domain`.
+/// PKRS that DENIES access to every domain except the two passed in,
+/// the TCB key (see [`FRAME_TCB_KEY`]) and the key of the stack the
+/// caller is running on ([`pkrs_for_scope`]). Returns the saved
+/// state for restoration by `exit_domain`.
 ///
 /// This is the canonical "I'm about to run driver code / touch driver
 /// memory" call: the kernel's FRAME domain (0) stays reachable so
@@ -282,8 +333,7 @@ pub unsafe fn enter_domain(kernel_domain: u8, driver_domain: u8) -> SavedPkrs {
     debug_assert!(kernel_domain < 16 && driver_domain < 16);
     // SAFETY: CR4.PKS is on.
     let saved = unsafe { rdmsr(IA32_PKRS) };
-    let new_pkrs =
-        pkrs_for_keys((1u16 << kernel_domain) | (1u16 << driver_domain) | (1u16 << FRAME_TCB_KEY));
+    let new_pkrs = pkrs_for_scope(kernel_domain, driver_domain, current_stack_domain());
     // SAFETY: see save.
     unsafe {
         wrmsr(IA32_PKRS, new_pkrs);
@@ -292,13 +342,15 @@ pub unsafe fn enter_domain(kernel_domain: u8, driver_domain: u8) -> SavedPkrs {
 }
 
 /// Enter the IRQ-handler scope for `domain` ([`pkrs_for_irq`]):
-/// save PKRS, then allow FRAME, the TCB key and `domain` only.
+/// save PKRS, then allow FRAME, the TCB key, `domain`, and the key
+/// of the stack the caller runs on (the hardirq stack is TCB-keyed,
+/// so this is a no-op there; a synchronous scope entry from a
+/// domain-keyed task stack keeps its stack, per [`pkrs_for_scope`]).
 /// The matching [`exit_domain`] restores the trap-entry rights, so
 /// handlers chain without leaking each other's domain.
 ///
 /// # Safety
-/// CR4.PKS must be enabled and `domain` in 0..=15. The caller runs
-/// on a FRAME/TCB-keyed stack (the hardirq stack) for the scope.
+/// CR4.PKS must be enabled and `domain` in 0..=15.
 #[inline]
 pub unsafe fn enter_irq_scope(domain: u8) -> SavedPkrs {
     debug_assert!(domain < 16);
@@ -306,7 +358,10 @@ pub unsafe fn enter_irq_scope(domain: u8) -> SavedPkrs {
     let saved = unsafe { rdmsr(IA32_PKRS) };
     // SAFETY: see save.
     unsafe {
-        wrmsr(IA32_PKRS, pkrs_for_irq(domain));
+        wrmsr(
+            IA32_PKRS,
+            pkrs_for_scope(FRAME_KEY, domain, current_stack_domain()),
+        );
     }
     SavedPkrs(saved)
 }
@@ -437,6 +492,21 @@ mod tests {
             || rights(pkrs_for_trap_entry(ro), 10) != DomainRights::DENY_ALL
         {
             return TestResult::Fail("trap entry RO/deny handling is wrong");
+        }
+        // Scope entry from a third domain's stack (USERSPACE_K = 8
+        // entering KEYS = 6) keeps the stack key and nothing else
+        // beyond FRAME + target + TCB; without a stack domain it is
+        // exactly the old FRAME+target+TCB encoding.
+        let scoped = pkrs_for_scope(FRAME_KEY, 6, Some(8));
+        if rights(scoped, FRAME_KEY) != DomainRights::ALLOW_ALL
+            || rights(scoped, 6) != DomainRights::ALLOW_ALL
+            || rights(scoped, 8) != DomainRights::ALLOW_ALL
+            || rights(scoped, FRAME_TCB_KEY) != DomainRights::ALLOW_ALL
+            || rights(scoped, 9) != DomainRights::DENY_ALL
+            || pkrs_for_scope(FRAME_KEY, 6, None) != pkrs_for_irq(6)
+            || pkrs_for_scope(FRAME_KEY, 6, Some(6)) != pkrs_for_irq(6)
+        {
+            return TestResult::Fail("scope entry does not union exactly the stack key");
         }
         TestResult::Pass
     }
