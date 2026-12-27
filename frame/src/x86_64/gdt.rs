@@ -454,7 +454,7 @@ pub fn guard_ist_stacks() {
         tss = core::ptr::addr_of_mut!(TSS);
     }
     for i in 0..IST_COUNT {
-        let Ok(stack) = narf_memory::kstack::KernelStack::alloc(IST_STACK_BYTES) else {
+        let Ok(stack) = super::tcb::alloc_trap_stack(IST_STACK_BYTES) else {
             return; // keep the remaining boot-time stacks
         };
         let base = stack.base();
@@ -486,7 +486,7 @@ pub fn guard_ist_stacks() {
 /// here, the stack still works, it is just unguarded).
 pub fn guard_rsp0_stack() {
     use core::sync::atomic::Ordering;
-    let Ok(stack) = narf_memory::kstack::KernelStack::alloc(KERNEL_RSP0_BYTES) else {
+    let Ok(stack) = super::tcb::alloc_trap_stack(KERNEL_RSP0_BYTES) else {
         return;
     };
     let base = stack.base();
@@ -688,8 +688,34 @@ pub unsafe fn init_ap() -> (u64, u64) {
         // (the block is leaked, so the pointer stays valid).
         segments::register_cpu_gdt(cpu, gdt);
 
+        // Tag the block's pages FRAME_TCB (#4011 S5) now that the
+        // tables are live; the alias walk splits the direct-map
+        // huge leaf and flushes every CPU. This AP runs all-allow
+        // here, and every scope that later touches the tables
+        // allows the TCB key.
+        super::tcb::tag_ap_block(block as u64, core::mem::size_of::<ApCpuBlock>() as u64);
+
         (rsp0_top, irq_top)
     }
+}
+
+/// `(what, base, len)` of the BSP's GDT and TSS, for TCB key
+/// tagging (`super::tcb`). The statics share their pages with
+/// neighbours; tagging keys the page, which every admitted scope
+/// allows today.
+pub fn bsp_table_ranges() -> [(&'static str, u64, u64); 2] {
+    [
+        (
+            "BSP GDT",
+            core::ptr::addr_of!(GDT) as u64,
+            core::mem::size_of::<[u64; GDT_ENTRIES]>() as u64,
+        ),
+        (
+            "BSP TSS",
+            core::ptr::addr_of!(TSS) as u64,
+            core::mem::size_of::<Tss>() as u64,
+        ),
+    ]
 }
 
 /// Linear address of the BSP-built GDT. AP bring-up reads this to

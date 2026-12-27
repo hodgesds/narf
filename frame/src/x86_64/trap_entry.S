@@ -255,8 +255,9 @@ common_trap:
      * mappings, so the handler's first user access (syscall argument copy,
      * TLS, signal frame) #PFs — and the #PF re-enters this same prefix and
      * strips them again, an unbreakable fault loop that hangs the CPU at
-     * 100%. The PKS sibling below neutralises by RELAXING IA32_PKRS to
-     * all-allow, never by changing the address space; match that here and
+     * 100%. The PKS sibling below neutralises by widening IA32_PKRS to
+     * FRAME+TCB plus the interrupted keys, never by changing the
+     * address space; match that here and
      * leave the root alone. Kind stays 0, so the exit path restores nothing. */
     mov rdx, rcx
     and rdx, 0xFFF
@@ -274,7 +275,22 @@ common_trap:
     rdmsr
     mov qword ptr [rsp], rax
     mov qword ptr [rsp + 8], 1
-    xor eax, eax                       /* neutral FRAME: all domains allowed */
+    /* Scoped trap rights, not the old all-allow relax
+     * (pks::pkrs_for_trap_entry, which tests pin to this formula):
+     * FRAME (key 0) and the TCB key (15) read-write, plus every key
+     * the interrupted context could already access; keys it was
+     * denied stay denied. AD bits are the odd bits of PKRS, so a
+     * denied key contributes AD|WD below and an allowed key
+     * contributes nothing. An IRQ/fault landing in a domain scope
+     * therefore runs its frame-side prologue scoped to that domain
+     * instead of all-allow; one landing in FRAME context (saved
+     * PKRS 0) is unchanged. IRQ handlers narrow further to their
+     * declared domain in dispatch (enter_irq_scope). */
+    and eax, 0xAAAAAAAA                 /* AD bits of the saved rights */
+    mov edx, eax
+    shr edx, 1
+    or eax, edx                        /* denied keys: AD|WD */
+    and eax, 0x3FFFFFFC                /* FRAME + TCB keys read-write */
     xor edx, edx
     wrmsr
 .Ldomain_enter_done:

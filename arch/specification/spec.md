@@ -148,6 +148,18 @@ pub trait DomainPrimitive {
 
     unsafe fn enter_domain(frame: u8, target: u8) -> Self::SavedState;
     unsafe fn exit_domain(saved: Self::SavedState);
+
+    /// FRAME-closed scope (#4011 S5): `target` read-write, the
+    /// FRAME_TCB key (15) read-only so the CPU can read the
+    /// IDT/GDT/TSS to deliver a trap, FRAME denied. `None` when
+    /// the backend cannot express closure (PCID, MTE).
+    unsafe fn enter_domain_only(target: u8) -> Option<Self::SavedState>;
+
+    /// IRQ-handler scope: FRAME + FRAME_TCB + `target` reachable,
+    /// every other domain denied. `None` when the backend has no
+    /// per-handler rights state (PCID, MTE); the handler then
+    /// runs with trap-entry rights.
+    unsafe fn enter_irq_scope(target: u8) -> Option<Self::SavedState>;
 }
 
 pub enum DomainBackend { Pks, Mte }

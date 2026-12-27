@@ -274,7 +274,7 @@ pub unsafe fn set_kernel_stack_top(top: u64) {
 /// an IRQ already in flight is not on the stack being replaced.
 pub fn guard_irq_stack() {
     const GUARDED_IRQ_STACK_BYTES: usize = 16 * 1024;
-    match narf_memory::kstack::KernelStack::alloc(GUARDED_IRQ_STACK_BYTES) {
+    match super::tcb::alloc_trap_stack(GUARDED_IRQ_STACK_BYTES) {
         Ok(stack) => {
             let (base, stack_top) = (stack.base(), stack.top());
             let top = stack_top - 8; // Linux top-8 convention, as `init_*`

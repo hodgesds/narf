@@ -403,17 +403,30 @@ pub struct FrameClosePrerequisites {
     pub per_domain_slab: bool,
     /// Domain-keyed stack: the executing stack is not FRAME key 0.
     /// Without this, closing FRAME faults on the first push/call.
+    /// Mechanism landed (`kstack::alloc_in_domain`, domain-declared
+    /// stackful tasks allocate one, and the gated entry verifies
+    /// the executing stack's key); a given domain sets this only
+    /// when its dispatch actually runs on such a stack.
     pub domain_stack: bool,
     /// TCB pages tagged `FRAME_TCB` (key 15) with the direct-map
     /// alias audit done, so "FRAME closed" denies something real
-    /// instead of only denying key 0 while aliases stay open.
+    /// instead of only denying key 0 while aliases stay open. The
+    /// IDT, BSP/AP GDT+TSS blocks and guarded trap stacks are
+    /// tagged on every alias when frame confinement is on; the
+    /// per-CPU GS block, page tables, capability tables and
+    /// registries are not, so this stays false until they are.
     pub frame_tcb_tagged: bool,
     /// A trap survives a FRAME-closed scope: trap entry saves domain
-    /// rights and switches to FRAME before Rust runs, and on PKS the
-    /// IDT, GDT, TSS and trap stacks are on a key the scope leaves
-    /// open. The CPU uses those with the interrupted rights before the
-    /// entry stub's first instruction, so while they are FRAME memory
-    /// an interrupt or fault in the scope triple faults.
+    /// rights and switches to FRAME+TCB (plus the interrupted
+    /// keys) before Rust runs, IRQ handlers run in their declared
+    /// domain scope, and the closed rights leave the TCB key
+    /// read-only so the CPU can read the IDT/GDT/TSS with the
+    /// interrupted rights. What remains: the CPU pushes the trap
+    /// frame before the stub widens rights, so the TSS IST/rsp0
+    /// stacks must be domain-keyed for the scope (swapped in on
+    /// entry), and the whole path must be verified on PKS
+    /// hardware. Until then an interrupt or fault in a closed
+    /// scope can still triple fault, and this stays false.
     pub trap_entry_switch: bool,
     /// A domain fault quarantines the domain instead of panicking
     /// the kernel, for built-in drivers (module containment exists
@@ -422,7 +435,9 @@ pub struct FrameClosePrerequisites {
     /// Every frame entry from the domain (KABI call, callback
     /// return, workqueue dispatch) is a deliberate crossing that
     /// widens and re-narrows; no path runs frame code with domain
-    /// rights still set.
+    /// rights still set. `kernel_abi!` exports cross through the
+    /// widening guard in `modules::kabi`; callback returns and
+    /// workqueue dispatch are not enumerated yet.
     pub abi_crossings_enumerated: bool,
     /// Data crossings use copy/grant/shared-ro types (slice 3) for
     /// this domain, so nothing needs a raw frame pointer.

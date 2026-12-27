@@ -230,6 +230,18 @@ impl crate::DomainPrimitive for Pks {
     }
 
     #[inline]
+    unsafe fn enter_irq_scope(domain: u8) -> Option<Self::SavedState> {
+        if pks::is_active() {
+            // SAFETY: CR4.PKS is on; caller is on the hardirq stack.
+            Some(unsafe { pks::enter_irq_scope(domain) })
+        } else {
+            // PCID fallback: no per-handler rights register; the
+            // handler runs with trap-entry (FRAME clone) rights.
+            None
+        }
+    }
+
+    #[inline]
     unsafe fn exit_domain(saved: Self::SavedState) {
         if pks::is_active() {
             // SAFETY: CR4.PKS is on.

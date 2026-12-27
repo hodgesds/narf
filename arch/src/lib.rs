@@ -207,21 +207,40 @@ pub trait DomainPrimitive {
     /// Same as `restore`.
     unsafe fn exit_domain(saved: Self::SavedState);
 
-    /// Enter a FRAME-closed scope (#4165 slice 4): allow only
-    /// `domain`, deny FRAME. Returns `None` when this backend
-    /// cannot express closure — PCID clones share FRAME slots by
-    /// construction, and MTE has no per-key rights register (FRAME
-    /// is untagged, so closure there is TCB tagging + TCF, not a
-    /// rights flip). Only PKS implements it today. `None` is a
-    /// refusal, never a silent FRAME-open scope.
+    /// Enter a FRAME-closed scope (#4165 slice 4): allow `domain`
+    /// read-write and the TCB key read-only (so the CPU can read
+    /// the IDT/GDT/TSS to deliver a trap), deny FRAME. Returns
+    /// `None` when this backend cannot express closure — PCID
+    /// clones share FRAME slots by construction, and MTE has no
+    /// per-key rights register (FRAME is untagged, so closure
+    /// there is TCB tagging + TCF, not a rights flip). Only PKS
+    /// implements it today. `None` is a refusal, never a silent
+    /// FRAME-open scope.
     ///
     /// # Safety
     /// Same as `save`, plus the caller must not touch FRAME-keyed
     /// memory (including its stack) until the matching
-    /// `exit_domain`, must keep interrupts masked for as long while
-    /// the trap tables and stacks are FRAME memory, and must gate on
-    /// `narf_lib::boundary::FrameCloseGate` first.
+    /// `exit_domain`, must keep interrupts masked until
+    /// domain-keyed trap stacks are swapped into the TSS, and must
+    /// gate on `narf_lib::boundary::FrameCloseGate` first.
     unsafe fn enter_domain_only(_domain: u8) -> Option<Self::SavedState> {
+        None
+    }
+
+    /// Enter the IRQ-handler scope for `domain`: FRAME, the TCB
+    /// key and `domain` reachable, every other domain denied.
+    /// Returns `None` when this backend cannot express it (PCID:
+    /// trap entry already lands on the FRAME clone and a handler
+    /// clone switch would strip the interrupted user half; MTE:
+    /// no rights register). `None` means the handler runs with
+    /// the trap-entry rights, which the caller must not describe
+    /// as handler scoping.
+    ///
+    /// # Safety
+    /// Same as `save`. The caller runs on a FRAME/TCB-keyed stack
+    /// (the hardirq stack) and restores with `exit_domain` before
+    /// returning to the trap-entry rights.
+    unsafe fn enter_irq_scope(_domain: u8) -> Option<Self::SavedState> {
         None
     }
 }

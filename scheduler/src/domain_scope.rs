@@ -139,6 +139,17 @@ impl BuiltinDomainScope {
         if decision != FrameCloseDecision::Close {
             return (Self::enter(domain), decision);
         }
+        // Verify the one prerequisite this layer can check itself:
+        // the executing stack must be keyed to `domain`, or the
+        // first push inside the closed scope faults on a FRAME
+        // stack whatever the gate record claims. A stack the
+        // registry does not know (executor/boot stack) refuses
+        // the same way. This does not verify the trap-stack swap
+        // or the rest of the record — the gate still refuses
+        // everywhere today because those are unmet.
+        if !current_stack_keyed_to(domain) {
+            return (Self::enter(domain), FrameCloseDecision::BackendCannotClose);
+        }
         // Close: same pinning/logical-scope dance as `enter`, but
         // hardware rights allow only `domain`.
         let preempt = crate::preempt_disable();
@@ -232,6 +243,32 @@ impl<F: Future<Output = ()>> Future for DomainTask<F> {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let _scope = BuiltinDomainScope::enter(self.domain);
         self.inner.as_mut().poll(cx)
+    }
+}
+
+/// True when the executing stack is a kernel stack keyed to
+/// `domain` (`memory::kstack` registry). Lock-free; safe to call
+/// with preemption pinned or not.
+fn current_stack_keyed_to(domain: DomainId) -> bool {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let sp: u64;
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: reading RSP has no preconditions.
+        unsafe {
+            core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags));
+        }
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: reading SP has no preconditions.
+        unsafe {
+            core::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags));
+        }
+        narf_memory::kstack::stack_domain(sp) == Some(domain)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = domain;
+        false
     }
 }
 
@@ -426,4 +463,49 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("scheduler/domain", smoke_domain_task_enters_per_poll);
+    /// Even a gate record claiming every prerequisite cannot close
+    /// FRAME on a stack that is not keyed to the domain: the gated
+    /// entry verifies the executing stack itself and downgrades to
+    /// the ordinary scope. This is the refusal that keeps a false
+    /// record from triple-faulting on the first push.
+    fn smoke_gated_close_refuses_on_unkeyed_stack() -> TestResult {
+        use narf_lib::boundary::{FrameCloseDecision, FrameCloseGate, FrameClosePrerequisites};
+        if narf_arch::current_domain_byte() != DomainId::FRAME.raw() {
+            return TestResult::Fail("not in FRAME before gated entry");
+        }
+        let gate = FrameCloseGate {
+            enabled: true,
+            prerequisites: FrameClosePrerequisites {
+                per_domain_slab: true,
+                domain_stack: true,
+                frame_tcb_tagged: true,
+                trap_entry_switch: true,
+                builtin_fault_containment: true,
+                abi_crossings_enumerated: true,
+                boundary_types_applied: true,
+            },
+        };
+        // SAFETY: the gate record is deliberately false about the
+        // stack; the entry must refuse before narrowing, which is
+        // what this asserts. The ordinary scope it falls back to
+        // is the same one `enter` opens.
+        let (scope, decision) =
+            unsafe { BuiltinDomainScope::enter_gated(DomainId::DRIVER_1, gate) };
+        let in_domain = narf_arch::current_domain_byte() == DomainId::DRIVER_1.raw();
+        drop(scope);
+        if decision != FrameCloseDecision::BackendCannotClose {
+            return TestResult::Fail("gated close did not refuse on an unkeyed stack");
+        }
+        if !in_domain {
+            return TestResult::Fail("refusal did not enter the ordinary domain scope");
+        }
+        if narf_arch::current_domain_byte() != DomainId::FRAME.raw() {
+            return TestResult::Fail("scope did not restore FRAME on drop");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/domain",
+        smoke_gated_close_refuses_on_unkeyed_stack
+    );
 }

@@ -82,8 +82,22 @@ const GATE_INT_USER: u8 = 0xEE;
 
 use super::gdt::{IST_DB, IST_DF, IST_MC, IST_NMI, IST_VC, KCODE_SEL};
 
-/// The IDT itself — 4 KiB.
-static mut IDT: [IdtEntry; IDT_ENTRIES] = [IdtEntry::NULL; IDT_ENTRIES];
+/// The IDT itself — 4 KiB, page-aligned and page-sized so its
+/// page can be tagged `FRAME_TCB` without keying a neighbour
+/// (#4011 S5, `super::tcb`).
+#[repr(C, align(4096))]
+#[derive(Debug)]
+struct IdtTable([IdtEntry; IDT_ENTRIES]);
+
+static mut IDT: IdtTable = IdtTable([IdtEntry::NULL; IDT_ENTRIES]);
+
+/// `(base, len)` of the IDT page, for TCB key tagging.
+pub fn idt_range() -> (u64, u64) {
+    (
+        core::ptr::addr_of!(IDT) as u64,
+        core::mem::size_of::<IdtTable>() as u64,
+    )
+}
 
 // Declared by `trap_entry.S` — one symbol per vector.
 extern "C" {

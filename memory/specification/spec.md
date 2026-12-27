@@ -74,8 +74,22 @@ pub struct KernelStack;                   // Send + Sync; Deref<[u8]>; Drop unma
 impl KernelStack {
     pub const fn empty() -> Self;         // len 0, drop is a no-op
     pub fn alloc(len: usize) -> Result<Self, KstackError>; // 0 < len ≤ 128 KiB
+    pub fn alloc_in_domain(len: usize, domain: DomainId)
+        -> Result<Self, KstackError>; // leaf key = domain (x86_64)
+    pub fn alloc_tcb(len: usize) -> Result<Self, KstackError>;
+        // leaf key = FRAME_TCB (15); caller gates on frame confinement
+    pub fn domain(&self) -> Option<DomainId>;
     pub fn base(&self) -> u64; pub fn top(&self) -> u64; pub fn len(&self) -> usize;
 }
+pub fn stack_domain(addr: u64) -> Option<DomainId>; // fault attribution
+// Protection-key tagging of RAM pages on every kernel alias
+// (pageattr; splits huge alias leaves, records per page):
+pub unsafe fn pageattr::set_pages_protection_key(
+    pages: &[PhysFrame], key: u8) -> Result<(), PageAttrError>;
+pub unsafe fn pageattr::set_va_range_protection_key(
+    va: u64, len: u64, key: u8) -> Result<usize, PageAttrError>;
+pub unsafe fn pageattr::clear_pages_protection_key(
+    pages: &[PhysFrame]) -> Result<(), PageAttrError>;
 pub struct GuardHit { pub stack_base: u64, pub stack_top: u64 }
 pub fn guard_hit(addr: u64) -> Option<GuardHit>;      // lock-free, fault path
 pub fn stack_containing(addr: u64) -> Option<(u64, u64)>;
@@ -87,7 +101,10 @@ pub fn randomize_window();
 ```
 
 Each stack occupies the bottom of its 256 KiB-aligned slot; slot 0 is never
-allocated. Leaves use `valloc`'s flags (RW, NX, non-global, protection key 0).
+allocated. Leaves use `valloc`'s flags (RW, NX, non-global, protection key 0 for an
+ordinary stack, the owning domain's key for `alloc_in_domain`, and
+`FRAME_TCB` for `alloc_tcb` — the guarded IST/rsp0/hardirq stacks when
+frame confinement is on).
 `guard_hit` attributes an unmapped address to the stack in the next slot up —
 the one whose overflow reaches it — and is what #PF/#DF (x86_64) and the
 bad-stack entry (aarch64) consult.

@@ -2958,6 +2958,12 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 crate::x86_64::percpu::guard_irq_stack();
                 crate::x86_64::gdt::guard_ist_stacks();
                 crate::x86_64::gdt::guard_rsp0_stack();
+                // Tag the IDT/GDT/TSS pages FRAME_TCB (#4011 S5)
+                // now that the kernel root + direct map are live
+                // for the alias walk; the guarded stacks above are
+                // already TCB-keyed. No-op with
+                // `frame_confinement=off`.
+                crate::x86_64::tcb::tag_bsp_trap_tables();
 
                 // Pre-populate the vmalloc window's kernel PML4 slot in the
                 // live kernel root, BEFORE the per-domain PML4 clones and any

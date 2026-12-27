@@ -54,12 +54,19 @@
 //! pages to a non-FRAME domain instead, so a task running inside that
 //! domain's scope keeps a usable stack once the FRAME key is closed
 //! there — the stack is one of the named prerequisites for closing it.
-//! This slice is the mechanism only: nothing is wired into the scheduler
-//! yet, FRAME is not closed anywhere, and the trap-entry rights switch
-//! (hardware pushes the trap frame before software can widen PKRS, so a
-//! domain-keyed stack needs a FRAME trap stack or an entry switch) is
-//! the rollout remainder. Until that lands a domain stack may only be
-//! dereferenced inside its domain's scope (or a FRAME-open scope).
+//! FRAME is not closed anywhere yet: a domain stack may only be
+//! dereferenced inside its domain's scope (or a FRAME-open scope),
+//! and a trap taken on it still needs the entry rights switch
+//! (hardware pushes the trap frame before software can widen PKRS).
+//!
+//! TCB stacks (#4011 S5): [`KernelStack::alloc_tcb`] keys the leaf
+//! pages to `FRAME_TCB` (15) instead. The guarded IST, rsp0 and
+//! hardirq stacks are TCB stacks when frame confinement is on, so
+//! the CPU's trap-frame push and the handler's first pushes land
+//! on pages every admitted scope leaves reachable (domain scopes
+//! allow the TCB key; trap/IRQ scopes are built around it), and a
+//! future FRAME-closed scope can leave the key read-only for the
+//! tables while its own trap stacks are domain-keyed.
 
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -399,9 +406,10 @@ pub enum KstackError {
     NoSlot,
     /// The frame allocator or a page-table allocation failed.
     NoMemory,
-    /// Domain outside the 16-key hardware budget, or key 15, which
-    /// `FRAME_TCB`/`SCRATCH` still alias — nothing may be keyed 15
-    /// until that reclaim lands.
+    /// Domain outside the 16-key hardware budget, or key 15 named
+    /// as a driver domain: `FRAME_TCB` stacks go through
+    /// [`KernelStack::alloc_tcb`], which the caller gates on frame
+    /// confinement reclaiming the key from `SCRATCH`.
     BadDomain,
     /// This architecture cannot key a stack to a domain yet
     /// (aarch64: MTE-tagged SP across the context switch).
@@ -447,6 +455,27 @@ impl KernelStack {
         }
         #[cfg(target_arch = "x86_64")]
         Self::alloc_inner(len, Some(domain))
+    }
+
+    /// Allocate a zeroed `len`-byte trap stack keyed to
+    /// `FRAME_TCB` (key 15, #4011 S5): the IST, rsp0-baseline and
+    /// hardirq stacks. Separate from [`alloc_in_domain`] because
+    /// key 15 is not a driver domain — the caller must have frame
+    /// confinement on (key 15 reclaimed from `SCRATCH`, so no
+    /// module can be placed in it) before keying anything TCB.
+    /// On aarch64 there is no key to tag with (FRAME is the
+    /// untagged domain), so this is an ordinary stack.
+    ///
+    /// [`alloc_in_domain`]: KernelStack::alloc_in_domain
+    pub fn alloc_tcb(len: usize) -> Result<Self, KstackError> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            Self::alloc_inner(len, Some(DomainId::FRAME_TCB))
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            Self::alloc_inner(len, None)
+        }
     }
 
     fn alloc_inner(len: usize, domain: Option<DomainId>) -> Result<Self, KstackError> {
@@ -738,6 +767,28 @@ fn smoke_kstack_domain_keyed() -> TestResult {
         match KernelStack::alloc_in_domain(4096, DomainId::FRAME) {
             Ok(s) if s.domain().is_none() && stack_domain(s.base()).is_none() => {}
             _ => return TestResult::Fail("FRAME domain stack is not ordinary"),
+        }
+        // A TCB stack is keyed 15 and registered as such, so the
+        // guarded trap stacks' keying is pinned by the same leaf
+        // check as a domain stack's.
+        let mut tcb = match KernelStack::alloc_tcb(16 * 1024) {
+            Ok(s) => s,
+            Err(_) => return TestResult::Fail("tcb stack alloc"),
+        };
+        if tcb.domain() != Some(DomainId::FRAME_TCB)
+            || stack_domain(tcb.base() + 64) != Some(DomainId::FRAME_TCB)
+        {
+            return TestResult::Fail("tcb stack not registered to FRAME_TCB");
+        }
+        // SAFETY: read-only walk of the live kernel root.
+        let leaf = unsafe { crate::paging::leaf_flags_at(root, VirtAddr::new(tcb.base())) };
+        match leaf {
+            Some((flags, _)) if flags.pk_of() == DomainId::FRAME_TCB.raw() => {}
+            _ => return TestResult::Fail("tcb stack leaf not keyed FRAME_TCB"),
+        }
+        tcb[0] = 0xA5;
+        if tcb[0] != 0xA5 {
+            return TestResult::Fail("tcb stack not writable in FRAME context");
         }
         TestResult::Pass
     }
