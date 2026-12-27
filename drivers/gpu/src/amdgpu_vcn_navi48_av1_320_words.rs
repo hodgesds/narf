@@ -76,9 +76,18 @@ fn put(out: &mut [u8], at: usize, word: u32) {
 }
 /// Same parsed fixed-sequence contract as Keyframe; the 320x128 encoder has
 /// its own sequence prefix. Caller already checked that exact sequence/tools.
+#[cfg(feature = "kernel-test")]
 pub(super) fn keyframe_message(frame: Keyframe) -> Result<[u8; 3828], Error> {
     let mut out = [0; 3828];
-    base_words::keyframe_message_into(frame, &mut out)?;
+    keyframe_message_into(frame, &mut out)?;
+    Ok(out)
+}
+
+/// [`keyframe_message`] into caller-owned storage, so the decode path
+/// can heap-allocate the 3828-byte message instead of holding it by
+/// value in its async frame.
+pub(super) fn keyframe_message_into(frame: Keyframe, out: &mut [u8; 3828]) -> Result<(), Error> {
+    base_words::keyframe_message_into(frame, out)?;
     for (index, value) in [
         (2, 320),
         (6, TARGET_BYTES as u32),
@@ -88,12 +97,12 @@ pub(super) fn keyframe_message(frame: Keyframe) -> Result<[u8; 3828], Error> {
         (36, 49152),
         (41, 192),
     ] {
-        put(&mut out, 56 + index * 4, value);
+        put(out, 56 + index * 4, value);
     }
     for (offset, value) in [(64, 5), (580, 320), (588, 320), (596, 320)] {
-        put(&mut out, 244 + offset, value);
+        put(out, 244 + offset, value);
     }
-    Ok(out)
+    Ok(())
 }
 pub(super) fn validate(base: u64) -> Result<(), Error> {
     if base == 0 || base & 4095 != 0 || base.checked_add(BYTES).is_none_or(|end| end > 1 << 48) {
