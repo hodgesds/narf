@@ -94,6 +94,7 @@ pub mod module_pm;
 mod nic_control;
 pub mod operator_grant;
 pub mod params;
+pub mod pks_verify;
 pub mod plt;
 pub mod proc_modules;
 pub mod refcount;
