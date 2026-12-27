@@ -235,10 +235,15 @@ struct FixedEventSubscriber {
     cookie: u64,
 }
 
-/// Live subscriptions. Empty (and unallocated) until the first
-/// subscriber registers — lazy allocation, no boot cost.
-static FIXED_SUBSCRIBERS: IrqSafeSpinLock<alloc::vec::Vec<FixedEventSubscriber>> =
-    IrqSafeSpinLock::new(alloc::vec::Vec::new());
+/// Live subscriptions in fixed storage (the cap below is the
+/// bound). Never a heap buffer: the first subscriber is a loadable
+/// module's button leaf subscribing through the KABI inside its
+/// protection domain, and a registry buffer grown there would sit
+/// in that domain's keyed slab for the FRAME SCI drain to fault
+/// on (the shared-allocation sweep).
+static FIXED_SUBSCRIBERS: IrqSafeSpinLock<
+    [Option<FixedEventSubscriber>; ACPI_FIXED_EVENT_MAX_SUBSCRIBERS],
+> = IrqSafeSpinLock::new([None; ACPI_FIXED_EVENT_MAX_SUBSCRIBERS]);
 
 /// Next subscription id. Monotonic, never reused; 0 is never minted
 /// (it is the KABI's "no subscription" value).
@@ -261,11 +266,9 @@ pub fn subscribe_fixed_events(mask: u8, handler: fn(u64, u8), cookie: u64) -> Op
         return None;
     }
     let mut g = FIXED_SUBSCRIBERS.lock();
-    if g.len() >= ACPI_FIXED_EVENT_MAX_SUBSCRIBERS {
-        return None;
-    }
+    let slot = g.iter_mut().find(|slot| slot.is_none())?;
     let id = NEXT_SUBSCRIBER_ID.fetch_add(1, Ordering::AcqRel);
-    g.push(FixedEventSubscriber {
+    *slot = Some(FixedEventSubscriber {
         id,
         mask,
         handler,
@@ -278,9 +281,9 @@ pub fn subscribe_fixed_events(mask: u8, handler: fn(u64, u8), cookie: u64) -> Op
 /// (already dropped, or minted by a previous load).
 pub fn unsubscribe_fixed_events(id: u64) -> bool {
     let mut g = FIXED_SUBSCRIBERS.lock();
-    match g.iter().position(|s| s.id == id) {
-        Some(pos) => {
-            g.remove(pos);
+    match g.iter_mut().find(|slot| slot.is_some_and(|s| s.id == id)) {
+        Some(slot) => {
+            *slot = None;
             true
         }
         None => false,
@@ -298,21 +301,24 @@ pub fn dispatch_fixed_event(event: u8) {
     // Snapshot under the lock (bounded by the subscriber cap),
     // call unlocked: a handler may unsubscribe itself or register
     // further work without deadlocking the registry.
-    let handlers: alloc::vec::Vec<FixedEventHandler> = {
+    let mut handlers: [Option<FixedEventHandler>; ACPI_FIXED_EVENT_MAX_SUBSCRIBERS] =
+        [None; ACPI_FIXED_EVENT_MAX_SUBSCRIBERS];
+    {
         let g = FIXED_SUBSCRIBERS.lock();
-        g.iter()
-            .filter(|s| s.mask & (1 << event) != 0)
-            .map(|s| (s.handler, s.cookie))
-            .collect()
-    };
-    for (handler, cookie) in handlers {
+        for (slot, subscriber) in handlers.iter_mut().zip(g.iter().flatten()) {
+            if subscriber.mask & (1 << event) != 0 {
+                *slot = Some((subscriber.handler, subscriber.cookie));
+            }
+        }
+    }
+    for (handler, cookie) in handlers.into_iter().flatten() {
         handler(cookie, event);
     }
 }
 
 /// Live subscription count (diagnostics + fixtures).
 pub fn fixed_event_subscriber_count() -> usize {
-    FIXED_SUBSCRIBERS.lock().len()
+    FIXED_SUBSCRIBERS.lock().iter().flatten().count()
 }
 
 // ── PM1 enable register ───────────────────────────────────────────────

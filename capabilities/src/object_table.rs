@@ -3,7 +3,10 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Stable indexed object metadata. Published directories/leaves are never
-//! moved or reclaimed. Readers perform three pointer loads and one epoch
+//! moved or reclaimed, and live in fixed static pools rather than
+//! the heap (see `allocate`): the first registration in a
+//! protection domain must not key the table's nodes to that
+//! domain. Readers perform three pointer loads and one epoch
 //! load, without a lock.
 //!
 //! An index is reused once its object is [`release`]d (the EROS design the
@@ -35,15 +38,21 @@
 //! (siblings die too — see `revoke_subtree`).
 
 use crate::{CapError, CapKind};
-use alloc::alloc::{alloc, dealloc};
 use core::{
-    alloc::Layout,
     ptr,
     sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
 struct Directory {
     children: [AtomicPtr<()>; 256],
+}
+
+impl Directory {
+    const fn new() -> Self {
+        Self {
+            children: [const { AtomicPtr::new(ptr::null_mut()) }; 256],
+        }
+    }
 }
 struct Entry {
     /// `CapKind as u32`; written only while the entry is not live
@@ -59,8 +68,27 @@ struct Entry {
     /// leaves are zero-initialized (see `allocate`).
     cdt: AtomicU64,
 }
+impl Entry {
+    const fn new() -> Self {
+        Self {
+            kind: AtomicU32::new(0),
+            epoch: AtomicU32::new(0),
+            next_free: AtomicU32::new(NONE),
+            cdt: AtomicU64::new(0),
+        }
+    }
+}
+
 struct Leaf {
     entries: [Entry; 256],
+}
+
+impl Leaf {
+    const fn new() -> Self {
+        Self {
+            entries: [const { Entry::new() }; 256],
+        }
+    }
 }
 
 /// Free-list terminator.
@@ -115,39 +143,47 @@ static ROOT: [AtomicPtr<()>; 256] = [const { AtomicPtr::new(ptr::null_mut()) }; 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 static COUNT: AtomicUsize = AtomicUsize::new(0);
 
+/// Directory / leaf storage: fixed pools in static memory, claimed
+/// by cursor and never returned (published nodes are permanent, as
+/// before). The table is read by `check_live` from every domain,
+/// so its nodes must not come from the heap: a leaf first created
+/// by a registration inside a driver / module / KEYS domain would
+/// land in that domain's keyed slab, and every foreign domain's
+/// capability check would fault on it (the shared-allocation
+/// sweep; this crate sits below `narf-memory`, so it cannot call a
+/// shared-allocation seam — static storage is the seam). Pool
+/// exhaustion is the old allocation-failure error,
+/// [`CapError::CapTableFull`]. A node claimed by a creator that
+/// loses the publication race is wasted (bounded by the number of
+/// such races), never reused: its contents were never published,
+/// but reclaiming it would need a free list on this path for no
+/// benefit at these pool sizes.
+///
+/// 128 leaves cover 32,768 indices (released indices are reused,
+/// so this bounds peak live objects plus holes, not lifetime
+/// registrations); 32 directories cover the sparse paths to them
+/// many times over.
+const MAX_LEAVES: usize = 128;
+const MAX_DIRECTORIES: usize = 32;
+static LEAF_POOL: [Leaf; MAX_LEAVES] = [const { Leaf::new() }; MAX_LEAVES];
+static DIRECTORY_POOL: [Directory; MAX_DIRECTORIES] = [const { Directory::new() }; MAX_DIRECTORIES];
+static NEXT_LEAF: AtomicUsize = AtomicUsize::new(0);
+static NEXT_DIRECTORY: AtomicUsize = AtomicUsize::new(0);
+
 fn allocate(leaf: bool) -> Result<*mut (), CapError> {
-    let layout = if leaf {
-        Layout::new::<Leaf>()
+    if leaf {
+        let slot = NEXT_LEAF.fetch_add(1, Ordering::AcqRel);
+        LEAF_POOL
+            .get(slot)
+            .map(|leaf| ptr::from_ref(leaf).cast_mut().cast())
+            .ok_or(CapError::CapTableFull)
     } else {
-        Layout::new::<Directory>()
-    };
-    // SAFETY: valid nonzero layout. The null case publishes nothing.
-    let allocation = unsafe { alloc(layout) };
-    if allocation.is_null() {
-        return Err(CapError::CapTableFull);
+        let slot = NEXT_DIRECTORY.fetch_add(1, Ordering::AcqRel);
+        DIRECTORY_POOL
+            .get(slot)
+            .map(|directory| ptr::from_ref(directory).cast_mut().cast())
+            .ok_or(CapError::CapTableFull)
     }
-    // Initialize in place, avoiding multi-kilobyte temporaries on task stacks.
-    // SAFETY: this allocation is private and has the selected type's layout.
-    unsafe {
-        if leaf {
-            let entries = ptr::addr_of_mut!((*(allocation.cast::<Leaf>())).entries).cast::<Entry>();
-            for index in 0..256 {
-                entries.add(index).write(Entry {
-                    kind: AtomicU32::new(0),
-                    epoch: AtomicU32::new(0),
-                    next_free: AtomicU32::new(NONE),
-                    cdt: AtomicU64::new(0),
-                });
-            }
-        } else {
-            let children = ptr::addr_of_mut!((*(allocation.cast::<Directory>())).children)
-                .cast::<AtomicPtr<()>>();
-            for index in 0..256 {
-                children.add(index).write(AtomicPtr::new(ptr::null_mut()));
-            }
-        }
-    }
-    Ok(allocation.cast())
 }
 
 fn entry_in(
@@ -165,18 +201,10 @@ fn entry_in(
             {
                 Ok(_) => address = fresh,
                 Err(published) => {
-                    // SAFETY: our unpublished allocation contains no owners or
-                    // child pointers. Its winning peer owns different storage.
-                    unsafe {
-                        dealloc(
-                            fresh.cast(),
-                            if shift == 8 {
-                                Layout::new::<Leaf>()
-                            } else {
-                                Layout::new::<Directory>()
-                            },
-                        );
-                    }
+                    // Our unpublished pool node is wasted (see the
+                    // pool docs); the winning peer's node is the
+                    // published one.
+                    let _ = fresh;
                     address = published;
                 }
             }
@@ -606,4 +634,30 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("capabilities", smoke_cap_object_revoke_subtree_counts);
+
+    /// A registration made while a driver domain is current leaves
+    /// a table every domain can read: nodes come from the static
+    /// pools, so nothing is keyed to the registering domain. The
+    /// logical domain byte is what the allocator routes on; the
+    /// hardware rights stay the caller's (FRAME), which is exactly
+    /// the foreign reader this protects.
+    fn smoke_cap_register_in_domain_readable_in_frame() -> TestResult {
+        let previous = narf_arch::enter_domain_scope(narf_lib::id::DomainId::DRIVER_3.raw());
+        let registered = try_register(CapKind::Endpoint);
+        narf_arch::exit_domain_scope(previous);
+        let Ok((index, generation)) = registered else {
+            return TestResult::Fail("registration in a domain was refused");
+        };
+        let readable = current_epoch(index) == Some(generation)
+            && epoch_and_kind(index) == Some((generation, CapKind::Endpoint));
+        let _ = release(index);
+        if !readable {
+            return TestResult::Fail("a domain-registered object is not readable from FRAME");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "capabilities",
+        smoke_cap_register_in_domain_readable_in_frame
+    );
 }
