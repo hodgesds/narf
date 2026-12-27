@@ -54,8 +54,15 @@ pub struct PerCpu {
     /// written in asm at `gs:[32]`. Single-CPU producer/consumer (IF=0 in
     /// the dispatch window), same discipline as `kernel_stack_top`.
     pub hardirq_inuse: AtomicU64,
+    /// Protection key of the stack `kernel_stack_top` names, or
+    /// `u64::MAX` for an ordinary FRAME/TCB stack. Read in asm at
+    /// `gs:[40]` by SYSCALL entry: its neutral FRAME+TCB rights
+    /// must also allow the current stack's domain, or the first
+    /// call push onto a domain-keyed task stack faults. Kept in
+    /// sync by `set_kernel_stack_top`, the only retarget path.
+    pub kernel_stack_domain: AtomicU64,
     /// Padding to 64-byte cache-line alignment.
-    _pad: [u32; 6],
+    _pad: [u32; 4],
 }
 
 // Layout is load-bearing: the SYSCALL stub reads `gs:[8]` and the IRQ-stack
@@ -63,6 +70,7 @@ pub struct PerCpu {
 const _: () = assert!(core::mem::offset_of!(PerCpu, kernel_stack_top) == 8);
 const _: () = assert!(core::mem::offset_of!(PerCpu, irq_stack_top) == 24);
 const _: () = assert!(core::mem::offset_of!(PerCpu, hardirq_inuse) == 32);
+const _: () = assert!(core::mem::offset_of!(PerCpu, kernel_stack_domain) == 40);
 const _: () = assert!(core::mem::size_of::<PerCpu>() == 64);
 
 impl PerCpu {
@@ -74,7 +82,8 @@ impl PerCpu {
             _pad0: 0,
             irq_stack_top: AtomicU64::new(0),
             hardirq_inuse: AtomicU64::new(0),
-            _pad: [0; 6],
+            kernel_stack_domain: AtomicU64::new(u64::MAX),
+            _pad: [0; 4],
         }
     }
 }
@@ -254,10 +263,25 @@ pub fn bsp_percpu_addr() -> u64 {
 /// runs in). The store is to this CPU's own `PerCpu`; no cross-CPU reader.
 #[inline]
 pub unsafe fn set_kernel_stack_top(top: u64) {
-    // SAFETY: caller asserts kernel GS; gs:[8] is `kernel_stack_top`. A plain
-    // store is consistent with the plain `mov rsp, gs:[8]` read in syscall.rs
-    // (single-CPU producer/consumer — no atomic needed).
+    // Publish the stack's protection key beside its top, so SYSCALL
+    // entry can include it in its neutral rights (gs:[40]). `top`
+    // is one past the stack end, so name the last word inside it.
+    // A baseline/TCB/boot stack resolves to FRAME_TCB or `None`,
+    // both already inside neutral FRAME+TCB rights.
+    let domain = if top == 0 {
+        u64::MAX
+    } else {
+        narf_memory::kstack::stack_domain(top - 8).map_or(u64::MAX, |d| u64::from(d.raw()))
+    };
+    // SAFETY: caller asserts kernel GS; gs:[8] is `kernel_stack_top`
+    // and gs:[40] its domain. Plain stores are consistent with the
+    // plain asm reads in syscall.rs (single-CPU producer/consumer —
+    // no atomic needed). Domain first: an entry racing this
+    // retarget on the same CPU cannot happen (IRQs/syscalls from
+    // user mode only run once this CPU returns there), and either
+    // order leaves a consistent pair by then.
     unsafe {
+        core::arch::asm!("mov gs:[40], {d}", d = in(reg) domain, options(nostack, preserves_flags));
         core::arch::asm!("mov gs:[8], {t}", t = in(reg) top, options(nostack, preserves_flags));
     }
 }

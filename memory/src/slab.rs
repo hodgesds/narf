@@ -1078,9 +1078,18 @@ pub fn alloc(layout: Layout) -> Result<NonNull<u8>, SlabError> {
     alloc_shared(layout)
 }
 
-/// [`alloc`] from the shared heap, whatever domain is current. The layout's
-/// alignment is at most a page.
-pub(crate) fn alloc_shared(layout: Layout) -> Result<NonNull<u8>, SlabError> {
+/// [`alloc`] from the shared (FRAME-keyed) heap, whatever domain is
+/// current: the block is reachable from every admitted scope, so it
+/// is the only correct home for a kernel-global object that foreign
+/// domains lock or dereference (per-CPU timer bases, workqueue
+/// pools). Never charges a domain quota and never falls back to a
+/// domain window. Pair with [`dealloc_shared`]; the backend-phase
+/// seam for callers that may run before slab promotion is
+/// `heap_backend::alloc_shared`.
+pub fn alloc_shared(layout: Layout) -> Result<NonNull<u8>, SlabError> {
+    if layout.align() > PAGE_SIZE_USIZE {
+        return Err(SlabError::LayoutUnsupported);
+    }
     let need = layout.size().max(layout.align()).max(MIN_BLOCK);
     let class = class_for(need);
     match class {
@@ -1105,6 +1114,32 @@ pub(crate) fn alloc_shared(layout: Layout) -> Result<NonNull<u8>, SlabError> {
             }
             Ok(p)
         }
+    }
+}
+
+/// Free a block from [`alloc_shared`], from whatever domain is
+/// current. Unlike [`dealloc`] this never consults the domain-owner
+/// record: a shared block has no owner, and routing it there could
+/// only misfile it.
+///
+/// # Safety
+/// `ptr` must have been returned by `alloc_shared(layout)` with the
+/// same layout, and freed exactly once.
+pub unsafe fn dealloc_shared(ptr: NonNull<u8>, layout: Layout) {
+    let need = layout.size().max(layout.align()).max(MIN_BLOCK);
+    let class = class_for(need);
+    if site_audit::armed() && class.is_none_or(|c| c >= site_audit::SMALL_MIN_CLASS) {
+        site_audit::forget(ptr.as_ptr() as usize);
+    }
+    match class {
+        Some(c) => {
+            #[cfg(feature = "kasan")]
+            kasan_free(ptr, c);
+            // SAFETY: caller contract; shared size-class block.
+            unsafe { dealloc_class(c, ptr) }
+        }
+        // SAFETY: caller contract; shared large block.
+        None => unsafe { dealloc_large(ptr, layout) },
     }
 }
 

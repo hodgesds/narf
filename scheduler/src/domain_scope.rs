@@ -592,4 +592,111 @@ mod tests {
         "scheduler/domain",
         smoke_gated_close_refuses_on_unkeyed_stack
     );
+
+    fn shared_regression_timer_fn(_: narf_time::timer::TimerRef) {}
+    fn shared_regression_hrtimer_fn(
+        _: &narf_time::hrtimer::HrTimer,
+    ) -> narf_time::hrtimer::HrtimerRestart {
+        narf_time::hrtimer::HrtimerRestart::NoRestart
+    }
+
+    /// Kernel-global objects prepared inside one domain scope must
+    /// be lockable from a foreign domain: per-CPU timer/hrtimer
+    /// bases, workqueue pools and workqueues are shared
+    /// (FRAME-keyed) allocations, never the preparing domain's
+    /// slab window. Regression for main's #PF 0x23: bases lazily
+    /// Box-allocated in the KEYS scope landed in the KEYS window,
+    /// and DRIVER_3's first `mod_timer` lock faulted. Prepare a
+    /// never-online CPU's bases/pools and a freezable workqueue
+    /// inside KEYS, then arm/cancel timers and lock the
+    /// workqueue/pool inside DRIVER_3; also assert none of the
+    /// objects sits in a domain slab window.
+    fn smoke_shared_globals_prepared_in_keys_usable_in_driver() -> TestResult {
+        use narf_memory::slab::domain::{self, in_slab_window};
+        use narf_time::{hrtimer, timer};
+
+        if narf_arch::current_domain_byte() != DomainId::FRAME.raw() {
+            return TestResult::Fail("not in FRAME before shared-globals smoke");
+        }
+        let ever = narf_lib::smp::ever_online_bitmap();
+        let Some(dead) = (1..narf_lib::percpu::MAX_CPUS).rev().find(|&c| {
+            !ever.contains(c)
+                && timer::__cpu_timer_bases_addr_for_test(c) == 0
+                && hrtimer::__cpu_hrtimer_base_addr_for_test(c) == 0
+                && crate::workqueue::__pool_addr_for_test(c) == 0
+        }) else {
+            return TestResult::Skip("no unprepared never-online CPU index");
+        };
+        // Timer objects themselves are FRAME allocations made
+        // before any scope, as a caller's would be.
+        let wheel = alloc::boxed::Box::new(timer::TimerList::new(
+            shared_regression_timer_fn,
+            timer::TIMER_PINNED,
+        ));
+        let hr = alloc::boxed::Box::new(hrtimer::HrTimer::new(
+            shared_regression_hrtimer_fn,
+            hrtimer::ClockId::Monotonic,
+            hrtimer::HrtimerMode::ABS_HARD,
+        ));
+        domain::mark_domains_ready();
+        let enabled = domain::enabled();
+        domain::set_enabled(true);
+        let wq = {
+            let _keys = BuiltinDomainScope::enter(DomainId::KEYS);
+            timer::timers_prepare_cpu(dead);
+            hrtimer::hrtimers_prepare_cpu(dead);
+            crate::workqueue::workqueue_prepare_cpu(dead);
+            crate::workqueue::alloc_workqueue(
+                "shared-globals-smoke",
+                crate::workqueue::WQ_FREEZABLE,
+                0,
+            )
+        };
+        let addrs = [
+            timer::__cpu_timer_bases_addr_for_test(dead),
+            hrtimer::__cpu_hrtimer_base_addr_for_test(dead),
+            crate::workqueue::__pool_addr_for_test(dead),
+            wq as *const _ as usize,
+        ];
+        let in_window = addrs.iter().any(|&a| a == 0 || in_slab_window(a));
+        let foreign_ok = {
+            let _driver = BuiltinDomainScope::enter(DomainId::DRIVER_3);
+            let far = timer::jiffies() + 60_000;
+            // SAFETY: both Boxes outlive the timers; cancelled below
+            // before either drops.
+            unsafe {
+                timer::add_timer_on(&wheel, far, dead);
+                timer::mod_timer(&wheel, far);
+                hrtimer::hrtimer_start_on(
+                    &hr,
+                    dead,
+                    narf_time::monotonic_ns() + 60_000_000_000,
+                    0,
+                    hrtimer::HrtimerMode::ABS_HARD,
+                );
+            }
+            let queued = hrtimer::nr_queued_on(dead) == 1;
+            timer::del_timer_sync(&wheel);
+            let cancelled = hrtimer::hrtimer_cancel(&hr);
+            // Lock the workqueue and the pool from the foreign domain.
+            let idle = crate::workqueue::__pool_idle_workers(dead);
+            let _ = crate::workqueue::freeze_workqueues_busy();
+            queued && cancelled && idle == 0 && wq.name() == "shared-globals-smoke"
+        };
+        domain::set_enabled(enabled);
+        if in_window {
+            return TestResult::Fail("a shared global landed in a domain slab window");
+        }
+        if !foreign_ok {
+            return TestResult::Fail("foreign domain could not use shared globals");
+        }
+        if narf_arch::current_domain_byte() != DomainId::FRAME.raw() {
+            return TestResult::Fail("scope leaked past shared-globals smoke");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/domain",
+        smoke_shared_globals_prepared_in_keys_usable_in_driver
+    );
 }

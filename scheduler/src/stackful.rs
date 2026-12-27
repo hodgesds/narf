@@ -271,6 +271,37 @@ fn try_acquire_kernel_stack(
     KernelStack::alloc(stack_bytes)
 }
 
+/// Run `f` with rights that reach a domain-keyed stack: FRAME +
+/// TCB + the stack's domain, restored afterwards. The executor
+/// runs at neutral FRAME+TCB rights, which deny a domain stack's
+/// key, so every frame-side touch of such a stack — canary arm /
+/// check, high-water scan, backtrace word reads — must enter this
+/// explicit scope or fault. This is not a silent widening: the
+/// scope names exactly the stack being inspected, touches nothing
+/// else, and restores the caller's rights on the same CPU.
+/// PKS only: on PCID the stack slot is shared and unkeyed, and a
+/// CR3 swap per canary check would be pure cost; on aarch64 domain
+/// stacks do not exist.
+fn with_domain_stack_access<R>(domain: Option<narf_lib::id::DomainId>, f: impl FnOnce() -> R) -> R {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if let Some(domain) = domain.filter(|d| d.raw() != 0) {
+            if narf_arch::x86_64::pks::is_active() {
+                // SAFETY: PKS is live; caller runs on a FRAME/TCB
+                // stack (executor, spawner, or the task itself) and
+                // `f` touches only FRAME memory plus this stack.
+                let saved = unsafe { narf_arch::x86_64::pks::enter_irq_scope(domain.raw()) };
+                let out = f();
+                // SAFETY: matching entry above, same CPU.
+                unsafe { narf_arch::x86_64::pks::exit_domain(saved) };
+                return out;
+            }
+        }
+    }
+    let _ = domain;
+    f()
+}
+
 /// [`try_acquire_kernel_stack`] for a task that has to exist: infallible like
 /// the heap allocation it replaces, and the panic names why.
 fn acquire_kernel_stack(stack_bytes: usize) -> KernelStack {
@@ -3530,22 +3561,11 @@ impl KernelTask {
         // domain-keyed stack may be spawned from another domain's
         // scope, whose rights deny its key; widen to FRAME + TCB +
         // the stack's domain for the canary write and restore.
-        #[cfg(target_arch = "x86_64")]
-        let widened = stack.domain().and_then(|domain| {
-            use narf_arch::DomainPrimitive;
-            // SAFETY: the PKS impl refuses when PKS is inactive;
-            // exited below on this CPU before any switch.
-            unsafe { narf_arch::Domain::enter_irq_scope(domain.raw()) }
+        with_domain_stack_access(stack.domain(), || {
+            for i in 0..STACK_CANARY_WORDS {
+                stack[i * 8..(i + 1) * 8].copy_from_slice(&STACK_CANARY.to_ne_bytes());
+            }
         });
-        for i in 0..STACK_CANARY_WORDS {
-            stack[i * 8..(i + 1) * 8].copy_from_slice(&STACK_CANARY.to_ne_bytes());
-        }
-        #[cfg(target_arch = "x86_64")]
-        if let Some(saved) = widened {
-            use narf_arch::DomainPrimitive;
-            // SAFETY: matching widen above, same CPU.
-            unsafe { narf_arch::Domain::exit_domain(saved) };
-        }
 
         // We'll fill in ctx after the Box exists (need its
         // address). Start with a placeholder.
@@ -3641,8 +3661,12 @@ impl KernelTask {
 
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
-            me.ctx =
-                KernelContext::fresh(stack_top, trampoline_entry as usize as u64, task_ptr_as_u64);
+            me.ctx = KernelContext::fresh(
+                stack_top,
+                trampoline_entry as usize as u64,
+                task_ptr_as_u64,
+                me.stack.domain().map(|d| d.raw()),
+            );
         }
         let _ = (stack_top, task_ptr_as_u64);
 
@@ -3682,10 +3706,17 @@ impl KernelTask {
     fn stack_word(&self, at: u64) -> Option<u64> {
         let base = self.stack.as_ptr() as u64;
         let off = at.checked_sub(base)? as usize;
-        let bytes = self.stack.get(off..off.checked_add(8)?)?;
-        let mut w = [0u8; 8];
-        w.copy_from_slice(bytes);
-        Some(u64::from_ne_bytes(w))
+        let end = off.checked_add(8)?;
+        if end > self.stack.len() {
+            return None;
+        }
+        // Frame-side read of a possibly domain-keyed stack (panic
+        // evidence, backtrace): enter the stack's scope for it.
+        with_domain_stack_access(self.stack.domain(), || {
+            let mut w = [0u8; 8];
+            w.copy_from_slice(&self.stack[off..end]);
+            Some(u64::from_ne_bytes(w))
+        })
     }
 
     /// First clobbered canary word at the low end of the stack, as
@@ -3693,14 +3724,18 @@ impl KernelTask {
     /// intact. Split from `check_stack_canary` so the smoke test can
     /// exercise the detector without panicking.
     fn stack_canary_clobbered(&self) -> Option<(usize, u64)> {
-        for i in 0..STACK_CANARY_WORDS {
-            let mut w = [0u8; 8];
-            w.copy_from_slice(&self.stack[i * 8..(i + 1) * 8]);
-            if u64::from_ne_bytes(w) != STACK_CANARY {
-                return Some((i, u64::from_ne_bytes(w)));
+        // Runs on the executor at neutral rights after every
+        // switch-back; a domain stack's canary is behind its key.
+        with_domain_stack_access(self.stack.domain(), || {
+            for i in 0..STACK_CANARY_WORDS {
+                let mut w = [0u8; 8];
+                w.copy_from_slice(&self.stack[i * 8..(i + 1) * 8]);
+                if u64::from_ne_bytes(w) != STACK_CANARY {
+                    return Some((i, u64::from_ne_bytes(w)));
+                }
             }
-        }
-        None
+            None
+        })
     }
 
     /// Deepest bytes of this task's stack ever written: stacks start zeroed
@@ -3713,14 +3748,16 @@ impl KernelTask {
             return self.stack.len();
         }
         let words = self.stack.len() / 8;
-        for i in STACK_CANARY_WORDS..words {
-            let mut w = [0u8; 8];
-            w.copy_from_slice(&self.stack[i * 8..(i + 1) * 8]);
-            if u64::from_ne_bytes(w) != 0 {
-                return self.stack.len() - i * 8;
+        with_domain_stack_access(self.stack.domain(), || {
+            for i in STACK_CANARY_WORDS..words {
+                let mut w = [0u8; 8];
+                w.copy_from_slice(&self.stack[i * 8..(i + 1) * 8]);
+                if u64::from_ne_bytes(w) != 0 {
+                    return self.stack.len() - i * 8;
+                }
             }
-        }
-        0
+            0
+        })
     }
 
     /// Bounds `[base, top)` of this task's kernel stack.
@@ -3731,9 +3768,12 @@ impl KernelTask {
     /// Re-write the low-end canary words (the overflow test's recovery: its
     /// deliberate overflow ran through them before reaching the guard).
     fn rearm_stack_canary(&mut self) {
-        for i in 0..STACK_CANARY_WORDS {
-            self.stack[i * 8..(i + 1) * 8].copy_from_slice(&STACK_CANARY.to_ne_bytes());
-        }
+        let domain = self.stack.domain();
+        with_domain_stack_access(domain, || {
+            for i in 0..STACK_CANARY_WORDS {
+                self.stack[i * 8..(i + 1) * 8].copy_from_slice(&STACK_CANARY.to_ne_bytes());
+            }
+        });
     }
 
     /// Resume the task. Switches to its stack and lets it run

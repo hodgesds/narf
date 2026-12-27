@@ -4620,6 +4620,7 @@ dependencies = [
  "narf-console",
  "narf-kernel-test",
  "narf-lib",
+ "narf-memory",
 ]
 
 [[package]]

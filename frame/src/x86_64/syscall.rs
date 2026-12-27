@@ -257,8 +257,25 @@ pub unsafe extern "C" fn syscall_entry_x86_64() {
         "rdmsr",
         "mov [rsp + 152], rax",
         "mov qword ptr [rsp + 160], 1",
+        // Neutral FRAME+TCB, plus the current kernel stack's own
+        // domain (gs:[40], published by set_kernel_stack_top;
+        // u64::MAX for a FRAME/TCB stack). Without the stack key
+        // the dispatch call below pushes onto a domain-keyed task
+        // stack (USERSPACE_K for PID 1) under rights that deny it.
+        // No other domain is admitted: this is trap/IRQ scope for
+        // exactly the stack the handler runs on.
         "mov eax, 0x3ffffffc",
+        "mov rcx, gs:[40]",
+        "cmp rcx, 15",
+        "ja 6f",
+        "mov edx, 3",
+        "add rcx, rcx",
+        "shl rdx, cl",
+        "not rdx",
+        "and rax, rdx",
+        "6:",
         "xor edx, edx",
+        "mov ecx, 0x6e1",
         "wrmsr",
         "9:",
 

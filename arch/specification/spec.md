@@ -204,6 +204,16 @@ pub unsafe extern "C" fn aarch64::kernel_ctx::kernel_switch(
     out: *mut aarch64::kernel_ctx::KernelContext,
     incoming: *const aarch64::kernel_ctx::KernelContext,
 );
+/// A fresh context names its stack's protection key: on x86_64 the
+/// seeded rights are FRAME+TCB+stack-domain (neutral FRAME+TCB
+/// alone denies a domain-keyed stack and faults on the trampoline's
+/// first push); `None` is an ordinary FRAME stack. `kernel_switch`
+/// saves/restores the concrete PKRS verbatim, neutral included.
+/// aarch64 accepts the argument for parity; domain stacks refuse
+/// there, so fresh stacks are untagged.
+pub fn KernelContext::fresh(
+    stack_top: u64, entry: u64, arg: u64, stack_domain: Option<u8>,
+) -> Self;
 
 /// True only while the executing CPU owns a guarded kernel-user copy probe.
 /// Trap handlers use this to forbid reclaim parking until fixup/disarm.

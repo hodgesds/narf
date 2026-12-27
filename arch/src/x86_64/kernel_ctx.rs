@@ -138,7 +138,28 @@ impl KernelContext {
     /// CPU at `entry` with `rsp = stack_top` and `r15 = arg`.
     /// RFLAGS is initialised to IF=1 + reserved bit 1 so a freshly
     /// resumed task runs with interrupts enabled.
-    pub fn fresh(stack_top: u64, entry: u64, arg: u64) -> Self {
+    ///
+    /// `stack_domain` is the protection key the stack pages carry
+    /// (`KernelStack::domain`), or `None` for an ordinary FRAME
+    /// stack. A domain-keyed stack MUST be named here: the executor
+    /// dispatches from neutral FRAME+TCB rights, which deny the
+    /// stack's key, so a fresh context that inherits neutral rights
+    /// faults on the trampoline's first push (the #5554 #DF: PID 1's
+    /// USERSPACE_K stack under FRAME+TCB). Seeding FRAME+TCB+stack
+    /// domain is the narrowest rights set the task can start on —
+    /// its own stack, ordinary kernel memory, and the trap tables.
+    pub fn fresh(stack_top: u64, entry: u64, arg: u64, stack_domain: Option<u8>) -> Self {
+        let (domain_state, domain_kind) = match stack_domain {
+            Some(domain) => (
+                crate::x86_64::pks::pkrs_for_keys(
+                    (1u16 << crate::x86_64::pks::FRAME_KEY)
+                        | (1u16 << crate::x86_64::pks::FRAME_TCB_KEY)
+                        | (1u16 << (domain & 0xF)),
+                ),
+                1,
+            ),
+            None => (0, 0),
+        };
         Self {
             rbx: 0,
             rbp: 0,
@@ -150,10 +171,8 @@ impl KernelContext {
             rip: entry,
             // IF=1 (bit 9) + reserved bit 1.
             rflags: 0x202,
-            // A fresh task inherits the neutral state in which the executor
-            // dispatches it. Its first switch-out captures a concrete state.
-            domain_state: 0,
-            domain_kind: 0,
+            domain_state,
+            domain_kind,
         }
     }
 }
@@ -253,10 +272,13 @@ pub unsafe extern "C" fn kernel_switch(out: *mut KernelContext, incoming: *const
         "shl rdx, 32",
         "or rax, rdx",
         "mov r8, rax",
-        // Neutral FRAME+TCB PKRS. As with an identical FRAME CR3,
-        // kind 0 accurately records that no restore is needed on resume.
-        "cmp r8, 0x3ffffffc",
-        "je 5f",
+        // Save the concrete PKRS even when it is exactly neutral
+        // FRAME+TCB: canonicalising that to kind 0 ("inherit the
+        // dispatcher's rights") is only sound while the dispatcher
+        // is neutral, and a task resumed under a foreign scope's
+        // rights — or a domain-stack task whose yield happened at
+        // neutral rights — would fault on its own stack. The saved
+        // value is the task's rights; restore it verbatim.
         "mov eax, 0x3ffffffc",
         "xor edx, edx",
         "wrmsr",
@@ -431,7 +453,7 @@ pub mod tests {
 
     /// Sanity: `fresh()` populates the fields the asm expects.
     fn smoke_kernel_ctx_fresh_layout() -> TestResult {
-        let ctx = KernelContext::fresh(0xFFFF_FFFF_8000_DEAD, 0xFFFF_FFFF_8000_BEEF, 42);
+        let ctx = KernelContext::fresh(0xFFFF_FFFF_8000_DEAD, 0xFFFF_FFFF_8000_BEEF, 42, None);
         if ctx.rsp != 0xFFFF_FFFF_8000_DEAD {
             return TestResult::Fail("rsp wrong");
         }
@@ -443,6 +465,25 @@ pub mod tests {
         }
         if ctx.rbx != 0 || ctx.rbp != 0 || ctx.r12 != 0 || ctx.r13 != 0 || ctx.r14 != 0 {
             return TestResult::Fail("callee-saved should be zeroed on fresh");
+        }
+        if ctx.domain_kind != 0 {
+            return TestResult::Fail("FRAME stack should inherit neutral rights");
+        }
+        // A domain-keyed stack (USERSPACE_K = 8, PID 1's stack)
+        // seeds FRAME+TCB+stack-domain PKRS, never neutral: neutral
+        // denies the stack key and the trampoline's first push
+        // faults. Every other key stays denied.
+        let dom = KernelContext::fresh(0x1000, 0x2000, 0, Some(8));
+        let want = crate::x86_64::pks::pkrs_for_keys(
+            (1u16 << crate::x86_64::pks::FRAME_KEY)
+                | (1u16 << crate::x86_64::pks::FRAME_TCB_KEY)
+                | (1u16 << 8),
+        );
+        if dom.domain_kind != 1 || dom.domain_state != want {
+            return TestResult::Fail("domain stack fresh rights are not FRAME+TCB+domain");
+        }
+        if dom.domain_state == crate::x86_64::pks::pkrs_for_neutral_frame() {
+            return TestResult::Fail("domain stack seeded neutral rights");
         }
         TestResult::Pass
     }
@@ -516,6 +557,7 @@ pub mod tests {
             stack_top,
             child_trampoline as usize as u64,
             /* arg = */ 0xDEAD_BEEF,
+            None,
         );
 
         // Publish the contexts so child_body can find them.
@@ -650,7 +692,8 @@ pub mod tests {
         // Case 1: switch in with IF=1 stored in child_ctx. Child
         // should observe IF=1.
         let mut main_ctx = KernelContext::default();
-        let mut child_ctx = KernelContext::fresh(stack_top, child_trampoline as usize as u64, 0);
+        let mut child_ctx =
+            KernelContext::fresh(stack_top, child_trampoline as usize as u64, 0, None);
         // KernelContext::fresh seeds rflags = 0x202 (IF=1). Verify.
         if child_ctx.rflags & 0x200 == 0 {
             return TestResult::Fail("fresh() didn't set IF=1 in rflags");
@@ -691,7 +734,8 @@ pub mod tests {
         // Case 2: switch in with IF=0. Child observes IF=0.
         CHILD_IF_OBSERVED.store(0xFFFF, Ordering::Release);
         let mut main_ctx = KernelContext::default();
-        let mut child_ctx = KernelContext::fresh(stack_top, child_trampoline as usize as u64, 0);
+        let mut child_ctx =
+            KernelContext::fresh(stack_top, child_trampoline as usize as u64, 0, None);
         child_ctx.rflags = 0x2; // reserved bit 1 only; IF=0
         CHILD_CTX.store(&mut child_ctx as *mut _ as u64, Ordering::Release);
         MAIN_CTX.store(&mut main_ctx as *mut _ as u64, Ordering::Release);
@@ -750,7 +794,8 @@ pub mod tests {
         let mut stack = alloc::boxed::Box::<[u8; 8192]>::new([0u8; 8192]);
         let stack_top = (stack.as_mut_ptr() as u64).wrapping_add(8192) & !0xFu64;
         let mut main_ctx = KernelContext::default();
-        let mut child_ctx = KernelContext::fresh(stack_top, child_trampoline as usize as u64, 0);
+        let mut child_ctx =
+            KernelContext::fresh(stack_top, child_trampoline as usize as u64, 0, None);
         CHILD_CTX.store(&mut child_ctx as *mut _ as u64, Ordering::Release);
         MAIN_CTX.store(&mut main_ctx as *mut _ as u64, Ordering::Release);
 

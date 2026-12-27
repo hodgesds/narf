@@ -41,6 +41,21 @@ on:
       - "frame/src/x86_64/**"
       - "frame/src/bare_main.rs"
       - "arch/src/x86_64/smp.rs"
+      # Domain-keyed slab/stacks and the shared-global seam: a
+      # regression here boots to PID 1 and faults (#PF in a foreign
+      # domain's timer base, #DF on a domain stack), which is
+      # exactly what the guest uname verdict catches.
+      - "memory/src/slab.rs"
+      - "memory/src/slab/**"
+      - "memory/src/heap_backend.rs"
+      - "memory/src/kstack.rs"
+      - "time/src/timer.rs"
+      - "time/src/hrtimer.rs"
+      - "scheduler/src/stackful.rs"
+      - "scheduler/src/workqueue.rs"
+      - "scheduler/src/domain_scope.rs"
+      - "arch/src/x86_64/pks.rs"
+      - "arch/src/x86_64/kernel_ctx.rs"
       - "build/linker/x86_64.ld"
   push:
     branches: [main]
@@ -59,6 +74,21 @@ on:
       - "frame/src/x86_64/**"
       - "frame/src/bare_main.rs"
       - "arch/src/x86_64/smp.rs"
+      # Domain-keyed slab/stacks and the shared-global seam: a
+      # regression here boots to PID 1 and faults (#PF in a foreign
+      # domain's timer base, #DF on a domain stack), which is
+      # exactly what the guest uname verdict catches.
+      - "memory/src/slab.rs"
+      - "memory/src/slab/**"
+      - "memory/src/heap_backend.rs"
+      - "memory/src/kstack.rs"
+      - "time/src/timer.rs"
+      - "time/src/hrtimer.rs"
+      - "scheduler/src/stackful.rs"
+      - "scheduler/src/workqueue.rs"
+      - "scheduler/src/domain_scope.rs"
+      - "arch/src/x86_64/pks.rs"
+      - "arch/src/x86_64/kernel_ctx.rs"
       - "build/linker/x86_64.ld"
 
 concurrency:

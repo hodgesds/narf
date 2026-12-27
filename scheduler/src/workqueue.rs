@@ -77,6 +77,33 @@ use narf_time::timer::{self as wheel, TimerList, TimerRef};
 
 use crate::{Affinity, CpuId, TaskSpec};
 
+/// Leak `value` in shared (FRAME-keyed) memory. Workqueues and
+/// pools are kernel-global: whichever domain queues work, freezes,
+/// or runs a worker locks them, so allocating one through the
+/// global allocator inside a domain scope would land it in that
+/// domain's keyed slab window and fault for every foreign domain.
+/// See `narf_memory::alloc_shared`.
+fn leak_shared<T>(value: T) -> &'static mut T {
+    let layout = core::alloc::Layout::new::<T>();
+    let raw = narf_memory::alloc_shared(layout);
+    assert!(!raw.is_null(), "shared workqueue allocation failed");
+    let p = raw.cast::<T>();
+    // SAFETY: fresh, uniquely owned shared allocation of one `T`;
+    // leaked, so the reference is `'static`.
+    unsafe {
+        ptr::write(p, value);
+        &mut *p
+    }
+}
+
+/// A `Vec` whose buffer is shared memory, for the lists inside
+/// kernel-global workqueue state (see [`leak_shared`]).
+type SharedVec<T> = Vec<T, narf_memory::SharedAlloc>;
+
+fn shared_vec<T>() -> SharedVec<T> {
+    Vec::new_in(narf_memory::SharedAlloc)
+}
+
 /// A sleeping (async) work's future.
 pub type WorkFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
@@ -360,7 +387,7 @@ pub fn alloc_workqueue(name: &'static str, flags: u32, max_active: usize) -> &'s
     } else {
         max_active
     };
-    let wq: &'static Workqueue = Box::leak(Box::new(Workqueue {
+    let wq: &'static Workqueue = leak_shared(Workqueue {
         name,
         flags,
         max_active,
@@ -373,7 +400,7 @@ pub fn alloc_workqueue(name: &'static str, flags: u32, max_active: usize) -> &'s
             list: IrqSafeSpinLock::new(WorkList::new()),
             running: AtomicBool::new(false),
         }),
-    }));
+    });
     if flags & WQ_FREEZABLE != 0 {
         // One made during a freeze starts frozen. The registry's lock
         // orders this against the freeze and the thaw.
@@ -389,7 +416,8 @@ pub fn alloc_workqueue(name: &'static str, flags: u32, max_active: usize) -> &'s
 /// `workqueue_freezing`.
 static WQ_FREEZING: AtomicBool = AtomicBool::new(false);
 /// Every `WQ_FREEZABLE` workqueue (they are never freed).
-static FREEZABLE: IrqSafeSpinLock<Vec<&'static Workqueue>> = IrqSafeSpinLock::new(Vec::new());
+static FREEZABLE: IrqSafeSpinLock<SharedVec<&'static Workqueue>> =
+    IrqSafeSpinLock::new(Vec::new_in(narf_memory::SharedAlloc));
 
 /// `freeze_workqueues_begin`: work queued on a `WQ_FREEZABLE` workqueue
 /// from now on waits on its inactive list. Work already active runs to
@@ -502,11 +530,11 @@ struct PoolInner {
     nr_starting: usize,
     nr_running: usize,
     /// `idle_list`, oldest first.
-    idle: Vec<IdleWorker>,
+    idle: SharedVec<IdleWorker>,
     next_id: u64,
     /// `busy_hash`: works executing on this pool, with the queue sequence of
     /// the instance (compared by address only; never dereferenced).
-    busy: Vec<(usize, u64)>,
+    busy: SharedVec<(usize, u64)>,
 }
 
 impl PoolInner {
@@ -632,7 +660,7 @@ static CPU_POOLS: [[AtomicPtr<Pool>; 2]; MAX_CPUS] =
 static UNBOUND_POOL: AtomicPtr<Pool> = AtomicPtr::new(ptr::null_mut());
 
 fn new_pool(cpu: Option<u32>, highpri: bool) -> &'static Pool {
-    Box::leak(Box::new(Pool {
+    leak_shared(Pool {
         mayday_timer: TimerList::new(
             pool_mayday_fn,
             if cpu.is_some() {
@@ -649,12 +677,21 @@ fn new_pool(cpu: Option<u32>, highpri: bool) -> &'static Pool {
             nr_workers: 0,
             nr_starting: 0,
             nr_running: 0,
-            idle: Vec::new(),
+            idle: shared_vec(),
             next_id: 0,
-            busy: Vec::new(),
+            busy: shared_vec(),
         }),
         nr_done: AtomicU64::new(0),
-    }))
+    })
+}
+
+/// Address of `cpu`'s normal pool, 0 when unprepared (tests: a
+/// shared pool must not sit in a domain slab window).
+#[doc(hidden)]
+pub fn __pool_addr_for_test(cpu: usize) -> usize {
+    CPU_POOLS
+        .get(cpu)
+        .map_or(0, |p| p[0].load(Ordering::Acquire) as usize)
 }
 
 fn publish(slot: &AtomicPtr<Pool>, cpu: Option<u32>, highpri: bool) -> &'static Pool {
@@ -1160,7 +1197,8 @@ fn running_upto(w: &WorkStruct, seq: u64) -> bool {
 }
 
 /// Flush waiters, woken whenever a work finishes.
-static FLUSH_WAITERS: IrqSafeSpinLock<Vec<Waker>> = IrqSafeSpinLock::new(Vec::new());
+static FLUSH_WAITERS: IrqSafeSpinLock<SharedVec<Waker>> =
+    IrqSafeSpinLock::new(Vec::new_in(narf_memory::SharedAlloc));
 /// How many wakers [`FLUSH_WAITERS`] holds, so a completion with nobody
 /// waiting skips the lock. Written only under that lock.
 static NR_FLUSH_WAITERS: AtomicUsize = AtomicUsize::new(0);
@@ -1177,7 +1215,7 @@ fn wake_flushers() {
     let ws = {
         let mut waiters = FLUSH_WAITERS.lock();
         NR_FLUSH_WAITERS.store(0, Ordering::Relaxed);
-        core::mem::take(&mut *waiters)
+        core::mem::replace(&mut *waiters, shared_vec())
     };
     for w in ws {
         w.wake();
