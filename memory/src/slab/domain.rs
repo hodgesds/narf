@@ -192,35 +192,113 @@ pub fn phys_of(ptr: NonNull<u8>) -> Option<crate::PhysAddr> {
     Some(crate::PhysAddr::new(page_phys.raw() + offset))
 }
 
+/// First run of `n` clear bits in `used[..total]`, first fit, word
+/// at a time. The bit-at-a-time scan this replaces ran under the
+/// IRQ-masking `SLAB_VA_USED` lock over a 16K-page window: a nearly
+/// full window cost a lock hold proportional to pages scanned, paid
+/// by every concurrent grow of the domain spinning with IRQs masked.
+/// Whole clear words extend the current run in O(1); a mixed word is
+/// walked segment by segment with trailing-zero/one counts, so the
+/// scan is O(words + segments), never O(bits).
+fn find_clear_run(used: &[u64], total: usize, n: usize) -> Option<usize> {
+    if n == 0 || n > total {
+        return None;
+    }
+    // Clear run ending at the previous bit examined, if any.
+    let mut run_start = 0usize;
+    let mut run_len = 0usize;
+    for (wi, &word) in used.iter().enumerate() {
+        let base = wi * 64;
+        if base >= total {
+            break;
+        }
+        // Bits past `total` read as claimed, so a run never crosses
+        // the end of the window.
+        let valid = (total - base).min(64);
+        let tail_mask = if valid == 64 {
+            u64::MAX
+        } else {
+            (1u64 << valid) - 1
+        };
+        let mut clear = !word & tail_mask;
+        if clear == tail_mask {
+            if run_len == 0 {
+                run_start = base;
+            }
+            run_len += valid;
+            if run_len >= n {
+                return Some(run_start);
+            }
+            continue;
+        }
+        while clear != 0 {
+            let skip = clear.trailing_zeros() as usize;
+            let seg = (clear >> skip).trailing_ones() as usize;
+            // A segment at the word's first bit continues the run
+            // from the previous word; any other segment starts fresh
+            // (the claimed bits before it broke the run).
+            let (start, len) = if skip == 0 && run_len > 0 {
+                (run_start, run_len + seg)
+            } else {
+                (base + skip, seg)
+            };
+            if len >= n {
+                return Some(start);
+            }
+            // Only a segment reaching the word's end can continue
+            // into the next word.
+            if skip + seg == valid {
+                run_start = start;
+                run_len = len;
+            } else {
+                run_len = 0;
+            }
+            if seg == 64 {
+                break;
+            }
+            clear &= !(((1u64 << seg) - 1) << skip);
+        }
+        if clear == 0 && word & tail_mask == tail_mask {
+            // Fully claimed word: any run is broken.
+            run_len = 0;
+        }
+    }
+    None
+}
+
+/// Set or clear the bits `start..start + n`, word at a time.
+fn write_va_bits(used: &mut [u64], value: bool, start: usize, n: usize) {
+    let mut i = start;
+    let end = start + n;
+    while i < end {
+        let take = (64 - i % 64).min(end - i);
+        let mask = if take == 64 {
+            u64::MAX
+        } else {
+            ((1u64 << take) - 1) << (i % 64)
+        };
+        if value {
+            used[i / 64] |= mask;
+        } else {
+            used[i / 64] &= !mask;
+        }
+        i += take;
+    }
+}
+
 /// Claim a run of `n` consecutive window pages for `domain`, first
 /// fit. Returns the first page index, or `None` when the sub-window
 /// has no such run (capacity exhausted — a refusal, not a fallback).
+/// The claim is the reservation: mapping happens after this returns,
+/// with no VA lock held, and no second grow can claim the same pages.
 fn claim_va_pages(domain: DomainId, n: usize) -> Option<usize> {
     if n == 0 || n > SLAB_PAGES_PER_DOMAIN {
         return None;
     }
     let mut used = SLAB_VA_USED[usize::from(domain.raw()) % N_DOMAINS].lock();
-    let mut start = 0usize;
-    while start + n <= SLAB_PAGES_PER_DOMAIN {
-        // First claimed page at or after `start` inside the run.
-        let mut blocked = None;
-        for i in start..start + n {
-            if used[i / 64] & (1u64 << (i % 64)) != 0 {
-                blocked = Some(i);
-                break;
-            }
-        }
-        match blocked {
-            None => {
-                for i in start..start + n {
-                    used[i / 64] |= 1u64 << (i % 64);
-                }
-                return Some(start);
-            }
-            Some(i) => start = i + 1,
-        }
-    }
-    None
+    let start = find_clear_run(&*used, SLAB_PAGES_PER_DOMAIN, n)?;
+    write_va_bits(&mut *used, true, start, n);
+    Some(start)
 }
 
 /// Release a claim from [`claim_va_pages`]. The pages must already be
@@ -228,9 +306,7 @@ fn claim_va_pages(domain: DomainId, n: usize) -> Option<usize> {
 /// grow claim and map the same VA over a live leaf.
 fn release_va_pages(domain: DomainId, start: usize, n: usize) {
     let mut used = SLAB_VA_USED[usize::from(domain.raw()) % N_DOMAINS].lock();
-    for i in start..start + n {
-        used[i / 64] &= !(1u64 << (i % 64));
-    }
+    write_va_bits(&mut *used, false, start, n);
 }
 
 /// Page index of canonical window VA `va` inside `domain`'s sub-window.
@@ -319,7 +395,25 @@ fn release_slab_page(va: usize) {
 /// unkeyed and `f` runs as-is. PCID is deliberately not entered: its
 /// pages here are unkeyed, and a CR3 swap inside reclaim would be
 /// cost and risk for nothing.
+///
+/// The flip is pinned: IRQs are masked for the whole enter/run/exit,
+/// which also pins preemption and migration on this CPU (the timer
+/// that would preempt cannot fire). Unpinned, an IRQ handler would
+/// run under FRAME+owner rights the trap path did not grant it, and
+/// a preemption mid-flip would let the scheduler save the flipped
+/// PKRS/TCF as this task's domain state — or restore the caller's
+/// original rights on resume, leaving `f` to fault on the owner key
+/// it was entered to reach. `f` must therefore be bounded and
+/// non-allocating, and callers with bulk work chunk it (the
+/// deferred drain runs [`DRAIN_CHUNK`] entries per flip) so the
+/// mask is never held for a whole ring. The class locks `f` takes
+/// are IRQ-safe and nest inside the mask.
 fn with_owner_rights<R>(domain: DomainId, f: impl FnOnce() -> R) -> R {
+    narf_lib::sync::without_interrupts(|| with_owner_rights_pinned(domain, f))
+}
+
+/// [`with_owner_rights`] with the IRQ/preempt pin already held.
+fn with_owner_rights_pinned<R>(domain: DomainId, f: impl FnOnce() -> R) -> R {
     if !crate::domain_heap::is_protected() {
         return f();
     }
@@ -491,6 +585,12 @@ static DOMAIN_CLASSES: [[DomainClass; N_CLASSES]; N_DOMAINS] =
 /// against the freeing domain.
 const DEFERRED_CAP: usize = 128;
 
+/// Deferred frees drained per [`with_owner_rights`] flip. The flip
+/// masks IRQs (see there), so a full 128-entry ring drains as eight
+/// bounded chunks with the caller's rights and IRQ state restored
+/// between them, never one ring-long mask.
+const DRAIN_CHUNK: usize = 16;
+
 #[derive(Copy, Clone)]
 struct DeferredFree {
     ptr: usize,
@@ -564,21 +664,25 @@ pub fn drain_deferred(domain: DomainId) -> usize {
         n
     };
     // The push writes the free-list link into the owner page, which
-    // is keyed/tagged against whoever called the drain.
-    with_owner_rights(domain, || {
-        for entry in &batch[..n] {
-            // SAFETY: queued exactly once by dealloc_in_domain under
-            // its contract; accounting was settled at enqueue.
-            unsafe {
-                dealloc_direct(
-                    NonNull::new_unchecked(entry.ptr as *mut u8),
-                    domain,
-                    usize::from(entry.class),
-                    true,
-                )
-            };
-        }
-    });
+    // is keyed/tagged against whoever called the drain. Chunked:
+    // each flip masks IRQs, so no chunk holds the mask for the
+    // whole ring.
+    for chunk in batch[..n].chunks(DRAIN_CHUNK) {
+        with_owner_rights(domain, || {
+            for entry in chunk {
+                // SAFETY: queued exactly once by dealloc_in_domain under
+                // its contract; accounting was settled at enqueue.
+                unsafe {
+                    dealloc_direct(
+                        NonNull::new_unchecked(entry.ptr as *mut u8),
+                        domain,
+                        usize::from(entry.class),
+                        true,
+                    )
+                };
+            }
+        });
+    }
     if n > 0 {
         state(domain)
             .deferred_drained
@@ -2443,3 +2547,52 @@ kernel_test_in!(
     "memory/slab/domain",
     smoke_domain_slab_parallel_reclaim_claims
 );
+
+/// The word-wise VA claim scan agrees with a bit-by-bit first fit,
+/// across word edges and a ragged window end, and claim/release
+/// round-trips through the word-wise bit writer.
+fn smoke_domain_slab_va_claim_word_scan() -> TestResult {
+    // Deterministic pseudo-random claimed sets at several densities.
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for total in [1usize, 63, 64, 65, 130, 256, 300] {
+        for density in 0..3 {
+            let mut used = [0u64; 5];
+            for word in &mut used {
+                *word = match density {
+                    0 => next() & next() & next(),
+                    1 => next(),
+                    _ => next() | next(),
+                };
+            }
+            for n in [1usize, 2, 17, 64, 65, 129, 300] {
+                let brute = (0..=total.saturating_sub(n)).find(|&start| {
+                    n <= total && (start..start + n).all(|i| used[i / 64] & (1u64 << (i % 64)) == 0)
+                });
+                if find_clear_run(&used, total, n) != brute {
+                    return TestResult::Fail("find_clear_run disagrees with first fit");
+                }
+            }
+        }
+    }
+    // Claim then release a run crossing a word edge restores the set.
+    let mut used = [0u64; 4];
+    write_va_bits(&mut used, true, 60, 130);
+    if find_clear_run(&used, 256, 60) != Some(0)
+        || find_clear_run(&used, 256, 61) != Some(190)
+        || find_clear_run(&used, 256, 67).is_some()
+    {
+        return TestResult::Fail("write_va_bits claimed the wrong run");
+    }
+    write_va_bits(&mut used, false, 60, 130);
+    if used != [0; 4] {
+        return TestResult::Fail("write_va_bits did not release the run");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("memory/slab/domain", smoke_domain_slab_va_claim_word_scan);
