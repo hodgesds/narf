@@ -328,9 +328,24 @@ pub unsafe fn exit_qemu(code: u32) -> ! {
 /// # Safety
 /// As [`exit_qemu`].
 pub unsafe fn signal_exit(code: u32) {
-    // SAFETY: OUT to 0xF4 is benign if the device isn't attached, and
-    // exits cleanly if it is.
+    // Gate: port 0xF4 is QEMU's isa-debug-exit only in a QEMU/KVM
+    // guest. On real hardware it is an arbitrary I/O port that some
+    // other device may decode, so a fault there must never write it.
+    if !qemu_like() {
+        return;
+    }
+    // SAFETY: in a QEMU/KVM guest, OUT to 0xF4 is the debug-exit
+    // device (or undecoded); it exits cleanly if attached.
     unsafe {
         io_port::outb(0xF4, code as u8);
     }
+}
+
+/// Whether this is a QEMU guest (TCG or KVM-accelerated): the only
+/// place QEMU's debug-exit device and its guessed S5 encoding exist.
+pub fn qemu_like() -> bool {
+    matches!(
+        hypervisor::detect(),
+        hypervisor::Hypervisor::Kvm | hypervisor::Hypervisor::QemuTcg
+    )
 }

@@ -1163,6 +1163,29 @@ pub fn init_sci(ec_gpe_bit: Option<u8>) {
         }
         narf_interrupts::install_handler_named(vector, "acpi", 0, sci_irq);
 
+        // ACPICA `acpi_ev_fixed_event_initialize` + `acpi_enable_event`:
+        // clear every fixed/GPE status latch firmware left behind
+        // BEFORE the SCI line is routed, then arm the handler events
+        // and clear their status again. A PWRBTN latch set in legacy
+        // mode otherwise replays as a fresh press the moment the SCI
+        // goes live, and the drain powers the machine off for it.
+        let stale = narf_acpi::pm1_status_read();
+        if stale != 0 {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  acpi-ec: clearing stale PM1 status {stale:#06x} before SCI goes live (source=firmware-latch, not a button press)"
+            );
+        }
+        narf_acpi::clear_acpi_status();
+        for event in [
+            narf_acpi::events::ACPI_EVENT_POWER_BUTTON,
+            narf_acpi::events::ACPI_EVENT_SLEEP_BUTTON,
+            narf_acpi::events::ACPI_EVENT_RTC,
+        ] {
+            let _ = narf_acpi::events::set_fixed_event_enabled(event, true);
+            narf_acpi::events::clear_fixed_event(event);
+        }
+
         // Route the GSI through the IOAPIC owning it. Dest = BSP
         // (APIC id 0). SAFETY: vector + handler installed above
         // before this routes the line.
