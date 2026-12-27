@@ -47,6 +47,8 @@ use narf_bpf::prog::{BpfProg, BpfProgLoad, LoadMetadata, LoadRequest, ProgFile};
 use narf_bpf_verifier::kfunc::Context;
 use narf_capabilities::{Cap, Grant};
 
+use crate::socket::proc_sockets::current_net_ns_id;
+
 // ── `enum bpf_cmd`, from include/uapi/linux/bpf.h ───────────────────
 
 const BPF_MAP_CREATE: u32 = 0;
@@ -545,11 +547,11 @@ fn task_fd_query(attr_uptr: u64, size: usize) -> i64 {
 /// `bpf_prog_dev_bound_init` for a load with `prog_ifindex` (`dev_bound =
 /// !!attr->prog_ifindex`): an XDP program only (`SCHED_CLS` has no NARF
 /// hook), flags within `BPF_F_XDP_DEV_BOUND_ONLY | BPF_F_XDP_HAS_FRAGS`, frags
-/// only with `DEV_BOUND_ONLY`, a device of that ifindex (`-EINVAL`) with
-/// `ndo_bpf` (`bpf_dev_offload_check`: `-EOPNOTSUPP`); without
-/// `DEV_BOUND_ONLY` the program asks to be offloaded, and no NARF device is
-/// an offload device (`ondev->offdev`: `-EINVAL`). Returns the ifindex the
-/// program is bound to.
+/// only with `DEV_BOUND_ONLY`, a device of that ifindex in the caller's
+/// network namespace (`-EINVAL`) with `ndo_bpf` (`bpf_dev_offload_check`:
+/// `-EOPNOTSUPP`); without `DEV_BOUND_ONLY` the program asks to be offloaded, and
+/// no NARF device is an offload device (`ondev->offdev`: `-EINVAL`). Returns the device the
+/// program is bound to ([`narf_net::iface::DevUid::raw`]).
 fn prog_dev_bound_init(prog_type: u32, prog_flags: u32, ifindex: u32) -> Result<u32, i64> {
     if prog_type != BPF_PROG_TYPE_XDP {
         return Err(-EINVAL);
@@ -562,10 +564,8 @@ fn prog_dev_bound_init(prog_type: u32, prog_flags: u32, ifindex: u32) -> Result<
     if prog_flags & BPF_F_XDP_HAS_FRAGS != 0 && prog_flags & BPF_F_XDP_DEV_BOUND_ONLY == 0 {
         return Err(-EINVAL);
     }
-    let Some(dev) = narf_net::iface::snapshot_all()
-        .into_iter()
-        .find(|nic| nic.ifindex == ifindex)
-    else {
+    let net_ns_id = current_net_ns_id();
+    let Some(dev) = narf_net::iface::by_index_in(net_ns_id, ifindex) else {
         return Err(-EINVAL);
     };
     if narf_net::bypass::classifier::xdp_device(&dev.name).is_none() {
@@ -575,7 +575,7 @@ fn prog_dev_bound_init(prog_type: u32, prog_flags: u32, ifindex: u32) -> Result<
     if prog_flags & BPF_F_XDP_DEV_BOUND_ONLY == 0 {
         return Err(-EINVAL);
     }
-    Ok(ifindex)
+    Ok(dev.uid.raw())
 }
 
 /// What `bpf_prog_load()` asks for on top of the CAP_BPF that the syscall gate
@@ -704,9 +704,9 @@ fn prog_load(attr_uptr: u64, size: usize) -> i64 {
     } else {
         0
     };
-    let xdp_dev_bound_ifindex = if prog_ifindex != 0 {
+    let xdp_dev_bound_uid = if prog_ifindex != 0 {
         match prog_dev_bound_init(prog_type, u32_at(&attr, PL_PROG_FLAGS), prog_ifindex) {
-            Ok(i) => i,
+            Ok(dev) => dev,
             Err(e) => return e,
         }
     } else {
@@ -728,7 +728,7 @@ fn prog_load(attr_uptr: u64, size: usize) -> i64 {
             linux_prog_type: Some(prog_type),
             // `prog->aux->xdp_has_frags = attr->prog_flags & BPF_F_XDP_HAS_FRAGS`.
             xdp_has_frags: u32_at(&attr, PL_PROG_FLAGS) & BPF_F_XDP_HAS_FRAGS != 0,
-            xdp_dev_bound_ifindex,
+            xdp_dev_bound_uid,
             // bpf_allow_ptr_leaks: "bpf_token_capable(token, CAP_PERFMON)".
             hides_pointers: !bpf_token_capable(CAP_PERFMON),
         },
@@ -1558,7 +1558,7 @@ fn xsk_map_update(a: &ElemArgs, value: &[u8]) -> i64 {
         Ok(w) => w,
         Err(e) => return -(i64::from(e.errno())),
     };
-    match write.update(&a.key, &id.to_le_bytes(), 0) {
+    match write.update(current_net_ns_id(), &a.key, &id.to_le_bytes(), 0) {
         Ok(()) => 0,
         Err(e) => -(i64::from(e.errno())),
     }
@@ -1664,7 +1664,7 @@ fn map_update_elem(attr_uptr: u64, size: usize) -> i64 {
         Ok(w) => w,
         Err(e) => return -(i64::from(e.errno())),
     };
-    match write.update(&a.key, &value, a.flags) {
+    match write.update(current_net_ns_id(), &a.key, &value, a.flags) {
         Ok(()) => 0,
         Err(e) => -(i64::from(e.errno())),
     }
@@ -1686,7 +1686,8 @@ fn map_delete_elem(attr_uptr: u64, size: usize) -> i64 {
         if i >= a.map.attr().max_entries {
             return -EINVAL;
         }
-        return match write.update(&a.key, &0u32.to_le_bytes(), 0) {
+        // The value of an XSK map names no network device.
+        return match write.update(0, &a.key, &0u32.to_le_bytes(), 0) {
             Ok(()) => 0,
             Err(e) => -(i64::from(e.errno())),
         };
@@ -1930,11 +1931,18 @@ fn map_batch_read(attr_uptr: u64, size: usize, and_delete: bool) -> i64 {
                 break;
             }
         }
-        // A key `next_key` just handed us that `lookup` cannot find raced away
-        // under a concurrent delete. Stop cleanly; the caller re-drives from
-        // the cursor written below.
-        if map.lookup(&key_buf, &mut val_buf).is_err() {
-            break;
+        match map.lookup(&key_buf, &mut val_buf) {
+            Ok(()) => {}
+            // `generic_map_lookup_batch`: "goto next_key" for a devmap slot that
+            // holds no device.
+            Err(MapError::NotFound) if map.attr().kind.is_devmap() => {
+                prev = Some(key_buf.clone());
+                continue;
+            }
+            // A key `next_key` just handed us that `lookup` cannot find raced
+            // away under a concurrent delete. Stop cleanly; the caller re-drives
+            // from the cursor written below.
+            Err(_) => break,
         }
         if and_delete {
             match write
@@ -2040,6 +2048,7 @@ fn map_batch_write(attr_uptr: u64, size: usize, delete: bool) -> i64 {
         Err(e) => return -(i64::from(e.errno())),
     };
 
+    let net_ns_id = current_net_ns_id();
     let mut done: u32 = 0;
     let mut result: i64 = 0;
     while done < count_in {
@@ -2058,7 +2067,7 @@ fn map_batch_write(attr_uptr: u64, size: usize, delete: bool) -> i64 {
                 Ok(v) => v,
                 Err(e) => return -(e as i64),
             };
-            write.update(&key, &value, elem_flags)
+            write.update(net_ns_id, &key, &value, elem_flags)
         };
         if let Err(e) = r {
             result = -(i64::from(e.errno()));

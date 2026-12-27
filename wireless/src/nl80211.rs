@@ -1871,15 +1871,15 @@ fn wiphy_from_attrs(
                 return Err(ENODEV);
             }
             let wdev_ifindex = wdev as u32;
-            let from_wdev_netdev = narf_net::netlink_route::iface_name_for_index(wdev_ifindex)
-                .filter(|name| narf_net::iface::lookup_in(namespace, name).is_some())
-                .and_then(|name| {
-                    interfaces
-                        .iter()
-                        .find(|iface| iface.name() == name)
-                        .and_then(|iface| crate::registry::wiphy_index(iface.wiphy_id()))
-                })
-                .ok_or(ENODEV)?;
+            let from_wdev_netdev =
+                narf_net::netlink_route::iface_name_for_index_in(namespace, wdev_ifindex)
+                    .and_then(|name| {
+                        interfaces
+                            .iter()
+                            .find(|iface| iface.name() == name)
+                            .and_then(|iface| crate::registry::wiphy_index(iface.wiphy_id()))
+                    })
+                    .ok_or(ENODEV)?;
             if from_wdev_netdev != from_wdev {
                 return Err(EINVAL);
             }
@@ -1891,9 +1891,7 @@ fn wiphy_from_attrs(
         wiphy = Some(from_wdev);
     }
     if let Some(ifindex) = ifindex {
-        if let Some(name) = narf_net::netlink_route::iface_name_for_index(ifindex)
-            .filter(|name| narf_net::iface::lookup_in(namespace, name).is_some())
-        {
+        if let Some(name) = narf_net::netlink_route::iface_name_for_index_in(namespace, ifindex) {
             let from_netdev = interfaces
                 .iter()
                 .find(|iface| iface.name() == name)
@@ -1937,9 +1935,8 @@ fn dump_wiphy_filter(
         };
     }
     if let Some(ifindex) = find_attr(attrs, NL80211_ATTR_IFINDEX).and_then(|raw| u32_of(raw).ok()) {
-        let name = narf_net::netlink_route::iface_name_for_index(ifindex)
-            .filter(|name| narf_net::iface::lookup_in(namespace, name).is_some())
-            .ok_or(ENODEV)?;
+        let name =
+            narf_net::netlink_route::iface_name_for_index_in(namespace, ifindex).ok_or(ENODEV)?;
         if let Some(index) = interfaces
             .iter()
             .find(|iface| iface.name() == name)

@@ -52,6 +52,7 @@ use super::addrs::AddrScope;
 use super::exception::ExceptionTable;
 use crate::fib_rules::{FibRule, RuleSet};
 use crate::netlink_route::{RTM_DELROUTE, RTN_UNICAST};
+use crate::obj_memory::ObjMemory;
 use crate::per_net::PerNet;
 use crate::prefix_trie::{At, PrefixTrie};
 use crate::route::{refusal, refused, NoRoute, TABLE_LOCAL, TABLE_MAIN};
@@ -146,7 +147,12 @@ struct NamespacedRoute {
     dead: bool,
     /// RTNH_F_LINKDOWN: the device has no carrier.
     linkdown: bool,
+    /// `fib6_node_kmem` is SLAB_ACCOUNT. Empty for a route of the kernel's own.
+    _memory: ObjMemory,
 }
+
+/// What a route of its own prefix takes.
+pub(super) const ROUTE_MEMORY: usize = Fib6::NODE + size_of::<NamespacedRoute>();
 
 impl NamespacedRoute {
     fn new(net_ns_id: u64, route: Route, learned: bool) -> Self {
@@ -160,6 +166,7 @@ impl NamespacedRoute {
             ask: false,
             dead: false,
             linkdown: false,
+            _memory: ObjMemory::default(),
         }
     }
 

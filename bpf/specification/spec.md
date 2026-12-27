@@ -280,6 +280,14 @@ that can still mutate the ring. That page is the only one of a ring buffer a
 mapping can write (`ringbuf_map_mmap_kern`): a writable `mmap` of any other
 range is `EPERM`, and a mapping made without `PROT_WRITE` never gains it.
 
+A devmap slot (`devmap::DevMap`) holds a network device. `SysWrite::update(net_ns_id,
+key, value, flags)` takes the caller's network namespace, of which the written
+ifindex is a number (`dev_map_update_elem`; `EINVAL` for one that no device has
+there). Lookups give that number back, and `BpfMap::devmap_lookup` the device
+(`narf_net::iface::DevUid::port`). A slot is empty again once its device ends or
+moves to another namespace (`dev_map_notification`). A program's `bpf_redirect`
+names a device of the namespace of the frame's own device.
+
 `BPF_PROG_BIND_MAP` adds an object-wide, post-load lifetime reference from a
 program to a map. It never extends the verifier-visible or executable map set:
 only maps resolved from the instruction image at load time may be addressed by
@@ -560,7 +568,7 @@ handed in by `run_xdp_buff` / `run_xdp_meta`): 0 with the outputs written,
 also accepts packet or map memory there, NARF the stack only). They take a
 read-only context
 (`XdpMdCtx`), so the verifier keeps proven packet bounds across them, and a
-program calling one must be device-bound: `LoadMetadata::xdp_dev_bound_ifindex`
+program calling one must be device-bound: `LoadMetadata::xdp_dev_bound_uid`
 (`BPF_F_XDP_DEV_BOUND_ONLY` with `prog_ifindex`, `bpf_prog_dev_bound_init`),
 else `LoadError::MetadataKfuncNotDevBound` (`-EINVAL`, "metadata kfuncs
 require device-bound program"). A device-bound program attaches only to its

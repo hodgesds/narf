@@ -5158,7 +5158,7 @@ impl VirtioNetPci {
             // headroom to convert in place, so the xdp_frame is a copy; a
             // failure is XDP_DROP.
             XdpAction::RedirectCpu { cpu } => {
-                let dev_rx = narf_net::iface::ifindex_of(name).unwrap_or(0);
+                let dev_rx = narf_net::iface::port_of(name).unwrap_or(0);
                 let queued = classifier::xdp_frame_copy(&XdpFrame::linear(frame), dev_rx)
                     .ok_or(-12)
                     .and_then(|f| classifier::cpu_map_enqueue(cpu, f));
@@ -5210,7 +5210,7 @@ impl VirtioNetPci {
                 let mut ports = [0u32; classifier::MAX_XDP_BROADCAST_PORTS];
                 let (n, exclude) = classifier::take_xdp_broadcast(&mut ports);
                 let ingress = if exclude {
-                    narf_net::iface::ifindex_of(name)
+                    narf_net::iface::port_of(name)
                 } else {
                     None
                 };

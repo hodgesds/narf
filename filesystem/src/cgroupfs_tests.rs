@@ -6129,6 +6129,93 @@ kernel_test_in!(
     smoke_cgroup_xattrs_go_with_the_cgroup
 );
 
+/// The buffers of a socket are charged to the cgroup its maker was in: up to
+/// `memory.max`, past it only by force, shown as `sock` in `memory.stat`, and
+/// given back also after the cgroup was removed. What a CPU keeps ready for
+/// sockets is there for any other charge.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_memcg_socket_memory() -> TestResult {
+    use crate::cgroupfs::memory;
+    use narf_memory::{KernelCharge, SockMemcg, PAGE_SIZE};
+    const NAME: &str = "t_memcg_sock";
+    crate::cgroupfs::register_controller(Arc::new(memory::MemoryController));
+    let sock_stat = |cg: &Arc<dyn DirOps>| {
+        read_attr(cg, "memory.stat")
+            .unwrap_or_default()
+            .lines()
+            .find_map(|line| line.strip_prefix("sock ")?.parse::<u64>().ok())
+    };
+    let run = |cg: &Arc<dyn DirOps>| -> Result<(), &'static str> {
+        let memcg = SockMemcg::current();
+        if !memcg.is_some() {
+            return Err("a socket made in a cgroup is not charged to it");
+        }
+        if !memcg.charge(1, false) || sock_stat(cg) != Some(PAGE_SIZE) {
+            return Err("memory.stat does not show the memory of a socket");
+        }
+        // The write takes back what the CPU keeps.
+        if write_attr(cg, "memory.max", b"8192").is_err() || read_current(cg) != PAGE_SIZE {
+            return Err("a lower memory.max left unused pages with the CPUs");
+        }
+        if !memcg.charge(1, false) || memcg.charge(1, false) || read_current(cg) != 2 * PAGE_SIZE {
+            return Err("socket memory does not end at memory.max");
+        }
+        // Not the batches that did not fit before.
+        let events = read_attr(cg, "memory.events.local").unwrap_or_default();
+        if !events.lines().any(|line| line == "max 1") {
+            return Err("memory.events does not count the one refusal");
+        }
+        if !memcg.charge(1, true) || sock_stat(cg) != Some(3 * PAGE_SIZE) {
+            return Err("a charge that must not fail was refused");
+        }
+        memcg.uncharge(3);
+        if sock_stat(cg) != Some(0) {
+            return Err("memory given back is still shown as a socket's");
+        }
+        let Some(other) = KernelCharge::current(2 * PAGE_SIZE) else {
+            return Err("pages no socket has kept another charge out");
+        };
+        if read_current(cg) != 2 * PAGE_SIZE {
+            return Err("pages no socket has are still charged");
+        }
+        drop(other);
+        // The cgroup goes before its socket.
+        if !memcg.charge(1, false) {
+            return Err("a charge below memory.max was refused");
+        }
+        task_exited(MEMCG_SOCK_PID);
+        if poll_once(root_dir().rmdir(NAME)) != Some(Ok(())) {
+            return Err("a cgroup with a socket cannot be removed");
+        }
+        let clone = memcg.clone();
+        drop(memcg);
+        if !clone.charge(1, false) || clone.charge(2, false) {
+            return Err("a removed cgroup does not keep its limit");
+        }
+        clone.uncharge(2);
+        Ok(())
+    };
+    with_root_controller("memory", NAME, |cg| {
+        if attach_pid(cg, MEMCG_SOCK_PID).is_err() {
+            return TestResult::Fail("attach pid failed");
+        }
+        let outcome = with_test_pid_provider(|| {
+            set_test_pid(MEMCG_SOCK_PID);
+            run(cg)
+        });
+        task_exited(MEMCG_SOCK_PID);
+        narf_memory::memcg::__run_requests_for_test();
+        match outcome {
+            Ok(()) => TestResult::Pass,
+            Err(why) => TestResult::Fail(why),
+        }
+    })
+}
+#[cfg(feature = "cgroup-memory")]
+const MEMCG_SOCK_PID: u64 = 4_200_000_190;
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!("filesystem/cgroupfs/memcg", smoke_memcg_socket_memory);
+
 // ── Trees as deep as userspace makes them ───────────────────────────
 
 /// Levels of the trees below: far more than the kernel stack has room for if

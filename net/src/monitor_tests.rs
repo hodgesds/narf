@@ -90,7 +90,7 @@ fn raw_capture() -> Result<(), &'static str> {
         || dev.xmit(&[0; 60]).is_ok()
         || dev.xmit_direct(&[0; 60]).is_ok()
         || iface::send_on(&fixture.name, &[0; 60]).is_ok()
-        || iface::send_on_ifindex(dev.ifindex, &[0; 60]).is_ok()
+        || iface::send_on_in(dev.net_ns_id, &fixture.name, &[0; 60]).is_ok()
         || iface::for_dst([203, 0, 113, 1]).is_some_and(|egress| egress.ifindex == dev.ifindex)
     {
         return Err("monitor accepted injection or Ethernet/IP routing");

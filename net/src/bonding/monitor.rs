@@ -251,14 +251,14 @@ fn bond_miimon_inspect(s: &mut BondState, up: &UpSet) -> bool {
     let (updelay, downdelay) = (s.params.updelay, s.params.downdelay);
     // With no slave to send on, one that comes up is used at once.
     let mut ignore_updelay = if s.params.mode == BOND_MODE_ACTIVEBACKUP {
-        s.curr_active == 0
+        s.curr_active == iface::DevUid::NONE
     } else {
         s.params.can_use_xmit_hash() && s.usable.is_empty()
     };
     let mut commit = false;
     for sl in &mut s.slaves {
         sl.link_new_state = None;
-        let link_state = up.has(sl.ifindex);
+        let link_state = up.has(sl.uid);
         match sl.link {
             BOND_LINK_UP | BOND_LINK_FAIL => {
                 if sl.link == BOND_LINK_UP {
@@ -316,19 +316,19 @@ fn bond_miimon_inspect(s: &mut BondState, up: &UpSet) -> bool {
 /// that calls for it, and set the bond's carrier. rtnl held.
 fn bond_miimon_commit(bond: &Arc<BondDev>, up: &UpSet) {
     let mut devs: Vec<iface::NetIfaceSnapshot> = {
-        let ids: Vec<u32> = {
+        let ids: Vec<iface::DevUid> = {
             let s = bond.state.lock();
             s.slaves
                 .iter()
                 .filter(|sl| sl.link_new_state == Some(BOND_LINK_UP))
-                .map(|sl| sl.ifindex)
+                .map(|sl| sl.uid)
                 .collect()
         };
-        ids.into_iter().filter_map(iface::lookup_ifindex).collect()
+        ids.into_iter().filter_map(iface::lookup_uid).collect()
     };
-    devs.sort_unstable_by_key(|dev| dev.ifindex);
+    devs.sort_unstable_by_key(|dev| dev.uid);
     let mut actions = ad::Actions::default();
-    let mut lb_changes: Vec<(u32, bool)> = Vec::new();
+    let mut lb_changes: Vec<(iface::DevUid, bool)> = Vec::new();
     let (do_failover, hashes, changed) = {
         let mut guard = bond.state.lock();
         let s = &mut *guard;
@@ -349,7 +349,7 @@ fn bond_miimon_commit(bond: &Arc<BondDev>, up: &UpSet) {
             };
             let before = (sl.link, sl.backup);
             if new == BOND_LINK_UP {
-                let dev = devs.binary_search_by_key(&sl.ifindex, |dev| dev.ifindex);
+                let dev = devs.binary_search_by_key(&sl.uid, |dev| dev.uid);
                 let dev = dev.ok().map(|at| &devs[at]);
                 if !update_speed_duplex(sl, dev) && s.params.needs_speed_duplex() {
                     // "failed to get link speed/duplex": a slave in use goes
@@ -376,7 +376,7 @@ fn bond_miimon_commit(bond: &Arc<BondDev>, up: &UpSet) {
                         // "make it immediately active"
                         sl.backup = false;
                     }
-                    if active_prio.is_none_or(|prio| sl.prio > prio) || sl.ifindex == s.primary {
+                    if active_prio.is_none_or(|prio| sl.prio > prio) || sl.uid == s.primary {
                         do_failover = true;
                     }
                 }
@@ -387,7 +387,7 @@ fn bond_miimon_commit(bond: &Arc<BondDev>, up: &UpSet) {
                     if matches!(mode, BOND_MODE_ACTIVEBACKUP | BOND_MODE_8023AD) {
                         set_slave_inactive_flags(&s.params, sl);
                     }
-                    if sl.ifindex == s.curr_active {
+                    if sl.uid == s.curr_active {
                         do_failover = true;
                     }
                 }
@@ -400,7 +400,7 @@ fn bond_miimon_commit(bond: &Arc<BondDev>, up: &UpSet) {
             if matches!(new, BOND_LINK_UP | BOND_LINK_DOWN) {
                 let link_up = new == BOND_LINK_UP;
                 if s.params.is_lb() {
-                    lb_changes.push((sl.ifindex, link_up));
+                    lb_changes.push((sl.uid, link_up));
                 } else if mode == BOND_MODE_8023AD {
                     ad_changes.push((at, link_up));
                 }
@@ -410,8 +410,8 @@ fn bond_miimon_commit(bond: &Arc<BondDev>, up: &UpSet) {
         (do_failover, s.params.can_use_xmit_hash(), changed)
     };
     actions.run(bond);
-    for (ifindex, link_up) in lb_changes {
-        alb::handle_link_change(bond, ifindex, link_up);
+    for (uid, link_up) in lb_changes {
+        alb::handle_link_change(bond, uid, link_up);
     }
     if hashes {
         bond_update_slave_arr(bond);

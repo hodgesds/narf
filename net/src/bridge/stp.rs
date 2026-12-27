@@ -28,7 +28,7 @@ use super::{
     l2_fdb, Bridge, Fdb, Mdb, Port, BRIDGES, BR_STATE_BLOCKING, BR_STATE_DISABLED,
     BR_STATE_FORWARDING, BR_STATE_LEARNING, BR_STATE_LISTENING, EBUSY, EINVAL,
 };
-use crate::iface;
+use crate::iface::{self, DevUid};
 
 const ERANGE: i32 = 34;
 const ENETDOWN: i32 = 100;
@@ -140,17 +140,17 @@ impl ConfigBpdu {
 /// What the state machine leaves to be done without the lock.
 #[derive(Debug, Default)]
 pub(super) struct Actions {
-    /// BPDUs, each with the interface index of the port it leaves through.
-    bpdus: Vec<(u32, Vec<u8>)>,
+    /// BPDUs, each with the port it leaves through.
+    bpdus: Vec<(DevUid, Vec<u8>)>,
     /// `br_ifinfo_notify(RTM_NEWLINK, NULL, p)`: ports whose state changed.
-    notify: Vec<u32>,
+    notify: Vec<DevUid>,
     /// `br_fdb_cleanup_by_dst` and `br_multicast_disable_port`: ports that
     /// were disabled.
-    flush: Vec<u32>,
+    flush: Vec<DevUid>,
 }
 
 impl Actions {
-    fn run(self, bridge: &str, fdb: &Fdb<u32>, mdb: &Mdb) {
+    fn run(self, bridge: &str, fdb: &Fdb<DevUid>, mdb: &Mdb) {
         for port in self.flush {
             fdb.retain(|e| e.is_static || e.dst != port);
             mdb.leave_all(port);
@@ -166,8 +166,8 @@ impl Actions {
 }
 
 /// `br_send_bpdu`.
-fn send_bpdu(port: u32, bpdu: &[u8]) {
-    let Some(dev) = iface::lookup_ifindex(port) else {
+fn send_bpdu(port: DevUid, bpdu: &[u8]) {
+    let Some(dev) = iface::lookup_uid(port) else {
         return;
     };
     let len = LLC.len() + bpdu.len();
@@ -362,15 +362,15 @@ impl Stp<'_> {
         Some(self.now + delay.max(1))
     }
 
-    /// The place of the port that is device `ifindex`.
-    pub(super) fn port_of(&self, ifindex: u32) -> Option<usize> {
-        self.br.ports.iter().position(|p| p.ifindex == ifindex)
+    /// The place of the port that is device `uid`.
+    pub(super) fn port_of(&self, uid: DevUid) -> Option<usize> {
+        self.br.ports.iter().position(|p| p.uid == uid)
     }
 
     fn notify(&mut self, at: usize) {
-        let ifindex = self.br.ports[at].ifindex;
-        if !self.out.notify.contains(&ifindex) {
-            self.out.notify.push(ifindex);
+        let uid = self.br.ports[at].uid;
+        if !self.out.notify.contains(&uid) {
+            self.out.notify.push(uid);
         }
     }
 
@@ -483,7 +483,7 @@ impl Stp<'_> {
         p.config_pending = false;
         if stp {
             p.hold_timer = hold;
-            self.out.bpdus.push((p.ifindex, bpdu.encode()));
+            self.out.bpdus.push((p.uid, bpdu.encode()));
         }
     }
 
@@ -503,10 +503,10 @@ impl Stp<'_> {
 
     /// `br_transmit_tcn`.
     fn transmit_tcn(&mut self) {
-        let root = self.br.root_port().map(|p| p.ifindex);
-        if let (Some(ifindex), true) = (root, self.br.stp) {
+        let root = self.br.root_port().map(|p| p.uid);
+        if let (Some(uid), true) = (root, self.br.stp) {
             let tcn: [u8; TCN_LEN] = [0, 0, 0, BPDU_TYPE_TCN];
-            self.out.bpdus.push((ifindex, tcn.to_vec()));
+            self.out.bpdus.push((uid, tcn.to_vec()));
         }
     }
 
@@ -766,13 +766,13 @@ impl Stp<'_> {
 
     /// `br_stp_enable_bridge` of `ndo_open`; `usable` tells whether a device
     /// is up and has carrier. The device is up only once it was opened.
-    pub(super) fn enable_bridge(&mut self, usable: impl Fn(u32) -> bool) {
+    pub(super) fn enable_bridge(&mut self, usable: impl Fn(DevUid) -> bool) {
         if self.br.stp {
             self.br.hello_timer = self.after(self.br.times.hello_time);
         }
         self.config_bpdu_generation();
         for at in 0..self.br.ports.len() {
-            if usable(self.br.ports[at].ifindex) {
+            if usable(self.br.ports[at].uid) {
                 self.enable_port(at);
             }
         }
@@ -813,10 +813,10 @@ impl Stp<'_> {
         p.message_age_timer = None;
         p.forward_delay_timer = None;
         p.hold_timer = None;
-        let ifindex = p.ifindex;
+        let uid = p.uid;
         self.notify(at);
-        if !self.out.flush.contains(&ifindex) {
-            self.out.flush.push(ifindex);
+        if !self.out.flush.contains(&uid) {
+            self.out.flush.push(uid);
         }
         self.reconfigure(was_root);
     }
@@ -877,10 +877,10 @@ impl Stp<'_> {
     /// without ports has the zero address.
     pub(super) fn recalculate_bridge_id(
         &mut self,
-        address: impl Fn(u32) -> Option<[u8; 6]>,
+        address: impl Fn(DevUid) -> Option<[u8; 6]>,
     ) -> Option<[u8; 6]> {
         let ports = self.br.ports.iter();
-        let addr = ports.filter_map(|p| address(p.ifindex)).min();
+        let addr = ports.filter_map(|p| address(p.uid)).min();
         let addr = addr.unwrap_or([0; 6]);
         if self.br.bridge_id[2..] == addr {
             return None;
@@ -1107,11 +1107,11 @@ mod kernel_smoke {
         }
     }
 
-    /// A port of `bridge`, as a device with cost 100 gives it.
-    fn port(bridge: &Bridge, ifindex: u32) -> Port {
+    /// A port of `bridge`, as device `number` with cost 100 gives it.
+    fn port(bridge: &Bridge, number: u32) -> Port {
         Port {
-            ifindex,
-            name: alloc::format!("p{ifindex}"),
+            uid: DevUid::from_raw(number),
+            name: alloc::format!("p{number}"),
             port_no: bridge.ports.len() as u16 + 1,
             state: BR_STATE_DISABLED,
             flags: BR_LEARNING,
@@ -1136,8 +1136,8 @@ mod kernel_smoke {
     /// Bridges with STP, whose ports are joined by wires.
     struct Net {
         bridges: Vec<Bridge>,
-        /// The interface indexes of the two ports of a wire; a port of bridge
-        /// `n` has the index `10 * n + 1` or `10 * n + 2`.
+        /// The devices of the two ports of a wire; a port of bridge `n` is
+        /// `10 * n + 1` or `10 * n + 2`.
         wires: Vec<(u32, u32)>,
         now: u64,
         sent: VecDeque<(u32, Vec<u8>)>,
@@ -1175,6 +1175,7 @@ mod kernel_smoke {
                 out: &mut out,
             });
             for (from, bpdu) in out.bpdus {
+                let from = from.raw();
                 let to = self.wires.iter().find_map(|(a, b)| {
                     if from == *a {
                         Some(*b)
@@ -1200,7 +1201,7 @@ mod kernel_smoke {
                     frame.extend_from_slice(&LLC);
                     frame.extend_from_slice(&bpdu);
                     self.on(to as usize / 10, |stp| {
-                        if let Some(at) = stp.port_of(to) {
+                        if let Some(at) = stp.port_of(DevUid::from_raw(to)) {
                             stp.receive(at, &frame);
                         }
                     });

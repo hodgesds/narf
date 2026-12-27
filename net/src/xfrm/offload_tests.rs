@@ -866,7 +866,9 @@ fn sa_errnos(bed: &Bed) -> R {
         add(ns, &x, &[(XFRMA_OFFLOAD_DEV, &xuo(0, 0))]) == 0
             && sa_of(ns, 0x10, B_IP)
                 .and_then(|x| x.offload())
-                .is_some_and(|o| o.ifindex == hw && o.ty == XFRM_DEV_OFFLOAD_CRYPTO),
+                .is_some_and(
+                    |o| o.to_user().ifindex == hw as i32 && o.ty == XFRM_DEV_OFFLOAD_CRYPTO
+                ),
         "ifindex 0 offloads to the route's device"
     );
     check!(del_sa(ns, 0x10, B_IP) == 0, "DELSA");
@@ -1206,7 +1208,7 @@ fn crypto_tx(bed: &Bed) -> R {
             && hw.first().and_then(|(_, f)| xo.seq(f)) == Some(1)
             && xo.esp_offset == 20
             && xo.proto == IPPROTO_UDP
-            && xo.ifindex.get() == bed.hw_ifindex,
+            && crate::iface::uid_of(&bed.hw).is_some_and(|dev| dev.raw() == xo.dev.get()),
         "xfrm_offload of the frame"
     );
     pump(bed);
@@ -1636,13 +1638,14 @@ fn teardown_events(bed: &Bed) -> R {
         n.states().len() == 3 && n.policies().len() == 1,
         "down without the feature keeps them"
     );
+    let dev = crate::iface::uid_of(&bed.hw).ok_or("no NIC")?;
     crate::iface::unregister(&bed.hw);
     check!(model_empty(), "NETDEV_UNREGISTER emptied the NIC");
     check!(
         n.states().len() == 1 && n.policies().is_empty(),
         "NETDEV_UNREGISTER deleted them"
     );
-    check!(xfrmdev_ops(hw).is_none(), "the ops went with the device");
+    check!(xfrmdev_ops(dev).is_none(), "the ops went with the device");
     Ok(())
 }
 
@@ -1698,7 +1701,7 @@ fn migrate(bed: &Bed) -> R {
     let x = sa_of(NS_A, 0x61, c).ok_or("moved SA")?;
     let o = x.offload().ok_or("the offload was inherited")?;
     check!(
-        o.ifindex == hw && o.ty == XFRM_DEV_OFFLOAD_CRYPTO,
+        o.to_user().ifindex == hw as i32 && o.ty == XFRM_DEV_OFFLOAD_CRYPTO,
         "same device, crypto"
     );
     check!(

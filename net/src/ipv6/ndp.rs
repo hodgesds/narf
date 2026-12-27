@@ -393,6 +393,7 @@ pub fn neigh_lookup_in(net_ns_id: u64, iface: &str, ip: &[u8; 16]) -> Option<[u8
     if let Some(ha) = crate::wireguard::device::noarp_ha(iface)
         .or_else(|| crate::xfrm::dev::noarp_ha(iface))
         .or_else(|| crate::tun_pi::noarp_ha(iface))
+        .or_else(|| crate::ipvlan::noarp_ha(iface))
     {
         return Some(ha);
     }

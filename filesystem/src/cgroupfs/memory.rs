@@ -54,7 +54,8 @@
 //!   memory (`anon`), page cache (`file`) or tmpfs/shared-anonymous memory
 //!   (`file` and `shmem`, as in Linux), counted per NUMA node and moved with
 //!   a page that migrates between nodes. `kernel` is what else is charged
-//!   (what a `KernelCharge` holds, and the pid-keyed zswap-payload charges).
+//!   (what a `KernelCharge` holds, and the pid-keyed zswap-payload charges),
+//!   and `sock` what the buffers of sockets hold (`narf_memory::SockMemcg`).
 //!   With no per-cgroup
 //!   LRU aging every page reads as active. Keys NARF does not track per
 //!   cgroup (dirty/writeback, THP, slab, workingset, reclaim and fault
@@ -537,6 +538,7 @@ pub(super) fn offline_memcg(state: &Arc<dyn ControllerState>) {
     if let Some(entry) = slots[id as usize - 1].entry.lock().as_mut() {
         entry.offline = true;
     }
+    narf_memory::sock_memcg::drain(id);
     release_if_drained(id);
 }
 
@@ -731,6 +733,13 @@ static MEMCG_OPS: MemcgOps = MemcgOps {
     swap_uncharge: uncharge_swap,
     swap_room,
     swap_failed,
+    sock_get,
+    sock_put,
+    sock_charge: charge_sock,
+    sock_refused,
+    sock_uncharge: uncharge_sock,
+    sock_pressure,
+    note_sock_pressure,
 };
 
 /// `mem_cgroup_is_descendant`.
@@ -902,6 +911,151 @@ fn swap_failed(id: u32, pages: u64) {
     }
 }
 
+// ── Socket memory (`narf_memory::sock_memcg`) ────────────────────────────
+
+/// `mem_cgroup_sk_alloc`: the memory cgroup of `pid` for a socket to be charged
+/// to, 0 in the root cgroup. The cgroup and those above it keep their ids until
+/// `sock_put`, removed or not.
+fn sock_get(pid: u64) -> u32 {
+    let mut leaf = None;
+    super::with_existing_chain_states(pid, "memory", |state| {
+        leaf.get_or_insert_with(|| state.clone());
+    });
+    let Some(leaf) = leaf else {
+        return 0;
+    };
+    let Some(leaf) = leaf.as_any().downcast_ref::<MemoryState>() else {
+        return 0;
+    };
+    // Only the root cgroup has none above it.
+    if leaf.parent.is_none() {
+        return 0;
+    }
+    let id = leaf.memcg_id();
+    let mut pinned = 0usize;
+    let mut level = Some(leaf);
+    while let Some(m) = level {
+        if !pin_level(m) {
+            // Removed just now.
+            undo_levels(id, pinned, MemoryState::unpin);
+            return 0;
+        }
+        pinned += 1;
+        level = m.parent.as_deref();
+    }
+    id
+}
+
+/// Keep the id of `m` from being released. `false` if it has none.
+fn pin_level(m: &MemoryState) -> bool {
+    let Some(slot) = (m.memcg_id() as usize)
+        .checked_sub(1)
+        .and_then(|index| memcg_slots()?.get(index))
+    else {
+        return false;
+    };
+    // An id is released with this lock held.
+    let entry = slot.entry.lock();
+    let here = entry
+        .as_ref()
+        .and_then(|e| e.state.as_any().downcast_ref::<MemoryState>())
+        .is_some_and(|held| core::ptr::eq(held, m));
+    if here {
+        m.pins.fetch_add(1, Ordering::AcqRel);
+    }
+    here
+}
+
+fn sock_put(id: u32) -> bool {
+    walk_levels(id, |m| {
+        m.unpin();
+        true
+    });
+    memcg_by_id(id).is_some_and(|(_, offline)| offline)
+}
+
+/// `mem_cgroup_sk_charge`, without the stock of the CPU.
+fn charge_sock(id: u32, bytes: u64, force: bool) -> Result<(), u32> {
+    let mut charged = 0usize;
+    let mut breach = None;
+    walk_levels(id, |m| {
+        if m.try_reserve_charge(bytes).is_err() {
+            if !force {
+                breach = Some(m.memcg_id());
+                return false;
+            }
+            m.note_max_event();
+            m.current.fetch_add(bytes, Ordering::AcqRel);
+            narf_memory::memcg::request_overrun_reclaim(m.memcg_id());
+        }
+        charged += 1;
+        true
+    });
+    if let Some(breach) = breach {
+        undo_levels(id, charged, |m| m.uncharge(bytes));
+        return Err(breach);
+    }
+    walk_levels(id, |m| {
+        m.sock.fetch_add(bytes, Ordering::AcqRel);
+        finish_charge(m, 0);
+        true
+    });
+    Ok(())
+}
+
+fn sock_refused(id: u32) {
+    if let Some((state, _)) = memcg_by_id(id) {
+        if let Some(m) = state.as_any().downcast_ref::<MemoryState>() {
+            m.note_max_event();
+        }
+    }
+}
+
+fn uncharge_sock(id: u32, bytes: u64) {
+    walk_levels(id, |m| {
+        // First: what is charged as socket memory is charged.
+        m.sock.fetch_sub(bytes, Ordering::AcqRel);
+        m.uncharge(bytes);
+        true
+    });
+}
+
+/// How long the sockets of a cgroup keep their buffers small after reclaim got
+/// little from it (`vmpressure`: `jiffies + HZ`).
+const SOCK_PRESSURE_NS: u64 = 1_000_000_000;
+
+/// The latest `sock_pressure_until` of any cgroup, so that a socket asks its
+/// own only while one is short of memory.
+static SOCK_PRESSURE_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+/// `mem_cgroup_under_socket_pressure`.
+fn sock_pressure(id: u32) -> bool {
+    let until = SOCK_PRESSURE_UNTIL.load(Ordering::Relaxed);
+    if until == 0 {
+        return false;
+    }
+    let now = narf_time::monotonic_ns();
+    if now >= until {
+        return false;
+    }
+    let mut pressure = false;
+    walk_levels(id, |m| {
+        pressure = now < m.sock_pressure_until.load(Ordering::Relaxed);
+        !pressure
+    });
+    pressure
+}
+
+fn note_sock_pressure(id: u32) {
+    if let Some((state, _)) = memcg_by_id(id) {
+        if let Some(m) = state.as_any().downcast_ref::<MemoryState>() {
+            let until = narf_time::monotonic_ns().saturating_add(SOCK_PRESSURE_NS);
+            m.sock_pressure_until.store(until, Ordering::Relaxed);
+            SOCK_PRESSURE_UNTIL.fetch_max(until, Ordering::Relaxed);
+        }
+    }
+}
+
 /// `narf_memory` page-uncharge hook: return `bytes` to memory cgroup `id` and
 /// each ancestor it was charged through. Runs on frame-free paths with any
 /// lock held: allocation-free, per-slot locks only, no lock held across the
@@ -1060,6 +1214,9 @@ impl Controller for MemoryController {
                 peak: AtomicU64::new(0),
                 swap_current: AtomicU64::new(0),
                 swap_peak: AtomicU64::new(0),
+                sock: AtomicU64::new(0),
+                pins: AtomicU64::new(0),
+                sock_pressure_until: AtomicU64::new(0),
                 zswap_current: AtomicU64::new(0),
                 min: IrqSafeSpinLock::new(0),
                 low: IrqSafeSpinLock::new(0),
@@ -1095,6 +1252,13 @@ pub struct MemoryState {
     swap_current: AtomicU64,
     /// `memory.swap.peak` — high-water mark of `swap_current`.
     swap_peak: AtomicU64,
+    /// Bytes of `current` charged for sockets, with what CPUs keep in stock.
+    sock: AtomicU64,
+    /// Sockets charged here or below, each of which keeps the id
+    /// (`css_tryget`).
+    pins: AtomicU64,
+    /// `memcg->socket_pressure` (`CLOCK_MONOTONIC`, ns).
+    sock_pressure_until: AtomicU64,
     /// `memory.zswap.current` — accounting-only (no zswap seam in the
     /// allocator), so this stays 0 like `swap_current`.
     zswap_current: AtomicU64,
@@ -1371,9 +1535,16 @@ impl MemoryState {
             });
     }
 
-    /// Nothing is charged here any more, in memory or in swap.
+    /// Nothing is charged here any more, in memory or in swap, and no socket
+    /// will be.
     fn is_drained(&self) -> bool {
-        self.current.load(Ordering::Acquire) == 0 && self.swap_current.load(Ordering::Acquire) == 0
+        self.current.load(Ordering::Acquire) == 0
+            && self.swap_current.load(Ordering::Acquire) == 0
+            && self.pins.load(Ordering::Acquire) == 0
+    }
+
+    fn unpin(&self) {
+        self.pins.fetch_sub(1, Ordering::AcqRel);
     }
 
     /// Charge `amount` bytes of swap to this level, or return how many still
@@ -1416,6 +1587,9 @@ impl MemoryState {
         let Some(limit) = max.filter(|_| id != 0) else {
             return;
         };
+        if self.current_bytes() > limit {
+            narf_memory::sock_memcg::drain(id);
+        }
         let signals = SignalWatch::new();
         let over = || {
             let over = self.current_bytes().saturating_sub(limit);
@@ -1450,6 +1624,9 @@ impl MemoryState {
         let Some(mark) = high.filter(|_| id != 0) else {
             return;
         };
+        if self.current_bytes() > mark {
+            narf_memory::sock_memcg::drain(id);
+        }
         let signals = SignalWatch::new();
         let mut rounds = ReclaimRounds::new(id, None);
         loop {
@@ -1592,10 +1769,14 @@ impl MemoryState {
         let shmem = self.total_pages(MemcgPageKind::Shmem);
         let file = file_only + shmem;
         let current = self.current.load(Ordering::Acquire);
-        // What is charged but is not a user page: what a `KernelCharge` holds
-        // and the pid-keyed charges (zswap payloads). Linux counts
-        // such charges as kernel memory.
-        let kernel = current.saturating_sub(anon + file);
+        let all_sock = self.sock.load(Ordering::Acquire);
+        // What is charged but is neither a user page nor socket memory: what a
+        // `KernelCharge` holds and the pid-keyed charges (zswap payloads).
+        // Linux counts such charges as kernel memory.
+        let kernel = current.saturating_sub(anon + file + all_sock);
+        // `MEMCG_SOCK`: what sockets have, without what CPUs keep for them.
+        let stocked = narf_memory::sock_memcg::stocked(self.memcg_id());
+        let sock = all_sock.saturating_sub(stocked * narf_memory::PAGE_SIZE);
         let mut s = String::new();
         let mut line = |key: &str, value: u64| {
             s.push_str(key);
@@ -1605,16 +1786,11 @@ impl MemoryState {
         line("anon", anon);
         line("file", file);
         line("kernel", kernel);
-        for key in [
-            "kernel_stack",
-            "pagetables",
-            "sec_pagetables",
-            "percpu",
-            "sock",
-            "vmalloc",
-        ] {
+        for key in ["kernel_stack", "pagetables", "sec_pagetables", "percpu"] {
             line(key, 0);
         }
+        line("sock", sock);
+        line("vmalloc", 0);
         line("shmem", shmem);
         for key in STAT_ZERO_MID {
             line(key, 0);

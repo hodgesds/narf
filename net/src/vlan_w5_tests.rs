@@ -79,6 +79,9 @@ impl Real {
     fn ifindex(&self) -> u32 {
         iface::ifindex_of(&self.name).unwrap_or(0)
     }
+    fn uid(&self) -> iface::DevUid {
+        iface::uid_of(&self.name).unwrap_or(iface::DevUid::NONE)
+    }
 }
 impl Drop for Real {
     fn drop(&mut self) {
@@ -265,25 +268,25 @@ fn smoke_vlan_gvrp_mvrp_applicants() -> TestResult {
     let r = (|| {
         let flags = vlan::VLAN_FLAG_GVRP | vlan::VLAN_FLAG_MVRP;
         let v = add_vlan(&real, "vw5g.100", 100, Some((flags, flags))).map_err(|_| "newlink")?;
-        let ri = real.ifindex();
+        let (ri, uid) = (real.ifindex(), real.uid());
         let group = mrp::MRP_MVRP_ADDRESS;
         let joined = iface::dev_hw_addrs(0, ri)
             .iter()
             .any(|a| a.addr == group && !a.unicast && a.refcount == 2);
-        if !garp::has_applicant(ri) || !mrp::has_applicant(ri) || !joined {
+        if !garp::has_applicant(uid) || !mrp::has_applicant(uid) || !joined {
             del_vlan(&v);
             return Err("applicants / group address not set up by the first VLAN device");
         }
         let vid = 100u16.to_be_bytes();
         if !set_up(&v)
-            || garp::attr_state(ri, &vid, 1) != Some(garp::GARP_APPLICANT_VP)
-            || mrp::attr_state(ri, &vid, 1) != Some(mrp::MRP_APPLICANT_VP)
+            || garp::attr_state(uid, &vid, 1) != Some(garp::GARP_APPLICANT_VP)
+            || mrp::attr_state(uid, &vid, 1) != Some(mrp::MRP_APPLICANT_VP)
         {
             del_vlan(&v);
             return Err("open did not declare the VID");
         }
-        garp::__join_timer_fire(ri);
-        mrp::__join_timer_fire(ri);
+        garp::__join_timer_fire(uid);
+        mrp::__join_timer_fire(uid);
         let frames = group_frames(real.cookie);
         if frames != [gvrp("0402"), mvrp("24")] {
             del_vlan(&v);
@@ -309,8 +312,8 @@ fn smoke_vlan_gvrp_mvrp_applicants() -> TestResult {
             None,
         );
         vlan::ptype_base_rcv(&snap, &skb);
-        if garp::attr_state(ri, &vid, 1) != Some(garp::GARP_APPLICANT_QA)
-            || mrp::attr_state(ri, &vid, 1) != Some(mrp::MRP_APPLICANT_QA)
+        if garp::attr_state(uid, &vid, 1) != Some(garp::GARP_APPLICANT_QA)
+            || mrp::attr_state(uid, &vid, 1) != Some(mrp::MRP_APPLICANT_QA)
         {
             del_vlan(&v);
             return Err("a received JoinIn did not move AA to QA");
@@ -320,8 +323,8 @@ fn smoke_vlan_gvrp_mvrp_applicants() -> TestResult {
         if frames != [mvrp("b4"), gvrp("0403")] {
             return Err("Leave PDUs differ");
         }
-        if garp::has_applicant(ri)
-            || mrp::has_applicant(ri)
+        if garp::has_applicant(uid)
+            || mrp::has_applicant(uid)
             || iface::dev_hw_addrs(0, ri).iter().any(|a| a.addr == group)
         {
             return Err("the last VLAN device left the applicants / group address");

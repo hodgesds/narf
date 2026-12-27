@@ -16,7 +16,7 @@ use super::{
     active, bridge_by_name, is_bridge_master, link_ops, port_usable, put_attr, recalculate_address,
     Bridge, Port, BRIDGES, BR_STATE_DISABLED, EINVAL, ENODEV, EOPNOTSUPP, NET_ADDR_SET,
 };
-use crate::iface::{self, NetIfaceSnapshot};
+use crate::iface::{self, DevUid, NetIfaceSnapshot};
 use crate::netdev_notifier as nn;
 
 const ERANGE: i32 = 34;
@@ -144,7 +144,7 @@ impl Port {
         }
         let port_no = used.iter().position(|used| !used).ok_or(EXFULL)?;
         Ok(Self {
-            ifindex: dev.ifindex,
+            uid: dev.uid,
             name: dev.name.clone(),
             port_no: port_no as u16,
             state: BR_STATE_DISABLED,
@@ -253,7 +253,7 @@ fn parse(raw: &[u8]) -> Result<BTreeMap<u16, u32>, i32> {
 
 /// `br_setport`, in its order: what stands before a refused value is set.
 fn set_port(stp: &mut Stp<'_>, dev: &NetIfaceSnapshot, tb: &BTreeMap<u16, u32>) -> Result<(), i32> {
-    let at = stp.port_of(dev.ifindex).ok_or(ENODEV)?;
+    let at = stp.port_of(dev.uid).ok_or(ENODEV)?;
     let port = &mut stp.br.ports[at];
     for (kind, flag) in FLAGS {
         match tb.get(kind).copied() {
@@ -274,21 +274,21 @@ fn set_port(stp: &mut Stp<'_>, dev: &NetIfaceSnapshot, tb: &BTreeMap<u16, u32>) 
     Ok(())
 }
 
-/// `br_port_carrier_check`: bring the port that is device `ifindex`, if it is
+/// `br_port_carrier_check`: bring the port that is device `uid`, if it is
 /// one, in line with its link. The link is read under the lock, so that of two
 /// changes at once the later one counts.
-pub(super) fn carrier_check(ifindex: u32) {
+pub(super) fn carrier_check(uid: DevUid) {
     let check = |stp: &mut Stp<'_>| {
-        let dev = iface::lookup_ifindex(ifindex).filter(port_usable);
-        if let Some(at) = stp.port_of(ifindex) {
+        let dev = iface::lookup_uid(uid).filter(port_usable);
+        if let Some(at) = stp.port_of(uid) {
             stp.carrier_check(at, dev.as_ref().map(port_cost));
         }
     };
-    stp::with(|b| b.ports.iter().any(|p| p.ifindex == ifindex), check);
+    stp::with(|b| b.ports.iter().any(|p| p.uid == uid), check);
 }
 
 /// `br_stp_rcv` for a frame a port of `bridge` received.
-pub(super) fn receive_bpdu(bridge: &str, port: u32, frame: &[u8]) {
+pub(super) fn receive_bpdu(bridge: &str, port: DevUid, frame: &[u8]) {
     let receive = |stp: &mut Stp<'_>| {
         if let Some(at) = stp.port_of(port) {
             stp.receive(at, frame);
@@ -304,9 +304,9 @@ fn br_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
     }
     let dev = info.dev;
     match event {
-        nn::NETDEV_UP | nn::NETDEV_CHANGE | nn::NETDEV_DOWN => carrier_check(dev.ifindex),
+        nn::NETDEV_UP | nn::NETDEV_CHANGE | nn::NETDEV_DOWN => carrier_check(dev.uid),
         nn::NETDEV_PRE_CHANGEADDR => {
-            let bridge = port_names(dev.ifindex).and_then(|(bridge, ..)| iface::lookup(&bridge));
+            let bridge = port_names(dev.uid).and_then(|(bridge, ..)| iface::lookup(&bridge));
             let bridge = bridge.filter(|b| b.addr_assign_type != NET_ADDR_SET);
             if let (Some(bridge), Some(addr)) = (bridge, info.new_addr) {
                 if let Err(e) = iface::netif_pre_changeaddr(&bridge, addr) {
@@ -324,7 +324,7 @@ fn br_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
             stp::with(|b| b.name == dev.name, change);
         }
         nn::NETDEV_CHANGEADDR => {
-            if let Some((bridge, ..)) = port_names(dev.ifindex) {
+            if let Some((bridge, ..)) = port_names(dev.uid) {
                 recalculate_address(&bridge);
             }
         }
@@ -360,8 +360,8 @@ pub(super) fn slave_changelink(bridge: &str, port: &str, raw: &[u8]) -> Result<(
     Ok(())
 }
 
-/// `br_setport` for device `port`, a port of `bridge`: its interface index.
-pub(super) fn set(bridge: &str, port: &str, tb: &BTreeMap<u16, u32>) -> Result<u32, i32> {
+/// `br_setport` for device `port`, a port of `bridge`, which it returns.
+pub(super) fn set(bridge: &str, port: &str, tb: &BTreeMap<u16, u32>) -> Result<DevUid, i32> {
     let dev = iface::lookup(port).ok_or(ENODEV)?;
     let fdb = stp::with(
         |b| b.name == bridge,
@@ -370,16 +370,16 @@ pub(super) fn set(bridge: &str, port: &str, tb: &BTreeMap<u16, u32>) -> Result<u
     .ok_or(ENODEV)??;
     if tb.contains_key(&IFLA_BRPORT_FLUSH) {
         // `br_fdb_cleanup_by_dst`.
-        fdb.retain(|e| e.is_static || e.dst != dev.ifindex);
+        fdb.retain(|e| e.is_static || e.dst != dev.uid);
     }
-    Ok(dev.ifindex)
+    Ok(dev.uid)
 }
 
 /// `br_port_fill_slave_info`: the attributes of `br_port_fill_attrs`.
 pub(super) fn fill_slave_info(bridge: &str, port: &str) -> Option<Vec<u8>> {
     let dev = iface::lookup(port)?;
     let bridge = bridge_by_name(bridge)?;
-    let port = bridge.ports.iter().find(|p| p.ifindex == dev.ifindex)?;
+    let port = bridge.ports.iter().find(|p| p.uid == dev.uid)?;
     let now = stp::now_ms();
     let mut out = Vec::new();
     let put_u8 = |out: &mut Vec<u8>, kind: u16, val: u8| put_attr(out, kind, &[val]);
@@ -435,7 +435,7 @@ pub(super) fn fill_slave_info(bridge: &str, port: &str) -> Option<Vec<u8>> {
         (IFLA_BRPORT_MCAST_EHT_HOSTS_CNT, 0),
         (
             IFLA_BRPORT_MCAST_N_GROUPS,
-            bridge.mdb.joined(port.ifindex) as u32,
+            bridge.mdb.joined(port.uid) as u32,
         ),
         (IFLA_BRPORT_MCAST_MAX_GROUPS, 0),
     ] {
@@ -454,20 +454,20 @@ pub(crate) struct PortInfo {
     pub(crate) attrs: Vec<u8>,
 }
 
-/// The bridge and the port that device `ifindex` is.
-fn port_names(ifindex: u32) -> Option<(String, String, u16)> {
+/// The bridge and the port that device `uid` is.
+fn port_names(uid: DevUid) -> Option<(String, String, u16)> {
     if !active() {
         return None;
     }
     BRIDGES.lock().iter().find_map(|b| {
-        let port = b.ports.iter().find(|p| p.ifindex == ifindex)?;
+        let port = b.ports.iter().find(|p| p.uid == uid)?;
         Some((b.name.clone(), port.name.clone(), port.pvid))
     })
 }
 
 /// `br_port_get_rtnl(dev)`, for messages about the port.
-pub(crate) fn port_info(ifindex: u32) -> Option<PortInfo> {
-    let (bridge, port, pvid) = port_names(ifindex)?;
+pub(crate) fn port_info(uid: DevUid) -> Option<PortInfo> {
+    let (bridge, port, pvid) = port_names(uid)?;
     Some(PortInfo {
         bridge: iface::ifindex_of(&bridge)?,
         pvid,
@@ -481,16 +481,16 @@ pub(crate) fn default_pvid(name: &str) -> Option<u16> {
 }
 
 /// `br_setport` with the `IFLA_BRPORT_*` attributes `raw`.
-pub(crate) fn set_port_attrs(ifindex: u32, raw: &[u8]) -> Result<(), i32> {
-    let (bridge, port, _) = port_names(ifindex).ok_or(EINVAL)?;
+pub(crate) fn set_port_attrs(uid: DevUid, raw: &[u8]) -> Result<(), i32> {
+    let (bridge, port, _) = port_names(uid).ok_or(EINVAL)?;
     slave_changelink(&bridge, &port, raw)
 }
 
 /// `br_set_port_state` for a request that has nothing but a state.
-pub(crate) fn set_port_state(ifindex: u32, state: u8) -> Result<(), i32> {
+pub(crate) fn set_port_state(uid: DevUid, state: u8) -> Result<(), i32> {
     let mut attrs = Vec::new();
     put_attr(&mut attrs, IFLA_BRPORT_STATE, &[state]);
-    set_port_attrs(ifindex, &attrs)
+    set_port_attrs(uid, &attrs)
 }
 
 #[cfg(any(test, feature = "kernel-test"))]
@@ -684,7 +684,7 @@ mod kernel_smoke {
     /// How often each port sent a frame to `dst` that came in on the first.
     fn sent(dst: [u8; 6]) -> Result<(usize, usize), &'static str> {
         let bridge = bridge_by_name(BRIDGE).ok_or("no bridge")?;
-        let ingress = iface::ifindex_of(P0).ok_or("the port is gone")?;
+        let ingress = iface::uid_of(P0).ok_or("the port is gone")?;
         let mut frame = [0u8; 60];
         frame[..6].copy_from_slice(&dst);
         frame[12..14].copy_from_slice(&[0x88, 0xb5]);
@@ -1190,13 +1190,13 @@ mod kernel_smoke {
     fn smoke_bridge_port_device_goes_away() -> TestResult {
         result((|| {
             setup()?;
-            let port = iface::ifindex_of(P0).ok_or("the port is gone")?;
+            let port = iface::lookup(P0).ok_or("the port is gone")?;
             let bridge = iface::ifindex_of(BRIDGE).ok_or("no bridge")?;
             noted(|| iface::unregister(P0));
             let told: Vec<_> = NOTES
                 .lock()
                 .iter()
-                .filter(|message| message.get(20..24) == Some(&port.to_ne_bytes()[..]))
+                .filter(|message| message.get(20..24) == Some(&port.ifindex.to_ne_bytes()[..]))
                 .map(|message| {
                     let attrs = message.get(32..).unwrap_or_default();
                     let info = find(attrs, rt::IFLA_PROTINFO);
@@ -1221,8 +1221,8 @@ mod kernel_smoke {
                 return Err("want the port disabled, then deleted");
             }
             if iface::lookup(P0).is_some()
-                || port_names(port).is_some()
-                || crate::netdev_adj::netdev_master_upper_dev_get(port).is_some()
+                || port_names(port.uid).is_some()
+                || crate::netdev_adj::netdev_master_upper_dev_get(port.uid).is_some()
             {
                 return Err("something of the port stayed");
             }
@@ -1236,8 +1236,8 @@ mod kernel_smoke {
     fn smoke_bridge_port_goes_away_without_rtnl() -> TestResult {
         result((|| {
             setup()?;
-            let port = iface::ifindex_of(P0).ok_or("the port is gone")?;
-            let bridge = iface::ifindex_of(BRIDGE).ok_or("no bridge")?;
+            let port = iface::uid_of(P0).ok_or("the port is gone")?;
+            let bridge = iface::uid_of(BRIDGE).ok_or("no bridge")?;
             let other = crate::rtnl::__lock_as_other_for_test().ok_or("rtnl is taken")?;
             iface::unregister(P0);
             drop(other);
@@ -1418,13 +1418,13 @@ mod kernel_smoke {
             if set_bridge(IFLA_BR_FORWARD_DELAY, 1) != 0 {
                 return Err("forward_delay");
             }
-            let port = iface::ifindex_of(P0).ok_or("the port is gone")?;
+            let port = iface::uid_of(P0).ok_or("the port is gone")?;
             iface::set_link_state(P0, false);
             iface::set_link_state(P0, true);
             let ended = || {
                 bridge_by_name(BRIDGE).is_some_and(|bridge| {
                     bridge.ports.iter().any(|p| {
-                        p.ifindex == port
+                        p.uid == port
                             && p.state == BR_STATE_FORWARDING
                             && p.forward_delay_timer.is_none()
                     })

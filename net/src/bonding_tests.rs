@@ -164,7 +164,7 @@ fn poll(n: usize) -> Result<(), &'static str> {
 /// The active slave's name, empty for none.
 fn active() -> String {
     bonding::bond_info(BOND)
-        .and_then(|(_, _, active, _)| iface::lookup_ifindex(active))
+        .and_then(|(_, _, active, _)| iface::lookup_uid(active))
         .map(|d| d.name)
         .unwrap_or_default()
 }
@@ -269,7 +269,7 @@ fn smoke_bond_create_enslave_release() -> TestResult {
         // Master adjacency is visible to dumps.
         let s0 = iface::lookup(S0).ok_or("s0 gone")?;
         let bond = iface::lookup(BOND).ok_or("bond gone")?;
-        if crate::netdev_adj::netdev_master_upper_dev_get(s0.ifindex) != Some(bond.ifindex) {
+        if crate::netdev_adj::netdev_master_upper_dev_get(s0.uid) != Some(bond.uid) {
             return Err("slave master adjacency missing");
         }
         if bonding::enslave(BOND, S0) != Err(16) {
@@ -294,7 +294,7 @@ fn smoke_bond_create_enslave_release() -> TestResult {
             return Err("releasing a device that is no slave not -EINVAL");
         }
         let s1 = iface::lookup(S1).ok_or("s1 gone")?;
-        if crate::netdev_adj::netdev_master_upper_dev_get(s1.ifindex).is_some() {
+        if crate::netdev_adj::netdev_master_upper_dev_get(s1.uid).is_some() {
             return Err("released slave still has a master");
         }
         // Without a slave the bond gets a random address again.
@@ -379,7 +379,7 @@ fn smoke_bond_active_backup_failover_and_rx() -> TestResult {
         enslave_and_up()?;
         crate::tcp_stack::init();
         let (_, _, active, _) = bonding::bond_info(BOND).ok_or("bond_info")?;
-        let s0 = iface::ifindex_of(S0).ok_or("s0 index")?;
+        let s0 = iface::uid_of(S0).ok_or("s0 index")?;
         if active != s0 {
             return Err("first slave not active");
         }
@@ -871,7 +871,7 @@ fn smoke_bond_primary_follows_the_name() -> TestResult {
         iface::dev_change_name(0, S1, S0).map_err(|_| "rename to the primary's name")?;
         // The slaves are named by their keys here: S1 has the name S0 now.
         let active = bonding::bond_info(BOND).map(|(_, _, active, _)| active);
-        if active != iface::ifindex_of(S1) {
+        if active != iface::uid_of(S1) {
             return Err("the slave that got the primary's name is not active");
         }
         iface::dev_change_name(0, S1, S1).map_err(|_| "rename back")?;
@@ -2633,8 +2633,7 @@ fn smoke_bond_slave_netlink() -> TestResult {
         if find_attr(&data, port_prio).is_some() {
             return Err("802.3ad data in active-backup");
         }
-        let flags =
-            |name: &str| iface::ifindex_of(name).map(|ifindex| bonding::dev_flags(name, ifindex));
+        let flags = |name: &str| iface::uid_of(name).map(|uid| bonding::dev_flags(name, uid));
         if flags(BOND) != Some(0x400) || flags(S0) != Some(0x800) {
             return Err("IFF_MASTER or IFF_SLAVE missing");
         }

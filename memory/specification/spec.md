@@ -172,7 +172,30 @@ pub fn install_page_charge_hooks(
 /// cgroup by its owner; None = refused at memory.max. Drop uncharges that
 /// cgroup.
 pub struct KernelCharge { .. }
-impl KernelCharge { pub fn current(bytes: u64) -> Option<Self>; }
+impl KernelCharge {
+    pub fn current(bytes: u64) -> Option<Self>;
+    pub fn current_anyway(bytes: u64) -> Self;
+}
+/// The memory cgroup that the buffers of a socket are charged to, by whole
+/// pages and through a stock of each CPU: that of the task that called
+/// `current`, for as long as a clone exists, also after the cgroup is removed.
+/// `charge` neither sleeps nor allocates; `false` is a refusal at memory.max,
+/// which `force` charges past. `make_room` drops clean page cache of the cgroup
+/// that is at its limit, without the lock of a socket. Without feature `cgroup`
+/// it charges nothing.
+pub struct SockMemcg { .. }
+impl SockMemcg {
+    pub fn current() -> Self;
+    pub fn is_some(&self) -> bool;
+    pub fn charge(&self, pages: u32, force: bool) -> bool;
+    pub fn uncharge(&self, pages: u32);
+    pub fn make_room(&self, pages: u32) -> bool;
+    pub fn under_pressure(&self) -> bool;
+}
+/// (feature `cgroup`) Give back what the CPUs keep for the sockets of cgroup
+/// `root` and below; how many pages that is.
+pub fn sock_memcg::drain(root: u32) -> bool;
+pub fn sock_memcg::stocked(root: u32) -> u64;
 pub fn alloc_folio(order: u8) -> Option<Folio>;     // 2^order base frames
 /// Contiguous kernel block with every byte at or below `limit_phys`
 /// (inclusive), searched across all online nodes — the frame half of
@@ -2520,7 +2543,8 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   kernel allocation can fail on a cgroup limit. An object whose number or size
   a task chooses is charged by its owner instead, with a `KernelCharge` that
   lives as long as the object (Linux `GFP_KERNEL_ACCOUNT`); its bytes count in
-  `memory.current` and are not user memory. The charged `MemcgId` is
+  `memory.current` and are not user memory. The buffers of a socket are charged
+  to the cgroup of the task that made it, with a `SockMemcg`. The charged `MemcgId` is
   recorded per frame (a 4-byte word per boot-managed frame beside the flat COW
   table, a sharded map for hot-plugged RAM; Linux `folio->memcg_data`) and the
   frame's final free — `free_pages_ctx`, the final-owner return of

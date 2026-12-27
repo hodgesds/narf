@@ -1529,8 +1529,9 @@ fn smoke_xfrm_outer_packet_is_routed_by_its_sa() -> TestResult {
             mask: 0xff,
             ..FibRule::default()
         };
-        let added =
-            crate::route::with_rules(ns, |rules| rules.insert(rule, None, false, &mut None));
+        let added = crate::route::with_rules(ns, |rules| {
+            rules.insert(rule, None, false, &mut None, Default::default())
+        });
         let dev = |way: &Way| {
             let found = fib_lookup(&way.flow4(ns, O2));
             found.map(|alias| alias.route.iface).unwrap_or_default()

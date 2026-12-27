@@ -1471,7 +1471,7 @@ impl AqRing {
         // xdp_frame->dev_rx, for a frame that leaves as one.
         let info = match act {
             XdpAction::Redirect { .. } | XdpAction::Broadcast => XdpFrameInfo {
-                dev_rx: narf_net::iface::ifindex_of(ctx.iface).unwrap_or(0),
+                dev_rx: narf_net::iface::port_of(ctx.iface).unwrap_or(0),
                 ..info
             },
             _ => info,
@@ -1538,7 +1538,7 @@ impl AqRing {
                 // pages go to CPU `cpu`, whose cpumap thread builds the skb
                 // (`__xdp_build_skb_from_frame`: no driver fields).
                 let info = XdpFrameInfo {
-                    dev_rx: narf_net::iface::ifindex_of(ctx.iface).unwrap_or(0),
+                    dev_rx: narf_net::iface::port_of(ctx.iface).unwrap_or(0),
                     ..info
                 };
                 let r = if converts {
@@ -1562,7 +1562,7 @@ impl AqRing {
                     return None;
                 }
                 let ingress = if exclude {
-                    narf_net::iface::ifindex_of(ctx.iface)
+                    narf_net::iface::port_of(ctx.iface)
                 } else {
                     None
                 };

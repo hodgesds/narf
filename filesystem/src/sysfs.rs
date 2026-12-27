@@ -394,7 +394,8 @@ pub struct NetIfaceInfo {
     pub link_up: bool,
     /// Physical carrier state reported by the driver.
     pub carrier: bool,
-    /// The ifindex rtnetlink reports for this device (`lo` is 1).
+    /// The ifindex rtnetlink reports for this device (`lo` is 1), a number of its
+    /// network namespace.
     pub ifindex: u32,
     /// Loopback (`ARPHRD_LOOPBACK`) rather than Ethernet (`ARPHRD_ETHER`).
     pub loopback: bool,
@@ -448,6 +449,19 @@ fn net_snapshot(key: &str) -> Option<NetIfaceInfo> {
     }
 }
 
+/// `dev_get_iflink` of the interface of a [`NetIfaceInfo::key`].
+type NetIflinkFn = fn(&str) -> Option<u32>;
+
+static NET_IFLINK_HOOK: IrqSafeSpinLock<Option<NetIflinkFn>> = IrqSafeSpinLock::new(None);
+
+/// Install the hook for `iflink`, after [`install_net_snapshot_hook`]: the number, in
+/// the namespace that it is in, of the device that an interface is stacked on, else
+/// the interface's own. Without it, or for an interface that it does not know, that is
+/// [`NetIfaceInfo::ifindex`].
+pub fn install_net_iflink_hook(f: NetIflinkFn) {
+    *NET_IFLINK_HOOK.lock() = Some(f);
+}
+
 /// Hook type: returns a Vec of `NetIfaceInfo` for all registered interfaces.
 type NetSnapshotFn = fn() -> Vec<NetIfaceInfo>;
 
@@ -456,8 +470,9 @@ static NET_SNAPSHOT_HOOK: AtomicUsize = AtomicUsize::new(0);
 /// Install the net-interface snapshot hook.  Called by the net subsystem
 /// at boot before sysfs `populate_all()` runs.
 pub fn install_net_snapshot_hook(f: NetSnapshotFn) {
-    // That one tells of the devices of the hook before.
+    // Those tell of the devices of the hook before.
     *NET_DEVICE_HOOK.lock() = None;
+    *NET_IFLINK_HOOK.lock() = None;
     NET_SNAPSHOT_HOOK.store(f as usize, Ordering::Release);
 }
 
@@ -3031,7 +3046,7 @@ pub struct BondingAttrHooks {
     pub attrs: &'static [(&'static str, bool)],
     pub show: fn(&str, &str) -> Option<String>,
     pub store: fn(&str, &str, &[u8]) -> Result<(), crate::FsError>,
-    /// `IFF_MASTER` and `IFF_SLAVE` of a device's `dev->flags`.
+    /// `IFF_MASTER`, `IFF_SLAVE` and `IFF_NOARP` of a device's `dev->flags`.
     pub flags: fn(&str) -> u32,
     /// The files of a slave's `bonding_slave` (`slave_attrs`), read by slave
     /// and file.
@@ -3566,7 +3581,12 @@ fn publish_net_iface_entry(
         format!("{}\n", net_snapshot(&live).map_or(0, |i| i.mtu))
     });
     kobject_add_attr(&kobj, "ifindex", move || format!("{}\n", ifindex));
-    kobject_add_attr(&kobj, "iflink", move || format!("{}\n", ifindex));
+    let live = info.key.clone();
+    kobject_add_attr(&kobj, "iflink", move || {
+        let hook = *NET_IFLINK_HOOK.lock();
+        let iflink = hook.and_then(|hook| hook(&live));
+        format!("{}\n", iflink.unwrap_or(ifindex))
+    });
     kobject_add_attr(&kobj, "type", move || {
         format!("{}\n", if loopback { 772 } else { 1 })
     });

@@ -2330,7 +2330,8 @@ is charged to no cgroup when it is allocated, so no kernel allocation can be
 refused by a cgroup limit. The owner of an object that a task has the kernel
 make may charge it (`narf_memory::KernelCharge`: perf events, queued AF_UNIX
 messages, BPF maps and programs, a running netlink dump, the UMEM of an XDP
-socket); that is `kernel` in `memory.stat`. Every memory cgroup has a
+socket, sockets, epoll watches, and what the network keeps); that is `kernel` in
+`memory.stat`. Every memory cgroup has a
 `MemcgId` (Linux `mem_cgroup_id`, 1..=65535); the allocator records it on each
 charged frame, and the frame's
 final free uncharges that cgroup and its ancestors, never whichever task is
@@ -4796,10 +4797,12 @@ socket with `NETLINK_LISTEN_ALL_NSID`: the `UeventEar` says from which namespace
 event is heard, and `drain_heard` gives it once for each with the id of the
 namespace. What was unread before goes into its queue, up to 512 events; the reader is
 told of a loss. `install_net_device_hook(fn(&str) -> Option<NetIfaceInfo>)` tells of one
-device by its key. `bonding_masters` is an attribute that every namespace has for
+device by its key, and `install_net_iflink_hook(fn(&str) -> Option<u32>)` of the
+number that `iflink` shows. `bonding_masters` is an attribute that every namespace has for
 itself: its functions get the namespace of the sysfs that the file is in.
 Each device carries Linux's net-sysfs attributes —
-`ifindex` and `iflink` (the rtnetlink ifindex udev keys its database on),
+`ifindex` (the rtnetlink ifindex udev keys its database on), `iflink` (the lower
+device's number in its own network namespace, else the device's own; read live),
 `type` (`ARPHRD_ETHER`/`ARPHRD_LOOPBACK`), `addr_len`, `dev_id`, `address`,
 `broadcast`, `operstate` (`unknown` for `lo`), `mtu`, `flags` (`dev->flags`,
 never the volatile `IFF_RUNNING`; `IFF_PROMISC`/`IFF_ALLMULTI` while the
@@ -5018,7 +5021,9 @@ table. IPv6 socket table headers use Linux's `remote_address` label, including
 `tcp6`, `udp6`, and `raw6`, so lsof accepts their inode-bearing rows.
 `/proc/net/sockstat` and `sockstat6` expose Linux's line and field names and
 derive protocol in-use, TIME-WAIT, and allocation counts from the same
-namespace-scoped socket snapshots as the protocol tables.
+namespace-scoped socket snapshots as the protocol tables. The `mem` fields are the
+pages of a protocol in all namespaces, and `orphan` its closed connections
+(`narf_net::sk_mem`, `narf_net::tcp::mem`).
 `/proc/net/netstat` emits positionally paired `TcpExt`, `IpExt`, and
 `MPTcpExt` header/value rows; `TcpExt` has every Linux column, 0 where NARF
 does not count. `/proc/net/snmp6` uses Linux's one-counter-per-line

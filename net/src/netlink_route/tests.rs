@@ -2607,7 +2607,7 @@ fn a_namespace_keeps_its_configuration_to_itself() -> narf_kernel_test::TestResu
         // One entry more than `MAX_CONFIGURED` is ENOBUFS, elsewhere it is not.
         // An address of the namespace's own `lo` counts like any other.
         let on_lo = crate::iface::LoopbackChange::AddIpv4([127, 0, 9, 1], 8);
-        if crate::iface::change_namespace_loopback(NET, on_lo) != Some(true) {
+        if crate::iface::change_namespace_loopback(NET, on_lo) != Ok(true) {
             return Err("no address on the namespace's lo");
         }
         crate::route::fill_rules_for_test(NET, MAX_CONFIGURED - 1);
@@ -3106,7 +3106,6 @@ fn setlink_renames_and_moves_with_a_name() -> narf_kernel_test::TestResult {
         let theirs = index_in(NET_BY_FD, "nlrename1");
         let plain = ifinfo_with(index, 0, &[(link_ops::IFLA_NET_NS_FD, &fd)]);
         if theirs == 0
-            || theirs == index
             || link_request(RTM_SETLINK, 0, &plain) != -EEXIST
             || index_in(0, "nlrename1") != index
         {
@@ -3116,8 +3115,13 @@ fn setlink_renames_and_moves_with_a_name() -> narf_kernel_test::TestResult {
             (link_ops::IFLA_NET_NS_FD, &fd[..]),
             (IFLA_IFNAME, &b"nlrename2\0"[..]),
         ];
-        if link_request(RTM_SETLINK, 0, &ifinfo_with(index, 0, &named)) != 0
-            || index_in(NET_BY_FD, "nlrename2") != index
+        let moved = link_request(RTM_SETLINK, 0, &ifinfo_with(index, 0, &named));
+        let number = index_in(NET_BY_FD, "nlrename2");
+        // It keeps its number unless the other device has that one.
+        if moved != 0
+            || number == 0
+            || number == theirs
+            || (number != index && theirs != index)
             || index_in(NET_BY_FD, "nlrename1") != theirs
         {
             return Err("a move with a new name failed");

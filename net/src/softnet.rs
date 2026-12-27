@@ -28,7 +28,7 @@ use alloc::vec::Vec;
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::iface::{self, NetIfaceSnapshot};
+use crate::iface::{self, DevUid, NetIfaceSnapshot};
 use crate::rps::NETDEV_MAX_BACKLOG;
 
 /// `dev_weight` (`net.core.dev_weight`): the waiting frames one round takes.
@@ -46,6 +46,13 @@ pub(crate) enum Entry {
     /// The Ethernet frame a tunnel device built around an inner packet
     /// ([`crate::tcp_stack::rx_handler_meta`]).
     Tunnel,
+    /// An Ethernet frame that another device passes on
+    /// ([`crate::rx_core::netif_receive_handed`]).
+    Handed {
+        meta: crate::RxMeta,
+        queue: Option<u16>,
+        pkt_type: u8,
+    },
     /// An IPv6 packet, without a link header.
     Ipv6,
     /// An IP packet an SA decapsulated on an xfrm interface that left the
@@ -57,7 +64,7 @@ pub(crate) enum Entry {
 #[derive(Debug)]
 struct Waiting {
     net_ns_id: u64,
-    ifindex: u32,
+    dev: DevUid,
     entry: Entry,
     frame: Vec<u8>,
 }
@@ -100,7 +107,7 @@ pub(crate) fn netif_rx(dev: &NetIfaceSnapshot, mut frame: Vec<u8>, entry: Entry)
             }
             backlog.queue.push_back(Waiting {
                 net_ns_id: dev.net_ns_id,
-                ifindex: dev.ifindex,
+                dev: dev.uid,
                 entry,
                 frame,
             });
@@ -131,7 +138,8 @@ fn process_backlog(cpu: usize) -> bool {
         };
         // `flush_backlog`: a frame does not outlive its device, or follow it
         // into another namespace.
-        if let Some(dev) = iface::by_index_in(waiting.net_ns_id, waiting.ifindex) {
+        let dev = iface::lookup_uid(waiting.dev);
+        if let Some(dev) = dev.filter(|dev| dev.net_ns_id == waiting.net_ns_id) {
             deliver(&dev, &mut waiting.frame, waiting.entry);
         }
     }
@@ -179,6 +187,11 @@ fn deliver(dev: &NetIfaceSnapshot, frame: &mut [u8], entry: Entry) {
                 crate::tcp_stack::gro_flush();
             }
         }
+        Entry::Handed {
+            meta,
+            queue,
+            pkt_type,
+        } => crate::rx_core::netif_receive_handed(dev, frame, &meta, queue, pkt_type),
         Entry::Ipv6 => {
             let _ = crate::ipv6_stack::rx_frame_csum(dev.net_ns_id, &dev.name, frame, false);
         }

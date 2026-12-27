@@ -295,8 +295,10 @@ fn ipv6_route_get_shows_the_way_of_the_packets() -> TestResult {
             mask: u32::MAX,
             ..Default::default()
         };
-        crate::ipv6::route::with_rules(NET, |rules| rules.insert(rule, None, false, &mut None))
-            .map_err(|_| "a rule was refused")?;
+        crate::ipv6::route::with_rules(NET, |rules| {
+            rules.insert(rule, None, false, &mut None, Default::default())
+        })
+        .map_err(|_| "a rule was refused")?;
         let get = |dst: &[u8; 16], flags: u32, mark: u32, oif: u32| {
             let mut body = alloc::vec![AF_INET6, 128, 0, 0, 0, 0, 0, 0];
             body.extend_from_slice(&flags.to_ne_bytes());

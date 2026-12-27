@@ -225,6 +225,7 @@ pub const IFF_BROADCAST: u32 = 0x2;
 pub const IFF_LOOPBACK: u32 = 0x8;
 pub const IFF_RUNNING: u32 = 0x40;
 pub const IFF_MULTICAST: u32 = 0x1000;
+pub const IFF_NOARP: u32 = 0x80;
 /// Driver signals L1 up (carrier). `dev_get_flags` reports it for a running
 /// device with carrier; NetworkManager reads carrier from it.
 pub const IFF_LOWER_UP: u32 = 0x1_0000;
@@ -400,6 +401,13 @@ fn link_stats64(stats: Option<&crate::iface::IfaceCounterSnapshot>) -> Vec<u8> {
     bytes
 }
 
+/// The number of the master of the device `name` (`netdev_master_upper_dev_get`).
+fn master_ifindex(name: &str) -> Option<u32> {
+    let dev = crate::iface::uid_of(name)?;
+    let master = crate::netdev_adj::netdev_master_upper_dev_get(dev)?;
+    crate::iface::lookup_uid(master).map(|master| master.ifindex)
+}
+
 /// Build one `RTM_NEWLINK` message. Payload is `struct ifinfomsg` +
 /// IFLA_IFNAME / IFLA_ADDRESS / IFLA_MTU attributes.
 /// `net_admin`: the reader is `capable(CAP_NET_ADMIN)`, see
@@ -446,7 +454,7 @@ fn build_newlink(link: &LinkInfo, seq: u32, pid: u32, net_admin: bool) -> Vec<u8
     push_rtattr(&mut body, IFLA_CARRIER, &[u8::from(link.carrier)]);
     push_rtattr(&mut body, IFLA_STATS64, &link_stats64(link.stats.as_ref()));
     // `put_master_ifindex`: the master upper device (`netdev_master_upper_dev_get`).
-    if let Some(master) = crate::netdev_adj::netdev_master_upper_dev_get(link.ifindex) {
+    if let Some(master) = master_ifindex(&link.name) {
         push_rtattr(&mut body, IFLA_MASTER, &master.to_ne_bytes());
     }
     // `rtnl_fill_link_netnsid` + `rtnl_link_fill` for a device of a link
@@ -1224,10 +1232,15 @@ fn enumerate_devices_in(net_ns_id: u64, links: &mut Vec<LinkInfo>, addrs: &mut V
             ifindex,
             flags: IFF_BROADCAST
                 | IFF_MULTICAST
-                | crate::bonding::dev_flags(&nic.name, ifindex)
+                | crate::bonding::dev_flags(&nic.name, nic.uid)
                 | if nic.link_up { IFF_UP } else { 0 }
                 | if nic.link_up && nic.carrier {
                     IFF_RUNNING
+                } else {
+                    0
+                }
+                | if crate::ipvlan::is_noarp(&nic.name) {
+                    IFF_NOARP
                 } else {
                     0
                 },
@@ -1285,6 +1298,10 @@ fn enumerate_devices_in(net_ns_id: u64, links: &mut Vec<LinkInfo>, addrs: &mut V
     };
     for nic in frame_ring_nics {
         if nic.is_loopback || links.iter().any(|link| link.name == nic.name) {
+            continue;
+        }
+        // One that moved to another namespace is not here.
+        if crate::iface::lookup(&nic.name).is_some_and(|dev| dev.net_ns_id != net_ns_id) {
             continue;
         }
         let ifindex = crate::iface::stable_ifindex(&nic.name);
@@ -2601,13 +2618,12 @@ fn change_own_loopback_link(
         if mtu > i32::MAX as u32 {
             return Err(EINVAL);
         }
-        crate::iface::change_namespace_loopback(net_ns_id, crate::iface::LoopbackChange::Mtu(mtu))
-            .ok_or(ENODEV)?;
+        crate::iface::change_namespace_loopback(net_ns_id, crate::iface::LoopbackChange::Mtu(mtu))?;
     }
     setlink_name("lo", net_ns_id, authority, rename)?;
     if change & IFF_UP != 0 {
         let up = crate::iface::LoopbackChange::Link(flags & IFF_UP != 0);
-        crate::iface::change_namespace_loopback(net_ns_id, up).ok_or(ENODEV)?;
+        crate::iface::change_namespace_loopback(net_ns_id, up)?;
     }
     Ok(())
 }
@@ -2641,7 +2657,7 @@ fn change_own_loopback_ipv6(
         if prefix_len > 128 {
             return Err((EINVAL, Some("ipv6: Invalid prefix length")));
         }
-        crate::ipv6::addrs::add_in(
+        return crate::ipv6::addrs::add_for_task_in(
             net_ns_id,
             crate::ipv6::addrs::Ipv6IfAddr {
                 iface: alloc::string::String::from("lo"),
@@ -2653,8 +2669,8 @@ fn change_own_loopback_ipv6(
                 valid_deadline_ns: u64::MAX,
                 temporary: false,
             },
-        );
-        return Ok(());
+        )
+        .map_err(|errno| (errno, None));
     }
     // `inet6_addr_del` matches prefix length and address. The built-in
     // `::1` belongs to the device's up state and is not deleted here.
@@ -2837,8 +2853,8 @@ fn set_group(request: &[u8], name: &str) -> Result<(), i32> {
 fn do_set_master(net_ns_id: u64, name: &str, master: u32) -> Result<(), i32> {
     let _rtnl = crate::rtnl::rtnl_lock();
     let dev = crate::iface::lookup(name).ok_or(ENODEV)?;
-    if let Some(upper) = crate::netdev_adj::netdev_master_upper_dev_get(dev.ifindex) {
-        if upper == master {
+    if let Some(upper) = crate::netdev_adj::netdev_master_upper_dev_get(dev.uid) {
+        if crate::iface::lookup_uid(upper).is_some_and(|upper| upper.ifindex == master) {
             return Ok(());
         }
         if let Some(bond) = crate::bonding::bond_of_slave(name) {
@@ -2885,7 +2901,8 @@ fn requested_new_ifindex(request: &[u8]) -> Result<Option<u32>, i32> {
 /// `__dev_change_net_namespace`: it leaves its master, loses its addresses,
 /// routes and neighbours, and is a removed device to the namespace it was in
 /// and a new one to `net_ns_id`. If a device there has its name, it takes `pat`
-/// (`IFLA_IFNAME`).
+/// (`IFLA_IFNAME`). Its number there is `new_ifindex` (`IFLA_NEW_IFINDEX`), else
+/// its own if that is free, else a new one.
 #[inline(never)]
 fn setlink_net(
     name: &str,
@@ -2900,7 +2917,7 @@ fn setlink_net(
         return Err(EPERM);
     }
     let _rtnl = crate::rtnl::rtnl_lock();
-    let dev = crate::iface::lookup_in(authority.net_ns_id, name).ok_or(ENODEV)?;
+    crate::iface::lookup_in(authority.net_ns_id, name).ok_or(ENODEV)?;
     // `dev->netns_immutable` (`br_dev_setup`, `bond_setup`, and cfg80211,
     // whose devices move with their wiphy only).
     if crate::bonding::is_bond_master(name)
@@ -2910,28 +2927,22 @@ fn setlink_net(
         link_ops::set_extack("The interface netns is immutable");
         return Err(EINVAL);
     }
-    // LINUX-GAP: an ifindex is the kernel's number for a device, unique in the
-    // machine, so a device keeps its own (`dev_index_reserve` finds it free in
-    // every namespace) and cannot be given another one.
-    if let Some(new) = new_ifindex.filter(|new| *new != dev.ifindex) {
-        if crate::iface::by_index_in(net_ns_id, new).is_some() {
-            return Err(EBUSY);
-        }
-        link_ops::set_extack("The ifindex of a device cannot change");
-        return Err(EOPNOTSUPP);
-    }
     crate::iface::check_room(net_ns_id)?;
     let gone = link_message(authority.net_ns_id, name, RTM_DELLINK);
-    change_net_namespace(name, net_ns_id, pat).inspect_err(|errno| {
+    change_net_namespace(name, net_ns_id, pat, new_ifindex).inspect_err(|errno| {
         if *errno == EEXIST && pat.is_none() {
             link_ops::set_extack("An interface with the same name exists in the target netns");
+        } else if *errno == EBUSY && new_ifindex.is_some() {
+            link_ops::set_extack("The ifindex is not available in the target netns");
         }
     })?;
-    // `rtmsg_ifinfo_newnet`: the old namespace learns where the device went.
+    // `rtmsg_ifinfo_newnet`: the old namespace learns where the device went and
+    // what its number is there.
+    let there = crate::iface::ifindex_of(name).ok_or(ENODEV)?;
     if let Some((group, mut message)) = gone {
         let id = nsid::peernet2id_alloc(authority.net_ns_id, net_ns_id);
         append_attr(&mut message, IFLA_NEW_NETNSID, &id.to_ne_bytes());
-        append_attr(&mut message, IFLA_NEW_IFINDEX, &dev.ifindex.to_ne_bytes());
+        append_attr(&mut message, IFLA_NEW_IFINDEX, &there.to_ne_bytes());
         events.push((group, message));
     }
     rtmsg_ifinfo(net_ns_id, name, RTM_NEWLINK);
@@ -2958,9 +2969,14 @@ fn setlink_name(
 
 /// Device `name`, closed and without its master, addresses, routes and
 /// neighbours, in namespace `net_ns_id` (`__dev_change_net_namespace`). Nothing
-/// happens to one that finds no name there.
-fn change_net_namespace(name: &str, net_ns_id: u64, pat: Option<&str>) -> Result<(), i32> {
-    crate::iface::check_ifname_in(net_ns_id, name, pat)?;
+/// happens to one that finds no name or number there.
+fn change_net_namespace(
+    name: &str,
+    net_ns_id: u64,
+    pat: Option<&str>,
+    new_ifindex: Option<u32>,
+) -> Result<(), i32> {
+    crate::iface::check_move(net_ns_id, name, pat, new_ifindex)?;
     if let Some(bond) = crate::bonding::bond_of_slave(name) {
         crate::bonding::release_slave(&bond, name)?;
     }
@@ -2968,7 +2984,7 @@ fn change_net_namespace(name: &str, net_ns_id: u64, pat: Option<&str>) -> Result
     // `inetdev_init` in the new namespace.
     narf_lib::sysctl::ipv4::init_device_conf(name);
     crate::iface::set_iface_ipv4_fields(name, [0; 4], [0; 4]);
-    crate::iface::dev_change_net_namespace_as(name, net_ns_id, pat)
+    crate::iface::dev_change_net_namespace_as(name, net_ns_id, pat, new_ifindex)
 }
 
 /// Run `f`, whose failure may have an extended-ACK text for `msg`.
@@ -3149,9 +3165,10 @@ impl MutationAuthority<'_> {
 }
 
 /// The most addresses, routes and rules together that a network namespace other
-/// than the initial one has. Linux has no number: it charges each to the memory
-/// cgroup of the task that adds it (`GFP_KERNEL_ACCOUNT`), which NARF does for
-/// user memory only.
+/// than the initial one has. Linux has no number, only the memory cgroup of the
+/// task that adds one, to which each is charged here too
+/// ([`crate::obj_memory`]). The number is for how long the lists of addresses and
+/// rules, which are looked through with interrupts off, can get.
 const MAX_CONFIGURED: usize = 65_536;
 
 /// Whether namespace `net_ns_id` may have one address, route or rule more
@@ -3304,6 +3321,7 @@ fn apply_mutation(
                     .filter(|ops| (ops.owns)(&iface_name))
                     .and_then(|ops| ops.changelink)
                     .ok_or(EOPNOTSUPP)?;
+                crate::ipvlan::may_change(&iface_name, authority.nets, authority.net_ns_id)?;
                 let _ = link_ops::take_extack();
                 changelink(&iface_name, Some(data)).inspect_err(|_| {
                     *msg = link_ops::take_extack();
@@ -3443,8 +3461,7 @@ fn apply_mutation(
                             net_ns_id,
                             crate::iface::LoopbackChange::AddIpv4(addr, prefix_len),
                         )
-                        .map(|_| ())
-                        .ok_or(ENODEV);
+                        .map(|_| ());
                     }
                     let admin = authority.for_iface(&iface_name)?;
                     let exists = ipv4_addrs_of(admin.iface_name())
@@ -3528,8 +3545,7 @@ fn apply_mutation(
                         net_ns_id,
                         crate::iface::LoopbackChange::DelIpv4(addr, prefix),
                     )
-                    .map(|_| ())
-                    .ok_or(ENODEV),
+                    .map(|_| ()),
                     (None, Some(admin)) => admin.del_ipv4(addr, prefix).map_err(admin_errno),
                     (None, None) => Err(ENODEV),
                 };

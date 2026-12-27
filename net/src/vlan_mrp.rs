@@ -34,6 +34,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::narf_time::timer::{self, TimerList, TimerRef};
 
+use crate::iface::DevUid;
+
 /// `MRP_MVRP_ADDRESS`.
 pub const MRP_MVRP_ADDRESS: [u8; 6] = [0x01, 0x80, 0xc2, 0x00, 0x00, 0x21];
 /// `ETH_P_MVRP`.
@@ -200,21 +202,21 @@ struct State {
 struct MrpApplicant {
     join_timer: TimerList,
     periodic_timer: TimerList,
-    ifindex: u32,
+    uid: DevUid,
     /// `app->lock`.
     state: IrqSafeSpinLock<State>,
     /// Join timer runs (tests).
     joins: AtomicU64,
 }
 
-/// `dev->mrp_port->applicants[MRP_APPLICATION_MVRP]`, by real ifindex.
-static PORTS: IrqSafeSpinLock<Vec<(u32, Arc<MrpApplicant>)>> = IrqSafeSpinLock::new(Vec::new());
+/// `dev->mrp_port->applicants[MRP_APPLICATION_MVRP]`, by real device.
+static PORTS: IrqSafeSpinLock<Vec<(DevUid, Arc<MrpApplicant>)>> = IrqSafeSpinLock::new(Vec::new());
 
-fn applicant(ifindex: u32) -> Option<Arc<MrpApplicant>> {
+fn applicant(uid: DevUid) -> Option<Arc<MrpApplicant>> {
     PORTS
         .lock()
         .iter()
-        .find(|(i, _)| *i == ifindex)
+        .find(|(i, _)| *i == uid)
         .map(|(_, a)| a.clone())
 }
 
@@ -277,8 +279,8 @@ fn attrvalue_inc(v: &mut [u8]) {
 }
 
 /// `mrp_pdu_init`.
-fn pdu_init(ifindex: u32) -> Option<Pdu> {
-    let mtu = crate::iface::lookup_ifindex(ifindex)?.mtu as usize;
+fn pdu_init(uid: DevUid) -> Option<Pdu> {
+    let mtu = crate::iface::lookup_uid(uid)?.mtu as usize;
     let mut buf = Vec::with_capacity(mtu);
     buf.push(MVRP_VERSION);
     Some(Pdu {
@@ -302,7 +304,7 @@ fn append_end_mark(pdu: &mut Pdu) -> Result<(), ()> {
 /// `mrp_pdu_queue`: close the PDU (an EndMark after the last Message's
 /// attribute list, one for the PDU), put the Ethernet header on
 /// (`dev_hard_header(..., ETH_P_MVRP, group, dev->dev_addr)`) and queue it.
-fn pdu_queue(ifindex: u32, st: &mut State) {
+fn pdu_queue(uid: DevUid, st: &mut State) {
     let Some(mut pdu) = st.pdu.take() else {
         return;
     };
@@ -310,7 +312,7 @@ fn pdu_queue(ifindex: u32, st: &mut State) {
         let _ = append_end_mark(&mut pdu);
     }
     let _ = append_end_mark(&mut pdu);
-    let Some(dev) = crate::iface::lookup_ifindex(ifindex) else {
+    let Some(dev) = crate::iface::lookup_uid(uid) else {
         return;
     };
     let mut frame = Vec::with_capacity(crate::pkt::ETH_HDR_LEN + pdu.buf.len());
@@ -322,8 +324,8 @@ fn pdu_queue(ifindex: u32, st: &mut State) {
 }
 
 /// `mrp_queue_xmit`: `dev_queue_xmit` each queued PDU on the real device.
-fn queue_xmit(ifindex: u32, frames: Vec<Vec<u8>>) {
-    let Some(dev) = crate::iface::lookup_ifindex(ifindex) else {
+fn queue_xmit(uid: DevUid, frames: Vec<Vec<u8>>) {
+    let Some(dev) = crate::iface::lookup_uid(uid) else {
         return;
     };
     for frame in frames {
@@ -396,15 +398,10 @@ fn try_append_event(pdu: &mut Pdu, key: &AttrKey, vaevent: u8) -> Result<(), ()>
 }
 
 /// `mrp_pdu_append_vecattr_event`.
-fn append_vecattr_event(
-    ifindex: u32,
-    st: &mut State,
-    key: &AttrKey,
-    vaevent: u8,
-) -> Result<(), ()> {
+fn append_vecattr_event(uid: DevUid, st: &mut State, key: &AttrKey, vaevent: u8) -> Result<(), ()> {
     loop {
         if st.pdu.is_none() {
-            st.pdu = Some(pdu_init(ifindex).ok_or(())?);
+            st.pdu = Some(pdu_init(uid).ok_or(())?);
         }
         let pdu = st.pdu.as_mut().ok_or(())?;
         if try_append_event(pdu, key, vaevent).is_ok() {
@@ -416,12 +413,12 @@ fn append_vecattr_event(
             st.pdu = None;
             return Err(());
         }
-        pdu_queue(ifindex, st);
+        pdu_queue(uid, st);
     }
 }
 
 /// `mrp_attr_event`.
-fn attr_event(ifindex: u32, st: &mut State, key: &AttrKey, event: MrpEvent) {
+fn attr_event(uid: DevUid, st: &mut State, key: &AttrKey, event: MrpEvent) {
     let Some(&cur) = st.mad.get(key) else {
         return;
     };
@@ -440,17 +437,17 @@ fn attr_event(ifindex: u32, st: &mut State, key: &AttrKey, event: MrpEvent) {
         match TX_ACTION[usize::from(cur) - 1] {
             TxAction::SJoinInOptional | TxAction::SInOptional => {}
             TxAction::SNew => {
-                if append_vecattr_event(ifindex, st, key, MRP_VECATTR_EVENT_NEW).is_err() {
+                if append_vecattr_event(uid, st, key, MRP_VECATTR_EVENT_NEW).is_err() {
                     return;
                 }
             }
             TxAction::SJoinIn => {
-                if append_vecattr_event(ifindex, st, key, MRP_VECATTR_EVENT_JOIN_IN).is_err() {
+                if append_vecattr_event(uid, st, key, MRP_VECATTR_EVENT_JOIN_IN).is_err() {
                     return;
                 }
             }
             TxAction::SLv => {
-                if append_vecattr_event(ifindex, st, key, MRP_VECATTR_EVENT_LV).is_err() {
+                if append_vecattr_event(uid, st, key, MRP_VECATTR_EVENT_LV).is_err() {
                     return;
                 }
                 // "As a pure applicant, sending a leave message implies
@@ -467,17 +464,17 @@ fn attr_event(ifindex: u32, st: &mut State, key: &AttrKey, event: MrpEvent) {
 }
 
 /// `mrp_mad_event`: `event` for every attribute, in tree order.
-fn mad_event(ifindex: u32, st: &mut State, event: MrpEvent) {
+fn mad_event(uid: DevUid, st: &mut State, event: MrpEvent) {
     let keys: Vec<AttrKey> = st.mad.keys().cloned().collect();
     for key in keys {
-        attr_event(ifindex, st, &key, event);
+        attr_event(uid, st, &key, event);
     }
 }
 
 /// `mrp_request_join`: declare `value` (`mrp_attr_create`, new attributes
 /// start in VO) and run `MRP_EVENT_JOIN`.
-pub fn mrp_request_join(ifindex: u32, value: &[u8], attrtype: u8) -> Result<(), i32> {
-    let app = applicant(ifindex).ok_or(19)?;
+pub fn mrp_request_join(uid: DevUid, value: &[u8], attrtype: u8) -> Result<(), i32> {
+    let app = applicant(uid).ok_or(19)?;
     if MRP_SKB_CB_LEN + value.len() > SKB_CB_LEN {
         return Err(12);
     }
@@ -485,13 +482,13 @@ pub fn mrp_request_join(ifindex: u32, value: &[u8], attrtype: u8) -> Result<(), 
     let key = (attrtype, len, value.to_vec());
     let mut st = app.state.lock();
     st.mad.entry(key.clone()).or_insert(MRP_APPLICANT_VO);
-    attr_event(ifindex, &mut st, &key, MrpEvent::Join);
+    attr_event(uid, &mut st, &key, MrpEvent::Join);
     Ok(())
 }
 
 /// `mrp_request_leave`: `MRP_EVENT_LV` for a declared `value`.
-pub fn mrp_request_leave(ifindex: u32, value: &[u8], attrtype: u8) {
-    let Some(app) = applicant(ifindex) else {
+pub fn mrp_request_leave(uid: DevUid, value: &[u8], attrtype: u8) {
+    let Some(app) = applicant(uid) else {
         return;
     };
     if MRP_SKB_CB_LEN + value.len() > SKB_CB_LEN {
@@ -502,7 +499,7 @@ pub fn mrp_request_leave(ifindex: u32, value: &[u8], attrtype: u8) {
     };
     let key = (attrtype, len, value.to_vec());
     let mut st = app.state.lock();
-    attr_event(ifindex, &mut st, &key, MrpEvent::Lv);
+    attr_event(uid, &mut st, &key, MrpEvent::Lv);
 }
 
 /// The join timer's work (`mrp_join_timer`): a transmit opportunity.
@@ -510,11 +507,11 @@ fn join_timer_run(app: &Arc<MrpApplicant>) {
     app.joins.fetch_add(1, Ordering::Relaxed);
     let frames = {
         let mut st = app.state.lock();
-        mad_event(app.ifindex, &mut st, MrpEvent::Tx);
-        pdu_queue(app.ifindex, &mut st);
+        mad_event(app.uid, &mut st, MrpEvent::Tx);
+        pdu_queue(app.uid, &mut st);
         core::mem::take(&mut st.queue)
     };
-    queue_xmit(app.ifindex, frames);
+    queue_xmit(app.uid, frames);
     if app.state.lock().active {
         join_timer_arm(app);
     }
@@ -524,8 +521,8 @@ fn join_timer_run(app: &Arc<MrpApplicant>) {
 fn periodic_timer_run(app: &Arc<MrpApplicant>) {
     let mut st = app.state.lock();
     if st.active {
-        mad_event(app.ifindex, &mut st, MrpEvent::Periodic);
-        pdu_queue(app.ifindex, &mut st);
+        mad_event(app.uid, &mut st, MrpEvent::Periodic);
+        pdu_queue(app.uid, &mut st);
         drop(st);
         periodic_timer_arm(app);
     }
@@ -549,24 +546,24 @@ fn periodic_timer_fn(r: TimerRef) {
 }
 
 /// `mrp_init_applicant(dev, &vlan_mrp_app)`: join the MVRP group address
-/// (`dev_mc_add`), start both timers. -EEXIST when `ifindex` has one.
-pub fn mrp_init_applicant(ifindex: u32) -> Result<(), i32> {
-    if applicant(ifindex).is_some() {
+/// (`dev_mc_add`), start both timers. -EEXIST when `uid` has one.
+pub fn mrp_init_applicant(uid: DevUid) -> Result<(), i32> {
+    if applicant(uid).is_some() {
         return Err(17);
     }
-    let dev = crate::iface::lookup_ifindex(ifindex).ok_or(19)?;
-    crate::iface::dev_hw_addr_add(dev.net_ns_id, ifindex, MRP_MVRP_ADDRESS, false)?;
+    let dev = crate::iface::lookup_uid(uid).ok_or(19)?;
+    crate::iface::dev_hw_addr_add(dev.net_ns_id, dev.ifindex, MRP_MVRP_ADDRESS, false)?;
     let app = Arc::new(MrpApplicant {
         join_timer: TimerList::new(join_timer_fn, 0),
         periodic_timer: TimerList::new(periodic_timer_fn, 0),
-        ifindex,
+        uid,
         state: IrqSafeSpinLock::new(State {
             active: true,
             ..State::default()
         }),
         joins: AtomicU64::new(0),
     });
-    PORTS.lock().push((ifindex, app.clone()));
+    PORTS.lock().push((uid, app.clone()));
     join_timer_arm(&app);
     periodic_timer_arm(&app);
     Ok(())
@@ -575,10 +572,10 @@ pub fn mrp_init_applicant(ifindex: u32) -> Result<(), i32> {
 /// `mrp_uninit_applicant`: stop the timers, then one last transmit
 /// opportunity flushes what is pending before every attribute goes; the
 /// group address is left (`dev_mc_del`).
-pub fn mrp_uninit_applicant(ifindex: u32) {
+pub fn mrp_uninit_applicant(uid: DevUid) {
     let app = {
         let mut ports = PORTS.lock();
-        let Some(i) = ports.iter().position(|(x, _)| *x == ifindex) else {
+        let Some(i) = ports.iter().position(|(x, _)| *x == uid) else {
             return;
         };
         ports.remove(i).1
@@ -593,14 +590,14 @@ pub fn mrp_uninit_applicant(ifindex: u32) {
     }
     let frames = {
         let mut st = app.state.lock();
-        mad_event(ifindex, &mut st, MrpEvent::Tx);
+        mad_event(uid, &mut st, MrpEvent::Tx);
         st.mad.clear();
-        pdu_queue(ifindex, &mut st);
+        pdu_queue(uid, &mut st);
         core::mem::take(&mut st.queue)
     };
-    queue_xmit(ifindex, frames);
-    if let Some(dev) = crate::iface::lookup_ifindex(ifindex) {
-        let _ = crate::iface::dev_hw_addr_del(dev.net_ns_id, ifindex, MRP_MVRP_ADDRESS, false);
+    queue_xmit(uid, frames);
+    if let Some(dev) = crate::iface::lookup_uid(uid) {
+        let _ = crate::iface::dev_hw_addr_del(dev.net_ns_id, dev.ifindex, MRP_MVRP_ADDRESS, false);
     }
 }
 
@@ -618,7 +615,7 @@ fn parse_end_mark(pdu: &[u8], off: &mut usize) -> bool {
 }
 
 /// `mrp_pdu_parse_vecattr_event`.
-fn parse_vecattr_event(ifindex: u32, st: &mut State, mh: (u8, u8), value: &[u8], vaevent: u8) {
+fn parse_vecattr_event(uid: DevUid, st: &mut State, mh: (u8, u8), value: &[u8], vaevent: u8) {
     let event = match vaevent {
         MRP_VECATTR_EVENT_NEW => MrpEvent::RNew,
         MRP_VECATTR_EVENT_JOIN_IN => MrpEvent::RJoinIn,
@@ -629,12 +626,12 @@ fn parse_vecattr_event(ifindex: u32, st: &mut State, mh: (u8, u8), value: &[u8],
         _ => return,
     };
     let key = (mh.0, mh.1, value.to_vec());
-    attr_event(ifindex, st, &key, event);
+    attr_event(uid, st, &key, event);
 }
 
 /// `mrp_pdu_parse_vecattr`.
 fn parse_vecattr(
-    ifindex: u32,
+    uid: DevUid,
     st: &mut State,
     pdu: &[u8],
     off: &mut usize,
@@ -644,7 +641,7 @@ fn parse_vecattr(
     let lenflags = u16::from_be_bytes([h[0], h[1]]);
     *off += 2;
     if lenflags & MRP_VECATTR_HDR_FLAG_LA != 0 {
-        mad_event(ifindex, st, MrpEvent::RLa);
+        mad_event(uid, st, MrpEvent::RLa);
     }
     let mut valen = lenflags & MRP_VECATTR_HDR_LEN_MASK;
     // "If valen is 0, only a LeaveAllEvent is present."
@@ -667,21 +664,21 @@ fn parse_vecattr(
             // "The byte is malformed; stop processing."
             return Err(());
         }
-        parse_vecattr_event(ifindex, st, mh, &value, vaevent);
+        parse_vecattr_event(uid, st, mh, &value, vaevent);
         valen -= 1;
         if valen == 0 {
             break;
         }
         attrvalue_inc(&mut value);
         vaevents %= max * max;
-        parse_vecattr_event(ifindex, st, mh, &value, vaevents / max);
+        parse_vecattr_event(uid, st, mh, &value, vaevents / max);
         valen -= 1;
         if valen == 0 {
             break;
         }
         attrvalue_inc(&mut value);
         vaevents %= max;
-        parse_vecattr_event(ifindex, st, mh, &value, vaevents);
+        parse_vecattr_event(uid, st, mh, &value, vaevents);
         valen -= 1;
         attrvalue_inc(&mut value);
     }
@@ -689,7 +686,7 @@ fn parse_vecattr(
 }
 
 /// `mrp_pdu_parse_msg`.
-fn parse_msg(ifindex: u32, st: &mut State, pdu: &[u8], off: &mut usize) -> Result<(), ()> {
+fn parse_msg(uid: DevUid, st: &mut State, pdu: &[u8], off: &mut usize) -> Result<(), ()> {
     let h = pdu.get(*off..*off + 2).ok_or(())?;
     let mh = (h[0], h[1]);
     *off += 2;
@@ -700,7 +697,7 @@ fn parse_msg(ifindex: u32, st: &mut State, pdu: &[u8], off: &mut usize) -> Resul
         if parse_end_mark(pdu, off) {
             break;
         }
-        parse_vecattr(ifindex, st, pdu, off, mh)?;
+        parse_vecattr(uid, st, pdu, off, mh)?;
     }
     Ok(())
 }
@@ -713,7 +710,7 @@ pub fn mrp_rcv(dev: &crate::iface::NetIfaceSnapshot, pkt_type: u8, pdu: &[u8]) {
     if pkt_type == crate::raw_sock::PACKET_OTHERHOST {
         return;
     }
-    let Some(app) = applicant(dev.ifindex) else {
+    let Some(app) = applicant(dev.uid) else {
         return;
     };
     let Some(&version) = pdu.first() else {
@@ -728,38 +725,38 @@ pub fn mrp_rcv(dev: &crate::iface::NetIfaceSnapshot, pkt_type: u8, pdu: &[u8]) {
         if parse_end_mark(pdu, &mut off) {
             break;
         }
-        if parse_msg(dev.ifindex, &mut st, pdu, &mut off).is_err() {
+        if parse_msg(dev.uid, &mut st, pdu, &mut off).is_err() {
             break;
         }
     }
 }
 
-/// The applicant state of `value` on `ifindex` (tests, diagnostics).
-pub fn attr_state(ifindex: u32, value: &[u8], attrtype: u8) -> Option<u8> {
-    let app = applicant(ifindex)?;
+/// The applicant state of `value` on `uid` (tests, diagnostics).
+pub fn attr_state(uid: DevUid, value: &[u8], attrtype: u8) -> Option<u8> {
+    let app = applicant(uid)?;
     let len = u8::try_from(value.len()).ok()?;
     let st = app.state.lock();
     st.mad.get(&(attrtype, len, value.to_vec())).copied()
 }
 
-/// Whether `ifindex` has an applicant.
-pub fn has_applicant(ifindex: u32) -> bool {
-    applicant(ifindex).is_some()
+/// Whether `uid` has an applicant.
+pub fn has_applicant(uid: DevUid) -> bool {
+    applicant(uid).is_some()
 }
 
-/// Run `ifindex`'s join timer now (tests drive the transmit opportunities
+/// Run `uid`'s join timer now (tests drive the transmit opportunities
 /// by hand instead of waiting up to `mrp_join_time`).
 #[doc(hidden)]
-pub fn __join_timer_fire(ifindex: u32) {
-    if let Some(app) = applicant(ifindex) {
+pub fn __join_timer_fire(uid: DevUid) {
+    if let Some(app) = applicant(uid) {
         join_timer_run(&app);
     }
 }
 
-/// Run `ifindex`'s periodic timer now (tests).
+/// Run `uid`'s periodic timer now (tests).
 #[doc(hidden)]
-pub fn __periodic_timer_fire(ifindex: u32) {
-    if let Some(app) = applicant(ifindex) {
+pub fn __periodic_timer_fire(uid: DevUid) {
+    if let Some(app) = applicant(uid) {
         periodic_timer_run(&app);
     }
 }

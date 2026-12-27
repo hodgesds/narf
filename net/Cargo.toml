@@ -22,6 +22,7 @@ narf-scheduler    = { path = "../scheduler" }
 narf-console      = { path = "../console" }
 narf-net-aqm      = { path = "aqm" }
 narf-kernel-test  = { path = "../verification/kernel-test" }
+# What a socket and what a program configures is charged to memory cgroups.
 narf-memory       = { path = "../memory" }
 aes-gcm = { version = "0.10", default-features = false, features = ["alloc", "aes"] }
 zeroize = { version = "1", default-features = false, features = ["alloc"] }

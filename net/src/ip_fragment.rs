@@ -125,10 +125,21 @@ pub enum DefragUser {
     /// (`ip_check_defrag`). Its queues send no ICMP on expiry
     /// (`frag_expire_skip_icmp`).
     AfPacket,
+    /// `IP_DEFRAG_MACVLAN`: multicast on a device with macvlans
+    /// (`ip_check_defrag`). It also keeps the MAC header and sends no ICMP, as
+    /// `icmp_send` sends none about a multicast.
+    Macvlan,
     /// `IP_DEFRAG_CONNTRACK_IN`: tracking, at PRE_ROUTING.
     ConntrackIn,
     /// `IP_DEFRAG_CONNTRACK_OUT`: tracking, at LOCAL_OUT.
     ConntrackOut,
+}
+
+impl DefragUser {
+    /// Whether the user is one of [`ip_check_defrag`].
+    fn has_frames(self) -> bool {
+        matches!(self, Self::AfPacket | Self::Macvlan)
+    }
 }
 
 /// A run of contiguous fragments — `FRAG_CB(head)->frag_run_len` and the
@@ -478,7 +489,7 @@ pub enum CheckDefrag {
     Whole(Vec<u8>),
 }
 
-/// `ip_check_defrag(net, skb, IP_DEFRAG_AF_PACKET)` for `frame` (from its
+/// `ip_check_defrag(net, skb, user)` for `frame` (from its
 /// MAC header) with `protocol` and the network header at `net_off`.
 pub fn ip_check_defrag(
     net_ns_id: u64,
@@ -486,6 +497,7 @@ pub fn ip_check_defrag(
     frame: &[u8],
     net_off: usize,
     protocol: u16,
+    user: DefragUser,
 ) -> CheckDefrag {
     if protocol != 0x0800 {
         return CheckDefrag::Pass;
@@ -510,7 +522,7 @@ pub fn ip_check_defrag(
     match defrag(
         now,
         net_ns_id,
-        DefragUser::AfPacket,
+        user,
         iface_in,
         &frame[net_off..net_off + len],
         false,
@@ -671,7 +683,7 @@ fn frag_queue(
         q.first_in = true;
         q.head_hdr = hdr.to_vec();
         q.head_len = data.len();
-        if key.user == DefragUser::AfPacket {
+        if key.user.has_frames() {
             q.head_mac = mac.to_vec();
         }
     }
@@ -749,7 +761,7 @@ fn expire_queue(net_ns_id: u64, dir: &mut Fqdir, key: &FragKey) -> Option<Expire
     dir.stats.fails += 1;
     dir.stats.timeout += 1;
     // `frag_expire_skip_icmp(IP_DEFRAG_AF_PACKET)`.
-    if !q.first_in || key.user == DefragUser::AfPacket {
+    if !q.first_in || key.user.has_frames() {
         return None;
     }
     // The head is the lowest run; offset 0 is in it.
@@ -871,9 +883,8 @@ pub fn __set_high_thresh_for_test(net_ns_id: u64, bytes: usize) {
         .high_thresh = bytes;
 }
 
-/// `(live queues, fragment memory)` for `net_ns_id`.
-#[doc(hidden)]
-pub fn __usage_in(net_ns_id: u64) -> (usize, usize) {
+/// Datagrams of `net_ns_id` that wait for more fragments, and their bytes.
+pub fn usage_in(net_ns_id: u64) -> (usize, usize) {
     FQDIRS
         .lock()
         .get(&net_ns_id)

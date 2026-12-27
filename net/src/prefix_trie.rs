@@ -64,6 +64,9 @@ impl<T> Default for PrefixTrie<T> {
 }
 
 impl<T> PrefixTrie<T> {
+    /// The bytes of a prefix without its values.
+    pub(crate) const NODE: usize = size_of::<Node<T>>();
+
     pub(crate) const fn new() -> Self {
         Self {
             nodes: Vec::new(),
