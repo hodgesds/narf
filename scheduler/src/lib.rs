@@ -8068,7 +8068,7 @@ where
     spec.affinity = effective;
     let awake = new_wake_cell(id, cpu as u32, false);
     #[cfg(feature = "native-ring")]
-    let authority = authority::prepare(id, opts.domain);
+    let authority = authority::prepare(id, opts.declared_domain.unwrap_or(opts.domain));
     #[cfg(feature = "native-ring")]
     authority.publish();
     let slot = TaskSlot {
@@ -8083,7 +8083,7 @@ where
         #[cfg(feature = "native-ring")]
         authority,
         #[cfg(not(feature = "native-ring"))]
-        domain: opts.domain,
+        domain: opts.declared_domain.unwrap_or(opts.domain),
         affinity_generation,
         account: BudgetAccount::new(),
         donation: None,
@@ -8133,6 +8133,32 @@ where
     )
 }
 
+/// [`spawn_stackful`] for a built-in pump that declares a domain
+/// (#4011 S4): each poll runs inside `domain` with FRAME plus that
+/// domain reachable and the other fourteen denied, entered on the
+/// task's own stack and dropped before the yield back — and, unlike
+/// [`spawn_in_domain`], the scope may span the synchronous sleeps,
+/// parks and preemptions a stackful pump exists for, because the
+/// rights and reported byte are task context carried by
+/// `kernel_switch` (see `domain_scope::StackfulDomainScope` for the
+/// mechanism and the audit a pump must pass: no escaping
+/// allocations, no foreign tagged heap, no cross-domain or
+/// shutdown callbacks; registration state is built before the
+/// spawn, in FRAME). The task reports `domain` between polls and
+/// keeps a FRAME stack. `FRAME` runs exactly as [`spawn_stackful`].
+pub fn spawn_stackful_in_domain<F>(f: F, domain: DomainId) -> TaskId
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    spawn_stackful_with_options(
+        f,
+        StackfulOptions {
+            declared_domain: Some(domain),
+            ..Default::default()
+        },
+    )
+}
+
 /// [`spawn`] on the boot CPU ([`TaskSpec::boot_cpu`]).
 #[track_caller]
 pub fn spawn_on_boot_cpu<F: Future<Output = ()> + Send + 'static>(f: F) -> TaskId {
@@ -8178,8 +8204,17 @@ pub struct StackfulOptions {
     /// (security-model/ §4.1), and ABI dispatch (§8 step 5) reads the
     /// same value from the task-owned authority —
     /// the two must agree, or the two dispatch entries would enforce
-    /// different domains for one task.
+    /// different domains for one task. This stamps the reported
+    /// domain and keys the stack; it enters no hardware scope. A
+    /// built-in pump that declares a domain for isolation sets
+    /// `declared_domain` instead (which also reports that domain).
     pub domain: DomainId,
+    /// Declared isolation domain (#4011 S4): each poll runs inside
+    /// this domain's hardware scope, entered on the task stack
+    /// (see [`spawn_stackful_in_domain`]). Default `None`. When
+    /// set, it wins over `domain` for the reported byte and the
+    /// authority, and the stack stays FRAME-keyed.
+    pub declared_domain: Option<DomainId>,
 }
 
 impl Default for StackfulOptions {
@@ -8191,6 +8226,7 @@ impl Default for StackfulOptions {
             user_preempt: false,
             stack_bytes: stackful::DEFAULT_KERNEL_STACK_BYTES,
             domain: DomainId::FRAME,
+            declared_domain: None,
         }
     }
 }
@@ -8219,7 +8255,7 @@ where
 {
     let mut adapter = stackful::StackfulAdapter::with_options(f, opts);
     adapter.apply_options();
-    spawn_with_spec_reported_domain(adapter, spec, opts.domain)
+    spawn_with_spec_reported_domain(adapter, spec, opts.declared_domain.unwrap_or(opts.domain))
 }
 
 /// [`spawn_stackful_with_spec`] for work that can do without the task: `f`
@@ -8233,7 +8269,11 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let adapter = stackful::StackfulAdapter::try_with_options(f, opts)?;
-    Ok(spawn_with_spec_reported_domain(adapter, spec, opts.domain))
+    Ok(spawn_with_spec_reported_domain(
+        adapter,
+        spec,
+        opts.declared_domain.unwrap_or(opts.domain),
+    ))
 }
 
 /// Spawn a stackful task HARD-pinned to `cpu` (otherwise default

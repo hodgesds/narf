@@ -3275,6 +3275,12 @@ pub struct KernelTask {
     domain_byte: core::sync::atomic::AtomicU8,
     #[cfg(feature = "native-ring")]
     authority: Option<Arc<crate::CallerAuthority>>,
+    /// Declared domain whose hardware scope `task_body_rust`
+    /// enters around each poll (`StackfulOptions::declared_domain`),
+    /// or `None` for a task that only reports a domain. Spawn-time
+    /// only, like `set_active_domain`. The stack stays FRAME-keyed
+    /// for a declared task; see `domain_scope::StackfulDomainScope`.
+    declared_domain: Option<narf_lib::id::DomainId>,
     /// Pointer to the executor's `KernelContext`. The executor
     /// stores its own ctx address here before switching in; the
     /// task reads it back to know where to switch when yielding.
@@ -3590,6 +3596,7 @@ impl KernelTask {
             domain_byte: core::sync::atomic::AtomicU8::new(narf_lib::id::DomainId::FRAME.raw()),
             #[cfg(feature = "native-ring")]
             authority: None,
+            declared_domain: None,
             // `KernelContext::default()` is a real register struct on x86_64
             // and a unit struct elsewhere; the allow covers the unit-struct
             // arches where clippy would otherwise flag the constructor.
@@ -4005,6 +4012,7 @@ impl KernelTask {
         // switch and re-captured after, so a task preempted inside a scope
         // does not leave `current_domain()` answering with its domain for
         // whoever runs next.
+        let dispatcher_domain = narf_arch::current_domain_byte();
         narf_arch::set_current_domain_byte(self.domain_byte.load(Ordering::Relaxed));
         let resume_irqs_masked = self.resume_irqs_masked.load(Ordering::Acquire);
         if resume_irqs_masked {
@@ -4055,7 +4063,13 @@ impl KernelTask {
         // so one capture covers both: the CPU still holds the task's byte.
         self.domain_byte
             .store(narf_arch::current_domain_byte(), Ordering::Relaxed);
-        narf_arch::set_current_domain_byte(narf_lib::id::DomainId::FRAME.raw());
+        // Restore the dispatcher's byte, not FRAME: a nested poll
+        // from inside a scoped task's synchronous wait (sleep
+        // pumps) must hand the outer task its domain back, and a
+        // scoped executor/work item must not be un-scoped by
+        // polling a stackful task. At the top level the dispatcher
+        // byte is FRAME, as before.
+        narf_arch::set_current_domain_byte(dispatcher_domain);
         // ── We are resumed here when the task yields back ──
         // Stack-overflow tripwire: catch a task whose kernel stack
         // grew past its bottom during the slice that just ended,
@@ -4199,6 +4213,7 @@ impl KernelTask {
         // switch and re-captured after, so a task preempted inside a scope
         // does not leave `current_domain()` answering with its domain for
         // whoever runs next.
+        let dispatcher_domain = narf_arch::current_domain_byte();
         narf_arch::set_current_domain_byte(self.domain_byte.load(Ordering::Relaxed));
         // SAFETY: both contexts and the task-owned stack remain live, and this
         // CPU exclusively owns the executor context for the switch round trip.
@@ -4246,7 +4261,13 @@ impl KernelTask {
         // so one capture covers both: the CPU still holds the task's byte.
         self.domain_byte
             .store(narf_arch::current_domain_byte(), Ordering::Relaxed);
-        narf_arch::set_current_domain_byte(narf_lib::id::DomainId::FRAME.raw());
+        // Restore the dispatcher's byte, not FRAME: a nested poll
+        // from inside a scoped task's synchronous wait (sleep
+        // pumps) must hand the outer task its domain back, and a
+        // scoped executor/work item must not be un-scoped by
+        // polling a stackful task. At the top level the dispatcher
+        // byte is FRAME, as before.
+        narf_arch::set_current_domain_byte(dispatcher_domain);
         self.check_stack_canary();
         user_perf_switch(perf_task, false, self);
         // SAFETY: same exclusive per-CPU slot as above.
@@ -4289,6 +4310,15 @@ impl KernelTask {
     /// the byte from the task's shared caller-authority state.
     pub fn set_active_domain(&self, domain: narf_lib::id::DomainId) {
         self.domain_byte.store(domain.raw(), Ordering::Release);
+    }
+
+    /// Declare the domain whose hardware scope each poll runs in
+    /// (`StackfulOptions::declared_domain`). Spawn-time only:
+    /// `task_body_rust` reads it at the top of every poll, and
+    /// changing it under a parked continuation would desync the
+    /// scope guard live on the task stack from the declaration.
+    pub fn set_declared_domain(&mut self, domain: Option<narf_lib::id::DomainId>) {
+        self.declared_domain = domain;
     }
 
     /// Enable or disable own-stack CPL3 timer preemption independently of
@@ -4655,7 +4685,17 @@ extern "C" fn task_body_rust(task: *mut KernelTask) -> ! {
             }
         };
         let waker = task.install_active_poll_waker(waker);
+        // Declared-domain scope for this poll, entered and dropped
+        // on the task's own stack. It holds no preemption pin, so
+        // the future may park, yield synchronously, sleep or be
+        // preempted inside it: rights/byte/TCO are task context
+        // and travel through kernel_switch (see
+        // domain_scope::StackfulDomainScope). Dropped here, before
+        // the yield back, so the executor never inherits it.
         let result = {
+            let _declared_scope = task
+                .declared_domain
+                .map(crate::domain_scope::StackfulDomainScope::enter_declared);
             // SAFETY: `install_active_poll_waker` initialized this stable,
             // task-owned slot. This lexical scope ends the `Context` borrow
             // before the normal-return destroy below.
@@ -6559,8 +6599,19 @@ impl StackfulAdapter {
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        // A declared-domain task keeps a FRAME stack: FRAME is
+        // open inside its scope, and a domain-keyed stack would
+        // need seeded fresh-context rights to survive its first
+        // push under neutral dispatcher rights. The reported
+        // domain (opts.domain, e.g. USERSPACE_K) keeps its keyed
+        // stack exactly as before.
+        let stack_domain = if opts.declared_domain.is_some() {
+            narf_lib::id::DomainId::FRAME
+        } else {
+            opts.domain
+        };
         Self::configured(
-            KernelTask::with_stack_size_in_domain(future, opts.stack_bytes, opts.domain),
+            KernelTask::with_stack_size_in_domain(future, opts.stack_bytes, stack_domain),
             opts,
         )
     }
@@ -6571,13 +6622,19 @@ impl StackfulAdapter {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        match try_acquire_kernel_stack_in_domain(opts.stack_bytes, opts.domain) {
+        let stack_domain = if opts.declared_domain.is_some() {
+            narf_lib::id::DomainId::FRAME
+        } else {
+            opts.domain
+        };
+        match try_acquire_kernel_stack_in_domain(opts.stack_bytes, stack_domain) {
             Ok(stack) => Ok(Self::configured(KernelTask::on_stack(future, stack), opts)),
             Err(_) => Err(future),
         }
     }
 
-    fn configured(task: Box<KernelTask>, opts: crate::StackfulOptions) -> Self {
+    fn configured(mut task: Box<KernelTask>, opts: crate::StackfulOptions) -> Self {
+        task.set_declared_domain(opts.declared_domain);
         let inner = core::mem::ManuallyDrop::new(task);
         let me = Self { inner };
         // Cache opts on the adapter for `apply_options` — keep
@@ -6587,7 +6644,8 @@ impl StackfulAdapter {
         me.inner.set_instruction_limit(opts.instruction_limit);
         me.inner.set_no_preempt(opts.no_preempt);
         me.inner.set_user_preempt(opts.user_preempt);
-        me.inner.set_active_domain(opts.domain);
+        me.inner
+            .set_active_domain(opts.declared_domain.unwrap_or(opts.domain));
         me
     }
 
@@ -9363,6 +9421,7 @@ pub mod tests {
             user_preempt: true,
             stack_bytes: 32 * 1024,
             domain: narf_lib::id::DomainId::FRAME,
+            declared_domain: None,
         };
         let adapter = StackfulAdapter::with_options(NoopPending, opts);
         if adapter.inner.slice_cycles.load(Ordering::Acquire) != 42_000_000 {
@@ -13209,6 +13268,73 @@ pub mod tests {
     kernel_test_in!(
         "scheduler/stackful",
         smoke_domain_byte_follows_the_task_across_a_yield
+    );
+
+    /// A declared stackful task runs each poll in its domain, the
+    /// scope spans a synchronous yield inside the poll (the park /
+    /// EC-sleep shape a pump exists for), a nested different domain
+    /// restores the declared one, and the dispatcher is back in
+    /// FRAME between polls. The byte is asserted because it is
+    /// what allocation ownership reads; the hardware rights ride
+    /// the same switch (`smoke_stackful_switch_preserves_domain_state`).
+    fn smoke_declared_stackful_scope_spans_sync_yield() -> TestResult {
+        use core::sync::atomic::{AtomicU8, Ordering};
+        use narf_lib::id::DomainId;
+
+        static SEEN: AtomicU8 = AtomicU8::new(0);
+        // bit0: in DRIVER_3 at poll entry; bit1: still DRIVER_3
+        // after the synchronous yield; bit2: nested KEYS entered;
+        // bit3: back in DRIVER_3 after the nested scope.
+        SEEN.store(0, Ordering::Release);
+        let mut task = KernelTask::new(async {
+            if narf_arch::current_domain_byte() == DomainId::DRIVER_3.raw() {
+                SEEN.fetch_or(1, Ordering::AcqRel);
+            }
+            // Synchronous switch out and back, mid-poll, with the
+            // declared scope guard live on this stack.
+            cooperative_yield();
+            if narf_arch::current_domain_byte() == DomainId::DRIVER_3.raw() {
+                SEEN.fetch_or(2, Ordering::AcqRel);
+            }
+            {
+                let _keys = crate::domain_scope::BuiltinDomainScope::enter(DomainId::KEYS);
+                if narf_arch::current_domain_byte() == DomainId::KEYS.raw() {
+                    SEEN.fetch_or(4, Ordering::AcqRel);
+                }
+            }
+            if narf_arch::current_domain_byte() == DomainId::DRIVER_3.raw() {
+                SEEN.fetch_or(8, Ordering::AcqRel);
+            }
+        });
+        task.set_declared_domain(Some(DomainId::DRIVER_3));
+        task.set_active_domain(DomainId::DRIVER_3);
+        let mut exec_ctx = KernelContext::default();
+        let waker = KernelTask::no_op_waker();
+        if narf_arch::current_domain_byte() != DomainId::FRAME.raw() {
+            return TestResult::Fail("test did not start in FRAME");
+        }
+        // SAFETY: single test-owned task/context, no concurrent poll.
+        if unsafe { task.poll_to_yield(&mut exec_ctx, &waker) } != Poll::Pending {
+            return TestResult::Fail("declared task did not yield synchronously");
+        }
+        if narf_arch::current_domain_byte() != DomainId::FRAME.raw() {
+            return TestResult::Fail("declared domain leaked to the dispatcher");
+        }
+        // SAFETY: same live task/context as the first round-trip.
+        if unsafe { task.poll_to_yield(&mut exec_ctx, &waker) } != Poll::Ready(()) {
+            return TestResult::Fail("declared task did not complete after resume");
+        }
+        if SEEN.load(Ordering::Acquire) != 0b1111 {
+            return TestResult::Fail("declared scope did not span the yield / nest");
+        }
+        if narf_arch::current_domain_byte() != DomainId::FRAME.raw() {
+            return TestResult::Fail("declared domain leaked after completion");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/stackful",
+        smoke_declared_stackful_scope_spans_sync_yield
     );
     #[cfg(target_arch = "aarch64")]
     kernel_test_in!(
