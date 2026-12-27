@@ -524,7 +524,7 @@ impl DmaLease {
         if let Some(previous) = &self.requester {
             let same = match (previous.iommu_domain(), device.iommu_domain()) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                (None, None) => narf_io::iommu::mode() != narf_io::iommu::IommuMode::PerDomain,
+                (None, None) => narf_io::iommu::mode().identity_dma_allowed(),
                 _ => false,
             };
             if same
@@ -565,7 +565,7 @@ impl DmaLease {
                 + physical % narf_memory::PAGE_SIZE;
         }
         assert!(
-            narf_io::iommu::mode() != narf_io::iommu::IommuMode::PerDomain,
+            narf_io::iommu::mode().identity_dma_allowed(),
             "UMEM lease has no requester mapping"
         );
         physical

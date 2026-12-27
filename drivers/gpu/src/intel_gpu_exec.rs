@@ -1122,16 +1122,16 @@ impl ResidentBatch {
     /// consumes its one binding opportunity; no live graph can be retargeted.
     pub(crate) fn prepare_dma(&mut self, dma: Option<narf_io::DmaDevice>) -> Result<(), FsError> {
         let Some(dma) = dma else {
-            return if narf_io::iommu::mode() == narf_io::iommu::IommuMode::PerDomain {
-                Err(FsError::NoDevice)
-            } else {
+            return if narf_io::iommu::mode().identity_dma_allowed() {
                 Ok(())
+            } else {
+                Err(FsError::NoDevice)
             };
         };
         if let Some(old) = self.space.memory.requester() {
             let same_domain = match (old.iommu_domain(), dma.iommu_domain()) {
                 (Some(old), Some(new)) => Arc::ptr_eq(old, new),
-                (None, None) => narf_io::iommu::mode() != narf_io::iommu::IommuMode::PerDomain,
+                (None, None) => narf_io::iommu::mode().identity_dma_allowed(),
                 _ => false,
             };
             return if same_domain

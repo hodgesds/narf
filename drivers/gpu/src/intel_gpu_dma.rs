@@ -38,14 +38,13 @@ pub(crate) fn nova_firmware_route_allowed(
     platform: crate::intel_gpu_gt::GtPlatform,
     mode: narf_io::iommu::IommuMode,
 ) -> bool {
-    platform != crate::intel_gpu_gt::GtPlatform::NovaLakeS
-        || mode != narf_io::iommu::IommuMode::PerDomain
+    platform != crate::intel_gpu_gt::GtPlatform::NovaLakeS || mode.identity_dma_allowed()
 }
 
 fn same_context(left: &DmaDevice, right: &DmaDevice) -> bool {
     let same_domain = match (left.iommu_domain(), right.iommu_domain()) {
         (Some(left), Some(right)) => Arc::ptr_eq(left, right),
-        (None, None) => narf_io::iommu::mode() != narf_io::iommu::IommuMode::PerDomain,
+        (None, None) => narf_io::iommu::mode().identity_dma_allowed(),
         _ => false,
     };
     same_domain
@@ -183,7 +182,9 @@ pub(crate) fn console_address(bar: Option<u64>, physical: u64) -> Option<u64> {
             }
         }
     }
-    (narf_io::iommu::mode() != narf_io::iommu::IommuMode::PerDomain).then_some(physical)
+    narf_io::iommu::mode()
+        .identity_dma_allowed()
+        .then_some(physical)
 }
 
 #[cfg(any(test, feature = "kernel-test"))]

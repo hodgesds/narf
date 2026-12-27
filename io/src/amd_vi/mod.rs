@@ -856,7 +856,7 @@ impl AmdVi {
     /// per-domain mode has blocked unattached devices — identity DMA
     /// must not be re-opened under it.
     pub fn attach_identity(&self, bdf: Bdf) -> Result<(), IoError> {
-        if self.unattached_blocked.load(Ordering::Acquire) {
+        if self.unattached_blocked.load(Ordering::Acquire) || crate::iommu::dma_blocked() {
             return Err(IoError::DomainMismatch);
         }
         let unit = self.unit_for(bdf)?;

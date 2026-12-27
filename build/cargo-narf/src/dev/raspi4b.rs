@@ -344,10 +344,14 @@ fn qemu_args(image: &Path, dtb: &Path, display: &str, append: &str) -> Vec<Strin
     args.push(image.display().to_string());
     args.push("-dtb".into());
     args.push(dtb.display().to_string());
-    if !append.is_empty() {
-        args.push("-append".into());
-        args.push(append.to_string());
-    }
+    // BCM2711 has no SMMU backend in NARF: identity DMA is the
+    // explicit `iommu=pt` opt-in, named on every boot.
+    args.push("-append".into());
+    args.push(if append.is_empty() {
+        "iommu=pt".to_string()
+    } else {
+        format!("iommu=pt {append}")
+    });
     args
 }
 
@@ -594,7 +598,7 @@ mod tests {
         // A command line rides -append, which QEMU injects into
         // the -dtb blob's /chosen/bootargs.
         let args = qemu_args(Path::new("Image"), Path::new("board.dtb"), "none", "quiet");
-        assert_eq!(&args[args.len() - 2..], ["-append", "quiet"]);
+        assert_eq!(&args[args.len() - 2..], ["-append", "iommu=pt quiet"]);
     }
 
     #[test]

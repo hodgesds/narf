@@ -340,6 +340,11 @@ pub struct DmaBuffer {
     /// `iova`, never `phys`.
     /// Boxed so `DmaBuffer` does not grow for the common unmapped case.
     iommu: Option<alloc::boxed::Box<(Arc<iommu::IommuDomain>, u64)>>,
+    /// Requester this buffer was issued to under the backend
+    /// bring-up claim (virtio-iommu's own queues, not behind
+    /// itself): its physical address stays its DMA address in
+    /// every mode, including after the flip to `PerDomain`.
+    bringup_bdf: Option<u16>,
 }
 
 impl fmt::Debug for DmaBuffer {
@@ -407,7 +412,9 @@ impl DmaBuffer {
         match self.iommu.as_deref() {
             Some((_, iova)) => DmaAddr(*iova),
             None => {
-                refuse_unscoped_dma().expect("unmapped staging buffer has no device address");
+                if self.bringup_bdf.is_none() {
+                    refuse_unscoped_dma().expect("unmapped staging buffer has no device address");
+                }
                 iommu::note_dma_issued();
                 DmaAddr(self.phys.raw())
             }
@@ -833,7 +840,10 @@ fn cache_invalidate(start: usize, end: usize) {
 /// `bus::dma::configure` instead. Identity/disabled modes are
 /// unchanged: there the physical address is the DMA address.
 fn refuse_unscoped_dma() -> Result<(), IoError> {
-    if iommu::mode() == iommu::IommuMode::PerDomain {
+    // PerDomain: no domain to map into. Blocked: fail-closed DMA
+    // entry (the backend bring-up claim is the one exception, for
+    // the virtio-iommu endpoint's own queues).
+    if iommu::mode() == iommu::IommuMode::PerDomain || iommu::dma_blocked() {
         return Err(IoError::NotMapped);
     }
     Ok(())
@@ -1012,6 +1022,7 @@ fn alloc_backing(
         cpu_base: None,
         pool: None,
         iommu: None,
+        bringup_bdf: None,
     })
 }
 
@@ -1064,6 +1075,7 @@ impl IommuContext {
                 Some((_, iova)) => *iova,
                 None => return Err(IoError::NotMapped),
             },
+            iommu::IommuMode::Blocked => return Err(IoError::NotMapped),
         };
         self.mappings.fetch_add(1, Ordering::Relaxed);
         Ok(iova)

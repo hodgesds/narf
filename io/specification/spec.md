@@ -174,6 +174,24 @@ pub mod smmuv3 {
     pub fn register_iort_from_acpi() -> bool;
 }
 pub mod iommu {
+    pub enum IommuMode { Disabled, Identity, PerDomain, Blocked }
+    impl IommuMode { pub const fn identity_dma_allowed(self) -> bool;
+                     pub const fn dma_blocked(self) -> bool; }
+    /// Fail-closed entry gate (Blocked or pre-init under the
+    /// default policy): configure/alloc/map/mastering refuse.
+    pub fn dma_blocked() -> bool;
+    pub fn dma_blocked_for(bdf: Bdf) -> bool;
+    pub fn bus_mastering_refused() -> bool;
+    pub fn bus_mastering_refused_for(endpoint: Option<Bdf>) -> bool;
+    pub fn pre_init_blocked() -> bool;
+    pub fn log_dma_refusal_once(what: &str);
+    /// Single-use claim, scoped to the claimant requester, letting
+    /// a probed backend (virtio-iommu, not behind itself) lift
+    /// Blocked by flipping to PerDomain; other requesters stay
+    /// refused while the claim is held.
+    pub fn claim_backend_bringup(bdf: Bdf) -> bool;
+    pub fn release_backend_bringup();
+    pub fn backend_bringup_claimant() -> Option<Bdf>;
     pub fn identity_dma_issued() -> bool;
     /// Per-domain entry for a probed backend (virtio-iommu) under
     /// the boot policy: iommu=pt stays identity, and a flip after
@@ -543,16 +561,34 @@ pub mod irq_remap {
   it jumps into a hibernation image): VT-d masks fault events and clears
   `IRE`; AMD-Vi `disable_units` turns each unit off (`disable_iommus`).
 
-- **Opt-in only.** `init` keeps selecting `Identity` unless the kernel
-  command line carries `iommu.passthrough=0` (Linux's switch for
-  DMA-translated default domains). Interrupt remapping is separate: on
-  AMD-Vi it enables the units in identity mode too (every DTE pass-through),
-  and the per-domain opt-in reuses that backend. VT-d DMA uses the live
+- **Translated by default, fail-closed entry.** `init` selects
+  per-domain translation unless the kernel command line opts into
+  passthrough (`iommu=pt` / `iommu=off` / `iommu.passthrough=1`;
+  `iommu.passthrough=0` is Linux's switch for DMA-translated
+  default domains). Under the default policy every failure to
+  bring a backend up — no tables, no units, dead MMIO, no
+  backend, bring-up failure, a physical DMA address already
+  handed out (`DmaAlreadyHandedOut`) — enters `Blocked`, never
+  `Identity`: bus mastering, DMA configuration, coherent
+  allocation and mapping refuse, and the boot log names the
+  `iommu=pt` escape (bring-up, a root disk behind no working
+  IOMMU). The one exit besides rebooting is a probed backend
+  (virtio-iommu) claiming the single backend bring-up window and
+  flipping to `PerDomain` (the claim exempts only that endpoint;
+  its queue buffers keep physical DMA addresses after the flip).
+  DMA entry before `init` runs is likewise refused under the
+  default policy. Entering `Blocked` also attempts hardware
+  blocking behind the software gate — AMD-Vi blocking DTEs, VT-d
+  absent-context roots with translation on (directly programmed
+  when no interrupt remapper came up), SMMUv3 abort stream tables
+  on every described unit — and logs the result; a unit that
+  cannot be programmed stays software-gated. Interrupt remapping
+  is separate: on AMD-Vi it enables the units in identity mode
+  too (every DTE pass-through), and the per-domain backend
+  reuses it. VT-d DMA uses the live
   interrupt remapper's command registers and invalidation queue.
   `frame/` initializes IOMMU hardware before the driver initcalls.
-  If a physical DMA address has already been handed out, the opt-in
-  leaves the mode at `Identity` and reports `DmaAlreadyHandedOut`.
-  Without opt-in it logs inherited AMD-Vi control and device-table-base
+  Under the passthrough opt-in it logs inherited AMD-Vi control and device-table-base
   registers for each IVRS unit before interrupt remapping touches them,
   without writes or firmware-table dereferences.
   Each diagnostic window uses the backend's checked Device mapping; it must

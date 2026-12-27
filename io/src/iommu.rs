@@ -28,10 +28,16 @@
 //! DMA backend and enter `PerDomain`. Entering `PerDomain` first blocks
 //! every requester ID nobody has attached ([`IommuHw::block_unattached`],
 //! Linux's blocking domain): attach is what grants DMA, not what restricts
-//! it. Daniel's most-secure call (#4014) flipped the polarity: a
-//! backend that fails to come up leaves the outcome in
-//! [`per_domain_opt_in`] and DMA identity, stated in the boot log,
-//! never silently claimed translated. Interrupt remapping
+//! it. Daniel's most-secure call (#4014) flipped the polarity, and
+//! DMA entry is fail-closed: a backend that fails to come up (or no
+//! backend at all: no tables, no units, dead MMIO) leaves the
+//! outcome in [`per_domain_opt_in`] and the mode
+//! [`IommuMode::Blocked`] — bus mastering refused, DMA allocation
+//! and mapping refused, stated loudly in the boot log. Identity
+//! DMA exists only under the explicit `iommu=pt` /
+//! `iommu.passthrough=1` / `iommu=off` opt-in, which is the
+//! hardware bring-up escape (a root disk behind no working IOMMU
+//! needs it, by name, on the command line). Interrupt remapping
 //! (`crate::irq_remap`, x86_64) is separate and on by default: `init`
 //! brings it up on VT-d or AMD-Vi whatever the DMA mode, unless
 //! `intremap=off`.
@@ -84,6 +90,36 @@ pub enum IommuMode {
     /// DMA addresses are IOVAs from the device's domain; device-less
     /// [`map_phys`] / [`unmap_iova`] fail (`NotMapped`).
     PerDomain,
+    /// Translated DMA was requested (the default) but no backend
+    /// came up: no IOMMU tables/units, dead MMIO, bring-up failure,
+    /// or DMA already handed out identity. Fail-closed: no device
+    /// may DMA. Bus mastering is refused
+    /// ([`bus_mastering_refused`]), DMA configuration, coherent
+    /// allocation and mapping all fail `NotMapped`. The only exits
+    /// are a probed backend flipping to [`IommuMode::PerDomain`]
+    /// (virtio-iommu, via the single backend bring-up claim) or
+    /// rebooting with the explicit `iommu=pt` opt-in.
+    Blocked,
+}
+
+impl IommuMode {
+    /// Whether identity (physical) DMA addresses may be handed out
+    /// in this mode: the explicit passthrough opt-in
+    /// ([`IommuMode::Identity`]) or the pre-`init` window
+    /// ([`IommuMode::Disabled`], before any driver probes; an
+    /// address handed out there is recorded and forces
+    /// [`IommuMode::Blocked`] at `init` instead of a late flip).
+    /// Every `mode() != PerDomain` identity fallback must use this
+    /// predicate, never the bare inequality: `Blocked` is not
+    /// identity.
+    pub const fn identity_dma_allowed(self) -> bool {
+        matches!(self, IommuMode::Disabled | IommuMode::Identity)
+    }
+
+    /// Whether DMA entry is refused outright in this mode.
+    pub const fn dma_blocked(self) -> bool {
+        matches!(self, IommuMode::Blocked)
+    }
 }
 
 /// Capability snapshot from the active IOMMU's MMIO header.
@@ -217,7 +253,9 @@ impl InheritedTranslation {
     /// The honesty verdict for `mode` under this record.
     pub const fn honesty(&self, mode: IommuMode) -> IdentityDmaHonesty {
         match mode {
-            IommuMode::Disabled | IommuMode::PerDomain => IdentityDmaHonesty::NotIdentity,
+            IommuMode::Disabled | IommuMode::PerDomain | IommuMode::Blocked => {
+                IdentityDmaHonesty::NotIdentity
+            }
             IommuMode::Identity => {
                 if !self.recorded || self.units_unreadable != 0 {
                     IdentityDmaHonesty::Unknown
@@ -273,9 +311,15 @@ impl InheritedTranslation {
     /// refusal: it is the pre-existing `Unknown` honesty
     /// verdict, not evidence of stale tables.
     pub const fn mastering_refused(&self, mode: IommuMode) -> bool {
-        matches!(mode, IommuMode::Identity)
-            && self.recorded
-            && (self.units_translating != 0 || self.units_unreadable != 0)
+        // Blocked is fail-closed entry: no mastering at all,
+        // whatever the inherited record says. The single backend
+        // bring-up claim (virtio-iommu probing itself) is layered
+        // on top in `bus_mastering_refused`, not here, so this
+        // verdict stays a pure function of mode + record.
+        matches!(mode, IommuMode::Blocked)
+            || (matches!(mode, IommuMode::Identity)
+                && self.recorded
+                && (self.units_translating != 0 || self.units_unreadable != 0))
     }
 }
 
@@ -283,7 +327,118 @@ impl InheritedTranslation {
 /// (#4268). The consumer of [`identity_dma_honesty`]'s record:
 /// `narf_bus::pci` gates every `BUS_MASTER` enable on this.
 pub fn bus_mastering_refused() -> bool {
-    inherited_translation().mastering_refused(mode())
+    pre_init_blocked() || inherited_translation().mastering_refused(mode())
+}
+
+/// [`bus_mastering_refused`] for one endpoint: the backend
+/// bring-up claimant (and only it) may master while its claim is
+/// held. `endpoint` is the PCI requester the grant is for (bridge
+/// forwarding grants pass the endpoint behind the bridge).
+pub fn bus_mastering_refused_for(endpoint: Option<Bdf>) -> bool {
+    if endpoint.is_some() && endpoint == backend_bringup_claimant() {
+        return false;
+    }
+    bus_mastering_refused()
+}
+
+/// DMA entry before [`init`] has run, under the default
+/// (translated) policy: refused. Drivers probe after `init`, so
+/// nothing legitimate needs a DMA address or bus mastering
+/// before it; an early grant would be identity DMA the policy
+/// never approved. Under the `iommu=pt` opt-in this is `false`.
+pub fn pre_init_blocked() -> bool {
+    !INIT_DONE.load(Ordering::Acquire) && per_domain_requested_in(narf_boot::cmdline())
+}
+
+static INIT_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Log the first DMA-entry refusal under fail-closed policy, so
+/// a boot that stops at a missing root disk / NIC names why
+/// instead of only listing unbound devices.
+pub fn log_dma_refusal_once(what: &str) {
+    use core::fmt::Write;
+    if REFUSAL_LOGGED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        let _ = writeln!(
+            narf_console::Writer,
+            "[iommu] DMA entry refused ({what}): fail-closed, no IOMMU backend; \
+             reboot with iommu=pt to opt into identity DMA"
+        );
+    }
+}
+
+static REFUSAL_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Whether DMA entry is fail-closed right now
+/// ([`IommuMode::Blocked`] without the backend bring-up claim).
+/// The central predicate for DMA configuration / allocation /
+/// mapping gates outside this module.
+pub fn dma_blocked() -> bool {
+    pre_init_blocked() || mode().dma_blocked()
+}
+
+/// [`dma_blocked`] for one requester: the backend bring-up
+/// claimant is exempt, every other requester is not.
+pub fn dma_blocked_for(bdf: Bdf) -> bool {
+    dma_blocked() && backend_bringup_claimant() != Some(bdf)
+}
+
+// ── Backend bring-up claim (virtio-iommu chicken-and-egg) ────────
+//
+// A virtio-iommu endpoint is not behind itself: its own queues DMA
+// untranslated, and it is discovered by probing, after `init` has
+// already failed closed for want of a silicon backend. Without a
+// claim it could never probe, so `Blocked` would also block the
+// one device that can lift it. The claim is single-use per boot,
+// only claimable in `Blocked`, and only lifts the software gates
+// (bus mastering, DMA configuration, coherent allocation) while
+// held; the claimant must flip to `PerDomain` via
+// `enable_per_domain_if_requested` and release, or park its
+// function and release. It is a kernel-internal API: no module
+// KABI exposes it, and a second claim is refused, so it cannot
+// become a general identity-DMA escape.
+static BACKEND_BRINGUP_CLAIMED: AtomicBool = AtomicBool::new(false);
+/// Claimant requester while the window is held (`u32::MAX` = none).
+static BACKEND_BRINGUP_CLAIMANT: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// Claim the single backend bring-up window for requester `bdf`.
+/// `true` only in [`IommuMode::Blocked`] and only for the first
+/// claimant. The exemption is scoped to `bdf`: every other
+/// requester stays refused while the window is held.
+pub fn claim_backend_bringup(bdf: Bdf) -> bool {
+    if mode() != IommuMode::Blocked {
+        return false;
+    }
+    if BACKEND_BRINGUP_CLAIMED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return false;
+    }
+    BACKEND_BRINGUP_CLAIMANT.store(u32::from(bdf.raw()), Ordering::Release);
+    true
+}
+
+/// Release the backend bring-up window (after the flip attempt,
+/// success or failure). The claim stays spent.
+pub fn release_backend_bringup() {
+    BACKEND_BRINGUP_CLAIMANT.store(u32::MAX, Ordering::Release);
+}
+
+/// The requester holding the backend bring-up window, if any.
+pub fn backend_bringup_claimant() -> Option<Bdf> {
+    match BACKEND_BRINGUP_CLAIMANT.load(Ordering::Acquire) {
+        u32::MAX => None,
+        raw => Some(Bdf(raw as u16)),
+    }
+}
+
+/// Whether the backend bring-up window is currently held.
+pub fn backend_bringup_active() -> bool {
+    backend_bringup_claimant().is_some()
 }
 
 /// Tear down IOMMU translation + interrupt remapping for a
@@ -368,26 +523,141 @@ pub fn teardown_for_kexec() -> Result<usize, IommuInitError> {
             return Err(IommuInitError::NoIommusFound);
         }
     }
-    *STATE.mode.lock() = IommuMode::Disabled;
+    // Fail-closed if execute aborts after teardown and this kernel
+    // keeps running: translation is gone, so identity DMA must not
+    // silently resume under the translated-by-default policy.
+    *STATE.mode.lock() = if per_domain_requested_in(narf_boot::cmdline()) {
+        IommuMode::Blocked
+    } else {
+        IommuMode::Disabled
+    };
     Ok(disabled)
+}
+
+/// Enter [`IommuMode::Blocked`]: translated DMA was requested but
+/// no backend is up. Records `outcome`, logs loudly (this is the
+/// line that tells the operator their root disk / NIC / GPU will
+/// not probe and names the escape), and returns the mode. The
+/// hardware may still hold passthrough entries (interrupt
+/// remapping enables AMD-Vi units that way); the entry gate is
+/// software — bus mastering, DMA configuration, allocation and
+/// mapping all refuse — until a probed backend flips the mode.
+fn fail_closed(outcome: PerDomainOptIn, reason: &str) -> IommuMode {
+    use core::fmt::Write;
+    *STATE.mode.lock() = IommuMode::Blocked;
+    *OPT_IN.lock() = outcome;
+    let _ = writeln!(
+        narf_console::Writer,
+        "[iommu] DMA FAIL-CLOSED: {reason} (opt-in {outcome:?}); \
+         no device may DMA. Reboot with iommu=pt to opt into \
+         identity DMA for bring-up / a root disk behind no IOMMU."
+    );
+    if narf_boot::cmdline()
+        .split_whitespace()
+        .any(|t| t.starts_with("root="))
+    {
+        let _ = writeln!(
+            narf_console::Writer,
+            "[iommu] DMA FAIL-CLOSED: root= is set but the root disk cannot DMA \
+             without a backend; boot will stop before root mount unless \
+             iommu=pt is added or the IOMMU is fixed"
+        );
+    }
+    hardware_block_attempt();
+    IommuMode::Blocked
+}
+
+/// Best-effort hardware blocking behind the software gate: where
+/// a backend object exists (or can still be brought up), program
+/// blocking entries for every requester so even a device firmware
+/// left mastering faults instead of reaching RAM. Failure is
+/// logged, never silent; the software gates refuse entry either
+/// way. Interrupt remapping already enabled on AMD-Vi/VT-d is
+/// preserved (blocking DTEs keep interrupt fields; VT-d root
+/// tables do not touch the IR table).
+fn hardware_block_attempt() {
+    use core::fmt::Write;
+    let result: Result<&str, &str> = match vendor() {
+        IommuVendor::AmdVi => match crate::amd_vi::boot_enable() {
+            Ok(hw) => match hw.block_unattached() {
+                Ok(()) => Ok("AMD-Vi DTEs blocked"),
+                Err(_) => Err("AMD-Vi block_unattached failed"),
+            },
+            Err(_) => Err("AMD-Vi backend unavailable to block DTEs"),
+        },
+        IommuVendor::IntelVtd => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                crate::irq_remap::vtd::dma::block_all()
+                    .map(|()| "VT-d contexts blocked (absent entries, TE on)")
+                    .map_err(|_| "VT-d blocking root programming failed")
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            Err("VT-d on non-x86_64")
+        }
+        IommuVendor::ArmSmmuV3 => {
+            #[cfg(target_arch = "aarch64")]
+            {
+                crate::smmuv3::block_all()
+                    .map(|()| "SMMUv3 streams aborted")
+                    .map_err(|_| "SMMUv3 abort programming failed")
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            Err("SMMUv3 on non-aarch64")
+        }
+        IommuVendor::None => {
+            #[cfg(target_arch = "aarch64")]
+            {
+                if crate::smmuv3::has_units() {
+                    crate::smmuv3::block_all()
+                        .map(|()| "SMMUv3 streams aborted")
+                        .map_err(|_| "SMMUv3 abort programming failed")
+                } else {
+                    Ok("no IOMMU hardware present to block")
+                }
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            Ok("no IOMMU hardware present to block")
+        }
+    };
+    match result {
+        Ok(what) => {
+            let _ = writeln!(narf_console::Writer, "[iommu] hardware blocking: {what}");
+        }
+        Err(what) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "[iommu] hardware blocking unavailable: {what}; \
+                 software entry gates still refuse all DMA"
+            );
+        }
+    }
 }
 
 /// Probe the platform for an IOMMU. Reads ACPI tables (which
 /// must already be parsed via `narf_acpi::parse_dmar` /
-/// `parse_ivrs`), inspects the first reported unit, and sets up
-/// identity-mapping mode.
+/// `parse_ivrs`) and inspects the first reported unit.
 ///
-/// Translated by default (#4014): a supported platform whose devices
-/// have not yet been handed any DMA address starts the corresponding
-/// [`IommuHw`] backend and enters [`IommuMode::PerDomain`];
-/// [`per_domain_opt_in`] reports the outcome. Passthrough is the
-/// opt-in: `iommu=pt`, `iommu=off`, or `iommu.passthrough=1` keeps
-/// DMA in identity mode. On x86_64 interrupt
-/// remapping comes up either way (`crate::irq_remap::enable`), which on
-/// AMD-Vi enables the units with every DTE passing DMA through.
+/// Translated by default (#4014), fail-closed on entry: a
+/// supported platform whose devices have not yet been handed any
+/// DMA address starts the corresponding [`IommuHw`] backend and
+/// enters [`IommuMode::PerDomain`]; every other outcome under the
+/// default policy — no tables, no units, dead MMIO, no backend,
+/// bring-up failure, DMA already handed out — enters
+/// [`IommuMode::Blocked`] and returns `Ok(Blocked)`, never
+/// identity. [`per_domain_opt_in`] reports the outcome.
+/// Passthrough is the explicit opt-in: `iommu=pt`, `iommu=off`,
+/// or `iommu.passthrough=1` keeps DMA in identity mode (or
+/// `Disabled` with no IOMMU present), and only then do the
+/// no-tables / no-units / dead-MMIO paths return `Err`. On x86_64
+/// interrupt remapping comes up either way
+/// (`crate::irq_remap::enable`), which on AMD-Vi enables the
+/// units with every DTE passing DMA through; in `Blocked` the
+/// software entry gates are what refuse DMA.
 ///
-/// Idempotent only in the failure case: a successful init
-/// records the vendor + caps and rejects subsequent calls.
+/// Idempotent only in the passthrough failure case: a successful
+/// or fail-closed init records the outcome and rejects
+/// subsequent calls.
 pub fn init() -> Result<IommuMode, IommuInitError> {
     if STATE
         .initialised
@@ -401,11 +671,14 @@ pub fn init() -> Result<IommuMode, IommuInitError> {
         e
     };
 
+    INIT_DONE.store(true, Ordering::Release);
+    let per_domain = per_domain_requested_in(narf_boot::cmdline());
+
     // Detection priority: AMD IVRS first (Zen2 boxes always use
     // AMD-Vi; we never see VT-d on those), then Intel DMAR. A
-    // platform that exposes neither runs in `Disabled` mode and
-    // drivers reach for identity-equivalence themselves — the
-    // pre-IOMMU behaviour.
+    // platform that exposes neither is `Blocked` under the
+    // default policy; only the `iommu=pt` opt-in keeps the
+    // pre-IOMMU identity-equivalence behaviour.
     let amd_present = narf_acpi::is_ivrs_known() && {
         let mut buf = [narf_acpi::IvrsIommu::default(); narf_acpi::MAX_IVRS_IOMMUS];
         narf_acpi::copy_ivrs_iommus(&mut buf) > 0
@@ -434,6 +707,12 @@ pub fn init() -> Result<IommuMode, IommuInitError> {
             if let Some(unit) = crate::smmuv3::dt_unit() {
                 return init_smmuv3(unit, bail);
             }
+        }
+        if per_domain {
+            return Ok(fail_closed(
+                PerDomainOptIn::NoBackend,
+                "no IOMMU backend (no IVRS/DMAR units, no SMMUv3 unit)",
+            ));
         }
         if !narf_acpi::is_ivrs_known() && !narf_acpi::is_dmar_known() {
             return Err(bail(IommuInitError::NoTablesParsed));
@@ -475,7 +754,18 @@ pub fn init() -> Result<IommuMode, IommuInitError> {
     };
     let caps = match caps {
         Some(c) => c,
-        None => return Err(bail(IommuInitError::DeadMmio)),
+        None => {
+            if per_domain {
+                STATE.vendor.store(vendor as u8, Ordering::Release);
+                STATE.units.store(n_units, Ordering::Release);
+                STATE.primary_mmio_base.store(mmio_base, Ordering::Release);
+                return Ok(fail_closed(
+                    PerDomainOptIn::NoBackend,
+                    "IOMMU MMIO dead (capability read all-zeros/all-ones)",
+                ));
+            }
+            return Err(bail(IommuInitError::DeadMmio));
+        }
     };
 
     let mut effective_caps = caps;
@@ -489,7 +779,6 @@ pub fn init() -> Result<IommuMode, IommuInitError> {
     STATE.primary_mmio_base.store(mmio_base, Ordering::Release);
     *STATE.mode.lock() = IommuMode::Identity;
 
-    let per_domain = per_domain_requested_in(narf_boot::cmdline());
     if !per_domain {
         // Identity is the software address contract; this branch does not
         // program the units. Record firmware's actual translation state so
@@ -615,14 +904,21 @@ pub fn init() -> Result<IommuMode, IommuInitError> {
             Err(outcome) => outcome,
         }
     };
-    *OPT_IN.lock() = outcome;
-    Ok(mode())
+    if matches!(
+        outcome,
+        PerDomainOptIn::Enabled | PerDomainOptIn::AlreadyPerDomain
+    ) {
+        *OPT_IN.lock() = outcome;
+        Ok(mode())
+    } else {
+        Ok(fail_closed(outcome, "IOMMU backend bring-up failed"))
+    }
 }
 
-/// aarch64 SMMUv3 arm of [`init`]: identity unless per-domain was
-/// requested, in which case the DT-registered unit is brought up as
-/// the [`IommuHw`] backend. No unit / bring-up failure leaves DMA
-/// identity with the outcome recorded in `per_domain_opt_in`.
+/// aarch64 SMMUv3 arm of [`init`]: identity only under the
+/// passthrough opt-in; otherwise the DT-registered unit is
+/// brought up as the [`IommuHw`] backend and bring-up failure is
+/// fail-closed ([`IommuMode::Blocked`]).
 #[cfg(target_arch = "aarch64")]
 fn init_smmuv3(
     unit: crate::smmuv3::DtUnit,
@@ -660,8 +956,15 @@ fn init_smmuv3(
             Err(_) => PerDomainOptIn::NoBackend,
         }
     };
-    *OPT_IN.lock() = outcome;
-    Ok(mode())
+    if matches!(
+        outcome,
+        PerDomainOptIn::Enabled | PerDomainOptIn::AlreadyPerDomain
+    ) {
+        *OPT_IN.lock() = outcome;
+        Ok(mode())
+    } else {
+        Ok(fail_closed(outcome, "SMMUv3 backend bring-up failed"))
+    }
 }
 
 /// Boot switch for per-domain translation: Linux
@@ -707,15 +1010,15 @@ pub enum PerDomainOptIn {
     /// Requested on a platform without a silicon backend.
     NoBackend,
     /// Requested, but [`init`] ran after a DMA buffer was already handed
-    /// out with a physical address; mode stays identity.
+    /// out with a physical address; mode is `Blocked`.
     DmaAlreadyHandedOut,
     /// Per-domain mode was already active (test harness).
     AlreadyPerDomain,
     /// Blocking unattached requester IDs did not complete, so per-domain
     /// mode was not entered (the backend may be partly blocked, which is
-    /// the safe side); mode stays identity in software.
+    /// the safe side); mode is `Blocked` in software.
     BlockingFailed(IoError),
-    /// AMD-Vi bring-up failed; mode stays identity.
+    /// AMD-Vi bring-up failed; mode is `Blocked`.
     Failed(crate::amd_vi::EnableError),
     /// VT-d DMA bring-up failed; the failure identifies the unavailable
     /// hardware or firmware prerequisite.
@@ -759,8 +1062,9 @@ pub fn mode() -> IommuMode {
     *STATE.mode.lock()
 }
 
-/// `true` when the IOMMU is online — either identity or
-/// per-domain. Drivers gate IOMMU-specific paths on this.
+/// `true` when the IOMMU is online — identity (opt-in) or
+/// per-domain. `Blocked` is not active: no translation exists and
+/// DMA entry is refused. Drivers gate IOMMU-specific paths on this.
 #[inline]
 pub fn is_active() -> bool {
     !matches!(mode(), IommuMode::Disabled)
@@ -798,10 +1102,13 @@ pub fn primary_mmio_base() -> u64 {
 /// fails (`NotMapped`); use [`IommuDomain::map_below`] /
 /// `alloc_coherent_for` with a domain-carrying `DmaDevice`.
 pub fn map_phys(phys: u64) -> Result<u64, IoError> {
+    if pre_init_blocked() {
+        return Err(IoError::NotMapped);
+    }
     match mode() {
         IommuMode::Disabled => Ok(phys),
         IommuMode::Identity => Ok(phys),
-        IommuMode::PerDomain => Err(IoError::NotMapped),
+        IommuMode::PerDomain | IommuMode::Blocked => Err(IoError::NotMapped),
     }
 }
 
@@ -810,6 +1117,9 @@ pub fn unmap_iova(iova: u64) -> Result<u64, IoError> {
     match mode() {
         IommuMode::Disabled => Ok(iova),
         IommuMode::Identity => Ok(iova),
+        // Teardown of a mapping made before the block must not
+        // fail; unmapping grants no DMA.
+        IommuMode::Blocked => Ok(iova),
         IommuMode::PerDomain => Err(IoError::NotMapped),
     }
 }
@@ -943,6 +1253,19 @@ pub fn __reset_for_test() {
     }
     GROUP_OF.lock().clear();
     ATTACHED.lock().clear();
+    BACKEND_BRINGUP_CLAIMED.store(false, Ordering::Release);
+    BACKEND_BRINGUP_CLAIMANT.store(u32::MAX, Ordering::Release);
+    INIT_DONE.store(true, Ordering::Release);
+}
+
+/// Force [`IommuMode::Blocked`] for gate tests, without hardware.
+#[doc(hidden)]
+pub fn __force_blocked_for_test() {
+    STATE.initialised.store(true, Ordering::Release);
+    BACKEND_BRINGUP_CLAIMED.store(false, Ordering::Release);
+    BACKEND_BRINGUP_CLAIMANT.store(u32::MAX, Ordering::Release);
+    INIT_DONE.store(true, Ordering::Release);
+    *STATE.mode.lock() = IommuMode::Blocked;
 }
 
 #[doc(hidden)]
@@ -1412,7 +1735,24 @@ pub fn enable_per_domain_if_requested(
             Err(e) => PerDomainOptIn::BlockingFailed(e),
         }
     };
-    *OPT_IN.lock() = outcome;
+    if per_domain_requested_in(narf_boot::cmdline())
+        && !matches!(
+            outcome,
+            PerDomainOptIn::Enabled
+                | PerDomainOptIn::AlreadyPerDomain
+                | PerDomainOptIn::NotRequested
+        )
+        && mode() != IommuMode::PerDomain
+    {
+        // A probed backend that could not flip the mode must not
+        // leave identity DMA behind it under the default policy.
+        let _ = fail_closed(
+            outcome,
+            "probed IOMMU backend could not enter per-domain mode",
+        );
+    } else {
+        *OPT_IN.lock() = outcome;
+    }
     outcome
 }
 
@@ -1528,6 +1868,9 @@ fn attached_domain_id(bdf: Bdf) -> Option<u16> {
 /// able to DMA.
 pub fn block_device_dma(bdf: Bdf) -> Result<DmaBlock, IoError> {
     if mode() != IommuMode::PerDomain {
+        // Including `Blocked`: entry is refused software-side, but
+        // that is not proof a device firmware left mastering has
+        // stopped, so quiescence still rests on device evidence.
         return Ok(DmaBlock::Untranslated);
     }
     match (default_domain_of(bdf), attached_domain_id(bdf)) {
@@ -1558,10 +1901,12 @@ pub fn restore_device_dma(bdf: Bdf) -> Result<(), IoError> {
     }
 }
 
-/// Whether `bdf` is currently blocked (always `false` outside
-/// `PerDomain`): unattached requesters are blocked by construction.
+/// Whether `bdf` is currently blocked: in `PerDomain` unattached
+/// requesters are blocked by construction; in `Blocked` every
+/// requester is refused entry.
 pub fn device_dma_blocked(bdf: Bdf) -> bool {
-    mode() == IommuMode::PerDomain && attached_domain_id(bdf).is_none()
+    mode() == IommuMode::Blocked
+        || (mode() == IommuMode::PerDomain && attached_domain_id(bdf).is_none())
 }
 
 fn default_domain_of(bdf: Bdf) -> Option<alloc::sync::Arc<IommuDomain>> {
@@ -1924,6 +2269,9 @@ impl IommuDomain {
     /// `amd_iommu_attach_device` / `intel_iommu_attach_device`). A
     /// device already attached to any domain is `DomainMismatch`.
     pub fn attach(&self, bdf: Bdf) -> Result<(), IoError> {
+        if mode() == IommuMode::Blocked || pre_init_blocked() {
+            return Err(IoError::NotMapped);
+        }
         if mode() == IommuMode::PerDomain {
             self.with_paging(|p| {
                 let mut attached = ATTACHED.lock();
@@ -1988,6 +2336,9 @@ impl IommuDomain {
         if perms == IommuPerms::NONE {
             return Err(IoError::NotMapped);
         }
+        if pre_init_blocked() {
+            return Err(IoError::NotMapped);
+        }
         let resolved = match mode() {
             IommuMode::Disabled => phys,
             IommuMode::Identity => {
@@ -1999,6 +2350,7 @@ impl IommuDomain {
                 phys
             }
             IommuMode::PerDomain => return self.map_paged(iova, phys, len, perms, u64::MAX, false),
+            IommuMode::Blocked => return Err(IoError::NotMapped),
         };
         self.mappings.fetch_add(1, Ordering::Relaxed);
         Ok(resolved)
@@ -2132,6 +2484,9 @@ pub fn iommu_map(
     if len == 0 {
         return Err(IoError::NotMapped);
     }
+    if pre_init_blocked() {
+        return Err(IoError::NotMapped);
+    }
     match mode() {
         IommuMode::Disabled => Ok(phys),
         IommuMode::Identity => {
@@ -2143,6 +2498,7 @@ pub fn iommu_map(
         IommuMode::PerDomain => default_domain_of(bdf)
             .ok_or(IoError::NotMapped)?
             .map(iova, phys, len, perms),
+        IommuMode::Blocked => Err(IoError::NotMapped),
     }
 }
 
@@ -2155,6 +2511,9 @@ pub fn iommu_unmap(bdf: Bdf, iova: u64, len: u64) -> Result<(), IoError> {
         IommuMode::PerDomain => default_domain_of(bdf)
             .ok_or(IoError::NotMapped)?
             .unmap(iova, len),
+        // Nothing was ever mapped in Blocked; unmap is a no-op so
+        // teardown paths do not fail on a device that never DMA'd.
+        IommuMode::Blocked => Ok(()),
     }
 }
 

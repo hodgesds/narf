@@ -305,6 +305,7 @@ pub fn type_show() -> &'static str {
     match narf_io::iommu::mode() {
         narf_io::iommu::IommuMode::PerDomain => "DMA",
         narf_io::iommu::IommuMode::Identity => "identity",
+        narf_io::iommu::IommuMode::Blocked => "blocked",
         narf_io::iommu::IommuMode::Disabled => "unknown",
     }
 }

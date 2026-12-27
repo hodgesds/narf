@@ -157,7 +157,7 @@ impl PageList {
         }
         match &self.iommu {
             Some(m) => m.1.get(i).copied(),
-            None if iommu::mode() == iommu::IommuMode::PerDomain => None,
+            None if !iommu::mode().identity_dma_allowed() => None,
             None => self.pages.get(i).map(|p| p.raw()),
         }
     }

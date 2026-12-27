@@ -815,6 +815,23 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // host reaches untranslated — an endpoint is not behind
     // itself).
     let identity_issued_before = narf_io::iommu::identity_dma_issued();
+    // Fail-closed entry: with no silicon backend `init` entered
+    // Blocked, which would also block this endpoint — the one
+    // device that can lift the block, and which is not behind
+    // itself. Claim the single backend bring-up window; a second
+    // claimant (or a claim spent by an earlier failure) is refused.
+    let claimed = narf_io::iommu::mode() == narf_io::iommu::IommuMode::Blocked;
+    if claimed {
+        let bdf = match device.kind {
+            narf_bus::BusKind::Pcie { addr, .. } if addr.segment == 0 => {
+                narf_io::iommu::Bdf::new(addr.bus, addr.device, addr.function)
+            }
+            _ => return Err(narf_bus::ProbeError::BadDevice),
+        };
+        if !narf_io::iommu::claim_backend_bringup(bdf) {
+            return Err(narf_bus::ProbeError::BadDevice);
+        }
+    }
     narf_bus::pci::set_command(
         &cap,
         &device,
@@ -822,23 +839,56 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             | narf_bus::pci::cmd::BUS_MASTER
             | narf_bus::pci::cmd::INTX_DISABLE,
     )
-    .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    .map_err(|_| {
+        if claimed {
+            narf_io::iommu::release_backend_bringup();
+        }
+        narf_bus::ProbeError::BadDevice
+    })?;
     // SAFETY: caller-authority over the device.
     let mut dev = match unsafe { VirtioIommuPci::bring_up(&device, &cap) } {
         Ok(d) => d,
-        Err(_) => return Err(narf_bus::ProbeError::BadDevice),
+        Err(_) => {
+            if claimed {
+                narf_io::iommu::release_backend_bringup();
+                let _ = narf_bus::pci::clear_command(&cap, &device, narf_bus::pci::cmd::BUS_MASTER);
+            }
+            return Err(narf_bus::ProbeError::BadDevice);
+        }
     };
     // SAFETY: same.
     let _ = unsafe { dev.enable_msix(&cap, &device) };
     let map_unmap = dev.negotiated & (1u64 << VIRTIO_IOMMU_F_MAP_UNMAP) != 0;
     *CONTROLLER.lock() = Some(dev);
     if map_unmap {
-        // Best-effort, under the boot policy: a silicon backend may
-        // already own per-domain mode, `iommu=pt` keeps DMA
-        // identity, and a flip after another device already holds
-        // a physical DMA address is refused — in each case this
-        // stays a plain virtio-iommu driver.
-        let _ = narf_io::iommu::enable_per_domain_if_requested(&BACKEND, identity_issued_before);
+        // Under the boot policy: a silicon backend may already own
+        // per-domain mode and `iommu=pt` keeps DMA identity — in
+        // each case this stays a plain virtio-iommu driver. But if
+        // this probe claimed the fail-closed bring-up window, the
+        // flip is the whole point: failure parks the function and
+        // fails the probe rather than leaving an identity-DMA
+        // endpoint behind a Blocked mode.
+        let outcome =
+            narf_io::iommu::enable_per_domain_if_requested(&BACKEND, identity_issued_before);
+        if claimed {
+            narf_io::iommu::release_backend_bringup();
+            if !matches!(
+                outcome,
+                narf_io::iommu::PerDomainOptIn::Enabled
+                    | narf_io::iommu::PerDomainOptIn::AlreadyPerDomain
+            ) {
+                let _ = narf_bus::pci::clear_command(&cap, &device, narf_bus::pci::cmd::BUS_MASTER);
+                *CONTROLLER.lock() = None;
+                return Err(narf_bus::ProbeError::BadDevice);
+            }
+        }
+    } else if claimed {
+        // No map/unmap feature: this endpoint cannot become the
+        // backend, so the claim must not leave it DMAing identity.
+        narf_io::iommu::release_backend_bringup();
+        let _ = narf_bus::pci::clear_command(&cap, &device, narf_bus::pci::cmd::BUS_MASTER);
+        *CONTROLLER.lock() = None;
+        return Err(narf_bus::ProbeError::BadDevice);
     }
     Ok(())
 }

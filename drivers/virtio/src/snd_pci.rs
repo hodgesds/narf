@@ -1214,7 +1214,7 @@ impl VirtioSoundPci {
         payload_phys: u64,
         payload_len: u32,
     ) -> Result<(), VirtioPciError> {
-        if narf_io::iommu::mode() == narf_io::iommu::IommuMode::PerDomain {
+        if !narf_io::iommu::mode().identity_dma_allowed() {
             return Err(VirtioPciError::InvalidArgument);
         }
         let _gate = ReqGate::acquire(&self.req_gate);

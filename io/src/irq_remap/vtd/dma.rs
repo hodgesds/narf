@@ -23,7 +23,8 @@ use crate::{
 
 use super::{
     resolve_path, ConfigRead, Pages, PciScope, PortConfig, Unit, VtdIr, DMAR_ECAP_REG,
-    DMAR_GCMD_REG, DMAR_GSTS_REG, DMA_GCMD_TE, DMA_GSTS_TES,
+    DMAR_GCMD_REG, DMAR_GSTS_REG, DMA_GCMD_CFI, DMA_GCMD_IRE, DMA_GCMD_QIE, DMA_GCMD_TE,
+    DMA_GSTS_CFIS, DMA_GSTS_IRES, DMA_GSTS_QIES, DMA_GSTS_TES,
 };
 
 const DMAR_RTADDR_REG: u64 = 0x20;
@@ -428,4 +429,136 @@ pub(crate) fn enable() -> Result<&'static dyn IommuHw, EnableError> {
         iova_bits,
         domain_limit,
     })))
+}
+
+/// Fail-closed hardware blocking: install root tables whose every
+/// context entry is absent and switch translation on, for every
+/// DRHD unit, whether or not the full DMA backend could come up
+/// (unsupported topology/unit, no interrupt remapper). A requester
+/// then faults instead of reaching RAM. With a live chip the roots
+/// are owned by its units (resume re-programs them); without one
+/// the roots are leaked and the units programmed directly,
+/// including context-cache and IOTLB global invalidation for any
+/// translation firmware/a previous kernel left cached.
+pub(crate) fn block_all() -> Result<(), EnableError> {
+    if let Some(chip) = crate::irq_remap::vtd_chip() {
+        let mut result = Ok(());
+        for unit in &chip.units {
+            {
+                let mut state = unit.dma_root.lock();
+                if state.is_none() {
+                    match Root::new() {
+                        Ok(root) => *state = Some(root),
+                        Err(_) => result = Err(EnableError::NoMemory),
+                    }
+                }
+            }
+            if unit.resume_dma().is_err() {
+                result = Err(EnableError::Hardware);
+            }
+        }
+        if result.is_ok() {
+            chip.dma_active.store(true, Ordering::Release);
+        }
+        return result;
+    }
+    // No chip: interrupt remapping never came up. Program each
+    // DRHD directly (Linux `intel_iommu_init` root-table install +
+    // `dmar_enable_translation`, blocking contexts only).
+    use super::{MmioRegs, VtdRegs, DMAR_ECAP_REG};
+    const DMAR_CCMD_REG: u64 = 0x28;
+    const CCMD_ICC: u64 = 1 << 63;
+    const CCMD_CIRG_GLOBAL: u64 = 1 << 61;
+    const IOTLB_IVT: u64 = 1 << 63;
+    const IOTLB_IIRG_GLOBAL: u64 = 1 << 60;
+    let mut drhds = [narf_acpi::DmarDrhd::default(); narf_acpi::MAX_DMAR_DRHDS];
+    let n = narf_acpi::copy_dmar_drhds(&mut drhds);
+    if n == 0 {
+        return Err(EnableError::NoInterruptRemapper);
+    }
+    let mut roots = Vec::new();
+    let mut result = Ok(());
+    for d in &drhds[..n] {
+        // SAFETY: a DRHD register base from the firmware DMAR.
+        let Some(regs) = (unsafe { MmioRegs::map(d.register_base, 0x1000) }) else {
+            result = Err(EnableError::Hardware);
+            continue;
+        };
+        let root = match Root::new() {
+            Ok(root) => root,
+            Err(_) => {
+                result = Err(EnableError::NoMemory);
+                continue;
+            }
+        };
+        let wait = |mask: u32, set: bool| -> bool {
+            let mut spins = 0u32;
+            while (regs.read32(DMAR_GSTS_REG) & mask != 0) != set {
+                spins += 1;
+                if spins > 1_000_000 {
+                    return false;
+                }
+                core::hint::spin_loop();
+            }
+            true
+        };
+        // Translation off while the root moves, then SRTP + TE.
+        let gsts = regs.read32(DMAR_GSTS_REG);
+        let mut gcmd = 0u32;
+        for (sts, cmd) in [
+            (DMA_GSTS_TES, DMA_GCMD_TE),
+            (DMA_GSTS_QIES, DMA_GCMD_QIE),
+            (DMA_GSTS_IRES, DMA_GCMD_IRE),
+            (DMA_GSTS_CFIS, DMA_GCMD_CFI),
+        ] {
+            if gsts & sts != 0 {
+                gcmd |= cmd;
+            }
+        }
+        if gsts & DMA_GSTS_TES != 0 {
+            regs.write32(DMAR_GCMD_REG, gcmd & !DMA_GCMD_TE);
+            if !wait(DMA_GSTS_TES, false) {
+                result = Err(EnableError::Hardware);
+            }
+        }
+        regs.write64(DMAR_RTADDR_REG, root.top.phys);
+        regs.write32(DMAR_GCMD_REG, (gcmd & !DMA_GCMD_TE) | SRTP);
+        if !wait(SRTP, true) {
+            result = Err(EnableError::Hardware);
+        }
+        // Context-cache global invalidation (CCMD), then IOTLB
+        // global invalidation at ECAP.IRO-derived offset.
+        regs.write64(DMAR_CCMD_REG, CCMD_ICC | CCMD_CIRG_GLOBAL);
+        let mut spins = 0u32;
+        while regs.read64(DMAR_CCMD_REG) & CCMD_ICC != 0 {
+            spins += 1;
+            if spins > 1_000_000 {
+                result = Err(EnableError::Hardware);
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        let ecap = regs.read64(DMAR_ECAP_REG);
+        let iotlb_off = ((ecap >> 8) & 0x3ff) * 16 + 8;
+        if iotlb_off + 8 <= 0x1000 {
+            regs.write64(iotlb_off, IOTLB_IVT | IOTLB_IIRG_GLOBAL);
+            spins = 0;
+            while regs.read64(iotlb_off) & IOTLB_IVT != 0 {
+                spins += 1;
+                if spins > 1_000_000 {
+                    result = Err(EnableError::Hardware);
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+        }
+        regs.write32(DMAR_GCMD_REG, gcmd | DMA_GCMD_TE);
+        if !wait(DMA_GSTS_TES, true) {
+            result = Err(EnableError::Hardware);
+        }
+        roots.push(root);
+    }
+    // Roots must outlive the units that walk them.
+    Box::leak(Box::new(roots));
+    result
 }

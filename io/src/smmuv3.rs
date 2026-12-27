@@ -166,16 +166,81 @@ pub struct DtUnit {
 }
 
 static DT_UNIT: IrqSafeSpinLock<Option<DtUnit>> = IrqSafeSpinLock::new(None);
+/// Every unit firmware described (DT + IORT), deduplicated by base.
+/// The backend drives the first; fail-closed blocking programs all
+/// of them, so a second unit's streams cannot bypass in `Blocked`.
+static ALL_UNITS: IrqSafeSpinLock<Vec<DtUnit>> = IrqSafeSpinLock::new(Vec::new());
 /// PCI `iommu-map` ranges: `(rid_base, sid_base, length, rid_mask)`.
 static SID_RANGES: IrqSafeSpinLock<Vec<(u32, u32, u32, u32)>> = IrqSafeSpinLock::new(Vec::new());
 
 /// Register the DT-discovered unit (first one wins; multi-unit is a
 /// remainder, as on the AMD-Vi/VT-d paths).
 pub fn register_dt_unit(unit: DtUnit) {
+    {
+        let mut all = ALL_UNITS.lock();
+        if !all.iter().any(|u| u.reg_base == unit.reg_base) {
+            all.push(unit);
+        }
+    }
     let mut slot = DT_UNIT.lock();
     if slot.is_none() {
         *slot = Some(unit);
     }
+}
+
+/// Whether firmware described any SMMUv3 unit.
+pub fn has_units() -> bool {
+    !ALL_UNITS.lock().is_empty() || dt_unit().is_some()
+}
+
+/// Fail-closed hardware blocking for every described unit: point
+/// each stream table at a zeroed page (one invalid STE, which
+/// aborts), set GBPA abort for unmatched streams, and enable the
+/// SMMU. Works without stage-2 support — aborting needs no
+/// translation format. The live backend, if up, already aborts
+/// unattached streams and is left alone.
+pub fn block_all() -> Result<(), EnableError> {
+    if active().is_some() {
+        return Ok(());
+    }
+    let units = ALL_UNITS.lock().clone();
+    if units.is_empty() {
+        return Err(EnableError::NoDtUnit);
+    }
+    // One shared zeroed page: LOG2SIZE=0 linear table, STE invalid.
+    let strtab = alloc_zeroed(0)?;
+    let mut result = Ok(());
+    for unit in &units {
+        // SAFETY: `reg_base` is a firmware-described SMMUv3 node.
+        let Some(regs) = (unsafe { MmioRegs::map(unit.reg_base) }) else {
+            result = Err(EnableError::MapFailed);
+            continue;
+        };
+        regs.write32(CR0, 0);
+        let mut spins = 0u32;
+        while regs.read32(CR0ACK) & CR0_SMMUEN != 0 {
+            spins += 1;
+            if spins > 1_000_000 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        regs.write32(IRQ_CTRL, 0);
+        regs.write32(GBPA, GBPA_UPDATE | GBPA_ABORT);
+        regs.write64(STRTAB_BASE, strtab & 0x000F_FFFF_FFFF_FFC0);
+        regs.write64(STRTAB_BASE_CFG, 0);
+        regs.write32(CR0, CR0_SMMUEN);
+        spins = 0;
+        while regs.read32(CR0ACK) & CR0_SMMUEN == 0 {
+            spins += 1;
+            if spins > 1_000_000 {
+                result = Err(EnableError::Timeout);
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    }
+    result
 }
 
 pub fn dt_unit() -> Option<DtUnit> {
@@ -265,6 +330,19 @@ pub fn register_iort_from_acpi() -> bool {
     }
     let mut smmus = [narf_acpi::IortSmmuv3::default(); narf_acpi::MAX_IORT_SMMUS];
     let n_smmus = narf_acpi::copy_iort_smmuv3(&mut smmus);
+    for u in &smmus[..n_smmus] {
+        if u.base != 0 {
+            // Record every unit for fail-closed blocking; the
+            // backend still drives only the first (below).
+            let mut all = ALL_UNITS.lock();
+            if !all.iter().any(|x| x.reg_base == u.base) {
+                all.push(DtUnit {
+                    reg_base: u.base,
+                    reg_size: 0x1_0000,
+                });
+            }
+        }
+    }
     let Some(unit) = smmus[..n_smmus].iter().find(|u| u.base != 0) else {
         return false;
     };
