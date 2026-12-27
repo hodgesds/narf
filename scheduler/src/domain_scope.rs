@@ -371,7 +371,8 @@ mod tests {
     /// executor is back in FRAME between polls, and the second
     /// poll re-enters the domain after an await.
     fn smoke_domain_task_enters_per_poll() -> TestResult {
-        use core::task::{Context, Poll, Wake};
+        use alloc::task::Wake;
+        use core::task::{Context, Poll};
 
         struct Noop;
         impl Wake for Noop {
