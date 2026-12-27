@@ -887,8 +887,16 @@ pub(crate) fn with_features<T>(
 /// driver (e1000) whose TX is synchronous and recycles via [`tx_release`]. The
 /// driver supplies a [`SendFrameFn`] that DMAs a handed-in [`crate::Frame`]
 /// directly. Called at probe, after [`register`].
+///
+/// This generic pool has no requester, so in `IommuMode::PerDomain` it
+/// cannot allocate and this is a no-op (the regular send path stays in
+/// charge); a translated driver must build its own
+/// `DmaPool::new_for(device, ..)` and use [`enable_zero_copy_tx_pool`].
 pub fn enable_zero_copy_tx(name: &str, send_frame: SendFrameFn, buf_len: usize, cap: usize) {
     use narf_lib::id::DomainId;
+    if narf_io::iommu::mode() == narf_io::iommu::IommuMode::PerDomain {
+        return;
+    }
     let pool = Arc::new(DmaPool::new(buf_len, DomainId::DRIVER_0, cap));
     // Queue setup is the only place this generic pool may allocate. The
     // packet path below uses `try_acquire`, so an empty pool falls back to the

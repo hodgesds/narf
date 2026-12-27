@@ -368,11 +368,11 @@ pub(in crate::iwlwifi) fn create_for_format(
             commands: CommandQueue::new()?,
             boot: BootImage {
                 dma_device: narf_io::DmaDevice::coherent(),
-                context: dma_alloc(4096)?,
-                scratch: Some(dma_alloc(4096)?),
-                iml: Some(dma_alloc(4096)?),
+                context: dma_alloc_model(4096)?,
+                scratch: Some(dma_alloc_model(4096)?),
+                iml: Some(dma_alloc_model(4096)?),
                 iml_len: 0,
-                _info: Some(dma_alloc(4096)?),
+                _info: Some(dma_alloc_model(4096)?),
                 prepare: None,
                 phy_config: 0,
                 _sections: Vec::new(),
@@ -616,10 +616,10 @@ mod trace_tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_iwl_trace_reads_actual_published_dma_slot_and_body() -> TestResult {
-        let Ok(body) = dma_alloc(24) else {
+        let Ok(body) = dma_alloc_model(24) else {
             return TestResult::Skip("iwlwifi fixture DMA allocation failed");
         };
-        let Ok(descriptors) = dma_alloc(1024) else {
+        let Ok(descriptors) = dma_alloc_model(1024) else {
             return TestResult::Skip("iwlwifi fixture DMA allocation failed");
         };
         let trace = TxTrace(

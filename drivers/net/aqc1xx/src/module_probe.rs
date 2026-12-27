@@ -128,6 +128,7 @@ extern "C" fn aq_pci_remove_thunk(token: u64) -> i32 {
             // If this function anchored DMA attribution, move the
             // anchor to a still-bound successor (or clear it):
             // new buffers must not charge to a removed device.
+            rt::note_removed(token);
             rt::release_anchor(token, bound_successor(token));
             rt::run();
             // The dropped tasks returned their buffers to the DMA
@@ -215,6 +216,7 @@ pub fn exit() {
     }
     // Every function is removed above; no anchor may outlive
     // the module (a reload starts with a fresh anchor).
+    rt::clear_bound();
     rt::release_anchor(rt::dma_token(), None);
     rt::EXEC.stop();
     rt::run();

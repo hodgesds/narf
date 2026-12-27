@@ -363,9 +363,15 @@ pub const POOL_MAX_BUF: usize = 64 * 1024;
 pub const POOL_MAX_CAP: usize = 256;
 
 /// A kernel pool of up to `cap` coherent `buf_len`-byte buffers in `domain`
-/// (the module's effective domain). 0 on bad sizes.
+/// (the module's effective domain). 0 on bad sizes, and always 0 in
+/// `IommuMode::PerDomain`: an unscoped pool has no requester, so its
+/// prefill would refuse and the pool would stay silently empty. Use
+/// [`pool_create_for`] there.
 pub fn pool_create(owner: u64, buf_len: usize, cap: usize, domain: DomainId) -> u64 {
     if buf_len == 0 || buf_len > POOL_MAX_BUF || cap == 0 || cap > POOL_MAX_CAP {
+        return 0;
+    }
+    if narf_io::iommu::mode() == narf_io::iommu::IommuMode::PerDomain {
         return 0;
     }
     let pool = Arc::new(narf_io::pool::DmaPool::new(buf_len, domain, cap));

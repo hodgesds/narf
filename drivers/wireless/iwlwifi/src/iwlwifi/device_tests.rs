@@ -128,7 +128,7 @@ impl Fixture {
         let mut bytes = alloc::vec![6; 16];
         bytes[6..12].copy_from_slice(&[2; 6]);
         bytes[12..].copy_from_slice(&[8, 0, 0x45, 9]);
-        let buffer = super::super::runtime::dma_alloc(bytes.len())?;
+        let buffer = super::super::runtime::staging_alloc(bytes.len())?;
         let mut frame = Frame::new(buffer, bytes.len() as u32);
         frame.payload_mut().copy_from_slice(&bytes);
         self.producer.try_send(frame).unwrap();

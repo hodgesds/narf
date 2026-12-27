@@ -496,7 +496,7 @@ impl Device {
                     }
                     if let (Some(producer), Ok(buffer)) = (
                         &mut state.producer,
-                        super::super::runtime::dma_alloc(delivery.bytes.len()),
+                        super::super::runtime::staging_alloc(delivery.bytes.len()),
                     ) {
                         let mut frame = Frame::new(buffer, delivery.bytes.len() as u32);
                         frame.payload_mut().copy_from_slice(&delivery.bytes);

@@ -65,7 +65,19 @@ pub fn dma_barrier() {
     compiler_fence(Ordering::SeqCst);
 }
 
-pub(super) fn dma_alloc(size: usize) -> Result<DmaBuffer, &'static str> {
+/// CPU-only staging for net-stack `Frame`s (copied in/out by the bridge;
+/// never published to the device). This must not be device DMA: an
+/// unscoped coherent allocation refuses in `IommuMode::PerDomain`, which
+/// silently dropped RX publication and failed TX enqueue there.
+pub(super) fn staging_alloc(size: usize) -> Result<DmaBuffer, &'static str> {
+    narf_io::alloc_staging(size, DomainId::DRIVER_0)
+        .map_err(|_| "iwlwifi staging allocation failed")
+}
+
+/// Unscoped coherent allocation for the kernel-test model only, whose
+/// fixture device has no requester. Production device DMA uses
+/// [`dma_alloc_for`] with the function's configured `DmaDevice`.
+pub(super) fn dma_alloc_model(size: usize) -> Result<DmaBuffer, &'static str> {
     DmaDevice::coherent()
         .alloc_coherent(size, DomainId::DRIVER_0)
         .map_err(|_| "iwlwifi DMA allocation failed")

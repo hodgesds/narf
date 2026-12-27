@@ -17,19 +17,41 @@ static DEVICE: IrqSafeSpinLock<Option<(BusAddr, DmaDevice)>> = IrqSafeSpinLock::
 const DMA_MASK: u64 = (1 << 44) - 1;
 
 pub(crate) fn configure(device: &BusDevice) -> Result<(), IoError> {
+    // A second, distinct function is still refused: this driver owns one
+    // GPU. The same function is always re-configured, never served from
+    // the cache: `pci_remove` blocks the device and releases its default
+    // IOMMU domain, so after a rescan/reprobe the cached `DmaDevice`
+    // would map into the detached old domain while the function is
+    // attached to a fresh one (every ring/refill would fault).
     if let Some((address, _)) = DEVICE.lock().as_ref() {
-        return if *address == device.addr {
-            Ok(())
-        } else {
-            Err(IoError::DomainMismatch)
-        };
+        if *address != device.addr {
+            return Err(IoError::DomainMismatch);
+        }
     }
-    let dma = narf_bus::dma::configure_masked(device, DMA_MASK)?;
+    let dma = match narf_bus::dma::configure_masked(device, DMA_MASK) {
+        Ok(dma) => dma,
+        Err(error) => {
+            // Do not keep serving the stale requester after a failed
+            // re-configure (e.g. the function is still DMA-blocked).
+            let mut current = DEVICE.lock();
+            if current
+                .as_ref()
+                .is_some_and(|(address, _)| *address == device.addr)
+            {
+                *current = None;
+            }
+            return Err(error);
+        }
+    };
     let mut current = DEVICE.lock();
     match current.as_ref() {
         Some((address, _)) if *address != device.addr => Err(IoError::DomainMismatch),
-        Some(_) => Ok(()),
-        None => {
+        // Same function: replace unconditionally. The fresh context
+        // carries the function's current default domain (a new `Arc`
+        // after remove/rescan), mask and coherence; keeping the old one
+        // when they happen to match would also be correct, but replacing
+        // keeps exactly one rule.
+        _ => {
             *current = Some((device.addr, dma));
             Ok(())
         }
