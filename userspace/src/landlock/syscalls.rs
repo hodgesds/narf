@@ -309,11 +309,12 @@ fn node_from_fd(task: u64, fd: i32) -> Result<(Node, Object, bool), i64> {
     let superblock = description.mount_reference().ok_or(EBADFD)?;
     let name = description.name().ok_or(EBADFD)?;
     let inode = match dir {
-        Some(dir) => Some(HeldInode::Dir(dir)),
-        None if kind == FileType::File => Some(HeldInode::File(Arc::clone(&file))),
         // An open device, pipe or socket is not the filesystem's object, and
         // holding it would keep it open.
-        None => path::in_filesystem(&name.path, &*file).map(HeldInode::File),
+        None if kind != FileType::File => {
+            path::in_filesystem(&name.path, &*file).map(HeldInode::File)
+        }
+        _ => Some(HeldInode::of_file(Arc::clone(&file))),
     };
     let found = match &inode {
         Some(HeldInode::Dir(dir)) => Found::Dir(&**dir),

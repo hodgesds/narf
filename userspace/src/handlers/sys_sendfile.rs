@@ -54,7 +54,7 @@ pub(crate) fn sys_sendfile(ctx: &mut dyn TrapContext) {
         finish_sendfile(ctx, offset_ptr, initial_offset, -EBADF);
         return;
     }
-    if offset_ptr != 0 && input.ops.is_stream() {
+    if offset_ptr != 0 && (input.ops.is_stream() || !input.ops.positioned()) {
         // Explicit offsets require FMODE_PREAD; pipes/sockets fail ESPIPE.
         finish_sendfile(ctx, offset_ptr, initial_offset, -ESPIPE);
         return;

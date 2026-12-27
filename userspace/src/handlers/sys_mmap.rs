@@ -4664,6 +4664,53 @@ mod tests {
         smoke_reclaim_frees_clean_mapped_pages_and_keeps_stores
     );
 
+    /// A store that another process makes in a shared file mapping
+    /// (`process_vm_writev`, and forced `PTRACE_POKEDATA`) dirties the page as the
+    /// owner's own does (`faultin_page` with `FAULT_FLAG_WRITE`), so it reaches the
+    /// file, also when the page was written back before.
+    fn smoke_remote_store_to_a_shared_page_reaches_the_file() -> TestResult {
+        let (aspace, file, fd) = match fallback_test_setup(vec![0; 4096]) {
+            Ok(setup) => setup,
+            Err(result) => return result,
+        };
+        let (base, _) = match mmap_shared_faulted(&aspace, fd, 4096) {
+            Ok(pair) => pair,
+            Err(result) => {
+                fallback_test_teardown();
+                return result;
+            }
+        };
+        let mut stored = true;
+        for (at, force, bytes) in [(0u64, false, b"vm"), (8, true, b"pt")] {
+            let access = narf_memory::RemoteAccess {
+                write: true,
+                force,
+                expand_stack: None,
+            };
+            let bytes = narf_memory::RemoteBuf::Write(bytes);
+            // SAFETY: the test owns this live user root; the address lies in the
+            // mapping published by sys_mmap.
+            stored &= unsafe { aspace.access_remote(base + at, bytes, access) } == 2;
+            stored &= call_syscall(crate::handlers::sys_sync, SyscallArgs::default()).is_ok();
+        }
+        let written = {
+            let bytes = file.bytes.lock();
+            bytes[..2] == *b"vm" && bytes[8..10] == *b"pt"
+        };
+        fallback_test_teardown();
+        if !stored {
+            return TestResult::Fail("a store to another process's shared mapping failed");
+        }
+        if !written {
+            return TestResult::Fail("a store by another process never reached the file");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "userspace/writeback",
+        smoke_remote_store_to_a_shared_page_reaches_the_file
+    );
+
     /// Store `bytes` at user address `va` of `aspace` through the page
     /// tables: the address space is made current and the store goes through
     /// `copy_to_user`. With CR0.WP set the CPU enforces a read-only PTE for

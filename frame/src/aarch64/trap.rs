@@ -875,8 +875,14 @@ fn try_heal_user_abort(frame: &TrapFrame, esr: u64, far: u64, from_el0: bool) ->
             if split.is_ok() {
                 // SAFETY: same identity-map argument; the region was just
                 // touched by the split.
-                let remap_ok = unsafe { as_arc.remap_page(v) }.is_ok();
-                if remap_ok {
+                let remapped = unsafe { as_arc.remap_page(v) };
+                // A page of a shared file can leave the mapping between this fault
+                // and the remap, or the mapping can go: the retried access faults
+                // again and finds that out.
+                if remapped == Err(narf_memory::AddressSpaceError::Unmapped) {
+                    return HealOutcome::Healed;
+                }
+                if remapped.is_ok() {
                     // A COW split heals without I/O: a minor fault.
                     note_fault_event(frame, far, account_minor_fault);
                     if from_el0 {

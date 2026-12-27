@@ -277,7 +277,7 @@ pub(crate) fn sys_copy_file_range(ctx: &mut dyn TrapContext) {
                     break;
                 }
                 // As for each part of a write: see `write_step`.
-                if let Err(error) = endpoint_remove_privs(&output, task) {
+                if let Err(error) = endpoint_remove_privs_again(&output, task) {
                     if copied == 0 {
                         ctx.set_return(errno_ret(copy_fs_errno(error)));
                         return;

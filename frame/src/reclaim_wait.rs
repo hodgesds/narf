@@ -390,13 +390,17 @@ fn wait_is_over(user: bool, asked: &mut u32) -> bool {
 /// Give the task that writes to a shared private page at `vaddr` its own copy
 /// (`wp_page_copy`), and wait for memory, on the nodes that the mapping's policy
 /// allows, as [`demand_page`] does. The trap suspends a guarded copy first here too.
+///
+/// A page of a shared file is stored to in place, unless the file does not have it
+/// any more: then it is out of the mapping afterwards, and the access that is made
+/// again finds the one that took its place.
 pub(crate) fn split_shared_page(
     aspace: &AddressSpace,
     vaddr: VirtAddr,
     user: bool,
 ) -> Result<(), AddressSpaceError> {
     let mut asked = 0u32;
-    retry_after_pressure(
+    let split = retry_after_pressure(
         || {
             // SAFETY: callers are the architecture's write-fault paths: the direct
             // map, the frame allocator and the share counts are up, and `aspace` is
@@ -405,7 +409,9 @@ pub(crate) fn split_shared_page(
         },
         park_until_reclaim,
         |_| wait_is_over(user, &mut asked),
-    )
+    );
+    narf_filesystem::page_cache::unmap_left_pages();
+    split
 }
 
 /// Whether [`demand_page`] or [`split_shared_page`] ended for want of memory, of

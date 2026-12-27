@@ -662,6 +662,19 @@ impl WbInode {
         }
     }
 
+    /// Whether an integrity sync of the inode has something to do: it or a page
+    /// of it is dirty or being written, or a failure was not reported yet.
+    pub fn owes_sync(&self) -> bool {
+        let failed = {
+            let st = self.i_lock.lock();
+            st.enospc || st.eio.is_some()
+        };
+        failed
+            || self.state() & I_DIRTY != 0
+            || self.mapping_tagged_dirty()
+            || self.mapping_tagged_writeback()
+    }
+
     /// `filemap_check_errors`: report and clear a recorded writeback
     /// failure, out-of-space first.
     pub fn check_errors(&self) -> Result<(), FsError> {
