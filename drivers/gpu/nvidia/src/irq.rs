@@ -414,7 +414,7 @@ unsafe fn route_irq_x86_64(
     let Ok(vector) = vector::alloc() else {
         return;
     };
-    dispatch::install_handler_named(vector, "nvidia-ih", cookie, nvidia_irq_handler);
+    dispatch::install_handler_named_domain(vector, "nvidia-ih", cookie, nvidia_irq_handler, 11);
     // Single-vector MSI, Nouveau's delivery mode — no MSI-X attempt
     // (see the module docs). `enable_msi` only discovers the cap;
     // delivery starts at `msi::enable`.

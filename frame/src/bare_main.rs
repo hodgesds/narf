@@ -1840,13 +1840,16 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             unsafe {
                 let cr4 = narf_arch::x86_64::cr::read_cr4();
                 narf_arch::x86_64::cr::write_cr4(cr4 | narf_arch::x86_64::cr::CR4_PKS);
-                narf_arch::x86_64::msr::wrmsr(narf_arch::x86_64::msr::IA32_PKRS, 0);
+                narf_arch::x86_64::msr::wrmsr(
+                    narf_arch::x86_64::msr::IA32_PKRS,
+                    narf_arch::x86_64::pks::pkrs_for_neutral_frame(),
+                );
             }
             narf_arch::x86_64::pks::mark_active();
             narf_arch::set_effective_backend(narf_arch::DomainBackend::Pks);
             let _ = writeln!(
                 console::Writer,
-                "  domain enforcer: pks (CR4.PKS=1, IA32_PKRS=0 / all-allow)"
+                "  domain enforcer: pks (CR4.PKS=1, IA32_PKRS=neutral FRAME+TCB)"
             );
         }
         // PCID enforcer setup (the !PKS fallback) is DEFERRED to

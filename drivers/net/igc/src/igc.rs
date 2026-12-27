@@ -813,11 +813,12 @@ impl Igc {
         for route in &controller.irq_routes {
             *ISR_HW[route.vector as usize].lock() =
                 Some((controller.hw, isr_rearm_mask(route.index)));
-            narf_interrupts::dispatch::install_handler_named(
+            narf_interrupts::dispatch::install_handler_named_domain(
                 route.vector,
                 "igc",
                 u64::from(route.vector),
                 igc_isr,
+                9,
             );
         }
         if let Err(error) = controller.start() {

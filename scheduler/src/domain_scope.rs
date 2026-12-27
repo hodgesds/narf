@@ -48,10 +48,39 @@ pub struct BuiltinDomainScope {
     /// entered from LED work already in its domain).
     previous: Option<u8>,
     saved: Option<<narf_arch::Domain as narf_arch::DomainPrimitive>::SavedState>,
+    trap_stacks: Option<([u64; 6], [u64; 6])>,
     #[cfg(target_arch = "aarch64")]
     tco: Option<bool>,
     _preempt: crate::PreemptGuard,
     _not_send: core::marker::PhantomData<*mut ()>,
+}
+
+/// Trap-stack swap hooks installed by frame (x86_64 TSS IST/rsp0).
+pub type TrapStackSwapHook = fn(u8) -> Option<([u64; 6], [u64; 6])>;
+pub type TrapStackRestoreHook = fn([u64; 6], [u64; 6]);
+static TRAP_SWAP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static TRAP_RESTORE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub fn set_trap_stack_hooks(swap: TrapStackSwapHook, restore: TrapStackRestoreHook) {
+    TRAP_SWAP.store(swap as usize, core::sync::atomic::Ordering::Release);
+    TRAP_RESTORE.store(restore as usize, core::sync::atomic::Ordering::Release);
+}
+fn trap_swap(domain: u8) -> Option<([u64; 6], [u64; 6])> {
+    let f = TRAP_SWAP.load(core::sync::atomic::Ordering::Acquire);
+    if f == 0 {
+        return None;
+    }
+    // SAFETY: only set_trap_stack_hooks stores a valid fn pointer.
+    let hook: TrapStackSwapHook = unsafe { core::mem::transmute(f) };
+    hook(domain)
+}
+fn trap_restore(saved: [u64; 6], swapped: [u64; 6]) {
+    let f = TRAP_RESTORE.load(core::sync::atomic::Ordering::Acquire);
+    if f == 0 {
+        return;
+    }
+    // SAFETY: as above.
+    let hook: TrapStackRestoreHook = unsafe { core::mem::transmute(f) };
+    hook(saved, swapped);
 }
 
 impl BuiltinDomainScope {
@@ -66,6 +95,7 @@ impl BuiltinDomainScope {
             return Self {
                 previous: None,
                 saved: None,
+                trap_stacks: None,
                 #[cfg(target_arch = "aarch64")]
                 tco: None,
                 _preempt: preempt,
@@ -103,6 +133,7 @@ impl BuiltinDomainScope {
         Self {
             previous: Some(previous),
             saved,
+            trap_stacks: None,
             #[cfg(target_arch = "aarch64")]
             tco,
             _preempt: preempt,
@@ -160,6 +191,7 @@ impl BuiltinDomainScope {
                 Self {
                     previous: None,
                     saved: None,
+                    trap_stacks: None,
                     #[cfg(target_arch = "aarch64")]
                     tco: None,
                     _preempt: preempt,
@@ -168,6 +200,11 @@ impl BuiltinDomainScope {
                 FrameCloseDecision::BackendCannotClose,
             );
         }
+        // Swap TSS IST/rsp0 to domain-keyed trap stacks while TCB
+        // is still writable; no hook/stacks = cannot close.
+        let Some(trap_stacks) = trap_swap(domain.raw()) else {
+            return (Self::enter(domain), FrameCloseDecision::BackendCannotClose);
+        };
         let previous = crate::enter_domain_scope(domain.raw());
         #[cfg(target_arch = "aarch64")]
         let tco = None;
@@ -179,6 +216,7 @@ impl BuiltinDomainScope {
                 Self {
                     previous: Some(previous),
                     saved: Some(saved),
+                    trap_stacks: Some(trap_stacks),
                     #[cfg(target_arch = "aarch64")]
                     tco,
                     _preempt: preempt,
@@ -187,6 +225,7 @@ impl BuiltinDomainScope {
                 FrameCloseDecision::Close,
             ),
             None => {
+                trap_restore(trap_stacks.0, trap_stacks.1);
                 crate::exit_domain_scope(previous);
                 drop(preempt);
                 (Self::enter(domain), FrameCloseDecision::BackendCannotClose)
@@ -281,6 +320,9 @@ impl Drop for BuiltinDomainScope {
             // CPU; restore caller rights before returning to its
             // logical domain.
             unsafe { narf_arch::Domain::exit_domain(saved) };
+        }
+        if let Some((saved_tops, swapped_tops)) = self.trap_stacks {
+            trap_restore(saved_tops, swapped_tops);
         }
         #[cfg(target_arch = "aarch64")]
         if let Some(tco) = self.tco {

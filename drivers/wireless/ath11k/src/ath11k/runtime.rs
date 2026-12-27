@@ -661,11 +661,12 @@ pub fn install_dp_irq_handlers(
     }
     for i in 0..n_vectors {
         if let Some(cookie) = dp_vector_cookie(mask, config, i as u32) {
-            crate::ath11k::platform::irq::install_handler_named(
+            crate::ath11k::platform::irq::install_handler_named_domain(
                 base_irq + i,
                 "ath11k-dp",
                 cookie,
                 dp_msi_irq,
+                9,
             );
         }
     }

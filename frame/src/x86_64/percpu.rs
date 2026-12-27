@@ -388,3 +388,29 @@ fn smoke_x86_64_nmi_entry_loads_kernel_gs() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("frame/x86_64", smoke_x86_64_nmi_entry_loads_kernel_gs);
+
+/// Ranges read pre-widening by trap entry / GS block, for TCB tagging.
+pub fn tcb_ranges() -> [(&'static str, u64, u64); 4] {
+    [
+        (
+            "BSP GS block",
+            core::ptr::addr_of!(BSP_PERCPU) as u64,
+            core::mem::size_of::<PerCpu>() as u64,
+        ),
+        (
+            "NMI kernel GS",
+            core::ptr::addr_of!(NARF_X86_NMI_KERNEL_GS) as u64,
+            core::mem::size_of_val(&NARF_X86_NMI_KERNEL_GS) as u64,
+        ),
+        (
+            "NMI GS len",
+            core::ptr::addr_of!(NARF_X86_NMI_KERNEL_GS_LEN) as u64,
+            8,
+        ),
+        (
+            "NMI GS ready",
+            core::ptr::addr_of!(NARF_X86_NMI_GS_READY) as u64,
+            8,
+        ),
+    ]
+}

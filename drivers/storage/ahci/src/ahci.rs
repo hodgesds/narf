@@ -5192,21 +5192,21 @@ pub struct IrqSetup {
 /// be delivered before the handler is installed.
 fn try_setup_irq(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice, mmio_base: u64) -> IrqSetup {
     if let Some((tbl, v)) = try_enable_msix_ahci(cap, device) {
-        narf_interrupts::dispatch::install_handler_named(v, "ahci", mmio_base, ahci_isr);
+        narf_interrupts::dispatch::install_handler_named_domain(v, "ahci", mmio_base, ahci_isr, 10);
         return IrqSetup {
             vector: v,
             msix: Some(tbl),
         };
     }
     if let Some(v) = try_enable_msi_ahci(cap, device) {
-        narf_interrupts::dispatch::install_handler_named(v, "ahci", mmio_base, ahci_isr);
+        narf_interrupts::dispatch::install_handler_named_domain(v, "ahci", mmio_base, ahci_isr, 10);
         return IrqSetup {
             vector: v,
             msix: None,
         };
     }
     if let Some(v) = try_install_intx_ahci(cap, device) {
-        narf_interrupts::dispatch::install_handler_named(v, "ahci", mmio_base, ahci_isr);
+        narf_interrupts::dispatch::install_handler_named_domain(v, "ahci", mmio_base, ahci_isr, 10);
         return IrqSetup {
             vector: v,
             msix: None,

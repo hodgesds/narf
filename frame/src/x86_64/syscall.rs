@@ -242,7 +242,7 @@ pub unsafe extern "C" fn syscall_entry_x86_64() {
         "rdmsr",
         "mov [rsp + 152], rax",
         "mov qword ptr [rsp + 160], 1",
-        "xor eax, eax",
+        "mov eax, 0x3ffffffc",
         "xor edx, edx",
         "wrmsr",
         "9:",

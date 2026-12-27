@@ -121,7 +121,7 @@ pub mod dma {
 
 /// Interrupt handlers (hard-IRQ context, built in).
 pub mod irq {
-    pub use narf_interrupts::{install_handler_named, remove_handler, IrqStatus};
+    pub use narf_interrupts::{install_handler_named_domain, remove_handler, IrqStatus};
 }
 
 /// Firmware lookup through the trusted loader authority.

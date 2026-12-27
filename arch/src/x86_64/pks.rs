@@ -193,6 +193,15 @@ pub const fn pkrs_for_trap() -> u64 {
     pkrs_for_keys((1u16 << FRAME_KEY) | (1u16 << FRAME_TCB_KEY))
 }
 
+/// Neutral FRAME rights: FRAME + TCB only. Syscall entry,
+/// kernel_switch and boot install this instead of all-allow, so
+/// frame code cannot touch domain-keyed memory without an
+/// explicit scope.
+#[inline]
+pub const fn pkrs_for_neutral_frame() -> u64 {
+    pkrs_for_trap()
+}
+
 /// PKRS value for one IRQ handler declared in `domain`: FRAME, the
 /// TCB key (the handler runs on the TCB-keyed hardirq stack and may
 /// read the trap tables) and the handler's own domain; every other
@@ -405,7 +414,7 @@ mod tests {
             return TestResult::Fail("closed scope is not domain RW + TCB RO");
         }
         // Trap entry over all-allow FRAME context is unchanged.
-        if pkrs_for_trap_entry(0) != 0 {
+        if pkrs_for_trap_entry(pkrs_for_neutral_frame()) != pkrs_for_neutral_frame() {
             return TestResult::Fail("trap entry over all-allow changed rights");
         }
         // Trap entry over a domain scope keeps exactly that domain.

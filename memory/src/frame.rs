@@ -4904,6 +4904,13 @@ static PT_REGISTRY: [core::sync::atomic::AtomicU64; PT_REGISTRY_LEN] = {
     const Z: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     [Z; PT_REGISTRY_LEN]
 };
+/// PT registry range for FRAME_TCB tagging.
+pub fn pt_registry_range() -> (u64, u64) {
+    (
+        core::ptr::addr_of!(PT_REGISTRY) as u64,
+        core::mem::size_of_val(&PT_REGISTRY) as u64,
+    )
+}
 
 /// Hash-registry slots examined by register/unregister/is_registered
 /// (kernel-test builds), for the registry scale test.

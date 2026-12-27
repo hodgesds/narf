@@ -117,6 +117,16 @@ pub fn tag_bsp_trap_tables() {
     for (what, va, len) in super::gdt::bsp_table_ranges() {
         tag_range(what, va, len);
     }
+    for (what, va, len) in super::percpu::tcb_ranges() {
+        tag_range(what, va, len);
+    }
+    for (what, va, len) in narf_memory::tcb_static_ranges() {
+        tag_range(what, va, len);
+    }
+    narf_scheduler::domain_scope::set_trap_stack_hooks(
+        swap_domain_trap_stacks,
+        restore_domain_trap_stacks,
+    );
 }
 
 /// Tag one AP's GDT/TSS block `FRAME_TCB` at AP bring-up. The
@@ -129,4 +139,88 @@ pub fn tag_ap_block(va: u64, len: u64) {
         return;
     }
     tag_range("AP GDT/TSS block", va, len);
+}
+
+/// Per-(CPU,domain) domain-keyed trap stacks, leaked: a trap may be
+/// in flight on one at scope exit, so they are never freed.
+static DOMAIN_TRAP_TOPS: [[core::sync::atomic::AtomicU64; 6]; 15] =
+    [const { [const { core::sync::atomic::AtomicU64::new(0) }; 6] }; 15];
+// NOTE: indexed by domain only; tops are per-domain and shared across
+// CPUs is unsafe for IST, so allocation is per-CPU via slot check below.
+static DOMAIN_TRAP_CPU: [core::sync::atomic::AtomicU64; 15] =
+    [const { core::sync::atomic::AtomicU64::new(u64::MAX) }; 15];
+
+fn domain_trap_tops(domain: u8) -> Option<[u64; 6]> {
+    if domain == 0 || domain >= 15 || !frame_confinement_on() {
+        return None;
+    }
+    let cpu = narf_arch::x86_64::cpu::current_cpu() as u64;
+    // One cached set per domain, owned by first CPU to claim it;
+    // other CPUs allocate fresh leaked stacks each entry rather
+    // than share IST tops (correct, if wasteful, until per-CPU cache).
+    let claimed = DOMAIN_TRAP_CPU[domain as usize]
+        .compare_exchange(
+            u64::MAX,
+            cpu,
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Acquire,
+        )
+        .is_ok()
+        || DOMAIN_TRAP_CPU[domain as usize].load(core::sync::atomic::Ordering::Acquire) == cpu;
+    if claimed {
+        let mut tops = [0u64; 6];
+        for (i, top) in tops.iter_mut().enumerate() {
+            let slot = &DOMAIN_TRAP_TOPS[domain as usize][i];
+            let mut v = slot.load(core::sync::atomic::Ordering::Acquire);
+            if v == 0 {
+                let stack = narf_memory::kstack::KernelStack::alloc_in_domain(
+                    16 * 1024,
+                    narf_lib::id::DomainId::new(domain),
+                )
+                .ok()?;
+                v = stack.top() & !0xF;
+                core::mem::forget(stack);
+                if slot
+                    .compare_exchange(
+                        0,
+                        v,
+                        core::sync::atomic::Ordering::AcqRel,
+                        core::sync::atomic::Ordering::Acquire,
+                    )
+                    .is_err()
+                {
+                    v = slot.load(core::sync::atomic::Ordering::Acquire);
+                }
+            }
+            if narf_memory::kstack::stack_domain(v - 1) != Some(narf_lib::id::DomainId::new(domain))
+            {
+                return None;
+            }
+            *top = v;
+        }
+        Some(tops)
+    } else {
+        let mut tops = [0u64; 6];
+        for top in tops.iter_mut() {
+            let stack = narf_memory::kstack::KernelStack::alloc_in_domain(
+                16 * 1024,
+                narf_lib::id::DomainId::new(domain),
+            )
+            .ok()?;
+            *top = stack.top() & !0xF;
+            core::mem::forget(stack);
+        }
+        Some(tops)
+    }
+}
+
+fn swap_domain_trap_stacks(domain: u8) -> Option<([u64; 6], [u64; 6])> {
+    let tops = domain_trap_tops(domain)?;
+    // SAFETY: caller pinned, TCB writable before narrowing.
+    let saved = unsafe { super::gdt::swap_trap_stacks(tops) };
+    Some((saved, tops))
+}
+fn restore_domain_trap_stacks(saved: [u64; 6], swapped: [u64; 6]) {
+    // SAFETY: caller widened rights first, same CPU pinned.
+    unsafe { super::gdt::restore_trap_stacks(saved, swapped) }
 }

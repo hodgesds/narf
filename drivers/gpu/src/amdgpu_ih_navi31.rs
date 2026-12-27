@@ -1870,7 +1870,13 @@ impl Ih {
             };
             // The handler's Hub must outlive every possible delivery.
             core::mem::forget(self.shared.clone());
-            dispatch::install_handler_named(vector, "amdgpu-navi31-ih", cookie, interrupt);
+            dispatch::install_handler_named_domain(
+                vector,
+                "amdgpu-navi31-ih",
+                cookie,
+                interrupt,
+                11,
+            );
             // amdgpu_irq_init: pci_alloc_irq_vectors(1, 1) and request_irq
             // with no affinity, so the interrupt core places the vector.
             if let Ok(mut table) = narf_bus::enable_msix(cap, device) {

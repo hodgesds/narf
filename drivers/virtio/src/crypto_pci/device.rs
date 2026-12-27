@@ -719,14 +719,20 @@ impl VirtioCryptoPci {
             }
             for (v, qs) in by_vector {
                 let cookie = Arc::into_raw(Arc::new(IsrCtx { queues: qs })) as u64;
-                narf_interrupts::install_handler_named(v, ISR_NAME, cookie, queue_isr);
+                narf_interrupts::install_handler_named_domain(v, ISR_NAME, cookie, queue_isr, 13);
                 handlers.push(Handler::Queues(v, cookie));
             }
             if let Some((v, slot)) = plan.config {
                 // SAFETY: mapped common-config region.
                 if unsafe { bind_config_msix_vector(&regs.common, slot) } {
                     let cookie = Arc::into_raw(Arc::clone(&regs)) as u64;
-                    narf_interrupts::install_handler_named(v, CFG_ISR_NAME, cookie, config_isr);
+                    narf_interrupts::install_handler_named_domain(
+                        v,
+                        CFG_ISR_NAME,
+                        cookie,
+                        config_isr,
+                        13,
+                    );
                     handlers.push(Handler::Config(v, cookie));
                 }
             }

@@ -302,7 +302,9 @@ pub extern "C" fn _ap_start_rust(logical: u64) -> ! {
     // skipping OSXSAVE crashes the AP on its first `xsetbv`. The user-task
     // feature only gates *runtime* migration + the syscall IRQ window.
     unsafe {
-        let (rsp0_top, irq_top) = super::gdt::init_ap();
+        let (rsp0_top, irq_top, ap_block, ap_block_len) = super::gdt::init_ap();
+        // SAFETY: deferred TCB tagging range from init_ap; invoked below after APIC init.
+        let ap_block = (ap_block, ap_block_len);
         super::percpu::init_ap(id, rsp0_top, irq_top);
         super::percpu::guard_irq_stack();
         super::gdt::guard_ist_stacks();
@@ -415,9 +417,16 @@ pub extern "C" fn _ap_start_rust(logical: u64) -> ! {
         unsafe {
             let cr4 = narf_arch::x86_64::cr::read_cr4();
             narf_arch::x86_64::cr::write_cr4(cr4 | narf_arch::x86_64::cr::CR4_PKS);
-            narf_arch::x86_64::msr::wrmsr(narf_arch::x86_64::msr::IA32_PKRS, 0);
+            narf_arch::x86_64::msr::wrmsr(
+                narf_arch::x86_64::msr::IA32_PKRS,
+                narf_arch::x86_64::pks::pkrs_for_neutral_frame(),
+            );
         }
     }
+
+    // Now x2APIC is live on this AP, so the tagging shootdown can
+    // write the ICR MSR. Still before mark_online.
+    super::tcb::tag_ap_block(ap_block.0, ap_block.1);
 
     // Publish this AP's CPUID cache topology before other CPUs can observe
     // it online. Later scheduler startup reuses the immutable snapshot.

@@ -531,3 +531,24 @@ pub fn cpus_without_pcide() -> CpuMask {
 pub fn pcide_enabled() -> bool {
     cr::cached_cr4() & cr::CR4_PCIDE != 0
 }
+
+/// IRQ scope skipped because a live user root was installed.
+pub static IRQ_SCOPE_SKIPPED_USER_ROOT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+/// Conditional per-handler clone swap: only from a kernel/domain
+/// clone (PCID tag <=16); a live user root is never stripped.
+/// # Safety: CPL0, hardirq stack, restore via exit_domain.
+pub unsafe fn enter_irq_scope(domain: u8) -> Option<SavedPcid> {
+    if !is_active() || !pcide_enabled() {
+        return None;
+    }
+    // SAFETY: CR3 read at CPL0.
+    let saved = unsafe { cr::read_cr3() };
+    if saved & PCID_MASK > 16 {
+        IRQ_SCOPE_SKIPPED_USER_ROOT.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    // SAFETY: domain clone, NOFLUSH inside.
+    unsafe { cr::write_cr3(cr3_for_domain(domain)) };
+    Some(SavedPcid(saved))
+}
