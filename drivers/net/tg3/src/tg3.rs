@@ -56,8 +56,8 @@ use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
 
 use alloc::sync::Arc;
 use narf_driver_runtime::{
-    alloc_coherent, map_bar, BusDevice, BusDeviceCap, Cap, DmaBuffer, DomainId,
-    Lock as IrqSafeSpinLock, MmioRegion, Write,
+    map_bar, BusDevice, BusDeviceCap, Cap, DmaBuffer, DomainId, Lock as IrqSafeSpinLock,
+    MmioRegion, Write,
 };
 use narf_ipc::{channel, Consumer, Producer};
 use narf_net::{Frame, TxMeta, RX_RING_N, TX_RING_N};
@@ -2215,6 +2215,7 @@ pub fn with_controller<R>(index: usize, f: impl FnOnce(&Tg3Nic) -> R) -> Option<
 #[cfg(target_arch = "x86_64")]
 mod smoke {
     use super::*;
+    use narf_driver_runtime::alloc_coherent;
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_tg3_pci_match_table_covers_supported_ids() -> TestResult {

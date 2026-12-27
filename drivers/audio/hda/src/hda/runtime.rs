@@ -444,8 +444,9 @@ impl IntelHda {
                 }
             }
         }
-        // SAFETY: Controller owns this live BAR; fixed register offsets are inside the validated window.
         let dma = narf_bus::dma::configure(device).map_err(|_| HdaError::DmaAllocFailed)?;
+        // SAFETY: The caller exclusively owns this function and its DMA engines;
+        // the BAR is mapped above and dma belongs to the same requester.
         let mut dev = unsafe { Self::initialize_for(bar, preset, dma) }?;
         dev.runtime_pm.store(
             super::runtime_pm(device.id.vendor, device.id.device),

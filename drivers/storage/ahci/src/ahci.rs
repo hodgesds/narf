@@ -1445,6 +1445,8 @@ impl Ahci {
         ranges: &[(u64, u16)],
         max_blocks: u16,
     ) -> Result<(), AhciError> {
+        // SAFETY: The caller exclusively owns the HBA and SATA port;
+        // self.dma is the context retained for this controller.
         unsafe {
             dsm_trim_for(
                 &self.dma,
@@ -1823,7 +1825,10 @@ pub unsafe fn dsm_trim(
 }
 
 /// Requester-scoped register-model variant.
-
+///
+/// # Safety
+/// `regs` is the HBA the caller owns exclusively; `port_idx < 32`
+/// and the port's PortKind was Sata at probe. `dma` belongs to that HBA.
 pub unsafe fn dsm_trim_for(
     dma: &DmaDevice,
     regs: &impl AhciRegs,
@@ -2052,20 +2057,12 @@ pub unsafe fn ahci_write_lba_xfer(
     // rather than per-byte volatile loops — the scratch is coherent
     // DMA memory, not MMIO, and the fence before the CI doorbell below
     // is what publishes these stores before the device can look.
-    // SAFETY: coherent DMA reached through the kernel direct map; `data` is a kernel slice that
-    // cannot overlap the staging region, and the entry check
-    // `bytes <= stage.cap` keeps the copy inside it.
+    // SAFETY: cpu_range validated the owned scratch and staging CPU views;
+    // `data` is a kernel slice that cannot overlap the staging region.
+    // The entry check `bytes <= stage.cap` keeps the copy inside it.
     unsafe {
-        core::ptr::write_bytes(
-            (scratch_cpu + ((base) - base) as usize) as *mut u8,
-            0,
-            0x600,
-        );
-        core::ptr::copy_nonoverlapping(
-            data.as_ptr(),
-            (data_cpu + ((data_buf) - data_buf) as usize) as *mut u8,
-            bytes,
-        );
+        core::ptr::write_bytes(scratch_cpu as *mut u8, 0, 0x600);
+        core::ptr::copy_nonoverlapping(data.as_ptr(), data_cpu as *mut u8, bytes);
     }
 
     // Cmd list slot 0: PRDT length = 1, CFL = 5, W bit = 1 (write).
@@ -2275,20 +2272,12 @@ pub unsafe fn ahci_read_lba_xfer(
     // separately: identical coverage when the staging region is the
     // scratch's own data area, correct when it is the separate
     // transfer buffer.
-    // SAFETY: identity-mapped DMA; the prefix extent is the
-    // scratch's first 0x600 bytes and the data extent is
-    // `bytes <= stage.cap` (checked at entry).
+    // SAFETY: cpu_range validated the owned scratch and staging CPU views;
+    // the prefix covers the scratch's first 0x600 bytes and the data extent
+    // is `bytes <= stage.cap` (checked at entry).
     unsafe {
-        core::ptr::write_bytes(
-            (scratch_cpu + ((base) - base) as usize) as *mut u8,
-            0,
-            0x600,
-        );
-        core::ptr::write_bytes(
-            (data_cpu + ((data_buf) - data_buf) as usize) as *mut u8,
-            0,
-            bytes,
-        );
+        core::ptr::write_bytes(scratch_cpu as *mut u8, 0, 0x600);
+        core::ptr::write_bytes(data_cpu as *mut u8, 0, bytes);
     }
 
     // Cmd list slot 0: PRDT length = 1, CFL = 5 (H2D FIS).
@@ -2445,11 +2434,7 @@ pub unsafe fn ahci_read_lba_xfer(
     // DMA memory, not MMIO, and per-byte volatility defeats
     // vectorisation on the hottest path in the system.
     unsafe {
-        core::ptr::copy_nonoverlapping(
-            (data_cpu + ((data_buf) - data_buf) as usize) as *const u8,
-            out.as_mut_ptr(),
-            bytes,
-        );
+        core::ptr::copy_nonoverlapping(data_cpu as *const u8, out.as_mut_ptr(), bytes);
     }
     // SAFETY: caller-asserted.
     let _ = unsafe { ahci.port_idle(port_idx) };
@@ -2582,14 +2567,10 @@ pub async unsafe fn ahci_read_lba_async_xfer(
     // Bulk zero of the command structures only — the payload area
     // is the stage itself, filled by the device; see
     // `ahci_read_lba` for why this is not a per-byte volatile loop.
-    // SAFETY: identity-mapped DMA; extent 0x600 is inside the
-    // scratch page.
+    // SAFETY: cpu_range validated the owned scratch CPU view;
+    // extent 0x600 is inside the scratch page.
     unsafe {
-        core::ptr::write_bytes(
-            (scratch_cpu + ((base) - base) as usize) as *mut u8,
-            0,
-            0x600,
-        );
+        core::ptr::write_bytes(scratch_cpu as *mut u8, 0, 0x600);
     }
     // SAFETY: identity-mapped DMA.
     unsafe {
@@ -2706,11 +2687,7 @@ pub async unsafe fn ahci_read_lba_async_xfer(
     // the staging region. Bulk copy rather than a per-byte volatile
     // loop — see `ahci_read_lba`.
     unsafe {
-        core::ptr::copy_nonoverlapping(
-            (data_cpu + ((data_buf) - data_buf) as usize) as *const u8,
-            out.as_mut_ptr(),
-            bytes,
-        );
+        core::ptr::copy_nonoverlapping(data_cpu as *const u8, out.as_mut_ptr(), bytes);
     }
     // SAFETY: caller-asserted.
     let _ = unsafe { ahci.port_idle(port_idx) };
@@ -2804,20 +2781,12 @@ pub async unsafe fn ahci_write_lba_async_xfer(
         .ok_or(AhciError::BarMapFailed)?;
     // Bulk zero + payload copy — see `ahci_write_lba` for why these
     // are not per-byte volatile loops.
-    // SAFETY: identity-mapped DMA; bytes ≤ stage.cap
-    // (checked at entry) keeps the copy inside the staging region,
+    // SAFETY: cpu_range validated the owned scratch and staging CPU views;
+    // bytes ≤ stage.cap (checked at entry) keeps the copy inside the staging region,
     // and `data` is a kernel slice that cannot overlap it.
     unsafe {
-        core::ptr::write_bytes(
-            (scratch_cpu + ((base) - base) as usize) as *mut u8,
-            0,
-            0x600,
-        );
-        core::ptr::copy_nonoverlapping(
-            data.as_ptr(),
-            (data_cpu + ((data_buf) - data_buf) as usize) as *mut u8,
-            bytes,
-        );
+        core::ptr::write_bytes(scratch_cpu as *mut u8, 0, 0x600);
+        core::ptr::copy_nonoverlapping(data.as_ptr(), data_cpu as *mut u8, bytes);
     }
     // SAFETY: identity-mapped DMA.
     unsafe {
@@ -3081,22 +3050,14 @@ unsafe fn ahci_lba_ncq(
     // Zero scratch + (for writes) copy caller payload in. Bulk ops —
     // see `ahci_read_lba` for why these are not per-byte volatile
     // loops.
-    // SAFETY: identity-mapped DMA; bytes ≤ stage.cap and
-    // ≤ data_in.len() (checked at entry), keeping the copy inside
+    // SAFETY: cpu_range validated the owned scratch and staging CPU views;
+    // bytes ≤ stage.cap and ≤ data_in.len() (checked at entry), keeping the copy inside
     // the staging region, and `data_in` is a kernel slice that
     // cannot overlap it.
     unsafe {
-        core::ptr::write_bytes(
-            (scratch_cpu + ((base) - base) as usize) as *mut u8,
-            0,
-            0x600,
-        );
+        core::ptr::write_bytes(scratch_cpu as *mut u8, 0, 0x600);
         if write {
-            core::ptr::copy_nonoverlapping(
-                data_in.as_ptr(),
-                (data_cpu + ((data_buf) - data_buf) as usize) as *mut u8,
-                bytes,
-            );
+            core::ptr::copy_nonoverlapping(data_in.as_ptr(), data_cpu as *mut u8, bytes);
         }
     }
 
@@ -3259,11 +3220,7 @@ unsafe fn ahci_lba_ncq(
         // Bulk copy rather than a per-byte volatile loop — see
         // `ahci_read_lba`.
         unsafe {
-            core::ptr::copy_nonoverlapping(
-                (data_cpu + ((data_buf) - data_buf) as usize) as *const u8,
-                out.as_mut_ptr(),
-                bytes,
-            );
+            core::ptr::copy_nonoverlapping(data_cpu as *const u8, out.as_mut_ptr(), bytes);
         }
     }
     // SAFETY: caller-asserted.
@@ -3356,13 +3313,10 @@ pub unsafe fn pmp_read_gscr(ahci: &Ahci, port_idx: u8, reg: u8) -> Result<u32, A
 
     // Zero the used range. Bulk `write_bytes` — coherent DMA, not
     // MMIO; the fence before the CI doorbell publishes it.
-    // SAFETY: identity-mapped DMA, extent within the 4 KiB scratch.
+    // SAFETY: cpu_range validated the owned scratch CPU view;
+    // the extent is within the 4 KiB scratch.
     unsafe {
-        core::ptr::write_bytes(
-            (scratch_cpu + ((base) - base) as usize) as *mut u8,
-            0,
-            0x500 + 64,
-        );
+        core::ptr::write_bytes(scratch_cpu as *mut u8, 0, 0x500 + 64);
     }
 
     // Command-list header 0: PRDT length = 0 (NODATA), CFL = 5.
@@ -3607,13 +3561,10 @@ pub unsafe fn atapi_send_cdb(
     // Zero command-list + FIS receive area + command table. Bulk
     // `write_bytes` — coherent DMA, not MMIO; the fence before the CI
     // doorbell publishes it.
-    // SAFETY: identity-mapped DMA, extent within the 4 KiB scratch.
+    // SAFETY: cpu_range validated the owned scratch CPU view;
+    // the extent is within the 4 KiB scratch.
     unsafe {
-        core::ptr::write_bytes(
-            (scratch_cpu + ((base) - base) as usize) as *mut u8,
-            0,
-            0x500 + 0x90,
-        );
+        core::ptr::write_bytes(scratch_cpu as *mut u8, 0, 0x500 + 0x90);
     }
 
     // Command-list header 0.

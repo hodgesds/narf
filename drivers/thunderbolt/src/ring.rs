@@ -114,6 +114,8 @@ impl Ring {
     /// Caller exclusively owns the NHI and has negotiated native USB4 control.
     #[cfg(any(test, feature = "kernel-test"))]
     pub unsafe fn new(bar: MmioRegion, hops: u16, intel: bool) -> Result<Self, Error> {
+        // SAFETY: The caller supplies exclusive NHI ownership and native control;
+        // the register-model constructor uses the test DMA context.
         unsafe { Self::new_for(narf_io::DmaDevice::coherent(), bar, hops, intel) }
     }
 

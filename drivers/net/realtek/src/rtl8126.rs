@@ -680,9 +680,11 @@ pub const fn cr_reset_value() -> u8 {
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
 
 use alloc::sync::Arc;
+#[cfg(target_arch = "x86_64")]
+use narf_driver_runtime::alloc_coherent;
 use narf_driver_runtime::{
-    alloc_coherent, map_bar, BusDevice, BusDeviceCap, Cap, DmaBuffer, DomainId,
-    Lock as IrqSafeSpinLock, MmioRegion, Write,
+    map_bar, BusDevice, BusDeviceCap, Cap, DmaBuffer, DomainId, Lock as IrqSafeSpinLock,
+    MmioRegion, Write,
 };
 use narf_ipc::{channel, Consumer, Producer};
 use narf_net::{Frame, TxMeta, RX_RING_N, TX_RING_N};

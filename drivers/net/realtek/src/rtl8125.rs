@@ -593,10 +593,10 @@ use core::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
 const TX_TIMEOUT_MS: u64 = 5_000;
 
 use alloc::sync::Arc;
+#[cfg(all(feature = "builtin", target_arch = "x86_64"))]
+use narf_driver_runtime::alloc_coherent;
 #[cfg(feature = "builtin")]
-use narf_driver_runtime::{
-    alloc_coherent, BusDeviceCap, Cap, DomainId, Lock as IrqSafeSpinLock, Write,
-};
+use narf_driver_runtime::{BusDeviceCap, Cap, DomainId, Lock as IrqSafeSpinLock, Write};
 #[cfg(feature = "builtin")]
 use narf_ipc::{channel, Consumer, Producer};
 #[cfg(feature = "builtin")]

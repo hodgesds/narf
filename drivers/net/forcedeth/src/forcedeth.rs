@@ -111,8 +111,8 @@ use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
 
 use alloc::sync::Arc;
 use narf_driver_runtime::{
-    alloc_coherent, map_bar, BusDevice, BusDeviceCap, Cap, DmaBuffer, DomainId,
-    Lock as IrqSafeSpinLock, MmioRegion, Write,
+    map_bar, BusDevice, BusDeviceCap, Cap, DmaBuffer, DomainId, Lock as IrqSafeSpinLock,
+    MmioRegion, Write,
 };
 use narf_ipc::{channel, Consumer, Producer};
 use narf_net::{Frame, TxMeta, RX_RING_N, TX_RING_N};
@@ -2315,6 +2315,7 @@ pub fn with_controller_mut<R>(index: usize, f: impl FnOnce(&mut ForcedethNic) ->
 #[cfg(target_arch = "x86_64")]
 mod tests {
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use narf_driver_runtime::alloc_coherent;
 
     use super::*;
     use narf_kernel_test::{kernel_test_in, TestResult};
