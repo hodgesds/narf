@@ -57,6 +57,12 @@ platform battery all enumerate through it.
 and type failures remain errors. `_BIX`/`_BIF`/`_BST` require integer numeric
 fields and a supported power unit; `_BIX` remains first with `_BIF` fallback.
 AC `_PSR` likewise requires an integer and preserves evaluation failure.
+`AmlError::InterpreterTimeout` (another evaluation held the interpreter)
+maps to the same retryable `battery::BatteryError::Timeout` /
+`ac::AcError::Timeout` as an EC timeout. Sysfs and the service retain their
+last good battery state for either timeout. `ExecutionLimit` remains a
+firmware evaluation failure: exhausting an executed method's budget must not
+be hidden as mere interpreter contention.
 AC carries Linux's `ac_dmi_table` quirks (`ac::quirks`, matched on the
 SMBIOS system vendor and product name): the Kodlix GK45 (`ac_only`) reads
 on-line without evaluating `_PSR`, and on the ThinkPad e530 an adapter

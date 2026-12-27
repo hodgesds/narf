@@ -46,6 +46,27 @@ fn hold_for(owner: ExecutionOwner) -> bool {
     true
 }
 
+fn interpreter_contention_has_a_transient_error() -> TestResult {
+    let other = ExecutionOwner::Task(u64::MAX - 30);
+    if !hold_for(other) {
+        return TestResult::Fail("interpreter busy at fixture start");
+    }
+    let result = super::wait_to_enter_until(
+        crate::sync::execution_owner(),
+        1,
+        narf_time::Deadline::after_ms(0),
+    );
+    leave(other, 1);
+    if result != Err(AmlError::InterpreterTimeout) {
+        return TestResult::Fail("contention was classified as a firmware execution failure");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "aml/interpreter",
+    interpreter_contention_has_a_transient_error
+);
+
 /// `Method (\NAME, 0, flags) { body }`, short enough for a one-byte length.
 fn method(name: &[u8; 4], flags: u8, body: &[u8]) -> Vec<u8> {
     let mut aml = alloc::vec![0x14, (7 + body.len()) as u8, b'\\'];
