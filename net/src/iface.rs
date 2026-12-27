@@ -2593,6 +2593,28 @@ pub fn lookup_in(net_ns_id: u64, name: &str) -> Option<NetIfaceSnapshot> {
     Some(snapshot(entry))
 }
 
+/// The MAC of the interface [`lookup_in`] would find, without building
+/// its whole snapshot: callers that only need the link address (ND
+/// solicitations) otherwise carry the ~600-byte snapshot by value on
+/// the stack, on paths the frame budget counts.
+pub fn mac_in(net_ns_id: u64, name: &str) -> Option<[u8; 6]> {
+    if net_ns_id != 0 && name == "lo" {
+        if let Some(mac) = NAMESPACE_LOOPBACKS
+            .lock()
+            .get(&net_ns_id)
+            .map(|lo| lo.entry.mac)
+        {
+            return Some(mac);
+        }
+    }
+    let g = IFACES.lock();
+    let entry = g
+        .as_ref()?
+        .iter()
+        .find(|entry| entry.net_ns_id == net_ns_id && entry.name == name)?;
+    Some(entry.mac)
+}
+
 /// Move an interface between network namespaces: the tests' form of
 /// [`dev_change_net_namespace`].
 #[cfg(any(test, feature = "kernel-test"))]

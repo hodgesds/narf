@@ -2046,10 +2046,10 @@ pub fn send_ns_in(
     src_ip: [u8; 16],
     target: [u8; 16],
 ) -> Result<(), Icmp6SendError> {
-    let iface =
-        crate::iface::lookup_in(net_ns_id, iface_name).ok_or(Icmp6SendError::NetworkUnreachable)?;
+    let mac =
+        crate::iface::mac_in(net_ns_id, iface_name).ok_or(Icmp6SendError::NetworkUnreachable)?;
     let dst_ip = crate::ipv6::addrs::solicited_node_multicast(&target);
-    let body = build_ns_packet(src_ip, dst_ip, target, iface.mac);
+    let body = build_ns_packet(src_ip, dst_ip, target, mac);
     send_icmp6_in(
         net_ns_id,
         iface_name,
@@ -2079,9 +2079,9 @@ pub fn send_unsolicited_na_for_in(
     iface_name: &str,
     target: [u8; 16],
 ) -> Result<(), Icmp6SendError> {
-    let iface =
-        crate::iface::lookup_in(net_ns_id, iface_name).ok_or(Icmp6SendError::NetworkUnreachable)?;
-    let body = ndp::build_unsolicited_na(target, iface.mac);
+    let mac =
+        crate::iface::mac_in(net_ns_id, iface_name).ok_or(Icmp6SendError::NetworkUnreachable)?;
+    let body = ndp::build_unsolicited_na(target, mac);
     send_icmp6_in(
         net_ns_id,
         iface_name,
