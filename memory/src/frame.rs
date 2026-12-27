@@ -4179,10 +4179,16 @@ pub fn alloc_pages_on_ctx_zoned(
     // recursively entering migration while that metadata is locked.
     // Every node's per-CPU caches, not only the preferred node's (which the
     // inner path drained already): a NUMA fallback or a block whose buddies
-    // sit in another node's caches needs them back in the zones too.
-    // Draining every node's caches takes every drain lock in turn; an
-    // atomic/memalloc allocation does not pay that under its caller's lock.
-    let r = if r.is_err() && flags.may_reclaim() {
+    // sit in another node's caches needs them back in the zones too. The
+    // drain takes every CPU's cache lock and each zone lock in turn, so it
+    // is gated exactly like compaction below: a caller holding an IRQ-safe
+    // metadata lock (an IOMMU paging lock, a DMA registry) whose peer holds
+    // a cache/zone lock and waits for that metadata would otherwise close
+    // a deadlock cycle. Gated callers fail fast (Linux `GFP_ATOMIC` never
+    // drains or compacts) and their caller retries from sleepable context.
+    // An atomic/memalloc allocation likewise does not pay the drain under
+    // its caller's lock.
+    let r = if r.is_err() && flags.may_reclaim() && drain_compaction_gate_open() {
         drain_all_frame_caches();
         alloc_pages_on_inner_zoned(node, zone, order, ctx.migrate_type())
     } else {
@@ -4238,6 +4244,37 @@ fn note_masked_alloc_failure(zone: buddy::Zone, order: u8) {
     }
 }
 
+/// Whether the `alloc_pages` slow path may drain per-CPU frame caches
+/// or run direct compaction: only from a context that holds no IRQ-safe
+/// spinlock and is not servicing an IRQ/trap. Both operations take
+/// locks a peer may hold while waiting for a lock this caller holds
+/// (cache/zone locks for the drain; region/rmap locks — and further
+/// allocation — for compaction), so running either under a metadata
+/// lock is a lock-order inversion waiting for the right peer. This is
+/// the `GFP_ATOMIC` boundary: gated allocations fail fast instead.
+/// `may_hold_spinlock` is the precise predicate where locks are
+/// counted (aarch64) and the IRQ-mask approximation where they are
+/// not (x86_64: IRQs off means a lock may be held).
+fn drain_compaction_gate_open() -> bool {
+    let open = !crate::context::inline_reclaim_unsafe() && !narf_lib::context::in_trap_handler();
+    if !open {
+        DRAIN_COMPACTION_GATED.fetch_add(1, Ordering::Relaxed);
+    }
+    open
+}
+
+/// Slow-path drain/compaction attempts refused by
+/// [`drain_compaction_gate_open`] since boot. A rising count under a
+/// workload that then fails allocations is the signal that a caller
+/// is allocating contiguous pages under a lock and should move the
+/// allocation out (claim/install) instead.
+static DRAIN_COMPACTION_GATED: AtomicU64 = AtomicU64::new(0);
+
+/// Read [`DRAIN_COMPACTION_GATED`].
+pub fn drain_compaction_gated() -> u64 {
+    DRAIN_COMPACTION_GATED.load(Ordering::Relaxed)
+}
+
 /// If a higher-order allocation failed, run synchronous direct compaction on
 /// `node` and retry the allocation once. x86_64 only — migration needs the rmap
 /// and accessed-bit machinery that aarch64 lacks; other arches pass the result
@@ -4252,6 +4289,7 @@ fn retry_after_direct_compaction(
 ) -> Result<PhysFrame, FrameAllocError> {
     if r.is_err()
         && order > 0
+        && drain_compaction_gate_open()
         && crate::migrate::direct_compact(node.min(MAX_NUMA_NODES - 1), order as usize) > 0
     {
         return alloc_pages_on_inner_zoned(node, zone, order, mt);
@@ -4357,9 +4395,11 @@ fn alloc_pages_on_inner_zoned(
         let mut buddy_zone = lock_zone(zone_idx, zone);
         try_alloc(&mut buddy_zone)
     };
-    if let Some(no) =
-        first_try.or_else(|| with_node_zone_caches_drained(zone_idx, zone, |z| try_alloc(z)))
-    {
+    if let Some(no) = first_try.or_else(|| {
+        drain_compaction_gate_open()
+            .then(|| with_node_zone_caches_drained(zone_idx, zone, |z| try_alloc(z)))
+            .flatten()
+    }) {
         account_allocated_frames(zone_idx, 1usize << order);
         account_numa_allocation(preferred, zone_idx, 1u64 << order);
         return Ok(buddy::frame_from_no(no));
@@ -4383,10 +4423,14 @@ fn alloc_pages_on_inner_zoned(
         };
         // Cross-node drain is try-locked: a contended remote drain phase
         // (compaction running there) makes this node a miss rather than
-        // spinning IRQ-off against it.
-        if let Some(no) = first_try
-            .or_else(|| with_node_zone_caches_drained_try(i, zone, |z| try_alloc(z)).flatten())
-        {
+        // spinning IRQ-off against it. The drain/compaction gate applies
+        // first: under an IRQ-safe metadata lock even a try drain takes
+        // cache/zone locks a peer may hold while waiting for that lock.
+        if let Some(no) = first_try.or_else(|| {
+            drain_compaction_gate_open()
+                .then(|| with_node_zone_caches_drained_try(i, zone, |z| try_alloc(z)).flatten())
+                .flatten()
+        }) {
             account_allocated_frames(i, 1usize << order);
             account_numa_allocation(preferred, i, 1u64 << order);
             return Ok(buddy::frame_from_no(no));
@@ -4497,13 +4541,16 @@ pub fn alloc_pages_below(order: u8, limit_phys: u64) -> Result<PhysFrame, FrameA
             }
             let first_try = try_alloc(&mut lock_zone(node, zone));
             // Own node's drain blocks; a remote node's is try-locked so a
-            // compaction/drain there is a miss, not an IRQ-off spin.
-            let hit = if drain && node == preferred {
-                first_try.or_else(|| with_node_zone_caches_drained(node, zone, |zb| try_alloc(zb)))
-            } else if drain {
-                first_try.or_else(|| {
+            // compaction/drain there is a miss, not an IRQ-off spin. Either
+            // drain is gated: under an IRQ-safe metadata lock it takes
+            // cache/zone locks a peer may hold while waiting for that lock,
+            // so a gated caller gets no drain at all, not the try variant.
+            let hit = if drain && first_try.is_none() && drain_compaction_gate_open() {
+                if node == preferred {
+                    with_node_zone_caches_drained(node, zone, |zb| try_alloc(zb))
+                } else {
                     with_node_zone_caches_drained_try(node, zone, |zb| try_alloc(zb)).flatten()
-                })
+                }
             } else {
                 first_try
             };
@@ -7586,6 +7633,34 @@ fn smoke_memalloc_scope_flags_nest() -> narf_kernel_test::TestResult {
     TestResult::Pass
 }
 narf_kernel_test::kernel_test_in!("memory/frame", smoke_memalloc_scope_flags_nest);
+
+/// The `alloc_pages` drain/compaction gate: closed while an IRQ-safe
+/// lock is held and in IRQ context, so a contiguous allocation made
+/// under a metadata lock fails fast instead of taking every CPU's
+/// cache lock (drain) or region locks (compaction) against a peer
+/// waiting for that metadata lock.
+fn smoke_alloc_pages_drain_compaction_gate() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    let before = drain_compaction_gated();
+    let lock = narf_lib::sync::IrqSafeSpinLock::new(());
+    {
+        let _guard = lock.lock();
+        if drain_compaction_gate_open() {
+            return TestResult::Fail("gate open under an IRQ-safe lock");
+        }
+    }
+    narf_lib::context::enter_irq();
+    let open_in_irq = drain_compaction_gate_open();
+    narf_lib::context::exit_irq();
+    if open_in_irq {
+        return TestResult::Fail("gate open in IRQ context");
+    }
+    if drain_compaction_gated() <= before {
+        return TestResult::Fail("gated attempts not counted");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("memory/frame", smoke_alloc_pages_drain_compaction_gate);
 
 /// Early-phys-ceiling release canary (zone-isolation 3rd sighting, CI run
 /// 47671819735): the aarch64 MMU-handoff path never called

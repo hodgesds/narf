@@ -129,11 +129,17 @@ pub fn register_with_cap(mut buf: DmaBuffer) -> Cap<DmaBuffer, narf_capabilities
         Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let index = cap.slot().index;
     buf.slot_index = Some(index);
-    let mut r = REGISTRY.lock();
-    if (index as usize) >= r.len() {
-        r.resize(index as usize + 1, None);
-    }
-    r[index as usize] = Some(Registered::Buffer(Arc::new(buf)));
+    // Arc allocation and registry storage growth happen with no
+    // registry lock held; the locked section only installs.
+    let registered = Registered::Buffer(Arc::new(buf));
+    narf_lib::sync::vec_ensure_len_pre_reserved(&REGISTRY, index as usize + 1, &None);
+    let displaced = {
+        let mut r = REGISTRY.lock();
+        r[index as usize].replace(registered)
+    };
+    // A displaced entry (index reuse racing an unregister) drops
+    // unlocked: its buffer release can unmap and free frames.
+    drop(displaced);
     cap
 }
 
@@ -144,11 +150,13 @@ pub fn register_pages_with_cap(list: sg::PageList) -> Cap<sg::PageList, narf_cap
     let cap: Cap<sg::PageList, narf_capabilities::Write> =
         Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let index = cap.slot().index;
-    let mut r = REGISTRY.lock();
-    if (index as usize) >= r.len() {
-        r.resize(index as usize + 1, None);
-    }
-    r[index as usize] = Some(Registered::Pages(Arc::new(list)));
+    let registered = Registered::Pages(Arc::new(list));
+    narf_lib::sync::vec_ensure_len_pre_reserved(&REGISTRY, index as usize + 1, &None);
+    let displaced = {
+        let mut r = REGISTRY.lock();
+        r[index as usize].replace(registered)
+    };
+    drop(displaced);
     cap
 }
 
@@ -218,12 +226,14 @@ pub fn unregister_take<R: narf_capabilities::Rights>(cap: Cap<DmaBuffer, R>) -> 
 /// cleared first so that registration, which installs its object after
 /// taking the index, can never have its entry wiped by the releaser.
 pub fn unregister_by_index(index: u32) {
-    {
+    // Take the entry out under the lock, drop it after: the last
+    // Arc drop releases the buffer (IOMMU unmap + invalidation wait
+    // + frame free), none of which may run under the registry lock.
+    let removed = {
         let mut r = REGISTRY.lock();
-        if let Some(slot) = r.get_mut(index as usize) {
-            *slot = None;
-        }
-    }
+        r.get_mut(index as usize).and_then(|slot| slot.take())
+    };
+    drop(removed);
     let _ = narf_capabilities::object_table::release(index);
 }
 
@@ -954,6 +964,20 @@ fn alloc_with(
     alloc_backing(len, domain, coherency, dma_mask, zero)
 }
 
+/// Coherent allocation is a sleepable-context operation (Linux
+/// `dma_alloc_coherent` is `GFP_KERNEL`): it allocates contiguous
+/// pages, whose slow path drains frame caches and compacts, and in
+/// per-domain mode publishes an IOMMU mapping with a hardware
+/// invalidation wait. None of that may run in IRQ/trap context.
+/// Debug builds assert it at every coherent entry point; IRQ paths
+/// must pre-allocate (see `pool::DmaPool::try_acquire`) instead.
+pub(crate) fn assert_coherent_alloc_context() {
+    debug_assert!(
+        !narf_lib::context::in_irq() && !narf_lib::context::in_trap_handler(),
+        "alloc_coherent from IRQ/trap context: pre-allocate via DmaPool instead"
+    );
+}
+
 fn alloc_backing(
     len: usize,
     domain: DomainId,
@@ -961,6 +985,7 @@ fn alloc_backing(
     dma_mask: Option<u64>,
     zero: bool,
 ) -> Result<DmaBuffer, IoError> {
+    assert_coherent_alloc_context();
     let page = PAGE_SIZE as usize;
     if len == 0 {
         return Err(IoError::NoMemory);

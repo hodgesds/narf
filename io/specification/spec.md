@@ -274,6 +274,21 @@ pub fn register_fault_handler(dev: &BusDevice, h: IoFaultHandler);
 IOMMU: each driver gets its own IOMMU context so a malicious device
 cannot DMA outside the buffers its driver explicitly mapped.
 
+**Locking.** Per-domain map/unmap/attach/detach are claim/install:
+the IOVA range (pending/live/tearing-down/quarantined) and the
+requester attachment are claimed under the domain paging lock, and
+page-table frame allocation, registry storage growth, and every
+backend hardware wait (attach, detach, map publication, IOTLB
+invalidation) run with that lock released; leaves are installed
+from pre-allocated frames into pre-reserved storage. The DMA
+buffer/page-list registry, coherent-pool registry, group/default
+-domain registries, and dma-buf reservation/importer lists likewise
+pre-reserve their `Vec` storage outside their IRQ-safe locks and
+drop displaced entries unlocked. `alloc_coherent*` is a
+sleepable-context operation (Linux `GFP_KERNEL`); debug builds
+assert it is not called from IRQ/trap context — IRQ paths
+pre-allocate through `DmaPool`.
+
 **Non-coherent devices.** `alloc_coherent*` returns write-back RAM through
 the direct map; that is coherent only on a snooping interconnect (all
 x86_64, QEMU `virt`). Linux arm64 remaps RAM Normal-NC for a non-snooping
