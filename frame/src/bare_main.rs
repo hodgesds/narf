@@ -4465,6 +4465,19 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             // ABI hash from the surface. Until this runs KSYMTAB is empty,
             // so a module can be relocated but cannot call anything.
             narf_modules::register_initcalls();
+            // Opt-in PKS hardware verification (`pks_verify` boot
+            // flag, docs/PKS_VERIFICATION.md). Diagnostics, so
+            // default-off: a boot without the flag executes none of
+            // it. Placed here because every precondition holds by
+            // now — APs online (their CR4 cache is one of the
+            // checks), IDT live, domain heap mappable — and no
+            // initcall has run yet, so no driver state can be
+            // disturbed by the deliberate faults. On silicon
+            // without PKS the verdict line is SKIP, never PASS.
+            #[cfg(target_arch = "x86_64")]
+            if narf_boot::args().has_flag("pks_verify") {
+                let _ = narf_modules::pks_verify::run();
+            }
             // Stack-protector runtime pair for loadable modules:
             // every .ko is built with -Z stack-protector=strong and
             // references these symbols; resolve them to the kernel's
