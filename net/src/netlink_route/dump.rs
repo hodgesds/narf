@@ -2197,11 +2197,7 @@ fn dump_addrlabel(d: &mut Dump<'_>) -> Result<(), i32> {
     let messages: Vec<Vec<u8>> = addrlabel_table(d.net())
         .into_iter()
         .map(|(prefix, prefixlen, label)| {
-            let mut body = Vec::new();
-            body.push(AF_INET6);
-            body.push(0);
-            body.push(prefixlen);
-            body.push(0);
+            let mut body = vec![AF_INET6, 0, prefixlen, 0];
             body.extend_from_slice(&0i32.to_ne_bytes());
             body.extend_from_slice(&0u32.to_ne_bytes());
             push_rtattr(&mut body, 1, &prefix); // IFAL_ADDRESS
@@ -2211,13 +2207,18 @@ fn dump_addrlabel(d: &mut Dump<'_>) -> Result<(), i32> {
         .collect();
     d.push_rest(messages.into_iter(), 0)
 }
-/// The address-label tables (`ip6addrlbl_table` of each namespace).
-static ADDRLABELS: narf_lib::sync::IrqSafeSpinLock<
-    alloc::collections::BTreeMap<u64, Vec<([u8; 16], u8, u32)>>,
-> = narf_lib::sync::IrqSafeSpinLock::new(alloc::collections::BTreeMap::new());
+/// One address-label entry: prefix, prefix length, label.
+type AddrLabel = ([u8; 16], u8, u32);
+
+/// The address-label tables (`ip6addrlbl_table` of each namespace),
+/// keyed by namespace id.
+type AddrLabelTables = alloc::collections::BTreeMap<u64, Vec<AddrLabel>>;
+
+static ADDRLABELS: narf_lib::sync::IrqSafeSpinLock<AddrLabelTables> =
+    narf_lib::sync::IrqSafeSpinLock::new(alloc::collections::BTreeMap::new());
 
 /// Linux's default label table (`ip6addrlbl_init_table`).
-fn addrlabel_defaults() -> Vec<([u8; 16], u8, u32)> {
+fn addrlabel_defaults() -> Vec<AddrLabel> {
     let of = |bytes: &[u8], prefixlen: u8, label: u32| {
         let mut prefix = [0u8; 16];
         prefix[..bytes.len()].copy_from_slice(bytes);
@@ -2239,7 +2240,7 @@ fn addrlabel_defaults() -> Vec<([u8; 16], u8, u32)> {
 
 /// The address-label table of a namespace, seeded with the defaults
 /// when first asked.
-fn addrlabel_table(net_ns_id: u64) -> Vec<([u8; 16], u8, u32)> {
+fn addrlabel_table(net_ns_id: u64) -> Vec<AddrLabel> {
     ADDRLABELS
         .lock()
         .entry(net_ns_id)
