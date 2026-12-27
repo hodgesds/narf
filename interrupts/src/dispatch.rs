@@ -173,6 +173,12 @@ impl HandlerChain {
     }
 }
 
+impl Default for HandlerChain {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl core::fmt::Debug for HandlerChain {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_list().entries(self.iter()).finish()
@@ -194,6 +200,9 @@ impl WakerList {
     }
     pub fn len(&self) -> usize {
         self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
     }
     pub fn iter(&self) -> impl Iterator<Item = &Waker> + '_ {
         self.entries[..self.len].iter().filter_map(Option::as_ref)
@@ -231,6 +240,12 @@ impl WakerList {
         let taken = core::mem::replace(&mut self.entries, [const { None }; MAX_WAKERS_PER_VECTOR]);
         self.len = 0;
         taken
+    }
+}
+
+impl Default for WakerList {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
