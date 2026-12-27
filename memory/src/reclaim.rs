@@ -1109,6 +1109,22 @@ fn publish_reclaim_work(
     authorize_oom: bool,
     oom_requires_waiter: bool,
 ) -> Option<ReclaimTicket> {
+    // Reclaim itself (kswapd / OOM reap, `PF_MEMALLOC`) must not request
+    // reclaim or OOM: it is already running, and an OOM authorized by its
+    // own metadata allocation would kill to satisfy the reclaimer. An
+    // atomic allocation likewise never authorizes OOM (`GFP_ATOMIC` has no
+    // direct-reclaim/OOM leg); its plain request still wakes kswapd.
+    let flags = crate::context::alloc_flags();
+    if flags.contains(crate::context::AllocFlags::MEMALLOC) {
+        return None;
+    }
+    // Inferred atomicity (a lock happens to be held) does not strip an
+    // explicit authorization: publishing is atomic-safe and the waiter
+    // waits outside the lock. IRQ context and an explicit atomic scope do.
+    let authorize_oom = authorize_oom
+        && !narf_lib::context::in_irq()
+        && !crate::context::explicit_alloc_flags().contains(crate::context::AllocFlags::ATOMIC);
+    let oom_requires_waiter = oom_requires_waiter && authorize_oom;
     let request = RECLAIM_REQUESTS.get(node)?;
     let oom = if authorize_oom { RECLAIM_OOM_BIT } else { 0 };
     let previous = request
@@ -1445,6 +1461,62 @@ mod reclaim_request_tests {
         "memory/reclaim",
         smoke_reclaim_page_waits_end_when_others_keep_the_page
     );
+
+    /// `wake_kswapd` under a lock only pends the node's bit — the hook
+    /// (waker lock + scheduler wake) runs at the deferred drain, never
+    /// under the caller's lock. Inside a memalloc scope neither a wake
+    /// nor a reclaim/OOM request is published at all.
+    fn smoke_wake_kswapd_pends_under_lock() -> TestResult {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        const NODE: usize = crate::frame::MAX_NUMA_NODES - 1;
+        static WAKES: AtomicUsize = AtomicUsize::new(0);
+        fn counting_hook(_node: usize) {
+            WAKES.fetch_add(1, Ordering::AcqRel);
+        }
+        fn noop_hook(_node: usize) {}
+        super::set_kswapd_wake_hook(counting_hook);
+        super::drain_pending_kswapd_wakes();
+        let before = WAKES.load(Ordering::Acquire);
+        {
+            let lock = narf_lib::sync::IrqSafeSpinLock::new(());
+            let _guard = lock.lock();
+            super::wake_kswapd(NODE);
+            if super::__kswapd_wake_pending_for_test() & (1u64 << NODE) == 0 {
+                super::set_kswapd_wake_hook(noop_hook);
+                return TestResult::Fail("wake under lock did not pend the bit");
+            }
+            if WAKES.load(Ordering::Acquire) != before {
+                super::set_kswapd_wake_hook(noop_hook);
+                return TestResult::Fail("wake hook ran under the caller's lock");
+            }
+        }
+        super::drain_pending_kswapd_wakes();
+        if WAKES.load(Ordering::Acquire) != before + 1
+            || super::__kswapd_wake_pending_for_test() & (1u64 << NODE) != 0
+        {
+            super::set_kswapd_wake_hook(noop_hook);
+            return TestResult::Fail("deferred drain did not wake exactly once");
+        }
+        // Memalloc scope: no wake, no request, no OOM authorization.
+        let _ = take_reclaim_request(NODE);
+        {
+            let _scope = crate::context::MemallocScope::reclaim();
+            super::wake_kswapd(NODE);
+            request_reclaim_with_oom(NODE, 4);
+            if super::__kswapd_wake_pending_for_test() & (1u64 << NODE) != 0 {
+                super::set_kswapd_wake_hook(noop_hook);
+                return TestResult::Fail("memalloc scope woke kswapd");
+            }
+        }
+        if take_reclaim_request(NODE) != ReclaimRequest::NONE {
+            super::set_kswapd_wake_hook(noop_hook);
+            return TestResult::Fail("memalloc scope published a reclaim request");
+        }
+        super::set_kswapd_wake_hook(noop_hook);
+        TestResult::Pass
+    }
+
+    kernel_test_in!("memory/reclaim", smoke_wake_kswapd_pends_under_lock);
 }
 
 // ── Overcommit policy (vm.overcommit_memory analogue) ──────────────────
@@ -1499,24 +1571,77 @@ narf_kernel_test::kernel_test_in!(
     smoke_overcommit_boot_default_matches_linux
 );
 
+/// Nodes whose kswapd wake is pending: bit `node` set means a wake was
+/// requested but the hook has not run for it yet. `wake_kswapd` only sets
+/// the bit when the caller may hold a lock (or is in IRQ) — the hook takes
+/// the waker lock and wakes through the scheduler, so running it under an
+/// allocator/filesystem lock inverts against kswapd's own lock order. The
+/// deferred-work drain (`Work::KswapdWake`, run by the scheduler with no
+/// lock held) or the next lock-free `wake_kswapd` runs the hook for every
+/// pending bit. No wake is lost: every setter either drains or raises the
+/// deferred work, and a bit set after a drain's swap is drained/raised by
+/// its own setter.
+static KSWAPD_WAKE_PENDING: AtomicU64 = AtomicU64::new(0);
+
 /// Install the reclaimer wake hook (the kernel binary passes a `fn(usize)` that
 /// wakes the parked `kswapd<node>` kthread for the given NUMA node). Call once
-/// at boot.
+/// at boot. Also registers the deferred drain for wakes requested under a
+/// lock, and flushes any wake pended before the hook existed.
 pub fn set_kswapd_wake_hook(hook: fn(usize)) {
     KSWAPD_WAKE_HOOK.store(hook as usize, Ordering::Release);
+    narf_lib::deferred_wake::set_work(
+        narf_lib::deferred_wake::Work::KswapdWake,
+        drain_pending_kswapd_wakes,
+    );
+    drain_pending_kswapd_wakes();
+}
+
+/// Run the wake hook for every pending node. Called with no lock held: by a
+/// lock-free `wake_kswapd`, by the scheduler's deferred-work drain, and at
+/// hook install. Bits pended before a hook exists stay pended.
+pub fn drain_pending_kswapd_wakes() {
+    let p = KSWAPD_WAKE_HOOK.load(Ordering::Acquire);
+    if p == 0 {
+        return;
+    }
+    // SAFETY: `p` was stored by `set_kswapd_wake_hook` from a live
+    // `fn(usize)`, and `fn(usize)` and `usize` are the same width here.
+    let hook: fn(usize) = unsafe { core::mem::transmute::<usize, fn(usize)>(p) };
+    let mut pending = KSWAPD_WAKE_PENDING.swap(0, Ordering::AcqRel);
+    while pending != 0 {
+        let node = pending.trailing_zeros() as usize;
+        pending &= pending - 1;
+        if node < crate::frame::MAX_NUMA_NODES {
+            hook(node);
+        }
+    }
+}
+
+/// Test-only: pending kswapd wake bits (see [`KSWAPD_WAKE_PENDING`]).
+#[doc(hidden)]
+pub fn __kswapd_wake_pending_for_test() -> u64 {
+    KSWAPD_WAKE_PENDING.load(Ordering::Acquire)
 }
 
 /// Wake the parked `kswapd<node>` kthread for NUMA `node`, if one is installed.
-/// Cheap and safe to call from the allocation path: the hook only flags + wakes
-/// a waker. No-op before the kthreads are spawned. The allocator passes its
-/// local (pressured) node so only that node's kswapd is roused.
+/// Safe from any context, including under a spinlock and in IRQ: there it
+/// only sets the node's pending bit and raises deferred work — the hook
+/// itself (waker lock + scheduler wake) never runs under the caller's lock.
+/// A lock-free caller drains pending bits inline. Inside a memalloc scope
+/// (kswapd/OOM itself) this is a no-op: the reclaimer is already awake.
+/// The allocator passes its local (pressured) node so only that node's
+/// kswapd is roused.
 pub fn wake_kswapd(node: usize) {
-    let p = KSWAPD_WAKE_HOOK.load(Ordering::Acquire);
-    if p != 0 {
-        // SAFETY: `p` was stored by `set_kswapd_wake_hook` from a live
-        // `fn(usize)`, and `fn(usize)` and `usize` are the same width here.
-        let hook: fn(usize) = unsafe { core::mem::transmute::<usize, fn(usize)>(p) };
-        hook(node);
+    if node >= crate::frame::MAX_NUMA_NODES
+        || crate::context::alloc_flags().contains(crate::context::AllocFlags::MEMALLOC)
+    {
+        return;
+    }
+    KSWAPD_WAKE_PENDING.fetch_or(1u64 << node, Ordering::AcqRel);
+    if narf_lib::context::in_irq() || crate::context::may_hold_spinlock() {
+        narf_lib::deferred_wake::raise_work(narf_lib::deferred_wake::Work::KswapdWake);
+    } else {
+        drain_pending_kswapd_wakes();
     }
 }
 
@@ -2277,6 +2402,10 @@ pub fn try_to_free(target: usize) -> usize {
 /// target, per [`reclaim_target_pages_node`]), and the shrinker
 /// arm is scan-token serialized. A global pass walks every shard.
 pub fn try_to_free_ctx(ctx: &ReclaimCtx) -> usize {
+    // Direct reclaim runs under the memalloc scope (Linux `PF_MEMALLOC`
+    // during shrink): its allocations may draw the reserve and must not
+    // re-enter reclaim, request OOM, or wake kswapd.
+    let _scope = crate::context::MemallocScope::reclaim();
     let target = ctx.target_pages;
     if target == 0 {
         return 0;
@@ -2357,6 +2486,7 @@ pub fn reclaim_last_try(constraint: Constraint, target: usize) -> usize {
 /// partitions node 0's shard). Only worker 0 wakes flushers (one
 /// wake per pass, not one per worker).
 pub fn try_to_free_worker(ctx: &ReclaimCtx, worker: usize, workers: usize) -> usize {
+    let _scope = crate::context::MemallocScope::reclaim();
     let target = ctx.target_pages;
     if target == 0 || worker >= workers.max(1) {
         return 0;
@@ -2470,6 +2600,7 @@ pub fn reclaim_anon_pages(target_pages: usize) -> usize {
 /// its node so the policy can scope the aspace scan (the current
 /// policy is still node-blind — tracker remainder).
 pub fn reclaim_anon_pages_ctx(ctx: &ReclaimCtx) -> usize {
+    let _scope = crate::context::MemallocScope::reclaim();
     if ctx.target_pages == 0 {
         return 0;
     }
@@ -2485,6 +2616,7 @@ pub fn reclaim_anon_pages_ctx(ctx: &ReclaimCtx) -> usize {
 /// Worker-partitioned [`reclaim_anon_pages_ctx`] for parallel
 /// kswapd: `ctx` carries the node scope and this chunk's target.
 pub fn reclaim_anon_pages_worker(ctx: &ReclaimCtx, worker: usize, workers: usize) -> usize {
+    let _scope = crate::context::MemallocScope::reclaim();
     if ctx.target_pages == 0 || worker >= workers.max(1) {
         return 0;
     }
@@ -4132,6 +4264,7 @@ pub fn lru_stats_node(node: usize) -> LruStats {
 
 /// Periodic-sweep entry point for sleep-pump registration.
 pub fn reclaim_sweep_pump() {
+    let _scope = crate::context::MemallocScope::reclaim();
     let _ = reclaim_sweep();
 }
 

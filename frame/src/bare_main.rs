@@ -229,6 +229,10 @@ fn kswapd_resize_hook() {
     feature = "idt-selftest"
 )))]
 fn kswapd_reclaim_chunk(node: usize, worker: usize, workers: usize, chunk: usize) -> usize {
+    // Memalloc scope for the synchronous chunk only (never across the
+    // park/yield awaits): kswapd's own allocations may draw the reserve
+    // and must not request reclaim/OOM, wake kswapd, or compact.
+    let _scope = narf_memory::context::MemallocScope::reclaim();
     // Split the chunk between anonymous (swap) and file-cache reclaim
     // per `vm.swappiness`; both arms carry this node's ReclaimCtx
     // (slice B) and run over this worker's hash partition (slice D).
@@ -612,7 +616,12 @@ async fn kswapd_kthread(node: usize) {
         let mut requests = narf_memory::memcg::take_requests(node);
         let mut total_freed = 0usize;
         loop {
-            let step = requests.step();
+            // One synchronous memcg step under the memalloc scope; the
+            // awaits below run outside it.
+            let step = {
+                let _scope = narf_memory::context::MemallocScope::reclaim();
+                requests.step()
+            };
             // The node's own shortage does not wait for them.
             if step != MemcgStep::Done && narf_memory::reclaim::under_low_watermark_node(node) {
                 let goal = narf_memory::reclaim::reclaim_goal_node(node).clamp(64, 1024);

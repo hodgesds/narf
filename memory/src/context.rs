@@ -143,3 +143,170 @@ impl AllocContext {
         }
     }
 }
+
+// ── Allocation flags and the memalloc scope ─────────────────────────
+//
+// `AllocContext` above labels a call site; `AllocFlags` is the orthogonal
+// Linux GFP-flag axis (`__GFP_FS` / `__GFP_IO` / `__GFP_ATOMIC` inverted to
+// the restrictions): what reclaim work an allocation may enter. The flags
+// are not threaded through every signature — like Linux's
+// `memalloc_nofs_save()` / `PF_MEMALLOC`, they are ambient state a scope
+// installs around a synchronous section (a filesystem transaction, kswapd's
+// reclaim chunk, the OOM reap), and the allocator consults the ambient
+// flags at its reclaim/compaction/OOM decision points. Without this, an
+// allocation made by kswapd itself, or under a filesystem lock, could
+// re-enter reclaim, request OOM, or compact — deadlocking against the very
+// locks reclaim needs, or killing a process to satisfy the reclaimer.
+//
+// The scope is per-CPU, not per-task: `memory` cannot see the current task.
+// That is sound only for a synchronous section — the guard must not be held
+// across an `.await`, a yield, or anything that can migrate the task to
+// another CPU or run another task on this one. The guard is `!Send` so it
+// cannot be moved into a spawned future; callers wrap each synchronous
+// chunk (kswapd wraps one reclaim chunk, never its park/await loop). An IRQ
+// landing inside a scope observes the flags too: that only makes its
+// allocation more restricted (no reclaim entry, reserve access it already
+// has as atomic), never less.
+
+/// Restrictions an allocation runs under, ambient via [`MemallocScope`].
+/// Mirrors Linux `__GFP_FS`/`__GFP_IO`/`__GFP_ATOMIC` as the restrictions
+/// they remove.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct AllocFlags(u32);
+
+impl AllocFlags {
+    /// No restriction: may enter filesystem reclaim (Linux `GFP_KERNEL`).
+    pub const NONE: Self = Self(0);
+    /// Must not enter filesystem reclaim (`GFP_NOFS`): the caller holds a
+    /// filesystem lock reclaim would need.
+    pub const NO_FS: Self = Self(1 << 0);
+    /// Must not start or wait on I/O in reclaim (`GFP_NOIO`): the caller is
+    /// in the writeback path reclaim would recurse into. Implies the
+    /// allocator enters no reclaim at all here, as there is no I/O-free
+    /// shrinker split to offer it.
+    pub const NO_IO: Self = Self(1 << 1);
+    /// Must not sleep or enter reclaim/compaction (`GFP_ATOMIC`): IRQ or
+    /// spinlock-held context. May draw on the atomic reserve headroom.
+    pub const ATOMIC: Self = Self(1 << 2);
+    /// The caller is reclaim itself (kswapd, the OOM reaper — Linux
+    /// `PF_MEMALLOC`): may draw the reserve to zero, must never request
+    /// reclaim or OOM, wake kswapd, or compact.
+    pub const MEMALLOC: Self = Self(1 << 3);
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Whether the allocator may enter reclaim work (direct slab reclaim,
+    /// direct compaction, an OOM-authorized request) for this allocation.
+    #[inline]
+    pub const fn may_reclaim(self) -> bool {
+        !self.contains(Self::NO_FS)
+            && !self.contains(Self::NO_IO)
+            && !self.contains(Self::ATOMIC)
+            && !self.contains(Self::MEMALLOC)
+    }
+}
+
+const SCOPE_CPUS: usize = narf_lib::percpu::MAX_CPUS;
+static SCOPE_FLAGS: [core::sync::atomic::AtomicU32; SCOPE_CPUS] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; SCOPE_CPUS];
+static SCOPE_DEPTH: [core::sync::atomic::AtomicU32; SCOPE_CPUS] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; SCOPE_CPUS];
+
+fn scope_cpu() -> usize {
+    narf_lib::percpu::current_cpu().min(SCOPE_CPUS - 1)
+}
+
+/// The ambient allocation flags on this CPU, with `ATOMIC` folded in when
+/// the execution context itself forbids sleeping (IRQ, or a spinlock may be
+/// held) — a caller that forgot to declare atomicity still cannot enter
+/// reclaim.
+#[inline]
+pub fn alloc_flags() -> AllocFlags {
+    let mut flags =
+        AllocFlags(SCOPE_FLAGS[scope_cpu()].load(core::sync::atomic::Ordering::Acquire));
+    if narf_lib::context::in_irq() || may_hold_spinlock() {
+        flags = flags.union(AllocFlags::ATOMIC);
+    }
+    flags
+}
+
+/// The flags a scope explicitly installed, without the inferred `ATOMIC`
+/// fold-in. For decisions where lock-held context must not change policy —
+/// e.g. a fault's OOM-authorized ticket published under the region lock is
+/// still OOM-authorized; only an explicit atomic scope or IRQ strips it.
+#[inline]
+pub fn explicit_alloc_flags() -> AllocFlags {
+    AllocFlags(SCOPE_FLAGS[scope_cpu()].load(core::sync::atomic::Ordering::Acquire))
+}
+
+/// True inside a [`MemallocScope`] (any flags), on this CPU.
+#[inline]
+pub fn in_memalloc_scope() -> bool {
+    SCOPE_DEPTH[scope_cpu()].load(core::sync::atomic::Ordering::Acquire) > 0
+}
+
+/// RAII memalloc scope: installs `flags` (unioned with any outer scope) for
+/// a synchronous section and restores the previous flags on drop. Nesting
+/// is LIFO, including an IRQ landing inside the section. Must not be held
+/// across an `.await` or yield — see the module note above.
+#[derive(Debug)]
+pub struct MemallocScope {
+    cpu: usize,
+    previous: u32,
+    _not_send: core::marker::PhantomData<*mut ()>,
+}
+
+impl MemallocScope {
+    pub fn enter(flags: AllocFlags) -> Self {
+        use core::sync::atomic::Ordering;
+        let cpu = scope_cpu();
+        let previous = SCOPE_FLAGS[cpu].load(Ordering::Acquire);
+        SCOPE_FLAGS[cpu].store(previous | flags.0, Ordering::Release);
+        SCOPE_DEPTH[cpu].fetch_add(1, Ordering::AcqRel);
+        Self {
+            cpu,
+            previous,
+            _not_send: core::marker::PhantomData,
+        }
+    }
+
+    /// kswapd / OOM-reaper scope: `MEMALLOC | NO_FS | NO_IO`.
+    pub fn reclaim() -> Self {
+        Self::enter(
+            AllocFlags::MEMALLOC
+                .union(AllocFlags::NO_FS)
+                .union(AllocFlags::NO_IO),
+        )
+    }
+
+    /// Filesystem-transaction scope (`memalloc_nofs_save`).
+    pub fn nofs() -> Self {
+        Self::enter(AllocFlags::NO_FS)
+    }
+
+    /// Writeback scope (`memalloc_noio_save`).
+    pub fn noio() -> Self {
+        Self::enter(AllocFlags::NO_IO.union(AllocFlags::NO_FS))
+    }
+}
+
+impl Drop for MemallocScope {
+    fn drop(&mut self) {
+        use core::sync::atomic::Ordering;
+        debug_assert_eq!(
+            scope_cpu(),
+            self.cpu,
+            "MemallocScope dropped on another CPU: held across migration/await"
+        );
+        SCOPE_DEPTH[self.cpu].fetch_sub(1, Ordering::AcqRel);
+        SCOPE_FLAGS[self.cpu].store(self.previous, Ordering::Release);
+    }
+}
