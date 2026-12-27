@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Module platform: the built-in platform's names over `narf-module-rt` and
 //! the KABI (`modules/src/kabi.rs`).
@@ -833,6 +834,42 @@ pub mod io {
         OutOfMemory,
     }
 
+    #[derive(Clone, Debug)]
+    pub struct DmaDevice {
+        token: u64,
+    }
+    impl DmaDevice {
+        pub const fn coherent() -> Self {
+            Self { token: 0 }
+        }
+        pub const fn for_token(token: u64) -> Self {
+            Self { token }
+        }
+        pub fn alloc_coherent(&self, len: usize, _domain: DomainId) -> Result<DmaBuffer, IoError> {
+            if self.token == 0 {
+                return Err(IoError::OutOfMemory);
+            }
+            let (mut cpu, mut bus, mut got) = (0, 0, 0);
+            // SAFETY: mutable local outputs; the kernel checks the retained
+            // device token and bounds the mapped allocation to the mask.
+            let handle = unsafe {
+                ffi::narf_dma_alloc_mapped(self.token, len, 32, &mut cpu, &mut bus, &mut got)
+            };
+            if handle == 0 || cpu == 0 || got < len {
+                return Err(IoError::OutOfMemory);
+            }
+            Ok(DmaBuffer {
+                cpu,
+                bus,
+                len,
+                origin: Origin::Scoped {
+                    dev: self.token,
+                    handle,
+                },
+            })
+        }
+    }
+
     /// Device-visible address.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct DmaAddr(u64);
@@ -876,6 +913,7 @@ pub mod io {
     enum Origin {
         Pooled { pool: usize, class: usize },
         Direct { handle: u64 },
+        Scoped { dev: u64, handle: u64 },
     }
 
     /// A coherent buffer: `len` bytes at `cpu` (CPU) / `bus` (device).
@@ -961,6 +999,11 @@ pub mod io {
         })
     }
 
+    /// The module bridge copies initialized CPU bytes, never this IOVA.
+    pub fn alloc_staging(len: usize, domain: DomainId) -> Result<DmaBuffer, IoError> {
+        alloc_coherent(len, domain)
+    }
+
     /// `narf_io::alloc_coherent`: no address limit.
     pub fn alloc_coherent(len: usize, domain: DomainId) -> Result<DmaBuffer, IoError> {
         alloc_coherent_masked(len, domain, u64::MAX)
@@ -1011,6 +1054,9 @@ pub mod io {
                     cpu: self.cpu,
                     bus: self.bus,
                 }),
+                Origin::Scoped { dev, handle } => {
+                    let _ = unsafe { ffi::narf_dma_free(dev, handle) };
+                }
                 Origin::Direct { handle } => {
                     // SAFETY: our own allocation, freed exactly once, here.
                     let _ = unsafe { ffi::narf_dma_free(device(), handle) };

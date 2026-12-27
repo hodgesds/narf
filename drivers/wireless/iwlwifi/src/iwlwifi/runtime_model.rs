@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Private software firmware fixture. Every DMA/MMIO address below belongs
 //! to this fixture; no PCI configuration or physical device is accessed.
@@ -358,6 +359,7 @@ pub(in crate::iwlwifi) fn create_for_format(
     }
     let address = PcieAddr::new(0, 0, 7, 0);
     let hardware = Hardware {
+        dma_device: narf_io::DmaDevice::coherent(),
         sc_identity: None,
         mmio,
         resources: core::mem::ManuallyDrop::new(Resources {
@@ -365,6 +367,7 @@ pub(in crate::iwlwifi) fn create_for_format(
             extra_rx: Vec::new(),
             commands: CommandQueue::new()?,
             boot: BootImage {
+                dma_device: narf_io::DmaDevice::coherent(),
                 context: dma_alloc(4096)?,
                 scratch: Some(dma_alloc(4096)?),
                 iml: Some(dma_alloc(4096)?),

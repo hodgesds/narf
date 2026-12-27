@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
 // Related Linux sources (v7.1-rc5):
 // - fs/fat/file.c (fat_file_fsync: write back, then blkdev_issue_flush)
 //   https://github.com/torvalds/linux/blob/v7.1-rc5/fs/fat/file.c
 // - fs/fat/inode.c (fat_fill_super, fat_statfs)
 //   https://github.com/torvalds/linux/blob/v7.1-rc5/fs/fat/inode.c
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! FAT Volume management.
 //!
@@ -35,7 +36,7 @@ use narf_capabilities::{Cap, Read, Write};
 use narf_driver_runtime::DomainId;
 use narf_filesystem::writeback::{BackingDevInfo, InodeWritebackOps, LateInodes, WritebackControl};
 use narf_filesystem::{DirOps, FsError, FsFuture, FsInstance, WallNs};
-use narf_io::{alloc_coherent, register_with_cap, resolve_cap, unregister, DmaBuffer};
+use narf_io::{alloc_staging, register_with_cap, resolve_cap, unregister, DmaBuffer};
 use narf_lib::mutex::Mutex;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -551,8 +552,8 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
         let lbs = device.logical_block_size() as usize;
         // One buffer of `FAT_IO_BYTES`, or one sector when that much
         // contiguous DMA memory is not to be had.
-        let buffer = alloc_coherent(FAT_IO_BYTES.max(lbs), domain)
-            .or_else(|_| alloc_coherent(MAX_SECTOR_BYTES.max(lbs), domain))
+        let buffer = alloc_staging(FAT_IO_BYTES.max(lbs), domain)
+            .or_else(|_| alloc_staging(MAX_SECTOR_BYTES.max(lbs), domain))
             .map_err(|_| FsError::Io(narf_block::BlockError::IOError))?;
         let max_io_bytes = buffer.len() / lbs * lbs;
         let cap = register_with_cap(buffer);

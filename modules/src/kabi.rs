@@ -2616,6 +2616,21 @@ kernel_abi! {
         crate::kabi_data::pool_create(owner, buf_len, cap, domain)
     }
 
+    /// A TX pool mapped for an existing device token. The CPU label alone
+    /// cannot select an IOMMU domain; prefer this over `narf_txpool_create`.
+    ///
+    /// # Safety
+    /// None beyond the ABI's blanket contract.
+    requires (narf_capabilities::CapKind::DmaBuffer, CAP_WRITE);
+    fn narf_txpool_create_for(dev: u64, buf_len: usize, cap: usize) -> u64 {
+        let owner = crate::symbols::current_execution_id().0;
+        let domain = narf_lib::assert::current_domain();
+        if owner == crate::symbols::KERNEL_MODULE_ID.0 || domain == narf_lib::id::DomainId::FRAME {
+            return 0;
+        }
+        crate::kabi_data::pool_create_for(owner, dev, buf_len, cap, domain)
+    }
+
     /// One operation on the module's TX pool (`kabi_data::POOL_*`: prefill,
     /// available, buffer length).
     ///

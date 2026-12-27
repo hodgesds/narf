@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+// Modified 2026-12-26: separate Intel CPU backing from requester DMA addresses.
 
 //! Bounded retained job-VM snapshots. MIT Linux b90c984d xe_vm.c
 //! xe_vm_snapshot_capture/capture_delayed: only DUMPABLE ranges disclose BO
 //! contents. NARF copies retained pages synchronously into a preallocated,
 //! privileged native format, with explicit truncation and no device freeze.
 use super::{put32, put64, VM_OFFSET};
-use crate::{intel_gpu_exec::ResidentBatch, intel_gpu_gt::GtPlatform, intel_gpu_ppgtt::PtMemory};
+use crate::{intel_gpu_exec::ResidentBatch, intel_gpu_gt::GtPlatform};
 
 const HEADER: usize = 64;
 const LIMIT: usize = 4;
@@ -96,7 +97,7 @@ impl<'a> VmCapture<'a> {
                 .chunks_exact_mut(8)
                 .enumerate()
             {
-                output.copy_from_slice(&view.memory.read_entry(phys, entry).to_le_bytes());
+                output.copy_from_slice(&view.memory.read_cpu_entry(phys, entry).to_le_bytes());
             }
             if !access() {
                 self.bytes[data..data + 4096].fill(0);

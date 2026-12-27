@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Bridge between the generic `FileOps::ioctl` syscall path and the
 //! DRM-specific dispatcher in [`crate::drm::ioctl`].
@@ -164,7 +166,7 @@ impl GuestBacking {
         for segment in &self.segments {
             let pages = segment.len() / 4096;
             if page < pages {
-                return segment.dma_addr().raw() + page as u64 * 4096;
+                return segment.phys_addr().raw() + page as u64 * 4096;
             }
             page -= pages;
         }
@@ -172,7 +174,7 @@ impl GuestBacking {
     }
 }
 
-fn alloc_guest_backing(size: usize) -> Result<GuestBacking, FsError> {
+fn alloc_guest_backing(dma: &narf_io::DmaDevice, size: usize) -> Result<GuestBacking, FsError> {
     if size == 0 || size > VIRTGPU_RESOURCE_MAX_BYTES {
         return Err(FsError::OutOfMemory);
     }
@@ -181,7 +183,8 @@ fn alloc_guest_backing(size: usize) -> Result<GuestBacking, FsError> {
     let mut segments = Vec::new();
     while remaining != 0 {
         let chunk = remaining.min(VIRTGPU_DMA_SEGMENT_MAX_BYTES);
-        let segment = narf_io::alloc_coherent(chunk, narf_lib::id::DomainId::DRIVER_0)
+        let segment = dma
+            .alloc_coherent(chunk, narf_lib::id::DomainId::DRIVER_0)
             .map_err(|_| FsError::OutOfMemory)?;
         remaining = remaining.saturating_sub(segment.len());
         segments.push(segment);
@@ -1032,7 +1035,7 @@ fn handle_resource_create_blob(arg: usize, state: &VirtGpuRenderState) -> Result
         // Guest-page backed: allocate coherent DMA and attach it as the backing.
         BLOB_MEM_GUEST | BLOB_MEM_HOST3D_GUEST => {
             let size = req.size as usize;
-            let backing = alloc_guest_backing(size)?;
+            let backing = alloc_guest_backing(dev.dma_device(), size)?;
             let entries = backing.entries();
             dev.create_blob_resource(
                 state.ctx_id,
@@ -1565,7 +1568,10 @@ fn dispatch_virtgpu_render_inner(
             } else {
                 req.size as usize
             };
-            let backing = alloc_guest_backing(bytes)?;
+            let dev = narf_drivers_virtio::gpu_pci::probed_device()
+                .filter(|d| d.virgl_enabled())
+                .ok_or(FsError::Unsupported)?;
+            let backing = alloc_guest_backing(dev.dma_device(), bytes)?;
             let entries = backing.entries();
             let resource_id = NEXT_VIRTGPU_RESOURCE_ID.fetch_add(1, Ordering::Relaxed);
             let dev = narf_drivers_virtio::gpu_pci::probed_device()
@@ -9817,6 +9823,7 @@ fn blit_dumb_rows(
 /// Copy rows of a `src_w` x `src_h` 32-bpp source into the live scanout:
 /// `copy_row(row, dst, len)` writes `len` bytes (at most `src_w` and the
 /// scanout's width in pixels) of source row `row` to `dst`.
+#[cfg(feature = "intel")]
 fn blit_rows_to_scanout(
     card_index: u32,
     src_w: u32,
@@ -9827,8 +9834,8 @@ fn blit_rows_to_scanout(
     blit_row_range_to_scanout(card_index, src_w, src_h, src_pitch, 0..src_h, copy_row);
 }
 
-/// [`blit_rows_to_scanout`] over source rows `rows` (clamped to the copied
-/// height); rows outside it are not written.
+/// Copy source rows `rows` (clamped to the copied height) into the live
+/// scanout; rows outside the range are not written.
 fn blit_row_range_to_scanout(
     card_index: u32,
     src_w: u32,

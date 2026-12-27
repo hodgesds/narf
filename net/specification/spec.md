@@ -37,6 +37,34 @@
 
 ## 3. Public interface
 
+AF_XDP ring pages and UMEM backing are CPU staging memory. Their CPU VMA
+APIs return physical frames. `DmaLease::prepare_dma(&DmaDevice)` maps a
+quiescent frame before NIC publication; `address()` is then requester-local.
+The mapping owns a shared lease token, so failed invalidation keeps both
+UMEM and the frame's exclusive reservation pinned. An unmapped lease cannot
+publish a physical address under PerDomain mode. CPU-owned XDP clone/copy
+segments carry DMA address zero until the destination prepares storage;
+Atlantic copies owned segments into its own coherent allocation, preserving
+headroom/metadata and holding it through completion.
+
+CPU-owned qdisc, timestamp and raw-socket packet copies use
+`io::alloc_staging`; a transmitting device must copy into its scoped pool
+or map the pages for its requester. A driver label does not grant DMA
+access to stack-owned packet memory.
+
+`Frame::prepare_dma(&DmaDevice)` keeps compatible device storage in place
+and otherwise copies initialized payload bytes into the destination's
+coherent allocation. `prepare_dma_at(&DmaDevice, offset: u32)` also supplies
+the destination's required headroom (for example, a virtio header). Both
+return `Result<(), IoError>`, preserve packet metadata, leave the frame
+unchanged on failure and never retarget a source mapping. Device submission
+must perform this check before publishing a frame address. Recycling
+rejects buffers from another requester or CPU allocation domain.
+`prepare_dma_in(&DmaDevice, DomainId)` additionally allocates a private copy
+with the authorized CPU recipient's label when needed. The module handoff
+uses its effective CPU domain; DMA compatibility alone cannot grant the
+module access to a foreign CPU label.
+
 `nic_wire::Control<Transport>` provides the RTL8125 control profile to native
 and loadable devices. `Transport::request(op, &mut bytes)` holds lifetime and
 runtime-power authority; bytes are borrowed for one call, with positive errno

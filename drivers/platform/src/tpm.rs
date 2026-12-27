@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! TPM 2.0 driver — clean-room (CRB + TIS).
 //!
@@ -700,16 +701,16 @@ impl Tpm {
                 // Host-owned buffers, programmed into the chip by
                 // `crb_acquire_and_program` (the CRB contract).
                 let cmd_buf =
-                    narf_io::alloc_coherent(CRB_BUFFER_LEN, narf_lib::id::DomainId::DRIVER_0)
+                    narf_io::alloc_staging(CRB_BUFFER_LEN, narf_lib::id::DomainId::DRIVER_0)
                         .map_err(|_| TpmError::BufferAlloc)?;
                 let rsp_buf =
-                    narf_io::alloc_coherent(CRB_BUFFER_LEN, narf_lib::id::DomainId::DRIVER_0)
+                    narf_io::alloc_staging(CRB_BUFFER_LEN, narf_lib::id::DomainId::DRIVER_0)
                         .map_err(|_| TpmError::BufferAlloc)?;
                 crb_acquire_and_program(
                     &regs,
-                    cmd_buf.dma_addr().raw(),
+                    cmd_buf.phys_addr().raw(),
                     CRB_BUFFER_LEN as u32,
-                    rsp_buf.dma_addr().raw(),
+                    rsp_buf.phys_addr().raw(),
                     CRB_BUFFER_LEN as u32,
                     // 750 ms wall-clock — TCG TPM 2.0 Library spec
                     // TIMEOUT_A covers the locality grant.
@@ -780,10 +781,10 @@ impl Tpm {
         // chip's mutex, which is what `SendBufPtr` asks for.
         Ok(Wire::Crb {
             cmd: SendBufPtr::new(cmd_buf.cpu_mut_ptr::<u8>()),
-            cmd_dma: cmd_buf.dma_addr().raw(),
+            cmd_dma: cmd_buf.phys_addr().raw(),
             cmd_len: cmd_buf.len(),
             rsp: SendBufPtr::new(rsp_buf.cpu_mut_ptr::<u8>()),
-            rsp_dma: rsp_buf.dma_addr().raw(),
+            rsp_dma: rsp_buf.phys_addr().raw(),
             rsp_len: rsp_buf.len(),
         })
     }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Original-source AP frontend. Dynamic socket/interface work stays outside
 //! Radio; the native transition sees only fixed guards and original policy.
@@ -668,7 +669,7 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
             match received.event {
                 Event::Data(mut bytes) => {
                     if let Ok(memory) =
-                        narf_io::alloc_coherent(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
+                        narf_io::alloc_staging(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
                     {
                         let mut frame = Frame::new(memory, bytes.len() as u32);
                         frame.payload_mut().copy_from_slice(&bytes);

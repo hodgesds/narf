@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! virtio-gpu over modern virtio-PCI transport (VirtIO 1.2 §5.7).
 //!   <https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html>
@@ -542,6 +543,11 @@ impl VirtioGpuPci {
 
     /// Most recent error encountered during `init_scanout`, for boot
     /// diagnostics. `None` until something fails.
+    /// Requester context for guest backing exported by the DRM bridge.
+    pub fn dma_device(&self) -> &DmaDevice {
+        &self.dma
+    }
+
     pub fn last_error(&self) -> Option<VirtioPciError> {
         *self.last_err.lock()
     }
@@ -1350,7 +1356,7 @@ impl VirtioGpuPci {
         // the vector owns exactly `payload_len` writable bytes.
         unsafe {
             core::ptr::copy_nonoverlapping(
-                narf_memory::PhysAddr::new(src).kernel_ptr::<u8>(),
+                (self.resp_buf).cpu_ptr_at::<u8>((src) - (self.resp_buf).dma_addr().raw()),
                 out.as_mut_ptr(),
                 payload_len,
             )
@@ -1445,7 +1451,7 @@ impl VirtioGpuPci {
     /// into a userspace `mmap`. Stable for the controller's lifetime
     /// once `init_scanout` has run.
     pub fn scanout_phys(&self) -> u64 {
-        self.scanout_buf.dma_addr().raw()
+        self.scanout_buf.phys_addr().raw()
     }
 
     /// Borrow a `Framebuffer` view over the scanout buffer.
@@ -1708,23 +1714,37 @@ impl VirtioGpuPci {
             let entry = p + HDR_LEN as u64 + (i as u64) * 24;
             // SAFETY: resp_buf is 4 KiB and we never read past 408.
             let _x = unsafe {
-                core::ptr::read_volatile(narf_memory::PhysAddr::new(entry).kernel_ptr::<u32>())
+                core::ptr::read_volatile(
+                    (self.resp_buf).cpu_ptr_at::<u32>((entry) - (self.resp_buf).dma_addr().raw()),
+                )
             };
             // SAFETY: same.
             let _y = unsafe {
-                core::ptr::read_volatile(narf_memory::PhysAddr::new(entry + 4).kernel_ptr::<u32>())
+                core::ptr::read_volatile(
+                    (self.resp_buf)
+                        .cpu_ptr_at::<u32>((entry + 4) - (self.resp_buf).dma_addr().raw()),
+                )
             };
             // SAFETY: same.
             let w = unsafe {
-                core::ptr::read_volatile(narf_memory::PhysAddr::new(entry + 8).kernel_ptr::<u32>())
+                core::ptr::read_volatile(
+                    (self.resp_buf)
+                        .cpu_ptr_at::<u32>((entry + 8) - (self.resp_buf).dma_addr().raw()),
+                )
             };
             // SAFETY: same.
             let h = unsafe {
-                core::ptr::read_volatile(narf_memory::PhysAddr::new(entry + 12).kernel_ptr::<u32>())
+                core::ptr::read_volatile(
+                    (self.resp_buf)
+                        .cpu_ptr_at::<u32>((entry + 12) - (self.resp_buf).dma_addr().raw()),
+                )
             };
             // SAFETY: same.
             let en = unsafe {
-                core::ptr::read_volatile(narf_memory::PhysAddr::new(entry + 16).kernel_ptr::<u32>())
+                core::ptr::read_volatile(
+                    (self.resp_buf)
+                        .cpu_ptr_at::<u32>((entry + 16) - (self.resp_buf).dma_addr().raw()),
+                )
             };
             *slot = DisplayMode {
                 width: w,

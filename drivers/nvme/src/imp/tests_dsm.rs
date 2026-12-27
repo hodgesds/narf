@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Dataset Management / Write Zeroes smokes (#927): a fake
 //! controller that captures the SQEs the driver posts and the
@@ -117,8 +118,16 @@ fn fake_controller(oncs: u16, nsze: u64, cqe0_status: u16) -> Option<FakeCtrl> {
         ids: NsIds::default(),
     }];
     ctrl.dsm_page = Some(dsm);
-    ctrl.io_queues
-        .push(IoQueue::new(1, FAKE_DEPTH, sq, cq, bar_region, 4, None));
+    ctrl.io_queues.push(IoQueue::new(
+        narf_io::DmaDevice::coherent(),
+        1,
+        FAKE_DEPTH,
+        sq,
+        cq,
+        bar_region,
+        4,
+        None,
+    ));
     // Every slot already holds its command's completion: one per look, so
     // the reaper does not consume command k+1's entry before it is posted.
     super::mq::REAP_ONE_FOR_TEST.store(true, core::sync::atomic::Ordering::Release);

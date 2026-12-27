@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
 //
 // Queue-vector affinity follows Linux drivers/net/virtio_net.c
 // (virtnet_find_vqs, virtnet_set_affinity), at ~/git/linux ecd997b0189a.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! virtio-net over modern virtio-PCI transport (VirtIO 1.2 §5.1).
 //!   <https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html>
@@ -4594,11 +4595,17 @@ fn vnet0_send_fn(frame: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
 /// hand the buffer straight to that queue with no copy; the TX reaper recycles
 /// it back into the same queue-local pool on completion. Replaces the
 /// slice-into-`buf[tx_hdr_len..]` memcpy `vnet0_send_fn` does.
-fn vnet0_send_frame_zc(frame: narf_net::Frame, meta: narf_net::TxMeta) -> Result<(), ()> {
+fn vnet0_send_frame_zc(mut frame: narf_net::Frame, meta: narf_net::TxMeta) -> Result<(), ()> {
     let len = frame.len() as usize;
     if len == 0 || len > MAX_TX_TSO_FRAME {
         return Err(());
     }
+    // The producer may be another device or CPU-only stack storage. Resolve
+    // the target context without retaining the controller lock across mapping.
+    let (dma, headroom) = with_controller(|c| (c.dma.clone(), c.tx_hdr_len())).ok_or(())?;
+    frame
+        .prepare_dma_at(&dma, headroom as u32)
+        .map_err(|_| ())?;
     // `tx_acquire` built this with `tx_hdr_len` bytes of headroom (the
     // value registered with `enable_zero_copy_tx_pools_with_affinity`), so
     // the body follows the header space at the front of `buf`.

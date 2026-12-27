@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Common station publication for booted SDIO-BCDC and PCIe-msgbuf owners.
 //! SDIO/gSPI discovery supplies a PacketTransport; PCIe supplies its retained runtime.
@@ -94,7 +95,7 @@ impl<R: Fullmac> State<R> {
     }
     #[cfg(any(test, feature = "kernel-test"))]
     fn tx_queue_for_test(&mut self, bytes: Vec<u8>) {
-        let buffer = narf_io::alloc_coherent(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
+        let buffer = narf_io::alloc_staging(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
             .expect("test frame");
         let mut frame = Frame::new(buffer, bytes.len() as u32);
         frame.payload_mut().copy_from_slice(&bytes);
@@ -808,7 +809,7 @@ impl<R: Fullmac + 'static> Device<R> {
     fn publish_received(&self, received: &mut Received) -> Option<bool> {
         if !received.queued {
             let frame =
-                narf_io::alloc_coherent(received.bytes.len(), narf_lib::id::DomainId::DRIVER_0)
+                narf_io::alloc_staging(received.bytes.len(), narf_lib::id::DomainId::DRIVER_0)
                     .ok()
                     .map(|buffer| {
                         let mut frame = Frame::new(buffer, received.bytes.len() as u32);
@@ -1176,7 +1177,7 @@ impl<R: Fullmac + 'static> Endpoint for Device<R> {
             return Err(());
         }
         let epoch = self.epoch.load(Ordering::Acquire);
-        let buffer = narf_io::alloc_coherent(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
+        let buffer = narf_io::alloc_staging(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
             .map_err(|_| ())?;
         let mut frame = Frame::new(buffer, bytes.len() as u32);
         frame.payload_mut().copy_from_slice(bytes);
@@ -2018,8 +2019,7 @@ mod tests {
     }
 
     fn frame(bytes: &[u8]) -> Frame {
-        let buffer =
-            narf_io::alloc_coherent(bytes.len(), narf_lib::id::DomainId::DRIVER_0).unwrap();
+        let buffer = narf_io::alloc_staging(bytes.len(), narf_lib::id::DomainId::DRIVER_0).unwrap();
         let mut frame = Frame::new(buffer, bytes.len() as u32);
         frame.payload_mut().copy_from_slice(bytes);
         frame

@@ -372,6 +372,24 @@ pub fn pool_create(owner: u64, buf_len: usize, cap: usize, domain: DomainId) -> 
     owner_insert(owner, OwnerObj::Pool(pool))
 }
 
+/// Device-scoped variant of `pool_create`; sizes and authority fail closed.
+pub fn pool_create_for(
+    owner: u64,
+    device: u64,
+    buf_len: usize,
+    cap: usize,
+    domain: DomainId,
+) -> u64 {
+    if buf_len == 0 || buf_len > POOL_MAX_BUF || cap == 0 || cap > POOL_MAX_CAP {
+        return 0;
+    }
+    let Ok(dma) = narf_bus::driver_match::module_dma_device(owner, device, 32) else {
+        return 0;
+    };
+    let pool = Arc::new(narf_io::pool::DmaPool::new_for(dma, buf_len, domain, cap));
+    owner_insert(owner, OwnerObj::Pool(pool))
+}
+
 /// One operation on the module's pool `h`: `POOL_PREFILL` (allocate up to
 /// `arg` buffers outside the pool lock, returns how many),
 /// `POOL_AVAILABLE`, `POOL_BUF_LEN`; `-EINVAL` for a bad handle.
@@ -559,6 +577,7 @@ pub(crate) struct ModuleTx {
     pub(crate) ifindex: u32,
     pub(crate) name: String,
     xmit: ModuleTxFrameFn,
+    dma: narf_io::DmaDevice,
     /// The module's effective domain (a copied frame's buffer).
     domain: DomainId,
     /// The pools of [`set_tx_pools`], in queue order (`try_xmit_copy`).
@@ -585,10 +604,13 @@ impl ModuleTx {
         &self,
         q: u16,
         mode: u32,
-        frame: narf_net::Frame,
+        mut frame: narf_net::Frame,
         meta: narf_net::TxMeta,
     ) -> Result<(), (TxRefusal, Option<narf_net::Frame>)> {
         if !narf_bus::driver_match::module_device_live(self.owner, self.token) {
+            return Err((TxRefusal::Dropped, Some(frame)));
+        }
+        if frame.prepare_dma_in(&self.dma, self.domain).is_err() {
             return Err((TxRefusal::Dropped, Some(frame)));
         }
         let tstamp = frame.tx_tstamp().cloned();
@@ -725,7 +747,7 @@ impl ModuleTx {
                 q,
             ));
         }
-        let mut buf = narf_io::alloc_coherent(bytes.len(), self.domain).ok()?;
+        let mut buf = self.dma.alloc_coherent(bytes.len(), self.domain).ok()?;
         buf.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
         Some(narf_net::Frame::new(buf, bytes.len() as u32))
     }
@@ -765,6 +787,10 @@ pub fn set_tx_frame_callback(
         Ok(n) => n,
         Err(e) => return e,
     };
+    let dma = match narf_bus::driver_match::module_dma_device(owner, dev, 32) {
+        Ok(dma) => dma,
+        Err(error) => return error,
+    };
     with_dev(owner, dev, |d| {
         if d.tx.is_some() {
             return EBUSY;
@@ -775,6 +801,7 @@ pub fn set_tx_frame_callback(
             ifindex,
             name,
             xmit: callback,
+            dma,
             domain,
             pools: IrqSafeSpinLock::new(Vec::new()),
         }));

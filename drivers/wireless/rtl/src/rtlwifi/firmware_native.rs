@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Retained rtlwifi PCI authority for RTL8188EE MMIO firmware writes.
 use super::firmware_transport::{Error, Io};
@@ -400,19 +401,14 @@ impl PciIo {
         })?
     }
     pub(super) fn allocate_dma(&self, bytes: usize) -> Result<narf_io::DmaBuffer, Error> {
-        if narf_io::iommu::mode() == narf_io::iommu::IommuMode::PerDomain {
-            return Err(Error::Unsupported);
-        }
         // Current PCI authority and parked DMA are checked in the same
         // invocation that allocates storage for this exact retained function.
         narf_drivers_wireless_rtw::rtw88::pci_park::invoke(&self.cap, || {
             self.check(0, 1)?;
-            narf_io::alloc_coherent_masked(
-                bytes,
-                narf_lib::id::DomainId::DRIVER_0,
-                u64::from(u32::MAX),
-            )
-            .map_err(|_| Error::NoMemory)
+            narf_bus::dma::configure_masked(&self.device, u32::MAX.into())
+                .map_err(|_| Error::NoMemory)?
+                .alloc_coherent_masked(bytes, narf_lib::id::DomainId::DRIVER_0, u64::from(u32::MAX))
+                .map_err(|_| Error::NoMemory)
         })
         .map_err(|_| Error::Access)?
     }

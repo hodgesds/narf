@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+// Modified 2026-12-26: separate Intel CPU backing from requester DMA addresses.
 
 //! Per-PCI-function GT startup and scheduling service. No singleton GT BAR or
 //! ambient firmware bytes: every instance retains its card, PCI authority,
@@ -4859,6 +4860,12 @@ pub(crate) fn probe_nvl_display(
     if GtPlatform::from_pci(device.id.vendor, device.id.device) != Some(GtPlatform::NovaLakeS) {
         return Err(narf_bus::ProbeError::NotForThisDriver);
     }
+    if !crate::intel_gpu::dma::nova_firmware_route_allowed(
+        GtPlatform::NovaLakeS,
+        narf_io::iommu::mode(),
+    ) {
+        return Err(narf_bus::ProbeError::NotForThisDriver);
+    }
     if PENDING.lock().iter().any(|p| p.device.addr == device.addr)
         || OWNERS
             .lock()
@@ -4867,6 +4874,11 @@ pub(crate) fn probe_nvl_display(
     {
         return Ok(());
     }
+    // This route preserves the verified firmware-lit display. The caller's
+    // primary readout already proved D0 and stable decoded BAR0; parking PCI
+    // here would destroy the display this explicit route exists to retain.
+    let dma =
+        crate::intel_gpu::dma::configure(&device).map_err(|_| narf_bus::ProbeError::BadDevice)?;
     narf_bus::pci::set_command(
         &cap,
         &device,
@@ -4877,6 +4889,8 @@ pub(crate) fn probe_nvl_display(
     .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     // SAFETY: the PCI probe grants exclusive ownership of this function's BAR0.
     let bar = unsafe { narf_bus::bar::map_bar(&device, 0) }
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    crate::intel_gpu::dma::install(&device, bar, dma)
         .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     let index = crate::drm_registry::count() as u32;
     let card = Arc::new(IntelGpuCard::new(
@@ -4938,6 +4952,10 @@ pub(crate) fn probe_discrete(
     {
         return Ok(());
     }
+    narf_bus::pci::prepare_memory_probe(&cap, &device)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let dma =
+        crate::intel_gpu::dma::configure(&device).map_err(|_| narf_bus::ProbeError::BadDevice)?;
     narf_bus::pci::set_command(
         &cap,
         &device,
@@ -4948,6 +4966,8 @@ pub(crate) fn probe_discrete(
     .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     // SAFETY: the PCI probe grants exclusive ownership of this function's BAR0.
     let bar = unsafe { narf_bus::bar::map_bar(&device, 0) }
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    crate::intel_gpu::dma::install(&device, bar, dma)
         .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     // LMEM BAR: write-combining for the prefetchable window. A failed or
     // conflicting mapping leaves VRAM unpublished rather than refusing the GT.

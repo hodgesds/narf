@@ -986,6 +986,15 @@ are carried by the next two sections.
 
 ## Module netdev datapath: owned frames, queue contract, pools, rings, XDP
 
+DMA allocations are resolved through the live device token, with separate
+CPU and device addresses. `narf_txpool_create_for(dev, buf_len, cap)` creates
+a requester-bound TX pool under a conservative 32-bit mask and the module's
+effective CPU label. Prefer it to the legacy unscoped pool constructor,
+whose refill is refused under PerDomain mode. Owned-frame handoff prepares
+the frame for the destination requester before constructing its bus-address
+record; a busy refusal retains the resulting frame and metadata. A pool
+refuses foreign requester buffers during recycling.
+
 Status: **implemented**; `aqc1xx.ko` is the first consumer. Kernel side in
 `modules/src/kabi_data.rs` (TX), `kabi_data_rx.rs` (registry adapter) and
 `kabi_data_xdp.rs` (XDP); smokes in `kabi_data_tests.rs` (`modules/kabi`).
@@ -1010,6 +1019,7 @@ narf_txq_create(ring_len, max_frame_descs) -> u64                          NetIf
 narf_txq_op(txq, op, a, b) -> i64                                          NetIface
 narf_txq_release(txq) -> i32                                               NetIface
 narf_txpool_create(buf_len, cap) -> u64                                    DmaBuffer
+narf_txpool_create_for(dev, buf_len, cap) -> u64                           DmaBuffer
 narf_txpool_op(pool, op, arg) -> i64                                       DmaBuffer
 narf_txpool_release(pool) -> i32                                           DmaBuffer
 narf_txf_free(dev, frame) -> i32                                           NetIface

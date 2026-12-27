@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Private PCI adapter transferred from the retained calibrated AR9285 owner.
 use super::{
@@ -1659,15 +1660,10 @@ impl Port for Native {
             source.check()?;
         }
         self.access(active, || {
-            if narf_io::iommu::mode() == narf_io::iommu::IommuMode::PerDomain {
-                return Err(Error::Access);
-            }
-            narf_io::alloc_coherent_masked(
-                bytes,
-                narf_lib::id::DomainId::DRIVER_0,
-                u64::from(u32::MAX),
-            )
-            .map_err(|_| Error::Memory)
+            narf_bus::dma::configure_masked(&self.device, u32::MAX.into())
+                .map_err(|_| Error::Memory)?
+                .alloc_coherent_masked(bytes, narf_lib::id::DomainId::DRIVER_0, u64::from(u32::MAX))
+                .map_err(|_| Error::Memory)
         })
     }
     fn master(&self, enabled: bool) -> Result<(), Error> {

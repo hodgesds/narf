@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! GSP-RM image build — allocate the DMA buffers and lay out the
 //! GSP-RM image, RADIX3 page tables, bootloader, signature, and
@@ -16,9 +17,8 @@
 
 use alloc::vec::Vec;
 
-use narf_io::{alloc_coherent, DmaBuffer};
+use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
-use narf_memory::{alloc_frame, PhysFrame};
 
 use crate::chip::ChipFamily;
 use crate::gsp_elf::{gsp_rm_sections, parse_riscv_desc};
@@ -33,7 +33,7 @@ const GSP_PAGE: usize = 4096;
 /// it frees the firmware backing out from under a running GSP, so the
 /// driver keeps it alive as long as the card is bound.
 pub struct GspImage {
-    _elf_frames: Vec<PhysFrame>,
+    _elf_frames: Vec<DmaBuffer>,
     _lvl0: DmaBuffer,
     _lvl1: DmaBuffer,
     _lvl2: DmaBuffer,
@@ -85,6 +85,7 @@ pub enum ImageError {
 /// formula (chip-specific; supplied by the caller).
 #[allow(clippy::too_many_arguments)]
 pub fn build_gsp_image(
+    dma: &DmaDevice,
     gsp_rm: &[u8],
     bootloader: &[u8],
     booter_load: &[u8],
@@ -109,26 +110,27 @@ pub fn build_gsp_image(
     let mut elf_frames = Vec::new();
     let mut elf_phys = Vec::new();
     for i in 0..n_pages {
-        let frame = alloc_frame().map_err(|_| ImageError::Alloc)?;
-        let pa = frame.start_address();
+        let mut frame = dma
+            .alloc_coherent(GSP_PAGE, DomainId::DRIVER_0)
+            .map_err(|_| ImageError::Alloc)?;
         let off = i * GSP_PAGE;
         let end = (off + GSP_PAGE).min(elf_size);
-        // SAFETY: a freshly allocated frame we exclusively own; the
-        // page is identity-mapped in the kernel direct map.
-        unsafe {
-            let dst = pa.kernel_mut_ptr::<u8>();
-            core::ptr::write_bytes(dst, 0, GSP_PAGE);
-            core::ptr::copy_nonoverlapping(elf.as_ptr().add(off), dst, end - off);
-        }
-        elf_phys.push(pa.raw());
+        frame.as_mut_slice()[..end - off].copy_from_slice(&elf[off..end]);
+        elf_phys.push(frame.dma_addr().raw());
         elf_frames.push(frame);
     }
 
     // 2. RADIX3 tables (lvl0 → lvl1 → lvl2 → image pages).
     let lvl2_bytes = radix3_lvl2_bytes(elf_size as u64) as usize;
-    let lvl2 = alloc_coherent(lvl2_bytes, DomainId::DRIVER_0).map_err(|_| ImageError::Alloc)?;
-    let lvl1 = alloc_coherent(GSP_PAGE, DomainId::DRIVER_0).map_err(|_| ImageError::Alloc)?;
-    let lvl0 = alloc_coherent(GSP_PAGE, DomainId::DRIVER_0).map_err(|_| ImageError::Alloc)?;
+    let lvl2 = dma
+        .alloc_coherent(lvl2_bytes, DomainId::DRIVER_0)
+        .map_err(|_| ImageError::Alloc)?;
+    let lvl1 = dma
+        .alloc_coherent(GSP_PAGE, DomainId::DRIVER_0)
+        .map_err(|_| ImageError::Alloc)?;
+    let lvl0 = dma
+        .alloc_coherent(GSP_PAGE, DomainId::DRIVER_0)
+        .map_err(|_| ImageError::Alloc)?;
     let lvl2_dma = lvl2.dma_addr().raw();
     let lvl2_page_phys: Vec<u64> = (0..lvl2_bytes / GSP_PAGE)
         .map(|i| lvl2_dma + (i * GSP_PAGE) as u64)
@@ -156,14 +158,16 @@ pub fn build_gsp_image(
     let bl_src = bootloader
         .get(riscv.ucode_start..riscv.ucode_start + riscv.ucode_len)
         .ok_or(ImageError::BadBootloader)?;
-    let mut bootloader_buf =
-        alloc_coherent(riscv.ucode_len, DomainId::DRIVER_0).map_err(|_| ImageError::Alloc)?;
+    let mut bootloader_buf = dma
+        .alloc_coherent(riscv.ucode_len, DomainId::DRIVER_0)
+        .map_err(|_| ImageError::Alloc)?;
     bootloader_buf.as_mut_slice()[..riscv.ucode_len].copy_from_slice(bl_src);
 
     // 4. Signature.
     let sig = sections.signatures;
-    let mut sig_buf =
-        alloc_coherent(sig.len(), DomainId::DRIVER_0).map_err(|_| ImageError::Alloc)?;
+    let mut sig_buf = dma
+        .alloc_coherent(sig.len(), DomainId::DRIVER_0)
+        .map_err(|_| ImageError::Alloc)?;
     sig_buf.as_mut_slice()[..sig.len()].copy_from_slice(sig);
 
     // 5. FB layout + GspFwWprMeta.
@@ -185,8 +189,9 @@ pub fn build_gsp_image(
         sig_buf.dma_addr().raw(),
         sig.len() as u64,
     );
-    let mut wpr_meta =
-        alloc_coherent(WPR_META_SIZE, DomainId::DRIVER_0).map_err(|_| ImageError::Alloc)?;
+    let mut wpr_meta = dma
+        .alloc_coherent(WPR_META_SIZE, DomainId::DRIVER_0)
+        .map_err(|_| ImageError::Alloc)?;
     wpr_meta.as_mut_slice()[..WPR_META_SIZE].copy_from_slice(&meta.to_bytes());
     let wpr_meta_phys = wpr_meta.dma_addr().raw();
 

@@ -24,6 +24,161 @@ use crate::{
 static MODEL: ModelIommu = ModelIommu::new(PageTableFormat::AmdV1);
 static MODEL_VTD: ModelIommu = ModelIommu::new(PageTableFormat::VtdSecondStage);
 
+fn perdomain_staging_maps_per_requester_and_retains_backing() -> TestResult {
+    with_model(&MODEL, || {
+        use alloc::sync::Arc;
+        let staging = Arc::new(
+            crate::alloc_staging(4096, DomainId::DRIVER_0)
+                .map_err(|_| "frame allocator unavailable")?,
+        );
+        // CPU-only allocation remains usable while unscoped DMA is refused.
+        if !matches!(
+            alloc_coherent(4096, DomainId::DRIVER_0),
+            Err(IoError::NotMapped)
+        ) {
+            return Err("unscoped DMA accepted under translation");
+        }
+        // SAFETY: this fresh unpublished staging page is exclusively held.
+        unsafe {
+            staging.cpu_mut_ptr::<u64>().write_volatile(0x4e415246);
+        }
+        let phys = staging.phys_addr();
+        let first = iommu::default_domain(Bdf::new(0x76, 0, 0)).map_err(|_| "first domain")?;
+        let second = iommu::default_domain(Bdf::new(0x75, 0, 0)).map_err(|_| "second domain")?;
+        let a = DmaDevice::coherent()
+            .with_iommu_domain(first.clone())
+            .map_buffer(staging.clone())
+            .map_err(|_| "first map")?;
+        let b = DmaDevice::coherent()
+            .with_iommu_domain(second.clone())
+            .map_buffer(staging.clone())
+            .map_err(|_| "second map")?;
+        let ia = a.dma_addr(0).ok_or("first address")?;
+        let ib = b.dma_addr(0).ok_or("second address")?;
+        if ia == phys.raw()
+            || ib == phys.raw()
+            || first.translate(ia) != Some((phys.raw(), IommuPerms::READ_WRITE))
+            || second.translate(ib) != Some((phys.raw(), IommuPerms::READ_WRITE))
+        {
+            return Err("requester view did not translate staging RAM");
+        }
+        let backing = Arc::downgrade(&staging);
+        drop(staging);
+        drop(a);
+        if first.mapping_count() != 0 || second.mapping_count() != 1 || backing.upgrade().is_none()
+        {
+            return Err("first completion released the second request's backing");
+        }
+        drop(b);
+        if second.mapping_count() != 0 || backing.upgrade().is_some() {
+            return Err("final completion did not release staging RAM");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "io/iommu/perdomain",
+    perdomain_staging_maps_per_requester_and_retains_backing
+);
+
+fn perdomain_failed_sg_invalidation_pins_backing() -> TestResult {
+    with_model(&MODEL, || {
+        use alloc::{boxed::Box, sync::Arc, vec};
+        let staging = Arc::new(
+            crate::alloc_staging(4096, DomainId::DRIVER_0)
+                .map_err(|_| "frame allocator unavailable")?,
+        );
+        let retained = Arc::downgrade(&staging);
+        let domain = iommu::default_domain(Bdf::new(0x74, 0, 0)).map_err(|_| "domain")?;
+        let mut pages =
+            crate::sg::PageList::new(vec![staging.phys_addr()], 4096, DomainId::DRIVER_0)
+                .map_err(|_| "list")?
+                .with_owner(Box::new(staging));
+        DmaDevice::coherent()
+            .with_iommu_domain(domain.clone())
+            .map_sg(&mut pages)
+            .map_err(|_| "map")?;
+        MODEL.set_fail_flush(true);
+        drop(pages);
+        MODEL.set_fail_flush(false);
+        if retained.upgrade().is_none() || domain.quarantined_pages() != 1 {
+            return Err("failed invalidation recycled backing or IOVA");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "io/iommu/perdomain",
+    perdomain_failed_sg_invalidation_pins_backing
+);
+
+fn perdomain_first_page_map_timeout_pins_backing() -> TestResult {
+    with_model(&MODEL, || {
+        use alloc::sync::Arc;
+        let staging = Arc::new(
+            crate::alloc_staging(4096, DomainId::DRIVER_0)
+                .map_err(|_| "frame allocator unavailable")?,
+        );
+        let retained = Arc::downgrade(&staging);
+        let domain = iommu::default_domain(Bdf::new(0x77, 0, 0)).map_err(|_| "domain")?;
+        MODEL.set_fail_sync_map(true);
+        let result = DmaDevice::coherent()
+            .with_iommu_domain(domain.clone())
+            .map_buffer(staging);
+        MODEL.set_fail_sync_map(false);
+        if !matches!(result, Err(IoError::Timeout))
+            || retained.upgrade().is_none()
+            || domain.quarantined_pages() != 1
+        {
+            return Err("first-page map timeout released backing or IOVA");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "io/iommu/perdomain",
+    perdomain_first_page_map_timeout_pins_backing
+);
+
+fn perdomain_partial_unmap_does_not_retry_reused_iova() -> TestResult {
+    with_model(&MODEL, || {
+        use alloc::sync::Arc;
+        let staging = Arc::new(
+            crate::alloc_staging(8192, DomainId::DRIVER_0)
+                .map_err(|_| "frame allocator unavailable")?,
+        );
+        let retained = Arc::downgrade(&staging);
+        let domain = iommu::default_domain(Bdf::new(0x73, 0, 0)).map_err(|_| "domain")?;
+        let dma = DmaDevice::coherent().with_iommu_domain(domain.clone());
+        let mut pages = Arc::try_unwrap(dma.map_buffer(staging).map_err(|_| "map")?)
+            .map_err(|_| "view unexpectedly shared")?;
+        let released_iova = pages.dma_addr(0).ok_or("first IOVA")?;
+        MODEL.set_fail_flush_on_call(Some(2));
+        if pages.unmap().is_ok() || pages.dma_addr(0).is_some() || pages.is_mapped() {
+            return Err("partial teardown stayed publishable");
+        }
+        MODEL.set_fail_flush_on_call(None);
+        let replacement = dma
+            .alloc_coherent(4096, DomainId::DRIVER_0)
+            .map_err(|_| "replacement allocation")?;
+        if replacement.dma_addr().raw() != released_iova {
+            return Err("fixture did not reuse the successfully released IOVA");
+        }
+        drop(pages);
+        if retained.upgrade().is_none()
+            || domain.translate(released_iova)
+                != Some((replacement.phys_addr().raw(), IommuPerms::READ_WRITE))
+        {
+            return Err("failed list freed backing or unmapped the IOVA's new owner");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "io/iommu/perdomain",
+    perdomain_partial_unmap_does_not_retry_reused_iova
+);
+
 /// Run `f` in PerDomain mode with `model`, always restoring Disabled mode.
 fn with_model(
     model: &'static ModelIommu,
@@ -93,6 +248,89 @@ fn iova_alloc_exhaustion_and_reserve() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("io/iommu/perdomain", iova_alloc_exhaustion_and_reserve);
+
+#[cfg(feature = "kernel-test")]
+fn iova_page_stream_uses_cached_search() -> TestResult {
+    let mut allocator = IovaAllocator::new(1, 1 << 20);
+    for _ in 0..4096 {
+        if allocator.alloc(1, u64::MAX, true).is_none() {
+            return TestResult::Fail("page stream allocation failed");
+        }
+    }
+    // Count tree-walk steps, not elapsed time: rescanning the occupied prefix
+    // for every GPU page is quadratic regardless of CPU or clock calibration.
+    if allocator.search_steps() > 8192 {
+        return TestResult::Fail("page stream rescanned the occupied IOVA prefix");
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!("io/iommu/perdomain", iova_page_stream_uses_cached_search);
+
+#[cfg(feature = "kernel-test")]
+fn iova_exhausted_low_window_is_cached_until_free() -> TestResult {
+    let mut allocator = IovaAllocator::new(1, 1 << 22);
+    for _ in 0..15 {
+        if allocator.alloc(1, 15, true).is_none() {
+            return TestResult::Fail("low window filled early");
+        }
+    }
+    if allocator.alloc(1, 15, true).is_some() {
+        return TestResult::Fail("low window did not fill");
+    }
+    let steps = allocator.search_steps();
+    for _ in 0..256 {
+        if allocator.alloc(1, 15, true).is_some() {
+            return TestResult::Fail("PCI-style low-then-wide allocation failed");
+        }
+        let Some(wide) = allocator.alloc(1, u64::MAX, true) else {
+            return TestResult::Fail("wider allocation failed");
+        };
+        if allocator.free(wide) != Some(1) {
+            return TestResult::Fail("wider free failed");
+        }
+    }
+    if allocator.search_steps() - steps > 512 {
+        return TestResult::Fail("each wider allocation rescanned an exhausted low window");
+    }
+    allocator.quarantine(7);
+    if allocator.alloc(1, 15, true).is_some() {
+        return TestResult::Fail("quarantine made an IOVA reusable");
+    }
+    if allocator.free(8) != Some(1) || allocator.alloc(1, 15, true) != Some(8) {
+        return TestResult::Fail("completed free did not invalidate the failed search");
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!(
+    "io/iommu/perdomain",
+    iova_exhausted_low_window_is_cached_until_free
+);
+
+#[cfg(feature = "kernel-test")]
+fn iova_retries_upper_gaps_and_distinguishes_alignment() -> TestResult {
+    let mut allocator = IovaAllocator::new(1, 9);
+    if allocator.alloc(3, 8, true) != Some(4)
+        || allocator.alloc(3, 8, false) != Some(1)
+        || allocator.alloc(2, 8, true).is_some()
+        || allocator.alloc(2, 8, false) != Some(7)
+    {
+        return TestResult::Fail("cursor or failed aligned search hid a usable upper gap");
+    }
+    if allocator.alloc_fixed(3, 1) || allocator.alloc_fixed(6, 2) {
+        return TestResult::Fail("fixed allocation overlaps a live range");
+    }
+    if allocator.free(4) != Some(3) || !allocator.alloc_fixed(4, 3) {
+        return TestResult::Fail("fixed allocation could not reuse a completed free");
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!(
+    "io/iommu/perdomain",
+    iova_retries_upper_gaps_and_distinguishes_alignment
+);
 
 fn pte_encodings_match_linux_generic_pt() -> TestResult {
     let amd = PageTableFormat::AmdV1;

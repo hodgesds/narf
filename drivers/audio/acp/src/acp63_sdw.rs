@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! AMD ACP 6.3 SoundWire binding: the ACP's SDW manager instances,
 //! bound for the SoundWire configurations of 1022:15e2 rev 0x63 that
@@ -354,6 +355,10 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         return Err(ProbeError::NotForThisDriver);
     }
     crate::native_pci::power_on(&device, &cap)?;
+    narf_bus::pci::prepare_memory_probe(&cap, &device)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let dma =
+        narf_bus::dma::configure_masked(&device, u64::MAX).map_err(|_| ProbeError::BadDevice)?;
     narf_bus::pci::set_command(
         &cap,
         &device,
@@ -384,7 +389,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         return Err(ProbeError::NotForThisDriver);
     }
     let bq_params = crate::native_firmware::rt1316_bq_params(&device);
-    let cards = compose_cards(mmio, &bq_params)?;
+    let cards = compose_cards(mmio, &bq_params, &dma)?;
     *BOUND.lock() = Some(register_cards(cards, device.addr));
     narf_drivers::record_bound(narf_drivers::BoundDriver {
         name: "acp63-sdw".into(),
@@ -407,6 +412,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
 fn compose_cards(
     mmio: MmioRegion,
     bq_params: &[u8],
+    dma: &narf_io::DmaDevice,
 ) -> Result<Vec<Arc<CodecCard<AcpSdwTransport>>>, narf_bus::ProbeError> {
     use narf_bus::ProbeError;
     if mmio.len < regs::MANAGER_OFFSET + regs::SW_ERROR_INTR_MASK + 4
@@ -473,7 +479,11 @@ fn compose_cards(
         // bind it engine-less (payload reports BadState, as generic
         // transports do) rather than failing the whole manager.
         if pair < 3 {
-            card.set_payload_engine(Arc::new(AcpSdwDmaFactory::new(mmio, pair as u8)));
+            card.set_payload_engine(Arc::new(AcpSdwDmaFactory::new(
+                mmio,
+                pair as u8,
+                dma.clone(),
+            )));
         }
         cards.push(Arc::new(card));
     }
@@ -710,8 +720,10 @@ pub(crate) fn bind_composed(
     if BOUND.lock().is_some() {
         return Err(ProbeError::NotForThisDriver);
     }
+    let dma =
+        narf_bus::dma::configure_masked(device, u64::MAX).map_err(|_| ProbeError::BadDevice)?;
     let bq_params = crate::native_firmware::rt1316_bq_params(device);
-    let cards = compose_cards(mmio, &bq_params)?;
+    let cards = compose_cards(mmio, &bq_params, &dma)?;
     let addr = device.addr;
     *BOUND.lock() = Some(register_cards(cards, addr));
     narf_drivers::record_bound(narf_drivers::BoundDriver {
@@ -1043,7 +1055,7 @@ mod tests {
         fixture.model.write(POWER_STATUS, 0);
         fixture.model.write(CONTROL, 1);
         fixture.model.write(PIN_CONFIG, 4);
-        let cards = match compose_cards(fixture.model.mmio, &[]) {
+        let cards = match compose_cards(fixture.model.mmio, &[], &narf_io::DmaDevice::coherent()) {
             Ok(cards) => cards,
             Err(_) => return TestResult::Fail("composed bind failed with answering codec"),
         };
@@ -1090,7 +1102,7 @@ mod tests {
         fixture.model.write(POWER_STATUS, 0);
         fixture.model.write(CONTROL, 1);
         fixture.model.write(PIN_CONFIG, 4);
-        let cards = match compose_cards(fixture.model.mmio, &[]) {
+        let cards = match compose_cards(fixture.model.mmio, &[], &narf_io::DmaDevice::coherent()) {
             Ok(cards) => cards,
             Err(_) => return TestResult::Fail("composed bind failed with answering codec"),
         };
@@ -1126,7 +1138,7 @@ mod tests {
     fn composed_bind_empty_bus_fails_closed() -> TestResult {
         let fixture = Fixture::new(false, false);
         if !matches!(
-            compose_cards(fixture.model.mmio, &[]),
+            compose_cards(fixture.model.mmio, &[], &narf_io::DmaDevice::coherent()),
             Err(narf_bus::ProbeError::NotForThisDriver)
         ) {
             return TestResult::Fail("empty bus must decline composed bind");
@@ -1142,7 +1154,7 @@ mod tests {
     fn composed_bind_stuck_manager_fails_closed() -> TestResult {
         let fixture = Fixture::new(true, true);
         if !matches!(
-            compose_cards(fixture.model.mmio, &[]),
+            compose_cards(fixture.model.mmio, &[], &narf_io::DmaDevice::coherent()),
             Err(narf_bus::ProbeError::BadDevice)
         ) {
             return TestResult::Fail("stuck manager must fail composed bind");

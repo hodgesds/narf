@@ -15,6 +15,7 @@
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/ethernet/broadcom/tg3.h
 //   Original authors: David S. Miller, Jeff Garzik, Sun Microsystems Inc, Broadcom Corporation, Broadcom Limited
 // Modified for NARF. Attribution updated 2026-12-04.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Broadcom Tigon3 (`tg3`) Gigabit Ethernet driver — BCM57xx family.
 //!
@@ -1021,6 +1022,9 @@ impl Tg3Nic {
         device: &BusDevice,
         _cap: &Cap<BusDeviceCap, Write>,
     ) -> Result<Arc<Self>, NicError> {
+        let dma_device =
+            narf_bus::dma::configure_masked(device, u64::MAX).map_err(|_| NicError::NoMemory)?;
+
         // BCM57xx places its register block on BAR0 (memory-type, 64
         // bit on PCIe parts, 32 bit on legacy PCI-X parts). Linux's
         // `tg3_init_one` calls `pci_iomap(pdev, BAR_0, ...)` first
@@ -1119,22 +1123,28 @@ impl Tg3Nic {
         // chip has 4 ring types (RX std, RX jumbo, RX RCB, TX); Stage
         // 2 only programs RX std + TX which covers every Ethernet-
         // frame-sized transfer.
-        let tx_ring =
-            alloc_coherent(TX_RING_BYTES, DomainId::DRIVER_0).map_err(|_| NicError::NoMemory)?;
-        let rx_ring = alloc_coherent(RX_STD_RING_BYTES, DomainId::DRIVER_0)
+        let tx_ring = dma_device
+            .alloc_coherent(TX_RING_BYTES, DomainId::DRIVER_0)
+            .map_err(|_| NicError::NoMemory)?;
+        let rx_ring = dma_device
+            .alloc_coherent(RX_STD_RING_BYTES, DomainId::DRIVER_0)
             .map_err(|_| NicError::NoMemory)?;
 
         let mut tx_pool: alloc::vec::Vec<DmaBuffer> = alloc::vec::Vec::with_capacity(TX_RING_LEN);
         for _ in 0..TX_RING_LEN {
             tx_pool.push(
-                alloc_coherent(RX_BUF_LEN, DomainId::DRIVER_0).map_err(|_| NicError::NoMemory)?,
+                dma_device
+                    .alloc_coherent(RX_BUF_LEN, DomainId::DRIVER_0)
+                    .map_err(|_| NicError::NoMemory)?,
             );
         }
         let mut rx_pool: alloc::vec::Vec<DmaBuffer> =
             alloc::vec::Vec::with_capacity(RX_STD_RING_LEN);
         for _ in 0..RX_STD_RING_LEN {
             rx_pool.push(
-                alloc_coherent(RX_BUF_LEN, DomainId::DRIVER_0).map_err(|_| NicError::NoMemory)?,
+                dma_device
+                    .alloc_coherent(RX_BUF_LEN, DomainId::DRIVER_0)
+                    .map_err(|_| NicError::NoMemory)?,
             );
         }
 
@@ -1189,7 +1199,8 @@ impl Tg3Nic {
         // (`tg3_init_hw`, tg3.c:9746-9748); the chip DMAs the TX
         // consumer index there. Zero it so a pre-first-update read
         // reports consumer 0, not garbage.
-        let status_block = alloc_coherent(TG3_HW_STATUS_SIZE, DomainId::DRIVER_0)
+        let status_block = dma_device
+            .alloc_coherent(TG3_HW_STATUS_SIZE, DomainId::DRIVER_0)
             .map_err(|_| NicError::NoMemory)?;
         // SAFETY: status block is a TG3_HW_STATUS_SIZE coherent
         // buffer; the byte writes stay in bounds.
@@ -1871,6 +1882,12 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // rings + frame buffers, and we map BAR0 as MMIO. Leave INTx
     // open here — Stage 2 flips INTX_DISABLE on once MSI/MSI-X is
     // brought up.
+    // Attach the requester before permitting PCI DMA; constructors
+    // retain this same domain for initial rings and later refills.
+    narf_bus::pci::prepare_memory_probe(&cap, &device)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    narf_bus::dma::configure_masked(&device, u64::MAX)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     narf_bus::pci::set_command(
         &cap,
         &device,
@@ -2003,7 +2020,7 @@ async fn tg3_rx_pump(device: Arc<Tg3Nic>, mut rx_prod: Producer<Frame, RX_RING_N
         }
         if let Some(pkt) = received {
             let dma_buf =
-                alloc_coherent(pkt.len(), DomainId::DRIVER_0).expect("Frame alloc failed");
+                narf_io::alloc_staging(pkt.len(), DomainId::DRIVER_0).expect("Frame alloc failed");
             let mut frame = Frame::new(dma_buf, pkt.len() as u32);
             frame.payload_mut().copy_from_slice(&pkt);
             // RX fan-out (issue #784), e1000's `dispatch_rx_frame`

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Shared netdev publication for the PCIe NIC families (issues #784 /
 //! #791 — peripherals audit gaps G-1 / G-8).
@@ -395,7 +396,7 @@ pub fn dispatch_rx(
 /// Capture the DMA packet before a native XDP program rewrites it.
 pub fn mirror_rx(frame: &Frame, mirror_attached: bool, mirror: impl FnOnce(Frame)) {
     if mirror_attached {
-        if let Ok(dma_buf) = narf_io::alloc_coherent(frame.len() as usize, DomainId::DRIVER_0) {
+        if let Ok(dma_buf) = narf_io::alloc_staging(frame.len() as usize, DomainId::DRIVER_0) {
             let mut copy = Frame::with_offset_on_queue(dma_buf, 0, frame.len(), frame.queue());
             copy.payload_mut().copy_from_slice(frame.payload());
             copy.set_rx_meta(frame.rx_meta());

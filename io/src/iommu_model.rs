@@ -14,7 +14,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -52,6 +52,9 @@ pub enum ModelEvent {
 pub struct ModelIommu {
     format: PageTableFormat,
     fail_flush: AtomicBool,
+    fail_sync_map: AtomicBool,
+    fail_flush_call: AtomicUsize,
+    flush_calls: AtomicUsize,
     fail_detach: AtomicBool,
     fail_block: AtomicBool,
     events: IrqSafeSpinLock<Vec<ModelEvent>>,
@@ -63,6 +66,9 @@ impl ModelIommu {
         Self {
             format,
             fail_flush: AtomicBool::new(false),
+            fail_sync_map: AtomicBool::new(false),
+            fail_flush_call: AtomicUsize::new(0),
+            flush_calls: AtomicUsize::new(0),
             fail_detach: AtomicBool::new(false),
             fail_block: AtomicBool::new(false),
             events: IrqSafeSpinLock::new(Vec::new()),
@@ -73,6 +79,19 @@ impl ModelIommu {
     /// Make every following `flush_iotlb` fail (invalidation timeout).
     pub fn set_fail_flush(&self, fail: bool) {
         self.fail_flush.store(fail, Ordering::SeqCst);
+    }
+
+    /// Time out map publication and its rollback invalidation.
+    pub fn set_fail_sync_map(&self, fail: bool) {
+        self.fail_sync_map.store(fail, Ordering::SeqCst);
+    }
+
+    /// Fail exactly the selected following flush (one-based), for partial
+    /// teardown fixtures. `None` disables this fault and resets the counter.
+    pub fn set_fail_flush_on_call(&self, call: Option<usize>) {
+        self.flush_calls.store(0, Ordering::SeqCst);
+        self.fail_flush_call
+            .store(call.unwrap_or(0), Ordering::SeqCst);
     }
 
     /// Make every following `detach` fail (blocking-entry invalidation
@@ -102,6 +121,8 @@ impl ModelIommu {
         self.events.lock().clear();
         self.roots.lock().clear();
         self.fail_flush.store(false, Ordering::SeqCst);
+        self.fail_sync_map.store(false, Ordering::SeqCst);
+        self.set_fail_flush_on_call(None);
         self.fail_detach.store(false, Ordering::SeqCst);
     }
 
@@ -154,6 +175,14 @@ impl IommuHw for ModelIommu {
         Ok(())
     }
 
+    fn sync_map(&self, _: u16, _: u64, _: u64) -> Result<(), IoError> {
+        if self.fail_sync_map.load(Ordering::SeqCst) {
+            Err(IoError::Timeout)
+        } else {
+            Ok(())
+        }
+    }
+
     fn flush_iotlb(&self, domain_id: u16, iova: u64, len: u64) -> Result<(), IoError> {
         let root = self
             .roots
@@ -165,7 +194,11 @@ impl IommuHw for ModelIommu {
             (0..len.div_ceil(4096))
                 .all(|i| iommu::walk(self.format, root, iova + (i << 12)).is_none())
         });
-        let ok = !self.fail_flush.load(Ordering::SeqCst);
+        let call = self.flush_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let map_timeout = self.fail_sync_map.load(Ordering::SeqCst);
+        let ok = !map_timeout
+            && !self.fail_flush.load(Ordering::SeqCst)
+            && self.fail_flush_call.load(Ordering::SeqCst) != call;
         self.events.lock().push(ModelEvent::Flush {
             domain_id,
             iova,
@@ -175,6 +208,8 @@ impl IommuHw for ModelIommu {
         });
         if ok {
             Ok(())
+        } else if map_timeout {
+            Err(IoError::Timeout)
         } else {
             Err(IoError::NotMapped)
         }

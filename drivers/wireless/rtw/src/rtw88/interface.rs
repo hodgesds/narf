@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Per-function RTL8821CE/RTL8822CE shells and retained owners for control and packet
 //! progress. Synchronous stack drains never wait for another executor task.
@@ -690,7 +691,7 @@ impl<I: Io + 'static> Device<I> {
             return Err(());
         }
         let result = self.admission.run(|| {
-            let memory = narf_io::alloc_coherent(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
+            let memory = narf_io::alloc_staging(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
                 .map_err(|_| super::firmware_transport::Error::Memory)?;
             let mut frame = Frame::new(memory, bytes.len() as u32);
             frame.payload_mut().copy_from_slice(bytes);
@@ -866,7 +867,7 @@ impl<I: Io + 'static> Device<I> {
             self.admission.run(|| {
                 for bytes in &frames {
                     if let Ok(memory) =
-                        narf_io::alloc_coherent(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
+                        narf_io::alloc_staging(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
                     {
                         let mut frame = Frame::new(memory, bytes.len() as u32);
                         frame.payload_mut().copy_from_slice(bytes);

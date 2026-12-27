@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+// Modified 2026-12-26: separate Intel CPU backing from requester DMA addresses.
 
 //! Owned GuC bootstrap for Meteor/Arrow Lake, DG2 and BMG.
 //!
@@ -414,10 +415,10 @@ impl<M: MmioWindow, A: BootAllocator> core::fmt::Debug for GuCBoot<M, A> {
 /// `base_dpa` from its first page (`guc_um_init_params`), only page
 /// alignment is required, not ring-size alignment.
 fn um_dpa(backing: &impl GpuBacking) -> Option<u64> {
-    let base = backing.host_frame(0)?;
+    let base = backing.device_frame(0)?;
     let ring_pages = UM_QUEUE_BYTES / PAGE;
     (0..UM_QUEUES * ring_pages)
-        .all(|page| backing.host_frame(page) == Some(base + u64::from(page) * u64::from(PAGE)))
+        .all(|page| backing.device_frame(page) == Some(base + u64::from(page) * u64::from(PAGE)))
         .then_some(base)
 }
 
@@ -2087,6 +2088,10 @@ mod tests {
             // The model arena is one contiguous run from 0x2000_0000.
             (page < self.size_pages()).then(|| u64::from(self.base) + u64::from(page) * 4096)
         }
+        fn device_frame(&self, page: u32) -> Option<u64> {
+            // Explicit identity mapping in this register/byte-vector model.
+            self.host_frame(page)
+        }
     }
     #[derive(Clone)]
     struct Arena(Rc<RefCell<Device>>);
@@ -2437,6 +2442,41 @@ mod tests {
     kernel_test_in!(
         "drivers/gpu/intel_gpu_gen12",
         smoke_gen12_media_ads_rejects_state_alias_before_any_header_write
+    );
+
+    fn smoke_um_queue_uses_device_addresses_and_checks_device_contiguity() -> TestResult {
+        struct SplitView {
+            gap: bool,
+        }
+        impl GpuBacking for SplitView {
+            fn ggtt_offset(&self) -> u32 {
+                0x10000000
+            }
+            fn size_pages(&self) -> u32 {
+                UM_PAGES
+            }
+            fn read32(&self, _: u64) -> u32 {
+                0
+            }
+            fn write32(&self, _: u64, _: u32) {}
+            fn host_frame(&self, page: u32) -> Option<u64> {
+                (page < UM_PAGES).then_some(0x100000000 + u64::from(page) * 4096)
+            }
+            fn device_frame(&self, page: u32) -> Option<u64> {
+                (page < UM_PAGES).then_some(
+                    0x20000000
+                        + u64::from(page) * 4096
+                        + if self.gap && page > 0 { 4096 } else { 0 },
+                )
+            }
+        }
+        assert_eq!(um_dpa(&SplitView { gap: false }), Some(0x20000000));
+        assert_eq!(um_dpa(&SplitView { gap: true }), None);
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/intel/dma",
+        smoke_um_queue_uses_device_addresses_and_checks_device_contiguity
     );
 
     fn smoke_um_init_params_wire_layout() -> TestResult {

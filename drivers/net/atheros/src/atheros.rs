@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Atheros AR81xx (atl1c) Gigabit Ethernet driver.
 //!
@@ -53,8 +54,8 @@ use core::sync::atomic::{compiler_fence, AtomicBool, Ordering};
 
 use alloc::sync::Arc;
 use narf_driver_runtime::{
-    alloc_coherent, map_bar, BusDevice, BusDeviceCap, Cap, DmaBuffer, DomainId,
-    Lock as IrqSafeSpinLock, MmioRegion, Write,
+    map_bar, BusDevice, BusDeviceCap, Cap, DmaBuffer, DomainId, Lock as IrqSafeSpinLock,
+    MmioRegion, Write,
 };
 use narf_ipc::{channel, Consumer, Producer};
 use narf_net::{Frame, RX_RING_N, TX_RING_N};
@@ -537,6 +538,9 @@ impl AtlNic {
         device: &BusDevice,
         cap: &Cap<BusDeviceCap, Write>,
     ) -> Result<Arc<Self>, NicError> {
+        let dma_device =
+            narf_bus::dma::configure_masked(device, u64::MAX).map_err(|_| NicError::NoMemory)?;
+
         // BAR0 carries the operational register block.
         // SAFETY: caller-asserted exclusive ownership.
         let mmio = unsafe { map_bar(device, 0) }.map_err(|_| NicError::BarMapFailed)?;
@@ -590,22 +594,30 @@ impl AtlNic {
         //    zeroed pages — every TPD/RRS descriptor starts host-owned
         //    (OWN=0), which is what we want until we publish work /
         //    until the NIC fills an RRS slot.
-        let tpd_ring =
-            alloc_coherent(TPD_RING_BYTES, DomainId::DRIVER_0).map_err(|_| NicError::NoMemory)?;
-        let rfd_ring =
-            alloc_coherent(RFD_RING_BYTES, DomainId::DRIVER_0).map_err(|_| NicError::NoMemory)?;
-        let rrs_ring =
-            alloc_coherent(RRS_RING_BYTES, DomainId::DRIVER_0).map_err(|_| NicError::NoMemory)?;
+        let tpd_ring = dma_device
+            .alloc_coherent(TPD_RING_BYTES, DomainId::DRIVER_0)
+            .map_err(|_| NicError::NoMemory)?;
+        let rfd_ring = dma_device
+            .alloc_coherent(RFD_RING_BYTES, DomainId::DRIVER_0)
+            .map_err(|_| NicError::NoMemory)?;
+        let rrs_ring = dma_device
+            .alloc_coherent(RRS_RING_BYTES, DomainId::DRIVER_0)
+            .map_err(|_| NicError::NoMemory)?;
 
         let mut tpd_pool: alloc::vec::Vec<DmaBuffer> = alloc::vec::Vec::with_capacity(TPD_RING_LEN);
         for _ in 0..TPD_RING_LEN {
-            tpd_pool
-                .push(alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| NicError::NoMemory)?);
+            tpd_pool.push(
+                dma_device
+                    .alloc_coherent(4096, DomainId::DRIVER_0)
+                    .map_err(|_| NicError::NoMemory)?,
+            );
         }
         let mut rfd_pool: alloc::vec::Vec<DmaBuffer> = alloc::vec::Vec::with_capacity(RFD_RING_LEN);
         for _ in 0..RFD_RING_LEN {
             rfd_pool.push(
-                alloc_coherent(RX_BUF_LEN, DomainId::DRIVER_0).map_err(|_| NicError::NoMemory)?,
+                dma_device
+                    .alloc_coherent(RX_BUF_LEN, DomainId::DRIVER_0)
+                    .map_err(|_| NicError::NoMemory)?,
             );
         }
 
@@ -625,7 +637,9 @@ impl AtlNic {
             // SAFETY: Valid MMIO bounds or trusted driver environment
             unsafe {
                 core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(rfd_phys + (i * 8) as u64).kernel_mut_ptr::<Rfd>(),
+                    (rfd_ring).cpu_mut_ptr_at::<Rfd>(
+                        (rfd_phys + (i * 8) as u64) - (rfd_ring).dma_addr().raw(),
+                    ),
                     d,
                 );
             }
@@ -754,7 +768,9 @@ impl AtlNic {
 
         // SAFETY: identity-mapped DMA ring; slot < TPD_RING_LEN.
         let cur = unsafe {
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(desc_addr).kernel_ptr::<u32>())
+            core::ptr::read_volatile(
+                (self.tpd_ring).cpu_ptr_at::<u32>((desc_addr) - (self.tpd_ring).dma_addr().raw()),
+            )
         };
         if cur & TPD_OWN != 0 {
             return Err(NicError::TxRingFull);
@@ -772,15 +788,18 @@ impl AtlNic {
         // SAFETY: identity-mapped DMA ring.
         unsafe {
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(desc_addr + 4).kernel_mut_ptr::<u32>(),
+                (self.tpd_ring)
+                    .cpu_mut_ptr_at::<u32>((desc_addr + 4) - (self.tpd_ring).dma_addr().raw()),
                 d.word1,
             );
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(desc_addr + 8).kernel_mut_ptr::<u32>(),
+                (self.tpd_ring)
+                    .cpu_mut_ptr_at::<u32>((desc_addr + 8) - (self.tpd_ring).dma_addr().raw()),
                 d.addr_lo,
             );
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(desc_addr + 12).kernel_mut_ptr::<u32>(),
+                (self.tpd_ring)
+                    .cpu_mut_ptr_at::<u32>((desc_addr + 12) - (self.tpd_ring).dma_addr().raw()),
                 d.addr_hi,
             );
         }
@@ -788,7 +807,8 @@ impl AtlNic {
         // SAFETY: same.
         unsafe {
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(desc_addr).kernel_mut_ptr::<u32>(),
+                (self.tpd_ring)
+                    .cpu_mut_ptr_at::<u32>((desc_addr) - (self.tpd_ring).dma_addr().raw()),
                 d.word0,
             );
         }
@@ -804,7 +824,7 @@ impl AtlNic {
         // Poll for OWN → 0. responsive_spin_until ticks sleep_pumps.
         let owned = narf_scheduler::responsive_spin_until(
             // SAFETY: same.
-            || unsafe { core::ptr::read_volatile(narf_memory::PhysAddr::new(desc_addr).kernel_ptr::<u32>()) } & TPD_OWN == 0,
+            || unsafe { core::ptr::read_volatile((self.tpd_ring).cpu_ptr_at::<u32>((desc_addr) - (self.tpd_ring).dma_addr().raw())) } & TPD_OWN == 0,
             narf_time::Deadline::after_ms(250),
         );
         if !owned {
@@ -827,7 +847,10 @@ impl AtlNic {
 
         // SAFETY: identity-mapped DMA ring.
         let word2 = unsafe {
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(desc_addr + 8).kernel_ptr::<u32>())
+            core::ptr::read_volatile(
+                (self.rrs_ring)
+                    .cpu_ptr_at::<u32>((desc_addr + 8) - (self.rrs_ring).dma_addr().raw()),
+            )
         };
         // NIC writes OWN=1 when it has populated the slot.
         if word2 & RRS_OWN == 0 {
@@ -841,7 +864,8 @@ impl AtlNic {
             // SAFETY: same.
             unsafe {
                 core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(desc_addr + 8).kernel_mut_ptr::<u32>(),
+                    (self.rrs_ring)
+                        .cpu_mut_ptr_at::<u32>((desc_addr + 8) - (self.rrs_ring).dma_addr().raw()),
                     0,
                 );
             }
@@ -867,7 +891,8 @@ impl AtlNic {
         // SAFETY: same.
         unsafe {
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(desc_addr + 8).kernel_mut_ptr::<u32>(),
+                (self.rrs_ring)
+                    .cpu_mut_ptr_at::<u32>((desc_addr + 8) - (self.rrs_ring).dma_addr().raw()),
                 0,
             );
         }
@@ -1281,6 +1306,12 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     }
     // MEM_SPACE + BUS_MASTER are both required — the chip DMAs the
     // descriptor rings + frame buffers and we map BAR0 as MMIO.
+    // Attach the requester before permitting PCI DMA; constructors
+    // retain this same domain for initial rings and later refills.
+    narf_bus::pci::prepare_memory_probe(&cap, &device)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    narf_bus::dma::configure_masked(&device, u64::MAX)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     narf_bus::pci::set_command(
         &cap,
         &device,
@@ -1405,7 +1436,7 @@ async fn atheros_rx_pump(device: Arc<AtlNic>, mut rx_prod: Producer<Frame, RX_RI
         }
         if let Some(pkt) = received {
             let dma_buf =
-                alloc_coherent(pkt.len(), DomainId::DRIVER_0).expect("Frame alloc failed");
+                narf_io::alloc_staging(pkt.len(), DomainId::DRIVER_0).expect("Frame alloc failed");
             let mut frame = Frame::new(dma_buf, pkt.len() as u32);
             frame.payload_mut().copy_from_slice(&pkt);
             // RX fan-out (issue #784), e1000's `dispatch_rx_frame`

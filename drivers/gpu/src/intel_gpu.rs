@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+// Modified 2026-12-26: separate Intel CPU backing from requester DMA addresses.
 
 //! Intel integrated graphics (Gen12 Xe-LP / Xe-LPG) — clean-room driver.
 //!
@@ -59,6 +60,9 @@
 //!   Lane 8, §12.7), and
 //!   GT execution stays gated until the Gen11 lanes land
 //!   (PTE format, execlists, GuC load).
+
+#[path = "intel_gpu_dma.rs"]
+pub(crate) mod dma;
 
 #[path = "intel_gpu_external_stop.rs"]
 pub(crate) mod external_stop;
@@ -883,6 +887,13 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // route.
     let mut nvl_owned = None;
     if let Some(result) = crate::intel_gpu_lt_phy::probe_firmware_primary(platform, &device, &cap) {
+        if !dma::nova_firmware_route_allowed(platform, narf_io::iommu::mode()) {
+            log_probe(
+                "Nova firmware scanout requires retained requester mappings",
+                &device,
+            );
+            return Err(narf_bus::ProbeError::NotForThisDriver);
+        }
         use core::fmt::Write as _;
         let primary = match result {
             Ok(primary) => primary,
@@ -971,6 +982,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     if CONTROLLER.lock().is_some() {
         return Ok(());
     }
+    let dma = dma::configure(&device).map_err(|_| narf_bus::ProbeError::BadDevice)?;
     narf_bus::pci::set_command(
         &cap,
         &device,
@@ -994,6 +1006,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             return Err(narf_bus::ProbeError::BadDevice);
         }
     };
+    dma::install(&device, dev.gtt_mmadr, dma).map_err(|_| narf_bus::ProbeError::BadDevice)?;
     // Stage-0 announce.
     {
         use core::fmt::Write as _;

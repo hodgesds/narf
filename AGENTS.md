@@ -111,6 +111,93 @@ Each links to its owning spec for the full text.
 | 12 | `SeqLock<T: Copy>` bound is load-bearing (torn-state sampling is UB without `Copy`). `SpinLockGuard<'_, T, IrqState>` typestate makes mixed-IRQ-context use a compile error. | `lib/` §3 |
 | 13 | AI-originated TCB PRs include an explicit safety argument in the PR body referencing `security-model/` invariants by `section#Lline`, and file safety items as repo issues (one per finding / subsystem) instead of a committed file. Audit trail is SLSA in-toto + `narf-agent` predicate. | `process/` §6.3, §6.5 |
 
+## Addresses, DMA domains and allocation (load-bearing)
+
+Keep these address spaces separate, even when QEMU happens to give them
+the same numeric value:
+
+| Address | Use | Source |
+|---|---|---|
+| CPU virtual pointer | CPU loads/stores, descriptor initialization and payload copies | `DmaBuffer::cpu_ptr*` / `cpu_mut_ptr*`; mapped MMIO uses `MmioRegion::virt` |
+| Physical frame address | Page tables, CPU mappings and explicitly physical firmware interfaces | `DmaBuffer::phys_addr()` / `PageList::page()` |
+| Device DMA address (IOVA under translation) | Hardware registers, descriptors, PRPs, GPU system PTEs | `DmaBuffer::dma_addr*()` / a device-mapped `PageList::dma_addr()` |
+
+- **Never cast a DMA address into a CPU pointer or pass it through
+  `PhysAddr::new(...).kernel_ptr*()`.** Use the owning buffer's CPU view
+  at the known offset. Firmware `BlobView::phys` is also CPU backing,
+  not a device address; stage or map verified firmware bytes for the target.
+  Hardware-returned addresses must first be checked
+  against that buffer's device-address range. An MMIO BAR's physical
+  address is likewise distinct from its mapped CPU virtual address.
+- **CPU domains and IOMMU domains are different namespaces.**
+  `DomainId::DRIVER_0` labels CPU memory ownership/access; it does not
+  select a PCI requester, an IOMMU domain or a unique driver instance.
+  A DMA domain belongs to the PCI BDF / platform stream ID and its IOMMU
+  group. Several devices in one inseparable group may share it.
+- Across CPU domains, use the subsystem's capability-checked handoff and
+  `Cap::invoke` at access. Domain entry/restoration and any MTE pointer retag
+  still apply; a requester mapping grants no CPU access. An owned private
+  copy may use the recipient's allocation label (`Frame::prepare_dma_in`);
+  never relabel shared backing or cast a pointer to bypass the handoff.
+- During PCI probe, enter D0 and park bus mastering with
+  `pci::prepare_memory_probe`, then create and retain the controller's
+  `DmaDevice` with `bus::dma::configure_masked(device, hardware_mask)`.
+  For a platform DMA master, use `platform_from_dt` with its exact node,
+  or `configure_platform` with the firmware-described stream ID and the
+  platform's coherence/pool contract. Never guess a requester ID. Enable DMA engines
+  only after their mappings and descriptors are ready.
+- Hardware-owned rings, firmware transfer buffers, writeback pages,
+  scratch buffers and packet pools use `dma.alloc_coherent(...)` or
+  its masked variants. `DmaPool::new_for` retains the same device
+  context for later refills. A narrower request may lower the negotiated
+  mask; it must never raise it. The mask constrains the **device address**,
+  so translated DMA may use physical RAM above that mask.
+- Ordinary coherent/staging buffers use physically contiguous buddy pages,
+  rounded to a power-of-two page count; a selected reserved coherent pool
+  supplies its own CPU mapping instead. `buf.len()` is capacity and may
+  exceed the requested byte count: copy into `[..payload.len()]`, and
+  publish the initialized payload length. Fresh allocations are zeroed;
+  explicit unzeroed allocations and recycled pool buffers must be initialized
+  for every byte the CPU or device will read before publication.
+- CPU-only filesystem, software-encryption and network copies use
+  `io::alloc_staging(...)`. This allocates zeroed CPU transfer pages
+  without publishing a physical DMA address. Hardware consumers must
+  map them for their requester before submission. Unscoped coherent
+  allocation, or requesting an unmapped staging buffer's device address,
+  is refused in `IommuMode::PerDomain`; never bypass this with passthrough.
+- **An IOVA is valid only in its owning requester domain.** Passing a
+  buffer or capability across CPU domains does not grant another device
+  DMA access. Use `dma.map_buffer(Arc<DmaBuffer>)` /
+  `dma.map_pages(Arc<PageList>)` for a request-owned mapped view, or copy
+  into the destination device's scoped pool. Do not mutate a shared
+  caller's mappings or reuse a source device's IOVA on the destination.
+  A `PageList` can have scattered physical pages and separate per-page
+  IOVAs. Use its segment/PRP API; CPU contiguity does not justify deriving
+  every scatter-gather device address from the first IOVA.
+  Owned network frames use `Frame::prepare_dma(&dma)` (or
+  `prepare_dma_at` for required headroom) before submission. A device pool
+  must reject foreign requester mappings and mismatched CPU labels when
+  recycling; a buffer having the right size is insufficient.
+- Retain the mapped view **and its backing owner** until terminal
+  completion or confirmed hardware quiescence. Dropping a waiter,
+  cancellation, timeout, or clearing PCI bus mastering alone does not
+  prove DMA has stopped. Unmap/invalidate before freeing backing memory;
+  failed invalidation must retain the frames, mappings and owner.
+  Do not hold a context-registry lock across allocation or invalidation.
+- Loadable drivers use their device-token-scoped mapped-DMA KABI and keep
+  its separate CPU and bus addresses. Firmware interfaces explicitly
+  requiring physical addresses need their documented ABI and lifetime
+  rules; they are not a reason to expose physical addresses to PCI DMA.
+  `alloc_staging_masked` supports a firmware ABI's physical ceiling; it
+  still supplies no requester mapping. Use `phys_addr()` only where that
+  ABI explicitly requires it, with its cache maintenance and lifetime rules.
+
+When migrating a driver, audit **all** later allocations (refill, reset,
+resume, error paths), DMA pools, scatter-gather requests and raw address
+conversions, not just probe. Check translated-DMA boots with actual
+remapping enabled; a no-IOMMU or passthrough test cannot validate this.
+See `io/specification/spec.md` §3 and `bus/specification/spec.md` §3.
+
 ## Sync → async bridge primitives (`narf_scheduler`)
 
 Drivers and sync subsystems should **never hand-roll spin loops on

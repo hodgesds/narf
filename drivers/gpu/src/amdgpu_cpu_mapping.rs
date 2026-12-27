@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Revocable CPU mappings. Physical alias counts also retain backing during
 //! fork's interval between copying VMA metadata and publishing file owners.
@@ -477,6 +478,7 @@ pub(crate) fn destination(object: &GemObject, to_vram: bool) -> Result<GemPlacem
         backing: Backing::Vram {
             _held: Arc::new(held),
         },
+        dma: None,
         gart: crate::amdgpu_gart::Entry::default(),
         wipe: super::wipe_on_release(object.card, object.flags),
     })

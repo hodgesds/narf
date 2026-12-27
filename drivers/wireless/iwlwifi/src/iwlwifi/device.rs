@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Live MLD device, serialized with an async mutex. Firmware command
 //! waits drain RX themselves and never depend on another executor task.
@@ -1416,7 +1417,10 @@ impl Device {
                     }
                     if let (Some(producer), Ok(buffer)) = (
                         &mut state.producer,
-                        super::runtime::dma_alloc(delivery.bytes.len()),
+                        narf_io::alloc_staging(
+                            delivery.bytes.len(),
+                            narf_lib::id::DomainId::DRIVER_0,
+                        ),
                     ) {
                         let mut frame = Frame::new(buffer, delivery.bytes.len() as u32);
                         frame.payload_mut().copy_from_slice(&delivery.bytes);
@@ -3181,7 +3185,8 @@ impl Device {
             }
             // All ordinary data follows the same bounded queue/credit path. In
             // particular, no direct send may overtake a pending packet or a rekey.
-            let Ok(buffer) = super::runtime::dma_alloc(bytes.len()) else {
+            let Ok(buffer) = narf_io::alloc_staging(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
+            else {
                 return Ok(Err(()));
             };
             let mut frame = Frame::new(buffer, bytes.len() as u32);

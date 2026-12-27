@@ -11,7 +11,8 @@
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v6.8/drivers/message/fusion/mptscsih.c
 // Modified 2026-12-24: rewritten in Rust for NARF; each command owns its
 // chain frames, and the queue limits hold per logical unit in the driver.
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! The message queues: one command slot per request frame, and everything
 //! that comes back through the reply queue.
@@ -344,7 +345,7 @@ impl Memory {
         let len = sense_off + depth * mpi::SENSE;
         // The 1078 cannot reach all addresses from 36 GiB on.
         let buf = if ioc.model.is_1078() {
-            narf_io::alloc_coherent_masked(len, DomainId::DRIVER_0, u32::MAX.into())
+            dma.alloc_coherent_masked(len, DomainId::DRIVER_0, u32::MAX.into())
         } else {
             narf_io::dma_alloc_coherent(dma, len, DomainId::DRIVER_0)
         }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
 //
 // Live EHCI/OHCI/UHCI operation follows the host-controller
 // programming models of Linux drivers/usb/host/ehci-hcd.c,
@@ -8,6 +8,7 @@
 // register sequences and schedule shapes; the implementation here
 // is written against the public EHCI 1.0, OpenHCI 1.0a and UHCI
 // 1.1 specifications cited in ehci.rs / ohci.rs / uhci.rs.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 /*! Live EHCI / OHCI / UHCI host controllers (issue #749).
 //!
@@ -231,13 +232,14 @@ struct Arena {
     free: Vec<u32>,
 }
 
-fn arena_chunk() -> Option<DmaBuffer> {
-    narf_io::alloc_coherent_masked(SLOT_SIZE * ARENA_SLOTS, DomainId::DRIVER_0, 0xFFFF_FFFF).ok()
+fn arena_chunk(dma: &narf_io::DmaDevice) -> Option<DmaBuffer> {
+    dma.alloc_coherent_masked(SLOT_SIZE * ARENA_SLOTS, DomainId::DRIVER_0, 0xFFFF_FFFF)
+        .ok()
 }
 
 impl Arena {
-    fn new() -> Option<Self> {
-        let buf = arena_chunk()?;
+    fn new(dma: &narf_io::DmaDevice) -> Option<Self> {
+        let buf = arena_chunk(dma)?;
         // The frame list must be 4 KiB aligned (EHCI
         // PERIODICLISTBASE / UHCI FRBASEADD) and the HCCA 256 B
         // aligned; a coherent allocation is page-aligned, but
@@ -515,6 +517,7 @@ const SETTLE_MS: u64 = 500;
 
 /// One bound legacy host controller.
 pub struct LegacyController {
+    dma: narf_io::DmaDevice,
     id: u8,
     kind: Kind,
     bus_addr: BusAddr,
@@ -706,6 +709,8 @@ fn bring_up(
     cap: &Cap<BusDeviceCap, Write>,
 ) -> Result<LegacyController, &'static str> {
     use narf_bus::pci::cmd;
+    let dma = narf_bus::dma::configure_masked(device, u32::MAX.into())
+        .map_err(|_| "DMA configuration")?;
     let (regs, op_off, n_ports, n_companions) = match kind {
         Kind::Ehci => {
             // SAFETY: probe owns the function; BAR0 is the EHCI
@@ -783,7 +788,7 @@ fn bring_up(
     };
 
     let inner = Inner {
-        arena: Arena::new().ok_or("dma arena")?,
+        arena: Arena::new(&dma).ok_or("dma arena")?,
         devices: BTreeMap::new(),
         next_generation: 1,
         next_serial: 1,
@@ -800,6 +805,7 @@ fn bring_up(
         tt_clears: Vec::new(),
     };
     let controller = LegacyController {
+        dma,
         id: 0,
         kind,
         bus_addr: device.addr,
@@ -2268,7 +2274,7 @@ impl LegacyController {
     /// Make room for `count` descriptors.
     fn reserve(&self, count: usize) -> Result<(), UsbError> {
         while self.inner.lock().arena.free.len() < count {
-            let chunk = arena_chunk().ok_or(UsbError::HardwareError(0xFB))?;
+            let chunk = arena_chunk(&self.dma).ok_or(UsbError::HardwareError(0xFB))?;
             self.inner.lock().arena.grow(chunk);
         }
         Ok(())
@@ -2365,7 +2371,9 @@ impl LegacyController {
         self.reserve(td_count)?;
         let data_off = if setup.is_some() { 8 } else { 0 };
         let buf_len = (data_off + len).max(64);
-        let buf = narf_io::alloc_coherent_masked(buf_len, DomainId::DRIVER_0, 0xFFFF_FFFF)
+        let buf = self
+            .dma
+            .alloc_coherent_masked(buf_len, DomainId::DRIVER_0, 0xFFFF_FFFF)
             .map_err(|_| UsbError::HardwareError(0xFB))?;
         // SAFETY: fresh coherent buffer, not yet device-visible.
         unsafe {
@@ -4922,7 +4930,7 @@ mod legacy_tests {
     /// "runs" when the test moves the frame counter.
     fn rig(kind: Kind) -> Option<(LegacyController, DmaBuffer)> {
         let window = narf_io::alloc_coherent_masked(4096, DomainId::DRIVER_0, 0xFFFF_FFFF).ok()?;
-        let mut arena = Arena::new()?;
+        let mut arena = Arena::new(&narf_io::DmaDevice::coherent())?;
         let heads = [arena.alloc()?, arena.alloc()?, arena.alloc()?];
         let stop_qtd = arena.alloc()?;
         write_stop_qtd(&arena, stop_qtd);
@@ -4939,6 +4947,7 @@ mod legacy_tests {
             regs.write32(crate::ohci::regs::HC_CONTROL as u64, control.0);
         }
         let controller = LegacyController {
+            dma: narf_io::DmaDevice::coherent(),
             id: LEGACY_ID_BASE,
             kind,
             bus_addr: BusAddr::Mmio(window.phys_addr()),

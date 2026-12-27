@@ -4026,7 +4026,7 @@ impl NetIfaceSnapshot {
                     return Some(frame);
                 }
                 let mut buf =
-                    narf_io::alloc_coherent(bytes.len().max(1), narf_lib::id::DomainId::DRIVER_0)
+                    narf_io::alloc_staging(bytes.len().max(1), narf_lib::id::DomainId::DRIVER_0)
                         .ok()?;
                 buf.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
                 Some(crate::Frame::new(buf, bytes.len() as u32))

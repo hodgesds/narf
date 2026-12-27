@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Built-in platform: the kernel's own crates, re-exported unchanged.
 
@@ -47,10 +48,75 @@ pub mod time {
 
 /// Coherent DMA memory.
 pub mod dma {
-    pub use narf_io::{
-        alloc_coherent, alloc_coherent_masked, alloc_coherent_masked_unzeroed, DmaBuffer,
-    };
+    pub use narf_io::DmaBuffer;
+    use narf_io::{DmaDevice, IoError};
     pub use narf_lib::id::DomainId;
+    use narf_lib::sync::IrqSafeSpinLock;
+
+    // ath11k's built-in PCI frontend owns one radio. Bind its actual
+    // requester once; a CPU driver-domain label never identifies a radio.
+    static DEVICE: IrqSafeSpinLock<Option<(narf_bus::BusAddr, DmaDevice)>> =
+        IrqSafeSpinLock::new(None);
+
+    pub fn configure(device: &narf_bus::BusDevice) -> Result<(), IoError> {
+        if let Some((address, _)) = DEVICE.lock().as_ref() {
+            return if *address == device.addr {
+                Ok(())
+            } else {
+                Err(IoError::DomainMismatch)
+            };
+        }
+        let mut dma = narf_bus::dma::configure(device)?;
+        dma.dma_set_mask_and_coherent(super::super::super::mhi::ATH11K_PCI_COHERENT_DMA_MASK)?;
+        let mut current = DEVICE.lock();
+        match current.as_ref() {
+            Some((address, _)) if *address != device.addr => Err(IoError::DomainMismatch),
+            Some(_) => Ok(()),
+            None => {
+                *current = Some((device.addr, dma));
+                Ok(())
+            }
+        }
+    }
+
+    fn device() -> Option<DmaDevice> {
+        DEVICE.lock().as_ref().map(|(_, dma)| dma.clone())
+    }
+
+    pub fn alloc_coherent(len: usize, domain: DomainId) -> Result<DmaBuffer, IoError> {
+        alloc_coherent_masked(len, domain, u64::MAX)
+    }
+
+    pub fn alloc_coherent_masked(
+        len: usize,
+        domain: DomainId,
+        mask: u64,
+    ) -> Result<DmaBuffer, IoError> {
+        match device() {
+            Some(dma) => {
+                narf_io::alloc_coherent_for(&dma, len, domain, mask.min(dma.coherent_dma_mask()))
+            }
+            None => narf_io::DmaDevice::coherent().alloc_coherent_masked(len, domain, mask),
+        }
+    }
+
+    pub fn alloc_coherent_masked_unzeroed(
+        len: usize,
+        domain: DomainId,
+        mask: u64,
+    ) -> Result<DmaBuffer, IoError> {
+        match device() {
+            Some(dma) => narf_io::alloc_coherent_for_unzeroed(
+                &dma,
+                len,
+                domain,
+                mask.min(dma.coherent_dma_mask()),
+            ),
+            None => {
+                narf_io::DmaDevice::coherent().alloc_coherent_masked_unzeroed(len, domain, mask)
+            }
+        }
+    }
 }
 
 /// Interrupt handlers (hard-IRQ context, built in).

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! AMD Sensor Fusion Hub (SFH / MP2) HID transport.
 //!
@@ -587,6 +588,7 @@ pub fn window_base_from_c2p22(raw: u32) -> u64 {
 pub struct DmaReportBuffers {
     bufs: Vec<narf_driver_runtime::DmaBuffer>,
     domain: narf_driver_runtime::DomainId,
+    dma: narf_io::DmaDevice,
 }
 
 impl DmaReportBuffers {
@@ -595,13 +597,22 @@ impl DmaReportBuffers {
         Self {
             bufs: Vec::new(),
             domain,
+            dma: narf_io::DmaDevice::coherent(),
+        }
+    }
+    /// Requester-bound provider for a probed MP2 controller.
+    pub fn new_for(dma: narf_io::DmaDevice, domain: narf_driver_runtime::DomainId) -> Self {
+        Self {
+            bufs: Vec::new(),
+            domain,
+            dma,
         }
     }
 }
 
 impl ReportBuffers for DmaReportBuffers {
     fn alloc(&mut self, len: usize) -> Option<(u64, usize)> {
-        let buf = narf_driver_runtime::alloc_coherent(len, self.domain).ok()?;
+        let buf = self.dma.alloc_coherent(len, self.domain).ok()?;
         let addr = buf.dma_addr().raw();
         // Zero the buffer so "no report yet" reads as all-zeroes
         // (an all-zero report has sensor-state 0 = unknown and
@@ -1493,6 +1504,10 @@ pub fn probe(
     }
     let gen = Mp2Gen::from_did(device.id.device).ok_or(narf_bus::ProbeError::NotForThisDriver)?;
 
+    narf_bus::pci::prepare_memory_probe(&cap, &device)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let dma = narf_bus::dma::configure_masked(&device, u64::MAX)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     narf_bus::pci::set_command(
         &cap,
         &device,
@@ -1524,7 +1539,7 @@ pub fn probe(
     let mut hub = SfhHub::new(
         bus,
         window,
-        DmaReportBuffers::new(narf_driver_runtime::DomainId::DRIVER_0),
+        DmaReportBuffers::new_for(dma, narf_driver_runtime::DomainId::DRIVER_0),
         gen,
     );
     match hub.discover() {

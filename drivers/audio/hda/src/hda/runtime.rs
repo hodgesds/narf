@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
 //
 // The jack service runs where the controller's interrupt lands, as Linux
 // sound/hda/core/bus.c (snd_hdac_bus_queue_event) queues `unsol_work` from
 // it, at ~/git/linux ecd997b0189a.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Linux behavioral reference: sound/hda/core/device.c::snd_hdac_device_init
 //! and setup_fg_nodes at b90c984d615e8ce2af96f5b1411a962d83fed2ad
@@ -22,7 +23,7 @@ use core::{
 };
 use narf_bus::{bar, BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
-use narf_io::{alloc_coherent_masked, DmaBuffer};
+use narf_io::{dma_alloc_coherent, DmaBuffer, DmaDevice};
 use narf_lib::{id::DomainId, sync::IrqSafeSpinLock};
 use narf_time::Deadline;
 
@@ -52,6 +53,7 @@ struct Commands {
 
 pub struct IntelHda {
     pub(super) bar0: bar::MmioRegion,
+    pub(super) dma: DmaDevice,
     corb: ManuallyDrop<DmaBuffer>,
     rirb: ManuallyDrop<DmaBuffer>,
     commands: IrqSafeSpinLock<Commands>,
@@ -394,11 +396,7 @@ impl IntelHda {
     /// The DMA address ceiling the preset imposes
     /// (`AZX_DCAPS_NO_64BIT` on NVIDIA), for stream rings.
     pub(crate) fn dma_mask(&self) -> u64 {
-        if self.preset.no_64bit {
-            0xffff_ffff
-        } else {
-            u64::MAX
-        }
+        self.dma.coherent_dma_mask()
     }
 
     /// # Safety
@@ -447,7 +445,8 @@ impl IntelHda {
             }
         }
         // SAFETY: Controller owns this live BAR; fixed register offsets are inside the validated window.
-        let mut dev = unsafe { Self::initialize(bar, preset) }?;
+        let dma = narf_bus::dma::configure(device).map_err(|_| HdaError::DmaAllocFailed)?;
+        let mut dev = unsafe { Self::initialize_for(bar, preset, dma) }?;
         dev.runtime_pm.store(
             super::runtime_pm(device.id.vendor, device.id.device),
             Ordering::Release,
@@ -474,9 +473,19 @@ impl IntelHda {
 
     /// # Safety
     /// The window is exclusively owned and has space for all advertised streams.
+    #[cfg(feature = "kernel-test")]
     pub(super) unsafe fn initialize(
         bar: bar::MmioRegion,
         preset: ControllerPreset,
+    ) -> Result<Self, HdaError> {
+        // SAFETY: forwarded exclusive BAR and DMA-engine ownership.
+        unsafe { Self::initialize_for(bar, preset, DmaDevice::coherent()) }
+    }
+
+    unsafe fn initialize_for(
+        bar: bar::MmioRegion,
+        preset: ControllerPreset,
+        mut dma: DmaDevice,
     ) -> Result<Self, HdaError> {
         let noncoherent = preset.snoop == SnoopKind::Off;
         // SAFETY: Controller owns this live BAR; fixed register offsets are inside the validated window.
@@ -497,20 +506,23 @@ impl IntelHda {
         if !gcap_decoded.fits_bar(bar.len) {
             return Err(HdaError::BarMapFailed);
         }
-        let dma_mask = if preset.no_64bit {
+        let dma_mask = if preset.no_64bit || gcap & 1 == 0 {
             0xffff_ffff
         } else {
             u64::MAX
         };
-        let corb = alloc_coherent_masked(4096, DomainId::DRIVER_0, dma_mask)
+        dma.dma_set_mask_and_coherent(dma_mask)
             .map_err(|_| HdaError::DmaAllocFailed)?;
-        let rirb = alloc_coherent_masked(4096, DomainId::DRIVER_0, dma_mask)
+        let corb = dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+            .map_err(|_| HdaError::DmaAllocFailed)?;
+        let rirb = dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
             .map_err(|_| HdaError::DmaAllocFailed)?;
         if gcap & 1 == 0 && (corb.dma_addr().raw() >> 32 != 0 || rirb.dma_addr().raw() >> 32 != 0) {
             return Err(HdaError::DmaAllocFailed);
         }
         let mut dev = Self {
             bar0: bar,
+            dma,
             corb: ManuallyDrop::new(corb),
             rirb: ManuallyDrop::new(rirb),
             commands: IrqSafeSpinLock::new(Commands::default()),
@@ -2898,6 +2910,9 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         return Ok(());
     }
     crate::native_pci::power_on(&device, &cap)?;
+    narf_bus::pci::prepare_memory_probe(&cap, &device)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    narf_bus::dma::configure(&device).map_err(|_| narf_bus::ProbeError::BadDevice)?;
     narf_bus::pci::set_command(
         &cap,
         &device,

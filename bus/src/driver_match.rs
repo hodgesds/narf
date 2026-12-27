@@ -1880,6 +1880,11 @@ pub fn module_device_live(owner: u64, token: u64) -> bool {
 
 /// Enable PCI command bits through the module's current device authority.
 pub fn module_pci_enable(owner: u64, token: u64, bits: u16) -> i32 {
+    if bits & crate::pci::cmd::BUS_MASTER != 0 {
+        if let Err(error) = module_prepare_bus_master(owner, token) {
+            return error;
+        }
+    }
     let mut g = DEVICE_CTXS.lock();
     let Some(ctx) = g.iter_mut().find(|c| c.owner == owner && c.token == token) else {
         return -19; // -ENODEV
@@ -1900,6 +1905,15 @@ pub fn module_pci_enable(owner: u64, token: u64, bits: u16) -> i32 {
     }
 }
 
+/// Attach outside DEVICE_CTXS: domain construction may allocate page tables
+/// and wait for IOMMU invalidation. The caller revalidates its live grant
+/// under that lock before changing the PCI command register.
+fn module_prepare_bus_master(owner: u64, token: u64) -> Result<(), i32> {
+    let (device, _) = module_device_authority(owner, token)?;
+    crate::dma::configure(&device).map_err(|_| -5)?;
+    Ok(())
+}
+
 // ── PCI command register read/clear (mt76.ko) ───────────────────────────
 
 /// Command bits [`module_pci_command`] may change: memory decode, bus
@@ -1918,6 +1932,9 @@ const MODULE_COMMAND_BITS: u16 =
 pub fn module_pci_command(owner: u64, token: u64, clear: u16, set: u16) -> Result<u16, i32> {
     if (clear | set) & !MODULE_COMMAND_BITS != 0 || clear & set != 0 {
         return Err(-22);
+    }
+    if set & crate::pci::cmd::BUS_MASTER != 0 {
+        module_prepare_bus_master(owner, token)?;
     }
     let mut g = DEVICE_CTXS.lock();
     let Some(ctx) = g.iter_mut().find(|c| c.owner == owner && c.token == token) else {
@@ -2193,17 +2210,11 @@ pub fn module_mmio_write64(owner: u64, token: u64, handle: u64, off: u64, val: u
 /// 1-based opaque handle (`0` on failure). The module never receives the CPU
 /// pointer; subsequent copies go through the bounded accessors below.
 pub fn module_dma_alloc(owner: u64, token: u64, len: usize, domain: narf_lib::id::DomainId) -> u64 {
-    let device_cap = {
-        let g = DEVICE_CTXS.lock();
-        match g.iter().find(|c| c.owner == owner && c.token == token) {
-            Some(ctx) => ctx.cap,
-            None => return 0,
-        }
+    let dma = match module_dma_device(owner, token, 32) {
+        Ok(dma) => dma,
+        Err(_) => return 0,
     };
-    if device_cap.invoke(DeviceOp(|| ())).is_err() {
-        return 0;
-    }
-    let buffer = match narf_io::alloc_coherent(len, domain) {
+    let buffer = match dma.alloc_coherent(len, domain) {
         Ok(buffer) => buffer,
         Err(_) => return 0,
     };
@@ -2211,6 +2222,7 @@ pub fn module_dma_alloc(owner: u64, token: u64, len: usize, domain: narf_lib::id
 
     let mut g = DEVICE_CTXS.lock();
     let Some(ctx) = g.iter_mut().find(|c| c.owner == owner && c.token == token) else {
+        drop(g);
         narf_io::unregister(dma_cap);
         return 0;
     };
@@ -3209,13 +3221,30 @@ pub fn module_dma_alloc_mapped(
     addr_bits: u32,
     domain: narf_lib::id::DomainId,
 ) -> Result<ModuleMappedDma, i32> {
-    module_alloc_mapped(owner, token, |_| {
+    module_alloc_mapped(owner, token, |device| {
         if len == 0 || !(32..=64).contains(&addr_bits) {
             return Err(-22);
         }
-        narf_io::alloc_coherent_masked(len, domain, narf_io::dma_bit_mask(addr_bits))
+        crate::dma::configure_masked(device, narf_io::dma_bit_mask(addr_bits))
+            .map_err(|_| -19)?
+            .alloc_coherent(len, domain)
             .map_err(|_| -12)
     })
+}
+
+/// Resolve a DMA context through the module's existing live device grant.
+/// This does not claim a device or infer authority from a BDF/CPU domain.
+/// The caller must revalidate device liveness before publishing work.
+pub fn module_dma_device(
+    owner: u64,
+    token: u64,
+    addr_bits: u32,
+) -> Result<narf_io::DmaDevice, i32> {
+    if !(32..=64).contains(&addr_bits) {
+        return Err(-22);
+    }
+    let (device, _) = module_device_authority(owner, token)?;
+    crate::dma::configure_masked(&device, narf_io::dma_bit_mask(addr_bits)).map_err(|_| -19)
 }
 
 /// Allocate for a module that requires a per-requester IOMMU mapping.
@@ -3256,6 +3285,7 @@ fn module_alloc_mapped(
     let dma_cap = narf_io::register_with_cap(buffer);
     let mut g = DEVICE_CTXS.lock();
     let Some(ctx) = g.iter_mut().find(|c| c.owner == owner && c.token == token) else {
+        drop(g);
         narf_io::unregister(dma_cap);
         return Err(-19);
     };

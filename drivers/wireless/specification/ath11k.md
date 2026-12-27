@@ -211,6 +211,12 @@ WCN6855 HW2.0/2.1, QCA2066 HW2.1, QCA6698AQ HW2.1), from Linux
 
 ## 3. Public interface
 
+The built-in PCI frontend binds its single radio's DMA configuration to the
+selected PCI requester before mastering. MHI contexts and rings, firmware/QMI
+segments, CE/DP rings and packet buffers use that domain under the existing
+32-bit coherent mask. The allocator cannot be retargeted to another requester
+while that radio owns buffers. Network RX fan-out copies use CPU staging.
+
 ### Module RX and lifecycle control ownership
 
 The module station (`iface_module.rs`) runs independent data-delivery and

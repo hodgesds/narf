@@ -971,22 +971,6 @@ fn section_relative_addr(target: u64, size: usize, offset: u64) -> Option<usize>
     target.checked_add(offset).map(|a| a as usize)
 }
 
-#[cfg(test)]
-mod lifecycle_tests {
-    use super::section_relative_addr;
-
-    #[test]
-    fn section_relative_addr_bounds() {
-        assert_eq!(section_relative_addr(0x1000, 0x100, 0), Some(0x1000));
-        assert_eq!(section_relative_addr(0x1000, 0x100, 0xff), Some(0x10ff));
-        // One past the end and far offsets refuse: an unchecked
-        // st_value is an arbitrary kernel address.
-        assert_eq!(section_relative_addr(0x1000, 0x100, 0x100), None);
-        assert_eq!(section_relative_addr(0x1000, 0x100, u64::MAX), None);
-        assert_eq!(section_relative_addr(0x1000, 0, 0), None);
-    }
-}
-
 /// Call the module's init function, transitioning to Live on success.
 ///
 /// Sets `symbols::CURRENT_INIT_MODULE_ID` to `module.id` for the
@@ -1151,4 +1135,20 @@ pub fn placement_addr_string(p: &SectionPlacement) -> String {
     let mut s = String::new();
     let _ = core::fmt::Write::write_fmt(&mut s, format_args!("0x{:016x}\n", p.target_addr));
     s
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::section_relative_addr;
+
+    #[test]
+    fn section_relative_addr_bounds() {
+        assert_eq!(section_relative_addr(0x1000, 0x100, 0), Some(0x1000));
+        assert_eq!(section_relative_addr(0x1000, 0x100, 0xff), Some(0x10ff));
+        // One past the end and far offsets refuse: an unchecked
+        // st_value is an arbitrary kernel address.
+        assert_eq!(section_relative_addr(0x1000, 0x100, 0x100), None);
+        assert_eq!(section_relative_addr(0x1000, 0x100, u64::MAX), None);
+        assert_eq!(section_relative_addr(0x1000, 0, 0), None);
+    }
 }

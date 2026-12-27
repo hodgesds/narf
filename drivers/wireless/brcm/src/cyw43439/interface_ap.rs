@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Original-authority firmware-SME AP frontend. Dynamic endpoint checks and
 //! prepared events execute outside State; only retained fixed proofs reach
@@ -758,7 +759,7 @@ impl<R: Fullmac + 'static> Device<R> {
             match event {
                 ApEvent::Data(mut bytes) => {
                     let frame =
-                        narf_io::alloc_coherent(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
+                        narf_io::alloc_staging(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
                             .ok()
                             .map(|memory| {
                                 let mut frame = Frame::new(memory, bytes.len() as u32);

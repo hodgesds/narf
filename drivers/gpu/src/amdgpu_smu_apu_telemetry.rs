@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! APU SMU telemetry owner (Renoir/Phoenix, SMU 12/13) — #1698, the #1186
 //! remainder.
@@ -65,7 +66,8 @@
 //! the owner retained for the device lifetime (a `'static` slot at the
 //! attach site).
 
-use narf_driver_runtime::{alloc_coherent, DmaBuffer, DomainId};
+use crate::amdgpu_dma::alloc_coherent;
+use narf_driver_runtime::{DmaBuffer, DomainId};
 use narf_io::DmaDirection;
 use narf_lib::sync::IrqSafeSpinLock;
 

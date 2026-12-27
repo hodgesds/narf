@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! AMD GPU (amdgpu) driver — clean-room.
 //!
@@ -1919,11 +1920,15 @@ impl AmdGpu {
         let mp1_base = self
             .mp1_mailbox_base()
             .ok_or(AmdgpuError::SmuBringUpFailed)?;
-        let phys = view.phys.ok_or(AmdgpuError::FirmwareLoadFailed)?;
-        let size = view.bytes.len() as u32;
+        let size = u32::try_from(view.bytes.len()).map_err(|_| AmdgpuError::FirmwareLoadFailed)?;
+        let mut memory =
+            crate::amdgpu_dma::alloc_coherent(view.bytes.len(), narf_lib::id::DomainId::DRIVER_0)
+                .map_err(|_| AmdgpuError::FirmwareLoadFailed)?;
+        memory.as_mut_slice()[..view.bytes.len()].copy_from_slice(view.bytes);
+        let address = memory.dma_addr().raw();
 
         let mut adapter = SmuRegsAdapter { regs: &self.regs };
-        match crate::amdgpu_smu::load_pmfw(&mut adapter, mp1_base, phys, size) {
+        match crate::amdgpu_smu::load_pmfw(&mut adapter, mp1_base, address, size) {
             Ok(()) => {
                 narf_drivers::set_bound_firmware(
                     "amdgpu",
@@ -1936,7 +1941,12 @@ impl AmdGpu {
                 );
                 Ok(true)
             }
-            Err(_) => Err(AmdgpuError::FirmwareLoadFailed),
+            Err(_) => {
+                // An expired mailbox wait does not prove the SMU stopped
+                // fetching its source. Keep its mapping and backing pinned.
+                core::mem::forget(memory);
+                Err(AmdgpuError::FirmwareLoadFailed)
+            }
         }
     }
 
@@ -3827,6 +3837,9 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     if device.id.vendor != AMD_VENDOR {
         return Err(narf_bus::ProbeError::NotForThisDriver);
     }
+    narf_bus::pci::prepare_memory_probe(&cap, &device)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    crate::amdgpu_dma::configure(&device).map_err(|_| narf_bus::ProbeError::BadDevice)?;
     narf_bus::pci::set_command(
         &cap,
         &device,

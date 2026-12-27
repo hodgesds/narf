@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Serialized configuration transactions and unsolicited hotplug demux.
 use super::{
@@ -617,8 +618,9 @@ impl super::xdomain::XdChannel for Control {
         // contract ring 0 runs under; the pair shares its BAR),
         // and both HopIDs were just allocated from this channel's
         // allocator, which is the only allocator for this NHI.
-        let mut pair = match unsafe { DataRingPair::new(self.ring.bar(), nhi_hops, tx_hop, rx_hop) }
-        {
+        let mut pair = match unsafe {
+            DataRingPair::new(self.ring.dma(), self.ring.bar(), nhi_hops, tx_hop, rx_hop)
+        } {
             Ok(pair) => pair,
             Err(_) => {
                 self.data_hops.free(tx_hop, true);
