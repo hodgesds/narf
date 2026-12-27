@@ -431,7 +431,7 @@ impl IoQueue {
         }
         let cookie = Arc::into_raw(Arc::clone(self)) as u64;
         self.isr_cookie.store(cookie, Ordering::Release);
-        narf_interrupts::install_handler_named(v, ISR_NAME, cookie, isr);
+        narf_interrupts::install_handler_named_domain(v, ISR_NAME, cookie, isr, 10);
     }
 
     /// Record the MSI-X table entry `entry` this queue's interrupt comes

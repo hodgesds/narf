@@ -2180,7 +2180,13 @@ impl Igb {
         // vector yet and is ignored; IMS is programmed below, so no
         // cause can fire before the device is up.
         if let Some(v) = irq_vector {
-            narf_interrupts::dispatch::install_handler_named(v, "igb", u64::from(v), igb_isr);
+            narf_interrupts::dispatch::install_handler_named_domain(
+                v,
+                "igb",
+                u64::from(v),
+                igb_isr,
+                9,
+            );
         }
 
         // 9. Program the extended interrupt block. Queue 0 RX and TX

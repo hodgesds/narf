@@ -126,6 +126,74 @@ pub const fn crc_for_signature(sig: &str) -> u32 {
     h
 }
 
+/// The module→frame crossing every `kernel_abi!` export runs
+/// inside (#4011 S5 ABI trampoline, in Rust at the export entry
+/// rather than as a generated gate-page stub).
+///
+/// A module calls an export directly, in its domain scope. Today
+/// that scope is FRAME + module domain + TCB, so the export body
+/// already reaches frame memory and this guard is one PKRS read
+/// that finds the rights already correct and writes nothing.
+/// When a module scope closes FRAME (`domain` read-write, TCB
+/// read-only), the same guard widens to FRAME + TCB + caller
+/// domain for the export and re-narrows on return — including
+/// early returns, via `Drop`. FRAME-context callers (built-in
+/// code, tests) and non-PKS backends are a no-op: PCID clones
+/// share FRAME slots by construction, so there is nothing to
+/// widen, and closure is refused there.
+///
+/// Exports registered outside `kernel_abi!` (the stack-protector
+/// runtime pair) do not cross here; they are compiler runtime,
+/// not module-callable surface.
+#[derive(Debug)]
+struct KabiCrossing {
+    #[cfg(target_arch = "x86_64")]
+    saved: Option<narf_arch::x86_64::pks::SavedPkrs>,
+}
+
+impl KabiCrossing {
+    fn enter() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use narf_arch::x86_64::pks;
+            if !pks::is_active() {
+                return Self { saved: None };
+            }
+            let domain = narf_arch::current_domain_byte();
+            if domain == narf_lib::id::DomainId::FRAME.raw() || domain >= 16 {
+                return Self { saved: None };
+            }
+            // SAFETY: PKS is active (checked above).
+            let saved = unsafe { pks::save() };
+            let want = pks::pkrs_for_irq(domain);
+            if saved.0 == want {
+                return Self { saved: None };
+            }
+            // SAFETY: PKS is active; `want` is a defined PKRS value
+            // (FRAME + TCB + caller domain), and the caller's stack
+            // is reachable under it in both the FRAME-open scope
+            // (FRAME stack) and a closed scope (domain stack).
+            unsafe { pks::restore(pks::SavedPkrs(want)) };
+            Self { saved: Some(saved) }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for KabiCrossing {
+    fn drop(&mut self) {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(saved) = self.saved {
+            // SAFETY: matching widen in `enter`, same CPU (the
+            // export ran synchronously in the caller's scope).
+            unsafe { narf_arch::x86_64::pks::restore(saved) };
+        }
+    }
+}
+
 /// Define the kernel ABI surface.
 ///
 /// One invocation defines every export *and* the function that registers
@@ -140,7 +208,13 @@ macro_rules! kernel_abi {
         $(
             $(#[$meta])*
             #[unsafe(no_mangle)]
-            pub unsafe extern "C" fn $name ( $($arg : $aty),* ) $(-> $ret)? $body
+            pub unsafe extern "C" fn $name ( $($arg : $aty),* ) $(-> $ret)? {
+                // Module→frame crossing: widen a FRAME-closed
+                // caller scope for the export, re-narrow on
+                // return (see `KabiCrossing`).
+                let _kabi_crossing = KabiCrossing::enter();
+                $body
+            }
         )*
 
         /// Every export's name, for diagnostics and the `/proc` surface.

@@ -48,10 +48,39 @@ pub struct BuiltinDomainScope {
     /// entered from LED work already in its domain).
     previous: Option<u8>,
     saved: Option<<narf_arch::Domain as narf_arch::DomainPrimitive>::SavedState>,
+    trap_stacks: Option<([u64; 6], [u64; 6])>,
     #[cfg(target_arch = "aarch64")]
     tco: Option<bool>,
     _preempt: crate::PreemptGuard,
     _not_send: core::marker::PhantomData<*mut ()>,
+}
+
+/// Trap-stack swap hooks installed by frame (x86_64 TSS IST/rsp0).
+pub type TrapStackSwapHook = fn(u8) -> Option<([u64; 6], [u64; 6])>;
+pub type TrapStackRestoreHook = fn([u64; 6], [u64; 6]);
+static TRAP_SWAP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static TRAP_RESTORE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub fn set_trap_stack_hooks(swap: TrapStackSwapHook, restore: TrapStackRestoreHook) {
+    TRAP_SWAP.store(swap as usize, core::sync::atomic::Ordering::Release);
+    TRAP_RESTORE.store(restore as usize, core::sync::atomic::Ordering::Release);
+}
+fn trap_swap(domain: u8) -> Option<([u64; 6], [u64; 6])> {
+    let f = TRAP_SWAP.load(core::sync::atomic::Ordering::Acquire);
+    if f == 0 {
+        return None;
+    }
+    // SAFETY: only set_trap_stack_hooks stores a valid fn pointer.
+    let hook: TrapStackSwapHook = unsafe { core::mem::transmute(f) };
+    hook(domain)
+}
+fn trap_restore(saved: [u64; 6], swapped: [u64; 6]) {
+    let f = TRAP_RESTORE.load(core::sync::atomic::Ordering::Acquire);
+    if f == 0 {
+        return;
+    }
+    // SAFETY: as above.
+    let hook: TrapStackRestoreHook = unsafe { core::mem::transmute(f) };
+    hook(saved, swapped);
 }
 
 impl BuiltinDomainScope {
@@ -66,6 +95,7 @@ impl BuiltinDomainScope {
             return Self {
                 previous: None,
                 saved: None,
+                trap_stacks: None,
                 #[cfg(target_arch = "aarch64")]
                 tco: None,
                 _preempt: preempt,
@@ -103,6 +133,7 @@ impl BuiltinDomainScope {
         Self {
             previous: Some(previous),
             saved,
+            trap_stacks: None,
             #[cfg(target_arch = "aarch64")]
             tco,
             _preempt: preempt,
@@ -139,6 +170,17 @@ impl BuiltinDomainScope {
         if decision != FrameCloseDecision::Close {
             return (Self::enter(domain), decision);
         }
+        // Verify the one prerequisite this layer can check itself:
+        // the executing stack must be keyed to `domain`, or the
+        // first push inside the closed scope faults on a FRAME
+        // stack whatever the gate record claims. A stack the
+        // registry does not know (executor/boot stack) refuses
+        // the same way. This does not verify the trap-stack swap
+        // or the rest of the record — the gate still refuses
+        // everywhere today because those are unmet.
+        if !current_stack_keyed_to(domain) {
+            return (Self::enter(domain), FrameCloseDecision::BackendCannotClose);
+        }
         // Close: same pinning/logical-scope dance as `enter`, but
         // hardware rights allow only `domain`.
         let preempt = crate::preempt_disable();
@@ -149,6 +191,7 @@ impl BuiltinDomainScope {
                 Self {
                     previous: None,
                     saved: None,
+                    trap_stacks: None,
                     #[cfg(target_arch = "aarch64")]
                     tco: None,
                     _preempt: preempt,
@@ -157,6 +200,11 @@ impl BuiltinDomainScope {
                 FrameCloseDecision::BackendCannotClose,
             );
         }
+        // Swap TSS IST/rsp0 to domain-keyed trap stacks while TCB
+        // is still writable; no hook/stacks = cannot close.
+        let Some(trap_stacks) = trap_swap(domain.raw()) else {
+            return (Self::enter(domain), FrameCloseDecision::BackendCannotClose);
+        };
         let previous = crate::enter_domain_scope(domain.raw());
         #[cfg(target_arch = "aarch64")]
         let tco = None;
@@ -168,6 +216,7 @@ impl BuiltinDomainScope {
                 Self {
                     previous: Some(previous),
                     saved: Some(saved),
+                    trap_stacks: Some(trap_stacks),
                     #[cfg(target_arch = "aarch64")]
                     tco,
                     _preempt: preempt,
@@ -176,6 +225,7 @@ impl BuiltinDomainScope {
                 FrameCloseDecision::Close,
             ),
             None => {
+                trap_restore(trap_stacks.0, trap_stacks.1);
                 crate::exit_domain_scope(previous);
                 drop(preempt);
                 (Self::enter(domain), FrameCloseDecision::BackendCannotClose)
@@ -235,6 +285,32 @@ impl<F: Future<Output = ()>> Future for DomainTask<F> {
     }
 }
 
+/// True when the executing stack is a kernel stack keyed to
+/// `domain` (`memory::kstack` registry). Lock-free; safe to call
+/// with preemption pinned or not.
+fn current_stack_keyed_to(domain: DomainId) -> bool {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let sp: u64;
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: reading RSP has no preconditions.
+        unsafe {
+            core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags));
+        }
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: reading SP has no preconditions.
+        unsafe {
+            core::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags));
+        }
+        narf_memory::kstack::stack_domain(sp) == Some(domain)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = domain;
+        false
+    }
+}
+
 impl Drop for BuiltinDomainScope {
     fn drop(&mut self) {
         use narf_arch::DomainPrimitive;
@@ -244,6 +320,9 @@ impl Drop for BuiltinDomainScope {
             // CPU; restore caller rights before returning to its
             // logical domain.
             unsafe { narf_arch::Domain::exit_domain(saved) };
+        }
+        if let Some((saved_tops, swapped_tops)) = self.trap_stacks {
+            trap_restore(saved_tops, swapped_tops);
         }
         #[cfg(target_arch = "aarch64")]
         if let Some(tco) = self.tco {
@@ -426,4 +505,49 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("scheduler/domain", smoke_domain_task_enters_per_poll);
+    /// Even a gate record claiming every prerequisite cannot close
+    /// FRAME on a stack that is not keyed to the domain: the gated
+    /// entry verifies the executing stack itself and downgrades to
+    /// the ordinary scope. This is the refusal that keeps a false
+    /// record from triple-faulting on the first push.
+    fn smoke_gated_close_refuses_on_unkeyed_stack() -> TestResult {
+        use narf_lib::boundary::{FrameCloseDecision, FrameCloseGate, FrameClosePrerequisites};
+        if narf_arch::current_domain_byte() != DomainId::FRAME.raw() {
+            return TestResult::Fail("not in FRAME before gated entry");
+        }
+        let gate = FrameCloseGate {
+            enabled: true,
+            prerequisites: FrameClosePrerequisites {
+                per_domain_slab: true,
+                domain_stack: true,
+                frame_tcb_tagged: true,
+                trap_entry_switch: true,
+                builtin_fault_containment: true,
+                abi_crossings_enumerated: true,
+                boundary_types_applied: true,
+            },
+        };
+        // SAFETY: the gate record is deliberately false about the
+        // stack; the entry must refuse before narrowing, which is
+        // what this asserts. The ordinary scope it falls back to
+        // is the same one `enter` opens.
+        let (scope, decision) =
+            unsafe { BuiltinDomainScope::enter_gated(DomainId::DRIVER_1, gate) };
+        let in_domain = narf_arch::current_domain_byte() == DomainId::DRIVER_1.raw();
+        drop(scope);
+        if decision != FrameCloseDecision::BackendCannotClose {
+            return TestResult::Fail("gated close did not refuse on an unkeyed stack");
+        }
+        if !in_domain {
+            return TestResult::Fail("refusal did not enter the ordinary domain scope");
+        }
+        if narf_arch::current_domain_byte() != DomainId::FRAME.raw() {
+            return TestResult::Fail("scope did not restore FRAME on drop");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/domain",
+        smoke_gated_close_refuses_on_unkeyed_stack
+    );
 }

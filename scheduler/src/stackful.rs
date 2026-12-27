@@ -278,6 +278,34 @@ fn acquire_kernel_stack(stack_bytes: usize) -> KernelStack {
         .unwrap_or_else(|e| panic!("kernel stack allocation ({stack_bytes} bytes) failed: {e:?}"))
 }
 
+/// Obtain a stack for a task declared in `domain` (#4011 S5
+/// domain-stack wiring): a fresh domain-keyed stack, never a
+/// cached FRAME stack, so the task keeps a usable stack inside
+/// its domain scope and a trap taken on it pushes onto pages its
+/// scope allows. FRAME tasks take the ordinary cached path.
+/// Where the architecture cannot key a stack (aarch64 MTE-tagged
+/// SP switching does not exist) or the domain is outside the key
+/// budget, this falls back to an ordinary stack — the task's
+/// domain is then logical only, exactly as before. Domain stacks
+/// are never recycled into the FRAME cache (see
+/// `recycle_kernel_stack`).
+fn try_acquire_kernel_stack_in_domain(
+    stack_bytes: usize,
+    domain: narf_lib::id::DomainId,
+) -> Result<KernelStack, narf_memory::kstack::KstackError> {
+    if domain == narf_lib::id::DomainId::FRAME {
+        return try_acquire_kernel_stack(stack_bytes);
+    }
+    match KernelStack::alloc_in_domain(stack_bytes, domain) {
+        Ok(stack) => Ok(stack),
+        Err(
+            narf_memory::kstack::KstackError::DomainUnsupported
+            | narf_memory::kstack::KstackError::BadDomain,
+        ) => try_acquire_kernel_stack(stack_bytes),
+        Err(e) => Err(e),
+    }
+}
+
 /// Return a default-size kernel stack to the cache after zeroing it, or let it
 /// free to the buddy. Per-CPU magazine first, global depot on overflow, buddy
 /// when both are full (the final `Box` drop happens outside every lock). MUST
@@ -288,8 +316,11 @@ fn acquire_kernel_stack(stack_bytes: usize) -> KernelStack {
 /// every word below it, canary aside, is still zero, so only the top `used`
 /// bytes and the canary words need the scrub.
 fn recycle_kernel_stack(mut stack: KernelStack, used: usize) {
-    if stack.len() != DEFAULT_KERNEL_STACK_BYTES {
-        return; // non-default: unmaps and frees here
+    if stack.len() != DEFAULT_KERNEL_STACK_BYTES || stack.domain().is_some() {
+        // Non-default, or domain-keyed: unmaps and frees here. A
+        // domain stack in the FRAME cache would hand the next
+        // FRAME task a stack its scopes may deny.
+        return;
     }
     // SECURITY: scrub before the stack enters any tier.
     let len = stack.len();
@@ -3458,6 +3489,27 @@ impl KernelTask {
         Self::on_stack(future, acquire_kernel_stack(stack_bytes))
     }
 
+    /// Same as `with_stack_size` for a task declared in `domain`:
+    /// its stack is domain-keyed where the architecture supports
+    /// it (see `try_acquire_kernel_stack_in_domain`).
+    pub fn with_stack_size_in_domain<F>(
+        future: F,
+        stack_bytes: usize,
+        domain: narf_lib::id::DomainId,
+    ) -> Box<Self>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        assert!(
+            stack_bytes <= narf_memory::kstack::KSTACK_MAX_BYTES,
+            "kernel stack must be ≤ 128 KiB"
+        );
+        let stack = try_acquire_kernel_stack_in_domain(stack_bytes, domain).unwrap_or_else(|e| {
+            panic!("kernel stack allocation ({stack_bytes} bytes) failed: {e:?}")
+        });
+        Self::on_stack(future, stack)
+    }
+
     /// The task for `future` on `stack`, which is zeroed as
     /// [`try_acquire_kernel_stack`] hands it out. Inlined, so that a large
     /// `future` is not copied once more on the way.
@@ -3474,9 +3526,25 @@ impl KernelTask {
 
         // Arm the overflow tripwire at the LOW end of the stack. See
         // STACK_CANARY: a stack overrunning its bottom pushes through
-        // these words before it reaches the heap object below.
+        // these words before it reaches the heap object below. A
+        // domain-keyed stack may be spawned from another domain's
+        // scope, whose rights deny its key; widen to FRAME + TCB +
+        // the stack's domain for the canary write and restore.
+        #[cfg(target_arch = "x86_64")]
+        let widened = stack.domain().and_then(|domain| {
+            use narf_arch::DomainPrimitive;
+            // SAFETY: the PKS impl refuses when PKS is inactive;
+            // exited below on this CPU before any switch.
+            unsafe { narf_arch::Domain::enter_irq_scope(domain.raw()) }
+        });
         for i in 0..STACK_CANARY_WORDS {
             stack[i * 8..(i + 1) * 8].copy_from_slice(&STACK_CANARY.to_ne_bytes());
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(saved) = widened {
+            use narf_arch::DomainPrimitive;
+            // SAFETY: matching widen above, same CPU.
+            unsafe { narf_arch::Domain::exit_domain(saved) };
         }
 
         // We'll fill in ctx after the Box exists (need its
@@ -6451,7 +6519,10 @@ impl StackfulAdapter {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        Self::configured(KernelTask::with_stack_size(future, opts.stack_bytes), opts)
+        Self::configured(
+            KernelTask::with_stack_size_in_domain(future, opts.stack_bytes, opts.domain),
+            opts,
+        )
     }
 
     /// [`Self::with_options`] that gives `future` back when there is no memory
@@ -6460,7 +6531,7 @@ impl StackfulAdapter {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        match try_acquire_kernel_stack(opts.stack_bytes) {
+        match try_acquire_kernel_stack_in_domain(opts.stack_bytes, opts.domain) {
             Ok(stack) => Ok(Self::configured(KernelTask::on_stack(future, stack), opts)),
             Err(_) => Err(future),
         }

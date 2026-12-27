@@ -44,6 +44,13 @@
 //! live memory (see `text_poke`), so every operation there is
 //! [`PageAttrError::Unsupported`].
 //!
+//! The same alias walk carries protection-key tagging
+//! ([`set_pages_protection_key`], #4011 S5): every kernel alias of a
+//! TCB page (kernel-image window and direct map) gets the
+//! `FRAME_TCB` key in its leaf, splitting huge leaves on the way,
+//! so no untagged alias is left as a hole. Tagging is recorded per
+//! page and refused twice, exactly like a memtype record.
+//!
 //! [`CPA_LOCK`] serialises every rewrite of the shared kernel windows, here
 //! and in `text_poke` (Linux `cpa_lock`). It is an `IrqSafeSpinLock` held
 //! across all-CPU flushes; a peer spinning on it with interrupts masked
@@ -77,6 +84,8 @@ pub enum PageAttrError {
     /// A page-table split could not allocate a table, or no page was left to
     /// allocate.
     NoFrame,
+    /// A protection key outside the 16-key hardware budget.
+    BadKey,
 }
 
 /// Serialises rewrites of the kernel's shared RAM windows (Linux `cpa_lock`).
@@ -91,6 +100,15 @@ static RAM_TYPES: IrqSafeSpinLock<BTreeMap<u64, MemoryType>> =
 static RETYPED: AtomicUsize = AtomicUsize::new(0);
 /// Pages [`WcPages`] could not restore and therefore never freed.
 static LEAKED: AtomicU64 = AtomicU64::new(0);
+
+/// Page frame number → protection key of every page
+/// [`set_pages_protection_key`] tagged. Absent means key 0 (FRAME)
+/// or a leaf keyed by its own allocator (module text, domain
+/// stacks), which this registry does not own.
+static KEYED: IrqSafeSpinLock<BTreeMap<u64, u8>> = IrqSafeSpinLock::new(BTreeMap::new());
+/// Entries in [`KEYED`]; zero keeps [`protection_key_of_page`]
+/// lock-free before any tagging.
+static KEYED_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Pages per `CPA_LOCK` hold. Each chunk costs two all-CPU TLB flushes and
 /// `CHUNK * 4 KiB` of cache-line flushes with interrupts masked.
@@ -243,6 +261,178 @@ pub unsafe fn set_pages_wb(pages: &[PhysFrame]) -> Result<(), PageAttrError> {
     Ok(())
 }
 
+/// The protection key [`set_pages_protection_key`] recorded for
+/// RAM page `phys`, if any.
+pub fn protection_key_of_page(phys: PhysAddr) -> Option<u8> {
+    if KEYED_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    KEYED.lock().get(&(phys.raw() >> 12)).copied()
+}
+
+/// Pages currently key-tagged through this module.
+pub fn keyed_pages() -> usize {
+    KEYED_COUNT.load(Ordering::Acquire)
+}
+
+/// Tag every kernel alias of `pages` with protection key `key`
+/// (#4011 S5 TCB tagging): the kernel-image window and the direct
+/// map both get the key in their 4 KiB leaf, splitting a huge
+/// alias leaf first, then every CPU's TLB is flushed. An untagged
+/// alias would be a hole in the tagging, so the alias set is the
+/// same derived set the memtype retype rewrites.
+///
+/// Each page must be System RAM, appear once, and not already be
+/// key-tagged or memtype-retyped here. On error nothing is
+/// recorded; leaves already split stay split (identical
+/// translation), and a partial key rewrite is rolled back to
+/// key 0 on the pages it touched.
+///
+/// # Safety
+/// The caller owns every page for the tagging's lifetime (TCB
+/// pages are leaked, never freed): no page may be freed or reused
+/// while tagged, and [`clear_pages_protection_key`] must run
+/// before any reuse. Every scope that touches the pages must
+/// allow `key` (or run all-allow) once this returns.
+pub unsafe fn set_pages_protection_key(pages: &[PhysFrame], key: u8) -> Result<(), PageAttrError> {
+    if key >= 16 {
+        return Err(PageAttrError::BadKey);
+    }
+    let root = kernel_root()?;
+    if pages.is_empty() {
+        return Ok(());
+    }
+    if pages
+        .iter()
+        .any(|page| !crate::frame::is_system_ram(page.start_address()))
+    {
+        return Err(PageAttrError::NotRam);
+    }
+    let pfns = distinct_pfns(pages)?;
+    {
+        let keyed = KEYED.lock();
+        let types = RAM_TYPES.lock();
+        if pfns
+            .iter()
+            .any(|pfn| keyed.contains_key(pfn) || types.contains_key(pfn))
+        {
+            return Err(PageAttrError::Busy);
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    for (index, chunk) in pages.chunks(CHUNK).enumerate() {
+        // SAFETY: forwarded contract; `root` is the recorded kernel root.
+        if let Err(error) = unsafe { x86::rekey(root, chunk, key, true) } {
+            let touched = ((index + 1) * CHUNK).min(pages.len());
+            // Roll the touched pages back to key 0. Restoring never
+            // splits, so it does not fail where the walk succeeded;
+            // if it does, record the pages as keyed so they are
+            // never reused under a key nobody recorded.
+            // SAFETY: same pages, still exclusively owned.
+            if unsafe { x86::rekey(root, &pages[..touched], 0, false) }.is_err() {
+                record_keyed(&pfns[..touched], key);
+            }
+            return Err(error);
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = root;
+    record_keyed(&pfns, key);
+    Ok(())
+}
+
+fn record_keyed(pfns: &[u64], key: u8) {
+    let mut keyed = KEYED.lock();
+    for pfn in pfns {
+        keyed.insert(*pfn, key);
+    }
+    KEYED_COUNT.fetch_add(pfns.len(), Ordering::AcqRel);
+}
+
+/// Remove the protection-key tagging of `pages`, restoring key 0
+/// on every kernel alias. Each page must be recorded by
+/// [`set_pages_protection_key`]; otherwise nothing changes.
+///
+/// # Safety
+/// As [`set_pages_protection_key`]: the caller owns the pages and
+/// no scope depends on the key once this returns.
+pub unsafe fn clear_pages_protection_key(pages: &[PhysFrame]) -> Result<(), PageAttrError> {
+    let root = kernel_root()?;
+    let pfns = distinct_pfns(pages)?;
+    if !{
+        let keyed = KEYED.lock();
+        pfns.iter().all(|pfn| keyed.contains_key(pfn))
+    } {
+        return Err(PageAttrError::Busy);
+    }
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: forwarded contract.
+    unsafe {
+        x86::rekey(root, pages, 0, false)?
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = root;
+    let mut keyed = KEYED.lock();
+    for pfn in &pfns {
+        keyed.remove(pfn);
+    }
+    KEYED_COUNT.fetch_sub(pfns.len(), Ordering::AcqRel);
+    Ok(())
+}
+
+/// Tag the pages backing kernel VA range `[va, va + len)` with
+/// protection key `key`, resolving each page through the live
+/// kernel root. Pages already tagged with `key` are skipped, so
+/// boot tagging of overlapping table ranges is idempotent; a page
+/// tagged with a different key refuses the whole range. Returns
+/// how many pages this call tagged.
+///
+/// # Safety
+/// As [`set_pages_protection_key`], for every page the range
+/// touches — including neighbours sharing a page with the range,
+/// which is why callers tag dedicated table pages or accept the
+/// co-location explicitly.
+pub unsafe fn set_va_range_protection_key(
+    va: u64,
+    len: u64,
+    key: u8,
+) -> Result<usize, PageAttrError> {
+    if key >= 16 {
+        return Err(PageAttrError::BadKey);
+    }
+    let root = kernel_root()?;
+    if len == 0 {
+        return Ok(0);
+    }
+    let first = va & !0xFFF;
+    let last = va.checked_add(len - 1).ok_or(PageAttrError::Unsupported)? & !0xFFF;
+    let mut pages = Vec::new();
+    let mut page_va = first;
+    loop {
+        // SAFETY: read-only walk of the live kernel root.
+        let phys = unsafe { crate::paging::translate(root, crate::VirtAddr::new(page_va)) }
+            .ok_or(PageAttrError::Unsupported)?;
+        let frame = PhysFrame::containing(phys);
+        match protection_key_of_page(frame.start_address()) {
+            Some(existing) if existing == key => {}
+            Some(_) => return Err(PageAttrError::Busy),
+            None => {
+                if !pages.contains(&frame) {
+                    pages.push(frame);
+                }
+            }
+        }
+        if page_va == last {
+            break;
+        }
+        page_va += 4096;
+    }
+    let tagged = pages.len();
+    // SAFETY: forwarded contract for the resolved pages.
+    unsafe { set_pages_protection_key(&pages, key)? };
+    Ok(tagged)
+}
+
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use super::{PageAttrError, CHUNK, CPA_LOCK};
@@ -382,6 +572,61 @@ mod x86 {
             let done = unsafe { retype(root, chunk, MemoryType::WriteBack) };
             result = result.and(done);
         }
+        result
+    }
+
+    /// Rewrite the protection-key field of every kernel alias of
+    /// `pages` to `key`, splitting huge alias leaves when `split`,
+    /// then invalidate every CPU's TLB. The key field is the only
+    /// bits touched; permissions and memory type are preserved.
+    ///
+    /// # Safety
+    /// `root` is the live kernel root; the caller owns `pages`
+    /// exclusively for the tagging's lifetime.
+    pub(super) unsafe fn rekey(
+        root: PhysAddr,
+        pages: &[PhysFrame],
+        key: u8,
+        split: bool,
+    ) -> Result<(), PageAttrError> {
+        let _cpa = CPA_LOCK.lock();
+        let mut global = false;
+        let mut result = Ok(());
+        'pages: for page in pages {
+            let (vas, n) = crate::text_poke::alias_vas(page.start_address().raw());
+            for &va in vas.iter().take(n) {
+                // SAFETY: CPA_LOCK held; forwarded root contract.
+                match unsafe { leaf(root, va, split) } {
+                    Ok(Some(entry)) => {
+                        // SAFETY: a present leaf of a live kernel table. One
+                        // aligned 8-byte store; the CPA lock excludes other
+                        // writers of these windows.
+                        unsafe {
+                            let raw = core::ptr::read_volatile(entry).raw();
+                            global |= raw & PtFlags::GLOBAL.bits() != 0;
+                            let next = (raw & !PtFlags::PK_MASK.bits()) | PtFlags::pk(key).bits();
+                            core::ptr::write_volatile(entry, PageTableEntry::from_raw(next));
+                        }
+                    }
+                    Ok(None) => {
+                        // A huge alias leaf with splitting declined:
+                        // the page keeps its old key there, which
+                        // would leave an untagged alias. Refuse
+                        // rather than record a tagging that is not
+                        // alias-complete.
+                        result = Err(PageAttrError::Unsupported);
+                        break 'pages;
+                    }
+                    Err(error) => {
+                        result = Err(error);
+                        break 'pages;
+                    }
+                }
+            }
+        }
+        // SAFETY: CPL=0; every VA is a mapped kernel alias. No cache
+        // maintenance: the memory type does not change.
+        unsafe { flush(pages, global, false) };
         result
     }
 

@@ -933,7 +933,7 @@ impl Native {
         #[cfg(feature = "builtin")]
         signal.set_vector(vector);
         *SIGNAL.lock() = Some(signal.clone());
-        narf_interrupts::install_handler_named(vector, "ath9k", 0, vector_irq);
+        narf_interrupts::install_handler_named_domain(vector, "ath9k", 0, vector_irq, 9);
         let msi = Msi {
             config,
             vector,

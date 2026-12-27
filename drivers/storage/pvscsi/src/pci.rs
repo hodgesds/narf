@@ -16,7 +16,7 @@ use core::fmt::Write as _;
 use narf_bus::{BarKind, BusAddr, BusDevice, BusDeviceCap, MmioRegion, ProbeError};
 use narf_capabilities::{Cap, Write};
 use narf_drivers_storage_core::scsi_disk::Attachment;
-use narf_interrupts::dispatch::install_handler_named;
+use narf_interrupts::dispatch::install_handler_named_domain;
 use narf_power::pci_intx::Intx;
 use narf_power::pci_pm::{EcamSleepIo, PciSleepIo};
 
@@ -79,7 +79,7 @@ fn setup_irq(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice, a: &Arc<Adapter
 fn msix(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice, cookie: u64) -> Option<u8> {
     let mut table = narf_bus::enable_msix(cap, device).ok()?;
     let v = narf_interrupts::vector::alloc().ok()?;
-    install_handler_named(v, "pvscsi", cookie, isr);
+    install_handler_named_domain(v, "pvscsi", cookie, isr, 10);
     table.alloc_vector()?;
     // SAFETY: we hold the device cap and own the table; the handler is in.
     unsafe { table.activate_vector(0, v, None) }.ok()?;
@@ -94,7 +94,7 @@ fn msix(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice, cookie: u64) -> Opti
 fn msi(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice, cookie: u64) -> Option<u8> {
     let mut cfg = narf_bus::msi::enable_msi(cap, device, 1).ok()?;
     let v = narf_interrupts::vector::alloc().ok()?;
-    install_handler_named(v, "pvscsi", cookie, isr);
+    install_handler_named_domain(v, "pvscsi", cookie, isr, 10);
     // SAFETY: we own the function's config space; the vector is ours.
     let _ = unsafe { narf_bus::msi::activate_msi(&mut cfg, v, None) }.ok()?;
     // SAFETY: as above.

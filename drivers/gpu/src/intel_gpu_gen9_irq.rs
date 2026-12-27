@@ -1551,11 +1551,12 @@ pub(crate) fn install(
         }
         return false;
     }
-    narf_interrupts::dispatch::install_handler_named(
+    narf_interrupts::dispatch::install_handler_named_domain(
         vector,
         "intel-gen9",
         alloc::sync::Arc::as_ptr(&controller) as u64,
         handler::<Window>,
+        11,
     );
     let installed = alloc::sync::Arc::new(Installed {
         controller,

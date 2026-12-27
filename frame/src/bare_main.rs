@@ -1840,13 +1840,16 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             unsafe {
                 let cr4 = narf_arch::x86_64::cr::read_cr4();
                 narf_arch::x86_64::cr::write_cr4(cr4 | narf_arch::x86_64::cr::CR4_PKS);
-                narf_arch::x86_64::msr::wrmsr(narf_arch::x86_64::msr::IA32_PKRS, 0);
+                narf_arch::x86_64::msr::wrmsr(
+                    narf_arch::x86_64::msr::IA32_PKRS,
+                    narf_arch::x86_64::pks::pkrs_for_neutral_frame(),
+                );
             }
             narf_arch::x86_64::pks::mark_active();
             narf_arch::set_effective_backend(narf_arch::DomainBackend::Pks);
             let _ = writeln!(
                 console::Writer,
-                "  domain enforcer: pks (CR4.PKS=1, IA32_PKRS=0 / all-allow)"
+                "  domain enforcer: pks (CR4.PKS=1, IA32_PKRS=neutral FRAME+TCB)"
             );
         }
         // PCID enforcer setup (the !PKS fallback) is DEFERRED to
@@ -2958,6 +2961,12 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 crate::x86_64::percpu::guard_irq_stack();
                 crate::x86_64::gdt::guard_ist_stacks();
                 crate::x86_64::gdt::guard_rsp0_stack();
+                // Tag the IDT/GDT/TSS pages FRAME_TCB (#4011 S5)
+                // now that the kernel root + direct map are live
+                // for the alias walk; the guarded stacks above are
+                // already TCB-keyed. No-op with
+                // `frame_confinement=off`.
+                crate::x86_64::tcb::tag_bsp_trap_tables();
 
                 // Pre-populate the vmalloc window's kernel PML4 slot in the
                 // live kernel root, BEFORE the per-domain PML4 clones and any

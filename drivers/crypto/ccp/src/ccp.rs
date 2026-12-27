@@ -1206,7 +1206,7 @@ fn setup_irq(
     use narf_interrupts::{dispatch, vector};
     let v = vector::alloc().ok()?;
     let cookie = Arc::as_ptr(dev) as u64;
-    dispatch::install_handler_named(v, "ccp", cookie, irq_handler);
+    dispatch::install_handler_named_domain(v, "ccp", cookie, irq_handler, 13);
     if let Ok(mut table) = narf_bus::enable_msix(cap, device) {
         // SAFETY: the probe owns the claimed function's MSI-X table;
         // the handler is installed before any entry is enabled.

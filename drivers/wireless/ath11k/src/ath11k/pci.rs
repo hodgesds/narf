@@ -1670,15 +1670,16 @@ unsafe fn alloc_msi(
     for i in 0..state.n_vectors {
         let v = state.base_irq + i;
         match mhi_vector_cookie(state.config, state.ep_base_data, state.n_vectors, i) {
-            Some(cookie) => crate::ath11k::platform::irq::install_handler_named(
+            Some(cookie) => crate::ath11k::platform::irq::install_handler_named_domain(
                 v,
                 "ath11k-mhi",
                 cookie,
                 mhi_msi_irq,
+                9,
             ),
-            None => {
-                crate::ath11k::platform::irq::install_handler_named(v, "ath11k", i as u64, msi_irq)
-            }
+            None => crate::ath11k::platform::irq::install_handler_named_domain(
+                v, "ath11k", i as u64, msi_irq, 9,
+            ),
         }
     }
     // SAFETY: caller owns cfg space exclusively.

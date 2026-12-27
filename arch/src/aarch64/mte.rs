@@ -138,6 +138,17 @@ impl crate::DomainPrimitive for Mte {
     }
 
     #[inline]
+    unsafe fn enter_irq_scope(domain: u8) -> Option<Self::SavedState> {
+        if !supported() {
+            return None;
+        }
+        // TCF Sync + GCR pair exclusion; MTE has no rights register,
+        // this enforces tag correctness, not per-domain denial.
+        // SAFETY: EL1, hardirq context, restored via exit_domain.
+        Some(unsafe { Self::enter_domain(0, domain) })
+    }
+
+    #[inline]
     unsafe fn enter_domain(kernel_domain: u8, driver_domain: u8) -> Self::SavedState {
         // SAFETY: pure MRS of SCTLR_EL1/GCR_EL1 — legal at EL1 with ATA=1.
         let saved = unsafe { Self::save() };

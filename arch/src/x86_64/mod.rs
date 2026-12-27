@@ -230,6 +230,18 @@ impl crate::DomainPrimitive for Pks {
     }
 
     #[inline]
+    unsafe fn enter_irq_scope(domain: u8) -> Option<Self::SavedState> {
+        if pks::is_active() {
+            // SAFETY: CR4.PKS is on; caller is on the hardirq stack.
+            Some(unsafe { pks::enter_irq_scope(domain) })
+        } else {
+            // PCID: conditional clone swap, never strip user root.
+            // SAFETY: hardirq stack per caller contract.
+            unsafe { pcid::enter_irq_scope(domain) }.map(|s| pks::SavedPkrs(s.0))
+        }
+    }
+
+    #[inline]
     unsafe fn exit_domain(saved: Self::SavedState) {
         if pks::is_active() {
             // SAFETY: CR4.PKS is on.
@@ -295,6 +307,12 @@ impl crate::DomainPrimitive for Pcid {
     unsafe fn enter_domain(kernel_domain: u8, driver_domain: u8) -> Self::SavedState {
         // SAFETY: skeleton no-op.
         unsafe { pcid::enter_domain(kernel_domain, driver_domain) }
+    }
+
+    #[inline]
+    unsafe fn enter_irq_scope(domain: u8) -> Option<Self::SavedState> {
+        // SAFETY: hardirq stack per caller contract.
+        unsafe { pcid::enter_irq_scope(domain) }
     }
 
     #[inline]

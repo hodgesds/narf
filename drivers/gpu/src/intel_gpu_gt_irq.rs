@@ -847,11 +847,12 @@ impl<M: MmioWindow + Send + 'static, R: MessageRoute> Delivery<M, R> {
             }
             return Err(error);
         }
-        narf_interrupts::dispatch::install_handler_named(
+        narf_interrupts::dispatch::install_handler_named_domain(
             vector,
             "intel-gt",
             Arc::as_ptr(&controller) as u64,
             handler::<M>,
+            11,
         );
         let delivery = Self {
             controller,

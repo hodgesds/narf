@@ -2812,7 +2812,13 @@ impl E1000 {
         // vector yet and is ignored; IMS is programmed below, so no
         // cause can fire before the device is up.
         if let Some(v) = irq_vector {
-            narf_interrupts::dispatch::install_handler_named(v, "e1000", u64::from(v), e1000_isr);
+            narf_interrupts::dispatch::install_handler_named_domain(
+                v,
+                "e1000",
+                u64::from(v),
+                e1000_isr,
+                9,
+            );
         }
 
         // 8. Adjust the PCI Command register based on which IRQ path

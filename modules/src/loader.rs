@@ -398,12 +398,31 @@ fn load_identified_elf(
     // The image is tagged with the domain its manifest asked for, so PKS can
     // tell this module's pages from every other domain's. `domain::resolve`
     // has always produced this id; nothing consumed it until now.
-    let mut mem = module_text::alloc(layout.total_pages, domain_id).map_err(LoadError::Image)?;
+    // Neutral FRAME denies domain keys: alloc/build/seal the
+    // domain-keyed image inside FRAME+TCB+domain rights.
+    // SAFETY: rights-only scope, restored below on every path.
+    let rights = unsafe {
+        <narf_arch::Domain as narf_arch::DomainPrimitive>::enter_irq_scope(domain_id.raw())
+    };
+    let mut mem = match module_text::alloc(layout.total_pages, domain_id) {
+        Ok(m) => m,
+        Err(e) => {
+            if let Some(saved) = rights {
+                // SAFETY: matching entry above.
+                unsafe { <narf_arch::Domain as narf_arch::DomainPrimitive>::exit_domain(saved) };
+            }
+            return Err(LoadError::Image(e));
+        }
+    };
 
     // Everything past this point can fail with the image already mapped,
     //    so it runs in a helper whose `Err` unmaps before propagating —
     //    otherwise a failed load leaks both frames and module VA.
     let built = build_image(image, &hdr, &manifest, &layout, &mut mem, symtab_pair);
+    if let Some(saved) = rights {
+        // SAFETY: matching entry above; image sealed by build_image.
+        unsafe { <narf_arch::Domain as narf_arch::DomainPrimitive>::exit_domain(saved) };
+    }
     let BuiltImage {
         placements,
         kallsyms,

@@ -80,6 +80,16 @@ pub struct HandlerEntry {
     /// `installed_handler_names(vector)` for diagnostics. `'static`
     /// because the entry is stored for the lifetime of the bind.
     pub name: &'static str,
+    /// Protection domain the handler is declared in (raw
+    /// `DomainId`; 0 = FRAME, the undeclared default). On PKS the
+    /// handler runs scoped to FRAME + TCB + this domain
+    /// (`DomainPrimitive::enter_irq_scope`), so a handler that
+    /// touches its device domain's keyed memory must declare it
+    /// here via [`install_handler_named_domain`]; an undeclared
+    /// handler is denied every driver domain. Backends that
+    /// cannot express the scope run the handler with trap-entry
+    /// rights and this field is bookkeeping only.
+    pub domain: u8,
 }
 
 impl core::fmt::Debug for HandlerEntry {
@@ -310,12 +320,30 @@ static SLOTS: [Slot; NUM_VECTORS] = [const { Slot::new() }; NUM_VECTORS];
 /// `cookie` is an opaque per-binding value passed back to the
 /// handler (typically a pointer cast to u64).
 pub fn install_handler_named(vector: u8, name: &'static str, cookie: u64, handler: SyncHandler) {
+    install_handler_named_domain(vector, name, cookie, handler, 0);
+}
+
+/// [`install_handler_named`] for a handler declared in protection
+/// `domain` (raw `DomainId`, 0..=15): on PKS the handler runs
+/// scoped to FRAME + TCB + `domain` and faults on every other
+/// domain's keyed memory. Declare the domain whose keyed heap /
+/// image the handler touches; FRAME (0) is the undeclared scope
+/// and denies all driver domains. Out-of-budget domains are
+/// clamped to FRAME rather than widening the scope by accident.
+pub fn install_handler_named_domain(
+    vector: u8,
+    name: &'static str,
+    cookie: u64,
+    handler: SyncHandler,
+    domain: u8,
+) {
     check_no_reentry("install_handler_named", vector);
     let mut g = SLOTS[vector as usize].handlers.lock();
     g.push(HandlerEntry {
         handler,
         cookie,
         name,
+        domain: if domain < 16 { domain } else { 0 },
     });
 }
 
@@ -394,6 +422,19 @@ pub fn installed_handler_names(vector: u8) -> Vec<&'static str> {
         .lock()
         .iter()
         .map(|h| h.name)
+        .collect()
+}
+
+/// Snapshot the declared protection domain of each handler in
+/// `vector`'s chain, in install order (0 = FRAME/undeclared).
+/// Diagnostics and tests: the census of which handlers declared
+/// a domain is what makes the IRQ scope auditable.
+pub fn installed_handler_domains(vector: u8) -> Vec<u8> {
+    SLOTS[vector as usize]
+        .handlers
+        .lock()
+        .iter()
+        .map(|h| h.domain)
         .collect()
 }
 
@@ -565,6 +606,36 @@ fn publish_interrupted_state(
     }
 }
 
+/// Run `body` inside the IRQ scope for `domain` (FRAME + TCB +
+/// `domain` on PKS), restoring the trap-entry rights after. A
+/// backend that cannot express the scope (`None`) runs `body`
+/// with the rights trap entry installed — never a silent claim
+/// of handler scoping.
+///
+/// Only real trap dispatch is scoped: there the body runs on the
+/// hardirq stack (TCB-keyed once guarded), which the scope keeps
+/// reachable. A synchronous `on_irq` call (smoke tests, driver
+/// self-tests) keeps the caller's rights instead — the caller
+/// may be on a domain-keyed stack the handler scope would deny,
+/// and it chose to run the handler inline.
+fn with_irq_scope<R>(domain: u8, body: impl FnOnce() -> R) -> R {
+    use narf_arch::DomainPrimitive;
+    if !narf_lib::context::in_trap_handler() {
+        return body();
+    }
+    // SAFETY: backend preconditions are the trait's; the PKS impl
+    // checks `pks::is_active()` itself and refuses otherwise, and
+    // the scope is exited on this CPU before returning.
+    let saved = unsafe { narf_arch::Domain::enter_irq_scope(domain) };
+    let result = body();
+    if let Some(saved) = saved {
+        // SAFETY: matching entry above, same CPU, IRQs masked by
+        // the interrupt gate / synchronous-dispatch contract.
+        unsafe { narf_arch::Domain::exit_domain(saved) };
+    }
+    result
+}
+
 fn dispatch_irq(vector: u8) {
     let s = &SLOTS[vector as usize];
 
@@ -612,7 +683,11 @@ fn dispatch_irq(vector: u8) {
             chain_was_nonempty = !g.is_empty();
             for h in g.iter() {
                 tracepoint::irq_handler_entry(u32::from(vector), h.name);
-                let status = (h.handler)(h.cookie);
+                // Each handler runs in its declared domain scope
+                // (FRAME for undeclared), never with the interrupted
+                // context's full rights and never with a chained
+                // neighbour's domain.
+                let status = with_irq_scope(h.domain, || (h.handler)(h.cookie));
                 let handled = matches!(status, IrqStatus::Handled);
                 tracepoint::irq_handler_exit(u32::from(vector), handled);
                 any_handled |= handled;
@@ -662,9 +737,13 @@ fn dispatch_irq(vector: u8) {
         if narf_lib::context::in_trap_handler() {
             let g = s.wakers.lock();
             let count = g.len();
-            for w in g.iter() {
-                w.wake_by_ref();
-            }
+            // Waking is frame work (scheduler queues): FRAME scope,
+            // no driver domain, whatever the handlers declared.
+            with_irq_scope(0, || {
+                for w in g.iter() {
+                    w.wake_by_ref();
+                }
+            });
             s.wakes_invoked.fetch_add(count as u64, Ordering::Relaxed);
             // Don't drain — wake_by_ref kept the Wakers in place.
             // Stale entries are cleaned up by `clear_waker` from

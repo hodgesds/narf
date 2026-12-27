@@ -1323,11 +1323,12 @@ pub mod compat {
             }
         }
 
-        pub fn install_handler_named(
+        pub fn install_handler_named_domain(
             _vector: u8,
             name: &'static str,
             cookie: u64,
             handler: fn(u64) -> IrqStatus,
+            _domain: u8,
         ) {
             *NAME.lock() = Some(name);
             *HANDLER.lock() = Some(handler);

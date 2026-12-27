@@ -165,7 +165,13 @@ impl PciIo {
             // terminal allocator inconsistency, never permission to reuse it.
             return false;
         }
-        narf_interrupts::install_handler_named(vector, "rtlwifi", u64::from(vector), vector_irq);
+        narf_interrupts::install_handler_named_domain(
+            vector,
+            "rtlwifi",
+            u64::from(vector),
+            vector_irq,
+            9,
+        );
         let msi = Msi {
             config,
             vector,

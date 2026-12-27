@@ -274,7 +274,7 @@ pub unsafe fn set_kernel_stack_top(top: u64) {
 /// an IRQ already in flight is not on the stack being replaced.
 pub fn guard_irq_stack() {
     const GUARDED_IRQ_STACK_BYTES: usize = 16 * 1024;
-    match narf_memory::kstack::KernelStack::alloc(GUARDED_IRQ_STACK_BYTES) {
+    match super::tcb::alloc_trap_stack(GUARDED_IRQ_STACK_BYTES) {
         Ok(stack) => {
             let (base, stack_top) = (stack.base(), stack.top());
             let top = stack_top - 8; // Linux top-8 convention, as `init_*`
@@ -388,3 +388,29 @@ fn smoke_x86_64_nmi_entry_loads_kernel_gs() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("frame/x86_64", smoke_x86_64_nmi_entry_loads_kernel_gs);
+
+/// Ranges read pre-widening by trap entry / GS block, for TCB tagging.
+pub fn tcb_ranges() -> [(&'static str, u64, u64); 4] {
+    [
+        (
+            "BSP GS block",
+            core::ptr::addr_of!(BSP_PERCPU) as u64,
+            core::mem::size_of::<PerCpu>() as u64,
+        ),
+        (
+            "NMI kernel GS",
+            core::ptr::addr_of!(NARF_X86_NMI_KERNEL_GS) as u64,
+            core::mem::size_of_val(&NARF_X86_NMI_KERNEL_GS) as u64,
+        ),
+        (
+            "NMI GS len",
+            core::ptr::addr_of!(NARF_X86_NMI_KERNEL_GS_LEN) as u64,
+            8,
+        ),
+        (
+            "NMI GS ready",
+            core::ptr::addr_of!(NARF_X86_NMI_GS_READY) as u64,
+            8,
+        ),
+    ]
+}

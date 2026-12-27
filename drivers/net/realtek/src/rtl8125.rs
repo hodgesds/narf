@@ -1398,7 +1398,7 @@ impl RtlNic {
             // affinity; the interrupt core places the vector.
             // SAFETY: caller owns device configuration.
             unsafe { table.activate_vector(0, v, None) }.map_err(|_| NicError::MsixSetup)?;
-            narf_interrupts::install_handler_named(v, "rtl8125", cookie, rtl8125_irq);
+            narf_interrupts::install_handler_named_domain(v, "rtl8125", cookie, rtl8125_irq, 9);
             // SAFETY: handler is installed, NIC interrupts remain masked.
             unsafe { table.enable() }.map_err(|_| NicError::MsixSetup)
         })();

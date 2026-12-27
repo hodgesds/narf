@@ -301,8 +301,16 @@ pub extern "C" fn _ap_start_rust(logical: u64) -> ! {
     // latent corruption bug (two CPUs' trap frames collide on one stack), and
     // skipping OSXSAVE crashes the AP on its first `xsetbv`. The user-task
     // feature only gates *runtime* migration + the syscall IRQ window.
+    // Deferred TCB tagging range from init_ap; tagged below after APIC
+    // init, so it must outlive the setup block.
+    let ap_block;
+    // SAFETY: kernel mode with IRQs still masked, the global allocator
+    // is up, and this runs exactly once per AP before it goes online,
+    // so the per-CPU GDT/TSS, percpu, syscall, and CR4/EFER setup below
+    // races nothing on this CPU.
     unsafe {
-        let (rsp0_top, irq_top) = super::gdt::init_ap();
+        let (rsp0_top, irq_top, block, block_len) = super::gdt::init_ap();
+        ap_block = (block, block_len);
         super::percpu::init_ap(id, rsp0_top, irq_top);
         super::percpu::guard_irq_stack();
         super::gdt::guard_ist_stacks();
@@ -415,9 +423,16 @@ pub extern "C" fn _ap_start_rust(logical: u64) -> ! {
         unsafe {
             let cr4 = narf_arch::x86_64::cr::read_cr4();
             narf_arch::x86_64::cr::write_cr4(cr4 | narf_arch::x86_64::cr::CR4_PKS);
-            narf_arch::x86_64::msr::wrmsr(narf_arch::x86_64::msr::IA32_PKRS, 0);
+            narf_arch::x86_64::msr::wrmsr(
+                narf_arch::x86_64::msr::IA32_PKRS,
+                narf_arch::x86_64::pks::pkrs_for_neutral_frame(),
+            );
         }
     }
+
+    // Now x2APIC is live on this AP, so the tagging shootdown can
+    // write the ICR MSR. Still before mark_online.
+    super::tcb::tag_ap_block(ap_block.0, ap_block.1);
 
     // Publish this AP's CPUID cache topology before other CPUs can observe
     // it online. Later scheduler startup reuses the immutable snapshot.
