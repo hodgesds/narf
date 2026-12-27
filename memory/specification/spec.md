@@ -2318,15 +2318,21 @@ pub fn reclaim::drop_slab() -> usize;
 /// inside the scope of a domain other than FRAME and USERSPACE_K, where
 /// system calls run (`has_own_slab`), is served from that domain's own slab
 /// pages — one central list per (domain, class), no page ever shared
-/// between domains — and charged against the domain's quota. When that slab
+/// between domains — and charged against the domain's quota. Pages are
+/// mapped in the per-domain slab window (L0/PML4 slot 280, 64 MiB
+/// sub-window per domain) through the same keying as `domain_heap`:
+/// the leaf carries the domain's PKS key on x86_64, the page is
+/// `ATTR_TAGGED` with the domain's MTE tag and allocations return
+/// tagged pointers on aarch64, and where no backend is live the
+/// window page is ordinary segregated kernel memory. When that slab
 /// refuses, `alloc_in_domain` and `slab::alloc` fail. For a driver domain
-/// the global allocator then takes the memory from the shared heap,
-/// uncharged and counted in `shared_fallbacks`, because a null there panics
-/// the kernel. Frees
-/// route by the owner recorded in the frame descriptor, so cross-domain
-/// frees return home. Pages are not yet
-/// PKS-keyed/MTE-tagged and FRAME stays open (slice 4); there is no
-/// (cpu, domain, class) magazine layer yet.
+/// the global allocator then quarantines the allocation in the
+/// domain's `domain_heap` window, charged to its usage over the
+/// limit and counted in `quarantine_fallbacks`/`quarantine_bytes`,
+/// because a null there panics the kernel; there is no shared-heap
+/// fallback. Frees route by the owner recorded in the frame
+/// descriptor, so cross-domain frees return home. FRAME stays open
+/// (slice 4 gate); there is no (cpu, domain, class) magazine layer yet.
 /// Bootstrap phases: pre-domain (bump/shared FRAME slab; domain allocation
 /// refused, fail-closed) -> transition -> ready, opened by
 /// `mark_domains_ready` once standard domains are installed, before driver
@@ -2348,8 +2354,9 @@ pub fn slab::domain::owner(ptr: NonNull<u8>) -> Option<(DomainId, usize)>;
 /// limit). Root-writable via `/sys/kernel/mm/domain_slab/domain<N>/`
 /// `limit_bytes` / `watermark_bytes`; accounting (`usage_bytes`,
 /// `footprint_bytes`, `peak_usage_bytes`, `live_objects`, `pages`,
-/// `empty_pages`, `quota_rejects`, `shared_fallbacks`,
-/// `cross_domain_frees`, ...) is readable in the same directory. Lowering a limit evicts nothing live.
+/// `empty_pages`, `quota_rejects`, `quarantine_fallbacks`,
+/// `quarantine_bytes`, `protected`, `cross_domain_frees`, ...) is
+/// readable in the same directory. Lowering a limit evicts nothing live.
 pub fn slab::domain::set_limit(domain: DomainId, bytes: usize)
     -> Result<(), DomainSlabError>;
 pub fn slab::domain::set_watermark(domain: DomainId, bytes: usize)

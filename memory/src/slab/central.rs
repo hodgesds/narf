@@ -48,6 +48,28 @@ fn frame_of(node: NonNull<FreeBlock>) -> usize {
 }
 
 fn state(frame: usize) -> Option<*mut FrameState> {
+    // A domain slab page is named by its keyed window VA, not the
+    // direct map: recover its frame through the window mapping. Any
+    // other non-direct-map pointer (module-heap quarantine block,
+    // vmalloc) has no slab record — answering `None` here is what
+    // keeps free routing from deriving a frame it does not own.
+    if super::domain::in_slab_window(frame) {
+        let physical = super::domain::window_phys(frame)?;
+        return crate::frame::cow::slab_frame_state(physical).map(|cell| cell.get());
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let base = crate::addr::direct_map_base();
+        if base != 0 && (frame as u64) < base {
+            return None;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if (frame as u64) & crate::KERNEL_PHYS_OFFSET != crate::KERNEL_PHYS_OFFSET {
+            return None;
+        }
+    }
     let physical = crate::PhysAddr::from_kernel_ptr(frame as *const u8);
     crate::frame::cow::slab_frame_state(physical).map(|cell| cell.get())
 }
@@ -83,10 +105,12 @@ pub(super) fn frame_owner(ptr: usize) -> Option<(usize, usize)> {
     Some((v / 16, v % 16))
 }
 
-/// Whether `frame` has a permanent PFN record a domain slab page can be
-/// registered in. See `register_domain`.
-pub(super) fn frame_tracked(frame: usize) -> bool {
-    state(frame).is_some()
+/// Whether the frame at `physical` has a permanent PFN record a
+/// domain slab page can be registered in. See `register_domain`.
+/// Asked by physical address because the grow path checks before the
+/// window mapping that would let `state` translate exists.
+pub(super) fn frame_tracked(physical: crate::PhysAddr) -> bool {
+    crate::frame::cow::slab_frame_state(physical).is_some()
 }
 
 #[derive(Debug)]

@@ -1054,15 +1054,23 @@ pub fn alloc(layout: Layout) -> Result<NonNull<u8>, SlabError> {
 
     // Slice 2 of #4165: with `domain_slab` on, an allocation made inside the
     // scope of a domain that has its own slab is served from that domain's
-    // pages, with its quota charged and no shared-heap fallback. One relaxed
-    // load when the flag is off.
+    // keyed window pages, with its quota charged and no shared-heap
+    // fallback. One relaxed load when the flag is off.
     if domain::enabled() {
         let dom = narf_lib::assert::current_domain();
         if domain::has_own_slab(dom) {
             let p = domain::alloc_in_domain(layout, dom)?;
             #[cfg(feature = "kasan")]
             if let Some(c) = class_for(layout.size().max(layout.align()).max(MIN_BLOCK)) {
-                kasan_alloc(p, c);
+                // Shadow is indexed by frame; name the block by its
+                // direct-map alias, not its window VA.
+                if let Some(phys) = domain::phys_of(p) {
+                    // SAFETY: `phys` is the live block's frame address.
+                    kasan_alloc(
+                        unsafe { NonNull::new_unchecked(phys.kernel_mut_ptr::<u8>()) },
+                        c,
+                    );
+                }
             }
             return Ok(p);
         }
@@ -1113,6 +1121,14 @@ pub unsafe fn dealloc(ptr: NonNull<u8>, layout: Layout) {
     // kernels that never enabled domain slab pay nothing here; once used,
     // routing stays live even if the flag is later turned off.
     if domain::ever_used() {
+        // A past-quota quarantine block lives in the domain's
+        // module-heap window, charged over its limit; settle that
+        // charge and free it there. Checked before owner routing:
+        // the window VA has no slab frame record.
+        // SAFETY: caller contract as above; the registry decides.
+        if unsafe { domain::dealloc_quarantine(ptr) } {
+            return;
+        }
         let need0 = layout.size().max(layout.align()).max(MIN_BLOCK);
         match class_for(need0) {
             Some(c) => {
@@ -1120,7 +1136,14 @@ pub unsafe fn dealloc(ptr: NonNull<u8>, layout: Layout) {
                     if dom.raw() != 0 {
                         debug_assert_eq!(owner_class, c, "domain free class mismatch");
                         #[cfg(feature = "kasan")]
-                        kasan_free(ptr, c);
+                        if let Some(phys) = domain::phys_of(ptr) {
+                            // SAFETY: `phys` is the block's frame address;
+                            // shadow is indexed by frame, not window VA.
+                            kasan_free(
+                                unsafe { NonNull::new_unchecked(phys.kernel_mut_ptr::<u8>()) },
+                                c,
+                            );
+                        }
                         // SAFETY: owner record proves this is a domain block
                         // of class `owner_class`; caller contract as above.
                         unsafe { domain::dealloc_in_domain(ptr, dom, owner_class) };
@@ -1248,7 +1271,11 @@ pub unsafe fn try_dealloc_atomic(
     };
     // A domain block's home is its owner's central list, which needs that
     // lock; atomic context defers the free instead of parking the block in
-    // a shared magazine.
+    // a shared magazine. A quarantine block likewise defers: settling
+    // its charge takes the registry lock.
+    if crate::domain_heap::owns(ptr.as_ptr()) {
+        return Err(AtomicDeallocFull);
+    }
     if domain::ever_used() {
         if let Some((dom, _)) = domain::owner(ptr) {
             if dom.raw() != 0 {

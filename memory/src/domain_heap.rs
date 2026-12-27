@@ -166,9 +166,11 @@ fn ensure_pool(domain: u8) -> bool {
     true
 }
 
-/// What makes a window page its domain's own.
+/// What makes a window page its domain's own. Shared with the per-domain
+/// slab (`slab::domain`), whose pages live in their own window but are
+/// keyed/tagged by exactly this mechanism.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Protection {
+pub(crate) enum Protection {
     /// The domain's MTE tag or PKS key.
     Key(u8),
     /// Nothing: this CPU has no protection backend (see the module docs).
@@ -288,7 +290,7 @@ pub fn owns(ptr: *const u8) -> bool {
 /// depend on which alias the caller happens to hold. Identity on x86, where
 /// the protection lives in the PTE and the pointer is ordinary.
 #[inline]
-fn canonical(a: u64) -> u64 {
+pub(crate) fn canonical(a: u64) -> u64 {
     #[cfg(target_arch = "aarch64")]
     {
         mte::with_tag(a, mte::UNTAGGED_KERNEL_TAG)
@@ -316,13 +318,49 @@ pub fn owner(ptr: *const u8) -> Option<DomainId> {
 ///
 /// # Safety
 /// Caller holds the pool lock and has established the page is unmapped.
-#[cfg(target_arch = "aarch64")]
 unsafe fn map_page(domain: u8, protection: Protection, page: usize) -> bool {
+    let Ok(frame) = crate::frame::alloc_frame() else {
+        return false;
+    };
+    // SAFETY: forwarded; the fresh frame is exclusively ours.
+    if unsafe {
+        map_domain_page(
+            window_base(domain) + (page as u64) * PAGE,
+            protection,
+            frame,
+        )
+    } {
+        true
+    } else {
+        crate::frame::free_frame(frame);
+        false
+    }
+}
+
+/// Map `frame` at `base` (an unmapped page inside a reserved kernel
+/// slot) and give it `protection`: the domain's PKS key in the leaf on
+/// x86_64, `ATTR_TAGGED` plus the domain's MTE tag on every granule on
+/// aarch64, or an ordinary kernel page where this CPU has no backend.
+/// This is the one keying mechanism; the module heap window above and
+/// the per-domain slab window (`slab::domain`) both map through it, so
+/// a slab page and a module-heap page of one domain carry the same
+/// key/tag and the same scope reaches both.
+///
+/// # Safety
+/// `base` must name an unmapped page inside a slot reserved at boot
+/// (`bpf_text::reserve_kernel_slots`), and `frame` must be exclusively
+/// the caller's. On `false` nothing is mapped and the caller still
+/// owns `frame`.
+#[cfg(target_arch = "aarch64")]
+pub(crate) unsafe fn map_domain_page(
+    base: u64,
+    protection: Protection,
+    frame: crate::frame::PhysFrame,
+) -> bool {
     use crate::aarch64::paging::PtFlags;
     let Some(root) = crate::bpf_text::kernel_root_for_mapping() else {
         return false;
     };
-    let base = window_base(domain) + (page as u64) * PAGE;
     // Tagged Normal, RW at EL1, never executable. `ATTR_TAGGED` replaces
     // `ATTR_NORMAL` rather than joining it: AttrIndx is a 3-bit field.
     let attr = match protection {
@@ -332,7 +370,16 @@ unsafe fn map_page(domain: u8, protection: Protection, page: usize) -> bool {
     let flags = PtFlags::AP_RW_EL1 | PtFlags::UXN | PtFlags::PXN | attr;
     // SAFETY: `root` is the live kernel root and the caller established
     // that this reserved domain page is currently unmapped.
-    if !unsafe { map_one(root, base, flags) } {
+    if unsafe {
+        crate::paging::map_4kb(
+            root,
+            crate::VirtAddr::new(base),
+            frame.start_address(),
+            flags,
+        )
+    }
+    .is_err()
+    {
         return false;
     }
     let Protection::Key(key) = protection else {
@@ -358,9 +405,13 @@ unsafe fn map_page(domain: u8, protection: Protection, page: usize) -> bool {
 /// # Safety
 /// Same as the aarch64 arm.
 #[cfg(target_arch = "x86_64")]
-unsafe fn map_page(domain: u8, protection: Protection, page: usize) -> bool {
+pub(crate) unsafe fn map_domain_page(
+    base: u64,
+    protection: Protection,
+    frame: crate::frame::PhysFrame,
+) -> bool {
     use crate::x86_64::paging::PtFlags;
-    let Ok(root) = kernel_root_x86() else {
+    let Some(root) = crate::bpf_text::kernel_root_for_mapping() else {
         return false;
     };
     let mut flags = PtFlags::PRESENT | PtFlags::WRITABLE | PtFlags::NO_EXEC;
@@ -368,38 +419,29 @@ unsafe fn map_page(domain: u8, protection: Protection, page: usize) -> bool {
         flags |= PtFlags::pk(key);
     }
     // SAFETY: forwarded.
-    unsafe { map_one(root, window_base(domain) + (page as u64) * PAGE, flags) }
+    unsafe {
+        crate::paging::map_4kb(
+            root,
+            crate::VirtAddr::new(base),
+            frame.start_address(),
+            flags,
+        )
+        .is_ok()
+    }
 }
 
 /// NARF runs on the two architectures above; this arm only keeps the
 /// function total.
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-unsafe fn map_page(_domain: u8, _protection: Protection, _page: usize) -> bool {
-    false
-}
-
-/// The live kernel PML4, as `bpf_text` recorded it at boot.
-#[cfg(target_arch = "x86_64")]
-fn kernel_root_x86() -> Result<crate::PhysAddr, ()> {
-    crate::bpf_text::kernel_root_for_mapping().ok_or(())
-}
-
-/// Map one fresh frame at `base` with `flags`.
 ///
 /// # Safety
-/// `base` must name an unmapped page inside the reserved slot.
-unsafe fn map_one(root: crate::PhysAddr, base: u64, flags: crate::paging::PtFlags) -> bool {
-    let Ok(frame) = crate::frame::alloc_frame() else {
-        return false;
-    };
-    let va = crate::VirtAddr::new(base);
-    // SAFETY: `root` is the live kernel root, the slot was reserved at
-    // boot, and `frame` is freshly allocated and exclusively ours.
-    if unsafe { crate::paging::map_4kb(root, va, frame.start_address(), flags) }.is_err() {
-        crate::frame::free_frame(frame);
-        return false;
-    }
-    true
+/// Same as the aarch64 arm.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+pub(crate) unsafe fn map_domain_page(
+    _base: u64,
+    _protection: Protection,
+    _frame: crate::frame::PhysFrame,
+) -> bool {
+    false
 }
 
 #[inline]
@@ -589,9 +631,23 @@ fn domain_key(domain: DomainId) -> Option<u8> {
     }
 }
 
+/// The protection a new page of `domain` gets: its key/tag where this
+/// CPU has a backend, [`Protection::None`] where it has none, and
+/// `None` (the outer one) where a backend is live but the domain has
+/// no key/tag to give — the caller must refuse rather than map the
+/// page unprotected on a machine that could have protected it.
+#[inline]
+pub(crate) fn protection_for(domain: DomainId) -> Option<Protection> {
+    if is_protected() {
+        domain_key(domain).map(Protection::Key)
+    } else {
+        Some(Protection::None)
+    }
+}
+
 /// Turn a window address into the pointer a caller should hold.
 #[inline]
-fn caller_ptr(va: u64, protection: Protection) -> *mut u8 {
+pub(crate) fn caller_ptr(va: u64, protection: Protection) -> *mut u8 {
     #[cfg(target_arch = "aarch64")]
     if let Protection::Key(key) = protection {
         return mte::with_tag(va, key) as *mut u8;
@@ -626,13 +682,8 @@ pub fn alloc_result(layout: Layout, domain: DomainId) -> Result<*mut u8, AllocRe
     if layout.size() as u64 > DOMAIN_STRIDE || layout.align() as u64 > DOMAIN_STRIDE {
         return Err(refuse(AllocRefusal::Oversized));
     }
-    let protection = if is_protected() {
-        match domain_key(domain) {
-            Some(key) => Protection::Key(key),
-            None => return Err(refuse(AllocRefusal::UntaggableDomain)),
-        }
-    } else {
-        Protection::None
+    let Some(protection) = protection_for(domain) else {
+        return Err(refuse(AllocRefusal::UntaggableDomain));
     };
     alloc_in(layout, domain, protection).map_err(refuse)
 }

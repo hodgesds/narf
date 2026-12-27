@@ -106,6 +106,7 @@ use crate::{PhysAddr, VirtAddr};
 //              file's "273" comment is wrong; 0xFFFF_8800_0000_0000 >> 39
 //              is 0x110 = 272)
 //   279        guarded kernel stacks              (`kstack.rs`)
+//   280        per-domain slab window             (`slab/domain.rs`)
 //   384..=510  kernel direct map                  (`addr.rs`)
 //   511        kernel image (-2 GiB)              (`mmu.rs`)
 //
@@ -401,6 +402,10 @@ pub fn reserve_kernel_slots() -> Result<(), TextError> {
             // every CPU in every address space, so the slot's table must be
             // shared before the first user root copies the kernel half.
             crate::kstack::KSTACK_L0_SLOT,
+            // Per-domain slab window (`slab::domain`): domain slab pages
+            // are mapped keyed/tagged there, in every address space a
+            // driver scope can run in.
+            crate::slab::domain::SLAB_L0_SLOT,
         ] {
             // SAFETY: `root` is the live kernel PML4, identity-reachable
             // (page tables live in low RAM), and we are single-threaded on the
@@ -426,6 +431,7 @@ pub fn reserve_kernel_slots() -> Result<(), TextError> {
             // top-level entry present in every address space before first use.
             crate::domain_heap::HEAP_L0_SLOT,
             crate::kstack::KSTACK_L0_SLOT,
+            crate::slab::domain::SLAB_L0_SLOT,
         ] {
             // SAFETY: same as x86_64 — live kernel root, single-threaded BSP.
             unsafe { reserve_slot_aarch64(root, slot)? };

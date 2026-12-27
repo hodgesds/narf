@@ -157,7 +157,9 @@ impl HeapBackend for SlabBackend {
     }
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // A null here is a panic in most callers, so a driver whose own slab
-        // refuses gets the memory from the shared heap.
+        // refuses past its quota is quarantined in its own keyed
+        // module-heap window, charged over the limit — never the
+        // shared heap. See `slab::domain::alloc_past_quota`.
         match crate::slab::alloc(layout)
             .or_else(|refusal| crate::slab::domain::alloc_past_quota(layout, refusal))
         {
