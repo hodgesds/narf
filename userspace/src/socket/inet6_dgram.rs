@@ -10,6 +10,7 @@
 
 use super::*;
 use narf_net::ipv6::route::{Flow6, NextHop};
+use narf_net::netlink_diag::UserUdpPlace;
 
 const UNSPEC: [u8; 16] = [0; 16];
 const LOOPBACK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
@@ -1444,45 +1445,46 @@ pub(super) fn deliver_wire_v4_mapped(
 }
 
 pub(super) fn snapshot_in(net_ns_id: u64) -> Vec<super::Udp6SocketSnapshot> {
-    let sockets: Vec<Arc<SocketFile>> = INET6_DGRAM_BOUND
-        .lock()
-        .as_ref()
-        .map(|map| {
-            map.iter()
-                .filter(|((ns, _), _)| *ns == net_ns_id)
-                .flat_map(|(_, sockets)| sockets.iter().cloned())
-                .collect()
-        })
-        .unwrap_or_default();
-    sockets
-        .into_iter()
-        .filter_map(|socket| {
-            let uid = socket.sk_uid;
-            let state = socket.state.lock();
-            let SocketState::Inet6Dgram {
-                local_addr,
-                local_port,
-                rmem,
-                peer,
-                ..
-            } = &*state
-            else {
-                return None;
-            };
-            let (remote_addr, remote_port) = peer
-                .map(|(addr, port, _)| (addr, port))
-                .unwrap_or(([0; 16], 0));
-            Some(super::Udp6SocketSnapshot {
-                local_addr: *local_addr,
-                local_port: *local_port,
-                remote_addr,
-                remote_port,
-                state_code: if peer.is_some() { 0x01 } else { 0x07 },
-                tx_queue: 0,
-                rx_queue: rmem.bytes().min(u32::MAX as usize) as u32,
-                uid,
-                inode: socket.inode.ino,
-            })
-        })
+    udp_diag::all_of(net_ns_id, bound_from)
+        .iter()
+        .filter_map(|socket| snapshot_of(socket))
         .collect()
+}
+
+/// The next few bound sockets of namespace `net_ns_id` behind `from`.
+pub(super) fn bound_from(net_ns_id: u64, from: UserUdpPlace) -> udp_diag::Bound {
+    let bound = INET6_DGRAM_BOUND.lock();
+    bound
+        .as_ref()
+        .map_or_else(Vec::new, |map| udp_diag::next_of(map, net_ns_id, from))
+}
+
+/// The row of `socket`, unless it has been closed.
+pub(super) fn snapshot_of(socket: &SocketFile) -> Option<super::Udp6SocketSnapshot> {
+    let uid = socket.sk_uid;
+    let state = socket.state.lock();
+    let SocketState::Inet6Dgram {
+        local_addr,
+        local_port,
+        rmem,
+        peer,
+        ..
+    } = &*state
+    else {
+        return None;
+    };
+    let (remote_addr, remote_port) = peer
+        .map(|(addr, port, _)| (addr, port))
+        .unwrap_or(([0; 16], 0));
+    Some(super::Udp6SocketSnapshot {
+        local_addr: *local_addr,
+        local_port: *local_port,
+        remote_addr,
+        remote_port,
+        state_code: if peer.is_some() { 0x01 } else { 0x07 },
+        tx_queue: 0,
+        rx_queue: rmem.bytes().min(u32::MAX as usize) as u32,
+        uid,
+        inode: socket.inode.ino,
+    })
 }

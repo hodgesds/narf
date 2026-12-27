@@ -51,12 +51,12 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::fib_rules::{RuleFlow, RuleSet, THIS_HOST};
+use crate::fib_rules::{RuleFlow, RuleSet, Shown, THIS_HOST};
 use crate::ifaddr::{iface_addrs, prefix_to_mask, IfaceAddr};
 use crate::ipv4::Ipv4Addr;
 use crate::obj_memory::ObjMemory;
 use crate::per_net::PerNet;
-use crate::prefix_trie::{At, PrefixTrie};
+use crate::prefix_trie::{At, Place, PrefixTrie};
 
 mod hops;
 mod nexthop;
@@ -761,6 +761,7 @@ pub fn route_list_in(net_ns_id: u64) -> Vec<Route> {
 }
 
 /// [`route_list_in`] with what the tables know of the routes besides.
+#[cfg(any(test, feature = "kernel-test"))]
 pub(crate) fn alias_list_in(net_ns_id: u64) -> Vec<FibAlias> {
     ROUTE_TABLE
         .of(net_ns_id)
@@ -768,6 +769,57 @@ pub(crate) fn alias_list_in(net_ns_id: u64) -> Vec<FibAlias> {
         .aliases()
         .cloned()
         .collect()
+}
+
+/// The next few routes of namespace `net_ns_id` from `place` on, of all tables or
+/// of `only` one, each with the place behind it, and the place to go on from;
+/// `None` behind the last (`fib_table_dump`).
+pub(crate) fn aliases_from(
+    net_ns_id: u64,
+    mut place: Place,
+    only: Option<u32>,
+) -> (Vec<(Place, FibAlias)>, Option<Place>) {
+    /// So many routes are taken, and tables without one looked at, with the lock
+    /// held.
+    const TAKEN: usize = 32;
+    let fib = ROUTE_TABLE.of(net_ns_id);
+    let fib = fib.lock();
+    let mut taken = Vec::with_capacity(TAKEN);
+    if let Some(only) = only.filter(|only| *only != place.table) {
+        place = Place::start_of(only);
+    }
+    let first = fib.tables.partition_point(|(id, _)| *id < place.table);
+    for (looked_at, (id, table)) in fib.tables[first..].iter().enumerate() {
+        if only.is_some_and(|only| only != *id) {
+            break;
+        }
+        if *id != place.table {
+            place = Place::start_of(*id);
+        }
+        let mut walk = table.by_address_from(place);
+        while let Some(alias) = walk.next() {
+            if taken.len() == TAKEN {
+                return (taken, Some(place));
+            }
+            place = walk.place(*id);
+            taken.push((place, alias.clone()));
+        }
+        if looked_at == TAKEN {
+            return (taken, id.checked_add(1).map(Place::start_of));
+        }
+    }
+    (taken, None)
+}
+
+/// Whether the local table of namespace `net_ns_id` has 127.0.0.0/8 out of `lo`.
+pub(crate) fn has_loopback_in(net_ns_id: u64) -> bool {
+    let fib = ROUTE_TABLE.of(net_ns_id);
+    let fib = fib.lock();
+    let Some(local) = fib.table(TABLE_LOCAL) else {
+        return false;
+    };
+    let at = local.find(key(Ipv4Addr([127, 0, 0, 0])), 8);
+    at.is_some_and(|at| local.items(at).iter().any(|a| a.route.iface == "lo"))
 }
 
 /// Whether there is a table `id` (`fib_get_table`). The local table and main
@@ -818,7 +870,13 @@ pub(crate) fn has_rules_in(net_ns_id: u64) -> bool {
     RULES_CHANGED.load(Ordering::Relaxed) && ROUTE_TABLE.of(net_ns_id).lock().rules.is_changed()
 }
 
+/// [`RuleSet::list_from`] of the rules of namespace `net_ns_id`.
+pub(crate) fn fib_rules_from(net_ns_id: u64, place: (u32, usize)) -> Vec<Shown> {
+    ROUTE_TABLE.of(net_ns_id).lock().rules.list_from(place)
+}
+
 /// The rules of namespace `net_ns_id` in their order, the default ones too.
+#[cfg(any(test, feature = "kernel-test"))]
 pub fn fib_rules_in(net_ns_id: u64) -> Vec<FibRule> {
     ROUTE_TABLE.of(net_ns_id).lock().rules.list()
 }

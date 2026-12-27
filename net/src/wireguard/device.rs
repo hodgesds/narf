@@ -1513,7 +1513,17 @@ pub struct PeerSnapshot {
     pub last_handshake: (i64, i64),
     pub rx_bytes: u64,
     pub tx_bytes: u64,
-    pub allowed_ips: Vec<AllowedIp>,
+    /// Each with its place ([`AllowedIps::entries_from`]).
+    pub allowed_ips: Vec<(u64, AllowedIp)>,
+}
+
+/// Where a listing of a device's peers goes on: behind the peer `peer`, and in
+/// the one after that behind the allowed IP `ip` of `ip_of`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PeerPlace {
+    pub peer: PeerId,
+    pub ip_of: PeerId,
+    pub ip: u64,
 }
 
 /// The device as `WG_CMD_GET_DEVICE` reports it.
@@ -1526,23 +1536,39 @@ pub struct DeviceSnapshot {
     pub fwmark: u32,
     pub private_key: Option<Zeroizing<[u8; 32]>>,
     pub public_key: Option<[u8; 32]>,
+    /// Those behind the place that was asked for.
     pub peers: Vec<PeerSnapshot>,
-    pub allowedips_seq: u64,
     pub update_gen: u32,
 }
 
 impl WgDevice {
-    /// Everything a dump reports.
-    pub fn snapshot(&self) -> DeviceSnapshot {
+    /// What a dump reports: the device, and of its peers behind `place` more than
+    /// fit in `room` bytes, unless there are no more.
+    pub fn snapshot(&self, place: PeerPlace, room: usize) -> DeviceSnapshot {
+        /// What a peer and an allowed IP take in the message at least.
+        const PEER_BYTES: usize = 40;
+        const IP_BYTES: usize = 28;
         let ndev = crate::iface::lookup_uid(self.uid);
         let identity = self.identity();
+        let update_gen = self.update_gen();
+        let mut taken = 0;
         let cfg = self.cfg.lock();
-        let peers = cfg
-            .peers
+        // The numbers of the peers go up.
+        let first = cfg.peers.partition_point(|p| p.id <= place.peer);
+        let peers = cfg.peers[first..]
             .iter()
-            .map(|p| {
+            .map_while(|p| {
+                if taken > room {
+                    return None;
+                }
+                taken += PEER_BYTES;
+                let last = if p.id == place.ip_of { place.ip } else { 0 };
+                let ips = room.saturating_sub(taken) / IP_BYTES + 1;
+                let allowed_ips: Vec<_> =
+                    cfg.allowedips.entries_from(p.id, last).take(ips).collect();
+                taken += allowed_ips.len() * IP_BYTES;
                 let st = p.state.lock();
-                PeerSnapshot {
+                Some(PeerSnapshot {
                     id: p.id,
                     public_key: p.public_key,
                     preshared_key: Zeroizing::new(st.handshake.preshared_key),
@@ -1551,8 +1577,8 @@ impl WgDevice {
                     last_handshake: (st.last_handshake.0 as i64, i64::from(st.last_handshake.1)),
                     rx_bytes: p.rx_bytes.load(Ordering::Relaxed),
                     tx_bytes: p.tx_bytes.load(Ordering::Relaxed),
-                    allowed_ips: cfg.allowedips.entries(p.id),
-                }
+                    allowed_ips,
+                })
             })
             .collect();
         DeviceSnapshot {
@@ -1565,8 +1591,7 @@ impl WgDevice {
                 .then(|| Zeroizing::new(*identity.private())),
             public_key: identity.has_identity().then(|| *identity.public()),
             peers,
-            allowedips_seq: cfg.allowedips.seq(),
-            update_gen: self.update_gen(),
+            update_gen,
         }
     }
 

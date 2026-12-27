@@ -575,7 +575,7 @@ fn netlink(name: &str) -> R {
     let k3 = x25519_pub(&[0x33; 32]);
     let psk = [0x44; 32];
     let dev = device::by_name_in(0, name).ok_or("device")?;
-    let index = dev.snapshot().ifindex;
+    let index = dev.snapshot(Default::default(), 0).ifindex;
     let base = || SetDeviceBuilder::default().ifname(name);
 
     // Lookup errors (`lookup_interface`) and permissions.

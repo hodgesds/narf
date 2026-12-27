@@ -1187,6 +1187,14 @@ impl NetXfrm {
         all.into_iter().map(|(_, x)| x).collect()
     }
 
+    /// The next few SAs that are older than the one with the number `than`, the
+    /// newest first, each with its number (`xfrm_state_walk`).
+    pub fn states_before(&self, than: u64) -> Vec<(u64, Arc<XfrmState>)> {
+        let sad = self.sad.lock();
+        let older = sad.states.older(than).take(super::WALKED);
+        older.map(|(at, x)| (at, x.clone())).collect()
+    }
+
     /// `xfrm_alloc_spi`: give the larval state `x` an SPI in
     /// `[min, max]` that no other SA of its protocol has
     /// (`xfrm_state_lookup_spi_proto`); `-ENOENT` when there is none. Each free SPI is as likely as another; the SAD is

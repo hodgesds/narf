@@ -19,9 +19,8 @@
 //! `NETLINK_XFRM` (protocol 6): the key-manager interface `ip xfrm`,
 //! strongSwan's kernel-netlink plugin and libreswan's XFRM back end use.
 //!
-//! [`handle`] takes one datagram from a socket and returns the messages
-//! to queue on it (replies, dump parts, `NLMSG_DONE`, errors and acks in
-//! `netlink_ack`'s shape). Kernel events go out through
+//! [`answer`] takes one message from a socket and returns what to queue on
+//! it: replies, errors and acks in `netlink_ack`'s shape, or a dump. Kernel events go out through
 //! [`super::multicast`] to the `XFRMNLGRP_*` groups. Every request needs
 //! `CAP_NET_ADMIN` (`-EPERM` otherwise), `GET`s included. Built as with
 //! `CONFIG_XFRM_SUB_POLICY` (`XFRMA_POLICY_TYPE` takes main and sub
@@ -29,6 +28,7 @@
 //! `CONFIG_XFRM_MIGRATE` (`XFRM_MSG_MIGRATE`, `XFRM_MSG_MIGRATE_STATE`;
 //! see [`super::migrate`]).
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -41,10 +41,10 @@ use super::policy::{validate_tmpls, verify_policy_info, XfrmPolicy, XfrmTmpl};
 use super::state::*;
 use super::uapi::*;
 use super::NetXfrm;
+use crate::netlink_dump::{Answer, Callback, Dump, NoSocket, Reader, Skb, Walk};
 
 const NLMSG_HDRLEN: usize = 16;
 const NLMSG_ERROR: u16 = 2;
-const NLMSG_DONE: u16 = 3;
 const NLMSG_MIN_TYPE: u16 = 0x10;
 const NLM_F_MULTI: u16 = 0x02;
 const NLM_F_ACK: u16 = 0x04;
@@ -113,11 +113,6 @@ fn ack(err: i32, req: &[u8], portid: u32) -> Vec<u8> {
     v.extend_from_slice(&portid.to_ne_bytes());
     v.extend_from_slice(&body);
     v
-}
-
-/// `netlink_dump_done`.
-fn done(seq: u32, portid: u32) -> Vec<u8> {
-    Msg::new(NLMSG_DONE, NLM_F_MULTI, seq, portid, &0i32.to_ne_bytes()).finish()
 }
 
 /// Parsed attributes (`nlmsg_parse_deprecated` against `xfrma_policy`):
@@ -251,8 +246,8 @@ struct Req<'a> {
     attrs: Attrs<'a>,
 }
 
-/// Handle one datagram on a `NETLINK_XFRM` socket in `net_ns_id`.
-/// `admin`: the sender may use `CAP_NET_ADMIN` in the namespace.
+/// The messages that answer one datagram on a `NETLINK_XFRM` socket: those of
+/// [`answer`] for each message in it.
 pub fn handle(net_ns_id: u64, admin: bool, portid: u32, datagram: &[u8]) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     let mut b = datagram;
@@ -261,33 +256,42 @@ pub fn handle(net_ns_id: u64, admin: bool, portid: u32, datagram: &[u8]) -> Vec<
         if len < NLMSG_HDRLEN || len > b.len() {
             break;
         }
-        let msg = &b[..len];
-        let ty = rd_u16(msg, 4);
-        let flags = rd_u16(msg, 6);
-        let res = if ty < NLMSG_MIN_TYPE {
-            Ok(true)
-        } else {
-            rcv_msg(net_ns_id, admin, portid, msg, &mut out)
-        };
-        match res {
-            Err(e) => out.push(ack(e, msg, portid)),
-            Ok(true) if flags & NLM_F_ACK != 0 => out.push(ack(0, msg, portid)),
-            Ok(_) => {}
-        }
+        let answer = answer(net_ns_id, admin, portid, &b[..len]);
+        out.append(&mut answer.into_messages(false, &NoSocket));
         b = &b[align4(len).min(b.len())..];
     }
     out
 }
 
-/// `xfrm_user_rcv_msg`: replies go to `out`; `Ok(false)` for a dump,
-/// which `NLMSG_DONE` ends instead of an ack.
+/// The answer to `request`, one whole message, on a `NETLINK_XFRM` socket in
+/// `net_ns_id`. `admin`: the sender may use `CAP_NET_ADMIN` in the namespace.
+pub fn answer(net_ns_id: u64, admin: bool, portid: u32, request: &[u8]) -> Answer {
+    let len = rd_u32(request, 0) as usize;
+    let msg = &request[..len.clamp(NLMSG_HDRLEN, request.len())];
+    let mut out = Vec::new();
+    let result = if rd_u16(msg, 4) < NLMSG_MIN_TYPE {
+        Ok(None)
+    } else {
+        rcv_msg(net_ns_id, admin, portid, msg, &mut out)
+    };
+    match result {
+        Ok(Some(dump)) => return Answer::Dump(dump),
+        Err(e) => out.push(ack(e, msg, portid)),
+        Ok(None) if rd_u16(msg, 6) & NLM_F_ACK != 0 => out.push(ack(0, msg, portid)),
+        Ok(None) => {}
+    }
+    Answer::Messages(out)
+}
+
+/// `xfrm_user_rcv_msg`: replies go to `out`. A dump, which `NLMSG_DONE` ends
+/// instead of an ack, is returned.
 fn rcv_msg(
     net_ns_id: u64,
     admin: bool,
     portid: u32,
     msg: &[u8],
     out: &mut Vec<Vec<u8>>,
-) -> Result<bool, i32> {
+) -> Result<Option<Box<Dump>>, i32> {
     let ty = rd_u16(msg, 4);
     if ty > XFRM_MSG_MAX {
         return Err(EINVAL);
@@ -304,13 +308,16 @@ fn rcv_msg(
         // `xfrm_dump_sa` parses `XFRMA_ADDRESS_FILTER` / `XFRMA_PROTO`
         // right after the header (`nlmsg_parse_deprecated(nlh, 0, …)`).
         let attrs = Attrs::parse(payload).unwrap_or(Attrs([None; XFRMA_MAX as usize + 1]));
-        if ty == XFRM_MSG_GETSA {
-            dump_sa(&n, seq, portid, &attrs, out);
+        let walk: Box<dyn Walk> = if ty == XFRM_MSG_GETSA {
+            Box::new(Sas::new(n, seq, &attrs))
         } else {
-            dump_policy(&n, seq, portid, out);
-        }
-        out.push(done(seq, portid));
-        return Ok(false);
+            Box::new(Policies {
+                n,
+                seq,
+                place: PolicyPlace::Table(u64::MAX),
+            })
+        };
+        return Ok(Some(Dump::new(seq, walk)));
     }
     let min = msg_min(ty).ok_or(EINVAL)?;
     if payload.len() < min {
@@ -392,7 +399,7 @@ fn rcv_msg(
         XFRM_MSG_MIGRATE_STATE => do_migrate_state(&r),
         _ => Err(EINVAL),
     };
-    res.map(|()| true)
+    res.map(|()| None)
 }
 
 // ── SAs ────────────────────────────────────────────────────────────────
@@ -817,25 +824,67 @@ fn state_msg(x: &XfrmState, ty: u16, flags: u16, seq: u32, pid: u32) -> Vec<u8> 
 }
 
 /// `xfrm_dump_sa` with its `XFRMA_PROTO` / `XFRMA_ADDRESS_FILTER`.
-fn dump_sa(n: &NetXfrm, seq: u32, portid: u32, a: &Attrs, out: &mut Vec<Vec<u8>>) {
-    let proto = a.u8(XFRMA_PROTO).unwrap_or(0);
-    let filter = a
-        .get(XFRMA_ADDRESS_FILTER)
-        .map(|f| (rd_addr(f, 0), rd_addr(f, 16), rd_u16(f, 32), f[34], f[35]));
-    for x in n.states() {
-        if !proto_match(x.proto, proto) {
-            continue;
+struct Sas {
+    n: Arc<NetXfrm>,
+    seq: u32,
+    proto: u8,
+    filter: Option<AddressFilter>,
+    /// The number of the last one, as in [`NetXfrm::states_before`].
+    last: u64,
+}
+
+/// `struct xfrm_address_filter`.
+struct AddressFilter {
+    saddr: XAddr,
+    daddr: XAddr,
+    family: u16,
+    splen: u8,
+    dplen: u8,
+}
+
+impl Sas {
+    fn new(n: Arc<NetXfrm>, seq: u32, a: &Attrs) -> Self {
+        Self {
+            n,
+            seq,
+            proto: a.u8(XFRMA_PROTO).unwrap_or(0),
+            filter: a.get(XFRMA_ADDRESS_FILTER).map(|f| AddressFilter {
+                saddr: rd_addr(f, 0),
+                daddr: rd_addr(f, 16),
+                family: rd_u16(f, 32),
+                splen: f[34],
+                dplen: f[35],
+            }),
+            last: u64::MAX,
         }
-        if let Some((saddr, daddr, family, splen, dplen)) = filter {
-            // `__xfrm_state_filter_match`.
-            if family != x.family
-                || !super::selector::prefix_match(&x.saddr, &saddr, splen, family)
-                || !super::selector::prefix_match(&x.daddr, &daddr, dplen, family)
-            {
-                continue;
+    }
+
+    fn wanted(&self, x: &XfrmState) -> bool {
+        // `__xfrm_state_filter_match`.
+        let fits = |f: &AddressFilter| {
+            f.family == x.family
+                && super::selector::prefix_match(&x.saddr, &f.saddr, f.splen, f.family)
+                && super::selector::prefix_match(&x.daddr, &f.daddr, f.dplen, f.family)
+        };
+        proto_match(x.proto, self.proto) && self.filter.as_ref().is_none_or(fits)
+    }
+}
+
+impl Walk for Sas {
+    fn pass(&mut self, skb: &mut Skb, _cb: &mut Callback, reader: &dyn Reader) -> Result<(), i32> {
+        loop {
+            let states = self.n.states_before(self.last);
+            if states.is_empty() {
+                return Ok(());
             }
+            for (at, x) in states {
+                if self.wanted(&x) {
+                    skb.put(&state_msg(&x, XFRM_MSG_NEWSA, NLM_F_MULTI, self.seq, 0), 0)?;
+                }
+                self.last = at;
+            }
+            reader.cond_resched();
         }
-        out.push(state_msg(&x, XFRM_MSG_NEWSA, NLM_F_MULTI, seq, portid));
     }
 }
 
@@ -1324,28 +1373,54 @@ pub(crate) fn policy_msg(
 
 /// `xfrm_dump_policy`: newest first (`policy_all` is head-inserted),
 /// socket policies included with their `XFRM_POLICY_MAX + dir`.
-fn dump_policy(n: &NetXfrm, seq: u32, portid: u32, out: &mut Vec<Vec<u8>>) {
-    let mut all = n.policies();
-    all.sort_by_key(|(_, p)| core::cmp::Reverse(p.insert_pos()));
-    for (dir, p) in all {
-        out.push(policy_msg(
-            &p,
-            dir,
-            XFRM_MSG_NEWPOLICY,
-            NLM_F_MULTI,
-            seq,
-            portid,
-        ));
+struct Policies {
+    n: Arc<NetXfrm>,
+    seq: u32,
+    place: PolicyPlace,
+}
+
+/// Behind which policy a dump goes on: one of the namespace, by its number
+/// ([`NetXfrm::policies_before`]), or one of a socket.
+#[derive(Clone, Copy)]
+enum PolicyPlace {
+    Table(u64),
+    Sockets(Option<super::sock::PolicyPlace>),
+}
+
+impl Policies {
+    /// The next few policies, each with its place and its direction in a message.
+    fn next(&self) -> Vec<(PolicyPlace, u8, Arc<XfrmPolicy>)> {
+        let mut last = None;
+        match self.place {
+            PolicyPlace::Table(than) => {
+                let policies = self.n.policies_before(than);
+                if !policies.is_empty() {
+                    let of = |(at, dir, p)| (PolicyPlace::Table(at), dir, p);
+                    return policies.into_iter().map(of).collect();
+                }
+            }
+            PolicyPlace::Sockets(at) => last = at,
+        }
+        let policies = super::sock::socket_policies_behind(self.n.net_ns_id, last);
+        let of = |(at, dir, p)| (PolicyPlace::Sockets(Some(at)), XFRM_POLICY_MAX + dir, p);
+        policies.into_iter().map(of).collect()
     }
-    for (dir, p) in super::sock::socket_policies(n.net_ns_id) {
-        out.push(policy_msg(
-            &p,
-            XFRM_POLICY_MAX + dir,
-            XFRM_MSG_NEWPOLICY,
-            NLM_F_MULTI,
-            seq,
-            portid,
-        ));
+}
+
+impl Walk for Policies {
+    fn pass(&mut self, skb: &mut Skb, _cb: &mut Callback, reader: &dyn Reader) -> Result<(), i32> {
+        loop {
+            let policies = self.next();
+            if policies.is_empty() {
+                return Ok(());
+            }
+            for (at, dir, p) in policies {
+                let message = policy_msg(&p, dir, XFRM_MSG_NEWPOLICY, NLM_F_MULTI, self.seq, 0);
+                skb.put(&message, 0)?;
+                self.place = at;
+            }
+            reader.cond_resched();
+        }
     }
 }
 

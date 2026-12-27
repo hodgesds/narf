@@ -3409,13 +3409,18 @@ fn update_path_mtu(net_ns_id: u64, iface: &str, ifindex: u32, body: &[u8]) {
     );
 }
 
-/// The destinations in `net_ns_id` whose path MTU is known, with it and when
-/// it is forgotten.
-pub(crate) fn path_mtus_in(net_ns_id: u64) -> Vec<([u8; 16], u32, u64)> {
+/// The next `count` destinations in `net_ns_id` behind `last`, or the first ones,
+/// whose path MTU is known, with it and when it is forgotten.
+pub(crate) fn path_mtus_behind(
+    net_ns_id: u64,
+    last: Option<[u8; 16]>,
+    count: usize,
+) -> Vec<([u8; 16], u32, u64)> {
     let now = narf_scheduler::narf_time::monotonic_ns();
     PMTU.lock()
-        .iter_in(net_ns_id)
+        .iter_behind(net_ns_id, last)
         .filter(|(_, known)| now < known.expires_ns)
+        .take(count)
         .map(|(dst, known)| (*dst, known.mtu, known.expires_ns))
         .collect()
 }

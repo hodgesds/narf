@@ -1507,17 +1507,19 @@ fn nl_exchange(fd: u64, request: &[u8]) -> Result<Vec<Vec<u8>>, &'static str> {
     }
     let mut replies = Vec::new();
     loop {
-        let Ok(msg) = recv_vec(fd, 8192) else {
+        let Ok(datagram) = recv_vec(fd, 8192) else {
             return Ok(replies);
         };
-        if msg.len() < 16 {
+        if datagram.len() < 16 {
             return Err("short NETLINK_CRYPTO reply");
         }
-        let kind = u16::from_ne_bytes([msg[4], msg[5]]);
-        let multi = u16::from_ne_bytes([msg[6], msg[7]]) & 0x2 != 0;
-        replies.push(msg);
-        if kind == NLMSG_ERROR || kind == NLMSG_DONE || !multi {
-            return Ok(replies);
+        for msg in narf_net::netlink_dump::messages(&datagram) {
+            let kind = u16::from_ne_bytes([msg[4], msg[5]]);
+            let multi = u16::from_ne_bytes([msg[6], msg[7]]) & 0x2 != 0;
+            replies.push(msg.to_vec());
+            if kind == NLMSG_ERROR || kind == NLMSG_DONE || !multi {
+                return Ok(replies);
+            }
         }
     }
 }

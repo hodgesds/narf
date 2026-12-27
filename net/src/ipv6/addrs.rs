@@ -31,6 +31,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_lib::errno::ENOBUFS;
 
+use crate::iface::walk::{changed, Counted};
+use crate::netlink_dump::behind;
 use crate::obj_memory::ObjMemory;
 use crate::per_net::PerNet;
 
@@ -284,6 +286,7 @@ fn insert_in(net_ns_id: u64, addr: Ipv6IfAddr, memory: ObjMemory) {
     let existed = {
         let addrs = ADDRS.of_mut(net_ns_id);
         let mut g = addrs.lock();
+        changed(net_ns_id, Counted::Ipv6);
         let same = |e: &NamespacedAddr| e.addr.iface == addr.iface && e.addr.addr == addr.addr;
         let existed = g.iter().any(same);
         g.retain(|e| !same(e));
@@ -387,6 +390,7 @@ pub(crate) fn configure_in(
 fn add_configured(mut new: NamespacedAddr, entry: &mut Ipv6IfAddr, now_ns: u64) -> Option<bool> {
     let addrs = ADDRS.of_mut(new.net_ns_id);
     let mut g = addrs.lock();
+    changed(new.net_ns_id, Counted::Ipv6);
     let known = g
         .iter_mut()
         .find(|e| e.addr.iface == entry.iface && e.addr.addr == entry.addr);
@@ -564,6 +568,7 @@ pub(crate) fn device_down(net_ns_id: u64, iface: &str) {
         }
         true
     });
+    changed(net_ns_id, Counted::Ipv6);
     if gone.iter().any(|addr| addr.scope == AddrScope::LinkLocal) {
         let mut lost = LINK_LOCAL_LOST.lock();
         if !lost
@@ -700,6 +705,7 @@ pub(super) fn autoconf_in(
         if max_addresses != 0 && i32::try_from(held).is_ok_and(|n| n >= max_addresses) {
             return false;
         }
+        changed(net_ns_id, Counted::Ipv6);
         g.push(NamespacedAddr {
             net_ns_id,
             addr: Ipv6IfAddr {
@@ -760,6 +766,7 @@ pub(crate) fn dad_pass(now_ns: u64) -> (Vec<DadProbe>, bool) {
     ADDRS.for_each(|addrs| addrs.iter_mut().for_each(&mut pass));
     // `addrconf_dad_completed`.
     for (net_ns_id, addr) in &completed {
+        changed(*net_ns_id, Counted::Ipv6);
         crate::netlink_route::rtmsg_ifaddr6(*net_ns_id, RTM_NEWADDR, addr);
         if addr.scope == AddrScope::LinkLocal && narf_lib::sysctl::ipv6::accept_ra(&addr.iface) {
             crate::ipv6_stack::send_router_solicitation(*net_ns_id, &addr.iface, addr.addr);
@@ -782,6 +789,7 @@ pub(super) fn dad_failed_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) {
         }) else {
             return;
         };
+        changed(net_ns_id, Counted::Ipv6);
         if g[at].addr.permanent() {
             g[at].addr.state = AddrState::Duplicate;
             g[at].dad = None;
@@ -823,6 +831,7 @@ pub(super) fn dad_failed_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) {
         rt_priority: 0,
         _memory: ObjMemory::default(),
     });
+    changed(net_ns_id, Counted::Ipv6);
     mc_hw_addr(net_ns_id, iface, &next_addr, true);
     super::timer::arm_tick();
 }
@@ -879,6 +888,9 @@ pub fn remove_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) -> bool {
         let at = g
             .iter()
             .position(|e| e.addr.iface == iface && &e.addr.addr == addr);
+        if at.is_some() {
+            changed(net_ns_id, Counted::Ipv6);
+        }
         at.map(|at| g.remove(at))
     };
     let Some(gone) = removed else {
@@ -939,6 +951,21 @@ pub fn list_all_in(net_ns_id: u64) -> Vec<Ipv6IfAddr> {
         .iter()
         .map(|entry| entry.addr.clone())
         .collect()
+}
+
+/// The next few addresses of namespace `net_ns_id`, each with its number: behind
+/// `last`, which had the number `index`, or the first ones.
+pub(crate) fn list_from(
+    net_ns_id: u64,
+    index: usize,
+    last: Option<[u8; 16]>,
+) -> Vec<(usize, Ipv6IfAddr)> {
+    const TAKEN: usize = 32;
+    let addrs = ADDRS.of(net_ns_id);
+    let addrs = addrs.lock();
+    let from = last.map_or(0, |last| behind(&addrs, index, |e| e.addr.addr == last));
+    let next = addrs.iter().enumerate().skip(from).take(TAKEN);
+    next.map(|(at, e)| (at, e.addr.clone())).collect()
 }
 
 /// How many addresses namespace `net_ns_id` has.
@@ -1173,6 +1200,7 @@ pub fn age_tick(now_ns: u64) -> Option<u64> {
     // Expiry drops the address's multicast groups like an
     // explicit remove; the iface lock is never taken under ADDRS.
     for (net_ns_id, iface, addr) in expired {
+        changed(net_ns_id, Counted::Ipv6);
         mc_hw_addr(net_ns_id, &iface, &addr, false);
     }
     next

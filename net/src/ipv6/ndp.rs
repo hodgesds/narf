@@ -31,6 +31,7 @@ use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::netlink_dump::behind;
 use crate::pkt_ipv6::{
     self, append_nd_option, iter_nd_options, neighbor_advertisement, neighbor_solicitation,
     router_solicitation, ICMPV6_NEIGHBOR_ADVERTISEMENT, ICMPV6_NEIGHBOR_SOLICITATION,
@@ -102,6 +103,15 @@ struct NamespacedNeigh {
 }
 
 impl NamespacedNeigh {
+    /// The neighbour with the state that it has now.
+    fn shown(&self, now_ns: u64) -> Neigh {
+        let mut neigh = self.neigh.clone();
+        if neigh.state == NeighState::Reachable && !self.connected(now_ns) {
+            neigh.state = NeighState::Stale;
+        }
+        neigh
+    }
+
     fn new(net_ns_id: u64, neigh: Neigh, now_ns: u64) -> Self {
         Self {
             net_ns_id,
@@ -431,13 +441,32 @@ pub fn neigh_list_in(net_ns_id: u64) -> Vec<Neigh> {
         .lock()
         .iter()
         .filter(|e| e.net_ns_id == net_ns_id)
-        .map(|e| {
-            let mut neigh = e.neigh.clone();
-            if neigh.state == NeighState::Reachable && !e.connected(now) {
-                neigh.state = NeighState::Stale;
-            }
-            neigh
+        .map(|e| e.shown(now))
+        .collect()
+}
+
+/// The next few of [`neigh_list_in`], each with its number: behind the one with
+/// the address `last`, which had the number `index`, or the first ones.
+pub(crate) fn neigh_list_from(
+    net_ns_id: u64,
+    index: usize,
+    last: Option<[u8; 16]>,
+) -> Vec<(usize, Neigh)> {
+    const TAKEN: usize = 32;
+    let now = now_ns();
+    let neighs = NEIGH.lock();
+    let from = last.map_or(0, |last| {
+        behind(&neighs, index, |e| {
+            e.net_ns_id == net_ns_id && e.neigh.ip == last
         })
+    });
+    neighs
+        .iter()
+        .enumerate()
+        .skip(from)
+        .filter(|(_, e)| e.net_ns_id == net_ns_id)
+        .take(TAKEN)
+        .map(|(at, e)| (at, e.shown(now)))
         .collect()
 }
 
