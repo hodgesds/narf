@@ -776,6 +776,10 @@ impl FileOps for DriCardFile {
         result
     }
 
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_2
+    }
+
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -1351,6 +1355,10 @@ impl FileOps for IntelPrimeDmaBufFile {
     fn mmap_lifetime(&self, offset: u64, len: usize) -> Option<Arc<dyn MmapLifetime>> {
         self.object.backing(offset, len).ok()?.lifetime
     }
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_2
+    }
+
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -1554,6 +1562,10 @@ impl FileOps for PrimeDmaBufFile {
     }
 
     /// Linux `dma_buf_ioctl` against the buffer's shared reservation.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_2
+    }
+
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -1641,6 +1653,10 @@ impl FileOps for VirtGpuPrimeDmaBufFile {
 
     /// Linux `dma_buf_ioctl` against the resource's shared reservation, which
     /// also holds the WRITE fence of every EXECBUFFER that referenced it.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_2
+    }
+
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -1810,6 +1826,10 @@ impl FileOps for AmdgpuDmaBufFile {
     }
 
     /// Linux `dma_buf_ioctl` against the buffer's shared reservation.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_2
+    }
+
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -2216,6 +2236,10 @@ impl FileOps for DriRenderFile {
         })();
         crate::drm_ioctl_bridge::note_drm_fd_einval(cmd, &result);
         result
+    }
+
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_2
     }
 
     fn ioctl_user<'a>(

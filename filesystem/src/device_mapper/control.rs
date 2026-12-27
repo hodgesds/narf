@@ -1117,6 +1117,10 @@ impl FileOps for Control {
             seen: AtomicU32::new(live::GLOBAL_EVENT_NR.load(Ordering::Acquire)),
         }))
     }
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_1
+    }
+
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -1166,6 +1170,10 @@ impl FileOps for ControlFile {
         live::GLOBAL_EVENTS.disarm(id);
         true
     }
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_1
+    }
+
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,

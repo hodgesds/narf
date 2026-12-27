@@ -286,6 +286,10 @@ impl FileOps for GpiochipFile {
     fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
         Box::pin(async { Err(FsError::BadFd) })
     }
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_3
+    }
+
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -394,6 +398,10 @@ impl FileOps for GpioLineFile {
     fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
         Box::pin(async { Err(FsError::BadFd) })
     }
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_3
+    }
+
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,

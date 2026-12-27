@@ -3607,13 +3607,23 @@ impl FileOps for OverlayFile {
         self.ioctl_file()?.ioctl(cmd, arg)
     }
 
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        self.ioctl_file()
+            .map(|f| f.ioctl_domain())
+            .unwrap_or(narf_lib::id::DomainId::FRAME)
+    }
+
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
         arg: u64,
         context: &'a dyn crate::IoctlContext,
     ) -> FsFuture<'a, u64> {
-        Box::pin(async move { self.ioctl_file()?.ioctl_user(cmd, arg, context).await })
+        Box::pin(async move {
+            self.ioctl_file()?
+                .ioctl_user_scoped(cmd, arg, context)
+                .await
+        })
     }
 
     fn ioctl_async<'a>(

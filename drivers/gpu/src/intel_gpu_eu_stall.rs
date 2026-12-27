@@ -510,6 +510,10 @@ impl FileOps for File {
             mtime_cycles: 0,
         }
     }
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_2
+    }
+
     fn ioctl_user<'a>(&'a self, cmd: u32, _: u64, _: &'a dyn IoctlContext) -> FsFuture<'a, u64> {
         Box::pin(async move {
             if !(self.gate.capable)() {

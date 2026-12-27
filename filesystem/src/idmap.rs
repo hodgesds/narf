@@ -531,6 +531,10 @@ impl DirOps for IdmappedDir {
         })
     }
 
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        self.inner.ioctl_domain()
+    }
+
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -542,7 +546,7 @@ impl DirOps for IdmappedDir {
                 inner: context,
                 map: &self.map,
             };
-            self.inner.ioctl_user(cmd, arg, &context).await
+            self.inner.ioctl_user_scoped(cmd, arg, &context).await
         })
     }
 
@@ -1260,6 +1264,10 @@ impl FileOps for IdmappedFile {
         self.inner.ioctl(cmd, arg)
     }
 
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        self.inner.ioctl_domain()
+    }
+
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -1271,7 +1279,7 @@ impl FileOps for IdmappedFile {
                 inner: context,
                 map: &self.map,
             };
-            self.inner.ioctl_user(cmd, arg, &context).await
+            self.inner.ioctl_user_scoped(cmd, arg, &context).await
         })
     }
 

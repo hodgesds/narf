@@ -280,6 +280,10 @@ impl FileOps for LegacyInputFile {
         Ok(Some(Arc::new(Self::open(self.node)?)))
     }
 
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_3
+    }
+
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
