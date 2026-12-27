@@ -304,6 +304,10 @@ pub extern "C" fn _ap_start_rust(logical: u64) -> ! {
     // Deferred TCB tagging range from init_ap; tagged below after APIC
     // init, so it must outlive the setup block.
     let ap_block;
+    // SAFETY: kernel mode with IRQs still masked, the global allocator
+    // is up, and this runs exactly once per AP before it goes online,
+    // so the per-CPU GDT/TSS, percpu, syscall, and CR4/EFER setup below
+    // races nothing on this CPU.
     unsafe {
         let (rsp0_top, irq_top, block, block_len) = super::gdt::init_ap();
         ap_block = (block, block_len);

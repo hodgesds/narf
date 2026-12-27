@@ -904,7 +904,18 @@ fn smoke_no_tss_carries_an_io_bitmap() -> TestResult {
 kernel_test_in!("frame/x86_64", smoke_no_tss_carries_an_io_bitmap);
 
 /// Swap this CPU's TSS rsp0 + IST1..=5 tops, returning displaced tops.
-/// # Safety: preemption pinned, TCB writable, tops are domain-keyed stacks.
+///
+/// # Safety
+/// The caller must be pinned to this CPU (preemption disabled) for
+/// the whole swap/restore pair, so the TSS written here is the one
+/// this CPU's traps use, and the current hardware rights must leave
+/// the TCB-tagged TSS writable (swap before narrowing rights).
+/// `tops[0]` (rsp0) and `tops[1..]` (IST1..=5) must each be the
+/// aligned top of a live, domain-keyed stack that no other CPU or
+/// slot is using, and those stacks must stay live and unshared
+/// until the matching [`restore_trap_stacks`]: a trap taken in the
+/// window lands on them. The returned displaced tops must be passed
+/// to that restore on this same CPU.
 pub unsafe fn swap_trap_stacks(tops: [u64; 6]) -> [u64; 6] {
     use core::sync::atomic::{compiler_fence, Ordering};
     let cpu = narf_arch::x86_64::cpu::current_cpu() as usize;
@@ -933,7 +944,14 @@ pub unsafe fn swap_trap_stacks(tops: [u64; 6]) -> [u64; 6] {
     saved
 }
 /// Restore tops displaced by [`swap_trap_stacks`]; rsp0 only if unchanged.
-/// # Safety: same CPU/pin, TCB writable (rights widened first).
+///
+/// # Safety
+/// `saved` and `swapped` must be the displaced and installed tops
+/// from the matching [`swap_trap_stacks`] call on this same CPU,
+/// with the caller still pinned to it (preemption disabled), and
+/// the hardware rights must have been widened first so the
+/// TCB-tagged TSS is writable again. The `saved` tops must still
+/// name live stacks: once restored, this CPU's traps land on them.
 pub unsafe fn restore_trap_stacks(saved: [u64; 6], swapped: [u64; 6]) {
     use core::sync::atomic::{compiler_fence, Ordering};
     let cpu = narf_arch::x86_64::cpu::current_cpu() as usize;
