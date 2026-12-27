@@ -137,6 +137,27 @@ pub fn spawn_stackful_with_spec(
     spec: TaskSpec,
     options: StackfulOptions,
 ) -> TaskId;
+/// Built-in domain declaration (#4011 S4): each poll runs in
+/// `domain` (FRAME plus that domain reachable, the other fourteen
+/// denied). The plain form enters per poll on the executor stack
+/// and never across an await; the stackful form enters on the task
+/// stack with no preemption pin, so the scope may span synchronous
+/// sleeps, parks, preemption and migration — rights, reported byte
+/// and TCO are task context carried by `kernel_switch` /
+/// `poll_to_yield` / direct handoff, which restores the
+/// dispatcher's byte. A declared stackful task reports `domain`
+/// between polls and keeps a FRAME stack. `StackfulOptions::domain`
+/// alone only stamps the reported domain (USERSPACE_K);
+/// `StackfulOptions::declared_domain` is the declaration. The audit
+/// bar is in `scheduler/src/domain_scope.rs`: no escaping
+/// allocations, no foreign tagged heap, no cross-domain/shutdown
+/// callbacks; registration state is built before the spawn.
+pub fn spawn_in_domain<F: Future<Output=()> + Send + 'static>(
+    f: F, domain: DomainId,
+) -> TaskId;
+pub fn spawn_stackful_in_domain<F: Future<Output=()> + Send + 'static>(
+    f: F, domain: DomainId,
+) -> TaskId;
 /// Gives `f` back, unpolled, when there is no memory for a kernel stack.
 pub fn try_spawn_stackful_with_spec<F: Future<Output=()> + Send + 'static>(
     f: F,

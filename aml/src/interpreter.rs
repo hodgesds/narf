@@ -30,6 +30,33 @@
 //! interpreter lock.
 //!
 //! Task context only: an interrupt handler evaluates no AML.
+//!
+//! **Domain position (#4011 S4): AML runs in its caller's domain,
+//! and its platform callers run in FRAME — deliberately, for now.**
+//! The 16-key budget is full (DRIVER_0..4, BPF, FRAME_TCB) and
+//! ACPI/platform/thermal has no assigned key, so there is no domain
+//! to declare the SCI drain, the thermal monitor, or any other AML
+//! dispatch in. Declaring one of the driver domains would also be
+//! wrong on the audit, not just unassigned: evaluation allocates
+//! namespace `Name` values, method locals and result packages that
+//! escape to callers in every other domain and in syscall context
+//! (tagged with the evaluating domain, they would fault those
+//! consumers and charge its quota); operation-region handlers
+//! (EC, GPIO, SMBus, IPMI, PCC) and `Notify` handlers call back
+//! into drivers that own other domains; and thermal/notify paths
+//! reach passive cooling, fans and orderly shutdown. Stack depth
+//! is not the blocker — the method/nesting budgets in `lib.rs`
+//! bound recursion, the owner already runs preemption-pinned with
+//! the interpreter held and releases it to sleep, and a stackful
+//! declared scope can span those sleeps — the blockers are the key
+//! assignment and the escaping allocations. Until both are settled
+//! (a key for ACPI, and namespace/result allocation on a shared
+//! seam with region/notify handlers nesting their own scopes), a
+//! scoped driver task must not evaluate AML expecting isolation:
+//! it would tag AML's objects with its own domain. Neutralising
+//! evaluation to FRAME instead is not done either: it would widen
+//! a module caller's rights through the AML kabi export, which is
+//! a design call, not a declaration.
 
 use alloc::{string::String, vec::Vec};
 

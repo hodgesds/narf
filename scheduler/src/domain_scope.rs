@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Synchronous domain scope for built-in code (#4011 S4).
+//! Domain scopes for built-in code (#4011 S4): synchronous,
+//! per-poll async, and declared stackful.
 //!
 //! Module code enters its domain through `modules::domain::enter` and
 //! BPF through `bpf::domain::enter`; built-in subsystems that wanted
@@ -25,10 +26,16 @@
 //! tagged heap, private slot or confined window; the census in
 //! `docs/BUILTIN_DOMAIN_SCOPING.md` records that audit per subsystem.
 //!
-//! The guard pins preemption for its whole lifetime: the hardware
-//! rights state is per-CPU, so the scope must not migrate or suspend.
-//! Async work therefore enters per poll (see `workqueue::Tracked`),
-//! never across an await.
+//! The synchronous guard pins preemption for its whole lifetime: the
+//! hardware rights state is per-CPU, so that scope must not migrate
+//! or suspend. Async work therefore enters per poll (see
+//! `workqueue::Tracked`), never across an await. A stackful task is
+//! the exception that makes a declared domain possible for pumps
+//! that sleep synchronously (EC/AML waits, bus transfers): its
+//! rights, reported-domain byte and (aarch64) TCO are task context,
+//! saved and restored by `kernel_switch` / `poll_to_yield` / direct
+//! handoff, so [`StackfulDomainScope`] holds no preemption pin and
+//! may span a park, a yield, a preemption and a migration.
 
 use core::future::Future;
 use core::pin::Pin;
@@ -264,6 +271,166 @@ impl BuiltinDomainScope {
     }
 }
 
+/// The declared-domain scope of a stackful task, entered on the
+/// task's own stack around each poll of its future
+/// (`stackful::task_body_rust`) and dropped before the yield back
+/// to the executor.
+///
+/// Why this needs no preemption pin, where [`BuiltinDomainScope`]
+/// does: every piece of state the scope installs is task context.
+/// The hardware rights ride in `KernelContext` (`domain_state` /
+/// `domain_sctlr`+`domain_gcr`+`domain_tco`) and `kernel_switch`
+/// saves the outgoing task's verbatim, neutralises the CPU, and
+/// restores the incoming task's as its last privileged step; the
+/// reported-domain byte is captured into the task and restored
+/// from it by `poll_to_yield` and by direct handoff, which also
+/// restores the dispatcher's byte instead of clobbering it to
+/// FRAME (a nested poll from inside a scoped task's synchronous
+/// wait must not un-scope the outer task). So the guard may span
+/// the things a stackful pump exists to do — park on a wait queue,
+/// `cooperative_yield`, sleep for the EC or a bus transfer, be
+/// preempted from a trap (trap entry unions FRAME+TCB into the
+/// interrupted rights and restores them on exit), and migrate —
+/// and the park-violation check sees no stranded pin, because
+/// there is none. What it may not span is a nested
+/// [`BuiltinDomainScope`] held across the same park: that guard
+/// still pins, and the existing park rule still applies to it.
+///
+/// Entry is forced, never the same-domain no-op
+/// [`BuiltinDomainScope::enter`] takes: a declared task's byte and
+/// authority are stamped with the domain at spawn, before any
+/// hardware scope exists, so byte equality proves nothing about
+/// the live rights. The displaced byte is normally the declared
+/// domain itself, and drop restores it, so the task keeps
+/// reporting its domain between polls while its rights return to
+/// whatever dispatched it. A nested scope for a different domain
+/// (KEYS inside a driver pump, a module call gate) saves and
+/// restores the declared rights as usual; a nested scope for the
+/// declared domain is the no-op, correctly, because the hardware
+/// scope is already live.
+///
+/// The stack stays a FRAME stack, deliberately: FRAME is open
+/// inside the scope, so pushes, trap frames and the guard itself
+/// are reachable, and a fresh task needs no seeded stack-domain
+/// rights to take its first push. Keying the stack to the domain
+/// is FRAME closure's prerequisite, not cross-domain scoping's,
+/// and until fresh-context rights seeding is on main it would
+/// fault that first push under neutral dispatcher rights.
+///
+/// The audit a pump must pass before declaring is the census one
+/// plus the stackful shape: no foreign tagged heap, private slot
+/// or confined BPF window on the path (module callbacks and BPF
+/// hooks nest their own scope); nothing allocated inside the poll
+/// escapes to FRAME/syscall/another domain or lazily grows a
+/// shared global — registration objects, rings and queues are
+/// built before the spawn, in FRAME, and the poll reports by
+/// value into them; and no callback into a subsystem that owns a
+/// different domain or reaches shutdown/suspend. A pump that
+/// registers its device inside its own future, fans packets out
+/// to sockets, or evaluates AML for notify/shutdown decisions
+/// does not pass, however stackful it is.
+#[derive(Debug)]
+#[must_use = "the declared domain scope ends when the guard is dropped"]
+pub struct StackfulDomainScope {
+    previous: Option<u8>,
+    saved: Option<<narf_arch::Domain as narf_arch::DomainPrimitive>::SavedState>,
+    #[cfg(target_arch = "aarch64")]
+    tco: Option<bool>,
+    _not_send: core::marker::PhantomData<*mut ()>,
+}
+
+impl StackfulDomainScope {
+    /// Enter `domain` for one poll of a stackful task. FRAME is a
+    /// no-op. Called only from `task_body_rust`, on the task stack.
+    pub(crate) fn enter_declared(domain: DomainId) -> Self {
+        use narf_arch::DomainPrimitive;
+
+        if domain == DomainId::FRAME {
+            return Self {
+                previous: None,
+                saved: None,
+                #[cfg(target_arch = "aarch64")]
+                tco: None,
+                _not_send: core::marker::PhantomData,
+            };
+        }
+        // Brief pin for the entry transition only: the byte and the
+        // authority update are per-CPU publications, and the task
+        // must not migrate between them. The pin is dropped before
+        // the poll runs; the scope itself holds none.
+        let previous = {
+            let _pin = crate::preempt_disable();
+            crate::enter_domain_scope(domain.raw())
+        };
+        #[cfg(target_arch = "x86_64")]
+        let active = narf_arch::x86_64::pks::is_active() || narf_arch::x86_64::pcid::is_active();
+        #[cfg(target_arch = "aarch64")]
+        let active = narf_arch::aarch64::mte::supported();
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let active = false;
+        #[cfg(target_arch = "aarch64")]
+        let tco = active.then(|| {
+            // SAFETY: MTE is present. Exception entry sets TCO,
+            // which would mask tag faults for the whole poll;
+            // clear it as synchronous entry does. TCO is carried
+            // in KernelContext, so a park/preemption inside the
+            // poll restores the dispatcher's TCO and resumes with
+            // this one; drop restores the value observed here.
+            let observed = unsafe { narf_arch::aarch64::mte::tco() };
+            // SAFETY: as above.
+            unsafe { narf_arch::aarch64::mte::set_tco(false) };
+            observed
+        });
+        let saved = if active {
+            // SAFETY: a hardware backend is active and both domains
+            // are valid. Unlike the synchronous guard, restoration
+            // is not pinned to this CPU: if the poll parks or is
+            // preempted, kernel_switch saves these rights into the
+            // task context and restores them on whichever CPU
+            // resumes it, and Drop runs on that CPU against the
+            // same saved state. FRAME stays reachable for built-in
+            // text, the FRAME stack and the ordinary heap; the
+            // other fourteen domains are denied.
+            Some(unsafe { narf_arch::Domain::enter_domain(DomainId::FRAME.raw(), domain.raw()) })
+        } else {
+            None
+        };
+        Self {
+            previous: Some(previous),
+            saved,
+            #[cfg(target_arch = "aarch64")]
+            tco,
+            _not_send: core::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for StackfulDomainScope {
+    fn drop(&mut self) {
+        use narf_arch::DomainPrimitive;
+
+        if let Some(saved) = self.saved {
+            // SAFETY: matching entry in enter_declared. The poll
+            // has returned on the task stack; the live rights are
+            // the declared scope's (kernel_switch restored them
+            // after any park/preemption), so restoring the saved
+            // dispatcher rights here is the matching exit.
+            unsafe { narf_arch::Domain::exit_domain(saved) };
+        }
+        #[cfg(target_arch = "aarch64")]
+        if let Some(tco) = self.tco {
+            // SAFETY: restore the TCO observed on entry, on the
+            // CPU this poll resumed and returned on; TCO travelled
+            // with the task context across any switch inside.
+            unsafe { narf_arch::aarch64::mte::set_tco(tco) };
+        }
+        if let Some(previous) = self.previous {
+            let _pin = crate::preempt_disable();
+            crate::exit_domain_scope(previous);
+        }
+    }
+}
+
 /// A built-in task future that runs inside a declared domain
 /// (#4011 S4): the task counterpart of a workqueue work declaring
 /// its domain with `new_in_domain`. The scope is entered around
@@ -280,10 +447,13 @@ impl BuiltinDomainScope {
 /// poll that awaits is fine, the scope ends at `Pending`.
 ///
 /// Not for stackful tasks: a stackful poll switches stacks and
-/// may sleep or be preempted inside the switch, while the scope
-/// guard and its per-CPU preemption pin live on the executor's
-/// stack. Stackful spawns keep `StackfulOptions::domain`, which
-/// stamps the reported domain only.
+/// may sleep or be preempted inside the switch, while this guard
+/// and its per-CPU preemption pin live on the executor's stack.
+/// Stackful work declares its domain with
+/// `spawn_stackful_in_domain` / `StackfulOptions::declared_domain`,
+/// which enters [`StackfulDomainScope`] on the task's own stack
+/// around each poll. `StackfulOptions::domain` alone still only
+/// stamps the reported domain (the `USERSPACE_K` user-task case).
 #[derive(Debug)]
 pub struct DomainTask<F> {
     domain: DomainId,
