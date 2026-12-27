@@ -1136,6 +1136,51 @@ fn e2e_cap_gate_blocks_undeclared() -> TestResult {
 }
 kernel_test_in!("modules/e2e", e2e_cap_gate_blocks_undeclared);
 
+// Operator grant: a self-declared cap beyond the ambient allowlist
+// is stripped at load (recorded in `denied_caps`), and the same
+// declaration is effective when the operator grants it via `caps=`.
+fn e2e_operator_grant_strips_self_declared_cap() -> TestResult {
+    let abi = fresh_abi();
+    fresh_state(abi);
+    let elf = build_smoke_elf(&SmokeElfSpec {
+        modinfo: build_modinfo("e2e_grant_strip", abi, Some("Key:Read,BusDevice:Write")),
+        init_addr: smoke_init as usize as u64,
+        exit_addr: smoke_exit as usize as u64,
+        ..Default::default()
+    });
+    let module = match sys_init_module(&elf) {
+        Ok(m) => m,
+        Err(_) => return TestResult::Fail("module with stripped cap should still load"),
+    };
+    let stripped = module.manifest.denied_caps.len() == 1
+        && module.manifest.denied_caps[0].kind == CapKind::Key
+        && module
+            .manifest
+            .required_caps
+            .iter()
+            .all(|c| c.kind != CapKind::Key);
+    let _ = sys_delete_module("e2e_grant_strip");
+    if !stripped {
+        return TestResult::Fail("self-declared Key:Read was not stripped");
+    }
+    let module = match sys_init_module_with_params(&elf, "caps=Key:Read") {
+        Ok(m) => m,
+        Err(_) => return TestResult::Fail("operator-granted module should load"),
+    };
+    let granted = module.manifest.denied_caps.is_empty()
+        && module
+            .manifest
+            .required_caps
+            .iter()
+            .any(|c| c.kind == CapKind::Key);
+    let _ = sys_delete_module("e2e_grant_strip");
+    if !granted {
+        return TestResult::Fail("caps=Key:Read grant was not honoured");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e", e2e_operator_grant_strips_self_declared_cap);
+
 // ── Per-symbol CRC enforcement ───────────────────────────────────────
 //
 // The versions table is the only thing standing between a module

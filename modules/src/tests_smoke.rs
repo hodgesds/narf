@@ -1412,6 +1412,90 @@ kernel_test_in!(
     smoke_frame_confinement_reclaims_scratch_key
 );
 
+fn smoke_operator_grant_default_denies_beyond_allowlist() -> TestResult {
+    use crate::manifest::RequiredCap;
+    use crate::operator_grant::{effective_caps, RIGHT_GRANT, RIGHT_READ, RIGHT_WRITE};
+    use narf_capabilities::CapKind;
+    let declared = [
+        // Ambient: ordinary driver caps at Read/Write.
+        RequiredCap {
+            kind: CapKind::BusDevice,
+            right: RIGHT_WRITE,
+        },
+        RequiredCap {
+            kind: CapKind::Firmware,
+            right: RIGHT_READ,
+        },
+        // Not ambient: Firmware at Write, a sensitive kind, and
+        // Grant at any kind (Grant satisfies every export gate).
+        RequiredCap {
+            kind: CapKind::Firmware,
+            right: RIGHT_WRITE,
+        },
+        RequiredCap {
+            kind: CapKind::Key,
+            right: RIGHT_READ,
+        },
+        RequiredCap {
+            kind: CapKind::BusDevice,
+            right: RIGHT_GRANT,
+        },
+    ];
+    let (effective, denied) = effective_caps(&declared, &[]);
+    if effective.len() != 2 || denied.len() != 3 {
+        return TestResult::Fail("self-declared caps beyond allowlist were not denied");
+    }
+    // An operator grant covers exactly what it names: Key:Read now
+    // effective, Firmware:Write and BusDevice:Grant still denied.
+    let grant = [RequiredCap {
+        kind: CapKind::Key,
+        right: RIGHT_READ,
+    }];
+    let (effective, denied) = effective_caps(&declared, &grant);
+    if effective.len() != 3 || denied.len() != 2 {
+        return TestResult::Fail("operator grant did not cover exactly the named cap");
+    }
+    // Grant parsing: load-param and name-keyed cmdline forms.
+    let parsed = crate::operator_grant::parse_grant("Key:Read,Domain:Invoke");
+    if parsed.map(|v| v.len()) != Ok(2) {
+        return TestResult::Fail("caps= grant did not parse");
+    }
+    if crate::operator_grant::parse_grant("Nope:Read").is_ok() {
+        return TestResult::Fail("bad caps= grant was accepted");
+    }
+    let cmdline = "other:Key:Grant;mine:Key:Read;*:Rng:Read";
+    match crate::operator_grant::cmdline_grant(cmdline, "mine") {
+        Ok(v) if v.len() == 2 => {}
+        _ => return TestResult::Fail("modules_caps= name matching wrong"),
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "modules/operator_grant",
+    smoke_operator_grant_default_denies_beyond_allowlist
+);
+
+fn smoke_cross_module_refusal_policy() -> TestResult {
+    use crate::operator_grant::cross_module_refused;
+    use narf_lib::id::DomainId;
+    let resident = [DomainId::DRIVER_0];
+    // Unconfining backend + different-domain resident: refuse.
+    if !cross_module_refused(false, false, &resident, DomainId::DRIVER_1) {
+        return TestResult::Fail("cross-domain coexistence on unconfining backend allowed");
+    }
+    // Operator acceptance, separating backend, same domain, and no
+    // resident module all allow.
+    if cross_module_refused(false, true, &resident, DomainId::DRIVER_1)
+        || cross_module_refused(true, false, &resident, DomainId::DRIVER_1)
+        || cross_module_refused(false, false, &resident, DomainId::DRIVER_0)
+        || cross_module_refused(false, false, &[], DomainId::DRIVER_1)
+    {
+        return TestResult::Fail("cross-module policy refused an allowed load");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/operator_grant", smoke_cross_module_refusal_policy);
+
 fn smoke_lifecycle_loading_to_live() -> TestResult {
     crate::registry::__reset_for_test();
     crate::symbols::__reset_for_test();
