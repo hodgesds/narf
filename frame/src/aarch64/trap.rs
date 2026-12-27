@@ -739,6 +739,35 @@ fn dispatch_sync(frame: &mut TrapFrame) {
             return;
         }
 
+        // Domain-enforcement fault containment (#4011 S2, aarch64 parity
+        // with the x86_64 hook): a module inside its domain scope that
+        // touched another domain's tagged memory takes a synchronous MTE
+        // tag-check fault; resume at the entry trampoline, which
+        // quarantines the module, instead of panicking the kernel.
+        // Placement mirrors x86_64: after every legitimate recovery
+        // surface (demand paging, COW, BPF extable) and before
+        // `probe::consume`, whose single-shot latch a contained fault
+        // must not consume. The classifier (tag-check DFSC only; FRAME
+        // and BPF refused) and the armed-entry match (owner task, open
+        // domain, PC inside the module image) are the gate — builtins,
+        // BPF and non-enforcement faults fall through unchanged to the
+        // panic surface. The frame has no SP slot (`RESTORE_ALL_GPRS`
+        // ends on the interrupted stack), so the recovery SP rides in
+        // the `x9` slot and the recovery label adopts it as SP; the
+        // vector-saved SCTLR/GCR restore puts TCF back to the mode the
+        // module faulted in before the `eret`.
+        if let Some((resume_pc, recovery_sp)) = narf_arch::aarch64::domain_fault::recover(
+            narf_scheduler::current_task_id().raw(),
+            narf_arch::current_domain_byte(),
+            frame.elr,
+            esr,
+            far,
+        ) {
+            frame.elr = resume_pc;
+            frame.x9 = recovery_sp;
+            return;
+        }
+
         // Recoverable-probe fixup (`uaccess::copy_user_guarded`). LAST, after
         // every legitimate healing surface: `consume` is a single-shot armed
         // latch, so an unhealable fault the copy is guarding against (a

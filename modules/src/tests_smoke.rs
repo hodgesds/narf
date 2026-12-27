@@ -2562,6 +2562,146 @@ fn smoke_domain_fault_contained_by_trampoline() -> TestResult {
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("modules/domain", smoke_domain_fault_contained_by_trampoline);
 
+/// #4011 S2 aarch64 parity: a synchronous MTE tag-check fault inside
+/// armed module code is contained by the entry trampoline instead of
+/// panicking, and the classifier refuses everything that is not the
+/// enforcement refusal — FRAME/builtin, BPF, and non-enforcement
+/// faults keep the panic surface.
+///
+/// The fault is real: an untagged pointer into SCRATCH domain-heap
+/// memory, loaded from inside a SCRATCH scope, raises DFSC
+/// `0b010001` — so the trap handler, classifier, entry scan and
+/// trampoline resume all execute. The armed image range is the page
+/// holding the faulting function, standing in for a module image.
+/// Without MTE there is no enforcement fault to contain, so the
+/// live half skips (the classifier half still runs).
+#[cfg(target_arch = "aarch64")]
+fn smoke_aarch64_domain_fault_contained_by_trampoline() -> TestResult {
+    use core::alloc::Layout;
+    use narf_arch::aarch64::domain_fault::{
+        classify, contained_count, run_guarded, DomainFaultKind,
+    };
+    use narf_arch::aarch64::mte;
+    use narf_lib::id::DomainId;
+    use narf_memory::domain_heap;
+
+    // Classifier: only the tag-check refusal qualifies. ESR builder:
+    // EC in bits [31:26], DFSC in bits [5:0].
+    let esr = |ec: u64, dfsc: u64| (ec << 26) | dfsc;
+    let tag = Some(DomainFaultKind::TagCheck);
+    let cases = [
+        // Current-EL data abort, tag check, driver domain: contained.
+        (esr(0b10_0101, 0b01_0001), 15, tag),
+        (esr(0b10_0101, 0b01_0001), 9, tag),
+        // FRAME / unscoped builtin: kernel bug, never containment.
+        (esr(0b10_0101, 0b01_0001), 0, None),
+        // BPF domain: extable surface, no quarantine owner.
+        (esr(0b10_0101, 0b01_0001), 14, None),
+        // Lower-EL (EL0) data abort: signal surface.
+        (esr(0b10_0100, 0b01_0001), 15, None),
+        // Instruction abort from current EL: not a data fence.
+        (esr(0b10_0001, 0b01_0001), 15, None),
+        // Translation fault (null / unmapped): non-enforcement.
+        (esr(0b10_0101, 0b00_0111), 15, None),
+        // Permission fault (sealed text write): non-enforcement.
+        (esr(0b10_0101, 0b00_1111), 15, None),
+        // Alignment fault: non-enforcement.
+        (esr(0b10_0101, 0b10_0001), 15, None),
+    ];
+    for (esr, domain, want) in cases {
+        if classify(esr, domain) != want {
+            return TestResult::Fail("aarch64 domain fault classifier verdict drifted");
+        }
+    }
+
+    // Quarantine is one-way from Live and refuses re-entry by state:
+    // terminal, so the call gate's Live check turns every later
+    // entry away (and reports -EIO for the faulting one).
+    let module = arc_test_module("fault_quarantine_aarch64", 0x1226);
+    *module.state.lock() = crate::lifecycle::ModuleState::Live;
+    if !crate::fault_guard::quarantine(&module)
+        || *module.state.lock() != crate::lifecycle::ModuleState::Quarantined
+        || crate::fault_guard::quarantine(&module)
+    {
+        return TestResult::Fail("quarantine transition is not one-way from Live");
+    }
+
+    if !mte::supported() {
+        return TestResult::Skip("no MTE on this CPU: no enforcement fault to contain");
+    }
+    let layout = match Layout::from_size_align(64, 16) {
+        Ok(l) => l,
+        Err(_) => return TestResult::Fail("bad layout"),
+    };
+    let p = match domain_heap::alloc(layout, DomainId::SCRATCH) {
+        Some(p) => p,
+        None => return TestResult::Skip("the domain heap declined a SCRATCH allocation"),
+    };
+    let tagged = p as u64;
+    let plain = mte::with_tag(tagged, mte::UNTAGGED_KERNEL_TAG);
+    if tagged == plain {
+        // SAFETY: from `domain_heap::alloc` with this layout.
+        unsafe { domain_heap::free(p, layout) };
+        return TestResult::Skip("the domain heap returned an untagged pointer");
+    }
+
+    #[inline(never)]
+    extern "C" fn load_plain(ptr: u64) -> u64 {
+        // SAFETY: deliberately faulting load under the scope below;
+        // the trampoline is armed for exactly this page.
+        unsafe { core::ptr::read_volatile(ptr as *const u64) }
+    }
+
+    let owner = narf_scheduler::current_task_id().raw();
+    let pc = load_plain as usize as u64;
+    let (lo, hi) = (pc & !0xFFF, (pc & !0xFFF) + 0x1000);
+
+    // Normal return passes through untouched (tagged pointer, in
+    // scope: the access the fence permits).
+    let scope = crate::domain::enter(DomainId::SCRATCH);
+    let ok = run_guarded(owner, DomainId::SCRATCH.raw(), lo, hi, || {
+        load_plain(tagged)
+    });
+    crate::domain::exit(scope);
+    if ok.is_err() {
+        // SAFETY: from `domain_heap::alloc` with this layout.
+        unsafe { domain_heap::free(p, layout) };
+        return TestResult::Fail("guarded tagged load did not return");
+    }
+
+    let before = contained_count();
+    let scope = crate::domain::enter(DomainId::SCRATCH);
+    let outcome = run_guarded(owner, DomainId::SCRATCH.raw(), lo, hi, || load_plain(plain));
+    crate::domain::exit(scope);
+    // SAFETY: MRS SCTLR_EL1.
+    let tcf_after = unsafe { mte::tcf_mode() };
+    // SAFETY: from `domain_heap::alloc` with this layout, and no
+    // longer read.
+    unsafe { domain_heap::free(p, layout) };
+    match outcome {
+        Err(fault)
+            if fault.kind == DomainFaultKind::TagCheck
+                && mte::with_tag(fault.addr, mte::UNTAGGED_KERNEL_TAG) == plain
+                && fault.pc >= lo
+                && fault.pc < hi
+                && fault.domain == DomainId::SCRATCH.raw() => {}
+        Err(_) => return TestResult::Fail("contained aarch64 fault misclassified"),
+        Ok(_) => return TestResult::Fail("untagged in-scope load did not fault"),
+    }
+    if contained_count() != before + 1 {
+        return TestResult::Fail("contained aarch64 fault was not counted");
+    }
+    if tcf_after != mte::TCF_IGNORE {
+        return TestResult::Fail("TCF was left Sync after the contained fault");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "aarch64")]
+kernel_test_in!(
+    "modules/domain",
+    smoke_aarch64_domain_fault_contained_by_trampoline
+);
+
 /// Measurement for `domain-stacks.md`: what scrubbing the kernel stack on
 /// domain-scope exit would cost.
 ///
