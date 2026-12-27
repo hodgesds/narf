@@ -1150,7 +1150,7 @@ pub struct FuseConnection {
     /// The nodes that something here refers to.
     inodes: IrqSafeSpinLock<BTreeMap<u64, Weak<FuseInode>>>,
     /// The names that the server said for how long they hold.
-    entries: IrqSafeSpinLock<entry::EntryCache>,
+    entries: Arc<IrqSafeSpinLock<entry::EntryCache>>,
     /// `st_dev` of the filesystem.
     dev: crate::inode_id::LazyAnonDev,
     /// The pages of all of them, once there are any, and where they are written
@@ -1180,6 +1180,8 @@ impl Default for FuseConnection {
 
 impl FuseConnection {
     pub fn new() -> Self {
+        let entries = Arc::new(IrqSafeSpinLock::new(entry::EntryCache::default()));
+        entry::register(&entries);
         FuseConnection {
             connection_id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
             access: OnceLock::new(),
@@ -1234,7 +1236,7 @@ impl FuseConnection {
             attr_version: AtomicU64::new(1),
             names_version: AtomicU64::new(0),
             inodes: IrqSafeSpinLock::new(BTreeMap::new()),
-            entries: IrqSafeSpinLock::new(entry::EntryCache::default()),
+            entries,
             dev: crate::inode_id::LazyAnonDev::new(),
             page_cache: OnceLock::new(),
             notify_replies: AtomicUsize::new(0),
@@ -1383,7 +1385,22 @@ impl FuseConnection {
     /// (`fuse_permission` without `default_permissions`). For a filesystem
     /// without a [`FuseAccess`] the VFS goes by the mode.
     fn server_decides(&self) -> bool {
-        (self.access.get()).is_some_and(|access| !access.options.default_permissions)
+        // FUSE_POSIX_ACL forces default_permissions in Linux.
+        !self.has(FuseInitFlag::PosixAcl)
+            && (self.access.get()).is_some_and(|access| !access.options.default_permissions)
+    }
+
+    pub fn export_support(&self) -> bool {
+        self.negotiated_flags() & FUSE_NO_EXPORT_SUPPORT == 0
+            && self.has(FuseInitFlag::ExportSupport)
+    }
+
+    pub fn no_export_support(&self) -> bool {
+        self.negotiated_flags() & FUSE_NO_EXPORT_SUPPORT != 0
+    }
+
+    pub fn allow_idmap(&self) -> bool {
+        self.negotiated_flags() & FUSE_ALLOW_IDMAP != 0
     }
 
     /// True until the daemon closes its `/dev/fuse` fd.
@@ -2222,7 +2239,24 @@ impl FuseConnection {
                 }
                 if let Ok(offset) = u64::try_from(notify.offset) {
                     let len = u64::try_from(notify.len).unwrap_or(0);
-                    inode.invalidate(offset, if len == 0 { u64::MAX } else { len });
+                    let len = if len == 0 { u64::MAX } else { len };
+                    // fuse_launder_folio: dirty pages are written and waited
+                    // for before they are dropped, so the daemon may change
+                    // its backing data once this notify returns.
+                    for _ in 0..16 {
+                        if crate::wait_sync(inode.write_back(offset, len)).is_err()
+                            || !self.is_connected()
+                        {
+                            break;
+                        }
+                        inode.invalidate(offset, len);
+                        if !inode.host().is_some_and(|host| {
+                            host.mapping_tagged_dirty() || host.mapping_tagged_writeback()
+                        }) {
+                            break;
+                        }
+                    }
+                    inode.invalidate(offset, len);
                 }
                 Ok(())
             }
@@ -3141,10 +3175,12 @@ impl FileOps for FuseFile {
         self.conn.server_decides()
     }
 
-    /// Without FUSE_POSIX_ACL the server is not asked for one
-    /// (`fuse_get_inode_acl`).
     fn access_acl_present(&self) -> Option<bool> {
-        Some(false)
+        if self.conn.has(FuseInitFlag::PosixAcl) {
+            None
+        } else {
+            Some(false)
+        }
     }
 
     fn fs_stack_depth(&self) -> u32 {
@@ -3193,10 +3229,49 @@ impl FileOps for FuseFile {
                 return Ok(0);
             }
             let handle = self.opened(true).await?;
-            let written = handle.write(offset, buf).await?;
+            let written = handle.write(offset, buf, 0).await?;
             narf_block::stats::account_write(written as u64);
             Ok(written)
         })
+    }
+
+    fn write_with_options<'a>(
+        &'a self,
+        offset: u64,
+        buf: &'a [u8],
+        options: crate::WriteOptions,
+    ) -> FsFuture<'a, usize> {
+        Box::pin(async move {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            // fuse_write_flags: RWF_DSYNC/RWF_SYNC become O_DSYNC/O_SYNC
+            // in fuse_write_in.flags.
+            let sync_flags = if options.sync_full {
+                0o10000 | 0o4000000
+            } else if options.sync_data {
+                0o10000
+            } else {
+                0
+            };
+            let handle = self.opened(true).await?;
+            let written = handle.write(offset, buf, sync_flags).await?;
+            narf_block::stats::account_write(written as u64);
+            Ok(written)
+        })
+    }
+
+    fn mmap_closed<'a>(&'a self) -> Option<FsFuture<'a, ()>> {
+        let inode = Arc::clone(&self.inode);
+        Some(Box::pin(async move {
+            // fuse_vma_close: filemap_write_and_wait, error to the mapping.
+            if let Err(error) = inode.write_back(0, u64::MAX).await {
+                if let Some(host) = inode.host() {
+                    host.set_error(error);
+                }
+            }
+            Ok(())
+        }))
     }
 
     fn stat(&self) -> Stat {
@@ -4319,6 +4394,52 @@ impl DirOps for FuseDir {
         Box::pin(async move { self.conn.request_access(self.nodeid, mask, real_ids).await })
     }
 
+    fn ioctl_async<'a>(
+        &'a self,
+        cmd: u32,
+        arg: u64,
+        input: &'a [u8],
+        out_size: usize,
+    ) -> FsFuture<'a, FsIoctlReply> {
+        Box::pin(async move {
+            if !self.conn.has(FuseInitFlag::HasIoctlDir) {
+                return Err(FsError::Unsupported);
+            }
+            let handle = self.open_handle(O_LARGEFILE).await?;
+            let in_size = u32::try_from(input.len()).map_err(|_| FsError::InvalidData)?;
+            let out_size_u32 = u32::try_from(out_size).map_err(|_| FsError::InvalidData)?;
+            let mut body = pod_as_bytes(&FuseIoctlIn {
+                fh: handle.fh(),
+                flags: FUSE_IOCTL_DIR,
+                cmd,
+                arg,
+                in_size,
+                out_size: out_size_u32,
+            });
+            body.extend_from_slice(input);
+            let reply = self
+                .conn
+                .request(FuseOpcode::Ioctl, self.nodeid, body)
+                .await;
+            let _ = self.release_handle(handle).await;
+            let reply = reply?;
+            let out: FuseIoctlOut = pod_from_bytes(&reply).ok_or(FsError::InvalidData)?;
+            if out.flags & FUSE_IOCTL_RETRY != 0 || out.in_iovs != 0 || out.out_iovs != 0 {
+                return Err(FsError::InvalidData);
+            }
+            let data = reply
+                .get(core::mem::size_of::<FuseIoctlOut>()..)
+                .ok_or(FsError::InvalidData)?;
+            if data.len() > out_size {
+                return Err(FsError::InvalidData);
+            }
+            Ok(FsIoctlReply {
+                result: out.result,
+                output: data.to_vec(),
+            })
+        })
+    }
+
     fn set_xattr<'a>(&'a self, name: &'a str, value: &'a [u8], flags: u32) -> FsFuture<'a, ()> {
         Box::pin(async move {
             let set = self.conn.set_xattr(self.nodeid, name, value, flags);
@@ -4344,9 +4465,12 @@ impl DirOps for FuseDir {
         })
     }
 
-    /// As for a file: no FUSE_POSIX_ACL.
     fn access_acl_present(&self) -> Option<bool> {
-        Some(false)
+        if self.conn.has(FuseInitFlag::PosixAcl) {
+            None
+        } else {
+            Some(false)
+        }
     }
 
     fn dir_mode(&self) -> u16 {

@@ -42,7 +42,7 @@ use crate::{
     FsMappingRange, FsQuotaInherit, FsStat, FsStatx, InodeAttrs, InodeKey, InstallFdError,
     IoctlContext, MessageOps, MmapBacking, MmapLifetime, MmapVmFlags, ModeCheck, NewDirAttrs,
     NewTimes, OpenedFile, PrivatePfnMap, QuotaKind, ReadOptions, ReaddirEntry, RemoteMm,
-    ReservedFd, ServedCreate, Stat, StatSync, UserIo, WallNs,
+    ReservedFd, ServedCreate, Stat, StatSync, UserIo, WallNs, WriteOptions,
 };
 
 /// `INVALID_UID` / `INVALID_GID`: the owner of an inode whose own id has no
@@ -862,6 +862,15 @@ impl FileOps for IdmappedFile {
 
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
         self.inner.write(offset, buf)
+    }
+
+    fn write_with_options<'a>(
+        &'a self,
+        offset: u64,
+        buf: &'a [u8],
+        options: WriteOptions,
+    ) -> FsFuture<'a, usize> {
+        self.inner.write_with_options(offset, buf, options)
     }
 
     fn write_refers_to(&self, buf: &[u8]) -> Option<(u64, usize)> {

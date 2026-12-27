@@ -2142,6 +2142,13 @@ pub struct ReadOptions {
     pub nonblocking: bool,
 }
 
+/// Per-write options (`kiocb` flags): RWF_DSYNC / RWF_SYNC.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WriteOptions {
+    pub sync_data: bool,
+    pub sync_full: bool,
+}
+
 /// Per-file async op surface. Methods take `&self` because a file
 /// node may be looked up concurrently from multiple tasks; per-file
 /// state (e.g. an offset cursor) lives in the *handle*, not here.
@@ -2219,6 +2226,15 @@ pub trait FileOps: Send + Sync {
     /// Write `buf` at `offset`. Returns `FsError::ReadOnly` for the
     /// initramfs and the virtiofs skeleton.
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize>;
+
+    fn write_with_options<'a>(
+        &'a self,
+        offset: u64,
+        buf: &'a [u8],
+        _options: WriteOptions,
+    ) -> FsFuture<'a, usize> {
+        self.write(offset, buf)
+    }
 
     /// More of a `write(2)` request that `buf` only points to: its address in
     /// the caller's memory, and its size. `sys_write` fetches it and calls
@@ -3167,6 +3183,12 @@ pub trait FileOps: Send + Sync {
     /// because such work was queued after the wait is waited for again. A
     /// wrapper of another file asks that file.
     fn prepare_shared_mmap<'a>(&'a self, _offset: u64, _len: usize) -> Option<FsFuture<'a, ()>> {
+        None
+    }
+
+    /// `vm_ops->close`: what closing a mapping waits for (FUSE writes its
+    /// dirty pages and waits). Errors are recorded, not returned to munmap.
+    fn mmap_closed<'a>(&'a self) -> Option<FsFuture<'a, ()>> {
         None
     }
 

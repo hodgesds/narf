@@ -80,6 +80,7 @@ impl FuseHandle {
         data: &[u8],
         write_flags: u32,
         lock_owner: Option<u64>,
+        sync_flags: u32,
     ) -> Result<usize, FsError> {
         let inode = &self.inode;
         let mut body = pod_as_bytes(&FuseWriteIn {
@@ -88,7 +89,7 @@ impl FuseHandle {
             size: data.len() as u32,
             write_flags: write_flags | lock_owner.map_or(0, |_| FUSE_WRITE_LOCKOWNER),
             lock_owner: lock_owner.unwrap_or(0),
-            flags: self.flags(),
+            flags: self.flags() | sync_flags,
             padding: 0,
         });
         body.extend_from_slice(data);
@@ -103,7 +104,12 @@ impl FuseHandle {
     }
 
     /// `fuse_file_write_iter`.
-    pub(super) async fn write(self: &Arc<Self>, offset: u64, buf: &[u8]) -> Result<usize, FsError> {
+    pub(super) async fn write(
+        self: &Arc<Self>,
+        offset: u64,
+        buf: &[u8],
+        sync_flags: u32,
+    ) -> Result<usize, FsError> {
         let inode = &self.inode;
         let len = (buf.len() as u64).min(MAX_FILE_SIZE.saturating_sub(offset)) as usize;
         let buf = &buf[..len];
@@ -116,7 +122,7 @@ impl FuseHandle {
             let _lock = inode.lock_for_direct_write(self, end).await?;
             // A mapping may have stored something there.
             inode.write_back(offset, len as u64).await?;
-            let written = self.write_direct(offset, buf).await;
+            let written = self.write_direct(offset, buf, sync_flags).await;
             inode.grow(offset, *written.as_ref().unwrap_or(&0) as u64);
             return written;
         }
@@ -131,12 +137,12 @@ impl FuseHandle {
         if self.flags() & O_DIRECT == 0 {
             return match delays {
                 true => self.write_delayed(offset, buf).await,
-                false => self.write_through(offset, buf).await,
+                false => self.write_through(offset, buf, sync_flags).await,
             };
         }
         // `generic_file_direct_write`, `fuse_direct_IO`.
         inode.write_back(offset, len as u64).await?;
-        let written = match self.write_direct(offset, buf).await {
+        let written = match self.write_direct(offset, buf, sync_flags).await {
             Ok(written) => written,
             Err(error) => {
                 if end > inode.size() {
@@ -153,7 +159,7 @@ impl FuseHandle {
             return Ok(written);
         }
         // `direct_write_fallback`.
-        match self.write_through(next, &buf[written..]).await {
+        match self.write_through(next, &buf[written..], sync_flags).await {
             Err(error) if written == 0 => Err(error),
             rest => Ok(written + rest.unwrap_or(0)),
         }
@@ -161,7 +167,12 @@ impl FuseHandle {
 
     /// `fuse_perform_write`: the page cache has the data as soon as the server
     /// has it.
-    async fn write_through(&self, offset: u64, buf: &[u8]) -> Result<usize, FsError> {
+    async fn write_through(
+        &self,
+        offset: u64,
+        buf: &[u8],
+        sync_flags: u32,
+    ) -> Result<usize, FsError> {
         let inode = &self.inode;
         let conn = &inode.conn;
         let extends = offset + buf.len() as u64 > inode.size();
@@ -175,7 +186,7 @@ impl FuseHandle {
                 false => PAGE_SIZE - (at % PAGE) as usize,
             };
             let piece = &buf[done..buf.len().min(done + most)];
-            match self.write_pages(at, piece).await {
+            match self.write_pages(at, piece, sync_flags).await {
                 Ok(taken) => {
                     done += taken;
                     if taken < piece.len() {
@@ -198,7 +209,12 @@ impl FuseHandle {
     /// `fuse_fill_write_pages` and `fuse_send_write_pages`: one request. A page
     /// that is not in the page cache gets there if `data` has all of it. Readers
     /// of it wait for the end of the request in any case.
-    async fn write_pages(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+    async fn write_pages(
+        &self,
+        offset: u64,
+        data: &[u8],
+        sync_flags: u32,
+    ) -> Result<usize, FsError> {
         let inode = &self.inode;
         let pages = inode.mapping();
         let end = offset + data.len() as u64;
@@ -232,7 +248,7 @@ impl FuseHandle {
         } else {
             let kills = inode.conn.has(FuseInitFlag::HandleKillprivV2) && !caller_keeps_suidgid();
             let flags = if kills { FUSE_WRITE_KILL_SUIDGID } else { 0 };
-            self.send_write(offset, data, flags, None).await
+            self.send_write(offset, data, flags, None, sync_flags).await
         };
         let written = *taken.as_ref().unwrap_or(&0);
         for fill in fills {
@@ -255,7 +271,12 @@ impl FuseHandle {
 
     /// `fuse_direct_io`: from the caller's buffer to the server. The page cache
     /// has nothing of the range afterwards.
-    async fn write_direct(&self, offset: u64, buf: &[u8]) -> Result<usize, FsError> {
+    async fn write_direct(
+        &self,
+        offset: u64,
+        buf: &[u8],
+        sync_flags: u32,
+    ) -> Result<usize, FsError> {
         let inode = &self.inode;
         let conn = &inode.conn;
         let lock_owner = caller_lock_owner();
@@ -265,11 +286,63 @@ impl FuseHandle {
         };
         let most = (conn.max_write() as usize).min(usize::from(conn.max_pages()) * PAGE_SIZE);
         inode.invalidate(offset, buf.len() as u64);
+        if conn.has(FuseInitFlag::AsyncDio) && buf.len() > most {
+            let bodies: Vec<Vec<u8>> = buf
+                .chunks(most)
+                .enumerate()
+                .map(|(index, piece)| {
+                    let mut body = pod_as_bytes(&FuseWriteIn {
+                        fh: self.fh,
+                        offset: offset + (index * most) as u64,
+                        size: piece.len() as u32,
+                        write_flags: flags | FUSE_WRITE_LOCKOWNER,
+                        lock_owner,
+                        flags: self.flags() | sync_flags,
+                        padding: 0,
+                    });
+                    body.extend_from_slice(piece);
+                    body
+                })
+                .collect();
+            let answers = conn
+                .parallel_requests(FuseOpcode::Write, inode.nodeid, bodies)
+                .await;
+            let mut done = 0;
+            let mut failed = Ok(0);
+            for (piece, answer) in buf.chunks(most).zip(answers) {
+                match answer.and_then(|reply| {
+                    pod_from_bytes::<FuseWriteOut>(&reply)
+                        .map(|out| out.size as usize)
+                        .filter(|taken| *taken <= piece.len())
+                        .ok_or(EIO)
+                }) {
+                    Ok(taken) => {
+                        done += taken;
+                        if taken < piece.len() {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        failed = Err(error);
+                        break;
+                    }
+                }
+            }
+            inode.invalidate(offset, buf.len() as u64);
+            inode.outdate(STATX_MODSIZE);
+            return match done {
+                0 => failed,
+                done => Ok(done),
+            };
+        }
         let mut done = 0;
         let mut failed = Ok(0);
         for piece in buf.chunks(most) {
             let at = offset + done as u64;
-            match self.send_write(at, piece, flags, Some(lock_owner)).await {
+            match self
+                .send_write(at, piece, flags, Some(lock_owner), sync_flags)
+                .await
+            {
                 Ok(taken) => {
                     done += taken;
                     if taken < piece.len() {
