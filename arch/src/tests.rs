@@ -4325,6 +4325,12 @@ fn smoke_vmx_run_fixture_decode() -> TestResult {
             && controls.exit & vmx::exit_ctl::HOST_ADDRESS_SPACE_SIZE != 0,
         "entry/exit controls wrong"
     );
+    // Permissive caps offer the PKRS load pair; both are taken.
+    check!(
+        controls.entry & vmx::entry_ctl::LOAD_IA32_PKRS != 0
+            && controls.exit & vmx::exit_ctl::LOAD_IA32_PKRS != 0,
+        "PKRS load controls must be taken as a pair when offered"
+    );
     // Missing EPT is a named refusal, not a downgrade.
     let no_ept = VmxCapabilityMsrs::from_raw(
         0x13 | (4096u64 << 32) | (6u64 << 50) | (1u64 << 55),
@@ -4366,6 +4372,7 @@ fn smoke_vmx_run_fixture_decode() -> TestResult {
         gdtr_base: 0xFFFF_8000_0000_1000,
         idtr_base: 0xFFFF_8000_0000_2000,
         efer: 0xD01,
+        pkrs: 0x5555_5555,
         ..HostState::default()
     };
     let config = GuestConfig {
@@ -4373,6 +4380,7 @@ fn smoke_vmx_run_fixture_decode() -> TestResult {
         rsp: 0x1000,
         eptp: eptp_value(0x20_0000),
         vpid: 1,
+        pkrs: 0xAAAA_AAAA,
     };
     let writes = build_vmcs_writes(controls, fixed, &host, &config, 0x30_0000);
     check!(writes.len > 64, "VMCS write list suspiciously short");
@@ -4394,6 +4402,8 @@ fn smoke_vmx_run_fixture_decode() -> TestResult {
             && writes.get(field::GUEST_RIP) == Some(0)
             && writes.get(field::GUEST_RFLAGS) == Some(0x2)
             && writes.get(field::HOST_CR4) == Some(host.cr4)
+            && writes.get(field::GUEST_IA32_PKRS) == Some(0xAAAA_AAAA)
+            && writes.get(field::HOST_IA32_PKRS) == Some(0x5555_5555)
             && writes.get(field::CR4_GUEST_HOST_MASK) == Some(vmx::CR4_VMXE)
             && writes.get(field::CR4_READ_SHADOW) == Some(0)
             && writes.get(field::HOST_RIP).is_none()

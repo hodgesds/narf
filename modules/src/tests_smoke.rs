@@ -2649,19 +2649,25 @@ kernel_test_in!("modules/domain", smoke_domain_fault_contained_by_trampoline);
 /// PKS hardware verification, CI arm: the same opt-in instrument
 /// the `pks_verify` boot flag runs on real silicon
 /// (`modules/src/pks_verify.rs`, `docs/PKS_VERIFICATION.md`),
-/// executed here so the fixture itself cannot rot. Under QEMU TCG
-/// `-cpu max` PKS is emulated and every step must pass — including
-/// the `PF_PK`/`PF_W` error-code bits, WD-only versus AD
-/// semantics, and the per-CPU CR4 cache, none of which the older
-/// cross-domain smokes assert. On a runner without PKS (KVM on
-/// AMD / pre-Sapphire-Rapids Intel) the verdict is Skip, which is
+/// executed here so the fixture itself cannot rot, perf harness
+/// included (its TCG cycle counts measure the emulator and claim
+/// nothing). Under QEMU TCG `-cpu max` PKS is emulated and every
+/// executed step must pass — including the `PF_PK`/`PF_W`
+/// error-code bits, WD-only versus AD semantics, the per-CPU CR4
+/// cache and the live per-AP dispatch, none of which the older
+/// cross-domain smokes assert. Steps TCG cannot execute (VMX
+/// without nested virtualisation, CET the kernel has not
+/// enabled, FRAME-close while the gate refuses) print SKIP with
+/// the reason and are counted in the verdict line, never as
+/// passes. On a runner without PKS (KVM on AMD /
+/// pre-Sapphire-Rapids Intel) the verdict is Skip, which is
 /// honest about the backend and is not a pass. A TCG pass still
 /// proves nothing about silicon errata, firmware CPUID masking,
 /// AP ordering against a live IDT, S3 resume, or VMX PKRS
 /// loading; that is what the hardware run is for.
 #[cfg(target_arch = "x86_64")]
 fn smoke_pks_verify() -> TestResult {
-    match crate::pks_verify::run() {
+    match crate::pks_verify::run_with_perf() {
         crate::pks_verify::Verdict::Pass => TestResult::Pass,
         crate::pks_verify::Verdict::Skip => {
             TestResult::Skip("no PKS backend on this CPU: nothing verified")

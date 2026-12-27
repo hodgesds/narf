@@ -393,6 +393,31 @@ pub fn set_resume_hook(hook: extern "C" fn()) {
     RESUME_HOOK.store(hook as usize, core::sync::atomic::Ordering::Release);
 }
 
+/// Opt-in post-wake re-verification hook, separate from the
+/// device-resume hook above so registering a diagnostic never
+/// displaces device resume. The PKS verification instrument
+/// (`pks_verify` boot flag) registers here; the wake
+/// continuation calls it after the device fan-out, still with
+/// interrupts off on the boot CPU, before the longjmp back to
+/// the suspending thread. The hook must be short, must not
+/// sleep or dispatch work to APs (they have not resumed), and
+/// defers anything heavier to task context itself. Zero (the
+/// default) means no diagnostic is armed and resume is
+/// unchanged.
+static REVERIFY_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Register the post-wake re-verification hook (see
+/// [`REVERIFY_HOOK`]). Idempotent: re-registering the same hook
+/// is a plain store.
+pub fn set_reverify_hook(hook: extern "C" fn()) {
+    REVERIFY_HOOK.store(hook as usize, core::sync::atomic::Ordering::Release);
+}
+
+/// True once a re-verification hook is registered.
+pub fn reverify_hook_armed() -> bool {
+    REVERIFY_HOOK.load(core::sync::atomic::Ordering::Acquire) != 0
+}
+
 #[cfg(target_arch = "x86_64")]
 /// Set the phys address the trampoline reads its saved state
 /// from. Caller resolves the phys of `RESUME_CONTEXT` (via the
@@ -458,6 +483,16 @@ pub unsafe extern "C" fn s3_wake_continuation() -> ! {
         // function registered before suspend was armed.
         // SAFETY: Valid memory or trusted environment
         let f: extern "C" fn() = unsafe { core::mem::transmute(hook) };
+        f();
+    }
+    // Opt-in diagnostic re-verification (PKS instrument), after
+    // devices are back and before the suspending thread resumes:
+    // the first point where the replayed CR4.PKS/IA32_PKRS pair
+    // can be checked in the same boot that suspended.
+    let reverify = REVERIFY_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if reverify != 0 {
+        // SAFETY: as the device hook above.
+        let f: extern "C" fn() = unsafe { core::mem::transmute(reverify) };
         f();
     }
     // longjmp back to the suspending caller. The caller observed
