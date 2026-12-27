@@ -85,6 +85,31 @@ pub enum LoadError {
     /// The ELF was built for a different architecture than the running
     /// kernel.
     WrongArch { runtime: &'static str, elf: u16 },
+    /// A resident module already occupies a different domain and the
+    /// live backend cannot separate the two images/heaps (PCID, MTE
+    /// image, or no backend — see `crate::operator_grant`). Refused
+    /// rather than silently co-resident; the operator may accept
+    /// unconfined coexistence explicitly.
+    CrossModuleUnconfined,
+    /// An operator grant (`caps=` / `modules_caps=`) was malformed.
+    BadOperatorGrant(&'static str),
+}
+
+/// Operator-supplied load policy: everything about a load the signed
+/// image does not get to choose for itself.
+#[derive(Debug, Default)]
+pub struct LoadOptions<'a> {
+    /// `domain=` override for the manifest's `target_domain=` hint.
+    pub domain: Option<&'a str>,
+    /// Explicit operator cap grant beyond the ambient allowlist.
+    pub granted_caps: Vec<crate::manifest::RequiredCap>,
+    /// Raw `modules_caps=` command-line value, resolved against the
+    /// manifest name after identification (the name is not known to
+    /// the caller before the image is parsed).
+    pub cmdline_caps: Option<&'a str>,
+    /// Operator accepts cross-domain coexistence on a backend that
+    /// cannot separate module images/heaps.
+    pub allow_unconfined: bool,
 }
 
 impl From<HeaderError> for LoadError {
@@ -227,6 +252,21 @@ pub fn load_image_with_domain(
     image: &[u8],
     target_domain: Option<&str>,
 ) -> Result<Arc<Module>, LoadError> {
+    load_image_with_options(
+        image,
+        &LoadOptions {
+            domain: target_domain,
+            ..Default::default()
+        },
+    )
+}
+
+/// Load with the full operator policy (domain override, cap grant,
+/// unconfined-coexistence acceptance). See `crate::operator_grant`.
+pub fn load_image_with_options(
+    image: &[u8],
+    options: &LoadOptions<'_>,
+) -> Result<Arc<Module>, LoadError> {
     let stored_size = image.len();
 
     if crate::compression::is_compressed(image) {
@@ -238,7 +278,7 @@ pub fn load_image_with_domain(
         let compressed = sign::payload_after_verify(image).map_err(LoadError::SignatureRejected)?;
         let elf = crate::compression::decompress(compressed)?;
         let (hdr, manifest) = identify_elf(&elf)?;
-        return load_identified_elf(&elf, stored_size, hdr, manifest, target_domain);
+        return load_identified_elf(&elf, stored_size, hdr, manifest, options);
     }
 
     // Raw ELF retains the Linux-compatibility distinction: minimally identify
@@ -247,7 +287,7 @@ pub fn load_image_with_domain(
     let (hdr, manifest) = identify_elf(image)?;
     verify_recognized_image(image)?;
     let elf = sign::payload_after_verify(image).map_err(LoadError::SignatureRejected)?;
-    load_identified_elf(elf, stored_size, hdr, manifest, target_domain)
+    load_identified_elf(elf, stored_size, hdr, manifest, options)
 }
 
 fn verify_recognized_image(image: &[u8]) -> Result<(), LoadError> {
@@ -283,15 +323,58 @@ fn load_identified_elf(
     image: &[u8],
     stored_size: usize,
     hdr: Elf64Header,
-    manifest: Manifest,
-    target_domain: Option<&str>,
+    mut manifest: Manifest,
+    options: &LoadOptions<'_>,
 ) -> Result<Arc<Module>, LoadError> {
     // Authentication has completed before this point. Only now may
     // authority-bearing manifest fields affect allocation or execution.
-    let domain_id = match target_domain {
+    let domain_id = match options.domain {
         Some(name) => domain::resolve_module(name).map_err(LoadError::DomainOverride)?,
         None => domain::resolve_module(&manifest.target_domain).map_err(LoadError::Domain)?,
     };
+
+    // Operator grant policy (`crate::operator_grant`): the manifest's
+    // cap declaration is a request, not a grant. Strip everything
+    // beyond the ambient allowlist + explicit operator grant before
+    // relocation, so a cap-gated import the operator did not grant
+    // fails as `CapMissing` instead of resolving on the author's word.
+    let mut granted = options.granted_caps.clone();
+    if let Some(value) = options.cmdline_caps {
+        granted.extend(
+            crate::operator_grant::cmdline_grant(value, &manifest.name)
+                .map_err(LoadError::BadOperatorGrant)?,
+        );
+    }
+    let (effective, denied) =
+        crate::operator_grant::effective_caps(&manifest.required_caps, &granted);
+    manifest.required_caps = effective;
+    manifest.denied_caps = denied;
+
+    // Cross-module confinement: on a backend that cannot separate
+    // module images/heaps (PCID shared slots, MTE untagged image, no
+    // backend), a resident module in a different domain would be
+    // reachable from this one. Refuse unless the operator accepted
+    // unconfined coexistence. This is the early check;
+    // `registry::insert_unique_confined` repeats it atomically at
+    // insertion so concurrent loads cannot both pass.
+    let resident: Vec<DomainId> = crate::registry::snapshot()
+        .iter()
+        .filter(|m| {
+            matches!(
+                *m.state.lock(),
+                ModuleState::Loading | ModuleState::Live | ModuleState::Going
+            )
+        })
+        .map(|m| m.domain)
+        .collect();
+    if crate::operator_grant::cross_module_refused(
+        crate::operator_grant::backend_separates_cross_module(),
+        options.allow_unconfined,
+        &resident,
+        domain_id,
+    ) {
+        return Err(LoadError::CrossModuleUnconfined);
+    }
 
     // W^X invariant check on every loadable section.
     for (i, shdr, name) in enumerate_sections(image, &hdr) {

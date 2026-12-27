@@ -13,6 +13,7 @@
 //! caller's arguments already extracted from the trap frame.
 
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 use crate::loader::{self, LoadError, Module};
 use crate::registry;
@@ -50,15 +51,50 @@ pub fn sys_init_module_with_params(
         .split_ascii_whitespace()
         .filter_map(|param| param.strip_prefix("domain="))
         .next_back();
-    let module = loader::load_image_with_domain(bytes, domain).map_err(ModuleSyscallError::Load)?;
+    // Operator grant (`crate::operator_grant`): `caps=Kind:Right,...`
+    // in the load parameters is the load-authority holder granting
+    // caps beyond the ambient allowlist; `modules_caps=` on the
+    // kernel command line is the boot-time, name-keyed equivalent
+    // and is resolved in the loader once the manifest name is known.
+    let mut granted_caps = Vec::new();
+    for spec in params
+        .split_ascii_whitespace()
+        .filter_map(|param| param.strip_prefix("caps="))
+    {
+        granted_caps.extend(
+            crate::operator_grant::parse_grant(spec)
+                .map_err(|e| ModuleSyscallError::Load(LoadError::BadOperatorGrant(e)))?,
+        );
+    }
+    let allow_unconfined = params.split_ascii_whitespace().any(|param| {
+        matches!(
+            param,
+            "allow_unconfined" | "allow_unconfined=1" | "allow_unconfined=yes"
+        )
+    }) || narf_boot::args().has_key("modules_allow_unconfined");
+    let options = loader::LoadOptions {
+        domain,
+        granted_caps,
+        cmdline_caps: narf_boot::args().value("modules_caps"),
+        allow_unconfined,
+    };
+    let module =
+        loader::load_image_with_options(bytes, &options).map_err(ModuleSyscallError::Load)?;
 
     // Claim the name atomically. A `contains` check followed by a separate
     // insert lets two concurrent loads of the same name both observe
     // "absent" and both register. A built-in module's name is taken too:
     // its `/sys/module/<name>/` exists (`mod_sysfs_init`).
-    if narf_filesystem::sysfs::is_builtin_module(module.name())
-        || !registry::insert_unique(module.clone())
-    {
+    // The loader already checked cross-module confinement against
+    // the resident set; `insert_unique_confined` repeats it under
+    // the registry lock so two concurrent loads in different
+    // domains cannot both pass on an unconfining backend.
+    let insert = if narf_filesystem::sysfs::is_builtin_module(module.name()) {
+        Err(registry::InsertRefusal::NameTaken)
+    } else {
+        registry::insert_unique_confined(module.clone(), options.allow_unconfined)
+    };
+    if let Err(refusal) = insert {
         // The relocator already pinned every provider this image
         // resolved a symbol from; drop those pins before the image
         // goes away, or the provider could never unload.
@@ -66,9 +102,10 @@ pub fn sys_init_module_with_params(
         // SAFETY: the module never entered the registry and its init never
         // ran, so nothing can be referencing its image.
         unsafe { loader::release_image(&module) };
-        return Err(ModuleSyscallError::Load(LoadError::AlreadyLoaded(
-            module.name().into(),
-        )));
+        return Err(ModuleSyscallError::Load(match refusal {
+            registry::InsertRefusal::NameTaken => LoadError::AlreadyLoaded(module.name().into()),
+            registry::InsertRefusal::CrossModuleUnconfined => LoadError::CrossModuleUnconfined,
+        }));
     }
 
     // The relocator took a reference on every provider this image
@@ -165,7 +202,7 @@ pub(crate) fn apply_param_overrides<'a>(
         let Some((key, value)) = token.split_once('=') else {
             continue;
         };
-        if key == "domain" {
+        if matches!(key, "domain" | "caps" | "allow_unconfined") {
             continue;
         }
         if let Some(slot) = crate::params::find(slots, key) {
@@ -382,6 +419,10 @@ impl ModuleSyscallError {
             ModuleSyscallError::Load(LoadError::Image(_)) => -12,
             // -ENOEXEC: right file format, wrong machine.
             ModuleSyscallError::Load(LoadError::WrongArch { .. }) => -8,
+            // -EPERM: operator policy refused unconfined cross-module
+            // coexistence.
+            ModuleSyscallError::Load(LoadError::CrossModuleUnconfined) => -1,
+            ModuleSyscallError::Load(LoadError::BadOperatorGrant(_)) => -22,
             ModuleSyscallError::InitFailed(_) => -22,
             ModuleSyscallError::ExitFailed(crate::lifecycle::LifecycleError::Busy(_)) => -16,
             // Linux `delete_module`: a module still initialising or already
