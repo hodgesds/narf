@@ -849,8 +849,15 @@ pub unsafe fn map_event(
     Ok(())
 }
 
-/// Collections mapped for CPUs other than the BSP: `(icid = cpu, RDbase)`.
-static COLLECTIONS: IrqSafeSpinLock<Vec<(u16, u64)>> = IrqSafeSpinLock::new(Vec::new());
+/// Collections mapped for CPUs other than the BSP, by CPU:
+/// `icid = cpu`, value the redistributor target (`RDbase`). One
+/// slot per possible CPU in fixed storage — the first interrupt
+/// moved to a CPU may be moved from a driver domain, and a heap
+/// buffer grown there would sit in that domain's keyed slab for
+/// every later affinity move to fault on (the shared-allocation
+/// sweep).
+static COLLECTIONS: IrqSafeSpinLock<[Option<u64>; narf_lib::percpu::MAX_CPUS]> =
+    IrqSafeSpinLock::new([None; narf_lib::percpu::MAX_CPUS]);
 
 /// The collection that targets logical CPU `cpu`: the BSP's collection 0,
 /// or, the first time an interrupt moves to another online CPU, that CPU's
@@ -862,12 +869,10 @@ fn collection_for(its: &Its, cpu: usize) -> Result<(u16, u64), ItsError> {
     if cpu == 0 {
         return Ok((0, its.rd_target));
     }
-    if let Some(&c) = COLLECTIONS
-        .lock()
-        .iter()
-        .find(|(icid, _)| usize::from(*icid) == cpu)
-    {
-        return Ok(c);
+    if cpu < narf_lib::percpu::MAX_CPUS {
+        if let Some(target) = COLLECTIONS.lock()[cpu] {
+            return Ok((cpu as u16, target));
+        }
     }
     let icid = u16::try_from(cpu).map_err(|_| ItsError::NoRedistributor)?;
     if cpu >= narf_lib::percpu::MAX_CPUS || !narf_lib::smp::is_online(cpu as u32) {
@@ -889,7 +894,7 @@ fn collection_for(its: &Its, cpu: usize) -> Result<(u16, u64), ItsError> {
         itsc::cmd_invall(icid),
         itsc::cmd_sync(target),
     ])?;
-    COLLECTIONS.lock().push((icid, target));
+    COLLECTIONS.lock()[cpu] = Some(target);
     Ok((icid, target))
 }
 

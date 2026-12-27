@@ -33,8 +33,54 @@ use core::task::{Context, Poll};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::{Affinity, CpuId, CpuSet, TaskId, TaskSpec, WorkKind};
 
+/// Live irq threads the registry tracks. Fixed storage, never a
+/// heap buffer: `spawn_irq_thread_in_domain` is called from driver
+/// probe / domain work, and a registry buffer grown in that domain
+/// would sit in its keyed slab for the FRAME hotplug path
+/// ([`follow_vectors`]) to fault on (the shared-allocation sweep).
+/// Past the cap a thread still runs; only the affinity-follow
+/// registry misses it, and its own per-poll check still re-pins it.
+pub const MAX_IRQ_THREADS: usize = 512;
+
+struct ThreadTable {
+    entries: [Option<(u8, TaskId)>; MAX_IRQ_THREADS],
+    len: usize,
+}
+
+impl ThreadTable {
+    const fn new() -> Self {
+        Self {
+            entries: [None; MAX_IRQ_THREADS],
+            len: 0,
+        }
+    }
+    fn iter(&self) -> impl Iterator<Item = (u8, TaskId)> + '_ {
+        self.entries[..self.len].iter().filter_map(|e| *e)
+    }
+    fn push(&mut self, entry: (u8, TaskId)) {
+        if self.len < MAX_IRQ_THREADS {
+            self.entries[self.len] = Some(entry);
+            self.len += 1;
+        }
+    }
+    fn retain(&mut self, mut keep: impl FnMut(u8, TaskId) -> bool) {
+        let mut write = 0;
+        for read in 0..self.len {
+            let entry = self.entries[read].expect("threads below len are present");
+            if keep(entry.0, entry.1) {
+                self.entries[write] = Some(entry);
+                write += 1;
+            }
+        }
+        for slot in &mut self.entries[write..self.len] {
+            *slot = None;
+        }
+        self.len = write;
+    }
+}
+
 /// Live irq threads: (vector, task).
-static THREADS: IrqSafeSpinLock<Vec<(u8, TaskId)>> = IrqSafeSpinLock::new(Vec::new());
+static THREADS: IrqSafeSpinLock<ThreadTable> = IrqSafeSpinLock::new(ThreadTable::new());
 
 /// The CPU an irq thread of `vector` belongs on: its effective CPU, the
 /// boot CPU while it has none (not started yet, or a managed vector shut
@@ -76,7 +122,7 @@ impl<F> Drop for IrqThread<F> {
             return;
         };
         let vector = self.vector;
-        THREADS.lock().retain(|&(v, id)| !(v == vector && id == me));
+        THREADS.lock().retain(|v, id| !(v == vector && id == me));
     }
 }
 
@@ -137,8 +183,8 @@ pub fn irq_threads(vector: u8) -> Vec<TaskId> {
     THREADS
         .lock()
         .iter()
-        .filter(|&&(v, _)| v == vector)
-        .map(|&(_, id)| id)
+        .filter(|&(v, _)| v == vector)
+        .map(|(_, id)| id)
         .collect()
 }
 
@@ -151,12 +197,11 @@ pub fn follow_vectors(vectors: &[u8]) {
         .lock()
         .iter()
         .filter(|(v, _)| vectors.contains(v))
-        .copied()
         .collect();
     for (vector, id) in threads {
         // A task that ended before it was registered left its entry.
         if !irq_thread_check_affinity(vector, id) {
-            THREADS.lock().retain(|&(v, t)| !(v == vector && t == id));
+            THREADS.lock().retain(|v, t| !(v == vector && t == id));
         }
     }
 }

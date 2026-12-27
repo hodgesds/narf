@@ -34,6 +34,15 @@
 //!
 //! ## Concurrency
 //!
+//! The handler / waker lists are fixed-capacity arrays in the
+//! static slot, never heap buffers: a list first grown by a driver
+//! or module running in its protection domain would land in that
+//! domain's keyed slab, and trap-context dispatch (FRAME + TCB +
+//! the handler's declared domain) would fault walking a neighbour
+//! domain's chain. Registration therefore allocates nothing,
+//! whoever calls it; overflow is a loud panic, as an allocation
+//! failure on the old `Vec` push was.
+//!
 //! `on_irq` reads handler / waker lists under each vector's
 //! `IrqSafeSpinLock`. Calls happen with IRQs disabled on the
 //! current CPU (interrupt gate clears IF), so the lock is
@@ -98,6 +107,136 @@ impl core::fmt::Debug for HandlerEntry {
             .field("name", &self.name)
             .field("cookie", &self.cookie)
             .finish_non_exhaustive()
+    }
+}
+
+/// Handlers one vector's chain holds. Shared INTx lines chain
+/// every sharer; 32 is far past any wired line's sharer count and
+/// bounds the static slot (see the module docs for why the chain
+/// is not a `Vec`).
+pub const MAX_HANDLERS_PER_VECTOR: usize = 32;
+/// Wakers one vector holds. Waiters past this are a driver bug
+/// (each queue waits on its own vector in the standard shape);
+/// overflow panics rather than silently dropping a wake.
+pub const MAX_WAKERS_PER_VECTOR: usize = 32;
+
+/// One vector's handler chain: fixed storage, install order.
+pub struct HandlerChain {
+    entries: [Option<HandlerEntry>; MAX_HANDLERS_PER_VECTOR],
+    len: usize,
+}
+
+impl HandlerChain {
+    pub const fn new() -> Self {
+        Self {
+            entries: [None; MAX_HANDLERS_PER_VECTOR],
+            len: 0,
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn iter(&self) -> impl Iterator<Item = &HandlerEntry> + '_ {
+        self.entries[..self.len].iter().filter_map(Option::as_ref)
+    }
+    pub fn first(&self) -> Option<&HandlerEntry> {
+        self.entries[0].as_ref()
+    }
+    fn push(&mut self, entry: HandlerEntry) {
+        assert!(
+            self.len < MAX_HANDLERS_PER_VECTOR,
+            "narf-interrupts: handler chain full ({MAX_HANDLERS_PER_VECTOR} handlers on one vector)"
+        );
+        self.entries[self.len] = Some(entry);
+        self.len += 1;
+    }
+    fn retain(&mut self, mut keep: impl FnMut(&HandlerEntry) -> bool) {
+        let mut write = 0;
+        for read in 0..self.len {
+            let entry = self.entries[read].expect("chain entries below len are present");
+            if keep(&entry) {
+                self.entries[write] = Some(entry);
+                write += 1;
+            }
+        }
+        for slot in &mut self.entries[write..self.len] {
+            *slot = None;
+        }
+        self.len = write;
+    }
+    fn clear(&mut self) {
+        self.entries = [None; MAX_HANDLERS_PER_VECTOR];
+        self.len = 0;
+    }
+}
+
+impl core::fmt::Debug for HandlerChain {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+/// One vector's pending wakers: fixed storage, registration order.
+pub struct WakerList {
+    entries: [Option<Waker>; MAX_WAKERS_PER_VECTOR],
+    len: usize,
+}
+
+impl WakerList {
+    pub const fn new() -> Self {
+        Self {
+            entries: [const { None }; MAX_WAKERS_PER_VECTOR],
+            len: 0,
+        }
+    }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn iter(&self) -> impl Iterator<Item = &Waker> + '_ {
+        self.entries[..self.len].iter().filter_map(Option::as_ref)
+    }
+    fn push(&mut self, waker: Waker) {
+        assert!(
+            self.len < MAX_WAKERS_PER_VECTOR,
+            "narf-interrupts: waker list full ({MAX_WAKERS_PER_VECTOR} wakers on one vector)"
+        );
+        self.entries[self.len] = Some(waker);
+        self.len += 1;
+    }
+    fn retain(&mut self, mut keep: impl FnMut(&Waker) -> bool) {
+        let mut write = 0;
+        for read in 0..self.len {
+            let entry = self.entries[read]
+                .take()
+                .expect("wakers below len are present");
+            if keep(&entry) {
+                self.entries[write] = Some(entry);
+                write += 1;
+            }
+        }
+        self.len = write;
+    }
+    fn clear(&mut self) {
+        for slot in &mut self.entries[..self.len] {
+            *slot = None;
+        }
+        self.len = 0;
+    }
+    /// Take every waker out, in registration order (the synchronous
+    /// dispatch path consumes them).
+    fn drain(&mut self) -> [Option<Waker>; MAX_WAKERS_PER_VECTOR] {
+        let taken = core::mem::replace(&mut self.entries, [const { None }; MAX_WAKERS_PER_VECTOR]);
+        self.len = 0;
+        taken
+    }
+}
+
+impl core::fmt::Debug for WakerList {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WakerList").field("len", &self.len).finish()
     }
 }
 
@@ -248,11 +387,11 @@ pub struct Slot {
     pub masked: AtomicBool,
     /// Chain of synchronous handlers. Multiple installed handlers
     /// fire in install order; each can claim or pass the IRQ.
-    pub handlers: IrqSafeSpinLock<Vec<HandlerEntry>>,
+    pub handlers: IrqSafeSpinLock<HandlerChain>,
     /// List of pending wakers. `on_irq` swaps the list out, wakes
     /// every entry, leaves the slot empty for the futures to
     /// re-register on their next poll.
-    pub wakers: IrqSafeSpinLock<Vec<Waker>>,
+    pub wakers: IrqSafeSpinLock<WakerList>,
     /// Count of wake() / wake_by_ref() invocations on registered
     /// Wakers for this vector. Used to debug "future never resolved"
     /// failures where the test's Waker fires but `fired` for the
@@ -289,8 +428,8 @@ impl Slot {
             spurious: AtomicU64::new(0),
             in_flight: AtomicU32::new(0),
             masked: AtomicBool::new(false),
-            handlers: IrqSafeSpinLock::new(Vec::new()),
-            wakers: IrqSafeSpinLock::new(Vec::new()),
+            handlers: IrqSafeSpinLock::new(HandlerChain::new()),
+            wakers: IrqSafeSpinLock::new(WakerList::new()),
             wakes_invoked: AtomicU64::new(0),
             masked_fired: AtomicU64::new(0),
             unhandled: SpuriousState::new(),
@@ -372,8 +511,10 @@ fn legacy_install(vector: u8, handler: fn()) {
     // legacy handler just replaces the stored fn pointer.
     let chain_present = {
         let g = SLOTS[vector as usize].handlers.lock();
-        g.iter()
-            .any(|h| h.handler as usize == legacy_bridge as usize)
+        let present = g
+            .iter()
+            .any(|h| h.handler as usize == legacy_bridge as usize);
+        present
     };
     if !chain_present {
         install_handler_named(vector, "legacy", vector as u64, legacy_bridge);
@@ -752,7 +893,8 @@ fn dispatch_irq(vector: u8) {
         } else {
             // Synchronous: drain + consume.
             let mut count = 0u64;
-            for w in s.wakers.lock().drain(..) {
+            let drained = s.wakers.lock().drain();
+            for w in drained.into_iter().flatten() {
                 w.wake();
                 count += 1;
             }
@@ -1109,9 +1251,9 @@ struct BadIrqHandlers {
 }
 
 impl BadIrqHandlers {
-    fn copy(chain: &[HandlerEntry]) -> Self {
+    fn copy(chain: &HandlerChain) -> Self {
         let mut entries = [None; 8];
-        for (slot, h) in entries.iter_mut().zip(chain) {
+        for (slot, h) in entries.iter_mut().zip(chain.iter()) {
             *slot = Some(*h);
         }
         Self {
@@ -1440,3 +1582,37 @@ pub fn nmi_fire_count() -> u64 {
 pub fn nmi_spurious_count() -> u64 {
     NMI_SPURIOUS.load(Ordering::Acquire)
 }
+
+/// A handler chain and waker list first touched inside a driver
+/// domain stay usable from FRAME: their storage is the static slot,
+/// so registration allocates nothing into the registering domain's
+/// keyed slab (the shared-allocation sweep; trap dispatch walks
+/// these lists with FRAME + TCB + the handler's domain rights and
+/// would fault on a neighbour domain's heap buffer).
+fn smoke_dispatch_lists_registered_in_domain_usable_in_frame() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    fn handler(_cookie: u64) -> IrqStatus {
+        IrqStatus::Handled
+    }
+    let Ok(vector) = crate::vector::alloc() else {
+        return TestResult::Skip("no free vector");
+    };
+    {
+        let _scope = narf_scheduler::domain_scope::BuiltinDomainScope::enter(
+            narf_lib::id::DomainId::DRIVER_3,
+        );
+        install_handler_named_domain(vector, "domain-registered", 7, handler, 12);
+    }
+    let names = installed_handler_names(vector);
+    let domains = installed_handler_domains(vector);
+    let removed = remove_handler(vector, "domain-registered", 7);
+    let _ = crate::vector::free(vector);
+    if names != ["domain-registered"] || domains != [12] || !removed {
+        return TestResult::Fail("a domain-registered handler is not usable from FRAME");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!(
+    "interrupts/dispatch",
+    smoke_dispatch_lists_registered_in_domain_usable_in_frame
+);

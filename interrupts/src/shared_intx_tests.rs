@@ -39,7 +39,10 @@ fn smoke_interrupts_shared_intx_flags_and_chain() -> TestResult {
     let Ok(v) = crate::vector::alloc() else {
         return TestResult::Skip("no free vector");
     };
-    let first = SharedLine::publish(SRC, v, LEVEL_LOW);
+    let Some(first) = SharedLine::publish(SRC, v, LEVEL_LOW) else {
+        let _ = crate::vector::free(v);
+        return TestResult::Fail("the descriptor registry refused a line");
+    };
     let r = (|| {
         // A second function on the same pin joins the descriptor.
         let second = SharedLine::join(SRC, LEVEL_LOW)

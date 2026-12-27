@@ -1926,7 +1926,16 @@ struct RootEntry {
     root: RootQdisc,
 }
 
-static ROOTS: IrqSafeSpinLock<Vec<RootEntry>> = IrqSafeSpinLock::new(Vec::new());
+/// Root-qdisc records, one per transmit contract. Fixed storage,
+/// never a heap buffer: `set_root_qdisc` runs on the `tc` /
+/// link-watch path and `root_qdisc` on the DRIVER_0 TX action, so
+/// a buffer first grown by either side would sit in that domain's
+/// keyed slab for the other to fault on (the shared-allocation
+/// sweep). Past the cap the record is dropped and the device
+/// reads as its default root, as an unrecorded device does.
+pub const MAX_ROOT_QDISCS: usize = 256;
+static ROOTS: IrqSafeSpinLock<[Option<RootEntry>; MAX_ROOT_QDISCS]> =
+    IrqSafeSpinLock::new([const { None }; MAX_ROOT_QDISCS]);
 
 /// `dev->qdisc` of the device `driver` serves. `attach_default_qdiscs`
 /// gives a multi-queue device `mq` (handle 0) and a single-queue one its
@@ -1935,6 +1944,7 @@ pub fn root_qdisc(driver: &Arc<dyn TxBackpressure>) -> RootQdisc {
     ROOTS
         .lock()
         .iter()
+        .flatten()
         .find(|e| core::ptr::addr_eq(e.driver.as_ptr(), Arc::as_ptr(driver)))
         .map(|e| e.root)
         .unwrap_or(if driver.tx_queue_count() > 1 {
@@ -1948,16 +1958,22 @@ pub fn root_qdisc(driver: &Arc<dyn TxBackpressure>) -> RootQdisc {
 /// went away are dropped.
 pub(crate) fn set_root_qdisc(driver: &Arc<dyn TxBackpressure>, root: RootQdisc) {
     let mut roots = ROOTS.lock();
-    roots.retain(|e| e.driver.strong_count() != 0);
-    match roots
+    for slot in roots.iter_mut() {
+        if slot.as_ref().is_some_and(|e| e.driver.strong_count() == 0) {
+            *slot = None;
+        }
+    }
+    if let Some(e) = roots
         .iter_mut()
+        .flatten()
         .find(|e| core::ptr::addr_eq(e.driver.as_ptr(), Arc::as_ptr(driver)))
     {
-        Some(e) => e.root = root,
-        None => roots.push(RootEntry {
+        e.root = root;
+    } else if let Some(slot) = roots.iter_mut().find(|slot| slot.is_none()) {
+        *slot = Some(RootEntry {
             driver: Arc::downgrade(driver),
             root,
-        }),
+        });
     }
 }
 
@@ -2177,9 +2193,18 @@ pub mod stats {
 /// pool's cap.
 pub const TX_POOL_GROW_STEP: usize = 8;
 
-/// Pools waiting to grow, and the work that grows them.
-static POOL_GROW: IrqSafeSpinLock<Vec<Arc<narf_io::pool::DmaPool>>> =
-    IrqSafeSpinLock::new(Vec::new());
+/// Pools waiting to grow, and the work that grows them. Fixed
+/// storage, never a heap buffer: `tx_pool_grow` is called from
+/// whichever domain found the pool dry and the grow work runs in
+/// DRIVER_0, so a buffer grown by the caller would sit in its
+/// keyed slab for the work to fault on — and the work's
+/// `mem::take` would hand the next caller an empty buffer to grow
+/// in DRIVER_0 for a syscall caller to fault on (the
+/// shared-allocation sweep). Past the cap a pool simply does not
+/// grow this round; the next dry frame re-queues it.
+pub const MAX_POOL_GROW: usize = 256;
+static POOL_GROW: IrqSafeSpinLock<[Option<Arc<narf_io::pool::DmaPool>>; MAX_POOL_GROW]> =
+    IrqSafeSpinLock::new([const { None }; MAX_POOL_GROW]);
 // Built-in domain scoping (#4011 S4): pool growth runs in DRIVER_0
 // ("net") with the TX action it feeds. Audit: `prefill` allocates
 // coherent DMA buffers in each pool's own declared domain and parks
@@ -2201,10 +2226,13 @@ static POOL_GROW_WORK: WorkStruct = WorkStruct::new_in_domain(
 pub fn tx_pool_grow(pool: &Arc<narf_io::pool::DmaPool>) {
     {
         let mut list = POOL_GROW.lock();
-        if list.iter().any(|p| Arc::ptr_eq(p, pool)) {
+        if list.iter().flatten().any(|p| Arc::ptr_eq(p, pool)) {
             return;
         }
-        list.push(pool.clone());
+        match list.iter_mut().find(|slot| slot.is_none()) {
+            Some(slot) => *slot = Some(pool.clone()),
+            None => return,
+        }
     }
     if TX_ACTION_INLINE_FOR_TEST.load(Ordering::Acquire) {
         return;
@@ -2219,9 +2247,9 @@ fn tx_pool_grow_work(_: WorkRef) {
 
 /// Grow every pool waiting; the buffers added.
 pub fn tx_pool_grow_run() -> usize {
-    let pools = core::mem::take(&mut *POOL_GROW.lock());
+    let pools = core::mem::replace(&mut *POOL_GROW.lock(), [const { None }; MAX_POOL_GROW]);
     let mut added = 0;
-    for pool in pools {
+    for pool in pools.into_iter().flatten() {
         let n = pool.prefill(TX_POOL_GROW_STEP);
         stats::POOL_GROWN.fetch_add(n as u64, Ordering::Relaxed);
         added += n;

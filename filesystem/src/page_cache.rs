@@ -211,8 +211,17 @@ fn free_pages_available() -> Option<usize> {
 // Lock order is always REGISTRY → cache-inner, and the cache-inner side
 // is only ever `try_lock`ed from here.
 
-static PAGE_CACHE_REGISTRY: IrqSafeSpinLock<Vec<Weak<PageCache>>> =
-    IrqSafeSpinLock::new(Vec::new());
+/// Live page caches, one per mount. Fixed storage, never a heap
+/// buffer: registration runs at mount (syscall, or a filesystem
+/// module's domain) and the shrinker walks the registry from the
+/// reclaim path in whatever domain allocation failed in, so a
+/// buffer grown by the mounter would sit in its keyed slab for
+/// reclaim to fault on (the shared-allocation sweep). Past the
+/// cap a cache is simply not shrinker-registered; its pages are
+/// still evicted by its own pressure paths.
+pub const MAX_PAGE_CACHES: usize = 128;
+static PAGE_CACHE_REGISTRY: IrqSafeSpinLock<[Option<Weak<PageCache>>; MAX_PAGE_CACHES]> =
+    IrqSafeSpinLock::new([const { None }; MAX_PAGE_CACHES]);
 static SHRINKER_REGISTERED: AtomicBool = AtomicBool::new(false);
 
 /// Physical pages which have been offered by [`FileFolio::mmap_frame`]. A
@@ -289,8 +298,14 @@ pub fn release_mapped_folio(phys: u64) -> bool {
 pub fn register_for_reclaim(cache: &Arc<PageCache>) {
     {
         let mut g = PAGE_CACHE_REGISTRY.lock();
-        g.retain(|w| w.strong_count() > 0);
-        g.push(Arc::downgrade(cache));
+        for slot in g.iter_mut() {
+            if slot.as_ref().is_some_and(|w| w.strong_count() == 0) {
+                *slot = None;
+            }
+        }
+        if let Some(slot) = g.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(Arc::downgrade(cache));
+        }
     }
     if !SHRINKER_REGISTERED.swap(true, Ordering::AcqRel) {
         narf_memory::reclaim::register_shrinker(narf_memory::reclaim::Shrinker {
@@ -312,7 +327,7 @@ fn page_cache_reclaim_memcg(memcg: u32, nr: usize, priority: u32) -> FileReclaim
         // One cache at a time, so that interrupts are not held off for all of
         // them. A cache that comes or goes meanwhile may be missed.
         let cache = match PAGE_CACHE_REGISTRY.lock().get(index) {
-            Some(cache) => cache.upgrade(),
+            Some(slot) => slot.as_ref().and_then(Weak::upgrade),
             None => break,
         };
         index += 1;
@@ -342,7 +357,7 @@ fn page_cache_shrinker_count(ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
     }
     let g = PAGE_CACHE_REGISTRY.lock();
     let mut n = 0usize;
-    for w in g.iter() {
+    for w in g.iter().flatten() {
         if let Some(c) = w.upgrade() {
             n = n.saturating_add(c.reclaimable());
         }
@@ -363,7 +378,7 @@ fn page_cache_shrinker_scan(ctx: &narf_memory::reclaim::ReclaimCtx, nr: usize) -
     }
     let g = PAGE_CACHE_REGISTRY.lock();
     let mut freed = 0usize;
-    for w in g.iter() {
+    for w in g.iter().flatten() {
         if freed >= nr {
             break;
         }

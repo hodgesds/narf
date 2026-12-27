@@ -1228,8 +1228,16 @@ static RERUN: DelayedWork =
 /// For the disks with [`Stage::restless`] requests. One for all, since it is
 /// queued again and again while there are any.
 static POLL: WorkStruct = WorkStruct::new_in_domain(WorkFn::Sync(poll_queues), DomainId::DRIVER_1);
-/// The disks that had a request.
-static STAGES: IrqSafeSpinLock<Vec<Weak<QueueKnobs>>> = IrqSafeSpinLock::new(Vec::new());
+/// The disks that had a request. Fixed storage, never a heap
+/// buffer: a stage is listed from the submit path (syscall, or a
+/// layered queue in KEYS) and walked by the DRIVER_1 kblockd work,
+/// so a buffer grown by the submitter would sit in its keyed slab
+/// for kblockd to fault on (the shared-allocation sweep). Past
+/// the cap a stage is not listed and its kicks find no work —
+/// the cap is far past any machine's disk count.
+pub const MAX_STAGES: usize = 256;
+static STAGES: IrqSafeSpinLock<[Option<Weak<QueueKnobs>>; MAX_STAGES]> =
+    IrqSafeSpinLock::new([const { None }; MAX_STAGES]);
 
 fn run_queues(_: WorkRef) {
     for_stages(false, |stage| &stage.run);
@@ -1249,13 +1257,12 @@ fn for_stages(restless: bool, flag: fn(&Stage) -> &AtomicBool) {
     let mut disks = Vec::new();
     {
         let mut stages = STAGES.lock();
-        disks.reserve(stages.len());
-        stages.retain(|w| {
-            let disk = w.upgrade();
-            let live = disk.is_some();
-            disks.extend(disk);
-            live
-        });
+        for slot in stages.iter_mut() {
+            match slot.as_ref().and_then(Weak::upgrade) {
+                Some(disk) => disks.push(disk),
+                None => *slot = None,
+            }
+        }
     }
     for knobs in disks {
         if flag(&knobs.stage).swap(false, Ordering::SeqCst) {
@@ -1341,9 +1348,15 @@ impl Stage {
         self.woken_slots.lock().reserve_exact(WOKEN_MAX);
         let mut stages = STAGES.lock();
         if !self.listed.load(Ordering::Acquire) {
-            stages.retain(|w| w.strong_count() != 0);
-            stages.push(Arc::downgrade(knobs));
-            self.listed.store(true, Ordering::Release);
+            for slot in stages.iter_mut() {
+                if slot.as_ref().is_some_and(|w| w.strong_count() == 0) {
+                    *slot = None;
+                }
+            }
+            if let Some(slot) = stages.iter_mut().find(|slot| slot.is_none()) {
+                *slot = Some(Arc::downgrade(knobs));
+                self.listed.store(true, Ordering::Release);
+            }
         }
     }
 

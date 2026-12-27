@@ -43,8 +43,17 @@ static INTERRUPTS: [AtomicU64; ENGINES] = [const { AtomicU64::new(0) }; ENGINES]
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static CHANGE: AtomicU64 = AtomicU64::new(0);
 static NEXT_CHANGE_WAITER: AtomicU64 = AtomicU64::new(1);
-static CHANGE_WAITERS: IrqSafeSpinLock<alloc::vec::Vec<(u64, Waker)>> =
-    IrqSafeSpinLock::new(alloc::vec::Vec::new());
+/// Change waiters in fixed storage. Never a heap buffer: waiters
+/// register from whichever domain polls the future (a DRM syscall
+/// in USERSPACE_K, a DRIVER_2 service task) and `notify_change`
+/// walks the list from the IH / recovery path, so a buffer grown
+/// by one side would sit in its keyed slab for the other to fault
+/// on (the shared-allocation sweep). Past the cap a waiter is not
+/// registered and completes on its hard deadline instead — the
+/// polling path that is always mandatory here.
+pub const MAX_CHANGE_WAITERS: usize = 128;
+static CHANGE_WAITERS: IrqSafeSpinLock<[Option<(u64, Waker)>; MAX_CHANGE_WAITERS]> =
+    IrqSafeSpinLock::new([const { None }; MAX_CHANGE_WAITERS]);
 
 pub(crate) fn change_sequence() -> u64 {
     CHANGE.load(Ordering::Acquire)
@@ -64,12 +73,14 @@ pub(crate) async fn wait_change(observed: u64, deadline_ns: u64) {
         fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
             {
                 let mut waiters = CHANGE_WAITERS.lock();
-                if let Some((_, waker)) = waiters.iter_mut().find(|(id, _)| *id == self.id) {
+                if let Some((_, waker)) =
+                    waiters.iter_mut().flatten().find(|(id, _)| *id == self.id)
+                {
                     if !waker.will_wake(cx.waker()) {
                         *waker = cx.waker().clone();
                     }
-                } else {
-                    waiters.push((self.id, cx.waker().clone()));
+                } else if let Some(slot) = waiters.iter_mut().find(|slot| slot.is_none()) {
+                    *slot = Some((self.id, cx.waker().clone()));
                 }
             }
             if CHANGE.load(Ordering::Acquire) != self.observed {
@@ -80,7 +91,11 @@ pub(crate) async fn wait_change(observed: u64, deadline_ns: u64) {
     }
     impl Drop for Changed {
         fn drop(&mut self) {
-            CHANGE_WAITERS.lock().retain(|(id, _)| *id != self.id);
+            for slot in CHANGE_WAITERS.lock().iter_mut() {
+                if slot.as_ref().is_some_and(|(id, _)| *id == self.id) {
+                    *slot = None;
+                }
+            }
         }
     }
     Changed {
@@ -108,7 +123,7 @@ pub fn generation() -> u64 {
 /// Publish one change to the shared fence and service-loop waiters.
 pub(crate) fn notify_change() {
     CHANGE.fetch_add(1, Ordering::AcqRel);
-    for (_, waker) in CHANGE_WAITERS.lock().iter() {
+    for (_, waker) in CHANGE_WAITERS.lock().iter().flatten() {
         waker.wake_by_ref();
     }
 }
