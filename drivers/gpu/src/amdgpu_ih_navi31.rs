@@ -1747,7 +1747,7 @@ impl Ih {
         let dma =
             narf_bus::dma::configure_masked(&device, u64::MAX).map_err(|_| Error::Allocation)?;
         let dummy = dma
-            .alloc_coherent(4096, narf_lib::id::DomainId::DRIVER_0)
+            .alloc_coherent(4096, narf_lib::id::DomainId::DRIVER_2)
             .map_err(|_| Error::Allocation)?;
         // SAFETY: freshly allocated, exclusively owned 4 KiB page.
         unsafe { core::ptr::write_bytes(dummy.cpu_mut_ptr::<u8>(), 0, 4096) };

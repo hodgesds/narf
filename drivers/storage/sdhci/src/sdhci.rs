@@ -866,7 +866,7 @@ impl DmaEngine {
         };
         let table = if mode.is_adma() {
             let t = dma
-                .alloc_coherent_masked(ADMA_TABLE_BYTES, DomainId::DRIVER_0, mask)
+                .alloc_coherent_masked(ADMA_TABLE_BYTES, DomainId::DRIVER_1, mask)
                 .map_err(|_| ())?;
             if t.dma_addr().raw() & 0x7 != 0 || t.len() < ADMA_TABLE_BYTES {
                 return Err(());
@@ -876,7 +876,7 @@ impl DmaEngine {
             None
         };
         let bounce = dma
-            .alloc_coherent_masked(DMA_CHUNK_BYTES, DomainId::DRIVER_0, mask)
+            .alloc_coherent_masked(DMA_CHUNK_BYTES, DomainId::DRIVER_1, mask)
             .map_err(|_| ())?;
         if bounce.len() < DMA_CHUNK_BYTES
             || bounce.dma_addr().raw() & 0x3 != 0

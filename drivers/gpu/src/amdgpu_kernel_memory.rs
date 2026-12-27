@@ -27,7 +27,7 @@ impl Allocator {
     }
     pub(crate) fn allocate(&self, bytes: usize) -> Result<Memory, ()> {
         match self {
-            Self::Coherent => alloc_coherent(bytes, DomainId::DRIVER_0)
+            Self::Coherent => alloc_coherent(bytes, DomainId::DRIVER_2)
                 .map(Memory::Coherent)
                 .map_err(|_| ()),
             Self::Vram { pool, hdp } => {
@@ -119,7 +119,7 @@ mod tests {
         }
     }
     fn vram_queues_keep_gpu_addresses_visibility_and_quarantine() -> TestResult {
-        let backing = crate::amdgpu_dma::alloc_coherent(2 << 20, DomainId::DRIVER_0).unwrap();
+        let backing = crate::amdgpu_dma::alloc_coherent(2 << 20, DomainId::DRIVER_2).unwrap();
         let map = narf_bus::MmioRegion {
             phys: narf_memory::PhysAddr::new(backing.dma_addr().raw()),
             virt: backing.cpu_ptr_at::<u8>(0) as u64,

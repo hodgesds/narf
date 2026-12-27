@@ -461,7 +461,7 @@ impl Channel {
         dma_ok: bool,
         io: Box<dyn Io>,
     ) -> Result<Self, IoError> {
-        let alloc = |n| narf_io::dma_alloc_coherent(&host.dma, n, DomainId::DRIVER_0);
+        let alloc = |n| narf_io::dma_alloc_coherent(&host.dma, n, DomainId::DRIVER_1);
         // The allocator aligns to the size: the table stays within 64 KiB.
         let prd = alloc(4096)?;
         let bounce = alloc(XFER_BYTES)?;

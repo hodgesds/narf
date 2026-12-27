@@ -102,7 +102,7 @@ fn ready_with(extra: u64, protected: &[Range<u64>]) -> (Pool, Engine<Fake>) {
     (pool, engine)
 }
 fn dma(pages: usize) -> narf_io::DmaBuffer {
-    narf_io::alloc_coherent(pages * 4096, narf_lib::id::DomainId::DRIVER_0).unwrap()
+    narf_io::alloc_coherent(pages * 4096, narf_lib::id::DomainId::DRIVER_2).unwrap()
 }
 fn system(pages: usize) -> Arc<Buffer> {
     Arc::new(Buffer::system(dma(pages), false).unwrap())

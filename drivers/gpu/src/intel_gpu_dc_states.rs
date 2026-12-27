@@ -1746,10 +1746,15 @@ fn schedule_arm(service: &Arc<DcService>) {
         return;
     };
     let service = service.clone();
-    narf_scheduler::spawn(async move {
-        arm_task(service).await;
-        drop(wakeref);
-    });
+    // DRIVER_2: DC-state arm timing on this GPU's display window;
+    // scalar deadlines, the wakeref was taken by the caller.
+    narf_scheduler::spawn_in_domain(
+        async move {
+            arm_task(service).await;
+            drop(wakeref);
+        },
+        narf_lib::id::DomainId::DRIVER_2,
+    );
 }
 
 async fn arm_task(service: Arc<DcService>) {

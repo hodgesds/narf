@@ -471,7 +471,7 @@ fn shared(card: u32, pages: u64) -> Result<Shared, FsError> {
     if let Some(window) = window(card) {
         return Ok(window);
     }
-    let report = alloc_coherent(GPU_PAGE_SIZE as usize, DomainId::DRIVER_0)
+    let report = alloc_coherent(GPU_PAGE_SIZE as usize, DomainId::DRIVER_2)
         .map_err(|_| FsError::OutOfMemory)?;
     // SAFETY: the new page is this window's alone; its first word is aligned.
     unsafe { core::ptr::write_volatile(report.cpu_mut_ptr_at::<u64>(0), 0) };
@@ -559,7 +559,7 @@ impl Range {
         }
         let shared = window(card).ok_or(FsError::NoDevice)?;
         let memory =
-            alloc_coherent(bytes as usize, DomainId::DRIVER_0).map_err(|_| FsError::OutOfMemory)?;
+            alloc_coherent(bytes as usize, DomainId::DRIVER_2).map_err(|_| FsError::OutOfMemory)?;
         let bus = memory.dma_addr().raw();
         let (address, entry) = shared.lock().map(bus, bytes / GPU_PAGE_SIZE)?;
         Ok(Self {

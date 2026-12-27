@@ -1539,7 +1539,7 @@ pub fn probe(
     let mut hub = SfhHub::new(
         bus,
         window,
-        DmaReportBuffers::new_for(dma, narf_driver_runtime::DomainId::DRIVER_0),
+        DmaReportBuffers::new_for(dma, narf_driver_runtime::DomainId::DRIVER_3),
         gen,
     );
     match hub.discover() {

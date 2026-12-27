@@ -653,7 +653,7 @@ pub fn alloc_contiguous_scanout_with_format(
     };
     let buffer = match crate::intel_gpu::dma::for_bar(gtt_mmadr.phys.raw()) {
         Some(dma) => Some(alloc::sync::Arc::new(
-            dma.alloc_coherent(size_bytes as usize, narf_lib::id::DomainId::DRIVER_0)
+            dma.alloc_coherent(size_bytes as usize, narf_lib::id::DomainId::DRIVER_2)
                 .map_err(|_| GttError::OutOfMemory)?,
         )),
         None if narf_io::iommu::mode() == narf_io::iommu::IommuMode::PerDomain => {

@@ -288,7 +288,13 @@ pub(crate) fn publish_level(level: ForcedLevel) {
 /// Accept a write and spawn the task that applies the oldest one.
 fn submit(request: Request) {
     CONTROLS.push(request);
-    narf_scheduler::spawn(CONTROLS.run_next(&LEVEL_CONTROL, apply));
+    // DRIVER_2 (graphics): SMU level applies on this GPU, scalar
+    // snapshot updates, no escaping alloc. The thermal-alert spawn
+    // above stays unscoped: it can order protection shutdown.
+    narf_scheduler::spawn_in_domain(
+        CONTROLS.run_next(&LEVEL_CONTROL, apply),
+        narf_lib::id::DomainId::DRIVER_2,
+    );
 }
 /// Apply one accepted write; caller holds [`LEVEL_CONTROL`].
 async fn apply(request: Request) {

@@ -70,7 +70,7 @@ impl Chip {
             return Err(ChipError::Dead);
         }
         let phantom = if regs.id.is_es1370() {
-            let buffer = dma_alloc_coherent(&regs.dma, 4096, DomainId::DRIVER_0)
+            let buffer = dma_alloc_coherent(&regs.dma, 4096, DomainId::DRIVER_3)
                 .map_err(|_| ChipError::NoMemory)?;
             Some(buffer)
         } else {

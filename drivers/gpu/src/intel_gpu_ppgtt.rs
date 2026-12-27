@@ -311,8 +311,8 @@ impl PtMemory for FramePtMemory {
     fn alloc_table(&mut self) -> Result<u64, PpgttError> {
         let buffer = Arc::new(
             match &self.dma {
-                Some(dma) => dma.alloc_coherent(4096, narf_lib::id::DomainId::DRIVER_0),
-                None => narf_io::alloc_staging(4096, narf_lib::id::DomainId::DRIVER_0),
+                Some(dma) => dma.alloc_coherent(4096, narf_lib::id::DomainId::DRIVER_2),
+                None => narf_io::alloc_staging(4096, narf_lib::id::DomainId::DRIVER_2),
             }
             .map_err(|_| PpgttError::OutOfMemory)?,
         );

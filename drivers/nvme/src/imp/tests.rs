@@ -299,7 +299,7 @@ fn smoke_nvme_io_round_trip() -> TestResult {
     if ctrl.nsze == 0 {
         return TestResult::Fail("namespace reported zero size");
     }
-    let buf = match alloc_coherent(4096, DomainId::DRIVER_0) {
+    let buf = match alloc_coherent(4096, DomainId::DRIVER_1) {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("alloc_coherent failed"),
     };
@@ -383,11 +383,11 @@ fn smoke_nvme_io_multipage_round_trip() -> TestResult {
 
     // Allocate two coherent pages — they don't have to be physically
     // contiguous, which is exactly what PRP-list buys us.
-    let page_a = match alloc_coherent(4096, DomainId::DRIVER_0) {
+    let page_a = match alloc_coherent(4096, DomainId::DRIVER_1) {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("alloc_coherent page A"),
     };
-    let page_b = match alloc_coherent(4096, DomainId::DRIVER_0) {
+    let page_b = match alloc_coherent(4096, DomainId::DRIVER_1) {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("alloc_coherent page B"),
     };
@@ -513,7 +513,7 @@ fn smoke_nvme_block_device_async_round_trip() -> TestResult {
     // Build a 4-KiB DMA buffer, hand it to the I/O registry to mint a
     // `Cap<DmaBuffer, Write>` (the cap's slot.index is what
     // `narf_io::resolve_cap` keys on).
-    let buf = match alloc_coherent(4096, DomainId::DRIVER_0) {
+    let buf = match alloc_coherent(4096, DomainId::DRIVER_1) {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("alloc_coherent failed"),
     };
@@ -691,7 +691,7 @@ fn smoke_nvme_io_msix_irq_driven() -> TestResult {
         narf_arch::enable_interrupts();
     }
     let baseline = narf_interrupts::fire_count(v);
-    let buf = match alloc_coherent(4096, DomainId::DRIVER_0) {
+    let buf = match alloc_coherent(4096, DomainId::DRIVER_1) {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("alloc_coherent failed"),
     };
@@ -873,7 +873,7 @@ fn smoke_nvme_probe_wires_msix_irq_datapath() -> TestResult {
         .iter()
         .map(|v| narf_interrupts::fire_count(*v))
         .collect();
-    let buf = match alloc_coherent(4096, DomainId::DRIVER_0) {
+    let buf = match alloc_coherent(4096, DomainId::DRIVER_1) {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("alloc_coherent failed"),
     };
@@ -985,7 +985,7 @@ fn smoke_nvme_submit_io_irq_async_round_trip() -> TestResult {
     unsafe {
         narf_arch::enable_interrupts();
     }
-    let buf = match alloc_coherent(4096, DomainId::DRIVER_0) {
+    let buf = match alloc_coherent(4096, DomainId::DRIVER_1) {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("alloc_coherent failed"),
     };
@@ -2226,7 +2226,7 @@ fn smoke_admin_aer_post_qemu() -> TestResult {
     }
     // The controller remains functional with 7 AERs outstanding —
     // verify on the I/O path (separate CQ, see header comment).
-    let buf = match alloc_coherent(4096, DomainId::DRIVER_0) {
+    let buf = match alloc_coherent(4096, DomainId::DRIVER_1) {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("alloc_coherent failed"),
     };
@@ -2329,15 +2329,15 @@ fn smoke_nvme_prp_list_three_pages() -> TestResult {
     }
     // Three independent pages — they need not be contiguous. Use a
     // per-page stamp so a truncated DMA is detectable.
-    let page_a = match alloc_coherent(4096, DomainId::DRIVER_0) {
+    let page_a = match alloc_coherent(4096, DomainId::DRIVER_1) {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("alloc_coherent page A"),
     };
-    let page_b = match alloc_coherent(4096, DomainId::DRIVER_0) {
+    let page_b = match alloc_coherent(4096, DomainId::DRIVER_1) {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("alloc_coherent page B"),
     };
-    let page_c = match alloc_coherent(4096, DomainId::DRIVER_0) {
+    let page_c = match alloc_coherent(4096, DomainId::DRIVER_1) {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("alloc_coherent page C"),
     };
@@ -3234,7 +3234,7 @@ fn smoke_nvme_multipage_io_qemu() -> TestResult {
             return TestResult::Fail("QEMU MDTS=7 must give a 512 KiB max transfer");
         }
         // One block past MDTS is refused before anything is submitted.
-        let big = match alloc_coherent(1 << 20, DomainId::DRIVER_0) {
+        let big = match alloc_coherent(1 << 20, DomainId::DRIVER_1) {
             Ok(b) => b,
             Err(_) => return TestResult::Fail("alloc 1 MiB"),
         };
@@ -3275,7 +3275,7 @@ fn smoke_nvme_multipage_io_qemu() -> TestResult {
     }
 
     // PRP1 with a page offset: read 24 LBAs into a buffer at +0x200.
-    let buf = match alloc_coherent(16 * 1024, DomainId::DRIVER_0) {
+    let buf = match alloc_coherent(16 * 1024, DomainId::DRIVER_1) {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("alloc 16 KiB"),
     };

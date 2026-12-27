@@ -1122,7 +1122,7 @@ impl GemObject {
             return Err(FsError::WouldBlock);
         }
         let list =
-            narf_io::sg::PageList::new(pages, self.size as usize, narf_lib::id::DomainId::DRIVER_0)
+            narf_io::sg::PageList::new(pages, self.size as usize, narf_lib::id::DomainId::DRIVER_2)
                 .map_err(|_| FsError::InvalidData)?
                 .with_owner(alloc::boxed::Box::new(pin));
         dma.map_pages(Arc::new(list))

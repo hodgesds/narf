@@ -262,7 +262,9 @@ fn schedule_detection() {
     if HOLD_DETECTION.load(Ordering::Acquire) {
         return;
     }
-    let _ = narf_scheduler::spawn(detect());
+    // DRIVER_2: out-of-band hotplug detection reads this GPU's
+    // pins/registers under the external pass; scalar event bits.
+    let _ = narf_scheduler::spawn_in_domain(detect(), narf_lib::id::DomainId::DRIVER_2);
 }
 
 /// `i915_hotplug_work_func` for the out-of-band pins: take the event

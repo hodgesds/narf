@@ -2105,7 +2105,7 @@ mod boot_probe_tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
     fn gc11_startup_has_linux_headroom_and_scratch_proof() -> TestResult {
         let barbuf =
-            crate::amdgpu_dma::alloc_coherent(4096, narf_driver_runtime::DomainId::DRIVER_0)
+            crate::amdgpu_dma::alloc_coherent(4096, narf_driver_runtime::DomainId::DRIVER_2)
                 .unwrap();
         let bar = narf_driver_runtime::MmioRegion {
             phys: narf_memory::PhysAddr::new(0),
@@ -2167,7 +2167,7 @@ mod boot_probe_tests {
     );
 
     fn gc11_modulo_reports_cross_wrap_and_full_publications_are_atomic() -> TestResult {
-        let bar = crate::amdgpu_dma::alloc_coherent(4096, narf_driver_runtime::DomainId::DRIVER_0)
+        let bar = crate::amdgpu_dma::alloc_coherent(4096, narf_driver_runtime::DomainId::DRIVER_2)
             .unwrap();
         let map = narf_driver_runtime::MmioRegion {
             phys: narf_memory::PhysAddr::new(bar.dma_addr().raw()),
@@ -2221,7 +2221,7 @@ mod boot_probe_tests {
 
     fn gc11_boot_probes_use_padded_release_fences() -> TestResult {
         let barbuf =
-            crate::amdgpu_dma::alloc_coherent(4096, narf_driver_runtime::DomainId::DRIVER_0)
+            crate::amdgpu_dma::alloc_coherent(4096, narf_driver_runtime::DomainId::DRIVER_2)
                 .unwrap();
         let bar = narf_driver_runtime::MmioRegion {
             phys: narf_memory::PhysAddr::new(0),
@@ -2276,7 +2276,7 @@ mod boot_probe_tests {
     );
 
     fn gc11_emit_writes_frame_and_nop_header_not_padding_body() -> TestResult {
-        let bar = crate::amdgpu_dma::alloc_coherent(4096, narf_driver_runtime::DomainId::DRIVER_0)
+        let bar = crate::amdgpu_dma::alloc_coherent(4096, narf_driver_runtime::DomainId::DRIVER_2)
             .unwrap();
         let map = narf_driver_runtime::MmioRegion {
             phys: narf_memory::PhysAddr::new(bar.dma_addr().raw()),

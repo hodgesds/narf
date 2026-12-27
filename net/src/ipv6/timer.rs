@@ -32,7 +32,13 @@ const GC_INTERVAL_NS: u64 = 30_000_000_000;
 
 static DEADLINE_WORK: DelayedWork = DelayedWork::new(WorkFn::Sync(deadline_fn), false);
 /// Deferrable: collecting does not wake an idle CPU.
-static GC_WORK: DelayedWork = DelayedWork::new(WorkFn::Sync(gc_fn), true);
+// DRIVER_0 (net): gc_fn only retains/drops FRAME-heap neighbour and
+// route entries and re-arms; its one local Vec<String> clone set is
+// dropped inside the scope. No frame is sent and no shared buffer
+// grows here (that is why DEADLINE_WORK, which sends probes and
+// starts neighbour resolution, stays unscoped).
+static GC_WORK: DelayedWork =
+    DelayedWork::new_in_domain(WorkFn::Sync(gc_fn), true, narf_lib::id::DomainId::DRIVER_0);
 
 /// When `DEADLINE_WORK` is due (monotonic ns); `u64::MAX` while nothing waits.
 static DUE_NS: AtomicU64 = AtomicU64::new(u64::MAX);

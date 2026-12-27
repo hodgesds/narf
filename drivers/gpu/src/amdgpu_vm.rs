@@ -2464,7 +2464,7 @@ impl PageTable {
         crate::amdgpu_gem::charge_table(GPU_PAGE_SIZE << order)?;
         let Ok(memory) = crate::amdgpu_dma::alloc_coherent(
             (GPU_PAGE_SIZE << order) as usize,
-            narf_lib::id::DomainId::DRIVER_0,
+            narf_lib::id::DomainId::DRIVER_2,
         ) else {
             crate::amdgpu_gem::uncharge_table(GPU_PAGE_SIZE << order);
             return Err(FsError::OutOfMemory);

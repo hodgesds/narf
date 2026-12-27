@@ -735,7 +735,7 @@ impl<B: MetricsBuffer> ApuTelemetryOwner<B> {
 
 impl ApuTelemetryOwner<DmaBuffer> {
     /// Build an owner with its own DMA-coherent transfer buffer
-    /// (`alloc_coherent`, one page, `DomainId::DRIVER_0` — the same
+    /// (`alloc_coherent`, one page, `DomainId::DRIVER_2` — the same
     /// allocation the GFX rings use). This is the production
     /// constructor; tests use [`ApuTelemetryOwner::new`] with a fake
     /// buffer.
@@ -757,7 +757,7 @@ impl ApuTelemetryOwner<DmaBuffer> {
 }
 
 fn coherent() -> Result<DmaBuffer, ApuError> {
-    alloc_coherent(APU_METRICS_BUFFER_BYTES, DomainId::DRIVER_0).map_err(|_| ApuError::Allocation)
+    alloc_coherent(APU_METRICS_BUFFER_BYTES, DomainId::DRIVER_2).map_err(|_| ApuError::Allocation)
 }
 
 /// What readers last fetched, published to diagnostics and to the power

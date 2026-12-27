@@ -1991,7 +1991,8 @@ fn schedule_arm(service: &Arc<Gen9Service>) {
         return;
     }
     let service = service.clone();
-    let _ = narf_scheduler::spawn(arm_task(service));
+    // DRIVER_2: as the Xe DC arm task — display window, scalars.
+    let _ = narf_scheduler::spawn_in_domain(arm_task(service), narf_lib::id::DomainId::DRIVER_2);
 }
 
 async fn arm_task(service: Arc<Gen9Service>) {

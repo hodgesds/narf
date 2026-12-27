@@ -1922,7 +1922,7 @@ impl AmdGpu {
             .ok_or(AmdgpuError::SmuBringUpFailed)?;
         let size = u32::try_from(view.bytes.len()).map_err(|_| AmdgpuError::FirmwareLoadFailed)?;
         let mut memory =
-            crate::amdgpu_dma::alloc_coherent(view.bytes.len(), narf_lib::id::DomainId::DRIVER_0)
+            crate::amdgpu_dma::alloc_coherent(view.bytes.len(), narf_lib::id::DomainId::DRIVER_2)
                 .map_err(|_| AmdgpuError::FirmwareLoadFailed)?;
         memory.as_mut_slice()[..view.bytes.len()].copy_from_slice(view.bytes);
         let address = memory.dma_addr().raw();

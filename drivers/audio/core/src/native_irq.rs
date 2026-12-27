@@ -323,7 +323,7 @@ mod tests {
     use super::*;
     use narf_kernel_test::{kernel_test_in, TestResult};
     fn native_audio_shared_irq_sources() -> TestResult {
-        let memory = match narf_io::alloc_coherent(8192, narf_lib::id::DomainId::DRIVER_0) {
+        let memory = match narf_io::alloc_coherent(8192, narf_lib::id::DomainId::DRIVER_3) {
             Ok(memory) => memory,
             Err(_) => return TestResult::Fail("fake IRQ register allocation"),
         };

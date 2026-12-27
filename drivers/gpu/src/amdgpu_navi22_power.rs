@@ -229,7 +229,13 @@ fn store(name: &'static str, bytes: &[u8]) -> Result<(), FsError> {
     // Queued: the last of two writes wins, as with Linux's
     // `adev->pm.mutex`, whichever CPU runs which task.
     CAP_WRITES.push(watts);
-    narf_scheduler::spawn(CAP_WRITES.run_next(&CAP_CONTROL, apply_power_cap));
+    // DRIVER_2 (graphics): applying a queued cap is an SMU mailbox
+    // exchange on this GPU plus a scalar snapshot update; the request
+    // was queued by the syscall caller, nothing allocated here escapes.
+    narf_scheduler::spawn_in_domain(
+        CAP_WRITES.run_next(&CAP_CONTROL, apply_power_cap),
+        narf_lib::id::DomainId::DRIVER_2,
+    );
     Ok(())
 }
 

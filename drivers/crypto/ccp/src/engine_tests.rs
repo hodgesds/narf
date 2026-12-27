@@ -84,7 +84,7 @@ impl Platform for ModelPlatform {
 
     fn dma_alloc(&self, len: usize) -> Option<DmaRegion> {
         let buf =
-            narf_io::alloc_coherent_masked(len, narf_lib::id::DomainId::DRIVER_0, DMA_MASK).ok()?;
+            narf_io::alloc_coherent_masked(len, narf_lib::id::DomainId::DRIVER_4, DMA_MASK).ok()?;
         let handle = self.next.fetch_add(1, Ordering::Relaxed);
         let r = DmaRegion {
             cpu: buf.cpu_mut_ptr::<u8>(),

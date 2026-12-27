@@ -96,10 +96,10 @@ impl Ring {
             .map_err(|_| SoundError::NoMemory)?;
         let (_, bytes) = Self::sizes(params)?;
         let frame_bytes = params.channels.count() as usize * params.format.bytes_per_sample();
-        let data = dma_alloc_coherent(&dma, bytes, DomainId::DRIVER_0)
+        let data = dma_alloc_coherent(&dma, bytes, DomainId::DRIVER_3)
             .map_err(|_| SoundError::NoMemory)?;
         let bdl =
-            dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0).map_err(|_| SoundError::NoMemory)?;
+            dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3).map_err(|_| SoundError::NoMemory)?;
         Ok(Self {
             data,
             bdl,

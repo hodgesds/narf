@@ -315,7 +315,7 @@ fn smoke_nvme_timed_out_buffer_released_after_confirmed_reset_qemu() -> TestResu
     use narf_io::{alloc_coherent, register_with_cap, resolve_cap};
     use narf_lib::id::DomainId;
     with_fault_fixture(|_d, hooks| {
-        let buf = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "alloc_coherent failed")?;
+        let buf = alloc_coherent(4096, DomainId::DRIVER_1).map_err(|_| "alloc_coherent failed")?;
         let write_cap = register_with_cap(buf);
         let request = || -> Result<BlockRequest, &'static str> {
             Ok(BlockRequest {
@@ -379,7 +379,7 @@ fn smoke_nvme_timed_out_buffer_retained_while_device_live() -> TestResult {
     use super::tests_cid::fake_cid_controller_with;
     use narf_io::alloc_coherent;
     use narf_lib::id::DomainId;
-    let Ok(buf) = alloc_coherent(4096, DomainId::DRIVER_0) else {
+    let Ok(buf) = alloc_coherent(4096, DomainId::DRIVER_1) else {
         return TestResult::Fail("alloc_coherent failed");
     };
     let buffer = Arc::new(buf);

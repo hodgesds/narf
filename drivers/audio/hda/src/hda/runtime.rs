@@ -514,9 +514,9 @@ impl IntelHda {
         };
         dma.dma_set_mask_and_coherent(dma_mask)
             .map_err(|_| HdaError::DmaAllocFailed)?;
-        let corb = dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+        let corb = dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
             .map_err(|_| HdaError::DmaAllocFailed)?;
-        let rirb = dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+        let rirb = dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
             .map_err(|_| HdaError::DmaAllocFailed)?;
         if gcap & 1 == 0 && (corb.dma_addr().raw() >> 32 != 0 || rirb.dma_addr().raw() >> 32 != 0) {
             return Err(HdaError::DmaAllocFailed);

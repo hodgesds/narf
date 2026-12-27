@@ -1574,7 +1574,10 @@ pub(crate) fn install(
     }
     *OWNER.lock() = Some(installed.clone());
     narf_power::system_pm::register_async_system_pm(PM_NAME, alloc::sync::Arc::new(SystemPm));
-    let _ = narf_scheduler::spawn(service_task(installed));
+    // DRIVER_2: display IRQ service on this GPU's registers; the
+    // HPD pass it may run is the same one the scoped HPD drain runs.
+    let _ =
+        narf_scheduler::spawn_in_domain(service_task(installed), narf_lib::id::DomainId::DRIVER_2);
     log("Gen9 interrupts installed: hotplug and display interrupts are delivered");
     true
 }

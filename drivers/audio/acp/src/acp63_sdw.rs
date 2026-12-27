@@ -897,7 +897,7 @@ mod tests {
 
     impl Fixture {
         fn new(present: bool, en_stuck: bool) -> Self {
-            let memory = alloc_coherent(0x11000, DomainId::DRIVER_0)
+            let memory = alloc_coherent(0x11000, DomainId::DRIVER_3)
                 .unwrap_or_else(|_| panic!("fake BAR allocation"));
             let mmio = MmioRegion {
                 phys: memory.phys_addr(),

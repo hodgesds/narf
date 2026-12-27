@@ -129,7 +129,7 @@ fn persistent_dma_phys(
             u32::MAX as u64
         };
         *g = dma
-            .alloc_coherent_masked(bytes, DomainId::DRIVER_0, mask)
+            .alloc_coherent_masked(bytes, DomainId::DRIVER_1, mask)
             .ok();
     }
     let phys = g.as_ref().map(|b| b.dma_addr().raw()).unwrap_or(0);
@@ -1057,7 +1057,7 @@ impl Ahci {
         )
         .map_err(|_| AhciError::BarMapFailed)?;
         let init_dma = dma
-            .alloc_coherent(INIT_DMA_BYTES, DomainId::DRIVER_0)
+            .alloc_coherent(INIT_DMA_BYTES, DomainId::DRIVER_1)
             .ok()
             .filter(|b| {
                 cap & CAP_S64A != 0 || b.dma_addr().raw() + INIT_DMA_BYTES as u64 <= 1u64 << 32
@@ -1505,7 +1505,7 @@ pub unsafe fn identify_device_for(
     let scratch = dma
         .alloc_coherent_masked(
             4096,
-            DomainId::DRIVER_0,
+            DomainId::DRIVER_1,
             if cap & CAP_S64A != 0 {
                 u64::MAX
             } else {
@@ -1709,7 +1709,7 @@ pub unsafe fn flush_cache_for(
     let scratch = dma
         .alloc_coherent_masked(
             4096,
-            DomainId::DRIVER_0,
+            DomainId::DRIVER_1,
             if cap & CAP_S64A != 0 {
                 u64::MAX
             } else {
@@ -1847,7 +1847,7 @@ pub unsafe fn dsm_trim_for(
     let scratch = dma
         .alloc_coherent_masked(
             alloc_bytes,
-            DomainId::DRIVER_0,
+            DomainId::DRIVER_1,
             if cap & CAP_S64A != 0 {
                 u64::MAX
             } else {
@@ -4689,7 +4689,7 @@ impl Ahci {
         };
         let page = self
             .dma
-            .alloc_coherent_masked(SCRATCH_DATA_OFF + room, DomainId::DRIVER_0, mask)
+            .alloc_coherent_masked(SCRATCH_DATA_OFF + room, DomainId::DRIVER_1, mask)
             .map_err(|_| AtaFailure::NotSent)?;
 
         let mut header = 5u32;
