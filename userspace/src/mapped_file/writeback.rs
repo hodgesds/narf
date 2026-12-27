@@ -1450,14 +1450,6 @@ pub(super) fn note_writer(ops: &Arc<dyn FileOps>) {
 /// before the filesystem's own locks and the cache lock; a writeback batch
 /// takes it before the cache lock and the filesystem's locks too. Callers
 /// hold none of those.
-pub(crate) async fn write_and_note(
-    ops: Arc<dyn FileOps>,
-    offset: u64,
-    bytes: Vec<u8>,
-) -> (Result<usize, FsError>, Vec<u8>) {
-    write_and_note_with_options(ops, offset, bytes, narf_filesystem::WriteOptions::default()).await
-}
-
 pub(crate) async fn write_and_note_with_options(
     ops: Arc<dyn FileOps>,
     offset: u64,

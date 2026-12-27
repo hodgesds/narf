@@ -1774,10 +1774,11 @@ fn smoke_write2_waits_for_a_batch_in_flight() -> TestResult {
         return TestResult::Fail("the file's writeback lock was not free");
     };
     let mut cx = Context::from_waker(Waker::noop());
-    let mut write = core::pin::pin!(write_and_note(
+    let mut write = core::pin::pin!(write_and_note_with_options(
         Arc::clone(fixture.ops()),
         64,
-        b"locked write".to_vec()
+        b"locked write".to_vec(),
+        narf_filesystem::WriteOptions::default()
     ));
     if write.as_mut().poll(&mut cx).is_ready()
         || fixture.store.attempts.load(Ordering::Relaxed) != 0
@@ -2662,10 +2663,11 @@ fn smoke_write_to_object_without_file_pages_skips_cache_bookkeeping() -> TestRes
         drop(stamp);
     }
     let mut cx = Context::from_waker(Waker::noop());
-    let mut write = core::pin::pin!(write_and_note(
+    let mut write = core::pin::pin!(write_and_note_with_options(
         Arc::clone(&eventfd),
         0,
-        1u64.to_ne_bytes().to_vec()
+        1u64.to_ne_bytes().to_vec(),
+        narf_filesystem::WriteOptions::default()
     ));
     match write.as_mut().poll(&mut cx) {
         Poll::Ready((Ok(8), _)) => {}

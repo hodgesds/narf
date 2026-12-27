@@ -5768,8 +5768,7 @@ pub(crate) use writeback::shrink_all_for_test;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use writeback::BATCH_PAGES as WRITEBACK_BATCH_PAGES;
 pub(crate) use writeback::{
-    device_mapped, forget_device, read_epoch, sync_all_files_async, write_and_note,
-    write_and_note_with_options,
+    device_mapped, forget_device, read_epoch, sync_all_files_async, write_and_note_with_options,
 };
 pub(crate) use writeback::{
     fallocate_serialized, flush_file_for_read, overlay_dirty, size_change_serialized,
