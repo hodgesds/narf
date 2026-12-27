@@ -20,6 +20,14 @@
 
 use narf_driver_macros::narf_driver;
 
+// Built-in only: the loadable module is allocator-free (no
+// `narf-module-rt`, no `#[global_allocator]`), so linking `alloc`
+// into the `module` build fails with "no global memory allocator
+// found but one is required". The shared hardware files' one
+// `alloc` use (`link::run_sync`'s boxed future) is already
+// `#[cfg(feature = "builtin")]`, with a locally pinned future for
+// the module build.
+#[cfg(feature = "builtin")]
 extern crate alloc;
 
 #[cfg(feature = "builtin")]
