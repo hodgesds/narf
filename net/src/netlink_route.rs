@@ -955,6 +955,12 @@ fn software_or_noqueue(net_ns_id: u64, link: &LinkInfo, seq: u32, pid: u32) -> V
         .unwrap_or_else(|| alloc::vec![build_newqdisc(link.ifindex, seq, pid)])
 }
 
+/// The classes of a device (`tc_dump_tclass`): an `mq` root's, one a
+/// queue. Offload roots (mqprio/taprio) keep no class objects here.
+fn build_tclass_messages(net_ns_id: u64, link: &LinkInfo, seq: u32, pid: u32) -> Vec<Vec<u8>> {
+    tc::class_messages(net_ns_id, link.ifindex, seq, pid).unwrap_or_default()
+}
+
 fn build_qdisc_messages(net_ns_id: u64, link: &LinkInfo, seq: u32, pid: u32) -> Vec<Vec<u8>> {
     if let Some((m, handle)) = crate::iface::mqprio(&link.name) {
         return alloc::vec![build_qdisc_msg(
@@ -3972,6 +3978,12 @@ fn apply_mutation(
             done(&dev);
             Ok(())
         }
+        RTM_NEWNEIGH | RTM_DELNEIGH if request.get(NLMSG_HDRLEN) == Some(&dump::AF_BRIDGE) => {
+            if !authority.net_admin {
+                return Err(EPERM);
+            }
+            dump::fdb_apply(authority.net_ns_id, request, hdr.msg_type == RTM_NEWNEIGH)
+        }
         RTM_NEWNEIGH | RTM_DELNEIGH => {
             if request.len() < NLMSG_HDRLEN + 12 {
                 return Err(EINVAL);
@@ -4050,6 +4062,19 @@ fn apply_mutation(
             }
         }
         RTM_NEWRULE | RTM_DELRULE => rule::apply(request, &hdr, authority, msg, events),
+        // RTM_NEWADDRLABEL / RTM_DELADDRLABEL, RTM_NEWMDB / RTM_DELMDB.
+        72 | 73 => {
+            if !authority.net_admin {
+                return Err(EPERM);
+            }
+            dump::addrlabel_apply(authority.net_ns_id, request, hdr.msg_type == 72)
+        }
+        84 | 85 => {
+            if !authority.net_admin {
+                return Err(EPERM);
+            }
+            dump::mdb_apply(authority.net_ns_id, request, hdr.msg_type == 84)
+        }
         RTM_NEWQDISC | RTM_DELQDISC => apply_qdisc_mutation(request, hdr.msg_type, authority),
         RTM_DELLINK => rtnl_dellink(request, authority, msg, events),
         // `rtnetlink_rcv_msg` asks this before it looks for a handler, and there

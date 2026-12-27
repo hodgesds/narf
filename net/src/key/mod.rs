@@ -55,11 +55,15 @@ use zeroize::Zeroize;
 use self::msg::{proto2satype, set_hdr, Hdr};
 use self::uapi::*;
 use crate::xfrm::policy::{XfrmPolicy, XfrmTmpl};
+use crate::xfrm::selector::prefix_match;
 use crate::xfrm::state::XfrmState;
+use crate::xfrm::state::{proto_match, KM_DEAD};
 use crate::xfrm::uapi::{
-    Selector, UserKmaddress, UserMigrate, XAddr, XFRM_MSG_DELPOLICY, XFRM_MSG_DELSA,
-    XFRM_MSG_NEWPOLICY, XFRM_MSG_NEWSA, XFRM_MSG_UPDPOLICY, XFRM_MSG_UPDSA, XFRM_POLICY_TYPE_MAIN,
+    Selector, UserKmaddress, UserMigrate, XAddr, AF_INET, AF_INET6, XFRM_MSG_DELPOLICY,
+    XFRM_MSG_DELSA, XFRM_MSG_NEWPOLICY, XFRM_MSG_NEWSA, XFRM_MSG_UPDPOLICY, XFRM_MSG_UPDSA,
+    XFRM_POLICY_MAX, XFRM_POLICY_TYPE_MAIN,
 };
+use crate::xfrm::NetXfrm;
 
 pub use self::policy::compile_policy;
 
@@ -106,9 +110,37 @@ enum DumpItem {
     Sp(u8, Arc<XfrmPolicy>),
 }
 
+/// `SADB_X_EXT_FILTER`: source and destination prefixes and the family.
+pub(super) type SaFilter = ([u8; 16], [u8; 16], u16, u8, u8);
+
+/// Where a dump walks, a batch at a time (`xfrm_state_walk` /
+/// `xfrm_policy_walk`): its place in the table, and no copy of it.
+enum DumpSource {
+    Sa {
+        net: Arc<NetXfrm>,
+        proto: u8,
+        filter: Option<SaFilter>,
+        /// The number of the last SA looked at; older ones are next.
+        last: u64,
+    },
+    Sp {
+        net: Arc<NetXfrm>,
+        net_ns_id: u64,
+        place: SpPlace,
+    },
+}
+
+/// A place in an `SADB_X_SPDDUMP`: the policy table, then the socket
+/// policies behind the one at the place.
+enum SpPlace {
+    Table(u64),
+    Sockets(Option<crate::xfrm::sock::PolicyPlace>),
+}
+
 struct Dump {
-    /// The SAs or policies not sent yet, in walk order.
-    items: VecDeque<DumpItem>,
+    src: DumpSource,
+    /// The next few to send, in walk order.
+    batch: VecDeque<DumpItem>,
     /// Entries sent so far (`walk->seq`).
     count: u32,
     /// The last message built, held back so the final one goes out with
@@ -397,19 +429,15 @@ impl PfkeySock {
     }
 
     /// Start a dump (`-EBUSY` while one runs) and send what fits.
-    fn start_dump(
-        self: &Arc<Self>,
-        items: VecDeque<DumpItem>,
-        version: u8,
-        pid: u32,
-    ) -> Result<(), i32> {
+    fn start_dump(self: &Arc<Self>, src: DumpSource, version: u8, pid: u32) -> Result<(), i32> {
         {
             let mut d = self.dump.lock();
             if d.is_some() {
                 return Err(EBUSY);
             }
             *d = Some(Dump {
-                items,
+                src,
+                batch: VecDeque::new(),
                 count: 0,
                 held: None,
                 version,
@@ -449,15 +477,93 @@ impl PfkeySock {
         rc
     }
 
+    /// The next batch from where the dump stopped; `false` behind the
+    /// last entry. The place moves past every entry looked at, matching
+    /// or not, so a sparse filter is not rescanned.
+    fn refill(d: &mut Dump) -> bool {
+        match &mut d.src {
+            DumpSource::Sa {
+                net,
+                proto,
+                filter,
+                last,
+            } => {
+                let older = net.states_before(*last);
+                let Some((at, _)) = older.last() else {
+                    return false;
+                };
+                *last = *at;
+                for (_, x) in older {
+                    if x.km_state() == KM_DEAD || !proto_match(x.proto, *proto) {
+                        continue;
+                    }
+                    if let Some((saddr, daddr, family, splen, dplen)) = filter {
+                        if (*family == AF_INET || *family == AF_INET6) && x.family != *family {
+                            continue;
+                        }
+                        // `addr_match` over the whole 128-bit address.
+                        if !prefix_match(&x.saddr, saddr, *splen, AF_INET6)
+                            || !prefix_match(&x.daddr, daddr, *dplen, AF_INET6)
+                        {
+                            continue;
+                        }
+                    }
+                    d.batch.push_back(DumpItem::Sa(x));
+                }
+                true
+            }
+            DumpSource::Sp {
+                net,
+                net_ns_id,
+                place,
+            } => match place {
+                SpPlace::Table(last) => {
+                    let older = net.policies_before(*last);
+                    if older.is_empty() {
+                        *place = SpPlace::Sockets(None);
+                        return Self::refill(d);
+                    }
+                    *last = older.last().map_or(*last, |(at, ..)| *at);
+                    for (_, dir, p) in older {
+                        if p.ptype == XFRM_POLICY_TYPE_MAIN {
+                            d.batch.push_back(DumpItem::Sp(dir, p));
+                        }
+                    }
+                    true
+                }
+                SpPlace::Sockets(last) => {
+                    let behind = crate::xfrm::sock::socket_policies_behind(*net_ns_id, *last);
+                    let Some((at, ..)) = behind.last() else {
+                        return false;
+                    };
+                    *last = Some(*at);
+                    for (_, dir, p) in behind {
+                        d.batch.push_back(DumpItem::Sp(XFRM_POLICY_MAX + dir, p));
+                    }
+                    true
+                }
+            },
+        }
+    }
+
     /// `xfrm_state_walk` / `xfrm_policy_walk` with `dump_sa` / `dump_sp`.
     fn dump_walk(self: &Arc<Self>, d: &mut Dump) -> Result<(), i32> {
-        while let Some(item) = d.items.front() {
+        loop {
+            while d.batch.is_empty() {
+                if !Self::refill(d) {
+                    if d.count == 0 {
+                        return Err(ENOENT);
+                    }
+                    return Ok(());
+                }
+            }
+            let item = d.batch.front().expect("batch refilled");
             let dead = match item {
-                DumpItem::Sa(x) => x.km_state() == crate::xfrm::state::KM_DEAD,
+                DumpItem::Sa(x) => x.km_state() == KM_DEAD,
                 DumpItem::Sp(_, p) => p.is_dead(),
             };
             if dead {
-                d.items.pop_front();
+                d.batch.pop_front();
                 continue;
             }
             if !self.can_dump() {
@@ -495,13 +601,9 @@ impl PfkeySock {
                 prev.zeroize();
             }
             d.held = Some(m);
-            d.items.pop_front();
+            d.batch.pop_front();
             d.count += 1;
         }
-        if d.count == 0 {
-            return Err(ENOENT);
-        }
-        Ok(())
     }
 }
 

@@ -1900,9 +1900,18 @@ metadata and counters come from the central interface registry shared with
 `/proc/net/dev` and `/sys/class/net/<dev>`; unavailable hardware error fields
 remain at their authoritative initial value until a driver reports an event.
 
-Collection queries for absent optional state—traffic classes, filters,
-actions, address labels, multicast database entries, and nexthops—return an
-empty multipart dump terminated by `NLMSG_DONE`.
+Traffic-class dumps report an `mq` root's classes, one a queue;
+bridge-family neighbor dumps report bridge and vxlan forwarding
+tables; multicast-database dumps report a bridge's snooped and
+permanent groups by group address; address-label dumps report the
+namespace's label table, seeded with Linux's defaults. The matching
+add/delete requests work. Filters, actions, and nexthop objects do
+not exist yet, so their dumps are empty, terminated by `NLMSG_DONE`.
+A dump's first datagram is sized by the table's largest message
+(`min_dump_alloc`), a namespace's devices are kept together so its
+listing looks at no other namespace's, a WireGuard listing ends when
+the peer it stopped at was removed, and PF_KEY dumps walk the SAD/SPD
+a batch at a time instead of copying the table.
 Link dumps merge the legacy IPv4 registry with the canonical driver-backed
 registry by interface name, so frame-ring-only drivers appear exactly once.
 

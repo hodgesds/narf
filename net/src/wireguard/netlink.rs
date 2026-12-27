@@ -475,6 +475,11 @@ fn get_device_dumpit(
     };
     let snap = dev.snapshot(place, room);
     cb.seq = snap.update_gen;
+    if snap.ended {
+        // The peer it stopped at was removed: the listing ends.
+        cb.args[ARG_PHASE] = PHASE_DONE;
+        return Ok(());
+    }
     let fresh = cb.args[ARG_PHASE] == PHASE_HEAD;
     let mut msg = if fresh {
         device_head(&snap)

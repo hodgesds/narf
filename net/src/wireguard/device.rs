@@ -1539,6 +1539,9 @@ pub struct DeviceSnapshot {
     /// Those behind the place that was asked for.
     pub peers: Vec<PeerSnapshot>,
     pub update_gen: u32,
+    /// The peer the listing stopped at is gone: it ends there, as in
+    /// Linux, and `peers` is empty.
+    pub ended: bool,
 }
 
 impl WgDevice {
@@ -1553,6 +1556,24 @@ impl WgDevice {
         let update_gen = self.update_gen();
         let mut taken = 0;
         let cfg = self.cfg.lock();
+        // A listing that stopped at a peer since removed ends there
+        // (`wg_get_device_dump`); it does not go on with the next peer.
+        let gone = |id: PeerId| id != 0 && !cfg.peers.iter().any(|p| p.id == id);
+        if gone(place.peer) || gone(place.ip_of) {
+            return DeviceSnapshot {
+                ifindex: ndev.as_ref().map_or(0, |d| d.ifindex),
+                name: ndev.map(|d| d.name).unwrap_or_default(),
+                listen_port: cfg.incoming_port,
+                fwmark: cfg.fwmark,
+                private_key: identity
+                    .has_identity()
+                    .then(|| Zeroizing::new(*identity.private())),
+                public_key: identity.has_identity().then(|| *identity.public()),
+                peers: Vec::new(),
+                update_gen,
+                ended: true,
+            };
+        }
         // The numbers of the peers go up.
         let first = cfg.peers.partition_point(|p| p.id <= place.peer);
         let peers = cfg.peers[first..]
@@ -1592,6 +1613,7 @@ impl WgDevice {
             public_key: identity.has_identity().then(|| *identity.public()),
             peers,
             update_gen,
+            ended: false,
         }
     }
 
