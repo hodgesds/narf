@@ -120,6 +120,12 @@ pub fn transition_started() -> bool {
 ///   hooks a second time against devices the first is shutting down.
 fn begin_transition(what: &str) {
     use core::fmt::Write as _;
+    // Every deliberate transition names itself in the log before any
+    // device is shut down, so a power-off is always attributable.
+    let _ = writeln!(
+        narf_console::Writer,
+        "power: source=kernel-transition {what} starting"
+    );
     if narf_lib::context::in_irq() {
         let _ = writeln!(
             narf_console::Writer,
@@ -137,14 +143,54 @@ fn begin_transition(what: &str) {
     }
 }
 
-/// Legacy fallback `\_S5` SLP_TYP values used only when firmware does not
-/// expose an evaluable `\_S5_` package. Real hardware varies; firmware values
+/// Legacy fallback `\_S5` SLP_TYP values, used only in a QEMU guest
+/// when firmware does not expose an evaluable `\_S5_` package. SLP_TYP
+/// is a platform encoding: on real hardware a guessed `(5, 0)` can
+/// enter the wrong sleep state (or none), so outside QEMU a missing
+/// `\_S5` refuses the S5 write instead of guessing. Firmware values
 /// always take precedence, including `(0, 0)`.
 pub const QEMU_S5_SLP_TYPA: u8 = 5;
 pub const QEMU_S5_SLP_TYPB: u8 = 0;
 
-pub(crate) fn select_s5_sleep_types(firmware: Option<(u8, u8)>) -> (u8, u8) {
-    firmware.unwrap_or((QEMU_S5_SLP_TYPA, QEMU_S5_SLP_TYPB))
+pub(crate) fn select_s5_sleep_types(
+    firmware: Option<(u8, u8)>,
+    qemu_guest: bool,
+) -> Option<(u8, u8)> {
+    match firmware {
+        Some(types) => Some(types),
+        None if qemu_guest => Some((QEMU_S5_SLP_TYPA, QEMU_S5_SLP_TYPB)),
+        None => None,
+    }
+}
+
+/// The S5 types to write, logging their source; `None` (already
+/// logged) when firmware has no `\_S5` and this is not QEMU.
+#[cfg(target_arch = "x86_64")]
+fn s5_sleep_types() -> Option<(u8, u8)> {
+    use core::fmt::Write as _;
+    let firmware = narf_aml::evaluate_s5();
+    let types = select_s5_sleep_types(firmware, narf_arch::qemu_like());
+    match (firmware, types) {
+        (Some((a, b)), _) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "power: source=acpi-s5 firmware \\_S5 SLP_TYP=({a}, {b})"
+            );
+        }
+        (None, Some((a, b))) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "power: source=qemu-s5-fallback no \\_S5; guessed SLP_TYP=({a}, {b}) in a QEMU guest"
+            );
+        }
+        (None, None) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "power: source=acpi-s5 REFUSED: no \\_S5 package and not a QEMU guest; not guessing SLP_TYP, halting instead of powering off"
+            );
+        }
+    }
+    types
 }
 
 /// Reboot the system — Linux `kernel_restart`; no filesystem sync (see
@@ -175,8 +221,9 @@ pub fn reboot() -> ! {
 /// leaves its GPE in that wake mask. Reads `\_S5` from the AML namespace
 /// for the SLP_TYPa / SLP_TYPb pair and uses that pair verbatim: SLP_TYP is
 /// a platform-specific encoding, and zero is valid for S5 on QEMU q35.
-/// Falls back to the legacy values only when `_S5` is unavailable. Never
-/// returns on success.
+/// Falls back to the legacy values only in a QEMU guest when `_S5` is
+/// unavailable; on real hardware without `_S5` it halts rather than
+/// guessing an encoding. Never returns on success.
 #[cfg(target_arch = "x86_64")]
 pub fn power_off() -> ! {
     begin_transition("power-off");
@@ -191,7 +238,9 @@ pub fn power_off() -> ! {
 /// may raise an SMI, which some machines survive on CPU 0 only.
 #[cfg(target_arch = "x86_64")]
 fn machine_power_off() -> ! {
-    let (slp_typ_a, slp_typ_b) = select_s5_sleep_types(narf_aml::evaluate_s5());
+    let Some((slp_typ_a, slp_typ_b)) = s5_sleep_types() else {
+        narf_arch::halt_forever();
+    };
     // SAFETY: enters S5 — the platform powers off; acpi_power_off_prepare
     // ran in `power_off`.
     unsafe {
@@ -359,7 +408,9 @@ pub fn hibernation_power_down(mode: HibernationMode) -> ! {
                 // power_down's fallthrough to HIBERNATION_SHUTDOWN. The
                 // transition is already claimed, so S5 is entered directly.
                 acpi.acpi_power_off_prepare();
-                let (s5_a, s5_b) = select_s5_sleep_types(narf_aml::evaluate_s5());
+                let Some((s5_a, s5_b)) = s5_sleep_types() else {
+                    narf_arch::halt_forever();
+                };
                 // SAFETY: as above; S5 does not return either.
                 unsafe { crate::acpi_device_pm::acpi_power_off(s5_a, s5_b) };
                 narf_arch::halt_forever();

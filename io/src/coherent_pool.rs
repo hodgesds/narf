@@ -363,9 +363,14 @@ impl DmaDevice {
         alloc_coherent_for_unzeroed(self, len, domain, mask.min(self.coherent_dma_mask))
     }
 
-    /// A request-owned view of CPU transfer pages, mapped for this device.
-    /// The original owner stays pinned through completion and failed unmap.
-    pub fn map_buffer(&self, buffer: Arc<DmaBuffer>) -> Result<Arc<crate::sg::PageList>, IoError> {
+    /// A request-owned view of CPU transfer pages, mapped for this
+    /// device with only `dir`'s IOMMU permissions. The original
+    /// owner stays pinned through completion and failed unmap.
+    pub fn map_buffer_dir(
+        &self,
+        buffer: Arc<DmaBuffer>,
+        dir: crate::DmaDirection,
+    ) -> Result<Arc<crate::sg::PageList>, IoError> {
         let page = narf_memory::PAGE_SIZE as usize;
         let frames = (0..buffer.len().div_ceil(page))
             .map(|index| crate::PhysAddr::new(buffer.phys_addr().raw() + (index * page) as u64))
@@ -376,14 +381,22 @@ impl DmaDevice {
         let list = crate::sg::PageList::new(frames, buffer.len(), buffer.domain())?
             .with_cpu_views(views)
             .with_owner(alloc::boxed::Box::new(buffer));
-        self.map_pages(Arc::new(list))
+        self.map_pages_dir(Arc::new(list), dir)
     }
 
-    /// Map a private view without changing the caller's mappings. This is
-    /// required when one page list is submitted to several requesters.
-    pub fn map_pages(
+    /// [`Self::map_buffer_dir`] bidirectional: only for payloads
+    /// the device both reads and writes.
+    pub fn map_buffer(&self, buffer: Arc<DmaBuffer>) -> Result<Arc<crate::sg::PageList>, IoError> {
+        self.map_buffer_dir(buffer, crate::DmaDirection::Bidirectional)
+    }
+
+    /// Map a private view without changing the caller's mappings,
+    /// with only `dir`'s IOMMU permissions. This is required when
+    /// one page list is submitted to several requesters.
+    pub fn map_pages_dir(
         &self,
         list: Arc<crate::sg::PageList>,
+        dir: crate::DmaDirection,
     ) -> Result<Arc<crate::sg::PageList>, IoError> {
         if crate::iommu::mode() != crate::iommu::IommuMode::PerDomain {
             self.check_direct_pages(&list)?;
@@ -395,8 +408,17 @@ impl DmaDevice {
         let mut mapped = crate::sg::PageList::new(frames, list.len(), list.domain())?
             .copy_cpu_views_from(&list)
             .with_owner(alloc::boxed::Box::new(list));
-        self.map_sg(&mut mapped)?;
+        self.map_sg_dir(&mut mapped, dir)?;
         Ok(Arc::new(mapped))
+    }
+
+    /// [`Self::map_pages_dir`] bidirectional: only for payloads
+    /// the device both reads and writes (GPU buffers, UMEM).
+    pub fn map_pages(
+        &self,
+        list: Arc<crate::sg::PageList>,
+    ) -> Result<Arc<crate::sg::PageList>, IoError> {
+        self.map_pages_dir(list, crate::DmaDirection::Bidirectional)
     }
 
     /// A snooping device with no pool: exactly [`crate::alloc_coherent`].
@@ -511,22 +533,33 @@ impl DmaDevice {
         self.pci
     }
 
-    /// Linux `dma_map_sg(dev, …)`: map `list` into this device's IOMMU
-    /// domain under its streaming `dma_mask`, so
+    /// Linux `dma_map_sg(dev, …, dir)`: map `list` into this
+    /// device's IOMMU domain under its streaming `dma_mask` with
+    /// only `dir`'s permissions, so
     /// [`crate::sg::PageList::segments`] yields IOVAs. Outside
     /// per-domain mode there is nothing to map and segments are
     /// physical. In per-domain mode a device without a domain is
     /// refused (`NotMapped`) — its segments would be physical
-    /// addresses under translation. The mapping lives until the list
-    /// drops (strict unmap + invalidation there).
-    pub fn map_sg(&self, list: &mut crate::sg::PageList) -> Result<(), IoError> {
+    /// addresses under translation. The mapping lives until the
+    /// list drops (strict unmap + invalidation there).
+    pub fn map_sg_dir(
+        &self,
+        list: &mut crate::sg::PageList,
+        dir: crate::DmaDirection,
+    ) -> Result<(), IoError> {
         match &self.iommu {
-            Some(domain) => list.map_into_masked(domain, self.dma_mask, self.pci),
+            Some(domain) => list.map_into_masked_dir(domain, self.dma_mask, self.pci, dir),
             None if crate::iommu::mode() == crate::iommu::IommuMode::PerDomain => {
                 Err(IoError::NotMapped)
             }
             None => self.check_direct_pages(list),
         }
+    }
+
+    /// [`Self::map_sg_dir`] bidirectional: only for payloads the
+    /// device both reads and writes.
+    pub fn map_sg(&self, list: &mut crate::sg::PageList) -> Result<(), IoError> {
+        self.map_sg_dir(list, crate::DmaDirection::Bidirectional)
     }
 
     fn check_direct_pages(&self, list: &crate::sg::PageList) -> Result<(), IoError> {

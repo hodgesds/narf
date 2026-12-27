@@ -227,6 +227,43 @@ impl FuseHandle {
         let inode = &self.inode;
         let lock_owner = caller_lock_owner();
         let most = inode.conn.max_read();
+        if inode.conn.has(FuseInitFlag::AsyncDio) && buf.len() > most {
+            let bodies: Vec<Vec<u8>> = buf
+                .chunks(most)
+                .enumerate()
+                .map(|(index, piece)| {
+                    self.read_request(
+                        offset + (index * most) as u64,
+                        piece.len(),
+                        Some(lock_owner),
+                    )
+                })
+                .collect();
+            let answers = inode
+                .conn
+                .parallel_requests(FuseOpcode::Read, inode.nodeid, bodies)
+                .await;
+            let mut done = 0;
+            let mut failed = Ok(0);
+            for (piece, answer) in buf.chunks_mut(most).zip(answers) {
+                match answer {
+                    Ok(data) => {
+                        let taken = data.len().min(piece.len());
+                        piece[..taken].copy_from_slice(&data[..taken]);
+                        done += taken;
+                        if taken < piece.len() {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        failed = Err(error);
+                        break;
+                    }
+                }
+            }
+            inode.outdate(STATX_ATIME);
+            return if done != 0 { Ok(done) } else { failed };
+        }
         let mut done = 0;
         let mut failed = Ok(0);
         for piece in buf.chunks_mut(most) {

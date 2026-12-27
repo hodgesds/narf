@@ -1819,13 +1819,25 @@ impl Ih {
                     let owner = shared.clone();
                     // amdgpu_irq_handler runs amdgpu_ih_process in the
                     // vector's hard IRQ: the drain runs where it is delivered.
-                    narf_interrupts::irq_thread::spawn_irq_thread(vector, async move {
-                        owner
-                            .hub
-                            .service
-                            .serve(generation, || owner.drain().is_ok())
-                            .await;
-                    });
+                    // Built-in domain scoping (#4011 S4): GPU service
+                    // and IRQ bottom-half tasks declare DRIVER_2
+                    // ("graphics"). Audit: they drain their own
+                    // device's rings/MMIO and wake subscribers;
+                    // client, presenter and DRM-bridge tasks stay
+                    // unscoped (userspace buffers, fb, module client
+                    // state). No foreign tagged heap, private slot or
+                    // confined BPF window; sleeping is between polls.
+                    narf_interrupts::irq_thread::spawn_irq_thread_in_domain(
+                        vector,
+                        async move {
+                            owner
+                                .hub
+                                .service
+                                .serve(generation, || owner.drain().is_ok())
+                                .await;
+                        },
+                        narf_lib::id::DomainId::DRIVER_2,
+                    );
                 } else {
                     shared.hub.wake_subscribers();
                 }

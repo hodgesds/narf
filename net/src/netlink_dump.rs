@@ -181,6 +181,13 @@ pub trait Walk: Send {
     fn done_apart(&self) -> bool {
         true
     }
+
+    /// `cb->min_dump_alloc`: the largest message of the table, asked
+    /// before the dump begins, so the first datagram already has room
+    /// for it. Zero is [`GOODSIZE`].
+    fn min_dump_alloc(&self) -> usize {
+        0
+    }
 }
 
 /// One datagram of a dump.
@@ -216,12 +223,15 @@ impl core::fmt::Debug for Dump {
 impl Dump {
     /// The answer to the request with the number `seq`.
     pub fn new(seq: u32, walk: Box<dyn Walk>) -> Box<Self> {
+        // `netlink_dump_start`: the table is asked for its largest
+        // message (`min_dump_alloc`) before the first datagram.
+        let min_room = GOODSIZE.max(walk.min_dump_alloc().min(LARGE));
         Box::new(Self {
             seq,
             cb: Callback::default(),
             walk,
             result: None,
-            min_room: GOODSIZE,
+            min_room,
             ended: false,
         })
     }
@@ -252,9 +262,9 @@ impl Dump {
             match self.walk.pass(&mut skb, &mut self.cb, reader) {
                 Ok(()) => self.result = Some(0),
                 Err(EMSGSIZE) if !skb.is_empty() => break,
-                // Linux asks the table for its largest message before it begins
-                // (`min_dump_alloc`). No more room than the message needs, for
-                // the reader's buffer may have no more.
+                // A message larger than the table said (`min_dump_alloc`):
+                // the room grows, no more than the message needs, for the
+                // reader's buffer may have no more.
                 Err(EMSGSIZE) if room < LARGE => {
                     room = (2 * room).min(LARGE);
                     self.min_room = room;

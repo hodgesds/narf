@@ -58,10 +58,12 @@ pub const VIRTIO_IOMMU_MAP_F_MMIO: u32 = 1 << 2;
 ///   +0x18 domain_range.start: u32
 ///   +0x1C domain_range.end : u32
 ///   +0x20 probe_size       : u32
+///   +0x24 bypass           : u8 (F_BYPASS_CONFIG) + reserved[7]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct IommuDeviceConfig {
     /// `bypass` config byte (@0x24, F_BYPASS_CONFIG): 1 = endpoints
-    /// bypass translation by default.
+    /// not attached to a domain bypass translation. The field is in
+    /// effect whenever the feature is offered, negotiated or not.
     pub bypass: u8,
     pub page_size_mask: u64,
     pub input_range_start: u64,
@@ -72,19 +74,26 @@ pub struct IommuDeviceConfig {
 }
 
 impl IommuDeviceConfig {
-    /// Wire-size of the device-specific config region.
-    pub const WIRE_SIZE: usize = 0x24;
+    /// Wire-size of the device-specific config region, including
+    /// the `bypass` byte and its reserved tail. (This was 0x24,
+    /// which truncated the config exactly before `bypass`, so the
+    /// decoded value was always 0 and the bypass check below could
+    /// never fire.)
+    pub const WIRE_SIZE: usize = 0x28;
+    /// Shortest config a pre-F_BYPASS_CONFIG device may present
+    /// (through `probe_size`); its `bypass` decodes as 0.
+    pub const MIN_WIRE_SIZE: usize = 0x24;
 
     /// Decode a §5.16.4 device-cfg blob (LE). Returns `None` if the
-    /// caller's slice is shorter than `WIRE_SIZE`.
+    /// caller's slice is shorter than `MIN_WIRE_SIZE`.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < Self::WIRE_SIZE {
+        if bytes.len() < Self::MIN_WIRE_SIZE {
             return None;
         }
         let r64 = |o: usize| u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap());
         let r32 = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
         Some(Self {
-            bypass: if bytes.len() > 0x24 { bytes[0x24] } else { 0 },
+            bypass: bytes.get(0x24).copied().unwrap_or(0),
             page_size_mask: r64(0x00),
             input_range_start: r64(0x08),
             input_range_end: r64(0x10),
@@ -103,8 +112,18 @@ impl IommuDeviceConfig {
         b[0x18..0x1C].copy_from_slice(&self.domain_range_start.to_le_bytes());
         b[0x1C..0x20].copy_from_slice(&self.domain_range_end.to_le_bytes());
         b[0x20..0x24].copy_from_slice(&self.probe_size.to_le_bytes());
+        b[0x24] = self.bypass;
         b
     }
+}
+
+/// Whether endpoints nobody attached can still reach guest-physical
+/// memory: the legacy F_BYPASS feature negotiated (its whole
+/// meaning is unattached-endpoint bypass), or the F_BYPASS_CONFIG
+/// `bypass` byte set — which is in effect whenever the feature is
+/// offered, so it is checked whether or not it was negotiated.
+pub fn unattached_bypass(negotiated: u64, bypass: u8) -> bool {
+    negotiated & (1u64 << VIRTIO_IOMMU_F_BYPASS) != 0 || bypass != 0
 }
 
 /// Read the §5.16.4 device-specific config out of the mapped Device cap.
@@ -115,17 +134,20 @@ impl IommuDeviceConfig {
 pub unsafe fn read_device_config(
     region: &VirtioRegion,
 ) -> Result<IommuDeviceConfig, VirtioPciError> {
-    if (region.length as usize) < IommuDeviceConfig::WIRE_SIZE {
+    if (region.length as usize) < IommuDeviceConfig::MIN_WIRE_SIZE {
         return Err(VirtioPciError::NoCommonCfg);
     }
+    // Read through the `bypass` byte when the region carries it; a
+    // shorter (pre-F_BYPASS_CONFIG) region decodes bypass as 0.
+    let want = (region.length as usize).min(IommuDeviceConfig::WIRE_SIZE);
     let mut buf = [0u8; IommuDeviceConfig::WIRE_SIZE];
     // SAFETY: caller-asserted; offsets bounded above.
     unsafe {
-        for (i, slot) in buf.iter_mut().enumerate() {
+        for (i, slot) in buf.iter_mut().take(want).enumerate() {
             *slot = region.read8(i as u64);
         }
     }
-    IommuDeviceConfig::decode(&buf).ok_or(VirtioPciError::NoCommonCfg)
+    IommuDeviceConfig::decode(&buf[..want]).ok_or(VirtioPciError::NoCommonCfg)
 }
 
 // ── Stage 2: §5.16.6 request builders ──────────────────────────────
@@ -473,10 +495,14 @@ impl VirtioIommuPci {
 
         // Shared transport bring-up (#4102): reset+wait, ACK/DRIVER,
         // VERSION_1 + ACCESS_PLATFORM + EVENT_IDX when offered, plus
-        // every implemented class feature (#4106) — ranges (config
-        // decode), map/unmap, bypass attach, probe, MMIO map flag
-        // and bypass config; FEATURES_OK verified, FAILED on
-        // rejection.
+        // the implemented class features (#4106) — ranges (config
+        // decode), map/unmap, probe, MMIO map flag and bypass
+        // config; FEATURES_OK verified, FAILED on rejection.
+        // F_BYPASS is deliberately not accepted: negotiating it
+        // means every unattached endpoint bypasses translation,
+        // which is the opposite of the blocking default per-domain
+        // mode requires. Per-endpoint bypass attach is the
+        // F_BYPASS_CONFIG flag, not the legacy feature.
         // SAFETY: caller-owned device.
         let negotiated = unsafe {
             crate::pci::bring_up(
@@ -484,7 +510,6 @@ impl VirtioIommuPci {
                 (1u64 << VIRTIO_IOMMU_F_INPUT_RANGE)
                     | (1u64 << VIRTIO_IOMMU_F_DOMAIN_RANGE)
                     | (1u64 << VIRTIO_IOMMU_F_MAP_UNMAP)
-                    | (1u64 << VIRTIO_IOMMU_F_BYPASS)
                     | (1u64 << VIRTIO_IOMMU_F_PROBE)
                     | (1u64 << VIRTIO_IOMMU_F_MMIO)
                     | (1u64 << VIRTIO_IOMMU_F_BYPASS_CONFIG),
@@ -651,9 +676,11 @@ impl VirtioIommuPci {
         let r = ReqAttach { domain, endpoint }.encode(0);
         self.submit_request(&r)
     }
-    /// Attach with bypass (F_BYPASS); refused when not negotiated.
+    /// Attach with bypass (the ATTACH flag under F_BYPASS_CONFIG);
+    /// refused when that feature was not negotiated. The legacy
+    /// F_BYPASS feature is never negotiated (see `bring_up`).
     pub fn attach_bypass(&self, domain: u32, endpoint: u32) -> Result<u8, VirtioPciError> {
-        if self.negotiated & (1u64 << VIRTIO_IOMMU_F_BYPASS) == 0 {
+        if self.negotiated & (1u64 << VIRTIO_IOMMU_F_BYPASS_CONFIG) == 0 {
             return Err(VirtioPciError::DeviceRejectedFeatures);
         }
         let r = ReqAttach { domain, endpoint }.encode(VIRTIO_IOMMU_ATTACH_F_BYPASS);
@@ -782,6 +809,12 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     if CONTROLLER.lock().is_some() {
         return Ok(());
     }
+    // Snapshot before bring-up allocates this device's own queues:
+    // the late-flip guard must measure DMA addresses other devices
+    // already hold, not the IOMMU's own queue buffers (which the
+    // host reaches untranslated — an endpoint is not behind
+    // itself).
+    let identity_issued_before = narf_io::iommu::identity_dma_issued();
     narf_bus::pci::set_command(
         &cap,
         &device,
@@ -800,10 +833,12 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     let map_unmap = dev.negotiated & (1u64 << VIRTIO_IOMMU_F_MAP_UNMAP) != 0;
     *CONTROLLER.lock() = Some(dev);
     if map_unmap {
-        // Best-effort: a silicon backend may already own
-        // per-domain mode, in which case this stays a plain
-        // virtio-iommu driver.
-        let _ = narf_io::iommu::enable_per_domain(&BACKEND);
+        // Best-effort, under the boot policy: a silicon backend may
+        // already own per-domain mode, `iommu=pt` keeps DMA
+        // identity, and a flip after another device already holds
+        // a physical DMA address is refused — in each case this
+        // stays a plain virtio-iommu driver.
+        let _ = narf_io::iommu::enable_per_domain_if_requested(&BACKEND, identity_issued_before);
     }
     Ok(())
 }
@@ -866,12 +901,14 @@ impl narf_io::iommu::IommuHw for VirtioIommuBackend {
             .unwrap_or(Err(narf_io::IoError::NotMapped))
     }
     fn block_unattached(&self) -> Result<(), narf_io::IoError> {
-        // Endpoints nobody attached must not bypass: only true
-        // when the device does not default to bypass. A bypass-
-        // default device cannot provide blocking, so refuse to
-        // enter per-domain mode on it (fail closed).
+        // Endpoints nobody attached must not bypass. A device that
+        // defaults to bypass cannot provide blocking, so refuse to
+        // enter per-domain mode on it (fail closed). The check is
+        // `unattached_bypass`, not "bypass byte set and feature
+        // negotiated": the byte is in effect whenever offered, and
+        // the legacy F_BYPASS feature is itself unattached bypass.
         with_controller(|c| {
-            if c.config.bypass != 0 && c.negotiated & (1u64 << VIRTIO_IOMMU_F_BYPASS_CONFIG) != 0 {
+            if unattached_bypass(c.negotiated, c.config.bypass) {
                 Err(narf_io::IoError::DomainMismatch)
             } else {
                 Ok(())

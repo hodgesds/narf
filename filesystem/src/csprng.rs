@@ -704,7 +704,19 @@ static CPU_CRNGS: [CpuSlot; CPU_SLOTS] =
     [const { CpuSlot(IrqSafeSpinLock::new(CpuCrng::new())) }; CPU_SLOTS];
 
 /// `next_reseed`.
-static NEXT_RESEED: DelayedWork = DelayedWork::new(WorkFn::Sync(reseed_work), false);
+///
+/// Built-in domain scoping (#4011 S4): the reseed work declares
+/// KEYS, with dm-crypt key handling. Audit: it draws seed material
+/// through the crypto pool's own closures (hardware RNG input is
+/// the feeder's credited bytes, no device conversation on this
+/// path), installs it in the FRAME-heap pool and re-arms; no
+/// driver, module or BPF callback, no foreign tagged heap or
+/// private slot, and it does not sleep.
+static NEXT_RESEED: DelayedWork = DelayedWork::new_in_domain(
+    WorkFn::Sync(reseed_work),
+    false,
+    narf_lib::id::DomainId::KEYS,
+);
 
 fn reseed_work(_: WorkRef) {
     if is_seeded() && seed_is_old() {

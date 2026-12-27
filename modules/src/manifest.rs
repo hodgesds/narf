@@ -76,11 +76,45 @@ pub struct Manifest {
     pub author: String,
     pub description: String,
     pub depends: Vec<String>,
+    /// Effective caps after the operator-grant policy
+    /// (`crate::operator_grant`): the declared `required_caps=`
+    /// request intersected with the ambient allowlist and any
+    /// operator grant. The relocator gates imports on this set.
     pub required_caps: Vec<RequiredCap>,
+    /// Declared caps the operator-grant policy stripped at load.
+    /// Empty until the loader applies the policy; kept for
+    /// diagnostics so a `CapMissing` load failure can be explained
+    /// as "declared but not granted" rather than "not declared".
+    pub denied_caps: Vec<RequiredCap>,
     pub target_domain: String,
     pub kernel_abi: u32,
     /// All raw key=value pairs preserved for `/sys/module/<name>/.modinfo`.
     pub raw: Vec<(String, String)>,
+}
+
+/// Parse one `Kind:Right` cap spec. Shared by the manifest's
+/// `required_caps=` request and the operator's `caps=` grant, so the
+/// two sides of the policy can never disagree on spelling.
+pub(crate) fn parse_cap_spec(spec: &str) -> Result<RequiredCap, ManifestError> {
+    let mut parts = spec.splitn(2, ':');
+    let kind_s = parts
+        .next()
+        .ok_or_else(|| ManifestError::BadCapSpec(spec.to_string()))?;
+    let right_s = parts
+        .next()
+        .ok_or_else(|| ManifestError::BadCapSpec(spec.to_string()))?;
+    let kind = parse_kind(kind_s).map_err(|_| ManifestError::UnknownCap(kind_s.to_string()))?;
+    let right = match right_s {
+        "Read" => 0b0_0001u32,
+        "Write" => 0b0_0010u32,
+        "Grant" => 0b0_0100u32,
+        "Spend" => 0b0_1000u32,
+        "Invoke" => 0b1_0000u32,
+        other => {
+            return Err(ManifestError::BadCapSpec(other.to_string()));
+        }
+    };
+    Ok(RequiredCap { kind, right })
 }
 
 impl Manifest {
@@ -151,26 +185,7 @@ impl Manifest {
             }
             "required_caps" => {
                 for spec in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    let mut parts = spec.splitn(2, ':');
-                    let kind_s = parts
-                        .next()
-                        .ok_or_else(|| ManifestError::BadCapSpec(spec.to_string()))?;
-                    let right_s = parts
-                        .next()
-                        .ok_or_else(|| ManifestError::BadCapSpec(spec.to_string()))?;
-                    let kind = parse_kind(kind_s)
-                        .map_err(|_| ManifestError::UnknownCap(kind_s.to_string()))?;
-                    let right = match right_s {
-                        "Read" => 0b0_0001u32,
-                        "Write" => 0b0_0010u32,
-                        "Grant" => 0b0_0100u32,
-                        "Spend" => 0b0_1000u32,
-                        "Invoke" => 0b1_0000u32,
-                        other => {
-                            return Err(ManifestError::BadCapSpec(other.to_string()));
-                        }
-                    };
-                    self.required_caps.push(RequiredCap { kind, right });
+                    self.required_caps.push(parse_cap_spec(spec)?);
                 }
             }
             "target_domain" => self.target_domain = val.to_string(),

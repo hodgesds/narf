@@ -527,7 +527,11 @@ impl BlockDevice for VirtioBlkDevice {
         let Some(buffer) = narf_io::resolve_cap(&req.buffer) else {
             return BlkRequestFuture::error(req.user_tag, BlockError::PermissionDenied);
         };
-        let pages = match self.dma.map_buffer(buffer) {
+        let dir = match req.op {
+            BlockOp::Read => narf_io::DmaDirection::FromDevice,
+            _ => narf_io::DmaDirection::ToDevice,
+        };
+        let pages = match self.dma.map_buffer_dir(buffer, dir) {
             Ok(pages) => pages,
             Err(_) => return BlkRequestFuture::error(req.user_tag, BlockError::IOError),
         };

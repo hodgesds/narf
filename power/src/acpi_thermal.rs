@@ -198,8 +198,11 @@ impl ThermalZone {
         let dk = evaluate_object_int(&method).ok_or(ThermalError::MethodMissing)?;
         // ACPI uses 0xFFFF_FFFF as the sensor-offline sentinel; some
         // firmware reports 0 (absolute zero) when the sensor isn't
-        // wired up. Both are nonsense values.
-        if dk == 0 || dk == 0xFFFF_FFFF {
+        // wired up. Anything outside the temperature range Linux
+        // accepts for a trip point (-55 C to 175 C) is likewise not a
+        // reading: an unchecked garbage `_TMP` above `_CRT` must not
+        // shut the machine down, and the conversion must not overflow.
+        if !TRIP_RANGE_DECIK.contains(&dk) {
             return Err(ThermalError::SensorOffline);
         }
         Ok(decik_to_milli_c(dk))
@@ -574,8 +577,11 @@ struct Bridged {
     id: u32,
     /// `_CRT`.
     critical_trip: Option<i32>,
-    /// The last reading was at or above it.
+    /// A confirmed critical state: two consecutive readings at or
+    /// above `_CRT`. One sample never shuts the machine down.
     critical: bool,
+    /// Consecutive readings at or above `_CRT` so far.
+    critical_streak: u8,
     /// The active trip points that are valid.
     active: Vec<ActiveTripPoint>,
     /// The last reading (`tz->last_temp_dk`); `None` before the first and
@@ -621,6 +627,7 @@ impl Bridged {
             id,
             critical_trip: None,
             critical: false,
+            critical_streak: 0,
             active: Vec::new(),
             last_reading: None,
             passive_trip,
@@ -725,15 +732,29 @@ fn record_sample(index: usize, milli_c: i32) -> bool {
         let Some(zone) = bridge.get_mut(index) else {
             return false;
         };
-        let critical = zone.critical_trip.is_some_and(|trip| milli_c >= trip);
-        let was_critical = core::mem::replace(&mut zone.critical, critical);
+        let at_critical = zone.critical_trip.is_some_and(|trip| milli_c >= trip);
+        // Confirm before powering off: a single `_TMP` sample at or
+        // above `_CRT` (a transient EC glitch, a stale register) only
+        // arms a prompt re-check; the second consecutive one shuts
+        // down. A reading below the trip resets the streak.
+        zone.critical_streak = if at_critical {
+            zone.critical_streak.saturating_add(1)
+        } else {
+            0
+        };
+        let confirmed = zone.critical_streak >= 2;
+        let was_critical = core::mem::replace(&mut zone.critical, confirmed);
+        if at_critical && !confirmed {
+            // Look again promptly, whatever the polling delay says.
+            zone.check_in(RECHECK_DELAY);
+        }
         let last_reading = zone.last_reading.replace(milli_c);
-        (zone.clone(), critical && !was_critical, last_reading)
+        (zone.clone(), confirmed && !was_critical, last_reading)
     };
     if became_critical {
         let _ = writeln!(
             narf_console::Writer,
-            "acpi-thermal: zone {}: critical temperature reached ({milli_c} mC)",
+            "acpi-thermal: source=acpi-tmp zone {}: critical temperature confirmed by two consecutive _TMP samples ({milli_c} mC)",
             zone.path
         );
         // CONFIG_THERMAL_EMERGENCY_POWEROFF_DELAY_MS is 0 by default: the
@@ -899,6 +920,7 @@ pub fn resume() {
     for zone in BRIDGE.lock().iter_mut() {
         zone.last_reading = None;
         zone.critical = false;
+        zone.critical_streak = 0;
         zone.passive = false;
     }
     queue_check_all();
@@ -1833,8 +1855,9 @@ mod tests {
         smoke_acpi_thermal_zone_steps_only_its_own_fans
     );
 
-    /// `thermal_zone_device_critical`: reaching `_CRT` asks for one orderly
-    /// shutdown, with the reading that crosses it and not with each one above.
+    /// `thermal_zone_device_critical`: two consecutive readings at or
+    /// above `_CRT` ask for one orderly shutdown; a single sample —
+    /// however far above — never does.
     fn critical_trip_shuts_down() -> Result<(), &'static str> {
         use crate::orderly::{__reset_for_test, pending, take_request, OrderlyReason};
 
@@ -1847,8 +1870,17 @@ mod tests {
             return Err("a shutdown without a critical trip point reached");
         }
         record_sample(0, 100_000);
+        if pending().is_some() {
+            return Err("one _TMP sample at _CRT must not shut down");
+        }
+        record_sample(0, 99_000);
+        record_sample(0, 100_000);
+        if pending().is_some() {
+            return Err("a below-trip sample must reset the critical streak");
+        }
+        record_sample(0, 101_000);
         if take_request() != Some((OrderlyReason::HwProtection, true)) {
-            return Err("reaching _CRT must ask for a protection shutdown");
+            return Err("two consecutive readings at _CRT must ask for a protection shutdown");
         }
         // Also without the once-a-boot latch of the shutdown itself.
         __reset_for_test();

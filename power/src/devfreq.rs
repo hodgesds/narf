@@ -240,6 +240,15 @@ pub struct DevfreqProfile {
     pub freq_table: Option<Vec<u64>>,
     /// `is_cooling_device`: register a `devfreq-<name>` cooling device.
     pub is_cooling_device: bool,
+    /// Domain the monitor and deferred re-evaluation works run in
+    /// (#4011 S4). The callbacks are the registering driver's, so
+    /// the domain is the driver's to declare — a GPU devfreq device
+    /// declares DRIVER_2, as its service tasks do. `FRAME` (the
+    /// default) is unscoped, exactly as before. Declaring one is
+    /// the census audit: the governor and device callbacks must not
+    /// touch another domain's tagged heap, private slot or confined
+    /// BPF window.
+    pub domain: narf_lib::id::DomainId,
 }
 
 impl Default for DevfreqProfile {
@@ -250,6 +259,7 @@ impl Default for DevfreqProfile {
             timer: DevfreqTimer::Deferrable,
             freq_table: None,
             is_cooling_device: false,
+            domain: narf_lib::id::DomainId::FRAME,
         }
     }
 }
@@ -433,6 +443,9 @@ pub struct Devfreq {
     freq_table: Vec<u64>,
     data: GovernorData,
     is_cooling_device: bool,
+    /// Declared domain of the monitor/deferred works; see
+    /// [`DevfreqProfile::domain`].
+    domain: narf_lib::id::DomainId,
     /// The parent device's frequency QoS.
     qos: Arc<FreqQos>,
     /// `devfreq->lock`.
@@ -653,9 +666,14 @@ struct DevfreqWork {
 
 impl DevfreqWork {
     /// Leak a new work running `f`.
-    fn leak(f: fn(WorkRef) -> WorkFuture, deferrable: bool, df: Weak<Devfreq>) -> usize {
+    fn leak(
+        f: fn(WorkRef) -> WorkFuture,
+        deferrable: bool,
+        df: Weak<Devfreq>,
+        domain: narf_lib::id::DomainId,
+    ) -> usize {
         let w: &'static DevfreqWork = Box::leak(Box::new(DevfreqWork {
-            dw: DelayedWork::new(WorkFn::Async(f), deferrable),
+            dw: DelayedWork::new_in_domain(WorkFn::Async(f), deferrable, domain),
             df,
         }));
         w as *const DevfreqWork as usize
@@ -813,6 +831,11 @@ impl Devfreq {
     /// The device's name (`dev_name(devfreq->dev.parent)`).
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The declared domain of the monitor/deferred works.
+    pub fn domain(&self) -> narf_lib::id::DomainId {
+        self.domain
     }
 
     /// The device's OPP table.
@@ -1001,7 +1024,7 @@ impl Devfreq {
             if d.pending.is_some() {
                 return;
             }
-            let addr = DevfreqWork::leak(deferred_run, false, self.this.clone());
+            let addr = DevfreqWork::leak(deferred_run, false, self.this.clone(), self.domain);
             d.pending = Some(addr);
             addr
         };
@@ -1096,6 +1119,7 @@ impl Devfreq {
                 monitor_run,
                 st.timer == DevfreqTimer::Deferrable,
                 self.this.clone(),
+                self.domain,
             );
             st.monitor = Some(addr);
             (addr, st.polling_ms)
@@ -1523,6 +1547,7 @@ pub async fn devfreq_add_device(
         freq_table,
         data: cfg.data,
         is_cooling_device: cfg.profile.is_cooling_device,
+        domain: cfg.profile.domain,
         qos: FreqQos::new(),
         mutex: Mutex::new(()),
         state: IrqSafeSpinLock::new(DevfreqState {

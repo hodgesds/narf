@@ -3288,6 +3288,32 @@ impl FileOps for OverlayFile {
         Box::pin(async move { self.ensure_copied_up().await?.write(offset, buffer).await })
     }
 
+    fn write_with_options<'a>(
+        &'a self,
+        offset: u64,
+        buffer: &'a [u8],
+        options: crate::WriteOptions,
+    ) -> FsFuture<'a, usize> {
+        Box::pin(async move {
+            self.ensure_copied_up()
+                .await?
+                .write_with_options(offset, buffer, options)
+                .await
+        })
+    }
+
+    fn positioned(&self) -> bool {
+        self.active().positioned()
+    }
+
+    fn status_flags_changed(&self, flags: u32, mask: u32) {
+        self.active().status_flags_changed(flags, mask)
+    }
+
+    fn kills_suidgid(&self) -> bool {
+        self.active().kills_suidgid()
+    }
+
     fn stat(&self) -> Stat {
         match self.stub() {
             Some(stub) => with_data_of(stub.stat(), self.lower.stat()),

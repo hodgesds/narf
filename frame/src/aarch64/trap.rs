@@ -731,11 +731,51 @@ fn dispatch_sync(frame: &mut TrapFrame) {
         // the healing arm above so a demand-paged buffer isn't silently
         // zeroed.
         if let Some(rec) = narf_memory::bpf_extable::try_recover(frame.elr) {
-            // One label per program, no per-fault-site stub.
-            if !rec.zero_reg.is_none() {
-                zero_trap_frame_gpr(frame, rec.zero_reg.0);
+            // A resume PC that is not instruction-aligned would eret
+            // straight into a PC-alignment fault (ESR EC=0x22,
+            // FAR=ELR odd — the wild-PC shape seen in CI); refuse it
+            // and take the fatal path with the original frame instead.
+            if rec.resume_pc & 0b11 == 0 {
+                // One label per program, no per-fault-site stub.
+                if !rec.zero_reg.is_none() {
+                    zero_trap_frame_gpr(frame, rec.zero_reg.0);
+                }
+                frame.elr = rec.resume_pc;
+                return;
             }
-            frame.elr = rec.resume_pc;
+            let _ = writeln!(
+                TrapWriter,
+                "aarch64: refusing misaligned BPF resume PC {:#x} from ELR {:#x}",
+                rec.resume_pc, frame.elr
+            );
+        }
+
+        // Domain-enforcement fault containment (#4011 S2, aarch64 parity
+        // with the x86_64 hook): a module inside its domain scope that
+        // touched another domain's tagged memory takes a synchronous MTE
+        // tag-check fault; resume at the entry trampoline, which
+        // quarantines the module, instead of panicking the kernel.
+        // Placement mirrors x86_64: after every legitimate recovery
+        // surface (demand paging, COW, BPF extable) and before
+        // `probe::consume`, whose single-shot latch a contained fault
+        // must not consume. The classifier (tag-check DFSC only; FRAME
+        // and BPF refused) and the armed-entry match (owner task, open
+        // domain, PC inside the module image) are the gate — builtins,
+        // BPF and non-enforcement faults fall through unchanged to the
+        // panic surface. The frame has no SP slot (`RESTORE_ALL_GPRS`
+        // ends on the interrupted stack), so the recovery SP rides in
+        // the `x9` slot and the recovery label adopts it as SP; the
+        // vector-saved SCTLR/GCR restore puts TCF back to the mode the
+        // module faulted in before the `eret`.
+        if let Some((resume_pc, recovery_sp)) = narf_arch::aarch64::domain_fault::recover(
+            narf_scheduler::current_task_id().raw(),
+            narf_arch::current_domain_byte(),
+            frame.elr,
+            esr,
+            far,
+        ) {
+            frame.elr = resume_pc;
+            frame.x9 = recovery_sp;
             return;
         }
 
@@ -747,9 +787,16 @@ fn dispatch_sync(frame: &mut TrapFrame) {
         // instead of taking the fatal path. `consume` returns 0 when no probe
         // is armed, so ordinary kernel bugs still fall through to the printer.
         let recovery = narf_arch::aarch64::probe::consume(esr);
-        if recovery != 0 {
+        if recovery != 0 && recovery & 0b11 == 0 {
             frame.elr = recovery;
             return;
+        }
+        if recovery != 0 {
+            let _ = writeln!(
+                TrapWriter,
+                "aarch64: refusing misaligned probe recovery PC {recovery:#x} from ELR {:#x}",
+                frame.elr
+            );
         }
         // No entry / no armed probe — fatal, by design. A missing BPF entry is
         // a JIT bug, and resuming anyway would turn it into a corrupt register.
@@ -757,9 +804,10 @@ fn dispatch_sync(frame: &mut TrapFrame) {
 
     // The exit call at the end of a panic or of the kernel tests, with no
     // hypervisor to take it: step over it (`signal_exit` then returns).
-    if ec == EC_UNKNOWN && !from_el0 {
+    if ec == EC_UNKNOWN && !from_el0 && frame.elr & 0b11 == 0 {
         // SAFETY: the CPU has just fetched and refused this very instruction,
-        // so its address is mapped, aligned and readable at EL1.
+        // so its address is mapped, aligned and readable at EL1. The
+        // alignment check keeps a wild ELR from faulting this read.
         let insn = unsafe { (frame.elr as *const u32).read_volatile() };
         if insn == narf_arch::aarch64::SEMIHOSTING_HLT {
             frame.elr += 4;

@@ -1369,6 +1369,12 @@ follow `drivers/base/bus.c`, `drivers/base/dd.c` and `drivers/pci/remove.c`
 windows boot enumeration recorded (VMD domains excluded), adds only new
 functions, assigns their unprogrammed BARs, runs `pm_init`, adds them to an
 IOMMU group and the VGA arbiter, emits `Added` and attaches a driver.
+Removal blocks the requester and releases its default IOMMU domain
+(Linux `iommu_deinit_device`) before the registry record goes; a
+teardown failure keeps the function registered. Rescan likewise tears
+down any stale default domain a re-added BDF still carries before
+probing it, so a new generation never inherits old mappings. Requesters
+firmware maps onto one SMMU StreamID share one IOMMU group.
 That attach, and the hot-plug dispatcher's, is `device_initial_probe`:
 skipped while the bus's `drivers_autoprobe` is off. `bind`,
 `drivers_probe` and `new_id` attach regardless, as in Linux. Boot probing

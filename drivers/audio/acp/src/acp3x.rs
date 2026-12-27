@@ -526,16 +526,25 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     );
     *CONTROLLER.lock() = Some((dev.clone(), card));
     let weak = Arc::downgrade(&dev);
-    narf_scheduler::spawn(async move {
-        loop {
-            narf_time::SleepUntil::new(Deadline::after_ms(2).as_instant()).await;
-            let Some(dev) = weak.upgrade() else {
-                break;
-            };
-            dev.irq.service();
-            dev.update(&mut dev.capture.lock());
-        }
-    });
+    // Built-in domain scoping (#4011 S4): audio service tasks
+    // declare DRIVER_3, the census domain for audio/input. Audit:
+    // the loop services its own controller/codec over MMIO and the
+    // sound core's FRAME-heap card state; no foreign tagged heap,
+    // private slot or confined BPF window, and sleeping is between
+    // polls, so the per-poll scope never spans it.
+    narf_scheduler::spawn_in_domain(
+        async move {
+            loop {
+                narf_time::SleepUntil::new(Deadline::after_ms(2).as_instant()).await;
+                let Some(dev) = weak.upgrade() else {
+                    break;
+                };
+                dev.irq.service();
+                dev.update(&mut dev.capture.lock());
+            }
+        },
+        narf_lib::id::DomainId::DRIVER_3,
+    );
     narf_drivers::record_bound(narf_drivers::BoundDriver {
         name: "acp3x-pdm".into(),
         kind: narf_drivers::BoundKind::Audio,

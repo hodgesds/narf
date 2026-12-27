@@ -291,7 +291,8 @@ fn covers(lease: Option<u64>, enabled: bool, failed: bool, epoch: u64) -> bool {
 impl Drop for Reference {
     fn drop(&mut self) {
         if let Some(epoch) = self.epoch.take() {
-            narf_scheduler::spawn(release(epoch));
+            // Built-in domain scoping (#4011 S4): DRIVER_2 ("graphics").
+            narf_scheduler::spawn_in_domain(release(epoch), narf_lib::id::DomainId::DRIVER_2);
         }
     }
 }
@@ -335,7 +336,10 @@ pub(crate) async fn start() -> Result<(), Error> {
     ACTIVE_EPOCH.store(c.epoch, Ordering::Release);
     ENABLED.store(true, Ordering::Release);
     if let Some(generation) = c.allow()? {
-        narf_scheduler::spawn(delayed(c.epoch, generation));
+        narf_scheduler::spawn_in_domain(
+            delayed(c.epoch, generation),
+            narf_lib::id::DomainId::DRIVER_2,
+        );
     }
     Ok(())
 }

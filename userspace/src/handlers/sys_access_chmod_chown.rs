@@ -345,6 +345,19 @@ fn access_file(
         ctx.set_return(errno_ret(EPERM));
         return false;
     }
+    if file.setattr_forced() {
+        // Server decides (fuse_access); mode/ACL are not consulted.
+        return match poll_blocking(file.access(mode, !eaccess)) {
+            Some(Ok(())) | Some(Err(narf_filesystem::FsError::Unsupported)) | None => {
+                ctx.set_return(SyscallReturn::ok(0));
+                true
+            }
+            Some(Err(error)) => {
+                ctx.set_return(errno_ret(copy_fs_errno(error)));
+                false
+            }
+        };
+    }
     if let Err(errno) = update_permission(&**file) {
         ctx.set_return(errno_ret(errno));
         return false;

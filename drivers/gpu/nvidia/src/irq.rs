@@ -439,20 +439,26 @@ unsafe fn route_irq_x86_64(
     // The drain and the top half both run under the controller list's
     // IrqSafeSpinLock (`with_card`), which serializes their
     // `PMC_INTR_EN_0` read-modify-writes from any CPU.
-    narf_interrupts::irq_thread::spawn_irq_thread(vector, async move {
-        loop {
-            // Construct the wait BEFORE draining: its baseline is
-            // taken at construction, so an IRQ landing between the
-            // drain and the park still resolves this wait instead of
-            // being missed until the next delivery.
-            let wait = narf_interrupts::wait_for_irq(vector);
-            crate::pci::with_card(card_index, |card| {
-                // SAFETY: `card.regs` is the BAR0 window owned by the
-                // card for its lifetime; the drain runs in task
-                // context, never IRQ context.
-                unsafe { card.irq.drain_pending(&card.regs) };
-            });
-            wait.await;
-        }
-    });
+    // Built-in domain scoping (#4011 S4): DRIVER_2 ("graphics"), as
+    // the other GPU IRQ bottom halves.
+    narf_interrupts::irq_thread::spawn_irq_thread_in_domain(
+        vector,
+        async move {
+            loop {
+                // Construct the wait BEFORE draining: its baseline is
+                // taken at construction, so an IRQ landing between the
+                // drain and the park still resolves this wait instead of
+                // being missed until the next delivery.
+                let wait = narf_interrupts::wait_for_irq(vector);
+                crate::pci::with_card(card_index, |card| {
+                    // SAFETY: `card.regs` is the BAR0 window owned by the
+                    // card for its lifetime; the drain runs in task
+                    // context, never IRQ context.
+                    unsafe { card.irq.drain_pending(&card.regs) };
+                });
+                wait.await;
+            }
+        },
+        narf_lib::id::DomainId::DRIVER_2,
+    );
 }

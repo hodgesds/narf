@@ -1576,7 +1576,13 @@ pub fn probe(
         domain: bound_domain,
     });
     narf_power::device_pm::register_device_pm("amd-sfh", pm_suspend, pm_resume);
-    narf_scheduler::spawn(pump_task());
+    // Built-in domain scoping (#4011 S4): input pump tasks declare
+    // DRIVER_3, the census domain for audio/input. Audit: the pump
+    // services its own sensor hub over MMIO/DMA and delivers reports
+    // into the input core's FRAME-heap state; no foreign tagged
+    // heap, private slot or confined BPF window, and sleeping is
+    // between polls, so the per-poll scope never spans it.
+    narf_scheduler::spawn_in_domain(pump_task(), narf_lib::id::DomainId::DRIVER_3);
 
     let _ = writeln!(
         narf_console::Writer,

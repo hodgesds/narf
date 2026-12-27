@@ -70,6 +70,30 @@ impl fmt::Display for DomainRights {
 #[derive(Debug)]
 pub struct Mte;
 
+/// The MTE allocation tag for a domain id, mirroring
+/// `narf_memory::module_text::domain_tag_of`: FRAME (0) is untagged
+/// (15, the value every untagged kernel pointer carries) and domain
+/// `D >= 1` maps to `D - 1`, so no driver domain collides with the
+/// untagged value. Kept in arch because `enter_domain` receives raw
+/// domain ids and cannot depend on `memory/`.
+#[must_use]
+pub const fn domain_tag(domain: u8) -> u8 {
+    if domain == 0 {
+        UNTAGGED_KERNEL_TAG
+    } else {
+        (domain - 1) & 0xF
+    }
+}
+
+/// `GCR_EL1.Exclude` mask for a (kernel, driver) pair: every tag
+/// excluded except the pair's own, so `IRG` inside the scope can
+/// only mint pointers tagged for the kernel or the running domain.
+#[must_use]
+pub const fn gcr_exclude_for_pair(kernel_domain: u8, driver_domain: u8) -> u64 {
+    let allowed = (1u64 << domain_tag(kernel_domain)) | (1u64 << domain_tag(driver_domain));
+    !allowed & 0xFFFF
+}
+
 impl crate::DomainPrimitive for Mte {
     const BACKEND: crate::DomainBackend = crate::DomainBackend::Mte;
     type SavedState = SavedMteState;
@@ -114,11 +138,29 @@ impl crate::DomainPrimitive for Mte {
     }
 
     #[inline]
-    unsafe fn enter_domain(_kernel_domain: u8, _driver_domain: u8) -> Self::SavedState {
+    unsafe fn enter_domain(kernel_domain: u8, driver_domain: u8) -> Self::SavedState {
         // SAFETY: pure MRS of SCTLR_EL1/GCR_EL1 — legal at EL1 with ATA=1.
         let saved = unsafe { Self::save() };
         if !supported() {
             return saved;
+        }
+        // Enforce the (kernel, driver) pair as far as MTE can: exclude
+        // every allocation tag except the pair's from `IRG` generation
+        // for the scope, so code inside cannot mint a random-tagged
+        // pointer matching a third domain's granules. `exit_domain`
+        // restores the saved GCR. This is bug containment, not a
+        // rights register — MTE has none, a fabricated pointer tag
+        // still matches, and the module image itself is untagged
+        // (ADRP-derived pointers carry the untagged value), which is
+        // why the loader refuses cross-domain module coexistence on
+        // this backend without an operator acceptance
+        // (`narf_modules::operator_grant`).
+        // SAFETY: MTE supported, so GCR_EL1 is accessible; only the
+        // Exclude field [15:0] changes, seed/RRND are preserved.
+        unsafe {
+            sysreg::write_gcr_el1(
+                (saved.gcr & !0xFFFF) | gcr_exclude_for_pair(kernel_domain, driver_domain),
+            );
         }
         // Flip TCF Ignore -> Sync. This is the enforcement.
         //
@@ -128,7 +170,8 @@ impl crate::DomainPrimitive for Mte {
         // access, re-faults inside the handler, and loops with nothing on the
         // console. But the only pages mapped `ATTR_TAGGED` are the BPF
         // arena's, so the kernel stack, text, heap and page tables stay
-        // unchecked whatever TCF says. The blast radius is exactly the arena.
+        // unchecked whatever TCF says. The blast radius is exactly the
+        // tagged regions: the BPF arena and per-domain heap windows.
         //
         // What had to be true first, and now is: the arena's granules carry a
         // tag that is not the untagged-kernel value (fixed in

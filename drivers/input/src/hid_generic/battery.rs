@@ -208,21 +208,27 @@ impl State {
         {
             return;
         }
-        narf_scheduler::spawn(async move {
-            let mut report = [0u8; 4];
-            report[0] = self.report_id;
-            let got = self
-                .hid
-                .transport()
-                .raw_request(self.report_id, &mut report, self.kind, false)
-                .await;
-            if matches!(got, Ok(n) if n >= 2) && self.known.load(Ordering::Relaxed) != REPORTED {
-                self.capacity
-                    .store(self.scaled(i32::from(report[1])), Ordering::Relaxed);
-                self.known.store(QUERIED, Ordering::Relaxed);
-            }
-            self.asking.store(false, Ordering::Release);
-        });
+        // Built-in domain scoping (#4011 S4): DRIVER_3 ("input"), as
+        // the other HID service tasks.
+        narf_scheduler::spawn_in_domain(
+            async move {
+                let mut report = [0u8; 4];
+                report[0] = self.report_id;
+                let got = self
+                    .hid
+                    .transport()
+                    .raw_request(self.report_id, &mut report, self.kind, false)
+                    .await;
+                if matches!(got, Ok(n) if n >= 2) && self.known.load(Ordering::Relaxed) != REPORTED
+                {
+                    self.capacity
+                        .store(self.scaled(i32::from(report[1])), Ordering::Relaxed);
+                    self.known.store(QUERIED, Ordering::Relaxed);
+                }
+                self.asking.store(false, Ordering::Release);
+            },
+            narf_lib::id::DomainId::DRIVER_3,
+        );
     }
 
     /// `POWER_SUPPLY_PROP_CAPACITY`.

@@ -1728,12 +1728,10 @@ fn register_inner(
         .as_ref()
         .map_or_else(Vec::new, |old| old.hw_addrs.clone());
     v.retain(|i| i.name != name);
-    // The initial namespace's devices come first, so that its packets find
-    // theirs without a look at those of the others.
-    let at = match net_ns_id {
-        0 => v.partition_point(|i| i.net_ns_id == 0),
-        _ => v.len(),
-    };
+    // Each namespace's devices are together, in the order they registered,
+    // the initial namespace's first: a listing of one namespace, and its
+    // packets, look at no other namespace's devices.
+    let at = v.partition_point(|i| i.net_ns_id <= net_ns_id);
     let entry = NetIfaceEntry {
         name: name.clone(),
         ifname: Arc::from(ifname),
@@ -2675,10 +2673,11 @@ fn forget_routes(name: &str) {
     crate::ipv6_stack::remove_interface(name);
 }
 
-/// The initial namespace's devices before the others, as [`register_inner`]
-/// keeps them, after a device changed its namespace.
-fn initial_first(ifaces: &mut [NetIfaceEntry]) {
-    ifaces.sort_by_key(|entry| entry.net_ns_id != 0);
+/// Each namespace's devices together, as [`register_inner`] keeps them,
+/// after a device changed its namespace. The sort is stable, so a
+/// namespace's devices keep the order they registered in.
+fn by_namespace(ifaces: &mut [NetIfaceEntry]) {
+    ifaces.sort_by_key(|entry| entry.net_ns_id);
 }
 
 /// The namespace switch of [`dev_change_net_namespace`]: ownership, the name and the
@@ -2711,7 +2710,7 @@ fn move_net_ns(name: &str, net_ns_id: u64, there: &names::KeptPlace) -> bool {
     }
     let moved = snapshot(entry);
     if let Some(ifaces) = g.as_mut() {
-        initial_first(ifaces);
+        by_namespace(ifaces);
     }
     walk::changed(old_ns, walk::Counted::Devices);
     walk::changed(net_ns_id, walk::Counted::Devices);
@@ -2777,7 +2776,7 @@ pub(crate) fn release_namespace(net_ns_id: u64) {
             }
             moved.push((snapshot(entry), old_ifindex, native));
         }
-        initial_first(entries);
+        by_namespace(entries);
         retired.extend(retired_go_home(entries, net_ns_id));
         moved
     };

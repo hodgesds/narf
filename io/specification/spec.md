@@ -152,6 +152,35 @@ pub fn alloc_staging(len: usize, domain: DomainId) -> Result<DmaBuffer, IoError>
 pub fn alloc_staging_masked(len: usize, domain: DomainId, physical_mask: u64)
     -> Result<DmaBuffer, IoError>;
 pub enum DmaDirection { Bidirectional, ToDevice, FromDevice }
+impl DmaDirection { pub const fn perms(self) -> iommu::IommuPerms; }
+impl DmaDevice {
+    /// Streaming maps carry only the direction's IOMMU permissions
+    /// (ToDevice = READ, FromDevice = WRITE); the non-`_dir` forms
+    /// are Bidirectional for payloads the device reads and writes.
+    /// Coherent allocation stays read/write (Linux iommu_dma_alloc).
+    pub fn map_sg_dir(&self, list: &mut sg::PageList, dir: DmaDirection)
+        -> Result<(), IoError>;
+    pub fn map_pages_dir(&self, list: Arc<sg::PageList>, dir: DmaDirection)
+        -> Result<Arc<sg::PageList>, IoError>;
+    pub fn map_buffer_dir(&self, buffer: Arc<DmaBuffer>, dir: DmaDirection)
+        -> Result<Arc<sg::PageList>, IoError>;
+}
+pub mod smmuv3 {
+    /// Firmware ranges only (DT iommu-map / ACPI IORT / explicit
+    /// platform registration); None refuses attach, never SID == RID.
+    pub fn sid_for(bdf: iommu::Bdf) -> Option<u32>;
+    /// Register the ACPI IORT SMMUv3 unit + its ID mappings when no
+    /// DT unit is registered (called by iommu::init on aarch64).
+    pub fn register_iort_from_acpi() -> bool;
+}
+pub mod iommu {
+    pub fn identity_dma_issued() -> bool;
+    /// Per-domain entry for a probed backend (virtio-iommu) under
+    /// the boot policy: iommu=pt stays identity, and a flip after
+    /// another device holds a physical DMA address is refused.
+    pub fn enable_per_domain_if_requested(hw: &'static dyn IommuHw,
+        identity_issued_before: bool) -> PerDomainOptIn;
+}
 pub enum IoError { /* … */ NoCoherentPool, PoolRejected, MaskUnsupported }
 
 /// Bounded recycler for one hardware RX or TX queue. Construct, `prepare`,

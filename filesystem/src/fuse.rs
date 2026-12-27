@@ -170,6 +170,12 @@ pub enum FuseInitFlag {
     PosixLocks = 1 << 1,
     FileOps = 1 << 2,
     AtomicOTrunc = 1 << 3,
+    ExportSupport = 1 << 4,
+    SpliceWrite = 1 << 7,
+    SpliceMove = 1 << 8,
+    SpliceRead = 1 << 9,
+    HasIoctlDir = 1 << 11,
+    PosixAcl = 1 << 20,
     BigWrites = 1 << 5,
     DontMask = 1 << 6,
     FlockLocks = 1 << 10,
@@ -209,6 +215,10 @@ pub const FILESYSTEM_MAX_STACK_DEPTH: u32 = 2;
 pub const FUSE_REQUEST_TIMEOUT: u64 = 1 << 42;
 /// FUSE_NOTIFY_RESEND gets a server the requests again that it has not answered.
 pub const FUSE_HAS_RESEND: u64 = 1 << 39;
+pub const FUSE_NO_EXPORT_SUPPORT: u64 = 1 << 38;
+pub const FUSE_ALLOW_IDMAP: u64 = 1 << 40;
+pub const FUSE_OVER_IO_URING: u64 = 1 << 41;
+pub const FUSE_HAS_INODE_DAX: u64 = 1 << 33;
 /// In the number of such a request: the server may have seen it before.
 pub const FUSE_UNIQUE_RESEND: u64 = 1 << 63;
 /// Reads and writes of this open bypass the page cache.
@@ -249,6 +259,8 @@ pub const FUSE_SUPPORTED_INIT_FLAGS: u64 = FuseInitFlag::AsyncRead as u64
     | FuseInitFlag::ExplicitInvalData as u64
     | FuseInitFlag::SetxattrExt as u64
     | FuseInitFlag::InitExt as u64
+    | FuseInitFlag::HasIoctlDir as u64
+    | FuseInitFlag::PosixAcl as u64
     | FUSE_SECURITY_CTX
     | FUSE_CREATE_SUPP_GROUP
     | FUSE_HAS_EXPIRE_ONLY

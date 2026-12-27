@@ -657,10 +657,16 @@ pub(crate) unsafe fn install(
         // amdgpu_irq_handler runs amdgpu_ih_process in the vector's hard
         // IRQ: the worker drains where the vector is delivered.
         Some(vector) => {
-            narf_interrupts::irq_thread::spawn_irq_thread(vector, worker(generation));
+            // Built-in domain scoping (#4011 S4): DRIVER_2 ("graphics"),
+            // as the other GPU IRQ bottom halves.
+            narf_interrupts::irq_thread::spawn_irq_thread_in_domain(
+                vector,
+                worker(generation),
+                narf_lib::id::DomainId::DRIVER_2,
+            );
         }
         None => {
-            narf_scheduler::spawn(worker(generation));
+            narf_scheduler::spawn_in_domain(worker(generation), narf_lib::id::DomainId::DRIVER_2);
         }
     }
     Ok(())

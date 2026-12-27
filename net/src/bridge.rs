@@ -259,14 +259,22 @@ impl Bridge {
     }
 }
 
-/// The ports a report for a group came from, with the time of the last one
-/// (monotonic milliseconds).
-type Members = Vec<(DevUid, u64)>;
+/// The ports a report for a group came from, with the time of the last
+/// one (monotonic milliseconds) and whether an administrator put the
+/// port in the group (`MDB_PERMANENT`, which does not age).
+type Members = Vec<(DevUid, u64, bool)>;
 
-/// Multicast snooping: the known groups.
+/// Multicast snooping: the known groups, by group address as Linux
+/// keeps them (`br_mdb_entry`); a frame's group MAC finds its groups
+/// by the address it was derived from.
 #[derive(Debug)]
 struct Mdb {
-    groups: IrqSafeSpinLock<BTreeMap<[u8; 6], Members>>,
+    groups: IrqSafeSpinLock<BTreeMap<[u8; 4], Members>>,
+}
+
+/// The group MAC of an IPv4 multicast group.
+fn group_mac(group: &[u8; 4]) -> [u8; 6] {
+    [0x01, 0x00, 0x5e, group[1] & 0x7f, group[2], group[3]]
 }
 
 impl Mdb {
@@ -276,12 +284,20 @@ impl Mdb {
         }
     }
 
-    /// The member ports of a known group.
-    fn members(&self, group: &[u8; 6]) -> Option<Vec<DevUid>> {
+    /// The member ports of the groups a frame to `mac` is for.
+    fn members(&self, mac: &[u8; 6]) -> Option<Vec<DevUid>> {
         let groups = self.groups.lock();
-        groups
-            .get(group)
-            .map(|ports| ports.iter().map(|(port, _)| *port).collect())
+        let mut ports: Vec<DevUid> = Vec::new();
+        for (group, members) in groups.iter() {
+            if group_mac(group) == *mac {
+                for (port, ..) in members {
+                    if !ports.contains(port) {
+                        ports.push(*port);
+                    }
+                }
+            }
+        }
+        (!ports.is_empty()).then_some(ports)
     }
 
     /// `br_multicast_ngroups_get`: how many groups a port is a member of.
@@ -289,49 +305,90 @@ impl Mdb {
         let groups = self.groups.lock();
         groups
             .values()
-            .filter(|ports| ports.iter().any(|(p, _)| *p == port))
+            .filter(|ports| ports.iter().any(|(p, ..)| *p == port))
             .count()
     }
 
     /// `br_multicast_add_group`: `false` when the group is new and the table
     /// is full.
-    fn join(&self, group: [u8; 6], port: DevUid, now_ms: u64) -> bool {
+    fn join(&self, group: [u8; 4], port: DevUid, now_ms: u64) -> bool {
+        self.add(group, port, now_ms, false)
+    }
+
+    fn add(&self, group: [u8; 4], port: DevUid, now_ms: u64, permanent: bool) -> bool {
         let mut groups = self.groups.lock();
         if let Some(ports) = groups.get_mut(&group) {
-            match ports.iter().position(|(p, _)| *p == port) {
-                Some(at) => ports[at].1 = now_ms,
-                None => ports.push((port, now_ms)),
+            match ports.iter().position(|(p, ..)| *p == port) {
+                Some(at) => {
+                    ports[at].1 = now_ms;
+                    ports[at].2 |= permanent;
+                }
+                None => ports.push((port, now_ms, permanent)),
             }
             return true;
         }
         if groups.len() >= MCAST_HASH_MAX {
             return false;
         }
-        groups.insert(group, alloc::vec![(port, now_ms)]);
+        groups.insert(group, alloc::vec![(port, now_ms, permanent)]);
         true
     }
 
-    fn leave(&self, group: &[u8; 6], port: DevUid) {
-        if let Some(ports) = self.groups.lock().get_mut(group) {
-            ports.retain(|(p, _)| *p != port);
+    /// Whether `port` was in `group`, and is no more.
+    fn remove(&self, group: &[u8; 4], port: DevUid) -> bool {
+        let mut groups = self.groups.lock();
+        let Some(ports) = groups.get_mut(group) else {
+            return false;
+        };
+        let had = ports.iter().any(|(p, ..)| *p == port);
+        ports.retain(|(p, ..)| *p != port);
+        if ports.is_empty() {
+            groups.remove(group);
+        }
+        had
+    }
+
+    fn leave(&self, group: &[u8; 4], port: DevUid) {
+        // A permanent entry is an administrator's; a leave does not
+        // take it away.
+        let mut groups = self.groups.lock();
+        if let Some(ports) = groups.get_mut(group) {
+            ports.retain(|(p, _, permanent)| *p != port || *permanent);
+            if ports.is_empty() {
+                groups.remove(group);
+            }
         }
     }
 
     /// `br_multicast_disable_port`: the port is a member of no group any more.
     fn leave_all(&self, port: DevUid) {
         self.groups.lock().retain(|_, ports| {
-            ports.retain(|(p, _)| *p != port);
+            ports.retain(|(p, ..)| *p != port);
             !ports.is_empty()
         });
     }
 
     /// `br_multicast_port_group_expired`: memberships that no report renewed
-    /// leave, and so does a group without members.
+    /// leave, and so does a group without members. Permanent ones stay.
     fn age(&self, now_ms: u64) {
         self.groups.lock().retain(|_, ports| {
-            ports.retain(|(_, seen)| now_ms.saturating_sub(*seen) < MCAST_MEMBERSHIP_INTERVAL_MS);
+            ports.retain(|(_, seen, permanent)| {
+                *permanent || now_ms.saturating_sub(*seen) < MCAST_MEMBERSHIP_INTERVAL_MS
+            });
             !ports.is_empty()
         });
+    }
+
+    /// Every group with its ports: (group, port, permanent).
+    fn dump(&self) -> Vec<([u8; 4], DevUid, bool)> {
+        let groups = self.groups.lock();
+        let mut out = Vec::new();
+        for (group, ports) in groups.iter() {
+            for (port, _, permanent) in ports {
+                out.push((*group, *port, *permanent));
+            }
+        }
+        out
     }
 }
 
@@ -1198,7 +1255,6 @@ fn snoop_igmp(bridge: &Bridge, port: DevUid, frame: &[u8]) {
     if group[0] & 0xf0 != 0xe0 {
         return;
     }
-    let mac = [0x01, 0x00, 0x5e, group[1] & 0x7f, group[2], group[3]];
     if bridge.mcast_snooping == 0 {
         return;
     }
@@ -1206,13 +1262,13 @@ fn snoop_igmp(bridge: &Bridge, port: DevUid, frame: &[u8]) {
         0x16 | 0x12 | 0x22 => {
             // Membership report: join. `br_multicast_new_group`: a full
             // table turns snooping off, and groups are flooded.
-            if !bridge.mdb.join(mac, port, l2_fdb::now_ms()) {
+            if !bridge.mdb.join(group, port, l2_fdb::now_ms()) {
                 if let Some(b) = BRIDGES.lock().iter_mut().find(|b| b.id == bridge.id) {
                     b.mcast_snooping = 0;
                 }
             }
         }
-        0x17 => bridge.mdb.leave(&mac, port),
+        0x17 => bridge.mdb.leave(&group, port),
         _ => {}
     }
 }
@@ -1252,6 +1308,41 @@ pub fn fdb_dump(bridge_name: &str) -> Vec<([u8; 6], DevUid, bool)> {
         .into_iter()
         .map(|(mac, e)| (mac, e.dst, e.is_static))
         .collect()
+}
+
+/// The multicast table of a bridge.
+fn mdb_of(bridge_name: &str) -> Option<Arc<Mdb>> {
+    BRIDGES
+        .lock()
+        .iter()
+        .find(|b| b.name == bridge_name)
+        .map(|b| b.mdb.clone())
+}
+
+/// MDB dump (`bridge mdb show`): (group, port, permanent).
+pub fn mdb_dump(bridge_name: &str) -> Vec<([u8; 4], DevUid, bool)> {
+    mdb_of(bridge_name).map_or_else(Vec::new, |mdb| mdb.dump())
+}
+
+/// MDB add (`RTM_NEWMDB` / `bridge mdb add`): a permanent entry.
+pub fn mdb_add(bridge_name: &str, group: [u8; 4], port: DevUid) -> Result<(), i32> {
+    if mdb_of(bridge_name)
+        .ok_or(ENODEV)?
+        .add(group, port, l2_fdb::now_ms(), true)
+    {
+        Ok(())
+    } else {
+        Err(28) // ENOSPC: the table is full
+    }
+}
+
+/// MDB delete (`RTM_DELMDB` / `bridge mdb del`).
+pub fn mdb_del(bridge_name: &str, group: [u8; 4], port: DevUid) -> Result<(), i32> {
+    if mdb_of(bridge_name).ok_or(ENODEV)?.remove(&group, port) {
+        Ok(())
+    } else {
+        Err(2) // ENOENT
+    }
 }
 
 /// `br_fdb_cleanup` and the group timers of every bridge
@@ -1352,7 +1443,7 @@ mod kernel_smoke {
             const GROUP: [u8; 6] = [0x01, 0x00, 0x5e, 1, 2, 3];
             if let Some(bridge) = BRIDGES.lock().iter_mut().find(|b| b.name == NAME) {
                 bridge.root_port = 1;
-                bridge.mdb.join(GROUP, bridge.ports[0].uid, 0);
+                bridge.mdb.join([239, 1, 2, 3], bridge.ports[0].uid, 0);
             }
             remove_port(NAME, PORTS[0]).map_err(|_| "the port stayed")?;
             add_port(NAME, PORTS[2]).map_err(|_| "the third port refused")?;

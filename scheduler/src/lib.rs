@@ -7891,6 +7891,31 @@ pub fn spawn<F: Future<Output = ()> + Send + 'static>(f: F) -> TaskId {
     spawn_with_spec(f, TaskSpec::unthrottled())
 }
 
+/// [`spawn`] for a built-in service task that declares a domain
+/// (#4011 S4): each poll runs inside `domain` with FRAME plus that
+/// domain reachable and the other fourteen denied, entered and
+/// dropped per poll, never across an await (see
+/// [`domain_scope::DomainTask`] for the audit a subsystem must
+/// pass before declaring one, and why stackful tasks cannot).
+/// `FRAME` runs exactly as [`spawn`].
+#[track_caller]
+pub fn spawn_in_domain<F>(f: F, domain: DomainId) -> TaskId
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    spawn(domain_scope::DomainTask::new(f, domain))
+}
+
+/// [`spawn_with_spec`] with a declared domain, as
+/// [`spawn_in_domain`].
+#[track_caller]
+pub fn spawn_with_spec_in_domain<F>(f: F, spec: TaskSpec, domain: DomainId) -> TaskId
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    spawn_with_spec(domain_scope::DomainTask::new(f, domain), spec)
+}
+
 /// Queue a new task with a Stage-3 `TaskSpec` attached. A `None`
 /// `budget_cap` makes the task always-runnable; a live cap is
 /// epoch-checked on every round and the task drops when the cap is
@@ -7900,7 +7925,7 @@ pub fn spawn_with_spec<F>(f: F, spec: TaskSpec) -> TaskId
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    spawn_with_spec_in_domain(f, spec, DomainId::FRAME)
+    spawn_with_spec_reported_domain(f, spec, DomainId::FRAME)
 }
 
 /// [`spawn_with_spec`] for a worker or a rescuer of a workqueue, whose CPUs
@@ -7915,20 +7940,22 @@ where
 }
 
 /// [`spawn_with_spec`] with an explicit spawn-time active domain for
-/// the task-owned §8 step-5 authority. Plain tasks
-/// and start in `FRAME`; stackful spawns pass
-/// `StackfulOptions::domain` (the same value stamped into the
-/// stackful `domain_byte`) so authority and `current_domain()`
-/// agree from the task's first poll.
+/// the task-owned §8 step-5 authority. Plain tasks start in
+/// `FRAME`; stackful spawns pass `StackfulOptions::domain` (the
+/// same value stamped into the stackful `domain_byte`) so
+/// authority and `current_domain()` agree from the task's first
+/// poll. This stamps the reported domain only; it enters no
+/// hardware scope — a built-in task that declares a domain for
+/// isolation goes through [`spawn_with_spec_in_domain`].
 #[track_caller]
-fn spawn_with_spec_in_domain<F>(f: F, spec: TaskSpec, domain: DomainId) -> TaskId
+fn spawn_with_spec_reported_domain<F>(f: F, spec: TaskSpec, domain: DomainId) -> TaskId
 where
     F: Future<Output = ()> + Send + 'static,
 {
     spawn_placed(f, spec, domain, false)
 }
 
-/// [`spawn_with_spec_in_domain`]; `fixed` keeps user space from changing the
+/// [`spawn_with_spec_reported_domain`]; `fixed` keeps user space from changing the
 /// affinity of a task that may run anywhere ([`Placement::fixed`]).
 #[track_caller]
 fn spawn_placed<F>(f: F, spec: TaskSpec, domain: DomainId, fixed: bool) -> TaskId
@@ -8191,7 +8218,7 @@ where
 {
     let mut adapter = stackful::StackfulAdapter::with_options(f, opts);
     adapter.apply_options();
-    spawn_with_spec_in_domain(adapter, spec, opts.domain)
+    spawn_with_spec_reported_domain(adapter, spec, opts.domain)
 }
 
 /// [`spawn_stackful_with_spec`] for work that can do without the task: `f`
@@ -8205,7 +8232,7 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let adapter = stackful::StackfulAdapter::try_with_options(f, opts)?;
-    Ok(spawn_with_spec_in_domain(adapter, spec, opts.domain))
+    Ok(spawn_with_spec_reported_domain(adapter, spec, opts.domain))
 }
 
 /// Spawn a stackful task HARD-pinned to `cpu` (otherwise default

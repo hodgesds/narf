@@ -105,8 +105,12 @@ pub(crate) fn by_ifindex_from(net_ns_id: u64, ifindex: u32) -> Vec<NetIfaceSnaps
     let mut lowest: Vec<(u32, usize)> = Vec::with_capacity(TAKEN);
     let g = IFACES.lock();
     let entries = g.as_deref().unwrap_or(&[]);
-    for (index, entry) in entries.iter().enumerate() {
-        if entry.net_ns_id != net_ns_id || entry.ifindex < ifindex {
+    // A namespace's devices are together in the registry, in the order
+    // they registered: only its own are looked at.
+    let first = entries.partition_point(|entry| entry.net_ns_id < net_ns_id);
+    let past = entries.partition_point(|entry| entry.net_ns_id <= net_ns_id);
+    for (index, entry) in entries.iter().enumerate().take(past).skip(first) {
+        if entry.ifindex < ifindex {
             continue;
         }
         let place = lowest.partition_point(|(lower, _)| *lower < entry.ifindex);

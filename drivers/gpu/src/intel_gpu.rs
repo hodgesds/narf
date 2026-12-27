@@ -2620,7 +2620,9 @@ fn install_hpd_runtime_drain(gen9_irq_installed: bool) {
     if HPD_RUNTIME_DRAIN_INSTALLED.swap(true, core::sync::atomic::Ordering::AcqRel) {
         return;
     }
-    let _ = narf_scheduler::spawn(hpd_runtime_drain_task());
+    // Built-in domain scoping (#4011 S4): DRIVER_2 ("graphics").
+    let _ =
+        narf_scheduler::spawn_in_domain(hpd_runtime_drain_task(), narf_lib::id::DomainId::DRIVER_2);
 }
 
 /// The runtime HPD drain task: sleep first (probe already drained once),
