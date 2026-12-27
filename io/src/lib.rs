@@ -620,8 +620,13 @@ impl DmaBuffer {
         self.iommu.as_deref().map(|(d, _)| d.domain_id())
     }
 
-    /// Map this buffer into `domain` (read/write) with an IOVA at or
-    /// below `dma_mask`, making [`Self::dma_addr`] return the IOVA.
+    /// Map this buffer into `domain` with an IOVA at or below
+    /// `dma_mask`, making [`Self::dma_addr`] return the IOVA.
+    /// Read/write, as Linux `iommu_dma_alloc`: coherent buffers are
+    /// rings/descriptors the device both reads and writes, with no
+    /// direction to narrow to. Streaming payloads go through
+    /// `DmaDevice::map_sg_dir` / `map_pages_dir` instead, which
+    /// map only the direction's permissions.
     pub(crate) fn map_into(
         &mut self,
         domain: &Arc<iommu::IommuDomain>,
@@ -680,7 +685,13 @@ impl Drop for DmaBuffer {
     }
 }
 
-/// Linux `enum dma_data_direction` for streaming-buffer cache maintenance.
+/// Linux `enum dma_data_direction`: streaming-buffer cache
+/// maintenance and the IOMMU permissions a streaming mapping gets
+/// (`dma_map_sg` direction → `IOMMU_READ` / `IOMMU_WRITE` in
+/// `iommu_dma_map_sg`). A one-direction transfer must not be
+/// mapped read/write: a write-only device (disk read) holding a
+/// readable mapping, or a read-only device (disk write) holding a
+/// writable one, is isolation the hardware could have enforced.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum DmaDirection {
     /// `DMA_BIDIRECTIONAL`.
@@ -689,6 +700,17 @@ pub enum DmaDirection {
     ToDevice,
     /// `DMA_FROM_DEVICE`: the device only writes the buffer.
     FromDevice,
+}
+
+impl DmaDirection {
+    /// IOMMU permissions for a mapping in this direction.
+    pub const fn perms(self) -> iommu::IommuPerms {
+        match self {
+            DmaDirection::Bidirectional => iommu::IommuPerms::READ_WRITE,
+            DmaDirection::ToDevice => iommu::IommuPerms::READ,
+            DmaDirection::FromDevice => iommu::IommuPerms::WRITE,
+        }
+    }
 }
 
 /// Smallest data-cache line in bytes (aarch64 `CTR_EL0.DminLine`, Linux

@@ -419,13 +419,21 @@ pub fn init() -> Result<IommuMode, IommuInitError> {
         // aarch64 has no IVRS/DMAR: discovery is Devicetree
         // (`arm,smmu-v3` node + PCI `iommu-map`), which lives in
         // `narf_bus` (the FDT owner) and registers the unit + SID map
-        // here through `crate::smmuv3::register_dt_unit`. Without a
-        // registered unit there is no backend and DMA stays identity —
-        // stated, not silent: `per_domain_opt_in` reports NoBackend
-        // when translation was requested.
+        // here through `crate::smmuv3::register_dt_unit`, or ACPI
+        // IORT (SMMUv3 node + ID mappings, parsed into `narf_acpi`
+        // by the boot path before this runs), registered here
+        // through `crate::smmuv3::register_iort_from_acpi`. Without
+        // a registered unit there is no backend and DMA stays
+        // identity — stated, not silent: `per_domain_opt_in`
+        // reports NoBackend when translation was requested.
         #[cfg(target_arch = "aarch64")]
-        if let Some(unit) = crate::smmuv3::dt_unit() {
-            return init_smmuv3(unit, bail);
+        {
+            if crate::smmuv3::dt_unit().is_none() {
+                let _ = crate::smmuv3::register_iort_from_acpi();
+            }
+            if let Some(unit) = crate::smmuv3::dt_unit() {
+                return init_smmuv3(unit, bail);
+            }
         }
         if !narf_acpi::is_ivrs_known() && !narf_acpi::is_dmar_known() {
             return Err(bail(IommuInitError::NoTablesParsed));
@@ -1367,6 +1375,45 @@ pub fn enable_per_domain(hw: &'static dyn IommuHw) -> Result<(), IoError> {
 /// The registered per-domain backend, if any.
 pub fn backend() -> Option<&'static dyn IommuHw> {
     *BACKEND.lock()
+}
+
+/// Whether any DMA address has been handed out outside per-domain
+/// mode. A backend discovered by probing (virtio-iommu) snapshots
+/// this before its own bring-up allocates its queues, so the late
+/// flip guard below measures other devices, not itself.
+pub fn identity_dma_issued() -> bool {
+    IDENTITY_DMA_ISSUED.load(Ordering::Acquire)
+}
+
+/// [`enable_per_domain`] under the boot policy, for a backend that
+/// is discovered by probing a device rather than by [`init`]
+/// (virtio-iommu): `iommu=pt` / `iommu.passthrough=1` keeps DMA
+/// identity (the probe must not override the operator's opt-out),
+/// and a flip after another device already holds a physical DMA
+/// address is refused — attaching it later would fault that
+/// address, so translation stays off rather than breaking a live
+/// device. `identity_issued_before` is [`identity_dma_issued`]
+/// snapshotted before the probing driver's own queue allocations.
+/// The outcome is recorded in [`per_domain_opt_in`], as in [`init`].
+pub fn enable_per_domain_if_requested(
+    hw: &'static dyn IommuHw,
+    identity_issued_before: bool,
+) -> PerDomainOptIn {
+    let outcome = if mode() == IommuMode::PerDomain {
+        PerDomainOptIn::AlreadyPerDomain
+    } else if !per_domain_requested_in(narf_boot::cmdline()) {
+        PerDomainOptIn::NotRequested
+    } else if identity_issued_before {
+        PerDomainOptIn::DmaAlreadyHandedOut
+    } else {
+        match enable_per_domain(hw) {
+            Ok(()) => PerDomainOptIn::Enabled,
+            Err(IoError::DomainMismatch) => PerDomainOptIn::AlreadyPerDomain,
+            Err(e) => PerDomainOptIn::BlockingFailed(e),
+        }
+    };
+    *OPT_IN.lock() = outcome;
+    outcome
 }
 
 fn alloc_domain_id() -> Result<u16, IoError> {

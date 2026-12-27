@@ -202,30 +202,27 @@ impl PageList {
         self.segments_in(0, self.len).unwrap_or_default()
     }
 
-    /// Map every frame into `domain` (read/write) so the device addresses
-    /// become IOVAs, bounded by `dma_mask` (Linux `dma_map_sg` under
-    /// `*dev->dma_mask`). Identity / disabled IOMMU modes need no mapping;
-    /// drivers should go through `DmaDevice::map_sg`, which supplies the
-    /// device's domain, mask and PCI-ness and refuses a domain-less
-    /// device in per-domain mode.
-    pub fn map_into_masked(
+    /// Map every frame into `domain` so the device addresses become
+    /// IOVAs, bounded by `dma_mask`, with only `dir`'s permissions
+    /// (Linux `dma_map_sg(dev, sg, n, dir)` under `*dev->dma_mask`:
+    /// `DMA_TO_DEVICE` maps `IOMMU_READ`, `DMA_FROM_DEVICE`
+    /// `IOMMU_WRITE`). Identity / disabled IOMMU modes need no
+    /// mapping; drivers should go through `DmaDevice::map_sg_dir`,
+    /// which supplies the device's domain, mask and PCI-ness and
+    /// refuses a domain-less device in per-domain mode.
+    pub fn map_into_masked_dir(
         &mut self,
         domain: &Arc<iommu::IommuDomain>,
         dma_mask: u64,
         pci: bool,
+        dir: crate::DmaDirection,
     ) -> Result<(), IoError> {
         if self.iommu.is_some() {
             return Err(IoError::DomainMismatch);
         }
         let mut iovas = Vec::with_capacity(self.pages.len());
         for p in &self.pages {
-            match domain.map_below(
-                p.raw(),
-                PAGE_SIZE,
-                iommu::IommuPerms::READ_WRITE,
-                dma_mask,
-                pci,
-            ) {
+            match domain.map_below(p.raw(), PAGE_SIZE, dir.perms(), dma_mask, pci) {
                 Ok(iova) => iovas.push(iova),
                 Err(e) => {
                     // Retain the partial mapping so teardown can retain the
@@ -243,6 +240,19 @@ impl PageList {
         }
         self.iommu = Some(Box::new((Arc::clone(domain), iovas)));
         Ok(())
+    }
+
+    /// [`Self::map_into_masked_dir`] bidirectional (read/write):
+    /// for payloads the device genuinely both reads and writes
+    /// (GPU buffers, network UMEM), not as a default for
+    /// one-direction transfers.
+    pub fn map_into_masked(
+        &mut self,
+        domain: &Arc<iommu::IommuDomain>,
+        dma_mask: u64,
+        pci: bool,
+    ) -> Result<(), IoError> {
+        self.map_into_masked_dir(domain, dma_mask, pci, crate::DmaDirection::Bidirectional)
     }
 
     /// [`Self::map_into_masked`] with no mask bound.
