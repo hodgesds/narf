@@ -403,10 +403,9 @@ pub(crate) struct DadProbe {
 
 const SECOND_NS: u64 = 1_000_000_000;
 
-/// RETRANS_TIME of the device: how long an answer to a probe may take
-/// (`addrconf_dad_work`: HZ/100 or more).
+/// How long an answer to a probe may take (`addrconf_dad_work`).
 fn dad_wait_ns(net_ns_id: u64, iface: &str) -> u64 {
-    u64::from(super::conf::get(net_ns_id, iface).retrans_ms.max(10)) * 1_000_000
+    super::ndp::retrans_ns(net_ns_id, iface)
 }
 
 pub(super) static ADDRS: PerNet<TcbVec<NamespacedAddr>> = PerNet::new(TcbVec::new());

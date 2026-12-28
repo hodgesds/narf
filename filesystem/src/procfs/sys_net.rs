@@ -98,6 +98,7 @@
 extern crate alloc;
 
 mod conf6;
+mod neigh6;
 mod net6;
 
 use alloc::format;
@@ -523,7 +524,9 @@ fn callers_net() -> u64 {
 fn has_devices(dir: &[&str]) -> bool {
     matches!(
         dir,
-        ["net", "bonding" | "vlan" | "dev_snmp6"] | ["sys", "net", "ipv4" | "ipv6", "conf"]
+        ["net", "bonding" | "vlan" | "dev_snmp6"]
+            | ["sys", "net", "ipv4" | "ipv6", "conf"]
+            | ["sys", "net", "ipv6", "neigh"]
     )
 }
 
@@ -553,12 +556,12 @@ pub(super) fn shown_in(dir: &[&str], name: alloc::string::String) -> alloc::stri
 /// Whether the caller's network namespace has what the registry has at `path`:
 /// of the directories `conf/<device>` those of its own devices, `all`, `default`
 /// and `lo` (`__devinet_sysctl_register` in the `net->sysctls` of the device), and not all
-/// of `net.ipv6` ([`net6::is_here`]).
+/// of `net.ipv6` ([`net6::is_here`], [`neigh6::is_here`]).
 pub(super) fn is_here(path: &[&str]) -> bool {
-    if let ["sys", "net", "ipv6", rest @ ..] = path {
-        if !net6::is_here(rest) {
-            return false;
-        }
+    match path {
+        ["sys", "net", "ipv6", "neigh", rest @ ..] => return neigh6::is_here(rest),
+        ["sys", "net", "ipv6", rest @ ..] if !net6::is_here(rest) => return false,
+        _ => {}
     }
     let ["sys", "net", "ipv4" | "ipv6", "conf", device, ..] = path else {
         return true;
@@ -1151,6 +1154,7 @@ pub fn register_all() {
     // ── net.ipv6 (conf/all/* + global) ──────────────────────────────────
 
     conf6::register(None);
+    neigh6::register(None);
     register_sysctl(SysctlEntry {
         path: "net/core/devconf_inherit_init_net",
         read: || read_atomic(&narf_lib::sysctl::core::DEVCONF_INHERIT_INIT_NET),
@@ -1725,6 +1729,7 @@ pub fn dev_conf_event(iface: &str, present: bool) {
     for family in ["ipv4", "ipv6"] {
         super::unregister_proc(&alloc::format!("sys/net/{family}/conf/{iface}"));
     }
+    super::unregister_proc(&neigh6::dir(Some(iface)));
     narf_lib::sysctl::ipv4::forget_device_conf(iface);
     narf_lib::sysctl::ipv6::forget_device_conf(iface);
 }
@@ -1738,6 +1743,7 @@ pub fn register_dev_conf(iface: &str) {
     let net_ns_id = device_net(iface).unwrap_or(0);
     narf_lib::sysctl::ipv6::init_device_conf(net_ns_id, iface, 1500);
     conf6::register(Some(iface));
+    neigh6::register(Some(iface));
     super::net::dev_snmp6_event(iface, true);
     for key in DevKey::ALL {
         super::register_proc(

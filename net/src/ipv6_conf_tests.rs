@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::sysctl::ipv6::{self as sysctl, Key, Target};
+use narf_lib::sysctl::neigh6::{self, Var};
 use narf_scheduler::narf_time::monotonic_ns;
 
 use crate::iface::{
@@ -917,8 +918,10 @@ fn advertisements_are_told_of() -> TestResult {
         if hear(IFINFO, 0xc0, (60_000, 5), &[]).len() != 1 {
             return Err("the times of neighbours are not told of");
         }
-        let state = conf::get(0, name);
-        if (state.reachable_ms, state.retrans_ms) != (60_000, 10) {
+        let time = |var| neigh6::get(0, name, var);
+        if (time(Var::BaseReachableTime), time(Var::RetransTime)) != (60_000, 10)
+            || time(Var::GcStaleTime) != 180_000
+        {
             return Err("the times of neighbours are not those that were advertised");
         }
         let told_of = hear(PREFIX, 0, (0, 0), &prefix);

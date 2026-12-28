@@ -9,6 +9,7 @@
 use alloc::vec::Vec;
 
 use narf_lib::sysctl::ipv6 as sysctl;
+use narf_lib::sysctl::neigh6;
 
 use super::{
     enumerate_in, find_nla, frame_message, link_ops, multicast, push_rtattr, LinkInfo, AF_INET6,
@@ -46,8 +47,8 @@ fn fill_attrs(net_ns_id: u64, name: &str) -> Vec<u8> {
     for v in [
         65_535,
         (dev.tstamp_ns / 10_000_000) as u32,
-        dev.reachable_ms,
-        dev.retrans_ms,
+        crate::ipv6::ndp::reachable_ms(net_ns_id, name),
+        neigh6::count(net_ns_id, name, neigh6::Var::RetransTime),
     ] {
         times.extend_from_slice(&v.to_ne_bytes());
     }

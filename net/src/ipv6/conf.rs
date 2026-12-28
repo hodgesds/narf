@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_lib::sysctl::ipv6::{self as sysctl, Key, Target};
+use narf_lib::sysctl::neigh6::{self, Var};
 use narf_lib::tcb_arena::TcbString;
 use narf_scheduler::narf_time::monotonic_ns;
 
@@ -51,9 +52,6 @@ pub(crate) struct Idev {
     pub(crate) ra_mtu: u32,
     /// When the state last changed (`idev->tstamp`).
     pub(crate) tstamp_ns: u64,
-    /// `NEIGH_VAR(idev->nd_parms, BASE_REACHABLE_TIME)` and `RETRANS_TIME`.
-    pub(crate) reachable_ms: u32,
-    pub(crate) retrans_ms: u32,
     /// How much earlier than `temp_prefered_lft` says its temporary addresses are
     /// deprecated (`desync_factor`), `u32::MAX` until it makes the first.
     pub(crate) desync_s: u32,
@@ -74,8 +72,6 @@ impl Default for Idev {
             token: [0; 16],
             ra_mtu: 0,
             tstamp_ns: 0,
-            reachable_ms: 30_000,
-            retrans_ms: 1000,
             desync_s: u32::MAX,
             rs_probes: 0,
             rs_interval_ns: 0,
@@ -148,19 +144,32 @@ pub(super) fn set_neighbour_times(
     reachable_ms: u32,
     retrans_ms: u32,
 ) -> bool {
-    let reachable_ms = (reachable_ms != 0).then(|| reachable_ms.max(100));
-    let retrans_ms = (retrans_ms != 0).then(|| retrans_ms.max(10));
-    let known = get(net_ns_id, name).reachable_ms;
-    let reachable_ms = reachable_ms.filter(|ms| *ms != known);
-    if reachable_ms.is_none() && retrans_ms.is_none() {
-        return false;
+    let ms = |ms: u32, least: i32| {
+        let said = i32::try_from(ms).unwrap_or(i32::MAX);
+        (said != 0).then(|| said.max(least))
+    };
+    let known = neigh6::get(net_ns_id, name, Var::BaseReachableTime);
+    let reachable_ms = ms(reachable_ms, 100).filter(|ms| *ms != known);
+    let retrans_ms = ms(retrans_ms, 10);
+    if let Some(ms) = retrans_ms {
+        neigh6::set(net_ns_id, name, Var::RetransTime, ms);
     }
-    with(net_ns_id, name, |state| {
-        state.reachable_ms = reachable_ms.unwrap_or(known);
-        state.retrans_ms = retrans_ms.unwrap_or(state.retrans_ms);
-        state.tstamp_ns = monotonic_ns();
-    });
-    true
+    if let Some(ms) = reachable_ms {
+        neigh6::set(net_ns_id, name, Var::BaseReachableTime, ms);
+        neigh6::set(net_ns_id, name, Var::GcStaleTime, ms.saturating_mul(3));
+    }
+    let changed = reachable_ms.is_some() || retrans_ms.is_some();
+    if changed {
+        with(net_ns_id, name, |state| state.tstamp_ns = monotonic_ns());
+    }
+    changed
+}
+
+/// `ndisc_ifinfo_sysctl_change`: a file has changed the times of the neighbours of the
+/// device `name`.
+fn neighbour_times_changed(net_ns_id: u64, name: &str) {
+    with(net_ns_id, name, |state| state.tstamp_ns = monotonic_ns());
+    inet6_link::notify(net_ns_id, name);
 }
 
 /// `ipv6_create_tempaddr`: `desync_factor`, a random time below `max_desync_factor` and
@@ -273,6 +282,7 @@ pub(crate) fn remove_namespace(net_ns_id: u64) {
 pub fn init() {
     sysctl::install_writer(write);
     narf_lib::sysctl::ipv6_net::install_flusher(super::dst_gc::flush);
+    neigh6::install_notifier(neighbour_times_changed);
     let _ = nn::register_netdevice_notifier(&NOTIFIER);
 }
 

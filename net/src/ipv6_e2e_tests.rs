@@ -949,8 +949,9 @@ fn smoke_v6_neigh_reachable_to_stale() -> TestResult {
         deadline_ns: 1, // past
     });
 
-    // Fast-forward time: now_ns = 2 (past the deadline).
-    ndp::age_tick(2);
+    // Fast-forward time: past the deadline, and past DELAY_PROBE_TIME since the
+    // neighbour was entered, which counts as a use.
+    ndp::age_tick(narf_scheduler::narf_time::monotonic_ns() + 6_000_000_000);
 
     let neigh_list = ndp::neigh_list();
     let entry = match neigh_list

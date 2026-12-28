@@ -151,6 +151,8 @@ mod ipv6_devconf_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod ipv6_limits_tests;
 #[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_neigh_tests;
+#[cfg(any(test, feature = "kernel-test"))]
 mod ipv6_net_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod ipv6_route_tests;

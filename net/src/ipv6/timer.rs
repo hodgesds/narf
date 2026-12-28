@@ -16,7 +16,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use narf_lib::sysctl::ipv6_net as sysctl;
+use narf_lib::sysctl::{ipv6_net as sysctl, neigh6};
 use narf_scheduler::narf_time::{monotonic_ns, timer::ns_to_jiffies};
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
 
@@ -28,10 +28,13 @@ const LONGEST_NS: u64 = 3_600 * 1_000_000_000;
 
 /// How often idle neighbours and expired routes are collected: every
 /// `net.ipv6.route.gc_interval` of the namespace that wants it most often, and at least
-/// every `nd_tbl.gc_interval`, 30 seconds.
+/// every half `net.ipv6.neigh.default.base_reachable_time`, which is 15 seconds.
 fn gc_interval_ns() -> u64 {
     // `round_jiffies`: whole seconds.
-    let seconds = sysctl::least(sysctl::NetKey::RouteGcInterval).clamp(1, 30);
+    let half = neigh6::default_value(neigh6::Var::BaseReachableTime) / 2000;
+    let seconds = sysctl::least(sysctl::NetKey::RouteGcInterval)
+        .min(i64::from(half))
+        .clamp(1, 30);
     u64::try_from(seconds).unwrap_or(1) * TICK_NS
 }
 

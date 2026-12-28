@@ -890,6 +890,23 @@ fn build_newneigh(neigh: &NeighInfo<'_>, seq: u32, pid: u32) -> Vec<u8> {
     frame_message(RTM_NEWNEIGH, NLM_F_MULTI, seq, pid, &body)
 }
 
+/// `neigh_app_ns`: the programs that enter neighbours are asked for the address of the
+/// IPv6 neighbour `ip` on `iface`.
+pub(crate) fn ask_programs6(net_ns_id: u64, iface: &str, ip: &[u8; 16]) {
+    let Some(ifindex) = ifindex_for_name_in(net_ns_id, iface) else {
+        return;
+    };
+    // `struct ndmsg`.
+    let mut body = alloc::vec![AF_INET6, 0, 0, 0];
+    body.extend_from_slice(&ifindex.to_ne_bytes());
+    body.extend_from_slice(&NUD_INCOMPLETE.to_ne_bytes());
+    body.extend_from_slice(&[0, 0]);
+    push_rtattr(&mut body, NDA_DST, ip);
+    let message = frame_message(RTM_GETNEIGH, NLM_F_REQUEST, 0, 0, &body);
+    // `RTNLGRP_NEIGH`.
+    multicast(net_ns_id, 1 << (3 - 1), &message);
+}
+
 fn build_qdisc_msg(
     ifindex: u32,
     handle: u32,

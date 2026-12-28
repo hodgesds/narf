@@ -37,6 +37,7 @@ use narf_lib::tcb_arena::TcbDeque;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::sysctl::ipv6::{device_in, Key};
 use narf_lib::sysctl::ipv6_net::{self as net6, NetKey};
+use narf_lib::sysctl::neigh6;
 
 use crate::arp_cache::{NeighCont, PendingTable};
 use crate::ipv6::mib::{self, Icmp6, Ip6, Udp6};
@@ -783,7 +784,8 @@ static PENDING6: IrqSafeSpinLock<PendingTable<[u8; 16], Pending6>> =
 /// starts its resolution next (`__neigh_event_send`).
 fn queue_pending6(net_ns_id: u64, iface: &str, neighbor: [u8; 16], len: usize, packet: Pending6) {
     let key = (net_ns_id, String::from(iface), neighbor);
-    let (dropped, overflowed) = PENDING6.lock().push(key, len, packet);
+    let most = neigh6::count(net_ns_id, iface, neigh6::Var::UnresQlenBytes) as usize;
+    let (dropped, overflowed) = PENDING6.lock().push_within(most, key, len, packet);
     drop(dropped);
     if let Some((ns, name, ip)) = overflowed {
         ndp::neigh_forget_incomplete_in(ns, &name, &ip);
@@ -1561,6 +1563,12 @@ pub(crate) fn start_neighbor_resolution(
                 let _ = send_ns_in(net_ns_id, iface_name, source, target);
             }
         }
+        ndp::Resolution::AskPrograms => {
+            crate::netlink_route::ask_programs6(net_ns_id, iface_name, &target);
+        }
+        ndp::Resolution::Refused => {
+            drop_pending6(net_ns_id, String::from(iface_name), target);
+        }
         // It answered since the caller looked: send what was queued.
         ndp::Resolution::Known(mac) => neighbor_resolved(net_ns_id, iface_name, target, mac),
         ndp::Resolution::UnderWay => {}
@@ -1568,8 +1576,12 @@ pub(crate) fn start_neighbor_resolution(
 }
 
 /// `ndisc_solicit`: send the solicitation a neighbour is due, to its known
-/// address or to its solicited-node group.
+/// address or to its solicited-node group, or ask programs for it.
 pub(crate) fn send_neigh_probe(probe: &ndp::NeighProbe) {
+    if probe.programs {
+        crate::netlink_route::ask_programs6(probe.net_ns_id, &probe.iface, &probe.target);
+        return;
+    }
     let Some(source) =
         crate::ipv6::addrs::pick_source_in(probe.net_ns_id, &probe.iface, &probe.target)
     else {

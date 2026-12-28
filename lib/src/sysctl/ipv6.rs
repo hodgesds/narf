@@ -228,9 +228,9 @@ const LINUX_ALL: Conf = {
 
 /// What the settings of a namespace and of its `lo` take, for its maker to be charged.
 pub const NAMESPACE_MEMORY: usize =
-    size_of::<NetConf>() + size_of::<DevConf>() + super::ipv6_net::NAMESPACE_MEMORY;
+    size_of::<NetConf>() + DEVICE_MEMORY + super::ipv6_net::NAMESPACE_MEMORY;
 /// The same for a device.
-pub const DEVICE_MEMORY: usize = size_of::<DevConf>();
+pub const DEVICE_MEMORY: usize = size_of::<DevConf>() + super::neigh6::DEVICE_MEMORY;
 
 /// `net->ipv6.devconf_all`, `net->ipv6.devconf_dflt`.
 #[derive(Clone, Copy, Debug)]
@@ -308,7 +308,7 @@ static STATE: SharedRegistryLock<State> = SharedRegistryLock::new(State {
 });
 
 /// Every namespace has a device `lo`; those of the others go by another key here.
-fn key_of(net_ns_id: u64, iface: &str) -> Cow<'_, str> {
+pub(super) fn key_of(net_ns_id: u64, iface: &str) -> Cow<'_, str> {
     if net_ns_id != 0 && iface == "lo" {
         alloc::format!("lo::{net_ns_id}").into()
     } else {
@@ -446,6 +446,7 @@ pub fn set_device_in(net_ns_id: u64, iface: &str, key: Key, v: i32) -> i32 {
 pub fn init_device_conf(net_ns_id: u64, iface: &str, mtu: u32) {
     let mtu = i32::try_from(mtu).unwrap_or(i32::MAX);
     note(Key::Mtu, mtu);
+    super::neigh6::device_came(net_ns_id, iface);
     let mut state = STATE.lock();
     if state.devices.contains_key(&*key_of(net_ns_id, iface)) {
         return;
@@ -463,6 +464,7 @@ pub fn has_device(net_ns_id: u64, iface: &str) -> bool {
 
 /// Drop `iface`'s values when it goes away.
 pub fn forget_device_conf(iface: &str) {
+    super::neigh6::device_went(iface);
     STATE.lock().devices.remove(iface);
 }
 
@@ -471,6 +473,7 @@ pub fn forget_device_conf(iface: &str) {
 /// device `lo`.
 pub fn init_namespace(net_ns_id: u64, creator: u64) {
     super::ipv6_net::init_namespace(net_ns_id);
+    super::neigh6::device_came(net_ns_id, "lo");
     let from = match super::core::DEVCONF_INHERIT_INIT_NET.load(Ordering::Relaxed) {
         1 => Some(0),
         3 => Some(creator),
@@ -492,6 +495,7 @@ pub fn init_namespace(net_ns_id: u64, creator: u64) {
 /// Namespace `net_ns_id` ended.
 pub fn remove_namespace(net_ns_id: u64) {
     super::ipv6_net::remove_namespace(net_ns_id);
+    super::neigh6::device_went(&key_of(net_ns_id, "lo"));
     let mut state = STATE.lock();
     state.nets.remove(&net_ns_id);
     state.devices.remove(&*key_of(net_ns_id, "lo"));
