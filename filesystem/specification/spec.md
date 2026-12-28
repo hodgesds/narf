@@ -2972,6 +2972,15 @@ both, private, or unbindable; a clone of it is what `clone_mnt` gives a copy.
 `change_propagation_at(path, type, recursive)` is `do_change_type`, `false`
 where nothing is mounted. `share_group(from, to)` is `do_set_group`.
 
+What attaches, moves, detaches or copies mounts, or changes their propagation,
+holds one lock for all mount tables (`propagation::topology`, Linux
+`namespace_sem`) and then that of a table, and mountinfo that of its table. Both
+sleep, so their callers may not hold a spinlock: a namespace can have
+`fs.mount-max` mounts, 100000 by default, and the work lists are as long.
+Everything else (path resolution, a walk's mount crossings, `flags_at`, `list`)
+reads the routing snapshot, which each of those changes publishes once, and
+waits for nobody.
+
 - Attaching a tree on a shared mount makes each of its mounts shared and puts
   a copy at the same place in every mount that receives from that one: a peer
   in peers, a slave in slaves, a slave with a group of its own in shared
