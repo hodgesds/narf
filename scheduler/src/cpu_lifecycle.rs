@@ -171,6 +171,7 @@ pub fn cpu_take_offline(
             policy::notify_cpu_state(cpu, CpuState::Active, None);
             return Err(HotPlugError::Busy);
         }
+        narf_lib::sync::service_masked_spin();
         core::hint::spin_loop();
     }
     if crate::cpu_running_task(cpu) || !crate::drain_cpu_queue(cpu) {
@@ -232,6 +233,7 @@ pub fn cpu_park(
             crate::resched_remote(id);
             return Err(HotPlugError::Busy);
         }
+        narf_lib::sync::service_masked_spin();
         core::hint::spin_loop();
     }
     Ok(())

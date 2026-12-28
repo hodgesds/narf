@@ -370,6 +370,7 @@ impl PhaseRun {
     fn wait_until(&self, done: impl Fn() -> bool) {
         while !done() {
             if !self.help_once() {
+                narf_lib::sync::service_masked_spin();
                 core::hint::spin_loop();
             }
         }

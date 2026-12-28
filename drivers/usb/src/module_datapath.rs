@@ -52,6 +52,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use narf_bus::driver_match::module_upcall_turn;
 use narf_bus::module_usb::{self, Completion, Datapath};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use crate::device::{BulkToken, USBDevice, UsbError};
 use crate::serial::devfs_bridge;
@@ -169,7 +170,7 @@ struct ModulePort {
 }
 
 static CONTEXTS: IrqSafeSpinLock<Vec<Context>> = IrqSafeSpinLock::new(Vec::new());
-static PORTS: IrqSafeSpinLock<Vec<ModulePort>> = IrqSafeSpinLock::new(Vec::new());
+static PORTS: IrqSafeSpinLock<TcbVec<ModulePort>> = IrqSafeSpinLock::new(TcbVec::new());
 static NEXT_URB: AtomicU64 = AtomicU64::new(1);
 
 fn next_urb_id() -> Result<u64, i32> {

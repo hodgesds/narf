@@ -8159,6 +8159,8 @@ fn lock_unless_resetting<'a, T>(
         if resetting.load(Ordering::Acquire) {
             return None;
         }
+        // `try_lock` answers nobody by itself.
+        narf_lib::sync::service_masked_spin();
         core::hint::spin_loop();
     }
 }

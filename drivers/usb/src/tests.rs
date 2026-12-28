@@ -2945,6 +2945,75 @@ kernel_test_in!(
     smoke_usb_class_registry_module_matches
 );
 
+/// Modules of different protection domains register their id tables one after
+/// the other, as Wi-Fi and serial adapters do at boot. Each registration reads
+/// what the ones before it left, and may move it to a larger buffer.
+fn smoke_usb_class_registry_module_matches_of_two_domains() -> TestResult {
+    use crate::class_registry::{module_candidates, module_match_count};
+    use narf_bus::module_usb::{
+        register_module_usb_driver, unregister_module_usb_drivers, ModuleUsbMatch,
+        MATCH_VENDOR_PRODUCT,
+    };
+    use narf_lib::id::DomainId;
+    use narf_memory::slab::domain;
+    use narf_scheduler::domain_scope::BuiltinDomainScope;
+    const OWNERS: [(u64, DomainId, u16); 2] = [
+        (0x5A5A_0003, DomainId::DRIVER_0, 0x0100),
+        (0x5A5A_0004, DomainId::DRIVER_3, 0x0200),
+    ];
+    const IDS: u16 = 12;
+
+    crate::class_registry::install_module_host();
+    let base = module_match_count();
+    domain::mark_domains_ready();
+    let enabled = domain::enabled();
+    domain::set_enabled(true);
+    let mut refused = false;
+    for (owner, of, first) in OWNERS {
+        let _module = BuiltinDomainScope::enter(of);
+        for id in first..first + IDS {
+            let Ok(ids) = ModuleUsbMatch::from_flags(MATCH_VENDOR_PRODUCT, 0xFFFC, id, 0, 0, 0)
+            else {
+                refused = true;
+                continue;
+            };
+            // SAFETY: the probe is a function of this kernel.
+            let rc = unsafe {
+                register_module_usb_driver(
+                    owner,
+                    "smoke-usb-domains",
+                    ids,
+                    module_usb_smoke_probe as usize,
+                )
+            };
+            refused |= rc != 0;
+        }
+    }
+    let count = module_match_count();
+    let first = module_candidates(0xFFFC, 0x0100, &[]);
+    let last = module_candidates(0xFFFC, 0x0200 + IDS - 1, &[]);
+    for (owner, ..) in OWNERS {
+        unregister_module_usb_drivers(owner);
+    }
+    domain::set_enabled(enabled);
+
+    if refused || count != base + 2 * usize::from(IDS) {
+        return TestResult::Fail("two modules' id tables were not registered whole");
+    }
+    if first.len() != 1 || first[0].0 != OWNERS[0].0 || last.len() != 1 || last[0].0 != OWNERS[1].0
+    {
+        return TestResult::Fail("a module's match was lost beside another domain's");
+    }
+    if module_match_count() != base {
+        return TestResult::Fail("module unload left matches behind");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/class-registry",
+    smoke_usb_class_registry_module_matches_of_two_domains
+);
+
 // ── drivers/usb/class-registry unbind dispatch ────────────────────
 //
 // The disconnect lifecycle (attach::detach_slot) reaches registered

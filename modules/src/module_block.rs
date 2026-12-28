@@ -450,6 +450,7 @@ impl ModuleDisk {
                 .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
                 .is_err()
             {
+                narf_lib::sync::service_masked_spin();
                 core::hint::spin_loop();
             }
             let alive = disk.alive.load(Ordering::Acquire);
@@ -468,6 +469,7 @@ impl ModuleDisk {
                     if deadline.expired() {
                         return Err(BlockIoError::DriverError);
                     }
+                    narf_lib::sync::service_masked_spin();
                     core::hint::spin_loop();
                 }
             }
