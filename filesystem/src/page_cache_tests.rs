@@ -46,6 +46,52 @@ fn reset_globals() {
     set_free_pages_hook(None);
 }
 
+/// Reclaim for a node takes the pages of that node and no others, and the counters
+/// say on which node a page lies.
+#[cfg(feature = "kernel-test")]
+fn smoke_page_cache_reclaim_keeps_to_its_node() -> TestResult {
+    use crate::writeback::{node_page_state_on, NodeStat};
+
+    // No test machine has as many nodes.
+    const FAR: usize = narf_memory::FRAME_MAX_NUMA_NODES - 1;
+    reset_globals();
+    let count = || node_page_state_on(Some(FAR), NodeStat::FilePages);
+    let before = count();
+    let cache = PageCache::with_capacity(0);
+    for i in 0..8 {
+        let node = if i % 2 == 0 { 0 } else { FAR as u8 };
+        cache.__insert_folio_for_test(key(i), clean_folio(i as u8).__on_node(node));
+    }
+    let here = |odd: u64| {
+        (0..8)
+            .filter(|page| page % 2 == odd && cache.lookup_folio(key(*page)).is_some())
+            .count()
+    };
+    if count() != before + 4 {
+        return TestResult::Fail("the pages of a node were not counted there");
+    }
+    if cache.shrink_on(Some(FAR), 3) != 3 || here(0) != 4 || here(1) != 1 {
+        return TestResult::Fail("reclaim for a node did not take three of its pages");
+    }
+    if cache.shrink_on(Some(FAR), 8) != 1 || here(0) != 4 || count() != before {
+        return TestResult::Fail("reclaim for a node went on to another one");
+    }
+    if cache.shrink_on(Some(FAR), 8) != 0 {
+        return TestResult::Fail("reclaim found pages on an empty node");
+    }
+    // A page that comes back elsewhere is found on its new node alone.
+    cache.__insert_folio_for_test(key(0), clean_folio(9).__on_node(FAR as u8));
+    if cache.shrink_on(Some(FAR), 8) != 1 || cache.shrink(8) != 3 || !cache.is_empty() {
+        return TestResult::Fail("a page that changed its node was lost");
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!(
+    "filesystem/page_cache",
+    smoke_page_cache_reclaim_keeps_to_its_node
+);
+
 /// Inserting past the hard ceiling evicts a cold clean page, keeping
 /// the resident set bounded.
 fn smoke_page_cache_hard_cap_evicts_clean() -> TestResult {

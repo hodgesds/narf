@@ -38,6 +38,7 @@ pub mod bpf_text;
 pub mod buddy;
 #[cfg(feature = "cgroup")]
 pub mod cgroup_charge;
+pub mod commit;
 pub mod compress;
 pub mod compressed_ramdisk;
 pub mod context;
@@ -61,6 +62,7 @@ pub mod ksm;
 pub mod kstack;
 #[cfg(target_arch = "x86_64")]
 pub mod kvm_pv;
+mod leaf_lock;
 pub mod memcg;
 pub mod mempolicy;
 pub mod memtype;

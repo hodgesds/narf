@@ -38,6 +38,7 @@ pub mod wait;
 pub mod wake;
 
 mod affinity_tests;
+mod alloc_smp_tests;
 mod console_lines_tests;
 mod gic_dt_tests;
 mod gic_spi_tests;
