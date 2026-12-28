@@ -2627,7 +2627,6 @@ fn install_cookie_child(
 ) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
     child.irs = hdr.sequence.wrapping_sub(1);
     child.rcv_nxt = hdr.sequence;
-    child.first_window_advertised();
     // The SYN-ACK is sent and not outstanding: the ACK in hand covers it.
     child.snd_nxt = child.iss.wrapping_add(1);
     child.snd_wnd = u32::from(hdr.window) << opts.peer_wscale;
@@ -2635,6 +2634,9 @@ fn install_cookie_child(
         our_mss: child.opts.our_mss,
         ..opts
     };
+    // The window of the SYN-ACK.
+    dst::begin(&mut child);
+    child.first_window_advertised();
     child.cong.set_mss(u32::from(child.opts.peer_mss));
     // The lookup and the insertion are one step, as for an active open.
     let _bind = CONNECT_BIND_LOCK.lock();
@@ -5794,7 +5796,10 @@ fn emit_syn(arc: &Arc<IrqSafeSpinLock<Tcb>>, ack_too: bool, our_ts: u32) -> bool
     };
     let (our_iss, ack, mut mss, our_wscale, peer_tsval, policy) = {
         let mut t = arc.lock();
-        dst::begin(&mut t);
+        // A listener's child has done so with the SYN that it answers.
+        if !ack_too || t.total_retrans != 0 {
+            dst::begin(&mut t);
+        }
         (
             t.iss,
             t.rcv_nxt,
@@ -5823,7 +5828,7 @@ fn emit_syn(arc: &Arc<IrqSafeSpinLock<Tcb>>, ack_too: bool, our_ts: u32) -> bool
     // real Linux host over tap; SLIRP regenerates timestamps so it masked this)
     // reject the SYN-ACK and RST the handshake.
     let opts = encode_syn_options(mss, our_wscale, our_ts, peer_tsval, policy);
-    let window = window::syn_field(&arc.lock());
+    let window = window::syn_field(&arc.lock(), ack_too);
     let frame = build_tcb_frame(
         &iface,
         &arc.lock(),
@@ -8054,11 +8059,12 @@ fn take_syn(
     let mut child = make();
     child.irs = hdr.sequence;
     child.rcv_nxt = hdr.sequence.wrapping_add(1);
-    // The handshake advertises the first window at this rcv_nxt.
-    child.first_window_advertised();
     // The window of a SYN is never scaled (RFC 7323 §2.2).
     child.snd_wnd = u32::from(hdr.window);
     take_syn_options(&mut child, parsed);
+    // The handshake advertises the first window at this rcv_nxt.
+    dst::begin(&mut child);
+    child.first_window_advertised();
     if let SynAdmission::Queue(parent_listener) = admission {
         child.parent_listener = Some(parent_listener);
         child.in_syn_queue = true;

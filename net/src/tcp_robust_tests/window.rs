@@ -8,6 +8,7 @@
 use narf_lib::sysctl::tcp as sysctls;
 
 use super::*;
+use crate::route::metrics::{Metric, Metrics};
 use crate::tcp::core::{ConnectOptions, Tcb, TCP_WINDOW_CLAMP};
 use crate::tcp::window::{configure, opened};
 
@@ -393,3 +394,90 @@ kernel_test_in!(
     "net/tcp/robust",
     smoke_handshake_offers_what_the_buffer_holds
 );
+
+/// `tcp_connect_init`, `tcp_openreq_init_rwin`: a route says how large the first window is
+/// (`RTAX_INITRWND`, in segments without the timestamps that the peer puts into them), and
+/// how large every window (`RTAX_WINDOW`), which the window scale goes by, unless the
+/// socket says that itself.
+fn smoke_route_bounds_the_window() -> TestResult {
+    on_connection("tcp-rob-rtwnd", |peer, _| {
+        let route_with = |metrics: &[(Metric, u32)]| {
+            let mut all = Metrics::default();
+            for (metric, value) in metrics {
+                all.set(*metric, *value);
+            }
+            let route = route::Route {
+                net_ns_id: 0,
+                dst: route::Ipv4Net {
+                    addr: crate::ipv4::Ipv4Addr(peer),
+                    prefix_len: 32,
+                },
+                gateway: None,
+                iface: "tcp-rob-rtwnd".into(),
+                src_hint: None,
+                metric: 0,
+                scope: route::Scope::Link,
+                table: route::TABLE_MAIN,
+                protocol: 4,
+            };
+            let alias = route::FibAlias {
+                metrics: all.into(),
+                ..route.into()
+            };
+            let flags = crate::netlink_route::NLM_F_CREATE | crate::netlink_route::NLM_F_REPLACE;
+            route::table_insert(alias, flags, true).map_err(|_| "setup: the route was refused")
+        };
+        let listener =
+            tcp_core::listen_on_in(0, [0; 4], 7_963, 4, 0).map_err(|()| "setup: listen failed")?;
+        // The window and the scale of the SYN-ACK or SYN that is sent.
+        let offered = || {
+            let frames = drain();
+            let frames = tcp_frames(&frames);
+            let frame = frames.first()?;
+            let window = u16::from_be_bytes([frame[TCP_OFF + 14], frame[TCP_OFF + 15]]);
+            let end = TCP_OFF + usize::from(frame[TCP_OFF + 12] >> 4) * 4;
+            let options = frame.get(TCP_OFF + 20..end)?;
+            Some((window, ParsedOptions::parse(options).wscale))
+        };
+        let knock = |port, options| {
+            let _ = drain();
+            inject(Seg {
+                options,
+                ..syn(LOCAL, 7_963, peer, port, 100)
+            });
+            offered()
+        };
+        let connect = |options| {
+            let _ = drain();
+            let id = tcp_core::connect_start_in(0, peer, 80, options).ok()?;
+            let clamp = __with_tcb(id, |t| t.window_clamp)?;
+            offered().map(|offered| (offered, clamp))
+        };
+        route_with(&[(Metric::InitRwnd, 3)])?;
+        let mut with_timestamps = vec![1, 3, 3, 7];
+        with_timestamps.extend(ts_option(5_000, 0));
+        check(
+            knock(81, Vec::new()) == Some((3 * 1_460, None))
+                && knock(82, with_timestamps.clone()) == Some((3 * 1_448, Some(10)))
+                && connect(ConnectOptions::default()) == Some(((3 * 1_460, Some(10)), 0)),
+            "RTAX_INITRWND does not bound the first window",
+        )?;
+        route_with(&[(Metric::Window, 100_000)])?;
+        check(
+            knock(83, with_timestamps) == Some((u16::MAX, Some(1)))
+                && connect(ConnectOptions::default()) == Some(((u16::MAX, Some(1)), 100_000)),
+            "RTAX_WINDOW is not the largest window of a connection",
+        )?;
+        let own = ConnectOptions {
+            window_clamp: 20_000,
+            ..Default::default()
+        };
+        check(
+            connect(own) == Some(((13 * 1_460, Some(0)), 20_000)),
+            "RTAX_WINDOW counts against TCP_WINDOW_CLAMP",
+        )?;
+        let _ = tcp_core::close(listener);
+        Ok(())
+    })
+}
+kernel_test_in!("net/tcp/robust", smoke_route_bounds_the_window);

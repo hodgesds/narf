@@ -26,9 +26,11 @@
 use super::congestion::{seq_leq, seq_lt};
 use super::core::Tcb;
 use super::delack::{self, rcv_mss};
+use super::dst;
 use super::mib::{self, Mib};
 use super::options::MIN_MSS;
 use super::sack::SackBlock;
+use super::state_machine::TcpState;
 
 /// `MAX_TCP_WINDOW`.
 const MAX_SIGNED_WINDOW: u32 = 32_767;
@@ -113,27 +115,64 @@ fn advmss(t: &Tcb) -> u32 {
     u32::from(t.opts.our_mss.max(MIN_MSS))
 }
 
-/// `tcp_select_initial_window`: the window of a SYN or a SYN-ACK, in whole segments. The
-/// field has room for 65535 of it.
+/// `tcp_connect_init`, `tcp_openreq_init_rwin`: the connection is about to offer its first
+/// window. A route may say the most that it offers (`RTAX_WINDOW`), if its socket does
+/// not, and the window scale is no more than it needs then.
+pub(super) fn begin(t: &mut Tcb) {
+    if t.window_clamp == 0 {
+        t.window_clamp = dst::most_window(t);
+    }
+    if t.state != TcpState::SynSent && !t.opts.wscale_active {
+        return;
+    }
+    let mut most = match t.window_clamp {
+        0 => u32::MAX,
+        clamp => clamp,
+    };
+    if t.rcv_space.locked {
+        // "Limit the window selection if the user enforce a smaller rx buffer."
+        most = most.min(allowed_space(t));
+    }
+    t.opts.our_wscale = t.ctl.window_scale_within(most);
+}
+
+/// `TCPOLEN_TSTAMP_ALIGNED`.
+const TIMESTAMPS_LEN: u32 = 12;
+
+/// `tcp_select_initial_window`: the window of a SYN or a SYN-ACK, in whole segments, and no
+/// more of them than the route says (`RTAX_INITRWND`). The field has room for 65535 bytes.
 fn initial(t: &Tcb) -> u32 {
     let own = match t.window_clamp {
         0 => u32::MAX,
         clamp => clamp,
     };
-    let (space, mss) = (allowed_space(t).min(own), advmss(t));
+    let space = allowed_space(t).min(own);
+    // The peer has timestamps in each segment if there are any in its SYN.
+    let mss = match t.state == TcpState::SynReceived && t.opts.timestamps_active {
+        true => advmss(t).saturating_sub(TIMESTAMPS_LEN).max(1),
+        false => advmss(t),
+    };
     let space = match space > mss {
         true => space / mss * mss,
         false => space,
     };
-    match t.ctl.workaround_signed_windows.is_on() {
+    let window = match t.ctl.workaround_signed_windows.is_on() {
         true => space.min(MAX_SIGNED_WINDOW),
         false => space,
+    };
+    match dst::init_rwnd(t) {
+        0 => window,
+        segments => window.min(segments.saturating_mul(mss)),
     }
 }
 
-/// The window field of a SYN or a SYN-ACK, which is never scaled.
-pub(super) fn syn_field(t: &Tcb) -> u16 {
-    initial(t).min(u32::from(u16::MAX)) as u16
+/// The window field of a SYN, or of a SYN-ACK if `answers`, which is never scaled.
+pub(super) fn syn_field(t: &Tcb, answers: bool) -> u16 {
+    let window = match answers {
+        true => t.rcv_wnd,
+        false => initial(t),
+    };
+    window.min(u32::from(u16::MAX)) as u16
 }
 
 /// The handshake offers the first window at this RCV.NXT, and the next ones grow from

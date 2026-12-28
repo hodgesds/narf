@@ -398,9 +398,16 @@ impl Tunables {
     /// The shift for the windows of a new connection (`tcp_select_initial_window`):
     /// enough for the largest that its buffer may give.
     pub fn window_scale(&self) -> u8 {
+        self.window_scale_within(u32::MAX)
+    }
+
+    /// [`Self::window_scale`] of a connection that never offers more than `most` bytes
+    /// (`window_clamp`).
+    pub fn window_scale_within(&self, most: u32) -> u8 {
         let rmem_max = i64::from(super::core::RMEM_MAX.load(Ordering::Relaxed));
         let first = self.rmem[1].get() / 2;
-        let space = first.max(self.rmem[2].get()).max(rmem_max).max(1);
+        let space = first.max(self.rmem[2].get()).max(rmem_max);
+        let space = space.min(i64::from(most)).max(1);
         // `TCP_MAX_WSCALE`.
         space.ilog2().saturating_sub(15).min(14) as u8
     }
@@ -628,6 +635,8 @@ mod tests {
         kt_assert_eq!(new.window_scale(), 7);
         new.rmem[1].set(i64::from(i32::MAX));
         kt_assert_eq!(new.window_scale(), 14);
+        kt_assert_eq!(new.window_scale_within(262_144), 3);
+        kt_assert_eq!(new.window_scale_within(1), 0);
         TestResult::Pass
     }
     kernel_test_in!("lib/sysctl/tcp", the_window_scale_covers_the_largest_buffer);

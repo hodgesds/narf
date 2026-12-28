@@ -16,6 +16,7 @@ use crate::route::{Flow4, RouteBy, SocketFlow};
 
 use super::core::{lookup_tcb, Tcb};
 use super::tunables;
+use super::window;
 
 /// `TCP_INIT_CWND`.
 const INIT_CWND: u32 = 10;
@@ -113,6 +114,7 @@ pub(super) fn begin(t: &mut Tcb) {
     t.opts.our_mss = u32::from(t.opts.our_mss).min(announced) as u16;
     if t.total_retrans == 0 {
         take_congestion_control(t);
+        window::begin(t);
     }
 }
 
@@ -132,6 +134,16 @@ pub(super) fn init_cwnd(t: &Tcb) -> u32 {
         0 => INIT_CWND,
         segments => segments,
     }
+}
+
+/// `RTAX_WINDOW`: the most that is offered to a peer behind the route, 0 for no limit.
+pub(super) fn most_window(t: &Tcb) -> u32 {
+    t.dst.metric(Metric::Window)
+}
+
+/// `RTAX_INITRWND`: how many segments the first window is for at most, 0 for no limit.
+pub(super) fn init_rwnd(t: &Tcb) -> u32 {
+    t.dst.metric(Metric::InitRwnd)
 }
 
 /// `tcp_in_quickack_mode`: the route wants every segment acknowledged at once.

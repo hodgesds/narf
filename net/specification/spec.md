@@ -1566,7 +1566,9 @@ and dumps and RTM_GETROUTE show them. RTM_DELROUTE of an IPv4 route compares the
 that it names (`fib_metrics_match`), and two IPv4 routes that differ in them are two
 routes (`fib_find_info`). `tcp::dst` gives them to the connections that take the
 route: `RTAX_ADVMSS` and `RTAX_MTU` bound the segments, `RTAX_INITCWND` is the first
-window, `RTAX_QUICKACK` has every segment acknowledged, a locked `RTAX_RTO_MIN` is the
+window that is sent and `RTAX_INITRWND` bounds the first one that is offered, both in
+segments, `RTAX_WINDOW` is the most that is ever offered unless `TCP_WINDOW_CLAMP` says
+it, `RTAX_QUICKACK` has every segment acknowledged, a locked `RTAX_RTO_MIN` is the
 shortest timeout, and `RTAX_CC_ALGO` is the congestion control, which a socket may
 change unless it is locked (`EPERM`).
 
@@ -3680,7 +3682,10 @@ that ACK closes the window. `TCPFromZeroWindowAdv`, `TCPToZeroWindowAdv` and
 what is left of it sends an ACK at once (`__tcp_cleanup_rbuf`), so a sender is not left
 waiting for its persist timer after userspace has drained a full buffer.
 A SYN and a SYN-ACK offer the whole segments that the buffer has room for, up to 65535
-bytes (`tcp_select_initial_window`); `net.ipv4.tcp_workaround_signed_windows` bounds them,
+bytes (`tcp_select_initial_window`), segments without timestamps if the peer has these in
+its SYN, and the window scale is enough for the largest buffer that the connection may
+get, or for `TCP_WINDOW_CLAMP`, `RTAX_WINDOW` or a set `SO_RCVBUF` if that is less.
+`net.ipv4.tcp_workaround_signed_windows` bounds them,
 and every window without a scale, to 32767. A connection that has opened never offers more
 than its buffer less a segment and less the part that `net.ipv4.tcp_app_win` keeps for what
 the application has not read (`tcp_init_buffer_space`), until its buffer grows with the
