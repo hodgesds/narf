@@ -174,7 +174,7 @@ fn smoke_gen12_cursor_raw_writer_handle_close_and_queued_move() -> TestResult {
     let (p, _, q, mut worker, cpu) = fixture(Gen12Platform::AlderLakeP);
     let (gem, handle) = make_gem();
     let object = gem.object(handle).unwrap();
-    let weak = Arc::downgrade(&object);
+    let weak = narf_lib::tcb_arena::TcbArc::downgrade(&object);
     let gate = Arc::new(Gate(AtomicBool::new(false)));
     object.import_fences(vec![gate.clone()], true);
     drop(object);

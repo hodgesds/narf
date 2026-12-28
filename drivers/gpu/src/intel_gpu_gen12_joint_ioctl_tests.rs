@@ -76,7 +76,7 @@ fn fixture(family: Gen12Platform) -> (MockPlatform, ModeState, queue::Queue, Wor
         q,
         worker,
         Cpu::new(),
-        Events::new(SharedRegistryLock::new(Default::default())),
+        Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default())),
     )
 }
 fn frame(mode: &ModeState, open: u64) -> Option<u32> {
@@ -93,7 +93,7 @@ fn weak(
     mode: &ModeState,
     fb: u32,
 ) -> narf_lib::tcb_arena::TcbWeak<crate::intel_gpu_gem::GemObject> {
-    Arc::downgrade(
+    narf_lib::tcb_arena::TcbArc::downgrade(
         &mode
             .lock()
             .framebuffer(fb)
@@ -546,7 +546,7 @@ fn smoke_gen12_joint_raw_cancel_master_handoff_retains_both_owners_until_fresh_c
         mode.lock().master_release(7);
         mode.lock().master_open(8);
         assert!(old.upgrade().is_some());
-        let replacement = Events::new(SharedRegistryLock::new(Default::default()));
+        let replacement = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
         let (done, _, _) = run(q.submit(8, observe(), geometry(), 1, &cpu, Some(&replacement)))
             .unwrap()
             .unwrap();

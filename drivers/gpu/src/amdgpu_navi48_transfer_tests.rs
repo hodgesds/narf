@@ -253,7 +253,7 @@ fn navi48_transfer_queued_copy_retains_stage_until_proven_retirement() -> TestRe
                 flags: 0,
                 upload: None,
             },
-            object.clone(),
+            Arc::new(object.clone()),
         )
         .unwrap();
     drop(mover);
@@ -581,8 +581,7 @@ fn navi48_lost_upload_keeps_actual_placement_and_gpu_ptes() -> TestResult {
         false,
     )
     .unwrap();
-    let syncobjs =
-        narf_lib::sync::SharedRegistryLock::new(crate::drm::syncobj::SyncObjTable::new());
+    let syncobjs = narf_lib::sync::IrqSafeSpinLock::new(crate::drm::syncobj::SyncObjTable::new());
     let bo_lists = crate::amdgpu_bo_list::BoListTable::new();
     let open = crate::amdgpu_cs::CsOpen {
         vm: &vm,
@@ -717,7 +716,9 @@ fn navi48_transfer_final_completion_releases_queue_source_before_commit() -> Tes
             unmapped: None,
         },
     );
-    let destination = Arc::new(crate::amdgpu_gem::cpu_mapping::destination(&object, true).unwrap());
+    let destination = narf_lib::tcb_arena::TcbArc::new(
+        crate::amdgpu_gem::cpu_mapping::destination(&object, true).unwrap(),
+    );
     let progress = Arc::new(AtomicU64::new(0));
     let seen = progress.clone();
     let clearer = VramClearer::new(Arc::new(move || Some(seen.load(Ordering::Acquire) as u32)));

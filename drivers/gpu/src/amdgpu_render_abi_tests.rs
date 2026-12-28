@@ -147,7 +147,7 @@ impl Submitter for Instant {
 fn submit_with_user_fence(card: u32, gem: &GemState, fence_bo: u32) -> (Result<u64, FsError>, u64) {
     let vm = crate::amdgpu_vm::VmState::new();
     let ctxs = crate::amdgpu_ctx::CtxState::new();
-    let syncobjs = SharedRegistryLock::new(crate::drm::syncobj::SyncObjTable::new());
+    let syncobjs = narf_lib::sync::IrqSafeSpinLock::new(crate::drm::syncobj::SyncObjTable::new());
     let ib_bo = create(gem, 4096, uapi::AMDGPU_GEM_DOMAIN_GTT as u64);
     // GEM_VA MAP the IB buffer at a high VA, as radeonsi does.
     let mut va = [0u8; 40];
@@ -976,7 +976,7 @@ fn rdna2_hidden_readback_preserves_vm_and_rolls_back_failure() -> TestResult {
     }
     let system_pte = vm.leaf_entry(0x2_0000_2000);
     reader.fail.store(true, Ordering::Release);
-    let cpu_writer = object.mapping();
+    let cpu_writer = crate::amdgpu_gem::GemObject::mapping(&object);
     let pinned = narf_scheduler::block_on_spin(async {
         let gate = lock_placement(CARD).await;
         crate::amdgpu_vm::relocate(&gate, &object, true).await
@@ -1150,7 +1150,7 @@ fn scanout_pin_holds_vram_placement_until_unpinned() -> TestResult {
             .unwrap()
     };
     assert!(!dcc.system() && !dcc.pinned());
-    let pin = dcc.pin_scanout().unwrap();
+    let pin = crate::amdgpu_gem::GemObject::pin_scanout(&dcc).unwrap();
     // amdgpu_bo_gpu_offset: the VRAM reservation's aperture address.
     let address = pin.address();
     assert!((0x8_0000_0000..0x8_0000_8000).contains(&address));
@@ -1158,7 +1158,7 @@ fn scanout_pin_holds_vram_placement_until_unpinned() -> TestResult {
     assert!(dcc.pinned());
     // Pinned twice (the old and the new commit's plane state), unpinned
     // only by the last.
-    let again = dcc.pin_scanout().unwrap();
+    let again = crate::amdgpu_gem::GemObject::pin_scanout(&dcc).unwrap();
     assert_eq!(again.address(), address);
     assert_eq!(dcc.relocate(false), Err(FsError::Busy));
     let (touched, result) = narf_scheduler::block_on_spin(async {
@@ -1182,11 +1182,14 @@ fn scanout_pin_holds_vram_placement_until_unpinned() -> TestResult {
     let both = state.get(create(&state, 4096, vram | gtt)).unwrap();
     assert_eq!(both.relocate(false), Ok(()));
     assert!(both.system());
-    assert_eq!(both.pin_scanout().err(), Some(FsError::OutOfMemory));
+    assert_eq!(
+        crate::amdgpu_gem::GemObject::pin_scanout(&both).err(),
+        Some(FsError::OutOfMemory)
+    );
     assert!(both.system() && !both.pinned());
     let preparation =
         narf_scheduler::block_on_spin(prepare_scanout(CARD, alloc::vec![both.clone()]));
-    let pin = both.pin_scanout().unwrap();
+    let pin = crate::amdgpu_gem::GemObject::pin_scanout(&both).unwrap();
     drop(preparation);
     assert!(!both.system() && pin.address() >= 0x8_0000_0000);
     drop(pin);
@@ -1196,11 +1199,14 @@ fn scanout_pin_holds_vram_placement_until_unpinned() -> TestResult {
     // GTT for every later move.
     let system_only = state.get(create(&state, 4096, gtt)).unwrap();
     assert!(system_only.system());
-    assert_eq!(system_only.pin_scanout().err(), Some(FsError::OutOfMemory));
+    assert_eq!(
+        crate::amdgpu_gem::GemObject::pin_scanout(&system_only).err(),
+        Some(FsError::OutOfMemory)
+    );
     let preparation =
         narf_scheduler::block_on_spin(prepare_scanout(CARD, alloc::vec![system_only.clone()]))
             .unwrap();
-    let pin = system_only.pin_scanout().unwrap();
+    let pin = crate::amdgpu_gem::GemObject::pin_scanout(&system_only).unwrap();
     drop(preparation);
     assert!(!system_only.system() && system_only.cpu_visible());
     assert!((0x8_0000_0000..0x8_0000_8000).contains(&pin.address()));
@@ -1288,7 +1294,7 @@ fn scanout_preparation_excludes_pressure_until_kms_pins() -> TestResult {
         let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
         assert!(waiting.as_mut().poll(&mut cx).is_pending());
     }
-    let pin = a.pin_scanout().unwrap();
+    let pin = crate::amdgpu_gem::GemObject::pin_scanout(&a).unwrap();
     drop(preparation);
     assert!(try_placement(CARD).is_some());
     evict_visible_locked(&try_placement(CARD).unwrap(), || false);
@@ -1360,27 +1366,29 @@ fn userptr_object(card: Option<u32>, frames: &[narf_memory::PhysFrame], flags: u
     let byte_len = frames.len() as u64 * PAGE_SIZE;
     let gtt = u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT);
     GemObject {
-        placement: SharedRegistryLock::new(Arc::new(GemPlacement {
-            phys: first,
-            gpu: first,
-            system: true,
-            byte_len,
-            backing: Backing::User(pins),
-            dma: None,
-            gart: crate::amdgpu_gart::Entry::default(),
-            wipe: None,
-        })),
+        placement: narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbArc::new(
+            GemPlacement {
+                phys: first,
+                gpu: first,
+                system: true,
+                byte_len,
+                backing: Backing::User(pins.into()),
+                dma: None,
+                gart: crate::amdgpu_gart::Entry::default(),
+                wipe: None,
+            },
+        )),
         byte_len,
         alignment: PAGE_SIZE,
         preferred_domains: AtomicU64::new(gtt),
         allowed_domains: AtomicU64::new(gtt),
         flags,
-        metadata: SharedRegistryLock::new(Metadata::default()),
+        metadata: narf_lib::sync::IrqSafeSpinLock::new(Metadata::default()),
         card,
         dma_buf: Arc::new(narf_filesystem::dma_buf::DmaBufObject::default()),
         pin_count: AtomicU32::new(0),
         leases: AtomicU64::new(0),
-        retired: SharedRegistryLock::new(Vec::new()),
+        retired: narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new()),
         retry_ns: AtomicU64::new(0),
         last_used_ns: AtomicU64::new(narf_time::monotonic_ns()),
         clear: None,
@@ -1399,7 +1407,8 @@ fn userptr_backing_follows_pins_and_refuses_mmap_export_and_moves() -> TestResul
         frames[0].start_address().raw(),
         frames[1].start_address().raw(),
     );
-    let object = Arc::new(userptr_object(Some(0xfee5), &frames, BO_GPU_READONLY));
+    let object =
+        narf_lib::tcb_arena::TcbArc::new(userptr_object(Some(0xfee5), &frames, BO_GPU_READONLY));
     assert!(object.is_userptr());
     assert_eq!(
         object.frames(0, 2 * 4096),
@@ -1754,7 +1763,7 @@ fn amdgpu_dumb_buffers_live_in_visible_vram() -> TestResult {
     // Scanned out: pinned. Fill the rest with an idle unmapped GEM buffer;
     // the next dumb buffer evicts it (TTM's eviction) rather than falling
     // back to GTT itself.
-    let pin = object.pin_scanout().unwrap();
+    let pin = crate::amdgpu_gem::GemObject::pin_scanout(&object).unwrap();
     let other = create(&state, 6 * 4096, u64::from(uapi::AMDGPU_GEM_DOMAIN_VRAM));
     if state.get(other).unwrap().system() || pool.available() != 0 {
         return TestResult::Fail("filler not in VRAM");

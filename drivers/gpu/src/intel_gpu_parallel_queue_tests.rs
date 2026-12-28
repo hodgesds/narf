@@ -343,7 +343,8 @@ fn smoke_parallel_queue_partial_completion_close_and_final_tlb_own_every_lane() 
     let vm = create_vm(&file, &info, &user);
     let queue = create_parallel(&file, &info, &user, vm, 1, 0);
     let handles = buffers(&file, &info, &user, vm);
-    let weak = handles.map(|h| Arc::downgrade(&file.gem.object(h).unwrap()));
+    let weak =
+        handles.map(|h| narf_lib::tcb_arena::TcbArc::downgrade(&file.gem.object(h).unwrap()));
     let output = file.syncobjs.lock().create(0).unwrap();
     let core = file.syncobjs.lock().get(output).unwrap().core().clone();
     exec_parallel(
@@ -602,7 +603,8 @@ fn smoke_parallel_queue_malformed_lost_ack_and_cache_failure_keep_all_dma_until_
         let vm = create_vm(&file, &info, &user);
         let queue = create_parallel(&file, &info, &user, vm, 4, 0);
         let handles = buffers(&file, &info, &user, vm);
-        let weak = handles.map(|h| Arc::downgrade(&file.gem.object(h).unwrap()));
+        let weak =
+            handles.map(|h| narf_lib::tcb_arena::TcbArc::downgrade(&file.gem.object(h).unwrap()));
         exec_parallel(&user, queue, [0x1234_0000_0000; 2], &[]);
         let (context, fence) = accept(&file, &info, &user, &mailbox, &mut gt, 500);
         let mut registered = BTreeMap::new();

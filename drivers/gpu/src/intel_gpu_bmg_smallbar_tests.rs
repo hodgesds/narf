@@ -258,7 +258,7 @@ impl Backend {
             .lock()
             .pop()
             .expect("actual raw create queued clear");
-        let weak = Arc::downgrade(&request.object);
+        let weak = narf_lib::tcb_arena::TcbArc::downgrade(&request.object);
         let fence = if request.object.is_gpu_only() {
             core.gt
                 .clear_vram(core.now, request.object, request.epoch)
@@ -267,7 +267,8 @@ impl Backend {
             // Drive the actual visible CPU-clear owner as production does:
             // current region before every chunk, retained MERT transaction
             // before stores, then a fresh completed invalidation before reply.
-            let mut clear = request.object.begin_cpu_vram_clear().unwrap();
+            let mut clear =
+                crate::intel_gpu_gem::GemObject::begin_cpu_vram_clear(&request.object).unwrap();
             let lease = core
                 .gt
                 .retain_cpu_vram_clear(request.object.clone(), request.epoch, core.now)
@@ -560,14 +561,14 @@ fn smoke_bmg_smallbar_layout_and_dual_pool_literals() -> TestResult {
             assert!(!grant.matches(wrong, grant.layout));
         }
         drop(grant);
-        let hidden = rig.pool.allocate_class(BO, false).unwrap();
-        let visible = rig.pool.allocate(BO).unwrap();
+        let hidden = crate::intel_gpu_vram::Vram::allocate_class(&rig.pool, BO, false).unwrap();
+        let visible = Vram::allocate(&rig.pool, BO).unwrap();
         assert_eq!(hidden.device_address(), 0x100010000);
         assert_eq!(hidden.cpu_address(), None);
         assert_eq!(visible.device_address(), 0);
         assert_eq!(visible.cpu_address(), Some(rig.local.phys.raw()));
         assert_eq!(rig.pool.usage(), (HIGH_PREFIX + 2 * BO, BO));
-        assert!(rig.pool.allocate(4096).is_err());
+        assert!(Vram::allocate(&rig.pool, 4096).is_err());
         drop(hidden);
         drop(visible);
         let original = rig.w().0.borrow().regs[&0x1083a0];
@@ -690,7 +691,10 @@ fn smoke_bmg_smallbar_cpu_export_alias_and_profile_refusals() -> TestResult {
     let object = file.gem.object(handle).unwrap();
     assert_eq!(object.read(0, &mut [0]), Err(FsError::Unsupported));
     assert_eq!(object.write(0, &[1]), Err(FsError::Unsupported));
-    assert_eq!(object.backing(0, 4096).err(), Some(FsError::Unsupported));
+    assert_eq!(
+        crate::intel_gpu_gem::GemObject::backing(&object, 0, 4096).err(),
+        Some(FsError::Unsupported)
+    );
     assert_eq!(file.gem.mmap_offset(handle), Err(FsError::Unsupported));
     // xe_gem_prime_export admits a VRAM object; attachments decide
     // peer-to-peer or migration (intel_gpu_prime).
@@ -745,7 +749,10 @@ fn smoke_bmg_smallbar_cpu_export_alias_and_profile_refusals() -> TestResult {
         Err(FsError::Unsupported)
     );
     let staged = GemObject::private_system(BO).unwrap();
-    assert_eq!(staged.backing(0, 4096).err(), Some(FsError::Unsupported));
+    assert_eq!(
+        crate::intel_gpu_gem::GemObject::backing(&staged, 0, 4096).err(),
+        Some(FsError::Unsupported)
+    );
     assert_eq!(file.gem.import(&staged), Err(FsError::Unsupported));
     let ordinary = file
         .gem
@@ -1055,7 +1062,7 @@ fn smoke_bmg_smallbar_reset_quarantine_no_early_reuse() -> TestResult {
     assert!(weak.upgrade().is_some());
     assert_eq!(rig.pool.used(), BO);
     // No CT reply/retirement. A second reservation cannot overlap this range.
-    let other = rig.pool.allocate_class(BO, false).unwrap();
+    let other = crate::intel_gpu_vram::Vram::allocate_class(&rig.pool, BO, false).unwrap();
     assert_eq!(other.device_address(), 2 * BO);
     rig.core.now = 3_000_000_000;
     rig.core.gt.begin_stop(rig.core.now).unwrap();
@@ -1069,7 +1076,7 @@ fn smoke_bmg_smallbar_reset_quarantine_no_early_reuse() -> TestResult {
     assert!(matches!(fence.result(), Some(Err(_))));
     assert!(weak.upgrade().is_none());
     assert_eq!(rig.pool.used(), BO);
-    let reused = rig.pool.allocate_class(BO, false).unwrap();
+    let reused = crate::intel_gpu_vram::Vram::allocate_class(&rig.pool, BO, false).unwrap();
     assert_eq!(reused.device_address(), BO);
     assert_eq!(reused.cpu_address(), None);
     drop(reused);
@@ -1109,7 +1116,7 @@ fn smoke_bmg_smallbar_usage_and_power_exclusion() -> TestResult {
         .pool
         .fixture_reserve_unmapped(rig.pool.total() - 2 * BO)
         .unwrap();
-    assert!(rig.pool.allocate_class(PAGE, false).is_err());
+    assert!(crate::intel_gpu_vram::Vram::allocate_class(&rig.pool, PAGE, false).is_err());
     let before = rig.pool.usage();
     request(&user, PAGE, 0, false);
     user.wire.store(80, &3u32.to_le_bytes());
