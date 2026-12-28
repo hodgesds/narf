@@ -738,7 +738,7 @@ pub fn dma_buf_ioctl(
             // The displaced name drops after the lock is released.
             let displaced = {
                 let mut slot = obj.name.lock();
-                core::mem::replace(&mut *slot, Some(name))
+                (*slot).replace(name)
             };
             drop(displaced);
             Ok(0)
