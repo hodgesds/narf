@@ -10,7 +10,8 @@
 //!   `latency`, `residency`, `power`, `usage`, `time`, `rejected`,
 //!   `above`, `below`, `disable` (rw), `default_status`, for each state
 //!   of the CPU's idle table in selection order (POLL first), backed by
-//!   [`narf_power_core::executor::idle_state_usage`].
+//!   [`narf_power_core::executor::idle_state_usage`]. A state that
+//!   suspend-to-idle may use also has `s2idle/usage` and `s2idle/time`.
 //!
 //! The per-CPU table is the one [`narf_power_core::executor`] builds on
 //! that CPU from its own CPUID and the firmware `_CST` (Linux's
@@ -287,6 +288,16 @@ pub fn register_cpu(cpu_dir: &Arc<Kobject>, cpu: usize, authority: Cap<Power, Gr
         add_row_attr(&dir, "below", cpu, position, |_, r| {
             format!("{}\n", r.below)
         });
+        // cpuidle_state_s2idle_group.
+        if rows[position].state.enters_s2idle() {
+            let s2idle = get_or_create_child(&dir, "s2idle");
+            add_row_attr(&s2idle, "time", cpu, position, |_, r| {
+                format!("{}\n", r.s2idle_time_us)
+            });
+            add_row_attr(&s2idle, "usage", cpu, position, |_, r| {
+                format!("{}\n", r.s2idle_usage)
+            });
+        }
         // No NARF state is off by default (`CPUIDLE_FLAG_OFF`).
         add_row_attr(&dir, "default_status", cpu, position, |_, _| {
             String::from("enabled\n")

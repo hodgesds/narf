@@ -74,6 +74,19 @@ pub struct IdleState {
     pub entry: IdleEntry,
 }
 
+impl IdleState {
+    /// `cpuidle_state::enter_s2idle`: whether the state may be entered with the
+    /// clocks stopped. That takes one that returns with interrupts still off,
+    /// so not a halt. `acpi_processor_setup_cstates` leaves out every C1.
+    pub fn enters_s2idle(&self) -> bool {
+        self.id > 1
+            && matches!(
+                self.entry,
+                IdleEntry::Mwait { .. } | IdleEntry::SystemIo { .. }
+            )
+    }
+}
+
 const POLL: IdleState = IdleState {
     id: 0,
     exit_latency_us: 0,
@@ -156,6 +169,8 @@ struct StateCounters {
     above: u64,
     below: u64,
     rejected: u64,
+    s2idle_usage: u64,
+    s2idle_time_us: u64,
 }
 impl StateCounters {
     const ZERO: Self = Self {
@@ -164,6 +179,8 @@ impl StateCounters {
         above: 0,
         below: 0,
         rejected: 0,
+        s2idle_usage: 0,
+        s2idle_time_us: 0,
     };
 }
 
@@ -756,6 +773,99 @@ pub fn reflect_idle(cpu: usize, plan: IdlePlan, elapsed_cycles: u64) {
     });
 }
 
+/// `find_deepest_state` for suspend-to-idle: the state of `states`, a CPU's
+/// table, with the longest exit latency that [`IdleState::enters_s2idle`] and
+/// is not in `disabled`, a bit for each position.
+pub fn deepest_s2idle_state(states: &[IdleState], disabled: u16) -> Option<usize> {
+    let mut latency = 0;
+    let mut deepest = None;
+    for (index, state) in states.iter().enumerate().take(MAX_IDLE_STATES).skip(1) {
+        if disabled & (1 << index) != 0
+            || state.exit_latency_us <= latency
+            || !state.enters_s2idle()
+        {
+            continue;
+        }
+        latency = state.exit_latency_us;
+        deepest = Some(index);
+    }
+    deepest
+}
+
+/// The state this CPU enters while the system is suspended to idle.
+#[derive(Clone, Copy, Debug)]
+pub struct S2idlePlan {
+    state: IdleState,
+    index: u8,
+    generation: u64,
+    cpu: usize,
+}
+
+impl S2idlePlan {
+    pub fn state(&self) -> IdleState {
+        self.state
+    }
+}
+
+/// `find_deepest_state` for this CPU, whose interrupts are off. `None` when it
+/// has no state for suspend-to-idle.
+pub fn prepare_s2idle() -> Option<S2idlePlan> {
+    let cpu = narf_lib::percpu::current_cpu();
+    if cpu >= MAX_CPUS {
+        return None;
+    }
+    refresh_states(cpu);
+    let current = CPUS[cpu].0.lock();
+    let index = deepest_s2idle_state(&current.states[..current.len], current.disabled)?;
+    Some(S2idlePlan {
+        state: current.states[index],
+        index: index as u8,
+        generation: current.generation,
+        cpu,
+    })
+}
+
+/// `cpuidle_state::enter_s2idle`: wait in the state of `plan` for an interrupt,
+/// which stays pending.
+///
+/// # Safety
+/// On the CPU that prepared the plan, with interrupts off since then, no lock
+/// held and the last wakeup check done. Returns with interrupts off.
+pub unsafe fn enter_s2idle(plan: &S2idlePlan) {
+    debug_assert_eq!(plan.cpu, narf_lib::percpu::current_cpu());
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `refresh_states` checked the state against this CPU; the rest is
+    // the caller's contract.
+    unsafe {
+        super::x86::enter(plan.state.entry);
+    }
+    // No state of another architecture enters suspend-to-idle.
+}
+
+/// `cpuidle_state_usage::s2idle_usage` and `s2idle_time`, after a wait of
+/// `cycles` in the state of `plan`.
+pub fn account_s2idle(plan: &S2idlePlan, cycles: u64) {
+    let mut current = CPUS[plan.cpu].0.lock();
+    let index = usize::from(plan.index);
+    if current.generation != plan.generation || index >= current.len {
+        return;
+    }
+    let counters = &mut current.counters[index];
+    counters.s2idle_usage = counters.s2idle_usage.wrapping_add(1);
+    counters.s2idle_time_us = counters
+        .s2idle_time_us
+        .wrapping_add(narf_time::cycles_to_ns(cycles) / 1_000);
+}
+
+/// Whether `cpu` has a state for suspend-to-idle. False for a CPU that has not
+/// built its table yet.
+pub fn has_s2idle_state(cpu: usize) -> bool {
+    CPUS.get(cpu).is_some_and(|slot| {
+        let current = slot.0.lock();
+        deepest_s2idle_state(&current.states[..current.len], current.disabled).is_some()
+    })
+}
+
 const IDENTITY_SLOTS: [u8; MAX_IDLE_STATES] = {
     let mut slots = [0u8; MAX_IDLE_STATES];
     let mut i = 0;
@@ -782,6 +892,10 @@ pub struct IdleStateUsage {
     pub below: u64,
     /// Selected plans that were dropped at entry because the table changed.
     pub rejected: u64,
+    /// Entries while the system was suspended to idle.
+    pub s2idle_usage: u64,
+    /// The time spent in those, in microseconds.
+    pub s2idle_time_us: u64,
     /// `CPUIDLE_STATE_DISABLED_BY_USER`.
     pub disabled: bool,
 }
@@ -810,6 +924,8 @@ pub fn idle_state_usage(cpu: usize) -> Option<alloc::vec::Vec<IdleStateUsage>> {
                     above: counters.above,
                     below: counters.below,
                     rejected: counters.rejected,
+                    s2idle_usage: counters.s2idle_usage,
+                    s2idle_time_us: counters.s2idle_time_us,
                     disabled: !current.enabled(i),
                 };
                 if i == 0 {

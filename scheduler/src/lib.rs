@@ -4339,6 +4339,12 @@ fn note_long_run_delay(cpu: usize, task: u64, waited: u64) {
     {
         return;
     }
+    // Only the time in which the CPU could have run it.
+    let served = EXECUTOR_PRESENCE[cpu].entered.load(Ordering::Relaxed);
+    let waited = waited.min(narf_time::now_cycles().saturating_sub(served));
+    if waited < narf_time::ns_to_cycles(LONG_RUN_DELAY_NS) {
+        return;
+    }
     // Two stores, read together only by the watchdog: a torn pair names
     // one of two long waiters, which is still a report worth having.
     slot.task.store(task, Ordering::Relaxed);
@@ -4700,13 +4706,15 @@ pub fn note_forward_progress() {
 /// harness, a `block_on` bridge before the executor starts. The stall
 /// watchdog judges a CPU's queue only while this says it is being served,
 /// as Linux's workqueue watchdog judges pools only once workqueues run.
-/// Written on executor entry and exit only, never per poll.
+/// Written on executor entry and exit and after a sleep of the system, never
+/// per poll.
 #[repr(C, align(64))]
 struct ExecutorPresence {
     /// Executor scopes this CPU is inside (they nest: a task poll may
     /// drive a round of its own).
     depth: AtomicU32,
-    /// Cycle counter when the outermost scope was entered.
+    /// Cycle counter when the outermost scope was entered, or at
+    /// [`touch_stall_watchdog`] since then.
     entered: AtomicU64,
 }
 
@@ -4746,11 +4754,24 @@ impl Drop for ExecutorScope {
     }
 }
 
-/// The cycle at which `cpu` entered its executor, or `None` while it is
-/// outside it (see [`ExecutorPresence`]). Two loads; never blocks.
+/// The cycle since which `cpu` serves its queue in its executor, or `None` while
+/// it is outside it (see [`ExecutorPresence`]). Two loads; never blocks.
 pub fn dbg_cpu_in_executor(cpu: usize) -> Option<u64> {
     let presence = EXECUTOR_PRESENCE.get(cpu)?;
     (presence.depth.load(Ordering::Acquire) != 0).then(|| presence.entered.load(Ordering::Relaxed))
+}
+
+/// `touch_all_softlockup_watchdogs` and `wq_watchdog_touch`: no CPU ran a task
+/// on purpose up to now, as while the system is suspended to idle. The stall
+/// watchdog starts to count again. Call it only while no other CPU does run
+/// tasks: they are parked ([`cpu_lifecycle::cpu_park`]).
+pub fn touch_stall_watchdog() {
+    let now = narf_time::now_cycles();
+    let cpus = EXECUTOR_PRESENCE.iter().enumerate();
+    for (cpu, presence) in cpus.take(narf_lib::smp::cpu_id_bound()) {
+        presence.entered.store(now, Ordering::Relaxed);
+        note_sched_pass(cpu);
+    }
 }
 
 /// Count one scheduling point on `cpu`: a dispatch round started, a polled
@@ -13897,6 +13918,12 @@ fn park_for_cpu_lifecycle(cpu: usize) -> bool {
     if matches!(state, CpuState::Active | CpuState::Idle) {
         return false;
     }
+    if user_task_smp_enabled() {
+        // As before the other idle halts: a user task that parked may have left
+        // interrupts off, and a parked CPU still takes them.
+        // SAFETY: between polls, with no scheduler lock held.
+        unsafe { narf_arch::enable_interrupts() };
+    }
     // The CPU that asked goes on at the acknowledgement: it may stop this one
     // at any instruction from there on, or take over what it retired to RCU
     // (`rcutree_report_cpu_dead` comes before `rcutree_migrate_callbacks`). So
@@ -13955,8 +13982,9 @@ fn park_for_cpu_lifecycle(cpu: usize) -> bool {
         // As in `enter_idle_state`: the switch to idle may have left work, which
         // the next round does. A draining CPU does it when it is offline, or
         // runs again.
-        if state_after_publish == CpuState::Draining
-            || !narf_lib::deferred_wake::has_pending_local()
+        if (state_after_publish == CpuState::Draining
+            || !narf_lib::deferred_wake::has_pending_local())
+            && !cpu_lifecycle::parked_idle()
         {
             // SAFETY: IRQs were disabled above. This is the architecture's
             // atomic enable/halt/disable sequence, so a bring-up IPI cannot be

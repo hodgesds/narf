@@ -68,8 +68,10 @@
 //!
 //! The order is Linux's `suspend_enter`: the devices' late suspend, the
 //! platform's `prepare`, their noirq suspend, the LPS0 entry, the `platform`
-//! test level, the loop, and all of it back in reverse. LINUX-GAP: Linux
-//! keeps every CPU online and idle; NARF stops the others for the loop.
+//! test level, the loop, and all of it back in reverse. In the loop every CPU
+//! stays online and waits in its deepest idle state, with its timer stopped
+//! (the child module `cpus`). Only the CPU that runs the suspend does anything
+//! between two waits.
 //!
 //! Platform scope: that wake model is x86_64's. No aarch64 wake line
 //! exists, so [`s2idle_supported`] reports the state unavailable there
@@ -262,7 +264,7 @@ static STATE: AtomicU8 = AtomicU8::new(STATE_NONE);
 static PARKED_CPU: AtomicU32 = AtomicU32::new(0);
 
 /// `s2idle_wake`: have the parked CPU look for what woke it. The interrupt that
-/// brought the event ends only the halt of the CPU it arrived at.
+/// brought the event ends only the wait of the CPU it arrived at.
 fn s2idle_wake() {
     // Pairs with the fence in `s2idle_enter`: that sees the event, or this
     // sees its state.
@@ -586,6 +588,7 @@ fn s2idle_platform(max_halts: Option<u64>) -> (Result<(), SuspendError>, ParkExi
         (Ok(()), ParkExit::NotParked)
     } else {
         crate::pm_trace::s2idle("s2idle CPUs off");
+        // Their tasks stop; the CPUs themselves stay online.
         if crate::nonboot_cpu::disable_nonboot_cpus(false).is_err() {
             (Err(SuspendError::Aborted), ParkExit::NotParked)
         } else {
@@ -602,7 +605,7 @@ fn s2idle_platform(max_halts: Option<u64>) -> (Result<(), SuspendError>, ParkExi
     result
 }
 
-/// The loop on the one CPU left, and what surrounds it.
+/// The loop, on the one CPU that still runs a task, and what surrounds it.
 fn s2idle_park(max_halts: Option<u64>) -> (Result<(), SuspendError>, ParkExit) {
     // The bounded test entry models the park even where production
     // s2idle is not offered (aarch64, #868), so the shared machinery
@@ -637,10 +640,10 @@ fn s2idle_park(max_halts: Option<u64>) -> (Result<(), SuspendError>, ParkExit) {
     (Ok(()), exit)
 }
 
-/// `s2idle_loop`: ask the platform whether to wake, then halt until something
+/// `s2idle_loop`: ask the platform whether to wake, then wait until something
 /// wants it asked again. `max_halts` bounds the test entry.
 ///
-/// Everything but the halt runs with interrupts enabled and the clocks going,
+/// Everything but the wait runs with interrupts enabled and the clocks going,
 /// as in Linux: the platform evaluates AML, which waits for the embedded
 /// controller and for `Sleep`. No other task runs. Such a wait may therefore not
 /// switch to one, whose devices are asleep.
@@ -648,6 +651,7 @@ fn s2idle_loop(max_halts: Option<u64>) -> ParkExit {
     let _stay = narf_scheduler::preempt_disable();
     let _no_nesting = narf_scheduler::sleep_pumps::block_nested();
     narf_bus::wakeup_count::set_s2idle_wake(s2idle_wake);
+    cpus::begin();
     crate::pm_debug::debug_log("PM: suspend-to-idle\n");
     let mut halts: u64 = 0;
     loop {
@@ -660,6 +664,7 @@ fn s2idle_loop(max_halts: Option<u64>) -> ParkExit {
         };
         if platform_wakes || crate::pci_wake::wake_event_pending() {
             crate::pm_debug::debug_log("PM: resume from suspend-to-idle\n");
+            cpus::touched();
             return ParkExit::WakeEvent;
         }
         if max_halts.is_some_and(|max| halts >= max) {
@@ -669,52 +674,53 @@ fn s2idle_loop(max_halts: Option<u64>) -> ParkExit {
         invoke_park_step_hook();
         crate::pm_trace::s2idle("s2idle halt");
         s2idle_enter(max_halts.is_none());
+        cpus::touched();
         halts += 1;
     }
 }
 
-/// `s2idle_enter`: halt this CPU until [`s2idle_wake`], unless a wakeup is
-/// pending already. An interrupt that wakes nothing, such as a timer's, ends a
-/// halt but not this wait.
+/// `s2idle_enter`: this CPU and all the others wait until [`s2idle_wake`],
+/// unless a wakeup is pending already. An interrupt that wakes nothing ends the
+/// wait of its CPU ([`cpus::idle_call`]), but not this one.
 ///
-/// The clocks stand still for the wait (`tick_freeze`): CLOCK_MONOTONIC stops,
-/// and the time asleep goes into CLOCK_BOOTTIME and CLOCK_REALTIME. The timers
-/// that count in it are off, so none wakes the CPU for nothing.
+/// The clocks stand still once every CPU waits: CLOCK_MONOTONIC stops, and the
+/// time asleep goes into CLOCK_BOOTTIME and CLOCK_REALTIME. The timers that
+/// count in it are off, so none wakes a CPU for nothing.
 ///
-/// A bounded test does not `halt`: nothing in the kernel-test boot promises an
-/// interrupt that would end it, so a short spin stands in.
-fn s2idle_enter(halt: bool) {
+/// A bounded test does not `wait`: nothing in the kernel-test boot promises an
+/// interrupt that would end it.
+fn s2idle_enter(wait: bool) {
     let enabled = narf_arch::interrupts_enabled();
     // SAFETY: task context that holds no lock; the state is put back below. A
-    // wakeup that arrives between the check and the halt is taken inside
-    // `idle_halt_then_disable`, which enables interrupts only as it halts.
+    // wakeup that arrives between the check and the wait is an interrupt that
+    // is pending then, which ends the wait at once.
     unsafe { narf_arch::disable_interrupts() };
     PARKED_CPU.store(narf_lib::percpu::current_cpu() as u32 + 1, Ordering::SeqCst);
     STATE.store(STATE_ENTER, Ordering::SeqCst);
     // Pairs with the fence in `s2idle_wake`.
     core::sync::atomic::fence(Ordering::SeqCst);
     if !wake_event_pending() {
-        narf_time::timekeeping_suspend();
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: the APIC runs, and interrupts are off up to `tick_resume`.
-        let tick = unsafe { narf_interrupts::x86_64::timer_pump::tick_suspend() };
-        if halt {
+        // "Push all the CPUs into the idle loop."
+        cpus::wake_up_all_idle_cpus();
+        if wait {
             while STATE.load(Ordering::SeqCst) != STATE_WAKE {
-                // SAFETY: interrupts are disabled, as the primitive requires,
-                // and it returns with them disabled.
-                unsafe { narf_arch::idle_halt_then_disable() };
+                cpus::idle_call();
+                // SAFETY: as above. The interrupt that ended the wait is served
+                // here, with the clocks running.
+                unsafe {
+                    narf_arch::enable_interrupts();
+                    // One more instruction with them enabled.
+                    core::hint::spin_loop();
+                    narf_arch::disable_interrupts();
+                }
             }
         } else {
-            for _ in 0..1024 {
-                core::hint::spin_loop();
-            }
+            cpus::model_idle_call();
         }
-        let _slept_ns = narf_time::timekeeping_resume();
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: the same CPU, and interrupts are still off.
-        unsafe {
-            narf_interrupts::x86_64::timer_pump::tick_resume(tick);
-        }
+        STATE.store(STATE_NONE, Ordering::SeqCst);
+        // "Kick all CPUs to ensure that they resume their timers and restore
+        // consistent system state."
+        cpus::wake_up_all_idle_cpus();
     }
     STATE.store(STATE_NONE, Ordering::SeqCst);
     PARKED_CPU.store(0, Ordering::SeqCst);
@@ -723,6 +729,21 @@ fn s2idle_enter(halt: bool) {
         unsafe { narf_arch::enable_interrupts() };
     }
 }
+
+/// `idle_should_enter_s2idle`: whether an idle CPU enters suspend-to-idle now.
+#[cfg(target_arch = "x86_64")]
+fn entered() -> bool {
+    STATE.load(Ordering::SeqCst) == STATE_ENTER
+}
+
+#[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
+fn __test_set_entered(on: bool) {
+    let state = if on { STATE_ENTER } else { STATE_NONE };
+    STATE.store(state, Ordering::SeqCst);
+}
+
+#[path = "s2idle_cpus.rs"]
+mod cpus;
 
 #[cfg(feature = "kernel-test")]
 #[path = "s2idle_tests.rs"]

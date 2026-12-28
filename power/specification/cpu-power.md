@@ -141,6 +141,10 @@ interrupts break sleep with IF=0. SystemIO performs the validated byte port
 read with IRQs masked. All paths return masked; the executor clears its halted
 publication before restoring IRQs. No lock or policy callback spans sleep.
 
+While the system is suspended to idle no governor chooses: `prepare_s2idle` takes
+the state with the longest exit latency that is neither C1 nor turned off by user
+space (`find_deepest_state`), and `enter_s2idle` waits in it with IRQs masked.
+
 ### 2.3 Public surface
 
 The typed governor, hints, decisions, state registry and residency API are

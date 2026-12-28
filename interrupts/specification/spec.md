@@ -73,11 +73,15 @@ so a CPU never replaces an earlier event with one it chose before.
 `timer_pump::resume()` brings the HPET back after S3 or a restored hibernation
 image: `hpet::resume()` (`hpet_resume_counter`: comparators off, the counter
 from zero), the periodic tick when the HPET is the primary clock event, then
-the broadcast (`tick_resume_broadcast`). `timer_pump::tick_suspend()` and
-`tick_resume()` (Linux names) stop and restart the calling CPU's LAPIC timer, the
-HPET's periodic tick and the broadcast around a suspend-to-idle halt, while
-CLOCK_MONOTONIC stands still: an event that is due then could never expire and
-would raise its interrupt for ever. With a one-shot ARAT LAPIC,
+the broadcast (`tick_resume_broadcast`). Around a wait in suspend-to-idle
+`timer_pump::tick_suspend_local()` and `tick_resume_local()` stop and restart the
+calling CPU's LAPIC timer. `tick_suspend_broadcast()` and
+`tick_resume_broadcast()`, by the CPU that stops and starts CLOCK_MONOTONIC, do
+the same for the HPET's periodic tick and the broadcast: an event that is due
+while the clock stands still could never expire and would raise its interrupt for
+ever. `kick_hrtimer(cpu)`, the interrupt for a timer queued at another CPU, spares
+a CPU whose tick is suspended, which looks at its timers when it resumes. With a
+one-shot ARAT LAPIC,
 `uses_hpet_fallback()` is false and HPET takes no interrupts. The aarch64 generic timer runs
 `hrtimer_interrupt` each tick and re-arms for `min(period, next event)`. Local
 timer transitions serialize against their ISR with IRQ masking and restore the

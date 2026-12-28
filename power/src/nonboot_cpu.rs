@@ -18,6 +18,10 @@
 //! the hibernation `freeze_secondary_cpus` sequence), so the
 //! `processors` pm_test level is offered whenever more than the
 //! boot CPU is online (#4086).
+//!
+//! Suspend-to-idle uses the phase without the stop: the other CPUs
+//! stay online and only run no task, and wait in their deepest idle
+//! state (`crate::s2idle`).
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -134,6 +138,8 @@ static DISABLE_HOOK: AtomicUsize = AtomicUsize::new(0);
 static ENABLE_HOOK: AtomicUsize = AtomicUsize::new(0);
 static DISABLED: IrqSafeSpinLock<TcbVec<u32>> = IrqSafeSpinLock::new(TcbVec::new());
 static PHASE_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The CPUs of [`DISABLED`] were stopped, and not only parked.
+static STOPPED: AtomicBool = AtomicBool::new(false);
 
 /// Install the hotplug hooks (composition root, once).
 pub fn set_hotplug_hooks(disable: CpuHotplugHook, enable: CpuHotplugHook) {
@@ -148,17 +154,48 @@ pub fn phase_available() -> bool {
     narf_lib::smp::cpu_count() > 1
 }
 
+fn lifecycle_cap(
+) -> narf_capabilities::Cap<narf_scheduler::cpu_lifecycle::CpuLifecycle, narf_capabilities::Invoke>
+{
+    narf_capabilities::Cap::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)")
+}
+
+/// Suspend-to-idle's disable: `cpu` runs no task until [`unpark`]. It stays
+/// online, takes interrupts, and waits as `crate::s2idle` tells it.
+fn park(cpu: u32) -> Result<(), i32> {
+    use narf_scheduler::cpu_lifecycle;
+    cpu_lifecycle::cpu_park(narf_scheduler::CpuId(cpu), &lifecycle_cap()).map_err(|_| -16)?;
+    // The firmware may clear the counters of a CPU that is deep asleep.
+    narf_lib::perf::cpu_down(cpu as usize, false);
+    Ok(())
+}
+
+/// Undo [`park`].
+fn unpark(cpu: u32) -> Result<(), i32> {
+    use narf_scheduler::cpu_lifecycle;
+    cpu_lifecycle::cpu_unpark(narf_scheduler::CpuId(cpu), &lifecycle_cap()).map_err(|_| -16)
+}
+
+/// The CPUs that run tasks. One that user space took offline waits as a parked
+/// one does, and must not run tasks after the resume either.
+fn cpus_with_tasks() -> Vec<u32> {
+    use narf_scheduler::{cpu_state, CpuId, CpuState};
+    narf_lib::smp::online_bitmap()
+        .iter()
+        .map(|cpu| cpu as u32)
+        .filter(|&cpu| cpu_state(CpuId(cpu)) != CpuState::Offline)
+        .collect()
+}
+
 /// Default disable hook: park `cpu` between polls, migrate its
 /// device IRQs to the CPUs that stay, then stop it (INIT on
 /// x86_64). A machine with no physical stop leaves the CPU
 /// parked, which still satisfies the phase: it runs no task
 /// until [`default_enable`] lets it go.
 fn default_disable(cpu: u32) -> Result<(), i32> {
-    use narf_scheduler::cpu_lifecycle::{self, CpuLifecycle};
-    let cap: narf_capabilities::Cap<CpuLifecycle, narf_capabilities::Invoke> =
-        narf_capabilities::Cap::bootstrap_with(&crate::creator::creator())
-            .expect("creator-gated mint (#1538)");
-    cpu_lifecycle::cpu_park(narf_scheduler::CpuId(cpu), &cap).map_err(|_| -16)?;
+    use narf_scheduler::cpu_lifecycle;
+    cpu_lifecycle::cpu_park(narf_scheduler::CpuId(cpu), &lifecycle_cap()).map_err(|_| -16)?;
     let _ = narf_interrupts::affinity::irq_migrate_all_off_cpu(cpu as usize);
     // SAFETY: parked above, between polls, holding no lock.
     let _ = unsafe { cpu_lifecycle::stop_parked(narf_scheduler::CpuId(cpu)) };
@@ -168,13 +205,10 @@ fn default_disable(cpu: u32) -> Result<(), i32> {
 /// Default enable hook: restart a stopped CPU (or unpark a
 /// merely parked one) and restore its managed IRQs.
 fn default_enable(cpu: u32) -> Result<(), i32> {
-    use narf_scheduler::cpu_lifecycle::{self, CpuLifecycle};
-    let cap: narf_capabilities::Cap<CpuLifecycle, narf_capabilities::Invoke> =
-        narf_capabilities::Cap::bootstrap_with(&crate::creator::creator())
-            .expect("creator-gated mint (#1538)");
+    use narf_scheduler::cpu_lifecycle;
     // SAFETY: `cpu` was stopped by `default_disable` after parking.
     if !unsafe { cpu_lifecycle::restart_parked(narf_scheduler::CpuId(cpu)) } {
-        let _ = cpu_lifecycle::cpu_unpark(narf_scheduler::CpuId(cpu), &cap);
+        let _ = cpu_lifecycle::cpu_unpark(narf_scheduler::CpuId(cpu), &lifecycle_cap());
     }
     let _ = narf_interrupts::affinity::irq_affinity_online_cpu(cpu as usize);
     Ok(())
@@ -193,6 +227,16 @@ fn hook(slot: &AtomicUsize) -> Option<CpuHotplugHook> {
     (v != 0).then(|| unsafe { core::mem::transmute::<usize, CpuHotplugHook>(v) })
 }
 
+/// What brings the CPUs back that the phase in progress disabled.
+fn enable_fn() -> CpuHotplugHook {
+    let default = if STOPPED.load(Ordering::Acquire) {
+        default_enable
+    } else {
+        unpark
+    };
+    hook(&ENABLE_HOOK).unwrap_or(default)
+}
+
 /// Before the other CPUs are parked: wait until no other task runs a firmware
 /// method, and let none begin one ([`narf_aml::sync::stop_evaluations`]).
 /// `-EBUSY` when one does not end within the time that freezing the tasks may
@@ -208,8 +252,9 @@ pub(crate) fn stop_firmware_methods() -> Result<(), i32> {
 /// executor above runs the phase.
 ///
 /// `unplug` tells whether Linux takes the CPUs offline here, which ends the perf
-/// events of each. It does for a suspend to RAM. In s2idle they stay online
-/// there and only idle, so their events go on afterwards.
+/// events of each. It does for a suspend to RAM. In suspend-to-idle they stay
+/// online: with `unplug` off they are parked and not stopped, and their events go
+/// on afterwards.
 ///
 /// No CPU is disabled under a task that sleeps in a firmware method, for which
 /// the platform's sleep methods would wait. Tasks of the CPUs that are down get
@@ -225,8 +270,14 @@ pub fn disable_nonboot_cpus(unplug: bool) -> Result<(), i32> {
 }
 
 fn disable_cpus(unplug: bool) -> Result<(), i32> {
-    let disable = hook(&DISABLE_HOOK).unwrap_or(default_disable);
-    let online: Vec<u32> = (0..narf_lib::smp::cpu_count()).collect();
+    let default = if unplug { default_disable } else { park };
+    let disable = hook(&DISABLE_HOOK).unwrap_or(default);
+    STOPPED.store(unplug, Ordering::Release);
+    let online: Vec<u32> = if unplug {
+        (0..narf_lib::smp::cpu_count()).collect()
+    } else {
+        cpus_with_tasks()
+    };
     let boot = narf_arch::current_cpu_id().raw() as u32;
     let plan = plan(&online, boot);
     let mut done = Vec::new();
@@ -237,7 +288,7 @@ fn disable_cpus(unplug: bool) -> Result<(), i32> {
         }
         if let Err(e) = disable(*cpu) {
             narf_lib::perf::cpu_up(*cpu as usize);
-            let enable = hook(&ENABLE_HOOK).unwrap_or(default_enable);
+            let enable = enable_fn();
             for cpu in plan.rollback(*cpu) {
                 let _ = enable(cpu);
                 perf_cpu_up(cpu);
@@ -258,7 +309,7 @@ pub fn enable_nonboot_cpus() {
         return;
     }
     let disabled = core::mem::take(&mut *DISABLED.lock());
-    let enable = hook(&ENABLE_HOOK).unwrap_or(default_enable);
+    let enable = enable_fn();
     for cpu in disabled.iter().rev() {
         let _ = enable(*cpu);
         perf_cpu_up(*cpu);
@@ -337,7 +388,7 @@ mod kernel_smoke {
             }
             ok
         }
-        if !phase_available() {
+        if cpus_with_tasks().len() < 2 {
             return TestResult::Skip("only the boot CPU is up");
         }
         if !allowed() {

@@ -1218,6 +1218,45 @@ fn smoke_lapic_suspended_tick_stays_off() -> narf_kernel_test::TestResult {
 }
 narf_kernel_test::kernel_test_in!("interrupts/oneshot", smoke_lapic_suspended_tick_stays_off);
 
+/// A timer that another CPU queues interrupts this one, but not while its tick
+/// is suspended.
+fn smoke_no_timer_kick_while_the_tick_is_suspended() -> narf_kernel_test::TestResult {
+    use super::timer_pump::{kick_hrtimer, tick_resume_local, tick_suspend_local};
+    use narf_kernel_test::TestResult;
+    const KICK: u8 = crate::VECTOR_RESCHED;
+    let arrives = || {
+        (0..SELF_IPI_SPINS).any(|_| {
+            core::hint::spin_loop();
+            pending_on_self(KICK)
+        })
+    };
+    let kicks = narf_lib::sync::without_interrupts(|| {
+        if pending_on_self(KICK) {
+            return None;
+        }
+        let cpu = tsc_cpu() as u32;
+        // SAFETY: this CPU's LAPIC is enabled, and interrupts are off until its
+        // timer is as it was.
+        let tick = unsafe { tick_suspend_local() };
+        kick_hrtimer(cpu);
+        let suspended = arrives();
+        // SAFETY: the same CPU, interrupts still off.
+        unsafe { tick_resume_local(tick) };
+        kick_hrtimer(cpu);
+        Some((suspended, arrives()))
+    });
+    match kicks {
+        None => TestResult::Skip("a reschedule interrupt is pending"),
+        Some((false, true)) => TestResult::Pass,
+        Some((true, _)) => TestResult::Fail("a queued timer woke a CPU with a suspended tick"),
+        Some((_, false)) => TestResult::Fail("a queued timer did not reach the CPU"),
+    }
+}
+narf_kernel_test::kernel_test_in!(
+    "interrupts/oneshot",
+    smoke_no_timer_kick_while_the_tick_is_suspended
+);
+
 /// Signal end-of-interrupt to the LAPIC.
 ///
 /// # Safety

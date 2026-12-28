@@ -61,7 +61,7 @@ static ARMED: IrqSafeSpinLock<Option<Armed>> = IrqSafeSpinLock::new(None);
 /// sleep lost the comparator's programming, or [`suspend`] turned it off; the
 /// handler and the route are still there. Called by
 /// [`super::timer_pump::resume`] once the counter runs again, and by
-/// [`super::timer_pump::tick_resume`].
+/// [`super::timer_pump::tick_resume_broadcast`].
 pub(super) fn resume() {
     let armed = *ARMED.lock();
     // SAFETY: `arm_periodic` succeeded with these arguments, and the

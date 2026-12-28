@@ -1240,8 +1240,26 @@ platform's `prepare`, the devices' noirq suspend, the LPS0 entry, the
 (`device_pm::set_platform_noirq` puts `prepare` and `restore` between the late
 and the noirq phase). `pm_test` `devices` leaves the platform alone.
 LINUX-GAP: the devices' phases are one pass, so that level also runs their
-late and noirq suspend. LINUX-GAP: the other CPUs are stopped for the loop,
-where Linux keeps them online and idle.
+late and noirq suspend.
+
+Every CPU stays online in the loop and waits in its deepest idle state, without
+which the package does not reach its own (`s2idle_cpus.rs`). The tasks of the
+other CPUs do not run: `nonboot_cpu::disable_nonboot_cpus(false)` parks their
+executors between polls (scheduler §3.5.1), and `cpu_lifecycle::set_parked_idle`
+gives a parked CPU its wait. `s2idle_enter` sets the state, interrupts them all
+(`wake_up_all_idle_cpus`), and each then does what `cpuidle_enter_s2idle` does:
+`tick_freeze` stops its timer, and the last CPU stops the clocks
+(`timekeeping_suspend`); the CPU waits in the idle state with the longest exit
+latency that user space has not turned off, other than C1, by MWAIT or by the I/O
+port of its `_CST`, with interrupts off (`executor::prepare_s2idle`,
+`enter_s2idle`); `tick_unfreeze` starts the clocks again on the first CPU that is
+back. A wakeup ends the wait of the suspending CPU, which then interrupts the
+others, and between two waits they halt with their timers running. `stateK/s2idle`
+in sysfs counts those waits. A CPU with no such state halts. Linux keeps the
+clocks running then, since a halt enables interrupts; NARF stops them all the
+same, as the handlers of the devices are held back in the wait.
+`scheduler::touch_stall_watchdog` tells the stall watchdog that no CPU was to
+serve its tasks up to then.
 
 From the devices' noirq suspend to their noirq resume no device interrupt runs a
 handler (`narf_interrupts::wake::suspend_device_irqs`), and what arrives is
@@ -1249,10 +1267,9 @@ delivered at `resume_device_irqs`, before any device's `resume_early`: the
 drivers wait for their interrupts in their resume, and a device that raises none
 before its last is served, such as the i8042, would stay silent otherwise. A line
 armed with `narf_interrupts::wake::enable_irq_wake`, the SCI among them, ends the
-sleep (`pm_system_wakeup`). The loop halts through
-`narf_arch::idle_halt_then_disable`, with the CPU's timers off
-(`timer_pump::tick_suspend`) as the clock stands still. A wakeup event at another
-CPU interrupts the parked one (`s2idle_wake`).
+sleep (`pm_system_wakeup`). The CPUs wait with their timers off
+(`timer_pump::tick_suspend_local`), as the clock stands still. A wakeup event at
+another CPU interrupts the one that runs the suspend (`s2idle_wake`).
 
 S3 suspends the device interrupts at the same place and resumes them there on
 every way out, after a sleep and after an attempt that stopped before it. The SCI
@@ -1264,7 +1281,7 @@ the clocks. The firmware leaves the sleep state, the other CPUs start, and then
 the devices resume, with their interrupts, in the thread that suspended them.
 
 `s2idle_loop` asks the platform's `wake` before each halt, with interrupts
-enabled and the clocks running; only the halt itself stands outside
+enabled and the clocks running; only the wait itself stands outside
 CLOCK_MONOTONIC. No task runs there, so `wake` does in place what the interrupt
 was about, and answers whether to wake up. The ACPI operations are the EC
 driver's (`drivers/` §3, `ec_s2idle.rs`). What they need of deferred work goes

@@ -2010,12 +2010,9 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             narf_interrupts::install_resched_ipi();
             // Remote earlier hrtimer (`trigger_dyntick_cpu`): the same IPI,
             // whose handler re-programs the target's clockevent.
-            narf_scheduler::narf_time::hrtimer::set_remote_kick(|cpu| {
-                narf_interrupts::x86_64::apic::send_fixed_ipi_cpu(
-                    cpu as usize,
-                    narf_interrupts::VECTOR_RESCHED,
-                );
-            });
+            narf_scheduler::narf_time::hrtimer::set_remote_kick(
+                narf_interrupts::x86_64::timer_pump::kick_hrtimer,
+            );
             narf_scheduler::set_resched_ipi_hook(|cpu| {
                 narf_interrupts::x86_64::apic::send_fixed_ipi_cpu(
                     cpu as usize,

@@ -386,3 +386,45 @@ fn idle_stale_plan_does_not_enter() -> TestResult {
     }
 }
 kernel_test_in!("power/idle", idle_stale_plan_does_not_enter);
+
+/// Suspend-to-idle takes the state with the longest exit latency, as
+/// `find_deepest_state` does, and none that enables interrupts in the wait or
+/// that user space turned off.
+fn s2idle_takes_the_deepest_state() -> TestResult {
+    let state = |id, exit_latency_us, entry| IdleState {
+        id,
+        exit_latency_us,
+        target_residency_us: 2 * exit_latency_us,
+        entry,
+    };
+    let port = |port| IdleEntry::SystemIo { port, acpi_type: 3 };
+    let states = [
+        state(0, 0, IdleEntry::Poll),
+        state(1, 1, IdleEntry::Halt),
+        state(3, 18, port(0x414)),
+        state(4, 350, port(0x415)),
+        state(5, 900, IdleEntry::Callback(|| {})),
+    ];
+    let deepest = executor::deepest_s2idle_state;
+    if deepest(&states, 0) != Some(3) {
+        return TestResult::Fail("not the deepest state that can wait with interrupts off");
+    }
+    if deepest(&states, 1 << 3) != Some(2) {
+        return TestResult::Fail("a state that user space turned off was not left out");
+    }
+    if deepest(&states[..2], 0).is_some() || deepest(&states, 0b1100).is_some() {
+        return TestResult::Fail("a halt was taken, which enables interrupts");
+    }
+    // The first MWAIT state of the firmware is C1.
+    let mwait = [
+        state(0, 0, IdleEntry::Poll),
+        state(1, 1, IdleEntry::Mwait { hint: 0 }),
+        state(4, 100, IdleEntry::Mwait { hint: 0x20 }),
+        state(3, 100, IdleEntry::Mwait { hint: 0x10 }),
+    ];
+    if deepest(&mwait, 0) != Some(2) || deepest(&mwait[..2], 0).is_some() {
+        return TestResult::Fail("wrong MWAIT state");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power/idle", s2idle_takes_the_deepest_state);
