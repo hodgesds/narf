@@ -57,7 +57,7 @@ kernel_test_in!(
 /// earlier lap have the cycle bit that the first lap expects, so none may
 /// stay.
 fn smoke_xhci_reset_empties_the_event_ring() -> TestResult {
-    let Ok(ring) = alloc_coherent(4096, DomainId::DRIVER_0) else {
+    let Ok(ring) = narf_io::alloc_staging(4096, DomainId::HOST) else {
         return TestResult::Skip("no DMA memory");
     };
     let base = ring.cpu_mut_ptr::<u32>();
