@@ -723,7 +723,7 @@ impl Steps for Parts<'_> {
         Ok(registers.power_down(&mode.image).await?)
     }
     async fn allow_idle(&mut self) -> Result<(), Why> {
-        Ok(self.panel.pipeline.enter_low_power().await?)
+        Ok(self.panel.pipeline.enter_low_power(self.loader).await?)
     }
     /// `dm_dmub_hw_resume`, `dc_z10_restore` and the notice of D0.
     async fn firmware(&mut self) -> Result<(), Why> {

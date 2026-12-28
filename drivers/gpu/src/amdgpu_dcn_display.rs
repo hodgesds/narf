@@ -219,6 +219,21 @@ impl Scanout {
     }
 }
 
+/// `DMUB_CMD__CLK_MGR` (73) with `DMUB_CMD__CLK_MGR_NOTIFY_CLOCKS`: what DMCUB
+/// bases its own waits on.
+fn clock_notice(clocks: clk::Clocks) -> [u8; 64] {
+    let mut command = [0; 64];
+    command[0] = 73;
+    for (at, khz) in [
+        (4, clocks.dispclk_khz),
+        (8, clocks.dppclk_khz),
+        (12, clocks.dcfclk_khz),
+        (16, clocks.deep_sleep_dcfclk_khz),
+    ] {
+        command[at..at + 4].copy_from_slice(&khz.to_le_bytes());
+    }
+    command
+}
 /// The active external scanout, and whoever wants to be told when it changes.
 ///
 /// The framebuffer crate calls into this driver, so this driver cannot call back
@@ -541,9 +556,19 @@ impl Pipeline {
             }
         }
     }
-    /// Let PMFW power DCN off, with every pipe off.
-    pub(crate) async fn enter_low_power(&mut self) -> Result<(), Error> {
-        Ok(self.clocks.enter_low_power().await?)
+    /// Let PMFW power DCN off, with every pipe off, and tell DMCUB the clocks
+    /// that are left.
+    pub(crate) async fn enter_low_power(&mut self, loader: &mut Loader) -> Result<(), Error> {
+        let left = self.clocks.enter_low_power().await?;
+        self.notify_clocks(loader, left).await
+    }
+    /// The last step of `dcn314_update_clocks`.
+    async fn notify_clocks(&self, loader: &mut Loader, clocks: clk::Clocks) -> Result<(), Error> {
+        loader
+            .command(clock_notice(clocks))
+            .await
+            .map(drop)
+            .map_err(|_| Error::Hardware(clk::Error::Timeout))
     }
     /// Take that back. The clocks are set anew by the next mode set.
     pub(crate) async fn leave_low_power(&mut self) -> Result<(), Error> {
@@ -884,7 +909,10 @@ impl Pipeline {
             dtbclk_enabled: self.route.channel == crate::amdgpu_dmub::Channel::Dpia,
         };
         self.clocks.set_pstate_support(plan.pstate_supported);
-        self.clocks.update(requested, false, &mut consumers).await?;
+        let applied = self.clocks.update(requested, false, &mut consumers).await?;
+        if self.dcn == crate::amdgpu_dml::Dcn::Dcn314 {
+            self.notify_clocks(loader, applied).await?;
+        }
         self.clocks.enter_mission_mode().await?;
         // dcn20_prepare_bandwidth: raise the arbiter watermarks, and shrink
         // the compressed buffer so the DET below fits beside it.

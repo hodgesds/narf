@@ -17143,13 +17143,16 @@ power, with a dark pipe and one log line that names the reason (`Why`), if
 The sleep then follows Linux's last mode set (`dcn31_reset_back_end_for_pipe`):
 the external stream off; backlight off, stream blank, the receiver's end of the
 picture (T9), receiver asleep, OTG off, PHY off, panel power off; the clocks of
-the pipes off and their domains gated; PMFW allowed every Z state, the idle
-optimizations of no display, and low clocks (`dcn314_update_clocks`).
+the pipes off and their domains gated; PMFW allowed every Z state, DTBCLK off,
+the idle optimizations of no display, and low clocks (`dcn314_update_clocks`),
+which DMCUB is told too.
 `narf_power::suspend::display_engine_off` is then true until the resume.
 
 The wake follows `dm_resume`: DMCUB checked, or booted again from the TMR; its
 DCN restore if it asks for it (`dcn31_z10_restore`); the D0 notice; PMFW's
-permissions taken back; every register of the image that lost its value written
+permissions taken back; the table that names a watermark set for each DCFCLK
+(`dcn314_notify_wm_ranges`, which also goes out when the clock manager starts);
+every register of the image that lost its value written
 back, with the domains on in between; then a full mode set. The PWM registers
 come first, the pipe and its timing next, the panel's power at least 500 ms after
 it went off (T12), the hot plug line (300 ms at most), link training on the very
@@ -17167,7 +17170,7 @@ The PCI function is not touched. amdgpu uses neither D3 nor BACO in s0ix.
 
 LINUX-GAP: Linux also does this around s0ix on this chip, and NARF does not:
 panels with an AUX level, PSR or Panel Replay go off too; the PSP is asked to
-unlock ASSR; PMFW gets the watermark table (`notify_wm_ranges`) again; IH, HDP,
+unlock ASSR; IH, HDP,
 MMHUB and ATHUB have clock gating. None of the display part ran on hardware.
 
 S3 and S4 are refused before the hardware is touched. The entry
