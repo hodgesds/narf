@@ -581,6 +581,8 @@ struct Connection {
     /// The address the peer made the link with, which its pairing is
     /// computed over (Linux `hci_conn::init_addr` / `resp_addr`).
     on_air: [u8; 7],
+    /// The address this side made it with.
+    own_on_air: [u8; 7],
     dispatcher: l2cap::Dispatcher,
     smp: Option<SmpSession>,
     /// GATT client record, present only on central-role
@@ -626,6 +628,7 @@ impl Connection {
             le,
             peer_addr,
             on_air: peer_addr,
+            own_on_air: [0; 7],
             dispatcher: l2cap::Dispatcher::new(),
             smp: None,
             client: None,
@@ -742,6 +745,8 @@ pub struct PumpCore {
     /// command once the disable completes, so the controller is
     /// never asked to initiate while it is still scanning.
     pending_connect: Option<PendingConnect>,
+    /// The address the last LE Create Connection went out under.
+    initiating_as: [u8; 7],
     /// LE auto-connect engine (mgmt ADD_DEVICE action 0x02): the
     /// filter accept list it programmed and the accept-list create
     /// it keeps pending. See [`crate::autoconnect`].
@@ -923,6 +928,7 @@ impl PumpCore {
         // yet — a central can read the map and flip Protocol
         // Mode, but receives no input reports from this mount.
         services::mount_hid_service(&mut gatt.db);
+        let initiating_as = le_address(0, &info.bd_addr);
         Self {
             index,
             transport,
@@ -933,6 +939,7 @@ impl PumpCore {
             sdp: SdpServer::new(),
             central: gap::Central::new(),
             pending_connect: None,
+            initiating_as,
             autoconn: AutoConnect::default(),
             ext_central: gap::ExtendedScanner::new(),
             ext_adv_sets: Vec::new(),
@@ -2777,11 +2784,123 @@ impl PumpCore {
         }
     }
 
+    /// This side's identity address (Linux `hci_copy_identity_address`).
     fn local_addr(&self) -> [u8; 7] {
-        let mut out = [0u8; 7];
-        out[0] = 0; // public address
-        out[1..7].copy_from_slice(&self.info.bd_addr);
-        out
+        match crate::mgmt::static_identity(self.index as u16) {
+            Some(address) => le_address(1, &address),
+            None => le_address(0, &self.info.bd_addr),
+        }
+    }
+
+    /// The address that a scan or a connect goes out under, which the
+    /// controller is told of first where it is another random one (Linux
+    /// `hci_update_random_address_sync`). Without one of the kind that is
+    /// to be used nothing goes out.
+    fn link_address(&mut self) -> Result<[u8; 7], TransportError> {
+        let index = self.index as u16;
+        let random = crate::mgmt::link_address(index).map_err(|_| TransportError::Transient)?;
+        let Some((address, new)) = random else {
+            return Ok(le_address(0, &self.info.bd_addr));
+        };
+        if new {
+            self.send_command(op::HCI_LE_SET_RANDOM_ADDRESS, &address)
+                .inspect_err(|_| identity::set_programmed(index, None))?;
+        }
+        Ok(le_address(1, &address))
+    }
+
+    /// Send LE Set Scan Parameters, for this side's address of the moment.
+    fn send_scan_parameters(
+        &mut self,
+        mut params: gap::ScanParameters,
+    ) -> Result<(), TransportError> {
+        if self.link_address()?[0] == 1 {
+            params.own_address_type = gap::OwnAddressType::Random;
+        }
+        self.send_command(op::HCI_LE_SET_SCAN_PARAMETERS, &params.encode())
+    }
+
+    /// Send LE Create Connection, likewise.
+    fn send_create_connection(
+        &mut self,
+        mut cc: gap::CreateConnection,
+    ) -> Result<(), TransportError> {
+        let own = self.link_address()?;
+        if own[0] == 1 {
+            cc.own_address_type = gap::OwnAddressType::Random;
+        }
+        self.initiating_as = own;
+        self.send_command(op::HCI_LE_CREATE_CONNECTION, &cc.encode())
+    }
+
+    /// Send LE Extended Create Connection, for the public address as its
+    /// caller asks.
+    fn send_extended_create(&mut self, params: &[u8]) -> Result<(), TransportError> {
+        self.initiating_as = le_address(0, &self.info.bd_addr);
+        self.send_command(op::HCI_LE_EXTENDED_CREATE_CONNECTION, params)
+    }
+
+    /// When this side's resolvable private address is to be changed on the
+    /// air: once it has run out, while an advertisement or the background
+    /// create goes on under it and the controller can take another. Anything
+    /// that starts later gets a new address by itself.
+    pub(super) fn next_address_change(&self) -> Option<narf_time::Deadline> {
+        let index = self.index as u16;
+        crate::mgmt::local_irk(index)?;
+        let private = identity::advertises_privately(index);
+        let changes = if self.autoconnect_owns_initiator() {
+            // Next to an advertisement that shows the identity address the
+            // create would only go out under the old one again.
+            !self.autoconn.cancelling && private != Some(false)
+        } else {
+            self.central.at_rest() && private == Some(true)
+        };
+        let (_, until) = identity::last_own_rpa(index).filter(|_| changes)?;
+        Some(until)
+    }
+
+    /// Change the address when [`Self::next_address_change`] says so (Linux
+    /// `rpa_expired_sync`).
+    pub(super) fn change_address(&mut self) {
+        let index = self.index as u16;
+        if !self.next_address_change().is_some_and(|at| at.expired()) {
+            return;
+        }
+        if self.autoconnect_owns_initiator() {
+            // The next create goes out under a new address.
+            self.autoconn.cancelling = self
+                .send_command(op::HCI_LE_CREATE_CONNECTION_CANCEL, &[])
+                .is_ok();
+            if !self.autoconn.cancelling {
+                identity::keep_own_rpa(index);
+            }
+            return;
+        }
+        let Some(address) = crate::mgmt::renew_advertised_address(index) else {
+            identity::keep_own_rpa(index);
+            return;
+        };
+        for (opcode, params) in [
+            (op::HCI_LE_SET_ADVERTISING_ENABLE, &[0x00][..]),
+            (op::HCI_LE_SET_RANDOM_ADDRESS, &address[..]),
+            (op::HCI_LE_SET_ADVERTISING_ENABLE, &[0x01][..]),
+        ] {
+            let _ = self.send_command(opcode, params);
+        }
+    }
+
+    /// The keys this side hands out in a pairing and asks for (Linux
+    /// `build_pairing_cmd`).
+    fn key_offer(&self) -> smp::KeyOffer {
+        let index = self.index as u16;
+        smp::KeyOffer {
+            bonding: crate::mgmt::bondable(index),
+            own_identity: crate::mgmt::local_irk(index).map(|irk| smp::OwnIdentity {
+                irk,
+                address: self.local_addr(),
+            }),
+            peer_identity: identity::resolving(index),
+        }
     }
 
     fn connection_mut(&mut self, handle: u16) -> Option<&mut Connection> {
@@ -2957,7 +3076,7 @@ impl PumpCore {
         if !self.central.at_rest() {
             return Err(CentralError::WrongPhase);
         }
-        self.send_command(op::HCI_LE_SET_SCAN_PARAMETERS, &params.encode())
+        self.send_scan_parameters(params)
             .map_err(|_| CentralError::Transport)?;
         self.central.note_parameters_sent();
         Ok(())
@@ -3018,7 +3137,7 @@ impl PumpCore {
             }
             CentralPhase::Idle | CentralPhase::Connected => {
                 let cc = self.create_connection_to(peer_address_type, peer_address);
-                self.send_command(op::HCI_LE_CREATE_CONNECTION, &cc.encode())
+                self.send_create_connection(cc)
                     .map_err(|_| CentralError::Transport)?;
                 self.central.note_connecting();
                 Ok(())
@@ -3061,7 +3180,7 @@ impl PumpCore {
                 Ok(())
             }
             CentralPhase::Idle | CentralPhase::Connected => {
-                self.send_command(op::HCI_LE_EXTENDED_CREATE_CONNECTION, &encoded)
+                self.send_extended_create(&encoded)
                     .map_err(|_| CentralError::Transport)?;
                 self.central.note_connecting();
                 Ok(())
@@ -3078,13 +3197,9 @@ impl PumpCore {
     /// rather than leaving a half-issued initiation behind.
     fn issue_pending_connect(&mut self, pending: PendingConnect) {
         let issued = match &pending {
-            PendingConnect::Legacy(cc) => self
-                .send_command(op::HCI_LE_CREATE_CONNECTION, &cc.encode())
-                .is_ok(),
+            PendingConnect::Legacy(cc) => self.send_create_connection(*cc).is_ok(),
             PendingConnect::Extended(ecc) => match ecc.encode() {
-                Some(params) => self
-                    .send_command(op::HCI_LE_EXTENDED_CREATE_CONNECTION, &params)
-                    .is_ok(),
+                Some(params) => self.send_extended_create(&params).is_ok(),
                 None => false,
             },
         };
@@ -3304,10 +3419,7 @@ impl PumpCore {
         match self.autoconn.deferred.take() {
             Some(Deferred::Connect(pending)) => self.issue_pending_connect(pending),
             Some(Deferred::Scan(params)) => {
-                if self
-                    .send_command(op::HCI_LE_SET_SCAN_PARAMETERS, &params.encode())
-                    .is_ok()
-                {
+                if self.send_scan_parameters(params).is_ok() {
                     self.central.note_parameters_sent();
                 }
             }
@@ -3437,10 +3549,7 @@ impl PumpCore {
                 apply_conn_params(&mut cc, p);
             }
         }
-        if self
-            .send_command(op::HCI_LE_CREATE_CONNECTION, &cc.encode())
-            .is_ok()
-        {
+        if self.send_create_connection(cc).is_ok() {
             self.central.note_connecting();
             self.autoconn.connecting = true;
         } else {
@@ -4895,8 +5004,7 @@ impl PumpCore {
         io: smp::IoCapability,
         mitm: bool,
     ) -> Result<(), SmpInitiateError> {
-        let local = self.local_addr();
-        let (peer, on_air) = {
+        let (peer, on_air, local) = {
             let conn = self
                 .connections
                 .iter()
@@ -4908,12 +5016,13 @@ impl PumpCore {
             if conn.smp.is_some() {
                 return Err(SmpInitiateError::AlreadyPairing);
             }
-            (conn.peer_addr, conn.on_air)
+            (conn.peer_addr, conn.on_air, conn.own_on_air)
         };
         if !self.bonds.has_room_for(&peer) {
             return Err(SmpInitiateError::NoRoom);
         }
         let mut initiator = Initiator::with_io_capability(NarfSmpCrypto, local, on_air, io);
+        initiator.offer(self.key_offer());
         if let Some(oob) = crate::mgmt::remote_oob(self.index as u16, &peer) {
             initiator.set_peer_oob(oob);
         }
@@ -5483,6 +5592,12 @@ impl PumpCore {
             let peer = identity::resolve(self.index as u16, &named);
             let mut mgmt_peer = peer;
             mgmt_peer[0] += 1;
+            // A peer that has connected to an advertisement ends it.
+            let advertised = if central_completed {
+                None
+            } else {
+                identity::set_advertised(self.index as u16, None)
+            };
             if crate::mgmt::is_blocked(self.index as u16, &mgmt_peer) {
                 let _ = self.send_command(
                     op::HCI_DISCONNECT,
@@ -5508,6 +5623,19 @@ impl PumpCore {
             self.connections.retain(|c| c.handle != handle);
             let mut conn = Connection::new(handle, true, peer);
             conn.on_air = on_air;
+            // This side's address: the one it called or advertised from,
+            // unless the controller made its own (Linux
+            // `le_conn_update_addr`).
+            let own = if central_completed {
+                self.initiating_as
+            } else {
+                advertised.unwrap_or_else(|| self.local_addr())
+            };
+            conn.own_on_air = if cc.local_rpa == [0; 6] {
+                own
+            } else {
+                le_address(1, &cc.local_rpa)
+            };
             // Central-role connections gain a GATT client record
             // (#1313); peripheral-role connections keep
             // server-only dispatch.
@@ -5991,6 +6119,9 @@ impl PumpCore {
                         if cc.opcode == op::HCI_RESET && status == 0 {
                             self.on_controller_reset();
                         }
+                        if cc.opcode == op::HCI_LE_SET_RANDOM_ADDRESS && status != 0 {
+                            identity::set_programmed(self.index as u16, None);
+                        }
                         self.on_key_size_read(cc.opcode, status, cc.return_params);
                         self.on_features_refused(cc.opcode, status);
                         self.on_ext_adv_command_done(
@@ -6057,6 +6188,11 @@ impl PumpCore {
     /// out its keys, or ends.
     fn on_encryption_change(&mut self, handle: u16, status: u8, enabled: u8) {
         let ok = status == 0;
+        // A private address is not used past a link that did not get
+        // encrypted under it (Linux `hci_encrypt_change_evt`).
+        if !ok && self.connection(handle).is_some_and(|c| c.le) {
+            identity::expire_own_rpa(self.index as u16);
+        }
         // A BR/EDR pairing waiting on encryption ends here (LE pairings
         // are SMP's, below).
         if self.connection(handle).is_some_and(|c| !c.le) {
@@ -6526,7 +6662,7 @@ impl PumpCore {
         // pairing, so a Just Works one needs the user's yes.
         let peer = self.connections[conn_idx].peer_addr;
         let on_air = self.connections[conn_idx].on_air;
-        let local = self.local_addr();
+        let local = self.connections[conn_idx].own_on_air;
         let io = self.smp_io_capability();
         let oob = crate::mgmt::remote_oob(self.index as u16, &peer);
         if pdu.code == smp::SMP_SECURITY_REQUEST {
@@ -6535,6 +6671,7 @@ impl PumpCore {
             // consumed by starting the initiator — it is not fed into
             // the new machine.
             let mut initiator = Initiator::with_io_capability(NarfSmpCrypto, local, on_air, io);
+            initiator.offer(self.key_offer());
             initiator.confirm_just_works = true;
             if let Some(oob) = oob {
                 initiator.set_peer_oob(oob);
@@ -6545,6 +6682,7 @@ impl PumpCore {
             return false;
         }
         let mut responder = Responder::with_io_capability(NarfSmpCrypto, on_air, local, io);
+        responder.offer(self.key_offer());
         responder.confirm_just_works = true;
         responder.mitm_required = self
             .central_answered(conn_idx)
@@ -9210,6 +9348,11 @@ mod tests {
         crate::mgmt::__test_reset();
     }
 
+    /// Have pairings hand out this side's identity and ask for the peer's.
+    fn exchange_identities() {
+        crate::mgmt::__test_set_privacy(0, Some([0x5E; 16]));
+    }
+
     /// Set whether controller 0 bonds (mgmt SET_BONDABLE), which it
     /// does not do until userspace asks for it.
     fn set_bondable(on: bool) {
@@ -10634,7 +10777,7 @@ mod tests {
             .map_err(|_| "responder rejected the pairing request")?;
         if out.len() != 1
             || out[0].code != smp::SMP_PAIRING_RESPONSE
-            || out[0].payload != [0x01, 0x00, 0x0D, 16, 0x06, 0x06]
+            || out[0].payload != [0x01, 0x00, 0x0D, 16, 0x00, 0x00]
         {
             return Err("pairing response payload is not the responder feature set");
         }
@@ -13773,6 +13916,7 @@ mod tests {
             return Err("bring-up against fake controller failed");
         }
         set_bondable(true);
+        exchange_identities();
         fake.enqueue_event(le_connection_complete(SMP888_HANDLE, SMP888_PEER6));
         let _ = pump_once(0);
         if connection_count(0) != Some(1) {
@@ -17883,6 +18027,9 @@ mod tests {
     /// mgmt-driven MITM fixtures below.
     fn mgmt_pair_bring_up(fake: &Arc<ScriptedTransport>) -> Result<(), &'static str> {
         smp888_bring_up_connect(fake)?;
+        // Power-on with privacy says more to the controller than these
+        // tests are about.
+        crate::mgmt::__test_set_privacy(0, None);
         enqueue_mgmt_power_on_ccs(fake);
         let on = crate::mgmt::handle(&mgmt_frame(MGMT_OP_SET_POWERED, 0, &[1]));
         if on.len() != 1
@@ -17892,6 +18039,7 @@ mod tests {
         {
             return Err("mgmt power-on failed");
         }
+        exchange_identities();
         Ok(())
     }
 
@@ -19497,6 +19645,7 @@ mod tests {
             return fail("a bonding request was not refused while not bondable");
         }
         set_bondable(true);
+        exchange_identities();
         let out = smp888_step_acls(&fake, core::slice::from_ref(&request), handle);
         if out
             != [alloc::vec![
@@ -19584,6 +19733,13 @@ mod tests {
         };
         let mut initiator = Initiator::new(NarfSmpCrypto, SMP_IAT, SMP_RAT);
         let mut responder = Responder::new(NarfSmpCrypto, SMP_IAT, SMP_RAT);
+        let offer = |irk, address| smp::KeyOffer {
+            own_identity: Some(smp::OwnIdentity { irk, address }),
+            peer_identity: true,
+            ..smp::KeyOffer::default()
+        };
+        initiator.offer(offer([0xA1; 16], SMP_IAT));
+        responder.offer(offer([0xB1; 16], SMP_RAT));
         let req = initiator.start();
         let out = match responder.feed(&req) {
             Ok(out) => out,
@@ -23249,6 +23405,7 @@ mod tests {
             let fake = Arc::new(ScriptedTransport::new());
             central_bring_up(fake.clone())?;
             set_bondable(true);
+            exchange_identities();
             fake.enqueue_event(random_connection(ID_HANDLE, ID_RPA, 0x00));
             let _ = with_core(0, |core| core.central.note_connecting());
             let _ = pump_once(0);
@@ -23321,6 +23478,7 @@ mod tests {
             let fake = Arc::new(ScriptedTransport::new());
             central_bring_up(fake.clone())?;
             set_bondable(true);
+            exchange_identities();
             let late = ID_HANDLE + 1;
             for (handle, address) in [(ID_HANDLE, ID_RPA), (late, [1, 2, 3, 4, 5, 0x46])] {
                 fake.enqueue_event(random_connection(handle, address, 0x00));
@@ -23356,6 +23514,98 @@ mod tests {
         })
     }
     kernel_test_in!("bluetooth/pump", smoke_pump_an_identity_is_given_once);
+
+    /// With privacy, scans and connects go out under one resolvable private
+    /// address, which pairings are computed over, and take a new one when it
+    /// has run out. A controller that makes its own says which it used.
+    fn smoke_pump_goes_out_under_a_private_address() -> TestResult {
+        run_fixture(|| {
+            test_entropy::install_stream(0x0123_4567_89AB_CDEF);
+            let fake = Arc::new(ScriptedTransport::new());
+            central_bring_up(fake.clone())?;
+            exchange_identities();
+            let programmed = || -> Vec<[u8; 6]> {
+                fake.sent_commands()
+                    .into_iter()
+                    .filter(|c| c.opcode == op::HCI_LE_SET_RANDOM_ADDRESS)
+                    .filter_map(|c| c.params.first_chunk::<6>().copied())
+                    .collect()
+            };
+            let last = |opcode: u16| {
+                fake.sent_commands()
+                    .into_iter()
+                    .rfind(|c| c.opcode == opcode)
+                    .map(|c| c.params)
+                    .unwrap_or_default()
+            };
+            if central_start_scan(0, gap::ScanParameters::default()).is_err() {
+                return Err("the scan did not start");
+            }
+            let addresses = programmed();
+            let [first] = addresses[..] else {
+                return Err("the scan has no address of its own");
+            };
+            // Own_Address_Type (§7.8.10) random.
+            if !identity::irk_matches(&[0x5E; 16], &first)
+                || last(op::HCI_LE_SET_SCAN_PARAMETERS).get(5) != Some(&1)
+            {
+                return Err("the scan does not go out under a private address");
+            }
+            // The scan does not come about; a connect uses the same address.
+            fake.enqueue_event(cc(op::HCI_LE_SET_SCAN_PARAMETERS, &[0x0C]));
+            let _ = pump_once(0);
+            let mut peer = [0u8; 6];
+            peer.copy_from_slice(&ID_PEER[1..]);
+            let connect = || central_connect(0, crate::gap::PeerAddressType::Random, peer).is_ok();
+            // Own_Address_Type (§7.8.12) random.
+            if !connect()
+                || programmed().len() != 1
+                || last(op::HCI_LE_CREATE_CONNECTION).get(12) != Some(&1)
+            {
+                return Err("the connect does not go out under the same address");
+            }
+            fake.enqueue_event(random_connection(ID_HANDLE, peer, 0x00));
+            let _ = pump_once(0);
+            let own = |handle| {
+                with_core(0, |core| core.connection(handle).map(|c| c.own_on_air)).flatten()
+            };
+            if own(ID_HANDLE) != Some(le_address(1, &first)) {
+                return Err("the link does not know this side's address");
+            }
+
+            identity::expire_own_rpa(0);
+            if !connect() {
+                return Err("the second connect did not start");
+            }
+            let addresses = programmed();
+            let [_, second] = addresses[..] else {
+                return Err("the address outlived its time");
+            };
+            if second == first || !identity::irk_matches(&[0x5E; 16], &second) {
+                return Err("the new address is no other one");
+            }
+            // LE Enhanced Connection Complete with Local_Resolvable_Private_
+            // Address (§7.7.65.10).
+            let mut params = alloc::vec![0x0A, 0x00, 0x48, 0x00, 0x00, 0x01];
+            params.extend_from_slice(&[0xE0, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5]);
+            params.extend_from_slice(&[1, 2, 3, 4, 5, 0x46]);
+            params.extend_from_slice(&[0; 6]);
+            params.extend_from_slice(&[0x28, 0, 0, 0, 0xF4, 0x01, 0]);
+            fake.enqueue_event(Event {
+                code: EventCode::LeMeta as u8,
+                params,
+            });
+            let _ = pump_once(0);
+            if own(0x0048) != Some([1, 1, 2, 3, 4, 5, 0x46]) {
+                return Err("the controller's own address was not taken");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!(
+        "bluetooth/pump",
+        smoke_pump_goes_out_under_a_private_address
+    );
 
     /// A full bond store refuses a new peer's pairing and takes a bonded
     /// one's. A legacy key serves one side of the link, next to the key for

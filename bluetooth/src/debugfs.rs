@@ -28,12 +28,14 @@
 //! - `identity_resolving_keys` (0400): the peers' keys, loaded or from a
 //!   pairing, newest first as `hci_add_irk`'s `list_add_rcu` leaves them,
 //!   each with the private address its peer was last seen under.
+//! - `rpa_timeout` (0644, `%llu`): for how many seconds a private address of
+//!   this side is used, 30 to 86400 (EINVAL otherwise), from the next one on.
 //!
 //! LINUX-GAP: not created — `features` (the bring-up reads no LMP / LE
 //! feature pages), `voice_setting`, `inquiry_cache`, `white_list*` /
 //! `resolv_list*` (sizes never read), `link_keys` (no BR/EDR link-key
-//! store), `long_term_keys`, and the tunables (`conn_info_*_age`, encryption-key
-//! sizes, `auto_accept_delay`, sniff/idle timeouts, `rpa_timeout`,
+//! store), `long_term_keys`, and the other tunables (`conn_info_*_age`,
+//! encryption-key sizes, `auto_accept_delay`, sniff/idle timeouts,
 //! `force_static_address`, LE connection and advertising parameters,
 //! `min/max_key_size`, `auth_payload_timeout`, `force_*`, `quirk_*`):
 //! NARF's pump uses fixed values for them, and a store nothing follows
@@ -49,7 +51,7 @@ use narf_filesystem::debugfs::{DebugDir, DebugFile};
 use narf_filesystem::FsError;
 
 use crate::controller::{self, ControllerInfo};
-use crate::identity::{BlockedKey, Irk};
+use crate::identity::{self, BlockedKey, Irk};
 
 /// `"%llu\n"`, the `debugfs_create_u8`/`u16` format.
 pub(crate) fn unsigned_text(value: u64) -> String {
@@ -174,6 +176,16 @@ fn state(index: usize) -> Result<crate::mgmt::DebugState, FsError> {
     ))
 }
 
+/// `rpa_timeout_set`.
+fn store_rpa_timeout(index: u16, text: &[u8]) -> Result<(), FsError> {
+    core::str::from_utf8(text)
+        .ok()
+        .and_then(|t| t.trim().parse::<u32>().ok())
+        .filter(|seconds| identity::set_rpa_timeout(index, *seconds))
+        .map(drop)
+        .ok_or(FsError::InvalidData)
+}
+
 /// The `hci_debugfs.c` text files NARF backs, with their modes.
 const FILES: [(&str, u16, Show); 14] = [
     ("hardware_error", 0o444, |i, out| {
@@ -273,6 +285,18 @@ fn refresh() {
         for (name, mode, show) in FILES {
             dir.ensure_file(name, || DebugFile::show(mode, move |out| show(index, out)));
         }
+        dir.ensure_file("rpa_timeout", || {
+            DebugFile::show(0o644, move |out| {
+                live(index)?;
+                let seconds = identity::rpa_timeout(index as u16);
+                out.push_str(&unsigned_text(seconds.into()));
+                Ok(())
+            })
+            .store(move |text| {
+                live(index)?;
+                store_rpa_timeout(index as u16, text)
+            })
+        });
     }
 }
 
@@ -469,6 +493,12 @@ mod tests {
                     && read("identity")?
                         == format!("11:22:33:44:55:66 (type 0) {zero} 00:00:00:00:00:00\n")
                     && read("remote_oob")?.is_empty()
+                    && read("blocked_keys")?.is_empty()
+                    && read("rpa_timeout")? == "900\n"
+                    && store_rpa_timeout(index as u16, b"29\n").is_err()
+                    && store_rpa_timeout(index as u16, b"60\n").is_ok()
+                    && read("rpa_timeout")? == "60\n"
+                    && mode("rpa_timeout")? == 0o644
                     && mode("identity")? == 0o400
                     && mode("remote_oob")? == 0o400
                     && mode("dev_class")? == 0o444,

@@ -309,9 +309,11 @@ identity and complete firmware/protocol enable before generic HCI commands.
   them), `blocked_keys`, `remote_oob`, `use_debug_keys` and `sc_only_mode` (`N`),
   `dev_class`, `identity`, `random_address`, `static_address` and
   `identity_resolving_keys` in `hci_debugfs.c`'s formats, from
-  `ControllerInfo` and `mgmt::debug_state(index)`. `features`, key stores
-  without the fields Linux prints, and every tunable are not created: the
-  bring-up reads no feature pages and the pump's parameters are fixed.
+  `ControllerInfo` and `mgmt::debug_state(index)`, and the tunable
+  `rpa_timeout` (0644, 30 to 86400 seconds). `features`, key stores
+  without the fields Linux prints, and every other tunable are not
+  created: the bring-up reads no feature pages and the pump's other
+  parameters are fixed.
 - `pump` — the HCI event/ACL driver task. `pump::notify_controller_ready(index)`
   (called by both registration paths above) registers a per-controller
   `PumpCore`; `pump::enable_spawning()` (Stage::Late `bluetooth-pump`
@@ -441,7 +443,8 @@ identity and complete firmware/protocol enable before generic HCI commands.
   (Set Advertising Parameters / Data / Scan Response Data /
   Advertise Enable; mode 0x02 connectable, 0x01 non-connectable
   with a fresh non-resolvable random address when connectable
-  is off) and is re-applied on power-on. READ_ADV_FEATURES /
+  is off) and is re-applied on power-on; an advertisement that is
+  on the air stops before it changes. READ_ADV_FEATURES /
   GET_ADV_SIZE_INFO report the legacy advertising caps honestly
   (31-byte payloads, the managed-record flags the render supports,
   one instance — the single legacy set) with the kernel's
@@ -460,10 +463,9 @@ identity and complete firmware/protocol enable before generic HCI commands.
   SET_STATIC_ADDRESS records a static-random identity address
   (powered is REJECTED, non-ANY needs the static bits) and
   SET_PRIVACY records mode + local IRK (powered is REJECTED);
-  power-on programs the random address — an RPA generated from
-  HCI LE Rand + LE Encrypt (`ah`) when privacy is on, else the
-  static address — and, in a controller with address resolution
-  (LE feature LL Privacy), the resolving list from the
+  power-on programs the random address — an RPA when privacy is
+  on, else the static address — and, in a controller with address
+  resolution (LE feature LL Privacy), the resolving list from the
   loaded IRKs (Clear + Add per entry + Address Resolution
   Enable). LOAD_LONG_TERM_KEYS replaces all bonds with the
   accepted LTKs (invalid entries, the debug key type and blocked
@@ -478,9 +480,7 @@ identity and complete firmware/protocol enable before generic HCI commands.
   pump task is draining the same transport a completion can be
   consumed by the pump instead (a single command path via the
   pump/CmdQueue is the follow-up); the discoverable timeout is
-  accepted but never enforced (no mgmt timer); the RPA is
-  generated once per power epoch and never rotated (no mgmt
-  timer); power-off does not drop live pump connections.
+  accepted but never enforced (no mgmt timer); power-off does not drop live pump connections.
   GATT client (issue #1313): `pump::gatt_client_discover_services` /
   `discover_characteristics` / `discover_descriptors` / `read` /
   `write` / `subscribe` issue ATT requests over a central-role
@@ -737,6 +737,19 @@ identity and complete firmware/protocol enable before generic HCI commands.
   came from another link while the pairing was under way, and a blocked IRK
   is refused (0x0A). A bond or IRK that is replaced or removed is
   overwritten.
+  This side's own identity is its public address, or the static address
+  where that is in use. With privacy (SET_PRIVACY) it scans, connects and
+  advertises under a resolvable private address made with its own IRK; in
+  mode 0x02 an advertisement shows the identity address while this side is
+  discoverable and bondable (Linux `adv_use_rpa`). The address is replaced
+  after `rpa_timeout` seconds (900 unless debugfs says otherwise) or a link
+  that could not be encrypted: with the next scan or connect, in place for
+  an advertisement on the air or a background create, and never under a scan
+  or connect that is in flight. Without a private address to be had, nothing
+  goes out in its place.
+  A pairing offers IdKey (own IRK and identity address) only with privacy,
+  and asks for the peer's once LOAD_IRKS or SET_PRIVACY has been used, as
+  Linux `build_pairing_cmd` does (`smp::KeyOffer`).
 - **LE auto-connect** (`autoconnect`, `pump`): mgmt ADD_DEVICE with action
   0x02 marks an LE identity address (public or static random) for
   auto-connect, REMOVE_DEVICE clears one peer or (zero address, type 0)
@@ -871,7 +884,7 @@ identity and complete firmware/protocol enable before generic HCI commands.
   primitives injected through `SmpCrypto` trait (P-256 keygen +
   DH, AES-CMAC, RNG); keygen and RNG return `None` without entropy
   and DH returns `None` for a point off the curve. A session draws
-  its nonce, key pair, IRK and CSRK before its first PDU and fails
+  its nonce, key pair and CSRK before its first PDU and fails
   (Pairing Failed 0x08) at the feature exchange when any is missing.
   Both roles refuse a peer key that is not on P-256 or repeats their
   own X coordinate (0x08) before they answer it. With
@@ -880,8 +893,9 @@ identity and complete firmware/protocol enable before generic HCI commands.
 - **Bonding** (`bond_store` + pump SMP session): both roles negotiate
   bonding (both Bonding_Flags == 01) and Phase 3 key distribution
   (§3.6.1: IdKey + Sign, negotiated as the intersection of the two
-  sides' distribution bytes; EncKey ignored for LE Secure
-  Connections, LinkKey out of scope). After authentication every
+  sides' distribution bytes, which is what the response names;
+  EncKey ignored for LE Secure Connections, LinkKey out of scope;
+  `KeyOffer` says what a side offers and asks for). After authentication every
   session, bonding or not, parks at AuthComplete until the link is
   encrypted — distribution PDUs are only legal on an encrypted
   link (§3.6.4–§3.6.6) — then the Peripheral distributes first, then the

@@ -807,6 +807,7 @@ impl PumpCore {
                 ]
             })
             .flatten()
+            .chain(self.next_address_change())
             .min()
     }
 
@@ -814,6 +815,7 @@ impl PumpCore {
     /// `smp_timeout`), and close channels whose link has been without
     /// encryption for too long (`l2cap_chan_timeout`).
     pub(super) fn run_link_timeouts(&mut self) {
+        self.change_address();
         for conn_idx in 0..self.connections.len() {
             let conn = &mut self.connections[conn_idx];
             let handle = conn.handle;

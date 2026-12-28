@@ -645,19 +645,63 @@ pub enum PairingError {
     KnownIdentity,
 }
 
+/// Who this side is, as Phase 3 tells the peer.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct OwnIdentity {
+    /// The key this side makes its resolvable private addresses with.
+    pub irk: [u8; 16],
+    /// Its identity address: type byte + BD_ADDR.
+    pub address: [u8; 7],
+}
+
+/// What this side brings to a pairing (Linux `build_pairing_cmd`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct KeyOffer {
+    /// The keys are to be kept (Bonding_Flags 01).
+    pub bonding: bool,
+    /// This side's identity, which a peer needs only when this side goes
+    /// out under private addresses.
+    pub own_identity: Option<OwnIdentity>,
+    /// Ask who the peer is.
+    pub peer_identity: bool,
+}
+
+impl Default for KeyOffer {
+    fn default() -> Self {
+        Self {
+            bonding: true,
+            own_identity: None,
+            peer_identity: false,
+        }
+    }
+}
+
+impl KeyOffer {
+    /// The key distribution fields for this side's keys and the peer's.
+    fn distribution(&self) -> (u8, u8) {
+        let sign = if self.bonding { DIST_SIGN } else { 0 };
+        let id = |wanted| if wanted { DIST_IDKEY } else { 0 };
+        (
+            sign | id(self.own_identity.is_some()),
+            sign | id(self.peer_identity),
+        )
+    }
+
+    /// `auth_req` with the Bonding_Flags of this offer.
+    fn auth_req(&self, auth_req: u8) -> u8 {
+        (auth_req & !0x03) | if self.bonding { AUTH_BONDING } else { 0 }
+    }
+}
+
 /// Every secret one pairing draws before its first PDU: the round
-/// nonce, the ECDH key pair, and the IRK and CSRK Phase 3 hands out.
-/// The IRK and CSRK are fresh randoms per pairing — a stable device
-/// IRK (so a peer's stored bond can resolve our RPA across pairings)
-/// is future work; a fresh IRK per pairing is conformant, it only
-/// forfeits RPA resolution by previously-bonded peers.
+/// nonce, the ECDH key pair, and the CSRK Phase 3 hands out, which is
+/// a fresh random per pairing.
 #[derive(Debug)]
 struct SessionSecrets {
     nonce: [u8; 16],
     priv_key: [u8; 32],
     pub_x: [u8; 32],
     pub_y: [u8; 32],
-    irk: [u8; 16],
     csrk: [u8; 16],
 }
 
@@ -665,7 +709,6 @@ impl Drop for SessionSecrets {
     fn drop(&mut self) {
         self.nonce.zeroize();
         self.priv_key.zeroize();
-        self.irk.zeroize();
         self.csrk.zeroize();
     }
 }
@@ -681,7 +724,6 @@ impl SessionSecrets {
             priv_key,
             pub_x,
             pub_y,
-            irk: crypto.rand128()?,
             csrk: crypto.rand128()?,
         })
     }
@@ -721,22 +763,19 @@ fn agree_dh_key(
 /// set, in §3.6.1 order: Identity Information, Identity Address
 /// Information, Signing Information.
 fn own_distribution_pdus(
-    irk: &[u8; 16],
+    identity: Option<OwnIdentity>,
     csrk: &[u8; 16],
     dist_send: u8,
-    own_addr: &[u8; 7],
 ) -> Vec<Pdu> {
     let mut out = Vec::new();
-    if dist_send & DIST_IDKEY != 0 {
+    if let Some(identity) = identity.filter(|_| dist_send & DIST_IDKEY != 0) {
         out.push(Pdu {
             code: SMP_IDENTITY_INFORMATION,
-            payload: irk.to_vec(),
+            payload: identity.irk.to_vec(),
         });
-        let mut addr = Vec::with_capacity(7);
-        addr.extend_from_slice(own_addr);
         out.push(Pdu {
             code: SMP_IDENTITY_ADDRESS_INFORMATION,
-            payload: addr,
+            payload: identity.address.to_vec(),
         });
     }
     if dist_send & DIST_SIGN != 0 {
@@ -869,13 +908,12 @@ pub struct Initiator<C: SmpCrypto> {
     /// non-bonded pairing's LTK lives for the connection only.
     pub bonded: bool,
     /// Keys this side sends in Phase 3, negotiated as (own byte) ∩
-    /// (peer byte) masked to [`DIST_SUPPORTED`]. Zero when not
-    /// bonding or when nothing was negotiated.
+    /// (peer byte) masked to [`DIST_SUPPORTED`].
     dist_send: u8,
     /// Keys the peer sends in Phase 3, same negotiation.
     dist_expect: u8,
-    /// IRK and CSRK this side hands out in Phase 3.
-    dist_irk: [u8; 16],
+    /// The identity and the CSRK this side hands out in Phase 3.
+    own_identity: Option<OwnIdentity>,
     dist_csrk: [u8; 16],
     /// True after Identity Information arrived while expecting
     /// IdKey — the next PDU must be Identity Address Information.
@@ -897,7 +935,9 @@ impl<C: SmpCrypto> Drop for Initiator<C> {
         self.passkey.zeroize();
         self.r_own.zeroize();
         self.r_peer.zeroize();
-        self.dist_irk.zeroize();
+        if let Some(own) = self.own_identity.as_mut() {
+            own.irk.zeroize();
+        }
         self.dist_csrk.zeroize();
         self.peer_irk.zeroize();
         self.peer_csrk.zeroize();
@@ -923,10 +963,9 @@ impl<C: SmpCrypto> Initiator<C> {
         rat_addr: [u8; 7],
         io: IoCapability,
     ) -> Self {
-        let (priv_key, na, pub_x, pub_y, dist_irk, dist_csrk) = match SessionSecrets::draw(&crypto)
-        {
-            Some(s) => (Some(s.priv_key), s.nonce, s.pub_x, s.pub_y, s.irk, s.csrk),
-            None => (None, [0; 16], [0; 32], [0; 32], [0; 16], [0; 16]),
+        let (priv_key, na, pub_x, pub_y, dist_csrk) = match SessionSecrets::draw(&crypto) {
+            Some(s) => (Some(s.priv_key), s.nonce, s.pub_x, s.pub_y, s.csrk),
+            None => (None, [0; 16], [0; 32], [0; 32], [0; 16]),
         };
         let mitm = io != IoCapability::NoInputNoOutput;
         Self {
@@ -951,13 +990,9 @@ impl<C: SmpCrypto> Initiator<C> {
                 oob_data_flag: 0,
                 auth_req: AUTH_BONDING | AUTH_SC | if mitm { AUTH_MITM } else { 0 },
                 max_encryption_key_size: 16,
-                // Offer IdKey + Sign and request the same. The
-                // negotiated set is the intersection (§3.6.1: "The
-                // Peripheral shall not set to one any flag in the
-                // Response that the Central has set to zero in the
-                // Request"), so offering both never over-promises.
-                initiator_key_distribution: DIST_SUPPORTED,
-                responder_key_distribution: DIST_SUPPORTED,
+                // As in KeyOffer::default().
+                initiator_key_distribution: DIST_SIGN,
+                responder_key_distribution: DIST_SIGN,
             },
             peer_features: PairingFeatureExchange {
                 io_capability: 0,
@@ -979,13 +1014,23 @@ impl<C: SmpCrypto> Initiator<C> {
             bonded: false,
             dist_send: 0,
             dist_expect: 0,
-            dist_irk,
+            own_identity: None,
             dist_csrk,
             got_identity: false,
             peer_irk: None,
             peer_identity_addr: None,
             peer_csrk: None,
         }
+    }
+
+    /// Say which keys this side hands out and asks for, in place of
+    /// [`KeyOffer::default`]. Set before [`Self::start`].
+    pub fn offer(&mut self, offer: KeyOffer) {
+        let (own, peers) = offer.distribution();
+        self.features.auth_req = offer.auth_req(self.features.auth_req);
+        self.features.initiator_key_distribution = own;
+        self.features.responder_key_distribution = peers;
+        self.own_identity = offer.own_identity;
     }
 
     /// Ask for a key protected against a middleman, whatever this side's
@@ -1165,12 +1210,7 @@ impl<C: SmpCrypto> Initiator<C> {
         }
         if self.dist_expect == 0 {
             self.state = PairingState::Done;
-            return own_distribution_pdus(
-                &self.dist_irk,
-                &self.dist_csrk,
-                self.dist_send,
-                &self.iat_addr,
-            );
+            return own_distribution_pdus(self.own_identity, &self.dist_csrk, self.dist_send);
         }
         self.state = PairingState::WaitDistribution;
         Vec::new()
@@ -1190,10 +1230,9 @@ impl<C: SmpCrypto> Initiator<C> {
         }
         self.state = PairingState::Done;
         Ok(own_distribution_pdus(
-            &self.dist_irk,
+            self.own_identity,
             &self.dist_csrk,
             self.dist_send,
-            &self.iat_addr,
         ))
     }
 
@@ -1247,17 +1286,13 @@ impl<C: SmpCrypto> Initiator<C> {
         // byte, its expect set its own responder byte ∩ the peer's
         // responder byte — each masked to the bits this lane
         // implements (EncKey ignored for SC, LinkKey out of scope).
-        // Without bonding the distribution bytes are ignored and
-        // the pairing completes at authentication, as before.
         self.bonded = (self.features.auth_req & 0x03) == 0x01 && (peer.auth_req & 0x03) == 0x01;
-        if self.bonded {
-            self.dist_send = self.features.initiator_key_distribution
-                & peer.initiator_key_distribution
-                & DIST_SUPPORTED;
-            self.dist_expect = self.features.responder_key_distribution
-                & peer.responder_key_distribution
-                & DIST_SUPPORTED;
-        }
+        self.dist_send = self.features.initiator_key_distribution
+            & peer.initiator_key_distribution
+            & DIST_SUPPORTED;
+        self.dist_expect = self.features.responder_key_distribution
+            & peer.responder_key_distribution
+            & DIST_SUPPORTED;
 
         // Send our public key.
         let mut pk = Vec::with_capacity(64);
@@ -1669,8 +1704,8 @@ pub struct Responder<C: SmpCrypto> {
     dist_send: u8,
     /// Keys the peer sends in Phase 3, same negotiation.
     dist_expect: u8,
-    /// IRK and CSRK this side hands out in Phase 3.
-    dist_irk: [u8; 16],
+    /// The identity and the CSRK this side hands out in Phase 3.
+    own_identity: Option<OwnIdentity>,
     dist_csrk: [u8; 16],
     /// True after Identity Information arrived while expecting
     /// IdKey — the next PDU must be Identity Address Information.
@@ -1692,7 +1727,9 @@ impl<C: SmpCrypto> Drop for Responder<C> {
         self.passkey.zeroize();
         self.r_own.zeroize();
         self.r_peer.zeroize();
-        self.dist_irk.zeroize();
+        if let Some(own) = self.own_identity.as_mut() {
+            own.irk.zeroize();
+        }
         self.dist_csrk.zeroize();
         self.peer_irk.zeroize();
         self.peer_csrk.zeroize();
@@ -1716,10 +1753,9 @@ impl<C: SmpCrypto> Responder<C> {
         rat_addr: [u8; 7],
         io: IoCapability,
     ) -> Self {
-        let (priv_key, nb, pub_x, pub_y, dist_irk, dist_csrk) = match SessionSecrets::draw(&crypto)
-        {
-            Some(s) => (Some(s.priv_key), s.nonce, s.pub_x, s.pub_y, s.irk, s.csrk),
-            None => (None, [0; 16], [0; 32], [0; 32], [0; 16], [0; 16]),
+        let (priv_key, nb, pub_x, pub_y, dist_csrk) = match SessionSecrets::draw(&crypto) {
+            Some(s) => (Some(s.priv_key), s.nonce, s.pub_x, s.pub_y, s.csrk),
+            None => (None, [0; 16], [0; 32], [0; 32], [0; 16]),
         };
         let mitm = io != IoCapability::NoInputNoOutput;
         Self {
@@ -1744,11 +1780,9 @@ impl<C: SmpCrypto> Responder<C> {
                 oob_data_flag: 0,
                 auth_req: AUTH_BONDING | AUTH_SC | if mitm { AUTH_MITM } else { 0 },
                 max_encryption_key_size: 16,
-                // Same offer as the initiator: IdKey + Sign, both
-                // directions. The negotiated set is the
-                // intersection, so this never over-promises.
-                initiator_key_distribution: DIST_SUPPORTED,
-                responder_key_distribution: DIST_SUPPORTED,
+                // As in KeyOffer::default().
+                initiator_key_distribution: DIST_SIGN,
+                responder_key_distribution: DIST_SIGN,
             },
             features_peer: PairingFeatureExchange {
                 io_capability: 0,
@@ -1771,13 +1805,23 @@ impl<C: SmpCrypto> Responder<C> {
             bonded: false,
             dist_send: 0,
             dist_expect: 0,
-            dist_irk,
+            own_identity: None,
             dist_csrk,
             got_identity: false,
             peer_irk: None,
             peer_identity_addr: None,
             peer_csrk: None,
         }
+    }
+
+    /// Say which keys this side hands out and asks for, in place of
+    /// [`KeyOffer::default`]. Set before the Pairing Request arrives.
+    pub fn offer(&mut self, offer: KeyOffer) {
+        let (own, peers) = offer.distribution();
+        self.features_local.auth_req = offer.auth_req(self.features_local.auth_req);
+        self.features_local.responder_key_distribution = own;
+        self.features_local.initiator_key_distribution = peers;
+        self.own_identity = offer.own_identity;
     }
 
     /// Record the peer's OOB data (from mgmt ADD_REMOTE_OOB_DATA)
@@ -1908,12 +1952,7 @@ impl<C: SmpCrypto> Responder<C> {
         if self.state != ResponderState::AuthComplete {
             return Vec::new();
         }
-        let out = own_distribution_pdus(
-            &self.dist_irk,
-            &self.dist_csrk,
-            self.dist_send,
-            &self.rat_addr,
-        );
+        let out = own_distribution_pdus(self.own_identity, &self.dist_csrk, self.dist_send);
         if self.dist_expect == 0 {
             self.state = ResponderState::Done;
         } else {
@@ -1985,18 +2024,20 @@ impl<C: SmpCrypto> Responder<C> {
         // mirrored from the initiator side: the responder's send
         // set is its own responder byte ∩ the peer's responder
         // byte, its expect set its own initiator byte ∩ the peer's
-        // initiator byte — each masked to DIST_SUPPORTED. Without
-        // bonding the distribution bytes are ignored.
+        // initiator byte — each masked to DIST_SUPPORTED. The
+        // response names just these: "The Peripheral shall not set
+        // to one any flag in the Response that the Central has set
+        // to zero in the Request".
         self.bonded =
             (peer.auth_req & 0x03) == 0x01 && (self.features_local.auth_req & 0x03) == 0x01;
-        if self.bonded {
-            self.dist_send = self.features_local.responder_key_distribution
-                & peer.responder_key_distribution
-                & DIST_SUPPORTED;
-            self.dist_expect = self.features_local.initiator_key_distribution
-                & peer.initiator_key_distribution
-                & DIST_SUPPORTED;
-        }
+        self.dist_send = self.features_local.responder_key_distribution
+            & peer.responder_key_distribution
+            & DIST_SUPPORTED;
+        self.dist_expect = self.features_local.initiator_key_distribution
+            & peer.initiator_key_distribution
+            & DIST_SUPPORTED;
+        self.features_local.responder_key_distribution = self.dist_send;
+        self.features_local.initiator_key_distribution = self.dist_expect;
 
         let rsp = self.features_local.encode(SMP_PAIRING_RESPONSE);
         self.state = ResponderState::GotRequest;

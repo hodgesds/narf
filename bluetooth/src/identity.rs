@@ -4,8 +4,9 @@
 
 //! Who LE devices are: the identity resolving keys (IRKs) a controller's
 //! peers have handed out, the identity a resolvable private address stands
-//! for, and the keys userspace has blocked. Linux keeps the same in
-//! `hdev->identity_resolving_keys` and `hdev->blocked_keys`
+//! for, the keys userspace has blocked, and the resolvable private address
+//! this side goes out under itself. Linux keeps the same in
+//! `hdev->identity_resolving_keys`, `hdev->blocked_keys` and `hdev->rpa`
 //! (`net/bluetooth/hci_core.c`, `net/bluetooth/smp.c`).
 //!
 //! An address here is `[type, bd_addr]` with type 0 for public and 1 for
@@ -22,11 +23,20 @@ use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::{shared_vec, SharedAlloc, SharedVec};
+use narf_time::Deadline;
 use zeroize::Zeroize;
+
+use crate::smp::SmpCrypto;
 
 /// How many IRKs a controller keeps: as many as one LOAD_IRKS can carry
 /// (Linux `load_irks`, `max_irk_count`).
 pub(crate) const MAX_IRKS: usize = (u16::MAX as usize - 2) / 23;
+
+/// For how many seconds a resolvable private address of this side is used
+/// (Linux `DEFAULT_RPA_TIMEOUT`), and the bounds of another setting (Linux
+/// `rpa_timeout_set`).
+const DEFAULT_RPA_TIMEOUT: u32 = 15 * 60;
+const RPA_TIMEOUTS: core::ops::RangeInclusive<u32> = 30..=24 * 60 * 60;
 
 /// One peer's IRK (Linux `struct smp_irk`), overwritten when it goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,6 +84,24 @@ struct Controller {
     index: u16,
     irks: SharedVec<Irk>,
     blocked: SharedVec<BlockedKey>,
+    /// Peers are asked for their identity: userspace knows of IRKs (Linux
+    /// `HCI_RPA_RESOLVING`).
+    resolving: bool,
+    /// This side's resolvable private address, and when it has run out.
+    own_rpa: Option<([u8; 6], Deadline)>,
+    rpa_timeout: u32,
+    /// The random address the controller was told of last.
+    programmed: Option<[u8; 6]>,
+    /// The address, with its type, that the advertisement on the air goes
+    /// out under.
+    advertised: Option<[u8; 7]>,
+}
+
+impl Controller {
+    /// When an address taken up now runs out.
+    fn rpa_until(&self) -> Deadline {
+        Deadline::after_ms(u64::from(self.rpa_timeout) * 1000)
+    }
 }
 
 static CONTROLLERS: IrqSafeSpinLock<SharedVec<Controller>> =
@@ -89,6 +117,11 @@ fn with<R>(index: u16, f: impl FnOnce(&mut Controller) -> R) -> R {
                 index,
                 irks: shared_vec(),
                 blocked: shared_vec(),
+                resolving: false,
+                own_rpa: None,
+                rpa_timeout: DEFAULT_RPA_TIMEOUT,
+                programmed: None,
+                advertised: None,
             });
             all.len() - 1
         }
@@ -129,6 +162,115 @@ fn ah(irk: &[u8; 16], prand: [u8; 3]) -> [u8; 3] {
 /// `smp_irk_matches`).
 pub(crate) fn irk_matches(irk: &[u8; 16], rpa: &[u8; 6]) -> bool {
     ah(irk, [rpa[3], rpa[4], rpa[5]]) == rpa[..3]
+}
+
+/// A resolvable private address made with `irk` (Linux
+/// `smp_generate_rpa`), or `None` without entropy.
+fn generate_rpa(irk: &[u8; 16]) -> Option<[u8; 6]> {
+    let random = crate::pump::NarfSmpCrypto.rand128()?;
+    // The random part is neither all zeros nor all ones (Vol 6 Part B
+    // §1.3.2.2).
+    let part = random.chunks_exact(3).find(|r| {
+        let top = r[2] & 0x3F;
+        (r[0], r[1], top) != (0, 0, 0) && (r[0], r[1], top) != (0xFF, 0xFF, 0x3F)
+    })?;
+    let prand = [part[0], part[1], (part[2] & 0x3F) | 0x40];
+    let hash = ah(irk, prand);
+    Some([hash[0], hash[1], hash[2], prand[0], prand[1], prand[2]])
+}
+
+/// The resolvable private address controller `index` goes out under with
+/// `irk`, a new one when the last has run out (Linux
+/// `hci_update_random_address_sync`). `None` without entropy.
+pub(crate) fn own_rpa(index: u16, irk: &[u8; 16]) -> Option<[u8; 6]> {
+    if let Some((rpa, _)) = with(index, |c| c.own_rpa).filter(|(_, until)| !until.expired()) {
+        return Some(rpa);
+    }
+    let rpa = generate_rpa(irk)?;
+    with(index, |c| c.own_rpa = Some((rpa, c.rpa_until())));
+    Some(rpa)
+}
+
+/// The address [`own_rpa`] gave last, and when it runs out.
+pub(crate) fn last_own_rpa(index: u16) -> Option<([u8; 6], Deadline)> {
+    with(index, |c| c.own_rpa)
+}
+
+/// Have the next [`own_rpa`] give a new address.
+pub(crate) fn drop_own_rpa(index: u16) {
+    with(index, |c| c.own_rpa = None);
+}
+
+/// The time of [`own_rpa`]'s address has run out (Linux `HCI_RPA_EXPIRED`).
+pub(crate) fn expire_own_rpa(index: u16) {
+    with(index, |c| {
+        if let Some((_, until)) = c.own_rpa.as_mut() {
+            *until = Deadline::after_ns(0);
+        }
+    });
+}
+
+/// Use [`own_rpa`]'s address for once more its time: there is no other.
+pub(crate) fn keep_own_rpa(index: u16) {
+    with(index, |c| {
+        c.own_rpa = c.own_rpa.map(|(rpa, _)| (rpa, c.rpa_until()));
+    });
+}
+
+/// The random address the controller was told of last, if it was.
+pub(crate) fn programmed(index: u16) -> Option<[u8; 6]> {
+    with(index, |c| c.programmed)
+}
+
+/// Record [`programmed`].
+pub(crate) fn set_programmed(index: u16, address: Option<[u8; 6]>) {
+    with(index, |c| c.programmed = address);
+}
+
+/// The address, with its type, that the advertisement on the air goes out
+/// under, if there is one.
+pub(crate) fn advertised(index: u16) -> Option<[u8; 7]> {
+    with(index, |c| c.advertised)
+}
+
+/// Record [`advertised`]. Returns what it was.
+pub(crate) fn set_advertised(index: u16, address: Option<[u8; 7]>) -> Option<[u8; 7]> {
+    with(index, |c| core::mem::replace(&mut c.advertised, address))
+}
+
+/// Whether the advertisement on the air goes out under [`own_rpa`]'s
+/// address. `None` when there is none on the air.
+pub(crate) fn advertises_privately(index: u16) -> Option<bool> {
+    with(index, |c| {
+        let address = c.advertised?;
+        let own = c.own_rpa.is_some_and(|(rpa, _)| address[1..] == rpa);
+        Some(address[0] == 1 && own)
+    })
+}
+
+/// For how many seconds [`own_rpa`] gives the same address.
+pub(crate) fn rpa_timeout(index: u16) -> u32 {
+    with(index, |c| c.rpa_timeout)
+}
+
+/// Set [`rpa_timeout`], for the next address. False when it is not one
+/// that Linux takes.
+pub(crate) fn set_rpa_timeout(index: u16, seconds: u32) -> bool {
+    let valid = RPA_TIMEOUTS.contains(&seconds);
+    if valid {
+        with(index, |c| c.rpa_timeout = seconds);
+    }
+    valid
+}
+
+/// Whether peers are asked for their identity.
+pub(crate) fn resolving(index: u16) -> bool {
+    with(index, |c| c.resolving)
+}
+
+/// Ask peers for their identity from here on.
+pub(crate) fn start_resolving(index: u16) {
+    with(index, |c| c.resolving = true);
 }
 
 /// Controller `index`'s IRKs, the one held longest first.
@@ -220,7 +362,10 @@ pub(crate) fn add(index: u16, irk: Irk) -> bool {
 /// Replace all of controller `index`'s IRKs (Linux `load_irks`). Blocked
 /// ones are left out.
 pub(crate) fn load(index: u16, irks: &[Irk]) {
-    with(index, |c| c.irks.clear());
+    with(index, |c| {
+        c.irks.clear();
+        c.resolving = true;
+    });
     for irk in irks {
         if !is_blocked(index, KeyKind::Identity, &irk.key) {
             let _ = add(index, irk.clone());
@@ -348,6 +493,37 @@ mod tests {
         }
         Ok(())
     }
+
+    /// This side's address resolves with its key, stays while its time
+    /// runs, and gives way to another after that.
+    fn smoke_identity_own_address_changes() -> TestResult {
+        forget(INDEX);
+        crate::pump::test_entropy::install_stream(0x0123_4567_89AB_CDEF);
+        let first = own_rpa(INDEX, &KEY);
+        let same = own_rpa(INDEX, &KEY);
+        let bounds = set_rpa_timeout(INDEX, 30)
+            && !set_rpa_timeout(INDEX, 29)
+            && !set_rpa_timeout(INDEX, 86_401)
+            && rpa_timeout(INDEX) == 30;
+        expire_own_rpa(INDEX);
+        let next = own_rpa(INDEX, &KEY);
+        let left = last_own_rpa(INDEX).map(|(rpa, until)| (Some(rpa), until.expired()));
+        crate::pump::test_entropy::clear();
+        forget(INDEX);
+        let made =
+            |rpa: Option<[u8; 6]>| rpa.is_some_and(|a| is_rpa(&random(a)) && irk_matches(&KEY, &a));
+        if !made(first) || !made(next) {
+            return TestResult::Fail("the address does not resolve with the key");
+        }
+        if same != first || next == first || left != Some((next, false)) {
+            return TestResult::Fail("the address did not change with its time");
+        }
+        if !bounds {
+            return TestResult::Fail("the time is not bounded as in Linux");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/identity", smoke_identity_own_address_changes);
 
     fn smoke_identity_resolves_known_peers() -> TestResult {
         forget(INDEX);

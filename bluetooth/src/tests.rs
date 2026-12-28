@@ -869,7 +869,9 @@ fn smoke_smp_loopback_full_exchange() -> TestResult {
 kernel_test_in!("bluetooth/smp", smoke_smp_loopback_full_exchange);
 
 fn run_loopback_exchange() -> Result<(), &'static str> {
-    use crate::smp::{Initiator, PairingState, Pdu, Responder, ResponderState, SmpCrypto};
+    use crate::smp::{
+        Initiator, KeyOffer, OwnIdentity, PairingState, Pdu, Responder, ResponderState, SmpCrypto,
+    };
 
     /// Stub whose nonce and public key are its seed byte, so the two
     /// roles draw distinct Na / Nb and distinct key pairs.
@@ -908,6 +910,16 @@ fn run_loopback_exchange() -> Result<(), &'static str> {
     let rat = [2u8; 7];
     let mut init = Initiator::new(StubCrypto(0xA0), iat, rat);
     let mut resp = Responder::new(StubCrypto(0xB0), iat, rat);
+    let offer = |address| KeyOffer {
+        own_identity: Some(OwnIdentity {
+            irk: [0x1D; 16],
+            address,
+        }),
+        peer_identity: true,
+        ..KeyOffer::default()
+    };
+    init.offer(offer(iat));
+    resp.offer(offer(rat));
 
     let req = init.start();
     let step = resp
@@ -1099,7 +1111,7 @@ kernel_test_in!("bluetooth/smp", smoke_smp_public_key_validated_both_roles);
 fn smoke_smp_no_entropy_fails_before_any_key() -> TestResult {
     use crate::smp::{Initiator, PairingError, Responder};
 
-    for draws in 0..4usize {
+    for draws in 0..3usize {
         let crypto = || {
             let c = GateCrypto::new(0x22);
             c.entropy.set(draws);
@@ -1245,6 +1257,96 @@ fn run_passkey_with_slower_responder() -> Result<GatePair, &'static str> {
     }
     Ok((i, r))
 }
+
+/// What the two sides offer and what they exchange after the pairing.
+fn run_offers(
+    ours: crate::smp::KeyOffer,
+    theirs: crate::smp::KeyOffer,
+) -> Result<(GatePair, [u8; 2], usize), &'static str> {
+    use crate::smp::{Initiator, PairingState, Responder, ResponderState};
+
+    let mut i = Initiator::new(GateCrypto::new(0xA0), [1; 7], [2; 7]);
+    let mut r = Responder::with_io_capability(
+        GateCrypto::new(0xB0),
+        [1; 7],
+        [2; 7],
+        crate::smp::IoCapability::NoInputNoOutput,
+    );
+    i.offer(ours);
+    r.offer(theirs);
+    let rsp = one(r.feed(&i.start()))?;
+    let agreed = [rsp.payload[4], rsp.payload[5]];
+    let pka = one(i.feed(&rsp))?;
+    let answer = r.feed(&pka).map_err(|_| "responder rejected PKa")?;
+    let [pkb, cb] = answer.as_slice() else {
+        return Err("responder did not answer PKa with PKb and Cb");
+    };
+    let _ = i.feed(pkb).map_err(|_| "initiator rejected PKb")?;
+    let na = one(i.feed(cb))?;
+    let nb = one(r.feed(&na))?;
+    let ea = one(i.feed(&nb))?;
+    let eb = one(r.feed(&ea))?;
+    let _ = i.feed(&eb).map_err(|_| "initiator rejected Eb")?;
+    if i.state != PairingState::AuthComplete || r.state != ResponderState::AuthComplete {
+        return Err("the pairing did not wait for the encryption");
+    }
+    // The Peripheral hands out its keys first.
+    let from_responder = r.begin_distribution();
+    let mut from_initiator = i.begin_distribution();
+    for pdu in &from_responder {
+        from_initiator = i.feed(pdu).map_err(|_| "initiator refused a key")?;
+    }
+    for pdu in &from_initiator {
+        let _ = r.feed(pdu).map_err(|_| "responder refused a key")?;
+    }
+    if i.state != PairingState::Done || r.state != ResponderState::Done {
+        return Err("the pairing did not end with the last key");
+    }
+    let sent = from_responder.len() + from_initiator.len();
+    Ok(((i, r), agreed, sent))
+}
+
+/// Each side hands out what it offers and the other asks for: its identity
+/// address with the key it makes private addresses with, and nothing at all
+/// when neither keeps keys. The response names no key that the request did
+/// not.
+fn smoke_smp_keys_as_offered() -> TestResult {
+    use crate::smp::{KeyOffer, OwnIdentity};
+
+    let me = OwnIdentity {
+        irk: [0x1D; 16],
+        address: [0, 6, 5, 4, 3, 2, 1],
+    };
+    let private = KeyOffer {
+        own_identity: Some(me),
+        ..KeyOffer::default()
+    };
+    let curious = KeyOffer {
+        peer_identity: true,
+        ..KeyOffer::default()
+    };
+    let ((_, r), agreed, sent) = match run_offers(private, curious) {
+        Ok(v) => v,
+        Err(e) => return TestResult::Fail(e),
+    };
+    if r.peer_irk != Some(me.irk) || r.peer_identity_addr != Some(me.address) || !r.bonded {
+        return TestResult::Fail("the identity did not reach the peer as it is");
+    }
+    // IdKey and Sign from the initiator, Sign from the responder.
+    if agreed != [0x06, 0x04] || sent != 4 {
+        return TestResult::Fail("other keys were exchanged than offered");
+    }
+    let loose = KeyOffer {
+        bonding: false,
+        ..KeyOffer::default()
+    };
+    match run_offers(loose, private) {
+        Ok(((i, r), [0, 0], 0)) if !i.bonded && !r.bonded => TestResult::Pass,
+        Ok(_) => TestResult::Fail("a pairing that keeps nothing handed out keys"),
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("bluetooth/smp", smoke_smp_keys_as_offered);
 
 /// The passkey may be typed in on the slower side after the other side
 /// has started.
