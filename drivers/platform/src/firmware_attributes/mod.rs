@@ -37,8 +37,6 @@ use narf_aml::Value;
 use narf_filesystem::sysfs::firmware_attributes::{self as class, Show, Store};
 use narf_filesystem::sysfs::Kobject;
 use narf_filesystem::FsError;
-use narf_lib::mutex::{Mutex, MutexGuard};
-use narf_scheduler::sleep_pumps::NestedBlock;
 
 /// A BIOS password, certificate signature or argument string carrying
 /// one: zeroed when dropped.
@@ -263,30 +261,8 @@ pub(crate) fn boot_param_bool(cmdline: &str, key: &str) -> bool {
 /// The driver mutex (`tlmi_mutex`, `wmi_priv.mutex`) that keeps a
 /// multi-call firmware conversation (opcode password, set, save) whole.
 ///
-/// The holder makes WMI calls, which evaluate AML that may wait on an
-/// interrupt or give its CPU away. So it is a sleeping lock, and whoever waits
-/// for it gives way too: the holder may be a task of the same CPU. No task is
-/// polled on top of the holder ([`NestedBlock`]).
-#[derive(Debug)]
-pub(crate) struct OpGate(Mutex<()>);
-
-pub(crate) struct OpGuard<'a> {
-    _lock: MutexGuard<'a, ()>,
-    _nested: NestedBlock,
-}
-
-impl OpGate {
-    pub(crate) const fn new() -> Self {
-        Self(Mutex::new(()))
-    }
-
-    pub(crate) fn lock(&self) -> OpGuard<'_> {
-        OpGuard {
-            _lock: narf_scheduler::block_on_any(self.0.lock()),
-            _nested: narf_scheduler::sleep_pumps::block_nested(),
-        }
-    }
-}
+/// The holder makes WMI calls, which evaluate AML that may sleep.
+pub(crate) type OpGate = narf_scheduler::device_lock::SleepingLock<()>;
 
 /// The privilege every firmware-changing store needs: CAP_SYS_ADMIN,
 /// else `-EPERM` (`think-lmi.c` checks `capable(CAP_SYS_ADMIN)` on its

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! A lock to hold while a device works: [`DeviceLock`].
+//! Locks to hold while a device works: [`DeviceLock`] and [`SleepingLock`].
 //!
 //! Linux takes a `struct mutex` for the length of a flash erase, an SD
 //! command or a codec access. A spin lock is wrong there. An
@@ -20,8 +20,9 @@
 //! taken from a system call, from inside a poll and from a wait nested in
 //! either. The price is that the holder's waits are busy ones
 //! (`responsive_spin_until`, `block_on_any`): it must not yield, and the guard
-//! is not `Send`, so no spawned future can keep it across an `.await`. A device
-//! whose driver sleeps between steps wants `narf_lib::mutex::Mutex`.
+//! is not `Send`, so no spawned future can keep it across an `.await`. Where the
+//! holder may sleep, as one that evaluates ACPI methods does, take a
+//! [`SleepingLock`].
 //!
 //! Interrupt handlers may only [`DeviceLock::try_lock`]. They, sleep pumps and
 //! timer callbacks run on top of whoever waits on their CPU, which may be the
@@ -31,6 +32,8 @@ use core::cell::UnsafeCell;
 use core::fmt;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU32, Ordering};
+
+use narf_lib::mutex::{Mutex, MutexGuard};
 
 use crate::sleep_pumps::{block_nested, NestedBlock};
 use crate::{preempt_count, preempt_disable, PreemptGuard};
@@ -237,6 +240,90 @@ impl<T: ?Sized + fmt::Debug> fmt::Debug for DeviceGuard<'_, T> {
     }
 }
 
+/// A lock for synchronous callers whose holder may sleep: a conversation with
+/// firmware through ACPI methods, which wait for interrupts or give their CPU
+/// away. A Linux `struct mutex` taken with `mutex_lock`.
+///
+/// Whoever waits for it gives its CPU away too, since the holder may be a task
+/// of the same one, and no task is polled on top of the holder
+/// ([`NestedBlock`]). So it is not for a caller that keeps the CPU, nor for an
+/// interrupt handler. Unlike with a [`DeviceLock`], a holder that takes it
+/// again is not found out: it waits for ever.
+pub struct SleepingLock<T: ?Sized>(Mutex<T>);
+
+impl<T> SleepingLock<T> {
+    pub const fn new(data: T) -> Self {
+        Self(Mutex::new(data))
+    }
+}
+
+impl<T: ?Sized> SleepingLock<T> {
+    fn guard(data: MutexGuard<'_, T>) -> SleepingGuard<'_, T> {
+        SleepingGuard {
+            data,
+            _nested: block_nested(),
+        }
+    }
+
+    /// Take the lock, waiting for its holder.
+    pub fn lock(&self) -> SleepingGuard<'_, T> {
+        Self::guard(crate::block_on_any(self.0.lock()))
+    }
+
+    /// Take the lock if it is free.
+    pub fn try_lock(&self) -> Option<SleepingGuard<'_, T>> {
+        self.0.try_lock().map(Self::guard)
+    }
+
+    /// Take the lock, waiting for its holder no longer than until `deadline`.
+    pub fn lock_until(&self, deadline: narf_time::Deadline) -> Option<SleepingGuard<'_, T>> {
+        crate::block_on_any(async {
+            loop {
+                if let Some(guard) = self.try_lock() {
+                    return Some(guard);
+                }
+                if deadline.expired() {
+                    return None;
+                }
+                crate::yield_now().await;
+            }
+        })
+    }
+}
+
+impl<T: ?Sized> fmt::Debug for SleepingLock<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SleepingLock").finish_non_exhaustive()
+    }
+}
+
+/// Holds a [`SleepingLock`].
+#[must_use = "dropping the guard releases the lock"]
+pub struct SleepingGuard<'a, T: ?Sized> {
+    data: MutexGuard<'a, T>,
+    _nested: NestedBlock,
+}
+
+impl<T: ?Sized> Deref for SleepingGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.data
+    }
+}
+
+impl<T: ?Sized> DerefMut for SleepingGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.data
+    }
+}
+
+impl<T: ?Sized> fmt::Debug for SleepingGuard<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SleepingGuard").finish_non_exhaustive()
+    }
+}
+
 mod tests {
     use super::*;
     use narf_kernel_test::{kernel_test_in, TestResult};
@@ -318,6 +405,45 @@ mod tests {
     kernel_test_in!(
         "scheduler/device_lock",
         smoke_device_lock_masked_waiter_services_shootdowns
+    );
+
+    /// The holder of a sleeping lock may sleep, which no spin lock and no
+    /// `DeviceLock` lets it, and has no task polled on top of it.
+    fn smoke_sleeping_lock_holder_may_sleep() -> TestResult {
+        static LOCK: SleepingLock<u32> = SleepingLock::new(1);
+        let depth = preempt_count();
+        let blocked = crate::sleep_pumps::nested_blocked();
+        {
+            let mut guard = LOCK.lock();
+            if preempt_count() != depth || !narf_lib::context::may_sleep() {
+                return TestResult::Fail("the holder may not sleep");
+            }
+            if !crate::sleep_pumps::nested_blocked() {
+                return TestResult::Fail("a task may be polled on top of the holder");
+            }
+            if LOCK.try_lock().is_some()
+                || LOCK.lock_until(narf_time::Deadline::after_ms(1)).is_some()
+            {
+                return TestResult::Fail("a second holder was let in");
+            }
+            crate::block_on_any(async {
+                for _ in 0..3 {
+                    crate::yield_now().await;
+                }
+            });
+            *guard += 1;
+        }
+        if crate::sleep_pumps::nested_blocked() != blocked {
+            return TestResult::Fail("the release left something behind");
+        }
+        if *LOCK.lock() != 2 {
+            return TestResult::Fail("the value was lost");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/device_lock",
+        smoke_sleeping_lock_holder_may_sleep
     );
 
     /// `block_on_any` drives a future from inside a poll, where `block_on`
