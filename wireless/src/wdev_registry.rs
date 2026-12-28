@@ -13,7 +13,7 @@ use core::{
     num::NonZeroU64,
     sync::atomic::{AtomicU64, Ordering},
 };
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 struct Entry {
     iface: Arc<dyn WirelessNetIface>,
@@ -24,7 +24,7 @@ struct Entry {
     retired: bool,
     native_lifetime: narf_net::native_emission::ProviderLifetime,
 }
-static REGISTRY: IrqSafeSpinLock<Vec<Entry>> = IrqSafeSpinLock::new(Vec::new());
+static REGISTRY: SharedRegistryLock<Vec<Entry>> = SharedRegistryLock::new(Vec::new());
 static NEXT_CONTROL: AtomicU64 = AtomicU64::new(1);
 const CONTROL_ID: u64 = 1 << 63;
 fn parent_current(registry: &[Entry], entry: &Entry) -> bool {
@@ -66,6 +66,9 @@ pub enum ControlRegistrationError {
 /// Ordinary netdev registration keeps its existing discovery behavior.
 /// A control-only owner must use `register_control` instead.
 pub fn register(iface: Arc<dyn WirelessNetIface>) {
+    // Netlink, wireless extensions and the drivers all call through it.
+    narf_memory::debug_assert_shared(&*iface);
+    let _shared = narf_lib::sync::SharedAllocScope::enter();
     if iface.control_namespace().is_none() {
         let name = iface.name().into();
         let wiphy = iface.wiphy_id();
@@ -89,6 +92,8 @@ pub fn register_control(
     parent: &Arc<dyn WirelessNetIface>,
     iface: Arc<dyn WirelessNetIface>,
 ) -> Result<ControlWdev, ControlRegistrationError> {
+    narf_memory::debug_assert_shared(&*iface);
+    let _shared = narf_lib::sync::SharedAllocScope::enter();
     let namespace = iface
         .control_namespace()
         .ok_or(ControlRegistrationError::Invalid)?;

@@ -24,7 +24,7 @@ use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 /// Whether one task has started, and the task that waits for that.
 struct Gate(IrqSafeSpinLock<GateState>);
@@ -65,7 +65,7 @@ impl Gate {
 }
 
 /// The last task of each wiphy that has one waiting to start.
-static LAST: IrqSafeSpinLock<Vec<(u64, Weak<Gate>)>> = IrqSafeSpinLock::new(Vec::new());
+static LAST: SharedRegistryLock<Vec<(u64, Weak<Gate>)>> = SharedRegistryLock::new(Vec::new());
 
 /// A request in its place behind the one before it.
 struct Ordered<F> {
@@ -130,6 +130,9 @@ pub(crate) fn spawn<F>(wiphy: u64, request: F)
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    // The task runs in no domain, whoever asks for it: a driver, a write to
+    // `/dev/rfkill`, a system call.
+    let _shared = narf_lib::sync::SharedAllocScope::enter();
     narf_scheduler::spawn(order(wiphy, request));
 }
 

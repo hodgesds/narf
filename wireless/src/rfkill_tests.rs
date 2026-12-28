@@ -111,3 +111,26 @@ fn smoke_wiphy_rfkill_hardware_block() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("wireless/rfkill", smoke_wiphy_rfkill_hardware_block);
+
+/// A driver reports its switch from its own domain; netlink, sysfs and the
+/// other drivers read the list, so it may not be that domain's memory.
+fn smoke_wiphy_rfkill_state_is_shared() -> TestResult {
+    __test_reset();
+    const FIRST: u64 = 0x51_0100;
+    {
+        let _scope = narf_scheduler::domain_scope::NestedDomainScope::enter(
+            narf_lib::id::DomainId::DRIVER_0,
+        );
+        for wiphy in FIRST..FIRST + 40 {
+            set_hw_blocked(wiphy, true);
+        }
+    }
+    let shared = narf_memory::is_shared(PHYS.lock().as_slice());
+    let kept = hw_blocked(FIRST) && hw_blocked(FIRST + 39);
+    __test_reset();
+    if !shared || !kept {
+        return TestResult::Fail("the wiphys' switch states belong to one driver's domain");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("wireless/rfkill", smoke_wiphy_rfkill_state_is_shared);

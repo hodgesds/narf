@@ -4824,6 +4824,7 @@ dependencies = [
  "narf-ipc",
  "narf-kernel-test",
  "narf-lib",
+ "narf-memory",
  "narf-net",
  "narf-net-aqm",
  "narf-net-queue",

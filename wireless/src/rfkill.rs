@@ -16,7 +16,7 @@
 //! links this module to it with [`install`]. Without a backend no radio is
 //! registered and nothing is ever blocked.
 use alloc::{format, vec::Vec};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 /// The rfkill core's registration entry points.
 #[derive(Clone, Copy, Debug)]
@@ -40,7 +40,7 @@ struct Phy {
 }
 
 static BACKEND: IrqSafeSpinLock<Option<Backend>> = IrqSafeSpinLock::new(None);
-static PHYS: IrqSafeSpinLock<Vec<Phy>> = IrqSafeSpinLock::new(Vec::new());
+static PHYS: SharedRegistryLock<Vec<Phy>> = SharedRegistryLock::new(Vec::new());
 
 /// Connect to the rfkill core and register every wiphy known so far.
 pub fn install(backend: Backend) {

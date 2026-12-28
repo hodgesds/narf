@@ -143,7 +143,10 @@ use core::{
 use narf_bus::{BusDevice, BusDeviceCap, ModuleWirelessEventFn};
 use narf_capabilities::{Cap, CapError, CapOp, Write};
 use narf_ipc::{Consumer, Producer};
-use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
+use narf_lib::{
+    mutex::Mutex,
+    sync::{IrqSafeSpinLock, SharedRegistryLock},
+};
 use narf_net::{Frame, Interface, RX_RING_N, TX_RING_N};
 
 /// Family id for the generic Wi-Fi protocol: ASCII `"wifi"`. Distinct from
@@ -293,7 +296,7 @@ const WAIT_SLICE_MS: u64 = 10;
 /// overlap the control-wdev space (bit 63).
 const MODULE_WIPHY_ID_BASE: u64 = 1 << 62;
 
-static SESSIONS: IrqSafeSpinLock<Vec<Arc<Session>>> = IrqSafeSpinLock::new(Vec::new());
+static SESSIONS: SharedRegistryLock<Vec<Arc<Session>>> = SharedRegistryLock::new(Vec::new());
 static NEXT_OPERATION: AtomicU64 = AtomicU64::new(1);
 static NEXT_WIPHY: AtomicU64 = AtomicU64::new(0);
 /// Serialises wiphy registration (name check + `registry::register`) so two

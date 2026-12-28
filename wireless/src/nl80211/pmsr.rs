@@ -126,7 +126,7 @@ struct Entry {
     portid: u32,
 }
 
-static REQUESTS: IrqSafeSpinLock<Vec<Entry>> = IrqSafeSpinLock::new(Vec::new());
+static REQUESTS: SharedRegistryLock<Vec<Entry>> = SharedRegistryLock::new(Vec::new());
 
 /// `nl80211_send_pmsr_capa` (`nl80211_send_pmsr_ftm_capa`): the
 /// NL80211_ATTR_PEER_MEASUREMENTS nest body of GET_WIPHY.

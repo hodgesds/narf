@@ -31,7 +31,7 @@
 //! credential over.
 use crate::{AssociateRequest, SecurityConfig};
 use alloc::{string::String, vec::Vec};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use zeroize::Zeroizing;
 
 /// The retained credential of an in-kernel RSNA.
@@ -114,7 +114,7 @@ pub struct Owner {
 }
 
 type Entry = (String, Owner, Profile);
-static PROFILES: IrqSafeSpinLock<Vec<Entry>> = IrqSafeSpinLock::new(Vec::new());
+static PROFILES: SharedRegistryLock<Vec<Entry>> = SharedRegistryLock::new(Vec::new());
 
 /// Keep `profile` for `name` on behalf of `owner`, replacing an older one.
 pub fn retain(name: &str, owner: Owner, profile: Profile) {
