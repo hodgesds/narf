@@ -144,16 +144,12 @@ pub fn total_capacity(cpus: &CpuMask) -> u64 {
 }
 
 impl DeadlineParams {
-    /// Linux `dl_density` in 1/1024 of the best CPU: the capacity from which on
-    /// a CPU gets the task's runtime done by its deadline. Rounded up, so that
-    /// on such a CPU the runtime is used up by then. 0 for a task that is no
-    /// deadline task.
+    /// Linux `dl_density >> (BW_SHIFT - SCHED_CAPACITY_SHIFT)`: the capacity from
+    /// which on a CPU gets the task's runtime done by its deadline, in 1/1024 of
+    /// the best CPU. 0 for a task that is no deadline task.
     pub(crate) fn needed_capacity(&self) -> u32 {
-        let scale = u128::from(SCHED_CAPACITY_SCALE);
-        let runtime = u128::from(self.runtime_cycles) * scale;
-        runtime
-            .div_ceil(u128::from(self.deadline_cycles.max(1)))
-            .min(scale) as u32
+        let density = crate::deadline::to_ratio(self.deadline_cycles, self.runtime_cycles);
+        (density >> 10).min(u64::from(SCHED_CAPACITY_SCALE)) as u32
     }
 
     /// Linux `dl_bw` in 1/1024 of the best CPU: what the reservation takes of a
@@ -413,43 +409,9 @@ impl SchedTopology {
             && self.cpu_capacity(cpu).min(needed) > self.cpu_capacity(other).min(needed)
     }
 
-    /// How fast a deadline task that needs `needed` uses up its runtime on
-    /// `cpu`, in 1/1024. On a CPU that is too small for it that is full speed.
-    /// Slowed down, the runtime would last until it is filled up again at the
-    /// deadline, and the task would never let ordinary ones run. In Linux those
-    /// have the deadline server for that (`fair_server`), which is not here.
-    fn runtime_rate(&self, cpu: usize, needed: u32) -> u32 {
-        match self.fits_deadline_task(cpu, needed) {
-            true => self.cpu_capacity(cpu),
-            false => SCHED_CAPACITY_SCALE,
-        }
-    }
-
-    /// Linux `dl_scaled_delta_exec`, the part for the CPU: how much of its
-    /// runtime a deadline task has used up when it ran on `cpu` for `cycles`.
-    /// The runtime is that of the best CPU, and lasts longer on one that gets
-    /// less done.
-    pub(crate) fn scale_runtime(&self, cpu: usize, cycles: u64, task: &DeadlineParams) -> u64 {
-        if !self.asym_capacity() {
-            return cycles;
-        }
-        let rate = u128::from(self.runtime_rate(cpu, task.needed_capacity()));
-        (u128::from(cycles) * rate / u128::from(SCHED_CAPACITY_SCALE)) as u64
-    }
-
-    /// For how many cycles a deadline task may run on `cpu` until it has used up
-    /// `runtime`: the other way round than [`Self::scale_runtime`].
-    pub(crate) fn runtime_window(&self, cpu: usize, runtime: u64, task: &DeadlineParams) -> u64 {
-        if !self.asym_capacity() {
-            return runtime;
-        }
-        let rate = u128::from(self.runtime_rate(cpu, task.needed_capacity()));
-        let cycles = (u128::from(runtime) * u128::from(SCHED_CAPACITY_SCALE)).div_ceil(rate.max(1));
-        u64::try_from(cycles).unwrap_or(u64::MAX)
-    }
-
-    /// Linux `cpudl_find` for a deadline task that wakes up on `home`, which is
-    /// too small for it: a CPU that is big enough, or else the biggest one.
+    /// Linux `cpudl_find` for a deadline task that is on `home` and cannot run
+    /// there, or that `home` is too small for: a CPU that is big enough, or else
+    /// the biggest one.
     /// `free` are the CPUs that it may use and that run no deadline task. Of
     /// equals `home` comes first, then an idle one, where Linux takes any.
     pub(crate) fn deadline_target(

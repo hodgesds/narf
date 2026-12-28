@@ -2748,9 +2748,11 @@ RT CPU service in microseconds since actual blocking, sends `SIGXCPU` at its
 soft limit (re-armed every second), and `SIGKILL` at its hard limit. Preemption
 and `sched_yield` do not reset the watchdog. Limits remain process-shared and
 service accounting thread-local.
-Valid privileged `SCHED_DEADLINE` requests return `EOPNOTSUPP` after parameter,
-credential and bandwidth validation: EDF/CBS execution is not implemented.
-Util-clamp also returns `EOPNOTSUPP`; `sched_attr` remains VER0. `SCHED_EXT` is
+A privileged `SCHED_DEADLINE` request is admitted (`EBUSY` when the CPUs have no
+bandwidth left for it) and runs as the scheduler's specification says
+(`scheduler/specification/spec.md` §3, "`SCHED_DEADLINE` and the deadline
+server"). `SCHED_FLAG_DL_OVERRUN` sends `SIGXCPU` to the process, and
+`SCHED_FLAG_RECLAIM` lets the task use what others leave. Util-clamp returns `EOPNOTSUPP`; `sched_attr` remains VER0. `SCHED_EXT` is
 recognised by priority-range queries and rejected as a settable policy.
 `ioprio_set(2)` rejects undefined classes and `IOPRIO_CLASS_NONE` with a
 level (`EINVAL`), and applies `set_task_ioprio`'s owner check (`EPERM`).
@@ -6466,13 +6468,10 @@ A contended PI futex has a state in the kernel (`futex_pi`, Linux
 `kernel/futex/pi.c`): its owner, and its waiters by priority and then by
 arrival. The owner runs at least at the real-time priority of its first waiter
 (`futex_pi::boost_of`), and so does whoever that owner waits for.
-`SCHED_DEADLINE` has no part in this, because no task can have that policy:
-`sched_setattr` refuses it (`EOPNOTSUPP`). Linux ranks such waiters in front of
-all real-time ones, by absolute deadline, and lends the owner the waiter's
-deadline entity (`dl.pi_se` in `rt_mutex_setprio`). For that the scheduler would
-need a deadline class for user tasks, runtime, period and current absolute
-deadline per task, their replenishment and throttling (CBS), and a pick by
-earliest deadline. A lock request
+A waiter that is a `SCHED_DEADLINE` task lends nothing and ranks as an ordinary
+one. Linux ranks such waiters in front of all real-time ones, by absolute
+deadline, and lends the owner the waiter's deadline entity (`dl.pi_se` in
+`rt_mutex_setprio`). A lock request
 that would close a circle of owners and waiters is `EDEADLK`. The word names the
 owner whenever the state does: both change under a mutex of this one futex,
 because a user access may sleep here, where Linux holds spinlocks with page

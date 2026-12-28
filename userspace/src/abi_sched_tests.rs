@@ -2666,6 +2666,65 @@ kernel_test_in!(
     smoke_abi_sched_deadline_bandwidth_admission_is_ebusy
 );
 
+/// `sched_dl_overflow` and `switched_from_dl`: what is promised follows the
+/// reservation, the deadline servers (5% of each CPU) have their part of the
+/// limit, and the limit does not go below what is promised.
+fn smoke_abi_sched_deadline_bandwidth_is_accounted() -> TestResult {
+    use narf_scheduler::deadline::{ParamError, __test_promised};
+    use narf_scheduler::tunables::{__reset_rt_limits, set_rt_runtime_us};
+    let result = with_setup(|| {
+        let cpus = u64::from(online_cpus());
+        let deadline = |permille: u64, flags: u64| {
+            let runtime = DL_PERIOD / 1000 * permille;
+            sched_attr(
+                SCHED_DEADLINE as u32,
+                flags,
+                0,
+                0,
+                runtime,
+                DL_PERIOD,
+                DL_PERIOD,
+            )
+        };
+        let before = __test_promised();
+        // 6% of each CPU, of which 1% is left.
+        if before != 0 || set_rt_runtime_us(60_000).is_err() {
+            return Err("setup: something is reserved already");
+        }
+        if setattr(0, &deadline(20 * cpus, 0)) != Some(EBUSY) || __test_promised() != 0 {
+            return Err("the bandwidth of the deadline servers was promised again");
+        }
+        // SCHED_FLAG_RECLAIM.
+        if setattr(0, &deadline(4 * cpus, 2)) != Some(0) || attr_u64(&getattr(0)?, 8) != 2 {
+            return Err("a reservation that fits was refused, or lost its flag");
+        }
+        let held = __test_promised();
+        if held != ((4 * cpus) << 20) / 1000 {
+            return Err("the bandwidth of a reservation is not its runtime over its period");
+        }
+        if set_rt_runtime_us(53_000) != Err(ParamError::Busy) {
+            return Err("the limit went below what is promised");
+        }
+        if setattr(0, &deadline(20 * cpus, 0)) != Some(EBUSY) || __test_promised() != held {
+            return Err("a refused change of a reservation had an effect");
+        }
+        if setattr(0, &deadline(8 * cpus, 0)) != Some(0) || __test_promised() <= held {
+            return Err("a reservation cannot grow into what is left");
+        }
+        let other = sched_attr(SCHED_OTHER as u32, 0, 0, 0, 0, 0, 0);
+        if setattr(0, &other) != Some(0) || __test_promised() != 0 {
+            return Err("a task that left SCHED_DEADLINE kept its bandwidth");
+        }
+        Ok(())
+    });
+    __reset_rt_limits();
+    result
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_sched_deadline_bandwidth_is_accounted
+);
+
 // ── fork inheritance (sched_fork) ───────────────────────────────────
 
 fn smoke_abi_sched_fork_inherits_and_resets() -> TestResult {

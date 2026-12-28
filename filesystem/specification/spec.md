@@ -85,6 +85,12 @@ bool`). They parse as the `u32` files do, but a value outside the file's range
 fails with `EINVAL` and changes nothing: none is truncated or clamped. The files
 exist under every policy, and only the boost policy uses them. What each does is
 in `scheduler/specification/scheduling-policies.md` §5.1.
+`sched/fair_server/cpu<N>/runtime` and `period` (0644, for each online CPU) are the
+parameters of the CPU's deadline server in ns
+(`narf_scheduler::deadline::set_fair_server_params`). A write is a decimal number;
+`EINVAL` for more runtime than period or a period outside of 100 us to 4.194304 s,
+`EBUSY` when the CPUs have promised too much, and a runtime of 0 switches the
+server off.
 Instruction-mode admission and limits are defined in
 `scheduler/specification/spec.md` §3.1.1.
 

@@ -819,6 +819,14 @@ pub(crate) fn start(cpu: usize, slot: &TaskSlot, wait: bool) -> Result<(), u64> 
         return Ok(());
     };
     let mut entity = Entity::of(slot);
+    if entity.class.rank() < SchedClass::Realtime.rank() {
+        if let Some(deadline) = crate::deadline::serving_deadline(cpu) {
+            // "p->dl_server" makes it one of the deadline class (`__task_prio`).
+            entity.class = SchedClass::Deadline;
+            entity.priority = Priority::NORMAL;
+            entity.deadline = deadline;
+        }
+    }
     let floors = crate::vfloors(cpu);
     let limits = Limits {
         turn: crate::tunables::base_slice_cycles() / SLICE_PARTS,

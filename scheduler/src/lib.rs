@@ -103,6 +103,7 @@ pub mod cpu_lifecycle;
 pub mod cputime;
 #[cfg(feature = "kernel-test")]
 mod cputime_tests;
+pub mod deadline;
 pub mod domain_scope;
 pub mod donation;
 pub mod eevdf;
@@ -208,10 +209,10 @@ pub use topology::{
 };
 pub use user_policy::{
     alloc_user_task_id, core_sched_cookie, core_sched_create, core_sched_exec, core_sched_fork,
-    core_sched_set_group, core_sched_share, inherit_user_scheduling, release_user_scheduling,
-    set_user_scheduling, take_dl_overrun, user_scheduling, user_task_cputime,
-    yield_user_scheduling, DeadlineParams, UserPolicy, UserScheduling, UserSchedulingAuthority,
-    UserSchedulingError,
+    core_sched_set_group, core_sched_share, current_is_deadline, inherit_user_scheduling,
+    release_user_scheduling, set_user_scheduling, take_dl_overrun, user_scheduling,
+    user_task_cputime, yield_user_scheduling, DeadlineParams, UserPolicy, UserScheduling,
+    UserSchedulingAuthority, UserSchedulingError,
 };
 
 // re-export the Invoke rights marker for callers who need to type a
@@ -3556,6 +3557,10 @@ pub(crate) fn current_priority(cpu: usize) -> CurrentPriority {
     if running == TaskId::NONE.raw() {
         return CurrentPriority::Idle;
     }
+    if deadline::serves(cpu) {
+        // An ordinary task that the deadline server runs.
+        return CurrentPriority::Known(SchedClass::Deadline, Priority::NORMAL);
+    }
     read_current_sched(cpu, running, |s| {
         let class = SchedClass::from_rank(s.class_rank.load(Ordering::Relaxed));
         let priority = Priority(s.priority.load(Ordering::Relaxed));
@@ -4306,6 +4311,7 @@ pub(crate) fn scheduler_on_tick(current_id: u64, elapsed: u64) {
     if cpu >= CURRENT_SCHED.len() {
         return;
     }
+    deadline::tick(cpu);
     let snap = &CURRENT_SCHED[cpu];
     if snap.id.load(Ordering::Relaxed) != current_id {
         return;
@@ -7756,9 +7762,9 @@ pub(crate) fn prepare_cpu_queues(cpu: usize) {
 
 /// Everything per-CPU that must exist before `cpu` runs work, so
 /// that no first use allocates under a lock: the scheduler queues'
-/// ring floors, the workqueue pools, and the timer-wheel and
-/// hrtimer bases. Called at boot for the online CPUs, on AP entry
-/// (`run_forever`, before the CPU is published Active), and from
+/// ring floors, the workqueue pools, the timer-wheel and
+/// hrtimer bases, and the deadline server. Called at boot for the
+/// online CPUs, on AP entry (`run_forever`, before the CPU is published Active), and from
 /// `cpu_bring_up` before a hotplugged CPU is published online.
 /// Sleepable context; every step is idempotent. The lazy
 /// first-use paths that remain (`pool_for`, `this_cpu_bases`,
@@ -7772,6 +7778,7 @@ pub(crate) fn prepare_cpu(cpu: usize) {
     workqueue::workqueue_prepare_cpu(cpu);
     narf_time::timer::timers_prepare_cpu(cpu);
     narf_time::hrtimer::hrtimers_prepare_cpu(cpu);
+    deadline::prepare_cpu(cpu);
 }
 
 /// False→true wake transitions for tasks owned by [`PARKED`]. The raw waker
@@ -7878,6 +7885,9 @@ fn parked_wake_push(cell: &WakeCell) -> Option<u32> {
                 cell.wake_list.store(inbox.stamp(cpu), Ordering::Relaxed);
                 inbox.len.fetch_add(1, Ordering::Release);
                 inbox.head.store(ptr, Ordering::Release);
+            }
+            if !cell.user_rt.load(Ordering::Relaxed) {
+                deadline::fair_queued(cpu);
             }
             // Kick the CPU actually owning this queued node. Migration may change
             // cell.cpu before the raw waker issues its ordinary placement kick.
@@ -8409,73 +8419,6 @@ fn park_slot(
     }
 }
 
-/// Where a runnable deadline task goes instead of `cpu`, which is too small for
-/// it: a bigger CPU, if one is free. Linux decides that in `select_task_rq_dl`,
-/// where a timer's wake is one like any other, and in `push_dl_task`. Here a wake
-/// with interrupts masked is not placed ([`wake_place_and_kick`]), and this is
-/// the first look at its task. `sched_setattr` can also make a task too big for
-/// the CPU that it runs on.
-// Out of line, so that its CPU masks are not in the frame of `enqueue_on`.
-#[inline(never)]
-fn deadline_enqueue_target(cpu: usize, slot: &mut TaskSlot) -> Option<usize> {
-    let topology = topology::current();
-    let needed = slot.awake.dl_capacity.load(Ordering::Acquire);
-    if topology.fits_deadline_task(cpu, needed)
-        || slot.rt_reservation.is_some()
-        || !STEAL_ENABLED.load(Ordering::Acquire)
-        || !slot.awake.executor_runnable()
-        || (slot.awake.mm.is_user() && !user_task_smp_enabled())
-        || isolation::is_isolated(cpu)
-    {
-        return None;
-    }
-    refresh_slot_affinity(slot);
-    let target = find_deadline_cpu(cpu, slot.spec.affinity.allowed.mask(), needed)?;
-    topology
-        .bigger_for_deadline_task(target, cpu, needed)
-        .then_some(target)
-}
-
-/// [`topology::SchedTopology::deadline_target`] among the CPUs of `allowed` that
-/// run no deadline task now. The task's cookie has no say, as in Linux
-/// (`find_later_rq`): a deadline task takes the core from every other class.
-fn find_deadline_cpu(home: usize, allowed: CpuMask, needed: u32) -> Option<usize> {
-    let me = narf_lib::percpu::current_cpu();
-    let free: CpuMask = allowed
-        .iter()
-        .filter(|&cpu| {
-            cpu_schedulable(cpu)
-                && !isolation::is_isolated(cpu)
-                && priority_outranks(
-                    SchedClass::Deadline,
-                    Priority::NORMAL,
-                    current_priority(cpu),
-                )
-        })
-        .collect();
-    let idle = |cpu: usize| match cpu == me {
-        true => waker_cpu_idle(me),
-        false => cpu_available_idle(cpu),
-    };
-    topology::current().deadline_target(home, needed, &free, &idle)
-}
-
-/// The CPUs that may take `slot` from the queue of `cpu`: of a deadline task not
-/// those that would leave it to `cpu`, as the bigger one
-/// ([`StealMode::admits`]).
-fn pullers_for(cpu: usize, slot: &TaskSlot) -> CpuMask {
-    let allowed = slot.spec.affinity.allowed.mask();
-    let topology = topology::current();
-    if slot.spec.class != SchedClass::Deadline || !topology.asym_capacity() {
-        return allowed;
-    }
-    let needed = slot.awake.dl_capacity.load(Ordering::Acquire);
-    allowed
-        .iter()
-        .filter(|&other| !topology.bigger_for_deadline_task(cpu, other, needed))
-        .collect()
-}
-
 /// Push `slot` onto `cpu`'s ready queue. Panics if `init()` hasn't run.
 fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueReason) {
     // A [`wake_on`] destination: one relaxed load unless one is pending.
@@ -8517,14 +8460,20 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
             return;
         }
     }
-    // The same for a deadline task on a CPU that is too small for it. It cannot
-    // bounce back either: each step goes to a bigger CPU.
-    if !explicit_wake_cpu && slot.spec.class == SchedClass::Deadline {
-        if let Some(target) = deadline_enqueue_target(cpu, &mut slot) {
-            let cell = slot.awake.clone();
-            enqueue_on(target, slot, policy::TaskEnqueueReason::Migrated);
-            user_policy::note_rt_wake(&cell, target as u32);
-            return;
+    // The same for a deadline task that would wait here, or on a CPU that is too
+    // small for it. It has claimed the CPU that it goes to, so it cannot bounce
+    // back unless one with an earlier deadline comes there first.
+    if slot.spec.class == SchedClass::Deadline {
+        if !explicit_wake_cpu {
+            if let Some(target) = deadline::enqueue_target(cpu, &mut slot) {
+                let cell = slot.awake.clone();
+                enqueue_on(target, slot, policy::TaskEnqueueReason::Migrated);
+                user_policy::note_rt_wake(&cell, target as u32);
+                return;
+            }
+        }
+        if slot_is_dispatchable(&slot, narf_time::now_cycles()) {
+            deadline::queued(cpu, &slot);
         }
     }
     // A selection that requeues before execution has spent no CPU credit.
@@ -8613,9 +8562,10 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
         policy::cpu_state(CpuId(cpu as u32)),
         policy::CpuState::Active | policy::CpuState::Idle
     );
-    let allowed = pullers_for(cpu, &slot);
+    let allowed = deadline::pullers_for(cpu, &slot);
     let cookie = slot.awake.core_cookie.load(Ordering::Relaxed);
     let pullable = user_task_smp_enabled() || !slot.awake.mm.is_user();
+    let fair = slot.spec.class.rank() < SchedClass::Realtime.rank();
     if cpu != me && cpu < narf_lib::percpu::MAX_CPUS && target_drains {
         // A target that is awake but not rescheduling drains its inbox only
         // when it gets back to its executor, and an IPI does not bring that
@@ -8625,6 +8575,9 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
         // come. The target still gets its reschedule request (no IPI: it is
         // not halted), so this is still at most one IPI per enqueue.
         wake_list_push(cpu, slot, reason);
+        if fair {
+            deadline::fair_queued(cpu);
+        }
         if pullable
             && cpu_not_rescheduling(cpu, narf_time::now_cycles())
             && kick_idle_puller(cpu, allowed.without(cpu), cookie)
@@ -8662,6 +8615,9 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
         }
         len
     });
+    if fair {
+        deadline::fair_queued(cpu);
+    }
     // A local enqueue that leaves this CPU with stealable surplus (the same
     // rule a thief applies: running task plus queued slots exceed one) wakes
     // one halted allowed peer, so its steal pass takes the backlog instead of
@@ -10444,8 +10400,8 @@ pub fn wake_preempt_task(waker: Waker, expected_task: u64) {
 /// runnable and dispatchable (not throttled), affinity-permitted, its
 /// published scheduling still current, a user task only under user-task
 /// SMP, and never an admitted reservation (pinned to its admission CPU).
-/// A deadline task leaves only a CPU that is too small for it
-/// ([`wake_deadline_task`]).
+/// A deadline task leaves only a CPU that is too small for it or that another
+/// one runs on ([`wake_deadline_task`]).
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn wakee_migratable(slot: &TaskSlot, dest: CpuId) -> bool {
     let by_class = match slot.spec.class {
@@ -10453,7 +10409,7 @@ fn wakee_migratable(slot: &TaskSlot, dest: CpuId) -> bool {
         SchedClass::Deadline => {
             let home = slot.awake.cpu.load(Ordering::Acquire) as usize;
             let needed = slot.awake.dl_capacity.load(Ordering::Acquire);
-            !topology::current().fits_deadline_task(home, needed)
+            deadline::claims(home) || !topology::current().fits_deadline_task(home, needed)
         }
         _ => false,
     };
@@ -10638,6 +10594,18 @@ fn wake_place_and_kick(cell: *const WakeCell, home: u32, task: u64, notified: Op
     // already relies on.
     let wakee = unsafe { &*cell };
     let rt_blocked = rt_wakee_blocked(wakee, h);
+    // `rt_priority` is 0 for a deadline task only.
+    if wakee.user_rt.load(Ordering::Acquire)
+        && wakee.rt_priority.load(Ordering::Acquire) == 0
+        && deadline::claims(h)
+        && !isolation::is_isolated(h)
+        && narf_arch::current::asm::interrupts_enabled()
+    {
+        // Its CPU runs another one, or expects one.
+        let needed = wakee.dl_capacity.load(Ordering::Acquire);
+        wake_deadline_task(wakee, home, needed, notified);
+        return;
+    }
     let core_cookie = wakee.core_cookie.load(Ordering::Relaxed);
     let me = narf_lib::percpu::current_cpu();
     let remote = h != me;
@@ -10914,18 +10882,19 @@ fn wake_realtime_task(wakee: &WakeCell, home: u32) -> bool {
     true
 }
 
-/// Linux `select_task_rq_dl` with `dl_task_fits_capacity`: a deadline task that
-/// needs more than its CPU `home` has goes to a CPU that is big enough and runs
-/// no deadline task, and preempts what runs there. Always deals with the wake.
+/// Linux `select_task_rq_dl` with `dl_task_fits_capacity`: a deadline task whose
+/// CPU `home` runs another one, or is too small for it, goes to a CPU that runs
+/// none and is big enough if there is one, and preempts what runs there. Always
+/// deals with the wake.
 ///
-/// When every CPU that it may use runs a deadline task, it stays. Linux would
-/// then take the CPU whose task has the latest deadline (`cpudl_maximum`), if
-/// this one's is earlier.
+/// When every CPU that it may use runs a deadline task, it stays for now. Its
+/// deadline is not known before it is queued there, and then `home` compares it
+/// with those of the others ([`deadline::enqueue_target`]).
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn wake_deadline_task(wakee: &WakeCell, home: u32, needed: u32, notified: Option<u32>) -> bool {
     let allowed = task_affinity(TaskId(wakee.task)).map_or(CpuMask::FULL, |set| set.mask());
-    let target =
-        find_deadline_cpu(home as usize, allowed, needed).filter(|&target| target != home as usize);
+    let target = deadline::find_free_cpu(home as usize, allowed, needed)
+        .filter(|&target| target != home as usize);
     match target {
         Some(target) if move_wakee(wakee, home, target as u32) => {
             user_policy::note_rt_wake(wakee, target as u32);
@@ -11415,6 +11384,7 @@ pub fn poll_one_round() -> usize {
         slot.advance_vfloor(cpu);
         boost::note_dispatch(cpu, &slot);
         publish_current_sched(cpu, &slot);
+        deadline::push_waiting(cpu, &slot);
         let waker = make_waker(slot.awake.clone());
         let mut ctx = Context::from_waker(&waker);
         let start = Instant::now();
@@ -11424,7 +11394,7 @@ pub fn poll_one_round() -> usize {
             publish_budget_window(cpu, start.as_cycles(), view, &slot.spec.budget);
             view
         });
-        let user_budget = user_policy::begin(&slot, cpu, start.as_cycles());
+        let user_budget = deadline::begin_run(&slot, cpu, start.as_cycles());
         if let Some(view) = user_budget {
             publish_user_rt_window(cpu, start.as_cycles(), view);
         }
@@ -11470,7 +11440,9 @@ pub fn poll_one_round() -> usize {
             .cycles_since(start)
             .saturating_sub(interrupt_elapsed)
             .saturating_sub(stackful::take_direct_foreign_cycles());
-        user_policy::charge(&slot, cpu, elapsed);
+        if deadline::end_run(&slot, cpu, elapsed) {
+            deadline::pull_tasks(cpu);
+        }
         policy::account_task_runtime(cpu, slot.id, elapsed, slot.dispatch_reason);
         let burst_outcome = slot.account.charge(elapsed, &slot.spec.budget);
         // Weighted EEVDF: charge the cycles this dispatch ran to the
@@ -12181,6 +12153,7 @@ pub fn run_until_empty() {
             slot.advance_vfloor(cpu);
             boost::note_dispatch(cpu, &slot);
             publish_current_sched(cpu, &slot);
+            deadline::push_waiting(cpu, &slot);
 
             // Linux-style `active_mm` handoff: a task of the address space
             // this CPU already has loaded, whether from the previous dispatch
@@ -12204,7 +12177,7 @@ pub fn run_until_empty() {
                 publish_budget_window(cpu, start.as_cycles(), view, &slot.spec.budget);
                 view
             });
-            let user_budget = user_policy::begin(&slot, cpu, start.as_cycles());
+            let user_budget = deadline::begin_run(&slot, cpu, start.as_cycles());
             if let Some(view) = user_budget {
                 publish_user_rt_window(cpu, start.as_cycles(), view);
             }
@@ -12296,7 +12269,9 @@ pub fn run_until_empty() {
                 .cycles_since(start)
                 .saturating_sub(interrupt_elapsed)
                 .saturating_sub(stackful::take_direct_foreign_cycles());
-            user_policy::charge(&slot, cpu, elapsed);
+            if deadline::end_run(&slot, cpu, elapsed) {
+                deadline::pull_tasks(cpu);
+            }
             policy::account_task_runtime(cpu, slot.id, elapsed, slot.dispatch_reason);
             let burst_outcome = slot.account.charge(elapsed, &slot.spec.budget);
             // Weighted EEVDF: charge the cycles this dispatch ran to the
@@ -12453,6 +12428,7 @@ pub fn run_until_empty() {
                 .as_ref()
                 .is_none_or(|parked| parked.busy_len() == 0);
         if !local_dispatchable {
+            deadline::nothing_runs(cpu);
             if !held_back {
                 core_sched::release(cpu);
             }
@@ -13585,26 +13561,28 @@ fn try_steal_from(victim: usize, cpu: usize, strategy: &dyn crate::steal::StealS
 }
 
 /// Which tasks a steal/pull may take. `Any` is the idle thief's search. It
-/// leaves a deadline task to a victim that is bigger for it than the thief.
+/// leaves a deadline task to a victim that is bigger for it than the thief and
+/// gets to it soon.
 /// `RealtimePull` is a busy-but-weaker CPU pulling only an RT task that
 /// would preempt its current task (Linux `pull_rt_task`): taking a fair
 /// task there would just move queueing from one busy CPU to another.
+/// `DeadlinePull` is a CPU whose deadline task has stopped (Linux
+/// `pull_dl_task`).
 #[derive(Copy, Clone)]
 enum StealMode {
     Any { victim: usize, thief: usize },
     RealtimePull(CurrentPriority),
+    DeadlinePull { victim: usize, thief: usize },
 }
 
 impl StealMode {
     fn admits(self, slot: &TaskSlot) -> bool {
         match self {
             StealMode::Any { victim, thief } => {
-                slot.spec.class != SchedClass::Deadline
-                    || !topology::current().bigger_for_deadline_task(
-                        victim,
-                        thief,
-                        slot.awake.dl_capacity.load(Ordering::Acquire),
-                    )
+                slot.spec.class != SchedClass::Deadline || !deadline::kept_by(victim, thief, slot)
+            }
+            StealMode::DeadlinePull { victim, thief } => {
+                deadline::pull_candidate(slot, victim, thief)
             }
             StealMode::RealtimePull(current) => {
                 slot.spec.class == SchedClass::Realtime

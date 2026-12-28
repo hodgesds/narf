@@ -65,7 +65,8 @@ pub enum HotPlugError {
     OutOfRange,
     /// CPU is already in the requested state.
     NoChange,
-    /// A running or pinned task prevents a lossless queue drain.
+    /// A running or pinned task prevents a lossless queue drain, or the other
+    /// CPUs cannot do what deadline tasks were promised.
     Busy,
 }
 
@@ -128,6 +129,7 @@ pub fn cpu_bring_up(
         policy::notify_cpu_state(cpu, CpuState::Starting, None);
         policy::notify_cpu_state(cpu, CpuState::Active, None);
         crate::resched_remote(id);
+        crate::deadline::refresh_bandwidth();
         // `perf_event_init_cpu`.
         narf_lib::perf::cpu_up(id as usize);
         Ok(())
@@ -154,6 +156,10 @@ pub fn cpu_take_offline(
         return Err(HotPlugError::NoChange);
     }
     if id as usize == narf_lib::percpu::current_cpu() {
+        return Err(HotPlugError::Busy);
+    }
+    // `dl_bw_deactivate`.
+    if !crate::deadline::can_do_without(id as usize) {
         return Err(HotPlugError::Busy);
     }
     DRAIN_QUIESCED[id as usize].store(false, Ordering::Release);
@@ -191,6 +197,8 @@ pub fn cpu_take_offline(
     // `rcutree_migrate_callbacks`: what it retired waits on here.
     narf_rcu::migrate_callbacks(id as usize);
     policy::notify_cpu_state(cpu, CpuState::Offline, None);
+    crate::deadline::nothing_runs(id as usize);
+    crate::deadline::refresh_bandwidth();
     // It halted while it drained; now it does the work that was left to it.
     crate::resched_remote(id);
     Ok(())
