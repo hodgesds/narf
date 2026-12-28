@@ -211,10 +211,10 @@ fn smoke_i915_media_raw_bsd_selectors_and_vebox_preserve_independent_context_sta
                 assert_eq!(u32::from_le_bytes(value), 0x4e415246);
             }
         }
-        assert!(prior
+        assert!(prior.iter().enumerate().all(|(i, a)| prior
             .iter()
-            .enumerate()
-            .all(|(i, a)| prior.iter().skip(i + 1).all(|b| !Arc::ptr_eq(a, b))));
+            .skip(i + 1)
+            .all(|b| !narf_lib::tcb_arena::TcbArc::ptr_eq(a, b))));
         hardware_stop(&mut gt, &w, 0x130044);
         drop(gt);
         assert_eq!(arena.live_allocations(), 0);
@@ -336,7 +336,8 @@ fn smoke_i915_media_context_close_and_authority_loss_keep_vm_bo_and_state_until_
         let user = Cpu::new();
         let handles = handles(&file, card, &user);
         let id = prototype(&file, card, &user);
-        let weak = handles.map(|h| Arc::downgrade(&file.gem.object(h).unwrap()));
+        let weak =
+            handles.map(|h| narf_lib::tcb_arena::TcbArc::downgrade(&file.gem.object(h).unwrap()));
         legacy_exec(&user.wire, handles, id);
         set_ring(&user.wire, ring);
         let (context, fence) = submit(&file, card, &user, &mailbox, &mut gt, 50_000_000);

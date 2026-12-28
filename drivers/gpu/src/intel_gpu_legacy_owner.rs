@@ -1851,26 +1851,31 @@ pub mod tests {
     /// banned.
     fn smoke_legacy_owner_claim_resident() -> TestResult {
         let ctx = UserContext::new();
-        let claim = ctx.claim_resident(5).unwrap();
-        if ctx.claim_resident(5).err() != Some(FsError::WouldBlock) {
+        let claim = crate::intel_gpu_user::UserContext::claim_resident(&ctx, 5).unwrap();
+        if crate::intel_gpu_user::UserContext::claim_resident(&ctx, 5).err()
+            != Some(FsError::WouldBlock)
+        {
             return TestResult::Fail("a claimed context is busy");
         }
         let fence = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
         let job = claim.publish(fence.clone());
         job.finish(false);
-        if ctx.claim_resident(5).err() != Some(FsError::WouldBlock) {
+        if crate::intel_gpu_user::UserContext::claim_resident(&ctx, 5).err()
+            != Some(FsError::WouldBlock)
+        {
             return TestResult::Fail("the last fence must be terminal");
         }
         fence.signal(Ok(()));
-        match ctx.claim_resident(5) {
+        match crate::intel_gpu_user::UserContext::claim_resident(&ctx, 5) {
             Ok(claim) => drop(claim),
             Err(_) => return TestResult::Fail("an idle context claims again"),
         }
-        if ctx.claim_resident(5).is_err() {
+        if crate::intel_gpu_user::UserContext::claim_resident(&ctx, 5).is_err() {
             return TestResult::Fail("dropping an unpublished claim frees the context");
         }
-        if ctx.claim_resident(6).err() != Some(crate::intel_gpu_user::io_error())
-            || ctx.claim_resident(6).is_ok()
+        if crate::intel_gpu_user::UserContext::claim_resident(&ctx, 6).err()
+            != Some(crate::intel_gpu_user::io_error())
+            || crate::intel_gpu_user::UserContext::claim_resident(&ctx, 6).is_ok()
         {
             return TestResult::Fail("a context from an older epoch is banned");
         }

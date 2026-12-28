@@ -207,7 +207,7 @@ fn smoke_xe_svm_mirror_vma_merge_carve_and_cover() -> TestResult {
     assert_eq!(svm::merge_extent(&vmas, 0, 0x1000), (0, 0x1000));
     // A REMAP keeps both sides; a live range in the removed part is -EBUSY
     // unless the op is a mirror MAP (ALLOW_SVM_UNMAP).
-    let mut set = vmas.to_vec();
+    let mut set: narf_lib::tcb_arena::TcbVec<_> = vmas.to_vec().into();
     svm::carve(&mut set, 0x1_4000, 0x3_8000, Some(&|_, _| false)).unwrap();
     assert_eq!(
         set,
@@ -415,7 +415,10 @@ fn smoke_xe_svm_option_off_refusal_and_mirror_bind_admission() -> TestResult {
             Ok(0)
         );
         let host = create_bo(&file, &info, &user, 4096, 0);
-        *user.mapping.lock() = Some(file.gem.object(host).unwrap().backing(0, 4096).unwrap());
+        *user.mapping.lock() = Some(
+            crate::intel_gpu_gem::GemObject::backing(&file.gem.object(host).unwrap(), 0, 4096)
+                .unwrap(),
+        );
         let prefetch = |start: u64, length: u64| op_with(mapping(0, start, 0, length, 0, 0), 4);
         // prefetch_ranges: 0x4000 becomes a 4 KiB range (the 2 MiB chunk
         // leaves the VMA, the 64 KiB one holds unmapped VA 0); the CPU hole
@@ -572,7 +575,8 @@ fn smoke_xe_svm_gpu_fault_populates_zaps_and_refaults() -> TestResult {
     let page = |user: &Cpu| {
         let handle = create_bo(&file, &info, user, 4096, 0);
         let object = file.gem.object(handle).unwrap();
-        *user.mapping.lock() = Some(object.backing(0, 4096).unwrap());
+        *user.mapping.lock() =
+            Some(crate::intel_gpu_gem::GemObject::backing(&object, 0, 4096).unwrap());
         object
     };
     let stored = |object: &narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>| {
@@ -796,7 +800,7 @@ fn smoke_xe_usm_asids_fault_queue_and_ppgtt_invalidation() -> TestResult {
     let vm = || Vm::new(false, true, true).unwrap();
     let vms = [vm(), vm(), vm()];
     for vm in &vms {
-        vm.assign_asid(&usm).unwrap();
+        crate::intel_gpu_xe_vm::Vm::assign_asid(vm, &usm).unwrap();
     }
     // xa_alloc_cyclic from next_asid 0 over XA_LIMIT(1, XE_MAX_ASID - 1).
     assert_eq!(vms.each_ref().map(|vm| vm.asid()), [1, 2, 3]);
@@ -809,22 +813,22 @@ fn smoke_xe_usm_asids_fault_queue_and_ppgtt_invalidation() -> TestResult {
     assert_eq!(vms[0].asid(), 0);
     assert!(usm.asid_to_vm(1).is_none());
     let fourth = vm();
-    fourth.assign_asid(&usm).unwrap();
+    crate::intel_gpu_xe_vm::Vm::assign_asid(&fourth, &usm).unwrap();
     assert_eq!(fourth.asid(), 4);
     // From next_asid XE_MAX_ASID - 1: that ASID, then the wrap to the
     // lowest free one.
     usm.set_next_asid(usm::MAX_ASID - 1);
     let top = vm();
-    top.assign_asid(&usm).unwrap();
+    crate::intel_gpu_xe_vm::Vm::assign_asid(&top, &usm).unwrap();
     assert_eq!(top.asid(), 0xf_ffff);
     let wrapped = vm();
-    wrapped.assign_asid(&usm).unwrap();
+    crate::intel_gpu_xe_vm::Vm::assign_asid(&wrapped, &usm).unwrap();
     assert_eq!(wrapped.asid(), 1);
     // A dropped VM's ASID is erased with it, so it is free again.
     drop(top);
     usm.set_next_asid(usm::MAX_ASID - 1);
     let again = vm();
-    again.assign_asid(&usm).unwrap();
+    crate::intel_gpu_xe_vm::Vm::assign_asid(&again, &usm).unwrap();
     assert_eq!(again.asid(), 0xf_ffff);
 
     // xe_pagefault_queue_init: roundup_pow_of_two((total_num_eus +
@@ -861,7 +865,7 @@ fn smoke_xe_usm_asids_fault_queue_and_ppgtt_invalidation() -> TestResult {
     // in fault mode -EINVAL; a fault-mode VM without the address in any VMA
     // -EINVAL. Each reply sets PFR_SUCCESS (!!err).
     let lr = Vm::new(false, true, false).unwrap();
-    lr.assign_asid(&usm).unwrap();
+    crate::intel_gpu_xe_vm::Vm::assign_asid(&lr, &usm).unwrap();
     let mut nack = fault_desc(0x1000, 0, wrapped.asid());
     nack[0] |= 1 << 18;
     usm.push(guc::PageFault::from_guc(&nack).unwrap()).unwrap();
@@ -977,7 +981,11 @@ fn smoke_xe_svm_guc_fault_rebinds_running_job_and_acks() -> TestResult {
     // The process's one page at CPU, grabbed at VM_CREATE (gpusvm->mm).
     let host = create_bo(&file, &info, &user, 4096, 0);
     let host = file.gem.object(host).unwrap();
-    let mm = user.grab(host.backing(0, 4096).unwrap().frames[0]);
+    let mm = user.grab(
+        crate::intel_gpu_gem::GemObject::backing(&host, 0, 4096)
+            .unwrap()
+            .frames[0],
+    );
     user.space
         .map_region(cpu_vma(CPU, RegionPerms::READ | RegionPerms::WRITE))
         .unwrap();
@@ -1288,7 +1296,9 @@ fn smoke_xe_madvise_args_split_zap_and_autoreset() -> TestResult {
     let file = RenderFile::new();
     let user = Cpu::new();
     let page = create_bo(&file, &info, &user, 4096, 0);
-    *user.mapping.lock() = Some(file.gem.object(page).unwrap().backing(0, 4096).unwrap());
+    *user.mapping.lock() = Some(
+        crate::intel_gpu_gem::GemObject::backing(&file.gem.object(page).unwrap(), 0, 4096).unwrap(),
+    );
     let vm = Vm::with_svm(
         false,
         true,
@@ -1304,17 +1314,20 @@ fn smoke_xe_madvise_args_split_zap_and_autoreset() -> TestResult {
     let mut state = narf_scheduler::block_on_spin(vm.state.lock());
     svm.set_vmas(
         &state,
-        alloc::vec![MirrorVma::new(0x10_0000, 0x30_0000, 2, false, true)],
+        alloc::vec![MirrorVma::new(0x10_0000, 0x30_0000, 2, false, true)].into(),
     );
-    state.publish(alloc::vec![crate::intel_gpu_exec::VmMapping {
-        object: None,
-        va: 0x40_0000,
-        offset: 0,
-        length: 0x4000,
-        writable: true,
-        pat: 2,
-        dumpable: false,
-    }]);
+    state.publish(
+        alloc::vec![crate::intel_gpu_exec::VmMapping {
+            object: None,
+            va: 0x40_0000,
+            offset: 0,
+            length: 0x4000,
+            writable: true,
+            pat: 2,
+            dumpable: false,
+        }]
+        .into(),
+    );
     let advise = |state: &mut _, start, end, advice| {
         madvise::apply(
             &vm,
@@ -1535,7 +1548,9 @@ fn smoke_xe_madvise_without_svm_and_battlemage_system_pages() -> TestResult {
     let file = RenderFile::new();
     let user = Cpu::new();
     let page = create_bo(&file, &info, &user, 4096, 0);
-    *user.mapping.lock() = Some(file.gem.object(page).unwrap().backing(0, 4096).unwrap());
+    *user.mapping.lock() = Some(
+        crate::intel_gpu_gem::GemObject::backing(&file.gem.object(page).unwrap(), 0, 4096).unwrap(),
+    );
     user.space
         .map_region(cpu_vma(CPU, RegionPerms::READ | RegionPerms::WRITE))
         .unwrap();
@@ -1554,7 +1569,7 @@ fn smoke_xe_madvise_without_svm_and_battlemage_system_pages() -> TestResult {
     let mut state = narf_scheduler::block_on_spin(vm.state.lock());
     svm.set_vmas(
         &state,
-        alloc::vec![MirrorVma::new(0x40_0000, 0x60_0000, 2, false, false)],
+        alloc::vec![MirrorVma::new(0x40_0000, 0x60_0000, 2, false, false)].into(),
     );
     let advise = |state: &mut _, advice| {
         madvise::apply(
@@ -1649,11 +1664,11 @@ fn smoke_xe_madvise_purgeable_records_dontneed_and_reports_purged() -> TestResul
     // by the binding, reclaimed once unbound and solely owned.
     let handle = gem.create(4096, |_, _| Ok(())).unwrap();
     let object = gem.object(handle).unwrap();
-    state.publish(alloc::vec![mapping(object.clone(), 0x10_0000, 4096)]);
+    state.publish(alloc::vec![mapping(object.clone(), 0x10_0000, 4096)].into());
     assert_eq!(advise(&mut state, 0x10_0000, 0x10_1000, 1), Ok(true));
     assert_eq!(gem.fixture_shrink_purgeable(), 0);
     assert!(!object.is_purged());
-    state.publish(alloc::vec![]);
+    state.publish(narf_lib::tcb_arena::TcbVec::new());
     drop(object);
     assert_eq!(gem.fixture_shrink_purgeable(), 4096);
     let object = gem.object(handle).unwrap();
@@ -1661,10 +1676,10 @@ fn smoke_xe_madvise_purgeable_records_dontneed_and_reports_purged() -> TestResul
     assert_eq!(object.pages().count(), 0);
     // WILLNEED (and a repeated DONTNEED) over the purged object
     // report retained=false; the state never revives.
-    state.publish(alloc::vec![mapping(object.clone(), 0x10_0000, 4096)]);
+    state.publish(alloc::vec![mapping(object.clone(), 0x10_0000, 4096)].into());
     assert_eq!(advise(&mut state, 0x10_0000, 0x10_1000, 0), Ok(false));
     assert_eq!(advise(&mut state, 0x10_0000, 0x10_1000, 1), Ok(false));
-    state.publish(alloc::vec![]);
+    state.publish(narf_lib::tcb_arena::TcbVec::new());
     drop(object);
     gem.close(handle).unwrap();
 
@@ -1672,23 +1687,23 @@ fn smoke_xe_madvise_purgeable_records_dontneed_and_reports_purged() -> TestResul
     // DONTNEED; a later whole-object DONTNEED shrinks after unbind.
     let handle = gem.create(8192, |_, _| Ok(())).unwrap();
     let object = gem.object(handle).unwrap();
-    state.publish(alloc::vec![mapping(object.clone(), 0x20_0000, 8192)]);
+    state.publish(alloc::vec![mapping(object.clone(), 0x20_0000, 8192)].into());
     assert_eq!(advise(&mut state, 0x20_0000, 0x20_1000, 1), Ok(true));
-    state.publish(alloc::vec![]);
+    state.publish(narf_lib::tcb_arena::TcbVec::new());
     drop(object);
     assert_eq!(gem.fixture_shrink_purgeable(), 0);
     let object = gem.object(handle).unwrap();
     assert!(!object.is_purged());
-    state.publish(alloc::vec![mapping(object.clone(), 0x20_0000, 8192)]);
+    state.publish(alloc::vec![mapping(object.clone(), 0x20_0000, 8192)].into());
     assert_eq!(advise(&mut state, 0x20_0000, 0x20_2000, 1), Ok(true));
     assert_eq!(advise(&mut state, 0x20_0000, 0x20_2000, 0), Ok(true));
-    state.publish(alloc::vec![]);
+    state.publish(narf_lib::tcb_arena::TcbVec::new());
     drop(object);
     assert_eq!(gem.fixture_shrink_purgeable(), 0);
     let object = gem.object(handle).unwrap();
-    state.publish(alloc::vec![mapping(object.clone(), 0x20_0000, 8192)]);
+    state.publish(alloc::vec![mapping(object.clone(), 0x20_0000, 8192)].into());
     assert_eq!(advise(&mut state, 0x20_0000, 0x20_2000, 1), Ok(true));
-    state.publish(alloc::vec![]);
+    state.publish(narf_lib::tcb_arena::TcbVec::new());
     drop(object);
     assert_eq!(gem.fixture_shrink_purgeable(), 8192);
     let object = gem.object(handle).unwrap();

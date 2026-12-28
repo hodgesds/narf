@@ -147,7 +147,7 @@ fn memory_info_tracks_allocations_and_retained_owners() -> TestResult {
         let evicted = words(&vm, u::AMDGPU_INFO_NUM_EVICTIONS, 1)[0];
         let object = state.object(vram).unwrap();
         object.store_u64(0, 0x0123_4567_89ab_cdef).unwrap();
-        let lease = object.mapping();
+        let lease = crate::amdgpu_gem::GemObject::mapping(&object);
         assert_eq!(object.relocate(false), Err(FsError::Busy));
         assert_eq!(words(&vm, u::AMDGPU_INFO_NUM_BYTES_MOVED, 1), [moved]);
         drop(lease);
