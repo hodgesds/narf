@@ -656,6 +656,12 @@ its canonical `/sys/devices/.../net/<name>` kobject, and any wireless
 and `sysfs::unpublish_net_iface(key)` tears them down with `REMOVE`. `key` is
 `NetIfaceInfo::key`, which a device keeps when it is renamed: then its directory
 moves, with a `move` event that has the old path in `DEVPATH_OLD`.
+What is made below a network device's directory belongs to root of the user
+namespace that the device's network namespace belongs to, as the maps of that one are
+at the time (`net_owner::root_of`), and to the new namespace's root when the device
+goes to another; `brif` and `bonding_slave` stay the host's root's. The network
+layer tells of namespaces with `net_owner::{register, unregister}` and of the
+caller's authority with `net_owner::install_administers(fn(net_ns) -> bool)`.
 
 `sysfs::populate_power_supply()` creates the class without inventing an AC
 adapter or BAT0. Driver-owned supplies, their live attributes and writable
@@ -674,7 +680,11 @@ attribute with a mode other than the default 0444 (0644 with a store)
 `sysfs::kobject_add_sized_bin_attr(kobj, name, mode, size, read)` a binary one
 with its `bin_attribute` mode and size, which `stat` reports
 (`sysfs::bin_blob_read(bytes)` reads a fixed blob). sysfs nodes are owned by
-root, so the open path's mode check keeps a 0400 attribute root-only. A write
+the host's root unless they are a network device's, so the open path's mode check
+keeps a 0400 attribute root-only. A symlink first belongs to whom the directory does
+that it leads to. `chown` and `chmod` hold for as long as the entry is there. Nobody
+opens an attribute for what no bit of its mode allows, or for writing if it has no
+store (`EACCES`). A write
 to an attribute whose declared mode has no write bit is `PermissionDenied`
 even when it has a store, which is then the boot command line's alone.
 
@@ -5156,9 +5166,7 @@ Renderers receive the selected network table ID, including zero for the
 initial namespace. Reads at offset zero refresh the table. Short reads
 at subsequent offsets continue the same snapshot.
 A `net.*` sysctl with a value for each network namespace is bound the same way
-when a lookup finds it. `ProcFile::owners` names its owner, and
-`FileOps::grants_owner_mode` gives open(2) and access(2) by a task that
-administers the namespace the owner's mode bits (`net_ctl_permissions`).
+when a lookup finds it.
 `ProcFile::write_at` tells a file at which offset it is written.
 The raw IPv4 and IPv6 tables enumerate raw IP sockets with their creator UID,
 inode and IP protocol in the local port column. The multicast tables show
@@ -5491,6 +5499,18 @@ only: `install_device_names(DeviceNames { net, key, shown })` tells the namespac
 device, its key from its name, and its name from its key. A
 device's file in `/proc/net/bonding` and `/proc/net/vlan` is in that of its
 namespace only (`ProcFile::net_ns_id`).
+
+All that is below `/proc/sys/net` belongs to root of the user namespace that owns the
+reader's network namespace, and `CAP_NET_ADMIN` over that one gives the owner's mode
+bits (`net_owner::caller_administers`). For every other caller, and for all other
+sysctls, the owner's bits of the mode are those of the host's root and the group's
+those of its group, by the effective ids (`test_perm`,
+`procfs::sys::install_callers_bits`); no `CAP_DAC_OVERRIDE` counts.
+`FileOps::permission` answers open(2) and access(2) so in place of the mode
+(`EACCES`), and each read and write asks again of whoever calls (`EPERM`, `ENOENT`
+once the namespace has ended). A key that holds for the machine stays with the
+network namespace that it was opened in, and so does a device's, which is `ENOENT`
+once the device is in another. `chmod` and `chown` of a sysctl are `EPERM`.
 
 ### 3.13 Pid sysctls
 

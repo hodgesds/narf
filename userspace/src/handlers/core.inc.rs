@@ -1717,6 +1717,10 @@ pub fn init_per_task_state() {
     // `queues/rx-<n>/rps_*` and `net.core.rps_sock_flow_entries`; same
     // reasoning as the UTS hooks above.
     crate::rps_files::install();
+    narf_filesystem::net_owner::install_administers(|net_ns_id| {
+        net_ns_capable(net_ns_id, CAP_NET_ADMIN)
+    });
+    narf_filesystem::procfs::sys::install_callers_bits(callers_sysctl_bits);
     // What BPF programs do with perf events; same reasoning.
     crate::perf_event::install_bpf_ops();
     // `net.ipv4.ip_local_port_range` and its like; same reasoning.
@@ -3734,10 +3738,13 @@ fn mode_permits_open(
     want_r: bool,
     may_write: bool,
 ) -> Result<(), i64> {
+    if let Some(may) = ops.permission(want_r, may_write) {
+        return if may { Ok(()) } else { Err(EACCES) };
+    }
     let stat = ops.stat();
     let (file_uid, file_gid) = ops.owners();
     let wanted = u16::from(want_r) * 0o4 + u16::from(may_write) * 0o2;
-    let owner = current_host_fsuid(task) == file_uid || ops.grants_owner_mode();
+    let owner = current_host_fsuid(task) == file_uid;
     // Linux tests inode ownership before `check_acl`: ACL_USER_OBJ is
     // already mirrored into the mode's owner triplet, and no named ACL
     // entry may override it. The overwhelmingly common open-by-owner can
@@ -9088,6 +9095,31 @@ pub(crate) fn task_capable_over(task: u64, target: u64, cap: u32) -> bool {
         let _ = target;
         task_capable(task, cap)
     }
+}
+
+/// `test_perm`: the three bits of a sysctl's `mode` that are the caller's.
+fn callers_sysctl_bits(mode: u16) -> u16 {
+    let task = current_task_id();
+    let ids = read_uidgid(task);
+    if ids.euid == 0 {
+        mode >> 6
+    } else if ids.egid == 0 || in_supplementary_groups(task, 0) {
+        mode >> 3
+    } else {
+        mode
+    }
+}
+
+/// `ns_capable(net->user_ns, cap)` of the caller: `cap` over the network namespace
+/// `net_ns_id`, whichever one the caller is in. Nobody has it over one that ended.
+pub fn net_ns_capable(net_ns_id: u64, cap: u32) -> bool {
+    #[cfg(feature = "container")]
+    if net_ns_id != 0 {
+        let owner = crate::namespaces::net_ns_owner(net_ns_id);
+        return owner.is_some_and(|owner| ns_capable(&owner, cap));
+    }
+    let _ = net_ns_id;
+    capable(cap)
 }
 
 /// CAP_SYS_ADMIN with respect to `task`'s MOUNT namespace — the check

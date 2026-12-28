@@ -140,6 +140,11 @@ pub fn masters_store(net_ns_id: u64, buf: &[u8]) -> Result<(), i32> {
         if !dev_valid_name(name) {
             return Err(EPERM);
         }
+        // `bond_destroy_sysfs`: the file ends with its namespace, though a mounted
+        // sysfs stays.
+        if net_ns_id != 0 && iface::namespace_loopback_snapshot(net_ns_id).is_none() {
+            return Err(ENODEV);
+        }
         let req = LinkReq {
             ifname: Some(name),
             net_ns_id,

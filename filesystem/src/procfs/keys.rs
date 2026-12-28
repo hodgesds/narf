@@ -118,7 +118,8 @@ impl ProcFile for Table {
                 table,
                 contents: IrqSafeSpinLock::new(None),
             });
-            Arc::new(ProcDynFile { file, ino }) as Arc<dyn FileOps>
+            let sysctl = None;
+            Arc::new(ProcDynFile { file, ino, sysctl }) as Arc<dyn FileOps>
         }))
     }
 }

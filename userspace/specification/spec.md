@@ -2587,7 +2587,7 @@ NARF implements the bounded diagnostic itself, without copying Linux code.
 Every new inode, symlinks included, belongs to the creator as Linux's
 `inode_init_owner` assigns it: the filesystem UID, and the filesystem GID or
 the parent directory's group when that directory is setgid. A filesystem that
-keeps no per-inode owners (devtmpfs links, sysfs) leaves its own. A symlink has
+keeps no per-inode owners (devtmpfs links) leaves its own. A symlink has
 its owner from the moment it has a name (`DirOps::symlink_with_owner`); if it
 cannot have it there is no link, and the error is reported.
 Legacy `fchmodat` always uses zero flags; `fchmodat2` supports

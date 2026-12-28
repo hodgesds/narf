@@ -544,9 +544,10 @@ fn bond_store_errno(errno: i32) -> narf_filesystem::FsError {
     }
 }
 
+const CAP_NET_ADMIN: u32 = 12;
+
 /// `capable(CAP_NET_ADMIN)` of the task reading a file.
 fn caller_net_admin() -> bool {
-    const CAP_NET_ADMIN: u32 = 12;
     narf_filesystem::caller_capable(CAP_NET_ADMIN)
 }
 
@@ -602,7 +603,10 @@ fn install_procfs_net_hooks() {
             attrs: narf_net::bridge::BRPORT_SYSFS_ATTRS,
             show: narf_net::bridge::brport_sysfs_show,
             store: |port, attr, buf| {
-                if !caller_net_admin() {
+                // `brport_store`: over the network namespace of the port.
+                let net_ns_id =
+                    narf_net::iface::net_ns_of(port).ok_or(narf_filesystem::FsError::NoDevice)?;
+                if !narf_userspace::handlers::net_ns_capable(net_ns_id, CAP_NET_ADMIN) {
                     return Err(narf_filesystem::FsError::OperationNotPermitted);
                 }
                 narf_net::bridge::brport_sysfs_store(port, attr, buf).map_err(|errno| match errno {

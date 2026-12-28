@@ -130,6 +130,7 @@ pub mod ioctl_domain;
 pub mod memfs;
 pub mod mmap_relocation;
 pub mod mqueuefs;
+pub mod net_owner;
 pub mod ntty;
 pub mod overlay_access;
 pub mod overlay_redirect;
@@ -2468,11 +2469,11 @@ pub trait FileOps: Send + Sync {
         (0, 0)
     }
 
-    /// Whether the calling task gets what the mode gives the owner although it
-    /// is not the owner (`net_ctl_permissions`: CAP_NET_ADMIN over the
-    /// namespace that a `net.*` sysctl belongs to).
-    fn grants_owner_mode(&self) -> bool {
-        false
+    /// Whether the calling task may read and write the file, where it has a check
+    /// of its own (`inode_operations::permission`) in place of its owners, mode and
+    /// ACL, which no CAP_DAC_OVERRIDE passes over: a sysctl (`proc_sys_permission`).
+    fn permission(&self, _read: bool, _write: bool) -> Option<bool> {
+        None
     }
 
     /// Update `st_uid` / `st_gid`. Default returns Unsupported;
@@ -9836,6 +9837,12 @@ pub trait NsOwner: Send + Sync + core::fmt::Debug {
     /// namespace — so an owner that predates the tree needs no change.
     fn ns_id(&self) -> u64 {
         0
+    }
+
+    /// The host's user and group id of root in it; the host's root for an id that
+    /// has no mapping (`net_ns_get_ownership`).
+    fn root_ids(&self) -> (u32, u32) {
+        (0, 0)
     }
 }
 

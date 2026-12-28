@@ -3099,7 +3099,7 @@ impl NamespaceLoopbackEntry {
     }
 }
 
-fn namespace_loopback_snapshot(net_ns_id: u64) -> Option<NetIfaceSnapshot> {
+pub(crate) fn namespace_loopback_snapshot(net_ns_id: u64) -> Option<NetIfaceSnapshot> {
     NAMESPACE_LOOPBACKS
         .lock()
         .get(&net_ns_id)

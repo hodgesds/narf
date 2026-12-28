@@ -592,15 +592,90 @@ pub(super) fn is_here(path: &[&str]) -> bool {
 /// Linux has these settings once for each network namespace. Here all but the
 /// ones of a device (`conf/<device>/`) hold for the machine, and `lo`'s for that
 /// of every namespace: only the initial namespace changes those, and a device's
-/// are changed from the namespace that the device is in as well. `EPERM`
-/// otherwise, as `proc_sys_call_handler` says.
-pub(super) fn may_write(device: Option<&str>) -> Result<(), FsError> {
-    let net = callers_net();
-    let own = |name: &str| name != "lo" && device_net(name) == Some(net);
-    if net == 0 || device.is_some_and(own) {
+/// are changed through a file of the namespace that the device is in
+/// ([`DeviceConf`]). `EPERM` otherwise, as `proc_sys_call_handler` says.
+fn may_write(device: Option<&str>) -> Result<(), FsError> {
+    let own = |name: &str| name != "lo" && device_net(name).is_some();
+    if device.is_some_and(own) {
+        Ok(())
+    } else {
+        may_write_shared(None)
+    }
+}
+
+/// [`may_write`] for what holds for the machine, by a file that a lookup from the
+/// network namespace `net_ns` found, whoever has it by now; `None` is the caller's.
+pub(super) fn may_write_shared(net_ns: Option<u64>) -> Result<(), FsError> {
+    if net_ns.unwrap_or_else(callers_net) == 0 {
         Ok(())
     } else {
         Err(FsError::OperationNotPermitted)
+    }
+}
+
+/// A file below `conf/<device>/`, as a lookup from the network namespace `net_ns`
+/// found it. It stays with that one: whoever has it by now, and wherever the device
+/// went.
+#[derive(Debug)]
+struct DeviceConf {
+    file: Arc<dyn ProcFile>,
+    /// The registry's name of the device.
+    device: String,
+    net_ns: u64,
+}
+
+/// `file`, which the caller found at `path` below `/proc`, bound to the caller's
+/// network namespace if it is one of a device's settings that does not bind itself
+/// (`ProcFile::net_view`).
+pub(super) fn bind_device_conf(path: &[&str], file: Arc<dyn ProcFile>) -> Arc<dyn ProcFile> {
+    let ["sys", "net", "ipv4" | "ipv6", "conf", device, _] = path else {
+        return file;
+    };
+    Arc::new(DeviceConf {
+        file,
+        device: String::from(*device),
+        net_ns: callers_net(),
+    })
+}
+
+impl DeviceConf {
+    /// `grab_header`: the device may be gone, or in another namespace, where it has
+    /// files of its own (-ENOENT).
+    fn is_there(&self) -> Result<(), FsError> {
+        let elsewhere = |net_ns| net_ns != self.net_ns;
+        if !narf_lib::sysctl::ipv4::has_device_conf(&self.device)
+            || self.device != "lo" && device_net(&self.device).is_some_and(elsewhere)
+        {
+            return Err(FsError::NotFound);
+        }
+        Ok(())
+    }
+}
+
+impl ProcFile for DeviceConf {
+    fn read(&self) -> Vec<u8> {
+        self.file.read()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        self.is_there()?;
+        self.file.read_at(offset, buf)
+    }
+
+    fn writable(&self) -> bool {
+        self.file.writable()
+    }
+
+    fn perms(&self) -> u16 {
+        self.file.perms()
+    }
+
+    fn write(&self, buf: &[u8]) -> Result<usize, FsError> {
+        self.is_there()?;
+        if self.device == "lo" {
+            may_write_shared(Some(self.net_ns))?;
+        }
+        self.file.write(buf)
     }
 }
 

@@ -87,6 +87,7 @@ mod ksysfs;
 #[cfg(target_arch = "x86_64")]
 mod machinecheck;
 mod module_kobj;
+mod node_attrs;
 mod pci_bus;
 pub mod pci_dev;
 mod pci_hooks;
@@ -128,6 +129,7 @@ use narf_lib::smp;
 
 use crate::uevent::UeventAction;
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, Mode, Stat};
+use node_attrs::{get_or_create_host_child, LinkNode, NodeAttrs, SELF};
 
 // ── NUMA topology weak hooks ──────────────────────────────────────────
 //
@@ -604,6 +606,11 @@ pub struct Kobject {
     net_symlinks: IrqSafeSpinLock<TcbMap<(u64, ArenaString), NetSymlink>>,
     /// The attributes that every network namespace has for itself.
     net_attrs: IrqSafeSpinLock<TcbMap<&'static str, NetAttr>>,
+    /// The host's user and group id that the directory and what is in it first
+    /// have (`kobject_get_ownership`).
+    owner: IrqSafeSpinLock<(u32, u32)>,
+    /// What else single entries have, by their name.
+    nodes: IrqSafeSpinLock<TcbMap<ArenaString, NodeAttrs>>,
 }
 
 /// A symlink to a network device's directory.
@@ -612,6 +619,8 @@ struct NetSymlink {
     target: ArenaString,
     /// Its `st_ino`.
     ino: u64,
+    /// The host's user and group id of a network device's link in its class.
+    owner: Option<(u32, u32)>,
 }
 
 /// `show` and `store` of an attribute by the network namespace whose sysfs the
@@ -656,6 +665,8 @@ impl Kobject {
             net_ns: None,
             net_symlinks: IrqSafeSpinLock::new(TcbMap::new()),
             net_attrs: IrqSafeSpinLock::new(TcbMap::new()),
+            owner: IrqSafeSpinLock::new((0, 0)),
+            nodes: IrqSafeSpinLock::new(TcbMap::new()),
         })
     }
 
@@ -690,6 +701,8 @@ impl Kobject {
             net_ns,
             net_symlinks: IrqSafeSpinLock::new(TcbMap::new()),
             net_attrs: IrqSafeSpinLock::new(TcbMap::new()),
+            owner: IrqSafeSpinLock::new(node_attrs::first_owner(&parent, net_ns)),
+            nodes: IrqSafeSpinLock::new(TcbMap::new()),
         });
         parent.children.lock().push(child.clone());
         child
@@ -813,7 +826,11 @@ impl Kobject {
 
     /// Remove a discovery link when its backing device is unregistered.
     pub fn remove_symlink(&self, name: &str) -> bool {
-        self.symlinks.lock().remove(name).is_some() || self.remove_net_symlink(name, 0)
+        let link = self.symlinks.lock().remove(name);
+        if link.is_some() {
+            self.nodes.lock().remove(name);
+        }
+        link.is_some() || self.remove_net_symlink(name, 0)
     }
 
     /// Symlink target for `name`, if any, as the initial network namespace has
@@ -832,7 +849,8 @@ impl Kobject {
         let target = self.symlinks.lock().get(name).cloned();
         if let Some(target) = target {
             let ino = self.node_ino(name);
-            return Some(NetSymlink { target, ino });
+            let owner = None;
+            return Some(NetSymlink { target, ino, owner });
         }
         let links = self.net_symlinks.lock();
         links
@@ -840,15 +858,28 @@ impl Kobject {
             .cloned()
     }
 
-    /// The link of a network device of namespace `net_ns`, in its class.
-    fn add_net_symlink(&self, name: &str, net_ns: u64, target: String) {
+    /// The link of the network device `device` of namespace `net_ns`, in its class.
+    fn add_net_symlink(&self, name: &str, net_ns: u64, target: String, device: &Self) {
+        let owner = device.owner_of(SELF);
         let mut links = self.net_symlinks.lock();
         let link =
             links.get_or_insert_with((net_ns, ArenaString::copy_from_str(name)), || NetSymlink {
                 target: ArenaString::new(),
                 ino: kernfs_next_ino(),
+                owner: Some(owner),
             });
         link.target = ArenaString::copy_from_str(&target);
+    }
+
+    /// Whether namespace `net_ns` has a link of the device `name` here, which then
+    /// belongs to `owner`.
+    fn set_net_link_owner(&self, name: &str, net_ns: u64, owner: (u32, u32)) -> bool {
+        let mut links = self.net_symlinks.lock();
+        let Some(link) = links.get_mut(&(net_ns, ArenaString::copy_from_str(name))) else {
+            return false;
+        };
+        link.owner = Some(owner);
+        true
     }
 
     /// `show` and `store` of `name`, if every network namespace has its own.
@@ -905,10 +936,11 @@ impl Kobject {
         self.bin_attrs.lock().keys().copied().find(|&k| k == name)
     }
 
-    /// The `mode` attribute `name` was declared with, when it is not the
-    /// default.
+    /// The `mode` of attribute `name`, when `chmod` set it or it was declared
+    /// with another than the default.
     pub fn attr_mode(&self, name: &str) -> Option<u16> {
-        self.modes.lock().get(name).copied()
+        self.mode_of(name)
+            .or_else(|| self.modes.lock().get(name).copied())
     }
 
     /// `bin_attribute::size` of binary attribute `name`, when it has one.
@@ -3130,7 +3162,7 @@ fn publish_bonding_slave(kobj: &Arc<Kobject>, key: &str) {
         kobj.remove_child("bonding_slave");
         return;
     }
-    let dir = get_or_create_child(kobj, "bonding_slave");
+    let dir = get_or_create_host_child(kobj, "bonding_slave");
     for &attr in hooks.slave_attrs {
         let slave = String::from(key);
         kobject_add_attr(&dir, attr, move || {
@@ -3196,7 +3228,7 @@ fn publish_bridge_port(devices: &Arc<Kobject>, kobj: &Arc<Kobject>, key: &str) {
         return;
     };
     if (hooks.is_bridge)(key) {
-        let _ = get_or_create_child(kobj, "brif");
+        let _ = get_or_create_host_child(kobj, "brif");
     }
     let Some(bridge) = (hooks.bridge_of)(key) else {
         kobj.remove_child("brport");
@@ -3225,9 +3257,14 @@ fn publish_bridge_port(devices: &Arc<Kobject>, kobj: &Arc<Kobject>, key: &str) {
         return;
     };
     for (_, bridge) in find_net_kobjects(devices, bridge.net_ns, &bridge.name) {
-        dir.add_symlink("bridge", relative_path(&dir.path(), &bridge.path()));
-        let brif = get_or_create_child(&bridge, "brif");
-        brif.add_symlink(kobj.name.as_str(), relative_path(&brif.path(), &dir.path()));
+        dir.link_to(
+            "bridge",
+            &bridge,
+            &relative_path(&dir.path(), &bridge.path()),
+        );
+        let brif = get_or_create_host_child(&bridge, "brif");
+        let port = relative_path(&brif.path(), &dir.path());
+        brif.link_to(kobj.name.as_str(), &dir, &port);
     }
 }
 
@@ -3308,7 +3345,7 @@ fn publish_net_links(devices: &Arc<Kobject>, kobj: &Arc<Kobject>, key: &str) {
             };
             let path = relative_path(&from, &target.path());
             for link in links {
-                kobj.add_symlink(link.as_str(), path.as_str());
+                kobj.link_to(link, target, &path);
             }
         }
     }
@@ -3359,31 +3396,48 @@ pub fn sync_net_iface(key: &str, emit: bool) {
         return;
     };
     if before.0 != info.net_ns {
-        // `__dev_change_net_namespace`: KOBJ_REMOVE there, KOBJ_ADD here.
+        // `__dev_change_net_namespace`: KOBJ_REMOVE there, KOBJ_ADD here. The
+        // files belong to the new namespace's root, unless that is the same one
+        // (`netdev_change_owner`).
+        let [there, here] = [before.0, info.net_ns].map(crate::net_owner::root_of);
+        let link = class_net.symlink_in(&before.1, before.0);
+        let old = find_net_kobjects(&devices, before.0, &before.1);
         unpublish_net_iface_locked(&mut published, key, emit);
         published.insert(ArenaString::copy_from_str(&info.key), now);
         publish(emit, true);
+        let new = find_net_kobjects(&devices, info.net_ns, &info.name);
+        if let (Some((_, old)), Some((_, new))) = (old.first(), new.first()) {
+            new.take_nodes(old, there == here);
+        }
+        if let Some(owner) = link.and_then(|link| link.owner).filter(|_| there == here) {
+            class_net.set_net_link_owner(&info.name, info.net_ns, owner);
+        }
         return;
     }
     let (net_ns, old) = before;
     published.insert(ArenaString::copy_from_str(&info.key), now);
+    let link = class_net.symlink_in(&old, net_ns);
     class_net.remove_net_symlink(&old, net_ns);
     unlink_bridge_port(&devices, net_ns, &old);
-    let from = find_net_kobjects(&devices, net_ns, &old)
-        .into_iter()
-        .next()
-        .map(|(net_dir, kobj)| {
-            net_dir.remove_child_in(&old, net_ns);
-            kobj.path()
-        });
+    let from = find_net_kobjects(&devices, net_ns, &old).into_iter().next();
+    if let Some((net_dir, _)) = &from {
+        net_dir.remove_child_in(&old, net_ns);
+    }
     publish(false, true);
-    // `kobject_rename`: "DEVPATH_OLD=%s" with KOBJ_MOVE.
-    let Some(from) = from.filter(|_| emit) else {
+    if let Some(owner) = link.and_then(|link| link.owner) {
+        class_net.set_net_link_owner(&info.name, net_ns, owner);
+    }
+    let Some((_, from)) = from else {
         return;
     };
-    let from = from.strip_prefix("/sys").unwrap_or(&from);
+    let path = from.path();
+    let path = path.strip_prefix("/sys").unwrap_or(&path);
     for (_, kobj) in find_net_kobjects(&devices, net_ns, &info.name) {
-        kobject_emit_uevent_env(&kobj, UeventAction::Move, &[("DEVPATH_OLD", from)]);
+        kobj.take_nodes(&from, true);
+        // `kobject_rename`: "DEVPATH_OLD=%s" with KOBJ_MOVE.
+        if emit {
+            kobject_emit_uevent_env(&kobj, UeventAction::Move, &[("DEVPATH_OLD", path)]);
+        }
     }
 }
 
@@ -3548,7 +3602,7 @@ fn publish_net_iface_entry(
             "../../../../class/net",
         ),
     };
-    class_net.add_net_symlink(&name_owned, net_ns, class_target);
+    class_net.add_net_symlink(&name_owned, net_ns, class_target, &kobj);
     publish_bonding_attrs(&kobj, &info.key);
     publish_bonding_slave(&kobj, &info.key);
     publish_bridge_port(devices, &kobj, &info.key);
@@ -7005,6 +7059,8 @@ pub fn populate_all() {
 // its own anonymous `st_dev`.
 
 const SYSFS_ROOT_INO: u64 = 1;
+/// `sysfs_create_dir_ns`: S_IRWXU | S_IRUGO | S_IXUGO.
+const SYSFS_DIR_PERMS: u16 = 0o755;
 static KERNFS_NEXT_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(2);
 static SYSFS_DEV: crate::inode_id::LazyAnonDev = crate::inode_id::LazyAnonDev::new();
 
@@ -7103,6 +7159,18 @@ impl DirOps for SysRoot {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         sysfs_attrs()
     }
+    fn dir_owners(&self) -> (u32, u32) {
+        get_root().owner_of(SELF)
+    }
+    fn dir_mode(&self) -> u16 {
+        get_root().mode_of(SELF).unwrap_or(SYSFS_DIR_PERMS)
+    }
+    fn set_dir_owners_async<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
+        get_root().chown(SELF, uid, gid)
+    }
+    fn set_dir_mode_async<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
+        get_root().chmod(SELF, perms)
+    }
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
         let kobj = get_root();
         // Text attrs: use find_attr_key so any dynamically-registered attr
@@ -7194,6 +7262,18 @@ impl DirOps for SysNetDir {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         sysfs_attrs()
     }
+    fn dir_owners(&self) -> (u32, u32) {
+        self.kobj.owner_of(SELF)
+    }
+    fn dir_mode(&self) -> u16 {
+        self.kobj.mode_of(SELF).unwrap_or(SYSFS_DIR_PERMS)
+    }
+    fn set_dir_owners_async<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
+        self.kobj.chown(SELF, uid, gid)
+    }
+    fn set_dir_mode_async<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
+        self.kobj.chmod(SELF, perms)
+    }
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
         // Text attrs: use find_attr_key so any dynamically-registered attr
         // (backlight, leds, hwmon, etc.) is visible without a static list.
@@ -7221,6 +7301,10 @@ impl DirOps for SysNetDir {
             return Some(Arc::new(SysSymlinkFile {
                 target: link.target.into(),
                 ino: link.ino,
+                node: LinkNode {
+                    dir: self.clone(),
+                    name: ArenaString::copy_from_str(name),
+                },
             }));
         }
         // Child dirs look like files so resolve() can stat them
@@ -7331,6 +7415,18 @@ impl DirOps for SysKobjDir {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         sysfs_attrs()
     }
+    fn dir_owners(&self) -> (u32, u32) {
+        self.kobj.owner_of(SELF)
+    }
+    fn dir_mode(&self) -> u16 {
+        self.kobj.mode_of(SELF).unwrap_or(SYSFS_DIR_PERMS)
+    }
+    fn set_dir_owners_async<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
+        self.kobj.chown(SELF, uid, gid)
+    }
+    fn set_dir_mode_async<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
+        self.kobj.chmod(SELF, perms)
+    }
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
         self.dir().lookup(name)
     }
@@ -7378,6 +7474,15 @@ impl FileOps for SysDirMarker {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         sysfs_attrs()
     }
+    fn owners(&self) -> (u32, u32) {
+        self.kobj.owner_of(SELF)
+    }
+    fn set_owners<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
+        self.kobj.chown(SELF, uid, gid)
+    }
+    fn set_perms<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
+        self.kobj.chmod(SELF, perms)
+    }
     fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move { Err(FsError::Unsupported) })
     }
@@ -7388,7 +7493,10 @@ impl FileOps for SysDirMarker {
         Stat {
             size: 0,
             blocks: 0,
-            mode: Mode::DIR_RO,
+            mode: Mode {
+                file_type: FileType::Dir,
+                perms: self.kobj.mode_of(SELF).unwrap_or(SYSFS_DIR_PERMS),
+            },
             mtime_cycles: 0,
         }
     }
@@ -7407,6 +7515,7 @@ impl FileOps for SysDirMarker {
 struct SysSymlinkFile {
     target: String,
     ino: u64,
+    node: LinkNode,
 }
 
 impl FileOps for SysSymlinkFile {
@@ -7415,6 +7524,12 @@ impl FileOps for SysSymlinkFile {
     }
     fn inode_attrs(&self) -> crate::InodeAttrs {
         sysfs_attrs()
+    }
+    fn owners(&self) -> (u32, u32) {
+        self.node.owner()
+    }
+    fn set_owners<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
+        self.node.chown(uid, gid)
     }
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
@@ -7464,11 +7579,28 @@ impl fmt::Debug for SysBinAttrFile {
 }
 
 impl FileOps for SysBinAttrFile {
+    fn open_with(
+        &self,
+        flags: u32,
+        _context: &dyn crate::IoctlContext,
+    ) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+        node_attrs::may_open(self.stat().mode.perms, true, flags)?;
+        Ok(None)
+    }
     fn ino(&self) -> u64 {
         self.kobj.node_ino(self.attr_name)
     }
     fn inode_attrs(&self) -> crate::InodeAttrs {
         sysfs_attrs()
+    }
+    fn owners(&self) -> (u32, u32) {
+        self.kobj.owner_of(self.attr_name)
+    }
+    fn set_owners<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
+        self.kobj.chown(self.attr_name, uid, gid)
+    }
+    fn set_perms<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
+        self.kobj.chmod(self.attr_name, perms)
     }
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         if let Some(r) = bin_ops::read(&self.kobj, self.attr_name, offset, buf) {
@@ -7559,6 +7691,15 @@ impl SysAttrFile {
         }
     }
 
+    fn perms(&self) -> u16 {
+        let default = if self.kobj.attr_is_writable(self.attr_name) {
+            0o644
+        } else {
+            0o444
+        };
+        self.kobj.attr_mode(self.attr_name).unwrap_or(default)
+    }
+
     /// The attribute's text, for a read at `offset`.
     fn show(&self, offset: u64) -> Result<String, FsError> {
         if let Some(attr) = self.kobj.net_attr(self.attr_name) {
@@ -7586,6 +7727,16 @@ impl fmt::Debug for SysAttrFile {
 }
 
 impl FileOps for SysAttrFile {
+    fn open_with(
+        &self,
+        flags: u32,
+        _context: &dyn crate::IoctlContext,
+    ) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+        let stores = self.kobj.attr_is_writable(self.attr_name);
+        node_attrs::may_open(self.perms(), stores, flags)?;
+        Ok(self.open_instance())
+    }
+
     fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
         // Path lookup may be cached; only dup/fork share an open's cursor.
         let file = Self::new(self.kobj.clone(), self.attr_name, self.net_ns);
@@ -7639,6 +7790,15 @@ impl FileOps for SysAttrFile {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         sysfs_attrs()
     }
+    fn owners(&self) -> (u32, u32) {
+        self.kobj.owner_of(self.attr_name)
+    }
+    fn set_owners<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
+        self.kobj.chown(self.attr_name, uid, gid)
+    }
+    fn set_perms<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
+        self.kobj.chmod(self.attr_name, perms)
+    }
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         // Capture before show(), as kernfs_seq_show does. A notification
         // concurrent with generating the value must remain pending. Both
@@ -7682,7 +7842,7 @@ impl FileOps for SysAttrFile {
     /// command line alone (Linux `kernfs_fop_open`).
     /// Linux ref: `sysfs_kf_write` (fs/sysfs/file.c:160).
     fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        let mode = self.kobj.attr_mode(self.attr_name);
+        let mode = self.kobj.modes.lock().get(self.attr_name).copied();
         if mode.is_some_and(|mode| mode & 0o222 == 0) {
             return Box::pin(async { Err(FsError::PermissionDenied) });
         }
@@ -7701,7 +7861,6 @@ impl FileOps for SysAttrFile {
     }
 
     fn stat(&self) -> Stat {
-        let is_writable = self.kobj.attr_is_writable(self.attr_name);
         let text = match self.kobj.net_attr(self.attr_name) {
             Some(attr) => Some((attr.show)(self.net_ns)),
             None => self.kobj.attr_show(self.attr_name),
@@ -7710,13 +7869,9 @@ impl FileOps for SysAttrFile {
         Stat {
             size,
             blocks: 0,
-            mode: match self.kobj.attr_mode(self.attr_name) {
-                Some(perms) => Mode {
-                    file_type: FileType::File,
-                    perms,
-                },
-                None if is_writable => Mode::FILE_RW,
-                None => Mode::FILE_RO,
+            mode: Mode {
+                file_type: FileType::File,
+                perms: self.perms(),
             },
             mtime_cycles: 0,
         }

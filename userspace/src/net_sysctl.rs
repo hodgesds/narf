@@ -6,10 +6,8 @@
 //! `register_net_sysctl`, net/sysctl_net.c).
 //!
 //! A path lookup finds the key of the caller's namespace, and a descriptor
-//! stays with it, whoever uses it afterwards. The key belongs to root of the
-//! user namespace that owns the network namespace (`net_ctl_set_ownership`),
-//! and CAP_NET_ADMIN over it is as good as being its owner
-//! (`net_ctl_permissions`).
+//! stays with it, whoever uses it afterwards. Whose the key is and who may use it,
+//! procfs says for all of `/proc/sys/net` (`narf_filesystem::net_owner`).
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -20,7 +18,8 @@ use alloc::vec::Vec;
 use narf_filesystem::procfs::{register_proc, ProcFile};
 use narf_filesystem::FsError;
 
-use crate::handlers::{current_task_id, CAP_NET_ADMIN};
+#[cfg(feature = "container")]
+use crate::handlers::current_task_id;
 #[cfg(feature = "container")]
 use crate::namespaces::NetNamespace;
 
@@ -107,11 +106,6 @@ impl NamespaceKey {
         }
         Ok(f(0))
     }
-
-    #[cfg(feature = "container")]
-    fn owner(&self) -> Option<Arc<crate::namespaces::UserNamespace>> {
-        Some(self.namespace.as_ref()?.upgrade()?.owner_user_ns())
-    }
 }
 
 impl ProcFile for NamespaceKey {
@@ -146,26 +140,5 @@ impl ProcFile for NamespaceKey {
         let text = core::str::from_utf8(text).map_err(|_| FsError::InvalidData)?;
         self.with_namespace(|ns| store(ns, text.trim()))??;
         Ok(taken)
-    }
-
-    fn owners(&self) -> (u32, u32) {
-        // A user namespace without a root leaves the key to the host's.
-        #[cfg(feature = "container")]
-        if let Some(owner) = self.owner() {
-            return (
-                owner.translate_uid_range_to_host(0, 1).unwrap_or(0),
-                owner.translate_gid_range_to_host(0, 1).unwrap_or(0),
-            );
-        }
-        (0, 0)
-    }
-
-    fn grants_owner_mode(&self) -> bool {
-        let task = current_task_id();
-        #[cfg(feature = "container")]
-        if let Some(owner) = self.owner() {
-            return crate::handlers::task_ns_capable(task, &owner, CAP_NET_ADMIN);
-        }
-        crate::handlers::task_capable(task, CAP_NET_ADMIN)
     }
 }

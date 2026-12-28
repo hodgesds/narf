@@ -76,15 +76,22 @@ fn tx_queue_show(dev: &str, queue: u16, attr: &str) -> String {
     }
 }
 
-/// `store_xps_map` / `tx_maxrate_store`: both start with `if
-/// (!capable(CAP_NET_ADMIN)) return -EPERM;`. `tx_maxrate` goes to
+/// `xps_cpus_store`, `tx_maxrate_store` and `xps_rxqs_store`: CAP_NET_ADMIN first
+/// (-EPERM), for the last over the device's network namespace and for the others
+/// over the host. `tx_maxrate` goes to
 /// the driver first (`netdev_set_tx_maxrate` →
 /// `ndo_set_tx_maxrate`); only a rate it accepts is stored.
 fn xps_store(dev: &str, queue: u16, attr: &str, data: &[u8]) -> Result<(), i32> {
-    if !crate::handlers::capable(CAP_NET_ADMIN) {
+    let iface = narf_net::iface::lookup(dev).ok_or(19)?;
+    let may = if attr == "xps_rxqs" {
+        let net_ns_id = narf_net::iface::net_ns_of(dev).ok_or(19)?;
+        crate::handlers::net_ns_capable(net_ns_id, CAP_NET_ADMIN)
+    } else {
+        crate::handlers::capable(CAP_NET_ADMIN)
+    };
+    if !may {
         return Err(1);
     }
-    let iface = narf_net::iface::lookup(dev).ok_or(19)?;
     let text = core::str::from_utf8(data).map_err(|_| 22)?;
     match attr {
         "xps_cpus" => narf_net::xps::store_xps_cpus(iface.uid, queue, text),
@@ -107,7 +114,7 @@ fn xps_store(dev: &str, queue: u16, attr: &str, data: &[u8]) -> Result<(), i32> 
 }
 
 /// `bql_set_*`. Linux checks no capability here: the files are 0644.
-fn tx_queue_store(dev: &str, queue: u16, attr: &str, data: &[u8]) -> Result<(), i32> {
+pub(crate) fn tx_queue_store(dev: &str, queue: u16, attr: &str, data: &[u8]) -> Result<(), i32> {
     if matches!(attr, "xps_cpus" | "xps_rxqs" | "tx_maxrate") {
         return xps_store(dev, queue, attr, data);
     }
