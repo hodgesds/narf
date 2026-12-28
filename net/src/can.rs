@@ -2829,7 +2829,7 @@ fn validate_claims(now: u64) {
                         flags: 0,
                         data,
                     },
-                    claim.owner,
+                    claim.owner.map(Origin::from),
                 ));
             }
         }
@@ -5381,7 +5381,7 @@ mod kernel_smoke {
         if !actions.is_empty() || st.tx.is_none() {
             return TestResult::Fail("a grant past the last packet sent something");
         }
-        let (_, error) = j1939_tick(&mut st, NOW + J1939_TP_TIMEOUT_NS, 0);
+        let (_, error) = j1939_tick(&mut st, NOW + J1939_TP_TIMEOUT_NS, 0u64.into());
         if st.tx.is_some() || error != Some(errno::EHOSTUNREACH) {
             return TestResult::Fail("a transfer with nothing left to send did not time out");
         }
