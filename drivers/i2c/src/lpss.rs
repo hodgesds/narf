@@ -838,7 +838,13 @@ fn try_route_irq(gsi: u32, acpi_flags: u8) -> Option<u8> {
     } else {
         narf_acpi::ioapic::TRIGGER_EDGE
     };
-    narf_interrupts::install_handler(v, noop_irq);
+    let action = narf_interrupts::IrqAction {
+        name: "lpss-i2c",
+        cookie: 0,
+        handler: noop_irq,
+        domain: narf_lib::id::DomainId::DRIVER_3,
+    };
+    action.install(v);
     // SAFETY: `v` was freshly allocated via `vector::alloc` above and its
     // handler (`noop_irq`) was installed on the line immediately above, so
     // the dispatch slot is configured before the GSI is routed to it — the
@@ -847,6 +853,7 @@ fn try_route_irq(gsi: u32, acpi_flags: u8) -> Option<u8> {
     if unsafe { narf_acpi::ioapic::route_gsi_to_vector(gsi, v, 0, pol | trig) } {
         Some(v)
     } else {
+        action.remove(v);
         let _ = narf_interrupts::vector::free(v);
         None
     }
@@ -857,8 +864,10 @@ fn try_route_irq(_gsi: u32, _acpi_flags: u8) -> Option<u8> {
     None
 }
 
-#[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
-fn noop_irq() {}
+#[cfg(target_arch = "x86_64")]
+fn noop_irq(_cookie: u64) -> narf_interrupts::IrqStatus {
+    narf_interrupts::IrqStatus::Handled
+}
 
 /// PCI probe for the claimed Serial IO functions: BAR0 is the DW
 /// core with the LPSS private page at [`LPSS_PRIV_OFFSET`], as on

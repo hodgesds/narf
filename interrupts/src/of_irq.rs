@@ -733,22 +733,20 @@ pub enum RequestError {
 /// `irq_of_parse_and_map` + `request_irq(irq, handler, IRQF_SHARED,
 /// name, cookie)` for the DT node at `path`: resolve interrupt
 /// `index` through its interrupt-parent chain / interrupt-map to a
-/// GIC SPI, reserve that SPI's dispatch vector, install `handler`,
+/// GIC SPI, reserve that SPI's dispatch vector, install `action`,
 /// and (unless `no_autoen`, Linux `IRQF_NO_AUTOEN`) unmask the line.
 /// The returned line must be kept for the binding's lifetime.
 ///
 /// # Safety
 /// The GIC is initialized (initcall order: interrupt controller
-/// before device probes), and `handler`/`cookie` stay valid while
+/// before device probes), and the action's cookie stays valid while
 /// the returned line lives; with `no_autoen == false` the handler
 /// quiesces its device before returning `Handled`.
 pub unsafe fn request_of_gic_spi(
     blob: &[u8],
     path: &str,
     index: usize,
-    name: &'static str,
-    cookie: u64,
-    handler: crate::dispatch::SyncHandler,
+    action: crate::dispatch::IrqAction,
     no_autoen: bool,
 ) -> Result<crate::shared_intx::SharedLine, RequestError> {
     let (intid, level) = resolve_gic_spi_by_path(blob, path, index).ok_or(RequestError::NoIrq)?;
@@ -765,9 +763,9 @@ pub unsafe fn request_of_gic_spi(
     }
     .map_err(RequestError::Line)?;
     if no_autoen {
-        line.request_irq_no_autoen(name, cookie, handler)
+        line.request_irq_no_autoen(action)
     } else {
-        line.request_irq(name, cookie, handler)
+        line.request_irq(action)
     }
     .map_err(RequestError::Line)?;
     Ok(line)

@@ -2686,12 +2686,15 @@ impl Xhci {
             _ => return None,
         };
         let devfn = (addr.device << 3) | addr.function;
+        let action = narf_interrupts::IrqAction {
+            name: "xhci-intx",
+            cookie: 0,
+            handler: intx_isr,
+            domain: narf_lib::id::DomainId::HOST,
+        };
         // SAFETY: GIC init precedes PCI probes; intx_isr services
         // every registered controller and quiesces IMAN.IP.
-        let line = unsafe {
-            narf_bus::brcmstb::request_intx(addr.bus, devfn, pin, "xhci-intx", 0, intx_isr)
-        }
-        .ok()?;
+        let line = unsafe { narf_bus::brcmstb::request_intx(addr.bus, devfn, pin, action) }.ok()?;
         let vector = line.vector();
         INTX_LINES.lock().push(line);
         Some(vector)

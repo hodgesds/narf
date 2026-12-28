@@ -623,9 +623,12 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
             blob,
             &node.path,
             0,
-            "bcm2835-aux-uart",
-            0,
-            aux_uart_irq,
+            narf_interrupts::IrqAction {
+                name: "bcm2835-aux-uart",
+                cookie: 0,
+                handler: aux_uart_irq,
+                domain: narf_lib::id::DomainId::DRIVER_3,
+            },
             true,
         )
     }

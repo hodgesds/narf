@@ -642,6 +642,7 @@ fn bind_intx(device: &BusDevice, authority: &Cap<BusDeviceCap, Write>) -> Option
         narf_interrupts::oneshot::Line::bind_exclusive(
             route.entry.source_index,
             "sdhci-card",
+            narf_lib::id::DomainId::HOST,
             alloc::sync::Arc::new(move || notified.notify()),
         )
     }
@@ -684,6 +685,7 @@ fn bind_intx(device: &BusDevice, authority: &Cap<BusDeviceCap, Write>) -> Option
         narf_interrupts::oneshot::Line::bind_spi(
             intid,
             "sdhci-card",
+            narf_lib::id::DomainId::HOST,
             alloc::sync::Arc::new(move || notified.notify()),
         )
     }

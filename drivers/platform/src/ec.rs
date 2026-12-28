@@ -1161,7 +1161,13 @@ pub fn init_sci(ec_gpe_bit: Option<u8>) {
         ] {
             narf_acpi::events::install_fixed_event_handler(event);
         }
-        narf_interrupts::install_handler_named(vector, "acpi", 0, sci_irq);
+        narf_interrupts::IrqAction {
+            name: "acpi",
+            cookie: 0,
+            handler: sci_irq,
+            domain: narf_lib::id::DomainId::ACPI,
+        }
+        .install(vector);
 
         // ACPICA `acpi_ev_fixed_event_initialize` + `acpi_enable_event`:
         // clear every fixed/GPE status latch firmware left behind

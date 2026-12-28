@@ -20791,6 +20791,71 @@ mod dma_addr_source_guard {
         );
     }
 
+    /// Interrupt handlers installed without saying whose memory they touch.
+    fn undeclared_handlers(src: &str) -> usize {
+        let text = decomment(src);
+        [
+            concat!("install_", "handler("),
+            concat!("install_", "handler_named("),
+        ]
+        .iter()
+        .map(|call| text.matches(call).count())
+        .sum()
+    }
+
+    #[test]
+    fn an_undeclared_handler_is_recognised() {
+        let bad = concat!(
+            "narf_interrupts::install_",
+            "handler(v, isr); dispatch::install_",
+            "handler_named(v, \"x\", 0, isr);",
+        );
+        assert_eq!(undeclared_handlers(bad), 2);
+        for good in [
+            "install_handler_named_domain(v, \"x\", 0, isr, 9)",
+            "install_handler_named_domain_once(v, \"x\", isr, 9)",
+            "action.install(v)",
+        ] {
+            assert_eq!(undeclared_handlers(good), 0, "{good}");
+        }
+    }
+
+    /// A handler that declares no domain is denied every driver's memory,
+    /// its own driver's too, on a machine that enforces them. The two calls
+    /// that declare none are for the kernel core; a driver uses
+    /// `narf_interrupts::IrqAction` or `install_handler_named_domain`.
+    #[test]
+    fn drivers_declare_the_domain_of_their_interrupt_handlers() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("cargo narf manifest dir has a workspace grandparent")
+            .to_path_buf();
+        let mut files = Vec::new();
+        rust_sources(&root.join("drivers"), &mut files);
+        assert!(files.len() > 100, "the source walk found nothing");
+        let mut offenders = Vec::new();
+        for f in &files {
+            // A test's handler touches the test's own statics.
+            let file = f.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if file.contains("test") {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(f) else {
+                continue;
+            };
+            if undeclared_handlers(&raw) > 0 {
+                offenders.push(f.strip_prefix(&root).unwrap_or(f).display().to_string());
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "an interrupt handler declares no protection domain — install it with \
+             narf_interrupts::IrqAction:\n{}",
+            offenders.join("\n")
+        );
+    }
+
     #[test]
     fn device_address_is_never_dereferenced() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))

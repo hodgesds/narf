@@ -134,7 +134,13 @@ fn find_bars(device: &BusDevice) -> Option<(MmioRegion, Option<(u16, u64)>)> {
 /// here they are for machines where no line is routed.
 fn setup_irq(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice, a: &Arc<Adapter>) -> IrqMode {
     let cookie = Arc::into_raw(Arc::clone(a)) as u64;
-    if let Some(line) = Intx::request(cap, device, a.name(), cookie, isr) {
+    let action = narf_interrupts::IrqAction {
+        name: a.name(),
+        cookie,
+        handler: isr,
+        domain: narf_lib::id::DomainId::DRIVER_1,
+    };
+    if let Some(line) = Intx::request(cap, device, action) {
         // The adapter stays for good, and so does its handler.
         core::mem::forget(line);
         return IrqMode::Line;

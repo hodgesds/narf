@@ -842,11 +842,18 @@ fn try_route_irq(gsi: u32, acpi_flags: u8) -> Option<u8> {
     };
     // Synchronous handler: bump the dispatch fire-count + wake any
     // task awaiting on this vector. Wired by `install` below.
-    narf_interrupts::install_handler(v, noop_irq);
+    let action = narf_interrupts::IrqAction {
+        name: "amd-fch-i2c",
+        cookie: 0,
+        handler: noop_irq,
+        domain: narf_lib::id::DomainId::DRIVER_3,
+    };
+    action.install(v);
     // SAFETY: vector + handler installed before unmask.
     if unsafe { narf_acpi::ioapic::route_gsi_to_vector(gsi, v, 0, pol | trig) } {
         Some(v)
     } else {
+        action.remove(v);
         let _ = narf_interrupts::vector::free(v);
         None
     }
@@ -861,8 +868,10 @@ fn try_route_irq(_gsi: u32, _acpi_flags: u8) -> Option<u8> {
 /// wakes the registered waker before invoking this; the body is a
 /// no-op because the transfer state machine reads IC_RAW_INTR_STAT
 /// directly to decide its next FIFO move.
-#[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
-fn noop_irq() {}
+#[cfg(target_arch = "x86_64")]
+fn noop_irq(_cookie: u64) -> narf_interrupts::IrqStatus {
+    narf_interrupts::IrqStatus::Handled
+}
 
 /// Test-only: list the HIDs we recognise. Used by smokes that want
 /// to assert the AMDI0019 (Zen2 bring-up target) stays in the list.

@@ -687,9 +687,12 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
                 blob,
                 path,
                 index,
-                "bcm2835-gpio",
-                cookie,
-                gpio_bank_irq,
+                narf_interrupts::IrqAction {
+                    name: "bcm2835-gpio",
+                    cookie,
+                    handler: gpio_bank_irq,
+                    domain: narf_lib::id::DomainId::DRIVER_3,
+                },
                 false,
             )
         } {

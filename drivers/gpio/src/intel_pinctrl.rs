@@ -770,7 +770,13 @@ fn route_gsi(path: &str, gsi: u32, flags: u8, ctrl: Arc<IntelPinctrl>) {
     // nothing matches this slot until its vector is stored here.
     slot.vector.store(vector, Ordering::Release);
     slot.gsi.store(gsi, Ordering::Release);
-    narf_interrupts::install_handler_named(vector, "intel-pinctrl", u64::from(vector), on_vector);
+    let action = narf_interrupts::IrqAction {
+        name: "intel-pinctrl",
+        cookie: u64::from(vector),
+        handler: on_vector,
+        domain: narf_lib::id::DomainId::DRIVER_3,
+    };
+    action.install(vector);
     // SAFETY: `vector` is freshly allocated and its handler installed
     // above, before the GSI is routed and unmasked.
     let routed =
@@ -778,7 +784,7 @@ fn route_gsi(path: &str, gsi: u32, flags: u8, ctrl: Arc<IntelPinctrl>) {
     if !routed {
         slot.vector.store(0, Ordering::Release);
         slot.ctrl.store(core::ptr::null_mut(), Ordering::Release);
-        let _ = narf_interrupts::remove_handler(vector, "intel-pinctrl", u64::from(vector));
+        action.remove(vector);
         let _ = narf_interrupts::vector::free(vector);
         // SAFETY: `raw` came from `Arc::into_raw` above and was taken
         // back out of the slot, which the handler no longer reaches.

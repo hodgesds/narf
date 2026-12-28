@@ -732,9 +732,12 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
                     blob,
                     path,
                     0,
-                    "bcm2835-aux-spi",
-                    u64::from(hwirq),
-                    aux_spi_irq,
+                    narf_interrupts::IrqAction {
+                        name: "bcm2835-aux-spi",
+                        cookie: u64::from(hwirq),
+                        handler: aux_spi_irq,
+                        domain: narf_lib::id::DomainId::DRIVER_3,
+                    },
                     true,
                 )
             }

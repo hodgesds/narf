@@ -644,12 +644,13 @@ fn try_route_gsi(gsi: u32, flags: u8, ctrls: alloc::vec::Vec<Arc<IntelPchGpio>>)
         alloc::boxed::Box::leak(ctrls.into_boxed_slice());
     GSI_MAPPING.lock().insert(vector, ctrls_static);
 
-    narf_interrupts::install_handler_named(
-        vector,
-        "intel-pch-gpio",
-        vector as u64,
-        gpio_gsi_bridge,
-    );
+    let action = narf_interrupts::IrqAction {
+        name: "intel-pch-gpio",
+        cookie: u64::from(vector),
+        handler: gpio_gsi_bridge,
+        domain: narf_lib::id::DomainId::DRIVER_3,
+    };
+    action.install(vector);
 
     // SAFETY: `vector` was freshly allocated from the interrupt vector
     // allocator and its handler (`gpio_gsi_bridge`) was installed just
@@ -659,7 +660,7 @@ fn try_route_gsi(gsi: u32, flags: u8, ctrls: alloc::vec::Vec<Arc<IntelPchGpio>>)
     // the decoded `_CRS` ExtendedIrq flags.
     let routed = unsafe { narf_acpi::ioapic::route_gsi_to_vector(gsi, vector, 0, ioapic_flags) };
     if !routed {
-        let _ = narf_interrupts::remove_handler(vector, "intel-pch-gpio", vector as u64);
+        action.remove(vector);
         let _ = narf_interrupts::vector::free(vector);
         GSI_MAPPING.lock().remove(&vector);
     }

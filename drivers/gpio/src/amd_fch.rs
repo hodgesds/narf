@@ -466,13 +466,19 @@ fn route_shared_gsi(gsi: u32, acpi_flags: u8) -> Option<u8> {
     } else {
         narf_acpi::ioapic::TRIGGER_EDGE
     };
-    narf_interrupts::install_handler_named(v, "pinctrl_amd", 0, shared_isr);
+    let action = narf_interrupts::IrqAction {
+        name: "pinctrl_amd",
+        cookie: 0,
+        handler: shared_isr,
+        domain: narf_lib::id::DomainId::DRIVER_3,
+    };
+    action.install(v);
     // SAFETY: vector + handler installed before unmask.
     if unsafe { narf_acpi::ioapic::route_gsi_to_vector(gsi, v, 0, pol | trig) } {
         GSI_ROUTED.store(true, Ordering::Release);
         Some(v)
     } else {
-        narf_interrupts::remove_handler(v, "pinctrl_amd", 0);
+        action.remove(v);
         let _ = narf_interrupts::vector::free(v);
         None
     }

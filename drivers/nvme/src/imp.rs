@@ -264,7 +264,9 @@ pub enum AdminOpcode {
     AsyncEventRequest = 0x0C,
 }
 
-fn nvme_admin_irq() {}
+fn nvme_admin_irq(_cookie: u64) -> narf_interrupts::IrqStatus {
+    narf_interrupts::IrqStatus::Handled
+}
 
 /// Test hook: make the next [`Controller::bring_up`] fail its Identify
 /// Controller command after CC.EN=1, as a controller that rejects or never
@@ -2113,7 +2115,13 @@ impl Controller {
                 if programmed {
                     self.irq_vector = Some(v);
                     self.admin_irq_vector = Some(v);
-                    narf_interrupts::install_handler(v, nvme_admin_irq);
+                    narf_interrupts::IrqAction {
+                        name: "nvme-admin",
+                        cookie: 0,
+                        handler: nvme_admin_irq,
+                        domain: narf_lib::id::DomainId::DRIVER_1,
+                    }
+                    .install(v);
                 } else {
                     // The admin queue has no vector: `admin_irq_vector`
                     // stays `None` (its commands are polled anyway, and the AER

@@ -885,7 +885,16 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // the kernel's lifetime.
     match unsafe {
         narf_interrupts::of_irq::request_of_gic_spi(
-            blob, path, 0, "m_can", cookie, m_can_irq, false,
+            blob,
+            path,
+            0,
+            narf_interrupts::IrqAction {
+                name: "m_can",
+                cookie,
+                handler: m_can_irq,
+                domain: narf_lib::id::DomainId::DRIVER_0,
+            },
+            false,
         )
     } {
         Ok(line) => IRQ_LINES.lock().push(line),

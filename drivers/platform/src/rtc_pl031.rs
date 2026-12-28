@@ -496,7 +496,13 @@ pub fn probe(node: &Pl031Node) -> Result<(), ProbeError> {
     .map_err(|e| ProbeError::Irq(e.errno()))?;
     let cookie = Arc::as_ptr(&dev) as u64;
     *BOUND.lock() = Some(dev.clone());
-    if let Err(e) = line.request_irq(DRIVER_NAME, cookie, pl031_interrupt) {
+    let action = narf_interrupts::IrqAction {
+        name: DRIVER_NAME,
+        cookie,
+        handler: pl031_interrupt,
+        domain: narf_lib::id::DomainId::ACPI,
+    };
+    if let Err(e) = line.request_irq(action) {
         *BOUND.lock() = None;
         return Err(ProbeError::Irq(e.errno()));
     }

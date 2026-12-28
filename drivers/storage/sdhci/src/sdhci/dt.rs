@@ -589,15 +589,17 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
         });
         &**ctx as *const IrqCtx as u64
     };
+    let action = narf_interrupts::IrqAction {
+        name: "sdhci-dt",
+        cookie,
+        handler: sdhci_irq,
+        domain: narf_lib::id::DomainId::HOST,
+    };
     // SAFETY: GIC init precedes Device-stage DT probes; cookie
     // is the boxed context above, live for the kernel's
     // lifetime, and NO_AUTOEN keeps the line masked until the
     // explicit enable below.
-    match unsafe {
-        narf_interrupts::of_irq::request_of_gic_spi(
-            blob, path, 0, "sdhci-dt", cookie, sdhci_irq, true,
-        )
-    } {
+    match unsafe { narf_interrupts::of_irq::request_of_gic_spi(blob, path, 0, action, true) } {
         Ok(line) => {
             dev.enable_irq_completion();
             line.enable();
@@ -615,9 +617,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
             // keeps the child masked at the ARMCTRL bank register,
             // so the host stays polled.
             match unsafe {
-                narf_interrupts::bcm2835_intc::request_child(
-                    blob, path, 0, "sdhci-dt", cookie, sdhci_irq, true,
-                )
+                narf_interrupts::bcm2835_intc::request_child(blob, path, 0, action, true)
             } {
                 Ok(line) => LEGACY_IRQ_LINES.lock().push(line),
                 Err(e) => {

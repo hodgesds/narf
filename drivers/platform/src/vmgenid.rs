@@ -197,7 +197,13 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     csprng::add_uncredited(&generation.id);
     generation.node = Some(of_device(path, base));
     GENERATIONS.lock().push(generation);
-    if line.request_irq("vmgenid", 0, of_interrupt).is_err() {
+    let action = narf_interrupts::IrqAction {
+        name: "vmgenid",
+        cookie: 0,
+        handler: of_interrupt,
+        domain: narf_lib::id::DomainId::ACPI,
+    };
+    if line.request_irq(action).is_err() {
         GENERATIONS
             .lock()
             .retain(|generation| generation.path != path);

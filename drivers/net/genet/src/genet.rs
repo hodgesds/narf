@@ -1052,9 +1052,12 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
                 blob,
                 path,
                 index,
-                "genet",
-                index as u64,
-                genet_irq,
+                narf_interrupts::IrqAction {
+                    name: "genet",
+                    cookie: index as u64,
+                    handler: genet_irq,
+                    domain: narf_lib::id::DomainId::DRIVER_0,
+                },
                 true,
             )
         } {

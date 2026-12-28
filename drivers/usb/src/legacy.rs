@@ -1248,11 +1248,17 @@ fn install_intx(controller: &LegacyController, device: &BusDevice, cap: &Cap<Bus
             return;
         };
         let devfn = (addr.device << 3) | addr.function;
+        let action = narf_interrupts::IrqAction {
+            name: "usb-legacy",
+            cookie: 0,
+            handler: legacy_isr_entry,
+            domain: narf_lib::id::DomainId::HOST,
+        };
         // SAFETY: GIC init precedes PCI probes; isr services
         // every registered legacy controller and acks status.
         let requested =
             // SAFETY: as above; registration is one-shot per function.
-            unsafe { narf_bus::brcmstb::request_intx(addr.bus, devfn, pin, "usb-legacy", 0, legacy_isr_entry) };
+            unsafe { narf_bus::brcmstb::request_intx(addr.bus, devfn, pin, action) };
         if let Ok(line) = requested {
             LINES.lock().push(line);
             let _ = narf_bus::pci::clear_command(cap, device, narf_bus::pci::cmd::INTX_DISABLE);

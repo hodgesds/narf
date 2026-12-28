@@ -568,7 +568,18 @@ fn bind_pl011_irq(blob: &[u8], base: u64, is_console: bool) {
     // SAFETY: GIC init precedes the Subsys-stage serial initcall;
     // cookie is the live mapping above and the handler services it.
     match unsafe {
-        narf_interrupts::of_irq::request_of_gic_spi(blob, &path, 0, "pl011", va, handler, false)
+        narf_interrupts::of_irq::request_of_gic_spi(
+            blob,
+            &path,
+            0,
+            narf_interrupts::IrqAction {
+                name: "pl011",
+                cookie: va,
+                handler,
+                domain: narf_lib::id::DomainId::DRIVER_3,
+            },
+            false,
+        )
     } {
         Ok(line) => {
             IRQ_LINES.lock().push(line);

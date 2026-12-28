@@ -1027,22 +1027,20 @@ pub fn resolve_intx(blob: &[u8], domain: u16, bus: u8, devfn: u8, pin: u8) -> Op
 
 /// Request a downstream function's INTx line: resolve `pin`
 /// (1..=4) through the probed host's `interrupt-map`, reserve the
-/// GIC SPI and unmask it with `handler` installed (Linux
+/// GIC SPI and unmask it with `action` installed (Linux
 /// `request_irq(pci_irq_vector(dev, 0), ..., IRQF_SHARED, ...)`
 /// after `of_irq_parse_pci`). The returned line must be kept for
 /// the binding's lifetime; the handler must quiesce its device
 /// (level line) before returning `Handled`.
 ///
 /// # Safety
-/// The GIC is initialized and `handler`/`cookie` stay valid while
+/// The GIC is initialized and the action's cookie stays valid while
 /// the returned line lives.
 pub unsafe fn request_intx(
     bus: u8,
     devfn: u8,
     pin: u8,
-    name: &'static str,
-    cookie: u64,
-    handler: narf_interrupts::dispatch::SyncHandler,
+    action: narf_interrupts::IrqAction,
 ) -> Result<narf_interrupts::shared_intx::SharedLine, narf_interrupts::of_irq::RequestError> {
     use narf_interrupts::of_irq::RequestError;
     let (blob, domain) = (*HOST_DT.lock()).ok_or(RequestError::NoIrq)?;
@@ -1059,8 +1057,7 @@ pub unsafe fn request_intx(
         )
     }
     .map_err(RequestError::Line)?;
-    line.request_irq(name, cookie, handler)
-        .map_err(RequestError::Line)?;
+    line.request_irq(action).map_err(RequestError::Line)?;
     Ok(line)
 }
 
@@ -1233,30 +1230,21 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), ProbeError> {
     // describing only one interrupt. Failure is non-fatal:
     // enumeration above is the datapath either way, MSI delivery
     // just stays masked at the GIC.
+    // The demultiplexer touches only this module's state; each MSI's
+    // handler runs in its own declared domain.
+    let action = narf_interrupts::IrqAction {
+        name: "brcmstb-pcie-msi",
+        cookie: 0,
+        handler: pcie_irq,
+        domain: narf_lib::id::DomainId::FRAME,
+    };
     // SAFETY: GIC init precedes DT probes; the handler demuxes
     // INTR2 through MSI_STATE, installed above.
-    let bound = unsafe {
-        narf_interrupts::of_irq::request_of_gic_spi(
-            blob,
-            path,
-            1,
-            "brcmstb-pcie-msi",
-            0,
-            pcie_irq,
-            false,
-        )
-    }
-    .or_else(|_| unsafe {
-        narf_interrupts::of_irq::request_of_gic_spi(
-            blob,
-            path,
-            0,
-            "brcmstb-pcie-msi",
-            0,
-            pcie_irq,
-            false,
-        )
-    });
+    let bound =
+        unsafe { narf_interrupts::of_irq::request_of_gic_spi(blob, path, 1, action, false) }
+            .or_else(|_| unsafe {
+                narf_interrupts::of_irq::request_of_gic_spi(blob, path, 0, action, false)
+            });
     if let Ok(line) = bound {
         IRQ_LINES.lock().push(line);
     }

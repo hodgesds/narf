@@ -204,8 +204,17 @@ fn try_route_gsi(gsi: u32) -> Option<u8> {
     #[cfg(target_arch = "x86_64")]
     {
         let v = narf_interrupts::vector::alloc().ok()?;
+        // The port is polled; the handler only claims the line.
+        let action = narf_interrupts::IrqAction {
+            name: "lpss-uart",
+            cookie: 0,
+            handler: |_| narf_interrupts::IrqStatus::Handled,
+            domain: narf_lib::id::DomainId::DRIVER_3,
+        };
+        action.install(v);
         // Default: Active High, Level Triggered for PCH devices.
-        // SAFETY: Valid MMIO bounds or trusted driver environment
+        // SAFETY: `v` is freshly allocated and its handler was installed
+        // above, before the GSI is routed to it.
         if unsafe {
             narf_acpi::ioapic::route_gsi_to_vector(
                 gsi,
@@ -214,9 +223,9 @@ fn try_route_gsi(gsi: u32) -> Option<u8> {
                 narf_acpi::ioapic::POLARITY_HIGH | narf_acpi::ioapic::TRIGGER_LEVEL,
             )
         } {
-            narf_interrupts::install_handler(v, || {});
             Some(v)
         } else {
+            action.remove(v);
             let _ = narf_interrupts::vector::free(v);
             None
         }

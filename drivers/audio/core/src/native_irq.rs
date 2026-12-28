@@ -150,7 +150,13 @@ impl Route {
         allow_msi: bool,
     ) -> Option<Self> {
         let v = vector::alloc().ok()?;
-        dispatch::install_handler_named(v, "native-audio", Arc::as_ptr(&state) as u64, handler);
+        let action = narf_interrupts::IrqAction {
+            name: "native-audio",
+            cookie: Arc::as_ptr(&state) as u64,
+            handler,
+            domain: narf_lib::id::DomainId::DRIVER_3,
+        };
+        action.install(v);
         let mut route = Self {
             vector: v,
             owns_vector: true,
@@ -215,10 +221,8 @@ impl Route {
                 return None;
             }
             let gsi = irq.entry.source_index;
-            let cookie = Arc::as_ptr(&route.state) as u64;
             // INTx arrives on its line's vector, not the fresh one.
-            dispatch::remove_handler(v, "native-audio", cookie);
-            dispatch::synchronize_irq(v);
+            action.remove(v);
             let _ = vector::free(v);
             route.owns_vector = false;
             // `request_irq(pci->irq, .., IRQF_SHARED, ..)` (azx_acquire_irq,
@@ -234,7 +238,7 @@ impl Route {
             match unsafe { SharedLine::get_gsi(gsi, trigger) } {
                 Ok(line) => {
                     route.vector = line.vector();
-                    line.request_irq("native-audio", cookie, handler).ok()?;
+                    line.request_irq(action).ok()?;
                     route.line = Some(line);
                 }
                 Err(shared_intx::Error::Busy) => {
@@ -254,7 +258,7 @@ impl Route {
                         return None;
                     }
                     route.vector = existing;
-                    dispatch::install_handler_named(existing, "native-audio", cookie, handler);
+                    action.install(existing);
                 }
                 Err(_) => return None,
             }

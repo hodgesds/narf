@@ -199,7 +199,16 @@ impl<C> Line<C> {
         let chip = Arc::clone(chip);
         let cookie = Arc::as_ptr(&chip) as u64;
         Self {
-            intx: Intx::request(cap, device, name, cookie, handler),
+            intx: Intx::request(
+                cap,
+                device,
+                narf_interrupts::IrqAction {
+                    name,
+                    cookie,
+                    handler,
+                    domain: narf_lib::id::DomainId::DRIVER_3,
+                },
+            ),
             _chip: chip,
         }
     }

@@ -241,6 +241,16 @@ fn isr(cookie: u64) -> IrqStatus {
     }
 }
 
+/// The handler for `c`, keeping a reference to it for good.
+fn irq_action(c: &Arc<Controller>) -> narf_interrupts::IrqAction {
+    narf_interrupts::IrqAction {
+        name: "ata_piix",
+        cookie: Arc::into_raw(Arc::clone(c)) as u64,
+        handler: isr,
+        domain: narf_lib::id::DomainId::DRIVER_1,
+    }
+}
+
 /// Take the ISA interrupts of the channels in compatibility mode, which may
 /// be shared like any other.
 fn request_isa(c: &Arc<Controller>) -> bool {
@@ -251,8 +261,7 @@ fn request_isa(c: &Arc<Controller>) -> bool {
         let Ok(line) = (unsafe { SharedLine::get_gsi(gsi, trigger) }) else {
             return false;
         };
-        let cookie = Arc::into_raw(Arc::clone(c)) as u64;
-        let taken = line.request_irq("ata_piix", cookie, isr).is_ok();
+        let taken = line.request_irq(irq_action(c)).is_ok();
         // The controller stays for good, and so does its handler.
         core::mem::forget(line);
         taken
@@ -283,8 +292,7 @@ fn isa_gsi(irq: u8) -> (u32, Trigger) {
 
 fn request_intx(c: &Arc<Controller>) -> bool {
     let f = &c.function;
-    let cookie = Arc::into_raw(Arc::clone(c)) as u64;
-    match Intx::request(&f.cap, &f.device, "ata_piix", cookie, isr) {
+    match Intx::request(&f.cap, &f.device, irq_action(c)) {
         Some(line) => {
             core::mem::forget(line);
             true
