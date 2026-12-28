@@ -191,6 +191,7 @@ const VIDIOC_QUERY_EXT_CTRL: u32 = vidioc(IOC_READ_WRITE, 103, SZ_QUERY_EXT_CTRL
 // ── V4L2 enums / flags (videodev2.h) ───────────────────────────────────────
 
 const V4L2_BUF_TYPE_VIDEO_CAPTURE: u32 = 1;
+const V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE: u32 = 9;
 const V4L2_MEMORY_MMAP: u32 = 1;
 const V4L2_MEMORY_USERPTR: u32 = 2;
 const V4L2_MEMORY_DMABUF: u32 = 4;
@@ -322,6 +323,8 @@ const MAX_BUFFERS: usize = 32;
 const SZ_CAPABILITY: usize = 104;
 const SZ_FMTDESC: usize = 64;
 const SZ_FORMAT: usize = 208;
+/// `struct v4l2_pix_format`.
+const SZ_PIX_FORMAT: usize = 48;
 const SZ_REQUESTBUFFERS: usize = 20;
 const SZ_BUFFER: usize = 88;
 const SZ_STREAMPARM: usize = 204;
@@ -453,9 +456,7 @@ impl PixFormat {
     /// Maximum image size in bytes (`v4l2_pix_format.sizeimage`).
     ///
     /// 2 bytes a pixel for a compressed format; `frame_bytes` also looks at
-    /// what the camera says. No frame is longer than [`MAX_FRAME_BYTES`].
-    ///
-    /// [`MAX_FRAME_BYTES`]: crate::uvc::MAX_FRAME_BYTES
+    /// what the camera says.
     pub fn sizeimage(&self) -> u32 {
         let pixels = u64::from(self.width) * u64::from(self.height);
         let bytes = match self.fourcc {
@@ -464,7 +465,7 @@ impl PixFormat {
             other => RawFormat::named(other)
                 .map_or(pixels.saturating_mul(2), |raw| raw.frame_bytes(pixels)),
         };
-        bytes.min(u64::from(crate::uvc::MAX_FRAME_BYTES)) as u32
+        bytes.min(u64::from(u32::MAX)) as u32
     }
 }
 
@@ -849,20 +850,51 @@ fn frame_list(frames: impl ExactSizeIterator<Item = PhysFrame>) -> Option<Vec<Ph
 pub struct PoolFrames(Vec<PhysFrame>);
 
 impl PoolFrames {
-    /// `pages` zeroed pages.
-    fn alloc(pages: usize) -> Option<Arc<Self>> {
+    /// Room for `pages` pages, if there is as much RAM as that at all (`vmalloc`).
+    fn with_room(pages: usize) -> Option<Self> {
+        if pages > narf_memory::frame::stats().total {
+            return None;
+        }
         let mut pool = Self(Vec::new());
         pool.0.try_reserve_exact(pages).ok()?;
+        Some(pool)
+    }
+
+    /// Add `pages` zeroed pages, for which there is room. `false` if there is no
+    /// memory for them.
+    fn grow(&mut self, pages: usize) -> bool {
         for _ in 0..pages {
-            let frame = alloc_frame_above_min().ok()?;
+            let Ok(frame) = alloc_frame_above_min() else {
+                return false;
+            };
             // SAFETY: the frame is new and nobody else's; its direct-map
             // pointer is a writable kernel VA for the whole page.
             unsafe {
                 core::ptr::write_bytes(frame.start_address().kernel_mut_ptr::<u8>(), 0, PAGE);
             }
-            pool.0.push(frame);
+            self.0.push(frame);
         }
-        Some(Arc::new(pool))
+        true
+    }
+
+    /// The memory of a buffer of `length` bytes. `cleared` counts the pages since
+    /// others got to run.
+    async fn alloc(length: u32, cleared: &mut usize) -> Option<Self> {
+        const AT_ONCE: usize = 4096;
+        let pages = (length as usize).div_ceil(PAGE);
+        let mut pool = Self::with_room(pages)?;
+        while pool.0.len() < pages {
+            if *cleared >= AT_ONCE {
+                *cleared = 0;
+                narf_scheduler::yield_now().await;
+            }
+            let now = (pages - pool.0.len()).min(AT_ONCE - *cleared);
+            if !pool.grow(now) {
+                return None;
+            }
+            *cleared += now;
+        }
+        Some(pool)
     }
 }
 
@@ -926,15 +958,15 @@ async fn import_dmabuf(file: Arc<dyn FileOps>, len: usize) -> Option<(Vec<PhysFr
 }
 
 impl V4l2Buffer {
-    /// The buffer at `index` of a queue, of `length` bytes. `None` if there is
-    /// no memory for an MMAP buffer; the others get theirs with QBUF.
-    fn new(index: usize, memory: u32, length: u32) -> Option<Self> {
+    /// The buffer at `index` of a queue, of `length` bytes. An MMAP buffer has the
+    /// memory `pool`; the others get theirs with QBUF. `None` if there is no
+    /// memory for it.
+    fn new(index: usize, memory: u32, length: u32, pool: Option<PoolFrames>) -> Option<Self> {
         let mut own = None;
         let mut frames = Vec::new();
-        if memory == V4L2_MEMORY_MMAP {
-            let pool = PoolFrames::alloc((length as usize).div_ceil(PAGE))?;
+        if let Some(pool) = pool {
             frames = frame_list(pool.0.iter().copied())?;
-            own = Some(pool);
+            own = Some(Arc::new(pool));
         }
         Some(V4l2Buffer {
             frames,
@@ -966,6 +998,23 @@ impl V4l2Buffer {
         self.state = QState::Dequeued;
         self.prepared = false;
         self.failed = false;
+    }
+
+    /// `__vb2_buf_userptr_put` and `__vb2_buf_dmabuf_put` after new memory was
+    /// refused: the buffer has none. The caller lets go of what it had without the
+    /// device lock, see [`Import`].
+    fn give_up_memory(&mut self) -> Memory {
+        if self.memory == V4L2_MEMORY_DMABUF && self.import.is_none() {
+            return Memory::default();
+        }
+        Memory {
+            m: core::mem::take(&mut self.m),
+            offset: core::mem::take(&mut self.offset),
+            length: core::mem::take(&mut self.length),
+            frames: core::mem::take(&mut self.frames),
+            pins: core::mem::take(&mut self.pins),
+            import: self.import.take(),
+        }
     }
 
     /// `vb2_buffer_in_use`: whether anybody but the pool uses the memory.
@@ -1172,21 +1221,24 @@ pub fn fraction_to_interval(numerator: u32, denominator: u32) -> u32 {
 pub const DEFAULT_FRAME_INTERVAL: u32 = 333_333;
 
 /// `uvc_try_frame_interval`: the interval a frame size supports nearest
-/// `want`. A discrete list answers its closest entry (the later one on a tie,
-/// as Linux's walk does), a continuous range clamps `want` into it and rounds
-/// to the nearest step.
+/// `want`. A discrete list, which cameras sort, is walked for as long as it comes
+/// closer (the later one on a tie). A continuous range answers the nearest step from
+/// its start, up to its end; what is asked for before the start is the camera's to
+/// correct.
 pub fn nearest_frame_interval(size: &FrameSize, want: u32) -> u32 {
     if let Some((min, max, step)) = size.continuous {
-        let clamped = want.clamp(min, max);
-        if step == 0 {
-            return clamped;
-        }
-        let steps = (u64::from(clamped - min) + u64::from(step) / 2) / u64::from(step);
-        return (u64::from(min) + steps * u64::from(step)).min(u64::from(max)) as u32;
+        let step = step.max(1);
+        let steps = want.wrapping_sub(min).wrapping_add(step / 2) / step;
+        return steps.wrapping_mul(step).wrapping_add(min).min(max);
     }
-    let intervals = size.intervals.iter().rev().copied();
-    let nearest = intervals.min_by_key(|interval| interval.abs_diff(want));
-    nearest.unwrap_or(size.default_interval)
+    let (mut nearest, mut distance) = (size.default_interval, u32::MAX);
+    for &interval in &size.intervals {
+        if interval.abs_diff(want) > distance {
+            break;
+        }
+        (nearest, distance) = (interval, interval.abs_diff(want));
+    }
+    nearest
 }
 
 /// What to ask a camera for to get frames of `size` in `format`: those three
@@ -1775,8 +1827,15 @@ async fn handle(
         | VIDIOC_CROPCAP | VIDIOC_G_SELECTION => 0,
         _ => usize::MAX,
     };
-    if buf_type != usize::MAX && rd_u32(b, buf_type) != V4L2_BUF_TYPE_VIDEO_CAPTURE {
-        return Ok(errno(EINVAL));
+    if buf_type != usize::MAX {
+        // `v4l_g_selection` and `v4l_cropcap` take the multi-planar type for the
+        // other one, and leave it in the answer.
+        let either = matches!(cmd, VIDIOC_CROPCAP | VIDIOC_G_SELECTION);
+        match rd_u32(b, buf_type) {
+            V4L2_BUF_TYPE_VIDEO_CAPTURE => {}
+            V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE if either => {}
+            _ => return Ok(errno(EINVAL)),
+        }
     }
     // `vb2_ioctl_qbuf` and its like. QUERYBUF is for everybody, and REQBUFS and
     // CREATE_BUFS look at their arguments first.
@@ -1903,7 +1962,7 @@ fn g_fmt(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
 /// [`PixFormat::sizeimage`].
 fn frame_bytes(format: &FmtEntry, size: &FrameSize) -> u32 {
     let told = if format.compressed {
-        size.max_frame_bytes.min(crate::uvc::MAX_FRAME_BYTES)
+        size.max_frame_bytes
     } else {
         0
     };
@@ -1941,14 +2000,13 @@ async fn try_format(
             formats.find(|f| f.index == default)
         });
         let entry = entry.or(g.formats.first()).ok_or(EINVAL)?;
-        // The size that shares the most area with the request.
-        let area = |w: u32, h: u32| {
-            let (w, h) = (w.min(0xffff), h.min(0xffff));
-            u64::from(w) * u64::from(h)
-        };
+        // The size that shares the most area with the request, all in 16 bits a
+        // side and 32 bits together.
+        let (width, height) = (width & 0xffff, height & 0xffff);
         let size = entry.sizes.iter().min_by_key(|s| {
-            let common = area(s.width.min(width), s.height.min(height));
-            area(s.width, s.height) + area(width, height) - 2 * common
+            let common = s.width.min(width) * s.height.min(height); // below 2^32
+            let areas = s.width.wrapping_mul(s.height).wrapping_add(width * height);
+            areas.wrapping_sub(common.wrapping_mul(2))
         });
         let size = size.ok_or(EINVAL)?;
         (
@@ -1965,11 +2023,9 @@ async fn try_format(
     Ok((format, control))
 }
 
+/// `uvc_ioctl_s_fmt`, and `uvc_ioctl_try_fmt` unless `commit`. The format stays
+/// while there are buffers, which is looked at once the camera has answered.
 async fn s_fmt(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8], commit: bool) -> u64 {
-    // S_FMT is not allowed while buffers are allocated (vb2: EBUSY).
-    if commit && !dev.lock().buffers.is_empty() {
-        return errno(EBUSY);
-    }
     let request = (rd_u32(b, 16), rd_u32(b, 8), rd_u32(b, 12));
     let (format, control) = match try_format(dev, request).await {
         Ok(answer) => answer,
@@ -1977,6 +2033,9 @@ async fn s_fmt(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8], commit: bo
     };
     let mut g = dev.lock();
     if commit {
+        if !g.buffers.is_empty() {
+            return errno(EBUSY);
+        }
         g.format = format;
         g.control = control;
     }
@@ -2045,20 +2104,20 @@ fn enum_frameintervals(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) ->
 /// `__vb2_queue_alloc`: `count` buffers of `length` bytes, the first of them at
 /// `first` in the queue, or as many as there is memory for.
 async fn alloc_buffers(first: usize, count: usize, memory: u32, length: u32) -> Vec<V4l2Buffer> {
-    /// How much memory is cleared before others get to run.
-    const AT_ONCE: usize = 16 << 20;
     let mut buffers = Vec::new();
     let mut cleared = 0;
     for index in first..first + count {
-        let Some(buffer) = V4l2Buffer::new(index, memory, length) else {
+        let mut pool = None;
+        if memory == V4L2_MEMORY_MMAP {
+            pool = PoolFrames::alloc(length, &mut cleared).await;
+            if pool.is_none() {
+                break;
+            }
+        }
+        let Some(buffer) = V4l2Buffer::new(index, memory, length, pool) else {
             break;
         };
-        cleared += buffer.frames.len() * PAGE;
         buffers.push(buffer);
-        if cleared >= AT_ONCE {
-            cleared = 0;
-            narf_scheduler::yield_now().await;
-        }
     }
     buffers
 }
@@ -2118,6 +2177,41 @@ async fn reqbufs(
     0
 }
 
+/// `v4l_sanitize_format` for a `v4l2_pix_format`: the fields after `priv` count
+/// only if that says so, and colours that there are not become the defaults.
+fn sanitize_pix_format(pix: &mut [u8]) {
+    const COLORSPACES: core::ops::RangeInclusive<u32> = 1..=12;
+    const YCBCR_ENCS: core::ops::RangeInclusive<u32> = 1..=8;
+    const QUANTIZATIONS: core::ops::RangeInclusive<u32> = 1..=2;
+    const XFER_FUNCS: core::ops::RangeInclusive<u32> = 1..=7;
+    if rd_u32(pix, 28) != V4L2_PIX_FMT_PRIV_MAGIC {
+        wr_u32(pix, 28, V4L2_PIX_FMT_PRIV_MAGIC);
+        pix[32..].fill(0);
+    }
+    if !COLORSPACES.contains(&rd_u32(pix, 24)) {
+        wr_u32(pix, 24, 0);
+        pix[36..48].fill(0);
+    }
+    let hsv = [
+        fourcc(b'H', b'S', b'V', b'3'),
+        fourcc(b'H', b'S', b'V', b'4'),
+    ];
+    let encodings = if hsv.contains(&rd_u32(pix, 8)) {
+        128..=129
+    } else {
+        YCBCR_ENCS
+    };
+    // `ycbcr_enc`, `quantization` and `xfer_func`; the first two are looked at
+    // as bytes.
+    for (at, valid) in [(36, encodings), (40, QUANTIZATIONS), (44, XFER_FUNCS)] {
+        let value = rd_u32(pix, at);
+        let value = if at == 44 { value } else { value & 0xff };
+        if !valid.contains(&value) {
+            wr_u32(pix, at, 0);
+        }
+    }
+}
+
 /// `vb2_ioctl_create_bufs`: more buffers, of a size that the caller chooses.
 async fn create_bufs(
     dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
@@ -2153,10 +2247,6 @@ async fn create_bufs(
                 return errno(EINVAL);
             }
         }
-        // No frame is longer, so there is no memory for a longer buffer.
-        if memory == V4L2_MEMORY_MMAP && length > crate::uvc::MAX_FRAME_BYTES {
-            return errno(ENOMEM);
-        }
         let count = count.min(MAX_BUFFERS - first);
         let mut buffers = alloc_buffers(first, count, memory, length).await;
         if buffers.is_empty() {
@@ -2170,7 +2260,7 @@ async fn create_bufs(
     }
     wr_u32(b, 0, first as u32); // index
     wr_u32(b, 4, created as u32); // count
-    wr_u32(b, 24 + 28, V4L2_PIX_FMT_PRIV_MAGIC); // format.fmt.pix.priv
+    sanitize_pix_format(&mut b[24..24 + SZ_PIX_FORMAT]); // format.fmt.pix
     b[224..].fill(0);
     wr_u32(b, 224, BUF_CAPS | V4L2_BUF_CAP_SUPPORTS_MAX_NUM_BUFFERS); // capabilities
     wr_u32(b, 232, MAX_BUFFERS as u32); // max_num_buffers
@@ -2216,6 +2306,7 @@ fn querybuf(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
 }
 
 /// The memory that an application brings for a buffer.
+#[derive(Default)]
 struct Memory {
     m: u64,
     offset: usize,
@@ -2225,19 +2316,27 @@ struct Memory {
     import: Option<Import>,
 }
 
+/// What a buffer has already of the memory that an application brought, and its
+/// length.
+enum Held {
+    Nothing,
+    User(u64, u32),
+    DmaBuf(Arc<dyn FileOps>, u32),
+}
+
 /// `__prepare_userptr` and `__prepare_dmabuf`: hold the memory that the
 /// `v4l2_buffer` `b` names for a buffer of at least `min_length` bytes. `None`
-/// if it is what the buffer has already, `current` being its address and length.
+/// if it is what the buffer has already.
 async fn get_memory(
     b: &[u8],
     ctx: &dyn IoctlContext,
     min_length: u32,
-    current: Option<(u64, u32)>,
+    held: Held,
 ) -> Result<Option<Memory>, i64> {
     let mut length = rd_u32(b, 72);
     if rd_u32(b, 60) == V4L2_MEMORY_USERPTR {
         let address = rd_u64(b, 64);
-        if current == Some((address, length)) {
+        if matches!(held, Held::User(at, len) if (at, len) == (address, length)) {
             return Ok(None);
         }
         if length < min_length {
@@ -2272,6 +2371,11 @@ async fn get_memory(
     if length < min_length {
         return Err(EINVAL);
     }
+    if let Held::DmaBuf(old, len) = &held {
+        if core::ptr::addr_eq(Arc::as_ptr(old), Arc::as_ptr(&file)) && *len == length {
+            return Ok(None);
+        }
+    }
     let import = import_dmabuf(file, length as usize).await;
     let (frames, import) = import.ok_or(EFAULT)?;
     Ok(Some(Memory {
@@ -2294,7 +2398,7 @@ async fn prepare(
     queue: bool,
 ) -> Result<usize, i64> {
     let index = rd_u32(b, 0) as usize;
-    let (memory, min_length, current) = {
+    let (kind, min_length, held) = {
         let mut g = dev.lock();
         let failed = g.queue_error;
         let buf = g.buffers.get_mut(index).ok_or(EINVAL)?;
@@ -2319,13 +2423,27 @@ async fn prepare(
             return Ok(index);
         }
         (buf.bytesused, buf.sequence, buf.timestamp_ns) = (0, 0, 0);
-        let current = (!buf.pins.is_empty()).then_some((buf.m, buf.length));
-        (buf.memory, buf.min_length, current)
+        let held = match &buf.import {
+            Some(import) => Held::DmaBuf(import._file.clone(), buf.length),
+            None if !buf.pins.is_empty() => Held::User(buf.m, buf.length),
+            None => Held::Nothing,
+        };
+        (buf.memory, buf.min_length, held)
     };
-    let mut memory = match memory {
-        V4L2_MEMORY_MMAP => None,
-        _ => get_memory(b, ctx, min_length, current).await?,
-    };
+    let mut memory = None;
+    if kind != V4L2_MEMORY_MMAP {
+        memory = match get_memory(b, ctx, min_length, held).await {
+            Ok(memory) => memory,
+            Err(e) => {
+                let mut g = dev.lock();
+                let buf = g.buffers.get_mut(index).filter(|buf| !buf.prepared);
+                let old = buf.map(V4l2Buffer::give_up_memory);
+                drop(g);
+                drop(old);
+                return Err(e);
+            }
+        };
+    }
     {
         let mut g = dev.lock();
         let buf = g.buffers.get_mut(index).ok_or(EINVAL)?;
@@ -2336,6 +2454,9 @@ async fn prepare(
             core::mem::swap(&mut buf.frames, &mut new.frames);
             core::mem::swap(&mut buf.pins, &mut new.pins);
             core::mem::swap(&mut buf.import, &mut new.import);
+        } else if kind == V4L2_MEMORY_DMABUF {
+            // The same dma-buf may have another descriptor now.
+            buf.m = u64::from(rd_u32(b, 64));
         }
         buf.prepared = true;
     }
@@ -2413,7 +2534,11 @@ pub(crate) fn fill_queued_buffer(
 #[doc(hidden)]
 /// Test-only: have `dev` stream into one queued buffer of a page.
 pub fn __stream_for_test(dev: &mut VideoDevice) {
-    let buffer = V4l2Buffer::new(0, V4L2_MEMORY_MMAP, PAGE as u32);
+    let mut pool = PoolFrames(Vec::new());
+    if !pool.grow(1) {
+        return;
+    }
+    let buffer = V4l2Buffer::new(0, V4L2_MEMORY_MMAP, PAGE as u32, Some(pool));
     dev.buffers = buffer.into_iter().collect();
     dev.buffers[0].state = QState::Queued;
     dev.streaming = true;

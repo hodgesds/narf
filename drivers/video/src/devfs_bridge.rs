@@ -958,6 +958,7 @@ pub mod v4l2_tests {
     use narf_memory::frame::{alloc_frame, free_frame, PhysFrame};
 
     mod compat32;
+    mod formats;
 
     /// Base user-address the mock copies to/from (nonzero, like a real arg).
     const ARG: u64 = 512;
@@ -1678,15 +1679,19 @@ pub mod v4l2_tests {
         if format(5).0 != eno(5) || format(64).0 != eno(5) || format(4) != (0, 640, 12_345) {
             return TestResult::Fail("a format the camera refuses should be EIO and not be set");
         }
-        // With buffers the format stays, and the camera is not asked.
+        // With buffers the format stays, but the camera has its say first.
         m.put_u32(0, 1);
         m.put_u32(4, 1);
         m.put_u32(8, 1);
         ioctl(&dev, &m, ioc(DIR_WR, 8, 20));
-        ASKED.lock().clear();
-        if format(5).0 != eno(16) {
+        if format(5).0 != eno(5) {
+            return TestResult::Fail("S_FMT with buffers should ask the camera first");
+        }
+        *ANSWER.lock() = Ok(answer);
+        if format(5).0 != eno(16) || format(64).0 != 0 {
             return TestResult::Fail("S_FMT with buffers should be EBUSY");
         }
+        ASKED.lock().clear();
         m.put_u32(0, 1);
         if ioctl(&dev, &m, ioc(DIR_W, 18, 4)) != 0 || *STARTED.lock() != Some(answer) {
             return TestResult::Fail("STREAMON should commit the camera to its answer");
@@ -2182,10 +2187,9 @@ pub mod v4l2_tests {
     kernel_test_in!("drivers/video/v4l2", register_with_formats_advertises_real);
 
     /// `sizeimage` and the buffers have room for as much as the camera says a
-    /// compressed frame has, up to `MAX_FRAME_BYTES`. An uncompressed frame is
-    /// as long as its picture.
+    /// compressed frame has. An uncompressed frame is as long as its picture.
     fn compressed_frames_fit_their_buffers() -> TestResult {
-        use crate::uvc::{FrameMode, PixelFmt, StreamFormat, MAX_FRAME_BYTES};
+        use crate::uvc::{FrameMode, PixelFmt, StreamFormat};
         const HD: u32 = 1280 * 720 * 2;
         let format = |format_index, pixel_fmt, width, height, max_frame_bytes| StreamFormat {
             format_index,
@@ -2209,10 +2213,10 @@ pub mod v4l2_tests {
             (PixelFmt::Mjpeg, 1280, 720, HD + 589, HD + 589),
             (PixelFmt::Mjpeg, 1280, 720, 1000, HD),
             (PixelFmt::Mjpeg, 1280, 720, 0, HD),
-            (PixelFmt::Mjpeg, 1280, 720, u32::MAX, MAX_FRAME_BYTES),
+            (PixelFmt::Mjpeg, 1280, 720, u32::MAX, u32::MAX),
             (PixelFmt::Yuyv, 1280, 720, u32::MAX, HD),
             (PixelFmt::Nv12, 1280, 720, u32::MAX, HD / 4 * 3),
-            (PixelFmt::Yuyv, u16::MAX, u16::MAX, 0, MAX_FRAME_BYTES),
+            (PixelFmt::Yuyv, u16::MAX, u16::MAX, 0, u32::MAX),
         ] {
             __reset_for_test();
             let formats = [format(1, pixel_fmt, width, height, told)];
@@ -2238,7 +2242,7 @@ pub mod v4l2_tests {
                     return TestResult::Fail("TRY_FMT or S_FMT reports a wrong sizeimage");
                 }
             }
-            if want == MAX_FRAME_BYTES {
+            if want == u32::MAX {
                 // Not to take that much memory here.
                 continue;
             }
@@ -2683,8 +2687,13 @@ pub mod v4l2_tests {
                 return TestResult::Fail("another kind of buffer or a short one is EINVAL");
             }
         }
-        if create(1, 1, crate::uvc::MAX_FRAME_BYTES + 1) != eno(12) {
-            return TestResult::Fail("a buffer is no longer than the longest frame");
+        // More than there is RAM is ENOMEM before any of it is taken.
+        let pages = narf_memory::frame::stats().total;
+        if pages < 1 << 20 && create(1, 1, u32::MAX) != eno(12) {
+            return TestResult::Fail("a buffer is no longer than there is memory for");
+        }
+        if dev.lock().buffers.len() != 3 {
+            return TestResult::Fail("a refused buffer should leave the queue alone");
         }
         if on_buffer(&dev, &m, QUERYBUF, 2) != 0
             || m.get_u32(64) != 2 << 15
@@ -3353,10 +3362,12 @@ pub mod v4l2_tests {
     fn selection_reports_full_frame() -> TestResult {
         let dev = fresh("c"); // default YUYV 640x480
         let m = Mock::new(true);
-        // CROPCAP.
-        m.put_u32(0, 1);
-        if ioctl(&dev, &m, ioc(DIR_WR, 58, 44)) != 0 {
-            return TestResult::Fail("CROPCAP should succeed");
+        // CROPCAP, with the multi-planar type too, which comes back as it was.
+        for buf_type in [9, 1] {
+            m.put_u32(0, buf_type);
+            if ioctl(&dev, &m, ioc(DIR_WR, 58, 44)) != 0 || m.get_u32(0) != buf_type {
+                return TestResult::Fail("CROPCAP should succeed");
+            }
         }
         if m.get_u32(12) != 640 || m.get_u32(16) != 480 {
             return TestResult::Fail("CROPCAP bounds should be the full frame");
@@ -3365,11 +3376,18 @@ pub mod v4l2_tests {
             return TestResult::Fail("pixelaspect should be 1:1");
         }
         // G_SELECTION: CROP, CROP_DEFAULT, CROP_BOUNDS, COMPOSE.
-        for (target, want) in [(0, eno(22)), (1, 0), (2, 0), (0x100, eno(22))] {
+        for (buf_type, target, want) in [
+            (1, 0, eno(22)),
+            (1, 1, 0),
+            (1, 2, 0),
+            (1, 0x100, eno(22)),
+            (9, 1, 0),
+            (13, 1, eno(22)),
+        ] {
             for off in 0..16 {
                 m.put_u32(off * 4, 0);
             }
-            m.put_u32(0, 1); // type
+            m.put_u32(0, buf_type);
             m.put_u32(4, target);
             if ioctl(&dev, &m, ioc(DIR_WR, 94, 64)) != want {
                 return TestResult::Fail("G_SELECTION knows the crop limits alone");
@@ -3487,6 +3505,21 @@ pub mod v4l2_tests {
         }
         if queue(address + 4096, SMALL) != eno(14) || queue(1000, SMALL) != eno(14) {
             return TestResult::Fail("memory that is not there should be EFAULT");
+        }
+        // Refused memory takes along what the buffer had.
+        if queue(address, SMALL) != 0 || stream(&dev, &m, true) != 0 {
+            return TestResult::Fail("memory that a frame fits in should be taken");
+        }
+        if stream(&dev, &m, false) != 0 || queue(1000, SMALL) != eno(14) {
+            return TestResult::Fail("STREAMOFF should give the buffer back");
+        }
+        let left = {
+            let g = dev.lock();
+            let buf = &g.buffers[0];
+            [buf.frames.len(), buf.pins.len(), buf.length as usize]
+        };
+        if left != [0, 0, 0] {
+            return TestResult::Fail("a buffer kept memory after a refused QBUF");
         }
         if stream(&dev, &m, true) != 0 {
             return TestResult::Fail("STREAMON should succeed");
