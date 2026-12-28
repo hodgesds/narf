@@ -951,7 +951,7 @@ pub struct Navi31Submitter {
     admission: [crate::amdgpu_admission::Queue; RING_IDS],
     /// One hardware emitter per ring selects ready context heads.
     queues: [crate::amdgpu_cs::SubmitQueue; RING_IDS],
-    jobs: IrqSafeSpinLock<Jobs<RING_IDS>>,
+    jobs: narf_lib::sync::SharedRegistryLock<Jobs<RING_IDS>>,
     /// `amdgpu_fence_navi22::change_sequence()` at the last full sample,
     /// and the monotonic instant of that sample: `progress()` returns the
     /// cached per-ring sequences without touching the device while neither
@@ -1082,7 +1082,7 @@ impl Navi31Submitter {
                 crate::amdgpu_admission::Queue::new(),
             ],
             queues: [const { crate::amdgpu_cs::SubmitQueue::new() }; RING_IDS],
-            jobs: IrqSafeSpinLock::new(Jobs::after_reset(epoch)),
+            jobs: narf_lib::sync::SharedRegistryLock::new(Jobs::after_reset(epoch)),
             last_change: core::sync::atomic::AtomicU64::new(0),
             sampled_at: core::sync::atomic::AtomicU64::new(0),
             workload: IrqSafeSpinLock::new(crate::amdgpu_workload_profile::WorkloadProfile::new()),

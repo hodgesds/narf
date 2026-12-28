@@ -7,6 +7,7 @@
 use super::*;
 use crate::sysfs::{get_root, Kobject};
 use alloc::string::String;
+use alloc::vec::Vec;
 use narf_block::disk_policy::{self, DiskPolicy};
 use narf_kernel_test::{kernel_test_in, TestResult};
 

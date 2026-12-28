@@ -929,7 +929,7 @@ impl Drop for PendingContext<'_> {
 pub struct RenderFile {
     pub gem: GemState,
     pub(crate) syncobjs:
-        narf_lib::tcb_arena::TcbArc<IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>>,
+        narf_lib::tcb_arena::TcbArc<narf_lib::sync::SharedRegistryLock<crate::drm::syncobj::SyncObjTable>>,
     /// Shared (not merely borrowed) so the i915 OA pin's release callback
     /// — built during PERF_OPEN dispatch — can outlive the dispatch and
     /// unpin the context when the stream closes. Every other use goes
@@ -949,7 +949,7 @@ impl RenderFile {
         Self {
             gem: GemState::new(),
             xe: crate::intel_gpu_xe::XeFile::new(),
-            syncobjs: narf_lib::tcb_arena::TcbArc::new(IrqSafeSpinLock::new(
+            syncobjs: narf_lib::tcb_arena::TcbArc::new(narf_lib::sync::SharedRegistryLock::new(
                 crate::drm::syncobj::SyncObjTable::new(),
             )),
             namespaces: Arc::new(IrqSafeSpinLock::new(Namespaces::new())),
