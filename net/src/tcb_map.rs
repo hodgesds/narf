@@ -181,15 +181,16 @@ impl<K: Ord, V> TcbMap<K, V> {
     }
 
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
-        let mut i = 0;
-        while i < self.entries.len() {
-            let (k, v) = &mut self.entries.as_mut_slice()[i];
+        let entries = self.entries.as_mut_slice();
+        let mut kept = 0;
+        for i in 0..entries.len() {
+            let (k, v) = &mut entries[i];
             if keep(k, v) {
-                i += 1;
-            } else {
-                self.entries.remove(i);
+                entries.swap(kept, i);
+                kept += 1;
             }
         }
+        self.entries.truncate(kept);
     }
 
     pub(crate) fn append(&mut self, other: &mut Self) {

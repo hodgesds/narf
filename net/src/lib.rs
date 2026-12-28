@@ -145,9 +145,13 @@ pub mod ip_output;
 pub mod ipv4;
 pub mod ipv6;
 #[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_anycast_tests;
+#[cfg(any(test, feature = "kernel-test"))]
 mod ipv6_conf_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod ipv6_limits_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_mcast_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod ipv6_route_tests;
 pub mod ipv6_stack;

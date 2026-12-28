@@ -721,7 +721,7 @@ pub fn build_unsolicited_na(target: [u8; 16], src_mac: [u8; 6]) -> Vec<u8> {
 
 /// `ndisc_send_na`: an advertisement of `target` with `flags`, and with the hardware
 /// address `lladdr`.
-fn advertisement(flags: u32, target: [u8; 16], lladdr: Option<[u8; 6]>) -> Vec<u8> {
+pub(super) fn advertisement(flags: u32, target: [u8; 16], lladdr: Option<[u8; 6]>) -> Vec<u8> {
     let mut opts = Vec::new();
     if let Some(lladdr) = lladdr {
         let _ = append_nd_option(&mut opts, ND_OPT_TARGET_LINK_LAYER_ADDR, &lladdr);
@@ -744,7 +744,7 @@ pub(crate) fn own_unsolicited_na(
     advertisement(flags, target, Some(src_mac))
 }
 
-fn router_flag(iface: &str) -> u32 {
+pub(super) fn router_flag(iface: &str) -> u32 {
     if narf_lib::sysctl::ipv6::device_forwarding(iface) {
         pkt_ipv6::NA_FLAG_ROUTER
     } else {
@@ -883,18 +883,7 @@ pub(crate) fn on_ns_in(
         // RFC 4861 §7.2.3: remember who asks, the packets they are about to
         // send have to be answered.
         if sll.is_some() {
-            neigh_update_in(
-                net_ns_id,
-                iface,
-                src_ip,
-                NeighUpdate {
-                    lladdr: sll,
-                    confirmed: false,
-                    replace: true,
-                    router: None,
-                    create: true,
-                },
-            );
+            heard_solicitation(net_ns_id, iface, src_ip, sll);
         }
         // Solicited NA (RFC 4861 §7.2.4), unicast to the solicitation's
         // source: with our hardware address, which overrides another, where
@@ -915,7 +904,34 @@ pub(crate) fn on_ns_in(
             dst_mac: sll.or(src_mac_opt),
         };
     }
-    NdRxResult::Ignored
+    let asked = super::anycast::Asked {
+        source: src_ip,
+        target,
+        lladdr: sll.or(src_mac_opt),
+        to_group,
+    };
+    super::anycast::asked(net_ns_id, iface, asked)
+}
+
+/// `ndisc_update` with what a solicitation said of `source`, who sent it.
+pub(super) fn heard_solicitation(
+    net_ns_id: u64,
+    iface: &str,
+    source: [u8; 16],
+    lladdr: Option<[u8; 6]>,
+) {
+    neigh_update_in(
+        net_ns_id,
+        iface,
+        source,
+        NeighUpdate {
+            lladdr,
+            confirmed: false,
+            replace: true,
+            router: None,
+            create: true,
+        },
+    );
 }
 
 /// Process an inbound Neighbor Advertisement (`ndisc_recv_na`): update the

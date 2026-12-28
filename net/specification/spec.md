@@ -1177,7 +1177,7 @@ Wired drivers may install `iface::set_device_control(name,
 Arc<dyn DeviceControl>)` after registration. `DeviceControl::configure`
 receives the proposed `DeviceConfig` (MTU, MAC, promiscuity, all-multicast and
 hardware-address lists) with the registry lock released. The multicast list has
-the groups of IPv6 addresses, but not 224.0.0.1 nor those of sockets
+the IPv6 groups of the device, but not 224.0.0.1 nor the IPv4 groups of sockets
 (`STACK_REGISTERS_MC_GROUPS`), so r8169, rtl8126, rtl8127, e1000 and i40e take all
 multicast. LINUX-GAP: igc, aqc1xx, e100, rtl8125, ax88179 and lan95xx filter by
 the list as it is and do not hear the missing groups. Control transactions
@@ -5426,8 +5426,37 @@ References (public-only, all IETF documents):
   device that has the address.
 - `ipv6::mib` counts the packets and messages of each device and namespace
   (`IPSTATS_MIB_*`, `ICMP6_MIB_*`, `UDP_MIB_*`) while it is registered, and `mib::render` is
-  `/proc/net/snmp6` and `/proc/net/dev_snmp6/<dev>`. `ipv6::mcast::own_groups` is
-  what a device has joined by itself, for `/proc/net/igmp6`.
+  `/proc/net/snmp6` and `/proc/net/dev_snmp6/<dev>`.
+- `ipv6::mcast` keeps the multicast groups of each device: those that it joins by
+  itself (all nodes, all routers while it forwards, the solicited-node group of each
+  address) and those of sockets, with the sources that all of them together want to
+  hear (INCLUDE or EXCLUDE, `ip6_mc_add_src`, `ip6_mc_del_src`). The hardware filter of
+  the device follows while it is up. The groups outlast its being down, and end with it
+  or with a MTU below 1280. An address with `IFA_F_MCAUTOJOIN` is a group that the
+  device is in as long as it has it (`mcast::add_address`); without that a group is no
+  address, EADDRNOTAVAIL. A packet for a group that the device is not in goes no
+  further, and one from a source that nobody in it wants counts as `Ip6InDiscards`.
+- Multicast Listener Discovery (RFC 2710, RFC 3810) tells the link of them: what is
+  joined, left or filtered in another way is reported as often as the robustness says,
+  at random times within `mldv{1,2}_unsolicited_report_interval`, and all of it with the
+  first link-local address in use, when the device is up or has carrier again, with each
+  address that is configured by hand and on `NETDEV_RESEND_IGMP`. Reports come from the
+  link-local address, or `::` without one, with a hop limit of 1 and the Router Alert
+  option, and are no longer than the MTU. ff02::1 and what is of the interface alone is
+  never reported. Queries count that a router on the link sent so; at most 32 wait for
+  each device, of which a pass looks at 8. The robustness and the intervals are those of
+  the querier, or `net.ipv6.mld_qrv` (2). After a query of version 1 the device speaks
+  that version until the router has been silent for long enough, unless
+  `force_mld_version` (that of `conf.all` first) says which one.
+- `ipv6::anycast` has the addresses that a device shares with other hosts: the one of
+  each of its subnets while it forwards (RFC 4291 §2.6.1, none for a prefix of 127
+  bits), and those that sockets ask for. Packets for them are taken, but none leaves
+  from them, no error goes to one, and no TCP connection is made to one. A solicitation
+  that a group got is answered after up to 0.8 s, without the Override flag (RFC 4861
+  §7.2.7); at most 64 answers wait for each device.
+- RTM_GETMULTICAST and RTM_GETANYCAST dump both, and `RTNLGRP_IPV6_MCADDR` and
+  `RTNLGRP_IPV6_ACADDR` hear of each that comes or goes
+  (`netlink_route::addr_groups`).
 - IPv6 address and route registries are keyed by immutable network-namespace
   ID internally. Source selection, local-address tests, route lookup,
   rtnetlink/proc snapshots, and final namespace teardown use the caller's

@@ -308,16 +308,6 @@ pub struct IgmpSnapshot {
     pub reporter: u8,
 }
 
-#[derive(Clone, Debug)]
-pub struct Igmp6Snapshot {
-    pub iface: String,
-    pub ifindex: u32,
-    pub group: [u8; 16],
-    pub users: u32,
-    pub flags: u32,
-    pub timer: u32,
-}
-
 // ── Hook slots ──────────────────────────────────────────────────
 
 type TcpSnapshotFn = fn(u64) -> Vec<TcbSnapshot>;
@@ -331,7 +321,6 @@ type Ipv6RouteFn = fn(u64) -> Vec<Ipv6RouteSnapshot>;
 type ConntrackFn = fn(u64) -> Vec<ConntrackSnapshot>;
 type SnmpFn = fn(u64) -> SnmpMib;
 type IgmpFn = fn(u64) -> Vec<IgmpSnapshot>;
-type Igmp6Fn = fn(u64) -> Vec<Igmp6Snapshot>;
 type Tcp6SnapshotFn = fn(u64) -> Vec<Tcb6Snapshot>;
 type Udp6SnapshotFn = fn(u64) -> Vec<Udp6SocketSnapshot>;
 type Raw6SnapshotFn = fn(u64) -> Vec<Raw6SocketSnapshot>;
@@ -387,7 +376,6 @@ static CONNTRACK_COUNT: OnceLock<fn(u64) -> usize> = OnceLock::new();
 static SOCK_MEM: OnceLock<fn(u64) -> SockMem> = OnceLock::new();
 static SNMP_HOOK: AtomicUsize = AtomicUsize::new(0);
 static IGMP_HOOK: AtomicUsize = AtomicUsize::new(0);
-static IGMP6_HOOK: AtomicUsize = AtomicUsize::new(0);
 static TCP6_HOOK: AtomicUsize = AtomicUsize::new(0);
 static UDP6_HOOK: AtomicUsize = AtomicUsize::new(0);
 static RAW6_HOOK: AtomicUsize = AtomicUsize::new(0);
@@ -440,7 +428,6 @@ pub fn install_hooks(
     conntrack: ConntrackFn,
     snmp: SnmpFn,
     igmp: IgmpFn,
-    igmp6: Igmp6Fn,
     tcp6: Tcp6SnapshotFn,
     udp6: Udp6SnapshotFn,
     raw6: Raw6SnapshotFn,
@@ -456,7 +443,6 @@ pub fn install_hooks(
     CONNTRACK_HOOK.store(conntrack as usize, Ordering::Release);
     SNMP_HOOK.store(snmp as usize, Ordering::Release);
     IGMP_HOOK.store(igmp as usize, Ordering::Release);
-    IGMP6_HOOK.store(igmp6 as usize, Ordering::Release);
     TCP6_HOOK.store(tcp6 as usize, Ordering::Release);
     UDP6_HOOK.store(udp6 as usize, Ordering::Release);
     RAW6_HOOK.store(raw6 as usize, Ordering::Release);
@@ -569,16 +555,6 @@ fn igmp_snapshot(namespace: u64) -> Vec<IgmpSnapshot> {
     }
     // SAFETY: v was stored by install_hooks as an IgmpFn fn-pointer; non-zero confirms it.
     let f: IgmpFn = unsafe { core::mem::transmute(v) };
-    f(namespace)
-}
-
-fn igmp6_snapshot(namespace: u64) -> Vec<Igmp6Snapshot> {
-    let v = IGMP6_HOOK.load(Ordering::Acquire);
-    if v == 0 {
-        return Vec::new();
-    }
-    // SAFETY: v was stored by install_hooks as an Igmp6Fn fn-pointer; non-zero confirms it.
-    let f: Igmp6Fn = unsafe { core::mem::transmute(v) };
     f(namespace)
 }
 
@@ -1051,11 +1027,40 @@ fn render_snmp6(namespace: u64) -> Vec<u8> {
     snmp6(namespace, None)
 }
 
-/// `igmp6_mcf_seq_show`: no socket has a filter for sources, so there is the heading
-/// alone.
-fn render_mcfilter6(_: u64) -> Vec<u8> {
-    let (group, source) = ("Multicast Address", "Source Address");
-    alloc::format!("Idx Device {group:>32} {source:>32}    INC    EXC\n").into_bytes()
+/// What the devices of a network namespace listen to in IPv6 beside addresses of their
+/// own, each as its file shows it.
+#[derive(Clone, Copy, Debug)]
+pub struct Ipv6Groups {
+    /// The multicast groups (`igmp6_mc_seq_show`).
+    pub igmp6: fn(u64) -> String,
+    /// The sources that are wanted there, and those that are not (`igmp6_mcf_seq_show`).
+    pub mcfilter6: fn(u64) -> String,
+    /// The anycast addresses (`ac6_seq_show`).
+    pub anycast6: fn(u64) -> String,
+}
+
+static IPV6_GROUPS: OnceLock<Ipv6Groups> = OnceLock::new();
+
+/// Install what `/proc/net/igmp6`, `mcfilter6` and `anycast6` show.
+pub fn install_ipv6_groups(files: Ipv6Groups) {
+    let _ = IPV6_GROUPS.set(files);
+}
+
+fn ipv6_groups(namespace: u64, file: fn(&Ipv6Groups) -> fn(u64) -> String) -> Vec<u8> {
+    let files = IPV6_GROUPS.get();
+    files.map_or_else(Vec::new, |files| file(files)(namespace).into_bytes())
+}
+
+fn render_igmp6(namespace: u64) -> Vec<u8> {
+    ipv6_groups(namespace, |files| files.igmp6)
+}
+
+fn render_mcfilter6(namespace: u64) -> Vec<u8> {
+    ipv6_groups(namespace, |files| files.mcfilter6)
+}
+
+fn render_anycast6(namespace: u64) -> Vec<u8> {
+    ipv6_groups(namespace, |files| files.anycast6)
 }
 
 /// `/proc/net/dev_snmp6/<dev>` (`snmp6_register_dev`). Each network namespace has a `lo`.
@@ -1251,24 +1256,6 @@ fn render_igmp(namespace: u64) -> Vec<u8> {
                 group.reporter
             );
         }
-    }
-    s.into_bytes()
-}
-
-fn render_igmp6(namespace: u64) -> Vec<u8> {
-    use core::fmt::Write as _;
-    let mut s = String::new();
-    for g in igmp6_snapshot(namespace) {
-        let _ = writeln!(
-            s,
-            "{:<4} {:<15} {} {:5} {:08X} {}",
-            g.ifindex,
-            g.iface,
-            fmt_ipv6_raw(g.group),
-            g.users,
-            g.flags,
-            g.timer,
-        );
     }
     s.into_bytes()
 }
@@ -1693,6 +1680,7 @@ pub fn register_all() {
     register_table("net/igmp", render_igmp);
     register_table("net/igmp6", render_igmp6);
     register_table("net/mcfilter6", render_mcfilter6);
+    register_table("net/anycast6", render_anycast6);
     register_table("net/snmp", render_snmp);
     register_table("net/netstat", render_netstat);
     register_table("net/snmp6", render_snmp6);
@@ -2349,6 +2337,8 @@ fn smoke_proc_net_dir_lists_all_registered_files() -> TestResult {
         "ipv6_route",
         "igmp",
         "igmp6",
+        "mcfilter6",
+        "anycast6",
         "snmp",
         "netstat",
         "snmp6",

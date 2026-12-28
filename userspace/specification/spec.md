@@ -1869,7 +1869,8 @@ has no option memory left, returns `ENOBUFS`. The option memory of a socket
 (`sk_omem_alloc`) is its filter, the multicast groups it joined, and the control
 messages and `AF_ALG` keys of the calls being served; all of it stays below
 `net.core.optmem_max`. A filter that does not fit is `ENOMEM`, an IPv4 group
-`ENOBUFS`, an IPv6 group `ENOMEM`. `sendmmsg` resolves its
+`ENOBUFS`, an IPv6 group or anycast address `ENOMEM`, and the list of sources of an
+IPv6 group `ENOBUFS`. `sendmmsg` resolves its
 socket even when `vlen` is zero, caps `vlen` to 1024, returns the exact first
 message or `msg_len` write-back error when no message completed, and suppresses
 a later error only in favor of the number of already-completed messages.
@@ -5207,8 +5208,8 @@ source then only as a v4-mapped address (`EINVAL`, `ip_cmsg_send`). What a
 socket sends over IPv4 is from an address of this host, whether the socket is
 bound to it or `IP_PKTINFO` names it (`ENETUNREACH`,
 `ip_route_output_key_hash_rcu`), unless it has `IP_TRANSPARENT`; over IPv6
-`IPV6_PKTINFO` names one of this host's (`EINVAL`, `ip6_datagram_send_ctl`),
-unless it may bind any. An AF_UNSPEC address counts as none, and `::` is this
+`IPV6_PKTINFO` names one of this host's, an anycast address too (`EINVAL`,
+`ip6_datagram_send_ctl`), unless it may bind any. An AF_UNSPEC address counts as none, and `::` is this
 host, 127.0.0.1 for a socket bound to a v4-mapped address, which reaches no IPv6
 one (`EAFNOSUPPORT`). `socket/udp_demux.rs` decides for both families who gets a
 datagram: the socket on its address before one on any, and of those a connected
@@ -5231,11 +5232,24 @@ with `IP_RECVERR`, is an `IPV6_RECVERR` message with v4-mapped addresses
 v4-mapped address an AF_INET one for good (`socket/addrform.rs`).
 `SocketFile::family` is the family that a socket has now, `domain` the one it was
 made with. The socket keeps its connection, port, options and the IPv4 datagrams
-that wait, leaves its IPv6 groups, and has AF_INET addresses, options and
-`SO_DOMAIN`. It is `ENOTCONN` for a socket without a peer, `EADDRNOTAVAIL` for one
+that wait, leaves its IPv6 groups and anycast addresses, and has AF_INET
+addresses, options and `SO_DOMAIN`. It is `ENOTCONN` for a socket without a peer, `EADDRNOTAVAIL` for one
 with an IPv6 peer, `EBUSY` with a `TCP_ULP` or in a sockmap, and `ENOPROTOOPT` for
 a raw socket. It alone locks both tables of bound UDP sockets at once, the IPv6
 one first.
+
+An AF_INET6 socket that is no TCP socket joins multicast groups of a device
+(`IPV6_ADD_MEMBERSHIP`, `MCAST_JOIN_GROUP`) and may name the sources that it
+excludes there (`MCAST_BLOCK_SOURCE`) or those alone that it wants
+(`MCAST_JOIN_SOURCE_GROUP`), or set and read all at once (`MCAST_MSFILTER`, a
+`struct group_filter`): at most `net.ipv6.mld_max_msf`, and as many as its option
+memory has room for. The last wanted source that goes, or a filter that wants
+nobody, leaves the group. A datagram reaches the socket only from a source that it
+hears (`inet6_mc_check`), and the device only one that some socket there hears.
+`IPV6_JOIN_ANYCAST`, of a TCP socket too, shares an address of a subnet of the
+host, or any on a router, and needs CAP_NET_ADMIN over the network namespace.
+All of it ends with the socket, and an accepted connection has none of what its
+listener joined (`socket/sockopt/mcast6.rs`).
 
 IPv4 and IPv6 UDP bindings share one atomic port reservation space
 (`socket/inet_port.rs`). This mirrors Linux's `udp_v4_get_port` and
@@ -5883,7 +5897,9 @@ compat_msghdr` / `compat_mmsghdr`, their `compat_iovec`s and their
   MSG_CTRUNC, and the fds that did not fit are closed again.
 
 setsockopt (366) and getsockopt (365) move the old SO_RCVTIMEO/SO_SNDTIMEO
-as an `old_timeval32`. `socketcall` (102) reads its 32-bit argument words
+as an `old_timeval32`, and the group options from `MCAST_JOIN_GROUP` to
+`MCAST_MSFILTER` with the first address right behind the interface
+(`struct compat_group_req` and its like). `socketcall` (102) reads its 32-bit argument words
 (`nas[]`) and serves each call as its direct entry.
 
 The native handlers read and write a `struct msghdr` through user pointers.

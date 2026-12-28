@@ -1161,10 +1161,12 @@ fn a_router_joins_the_groups_of_all_routers() -> TestResult {
             group[15] = 2;
             group
         };
-        let users = |group: [u8; 16]| {
-            let groups = mcast::own_groups(0, name);
-            groups.get(&group).copied().unwrap_or(0)
+        let shown = |group: [u8; 16]| {
+            let groups = mcast::shown(0, name);
+            let found = groups.iter().find(|shown| shown.entry.addr == group);
+            found.map_or((0, 0), |shown| (shown.users, shown.flags))
         };
+        let users = |group: [u8; 16]| shown(group).0;
         let _ = configure(name, global(15, 0x77), NODAD);
         let _ = configure(name, global(16, 0x77), NODAD);
         let solicited = addrs::solicited_node_multicast(&global(15, 0x77));
@@ -1172,7 +1174,7 @@ fn a_router_joins_the_groups_of_all_routers() -> TestResult {
             return Err("a device is not in the groups of its addresses");
         }
         // MAF_LOADED, and MAF_NOREPORT.
-        if mcast::flags(&solicited) != 4 || mcast::flags(&addrs::ALL_NODES_MULTICAST) != 0xc {
+        if shown(solicited).1 != 4 || shown(addrs::ALL_NODES_MULTICAST).1 != 0xc {
             return Err("the flags of a group are not those of Linux");
         }
         let _ = write(name, Key::Forwarding, 1);

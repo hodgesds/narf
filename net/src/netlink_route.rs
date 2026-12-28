@@ -247,6 +247,7 @@ pub const AF_INET6: u8 = 10;
 pub const RTPROT_KERNEL: u8 = 2;
 pub const RTN_UNICAST: u8 = 1;
 pub const RTN_LOCAL: u8 = 2;
+pub const RTN_ANYCAST: u8 = 4;
 pub const RTN_MULTICAST: u8 = 5;
 pub const RTN_BLACKHOLE: u8 = 6;
 pub const RTN_UNREACHABLE: u8 = 7;
@@ -1377,7 +1378,7 @@ pub fn build_dump_in(net_ns_id: u64, req: &[u8]) -> Vec<Vec<u8>> {
 /// `NETLINK_GET_STRICT_CHK`, `ext_ack` its `NETLINK_EXT_ACK`; `nets` resolves the
 /// namespace that the request asks about; `net_admin` is the reader's
 /// `CAP_NET_ADMIN`.
-fn build_get_in(
+pub(crate) fn build_get_in(
     net_ns_id: u64,
     req: &[u8],
     strict: bool,
@@ -1561,6 +1562,10 @@ fn build_get_in(
                 _ => Err(EOPNOTSUPP),
             };
             out.push(reply.unwrap_or_else(|errno| build_error(errno, seq, pid, req)));
+        }
+        // These are for dumps alone.
+        addr_groups::RTM_GETMULTICAST | addr_groups::RTM_GETANYCAST => {
+            out.push(build_error(EOPNOTSUPP, seq, pid, req));
         }
         // LINUX-GAP: the other RTM_GET* doits (inet6_rtm_getaddr, neigh_get,
         // tc_get_qdisc, rtm_get_nexthop, ...) are not implemented; a request
@@ -3631,7 +3636,8 @@ fn apply_mutation(
             };
             if hdr.msg_type == RTM_NEWADDR {
                 use crate::ipv6::addrs::{
-                    allows_optimistic, IFA_F_MANAGETEMPADDR, IFA_F_NODAD, IFA_F_OPTIMISTIC,
+                    allows_optimistic, IFA_F_MANAGETEMPADDR, IFA_F_MCAUTOJOIN, IFA_F_NODAD,
+                    IFA_F_OPTIMISTIC,
                 };
                 // `inet6_rtm_newaddr`: IFA_FLAGS instead of `ifa_flags` when
                 // present.
@@ -3695,6 +3701,11 @@ fn apply_mutation(
                     let errno = admin_errno(error);
                     if errno == EACCES {
                         *msg = Some("ipv6: IPv6 is disabled on this device");
+                    } else if !exists
+                        && flags & IFA_F_MCAUTOJOIN != 0
+                        && errno != narf_lib::errno::ENOBUFS as i32
+                    {
+                        *msg = Some("ipv6: Multicast auto join failed");
                     }
                     errno
                 });
@@ -4771,6 +4782,8 @@ fn request_notification(net_ns_id: u64, request: &[u8], hdr: &NlMsgHdr) -> Optio
     Some((group, message))
 }
 
+#[path = "netlink_route/addr_groups.rs"]
+pub mod addr_groups;
 #[path = "netlink_route/bridge.rs"]
 pub(crate) mod bridge;
 #[path = "netlink_route/devices.rs"]

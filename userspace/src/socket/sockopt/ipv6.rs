@@ -28,6 +28,9 @@ impl SocketFile {
                     .map_or_else(SocketOpResult::Err, |()| OK),
             );
         }
+        if let Some(done) = self.ipv6_set_groups(name, value) {
+            return Some(done);
+        }
         let mut o = self.options.lock();
         let r = match name {
             super::IPV6_UNICAST_HOPS => {
@@ -268,33 +271,6 @@ impl SocketFile {
                 o.ext.ipv6_sticky_pktinfo = (read_in6_at(value, 0), ifindex);
                 OK
             }
-            IPV6_ADD_MEMBERSHIP | IPV6_DROP_MEMBERSHIP => {
-                if value.len() < 20 {
-                    return Some(EINVAL_R);
-                }
-                if self.is_tcp() {
-                    return Some(errno_err(errno::EPROTO));
-                }
-                drop(o);
-                return Some(self.ipv6_mc_join_leave(
-                    name == IPV6_ADD_MEMBERSHIP,
-                    read_in6_at(value, 0),
-                    read_u32_at(value, 16),
-                ));
-            }
-            MCAST_JOIN_GROUP | MCAST_LEAVE_GROUP => {
-                if value.len() < GROUP_REQ_LEN {
-                    return Some(EINVAL_R);
-                }
-                let ifindex = read_u32_at(value, 0);
-                let family = u16::from_ne_bytes([value[8], value[9]]);
-                if family != AF_INET6 {
-                    return Some(SocketOpResult::Err(SockError::AddrNotAvail));
-                }
-                let group = read_in6_at(value, 16);
-                drop(o);
-                return Some(self.ipv6_mc_join_leave(name == MCAST_JOIN_GROUP, group, ifindex));
-            }
             IPV6_ROUTER_ALERT => {
                 if short {
                     return Some(EINVAL_R);
@@ -324,59 +300,6 @@ impl SocketFile {
             _ => return None,
         };
         Some(r)
-    }
-
-    /// `__ipv6_sock_mc_join` / `ipv6_sock_mc_drop`. A join is `EADDRINUSE` for a
-    /// group the socket has, `ENOMEM` without option memory, then `ENODEV`.
-    fn ipv6_mc_join_leave(&self, join: bool, group: [u8; 16], ifindex: u32) -> SocketOpResult {
-        if !is_multicast_v6(&group) {
-            return EINVAL_R;
-        }
-        let ns = self.net_ns_id();
-        let matches =
-            |m: &Ip6McMembership| (ifindex == 0 || m.ifindex == ifindex) && m.group == group;
-        if join {
-            // `ip6_mc_find_dev`; what it finds counts after the checks of the
-            // socket's list, as in Linux.
-            let dev = if ifindex == 0 {
-                route_dev_v6(ns)
-            } else if ifindex_exists(ns, ifindex) {
-                Some(ifindex)
-            } else {
-                None
-            };
-            let mut o = self.options.lock();
-            if o.ext.ipv6_mc_list.iter().any(matches) {
-                return SocketOpResult::Err(SockError::AddrInUse);
-            }
-            if !self.optmem_has_room(&o, optmem::IPV6_MC_SOCKLIST) {
-                return SocketOpResult::Err(SockError::NoMemory);
-            }
-            let Some(dev) = dev else {
-                return SocketOpResult::Err(SockError::NoDevice);
-            };
-            o.ext.ipv6_mc_list.insert(
-                0,
-                Ip6McMembership {
-                    group,
-                    ifindex: dev,
-                },
-            );
-            drop(o);
-            mc_inc_v6(ns, dev, group);
-            return OK;
-        }
-        let mut o = self.options.lock();
-        let list = &mut o.ext.ipv6_mc_list;
-        match list.iter().position(matches) {
-            Some(i) => {
-                let m = list.remove(i);
-                drop(o);
-                mc_dec_v6(ns, m.ifindex, m.group);
-                OK
-            }
-            None => SocketOpResult::Err(SockError::AddrNotAvail),
-        }
     }
 
     pub(super) fn ipv6_get(&self, name: u32, buf: &mut [u8]) -> Option<SocketOpResult> {

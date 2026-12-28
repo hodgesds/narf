@@ -166,6 +166,6 @@ pub(super) fn lookup6(packet: &Arrival<[u8; 16]>) -> Option<Arc<SocketFile>> {
 pub(super) fn copies6(packet: &Arrival<[u8; 16]>) -> Vec<Arc<SocketFile>> {
     let mut found = Vec::new();
     copies_of(&INET6_DGRAM_BOUND, packet, inet6_dgram::view_of, &mut found);
-    found.retain(|socket| sockopt::inet6_mc_check(socket, &packet.to.0));
+    found.retain(|socket| sockopt::inet6_mc_check(socket, &packet.to.0, &packet.from.0));
     found
 }

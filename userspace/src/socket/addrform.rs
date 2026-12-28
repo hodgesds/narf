@@ -40,7 +40,7 @@ impl SocketFile {
             SOCK_STREAM if matches!(self.protocol, 0 | IPPROTO_TCP) => self.tcp_in_inet()?,
             _ => return Err(SockError::NoProtoOpt),
         }
-        self.leave_groups_v6();
+        self.release_groups6();
         Ok(())
     }
 

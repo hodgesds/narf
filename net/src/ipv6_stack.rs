@@ -39,7 +39,7 @@ use narf_lib::sysctl::ipv6::{device_in, Key};
 
 use crate::arp_cache::{NeighCont, PendingTable};
 use crate::ipv6::mib::{self, Icmp6, Ip6, Udp6};
-use crate::ipv6::{icmp6_sock, ndp, slaac};
+use crate::ipv6::{anycast, icmp6_sock, mcast, mld, ndp, slaac};
 use crate::netfilter::HOOKS_IN;
 use crate::pkt::{ip_checksum, write_eth_header, ETHERTYPE_IPV6, ETH_HDR_LEN};
 use crate::pkt_ipv6::{
@@ -1582,6 +1582,30 @@ pub(crate) fn send_neigh_probe(probe: &ndp::NeighProbe) {
     }
 }
 
+/// Transmit the answer to a solicitation (RFC 4861 §7.2.4), if there is one. Where the
+/// solicitation had a Source LL Address option the link-layer destination is known and the
+/// answer goes straight to it. Otherwise the transmit path resolves it via the neighbor
+/// cache (queueing and soliciting on a miss), or maps it for a multicast destination (that
+/// of a DAD probe goes to ff02::1).
+pub(crate) fn send_neighbour_answer(net_ns_id: u64, iface: &str, answer: ndp::NdRxResult) {
+    let ndp::NdRxResult::SendBody {
+        body,
+        src_ip,
+        dst_ip,
+        dst_mac,
+    } = answer
+    else {
+        return;
+    };
+    let Some(mac) = dst_mac else {
+        let _ = send_icmp6_in(net_ns_id, iface, src_ip, dst_ip, &body, ICMPV6_ND_HOP_LIMIT);
+        return;
+    };
+    if let Some(dev) = crate::iface::lookup_in(net_ns_id, iface) {
+        let _ = emit_icmp6_frame(&dev, mac, src_ip, dst_ip, ICMPV6_ND_HOP_LIMIT, &body);
+    }
+}
+
 /// `ndisc_send_ns` from `addrconf_dad_work`: ask the link whether another node
 /// has the tentative address.
 pub(crate) fn send_dad_probe(probe: &crate::ipv6::addrs::DadProbe) {
@@ -1617,6 +1641,60 @@ pub(crate) fn send_router_solicitation(net_ns_id: u64, iface: &str, source: [u8;
         &body,
         ICMPV6_ND_HOP_LIMIT,
     );
+}
+
+/// `mld_sendpack`, `igmp6_send`: tell those on the link of the device, or ask them, about
+/// groups. The Router Alert option has every router look at the message.
+pub(crate) fn send_mld(net_ns_id: u64, name: &str, to: [u8; 16], message: &[u8]) {
+    const ROUTER_ALERT: [u8; 8] = [NEXT_HEADER_ICMPV6, 0, 5, 2, 0, 0, 1, 0];
+    const HOP_LIMIT: u8 = 1;
+    const TC_PRIO_CONTROL: u32 = 7;
+    let Some(iface) = crate::iface::lookup_in(net_ns_id, name) else {
+        return;
+    };
+    // The unspecified address where none of the link is in use yet (RFC 3590).
+    let source = crate::ipv6::addrs::link_local_of(net_ns_id, name).unwrap_or([0; 16]);
+    let mut body = ROUTER_ALERT.to_vec();
+    body.extend_from_slice(message);
+    let sum = pseudo_checksum(source, to, NEXT_HEADER_ICMPV6, message);
+    body[ROUTER_ALERT.len() + 2..][..2].copy_from_slice(&sum.to_be_bytes());
+    let counters = mib::of(net_ns_id, name);
+    let passes = || passes_out(&iface, source, to, NEXT_HEADER_HBH, HOP_LIMIT, 0, &body);
+    if !iface.link_up || !passes() {
+        counters.ip(Ip6::OutRequests, 1);
+        counters.ip(Ip6::OutDiscards, 1);
+        return;
+    }
+    let info = crate::iface::TxSkbInfo {
+        priority: TC_PRIO_CONTROL,
+        rx_queue: None,
+        edt_ns: 0,
+    };
+    let spec = Ipv6FrameSpec {
+        src_mac: iface.mac,
+        dst_mac: crate::ipv6::addrs::multicast_mac(&to),
+        src_ip: source,
+        dst_ip: to,
+        next_header: NEXT_HEADER_HBH,
+        hop_limit: HOP_LIMIT,
+        body: &body,
+    };
+    let sent = crate::xfrm::active()
+        && crate::xfrm::output::local_out6(
+            net_ns_id,
+            &source,
+            &to,
+            NEXT_HEADER_HBH,
+            HOP_LIMIT,
+            0,
+            &body,
+            iface.mtu,
+        );
+    if sent || xmit_ipv6(&iface, spec, 0, info).is_ok() {
+        counters.icmp_message(message.first().copied().unwrap_or(0), true);
+    } else {
+        counters.ip(Ip6::OutDiscards, 1);
+    }
 }
 
 /// Build an ICMPv6 Echo Request, set the checksum, return the body.
@@ -2510,6 +2588,12 @@ pub fn send_icmp6_error_in(
     if !error_may_originate(kind, invoking) {
         return Err(Icmp6SendError::ErrorSuppressed);
     }
+    // §2.4(e.6): nor for one whose source may be more than one node
+    // (`icmpv6_route_lookup`).
+    let dst_ip: [u8; 16] = invoking[8..24].try_into().unwrap();
+    if anycast::is_shared(net_ns_id, iface_name, &dst_ip) {
+        return Err(Icmp6SendError::ErrorSuppressed);
+    }
     // RFC 4443 §2.4(f): limit the rate of originated errors. The
     // bucket is checked after the §2.4(e) suppression rules so a
     // suppressed error never burns a token, and before any frame is
@@ -2519,7 +2603,6 @@ pub fn send_icmp6_error_in(
         return Err(Icmp6SendError::RateLimited);
     }
     // §3: the error's destination is the invoking packet's source.
-    let dst_ip: [u8; 16] = invoking[8..24].try_into().unwrap();
     let body = kind.body(invoking);
     send_icmp6_in(
         net_ns_id,
@@ -2608,6 +2691,25 @@ pub fn rx_frame_csum(
         None,
         frame_after_eth,
         L2Dst::Unknown,
+        narf_scheduler::narf_time::monotonic_ns(),
+        csum_unnecessary,
+    )
+}
+
+/// [`rx_frame_csum`] for one that came in a frame to `l2_dst`.
+pub(crate) fn rx_frame_to(
+    net_ns_id: u64,
+    iface: &str,
+    frame_after_eth: &[u8],
+    l2_dst: L2Dst,
+    csum_unnecessary: bool,
+) -> bool {
+    rx_frame_l2_at_csum(
+        net_ns_id,
+        iface,
+        None,
+        frame_after_eth,
+        l2_dst,
         narf_scheduler::narf_time::monotonic_ns(),
         csum_unnecessary,
     )
@@ -2722,6 +2824,10 @@ fn rx_frame_l2_at_csum(
     {
         return false;
     }
+    // `ip6_mc_input`: a packet for a group that the device is not in is nobody's.
+    if ip.dst_ip[0] == 0xff && mcast::is_member(net_ns_id, iface, &ip.dst_ip, None) == Some(false) {
+        return false;
+    }
     // Handle a single Fragment header up front (RFC 8200 §4.5).
     if nh == NEXT_HEADER_FRAGMENT {
         if payload.len() < 8 {
@@ -2812,6 +2918,36 @@ fn rx_frame_l2_at_csum(
     )
 }
 
+fn is_link_local(addr: &[u8; 16]) -> bool {
+    addr[0] == 0xfe && addr[1] & 0xc0 == 0x80
+}
+
+/// `ipv6_hop_ra`: what the Router Alert option of `packet` says, which starts with its
+/// IPv6 header (RFC 2711).
+fn router_alert(packet: &[u8]) -> Option<u16> {
+    const PAD1: u8 = 0;
+    const ROUTER_ALERT: u8 = 5;
+    if packet.get(6) != Some(&NEXT_HEADER_HBH) {
+        return None;
+    }
+    let header = packet.get(IPV6_HDR_LEN..)?;
+    let mut options = header.get(2..(usize::from(*header.get(1)?) + 1) * 8)?;
+    while let Some((&kind, rest)) = options.split_first() {
+        if kind == PAD1 {
+            options = rest;
+            continue;
+        }
+        let (&len, rest) = rest.split_first()?;
+        let (value, rest) = rest.split_at_checked(usize::from(len))?;
+        if kind == ROUTER_ALERT {
+            let value = <[u8; 2]>::try_from(value).ok()?;
+            return Some(u16::from_be_bytes(value));
+        }
+        options = rest;
+    }
+    None
+}
+
 /// The context an L4 handler needs to originate an ICMPv6 error in
 /// reply to the packet being dispatched (RFC 4443 §2.4(e)): the
 /// invoking packet, quoted in the error body (§3), and the class of
@@ -2853,6 +2989,16 @@ fn dispatch_l4(
         proto,
         NEXT_HEADER_ICMPV6 | NEXT_HEADER_UDP | NEXT_HEADER_TCP
     );
+    // Nobody in the group wants to hear the sender. Routers and what they answer to are
+    // heard all the same (`ipv6_is_mld`).
+    if known
+        && dst_ip[0] == 0xff
+        && !(proto == NEXT_HEADER_ICMPV6 && l4.first().is_some_and(|kind| mld::is_mld(*kind)))
+        && mcast::is_member(net_ns_id, iface, &dst_ip, Some(&src_ip)) == Some(false)
+    {
+        mib::of(net_ns_id, iface).ip(Ip6::InDiscards, 1);
+        return false;
+    }
     let what = if known {
         Ip6::InDelivers
     } else {
@@ -2881,6 +3027,11 @@ fn handle_tcp6(
         return true;
     }
     if !csum_unnecessary && pseudo_checksum(src_ip, dst_ip, NEXT_HEADER_TCP, segment) != 0 {
+        return true;
+    }
+    // `ipv6_unicast_destination`: no connection is made to an address that other hosts
+    // have too, and nobody is told so (`tcp_v6_conn_request`, `tcp_v6_send_reset`).
+    if anycast::is_for(net_ns_id, iface, &dst_ip) {
         return true;
     }
     let dif = crate::iface::ifindex_of_in(net_ns_id, iface).unwrap_or(0);
@@ -3081,7 +3232,7 @@ fn handle_icmp6(
             // answered from the address it was sent to; a
             // multicast/anycast request from a unicast address of
             // the receiving interface.
-            let src = if dst_ip[0] == 0xff {
+            let src = if dst_ip[0] == 0xff || anycast::is_for(net_ns_id, iface, &dst_ip) {
                 match crate::ipv6::addrs::source_for(net_ns_id, iface, &src_ip) {
                     Some(addr) => addr,
                     None => return true,
@@ -3120,43 +3271,8 @@ fn handle_icmp6(
         }
         ICMPV6_NEIGHBOR_SOLICITATION => {
             match ndp::on_ns_in(net_ns_id, iface, src_ip, None, dst_ip[0] == 0xff, body) {
-                ndp::NdRxResult::SendBody {
-                    body: na_body,
-                    src_ip: na_src,
-                    dst_ip: na_dst,
-                    dst_mac,
-                } => {
-                    // Transmit the solicited NA (RFC 4861 §7.2.4). When the
-                    // solicitation carried a Source LL Address option the
-                    // link-layer destination is known and the NA goes
-                    // straight to it; otherwise the transmit path resolves
-                    // it via the neighbor cache (queueing + soliciting on
-                    // a miss) or maps it for a multicast destination
-                    // (the DAD-probe reply to ff02::1).
-                    match dst_mac {
-                        Some(mac) => {
-                            if let Some(snap) = crate::iface::lookup_in(net_ns_id, iface) {
-                                let _ = emit_icmp6_frame(
-                                    &snap,
-                                    mac,
-                                    na_src,
-                                    na_dst,
-                                    ICMPV6_ND_HOP_LIMIT,
-                                    &na_body,
-                                );
-                            }
-                        }
-                        None => {
-                            let _ = send_icmp6_in(
-                                net_ns_id,
-                                iface,
-                                na_src,
-                                na_dst,
-                                &na_body,
-                                ICMPV6_ND_HOP_LIMIT,
-                            );
-                        }
-                    }
+                answer @ ndp::NdRxResult::SendBody { .. } => {
+                    send_neighbour_answer(net_ns_id, iface, answer);
                     true
                 }
                 ndp::NdRxResult::Updated => true,
@@ -3206,6 +3322,29 @@ fn handle_icmp6(
         }
         ICMPV6_REDIRECT => {
             let _ = ndp::on_redirect_in(net_ns_id, iface, src_ip, body);
+            true
+        }
+        mld::QUERY => {
+            // `__mld_query_work`: only a router on this link asks for groups, and all
+            // that it passes look at what it asks (RFC 3810 §6.2).
+            let asked = is_link_local(&src_ip) && hop_limit == 1;
+            if asked && router_alert(ctx.invoking) == Some(0) {
+                mcast::heard_query(net_ns_id, iface, body);
+            }
+            deliver_raw();
+            true
+        }
+        mld::REPORT_V1 => {
+            // `__mld_report_work`: not one that only this host has got, as the router
+            // may not have heard it.
+            let shared = iface != "lo" && ctx.l2_dst != L2Dst::Unicast;
+            let from_link = src_ip == [0; 16] || is_link_local(&src_ip);
+            if let Some(group) = body.get(8..24).filter(|_| shared && from_link) {
+                let mut addr = [0; 16];
+                addr.copy_from_slice(group);
+                mcast::heard_report(net_ns_id, iface, &addr);
+            }
+            deliver_raw();
             true
         }
         _ => {

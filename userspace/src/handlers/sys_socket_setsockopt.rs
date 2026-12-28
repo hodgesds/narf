@@ -50,10 +50,20 @@ pub(crate) fn sys_socket_setsockopt(ctx: &mut dyn TrapContext) {
         ctx.set_return(ret);
         return;
     }
-    // No NARF-modelled option is larger than a page. Linux copies at most the
-    // option's own size from optval, so clamp rather than reject a longer
-    // buffer (IP_MSFILTER / MCAST_MSFILTER carry variable-length tails).
-    let val_len = core::cmp::min(val_len as u32 as usize, SETSOCKOPT_MAX_COPY);
+    // No NARF-modelled option but one is larger than a page. Linux copies at
+    // most the option's own size from optval, so clamp rather than reject a
+    // longer buffer.
+    let mut val_len = val_len as u32 as usize;
+    if sock.is_group_filter(level, name) {
+        // `ipv6_set_mcast_msfilter` takes all that the option memory of a
+        // socket could hold, and does not look at more.
+        if val_len > narf_filesystem::procfs::sys_net::optmem_max() {
+            ctx.set_return(errno_ret(ENOBUFS));
+            return;
+        }
+    } else {
+        val_len = val_len.min(SETSOCKOPT_MAX_COPY);
+    }
     let mut buf = alloc::vec![0u8; val_len];
     // SAFETY: AS active; SMAP bracket inside copy_from_user. A NULL/faulting
     // optval is caught here → -EFAULT.

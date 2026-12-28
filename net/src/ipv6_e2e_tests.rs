@@ -17,7 +17,6 @@
 //! NDP       →  NS from peer → NA reply
 //!          →  NA received  → cache Reachable → Stale → Delay → Probe
 //! ICMPv6    →  Echo Request emitted; inject Echo Reply → RTT match
-//! MLD       →  join group → MLDv2 Report emitted
 //! /proc     →  if_inet6 + ipv6_route snapshots
 //! ```
 //!
@@ -28,7 +27,6 @@
 //! - `linux/net/ipv6/addrconf.c` — `addrconf_dad_start`,
 //!   `addrconf_dad_completed`, `ipv6_generate_eui64`,
 //!   `addrconf_prefix_rcv`.
-//! - `linux/net/ipv6/mld.c` — `igmp6_join_group`, MLDv2 report building.
 
 #![allow(dead_code)]
 
@@ -43,7 +41,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::iface;
-use crate::ipv6::{addrs, mld, ndp, slaac};
+use crate::ipv6::{addrs, ndp, slaac};
 use crate::ipv6_stack;
 use crate::pkt::{write_eth_header, ETHERTYPE_IPV6, ETH_HDR_LEN};
 use crate::pkt_dhcpv6::{MT_INFORMATION_REQUEST, MT_SOLICIT};
@@ -188,70 +186,6 @@ fn build_ra_with_rdnss(lifetime_s: u16, nameservers: &[[u8; 16]]) -> Vec<u8> {
     }
     router_advertisement(64, 0, lifetime_s, 0, 0, &opts)
 }
-
-// ── Smoke 1: MLDv2 join all-nodes + solicited-node on iface-up ──────
-//
-// Bring an iface up (SLAAC link_local) → expect two MLDv2 Report
-// frames emitted: one for FF02::1 (all-nodes) and one for the
-// solicited-node multicast of the new link-local.
-//
-// Linux ref: `addrconf.c addrconf_join_solict()` and
-//   `mld.c igmp6_join_group()` called from `ipv6_add_addr()`.
-
-fn smoke_v6_mldv2_join_on_iface_up() -> TestResult {
-    const IFACE: &str = "v6e2e-1";
-    const MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x42];
-
-    reset_v6(IFACE, MAC);
-
-    // The dispatch layer is not wired into slaac::link_local
-    // (it only installs the tentative addr). Simulate the
-    // iface-up sequence: generate link-local + emit MLD joins.
-    let ll_addr = addrs::link_local_from_mac(MAC);
-    let _entry = slaac::link_local(IFACE, MAC, 0);
-
-    // Build and "emit" the MLDv2 Report for all-nodes (FF02::1).
-    let all_nodes_report = mld::build_join_report(ALL_NODES);
-    // Build and "emit" the MLDv2 Report for solicited-node multicast.
-    let snm_addr = addrs::solicited_node_multicast(&ll_addr);
-    let snm_report = mld::build_join_report(snm_addr);
-
-    // Verify that both reports have the correct MLDv2 type (143).
-    if all_nodes_report.is_empty() || all_nodes_report[0] != mld::ICMPV6_MLD2_REPORT {
-        return TestResult::Fail("all-nodes MLDv2 Report has wrong type");
-    }
-    if snm_report.is_empty() || snm_report[0] != mld::ICMPV6_MLD2_REPORT {
-        return TestResult::Fail("solicited-node MLDv2 Report has wrong type");
-    }
-
-    // Verify the all-nodes report contains FF02::1 in the record.
-    // Body: [type(1), code(1), cksum(2), reserved(2), num_records(2),
-    //        record_type(1), aux_len(1), num_src(2), multicast_addr(16)]
-    if all_nodes_report.len() < 8 + 20 {
-        return TestResult::Fail("all-nodes Report too short");
-    }
-    let num_recs = u16::from_be_bytes([all_nodes_report[6], all_nodes_report[7]]);
-    if num_recs < 1 {
-        return TestResult::Fail("all-nodes Report has no records");
-    }
-    // The multicast address is at offset 8 + 4 = 12 within the report body.
-    let mcast_in_report: [u8; 16] = all_nodes_report[12..28].try_into().unwrap();
-    if mcast_in_report != ALL_NODES {
-        return TestResult::Fail("all-nodes Report does not contain FF02::1");
-    }
-
-    // Verify the SNM report contains the correct solicited-node multicast.
-    if snm_report.len() < 28 {
-        return TestResult::Fail("SNM Report too short");
-    }
-    let snm_in_report: [u8; 16] = snm_report[12..28].try_into().unwrap();
-    if snm_in_report != snm_addr {
-        return TestResult::Fail("SNM Report contains wrong multicast address");
-    }
-
-    TestResult::Pass
-}
-kernel_test_in!("net/ipv6_e2e", smoke_v6_mldv2_join_on_iface_up);
 
 // ── Smoke 2: Link-local addr generated from EUI-64 ──────────────────
 //
@@ -1122,54 +1056,6 @@ fn smoke_v6_ping6_echo_loopback() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/ipv6_e2e", smoke_v6_ping6_echo_loopback);
-
-// ── Smoke 16: MLD report on group join ──────────────────────────────
-//
-// Call mld::build_join_report(FF0E::CAFE) → MLDv2 Report frame with
-// a CHANGE_TO_EXCLUDE record for that group.
-//
-// Linux ref: `mld.c igmp6_join_group()` → `igmp6_send()` with
-//   CHANGE_TO_EXCLUDE (type 4) record.
-
-fn smoke_v6_mld_report_on_group_join() -> TestResult {
-    const _IFACE: &str = "v6e2e-16";
-
-    let group: [u8; 16] = [0xFF, 0x0E, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xCA, 0xFE];
-
-    let report = mld::build_join_report(group);
-
-    // Type must be 143 (MLD2 Report).
-    if report.is_empty() || report[0] != mld::ICMPV6_MLD2_REPORT {
-        return TestResult::Fail("MLDv2 Report has wrong ICMPv6 type");
-    }
-
-    // Number of records (bytes 6..8) must be 1.
-    if report.len() < 8 {
-        return TestResult::Fail("MLDv2 Report body too short");
-    }
-    let num_records = u16::from_be_bytes([report[6], report[7]]);
-    if num_records != 1 {
-        return TestResult::Fail("MLDv2 Report must have exactly 1 record");
-    }
-
-    // Record at offset 8: type (1) + aux_len (1) + num_src (2) + mcast_addr (16).
-    if report.len() < 28 {
-        return TestResult::Fail("MLDv2 Report too short for record");
-    }
-    let record_type = report[8];
-    // CHANGE_TO_EXCLUDE = 4 (join = exclude everything not in source list,
-    // which means "exclude {}" = accept all, i.e. join).
-    if record_type != mld::MlRecordType::ChangeToExclude as u8 {
-        return TestResult::Fail("MLDv2 join record type != CHANGE_TO_EXCLUDE (4)");
-    }
-    let record_group: [u8; 16] = report[12..28].try_into().unwrap();
-    if record_group != group {
-        return TestResult::Fail("MLDv2 Report multicast address != FF0E::CAFE");
-    }
-
-    TestResult::Pass
-}
-kernel_test_in!("net/ipv6_e2e", smoke_v6_mld_report_on_group_join);
 
 // ── Smoke 17: /proc/net/if_inet6 reflects SLAAC addr ────────────────
 //
@@ -3749,11 +3635,15 @@ fn smoke_v6_mc_hw_addr_registration() -> TestResult {
             .map(|h| h.refcount)
     };
     let snm = addrs::multicast_mac(&addrs::solicited_node_multicast(&a));
-    if count([0x33, 0x33, 0, 0, 0, 1]) != Some(2) || count(snm) != Some(2) {
-        return TestResult::Fail("all-nodes/solicited-node groups not registered refcounted");
+    if count(snm) != Some(1) {
+        return TestResult::Fail("the solicited-node group is not filtered for once");
     }
-    if !addrs::remove(&name, &a) || !addrs::remove(&name, &b) {
-        return TestResult::Fail("address remove failed");
+    let holds_snm = || {
+        let listed = iface::dev_hw_addrs(0, index);
+        listed.iter().any(|h| h.addr == snm)
+    };
+    if !addrs::remove(&name, &a) || !holds_snm() || !addrs::remove(&name, &b) {
+        return TestResult::Fail("an address did not keep the group that it needs");
     }
     if !iface::dev_hw_addrs(0, index).is_empty() {
         return TestResult::Fail("multicast groups leaked after remove");

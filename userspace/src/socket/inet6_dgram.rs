@@ -326,6 +326,18 @@ fn select_source_v6(
     Ok((src, src_scope))
 }
 
+/// Whether this host has `dest` as an anycast address (`ipv6_chk_acast_addr_src`), and the
+/// source of its own that packets for it get, if it has one.
+fn own_anycast(ns: u64, dest: &Inet6Peer, bound_dev: u32) -> Option<Option<[u8; 16]>> {
+    if !narf_net::ipv6::anycast::is_any_held() {
+        return None;
+    }
+    let dev = if dest.2 != 0 { dest.2 } else { bound_dev };
+    let dev = super::sockopt::ifindex_name(ns, dev).unwrap_or_else(|| String::from("lo"));
+    narf_net::ipv6::anycast::is_for(ns, &dev, &dest.0)
+        .then(|| narf_net::ipv6::addrs::source_for(ns, &dev, &dest.0))
+}
+
 impl SocketFile {
     /// The datagrams of this socket, whose options are `options`, from `src` and
     /// `sport` to port `dport` (`udpv6_sendmsg`, `ip6_datagram_flow_key_init`).
@@ -764,9 +776,14 @@ impl SocketFile {
     /// The checks of `ip6_datagram_send_ctl` for the IPV6_PKTINFO of a datagram
     /// that would leave by device `oif`, 0 for none so far. Another device is
     /// EINVAL, one that does not exist ENODEV, and a source has to be an address
-    /// of this host, on that device if it is a link-local one, unless the socket
-    /// may bind any (`ipv6_can_nonlocal_bind`).
-    fn check_pktinfo6(&self, pktinfo: &super::SendPktInfo, oif: u32) -> Result<(), SockError> {
+    /// of this host, on that device if it is a link-local one, or an anycast
+    /// address of it (`ipv6_chk_acast_addr_src`), unless the socket may bind any
+    /// (`ipv6_can_nonlocal_bind`).
+    pub(super) fn check_pktinfo6(
+        &self,
+        pktinfo: &super::SendPktInfo,
+        oif: u32,
+    ) -> Result<(), SockError> {
         let ns = self.net_ns_id();
         let dev = match pktinfo.ifindex {
             0 => oif,
@@ -785,7 +802,8 @@ impl SocketFile {
             o.ip_freebind || o.ext.ip_transparent
         };
         let on_host = source == LOOPBACK || narf_net::ipv6::addrs::is_local_in(ns, &source);
-        let ours = on_host && !is_elsewhere(ns, &source, dev);
+        let ours = (on_host && !is_elsewhere(ns, &source, dev))
+            || own_anycast(ns, &(source, 0, dev), 0).is_some();
         if (ours || any) && !nowhere {
             Ok(())
         } else {
@@ -977,8 +995,11 @@ impl SocketFile {
         }
         let options = self.options.lock().clone();
         let hop_limit = options.ipv6_unicast_hops;
-        let is_local =
-            dest.0 == LOOPBACK || narf_net::ipv6::addrs::is_local_in(self.net_ns_id(), &dest.0);
+        // One that this host shares with others is no source.
+        let shared = own_anycast(self.net_ns_id(), &dest, options.bindtodevice_index);
+        let is_local = dest.0 == LOOPBACK
+            || shared.is_some()
+            || narf_net::ipv6::addrs::is_local_in(self.net_ns_id(), &dest.0);
         // `ip6_setup_cork` → `sock_tx_timestamp`, and the key
         // `__ip6_append_data` takes.
         let sockc = self.send_sockc();
@@ -1068,7 +1089,11 @@ impl SocketFile {
         // that address (`ipv6_dev_get_saddr`, RFC 6724 rule 1).
         let source = match src_override {
             Some(s) => s,
-            None if local == UNSPEC => dest.0,
+            None if local == UNSPEC => match shared {
+                Some(Some(source)) => source,
+                Some(None) => return SocketOpResult::Err(SockError::AddrNotAvail),
+                None => dest.0,
+            },
             None => local,
         };
         let hop_limit = if hop_limit < 0 {
@@ -1195,7 +1220,8 @@ impl SocketFile {
             None if local == UNSPEC => mc_source_v6(ns, egress),
             None => local,
         };
-        if options.ext.ipv6_mc_loop && super::sockopt::host_joined_v6(ns, egress, &dest.0) {
+        let hears = || super::sockopt::host_joined_v6(ns, egress, &dest.0, &source);
+        if options.ext.ipv6_mc_loop && hears() {
             let received = match narf_net::ipv6_stack::udp_copy_passes(
                 ns,
                 egress,
@@ -1462,8 +1488,10 @@ pub(super) fn deliver_wire(
         dev: in_ifindex,
     };
     let targets = if super::sockopt::is_multicast_v6(&dst_ip) {
-        // `ip6_mc_input`: only groups the arrival device joined.
-        if in_ifindex != 0 && !super::sockopt::host_joined_v6(net_ns_id, in_ifindex, &dst_ip) {
+        // `ip6_mc_input`: only groups the arrival device joined, and what somebody there
+        // wants to hear.
+        let hears = || super::sockopt::host_joined_v6(net_ns_id, in_ifindex, &dst_ip, &src_ip);
+        if in_ifindex != 0 && !hears() {
             return false;
         }
         copies6(&arrival)
