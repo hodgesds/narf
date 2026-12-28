@@ -19,7 +19,7 @@
 
 use alloc::format;
 use alloc::vec::Vec;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 /// The rfkill core's registration entry points.
 #[derive(Clone, Copy, Debug)]
@@ -41,7 +41,7 @@ struct Radio {
 }
 
 static BACKEND: IrqSafeSpinLock<Option<Backend>> = IrqSafeSpinLock::new(None);
-static RADIOS: IrqSafeSpinLock<Vec<Radio>> = IrqSafeSpinLock::new(Vec::new());
+static RADIOS: SharedRegistryLock<Vec<Radio>> = SharedRegistryLock::new(Vec::new());
 
 /// Connect to the rfkill core and register every controller published so
 /// far.

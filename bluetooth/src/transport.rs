@@ -33,7 +33,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Debug;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::hci::{Command, Event};
 
@@ -174,11 +174,15 @@ pub trait HciTransport: Send + Sync + Debug {
 
 // ── Registry ────────────────────────────────────────────────────────
 
-static TRANSPORTS: IrqSafeSpinLock<Vec<Arc<dyn HciTransport>>> = IrqSafeSpinLock::new(Vec::new());
+static TRANSPORTS: SharedRegistryLock<Vec<Arc<dyn HciTransport>>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// Register an HCI transport. Multiple controllers (USB Bluetooth
-/// dongle + onboard) coexist as separate registry entries.
+/// dongle + onboard) coexist as separate registry entries. The pump, the
+/// HCI sockets and the management commands all call through `t`, so it has
+/// to be shared memory.
 pub fn register(t: Arc<dyn HciTransport>) {
+    narf_memory::debug_assert_shared(&*t);
     TRANSPORTS.lock().push(t);
 }
 

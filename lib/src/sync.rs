@@ -740,6 +740,13 @@ impl Drop for SharedAllocScope {
     }
 }
 
+/// [`with_shared_alloc`] around every poll of `future`: for a task that runs
+/// in a domain but works on state that tasks of other domains use as well.
+pub async fn shared_alloc_polls<F: core::future::Future>(future: F) -> F::Output {
+    let mut future = core::pin::pin!(future);
+    core::future::poll_fn(|cx| with_shared_alloc(|| future.as_mut().poll(cx))).await
+}
+
 /// `Arc::new(value)` in shared memory: for an object that code of
 /// another domain clones, drops or calls through, above all one that is
 /// about to become an `Arc<dyn Trait>` in a registry. What `value`

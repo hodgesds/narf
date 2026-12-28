@@ -190,10 +190,16 @@ vendor-quirk paths also consult explicitly cited upstream Linux GPL sources.
 ## Public interface
 
 Domain scoping (#4011 S4): the pump task is declared DRIVER_3.
-Socket fan-out crosses through shared-seam queues; mgmt/socket
-callers nest DRIVER_3 around core access (`with_core`/`reach`) and
-payloads are copied out to the caller's domain; BNEP net delivery
-and unregister nest DRIVER_0 around shared-seam frames. The
+Every access to a controller's core, by the task, a socket's syscall
+or a management command, opens a `CoreScope`: the rights of DRIVER_3,
+and a shared-allocation window. All of them grow and read the same
+lists, so the core's memory is shared, and a payload that a socket
+takes is handed over as it is. The registries of the crate
+(controllers, transports, sessions, settings, radios, sysfs nodes) are
+`SharedRegistryLock`s, and `transport::register` and
+`controller::register_ready_transport` assert that a transport is
+shared memory. BNEP net delivery and unregister nest DRIVER_0; the
+network stack opens its own window (`net/src/crossing.rs`). The
 controller modules (`btintel_pcie`, `btusb`) declare
 `target_domain: "input"` (DRIVER_3), so module DMA allocations —
 labelled by the caller's current domain at the kabi gate — and the
