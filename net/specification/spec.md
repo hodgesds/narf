@@ -2604,23 +2604,32 @@ for a link-local peer without `oif`. `listen_on_in(ns, addr, port, backlog, oif)
 `listen6_on_in(ns, addr, port, backlog, oif)` publish an IPv4 or IPv6 listener
 with a device binding: only segments that arrive on that device
 (`handle_segment_on`, `handle_segment6_on`: `dif`) match it, and of two on one
-address the bound one takes them. Passive opens inherit that binding, are
-answered by the routes of that device only, and stay within the listeners on
-the same address with the same binding when they reach an accept queue. An IPv6
-connection from a link-local peer to an unbound listener is bound to the device
-its SYN arrived on. Connections are told apart by addresses, ports and bound
-device, so the same four on two devices are two connections.
-`set_bound_device(id, oif)` changes the binding of a listener or a connection;
-a connection takes a new route and next hop with it. `bound_device(id)` reads
-it, and `inet_diag` reports it as `idiag_if`.
-Passive-open children are bounded and owned until accepted: a listener
-holds at most `net.ipv4.tcp_max_syn_backlog` SYN-RECEIVED children
-(further SYNs are dropped for the peer to retransmit; no SYN cookies),
-an established child that finds the accept queue full — including via
-`TCP_DEFER_ACCEPT` — is reset and reaped, dead accept-queue ids are
-pruned by `accept`/`listen_has_pending`, and removing a listener
-(close, shutdown, disconnect) resets and reaps every not-yet-accepted
-child while accepted connections are untouched.
+address the bound one takes them. Passive opens inherit that binding and are
+answered by the routes of that device only. An IPv6 connection from a link-local
+peer to an unbound listener is bound to the device its SYN arrived on. Of the
+listeners that share address, port and binding (`SO_REUSEPORT`) the flow hash
+picks one, which owns the connection from its SYN until it is accepted; one on
+the address goes before one on any address. Connections are told apart by
+addresses, ports and bound device, so the same four on two devices are two
+connections. `set_bound_device(id, oif)` changes the binding of a listener or a
+connection; a connection takes a new route and next hop with it.
+`bound_device(id)` reads it, and `inet_diag` reports it as `idiag_if`.
+Passive-open children are bounded and owned until accepted. A listener's SYN
+queue (SYN-RECEIVED children, and those that `TCP_DEFER_ACCEPT` holds back) and
+accept queue are each full with more entries than its `listen(2)` backlog, which
+a later `listen(2)` changes (`set_backlog`). A SYN that finds the SYN queue full
+is answered with a SYN cookie (below), one that finds the accept queue full is
+dropped. Without SYN cookies the last quarter of `net.ipv4.tcp_max_syn_backlog`
+is not given out either (`tcp_conn_request`). A handshake that completes while
+the accept queue is full leaves the child SYN-RECEIVED for the peer's next ACK,
+or resets it with `net.ipv4.tcp_abort_on_overflow`; a `TCP_DEFER_ACCEPT` child
+whose data finds the queue full is reset and reaped. Under `TCP_DEFER_ACCEPT` a
+child that completed without data keeps its place in the SYN queue until data or
+a FIN arrives or its time is over; one that a SYN cookie opened has no such
+place and goes to the accept queue at once. Dead accept-queue ids are pruned by
+`accept`/`listen_has_pending`, and removing a listener (close, shutdown,
+disconnect) resets and reaps every not-yet-accepted child while accepted
+connections are untouched.
 A segment for a SYN-RECEIVED child passes `tcp_check_req`'s checks first, for
 IPv4 and IPv6 alike: one whose acknowledgement number is not exactly our
 initial sequence number plus one is answered with a reset, one outside the
@@ -2631,8 +2640,32 @@ through `stir` a device's MAC address goes into the pool when it is opened and
 when the address changes (`add_device_randomness`).
 `get_random_bytes` always answers, `get_random_bytes_seeded` also says whether
 from the seeded pool, and `random_ready` whether that is seeded. The hash keys
-behind initial sequence numbers, ephemeral ports, IP IDs and RPS are drawn once
-(`OnceKey`); one drawn before the pool is seeded is replaced when it is.
+behind initial sequence numbers, SYN cookies, ephemeral ports, IP IDs and RPS are
+drawn once (`OnceKey`); one drawn before the pool is seeded is replaced when it
+is.
+With its SYN queue full a listener answers a SYN with a cookie and keeps
+nothing for it (`tcp::syncookies`, Linux `net/ipv4/syncookies.c`): the
+SYN-ACK's sequence number is a keyed hash over the namespace, both ends and
+the peer's sequence number that also carries a minute counter and an MSS
+index, and its timestamp carries the window scale and SACK the peer offered
+(without timestamps neither is negotiated). An ACK that returns a cookie less
+than two minutes old, while the listener or another of its `SO_REUSEPORT`
+group issued one in the last two minutes, opens the connection; any other is
+reset. One that reaches a half-open child of the same peer is dropped without
+an answer. `net.ipv4.tcp_syncookies` 0 switches this off (the SYN is dropped),
+2 answers every SYN this way.
+The listener's `TCP_SYNCNT`, or `net.ipv4.tcp_synack_retries`, bounds the
+retransmits of a queued child's SYN-ACK; once the SYN queue is more than half
+full a child gets fewer, down to two, the more of the queue has timed out
+before (`reqsk_timer_handler`). The timer runs whether or not the SYN or
+SYN-ACK found a device to leave on. A child whose SYN-ACK finds none when it is
+due again ends, unless the peer has answered it and it waits for room in the
+accept queue. A SYN that reopens a TIME-WAIT connection is not limited by the
+SYN queue, and the new connection's initial sequence number is the old one's
+`SND.NXT` plus 65537. `tcp::mib` counts these steps per network namespace under
+their `TcpExt` names in `/proc/net/netstat`. A listener ignores a segment with
+RST, resets one with ACK that opens nothing, and ignores a SYN that also carries
+FIN and one sent to a broadcast or multicast address.
 A connecting socket (SYN-SENT) resets an acknowledgement of anything but its
 SYN and goes on waiting (`tcp_rcv_synsent_state_process`). Every other
 segment without RST passes `tcp_validate_incoming`'s checks before it is
@@ -3689,8 +3722,9 @@ up). An ACK that advances `SND.UNA` renews the budget. An active open gets
 `tcp_syn_linear_timeouts` (4) timeouts of 1 s and then `tcp_syn_retries` (6)
 that back off, and no more time than the latter take from the first SYN on; a
 SYN-ACK gets `tcp_synack_retries` (5). A handshake that
-resent its SYN starts with an unreduced `ssthresh`, and with a timeout of 3 s
-if no round trip could be measured.
+resent its SYN starts with an unreduced `ssthresh`. One without a round trip,
+since the SYN was resent or a SYN cookie kept no record of it, takes it from the
+timestamp the peer echoes, and without that starts with a timeout of 3 s.
 
 A connection has one transmit timer (`icsk_pending`, `recovery::XmitTimer`):
 the timeout, the tail loss probe and the RACK reordering window replace each

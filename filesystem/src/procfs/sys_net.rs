@@ -72,6 +72,7 @@
 //! | `tcp_syn_retries`, `tcp_synack_retries`, `tcp_syn_linear_timeouts` | ditto |
 //! | `tcp_thin_linear_timeouts`, `tcp_mtu_probing` | ditto                   |
 //! | `tcp_rto_min_us`, `tcp_rto_max_ms` | a new connection's RTO bounds      |
+//! | `tcp_syncookies`, `tcp_abort_on_overflow` | `net::tcp::core` passive open |
 //! | `net/core/default_qdisc`       | `net::txq` attach-default graft        |
 //! | `net/core/optmem_max`          | option memory of a userspace socket    |
 //! | `net/netfilter/nf_conntrack_*` | `net::netfilter::conntrack`, a value   |
@@ -168,7 +169,9 @@ static TCP_KEEPALIVE_PROBES: AtomicU32 = AtomicU32::new(9);
 static TCP_FIN_TIMEOUT: AtomicU32 = AtomicU32::new(60);
 // Consulted by the passive open in `narf-net` (per-listener SYN-RECEIVED
 // bound), so it lives in `narf_lib::sysctl` like the knobs above.
+pub use narf_lib::sysctl::ipv4::TCP_ABORT_ON_OVERFLOW;
 pub use narf_lib::sysctl::ipv4::TCP_MAX_SYN_BACKLOG;
+pub use narf_lib::sysctl::ipv4::TCP_SYNCOOKIES;
 // Consulted by the TCP timers in `narf-net` (`net::tcp::recovery`).
 pub use narf_lib::sysctl::ipv4::{
     TCP_DSACK, TCP_EARLY_RETRANS, TCP_FRTO, TCP_MAX_REORDERING, TCP_MTU_PROBING,
@@ -1016,10 +1019,24 @@ pub fn register_all() {
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_syncookies",
+        read: || read_atomic(&TCP_SYNCOOKIES),
+        // `proc_dou8vec_minmax` with no extras.
+        write: Some(|s| write_u8_minmax(&TCP_SYNCOOKIES, s, 0, 255)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
         path: "net/ipv4/tcp_syn_retries",
         read: || read_atomic(&TCP_SYN_RETRIES),
         // `extra1`/`extra2`: 1..=`MAX_TCP_SYNCNT`.
         write: Some(|s| write_u8_minmax(&TCP_SYN_RETRIES, s, 1, 127)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_abort_on_overflow",
+        read: || read_atomic(&TCP_ABORT_ON_OVERFLOW),
+        // `proc_dou8vec_minmax` with no extras.
+        write: Some(|s| write_u8_minmax(&TCP_ABORT_ON_OVERFLOW, s, 0, 255)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
@@ -1337,17 +1354,17 @@ pub fn register_all() {
 use super::{lookup_registry, ProcNodeSnapshot};
 use narf_kernel_test::{kernel_test_in, TestResult};
 
-fn smoke_core_somaxconn_default_128() -> TestResult {
+fn smoke_core_somaxconn_default_4096() -> TestResult {
     register_all();
     let snap = lookup_registry(&["sys", "net", "core", "somaxconn"]);
     match snap {
         Some(ProcNodeSnapshot::File(f)) => {
             let v = f.read();
             let s = core::str::from_utf8(&v).unwrap_or("").trim();
-            if s == "128" {
+            if s == "4096" {
                 TestResult::Pass
             } else {
-                TestResult::Fail("somaxconn default not 128")
+                TestResult::Fail("somaxconn default not 4096")
             }
         }
         _ => TestResult::Fail("somaxconn not found in registry"),
@@ -1355,7 +1372,7 @@ fn smoke_core_somaxconn_default_128() -> TestResult {
 }
 kernel_test_in!(
     "filesystem/procfs/sys_net",
-    smoke_core_somaxconn_default_128
+    smoke_core_somaxconn_default_4096
 );
 
 fn smoke_core_somaxconn_write_roundtrip() -> TestResult {
@@ -1364,7 +1381,7 @@ fn smoke_core_somaxconn_write_roundtrip() -> TestResult {
     let ok = match snap {
         Some(ProcNodeSnapshot::File(f)) => {
             // Reset first.
-            SOMAXCONN.store(128, Ordering::Relaxed);
+            SOMAXCONN.store(4096, Ordering::Relaxed);
             let wr = f.write(b"256\n");
             if wr.is_err() {
                 return TestResult::Fail("write returned error");
@@ -1375,7 +1392,7 @@ fn smoke_core_somaxconn_write_roundtrip() -> TestResult {
         }
         _ => return TestResult::Fail("somaxconn not found"),
     };
-    SOMAXCONN.store(128, Ordering::Relaxed);
+    SOMAXCONN.store(4096, Ordering::Relaxed);
     if ok {
         TestResult::Pass
     } else {

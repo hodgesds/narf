@@ -1552,9 +1552,11 @@ fn syn_retry_limit(t: &Tcb, default: u32) -> u32 {
 
 /// `tcp_write_timeout`, and `reqsk_timer_handler`'s limit for the SYN-ACK of
 /// a listener's child: whether the connection is given up.
-fn write_timeout(t: &mut Tcb) -> bool {
+fn write_timeout(t: &mut Tcb, synack_retries: Option<u32>) -> bool {
     if t.state == TcpState::SynReceived && t.parent_listener.is_some() {
-        let limit = syn_retry_limit(t, sysctl::TCP_SYNACK_RETRIES.load(Ordering::Relaxed));
+        let limit = synack_retries.unwrap_or_else(|| {
+            syn_retry_limit(t, sysctl::TCP_SYNACK_RETRIES.load(Ordering::Relaxed))
+        });
         return t.rto_count >= limit;
     }
     let retry_until = if matches!(t.state, TcpState::SynSent | TcpState::SynReceived) {
@@ -1626,7 +1628,8 @@ pub(crate) enum RtoAction {
 }
 
 /// The first half of `tcp_retransmit_timer`, up to the retransmission.
-pub(crate) fn retransmit_timer(t: &mut Tcb) -> RtoAction {
+/// `synack_retries` is the limit that its listener sets a half-open child.
+pub(crate) fn retransmit_timer(t: &mut Tcb, synack_retries: Option<u32>) -> RtoAction {
     let Some(head) = t.retx_queue.front().copied() else {
         clear_xmit_timer(t);
         return RtoAction::Idle;
@@ -1654,7 +1657,7 @@ pub(crate) fn retransmit_timer(t: &mut Tcb) -> RtoAction {
         return RtoAction::Retransmit;
     }
     stat(t, Mib::Timeouts);
-    if write_timeout(t) {
+    if write_timeout(t, synack_retries) {
         // A listener's request is only dropped (`inet_csk_reqsk_queue_drop`).
         if t.parent_listener.is_none() || t.state != TcpState::SynReceived {
             stat(t, Mib::AbortOnTimeout);
@@ -2196,21 +2199,24 @@ pub(crate) fn syn_sent(t: &mut Tcb) {
 /// handshake that lost segments. `tsecr` is the timestamp the peer echoed.
 pub(crate) fn syn_acked(t: &mut Tcb, tsecr: Option<u32>) {
     let resent = t.total_retrans;
-    if let Some(syn) = t.retx_queue.pop_front() {
+    let syn = t.retx_queue.pop_front();
+    if let Some(syn) = syn {
         t.flightsize = t.flightsize.saturating_sub(syn.len);
-        let rtt = match syn.retransmitted {
-            false => Some(elapsed_ns(syn.sent_at_cycles)),
-            true => tsecr_rtt_ns(t, tsecr),
-        };
-        if let Some(rtt) = rtt {
-            let (una, high) = (t.snd_una, t.snd_nxt);
-            t.rtt.sample_acked(rtt, una, high);
-        }
+    }
+    // Not from one that was resent. The connection a SYN cookie opens has no
+    // record (`tcp_synack_rtt_meas`).
+    let rtt = match syn {
+        Some(syn) if !syn.retransmitted => Some(elapsed_ns(syn.sent_at_cycles)),
+        _ => tsecr_rtt_ns(t, tsecr),
+    };
+    if let Some(rtt) = rtt {
+        let (una, high) = (t.snd_una, t.snd_nxt);
+        t.rtt.sample_acked(rtt, una, high);
     }
     t.loss.marked = false;
     clear_xmit_timer(t);
+    t.rtt.syn_fallback();
     if resent != 0 {
-        t.rtt.syn_fallback();
         // "ssthresh may have been reduced unnecessarily during. 3WHS.
         // Restore it back to its initial default." The window starts from
         // one segment only if more than one SYN was resent.

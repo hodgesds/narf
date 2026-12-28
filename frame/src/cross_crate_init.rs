@@ -905,7 +905,8 @@ fn snmp_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SnmpMib {
     // until those land in narf_net, surface a baseline MIB with
     // the static defaults RFC 1213 specifies as well-known. The reassembly
     // counters are real (`IPSTATS_MIB_REASM*`, per network namespace), as
-    // are the output fragmentation counters (`IPSTATS_MIB_FRAG*`).
+    // are the output fragmentation counters (`IPSTATS_MIB_FRAG*`) and the
+    // `TcpExt` ones TCP keeps.
     let reasm = narf_net::ip_fragment::stats_in(net_ns_id);
     let frag = narf_net::ip_output::frag_stats_in(net_ns_id);
     let mem = narf_net::sk_mem::mib_in(net_ns_id);
@@ -935,6 +936,22 @@ fn snmp_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SnmpMib {
         ..Default::default()
     }
 }
+
+/// Every `TcpExt` counter TCP keeps has a column in `/proc/net/netstat`.
+#[cfg(feature = "kernel-test")]
+fn smoke_netstat_has_a_column_per_tcp_counter() -> narf_kernel_test::TestResult {
+    use narf_filesystem::procfs::net::has_tcp_ext_column as shown;
+    let counters = snmp_adapter(0).tcp_ext;
+    if counters.is_empty() || !counters.iter().all(|&(name, _)| shown(name)) {
+        return narf_kernel_test::TestResult::Fail("a TcpExt counter has no column in netstat");
+    }
+    narf_kernel_test::TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!(
+    "filesystem/procfs/net",
+    smoke_netstat_has_a_column_per_tcp_counter
+);
 
 fn tcp6_adapter(net_ns_id: u64) -> alloc::vec::Vec<narf_filesystem::procfs::net::Tcb6Snapshot> {
     narf_net::tcp::core::snapshot6_in(net_ns_id)

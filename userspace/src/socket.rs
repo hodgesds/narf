@@ -12704,6 +12704,9 @@ impl SocketFile {
                         });
                         let addr = *addr;
                         let port = *port;
+                        if let Some(id) = *listen_id {
+                            narf_net::tcp::core::set_backlog(id, backlog as usize);
+                        }
                         // Non-loopback (0.0.0.0 / wired IP) binds also open a
                         // kernel-stack listener so off-box clients reach us.
                         // 127.x stays loopback-only (the INET_LISTENERS map).
@@ -12717,7 +12720,7 @@ impl SocketFile {
                                 self.net_ns_id(),
                                 a,
                                 port,
-                                backlog.max(1) as usize,
+                                backlog as usize,
                                 oif,
                             ) {
                                 self.apply_tcp_options_to_tcb(id);
@@ -13269,7 +13272,7 @@ impl SocketFile {
         &self.connect_timeo_errno
     }
 
-    /// TCP_SYNCNT as set on this socket.
+    /// TCP_SYNCNT as set on this socket, 0 if it is not.
     pub(crate) fn tcp_syncnt(&self) -> u8 {
         self.options.lock().tcp_syncnt as u8
     }
@@ -14370,13 +14373,16 @@ impl SocketFile {
                     } else {
                         narf_filesystem::POLL_IN
                     });
+                    if let Some(id) = *listen_id {
+                        narf_net::tcp::core::set_backlog(id, backlog as usize);
+                    }
                     if listen_id.is_none() && self.sk_shutdown() & (RCV_SHUTDOWN as u8) == 0 {
                         let oif = self.options.lock().bindtodevice_index;
                         if let Ok(id) = narf_net::tcp::core::listen6_on_in(
                             self.net_ns_id(),
                             *addr,
                             *port,
-                            backlog.max(1) as usize,
+                            backlog as usize,
                             oif,
                         ) {
                             self.apply_tcp_options_to_tcb(id);

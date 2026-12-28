@@ -453,9 +453,8 @@ pub mod ipv4 {
     pub static IP_DEFAULT_TTL: AtomicU32 = AtomicU32::new(64);
 
     /// `net.core.somaxconn`. The ceiling `listen(2)` clamps its backlog to.
-    /// Linux default 4096 in current kernels; NARF keeps the older 128,
-    /// which is what its procfs default already advertised.
-    pub static SOMAXCONN: AtomicU32 = AtomicU32::new(128);
+    /// Linux default 4096 (`SOMAXCONN`).
+    pub static SOMAXCONN: AtomicU32 = AtomicU32::new(4096);
 
     /// The TTL to stamp on a locally-originated packet.
     #[inline]
@@ -472,21 +471,22 @@ pub mod ipv4 {
         backlog.min(SOMAXCONN.load(Ordering::Relaxed) as usize)
     }
 
-    /// `net.ipv4.tcp_max_syn_backlog`: the most SYN-RECEIVED (half-open)
-    /// children one listener may hold at once (Linux
-    /// `tcp_synq_overflow` against `sysctl_tcp_max_syn_backlog`). The
-    /// procfs default already advertised 256; that stays the default
-    /// rather than Linux's memory-derived value. Enforced by
-    /// `net::tcp::core`'s passive open, which drops a SYN past the bound
-    /// (no SYN cookies yet — the peer's SYN retransmit is the retry).
+    /// `net.ipv4.tcp_max_syn_backlog`: with [`TCP_SYNCOOKIES`] 0, a listener
+    /// drops further SYNs once its half-open connections leave less than a
+    /// quarter of this free (`tcp_conn_request`). With SYN cookies only the
+    /// `listen(2)` backlog counts. The procfs default already advertised 256;
+    /// that stays the default rather than Linux's memory-derived value.
     pub static TCP_MAX_SYN_BACKLOG: AtomicU32 = AtomicU32::new(256);
 
-    /// The per-listener SYN-RECEIVED bound. Floored at 1 so a written 0
-    /// cannot brick every listener on the host.
-    #[inline]
-    pub fn tcp_max_syn_backlog() -> usize {
-        (TCP_MAX_SYN_BACKLOG.load(Ordering::Relaxed) as usize).max(1)
-    }
+    /// `net.ipv4.tcp_abort_on_overflow`. Linux default 0: a handshake that
+    /// completes while the accept queue is full stays half-open and is tried
+    /// again. Non-zero resets it.
+    pub static TCP_ABORT_ON_OVERFLOW: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv4.tcp_syncookies`. Linux default 1: answer a SYN with a
+    /// cookie once a listener's SYN queue is full. 0 drops it, 2 answers
+    /// every SYN with a cookie.
+    pub static TCP_SYNCOOKIES: AtomicU32 = AtomicU32::new(1);
 
     /// `net.ipv4.tcp_window_scaling`. Linux default 1.
     pub static TCP_WINDOW_SCALING: AtomicU32 = AtomicU32::new(1);
@@ -949,8 +949,10 @@ pub mod ipv4 {
         IP_FORWARD.store(0, Ordering::Relaxed);
         IP_FORWARD_DEFAULT.store(0, Ordering::Relaxed);
         IP_DEFAULT_TTL.store(64, Ordering::Relaxed);
-        SOMAXCONN.store(128, Ordering::Relaxed);
+        SOMAXCONN.store(4096, Ordering::Relaxed);
         TCP_MAX_SYN_BACKLOG.store(256, Ordering::Relaxed);
+        TCP_SYNCOOKIES.store(1, Ordering::Relaxed);
+        TCP_ABORT_ON_OVERFLOW.store(0, Ordering::Relaxed);
         TCP_WINDOW_SCALING.store(1, Ordering::Relaxed);
         TCP_TIMESTAMPS.store(1, Ordering::Relaxed);
         TCP_SACK.store(1, Ordering::Relaxed);

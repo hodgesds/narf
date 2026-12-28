@@ -34,7 +34,10 @@ use crate::tcp::core::{
     listen, lookup_tcb, queue_ioctl, recv_errno, recv_peek_errno, send, tick_retransmit,
     TcpQueueIoctl,
 };
-use crate::tcp::options::{encode_data_options, OptionsState, MAX_TCP_OPTION_SPACE};
+use crate::tcp::options::{
+    encode_data_options, encode_syn_options, OptionsState, ParsedOptions, SynOptionPolicy,
+    MAX_TCP_OPTION_SPACE,
+};
 use crate::tcp::recovery::{CaState, XmitTimer};
 use crate::tcp::sack::SackBlock;
 use crate::tcp::state_machine::TcpState;
@@ -1349,6 +1352,232 @@ fn smoke_ack_after_rto_is_in_the_peers_window() -> TestResult {
 }
 kernel_test_in!("net/tcp/robust", smoke_ack_after_rto_is_in_the_peers_window);
 
+// ── SYN cookies ─────────────────────────────────────────────────────────
+
+/// With its SYN queue full a listener answers further SYNs with cookies and
+/// keeps nothing for them; the ACK that returns one opens the connection with
+/// the options the SYN offered, and any other ACK is reset.
+fn smoke_syn_cookie_completes_a_handshake() -> TestResult {
+    let result = syn_cookie_handshake();
+    narf_lib::sysctl::ipv4::__reset_for_test();
+    tcp_core::__reset_for_test();
+    let _ = drain();
+    iface::unregister(COOKIE_IFACE);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!("net/tcp/robust", smoke_syn_cookie_completes_a_handshake);
+
+const COOKIE_IFACE: &str = "tcp-rob-cookie";
+
+fn syn_cookie_handshake() -> Result<(), &'static str> {
+    use crate::tcp::mib::{get, Mib};
+    use ::core::sync::atomic::Ordering;
+    use narf_lib::sysctl::ipv4::TCP_SYNCOOKIES;
+    const PORT: u16 = 7_800;
+    let local = [10, 0, 127, 1];
+    let peer = reset(COOKIE_IFACE, local);
+    let listener = listen(local, PORT, 0).map_err(|()| "setup: listen failed")?;
+    let counted = || {
+        [
+            Mib::ReqQFullDoCookies,
+            Mib::SyncookiesSent,
+            Mib::SyncookiesRecv,
+            Mib::SyncookiesFailed,
+        ]
+        .map(|stat| get(0, stat))
+    };
+    let before = counted();
+    // Send a SYN with options; the reply's sequence number and options.
+    let offer = |pport, seq| {
+        inject(Seg {
+            options: encode_syn_options(1_300, 3, 2_000, 0, SynOptionPolicy::ALL),
+            ..syn(local, PORT, peer, pport, seq)
+        });
+        let frames = drain();
+        let tcp = tcp_frames(&frames);
+        let [reply] = tcp.as_slice() else {
+            return Err("expected one answer to a SYN");
+        };
+        if frame_flags(reply) != FLAG_SYN | FLAG_ACK || frame_seq_ack(reply).1 != seq + 1 {
+            return Err("a SYN was not answered with a SYN-ACK");
+        }
+        let hdr_len = usize::from(reply[TCP_OFF + 12] >> 4) * 4;
+        let opts = ParsedOptions::parse(&reply[TCP_OFF + 20..TCP_OFF + hdr_len]);
+        Ok((frame_seq_ack(reply).0, opts))
+    };
+    let ack_from = |pport, seq, ack, tsecr| Seg {
+        flags: FLAG_ACK,
+        ack,
+        window: 1_000,
+        options: ts_option(2_001, tsecr),
+        payload: b"hi",
+        ..syn(local, PORT, peer, pport, seq)
+    };
+    let queued = || __with_tcb(listener, |t| t.syn_queue_len);
+    let is_reset = |ack: u32| {
+        let frames = drain();
+        let tcp = tcp_frames(&frames);
+        matches!(tcp.as_slice(), [rst]
+            if frame_flags(rst) == FLAG_RST && frame_seq_ack(rst).0 == ack)
+            && !tcp_core::listen_has_pending(listener)
+    };
+
+    offer(45_200, 100)?;
+    if queued() != Some(1) {
+        return Err("setup: the first SYN is not in the SYN queue");
+    }
+    let (cookie, opts) = offer(45_201, 700)?;
+    let known = |pport| tcp_core::snapshot().iter().any(|t| t.remote_port == pport);
+    if queued() != Some(1) || known(45_201) {
+        return Err("a listener kept something for a SYN it answered with a cookie");
+    }
+    let Some((tsval, 2_000)) = opts.timestamps else {
+        return Err("the cookie SYN-ACK does not echo the SYN's timestamp");
+    };
+    if !opts.sack_permitted || opts.wscale.is_none() {
+        return Err("the cookie SYN-ACK dropped options a timestamp can carry");
+    }
+
+    // Not this cookie, not this peer sequence number, not this port.
+    for (pport, seq, ack) in [
+        (45_201, 701, cookie.wrapping_add(0x101)),
+        (45_201, 701, cookie.wrapping_add(0x4000_0001)),
+        (45_201, 701 + 0x100, cookie.wrapping_add(1)),
+        (45_202, 701, cookie.wrapping_add(1)),
+    ] {
+        inject(ack_from(pport, seq, ack, tsval));
+        if !is_reset(ack) {
+            return Err("an ACK that returns no cookie was not reset");
+        }
+    }
+    // Nothing is acknowledged by a SYN-ACK to a listener, and a SYN with a
+    // FIN asks for nothing.
+    inject(Seg {
+        flags: FLAG_SYN | FLAG_ACK,
+        ack: 9,
+        ..syn(local, PORT, peer, 45_203, 1)
+    });
+    if !is_reset(9) {
+        return Err("a listener did not reset a SYN-ACK");
+    }
+    inject(Seg {
+        flags: FLAG_SYN | FLAG_FIN,
+        ..syn(local, PORT, peer, 45_203, 1)
+    });
+    if !tcp_frames(&drain()).is_empty() || known(45_203) {
+        return Err("a listener answered a SYN with a FIN");
+    }
+
+    inject(ack_from(45_201, 701, cookie.wrapping_add(1), tsval));
+    let Ok(Some(child)) = tcp_core::accept(listener) else {
+        return Err("the returned cookie did not open a connection");
+    };
+    let settled = __with_tcb(child, |t| {
+        (
+            t.state,
+            (t.snd_una, t.snd_nxt, t.snd_wnd),
+            (t.opts.peer_mss, t.opts.peer_wscale),
+            t.opts.sack_active && t.opts.timestamps_active && t.opts.wscale_active,
+        )
+    });
+    let next = cookie.wrapping_add(1);
+    if settled != Some((TcpState::Established, (next, next, 8_000), (1_300, 3), true)) {
+        return Err("a cookie's connection lost what the SYN offered");
+    }
+    if __with_tcb(child, |t| t.rtt.srtt_ns != 0) != Some(true) {
+        return Err("a cookie's connection took no round trip from the echo");
+    }
+    let mut buf = [0u8; 8];
+    if recv_errno(child, &mut buf) != Ok(2) || buf[..2] != *b"hi" {
+        return Err("data on the ACK that returned the cookie was not delivered");
+    }
+    let [full, sent, received, failed] = before;
+    if counted() != [full + 1, sent + 1, received + 1, failed + 4] {
+        return Err("the TcpExt counters do not match the cookies");
+    }
+    if queued() != Some(1) {
+        return Err("a cookie's connection was charged to the SYN queue");
+    }
+    // The same ACK again belongs to the connection.
+    inject(ack_from(45_201, 701, cookie.wrapping_add(1), tsval));
+    if tcp_core::accept(listener) != Ok(None) {
+        return Err("a repeated ACK opened a second connection");
+    }
+    let _ = drain();
+    if send(child, b"yo") != Ok(2) {
+        return Err("send on a cookie's connection failed");
+    }
+    let frames = drain();
+    if !tcp_frames(&frames)
+        .iter()
+        .any(|f| frame_payload_len(f) == 2 && frame_seq_ack(f).0 == next)
+    {
+        return Err("a cookie's connection does not send from its cookie on");
+    }
+
+    // The peer's second SYN finds room and leaves a child before the ACK of
+    // the first one's cookie arrives: that ACK is no reason to reset the peer.
+    let (cookie, opts) = offer(45_206, 800)?;
+    let tsval = opts.timestamps.map_or(0, |(tsval, _)| tsval);
+    tcp_core::set_backlog(listener, 8);
+    let (iss, _) = offer(45_206, 800)?;
+    if iss == cookie || queued() != Some(2) {
+        return Err("setup: the second SYN is not in the SYN queue");
+    }
+    inject(ack_from(45_206, 801, cookie.wrapping_add(1), tsval));
+    if !tcp_frames(&drain()).is_empty() || queued() != Some(2) {
+        return Err("a good cookie was refused because of a half-open child");
+    }
+    let ack = cookie.wrapping_add(0x101);
+    inject(ack_from(45_206, 801, ack, tsval));
+    if !is_reset(ack) {
+        return Err("a half-open child did not reset an ACK of neither answer");
+    }
+    tcp_core::set_backlog(listener, 0);
+
+    // Switched off, no cookie is given and none is taken back.
+    let (cookie, opts) = offer(45_204, 900)?;
+    let tsval = opts.timestamps.map_or(0, |(tsval, _)| tsval);
+    TCP_SYNCOOKIES.store(0, Ordering::Relaxed);
+    inject(syn(local, PORT, peer, 45_205, 900));
+    if !tcp_frames(&drain()).is_empty() {
+        return Err("a SYN past the queue was answered with cookies off");
+    }
+    let ack = cookie.wrapping_add(1);
+    inject(ack_from(45_204, 901, ack, tsval));
+    if !is_reset(ack) {
+        return Err("a cookie was taken back with cookies off");
+    }
+    Ok(())
+}
+
+/// A listener on any address takes no connection request that was sent to a
+/// broadcast or multicast address (`tcp_v4_conn_request`).
+fn smoke_broadcast_syn_opens_nothing() -> TestResult {
+    const IFACE: &str = "tcp-rob-brdsyn";
+    const PORT: u16 = 7_809;
+    let local = [10, 0, 142, 1];
+    let peer = reset(IFACE, local);
+    let Ok(listener) = listen([0; 4], PORT, 4) else {
+        return TestResult::Fail("setup: listen failed");
+    };
+    let answers = [[255; 4], [224, 0, 0, 1], [10, 0, 142, 255], local].map(|dst| {
+        inject(syn(dst, PORT, peer, 45_400, 100));
+        syn_acks(&drain())
+    });
+    let queued = __with_tcb(listener, |t| t.syn_queue_len);
+    tcp_core::__reset_for_test();
+    iface::unregister(IFACE);
+    if answers != [0, 0, 0, 1] || queued != Some(1) {
+        return TestResult::Fail("a SYN to a broadcast address was answered, or one to us was not");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/tcp/robust", smoke_broadcast_syn_opens_nothing);
+
 /// `unres_qlen_bytes`: a neighbour holds at most `UNRES_QLEN_BYTES` of queued
 /// transmits; past it the oldest are dropped (never called), and the rest
 /// run in order when the neighbour resolves.
@@ -1486,14 +1715,17 @@ fn syn_acks(frames: &[Vec<u8>]) -> usize {
 /// is past RCV.NXT (Linux `tcp_timewait_state_process` → `TCP_TW_SYN`, then
 /// `tcp_v4_rcv` hands it to the listener). Under connection churn through a
 /// NAT the peer reuses a port while our side still holds it in TIME-WAIT;
-/// dropping that SYN hung the new connection.
+/// dropping that SYN hung the new connection. A full SYN queue does not hold
+/// it up, and our new sequence numbers start past the old ones.
 fn smoke_time_wait_new_syn_reopens() -> TestResult {
     let local = [10, 0, 96, 1];
     let peer = reset("tcp-rob-twsyn", local);
-    if listen(local, 7_795, 16).is_err() {
+    let Ok(listener) = listen(local, 7_795, 16) else {
         return TestResult::Fail("setup: listen failed");
-    }
+    };
+    __with_tcb_mut(listener, |t| t.syn_queue_len = 100);
     let tw = __install_test_tcb(local, 7_795, peer, 40_100, TcpState::TimeWait);
+    let old_nxt = __with_tcb(tw, |t| t.snd_nxt);
     let rcv_nxt = __with_tcb(tw, |t| t.rcv_nxt).unwrap_or(0);
     let _ = drain();
     inject(syn(
@@ -1506,8 +1738,13 @@ fn smoke_time_wait_new_syn_reopens() -> TestResult {
     if lookup_tcb(tw).is_some() {
         return TestResult::Fail("a new SYN did not end TIME-WAIT");
     }
-    if syn_acks(&drain()) != 1 {
+    let frames = drain();
+    if syn_acks(&frames) != 1 {
         return TestResult::Fail("the listener did not answer the new SYN with a SYN-ACK");
+    }
+    let new_iss = tcp_frames(&frames).first().map(|f| frame_seq_ack(f).0);
+    if new_iss != old_nxt.map(|nxt| nxt.wrapping_add(65_537)) {
+        return TestResult::Fail("the reopened connection does not number from past the old one");
     }
     TestResult::Pass
 }
