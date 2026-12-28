@@ -216,7 +216,7 @@ fn smoke_abi_mbind_policy_follows_a_growing_stack() -> TestResult {
                 base: VirtAddr::new(guard),
                 len: PAGE,
                 perms: RegionPerms::STACK_GUARD | RegionPerms::LOCK_EXEMPT,
-                phys: alloc::vec::Vec::new().into(),
+                phys: alloc::vec![narf_memory::PhysAddr::new(0)].into(),
             })
             .map_err(|_| "setup: no guard page")?;
         if mbind(stack, 1, MPOL_BIND, NODE0) != Some(0) || bound(guard) {
