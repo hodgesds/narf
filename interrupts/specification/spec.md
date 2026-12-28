@@ -501,8 +501,8 @@ tie, `-ENOSPC` when none has one); aarch64 `its_set_affinity` uncounts the
 event and picks the least-loaded CPU (`cpumask_pick_least_loaded`, lowest on
 a tie), moving only when that differs. An SPI goes to the first CPU of the mask
 that is online and counts in no matrix (`gic_set_affinity`). The chip moves the
-vector there under
-the descriptor lock, `-EIO` if it cannot, and the mask becomes the affinity. `irq_set_affinity_and_hint` (and the deprecated
+vector there under the descriptor lock, `-EIO` if it cannot, and the mask becomes
+the affinity. `irq_set_affinity_and_hint` (and the deprecated
 `irq_set_affinity_hint`) records the hint and applies a non-`None` mask,
 ignoring its result as `__irq_apply_affinity_hint` does. `vector::free`
 drops the descriptor (hint, affinity, chip). The MSI-X chip
