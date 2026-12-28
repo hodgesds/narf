@@ -328,6 +328,11 @@ impl<'a, T: ?Sized> Future for LockFuture<'a, T> {
             }
         }
         drop(inner);
+        // About to park the caller on this lock: that is a sleep, and
+        // sleeping with a spinlock held (or in IRQ context) deadlocks
+        // against whoever must release it. The fast paths above do
+        // not sleep and are not gated.
+        crate::context::might_sleep("Mutex::lock");
         if !this.traced && tracepoint::contention_enabled() {
             this.traced = true;
             tracepoint::contention_begin(this.lock_address(), tracepoint::LCB_F_MUTEX);

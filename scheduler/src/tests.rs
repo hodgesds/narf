@@ -3843,6 +3843,45 @@ fn smoke_block_on_spin_drives_yield_chain() -> TestResult {
 }
 kernel_test_in!("scheduler", smoke_block_on_spin_drives_yield_chain);
 
+fn smoke_prepare_cpu_queues_preallocates_and_grows_unlocked() -> TestResult {
+    crate::__reset_queues_for_test();
+    let cpu = narf_lib::percpu::current_cpu();
+    crate::prepare_cpu(cpu);
+    let ready_cap = crate::READY[cpu]
+        .lock()
+        .as_ref()
+        .map_or(0, |queue| queue.capacity());
+    let wake_cap = crate::WAKE_INBOX[cpu].lock().capacity();
+    if ready_cap < crate::READY_PREALLOC || wake_cap < crate::WAKE_INBOX_PREALLOC {
+        return TestResult::Fail("prepare_cpu did not preallocate the queue rings");
+    }
+    // Past the floor: enqueueing more tasks than the floor holds
+    // grows the ring outside the queue lock (ensure in enqueue_on)
+    // instead of allocating under it or asserting.
+    static RAN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    RAN.store(0, core::sync::atomic::Ordering::Release);
+    for _ in 0..(crate::READY_PREALLOC + 16) {
+        crate::spawn_with_spec(
+            async {
+                RAN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            },
+            crate::TaskSpec {
+                affinity: crate::Affinity::pinned(crate::CpuId(cpu as u32)),
+                ..crate::TaskSpec::kernel_any()
+            },
+        );
+    }
+    crate::run_until_empty();
+    if RAN.load(core::sync::atomic::Ordering::Acquire) != crate::READY_PREALLOC + 16 {
+        return TestResult::Fail("tasks past the preallocation floor did not all run");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler",
+    smoke_prepare_cpu_queues_preallocates_and_grows_unlocked
+);
+
 // ── deep scheduler coverage ────────────────────────────────────────
 //
 // New tests go deep on:

@@ -8013,8 +8013,9 @@ fn smoke_context_initial_state_sleepable() -> TestResult {
 }
 kernel_test_in!("memory/context", smoke_context_initial_state_sleepable);
 
-/// With interrupts off a lock held is seen, on aarch64 by the count of locks,
-/// because a system call has them off there without a lock.
+/// With interrupts off a lock held is seen by the count of locks, on both
+/// architectures: a system call (aarch64) or the test harness (x86_64) has
+/// them off without a lock, so the flag alone cannot tell.
 fn smoke_context_sees_a_held_spinlock() -> TestResult {
     use crate::context::may_hold_spinlock;
     use narf_lib::sync::{irq_safe_locks_held, IrqSafeSpinLock, IrqSafeTicketSpinLock};
@@ -8024,8 +8025,8 @@ fn smoke_context_sees_a_held_spinlock() -> TestResult {
     narf_lib::sync::without_interrupts(|| {
         let before = irq_safe_locks_held();
         let more = |locks: u32| before.map(|held| held + locks);
-        if cfg!(target_arch = "aarch64") != before.is_some() {
-            return TestResult::Fail("locks are counted where a system call has interrupts off");
+        if before.is_none() {
+            return TestResult::Fail("IRQ-safe locks are not counted on this architecture");
         }
         if may_hold_spinlock() != (before != Some(0)) {
             return TestResult::Fail("no lock is held, but one was seen");

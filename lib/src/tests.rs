@@ -573,6 +573,32 @@ fn smoke_context_enter_irq_nests() -> TestResult {
 }
 kernel_test_in!("lib", smoke_context_enter_irq_nests);
 
+fn smoke_context_might_sleep_gate_sees_atomic() -> TestResult {
+    use crate::context::{atomic_reason, enter_irq, exit_irq, may_sleep, AtomicReason};
+    use crate::sync::IrqSafeSpinLock;
+    if !may_sleep() {
+        return TestResult::Fail("test entry may not sleep");
+    }
+    enter_irq();
+    let in_irq = atomic_reason();
+    exit_irq();
+    if in_irq != Some(AtomicReason::InIrq) || !may_sleep() {
+        return TestResult::Fail("in_irq not reported as atomic");
+    }
+    // Where locks are counted (both kernel architectures), holding
+    // one is atomic even though this test may run with IRQs masked
+    // either way -- the distinction the count exists to make.
+    let lock = IrqSafeSpinLock::new(());
+    let _guard = lock.lock();
+    if crate::sync::irq_safe_locks_held().is_some()
+        && !matches!(atomic_reason(), Some(AtomicReason::SpinlocksHeld(_)))
+    {
+        return TestResult::Fail("held IRQ-safe lock not reported as atomic");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("lib", smoke_context_might_sleep_gate_sees_atomic);
+
 fn smoke_irq_safe_spin_lock_release_path() -> TestResult {
     // Acquire, mutate, drop, re-acquire and observe. Confirms the
     // lock actually releases (a forgotten release would deadlock).

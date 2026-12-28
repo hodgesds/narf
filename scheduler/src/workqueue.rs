@@ -714,7 +714,9 @@ fn publish(slot: &AtomicPtr<Pool>, cpu: Option<u32>, highpri: bool) -> &'static 
 }
 
 /// `workqueue_init` for `cpu`: its two pools (workers come with work).
-/// Task context (the scheduler's CPU startup, and boot for the unbound pool).
+/// Sleepable context only: the scheduler's per-CPU preparation at
+/// boot / AP entry / hotplug (`prepare_cpu`), so that `queue_work`
+/// on a prepared CPU never allocates a pool under a caller lock.
 pub fn workqueue_prepare_cpu(cpu: usize) {
     if cpu >= MAX_CPUS {
         return;
@@ -735,9 +737,12 @@ fn pool_for(wq: &Workqueue, cpu: usize) -> Option<&'static Pool> {
         // SAFETY: pools are leaked and never freed.
         return Some(unsafe { &*p });
     }
-    // First use on this CPU outside boot: create it unless that would
-    // allocate in interrupt context; then fall back to the unbound pool.
-    if !narf_lib::context::in_irq() {
+    // First use on a CPU that bring-up did not prepare: create the
+    // pools unless that would allocate in atomic context (interrupt
+    // context, or a spinlock held -- `queue_work` is called under
+    // caller locks); then fall back to the unbound pool, which boot
+    // prepares. Prepared CPUs never reach here.
+    if narf_lib::context::may_sleep() {
         workqueue_prepare_cpu(cpu.min(MAX_CPUS - 1));
         let p = slot.load(Ordering::Acquire);
         // SAFETY: as above.
@@ -1343,6 +1348,9 @@ pub fn flush_work_blocking(w: &WorkStruct) -> bool {
 /// Poll `f` to completion, running executor rounds (the workers) between
 /// polls so the work being waited for can finish on this CPU too.
 fn drive<F: Future>(f: F) -> F::Output {
+    // A blocking flush/cancel waits for a worker that may need a
+    // lock the caller holds: a sleep in atomic context.
+    narf_lib::context::might_sleep("blocking workqueue flush/cancel");
     let mut f = core::pin::pin!(f);
     let waker = Waker::noop();
     let mut cx = Context::from_waker(waker);
