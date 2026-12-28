@@ -244,11 +244,7 @@ fn publish(
     live: Arc<LiveDevice>,
     register: impl FnOnce(&'static str, Arc<dyn BlockDeviceSync>) -> Result<(), FsError>,
 ) -> Result<Arc<Mapping>, FsError> {
-    let maps = narf_lib::sync::snapshot_pre_reserved(
-        || DEVICES.lock(),
-        |maps| maps.len(),
-        |maps, listed| listed.extend(maps.iter().cloned()),
-    );
+    let maps = mappings();
     if maps.iter().any(|m| {
         let md = m.metadata.lock();
         md.name == name || (!uuid.is_empty() && md.uuid == uuid)

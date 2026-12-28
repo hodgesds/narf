@@ -734,7 +734,7 @@ impl Slot {
 type MappedFolios = Vec<(u64, Arc<CacheFolio>)>;
 
 /// The CLOCK ring: a queue in a tree, as it has a row for each folio there is.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Clock {
     /// By the order they went in.
     rows: TcbMap<u64, (PageKey, u64)>,
@@ -840,7 +840,10 @@ impl Inner {
         Self {
             folios: TcbMap::new(),
             resident_pages: 0,
-            clock: Clock::default(),
+            clock: Clock {
+                rows: TcbMap::new(),
+                next: 0,
+            },
             since_watermark_check: 0,
             dirty: TcbSet::new(),
             towrite: TcbSet::new(),
