@@ -20,7 +20,7 @@ use alloc::{
     vec::Vec,
 };
 use core::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{shared_arc, IrqSafeSpinLock};
 use narf_lib::tcb_arena::{TcbArc, TcbDeque, TcbVec};
 
 /// Linux `struct ptp_clock_time` (the `reserved` word is not kept).
@@ -451,7 +451,11 @@ struct ClockState {
 type Entry = (Arc<dyn HardwareClock>, TcbArc<ClockState>);
 static CLOCKS: IrqSafeSpinLock<TcbVec<Option<Entry>>> = IrqSafeSpinLock::new(TcbVec::new());
 
+/// Add a clock and return its index. Every domain reads clocks and drops what
+/// [`get`] and [`open`] return, so it is shared memory
+/// (`narf_lib::sync::shared_arc`).
 pub fn register(clock: Arc<dyn HardwareClock>) -> u32 {
+    narf_memory::debug_assert_shared(&*clock);
     let state = TcbArc::new(ClockState {
         pins: IrqSafeSpinLock::new(clock.pin_config().into_iter().collect()),
         queues: IrqSafeSpinLock::new(TcbVec::new()),
@@ -616,7 +620,8 @@ impl ClockHandle {
     /// Linux `ptp_open`: a fresh event queue, every channel selected.
     /// Dropping the queue unsubscribes it.
     pub fn subscribe(&self) -> Arc<EventQueue> {
-        let q = Arc::new(EventQueue::new());
+        // The driver's interrupt puts the events in.
+        let q = shared_arc(EventQueue::new());
         let mut queues = self.state.queues.lock();
         queues.retain(|w| w.strong_count() > 0);
         queues.push(Arc::downgrade(&q));
