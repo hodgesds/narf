@@ -4941,6 +4941,50 @@ kernel_test_in!(
     smoke_dev_rfkill_events_and_control
 );
 
+/// Radios come from drivers of several domains, and a write to
+/// `/dev/rfkill` runs in a domain of its own. The registry, a reader and
+/// its queue have to be shared memory whoever made or grew them.
+fn smoke_rfkill_memory_is_shared_across_domains() -> TestResult {
+    use crate::rfkill::{self, RadioType};
+    use narf_lib::id::DomainId;
+    use narf_scheduler::domain_scope::NestedDomainScope;
+
+    rfkill::__test_reset();
+    let (reader, radios) = {
+        let _scope = NestedDomainScope::enter(DomainId::DRIVER_0);
+        let first = rfkill::register_radio("fx-domain-0", RadioType::Wlan, None);
+        let reader = rfkill::open_reader();
+        // Grow the queue far past what the open made room for.
+        for round in 0..64 {
+            rfkill::set_hard_block(first, round % 2 == 0);
+        }
+        (reader, first)
+    };
+    {
+        let _scope = NestedDomainScope::enter(DomainId::DRIVER_3);
+        for _ in 0..8 {
+            let idx = rfkill::register_radio("fx-domain-3", RadioType::Bluetooth, None);
+            let _ = rfkill::set_soft_block(idx, true);
+            rfkill::unregister_radio(idx);
+        }
+    }
+    let shared = reader.__is_shared() && rfkill::__is_shared();
+    let named = rfkill::radio_name(radios);
+    drop(reader);
+    rfkill::__test_reset();
+    if !shared {
+        return TestResult::Fail("a radio or a reader's queue belongs to one domain");
+    }
+    if named.as_deref() != Some("fx-domain-0") {
+        return TestResult::Fail("the radio's name");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/rfkill",
+    smoke_rfkill_memory_is_shared_across_domains
+);
+
 static FX_PROFILE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
 
 fn fx_profile_get() -> Option<crate::platform_profile::PlatformProfile> {

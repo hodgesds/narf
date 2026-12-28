@@ -42,7 +42,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{SharedAllocScope, SharedRegistryLock};
 
 // ── Radio identity ────────────────────────────────────────────────────
 
@@ -152,7 +152,9 @@ impl Radio {
     }
 }
 
-static RADIOS: IrqSafeSpinLock<Vec<Radio>> = IrqSafeSpinLock::new(Vec::new());
+/// Shared memory: a driver registers a radio from its own domain, and sysfs
+/// and `/dev/rfkill` read it from others.
+static RADIOS: SharedRegistryLock<Vec<Radio>> = SharedRegistryLock::new(Vec::new());
 static SYSFS_PUBLISHED: AtomicBool = AtomicBool::new(false);
 
 // ── Registry API ──────────────────────────────────────────────────────
@@ -173,6 +175,8 @@ pub fn register_radio_indexed(name: &str, rtype: RadioType, set_block: SetIndexe
 }
 
 fn register(name: &str, rtype: RadioType, set_block: Option<Switch>) -> usize {
+    // The sysfs node outlives this call and is read from other domains.
+    let _shared = SharedAllocScope::enter();
     let idx = {
         let mut radios = RADIOS.lock();
         if let Some(i) = radios.iter().position(|r| r.name == name && !r.removed) {
@@ -266,6 +270,9 @@ pub fn set_hard_block(idx: usize, blocked: bool) {
 /// — clearing the soft block is still recorded, matching Linux,
 /// where `soft` and `hard` are independent.
 pub fn set_soft_block(idx: usize, blocked: bool) -> bool {
+    // A write to `/dev/rfkill` comes in the node's domain. What the switch
+    // starts, such as taking a wireless interface down, belongs to others.
+    let _shared = SharedAllocScope::enter();
     let set_block = {
         let radios = RADIOS.lock();
         match radios.get(idx) {
@@ -417,6 +424,16 @@ pub fn publish_sysfs() {
 }
 
 // ── Test helpers ────────────────────────────────────────────────────────
+
+/// Whether every domain can read the registry and the names in it.
+#[doc(hidden)]
+pub fn __is_shared() -> bool {
+    let radios = RADIOS.lock();
+    narf_memory::is_shared(radios.as_slice())
+        && radios
+            .iter()
+            .all(|radio| narf_memory::is_shared(radio.name.as_str()))
+}
 
 /// Reset the rfkill registry for tests.
 #[doc(hidden)]

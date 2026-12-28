@@ -32,7 +32,7 @@ use core::task::Poll;
 
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, Mode, Stat, POLL_IN, POLL_OUT};
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// `enum rfkill_operation`.
 pub const OP_ADD: u8 = 0;
@@ -71,12 +71,13 @@ pub fn encode(idx: u32, rtype: u8, op: u8, soft: bool, hard: bool) -> [u8; EVENT
 /// One open of `/dev/rfkill`.
 #[derive(Debug)]
 pub struct RfkillFile {
-    queue: IrqSafeSpinLock<VecDeque<[u8; EVENT_SIZE]>>,
+    /// Grown by whoever changes a radio, read by the program: shared.
+    queue: SharedRegistryLock<VecDeque<[u8; EVENT_SIZE]>>,
     readiness: Readiness,
     max_size: AtomicUsize,
 }
 
-static READERS: IrqSafeSpinLock<Vec<Weak<RfkillFile>>> = IrqSafeSpinLock::new(Vec::new());
+static READERS: SharedRegistryLock<Vec<Weak<RfkillFile>>> = SharedRegistryLock::new(Vec::new());
 
 impl RfkillFile {
     /// A new reader whose queue starts with `initial` (the `ADD` events of
@@ -90,7 +91,7 @@ impl RfkillFile {
             } else {
                 POLL_IN | POLL_OUT
             }),
-            queue: IrqSafeSpinLock::new(initial.into_iter().collect()),
+            queue: SharedRegistryLock::new(initial.into_iter().collect()),
             max_size: AtomicUsize::new(EVENT_SIZE),
         });
         let mut readers = READERS.lock();
@@ -122,6 +123,13 @@ impl RfkillFile {
             .min(self.max_size.load(Ordering::Relaxed));
         buf[..size].copy_from_slice(&event[..size]);
         Some(size)
+    }
+
+    /// Test-only: whether every domain can read this reader and its queue.
+    #[doc(hidden)]
+    pub fn __is_shared(&self) -> bool {
+        let queue = self.queue.lock();
+        narf_memory::is_shared(self) && narf_memory::is_shared(queue.as_slices().0)
     }
 }
 
