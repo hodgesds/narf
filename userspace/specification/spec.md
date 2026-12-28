@@ -5081,6 +5081,16 @@ one it was made from, which can be set once (`EBUSY`), and to "global" from a
 sysctl like `ip_local_port_range`. AF_VSOCK ports below 1024 need
 CAP_NET_BIND_SERVICE (`EACCES`).
 
+An AF_INET6 one of SCTP, DCCP or MPTCP on `::` takes connections over IPv4 too
+unless `IPV6_V6ONLY` is set, opens them to v4-mapped addresses, and has v4-mapped
+names for them (`socket/alt_addr.rs`, `alt_proto::place`). Who shares a port is as for
+TCP (`inet_rcv_saddr_equal`); for SCTP 0.0.0.0 is any address to an AF_INET6 socket
+(`sctp_inet6_cmp_addr`). DCCP and MPTCP take and refuse addresses as TCP does, and
+have the address of the connection as their own afterwards. SCTP keeps the one it was
+bound to, takes a `sockaddr_in` on an AF_INET6 socket that is not IPv6-only, and
+says `EINVAL` of every sockaddr that it cannot use (`sctp_sockaddr_af`,
+`sctp_verify_addr`). The name of a peer stays when the peer closes.
+
 What waits at a receiver is limited. An MPTCP stream holds half of the
 receiver's `SO_RCVBUF` and the sender's `SO_SNDBUF`; an AF_VSOCK stream the
 smaller `SO_VM_SOCKETS_BUFFER_SIZE` of its ends, at most 256 KiB

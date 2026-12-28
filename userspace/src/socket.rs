@@ -44,6 +44,7 @@ use narf_net::tcp::socket_buf::{ring_capacity_for, ring_trim};
 mod addrform;
 pub(crate) mod af_alg;
 mod alt;
+mod alt_addr;
 pub(crate) mod can;
 #[cfg(all(feature = "kernel-test", feature = "cgroup"))]
 mod cgroup_tests;
@@ -2838,7 +2839,10 @@ impl SocketFile {
     /// IPPROTO_*, and so SO_PROTOCOL round-trips. Also seeds the
     /// state with InetRaw for AF_INET/SOCK_RAW.
     pub fn with_protocol(domain: u16, kind: u32, protocol: u32) -> Arc<Self> {
-        let net_ns_id = if proc_sockets::tracked(domain, kind, protocol) {
+        // The sysctls of its namespace say how an inet socket begins.
+        let net_ns_id = if matches!(domain, AF_INET | AF_INET6)
+            || proc_sockets::tracked(domain, kind, protocol)
+        {
             proc_sockets::current_net_ns_id()
         } else {
             0
@@ -3170,6 +3174,10 @@ impl SocketFile {
         if let Some(id) = socket.alt_id() {
             // An accepted endpoint has the sizes of its listener.
             if alt_id.is_none() {
+                if domain == AF_INET6 {
+                    let v6only = socket.options.lock().ipv6_v6only;
+                    narf_net::alt_proto::alt_set_inet6(id, v6only);
+                }
                 socket.set_alt_buffers(id);
             }
             alt::register_alt_socket(id, &socket);

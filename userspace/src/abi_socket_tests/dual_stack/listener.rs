@@ -150,13 +150,21 @@ fn smoke_abi_dual_stack_bindv6only_is_per_namespace() -> TestResult {
             let mut text = [0u8; 8];
             read_proc_file(BINDV6ONLY, &mut text).map(|_| text[0])
         };
+        // Of a socket that begins now.
+        let begins = |value: i32| -> Result<bool, &'static str> {
+            let mut right = true;
+            for kind in KINDS {
+                right &= v6only(sockopt_socket(AF_INET6, kind)?)? == value;
+            }
+            Ok(right)
+        };
         write_bindv6only("1")?;
         let entered = call(Syscall::Unshare.raw(), a0(CLONE_NEWNET));
         let result = (|| {
             if entered != Some(0) {
                 return Err("unshare(CLONE_NEWNET) failed");
             }
-            if shown()? != b'0' || v6only(sockopt_socket(AF_INET6, SOCK_STREAM)?)? != 0 {
+            if shown()? != b'0' || !begins(0)? {
                 return Err("a new namespace does not start with a bindv6only of 0");
             }
             narf_net::ip_sysctl::store(0, Key::BindV6Only, "0").map_err(|_| "store failed")?;
@@ -164,7 +172,7 @@ fn smoke_abi_dual_stack_bindv6only_is_per_namespace() -> TestResult {
             if get(0, Key::BindV6Only) != 0 {
                 return Err("the write reached the initial namespace");
             }
-            if shown()? != b'1' || v6only(sockopt_socket(AF_INET6, SOCK_STREAM)?)? != 1 {
+            if shown()? != b'1' || !begins(1)? {
                 return Err("the namespace's own value does not count");
             }
             Ok(())

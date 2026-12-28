@@ -374,6 +374,8 @@ impl SocketFile {
             SocketState::Inet6Connected { .. }
             | SocketState::Inet6Wired { .. }
             | SocketState::Inet6Raw { .. } => true,
+            // The endpoint looks at its port and keeps the option in one.
+            SocketState::AltProto { id } => !narf_net::alt_proto::alt_set_v6only(*id, v6only),
             _ => self.is_ping() && self.ping_socket().identifier() != 0,
         };
         if has_port {
