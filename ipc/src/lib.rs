@@ -240,7 +240,8 @@ impl<T: Send + 'static + Retag, const N: usize> transport::RingTransport<T> for 
             core::mem::replace(&mut slots[idx], MaybeUninit::uninit()).assume_init()
         };
         self.tail.0.store(tail.wrapping_add(1), Ordering::Release);
-        if let Some(w) = self.producer_waker.lock(IrqsEnabled).take() {
+        let waker = self.producer_waker.lock(IrqsEnabled).take();
+        if let Some(w) = waker {
             w.wake();
         }
         Some(msg)
@@ -537,7 +538,8 @@ impl<T: Send + 'static + Retag, const N: usize> Consumer<T, N> {
             .0
             .store(tail.wrapping_add(1), Ordering::Release);
 
-        if let Some(w) = self.ring.producer_waker.lock(IrqsEnabled).take() {
+        let waker = self.ring.producer_waker.lock(IrqsEnabled).take();
+        if let Some(w) = waker {
             w.wake();
         }
         Ok(Some(msg))
@@ -551,7 +553,8 @@ impl<T: Send + 'static + Retag, const N: usize> Consumer<T, N> {
 impl<T: Send + 'static + Retag, const N: usize> Drop for Consumer<T, N> {
     fn drop(&mut self) {
         self.ring.closed.store(true, Ordering::Release);
-        if let Some(w) = self.ring.producer_waker.lock(IrqsEnabled).take() {
+        let waker = self.ring.producer_waker.lock(IrqsEnabled).take();
+        if let Some(w) = waker {
             w.wake();
         }
     }

@@ -427,6 +427,13 @@ impl WakerList {
     pub fn wake_all(&self);
     pub fn take(&self) -> TcbVec<Waker>;
 }
+pub struct WakerSlot;
+impl WakerSlot {
+    pub const fn new() -> Self;
+    pub fn set(&self, waker: &Waker);
+    pub fn wake(&self);
+    pub fn take(&self) -> Option<Waker>;
+}
 ```
 
 `WakerList` (`waker_list`) is for waiters that look at a condition themselves:
@@ -436,6 +443,11 @@ waking and dropping happen outside, so a wake or a drop may use the list again
 and the lock orders with no other. The entries of `WakerList`, `Readiness`,
 `WaitQueue` and `mutex::Mutex` are never allocated from the heap of the
 waiter's protection domain, because whoever wakes them may run in another.
+
+`WakerSlot` is the same for one task: the owner of a request, or a worker that an
+interrupt kicks. The task stays registered over a wake. `wake` may be called from
+any context: it wakes with the slot unlocked and leaves a last reference for
+process context to drop.
 
 ### 3.8 Deferred IRQ wakes
 

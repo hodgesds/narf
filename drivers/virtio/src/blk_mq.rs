@@ -35,6 +35,7 @@ use core::task::{Context, Poll, Waker};
 use narf_io::DmaBuffer;
 use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 use narf_lib::tcb_arena::TcbDeque;
+use narf_lib::waker_list::WakerSlot;
 use narf_time::device_timer::DeviceTimer;
 use narf_time::timer as wheel;
 
@@ -130,7 +131,7 @@ struct Slot {
     head: AtomicU16,
     deadline_ns: AtomicU64,
     reported: AtomicBool,
-    waker: IrqSafeSpinLock<Option<Waker>>,
+    waker: WakerSlot,
     hold: IrqSafeSpinLock<Option<Arc<DmaBuffer>>>,
     pages: IrqSafeSpinLock<Option<Arc<narf_io::sg::PageList>>>,
 }
@@ -143,15 +144,13 @@ impl Slot {
             head: AtomicU16::new(0),
             deadline_ns: AtomicU64::new(u64::MAX),
             reported: AtomicBool::new(false),
-            waker: IrqSafeSpinLock::new(None),
+            waker: WakerSlot::new(),
             hold: IrqSafeSpinLock::new(None),
             pages: IrqSafeSpinLock::new(None),
         }
     }
     fn wake(&self) {
-        if let Some(w) = self.waker.lock().as_ref() {
-            w.wake_by_ref();
-        }
+        self.waker.wake();
     }
 }
 
@@ -642,20 +641,12 @@ impl BlkQueue {
     }
 
     pub fn register_waker(&self, slot: u16, waker: &Waker) {
-        let mut g = self.slots[slot as usize].waker.lock();
-        match g.as_ref() {
-            Some(w) if w.will_wake(waker) => {}
-            _ => {
-                let old = g.replace(waker.clone());
-                drop(g);
-                drop(old);
-            }
-        }
+        self.slots[slot as usize].waker.set(waker);
     }
 
     pub fn abandon(&self, slot: u16) {
         let s = &self.slots[slot as usize];
-        let old = s.waker.lock().take();
+        let old = s.waker.take();
         drop(old);
         loop {
             match s.state.load(Ordering::Acquire) {
@@ -698,7 +689,7 @@ impl BlkQueue {
         let s = &self.slots[slot as usize];
         let hold = s.hold.lock().take();
         let pages = s.pages.lock().take();
-        let old = s.waker.lock().take();
+        let old = s.waker.take();
         drop(old);
         drop(hold);
         drop(pages);

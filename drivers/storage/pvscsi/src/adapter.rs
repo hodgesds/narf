@@ -43,6 +43,7 @@ use narf_drivers_storage_core::scsi_unit;
 use narf_io::{DmaBuffer, DmaDevice, IoError};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::waker_list::{WakerList, WakerSlot};
 use narf_scheduler::device_lock::{give_way, DeviceGate, DeviceGuard};
 
 use crate::ring::{self, state, Completion, PAGE};
@@ -117,7 +118,6 @@ struct Slot {
     rw: bool,
     deadline_ns: u64,
     payload: Option<Payload>,
-    waker: Option<Waker>,
 }
 
 impl Slot {
@@ -131,7 +131,6 @@ impl Slot {
             rw: false,
             deadline_ns: u64::MAX,
             payload: None,
-            waker: None,
         }
     }
 }
@@ -140,18 +139,9 @@ struct Hw {
     gate: Gate,
     slots: Vec<Slot>,
     free: Vec<u16>,
-    /// Submitters waiting for a slot. All are woken whenever one frees up:
-    /// waking a single one would lose the slot if its future was dropped.
-    waiters: Vec<Waker>,
 }
 
 impl Hw {
-    /// Wake every waiter, leaving the wakers for process context to drop.
-    fn wake_waiters(&self) {
-        for w in &self.waiters {
-            w.wake_by_ref();
-        }
-    }
     fn in_flight(&self) -> usize {
         self.slots
             .iter()
@@ -193,6 +183,11 @@ pub struct Adapter {
     ring_pages: usize,
     max_targets: u32,
     hw: IrqSafeSpinLock<Hw>,
+    /// The submitter of each slot, by slot.
+    owners: Box<[WakerSlot]>,
+    /// Submitters waiting for a slot. All are woken whenever one frees up:
+    /// waking a single one would lose the slot if its future was dropped.
+    waiters: WakerList,
     irq_mode: AtomicU8,
     req_threshold: AtomicBool,
     /// Serialises error recovery.
@@ -317,8 +312,9 @@ impl Adapter {
                 gate: Gate::Open,
                 slots: (0..depth).map(|_| Slot::new()).collect(),
                 free: (0..depth as u16).rev().collect(),
-                waiters: Vec::with_capacity(8),
             }),
+            owners: (0..depth).map(|_| WakerSlot::new()).collect(),
+            waiters: WakerList::new(),
             irq_mode: AtomicU8::new(IrqMode::Polled as u8),
             req_threshold: AtomicBool::new(false),
             recovery: DeviceGate::new(()),
@@ -462,22 +458,28 @@ impl Adapter {
             return Err(Refused::Never);
         }
         self.sweep();
+        let refused = match self.try_post(c, waker, pm) {
+            Err(r @ (Refused::Full | Refused::Suspended)) => r,
+            done => return done,
+        };
+        let Some(waker) = waker else {
+            return Err(refused);
+        };
+        // A slot may have come free before the registration.
+        self.waiters.add(waker);
+        self.try_post(c, Some(waker), pm)
+    }
+
+    /// Queue `c` if there is a slot for it now.
+    fn try_post(&self, c: &ScsiCmd, waker: Option<&Waker>, pm: bool) -> Result<u16, Refused> {
         let reserved = if waker.is_some() { RESERVED } else { 0 };
         let slot = {
             let mut hw = self.hw.lock();
-            let refused = match hw.gate {
+            match hw.gate {
                 Gate::Closed => return Err(Refused::Never),
-                Gate::Suspended if !pm => Some(Refused::Suspended),
-                _ if hw.free.len() <= reserved => Some(Refused::Full),
-                _ => None,
-            };
-            if let Some(r) = refused {
-                if let Some(w) = waker {
-                    if !hw.waiters.iter().any(|q| q.will_wake(w)) {
-                        hw.waiters.push(w.clone());
-                    }
-                }
-                return Err(r);
+                Gate::Suspended if !pm => return Err(Refused::Suspended),
+                _ if hw.free.len() <= reserved => return Err(Refused::Full),
+                _ => {}
             }
             let slot = hw.free.pop().expect("checked non-empty");
             let now = narf_time::monotonic_ns();
@@ -490,8 +492,11 @@ impl Adapter {
                 rw: c.is_rw(),
                 deadline_ns: now.saturating_add(c.timeout_ms.saturating_mul(1_000_000)),
                 payload: c.payload.clone(),
-                waker: waker.cloned(),
             };
+            if let Some(w) = waker {
+                // The slot has none left from its last command.
+                self.owners[usize::from(slot)].set(w);
+            }
             self.write_request(slot, c);
             slot
         };
@@ -643,26 +648,24 @@ impl Adapter {
         if s.timed_out && r.host != HostStatus::Ok {
             r = ScsiResult::host(HostStatus::TimedOut);
         }
-        Self::finish(hw, slot, r);
+        self.finish(hw, slot, r);
     }
 
-    fn finish(hw: &mut Hw, slot: usize, r: ScsiResult) {
+    fn finish(&self, hw: &mut Hw, slot: usize, r: ScsiResult) {
         let s = &mut hw.slots[slot];
         s.state = SlotState::Done(r);
         s.deadline_ns = u64::MAX;
-        if let Some(w) = &s.waker {
-            w.wake_by_ref();
-        }
+        self.owners[slot].wake();
         if s.abandoned {
             // Its owner is gone; a waiter sweeps it up.
-            hw.wake_waiters();
+            self.waiters.wake_all();
         }
     }
 
     /// The outcome of `slot` if it has one, freeing the slot. Process
     /// context: drops the payload.
     fn take(&self, slot: u16) -> Option<ScsiResult> {
-        let (r, payload, waker, waiters) = {
+        let (r, payload, waker) = {
             let mut hw = self.hw.lock();
             let s = &mut hw.slots[usize::from(slot)];
             let SlotState::Done(r) = s.state else {
@@ -671,13 +674,12 @@ impl Adapter {
             s.state = SlotState::Free;
             s.abandoned = false;
             let payload = s.payload.take();
-            let waker = s.waker.take();
+            // Before the slot is another command's.
+            let waker = self.owners[usize::from(slot)].take();
             hw.free.push(slot);
-            (r, payload, waker, core::mem::take(&mut hw.waiters))
+            (r, payload, waker)
         };
-        for w in waiters {
-            w.wake();
-        }
+        self.waiters.wake_all();
         drop((payload, waker));
         Some(r)
     }
@@ -704,7 +706,7 @@ impl Adapter {
         let waker = {
             let mut hw = self.hw.lock();
             let s = &mut hw.slots[usize::from(slot)];
-            let waker = s.waker.take();
+            let waker = self.owners[usize::from(slot)].take();
             s.abandoned = true;
             if s.state == SlotState::InFlight {
                 let target = s.target;
@@ -849,7 +851,7 @@ impl Adapter {
                 } else {
                     HostStatus::Reset
                 };
-                Self::finish(hw, slot, ScsiResult::host(r));
+                self.finish(hw, slot, ScsiResult::host(r));
             }
         }
     }
@@ -1144,9 +1146,9 @@ impl Adapter {
             hw.gate = to;
             self.regs.write32(ring::REG_INTR_MASK, 0);
             self.stop_locked(hw);
-            if to == Gate::Closed {
-                hw.wake_waiters();
-            }
+        }
+        if to == Gate::Closed {
+            self.waiters.wake_all();
         }
         if to == Gate::Suspended {
             self.regs.save();
@@ -1159,9 +1161,8 @@ impl Adapter {
     }
 
     fn reopen(&self) {
-        let mut hw = self.hw.lock();
-        hw.gate = Gate::Open;
-        hw.wake_waiters();
+        self.hw.lock().gate = Gate::Open;
+        self.waiters.wake_all();
     }
 
     fn resume(&self) {
@@ -1315,15 +1316,7 @@ impl Future for Submit {
                 if a.completions_pending() {
                     a.process_completions();
                 }
-                let old = {
-                    let mut hw = a.hw.lock();
-                    let s = &mut hw.slots[usize::from(s)];
-                    match &s.waker {
-                        Some(w) if w.will_wake(cx.waker()) => None,
-                        _ => s.waker.replace(cx.waker().clone()),
-                    }
-                };
-                drop(old);
+                a.owners[usize::from(s)].set(cx.waker());
                 s
             }
             None => match a.post(&this.cmd, Some(cx.waker()), false) {
@@ -1372,20 +1365,18 @@ impl Drop for Submit {
 /// Wakes the monitor before its period is up.
 struct Work {
     kicked: AtomicBool,
-    waker: IrqSafeSpinLock<Option<Waker>>,
+    waker: WakerSlot,
 }
 
 static WORK: Work = Work {
     kicked: AtomicBool::new(false),
-    waker: IrqSafeSpinLock::new(None),
+    waker: WakerSlot::new(),
 };
 
 impl Work {
     fn kick(&self) {
         self.kicked.store(true, Ordering::Release);
-        if let Some(w) = self.waker.lock().as_ref() {
-            w.wake_by_ref();
-        }
+        self.waker.wake();
     }
 }
 
@@ -1394,8 +1385,7 @@ struct WorkOrPeriod(narf_time::SleepUntil);
 impl Future for WorkOrPeriod {
     type Output = ();
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let old = WORK.waker.lock().replace(cx.waker().clone());
-        drop(old);
+        WORK.waker.set(cx.waker());
         if WORK.kicked.swap(false, Ordering::AcqRel) {
             return Poll::Ready(());
         }

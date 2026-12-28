@@ -4,12 +4,14 @@
 
 //! [`WakerList`]: every task that waits for one event — Linux
 //! `wait_queue_head_t` woken with `wake_up_all` (include/linux/wait.h).
+//! [`WakerSlot`]: the one task that waits for an event — Linux `struct
+//! rcuwait` (include/linux/rcuwait.h), or a worker that `wake_up_process`
+//! kicks.
 //!
 //! For a driver whose waiters look at the condition themselves. A wait with an
 //! id, an event mask or exclusive wakes uses [`crate::readiness::WaitQueue`].
 //!
-//! Two things a list of wakers behind a lock gets wrong easily are settled
-//! here:
+//! Two things that wakers behind a lock get wrong easily are settled here:
 //!
 //! - The list belongs to nobody's protection domain. A `Vec` grows in the heap
 //!   of whichever task waits first, and then only that domain may read it: the
@@ -112,6 +114,78 @@ impl WakerList {
     }
 }
 
+/// The one task to wake when something happens. It stays registered over a wake,
+/// so that a handler that runs again and again needs it said once.
+pub struct WakerSlot(IrqSafeSpinLock<Option<Waker>>);
+
+impl core::fmt::Debug for WakerSlot {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WakerSlot").finish_non_exhaustive()
+    }
+}
+
+impl Default for WakerSlot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WakerSlot {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(IrqSafeSpinLock::new(None))
+    }
+
+    /// Have [`Self::wake`] wake `waker` instead of whoever it woke before. Look
+    /// at the condition again afterwards: it may have come true before the
+    /// registration.
+    pub fn set(&self, waker: &Waker) {
+        let known = {
+            let slot = self.0.lock();
+            slot.as_ref().is_some_and(|w| w.will_wake(waker))
+        };
+        if known {
+            return;
+        }
+        let new = Some(waker.clone());
+        let old = core::mem::replace(&mut *self.0.lock(), new);
+        // Dropped with nothing locked: it may be the last reference to a task.
+        drop(old);
+    }
+
+    /// Wake nobody any more. The waker is for the caller to drop, with nothing
+    /// locked.
+    pub fn take(&self) -> Option<Waker> {
+        self.0.lock().take()
+    }
+
+    /// Wake the task, if there is one. Call after the change is there to be
+    /// seen. From any context: nothing is freed here.
+    pub fn wake(&self) {
+        // Out of the slot while it wakes. Whoever finds the slot empty meanwhile
+        // has made its change before this wake, or before the task registers
+        // again and looks.
+        let Some(waker) = self.take() else {
+            return;
+        };
+        waker.wake_by_ref();
+        let left = {
+            let mut slot = self.0.lock();
+            if slot.is_none() {
+                *slot = Some(waker);
+                None
+            } else {
+                Some(waker)
+            }
+        };
+        // Another task registered. This may be the last reference to the one
+        // before, which only a caller that may sleep can drop.
+        if left.is_some() && !crate::context::may_sleep() {
+            crate::deferred_wake::push_pending([left]);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,6 +237,42 @@ mod tests {
             assert_eq!(t.woken.load(Ordering::SeqCst), 1);
             assert_eq!(Arc::strong_count(t), 1);
         }
+    }
+
+    #[test]
+    fn a_slot_wakes_the_last_task_each_time() {
+        let slot = WakerSlot::new();
+        slot.wake();
+        let (first, second) = (task(None), task(None));
+        slot.set(&Waker::from(first.clone()));
+        slot.wake();
+        slot.wake();
+        slot.set(&Waker::from(second.clone()));
+        slot.wake();
+        assert_eq!(first.woken.load(Ordering::SeqCst), 2);
+        assert_eq!(second.woken.load(Ordering::SeqCst), 1);
+        assert_eq!(Arc::strong_count(&first), 1);
+        assert!(slot
+            .take()
+            .is_some_and(|w| w.will_wake(&Waker::from(second.clone()))));
+        slot.wake();
+        assert_eq!(second.woken.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_waker_may_use_the_slot() {
+        /// Registers another waker for each wake.
+        struct Again(WakerSlot);
+        impl alloc::task::Wake for Again {
+            fn wake(self: Arc<Self>) {
+                self.0.set(Waker::noop());
+            }
+        }
+        let task = Arc::new(Again(WakerSlot::new()));
+        task.0.set(&Waker::from(task.clone()));
+        task.0.wake();
+        assert!(task.0.take().is_some_and(|w| w.will_wake(Waker::noop())));
+        assert_eq!(Arc::strong_count(&task), 1);
     }
 
     #[test]

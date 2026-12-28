@@ -14119,6 +14119,9 @@ impl SocketFile {
                 // exactly `recv(fd, NULL, 0, MSG_PEEK|MSG_TRUNC)`, which
                 // `sd-device-monitor` calls before every real receive.
                 let peek = flags & MSG_PEEK != 0;
+                // Those who wait for room wake as this is dropped, after the
+                // state, which is declared after it, is unlocked.
+                let mut wake_senders = send_room::SendWaiters::default();
                 let mut state = self.state.lock();
                 if let SocketState::UnixDgram {
                     inbox,
@@ -14200,7 +14203,7 @@ impl SocketFile {
                         }
                         // `unix_dgram_recvmsg` wakes `u->peer_wait`.
                         if inbox.len() <= self.dgram_backlog as usize {
-                            send_waiters.wake();
+                            core::mem::swap(&mut wake_senders, send_waiters);
                         }
                         // Stash this record's ancillary data against the
                         // RECEIVING TASK so a concurrent receiver's dequeue
@@ -14258,6 +14261,7 @@ impl SocketFile {
                 }
                 if mask & (RCV_SHUTDOWN as u8) != 0 {
                     let mut discarded = VecDeque::new();
+                    let mut wake_senders = send_room::SendWaiters::default();
                     let mut state = self.state.lock();
                     if let SocketState::UnixDgram {
                         inbox,
@@ -14266,10 +14270,11 @@ impl SocketFile {
                     } = &mut *state
                     {
                         discarded = core::mem::take(inbox);
-                        // They find the shutdown.
-                        send_waiters.wake();
+                        wake_senders = core::mem::take(send_waiters);
                     }
                     drop(state);
+                    // They find the shutdown.
+                    drop(wake_senders);
                     // Closes the files in it, so not under the lock.
                     drop(discarded);
                     self.dgram_readiness.set(narf_filesystem::POLL_IN, 0);
