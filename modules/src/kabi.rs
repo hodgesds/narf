@@ -582,6 +582,13 @@ kernel_abi! {
         let owner = crate::symbols::current_execution_id().0;
         match narf_bus::module_vmd_child_bus_publish(owner, dev_token) {
             Ok((generation, segment, children)) => {
+                // `vmd_suspend` and `vmd_resume` stay in the kernel, as the
+                // child bus does.
+                if let Some((device, cap, segment)) =
+                    narf_bus::module_vmd_bridge(owner, generation)
+                {
+                    narf_power::vmd_pm::register(cap, device, segment);
+                }
                 // SAFETY: out pointers validated non-null above.
                 unsafe {
                     *generation_out = generation;

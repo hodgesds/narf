@@ -100,6 +100,7 @@ pub mod sysfs_power;
 pub mod system;
 pub mod system_pm;
 pub mod thermal;
+pub mod vmd_pm;
 pub mod wakeup_count;
 pub mod watchdog;
 

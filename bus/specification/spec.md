@@ -921,6 +921,13 @@ the demux re-dispatches each recorded child vector through
 spurious. Legacy MSI collapses onto one entry, as the remap
 ignores message data — MSI's only per-vector signal.
 
+System sleep: `narf_power::vmd_pm` gives the bridge of the built-in driver and of
+the module its callbacks. In the suspend the bridge vectors lose their demux
+(`vmd_suspend`); in the resume `enable_msi_remapping` clears `MSI_RMP_DIS` again
+and the demux comes back (`vmd_resume`). The children keep their entries. The
+bridge is the parent of the functions on the root bus of its domain
+(`device_link::pci_parent_in`), so they suspend before it and resume after it.
+
 ### 3.12 Loadable wireless host services
 
 `module_wireless::register(&'static Host)` installs a permanent family host,
