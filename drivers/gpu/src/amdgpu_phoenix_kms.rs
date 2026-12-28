@@ -23,7 +23,7 @@ use narf_bus::BusDeviceCap;
 use narf_capabilities::{Cap, Write};
 use narf_filesystem::FsError;
 use narf_graphics_driver::generic::GenericFb;
-use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
+use narf_lib::{mutex::SharedMutex, sync::SharedRegistryLock};
 const CRTC: u32 = 1;
 const ENCODER: u32 = 2;
 const CONNECTOR: u32 = 3;
@@ -53,7 +53,7 @@ struct Meta {
     fb: GenericFb,
     boot_mc: u64,
 }
-static META: IrqSafeSpinLock<Option<Meta>> = IrqSafeSpinLock::new(None);
+static META: SharedRegistryLock<Option<Meta>> = SharedRegistryLock::new(None);
 /// Something the pipe can fetch: a client's pinned buffer, or the console's
 /// inherited surface (None), and the flip-complete ticket that waits for it.
 #[derive(Debug, Default)]
@@ -208,11 +208,11 @@ impl Display {
 }
 struct Owners {
     current: Option<Display>,
-    retired: Vec<Display>,
+    retired: narf_lib::tcb_arena::TcbVec<Display>,
 }
-static OWNER: Mutex<Owners> = Mutex::new(Owners {
+static OWNER: SharedMutex<Owners> = SharedMutex::new(Owners {
     current: None,
-    retired: Vec::new(),
+    retired: narf_lib::tcb_arena::TcbVec::new(),
 });
 #[derive(Clone, Copy)]
 struct Clock {
@@ -221,7 +221,7 @@ struct Clock {
     period: u64,
     stamp: VblankTime,
 }
-static CLOCK: IrqSafeSpinLock<Option<Clock>> = IrqSafeSpinLock::new(None);
+static CLOCK: SharedRegistryLock<Option<Clock>> = SharedRegistryLock::new(None);
 /// Prepared while the graphics owner holds this GPU. No queue is advertised.
 pub(crate) struct Prepared(Display);
 impl core::fmt::Debug for Prepared {
@@ -313,7 +313,7 @@ impl Mailbox {
         surface.map_or_else(Surface::default, |surface| self.keep_newer(surface))
     }
 }
-static MAILBOX: IrqSafeSpinLock<Mailbox> = IrqSafeSpinLock::new(Mailbox::new());
+static MAILBOX: SharedRegistryLock<Mailbox> = SharedRegistryLock::new(Mailbox::new());
 /// Send the flip-complete event of `ticket` in the last known vblank.
 fn complete(ticket: Option<u64>) {
     crate::drm::card::complete_flip_ticket(0, ticket);
@@ -377,12 +377,12 @@ pub(crate) fn fixed_card(fb: GenericFb) -> Card {
         connector_type_id: 1,
         status: ConnectorStatus::Connected,
         encoder_id: Some(ENCODER),
-        modes: alloc::vec![mode(fb)],
+        modes: [mode(fb)].into_iter().collect(),
     });
     c.native.push(NativeOutput {
         connector: CONNECTOR,
         edid: None,
-        timings: alloc::vec![timing(fb)],
+        timings: [timing(fb)].into_iter().collect(),
         broadcast_rgb: None,
         vrr_capable: None,
         colorspace: None,

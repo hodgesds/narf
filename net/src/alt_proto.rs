@@ -39,6 +39,7 @@
 
 extern crate alloc;
 
+use crate::tcb_map::TcbMap;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -170,19 +171,19 @@ struct Endpoint {
     backlog: usize,
     peer: Option<u32>,
     /// Pending accepted endpoint ids (listener).
-    pending: VecDeque<u32>,
+    pending: narf_lib::tcb_arena::TcbDeque<u32>,
     /// Stream bytes received.
     rx_stream: VecDeque<u8>,
     /// The lengths of the messages in `rx_stream` (`VIRTIO_VSOCK_SEQ_EOM`), for
     /// `SOCK_SEQPACKET`.
-    rx_lens: VecDeque<u32>,
+    rx_lens: narf_lib::tcb_arena::TcbDeque<u32>,
     /// Messages received, by their number. A message is in the receive buffer,
     /// or still in the send buffer of its sender (`charged_to`).
-    rx_msgs: BTreeMap<u64, Message>,
+    rx_msgs: TcbMap<u64, Message>,
     /// The number of the next message.
     next_msg: u64,
     /// (receiver, number) of the messages in this endpoint's send buffer.
-    in_flight: BTreeSet<(u32, u64)>,
+    in_flight: TcbMap<(u32, u64), ()>,
     /// Bytes in the receive buffer (`sk_rmem_alloc`).
     rmem: usize,
     /// Bytes of this endpoint's messages in its send buffer
@@ -212,12 +213,12 @@ impl Endpoint {
             bound: false,
             backlog: 0,
             peer: None,
-            pending: VecDeque::new(),
+            pending: narf_lib::tcb_arena::TcbDeque::new(),
             rx_stream: VecDeque::new(),
-            rx_lens: VecDeque::new(),
-            rx_msgs: BTreeMap::new(),
+            rx_lens: narf_lib::tcb_arena::TcbDeque::new(),
+            rx_msgs: TcbMap::new(),
             next_msg: 0,
-            in_flight: BTreeSet::new(),
+            in_flight: TcbMap::new(),
             rmem: 0,
             wmem: 0,
             sndbuf: DEFAULT_BUFFER,
@@ -273,7 +274,7 @@ impl Endpoint {
 }
 
 /// The endpoints by their id.
-type Registry = BTreeMap<u32, Endpoint>;
+type Registry = TcbMap<u32, Endpoint>;
 
 /// `LAST_RESERVED_PORT` of vsock: the ports up to it need
 /// CAP_NET_BIND_SERVICE.
@@ -404,7 +405,7 @@ fn queue_message(g: &mut Registry, from: u32, dest: u32, data: Vec<u8>) -> Resul
     }
     if let Some(me) = g.get_mut(&from) {
         me.wmem += truesize;
-        me.in_flight.insert((dest, msg));
+        me.in_flight.insert((dest, msg), ());
     }
     fill_receive_buffer(g, dest);
     Ok(())
@@ -419,7 +420,7 @@ fn fill_receive_buffer(g: &mut Registry, dest: u32) -> Vec<u32> {
     };
     let window = ep.window();
     let mut taken = Vec::new();
-    for (msg, message) in &mut ep.rx_msgs {
+    for (msg, message) in ep.rx_msgs.iter_mut() {
         if ep.rmem >= window {
             break;
         }
@@ -484,7 +485,7 @@ const GLOBAL_VSOCK_NET: VsockNet = VsockNet {
 };
 
 /// The namespaces that differ from [`GLOBAL_VSOCK_NET`].
-static VSOCK_NETS: IrqSafeSpinLock<BTreeMap<u64, VsockNet>> = IrqSafeSpinLock::new(BTreeMap::new());
+static VSOCK_NETS: IrqSafeSpinLock<TcbMap<u64, VsockNet>> = IrqSafeSpinLock::new(TcbMap::new());
 
 fn vsock_net(net_ns_id: u64) -> VsockNet {
     let nets = VSOCK_NETS.lock();
@@ -542,7 +543,7 @@ pub fn vsock_name_ns(net_ns_id: u64) -> u64 {
     }
 }
 
-static ENDPOINTS: IrqSafeSpinLock<Registry> = IrqSafeSpinLock::new(BTreeMap::new());
+static ENDPOINTS: IrqSafeSpinLock<Registry> = IrqSafeSpinLock::new(TcbMap::new());
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
 /// Create an endpoint (`socket(AF_VSOCK/IPPROTO_SCTP/...)`).
@@ -912,9 +913,9 @@ pub fn alt_close(id: u32) -> Vec<u32> {
         return Vec::new();
     };
     // Connections that were not accepted go with their listener.
-    let pending = core::mem::take(&mut closed.pending);
+    let mut pending = core::mem::take(&mut closed.pending);
     let mut gone = BTreeMap::from([(id, closed)]);
-    for accepted in pending {
+    while let Some(accepted) = pending.pop_front() {
         if let Some(ep) = g.remove(&accepted) {
             gone.insert(accepted, ep);
         }
@@ -930,7 +931,7 @@ pub fn alt_close(id: u32) -> Vec<u32> {
         told.extend(uncharge(&mut g, *id, &unread));
         // Those that others will receive leave this one. The peer of a
         // connection gets all of them.
-        for (dest, msg) in &ep.in_flight {
+        for ((dest, msg), _) in ep.in_flight.iter() {
             if let Some(dest) = g.get_mut(dest).filter(|dest| dest.peer != Some(*id)) {
                 dest.adopt(*msg);
             }

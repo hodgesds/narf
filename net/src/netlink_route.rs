@@ -28,6 +28,8 @@ extern crate alloc;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::netlink_dump::NoSocket;
+
 // ── netlink message header (struct nlmsghdr) ────────────────────────────
 
 /// `struct nlmsghdr` is 16 bytes: len(u32) type(u16) flags(u16) seq(u32)
@@ -225,6 +227,7 @@ pub const IFF_BROADCAST: u32 = 0x2;
 pub const IFF_LOOPBACK: u32 = 0x8;
 pub const IFF_RUNNING: u32 = 0x40;
 pub const IFF_MULTICAST: u32 = 0x1000;
+pub const IFF_NOARP: u32 = 0x80;
 /// Driver signals L1 up (carrier). `dev_get_flags` reports it for a running
 /// device with carrier; NetworkManager reads carrier from it.
 pub const IFF_LOWER_UP: u32 = 0x1_0000;
@@ -336,6 +339,7 @@ fn frame_message(msg_type: u16, flags: u16, seq: u32, pid: u32, payload: &[u8]) 
 }
 
 /// Description of one interface for the RTM_NEWLINK builder.
+#[derive(Clone)]
 struct LinkInfo {
     ifindex: u32,
     flags: u32,
@@ -951,6 +955,12 @@ fn software_or_noqueue(net_ns_id: u64, link: &LinkInfo, seq: u32, pid: u32) -> V
         .unwrap_or_else(|| alloc::vec![build_newqdisc(link.ifindex, seq, pid)])
 }
 
+/// The classes of a device (`tc_dump_tclass`): an `mq` root's, one a
+/// queue. Offload roots (mqprio/taprio) keep no class objects here.
+fn build_tclass_messages(net_ns_id: u64, link: &LinkInfo, seq: u32, pid: u32) -> Vec<Vec<u8>> {
+    tc::class_messages(net_ns_id, link.ifindex, seq, pid).unwrap_or_default()
+}
+
 fn build_qdisc_messages(net_ns_id: u64, link: &LinkInfo, seq: u32, pid: u32) -> Vec<Vec<u8>> {
     if let Some((m, handle)) = crate::iface::mqprio(&link.name) {
         return alloc::vec![build_qdisc_msg(
@@ -1140,16 +1150,21 @@ fn builtin_loopback_ipv6() -> crate::ipv6::addrs::Ipv6IfAddr {
 fn enumerate_in(net_ns_id: u64) -> (Vec<LinkInfo>, Vec<AddrInfo>) {
     let mut links = Vec::new();
     let mut addrs = Vec::new();
+    let mut place = devices::Place::default();
+    let _ = devices::for_each(net_ns_id, &mut place, &NoSocket, |device| {
+        links.push(device.link());
+        addrs.append(&mut device.addrs());
+        Ok(())
+    });
+    (links, addrs)
+}
 
-    // A namespace made by `copy_net_ns` has its own `lo`
-    // (`loopback_net_init`): down and without an address until configured.
-    let own_loopback = if net_ns_id == 0 {
-        None
-    } else {
-        crate::iface::namespace_loopback(net_ns_id)
-    };
-    if let Some(lo) = own_loopback {
-        links.push(LinkInfo {
+/// The `lo` of `net_ns_id`. A namespace made by `copy_net_ns` has its own
+/// (`loopback_net_init`), down until configured. That of the initial namespace
+/// has ifindex 1, IFF_UP|IFF_LOOPBACK|IFF_RUNNING, ARPHRD_LOOPBACK, MTU 65536.
+fn loopback_link(net_ns_id: u64) -> LinkInfo {
+    if let Some(lo) = own_loopback(net_ns_id) {
+        return LinkInfo {
             ifindex: crate::iface::LOOPBACK_IFINDEX,
             flags: IFF_LOOPBACK | if lo.up { IFF_UP | IFF_RUNNING } else { 0 },
             arphrd: ARPHRD_LOOPBACK,
@@ -1165,27 +1180,10 @@ fn enumerate_in(net_ns_id: u64) -> (Vec<LinkInfo>, Vec<AddrInfo>) {
             kind: None,
             qdisc: "noqueue",
             nets: (net_ns_id, net_ns_id),
-        });
-        for (addr, prefix_len) in lo.ipv4 {
-            addrs.push(AddrInfo {
-                ifindex: crate::iface::LOOPBACK_IFINDEX,
-                prefix_len,
-                addr,
-                label: alloc::string::String::from(&*lo.ifname),
-            });
-        }
-    } else {
-        push_initial_loopback(net_ns_id, &mut links, &mut addrs);
+        };
     }
-    enumerate_devices_in(net_ns_id, &mut links, &mut addrs);
-    (links, addrs)
-}
-
-/// The initial namespace's `lo`: ifindex 1, IFF_UP|IFF_LOOPBACK|IFF_RUNNING,
-/// ARPHRD_LOOPBACK, MTU 65536, initially 127.0.0.1/8.
-fn push_initial_loopback(net_ns_id: u64, links: &mut Vec<LinkInfo>, addrs: &mut Vec<AddrInfo>) {
     let ifname = crate::iface::ifname_of("lo");
-    links.push(LinkInfo {
+    LinkInfo {
         ifindex: 1,
         flags: IFF_UP | IFF_LOOPBACK | IFF_RUNNING,
         arphrd: ARPHRD_LOOPBACK,
@@ -1203,122 +1201,125 @@ fn push_initial_loopback(net_ns_id: u64, links: &mut Vec<LinkInfo>, addrs: &mut 
         kind: None,
         qdisc: "noqueue",
         nets: (net_ns_id, net_ns_id),
-    });
-    for (addr, prefix_len) in ipv4_addrs_of("lo") {
-        addrs.push(AddrInfo {
-            ifindex: 1,
-            prefix_len,
-            addr,
-            label: alloc::string::String::from(&*ifname),
-        });
     }
 }
 
-/// Every device of `net_ns_id` except its `lo`, in registration order.
-fn enumerate_devices_in(net_ns_id: u64, links: &mut Vec<LinkInfo>, addrs: &mut Vec<AddrInfo>) {
-    // Legacy L3 interfaces first, each under the ifindex it registered with —
-    // the same number the IPv4 stack, SIOCGIFINDEX and sysfs report. A
-    // device moved into a namespace (`dev_change_net_namespace`) is listed
-    // there and nowhere else.
-    for nic in crate::iface::snapshot_all_in(net_ns_id)
-        .into_iter()
-        // `lo` is the ifindex-1 entry above; its legacy L3 registration must
-        // not appear a second time as an Ethernet device.
-        .filter(|nic| nic.name != "lo")
-    {
-        let ifindex = nic.ifindex;
-        links.push(LinkInfo {
-            ifindex,
-            flags: IFF_BROADCAST
-                | IFF_MULTICAST
-                | crate::bonding::dev_flags(&nic.name, nic.uid)
-                | if nic.link_up { IFF_UP } else { 0 }
-                | if nic.link_up && nic.carrier {
-                    IFF_RUNNING
-                } else {
-                    0
-                },
-            arphrd: nic.hatype(),
-            name: nic.name.clone(),
-            ifname: nic.ifname.clone(),
-            mac: nic.mac.to_vec(),
-            mtu: nic.mtu,
-            carrier: nic.carrier,
-            tx_queue_len: nic.tx_queue_len,
-            link_mode: nic.link_mode,
-            netdev_group: nic.netdev_group,
-            stats: Some(nic.stats.clone()),
-            kind: link_ops::ops_of(&nic.name).map(|ops| ops.kind),
-            qdisc: nic
-                .tx_backpressure()
-                .map_or("noqueue", crate::txq::root_qdisc_id),
-            nets: (net_ns_id, net_ns_id),
-        });
-        let configured = crate::iface::get_addrs(&nic.name);
-        for (address, prefix_len) in &configured {
-            if address.0 == [0, 0, 0, 0] {
-                continue;
-            }
-            addrs.push(AddrInfo {
-                ifindex,
-                prefix_len: *prefix_len,
-                addr: address.0,
-                label: alloc::string::String::from(&*nic.ifname),
-            });
-        }
-        // Preserve the boot-time primary address for legacy drivers that have
-        // not yet mirrored it into the multi-address registry.
-        if nic.ipv4 != [0, 0, 0, 0] && !configured.iter().any(|(address, _)| address.0 == nic.ipv4)
-        {
-            addrs.push(AddrInfo {
-                ifindex,
-                prefix_len: 24,
-                addr: nic.ipv4,
-                label: alloc::string::String::from(&*nic.ifname),
-            });
-        }
+/// The `lo` that `net_ns_id` has for itself; the initial namespace has none
+/// such.
+fn own_loopback(net_ns_id: u64) -> Option<crate::iface::NamespaceLoopback> {
+    if net_ns_id == 0 {
+        return None;
     }
+    crate::iface::namespace_loopback(net_ns_id)
+}
 
-    // Most hardware drivers register only in the capability-gated frame-ring
-    // registry. Include names not represented by the legacy L3 registry so
-    // every probed NIC is visible to the control plane exactly once. Physical
-    // NICs live in the root namespace; a child netns must not see them in its
-    // RTM_GETLINK dump (Linux: devices appear in exactly one netns). The
-    // frame-ring loopback is the synthetic `lo` above, not a second device.
-    let frame_ring_nics = if net_ns_id == 0 {
-        crate::registry().snapshots()
-    } else {
-        Vec::new()
+/// The IPv4 addresses of [`loopback_link`]: 127.0.0.1/8 at first in the initial
+/// namespace, none in another one.
+fn loopback_addrs(net_ns_id: u64) -> Vec<AddrInfo> {
+    let (ifname, addrs) = match own_loopback(net_ns_id) {
+        Some(lo) => (lo.ifname, lo.ipv4),
+        None => (crate::iface::ifname_of("lo"), ipv4_addrs_of("lo")),
     };
-    for nic in frame_ring_nics {
-        if nic.is_loopback || links.iter().any(|link| link.name == nic.name) {
-            continue;
-        }
-        // One that moved to another namespace is not here.
-        if crate::iface::lookup(&nic.name).is_some_and(|dev| dev.net_ns_id != net_ns_id) {
-            continue;
-        }
-        let ifindex = crate::iface::stable_ifindex(&nic.name);
-        links.push(LinkInfo {
-            ifindex,
-            flags: IFF_BROADCAST
-                | IFF_MULTICAST
-                | if nic.link_up { IFF_UP | IFF_RUNNING } else { 0 },
-            arphrd: ARPHRD_ETHER,
-            ifname: alloc::sync::Arc::from(nic.name.as_str()),
-            name: nic.name,
-            mac: nic.mac.to_vec(),
-            mtu: nic.mtu,
-            carrier: nic.link_up,
-            tx_queue_len: 1000,
-            link_mode: 0,
-            netdev_group: 0,
-            stats: None,
-            kind: None,
-            qdisc: "noqueue",
-            nets: (net_ns_id, net_ns_id),
-        });
+    let address = |(addr, prefix_len)| AddrInfo {
+        ifindex: crate::iface::LOOPBACK_IFINDEX,
+        prefix_len,
+        addr,
+        label: alloc::string::String::from(&*ifname),
+    };
+    addrs.into_iter().map(address).collect()
+}
+
+/// A registered device of `net_ns_id`, under the ifindex it registered with:
+/// the same number the IPv4 stack, SIOCGIFINDEX and sysfs report.
+fn link_of(net_ns_id: u64, nic: &crate::iface::NetIfaceSnapshot) -> LinkInfo {
+    LinkInfo {
+        ifindex: nic.ifindex,
+        flags: IFF_BROADCAST
+            | IFF_MULTICAST
+            | crate::bonding::dev_flags(&nic.name, nic.uid)
+            | if nic.link_up { IFF_UP } else { 0 }
+            | if nic.link_up && nic.carrier {
+                IFF_RUNNING
+            } else {
+                0
+            }
+            | if crate::ipvlan::is_noarp(&nic.name) {
+                IFF_NOARP
+            } else {
+                0
+            },
+        arphrd: nic.hatype(),
+        name: nic.name.clone(),
+        ifname: nic.ifname.clone(),
+        mac: nic.mac.to_vec(),
+        mtu: nic.mtu,
+        carrier: nic.carrier,
+        tx_queue_len: nic.tx_queue_len,
+        link_mode: nic.link_mode,
+        netdev_group: nic.netdev_group,
+        stats: Some(nic.stats.clone()),
+        kind: link_ops::ops_of(&nic.name).map(|ops| ops.kind),
+        qdisc: nic
+            .tx_backpressure()
+            .map_or("noqueue", crate::txq::root_qdisc_id),
+        nets: (net_ns_id, net_ns_id),
     }
+}
+
+/// The IPv4 addresses of a registered device.
+fn addrs_of(nic: &crate::iface::NetIfaceSnapshot) -> Vec<AddrInfo> {
+    let mut addrs = Vec::new();
+    let mut push = |addr: [u8; 4], prefix_len: u8| {
+        addrs.push(AddrInfo {
+            ifindex: nic.ifindex,
+            prefix_len,
+            addr,
+            label: alloc::string::String::from(&*nic.ifname),
+        });
+    };
+    let configured = crate::iface::get_addrs(&nic.name);
+    for (address, prefix_len) in &configured {
+        if address.0 != [0; 4] {
+            push(address.0, *prefix_len);
+        }
+    }
+    // Preserve the boot-time primary address for legacy drivers that have
+    // not yet mirrored it into the multi-address registry.
+    if nic.ipv4 != [0; 4] && !configured.iter().any(|(address, _)| address.0 == nic.ipv4) {
+        push(nic.ipv4, 24);
+    }
+    addrs
+}
+
+/// The devices that are in the capability-gated frame-ring registry only, where
+/// most hardware drivers register, so that every probed NIC is visible to the
+/// control plane exactly once. Physical NICs live in the initial namespace; one
+/// that moved is a registered device of another. The frame-ring loopback is the
+/// `lo` of that namespace, not a second device.
+fn ring_links(net_ns_id: u64) -> Vec<LinkInfo> {
+    if net_ns_id != 0 {
+        return Vec::new();
+    }
+    let mut nics = crate::registry().snapshots();
+    nics.retain(|nic| !nic.is_loopback && crate::iface::lookup(&nic.name).is_none());
+    let link = |nic: crate::InterfaceSnapshot| LinkInfo {
+        ifindex: crate::iface::stable_ifindex(&nic.name),
+        flags: IFF_BROADCAST | IFF_MULTICAST | if nic.link_up { IFF_UP | IFF_RUNNING } else { 0 },
+        arphrd: ARPHRD_ETHER,
+        ifname: alloc::sync::Arc::from(nic.name.as_str()),
+        name: nic.name,
+        mac: nic.mac.to_vec(),
+        mtu: nic.mtu,
+        carrier: nic.link_up,
+        tx_queue_len: 1000,
+        link_mode: 0,
+        netdev_group: 0,
+        stats: None,
+        kind: None,
+        qdisc: "noqueue",
+        nets: (net_ns_id, net_ns_id),
+    };
+    nics.into_iter().map(link).collect()
 }
 
 /// The links of `net_ns_id`, or of the namespace that a sender there asks about.
@@ -2516,11 +2517,15 @@ pub fn iface_name_for_index(ifindex: u32) -> Option<alloc::string::String> {
 /// The device of `net_ns_id` with `ifindex` (`__dev_get_by_index(net, ...)`), by
 /// the kernel's own name for it.
 pub fn iface_name_for_index_in(net_ns_id: u64, ifindex: u32) -> Option<alloc::string::String> {
-    enumerate_in(net_ns_id)
-        .0
-        .into_iter()
-        .find(|iface| iface.ifindex == ifindex)
-        .map(|iface| iface.name)
+    if ifindex == crate::iface::LOOPBACK_IFINDEX {
+        return Some("lo".into());
+    }
+    let device = crate::iface::by_index_in(net_ns_id, ifindex).map(|nic| nic.name);
+    device.or_else(|| {
+        let mut ring = ring_links(net_ns_id).into_iter();
+        ring.find(|link| link.ifindex == ifindex)
+            .map(|link| link.name)
+    })
 }
 
 /// The ifindex exposed by RTM_GETLINK of the device that the kernel calls `name`.
@@ -2530,11 +2535,7 @@ pub fn ifindex_for_name(name: &str) -> Option<u32> {
 
 /// The ifindex of `net_ns_id`'s device that the kernel calls `name`.
 pub fn ifindex_for_name_in(net_ns_id: u64, name: &str) -> Option<u32> {
-    enumerate_in(net_ns_id)
-        .0
-        .into_iter()
-        .find(|iface| iface.name == name)
-        .map(|iface| iface.ifindex)
+    devices::number_of(net_ns_id, name)
 }
 
 /// `net_ns_id`'s device that programs call `ifname` (`__dev_get_by_name(net,
@@ -2612,13 +2613,12 @@ fn change_own_loopback_link(
         if mtu > i32::MAX as u32 {
             return Err(EINVAL);
         }
-        crate::iface::change_namespace_loopback(net_ns_id, crate::iface::LoopbackChange::Mtu(mtu))
-            .ok_or(ENODEV)?;
+        crate::iface::change_namespace_loopback(net_ns_id, crate::iface::LoopbackChange::Mtu(mtu))?;
     }
     setlink_name("lo", net_ns_id, authority, rename)?;
     if change & IFF_UP != 0 {
         let up = crate::iface::LoopbackChange::Link(flags & IFF_UP != 0);
-        crate::iface::change_namespace_loopback(net_ns_id, up).ok_or(ENODEV)?;
+        crate::iface::change_namespace_loopback(net_ns_id, up)?;
     }
     Ok(())
 }
@@ -2652,7 +2652,7 @@ fn change_own_loopback_ipv6(
         if prefix_len > 128 {
             return Err((EINVAL, Some("ipv6: Invalid prefix length")));
         }
-        crate::ipv6::addrs::add_in(
+        return crate::ipv6::addrs::add_for_task_in(
             net_ns_id,
             crate::ipv6::addrs::Ipv6IfAddr {
                 iface: alloc::string::String::from("lo"),
@@ -2664,8 +2664,8 @@ fn change_own_loopback_ipv6(
                 valid_deadline_ns: u64::MAX,
                 temporary: false,
             },
-        );
-        return Ok(());
+        )
+        .map_err(|errno| (errno, None));
     }
     // `inet6_addr_del` matches prefix length and address. The built-in
     // `::1` belongs to the device's up state and is not deleted here.
@@ -3160,9 +3160,10 @@ impl MutationAuthority<'_> {
 }
 
 /// The most addresses, routes and rules together that a network namespace other
-/// than the initial one has. Linux has no number: it charges each to the memory
-/// cgroup of the task that adds it (`GFP_KERNEL_ACCOUNT`), which NARF does for
-/// user memory only.
+/// than the initial one has. Linux has no number, only the memory cgroup of the
+/// task that adds one, to which each is charged here too
+/// ([`crate::obj_memory`]). The number is for how long the lists of addresses and
+/// rules, which are looked through with interrupts off, can get.
 const MAX_CONFIGURED: usize = 65_536;
 
 /// Whether namespace `net_ns_id` may have one address, route or rule more
@@ -3315,6 +3316,7 @@ fn apply_mutation(
                     .filter(|ops| (ops.owns)(&iface_name))
                     .and_then(|ops| ops.changelink)
                     .ok_or(EOPNOTSUPP)?;
+                crate::ipvlan::may_change(&iface_name, authority.nets, authority.net_ns_id)?;
                 let _ = link_ops::take_extack();
                 changelink(&iface_name, Some(data)).inspect_err(|_| {
                     *msg = link_ops::take_extack();
@@ -3454,8 +3456,7 @@ fn apply_mutation(
                             net_ns_id,
                             crate::iface::LoopbackChange::AddIpv4(addr, prefix_len),
                         )
-                        .map(|_| ())
-                        .ok_or(ENODEV);
+                        .map(|_| ());
                     }
                     let admin = authority.for_iface(&iface_name)?;
                     let exists = ipv4_addrs_of(admin.iface_name())
@@ -3539,8 +3540,7 @@ fn apply_mutation(
                         net_ns_id,
                         crate::iface::LoopbackChange::DelIpv4(addr, prefix),
                     )
-                    .map(|_| ())
-                    .ok_or(ENODEV),
+                    .map(|_| ()),
                     (None, Some(admin)) => admin.del_ipv4(addr, prefix).map_err(admin_errno),
                     (None, None) => Err(ENODEV),
                 };
@@ -3978,6 +3978,12 @@ fn apply_mutation(
             done(&dev);
             Ok(())
         }
+        RTM_NEWNEIGH | RTM_DELNEIGH if request.get(NLMSG_HDRLEN) == Some(&dump::AF_BRIDGE) => {
+            if !authority.net_admin {
+                return Err(EPERM);
+            }
+            dump::fdb_apply(authority.net_ns_id, request, hdr.msg_type == RTM_NEWNEIGH)
+        }
         RTM_NEWNEIGH | RTM_DELNEIGH => {
             if request.len() < NLMSG_HDRLEN + 12 {
                 return Err(EINVAL);
@@ -4056,6 +4062,19 @@ fn apply_mutation(
             }
         }
         RTM_NEWRULE | RTM_DELRULE => rule::apply(request, &hdr, authority, msg, events),
+        // RTM_NEWADDRLABEL / RTM_DELADDRLABEL, RTM_NEWMDB / RTM_DELMDB.
+        72 | 73 => {
+            if !authority.net_admin {
+                return Err(EPERM);
+            }
+            dump::addrlabel_apply(authority.net_ns_id, request, hdr.msg_type == 72)
+        }
+        84 | 85 => {
+            if !authority.net_admin {
+                return Err(EPERM);
+            }
+            dump::mdb_apply(authority.net_ns_id, request, hdr.msg_type == 84)
+        }
         RTM_NEWQDISC | RTM_DELQDISC => apply_qdisc_mutation(request, hdr.msg_type, authority),
         RTM_DELLINK => rtnl_dellink(request, authority, msg, events),
         // `rtnetlink_rcv_msg` asks this before it looks for a handler, and there
@@ -4130,6 +4149,23 @@ pub fn build_replies_with_options_in(
     options: ReplyOptions<'_>,
 ) -> Result<Vec<Vec<u8>>, ()> {
     build_replies_and_notifications_in(net_ns_id, datagram, admin, options).map(|(r, _)| r)
+}
+
+/// The dump that `request` asks for, one whole message sent in namespace
+/// `net_ns_id`: the socket reads it as it has room (`netlink_dump_start`).
+/// `None` where [`build_replies_and_notifications_in`] has the answer.
+pub fn dump_of(
+    net_ns_id: u64,
+    request: &[u8],
+    options: ReplyOptions<'_>,
+) -> Option<alloc::boxed::Box<crate::netlink_dump::Dump>> {
+    let hdr = parse_hdr(request)?;
+    let request = request.get(..hdr.len as usize)?;
+    let asks = hdr.flags & NLM_F_REQUEST != 0 && hdr.flags & NLM_F_DUMP != 0;
+    if !asks || request.len() <= NLMSG_HDRLEN || !dump::is_dump_type(hdr.msg_type) {
+        return None;
+    }
+    dump::start(net_ns_id, request, options.strict_check, options.net_admin)
 }
 
 /// The unicast replies and the `(multicast group, message)` notifications
@@ -4668,6 +4704,8 @@ fn request_notification(net_ns_id: u64, request: &[u8], hdr: &NlMsgHdr) -> Optio
 
 #[path = "netlink_route/bridge.rs"]
 pub(crate) mod bridge;
+#[path = "netlink_route/devices.rs"]
+mod devices;
 #[path = "netlink_route/dump.rs"]
 mod dump;
 mod getroute6;
@@ -4687,6 +4725,8 @@ mod tc;
 #[path = "netlink_route/tests.rs"]
 mod tests;
 
+#[cfg(any(test, feature = "kernel-test"))]
+mod dump_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod multipath_tests;
 #[cfg(any(test, feature = "kernel-test"))]

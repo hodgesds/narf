@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/ethernet/intel/ixgbe/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Intel 82599/X540 10GbE NIC — dual-build (built-in or loadable `.ko`).
 //!
@@ -19,8 +20,17 @@
 
 use narf_driver_macros::narf_driver;
 
-#[cfg(feature = "builtin")]
 extern crate alloc;
+
+// The module build's `#[global_allocator]` is `narf-module-rt`'s
+// `heap::KernelHeap` over the ambient `narf_kmalloc`/`narf_kfree`
+// KABI exports (the aqc1xx pattern), so `alloc` works in the `.ko`
+// exactly as built in — notably `link::run_sync`'s boxed future,
+// which keeps the reset/link state machine off the caller's stack
+// in both builds. Nothing else in the module build names the rt
+// crate yet, so anchor the dependency explicitly.
+#[cfg(feature = "module")]
+use narf_module_rt as _;
 
 #[cfg(feature = "builtin")]
 pub use narf_drivers_net_core::*;

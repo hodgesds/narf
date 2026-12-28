@@ -6,19 +6,22 @@
 //!
 //! Every synchronous entry into a module — `init`, `exit`, and each
 //! call-gate callback — runs through [`run_module_code`] inside the
-//! module's domain scope. On x86_64 the entry is wrapped in the
-//! recoverable trampoline in `narf_arch::x86_64::domain_fault`: a
-//! domain-enforcement fault (PKS `PF_PK`, or a PCID private/confined
-//! slot refusal) whose RIP is inside the module image resumes at the
-//! trampoline instead of panicking, and the caller quarantines the
-//! module. Everything else — a fault in kernel ABI code, a null
-//! dereference, a write to sealed text — keeps the panic surface.
-//!
-//! On aarch64 there is no trampoline yet: an MTE tag fault inside a
-//! module still reaches the panic surface. That is the S2 remainder,
-//! stated here rather than papered over with a no-op that reads as
-//! containment. The entry points below are arch-neutral so the
-//! aarch64 trampoline lands behind this seam without call-site churn.
+//! module's domain scope. The entry is wrapped in the recoverable
+//! trampoline for the running architecture
+//! (`narf_arch::x86_64::domain_fault` /
+//! `narf_arch::aarch64::domain_fault`): a domain-enforcement fault —
+//! PKS `PF_PK` or a PCID private/confined slot refusal on x86_64, a
+//! synchronous MTE tag-check fault on aarch64 — whose instruction
+//! pointer is inside the module image resumes at the trampoline
+//! instead of panicking, and the caller quarantines the module
+//! (terminal until reboot; the call gate reports `-EIO` and refuses
+//! every later entry). Everything else keeps the panic surface: a
+//! fault in kernel ABI code, a null dereference, a write to sealed
+//! text, a builtin (no entry is armed for builtin code), BPF (its
+//! own extable surface, no quarantine owner), and any fault where
+//! no enforcer is live — on aarch64 without MTE there is no tag
+//! check to fault against, so the entry runs unguarded rather than
+//! pretending at containment.
 
 use crate::loader::Module;
 
@@ -32,7 +35,7 @@ pub struct ContainedFault {
 }
 
 /// Image range `[lo, hi)` for `module`, or `(0, 0)` once released.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn image_range(module: &Module) -> (u64, u64) {
     match module.image.lock().as_ref() {
         Some(image) => (image.base, image.base + (image.pages as u64) * 4096),
@@ -44,11 +47,11 @@ fn image_range(module: &Module) -> (u64, u64) {
 /// the domain scope and the lifecycle transition; this only provides
 /// the recoverable trampoline and reports a contained fault.
 ///
-/// Captures of `call` must be abandonment-safe (see
-/// `narf_arch::x86_64::domain_fault`): on the fault path they are
-/// leaked, never dropped.
+/// Captures of `call` must be abandonment-safe (see the arch
+/// `domain_fault` modules): on the fault path they are leaked,
+/// never dropped.
 pub fn run_module_code<T>(module: &Module, call: impl FnOnce() -> T) -> Result<T, ContainedFault> {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
         let (lo, hi) = image_range(module);
         // With the id of another task, from a CPU the timer moved this one off
@@ -57,13 +60,24 @@ pub fn run_module_code<T>(module: &Module, call: impl FnOnce() -> T) -> Result<T
             let _stay = narf_scheduler::stackful::preempt_disable();
             narf_scheduler::current_task_id().raw()
         };
-        narf_arch::x86_64::domain_fault::run_guarded(owner, module.domain.raw(), lo, hi, call)
-            .map_err(|fault| ContainedFault {
-                addr: fault.addr,
-                rip: fault.rip,
-            })
+        #[cfg(target_arch = "x86_64")]
+        {
+            narf_arch::x86_64::domain_fault::run_guarded(owner, module.domain.raw(), lo, hi, call)
+                .map_err(|fault| ContainedFault {
+                    addr: fault.addr,
+                    rip: fault.rip,
+                })
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            narf_arch::aarch64::domain_fault::run_guarded(owner, module.domain.raw(), lo, hi, call)
+                .map_err(|fault| ContainedFault {
+                    addr: fault.addr,
+                    rip: fault.pc,
+                })
+        }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = module;
         Ok(call())

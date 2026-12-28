@@ -1893,10 +1893,20 @@ pub(crate) fn start_recovery_task() {
     }
     match wakeup_vector() {
         Some(vector) => {
-            narf_interrupts::irq_thread::spawn_irq_thread(vector, recovery_task());
+            // DRIVER_3 (input): recovery is port I/O to this AUX
+            // channel plus decoder scalars, in task context.
+            narf_interrupts::irq_thread::spawn_irq_thread_in_domain(
+                vector,
+                recovery_task(),
+                narf_lib::id::DomainId::DRIVER_3,
+            );
         }
         None => {
-            narf_scheduler::spawn_on_boot_cpu(recovery_task());
+            narf_scheduler::spawn_with_spec_in_domain(
+                recovery_task(),
+                narf_scheduler::TaskSpec::boot_cpu(),
+                narf_lib::id::DomainId::DRIVER_3,
+            );
         }
     }
 }

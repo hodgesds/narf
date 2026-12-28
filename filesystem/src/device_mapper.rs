@@ -17,10 +17,10 @@
 //! the boot-unlocked root becomes an ordinary active mapping (`dm-N`, the
 //! name and DM UUID cryptsetup would give it), so the installed system's
 //! cryptsetup sees the volume as already active and udev names it.
+use crate::tcb_map::TcbMap;
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture};
 use alloc::{
     boxed::Box,
-    collections::BTreeMap,
     format,
     string::{String, ToString},
     sync::Arc,
@@ -33,6 +33,7 @@ use narf_block::{
     encrypted::EncryptedBlockDevice,
     registry::{BlockDeviceSync, BlockIoError},
 };
+use narf_lib::tcb_arena::TcbVec;
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 
 mod control;
@@ -70,16 +71,16 @@ pub const BOOT_ACTIVATION_COOKIE: u32 =
 // Serialize mutations across user copies and block/sysfs publication without
 // holding an IRQ-masking lock across allocation, callbacks, or backing I/O.
 static CONTROL: Mutex<()> = Mutex::new(());
-static DEVICES: IrqSafeSpinLock<Vec<Arc<Mapping>>> = IrqSafeSpinLock::new(Vec::new());
+static DEVICES: IrqSafeSpinLock<TcbVec<Arc<Mapping>>> = IrqSafeSpinLock::new(TcbVec::new());
 /// `dm-<minor>` for every minor ever used.
-static NAMES: IrqSafeSpinLock<BTreeMap<u32, &'static str>> = IrqSafeSpinLock::new(BTreeMap::new());
+static NAMES: IrqSafeSpinLock<TcbMap<u32, &'static str>> = IrqSafeSpinLock::new(TcbMap::new());
 /// Registry name of the mapping [`activate_boot_root`] published, while listed.
 static BOOT_ROOT: IrqSafeSpinLock<Option<&'static str>> = IrqSafeSpinLock::new(None);
 /// Symlinks udev created in `/dev/mapper` (its `mapper/$env{DM_NAME}` link,
 /// written as a temporary name renamed into place). They shadow the
 /// synthesized link of the same name and are dropped with their mapping.
 static MAPPER_LINKS: IrqSafeSpinLock<crate::devfs::DynamicMap> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+    IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new());
 
 struct Metadata {
     name: String,
@@ -258,8 +259,7 @@ fn publish(
     };
     let registry_name = *NAMES
         .lock()
-        .entry(minor)
-        .or_insert_with(|| Box::leak(format!("dm-{minor}").into_boxed_str()));
+        .get_or_insert_with(minor, || Box::leak(format!("dm-{minor}").into_boxed_str()));
     if narf_block::find_block_device(registry_name).is_some() {
         return Err(FsError::AlreadyExists);
     }

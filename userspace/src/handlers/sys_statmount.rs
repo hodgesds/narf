@@ -360,7 +360,13 @@ pub(crate) fn sys_listmount(ctx: &mut dyn TrapContext) {
     // The cursor: `mnt_find_id_at(ns, last_mnt_id + 1)` forwards,
     // `mnt_find_id_at_reverse(ns, last_mnt_id - 1)` backwards.
     if last_mnt_id != 0 {
-        ids.retain(|&id| if reverse { id < last_mnt_id } else { id > last_mnt_id });
+        ids.retain(|&id| {
+            if reverse {
+                id < last_mnt_id
+            } else {
+                id > last_mnt_id
+            }
+        });
     }
     ids.truncate(nr as usize);
     let mut bytes = alloc::vec::Vec::with_capacity(ids.len() * 8);

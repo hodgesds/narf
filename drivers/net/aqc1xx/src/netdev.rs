@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! The network-device surface — Linux `atlantic/aq_main.c` (the
 //! `ndo_*` ops) over NARF's `narf_net` interface registry.
@@ -30,7 +31,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
-use narf_driver_runtime::{alloc_coherent, DomainId, Lock as IrqSafeSpinLock};
+use narf_driver_runtime::{DomainId, Lock as IrqSafeSpinLock};
 use narf_ipc::{channel, Consumer, Producer};
 use narf_lib::sync::OnceLock;
 use narf_net::txq::{TxQueue, TxQueueGeometry, TxRefusal};
@@ -776,12 +777,19 @@ fn aq_ndev_xmit(nic: &AqNic, skb: AqSkb<'_>, meta: &TxMeta, queue: Option<u16>) 
 #[allow(clippy::result_large_err)]
 fn aq_ndev_xmit_skb<'a>(
     nic: &AqNic,
-    skb: AqSkb<'a>,
+    mut skb: AqSkb<'a>,
     meta: &TxMeta,
     queue: Option<u16>,
 ) -> Result<(), (NicError, Option<AqSkb<'a>>)> {
     if !nic.ndev.tx_enabled.load(Ordering::Acquire) || !netif_device_present(nic) {
         return Err((NicError::TxRingFull, Some(skb)));
+    }
+    #[cfg(feature = "builtin")]
+    if let AqSkb::Owned(frame) = &mut skb {
+        let dma = crate::ring::ring_dev(&nic.lock().hw.cfg).clone();
+        if frame.prepare_dma(&dma).is_err() {
+            return Err((NicError::NoMemory, Some(skb)));
+        }
     }
     if nic.flags_test(AQ_NIC_PTP_DPATH_UP) && is_ptp_frame(skb.bytes()) {
         return crate::ptp::aq_ptp_xmit_skb(&mut nic.lock(), skb);
@@ -1382,7 +1390,10 @@ pub fn aq_ndev_try_xmit_copy(
             Frame::with_offset_on_queue(buf, 0, bytes.len() as u32, q)
         }
         None => {
-            let Ok(mut buf) = alloc_coherent(bytes.len(), DomainId::DRIVER_0) else {
+            let dma = crate::ring::ring_dev(&nic.lock().hw.cfg).clone();
+            let Ok(mut buf) =
+                crate::os::narf_io::dma_alloc_coherent(&dma, bytes.len(), DomainId::DRIVER_0)
+            else {
                 return Err(TxRefusal::Busy);
             };
             buf.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
@@ -1413,7 +1424,10 @@ fn aq_ndev_real_tx_queues(nic: &AqNic) -> u32 {
 /// when a consumer took that (`own`), else on the aggregate ring.
 fn aq_ndev_rx_mirror(nic: &AqNic, bytes: &[u8], meta: narf_net::RxMeta, queue: u16) {
     let own = nic.ndev.attached_queue_ring(queue);
-    let Ok(dma_buf) = alloc_coherent(bytes.len().max(1), DomainId::DRIVER_0) else {
+    let dma = crate::ring::ring_dev(&nic.lock().hw.cfg).clone();
+    let Ok(dma_buf) =
+        crate::os::narf_io::dma_alloc_coherent(&dma, bytes.len().max(1), DomainId::DRIVER_0)
+    else {
         return;
     };
     let mut frame = Frame::with_offset_on_queue(dma_buf, 0, bytes.len() as u32, queue);
@@ -1789,6 +1803,10 @@ impl narf_net::txq::TxBackpressure for AqNetIf {
 }
 
 impl narf_net::iface::DeviceControl for AqNetIf {
+    fn unicast_filter(&self) -> bool {
+        true
+    }
+
     /// `ndo_set_mac_address` + `ndo_change_mtu` + `ndo_set_rx_mode`.
     fn configure(&self, config: &narf_net::iface::DeviceConfig) -> Result<(), i32> {
         let (mac, mtu) = {

@@ -36,7 +36,7 @@
 use crate::amdgpu_ih_navi22::{source, Handle, Iv, Source, Subscription};
 use crate::amdgpu_smu_navi22::{self as smu, Limits};
 use core::sync::atomic::{AtomicU64, Ordering};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// How long the thermal power-off gives the orderly path before the kernel
 /// power-off is forced (Linux `hw_protection_shutdown(..., ms_until_forced)`).
@@ -116,7 +116,7 @@ pub struct Status {
     pub last_error: Option<smu::Error>,
     pub shutdown: Option<Shutdown>,
 }
-static STATUS: IrqSafeSpinLock<Status> = IrqSafeSpinLock::new(Status {
+static STATUS: SharedRegistryLock<Status> = SharedRegistryLock::new(Status {
     armed: None,
     over_temperature: 0,
     under_temperature: 0,

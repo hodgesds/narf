@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! PCM leases with real DMA ownership, backpressure and bounded STOP/drain.
 use super::*;
@@ -89,7 +90,7 @@ impl Stream {
             return Err(SoundError::InvalidParams);
         }
         self.stop(dev)?;
-        let mut ring = Ring::new_masked(params, dev.dma_mask())?;
+        let mut ring = Ring::new_for(&dev.dma, params, dev.dma_mask())?;
         ring.noncoherent = dev.noncoherent;
         // SAFETY: Controller owns this live BAR; fixed register offsets are inside the validated window.
         if unsafe { dev.bar0.read16(REG_GCAP) } & 1 == 0

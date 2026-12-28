@@ -393,7 +393,7 @@ fn qemu_args(kernel: &Path, image: &Path, append: &str, kvm: bool) -> Vec<String
 
 fn guest_cmdline(args: &Args, seed: u64) -> String {
     format!(
-        "narf.disks=root-rw root=UUID={IMAGE_UUID} rootflags=subvol=/@ \
+        "iommu=pt narf.disks=root-rw root=UUID={IMAGE_UUID} rootflags=subvol=/@ \
          narf.rootrw_interop=cycles narf.btrfs_cycles={} narf.btrfs_cycles_seed={seed} \
          narf.btrfs_cycles_ops={} narf.btrfs_cycles_live_kib={} narf.btrfs_cycles_big_kib={}",
         args.cycles, args.ops, args.live_kib, args.big_kib

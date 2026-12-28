@@ -90,12 +90,10 @@
 //! [`TxQueue::is_stopped`] (`netif_tx_queue_stopped`). The qdisc bulks
 //! frames up to what BQL allows (`qdisc_avail_bulklimit`).
 
-use alloc::boxed::Box;
-use alloc::collections::VecDeque;
-use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use narf_lib::tcb_arena::{TcbBox, TcbDeque, TcbString, TcbVec};
 
 use narf_lib::percpu::MAX_CPUS;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -363,32 +361,37 @@ pub(crate) fn psched_mtu(dev: &crate::iface::NetIfaceSnapshot) -> u32 {
 #[derive(Clone, Debug)]
 struct QdiscDev {
     net_ns_id: u64,
-    name: String,
+    name: TcbString,
     queue: u16,
 }
 
 #[derive(Debug, Default)]
 struct QdiscState {
     /// `q->gso_skb`: frames the driver refused, sent first.
-    requeued: VecDeque<QdiscSkb>,
-    bands: [VecDeque<QdiscSkb>; PFIFO_FAST_BANDS],
+    requeued: TcbDeque<QdiscSkb>,
+    bands: [TcbDeque<QdiscSkb>; PFIFO_FAST_BANDS],
     /// The `fq_codel` instance, allocated only while that qdisc is
     /// grafted (`fq_codel_init`'s flow table).
-    fq: Option<Box<crate::fq_codel::FqCodelQueue<QdiscSkb>>>,
+    fq: Option<TcbBox<crate::fq_codel::FqCodelQueue<QdiscSkb>>>,
     /// The `fq` pacing instance, allocated only while grafted
     /// (`fq_init`'s flow table).
-    fq_pacing: Option<Box<crate::fq::FqQueue<QdiscSkb>>>,
+    fq_pacing: Option<TcbBox<crate::fq::FqQueue<QdiscSkb>>>,
     dev: Option<QdiscDev>,
 }
 
 impl QdiscState {
     fn band_dequeue(&mut self) -> Option<QdiscSkb> {
-        self.bands.iter_mut().find_map(VecDeque::pop_front)
+        self.bands.iter_mut().find_map(TcbDeque::pop_front)
     }
     fn take_all(&mut self) -> Vec<QdiscSkb> {
-        let mut out: Vec<QdiscSkb> = self.requeued.drain(..).collect();
+        let mut out: Vec<QdiscSkb> = Vec::new();
+        while let Some(skb) = self.requeued.pop_front() {
+            out.push(skb);
+        }
         for band in &mut self.bands {
-            out.extend(band.drain(..));
+            while let Some(skb) = band.pop_front() {
+                out.push(skb);
+            }
         }
         if let Some(fq) = &mut self.fq {
             out.extend(fq.take_all());
@@ -403,9 +406,9 @@ impl QdiscState {
 #[derive(Debug, Default)]
 struct WakeLists {
     /// Connections refused by a stopped queue.
-    waiters: Vec<u32>,
+    waiters: TcbVec<u32>,
     /// Throttled connections whose bytes have completed.
-    tsq: Vec<u32>,
+    tsq: TcbVec<u32>,
 }
 
 /// Per-queue transmit state shared by a driver and the stack: Linux
@@ -500,6 +503,9 @@ impl TxQueue {
             .max_frame_descs
             .saturating_mul(2)
             .clamp(stop_thrs, usable);
+        // A queue registered from a module/driver domain is locked
+        // from syscall and DRIVER_0 TX alike; its lists/qdisc state
+        // live in TCB-arena containers.
         Arc::new_cyclic(|me| Self {
             geometry,
             stop_thrs,
@@ -751,7 +757,7 @@ impl TxQueue {
             // Waiters stay put if the queue stopped again; the next wake
             // sets `wake_pending` and takes them.
             let waiters = if self.xmit_stopped() {
-                Vec::new()
+                narf_lib::tcb_arena::TcbVec::new()
             } else {
                 core::mem::take(&mut lists.waiters)
             };
@@ -814,14 +820,13 @@ impl TxQueue {
     }
 
     fn note_dev(state: &mut QdiscState, dev: &crate::iface::NetIfaceSnapshot, queue: u16) {
-        let stale = state
-            .dev
-            .as_ref()
-            .is_none_or(|d| d.queue != queue || d.net_ns_id != dev.net_ns_id || d.name != dev.name);
+        let stale = state.dev.as_ref().is_none_or(|d| {
+            d.queue != queue || d.net_ns_id != dev.net_ns_id || d.name.as_str() != dev.name.as_str()
+        });
         if stale {
             state.dev = Some(QdiscDev {
                 net_ns_id: dev.net_ns_id,
-                name: dev.name.clone(),
+                name: TcbString::copy_from_str(&dev.name),
                 queue,
             });
         }
@@ -1143,7 +1148,7 @@ impl TxQueue {
                 .as_mut()
                 .map(|fq| fq.take_all())
                 .unwrap_or_default();
-            state.fq = Some(Box::new(crate::fq_codel::FqCodelQueue::new(params)));
+            state.fq = Some(TcbBox::new(crate::fq_codel::FqCodelQueue::new(params)));
             stale
         };
         if !stale.is_empty() {
@@ -1177,7 +1182,7 @@ impl TxQueue {
                 .as_mut()
                 .map(|fq| fq.take_all())
                 .unwrap_or_default();
-            state.fq_pacing = Some(Box::new(crate::fq::FqQueue::new(params)));
+            state.fq_pacing = Some(TcbBox::new(crate::fq::FqQueue::new(params)));
             stale
         };
         if !stale.is_empty() {
@@ -1306,7 +1311,7 @@ impl TxQueue {
     /// [`Self::qdisc_requeue`] for what is left of a dequeued list: the
     /// frames go back at the head in their order ("appending them would let
     /// the ones still parked overtake them").
-    fn qdisc_requeue_list(&self, mut list: VecDeque<QdiscSkb>) {
+    fn qdisc_requeue_list(&self, mut list: TcbDeque<QdiscSkb>) {
         let n = list.len();
         if n != 0 {
             let bytes: u64 = list.iter().map(|s| u64::from(s.pkt_len)).sum();
@@ -1450,7 +1455,9 @@ impl TxQueue {
         };
         let looked_up;
         let snap = match held {
-            Some(s) if s.net_ns_id == dev.net_ns_id && s.name == dev.name => Some(s),
+            Some(s) if s.net_ns_id == dev.net_ns_id && s.name.as_str() == dev.name.as_str() => {
+                Some(s)
+            }
             _ => {
                 looked_up = crate::iface::lookup_in(dev.net_ns_id, &dev.name);
                 looked_up.as_ref()
@@ -1506,7 +1513,7 @@ impl TxQueue {
         &self,
         packets: &mut u32,
         budget: i64,
-    ) -> Option<(QdiscSkb, VecDeque<QdiscSkb>)> {
+    ) -> Option<(QdiscSkb, TcbDeque<QdiscSkb>)> {
         *packets = 1;
         let mut state = self.qdisc.lock();
         if !state.requeued.is_empty() {
@@ -1520,7 +1527,7 @@ impl TxQueue {
             self.qlen.fetch_sub(1, Ordering::SeqCst);
             self.backlog
                 .fetch_sub(u64::from(skb.pkt_len), Ordering::Relaxed);
-            return Some((skb, VecDeque::new()));
+            return Some((skb, TcbDeque::new()));
         }
         if self.xmit_stopped() {
             drop(state);
@@ -1528,7 +1535,7 @@ impl TxQueue {
             return None;
         }
         let first = self.qdisc_dequeue_one(&mut state)?;
-        let mut rest = VecDeque::new();
+        let mut rest = TcbDeque::new();
         let mut bytelimit = i64::from(self.qdisc_avail_bulklimit()) - i64::from(first.frame.len());
         let mut cnt = 0i64;
         while bytelimit > 0 {
@@ -1641,7 +1648,7 @@ impl TxQueue {
         driver: &dyn TxBackpressure,
         queue: u16,
         first: QdiscSkb,
-        mut rest: VecDeque<QdiscSkb>,
+        mut rest: TcbDeque<QdiscSkb>,
     ) -> bool {
         if self.xmit_stopped() {
             self.qdisc_maybe_clear_missed();
@@ -1750,13 +1757,13 @@ pub fn set_dev_weight(weight: Option<u32>, rx_bias: Option<u32>, tx_bias: Option
 /// on that CPU's high-priority workqueue pool. Raising is one queued work
 /// (`raise_softirq_irqoff`); running it takes the whole list.
 struct OutputQueue {
-    list: IrqSafeSpinLock<Vec<Arc<TxQueue>>>,
+    list: IrqSafeSpinLock<TcbVec<Arc<TxQueue>>>,
     work: WorkStruct,
 }
 
 static OUTPUT_QUEUES: [OutputQueue; MAX_CPUS] = [const {
     OutputQueue {
-        list: IrqSafeSpinLock::new(Vec::new()),
+        list: IrqSafeSpinLock::new(TcbVec::new()),
         // Built-in domain scoping (#4011 S4, census in
         // `docs/BUILTIN_DOMAIN_SCOPING.md`): `net_tx_action` runs in
         // DRIVER_0 ("net"). Audit: the path is qdisc dequeue (FRAME
@@ -1926,7 +1933,16 @@ struct RootEntry {
     root: RootQdisc,
 }
 
-static ROOTS: IrqSafeSpinLock<Vec<RootEntry>> = IrqSafeSpinLock::new(Vec::new());
+/// Root-qdisc records, one per transmit contract. Fixed storage,
+/// never a heap buffer: `set_root_qdisc` runs on the `tc` /
+/// link-watch path and `root_qdisc` on the DRIVER_0 TX action, so
+/// a buffer first grown by either side would sit in that domain's
+/// keyed slab for the other to fault on (the shared-allocation
+/// sweep). Past the cap the record is dropped and the device
+/// reads as its default root, as an unrecorded device does.
+pub const MAX_ROOT_QDISCS: usize = 256;
+static ROOTS: IrqSafeSpinLock<[Option<RootEntry>; MAX_ROOT_QDISCS]> =
+    IrqSafeSpinLock::new([const { None }; MAX_ROOT_QDISCS]);
 
 /// `dev->qdisc` of the device `driver` serves. `attach_default_qdiscs`
 /// gives a multi-queue device `mq` (handle 0) and a single-queue one its
@@ -1935,6 +1951,7 @@ pub fn root_qdisc(driver: &Arc<dyn TxBackpressure>) -> RootQdisc {
     ROOTS
         .lock()
         .iter()
+        .flatten()
         .find(|e| core::ptr::addr_eq(e.driver.as_ptr(), Arc::as_ptr(driver)))
         .map(|e| e.root)
         .unwrap_or(if driver.tx_queue_count() > 1 {
@@ -1948,16 +1965,22 @@ pub fn root_qdisc(driver: &Arc<dyn TxBackpressure>) -> RootQdisc {
 /// went away are dropped.
 pub(crate) fn set_root_qdisc(driver: &Arc<dyn TxBackpressure>, root: RootQdisc) {
     let mut roots = ROOTS.lock();
-    roots.retain(|e| e.driver.strong_count() != 0);
-    match roots
+    for slot in roots.iter_mut() {
+        if slot.as_ref().is_some_and(|e| e.driver.strong_count() == 0) {
+            *slot = None;
+        }
+    }
+    if let Some(e) = roots
         .iter_mut()
+        .flatten()
         .find(|e| core::ptr::addr_eq(e.driver.as_ptr(), Arc::as_ptr(driver)))
     {
-        Some(e) => e.root = root,
-        None => roots.push(RootEntry {
+        e.root = root;
+    } else if let Some(slot) = roots.iter_mut().find(|slot| slot.is_none()) {
+        *slot = Some(RootEntry {
             driver: Arc::downgrade(driver),
             root,
-        }),
+        });
     }
 }
 
@@ -2177,9 +2200,18 @@ pub mod stats {
 /// pool's cap.
 pub const TX_POOL_GROW_STEP: usize = 8;
 
-/// Pools waiting to grow, and the work that grows them.
-static POOL_GROW: IrqSafeSpinLock<Vec<Arc<narf_io::pool::DmaPool>>> =
-    IrqSafeSpinLock::new(Vec::new());
+/// Pools waiting to grow, and the work that grows them. Fixed
+/// storage, never a heap buffer: `tx_pool_grow` is called from
+/// whichever domain found the pool dry and the grow work runs in
+/// DRIVER_0, so a buffer grown by the caller would sit in its
+/// keyed slab for the work to fault on — and the work's
+/// `mem::take` would hand the next caller an empty buffer to grow
+/// in DRIVER_0 for a syscall caller to fault on (the
+/// shared-allocation sweep). Past the cap a pool simply does not
+/// grow this round; the next dry frame re-queues it.
+pub const MAX_POOL_GROW: usize = 256;
+static POOL_GROW: IrqSafeSpinLock<[Option<Arc<narf_io::pool::DmaPool>>; MAX_POOL_GROW]> =
+    IrqSafeSpinLock::new([const { None }; MAX_POOL_GROW]);
 // Built-in domain scoping (#4011 S4): pool growth runs in DRIVER_0
 // ("net") with the TX action it feeds. Audit: `prefill` allocates
 // coherent DMA buffers in each pool's own declared domain and parks
@@ -2201,10 +2233,13 @@ static POOL_GROW_WORK: WorkStruct = WorkStruct::new_in_domain(
 pub fn tx_pool_grow(pool: &Arc<narf_io::pool::DmaPool>) {
     {
         let mut list = POOL_GROW.lock();
-        if list.iter().any(|p| Arc::ptr_eq(p, pool)) {
+        if list.iter().flatten().any(|p| Arc::ptr_eq(p, pool)) {
             return;
         }
-        list.push(pool.clone());
+        match list.iter_mut().find(|slot| slot.is_none()) {
+            Some(slot) => *slot = Some(pool.clone()),
+            None => return,
+        }
     }
     if TX_ACTION_INLINE_FOR_TEST.load(Ordering::Acquire) {
         return;
@@ -2219,9 +2254,9 @@ fn tx_pool_grow_work(_: WorkRef) {
 
 /// Grow every pool waiting; the buffers added.
 pub fn tx_pool_grow_run() -> usize {
-    let pools = core::mem::take(&mut *POOL_GROW.lock());
+    let pools = core::mem::replace(&mut *POOL_GROW.lock(), [const { None }; MAX_POOL_GROW]);
     let mut added = 0;
-    for pool in pools {
+    for pool in pools.into_iter().flatten() {
         let n = pool.prefill(TX_POOL_GROW_STEP);
         stats::POOL_GROWN.fetch_add(n as u64, Ordering::Relaxed);
         added += n;

@@ -3,6 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 use super::*;
+use alloc::vec::Vec;
 use core::sync::atomic::AtomicU32;
 use narf_bus::{BusAddr, BusKind, DeviceId};
 use narf_kernel_test::{kernel_test_in, kt_assert_eq, TestResult};

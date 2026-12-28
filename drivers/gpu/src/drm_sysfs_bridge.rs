@@ -72,8 +72,9 @@ const DRM_MAJOR: u32 = 226;
 
 /// Each card's primary minor (`dev->primary->kdev`), the kobject a
 /// connector property event is sent on.
-static CARD_NODES: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<(u32, Arc<Kobject>)>> =
-    narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+static CARD_NODES: narf_lib::sync::IrqSafeSpinLock<
+    narf_lib::tcb_arena::TcbVec<(u32, Arc<Kobject>)>,
+> = narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 fn remember_card_node(idx: u32, kobj: &Arc<Kobject>) {
     let mut nodes = CARD_NODES.lock();
@@ -703,8 +704,9 @@ fn populate_card_node(
 
 /// The DRM directory a platform card's minor was created in, so an unplug
 /// can take the minor out of the tree again.
-static PLATFORM_MINORS: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<(u32, Arc<Kobject>)>> =
-    narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+static PLATFORM_MINORS: narf_lib::sync::IrqSafeSpinLock<
+    narf_lib::tcb_arena::TcbVec<(u32, Arc<Kobject>)>,
+> = narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// `n` parent steps, as a relative-path prefix.
 fn up(n: usize) -> String {

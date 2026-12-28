@@ -443,11 +443,13 @@ A group message or a reply of the kernel that does not fit is lost, and the
 socket's next receive reports `ENOBUFS`, once until everything queued before
 was read, unless `NETLINK_NO_ENOBUFS` is set. The messages of one datagram are
 handled one after the other, up to the first with an invalid `nlmsg_len`. A dump
-is made at once, charged to the memory cgroup of the task that asks for it, and
-queued as the socket is read, or for `NETLINK_NETFILTER` made part by part as it
-is read: it goes on while half of `SO_RCVBUF` is free, to its end, and until
-then another request for a dump is `EBUSY`. A dump whose
-first message finds no room is answered with `ENOBUFS` and goes on later in the
+of any family is made as it is read (`narf_net::netlink_dump`): the first datagram
+with the request, if anything of `SO_RCVBUF` is free, and one more after each
+receive that leaves half of it free, so that no more of a dump waits than that and
+one datagram. A datagram holds as many messages as fit in 3776 bytes or, up to
+32448, in the largest buffer that the socket was read with. Until its end another
+request for a dump is `EBUSY`, and it ends with the socket. A dump whose
+first datagram finds no room is answered with `ENOBUFS` and goes on later in the
 same way. A dump ends with `NLMSG_DONE` and is not acknowledged as well. A
 datagram over `SO_SNDBUF - 32` is `EMSGSIZE`.
 Other tasks, including UID 0, acquire none. The caller remains responsible
@@ -806,8 +808,8 @@ changing it, chdir(2), chroot(2) and access(2) ask with FUSE_ACCESS, and a
 daemon without that request allows everything. access(2) of a file takes both,
 the mode and FUSE_ACCESS, which carries the caller's real ids but for
 `AT_EACCESS`. chmod and chown are the daemon's to allow too: FUSE_SETATTR goes
-out without an owner check (`ATTR_FORCE`), and mkdir(2) hands FUSE_MKDIR the
-mode and the umask. `user.*` xattrs are always checked by the mode. With
+out without an owner check (`ATTR_FORCE`), and what is made has the mode less the
+umask, which the daemon sees beside it. `user.*` xattrs are always checked by the mode. With
 `default_permissions` the VFS goes by the owner and mode for directories as
 well, and checks the owner for a chmod or chown. It asks for a directory's with
 FUSE_GETATTR when they have expired, and once more before it refuses by ones
@@ -818,8 +820,8 @@ The mount listings show `user_id`, `group_id`, `default_permissions`,
 them (LINUX-GAP: Linux refuses them from fsconfig(2), EINVAL), and sync(2) sends
 the daemon no FUSE_SYNCFS. Owners in what the daemon says are
 kernel-global ids (LINUX-GAP: Linux takes them as the mounter's user namespace
-has them), and without `default_permissions` stat(2) of a directory shows the
-attributes it has rather than ask for new ones (LINUX-GAP). The overlay
+has them). stat(2) asks for attributes that have expired with FUSE_GETATTR
+(`fuse_getattr`), of a directory too. The overlay
 adapter looks its layers up as the caller (EACCES below a directory that may not
 be searched), takes no `upperdir` or `workdir` on a read-only mount (EINVAL) nor
 a `workdir` that the caller may not write to (EACCES; Linux mounts read-only),

@@ -112,8 +112,10 @@ pub(crate) fn do_mprotect_pkey(ctx: &mut dyn TrapContext, key: i32) {
     let prot = if prot & PROT_READ != 0
         && prot & PROT_EXEC == 0
         && current_personality() & READ_IMPLIES_EXEC != 0
-        && (as_ref.perms_intersecting(VirtAddr::new(args.arg0), len).iter())
-            .all(|perms| perms.may(RegionPerms::EXEC))
+        && (as_ref
+            .perms_intersecting(VirtAddr::new(args.arg0), len)
+            .iter())
+        .all(|perms| perms.may(RegionPerms::EXEC))
     {
         prot | PROT_EXEC
     } else {

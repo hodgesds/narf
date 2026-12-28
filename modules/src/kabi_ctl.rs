@@ -132,12 +132,13 @@ impl OpChannel {
 /// `&'static` copies of names the kernel keeps by reference (driver names,
 /// private-flag names, hwmon labels): each distinct string is leaked once.
 fn intern(s: &str) -> &'static str {
-    static NAMES: IrqSafeSpinLock<Vec<&'static str>> = IrqSafeSpinLock::new(Vec::new());
+    static NAMES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<&'static str>> =
+        IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
     let mut g = NAMES.lock();
     if let Some(found) = g.iter().copied().find(|n| *n == s) {
         return found;
     }
-    let leaked: &'static str = String::from(s).leak();
+    let leaked: &'static str = crate::leak_tcb_str(s);
     g.push(leaked);
     leaked
 }
@@ -496,7 +497,8 @@ struct IfaceCtl {
     nic: Option<Arc<ModuleNic>>,
 }
 
-static IFACE_CTL: IrqSafeSpinLock<Vec<IfaceCtl>> = IrqSafeSpinLock::new(Vec::new());
+static IFACE_CTL: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<IfaceCtl>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Install the interface's `DeviceControl` from its two halves.
 fn publish(
@@ -565,13 +567,13 @@ pub(crate) fn set_ethtool_callback(
         Ok(n) => n,
         Err(e) => return e,
     };
-    let names: Vec<&'static str> = abi::decode_names(priv_names)
+    let names: narf_lib::tcb_arena::TcbVec<&'static str> = abi::decode_names(priv_names)
         .iter()
         .map(|n| intern(n))
         .collect();
     let nic = Arc::new(ModuleNic {
         ch: OpChannel::new(owner, dev, callback, cookie),
-        priv_flag_names: Box::leak(names.into_boxed_slice()),
+        priv_flag_names: crate::leak_tcb_slice(names),
     });
     let config = {
         let mut g = IFACE_CTL.lock();
@@ -646,8 +648,8 @@ pub(crate) fn set_fw_version(owner: u64, dev: u64, ifindex: u32, fw: &[u8]) -> i
 /// are calls of the module's callback.
 #[derive(Debug)]
 struct ModuleHwmon {
-    name: String,
-    labels: Vec<(&'static str, bool)>,
+    name: narf_lib::tcb_arena::TcbString,
+    labels: narf_lib::tcb_arena::TcbVec<(&'static str, bool)>,
     ch: OpChannel,
 }
 
@@ -698,7 +700,8 @@ struct HwmonReg {
     device: Arc<ModuleHwmon>,
 }
 
-static HWMON: IrqSafeSpinLock<Vec<HwmonReg>> = IrqSafeSpinLock::new(Vec::new());
+static HWMON: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<HwmonReg>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// `narf_hwmon_register`: `hwmon_device_register_with_info(dev, name, ..)`
 /// with the module's ops and channels ([`abi::decode_hwmon_info`]); the
@@ -722,7 +725,7 @@ pub(crate) fn hwmon_register(
         return Err(ENODEV);
     }
     let device = Arc::new(ModuleHwmon {
-        name: info.name.clone(),
+        name: narf_lib::tcb_arena::TcbString::copy_from_str(&info.name),
         labels: info.labels.iter().map(|(l, v)| (intern(l), *v)).collect(),
         ch: OpChannel::new(owner, dev, callback, cookie),
     });
@@ -776,7 +779,8 @@ struct ShutdownReg {
     cookie: u64,
 }
 
-static SHUTDOWN: IrqSafeSpinLock<Vec<ShutdownReg>> = IrqSafeSpinLock::new(Vec::new());
+static SHUTDOWN: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<ShutdownReg>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// `pci_driver.shutdown` for the module's function (`narf_bus`'s
 /// `device_shutdown` walk runs it in reverse probe order).
@@ -831,7 +835,8 @@ struct RemoveReg {
     cookie: u64,
 }
 
-static REMOVE: IrqSafeSpinLock<Vec<RemoveReg>> = IrqSafeSpinLock::new(Vec::new());
+static REMOVE: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<RemoveReg>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// `pci_driver.remove` for the module's function: Linux `pci_device_remove`
 /// runs it when the function is unbound while the module stays (hot
@@ -1008,7 +1013,8 @@ struct IntxReg {
     line: narf_interrupts::oneshot::Line,
 }
 
-static INTX: IrqSafeSpinLock<Vec<IntxReg>> = IrqSafeSpinLock::new(Vec::new());
+static INTX: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<IntxReg>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 static INTX_IDS: AtomicU64 = AtomicU64::new(1);
 
 fn intx_live(id: u64) -> bool {

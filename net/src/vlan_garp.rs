@@ -30,6 +30,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::narf_time::timer::{self, TimerList, TimerRef};
@@ -271,7 +272,8 @@ struct GarpApplicant {
 }
 
 /// `dev->garp_port->applicants[GARP_APPLICATION_GVRP]`, by real device.
-static PORTS: IrqSafeSpinLock<Vec<(DevUid, Arc<GarpApplicant>)>> = IrqSafeSpinLock::new(Vec::new());
+static PORTS: IrqSafeSpinLock<TcbVec<(DevUid, Arc<GarpApplicant>)>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 fn applicant(uid: DevUid) -> Option<Arc<GarpApplicant>> {
     PORTS

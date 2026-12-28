@@ -144,7 +144,10 @@ fn smoke_intel_legacy_gamma_real_set_get_copies_once_and_waits_latch() -> TestRe
         .is_pending());
     assert_eq!(done.status(), 0);
     assert_eq!(p.read32(0x4a480), 1 << 30); // real 8-bit post-CSC mode, not mode1
-    assert_eq!(mode.lock().crtc_color(1).unwrap().gamma_store, initial);
+    assert_eq!(
+        mode.lock().crtc_color(1).unwrap().gamma_store.as_slice(),
+        initial.as_slice()
+    );
     run(task);
     assert_eq!(done.status(), 1);
     assert_eq!(read_store(&mode, &cpu), expected);

@@ -11,8 +11,6 @@
 //! for the size too. Built only with the `test-ram-bars` feature, which
 //! only narf-drivers-storage's `kernel-test` enables.
 
-use alloc::vec::Vec;
-
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::PhysAddr;
 
@@ -25,12 +23,13 @@ struct Window {
     len: u64,
 }
 
-static WINDOWS: IrqSafeSpinLock<Vec<Window>> = IrqSafeSpinLock::new(Vec::new());
+static WINDOWS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Window>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Scoped registration of fixture BARs; dropping it restores the previous
 /// set.
 #[derive(Debug)]
-pub struct TestRamBars(Vec<Window>);
+pub struct TestRamBars(narf_lib::tcb_arena::TcbVec<Window>);
 
 impl Drop for TestRamBars {
     fn drop(&mut self) {
@@ -46,7 +45,7 @@ impl Drop for TestRamBars {
 /// Every pointer must cover its length until the returned guard and every
 /// region mapped under it are gone.
 pub unsafe fn __test_ram_bars(windows: &[(PhysAddr, *mut u8, u64)]) -> TestRamBars {
-    let windows: Vec<Window> = windows
+    let windows: narf_lib::tcb_arena::TcbVec<Window> = windows
         .iter()
         .map(|&(phys, ptr, len)| Window {
             phys: phys.raw(),

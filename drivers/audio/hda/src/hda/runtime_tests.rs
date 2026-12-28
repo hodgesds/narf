@@ -809,7 +809,7 @@ impl Fixture {
             intel,
             max_bps_24,
         } = config;
-        let memory = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "mmio alloc")?;
+        let memory = alloc_coherent(4096, DomainId::DRIVER_3).map_err(|_| "mmio alloc")?;
         let mmio = bar::MmioRegion {
             phys: memory.phys_addr(),
             virt: memory.cpu_mut_ptr::<u8>() as u64,

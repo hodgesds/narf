@@ -72,7 +72,9 @@ pub(crate) fn run<'a>(build: impl FnOnce() -> Option<Vm<'a>>) -> Option<Outcome>
     let made = unsafe { place(vm, build) };
     let outcome = made.then(|| {
         // SAFETY: `place` has put it there, and it is this run's alone.
-        let outcome = drive(unsafe { &mut *vm }.run());
+        let outcome = crate::domain::run_guarded(|| drive(unsafe { &mut *vm }.run())).unwrap_or(
+            crate::interp::Outcome::Trapped(crate::interp::Trap::DomainFault { at: 0 }),
+        );
         // SAFETY: as above, and nothing looks at it after this.
         unsafe { core::ptr::drop_in_place(vm) };
         outcome

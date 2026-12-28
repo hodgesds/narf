@@ -460,6 +460,11 @@ pub mod narf_net {
         /// `narf_netif_set_ethtool_callback` (`ctl.rs`).
         pub trait DeviceControl: core::fmt::Debug + Send + Sync {
             fn configure(&self, config: &DeviceConfig) -> Result<(), i32>;
+            /// The kernel asks a module's device to be promiscuous while it has
+            /// other unicast addresses, whatever this says.
+            fn unicast_filter(&self) -> bool {
+                false
+            }
             fn nic(&self) -> Option<&dyn super::nic::NicControl> {
                 None
             }

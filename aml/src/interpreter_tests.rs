@@ -46,6 +46,27 @@ fn hold_for(owner: ExecutionOwner) -> bool {
     true
 }
 
+fn interpreter_contention_has_a_transient_error() -> TestResult {
+    let other = ExecutionOwner::Task(u64::MAX - 30);
+    if !hold_for(other) {
+        return TestResult::Fail("interpreter busy at fixture start");
+    }
+    let result = super::wait_to_enter_until(
+        crate::sync::execution_owner(),
+        1,
+        narf_time::Deadline::after_ms(0),
+    );
+    leave(other, 1);
+    if result != Err(AmlError::InterpreterTimeout) {
+        return TestResult::Fail("contention was classified as a firmware execution failure");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "aml/interpreter",
+    interpreter_contention_has_a_transient_error
+);
+
 /// `Method (\NAME, 0, flags) { body }`, short enough for a one-byte length.
 fn method(name: &[u8; 4], flags: u8, body: &[u8]) -> Vec<u8> {
     let mut aml = alloc::vec![0x14, (7 + body.len()) as u8, b'\\'];
@@ -221,7 +242,7 @@ fn methods_that_create_objects_are_serialized() -> TestResult {
         b"\x5B\x23\\MTX0\xFF\xFF\x08ABCD\x01",
         // Buffer (2) { 0x08, 0x5B }, then OperationRegion
         b"\x11\x05\x0A\x02\x08\x5B\x5B\x80REGN\x00\x00\x01",
-        // A call of a two-segment name, then Mutex
+        // A call of a two-segment name, then SharedMutex
         b"\x5C\x2E_SB_FOO_\x5B\x01MTX1\x00",
     ];
     let plain: [&[u8]; 6] = [
@@ -278,7 +299,7 @@ fn sync_levels_order_mutexes_and_methods() -> TestResult {
     aml.extend(method(b"ILAQ", 0, &[acquire(high), acquire(low)].concat()));
     let early = [acquire(low), acquire(high), release(low)].concat();
     aml.extend(method(b"ILRL", 0, &early));
-    // Serialized, level 2: the lower Mutex is out of order, the other is not.
+    // Serialized, level 2: the lower SharedMutex is out of order, the other is not.
     aml.extend(method(b"ILS2", SERIALIZED | (2 << 4), &acquire(high)));
     aml.extend(method(b"ILS1", SERIALIZED | (2 << 4), &acquire(low)));
     // A caller above the method's level.
@@ -302,7 +323,7 @@ fn sync_levels_order_mutexes_and_methods() -> TestResult {
     }
     // Every aborted method gave its Mutexes back.
     if run("\\ILOK").is_err() {
-        return TestResult::Fail("an aborted method kept a Mutex");
+        return TestResult::Fail("an aborted method kept a SharedMutex");
     }
     TestResult::Pass
 }

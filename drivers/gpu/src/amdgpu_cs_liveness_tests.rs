@@ -16,7 +16,7 @@ impl Submitter for Faults {
         &'a self,
         _: &'a VmState,
         _: &'a Submission,
-        _: &'a Arc<crate::amdgpu_ctx::Health>,
+        _: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
         _: &'a [Arc<dyn narf_filesystem::DrmFence>],
     ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
         Box::pin(async { Err(FsError::Unsupported) })
@@ -52,7 +52,7 @@ fn cs_wait_errors_survive_engine_replacement_and_unregistration() -> TestResult 
     let gem = crate::amdgpu_gem::GemState::new();
     let ctx = crate::amdgpu_ctx::CtxState::new();
     let id = ctx.alloc(0).unwrap();
-    let syncobjs = IrqSafeSpinLock::new(crate::drm::syncobj::SyncObjTable::new());
+    let syncobjs = SharedRegistryLock::new(crate::drm::syncobj::SyncObjTable::new());
     let lists = crate::amdgpu_bo_list::BoListTable::new();
     let open = CsOpen {
         vm: &vm,
@@ -221,7 +221,7 @@ fn cs_kill_ends_the_wait_for_a_reset() -> TestResult {
             &'a self,
             _: &'a VmState,
             _: &'a Submission,
-            _: &'a Arc<crate::amdgpu_ctx::Health>,
+            _: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
             _: &'a [Arc<dyn narf_filesystem::DrmFence>],
         ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
             Box::pin(async { Err(FsError::Canceled) })
@@ -353,7 +353,7 @@ fn cs_refuses_a_space_that_maps_an_abandoned_clear() -> TestResult {
         }
     }
     #[derive(Debug)]
-    struct Clearer(IrqSafeSpinLock<Vec<Arc<Fence>>>);
+    struct Clearer(SharedRegistryLock<Vec<Arc<Fence>>>);
     impl crate::amdgpu_gem::VramClear for Clearer {
         fn clear(
             &self,
@@ -383,7 +383,7 @@ fn cs_refuses_a_space_that_maps_an_abandoned_clear() -> TestResult {
     };
     // SAFETY: every placement and pool lease drops before this private RAM.
     let pool = unsafe { crate::amdgpu_vram::Pool::from_owned_range(map, 0xc_0000_0000) }.unwrap();
-    let clearer = Arc::new(Clearer(IrqSafeSpinLock::new(Vec::new())));
+    let clearer = Arc::new(Clearer(SharedRegistryLock::new(Vec::new())));
     let _registered = Registered;
     crate::amdgpu_gem::register_vram_heap(
         CARD,
@@ -468,7 +468,7 @@ fn cs_job_fence_reports_its_engines_signal_time() -> TestResult {
             &'a self,
             _: &'a VmState,
             _: &'a Submission,
-            _: &'a Arc<crate::amdgpu_ctx::Health>,
+            _: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
             _: &'a [Arc<dyn narf_filesystem::DrmFence>],
         ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
             Box::pin(async { Err(FsError::Unsupported) })
@@ -529,7 +529,7 @@ impl Submitter for WaitRecorder {
         &'a self,
         _: &'a VmState,
         _: &'a Submission,
-        _: &'a Arc<crate::amdgpu_ctx::Health>,
+        _: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
         _: &'a [Arc<dyn narf_filesystem::DrmFence>],
     ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
         Box::pin(async { Err(FsError::Unsupported) })

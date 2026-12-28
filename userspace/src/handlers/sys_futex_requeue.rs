@@ -67,22 +67,22 @@ pub(crate) fn sys_futex_requeue(ctx: &mut dyn TrapContext) {
     // follows its own flags, so a FUTEX2_NUMA entry must be 8-byte aligned).
     let src = entries[0].uaddr;
     let dst = entries[1].uaddr;
-    let key1 = match get_futex_key_flags(entries[0].flags & FUTEX_PRIVATE != 0, src, entries[0].flags)
-    {
-        Ok(k) => k,
-        Err(errno) => {
-            ctx.set_return(SyscallReturn::ok((-errno) as u64));
-            return;
-        }
-    };
-    let key2 = match get_futex_key_flags(entries[1].flags & FUTEX_PRIVATE != 0, dst, entries[1].flags)
-    {
-        Ok(k) => k,
-        Err(errno) => {
-            ctx.set_return(SyscallReturn::ok((-errno) as u64));
-            return;
-        }
-    };
+    let key1 =
+        match get_futex_key_flags(entries[0].flags & FUTEX_PRIVATE != 0, src, entries[0].flags) {
+            Ok(k) => k,
+            Err(errno) => {
+                ctx.set_return(SyscallReturn::ok((-errno) as u64));
+                return;
+            }
+        };
+    let key2 =
+        match get_futex_key_flags(entries[1].flags & FUTEX_PRIVATE != 0, dst, entries[1].flags) {
+            Ok(k) => k,
+            Err(errno) => {
+                ctx.set_return(SyscallReturn::ok((-errno) as u64));
+                return;
+            }
+        };
     // `SYSCALL_DEFINE4(futex_requeue)` ends with
     //
     //     cmpval = futexes[0].w.val;

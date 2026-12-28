@@ -338,7 +338,7 @@ fn smoke_scu_ipc_crs_resources() -> TestResult {
         },
         ResourceItem::ExtendedIrq {
             flags: 0,
-            gsis: vec![0x12],
+            gsis: narf_aml::shared_vec_of([0x12]),
         },
         ResourceItem::Memory32Fixed {
             info: 1,

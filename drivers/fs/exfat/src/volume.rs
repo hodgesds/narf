@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! exFAT Volume management.
 //!
@@ -44,7 +45,7 @@ use narf_capabilities::{Cap, Read, Write};
 use narf_driver_runtime::DomainId;
 use narf_filesystem::writeback::{BackingDevInfo, InodeWritebackOps, LateInodes, WritebackControl};
 use narf_filesystem::{DirOps, FsError, FsFuture, FsInstance};
-use narf_io::{alloc_coherent, register_with_cap, resolve_cap, unregister, DmaBuffer};
+use narf_io::{alloc_staging, register_with_cap, resolve_cap, unregister, DmaBuffer};
 use narf_lib::mutex::Mutex;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -483,7 +484,7 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
         opts: crate::mount_opts::ExfatOpts,
     ) -> Result<Arc<Self>, FsError> {
         let lbs = device.logical_block_size() as usize;
-        let buffer = alloc_coherent(lbs.max(MAX_SECTOR_BYTES), domain)
+        let buffer = alloc_staging(lbs.max(MAX_SECTOR_BYTES), domain)
             .map_err(|_| FsError::Io(narf_block::BlockError::IOError))?;
         let cap = register_with_cap(buffer);
         let mut io = VolumeIo {

@@ -71,7 +71,9 @@ pub(crate) fn sys_pidfd_open(ctx: &mut dyn TrapContext) {
     let state = crate::pidfd::mint_for(pid_raw, target, true);
     let file: alloc::sync::Arc<dyn narf_filesystem::FileOps> =
         alloc::sync::Arc::new(crate::pidfd::PidFdFile::new(state));
-    let new_fd = match fd::install(task, crate::fd::FdEntry {
+    let new_fd = match fd::install(
+        task,
+        crate::fd::FdEntry {
             ops: file,
             offset: 0,
             // Linux `pidfd_create` opens the descriptor O_RDWR | O_CLOEXEC, so
@@ -80,7 +82,8 @@ pub(crate) fn sys_pidfd_open(ctx: &mut dyn TrapContext) {
             // `pidfs_alloc_file` keeps PIDFD_THREAD there too.
             flags: crate::fd::FD_CLOEXEC,
             status_flags: flags,
-        }) {
+        },
+    ) {
         Some(n) => n,
         None => {
             // The descriptor comes from `get_unused_fd_flags`, so a table at

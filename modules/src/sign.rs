@@ -352,12 +352,13 @@ struct TrustedSigner {
 #[derive(Clone, Debug)]
 struct TrustedMlDsaSigner {
     fingerprint: [u8; 32],
-    pubkey: Box<[u8]>,
+    pubkey: narf_lib::tcb_arena::TcbVec<u8>,
 }
 
-static TRUSTED_SIGNERS: IrqSafeSpinLock<Vec<TrustedSigner>> = IrqSafeSpinLock::new(Vec::new());
-static TRUSTED_MLDSA_SIGNERS: IrqSafeSpinLock<Vec<TrustedMlDsaSigner>> =
-    IrqSafeSpinLock::new(Vec::new());
+static TRUSTED_SIGNERS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<TrustedSigner>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
+static TRUSTED_MLDSA_SIGNERS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<TrustedMlDsaSigner>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 static VERIFY_KEY_CAP: IrqSafeSpinLock<Option<Cap<Key<Ed25519Verify>, Read>>> =
     IrqSafeSpinLock::new(None);
 static MLDSA_KEY_CAP: IrqSafeSpinLock<Option<Cap<Key<MlDsaVerify<MlDsa65>>, Read>>> =
@@ -421,7 +422,7 @@ pub(crate) fn register_trusted_mldsa_signer(fingerprint: [u8; 32], pubkey: &[u8]
         return;
     }
     // Allocate before taking the IRQ-disabling lock.
-    let pubkey: Box<[u8]> = pubkey.into();
+    let pubkey: narf_lib::tcb_arena::TcbVec<u8> = pubkey.iter().copied().collect();
     let mut signers = TRUSTED_MLDSA_SIGNERS.lock();
     if let Some(entry) = signers
         .iter_mut()

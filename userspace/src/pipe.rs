@@ -1049,6 +1049,12 @@ impl FileOps for PipeRead {
         }
     }
 
+    /// Explicit FRAME declaration: pipe state is shared FRAME core (splice, poll/epoll, both ends). Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, narf_filesystem::FsError> {
         if cmd != FIONREAD {
             return Err(narf_filesystem::FsError::Unsupported);
@@ -1084,13 +1090,14 @@ impl FileOps for PipeRead {
         true
     }
 
-    fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
         // The shared cell reaches both halves; a read fd's poller arms it with
         // POLL_IN|POLL_HUP (the poll/epoll layer folds HUP in), and a peer write
         // or close fires exactly this waiter. Its first observer reconciles the
         // lazily-maintained cell before returning it.
         self.shared.activate_readiness();
-        Some(&self.shared.readiness)
+        f(&self.shared.readiness);
+        true
     }
 
     fn arm_readiness(
@@ -1229,6 +1236,12 @@ impl FileOps for PipeWrite {
         }
     }
 
+    /// Explicit FRAME declaration: pipe state is shared FRAME core (splice, poll/epoll, both ends). Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, narf_filesystem::FsError> {
         if cmd != FIONREAD {
             return Err(narf_filesystem::FsError::Unsupported);
@@ -1263,12 +1276,13 @@ impl FileOps for PipeWrite {
         true
     }
 
-    fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
         // Same shared cell as the read half; a write fd's poller arms it with
         // POLL_OUT|POLL_ERR (the poll/epoll layer folds ERR in), so a peer read
         // (room frees) or a reader close (POLL_ERR) fires exactly this waiter.
         self.shared.activate_readiness();
-        Some(&self.shared.readiness)
+        f(&self.shared.readiness);
+        true
     }
 
     fn arm_readiness(

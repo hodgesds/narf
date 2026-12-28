@@ -82,8 +82,6 @@
 pub mod dirty_throttle;
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
-use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::future::Future;
@@ -96,10 +94,12 @@ use core::task::{Context, Poll, Waker};
 use narf_lib::mutex::Mutex;
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
+use narf_lib::tcb_arena::TcbVec;
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkFuture, WorkRef, Workqueue};
 use narf_time::timer::{jiffies, msecs_to_jiffies, HZ};
 
 use crate::page_cache::{PageCache, PAGE_SIZE};
+use crate::tcb_map::{ArenaString, TcbMap};
 use crate::{FsError, FsFuture};
 
 // ── Per-CPU counters (lib/percpu_counter.c) ─────────────────────────────
@@ -412,7 +412,7 @@ struct InodeLocked {
     /// `i_nlink == 0`: never pinned.
     unlinked: bool,
     /// Tasks waiting for `I_SYNC` to clear.
-    sync_waiters: Vec<Waker>,
+    sync_waiters: TcbVec<Waker>,
     /// `AS_ENOSPC`.
     enospc: bool,
     /// `AS_EIO`, with the error that set it.
@@ -477,7 +477,7 @@ impl WbInode {
             i_lock: IrqSafeSpinLock::new(InodeLocked {
                 pin: None,
                 unlinked: false,
-                sync_waiters: Vec::new(),
+                sync_waiters: TcbVec::new(),
                 enospc: false,
                 eio: None,
             }),
@@ -662,6 +662,19 @@ impl WbInode {
         }
     }
 
+    /// Whether an integrity sync of the inode has something to do: it or a page
+    /// of it is dirty or being written, or a failure was not reported yet.
+    pub fn owes_sync(&self) -> bool {
+        let failed = {
+            let st = self.i_lock.lock();
+            st.enospc || st.eio.is_some()
+        };
+        failed
+            || self.state() & I_DIRTY != 0
+            || self.mapping_tagged_dirty()
+            || self.mapping_tagged_writeback()
+    }
+
     /// `filemap_check_errors`: report and clear a recorded writeback
     /// failure, out-of-space first.
     pub fn check_errors(&self) -> Result<(), FsError> {
@@ -680,7 +693,7 @@ impl WbInode {
     /// `inode_sync_complete`: writeback of the inode ended.
     fn sync_complete(&self, st: &mut InodeLocked) -> Vec<Waker> {
         self.i_state.fetch_and(!I_SYNC, Ordering::SeqCst);
-        core::mem::take(&mut st.sync_waiters)
+        core::mem::take(&mut st.sync_waiters).into()
     }
 
     /// `inode->dirtied_when` (tests).
@@ -739,18 +752,20 @@ const MIN_WRITEBACK_PAGES: i64 = 4096 >> (12 - 10);
 /// rising counter: the greatest key is the list's head (Linux `list->next`,
 /// the most recently queued) and the least its tail (`list->prev`, the next
 /// to be written). A move is a removal and an insertion, O(log n).
+/// Arena-backed (#5565): dirtying (any domain) inserts,
+/// the flusher (workqueue domain) drains.
 struct WbLists {
     /// Dirty inodes, by `dirtied_when`.
-    b_dirty: BTreeMap<u64, Arc<WbInode>>,
+    b_dirty: TcbMap<u64, Arc<WbInode>>,
     /// Inodes a pass is working through.
-    b_io: BTreeMap<u64, Arc<WbInode>>,
+    b_io: TcbMap<u64, Arc<WbInode>>,
     /// Inodes whose turn ran out before their pages did.
-    b_more_io: BTreeMap<u64, Arc<WbInode>>,
+    b_more_io: TcbMap<u64, Arc<WbInode>>,
     seq: u64,
 }
 
 impl WbLists {
-    fn list_mut(&mut self, list: IoList) -> Option<&mut BTreeMap<u64, Arc<WbInode>>> {
+    fn list_mut(&mut self, list: IoList) -> Option<&mut TcbMap<u64, Arc<WbInode>>> {
         match list {
             IoList::None => None,
             IoList::Dirty => Some(&mut self.b_dirty),
@@ -810,7 +825,7 @@ pub(crate) struct WbBandwidth {
 /// A superblock's writeback context: Linux `struct backing_dev_info` and
 /// its `struct bdi_writeback`. See the module docs.
 pub struct BackingDevInfo {
-    name: String,
+    name: ArenaString,
     self_weak: Weak<BackingDevInfo>,
     /// `wb->state`.
     state: AtomicU32,
@@ -865,7 +880,11 @@ impl core::fmt::Debug for BackingDevInfo {
 
 /// `bdi_list`: every registered device. Taken by `sync(2)`, reclaim's
 /// flusher wake and (un)mount — never on the write path.
-static BDI_LIST: IrqSafeSpinLock<Vec<Arc<BackingDevInfo>>> = IrqSafeSpinLock::new(Vec::new());
+/// Arena-backed (#5565): (un)mount registers from syscall or
+/// fs-module domain; sync/reclaim walk it from FRAME/foreign
+/// domains. `Arc<BackingDevInfo>` payloads are the public
+/// escaping-Arc remainder; their lists/name are arena below.
+static BDI_LIST: IrqSafeSpinLock<TcbVec<Arc<BackingDevInfo>>> = IrqSafeSpinLock::new(TcbVec::new());
 
 static BDI_WQ: AtomicPtr<Workqueue> = AtomicPtr::new(core::ptr::null_mut());
 
@@ -900,13 +919,13 @@ impl BackingDevInfo {
     pub fn register(name: &str) -> Arc<Self> {
         let now = jiffies();
         let bdi = Arc::new_cyclic(|self_weak| Self {
-            name: String::from(name),
+            name: ArenaString::copy_from_str(name),
             self_weak: self_weak.clone(),
             state: AtomicU32::new(WB_REGISTERED),
             list_lock: IrqSafeSpinLock::new(WbLists {
-                b_dirty: BTreeMap::new(),
-                b_io: BTreeMap::new(),
-                b_more_io: BTreeMap::new(),
+                b_dirty: TcbMap::new(),
+                b_io: TcbMap::new(),
+                b_more_io: TcbMap::new(),
                 seq: 0,
             }),
             dwork: DelayedWork::new(WorkFn::Async(wb_workfn), false),
@@ -1912,9 +1931,9 @@ fn wb_workfn(work: WorkRef) -> WorkFuture {
         &*(dwork.sub(core::mem::offset_of!(BackingDevInfo, dwork)) as *const BackingDevInfo)
     };
     let Some(wb) = wb.self_weak.upgrade() else {
-        return Box::pin(async {});
+        return narf_scheduler::workqueue::work_future(async {});
     };
-    Box::pin(async move {
+    narf_scheduler::workqueue::work_future(async move {
         let _ = wb_do_writeback(&wb).await;
         if wb.has_dirty_io() {
             wb.wakeup_delayed();
@@ -1926,7 +1945,7 @@ fn wb_workfn(work: WorkRef) -> WorkFuture {
 /// `sync(2)` before it waits, reclaim when it finds only dirty pages, a
 /// changed `dirty_writeback_centisecs`.
 pub fn wakeup_flusher_threads(reason: WbReason) {
-    let devices: Vec<Arc<BackingDevInfo>> = BDI_LIST.lock().clone();
+    let devices: Vec<Arc<BackingDevInfo>> = BDI_LIST.lock().iter().cloned().collect();
     for wb in devices {
         wb.start_writeback(reason);
     }

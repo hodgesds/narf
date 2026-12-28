@@ -74,8 +74,8 @@ static GEN9_DMC_LOADED: AtomicBool = AtomicBool::new(false);
 /// The resident copy of the loaded container and its per-program payload
 /// ceiling, for the Gen9 `DC_off` service's re-verification before every
 /// DC re-entry (`assert_main_dmc_loaded`). Set once, by a completed load.
-static GEN9_DMC_RESIDENT: narf_lib::sync::IrqSafeSpinLock<Option<(&'static [u8], usize)>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static GEN9_DMC_RESIDENT: narf_lib::sync::SharedRegistryLock<Option<(&'static [u8], usize)>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 
 /// The resident container [`load_for_display`] loaded and verified, with
 /// its payload ceiling; `None` before (or without) a completed load.

@@ -52,6 +52,7 @@
 use crate::iface::NetIfaceSnapshot;
 use alloc::vec::Vec;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 // `enum netdev_cmd` (include/linux/netdevice.h).
 pub const NETDEV_UP: u32 = 1;
@@ -210,7 +211,7 @@ pub struct NotifierBlock {
 /// that namespace's `net->netdev_chain`.
 type Link = (Option<u64>, &'static NotifierBlock);
 
-static CHAIN: IrqSafeSpinLock<Vec<Link>> = IrqSafeSpinLock::new(Vec::new());
+static CHAIN: IrqSafeSpinLock<TcbVec<Link>> = IrqSafeSpinLock::new(TcbVec::new());
 
 const EEXIST: i32 = 17;
 const ENOENT: i32 = 2;

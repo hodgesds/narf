@@ -154,11 +154,10 @@ struct HttSession {
     image: super::firmware::Image,
     profile: super::profile::Profile,
 }
+type RadioMutex = crate::ath10k::platform::Mutex<super::wmi_runtime::Radio<super::boot::PciBoot>>;
 struct RadioSession {
     quarantine: alloc::sync::Arc<core::sync::atomic::AtomicBool>,
-    radio: alloc::sync::Arc<
-        crate::ath10k::platform::Mutex<super::wmi_runtime::Radio<super::boot::PciBoot>>,
-    >,
+    radio: alloc::sync::Arc<RadioMutex>,
     image: super::firmware::Image,
     profile: super::profile::Profile,
 }
@@ -220,15 +219,10 @@ pub struct RecoveryScheduled {
 static RESTART: super::restart::Gate = super::restart::Gate::new();
 static LAST_RECOVERY: IrqSafeSpinLock<Option<super::restart::Outcome>> = IrqSafeSpinLock::new(None);
 
-type RecoveryRequest = super::restart::Scope<
-    crate::ath10k::platform::Mutex<super::wmi_runtime::Radio<super::boot::PciBoot>>,
->;
+type RecoveryRequest = super::restart::Scope<RadioMutex>;
 static GENERATION: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
-static PENDING_RECOVERY: IrqSafeSpinLock<
-    super::restart::Requests<
-        crate::ath10k::platform::Mutex<super::wmi_runtime::Radio<super::boot::PciBoot>>,
-    >,
-> = IrqSafeSpinLock::new(super::restart::Requests::new());
+static PENDING_RECOVERY: IrqSafeSpinLock<super::restart::Requests<RadioMutex>> =
+    IrqSafeSpinLock::new(super::restart::Requests::new());
 
 fn queue_recovery(request: RecoveryRequest, crash: bool) {
     let mut pending = PENDING_RECOVERY.lock();
@@ -300,11 +294,7 @@ pub(in crate::ath10k) fn firmware_crashed() {
 /// or retained scan cleanup fails.
 /// It creates no new firmware/board grant: only the existing PCI owner may
 /// silence that exact physical generation and arrange a fresh-ROM attempt.
-pub(in crate::ath10k) fn scan_cleanup_failed(
-    radio: alloc::sync::Arc<
-        crate::ath10k::platform::Mutex<super::wmi_runtime::Radio<super::boot::PciBoot>>,
-    >,
-) {
+pub(in crate::ath10k) fn scan_cleanup_failed(radio: alloc::sync::Arc<RadioMutex>) {
     queue_recovery(
         RecoveryRequest {
             generation: GENERATION.load(core::sync::atomic::Ordering::Acquire),
@@ -322,11 +312,7 @@ struct DiagnosticScan {
 }
 #[cfg(feature = "builtin")]
 impl DiagnosticScan {
-    fn new(
-        radio: alloc::sync::Arc<
-            crate::ath10k::platform::Mutex<super::wmi_runtime::Radio<super::boot::PciBoot>>,
-        >,
-    ) -> Self {
+    fn new(radio: alloc::sync::Arc<RadioMutex>) -> Self {
         Self {
             request: Some(RecoveryRequest {
                 generation: GENERATION.load(core::sync::atomic::Ordering::Acquire),
@@ -746,6 +732,34 @@ async fn initialize_htt(
     (DriverSession::Htt(runtime), ready)
 }
 
+// Build the radio in its permanent owner before polling the start. Keep
+// the by-value radio and the mutex that receives it in separate frames.
+#[inline(never)]
+fn share_radio(
+    radio: super::wmi_runtime::Radio<super::boot::PciBoot>,
+) -> alloc::sync::Arc<RadioMutex> {
+    alloc::sync::Arc::new(crate::ath10k::platform::Mutex::new(radio))
+}
+
+#[inline(never)]
+fn radio_session(
+    htt: HttSession,
+    dialect: super::wmi_boot::Dialect,
+) -> alloc::boxed::Box<RadioSession> {
+    // Linux's default `cryptmode=0` (ATH10K_CRYPT_MODE_HW): station
+    // PTK/GTK are offloaded once the firmware confirms them. Under RAW decap
+    // software CCMP/BIP stays the per-frame fallback; native-WiFi decap (TLV
+    // firmware without RAW_MODE_SUPPORT) has no software data crypto.
+    let mut radio = super::wmi_runtime::Radio::new(htt.htt, dialect, htt.image.features);
+    radio.set_hardware_keys(true);
+    alloc::boxed::Box::new(RadioSession {
+        quarantine: alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(false)),
+        radio: share_radio(radio),
+        image: htt.image,
+        profile: htt.profile,
+    })
+}
+
 async fn initialize_radio(
     owner: DriverSession,
 ) -> (
@@ -764,20 +778,14 @@ async fn initialize_radio(
             )
         }
     };
-    // Linux's default `cryptmode=0` (ATH10K_CRYPT_MODE_HW): station
-    // PTK/GTK are offloaded once the firmware confirms them. Under RAW decap
-    // software CCMP/BIP stays the per-frame fallback; native-WiFi decap (TLV
-    // firmware without RAW_MODE_SUPPORT) has no software data crypto.
-    let mut radio = super::wmi_runtime::Radio::new(htt.htt, dialect, htt.image.features)
-        .with_hardware_keys(true);
-    let result = crate::ath10k::platform::future_heap::build(|| radio.start_from_hardware()).await;
-    let owner = RadioSession {
-        quarantine: alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(false)),
-        radio: alloc::sync::Arc::new(crate::ath10k::platform::Mutex::new(radio)),
-        image: htt.image,
-        profile: htt.profile,
+    let owner = radio_session(htt, dialect);
+    // The owner is private until startup returns, so this async mutex
+    // cannot contend with scans or recovery.
+    let result = {
+        let mut radio = owner.radio.lock().await;
+        crate::ath10k::platform::future_heap::build(|| radio.start_from_hardware()).await
     };
-    (DriverSession::Radio(alloc::boxed::Box::new(owner)), result)
+    (DriverSession::Radio(owner), result)
 }
 
 /// Receive-only native scan over the retained HTC/WMI/HTT owner. The caller

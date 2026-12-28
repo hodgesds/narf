@@ -585,16 +585,14 @@ pub(super) async fn prepare_rtl8192de(
         return Err(Error::State);
     }
     if firmware.status().stage == super::firmware_transport::Stage::Detected {
-        let info = firmware.initialize_registered().await?;
+        let info = crate::future_heap::build(|| firmware.initialize_registered()).await?;
         let mut prepared = allocate(firmware, 128)?;
         prepared.bind_rtl8192de_mode(mode)?;
         prepared.bind_rtl8192de_firmware(info.version);
-        prepare_retained(&retained, prepared).await?;
+        crate::future_heap::build(|| prepare_retained(&retained, prepared)).await?;
         let mut storage = retained.lock().await;
-        storage
-            .as_mut()
-            .ok_or(Error::State)?
-            .configure_rtl8192de(&factory, interface_index)
+        let prepared = storage.as_mut().ok_or(Error::State)?;
+        crate::future_heap::build(|| prepared.configure_rtl8192de(&factory, interface_index))
             .await?;
     } else if firmware.status().stage != super::firmware_transport::Stage::Ready {
         return Err(Error::State);
@@ -607,7 +605,7 @@ pub(super) async fn prepare_rtl8192de(
     }
     let domain = crate::platform::regdb::ensure_domain()
         .map_err(|_| Error::Power(super::channel_power::Error::Policy))?;
-    admit_rtl8192de(prepared, &factory, &domain, channel).await
+    crate::future_heap::build(|| admit_rtl8192de(prepared, &factory, &domain, channel)).await
 }
 
 /// RadioConfigured/ChannelConfigured → MacConfigured with a staged `N92D`

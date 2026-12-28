@@ -12,7 +12,6 @@ use crate::{
 use alloc::{
     boxed::Box,
     sync::{Arc, Weak},
-    vec::Vec,
 };
 use core::{
     future::Future,
@@ -738,7 +737,8 @@ impl<C: ControlledChannel + 'static> BacklightDevice for Vesa<C> {
     }
 }
 type Device = Vesa<Channel<Physical>>;
-static DEVICES: IrqSafeSpinLock<Vec<(u64, Arc<Device>)>> = IrqSafeSpinLock::new(Vec::new());
+static DEVICES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u64, Arc<Device>)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 pub(crate) fn install_mtl(
     gpu: &crate::intel_gpu::IntelGpu,

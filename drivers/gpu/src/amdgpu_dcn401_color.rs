@@ -163,8 +163,8 @@ impl InputTf {
 /// The BT.709 degamma GAMCOR program (`amdgpu_dcn_color::bt709_degamma_pwl`
 /// as dpp3_program_gamcor_lut writes it), computed once.
 pub fn bt709_degamma() -> Option<Arc<OgamProgram>> {
-    static CACHE: narf_lib::sync::IrqSafeSpinLock<Option<Arc<OgamProgram>>> =
-        narf_lib::sync::IrqSafeSpinLock::new(None);
+    static CACHE: narf_lib::sync::SharedRegistryLock<Option<Arc<OgamProgram>>> =
+        narf_lib::sync::SharedRegistryLock::new(None);
     if let Some(p) = CACHE.lock().clone() {
         return Some(p);
     }

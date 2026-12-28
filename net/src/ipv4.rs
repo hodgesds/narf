@@ -38,6 +38,7 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use core::fmt;
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -159,7 +160,7 @@ pub enum SendError {
     DriverError,
 }
 
-static BINDINGS: IrqSafeSpinLock<Vec<Binding>> = IrqSafeSpinLock::new(Vec::new());
+static BINDINGS: IrqSafeSpinLock<TcbVec<Binding>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Install or replace the IPv4 binding on `iface_name`. Called by the
 /// DHCP client after a successful ACK, or by the static-config path.

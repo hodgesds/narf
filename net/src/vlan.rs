@@ -92,6 +92,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -146,7 +147,7 @@ const ENETDOWN: i32 = 100;
 struct Vlan {
     /// Identity of this device; also the transmit hook's cookie.
     id: u64,
-    name: String,
+    name: narf_lib::tcb_arena::TcbString,
     real_uid: DevUid,
     proto: u16,
     vid: u16,
@@ -155,22 +156,30 @@ struct Vlan {
     ingress_priority_map: [u32; 8],
     /// `egress_priority_map`: `(skb->priority, vlan_qos)` in insertion
     /// order (Linux buckets by `priority & 0xF`, newest first).
-    egress: Vec<(u32, u16)>,
+    egress: TcbVec<(u32, u16)>,
     /// `real_dev_addr`: the real device's address the last time it was
     /// synced (`vlan_sync_address`).
     real_dev_addr: [u8; 6],
     /// What it asks of the real device's receive mode.
-    rx: Arc<VlanRxMode>,
+    rx: narf_lib::tcb_arena::TcbArc<VlanRxMode>,
 }
 
 /// A receive mode as a VLAN device passes it on: one promiscuity and one
 /// allmulti reference and one reference per address.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 struct RxMode {
     promisc: bool,
     allmulti: bool,
     /// `(address, unicast)`.
-    addrs: Vec<([u8; 6], bool)>,
+    addrs: TcbVec<([u8; 6], bool)>,
+}
+
+impl PartialEq for RxMode {
+    fn eq(&self, other: &Self) -> bool {
+        self.promisc == other.promisc
+            && self.allmulti == other.allmulti
+            && self.addrs.as_slice() == other.addrs.as_slice()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -263,7 +272,7 @@ fn push_rx_mode(real_uid: DevUid, have: &mut RxMode, want: &RxMode) -> Result<()
     crate::rx_mode::push_addrs(ns, ifindex, &mut have.addrs, &want.addrs)
 }
 
-static VLANS: IrqSafeSpinLock<Vec<Vlan>> = IrqSafeSpinLock::new(Vec::new());
+static VLANS: IrqSafeSpinLock<TcbVec<Vlan>> = IrqSafeSpinLock::new(TcbVec::new());
 /// Number of VLAN devices: the receive and notifier paths skip all work
 /// while it is zero.
 static NR_VLANS: AtomicUsize = AtomicUsize::new(0);
@@ -303,7 +312,10 @@ pub struct VlanData {
 }
 
 /// Walk the attributes of `raw` (`nla_for_each_attr`).
-fn for_each_attr(raw: &[u8], mut f: impl FnMut(u16, &[u8]) -> Result<(), i32>) -> Result<(), i32> {
+pub(crate) fn for_each_attr(
+    raw: &[u8],
+    mut f: impl FnMut(u16, &[u8]) -> Result<(), i32>,
+) -> Result<(), i32> {
     let mut off = 0usize;
     while off + 4 <= raw.len() {
         let len = u16::from_ne_bytes([raw[off], raw[off + 1]]) as usize;
@@ -575,9 +587,8 @@ fn vlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
         return Err(ENODEV);
     };
     let proto = data.protocol.unwrap_or(ETH_P_8021Q);
-    // `vlan_check_real_dev`: only Ethernet devices (NARF has no
-    // NETIF_F_VLAN_CHALLENGED driver), one device per (proto, VID).
-    if real.hatype() != crate::raw_sock::ARPHRD_ETHER {
+    // `vlan_check_real_dev`: only Ethernet devices, one device per (proto, VID).
+    if vlan_challenged(&real) {
         link_ops::set_extack("8021q: VLANs not supported on device");
         return Err(EOPNOTSUPP);
     }
@@ -640,15 +651,15 @@ fn register_vlan_device_common(
     }
     let mut v = Vlan {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-        name: String::new(),
+        name: narf_lib::tcb_arena::TcbString::new(),
         real_uid: real.uid,
         proto,
         vid,
         flags: VLAN_FLAG_REORDER_HDR,
         ingress_priority_map: [0; 8],
-        egress: Vec::new(),
+        egress: TcbVec::new(),
         real_dev_addr: real.mac,
-        rx: Arc::new(VlanRxMode::new()),
+        rx: narf_lib::tcb_arena::TcbArc::new(VlanRxMode::new()),
     };
     apply_changes(&mut v, data)?;
     ensure_notifier();
@@ -691,7 +702,7 @@ fn register_vlan_device_common(
         undo();
         return Err(e);
     }
-    v.name = name.clone();
+    v.name = narf_lib::tcb_arena::TcbString::copy_from_str(&name);
     let _ = iface::try_set_mtu(&name, mtu);
     let _ = iface::with_features(&name, |e| {
         // `NET_ADDR_STOLEN` (2) from the real device, `NET_ADDR_SET` (3)
@@ -731,7 +742,7 @@ pub const NETIF_F_CSUM_MASK: u64 = (1 << 1) | (1 << 3) | (1 << 4);
 pub const NETIF_F_TSO_BOTH: u64 = (1 << 16) | (1 << 20);
 
 /// `dev->vlan_features` the drivers published, by device.
-static VLAN_FEATURES: IrqSafeSpinLock<Vec<(DevUid, u64)>> = IrqSafeSpinLock::new(Vec::new());
+static VLAN_FEATURES: IrqSafeSpinLock<TcbVec<(DevUid, u64)>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Publish interface `name`'s `dev->vlan_features` (`NETIF_F_*_BIT`
 /// numbering): the offloads its transmit path performs on a frame that
@@ -773,7 +784,7 @@ pub fn vlan_features(uid: DevUid) -> Option<u64> {
 /// (`netdev_fix_features`). Without published `vlan_features`, the real
 /// device's own offloads when it inserts the tag (802.1Q with
 /// `NETIF_F_HW_VLAN_CTAG_TX`), else none.
-fn tagged_offloads(real: &NetIfaceSnapshot, proto: u16) -> crate::OffloadCapabilities {
+pub(crate) fn tagged_offloads(real: &NetIfaceSnapshot, proto: u16) -> crate::OffloadCapabilities {
     let hw_tag = proto == ETH_P_8021Q && real.offloads.vlan_insert;
     let vf = match vlan_features(real.uid) {
         Some(vf) => vf,
@@ -808,7 +819,7 @@ fn vlan_offloads(real: &NetIfaceSnapshot, proto: u16) -> crate::OffloadCapabilit
 /// changed after the stack built it): `skb_gso_segment` of a TSO frame,
 /// `skb_checksum_help` of a checksum-offload one. The frames to send, or
 /// `None` to send `frame` as it is.
-fn sw_fallback(
+pub(crate) fn sw_fallback(
     frame: &[u8],
     meta: &crate::TxMeta,
     allowed: &crate::OffloadCapabilities,
@@ -1214,7 +1225,7 @@ fn vlan_dev_hard_start_xmit(
 /// `dev_queue_xmit` on the real device of a frame (untagged, the tag in
 /// `hw_tag`; or tagged in-band, `hw_tag` `None`), with `validate_xmit_skb`'s
 /// software fallback for the offloads `allowed` lacks.
-fn xmit_tagged(
+pub(crate) fn xmit_tagged(
     real: &NetIfaceSnapshot,
     frame: &[u8],
     meta: crate::TxMeta,
@@ -1354,6 +1365,9 @@ struct VlanControl {
 impl iface::DeviceControl for VlanControl {
     fn nic(&self) -> Option<&dyn crate::nic::NicControl> {
         Some(self)
+    }
+    fn unicast_filter(&self) -> bool {
+        true
     }
     fn configure(&self, config: &iface::DeviceConfig) -> Result<(), i32> {
         let v = VLANS.lock().iter().find(|v| v.name == self.name).cloned();
@@ -1695,7 +1709,7 @@ const EPERM: i32 = 1;
 
 /// `vlan_net->name_type` per network namespace
 /// (`VLAN_NAME_TYPE_RAW_PLUS_VID_NO_PAD` until set, `vlan_init_net`).
-static NAME_TYPES: IrqSafeSpinLock<Vec<(u64, u32)>> = IrqSafeSpinLock::new(Vec::new());
+static NAME_TYPES: IrqSafeSpinLock<TcbVec<(u64, u32)>> = IrqSafeSpinLock::new(TcbVec::new());
 
 fn name_type(net_ns_id: u64) -> u32 {
     NAME_TYPES
@@ -1719,6 +1733,11 @@ fn ifnamsiz(mut name: String) -> String {
     name
 }
 
+/// `NETIF_F_VLAN_CHALLENGED`, which ipvlan devices have, or no Ethernet device.
+fn vlan_challenged(real: &NetIfaceSnapshot) -> bool {
+    real.hatype() != crate::raw_sock::ARPHRD_ETHER || crate::ipvlan::is_ipvlan(&real.name)
+}
+
 /// `register_vlan_device`: an 802.1Q VLAN device on `real` named by the
 /// namespace's name type, `REORDER_HDR`, the real device's MTU and
 /// address (`NET_NAME_UNKNOWN`).
@@ -1727,7 +1746,7 @@ fn register_vlan_device(real: &NetIfaceSnapshot, vid: u16) -> Result<(), i32> {
         return Err(ERANGE);
     }
     // `vlan_check_real_dev`.
-    if real.hatype() != crate::raw_sock::ARPHRD_ETHER {
+    if vlan_challenged(real) {
         return Err(EOPNOTSUPP);
     }
     if find_dev(real.uid, ETH_P_8021Q, vid).is_some() {
@@ -1897,7 +1916,11 @@ static PROC_HOOKS: IrqSafeSpinLock<Option<ProcHooks>> = IrqSafeSpinLock::new(Non
 /// files of the VLAN devices that already exist.
 pub fn install_proc_hooks(add: fn(&str), remove: fn(&str)) {
     *PROC_HOOKS.lock() = Some((add, remove));
-    let names: Vec<String> = VLANS.lock().iter().map(|v| v.name.clone()).collect();
+    let names: Vec<String> = VLANS
+        .lock()
+        .iter()
+        .map(|v| String::from(v.name.as_str()))
+        .collect();
     for name in names {
         add(&name);
     }
@@ -1934,7 +1957,7 @@ pub fn proc_config_show(net_ns_id: u64) -> String {
     let mut devs: Vec<(u32, Arc<str>, u16, Arc<str>)> = VLANS
         .lock()
         .iter()
-        .map(|v| (v.name.clone(), v.vid, v.real_uid))
+        .map(|v| (String::from(v.name.as_str()), v.vid, v.real_uid))
         .collect::<Vec<_>>()
         .into_iter()
         .filter_map(|(name, vid, real)| {
@@ -2007,7 +2030,11 @@ pub fn proc_dev_show(name: &str) -> String {
 /// Every VLAN device, for tests.
 #[doc(hidden)]
 pub fn __reset_for_test() {
-    let names: Vec<String> = VLANS.lock().iter().map(|v| v.name.clone()).collect();
+    let names: Vec<String> = VLANS
+        .lock()
+        .iter()
+        .map(|v| String::from(v.name.as_str()))
+        .collect();
     for name in names {
         let _ = vlan_dellink(&name);
     }

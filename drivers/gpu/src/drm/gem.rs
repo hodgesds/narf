@@ -24,7 +24,7 @@
 //! - Alloc / free / lookup by handle (O(n) for now; n is small).
 //! - No mmap / prime / fence integration yet.
 
-use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbVec;
 
 // ── Handle ─────────────────────────────────────────────────────────────
 
@@ -78,12 +78,12 @@ const GEM_TABLE_MAX: usize = 8192;
 
 /// Per-card handle-to-object table.
 ///
-/// Linux keeps this as a `struct idr` (radix tree); we use a flat Vec
+/// Linux keeps this as a `struct idr` (radix tree); we use a flat arena vector
 /// because the cardinality is modest and linear scan cost is
 /// acceptable at this stage.
 #[derive(Debug, Default)]
 pub struct GemTable {
-    objects: Vec<GemObject>,
+    objects: TcbVec<GemObject>,
     /// Next handle to try.  Increments on each alloc; wraps at u32::MAX
     /// (skipping 0 which is reserved as "invalid").
     next_handle: u32,
@@ -93,7 +93,7 @@ impl GemTable {
     /// Create an empty handle table.
     pub fn new() -> Self {
         GemTable {
-            objects: Vec::new(),
+            objects: TcbVec::new(),
             next_handle: 1,
         }
     }

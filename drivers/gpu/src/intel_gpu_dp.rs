@@ -52,7 +52,7 @@
 use narf_drivers_sound::display_audio::{
     build_eld, clear_display_audio, publish_display_audio, DisplayConnector, DisplaySinkId,
 };
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::dp_aux::{AuxChannel as _, AuxError};
 use crate::dp_edid::{read_full_edid, EdidReadError};
@@ -848,7 +848,7 @@ impl HpdMonitor {
     }
 }
 
-static HPD_MONITOR: IrqSafeSpinLock<HpdMonitor> = IrqSafeSpinLock::new(HpdMonitor::new());
+static HPD_MONITOR: SharedRegistryLock<HpdMonitor> = SharedRegistryLock::new(HpdMonitor::new());
 
 /// [`HpdMonitor::irq_ack`] on the shared monitor, for the Gen9 interrupt
 /// owner (`narf.intel.gen9_irq=1`). It runs under the owner's display

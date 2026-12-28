@@ -35,6 +35,30 @@
 
 extern crate alloc;
 
+/// Leak `s` from the TCB arena: interned registry names are read
+/// from FRAME and every domain, so the leaked buffer must not be
+/// keyed to whichever domain happened to register it first (the
+/// old `String::leak` on the caller-routed heap was). The arena
+/// block is intentionally never freed, exactly like the leak it
+/// replaces.
+pub(crate) fn leak_tcb_str(s: &str) -> &'static str {
+    let owned = narf_lib::tcb_arena::TcbString::copy_from_str(s);
+    let (ptr, len) = (owned.as_str().as_ptr(), owned.len());
+    core::mem::forget(owned);
+    // SAFETY: the forgotten arena buffer is never freed, moved
+    // or mutated, and held valid UTF-8 copied from `s`.
+    unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(ptr, len)) }
+}
+
+/// [`leak_tcb_str`] for a registry table of `&'static` entries.
+pub(crate) fn leak_tcb_slice<T>(v: narf_lib::tcb_arena::TcbVec<T>) -> &'static [T] {
+    let (ptr, len) = (v.as_slice().as_ptr(), v.len());
+    core::mem::forget(v);
+    // SAFETY: as `leak_tcb_str`: forgotten arena buffer, never
+    // freed or mutated after this point.
+    unsafe { core::slice::from_raw_parts(ptr, len) }
+}
+
 mod creator;
 mod tests;
 

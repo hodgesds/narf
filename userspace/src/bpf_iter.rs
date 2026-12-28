@@ -54,6 +54,13 @@ impl IterLinkFile {
 }
 
 impl FileOps for IterLinkFile {
+    /// Explicit FRAME declaration: BPF link state is shared FRAME core; program runs nest the BPF domain. Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
+
     /// Linux `bpf_link_new_fd` uses `anon_inode_getfd("bpf-link")`: every such file shares the ONE `anon_inodefs` inode
     /// (`fs/anon_inodes.c::anon_inode_inode`), so all of them report the
     /// same `(st_dev, st_ino)`.
@@ -144,6 +151,13 @@ impl IterFile {
 }
 
 impl FileOps for IterFile {
+    /// Explicit FRAME declaration: BPF iterator state is shared FRAME core; program runs nest the BPF domain. Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
+
     /// Linux `bpf_iter_new_fd` uses `anon_inode_getfile("bpf_iter")`: every such file shares the ONE `anon_inodefs` inode
     /// (`fs/anon_inodes.c::anon_inode_inode`), so all of them report the
     /// same `(st_dev, st_ino)`.

@@ -25,8 +25,6 @@
 //! children, [`crate::registry::append_devices`]) are not sized: the
 //! append runs inside that driver's probe, and they report no ROM.
 
-use alloc::vec::Vec;
-
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::addr::BusAddr;
@@ -50,7 +48,8 @@ struct RomState {
     attr_enabled: bool,
 }
 
-static ROMS: IrqSafeSpinLock<Vec<RomState>> = IrqSafeSpinLock::new(Vec::new());
+static ROMS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<RomState>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// The ROM BAR register (`pdev->rom_base_reg`): 0x30 for a type-0 header,
 /// 0x38 for a type-1 bridge, none for CardBus.

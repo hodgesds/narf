@@ -288,7 +288,7 @@ fn with_devfreq(df: &Devfreq, parent: &Devfreq, freq: u64) -> Result<u64, FsErro
 
 /// `get_target_freq_with_cpufreq`: the highest frequency any policy asks.
 fn with_cpufreq(df: &Devfreq, hint: u64) -> Result<u64, FsError> {
-    let cpu_data: Vec<CpuData> = df.state.lock().cpu_data.clone();
+    let cpu_data: Vec<CpuData> = df.state.lock().cpu_data.iter().cloned().collect();
     let mut target = hint;
     for cd in &cpu_data {
         let cpu_cur = u64::from(cd.cur_freq) * HZ_PER_KHZ;
@@ -336,7 +336,7 @@ async fn cpufreq_register(df: &Arc<Devfreq>) -> Result<(), FsError> {
         });
     }
     let g = df.lock().await;
-    df.state.lock().cpu_data = data;
+    df.state.lock().cpu_data = data.into_iter().collect();
     CPUFREQ_FOLLOWERS.lock().push(Arc::downgrade(df));
     g.update_target(0).await
 }

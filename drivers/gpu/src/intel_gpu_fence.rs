@@ -8,7 +8,7 @@ use alloc::collections::BTreeMap;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum JobError {
@@ -29,7 +29,7 @@ struct State {
 
 #[derive(Debug)]
 pub struct CompletionFence {
-    state: IrqSafeSpinLock<State>,
+    state: SharedRegistryLock<State>,
 }
 
 impl Default for CompletionFence {
@@ -41,7 +41,7 @@ impl Default for CompletionFence {
 impl CompletionFence {
     pub fn new() -> Self {
         Self {
-            state: IrqSafeSpinLock::new(State {
+            state: SharedRegistryLock::new(State {
                 submitted: false,
                 result: None,
                 waiters: BTreeMap::new(),
@@ -85,10 +85,14 @@ impl CompletionFence {
 
 impl narf_filesystem::DrmFence for CompletionFence {
     fn is_signalled(&self) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.result().is_some()
     }
 
     fn status(&self) -> i32 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         match self.result() {
             None => 0,
             Some(Ok(())) => 1,
@@ -98,6 +102,8 @@ impl narf_filesystem::DrmFence for CompletionFence {
     }
 
     fn is_submit_ready(&self) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         let state = self.state.lock();
         state.submitted || state.result.is_some()
     }
@@ -131,6 +137,41 @@ impl narf_filesystem::DrmFence for CompletionFence {
 
     fn timeline_name(&self) -> &str {
         "rcs0"
+    }
+}
+
+/// `Arc<dyn DrmFence>` view of an arena-held completion fence:
+/// the fence object itself lives in the TCB arena, so the
+/// trait-object holder wraps the arena reference.
+#[derive(Debug)]
+struct CompletionFenceRef(narf_lib::tcb_arena::TcbArc<CompletionFence>);
+
+impl narf_filesystem::DrmFence for CompletionFenceRef {
+    fn is_signalled(&self) -> bool {
+        narf_filesystem::DrmFence::is_signalled(&*self.0)
+    }
+    fn status(&self) -> i32 {
+        narf_filesystem::DrmFence::status(&*self.0)
+    }
+    fn is_submit_ready(&self) -> bool {
+        narf_filesystem::DrmFence::is_submit_ready(&*self.0)
+    }
+    fn wait(&self, timeout_ms: u64) -> bool {
+        narf_filesystem::DrmFence::wait(&*self.0, timeout_ms)
+    }
+    fn driver_name(&self) -> &str {
+        narf_filesystem::DrmFence::driver_name(&*self.0)
+    }
+    fn timeline_name(&self) -> &str {
+        narf_filesystem::DrmFence::timeline_name(&*self.0)
+    }
+}
+
+impl CompletionFence {
+    pub fn as_drm_fence(
+        this: &narf_lib::tcb_arena::TcbArc<Self>,
+    ) -> alloc::sync::Arc<dyn narf_filesystem::DrmFence> {
+        alloc::sync::Arc::new(CompletionFenceRef(this.clone()))
     }
 }
 

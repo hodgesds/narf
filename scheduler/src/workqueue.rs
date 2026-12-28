@@ -62,7 +62,6 @@
 
 extern crate alloc;
 
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::future::Future;
@@ -70,6 +69,7 @@ use core::pin::Pin;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
+use narf_lib::tcb_arena::{TcbBox, TcbVec};
 
 use narf_lib::percpu::MAX_CPUS;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -77,8 +77,52 @@ use narf_time::timer::{self as wheel, TimerList, TimerRef};
 
 use crate::{Affinity, CpuId, TaskSpec};
 
-/// A sleeping (async) work's future.
-pub type WorkFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+/// A sleeping (async) work's future, in TCB-arena storage: the
+/// work function runs in the work's declared domain while a
+/// pool worker (FRAME) polls and drops it, so the future may
+/// not be keyed to either slab. Construct with [`work_future`].
+pub type WorkFuture = crate::tcb::ArenaFuture;
+
+/// Box `f` as a [`WorkFuture`] in the TCB arena.
+pub fn work_future<F: Future<Output = ()> + Send + 'static>(f: F) -> WorkFuture {
+    crate::tcb::ArenaFuture::new(f)
+}
+
+/// Leak an arena box to `&'static`: workqueues and pools are
+/// never freed, and their storage must not be keyed to the
+/// allocating domain.
+fn leak_tcb<T>(mut boxed: TcbBox<T>) -> &'static T {
+    let ptr = &mut *boxed as *mut T;
+    core::mem::forget(boxed);
+    // SAFETY: leaked arena allocation, never freed or moved.
+    unsafe { &*ptr }
+}
+
+fn tcb_vec_with_capacity<T>(capacity: usize) -> TcbVec<T> {
+    let mut vec = TcbVec::new();
+    vec.reserve(capacity);
+    vec
+}
+
+/// Swap a spare buffer (allocated with no workqueue lock held) into
+/// a live list, moving its entries across. The pool idle/busy lists
+/// and the flush-waiter list grow only this way: a `push` that
+/// reallocates under the pool/flush lock allocates arena memory
+/// while holding an IRQ-safe lock, and that allocation can enter
+/// reclaim against locks the caller already holds. Callers loop:
+/// check room under the lock, drop it, allocate the spare, install,
+/// and only then push into claimed room.
+fn install_spare<T>(live: &mut TcbVec<T>, mut spare: TcbVec<T>) {
+    if spare.capacity() > live.capacity() {
+        spare.append(live);
+        *live = spare;
+    }
+}
+
+/// Capacity a spare must reach so the next push fits.
+fn growth_target<T>(live: &TcbVec<T>) -> usize {
+    (live.capacity() * 2).max(live.len() + 1).max(8)
+}
 
 /// What a work runs (`work_func_t`).
 #[derive(Copy, Clone)]
@@ -360,7 +404,7 @@ pub fn alloc_workqueue(name: &'static str, flags: u32, max_active: usize) -> &'s
     } else {
         max_active
     };
-    let wq: &'static Workqueue = Box::leak(Box::new(Workqueue {
+    let wq: &'static Workqueue = leak_tcb(TcbBox::new(Workqueue {
         name,
         flags,
         max_active,
@@ -376,7 +420,20 @@ pub fn alloc_workqueue(name: &'static str, flags: u32, max_active: usize) -> &'s
     }));
     if flags & WQ_FREEZABLE != 0 {
         // One made during a freeze starts frozen. The registry's lock
-        // orders this against the freeze and the thaw.
+        // orders this against the freeze and the thaw. Growth spares
+        // are allocated outside that lock (see `install_spare`); the
+        // freezing check and the push stay in one final hold.
+        loop {
+            let target = {
+                let list = FREEZABLE.lock();
+                if list.len() < list.capacity() {
+                    break;
+                }
+                growth_target(&list)
+            };
+            let spare = tcb_vec_with_capacity(target);
+            install_spare(&mut FREEZABLE.lock(), spare);
+        }
         let mut list = FREEZABLE.lock();
         if WQ_FREEZING.load(Ordering::Acquire) {
             wq.inner.lock().limit = 0;
@@ -389,7 +446,7 @@ pub fn alloc_workqueue(name: &'static str, flags: u32, max_active: usize) -> &'s
 /// `workqueue_freezing`.
 static WQ_FREEZING: AtomicBool = AtomicBool::new(false);
 /// Every `WQ_FREEZABLE` workqueue (they are never freed).
-static FREEZABLE: IrqSafeSpinLock<Vec<&'static Workqueue>> = IrqSafeSpinLock::new(Vec::new());
+static FREEZABLE: IrqSafeSpinLock<TcbVec<&'static Workqueue>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// `freeze_workqueues_begin`: work queued on a `WQ_FREEZABLE` workqueue
 /// from now on waits on its inactive list. Work already active runs to
@@ -420,13 +477,39 @@ pub fn freeze_workqueues_busy() -> bool {
 /// `thaw_workqueues`: restore each freezable workqueue's `max_active` and
 /// start the work that waited.
 pub fn thaw_workqueues() {
-    let list = FREEZABLE.lock();
-    WQ_FREEZING.store(false, Ordering::Release);
-    for wq in list.iter() {
-        let mut wg = wq.inner.lock();
-        wg.limit = wq.max_active;
-        while wg.nr_active < wg.limit && wg.inactive.len > 0 {
-            activate_inactive(&mut wg);
+    // Snapshot the registry (buffer sized outside its lock) so no
+    // registry or workqueue lock is held across a kick wake. The
+    // freezing flag clears under the registry lock, ordering
+    // against a workqueue created during the thaw: one made after
+    // the snapshot sees the flag clear and starts unfrozen itself.
+    let mut list: Vec<&'static Workqueue> = Vec::new();
+    loop {
+        let len = FREEZABLE.lock().len();
+        if list.capacity() < len {
+            list = Vec::with_capacity(len);
+        }
+        let registry = FREEZABLE.lock();
+        if registry.len() > list.capacity() {
+            continue;
+        }
+        WQ_FREEZING.store(false, Ordering::Release);
+        list.extend_from_slice(&registry);
+        break;
+    }
+    for wq in list {
+        {
+            let mut wg = wq.inner.lock();
+            wg.limit = wq.max_active;
+        }
+        loop {
+            let wake = {
+                let mut wg = wq.inner.lock();
+                if wg.nr_active >= wg.limit || wg.inactive.len == 0 {
+                    break;
+                }
+                activate_inactive(&mut wg)
+            };
+            wake_kicked(wake);
         }
     }
 }
@@ -502,11 +585,11 @@ struct PoolInner {
     nr_starting: usize,
     nr_running: usize,
     /// `idle_list`, oldest first.
-    idle: Vec<IdleWorker>,
+    idle: TcbVec<IdleWorker>,
     next_id: u64,
     /// `busy_hash`: works executing on this pool, with the queue sequence of
     /// the instance (compared by address only; never dereferenced).
-    busy: Vec<(usize, u64)>,
+    busy: TcbVec<(usize, u64)>,
 }
 
 impl PoolInner {
@@ -554,24 +637,29 @@ fn pool_idle_fn(r: TimerRef) {
         &*((r.as_ptr() as *const u8).sub(core::mem::offset_of!(Pool, idle_timer)) as *const Pool)
     };
     let now = wheel::jiffies();
-    let rearm = {
-        let mut g = pool.inner.lock();
-        let mut rearm = None;
-        while g.too_many_workers() {
+    // One reap per lock acquisition: the wake runs after dropping
+    // the pool lock (scheduler/allocator locks never nest inside
+    // it), and the worker is marked `woken` under the lock so the
+    // next round picks a different one. By reference: the worker
+    // drops its own entry when it runs.
+    let rearm = loop {
+        let wake = {
+            let mut g = pool.inner.lock();
+            if !g.too_many_workers() {
+                break None;
+            }
             let Some(w) = g.idle.iter_mut().find(|w| !w.woken) else {
-                break;
+                break None;
             };
             let due = w.since + idle_timeout();
             if now < due {
-                rearm = Some(due);
-                break;
+                break Some(due);
             }
             w.reap = true;
             w.woken = true;
-            // By reference: the worker drops its own entry when it runs.
-            w.waker.wake_by_ref();
-        }
-        rearm
+            w.waker.clone()
+        };
+        wake_kicked(Some(wake));
     };
     if let Some(due) = rearm {
         // SAFETY: the timer lives in a leaked pool.
@@ -632,7 +720,7 @@ static CPU_POOLS: [[AtomicPtr<Pool>; 2]; MAX_CPUS] =
 static UNBOUND_POOL: AtomicPtr<Pool> = AtomicPtr::new(ptr::null_mut());
 
 fn new_pool(cpu: Option<u32>, highpri: bool) -> &'static Pool {
-    Box::leak(Box::new(Pool {
+    leak_tcb(TcbBox::new(Pool {
         mayday_timer: TimerList::new(
             pool_mayday_fn,
             if cpu.is_some() {
@@ -649,12 +737,21 @@ fn new_pool(cpu: Option<u32>, highpri: bool) -> &'static Pool {
             nr_workers: 0,
             nr_starting: 0,
             nr_running: 0,
-            idle: Vec::new(),
+            idle: TcbVec::new(),
             next_id: 0,
-            busy: Vec::new(),
+            busy: TcbVec::new(),
         }),
         nr_done: AtomicU64::new(0),
     }))
+}
+
+/// Address of `cpu`'s normal pool, 0 when unprepared (tests: a
+/// shared pool must not sit in a domain slab window).
+#[doc(hidden)]
+pub fn __pool_addr_for_test(cpu: usize) -> usize {
+    CPU_POOLS
+        .get(cpu)
+        .map_or(0, |p| p[0].load(Ordering::Acquire) as usize)
 }
 
 fn publish(slot: &AtomicPtr<Pool>, cpu: Option<u32>, highpri: bool) -> &'static Pool {
@@ -677,7 +774,9 @@ fn publish(slot: &AtomicPtr<Pool>, cpu: Option<u32>, highpri: bool) -> &'static 
 }
 
 /// `workqueue_init` for `cpu`: its two pools (workers come with work).
-/// Task context (the scheduler's CPU startup, and boot for the unbound pool).
+/// Sleepable context only: the scheduler's per-CPU preparation at
+/// boot / AP entry / hotplug (`prepare_cpu`), so that `queue_work`
+/// on a prepared CPU never allocates a pool under a caller lock.
 pub fn workqueue_prepare_cpu(cpu: usize) {
     if cpu >= MAX_CPUS {
         return;
@@ -698,9 +797,12 @@ fn pool_for(wq: &Workqueue, cpu: usize) -> Option<&'static Pool> {
         // SAFETY: pools are leaked and never freed.
         return Some(unsafe { &*p });
     }
-    // First use on this CPU outside boot: create it unless that would
-    // allocate in interrupt context; then fall back to the unbound pool.
-    if !narf_lib::context::in_irq() {
+    // First use on a CPU that bring-up did not prepare: create the
+    // pools unless that would allocate in atomic context (interrupt
+    // context, or a spinlock held -- `queue_work` is called under
+    // caller locks); then fall back to the unbound pool, which boot
+    // prepares. Prepared CPUs never reach here.
+    if narf_lib::context::may_sleep() {
         workqueue_prepare_cpu(cpu.min(MAX_CPUS - 1));
         let p = slot.load(Ordering::Acquire);
         // SAFETY: as above.
@@ -739,27 +841,43 @@ fn create_worker(pool: &'static Pool) {
 const HIGHPRI_NICE_LEVEL: i8 = -20;
 
 /// `kick_pool`: queued work the pool's running workers will not get to —
-/// wake an idle worker. Returns whether the pool needs a new worker instead
-/// (none idle).
+/// pick an idle worker to wake. Returns whether the pool needs a new
+/// worker instead (none idle), and the waker to wake once the caller
+/// has dropped the pool lock (and any workqueue lock outside it).
+///
+/// The wake itself never runs under the pool lock: it takes scheduler
+/// locks and may allocate, and queueing reaches `kick_pool` from
+/// interrupt context and under the workqueue lock, so waking inline
+/// would order scheduler/allocator locks inside both. The worker is
+/// marked `woken` here, under the lock, so a racing kick picks a
+/// different worker; the clone is woken by reference by the caller
+/// and dropped after, against the still-registered original in the
+/// idle list (refcount-only, IRQ-safe).
 ///
 /// `need_more_worker`: a concurrency-managed (per-CPU) pool needs one only
 /// with no running or starting worker. The unbound pool is not concurrency
 /// managed — Linux's unbound workers carry `WORKER_UNBOUND`, part of
 /// `WORKER_NOT_RUNNING`, so they never count in `nr_running` — and needs
 /// one whenever work is queued; concurrency there is the scheduler's job.
-fn kick_pool(g: &mut PoolInner, managed: bool) -> bool {
+fn kick_pool(g: &mut PoolInner, managed: bool) -> (bool, Option<Waker>) {
     if g.worklist.len == 0 || (managed && (g.nr_running != 0 || g.nr_starting != 0)) {
-        return false;
+        return (false, None);
     }
     if let Some(w) = g.idle.iter_mut().rev().find(|w| !w.woken) {
         // The most recently idle (Linux `first_idle_worker` is the list
         // head, where workers are added).
         w.woken = true;
-        // By reference: no `Waker` is dropped here (IRQ-safe).
-        w.waker.wake_by_ref();
-        return false;
+        return (false, Some(w.waker.clone()));
     }
-    true
+    (true, None)
+}
+
+/// Deliver a [`kick_pool`] wake. Call only with no pool or workqueue
+/// lock held.
+fn wake_kicked(wake: Option<Waker>) {
+    if let Some(w) = wake {
+        w.wake_by_ref();
+    }
 }
 
 /// Queued work found no worker: create one now, or — in interrupt context,
@@ -789,7 +907,7 @@ fn insert_work(wq: &'static Workqueue, pool: &'static Pool, w: &WorkStruct) {
         return;
     }
     wg.nr_active += 1;
-    let need = {
+    let (need, wake) = {
         let mut pg = pool.inner.lock();
         // SAFETY: as above.
         unsafe { pg.worklist.push_back(w) };
@@ -797,6 +915,8 @@ fn insert_work(wq: &'static Workqueue, pool: &'static Pool, w: &WorkStruct) {
         kick_pool(&mut pg, pool.concurrency_managed())
     };
     drop(wg);
+    // Wake with neither the pool nor the workqueue lock held.
+    wake_kicked(wake);
     if need {
         need_worker(pool);
     }
@@ -1089,7 +1209,10 @@ fn try_to_grab_pending(w: &WorkStruct, timer: Option<&TimerList>) -> Grab {
                 unsafe { rl.unlink(w) };
                 w.flags.fetch_and(!ON_RESCUER, Ordering::AcqRel);
                 wg.nr_active -= 1;
-                activate_inactive(&mut wg);
+                let wake = activate_inactive(&mut wg);
+                drop(rl);
+                drop(wg);
+                wake_kicked(wake);
                 return Grab::Grabbed(true);
             }
         }
@@ -1102,32 +1225,34 @@ fn try_to_grab_pending(w: &WorkStruct, timer: Option<&TimerList>) -> Grab {
         w.flags.fetch_and(!ON_POOL, Ordering::AcqRel);
         drop(pg);
         wg.nr_active -= 1;
-        activate_inactive(&mut wg);
+        let wake = activate_inactive(&mut wg);
+        drop(wg);
+        wake_kicked(wake);
         return Grab::Grabbed(true);
     }
     Grab::Retry
 }
 
 /// One inactive work becomes active, if `max_active` allows
-/// (`pwq_activate_first_inactive`). Workqueue lock held.
-fn activate_inactive(wg: &mut WqInner) {
+/// (`pwq_activate_first_inactive`). Workqueue lock held; returns the
+/// kick wake for the caller to deliver after dropping that lock
+/// ([`wake_kicked`]).
+fn activate_inactive(wg: &mut WqInner) -> Option<Waker> {
     // Called right after an active slot was released, or by the thaw. A
     // frozen workqueue (`limit` 0) keeps its work inactive.
     if wg.nr_active >= wg.limit {
-        return;
+        return None;
     }
-    let Some(w) = wg.inactive.pop_front() else {
-        return;
-    };
+    let w = wg.inactive.pop_front()?;
     w.flags.fetch_and(!INACTIVE, Ordering::AcqRel);
     let pool = w.pool.load(Ordering::Acquire);
     if pool.is_null() {
-        return;
+        return None;
     }
     // SAFETY: pools are leaked.
     let pool: &'static Pool = unsafe { &*pool };
     wg.nr_active += 1;
-    let need_worker = {
+    let (need_worker, wake) = {
         let mut pg = pool.inner.lock();
         // SAFETY: just unlinked; still pending and owned by its queueing.
         unsafe { pg.worklist.push_back(w) };
@@ -1139,6 +1264,7 @@ fn activate_inactive(wg: &mut WqInner) {
         // manager timer does on the next jiffy.
         arm_mayday(pool);
     }
+    wake
 }
 
 /// Whether an instance of `w` queued at or before `seq` is executing on
@@ -1160,7 +1286,7 @@ fn running_upto(w: &WorkStruct, seq: u64) -> bool {
 }
 
 /// Flush waiters, woken whenever a work finishes.
-static FLUSH_WAITERS: IrqSafeSpinLock<Vec<Waker>> = IrqSafeSpinLock::new(Vec::new());
+static FLUSH_WAITERS: IrqSafeSpinLock<TcbVec<Waker>> = IrqSafeSpinLock::new(TcbVec::new());
 /// How many wakers [`FLUSH_WAITERS`] holds, so a completion with nobody
 /// waiting skips the lock. Written only under that lock.
 static NR_FLUSH_WAITERS: AtomicUsize = AtomicUsize::new(0);
@@ -1174,13 +1300,32 @@ fn wake_flushers() {
     if NR_FLUSH_WAITERS.load(Ordering::Relaxed) == 0 {
         return;
     }
-    let ws = {
-        let mut waiters = FLUSH_WAITERS.lock();
-        NR_FLUSH_WAITERS.store(0, Ordering::Relaxed);
-        core::mem::take(&mut *waiters)
-    };
-    for w in ws {
-        w.wake();
+    // Drain in stack batches and wake outside the lock, keeping
+    // the waiters buffer (and its capacity) in place: replacing it
+    // with an empty vec made the next registration reallocate
+    // under this lock. The count is republished from the live
+    // length each round, so a waiter registering mid-drain is
+    // either drained by a later round or left counted for the
+    // next completion.
+    loop {
+        let mut batch: [Option<Waker>; 16] = [const { None }; 16];
+        let taken = {
+            let mut waiters = FLUSH_WAITERS.lock();
+            let mut taken = 0;
+            while taken < batch.len() {
+                let Some(waker) = waiters.pop() else { break };
+                batch[taken] = Some(waker);
+                taken += 1;
+            }
+            NR_FLUSH_WAITERS.store(waiters.len(), Ordering::Relaxed);
+            taken
+        };
+        if taken == 0 {
+            return;
+        }
+        for w in batch.into_iter().flatten() {
+            w.wake();
+        }
     }
 }
 
@@ -1188,6 +1333,13 @@ fn wake_flushers() {
 #[doc(hidden)]
 pub fn __flush_waiters() -> usize {
     FLUSH_WAITERS.lock().len()
+}
+
+/// Test-only: flush-waiter buffer capacity, retained across wakes
+/// so re-registration does not reallocate under the lock.
+#[doc(hidden)]
+pub fn __flush_waiter_capacity() -> usize {
+    FLUSH_WAITERS.lock().capacity()
 }
 
 /// Resolves once `done` holds; re-checked whenever any work finishes.
@@ -1199,17 +1351,27 @@ impl<F: FnMut() -> bool + Unpin> Future for WaitUntil<F> {
         if (self.0)() {
             return Poll::Ready(());
         }
-        {
-            // The count stays up until `wake_flushers` takes the waker:
-            // dropping it right after the push hid every registered waiter
-            // from the completions that should wake it. A waiter re-polled
-            // before a completion (a spinning `drive`, a re-woken task) is
-            // already listed: pushing again grew the list without bound.
-            let mut waiters = FLUSH_WAITERS.lock();
-            if !waiters.iter().any(|w| w.will_wake(cx.waker())) {
-                waiters.push(cx.waker().clone());
-                NR_FLUSH_WAITERS.store(waiters.len(), Ordering::Relaxed);
-            }
+        // The count stays up until `wake_flushers` takes the waker:
+        // dropping it right after the push hid every registered waiter
+        // from the completions that should wake it. A waiter re-polled
+        // before a completion (a spinning `drive`, a re-woken task) is
+        // already listed: pushing again grew the list without bound.
+        // Growth spares are allocated outside the lock (`install_spare`).
+        loop {
+            let target = {
+                let mut waiters = FLUSH_WAITERS.lock();
+                if waiters.iter().any(|w| w.will_wake(cx.waker())) {
+                    break;
+                }
+                if waiters.len() < waiters.capacity() {
+                    waiters.push(cx.waker().clone());
+                    NR_FLUSH_WAITERS.store(waiters.len(), Ordering::Relaxed);
+                    break;
+                }
+                growth_target(&waiters)
+            };
+            let spare = tcb_vec_with_capacity(target);
+            install_spare(&mut FLUSH_WAITERS.lock(), spare);
         }
         core::sync::atomic::fence(Ordering::SeqCst);
         // Re-check after registering: a completion in between woke nobody.
@@ -1305,6 +1467,9 @@ pub fn flush_work_blocking(w: &WorkStruct) -> bool {
 /// Poll `f` to completion, running executor rounds (the workers) between
 /// polls so the work being waited for can finish on this CPU too.
 fn drive<F: Future>(f: F) -> F::Output {
+    // A blocking flush/cancel waits for a worker that may need a
+    // lock the caller holds: a sleep in atomic context.
+    narf_lib::context::might_sleep("blocking workqueue flush/cancel");
     let mut f = core::pin::pin!(f);
     let waker = Waker::noop();
     let mut cx = Context::from_waker(waker);
@@ -1336,6 +1501,8 @@ struct Tracked {
 impl Future for Tracked {
     type Output = ();
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        // Enumerated ABI crossing, per poll (see process_one).
+        narf_lib::boundary::record_abi_crossing(narf_lib::boundary::AbiCrossing::WorkqueueDispatch);
         let pool = self.pool;
         if self.asleep {
             pool.inner.lock().nr_running += 1;
@@ -1343,17 +1510,18 @@ impl Future for Tracked {
         }
         let outcome = {
             let _scope = crate::domain_scope::BuiltinDomainScope::enter(self.domain);
-            self.fut.as_mut().poll(cx)
+            self.fut.poll(cx)
         };
         match outcome {
             Poll::Ready(()) => Poll::Ready(()),
             Poll::Pending => {
                 self.asleep = true;
-                let need_worker = {
+                let (need_worker, wake) = {
                     let mut g = pool.inner.lock();
                     g.nr_running -= 1;
                     kick_pool(&mut g, pool.concurrency_managed())
                 };
+                wake_kicked(wake);
                 if need_worker {
                     worker_needed(pool);
                 }
@@ -1367,16 +1535,24 @@ impl Future for Tracked {
 /// or past the limit send its rescuer-backed work to the rescuers
 /// (`send_mayday`). Task or timer context.
 fn worker_needed(pool: &'static Pool) {
-    let (at_limit, starting) = {
+    let (at_limit, starting, wake) = {
         let mut g = pool.inner.lock();
         if let Some(w) = g.idle.iter_mut().rev().find(|w| !w.woken) {
-            // An idle worker takes it.
+            // An idle worker takes it; woken after the lock drops.
             w.woken = true;
-            w.waker.wake_by_ref();
-            return;
+            (false, false, Some(w.waker.clone()))
+        } else {
+            (
+                g.nr_workers >= MAX_WORKERS_PER_POOL,
+                g.nr_starting != 0,
+                None,
+            )
         }
-        (g.nr_workers >= MAX_WORKERS_PER_POOL, g.nr_starting != 0)
     };
+    if wake.is_some() {
+        wake_kicked(wake);
+        return;
+    }
     if starting {
         // One is on its way and will take the work.
         return;
@@ -1391,7 +1567,7 @@ fn worker_needed(pool: &'static Pool) {
 /// `send_mayday`: move this pool's queued works of `WQ_MEM_RECLAIM`
 /// workqueues to their rescuers.
 fn send_mayday(pool: &'static Pool) {
-    let mut moved: Vec<&'static WorkStruct> = Vec::new();
+    let mut moved: TcbVec<&'static WorkStruct> = TcbVec::new();
     {
         let mut g = pool.inner.lock();
         let mut cur = g.worklist.head;
@@ -1444,7 +1620,20 @@ async fn process_one(pool: &'static Pool, w: &'static WorkStruct) {
         // SAFETY: workqueues are leaked and never freed.
         (!p.is_null()).then(|| unsafe { &*p })
     };
-    pool.inner.lock().busy.push((addr, seq));
+    // Busy-list growth allocates outside the pool lock
+    // (`install_spare`); the push itself only writes claimed room.
+    loop {
+        let target = {
+            let mut g = pool.inner.lock();
+            if g.busy.len() < g.busy.capacity() {
+                g.busy.push((addr, seq));
+                break;
+            }
+            growth_target(&g.busy)
+        };
+        let spare = tcb_vec_with_capacity(target);
+        install_spare(&mut pool.inner.lock().busy, spare);
+    }
     // `set_work_pool_and_clear_pending`: from here the work may requeue
     // itself, and may free itself — nothing below reads `w`.
     w.flags.fetch_and(!PENDING, Ordering::AcqRel);
@@ -1455,7 +1644,13 @@ async fn process_one(pool: &'static Pool, w: &'static WorkStruct) {
         WorkFn::Sync(f) => {
             // Built-in domain scoping (#4011 S4): FRAME is a no-op
             // scope, so undeclared work runs exactly as before.
+            // Enumerated ABI crossing: workqueue dispatch enters
+            // the declared domain and re-narrows on return.
+            narf_lib::boundary::record_abi_crossing(
+                narf_lib::boundary::AbiCrossing::WorkqueueDispatch,
+            );
             let _scope = crate::domain_scope::BuiltinDomainScope::enter(domain);
+            debug_assert_eq!(narf_arch::current_domain_byte(), domain.raw());
             f(r);
         }
         WorkFn::Async(f) => {
@@ -1482,9 +1677,12 @@ async fn process_one(pool: &'static Pool, w: &'static WorkStruct) {
     }
     pool.nr_done.fetch_add(1, Ordering::Relaxed);
     if let Some(wq) = wq {
-        let mut wg = wq.inner.lock();
-        wg.nr_active -= 1;
-        activate_inactive(&mut wg);
+        let wake = {
+            let mut wg = wq.inner.lock();
+            wg.nr_active -= 1;
+            activate_inactive(&mut wg)
+        };
+        wake_kicked(wake);
     }
     wake_flushers();
 }
@@ -1502,9 +1700,14 @@ impl Future for IdleWait {
     type Output = bool;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<bool> {
         let (pool, id) = (self.pool, self.id);
-        let (done, too_many) = {
+        // Idle-list growth allocates outside the pool lock
+        // (`install_spare`): the `None` arm below reports the spare
+        // size it needs instead of pushing into a full buffer, and
+        // this loop installs the spare and re-polls the match. No
+        // count changes on that path, so re-entering is exact.
+        let (done, too_many) = loop {
             let mut g = pool.inner.lock();
-            match g.idle.iter().position(|w| w.id == id) {
+            break match g.idle.iter().position(|w| w.id == id) {
                 Some(pos) if g.idle[pos].woken => {
                     // `worker_leave_idle`.
                     let w = g.idle.remove(pos);
@@ -1529,6 +1732,13 @@ impl Future for IdleWait {
                     // Work arrived before this worker went idle.
                     (true, false)
                 }
+                None if g.idle.len() >= g.idle.capacity() => {
+                    let target = growth_target(&g.idle);
+                    drop(g);
+                    let spare = tcb_vec_with_capacity(target);
+                    install_spare(&mut pool.inner.lock().idle, spare);
+                    continue;
+                }
                 None => {
                     // `worker_enter_idle`.
                     g.nr_running -= 1;
@@ -1542,7 +1752,7 @@ impl Future for IdleWait {
                     });
                     (false, g.too_many_workers())
                 }
-            }
+            };
         };
         if done {
             return Poll::Ready(false);
@@ -1596,7 +1806,8 @@ async fn worker_main(pool: &'static Pool, id: u64) {
         // remaining queued works onto other workers instead of this one
         // running them in turn.
         if !pool.concurrency_managed() {
-            let need = kick_pool(&mut pool.inner.lock(), false);
+            let (need, wake) = kick_pool(&mut pool.inner.lock(), false);
+            wake_kicked(wake);
             if need {
                 worker_needed(pool);
             }

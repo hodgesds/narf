@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! The kernel crates' names, for the module build.
 //!
@@ -653,6 +654,15 @@ pub mod narf_bus {
         }
     }
 
+    pub mod dma {
+        pub fn configure_masked(
+            _device: &super::BusDevice,
+            mask: u64,
+        ) -> Result<super::super::narf_io::DmaDevice, super::super::narf_io::IoError> {
+            super::super::narf_io::DmaDevice::for_token(super::super::device(), mask)
+        }
+    }
+
     /// The probed function, as the driver's owners carry it.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct BusDevice {
@@ -702,6 +712,55 @@ pub mod narf_io {
     use super::narf_lib::sync::IrqSafeSpinLock;
     use super::*;
 
+    #[derive(Clone, Debug)]
+    pub struct DmaDevice {
+        token: u64,
+        mask: u64,
+    }
+    impl DmaDevice {
+        pub const fn coherent() -> Self {
+            Self {
+                token: 0,
+                mask: u64::MAX,
+            }
+        }
+        pub fn for_token(token: u64, mask: u64) -> Result<Self, IoError> {
+            if token == 0 || mask < u32::MAX.into() {
+                return Err(IoError);
+            }
+            Ok(Self { token, mask })
+        }
+        pub fn alloc_coherent(&self, len: usize, _domain: DomainId) -> Result<DmaBuffer, IoError> {
+            let dev = if self.token == 0 {
+                device()
+            } else {
+                self.token
+            };
+            let (mut cpu, mut bus, mut got) = (0, 0, 0);
+            // SAFETY: mutable local outputs; the kernel checks the retained
+            // device token and bounds the mapped allocation to the mask.
+            let handle = unsafe {
+                ffi::narf_dma_alloc_mapped(
+                    dev,
+                    len,
+                    addr_bits(self.mask),
+                    &mut cpu,
+                    &mut bus,
+                    &mut got,
+                )
+            };
+            if handle == 0 || cpu == 0 || got < len {
+                return Err(IoError);
+            }
+            Ok(DmaBuffer {
+                cpu,
+                bus,
+                len,
+                origin: Origin::Scoped { dev, handle },
+            })
+        }
+    }
+
     /// Device-visible address.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct DmaAddr(u64);
@@ -739,6 +798,7 @@ pub mod narf_io {
     enum Origin {
         Pooled { pool: usize, class: usize },
         Direct { handle: u64 },
+        Scoped { dev: u64, handle: u64 },
     }
 
     /// A coherent buffer: `len` bytes at `cpu` (CPU) / `bus` (device).
@@ -835,6 +895,12 @@ pub mod narf_io {
         })
     }
 
+    /// Module CPU packet storage uses the token-scoped kernel allocation
+    /// ABI; the network bridge copies its initialized bytes, never its IOVA.
+    pub fn alloc_staging(len: usize, domain: DomainId) -> Result<DmaBuffer, IoError> {
+        alloc_coherent(len, domain)
+    }
+
     /// `narf_io::alloc_coherent`: no address limit.
     pub fn alloc_coherent(len: usize, domain: DomainId) -> Result<DmaBuffer, IoError> {
         alloc_coherent_masked(len, domain, u64::MAX)
@@ -880,6 +946,9 @@ pub mod narf_io {
                     cpu: self.cpu,
                     bus: self.bus,
                 }),
+                Origin::Scoped { dev, handle } => {
+                    let _ = unsafe { ffi::narf_dma_free(dev, handle) };
+                }
                 Origin::Direct { handle } => {
                     // SAFETY: `handle` came from this module's allocation on
                     // this device and is freed exactly once, here.

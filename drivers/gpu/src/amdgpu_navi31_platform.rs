@@ -28,7 +28,7 @@ use crate::{
 use core::ops::Range;
 use narf_capabilities::{Cap, Read};
 use narf_graphics_driver::generic::GenericFb;
-use narf_lib::mutex::Mutex;
+use narf_lib::mutex::SharedMutex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -144,7 +144,7 @@ enum Owner {
     ColdBoot(alloc::boxed::Box<boot::ColdBoot>),
 }
 
-static OWNER: Mutex<Option<Owner>> = Mutex::new(None);
+static OWNER: SharedMutex<Option<Owner>> = SharedMutex::new(None);
 
 /// The retained IH dispatch endpoint, once the ColdBoot Ih stage has
 /// enabled the rings. `None` for the Navi32/33 skeleton, before the

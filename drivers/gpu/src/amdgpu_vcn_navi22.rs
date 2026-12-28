@@ -2875,10 +2875,15 @@ pub fn route_interrupts(
     // follows that vector, as the kernel-queue router does.
     match ih.delivery() {
         Delivery::Msi { vector } | Delivery::MsiX { vector } => {
-            narf_interrupts::irq_thread::spawn_irq_thread(vector, router);
+            // Built-in domain scoping (#4011 S4): DRIVER_2 ("graphics").
+            narf_interrupts::irq_thread::spawn_irq_thread_in_domain(
+                vector,
+                router,
+                narf_lib::id::DomainId::DRIVER_2,
+            );
         }
         Delivery::Pending | Delivery::Polling => {
-            narf_scheduler::spawn(router);
+            narf_scheduler::spawn_in_domain(router, narf_lib::id::DomainId::DRIVER_2);
         }
     }
     Ok(())

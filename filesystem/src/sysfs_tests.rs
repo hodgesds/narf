@@ -1324,7 +1324,13 @@ fn smoke_sysfs_net_devices_by_name_and_namespace() -> TestResult {
             old.map(|(_, path)| path.clone())
         };
         events
-            .map(|event| (event.action, event.devpath.clone(), old(&event)))
+            .map(|event| {
+                (
+                    event.action,
+                    String::from(event.devpath.as_str()),
+                    old(&event).map(|path| String::from(path.as_str())),
+                )
+            })
             .collect()
     };
     let path = |name: &str| alloc::format!("/devices/virtual/net/{name}");

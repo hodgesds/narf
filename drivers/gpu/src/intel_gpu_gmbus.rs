@@ -761,7 +761,8 @@ pub const GMBUS_POLL_BUDGET: u32 = 100_000;
 
 /// Serialises GMBUS transfers across every pin and caller
 /// (`display->gmbus.mutex`).
-static GMBUS_MUTEX: narf_lib::sync::IrqSafeSpinLock<()> = narf_lib::sync::IrqSafeSpinLock::new(());
+static GMBUS_MUTEX: narf_lib::sync::SharedRegistryLock<()> =
+    narf_lib::sync::SharedRegistryLock::new(());
 
 /// One message of a combined transfer (`struct i2c_msg`).
 #[derive(Debug)]

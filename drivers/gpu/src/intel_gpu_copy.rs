@@ -21,19 +21,19 @@ const MAX_COPY: u64 = 128 * 1024 * 1024;
 /// publish a relocated binding before successful terminal completion.
 #[derive(Clone, Debug)]
 pub struct CopyRequest {
-    source: Arc<GemObject>,
+    source: narf_lib::tcb_arena::TcbArc<GemObject>,
     source_offset: u64,
-    destination: Arc<GemObject>,
+    destination: narf_lib::tcb_arena::TcbArc<GemObject>,
     destination_offset: u64,
     length: u64,
-    ccs_backup: Option<Arc<GemObject>>,
+    ccs_backup: Option<narf_lib::tcb_arena::TcbArc<GemObject>>,
 }
 
 impl CopyRequest {
     pub fn new(
-        source: Arc<GemObject>,
+        source: narf_lib::tcb_arena::TcbArc<GemObject>,
         source_offset: u64,
-        destination: Arc<GemObject>,
+        destination: narf_lib::tcb_arena::TcbArc<GemObject>,
         destination_offset: u64,
         length: u64,
     ) -> Result<Self, FsError> {
@@ -61,7 +61,7 @@ impl CopyRequest {
         {
             return Err(FsError::Unsupported);
         }
-        if Arc::ptr_eq(&source, &destination)
+        if narf_lib::tcb_arena::TcbArc::ptr_eq(&source, &destination)
             && source_offset < destination_offset + length
             && destination_offset < source_offset + length
         {
@@ -78,9 +78,9 @@ impl CopyRequest {
     }
 
     pub(crate) fn for_migration(
-        source: Arc<GemObject>,
-        destination: Arc<GemObject>,
-        ccs_backup: Option<Arc<GemObject>>,
+        source: narf_lib::tcb_arena::TcbArc<GemObject>,
+        destination: narf_lib::tcb_arena::TcbArc<GemObject>,
+        ccs_backup: Option<narf_lib::tcb_arena::TcbArc<GemObject>>,
         length: u64,
     ) -> Result<Self, FsError> {
         if let Some(ccs) = &ccs_backup {
@@ -99,7 +99,7 @@ impl CopyRequest {
 
     pub(crate) fn validate_pool(
         &self,
-        pool: Option<&Arc<crate::intel_gpu_vram::Vram>>,
+        pool: Option<&narf_lib::tcb_arena::TcbArc<crate::intel_gpu_vram::Vram>>,
     ) -> Result<(), FsError> {
         for object in [&self.source, &self.destination] {
             if object.is_vram() && pool.is_none_or(|pool| !object.in_vram_pool(pool)) {
@@ -226,7 +226,7 @@ impl CopyRequest {
 }
 
 fn mapping(
-    object: Arc<GemObject>,
+    object: narf_lib::tcb_arena::TcbArc<GemObject>,
     va: u64,
     offset: u64,
     length: u64,

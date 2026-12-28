@@ -225,7 +225,7 @@ pub type OppNotifier = Arc<dyn Fn(OppEvent, &Opp) + Send + Sync>;
 
 struct Inner {
     /// Ordered by key, ascending.
-    opps: Vec<Opp>,
+    opps: narf_lib::tcb_arena::TcbVec<Opp>,
     /// `clk_count`: rates per point (default 1).
     clk_count: usize,
     /// `path_count`: interconnect paths per point (default 0).
@@ -235,16 +235,16 @@ struct Inner {
     /// `voltage_tolerance_v1`, percent.
     voltage_tolerance_v1: u64,
     /// `supported_hw`, set by the platform before parsing.
-    supported_hw: Option<Vec<u32>>,
+    supported_hw: Option<narf_lib::tcb_arena::TcbVec<u32>>,
     /// `prop_name`: the `opp-<prop>-<name>` variant to prefer.
-    prop_name: Option<String>,
+    prop_name: Option<narf_lib::tcb_arena::TcbString>,
     /// `clock_latency_ns_max`.
     clock_latency_ns_max: u64,
     /// `shared_opp`: `opp-shared` (several devices, one table).
     shared: bool,
     /// `required_opp_tables`: the tables the points' `required-opps` point
     /// into, in property order.
-    required_tables: Vec<TableRef>,
+    required_tables: narf_lib::tcb_arena::TcbVec<TableRef>,
     /// `parsed_static_opps`.
     parsed_static: u32,
 }
@@ -255,9 +255,9 @@ static NEXT_TABLE_ID: AtomicU64 = AtomicU64::new(1);
 pub struct OppTable {
     id: u64,
     /// The `operating-points-v2` node path, for a firmware table.
-    of_node: Option<String>,
+    of_node: Option<narf_lib::tcb_arena::TcbString>,
     inner: IrqSafeSpinLock<Inner>,
-    notifiers: IrqSafeSpinLock<Vec<(u64, OppNotifier)>>,
+    notifiers: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u64, OppNotifier)>>,
     next_notifier: AtomicU64,
 }
 
@@ -274,9 +274,9 @@ impl OppTable {
     fn with_node(of_node: Option<String>) -> Arc<Self> {
         Arc::new(OppTable {
             id: NEXT_TABLE_ID.fetch_add(1, Ordering::Relaxed),
-            of_node,
+            of_node: of_node.map(|s| narf_lib::tcb_arena::TcbString::copy_from_str(&s)),
             inner: IrqSafeSpinLock::new(Inner {
-                opps: Vec::new(),
+                opps: narf_lib::tcb_arena::TcbVec::new(),
                 clk_count: 1,
                 path_count: 0,
                 regulator_count: -1,
@@ -285,10 +285,10 @@ impl OppTable {
                 prop_name: None,
                 clock_latency_ns_max: 0,
                 shared: false,
-                required_tables: Vec::new(),
+                required_tables: narf_lib::tcb_arena::TcbVec::new(),
                 parsed_static: 0,
             }),
-            notifiers: IrqSafeSpinLock::new(Vec::new()),
+            notifiers: IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new()),
             next_notifier: AtomicU64::new(1),
         })
     }
@@ -322,7 +322,7 @@ impl OppTable {
     /// How other tables' `required-opps` name this one.
     pub fn table_ref(&self) -> TableRef {
         match &self.of_node {
-            Some(p) => TableRef::Node(p.clone()),
+            Some(p) => TableRef::Node(String::from(p.as_str())),
             None => TableRef::Id(self.id),
         }
     }
@@ -333,14 +333,14 @@ impl OppTable {
     pub fn set_supported_hw(&self, versions: &[u32]) {
         let mut g = self.inner.lock();
         if g.supported_hw.is_none() {
-            g.supported_hw = Some(versions.to_vec());
+            g.supported_hw = Some(versions.iter().copied().collect());
         }
     }
 
     /// `dev_pm_opp_set_prop_name`: prefer `opp-microvolt-<name>` (and the
     /// other named variants) over `opp-microvolt`.
     pub fn set_prop_name(&self, name: &str) {
-        self.inner.lock().prop_name = Some(String::from(name));
+        self.inner.lock().prop_name = Some(narf_lib::tcb_arena::TcbString::copy_from_str(name));
     }
 
     /// `dev_pm_opp_set_clkname` with several clocks: the rates per point.
@@ -366,7 +366,7 @@ impl OppTable {
 
     /// A copy of every point, ascending.
     pub fn opps(&self) -> Vec<Opp> {
-        self.inner.lock().opps.clone()
+        self.inner.lock().opps.iter().cloned().collect()
     }
 
     /// `dev_pm_opp_get_opp_count`: the available points.

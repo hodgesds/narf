@@ -86,16 +86,21 @@ pub(crate) struct QueuedRights {
     user: Option<Ucounts>,
     /// Whether an AF_UNIX socket is among them.
     sockets: bool,
+    /// `scm_fp_copy` allocates with GFP_KERNEL_ACCOUNT.
+    _memory: narf_memory::KernelCharge,
 }
 
 impl QueuedRights {
     /// `unix_attach_fds`: `files` are now in flight, counted for the calling
     /// task's user. -ETOOMANYREFS if that user has more in flight than the
-    /// task may have open, unless the task has authority over limits.
+    /// task may have open, unless the task has authority over limits. -ENOMEM if
+    /// its memory cgroup has no room for the list.
     pub(super) fn attach(files: Vec<ScmRightsFile>) -> Result<Self, SockError> {
         if files.is_empty() {
             return Ok(Self::default());
         }
+        let bytes = size_of::<Self>() + files.capacity() * size_of::<ScmRightsFile>();
+        let memory = narf_memory::KernelCharge::current(bytes as u64).ok_or(SockError::NoMemory)?;
         let task = crate::handlers::current_task_id();
         let uid = crate::cred::read(task, |cred| cred.ids.uid);
         let user = Ucounts::of(0, uid, None);
@@ -130,6 +135,7 @@ impl QueuedRights {
             files,
             user: Some(user),
             sockets,
+            _memory: memory,
         })
     }
 

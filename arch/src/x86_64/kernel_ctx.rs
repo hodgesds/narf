@@ -138,7 +138,28 @@ impl KernelContext {
     /// CPU at `entry` with `rsp = stack_top` and `r15 = arg`.
     /// RFLAGS is initialised to IF=1 + reserved bit 1 so a freshly
     /// resumed task runs with interrupts enabled.
-    pub fn fresh(stack_top: u64, entry: u64, arg: u64) -> Self {
+    ///
+    /// `stack_domain` is the protection key the stack pages carry
+    /// (`KernelStack::domain`), or `None` for an ordinary FRAME
+    /// stack. A domain-keyed stack MUST be named here: the executor
+    /// dispatches from neutral FRAME+TCB rights, which deny the
+    /// stack's key, so a fresh context that inherits neutral rights
+    /// faults on the trampoline's first push (the #5554 #DF: PID 1's
+    /// USERSPACE_K stack under FRAME+TCB). Seeding FRAME+TCB+stack
+    /// domain is the narrowest rights set the task can start on —
+    /// its own stack, ordinary kernel memory, and the trap tables.
+    pub fn fresh(stack_top: u64, entry: u64, arg: u64, stack_domain: Option<u8>) -> Self {
+        let (domain_state, domain_kind) = match stack_domain {
+            Some(domain) => (
+                crate::x86_64::pks::pkrs_for_keys(
+                    (1u16 << crate::x86_64::pks::FRAME_KEY)
+                        | (1u16 << crate::x86_64::pks::FRAME_TCB_KEY)
+                        | (1u16 << (domain & 0xF)),
+                ),
+                1,
+            ),
+            None => (0, 0),
+        };
         Self {
             rbx: 0,
             rbp: 0,
@@ -150,10 +171,8 @@ impl KernelContext {
             rip: entry,
             // IF=1 (bit 9) + reserved bit 1.
             rflags: 0x202,
-            // A fresh task inherits the neutral state in which the executor
-            // dispatches it. Its first switch-out captures a concrete state.
-            domain_state: 0,
-            domain_kind: 0,
+            domain_state,
+            domain_kind,
         }
     }
 }
@@ -194,12 +213,31 @@ pub unsafe extern "C" fn kernel_switch(out: *mut KernelContext, incoming: *const
         "pushfq",
         "pop r11",
         "cli",
+        // Stash the return PC BEFORE neutralising rights: the outgoing
+        // stack may be domain-keyed (a nested poll's executor is the
+        // outer task, on its USERSPACE_K stack), and neutral FRAME+TCB
+        // rights deny that key, so reading [rsp] after the WRMSR below
+        // would fault on the very stack being switched away from. The
+        // saved RSP itself is arithmetic (`lea`) and needs no access.
+        "mov r10, [rsp]",
         // Capture task-local domain rights and enter neutral FRAME state before
         // writing `out`. This ordering lets a confined task yield safely even
-        // when its current rights deny scheduler/arch storage. CR4.PKS/PCIDE
-        // are boot-stable; use the maintained cache because a live CR4 read
-        // exits under KVM/SVM.
+        // when its current rights deny scheduler/arch storage. Use the
+        // maintained per-CPU CR4 cache (indexed by TSC_AUX, as in
+        // trap_entry.S) because a live CR4 read exits under KVM/SVM and
+        // the PKS/PCIDE bits are not identical on every CPU during AP
+        // bring-up. Clobbers rax/rcx/rdx only.
+        "cmp qword ptr [rip + NARF_X86_NMI_GS_READY], 0",
+        "je 71f",
+        "rdtscp",
+        "cmp rcx, qword ptr [rip + NARF_X86_PER_CPU_CR4_LEN]",
+        "jae 71f",
+        "lea rax, [rip + NARF_X86_PER_CPU_CR4]",
+        "mov rax, qword ptr [rax + rcx * 8]",
+        "jmp 72f",
+        "71:",
         "mov rax, qword ptr [rip + NARF_X86_CACHED_CR4]",
+        "72:",
         "bt rax, 24",
         "jc 3f",
         "bt rax, 17",
@@ -218,9 +256,10 @@ pub unsafe extern "C" fn kernel_switch(out: *mut KernelContext, incoming: *const
         // 1..=16; a larger tag is a process tag), because doing so strips the
         // user half that the handler still needs. Preserve that root across
         // the context save for the same reason: kind 0, no restore, no swap.
-        "mov r10, r9",
-        "and r10, 0xFFF",
-        "cmp r10, 16",
+        // rax, not r10: r10 holds the stashed return PC.
+        "mov rax, r9",
+        "and rax, 0xFFF",
+        "cmp rax, 16",
         "ja 5f",
         "bts r8, 63",
         "mov cr3, r8",
@@ -233,11 +272,14 @@ pub unsafe extern "C" fn kernel_switch(out: *mut KernelContext, incoming: *const
         "shl rdx, 32",
         "or rax, rdx",
         "mov r8, rax",
-        // PKRS=0 is the neutral FRAME state. As with an identical FRAME CR3,
-        // kind 0 accurately records that no restore is needed on resume.
-        "test r8, r8",
-        "jz 5f",
-        "xor eax, eax",
+        // Save the concrete PKRS even when it is exactly neutral
+        // FRAME+TCB: canonicalising that to kind 0 ("inherit the
+        // dispatcher's rights") is only sound while the dispatcher
+        // is neutral, and a task resumed under a foreign scope's
+        // rights — or a domain-stack task whose yield happened at
+        // neutral rights — would fault on its own stack. The saved
+        // value is the task's rights; restore it verbatim.
+        "mov eax, 0x3ffffffc",
         "xor edx, edx",
         "wrmsr",
         "mov [rdi + 72], r8",
@@ -261,11 +303,11 @@ pub unsafe extern "C" fn kernel_switch(out: *mut KernelContext, incoming: *const
         // above our current rsp which holds the return-PC).
         "lea rax, [rsp + 8]",
         "mov [rdi + 48], rax",
-        // Save the caller's return-PC as `rip`. When something else
+        // Save the caller's return-PC as `rip` (stashed in r10 before
+        // rights were neutralised; see above). When something else
         // later switches back to us, the restore-jump below uses
         // this as the target.
-        "mov rax, [rsp]",
-        "mov [rdi + 56], rax",
+        "mov [rdi + 56], r10",
         // Save current RFLAGS. Only the IF bit is functionally
         // restored on the load side; other bits are caller-saved
         // per SysV. Critical for the preempt-from-trap path where
@@ -308,6 +350,28 @@ pub unsafe extern "C" fn kernel_switch(out: *mut KernelContext, incoming: *const
         "je 8f",
         "jmp 9f",
         "7:",
+        // Only write IA32_PKRS when CR4.PKS is live on THIS CPU (per-CPU
+        // cache, as on the save side): a context seeded before PKS was
+        // armed, or saved on a PKS CPU and resumed where the bit is
+        // not yet mirrored, must not #GP here. rdx holds the incoming
+        // RFLAGS; stash it in r10 across the RDTSCP sequence, which
+        // clobbers rax/rcx/rdx. No stack is touched: rsp already names
+        // the incoming stack, whose key neutral rights may deny.
+        "mov r10, rdx",
+        "cmp qword ptr [rip + NARF_X86_NMI_GS_READY], 0",
+        "je 71f",
+        "rdtscp",
+        "cmp rcx, qword ptr [rip + NARF_X86_PER_CPU_CR4_LEN]",
+        "jae 71f",
+        "lea rax, [rip + NARF_X86_PER_CPU_CR4]",
+        "mov rax, qword ptr [rax + rcx * 8]",
+        "jmp 72f",
+        "71:",
+        "mov rax, qword ptr [rip + NARF_X86_CACHED_CR4]",
+        "72:",
+        "mov rdx, r10",
+        "bt rax, 24",
+        "jnc 9f",
         "mov rax, r8",
         "mov r10, rdx",
         "shr rdx, 32",
@@ -316,6 +380,26 @@ pub unsafe extern "C" fn kernel_switch(out: *mut KernelContext, incoming: *const
         "mov rdx, r10",
         "jmp 9f",
         "8:",
+        // Same guard for the PCID restore: a CR3 write with the
+        // NOFLUSH bit #GPs where CR4.PCIDE is clear (a CPU whose CPUID
+        // masks PCID, resumed onto after saving on a PCIDE CPU).
+        // Skipping leaves the current root live; its kernel half is
+        // shared, so the incoming stack stays reachable.
+        "mov r10, rdx",
+        "cmp qword ptr [rip + NARF_X86_NMI_GS_READY], 0",
+        "je 71f",
+        "rdtscp",
+        "cmp rcx, qword ptr [rip + NARF_X86_PER_CPU_CR4_LEN]",
+        "jae 71f",
+        "lea rax, [rip + NARF_X86_PER_CPU_CR4]",
+        "mov rax, qword ptr [rax + rcx * 8]",
+        "jmp 72f",
+        "71:",
+        "mov rax, qword ptr [rip + NARF_X86_CACHED_CR4]",
+        "72:",
+        "mov rdx, r10",
+        "bt rax, 17",
+        "jnc 9f",
         "bts r8, 63",
         "mov cr3, r8",
         "9:",
@@ -369,7 +453,7 @@ pub mod tests {
 
     /// Sanity: `fresh()` populates the fields the asm expects.
     fn smoke_kernel_ctx_fresh_layout() -> TestResult {
-        let ctx = KernelContext::fresh(0xFFFF_FFFF_8000_DEAD, 0xFFFF_FFFF_8000_BEEF, 42);
+        let ctx = KernelContext::fresh(0xFFFF_FFFF_8000_DEAD, 0xFFFF_FFFF_8000_BEEF, 42, None);
         if ctx.rsp != 0xFFFF_FFFF_8000_DEAD {
             return TestResult::Fail("rsp wrong");
         }
@@ -381,6 +465,25 @@ pub mod tests {
         }
         if ctx.rbx != 0 || ctx.rbp != 0 || ctx.r12 != 0 || ctx.r13 != 0 || ctx.r14 != 0 {
             return TestResult::Fail("callee-saved should be zeroed on fresh");
+        }
+        if ctx.domain_kind != 0 {
+            return TestResult::Fail("FRAME stack should inherit neutral rights");
+        }
+        // A domain-keyed stack (USERSPACE_K = 8, PID 1's stack)
+        // seeds FRAME+TCB+stack-domain PKRS, never neutral: neutral
+        // denies the stack key and the trampoline's first push
+        // faults. Every other key stays denied.
+        let dom = KernelContext::fresh(0x1000, 0x2000, 0, Some(8));
+        let want = crate::x86_64::pks::pkrs_for_keys(
+            (1u16 << crate::x86_64::pks::FRAME_KEY)
+                | (1u16 << crate::x86_64::pks::FRAME_TCB_KEY)
+                | (1u16 << 8),
+        );
+        if dom.domain_kind != 1 || dom.domain_state != want {
+            return TestResult::Fail("domain stack fresh rights are not FRAME+TCB+domain");
+        }
+        if dom.domain_state == crate::x86_64::pks::pkrs_for_neutral_frame() {
+            return TestResult::Fail("domain stack seeded neutral rights");
         }
         TestResult::Pass
     }
@@ -454,6 +557,7 @@ pub mod tests {
             stack_top,
             child_trampoline as usize as u64,
             /* arg = */ 0xDEAD_BEEF,
+            None,
         );
 
         // Publish the contexts so child_body can find them.
@@ -588,7 +692,8 @@ pub mod tests {
         // Case 1: switch in with IF=1 stored in child_ctx. Child
         // should observe IF=1.
         let mut main_ctx = KernelContext::default();
-        let mut child_ctx = KernelContext::fresh(stack_top, child_trampoline as usize as u64, 0);
+        let mut child_ctx =
+            KernelContext::fresh(stack_top, child_trampoline as usize as u64, 0, None);
         // KernelContext::fresh seeds rflags = 0x202 (IF=1). Verify.
         if child_ctx.rflags & 0x200 == 0 {
             return TestResult::Fail("fresh() didn't set IF=1 in rflags");
@@ -629,7 +734,8 @@ pub mod tests {
         // Case 2: switch in with IF=0. Child observes IF=0.
         CHILD_IF_OBSERVED.store(0xFFFF, Ordering::Release);
         let mut main_ctx = KernelContext::default();
-        let mut child_ctx = KernelContext::fresh(stack_top, child_trampoline as usize as u64, 0);
+        let mut child_ctx =
+            KernelContext::fresh(stack_top, child_trampoline as usize as u64, 0, None);
         child_ctx.rflags = 0x2; // reserved bit 1 only; IF=0
         CHILD_CTX.store(&mut child_ctx as *mut _ as u64, Ordering::Release);
         MAIN_CTX.store(&mut main_ctx as *mut _ as u64, Ordering::Release);
@@ -688,7 +794,8 @@ pub mod tests {
         let mut stack = alloc::boxed::Box::<[u8; 8192]>::new([0u8; 8192]);
         let stack_top = (stack.as_mut_ptr() as u64).wrapping_add(8192) & !0xFu64;
         let mut main_ctx = KernelContext::default();
-        let mut child_ctx = KernelContext::fresh(stack_top, child_trampoline as usize as u64, 0);
+        let mut child_ctx =
+            KernelContext::fresh(stack_top, child_trampoline as usize as u64, 0, None);
         CHILD_CTX.store(&mut child_ctx as *mut _ as u64, Ordering::Release);
         MAIN_CTX.store(&mut main_ctx as *mut _ as u64, Ordering::Release);
 

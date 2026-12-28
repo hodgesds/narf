@@ -58,12 +58,12 @@
 use crate::devfs_pty::{Termios, WinSize};
 use crate::ntty::{self, LineState, OutputState};
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use narf_drivers_serial::uart_8250::Uart8250;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 /// Which device a [`TtyPort`] drives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,7 +91,7 @@ impl PortKind {
 
 /// Typed characters that wait for the line discipline.
 struct Typed {
-    queue: VecDeque<u8>,
+    queue: narf_lib::tcb_arena::TcbDeque<u8>,
     /// How many of them [`TtyPort::typed_chars`] has looked at.
     seen: usize,
 }
@@ -99,7 +99,7 @@ struct Typed {
 impl Typed {
     const fn new() -> Self {
         Self {
-            queue: VecDeque::new(),
+            queue: narf_lib::tcb_arena::TcbDeque::new(),
             seen: 0,
         }
     }
@@ -507,7 +507,9 @@ impl TtyPort {
             return;
         }
         let bytes: &[u8] = if t.parmrk() { &[0xff, 0, 0] } else { &[0] };
-        self.keys.lock().queue.extend(bytes);
+        for &b in bytes {
+            self.keys.lock().queue.push_back(b);
+        }
     }
 
     /// Pull the device's next input byte: the UART's received bytes for
@@ -612,7 +614,9 @@ impl TtyPort {
             let mut keys = self.keys.lock();
             let room = VT_KEYS_MAX.saturating_sub(keys.queue.len());
             let typed = bytes.len().min(room);
-            keys.queue.extend(&bytes[..typed]);
+            for &b in &bytes[..typed] {
+                keys.queue.push_back(b);
+            }
             typed
         };
         if typed != 0 {
@@ -1096,7 +1100,9 @@ pub(crate) fn deliver_keys(active: u32) {
             ACT_KEYS.lock().push((active, act));
         }
         let room = VT_KEYS_MAX.saturating_sub(keys.queue.len());
-        keys.queue.extend(typed.drain(..).take(room));
+        for b in typed.drain(..).take(room) {
+            keys.queue.push_back(b);
+        }
     }
 }
 
@@ -1130,7 +1136,7 @@ pub(crate) enum SwitchKey {
 
 /// Such keys and the VT that each was pressed on, until [`keyboard_work`] acts on
 /// them.
-static ACT_KEYS: IrqSafeSpinLock<Vec<(u32, ActKey)>> = IrqSafeSpinLock::new(Vec::new());
+static ACT_KEYS: IrqSafeSpinLock<TcbVec<(u32, ActKey)>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// What a control function in the output of `vt` asks for (installed by the userspace
 /// crate as `narf_console`'s event hook). The CPU may hold the line discipline's lock of
@@ -1145,7 +1151,9 @@ pub fn vt_event(vt: u32, event: narf_console::vt::VtEvent) {
             if keys.queue.len() + answer.len() > VT_KEYS_MAX {
                 return;
             }
-            keys.queue.extend(answer);
+            for &b in answer {
+                keys.queue.push_back(b);
+            }
         }
         VtEvent::Keyboard { on, off } => {
             crate::vt::set_kbd_modes(vt, on, off);
@@ -1788,7 +1796,7 @@ pub fn __test_reset_raw() {
 // ── Tests ────────────────────────────────────────────────────────────────────
 
 /// Capture sink for the output tests: what the VTs write to their screens.
-static CAPTURE: IrqSafeSpinLock<Vec<u8>> = IrqSafeSpinLock::new(Vec::new());
+static CAPTURE: IrqSafeSpinLock<TcbVec<u8>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Have VT output go to [`CAPTURE`] for as long as the value is there.
 struct Capture((usize, usize));
@@ -1833,7 +1841,7 @@ fn smoke_console_userspace_write_honours_opost() -> narf_kernel_test::TestResult
     VT.set_termios(t.raw);
     CAPTURE.lock().clear();
     let n = VT.write_user(b"a\nb");
-    let cooked = CAPTURE.lock().clone();
+    let cooked = CAPTURE.lock().as_slice().to_vec();
 
     // Clearing OPOST (c_oflag bit 0) is what cfmakeraw does.
     let mut oflag = u32::from_ne_bytes(t.raw[4..8].try_into().unwrap());
@@ -1842,7 +1850,7 @@ fn smoke_console_userspace_write_honours_opost() -> narf_kernel_test::TestResult
     VT.set_termios(t.raw);
     CAPTURE.lock().clear();
     VT.write_user(b"a\nb");
-    let raw = CAPTURE.lock().clone();
+    let raw = CAPTURE.lock().as_slice().to_vec();
 
     VT.set_termios(saved_termios);
     drop(capture);
@@ -1911,10 +1919,10 @@ fn smoke_console_serial_and_vt_are_separate_ttys() -> narf_kernel_test::TestResu
     __test_reset_raw();
     let capture = Capture::install();
     SERIAL.write_user(b"serial-only");
-    let fb_after_serial = CAPTURE.lock().clone();
+    let fb_after_serial = CAPTURE.lock().as_slice().to_vec();
     CAPTURE.lock().clear();
     VT.write_user(b"vt");
-    let fb_after_vt = CAPTURE.lock().clone();
+    let fb_after_vt = CAPTURE.lock().as_slice().to_vec();
     drop(capture);
 
     SERIAL.set_fg_pgrp(41);

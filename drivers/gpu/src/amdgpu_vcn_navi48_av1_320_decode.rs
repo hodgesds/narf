@@ -40,7 +40,14 @@ impl<I: Io + Send> Engine<I> {
         if self.reg(RPTR)? != self.wptr {
             return Err(Error::Busy);
         }
-        let decode_msg = d::keyframe_message(picture)?;
+        // Heap, not the async frame: the 3828-byte message is held
+        // across the arena-zeroing awaits below, and by value it put
+        // this future's poll frame over the 8 KiB budget on aarch64.
+        let mut decode_msg = alloc::vec![0u8; 3828];
+        let Ok(decode_msg_buf) = decode_msg.as_mut_slice().try_into() else {
+            return Err(Error::Invalid);
+        };
+        d::keyframe_message_into(picture, decode_msg_buf)?;
         let create = d::ib(base, d::Phase::Create)?;
         let decode = d::ib(base, d::Phase::Decode)?;
         let destroy = d::ib(base, d::Phase::Destroy)?;

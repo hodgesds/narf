@@ -243,9 +243,9 @@ enum Handled {
     Pass,
     /// `RX_HANDLER_EXACT`.
     Exact,
-    /// The handler took the frame (`RX_HANDLER_CONSUMED`;
-    /// `RX_HANDLER_ANOTHER` re-delivers on its own device and answers
-    /// consumed).
+    /// `RX_HANDLER_ANOTHER`.
+    Another(Box<NetIfaceSnapshot>),
+    /// The handler took the frame (`RX_HANDLER_CONSUMED`).
     Consumed,
 }
 
@@ -260,6 +260,9 @@ enum Handled {
 fn run_rx_handler(dev: &NetIfaceSnapshot, skb: &mut RxSkb<'_>) -> Handled {
     if crate::iface::netdev_rx_handler(&dev.name).is_none() {
         return Handled::Pass;
+    }
+    if !crate::macvlan::defrag_multicast(dev, skb) {
+        return Handled::Consumed;
     }
     let mut meta = skb.meta;
     meta.vlan_tag = None;
@@ -277,6 +280,13 @@ fn run_rx_handler(dev: &NetIfaceSnapshot, skb: &mut RxSkb<'_>) -> Handled {
     match crate::iface::run_rx_handler(dev, frame, &meta, queue) {
         crate::iface::RxHandlerResult::Consumed => Handled::Consumed,
         crate::iface::RxHandlerResult::Exact => Handled::Exact,
+        crate::iface::RxHandlerResult::Another(uid, pkt_type) => match another(uid) {
+            Some(dev) => {
+                skb.pkt_type = pkt_type.unwrap_or(skb.pkt_type);
+                Handled::Another(dev)
+            }
+            None => Handled::Consumed,
+        },
         crate::iface::RxHandlerResult::Pass(Some((start, end))) if start <= end => {
             let end = end.min(frame.len());
             let start = start.min(end);
@@ -292,6 +302,12 @@ fn run_rx_handler(dev: &NetIfaceSnapshot, skb: &mut RxSkb<'_>) -> Handled {
         }
         crate::iface::RxHandlerResult::Pass(_) => Handled::Pass,
     }
+}
+
+/// The device of `RX_HANDLER_ANOTHER`. Out of line: a snapshot is large.
+#[inline(never)]
+fn another(uid: crate::iface::DevUid) -> Option<Box<NetIfaceSnapshot>> {
+    crate::iface::lookup_uid(uid).map(Box::new)
 }
 
 /// `vlan_insert_tag` (`include/linux/if_vlan.h`): `frame` with the tag
@@ -378,6 +394,27 @@ pub fn netif_receive_skb_core(
     receive_core(dev, name, net_ns_id, frame, meta, queue, Entry::Stack);
 }
 
+/// `__netif_receive_skb` of a frame that another device handed to `dev` with
+/// `netif_rx`: `pkt_type` is the packet type it has there, and the device's
+/// generic XDP program has not run yet. The caller counts the frame.
+pub(crate) fn netif_receive_handed(
+    dev: &NetIfaceSnapshot,
+    frame: &[u8],
+    meta: &crate::RxMeta,
+    queue: Option<u16>,
+    pkt_type: u8,
+) {
+    receive_core(
+        Some(dev),
+        Some(dev.name.as_str()),
+        dev.net_ns_id,
+        frame,
+        meta,
+        queue,
+        Entry::Handed(pkt_type),
+    );
+}
+
 /// Which entry the receive core runs for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Entry {
@@ -387,6 +424,8 @@ enum Entry {
     Stack,
     /// The packet hooks only (`raw_sock::netif_receive`).
     Hooks,
+    /// [`netif_receive_handed`], with the packet type.
+    Handed(u8),
 }
 
 /// The packet-socket half of [`netif_receive_skb`]: taps and
@@ -430,6 +469,13 @@ fn receive_core(
             }
         }
     }
+    let handed = match entry {
+        Entry::Handed(pkt_type) => {
+            skb.pkt_type = pkt_type;
+            orig
+        }
+        _ => None,
+    };
     let stack = entry != Entry::Hooks;
     // `skb->dev` once a VLAN device took the frame over.
     let mut steered: Option<Box<NetIfaceSnapshot>> = None;
@@ -440,8 +486,8 @@ fn receive_core(
         crate::rps::note_processed();
         let next = {
             let here = steered.as_deref().or(orig);
-            if let Some(vdev) = steered.as_deref() {
-                if !generic_xdp(vdev, &mut skb) {
+            if let Some(dev) = steered.as_deref().or(handed) {
+                if !generic_xdp(dev, &mut skb) {
                     return;
                 }
             }
@@ -469,6 +515,7 @@ fn receive_core(
                         Handled::Pass => {}
                         Handled::Consumed => return,
                         Handled::Exact => exact = true,
+                        Handled::Another(dev) => next = Next::Steered(dev),
                     }
                 }
             }

@@ -47,7 +47,6 @@ extern crate alloc;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
-use alloc::vec::Vec;
 
 use narf_bus::{BusAddr, BusDevice};
 use narf_filesystem::sysfs::{
@@ -55,6 +54,7 @@ use narf_filesystem::sysfs::{
 };
 use narf_filesystem::FsError;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use crate::runtime_pm::{RpmStatus, RuntimePmDevice};
 
@@ -340,9 +340,9 @@ struct Entry {
     driver_policy: bool,
 }
 
-static DEVICES: IrqSafeSpinLock<Vec<Entry>> = IrqSafeSpinLock::new(Vec::new());
+static DEVICES: IrqSafeSpinLock<TcbVec<Entry>> = IrqSafeSpinLock::new(TcbVec::new());
 /// Functions without an owner on which userspace wrote "auto".
-static UNMANAGED_AUTO: IrqSafeSpinLock<Vec<BusAddr>> = IrqSafeSpinLock::new(Vec::new());
+static UNMANAGED_AUTO: IrqSafeSpinLock<TcbVec<BusAddr>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Make `rpm` the runtime-PM owner the `power/` group of the bus device at
 /// `addr` shows, replacing an earlier one (a rebind).

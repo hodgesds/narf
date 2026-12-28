@@ -1111,7 +1111,7 @@ mod kernel_smoke {
     fn port(bridge: &Bridge, number: u32) -> Port {
         Port {
             uid: DevUid::from_raw(number),
-            name: alloc::format!("p{number}"),
+            name: narf_lib::tcb_arena::TcbString::copy_from_str(&alloc::format!("p{number}")),
             port_no: bridge.ports.len() as u16 + 1,
             state: BR_STATE_DISABLED,
             flags: BR_LEARNING,

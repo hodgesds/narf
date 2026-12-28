@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! ext2 volume management.
 //!
@@ -30,7 +31,7 @@ use narf_filesystem::writeback::{self, BackingDevInfo, InodeWritebackOps, WbInod
 use narf_filesystem::{
     BlockMapping, DirOps, FolioSlice, FsError, FsInstance, PageCache, PAGE_SIZE,
 };
-use narf_io::{alloc_coherent, register_with_cap, resolve_cap, unregister, DmaBuffer};
+use narf_io::{alloc_staging, register_with_cap, resolve_cap, unregister, DmaBuffer};
 use narf_lib::mutex::Mutex;
 
 use narf_lib::sync::IrqSafeSpinLock;
@@ -74,7 +75,7 @@ const SCRATCH_POOL_LEN: usize = 16;
 /// pays one submit→await round-trip per buffer instead of one per logical
 /// block — with a 512-byte LBS that's 128 LBAs per request, so mmap'ing a big
 /// DSO (Mesa/Qt6, MBs) does ~128× fewer device round-trips than a per-block
-/// read (16× fewer than the previous 4 KiB buffer). `narf_io::alloc_coherent`
+/// read (16× fewer than the previous 4 KiB buffer). `narf_io::alloc_staging`
 /// now backs this with a single physically-contiguous 64 KiB (order-4) region,
 /// which the virtio-blk driver DMAs through one data descriptor.
 const SCRATCH_BUF_BYTES: usize = 65536;
@@ -972,7 +973,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         };
         let mut pool = Vec::with_capacity(SCRATCH_POOL_LEN);
         for _ in 0..SCRATCH_POOL_LEN {
-            let buffer = alloc_coherent(scratch_bytes, domain)
+            let buffer = alloc_staging(scratch_bytes, domain)
                 .map_err(|_| FsError::Io(narf_block::BlockError::IOError))?;
             pool.push(register_with_cap(buffer));
         }

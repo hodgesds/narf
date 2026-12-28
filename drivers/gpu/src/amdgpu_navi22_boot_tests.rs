@@ -419,7 +419,7 @@ fn navi22_boot_outlives_the_controller_lock() -> TestResult {
     let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     cap.revoke();
     let mut boot = {
-        let gpu = narf_lib::sync::IrqSafeSpinLock::new(gpu());
+        let gpu = narf_lib::sync::SharedRegistryLock::new(gpu());
         let guard = gpu.lock();
         // SAFETY: bookkeeping-only constructor; revoked authority will reject
         // all I/O. This descriptor has no backing GPU and no live owner.

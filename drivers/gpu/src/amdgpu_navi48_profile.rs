@@ -5,12 +5,13 @@
 //! Linux pp_power_profile_mode, serialized and bound to the admitted owner.
 use super::*;
 use alloc::collections::VecDeque;
+use narf_lib::sync::SharedRegistryLock;
 use smu::PowerProfile;
 struct Requests {
     running: bool,
     pending: VecDeque<(u64, ProfileRequest)>,
 }
-static REQUESTS: IrqSafeSpinLock<Requests> = IrqSafeSpinLock::new(Requests {
+static REQUESTS: SharedRegistryLock<Requests> = SharedRegistryLock::new(Requests {
     running: false,
     pending: VecDeque::new(),
 });
@@ -118,7 +119,9 @@ pub fn request_profile(text: &str) -> Result<(), FsError> {
         start
     };
     if start {
-        narf_scheduler::spawn(worker());
+        // DRIVER_2: queued profile selections applied through the
+        // SMU owner; requests were queued by the syscall caller.
+        narf_scheduler::spawn_in_domain(worker(), narf_lib::id::DomainId::DRIVER_2);
     }
     Ok(())
 }

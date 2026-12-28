@@ -35,7 +35,7 @@ pub(super) struct EvictBackend {
     platform: GtPlatform,
     mailbox: Arc<Mailbox>,
     facts: crate::intel_gpu_user::DeviceFacts,
-    pool: Arc<Vram>,
+    pool: narf_lib::tcb_arena::TcbArc<Vram>,
     copies: core::sync::atomic::AtomicUsize,
 }
 
@@ -60,9 +60,9 @@ impl UserBackend for EvictBackend {
     }
     fn clear_vram(
         &self,
-        object: Arc<crate::intel_gpu_gem::GemObject>,
+        object: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
         epoch: u64,
-    ) -> FsFuture<'_, Arc<CompletionFence>> {
+    ) -> FsFuture<'_, narf_lib::tcb_arena::TcbArc<CompletionFence>> {
         Box::pin(async move {
             if self
                 .status()
@@ -89,7 +89,7 @@ impl UserBackend for EvictBackend {
                 vm.root,
                 vm.address
             ));
-            let fence = Arc::new(CompletionFence::new());
+            let fence = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
             fence.signal(Ok(()));
             Ok(fence)
         })
@@ -98,7 +98,7 @@ impl UserBackend for EvictBackend {
         &self,
         request: crate::intel_gpu_exec::copy::CopyRequest,
         epoch: u64,
-    ) -> FsFuture<'_, Arc<CompletionFence>> {
+    ) -> FsFuture<'_, narf_lib::tcb_arena::TcbArc<CompletionFence>> {
         Box::pin(async move {
             if self
                 .status()
@@ -121,17 +121,17 @@ impl UserBackend for EvictBackend {
                 vm.address
             ));
             self.copies.fetch_add(1, Ordering::AcqRel);
-            let fence = Arc::new(CompletionFence::new());
+            let fence = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
             fence.signal(Ok(()));
             Ok(fence)
         })
     }
     fn submit<'a>(
         &'a self,
-        _context: Arc<UserContext>,
+        _context: narf_lib::tcb_arena::TcbArc<UserContext>,
         _batch: UserBatch,
-    ) -> FsFuture<'a, Arc<CompletionFence>> {
-        let fence = Arc::new(CompletionFence::new());
+    ) -> FsFuture<'a, narf_lib::tcb_arena::TcbArc<CompletionFence>> {
+        let fence = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
         fence.signal(Ok(()));
         Box::pin(async move { Ok(fence) })
     }
@@ -142,7 +142,7 @@ pub(super) fn evict_fixture(
     ack: u64,
 ) -> (
     narf_memory::frame::PhysFrame,
-    Arc<Vram>,
+    narf_lib::tcb_arena::TcbArc<Vram>,
     Arc<EvictBackend>,
     DeviceInfo,
 ) {
@@ -173,13 +173,13 @@ pub(super) fn evict_fixture(
     .unwrap();
     vram_clear::fixture_seed(0, len, bar.virt);
     let mailbox = Arc::new(Mailbox {
-        status: IrqSafeSpinLock::new(Some(UserStatus {
+        status: SharedRegistryLock::new(Some(UserStatus {
             epoch: gt.user_epoch().unwrap(),
             platform,
             submission_version: gt.submission_version(),
             engines: gt.engines().unwrap(),
         })),
-        pending: IrqSafeSpinLock::new(Vec::new()),
+        pending: SharedRegistryLock::new(Vec::new()),
     });
     let backend = Arc::new(EvictBackend {
         platform,
@@ -315,14 +315,22 @@ fn smoke_bmg_vram_oom_eviction_exec_remigration_and_suspend_drain() -> TestResul
     drop(obj3);
     let vm = create_vm(&file, &info, &user);
     let q = create_queue(&file, &info, &user, vm, 0);
-    bind_wire(&user, vm, &[mapping(h1, 0x1234_0000_0000, 0, 128 * 1024, 2, 0)], &[]);
+    bind_wire(
+        &user,
+        vm,
+        &[mapping(h1, 0x1234_0000_0000, 0, 128 * 1024, 2, 0)],
+        &[],
+    );
     assert_eq!(bind_now(&file, &info, &user), Ok(0));
     // Write MI_BATCH_BUFFER_END into obj1 before exec.
     obj1.write(0, &(0x0500_0000u32).to_le_bytes()).unwrap();
     exec_wire(&user, q, true, &[]);
     let exec_res = poll_now(file.dispatch_user(&info, xe::EXEC, 64, &user)).expect("native EXEC");
     assert_eq!(exec_res, Ok(0));
-    assert!(obj1.is_vram(), "exec must re-migrate preferred-VRAM obj1 back to VRAM");
+    assert!(
+        obj1.is_vram(),
+        "exec must re-migrate preferred-VRAM obj1 back to VRAM"
+    );
 
     // System suspend drain (`allow_scanout = true`) evicts both obj1 and scanout obj2 to 0 used.
     let drained = poll_now(crate::intel_gpu_xe::evict_vram_for(

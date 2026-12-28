@@ -134,7 +134,7 @@
 use crate::amdgpu_pp_dpm::Clock;
 use alloc::{collections::VecDeque, vec::Vec};
 use narf_filesystem::FsError;
-use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
+use narf_lib::{mutex::SharedMutex, sync::SharedRegistryLock};
 
 #[path = "amdgpu_dpm_level_apu.rs"]
 pub mod apu;
@@ -356,7 +356,7 @@ pub fn soft_limit_level(level: ForcedLevel) -> Result<ForcedLevel, FsError> {
 /// again, so a queued write PMFW refuses cannot admit a later pin.
 #[derive(Debug)]
 pub struct PendingLevel {
-    state: IrqSafeSpinLock<Queue>,
+    state: SharedRegistryLock<Queue>,
 }
 
 #[derive(Debug)]
@@ -372,7 +372,7 @@ struct Queue {
 impl PendingLevel {
     pub const fn new() -> Self {
         Self {
-            state: IrqSafeSpinLock::new(Queue {
+            state: SharedRegistryLock::new(Queue {
                 ticket: 0,
                 pending: None,
                 saved: ForcedLevel::Auto,
@@ -506,13 +506,13 @@ pub const fn reported_gfx_max_mhz(max_mhz: u32, game_clock_ac_mhz: u16) -> u32 {
 /// `write()` returns.
 #[derive(Debug)]
 pub struct ControlQueue<R> {
-    pending: IrqSafeSpinLock<VecDeque<R>>,
+    pending: SharedRegistryLock<VecDeque<R>>,
 }
 
 impl<R> ControlQueue<R> {
     pub const fn new() -> Self {
         Self {
-            pending: IrqSafeSpinLock::new(VecDeque::new()),
+            pending: SharedRegistryLock::new(VecDeque::new()),
         }
     }
     /// Record an accepted write; the caller spawns one [`Self::run_next`]
@@ -521,7 +521,7 @@ impl<R> ControlQueue<R> {
         self.pending.lock().push_back(request);
     }
     /// Under `serial`, apply the oldest accepted write not applied yet.
-    pub async fn run_next<F, Fut>(&self, serial: &Mutex<()>, apply: F)
+    pub async fn run_next<F, Fut>(&self, serial: &SharedMutex<()>, apply: F)
     where
         F: FnOnce(R) -> Fut,
         Fut: core::future::Future<Output = ()>,

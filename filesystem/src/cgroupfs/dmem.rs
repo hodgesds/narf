@@ -29,7 +29,7 @@
 
 extern crate alloc;
 
-use alloc::collections::BTreeMap;
+use crate::tcb_map::TcbMap;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -52,8 +52,7 @@ const FILES: &[&str] = &[
 /// Registered device-memory regions: name -> capacity bytes.
 /// Populated by a GPU/accelerator driver at probe; empty on
 /// machines without one.
-static REGIONS: IrqSafeSpinLock<BTreeMap<&'static str, u64>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static REGIONS: IrqSafeSpinLock<TcbMap<&'static str, u64>> = IrqSafeSpinLock::new(TcbMap::new());
 
 /// Register a device-memory region so the `dmem.*` files carry
 /// its row. Call at probe.
@@ -94,14 +93,14 @@ impl Controller for DmemController {
 
     fn new_state(&self, _parent: Option<Arc<dyn ControllerState>>) -> Arc<dyn ControllerState> {
         Arc::new(DmemState {
-            limits: IrqSafeSpinLock::new(BTreeMap::new()),
+            limits: IrqSafeSpinLock::new(TcbMap::new()),
         })
     }
 }
 
 #[derive(Debug)]
 pub struct DmemState {
-    limits: IrqSafeSpinLock<BTreeMap<&'static str, DmemLimits>>,
+    limits: IrqSafeSpinLock<TcbMap<&'static str, DmemLimits>>,
 }
 
 impl ControllerState for DmemState {
@@ -162,7 +161,7 @@ impl ControllerState for DmemState {
                 .ok_or(FsError::InvalidData)?
         };
         let mut limits = self.limits.lock();
-        let entry = limits.entry(canon).or_default();
+        let entry = limits.get_or_insert(canon, Default::default());
         match file {
             "dmem.min" => entry.min = value,
             "dmem.low" => entry.low = value,
@@ -205,7 +204,7 @@ mod tests {
         }
         // Unregistered region: write refused, no inert row.
         let state = DmemState {
-            limits: IrqSafeSpinLock::new(BTreeMap::new()),
+            limits: IrqSafeSpinLock::new(TcbMap::new()),
         };
         if state.write("dmem.max", b"no_such_gpu0 1\n").is_ok() {
             return TestResult::Fail("unregistered dmem region accepted");

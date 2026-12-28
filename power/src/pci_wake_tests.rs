@@ -33,7 +33,11 @@ impl Firmware {
 
     fn root(&mut self, path: &str, segment: u64, bus: u64) {
         self.device(path);
-        self.set(path, "_HID", Value::String(String::from("PNP0A08")));
+        self.set(
+            path,
+            "_HID",
+            Value::String(narf_aml::SharedString::from("PNP0A08")),
+        );
         self.set(path, "_SEG", Value::Integer(segment));
         self.set(path, "_BBN", Value::Integer(bus));
     }
@@ -42,7 +46,10 @@ impl Firmware {
         self.set(
             path,
             "_PRW",
-            Value::Package(alloc::vec![Value::Integer(gpe), Value::Integer(deepest)]),
+            Value::Package(narf_aml::shared_vec_of([
+                Value::Integer(gpe),
+                Value::Integer(deepest),
+            ])),
         );
     }
 }
@@ -114,21 +121,30 @@ fn ambiguous_or_unsupported_acpi_wake_objects_never_make_routes() -> Result<(), 
     fw.set("\\_SB.PCI0.RP01", "_ADR", Value::Integer(1 << 16));
     fw.prw("\\_SB.PCI0.RP01", 0x6d, 3);
     for value in [
-        Value::Package(alloc::vec![
-            Value::Package(alloc::vec![Value::Integer(0), Value::Integer(0x6d)]),
+        Value::Package(narf_aml::shared_vec_of([
+            Value::Package(narf_aml::shared_vec_of([
+                Value::Integer(0),
+                Value::Integer(0x6d),
+            ])),
             Value::Integer(3),
-        ]),
-        Value::Package(alloc::vec![
+        ])),
+        Value::Package(narf_aml::shared_vec_of([
             Value::Integer(0x6d),
             Value::Integer(3),
-            Value::Integer(0)
-        ]),
-        Value::Package(alloc::vec![
+            Value::Integer(0),
+        ])),
+        Value::Package(narf_aml::shared_vec_of([
             Value::Integer(0x1_0000_006d),
-            Value::Integer(3)
-        ]),
-        Value::Package(alloc::vec![Value::Integer(128), Value::Integer(3)]),
-        Value::Package(alloc::vec![Value::Integer(0x6d), Value::Integer(6)]),
+            Value::Integer(3),
+        ])),
+        Value::Package(narf_aml::shared_vec_of([
+            Value::Integer(128),
+            Value::Integer(3),
+        ])),
+        Value::Package(narf_aml::shared_vec_of([
+            Value::Integer(0x6d),
+            Value::Integer(6),
+        ])),
     ] {
         fw.set("\\_SB.PCI0.RP01", "_PRW", value);
         if !matches!(

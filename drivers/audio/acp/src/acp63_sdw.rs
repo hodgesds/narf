@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! AMD ACP 6.3 SoundWire binding: the ACP's SDW manager instances,
 //! bound for the SoundWire configurations of 1022:15e2 rev 0x63 that
@@ -354,6 +355,10 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         return Err(ProbeError::NotForThisDriver);
     }
     crate::native_pci::power_on(&device, &cap)?;
+    narf_bus::pci::prepare_memory_probe(&cap, &device)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let dma =
+        narf_bus::dma::configure_masked(&device, u64::MAX).map_err(|_| ProbeError::BadDevice)?;
     narf_bus::pci::set_command(
         &cap,
         &device,
@@ -384,7 +389,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         return Err(ProbeError::NotForThisDriver);
     }
     let bq_params = crate::native_firmware::rt1316_bq_params(&device);
-    let cards = compose_cards(mmio, &bq_params)?;
+    let cards = compose_cards(mmio, &bq_params, &dma)?;
     *BOUND.lock() = Some(register_cards(cards, device.addr));
     narf_drivers::record_bound(narf_drivers::BoundDriver {
         name: "acp63-sdw".into(),
@@ -407,6 +412,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
 fn compose_cards(
     mmio: MmioRegion,
     bq_params: &[u8],
+    dma: &narf_io::DmaDevice,
 ) -> Result<Vec<Arc<CodecCard<AcpSdwTransport>>>, narf_bus::ProbeError> {
     use narf_bus::ProbeError;
     if mmio.len < regs::MANAGER_OFFSET + regs::SW_ERROR_INTR_MASK + 4
@@ -473,7 +479,11 @@ fn compose_cards(
         // bind it engine-less (payload reports BadState, as generic
         // transports do) rather than failing the whole manager.
         if pair < 3 {
-            card.set_payload_engine(Arc::new(AcpSdwDmaFactory::new(mmio, pair as u8)));
+            card.set_payload_engine(Arc::new(AcpSdwDmaFactory::new(
+                mmio,
+                pair as u8,
+                dma.clone(),
+            )));
         }
         cards.push(Arc::new(card));
     }
@@ -616,81 +626,90 @@ fn report_jack(card: &CodecCard<AcpSdwTransport>, card_index: u32, status: u32) 
 /// not lose jack detection permanently; a failed alert read
 /// just skips the tick. The task ends when the card is dropped.
 fn spawn_rt711_jack_service(card: Weak<CodecCard<AcpSdwTransport>>, card_index: u32) {
-    narf_scheduler::spawn(async move {
-        let mut detector = soundwire_rt711::JackDetector::new();
-        let mut unmasked = false;
-        let mut jack_armed = false;
-        let mut btn_recheck: Option<Deadline> = None;
-        loop {
-            narf_time::SleepUntil::new(Deadline::after_ms(2).as_instant()).await;
-            let Some(card) = card.upgrade() else {
-                break;
-            };
-            let dev_num = card.dev_num();
-            // One bus-locked step: arm/unmask, service the alert,
-            // and run any button reads the outcome calls for.
-            // Returns the statuses to report, in order, and
-            // whether to (re-)arm the button re-check.
-            let (reports, recheck) = {
-                let bus = card.bus();
-                let bus = bus.lock();
-                if !unmasked {
-                    unmasked = bus.enable_impl_def_interrupt(dev_num).is_ok();
-                }
-                if !jack_armed {
-                    jack_armed =
-                        soundwire_rt711::jack_init(&bus, dev_num, soundwire_rt711::JdSrc::Jd1)
-                            .is_ok();
-                    if jack_armed {
-                        // Linux `jack_init` schedules the first
-                        // jack detection 250 ms out.
-                        detector.arm();
+    // Built-in domain scoping (#4011 S4): audio service tasks
+    // declare DRIVER_3, the census domain for audio/input. Audit:
+    // the loop services its own controller/codec over MMIO and the
+    // sound core's FRAME-heap card state; no foreign tagged heap,
+    // private slot or confined BPF window, and sleeping is between
+    // polls, so the per-poll scope never spans it.
+    narf_scheduler::spawn_in_domain(
+        async move {
+            let mut detector = soundwire_rt711::JackDetector::new();
+            let mut unmasked = false;
+            let mut jack_armed = false;
+            let mut btn_recheck: Option<Deadline> = None;
+            loop {
+                narf_time::SleepUntil::new(Deadline::after_ms(2).as_instant()).await;
+                let Some(card) = card.upgrade() else {
+                    break;
+                };
+                let dev_num = card.dev_num();
+                // One bus-locked step: arm/unmask, service the alert,
+                // and run any button reads the outcome calls for.
+                // Returns the statuses to report, in order, and
+                // whether to (re-)arm the button re-check.
+                let (reports, recheck) = {
+                    let bus = card.bus();
+                    let bus = bus.lock();
+                    if !unmasked {
+                        unmasked = bus.enable_impl_def_interrupt(dev_num).is_ok();
                     }
-                }
-                let mut reports = [None, None];
-                let mut recheck = false;
-                let outcome = soundwire_rt711::service_interrupt(&bus, dev_num, &mut detector);
-                if let Ok(soundwire_rt711::JackDetectOutcome::Done(Ok(state))) = outcome {
-                    // Button events only exist on a headset
-                    // (Linux reads them when the jack is, or
-                    // becomes, a headset); a failed button read
-                    // reports the jack type alone.
-                    let buttons = if state == soundwire_rt711::JackState::Headset {
-                        soundwire_rt711::button_detect(&bus, dev_num).unwrap_or(0)
-                    } else {
-                        0
-                    };
-                    let jack_type = jack_type_bits(state);
-                    reports[0] = Some(jack_type | buttons);
-                    if buttons != 0 {
-                        // Button released, then re-check in
-                        // 200 ms (Linux jack handler tail).
-                        reports[1] = Some(jack_type);
-                        recheck = true;
+                    if !jack_armed {
+                        jack_armed =
+                            soundwire_rt711::jack_init(&bus, dev_num, soundwire_rt711::JdSrc::Jd1)
+                                .is_ok();
+                        if jack_armed {
+                            // Linux `jack_init` schedules the first
+                            // jack detection 250 ms out.
+                            detector.arm();
+                        }
                     }
-                } else if btn_recheck.is_some_and(|deadline| deadline.expired()) {
-                    btn_recheck = None;
-                    if detector.last_state() == Some(soundwire_rt711::JackState::Headset) {
-                        if let Ok(buttons) = soundwire_rt711::button_check(&bus, dev_num) {
-                            let jack_type = jack_type_bits(soundwire_rt711::JackState::Headset);
-                            reports[0] = Some(jack_type | buttons);
-                            if buttons != 0 {
-                                reports[1] = Some(jack_type);
-                                recheck = true;
+                    let mut reports = [None, None];
+                    let mut recheck = false;
+                    let outcome = soundwire_rt711::service_interrupt(&bus, dev_num, &mut detector);
+                    if let Ok(soundwire_rt711::JackDetectOutcome::Done(Ok(state))) = outcome {
+                        // Button events only exist on a headset
+                        // (Linux reads them when the jack is, or
+                        // becomes, a headset); a failed button read
+                        // reports the jack type alone.
+                        let buttons = if state == soundwire_rt711::JackState::Headset {
+                            soundwire_rt711::button_detect(&bus, dev_num).unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        let jack_type = jack_type_bits(state);
+                        reports[0] = Some(jack_type | buttons);
+                        if buttons != 0 {
+                            // Button released, then re-check in
+                            // 200 ms (Linux jack handler tail).
+                            reports[1] = Some(jack_type);
+                            recheck = true;
+                        }
+                    } else if btn_recheck.is_some_and(|deadline| deadline.expired()) {
+                        btn_recheck = None;
+                        if detector.last_state() == Some(soundwire_rt711::JackState::Headset) {
+                            if let Ok(buttons) = soundwire_rt711::button_check(&bus, dev_num) {
+                                let jack_type = jack_type_bits(soundwire_rt711::JackState::Headset);
+                                reports[0] = Some(jack_type | buttons);
+                                if buttons != 0 {
+                                    reports[1] = Some(jack_type);
+                                    recheck = true;
+                                }
                             }
                         }
                     }
+                    (reports, recheck)
+                };
+                for status in reports.into_iter().flatten() {
+                    report_jack(&card, card_index, status);
                 }
-                (reports, recheck)
-            };
-            for status in reports.into_iter().flatten() {
-                report_jack(&card, card_index, status);
+                if recheck {
+                    btn_recheck = Some(Deadline::after_ms(soundwire_rt711::BUTTON_CHECK_DEFER_MS));
+                }
             }
-            if recheck {
-                btn_recheck = Some(Deadline::after_ms(soundwire_rt711::BUTTON_CHECK_DEFER_MS));
-            }
-        }
-    });
+        },
+        narf_lib::id::DomainId::DRIVER_3,
+    );
 }
 
 /// Bind SoundWire codecs on an ACP function the PDM probe already
@@ -710,8 +729,10 @@ pub(crate) fn bind_composed(
     if BOUND.lock().is_some() {
         return Err(ProbeError::NotForThisDriver);
     }
+    let dma =
+        narf_bus::dma::configure_masked(device, u64::MAX).map_err(|_| ProbeError::BadDevice)?;
     let bq_params = crate::native_firmware::rt1316_bq_params(device);
-    let cards = compose_cards(mmio, &bq_params)?;
+    let cards = compose_cards(mmio, &bq_params, &dma)?;
     let addr = device.addr;
     *BOUND.lock() = Some(register_cards(cards, addr));
     narf_drivers::record_bound(narf_drivers::BoundDriver {
@@ -876,7 +897,7 @@ mod tests {
 
     impl Fixture {
         fn new(present: bool, en_stuck: bool) -> Self {
-            let memory = alloc_coherent(0x11000, DomainId::DRIVER_0)
+            let memory = alloc_coherent(0x11000, DomainId::DRIVER_3)
                 .unwrap_or_else(|_| panic!("fake BAR allocation"));
             let mmio = MmioRegion {
                 phys: memory.phys_addr(),
@@ -1043,7 +1064,7 @@ mod tests {
         fixture.model.write(POWER_STATUS, 0);
         fixture.model.write(CONTROL, 1);
         fixture.model.write(PIN_CONFIG, 4);
-        let cards = match compose_cards(fixture.model.mmio, &[]) {
+        let cards = match compose_cards(fixture.model.mmio, &[], &narf_io::DmaDevice::coherent()) {
             Ok(cards) => cards,
             Err(_) => return TestResult::Fail("composed bind failed with answering codec"),
         };
@@ -1090,7 +1111,7 @@ mod tests {
         fixture.model.write(POWER_STATUS, 0);
         fixture.model.write(CONTROL, 1);
         fixture.model.write(PIN_CONFIG, 4);
-        let cards = match compose_cards(fixture.model.mmio, &[]) {
+        let cards = match compose_cards(fixture.model.mmio, &[], &narf_io::DmaDevice::coherent()) {
             Ok(cards) => cards,
             Err(_) => return TestResult::Fail("composed bind failed with answering codec"),
         };
@@ -1126,7 +1147,7 @@ mod tests {
     fn composed_bind_empty_bus_fails_closed() -> TestResult {
         let fixture = Fixture::new(false, false);
         if !matches!(
-            compose_cards(fixture.model.mmio, &[]),
+            compose_cards(fixture.model.mmio, &[], &narf_io::DmaDevice::coherent()),
             Err(narf_bus::ProbeError::NotForThisDriver)
         ) {
             return TestResult::Fail("empty bus must decline composed bind");
@@ -1142,7 +1163,7 @@ mod tests {
     fn composed_bind_stuck_manager_fails_closed() -> TestResult {
         let fixture = Fixture::new(true, true);
         if !matches!(
-            compose_cards(fixture.model.mmio, &[]),
+            compose_cards(fixture.model.mmio, &[], &narf_io::DmaDevice::coherent()),
             Err(narf_bus::ProbeError::BadDevice)
         ) {
             return TestResult::Fail("stuck manager must fail composed bind");

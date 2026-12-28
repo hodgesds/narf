@@ -70,7 +70,7 @@
 //!   transcoder-A instances (`EDP_PSR_CTL` = 0x60800, not the
 //!   Haswell fixed block at 0x64800).
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::dp_aux::{AuxChannel, AuxCommand, AuxError, AuxRequest, AuxStatus};
 use crate::intel_gpu::Generation;
@@ -83,7 +83,7 @@ use crate::intel_gpu_modeset::Mode;
 /// owner, the DPCD backlight worker and the delayed VDD off change from
 /// different CPUs; a lost update leaves the panel dark or its VDD on. Linux
 /// holds `pps.mutex` there (`intel_pps.c`).
-pub(crate) static PP_CONTROL_LOCK: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
+pub(crate) static PP_CONTROL_LOCK: SharedRegistryLock<()> = SharedRegistryLock::new(());
 
 // ── PPS register block (PCH instance 0) ─────────────────────────
 //
@@ -1452,7 +1452,7 @@ impl EdpRuntime {
     }
 }
 
-static EDP_RUNTIME: IrqSafeSpinLock<EdpRuntime> = IrqSafeSpinLock::new(EdpRuntime::new());
+static EDP_RUNTIME: SharedRegistryLock<EdpRuntime> = SharedRegistryLock::new(EdpRuntime::new());
 
 /// Record the panel's delays + PSR layout at probe time (the
 /// power-off path rebuilds its sequencer from these).

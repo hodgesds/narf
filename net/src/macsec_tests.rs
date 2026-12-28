@@ -19,6 +19,7 @@ use super::genl::*;
 use super::*;
 use alloc::vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 fn hex(text: &str) -> Vec<u8> {
     let d = |v: u8| {
@@ -72,7 +73,7 @@ impl Drop for Lower {
     }
 }
 
-fn sw_secy(lower: &Lower, data: LinkData) -> Result<Arc<MacsecDev>> {
+fn sw_secy(lower: &Lower, data: LinkData) -> Result<TcbArc<MacsecDev>> {
     let name = dev::macsec_newlink(
         &NewLink {
             name: None,
@@ -102,7 +103,7 @@ fn stats(name: &str) -> crate::iface::IfaceCounterSnapshot {
         .expect("MACsec device")
 }
 
-fn view_of(dev: &Arc<MacsecDev>) -> SecY {
+fn view_of(dev: &TcbArc<MacsecDev>) -> SecY {
     dev.secy.lock().clone()
 }
 
@@ -331,7 +332,7 @@ fn smoke_macsec_rx_validation_and_replay() -> TestResult {
 }
 kernel_test_in!("net/macsec", smoke_macsec_rx_validation_and_replay);
 
-fn rx_validation(lower: &Lower, dev: &Arc<MacsecDev>) -> core::result::Result<(), &'static str> {
+fn rx_validation(lower: &Lower, dev: &TcbArc<MacsecDev>) -> core::result::Result<(), &'static str> {
     use crate::iface::RxHandlerResult::{Consumed, Pass};
     let key = hex(K128);
     dev::macsec_add_txsa(dev, 2, sa_req(100, 4, &key, true)).map_err(|_| "txsa")?;
@@ -437,7 +438,7 @@ fn smoke_macsec_tx_pn_wrap_and_unprotected() -> TestResult {
 }
 kernel_test_in!("net/macsec", smoke_macsec_tx_pn_wrap_and_unprotected);
 
-fn pn_wrap(lower: &Lower, dev: &Arc<MacsecDev>) -> core::result::Result<(), &'static str> {
+fn pn_wrap(lower: &Lower, dev: &TcbArc<MacsecDev>) -> core::result::Result<(), &'static str> {
     let key = hex(K128);
     dev::macsec_add_txsa(dev, 0, sa_req(0xFFFF_FFFF, 4, &key, true)).map_err(|_| "txsa")?;
     let plain = plain_frame();
@@ -1092,7 +1093,7 @@ fn smoke_macsec_lower_carrier_and_mtu() -> TestResult {
 }
 kernel_test_in!("net/macsec", smoke_macsec_lower_carrier_and_mtu);
 
-fn lower_events(lower: &Lower, dev: &Arc<MacsecDev>) -> core::result::Result<(), &'static str> {
+fn lower_events(lower: &Lower, dev: &TcbArc<MacsecDev>) -> core::result::Result<(), &'static str> {
     let snap = |n: &str| crate::iface::lookup(n).ok_or("device gone");
     // NETDEV_UP of the lower device: its carrier (on) stacks.
     crate::iface::set_link_state(&lower.name, true);

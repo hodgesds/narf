@@ -1366,6 +1366,20 @@ static LAPIC_VA: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsi
 /// boot.S's identity window is still live, i.e. exactly the early-boot
 /// window in which it is the only option.
 #[inline]
+/// ICR addressing for a sender that may not touch FRAME statics
+/// (the FRAME-close verification hook runs with FRAME closed):
+/// `(x2apic, lapic_mmio_base)`. With x2APIC the sender writes
+/// MSR 0x830; otherwise it writes ICR_HI/LO at base+0x310/0x300.
+pub fn icr_params() -> (bool, u64) {
+    let va = LAPIC_VA.load(core::sync::atomic::Ordering::Acquire);
+    let base = if va != 0 {
+        va as u64
+    } else {
+        LAPIC_PHYS.load(core::sync::atomic::Ordering::Acquire)
+    };
+    (x2apic_active(), base)
+}
+
 fn lapic_reg(offset: u64) -> *mut u32 {
     let va = LAPIC_VA.load(core::sync::atomic::Ordering::Acquire);
     let base = if va != 0 {

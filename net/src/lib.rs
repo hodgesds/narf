@@ -55,6 +55,11 @@ pub fn create_network_namespace(net_ns_id: u64) {
     iface::create_namespace_loopback(net_ns_id);
 }
 
+/// The bytes that [`create_network_namespace`] takes, for its caller to charge
+/// (`net_cachep` is SLAB_ACCOUNT, and `lo` is a device like any other).
+pub const NETWORK_NAMESPACE_MEMORY: usize =
+    iface::NAMESPACE_MEMORY + size_of::<netfilter::namespace::NetfilterNamespace>();
+
 /// Reclaim kernel networking state after the final reference to a non-initial
 /// network namespace disappears.
 pub fn release_network_namespace(net_ns_id: u64) {
@@ -75,6 +80,7 @@ pub fn release_network_namespace(net_ns_id: u64) {
     raw_sock::remove_namespace(net_ns_id);
     icmp_sock::remove_namespace(net_ns_id);
     ip_fragment::remove_namespace(net_ns_id);
+    sk_mem::remove_namespace(net_ns_id);
     ip_output::remove_namespace(net_ns_id);
     dhcp::remove_namespace(net_ns_id);
     alt_proto::remove_namespace(net_ns_id);
@@ -131,6 +137,9 @@ mod ipv6_limits_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod ipv6_route_tests;
 pub mod ipv6_stack;
+pub mod ipvlan;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipvlan_tests;
 pub mod key;
 pub mod ktls;
 pub(crate) mod l2_fdb;
@@ -157,6 +166,7 @@ pub mod netfilter;
 pub mod netlink_audit;
 pub mod netlink_crypto;
 pub mod netlink_diag;
+pub mod netlink_dump;
 pub mod netlink_generic;
 pub mod netlink_netfilter;
 pub mod netlink_nft;
@@ -167,6 +177,7 @@ pub mod nft_expr;
 pub mod nic;
 pub mod nic_protocol;
 pub mod nic_wire;
+mod obj_memory;
 mod per_net;
 pub mod pkt;
 pub mod pkt_coap;
@@ -202,6 +213,7 @@ pub mod sock_tstamp;
 pub mod dql;
 #[cfg(feature = "kernel-test")]
 mod scale_bench;
+pub mod sk_mem;
 pub mod skmsg;
 pub mod sntp;
 pub(crate) mod softnet;
@@ -209,6 +221,7 @@ pub mod stack;
 pub mod strparser;
 pub mod stun;
 pub mod tbf;
+pub(crate) mod tcb_map;
 pub mod tcp;
 pub mod tcp_bpf;
 pub mod tcp_stack;
@@ -479,6 +492,58 @@ impl Frame {
     #[inline]
     pub fn buf(&self) -> &DmaBuffer {
         &self.buf
+    }
+
+    /// Keep a same-domain frame in place; copy a CPU-only or foreign-domain
+    /// frame into this device's coherent allocation before publishing its
+    /// address. The original mapping belongs to its source and is not
+    /// retargeted. Only initialized payload bytes are copied.
+    pub fn prepare_dma(&mut self, device: &narf_io::DmaDevice) -> Result<(), narf_io::IoError> {
+        self.prepare_dma_at(device, self.offset)
+    }
+
+    /// Prepare the payload at the destination's required headroom. The
+    /// payload and packet metadata survive a copy; new headroom is zeroed.
+    /// Failure leaves this frame unchanged.
+    pub fn prepare_dma_at(
+        &mut self,
+        device: &narf_io::DmaDevice,
+        offset: u32,
+    ) -> Result<(), narf_io::IoError> {
+        self.prepare_dma_in_at(device, self.buf.domain(), offset)
+    }
+
+    /// Prepare storage with the receiving CPU allocation label as well as
+    /// its DMA requester. The caller owns the frame and must have authority
+    /// to transfer its initialized bytes to the recipient.
+    pub fn prepare_dma_in(
+        &mut self,
+        device: &narf_io::DmaDevice,
+        domain: narf_lib::id::DomainId,
+    ) -> Result<(), narf_io::IoError> {
+        self.prepare_dma_in_at(device, domain, self.offset)
+    }
+
+    fn prepare_dma_in_at(
+        &mut self,
+        device: &narf_io::DmaDevice,
+        domain: narf_lib::id::DomainId,
+        offset: u32,
+    ) -> Result<(), narf_io::IoError> {
+        if offset == self.offset
+            && self.buf.domain() == domain
+            && device.can_access_buffer(&self.buf)
+        {
+            return Ok(());
+        }
+        let end = (offset as usize)
+            .checked_add(self.len as usize)
+            .ok_or(narf_io::IoError::NoMemory)?;
+        let mut replacement = device.alloc_coherent(self.buf.len().max(end), domain)?;
+        replacement.as_mut_slice()[offset as usize..end].copy_from_slice(self.payload());
+        self.buf = replacement;
+        self.offset = offset;
+        Ok(())
     }
 
     /// Offset of the first payload byte within `buf`. Always 0 for
@@ -781,7 +846,7 @@ impl fmt::Debug for Entry {
 /// argument from `drivers/` applies identically here.
 #[derive(Debug)]
 pub struct Registry {
-    inner: IrqSafeSpinLock<Vec<Entry>>,
+    inner: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Entry>>,
 }
 /// Control-only interface registration has no Ethernet metadata/frame ring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -868,7 +933,7 @@ impl<I: Interface + 'static> RegisterControl<'_, I> {
 }
 
 static REGISTRY: Registry = Registry {
-    inner: IrqSafeSpinLock::new(Vec::new()),
+    inner: IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new()),
 };
 
 /// Reference the global registry.

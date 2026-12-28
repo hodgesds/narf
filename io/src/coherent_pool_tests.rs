@@ -183,6 +183,26 @@ fn smoke_io_dma_device_pool_selection() -> TestResult {
 }
 kernel_test_in!("io/ncdma", smoke_io_dma_device_pool_selection);
 
+/// A device's NUMA node is recorded and coherent allocation
+/// through it succeeds (preferring that node, falling back
+/// nearest-first on a single-node machine); an unrecorded node
+/// stays `None`, never a fabricated node 0.
+fn smoke_io_dma_device_node_locality() -> TestResult {
+    if DmaDevice::coherent().node().is_some() {
+        return TestResult::Fail("unrecorded device node was fabricated");
+    }
+    let dev = DmaDevice::coherent().with_node(1);
+    if dev.node() != Some(1) {
+        return TestResult::Fail("device node was not recorded");
+    }
+    match alloc_coherent_for(&dev, 64, DomainId::DRIVER_0, u64::MAX) {
+        Ok(buf) if zeroed(&buf) => TestResult::Pass,
+        Ok(_) => TestResult::Fail("node-local coherent buffer was not zeroed"),
+        Err(_) => TestResult::Skip("frame allocator unavailable"),
+    }
+}
+kernel_test_in!("io/ncdma", smoke_io_dma_device_node_locality);
+
 /// `CoherentPool::reserved` refuses empty / unaligned ranges and never makes
 /// a write-combining alias of System RAM.
 fn smoke_io_reserved_pool_refuses_ram_and_bad_ranges() -> TestResult {

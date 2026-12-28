@@ -38,6 +38,7 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -363,7 +364,7 @@ pub struct PacketSock {
 }
 
 /// `net->packet.sklist`: every live packet socket.
-static SKLIST: IrqSafeSpinLock<Vec<Arc<PacketSock>>> = IrqSafeSpinLock::new(Vec::new());
+static SKLIST: IrqSafeSpinLock<TcbVec<Arc<PacketSock>>> = IrqSafeSpinLock::new(TcbVec::new());
 /// Number of sockets with a registered hook; lets the per-frame paths skip
 /// all work when nobody is listening.
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
@@ -1142,7 +1143,7 @@ impl PacketSock {
                 None => (None, None),
             };
             let mut buffer =
-                match narf_io::alloc_coherent(frame.len(), narf_lib::id::DomainId::DRIVER_0) {
+                match narf_io::alloc_staging(frame.len(), narf_lib::id::DomainId::DRIVER_0) {
                     Ok(b) => b,
                     Err(_) => return Err(errno::ENOBUFS),
                 };
@@ -1835,7 +1836,16 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<RawSocketSnapshot> {
 pub(crate) fn remove_namespace(net_ns_id: u64) {
     let removed: Vec<Arc<PacketSock>> = {
         let mut list = SKLIST.lock();
-        let (gone, kept): (Vec<_>, Vec<_>) = list.drain(..).partition(|s| s.net_ns_id == net_ns_id);
+        let taken = core::mem::take(&mut *list);
+        let mut gone = Vec::new();
+        let mut kept = TcbVec::new();
+        for sock in taken {
+            if sock.net_ns_id == net_ns_id {
+                gone.push(sock);
+            } else {
+                kept.push(sock);
+            }
+        }
         *list = kept;
         gone
     };
@@ -1995,7 +2005,7 @@ impl Fanout {
 }
 
 /// `fanout_list`.
-static FANOUTS: IrqSafeSpinLock<Vec<Arc<Fanout>>> = IrqSafeSpinLock::new(Vec::new());
+static FANOUTS: IrqSafeSpinLock<TcbVec<Arc<Fanout>>> = IrqSafeSpinLock::new(TcbVec::new());
 /// `fanout_next_id`.
 static FANOUT_NEXT_ID: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
 
@@ -2166,6 +2176,7 @@ fn packet_rcv_fanout(
             skb.frame,
             skb.net_off,
             skb.protocol,
+            crate::ip_fragment::DefragUser::AfPacket,
         ) {
             crate::ip_fragment::CheckDefrag::Pass => skb,
             crate::ip_fragment::CheckDefrag::Stolen => return,

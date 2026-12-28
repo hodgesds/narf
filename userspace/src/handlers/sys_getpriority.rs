@@ -50,7 +50,9 @@ pub(crate) fn sys_getpriority(ctx: &mut dyn TrapContext) {
     // NARF's equally common arm out of target-vector allocation and identity
     // map lookup.
     if scope == WhoScope::Process && who == 0 {
-        ctx.set_return(SyscallReturn::ok((20 - i64::from(read_current_nice())) as u64));
+        ctx.set_return(SyscallReturn::ok(
+            (20 - i64::from(read_current_nice())) as u64,
+        ));
         return;
     }
     let targets = resolve_who_targets(scope, who, current_task_id());

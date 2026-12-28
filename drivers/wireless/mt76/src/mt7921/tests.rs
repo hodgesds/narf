@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! MT7921 smoke tests — co-located per project convention.
 //!
@@ -745,7 +746,7 @@ fn smoke_mt7921_tx_ring_alloc() -> TestResult {
     // Allocate a TX ring of the baseline depth. Buffer pool stays
     // empty (TX path allocs at submit time).
     let depth = MT7921_BASELINE_RING_DEPTH;
-    let ring = match alloc_tx_ring(0, depth) {
+    let ring = match alloc_tx_ring(&crate::platform::dma::DmaDevice::coherent(), 0, depth) {
         Ok(r) => r,
         Err(e) => {
             // If the allocator is unavailable (early-boot) skip.
@@ -767,7 +768,7 @@ fn smoke_mt7921_tx_ring_alloc() -> TestResult {
         return TestResult::Fail("descriptor slice length wrong");
     }
     // Depth out-of-range must error.
-    if alloc_tx_ring(0, 9999).is_ok() {
+    if alloc_tx_ring(&crate::platform::dma::DmaDevice::coherent(), 0, 9999).is_ok() {
         return TestResult::Fail("oversized depth was accepted");
     }
     TestResult::Pass
@@ -777,7 +778,12 @@ kernel_test_in!("drivers/wireless/mt7921", smoke_mt7921_tx_ring_alloc);
 fn smoke_mt7921_rx_ring_alloc_primed() -> TestResult {
     use super::dma::{alloc_rx_ring, Mt76Desc, MT_DMA_CTL_SD_LEN0_MASK, RX_BUF_LEN};
     let depth = MT7921_BASELINE_RING_DEPTH;
-    let ring = match alloc_rx_ring(0, depth, RX_BUF_LEN) {
+    let ring = match alloc_rx_ring(
+        &crate::platform::dma::DmaDevice::coherent(),
+        0,
+        depth,
+        RX_BUF_LEN,
+    ) {
         Ok(r) => r,
         Err(_) => return TestResult::Skip("alloc_coherent unavailable"),
     };
@@ -830,7 +836,7 @@ kernel_test_in!("drivers/wireless/mt7921", smoke_mt7921_l1_remap_helper);
 
 fn smoke_mt7921_ring_set_allocates() -> TestResult {
     use super::dma::allocate_ring_set;
-    let set = match allocate_ring_set() {
+    let set = match allocate_ring_set(&crate::platform::dma::DmaDevice::coherent()) {
         Ok(s) => s,
         Err(_) => return TestResult::Skip("ring set alloc unavailable"),
     };
@@ -996,10 +1002,11 @@ fn smoke_mt7925_ring_set_allocates() -> TestResult {
     use super::dma::allocate_ring_set_for_chip;
     // Both MT7925 PCI ids get the 5-ring layout.
     for &did in [MTK_DEV_MT7925, MTK_DEV_MT7925_ALT].iter() {
-        let set = match allocate_ring_set_for_chip(did) {
-            Ok(s) => s,
-            Err(_) => return TestResult::Skip("ring set alloc unavailable"),
-        };
+        let set =
+            match allocate_ring_set_for_chip(&crate::platform::dma::DmaDevice::coherent(), did) {
+                Ok(s) => s,
+                Err(_) => return TestResult::Skip("ring set alloc unavailable"),
+            };
         if set.tx_data.len() != MT7925_TX_DATA_RING_COUNT {
             return TestResult::Fail("MT7925 ring set TX data count wrong");
         }
@@ -1020,7 +1027,10 @@ fn smoke_mt7925_ring_set_allocates() -> TestResult {
         }
     }
     // A non-7925 id keeps the 9-ring MT7921 shape.
-    let set = match allocate_ring_set_for_chip(MTK_DEV_MT7921_ALT) {
+    let set = match allocate_ring_set_for_chip(
+        &crate::platform::dma::DmaDevice::coherent(),
+        MTK_DEV_MT7921_ALT,
+    ) {
         Ok(s) => s,
         Err(_) => return TestResult::Skip("ring set alloc unavailable"),
     };
@@ -1695,7 +1705,7 @@ kernel_test_in!(
 fn smoke_mt7921_tx_ring_full_detection() -> TestResult {
     use super::dma::alloc_tx_ring;
     let depth = MT7921_BASELINE_RING_DEPTH;
-    let mut ring = match alloc_tx_ring(0, depth) {
+    let mut ring = match alloc_tx_ring(&crate::platform::dma::DmaDevice::coherent(), 0, depth) {
         Ok(r) => r,
         Err(_) => return TestResult::Skip("alloc_coherent unavailable"),
     };

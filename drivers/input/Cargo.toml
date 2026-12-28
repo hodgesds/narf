@@ -38,6 +38,7 @@ narf-regulator      = { path = "../../regulator" }
 narf-firmware-fdt   = { path = "../../firmware/fdt" }
 narf-driver-runtime = { path = "../runtime" }
 narf-power          = { path = "../../power" }
+narf-io             = { path = "../../io" }
 narf-memory         = { path = "../../memory" }
 async-trait         = "0.1"
 

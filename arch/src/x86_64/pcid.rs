@@ -105,6 +105,18 @@ pub fn process_pcid_cpu_count() -> u64 {
 #[unsafe(no_mangle)]
 pub(crate) static NARF_X86_FRAME_PML4: AtomicU64 = AtomicU64::new(0);
 
+/// Range of [`NARF_X86_FRAME_PML4`], for `FRAME_TCB` tagging
+/// (frame/ `tcb`): trap/syscall/`kernel_switch` entry read it
+/// before neutralising rights, in the same prefix as the CR4
+/// cache (`cr::tcb_ranges`), so it carries the same key.
+pub fn tcb_range() -> (&'static str, u64, u64) {
+    (
+        "FRAME PML4",
+        core::ptr::addr_of!(NARF_X86_FRAME_PML4) as u64,
+        core::mem::size_of_val(&NARF_X86_FRAME_PML4) as u64,
+    )
+}
+
 /// Per-domain PML4 registry. Zero = "no per-domain PML4; fall back to
 /// bootstrap." Populated lazily by `set_domain_pml4` once `memory/`
 /// can hand back cloned PML4s.
@@ -530,4 +542,26 @@ pub fn cpus_without_pcide() -> CpuMask {
 #[inline]
 pub fn pcide_enabled() -> bool {
     cr::cached_cr4() & cr::CR4_PCIDE != 0
+}
+
+/// IRQ scope skipped because a live user root was installed.
+pub static IRQ_SCOPE_SKIPPED_USER_ROOT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+/// Conditional per-handler clone swap: only from a kernel/domain
+/// clone (PCID tag <=16); a live user root is never stripped.
+/// # Safety
+/// CPL0, hardirq stack, restore via exit_domain.
+pub unsafe fn enter_irq_scope(domain: u8) -> Option<SavedPcid> {
+    if !is_active() || !pcide_enabled() {
+        return None;
+    }
+    // SAFETY: CR3 read at CPL0.
+    let saved = unsafe { cr::read_cr3() };
+    if saved & PCID_MASK > 16 {
+        IRQ_SCOPE_SKIPPED_USER_ROOT.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    // SAFETY: domain clone, NOFLUSH inside.
+    unsafe { cr::write_cr3(cr3_for_domain(domain)) };
+    Some(SavedPcid(saved))
 }

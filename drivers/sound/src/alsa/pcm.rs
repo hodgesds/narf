@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 use super::*;
 use crate::{
@@ -47,7 +48,7 @@ const MAX_TRANSFER: usize = 256 * 1024;
 struct Pages(narf_io::DmaBuffer);
 impl Pages {
     fn new(len: usize) -> Result<Arc<Self>, FsError> {
-        narf_io::alloc_coherent(len, narf_lib::id::DomainId::DRIVER_0)
+        narf_io::alloc_staging(len, narf_lib::id::DomainId::DRIVER_3)
             .map(|b| Arc::new(Self(b)))
             .map_err(|_| FsError::OutOfMemory)
     }
@@ -110,7 +111,7 @@ impl Pages {
             return Err(FsError::InvalidData);
         }
         Ok((offset / PAGE..(offset + len) / PAGE)
-            .map(|p| self.0.dma_addr_at((p * PAGE) as u64).raw())
+            .map(|p| self.0.phys_addr().raw() + (p * PAGE) as u64)
             .collect())
     }
 }

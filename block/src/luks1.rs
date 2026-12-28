@@ -543,6 +543,12 @@ pub(crate) fn unlock(
             return Err(Luks1Error::InvalidHeader);
         }
 
+        // Read the encrypted keyslot before spending CPU on its KDF. An I/O
+        // failure is final, and needs no passphrase-derived material to detect.
+        let mut material = Zeroizing::new(alloc::vec![0u8; material_sectors * SECTOR_BYTES]);
+        let offset = u64::from(slot.key_material_offset) * SECTOR_BYTES as u64;
+        crate::read_bytes(&*inner, offset, &mut material)?;
+
         let derived = pbkdf2(
             header.hash,
             passphrase,
@@ -555,9 +561,6 @@ pub(crate) fn unlock(
         // cryptsetup encrypts/decrypts the complete 512-byte-aligned AF area,
         // starting its IV sector at zero regardless of the keyslot's
         // physical offset. AF_merge consumes only key_bytes * stripes.
-        let mut material = Zeroizing::new(alloc::vec![0u8; material_sectors * SECTOR_BYTES]);
-        let offset = u64::from(slot.key_material_offset) * SECTOR_BYTES as u64;
-        crate::read_bytes(&*inner, offset, &mut material)?;
         keyslot
             .crypt(Dir::Decrypt, 0, &mut material)
             .map_err(api_crypto_error)?;
@@ -612,6 +615,14 @@ fn charge_attempt(
     Ok(spent)
 }
 
+#[cfg(test)]
+mod derivation_test_count {
+    extern crate std;
+    std::thread_local! {
+        pub(super) static CALLS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
+}
+
 pub(crate) fn pbkdf2(
     hash: Luks1Hash,
     password: &[u8],
@@ -619,6 +630,8 @@ pub(crate) fn pbkdf2(
     iterations: u32,
     output_len: usize,
 ) -> Zeroizing<Vec<u8>> {
+    #[cfg(test)]
+    derivation_test_count::CALLS.with(|calls| calls.set(calls.get() + 1));
     debug_assert!(iterations > 0);
     let mut output = Zeroizing::new(alloc::vec![0u8; output_len]);
     match hash {
@@ -902,6 +915,37 @@ pub(crate) mod tests {
     /// is lower, so a bound between them refuses the slot, not the digest.
     const SLOT0_ITERATIONS: u32 = 1000;
     const DIGEST_ITERATIONS: u32 = 500;
+
+    /// An unreadable keyslot must fail before deriving any candidate key.
+    #[cfg(test)]
+    #[test]
+    fn unreadable_keyslot_does_not_derive_a_key() {
+        struct UnreadableKeyslot(Image);
+        impl BlockDeviceSync for UnreadableKeyslot {
+            fn lba_size(&self) -> u32 {
+                SECTOR_BYTES as u32
+            }
+            fn capacity(&self) -> u64 {
+                8192
+            }
+            fn read(&self, lba: u64, blocks: u16, out: &mut [u8]) -> Result<(), BlockIoError> {
+                self.0.read(lba, blocks, out)
+            }
+            fn write(&self, _: u64, _: u16, _: &[u8]) -> Result<(), BlockIoError> {
+                Err(BlockIoError::OutOfRange)
+            }
+        }
+        let disk = Arc::new(UnreadableKeyslot(Image(
+            header_fixture().to_vec(),
+            SECTOR_BYTES,
+        )));
+        derivation_test_count::CALLS.with(|calls| calls.set(0));
+        assert!(matches!(
+            unlock(disk, PASSPHRASE, Luks1UnlockPolicy::default()),
+            Err(Luks1Error::Io(BlockIoError::OutOfRange))
+        ));
+        derivation_test_count::CALLS.with(|calls| assert_eq!(calls.get(), 0));
+    }
 
     /// A two-slot LUKS1 volume, as CachyOS's installer writes one (the
     /// passphrase, then GRUB's keyfile). Slot 0 opens with [`PASSPHRASE`]

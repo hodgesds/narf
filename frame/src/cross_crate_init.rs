@@ -580,7 +580,13 @@ fn install_procfs_net_hooks() {
             narf_net::bonding::bonding_sysfs_store(bond, attr, buf).map_err(bond_store_errno)
         },
         flags: |name| {
-            narf_net::iface::uid_of(name).map_or(0, |uid| narf_net::bonding::dev_flags(name, uid))
+            let noarp = if narf_net::ipvlan::is_noarp(name) {
+                narf_net::netlink_route::IFF_NOARP
+            } else {
+                0
+            };
+            let uid = narf_net::iface::uid_of(name);
+            noarp | uid.map_or(0, |uid| narf_net::bonding::dev_flags(name, uid))
         },
         slave_attrs: narf_net::bonding::BOND_SLAVE_SYSFS_ATTRS,
         slave_show: narf_net::bonding::bonding_slave_sysfs_show,
@@ -640,6 +646,9 @@ fn install_procfs_net_hooks() {
     narf_drivers_virtio::register_builtin_leaf_drivers();
 
     pn::install_conntrack_count(narf_net::netfilter::conntrack::count_in);
+    pn::install_sock_mem(sock_mem_adapter);
+    let frames = narf_memory::frame_stats();
+    narf_lib::sysctl::ipv4::init_memory_limits(frames.free as u64, frames.total as u64);
     pn::install_hooks(
         tcp_adapter,
         udp_adapter,
@@ -879,6 +888,18 @@ fn conntrack_adapter(
     flows.chain(flows6).collect()
 }
 
+fn sock_mem_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SockMem {
+    use narf_net::sk_mem::{TCP_MEM, UDP_MEM};
+    narf_filesystem::procfs::net::SockMem {
+        tcp: TCP_MEM.allocated(),
+        udp: UDP_MEM.allocated(),
+        tcp_sockets: TCP_MEM.sockets(),
+        tcp_orphans: narf_net::tcp::mem::orphans(),
+        frag4: narf_net::ip_fragment::usage_in(net_ns_id),
+        frag6: narf_net::ipv6_stack::reassembly_usage_in(net_ns_id),
+    }
+}
+
 fn snmp_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SnmpMib {
     // SNMP counters live in atomic globals across the net stack;
     // until those land in narf_net, surface a baseline MIB with
@@ -887,7 +908,16 @@ fn snmp_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SnmpMib {
     // are the output fragmentation counters (`IPSTATS_MIB_FRAG*`).
     let reasm = narf_net::ip_fragment::stats_in(net_ns_id);
     let frag = narf_net::ip_output::frag_stats_in(net_ns_id);
+    let mem = narf_net::sk_mem::mib_in(net_ns_id);
+    let mut tcp_ext = narf_net::tcp::mib::snapshot(net_ns_id);
+    tcp_ext.extend(mem.tcp_ext());
     narf_filesystem::procfs::net::SnmpMib {
+        udp_in_errors: mem.udp4.rcvbuf + mem.udp4.mem,
+        udp_rcvbuf_errors: mem.udp4.rcvbuf,
+        udp_mem_errors: mem.udp4.mem,
+        udp6_in_errors: mem.udp6.rcvbuf + mem.udp6.mem,
+        udp6_rcvbuf_errors: mem.udp6.rcvbuf,
+        udp6_mem_errors: mem.udp6.mem,
         ip_reasm_timeout: reasm.timeout,
         ip_reasm_reqds: reasm.reqds,
         ip_reasm_oks: reasm.oks,
@@ -901,7 +931,7 @@ fn snmp_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SnmpMib {
         tcp_rto_min: 200,
         tcp_rto_max: 120_000,
         tcp_max_conn: -1i64 as u64, // unbounded
-        tcp_ext: narf_net::tcp::mib::snapshot(net_ns_id),
+        tcp_ext,
         ..Default::default()
     }
 }

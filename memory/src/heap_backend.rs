@@ -43,7 +43,9 @@ pub trait HeapBackend: Send + Sync + 'static {
     fn name(&self) -> &'static str;
 
     /// Serve `layout`. Returns `core::ptr::null_mut()` on failure
-    /// to match `GlobalAlloc::alloc`.
+    /// to match `GlobalAlloc::alloc`. A non-null return must be
+    /// aligned for `layout`; the dispatch layers check and leak a
+    /// misaligned block rather than hand it out.
     ///
     /// # Safety
     /// Caller upholds `Layout` invariants per `GlobalAlloc::alloc`.
@@ -54,7 +56,9 @@ pub trait HeapBackend: Send + Sync + 'static {
     ///
     /// # Safety
     /// `ptr` was returned by a prior `alloc` of `layout` on the
-    /// same backend.
+    /// same backend, is non-null and aligned for `layout`, and is
+    /// freed exactly once. The shipped impls additionally refuse
+    /// (leak) a null or misaligned `ptr` instead of trusting it.
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout);
 
     /// IRQ-safe try-allocate. Some backends (the slab's per-CPU
@@ -63,6 +67,19 @@ pub trait HeapBackend: Send + Sync + 'static {
     /// returns `None`.
     fn try_alloc_atomic(&self, _layout: Layout) -> Option<NonNull<u8>> {
         None
+    }
+
+    /// IRQ-safe try-deallocate: park the block without taking a
+    /// central/buddy lock (the slab's per-CPU magazine). `Err(())`
+    /// means the caller must defer the free to a sleepable context —
+    /// the global allocator's deferred-free ring does exactly that —
+    /// never that the block may be dropped on the floor silently.
+    ///
+    /// # Safety
+    /// `ptr` was returned by a prior `alloc`/`try_alloc_atomic` on
+    /// this backend with the same layout.
+    unsafe fn try_dealloc_atomic(&self, _ptr: *mut u8, _layout: Layout) -> Result<(), ()> {
+        Err(())
     }
 }
 
@@ -142,6 +159,11 @@ impl HeapBackend for BumpBackend {
         // The bump arena services any layout that fits; the CAS
         // loop inside is lock-free + IRQ-safe.
         NonNull::new(crate::heap::bump_alloc(layout))
+            .filter(|p| crate::heap::ptr_aligned(p.as_ptr(), layout))
+    }
+    unsafe fn try_dealloc_atomic(&self, _ptr: *mut u8, _layout: Layout) -> Result<(), ()> {
+        // Bump semantics: nothing to reclaim, in any context.
+        Ok(())
     }
 }
 
@@ -157,25 +179,41 @@ impl HeapBackend for SlabBackend {
     }
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // A null here is a panic in most callers, so a driver whose own slab
-        // refuses gets the memory from the shared heap.
+        // refuses past its quota is quarantined in its own keyed
+        // module-heap window, charged over the limit — never the
+        // shared heap. See `slab::domain::alloc_past_quota`.
         match crate::slab::alloc(layout)
             .or_else(|refusal| crate::slab::domain::alloc_past_quota(layout, refusal))
         {
-            Ok(p) => p.as_ptr(),
-            Err(_) => core::ptr::null_mut(),
+            // Misaligned slab output leaks and reads as failure.
+            Ok(p) if crate::heap::ptr_aligned(p.as_ptr(), layout) => p.as_ptr(),
+            _ => core::ptr::null_mut(),
         }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if !crate::heap::ptr_aligned(ptr, layout) {
+            return;
+        }
         if let Some(nn) = NonNull::new(ptr) {
             // SAFETY: caller asserts pointer/layout pair came from
             // a prior `alloc` on this backend, i.e. from
             // `crate::slab::alloc` with the same layout.
-            // SAFETY: Valid memory or trusted environment
             unsafe { crate::slab::dealloc(nn, layout) };
         }
     }
     fn try_alloc_atomic(&self, layout: Layout) -> Option<NonNull<u8>> {
         crate::slab::try_alloc_atomic(layout)
+            .filter(|p| crate::heap::ptr_aligned(p.as_ptr(), layout))
+    }
+    unsafe fn try_dealloc_atomic(&self, ptr: *mut u8, layout: Layout) -> Result<(), ()> {
+        if !crate::heap::ptr_aligned(ptr, layout) {
+            return Ok(()); // refused free: leaked, never parked
+        }
+        match NonNull::new(ptr) {
+            // SAFETY: caller forwards the prior-alloc contract.
+            Some(nn) => unsafe { crate::slab::try_dealloc_atomic(nn, layout) }.map_err(|_| ()),
+            None => Ok(()),
+        }
     }
 }
 
@@ -204,16 +242,29 @@ pub fn install_heap_backend(
     Ok(())
 }
 
+/// Which dispatch kind `backend` installs as, by identity, not by
+/// `name()`: a custom backend that happens to call itself "slab"
+/// must not silently install the shipped slab backend in its
+/// place (or vice versa).
+fn backend_kind(backend: &'static dyn HeapBackend) -> u8 {
+    let data = backend as *const dyn HeapBackend as *const ();
+    if data == &BUMP_BACKEND as *const BumpBackend as *const () {
+        K_BUMP
+    } else if data == &SLAB_BACKEND as *const SlabBackend as *const () {
+        K_SLAB
+    } else {
+        K_CUSTOM
+    }
+}
+
 /// Route an install through the lock-free discriminant. The two shipped
 /// backends dispatch lock-free; anything else is a CUSTOM backend parked in the
 /// slot (source of truth), with the slot written BEFORE the kind so a
 /// concurrent `current_backend` that observes `K_CUSTOM` always finds it.
 fn set_active_backend(backend: &'static dyn HeapBackend) {
-    let name = backend.name();
-    if name == BUMP_BACKEND.name() {
-        HEAP_BACKEND_KIND.store(K_BUMP, core::sync::atomic::Ordering::Release);
-    } else if name == SLAB_BACKEND.name() {
-        HEAP_BACKEND_KIND.store(K_SLAB, core::sync::atomic::Ordering::Release);
+    let kind = backend_kind(backend);
+    if kind != K_CUSTOM {
+        HEAP_BACKEND_KIND.store(kind, core::sync::atomic::Ordering::Release);
     } else {
         *HEAP_BACKEND_SLOT.lock() = Some(backend);
         HEAP_BACKEND_KIND.store(K_CUSTOM, core::sync::atomic::Ordering::Release);
@@ -272,5 +323,233 @@ pub(crate) fn current_backend() -> Option<&'static dyn HeapBackend> {
         K_SLAB => Some(&SLAB_BACKEND),
         K_CUSTOM => *HEAP_BACKEND_SLOT.lock(),
         _ => None,
+    }
+}
+
+/// Allocate `layout` from shared (FRAME-keyed) memory, whatever
+/// domain is current and whatever heap phase the kernel is in.
+///
+/// This is the seam for kernel-global objects that foreign domains
+/// lock or dereference — per-CPU timer/hrtimer bases, workqueue
+/// pools and workqueues. Allocating one of those through the global
+/// allocator while a domain scope is open lands it in that domain's
+/// keyed slab window (#5553), and the first foreign-domain lock
+/// faults (#PF 0x23 on main). Shared memory is reachable from every
+/// admitted scope, charges no domain quota, and never quarantines
+/// into a domain window past a quota.
+///
+/// Backend phase is respected exactly as `GlobalAlloc` respects it:
+/// before slab promotion the block comes from the bootstrap bump
+/// arena (`.bss`, FRAME-keyed); after promotion from the shared
+/// slab; a test-installed custom backend serves it through its own
+/// `alloc`, which must therefore return shared memory. The panic
+/// CPU allocates from the panic reserve, like `GlobalAlloc`.
+///
+/// Returns null on failure (including alignment above a page, which
+/// neither phase can promise), matching `GlobalAlloc::alloc`.
+pub fn alloc_shared(layout: Layout) -> *mut u8 {
+    if layout.align() > crate::PAGE_SIZE as usize {
+        return core::ptr::null_mut();
+    }
+    if narf_lib::panic_cpu::on_this_cpu() {
+        let block = crate::panic_reserve::alloc(layout);
+        if !block.is_null() && crate::heap::ptr_aligned(block, layout) {
+            return block;
+        }
+        if !block.is_null() {
+            return core::ptr::null_mut(); // misaligned: leak, fail
+        }
+    }
+    install_default_if_unset();
+    use core::sync::atomic::Ordering;
+    let ptr = match HEAP_BACKEND_KIND.load(Ordering::Acquire) {
+        K_SLAB => match crate::slab::alloc_shared_gfp(layout, crate::context::alloc_flags()) {
+            Ok(p) => p.as_ptr(),
+            Err(_) => core::ptr::null_mut(),
+        },
+        K_CUSTOM => match current_backend() {
+            // SAFETY: layout contract forwarded from the caller, as
+            // for `GlobalAlloc::alloc`; a custom backend serving
+            // this seam returns shared memory (see above).
+            Some(b) => unsafe { b.alloc(layout) },
+            None => core::ptr::null_mut(),
+        },
+        // Bump phase (and the unreachable unset state, which
+        // `install_default_if_unset` just resolved to bump).
+        _ => crate::heap::bump_alloc(layout),
+    };
+    // Misaligned output from any phase leaks and reads as failure.
+    let ptr = if crate::heap::ptr_aligned(ptr, layout) {
+        ptr
+    } else {
+        core::ptr::null_mut()
+    };
+    if ptr.is_null() {
+        // Same failure accounting as the global allocator: publish
+        // bounded background reclaim and say where memory was,
+        // rather than leaving the caller a bare null to panic on.
+        let pages = layout.size().saturating_add(4095) / 4096;
+        crate::reclaim::request_reclaim(crate::frame::current_cpu_node(), pages.clamp(1, 8));
+        crate::frame::report_allocation_failure(layout.size(), layout.align());
+    }
+    ptr
+}
+
+/// The protection domain owning the live allocation containing
+/// `ptr`, or `None` for shared memory: the shared slab, the
+/// bootstrap arena, a custom backend, or a foreign pointer. A
+/// domain-slab block reports its slab owner; a large block in a
+/// domain window reports that window. This is the install-seam
+/// check for objects foreign domains will clone/drop by header
+/// (an installed file's `Arc`): `None` (or FRAME/USERSPACE_K,
+/// the shared heap) is reachable from every admitted scope, any
+/// other domain is not. Reads only the frame-owner record /
+/// address arithmetic, never the allocation itself, so it is
+/// sound from any domain for a live allocation.
+#[must_use]
+pub fn allocation_domain(ptr: *const u8) -> Option<narf_lib::id::DomainId> {
+    if let Some(domain) = crate::domain_heap::owner(ptr) {
+        return Some(domain);
+    }
+    let ptr = NonNull::new(ptr as *mut u8)?;
+    crate::slab::domain::owner(ptr).map(|(domain, _class)| domain)
+}
+
+/// Free a block from [`alloc_shared`], from whatever domain is
+/// current. A bootstrap-arena block is leaked (bump semantics),
+/// exactly as a stranded bump-era `GlobalAlloc` pointer is, so a
+/// shared object allocated before slab promotion can be freed after
+/// it. A slab-phase block returns to the shared slab without
+/// consulting the domain-owner record.
+///
+/// # Safety
+/// `ptr` must have been returned by `alloc_shared(layout)` with the
+/// same layout, and freed exactly once.
+pub unsafe fn dealloc_shared(ptr: *mut u8, layout: Layout) {
+    if ptr.is_null() || !crate::heap::ptr_aligned(ptr, layout) {
+        return; // invalid free: leak, never corrupt a free list
+    }
+    if narf_lib::panic_cpu::on_this_cpu() {
+        crate::panic_reserve::dealloc(ptr, layout);
+        return;
+    }
+    if crate::heap::in_bootstrap(ptr) {
+        return;
+    }
+    use core::sync::atomic::Ordering;
+    match HEAP_BACKEND_KIND.load(Ordering::Acquire) {
+        K_SLAB => {
+            if let Some(nn) = NonNull::new(ptr) {
+                // SAFETY: caller contract; shared slab block.
+                unsafe { crate::slab::dealloc_shared(nn, layout) };
+            }
+        }
+        K_CUSTOM => {
+            if let Some(b) = current_backend() {
+                // SAFETY: caller contract; the custom backend that
+                // served `alloc_shared` reclaims it.
+                unsafe { b.dealloc(ptr, layout) };
+            }
+        }
+        // Bump phase: non-arena pointers cannot exist here; leak is
+        // the least-bad outcome for a contract violation.
+        _ => {}
+    }
+}
+
+/// [`alloc_shared`] as an `Allocator`, for the shared buffers inside
+/// kernel-global objects (a workqueue pool's idle/busy lists, the
+/// freezable-workqueue registry): a `Vec` grown by whichever domain
+/// happens to push first would otherwise land in that domain's
+/// window and fault for every other domain.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct SharedAlloc;
+
+// SAFETY: `alloc_shared`/`dealloc_shared` uphold the `Allocator`
+// contract the way the global allocator does — suitably aligned
+// blocks, valid until the matching deallocate with the same layout,
+// concurrent calls serialised by the backend. `grow`/`shrink` keep
+// the trait defaults (allocate, copy, deallocate), so a buffer
+// never migrates into a domain window on reallocation.
+unsafe impl core::alloc::Allocator for SharedAlloc {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, core::alloc::AllocError> {
+        if layout.size() == 0 {
+            // Zero-size: an aligned dangling pointer, per the
+            // `Allocator` contract; `deallocate` below is its pair.
+            let dangling =
+                NonNull::new(layout.align() as *mut u8).ok_or(core::alloc::AllocError)?;
+            return Ok(NonNull::slice_from_raw_parts(dangling, 0));
+        }
+        let ptr = alloc_shared(layout);
+        NonNull::new(ptr)
+            .map(|p| NonNull::slice_from_raw_parts(p, layout.size()))
+            .ok_or(core::alloc::AllocError)
+    }
+
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        if layout.size() == 0 {
+            return; // pair of the dangling zero-size allocation
+        }
+        // SAFETY: `Allocator::deallocate` contract matches
+        // `dealloc_shared`'s.
+        unsafe { dealloc_shared(ptr.as_ptr(), layout) };
+    }
+}
+
+/// A `Vec` whose buffer is shared memory, for kernel-global lists
+/// grown by whichever domain pushes first (scheduler affinity
+/// table). Prefer this typed form where the container type can
+/// carry the ownership; `narf_lib::sync::SharedRegistryLock` covers
+/// registries whose interiors cannot (`BTreeMap`, `String`).
+pub type SharedVec<T> = alloc::vec::Vec<T, SharedAlloc>;
+
+/// A `VecDeque` whose buffer is shared memory (scheduler ready /
+/// wake queues: pushed from domain polls and IRQ wakes, drained by
+/// the FRAME executor).
+pub type SharedVecDeque<T> = alloc::collections::VecDeque<T, SharedAlloc>;
+
+/// An empty [`SharedVec`].
+pub fn shared_vec<T>() -> SharedVec<T> {
+    alloc::vec::Vec::new_in(SharedAlloc)
+}
+
+/// An empty [`SharedVecDeque`].
+pub fn shared_vec_deque<T>() -> SharedVecDeque<T> {
+    alloc::collections::VecDeque::new_in(SharedAlloc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Impostor;
+    impl HeapBackend for Impostor {
+        fn name(&self) -> &'static str {
+            "slab"
+        }
+        unsafe fn alloc(&self, _layout: Layout) -> *mut u8 {
+            core::ptr::null_mut()
+        }
+        unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
+    }
+    static IMPOSTOR: Impostor = Impostor;
+
+    #[test]
+    fn backend_kind_is_identity_not_name() {
+        assert_eq!(backend_kind(&BUMP_BACKEND), K_BUMP);
+        assert_eq!(backend_kind(&SLAB_BACKEND), K_SLAB);
+        // A custom backend calling itself "slab" stays custom.
+        assert_eq!(backend_kind(&IMPOSTOR), K_CUSTOM);
+    }
+
+    #[test]
+    fn shared_alloc_zero_size_round_trips() {
+        use core::alloc::Allocator;
+        let layout = Layout::from_size_align(0, 16).expect("layout");
+        let block = SharedAlloc.allocate(layout).expect("zero-size alloc");
+        assert_eq!(block.len(), 0);
+        assert_eq!(block.cast::<u8>().as_ptr() as usize & 15, 0);
+        // SAFETY: pair of the allocation above.
+        unsafe { SharedAlloc.deallocate(block.cast(), layout) };
     }
 }

@@ -22,6 +22,7 @@ use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 use super::addr::{Endpoint, IpAddr};
 use super::allowedips::AllowedIp;
@@ -217,7 +218,7 @@ struct Side {
     inner: [u8; 4],
     port: u16,
     wg: String,
-    dev: Option<Arc<WgDevice>>,
+    dev: Option<TcbArc<WgDevice>>,
     private: [u8; 32],
     public: [u8; 32],
 }
@@ -250,7 +251,7 @@ impl Side {
         })
     }
 
-    fn dev(&self) -> Result<&Arc<WgDevice>, &'static str> {
+    fn dev(&self) -> Result<&TcbArc<WgDevice>, &'static str> {
         self.dev.as_ref().ok_or("no device")
     }
 
@@ -575,7 +576,7 @@ fn netlink(name: &str) -> R {
     let k3 = x25519_pub(&[0x33; 32]);
     let psk = [0x44; 32];
     let dev = device::by_name_in(0, name).ok_or("device")?;
-    let index = dev.snapshot().ifindex;
+    let index = dev.snapshot(Default::default(), 0).ifindex;
     let base = || SetDeviceBuilder::default().ifname(name);
 
     // Lookup errors (`lookup_interface`) and permissions.

@@ -13,9 +13,10 @@ pub fn value(path: &str) -> Option<Value> {
             NameValue::Integer(v) => Value::Integer(v),
             NameValue::String(v) => Value::String(v),
             NameValue::Buffer(v) => Value::Buffer(v),
-            NameValue::Package(v) => {
-                Value::Package(v.into_iter().map(convert).collect::<Option<Vec<_>>>()?)
-            }
+            NameValue::Package(v) => Value::Package(
+                narf_aml::try_shared_vec_of(v.into_iter().map(|item| convert(item).ok_or(())))
+                    .ok()?,
+            ),
             _ => return None,
         })
     }
@@ -196,7 +197,7 @@ fn dsd_bq_params(dsd: &[Value]) -> Option<Vec<u8>> {
                 }
                 "realtek,bq-params" => {
                     params = Some(match value {
-                        Value::Buffer(bytes) => bytes.clone(),
+                        Value::Buffer(bytes) => bytes.to_vec(),
                         Value::Package(items) => {
                             let mut bytes = Vec::with_capacity(items.len());
                             for item in items {
@@ -247,19 +248,21 @@ mod tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
     fn native_acp_dmic_properties() -> TestResult {
         let mut properties = alloc::vec![
-            Value::Buffer(alloc::vec![
+            Value::Buffer(narf_aml::shared_vec_of([
                 0x14, 0xd8, 0xff, 0xda, 0xba, 0x6e, 0x8c, 0x4d, 0x8a, 0x91, 0xbc, 0x9b, 0xbf, 0x4a,
                 0xa3, 0x01,
-            ]),
-            Value::Package(alloc::vec![Value::Package(alloc::vec![
-                Value::String("acp-audio-device-type".into()),
-                Value::Integer(2),
-            ])]),
+            ])),
+            Value::Package(narf_aml::shared_vec_of([Value::Package(
+                narf_aml::shared_vec_of([
+                    Value::String(narf_aml::SharedString::from("acp-audio-device-type")),
+                    Value::Integer(2),
+                ])
+            )])),
         ];
         if !dsd_has_dmic(&properties) {
             return TestResult::Fail("standard DMIC property");
         }
-        properties[0] = Value::Buffer(alloc::vec![0; 16]);
+        properties[0] = Value::Buffer(narf_aml::shared_vec_of([0; 16]));
         if dsd_has_dmic(&properties) || dsd_has_dmic(&properties[..1]) {
             return TestResult::Fail("foreign UUID/malformed _DSD must not enable capture");
         }
@@ -269,42 +272,44 @@ mod tests {
 
     fn dsd_bq_params_extraction() -> TestResult {
         let uuid = || {
-            Value::Buffer(alloc::vec![
+            Value::Buffer(narf_aml::shared_vec_of([
                 0x14, 0xd8, 0xff, 0xda, 0xba, 0x6e, 0x8c, 0x4d, 0x8a, 0x91, 0xbc, 0x9b, 0xbf, 0x4a,
                 0xa3, 0x01,
-            ])
+            ]))
         };
         let dsd = |cnt: Value, params: Value| {
             alloc::vec![
                 uuid(),
-                Value::Package(alloc::vec![
-                    Value::Package(alloc::vec![
-                        Value::String("realtek,bq-params-cnt".into()),
+                Value::Package(narf_aml::shared_vec_of([
+                    Value::Package(narf_aml::shared_vec_of([
+                        Value::String(narf_aml::SharedString::from("realtek,bq-params-cnt")),
                         cnt,
-                    ]),
-                    Value::Package(alloc::vec![
-                        Value::String("realtek,bq-params".into()),
+                    ])),
+                    Value::Package(narf_aml::shared_vec_of([
+                        Value::String(narf_aml::SharedString::from("realtek,bq-params")),
                         params,
-                    ]),
-                ]),
+                    ])),
+                ])),
             ]
         };
         // Buffer encoding, count agreeing, whole triples.
         let good = dsd(
             Value::Integer(6),
-            Value::Buffer(alloc::vec![0x04, 0x30, 0xa0, 0x10, 0xc0, 0x5a]),
+            Value::Buffer(narf_aml::shared_vec_of([
+                0x04, 0x30, 0xa0, 0x10, 0xc0, 0x5a,
+            ])),
         );
         if dsd_bq_params(&good) != Some(alloc::vec![0x04, 0x30, 0xa0, 0x10, 0xc0, 0x5a]) {
             return TestResult::Fail("BQ buffer property extraction");
         }
         // Package-of-integers encoding, packaged count.
         let packaged = dsd(
-            Value::Package(alloc::vec![Value::Integer(3)]),
-            Value::Package(alloc::vec![
+            Value::Package(narf_aml::shared_vec_of([Value::Integer(3)])),
+            Value::Package(narf_aml::shared_vec_of([
                 Value::Integer(0x04),
                 Value::Integer(0x30),
                 Value::Integer(0xa0),
-            ]),
+            ])),
         );
         if dsd_bq_params(&packaged) != Some(alloc::vec![0x04, 0x30, 0xa0]) {
             return TestResult::Fail("BQ package property extraction");
@@ -313,19 +318,22 @@ mod tests {
         // and a foreign UUID all fail closed.
         let bad_cnt = dsd(
             Value::Integer(3),
-            Value::Buffer(alloc::vec![1, 2, 3, 4, 5, 6]),
+            Value::Buffer(narf_aml::shared_vec_of([1, 2, 3, 4, 5, 6])),
         );
-        let partial = dsd(Value::Integer(4), Value::Buffer(alloc::vec![1, 2, 3, 4]));
+        let partial = dsd(
+            Value::Integer(4),
+            Value::Buffer(narf_aml::shared_vec_of([1, 2, 3, 4])),
+        );
         let oversized = dsd(
             Value::Integer(3),
-            Value::Package(alloc::vec![
+            Value::Package(narf_aml::shared_vec_of([
                 Value::Integer(0x100),
                 Value::Integer(0),
                 Value::Integer(0),
-            ]),
+            ])),
         );
         let mut foreign = good.clone();
-        foreign[0] = Value::Buffer(alloc::vec![0; 16]);
+        foreign[0] = Value::Buffer(narf_aml::shared_vec_of([0; 16]));
         if dsd_bq_params(&bad_cnt).is_some()
             || dsd_bq_params(&partial).is_some()
             || dsd_bq_params(&oversized).is_some()

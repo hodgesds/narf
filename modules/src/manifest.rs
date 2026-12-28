@@ -70,17 +70,54 @@ pub struct RequiredCap {
 /// Parsed module manifest.
 #[derive(Debug, Default, Clone)]
 pub struct Manifest {
-    pub name: String,
-    pub version: String,
-    pub license: String,
-    pub author: String,
-    pub description: String,
-    pub depends: Vec<String>,
-    pub required_caps: Vec<RequiredCap>,
-    pub target_domain: String,
+    pub name: narf_lib::tcb_arena::TcbString,
+    pub version: narf_lib::tcb_arena::TcbString,
+    pub license: narf_lib::tcb_arena::TcbString,
+    pub author: narf_lib::tcb_arena::TcbString,
+    pub description: narf_lib::tcb_arena::TcbString,
+    pub depends: narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbString>,
+    /// Effective caps after the operator-grant policy
+    /// (`crate::operator_grant`): the declared `required_caps=`
+    /// request intersected with the ambient allowlist and any
+    /// operator grant. The relocator gates imports on this set.
+    pub required_caps: narf_lib::tcb_arena::TcbVec<RequiredCap>,
+    /// Declared caps the operator-grant policy stripped at load.
+    /// Empty until the loader applies the policy; kept for
+    /// diagnostics so a `CapMissing` load failure can be explained
+    /// as "declared but not granted" rather than "not declared".
+    pub denied_caps: narf_lib::tcb_arena::TcbVec<RequiredCap>,
+    pub target_domain: narf_lib::tcb_arena::TcbString,
     pub kernel_abi: u32,
     /// All raw key=value pairs preserved for `/sys/module/<name>/.modinfo`.
-    pub raw: Vec<(String, String)>,
+    pub raw: narf_lib::tcb_arena::TcbVec<(
+        narf_lib::tcb_arena::TcbString,
+        narf_lib::tcb_arena::TcbString,
+    )>,
+}
+
+/// Parse one `Kind:Right` cap spec. Shared by the manifest's
+/// `required_caps=` request and the operator's `caps=` grant, so the
+/// two sides of the policy can never disagree on spelling.
+pub(crate) fn parse_cap_spec(spec: &str) -> Result<RequiredCap, ManifestError> {
+    let mut parts = spec.splitn(2, ':');
+    let kind_s = parts
+        .next()
+        .ok_or_else(|| ManifestError::BadCapSpec(spec.to_string()))?;
+    let right_s = parts
+        .next()
+        .ok_or_else(|| ManifestError::BadCapSpec(spec.to_string()))?;
+    let kind = parse_kind(kind_s).map_err(|_| ManifestError::UnknownCap(kind_s.to_string()))?;
+    let right = match right_s {
+        "Read" => 0b0_0001u32,
+        "Write" => 0b0_0010u32,
+        "Grant" => 0b0_0100u32,
+        "Spend" => 0b0_1000u32,
+        "Invoke" => 0b1_0000u32,
+        other => {
+            return Err(ManifestError::BadCapSpec(other.to_string()));
+        }
+    };
+    Ok(RequiredCap { kind, right })
 }
 
 impl Manifest {
@@ -129,13 +166,16 @@ impl Manifest {
     }
 
     fn absorb(&mut self, key: &str, val: &str) -> Result<(), ManifestError> {
-        self.raw.push((key.to_string(), val.to_string()));
+        self.raw.push((
+            narf_lib::tcb_arena::TcbString::copy_from_str(key),
+            narf_lib::tcb_arena::TcbString::copy_from_str(val),
+        ));
         match key {
-            "name" => self.name = val.to_string(),
-            "version" => self.version = val.to_string(),
-            "license" => self.license = val.to_string(),
-            "author" => self.author = val.to_string(),
-            "description" => self.description = val.to_string(),
+            "name" => self.name = narf_lib::tcb_arena::TcbString::copy_from_str(val),
+            "version" => self.version = narf_lib::tcb_arena::TcbString::copy_from_str(val),
+            "license" => self.license = narf_lib::tcb_arena::TcbString::copy_from_str(val),
+            "author" => self.author = narf_lib::tcb_arena::TcbString::copy_from_str(val),
+            "description" => self.description = narf_lib::tcb_arena::TcbString::copy_from_str(val),
             "depends" => {
                 let deps: Vec<String> = val
                     .split(',')
@@ -147,33 +187,19 @@ impl Manifest {
                         return Err(ManifestError::BadDepends(dep.clone()));
                     }
                 }
-                self.depends = deps;
+                self.depends = deps
+                    .iter()
+                    .map(|d| narf_lib::tcb_arena::TcbString::copy_from_str(d))
+                    .collect();
             }
             "required_caps" => {
                 for spec in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    let mut parts = spec.splitn(2, ':');
-                    let kind_s = parts
-                        .next()
-                        .ok_or_else(|| ManifestError::BadCapSpec(spec.to_string()))?;
-                    let right_s = parts
-                        .next()
-                        .ok_or_else(|| ManifestError::BadCapSpec(spec.to_string()))?;
-                    let kind = parse_kind(kind_s)
-                        .map_err(|_| ManifestError::UnknownCap(kind_s.to_string()))?;
-                    let right = match right_s {
-                        "Read" => 0b0_0001u32,
-                        "Write" => 0b0_0010u32,
-                        "Grant" => 0b0_0100u32,
-                        "Spend" => 0b0_1000u32,
-                        "Invoke" => 0b1_0000u32,
-                        other => {
-                            return Err(ManifestError::BadCapSpec(other.to_string()));
-                        }
-                    };
-                    self.required_caps.push(RequiredCap { kind, right });
+                    self.required_caps.push(parse_cap_spec(spec)?);
                 }
             }
-            "target_domain" => self.target_domain = val.to_string(),
+            "target_domain" => {
+                self.target_domain = narf_lib::tcb_arena::TcbString::copy_from_str(val)
+            }
             "kernel_abi" => {
                 let v = val.strip_prefix("0x").unwrap_or(val);
                 self.kernel_abi = u32::from_str_radix(v, 16).unwrap_or(0);

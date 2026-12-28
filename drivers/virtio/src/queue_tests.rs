@@ -36,7 +36,7 @@ fn desc() -> VirtqDesc {
 /// A queue over a real DMA page, plus the buffer that must stay
 /// alive for the queue's lifetime.
 fn make_queue() -> Option<(DmaBuffer, Virtqueue)> {
-    let buf = alloc_coherent(4096, DomainId::DRIVER_0).ok()?;
+    let buf = alloc_coherent(4096, DomainId::HOST).ok()?;
     let layout = VirtqueueLayout::new(CAPACITY, buf.dma_addr().raw())?;
     // SAFETY: layout was just produced by VirtqueueLayout::new over
     // `buf`, a freshly allocated DMA-coherent page the caller keeps
@@ -313,7 +313,7 @@ fn smoke_virtio_rng_request_outlives_its_reader() -> TestResult {
     let Some((ring, queue)) = make_queue() else {
         return TestResult::Skip("alloc_coherent failed");
     };
-    let Ok(buf) = alloc_coherent(4096, DomainId::DRIVER_0) else {
+    let Ok(buf) = alloc_coherent(4096, DomainId::HOST) else {
         return TestResult::Skip("alloc_coherent failed");
     };
     let entropy = buf.dma_addr().raw();

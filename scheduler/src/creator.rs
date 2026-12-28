@@ -8,7 +8,7 @@
 //! and it is never installed into a task table.
 
 use narf_capabilities::{Cap, Create};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// Root creator provenance (#2543/#1538): the scheduler is
 /// the task creator; it mints its `Cap<Task, Create>` once
@@ -16,7 +16,8 @@ use narf_lib::sync::IrqSafeSpinLock;
 /// holds it kernel-side forever. It is never installed into
 /// any task table.
 pub(crate) fn creator() -> Cap<crate::Task, Create> {
-    static CREATOR: IrqSafeSpinLock<Option<Cap<crate::Task, Create>>> = IrqSafeSpinLock::new(None);
+    static CREATOR: SharedRegistryLock<Option<Cap<crate::Task, Create>>> =
+        SharedRegistryLock::new(None);
     let mut slot = CREATOR.lock();
     if let Some(cap) = *slot {
         return cap;

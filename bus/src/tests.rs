@@ -2067,7 +2067,7 @@ fn smoke_aer_msi_number_decodes_top_5_bits() -> TestResult {
         let got = aer_msi_number(raw);
         if got != want {
             let msg = alloc::format!("aer_msi_number({:#x}) = {} (expected {})", raw, got, want);
-            let s: &'static str = alloc::boxed::Box::leak(msg.into_boxed_str());
+            let s: &'static str = crate::leak_tcb_str(&msg);
             return TestResult::Fail(s);
         }
     }
@@ -3558,8 +3558,8 @@ kernel_test_in!("bus", smoke_pci_detach_runs_remove_hook);
 
 /// `(bus << 8) | device` of each shutdown-hook call, in call order, with
 /// the state in bit 16 (1 = power-off).
-static SHUTDOWN_LOG: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<u32>> =
-    narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+static SHUTDOWN_LOG: narf_lib::sync::IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<u32>> =
+    narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 fn shut_hook(
     device: crate::BusDevice,

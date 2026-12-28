@@ -40,17 +40,21 @@
 
 extern crate alloc;
 
+use crate::tcb_map::TcbMap;
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::net::{IpAddr, SocketAddr};
+use core::ops::Bound;
 use core::sync::atomic::{AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_capabilities::{Cap, Grant};
 use narf_lib::errno;
 use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
+use narf_memory::SockMemcg;
 
 use crate::iface;
 use crate::ipv6::addrs::AddrScope;
@@ -63,6 +67,7 @@ use crate::pkt_tcp::{
     ipv4_pseudo_checksum, TcpHeader, FLAG_ACK, FLAG_FIN, FLAG_PSH, FLAG_RST, FLAG_SYN, FLAG_URG,
     TCP_HDR_MIN,
 };
+use crate::sk_mem::SkMem;
 use crate::txq::TxRefusal;
 
 use super::congestion::{
@@ -289,6 +294,16 @@ pub struct Tcb {
     // ── Send / receive buffers ──
     pub send_buf: SendBuf,
     pub recv_buf: RecvBuf,
+    /// The pages held for the two, and the memory cgroup they are charged to.
+    pub mem: SkMem,
+    /// When a writer that found no memory should try again
+    /// (`sk_stream_wait_memory`), in cycles; 0 when none waits.
+    pub mem_wait_deadline_cycles: u64,
+    /// The next ACK is for data that there was no memory for
+    /// (`ICSK_ACK_NOMEM`): it closes the window.
+    pub(super) ack_no_memory: bool,
+    /// One of the connections `tcp_max_orphans` is about.
+    orphan_mark: Option<super::mem::Orphan>,
     /// Sequence number of the pending urgent byte to mark with
     /// URG + urgent pointer on the segment carrying it (#4124).
     pub urg_send_seq: Option<u32>,
@@ -1161,6 +1176,7 @@ impl Tcb {
         }
         at(self.delayed_ack_deadline_cycles);
         at(self.persist_deadline_cycles);
+        at(self.mem_wait_deadline_cycles);
         at(self.defer_accept_deadline_cycles);
         if self.state == TcpState::TimeWait || (self.state == TcpState::FinWait2 && self.orphan) {
             at(self.time_wait_deadline_cycles);
@@ -1293,6 +1309,10 @@ impl Tcb {
             snd_wl2: 0,
             send_buf: SendBuf::new(DEFAULT_SND_BUF, iss.wrapping_add(1)),
             recv_buf: RecvBuf::new(DEFAULT_RCV_BUF),
+            mem: SkMem::new(&crate::sk_mem::TCP_MEM, 0, SockMemcg::default()),
+            mem_wait_deadline_cycles: 0,
+            ack_no_memory: false,
+            orphan_mark: None,
             rcv_space: super::autotune::RcvSpace::default(),
             sndbuf_locked: false,
             tx_bind: None,
@@ -1316,7 +1336,7 @@ impl Tcb {
             rack: super::rack::Rack::with_reordering(
                 narf_lib::sysctl::ipv4::TCP_REORDERING.load(Ordering::Relaxed),
             ),
-            sack_book: SackBook::new(),
+            sack_book: SackBook::with_capacity(),
             opts: OptionsState::new(),
             delayed_ack_deadline_cycles: 0,
             rcv_wup: 0,
@@ -1414,6 +1434,7 @@ impl Tcb {
 
     pub fn with_net_ns(mut self, net_ns_id: u64) -> Self {
         self.net_ns_id = net_ns_id;
+        self.mem.set_net_ns(net_ns_id);
         if self.is_ipv6 {
             self.path_mtu6 = crate::ipv6_stack::path_mtu_to(net_ns_id, &self.remote_addr6);
         }
@@ -1456,7 +1477,8 @@ impl Tcb {
             TcpState::Established | TcpState::CloseWait => {
                 self.sk_err != 0
                     || self.fin_sent
-                    || (self.send_buf.len() < self.send_buf.limit
+                    || (self.mem_wait_deadline_cycles == 0
+                        && self.send_buf.len() < self.send_buf.limit
                         && self.send_buf.unsent_len() < self.notsent_lowat as usize)
             }
             TcpState::SynSent | TcpState::SynReceived => self.sk_err != 0,
@@ -1480,7 +1502,7 @@ impl Tcb {
 const TCB_SHARDS: usize = 32;
 
 #[allow(clippy::type_complexity)]
-static TCB_TABLE: [IrqSafeSpinLock<Option<BTreeMap<u32, Arc<IrqSafeSpinLock<Tcb>>>>>; TCB_SHARDS] =
+static TCB_TABLE: [IrqSafeSpinLock<Option<TcbMap<u32, Arc<IrqSafeSpinLock<Tcb>>>>>; TCB_SHARDS] =
     [const { IrqSafeSpinLock::new(None) }; TCB_SHARDS];
 
 #[inline]
@@ -1521,7 +1543,7 @@ type ConnKey6 = (u64, [u8; 16], u16, [u8; 16], u16);
 /// Connected TCBs by 4-tuple and bound device (`Tcb::oif`, 0 for none). The
 /// same 4-tuple on two devices is two connections (`inet_match` compares the
 /// device).
-type ConnMap<K> = BTreeMap<(K, u32), Arc<IrqSafeSpinLock<Tcb>>>;
+type ConnMap<K> = TcbMap<(K, u32), Arc<IrqSafeSpinLock<Tcb>>>;
 
 /// The connection that takes a segment for `key` that arrived on `dif`
 /// (`inet_sk_bound_dev_eq`): one bound to no device, or to that one. 0 is an
@@ -1620,18 +1642,18 @@ static CONN_INDEX6: IrqSafeSpinLock<Option<ConnMap<ConnKey6>>> = IrqSafeSpinLock
 /// so a single lock is fine.
 #[allow(clippy::type_complexity)]
 static LISTEN_INDEX: IrqSafeSpinLock<
-    Option<BTreeMap<(u64, u32, u16), alloc::vec::Vec<Arc<IrqSafeSpinLock<Tcb>>>>>,
+    Option<TcbMap<(u64, u32, u16), TcbVec<Arc<IrqSafeSpinLock<Tcb>>>>>,
 > = IrqSafeSpinLock::new(None);
 
 #[allow(clippy::type_complexity)]
 static LISTEN_INDEX6: IrqSafeSpinLock<
-    Option<BTreeMap<(u64, [u8; 16], u16), alloc::vec::Vec<Arc<IrqSafeSpinLock<Tcb>>>>>,
+    Option<TcbMap<(u64, [u8; 16], u16), TcbVec<Arc<IrqSafeSpinLock<Tcb>>>>>,
 > = IrqSafeSpinLock::new(None);
 
 fn conn_index6_insert(key: ConnKey6, oif: u32, arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     CONN_INDEX6
         .lock()
-        .get_or_insert_with(BTreeMap::new)
+        .get_or_insert_with(TcbMap::new)
         .insert((key, oif), arc.clone());
 }
 
@@ -1662,7 +1684,7 @@ fn listen_index6_insert(
 ) {
     LISTEN_INDEX6
         .lock()
-        .get_or_insert_with(BTreeMap::new)
+        .get_or_insert_with(TcbMap::new)
         .entry((net_ns_id, local, local_port))
         .or_default()
         .push(arc.clone());
@@ -1709,7 +1731,7 @@ fn listen_index6_group(
 
 fn conn_index_insert(key: ConnKey, oif: u32, arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     let mut g = CONN_INDEX[conn_shard(&key)].lock();
-    g.get_or_insert_with(BTreeMap::new)
+    g.get_or_insert_with(TcbMap::new)
         .insert((key, oif), arc.clone());
 }
 
@@ -1739,7 +1761,7 @@ fn listen_index_insert(
 ) {
     let key = (net_ns_id, u32::from_be_bytes(local), local_port);
     let mut g = LISTEN_INDEX.lock();
-    g.get_or_insert_with(BTreeMap::new)
+    g.get_or_insert_with(TcbMap::new)
         .entry(key)
         .or_default()
         .push(arc.clone());
@@ -1834,7 +1856,7 @@ fn install_tcb(tcb: Tcb) -> (u32, Arc<IrqSafeSpinLock<Tcb>>) {
     }
     {
         let mut g = TCB_TABLE[tcb_shard(id)].lock();
-        let m = g.get_or_insert_with(BTreeMap::new);
+        let m = g.get_or_insert_with(TcbMap::new);
         m.insert(id, arc.clone());
     }
     // Maintain the fast lookup index (outside the TCB_TABLE lock).
@@ -2304,18 +2326,20 @@ struct Tombstone {
     done: bool,
     /// Received bytes still unread when the connection died.
     unread: RecvBuf,
+    /// What is held for them.
+    mem: SkMem,
 }
 
 const MAX_TOMBSTONES: usize = 4096;
 
-static TOMBSTONES: IrqSafeSpinLock<Option<BTreeMap<u32, Tombstone>>> = IrqSafeSpinLock::new(None);
+static TOMBSTONES: IrqSafeSpinLock<Option<TcbMap<u32, Tombstone>>> = IrqSafeSpinLock::new(None);
 
 /// Linux `tcp_done_with_error`: record `err` as the socket error, move to
 /// CLOSED, and free the TCB. `err` is a positive errno from
 /// `narf_lib::errno`; 0 ends the connection without one. Unread received
 /// bytes stay readable until the socket is closed.
 fn abort_tcb(arc: &Arc<IrqSafeSpinLock<Tcb>>, err: i32, cause: DropCause) {
-    let (id, done, unread) = {
+    let (id, done, unread, mut mem) = {
         let mut t = arc.lock();
         t.sk_err = err;
         t.drop_cause = Some(cause);
@@ -2325,15 +2349,24 @@ fn abort_tcb(arc: &Arc<IrqSafeSpinLock<Tcb>>, err: i32, cause: DropCause) {
             false => core::mem::take(&mut t.recv_buf),
             true => RecvBuf::default(),
         };
-        (t.id, t.fin_received, unread)
+        (t.id, t.fin_received, unread, t.mem.take())
     };
+    mem.release_to(unread.capacity(), 0);
     if err != 0 || unread.has_data() {
         let mut g = TOMBSTONES.lock();
-        let m = g.get_or_insert_with(BTreeMap::new);
+        let m = g.get_or_insert_with(TcbMap::new);
         if m.len() >= MAX_TOMBSTONES {
             m.pop_first();
         }
-        m.insert(id, Tombstone { err, done, unread });
+        m.insert(
+            id,
+            Tombstone {
+                err,
+                done,
+                unread,
+                mem,
+            },
+        );
     }
     remove_tcb(id);
     // A reader or writer parked on this socket must wake to see the error.
@@ -2360,6 +2393,7 @@ fn recv_dead(id: u32, buf: &mut [u8], peek: bool) -> Result<usize, i32> {
         true => ts.unread.peek(buf),
         false => ts.unread.read(buf),
     };
+    ts.mem.release_to(ts.unread.capacity(), 0);
     if n > 0 || ts.done || ts.err == 0 {
         return Ok(n);
     }
@@ -2699,30 +2733,84 @@ pub fn snapshot_in(net_ns_id: u64) -> alloc::vec::Vec<TcbSnapshot> {
 
 pub fn snapshot6_in(net_ns_id: u64) -> alloc::vec::Vec<Tcb6Snapshot> {
     let mut out = Vec::new();
-    for shard in TCB_TABLE.iter() {
-        let table = shard.lock();
-        let Some(table) = table.as_ref() else {
-            continue;
-        };
-        for (&id, tcb) in table.iter() {
-            let tcb = tcb.lock();
-            if tcb.net_ns_id != net_ns_id || !tcb.is_ipv6 {
-                continue;
-            }
-            out.push(Tcb6Snapshot {
-                id,
-                local_addr: tcb.local_addr6,
-                local_port: tcb.local_port,
-                remote_addr: tcb.remote_addr6,
-                remote_port: tcb.remote_port,
-                state_code: tcp_state_code(tcb.state),
-                tx_queue: tcb.send_buf.len().min(u32::MAX as usize) as u32,
-                rx_queue: (tcb.recv_buf.limit as u32).saturating_sub(tcb.recv_buf.free_window()),
-                retrnsmt: tcb.rto_count,
-            });
+    let mut place = TcbPlace::default();
+    while let Some(connections) = connections_from(net_ns_id, true, place) {
+        for (at, connection) in connections {
+            place = at;
+            out.extend(connection);
         }
     }
     out
+}
+
+/// A place in the table of connections and listeners, for a listing that is made
+/// in pieces: behind the one with the id `last` of `shard`. The default is before
+/// the first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TcbPlace {
+    shard: usize,
+    last: u32,
+}
+
+/// The next few entries behind `place`, each with the place behind it, and `None`
+/// when there are no more. One that is not of the namespace or of the family is
+/// there without what it is. An IPv4 address is in the first word of the field, as
+/// in `inet_diag_sockid`.
+pub fn connections_from(
+    net_ns_id: u64,
+    ipv6: bool,
+    place: TcbPlace,
+) -> Option<Vec<(TcbPlace, Option<Tcb6Snapshot>)>> {
+    /// So many are taken with the lock over the shard held.
+    const TAKEN: usize = 32;
+    let mut from = place;
+    let taken = loop {
+        let table = TCB_TABLE.get(from.shard)?.lock();
+        let behind: (Bound<u32>, Bound<u32>) = (Bound::Excluded(from.last), Bound::Unbounded);
+        let entries = table.iter().flat_map(|table| table.range(behind));
+        let taken: Vec<_> = entries
+            .take(TAKEN)
+            .map(|(id, tcb)| (*id, tcb.clone()))
+            .collect();
+        if !taken.is_empty() {
+            break taken;
+        }
+        from = TcbPlace {
+            shard: from.shard + 1,
+            last: 0,
+        };
+    };
+    let widen = |addr: [u8; 4]| {
+        let mut wide = [0; 16];
+        wide[..4].copy_from_slice(&addr);
+        wide
+    };
+    let of = |(id, tcb): (u32, Arc<IrqSafeSpinLock<Tcb>>)| {
+        let tcb = tcb.lock();
+        let (local_addr, remote_addr) = if ipv6 {
+            (tcb.local_addr6, tcb.remote_addr6)
+        } else {
+            (widen(tcb.local_addr), widen(tcb.remote_addr))
+        };
+        let wanted = tcb.net_ns_id == net_ns_id && tcb.is_ipv6 == ipv6;
+        let connection = wanted.then(|| Tcb6Snapshot {
+            id,
+            local_addr,
+            local_port: tcb.local_port,
+            remote_addr,
+            remote_port: tcb.remote_port,
+            state_code: tcp_state_code(tcb.state),
+            tx_queue: tcb.send_buf.len().min(u32::MAX as usize) as u32,
+            rx_queue: (tcb.recv_buf.limit as u32).saturating_sub(tcb.recv_buf.free_window()),
+            retrnsmt: tcb.rto_count,
+        });
+        let at = TcbPlace {
+            shard: from.shard,
+            last: id,
+        };
+        (at, connection)
+    };
+    Some(taken.into_iter().map(of).collect())
 }
 
 /// Map the in-tree `TcpState` enum onto Linux's tcp_state numbering
@@ -3591,7 +3679,7 @@ pub fn send(id: u32, buf: &[u8]) -> Result<usize, ()> {
         if !t.state.can_send_data() {
             return Err(());
         }
-        t.send_buf.write(buf)
+        super::mem::queue_to_send(&mut t, buf)
     };
     if n > 0 {
         pump_send(&arc);
@@ -3605,6 +3693,7 @@ pub fn recv(id: u32, buf: &mut [u8]) -> Result<usize, ()> {
         let mut t = arc.lock();
         let n = t.recv_buf.read(buf);
         if n > 0 {
+            super::mem::settle(&mut t);
             rcv_space_adjust(&mut t, n);
         }
         (n, n > 0 && receive_window_update_due(&t))
@@ -3679,6 +3768,24 @@ pub fn send_errno_sockc(
         &crate::sock_tstamp::Sockcm,
     )>,
 ) -> Result<usize, i32> {
+    let sent = send_now(id, buf, tstamp);
+    if sent == Err(errno::EAGAIN as i32)
+        && lookup_tcb(id).is_some_and(|arc| super::mem::made_room(&arc))
+    {
+        return send_now(id, buf, tstamp);
+    }
+    sent
+}
+
+/// [`send_errno_sockc`] with the memory that there is.
+fn send_now(
+    id: u32,
+    buf: &[u8],
+    tstamp: Option<(
+        &Arc<crate::sock_tstamp::SockTstamp>,
+        &crate::sock_tstamp::Sockcm,
+    )>,
+) -> Result<usize, i32> {
     let epipe = errno::EPIPE as i32;
     let Some(arc) = lookup_tcb(id) else {
         // TCP_CLOSE: `sk_stream_wait_connect` → `sock_error` ?: -EPIPE.
@@ -3709,7 +3816,7 @@ pub fn send_errno_sockc(
             return Err(errno::EAGAIN as i32);
         }
         let room = t.notsent_lowat.saturating_sub(queued) as usize;
-        let n = t.send_buf.write(&buf[..buf.len().min(room)]);
+        let n = super::mem::queue_to_send(&mut t, &buf[..buf.len().min(room)]);
         if let (true, Some((sk, sockc))) = (n > 0, tstamp) {
             let write_seq = t
                 .send_buf
@@ -3912,6 +4019,7 @@ fn recv_errno_flags(
         if let Some(stamp) = stamp {
             *stamp = found;
         }
+        super::mem::settle(&mut t);
         rcv_space_adjust(&mut t, n);
         let window_update = receive_window_update_due(&t);
         drop(t);
@@ -4005,6 +4113,7 @@ fn do_shutdown(t: &mut Tcb, how: Shutdown) {
     match how {
         Shutdown::Read => {
             t.recv_buf = RecvBuf::new(t.recv_buf.limit);
+            super::mem::settle(t);
         }
         Shutdown::Write | Shutdown::Both => {
             t.send_shutdown = true;
@@ -4030,6 +4139,7 @@ fn do_shutdown(t: &mut Tcb, how: Shutdown) {
             }
             if matches!(how, Shutdown::Both) {
                 t.recv_buf = RecvBuf::new(t.recv_buf.limit);
+                super::mem::settle(t);
             }
         }
     }
@@ -4117,10 +4227,55 @@ pub fn close_linger(id: u32, zero_linger: bool) -> Result<(), ()> {
         let mut t = arc.lock();
         t.orphan = true;
         do_shutdown(&mut t, Shutdown::Both);
+        match t.state {
+            TcpState::FinWait1 | TcpState::FinWait2 | TcpState::Closing | TcpState::LastAck => {
+                t.orphan_mark = Some(super::mem::Orphan::new());
+            }
+            TcpState::TimeWait => t.mem.uncount(),
+            _ => {}
+        }
         arm_orphan_fin_wait2(&mut t);
     }
     pump_send(&arc);
+    abort_orphan_past_limits(&arc);
     Ok(())
+}
+
+/// `tcp_check_oom` for orphan `arc`, in `tcp_close` and whenever it sends
+/// something again (`tcp_out_of_resources`): past the limits its connection is
+/// reset and gone. Whether that happened.
+fn abort_orphan_past_limits(arc: &Arc<IrqSafeSpinLock<Tcb>>) -> bool {
+    let past = orphan_past_limits(&mut arc.lock());
+    if past {
+        reset_orphan(arc);
+    }
+    past
+}
+
+/// Whether `t` is an orphan past the limits, for [`reset_orphan`] to end. It is
+/// not one of the counted any more then.
+fn orphan_past_limits(t: &mut Tcb) -> bool {
+    // One that the network has complained about goes earlier.
+    let shift = u32::from(t.sk_err_soft != 0);
+    let past = t.orphan_mark.is_some() && super::mem::orphan_must_go(t, shift);
+    if past {
+        t.orphan_mark = None;
+    }
+    past
+}
+
+fn reset_orphan(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+    let (id, seq, ack) = {
+        let t = arc.lock();
+        (t.id, t.snd_nxt, t.rcv_nxt)
+    };
+    send_rst(arc, seq, ack, true);
+    {
+        let mut t = arc.lock();
+        t.state = TcpState::Closed;
+        t.drop_cause = Some(DropCause::RetransmitGiveUp);
+    }
+    remove_tcb(id);
 }
 
 /// `tcp_fin_timeout`: how long an orphaned connection may sit in
@@ -4145,6 +4300,11 @@ pub const fn fin_wait2_timeout_ns(linger2_secs: i32) -> Option<u64> {
 fn arm_orphan_fin_wait2(t: &mut Tcb) {
     if t.orphan && t.state == TcpState::FinWait2 && t.time_wait_deadline_cycles == 0 {
         if let Some(ns) = fin_wait2_timeout_ns(t.linger2_secs) {
+            if ns <= TIME_WAIT_NS {
+                // `tcp_time_wait(sk, TCP_FIN_WAIT2, tmo)`: no socket is left.
+                t.orphan_mark = None;
+                t.mem.uncount();
+            }
             t.time_wait_deadline_cycles = narf_scheduler::narf_time::now_cycles()
                 .wrapping_add(narf_scheduler::narf_time::ns_to_cycles(ns))
                 .max(1);
@@ -4581,6 +4741,14 @@ pub fn set_priority(id: u32, priority: u32) -> Result<(), ()> {
     let arc = lookup_tcb(id).ok_or(())?;
     arc.lock().priority = priority;
     Ok(())
+}
+
+/// Charge connection `id` to the memory cgroup of its socket: the one that
+/// connected or listened, or that `accept` made (`sk->sk_memcg`).
+pub fn set_memcg(id: u32, memcg: SockMemcg) {
+    if let Some(arc) = lookup_tcb(id) {
+        arc.lock().mem.adopt(memcg);
+    }
 }
 
 /// SO_REUSEADDR, SO_REUSEPORT and the owner of a connection or a listener:
@@ -5228,7 +5396,12 @@ fn mtu6(t: &Tcb) -> Option<u32> {
 }
 
 fn effective_advertised_window(t: &mut Tcb) -> u16 {
-    let raw = t.recv_buf.window();
+    // `tcp_select_window`: closed for this once without memory. The next read
+    // opens it ([`receive_window_update_due`]), or a probe that finds memory.
+    let raw = match core::mem::take(&mut t.ack_no_memory) {
+        true => 0,
+        false => super::mem::offered_window(t),
+    };
     t.rcv_wnd = raw;
     // `tcp_select_window`: `tp->rcv_wup = tp->rcv_nxt` with every advertised
     // window, which is every outbound ACK.
@@ -5248,7 +5421,7 @@ fn effective_advertised_window(t: &mut Tcb) -> u16 {
 /// window is the exception: advertising even one freed byte promptly releases
 /// the peer from its exponentially backed-off persist probe timer.
 pub(crate) fn receive_window_update_due(t: &Tcb) -> bool {
-    let current = t.recv_buf.window();
+    let current = super::mem::offered_window(t);
     let threshold = u32::from(t.opts.peer_mss.max(MIN_MSS));
     current > t.rcv_wnd && (t.rcv_wnd == 0 || current >= t.rcv_wnd.saturating_add(threshold))
 }
@@ -5532,6 +5705,7 @@ pub fn tick_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     tick_delayed_ack(arc);
     // Persist timer for zero-window probing.
     tick_persist(arc);
+    tick_memory_wait(arc);
     // Keepalive timer.
     tick_keepalive(arc);
     tick_deferred_accept(arc);
@@ -5606,6 +5780,11 @@ fn fire_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>, mut t: IrqSafeSpinLockGuard<
             };
             drop(t);
             abort_tcb(arc, err, DropCause::RetransmitGiveUp);
+            return;
+        }
+        RtoAction::Retransmit if orphan_past_limits(&mut t) => {
+            drop(t);
+            reset_orphan(arc);
             return;
         }
         RtoAction::Retransmit => {}
@@ -5730,6 +5909,7 @@ fn tick_persist(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
             abort_tcb(arc, err, DropCause::RetransmitGiveUp);
             return;
         }
+        ProbeAction::Probe if abort_orphan_past_limits(arc) => return,
         ProbeAction::Probe => {}
     }
     let iface = iface_for_tcb(&arc.lock());
@@ -5788,6 +5968,22 @@ fn tick_persist(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     if refused && iface.tx_backpressure().is_some() {
         recovery::probe_refused(&mut arc.lock());
     }
+}
+
+/// A writer that found no memory may try again.
+fn tick_memory_wait(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+    let id = {
+        let mut t = arc.lock();
+        if t.mem_wait_deadline_cycles == 0 {
+            return;
+        }
+        super::mem::end_memory_wait(&mut t, narf_scheduler::narf_time::now_cycles());
+        if !t.user_can_write() {
+            return;
+        }
+        t.id
+    };
+    crate::readiness::notify(id as u64);
 }
 
 fn tick_keepalive(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
@@ -5972,8 +6168,12 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
                     break;
                 }
             } else {
-                let mut chunks: Vec<Vec<u8>> = Vec::new();
                 let mut remaining = unsent.min(usable);
+                // Pre-reserved to the segment count: the pushes
+                // below run under the TCB lock and must not grow
+                // the vec there.
+                let mut chunks: Vec<Vec<u8>> =
+                    Vec::with_capacity((remaining.div_ceil(seg_cap.max(1))) as usize);
                 let starting_seq = t.send_buf.seq_at_sent_offset();
                 while remaining > 0 {
                     let take = remaining.min(seg_cap);
@@ -6862,6 +7062,37 @@ impl InheritedTimers {
     }
 }
 
+// Finish building and publishing the TCB before sending the SYN-ACK.
+// Otherwise the by-value TCB temporaries stay on the kernel stack through
+// the whole transmit path, which can itself deliver another segment.
+#[inline(never)]
+fn install_syn_child(
+    parent_listener: u32,
+    hdr: &TcpHeader,
+    parsed: &ParsedOptions,
+    make: impl FnOnce() -> Tcb,
+) -> Arc<IrqSafeSpinLock<Tcb>> {
+    let mut child = make();
+    child.parent_listener = Some(parent_listener);
+    child.in_syn_queue = true;
+    child.state = TcpState::SynReceived;
+    child.irs = hdr.sequence;
+    child.rcv_nxt = hdr.sequence.wrapping_add(1);
+    // The handshake advertises the first window at this rcv_nxt.
+    child.first_window_advertised();
+    child.snd_wnd = parsed
+        .wscale
+        .map(|s| (hdr.window as u32) << s as u32)
+        .unwrap_or(hdr.window as u32);
+    child.opts.negotiate(parsed, DEFAULT_WSCALE);
+    if let Some((tsv, _)) = parsed.timestamps {
+        child.opts.ts_recent = tsv;
+        child.opts.ts_recent_at_cycles = narf_scheduler::narf_time::now_cycles();
+    }
+    child.cong.set_mss(child.opts.peer_mss as u32);
+    install_tcb(child).1
+}
+
 fn accept_into_listen(
     listen_arc: &Arc<IrqSafeSpinLock<Tcb>>,
     src: [u8; 4],
@@ -6921,37 +7152,22 @@ fn accept_into_listen(
     let id = fresh_tcb_id();
     // `tcp_v4_init_seq`: our address and port first.
     let iss = secure_tcp_seq(net_ns_id, dst, src, hdr.dst_port, hdr.src_port);
-    let mut child =
-        Tcb::new_active(id, dst, hdr.dst_port, src, hdr.src_port, mac, iss).with_net_ns(net_ns_id);
-    child.nexthop = nexthop;
-    child.priority = priority;
-    child.route_by = way.by;
-    child.max_pacing_rate = max_pacing_rate;
-    // `__inet_inherit_port`.
-    child.port_sharing = port_sharing;
-    child.port_bound = true;
-    child.oif = way.oif;
-    timers.apply(&mut child);
-    child.egress = Some(dev.into());
-    child.parent_listener = Some(parent_listener);
-    child.in_syn_queue = true;
-    child.state = TcpState::SynReceived;
-    child.irs = hdr.sequence;
-    child.rcv_nxt = hdr.sequence.wrapping_add(1);
-    // The handshake advertises the first window at this rcv_nxt.
-    child.first_window_advertised();
-    child.snd_wnd = parsed
-        .wscale
-        .map(|s| (hdr.window as u32) << s as u32)
-        .unwrap_or(hdr.window as u32);
-    child.opts.negotiate(&parsed, DEFAULT_WSCALE);
-    if let Some((tsv, _)) = parsed.timestamps {
-        child.opts.ts_recent = tsv;
-        child.opts.ts_recent_at_cycles = narf_scheduler::narf_time::now_cycles();
-    }
-    child.cong.set_mss(child.opts.peer_mss as u32);
-    let (_, child_arc) = install_tcb(child);
-    send_syn(&child_arc, true);
+    let child = install_syn_child(parent_listener, hdr, &parsed, || {
+        let mut child = Tcb::new_active(id, dst, hdr.dst_port, src, hdr.src_port, mac, iss)
+            .with_net_ns(net_ns_id);
+        child.nexthop = nexthop;
+        child.priority = priority;
+        child.route_by = way.by;
+        child.max_pacing_rate = max_pacing_rate;
+        // `__inet_inherit_port`.
+        child.port_sharing = port_sharing;
+        child.port_bound = true;
+        child.oif = way.oif;
+        timers.apply(&mut child);
+        child.egress = Some(dev.into());
+        child
+    });
+    send_syn(&child, true);
 }
 
 fn accept_into_listen6(
@@ -7008,35 +7224,20 @@ fn accept_into_listen6(
     };
     let id = fresh_tcb_id();
     let iss = secure_tcpv6_seq(net_ns_id, dst, src, hdr.dst_port, hdr.src_port);
-    let mut child =
-        Tcb::new_active6(id, dst, hdr.dst_port, src, hdr.src_port, mac, iss).with_net_ns(net_ns_id);
-    child.route_src6 = dst;
-    child.oif = oif;
-    child.route_by = by;
-    child.priority = priority;
-    child.max_pacing_rate = max_pacing_rate;
-    // `__inet_inherit_port`.
-    child.port_sharing = port_sharing;
-    child.port_bound = true;
-    timers.apply(&mut child);
-    child.parent_listener = Some(parent_listener);
-    child.in_syn_queue = true;
-    child.state = TcpState::SynReceived;
-    child.irs = hdr.sequence;
-    child.rcv_nxt = hdr.sequence.wrapping_add(1);
-    // The handshake advertises the first window at this rcv_nxt.
-    child.first_window_advertised();
-    child.snd_wnd = parsed
-        .wscale
-        .map(|shift| (hdr.window as u32) << shift as u32)
-        .unwrap_or(hdr.window as u32);
-    child.opts.negotiate(&parsed, DEFAULT_WSCALE);
-    if let Some((timestamp, _)) = parsed.timestamps {
-        child.opts.ts_recent = timestamp;
-        child.opts.ts_recent_at_cycles = narf_scheduler::narf_time::now_cycles();
-    }
-    child.cong.set_mss(child.opts.peer_mss as u32);
-    let (_, child) = install_tcb(child);
+    let child = install_syn_child(parent_listener, hdr, &parsed, || {
+        let mut child = Tcb::new_active6(id, dst, hdr.dst_port, src, hdr.src_port, mac, iss)
+            .with_net_ns(net_ns_id);
+        child.route_src6 = dst;
+        child.oif = oif;
+        child.route_by = by;
+        child.priority = priority;
+        child.max_pacing_rate = max_pacing_rate;
+        // `__inet_inherit_port`.
+        child.port_sharing = port_sharing;
+        child.port_bound = true;
+        timers.apply(&mut child);
+        child
+    });
     send_syn(&child, true);
 }
 
@@ -7857,6 +8058,12 @@ fn enter_time_wait(t: &mut Tcb) {
     if !t.recv_buf.has_data() {
         t.recv_buf = RecvBuf::new(t.recv_buf.limit);
     }
+    super::mem::settle(t);
+    t.mem_wait_deadline_cycles = 0;
+    t.orphan_mark = None;
+    if t.orphan {
+        t.mem.uncount();
+    }
     // TIME-WAIT may ACK a retransmitted FIN using this IPv4 neighbour.
     if t.is_ipv6 {
         t.egress = None;
@@ -8117,6 +8324,8 @@ fn handle_ack(
         }
         // Release ack'd bytes from send buffer + cong control.
         t.send_buf.ack(ack);
+        super::mem::settle(&mut t);
+        t.mem_wait_deadline_cycles = 0;
         t.cong.cycles_per_ms = narf_scheduler::narf_time::ns_to_cycles(1_000_000).max(1);
         let released =
             recovery::clean_rtx_queue(&mut t, now, prior_fack, &mut flags, &mut delivered);
@@ -8205,6 +8414,7 @@ fn handle_ack(
     if flags.advanced
         && sndbuf_full
         && !t.sndbuf_locked
+        && super::mem::may_expand_sndbuf(&t)
         && t.snd_nxt.wrapping_sub(t.snd_una) < t.cong.effective_cwnd()
     {
         let mss = send_mss(&t);
@@ -8414,6 +8624,11 @@ fn enqueue_recv(
     if let Some(tsecr) = tsecr.filter(|_| t.opts.timestamps_active) {
         rcv_rtt_measure_ts(&mut t, tsecr, payload.len());
     }
+    if !super::mem::may_queue_segment(&mut t, seq, payload.len()) {
+        // A D-SACK is about the latest segment.
+        t.sack_book.set_dsack(None);
+        return false;
+    }
     let before = t.rcv_nxt;
     let end = seq.wrapping_add(payload.len() as u32);
     // `TCP_SKB_CB(skb)->has_rxtstamp`: `skb->tstamp` / `skb_hwtstamps`.
@@ -8423,6 +8638,7 @@ fn enqueue_recv(
     t.sack_book.set_dsack(None);
     let gap = !t.sack_book.is_empty();
     let new_rcv = t.recv_buf.accept(seq, payload, before);
+    super::mem::settle(&mut t);
     if new_rcv != before {
         // "RFC5681. 4.2. SHOULD send immediate ACK, when gap in queue is
         // filled", in part too (`__tcp_ack_snd_check`).
@@ -8810,15 +9026,31 @@ pub fn tick_all() {
     {
         return;
     }
-    let ids: Vec<u32> = {
-        let mut ids = Vec::new();
-        for shard in TCB_TABLE.iter() {
-            if let Some(m) = shard.lock().as_ref() {
-                ids.extend(m.keys().copied());
+    // Count first, reserve outside the shard locks, then fill:
+    // extending a growing vec under a shard lock allocates there,
+    // on a pump path every CPU runs. A table that grows between
+    // the count and the fill re-reserves unlocked per shard, so
+    // the fill itself never grows the vec under a lock.
+    let counted: usize = TCB_TABLE
+        .iter()
+        .map(|shard| shard.lock().as_ref().map_or(0, |m| m.len()))
+        .sum();
+    let mut ids: Vec<u32> = Vec::with_capacity(counted);
+    for shard in TCB_TABLE.iter() {
+        loop {
+            let guard = shard.lock();
+            let Some(m) = guard.as_ref() else { break };
+            if ids.len() + m.len() > ids.capacity() {
+                let want = ids.len() + m.len();
+                drop(guard);
+                ids.reserve(want - ids.len());
+                continue;
             }
+            assert!(ids.len() + m.len() <= ids.capacity());
+            ids.extend(m.keys().copied());
+            break;
         }
-        ids
-    };
+    }
     for id in ids {
         if let Some(arc) = lookup_tcb(id) {
             tick_retransmit(&arc);

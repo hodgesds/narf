@@ -14,6 +14,7 @@
 //   itself derived from the Linux driver. Bring-up, ring-init, MDIO
 //   and descriptor sequences follow it.
 // Modified for NARF. Attribution updated 2026-12-13.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Broadcom GENET v5 Ethernet MAC — BCM2711 (Raspberry Pi 4),
 //! issue #3570 (tracker #3565).
@@ -84,7 +85,7 @@ use core::sync::atomic::{compiler_fence, Ordering};
 use alloc::sync::Arc;
 use narf_bus::MmioRegion;
 use narf_firmware_fdt as fdt;
-use narf_io::{alloc_coherent_masked, DmaBuffer};
+use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -707,6 +708,15 @@ impl Genet {
     /// minus its generic-PHY startup: autonegotiation is left to
     /// the PHY's power-on defaults and observed, not restarted).
     pub fn bring_up(region: MmioRegion, node: &DtNode) -> Result<Arc<Self>, GenetError> {
+        Self::bring_up_for(narf_io::DmaDevice::coherent(), region, node)
+    }
+
+    /// Bring up with the firmware-described DMA requester and coherence.
+    pub fn bring_up_for(
+        dma: narf_io::DmaDevice,
+        region: MmioRegion,
+        node: &DtNode,
+    ) -> Result<Arc<Self>, GenetError> {
         let io = MmioIo { region };
         if !rev_is_v5(io.read32(SYS_REV_CTRL)) {
             return Err(GenetError::UnsupportedRevision);
@@ -734,12 +744,12 @@ impl Genet {
         io.write32(UMAC_MAC1, mac1);
         Self::disable_dma(&io);
 
-        let rx_bufs =
-            alloc_coherent_masked(TOTAL_DESCS * BUF_LENGTH, DomainId::DRIVER_0, GENET_DMA_MASK)
-                .map_err(|_| GenetError::NoMemory)?;
-        let tx_bufs =
-            alloc_coherent_masked(TOTAL_DESCS * BUF_LENGTH, DomainId::DRIVER_0, GENET_DMA_MASK)
-                .map_err(|_| GenetError::NoMemory)?;
+        let rx_bufs = dma
+            .alloc_coherent_masked(TOTAL_DESCS * BUF_LENGTH, DomainId::DRIVER_0, GENET_DMA_MASK)
+            .map_err(|_| GenetError::NoMemory)?;
+        let tx_bufs = dma
+            .alloc_coherent_masked(TOTAL_DESCS * BUF_LENGTH, DomainId::DRIVER_0, GENET_DMA_MASK)
+            .map_err(|_| GenetError::NoMemory)?;
 
         let dev = Arc::new(Self {
             io,
@@ -1016,7 +1026,10 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
             prefetchable: false,
         },
     };
-    let dev = match Genet::bring_up(mmio, &node) {
+    // SAFETY: boot reserved every enabled shared-dma-pool in this DTB.
+    let dma = unsafe { narf_bus::dma::platform_from_dt(blob, path, GENET_DMA_MASK) }
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let dev = match Genet::bring_up_for(dma, mmio, &node) {
         Ok(d) => d,
         Err(e) => {
             let _ = writeln!(

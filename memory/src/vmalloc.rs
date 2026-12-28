@@ -108,6 +108,9 @@ pub(crate) fn alloc_aligned(len: u64, align: u64) -> Result<VmRange, VmallocErro
     let _ = CURSOR.compare_exchange(0, vmalloc_base(), Ordering::AcqRel, Ordering::Relaxed);
     loop {
         let cur = CURSOR.load(Ordering::Relaxed);
+        if cur < vmalloc_base() || cur > ioremap_limit() {
+            return Err(VmallocError::Exhausted);
+        }
         let base = cur.checked_add(align - 1).ok_or(VmallocError::Exhausted)? & !(align - 1);
         let end = base.checked_add(len_pg).ok_or(VmallocError::Exhausted)?;
         if end > ioremap_limit() {
@@ -131,6 +134,11 @@ pub(crate) fn alloc_aligned(len: u64, align: u64) -> Result<VmRange, VmallocErro
 /// window mapping can still use huge pages. Falls back to the compile-time
 /// base when entropy is unavailable rather than pretending to randomize.
 pub fn randomize_window() {
+    // One-shot: a second pick would strand every mapping and bitmap
+    // entry relative to the first base.
+    if VMALLOC_BASE_LIVE.load(Ordering::Acquire) != 0 || CURSOR.load(Ordering::Relaxed) != 0 {
+        return;
+    }
     const GRAN: u64 = 2 << 20;
     const SLOT_SPAN: u64 = 1u64 << 39;
     let slots = (SLOT_SPAN - VMALLOC_SPAN) / GRAN + 1;
@@ -188,7 +196,7 @@ pub enum VmallocError {
 /// vmap-style mappers) install PTEs themselves before
 /// dereferencing.
 pub fn alloc(len: u64) -> Result<VmRange, VmallocError> {
-    let len_pg = (len + 0xFFF) & !0xFFFu64;
+    let len_pg = len.checked_add(0xFFF).ok_or(VmallocError::BadLen)? & !0xFFFu64;
     if len_pg == 0 {
         return Err(VmallocError::BadLen);
     }
@@ -201,6 +209,9 @@ pub fn alloc(len: u64) -> Result<VmRange, VmallocError> {
     let _ = CURSOR.compare_exchange(0, vmalloc_base(), Ordering::AcqRel, Ordering::Relaxed);
     loop {
         let cur = CURSOR.load(Ordering::Relaxed);
+        if cur < vmalloc_base() || cur > ioremap_limit() {
+            return Err(VmallocError::Exhausted);
+        }
         let end = cur.checked_add(len_pg).ok_or(VmallocError::Exhausted)?;
         if end > ioremap_limit() {
             return Err(VmallocError::Exhausted);
@@ -222,7 +233,29 @@ pub fn alloc(len: u64) -> Result<VmRange, VmallocError> {
 /// moves forward. iounmap callers still call this so the API
 /// stays right when a real free list lands.
 pub fn free(range: VmRange) {
-    let _ = range;
+    // Still a no-op for valid ranges (bump allocator), but a range
+    // outside the ioremap half, misaligned, empty, or wrapping is a
+    // caller bug worth counting rather than silently blessing: when
+    // a real free list lands, this gate is where it refuses.
+    let valid = range.len != 0
+        && range.len & 0xFFF == 0
+        && range.base & 0xFFF == 0
+        && range.base >= vmalloc_base()
+        && range
+            .base
+            .checked_add(range.len)
+            .is_some_and(|end| end <= ioremap_limit());
+    if !valid {
+        INVALID_FREES.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Invalid `free`/`vfree` calls refused (leaked, never unmapped).
+static INVALID_FREES: AtomicU64 = AtomicU64::new(0);
+
+/// Count of invalid frees refused by this module.
+pub fn invalid_frees() -> u64 {
+    INVALID_FREES.load(Ordering::Relaxed)
 }
 
 /// Total bytes claimed since boot — diagnostic only.
@@ -253,6 +286,11 @@ pub fn __reset_for_test() {
 /// heap allocator it backs. `free_run` reclaims VA — unlike the ioremap bump.
 struct VaMap {
     words: [u64; VALLOC_WORDS],
+    /// One bit per page marking the FIRST page of a live allocation.
+    /// This is what makes an exact-size, exactly-once free checkable:
+    /// a valid free names a start bit, covers only used pages, has no
+    /// interior start bit, and ends at a free page or the next start.
+    starts: [u64; VALLOC_WORDS],
     /// Pages in use: the bits set in `words`.
     used_pages: usize,
 }
@@ -261,12 +299,18 @@ impl VaMap {
     const fn new() -> Self {
         Self {
             words: [0; VALLOC_WORDS],
+            starts: [0; VALLOC_WORDS],
             used_pages: 0,
         }
     }
     #[inline]
     fn used(&self, page: usize) -> bool {
-        self.words[page / 64] & (1u64 << (page % 64)) != 0
+        // Out-of-range reads as occupied: a corrupt index must never
+        // look like a free page.
+        page >= VALLOC_PAGES || self.words[page / 64] & (1u64 << (page % 64)) != 0
+    }
+    fn is_start(&self, page: usize) -> bool {
+        page < VALLOC_PAGES && self.starts[page / 64] & (1u64 << (page % 64)) != 0
     }
     /// First-fit run of `n` contiguous free pages; marks them used. Skips
     /// fully-allocated words to keep the scan short under churn.
@@ -292,6 +336,7 @@ impl VaMap {
                     for p in run_start..run_start + n {
                         self.words[p / 64] |= 1u64 << (p % 64);
                     }
+                    self.starts[run_start / 64] |= 1u64 << (run_start % 64);
                     self.used_pages += n;
                     return Some(run_start);
                 }
@@ -300,11 +345,82 @@ impl VaMap {
         }
         None
     }
-    fn free_run(&mut self, base: usize, n: usize) {
+    /// Exact-run shape shared by claim/finish: in bounds, every page
+    /// used, no interior start bit, and the page after the run is
+    /// free, another allocation's start, or the window end. Word-wise
+    /// so a large run costs O(pages/64), not O(pages).
+    fn exact_run(&self, base: usize, n: usize) -> bool {
+        let Some(end) = base.checked_add(n) else {
+            return false;
+        };
+        if n == 0 || end > VALLOC_PAGES {
+            return false;
+        }
+        for word in base / 64..=(end - 1) / 64 {
+            let lo = if word == base / 64 { base % 64 } else { 0 };
+            let hi = if word == (end - 1) / 64 {
+                (end - 1) % 64
+            } else {
+                63
+            };
+            let mask = if hi == 63 {
+                u64::MAX << lo
+            } else {
+                ((1u64 << (hi + 1)) - 1) & (u64::MAX << lo)
+            };
+            if self.words[word] & mask != mask {
+                return false;
+            }
+            // Interior starts: every start bit in the run except `base`.
+            let interior = if word == base / 64 {
+                mask & !(1u64 << (base % 64))
+            } else {
+                mask
+            };
+            if self.starts[word] & interior != 0 {
+                return false;
+            }
+        }
+        end == VALLOC_PAGES || !self.used(end) || self.is_start(end)
+    }
+
+    /// Claim a live allocation for freeing: validate the exact run
+    /// and consume its start bit, so a second `vfree` of the same
+    /// range (or a wrong-size one) is refused before it can defer an
+    /// unmap of frames that may since have been reallocated. The used
+    /// bits stay set — VA sequestered — until `finish_free`.
+    fn claim_free(&mut self, base: usize, n: usize) -> bool {
+        if !self.is_start(base) || !self.exact_run(base, n) {
+            return false;
+        }
+        self.starts[base / 64] &= !(1u64 << (base % 64));
+        true
+    }
+
+    /// Whether a claimed run is still exactly the used run it was
+    /// claimed as (start bit already consumed by `claim_free`).
+    fn retiring_run(&self, base: usize, n: usize) -> bool {
+        !self.is_start(base) && self.exact_run(base, n)
+    }
+
+    /// Release a claimed run's VA after its frames are unmapped.
+    fn finish_free(&mut self, base: usize, n: usize) -> bool {
+        if !self.retiring_run(base, n) {
+            return false;
+        }
         for p in base..base + n {
             self.words[p / 64] &= !(1u64 << (p % 64));
         }
-        self.used_pages -= n;
+        self.used_pages = self.used_pages.saturating_sub(n);
+        true
+    }
+
+    /// Roll back a just-claimed allocation that never got mapped
+    /// (`valloc_with` failure paths): claim + finish in one lock hold.
+    fn free_run(&mut self, base: usize, n: usize) {
+        if self.claim_free(base, n) {
+            let _ = self.finish_free(base, n);
+        }
     }
 }
 
@@ -341,6 +457,14 @@ fn kernel_leaf_flags() -> crate::paging::PtFlags {
 /// # Safety
 /// `va` must lie in the pre-reserved vmalloc slot and `phys` be an owned frame.
 unsafe fn map_kernel_page(va: VirtAddr, phys: PhysAddr) -> Result<(), ()> {
+    // Defence in depth behind the caller's contract: only the
+    // frame-backed half, page-aligned on both sides.
+    if va.as_u64() & 0xFFF != 0
+        || phys.raw() & 0xFFF != 0
+        || !(valloc_base()..valloc_limit()).contains(&va.as_u64())
+    {
+        return Err(());
+    }
     let root = crate::bpf_text::kernel_root_for_mapping().ok_or(())?;
     // SAFETY: `root` is the live kernel PML4/L0; `va` is in the pre-reserved
     // kernel-shared vmalloc slot; `phys` is a fresh, exclusively-owned frame.
@@ -352,6 +476,18 @@ unsafe fn map_kernel_page(va: VirtAddr, phys: PhysAddr) -> Result<(), ()> {
 /// # Safety
 /// `[base, base + count*4096)` must be pages this module mapped.
 unsafe fn unmap_and_free(base: u64, count: usize) {
+    // Bounded, in-window, aligned — or nothing is unmapped. A corrupt
+    // count must not walk the unmap across neighbouring allocations.
+    if count > VALLOC_PAGES
+        || base & 0xFFF != 0
+        || base < valloc_base()
+        || base
+            .checked_add((count as u64) * 4096)
+            .is_none_or(|end| end > valloc_limit())
+    {
+        INVALID_FREES.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     // One cross-CPU invalidation per batch of leaves instead of one per page
     // (Linux `vunmap_range` + `flush_tlb_kernel_range`); each frame is freed
     // only after every CPU dropped its translation.
@@ -433,12 +569,23 @@ fn valloc_with(size: usize, keep_reserve: bool) -> Option<NonNull<u8>> {
     if n == 0 {
         return None;
     }
-    let base_page = {
-        let mut map = VALLOC_MAP.lock();
+    // Deferred frees sequester VA and frames until drained; under
+    // churn, drain before the window fills with retired ranges.
+    crate::deferred_free::drain_if_pending_at_least(crate::deferred_free::DRAIN_THRESHOLD);
+    let claim = |map: &mut VaMap| {
         if keep_reserve && VALLOC_PAGES - map.used_pages < n + VALLOC_KEEP_PAGES {
             return None;
         }
-        map.alloc_run(n)?
+        map.alloc_run(n)
+    };
+    let base_page = match claim(&mut VALLOC_MAP.lock()) {
+        Some(page) => page,
+        None => {
+            // The window may be full of deferred frees rather than
+            // live allocations: drain and retry once before failing.
+            crate::deferred_free::drain();
+            claim(&mut VALLOC_MAP.lock())?
+        }
     };
     let base = valloc_base() + (base_page as u64) * 4096;
 
@@ -469,22 +616,76 @@ fn valloc_with(size: usize, keep_reserve: bool) -> Option<NonNull<u8>> {
     NonNull::new(base as *mut u8)
 }
 
-/// Free a `valloc` allocation: unmap + free every backing DATA frame, free any
-/// page tables the range leaves empty (`unmap_and_free` → `free_empty_pt`
-/// cascade, keeping only the shared reserved top-level slot), then reclaim the
-/// VA. Fully reclaiming — no residual page-table retention. Each leaf is
-/// unmapped with a global (broadcast) invalidation, so peers cannot hold a
-/// stale entry for a freed table.
+/// Free a `valloc` allocation. The unmap is deferred
+/// (`crate::deferred_free`): this is reached from
+/// `GlobalAlloc::dealloc`, which may run with any lock held or
+/// interrupts masked, and the broadcast invalidation waits for
+/// every CPU — a peer spinning on a lock this CPU holds, in a wait
+/// that does not service shootdowns, deadlocks against it. The VA
+/// and frames stay sequestered (mapped, unreused) until the drain,
+/// so no stale translation can name reused memory. Callers that
+/// need the range gone synchronously call
+/// `crate::deferred_free::drain` after this.
 ///
 /// # Safety
 /// `ptr` must have come from `valloc` and `size` be the same size passed there.
 pub unsafe fn vfree(ptr: NonNull<u8>, size: usize) {
-    let n = size.div_ceil(4096);
+    // Claim before deferring: validate alignment, window, and the
+    // exact live run, consuming its start bit under the map lock.
+    // A double free, interior pointer, or wrong size is refused and
+    // leaked here — never deferred into an unmap of frames that may
+    // have been reallocated by drain time. The lock is a leaf (the
+    // claim scans bitmap words only) and IRQ-safe, matching the
+    // contexts `vfree` is reached from.
     let base = ptr.as_ptr() as u64;
-    // SAFETY: forwarded from the caller's contract; these are our pages.
+    let n = size.div_ceil(4096);
+    let claimed = base & 0xFFF == 0
+        && size != 0
+        && (valloc_base()..valloc_limit()).contains(&base)
+        && VALLOC_MAP
+            .lock()
+            .claim_free(((base - valloc_base()) / 4096) as usize, n);
+    if !claimed {
+        INVALID_FREES.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    crate::deferred_free::defer_or_free(crate::deferred_free::DeferredFree::Valloc { base, size });
+}
+
+/// The deferred half of [`vfree`]: unmap + free every backing DATA
+/// frame, free any page tables the range leaves empty
+/// (`unmap_and_free` → `free_empty_pt` cascade, keeping only the
+/// shared reserved top-level slot), then reclaim the VA. Fully
+/// reclaiming — no residual page-table retention. Each leaf is
+/// unmapped with a global (broadcast) invalidation, so peers cannot
+/// hold a stale entry for a freed table.
+///
+/// # Safety
+/// `base`/`size` must be a live `valloc` allocation not yet freed,
+/// and the caller must be in a context that may wait for the
+/// broadcast invalidation (the deferred-free drain).
+pub(crate) unsafe fn vfree_now(base: u64, size: usize) {
+    let n = size.div_ceil(4096);
+    // Re-validate the claimed run before unmapping anything: if the
+    // bitmap no longer shows exactly this used run with its start
+    // bit consumed, the entry is corrupt — leak it whole rather
+    // than unmap a neighbour's frames.
+    let base_page = if base & 0xFFF == 0 && (valloc_base()..valloc_limit()).contains(&base) {
+        ((base - valloc_base()) / 4096) as usize
+    } else {
+        INVALID_FREES.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    if !VALLOC_MAP.lock().retiring_run(base_page, n) {
+        INVALID_FREES.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    // SAFETY: the claimed run validated above; these are our pages.
     unsafe { unmap_and_free(base, n) };
-    let base_page = ((base - valloc_base()) / 4096) as usize;
-    VALLOC_MAP.lock().free_run(base_page, n);
+    if !VALLOC_MAP.lock().finish_free(base_page, n) {
+        // Unmapped but VA not reclaimed: leak the VA, count it.
+        INVALID_FREES.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Pre-populate the vmalloc window's kernel PML4/L0 slot in the live kernel
@@ -514,6 +715,9 @@ unsafe fn reserve_slot(root: PhysAddr, slot: usize) -> Result<(), VmallocError> 
     use crate::x86_64::paging::{PageTable, PageTableEntry, PtFlags};
     // SAFETY: caller's contract — live kernel PML4.
     let pml4 = unsafe { &mut *root.kernel_mut_ptr::<PageTable>() };
+    if slot >= pml4.entries.len() {
+        return Err(VmallocError::BadLen);
+    }
     if pml4.entries[slot].is_present() {
         return Ok(());
     }
@@ -531,6 +735,9 @@ unsafe fn reserve_slot(root: PhysAddr, slot: usize) -> Result<(), VmallocError> 
     use crate::aarch64::paging::{PageTable, PageTableEntry};
     // SAFETY: caller's contract — live TTBR1 L0.
     let l0 = unsafe { &mut *root.kernel_mut_ptr::<PageTable>() };
+    if slot >= l0.entries.len() {
+        return Err(VmallocError::BadLen);
+    }
     if l0.entries[slot].is_valid() {
         return Ok(());
     }
@@ -543,3 +750,54 @@ unsafe fn reserve_slot(root: PhysAddr, slot: usize) -> Result<(), VmallocError> 
     l0.entries[slot] = PageTableEntry::from_raw(phys.raw() | 0b11);
     Ok(())
 }
+
+// ── In-kernel smoke ───────────────────────────────────────────────────
+
+use narf_kernel_test::{kernel_test_in, TestResult};
+
+/// Invalid `vfree`s are refused at claim time and leak: wrong size,
+/// interior pointer, and double free never reach the deferred unmap,
+/// while the exact free still drains and reclaims the VA.
+fn smoke_vmalloc_invalid_frees_are_refused() -> TestResult {
+    crate::deferred_free::drain();
+    let Some(p) = valloc(8192) else {
+        return TestResult::Skip("valloc unavailable (kernel slot not reserved)");
+    };
+    let refused_before = invalid_frees();
+    // Wrong size (half the run): refused, allocation stays live.
+    // SAFETY: deliberately invalid frees of a live allocation; each
+    // must be refused by the claim gate without unmapping anything.
+    unsafe { vfree(p, 4096) };
+    // Interior pointer: refused.
+    let interior = NonNull::new((p.as_ptr() as u64 + 4096) as *mut u8).expect("non-null");
+    // SAFETY: as above.
+    unsafe { vfree(interior, 4096) };
+    // Oversize into whatever follows: refused.
+    // SAFETY: as above.
+    unsafe { vfree(p, 16384) };
+    if invalid_frees() != refused_before + 3 {
+        return TestResult::Fail("invalid vfree not refused at claim");
+    }
+    if crate::deferred_free::pending() != 0 {
+        return TestResult::Fail("invalid vfree reached the deferred queue");
+    }
+    // The exact free claims and defers; a second identical free is
+    // refused because the start bit is already consumed.
+    // SAFETY: matching valloc pointer and size.
+    unsafe { vfree(p, 8192) };
+    // SAFETY: double free; must be refused.
+    unsafe { vfree(p, 8192) };
+    if invalid_frees() != refused_before + 4 {
+        return TestResult::Fail("double vfree not refused");
+    }
+    crate::deferred_free::drain();
+    // VA reclaimed: the same size allocates again.
+    let Some(p2) = valloc(8192) else {
+        return TestResult::Fail("valloc after drained free failed");
+    };
+    // SAFETY: matching valloc pointer and size.
+    unsafe { vfree(p2, 8192) };
+    crate::deferred_free::drain();
+    TestResult::Pass
+}
+kernel_test_in!("memory", smoke_vmalloc_invalid_frees_are_refused);

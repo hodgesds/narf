@@ -160,7 +160,7 @@ pub fn hugetlb_total_bytes() -> u64 {
 pub fn buddy_backed_frames() -> u64 {
     let pool = POOL.lock();
     pool.from_buddy_block.len() as u64 * HugeSize::M2.base_frames()
-        + pool.from_buddy_range.values().sum::<u64>()
+        + pool.from_buddy_range.iter().map(|&(_, n)| n).sum::<u64>()
 }
 
 // ── the writer's memory policy ────────────────────────────────────

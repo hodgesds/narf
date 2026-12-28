@@ -29,9 +29,12 @@ struct MockBackend {
 impl UserBackend for MockBackend {
     fn submit<'a>(
         &'a self,
-        _context: Arc<crate::intel_gpu_user::UserContext>,
+        _context: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_user::UserContext>,
         _batch: crate::intel_gpu_user::UserBatch,
-    ) -> narf_filesystem::FsFuture<'a, Arc<crate::intel_gpu_fence::CompletionFence>> {
+    ) -> narf_filesystem::FsFuture<
+        'a,
+        narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>,
+    > {
         alloc::boxed::Box::pin(async { Err(narf_filesystem::FsError::Unsupported) })
     }
 

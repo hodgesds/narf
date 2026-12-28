@@ -364,11 +364,12 @@ pub fn install_ce_irq_handlers(
     }
     for i in 0..n_vectors {
         if let Some(cookie) = ce_vector_cookie(host_ce_config, config, i as u32) {
-            crate::ath11k::platform::irq::install_handler_named(
+            crate::ath11k::platform::irq::install_handler_named_domain(
                 base_irq + i,
                 "ath11k-ce",
                 cookie,
                 ce_msi_irq,
+                9,
             );
         }
     }

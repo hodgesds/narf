@@ -13,6 +13,7 @@ use super::dev::{self, LinkData, MacsecDev, NewLink, PnAttr, SaRequest};
 use super::genl::*;
 use super::*;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 const CTAG_FILTER: u64 = 1 << 9;
 const HW_MACSEC: u64 = 1 << 58;
@@ -131,7 +132,7 @@ impl Drop for Lower {
     }
 }
 
-fn newlink(lower: &Lower, data: LinkData) -> Result<Arc<MacsecDev>> {
+fn newlink(lower: &Lower, data: LinkData) -> Result<TcbArc<MacsecDev>> {
     let name = dev::macsec_newlink(
         &NewLink {
             name: None,

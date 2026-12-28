@@ -684,7 +684,7 @@ fn a_rule_finds_the_source_of_ipv6_packets() -> TestResult {
             flags: IFA_F_NODAD | IFA_F_NOPREFIXROUTE,
             ..Ifa6Config::default()
         };
-        configure_in(NET, "rule6test0", own(1), 64, config);
+        let _ = configure_in(NET, "rule6test0", own(1), 64, config);
         for (subnet, dev) in [(2, "rule6main0"), (1, "rule6test0")] {
             let mut rule = body(
                 AF_INET6,

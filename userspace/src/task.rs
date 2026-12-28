@@ -53,7 +53,7 @@ pub struct Task {
     pub tid: u64,
     /// The same task-owned authority installed in its scheduler slot.
     #[cfg(feature = "native-ring")]
-    pub(crate) authority: Arc<narf_scheduler::CallerAuthority>,
+    pub(crate) authority: narf_lib::tcb_arena::TcbArc<narf_scheduler::CallerAuthority>,
     #[cfg(feature = "native-ring")]
     pub(crate) authority_control: narf_scheduler::AuthorityControl,
     /// Only this task's serialized Bootstrap/exec continuation replaces it.
@@ -134,7 +134,7 @@ pub struct Task {
     pub exit_code: AtomicI32,
     /// This thread's utime/stime (`task_struct::{utime, stime}`), maintained
     /// by the scheduler's exact CPU-time accounting; lock-free to read.
-    pub(crate) cputime: Arc<narf_scheduler::TaskCputime>,
+    pub(crate) cputime: narf_lib::tcb_arena::TcbArc<narf_scheduler::TaskCputime>,
     /// Last committed resctrl assignment, inherited by new children.
     #[cfg(target_arch = "x86_64")]
     pub(crate) resctrl_inherit: AtomicU64,
@@ -276,7 +276,9 @@ impl Task {
         // group of the task its pid already names; anything else (fork, the
         // first image) starts a group.
         let cputime = narf_scheduler::user_task_cputime(narf_scheduler::TaskId(tid))
-            .unwrap_or_else(|| Arc::new(narf_scheduler::TaskCputime::new()));
+            .unwrap_or_else(
+                || narf_lib::tcb_arena::TcbArc::new(narf_scheduler::TaskCputime::new()),
+            );
         let (process_cputime, io_group, group_exec) = crate::handlers::pid_to_task_raw(pid)
             .filter(|&leader| leader != tid)
             .and_then(task_get)
@@ -1403,7 +1405,7 @@ pub fn dbg_park_census(tag: &str) {
                             };
                             // The published level only: a provider's poll
                             // may consume what it reports, or sleep.
-                            let ready = e.ops.readiness().map_or(0, |cell| cell.mask());
+                            let ready = e.ops.readiness_mask().unwrap_or(0);
                             (k, ready)
                         })
                     })
@@ -1841,7 +1843,7 @@ pub fn dbg_stranded_poll_waiters() -> alloc::vec::Vec<StrandedPollWaiter> {
             // No file reference is taken, so none is dropped here.
             let always = crate::poll::POLL_ERR | crate::poll::POLL_HUP | crate::poll::POLL_NVAL;
             let ready = crate::fd::try_with_table(t.tid, |tbl| match tbl.get(fd as u32) {
-                Some(entry) => entry.ops.readiness().map_or(0, |cell| cell.mask()),
+                Some(entry) => entry.ops.readiness_mask().unwrap_or(0),
                 None => crate::poll::POLL_NVAL,
             })
             .unwrap_or(0);

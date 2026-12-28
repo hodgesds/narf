@@ -19,7 +19,11 @@ use core::task::{Context, Waker};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
-use super::{find_slot_mut, pump_task, stop_pump, PumpCore, PumpSlot, PumpStats, PUMPS};
+use narf_memory::SharedAlloc;
+
+use super::{
+    find_slot_mut, pump_task, shared_vec, stop_pump, PumpCore, PumpSlot, PumpStats, PUMPS,
+};
 use crate::controller::ControllerInfo;
 use crate::hci::{Command, Event};
 use crate::transport::{HciTransport, TransportError};
@@ -90,16 +94,16 @@ fn smoke_pump_parks_until_completion_api_or_stop() -> TestResult {
         index: INDEX,
         servers: core.servers.clone(),
         core: Some(core),
-        raises: alloc::vec::Vec::new(),
-        socket_events: VecDeque::new(),
-        socket_iso: VecDeque::new(),
+        raises: shared_vec(),
+        socket_events: VecDeque::new_in(SharedAlloc),
+        socket_iso: VecDeque::new_in(SharedAlloc),
         reset: false,
         stats: PumpStats::default(),
         stop: false,
         task_running: true,
         active: true,
         waker: None,
-        requests: alloc::vec::Vec::new(),
+        requests: shared_vec(),
         missed: false,
     });
     let woken = Arc::new(Count(AtomicUsize::new(0)));

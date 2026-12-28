@@ -25,6 +25,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -49,11 +50,11 @@ const IFF_UP: u32 = 1;
 #[derive(Clone, Debug)]
 struct VethEnd {
     id: u64,
-    name: String,
-    peer: String,
+    name: narf_lib::tcb_arena::TcbString,
+    peer: narf_lib::tcb_arena::TcbString,
 }
 
-static ENDS: IrqSafeSpinLock<Vec<VethEnd>> = IrqSafeSpinLock::new(Vec::new());
+static ENDS: IrqSafeSpinLock<TcbVec<VethEnd>> = IrqSafeSpinLock::new(TcbVec::new());
 static NR_ENDS: AtomicUsize = AtomicUsize::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -74,7 +75,7 @@ pub fn peer_of(name: &str) -> Option<String> {
     ENDS.lock()
         .iter()
         .find(|e| e.name == name)
-        .map(|e| e.peer.clone())
+        .map(|e| String::from(e.peer.as_str()))
 }
 
 fn valid_ether_addr(mac: &[u8]) -> bool {
@@ -227,13 +228,13 @@ fn veth_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
         let mut g = ENDS.lock();
         g.push(VethEnd {
             id: id_a,
-            name: name_a.clone(),
-            peer: name_b.clone(),
+            name: narf_lib::tcb_arena::TcbString::copy_from_str(&name_a),
+            peer: narf_lib::tcb_arena::TcbString::copy_from_str(&name_b),
         });
         g.push(VethEnd {
             id: id_b,
-            name: name_b.clone(),
-            peer: name_a.clone(),
+            name: narf_lib::tcb_arena::TcbString::copy_from_str(&name_b),
+            peer: narf_lib::tcb_arena::TcbString::copy_from_str(&name_a),
         });
         NR_ENDS.store(g.len(), Ordering::Release);
     }
@@ -269,7 +270,7 @@ fn veth_hard_start_xmit(
         .lock()
         .iter()
         .find(|e| e.id == cookie)
-        .map(|e| e.peer.clone())
+        .map(|e| String::from(e.peer.as_str()))
         .ok_or(())?;
     let Some(dev) = iface::lookup(&peer) else {
         return Ok(());
@@ -286,7 +287,7 @@ fn veth_dellink(name: &str) -> Result<(), i32> {
     let peer = {
         let mut g = ENDS.lock();
         let at = g.iter().position(|e| e.name == name).ok_or(ENODEV)?;
-        let peer = g[at].peer.clone();
+        let peer = String::from(g[at].peer.as_str());
         g.retain(|e| e.name != name && e.name != peer);
         NR_ENDS.store(g.len(), Ordering::Release);
         peer
@@ -323,7 +324,11 @@ pub static VETH_LINK_OPS: RtnlLinkOps = RtnlLinkOps {
 /// Every veth pair, for tests.
 #[doc(hidden)]
 pub fn __reset_for_test() {
-    let names: Vec<String> = ENDS.lock().iter().map(|e| e.name.clone()).collect();
+    let names: Vec<String> = ENDS
+        .lock()
+        .iter()
+        .map(|e| String::from(e.name.as_str()))
+        .collect();
     for name in names {
         let _ = veth_dellink(&name);
     }

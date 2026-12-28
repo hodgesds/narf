@@ -126,6 +126,76 @@ pub const fn crc_for_signature(sig: &str) -> u32 {
     h
 }
 
+/// The module→frame crossing every `kernel_abi!` export runs
+/// inside (#4011 S5 ABI trampoline, in Rust at the export entry
+/// rather than as a generated gate-page stub).
+///
+/// A module calls an export directly, in its domain scope. Today
+/// that scope is FRAME + module domain + TCB, so the export body
+/// already reaches frame memory and this guard is one PKRS read
+/// that finds the rights already correct and writes nothing.
+/// When a module scope closes FRAME (`domain` read-write, TCB
+/// read-only), the same guard widens to FRAME + TCB + caller
+/// domain for the export and re-narrows on return — including
+/// early returns, via `Drop`. FRAME-context callers (built-in
+/// code, tests) and non-PKS backends are a no-op: PCID clones
+/// share FRAME slots by construction, so there is nothing to
+/// widen, and closure is refused there.
+///
+/// Exports registered outside `kernel_abi!` (the stack-protector
+/// runtime pair) do not cross here; they are compiler runtime,
+/// not module-callable surface.
+#[derive(Debug)]
+struct KabiCrossing {
+    #[cfg(target_arch = "x86_64")]
+    saved: Option<narf_arch::x86_64::pks::SavedPkrs>,
+}
+
+impl KabiCrossing {
+    fn enter() -> Self {
+        // Enumerated ABI crossing (narf_lib::boundary::ABI_CROSSINGS).
+        narf_lib::boundary::record_abi_crossing(narf_lib::boundary::AbiCrossing::KabiCall);
+        #[cfg(target_arch = "x86_64")]
+        {
+            use narf_arch::x86_64::pks;
+            if !pks::is_active() {
+                return Self { saved: None };
+            }
+            let domain = narf_arch::current_domain_byte();
+            if domain == narf_lib::id::DomainId::FRAME.raw() || domain >= 16 {
+                return Self { saved: None };
+            }
+            // SAFETY: PKS is active (checked above).
+            let saved = unsafe { pks::save() };
+            let want = pks::pkrs_for_irq(domain);
+            if saved.0 == want {
+                return Self { saved: None };
+            }
+            // SAFETY: PKS is active; `want` is a defined PKRS value
+            // (FRAME + TCB + caller domain), and the caller's stack
+            // is reachable under it in both the FRAME-open scope
+            // (FRAME stack) and a closed scope (domain stack).
+            unsafe { pks::restore(pks::SavedPkrs(want)) };
+            Self { saved: Some(saved) }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for KabiCrossing {
+    fn drop(&mut self) {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(saved) = self.saved {
+            // SAFETY: matching widen in `enter`, same CPU (the
+            // export ran synchronously in the caller's scope).
+            unsafe { narf_arch::x86_64::pks::restore(saved) };
+        }
+    }
+}
+
 /// Define the kernel ABI surface.
 ///
 /// One invocation defines every export *and* the function that registers
@@ -140,7 +210,13 @@ macro_rules! kernel_abi {
         $(
             $(#[$meta])*
             #[unsafe(no_mangle)]
-            pub unsafe extern "C" fn $name ( $($arg : $aty),* ) $(-> $ret)? $body
+            pub unsafe extern "C" fn $name ( $($arg : $aty),* ) $(-> $ret)? {
+                // Module→frame crossing: widen a FRAME-closed
+                // caller scope for the export, re-narrow on
+                // return (see `KabiCrossing`).
+                let _kabi_crossing = KabiCrossing::enter();
+                $body
+            }
         )*
 
         /// Every export's name, for diagnostics and the `/proc` surface.
@@ -228,6 +304,40 @@ unsafe fn usb_submitted(result: Result<u64, i32>, out_urb: *mut u64) -> i32 {
             0
         }
         Err(e) => e,
+    }
+}
+
+/// Non-blocking console write for the allocator's failure report
+/// (`memory/src/frame.rs`), which runs with arbitrary locks held
+/// and must never wait for the console: returns `-EAGAIN` when the
+/// log-store or console lock is held, and the caller defers the
+/// text to the executor pump. Deliberately outside `kernel_abi!`:
+/// not a KSYMTAB export, no CRC, no module ABI promise — modules
+/// get the blocking `narf_printk` below, whose callers choose
+/// their context. The symbol exists in the image only so the
+/// memory crate can link against it without depending on the
+/// console crate (which depends on memory).
+///
+/// # Safety
+/// As `narf_printk`: `ptr` must name `len` readable bytes valid for
+/// the call; null/zero/invalid UTF-8 is rejected, not dereferenced.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn narf_printk_try(ptr: *const u8, len: usize) -> i32 {
+    if ptr.is_null() || len == 0 {
+        return -22;
+    }
+    // SAFETY: the caller promises `ptr` names `len` readable bytes,
+    // as documented above.
+    let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+    match core::str::from_utf8(bytes) {
+        Ok(s) => {
+            if narf_console::try_write_str(s) {
+                0
+            } else {
+                -11 // -EAGAIN: console busy, caller defers
+            }
+        }
+        Err(_) => -22,
     }
 }
 
@@ -2614,6 +2724,21 @@ kernel_abi! {
             return 0;
         }
         crate::kabi_data::pool_create(owner, buf_len, cap, domain)
+    }
+
+    /// A TX pool mapped for an existing device token. The CPU label alone
+    /// cannot select an IOMMU domain; prefer this over `narf_txpool_create`.
+    ///
+    /// # Safety
+    /// None beyond the ABI's blanket contract.
+    requires (narf_capabilities::CapKind::DmaBuffer, CAP_WRITE);
+    fn narf_txpool_create_for(dev: u64, buf_len: usize, cap: usize) -> u64 {
+        let owner = crate::symbols::current_execution_id().0;
+        let domain = narf_lib::assert::current_domain();
+        if owner == crate::symbols::KERNEL_MODULE_ID.0 || domain == narf_lib::id::DomainId::FRAME {
+            return 0;
+        }
+        crate::kabi_data::pool_create_for(owner, dev, buf_len, cap, domain)
     }
 
     /// One operation on the module's TX pool (`kabi_data::POOL_*`: prefill,

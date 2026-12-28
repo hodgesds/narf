@@ -4178,6 +4178,72 @@ fn fuse_root_calls(path: &[u8]) -> [Option<i64>; 2] {
     [stat, open]
 }
 
+/// The connection whose server says that its root is a directory with mode 0755,
+/// while a system call waits for that.
+static FUSE_ROOT_SERVER: narf_lib::sync::IrqSafeSpinLock<
+    Option<alloc::sync::Arc<narf_filesystem::fuse_conn::FuseConnection>>,
+> = narf_lib::sync::IrqSafeSpinLock::new(None);
+
+fn serve_fuse_root() {
+    use narf_filesystem::fuse::{
+        pod_as_bytes, pod_from_bytes, FuseAttr, FuseAttrOut, FuseInHeader, FuseOpcode,
+        FuseOutHeader, S_IFDIR,
+    };
+    let Some(conn) = FUSE_ROOT_SERVER.lock().clone() else {
+        return;
+    };
+    while let Some(request) = conn.dequeue_request() {
+        let Some(header) = pod_from_bytes::<FuseInHeader>(&request) else {
+            return;
+        };
+        // It has no open directories (`-ENOSYS`).
+        let error = match header.opcode {
+            opcode if opcode == FuseOpcode::Getattr as u32 => 0,
+            opcode if opcode == FuseOpcode::OpenDir as u32 => -38,
+            _ => continue,
+        };
+        let body = pod_as_bytes(&FuseAttrOut {
+            attr: FuseAttr {
+                ino: header.nodeid,
+                mode: S_IFDIR | 0o755,
+                nlink: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let body = if error == 0 {
+            body
+        } else {
+            alloc::vec::Vec::new()
+        };
+        let mut reply = pod_as_bytes(&FuseOutHeader {
+            len: (core::mem::size_of::<FuseOutHeader>() + body.len()) as u32,
+            error,
+            unique: header.unique,
+        });
+        reply.extend_from_slice(&body);
+        let _ = conn.complete_reply(&reply);
+    }
+}
+
+/// Run `calls` with [`serve_fuse_root`] for `conn`.
+fn with_fuse_root_served<T>(
+    conn: &alloc::sync::Arc<narf_filesystem::fuse_conn::FuseConnection>,
+    calls: impl FnOnce() -> T,
+) -> T {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static SERVES: AtomicBool = AtomicBool::new(false);
+    if !SERVES.swap(true, Ordering::AcqRel) {
+        narf_scheduler::sleep_pumps::register(serve_fuse_root);
+    }
+    conn.__test_end_init();
+    *FUSE_ROOT_SERVER.lock() = Some(alloc::sync::Arc::clone(conn));
+    let result = calls();
+    let served = FUSE_ROOT_SERVER.lock().take();
+    drop(served);
+    result
+}
+
 /// `fuse_allow_current_process`: without `allow_other` nobody but the mounting
 /// user gets into the filesystem, and root is no exception. The daemon behind
 /// the mount answers nothing, so a refused call that asked it would hang.
@@ -4233,7 +4299,10 @@ fn smoke_abi_fsx_fuse_without_allow_other_is_the_mounters() -> TestResult {
     with_setup(|| {
         let root = b"/abi-fuse-owner\0";
         let child = b"/abi-fuse-owner/file\0";
-        if mount_fuse(root, ",rootmode=40000,user_id=1000,group_id=1000") != Some(0) {
+        let dev = narf_filesystem::fuse_conn::DevFuse::open_new();
+        let conn = narf_filesystem::fuse_conn::DevFuse::connection_of(&dev)
+            .ok_or("/dev/fuse has no connection")?;
+        if mount_fuse_on(dev, root, ",rootmode=40000,user_id=1000,group_id=1000") != Some(0) {
             return Err("could not mount the fuse filesystem");
         }
         let outcome = (|| {
@@ -4268,7 +4337,7 @@ fn smoke_abi_fsx_fuse_without_allow_other_is_the_mounters() -> TestResult {
             refused_everywhere(root, child)?;
 
             crate::handlers::__test_set_all_ids(FAKE_TASK, 1000, 1000);
-            if fuse_root_calls(root) != [Some(0); 2] {
+            if with_fuse_root_served(&conn, || fuse_root_calls(root)) != [Some(0); 2] {
                 return Err("the mounting user cannot use the mount");
             }
             Ok(())
@@ -4301,6 +4370,7 @@ fn fuse_lookup(
     };
 
     const FUSE_LOOKUP: u32 = 1;
+    conn.__test_end_init();
     let mut lookup = dir.lookup_async(name);
     let mut cx = Context::from_waker(Waker::noop());
     if core::future::Future::poll(lookup.as_mut(), &mut cx).is_ready() {
@@ -4542,13 +4612,16 @@ fn smoke_abi_fsx_fuse_allow_other_admits_everybody() -> TestResult {
     with_setup(|| {
         let root = b"/abi-fuse-other\0";
         let options = ",rootmode=40000,user_id=1000,group_id=1000,allow_other";
-        if mount_fuse(root, options) != Some(0) {
+        let dev = narf_filesystem::fuse_conn::DevFuse::open_new();
+        let conn = narf_filesystem::fuse_conn::DevFuse::connection_of(&dev)
+            .ok_or("/dev/fuse has no connection")?;
+        if mount_fuse_on(dev, root, options) != Some(0) {
             return Err("could not mount the fuse filesystem with allow_other");
         }
         let mut outcome = Ok(());
         for id in [0, 1000, 2000] {
             crate::handlers::__test_set_all_ids(FAKE_TASK, id, id);
-            if fuse_root_calls(root) != [Some(0); 2] {
+            if with_fuse_root_served(&conn, || fuse_root_calls(root)) != [Some(0); 2] {
                 outcome = Err("a mount with allow_other refused somebody");
             }
         }
@@ -4564,14 +4637,9 @@ kernel_test_in!(
 
 /// Whoever `allow_other` admits, a file of the mount is opened as its mode
 /// allows, and access(2) says the same.
-fn smoke_abi_fsx_fuse_files_go_by_their_mode() -> TestResult {
+fn smoke_abi_fsx_fuse_server_decides_without_default_permissions() -> TestResult {
     use crate::handlers::may_open_inode;
-    use narf_filesystem::fuse::{pod_from_bytes, FuseInHeader};
     use narf_filesystem::fuse_conn::{DevFuse, FuseConnection};
-
-    const FUSE_INIT: u32 = 26;
-    const AT_EMPTY_PATH: u64 = 0x1000;
-    const W_OK: u64 = 2;
 
     fn run(conn: &FuseConnection) -> Result<(), &'static str> {
         let dir = crate::handlers::current_resolve_absolute("/abi-fuse-files", |_, root, _| {
@@ -4588,36 +4656,12 @@ fn smoke_abi_fsx_fuse_files_go_by_their_mode() -> TestResult {
         if may_open_inode(FAKE_TASK, &*shared, true, false).is_err() {
             return Err("another user may not read a file with mode 0644");
         }
-        if may_open_inode(FAKE_TASK, &*shared, false, true) != Err(-EACCES) {
-            return Err("another user may write to a file with mode 0644");
+        if may_open_inode(FAKE_TASK, &*shared, false, true).is_err() {
+            return Err("mode 0644 refused a write the server might allow");
         }
-        if may_open_inode(FAKE_TASK, &*private, true, false) != Err(-EACCES) {
-            return Err("another user may read a file with mode 0600");
+        if may_open_inode(FAKE_TASK, &*private, true, false).is_err() {
+            return Err("mode 0600 refused a read the server might allow");
         }
-        let fd = crate::fd::install(
-            FAKE_TASK,
-            crate::fd::FdEntry {
-                ops: alloc::sync::Arc::clone(&shared),
-                offset: 0,
-                flags: 0,
-                status_flags: 0,
-            },
-        )
-        .ok_or("could not install the file")?;
-        let empty = c"".as_ptr() as u64;
-        let args = a3(u64::from(fd), empty, W_OK, AT_EMPTY_PATH);
-        if call(Syscall::Faccessat2.raw(), args) != Some(EACCES) {
-            return Err("access(W_OK) by another user is not EACCES for a file with mode 0644");
-        }
-        while let Some(request) = conn.dequeue_request() {
-            let header: FuseInHeader =
-                pod_from_bytes(&request).ok_or("the server got a malformed request")?;
-            // The mount's own FUSE_INIT is sent in the background.
-            if header.opcode != FUSE_INIT {
-                return Err("the server was asked about what the mode forbids");
-            }
-        }
-
         crate::handlers::__test_set_all_ids(FAKE_TASK, 1000, 1000);
         if may_open_inode(FAKE_TASK, &*private, true, true).is_err() {
             return Err("the owner may not open a file with mode 0600");
@@ -4640,7 +4684,10 @@ fn smoke_abi_fsx_fuse_files_go_by_their_mode() -> TestResult {
         outcome
     })
 }
-kernel_test_in!("syscall_abi", smoke_abi_fsx_fuse_files_go_by_their_mode);
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_fsx_fuse_server_decides_without_default_permissions
+);
 
 /// With `default_permissions` the VFS needs the server's word on the owner and
 /// the mode of the root. A server that is gone is ENOTCONN, and no refusal.
@@ -4786,8 +4833,9 @@ fn smoke_abi_fsx_fuse_device_passes_whole_messages() -> TestResult {
     use core::future::Future;
     use core::task::{Context, Poll, Waker};
     use narf_filesystem::fuse::{
-        pod_as_bytes, pod_from_bytes, FuseInHeader, FuseInitFlag, FuseInitOut, FuseOpcode,
-        FuseOutHeader, FuseWriteOut, FUSE_KERNEL_MINOR_VERSION, FUSE_KERNEL_VERSION,
+        pod_as_bytes, pod_from_bytes, FuseInHeader, FuseInitFlag, FuseInitOut,
+        FuseNotifyInvalInodeOut, FuseOpcode, FuseOutHeader, FuseWriteOut,
+        FUSE_KERNEL_MINOR_VERSION, FUSE_KERNEL_VERSION, FUSE_NOTIFY_INVAL_INODE,
     };
     use narf_filesystem::fuse_conn::{DevFuse, FuseConnection, FuseFs};
     use narf_filesystem::FsInstance;
@@ -4912,6 +4960,20 @@ fn smoke_abi_fsx_fuse_device_passes_whole_messages() -> TestResult {
                 return Err("a write of 128 KiB failed");
             }
             drop(write);
+            // The page cache has what was written, unless the server says else.
+            let mut inval = pod_as_bytes(&FuseOutHeader {
+                len: 40,
+                error: FUSE_NOTIFY_INVAL_INODE,
+                unique: 0,
+            });
+            inval.extend(pod_as_bytes(&FuseNotifyInvalInodeOut {
+                ino: file.ino(),
+                offset: 0,
+                len: 0,
+            }));
+            if conn.complete_reply(&inval).is_err() {
+                return Err("FUSE_NOTIFY_INVAL_INODE was refused");
+            }
 
             let mut back = alloc::vec![0u8; LEN];
             let mut read = file.read(0, &mut back);

@@ -24,6 +24,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -201,7 +202,7 @@ struct DevXdp {
     slots: [Option<XdpSlot>; 3],
 }
 
-static DEVS: IrqSafeSpinLock<Vec<DevXdp>> = IrqSafeSpinLock::new(Vec::new());
+static DEVS: IrqSafeSpinLock<TcbVec<DevXdp>> = IrqSafeSpinLock::new(TcbVec::new());
 /// Whether any generic (`XDP_MODE_SKB`) program is attached anywhere, so the
 /// stack's RX path skips the lookup entirely when none is.
 static SKB_ANY: AtomicBool = AtomicBool::new(false);
@@ -898,7 +899,7 @@ pub fn xdpf_clone(xdpf: &XdpFrameBuf) -> Option<XdpFrameBuf> {
     if totalsize > SKB_WITH_OVERHEAD_PAGE {
         return None;
     }
-    let page = narf_io::alloc_coherent(4096, narf_lib::id::DomainId::DRIVER_0).ok()?;
+    let page = narf_io::alloc_staging(4096, narf_lib::id::DomainId::DRIVER_0).ok()?;
     let base = page.cpu_mut_ptr_at::<u8>(0);
     // SAFETY: the fresh page holds 4096 >= totalsize bytes and does not
     // overlap the frame's memory.
@@ -906,7 +907,7 @@ pub fn xdpf_clone(xdpf: &XdpFrameBuf) -> Option<XdpFrameBuf> {
     let headroom = totalsize - xdpf.data_seg().len as usize;
     let data = XdpFrameSeg {
         cpu: base as usize + headroom,
-        dma: page.dma_addr().raw() + headroom as u64,
+        dma: 0,
         len: xdpf.data_seg().len,
     };
     // SAFETY: `data` and the headroom in front of it are inside `page`,
@@ -935,7 +936,7 @@ pub fn xdp_frame_copy(frame: &XdpFrame<'_>, dev_rx: u32) -> Option<XdpFrameBuf> 
     if HEADROOM + len > SKB_WITH_OVERHEAD_PAGE {
         return None;
     }
-    let page = narf_io::alloc_coherent(4096, narf_lib::id::DomainId::DRIVER_0).ok()?;
+    let page = narf_io::alloc_staging(4096, narf_lib::id::DomainId::DRIVER_0).ok()?;
     let base = page.cpu_mut_ptr_at::<u8>(0);
     let mut at = HEADROOM;
     for part in core::iter::once(frame.data).chain(frame.frags().iter().copied()) {
@@ -946,7 +947,7 @@ pub fn xdp_frame_copy(frame: &XdpFrame<'_>, dev_rx: u32) -> Option<XdpFrameBuf> 
     }
     let data = XdpFrameSeg {
         cpu: base as usize + HEADROOM,
-        dma: page.dma_addr().raw() + HEADROOM as u64,
+        dma: 0,
         len: len as u32,
     };
     // SAFETY: the data and its headroom lie in `page`, which the frame owns.

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Navi31/32/33 OSSSYS 6.0.0 interrupt handler rings, host delivery and
 //! SOC21 IV dispatch. Linux ih_v6_0.c, amdgpu_ih.c, amdgpu_irq.c,
@@ -60,7 +61,7 @@ use core::{
 };
 use narf_bus::{BusDevice, BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, CapError, CapOp, Write};
-use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
+use narf_lib::{mutex::SharedMutex, sync::SharedRegistryLock};
 
 /// linux: IH_RING_SIZE (both v6 rings; ring 1 is a real 256 KiB retry ring,
 /// not the disabled stub the Navi22 owner leaves behind).
@@ -1172,7 +1173,7 @@ struct Table {
 /// IRQ-visible state. The handler records the interrupt and wakes one drain task.
 struct Hub {
     service: crate::amdgpu_ih::DrainWake,
-    table: IrqSafeSpinLock<Table>,
+    table: SharedRegistryLock<Table>,
     closed: AtomicU8,
     pending: AtomicBool,
     vector: AtomicU16,
@@ -1199,7 +1200,7 @@ impl Hub {
     fn new() -> Self {
         Self {
             service: crate::amdgpu_ih::DrainWake::new(),
-            table: IrqSafeSpinLock::new(Table::default()),
+            table: SharedRegistryLock::new(Table::default()),
             closed: AtomicU8::new(0),
             pending: AtomicBool::new(false),
             vector: AtomicU16::new(NO_VECTOR),
@@ -1337,7 +1338,7 @@ trait Port: Send + Sync {
 }
 struct Shared<I: Io> {
     hub: Hub,
-    engine: Mutex<Engine<I>>,
+    engine: SharedMutex<Engine<I>>,
 }
 impl<I: Io> Port for Shared<I> {
     fn hub(&self) -> &Hub {
@@ -1743,7 +1744,10 @@ impl Ih {
         layout: Layout,
     ) -> Result<Self, Error> {
         let memory = pool.reserve(BYTES).map_err(|_| Error::Allocation)?;
-        let dummy = narf_io::alloc_coherent(4096, narf_lib::id::DomainId::DRIVER_0)
+        let dma =
+            narf_bus::dma::configure_masked(&device, u64::MAX).map_err(|_| Error::Allocation)?;
+        let dummy = dma
+            .alloc_coherent(4096, narf_lib::id::DomainId::DRIVER_2)
             .map_err(|_| Error::Allocation)?;
         // SAFETY: freshly allocated, exclusively owned 4 KiB page.
         unsafe { core::ptr::write_bytes(dummy.cpu_mut_ptr::<u8>(), 0, 4096) };
@@ -1760,7 +1764,7 @@ impl Ih {
         Ok(Self {
             shared: Arc::new(Shared {
                 hub: Hub::new(),
-                engine: Mutex::new(engine),
+                engine: SharedMutex::new(engine),
             }),
             device,
             authority,
@@ -1815,13 +1819,25 @@ impl Ih {
                     let owner = shared.clone();
                     // amdgpu_irq_handler runs amdgpu_ih_process in the
                     // vector's hard IRQ: the drain runs where it is delivered.
-                    narf_interrupts::irq_thread::spawn_irq_thread(vector, async move {
-                        owner
-                            .hub
-                            .service
-                            .serve(generation, || owner.drain().is_ok())
-                            .await;
-                    });
+                    // Built-in domain scoping (#4011 S4): GPU service
+                    // and IRQ bottom-half tasks declare DRIVER_2
+                    // ("graphics"). Audit: they drain their own
+                    // device's rings/MMIO and wake subscribers;
+                    // client, presenter and DRM-bridge tasks stay
+                    // unscoped (userspace buffers, fb, module client
+                    // state). No foreign tagged heap, private slot or
+                    // confined BPF window; sleeping is between polls.
+                    narf_interrupts::irq_thread::spawn_irq_thread_in_domain(
+                        vector,
+                        async move {
+                            owner
+                                .hub
+                                .service
+                                .serve(generation, || owner.drain().is_ok())
+                                .await;
+                        },
+                        narf_lib::id::DomainId::DRIVER_2,
+                    );
                 } else {
                     shared.hub.wake_subscribers();
                 }
@@ -1854,7 +1870,13 @@ impl Ih {
             };
             // The handler's Hub must outlive every possible delivery.
             core::mem::forget(self.shared.clone());
-            dispatch::install_handler_named(vector, "amdgpu-navi31-ih", cookie, interrupt);
+            dispatch::install_handler_named_domain(
+                vector,
+                "amdgpu-navi31-ih",
+                cookie,
+                interrupt,
+                11,
+            );
             // amdgpu_irq_init: pci_alloc_irq_vectors(1, 1) and request_irq
             // with no affinity, so the interrupt core places the vector.
             if let Ok(mut table) = narf_bus::enable_msix(cap, device) {

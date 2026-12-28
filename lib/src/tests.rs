@@ -573,6 +573,32 @@ fn smoke_context_enter_irq_nests() -> TestResult {
 }
 kernel_test_in!("lib", smoke_context_enter_irq_nests);
 
+fn smoke_context_might_sleep_gate_sees_atomic() -> TestResult {
+    use crate::context::{atomic_reason, enter_irq, exit_irq, may_sleep, AtomicReason};
+    use crate::sync::IrqSafeSpinLock;
+    if !may_sleep() {
+        return TestResult::Fail("test entry may not sleep");
+    }
+    enter_irq();
+    let in_irq = atomic_reason();
+    exit_irq();
+    if in_irq != Some(AtomicReason::InIrq) || !may_sleep() {
+        return TestResult::Fail("in_irq not reported as atomic");
+    }
+    // Where locks are counted (both kernel architectures), holding
+    // one is atomic even though this test may run with IRQs masked
+    // either way -- the distinction the count exists to make.
+    let lock = IrqSafeSpinLock::new(());
+    let _guard = lock.lock();
+    if crate::sync::irq_safe_locks_held().is_some()
+        && !matches!(atomic_reason(), Some(AtomicReason::SpinlocksHeld(_)))
+    {
+        return TestResult::Fail("held IRQ-safe lock not reported as atomic");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("lib", smoke_context_might_sleep_gate_sees_atomic);
+
 fn smoke_irq_safe_spin_lock_release_path() -> TestResult {
     // Acquire, mutate, drop, re-acquire and observe. Confirms the
     // lock actually releases (a forgotten release would deadlock).
@@ -666,10 +692,10 @@ fn smoke_id_domain_constants_match_security_model() -> TestResult {
         (DomainId::CAPS, 1, "CAPS"),
         (DomainId::MEMORY_MGR, 2, "MEMORY_MGR"),
         (DomainId::SCHED, 3, "SCHED"),
-        (DomainId::IPC, 4, "IPC"),
+        (DomainId::HOST, 4, "HOST"),
         (DomainId::TRACER, 5, "TRACER"),
         (DomainId::KEYS, 6, "KEYS"),
-        (DomainId::OBSERVE, 7, "OBSERVE"),
+        (DomainId::ACPI, 7, "ACPI"),
         (DomainId::USERSPACE_K, 8, "USERSPACE_K"),
         (DomainId::DRIVER_0, 9, "DRIVER_0"),
         (DomainId::DRIVER_1, 10, "DRIVER_1"),
@@ -931,3 +957,80 @@ kernel_test_in!(
     "lib/hung_task",
     smoke_lib_mutex_waiter_recorded_for_hung_task
 );
+
+fn smoke_tcb_vec_growth_and_retain() -> TestResult {
+    // Dynamic TCB arena container: growth copies into a fresh
+    // arena buffer (never the caller's heap), retain/remove
+    // preserve order, and a pre-install fallback buffer is
+    // flagged as such rather than claimed arena-backed.
+    use crate::tcb_arena::TcbVec;
+    let mut v: TcbVec<u32> = TcbVec::new();
+    for i in 0..300u32 {
+        v.push(i);
+    }
+    if v.len() != 300 || v[0] != 0 || v[299] != 299 {
+        return TestResult::Fail("TcbVec growth lost elements");
+    }
+    if crate::tcb_arena::tcb_arena_installed() && !v.is_arena_backed() {
+        return TestResult::Fail("TcbVec buffer not arena-backed after install");
+    }
+    v.retain(|x| x % 2 == 0);
+    if v.len() != 150 || v[1] != 2 || v.remove(0) != 0 || v[0] != 2 {
+        return TestResult::Fail("TcbVec retain/remove wrong");
+    }
+    let mut slots: TcbVec<u64> = TcbVec::new();
+    slots.resize(256, 7);
+    slots.resize(512, 9);
+    if slots.len() != 512 || slots[255] != 7 || slots[511] != 9 {
+        return TestResult::Fail("TcbVec resize wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("lib", smoke_tcb_vec_growth_and_retain);
+
+fn smoke_tcb_dyn_payload_and_fallback_census() -> TestResult {
+    // Trait-object registry payloads coerce into the arena
+    // types (no caller-keyed Arc/Box behind a registry), weak
+    // upgrade survives coercion, migrate_to_arena is a no-op
+    // once arena-backed, and the fallback census is monotone.
+    use crate::tcb_arena::{fallback_stats, TcbArc, TcbBox, TcbVec, TcbWeak};
+    trait Greeter: Send + Sync {
+        fn value(&self) -> u32;
+    }
+    struct Answer(u32);
+    impl Greeter for Answer {
+        fn value(&self) -> u32 {
+            self.0
+        }
+    }
+    let arc: TcbArc<dyn Greeter> = TcbArc::new(Answer(42));
+    let weak: TcbWeak<dyn Greeter> = TcbArc::downgrade(&arc);
+    let boxed: TcbBox<dyn Greeter> = TcbBox::new(Answer(7));
+    if arc.value() != 42 || boxed.value() != 7 {
+        return TestResult::Fail("TcbArc/TcbBox dyn payload wrong");
+    }
+    match weak.upgrade() {
+        Some(up) if up.value() == 42 && TcbArc::ptr_eq(&up, &arc) => {}
+        _ => return TestResult::Fail("TcbWeak<dyn> upgrade wrong"),
+    }
+    if crate::tcb_arena::tcb_arena_installed()
+        && (!arc.is_arena_backed() || !boxed.is_arena_backed())
+    {
+        return TestResult::Fail("dyn payload not arena-backed after install");
+    }
+    let mut v: TcbVec<u8> = TcbVec::new();
+    v.extend_from_slice(b"registry");
+    let backed = v.migrate_to_arena();
+    if crate::tcb_arena::tcb_arena_installed() && !backed {
+        return TestResult::Fail("migrate_to_arena did not move fallback buffer");
+    }
+    if v.as_slice() != b"registry" {
+        return TestResult::Fail("migrate_to_arena lost elements");
+    }
+    let (total, live, _at_install) = fallback_stats();
+    if live > total {
+        return TestResult::Fail("fallback census live exceeds total");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("lib", smoke_tcb_dyn_payload_and_fallback_census);

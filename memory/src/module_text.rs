@@ -102,11 +102,9 @@
 //! constraint for the same reason. `bpf_text` *does* set GLOBAL, and may,
 //! because its VA is never recycled.
 
-use alloc::vec;
-use alloc::vec::Vec;
-
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use crate::{PhysAddr, PhysFrame, VirtAddr};
 
@@ -477,11 +475,11 @@ pub struct ModuleImage {
     /// and a shootdown, and nothing wants to.
     pub domain: DomainId,
     /// Current protection of each mapped page.
-    prot: Vec<Prot>,
+    prot: TcbVec<Prot>,
     /// Whether each page's linear-map alias was successfully made read-only.
     /// `false` either because the page is still RW or because
     /// `text_poke::can_protect` refused (aarch64 sub-block granularity).
-    alias_ro: Vec<bool>,
+    alias_ro: TcbVec<bool>,
 }
 
 impl ModuleImage {
@@ -681,12 +679,22 @@ pub fn alloc(pages: usize, domain: DomainId) -> Result<ModuleImage, ModuleTextEr
     }
     let root = kernel_root()?;
 
+    // Retired images sequester their VA run until the deferred
+    // drain; drain under churn, and once on exhaustion, before
+    // refusing a load for VA that is only lazily freed.
+    crate::deferred_free::drain_if_pending_at_least(crate::deferred_free::DRAIN_THRESHOLD);
     // +1 for the guard page: reserved in the bitmap, never mapped.
     let want = pages + 1;
-    let va_page = VA_MAP
-        .lock()
-        .alloc_run(want)
-        .ok_or(ModuleTextError::VaExhausted)?;
+    let va_page = match VA_MAP.lock().alloc_run(want) {
+        Some(page) => page,
+        None => {
+            crate::deferred_free::drain();
+            VA_MAP
+                .lock()
+                .alloc_run(want)
+                .ok_or(ModuleTextError::VaExhausted)?
+        }
+    };
     let base = module_va_base() + (va_page as u64) * 4096;
 
     let mut mapped = 0usize;
@@ -748,8 +756,16 @@ pub fn alloc(pages: usize, domain: DomainId) -> Result<ModuleImage, ModuleTextEr
         pages,
         va_page,
         domain,
-        prot: vec![Prot::Rw; pages],
-        alias_ro: vec![false; pages],
+        prot: {
+            let mut v = TcbVec::new();
+            v.resize(pages, Prot::Rw);
+            v
+        },
+        alias_ro: {
+            let mut v = TcbVec::new();
+            v.resize(pages, false);
+            v
+        },
     })
 }
 
@@ -820,13 +836,32 @@ pub fn protect(
     Ok(())
 }
 
-/// Unmap an image, return its frames to the buddy, and release its VA.
+/// Retire an image: the unmap is deferred
+/// (`crate::deferred_free`), because the load-failure and unload
+/// paths that call this hold registry-adjacent state a shootdown
+/// peer may be waiting on, and the broadcast invalidation must not
+/// wait behind it. The VA run and frames stay sequestered (mapped,
+/// unreused) until the drain; the image is already unreachable by
+/// then (exports swept, gate closed), so delaying the unmap opens
+/// no entry path. Callers that need it gone synchronously call
+/// `crate::deferred_free::drain` after this.
 ///
 /// # Safety
 /// No CPU may be executing out of, or hold a pointer into, `image`. The module
 /// loader satisfies this by running `narf_module_exit`, sweeping the image's
 /// KSYMTAB exports, and waiting out an RCU grace period first.
 pub unsafe fn free(image: ModuleImage) {
+    crate::deferred_free::defer_or_free(crate::deferred_free::DeferredFree::ModuleText(image));
+}
+
+/// The deferred half of [`free`]: restore the linear-map aliases,
+/// unmap the image, return its frames to the buddy, and release
+/// its VA.
+///
+/// # Safety
+/// As [`free`], and the caller must be in a context that may wait
+/// for the broadcast invalidation (the deferred-free drain).
+pub(crate) unsafe fn free_now(image: ModuleImage) {
     // Restore every alias we took. This has to happen before the frames go
     // back: the next owner will expect to be able to write them.
     if let Ok(root) = kernel_root() {
@@ -876,15 +911,17 @@ fn page_phys(root: PhysAddr, va: u64) -> Option<u64> {
 /// `[base, base + count*4096)` must be pages this module mapped.
 unsafe fn unmap_and_free(base: u64, count: usize) {
     let Ok(root) = kernel_root() else { return };
-    for i in 0..count {
-        let va = VirtAddr::new(base + (i as u64) * 4096);
-        // SAFETY: mapped by `alloc` through this root.
-        if let Ok(phys) = unsafe { crate::paging::unmap_4kb(root, va) } {
-            if phys.raw() != 0 {
-                crate::frame::free_frame(PhysFrame::new(phys));
-            }
-        }
-    }
+    // One broadcast invalidation for the whole image, frames freed
+    // only after it completes — not one shootdown wait per page
+    // (the old `unmap_4kb` loop multiplied both the wait and the
+    // page-table lock holds by the image size).
+    // SAFETY: mapped by `alloc` through this root; the caller owns
+    // the range and nothing references it.
+    unsafe {
+        crate::paging::unmap_kernel_pages(root, VirtAddr::new(base), count as u64, &mut |phys| {
+            crate::frame::free_frame(PhysFrame::new(phys))
+        })
+    };
     // Reclaim now-empty last-level tables, once per 2 MiB granule. The leaves
     // above are gone; `free_empty_pt` retires what CPUs cached of the walk to
     // a table before it frees it. The shared top level is kept.
@@ -1260,6 +1297,8 @@ fn smoke_module_text_free_restores_va_and_alias() -> TestResult {
     let sealed = protect(&mut img, 0, 1, Prot::Rx).is_ok();
     // SAFETY: never executed.
     unsafe { free(img) };
+    // The unmap is deferred; drain is the synchronous point.
+    crate::deferred_free::drain();
 
     if pages_used() != before {
         return TestResult::Fail("free did not release the VA run");
@@ -1375,6 +1414,7 @@ fn smoke_module_text_alloc_free_conserves_frames() -> TestResult {
         }
     }
 
+    crate::deferred_free::drain();
     let before = accounted();
     for _ in 0..8 {
         match alloc(2, DomainId::SCRATCH) {
@@ -1383,6 +1423,7 @@ fn smoke_module_text_alloc_free_conserves_frames() -> TestResult {
             Err(_) => return TestResult::Fail("module_text::alloc(2) failed"),
         }
     }
+    crate::deferred_free::drain();
     let after = accounted();
 
     if after > before {

@@ -39,7 +39,7 @@
 //! Linux ref: `mm/hugetlb_cgroup.c`,
 //! `Documentation/admin-guide/cgroup-v2.rst` §"HugeTLB".
 
-use alloc::collections::BTreeMap;
+use crate::tcb_map::TcbMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -102,7 +102,7 @@ struct PageCharge {
 /// check-then-charge of a whole chain, so two racing mappings cannot both fit
 /// under one limit (`page_counter_try_charge` is atomic per level; one lock is
 /// the simplest equivalent here).
-static CHARGES: IrqSafeSpinLock<BTreeMap<u64, PageCharge>> = IrqSafeSpinLock::new(BTreeMap::new());
+static CHARGES: IrqSafeSpinLock<TcbMap<u64, PageCharge>> = IrqSafeSpinLock::new(TcbMap::new());
 
 /// hstate index of a huge page size in bytes.
 fn idx_of_bytes(bytes: u64) -> Option<usize> {

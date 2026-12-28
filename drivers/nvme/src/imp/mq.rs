@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Queued I/O submission: the blk-mq + `nvme-pci` model.
 //!
@@ -349,7 +350,9 @@ impl IoQueue {
     /// Wrap the SQ/CQ pages of queue `qid` (already created on the
     /// controller) into a queued-submission queue. Each command's budget
     /// is [`super::io_timeout_ms`] at posting (Linux `NVME_IO_TIMEOUT`).
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
+        dma: narf_io::DmaDevice,
         qid: u16,
         depth: u16,
         sq_buf: DmaBuffer,
@@ -383,9 +386,10 @@ impl IoQueue {
                 waiters: VecDeque::with_capacity(tags),
             }),
             slots: slots.into_boxed_slice(),
-            prp_pool: DmaPool::new(
+            prp_pool: DmaPool::new_for(
+                dma,
                 super::prp::NVME_CTRL_PAGE_SIZE,
-                DomainId::DRIVER_0,
+                DomainId::DRIVER_1,
                 tags.min(64),
             ),
             quiesced: AtomicBool::new(false),
@@ -427,7 +431,7 @@ impl IoQueue {
         }
         let cookie = Arc::into_raw(Arc::clone(self)) as u64;
         self.isr_cookie.store(cookie, Ordering::Release);
-        narf_interrupts::install_handler_named(v, ISR_NAME, cookie, isr);
+        narf_interrupts::install_handler_named_domain(v, ISR_NAME, cookie, isr, 10);
     }
 
     /// Record the MSI-X table entry `entry` this queue's interrupt comes

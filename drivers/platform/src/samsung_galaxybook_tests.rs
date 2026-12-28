@@ -60,7 +60,7 @@ impl AcpiMethods for Firmware {
         let Some(Value::Buffer(b)) = args.first() else {
             return Err(AmlError::OperandValue);
         };
-        self.sent.lock().push(b.clone());
+        self.sent.lock().push(b.to_vec());
         let mut out = b.clone();
         out[4] = 0xaa;
         match (b[5], b[6], b[7]) {
@@ -74,7 +74,9 @@ impl AcpiMethods for Firmware {
             _ => out[5] = 0xff,
         }
         if let Some(f) = *self.fault.lock() {
-            f(&mut out);
+            let mut corrupted = out.to_vec();
+            f(&mut corrupted);
+            out = narf_aml::shared_bytes(&corrupted);
         }
         Ok(Some(Value::Buffer(out)))
     }

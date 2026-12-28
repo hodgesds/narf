@@ -5,6 +5,7 @@
 //! Linux ethtool ioctl wire codec. All user access and CAP_NET_ADMIN checks
 //! remain in userspace/; this bounded codec calls native device controls.
 use crate::nic::{self, Pause};
+use narf_lib::tcb_arena::TcbVec;
 pub(crate) mod features;
 mod genl;
 pub use genl::{
@@ -1250,11 +1251,11 @@ fn rxfh_indir(
 /// Interfaces with an identify window running (`dev->ethtool->phys_id_busy`)
 /// and the window's cancel flag.
 static PHYS_ID_BUSY: narf_lib::sync::IrqSafeSpinLock<
-    alloc::vec::Vec<(
+    TcbVec<(
         alloc::string::String,
         alloc::sync::Arc<core::sync::atomic::AtomicBool>,
     )>,
-> = narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+> = narf_lib::sync::IrqSafeSpinLock::new(TcbVec::new());
 
 fn phys_id_claim(name: &str) -> nic::Result<alloc::sync::Arc<core::sync::atomic::AtomicBool>> {
     let mut busy = PHYS_ID_BUSY.lock();
@@ -1347,41 +1348,47 @@ fn phys_id_start(name: &str, seconds: u32) -> nic::Result<()> {
     use core::sync::atomic::Ordering;
     let (rc, cancel) = phys_id_active(name)?;
     let name = alloc::string::String::from(name);
-    narf_scheduler::spawn(async move {
-        let sleep = narf_scheduler::narf_time::sleep_ms;
-        let stopped = |name: &str| {
-            cancel.load(Ordering::Acquire) || crate::iface::device_control(name).is_none()
-        };
-        if rc == 0 {
-            let mut left = u64::from(seconds) * 1000;
-            while (seconds == 0 || left > 0) && !stopped(&name) {
-                let step = if seconds == 0 { 250 } else { left.min(250) };
-                sleep(step).await;
-                left = left.saturating_sub(step);
-            }
-        } else {
-            let n = u64::from(rc) * 2;
-            let count = n * u64::from(seconds);
-            let mut i = 0u64;
-            while !stopped(&name) {
-                let state = if i & 1 != 0 {
-                    nic::PhysIdState::Off
-                } else {
-                    nic::PhysIdState::On
-                };
-                i += 1;
-                if phys_id_step(&name, state).is_err() {
-                    break;
+    // DRIVER_0 (net): the identify window only sleeps and steps its
+    // own NIC's LED through the device control (a module shim nests
+    // its module scope); the name/cancel were allocated by the caller.
+    narf_scheduler::spawn_in_domain(
+        async move {
+            let sleep = narf_scheduler::narf_time::sleep_ms;
+            let stopped = |name: &str| {
+                cancel.load(Ordering::Acquire) || crate::iface::device_control(name).is_none()
+            };
+            if rc == 0 {
+                let mut left = u64::from(seconds) * 1000;
+                while (seconds == 0 || left > 0) && !stopped(&name) {
+                    let step = if seconds == 0 { 250 } else { left.min(250) };
+                    sleep(step).await;
+                    left = left.saturating_sub(step);
                 }
-                sleep((1000 / n).max(1)).await;
-                if seconds != 0 && i >= count {
-                    break;
+            } else {
+                let n = u64::from(rc) * 2;
+                let count = n * u64::from(seconds);
+                let mut i = 0u64;
+                while !stopped(&name) {
+                    let state = if i & 1 != 0 {
+                        nic::PhysIdState::Off
+                    } else {
+                        nic::PhysIdState::On
+                    };
+                    i += 1;
+                    if phys_id_step(&name, state).is_err() {
+                        break;
+                    }
+                    sleep((1000 / n).max(1)).await;
+                    if seconds != 0 && i >= count {
+                        break;
+                    }
                 }
             }
-        }
-        phys_id_release(&name);
-        let _ = phys_id_step(&name, nic::PhysIdState::Inactive);
-    });
+            phys_id_release(&name);
+            let _ = phys_id_step(&name, nic::PhysIdState::Inactive);
+        },
+        narf_lib::id::DomainId::DRIVER_0,
+    );
     Ok(())
 }
 
@@ -1762,7 +1769,7 @@ fn unsupported_genl(
 }
 
 pub fn ensure_genl_registered() {
-    let _ = crate::netlink_generic::register_family(crate::netlink_generic::GenlFamily {
+    let new = crate::netlink_generic::register_family(crate::netlink_generic::GenlFamily {
         id: GENL_ID_ETHTOOL,
         name: ETHTOOL_GENL_NAME,
         version: ETHTOOL_GENL_VERSION,
@@ -1774,6 +1781,18 @@ pub fn ensure_genl_registered() {
         }],
         handler: unsupported_genl,
     });
+    if new {
+        /// `GENL_CMD_CAP_DUMP`.
+        const DUMP: u32 = 0x04;
+        for op in ETHTOOL_GENL_OPS.iter().filter(|op| op.flags & DUMP != 0) {
+            let _ = crate::netlink_generic::register_dump(
+                GENL_ID_ETHTOOL,
+                op.command,
+                Some(genl::dump_start),
+                genl::dumpit,
+            );
+        }
+    }
     let _ = crate::netlink_generic::register_context_handler(GENL_ID_ETHTOOL, handle_genl);
     // `ethnl_init`: `register_netdevice_notifier(&ethnl_netdev_notifier)`.
     let _ = crate::netdev_notifier::register_netdevice_notifier(&genl::ETHNL_NETDEV_NOTIFIER);
@@ -1981,58 +2000,50 @@ fn encode_mm_reply(
     }
 }
 
+/// The header of a request for the MAC Merge layer, which has nothing else.
+fn mm_get_header(attrs: &[u8]) -> Result<Option<&[u8]>, i32> {
+    let mut header = None;
+    walk_nla(attrs, |kind, payload| {
+        if kind != ETHTOOL_A_MM_HEADER {
+            return Err(22);
+        }
+        header = Some(payload);
+        Ok(())
+    })?;
+    Ok(header)
+}
+
+/// The MAC Merge layer of the device `name`, whose number is `ifindex`.
+fn mm_get(
+    ifindex: u32,
+    name: &str,
+    flags: u32,
+) -> Result<alloc::vec::Vec<crate::netlink_generic::GenlReply>, i32> {
+    let (cfg, status) = nic::with_control(name, |d| d.preemption())?;
+    let stats = if flags & ETHTOOL_FLAG_STATS != 0 {
+        nic::with_control(name, |d| d.mm_stats()).ok()
+    } else {
+        None
+    };
+    Ok(alloc::vec![encode_mm_reply(
+        ifindex, name, cfg, status, stats,
+    )])
+}
+
 pub(crate) fn handle_genl(
     command: u8,
     attrs: &[u8],
-    dump: bool,
+    _dump: bool,
     context: crate::netlink_generic::RequestContext<'_>,
 ) -> Result<alloc::vec::Vec<crate::netlink_generic::GenlReply>, i32> {
     if command < ETHTOOL_MSG_MM_GET {
-        return genl::handle(command, attrs, dump, context);
+        return genl::handle(command, attrs, context);
     }
     match command {
         ETHTOOL_MSG_MM_GET => {
-            let mut header_raw: Option<&[u8]> = None;
-            walk_nla(attrs, |kind, payload| {
-                if kind == ETHTOOL_A_MM_HEADER {
-                    header_raw = Some(payload);
-                    Ok(())
-                } else {
-                    Err(22)
-                }
-            })?;
-            if dump {
-                let flags = header_flags(header_raw)?;
-                let mut out = alloc::vec::Vec::new();
-                for snap in crate::iface::snapshot_all_in(context.net_ns_id) {
-                    if let Ok((cfg, status)) = nic::with_control(&snap.name, |d| d.preemption()) {
-                        let stats = if flags & ETHTOOL_FLAG_STATS != 0 {
-                            nic::with_control(&snap.name, |d| d.mm_stats()).ok()
-                        } else {
-                            None
-                        };
-                        out.push(encode_mm_reply(
-                            snap.ifindex,
-                            &snap.name,
-                            cfg,
-                            status,
-                            stats,
-                        ));
-                    }
-                }
-                return Ok(out);
-            }
-            let (ifindex, name, flags) =
-                parse_header_dev(header_raw.ok_or(22)?, context.net_ns_id)?;
-            let (cfg, status) = nic::with_control(&name, |d| d.preemption())?;
-            let stats = if flags & ETHTOOL_FLAG_STATS != 0 {
-                nic::with_control(&name, |d| d.mm_stats()).ok()
-            } else {
-                None
-            };
-            Ok(alloc::vec![encode_mm_reply(
-                ifindex, &name, cfg, status, stats,
-            )])
+            let header = mm_get_header(attrs)?.ok_or(22)?;
+            let (ifindex, name, flags) = parse_header_dev(header, context.net_ns_id)?;
+            mm_get(ifindex, &name, flags)
         }
         ETHTOOL_MSG_MM_SET => {
             let mut header_raw: Option<&[u8]> = None;

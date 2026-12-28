@@ -132,6 +132,13 @@ impl PerfEventLinkFile {
 }
 
 impl FileOps for PerfEventLinkFile {
+    /// Explicit FRAME declaration: BPF/perf link state is shared FRAME core; program runs nest the BPF domain. Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
+
     fn ino(&self) -> u64 {
         narf_filesystem::inode_id::anon_inode().ino
     }

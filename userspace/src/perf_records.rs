@@ -690,18 +690,18 @@ fn on_bpf_prog(prog: &narf_bpf::prog::BpfProg, event_type: u16) {
     if ACTIVE_PERF_EVENTS.load(Ordering::Relaxed) == 0 {
         return;
     }
-    let code = prog.jited_bytes();
-    let (addr, name) = if code.is_empty() {
+    let code_len = prog.jited_len();
+    let (addr, name) = if code_len == 0 {
         (0, String::new())
     } else {
-        (code.as_ptr() as u64, bpf_symbol(&prog.tag(), &prog.name))
+        (prog.jited_addr(), bpf_symbol(&prog.tag(), &prog.name))
     };
     BPF_NOTES.lock().push(BpfNote {
         event_type,
         id: prog.id,
         tag: prog.tag(),
         addr,
-        len: code.len() as u32,
+        len: code_len as u32,
         name,
         task: current_task_id(),
     });

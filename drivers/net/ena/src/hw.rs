@@ -834,6 +834,7 @@ pub const RX_CDESC: usize = 16;
 
 /// Shared by data and meta descriptors.
 const TX_META: u32 = 1 << 23;
+#[cfg(any(test, feature = "kernel-test"))]
 const TX_PHASE: u32 = 1 << 24;
 const TX_FIRST: u32 = 1 << 26;
 const TX_LAST: u32 = 1 << 27;

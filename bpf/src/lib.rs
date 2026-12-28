@@ -61,6 +61,7 @@ pub mod ringbuf;
 pub mod sockmap;
 pub mod stackmap;
 pub mod stats;
+pub(crate) mod storage;
 pub mod types;
 mod vmslot;
 pub mod xdp_stage;

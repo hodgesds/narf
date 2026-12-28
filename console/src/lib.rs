@@ -343,6 +343,12 @@ fn write_console_level(level: u32, s: &str) {
 
 fn write_console(bytes: &[u8]) {
     let _g = lock_console();
+    write_console_locked(bytes);
+}
+
+/// [`write_console`] with the console lock already held (or, on the
+/// `may_not_wait` path, deliberately not held — see `lock_console`).
+fn write_console_locked(bytes: &[u8]) {
     let kind = match CONSOLE.kind.get() {
         Some(k) => *k,
         None => return, // pre-init; silently drop
@@ -358,6 +364,37 @@ fn write_console(bytes: &[u8]) {
             backend::write_bytes(base, kind, chunk);
         }
     });
+}
+
+/// Non-blocking [`write_str`]: record and print only if both the
+/// log-store lock and the console lock are immediately available,
+/// returning `false` (having written nothing) otherwise. For
+/// callers that may hold arbitrary locks — the allocator's failure
+/// report, reached from `GlobalAlloc` with any lock held — where
+/// the blocking path is an ABBA deadlock against a console holder
+/// waiting on one of those locks, and a self-deadlock when the
+/// allocation happened inside console output itself. The caller
+/// defers the text and retries from a safe context.
+///
+/// The console lock is tried first and held across the store
+/// try-lock, inverting `write_str_level`'s order; that is safe
+/// only because neither side waits here: the blocking path never
+/// holds the store while taking the console, and this path never
+/// waits for the store while holding the console. The framebuffer
+/// draw is deferred to the pump (`VT_DRAW_PENDING`) rather than
+/// run under the caller's locks.
+pub fn try_write_str(s: &str) -> bool {
+    let Some(_g) = try_lock_console() else {
+        return false;
+    };
+    if !klog::try_record_level(klog::DEFAULT_MESSAGE_LOGLEVEL, s) {
+        return false;
+    }
+    if klog::console_allows(klog::DEFAULT_MESSAGE_LOGLEVEL) {
+        write_console_locked(s.as_bytes());
+        VT_DRAW_PENDING.store(true, Ordering::Release);
+    }
+    true
 }
 
 mod chunk_tests;

@@ -125,7 +125,8 @@ struct Published {
     base: Arc<Kobject>,
 }
 
-static PUBLISHED: IrqSafeSpinLock<Vec<Published>> = IrqSafeSpinLock::new(Vec::new());
+static PUBLISHED: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Published>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 fn sys_child(path: &[&str]) -> Arc<Kobject> {
     let mut k = get_root();

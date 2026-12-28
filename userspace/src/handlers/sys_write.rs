@@ -131,7 +131,11 @@ fn vfs_write(ctx: &mut dyn TrapContext) {
                 return;
             }
             let context = handler_sys_ioctl::DeviceIoctlContext::new(endpoint.status_flags);
-            match io.write_user(user_ptr, count, &context) {
+            match narf_filesystem::ioctl_domain::scope_user_io(
+                endpoint.ops.ioctl_domain(),
+                &context,
+                |context| io.write_user(user_ptr, count, context),
+            ) {
                 Ok(written) => {
                     if written != 0 {
                         endpoint.modified();
@@ -238,9 +242,7 @@ fn vfs_write(ctx: &mut dyn TrapContext) {
                 return;
             }
         } else if sends_in_units {
-            handler_sys_socket_send::unix_blocking_send(
-                ctx, 0, &sock, user_ptr, count, None, true,
-            );
+            handler_sys_socket_send::unix_blocking_send(ctx, 0, &sock, user_ptr, count, None, true);
             return;
         }
     }

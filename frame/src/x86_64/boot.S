@@ -486,9 +486,13 @@ _start:
     add eax, ebp
     mov cr3, eax
 
-    /* CR4.PAE = 1 */
-    mov eax, cr4
-    or  eax, 0x20
+    /* CR4 = PAE alone. Not read-modify-write: a previous kernel
+     * (kexec) or firmware may leave CR4.PKS/PCIDE set with a stale
+     * IA32_PKRS that denies the FRAME key this stub's stack lives
+     * on, and the first push would fault before any Rust could
+     * seed neutral rights. Rust enables every other CR4 bit it
+     * wants, per CPU, after probing CPUID. */
+    mov eax, 0x20
     mov cr4, eax
 
     /* IA32_EFER.LME = 1 */

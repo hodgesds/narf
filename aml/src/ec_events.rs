@@ -23,7 +23,7 @@
 
 extern crate alloc;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// A handler invoked when an `_Qxx` event fires. Runs in SCI
 /// bottom-half context — must not block; can defer real work to
@@ -32,7 +32,8 @@ pub type QxxHandler = fn(idx: u8);
 
 /// 256 slots — one per possible `_Qxx` index (0-255). `None` means
 /// "no handler registered; ignore the event".
-static QXX_HANDLERS: IrqSafeSpinLock<[Option<QxxHandler>; 256]> = IrqSafeSpinLock::new([None; 256]);
+static QXX_HANDLERS: SharedRegistryLock<[Option<QxxHandler>; 256]> =
+    SharedRegistryLock::new([None; 256]);
 
 /// Register `h` to fire whenever the EC reports query index `idx`.
 /// Idempotent — registering a second time replaces the previous

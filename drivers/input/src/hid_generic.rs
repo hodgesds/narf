@@ -1059,15 +1059,19 @@ pub(crate) fn probe(hid: &Arc<HidDevice>) -> Option<Arc<dyn HidDriver>> {
         None => false,
     });
     if let Some(mode) = touch {
-        narf_scheduler::spawn(set_touch_modes(hid.clone(), parsed.clone(), mode));
+        // Built-in domain scoping (#4011 S4): HID service tasks
+        // declare DRIVER_3 ("input"); they talk to their own device
+        // over its transport and the input core's FRAME-heap state.
+        narf_scheduler::spawn_in_domain(
+            set_touch_modes(hid.clone(), parsed.clone(), mode),
+            narf_lib::id::DomainId::DRIVER_3,
+        );
     }
     if !multipliers.is_empty() {
-        narf_scheduler::spawn(scroll::raise(
-            hid.clone(),
-            parsed.clone(),
-            multipliers.clone(),
-            flags,
-        ));
+        narf_scheduler::spawn_in_domain(
+            scroll::raise(hid.clone(), parsed.clone(), multipliers.clone(), flags),
+            narf_lib::id::DomainId::DRIVER_3,
+        );
     }
     if types {
         // The console reads every device with such keys, all the time.
@@ -1469,7 +1473,10 @@ impl OutputSink for Output {
         }
         // `schedule_work(&hid->led_work)`: sending may wait.
         if !self.leds.queued.swap(true, Ordering::AcqRel) {
-            narf_scheduler::spawn(self.leds.clone().send());
+            narf_scheduler::spawn_in_domain(
+                self.leds.clone().send(),
+                narf_lib::id::DomainId::DRIVER_3,
+            );
         }
     }
 
@@ -1965,7 +1972,10 @@ impl HidGeneric {
             self.decode(&mut reports, &next);
         };
         if fingers && !self.watching.swap(true, Ordering::AcqRel) {
-            narf_scheduler::spawn(Self::release_lost_fingers(self.this.clone()));
+            narf_scheduler::spawn_in_domain(
+                Self::release_lost_fingers(self.this.clone()),
+                narf_lib::id::DomainId::DRIVER_3,
+            );
         }
     }
 

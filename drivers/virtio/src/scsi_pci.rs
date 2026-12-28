@@ -223,7 +223,7 @@ impl VirtioScsiPci {
             );
         }
 
-        let event_pool = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+        let event_pool = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_1)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
         // SAFETY: page-sized DMA.
         unsafe {
@@ -383,7 +383,7 @@ impl VirtioScsiPci {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let req = encode_cmd_req(target, lun, id, wire::VIRTIO_SCSI_S_SIMPLE, full_cdb);
 
-        let buf = narf_io::dma_alloc_coherent(&self.dma, OFF_DATA + len, DomainId::DRIVER_0)
+        let buf = narf_io::dma_alloc_coherent(&self.dma, OFF_DATA + len, DomainId::DRIVER_1)
             .map_err(|_| VirtioPciError::OutOfMemory)?;
         // SAFETY: a zeroed buffer of `OFF_DATA + len` bytes that no device has
         // been told of; the packed request is plain bytes.
@@ -477,7 +477,7 @@ impl VirtioScsiPci {
         const _: () = assert!(REQ_LEN <= OFF_RESP);
 
         // A buffer of its own: after a timeout the device still has it.
-        let buf = narf_io::dma_alloc_coherent(&self.dma, OFF_RESP + 1, DomainId::DRIVER_0)
+        let buf = narf_io::dma_alloc_coherent(&self.dma, OFF_RESP + 1, DomainId::DRIVER_1)
             .map_err(|_| VirtioPciError::OutOfMemory)?;
         // SAFETY: a buffer of `OFF_RESP + 1` bytes that no device has been
         // told of; the packed request is plain bytes.
@@ -672,7 +672,7 @@ unsafe fn setup_queue(
     }
     let qsize = qsize_max.min(64).next_power_of_two() / 2;
     let qsize = if qsize == 0 { 4 } else { qsize.min(qsize_max) };
-    let buf = narf_io::dma_alloc_coherent(dma, 4096, DomainId::DRIVER_0)
+    let buf = narf_io::dma_alloc_coherent(dma, 4096, DomainId::DRIVER_1)
         .map_err(|_| VirtioPciError::BarMapFailed)?;
     let layout =
         VirtqueueLayout::new(qsize, buf.dma_addr().raw()).ok_or(VirtioPciError::QueueTooSmall)?;

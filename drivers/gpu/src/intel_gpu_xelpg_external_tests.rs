@@ -2001,7 +2001,7 @@ kernel_test_in!(
 /// One `DcUser::External` reference taken on `core` and released at `now`
 /// on drop, as the DC service's `DcRef` does; the release deadline is kept.
 struct DcPass<'a> {
-    core: &'a narf_lib::sync::IrqSafeSpinLock<crate::intel_gpu_dc_states::DcCore>,
+    core: &'a narf_lib::sync::SharedRegistryLock<crate::intel_gpu_dc_states::DcCore>,
     now: u64,
     released: &'a Cell<Option<u64>>,
 }
@@ -2020,11 +2020,11 @@ impl Drop for DcPass<'_> {
 /// the MTL DMC program loaded and DC6 entered.
 fn dc6_core(
     io: &impl MmioWindow,
-) -> Option<narf_lib::sync::IrqSafeSpinLock<crate::intel_gpu_dc_states::DcCore>> {
+) -> Option<narf_lib::sync::SharedRegistryLock<crate::intel_gpu_dc_states::DcCore>> {
     use crate::intel_gpu_dc_states::{
         publication_step, ArmGates, DcCore, DcUser, DC_STATE_EN_UPTO_DC6, XELPDP_ALLOWED_DC_MASK,
     };
-    let core = narf_lib::sync::IrqSafeSpinLock::new(DcCore::new(XELPDP_ALLOWED_DC_MASK));
+    let core = narf_lib::sync::SharedRegistryLock::new(DcCore::new(XELPDP_ALLOWED_DC_MASK));
     {
         let mut c = core.lock();
         c.sanitize(io).ok()?;
@@ -3147,7 +3147,7 @@ kernel_test_in!(
 
 /// A `'static` pipe-DMC sink recording (pipe, enabled) in call order.
 #[derive(Debug)]
-pub struct DmcEvents(narf_lib::sync::IrqSafeSpinLock<Vec<(u32, bool)>>);
+pub struct DmcEvents(narf_lib::sync::SharedRegistryLock<Vec<(u32, bool)>>);
 
 impl PipeDmc for DmcEvents {
     fn enable_pipe(&self, pipe: u32) {
@@ -3162,7 +3162,7 @@ impl DmcEvents {
     /// A fresh sink that lives for the rest of the run (one per test).
     pub fn leak() -> &'static Self {
         alloc::boxed::Box::leak(alloc::boxed::Box::new(Self(
-            narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
+            narf_lib::sync::SharedRegistryLock::new(Vec::new()),
         )))
     }
     /// The events so far.

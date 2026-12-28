@@ -35,9 +35,9 @@ const ERANGE: i32 = 34;
 pub const IFNAMSIZ: usize = 16;
 
 /// The most devices that a network namespace other than the initial one has.
-/// Linux has no number: it charges a device to the memory cgroup of the task that
-/// makes it (`alloc_netdev_mqs`), which NARF does for user memory only. All
-/// devices are in one list here, which is why this is not more.
+/// Linux has no number, only the memory cgroup of the task that makes a device
+/// (`alloc_netdev_mqs`), to which it is charged here too. All devices are in one
+/// list here, which is what the number is for.
 const MAX_DEVICES: usize = 4096;
 
 /// Whether namespace `net_ns_id` may have one device more (`ENOMEM`).
@@ -416,7 +416,7 @@ impl Drop for KeptName {
         if !self.0.is_empty() {
             RESERVED
                 .lock()
-                .retain(|held| !held.requested || held.key != self.0);
+                .retain(|held| !held.requested || held.key.as_str() != self.0.as_str());
         }
     }
 }
@@ -436,9 +436,9 @@ pub fn keep_name(want: &str) -> Result<KeptName, i32> {
     let name = held.valid_name(0, want)?;
     let key = held.new_key(&name);
     reserved.push(Reserved {
-        key: key.clone(),
+        key: narf_lib::tcb_arena::TcbString::copy_from_str(&key),
         net_ns_id: 0,
-        name,
+        name: narf_lib::tcb_arena::TcbString::copy_from_str(&name),
         requested: true,
         ifindex: None,
     });
@@ -478,9 +478,9 @@ pub(super) fn keep_in(
     let ifindex =
         index::reserve_for_move(held.entries, &reserved, net_ns_id, dev.ifindex, new_ifindex)?;
     reserved.push(Reserved {
-        key: dev.name.clone(),
+        key: narf_lib::tcb_arena::TcbString::copy_from_str(&dev.name),
         net_ns_id,
-        name: ifname.clone(),
+        name: narf_lib::tcb_arena::TcbString::copy_from_str(&ifname),
         requested: true,
         ifindex: Some(ifindex),
     });
@@ -509,9 +509,9 @@ pub(super) fn rename(net_ns_id: u64, key: &str, want: &str) -> Result<KeptName, 
     let name = held.valid_name(net_ns_id, want)?;
     let old = write_in(entries, net_ns_id, key, &name, NET_NAME_RENAMED)?;
     reserved.push(Reserved {
-        key: String::from(key),
+        key: narf_lib::tcb_arena::TcbString::copy_from_str(key),
         net_ns_id,
-        name: String::from(&*old),
+        name: narf_lib::tcb_arena::TcbString::copy_from_str(&old),
         requested: true,
         ifindex: None,
     });
@@ -544,6 +544,7 @@ fn write_in(
         entry.name_assign_type = name_assign_type;
         old
     };
+    super::walk::changed(net_ns_id, super::walk::Counted::Devices);
     if net_ns_id != 0 && key == "lo" {
         let mut loopbacks = NAMESPACE_LOOPBACKS.lock();
         let lo = loopbacks.get_mut(&net_ns_id).ok_or(ENODEV)?;

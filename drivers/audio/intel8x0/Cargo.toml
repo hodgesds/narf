@@ -28,6 +28,7 @@ narf-drivers-audio-ac97 = { path = "../ac97" }
 narf-drivers-audio-core = { path = "../core" }
 narf-drivers-sound = { path = "../../sound" }
 narf-interrupts  = { path = "../../../interrupts" }
+narf-io          = { path = "../../../io" }
 narf-memory      = { path = "../../../memory", optional = true }
 narf-kernel-test = { path = "../../../verification/kernel-test", optional = true }
 narf-lib         = { path = "../../../lib" }

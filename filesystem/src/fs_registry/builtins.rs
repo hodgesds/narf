@@ -7,7 +7,8 @@
 
 use super::{FileSystemType, MountOwner, MountRequest};
 use crate::{FsError, FsInstance};
-use alloc::{sync::Arc, vec::Vec};
+use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbVec;
 
 type Built = Result<Arc<dyn FsInstance>, FsError>;
 
@@ -53,8 +54,9 @@ fn cgroup(_r: &MountRequest<'_>) -> Built {
 
 // The owners are those of Linux 7.0, where bpf (since 6.9) and binfmt_misc
 // (since 6.7) have FS_USERNS_MOUNT too.
-pub(super) fn types() -> Vec<FileSystemType> {
-    let mut types = alloc::vec![
+pub(super) fn types() -> TcbVec<FileSystemType> {
+    let mut types = TcbVec::new();
+    types.extend_from_slice(&[
         FileSystemType::new("tmpfs", tmpfs).owned_by(MountOwner::User),
         FileSystemType::new("shmfs", tmpfs)
             .owned_by(MountOwner::User)
@@ -82,7 +84,7 @@ pub(super) fn types() -> Vec<FileSystemType> {
         FileSystemType::new("devpts", devpts).owned_by(MountOwner::User),
         FileSystemType::new("debugfs", |_| Ok(Arc::new(crate::debugfs::DebugFs::new()))),
         FileSystemType::new("efivarfs", efivarfs),
-    ];
+    ]);
     // Existing compatibility placeholders remain explicitly registered. They
     // provide directories only, not the semantics of their Linux namesakes.
     types.push(FileSystemType::new("memfs", |_| Ok(Arc::new(crate::MemFs::new("memfs")))).alias());

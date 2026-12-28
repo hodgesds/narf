@@ -759,7 +759,8 @@ fn read_table(disk: &dyn BlockDeviceSync) -> Result<PartitionTable, ScanError> {
 /// read any number of times, so each name is kept once and for good: at most
 /// [`MAX_PARTITIONS`] of them for each disk name.
 fn interned(name: String) -> &'static str {
-    static NAMES: IrqSafeSpinLock<Vec<&'static str>> = IrqSafeSpinLock::new(Vec::new());
+    static NAMES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<&'static str>> =
+        IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
     let mut names = NAMES.lock();
     if let Some(known) = names.iter().copied().find(|known| *known == name) {
         return known;

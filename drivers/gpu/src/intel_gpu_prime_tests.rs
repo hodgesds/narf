@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+// Modified 2026-12-26: verify retained direct peer-BAR DMA compatibility.
 
 // Cross-device Intel PRIME against Linux xe_dma_buf.c (v7.4-rc4), over the
 // fake-LMEM BMG fixture of `vram_evict` and a modelled PCIe fabric:
@@ -128,7 +129,14 @@ fn smoke_xe_prime_peer_vram_maps_lmem_bar_bus_addresses_and_pins() -> TestResult
     bind_wire(
         &user,
         vm,
-        &[mapping(imported_handle, 0x5678_0000_0000, 0, BO, PAT_2WAY, 0)],
+        &[mapping(
+            imported_handle,
+            0x5678_0000_0000,
+            0,
+            BO,
+            PAT_2WAY,
+            0,
+        )],
         &[],
     );
     assert_eq!(bind_now(&importer, &info, &user), Ok(0));
@@ -222,7 +230,14 @@ fn smoke_xe_prime_import_without_p2p_migrates_to_system_and_binds() -> TestResul
     bind_wire(
         &user,
         vm,
-        &[mapping(imported_handle, 0x5678_0000_0000, 0, BO, PAT_2WAY, 0)],
+        &[mapping(
+            imported_handle,
+            0x5678_0000_0000,
+            0,
+            BO,
+            PAT_2WAY,
+            0,
+        )],
         &[],
     );
     assert_eq!(bind_now(&importer, &info, &user), Ok(0));
@@ -271,7 +286,7 @@ fn smoke_xe_prime_pinned_and_vram_only_refusals() -> TestResult {
     let file = RenderFile::new();
     let user = Cpu::new();
     let epoch = backend.status().unwrap().epoch;
-    let host_attach = |object: &Arc<GemObject>| {
+    let host_attach = |object: &narf_lib::tcb_arena::TcbArc<GemObject>| {
         attach(
             object.clone(),
             exporter(&backend),
@@ -281,7 +296,7 @@ fn smoke_xe_prime_pinned_and_vram_only_refusals() -> TestResult {
             true,
         )
     };
-    let peer_attach = |object: &Arc<GemObject>| {
+    let peer_attach = |object: &narf_lib::tcb_arena::TcbArc<GemObject>| {
         attach(
             object.clone(),
             exporter(&backend),
@@ -340,7 +355,10 @@ fn smoke_xe_prime_pinned_and_vram_only_refusals() -> TestResult {
     // allow_vram covers every attachment: with a host importer attached, a
     // second peer may not pin the VRAM object either.
     let second = peer_attach(&shared).unwrap();
-    assert_eq!(block_on_spin(second.map()).err(), Some(FsError::InvalidData));
+    assert_eq!(
+        block_on_spin(second.map()).err(),
+        Some(FsError::InvalidData)
+    );
     drop(second);
     drop(peer);
     assert!(!shared.externally_pinned());
@@ -402,7 +420,7 @@ fn smoke_xe_prime_move_notify_invalidates_and_rebinds_dynamic_import() -> TestRe
     let handle = create_vram_bo(&file, &info, &user, BO, 3).unwrap();
     let object = file.gem.object(handle).unwrap();
     object.write(0, &pattern(9)).unwrap();
-    let bar = |object: &Arc<GemObject>| -> Vec<u64> {
+    let bar = |object: &narf_lib::tcb_arena::TcbArc<GemObject>| -> Vec<u64> {
         // xe_ttm_vram_mgr_alloc_sgt: the DPA plus the fixture BAR's io_start.
         let bus = frame.start_address().raw() + object.pages().next().unwrap();
         (0..BO / 4096).map(|page| bus + page * 4096).collect()
@@ -431,7 +449,14 @@ fn smoke_xe_prime_move_notify_invalidates_and_rebinds_dynamic_import() -> TestRe
     bind_wire(
         &user,
         vm,
-        &[mapping(imported_handle, 0x1234_0000_0000, 0, BO, PAT_2WAY, 0)],
+        &[mapping(
+            imported_handle,
+            0x1234_0000_0000,
+            0,
+            BO,
+            PAT_2WAY,
+            0,
+        )],
         &[],
     );
     assert_eq!(bind_now(&importer, &info, &user), Ok(0));
@@ -475,7 +500,14 @@ fn smoke_xe_prime_move_notify_invalidates_and_rebinds_dynamic_import() -> TestRe
     bind_wire(
         &user,
         vm,
-        &[mapping(imported_handle, 0x1234_0000_0000, 0, BO, PAT_2WAY, 0)],
+        &[mapping(
+            imported_handle,
+            0x1234_0000_0000,
+            0,
+            BO,
+            PAT_2WAY,
+            0,
+        )],
         &[],
     );
     assert_eq!(bind_now(&importer, &info, &user), Ok(0));
@@ -546,7 +578,14 @@ fn smoke_xe_prime_dynamic_host_import_follows_exporter_migration() -> TestResult
     bind_wire(
         &user,
         vm,
-        &[mapping(imported_handle, 0x1234_0000_0000, 0, BO, PAT_2WAY, 0)],
+        &[mapping(
+            imported_handle,
+            0x1234_0000_0000,
+            0,
+            BO,
+            PAT_2WAY,
+            0,
+        )],
         &[],
     );
     assert_eq!(bind_now(&importer, &info, &user), Ok(0));
@@ -741,7 +780,10 @@ fn smoke_xe_prime_pinned_vram_export_survives_suspend_in_place() -> TestResult {
     // maps or accesses this object while its restore is pending.
     unsafe {
         core::ptr::write_bytes(
-            frame.start_address().kernel_mut_ptr::<u8>().add(dpa as usize),
+            frame
+                .start_address()
+                .kernel_mut_ptr::<u8>()
+                .add(dpa as usize),
             0x5a,
             BO as usize,
         )
@@ -776,7 +818,10 @@ fn smoke_xe_prime_pinned_vram_export_survives_suspend_in_place() -> TestResult {
     // SAFETY: as above.
     unsafe {
         core::ptr::write_bytes(
-            frame.start_address().kernel_mut_ptr::<u8>().add(dpa as usize),
+            frame
+                .start_address()
+                .kernel_mut_ptr::<u8>()
+                .add(dpa as usize),
             0xa5,
             BO as usize,
         )
@@ -796,6 +841,15 @@ fn smoke_xe_prime_pinned_vram_export_survives_suspend_in_place() -> TestResult {
     assert_eq!(back, pattern(17));
     let bus = frame.start_address().raw() + dpa;
     assert_eq!(imported.pages().next(), Some(bus));
+    // Identity-mode peer BAR imports keep their existing masked direct
+    // resource addresses while requester owners pin the exporter placement.
+    // No CPU pointer is derived from the private DMA view.
+    let direct = imported
+        .map_system_for_device(&narf_io::DmaDevice::coherent())
+        .unwrap();
+    assert_eq!(direct.dma_addr(0), Some(bus));
+    assert_eq!(direct.page_count() as u64 * 4096, BO);
+    drop(direct);
 
     importer.gem.close(imported_handle).unwrap();
     drop(imported);
@@ -862,7 +916,12 @@ fn smoke_xe_prime_begin_cpu_access_migrates_vram_for_cpu_reads() -> TestResult {
     assert!(object.is_vram() && peer.current(generation));
     // A CPU write does not migrate.
     assert_eq!(
-        block_on_spin(migrate_for_cpu_read(&object, backend.as_ref(), D::ToDevice, false)),
+        block_on_spin(migrate_for_cpu_read(
+            &object,
+            backend.as_ref(),
+            D::ToDevice,
+            false
+        )),
         Ok(false)
     );
     assert!(object.is_vram() && peer.current(generation));
@@ -870,7 +929,12 @@ fn smoke_xe_prime_begin_cpu_access_migrates_vram_for_cpu_reads() -> TestResult {
     let offset = file.gem.mmap_offset(handle).unwrap();
     let view = file.gem.mmap_backing(offset, 4096).unwrap();
     assert_eq!(
-        block_on_spin(migrate_for_cpu_read(&object, backend.as_ref(), D::FromDevice, false)),
+        block_on_spin(migrate_for_cpu_read(
+            &object,
+            backend.as_ref(),
+            D::FromDevice,
+            false
+        )),
         Err(FsError::Busy)
     );
     assert!(object.is_vram() && peer.current(generation));
@@ -878,7 +942,12 @@ fn smoke_xe_prime_begin_cpu_access_migrates_vram_for_cpu_reads() -> TestResult {
     // A read migrates it: the data moves, the importer is notified first,
     // and the VRAM is free.
     assert_eq!(
-        block_on_spin(migrate_for_cpu_read(&object, backend.as_ref(), D::FromDevice, false)),
+        block_on_spin(migrate_for_cpu_read(
+            &object,
+            backend.as_ref(),
+            D::FromDevice,
+            false
+        )),
         Ok(true)
     );
     assert!(!object.is_vram() && !peer.current(generation));
@@ -892,7 +961,12 @@ fn smoke_xe_prime_begin_cpu_access_migrates_vram_for_cpu_reads() -> TestResult {
     drop(view);
     // Already in system memory: nothing to do.
     assert_eq!(
-        block_on_spin(migrate_for_cpu_read(&object, backend.as_ref(), D::Bidirectional, false)),
+        block_on_spin(migrate_for_cpu_read(
+            &object,
+            backend.as_ref(),
+            D::Bidirectional,
+            false
+        )),
         Ok(false)
     );
 
@@ -912,7 +986,12 @@ fn smoke_xe_prime_begin_cpu_access_migrates_vram_for_cpu_reads() -> TestResult {
     .unwrap();
     assert!(block_on_spin(pin.map()).is_ok() && pinned.externally_pinned());
     assert_eq!(
-        block_on_spin(migrate_for_cpu_read(&pinned, backend.as_ref(), D::FromDevice, false)),
+        block_on_spin(migrate_for_cpu_read(
+            &pinned,
+            backend.as_ref(),
+            D::FromDevice,
+            false
+        )),
         Err(FsError::Busy)
     );
     assert!(pinned.is_vram());
@@ -922,7 +1001,12 @@ fn smoke_xe_prime_begin_cpu_access_migrates_vram_for_cpu_reads() -> TestResult {
         .object(create_vram_bo(&file, &info, &user, BO, 2).unwrap())
         .unwrap();
     assert_eq!(
-        block_on_spin(migrate_for_cpu_read(&only, backend.as_ref(), D::FromDevice, false)),
+        block_on_spin(migrate_for_cpu_read(
+            &only,
+            backend.as_ref(),
+            D::FromDevice,
+            false
+        )),
         Err(FsError::InvalidData)
     );
     assert!(only.is_vram());
@@ -956,8 +1040,8 @@ kernel_test_in!(
 
 /// The address spaces the substitute VM owner freezes; the userspace one
 /// (`mapped_file::relocate_device_frames`) takes every process root.
-static MAPPED_SPACES: IrqSafeSpinLock<Vec<Arc<narf_memory::AddressSpace>>> =
-    IrqSafeSpinLock::new(Vec::new());
+static MAPPED_SPACES: SharedRegistryLock<Vec<Arc<narf_memory::AddressSpace>>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// `relocate_device_frames` over [`MAPPED_SPACES`].
 fn relocate_named_spaces(
@@ -1074,7 +1158,7 @@ fn smoke_xe_prime_mmapped_vram_export_migrates_with_its_mappings() -> TestResult
     }
     crate::intel_gpu_gem::cpu_mapping::published(view.lifetime.as_ref());
     assert_eq!(leaf_frame(&spaces[1], VA + 4096), Some(bar[1]));
-    let read = |object: &Arc<GemObject>, mapped_moves| {
+    let read = |object: &narf_lib::tcb_arena::TcbArc<GemObject>, mapped_moves| {
         block_on_spin(migrate_for_cpu_read(
             object,
             backend.as_ref(),
@@ -1094,8 +1178,7 @@ fn smoke_xe_prime_mmapped_vram_export_migrates_with_its_mappings() -> TestResult
     assert_eq!(read(&object, false), Err(FsError::Busy));
     assert!(object.is_vram() && in_place(&spaces));
 
-    let previous =
-        narf_filesystem::mmap_relocation::replace(Some(relocate_named_spaces));
+    let previous = narf_filesystem::mmap_relocation::replace(Some(relocate_named_spaces));
     *MAPPED_SPACES.lock() = spaces.to_vec();
     // A mapping handed out but not yet published would install the old
     // frames after the move.
@@ -1143,7 +1226,11 @@ fn smoke_xe_prime_mmapped_vram_export_migrates_with_its_mappings() -> TestResult
     for (i, byte) in first.iter_mut().enumerate() {
         // SAFETY: the object's live system frame, read without a reference.
         *byte = unsafe {
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(pages[0]).kernel_ptr::<u8>().add(i))
+            core::ptr::read_volatile(
+                narf_memory::PhysAddr::new(pages[0])
+                    .kernel_ptr::<u8>()
+                    .add(i),
+            )
         };
     }
     assert_eq!(first[..], pattern(31)[..8]);
@@ -1163,7 +1250,12 @@ fn smoke_xe_prime_mmapped_vram_export_migrates_with_its_mappings() -> TestResult
         .gem
         .mmap_backing(file.gem.mmap_offset(handle2).unwrap(), BO as usize)
         .unwrap();
-    assert!(map_frames(&spaces[0], VA2, &view2.frames, view2.memory_type));
+    assert!(map_frames(
+        &spaces[0],
+        VA2,
+        &view2.frames,
+        view2.memory_type
+    ));
     crate::intel_gpu_gem::cpu_mapping::published(view2.lifetime.as_ref());
     let host = attach_dynamic(
         second.clone(),
@@ -1248,7 +1340,10 @@ fn smoke_xe_prime_mmapped_dg2_export_with_flat_ccs_stays_in_vram() -> TestResult
     };
     assert_eq!(read(true), Err(FsError::Busy));
     assert!(object.is_vram());
-    assert_eq!(file.gem.mmap_backing(offset, 4096).unwrap().frames, view.frames);
+    assert_eq!(
+        file.gem.mmap_backing(offset, 4096).unwrap().frames,
+        view.frames
+    );
     drop(view);
     assert_eq!(read(true), Ok(true));
     assert!(!object.is_vram() && object.has_ccs_backup());

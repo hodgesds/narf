@@ -79,6 +79,7 @@ use alloc::vec::Vec;
 use core::num::NonZeroU32;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -254,7 +255,7 @@ struct OpsEntry {
     ops: Arc<dyn XfrmDevOps>,
 }
 
-static OPS: IrqSafeSpinLock<Vec<OpsEntry>> = IrqSafeSpinLock::new(Vec::new());
+static OPS: IrqSafeSpinLock<TcbVec<OpsEntry>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// `netdev->xfrmdev_ops = ops` for interface `name`. Call before
 /// advertising [`NETIF_F_HW_ESP`] ([`crate::iface::set_hw_features`]):

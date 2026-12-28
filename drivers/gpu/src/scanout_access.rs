@@ -8,7 +8,7 @@
 
 use alloc::{sync::Arc, vec::Vec};
 use core::ops::{Deref, DerefMut};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 #[derive(Default)]
 struct Epochs {
@@ -16,10 +16,10 @@ struct Epochs {
     retired: Vec<Arc<()>>,
 }
 
-struct Access(IrqSafeSpinLock<Epochs>);
+struct Access(SharedRegistryLock<Epochs>);
 impl Access {
     const fn new() -> Self {
-        Self(IrqSafeSpinLock::new(Epochs {
+        Self(SharedRegistryLock::new(Epochs {
             current: None,
             retired: Vec::new(),
         }))

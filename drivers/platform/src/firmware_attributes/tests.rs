@@ -58,7 +58,7 @@ fn norm(guid: &str) -> String {
 }
 
 fn text(s: &str) -> Value {
-    Value::String(String::from(s))
+    Value::String(narf_aml::SharedString::from(s))
 }
 
 impl FakeWmi {
@@ -343,7 +343,7 @@ fn tlmi_fixture(extra: &[&str], cfg: PwdCfg) -> Arc<FakeWmi> {
     fake.block(
         LENOVO_BIOS_PASSWORD_SETTINGS_GUID,
         0,
-        Value::Buffer(cfg.to_bytes()),
+        Value::Buffer(narf_aml::shared_bytes(&cfg.to_bytes())),
     );
     fake
 }
@@ -1115,7 +1115,7 @@ fn dell_fixture() -> Arc<FakeWmi> {
     let fake = FakeWmi::new(&DELL_ALL, int(0));
     let e = DELL_WMI_BIOS_ENUMERATION_ATTRIBUTE_GUID;
     let boot_mode = |name: &str| {
-        Value::Package(alloc::vec![
+        Value::Package(narf_aml::shared_vec_of([
             text(name),
             text("en_US"),
             text("Boot Mode"),
@@ -1127,15 +1127,19 @@ fn dell_fixture() -> Arc<FakeWmi> {
             int(2),
             text("UEFI"),
             text("Legacy"),
-        ])
+        ]))
     };
     fake.block(e, 0, boot_mode("BootMode"));
     fake.block(e, 1, boot_mode("BootMode"));
-    fake.block(e, 2, Value::Package(alloc::vec![text("Short")]));
+    fake.block(
+        e,
+        2,
+        Value::Package(narf_aml::shared_vec_of([text("Short")])),
+    );
     fake.block(
         DELL_WMI_BIOS_INTEGER_ATTRIBUTE_GUID,
         0,
-        Value::Package(alloc::vec![
+        Value::Package(narf_aml::shared_vec_of([
             text("AutoOnHr"),
             text("en_US"),
             text("Auto On Hour"),
@@ -1145,12 +1149,12 @@ fn dell_fixture() -> Arc<FakeWmi> {
             int(0),
             int(23),
             int(1),
-        ]),
+        ])),
     );
     fake.block(
         DELL_WMI_BIOS_STRING_ATTRIBUTE_GUID,
         0,
-        Value::Package(alloc::vec![
+        Value::Package(narf_aml::shared_vec_of([
             text("Asset"),
             text("en_US"),
             text("Asset Tag"),
@@ -1159,18 +1163,28 @@ fn dell_fixture() -> Arc<FakeWmi> {
             text(""),
             int(1),
             int(64),
-        ]),
+        ])),
     );
     let p = DELL_WMI_BIOS_PASSOBJ_ATTRIBUTE_GUID;
     fake.block(
         p,
         0,
-        Value::Package(alloc::vec![text("Admin"), int(0), int(4), int(32)]),
+        Value::Package(narf_aml::shared_vec_of([
+            text("Admin"),
+            int(0),
+            int(4),
+            int(32),
+        ])),
     );
     fake.block(
         p,
         1,
-        Value::Package(alloc::vec![text("System"), int(0), int(4), int(32)]),
+        Value::Package(narf_aml::shared_vec_of([
+            text("System"),
+            int(0),
+            int(4),
+            int(32),
+        ])),
     );
     fake
 }

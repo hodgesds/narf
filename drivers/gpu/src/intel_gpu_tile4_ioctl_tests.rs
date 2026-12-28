@@ -156,7 +156,7 @@ fn smoke_intel_tile4_source_literals_metadata_bounds_and_test_only() -> TestResu
     let mode = mode();
     let queue = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(SharedRegistryLock::new(Default::default()));
     let formats = intel_primary_formats_blob(&mode.lock(), INTEL_PRIMARY_FORMATS_BLOB).unwrap();
     assert_eq!(formats.len(), 104);
     assert_eq!(&formats[16..20], &3u32.to_le_bytes());
@@ -210,7 +210,7 @@ fn smoke_intel_tile4_joint_wm_primary_color_and_cursor_use_actual_fifo() -> Test
     let gamma = gamma_blob(&mode, false);
     let queue = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(SharedRegistryLock::new(Default::default()));
     request(&cpu, fb, 33, 33, NONBLOCK | EVENT, Some((ctm, gamma)));
     let complete = submit(&queue, &cpu, &events);
     let fence = cpu.exported.lock()[0].clone();
@@ -326,7 +326,7 @@ fn smoke_intel_tile4_projected_pageflip_x_and_linear_preserve_old_images() -> Te
     let old = weak(&mode, a);
     let queue = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(SharedRegistryLock::new(Default::default()));
     request(&cpu, a, 33, 33, NONBLOCK, None);
     let first = submit(&queue, &cpu, &events);
     let mut flip = [0; 24];
@@ -389,7 +389,7 @@ fn smoke_intel_tile4_prearm_and_partial_watermark_faults_retain_restore_owner() 
         };
         let queue = queue::Queue::new(mode.clone());
         let cpu = Cpu::new();
-        let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+        let events = Events::new(SharedRegistryLock::new(Default::default()));
         let p = MockPlatform::new();
         let mut worker = worker(&p);
         let original = wms(&p);
@@ -439,7 +439,7 @@ fn smoke_intel_tile4_cancel_master_handoff_and_repeated_reset_retire_dma_first()
     };
     let queue = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(SharedRegistryLock::new(Default::default()));
     let p = MockPlatform::new();
     let mut worker = worker(&p);
     let original = wms(&p);

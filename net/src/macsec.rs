@@ -33,6 +33,7 @@
 use alloc::{string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbArc, TcbVec};
 use zeroize::Zeroize;
 
 use crate::iface::DevUid;
@@ -781,8 +782,8 @@ pub(crate) fn rx_md_dst() -> Option<Sci> {
     Some(md_dst_slot().load(Ordering::Acquire)).filter(|s| *s != 0)
 }
 
-type Registry = Vec<(String, Arc<dyn MacsecOffload>)>;
-static OFFLOADS: IrqSafeSpinLock<Registry> = IrqSafeSpinLock::new(Vec::new());
+type Registry = TcbVec<(String, Arc<dyn MacsecOffload>)>;
+static OFFLOADS: IrqSafeSpinLock<Registry> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Install `ops` as interface `iface`'s MAC-level MACsec offload (Linux
 /// `netdev->macsec_ops`). `NETIF_F_HW_MACSEC` is the driver's feature bit:
@@ -831,7 +832,7 @@ pub(crate) fn netdev_unregister(gone: &crate::iface::NetIfaceSnapshot) {
 /// The live SecY of one MACsec device (Linux `struct macsec_secy *`
 /// inside `struct macsec_dev`). Equality is identity.
 #[derive(Clone)]
-pub struct SecYHandle(pub(crate) Arc<dev::MacsecDev>);
+pub struct SecYHandle(pub(crate) TcbArc<dev::MacsecDev>);
 impl SecYHandle {
     /// The MACsec device's ifindex in its network namespace
     /// (`secy->netdev->ifindex`).
@@ -840,7 +841,7 @@ impl SecYHandle {
     }
     /// The MACsec device's name.
     pub fn name(&self) -> String {
-        self.0.name.clone()
+        String::from(&self.0.name)
     }
     /// `netif_running(secy->netdev)`.
     pub fn netif_running(&self) -> bool {
@@ -862,7 +863,7 @@ impl SecYHandle {
 }
 impl PartialEq for SecYHandle {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        TcbArc::ptr_eq(&self.0, &other.0)
     }
 }
 impl Eq for SecYHandle {}

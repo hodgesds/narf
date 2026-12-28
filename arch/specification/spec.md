@@ -146,8 +146,30 @@ pub trait DomainPrimitive {
     /// performance-equivalent.
     unsafe fn set_rights(domain: u8, rights: Self::Rights);
 
+    /// FRAME-open scope: `frame` + FRAME_TCB + `target` reachable,
+    /// plus — on PKS — the protection key of the kernel stack the
+    /// caller is running on. Scope entry is routinely reached from
+    /// a third domain's stack (a USERSPACE_K syscall stack entering
+    /// KEYS, a driver task entering a module/BPF scope); a scope
+    /// that denied its own stack would fault on its first push.
+    /// This is the same stack-key invariant trap entry (union of
+    /// interrupted rights), syscall entry (stack-domain admission)
+    /// and `kernel_switch` (return PC stashed before neutralising)
+    /// maintain: live rights always allow the current stack's key.
     unsafe fn enter_domain(frame: u8, target: u8) -> Self::SavedState;
     unsafe fn exit_domain(saved: Self::SavedState);
+
+    /// FRAME-closed scope (#4011 S5): `target` read-write, the
+    /// FRAME_TCB key (15) read-only so the CPU can read the
+    /// IDT/GDT/TSS to deliver a trap, FRAME denied. `None` when
+    /// the backend cannot express closure (PCID, MTE).
+    unsafe fn enter_domain_only(target: u8) -> Option<Self::SavedState>;
+
+    /// IRQ-handler scope: FRAME + FRAME_TCB + `target` reachable,
+    /// every other domain denied. `None` when the backend has no
+    /// per-handler rights state (PCID, MTE); the handler then
+    /// runs with trap-entry rights.
+    unsafe fn enter_irq_scope(target: u8) -> Option<Self::SavedState>;
 }
 
 pub enum DomainBackend { Pks, Mte }
@@ -182,6 +204,16 @@ pub unsafe extern "C" fn aarch64::kernel_ctx::kernel_switch(
     out: *mut aarch64::kernel_ctx::KernelContext,
     incoming: *const aarch64::kernel_ctx::KernelContext,
 );
+/// A fresh context names its stack's protection key: on x86_64 the
+/// seeded rights are FRAME+TCB+stack-domain (neutral FRAME+TCB
+/// alone denies a domain-keyed stack and faults on the trampoline's
+/// first push); `None` is an ordinary FRAME stack. `kernel_switch`
+/// saves/restores the concrete PKRS verbatim, neutral included.
+/// aarch64 accepts the argument for parity; domain stacks refuse
+/// there, so fresh stacks are untagged.
+pub fn KernelContext::fresh(
+    stack_top: u64, entry: u64, arg: u64, stack_domain: Option<u8>,
+) -> Self;
 
 /// True only while the executing CPU owns a guarded kernel-user copy probe.
 /// Trap handlers use this to forbid reclaim parking until fixup/disarm.

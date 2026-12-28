@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
 // SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 // Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Retained child of prepared_8922a: retain its original owner alongside checked
@@ -52,6 +54,7 @@ impl CheckedPrepared {
         // SAFETY: retained same closed original checked owner; current N22O
         // surrounds every scalar, descriptor memory and RX credit operation.
         let native = unsafe { checked::Native::new(region, &self.authority) }
+            .with_device(&self.device)
             .cancel_with(cancel)
             .qualify_scope(crate::rtw89::be_qualification::Grant::Packet(grant, radio));
         let mut port = ControlPort {
@@ -299,8 +302,9 @@ impl CheckedPrepared {
         // SAFETY: retained original one-shot owner; same live function/BAR,
         // completed NORMAL+BBMCU0 download, all mappings still owned and no
         // ordinary producer/IRQ. The passed region is re-bound below.
-        let mut guard =
-            unsafe { checked::Native::new(region, &self.authority) }.cancel_with(cancel);
+        let mut guard = unsafe { checked::Native::new(region, &self.authority) }
+            .with_device(&self.device)
+            .cancel_with(cancel);
         self.dma
             .dma_current(&mut guard)
             .map_err(|_| sys::Error::DmaState)?;
@@ -332,8 +336,9 @@ impl CheckedPrepared {
         }
         // SAFETY: sole original retained DMA owner, live original capability
         // and mapping, no producer/IRQ; checked DMA entry binds the same BAR.
-        let mut dma_io =
-            unsafe { checked::Native::new(region, &self.authority) }.cancel_with(cancel);
+        let mut dma_io = unsafe { checked::Native::new(region, &self.authority) }
+            .with_device(&self.device)
+            .cancel_with(cancel);
         let result = (|| {
             self.dma
                 .stop_for_trx(&mut dma_io)
@@ -372,7 +377,9 @@ impl CheckedPrepared {
         }
         // SAFETY: exact retained native stages above, all original mappings
         // owned once, no competing RX/IRQ/producer/reset; DMA rebinds the BAR.
-        let mut io = unsafe { checked::Native::new(region, &self.authority) }.cancel_with(cancel);
+        let mut io = unsafe { checked::Native::new(region, &self.authority) }
+            .with_device(&self.device)
+            .cancel_with(cancel);
         let result = io.receive_firmware(&mut self.dma, budget);
         if result.is_err() {
             self.cold.poison(cold::Error::Terminal);
@@ -395,7 +402,9 @@ impl CheckedPrepared {
         }
         // SAFETY: same retained complete native stages, every original DMA
         // mapping stays owned, exclusive mailbox and no IRQ/reset/producer.
-        let native = unsafe { checked::Native::new(region, &self.authority) }.cancel_with(cancel);
+        let native = unsafe { checked::Native::new(region, &self.authority) }
+            .with_device(&self.device)
+            .cancel_with(cancel);
         let mut port = MailboxPort {
             owner: &mut self.dma,
             io: native,
@@ -539,7 +548,9 @@ impl CheckedPrepared {
         }
         // SAFETY: actual retained complete closed stages/PHY receipt above,
         // exclusive original mappings and no reset/IRQ/other producer.
-        let native = unsafe { checked::Native::new(region, &self.authority) }.cancel_with(cancel);
+        let native = unsafe { checked::Native::new(region, &self.authority) }
+            .with_device(&self.device)
+            .cancel_with(cancel);
         let native = if let Some(grant) = grant {
             native.qualify_scope(grant)
         } else {
@@ -617,7 +628,9 @@ impl CheckedPrepared {
         }
         // SAFETY: same retained stages/original mappings as send_h2c, no
         // competing producer; pending identity is owned inside self.control.
-        let native = unsafe { checked::Native::new(region, &self.authority) }.cancel_with(cancel);
+        let native = unsafe { checked::Native::new(region, &self.authority) }
+            .with_device(&self.device)
+            .cancel_with(cancel);
         let native = if let Some(grant) = grant {
             native.qualify_scope(grant)
         } else {
@@ -677,7 +690,9 @@ impl CheckedPrepared {
         }
         // SAFETY: original complete native closed stages/PHY receipt, all DMA
         // owned, exclusive scheduler operation and no competing producer.
-        let native = unsafe { checked::Native::new(region, &self.authority) }.cancel_with(cancel);
+        let native = unsafe { checked::Native::new(region, &self.authority) }
+            .with_device(&self.device)
+            .cancel_with(cancel);
         let native = if let Some(grant) = grant {
             native.qualify_scope(grant)
         } else {
@@ -708,13 +723,11 @@ impl crate::rtw89::be_control::Interface for ControlPort<'_, '_> {
         self.owner.dma_current(&mut self.io).map_err(control_error)
     }
     fn submit(&mut self, bytes: &[u8]) -> Result<(), crate::rtw89::power::Error> {
-        let mut packet = narf_io::alloc_coherent_masked(
-            bytes.len(),
-            narf_lib::id::DomainId::DRIVER_0,
-            crate::rtw89::tx_8922a::BUFFER_DMA_MASK,
-        )
-        .map_err(|_| crate::rtw89::power::Error::Access)?;
-        packet.as_mut_slice().copy_from_slice(bytes); // fresh unpublished owned allocation
+        let mut packet = self
+            .io
+            .allocate_dma(bytes.len(), crate::rtw89::tx_8922a::BUFFER_DMA_MASK)
+            .map_err(|_| crate::rtw89::power::Error::Access)?;
+        packet.as_mut_slice()[..bytes.len()].copy_from_slice(bytes); // fresh unpublished owned allocation
         self.io
             .submit_command(self.owner, packet)
             .map(|_| ())

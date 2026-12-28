@@ -246,7 +246,7 @@ impl XdpSocket {
         let (tx_prod, tx_cons) = channel::<u64, XDP_RING_N>();
         let (comp_prod, comp_cons) = channel::<u64, XDP_RING_N>();
         let alloc_ring_page = || {
-            let mut page = narf_io::alloc_coherent(4096, DomainId::USERSPACE_K).ok()?;
+            let mut page = narf_io::alloc_staging(4096, DomainId::USERSPACE_K).ok()?;
             page.as_mut_slice().fill(0);
             Some(page)
         };
@@ -397,7 +397,7 @@ impl XdpSocket {
             XDP_UMEM_PGOFF_COMPLETION_RING => self.comp_page.as_ref()?,
             _ => return None,
         };
-        Some(buf.dma_addr().raw())
+        Some(buf.phys_addr().raw())
     }
 
     /// Snapshot `struct xdp_statistics` counters.

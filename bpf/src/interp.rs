@@ -236,6 +236,15 @@ pub enum Trap {
     /// live object disagreed, or a typed-load site was reached outside a typed
     /// run — either way the load names no field and must not read anything.
     BadTypedField { at: u32, offset: u32, len: usize },
+    /// Native code took a non-probe data fault inside its body and the
+    /// exception table's whole-body abort range stopped it at the fault
+    /// epilogue — the BPF domain fence refusing a wild access is the
+    /// designed case. Only the JIT path raises this: the interpreter
+    /// bounds-checks every access and traps with the specific reason, so
+    /// reaching it means the verifier or the JIT lowering was wrong and
+    /// the hardware fence caught what software isolation missed. The
+    /// program is stopped, never resumed.
+    DomainFault { at: u32 },
 }
 
 /// How a program run ended.

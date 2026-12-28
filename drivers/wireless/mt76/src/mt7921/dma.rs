@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! MT7921 WFDMA0 ring allocation + descriptor programming — Stage-4.
 //!
@@ -247,7 +248,17 @@ pub fn mt7925_rx_ring_regs(q_idx: u8) -> Result<RingRegs, DmaError> {
 
 /// One DMA ring's bookkeeping. The ring's descriptor memory and
 /// per-entry buffer pool are owned here; dropping `Ring` frees them.
+fn allocate_dma(
+    dma: &crate::platform::dma::DmaDevice,
+    len: usize,
+    domain: crate::platform::dma::DomainId,
+) -> Result<DmaBuffer, DmaError> {
+    crate::platform::dma::alloc_coherent_for(dma, len, domain, u64::MAX)
+        .map_err(|_| DmaError::BufferAllocFailed)
+}
+
 pub struct Ring {
+    pub(crate) dma: crate::platform::dma::DmaDevice,
     /// Queue id (per the chip's TXQ/RXQ enumeration).
     q_idx: u8,
     /// Number of entries actually programmed.
@@ -357,9 +368,8 @@ impl Ring {
             // we push a 0-len placeholder allocation. This costs one
             // page per ring slot — at the bring-up baseline (16
             // entries) that's 64 KiB across all rings, acceptable.
-            let placeholder =
-                crate::platform::dma::alloc_coherent(64, crate::platform::dma::DomainId::DRIVER_0)
-                    .expect("dma placeholder alloc");
+            let placeholder = allocate_dma(&self.dma, 64, crate::platform::dma::DomainId::DRIVER_0)
+                .expect("dma placeholder alloc");
             self.buffers.push(placeholder);
         }
         // Swap-in: dropping the old buffer frees its page via Drop.
@@ -377,8 +387,7 @@ impl Ring {
         }
         // Swap with a placeholder so the Vec retains its slots.
         let placeholder =
-            crate::platform::dma::alloc_coherent(64, crate::platform::dma::DomainId::DRIVER_0)
-                .ok()?;
+            allocate_dma(&self.dma, 64, crate::platform::dma::DomainId::DRIVER_0).ok()?;
         let old = core::mem::replace(&mut self.buffers[slot], placeholder);
         Some(old)
     }
@@ -389,17 +398,23 @@ impl Ring {
 /// Allocate a TX ring's descriptor memory. TX rings start with an
 /// empty buffer pool (the per-frame DmaBuffer is allocated at submit
 /// time, not at ring init).
-pub fn alloc_tx_ring(q_idx: u8, depth: usize) -> Result<Ring, DmaError> {
+pub fn alloc_tx_ring(
+    dma: &crate::platform::dma::DmaDevice,
+    q_idx: u8,
+    depth: usize,
+) -> Result<Ring, DmaError> {
     if depth == 0 || depth > MT7921_BASELINE_RING_DEPTH {
         return Err(DmaError::DepthExceedsPage);
     }
-    let desc_mem = crate::platform::dma::alloc_coherent(
+    let desc_mem = allocate_dma(
+        dma,
         depth * MT76_DESC_SIZE,
         crate::platform::dma::DomainId::DRIVER_0,
     )
     .map_err(|_| DmaError::BufferAllocFailed)?;
 
     Ok(Ring {
+        dma: dma.clone(),
         q_idx,
         depth,
         desc_mem,
@@ -414,11 +429,17 @@ pub fn alloc_tx_ring(q_idx: u8, depth: usize) -> Result<Ring, DmaError> {
 /// point at those buffers. The `buf_len` cap on each per-entry buffer
 /// matches Linux's `MT_RX_BUF_SIZE` (1664) but we round up to 4 KiB to
 /// match the DmaBuffer allocator's page granularity.
-pub fn alloc_rx_ring(q_idx: u8, depth: usize, buf_len: usize) -> Result<Ring, DmaError> {
+pub fn alloc_rx_ring(
+    dma: &crate::platform::dma::DmaDevice,
+    q_idx: u8,
+    depth: usize,
+    buf_len: usize,
+) -> Result<Ring, DmaError> {
     if depth == 0 || depth > MT7921_BASELINE_RING_DEPTH {
         return Err(DmaError::DepthExceedsPage);
     }
-    let desc_mem = crate::platform::dma::alloc_coherent(
+    let desc_mem = allocate_dma(
+        dma,
         depth * MT76_DESC_SIZE,
         crate::platform::dma::DomainId::DRIVER_0,
     )
@@ -426,13 +447,13 @@ pub fn alloc_rx_ring(q_idx: u8, depth: usize, buf_len: usize) -> Result<Ring, Dm
 
     let mut buffers = Vec::with_capacity(depth);
     for _ in 0..depth {
-        let buf =
-            crate::platform::dma::alloc_coherent(buf_len, crate::platform::dma::DomainId::DRIVER_0)
-                .map_err(|_| DmaError::BufferAllocFailed)?;
+        let buf = allocate_dma(dma, buf_len, crate::platform::dma::DomainId::DRIVER_0)
+            .map_err(|_| DmaError::BufferAllocFailed)?;
         buffers.push(buf);
     }
 
     let mut ring = Ring {
+        dma: dma.clone(),
         q_idx,
         depth,
         desc_mem,
@@ -684,16 +705,16 @@ pub const RX_BUF_LEN: usize = 1664;
 /// MCU + RX-data + RX-mcu-event = 9 rings total, ≤16 entries each).
 /// This is the default shape; `allocate_ring_set_for_chip` dispatches
 /// per chip.
-pub fn allocate_ring_set() -> Result<RingSet, DmaError> {
+pub fn allocate_ring_set(dma: &crate::platform::dma::DmaDevice) -> Result<RingSet, DmaError> {
     // 5 TX data rings (AC_VO/VI/BE/BK + BMC).
     let mut tx_data = Vec::with_capacity(MT7921_TX_RING_COUNT);
     for q in 0..MT7921_TX_RING_COUNT as u8 {
-        tx_data.push(alloc_tx_ring(q, MT7921_BASELINE_RING_DEPTH)?);
+        tx_data.push(alloc_tx_ring(dma, q, MT7921_BASELINE_RING_DEPTH)?);
     }
-    let tx_fwdl = alloc_tx_ring(16, MT7921_BASELINE_RING_DEPTH)?;
-    let tx_mcu = alloc_tx_ring(17, MT7921_BASELINE_RING_DEPTH)?;
-    let rx_data = alloc_rx_ring(0, MT7921_BASELINE_RING_DEPTH, RX_BUF_LEN)?;
-    let rx_mcu_evt = alloc_rx_ring(1, MT7921_BASELINE_RING_DEPTH, RX_BUF_LEN)?;
+    let tx_fwdl = alloc_tx_ring(dma, 16, MT7921_BASELINE_RING_DEPTH)?;
+    let tx_mcu = alloc_tx_ring(dma, 17, MT7921_BASELINE_RING_DEPTH)?;
+    let rx_data = alloc_rx_ring(dma, 0, MT7921_BASELINE_RING_DEPTH, RX_BUF_LEN)?;
+    let rx_mcu_evt = alloc_rx_ring(dma, 1, MT7921_BASELINE_RING_DEPTH, RX_BUF_LEN)?;
 
     Ok(RingSet {
         tx_data,
@@ -713,24 +734,41 @@ pub fn allocate_ring_set() -> Result<RingSet, DmaError> {
 /// the single-page `DmaBuffer` cap is chip-independent, and the
 /// Linux depths (`LINUX_MT7925_*_RING_SIZE`) land when the
 /// multi-page DMA allocator does.
-pub fn allocate_ring_set_for_chip(did: u16) -> Result<RingSet, DmaError> {
+pub fn allocate_ring_set_for_chip(
+    dma: &crate::platform::dma::DmaDevice,
+    did: u16,
+) -> Result<RingSet, DmaError> {
     if is_mt7925_did(did) {
-        return allocate_mt7925_ring_set();
+        return allocate_mt7925_ring_set(dma);
     }
-    allocate_ring_set()
+    allocate_ring_set(dma)
 }
 
 /// Allocate the MT7925 5-ring set: TX data BAND0 (q0), TX MCU (q15),
 /// TX FWDL (q16), RX data BAND0 (q2), RX MCU_WM (q0) — upstream
 /// `mt7925_dma_layout` (`mt7925/pci.c:710-742`). No BAND1 data ring,
 /// no TX-done ring.
-fn allocate_mt7925_ring_set() -> Result<RingSet, DmaError> {
+fn allocate_mt7925_ring_set(dma: &crate::platform::dma::DmaDevice) -> Result<RingSet, DmaError> {
     let mut tx_data = Vec::with_capacity(MT7925_TX_DATA_RING_COUNT);
-    tx_data.push(alloc_tx_ring(MT7925_TXQ_BAND0, MT7921_BASELINE_RING_DEPTH)?);
-    let tx_fwdl = alloc_tx_ring(MT7925_TXQ_FWDL, MT7921_BASELINE_RING_DEPTH)?;
-    let tx_mcu = alloc_tx_ring(MT7925_TXQ_MCU_WM, MT7921_BASELINE_RING_DEPTH)?;
-    let rx_data = alloc_rx_ring(MT7925_RXQ_BAND0, MT7921_BASELINE_RING_DEPTH, RX_BUF_LEN)?;
-    let rx_mcu_evt = alloc_rx_ring(MT7925_RXQ_MCU_WM, MT7921_BASELINE_RING_DEPTH, RX_BUF_LEN)?;
+    tx_data.push(alloc_tx_ring(
+        dma,
+        MT7925_TXQ_BAND0,
+        MT7921_BASELINE_RING_DEPTH,
+    )?);
+    let tx_fwdl = alloc_tx_ring(dma, MT7925_TXQ_FWDL, MT7921_BASELINE_RING_DEPTH)?;
+    let tx_mcu = alloc_tx_ring(dma, MT7925_TXQ_MCU_WM, MT7921_BASELINE_RING_DEPTH)?;
+    let rx_data = alloc_rx_ring(
+        dma,
+        MT7925_RXQ_BAND0,
+        MT7921_BASELINE_RING_DEPTH,
+        RX_BUF_LEN,
+    )?;
+    let rx_mcu_evt = alloc_rx_ring(
+        dma,
+        MT7925_RXQ_MCU_WM,
+        MT7921_BASELINE_RING_DEPTH,
+        RX_BUF_LEN,
+    )?;
 
     Ok(RingSet {
         tx_data,

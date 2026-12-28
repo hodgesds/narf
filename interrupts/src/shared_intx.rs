@@ -29,7 +29,6 @@
 //! — refuses ([`Error::Busy`]).
 
 use crate::dispatch::{self, IrqStatus, SyncHandler};
-use alloc::vec::Vec;
 use narf_lib::sync::IrqSafeSpinLock;
 
 /// Why a shared line could not be had.
@@ -71,7 +70,19 @@ pub struct Trigger {
     pub active_low: bool,
 }
 
-#[derive(Debug)]
+/// Descriptors the registry holds: wired lines are bounded by
+/// IOAPIC pins / GIC SPIs, and 128 covers multi-IOAPIC machines.
+/// Fixed storage, never a heap buffer: the first driver to join a
+/// line may run in its protection domain, and a registry buffer
+/// grown there would sit in that domain's keyed slab for every
+/// later FRAME / foreign-domain lookup to fault on (the
+/// shared-allocation sweep). Overflow refuses by name
+/// ([`Error::NoVector`]) instead of allocating.
+pub const MAX_SHARED_LINES: usize = 128;
+/// Actions one line chains: every sharer of the wired line.
+pub const MAX_ACTIONS_PER_LINE: usize = 32;
+
+#[derive(Clone, Copy, Debug)]
 struct Desc {
     /// IOAPIC GSI or GIC SPI INTID.
     source: u32,
@@ -82,10 +93,100 @@ struct Desc {
     /// Live [`SharedLine`] references.
     users: u32,
     /// Requested actions (`desc->action` chain), by name and cookie.
-    actions: Vec<(&'static str, u64)>,
+    actions: [Option<(&'static str, u64)>; MAX_ACTIONS_PER_LINE],
+    actions_len: usize,
 }
 
-static DESCS: IrqSafeSpinLock<Vec<Desc>> = IrqSafeSpinLock::new(Vec::new());
+impl Desc {
+    fn new(source: u32, vector: u8, trigger: Trigger, exclusive: bool) -> Self {
+        Self {
+            source,
+            vector,
+            trigger,
+            exclusive,
+            users: 1,
+            actions: [None; MAX_ACTIONS_PER_LINE],
+            actions_len: 0,
+        }
+    }
+    /// `false` when the chain is full; nothing is recorded then.
+    fn push_action(&mut self, name: &'static str, cookie: u64) -> bool {
+        if self.actions_len >= MAX_ACTIONS_PER_LINE {
+            return false;
+        }
+        self.actions[self.actions_len] = Some((name, cookie));
+        self.actions_len += 1;
+        true
+    }
+    fn retain_actions(&mut self, mut keep: impl FnMut(&'static str, u64) -> bool) {
+        let mut write = 0;
+        for read in 0..self.actions_len {
+            let action = self.actions[read].expect("actions below len are present");
+            if keep(action.0, action.1) {
+                self.actions[write] = Some(action);
+                write += 1;
+            }
+        }
+        for slot in &mut self.actions[write..self.actions_len] {
+            *slot = None;
+        }
+        self.actions_len = write;
+    }
+}
+
+/// The descriptor registry: fixed slots, compacted on removal.
+struct DescTable {
+    descs: [Option<Desc>; MAX_SHARED_LINES],
+    len: usize,
+}
+
+impl DescTable {
+    const fn new() -> Self {
+        Self {
+            descs: [None; MAX_SHARED_LINES],
+            len: 0,
+        }
+    }
+    fn iter(&self) -> impl Iterator<Item = &Desc> + '_ {
+        self.descs[..self.len].iter().filter_map(Option::as_ref)
+    }
+    fn iter_mut(&mut self) -> impl Iterator<Item = &mut Desc> + '_ {
+        self.descs[..self.len].iter_mut().filter_map(Option::as_mut)
+    }
+    /// `false` when full; the descriptor is not recorded then.
+    fn push(&mut self, desc: Desc) -> bool {
+        if self.len >= MAX_SHARED_LINES {
+            return false;
+        }
+        self.descs[self.len] = Some(desc);
+        self.len += 1;
+        true
+    }
+    fn retain(&mut self, mut keep: impl FnMut(&Desc) -> bool) {
+        let mut write = 0;
+        for read in 0..self.len {
+            let desc = self.descs[read].expect("descriptors below len are present");
+            if keep(&desc) {
+                self.descs[write] = Some(desc);
+                write += 1;
+            }
+        }
+        for slot in &mut self.descs[write..self.len] {
+            *slot = None;
+        }
+        self.len = write;
+    }
+    fn swap_remove(&mut self, index: usize) -> Desc {
+        let removed = self.descs[index].take().expect("descriptor present");
+        self.len -= 1;
+        if index != self.len {
+            self.descs[index] = self.descs[self.len].take();
+        }
+        removed
+    }
+}
+
+static DESCS: IrqSafeSpinLock<DescTable> = IrqSafeSpinLock::new(DescTable::new());
 
 /// Mark `source` as exclusively owned (a [`crate::oneshot::Line`]); `Err`
 /// when a shared user already holds it.
@@ -94,17 +195,17 @@ pub(crate) fn claim_exclusive(source: u32, vector: u8) -> Result<(), Error> {
     if d.iter().any(|x| x.source == source) {
         return Err(Error::Busy);
     }
-    d.push(Desc {
+    if !d.push(Desc::new(
         source,
         vector,
-        trigger: Trigger {
+        Trigger {
             level: true,
             active_low: true,
         },
-        exclusive: true,
-        users: 1,
-        actions: Vec::new(),
-    });
+        true,
+    )) {
+        return Err(Error::NoVector);
+    }
     Ok(())
 }
 
@@ -177,16 +278,11 @@ impl SharedLine {
         }))
     }
 
-    fn publish(source: u32, vector: u8, trigger: Trigger) -> Self {
-        DESCS.lock().push(Desc {
-            source,
-            vector,
-            trigger,
-            exclusive: false,
-            users: 1,
-            actions: Vec::new(),
-        });
-        Self { source, vector }
+    fn publish(source: u32, vector: u8, trigger: Trigger) -> Option<Self> {
+        DESCS
+            .lock()
+            .push(Desc::new(source, vector, trigger, false))
+            .then_some(Self { source, vector })
     }
 
     /// The descriptor of IOAPIC `gsi` with the firmware's `trigger`: the
@@ -227,7 +323,13 @@ impl SharedLine {
                 let _ = crate::vector::free(vector);
                 return Err(Error::Route);
             }
-            Ok(Self::publish(gsi, vector, trigger))
+            match Self::publish(gsi, vector, trigger) {
+                Some(line) => Ok(line),
+                None => {
+                    let _ = crate::vector::free(vector);
+                    Err(Error::NoVector)
+                }
+            }
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
@@ -266,7 +368,13 @@ impl SharedLine {
                 let _ = crate::vector::free(vector);
                 return Err(Error::Route);
             }
-            Ok(Self::publish(intid, vector, trigger))
+            match Self::publish(intid, vector, trigger) {
+                Some(line) => Ok(line),
+                None => {
+                    let _ = crate::vector::free(vector);
+                    Err(Error::NoVector)
+                }
+            }
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -291,7 +399,7 @@ impl SharedLine {
             .lock()
             .iter()
             .find(|x| x.source == self.source)
-            .map_or(0, |d| d.actions.len())
+            .map_or(0, |d| d.actions_len)
     }
 
     /// `request_irq(irq, handler, IRQF_SHARED, name, dev_id)`: `handler`
@@ -311,8 +419,10 @@ impl SharedLine {
                 .iter_mut()
                 .find(|x| x.source == self.source)
                 .ok_or(Error::Route)?;
-            desc.actions.push((name, cookie));
-            desc.actions.len() == 1
+            if !desc.push_action(name, cookie) {
+                return Err(Error::Busy);
+            }
+            desc.actions_len == 1
         };
         dispatch::install_handler_named(self.vector, name, cookie, handler);
         if first {
@@ -338,7 +448,9 @@ impl SharedLine {
             .iter_mut()
             .find(|x| x.source == self.source)
             .ok_or(Error::Route)?;
-        desc.actions.push((name, cookie));
+        if !desc.push_action(name, cookie) {
+            return Err(Error::Busy);
+        }
         drop(d);
         dispatch::install_handler_named(self.vector, name, cookie, handler);
         Ok(())
@@ -367,12 +479,12 @@ impl SharedLine {
                 .iter_mut()
                 .find(|x| x.source == self.source)
                 .ok_or(Error::NotRequested)?;
-            let before = desc.actions.len();
-            desc.actions.retain(|&(n, c)| !(n == name && c == cookie));
-            if desc.actions.len() == before {
+            let before = desc.actions_len;
+            desc.retain_actions(|n, c| !(n == name && c == cookie));
+            if desc.actions_len == before {
                 return Err(Error::NotRequested);
             }
-            desc.actions.is_empty()
+            desc.actions_len == 0
         };
         if last {
             hw_mask(self.source, true);
@@ -395,14 +507,19 @@ impl Drop for SharedLine {
             else {
                 return;
             };
-            d[i].users -= 1;
-            if d[i].users != 0 {
+            let desc = d.descs[i].as_mut().expect("descriptor present");
+            desc.users -= 1;
+            if desc.users != 0 {
                 return;
             }
-            d.swap_remove(i).actions
+            let removed = d.swap_remove(i);
+            let mut leftover = [None; MAX_ACTIONS_PER_LINE];
+            leftover[..removed.actions_len]
+                .copy_from_slice(&removed.actions[..removed.actions_len]);
+            leftover
         };
         hw_mask(self.source, true);
-        for (name, cookie) in leftover {
+        for (name, cookie) in leftover.into_iter().flatten() {
             dispatch::remove_handler(self.vector, name, cookie);
         }
         dispatch::synchronize_irq(self.vector);

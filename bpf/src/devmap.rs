@@ -31,7 +31,7 @@ pub struct DevMap {
     /// and [`DevUid::raw`] of the device in the high one, so that both change at once.
     /// 0 is an empty slot. One without a device was not written through `bpf(2)`: a
     /// redirect looks its number up in the namespace of the receiving device.
-    slots: Vec<AtomicU64>,
+    slots: crate::storage::KeyedVec<AtomicU64>,
 }
 
 impl DevMap {
@@ -42,9 +42,7 @@ impl DevMap {
     /// [`MapError::NoMemory`] if the heap cannot satisfy it.
     pub fn new(attr: MapAttr) -> Result<Arc<Self>, MapError> {
         let n = attr.max_entries as usize;
-        let mut slots = Vec::new();
-        slots.try_reserve_exact(n).map_err(|_| MapError::NoMemory)?;
-        slots.resize_with(n, || AtomicU64::new(0));
+        let slots = crate::storage::KeyedVec::<AtomicU64>::zeroed(n)?;
         ensure_notifier();
         let map = Arc::new(Self { attr, slots });
         let mut maps = DEV_MAPS.lock();
@@ -93,16 +91,23 @@ impl DevMap {
     ) -> Result<(), MapError> {
         let (slot, ifindex) = self.check_update(key, value, flags)?;
         if ifindex == 0 {
+            let _storage = crate::storage::enter_storage();
             slot.store(0, Ordering::Release);
             return Ok(());
         }
         // No device changes its namespace between the lookup and the store.
+        // Device resolution runs outside the storage scope (it touches
+        // net state); only the slot store is mediated.
         let _rtnl = narf_net::rtnl::rtnl_lock();
         let dev = iface::by_index_in(net_ns_id, ifindex).ok_or(MapError::Invalid)?;
         let entry = (u64::from(dev.uid.raw()) << 32) | u64::from(ifindex);
-        slot.store(entry, Ordering::Release);
+        {
+            let _storage = crate::storage::enter_storage();
+            slot.store(entry, Ordering::Release);
+        }
         // One that ended meanwhile may have been notified before the store.
         if iface::lookup_uid(dev.uid).is_none() {
+            let _storage = crate::storage::enter_storage();
             forget(slot, entry);
         }
         Ok(())
@@ -112,7 +117,10 @@ impl DevMap {
     /// [`iface::lookup_port`] takes it, `None` for an empty slot.
     #[must_use]
     pub fn port(&self, key: u32) -> Option<u32> {
-        let entry = self.slots.get(key as usize)?.load(Ordering::Acquire);
+        let entry = {
+            let _storage = crate::storage::enter_storage();
+            self.slots.get(key as usize)?.load(Ordering::Acquire)
+        };
         match (DevUid::from_raw((entry >> 32) as u32), entry as u32) {
             (DevUid::NONE, 0) => None,
             // A number is at most `INT_MAX`; above it no device has one.
@@ -136,7 +144,8 @@ fn dev_map_notification(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
             maps.iter().filter_map(Weak::upgrade).collect()
         };
         for map in maps {
-            for slot in &map.slots {
+            let _storage = crate::storage::enter_storage();
+            for slot in map.slots.iter() {
                 let entry = slot.load(Ordering::Acquire);
                 if (entry >> 32) as u32 == info.dev.uid.raw() {
                     forget(slot, entry);
@@ -175,6 +184,7 @@ impl BpfMapOps for DevMap {
             return Err(MapError::Invalid);
         }
         let slot = self.slot(key)?.ok_or(MapError::NotFound)?;
+        let _storage = crate::storage::enter_storage();
         match slot.load(Ordering::Acquire) as u32 {
             0 => Err(MapError::NotFound),
             number => {
@@ -187,6 +197,7 @@ impl BpfMapOps for DevMap {
     /// A number without its device ([`DevMap::update_dev`] has the namespace).
     fn update(&self, key: &[u8], value: &[u8], flags: u64) -> Result<(), MapError> {
         let (slot, number) = self.check_update(key, value, flags)?;
+        let _storage = crate::storage::enter_storage();
         slot.store(u64::from(number), Ordering::Release);
         Ok(())
     }
@@ -194,6 +205,7 @@ impl BpfMapOps for DevMap {
     /// `dev_map_delete_elem`: nothing for an empty slot.
     fn delete(&self, key: &[u8]) -> Result<(), MapError> {
         let slot = self.slot(key)?.ok_or(MapError::Invalid)?;
+        let _storage = crate::storage::enter_storage();
         slot.store(0, Ordering::Release);
         Ok(())
     }

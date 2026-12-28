@@ -473,6 +473,12 @@ impl FileOps for UbifsNode {
         Ok(None)
     }
 
+    /// Explicit FRAME declaration: filesystem metadata/page cache are shared FRAME state; fscrypt nests KEYS itself. Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -652,6 +658,12 @@ impl DirOps for UbifsNode {
         Some(self)
     }
 
+    /// Explicit FRAME declaration: filesystem metadata/page cache are shared FRAME state; fscrypt nests KEYS itself. Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,

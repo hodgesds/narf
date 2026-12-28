@@ -652,12 +652,12 @@ pub enum Change {
 pub type ChangeHook = fn(&Arc<ScsiDevice>, Change);
 
 struct Registry {
-    devices: Vec<Arc<ScsiDevice>>,
+    devices: narf_lib::tcb_arena::TcbVec<Arc<ScsiDevice>>,
     hook: Option<ChangeHook>,
 }
 
 static REGISTRY: IrqSafeSpinLock<Registry> = IrqSafeSpinLock::new(Registry {
-    devices: Vec::new(),
+    devices: narf_lib::tcb_arena::TcbVec::new(),
     hook: None,
 });
 
@@ -713,7 +713,7 @@ pub fn of_disk(name: &str) -> Option<Arc<ScsiDevice>> {
 
 /// Every registered logical unit.
 pub fn devices() -> Vec<Arc<ScsiDevice>> {
-    REGISTRY.lock().devices.clone()
+    REGISTRY.lock().devices.iter().cloned().collect()
 }
 
 /// Have `hook` told of every device: of those there are now, and of each that
@@ -722,7 +722,7 @@ pub fn set_change_hook(hook: ChangeHook) {
     let present = {
         let mut registry = REGISTRY.lock();
         registry.hook = Some(hook);
-        registry.devices.clone()
+        registry.devices.iter().cloned().collect::<Vec<_>>()
     };
     for device in &present {
         hook(device, Change::Added);

@@ -5,7 +5,6 @@
 #[allow(unused_imports)]
 use super::*;
 
-
 #[inline]
 fn fail(errno: i64) -> SyscallReturn {
     SyscallReturn::ok((-errno) as u64)

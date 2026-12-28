@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
 // SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 // Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Current-capability byte configuration/PHY adapter for the retained owner.
@@ -45,6 +47,14 @@ impl Native<'_> {
     }
 }
 impl Interface for Native<'_> {
+    fn dma_device(&self) -> Result<narf_io::DmaDevice, Error> {
+        crate::rtw88::pci_park::invoke(self.authority, || {
+            narf_bus::dma::configure_masked(self.device, (1u64 << 36) - 1)
+                .map_err(|_| Error::Access)
+        })
+        .map_err(|_| Error::Access)?
+    }
+
     async fn config_read8(&mut self, address: u16) -> Result<u8, Error> {
         let result = self.config(address, |pointer| {
             // SAFETY: exact byte inside the mapped same-function ECAM window;

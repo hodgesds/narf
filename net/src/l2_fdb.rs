@@ -14,7 +14,7 @@
 
 extern crate alloc;
 
-use alloc::collections::BTreeMap;
+use crate::tcb_map::TcbMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -57,7 +57,7 @@ pub(crate) struct FdbEntry<D> {
 
 #[derive(Debug)]
 struct Table<D> {
-    entries: BTreeMap<[u8; 6], FdbEntry<D>>,
+    entries: TcbMap<[u8; 6], FdbEntry<D>>,
     /// Entries that are not static (`br->fdb_n_learned`).
     learned: usize,
 }
@@ -86,7 +86,7 @@ impl<D: Copy> Fdb<D> {
         TABLES.fetch_add(1, Ordering::Relaxed);
         Self {
             table: IrqSafeSpinLock::new(Table {
-                entries: BTreeMap::new(),
+                entries: TcbMap::new(),
                 learned: 0,
             }),
         }

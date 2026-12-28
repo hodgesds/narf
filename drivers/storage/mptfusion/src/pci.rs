@@ -22,7 +22,7 @@ use narf_bus::pci::cmd;
 use narf_bus::{BarKind, BusAddr, BusDevice, BusDeviceCap, MmioRegion, PcieAddr, ProbeError};
 use narf_capabilities::{Cap, Write};
 use narf_drivers_storage_core::scsi_disk::Attachment;
-use narf_interrupts::install_handler_named;
+use narf_interrupts::install_handler_named_domain;
 use narf_power::pci_intx::Intx;
 use narf_power::pci_pm::{EcamSleepIo, PciSleepIo};
 
@@ -155,7 +155,7 @@ fn msi(
     let mut cfg = narf_bus::msi::enable_msi(cap, device, 1).ok()?;
     let v = narf_interrupts::vector::alloc().ok()?;
     // The handler goes in before the vector is routed.
-    install_handler_named(v, name, cookie, isr);
+    install_handler_named_domain(v, name, cookie, isr, 10);
     // SAFETY: we own the function's config space; the vector is ours.
     let _ = unsafe { narf_bus::msi::activate_msi(&mut cfg, v, None) }.ok()?;
     // SAFETY: as above.
@@ -172,7 +172,7 @@ fn msi(
 ) -> Option<u8> {
     let mut table = narf_bus::enable_msix(cap, device).ok()?;
     let v = narf_interrupts::vector::alloc().ok()?;
-    install_handler_named(v, name, cookie, isr);
+    install_handler_named_domain(v, name, cookie, isr, 10);
     table.alloc_vector()?;
     // SAFETY: we hold the device cap and own the table; the handler is in.
     unsafe { table.activate_vector(0, v, None) }.ok()?;
