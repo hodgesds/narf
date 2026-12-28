@@ -143,9 +143,10 @@ pub mod narf_lib {
     }
 
     /// `narf_lib::tcb_arena`: a module has no arena, and what it boxes stays
-    /// with its own domain, so this box is on the module's heap.
+    /// with its own domain, so this box and `TcbArc` are on the module's heap.
     pub mod tcb_arena {
         use alloc::boxed::Box;
+        pub use alloc::sync::Arc as TcbArc;
 
         #[derive(Debug)]
         pub struct TcbBox<T>(Box<T>);
