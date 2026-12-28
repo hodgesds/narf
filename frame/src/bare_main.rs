@@ -2086,6 +2086,13 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
         }
     }
 
+    // A debug kernel says when locks are taken in an order that can deadlock.
+    // In the kernel-test image the harness asks after each test.
+    #[cfg(not(feature = "kernel-test"))]
+    narf_lib::lockdep::set_report_hook(|report| {
+        let _ = writeln!(console::Writer, "WARNING: {report}");
+    });
+
     // aarch64 feature probe — mirrors the x86_64 block above. Gates
     // the MTE/GICv3/PAC enable on actual silicon support so the same
     // kernel image boots across CPU variants.

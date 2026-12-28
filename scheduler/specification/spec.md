@@ -825,6 +825,14 @@ impl<T: ?Sized> SleepingLock<T> {
 }
 pub struct device_lock::KeepCpu;                 // what a DeviceGuard holds
 pub fn device_lock::give_way() -> bool;
+pub fn device_lock::wait_for_holder();
+pub struct device_lock::HolderMark;
+pub struct sleep_pumps::NestedBlock;             // from block_nested()
+
+pub mod lock_order {                             // for narf_lib::lockdep
+    pub fn before(map: &LockMap, nest: u8);
+    pub fn taken(map: &LockMap, nest: u8, waited: bool) -> HeldSleeping<'_>;
+}
 ```
 
 - A `DeviceLock` leaves interrupts as they are, for its holder and for those who
@@ -837,6 +845,24 @@ pub fn device_lock::give_way() -> bool;
   `lock_unless_here`. Interrupt handlers use `try_lock`.
 - A `SleepingLock` is for synchronous holders that may sleep. Who waits gives
   its CPU to other tasks, so no caller that keeps the CPU may take it.
+- A `NestedBlock` counts for the stack it is taken on: for a task with a stack of
+  its own it is a field of the task and goes with it to another CPU, through every
+  switch and direct handoff; for the executor's stack it is the CPU's. While one is
+  live on a stack, no task is polled on top of that stack's waits.
+- A waiter with a stack of its own is switched out. One that is polled on the
+  executor's stack cannot be, so `wait_for_holder` polls the tasks of its CPU that
+  are off the CPU with a lock (`NestedBlock` or `HolderMark`), a user program's
+  task included, and no others. The holder is therefore reached wherever it is.
+- `HolderMark` is for a lock whose holder waits for work of other tasks: it is
+  found by waiters as the holder of a `SleepingLock` is, and tasks are still polled
+  on top of its waits.
+- The state of a loadable module's callback (`callback_state`: the module that
+  runs, its preemption pins, its sleeping locks) is kept in the same way, by stack.
+  What a callback leaves behind when it faults is given back.
+- `lock_order` keeps the list of sleeping locks that a stack holds, for the check
+  of the order in which they are taken (`lib/specification/spec.md` §3.1.1).
+  `SleepingLock` and `rtnl_lock` use it. It is empty in a kernel that does not
+  check.
 - `block_on_any` gives way to the CPU's other tasks between polls where the
   caller can, and otherwise runs the pumps and timers as `block_on_spin` does.
   Its future must poll its device or be completed by an interrupt or a timer.

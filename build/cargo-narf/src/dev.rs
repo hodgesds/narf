@@ -10683,6 +10683,15 @@ fn wait_for_boot_smoke(
         emit_serial_tail(&transcript);
         bail!("cargo narf {label}: a staged driver module did not load — '{line}'");
     }
+    // What a debug kernel prints when it takes locks in an order that can
+    // deadlock (lib/src/lockdep.rs).
+    let lock_order = transcript_text
+        .lines()
+        .find(|line| line.contains("WARNING: lock order:"));
+    if let Some(line) = lock_order {
+        emit_serial_tail(&transcript);
+        bail!("cargo narf {label}: '{line}'");
+    }
     // ACPI S5 and PSCI SYSTEM_OFF both make QEMU exit naturally with status
     // zero. This deliberately differs from the test-only x86 isa-debug-exit
     // status (1), so accidentally falling back to exit_kernel cannot pass.

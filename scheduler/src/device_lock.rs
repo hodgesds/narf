@@ -35,6 +35,7 @@ use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::task::{Context, Poll, Waker};
 
+use narf_lib::lockdep::{self, HeldSleeping, LockMap};
 use narf_lib::mutex::{Mutex, MutexGuard};
 
 use crate::sleep_pumps::{block_nested, NestedBlock};
@@ -147,6 +148,7 @@ pub(crate) fn wait_step(spins: &mut u32) {
 
 /// A lock to hold while a device works. See the module documentation.
 pub struct DeviceLock<T: ?Sized> {
+    map: LockMap,
     /// The holder's CPU, and 1. 0 while the lock is free.
     holder: AtomicU32,
     data: UnsafeCell<T>,
@@ -163,8 +165,10 @@ unsafe impl<T: ?Sized + Send> Send for DeviceLock<T> {}
 unsafe impl<T: ?Sized + Send> Sync for DeviceLock<T> {}
 
 impl<T> DeviceLock<T> {
+    #[track_caller]
     pub const fn new(data: T) -> Self {
         Self {
+            map: LockMap::new(),
             holder: AtomicU32::new(0),
             data: UnsafeCell::new(data),
         }
@@ -176,18 +180,23 @@ impl<T> DeviceLock<T> {
 }
 
 impl<T: ?Sized> DeviceLock<T> {
-    /// The lock, or the CPU mark of who has it, and this CPU's.
-    fn attempt(&self) -> Result<DeviceGuard<'_, T>, (u32, u32)> {
+    /// The lock, or the CPU mark of who has it, and this CPU's. `waited` is
+    /// whether the caller waits for it.
+    #[track_caller]
+    fn attempt(&self, waited: bool) -> Result<DeviceGuard<'_, T>, (u32, u32)> {
         let cpu = KeepCpu::new();
         let mark = narf_lib::percpu::current_cpu() as u32 + 1;
         match self
             .holder
             .compare_exchange(0, mark, Ordering::Acquire, Ordering::Relaxed)
         {
-            Ok(_) => Ok(DeviceGuard {
-                lock: self,
-                _cpu: cpu,
-            }),
+            Ok(_) => {
+                lockdep::taken(&self.map, 0, waited);
+                Ok(DeviceGuard {
+                    lock: self,
+                    _cpu: cpu,
+                })
+            }
             Err(holder) => Err((holder, mark)),
         }
     }
@@ -210,10 +219,14 @@ impl<T: ?Sized> DeviceLock<T> {
 
     /// [`Self::lock`] for a caller that may run on top of the holder, as a sleep
     /// pump or a timer callback does: `None` if this CPU has the lock already.
+    #[track_caller]
     pub fn lock_unless_here(&self) -> Option<DeviceGuard<'_, T>> {
+        if !lockdep::holds(&self.map) {
+            lockdep::before(&self.map, 0);
+        }
         let mut spins = 0;
         loop {
-            match self.attempt() {
+            match self.attempt(true) {
                 Ok(guard) => return Some(guard),
                 Err((holder, mark)) if holder == mark => return None,
                 Err(_) => wait_step(&mut spins),
@@ -222,8 +235,9 @@ impl<T: ?Sized> DeviceLock<T> {
     }
 
     /// Take the lock if it is free.
+    #[track_caller]
     pub fn try_lock(&self) -> Option<DeviceGuard<'_, T>> {
-        self.attempt().ok()
+        self.attempt(false).ok()
     }
 
     /// [`Self::lock`] for a task that would rather let others run than spin
@@ -249,6 +263,7 @@ impl<T: ?Sized> DeviceLock<T> {
 }
 
 impl<T: Default> Default for DeviceLock<T> {
+    #[track_caller]
     fn default() -> Self {
         Self::new(T::default())
     }
@@ -289,6 +304,7 @@ impl<T: ?Sized> DerefMut for DeviceGuard<'_, T> {
 impl<T: ?Sized> Drop for DeviceGuard<'_, T> {
     fn drop(&mut self) {
         self.lock.holder.store(0, Ordering::Release);
+        lockdep::release(&self.lock.map, false);
     }
 }
 
@@ -308,45 +324,60 @@ impl<T: ?Sized + fmt::Debug> fmt::Debug for DeviceGuard<'_, T> {
 /// itself. No task is polled on top of the holder ([`NestedBlock`]), on whatever
 /// CPU it goes on after it slept. So the lock is not for a caller that keeps the
 /// CPU, nor for an interrupt handler. Unlike with a [`DeviceLock`], a holder that
-/// takes it again is not found out: it waits for ever.
-pub struct SleepingLock<T: ?Sized>(Mutex<T>);
+/// takes it again waits for ever, and is found out only by a kernel that checks
+/// the order of locks ([`narf_lib::lockdep`]).
+pub struct SleepingLock<T: ?Sized> {
+    map: LockMap,
+    mutex: Mutex<T>,
+}
 
 impl<T> SleepingLock<T> {
+    #[track_caller]
     pub const fn new(data: T) -> Self {
-        Self(Mutex::new(data))
+        Self {
+            map: LockMap::new(),
+            mutex: Mutex::new(data),
+        }
     }
 }
 
 impl<T: ?Sized> SleepingLock<T> {
-    fn guard(data: MutexGuard<'_, T>) -> SleepingGuard<'_, T> {
+    #[track_caller]
+    fn guard<'a>(&'a self, data: MutexGuard<'a, T>, waited: bool) -> SleepingGuard<'a, T> {
         SleepingGuard {
             data,
+            _held: crate::lock_order::taken(&self.map, 0, waited),
             _nested: block_nested(),
         }
     }
 
     /// Take the lock, waiting for its holder.
+    #[track_caller]
     pub fn lock(&self) -> SleepingGuard<'_, T> {
-        if let Some(guard) = self.try_lock() {
-            return guard;
+        crate::lock_order::before(&self.map, 0);
+        if let Some(data) = self.mutex.try_lock() {
+            return self.guard(data, true);
         }
-        let mut turn = core::pin::pin!(self.0.lock());
+        let mut turn = core::pin::pin!(self.mutex.lock());
         // Polled again after each step, so nothing has to wake it.
         let mut ctx = Context::from_waker(Waker::noop());
         loop {
             if let Poll::Ready(data) = turn.as_mut().poll(&mut ctx) {
-                return Self::guard(data);
+                return self.guard(data, true);
             }
             wait_for_holder();
         }
     }
 
     /// Take the lock if it is free.
+    #[track_caller]
     pub fn try_lock(&self) -> Option<SleepingGuard<'_, T>> {
-        self.0.try_lock().map(Self::guard)
+        let data = self.mutex.try_lock()?;
+        Some(self.guard(data, false))
     }
 
     /// Take the lock, waiting for its holder no longer than until `deadline`.
+    #[track_caller]
     pub fn lock_until(&self, deadline: narf_time::Deadline) -> Option<SleepingGuard<'_, T>> {
         loop {
             // Looked at before the attempt, so that the last one is after it.
@@ -370,6 +401,7 @@ impl<T: ?Sized> fmt::Debug for SleepingLock<T> {
 #[must_use = "dropping the guard releases the lock"]
 pub struct SleepingGuard<'a, T: ?Sized> {
     data: MutexGuard<'a, T>,
+    _held: HeldSleeping<'a>,
     _nested: NestedBlock,
 }
 

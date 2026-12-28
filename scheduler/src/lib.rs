@@ -111,6 +111,7 @@ mod fork_balance;
 pub mod frame_close;
 pub mod isolation;
 pub mod loadavg;
+pub mod lock_order;
 pub mod numa;
 pub mod pelt;
 pub mod policy;

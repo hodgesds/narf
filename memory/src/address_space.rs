@@ -15575,7 +15575,8 @@ impl AddressSpace {
             // the child's ownership is retained; the injected kernel-test
             // failure path reserves per region so a chosen reservation can
             // fail mid-publication to prove prefix/suffix COW rollback.
-            let mut child_regions = child.regions.lock();
+            // Under the parent's: no other task has the child yet.
+            let mut child_regions = child.regions.lock_nested(1);
             if !fork_child_reserve_failure_injected {
                 child_regions.try_reserve_nodes(g.len())?;
             }

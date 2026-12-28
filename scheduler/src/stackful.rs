@@ -745,6 +745,12 @@ pub(crate) fn current_lock_holds() -> Option<core::ptr::NonNull<AtomicU32>> {
     current_part(|task| &task.lock_holds)
 }
 
+/// [`current_part`]: the sleeping locks it holds.
+pub(crate) fn current_sleeping_locks(
+) -> Option<core::ptr::NonNull<narf_lib::lockdep::SleepingStack>> {
+    current_part(|task| &task.sleeping_locks)
+}
+
 /// [`current_part`]: what is kept for a module's callback.
 pub(crate) fn current_callback_state(
 ) -> Option<core::ptr::NonNull<crate::callback_state::CallbackState>> {
@@ -3371,6 +3377,8 @@ pub struct KernelTask {
     nested_blocks: AtomicU32,
     /// Live [`HolderMark`](crate::device_lock::HolderMark)s of this stack.
     lock_holds: AtomicU32,
+    /// The sleeping locks held on this stack, in a kernel that checks their order.
+    sleeping_locks: narf_lib::lockdep::SleepingStack,
     /// What is kept for a module's callback that runs on this stack.
     callback: crate::callback_state::CallbackState,
     /// The future being driven. Pinned in a Box so its address is
@@ -3713,6 +3721,7 @@ impl KernelTask {
             last_cpu: AtomicU32::new(u32::MAX),
             nested_blocks: AtomicU32::new(0),
             lock_holds: AtomicU32::new(0),
+            sleeping_locks: narf_lib::lockdep::SleepingStack::new(),
             callback: crate::callback_state::CallbackState::new(),
             future: crate::tcb::ArenaFuture::new(future),
             stack,

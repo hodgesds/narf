@@ -2801,7 +2801,7 @@ fn store_subtree_control(cg: &Arc<Cgroup>, text: &str) -> Result<(), FsError> {
                 && enabled.contains(name)
                 && children
                     .values()
-                    .any(|child| child.enabled.lock().contains(name))
+                    .any(|child| child.enabled.lock_nested(1).contains(name))
             {
                 return Err(FsError::Busy);
             }

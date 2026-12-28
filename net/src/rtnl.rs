@@ -38,12 +38,17 @@
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use narf_lib::lockdep::{HeldSleeping, LockMap};
+use narf_scheduler::lock_order;
+
 /// The owner holding the lock; 0 while it is free.
 static OWNER: AtomicU64 = AtomicU64::new(0);
 /// The owner's nesting depth (written only by the owner).
 static DEPTH: AtomicU32 = AtomicU32::new(0);
 /// Acquisitions that found the lock held by another owner.
 static CONTENDED: AtomicU64 = AtomicU64::new(0);
+/// The lock, for a kernel that checks the order of locks.
+static MAP: LockMap = LockMap::new();
 
 /// Owner ids of contexts outside any task carry this bit (task ids count
 /// up from 1 and never reach it).
@@ -73,6 +78,8 @@ fn current_owner() -> u64 {
 pub struct RtnlGuard {
     /// The outermost acquisition's nested-poll block (`None` when nested).
     _nested: Option<narf_scheduler::sleep_pumps::NestedBlock>,
+    /// The outermost one's place among the locks this stack holds.
+    _held: Option<HeldSleeping<'static>>,
     _not_send: PhantomData<*const ()>,
 }
 
@@ -85,12 +92,15 @@ impl Drop for RtnlGuard {
     }
 }
 
-/// Take the lock for `owner` if it is free or already `owner`'s.
-fn try_acquire(owner: u64) -> Option<RtnlGuard> {
+/// Take the lock for `owner` if it is free or already `owner`'s. `waited` is
+/// whether the caller waits for it.
+#[track_caller]
+fn try_acquire(owner: u64, waited: bool) -> Option<RtnlGuard> {
     if OWNER.load(Ordering::Acquire) == owner {
         DEPTH.fetch_add(1, Ordering::AcqRel);
         return Some(RtnlGuard {
             _nested: None,
+            _held: None,
             _not_send: PhantomData,
         });
     }
@@ -100,15 +110,25 @@ fn try_acquire(owner: u64) -> Option<RtnlGuard> {
     DEPTH.store(1, Ordering::Release);
     Some(RtnlGuard {
         _nested: Some(narf_scheduler::sleep_pumps::block_nested()),
+        // Not that of an owner a test made up.
+        _held: if owner == current_owner() {
+            Some(lock_order::taken(&MAP, 0, waited))
+        } else {
+            None
+        },
         _not_send: PhantomData,
     })
 }
 
 /// Linux `rtnl_lock()`: wait until the lock is this owner's. Re-entrant
 /// for the owner that holds it (see the module docs).
+#[track_caller]
 pub fn rtnl_lock() -> RtnlGuard {
     let owner = current_owner();
-    if let Some(guard) = try_acquire(owner) {
+    if OWNER.load(Ordering::Acquire) != owner {
+        lock_order::before(&MAP, 0);
+    }
+    if let Some(guard) = try_acquire(owner, true) {
         return guard;
     }
     CONTENDED.fetch_add(1, Ordering::Relaxed);
@@ -116,7 +136,7 @@ pub fn rtnl_lock() -> RtnlGuard {
         // A short plain spin first: most configuration paths hold the lock
         // only for a few register writes.
         for _ in 0..64 {
-            if let Some(guard) = try_acquire(owner) {
+            if let Some(guard) = try_acquire(owner, true) {
                 return guard;
             }
             core::hint::spin_loop();
@@ -149,8 +169,9 @@ pub(crate) fn wait_for<T>(ms: u64, mut step: impl FnMut() -> Option<T>) -> Optio
 }
 
 /// Linux `rtnl_trylock()`: the lock if no other owner holds it.
+#[track_caller]
 pub fn rtnl_trylock() -> Option<RtnlGuard> {
-    try_acquire(current_owner())
+    try_acquire(current_owner(), false)
 }
 
 /// Linux `rtnl_is_locked()`: whether any owner holds the lock.
@@ -179,7 +200,7 @@ pub fn rtnl_contended() -> u64 {
 #[cfg(any(test, feature = "kernel-test"))]
 #[doc(hidden)]
 pub fn __lock_as_other_for_test() -> Option<RtnlGuard> {
-    wait_for(200, || try_acquire(CPU_OWNER - 11))
+    wait_for(200, || try_acquire(CPU_OWNER - 11, false))
 }
 
 #[cfg(any(test, feature = "kernel-test"))]
@@ -209,12 +230,12 @@ mod tests {
         // Re-entrant for the owner; another owner is refused.
         let inner = rtnl_lock();
         let tried = rtnl_trylock();
-        if tried.is_none() || try_acquire(OTHER).is_some() {
+        if tried.is_none() || try_acquire(OTHER, false).is_some() {
             return TestResult::Fail("owner not re-entrant or another owner admitted");
         }
         drop(tried);
         drop(inner);
-        if !rtnl_is_held() || try_acquire(OTHER).is_some() {
+        if !rtnl_is_held() || try_acquire(OTHER, false).is_some() {
             return TestResult::Fail("a nested release freed the lock");
         }
         drop(outer);
@@ -225,7 +246,7 @@ mod tests {
             return TestResult::Fail("nested-poll block outlived the lock");
         }
         // Held by another owner: trylock fails, the holder is not "me".
-        let Some(other) = try_acquire(OTHER) else {
+        let Some(other) = try_acquire(OTHER, false) else {
             return TestResult::Fail("free lock refused another owner");
         };
         if rtnl_trylock().is_some() || rtnl_is_held() || !rtnl_is_locked() {

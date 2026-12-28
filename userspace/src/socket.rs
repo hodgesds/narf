@@ -12400,7 +12400,7 @@ impl SocketFile {
                             return SocketOpResult::Err(SockError::WouldBlock);
                         }
                         if let SocketState::UnixConnected { local_addr, .. } =
-                            &mut *server_end.state.lock()
+                            &mut *server_end.state.lock_nested(1)
                         {
                             *local_addr = Some(addr.clone());
                         }
@@ -12768,7 +12768,8 @@ impl SocketFile {
                     if let Ok(Some(child_id)) = narf_net::tcp_stack::accept(lid) {
                         let child = SocketFile::new(AF_INET, SOCK_STREAM);
                         child.set_net_ns_id(self.net_ns_id());
-                        *child.options.lock() = self.options.lock().clone();
+                        let options = self.options.lock().clone();
+                        *child.options.lock() = options;
                         // The listener may be bound to another device since.
                         child.set_device_option(narf_net::tcp::core::bound_device(child_id));
                         child.inherit_tstamp(self);
@@ -14419,7 +14420,8 @@ impl SocketFile {
                     if let Ok(Some(child_id)) = narf_net::tcp_stack::accept(listen_id) {
                         let child = SocketFile::new(AF_INET6, SOCK_STREAM);
                         child.set_net_ns_id(self.net_ns_id());
-                        *child.options.lock() = self.options.lock().clone();
+                        let options = self.options.lock().clone();
+                        *child.options.lock() = options;
                         // `tcp_v6_syn_recv_sock`: bound to `ir_iif`, which
                         // for a link-local peer is where its SYN arrived.
                         child.set_device_option(narf_net::tcp::core::bound_device(child_id));

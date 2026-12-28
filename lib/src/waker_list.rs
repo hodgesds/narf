@@ -39,6 +39,7 @@ impl core::fmt::Debug for WakerList {
 }
 
 impl Default for WakerList {
+    #[track_caller]
     fn default() -> Self {
         Self::new()
     }
@@ -46,6 +47,7 @@ impl Default for WakerList {
 
 impl WakerList {
     #[must_use]
+    #[track_caller]
     pub const fn new() -> Self {
         Self(IrqSafeSpinLock::new(TcbVec::new()))
     }
@@ -125,6 +127,7 @@ impl core::fmt::Debug for WakerSlot {
 }
 
 impl Default for WakerSlot {
+    #[track_caller]
     fn default() -> Self {
         Self::new()
     }
@@ -132,6 +135,7 @@ impl Default for WakerSlot {
 
 impl WakerSlot {
     #[must_use]
+    #[track_caller]
     pub const fn new() -> Self {
         Self(IrqSafeSpinLock::new(None))
     }

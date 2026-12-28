@@ -42,6 +42,7 @@ pub struct NotifierChain<E: 'static> {
 }
 
 impl<E: 'static> NotifierChain<E> {
+    #[track_caller]
     pub const fn new() -> Self {
         Self {
             entries: IrqSafeSpinLock::new(Entries {
@@ -120,6 +121,7 @@ impl<E: 'static> NotifierChain<E> {
 }
 
 impl<E: 'static> Default for NotifierChain<E> {
+    #[track_caller]
     fn default() -> Self {
         Self::new()
     }

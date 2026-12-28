@@ -92,6 +92,7 @@ pub(crate) fn assert_none_held(what: &str) {
 pub(crate) struct LeafLock<T>(IrqSafeSpinLock<T>);
 
 impl<T> LeafLock<T> {
+    #[track_caller]
     pub(crate) const fn new(data: T) -> Self {
         Self(IrqSafeSpinLock::new(data))
     }

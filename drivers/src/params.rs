@@ -87,6 +87,7 @@ pub struct ParamSlot<T: DriverParams> {
 impl<T: DriverParams> ParamSlot<T> {
     /// Construct an empty slot. `const`-friendly so a driver can
     /// declare it as a `static`.
+    #[track_caller]
     pub const fn new() -> Self {
         Self {
             inner: IrqSafeSpinLock::new(None),
@@ -143,6 +144,7 @@ impl<T: DriverParams> ParamSlot<T> {
 }
 
 impl<T: DriverParams> Default for ParamSlot<T> {
+    #[track_caller]
     fn default() -> Self {
         Self::new()
     }
