@@ -685,7 +685,10 @@ pub fn alloc(pages: usize, domain: DomainId) -> Result<ModuleImage, ModuleTextEr
     crate::deferred_free::drain_if_pending_at_least(crate::deferred_free::DRAIN_THRESHOLD);
     // +1 for the guard page: reserved in the bitmap, never mapped.
     let want = pages + 1;
-    let va_page = match VA_MAP.lock().alloc_run(want) {
+    // Bound first: the drain gives runs back under `VA_MAP`, and a guard in
+    // the head of a `match` lives through its arms.
+    let first = VA_MAP.lock().alloc_run(want);
+    let va_page = match first {
         Some(page) => page,
         None => {
             crate::deferred_free::drain();

@@ -189,7 +189,10 @@ pub fn pending() -> usize {
 /// than the synchronous shootdown the queue exists to avoid, and
 /// the fallback is counted so a starved pump is visible.
 pub(crate) fn defer(entry: DeferredFree) -> Result<(), DeferredFree> {
-    match QUEUE.lock().push(entry) {
+    // Bound first: `drain` and the retry below take the queue lock again, and
+    // a guard in the head of a `match` lives through its arms.
+    let queued = QUEUE.lock().push(entry);
+    match queued {
         Ok(()) => {
             PENDING.fetch_add(1, Ordering::AcqRel);
             DEFERRED_TOTAL.fetch_add(1, Ordering::Relaxed);
@@ -201,7 +204,8 @@ pub(crate) fn defer(entry: DeferredFree) -> Result<(), DeferredFree> {
             // retry below usually lands; only a ring that stays full
             // through a whole drain falls back to inline.
             drain();
-            match QUEUE.lock().push(entry) {
+            let queued = QUEUE.lock().push(entry);
+            match queued {
                 Ok(()) => {
                     PENDING.fetch_add(1, Ordering::AcqRel);
                     DEFERRED_TOTAL.fetch_add(1, Ordering::Relaxed);
@@ -311,6 +315,36 @@ fn smoke_deferred_free_sequesters_until_drain() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("memory", smoke_deferred_free_sequesters_until_drain);
+
+/// One free more than the ring holds: `defer` drains and tries again. Doing
+/// that with the ring still locked hung the CPU on its own lock.
+fn smoke_deferred_free_full_ring_drains() -> TestResult {
+    const SIZE: usize = 4096;
+    drain();
+    let mut ranges = [None; CAPACITY + 1];
+    for slot in &mut ranges {
+        *slot = crate::vmalloc::valloc(SIZE);
+    }
+    let full = ranges.iter().all(Option::is_some);
+    let drained = stats().drained_total;
+    for range in ranges.into_iter().flatten() {
+        // SAFETY: matching valloc pointer and size, freed once.
+        unsafe { crate::vmalloc::vfree(range, SIZE) };
+    }
+    let made_room = stats().drained_total != drained;
+    drain();
+    if !full {
+        return TestResult::Skip("valloc unavailable (kernel slot not reserved)");
+    }
+    if !made_room {
+        return TestResult::Fail("a full ring was not drained by the free that found it full");
+    }
+    if pending() != 0 {
+        return TestResult::Fail("drain did not empty the queue");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("memory", smoke_deferred_free_full_ring_drains);
 
 #[cfg(test)]
 mod tests {

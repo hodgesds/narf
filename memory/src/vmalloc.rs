@@ -578,7 +578,10 @@ fn valloc_with(size: usize, keep_reserve: bool) -> Option<NonNull<u8>> {
         }
         map.alloc_run(n)
     };
-    let base_page = match claim(&mut VALLOC_MAP.lock()) {
+    // Bound first: the drain gives ranges back under `VALLOC_MAP`, and a guard
+    // in the head of a `match` lives through its arms.
+    let first = claim(&mut VALLOC_MAP.lock());
+    let base_page = match first {
         Some(page) => page,
         None => {
             // The window may be full of deferred frees rather than

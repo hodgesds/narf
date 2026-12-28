@@ -489,7 +489,10 @@ impl KernelStack {
         // drain unmaps them; under churn, drain before slots run
         // out, and once more on exhaustion before refusing.
         crate::deferred_free::drain_if_pending_at_least(crate::deferred_free::DRAIN_THRESHOLD);
-        let slot = match MAP.lock().take() {
+        // Bound first: the drain gives slots back under `MAP`, and a guard in
+        // the head of a `match` lives through its arms.
+        let first = MAP.lock().take();
+        let slot = match first {
             Some(slot) => slot,
             None => {
                 crate::deferred_free::drain();
