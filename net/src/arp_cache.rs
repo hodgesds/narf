@@ -954,7 +954,8 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<ArpSnapshot> {
         .map(|interface| interface.name)
         .collect();
     let g = CACHES.lock();
-    let mut out = Vec::new();
+    // In pieces: every device has up to `MAX_ENTRIES`.
+    let mut out = TcbChunks::new();
     let now = now_ns();
     for cache in g.iter().filter(|cache| {
         interface_names
@@ -979,7 +980,8 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<ArpSnapshot> {
             });
         }
     }
-    out
+    drop(g);
+    out.into_iter().collect()
 }
 
 /// A neighbour for a listing: address, state now, and MAC.

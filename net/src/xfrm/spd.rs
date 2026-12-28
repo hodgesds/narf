@@ -263,9 +263,8 @@ impl Policies {
         let from = by_source.find(p.saddr, p.slen)?;
         let there = by_source.items(from);
         let first = there.partition_point(|h| h.rank < held.rank);
-        let more = there[first..]
-            .iter()
-            .position(|h| Arc::ptr_eq(&h.pol, &held.pol))?;
+        let mut there = there.iter().skip(first);
+        let more = there.position(|h| Arc::ptr_eq(&h.pol, &held.pol))?;
         by_source.remove(from, first + more);
         if by_source.len() == 0 {
             tree.remove(to, 0);

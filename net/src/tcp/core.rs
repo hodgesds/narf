@@ -49,7 +49,7 @@ use core::net::{IpAddr, SocketAddr};
 use core::ops::Bound;
 use core::sync::atomic::{AtomicU32, Ordering};
 use narf_lib::tcb_arena::TcbVec;
-use narf_lib::tcb_map::TcbQueue;
+use narf_lib::tcb_map::{TcbChunks, TcbQueue};
 
 use narf_capabilities::{Cap, Grant};
 use narf_lib::errno;
@@ -2815,9 +2815,12 @@ pub(crate) fn remove_namespace(net_ns_id: u64) {
     let mut ids = Vec::new();
     for shard in TCB_TABLE.iter() {
         for arc in connections_of(shard) {
-            let t = arc.lock();
-            if t.net_ns_id == net_ns_id {
-                ids.push(t.id);
+            let (of, id) = {
+                let t = arc.lock();
+                (t.net_ns_id, t.id)
+            };
+            if of == net_ns_id {
+                ids.push(id);
             }
         }
     }
@@ -3184,7 +3187,8 @@ pub fn snapshot() -> alloc::vec::Vec<TcbSnapshot> {
 }
 
 pub fn snapshot_in(net_ns_id: u64) -> alloc::vec::Vec<TcbSnapshot> {
-    let mut out = alloc::vec::Vec::new();
+    // In pieces: a shard is locked, and there are as many as programs make.
+    let mut out = TcbChunks::new();
     let now = narf_scheduler::narf_time::now_cycles();
     for shard in TCB_TABLE.iter() {
         let g = shard.lock();
@@ -3254,7 +3258,7 @@ pub fn snapshot_in(net_ns_id: u64) -> alloc::vec::Vec<TcbSnapshot> {
             });
         }
     }
-    out
+    out.into_iter().collect()
 }
 
 pub fn snapshot6_in(net_ns_id: u64) -> alloc::vec::Vec<Tcb6Snapshot> {

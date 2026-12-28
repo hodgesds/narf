@@ -328,8 +328,8 @@ pub(crate) fn sysfs_resync(dev: &NetIfaceSnapshot) {
 /// `name`, each with the device it leads to by its `ifname`: `upper_<ifname>` and
 /// `lower_<ifname>` for its neighbours in the same network namespace
 /// (`netdev_adjacent_is_neigh_list`), and `master`.
-pub fn sysfs_links(name: &str) -> Vec<(String, String)> {
-    let mut links = Vec::new();
+pub fn sysfs_links(name: &str) -> TcbChunks<(String, String)> {
+    let mut links = TcbChunks::new();
     let Some(dev) = crate::iface::lookup(name) else {
         return links;
     };
@@ -486,12 +486,8 @@ pub fn netdev_master_upper_dev_get(dev: DevUid) -> Option<DevUid> {
 }
 
 /// A copy of one list of `dev`.
-fn near(dev: DevUid, upper: bool) -> Vec<Adjacent> {
-    narf_lib::sync::snapshot_pre_reserved(
-        || GRAPH.lock(),
-        |graph| list(graph, dev, upper).len(),
-        |graph, near| near.extend(list(graph, dev, upper).iter()),
-    )
+fn near(dev: DevUid, upper: bool) -> TcbChunks<Adjacent> {
+    list(&GRAPH.lock(), dev, upper).clone()
 }
 
 /// `f` on what [`walk`] reaches from `dev`, with no lock held.
@@ -522,7 +518,7 @@ pub fn netdev_lower_devs(dev: DevUid) -> Vec<DevUid> {
 
 /// `dev`'s upper list as Linux keeps it (neighbour, master, `ref_nr`).
 pub fn netdev_upper_adjacent(dev: DevUid) -> Vec<Adjacent> {
-    near(dev, true)
+    near(dev, true).into_iter().collect()
 }
 
 /// Linux `netdev_walk_all_upper_dev_rcu`: `f` on every device above `dev`
@@ -702,8 +698,9 @@ mod tests {
                 (alloc::format!("{kind}_{}", to.name), to.name.clone())
             };
             let master = (String::from("master"), d.name.clone());
-            if sysfs_links(&a.name) != [master, link("upper", &d), link("upper", &b)]
-                || sysfs_links(&b.name) != [link("upper", &c), link("lower", &a)]
+            let has = |name: &str, links: &[(String, String)]| sysfs_links(name).iter().eq(links);
+            if !has(&a.name, &[master, link("upper", &d), link("upper", &b)])
+                || !has(&b.name, &[link("upper", &c), link("lower", &a)])
             {
                 return Err("the sysfs links do not follow the adjacency");
             }

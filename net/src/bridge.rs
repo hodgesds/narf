@@ -384,13 +384,14 @@ impl Mdb {
     /// Every group with its ports: (group, port, permanent).
     fn dump(&self) -> Vec<([u8; 4], DevUid, bool)> {
         let groups = self.groups.lock();
-        let mut out = Vec::new();
+        let mut out = TcbChunks::new();
         for (group, ports) in groups.iter() {
             for (port, _, permanent) in ports {
                 out.push((*group, *port, *permanent));
             }
         }
-        out
+        drop(groups);
+        out.into_iter().collect()
     }
 }
 

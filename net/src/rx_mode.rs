@@ -29,7 +29,6 @@ extern crate alloc;
 
 #[cfg(any(test, feature = "kernel-test"))]
 use core::sync::atomic::{AtomicU32, Ordering};
-use narf_lib::tcb_arena::TcbVec;
 use narf_lib::tcb_map::TcbSet;
 
 use narf_lib::sync::IrqSafeSpinLock;
@@ -85,37 +84,33 @@ pub(crate) fn retry_busy(mut step: impl FnMut() -> Result<(), i32>) -> Result<()
 pub(crate) fn push_addrs(
     net_ns_id: u64,
     ifindex: u32,
-    have: &mut TcbVec<([u8; 6], bool)>,
-    want: &[([u8; 6], bool)],
+    have: &mut TcbSet<([u8; 6], bool)>,
+    want: &TcbSet<([u8; 6], bool)>,
 ) -> Result<(), i32> {
     let mut result = Ok(());
-    let mut kept = TcbVec::new();
-    kept.reserve(want.len());
-    for (addr, unicast) in core::mem::take(have) {
-        if want.contains(&(addr, unicast)) {
-            kept.push((addr, unicast));
-            continue;
+    have.retain(|held| {
+        if want.contains(held) {
+            return true;
         }
-        match iface::dev_hw_addr_del(net_ns_id, ifindex, addr, unicast) {
+        match iface::dev_hw_addr_del(net_ns_id, ifindex, held.0, held.1) {
             // The device's lists were flushed (a namespace move).
-            Ok(()) | Err(ENOENT) => {}
+            Ok(()) | Err(ENOENT) => false,
             r => {
-                kept.push((addr, unicast));
                 note_result(&mut result, r);
+                true
             }
         }
-    }
+    });
     for (addr, unicast) in want {
-        if kept.contains(&(*addr, *unicast)) {
+        if have.contains(&(*addr, *unicast)) {
             continue;
         }
         let r = iface::dev_hw_addr_add(net_ns_id, ifindex, *addr, *unicast);
         if r.is_ok() {
-            kept.push((*addr, *unicast));
+            have.insert((*addr, *unicast));
         }
         note_result(&mut result, r);
     }
-    *have = kept;
     result
 }
 

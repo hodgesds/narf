@@ -44,6 +44,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbChunks;
 
 use super::policy::{validate_tmpls, verify_policy_info, XfrmPolicy};
 use super::selector::{addr_any, addr_equal, selector_match, Flow};
@@ -488,7 +489,8 @@ pub(crate) fn policy_counts(net_ns_id: u64) -> [u32; 3] {
 /// The namespace's live socket policies with their direction.
 pub(crate) fn socket_policies(net_ns_id: u64) -> Vec<(u8, Arc<XfrmPolicy>)> {
     let socks = SOCKS.lock();
-    let mut out = Vec::new();
+    // In pieces, as there are as many as programs make.
+    let mut out = TcbChunks::new();
     for e in socks.entries.values().filter(|e| e.net_ns_id == net_ns_id) {
         for (d, p) in e.pols.iter().enumerate() {
             if let Some(p) = p {
@@ -496,7 +498,8 @@ pub(crate) fn socket_policies(net_ns_id: u64) -> Vec<(u8, Arc<XfrmPolicy>)> {
             }
         }
     }
-    out
+    drop(socks);
+    out.into_iter().collect()
 }
 
 /// A place among the socket policies: the key of a socket and the number of its

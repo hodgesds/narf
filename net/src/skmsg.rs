@@ -86,7 +86,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::tcb_map::TcbQueue;
+use narf_lib::tcb_map::{TcbChunks, TcbQueue};
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
 
 use crate::strparser::{StrParser, StrpCallbacks};
@@ -443,7 +443,7 @@ enum Input {
 #[derive(Debug, Default)]
 struct PsockInner {
     progs: PsockProgs,
-    links: Vec<PsockLink>,
+    links: TcbChunks<PsockLink>,
     /// The receive side runs (`saved_data_ready` set).
     rx_on: bool,
     /// The stream parser, while a parser and a stream verdict are set.
@@ -822,11 +822,9 @@ impl Psock {
         let mut old = PsockProgs::default();
         {
             let mut g = self.inner.lock();
-            if let Some(i) = g
-                .links
-                .iter()
-                .rposition(|l| l.map.as_ptr() as *const () == map && l.key == key)
-            {
+            let is_it = |l: &PsockLink| l.map.as_ptr() as *const () == map && l.key == key;
+            let last = (0..g.links.len()).rev().find(|at| is_it(&g.links[*at]));
+            if let Some(i) = last {
                 g.links.remove(i);
             }
             g.rx_on = false;

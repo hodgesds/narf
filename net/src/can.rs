@@ -47,7 +47,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::task::{Context, Poll};
 use narf_lib::tcb_arena::TcbVec;
-use narf_lib::tcb_map::{TcbMap, TcbQueue};
+use narf_lib::tcb_map::{TcbChunks, TcbMap, TcbQueue};
 
 use narf_lib::byte_queue::ByteQueue;
 use narf_lib::readiness::Readiness;
@@ -1017,7 +1017,7 @@ static TX_FULL: IrqSafeSpinLock<TcbMap<u32, u64>> = IrqSafeSpinLock::new(TcbMap:
 /// queue instead of the call stack. Frames that a controller
 /// has no room for stay queued, and the timer goes on with
 /// them.
-fn queue_tx_actions(actions: Vec<TxAction>) {
+fn queue_tx_actions(actions: impl IntoIterator<Item = TxAction>) {
     PENDING_TX.lock().extend(actions);
     loop {
         if PENDING_TX.lock().is_empty() || TX_DRAINING.swap(true, Ordering::AcqRel) {
@@ -2802,7 +2802,7 @@ fn j1939_register_claim(
 }
 
 fn validate_claims(now: u64) {
-    let mut actions = Vec::new();
+    let mut actions = TcbChunks::new();
     {
         let mut claims = J1939_CLAIMS.lock();
         for claim in &mut *claims {

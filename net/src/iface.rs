@@ -2092,10 +2092,15 @@ pub fn snapshot_counters() -> Vec<IfaceCounterSnapshot> {
 }
 
 pub fn snapshot_counters_in(net_ns_id: u64) -> Vec<IfaceCounterSnapshot> {
-    counters_for_namespace(IFACES.lock().as_deref().unwrap_or_default(), net_ns_id)
+    let counters = counters_for_namespace(IFACES.lock().as_deref().unwrap_or_default(), net_ns_id);
+    counters.into_iter().collect()
 }
 
-fn counters_for_namespace(entries: &[NetIfaceEntry], net_ns_id: u64) -> Vec<IfaceCounterSnapshot> {
+/// In pieces: the devices are locked, and there are as many as programs make.
+fn counters_for_namespace(
+    entries: &[NetIfaceEntry],
+    net_ns_id: u64,
+) -> TcbChunks<IfaceCounterSnapshot> {
     entries
         .iter()
         .filter(|e| e.net_ns_id == net_ns_id)
@@ -2130,7 +2135,8 @@ pub fn proc_dev_counters_in(net_ns_id: u64) -> Vec<IfaceCounterSnapshot> {
             counters.push(IfaceCounterSnapshot::empty(&driver.name));
         }
     }
-    counters
+    drop(g);
+    counters.into_iter().collect()
 }
 
 /// Snapshot every registered interface of the initial network namespace, by

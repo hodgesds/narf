@@ -93,6 +93,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::{TcbChunks, TcbSet};
 
 use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
@@ -156,7 +157,7 @@ struct Vlan {
     ingress_priority_map: [u32; 8],
     /// `egress_priority_map`: `(skb->priority, vlan_qos)` in insertion
     /// order (Linux buckets by `priority & 0xF`, newest first).
-    egress: TcbVec<(u32, u16)>,
+    egress: TcbChunks<(u32, u16)>,
     /// `real_dev_addr`: the real device's address the last time it was
     /// synced (`vlan_sync_address`).
     real_dev_addr: [u8; 6],
@@ -166,20 +167,12 @@ struct Vlan {
 
 /// A receive mode as a VLAN device passes it on: one promiscuity and one
 /// allmulti reference and one reference per address.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct RxMode {
     promisc: bool,
     allmulti: bool,
     /// `(address, unicast)`.
-    addrs: TcbVec<([u8; 6], bool)>,
-}
-
-impl PartialEq for RxMode {
-    fn eq(&self, other: &Self) -> bool {
-        self.promisc == other.promisc
-            && self.allmulti == other.allmulti
-            && self.addrs.as_slice() == other.addrs.as_slice()
-    }
+    addrs: TcbSet<([u8; 6], bool)>,
 }
 
 #[derive(Debug, Default)]
@@ -657,7 +650,7 @@ fn register_vlan_device_common(
         vid,
         flags: VLAN_FLAG_REORDER_HDR,
         ingress_priority_map: [0; 8],
-        egress: TcbVec::new(),
+        egress: TcbChunks::new(),
         real_dev_addr: real.mac,
         rx: narf_lib::tcb_arena::TcbArc::new(VlanRxMode::new()),
     };

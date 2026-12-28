@@ -19,6 +19,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::TcbChunks;
 
 use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 use narf_scheduler::narf_time::timer::msecs_to_jiffies;
@@ -317,7 +318,7 @@ fn bond_miimon_inspect(s: &mut BondState, up: &UpSet) -> bool {
 /// that calls for it, and set the bond's carrier. rtnl held.
 fn bond_miimon_commit(bond: &Arc<BondDev>, up: &UpSet) {
     let mut devs: Vec<iface::NetIfaceSnapshot> = {
-        let ids: Vec<iface::DevUid> = {
+        let ids: TcbChunks<iface::DevUid> = {
             let s = bond.state.lock();
             s.slaves
                 .iter()
@@ -329,13 +330,13 @@ fn bond_miimon_commit(bond: &Arc<BondDev>, up: &UpSet) {
     };
     devs.sort_unstable_by_key(|dev| dev.uid);
     let mut actions = ad::Actions::default();
-    let mut lb_changes: Vec<(iface::DevUid, bool)> = Vec::new();
+    let mut lb_changes: TcbChunks<(iface::DevUid, bool)> = TcbChunks::new();
     let (do_failover, hashes, changed) = {
         let mut guard = bond.state.lock();
         let s = &mut *guard;
         let mut do_failover = false;
-        let mut changed: Vec<String> = Vec::new();
-        let mut ad_changes: Vec<(usize, bool)> = Vec::new();
+        let mut changed: TcbChunks<String> = TcbChunks::new();
+        let mut ad_changes: TcbChunks<(usize, bool)> = TcbChunks::new();
         let mode = s.params.mode;
         let active_prio = s.slave(s.curr_active).map(|sl| sl.prio);
         for at in 0..s.slaves.len() {
