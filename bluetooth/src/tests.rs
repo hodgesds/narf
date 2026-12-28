@@ -1161,9 +1161,8 @@ fn one(
     }
 }
 
-/// Just Works, where the user is asked on both sides. Returns the two
-/// sessions with the responder holding the initiator's DHKey Check.
-fn run_just_works_to_consent() -> Result<GatePair, &'static str> {
+/// Just Works up to the question that is asked on both sides.
+fn run_just_works_to_question() -> Result<GatePair, &'static str> {
     use crate::smp::{Initiator, PairingState, Responder, ResponderState, SmpAttention};
 
     let mut i = Initiator::new(GateCrypto::new(0xA0), [1; 7], [2; 7]);
@@ -1191,6 +1190,15 @@ fn run_just_works_to_consent() -> Result<GatePair, &'static str> {
     {
         return Err("initiator went on without asking its user");
     }
+    Ok((i, r))
+}
+
+/// [`run_just_works_to_question`], and on to where the responder holds the
+/// initiator's DHKey Check.
+fn run_just_works_to_consent() -> Result<GatePair, &'static str> {
+    use crate::smp::ResponderState;
+
+    let (mut i, mut r) = run_just_works_to_question()?;
     let ea = one(i.confirm_numeric_comparison(true))?;
     // The initiator's DHKey Check does not wait for our user.
     let quiet = r.feed(&ea).map_err(|_| "responder rejected Ea")?;
@@ -1229,6 +1237,20 @@ fn smoke_smp_just_works_waits_for_the_user() -> TestResult {
         || r.state != ResponderState::Failed
     {
         return TestResult::Fail("declined Just Works pairing did not fail");
+    }
+
+    // A DHKey Check that is wrong does not wait for the user.
+    let (mut i, mut r) = match run_just_works_to_question() {
+        Ok(p) => p,
+        Err(e) => return TestResult::Fail(e),
+    };
+    let mut ea = match one(i.confirm_numeric_comparison(true)) {
+        Ok(ea) => ea,
+        Err(e) => return TestResult::Fail(e),
+    };
+    ea.payload[0] ^= 1;
+    if r.feed(&ea) != Err(PairingError::BadDhKeyCheck) {
+        return TestResult::Fail("a wrong DHKey Check was held for the user");
     }
     TestResult::Pass
 }
@@ -1309,6 +1331,46 @@ fn smoke_smp_protection_is_given_or_refused() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("bluetooth/smp", smoke_smp_protection_is_given_or_refused);
+
+/// The answer to a peer that asks for a pairing has the protection and the
+/// keypress notifications of its AuthReq, as either role.
+fn smoke_smp_answer_follows_the_peer() -> TestResult {
+    use crate::smp::{
+        Initiator, IoCapability, PairingFeatureExchange, Responder, AUTH_BONDING, AUTH_KEYPRESS,
+        AUTH_MITM, AUTH_SC, SMP_PAIRING_REQUEST,
+    };
+
+    let io = IoCapability::DisplayYesNo;
+    let plain = AUTH_BONDING | AUTH_SC;
+    for auth_req in [
+        plain,
+        plain | AUTH_MITM,
+        plain | AUTH_KEYPRESS,
+        plain | AUTH_MITM | AUTH_KEYPRESS,
+    ] {
+        let request = PairingFeatureExchange {
+            io_capability: io as u8,
+            oob_data_flag: 0,
+            auth_req,
+            max_encryption_key_size: 16,
+            initiator_key_distribution: 0,
+            responder_key_distribution: 0,
+        };
+        let mut r = Responder::with_io_capability(GateCrypto::new(0xB0), [1; 7], [2; 7], io);
+        let response = match one(r.feed(&request.encode(SMP_PAIRING_REQUEST))) {
+            Ok(pdu) => pdu,
+            Err(e) => return TestResult::Fail(e),
+        };
+        let mut i = Initiator::with_io_capability(GateCrypto::new(0xA0), [1; 7], [2; 7], io);
+        i.match_peer(auth_req);
+        let asked = i.start();
+        if response.payload.get(2) != Some(&auth_req) || asked.payload.get(2) != Some(&auth_req) {
+            return TestResult::Fail("the AuthReq does not follow the peer's");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bluetooth/smp", smoke_smp_answer_follows_the_peer);
 
 /// The key is as long as the shorter of the two sides can use, from 7 octets
 /// on, and a full one where the link needs FIPS. A PDU too short to say is

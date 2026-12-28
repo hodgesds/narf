@@ -4807,6 +4807,14 @@ impl SmpSession {
         method != smp::PairingMethod::JustWorks
     }
 
+    /// The level the pairing is to give, or gives, the link.
+    fn required_level(&self) -> u8 {
+        match self {
+            SmpSession::Responder(r) => r.required_level,
+            SmpSession::Initiator(i) => i.required_level,
+        }
+    }
+
     /// How many octets of its key the pairing agreed to use.
     fn key_size(&self) -> u8 {
         match self {
@@ -5062,8 +5070,8 @@ impl PumpCore {
     }
 
     /// The pairing behind [`Self::smp_initiate_pairing_with_io`], for a
-    /// link that needs `level`: from HIGH on it gives an authenticated key
-    /// or none.
+    /// link that needs `level`, or has been asked for more before: from HIGH
+    /// on it gives an authenticated key or none.
     fn start_pairing(
         &mut self,
         handle: u16,
@@ -5092,6 +5100,9 @@ impl PumpCore {
         if let Some(oob) = crate::mgmt::remote_oob(self.index as u16, &peer) {
             initiator.set_peer_oob(oob);
         }
+        let level = self
+            .connection_mut(handle)
+            .map_or(level, |conn| conn.cipher.ask_level(level));
         initiator.require_level(level);
         if crate::mgmt::uses_debug_keys(self.index as u16) {
             initiator.use_debug_key();
@@ -5797,7 +5808,7 @@ impl PumpCore {
                                 if let Some(ltk) =
                                     session_ltk.filter(|_| req.ediv == 0 && req.random_number == 0)
                                 {
-                                    Some(ltk)
+                                    Some((ltk, conn.cipher.pending_level))
                                 } else {
                                     self.bonds
                                         .lookup_for_ltk_request(
@@ -5806,14 +5817,17 @@ impl PumpCore {
                                             req.random_number,
                                         )
                                         .filter(|b| self.may_use(b))
-                                        .map(Bond::sized_ltk)
+                                        .map(|b| (b.sized_ltk(), b.sec_level()))
                                 }
                             }
                             None => None,
                         }
                     };
                     match reply {
-                        Some(ltk) => {
+                        Some((ltk, level)) => {
+                            if let Some(conn) = self.connection_mut(req.handle) {
+                                conn.cipher.pending_level = level;
+                            }
                             let mut params = Vec::with_capacity(18);
                             params.extend_from_slice(&req.handle.to_le_bytes());
                             params.extend_from_slice(&ltk);
@@ -6677,9 +6691,15 @@ impl PumpCore {
             return;
         }
         let running = self.connections[conn_idx].smp.is_some();
-        if running && pdu.code == smp::SMP_SECURITY_REQUEST {
-            // What the peer asks for is under way (Linux's
-            // `smp_sig_channel` drops it too).
+        if running
+            && matches!(
+                pdu.code,
+                smp::SMP_SECURITY_REQUEST | smp::SMP_PAIRING_KEYPRESS_NOTIFICATION
+            )
+        {
+            // What the peer asks for is under way, and which keys its user
+            // presses is of no interest (Linux's `smp_sig_channel` drops
+            // both too).
             self.stats.frames_dropped_unrouted_cid += 1;
             return;
         }
@@ -6698,6 +6718,7 @@ impl PumpCore {
             Some(err) => SmpFeedOutcome::failed(&err, matches!(session, SmpSession::Initiator(_))),
             None => session.feed(pdu, peer),
         };
+        conn.cipher.pending_level = session.required_level();
         self.apply_smp_outcome(conn_idx, outcome);
     }
 
@@ -6784,6 +6805,8 @@ impl PumpCore {
             let mut initiator = Initiator::with_io_capability(NarfSmpCrypto, local, on_air, io);
             initiator.offer(self.key_offer());
             initiator.match_peer(pdu.payload.first().copied().unwrap_or(0));
+            let cipher = &mut self.connections[conn_idx].cipher;
+            initiator.required_level = cipher.ask_level(initiator.required_level);
             if let Some(oob) = oob {
                 initiator.set_peer_oob(oob);
             }
@@ -6797,7 +6820,8 @@ impl PumpCore {
         }
         let mut responder = Responder::with_io_capability(NarfSmpCrypto, on_air, local, io);
         responder.offer(self.key_offer());
-        responder.required_level = self.central_answered(conn_idx).unwrap_or(BT_SECURITY_LOW);
+        let _ = self.central_answered(conn_idx);
+        responder.required_level = self.connections[conn_idx].cipher.pending_level;
         if let Some(oob) = oob {
             responder.set_peer_oob(oob);
         }
@@ -6835,9 +6859,14 @@ impl PumpCore {
         let has = self
             .link_state(self.connections[conn_idx].handle)
             .map_or(BT_SECURITY_LOW, |link| link.sec_level);
+        let needs = if has >= asked {
+            has
+        } else {
+            self.connections[conn_idx].cipher.ask_level(asked)
+        };
         let bonded = self
             .bond_of(conn_idx)
-            .is_some_and(|b| b.sec_level() >= asked.max(has));
+            .is_some_and(|b| b.sec_level() >= needs);
         let started = bonded && self.start_from_bond(conn_idx);
         started || has >= asked
     }
@@ -23331,7 +23360,9 @@ mod tests {
 
     /// A peer gets the protection against a middleman that it asks for, or is
     /// told why it cannot, whichever side sends the Pairing Request. So is
-    /// one that does no Secure Connections or only short keys.
+    /// one that does no Secure Connections or only short keys. Asking again
+    /// for less does not help on the same link, until that is encrypted with
+    /// the key of a bond.
     fn smoke_pump_smp_refuses_what_it_cannot_give() -> TestResult {
         let failed = |reason| [alloc::vec![smp::SMP_PAIRING_FAILED, reason]];
         let peripheral = run_fixture(|| {
@@ -23346,12 +23377,19 @@ mod tests {
                 smp888_replenish(&fake, SMP888_HANDLE);
                 smp888_step_acls(&fake, &[acl], SMP888_HANDLE)
             };
-            if ask(0x0D, 16) != failed(smp::SMP_FAILED_AUTH_REQUIREMENTS)
-                || ask(0x01, 16) != failed(smp::SMP_FAILED_AUTH_REQUIREMENTS)
+            if ask(0x01, 16) != failed(smp::SMP_FAILED_AUTH_REQUIREMENTS)
                 || ask(0x09, 6) != failed(smp::SMP_FAILED_ENCRYPTION_KEY_SIZE)
+                || ask(0x0D, 16) != failed(smp::SMP_FAILED_AUTH_REQUIREMENTS)
             {
                 return Err("a request was not refused with its reason");
             }
+            if ask(0x09, 16) != failed(smp::SMP_FAILED_AUTH_REQUIREMENTS) {
+                return Err("a peer got the link for less than it had asked for");
+            }
+            let _ = store_bond(0, id_bond(SMP888_PEER_ADDR, [0x5C; 16]));
+            fake.enqueue_event(smp888_ltk_request_event(SMP888_HANDLE, 0, 0));
+            fake.enqueue_event(smp888_encryption_change_event(SMP888_HANDLE, 0, 1));
+            let _ = pump_once(0);
             if ask(0x09, 7).first().and_then(|pdu| pdu.first()) != Some(&smp::SMP_PAIRING_RESPONSE)
             {
                 return Err("a request that can be met was refused");
@@ -23361,13 +23399,13 @@ mod tests {
         if !matches!(peripheral, TestResult::Pass) {
             return peripheral;
         }
-        run_fixture(|| {
+        let as_central = |asks: &[u8], refuses: bool| -> Result<(), &'static str> {
             test_entropy::install_stream(0x0123_4567_89AB_CDEF);
             let fake = Arc::new(ScriptedTransport::new());
             let handle = gatt_client_bring_up_connected(fake.clone())?;
             set_bondable(true);
             set_io_capability(smp::IoCapability::DisplayYesNo);
-            for auth_req in [0x0Du8, 0x09] {
+            for &auth_req in asks {
                 smp888_replenish(&fake, handle);
                 let ask = smp888_acl(handle, smp::SMP_SECURITY_REQUEST, &[auth_req]);
                 let out = smp888_step_acls(&fake, &[ask], handle);
@@ -23377,13 +23415,17 @@ mod tests {
                 let features = [0x03, 0x00, 0x09, 16, 0x00, 0x00];
                 let answer = smp888_acl(handle, smp::SMP_PAIRING_RESPONSE, &features);
                 let out = smp888_step_acls(&fake, &[answer], handle);
-                let refused = out == failed(smp::SMP_FAILED_AUTH_REQUIREMENTS);
-                if refused != (auth_req == 0x0D) {
+                if refuses != (out == failed(smp::SMP_FAILED_AUTH_REQUIREMENTS)) {
                     return Err("the peer did not get what it had asked for");
                 }
             }
             Ok(())
-        })
+        };
+        let plain = run_fixture(|| as_central(&[0x09], false));
+        if !matches!(plain, TestResult::Pass) {
+            return plain;
+        }
+        run_fixture(|| as_central(&[0x0D, 0x09], true))
     }
     kernel_test_in!("bluetooth/pump", smoke_pump_smp_refuses_what_it_cannot_give);
 

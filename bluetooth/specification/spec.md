@@ -900,7 +900,8 @@ identity and complete firmware/protocol enable before generic HCI commands.
   peer's OOB hash against its public key, exchanges the nonces
   with no confirm values, and uses the OOB randoms as the f6 R
   values. A responder whose user is still typing or comparing
-  keeps the one PDU the initiator may send meanwhile. The IO
+  keeps the one PDU the initiator may send meanwhile; a DHKey Check is
+  verified when it comes, and answered on the user's yes. The IO
   capability (and its MITM bit) is configurable
   per session via `with_io_capability`, not hardcoded.
   The feature exchange ends with Pairing Failed where the two sides
@@ -912,9 +913,13 @@ identity and complete firmware/protocol enable before generic HCI commands.
   Request, unless this side has neither input nor output; Encryption Key
   Size (0x06) when the shorter of the two sizes is below 7 octets, or
   below 16 for FIPS. The LTK has the size agreed on, with zeroes above it.
-  A response has the MITM bit of its request, or sets it when the link
-  needs it; a Pairing Request that answers a Security Request has that
-  one's. A PDU that is too short is Invalid Parameters (0x0A). Crypto
+  What was asked of a link stays asked (`LinkCipher::pending_level`, Linux
+  `pending_sec_level`): a peer that was refused does not get the link for
+  less by asking again, until a key has been made for it or a bond's key is
+  used on it.
+  A response has the MITM and keypress bits of its request, and the first
+  also when the link needs it; a Pairing Request that answers a Security
+  Request has that one's. Keypress Notifications are ignored. A PDU that is too short is Invalid Parameters (0x0A). Crypto
   primitives injected through `SmpCrypto` trait (P-256 keygen +
   DH, AES-CMAC, RNG); keygen and RNG return `None` without entropy
   and DH returns `None` for a point off the curve. A session draws

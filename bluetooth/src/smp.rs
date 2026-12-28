@@ -156,6 +156,9 @@ pub const AUTH_MITM: u8 = 1 << 2;
 pub const AUTH_SC: u8 = 1 << 3; // Secure Connections (LE-SC)
 pub const AUTH_KEYPRESS: u8 = 1 << 4;
 pub const AUTH_CT2: u8 = 1 << 5; // h7 KDF (BR/EDR cross-transport)
+/// What this side sets as its peer does in the pairing that the peer asks
+/// for (Linux `smp_cmd_pairing_req`, "match remote").
+const AUTH_FOLLOWED: u8 = AUTH_MITM | AUTH_KEYPRESS;
 
 /// Shortest encryption key, in octets, that a pairing agrees to (Linux
 /// `SMP_MIN_ENC_KEY_SIZE`, §2.3.4).
@@ -307,6 +310,16 @@ pub fn level_asked_for(own_io: u8, auth_req: u8) -> u8 {
         BT_SECURITY_FIPS
     } else {
         BT_SECURITY_HIGH
+    }
+}
+
+/// The `BT_SECURITY_*` level of a key from `method` (Linux
+/// `smp_cmd_public_key`).
+fn level_of(method: PairingMethod) -> u8 {
+    if method == PairingMethod::JustWorks {
+        BT_SECURITY_MEDIUM
+    } else {
+        BT_SECURITY_FIPS
     }
 }
 
@@ -998,8 +1011,9 @@ pub struct Initiator<C: SmpCrypto> {
     /// is called.
     pub numeric_comparison: Option<u32>,
     /// The `BT_SECURITY_*` level the key has to give the link (Linux
-    /// `pending_sec_level`, see [`Self::require_level`]).
-    required_level: u8,
+    /// `pending_sec_level`, see [`Self::require_level`]), and from the
+    /// peer's public key on the one that it gives.
+    pub required_level: u8,
     /// How many octets of the key the two sides use.
     pub key_size: u8,
     /// One of the two sides used the debug key pair.
@@ -1177,7 +1191,8 @@ impl<C: SmpCrypto> Initiator<C> {
     /// side has neither input nor output. Set before [`Self::start`].
     pub fn match_peer(&mut self, auth_req: u8) {
         self.required_level = level_asked_for(self.features.io_capability, auth_req);
-        self.features.auth_req = (self.features.auth_req & !AUTH_MITM) | (auth_req & AUTH_MITM);
+        self.features.auth_req =
+            (self.features.auth_req & !AUTH_FOLLOWED) | (auth_req & AUTH_FOLLOWED);
     }
 
     /// Use the debug key pair (Linux `HCI_USE_DEBUG_KEYS`). Set before
@@ -1495,6 +1510,7 @@ impl<C: SmpCrypto> Initiator<C> {
             }
         };
         self.debug_key |= is_debug_key(&self.peer_pub_x, &self.peer_pub_y);
+        self.required_level = level_of(self.method);
 
         match self.method {
             PairingMethod::PasskeyEntryInitiatorDisplays
@@ -1830,6 +1846,7 @@ pub struct Responder<C: SmpCrypto> {
     /// The `BT_SECURITY_*` level the key has to give the link (Linux
     /// `pending_sec_level`): from HIGH on, the pairing ends with
     /// [`PairingError::AuthRequirements`] when it can only be Just Works.
+    /// From the peer's public key on it is the one that the key gives.
     pub required_level: u8,
     /// How many octets of the key the two sides use.
     pub key_size: u8,
@@ -2095,10 +2112,12 @@ impl<C: SmpCrypto> Responder<C> {
             ResponderState::PasskeyWaitRandom => self.on_passkey_random(rx),
             ResponderState::WaitDhKeyCheck => self.on_dhkey_check(rx),
             ResponderState::WaitDistribution => self.on_distribution(rx),
-            // The initiator's user may be quicker than ours.
+            // The initiator's user may be quicker than ours. A check that
+            // is wrong ends the pairing at once.
             ResponderState::WaitUserConfirm
                 if rx.code == SMP_PAIRING_DHKEY_CHECK && self.held.is_none() =>
             {
+                self.verify_dhkey_check(rx)?;
                 self.held = Some(rx.clone());
                 Ok(Vec::new())
             }
@@ -2191,7 +2210,9 @@ impl<C: SmpCrypto> Responder<C> {
             }
             mitm = AUTH_MITM;
         }
-        self.features_local.auth_req = (self.features_local.auth_req & !AUTH_MITM) | mitm;
+        self.features_local.auth_req = (self.features_local.auth_req & !AUTH_FOLLOWED)
+            | (peer.auth_req & AUTH_FOLLOWED)
+            | mitm;
         self.key_size = agreed_key_size(
             self.required_level,
             self.features_local.max_encryption_key_size,
@@ -2269,6 +2290,7 @@ impl<C: SmpCrypto> Responder<C> {
             }
         };
         self.debug_key |= is_debug_key(&self.peer_pub_x, &self.peer_pub_y);
+        self.required_level = level_of(self.method);
 
         if self.method == PairingMethod::OutOfBand {
             // The peer's OOB hash binds its public key to the
@@ -2466,18 +2488,15 @@ impl<C: SmpCrypto> Responder<C> {
         Ok(nb)
     }
 
-    fn on_dhkey_check(&mut self, rx: &Pdu) -> Result<Vec<Pdu>, PairingError> {
-        if rx.code != SMP_PAIRING_DHKEY_CHECK {
-            return Err(PairingError::Protocol);
-        }
+    /// Verify Ea = f6(MacKey, Na, Nb, R, IOcapA, A, B) (§2.2.8 table
+    /// 2.2), with R our own `r` (zero for Just Works / Numeric
+    /// Comparison, our OOB random for OOB, the passkey for Passkey
+    /// Entry). A mismatch aborts the pairing (Pairing Failed 0x0B at the
+    /// caller).
+    fn verify_dhkey_check(&mut self, rx: &Pdu) -> Result<(), PairingError> {
         if rx.payload.len() < 16 {
             return Err(PairingError::InvalidParameters);
         }
-        // Verify Ea = f6(MacKey, Na, Nb, R, IOcapA, A, B)
-        // (§2.2.8 table 2.2), with R our own `r` (zero for Just
-        // Works / Numeric Comparison, our OOB random for OOB, the
-        // passkey for Passkey Entry). A mismatch aborts the
-        // pairing (Pairing Failed 0x0B at the caller).
         let want_ea = dhkey_check_value(
             &self.crypto,
             &self.mac_key,
@@ -2494,6 +2513,14 @@ impl<C: SmpCrypto> Responder<C> {
             self.state = ResponderState::Failed;
             return Err(PairingError::BadDhKeyCheck);
         }
+        Ok(())
+    }
+
+    fn on_dhkey_check(&mut self, rx: &Pdu) -> Result<Vec<Pdu>, PairingError> {
+        if rx.code != SMP_PAIRING_DHKEY_CHECK {
+            return Err(PairingError::Protocol);
+        }
+        self.verify_dhkey_check(rx)?;
         // Answer with Eb — the swapped form (§2.2.8 table 2.2),
         // with R the peer's `r`.
         let eb = dhkey_check_value(

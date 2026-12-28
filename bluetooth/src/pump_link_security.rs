@@ -91,6 +91,11 @@ pub(super) struct LinkCipher {
     /// LE only: the level this side has asked the central for with a
     /// Security Request that is not answered yet.
     asked_central: Option<u8>,
+    /// LE only: the most that either side has asked of the link since a
+    /// key was last made or used for it, which the next key has to give
+    /// (Linux `pending_sec_level`). A peer whose wish could not be met does
+    /// not get the link for less by asking again.
+    pub(super) pending_level: u8,
     /// LE only: when the pairing under way has taken too long.
     smp_deadline: Option<Deadline>,
     /// Channels left without the encryption they ask for, and when they
@@ -105,6 +110,13 @@ impl LinkCipher {
     /// [`SMP_TIMEOUT_MS`] from here.
     pub(super) fn note_smp_sent(&mut self) {
         self.smp_deadline = Some(Deadline::after_ms(SMP_TIMEOUT_MS));
+    }
+
+    /// The LE link is asked for `level`. Returns what the next key has to
+    /// give it ([`Self::pending_level`]).
+    pub(super) fn ask_level(&mut self, level: u8) -> u8 {
+        self.pending_level = self.pending_level.max(level);
+        self.pending_level
     }
 
     /// Whether the key's length is known to be too short for any channel.
@@ -910,6 +922,7 @@ impl PumpCore {
         if self.securing(conn_idx) {
             return true;
         }
+        let level = self.connections[conn_idx].cipher.ask_level(level);
         // Only the central starts LE encryption or pairing.
         if !self.central.is_link(handle) {
             return self.ask_central(conn_idx, level);
@@ -948,8 +961,8 @@ impl PumpCore {
         true
     }
 
-    /// The central has begun to pair. The level this side had asked it
-    /// for, if it had.
+    /// The central has begun to pair, or will not. The level this side had
+    /// asked it for, if it had.
     pub(super) fn central_answered(&mut self, conn_idx: usize) -> Option<u8> {
         self.connections[conn_idx].cipher.asked_central.take()
     }
