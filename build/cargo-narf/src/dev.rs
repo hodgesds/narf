@@ -62,6 +62,8 @@ mod hibernate_e2e;
 mod http3_smoke;
 mod kallsyms;
 mod kaslr_knob;
+#[cfg(test)]
+mod lock_heads;
 /// The `affected` subcommand: crate reverse-dependency closure → the set
 /// of CI jobs/subsystems a diff can affect. Its pure core is unit-tested.
 mod net_robust;
