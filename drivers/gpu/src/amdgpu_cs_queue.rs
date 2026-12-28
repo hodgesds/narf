@@ -424,10 +424,10 @@ mod tests {
         emitted: core::sync::atomic::AtomicUsize,
     }
     impl TestEngine {
-        async fn drain(self: Arc<Self>) {
-            while let Some((job, ready)) = self.queue.next(0xfeed_a411).await {
+        async fn drain(this: narf_lib::tcb_arena::TcbArc<Self>) {
+            while let Some((job, ready)) = this.queue.next(0xfeed_a411).await {
                 ready.unwrap();
-                self.emitted.fetch_add(1, Ordering::Relaxed);
+                this.emitted.fetch_add(1, Ordering::Relaxed);
                 job.disarm();
             }
         }
@@ -441,15 +441,15 @@ mod tests {
     }
 
     fn amd_idle_worker_wakes_once_per_burst_and_releases_owner() -> TestResult {
-        let engine = Arc::new(TestEngine {
+        let engine = narf_lib::tcb_arena::TcbArc::new(TestEngine {
             queue: SubmitQueue::new(),
             emitted: core::sync::atomic::AtomicUsize::new(0),
         });
         let ctx = narf_lib::tcb_arena::TcbArc::new(Health::default());
         assert!(matches!(
-            engine
-                .queue
-                .enqueue(job(0, &ctx, None), || None::<Arc<TestEngine>>),
+            engine.queue.enqueue(job(0, &ctx, None), || None::<
+                narf_lib::tcb_arena::TcbArc<TestEngine>,
+            >),
             Err(FsError::NoDevice)
         ));
         let first = engine
@@ -463,7 +463,7 @@ mod tests {
         let mut cx = Context::from_waker(&waker);
         assert!(task.as_mut().poll(&mut cx).is_pending());
         assert_eq!(engine.emitted.load(Ordering::Relaxed), 1);
-        assert_eq!(Arc::strong_count(&engine), 1);
+        assert_eq!(narf_lib::tcb_arena::TcbArc::strong_count(&engine), 1);
         for seq in 2..5 {
             assert!(engine
                 .queue

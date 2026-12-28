@@ -37,7 +37,7 @@ fn fence() -> Arc<BinaryFence> {
 fn ioctl(
     nr: u32,
     arg: &mut [u8],
-    table: &SharedRegistryLock<SyncObjTable>,
+    table: &narf_lib::sync::IrqSafeSpinLock<SyncObjTable>,
     timeline: bool,
 ) -> Result<u64, FsError> {
     dispatch_sync(nr, arg.as_mut_ptr() as usize, table, timeline).unwrap()
@@ -47,7 +47,7 @@ fn ioctl(
 fn ioctl_files(
     nr: u32,
     arg: &mut [u8],
-    table: &SharedRegistryLock<SyncObjTable>,
+    table: &narf_lib::sync::IrqSafeSpinLock<SyncObjTable>,
     files: &dyn IoctlContext,
 ) -> Result<u64, FsError> {
     match step(
@@ -98,7 +98,11 @@ fn timeline_wait_req(handles: &[u32], points: &[u64], timeout: i64, flags: u32) 
     b
 }
 
-fn query(table: &SharedRegistryLock<SyncObjTable>, handle: u32, flags: u32) -> Option<u64> {
+fn query(
+    table: &narf_lib::sync::IrqSafeSpinLock<SyncObjTable>,
+    handle: u32,
+    flags: u32,
+) -> Option<u64> {
     let handles = [handle];
     let mut points = [0u64; 1];
     let mut b = timeline_array(&handles, &points, flags);
@@ -311,7 +315,7 @@ kernel_test_in!("drivers/gpu/drm-sync", sync_timeline_points_never_nest);
 fn sync_timeline_sync_file_round_trips_keep_their_length() -> TestResult {
     use crate::drm::syncobj_ioctl::{SYNCOBJ_FD_SYNC_FILE as SF, SYNCOBJ_FD_TIMELINE as TL};
     let files = Files::default();
-    let table = SharedRegistryLock::new(SyncObjTable::new());
+    let table = narf_lib::sync::IrqSafeSpinLock::new(SyncObjTable::new());
     let handle = table.lock().create(0).unwrap();
     let core = table.lock().get(handle).unwrap().core().clone();
     let fences = [DeviceFence::new(0, 0), DeviceFence::new(9, 1)];
@@ -358,7 +362,7 @@ kernel_test_in!(
 
 /// CREATE/DESTROY/RESET/SIGNAL/WAIT errnos as `drm_syncobj.c` returns them.
 fn sync_binary_ioctl_errnos() -> TestResult {
-    let table = SharedRegistryLock::new(SyncObjTable::new());
+    let table = narf_lib::sync::IrqSafeSpinLock::new(SyncObjTable::new());
     let create = |flags: u32| {
         let mut b = [0u8; 8];
         b[4..8].copy_from_slice(&flags.to_le_bytes());
@@ -477,7 +481,7 @@ kernel_test_in!("drivers/gpu/drm-sync", sync_binary_ioctl_errnos);
 /// TIMELINE_WAIT, QUERY, TRANSFER and TIMELINE_SIGNAL: -EOPNOTSUPP without
 /// DRIVER_SYNCOBJ_TIMELINE, then their semantics and errnos.
 fn sync_timeline_ioctls() -> TestResult {
-    let table = SharedRegistryLock::new(SyncObjTable::new());
+    let table = narf_lib::sync::IrqSafeSpinLock::new(SyncObjTable::new());
     let a = table.lock().create(0).unwrap();
     let b = table.lock().create(0).unwrap();
     for nr in [0xca, 0xcb, 0xcc, 0xcd, 0xcf] {
@@ -770,8 +774,8 @@ fn sync_syncobj_and_sync_file_fds() -> TestResult {
     use crate::drm::syncobj_ioctl::{SYNCOBJ_FD_SYNC_FILE as SF, SYNCOBJ_FD_TIMELINE as TL};
     let files = Files::default();
     let (ta, tb) = (
-        SharedRegistryLock::new(SyncObjTable::new()),
-        SharedRegistryLock::new(SyncObjTable::new()),
+        narf_lib::sync::IrqSafeSpinLock::new(SyncObjTable::new()),
+        narf_lib::sync::IrqSafeSpinLock::new(SyncObjTable::new()),
     );
     let a = ta.lock().create(0).unwrap();
     // No descriptor table (a kernel caller): -EOPNOTSUPP.
@@ -931,7 +935,7 @@ kernel_test_in!(
 fn sync_wait_any_wakes_for_second_point_through_ioctl() -> TestResult {
     use core::task::{Context, Waker};
     let files = Files::default();
-    let table = SharedRegistryLock::new(SyncObjTable::new());
+    let table = narf_lib::sync::IrqSafeSpinLock::new(SyncObjTable::new());
     let handles = {
         let mut table = table.lock();
         [table.create(0).unwrap(), table.create(0).unwrap()]
@@ -973,7 +977,7 @@ kernel_test_in!(
 /// signals; a freed syncobj never signals.
 fn sync_eventfd() -> TestResult {
     let files = Files::default();
-    let table = SharedRegistryLock::new(SyncObjTable::new());
+    let table = narf_lib::sync::IrqSafeSpinLock::new(SyncObjTable::new());
     let h = table.lock().create(0).unwrap();
     let not_eventfd = files.install_file(Arc::new(Plain(None)), true).unwrap();
     let req = |handle: u32, flags: u32, fd: i32, pad: u32| {
@@ -1051,7 +1055,7 @@ kernel_test_in!("drivers/gpu/drm-sync", sync_eventfd);
 /// one, the boot CPU, stuck in one long poll, the eventfd is signalled still.
 fn sync_eventfd_is_signalled_without_the_boot_cpu() -> TestResult {
     let files = Files::default();
-    let table = SharedRegistryLock::new(SyncObjTable::new());
+    let table = narf_lib::sync::IrqSafeSpinLock::new(SyncObjTable::new());
     let handle = table.lock().create(0).unwrap();
     let core = table.lock().get(handle).unwrap().core().clone();
     let gate = fence();
@@ -1244,7 +1248,7 @@ struct Rig {
     gem: crate::amdgpu_gem::GemState,
     vm: crate::amdgpu_vm::VmState,
     ctx: crate::amdgpu_ctx::CtxState,
-    syncobjs: SharedRegistryLock<SyncObjTable>,
+    syncobjs: narf_lib::sync::IrqSafeSpinLock<SyncObjTable>,
     bo_lists: crate::amdgpu_bo_list::BoListTable,
     ctx_id: u32,
     card: u32,
@@ -1256,7 +1260,7 @@ impl Rig {
             gem: crate::amdgpu_gem::GemState::for_card(card),
             vm: crate::amdgpu_vm::VmState::new(),
             ctx: crate::amdgpu_ctx::CtxState::new(),
-            syncobjs: SharedRegistryLock::new(SyncObjTable::new()),
+            syncobjs: narf_lib::sync::IrqSafeSpinLock::new(SyncObjTable::new()),
             bo_lists: crate::amdgpu_bo_list::BoListTable::new(),
             ctx_id: 0,
             card,

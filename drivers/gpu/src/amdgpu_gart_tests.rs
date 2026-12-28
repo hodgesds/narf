@@ -119,7 +119,7 @@ fn gart_fence_page_gets_an_entry_and_keeps_it() -> TestResult {
     let fixture = Fixture::new(0x9d31_b001);
     let gem = GemState::new();
     let (_, object) = page(&gem);
-    let buffer = FenceBuffer::new(object.mapping(), 16);
+    let buffer = FenceBuffer::new(crate::amdgpu_gem::GemObject::mapping(&object), 16);
     let first = fixture.writes(Some(&buffer)).unwrap();
     let address = START + GPU_PAGE_SIZE + 16;
     if first.user_fence != Some((address, 7)) || first.flush.is_none() {
@@ -136,7 +136,7 @@ fn gart_fence_page_gets_an_entry_and_keeps_it() -> TestResult {
         return TestResult::Fail("a job before the flush ran does without it");
     }
     fixture.run(first);
-    let next = FenceBuffer::new(object.mapping(), 24);
+    let next = FenceBuffer::new(crate::amdgpu_gem::GemObject::mapping(&object), 24);
     let later = fixture.writes(Some(&next)).unwrap();
     if later.user_fence != Some((address + 8, 7)) || later.flush.is_some() {
         return TestResult::Fail("the entry did not stay with its page");
@@ -157,7 +157,7 @@ fn gart_freed_page_waits_for_a_later_flush() -> TestResult {
     let fixture = Fixture::new(0x9d31_b002);
     let gem = GemState::new();
     let (handle, object) = page(&gem);
-    let buffer = FenceBuffer::new(object.mapping(), 0);
+    let buffer = FenceBuffer::new(crate::amdgpu_gem::GemObject::mapping(&object), 0);
     let early = fixture.writes(Some(&buffer)).unwrap();
     drop(object);
     gem.remove(handle);
@@ -197,7 +197,7 @@ fn gart_full_window_gives_away_unused_entries_alone() -> TestResult {
     let fixture = Fixture::new(0x9d31_b003);
     let gem = GemState::new();
     let mut buffers: Vec<_> = (1..PAGES)
-        .map(|_| FenceBuffer::new(page(&gem).1.mapping(), 0))
+        .map(|_| FenceBuffer::new(crate::amdgpu_gem::GemObject::mapping(&page(&gem).1), 0))
         .collect();
     for (at, buffer) in buffers.iter().enumerate() {
         let address = START + (at as u64 + 1) * GPU_PAGE_SIZE;
@@ -206,7 +206,7 @@ fn gart_full_window_gives_away_unused_entries_alone() -> TestResult {
         }
     }
     let (_, object) = page(&gem);
-    let extra = FenceBuffer::new(object.mapping(), 0);
+    let extra = FenceBuffer::new(crate::amdgpu_gem::GemObject::mapping(&object), 0);
     if fixture.writes(Some(&extra)) != Err(FsError::OutOfMemory) {
         return TestResult::Fail("an entry in use was given away");
     }
@@ -240,8 +240,8 @@ fn gart_window_starts_anew_with_the_queues() -> TestResult {
     let fixture = Fixture::new(0x9d31_b004);
     let gem = GemState::new();
     let ((_, kept), (handle, freed)) = (page(&gem), page(&gem));
-    let kept = FenceBuffer::new(kept.mapping(), 0);
-    let gone = FenceBuffer::new(freed.mapping(), 0);
+    let kept = FenceBuffer::new(crate::amdgpu_gem::GemObject::mapping(&kept), 0);
+    let gone = FenceBuffer::new(crate::amdgpu_gem::GemObject::mapping(&freed), 0);
     fixture.writes(Some(&kept)).unwrap();
     let first = fixture.writes(Some(&gone)).unwrap();
     fixture.run(first);

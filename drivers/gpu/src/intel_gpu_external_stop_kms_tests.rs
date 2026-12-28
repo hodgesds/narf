@@ -11,7 +11,7 @@ fn smoke_gen12_external_drain_gate_raw_fifo_refuses_new_arm_without_dma_or_succe
     };
     let q = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(SharedRegistryLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     let p = MockPlatform::new();
     let mut worker = Worker {
         device: Arc::new(p.gen12(Gen12Platform::AlderLakeP)),
@@ -52,7 +52,7 @@ fn smoke_gen12_external_drain_cancel_and_master_close_keep_existing_primary_dma(
     let b = frame(&mode, 7).unwrap();
     let q = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(SharedRegistryLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     let p = MockPlatform::new();
     let mut worker = Worker {
         device: Arc::new(p.gen12(Gen12Platform::TigerLake)),
@@ -123,7 +123,7 @@ fn smoke_gen12_primary_family_inventory_raw_fifo_ignores_absent_planes_but_refus
         };
         let q = queue::Queue::new(active_mode);
         let cpu = Cpu::new();
-        let events = Events::new(SharedRegistryLock::new(Default::default()));
+        let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
         let p = MockPlatform::new();
         let mut worker = Worker {
             device: Arc::new(p.gen12(family)),
@@ -142,7 +142,7 @@ fn smoke_gen12_primary_family_inventory_raw_fifo_ignores_absent_planes_but_refus
             let fb = frame(&mode, 7).unwrap();
             let q = queue::Queue::new(mode);
             let cpu = Cpu::new();
-            let events = Events::new(SharedRegistryLock::new(Default::default()));
+            let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
             let p = MockPlatform::new();
             let mut worker = Worker {
                 device: Arc::new(p.gen12(family)),

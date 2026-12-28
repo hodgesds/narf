@@ -4872,7 +4872,7 @@ pub mod tests {
                             let object = self
                                 .user_batches
                                 .get(&(root, address))
-                                .and_then(alloc::sync::Weak::upgrade)
+                                .and_then(narf_lib::tcb_arena::TcbWeak::upgrade)
                                 .expect("resident PPGTT batch");
                             let mut bytes = [0; 8];
                             object.read(0, &mut bytes).expect("batch bytes");
@@ -5076,7 +5076,7 @@ pub mod tests {
         let handle = gem.create(4096, |_, _| Ok(())).unwrap();
         let object = gem.object(handle).unwrap();
         object.write(0, &[0, 0, 0, 0, 0, 0, 0, 5]).unwrap();
-        let weak = Arc::downgrade(&object);
+        let weak = narf_lib::tcb_arena::TcbArc::downgrade(&object);
         let va = 0x1234_0000_0000;
         let request = ExecRequest {
             ring: 0,

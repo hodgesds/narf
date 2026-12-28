@@ -59,7 +59,7 @@ use core::future::Future;
 use core::pin::Pin;
 
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::amdgpu_cp_navi22::FenceReader;
 use crate::amdgpu_navi22_submit::{Ib, Ring, RingState, VmRef};
@@ -339,7 +339,7 @@ pub struct Submitter {
     admission: [crate::amdgpu_admission::Queue; RING_IDS],
     /// One hardware emitter per ring selects ready context heads.
     queues: [crate::amdgpu_cs::SubmitQueue; RING_IDS],
-    jobs: IrqSafeSpinLock<jobs::Jobs<RING_IDS>>,
+    jobs: SharedRegistryLock<jobs::Jobs<RING_IDS>>,
     /// `amdgpu_fence_navi22::change_sequence()` at the last full sample,
     /// and the monotonic instant of that sample: `progress()` returns the
     /// cached per-ring sequences without touching the device while neither
@@ -1246,7 +1246,7 @@ fn install(
         rings: [const { IrqSafeSpinLock::new(RingState::new()) }; RING_IDS],
         admission: [const { crate::amdgpu_admission::Queue::new() }; RING_IDS],
         queues: [const { crate::amdgpu_cs::SubmitQueue::new() }; RING_IDS],
-        jobs: IrqSafeSpinLock::new(jobs::Jobs::new(crate::amdgpu_fence_navi22::generation())),
+        jobs: SharedRegistryLock::new(jobs::Jobs::new(crate::amdgpu_fence_navi22::generation())),
         last_change: core::sync::atomic::AtomicU64::new(0),
         sampled_at: core::sync::atomic::AtomicU64::new(0),
         workload: IrqSafeSpinLock::new(crate::amdgpu_workload_profile::WorkloadProfile::new()),

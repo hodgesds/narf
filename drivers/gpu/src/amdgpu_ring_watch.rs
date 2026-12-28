@@ -10,8 +10,6 @@
 //! until the translated fence passes. The guilty context is never replayed.
 
 use crate::{amdgpu_ctx::Health, amdgpu_gfx12_queue::Job};
-#[cfg(feature = "kernel-test")]
-use alloc::sync::Arc;
 use alloc::{collections::VecDeque, vec::Vec};
 use narf_filesystem::FsError;
 use rustc_hash::FxBuildHasher;
@@ -718,12 +716,24 @@ mod tests {
         w.fail_ticket(failed, FsError::TimedOut);
         w.unreserve(failed);
         let later = w.reserve().unwrap();
-        w.submitted(later, 11, job(1), Arc::default(), 0);
+        w.submitted(
+            later,
+            11,
+            job(1),
+            narf_lib::tcb_arena::TcbArc::new(Health::default()),
+            0,
+        );
         let done = w.progress(11, 1);
         assert!(w.retired(done, later));
         assert!(!w.retired(done, earlier) && !w.retired(done, failed));
         let abandoned = w.reserve().unwrap();
-        w.submitted(earlier, 12, job(1), Arc::default(), 2);
+        w.submitted(
+            earlier,
+            12,
+            job(1),
+            narf_lib::tcb_arena::TcbArc::new(Health::default()),
+            2,
+        );
         let done = w.progress(11, 3);
         assert!(!w.retired(done, earlier));
         let done = w.progress(12, 4);
@@ -750,7 +760,13 @@ mod tests {
         let before = w.reserve().unwrap();
         let failed = w.reserve().unwrap();
         let after = w.reserve().unwrap();
-        w.submitted(before, 5, job(1), Arc::default(), 0);
+        w.submitted(
+            before,
+            5,
+            job(1),
+            narf_lib::tcb_arena::TcbArc::new(Health::default()),
+            0,
+        );
         w.fail_ticket(failed, FsError::TimedOut);
         assert!(!w.past(failed));
         w.unreserve(failed);
