@@ -717,6 +717,46 @@ kernel_test_in!(
     smoke_ipfrag_high_thresh_drops_new_fragments
 );
 
+/// A datagram of nearly 64 KiB is held in short pieces, as its fragments come under
+/// a spinlock, and a fragment that lies across two of them has been here before.
+fn smoke_ipfrag_long_run_in_pieces() -> TestResult {
+    use crate::ip_fragment::{assemble, queue_insert, Insert, Runs};
+    const LEN: usize = 65_000;
+    let data = pattern(LEN);
+    let queue = IrqSafeSpinLock::new(Runs::new());
+    let mut at = 0;
+    while at < LEN {
+        let end = (at + 1480).min(LEN);
+        if !matches!(
+            queue_insert(&mut queue.lock(), at, end, &data[at..end]),
+            Insert::Ok
+        ) {
+            return TestResult::Fail("a fragment was refused");
+        }
+        at = end;
+    }
+    for at in (0..LEN - 3000).step_by(800) {
+        let again = &data[at..at + 3000];
+        if !matches!(
+            queue_insert(&mut queue.lock(), at, at + 3000, again),
+            Insert::Dup
+        ) {
+            return TestResult::Fail("bytes that are there were not a duplicate");
+        }
+    }
+    let runs = queue.into_inner();
+    if runs.len() != 1 || runs.values().any(|run| run.longest_piece() > 32 * 1024) {
+        return TestResult::Fail("one run in pieces was expected");
+    }
+    if assemble(b"head", &runs, LEN)
+        .is_none_or(|whole| whole[..4] != *b"head" || whole[4..] != data)
+    {
+        return TestResult::Fail("another datagram came out");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/ip_fragment", smoke_ipfrag_long_run_in_pieces);
+
 // ── Not reassembled ─────────────────────────────────────────────────────────
 
 /// Whole datagrams — DF set or not — never touch the reassembler.

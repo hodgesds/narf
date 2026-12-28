@@ -56,6 +56,7 @@ use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock};
 use narf_lib::tcb_map::TcbChunks;
 
 use crate::pkt::ip_checksum;
+use crate::pkt_icmp_extra::ICMP_ERROR_QUOTE_MAX;
 
 /// `IP_FRAG_TIME` — fragment lifetime (`include/net/ip.h`: `30 * HZ`).
 pub const IPFRAG_TIME_NS: u64 = 30_000_000_000;
@@ -145,9 +146,68 @@ impl DefragUser {
 }
 
 /// The runs of contiguous fragments of one datagram by offset
-/// (`q->rb_fragments`), non-overlapping: `FRAG_CB(head)->frag_run_len` and
-/// the skbs chained behind it, flattened into one buffer each.
-pub(crate) type Runs = BTreeMap<usize, Vec<u8>>;
+/// (`q->rb_fragments`), non-overlapping.
+pub(crate) type Runs = BTreeMap<usize, Run>;
+
+/// `FRAG_CB(head)->frag_run_len` and the skbs chained behind it, joined into
+/// pieces. Fragments come under the lock of the queues, which has no memory for
+/// 64 KiB in one piece to give.
+#[derive(Debug, Default)]
+pub(crate) struct Run {
+    pieces: Vec<Vec<u8>>,
+    len: usize,
+}
+
+impl Run {
+    /// Fragments are joined up to this length.
+    const PIECE: usize = 16 * 1024;
+
+    /// Add `data` to the end. `false`, and nothing has changed, where there is no
+    /// memory for it.
+    fn append(&mut self, data: &[u8]) -> bool {
+        let fits = |last: &&mut Vec<u8>| last.len() + data.len() <= Self::PIECE;
+        if let Some(last) = self.pieces.last_mut().filter(fits) {
+            if last.try_reserve(data.len()).is_err() {
+                return false;
+            }
+            last.extend_from_slice(data);
+        } else {
+            let mut pieces = Vec::new();
+            for bytes in data.chunks(Self::PIECE) {
+                let mut piece = Vec::new();
+                if piece.try_reserve_exact(bytes.len()).is_err() || pieces.try_reserve(1).is_err() {
+                    return false;
+                }
+                piece.extend_from_slice(bytes);
+                pieces.push(piece);
+            }
+            if self.pieces.try_reserve(pieces.len()).is_err() {
+                return false;
+            }
+            self.pieces.append(&mut pieces);
+        }
+        self.len += data.len();
+        true
+    }
+
+    /// The most that one allocation of it holds.
+    #[cfg(any(test, feature = "kernel-test"))]
+    pub(crate) fn longest_piece(&self) -> usize {
+        self.pieces.iter().map(Vec::capacity).max().unwrap_or(0)
+    }
+}
+
+/// `inet_frag_reasm_finish`: `head` and the `len` bytes of all `runs` behind it in
+/// one buffer. It may take 64 KiB, so no lock is held here.
+pub(crate) fn assemble(head: &[u8], runs: &Runs, len: usize) -> Option<Vec<u8>> {
+    let mut whole = Vec::new();
+    whole.try_reserve_exact(head.len() + len).ok()?;
+    whole.extend_from_slice(head);
+    for piece in runs.values().flat_map(|run| &run.pieces) {
+        whole.extend_from_slice(piece);
+    }
+    Some(whole)
+}
 
 /// `struct ipq` / `struct inet_frag_queue`.
 #[derive(Debug)]
@@ -343,15 +403,17 @@ pub(crate) enum Insert {
     Ok,
     Dup,
     Overlap,
+    /// There is no memory for the fragment. As when `alloc_skb` fails, it is
+    /// lost, and the others wait for it to come again.
+    NoMemory,
 }
 
 /// `inet_frag_queue_insert` over the flattened runs. IPv6 reassembly
 /// (`ipv6_stack`) uses it too.
 pub(crate) fn queue_insert(runs: &mut Runs, offset: usize, end: usize, data: &[u8]) -> Insert {
-    let Some(tail_end) = runs.last_key_value().map(|(&at, run)| at + run.len()) else {
-        // First fragment: `fragrun_create`.
-        runs.insert(offset, data.to_vec());
-        return Insert::Ok;
+    let Some(tail_end) = runs.last_key_value().map(|(&at, run)| at + run.len) else {
+        // First fragment.
+        return new_run(runs, offset, data);
     };
     if tail_end < end {
         // The common case: the fragment goes to the end.
@@ -361,7 +423,9 @@ pub(crate) fn queue_insert(runs: &mut Runs, offset: usize, end: usize, data: &[u
         if offset == tail_end {
             // `fragrun_append_to_last`.
             if let Some(mut last) = runs.last_entry() {
-                last.get_mut().extend_from_slice(data);
+                if !last.get_mut().append(data) {
+                    return Insert::NoMemory;
+                }
             }
             return Insert::Ok;
         }
@@ -369,7 +433,7 @@ pub(crate) fn queue_insert(runs: &mut Runs, offset: usize, end: usize, data: &[u
         // The rb-tree search. Runs never overlap, so only the last run that
         // starts before the fragment's end can intersect it: wholly inside
         // that run it is a duplicate, anything else is an overlap.
-        let run_end = at + run.len();
+        let run_end = at + run.len;
         if offset < run_end {
             return match offset >= at && end <= run_end {
                 true => Insert::Dup,
@@ -378,7 +442,16 @@ pub(crate) fn queue_insert(runs: &mut Runs, offset: usize, end: usize, data: &[u
         }
     }
     // Inserted here a fragment always starts a run of its own.
-    runs.insert(offset, data.to_vec());
+    new_run(runs, offset, data)
+}
+
+/// `fragrun_create`.
+fn new_run(runs: &mut Runs, offset: usize, data: &[u8]) -> Insert {
+    let mut run = Run::default();
+    if !run.append(data) {
+        return Insert::NoMemory;
+    }
+    runs.insert(offset, run);
     Insert::Ok
 }
 
@@ -569,7 +642,9 @@ fn defrag(
         dir.mem += qsize;
         QUEUE_COUNT.fetch_add(1, Ordering::Relaxed);
     }
-    frag_queue(dir, key, iface_in, hdr, payload, csum_unnecessary, mac)
+    let whole = frag_queue(dir, key, iface_in, hdr, payload, csum_unnecessary, mac)?;
+    drop(all);
+    ip_frag_reasm(net_ns_id, whole)
 }
 
 /// Split a validated IPv4 packet into header and (Total-Length-trimmed)
@@ -586,7 +661,8 @@ fn split(packet: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((&packet[..ihl], &packet[ihl..total]))
 }
 
-/// `ip_frag_queue` (+ `ip_frag_reasm` on completion).
+/// `ip_frag_queue`. Returns the queue, which is unhashed then, once all of the
+/// datagram is there.
 fn frag_queue(
     dir: &mut Fqdir,
     key: FragKey,
@@ -595,7 +671,7 @@ fn frag_queue(
     payload: &[u8],
     csum_unnecessary: bool,
     mac: &[u8],
-) -> Option<Reassembled> {
+) -> Option<Queue> {
     let ihl = hdr.len();
     let tos = hdr[1];
     let frag_word = u16::from_be_bytes([hdr[6], hdr[7]]);
@@ -639,7 +715,7 @@ fn frag_queue(
     match queue_insert(&mut q.runs, offset, end, data) {
         Insert::Ok => {}
         // `IPFRAG_DUP`: drop the skb, keep the queue.
-        Insert::Dup => return None,
+        Insert::Dup | Insert::NoMemory => return None,
         // `IPFRAG_OVERLAP`: ReasmOverlaps (netstat) and the whole queue goes.
         Insert::Overlap => {
             dir.kill(&key);
@@ -677,28 +753,37 @@ fn frag_queue(
         return None;
     }
 
-    // ── ip_frag_reasm ── (the queue is unhashed first, whatever happens)
     let q = dir.queues.remove(&key)?;
     dir.mem = dir.mem.saturating_sub(q.mem);
     QUEUE_COUNT.fetch_sub(1, Ordering::Relaxed);
+    Some(q)
+}
 
+/// `ip_frag_reasm`: the datagram whose fragments are all in `q`, counted
+/// (ReasmOKs, ReasmFails).
+fn ip_frag_reasm(net_ns_id: u64, q: Queue) -> Option<Reassembled> {
+    let whole = whole_datagram(q);
+    if let Some(dir) = FQDIRS.lock().get_mut(&net_ns_id) {
+        match whole {
+            Some(_) => dir.stats.oks += 1,
+            None => dir.stats.fails += 1,
+        }
+    }
+    whole
+}
+
+fn whole_datagram(q: Queue) -> Option<Reassembled> {
     let ecn_bits = ip_frag_ecn_table(q.ecn);
     if ecn_bits == 0xff {
-        dir.stats.fails += 1;
         return None;
     }
     let head_ihl = q.head_hdr.len();
     let len = head_ihl + q.len;
     if len > 65535 {
         // `-E2BIG`: "Oversized IP packet".
-        dir.stats.fails += 1;
         return None;
     }
-    let mut out = Vec::with_capacity(len);
-    out.extend_from_slice(&q.head_hdr);
-    for run in q.runs.values() {
-        out.extend_from_slice(run);
-    }
+    let mut out = assemble(&q.head_hdr, &q.runs, q.len)?;
     out[2..4].copy_from_slice(&(len as u16).to_be_bytes());
     out[1] |= ecn_bits;
     // DF survives only when the largest fragment carried it, so a forwarded
@@ -712,7 +797,6 @@ fn frag_queue(
     out[10..12].copy_from_slice(&[0, 0]);
     let cs = ip_checksum(&out[..head_ihl]);
     out[10..12].copy_from_slice(&cs.to_be_bytes());
-    dir.stats.oks += 1;
     Some(Reassembled {
         packet: out,
         csum_unnecessary: !q.csum_none,
@@ -726,7 +810,8 @@ fn frag_queue(
 struct Expired {
     net_ns_id: u64,
     iif: String,
-    /// The offset-0 fragment as received: header + its own payload.
+    /// The offset-0 fragment as received: header + its own payload, as far as an
+    /// error quotes it.
     head: Vec<u8>,
 }
 
@@ -743,9 +828,9 @@ fn expire_queue(net_ns_id: u64, dir: &mut Fqdir, key: &FragKey) -> Option<Expire
         return None;
     }
     // The head is the lowest run; offset 0 is in it.
-    let first = q.runs.get(&0)?;
+    let first = q.runs.get(&0)?.pieces.first()?;
     let mut head = q.head_hdr.clone();
-    head.extend_from_slice(&first[..q.head_len.min(first.len())]);
+    head.extend_from_slice(&first[..q.head_len.min(first.len()).min(ICMP_ERROR_QUOTE_MAX)]);
     Some(Expired {
         net_ns_id,
         iif: core::mem::take(&mut q.iif),
