@@ -977,6 +977,10 @@ impl SocketFile {
             Ok(received) => received,
             Err(_) => return SocketOpResult::Err(SockError::PermDenied),
         };
+        let is_v6 = mapped_v4(&dest.0).is_none();
+        if is_v6 {
+            narf_net::ipv6::mib::datagram_looped(self.net_ns_id());
+        }
         // A rule that drops it on its way in does not tell the sender.
         if !received {
             return SocketOpResult::Ok(buf.len() as u64);
@@ -1014,8 +1018,13 @@ impl SocketFile {
                 },
                 gso,
             );
-        } else if connected == Some(dest) {
-            self.set_pending_error(SockError::ConnectionRefused);
+        } else {
+            if is_v6 {
+                narf_net::ipv6::mib::datagram_unclaimed(self.net_ns_id());
+            }
+            if connected == Some(dest) {
+                self.set_pending_error(SockError::ConnectionRefused);
+            }
         }
         // Through `lo`, which stamps it at once.
         if let Some(req) = tstamp {
@@ -1222,6 +1231,10 @@ impl SocketFile {
                     pkt_len: packet.pkt_len,
                 });
                 if !peek {
+                    // One that came by IPv4 is none of IPv6's (`is_udp4`).
+                    if mapped_v4(&packet.peer_addr).is_none() {
+                        narf_net::ipv6::mib::datagram_read(self.net_ns_id());
+                    }
                     inbox.pop_front();
                     rmem.release(full_len + DGRAM_TRUESIZE_OVERHEAD);
                     // See `inet_dgram_recv`: emptied under the state lock.

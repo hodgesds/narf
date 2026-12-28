@@ -3166,6 +3166,7 @@ fn handle_udp6(
     let ifindex = crate::iface::ifindex_of_in(net_ns_id, iface).unwrap_or(0);
     // `encap_rcv` of a UDP tunnel socket (a `wireguard` device's).
     if crate::wireguard::device::encap_rcv_v6(net_ns_id, src_ip, dst_ip, datagram, ifindex) {
+        counters.udp(Udp6::InDatagrams);
         return true;
     }
     let delivered = crate::udp_sock::user_deliver(
@@ -3178,14 +3179,15 @@ fn handle_udp6(
         ifindex,
         meta,
     );
-    counters.udp(if delivered {
-        Udp6::InDatagrams
-    } else if dst_ip[0] == 0xff {
-        // `__udp6_lib_mcast_deliver`.
-        Udp6::IgnoredMulti
-    } else {
-        Udp6::NoPorts
-    });
+    // One that a socket has is counted when it is read.
+    if !delivered {
+        counters.udp(if dst_ip[0] == 0xff {
+            // `__udp6_lib_mcast_deliver`.
+            Udp6::IgnoredMulti
+        } else {
+            Udp6::NoPorts
+        });
+    }
     // #1727(a): no listener consumed the datagram. Linux
     // `__udp6_lib_rcv` answers that with Destination Unreachable
     // code 4 (port unreachable) — after the checksum validation

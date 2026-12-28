@@ -182,3 +182,92 @@ fn smoke_abi_ipv6_flow_labels() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/ipv6_sysctl", smoke_abi_ipv6_flow_labels);
+
+/// The counter `name` in `/proc/net/snmp6`.
+fn counter(name: &str) -> Option<u64> {
+    let path = b"/proc/net/snmp6\0";
+    let fd = u64::try_from(call_open(path.as_ptr() as u64, 0)?).ok()?;
+    let mut text = alloc::vec![0u8; 16384];
+    let mut len = 0;
+    loop {
+        let rest = &mut text[len..];
+        let args = a2(fd, rest.as_mut_ptr() as u64, rest.len() as u64);
+        match call(Syscall::Read.raw(), args) {
+            Some(n @ 1..) => len += n as usize,
+            _ => break,
+        }
+    }
+    let _ = call(Syscall::Close.raw(), a0(fd));
+    let text = core::str::from_utf8(&text[..len]).ok()?;
+    let mut lines = text.lines().map(str::split_whitespace);
+    let value = lines.find_map(|mut words| (words.next()? == name).then(|| words.next())?)?;
+    value.parse().ok()
+}
+
+/// `udpv6_recvmsg`: a datagram counts as one that came in when a program has read it, and
+/// not before.
+fn smoke_abi_ipv6_datagrams_count_when_they_are_read() -> TestResult {
+    const PORT: u16 = 31_977;
+    const MSG_PEEK: u64 = 2;
+    const NAMES: [&str; 3] = ["Udp6OutDatagrams", "Udp6InDatagrams", "Udp6NoPorts"];
+    let to = |port: u16| {
+        let mut addr = elsewhere(port);
+        addr[8..24].copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        addr
+    };
+    let steps = |fd: u64| {
+        let addr = to(PORT);
+        let args = a2(fd, addr.as_ptr() as u64, addr.len() as u64);
+        if call(Syscall::SocketBind.raw(), args) != Some(0) {
+            return Err("bind to ::1 failed");
+        }
+        let send = |port: u16| {
+            let (addr, text) = (to(port), b"narf");
+            let args = SyscallArgs {
+                arg0: fd,
+                arg1: text.as_ptr() as u64,
+                arg2: text.len() as u64,
+                arg3: 0,
+                arg4: addr.as_ptr() as u64,
+                arg5: addr.len() as u64,
+            };
+            call(Syscall::SocketSend.raw(), args) == Some(4)
+        };
+        let read = |flags: u64| {
+            let mut text = [0u8; 8];
+            let args = a4(fd, text.as_mut_ptr() as u64, text.len() as u64, flags, 0);
+            call(Syscall::SocketRecv.raw(), args) == Some(4)
+        };
+        let start = NAMES.map(counter);
+        // How many more they are since the start.
+        let more = || {
+            let mut more = [0; 3];
+            for ((more, name), start) in more.iter_mut().zip(NAMES).zip(start) {
+                *more = counter(name)?.checked_sub(start?)?;
+            }
+            Some(more)
+        };
+        if !send(PORT) || !read(MSG_PEEK) || more() != Some([1, 0, 0]) {
+            return Err("a datagram that nobody has read is counted as one that came in");
+        }
+        if !read(0) || more() != Some([1, 1, 0]) {
+            return Err("a datagram is not counted when it is read");
+        }
+        if !send(PORT + 1) || more() != Some([2, 1, 1]) {
+            return Err("a datagram to a port that nobody has is not counted");
+        }
+        Ok(())
+    };
+    with_setup(|| {
+        let args = a2(AF_INET6.into(), SOCK_DGRAM, 0);
+        let fd = call(Syscall::SocketOpen.raw(), args).and_then(|fd| u64::try_from(fd).ok());
+        let fd = fd.ok_or("no socket")?;
+        let outcome = steps(fd);
+        let _ = call(Syscall::Close.raw(), a0(fd));
+        outcome
+    })
+}
+kernel_test_in!(
+    "syscall_abi/ipv6_sysctl",
+    smoke_abi_ipv6_datagrams_count_when_they_are_read
+);
