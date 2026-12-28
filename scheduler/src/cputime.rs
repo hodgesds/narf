@@ -161,6 +161,8 @@ pub struct TaskCputime {
     avx512_cycles: AtomicU64,
     /// Its pressure-stall state (`psi_flags`).
     pub(crate) psi: crate::psi::PsiTask,
+    /// Its utilisation clamps (`uclamp_req`, `uclamp`).
+    pub(crate) clamps: crate::uclamp::TaskClamps,
     /// What the tracepoints say of it.
     pub(crate) trace: crate::task_trace::TaskTrace,
 }
@@ -214,6 +216,7 @@ impl TaskCputime {
             #[cfg(target_arch = "x86_64")]
             avx512_cycles: AtomicU64::new(0),
             psi: crate::psi::PsiTask::new(),
+            clamps: crate::uclamp::TaskClamps::new(),
             trace: crate::task_trace::TaskTrace::new(),
         }
     }
@@ -263,6 +266,9 @@ impl TaskCputime {
         self.psi.depart(this_cpu(), runnable);
         self.trace.depart(this_cpu(), runnable, now);
         if !runnable {
+            if crate::uclamp::used() {
+                crate::uclamp::note_sleep(&self.clamps);
+            }
             self.voluntary_switches.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -280,6 +286,9 @@ impl TaskCputime {
         self.load
             .arrive(now, self.folded().total_ns(), weight, &QUEUES, cpu);
         self.psi.arrive(cpu);
+        if crate::uclamp::used() {
+            crate::uclamp::note_arrive(&self.clamps, cpu);
+        }
     }
 
     #[inline]
@@ -308,6 +317,16 @@ impl TaskCputime {
         let fair = self.fair.load(Ordering::Relaxed);
         let ran_ns = self.sample().total_ns();
         u64::from(self.load.util_est(ran_ns, fair, &QUEUES))
+    }
+
+    /// What the task needs of a CPU: [`Self::util_est`] and its clamps.
+    pub(crate) fn need(&self) -> crate::cpu_capacity::Need {
+        let (min, max) = self.clamps.both();
+        crate::cpu_capacity::Need {
+            util: self.util_est(),
+            min,
+            max,
+        }
     }
 
     /// Whether the task has a policy that Linux tracks the load of: not a
@@ -487,6 +506,7 @@ impl Drop for TaskCputime {
     fn drop(&mut self) {
         self.load.leave(self.folded().total_ns(), &QUEUES);
         self.psi.exit();
+        crate::uclamp::note_exit(&self.clamps);
     }
 }
 
@@ -724,6 +744,9 @@ pub(crate) fn load_tick() {
         let scale = frequency.map(|at| crate::topology::current().scale_clock(cpu, at));
         QUEUES[cpu].tick(narf_time::now_cycles(), excluded_cycles(&CELLS[cpu]), scale);
     });
+    if crate::uclamp::used() {
+        crate::uclamp::tick(this_cpu());
+    }
     if tracepoint::enabled(Tp::SchedStatRuntime) {
         with_running_task(crate::task_trace::tick);
     }

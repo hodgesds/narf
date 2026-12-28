@@ -34,6 +34,11 @@
 //!   nr_periods/nr_throttled/throttled_usec/nr_bursts/burst_usec.
 //! - **`cpu.idle`**: enforced. Idle on any ancestor demotes the
 //!   member's fair-class picks below non-idle fair peers.
+//! - **`cpu.uclamp.min` / `cpu.uclamp.max`**: enforced. What a level asks
+//!   for is held below what the levels above it have left, and its minimum
+//!   below its maximum (`cpu_util_update_eff`). The scheduler holds what a
+//!   task asks for between the two, and everything below the
+//!   `kernel.sched_util_clamp_min` and `_max` of the system.
 //! - **Attach/detach**: the chain walk calls `on_attach` leaf-first;
 //!   only the leaf publishes (its effective config already includes
 //!   every ancestor), so no ancestor can overwrite it afterwards. A
@@ -61,6 +66,7 @@ use core::any::Any;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::uclamp::Limits;
 
 use super::controller::{Controller, ControllerState};
 use crate::FsError;
@@ -72,6 +78,8 @@ const FILES: &[&str] = &[
     "cpu.max",
     "cpu.max.burst",
     "cpu.idle",
+    "cpu.uclamp.min",
+    "cpu.uclamp.max",
 ];
 
 /// Scheduler cycles in µs, by the calibrated clock that `cpu.max` is converted
@@ -163,6 +171,7 @@ impl Controller for CpuController {
             period: IrqSafeSpinLock::new(100_000),
             burst: IrqSafeSpinLock::new(0),
             idle: IrqSafeSpinLock::new(0),
+            clamps: IrqSafeSpinLock::new(Clamps::NEW),
             members: IrqSafeSpinLock::new(crate::tcb_map::TcbSet::new()),
             direct: IrqSafeSpinLock::new(crate::tcb_map::TcbSet::new()),
         });
@@ -192,6 +201,7 @@ pub struct CpuState {
     period: IrqSafeSpinLock<u64>,
     burst: IrqSafeSpinLock<u64>,
     idle: IrqSafeSpinLock<u64>,
+    clamps: IrqSafeSpinLock<Clamps>,
     /// Keys attached at this level or below (the chain walk charges
     /// every ancestor). Drives `cpu.stat` usage.
     members: IrqSafeSpinLock<crate::tcb_map::TcbSet<u64>>,
@@ -262,10 +272,96 @@ fn differs<V: Copy + PartialEq>(published: &[(u64, V)], now: &[(u64, V)]) -> boo
         .any(|(key, value)| published.get(key).is_some_and(|old| old != value))
 }
 
+/// Linux `SCHED_CAPACITY_SCALE`.
+const WHOLE_CPU: u16 = narf_scheduler::cpu_capacity::SCHED_CAPACITY_SCALE as u16;
+/// Linux `UCLAMP_PERCENT_SCALE`: a hundredth of a percent is one.
+const PERCENT_SCALE: u32 = 10_000;
+
+/// What a level asks for with `cpu.uclamp.min` and `cpu.uclamp.max` (Linux
+/// `tg->uclamp_req` and `tg->uclamp_pct`).
+#[derive(Clone, Copy, Debug)]
+struct Clamps {
+    asked: Limits,
+    /// The same in hundredths of a percent, as they were written, the minimum
+    /// first: the way back from the others is not exact.
+    percent: [u32; 2],
+}
+
+impl Clamps {
+    /// Linux `alloc_uclamp_sched_group`.
+    const NEW: Self = Self {
+        asked: Limits::NONE,
+        percent: [0; 2],
+    };
+
+    /// Linux `cpu_uclamp_print`.
+    fn show(&self, file: &str) -> String {
+        let (value, percent) = match file {
+            "cpu.uclamp.min" => (self.asked.min, self.percent[0]),
+            _ => (self.asked.max, self.percent[1]),
+        };
+        if value == WHOLE_CPU {
+            return String::from("max\n");
+        }
+        format!("{}.{:02}\n", percent / 100, percent % 100)
+    }
+
+    /// Linux `cpu_uclamp_write` with `capacity_from_percent`.
+    fn store(&mut self, file: &str, text: &str) -> Result<(), FsError> {
+        let percent = match text {
+            "max" => PERCENT_SCALE,
+            _ => u32::try_from(parse_percent(text)?)
+                .ok()
+                .filter(|&percent| percent <= PERCENT_SCALE)
+                .ok_or(FsError::OutOfRange)?,
+        };
+        // `DIV_ROUND_CLOSEST_ULL`.
+        let whole = u32::from(WHOLE_CPU);
+        let value = ((percent * whole + PERCENT_SCALE / 2) / PERCENT_SCALE) as u16;
+        if file == "cpu.uclamp.min" {
+            (self.asked.min, self.percent[0]) = (value, percent);
+        } else {
+            (self.asked.max, self.percent[1]) = (value, percent);
+        }
+        Ok(())
+    }
+}
+
+/// Linux `cgroup_parse_float` with two decimals: a number, in hundredths. A third
+/// decimal rounds it, and what follows is not looked at.
+fn parse_percent(text: &str) -> Result<i64, FsError> {
+    let text = text.trim_start();
+    let (negative, text) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest.trim_start()),
+        None => (false, text),
+    };
+    let end = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    let (whole, rest) = text.split_at(end);
+    if whole.is_empty() {
+        return Err(FsError::InvalidData);
+    }
+    let whole: i64 = whole.parse().map_err(|_| FsError::OutOfRange)?;
+    let rest = rest.strip_prefix('.').unwrap_or(rest);
+    let mut digits = rest
+        .bytes()
+        .take_while(u8::is_ascii_digit)
+        .map(|digit| i64::from(digit - b'0'));
+    let mut next = || digits.next().unwrap_or(0);
+    let hundredths = next() * 10 + next() + i64::from(next() >= 5);
+    let value = whole
+        .checked_mul(100)
+        .and_then(|whole| whole.checked_add(hundredths))
+        .ok_or(FsError::OutOfRange)?;
+    Ok(if negative { -value } else { value })
+}
+
 /// One level's contribution to the effective config.
 struct Level {
     weight: u64,
     idle: bool,
+    clamps: Limits,
     /// The level's quota group when it sets a `cpu.max`.
     quota: Option<u64>,
 }
@@ -309,6 +405,11 @@ impl CpuState {
         Level {
             weight: *self.weight.lock(),
             idle: *self.idle.lock() != 0,
+            clamps: match self.parent {
+                // The files are not there on the root, which has the system's.
+                None => Limits::ROOT,
+                Some(_) => self.clamps.lock().asked,
+            },
             quota: self.own_quota_group(),
         }
     }
@@ -325,8 +426,9 @@ impl CpuState {
     }
 
     /// Resolve the effective scheduler config for a direct member:
-    /// normalised-product weight, any-ancestor idle, and the nearest quota
-    /// group, which leads to those above it.
+    /// normalised-product weight, any-ancestor idle, the nearest quota
+    /// group, which leads to those above it, and the clamps that all levels
+    /// leave.
     fn effective_config(&self, key: u64) -> narf_scheduler::CgroupCpuConfig {
         let levels = self.chain();
         // 100 * Π (w/100), in fixed point to keep deep chains exact
@@ -342,6 +444,15 @@ impl CpuState {
             weight: weight as u32,
             idle: levels.iter().any(|l| l.idle),
             quota: levels.iter().find_map(|l| l.quota).unwrap_or(0),
+            // "Tasks in [the] root task group will be restricted by system
+            // defaults" (`uclamp_tg_restrict`).
+            clamps: match self.parent {
+                None => Limits::NONE,
+                Some(_) => levels
+                    .iter()
+                    .rev()
+                    .fold(Limits::ROOT, |above, level| level.clamps.below(above)),
+            },
             key,
             tid_key: 0,
         }
@@ -602,6 +713,7 @@ impl ControllerState for CpuState {
             }
             "cpu.max.burst" => format!("{}\n", *self.burst.lock()),
             "cpu.idle" => format!("{}\n", *self.idle.lock()),
+            "cpu.uclamp.min" | "cpu.uclamp.max" => self.clamps.lock().show(file),
             _ => String::new(),
         }
     }
@@ -679,6 +791,12 @@ impl ControllerState for CpuState {
                 self.reapply_subtree();
                 Ok(())
             }
+            "cpu.uclamp.min" | "cpu.uclamp.max" => {
+                self.clamps.lock().store(file, text)?;
+                narf_scheduler::uclamp::enable_for_group();
+                self.reapply_subtree();
+                Ok(())
+            }
             _ => Err(FsError::ReadOnly),
         }
     }
@@ -686,7 +804,13 @@ impl ControllerState for CpuState {
     fn writable(&self, file: &str) -> bool {
         matches!(
             file,
-            "cpu.weight" | "cpu.weight.nice" | "cpu.max" | "cpu.max.burst" | "cpu.idle"
+            "cpu.weight"
+                | "cpu.weight.nice"
+                | "cpu.max"
+                | "cpu.max.burst"
+                | "cpu.idle"
+                | "cpu.uclamp.min"
+                | "cpu.uclamp.max"
         )
     }
 

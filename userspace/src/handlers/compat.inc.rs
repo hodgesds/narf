@@ -12296,7 +12296,16 @@ fn proc_sched_snapshot_for_task(task: u64) -> narf_filesystem::procfs::ProcSched
     let (load, numa) = crate::task::with_task_ref(task, |t| (t.cputime.load(), t.numa.summary()))
         .unwrap_or_default();
     let space = narf_scheduler::address_space_of_live(narf_scheduler::TaskId(task));
+    let (min, max) = narf_scheduler::uclamp::requested(narf_scheduler::TaskId(task));
+    let (effective_min, effective_max) =
+        narf_scheduler::uclamp::effective(narf_scheduler::TaskId(task));
     narf_filesystem::procfs::ProcSchedSnapshot {
+        clamps: narf_filesystem::procfs::ProcClamps {
+            min,
+            max,
+            effective_min,
+            effective_max,
+        },
         load: narf_filesystem::procfs::ProcLoad {
             load_sum: load.load_sum,
             runnable_sum: load.runnable_sum,

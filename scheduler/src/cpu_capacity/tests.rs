@@ -60,8 +60,7 @@ fn has(cpus: u64, cpu: usize) -> bool {
     cpu < 64 && (cpus >> cpu) & 1 != 0
 }
 
-/// Where a wakee that uses `util` goes from `target`, when the CPUs of `busy`
-/// are busy and other things take `taken` of a CPU's capacity.
+/// [`wake_with`] for a task without clamps that uses `util`.
 fn wake(
     target: usize,
     util: u64,
@@ -69,10 +68,22 @@ fn wake(
     allowed: u64,
     taken: &dyn Fn(usize) -> u64,
 ) -> Option<usize> {
+    wake_with(target, Need::unclamped(util), busy, allowed, taken)
+}
+
+/// Where a wakee that needs `need` goes from `target`, when the CPUs of `busy`
+/// are busy and other things take `taken` of a CPU's capacity.
+fn wake_with(
+    target: usize,
+    need: Need,
+    busy: u64,
+    allowed: u64,
+    taken: &dyn Fn(usize) -> u64,
+) -> Option<usize> {
     MODEL.select_idle_capacity(
         target,
         &CapacityScan {
-            util,
+            need,
             usable: &|cpu| has(allowed & MODELLED, cpu),
             idle: &|cpu| !has(busy, cpu),
             sibling_idle: &|cpu| !has(busy, cpu),
@@ -81,10 +92,21 @@ fn wake(
     )
 }
 
-/// Where the task that runs alone on `src` and uses `util` is pushed.
+/// [`misfit_with`] for a task without clamps that uses `util`.
 fn misfit(
     src: usize,
     util: u64,
+    busy: u64,
+    allowed: u64,
+    taken: &dyn Fn(usize) -> u64,
+) -> Option<usize> {
+    misfit_with(src, Need::unclamped(util), busy, allowed, taken)
+}
+
+/// Where the task that runs alone on `src` and needs `need` is pushed.
+fn misfit_with(
+    src: usize,
+    need: Need,
     busy: u64,
     allowed: u64,
     taken: &dyn Fn(usize) -> u64,
@@ -93,7 +115,7 @@ fn misfit(
     MODEL
         .misfit_target(
             src,
-            util,
+            &need,
             CpuMask::from_u64(allowed & MODELLED).without(src),
             &|cpu| u64::from(MODEL.cpu_capacity(cpu)).saturating_sub(taken(cpu)),
             &CpuView {
@@ -107,6 +129,11 @@ fn misfit(
 
 /// Where a task on `cpu` is placed that uses `util`: 0 for a fork.
 fn place(cpu: usize, util: u64, busy: u64) -> usize {
+    place_with(cpu, Need::unclamped(util), busy)
+}
+
+/// Where a task on `cpu` is placed that needs `need`.
+fn place_with(cpu: usize, need: Need, busy: u64) -> usize {
     let capacity_of = |cpu: usize| u64::from(MODEL.cpu_capacity(cpu));
     find_dst_cpu(&Request {
         topology: &MODEL,
@@ -127,7 +154,7 @@ fn place(cpu: usize, util: u64, busy: u64) -> usize {
             },
         },
         capacities: MODEL.asym_capacity().then_some(Capacities {
-            util,
+            need,
             capacity_of: &capacity_of,
         }),
     })
@@ -449,6 +476,158 @@ fn smoke_sched_exec_leaves_cpus_that_are_too_small() -> TestResult {
 kernel_test_in!(
     "scheduler/capacity",
     smoke_sched_exec_leaves_cpus_that_are_too_small
+);
+
+/// `util_fits_cpu` of Linux v7.4 for the same input, summed up.
+fn smoke_sched_clamps_fit_as_in_linux() -> TestResult {
+    big_little(false);
+    MODEL.set_cpu_limit(5, 1, 2);
+    for (cpu, linux) in [
+        (0, 1_704_076_130),
+        (4, 3_806_319_458),
+        // At half of its frequency.
+        (5, 284_115_521),
+    ] {
+        let capacity = MODEL.actual_capacity(cpu) * 7 / 8;
+        let mut sum = 0u32;
+        for util in (0..=1024u64).step_by(32) {
+            for min in (0..=1024).step_by(64) {
+                for max in (0..=1024).step_by(64) {
+                    let fits = match MODEL.fits(cpu, &Need { util, min, max }, capacity) {
+                        Fit::MinMissed => 0,
+                        Fit::No => 1,
+                        Fit::Yes => 2,
+                    };
+                    sum = sum.wrapping_mul(31).wrapping_add(fits);
+                }
+            }
+        }
+        if sum != linux {
+            return TestResult::Fail("util_fits_cpu differs from Linux");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("scheduler/capacity", smoke_sched_clamps_fit_as_in_linux);
+
+/// Clamps in `select_idle_capacity`: a task that asks for a lot goes to a big CPU
+/// though it uses little, and one that may use little stays on a small one. Where
+/// no idle CPU reaches the minimum, the one that comes closest is taken, but a
+/// core that is all idle comes first (`enum asym_fits_state`).
+fn smoke_sched_wake_goes_by_the_clamps() -> TestResult {
+    const ALL: u64 = 0xff;
+    let need = |util: u64, min: u32, max: u32| Need { util, min, max };
+    big_little(false);
+    if wake_with(0, need(50, 1024, 1024), 0, ALL, &nothing) != Some(4)
+        || wake_with(0, need(50, LITTLE, 1024), 0, ALL, &nothing) != Some(0)
+    {
+        return TestResult::Fail("a boosted task was left on a CPU that is too small");
+    }
+    if wake_with(0, need(1000, 0, LITTLE), 0, ALL, &nothing) != Some(0)
+        || wake_with(0, need(1000, 0, LITTLE + 1), 0, ALL, &nothing) != Some(4)
+    {
+        return TestResult::Fail("a capped task did not stay on a small CPU");
+    }
+    if wake_with(0, need(50, 1024, 300), 0, ALL, &nothing) != Some(0) {
+        return TestResult::Fail("a minimum above the maximum was looked for");
+    }
+    // What realtime tasks take of a CPU is not taken off for the minimum.
+    let taken = |cpu: usize| if cpu >= 4 { 100 } else { 0 };
+    if wake_with(0, need(50, 1024, 1024), 0, ALL, &taken) != Some(4) {
+        return TestResult::Fail("a little pressure hid the capacity of a CPU");
+    }
+    // The big CPUs are held at half of their frequency, and one at more.
+    for cpu in 4..8usize {
+        MODEL.set_cpu_limit(cpu, if cpu == 6 { 3 } else { 2 }, 4);
+    }
+    if wake_with(0, need(50, 1024, 1024), 0, ALL, &nothing) != Some(6)
+        || wake_with(0, need(50, 1024, 1024), 1 << 6, ALL, &nothing) != Some(4)
+    {
+        return TestResult::Fail("the CPU that comes closest to the minimum was not taken");
+    }
+
+    hybrid();
+    MODEL.set_idle_cores(0, true);
+    // The idle E cores miss the minimum. Before a busy P core they do that better.
+    if wake_with(0, need(50, 1024, 1024), 0b0101_0101, 0xffff, &nothing) != Some(8) {
+        return TestResult::Fail("the thread of a busy core came before an idle core");
+    }
+    if !MODEL.test_idle_cores(0) {
+        return TestResult::Fail("the hint was cleared while a core is idle");
+    }
+    // An idle core that is too small even for the utilisation comes next.
+    let got = wake_with(
+        8,
+        need(50, 1024, 1024),
+        0b0101_0101 | 0xfe00,
+        0xffff,
+        &|cpu| {
+            if cpu == 8 {
+                600
+            } else {
+                0
+            }
+        },
+    );
+    if got != Some(8) {
+        return TestResult::Fail("an idle core that fits nothing did not come first");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("scheduler/capacity", smoke_sched_wake_goes_by_the_clamps);
+
+/// `update_misfit_status` and `update_sg_wakeup_stats` with clamps.
+fn smoke_sched_misfit_and_fork_go_by_the_clamps() -> TestResult {
+    const ALL: u64 = 0xff;
+    let need = |util: u64, min: u32, max: u32| Need { util, min, max };
+    big_little(false);
+    if misfit_with(0, need(50, 600, 1024), 0, ALL, &nothing) != Some(4) {
+        return TestResult::Fail("a boosted task stayed on a small CPU");
+    }
+    if misfit_with(0, need(1024, 0, 400), 0, ALL, &nothing).is_some() {
+        return TestResult::Fail("a capped task counted as too big for its CPU");
+    }
+    if misfit_with(4, need(50, 1024, 1024), 0, ALL, &nothing).is_some() {
+        return TestResult::Fail("a boosted task left one of the biggest CPUs");
+    }
+    if place_with(0, need(0, 1024, 1024), 0) < 4 {
+        return TestResult::Fail("the child of a boosted task started on a small CPU");
+    }
+    if place_with(0, need(1000, 0, 400), 0) != 0 {
+        return TestResult::Fail("a capped task that execs left a small CPU");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/capacity",
+    smoke_sched_misfit_and_fork_go_by_the_clamps
+);
+
+/// `rt_task_fits_capacity`, and `cpu_bw_dl`.
+fn smoke_sched_realtime_task_fits_by_its_minimum() -> TestResult {
+    big_little(false);
+    if MODEL.fits_realtime_task(0, BIG)
+        || !MODEL.fits_realtime_task(4, BIG)
+        || !MODEL.fits_realtime_task(0, LITTLE)
+        || MODEL.fits_realtime_task(0, LITTLE + 1)
+    {
+        return TestResult::Fail("a realtime task does not go by its minimum");
+    }
+    equal();
+    if !MODEL.fits_realtime_task(0, BIG) {
+        return TestResult::Fail("a realtime task does not fit one of several equal CPUs");
+    }
+    if DeadlineParams::default().bandwidth().is_some()
+        || reservation(500).bandwidth() != Some(256)
+        || reservation(1).bandwidth() != Some(1)
+    {
+        return TestResult::Fail("the bandwidth of a reservation is not its share of the period");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/capacity",
+    smoke_sched_realtime_task_fits_by_its_minimum
 );
 
 /// Equal CPUs: every choice is the one of a topology that was never told a

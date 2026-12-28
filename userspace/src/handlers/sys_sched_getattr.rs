@@ -20,6 +20,8 @@ use super::*;
 ///         kattr.sched_flags |= SCHED_FLAG_RESET_ON_FORK;
 /// get_params(p, &kattr);
 /// kattr.sched_flags &= SCHED_FLAG_ALL;
+/// kattr.sched_util_min = p->uclamp_req[UCLAMP_MIN].value;
+/// kattr.sched_util_max = p->uclamp_req[UCLAMP_MAX].value;
 /// kattr.size = min(usize, sizeof(kattr));
 /// return copy_struct_to_user(uattr, usize, &kattr, sizeof(kattr), NULL);
 /// ```
@@ -65,6 +67,8 @@ pub(crate) fn sys_sched_getattr(ctx: &mut dyn TrapContext) {
     };
     sched_get_params(task, &st, &mut kattr);
     kattr.flags &= SCHED_FLAG_ALL;
+    (kattr.util_min, kattr.util_max) =
+        narf_scheduler::uclamp::requested(narf_scheduler::TaskId(task));
     // `kattr.size = min(usize, sizeof(kattr))` — what this kernel actually
     // filled in, so a caller with a larger buffer can tell how much of it
     // is meaningful rather than reading the zero padding below as data.
@@ -75,8 +79,8 @@ pub(crate) fn sys_sched_getattr(ctx: &mut dyn TrapContext) {
     //
     // ZERO the rest of the caller's buffer. Leaving it alone hands back
     // whatever was already there as though this kernel had written it: a
-    // caller compiled against VER1 would read its own stack garbage as
-    // `sched_util_min`/`max` and have no way to know.
+    // caller compiled against a later struct would read its own stack garbage
+    // as the fields that were added since and have no way to know.
     if usize_bytes > SCHED_ATTR_SIZE {
         let zeros = alloc::vec![0u8; usize_bytes - SCHED_ATTR_SIZE];
         // SAFETY: copy_to_user range-validates the tail, which lies inside
@@ -86,8 +90,11 @@ pub(crate) fn sys_sched_getattr(ctx: &mut dyn TrapContext) {
             return;
         }
     }
+    // No more than the caller has room for: one that knows the first version
+    // only gets that.
+    let bytes = kattr.to_bytes();
     // SAFETY: copy_to_user range-validates the write.
-    if unsafe { copy_to_user(uattr, &kattr.to_bytes()) }.is_err() {
+    if unsafe { copy_to_user(uattr, &bytes[..usize_bytes.min(SCHED_ATTR_SIZE)]) }.is_err() {
         ctx.set_return(errno_ret(EFAULT));
         return;
     }

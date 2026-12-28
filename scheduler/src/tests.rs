@@ -1201,7 +1201,7 @@ fn smoke_scheduler_cgroup_cpu_config_separate_from_rt_priority() -> TestResult {
                 idle: false,
                 quota: 0,
                 key: OUTER_PID,
-                tid_key: 0,
+                ..CgroupCpuConfig::DEFAULT
             };
             if !crate::apply_cgroup_cpu(OUTER_PID, config) {
                 return TestResult::Fail("cgroup cpu.weight publication rejected");
@@ -1221,7 +1221,7 @@ fn smoke_scheduler_cgroup_cpu_config_separate_from_rt_priority() -> TestResult {
                 idle: true,
                 quota: GROUP,
                 key: OUTER_PID,
-                tid_key: 0,
+                ..CgroupCpuConfig::DEFAULT
             };
             if !crate::apply_cgroup_cpu(OUTER_PID, config) {
                 return TestResult::Fail("cgroup cpu.max/idle publication rejected");
@@ -1783,7 +1783,6 @@ fn smoke_scheduler_fork_balance_counts_run_queues() -> TestResult {
     let own = crate::ExecLoad {
         load: u64::MAX,
         util: u64::MAX,
-        util_est: 0,
     };
     let exec = crate::balance_run_queue(me, me, Some(own), now);
     if exec.nr_running != 0 || exec.load != 0 || exec.util != 0 {

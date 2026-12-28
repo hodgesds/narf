@@ -17,7 +17,8 @@
 // writes through to it the way `__setscheduler_params` writes `static_prio`.
 //
 // Configuration this models, where Linux's answer is config-dependent:
-//   * !CONFIG_UCLAMP_TASK   — util-clamp requests are -EOPNOTSUPP.
+//   * CONFIG_UCLAMP_TASK    — the clamps are in the scheduler
+//                              (`narf_scheduler::uclamp`), not in this table.
 //   * !CONFIG_SCHED_CLASS_EXT — SCHED_EXT is not a valid policy to SET
 //                              (the priority-range query still knows it).
 //   * !CONFIG_RT_GROUP_SCHED — no per-cgroup RT runtime refusal.
@@ -175,8 +176,9 @@ const SCHED_FLAG_RECLAIM: u64 = 0x02;
 const SCHED_FLAG_DL_OVERRUN: u64 = 0x04;
 const SCHED_FLAG_KEEP_POLICY: u64 = 0x08;
 const SCHED_FLAG_KEEP_PARAMS: u64 = 0x10;
-/// `SCHED_FLAG_UTIL_CLAMP_MIN | SCHED_FLAG_UTIL_CLAMP_MAX`.
-const SCHED_FLAG_UTIL_CLAMP: u64 = 0x20 | 0x40;
+const SCHED_FLAG_UTIL_CLAMP_MIN: u64 = 0x20;
+const SCHED_FLAG_UTIL_CLAMP_MAX: u64 = 0x40;
+const SCHED_FLAG_UTIL_CLAMP: u64 = SCHED_FLAG_UTIL_CLAMP_MIN | SCHED_FLAG_UTIL_CLAMP_MAX;
 /// `SCHED_FLAG_ALL` — every flag the ABI defines. A flag outside this is a
 /// caller expecting something no kernel does.
 const SCHED_FLAG_ALL: u64 = SCHED_FLAG_RESET_ON_FORK
@@ -193,22 +195,12 @@ const SCHED_FLAG_SUGOV: u64 = 0x1000_0000;
 const SCHED_DL_FLAGS: u64 = SCHED_FLAG_RECLAIM | SCHED_FLAG_DL_OVERRUN | SCHED_FLAG_SUGOV;
 
 /// `SCHED_ATTR_SIZE_VER0` (`include/uapi/linux/sched/types.h:7`) — the first
-/// published `struct sched_attr`, and the largest NARF knows.
-///
-/// Linux's current `sizeof(struct sched_attr)` is `SCHED_ATTR_SIZE_VER1`
-/// (56): VER1 added `sched_util_min`/`sched_util_max`, which need uclamp
-/// support in the scheduler. NARF has none, so it reports VER0 — which is
-/// not a shortfall in the ABI but a legitimate configuration of it. A
-/// modern caller passing 56 bytes with those fields ZERO is accepted
-/// (`copy_struct_from_user` ignores a zero tail); one that actually sets
-/// them gets -E2BIG, which is exactly what a pre-VER1 kernel answers and is
-/// how the caller learns to stop asking.
+/// published `struct sched_attr`, which every caller has at least.
 const SCHED_ATTR_SIZE_VER0: usize = 48;
-/// `SCHED_ATTR_SIZE_VER1` — named so the `SCHED_FLAG_UTIL_CLAMP` rule can
-/// cite the size it requires.
+/// `SCHED_ATTR_SIZE_VER1`: with `sched_util_min` and `sched_util_max`.
 const SCHED_ATTR_SIZE_VER1: usize = 56;
-/// The largest `sched_attr` this kernel understands.
-const SCHED_ATTR_SIZE: usize = SCHED_ATTR_SIZE_VER0;
+/// `sizeof(struct sched_attr)`: the largest this kernel understands.
+const SCHED_ATTR_SIZE: usize = SCHED_ATTR_SIZE_VER1;
 
 /// `include/uapi/asm-generic/resource.h`.
 const RLIMIT_RTPRIO: usize = 14;
@@ -502,11 +494,12 @@ fn dl_to_ratio(period: u64, runtime: u64) -> u64 {
     ((u128::from(runtime) << BW_SHIFT) / u128::from(period)) as u64
 }
 
-/// The kernel-side `struct sched_attr`, VER0 layout:
+/// The kernel-side `struct sched_attr`, VER1 layout:
 ///
 /// ```text
 /// u32 size; u32 sched_policy; u64 sched_flags; s32 sched_nice;
 /// u32 sched_priority; u64 sched_runtime, sched_deadline, sched_period;
+/// u32 sched_util_min, sched_util_max;
 /// ```
 #[derive(Clone, Copy, Default)]
 struct SchedAttr {
@@ -520,6 +513,9 @@ struct SchedAttr {
     runtime: u64,
     deadline: u64,
     period: u64,
+    /// `__u32` on the wire, where -1 asks for the default.
+    util_min: u32,
+    util_max: u32,
 }
 
 impl SchedAttr {
@@ -535,6 +531,17 @@ impl SchedAttr {
             runtime: u64_at(24),
             deadline: u64_at(32),
             period: u64_at(40),
+            util_min: u32_at(48),
+            util_max: u32_at(52),
+        }
+    }
+
+    /// What the flags say about the utilisation clamps.
+    fn clamps(&self) -> narf_scheduler::uclamp::ClampRequest {
+        let given = |flag: u64, value: u32| (self.flags & flag != 0).then_some(value as i32);
+        narf_scheduler::uclamp::ClampRequest {
+            min: given(SCHED_FLAG_UTIL_CLAMP_MIN, self.util_min),
+            max: given(SCHED_FLAG_UTIL_CLAMP_MAX, self.util_max),
         }
     }
 
@@ -548,6 +555,8 @@ impl SchedAttr {
         b[24..32].copy_from_slice(&self.runtime.to_ne_bytes());
         b[32..40].copy_from_slice(&self.deadline.to_ne_bytes());
         b[40..48].copy_from_slice(&self.period.to_ne_bytes());
+        b[48..52].copy_from_slice(&self.util_min.to_ne_bytes());
+        b[52..56].copy_from_slice(&self.util_max.to_ne_bytes());
         b
     }
 }
@@ -780,9 +789,11 @@ fn sched_setscheduler_locked(task: u64, attr: &SchedAttr) -> Result<(), i64> {
     if attr.flags & SCHED_FLAG_SUGOV != 0 {
         return Err(EINVAL);
     }
-    // `uclamp_validate` without CONFIG_UCLAMP_TASK.
-    if attr.flags & SCHED_FLAG_UTIL_CLAMP != 0 {
-        return Err(EOPNOTSUPP);
+    // "Update task specific 'requested' clamps".
+    let clamps = attr.clamps();
+    if !clamps.is_empty() {
+        narf_scheduler::uclamp::validate(narf_scheduler::TaskId(task), &clamps)
+            .map_err(|_| EINVAL)?;
     }
 
     // "If not changing anything there's no need to proceed further, but
@@ -797,7 +808,7 @@ fn sched_setscheduler_locked(task: u64, attr: &SchedAttr) -> Result<(), i64> {
         } else {
             false
         };
-        if !changed {
+        if !changed && clamps.is_empty() {
             apply_user_scheduling(task, &state, read_nice(task))?;
             write_sched_state(
                 task,
@@ -821,6 +832,21 @@ fn sched_setscheduler_locked(task: u64, attr: &SchedAttr) -> Result<(), i64> {
     }
     if (dl_policy(policy) || dl_policy(state.policy)) && sched_dl_overflow(&state, policy, attr) {
         return Err(EBUSY);
+    }
+
+    let id = narf_scheduler::TaskId(task);
+    // "Keep" is meant of all that `__setscheduler_params` sets: the policy that
+    // came with the call has been checked, and is left alone as well.
+    if attr.flags & SCHED_FLAG_KEEP_PARAMS != 0 {
+        write_sched_state(
+            task,
+            SchedState {
+                reset_on_fork,
+                ..state
+            },
+        );
+        narf_scheduler::uclamp::set_scheduler(id, &clamps);
+        return Ok(());
     }
 
     // `__setscheduler_params`. SCHED_DEADLINE is admitted here and
@@ -866,6 +892,7 @@ fn sched_setscheduler_locked(task: u64, attr: &SchedAttr) -> Result<(), i64> {
         let _ = write_nice_raw(task, nice);
     }
     write_sched_state(task, next);
+    narf_scheduler::uclamp::set_scheduler(id, &clamps);
     Ok(())
 }
 
@@ -944,7 +971,8 @@ fn sched_fork_denied(parent: u64) -> bool {
 /// current->static_prio`) — unless `reset_on_fork` is set, in which case an
 /// RT/DL parent's child restarts as SCHED_NORMAL at nice 0, a fair parent's
 /// child loses only a negative nice and any custom slice, and the flag itself
-/// is consumed.
+/// is consumed. The utilisation clamps of the parent come along, or none with
+/// `reset_on_fork` (`uclamp_fork`).
 ///
 /// Nice is per-thread (NICE_TABLE is keyed by task), so this applies to
 /// CLONE_THREAD children exactly as to new processes.
@@ -952,7 +980,8 @@ fn sched_fork(parent: u64, child: u64) {
     let _update = SCHED_UPDATES.lock();
     let mut nice = read_nice(parent);
     let mut st = read_sched_state(parent);
-    if st.reset_on_fork {
+    let reset = st.reset_on_fork;
+    if reset {
         if dl_policy(st.policy) || rt_policy(st.policy) {
             st = SchedState::DEFAULT;
             nice = 0;
@@ -966,6 +995,11 @@ fn sched_fork(parent: u64, child: u64) {
     // explicitly delegated per-CPU grants and inherits before it can run.
     apply_user_scheduling_from(child, &st, nice, Some(parent))
         .expect("registered fork child must inherit its parent's scheduling grant");
+    narf_scheduler::uclamp::fork(
+        narf_scheduler::TaskId(parent),
+        narf_scheduler::TaskId(child),
+        reset,
+    );
     if st != SchedState::DEFAULT {
         write_sched_state(child, st);
     }
@@ -974,13 +1008,15 @@ fn sched_fork(parent: u64, child: u64) {
     }
 }
 
-/// An exec by the thread `from` goes on as the task `to`: same policy, priority
-/// and nice. Nothing is forked, so `reset_on_fork` neither acts nor is spent.
+/// An exec by the thread `from` goes on as the task `to`: same policy, priority,
+/// nice and clamps. Nothing is forked, so `reset_on_fork` neither acts nor is spent.
 fn sched_exec_adopt(from: u64, to: u64) {
     let _update = SCHED_UPDATES.lock();
     let (st, nice) = (read_sched_state(from), read_nice(from));
     if apply_user_scheduling_from(to, &st, nice, Some(from)).is_ok() {
         write_sched_state(to, st);
         let _ = write_nice_raw(to, nice);
+        let (from, to) = (narf_scheduler::TaskId(from), narf_scheduler::TaskId(to));
+        narf_scheduler::uclamp::fork(from, to, false);
     }
 }

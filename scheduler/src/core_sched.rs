@@ -1819,7 +1819,8 @@ mod tests {
         let wakee = crate::new_wake_cell(crate::TaskId(u64::MAX - 1), here as u32, true);
         let place = |cookie: u64| {
             wakee.core_cookie.store(cookie, Ordering::SeqCst);
-            crate::select_idle_by_capacity(ap, &wakee, 1, &|cpu| cpu == ap)
+            let need = crate::cpu_capacity::Need::unclamped(1);
+            crate::select_idle_by_capacity(ap, &wakee, need, &|cpu| cpu == ap)
         };
         let (placed, misplaced) = (place(7), place(8));
         if foreign {

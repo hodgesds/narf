@@ -2065,12 +2065,12 @@ pub(crate) fn current_fair_contribution() -> Option<(u64, u64)> {
     })
 }
 
-/// Linux `task_util_est` of the running task. `None` as for
+/// What the running task needs of a CPU. `None` as for
 /// [`read_current_fair`], when it runs without an account, and for a user task
 /// while those are kept on one CPU: then it has nowhere else to go, however
 /// much it needs.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub(crate) fn current_fair_util() -> Option<u64> {
+pub(crate) fn current_fair_need() -> Option<crate::cpu_capacity::Need> {
     read_current_fair(|task| {
         if task.user_scheduling.is_some() && !crate::user_task_smp_enabled() {
             return None;
@@ -2078,7 +2078,7 @@ pub(crate) fn current_fair_util() -> Option<u64> {
         let cell = task_wake_cell(task)?;
         cell.cputime
             .as_deref()
-            .map(crate::cputime::TaskCputime::util_est)
+            .map(crate::cputime::TaskCputime::need)
     })
     .flatten()
 }

@@ -66,6 +66,14 @@
 //! remains as the periodic backstop (thermal ceiling, policy
 //! changes).
 //!
+//! The tasks' utilisation clamps bound that signal, and a hint that takes its
+//! place, before the interpolation (`narf_scheduler::uclamp::perf_request`,
+//! Linux `sugov_effective_cpu_perf`): a CPU runs no slower than the highest
+//! minimum of its runnable tasks asks for, and no faster than their highest
+//! maximum. The worker leaves itself out of that count. When a clamp of its CPU
+//! changes, the next tick wakes it. As in Linux, only the governor with the name
+//! `schedutil` goes by them, and not the hardware's own choice.
+//!
 //! The HWP backend writes desired 0 under Balanced and Powersave and an
 //! explicit desired under Performance; only the legacy `_PSS` backend,
 //! which has no autonomous firmware selector, keeps the explicit graded
@@ -441,6 +449,7 @@ pub fn start_workers() {
     // them. Installed once, before the workers spawn, so no edge
     // after `enable()` is missed.
     narf_scheduler::set_cpu_state_hook(note_cpu_state_change);
+    narf_scheduler::uclamp::set_change_hook(note_clamp_change);
     if WORKERS_STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -507,6 +516,8 @@ async fn worker(cpu: usize) {
             (None, Ok(_)) => {}
         }
     }
+    // What this worker asks for is not what the CPU is wanted for.
+    narf_scheduler::uclamp::exempt_current();
     // Anchor the graded-utilisation window before the first tick
     // so the first sample measures a real window, not the whole
     // uptime since boot.
@@ -713,12 +724,12 @@ fn tick_cpu(cpu: usize) -> Result<u32, CpuFreqError> {
         Policy::Ondemand => ondemand_target(sample_utilization(cpu), prev, min, max),
         Policy::Conservative => conservative_target(sample_utilization(cpu), prev, min, max),
         Policy::Balanced | Policy::Powersave => match stored_hint(cpu) {
-            Some(narf_scheduler::FreqHint::Util(u)) => target_perf(u, min, max),
+            Some(narf_scheduler::FreqHint::Util(u)) => clamped_target(cpu, u, min, max),
             Some(narf_scheduler::FreqHint::TargetKhz(khz)) => {
                 khz_to_perf_for_cpu(cpu as u32, khz).map_or(max, |perf| perf.clamp(min, max))
             }
             Some(narf_scheduler::FreqHint::Clear) | None => {
-                target_perf(sample_utilization(cpu), min, max)
+                clamped_target(cpu, sample_utilization(cpu), min, max)
             }
         },
     };
@@ -726,8 +737,11 @@ fn tick_cpu(cpu: usize) -> Result<u32, CpuFreqError> {
     // desired now sits *above* the (possibly newly tightened)
     // ceiling: that write must be corrected even if the new target
     // is within the band, or a cap drop smaller than the band would
-    // never take effect.
-    if prev != 0 && prev <= max && target.abs_diff(prev) <= HYSTERESIS_BAND {
+    // never take effect. The same goes for the maximum that the tasks of the
+    // CPU ask for: "if capped by uclamp_max, always update to be in
+    // compliance" (`sugov_hold_freq`).
+    let capped = target < prev && narf_scheduler::uclamp::rq_is_capped(cpu);
+    if prev != 0 && prev <= max && target.abs_diff(prev) <= HYSTERESIS_BAND && !capped {
         return Ok(0);
     }
     let changed = write_desired(b, cpu, target)?;
@@ -2124,6 +2138,21 @@ pub fn target_perf(util_permille: u16, min: u8, max: u8) -> u8 {
     let span = (max - min) as u32;
     let scaled = (util * span) / 1000;
     (min as u32 + scaled) as u8
+}
+
+/// [`target_perf`] for `cpu`, whose load is `util_permille`, within the
+/// utilisation clamps of its tasks.
+fn clamped_target(cpu: usize, util_permille: u16, min: u8, max: u8) -> u8 {
+    let asked = narf_scheduler::uclamp::perf_request(cpu, util_permille);
+    target_perf(asked, min, max)
+}
+
+/// A clamp of `cpu` has changed since its last tick, in which this is called
+/// (`cpufreq_update_util`).
+fn note_clamp_change(cpu: narf_scheduler::affinity::CpuId) {
+    if ENABLED.load(Ordering::Acquire) != 0 && backend() == Backend::AcpiPss {
+        kick_worker_event(cpu.0 as usize);
+    }
 }
 
 /// Linux dbs tunables (`drivers/cpufreq/cpufreq_governor.c`),
