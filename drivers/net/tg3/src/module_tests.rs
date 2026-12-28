@@ -5,8 +5,8 @@
 //! The compiled module datapath against a host model of a PCIe BCM5751.
 //! Expected values are Linux tg3's (`tg3_reset_hw`, `tg3_rings_reset`,
 //! `tg3_setup_rxbd_thresholds`, `tg3_test_dma`, `tg3_phy_autoneg_cfg`,
-//! `tg3_setup_flow_control`, `tg3_rx`, `tg3_tx`), not round trips of the
-//! driver's own encoders.
+//! `tg3_setup_flow_control`, `tg3_rx`, `tg3_tx`, `tg3_power_down_prepare`),
+//! not round trips of the driver's own encoders.
 
 use crate::module_test_support as hw;
 use core::sync::atomic::Ordering;
@@ -21,6 +21,8 @@ const PHY: u64 = 101;
 const CONFIG: u64 = 102;
 const COUNTERS: u64 = 103;
 const CHIP_RESETS: u64 = 0;
+/// `device_set_wakeup_enable` as the driver left it.
+const WAKEUP: u64 = 4;
 
 /// BCM5751 A1: ASIC 5750, chip revision id 0x4001.
 const MISC_5751: u32 = 0x4001_0000;
@@ -51,6 +53,70 @@ extern "C" fn narf_pci_config_write32(_: u64, offset: u16, value: u32) -> i32 {
         .regs
         .insert((CONFIG, u64::from(offset)), value);
     0
+}
+
+/// `CtlFn` of the control ABI.
+type Ethtool = extern "C" fn(u64, u32, *const u8, usize, *mut u8, usize, *mut usize) -> i32;
+static ETHTOOL: std::sync::Mutex<Option<(Ethtool, u64)>> = std::sync::Mutex::new(None);
+
+#[unsafe(no_mangle)]
+extern "C" fn narf_netif_set_ethtool_callback(
+    _: u64,
+    _: u32,
+    version: u32,
+    callback: usize,
+    cookie: u64,
+    _: *const u8,
+    names: usize,
+) -> i32 {
+    assert_eq!((version, names), (2, 0));
+    // SAFETY: the driver passes a function of this signature.
+    let callback = unsafe { core::mem::transmute::<usize, Ethtool>(callback) };
+    *ETHTOOL.lock().unwrap() = Some((callback, cookie));
+    0
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn narf_pci_pm_op(_: u64, op: u32, arg: u32) -> i32 {
+    assert_eq!(op, 4, "device_set_wakeup_enable");
+    let mut m = hw::MODEL.lock().unwrap();
+    m.regs.insert((COUNTERS, WAKEUP), arg);
+    0
+}
+
+/// `ETH_OP_WOL`: the supported and the armed options.
+fn wol() -> (u32, u32) {
+    let (callback, cookie) = ETHTOOL.lock().unwrap().unwrap();
+    let (mut reply, mut len) = ([0u8; 32], 0);
+    let rc = callback(
+        cookie,
+        26,
+        core::ptr::null(),
+        0,
+        reply.as_mut_ptr(),
+        reply.len(),
+        &mut len,
+    );
+    assert_eq!((rc, len), (0, 16));
+    let word = |at: usize| u32::from_ne_bytes(reply[at..at + 4].try_into().unwrap());
+    (word(0), word(4))
+}
+
+/// `ETH_OP_SET_WOL`.
+fn set_wol(wolopts: u32) -> i32 {
+    let (callback, cookie) = ETHTOOL.lock().unwrap().unwrap();
+    let mut info = [0u8; 16];
+    info[4..8].copy_from_slice(&wolopts.to_ne_bytes());
+    let mut len = 0;
+    callback(
+        cookie,
+        27,
+        info.as_ptr(),
+        info.len(),
+        core::ptr::null_mut(),
+        0,
+        &mut len,
+    )
 }
 
 /// tg3 register side effects: the PCI memory window onto NIC SRAM, the
@@ -376,6 +442,97 @@ fn module_datapath_matches_linux_tg3() {
     assert_eq!(hw::poll(1), 0);
     assert_eq!(hw::MODEL.lock().unwrap().tx_completed, 2);
     assert_eq!(hw::transmit(1, &frame(1519, 1)), -90, "oversized frame");
+
+    // tg3_get_wol and tg3_set_wol: the magic packet, off on this board.
+    const WAKE_MAGIC: u32 = 0x20;
+    assert_eq!(wol(), (WAKE_MAGIC, 0));
+    assert_eq!(
+        set_wol(WAKE_MAGIC | 0x1),
+        -22,
+        "tg3 wakes on no link change"
+    );
+    assert_eq!(set_wol(WAKE_MAGIC), 0);
+    assert_eq!(wol(), (WAKE_MAGIC, WAKE_MAGIC));
+
+    // tg3_suspend with Wake-on-LAN: the halted chip looks for the magic
+    // packet at 10 or 100 Mbps, on auxiliary power.
+    let resets = hw::MODEL.lock().unwrap().reg(COUNTERS, CHIP_RESETS);
+    assert_eq!(hw::suspend(), 0);
+    assert_eq!(hw::transmit(1, &again), -100);
+    {
+        let m = hw::MODEL.lock().unwrap();
+        assert!(!m.carrier);
+        assert_eq!(m.reg(COUNTERS, WAKEUP), 1);
+        assert_eq!(m.reg(COUNTERS, CHIP_RESETS), resets + 1, "tg3_halt");
+        assert_eq!(m.reg(BAR, 0x4c00) & 0x2, 0, "write DMA stopped");
+        assert_eq!(m.reg(BAR, 0x68) & 0x2, 0x2, "chip interrupts masked");
+        assert_eq!(m.reg(BAR, 0x400), 0x0004_0004, "MAGIC_PKT_ENABLE, MII");
+        assert_eq!(m.reg(BAR, 0x468), 0x2, "receiver on");
+        assert_eq!(sram(&m, 0xd30), 0x474c_0007, "NIC_SRAM_WOL_MBOX");
+        assert_eq!(m.reg(PHY, 0x04), 0x05e1);
+        assert_eq!(m.reg(PHY, 0x09), 0, "no gigabit on auxiliary power");
+        assert_eq!(m.reg(PHY, 0x18), 0x005a, "PWRCTL for Wake-on-LAN");
+        assert_eq!(m.reg(PHY, 0x00) & 0x0800, 0, "the PHY stays up");
+        assert_eq!(m.reg(BAR, 0x74) & 0x0010_1000, 0x0010_1000, "slow clocks");
+        assert_eq!(m.reg(BAR, 0x6808) & 0x1_f800, 0x0_f800, "Vaux");
+        assert_eq!(m.reg(BAR, 0x5000), 0x400, "RX CPU halted on a 5750 Ax");
+    }
+    // An interrupt of a neighbour on the line touches no register.
+    let unmasks = hw::MODEL.lock().unwrap().intx_unmasks;
+    assert_eq!(hw::intx(1), 0);
+    {
+        let mut m = hw::MODEL.lock().unwrap();
+        assert_eq!(m.intx_unmasks, unmasks + 1);
+        assert_eq!(m.reg(BAR, 0x204), 1, "interrupt mailbox opened");
+        // D3 loses the registers.
+        for reg in [0x400, 0x468, 0x2454, 0x26c, 0x3c3c, 0x4800, 0x4c00, 0x6800] {
+            m.regs.insert((BAR, reg), 0);
+        }
+    }
+    // tg3_resume: the whole bring-up with empty rings.
+    assert_eq!(hw::resume(), 0);
+    assert_eq!(hw::poll(1), 0);
+    {
+        let m = hw::MODEL.lock().unwrap();
+        assert!(m.carrier && m.tx_running);
+        assert_eq!(m.reg(BAR, 0x2454), std_ring as u32);
+        assert_eq!(m.reg(BAR, 0x3c3c), sblk as u32);
+        assert_eq!(m.reg(BAR, 0x26c), 200);
+        assert_eq!(m.reg(BAR, 0x4800), 0x0803_03fe, "RDMAC_MODE");
+        assert_eq!(m.reg(BAR, 0x6800), 0x0413_0034, "GRC_MODE");
+        assert_eq!(
+            m.reg(BAR, 0x400) & 0x0004_000c,
+            0x8,
+            "GMII, no magic packet"
+        );
+        assert_eq!(m.reg(BAR, 0x204), 0, "interrupt mailbox open");
+        assert_eq!(m.reg(PHY, 0x09), 0x0300);
+    }
+    assert_eq!(hw::transmit(1, &again), 0);
+    {
+        let m = hw::MODEL.lock().unwrap();
+        assert_eq!(m.reg(BAR, 0x304), 1);
+        status(&m, 0, 1, 0x1);
+    }
+    assert_eq!(hw::poll(1), 0);
+    assert_eq!(hw::MODEL.lock().unwrap().tx_completed, 3);
+
+    // Without Wake-on-LAN the PHY is powered down and the card stays on the
+    // main supply.
+    assert_eq!(set_wol(0), 0);
+    assert_eq!(wol(), (WAKE_MAGIC, 0));
+    assert_eq!(hw::suspend(), 0);
+    {
+        let m = hw::MODEL.lock().unwrap();
+        assert_eq!(m.reg(COUNTERS, WAKEUP), 0);
+        assert_eq!(m.reg(PHY, 0x00), 0x0800, "BMCR_PDOWN");
+        assert_eq!(m.reg(BAR, 0x400) & 0x0004_0000, 0);
+        assert_eq!(m.reg(BAR, 0x468) & 0x2, 0, "receiver off");
+        assert_eq!(m.reg(BAR, 0x6808) & 0x1_f800, 0x0_9000, "Vmain");
+    }
+    assert_eq!(hw::resume(), 0);
+    assert_eq!(hw::poll(1), 0);
+    assert!(hw::MODEL.lock().unwrap().carrier);
 
     // Unload: chip halted, line released, bus mastering off, and only then
     // is the DMA retain dropped.

@@ -629,6 +629,12 @@ pub mod network {
         DEVICES.lock().iter().find(|d| d.token == token).cloned()
     }
 
+    /// The interface that [`publish`] made.
+    #[allow(dead_code)] // Used by drivers with ethtool operations of their own.
+    pub fn ifindex(token: u64) -> Option<u32> {
+        lookup(token).map(|device| device.ifindex)
+    }
+
     #[allow(dead_code)] // Used by drivers with a module-side detach callback.
     pub fn forget(token: u64) {
         DEVICES.lock().retain(|entry| entry.token != token);
