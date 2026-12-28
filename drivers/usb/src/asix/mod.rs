@@ -44,10 +44,7 @@ use crate::class_registry::{
     register_class_driver_with_unbind, register_suspend_hook, SuspendFuture, SuspendOutcome,
     UsbClassMatch, UsbProbeError,
 };
-use crate::control::{
-    clear_feature, set_configuration, set_feature, FEATURE_DEVICE_REMOTE_WAKEUP,
-    FEATURE_ENDPOINT_HALT, RT_RECIP_DEVICE, RT_RECIP_ENDPOINT,
-};
+use crate::control::{clear_feature, set_configuration, FEATURE_ENDPOINT_HALT, RT_RECIP_ENDPOINT};
 use crate::device::{BulkToken, USBDevice, UsbError};
 use crate::xhci::{EndpointConfig, EndpointKind, PortSpeed};
 use chip::{AsixError, Bus, Chip, Pipe};
@@ -123,6 +120,23 @@ impl Endpoints {
             }
         }
         found
+    }
+}
+
+impl Endpoints {
+    /// Select the setting and tell the host controller of the endpoints, once
+    /// the device has its configuration.
+    async fn set_up(&self, device: &USBDevice) -> Result<(), UsbError> {
+        if self.setting != 0 {
+            // USB_RECIP_INTERFACE, USB_REQ_SET_INTERFACE
+            let (setting, interface) = (self.setting, self.interface);
+            device
+                .control_out(0x01, 0x0b, setting.into(), interface.into(), &[])
+                .await?;
+        }
+        let mut all = vec![self.data_in, self.data_out];
+        all.extend(self.status);
+        device.configure_endpoints(&all).await
     }
 }
 
@@ -271,11 +285,12 @@ impl Bus for UsbBus {
     async fn sleep_ms(&self, ms: u64) {
         narf_time::sleep_ms(ms).await;
     }
-    async fn set_wakeup(&self, on: bool) -> Result<(), UsbError> {
-        let feature = if on { set_feature } else { clear_feature };
-        let s = feature(RT_RECIP_DEVICE, FEATURE_DEVICE_REMOTE_WAKEUP, 0);
-        self.control_out(s.bm_request_type, s.b_request, s.w_value, s.w_index, &[])
-            .await
+    async fn restart(&self) -> Result<(), UsbError> {
+        for transfer in &self.transfers {
+            // The controller has forgotten it.
+            *transfer.lock() = None;
+        }
+        self.endpoints.set_up(&self.device).await
     }
 
     fn max_packet(&self) -> usize {
@@ -426,13 +441,6 @@ async fn configure(device: &Arc<USBDevice>) -> Result<UsbBus, AsixError> {
     device
         .control_out(s.bm_request_type, s.b_request, s.w_value, s.w_index, &[])
         .await?;
-    if endpoints.setting != 0 {
-        // USB_RECIP_INTERFACE, USB_REQ_SET_INTERFACE
-        let (setting, interface) = (endpoints.setting, endpoints.interface);
-        device
-            .control_out(0x01, 0x0b, setting.into(), interface.into(), &[])
-            .await?;
-    }
     if let Some(status) = &mut endpoints.status {
         // "avoid 1 msec chatter:  min 8 msec poll rate"
         let least = if device.speed() == PortSpeed::High {
@@ -442,12 +450,7 @@ async fn configure(device: &Arc<USBDevice>) -> Result<UsbBus, AsixError> {
         };
         status.interval = status.interval.max(least);
     }
-    let all: Vec<_> = [Some(endpoints.data_in), Some(endpoints.data_out)]
-        .into_iter()
-        .chain([endpoints.status])
-        .flatten()
-        .collect();
-    device.configure_endpoints(&all).await?;
+    endpoints.set_up(device).await?;
     Ok(UsbBus {
         device: device.clone(),
         endpoints,
@@ -516,9 +519,30 @@ pub fn detach_slot(controller: u8, slot: u8) -> Result<(), ()> {
     Ok(())
 }
 
-/// Every adapter of a controller that is reset.
-pub fn detach_all(controller: u8) {
-    detach_where(|p| p.controller == controller);
+/// Whether an adapter is bound to `slot`.
+pub(crate) fn is_bound(controller: u8, slot: u8) -> bool {
+    port_in(controller, slot).is_some()
+}
+
+fn port_in(controller: u8, slot: u8) -> Option<Arc<Port>> {
+    let here = |p: &Place| (p.controller, p.slot) == (controller, slot);
+    let mut ports = net::ports().into_iter();
+    ports.find(|port| port.place.as_ref().is_some_and(here))
+}
+
+/// The first part of `asix_resume` as `reset_resume`, while the bus resumes.
+/// The chip gets its registers when the adapter resumes, as after any sleep.
+pub(crate) async fn reset_resume(controller: u8, slot: u8) -> bool {
+    match port_in(controller, slot) {
+        Some(port) => port.reset_resume().await,
+        None => false,
+    }
+}
+
+/// Every adapter of a controller that is reset, but for those in the slots
+/// `keep`.
+pub fn detach_all(controller: u8, keep: &[u8]) {
+    detach_where(|p| p.controller == controller && !keep.contains(&p.slot));
 }
 
 /// The hub's idle suspend. A network adapter has to hear what comes for it,

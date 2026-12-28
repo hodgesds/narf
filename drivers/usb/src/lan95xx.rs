@@ -122,8 +122,7 @@
 //!   request the hardware cannot encode is rejected, never sent
 //!   with a partial offload.
 //! - No TSO, no VLAN insert/strip (both rejected on the TX path).
-//! - No suspend/WoL (audit item 5, matches the r8152 remainders
-//!   pattern). No hub-combo verification yet: LAN9512/9514's
+//! - No runtime suspend. No hub-combo verification yet: LAN9512/9514's
 //!   Ethernet function sits behind its internal hub, and while
 //!   class matching by VID/PID is depth-independent, real-hardware
 //!   enumeration through the internal hub is audit item 4.
@@ -133,6 +132,7 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -144,6 +144,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use crate::class_registry::{register_class_driver_with_unbind, UsbClassMatch, UsbProbeError};
 use crate::control;
 use crate::device::USBDevice;
+use crate::usbnet;
 use crate::xhci::{EndpointConfig, EndpointKind, PortSpeed};
 
 // ── Register map (Linux smsc95xx.h @ cbbddb6, driver-observed) ──
@@ -816,7 +817,7 @@ pub fn find_smsc_endpoints(cfg: &[u8]) -> Option<(EndpointConfig, EndpointConfig
 /// finder, not a second walk shape — and the same no-class-gate
 /// rule: the VID/PID match already identifies the device.
 /// `None` when the device exposes no interrupt endpoint; the
-/// device still binds, it just gets no status task (the
+/// device still binds, it just has no status task (the
 /// AX88179 shape).
 pub fn find_smsc_interrupt_endpoint(cfg: &[u8]) -> Option<EndpointConfig> {
     let mut i = 0usize;
@@ -1114,6 +1115,11 @@ async fn reset(dev: &USBDevice, burst_cap: u32) -> Result<([u8; 6], u32, ChipId)
     Ok((mac, mac_cr, chip))
 }
 
+// ── The system sleep ────────────────────────────────────────────
+
+#[path = "lan95xx_sleep.rs"]
+mod sleep;
+
 // ── Device records + publication ────────────────────────────────
 
 #[derive(Debug)]
@@ -1128,7 +1134,7 @@ pub struct Lan95xxDevice {
     pub bulk_in_dci: u8,
     pub bulk_out_dci: u8,
     /// Interrupt-IN endpoint DCI, when the device exposes one
-    /// (`None` = no status task; bind-time link state stands).
+    /// (`None` = `link_task` asks the PHY).
     pub int_dci: Option<u8>,
     pub out_max_packet: u16,
     pub rx_buf_len: usize,
@@ -1162,25 +1168,6 @@ pub fn tx_target(idx: usize) -> Option<(u8, u8, u16)> {
         .map(|d| (d.slot_id, d.bulk_out_dci, d.out_max_packet))
 }
 
-/// Ship one built TX segment on the device's bulk-OUT endpoint.
-/// The net stack's send hook is sync; bridge to the async
-/// bulk_out via block_on (called from TX paths that are not
-/// inside an executor poll — same contract as r8152's send).
-fn lan95xx_send_segment(
-    controller: u8,
-    slot_id: u8,
-    bulk_out_dci: u8,
-    seg: &[u8],
-) -> Result<(), ()> {
-    let c = crate::xhci::controller_by_id(controller).ok_or(())?;
-    let n = narf_scheduler::block_on(async move { c.bulk_out(slot_id, bulk_out_dci, seg).await })
-        .map_err(|_| ())?;
-    if n != seg.len() {
-        return Err(());
-    }
-    Ok(())
-}
-
 /// Send one frame for the device record at `idx`, honouring
 /// `meta`. TSO, VLAN insert, SCTP checksums, and any csum request
 /// the hardware cannot encode are rejected rather than sent with
@@ -1189,13 +1176,16 @@ fn lan95xx_send_frame(idx: usize, frame: &[u8], meta: narf_net::TxMeta) -> Resul
     let (slot_id, bulk_out_dci, out_max_packet) = tx_target(idx).ok_or(())?;
     let controller = LAN95XX_DEVICES.lock().get(idx).ok_or(())?.controller;
     let seg = build_tx_segment(frame, meta)?;
-    lan95xx_send_segment(controller, slot_id, bulk_out_dci, &seg)?;
+    // The net stack's send hook is sync, and `usbnet::send` waits for the
+    // transfer. The TX paths are not inside an executor poll.
+    let n = usbnet::send(controller, slot_id, bulk_out_dci, &seg).map_err(|_| ())?;
+    if n != seg.len() {
+        return Err(());
+    }
     // FLAG_SEND_ZLP: a segment exactly filling maxpacket frames
     // needs a zero-length terminator.
     if needs_zlp(seg.len(), out_max_packet) {
-        let c = crate::xhci::controller_by_id(controller).ok_or(())?;
-        narf_scheduler::block_on(async move { c.bulk_out(slot_id, bulk_out_dci, &[]).await })
-            .map_err(|_| ())?;
+        usbnet::send(controller, slot_id, bulk_out_dci, &[]).map_err(|_| ())?;
     }
     Ok(())
 }
@@ -1235,6 +1225,7 @@ pub fn lan95xx_offloads() -> narf_net::OffloadCapabilities {
 pub struct Lan95xxDeviceControl {
     device: Arc<USBDevice>,
     idx: usize,
+    shared: Arc<sleep::Shared>,
 }
 
 // Manual `Debug` (`USBDevice` is `Clone`-only, so a derived impl
@@ -1277,13 +1268,8 @@ impl narf_net::iface::DeviceControl for Lan95xxDeviceControl {
         };
         let prog = lan95xx_multicast_program(mac_cr, config.promiscuous, config.all_multicast, &mc);
         let device = self.device.clone();
-        let ok = narf_scheduler::block_on(async move {
-            // Linux's order: HASHH, HASHL, then MAC_CR.
-            reg_write(&device, HASHH, prog.hash_hi).await?;
-            reg_write(&device, HASHL, prog.hash_lo).await?;
-            reg_write(&device, MAC_CR, prog.mac_cr).await
-        })
-        .is_ok();
+        let ok =
+            narf_scheduler::block_on(async move { write_multicast(&device, &prog).await }).is_ok();
         if !ok {
             return Err(EIO);
         }
@@ -1295,11 +1281,42 @@ impl narf_net::iface::DeviceControl for Lan95xxDeviceControl {
             return Err(ENODEV);
         }
         rec.mac_cr = prog.mac_cr;
+        drop(g);
+        *self.shared.mode.lock() = sleep::ReceiveMode {
+            promiscuous: config.promiscuous,
+            all_multicast: config.all_multicast,
+            multicast: mc,
+        };
         Ok(())
+    }
+
+    fn nic(&self) -> Option<&dyn narf_net::nic::NicControl> {
+        Some(self)
     }
 }
 
+/// Set a receive mode, in Linux's order.
+async fn write_multicast(dev: &USBDevice, program: &MulticastProgram) -> Result<(), ()> {
+    reg_write(dev, HASHH, program.hash_hi).await?;
+    reg_write(dev, HASHL, program.hash_lo).await?;
+    reg_write(dev, MAC_CR, program.mac_cr).await
+}
+
 // ── Bind ────────────────────────────────────────────────────────
+
+/// The bulk pair, and the interrupt endpoint if there is one (#1552). A device
+/// without it still binds: `link_task` asks its PHY.
+type Endpoints = (EndpointConfig, EndpointConfig, Option<EndpointConfig>);
+
+/// Set the endpoints of a device that has its configuration `cfg`, at the bind
+/// and after a reset.
+async fn set_endpoints(device: &USBDevice, cfg: &[u8]) -> Result<Endpoints, ()> {
+    let (in_ep, out_ep) = find_smsc_endpoints(cfg).ok_or(())?;
+    let int_ep = find_smsc_interrupt_endpoint(cfg);
+    let all: Vec<_> = [in_ep, out_ep].into_iter().chain(int_ep).collect();
+    device.configure_endpoints(&all).await.map_err(|_| ())?;
+    Ok((in_ep, out_ep, int_ep))
+}
 
 /// Full bind for an addressed LAN95xx device: configuration,
 /// endpoint setup, reset, PHY link, netdev publication, RX pump,
@@ -1323,12 +1340,6 @@ async fn bind(device: Arc<USBDevice>) -> Result<usize, ()> {
         .await
         .map_err(|_| ())?;
     let cfg_value = cfg[5];
-    // Bulk pair + optional interrupt endpoint (#1552): a device
-    // without an interrupt endpoint still binds — the bind-time
-    // link state stands and no status task spawns (the AX88179
-    // shape).
-    let (in_ep, out_ep) = find_smsc_endpoints(&cfg).ok_or(())?;
-    let int_ep = find_smsc_interrupt_endpoint(&cfg);
     device
         .control_out(
             0x00,
@@ -1339,20 +1350,7 @@ async fn bind(device: Arc<USBDevice>) -> Result<usize, ()> {
         )
         .await
         .map_err(|_| ())?;
-    match int_ep {
-        Some(ie) => {
-            device
-                .configure_endpoints(&[in_ep, out_ep, ie])
-                .await
-                .map_err(|_| ())?;
-        }
-        None => {
-            device
-                .configure_endpoints(&[in_ep, out_ep])
-                .await
-                .map_err(|_| ())?;
-        }
-    }
+    let (in_ep, out_ep, int_ep) = set_endpoints(&device, &cfg).await?;
     let bulk_in_dci = crate::bulk::dci_for(in_ep.ep_addr);
     let bulk_out_dci = crate::bulk::dci_for(out_ep.ep_addr);
     let int_dci = int_ep.map(|e| crate::bulk::dci_for(e.ep_addr));
@@ -1411,11 +1409,13 @@ async fn bind(device: Arc<USBDevice>) -> Result<usize, ()> {
     // return (iface gone) leaves the stack's registry-only
     // behavior, which is still correct — just without
     // driver-side filter programming.
+    let shared = sleep::Shared::new();
     let _ = narf_net::iface::set_device_control(
         &assigned,
         Arc::new(Lan95xxDeviceControl {
             device: device.clone(),
             idx,
+            shared: shared.clone(),
         }),
     );
     narf_net::iface::set_link_metadata(&assigned, carrier, speed, duplex);
@@ -1437,67 +1437,50 @@ async fn bind(device: Arc<USBDevice>) -> Result<usize, ()> {
         mac[4],
         mac[5]
     );
-    let pump_dev = device.clone();
-    crate::giveback::spawn_giveback(device.controller_id(), async move {
-        rx_pump(pump_dev, idx).await;
-    });
-    if int_dci.is_some() {
-        let status_dev = device.clone();
-        crate::giveback::spawn_giveback(device.controller_id(), async move {
-            status_task(status_dev, idx).await;
-        });
+    let adapter = usbnet::attach(device.clone(), Box::new(sleep::Sleep { idx, shared }));
+    let controller = device.controller_id();
+    let pump = rx_pump(adapter.clone(), idx, bulk_in_dci, rx_buf_len);
+    crate::giveback::spawn_giveback(controller, pump);
+    match int_dci {
+        Some(dci) => {
+            crate::giveback::spawn_giveback(controller, status_task(adapter, device, idx, dci));
+        }
+        None => {
+            narf_scheduler::spawn(link_task(adapter, device, idx));
+        }
     }
     Ok(idx)
 }
 
-/// RX pump-stop predicate: the pump runs until its record's flag
-/// clears (device removal clears it) or the record vanishes.
-fn pump_should_continue(idx: usize) -> bool {
+/// What the tasks do next: they go on until the detach clears `pump_running`,
+/// or the record vanishes.
+fn pump_action(idx: usize) -> crate::attach::NicPumpAction {
     let g = LAN95XX_DEVICES.lock();
-    g.get(idx).map(|d| d.pump_running).unwrap_or(false)
+    let running = g.get(idx).is_some_and(|d| d.pump_running);
+    crate::attach::nic_pump_action(false, false, running)
 }
 
-/// Supervised RX pump: post bulk-IN reads, walk each aggregation
+/// Supervised RX pump: walk each aggregation
 /// buffer, hand every good frame to the stack. Stops after a
 /// bounded run of consecutive transfer errors (a removed device
 /// surfaces as persistent errors) or when the record's flag
 /// clears.
-async fn rx_pump(device: Arc<USBDevice>, idx: usize) {
-    let (bulk_in_dci, rx_buf_len) = {
-        let g = LAN95XX_DEVICES.lock();
-        let Some(rec) = g.get(idx) else {
-            return;
+async fn rx_pump(adapter: Arc<usbnet::Adapter>, idx: usize, bulk_in_dci: u8, rx_buf_len: usize) {
+    let address = crate::bulk::in_address(bulk_in_dci);
+    let action = || pump_action(idx);
+    usbnet::pump(&adapter, address, rx_buf_len, action, |data| {
+        let name = {
+            let g = LAN95XX_DEVICES.lock();
+            g.get(idx).map(|d| d.iface_name.clone())
         };
-        (rec.bulk_in_dci, rec.rx_buf_len)
-    };
-    let mut buf = vec![0u8; rx_buf_len];
-    let mut errors = 0u32;
-    while pump_should_continue(idx) {
-        match device.bulk_in(bulk_in_dci, &mut buf).await {
-            Ok(n) if n > 0 => {
-                errors = 0;
-                let name = {
-                    let g = LAN95XX_DEVICES.lock();
-                    g.get(idx).map(|d| d.iface_name.clone())
-                };
-                if let Some(name) = name {
-                    let walk = parse_rx_aggregate(&buf[..n]);
-                    for frame in walk.frames {
-                        let mut owned = buf[frame.offset..frame.offset + frame.len].to_vec();
-                        narf_net::iface::on_rx_frame_from(&name, &mut owned);
-                    }
-                }
-            }
-            Ok(_) => narf_scheduler::yield_now().await,
-            Err(_) => {
-                errors += 1;
-                if errors >= 16 {
-                    break;
-                }
-                narf_scheduler::yield_now().await;
+        if let Some(name) = name {
+            for frame in parse_rx_aggregate(data).frames {
+                let mut owned = data[frame.offset..frame.offset + frame.len].to_vec();
+                narf_net::iface::on_rx_frame_from(&name, &mut owned);
             }
         }
-    }
+    })
+    .await;
     let mut g = LAN95XX_DEVICES.lock();
     if let Some(rec) = g.get_mut(idx) {
         rec.pump_running = false;
@@ -1576,54 +1559,40 @@ async fn handle_link_event(dev: &USBDevice, idx: usize) {
     }
 }
 
-/// Interrupt-IN status task (Linux `smsc95xx_status`): arm
-/// once with a 4-byte buffer, then poll — `poll_interrupt_in`
-/// re-arms after every completion, so exactly one transfer
-/// stays outstanding. Only PHY-interrupt events reach the
+/// Interrupt-IN status task (Linux `smsc95xx_status`). Only
+/// PHY-interrupt events reach the
 /// handler; short transfers and non-PHY words are ignored.
-/// Exits on detach or a bounded run of consecutive transfer
-/// errors (a removed device surfaces as persistent errors,
-/// same bound as the RX pump).
-async fn status_task(device: Arc<USBDevice>, idx: usize) {
-    let int_dci = {
-        let g = LAN95XX_DEVICES.lock();
-        match g.get(idx).and_then(|d| d.int_dci) {
-            Some(d) => d,
-            None => return,
-        }
-    };
-    if device
-        .arm_interrupt_in(int_dci, INT_STATUS_LEN as u32)
-        .is_err()
-    {
-        return;
-    }
-    let mut buf = [0u8; INT_STATUS_LEN];
+async fn status_task(adapter: Arc<usbnet::Adapter>, device: Arc<USBDevice>, idx: usize, dci: u8) {
+    let action = || pump_action(idx);
+    let address = crate::bulk::in_address(dci);
+    let mut receiver = usbnet::Receiver::new(&adapter, address, INT_STATUS_LEN);
     let mut errors = 0u32;
-    loop {
-        let detached = {
-            let g = LAN95XX_DEVICES.lock();
-            g.get(idx).map(|d| d.detached).unwrap_or(true)
-        };
-        if detached {
-            break;
-        }
-        match device.poll_interrupt_in(int_dci, &mut buf) {
+    while let Some(turn) = adapter.turn(action).await {
+        match receiver.receive(&turn, action).await {
             Ok(Some(n)) => {
                 errors = 0;
-                if lan95xx_interrupt_phy(&buf[..n]) {
+                if lan95xx_interrupt_phy(receiver.data(n)) {
                     handle_link_event(&device, idx).await;
                 }
             }
-            Ok(None) => narf_scheduler::yield_now().await,
+            Ok(None) => {}
             Err(_) => {
                 errors += 1;
-                if errors >= 16 {
+                if errors >= usbnet::MAX_ERRORS {
                     break;
                 }
                 narf_scheduler::yield_now().await;
             }
         }
+    }
+}
+
+/// Follow the link of a device that has no status endpoint.
+async fn link_task(adapter: Arc<usbnet::Adapter>, device: Arc<USBDevice>, idx: usize) {
+    while let Some(turn) = adapter.turn(|| pump_action(idx)).await {
+        handle_link_event(&device, idx).await;
+        drop(turn);
+        narf_time::sleep_ms(1_000).await;
     }
 }
 
@@ -1689,10 +1658,7 @@ fn probe(device: Arc<USBDevice>, _hub_port: Option<(u8, u8)>) -> Result<(), UsbP
 }
 
 /// Detach hook for a slot: tombstone every LAN95xx record bound
-/// to it and unregister its net iface. The pump exits at its next
-/// `pump_should_continue` check once `pump_running` clears; the
-/// link-change status task exits at its next loop check once
-/// `detached` is set.
+/// to it and unregister its net iface. Its tasks end.
 /// TX resolves to `None` instead of retargeting a later device
 /// (records are never removed — the ECM/NCM rule: net-registry
 /// TX cookies are record indices). Unknown slots no-op; repeat
@@ -1714,6 +1680,7 @@ fn probe(device: Arc<USBDevice>, _hub_port: Option<(u8, u8)>) -> Result<(), UsbP
 /// names cannot collide with the `eth%d` keys the mirror
 /// registry can ever hold.
 pub fn detach_lan95xx_slot(controller: u8, slot_id: u8) -> Result<(), ()> {
+    usbnet::detach(controller, slot_id);
     let ifaces: Vec<String> = {
         let mut g = LAN95XX_DEVICES.lock();
         let mut names = Vec::new();
@@ -1731,27 +1698,6 @@ pub fn detach_lan95xx_slot(controller: u8, slot_id: u8) -> Result<(), ()> {
         let _ = narf_net::iface::unregister(&name);
     }
     Ok(())
-}
-
-/// Wholesale variant of [`detach_lan95xx_slot`] for controller
-/// recovery (`attach::detach_all_bindings`): tombstone every
-/// LAN95xx binding and unregister every net iface, regardless of
-/// slot. Infallible and idempotent, same pump-exit and
-/// never-remove reasoning as [`detach_lan95xx_slot`].
-pub fn detach_all_lan95xx() {
-    let ifaces: Vec<String> = {
-        let mut g = LAN95XX_DEVICES.lock();
-        let mut names = Vec::new();
-        for dev in g.iter_mut().filter(|d| !d.detached) {
-            dev.detached = true;
-            dev.pump_running = false;
-            names.push(dev.iface_name.clone());
-        }
-        names
-    };
-    for name in ifaces {
-        let _ = narf_net::iface::unregister(&name);
-    }
 }
 
 /// Register the lan95xx USB class driver, together with its

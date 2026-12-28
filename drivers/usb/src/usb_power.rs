@@ -370,11 +370,30 @@ pub(crate) fn suspended_devices(controller: u8) -> Vec<Sleeper> {
     devices
 }
 
+/// The holder of the wakeup source of the device in `(controller, slot)`.
+pub(crate) fn wakeup_device(controller: u8, slot: u8) -> Option<WakeupDevice> {
+    let g = DEVICES.lock();
+    let e = g
+        .iter()
+        .find(|e| (e.key.0, e.key.1) == (controller, slot))?;
+    Some(WakeupDevice::Usb(e.name))
+}
+
 /// The devices of `controller` that may wake the system (`device_may_wakeup`).
 pub(crate) fn wakeup_devices(controller: u8) -> Vec<Sleeper> {
     matching(|e| e.key.0 == controller)
         .iter()
         .filter(|e| wakeup::device_may_wakeup(WakeupDevice::Usb(e.name)))
+        .map(Sleeper::from)
+        .collect()
+}
+
+/// The devices of `controller` whose port has to be off in a sleep of the
+/// system (`USB_QUIRK_DISCONNECT_SUSPEND`). A SuperSpeed port is in U3 then,
+/// which is all that `hub_port_disable` does with it.
+pub(crate) fn devices_to_cut_off(controller: u8) -> Vec<Sleeper> {
+    matching(|e| e.key.0 == controller && e.disconnect && !e.super_speed)
+        .iter()
         .map(Sleeper::from)
         .collect()
 }
@@ -388,16 +407,6 @@ fn device_woke(at: impl Fn(&Entry) -> bool) {
 }
 
 pub(crate) fn root_port_woke(controller: u8, port: u8) {
-/// The devices of `controller` whose port has to be off in a sleep of the
-/// system (`USB_QUIRK_DISCONNECT_SUSPEND`). A SuperSpeed port is in U3 then,
-/// which is all that `hub_port_disable` does with it.
-pub(crate) fn devices_to_cut_off(controller: u8) -> Vec<Sleeper> {
-    matching(|e| e.key.0 == controller && e.disconnect && !e.super_speed)
-        .iter()
-        .map(Sleeper::from)
-        .collect()
-}
-
     device_woke(|e| e.key.0 == controller && e.hub_port.is_none() && e.root_port == port);
 }
 

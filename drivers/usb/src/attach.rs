@@ -1196,12 +1196,12 @@ pub(crate) fn detach_bindings_except(controller: u8, keep: &[u8]) {
     crate::xpad::clear_xpad(controller);
     crate::msc::unbind_all_msc(controller, keep);
     crate::fingerprint::unbind_all_fp(controller);
-    crate::cdc_ncm::detach_all_ncm(controller);
-    crate::r8152::detach_all_r8152(controller);
-    crate::cdc_ecm::detach_all_ecm(controller);
+    crate::cdc_ncm::detach_all_ncm(controller, keep);
+    crate::r8152::detach_all_r8152(controller, keep);
+    crate::cdc_ecm::detach_all_ecm(controller, keep);
     crate::rndis::detach_all_rndis(controller);
-    crate::ax88179::detach_all_ax(controller);
-    crate::asix::detach_all(controller);
+    crate::ax88179::detach_all_ax(controller, keep);
+    crate::asix::detach_all(controller, keep);
     crate::uvc::detach_all_uvc(controller, keep);
     HUBS.of(controller)
         .lock()

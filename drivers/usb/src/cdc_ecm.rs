@@ -70,6 +70,7 @@
 //!   LE. Stored on the device record for diagnostics; it does
 //!   not gate the datapath.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -589,6 +590,84 @@ async fn fetch_mac_string(xhci_dev: &crate::xhci::Xhci, slot_id: u8, index: u8) 
     parse_mac_string_descriptor(&buf[..n])
 }
 
+/// The endpoints of a device whose data interface is set.
+struct Started {
+    comm_iface: u8,
+    data_iface: u8,
+    bulk_in: EndpointConfig,
+    bulk_out: EndpointConfig,
+    notif: Option<EndpointConfig>,
+}
+
+/// Set up a device that has its configuration `cfg`, at the bind and after a
+/// reset.
+async fn start_device(
+    xhci_dev: &crate::xhci::Xhci,
+    slot_id: u8,
+    cfg: &[u8],
+) -> Result<Started, EcmError> {
+    let comm_iface = find_ecm_comm_interface(cfg).ok_or(EcmError::NotEcm)?;
+    // Find the CDC-Data interface + its bulk endpoint pair. The
+    // Union-aware selection handles composites; the fallback
+    // covers functions that omit the Union descriptor.
+    let (data_iface, bulk_in, bulk_out) =
+        find_ecm_bulk_endpoints(cfg, comm_iface).ok_or(EcmError::NoBulkEndpoints)?;
+    // Activate the data interface's endpoint-bearing alt setting
+    // (commonly alt 1; alt 0 carries no endpoints and leaves the
+    // data pipe inert on real firmware).
+    if let Some((alt_iface, alt)) = find_ecm_data_alt_setting(cfg) {
+        if alt > 0 {
+            let _ = xhci_dev
+                .control_out(slot_id, 0x01, 0x0B, alt as u16, alt_iface as u16, &[])
+                .await;
+        }
+    }
+    let notif = find_ecm_notification_endpoint(cfg, comm_iface);
+    // Configure the bulk pair (+ notification endpoint when the
+    // function exposes one) so the controller wires up its
+    // Transfer Rings. Mirrors the NCM/MSC bind path.
+    let mut eps = alloc::vec![bulk_in, bulk_out];
+    eps.extend(notif);
+    xhci_dev
+        .configure_endpoints(slot_id, &eps)
+        .await
+        .map_err(|_| EcmError::SetConfigFailed)?;
+    // Normal receive filtering (directed + broadcast + multicast).
+    // Best-effort: a device that refuses the request keeps its
+    // default filter and the datapath still works.
+    let _ = xhci_dev
+        .control_out(
+            slot_id,
+            0x21,
+            REQ_SET_PACKET_FILTER,
+            PacketFilter::NORMAL.encode(),
+            comm_iface as u16,
+            &[],
+        )
+        .await;
+    Ok(Started {
+        comm_iface,
+        data_iface,
+        bulk_in,
+        bulk_out,
+        notif,
+    })
+}
+
+/// The part of the sleep that is the driver's own.
+#[derive(Debug)]
+struct EcmChip;
+
+#[async_trait::async_trait]
+impl crate::usbnet::Chip for EcmChip {
+    async fn restart(&self, device: &crate::device::USBDevice, config: &[u8]) -> bool {
+        match device.controller() {
+            Some(xhci) => start_device(xhci, device.slot_id(), config).await.is_ok(),
+            None => false,
+        }
+    }
+}
+
 /// Bind an already-addressed ECM device: SET_CONFIGURATION,
 /// Data alt-setting activation, bulk-pair (+ notification
 /// endpoint, when present) configuration, station-address
@@ -612,7 +691,9 @@ pub async fn try_bind_ecm_already_addressed(
     cfg: &[u8],
     hub_port: Option<(u8, u8)>,
 ) -> Result<usize, EcmError> {
-    let comm_iface = find_ecm_comm_interface(cfg).ok_or(EcmError::NotEcm)?;
+    find_ecm_comm_interface(cfg).ok_or(EcmError::NotEcm)?;
+    let device =
+        crate::usbnet::device_in(xhci_dev.id(), slot_id).ok_or(EcmError::SetConfigFailed)?;
     let cfg_value = if cfg.len() >= 9 { cfg[5] } else { 1 };
     if xhci_dev
         .control_out(
@@ -628,39 +709,16 @@ pub async fn try_bind_ecm_already_addressed(
     {
         return Err(EcmError::SetConfigFailed);
     }
-    // Find the CDC-Data interface + its bulk endpoint pair. The
-    // Union-aware selection handles composites; the fallback
-    // covers functions that omit the Union descriptor.
-    let (data_iface, bulk_in_ep, bulk_out_ep) = match find_ecm_bulk_endpoints(cfg, comm_iface) {
-        Some(t) => t,
-        None => return Err(EcmError::NoBulkEndpoints),
-    };
-    // Activate the data interface's endpoint-bearing alt setting
-    // (commonly alt 1; alt 0 carries no endpoints and leaves the
-    // data pipe inert on real firmware).
-    if let Some((alt_iface, alt)) = find_ecm_data_alt_setting(cfg) {
-        if alt > 0 {
-            let _ = xhci_dev
-                .control_out(slot_id, 0x01, 0x0B, alt as u16, alt_iface as u16, &[])
-                .await;
-        }
-    }
-    let notif_ep = find_ecm_notification_endpoint(cfg, comm_iface);
-    // Configure the bulk pair (+ notification endpoint when the
-    // function exposes one) so the controller wires up its
-    // Transfer Rings. Mirrors the NCM/MSC bind path.
-    let mut eps = alloc::vec![bulk_in_ep, bulk_out_ep];
-    if let Some(ep) = notif_ep {
-        eps.push(ep);
-    }
-    if xhci_dev.configure_endpoints(slot_id, &eps).await.is_err() {
-        return Err(EcmError::SetConfigFailed);
-    }
-    let bulk_in_dci = ((bulk_in_ep.ep_addr & 0x0F) * 2) + 1;
-    let bulk_out_dci = (bulk_out_ep.ep_addr & 0x0F) * 2;
-    let notif_dci = notif_ep
-        .map(|ep| ((ep.ep_addr & 0x0F) * 2) + 1)
-        .unwrap_or(0);
+    let Started {
+        comm_iface,
+        data_iface,
+        bulk_in,
+        bulk_out,
+        notif,
+    } = start_device(xhci_dev, slot_id, cfg).await?;
+    let bulk_in_dci = crate::bulk::dci_for(bulk_in.ep_addr);
+    let bulk_out_dci = crate::bulk::dci_for(bulk_out.ep_addr);
+    let notif_dci = notif.map_or(0, |ep| crate::bulk::dci_for(ep.ep_addr));
 
     // Functional descriptors drive MAC acquisition. The Ethernet
     // Networking descriptor is required: without it there is no
@@ -673,20 +731,6 @@ pub async fn try_bind_ecm_already_addressed(
     if !is_valid_station_address(&mac) {
         return Err(EcmError::NoMacAddress);
     }
-
-    // Normal receive filtering (directed + broadcast + multicast).
-    // Best-effort: a device that refuses the request keeps its
-    // default filter and the datapath still works.
-    let _ = xhci_dev
-        .control_out(
-            slot_id,
-            0x21,
-            REQ_SET_PACKET_FILTER,
-            PacketFilter::NORMAL.encode(),
-            comm_iface as u16,
-            &[],
-        )
-        .await;
 
     let idx = {
         let mut g = CDC_ECM_DEVICES.lock();
@@ -724,29 +768,16 @@ pub async fn try_bind_ecm_already_addressed(
         g[idx].pump_running = true;
         g[idx].notif_running = notif_dci != 0;
     }
-    // Pre-arm the notification endpoint so the controller starts
-    // polling the device for link events. Failure only disables
-    // link-state updates; the datapath is unaffected.
-    if notif_dci != 0 {
-        let max_packet = notif_ep.map(|ep| ep.max_packet).unwrap_or(16);
-        if xhci_dev
-            .arm_interrupt_in(slot_id, notif_dci, max_packet.min(64) as u32)
-            .is_err()
-        {
-            let mut g = CDC_ECM_DEVICES.lock();
-            if let Some(dev) = g.get_mut(idx) {
-                dev.notif_running = false;
-            }
-        }
-    }
-    crate::giveback::spawn_giveback(xhci_dev.id(), async move {
-        ecm_rx_pump(idx).await;
-    });
-    if notif_dci != 0 {
+    let adapter = crate::usbnet::attach(device, Box::new(EcmChip));
+    if let Some(notif) = notif {
+        let adapter = adapter.clone();
         crate::giveback::spawn_giveback(xhci_dev.id(), async move {
-            ecm_notif_pump(idx).await;
+            ecm_notif_pump(adapter, idx, notif).await;
         });
     }
+    crate::giveback::spawn_giveback(xhci_dev.id(), async move {
+        ecm_rx_pump(adapter, idx, bulk_in.ep_addr).await;
+    });
     Ok(idx)
 }
 
@@ -757,84 +788,48 @@ pub async fn try_bind_ecm_already_addressed(
 /// bounded run of consecutive transfer errors (a removed device
 /// surfaces as persistent errors) or when the record vanishes
 /// or is detached.
-async fn ecm_rx_pump(idx: usize) {
-    let (slot_id, bulk_in_dci, name, buf_len, hub_port, controller) = {
+async fn ecm_rx_pump(adapter: alloc::sync::Arc<crate::usbnet::Adapter>, idx: usize, bulk_in: u8) {
+    let (name, buf_len, hub_port, controller) = {
         let g = CDC_ECM_DEVICES.lock();
         let Some(dev) = g.get(idx).filter(|d| !d.detached) else {
             return;
         };
         (
-            dev.slot_id,
-            dev.bulk_in_dci,
             dev.iface_name.clone(),
             ecm_rx_buf_len(dev.max_segment_size as u32),
             dev.hub_port,
             dev.controller,
         )
     };
-    let Some(c) = controller_of(idx) else {
-        let mut g = CDC_ECM_DEVICES.lock();
-        if let Some(dev) = g.get_mut(idx) {
-            dev.pump_running = false;
-        }
-        return;
-    };
-    let mut buf = alloc::vec![0u8; buf_len];
-    let mut errors = 0u32;
-    loop {
-        // Detach check each iteration: the pump must not deliver
-        // frames for a device whose iface was unregistered.
-        {
-            let g = CDC_ECM_DEVICES.lock();
-            if g.get(idx).map(|d| d.detached).unwrap_or(true) {
-                break;
+    let action = || pump_action(idx, |d| d.pump_running);
+    crate::usbnet::pump(&adapter, bulk_in, buf_len, action, |data| {
+        if let Some(frame) = ecm_rx_transfer(data, data.len()) {
+            let mut owned = frame.to_vec();
+            narf_net::iface::on_rx_frame_from(&name, &mut owned);
+            // Real traffic keeps the port's idle clock
+            // fresh (#1256); empty transfers never mark.
+            if let Some((hub_slot, port)) = hub_port {
+                crate::attach::mark_port_activity(controller, hub_slot, port);
             }
         }
-        // Park decision (#1256): same shape as r8152 — a
-        // parked pump yields without transfers or delivery;
-        // detach (above) dominates.
-        let action = {
-            let g = CDC_ECM_DEVICES.lock();
-            g.get(idx)
-                .map(|d| crate::attach::nic_pump_action(d.detached, d.suspended, d.pump_running))
-                .unwrap_or(crate::attach::NicPumpAction::Exit)
-        };
-        match action {
-            crate::attach::NicPumpAction::Exit => break,
-            crate::attach::NicPumpAction::Park => {
-                narf_scheduler::yield_now().await;
-                continue;
-            }
-            crate::attach::NicPumpAction::Transfer => {}
-        }
-        match c.bulk_in(slot_id, bulk_in_dci, &mut buf).await {
-            Ok(n) => {
-                errors = 0;
-                if let Some(frame) = ecm_rx_transfer(&buf, n) {
-                    let mut owned = frame.to_vec();
-                    narf_net::iface::on_rx_frame_from(&name, &mut owned);
-                    // Real traffic keeps the port's idle clock
-                    // fresh (#1256); empty transfers never mark.
-                    if let Some((hub_slot, port)) = hub_port {
-                        crate::attach::mark_port_activity(controller, hub_slot, port);
-                    }
-                } else {
-                    narf_scheduler::yield_now().await;
-                }
-            }
-            Err(_) => {
-                errors += 1;
-                if errors >= 16 {
-                    break;
-                }
-                narf_scheduler::yield_now().await;
-            }
-        }
-    }
+    })
+    .await;
     let mut g = CDC_ECM_DEVICES.lock();
     if let Some(dev) = g.get_mut(idx) {
         dev.pump_running = false;
     }
+}
+
+/// What a task of the device does next. A parked one (#1256) has no transfer
+/// on its endpoint. Detach dominates.
+fn pump_action(
+    idx: usize,
+    running: impl Fn(&CdcEcmDevice) -> bool,
+) -> crate::attach::NicPumpAction {
+    let g = CDC_ECM_DEVICES.lock();
+    g.get(idx).map_or(crate::attach::NicPumpAction::Exit, |d| {
+        crate::attach::nic_pump_action(d.detached, d.suspended, running(d))
+    })
 }
 
 /// Notification pump for one bound ECM device: poll the
@@ -842,88 +837,40 @@ async fn ecm_rx_pump(idx: usize) {
 /// CONNECTION_SPEED_CHANGE to the record. RESPONSE_AVAILABLE and
 /// unknown codes are decoded and ignored. Exits when the record
 /// vanishes, is detached, or after a bounded run of errors.
-async fn ecm_notif_pump(idx: usize) {
-    let (slot_id, notif_dci) = {
-        let g = CDC_ECM_DEVICES.lock();
-        let Some(dev) = g.get(idx).filter(|d| !d.detached) else {
+///
+/// It parks on the same flag as the RX pump (#1256). Link-state
+/// notifications do NOT mark port activity: a flapping link is not traffic,
+/// and an idle device must still become a suspend candidate.
+async fn ecm_notif_pump(
+    adapter: alloc::sync::Arc<crate::usbnet::Adapter>,
+    idx: usize,
+    notif: EndpointConfig,
+) {
+    let action = || pump_action(idx, |d| d.notif_running);
+    let length = usize::from(notif.max_packet.clamp(1, 64));
+    crate::usbnet::pump(&adapter, notif.ep_addr, length, action, |data| {
+        let Ok(notif) = EcmNotification::decode(data) else {
             return;
         };
-        (dev.slot_id, dev.notif_dci)
-    };
-    if notif_dci == 0 {
-        return;
-    }
-    let Some(c) = controller_of(idx) else {
         let mut g = CDC_ECM_DEVICES.lock();
-        if let Some(dev) = g.get_mut(idx) {
-            dev.notif_running = false;
-        }
-        return;
-    };
-    let mut buf = [0u8; 64];
-    let mut errors = 0u32;
-    loop {
-        {
-            let g = CDC_ECM_DEVICES.lock();
-            if g.get(idx).map(|d| d.detached).unwrap_or(true) {
-                break;
-            }
-        }
-        // Park decision (#1256): the notification pump parks
-        // on the same flag as the RX pump — an interrupt-IN
-        // poll on a gated port would fail the same way a
-        // bulk-IN would. `notif_running` stays true while
-        // parked, so resume needs no re-spawn. Link-state
-        // notifications do NOT mark port activity: a flapping
-        // link is not traffic, and an idle device must still
-        // become a suspend candidate.
-        let action = {
-            let g = CDC_ECM_DEVICES.lock();
-            g.get(idx)
-                .map(|d| crate::attach::nic_pump_action(d.detached, d.suspended, d.notif_running))
-                .unwrap_or(crate::attach::NicPumpAction::Exit)
+        let Some(dev) = g.get_mut(idx) else {
+            return;
         };
-        match action {
-            crate::attach::NicPumpAction::Exit => break,
-            crate::attach::NicPumpAction::Park => {
-                narf_scheduler::yield_now().await;
-                continue;
+        match notif {
+            EcmNotification::NetworkConnection { up } => {
+                dev.link_up = up;
             }
-            crate::attach::NicPumpAction::Transfer => {}
+            EcmNotification::ConnectionSpeedChange {
+                downlink_bps,
+                uplink_bps,
+            } => {
+                dev.downlink_bps = downlink_bps;
+                dev.uplink_bps = uplink_bps;
+            }
+            EcmNotification::ResponseAvailable | EcmNotification::Unknown { .. } => {}
         }
-        match c.poll_interrupt_in(slot_id, notif_dci, &mut buf) {
-            Ok(Some(n)) => {
-                errors = 0;
-                if let Ok(notif) = EcmNotification::decode(&buf[..n.min(buf.len())]) {
-                    let mut g = CDC_ECM_DEVICES.lock();
-                    if let Some(dev) = g.get_mut(idx) {
-                        match notif {
-                            EcmNotification::NetworkConnection { up } => {
-                                dev.link_up = up;
-                            }
-                            EcmNotification::ConnectionSpeedChange {
-                                downlink_bps,
-                                uplink_bps,
-                            } => {
-                                dev.downlink_bps = downlink_bps;
-                                dev.uplink_bps = uplink_bps;
-                            }
-                            EcmNotification::ResponseAvailable
-                            | EcmNotification::Unknown { .. } => {}
-                        }
-                    }
-                }
-            }
-            Ok(None) => narf_scheduler::yield_now().await,
-            Err(_) => {
-                errors += 1;
-                if errors >= 16 {
-                    break;
-                }
-                narf_scheduler::yield_now().await;
-            }
-        }
-    }
+    })
+    .await;
     let mut g = CDC_ECM_DEVICES.lock();
     if let Some(dev) = g.get_mut(idx) {
         dev.notif_running = false;
@@ -963,14 +910,18 @@ fn demand_resume(idx: usize) -> Result<bool, EcmError> {
             } else {
                 d.hub_port
                     .filter(|_| d.suspended)
-                    .map(|hp| (hp, d.controller))
+                    .map(|hp| (hp, d.controller, d.slot_id))
             }
         })
     };
-    let Some(((hub_slot, port), controller)) = resume_needed else {
+    let Some(((hub_slot, port), controller, slot_id)) = resume_needed else {
         return Ok(true);
     };
     let c = controller_of(idx).ok_or(EcmError::NoController)?;
+    if crate::usbnet::is_asleep(controller, slot_id) {
+        // With the system, so that nothing may use it.
+        return Ok(false);
+    }
     if narf_scheduler::block_on(resume_ecm_port(&c, hub_slot, port)) {
         // Waking for demand opens a fresh idle window, so a
         // burst does not flap the port straight back into
@@ -995,17 +946,12 @@ pub fn send_frame(idx: usize, eth_frame: &[u8]) -> Result<usize, EcmError> {
         (dev.slot_id, dev.bulk_out_dci, dev.max_segment_size)
     };
     let frame = ecm_tx_frame(eth_frame, max_segment_size)?;
-    // The net stack's `SendFn` is sync — bridge to the now-async
-    // bulk_out via block_on. Safe here because the trampoline is
+    // The net stack's `SendFn` is sync, and `usbnet::send` waits for the
+    // transfer. Safe here because the trampoline is
     // called from netstack TX paths that are not themselves inside
     // an executor poll.
-    let c = controller_of(idx).ok_or(EcmError::NoController)?;
-    let outcome =
-        narf_scheduler::block_on(async move { c.bulk_out(slot_id, bulk_out_dci, frame).await });
-    match outcome {
-        Ok(n) => Ok(n),
-        Err(_) => Err(EcmError::Truncated),
-    }
+    let controller = controller_of(idx).ok_or(EcmError::NoController)?.id();
+    crate::usbnet::send(controller, slot_id, bulk_out_dci, frame).map_err(|_| EcmError::Truncated)
 }
 
 /// Pull one Ethernet frame off the bound ECM device's bulk-IN
@@ -1082,6 +1028,7 @@ pub fn detach_ecm_slot(controller: u8, slot_id: u8) -> Result<(), ()> {
         }
         names
     };
+    crate::usbnet::detach(controller, slot_id);
     for name in ifaces {
         let _ = narf_net::iface::unregister(&name);
     }
@@ -1089,30 +1036,19 @@ pub fn detach_ecm_slot(controller: u8, slot_id: u8) -> Result<(), ()> {
 }
 
 /// Wholesale variant of [`detach_ecm_slot`] for controller
-/// recovery (`attach::detach_all_bindings`): tombstone every
-/// ECM binding on `controller` and unregister its net iface,
-/// regardless of slot. Previously this function did not exist, so the
-/// recovery path left ECM bindings live and re-enumeration
-/// would have appended a second live iface for the same
-/// adapter. Infallible and idempotent, same pump-exit and
-/// never-remove reasoning as [`detach_ecm_slot`], and the
-/// same #789 mirror verdict (no clear call owed).
-pub fn detach_all_ecm(controller: u8) {
-    let ifaces: Vec<alloc::string::String> = {
-        let mut g = CDC_ECM_DEVICES.lock();
-        let mut names = Vec::new();
-        for dev in g
-            .iter_mut()
-            .filter(|d| d.controller == controller && !d.detached)
-        {
-            dev.detached = true;
-            dev.pump_running = false;
-            names.push(dev.iface_name.clone());
-        }
-        names
+/// recovery (`attach::detach_all_bindings`): every ECM binding on
+/// `controller` goes, but for those of the devices in the slots `keep`, which
+/// go on after the reset.
+pub fn detach_all_ecm(controller: u8, keep: &[u8]) {
+    let slots: Vec<u8> = {
+        let g = CDC_ECM_DEVICES.lock();
+        let live = g
+            .iter()
+            .filter(|d| d.controller == controller && !d.detached);
+        live.map(|d| d.slot_id).collect()
     };
-    for name in ifaces {
-        let _ = narf_net::iface::unregister(&name);
+    for slot_id in slots.into_iter().filter(|slot| !keep.contains(slot)) {
+        let _ = detach_ecm_slot(controller, slot_id);
     }
 }
 
@@ -1251,20 +1187,21 @@ async fn suspend_ecm_port(
         )
         .await
         .is_ok();
-    let mut g = CDC_ECM_DEVICES.lock();
-    match g.iter_mut().find(|d| {
-        d.controller == controller
-            && !d.detached
-            && d.hub_port == Some((hub_slot, port))
-            && d.slot_id == slot_id
-    }) {
-        Some(rec) => {
-            rec.suspended = true;
-            rec.wakeup_armed = armed;
-            SuspendOutcome::Parked
-        }
-        None => SuspendOutcome::NotMine,
+    {
+        let mut g = CDC_ECM_DEVICES.lock();
+        let Some(rec) = g.iter_mut().find(|d| {
+            d.controller == controller
+                && !d.detached
+                && d.hub_port == Some((hub_slot, port))
+                && d.slot_id == slot_id
+        }) else {
+            return SuspendOutcome::NotMine;
+        };
+        rec.suspended = true;
+        rec.wakeup_armed = armed;
     }
+    crate::usbnet::park(controller, slot_id).await;
+    SuspendOutcome::Parked
 }
 
 /// Resume one parked ECM port: re-open the hub port, then clear
@@ -1291,6 +1228,7 @@ pub async fn resume_ecm_port(xhci_dev: &crate::xhci::Xhci, hub_slot: u8, port: u
     match g.get_mut(idx) {
         Some(rec) if !rec.detached && rec.suspended => {
             rec.suspended = false;
+            crate::usbnet::unpark(rec.controller, rec.slot_id);
             true
         }
         _ => false,
@@ -1805,7 +1743,7 @@ pub mod tests {
         }
         // Wholesale detach (controller recovery) clears the
         // re-bound record and the survivor alike.
-        detach_all_ecm(0);
+        detach_all_ecm(0, &[]);
         if attached_ecm_count() != 0
             || tx_target(idx).is_some()
             || tx_target(1).is_some()
@@ -1816,7 +1754,7 @@ pub mod tests {
             return TestResult::Fail("wholesale detach must clear every ECM binding");
         }
         // Wholesale detach is idempotent.
-        detach_all_ecm(0);
+        detach_all_ecm(0, &[]);
         __reset_ecm_for_test();
         TestResult::Pass
     }

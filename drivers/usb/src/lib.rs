@@ -101,6 +101,7 @@ pub mod usbdev;
 #[cfg(feature = "kernel-test")]
 mod usbdev_tests;
 pub mod usbfs;
+mod usbnet;
 pub mod uvc;
 pub mod uvc_ctrl;
 pub mod wbdi;
@@ -183,6 +184,12 @@ pub fn register_initcalls() {
     // modes and registers again once the controllers run.
     narf_init::register(Stage::Subsys, "usb-hid-touchpad-pm", || {
         hid::touchpad::register_pm();
+        InitResult::Ok
+    });
+    // Network adapters: their tasks and transfers end before the buses go
+    // down, and their chips get their Wake-on-LAN setting.
+    narf_init::register(Stage::Subsys, "usbnet-pm", || {
+        usbnet::register_pm();
         InitResult::Ok
     });
     // Install devfs hooks so /dev/ccid<N> nodes resolve for every

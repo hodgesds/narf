@@ -40,8 +40,8 @@ use crate::usb_quirks::flags;
 use crate::usbdev::{self, Link, Owner, UsbDev};
 use crate::xhci::{PortSpeed, Route, Topology, Xhci, MAX_CONTROLLERS};
 use crate::{
-    cdc_acm, class_registry, control, hid, module_datapath, msc, serial, uac, usb_authorization,
-    usb_port, usb_power, usbfs, uvc,
+    asix, cdc_acm, class_registry, control, hid, module_datapath, msc, serial, uac,
+    usb_authorization, usb_port, usb_power, usbfs, usbnet, uvc,
 };
 
 /// `wait_for_connected`: how long a device may take to show up on its port.
@@ -165,8 +165,8 @@ type Resumed<'a> = Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
 
 /// A driver with a `reset_resume`.
 struct Driver {
-    /// Its name on the interfaces that it holds.
-    name: &'static str,
+    /// Its names on the interfaces that it holds.
+    names: &'static [&'static str],
     /// Whether it drives `(controller, slot)`.
     drives: fn(u8, u8) -> bool,
     /// Its part of the reset, with the device's configuration set again. What
@@ -178,21 +178,21 @@ struct Driver {
 /// camera with a microphone.
 static DRIVERS: &[Driver] = &[
     Driver {
-        name: "usb-storage",
+        names: &["usb-storage"],
         drives: msc::is_bound,
         resume: |xhci, dev, config| {
             Box::pin(async move { msc::reset_resume(xhci, dev.slot, config).await.is_ok() })
         },
     },
     Driver {
-        name: "cdc_acm",
+        names: &["cdc_acm"],
         drives: cdc_acm::is_bound,
         resume: |xhci, dev, config| {
             Box::pin(async move { cdc_acm::reset_resume(xhci, dev.slot, config).await.is_ok() })
         },
     },
     Driver {
-        name: "usbserial_generic",
+        names: &["usbserial_generic"],
         drives: serial::port::reset_resumes,
         resume: |xhci, dev, config| {
             Box::pin(async move {
@@ -203,7 +203,7 @@ static DRIVERS: &[Driver] = &[
         },
     },
     Driver {
-        name: "uvcvideo",
+        names: &["uvcvideo"],
         drives: uvc::is_bound,
         resume: |xhci, dev, _| {
             Box::pin(async move {
@@ -213,7 +213,7 @@ static DRIVERS: &[Driver] = &[
         },
     },
     Driver {
-        name: "snd-usb-audio",
+        names: &["snd-usb-audio"],
         drives: uac::is_bound,
         resume: |xhci, dev, config| {
             Box::pin(async move {
@@ -223,21 +223,36 @@ static DRIVERS: &[Driver] = &[
         },
     },
     Driver {
-        name: USBHID,
+        names: &[USBHID],
         drives: hid::touchpad::is_bound,
         resume: |xhci, dev, config| Box::pin(hid::touchpad::reset_resume(xhci, dev, config)),
     },
     Driver {
-        name: USBHID,
+        names: &[USBHID],
         drives: hid::rmi_elan::is_bound,
         resume: |xhci, dev, config| Box::pin(hid::rmi_elan::reset_resume(xhci, dev, config)),
     },
     Driver {
-        name: USBHID,
+        names: &[USBHID],
         drives: hid::wacom::is_bound,
         resume: |xhci, dev, config| Box::pin(hid::wacom::reset_resume(xhci, dev, config)),
     },
+    // The network adapters. A class of the USB forum has another name here than
+    // the vendors' chips, r8152, ax88179 and lan95xx.
+    Driver {
+        names: &["cdc_ether", CLASS_DRIVER],
+        drives: usbnet::is_bound,
+        resume: |_, dev, config| Box::pin(usbnet::reset_resume(dev.controller, dev.slot, config)),
+    },
+    Driver {
+        names: &[CLASS_DRIVER],
+        drives: asix::is_bound,
+        resume: |_, dev, _| Box::pin(asix::reset_resume(dev.controller, dev.slot)),
+    },
 ];
+
+/// The name of the drivers in the class registry.
+const CLASS_DRIVER: &str = "narf_module";
 
 /// Those of [`DRIVERS`] that drive `dev`.
 fn drivers_of(dev: &UsbDev) -> impl Iterator<Item = &'static Driver> {
@@ -258,7 +273,7 @@ fn goes_on(dev: &UsbDev) -> bool {
         Owner::File(_) => true,
         Owner::Driver(name) => {
             hid::raw::binds_interface(dev.controller, dev.slot, iface)
-                || drivers_of(dev).any(|driver| driver.name == name)
+                || drivers_of(dev).any(|driver| driver.names.contains(&name))
         }
     };
     dev.claims().into_iter().all(goes_on) && !hid::has_boot_driver(dev.controller, dev.slot)

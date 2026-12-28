@@ -444,10 +444,29 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     that somebody changed, and its stream starts again as after any sleep
     (`uvc::reset_resume_with`). A sound card gets its clock selector back. The
     rate and the mixer follow as after any sleep (`uac::reset_resume`).
-  - LINUX-GAP: the drivers of network devices have no `reset_resume` yet. A controller other than xHCI has no USB persist, and every
-    device behind it is enumerated again. Of a module's driver only the single transfers and the requests to its disks count as
-    work, unless its PM callback waits for more. The Wake-on-LAN setting of a
-    USB NIC does not change its `power/wakeup`.
+  - Network adapters (`usbnet`): the tasks of a driver use its device in turns
+    (`Adapter::turn`). The sleep takes their transfers back, waits up to 2 s
+    until no turn is left, and refuses frames from then on. Then the driver
+    puts its chip to sleep (`Chip::suspend`), and at the resume it starts it
+    (`Chip::resume`), with the link down until the chip reports it. After a
+    reset the bus sets the endpoints again first (`Chip::restart`). CDC-NCM
+    goes on only if the device takes the frame format from before. RNDIS has no
+    `reset_resume`, as in Linux, so such a device is bound anew. `asix` does
+    the same with tasks of its own.
+  - Wake-on-LAN (`ethtool -s <if> wol`): the r8152 and the LAN95xx turn the
+    `power/wakeup` of their device on and off with it, as their Linux drivers
+    do, and the r8152 also at the bind. With `ax88179` and `asix` it only sets
+    what the chip looks for, and `power/wakeup` is the user's. An r8152 sleeps
+    out of band (`rtl8152_down` and its variants). A LAN95xx sets its frame
+    filters and goes into SUSPEND0, into SUSPEND1 if it waits for a cable, or
+    into SUSPEND2 if nothing is to wake it.
+  - The port of a device with `USB_QUIRK_DISCONNECT_SUSPEND` goes off once
+    everything is suspended (`cut_off`), and the device gets a reset at the
+    resume.
+  - LINUX-GAP: a controller other than xHCI has no USB persist, and every
+    device behind it is enumerated again. Of a module's driver only the single
+    transfers and the requests to its disks count as work, unless its PM
+    callback waits for more.
 - Which CPU: supervisors, class pumps without completions of their own and
   module requests run on any CPU. The slot table lock is waited for when
   another CPU holds it; `NotReady` from it means a controller reset only.
@@ -660,8 +679,8 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   three pumps park in place (yield without transfers, error
   counts, or link sampling; `pump_running` stays true, so
   resume needs no re-spawn) and detach dominates park. r8152
-  additionally reprograms its chip wake filter from the
-  bind-time snapshot via `apply_wol` — a failed filter program
+  additionally programs its chip wake filter with its
+  Wake-on-LAN options via `apply_wol` — a failed filter program
   is `ParkFailed`, because gating without the wake filter
   would leave the device unable to wake on magic packet — and
   then issues SET_FEATURE(DEVICE_REMOTE_WAKEUP) (USB 2.0
@@ -681,8 +700,8 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   observed remote-wakeup edge — the `C_PORT_SUSPEND` change
   bit (bit 2 of the high half, i.e. bit 18) of the hub port
   status word — because an unconditional resume would defeat
-  autosuspend and WoL. r8152 link state restores via the
-  pump's existing 32-turn sampling once unparked; ECM link
+  autosuspend and WoL. r8152 link state restores via its
+  link task once unparked; ECM link
   state re-reports via its notification pump. Root-port NICs
   never park (no hub to gate them). SuperSpeed/U3 is out of
   scope: the hub layer is USB-2.0-centric, so this covers the
@@ -975,11 +994,11 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   TX adds `opts3 = len << 4` and `opts4 = TX_SIG` with a tighter
   checksum transport-offset cap (0x3FF). RX VLAN tags are delivered in-band: with VLAN
   receive enabled the driver splices the tag reported in the RX
-  descriptor back into the frame for the stack. Wake-on-LAN options are snapshotted from the device
-  at bind and programmed through the `PLA_CRWECR` config window
-  (`MAGIC` / link-on-wake / unicast / broadcast / multicast);
-  USB remote-wakeup arming is not yet wired (per-NIC suspend
-  remainder).
+  descriptor back into the frame for the stack. Wake-on-LAN options are those of the device
+  at bind, or none if its configuration has no remote wakeup. `ethtool` sets
+  them through the `PLA_CRWECR` config window
+  (`MAGIC` / link-on-wake / unicast / broadcast / multicast), and
+  they decide about `power/wakeup` (see system sleep).
 - `ax88179` binds the ASIX AX88179 (USB 3.0 GbE, reference PID
   `0b95:1790` only in v1) over vendor control transfers (`bRequest`
   is the access class: MAC `0x01`, PHY `0x02`, EEPROM `0x04`,
@@ -1006,6 +1025,9 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   no verdict channel in `on_rx_frame_from`) and the multicast
   filter is programmed via the stack's `DeviceControl` hook
   (Linux `set_multicast` semantics, `ether_crc` filter hash).
+  A device without that endpoint has its link sampled every second.
+  Wake-on-LAN (magic packet, link change) and the sleep of the chip follow
+  `ax88179_suspend` and `ax88179_resume`.
   VLAN and jumbo frames remain follow-ups (ungrounded per
   audit §6).
 - `r8152` installs an `iface::DeviceControl` at bind, so registry
@@ -1016,11 +1038,11 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   never reprogram, matching Linux, which leaves `PLA_RMS`
   untouched for VER_01/02/07. Because `configure` is synchronous
   and USB control transfers are async, the hook records a
-  pending bound the RX pump applies on its next turn; registry
+  pending bound that the link task applies; registry
   metadata commits after validation, with hardware following
-  within one pump turn. Version-specific FIFO tuning from
+  within a second. Version-specific FIFO tuning from
   Linux's `change_mtu` variants (`PLA_MTPS`, `PLA_TXFIFO_*`) is
-  not programmed by this path.
+  programmed at the resume from a system sleep, not by this path.
 - `lan95xx` is the core driver for the SMSC/Microchip LAN95xx
   USB 2.0 10/100 family (LAN9500 / 9500A / 9512 / 9514 / 9530 /
   9730 / 89530, issue #788): vendor control transport (`0xA1` /
@@ -1034,13 +1056,13 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   datasheet copy exists in the workspace. Deliberate limits:
   station address from EEPROM only (a device reporting no valid
   address fails the bind; the EEPROM-less fallback is a
-  follow-up); external PHY fails the bind; link state is
-  published once from the bind-time PHY read (the
-  interrupt-endpoint link-change task is a follow-up);
-  multicast programming is not implemented (receive-own only);
+  follow-up); external PHY fails the bind;
   RX checksum offload stays disabled (no RX verdict channel on
-  the USB RX path); no TSO, no VLAN insert/strip, no
-  suspend/WoL, no hub-combo verification yet.
+  the USB RX path); no TSO, no VLAN insert/strip,
+  no hub-combo verification yet. The status endpoint reports link
+  changes, and without one the PHY is read every second. The system
+  sleep and Wake-on-LAN (link change, magic packet, unicast, multicast,
+  broadcast, ARP) are in `lan95xx_sleep.rs`.
 - Address Device reserves a slot before DMA setup, retains Input/Device
   Contexts plus EP0 ring/page before DCBAA publication, and adopts them only
   after the exact command TRB succeeds. Address, Configure, Evaluate, Disable
@@ -1053,8 +1075,8 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   `asix_common.c`, `ax88172a.c` and `usbnet.c`, with the parts of phylib
   and `mii.c` they rest on (`src/asix/phy.rs`, DP83TD510E 10BASE-T1L
   included). `asix::register()` adds it to the class registry;
-  `asix::detach_all(controller)` drops the adapters of a controller that
-  is reset.
+  `asix::detach_all(controller, keep)` drops the adapters of a controller that
+  is reset, but for those that go on after it.
   - **Tasks.** One task owns the chip: every register access, link
     change, filter, address and `ethtool` request goes through it, so
     endpoint 0 has one user. Two more move received and sent frames, one
@@ -1623,13 +1645,13 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   via `dispatch_unbind` on the supervisor's detach path; NCM
   binding stays in the attach cascade and r8152 binding stays in
   its class-registry probe, and both probes decline nothing they
-  previously accepted. `cdc_ncm::detach_all_ncm()` and
-  `r8152::detach_all_r8152()` are the wholesale variants for
+  previously accepted. `cdc_ncm::detach_all_ncm(controller, keep)` and
+  `r8152::detach_all_r8152(controller, keep)` are the wholesale variants for
   controller-recovery teardown. `cdc_ecm::detach_ecm_slot(slot_id)`
   is ECM's equivalent slot teardown (same tombstone +
   unregister contract, collect-then-unregister so the net
   registry lock is never taken under the ECM registry lock)
-  with `cdc_ecm::detach_all_ecm()` as its wholesale variant.
+  with `cdc_ecm::detach_all_ecm(controller, keep)` as its wholesale variant.
   Indices are not recycled; a
   replugged adapter republishes under a fresh index.
 - `uvc::detach_uvc(slot_id)` is UVC's publication teardown — drop
