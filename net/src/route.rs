@@ -50,25 +50,28 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
-use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_arena::{TcbArc, TcbVec};
 
 use crate::fib_rules::{RuleFlow, RuleSet, Shown, THIS_HOST};
 use crate::ifaddr::{iface_addrs, prefix_to_mask, IfaceAddr};
 use crate::ipv4::Ipv4Addr;
+use crate::nexthop::Nexthop;
 use crate::obj_memory::ObjMemory;
 use crate::per_net::PerNet;
 use crate::prefix_trie::{At, Place, PrefixTrie};
 
 mod hops;
 mod nexthop;
+mod object;
 
 pub use crate::fib_rules::FibRule;
 pub use hops::HopMatch;
 pub(crate) use hops::{device_up, Hop, Hops};
 pub(crate) use nexthop::{
     address_added, carrier_changed, device_down, gateway_changed, gateway_route,
-    gateways_forgotten, recheck_device,
+    gateways_forgotten, objects_changed, recheck_device,
 };
+pub(crate) use object::{forget_objects, scopes_through};
 
 // ── Types ──────────────────────────────────────────────────────────────
 
@@ -164,6 +167,10 @@ pub struct FibAlias {
     /// `route` are then those of the first (`fib_info_nhc`). Empty where `route`
     /// has the only one.
     pub(crate) hops: Hops,
+    /// The object that has the next hops (`fi->nh`): `route` has then no device and no
+    /// gateway, and `hops` is empty. `None` in what a lookup returns, which is the
+    /// route through the one that the flow takes.
+    pub(crate) nh: Option<TcbArc<Nexthop>>,
     /// `fn_alias_kmem` and `trie_leaf_kmem` are SLAB_ACCOUNT. Empty for a
     /// kernel's own route, whose address has room for it ([`Self::MEMORY`]).
     pub(crate) _memory: ObjMemory,
@@ -209,6 +216,7 @@ impl From<Route> for FibAlias {
             onlink: false,
             default_at: -1,
             hops: Hops::default(),
+            nh: None,
             _memory: ObjMemory::default(),
         }
     }
@@ -230,6 +238,7 @@ impl FibAlias {
         self.onlink == other.onlink
             && self.kind == other.kind
             && self.same_hops(other)
+            && self.object_id() == other.object_id()
             && a.gateway == b.gateway
             && a.iface == b.iface
             && a.src_hint == b.src_hint
@@ -255,9 +264,10 @@ impl FibAlias {
     fn serves(&self, flow: &Flow4<'_>) -> bool {
         self.serves_tos(flow.tos)
             && (!flow.onlink || self.route.scope >= Scope::Link)
-            && (refusal(self.kind).is_some()
+            && (self.errno().is_some()
                 || self.a_hop_serves(flow)
                 || (self.hops.is_empty()
+                    && self.nh.is_none()
                     && (flow.any_carrier || !self.unusable())
                     && flow.oif.is_none_or(|name| self.route.iface == name)))
     }
@@ -447,6 +457,8 @@ pub struct RouteMatch<'a> {
     pub hops: &'a [HopMatch],
     /// Only a route with one next hop.
     pub single: bool,
+    /// The number of its next hop object (RTA_NH_ID), 0 is any or none.
+    pub nh_id: u32,
 }
 
 impl RouteMatch<'_> {
@@ -465,7 +477,8 @@ impl RouteMatch<'_> {
             && (self.protocol == 0 || route.protocol == self.protocol)
             && (self.kind == 0 || alias.kind == self.kind)
             && (self.hops.is_empty() || alias.has_hops(self.hops))
-            && (!self.single || alias.hops.is_empty())
+            && (!self.single || (alias.hops.is_empty() && alias.nh.is_none()))
+            && (self.nh_id == 0 || alias.object_id() == Some(self.nh_id))
     }
 }
 
@@ -897,7 +910,8 @@ pub(crate) fn empty_table_in(net_ns_id: u64) -> Option<u32> {
 /// namespace (Linux `fib_flush` after `fib_sync_down_dev`), also one that has
 /// other next hops.
 pub(crate) fn remove_interface(iface_name: &str) {
-    ROUTE_TABLE.for_each(|fib| fib.retain(|a| !a.leaves_by(iface_name)));
+    // One through an object goes with that ([`forget_objects`]).
+    ROUTE_TABLE.for_each(|fib| fib.retain(|a| a.nh.is_some() || !a.leaves_by(iface_name)));
 }
 
 /// Snapshot of one route in the form `/proc/net/route` expects.
@@ -942,19 +956,21 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<RouteSnapshot> {
         if matches!(a.kind, RTN_UNREACHABLE | RTN_PROHIBIT) {
             flags |= 0x0200;
         }
-        if r.gateway.is_some() {
+        // That of the first next hop.
+        let (iface, gateway) = a.with_first(|iface, gateway| (String::from(iface), gateway));
+        if gateway.is_some() {
             flags |= 0x0002;
         }
         if r.dst.prefix_len >= 32 {
             flags |= 0x0004;
         }
-        let gateway = r.gateway.map(|g| g.0).unwrap_or([0u8; 4]);
+        let gateway = gateway.map(|g| g.0).unwrap_or([0u8; 4]);
         let mask = u32::to_be_bytes(prefix_to_mask(r.dst.prefix_len));
         out.push(RouteSnapshot {
-            iface: if r.iface.is_empty() {
+            iface: if iface.is_empty() {
                 String::from("*")
             } else {
-                r.iface.clone()
+                iface
             },
             dst: r.dst.addr.0,
             gateway,
@@ -1017,7 +1033,7 @@ pub(crate) fn lookup_raw(flow: &Flow4<'_>) -> Option<FibAlias> {
 /// `fib_lookup` and `fib_select_path`: the route of the first table, in the order
 /// of the rules, that has one, through the next hop that the flow takes.
 pub(crate) fn fib_lookup(flow: &Flow4<'_>) -> Result<FibAlias, NoRoute> {
-    find(flow).map(|alias| alias.for_flow(flow))
+    find(flow)?.for_flow(flow).ok_or(None)
 }
 
 /// `fib_lookup`: the route with all its next hops.
@@ -1031,16 +1047,18 @@ pub(crate) fn find(flow: &Flow4<'_>) -> Result<FibAlias, NoRoute> {
             let table = table_in(tables, id)?;
             let (node, mut at) = table_lookup(table, flow)?;
             let held = table.items_mut(node);
-            if let Some(errno) = refusal(held[at].kind) {
+            if let Some(errno) = held[at].errno() {
                 return refused(errno);
             }
-            let route = &held[at].route;
-            if rule.is_some_and(|rule| rule.suppresses(route.dst.prefix_len, &route.iface)) {
+            let len = held[at].route.dst.prefix_len;
+            let suppressed =
+                |rule: &FibRule| held[at].with_first(|dev, _| rule.suppresses(len, dev));
+            if rule.is_some_and(suppressed) {
                 return None;
             }
             // `fib_select_default`.
             if held.len() > 1
-                && held[at].hops.is_empty()
+                && held[at].has_one_way()
                 && held[at].route.dst.prefix_len == 0
                 && flow.oif.is_none()
                 && flow.preferred.is_none()
@@ -1070,7 +1088,7 @@ fn table_lookup(table: &PrefixTrie<FibAlias>, flow: &Flow4<'_>) -> Option<(At, u
             // tiebreaker.
             let liked = flow
                 .preferred
-                .filter(|_| refusal(held[best].kind).is_none())
+                .filter(|_| held[best].errno().is_none())
                 .filter(|name| !held[best].leaves_by(name))
                 .and_then(|name| {
                     serving

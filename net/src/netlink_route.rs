@@ -715,7 +715,7 @@ fn build_newroute(alias: &crate::route::FibAlias, ifindex: u32, seq: u32, pid: u
     const RTNH_F_ONLINK: u32 = 4;
     const RTNH_F_LINKDOWN: u32 = 16;
     let mut rtm_flags = 0;
-    let single = alias.hops.is_empty();
+    let single = alias.hops.is_empty() && alias.nh.is_none();
     if single && alias.unusable() {
         rtm_flags |= RTNH_F_DEAD;
     }
@@ -731,7 +731,9 @@ fn build_newroute(alias: &crate::route::FibAlias, ifindex: u32, seq: u32, pid: u
     if route.dst.prefix_len != 0 {
         push_rtattr(&mut body, RTA_DST, &route.dst.addr.0);
     }
-    if !alias.hops.is_empty() {
+    if let Some(nh) = &alias.nh {
+        via_nexthop::push(&mut body, nh);
+    } else if !alias.hops.is_empty() {
         multipath::push4(&mut body, &alias.hops);
     } else {
         if ifindex != 0 {
@@ -1507,9 +1509,10 @@ fn build_get_in(
                 };
                 match crate::route::find(&flow) {
                     Ok(alias) => {
-                        if let Some(link) = links.iter().find(|link| link.name == alias.route.iface)
-                        {
-                            let mut message = build_newroute(&alias, link.ifindex, seq, pid);
+                        let link = links.iter().find(|link| link.name == alias.route.iface);
+                        let through_object = alias.nh.as_ref().map(|_| 0);
+                        if let Some(ifindex) = through_object.or(link.map(|link| link.ifindex)) {
+                            let mut message = build_newroute(&alias, ifindex, seq, pid);
                             clear_multipart(&mut message);
                             out.push(message);
                         } else {
@@ -3698,6 +3701,7 @@ fn apply_mutation(
                 Some(_) => return Err(EINVAL),
                 None => 0,
             };
+            let nh_id = via_nexthop::named(authority, request, hdr.msg_type, msg)?;
             let kind = request[NLMSG_HDRLEN + 7];
             let name = match oif {
                 0 => None,
@@ -3902,19 +3906,16 @@ fn apply_mutation(
                     let hops = multipath::named4(net_ns_id, request, msg)?;
                     let which = crate::route::RouteMatch {
                         hops: &hops,
+                        nh_id,
                         ..key.of_device(oif)
                     };
                     let prefix = key.prefix();
                     let gone = crate::route::take_matching_in(net_ns_id, prefix, table, which)
                         .ok_or(ESRCH)?;
-                    if gone.hops.is_empty() {
+                    if gone.hops.is_empty() && gone.nh.is_none() {
                         done(&gone.route.iface);
                     } else {
-                        // `rtmsg_fib`: the route with all its next hops.
-                        let mut message = build_newroute(&gone, 0, 0, 0);
-                        clear_multipart(&mut message);
-                        message[4..6].copy_from_slice(&RTM_DELROUTE.to_ne_bytes());
-                        events.push((1 << (7 - 1), message));
+                        events.push(via_nexthop::event4(&gone, RTM_DELROUTE, 0));
                     }
                     return Ok(());
                 }
@@ -3961,6 +3962,12 @@ fn apply_mutation(
             let several = multipath::attr(request);
             let has_hops = oif.is_some() || several.is_some();
             let refuses = next_hop::check_type4(&mut route, has_hops, msg)?;
+            if nh_id != 0 {
+                let net_ns_id = authority.net_ns_id;
+                let event = via_nexthop::add4(net_ns_id, &route, nh_id, hdr.flags, msg)?;
+                events.push(event);
+                return Ok(());
+            }
             if let Some(raw) = several {
                 return multipath::add4(authority, &route, raw, oif, hdr.flags, msg);
             }
@@ -3974,13 +3981,7 @@ fn apply_mutation(
             }
             let dev =
                 next_hop::check4(authority.net_ns_id, table, scope, gateway, oif, onlink, msg)?;
-            // `fib_valid_prefsrc`.
-            if preferred_src
-                .is_some_and(|src| !crate::iface::is_local_addr_in(authority.net_ns_id, src))
-            {
-                *msg = Some("Invalid prefsrc address");
-                return Err(EINVAL);
-            }
+            next_hop::check_source4(authority.net_ns_id, preferred_src, msg)?;
             authority
                 .for_iface(&dev)?
                 .add_ipv4_route(route, hdr.flags, authority.net_admin)
@@ -4748,6 +4749,7 @@ mod rule;
 pub mod stats;
 #[path = "netlink_route/tc.rs"]
 mod tc;
+mod via_nexthop;
 
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "netlink_route/tests.rs"]
@@ -4761,3 +4763,5 @@ mod multipath_tests;
 mod nexthop_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod rule_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod via_nexthop_tests;

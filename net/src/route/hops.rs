@@ -104,11 +104,18 @@ impl FibAlias {
 
     /// Whether some next hop is out of `iface` (`fib_info_nh_uses_dev`).
     pub(crate) fn leaves_by(&self, iface: &str) -> bool {
-        self.route.iface == iface || self.hops.iter().any(|hop| hop.iface == iface)
+        match &self.nh {
+            Some(nh) => nh.shape().leaves_by(iface),
+            None => self.route.iface == iface || self.hops.iter().any(|hop| hop.iface == iface),
+        }
     }
 
     pub(super) fn a_hop_serves(&self, flow: &Flow4<'_>) -> bool {
-        self.hops.iter().any(|hop| hop.serves(flow))
+        match &self.nh {
+            // `nexthop_get_nhc_lookup`: it goes with its device, so that is up.
+            Some(nh) => flow.oif.is_none_or(|name| nh.shape().leaves_by(name)),
+            None => self.hops.iter().any(|hop| hop.serves(flow)),
+        }
     }
 
     /// Whether both have the same next hops, where they have several.
@@ -126,7 +133,7 @@ impl FibAlias {
             })
         };
         if self.hops.is_empty() {
-            return named(0, &self.route.iface, self.route.gateway);
+            return self.nh.is_none() && named(0, &self.route.iface, self.route.gateway);
         }
         let mut hops = self.hops.iter().enumerate();
         hops.all(|(at, hop)| named(at, &hop.iface, hop.gateway))
@@ -135,10 +142,14 @@ impl FibAlias {
     /// `fib_select_multipath`: this route through the one next hop that `flow`
     /// takes. One out of a device that the flow names goes first; else each has
     /// as many of the hashes as its weight says, but for one whose source
-    /// address the sender has already.
-    pub(super) fn for_flow(self, flow: &Flow4<'_>) -> Self {
+    /// address the sender has already. `None` where an object that it leads through
+    /// has changed since the route was found, and has no way for `flow` any more.
+    pub(super) fn for_flow(self, flow: &Flow4<'_>) -> Option<Self> {
+        if self.nh.is_some() {
+            return self.through_object(flow);
+        }
         if self.hops.is_empty() {
-            return self;
+            return Some(self);
         }
         let first = |name: Option<&str>| {
             let mut hops = self.hops.iter();
@@ -149,7 +160,7 @@ impl FibAlias {
             .and_then(|name| first(Some(name)))
             .or_else(|| self.by_hash(flow))
             .or_else(|| first(None));
-        self.only(at.unwrap_or(0))
+        Some(self.only(at.unwrap_or(0)))
     }
 
     fn by_hash(&self, flow: &Flow4<'_>) -> Option<usize> {
@@ -212,7 +223,7 @@ impl FibAlias {
 
 impl Flow4<'_> {
     /// `fib_multipath_hash`.
-    fn multipath_hash(&self) -> u32 {
+    pub(super) fn multipath_hash(&self) -> u32 {
         let own = crate::multipath::Keys {
             v6: false,
             src: key(self.src),

@@ -19,7 +19,7 @@ use super::{
     RTM_NEWNEXTHOP,
 };
 use crate::ipv4::Ipv4Addr;
-use crate::nexthop::{self, Config, Gateway, Group, Info, Shape, Shown, What};
+use crate::nexthop::{self, Config, Gateway, Group, Info, Refusal, Shape, Shown, What};
 use crate::route::{Scope, TABLE_MAIN};
 
 /// `struct nhmsg`: family, scope, protocol, one byte that is 0, flags.
@@ -56,7 +56,7 @@ const TYPE_RESILIENT: u16 = 1;
 
 const NLA_F_NESTED: u16 = 1 << 15;
 
-const RTNH_F_ONLINK: u32 = 4;
+pub(super) const RTNH_F_ONLINK: u32 = 4;
 const RT_SCOPE_LINK: u8 = 253;
 const RT_SCOPE_HOST: u8 = 254;
 
@@ -102,6 +102,12 @@ fn refuse<T>(msg: &mut Option<&'static str>, text: &'static str) -> Result<T, i3
     Err(EINVAL)
 }
 
+/// The errno of a refusal, whose text the sender gets.
+pub(super) fn explained((errno, text): Refusal, msg: &mut Option<&'static str>) -> i32 {
+    *msg = Some(text);
+    errno
+}
+
 /// `nlmsg_parse`. The header is there then.
 fn parse<'a>(
     request: &'a [u8],
@@ -145,8 +151,21 @@ pub(super) fn change(
             What::Single(info) if !info.fdb && !info.blackhole => Some(info.iface.clone()),
             _ => None,
         };
+        let users = if config.replace {
+            nexthop::users_of(net_ns_id, config.id)
+        } else {
+            Vec::new()
+        };
+        if !users.is_empty() {
+            let accepted = nexthop::users_accept(net_ns_id, &users, &config.what);
+            accepted.map_err(|refusal| explained(refusal, msg))?;
+        }
         let shown = nexthop::insert(net_ns_id, config, super::room_in(net_ns_id), msg)?;
         tell(&shown, RTM_NEWNEXTHOP);
+        if !users.is_empty() {
+            crate::route::objects_changed(net_ns_id);
+            super::via_nexthop::tell_replaced(net_ns_id, &users);
+        }
         if let Some(dev) = dev {
             nexthop::recheck_device(net_ns_id, &dev);
         }
@@ -166,6 +185,7 @@ pub(super) fn change(
             };
             tell(&object.shown, msg_type);
         }
+        nexthop::forget_routes(net_ns_id, &changed);
     }
     Ok(told)
 }

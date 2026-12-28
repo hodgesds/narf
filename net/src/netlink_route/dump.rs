@@ -1610,13 +1610,14 @@ fn push_alias(
         None => return Ok(()),
     };
     // `fib_info_nh_uses_dev`: any of its next hops will do.
+    let passes = |oif: u32| filter.matches(route.protocol, alias.kind, oif);
     let mut oifs = alias
         .hops
         .iter()
         .map(|hop| numbers.of(&hop.iface).unwrap_or(0));
-    if !filter.matches(route.protocol, alias.kind, ifindex)
-        && !oifs.any(|oif| filter.matches(route.protocol, alias.kind, oif))
-    {
+    let object = alias.nh.as_ref().map(|nh| nh.shape());
+    let mut infos = object.iter().flat_map(|object| object.infos());
+    if !passes(ifindex) && !oifs.any(passes) && !infos.any(|info| passes(info.ifindex)) {
         return Ok(());
     }
     d.push(build_newroute(alias, ifindex, d.seq, 0), flags)

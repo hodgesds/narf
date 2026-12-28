@@ -16,7 +16,7 @@ use super::{
 use crate::ipv4::Ipv4Addr;
 use crate::route::{refusal, Hop, HopMatch, Scope};
 
-const RTA_MULTIPATH: u16 = 9;
+pub(super) const RTA_MULTIPATH: u16 = 9;
 /// `sizeof(struct rtnexthop)`: the length, the flags, the weight less one, and
 /// the device.
 const RTNH_LEN: usize = 8;
@@ -173,14 +173,7 @@ pub(super) fn add4(
             iface,
         });
     }
-    // `fib_valid_prefsrc`.
-    if route
-        .preferred_src
-        .is_some_and(|src| !crate::iface::is_local_addr_in(net_ns_id, src))
-    {
-        *msg = Some("Invalid prefsrc address");
-        return Err(EINVAL);
-    }
+    next_hop::check_source4(net_ns_id, route.preferred_src, msg)?;
     let devices: Vec<_> = hops
         .iter()
         .filter_map(|hop| crate::iface::lookup_in(net_ns_id, &hop.iface))

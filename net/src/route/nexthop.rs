@@ -12,8 +12,7 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::{
-    key, lookup_raw, refusal, table_lookup, Fib, FibAlias, Flow4, Route, Scope, ROUTE_TABLE,
-    TABLE_MAIN,
+    key, lookup_raw, table_lookup, Fib, FibAlias, Flow4, Route, Scope, ROUTE_TABLE, TABLE_MAIN,
 };
 use crate::arp_cache;
 use crate::iface::NetIfaceSnapshot;
@@ -27,10 +26,9 @@ static SEVERAL_DEFAULTS: AtomicBool = AtomicBool::new(false);
 /// Whether the gateway of `alias` has left all questions for its address
 /// unanswered (NUD_FAILED). Lock order: the routes, then the neighbours.
 fn is_silent(alias: &FibAlias) -> bool {
-    alias
-        .route
-        .gateway
-        .is_some_and(|gateway| arp_cache::resolution_failed(&alias.route.iface, gateway.0))
+    alias.with_first(|iface, gateway| {
+        gateway.is_some_and(|gateway| arp_cache::resolution_failed(iface, gateway.0))
+    })
 }
 
 /// A default route came to `place` in `table`: note what is known of its
@@ -63,7 +61,8 @@ pub(crate) fn gateway_changed(iface: &str, ip: [u8; 4]) {
     }
     let note = |fib: &mut Fib| {
         for_defaults(fib, |alias| {
-            if alias.route.gateway == Some(Ipv4Addr(ip)) && alias.route.iface == iface {
+            let through = Some(Ipv4Addr(ip));
+            if alias.with_first(|dev, gateway| gateway == through && dev == iface) {
                 alias.silent = is_silent(alias);
             }
         });
@@ -89,6 +88,20 @@ pub(crate) fn gateways_forgotten() {
                 alias.silent = is_silent(alias);
             }
         });
+    });
+}
+
+/// Objects of namespace `net_ns_id` lead elsewhere: note what is known of the
+/// gateways of the default routes through them.
+pub(crate) fn objects_changed(net_ns_id: u64) {
+    if !SEVERAL_DEFAULTS.load(Ordering::Acquire) {
+        return;
+    }
+    let fib = ROUTE_TABLE.of(net_ns_id);
+    for_defaults(&mut fib.lock(), |alias| {
+        if alias.nh.is_some() {
+            alias.silent = is_silent(alias);
+        }
     });
 }
 
@@ -195,11 +208,11 @@ pub(crate) fn gateway_route(
         let table = fib.table(table)?;
         let (node, at) = table_lookup(table, &flow)?;
         let found = &table.items(node)[at];
-        refusal(found.kind).is_none().then(|| found.clone())
+        found.errno().is_none().then(|| found.clone())
     };
     let found = if table == TABLE_MAIN { None } else { own() };
     found
-        .map(|alias| alias.for_flow(&flow))
+        .and_then(|alias| alias.for_flow(&flow))
         .or_else(|| lookup_raw(&flow))
         .map(|alias| alias.route)
         .filter(|route| scope == Scope::Universe || route.scope == Scope::Host)
@@ -234,7 +247,8 @@ pub(super) fn select_default(held: &mut [FibAlias], chosen: usize, flow: &Flow4<
         }
         last_tos = alias.tos;
         last_metric = alias.route.metric;
-        if alias.route.scope != scope || alias.route.gateway.is_none() {
+        let direct = alias.with_first(|_, gateway| gateway.is_none());
+        if alias.route.scope != scope || direct {
             continue;
         }
         if order < 0 && at != chosen {

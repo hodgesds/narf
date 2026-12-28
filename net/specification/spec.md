@@ -1512,8 +1512,8 @@ a request without `RTA_OIF` is for the device that the gateway is reached throug
 or a delete for the first route that it names. The connected route of an address
 with a peer (`IFA_ADDRESS`) leads to the peer (`fib_add_ifaddr`), which can be a
 gateway then. The preferred source of an IPv4 route has to be an address of the
-namespace (`EINVAL`), and several next hops, a next hop object, an encapsulation
-or `RTA_VIA` are `EOPNOTSUPP`. A new IPv4 route needs
+namespace (`EINVAL`), and an encapsulation or `RTA_VIA` is `EOPNOTSUPP`. A new IPv4
+route needs
 `NLM_F_CREATE` (`ENOENT`) while a new address or IPv6 route does not (only an IPv6
 `NLM_F_REPLACE` of a missing route is `ENOENT`); a missing neighbor needs
 `NLM_F_CREATE` (`ENOENT`) and an existing one is `EEXIST` only under
@@ -1577,8 +1577,8 @@ compared with the first. To IPv6 the request adds one sibling for each next hop,
 each of which needs a gateway (`ip6_route_multipath_add`); if one is refused,
 those before it go again. All this needs CAP_NET_ADMIN over the namespace: a
 handle delegated for one interface neither adds, replaces nor deletes such a
-route. LINUX-GAP: a next hop object for a route (RTA_NH_ID) is `EOPNOTSUPP`,
-as are tunnels (RTA_ENCAP) and gateways of the other family (RTA_VIA).
+route. LINUX-GAP: tunnels (RTA_ENCAP) and gateways of the other family (RTA_VIA)
+are `EOPNOTSUPP`.
 
 **Next hop objects** (`nexthop`, `ip nexthop`). RTM_NEWNEXTHOP makes one with a
 number of the namespace, or the next free one if it asks for none: a device with or
@@ -1599,6 +1599,23 @@ namespace. An object counts towards the 65536 addresses, routes and rules that a
 namespace other than the initial one has at most, and so does each member of a group.
 LINUX-GAP: groups that keep a flow where it is (NHA_GROUP_TYPE 1, NHA_RES_GROUP,
 RTM_NEWNEXTHOPBUCKET) and tunnels (NHA_ENCAP) are `EOPNOTSUPP`.
+
+**Routes through an object.** RTA_NH_ID gives an IPv4 route the next hops of an
+object, in place of a device, a gateway or RTA_MULTIPATH; with one of these, or where
+there is no such object, the request is `EINVAL`, as it is for an object that cannot
+serve the route (`fib_check_nexthop`): the end of a tunnel, or a group or a gateway
+for a route of scope host. An object is not replaced by one that its routes, or those
+of its groups, cannot take. A packet takes the member of a group that its hash falls
+to by the weights (`nexthop_select_path_hthr`), or another one while the neighbour of
+that one does not answer, and one for a device a member out of that device. An object
+that is a blackhole refuses the packets with `EINVAL`. A route goes with its object,
+whatever its type, and is deleted by the number of the object or without a next hop;
+it needs CAP_NET_ADMIN over the namespace. A lookup asks the route and its object
+alone: `FibAlias::nh` holds that, and what a lookup returns has the one next hop
+instead. Messages have RTA_NH_ID, and with `net.ipv4.nexthop_compat_mode` (1) also
+what the object says; then RTM_NEWROUTE with NLM_F_REPLACE tells each route through an
+object that was replaced. LINUX-GAP: an IPv6 route through an object, and an IPv4 one
+through an object with an IPv6 gateway, are `EOPNOTSUPP`.
 
 **Routes that refuse packets.** A route of type blackhole, unreachable or
 prohibit in either family answers a lookup with `EINVAL`, `EHOSTUNREACH` or

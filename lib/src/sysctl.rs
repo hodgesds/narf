@@ -280,6 +280,15 @@ pub mod multipath {
     pub fn ipv4_uses_neigh() -> bool {
         IPV4_USE_NEIGH.load(Ordering::Relaxed) != 0
     }
+
+    /// `net.ipv4.nexthop_compat_mode`, for IPv6 too: rtnetlink shows a route through a
+    /// next hop object also with what that says, for programs that know no objects.
+    /// Linux default 1.
+    pub static NEXTHOP_COMPAT_MODE: AtomicU32 = AtomicU32::new(1);
+
+    pub fn nexthop_compat_mode() -> bool {
+        NEXTHOP_COMPAT_MODE.load(Ordering::Relaxed) != 0
+    }
 }
 
 /// `net.ipv4.*` tunables.

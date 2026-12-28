@@ -11,13 +11,16 @@
 //! say, and a member the numbers of its groups, so an object keeps none of the
 //! others alive. A group is no member of a group.
 //!
-//! What an object says is behind a lock of its own, for as long as it takes to copy a
-//! pointer ([`Nexthop::shape`]).
+//! A route holds the object that it names, and goes with it: whoever takes an object
+//! out of the table marks it first and then looks for its routes, and whoever adds a
+//! route looks for the mark after that. What an object says is behind a lock of its
+//! own, for as long as it takes to copy a pointer ([`Nexthop::shape`]), so that a
+//! packet asks the route alone.
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use narf_lib::errno::{EEXIST, EINVAL, ENOENT, ENOMEM};
+use narf_lib::errno::{EEXIST, EINVAL, ENOENT, ENOMEM, EOPNOTSUPP};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::{TcbArc, TcbString, TcbVec};
 
@@ -25,6 +28,7 @@ use crate::ipv4::Ipv4Addr;
 use crate::netdev_notifier as nn;
 use crate::obj_memory::ObjMemory;
 use crate::per_net::PerNet;
+use crate::route::Scope;
 use crate::tcb_map::TcbMap;
 
 /// The address of a router.
@@ -35,7 +39,7 @@ pub(crate) enum Gateway {
 }
 
 /// What an object that is no group says (`struct nh_info`).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Info {
     /// `AF_INET` or `AF_INET6`.
     pub(crate) family: u8,
@@ -53,12 +57,57 @@ pub(crate) struct Info {
     pub(crate) fdb: bool,
 }
 
+impl Info {
+    /// `nexthop_is_good_nh`: the router is not one that has no answer so far. Lock
+    /// order: the routes, then the neighbours.
+    fn answers(&self) -> bool {
+        use crate::arp_cache::{entry_state, ArpState};
+        let state4 = self
+            .gateway4()
+            .and_then(|router| entry_state(&self.iface, router.0));
+        !matches!(state4, Some(ArpState::Incomplete | ArpState::Failed))
+    }
+
+    /// What a member of a group is looked for by.
+    fn way(&self) -> (&str, Option<&[u8]>) {
+        (&self.iface, self.router())
+    }
+
+    /// The address of the router as messages have it.
+    pub(crate) fn router(&self) -> Option<&[u8]> {
+        match &self.gateway {
+            Some(Gateway::V4(ip)) => Some(&ip.0),
+            Some(Gateway::V6(ip)) => Some(ip),
+            None => None,
+        }
+    }
+
+    /// The router of an IPv4 route through it.
+    pub(crate) fn gateway4(&self) -> Option<Ipv4Addr> {
+        match self.gateway {
+            Some(Gateway::V4(ip)) => Some(ip),
+            _ => None,
+        }
+    }
+
+    /// The router of an IPv6 route through it.
+    pub(crate) fn gateway6(&self) -> Option<[u8; 16]> {
+        match self.gateway {
+            Some(Gateway::V6(ip)) => Some(ip),
+            _ => None,
+        }
+    }
+}
+
 /// One of a group (`struct nh_grp_entry`).
 #[derive(Clone, Debug)]
 pub(crate) struct Member {
     pub(crate) id: u32,
     /// Its share of the flows.
     pub(crate) weight: u16,
+    /// It has the hashes below this one that no member before it has
+    /// (`hthr.upper_bound`, less one).
+    below: u32,
     pub(crate) info: TcbArc<Info>,
     /// `packets_sw`: how many packets it was chosen for.
     packets: TcbArc<AtomicU64>,
@@ -75,19 +124,59 @@ impl Member {
 pub(crate) struct Group {
     /// At least one.
     pub(crate) members: TcbVec<Member>,
+    /// The places of the members by their devices and routers, since a packet may have
+    /// many routes through large groups asked for one of these.
+    by_way: TcbVec<u32>,
     pub(crate) fdb: bool,
     /// NHA_HW_STATS_ENABLE. No device here has a counter of its own.
     pub(crate) hw_stats: bool,
 }
 
 impl Group {
-    /// The same group with other members.
-    fn with(&self, members: TcbVec<Member>) -> Self {
+    /// `nh_hthr_group_rebalance`: each member has as many of the hashes as its
+    /// weight says.
+    fn new(mut members: TcbVec<Member>, fdb: bool, hw_stats: bool) -> Self {
+        let total: u64 = members.iter().map(|m| u64::from(m.weight)).sum();
+        let mut sum = 0;
+        for member in members.iter_mut() {
+            sum += u64::from(member.weight);
+            // `DIV_ROUND_CLOSEST_ULL`.
+            member.below = (((sum << 31) + total / 2) / total) as u32;
+        }
+        let mut by_way: TcbVec<u32> = (0..members.len() as u32).collect();
+        by_way.sort_unstable_by(|a, b| {
+            let way = |at: &u32| members[*at as usize].info.way();
+            way(a).cmp(&way(b))
+        });
         Self {
             members,
-            fdb: self.fdb,
-            hw_stats: self.hw_stats,
+            by_way,
+            fdb,
+            hw_stats,
         }
+    }
+
+    /// The same group with other members.
+    fn with(&self, members: TcbVec<Member>) -> Self {
+        Self::new(members, self.fdb, self.hw_stats)
+    }
+
+    /// `nexthop_select_path_hthr`: the member for a flow with `hash` (31 bits). Where
+    /// its neighbour does not answer it is the next one whose does, or else the first
+    /// such one.
+    fn select(&self, hash: u32) -> &Member {
+        let members = &self.members;
+        let own = members.partition_point(|m| m.below <= hash);
+        let mut order = (own..members.len()).chain(0..own);
+        let found = order.find(|at| members[*at].info.answers());
+        &members[found.unwrap_or(0)]
+    }
+
+    /// The first member, in the order of [`Self::by_way`], that is not before `way`.
+    fn first_from(&self, way: (&str, Option<&[u8]>)) -> Option<&Info> {
+        let info_at = |at: &u32| &*self.members[*at as usize].info;
+        let at = self.by_way.partition_point(|at| info_at(at).way() < way);
+        self.by_way.get(at).map(info_at)
     }
 }
 
@@ -121,6 +210,78 @@ impl Shape {
         let mut infos = self.infos();
         infos.next().is_some_and(|info| info.blackhole) && infos.next().is_none()
     }
+
+    /// `nexthop_num_path(nh) == 1`.
+    pub(crate) fn has_one_way(&self) -> bool {
+        self.infos().nth(1).is_none()
+    }
+
+    /// Whether packets can leave by `iface` (`fib_info_nh_uses_dev`).
+    pub(crate) fn leaves_by(&self, iface: &str) -> bool {
+        let first = match self {
+            Self::Single(info) => Some(&**info),
+            Self::Group(group) => group.first_from((iface, None)),
+        };
+        first.is_some_and(|info| *info.iface == *iface)
+    }
+
+    /// The next hop of a flow: one out of `named` before others, or that one alone if
+    /// `only`, and else the one for its hash (`nexthop_select_path`). `None` where
+    /// there is none, as for all packets of a blackhole.
+    pub(crate) fn select(
+        &self,
+        named: Option<&str>,
+        only: bool,
+        hash: impl FnOnce() -> u32,
+    ) -> Option<&TcbArc<Info>> {
+        if self.is_blackhole() {
+            return None;
+        }
+        if let Some(name) = named {
+            let found = self.infos().find(|info| *info.iface == *name);
+            if found.is_some() || only {
+                return found;
+            }
+        }
+        match self {
+            Self::Single(info) => Some(info),
+            Self::Group(group) => {
+                let member = group.select(hash());
+                member.packets.fetch_add(1, Ordering::Relaxed);
+                Some(&member.info)
+            }
+        }
+    }
+
+    /// `fib_check_nexthop`: whether an IPv4 route of `scope` can lead there.
+    pub(crate) fn fits4(&self, scope: Scope) -> Result<(), Refusal> {
+        let Some(first) = self.infos().next() else {
+            return Ok(());
+        };
+        if first.fdb {
+            return Err(invalid("Route cannot point to a fdb nexthop"));
+        }
+        if scope == Scope::Host {
+            if matches!(self, Self::Group(_)) {
+                return Err(invalid(
+                    "Route with host scope can not have multiple nexthops",
+                ));
+            }
+            if first.gateway.is_some() {
+                return Err(invalid("Route with host scope can not have a gateway"));
+            }
+        }
+        // `nexthop_check_scope`.
+        if first.onlink && scope != Scope::Universe {
+            return Err(invalid("Scope mismatch with nexthop"));
+        }
+        // LINUX-GAP: IPv4 packets go to no router with an IPv6 address (RTA_VIA).
+        if self.infos().any(|info| info.gateway6().is_some()) {
+            let text = "IPv4 routes through an IPv6 gateway are not supported";
+            return Err((EOPNOTSUPP as i32, text));
+        }
+        Ok(())
+    }
 }
 
 /// An object (`struct nexthop`). It keeps its number, and is a group for as long as
@@ -129,11 +290,23 @@ impl Shape {
 pub(crate) struct Nexthop {
     pub(crate) id: u32,
     shape: IrqSafeSpinLock<Shape>,
+    /// Some route has named it. Set before that route is added.
+    routed: AtomicBool,
+    /// It is in the table no more. Set before its routes are looked for.
+    dead: AtomicBool,
 }
 
 impl Nexthop {
     pub(crate) fn shape(&self) -> Shape {
         self.shape.lock().clone()
+    }
+
+    pub(crate) fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::SeqCst)
+    }
+
+    fn is_routed(&self) -> bool {
+        self.routed.load(Ordering::SeqCst)
     }
 
     fn is_out_of(&self, iface: &str) -> bool {
@@ -197,14 +370,14 @@ impl Default for Objects {
 static OBJECTS: PerNet<Objects> = PerNet::new(Objects::new());
 
 /// Why a request is refused.
-type Refusal = (i32, &'static str);
+pub(crate) type Refusal = (i32, &'static str);
 
 fn invalid(text: &'static str) -> Refusal {
     (EINVAL as i32, text)
 }
 
 /// What a new object is to say (`struct nh_config`).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum What {
     Single(Info),
     Group {
@@ -233,6 +406,22 @@ pub(crate) struct Config {
 pub(crate) struct Changed {
     pub(crate) shown: Shown,
     pub(crate) gone: bool,
+    /// Whether some route has named it.
+    routed: bool,
+}
+
+impl Changed {
+    fn of(held: &Held, gone: bool) -> Self {
+        let nh = &held.nh;
+        if gone {
+            nh.dead.store(true, Ordering::SeqCst);
+        }
+        Self {
+            shown: held.shown(),
+            gone,
+            routed: nh.is_routed(),
+        }
+    }
 }
 
 impl Objects {
@@ -311,15 +500,12 @@ impl Objects {
             held.push(Member {
                 id,
                 weight,
+                below: 0,
                 info,
                 packets: TcbArc::new(AtomicU64::new(0)),
             });
         }
-        Ok(Shape::Group(TcbArc::new(Group {
-            members: held,
-            fdb,
-            hw_stats,
-        })))
+        Ok(Shape::Group(TcbArc::new(Group::new(held, fdb, hw_stats))))
     }
 
     /// Note at the members of `shape` whether they are in the group `id`.
@@ -408,8 +594,7 @@ impl Objects {
             let goes = goes(*id, &held.nh);
             if goes {
                 groups.extend(held.groups.iter().copied());
-                let shown = held.shown();
-                changed.push(Changed { shown, gone: true });
+                changed.push(Changed::of(held, true));
             }
             !goes
         });
@@ -445,8 +630,7 @@ impl Objects {
             } else {
                 held.nh.set(Shape::Group(TcbArc::new(group.with(left))));
             }
-            let shown = held.shown();
-            left_groups.push(Changed { shown, gone });
+            left_groups.push(Changed::of(held, gone));
         }
         if !empty.is_empty() {
             self.by_id.retain(|id, _| empty.binary_search(id).is_err());
@@ -464,7 +648,8 @@ impl Objects {
 ///
 /// A number that is there already is `EEXIST` without `replace`, and one that is not
 /// `ENOENT` with `replace` alone. `ENOMEM` when the memory cgroup of the task has no
-/// room, or the namespace `room` for less entries than it takes more than now.
+/// room, or the namespace `room` for less entries than it takes more than now. The
+/// caller holds the rtnl lock, and has asked [`users_accept`].
 #[inline(never)]
 pub(crate) fn insert(
     net_ns_id: u64,
@@ -484,7 +669,7 @@ pub(crate) fn insert(
     let memory = size_of::<(u32, Held)>()
         + size_of::<Nexthop>()
         + size_of::<Info>()
-        + members * (size_of::<Member>() + size_of::<AtomicU64>() + size_of::<u32>());
+        + members * (size_of::<Member>() + size_of::<AtomicU64>() + 2 * size_of::<u32>());
     let memory = ObjMemory::take(memory, ENOMEM as i32)?;
     let objects = OBJECTS.of_mut(net_ns_id);
     let mut objects = objects.lock();
@@ -523,6 +708,8 @@ pub(crate) fn insert(
         nh: TcbArc::new(Nexthop {
             id,
             shape: IrqSafeSpinLock::new(shape),
+            routed: AtomicBool::new(false),
+            dead: AtomicBool::new(false),
         }),
         protocol: config.protocol,
         groups: TcbVec::new(),
@@ -533,8 +720,71 @@ pub(crate) fn insert(
     Ok(shown)
 }
 
+/// The objects whose routes lead through the object `id` of namespace `net_ns_id`:
+/// itself and its groups, by their numbers. Only those that some route has named.
+pub(crate) fn users_of(net_ns_id: u64, id: u32) -> Vec<TcbArc<Nexthop>> {
+    let objects = OBJECTS.of(net_ns_id);
+    let objects = objects.lock();
+    let Some(held) = objects.by_id.get(&id) else {
+        return Vec::new();
+    };
+    let groups = held.groups.iter().filter_map(|id| objects.by_id.get(id));
+    let users = core::iter::once(held).chain(groups).map(|held| &held.nh);
+    let mut users: Vec<_> = users.filter(|nh| nh.is_routed()).cloned().collect();
+    users.sort_unstable_by_key(|nh| nh.id);
+    users
+}
+
+/// Whether `nh` is one of `users` ([`users_of`]).
+pub(crate) fn is_among(users: &[TcbArc<Nexthop>], nh: &TcbArc<Nexthop>) -> bool {
+    let at = users.binary_search_by_key(&nh.id, |user| user.id);
+    at.is_ok_and(|at| TcbArc::ptr_eq(&users[at], nh))
+}
+
+/// `fib_check_nh_list`: whether the routes through `users` can
+/// lead to `what`, which is to take the place of an object that they lead through.
+pub(crate) fn users_accept(
+    net_ns_id: u64,
+    users: &[TcbArc<Nexthop>],
+    what: &What,
+) -> Result<(), Refusal> {
+    let shape = {
+        let objects = OBJECTS.of(net_ns_id);
+        let objects = objects.lock();
+        objects.shape_of(what.clone())?
+    };
+    let of_users = |nh: &TcbArc<Nexthop>| is_among(users, nh);
+    for scope in crate::route::scopes_through(net_ns_id, of_users) {
+        shape.fits4(scope)?;
+    }
+    Ok(())
+}
+
+/// `nexthop_find_by_id`, for a route that is to be added.
+pub(crate) fn for_route(net_ns_id: u64, id: u32) -> Option<TcbArc<Nexthop>> {
+    let objects = OBJECTS.of(net_ns_id);
+    let nh = objects.lock().by_id.get(&id).map(|held| held.nh.clone());
+    if let Some(nh) = &nh {
+        nh.routed.store(true, Ordering::SeqCst);
+    }
+    nh
+}
+
+/// `__remove_nexthop_fib`: the routes through those of `changed` that are gone go too,
+/// and those through the others hear of it.
+pub(crate) fn forget_routes(net_ns_id: u64, changed: &[Changed]) {
+    let has = |gone: bool| changed.iter().any(|nh| nh.routed && nh.gone == gone);
+    if has(true) {
+        crate::route::forget_objects(net_ns_id);
+    }
+    if has(false) {
+        crate::route::objects_changed(net_ns_id);
+    }
+}
+
 /// `rtm_del_nexthop`: remove the object `id` with all that is only there for it. What
-/// changed, the object itself first; nothing when there is none.
+/// changed, the object itself first; nothing when there is none. The caller goes on
+/// with [`forget_routes`].
 pub(crate) fn remove(net_ns_id: u64, id: u32) -> Vec<Changed> {
     OBJECTS.of(net_ns_id).lock().remove(|at, _| at == id)
 }
@@ -572,7 +822,8 @@ pub(crate) fn held_in(net_ns_id: u64) -> usize {
 /// The listeners are not told.
 fn flush_device(net_ns_id: u64, iface: &str, all: bool) {
     let goes = |_, nh: &Nexthop| nh.is_out_of(iface) && (all || !nh.shape().is_blackhole());
-    OBJECTS.of(net_ns_id).lock().remove(goes);
+    let changed = OBJECTS.of(net_ns_id).lock().remove(goes);
+    forget_routes(net_ns_id, &changed);
 }
 
 /// The device `iface` of namespace `net_ns_id` was set down, or has no carrier.

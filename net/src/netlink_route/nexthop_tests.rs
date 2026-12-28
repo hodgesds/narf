@@ -13,22 +13,22 @@ use super::tests::{find_rtattr, request_in};
 use super::*;
 use crate::iface::{change_namespace_loopback, set_link_metadata, set_link_state, LoopbackChange};
 
-const CREATE: u16 = NLM_F_CREATE | NLM_F_EXCL;
-const REPLACE: u16 = NLM_F_REPLACE;
+pub(super) const CREATE: u16 = NLM_F_CREATE | NLM_F_EXCL;
+pub(super) const REPLACE: u16 = NLM_F_REPLACE;
 const HDR: usize = nexthop::HDR_LEN;
 
 const NHA_ID: u16 = 1;
 const NHA_GROUP: u16 = 2;
-const NHA_BLACKHOLE: u16 = 4;
+pub(super) const NHA_BLACKHOLE: u16 = 4;
 const NHA_OIF: u16 = 5;
-const NHA_GATEWAY: u16 = 6;
-const NHA_FDB: u16 = 11;
+pub(super) const NHA_GATEWAY: u16 = 6;
+pub(super) const NHA_FDB: u16 = 11;
 
-const ROUTER: [u8; 4] = [192, 0, 2, 1];
+pub(super) const ROUTER: [u8; 4] = [192, 0, 2, 1];
 const ROUTER6: [u8; 16] = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
 
 /// The body of a request about the object `id`, 0 for none.
-fn body(family: u8, onlink: bool, id: u32, attrs: &[(u16, &[u8])]) -> Vec<u8> {
+pub(super) fn body(family: u8, onlink: bool, id: u32, attrs: &[(u16, &[u8])]) -> Vec<u8> {
     // RTPROT_STATIC, RTNH_F_ONLINK.
     let mut body = alloc::vec![family, 0, 4, 0, if onlink { 4 } else { 0 }, 0, 0, 0];
     if id != 0 {
@@ -41,14 +41,14 @@ fn body(family: u8, onlink: bool, id: u32, attrs: &[(u16, &[u8])]) -> Vec<u8> {
 }
 
 /// An object through [`ROUTER`] out of the device `oif`.
-fn via4(id: u32, oif: u32) -> Vec<u8> {
+pub(super) fn via4(id: u32, oif: u32) -> Vec<u8> {
     let oif = oif.to_ne_bytes();
     let attrs = [(NHA_OIF, &oif[..]), (NHA_GATEWAY, &ROUTER[..])];
     body(AF_INET, true, id, &attrs)
 }
 
 /// An object through [`ROUTER6`] out of the device `oif`.
-fn via6(id: u32, oif: u32) -> Vec<u8> {
+pub(super) fn via6(id: u32, oif: u32) -> Vec<u8> {
     let oif = oif.to_ne_bytes();
     let attrs = [(NHA_OIF, &oif[..]), (NHA_GATEWAY, &ROUTER6[..])];
     body(AF_INET6, false, id, &attrs)
@@ -65,15 +65,15 @@ fn entries(members: &[(u32, u16)]) -> Vec<u8> {
     raw
 }
 
-fn group(id: u32, members: &[(u32, u16)]) -> Vec<u8> {
+pub(super) fn group(id: u32, members: &[(u32, u16)]) -> Vec<u8> {
     body(0, false, id, &[(NHA_GROUP, &entries(members))])
 }
 
-fn add(net_ns_id: u64, flags: u16, body: &[u8]) -> i32 {
+pub(super) fn add(net_ns_id: u64, flags: u16, body: &[u8]) -> i32 {
     request_in(net_ns_id, RTM_NEWNEXTHOP, flags, body)
 }
 
-fn del(net_ns_id: u64, id: u32) -> i32 {
+pub(super) fn del(net_ns_id: u64, id: u32) -> i32 {
     let mut body = body(0, false, id, &[]);
     // A delete names no protocol.
     body[2] = 0;
