@@ -507,10 +507,7 @@ fn smoke_v6_ra_pio_slaac_global_addr() -> TestResult {
         preferred_lifetime_s: 604_800,
     };
 
-    let cfg = slaac::SlaacConfig {
-        privacy_extensions: false, // test stable addr only
-        ..Default::default()
-    };
+    let cfg = slaac::SlaacConfig::default();
 
     let addrs_generated = slaac::process_pio(IFACE, MAC, &pio, cfg, 0);
 
@@ -523,7 +520,7 @@ fn smoke_v6_ra_pio_slaac_global_addr() -> TestResult {
     let eui64 = addrs::eui64_from_mac(MAC);
     let expected = addrs::slaac_compose(&prefix, 64, &eui64);
 
-    let stable = match addrs_generated.iter().find(|a| !a.temporary) {
+    let stable = match addrs_generated.first() {
         Some(a) => a,
         None => return TestResult::Fail("no stable SLAAC address generated"),
     };
@@ -1198,10 +1195,7 @@ fn smoke_v6_proc_if_inet6_reflects_slaac() -> TestResult {
         valid_lifetime_s: 2_592_000,
         preferred_lifetime_s: 604_800,
     };
-    let cfg = slaac::SlaacConfig {
-        privacy_extensions: false,
-        ..Default::default()
-    };
+    let cfg = slaac::SlaacConfig::default();
     slaac::process_pio(IFACE, MAC, &pio, cfg, 0);
 
     let eui64 = addrs::eui64_from_mac(MAC);
@@ -3955,7 +3949,7 @@ fn smoke_v6_waiting_packets_meet_the_hooks_once() -> TestResult {
             return Err("want each output hook to see the SYN once, and one SYN sent");
         }
         crate::tcp::core::__reset_for_test();
-        set_device(hosts.iface, Key::Forwarding, 1);
+        set_device(hosts.iface, Key::ForceForwarding, 1);
         let Some((met, packets)) = waits(&forward) else {
             return Err("a packet in transit did not wait for the next router");
         };

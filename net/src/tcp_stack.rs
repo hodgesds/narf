@@ -29,7 +29,7 @@
 use crate::tcb_map::TcbMap;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::arp_cache;
 use crate::iface;
@@ -215,8 +215,11 @@ struct NeighTimer {
 
 type NeighKey = (alloc::string::String, [u8; 4]);
 
-static NEIGH_TIMERS: IrqSafeSpinLock<TcbMap<NeighKey, alloc::sync::Arc<NeighTimer>>> =
-    IrqSafeSpinLock::new(TcbMap::new());
+/// Shared, names and timers included: a driver's task may be the one that
+/// transmits, and the timer wheel links a timer with those of every protection
+/// domain.
+static NEIGH_TIMERS: SharedRegistryLock<TcbMap<NeighKey, alloc::sync::Arc<NeighTimer>>> =
+    SharedRegistryLock::new(TcbMap::new());
 
 /// Arm `nt` for monotonic `at_ns` (`neigh_add_timer`).
 fn neigh_timer_arm(nt: &alloc::sync::Arc<NeighTimer>, at_ns: u64) {
@@ -669,6 +672,11 @@ impl RxCsum {
     }
 }
 
+fn drops_unicast_in_l2_multicast(net_ns_id: u64, iface: &str) -> bool {
+    use narf_lib::sysctl::ipv6::{device_in, Key};
+    device_in(net_ns_id, iface, Key::DropUnicastInL2Multicast) != 0
+}
+
 /// Hand the frame to the ARP, IPv4 or IPv6 protocol handler for its
 /// `skb->protocol`, with `body` its network header onward (the receive core
 /// set both). Shared by the direct path and GRO, so a coalesced frame goes
@@ -714,6 +722,14 @@ fn dispatch_l3_proto(
             // yet; switching the arm once #2038 lands is a one-line
             // follow-up.
             let iface = iface_name.unwrap_or("");
+            // `ip6_rcv_core`: a packet to one host in a frame to many is forged on
+            // 802.11, where every station has the key of the group.
+            if eth.dst[0] & 1 != 0
+                && body.get(24).is_some_and(|to| *to != 0xff)
+                && drops_unicast_in_l2_multicast(net_ns_id, iface)
+            {
+                return;
+            }
             // `l3mdev_ip6_rcv`, as in `handle_ipv4`.
             if let Some(l3s) = crate::ipvlan::l3_rcv(iface, ETHERTYPE_IPV6, body) {
                 let _ = crate::ipv6_stack::rx_l3s(net_ns_id, iface, &l3s, body, csum.l4);

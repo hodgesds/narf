@@ -235,7 +235,7 @@ fn dev_mtu_v6(ns: u64, ifindex: u32) -> u32 {
     }
     super::sockopt::ifindex_name(ns, ifindex)
         .and_then(|name| narf_net::iface::lookup_in(ns, &name))
-        .map_or_else(lo_default, |i| i.mtu)
+        .map_or_else(lo_default, |i| narf_net::ipv6::conf::mtu(&i))
 }
 
 /// The address a multicast leaving device `ifindex` carries: ::1 out lo,
@@ -293,6 +293,9 @@ fn select_source_v6(
     if link_local && effective_scope == 0 {
         return Err(SockError::InvalidArg);
     }
+    if dst == LOOPBACK && !narf_net::ipv6::addrs::is_loopback_in(ns, &dst) {
+        return Err(SockError::AddrNotAvail);
+    }
     if dst == LOOPBACK || narf_net::ipv6::addrs::is_local_in(ns, &dst) {
         return Ok((dst, if link_local { effective_scope } else { 0 }));
     }
@@ -313,8 +316,7 @@ fn select_source_v6(
         }
         iface
     };
-    let src =
-        narf_net::ipv6::addrs::pick_source_in(ns, &iface, &dst).ok_or(SockError::NetUnreach)?;
+    let src = narf_net::ipv6::addrs::source_for(ns, &iface, &dst).ok_or(SockError::NetUnreach)?;
     let src_scope =
         if narf_net::ipv6::addrs::scope_of(&src) == narf_net::ipv6::addrs::AddrScope::LinkLocal {
             narf_net::iface::ifindex_of(&iface).unwrap_or(0)
@@ -470,7 +472,7 @@ impl SocketFile {
             Some(v4) => inet4_bindable(self.net_ns_id(), u32::from_be_bytes(v4), freebind),
             None => {
                 *ip == UNSPEC
-                    || *ip == LOOPBACK
+                    || narf_net::ipv6::addrs::is_loopback_in(self.net_ns_id(), ip)
                     || narf_net::ipv6::addrs::is_local_in(self.net_ns_id(), ip)
             }
         };
@@ -1011,6 +1013,7 @@ impl SocketFile {
                     route_src,
                     mark: options.ext.mark,
                     uid: self.sk_uid,
+                    device_hop_limit: hop_limit < 0,
                 },
                 tstamp.clone(),
             );
@@ -1068,13 +1071,18 @@ impl SocketFile {
             None if local == UNSPEC => dest.0,
             None => local,
         };
+        let hop_limit = if hop_limit < 0 {
+            i32::from(narf_lib::sysctl::ipv6::hop_limit(self.net_ns_id(), "lo"))
+        } else {
+            hop_limit
+        };
         let received = match narf_net::ipv6_stack::udp_passes_loopback(
             self.net_ns_id(),
             source,
             dest.0,
             local_port,
             dest.1,
-            if hop_limit < 0 { 64 } else { hop_limit as u8 },
+            hop_limit as u8,
             options.ext.ipv6_tclass as u8,
             buf,
         ) {
@@ -1101,7 +1109,7 @@ impl SocketFile {
                     scope_id: dest.2,
                     ifindex: local_arrival_ifindex(self.net_ns_id(), &dest.0, dest.2),
                     destination: dest.0,
-                    hop_limit: if hop_limit < 0 { 64 } else { hop_limit },
+                    hop_limit,
                     traffic_class: options.ext.ipv6_tclass as u8,
                     payload: buf.to_vec(),
                     gso_size: 0,
@@ -1263,6 +1271,7 @@ impl SocketFile {
                 route_src,
                 mark: options.ext.mark,
                 uid: self.sk_uid,
+                device_hop_limit: false,
             },
             tstamp,
         ) {

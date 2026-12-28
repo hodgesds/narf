@@ -43,12 +43,12 @@
 #[cfg(feature = "kernel-test")]
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
-use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Poll, Waker};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 /// `BTRFS_DEV_STAT_*` indices (`include/uapi/linux/btrfs.h`).
 pub(crate) const DEV_STAT_WRITE_ERRS: usize = 0;
@@ -67,7 +67,7 @@ struct RangesInner {
     /// In-flight repairs: id → `[start, end)`.
     repairs: BTreeMap<u64, (u64, u64)>,
     /// Writers parked behind a repair.
-    waiters: Vec<Waker>,
+    waiters: TcbVec<Waker>,
 }
 
 fn overlaps(a: (u64, u64), b: (u64, u64)) -> bool {

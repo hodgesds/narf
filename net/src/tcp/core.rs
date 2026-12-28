@@ -53,7 +53,7 @@ use narf_lib::tcb_arena::TcbVec;
 
 use narf_capabilities::{Cap, Grant};
 use narf_lib::errno;
-use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
+use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock, IrqSafeSpinLockGuard};
 use narf_memory::SockMemcg;
 
 use crate::iface;
@@ -1037,7 +1037,9 @@ fn route6(
         NextHop::Gateway { iface, gateway } => (iface, gateway),
         NextHop::Unreachable => return Err(unreachable),
     };
-    let device = iface::lookup_in(net_ns_id, &device).ok_or(unreachable)?;
+    let mut device = iface::lookup_in(net_ns_id, &device).ok_or(unreachable)?;
+    // `dst_mtu`: that of IPv6 on the device may be smaller.
+    device.mtu = crate::ipv6::conf::mtu(&device);
     Ok((device, nexthop))
 }
 
@@ -1105,9 +1107,13 @@ unsafe impl Sync for TcpTimerHandle {}
 
 impl TcpTimerHandle {
     fn new() -> Self {
-        let b = Box::new(TcpTimer {
-            timer: narf_scheduler::narf_time::timer::TimerList::new(tcp_timer_fn, 0),
-            owner: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+        // Shared: the wheel links it with the timers of every protection
+        // domain.
+        let b = with_shared_alloc(|| {
+            Box::new(TcpTimer {
+                timer: narf_scheduler::narf_time::timer::TimerList::new(tcp_timer_fn, 0),
+                owner: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+            })
         });
         Self(core::ptr::NonNull::from(Box::leak(b)))
     }
@@ -3921,7 +3927,7 @@ pub fn connect6_start_in(
         return Err(errno::EAFNOSUPPORT as i32);
     }
     let local_addr = bound_addr
-        .or_else(|| crate::ipv6::addrs::pick_source_in(net_ns_id, &dev.name, &remote_addr))
+        .or_else(|| crate::ipv6::addrs::source_for(net_ns_id, &dev.name, &remote_addr))
         .ok_or(errno::EADDRNOTAVAIL as i32)?;
     let id = fresh_tcb_id();
     let (id, arc) = loop {
@@ -4073,6 +4079,7 @@ fn loopback_segment_passes(
             ack,
             flags,
             window,
+            crate::ipv6::conf::hop_limit(net_ns_id, "lo"),
             options,
             &[],
             false,
@@ -5170,6 +5177,7 @@ fn build_frame6_into(
     ack: u32,
     flags: u8,
     window: u16,
+    hop_limit: u8,
     options: Vec<u8>,
     payload: &[u8],
     offload_csum: bool,
@@ -5187,7 +5195,7 @@ fn build_frame6_into(
         flow_label: 0,
         payload_length: seg_len as u16,
         next_header: NEXT_HEADER_TCP,
-        hop_limit: 64,
+        hop_limit,
         src_ip,
         dst_ip,
     };
@@ -5234,6 +5242,7 @@ fn build_frame6(
     ack: u32,
     flags: u8,
     window: u16,
+    hop_limit: u8,
     options: Vec<u8>,
     payload: &[u8],
     offload_csum: bool,
@@ -5252,6 +5261,7 @@ fn build_frame6(
         ack,
         flags,
         window,
+        hop_limit,
         options,
         payload,
         offload_csum,
@@ -5518,6 +5528,17 @@ fn build_tcb_frame(
     // A TSO super-frame larger than the pool buffer, or a non-zero-copy iface,
     // falls through to the `Vec` path (byte-for-byte the pre-P-F behaviour).
     // Both v4 and v6 take the zero-copy path; they differ only in the builder.
+    let hop_limit = if t.is_ipv6 {
+        if crate::ipv6_stack::is_discarded(dev) {
+            return TxFrame::Owned(Vec::new());
+        }
+        // `ip6_xmit`.
+        let len = ipv6_frame_len(options.len(), payload.len()) - ETH_HDR_LEN;
+        crate::ipv6::mib::of(dev.net_ns_id, &dev.name).sent(len, false, true);
+        crate::ipv6::conf::hop_limit(dev.net_ns_id, &dev.name)
+    } else {
+        0
+    };
     let total = if t.is_ipv6 {
         ipv6_frame_len(options.len(), payload.len())
     } else {
@@ -5571,6 +5592,7 @@ fn build_tcb_frame(
                     ack,
                     flags,
                     window,
+                    hop_limit,
                     options,
                     payload,
                     offload_csum,
@@ -5610,6 +5632,7 @@ fn build_tcb_frame(
             ack,
             flags,
             window,
+            hop_limit,
             options,
             payload,
             offload_csum,
@@ -7527,6 +7550,7 @@ fn send_stateless_rst6(
         ack,
         flags,
         0,
+        crate::ipv6::conf::hop_limit(net_ns_id, &iface.name),
         Vec::new(),
         &[],
         false,

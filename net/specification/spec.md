@@ -1749,7 +1749,7 @@ namespace other than the initial one has at most 65,536 addresses, routes and
 rules together (`ENOBUFS`) and 4,096 devices (`ENOMEM`), for the length of the
 lists that are walked with interrupts off (§3.6e). The settings of a device
 below `net.ipv4.conf` and `net.ipv6.conf` go with it, and start afresh when it
-moves to another namespace.
+moves to another namespace or returns to the initial one.
 
 Every device of a link kind goes with its network namespace, through its kind's
 `dellink` (`default_device_exit_batch`), so a `veth` pair goes with the namespace
@@ -5317,7 +5317,8 @@ References (public-only, all IETF documents):
   neighbour, or by a Neighbor Solicitation for one of our addresses, a Router
   Advertisement or an accepted Redirect that carries the sender's or target's
   link-layer address. A neighbour is asked three times, a second apart, and
-  is `NUD_FAILED` without an answer; an address not confirmed for 30 s is asked
+  is `NUD_FAILED` without an answer; an address not confirmed for 30 s (both times
+  are the device's, which an advertisement sets) is asked
   for again five seconds after its next use. One work, due at the earliest of
   their deadlines, asks again, gives up, ends address lifetimes and frees
   incomplete reassemblies. The table holds at most
@@ -5348,17 +5349,43 @@ References (public-only, all IETF documents):
   is used only while no other route covers the destination, not even a less
   specific one; the router is asked again at most once a minute
   (`rt6_probe`).
+- The settings of a device are `narf_lib::sysctl::ipv6`'s (`Key`, with the
+  numbers of DEVCONF_*), for `all`, `default` and each device of each network
+  namespace; a write goes through `ipv6::conf::write`, which does what belongs to
+  it. `disable_ipv6` takes the addresses and routes of the device away, which then
+  takes no IPv6 packet, sends none and refuses an address with EACCES (`lo` may have
+  one), and sets it up again. A device whose MTU is below 1280 has no IPv6. `forwarding` for all is
+  written to every device, makes routers of them (the Router flag, the groups ff02::2,
+  ff01::2 and ff05::2, no default route of others) and is told to
+  `RTNLGRP_IPV6_NETCONF`; RTM_GETNETCONF answers for `all`, `default` or a device,
+  and a dump goes over the devices to those for `all` and `default`.
+- A device that comes up with carrier makes a link-local address as `addr_gen_mode`
+  says: 0 from its MAC, 1 none, 2 and 3 the identifier of RFC 7217 from
+  `stable_secret` or a random secret, with `net.ipv6.idgen_retries` more where other
+  nodes have it. IFLA_AF_SPEC of a link message has the flags, settings, counters,
+  token and mode of AF_INET6 and sets the last two. With its first link-local address
+  in use a device asks for routers (`router_solicitations`, `_interval`,
+  `_max_interval`, RFC 7559) until one answers.
+- An advertisement (`ipv6::ra`) gives a device whose `accept_ra` is 2, or 1 while it
+  is no router, what the `accept_ra_*` let it: a default route with
+  `ra_defrtr_metric`, the hop limit, the MTU of IPv6, the times of neighbours, on-link
+  prefixes and addresses. RTNLGRP_IPV6_IFINFO, _PREFIX and _ROUTE tell of them.
 - SLAAC stops at `net.ipv6.conf.<dev>.max_addresses` addresses
-  (16), refreshes the lifetimes of those it has without changing their state
-  (RFC 4862 §5.5.3 e), and adds a temporary address only when none in the
-  prefix is still preferred. A new address is tentative until its duplicate
+  (16) and refreshes the lifetimes of those it has
+  (RFC 4862 §5.5.3 e, `ra_honor_pio_life`). An address with
+  `IFA_F_MANAGETEMPADDR`, as each of those has, comes with a temporary one
+  (`ipv6::tempaddr`) while `use_tempaddr` is above 0, for `temp_valid_lft` and
+  `temp_prefered_lft` at most, and with the next one before that is deprecated. A new
+  address is tentative until its duplicate
   address detection ends (`addrs::dad_pass`, RFC 4862 §5.4):
-  `net.ipv6.conf.<dev>.dad_transmits` (1) probes from within a second on, a
-  second apart, with a nonce (RFC 7527), and a second for an answer. A tentative
-  address is neither a source nor local (`is_local_in`). Another node's
+  `net.ipv6.conf.<dev>.dad_transmits` (1) probes after a random part of
+  `router_solicitation_delay`, a RETRANS_TIME apart, with a nonce (RFC 7527) unless
+  `enhanced_dad` is off, and as long for an answer. A tentative
+  address is neither a source nor local (`is_local_in`), unless it is optimistic
+  (RFC 4429, `optimistic_dad`). Another node's
   probe or advertisement for an address with a lifetime removes it; another
-  random one replaces a temporary one while `use_tempaddr` is above 0, and
-  after the third taken one the device gives up temporary addresses
+  random one replaces a temporary one, and
+  after `regen_max_retry` taken ones the device gives up temporary addresses
   (`use_tempaddr` -1). An address configured by
   hand (`addrs::configure_in`) is checked in the same way once the link is
   ready; a duplicate without an end stays, unused, as
@@ -5369,8 +5396,10 @@ References (public-only, all IETF documents):
   there is none with `IFA_F_NOPREFIXROUTE`, or beside a route that somebody else
   installed for the prefix and interface.
   There is no detection with `IFA_F_NODAD`, on a device without neighbours, or
-  where `accept_dad` is below 1 for the device and for `all`; 2 is as 1. The
-  end of a detection, and an autoconfigured address that needs none, is
+  where `accept_dad` is below 1 for the device and for `all`; with 2 a duplicate of
+  the link-local address of the MAC disables IPv6 on the device. The
+  end of a detection, an autoconfigured address that needs none, and the deprecation
+  and the end of an address are
   announced to `RTNLGRP_IPV6_IFADDR`. Expired routes leave within 30 s
   (`ip6_rt_gc_interval`).
 - A device that is set down loses its IPv6 routes, neighbours, routers and
@@ -5382,13 +5411,23 @@ References (public-only, all IETF documents):
   link-local ones, and are tentative. When the device is up (`addrs::device_up`)
   the prefixes of these are on the link again, their duplicate address detection
   starts anew unless they came with `IFA_F_NODAD`, and a link-local address that
-  went is made again from the MAC where `addr_gen_mode` is 0. Once duplicate
-  address detection lets a link-local address into use, one Router Solicitation
-  asks for the routes and prefixes that went, where `accept_ra` is set. A request
+  went is made again as `addr_gen_mode` says. With `ndisc_notify` the link is told of
+  its addresses then, and when it has another MAC, which its neighbours are forgotten
+  with, as they are without carrier (`ndisc_evict_nocarrier`). A request
   that gives an address to a device that is down makes no route. The routes out of
   a device without carrier are shown with RTNH_F_LINKDOWN, and go unused only where
   `net.ipv6.conf.<dev>.ignore_routes_with_linkdown` is set; a write to that for all
   reaches every device (`addrconf_fixup_linkdown`).
+- `addrs::source_for(ns, dev, dst)` is `ipv6_dev_get_saddr`: of the addresses of all
+  devices, or of `dev` alone for a neighbour or a group, the first by the rules of
+  RFC 6724 §5 (`pick_source_in` looks at `dev` alone always). The labels are those of
+  the namespace's table (RTM_NEWADDRLABEL, `addrlabel_of`; 64 at most in one other than
+  the initial, then ENOBUFS), and `use_tempaddr` and `use_optimistic` those of the
+  device that has the address.
+- `ipv6::mib` counts the packets and messages of each device and namespace
+  (`IPSTATS_MIB_*`, `ICMP6_MIB_*`, `UDP_MIB_*`) while it is registered, and `mib::render` is
+  `/proc/net/snmp6` and `/proc/net/dev_snmp6/<dev>`. `ipv6::mcast::own_groups` is
+  what a device has joined by itself, for `/proc/net/igmp6`.
 - IPv6 address and route registries are keyed by immutable network-namespace
   ID internally. Source selection, local-address tests, route lookup,
   rtnetlink/proc snapshots, and final namespace teardown use the caller's
