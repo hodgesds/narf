@@ -164,7 +164,11 @@ jobs:
             --sources target/demo-sources --qemu target/demo-qemu --busybox target/demo-busybox \
             --work target/demo-work --output target/narf-demo
           find target/narf-demo -type f -size +8k -printf '%s %P\n' | sort -rn | head -50
-          tar --create --file target/narf-demo.tar --owner=0 --group=0 --directory target narf-demo
+          # The page comes last, so that unpacking an update never leaves it
+          # pointing at files that are not there yet.
+          (cd target && find narf-demo -type f ! -name index.html -print0 | sort -z &&
+            printf 'narf-demo/index.html\0') |
+            tar --create --file target/narf-demo.tar --owner=0 --group=0 --directory target --null --files-from=-
           cp packaging/qemu-wasm/release/narf.caddy packaging/qemu-wasm/release/check.py target/
           (cd target && sha256sum narf-demo.tar narf.caddy check.py | tee SHA256SUMS)
 

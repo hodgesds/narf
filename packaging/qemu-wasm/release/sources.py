@@ -86,6 +86,8 @@ def collect(output):
         pack(tree, output / "qemu-wasm.tar.xz")
 
         tree = checkout(work, "glib", *GLIB)
+        # An empty submodule directory, which would hide the wrap file.
+        (tree / "subprojects/gvdb").rmdir()
         run("meson", "subprojects", "download", "gvdb", "pcre2", cwd=tree)
         shutil.rmtree(tree / "subprojects/packagecache", ignore_errors=True)
         pack(tree, output / "glib-2.75.0.tar.xz")
