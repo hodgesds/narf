@@ -142,13 +142,13 @@ fn smoke_pelt_new_task_takes_after_its_queue() -> TestResult {
     if share >= spare || started(&queue, 335) != (share, share) {
         return TestResult::Fail("a task of less weight starts with less");
     }
-    queue.add(0, 3 * 1024);
+    queue.add(0, 0, 3 * 1024);
     let share = util * 1024 / (queue.load() + 1);
     if started(&queue, 1024) != (share, share) || share >= spare {
         return TestResult::Fail("what the queue uses is divided among all that want it");
     }
     queue.advance(500 * MS, Busy::Fair(1024));
-    queue.add(100, 0);
+    queue.add(100, 0, 0);
     if started(&queue, 1024) != (0, 0) {
         return TestResult::Fail("a CPU that is all used has nothing for a new task");
     }

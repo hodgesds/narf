@@ -42,9 +42,11 @@
 //! ([`crate::pelt`]), whose time runs slower on a CPU that gets less done. No
 //! performance counter of the PMU is used.
 //!
+//! Where there is an energy model as well, [`crate::energy`] places the tasks
+//! that wake up while no CPU is overutilized.
+//!
 //! Not here, as in a Linux without them: utilisation clamps
-//! (`CONFIG_UCLAMP_TASK`), and the energy model (`find_energy_efficient_cpu`),
-//! which no driver registers.
+//! (`CONFIG_UCLAMP_TASK`).
 
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
 
@@ -77,12 +79,17 @@ pub(crate) const fn capacity_greater(a: u64, b: u64) -> bool {
 
 /// Linux `scale_rt_capacity`: what is left of `max` for ordinary tasks when
 /// realtime and deadline tasks use `other` and interrupts `irq`.
-fn scale_rt_capacity(max: u64, other: u64, irq: u64) -> u64 {
+pub(crate) fn scale_rt_capacity(max: u64, other: u64, irq: u64) -> u64 {
     if irq >= max || other >= max {
         return 1;
     }
-    // `scale_irq_capacity`.
-    ((max - other) * (max - irq) / max).max(1)
+    scale_irq_capacity(max - other, irq, max).max(1)
+}
+
+/// Linux `scale_irq_capacity`: `util` of the time that interrupts leave, as part
+/// of all the time.
+pub(crate) fn scale_irq_capacity(util: u64, irq: u64, max: u64) -> u64 {
+    util * (max - irq) / max
 }
 
 /// Linux `capacity_of(cpu)` at cycle `now`. Linux keeps the value of the last
@@ -142,6 +149,7 @@ pub fn cpu_capacity(cpu: u32) -> u32 {
 /// Take new capacities into account (Linux `arch_rebuild_sched_domains`).
 pub fn rebuild_sched_domains() {
     crate::topology::current().rebuild_capacity_domains();
+    crate::energy::cpus_changed();
 }
 
 /// Which level of a CPU's domains is Linux's `sd_asym_cpucapacity`: the lowest
@@ -419,6 +427,18 @@ impl SchedTopology {
     /// Linux `sched_domain_span(per_cpu(sd_asym_cpucapacity, cpu))`.
     pub(crate) fn capacity_span(&self, cpu: usize) -> CpuMask {
         self.level_span(cpu, self.capacity_level(cpu))
+    }
+
+    /// The lowest domain of `cpu` from `sd_asym_cpucapacity` on that has `other`
+    /// too, which is where Linux `find_energy_efficient_cpu` looks for a CPU.
+    pub(crate) fn capacity_span_with(&self, cpu: usize, other: usize) -> CpuMask {
+        let lowest = self.capacity_level(cpu);
+        let levels = [LEVEL_LLC, LEVEL_NODE].into_iter();
+        levels
+            .filter(|&level| level <= lowest)
+            .map(|level| self.level_span(cpu, level))
+            .find(|span| span.contains(other))
+            .unwrap_or_else(|| self.level_span(cpu, LEVEL_ALL))
     }
 
     /// Whether the CPUs of `span` have unequal capacities, as those of a domain

@@ -331,6 +331,7 @@ pub(crate) fn register_current_cpu(llc: Option<u64>) {
         }
     }
     TOPOLOGY.rebuild_capacity_domains();
+    crate::energy::cpus_changed();
 }
 
 /// Record one identity and link the CPUs that share it. Concurrent

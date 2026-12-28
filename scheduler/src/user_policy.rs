@@ -559,6 +559,8 @@ fn publish_with_control(
         );
         cell.dl_capacity
             .store(config.deadline.needed_capacity(), Ordering::Release);
+        cell.dl_bandwidth
+            .store(config.deadline.bandwidth(), Ordering::Release);
         cell.direct_eligible.store(false, Ordering::Release);
     }
     GENERATION.fetch_add(1, Ordering::Release);
@@ -649,6 +651,8 @@ pub(crate) fn bind(user: &UserSlot, cell: &crate::WakeRef) {
     );
     cell.dl_capacity
         .store(desired.config.deadline.needed_capacity(), Ordering::Release);
+    cell.dl_bandwidth
+        .store(desired.config.deadline.bandwidth(), Ordering::Release);
     *user.control.cell.lock() = cell.downgrade();
     // Given at fork, or since: `UserControl::set_core_cookie` holds this lock
     // while it looks for the cell.
