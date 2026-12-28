@@ -248,13 +248,20 @@ fn smoke_swap_shared_pass_takes_unused_pages() -> TestResult {
             spaces: [&parent, &child]
                 .map(|space| (space.root.as_u64(), space.mmget_not_zero()))
                 .into(),
-            done: Vec::new(),
+            ..SharedSwapOut::new()
         };
         let mut first = pass();
         let taken = first.swap_out_of(&parent, 1, AnonScan::ALL);
         // The child's turn in the same pass: what is left was looked at.
         let again = first.swap_out_of(&child, 3, AnonScan::ALL);
         drop(first);
+        // One that has asked all that it may takes nothing.
+        let mut over = SharedSwapOut {
+            asked: super::ASK,
+            ..pass()
+        };
+        let beyond = over.swap_out_of(&child, 3, AnonScan::ALL);
+        drop(over);
         let mut second = pass();
         let rest = second.swap_out_of(&child, 3, AnonScan::ALL);
         drop(second);
@@ -263,6 +270,7 @@ fn smoke_swap_shared_pass_takes_unused_pages() -> TestResult {
         child.scheduler_detach_user_task();
         check(taken == 1, "not the one page that was asked for")?;
         check(again == 0, "looked twice at a page in one pass")?;
+        check(beyond == 0, "a pass has no end")?;
         check(rest == 2, "an unused page stayed")?;
         for (index, byte) in [(0, 0x65), (1, 0x66), (2, 0x67)] {
             check(reads(&parent, page(BASE, index), byte), "the parent's")?;

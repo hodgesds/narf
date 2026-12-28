@@ -20,11 +20,12 @@
 #[path = "swap_shared_tests.rs"]
 mod tests;
 
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use super::{vma_lock, AddressSpace, MmUser, SwapPageState};
 use crate::frame::cow;
-use crate::reclaim::AnonScan;
+use crate::reclaim::{AnonScan, ReclaimFlags};
 use crate::rmap::Owner;
 use crate::swap::{SwapError, SwapVictim};
 use crate::vmstat::ReclaimTally;
@@ -179,10 +180,18 @@ impl AddressSpace {
 pub struct SharedSwapOut {
     /// The owners met so far, by page-table root, each kept from exiting. `None`
     /// is one that is gone or about to be.
-    spaces: Vec<(u64, Option<MmUser>)>,
+    spaces: BTreeMap<u64, Option<MmUser>>,
     /// Roots whose pages this pass has been through.
-    done: Vec<u64>,
+    done: BTreeSet<u64>,
+    /// How many mappings of shared pages this pass has asked.
+    asked: usize,
 }
+
+/// Mappings that a pass asks at most: a page can have as many as there are processes, and
+/// all of them are asked before it goes. The next pass goes on where this one stopped.
+const ASK: usize = 1 << 18;
+/// The same for a task that reclaims itself, which leaves the rest to kswapd.
+const ASK_DIRECT: usize = 1 << 15;
 
 impl SharedSwapOut {
     /// For one pass.
@@ -190,22 +199,33 @@ impl SharedSwapOut {
         Self::default()
     }
 
+    /// Whether the pass has asked as many mappings as one for `scan` may. The last try
+    /// before the OOM killer asks them all.
+    fn has_asked_enough(&self, scan: &AnonScan) -> bool {
+        let most = if scan.by.contains(ReclaimFlags::DIRECT) {
+            ASK_DIRECT
+        } else {
+            ASK
+        };
+        !scan.used && self.asked >= most
+    }
+
     /// Swap out up to `wanted` pages of `space` that others share too, of those
     /// that `scan` takes. Returns how many frames that freed.
     ///
-    /// It goes through all of them once if need be, starting where the last pass
-    /// stopped. A page that belongs to an address space which this pass has been
-    /// through already is passed over: it was found in use just now.
+    /// It goes through all of them once if need be, as far as the pass may, starting
+    /// where the last one stopped. A page that belongs to an address space which this
+    /// pass has been through already is passed over: it was found in use just now.
     pub fn swap_out_of(&mut self, space: &AddressSpace, wanted: usize, scan: AnonScan) -> usize {
         let mut tally = scan.tally();
         let mut found = [PhysAddr::new(0); TAKE];
         let start = space.regions.lock().shared_reclaim_cursor.get();
         let (mut from, mut end) = (start, u64::MAX);
         let mut freed = 0;
-        while freed < wanted && crate::swap::has_free_slots() {
+        while freed < wanted && !self.has_asked_enough(&scan) && crate::swap::has_free_slots() {
             let (count, next) = space.shared_pages_from(from, end, &scan, &mut found);
             for &phys in &found[..count] {
-                if freed == wanted {
+                if freed == wanted || self.has_asked_enough(&scan) {
                     break;
                 }
                 freed += usize::from(self.swap_out_page(phys, &scan, &mut tally));
@@ -217,7 +237,7 @@ impl SharedSwapOut {
             }
         }
         space.regions.lock().shared_reclaim_cursor.set(from);
-        self.done.push(space.root.as_u64());
+        self.done.insert(space.root.as_u64());
         freed
     }
 
@@ -227,7 +247,7 @@ impl SharedSwapOut {
         let mut tally = scan.tally();
         let mut freed = 0;
         for &phys in found {
-            if freed == wanted || !crate::swap::has_free_slots() {
+            if freed == wanted || self.has_asked_enough(&scan) || !crate::swap::has_free_slots() {
                 break;
             }
             freed += usize::from(self.swap_out_page(PhysAddr::new(phys), &scan, &mut tally));
@@ -242,6 +262,11 @@ impl SharedSwapOut {
         if cow::is_pinned(phys) || !scan.covers(phys) || !scope.takes(phys) {
             return false;
         }
+        self.asked += crate::rmap::owner_count(phys);
+        // One that KSM merged would stay, for its tree has a reference too.
+        if crate::ksm::is_merged(phys) {
+            return false;
+        }
         let done = &self.done;
         if crate::rmap::any_owner(phys, |owner| done.contains(&owner.root.as_u64())) {
             return false;
@@ -251,31 +276,25 @@ impl SharedSwapOut {
         if owners.len() < 2 {
             return false;
         }
-        let mut at = Vec::with_capacity(owners.len());
         for owner in &owners {
-            at.push((self.index_of(owner.root), owner.va));
+            self.keep(owner.root);
         }
-        let mut pages: Vec<(&AddressSpace, VirtAddr)> = Vec::with_capacity(at.len());
-        for (index, va) in at {
-            let Some(user) = &self.spaces[index].1 else {
+        let mut pages: Vec<(&AddressSpace, VirtAddr)> = Vec::with_capacity(owners.len());
+        for owner in &owners {
+            let Some(Some(user)) = self.spaces.get(&owner.root.as_u64()) else {
                 return false;
             };
             let space: &AddressSpace = user;
-            pages.push((space, va));
+            pages.push((space, owner.va));
         }
         swap_out_of_all(&pages, phys, scan, tally) == Ok(true)
     }
 
-    /// Where in `spaces` the address space with the page tables at `root` is.
-    fn index_of(&mut self, root: PhysAddr) -> usize {
-        let key = root.as_u64();
-        if let Some(index) = self.spaces.iter().position(|(root, _)| *root == key) {
-            return index;
-        }
-        let space =
-            crate::migrate::resolve_address_space(root).and_then(|space| space.mmget_not_zero());
-        self.spaces.push((key, space));
-        self.spaces.len() - 1
+    /// Have the address space with the page tables at `root` in `spaces`.
+    fn keep(&mut self, root: PhysAddr) {
+        self.spaces.entry(root.as_u64()).or_insert_with(|| {
+            crate::migrate::resolve_address_space(root).and_then(|space| space.mmget_not_zero())
+        });
     }
 }
 
@@ -308,7 +327,7 @@ fn swap_out_of_all(
     }
     let mut kept = alloc::vec![true; pages.len()];
     // With all of them marked the count is settled. More references than that
-    // are somebody's who is not in the reverse map, as KSM's to its pages.
+    // are somebody's who is not in the reverse map, as a pipe's to a page.
     let result = if marked == pages.len()
         && cow::count(phys) as usize == pages.len()
         && !cow::is_pinned(phys)
