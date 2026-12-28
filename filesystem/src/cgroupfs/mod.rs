@@ -2057,10 +2057,16 @@ fn forget_process(pid: u64) {
     TASK_NS_ROOT.lock().remove(&pid);
 }
 
-/// The states that count a process which has exited, by its id, until it is reaped.
-static ZOMBIES: IrqSafeSpinLock<TcbMap<u64, Counting>> = IrqSafeSpinLock::new(TcbMap::new());
+/// What a process that has exited keeps until it is reaped (Linux keeps its `css_set`
+/// until `cgroup_task_free`), by its id. Nothing is kept for one of the root cgroup.
+static ZOMBIES: IrqSafeSpinLock<TcbMap<u64, Zombie>> = IrqSafeSpinLock::new(TcbMap::new());
 
-type Counting = TcbVec<Arc<dyn ControllerState>>;
+struct Zombie {
+    /// Where it was, which `/proc/<pid>/cgroup` shows on.
+    cgroup: Arc<Cgroup>,
+    /// The states that count it still ([`ControllerState::counts_zombies`]).
+    counting: TcbVec<Arc<dyn ControllerState>>,
+}
 
 /// Linux `cgroup_task_release`, from `release_task`: the process that had the id `id` was
 /// reaped, or nobody waits for it, and nothing has the id any more. Does nothing for the
@@ -2073,19 +2079,19 @@ pub fn task_released(id: u64) {
 
 /// [`task_released`], once the task has left its cgroup.
 fn release(id: u64) {
-    // Most are in no cgroup that counts them.
-    let states = { ZOMBIES.lock().remove(&id) };
-    if let Some(states) = states {
-        for state in states.iter() {
+    // Dropped with the lock free.
+    let zombie = { ZOMBIES.lock().remove(&id) };
+    if let Some(zombie) = zombie {
+        for state in zombie.counting.iter() {
             state.on_release(id);
         }
     }
 }
 
-/// [`detach_chain`] for the process `pid`, which exited: what counts it on goes to
-/// [`ZOMBIES`].
+/// [`detach_chain`] for the process `pid`, which exited, but for what it keeps until it is
+/// reaped ([`ZOMBIES`]).
 fn exit_chain(cg: &Arc<Cgroup>, pid: u64) {
-    let mut counting = Counting::new();
+    let mut counting = TcbVec::new();
     for node in charge_chain(cg) {
         for (_, state) in snapshot_ctrl_states(&node) {
             // What the root counts shows nowhere (`pids_uncharge` leaves it out).
@@ -2096,8 +2102,12 @@ fn exit_chain(cg: &Arc<Cgroup>, pid: u64) {
             }
         }
     }
-    if !counting.is_empty() {
-        let before = { ZOMBIES.lock().insert(pid, counting) };
+    if !cg.is_root() {
+        let zombie = Zombie {
+            cgroup: cg.clone(),
+            counting,
+        };
+        let before = { ZOMBIES.lock().insert(pid, zombie) };
         drop(before);
     }
 }
@@ -2360,13 +2370,19 @@ fn cgroup_path_relative(cg: &Arc<Cgroup>, nsroot: &Arc<Cgroup>) -> String {
 /// namespace made a namespaced service (ProtectControlGroups= → CLONE_NEWCGROUP)
 /// read back as `0::/` to PID 1, so the match failed and every such
 /// `Type=notify` service timed out.
+///
+/// A process that has exited keeps the path of the cgroup it was in until it is reaped,
+/// with ` (deleted)` once that one was removed (`proc_cgroup_show`).
 pub fn proc_pid_cgroup(pid: u64, reader_pid: u64) -> Vec<u8> {
-    let cg = cgroup_of(pid);
+    // One lock at a time.
+    let zombie = || ZOMBIES.lock().get(&pid).map(|zombie| zombie.cgroup.clone());
+    let cg = task_cgroup(pid).or_else(zombie).unwrap_or_else(root);
     let path = match TASK_NS_ROOT.lock().get(&reader_pid).cloned() {
         Some(namespace) => cgroup_path_relative(&cg, &namespace.root),
         None => cgroup_path(&cg),
     };
-    format!("0::{path}\n").into_bytes()
+    let deleted = if cg.is_online() { "" } else { " (deleted)" };
+    format!("0::{path}{deleted}\n").into_bytes()
 }
 
 /// `/proc/cgroups` content. v2 has a single unified hierarchy; emit the

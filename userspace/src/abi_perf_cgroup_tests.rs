@@ -99,6 +99,7 @@ fn enable(fd: i64) -> Result<(), &'static str> {
 fn with_cgroups(body: impl FnOnce(i64) -> Result<(), &'static str>) -> TestResult {
     with_setup(|| {
         narf_filesystem::cgroupfs::task_exited(FAKE_TASK);
+        narf_filesystem::cgroupfs::task_released(FAKE_TASK);
         let _ = call_rmdir(CHILD.as_ptr() as u64);
         let _ = call_rmdir(PARENT.as_ptr() as u64);
         if call_mkdir(PARENT.as_ptr() as u64, 0o755) != Some(0)
@@ -109,6 +110,7 @@ fn with_cgroups(body: impl FnOnce(i64) -> Result<(), &'static str>) -> TestResul
         let cg = open_path(PARENT)?;
         let outcome = body(cg);
         narf_filesystem::cgroupfs::task_exited(FAKE_TASK);
+        narf_filesystem::cgroupfs::task_released(FAKE_TASK);
         close(cg);
         let _ = call_rmdir(CHILD.as_ptr() as u64);
         let _ = call_rmdir(PARENT.as_ptr() as u64);
@@ -245,6 +247,7 @@ fn smoke_perf_cgroup_event_counts_members() -> TestResult {
             }
             // Out again.
             narf_filesystem::cgroupfs::task_exited(FAKE_TASK);
+            narf_filesystem::cgroupfs::task_released(FAKE_TASK);
             drive();
             if read_count(fd)? != 2 {
                 return Err("a task that left the cgroup was still counted");
@@ -614,6 +617,7 @@ fn smoke_perf_event_memory_is_charged_to_its_opener() -> TestResult {
         })();
         narf_scheduler::install_memory_pid_provider();
         narf_filesystem::cgroupfs::task_exited(FAKE_TASK);
+        narf_filesystem::cgroupfs::task_released(FAKE_TASK);
         let _ = write_file(CONTROL, b"-memory");
         outcome
     });

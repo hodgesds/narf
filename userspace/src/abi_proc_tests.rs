@@ -4100,6 +4100,65 @@ fn smoke_abi_proc_pids_max_refuses_fork() -> TestResult {
 #[cfg(all(feature = "cgroup", target_arch = "x86_64"))]
 kernel_test_in!("syscall_abi/pids_max", smoke_abi_proc_pids_max_refuses_fork);
 
+/// A process that nobody waits for gives its pid back while it exits. It has left its
+/// cgroup by then, so `pids.current` does not count it any more.
+#[cfg(all(feature = "cgroup", target_arch = "x86_64"))]
+fn smoke_abi_proc_pids_current_after_an_orphan_exited() -> TestResult {
+    use crate::user_task::{__test_restore_exit_observers, __test_take_exit_observers};
+
+    const ROOT_CONTROL: &[u8] = b"/sys/fs/cgroup/cgroup.subtree_control\0";
+    const DIR: &[u8] = b"/sys/fs/cgroup/t_pids_orphan\0";
+    const CURRENT: &[u8] = b"/sys/fs/cgroup/t_pids_orphan/pids.current\0";
+    const TASK: u64 = 71_901;
+    let mut built_in = true;
+    let result = with_setup(|| {
+        if cgroup_file_write(ROOT_CONTROL, b"+pids") < 0 {
+            built_in = false;
+            return Ok(());
+        }
+        let _ = call_rmdir(DIR.as_ptr() as u64);
+        // What boot registers, whichever tests ran before.
+        let saved = __test_take_exit_observers();
+        crate::handlers::wait_init();
+        let (_, observers) = __test_take_exit_observers();
+        __test_restore_exit_observers(saved);
+        let pid = crate::alloc_pid().raw();
+        let current = || cgroup_file_read(CURRENT);
+        let outcome = (|| {
+            if call_mkdir(DIR.as_ptr() as u64, 0o755) != Some(0) {
+                return Err("mkdir of the pids test cgroup failed");
+            }
+            narf_filesystem::cgroupfs::attach_by_path("/t_pids_orphan", pid)
+                .map_err(|_| "attaching a process to the pids cgroup failed")?;
+            if current().trim() != "1" {
+                return Err("pids.current does not count a process");
+            }
+            for observer in observers {
+                observer(pid, TASK);
+            }
+            if current().trim() != "0" {
+                return Err("pids.current counts a process that gave its pid back");
+            }
+            Ok(())
+        })();
+        narf_filesystem::cgroupfs::task_exited(pid);
+        narf_filesystem::cgroupfs::task_released(pid);
+        let _ = call_rmdir(DIR.as_ptr() as u64);
+        let _ = cgroup_file_write(ROOT_CONTROL, b"-pids");
+        outcome
+    });
+    if built_in {
+        result
+    } else {
+        TestResult::Skip("the pids controller is not built in")
+    }
+}
+#[cfg(all(feature = "cgroup", target_arch = "x86_64"))]
+kernel_test_in!(
+    "syscall_abi/pids_max",
+    smoke_abi_proc_pids_current_after_an_orphan_exited
+);
+
 /// `cgroup_enter_frozen` and `cgroup_leave_frozen` from the side of the thread: its cgroup
 /// is frozen from when it sleeps, whatever for, until it goes on, and a thread that wakes
 /// up in a cgroup that is to be frozen counts on.

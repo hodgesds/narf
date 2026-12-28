@@ -596,7 +596,7 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_proc_pid_format);
 // service's sd_notify(READY=1) datagram back to its unit. A path naming a
 // non-existent cgroup must be rejected so the caller falls back to inheritance.
 fn smoke_cgroup_attach_by_path_nested_roundtrip() -> TestResult {
-    use crate::cgroupfs::{attach_by_path, proc_pid_cgroup, task_exited};
+    use crate::cgroupfs::{attach_by_path, proc_pid_cgroup};
     let root = root_dir();
     let slice = match poll_once(root.mkdir("t_cia_slice")) {
         Some(Ok(d)) => d,
@@ -637,7 +637,7 @@ kernel_test_in!(
 // relativization on the TARGET's namespace made a namespaced service read back
 // as 0::/ to PID 1, so every ProtectControlGroups= Type=notify service timed out.
 fn smoke_cgroup_proc_pid_relative_to_reader_ns() -> TestResult {
-    use crate::cgroupfs::{attach_by_path, proc_pid_cgroup, task_exited, unshare_cgroup_ns};
+    use crate::cgroupfs::{attach_by_path, proc_pid_cgroup, unshare_cgroup_ns};
     let root = root_dir();
     let slice = match poll_once(root.mkdir("t_rns_slice")) {
         Some(Ok(d)) => d,

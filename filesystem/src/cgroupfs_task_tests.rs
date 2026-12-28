@@ -11,10 +11,10 @@ use alloc::sync::Arc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
-use super::{attach_pid, poll_once, read_attr, root_dir, write_attr};
+use super::{attach_pid, poll_once, read_attr, root_dir, task_exited, write_attr};
 use crate::cgroupfs::{
     __test_swap_freeze_hook, enter_frozen, fork_thread_inherit, leader_exited, leave_frozen,
-    task_exited, thread_exited,
+    thread_exited,
 };
 use crate::{DirOps, POLL_PRI};
 
@@ -291,7 +291,7 @@ fn smoke_cgroup_pids_counts_until_the_process_is_reaped() -> TestResult {
             for pid in [PID, LATER] {
                 attach_pid(&child, pid).map_err(|()| "attaching a pid failed")?;
             }
-            task_exited(PID);
+            crate::cgroupfs::task_exited(PID);
             if !counts(&child, "2") || !counts(cg, "2") {
                 return Err("a process that is not reaped does not count any more");
             }
@@ -474,4 +474,40 @@ fn smoke_cgroup_lists_a_process_without_its_main_thread() -> TestResult {
 kernel_test_in!(
     "filesystem/cgroupfs",
     smoke_cgroup_lists_a_process_without_its_main_thread
+);
+
+/// `proc_cgroup_show`: a process that has exited keeps the path of its cgroup until it is
+/// reaped, also when the cgroup is removed before that.
+fn smoke_cgroup_of_a_process_that_is_not_reaped() -> TestResult {
+    use crate::cgroupfs::{proc_pid_cgroup, task_released};
+
+    const PID: u64 = 4_100_000_161;
+    let shown = |want: &str| proc_pid_cgroup(PID, 0) == want.as_bytes();
+    with_cgroup(
+        "t_not_reaped",
+        |cg| {
+            let child = mkdir(cg, "child")?;
+            attach_pid(&child, PID).map_err(|()| "attaching the pid failed")?;
+            crate::cgroupfs::task_exited(PID);
+            if !shown("0::/t_not_reaped/child\n") {
+                return Err("a process lost the path of its cgroup when it exited");
+            }
+            if !matches!(poll_once(cg.rmdir("child")), Some(Ok(()))) {
+                return Err("a process that has exited kept its cgroup from being removed");
+            }
+            if !shown("0::/t_not_reaped/child (deleted)\n") {
+                return Err("the path does not say that the cgroup was removed");
+            }
+            task_released(PID);
+            if !shown("0::/\n") {
+                return Err("a process that was reaped has a cgroup");
+            }
+            Ok(())
+        },
+        || task_exited(PID),
+    )
+}
+kernel_test_in!(
+    "filesystem/cgroupfs",
+    smoke_cgroup_of_a_process_that_is_not_reaped
 );

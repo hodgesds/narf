@@ -2271,7 +2271,10 @@ call fails with `EOPNOTSUPP`. It returns the child's `Fork` (below), or
 the kernel's own moves and ask no permission. `thread_exited(tid)`
 removes per-thread membership and controller charges. `task_exited(pid)` does so for a
 process, but the levels that had it in `pids.current` count it until
-`task_released(pid)`, when it was reaped and its pid goes back (`pids_release`).
+`task_released(pid)`, when it was reaped and its pid goes back (`pids_release`). It
+leaves its cgroup before its parent can reap it or its pid goes back, and until it is
+reaped `/proc/<pid>/cgroup` shows where it was, with ` (deleted)` once that cgroup is
+removed (`proc_cgroup_show`).
 `thread_becomes_leader(tid, pid)` puts a process where the thread is that runs
 its new program (`de_thread`). Automatic threaded-subtree type propagation is not
 yet provided.
