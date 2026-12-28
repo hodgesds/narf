@@ -1751,6 +1751,18 @@ lists that are walked with interrupts off (§3.6e). The settings of a device
 below `net.ipv4.conf` and `net.ipv6.conf` go with it, and start afresh when it
 moves to another namespace or returns to the initial one.
 
+The settings of IPv4 on a device are `narf_lib::sysctl::ipv4_conf`'s, by the numbers of
+IPV4_DEVCONF_*; those that the stack obeys have a file below `net.ipv4.conf`. A write to
+`conf.default` reaches the devices too whose value nobody has set, until they have an
+address (`devinet_copy_dflt_conf`, `ipv4_devconf_setall`). IFLA_AF_SPEC of a link message
+has all 33 in the nest of AF_INET, before that of AF_INET6, and a link request sets them
+after everything in the attribute has been checked (`netlink_route::af_spec`).
+RTM_GETNETCONF for AF_INET (`netlink_route::netconf4`) answers for a device, `all` or
+`default`, and `RTNLGRP_IPV4_NETCONF` hears of `forwarding`, `rp_filter`, `proxy_arp` and
+`ignore_routes_with_linkdown` when a file changes them, and of a device that comes, gets
+another name or goes; a dump for no family has IPv4 and then IPv6. A device whose MTU is
+below 68 has no IPv4: its addresses and settings go.
+
 Every device of a link kind goes with its network namespace, through its kind's
 `dellink` (`default_device_exit_batch`), so a `veth` pair goes with the namespace
 of either end, and a `vxlan` device goes with the one that it sends in. The other

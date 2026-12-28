@@ -154,6 +154,7 @@ pub(crate) fn iface_add_peer(
     let dev = crate::iface::lookup(iface_name);
     let ns = dev.as_ref().map_or(0, |dev| dev.net_ns_id);
     let address = IfaceAddr { addr, prefix_len };
+    narf_lib::sysctl::ipv4_conf::settle(ns, iface_name);
     let mut g = IFACE_ADDRS.lock();
     changed(ns, Counted::Ipv4);
     let addrs = g.entry(String::from(iface_name)).or_default();
@@ -209,6 +210,7 @@ pub(crate) fn replace_primary(
     address: IfaceAddr,
     memory: ObjMemory,
 ) {
+    narf_lib::sysctl::ipv4_conf::settle(ns, name);
     let mut g = IFACE_ADDRS.lock();
     changed(ns, Counted::Ipv4);
     let addrs = g.entry(String::from(name)).or_default();

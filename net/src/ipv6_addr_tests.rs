@@ -28,7 +28,7 @@ fn discard(_: &[u8], _: crate::TxMeta) -> Result<(), ()> {
 
 /// Run `body` with the network namespace `net_ns_id`, which has the devices `names`, and
 /// their numbers.
-fn with_devices<const N: usize>(
+pub(crate) fn with_devices<const N: usize>(
     net_ns_id: u64,
     names: [&str; N],
     body: impl FnOnce(u64, [u32; N]) -> Outcome,
@@ -51,7 +51,7 @@ fn with_devices<const N: usize>(
 }
 
 /// Append the attribute `kind`.
-fn put(body: &mut Vec<u8>, kind: u16, payload: &[u8]) {
+pub(crate) fn put(body: &mut Vec<u8>, kind: u16, payload: &[u8]) {
     body.extend_from_slice(&((4 + payload.len()) as u16).to_ne_bytes());
     body.extend_from_slice(&kind.to_ne_bytes());
     body.extend_from_slice(payload);
@@ -60,7 +60,7 @@ fn put(body: &mut Vec<u8>, kind: u16, payload: &[u8]) {
 
 /// The replies to a request of somebody who has CAP_NET_ADMIN over the namespace, on a
 /// socket with `NETLINK_GET_STRICT_CHK` where `strict`.
-fn ask(net: u64, msg_type: u16, flags: u16, strict: bool, body: &[u8]) -> Vec<Vec<u8>> {
+pub(crate) fn ask(net: u64, msg_type: u16, flags: u16, strict: bool, body: &[u8]) -> Vec<Vec<u8>> {
     let mut request = Vec::new();
     request.extend_from_slice(&((16 + body.len()) as u32).to_ne_bytes());
     request.extend_from_slice(&msg_type.to_ne_bytes());
@@ -77,13 +77,13 @@ fn ask(net: u64, msg_type: u16, flags: u16, strict: bool, body: &[u8]) -> Vec<Ve
 }
 
 /// The errno of a request that asks for an acknowledgement, 0 for success.
-fn change(net: u64, msg_type: u16, flags: u16, body: &[u8]) -> i32 {
+pub(crate) fn change(net: u64, msg_type: u16, flags: u16, body: &[u8]) -> i32 {
     let replies = ask(net, msg_type, flags | rt::NLM_F_ACK, false, body);
     replies.first().map_or(i32::MIN, |reply| error_of(reply))
 }
 
 /// The errno that a reply says, 0 for an acknowledgement and for an answer.
-fn error_of(reply: &[u8]) -> i32 {
+pub(crate) fn error_of(reply: &[u8]) -> i32 {
     if reply.get(4..6) != Some(&rt::NLMSG_ERROR.to_ne_bytes()[..]) {
         return 0;
     }
@@ -92,7 +92,7 @@ fn error_of(reply: &[u8]) -> i32 {
 }
 
 /// The payload of attribute `kind` behind the `head` bytes of the family's header.
-fn attr(message: &[u8], head: usize, kind: u16) -> Option<&[u8]> {
+pub(crate) fn attr(message: &[u8], head: usize, kind: u16) -> Option<&[u8]> {
     let mut rest = message.get(rt::NLMSG_HDRLEN + head..)?;
     loop {
         let len = usize::from(u16::from_ne_bytes([*rest.first()?, *rest.get(1)?]));
@@ -105,7 +105,7 @@ fn attr(message: &[u8], head: usize, kind: u16) -> Option<&[u8]> {
     }
 }
 
-fn word(message: &[u8], head: usize, kind: u16) -> Option<u32> {
+pub(crate) fn word(message: &[u8], head: usize, kind: u16) -> Option<u32> {
     let raw = attr(message, head, kind)?;
     Some(u32::from_ne_bytes(*raw.first_chunk::<4>()?))
 }
@@ -116,10 +116,10 @@ fn address(text: &str) -> [u8; 16] {
 }
 
 const EEXIST: i32 = 17;
-const EINVAL: i32 = 22;
+pub(crate) const EINVAL: i32 = 22;
 const ESRCH: i32 = 3;
-const ENODEV: i32 = 19;
-const EOPNOTSUPP: i32 = 95;
+pub(crate) const ENODEV: i32 = 19;
+pub(crate) const EOPNOTSUPP: i32 = 95;
 const EADDRNOTAVAIL: i32 = 99;
 
 const SECOND_NS: u64 = 1_000_000_000;
@@ -132,7 +132,7 @@ fn hear(net_ns_id: u64, _groups: u32, message: &[u8]) {
 }
 
 /// What the listeners of the namespace are told while `body` runs.
-fn told(net: u64, body: impl FnOnce()) -> Vec<Vec<u8>> {
+pub(crate) fn told(net: u64, body: impl FnOnce()) -> Vec<Vec<u8>> {
     TOLD.lock().clear();
     let prior = rt::install_event_sink(hear);
     body();
@@ -148,7 +148,7 @@ fn told(net: u64, body: impl FnOnce()) -> Vec<Vec<u8>> {
 }
 
 /// `nlmsg_type`.
-fn kind_of(message: &[u8]) -> u16 {
+pub(crate) fn kind_of(message: &[u8]) -> u16 {
     u16::from_ne_bytes([message[4], message[5]])
 }
 

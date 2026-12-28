@@ -471,7 +471,7 @@ fn build_newlink(link: &LinkInfo, seq: u32, pid: u32, net_admin: bool) -> Vec<u8
     let info = link_ops::fill_link(&link.name, link.ifindex, link.nets, net_admin);
     body.extend_from_slice(&info);
     push_rtattr(&mut body, IFLA_XDP, &rtnl_xdp_fill(&link.name));
-    let af_spec = inet6_link::fill_link_af(link);
+    let af_spec = af_spec::fill(link);
     if !af_spec.is_empty() {
         push_rtattr(&mut body, IFLA_AF_SPEC, &af_spec);
     }
@@ -1575,14 +1575,6 @@ fn build_get_in(
             let reply = stats::get(net_ns_id, req, seq, strict);
             out.push(reply.unwrap_or_else(|errno| build_error(errno, seq, pid, req)));
         }
-        netconf::RTM_GETNETCONF => {
-            // LINUX-GAP: `inet_netconf_get_devconf` is not there.
-            let reply = match req.get(NLMSG_HDRLEN).copied() {
-                Some(AF_INET6) => netconf::get(net_ns_id, req, strict, seq),
-                _ => Err(EOPNOTSUPP),
-            };
-            out.push(reply.unwrap_or_else(|errno| build_error(errno, seq, pid, req)));
-        }
         // LINUX-GAP: other RTM_GET* doits (neigh_get, tc_get_qdisc,
         // rtm_get_nexthop, ...) are not implemented; a request
         // without NLM_F_DUMP is answered with the (non-strict) dump.
@@ -1612,6 +1604,9 @@ fn get_one(
         (RTM_GETADDRLABEL, _) => Err(EOPNOTSUPP),
         (RTM_GETADDR, AF_INET6) => addr6::get(net_ns_id, req, strict, nets, hdr.seq, msg),
         (RTM_GETADDR, _) => Err(EOPNOTSUPP),
+        (netconf::RTM_GETNETCONF, AF_INET) => netconf4::get(net_ns_id, req, strict, hdr.seq, msg),
+        (netconf::RTM_GETNETCONF, AF_INET6) => netconf::get(net_ns_id, req, strict, hdr.seq, msg),
+        (netconf::RTM_GETNETCONF, _) => Err(EOPNOTSUPP),
         _ => return None,
     })
 }
@@ -2811,6 +2806,9 @@ fn rtnl_newlink_create(
     if !authority.net_admin {
         return Err(EPERM);
     }
+    // `rtnl_create_link`.
+    let af_spec = find_attr(request, 16, IFLA_AF_SPEC).unwrap_or(&[]);
+    af_spec::validate(req.dev_net(), None, af_spec)?;
     let _ = link_ops::take_extack();
     let name = (ops.newlink)(req, data).inspect_err(|_| {
         *msg = link_ops::take_extack();
@@ -3322,16 +3320,11 @@ fn apply_mutation(
             // implies that a name change has been requested."
             let rename = ifname.filter(|_| req.ifindex > 0);
             // `validate_linkmsg`.
-            let af_spec = find_attr(request, 16, IFLA_AF_SPEC);
-            let inet6 = af_spec.and_then(inet6_link::of_link);
-            let inet6 = inet6
-                .map(|raw| inet6_link::validate(authority.net_ns_id, &iface_name, raw))
-                .transpose()?;
+            let af_spec = find_attr(request, 16, IFLA_AF_SPEC).unwrap_or(&[]);
+            af_spec::validate(authority.net_ns_id, Some(&iface_name), af_spec)?;
             if let Some(net_ns_id) = authority.own_loopback(&iface_name)? {
                 change_own_loopback_link(request, net_ns_id, authority, rename)?;
-                if let Some(inet6) = inet6 {
-                    inet6_link::set_link_af(net_ns_id, "lo", inet6, msg)?;
-                }
+                af_spec::set(net_ns_id, "lo", af_spec, msg)?;
                 events.extend(link_message(net_ns_id, "lo", RTM_NEWLINK));
                 return Ok(());
             }
@@ -3411,9 +3404,7 @@ fn apply_mutation(
                 crate::iface::change_tx_queue_len(admin.iface_name(), u32::from_ne_bytes(len))?;
             }
             set_group(request, admin.iface_name())?;
-            if let Some(inet6) = inet6 {
-                inet6_link::set_link_af(device_ns, admin.iface_name(), inet6, msg)?;
-            }
+            af_spec::set(device_ns, admin.iface_name(), af_spec, msg)?;
             if let Some(xdp) = find_attr(request, 16, IFLA_XDP) {
                 setlink_xdp(admin.iface_name(), xdp)?;
             }
@@ -4637,6 +4628,8 @@ fn request_notification(net_ns_id: u64, request: &[u8], hdr: &NlMsgHdr) -> Optio
 mod addr6;
 #[path = "netlink_route/addrlabel.rs"]
 pub(crate) mod addrlabel;
+#[path = "netlink_route/af_spec.rs"]
+mod af_spec;
 #[path = "netlink_route/bridge.rs"]
 pub(crate) mod bridge;
 #[path = "netlink_route/devices.rs"]
@@ -4653,6 +4646,8 @@ mod multipath;
 pub(crate) mod nduseropt;
 #[path = "netlink_route/netconf.rs"]
 pub mod netconf;
+#[path = "netlink_route/netconf4.rs"]
+pub mod netconf4;
 mod next_hop;
 #[path = "netlink_route/nsid.rs"]
 pub mod nsid;

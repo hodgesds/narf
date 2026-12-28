@@ -195,6 +195,7 @@ use narf_lib::sysctl::ipv4::{
 // write to `/proc/sys` reading back correctly while the datapath kept
 // answering from a second, untouched copy.
 use narf_lib::sysctl::ipv4::{ICMP_ECHO_IGNORE_ALL, ICMP_ECHO_IGNORE_BROADCASTS};
+use narf_lib::sysctl::ipv4_conf::{self, Key, Target};
 use narf_lib::sysctl::multipath;
 static ICMP_RATELIMIT: AtomicU32 = AtomicU32::new(1000);
 /// `net.unix.max_dgram_qlen` (`unix_net_init`): how many datagrams wait at an
@@ -272,17 +273,15 @@ fn write_atomic(a: &'static AtomicU32, s: &str) -> Result<(), FsError> {
     Ok(())
 }
 
-/// Write `ip_forward` / `conf.all.forwarding`, which is not a plain store:
-/// Linux's `inet_forward_change` stamps `conf.default` and overwrites every
-/// interface's setting. See `narf_lib::sysctl::ipv4::set_all_forwarding`.
-fn write_all_forwarding(s: &str) -> Result<(), FsError> {
-    // `devinet_sysctl_forward` runs `proc_dointvec`: no 0/1 bound, any
-    // non-zero means on.
+/// Write `s` to a setting of a device under `net.ipv4.conf`, or to the one for all or for
+/// new ones (`devinet_conf_proc`, `devinet_sysctl_forward`). Both run `proc_dointvec`: no
+/// 0/1 bound, any non-zero means on.
+fn write_conf(target: Target<'_>, key: Key, s: &str) -> Result<(), FsError> {
     let v = parse_u32(s)?;
     if v > i32::MAX as u32 {
         return Err(FsError::InvalidData);
     }
-    narf_lib::sysctl::ipv4::set_all_forwarding(v != 0);
+    ipv4_conf::write(target, key, v);
     Ok(())
 }
 
@@ -714,26 +713,26 @@ pub fn register_all() {
     register_sysctl(SysctlEntry {
         path: "net/ipv4/ip_forward",
         read: || read_atomic(&IP_FORWARD),
-        write: Some(write_all_forwarding),
+        write: Some(|s| write_conf(Target::All, Key::Forwarding, s)),
         perms: 0o644,
     });
     // Linux presents the same value under both names.
     register_sysctl(SysctlEntry {
         path: "net/ipv4/conf/all/forwarding",
         read: || read_atomic(&IP_FORWARD),
-        write: Some(write_all_forwarding),
+        write: Some(|s| write_conf(Target::All, Key::Forwarding, s)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
         path: "net/ipv4/conf/all/send_redirects",
         read: || read_atomic(&narf_lib::sysctl::ipv4::SEND_REDIRECTS_ALL),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::SEND_REDIRECTS_ALL, s)),
+        write: Some(|s| write_conf(Target::All, Key::SendRedirects, s)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
         path: "net/ipv4/conf/default/send_redirects",
         read: || read_atomic(&narf_lib::sysctl::ipv4::SEND_REDIRECTS_DEFAULT),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::SEND_REDIRECTS_DEFAULT, s)),
+        write: Some(|s| write_conf(Target::Default, Key::SendRedirects, s)),
         perms: 0o644,
     });
     // `devinet_conf_proc` is `proc_dointvec`: any int is stored, and every
@@ -741,79 +740,79 @@ pub fn register_all() {
     register_sysctl(SysctlEntry {
         path: "net/ipv4/conf/all/rp_filter",
         read: || read_atomic(&narf_lib::sysctl::ipv4::RP_FILTER_ALL),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::RP_FILTER_ALL, s)),
+        write: Some(|s| write_conf(Target::All, Key::RpFilter, s)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
         path: "net/ipv4/conf/default/rp_filter",
         read: || read_atomic(&narf_lib::sysctl::ipv4::RP_FILTER_DEFAULT),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::RP_FILTER_DEFAULT, s)),
+        write: Some(|s| write_conf(Target::Default, Key::RpFilter, s)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
         path: "net/ipv4/conf/all/src_valid_mark",
         read: || read_atomic(&narf_lib::sysctl::ipv4::SRC_VALID_MARK_ALL),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::SRC_VALID_MARK_ALL, s)),
+        write: Some(|s| write_conf(Target::All, Key::SrcValidMark, s)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
         path: "net/ipv4/conf/default/src_valid_mark",
         read: || read_atomic(&narf_lib::sysctl::ipv4::SRC_VALID_MARK_DEFAULT),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::SRC_VALID_MARK_DEFAULT, s)),
+        write: Some(|s| write_conf(Target::Default, Key::SrcValidMark, s)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
         path: "net/ipv4/conf/all/accept_local",
         read: || read_atomic(&narf_lib::sysctl::ipv4::ACCEPT_LOCAL_ALL),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::ACCEPT_LOCAL_ALL, s)),
+        write: Some(|s| write_conf(Target::All, Key::AcceptLocal, s)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
         path: "net/ipv4/conf/default/accept_local",
         read: || read_atomic(&narf_lib::sysctl::ipv4::ACCEPT_LOCAL_DEFAULT),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::ACCEPT_LOCAL_DEFAULT, s)),
+        write: Some(|s| write_conf(Target::Default, Key::AcceptLocal, s)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
         path: "net/ipv4/conf/all/route_localnet",
         read: || read_atomic(&narf_lib::sysctl::ipv4::ROUTE_LOCALNET_ALL),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::ROUTE_LOCALNET_ALL, s)),
+        write: Some(|s| write_conf(Target::All, Key::RouteLocalnet, s)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
         path: "net/ipv4/conf/default/route_localnet",
         read: || read_atomic(&narf_lib::sysctl::ipv4::ROUTE_LOCALNET_DEFAULT),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::ROUTE_LOCALNET_DEFAULT, s)),
+        write: Some(|s| write_conf(Target::Default, Key::RouteLocalnet, s)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
         path: "net/ipv4/conf/all/log_martians",
         read: || read_atomic(&narf_lib::sysctl::ipv4::LOG_MARTIANS_ALL),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::LOG_MARTIANS_ALL, s)),
+        write: Some(|s| write_conf(Target::All, Key::LogMartians, s)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
         path: "net/ipv4/conf/default/log_martians",
         read: || read_atomic(&narf_lib::sysctl::ipv4::LOG_MARTIANS_DEFAULT),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::LOG_MARTIANS_DEFAULT, s)),
+        write: Some(|s| write_conf(Target::Default, Key::LogMartians, s)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
         path: "net/ipv4/conf/all/ignore_routes_with_linkdown",
         read: || read_atomic(&narf_lib::sysctl::ipv4::IGNORE_LINKDOWN_ALL),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::IGNORE_LINKDOWN_ALL, s)),
+        write: Some(|s| write_conf(Target::All, Key::IgnoreLinkdown, s)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
         path: "net/ipv4/conf/default/ignore_routes_with_linkdown",
         read: || read_atomic(&narf_lib::sysctl::ipv4::IGNORE_LINKDOWN_DEFAULT),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::IGNORE_LINKDOWN_DEFAULT, s)),
+        write: Some(|s| write_conf(Target::Default, Key::IgnoreLinkdown, s)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
         path: "net/ipv4/conf/default/forwarding",
         read: || read_atomic(&narf_lib::sysctl::ipv4::IP_FORWARD_DEFAULT),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::IP_FORWARD_DEFAULT, s)),
+        write: Some(|s| write_conf(Target::Default, Key::Forwarding, s)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
@@ -1657,31 +1656,17 @@ impl DevKey {
         }
     }
 
-    fn get(self, iface: &str) -> u32 {
+    /// The setting that it is.
+    fn key(self) -> Key {
         match self {
-            DevKey::Forwarding => narf_lib::sysctl::ipv4::device_forwarding_value(iface),
-            DevKey::SendRedirects => narf_lib::sysctl::ipv4::device_send_redirects_value(iface),
-            DevKey::RpFilter => narf_lib::sysctl::ipv4::device_rp_filter_value(iface),
-            DevKey::AcceptLocal => narf_lib::sysctl::ipv4::device_accept_local_value(iface),
-            DevKey::SrcValidMark => narf_lib::sysctl::ipv4::device_src_valid_mark_value(iface),
-            DevKey::RouteLocalnet => narf_lib::sysctl::ipv4::device_route_localnet_value(iface),
-            DevKey::LogMartians => narf_lib::sysctl::ipv4::device_log_martians_value(iface),
-            DevKey::IgnoreLinkdown => narf_lib::sysctl::ipv4::device_ignore_linkdown_value(iface),
-        }
-    }
-
-    fn set(self, iface: &str, v: u32) {
-        match self {
-            DevKey::Forwarding => narf_lib::sysctl::ipv4::set_device_forwarding(iface, v != 0),
-            DevKey::SendRedirects => {
-                narf_lib::sysctl::ipv4::set_device_send_redirects(iface, v != 0)
-            }
-            DevKey::RpFilter => narf_lib::sysctl::ipv4::set_device_rp_filter(iface, v),
-            DevKey::AcceptLocal => narf_lib::sysctl::ipv4::set_device_accept_local(iface, v),
-            DevKey::SrcValidMark => narf_lib::sysctl::ipv4::set_device_src_valid_mark(iface, v),
-            DevKey::RouteLocalnet => narf_lib::sysctl::ipv4::set_device_route_localnet(iface, v),
-            DevKey::LogMartians => narf_lib::sysctl::ipv4::set_device_log_martians(iface, v),
-            DevKey::IgnoreLinkdown => narf_lib::sysctl::ipv4::set_device_ignore_linkdown(iface, v),
+            DevKey::Forwarding => Key::Forwarding,
+            DevKey::SendRedirects => Key::SendRedirects,
+            DevKey::RpFilter => Key::RpFilter,
+            DevKey::AcceptLocal => Key::AcceptLocal,
+            DevKey::SrcValidMark => Key::SrcValidMark,
+            DevKey::RouteLocalnet => Key::RouteLocalnet,
+            DevKey::LogMartians => Key::LogMartians,
+            DevKey::IgnoreLinkdown => Key::IgnoreLinkdown,
         }
     }
 }
@@ -1703,7 +1688,7 @@ struct DevConfFile {
 
 impl super::ProcFile for DevConfFile {
     fn read(&self) -> alloc::vec::Vec<u8> {
-        let v = self.key.get(&self.iface);
+        let v = ipv4_conf::device(&self.iface, self.key.key());
         alloc::format!("{v}\n").into_bytes()
     }
 
@@ -1715,12 +1700,7 @@ impl super::ProcFile for DevConfFile {
         may_write(Some(&self.iface))?;
         device_is_there(&self.iface)?;
         let s = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
-        let v = parse_u32(s.trim())?;
-        // `devinet_conf_proc` is `proc_dointvec`: no 0/1 bound here either.
-        if v > i32::MAX as u32 {
-            return Err(FsError::InvalidData);
-        }
-        self.key.set(&self.iface, v);
+        write_conf(Target::Device(&self.iface), self.key.key(), s.trim())?;
         Ok(buf.len())
     }
 }

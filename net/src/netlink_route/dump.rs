@@ -46,11 +46,14 @@ use super::{
 };
 
 use super::netconf::{self, RTM_GETNETCONF};
+use super::netconf4;
 use super::stats::{self, RTM_GETSTATS};
 use crate::fib_rules;
 use crate::iface::walk::{base_seq, Counted};
+use crate::ipv6::conf;
 use crate::netlink_dump::{self, Callback, Reader, Skb, Walk};
 use crate::prefix_trie as trie;
+use narf_lib::sysctl::ipv4_conf::Target;
 
 pub use crate::netlink_dump::ExtAck;
 
@@ -584,7 +587,9 @@ enum Table {
     Nsid,
     /// `rtnl_stats_dump`.
     Stats,
-    /// `inet6_netconf_dump_devconf`, which `rtnl_dump_all` runs too.
+    /// `inet_netconf_dump_devconf`.
+    Netconf4,
+    /// `inet6_netconf_dump_devconf`.
     Netconf6,
 }
 
@@ -619,7 +624,9 @@ fn registered(msg_type: u16, family: u8) -> Option<&'static [Table]> {
         (RTM_GETNEXTHOP, 0 | AF_INET | AF_INET6) => &[Table::Nexthop],
         (RTM_GETNSID, 0) => &[Table::Nsid],
         (RTM_GETSTATS, 0) => &[Table::Stats],
-        (RTM_GETNETCONF, 0 | AF_INET6) => &[Table::Netconf6],
+        (RTM_GETNETCONF, 0) => &[Table::Netconf4, Table::Netconf6],
+        (RTM_GETNETCONF, AF_INET) => &[Table::Netconf4],
+        (RTM_GETNETCONF, AF_INET6) => &[Table::Netconf6],
         _ => return None,
     })
 }
@@ -848,9 +855,9 @@ impl Walk for Listing {
             | Table::Neigh
             | Table::Rule
             | Table::Stats
+            | Table::Netconf4
+            | Table::Netconf6
             | Table::Nexthop] => false,
-            // With `PF_UNSPEC` it is `rtnl_dump_all`.
-            [Table::Netconf6] => self.family != AF_INET6,
             _ => true,
         }
     }
@@ -893,7 +900,8 @@ impl Table {
             Self::Nexthop => dump_nexthop(d),
             Self::Nsid => dump_nsid(d),
             Self::Stats => dump_stats(d),
-            Self::Netconf6 => dump_netconf6(d),
+            Self::Netconf4 => dump_netconf(d, false),
+            Self::Netconf6 => dump_netconf(d, true),
         }
     }
 }
@@ -1140,34 +1148,60 @@ fn dump_stats(d: &mut Dump<'_>) -> Result<(), i32> {
     result
 }
 
-/// `inet6_netconf_dump_devconf`: the settings of each device, and then those for all
-/// and for new ones. Whether the devices changed meanwhile is not told of.
-fn dump_netconf6(d: &mut Dump<'_>) -> Result<(), i32> {
+/// `inet_netconf_dump_devconf`, or for `v6` `inet6_netconf_dump_devconf`: the settings of
+/// each device that has the family, and then those for all and for new ones. Whether the
+/// devices changed meanwhile is not told of.
+fn dump_netconf(d: &mut Dump<'_>, v6: bool) -> Result<(), i32> {
     /// `sizeof(struct netconfmsg)`.
     const NETCONFMSG_LEN: usize = 1;
     if d.strict {
+        let (header, data) = if v6 {
+            (
+                "ipv6: Invalid header for netconf dump request",
+                "ipv6: Invalid data after header in netconf dump request",
+            )
+        } else {
+            (
+                "ipv4: Invalid header for netconf dump request",
+                "ipv4: Invalid data after header in netconf dump request",
+            )
+        };
         if !has_payload(d.req, NETCONFMSG_LEN) {
-            d.cb.extack
-                .set("ipv6: Invalid header for netconf dump request");
+            d.cb.extack.set(header);
             return Err(EINVAL);
         }
         if has_attrs(d.req, NETCONFMSG_LEN) {
-            d.cb.extack
-                .set("ipv6: Invalid data after header in netconf dump request");
+            d.cb.extack.set(data);
             return Err(EINVAL);
         }
     }
     let (net_ns_id, seq) = (d.net_ns_id, d.seq);
     d.for_each_device(|d, device| {
-        let place = netconf::Place::Device(device.name());
-        let message = netconf::dumped(net_ns_id, place, device.ifindex() as i32, seq);
+        let (name, ifindex) = (device.name(), device.ifindex() as i32);
+        let message = if v6 && conf::is_there(net_ns_id, name) {
+            netconf::dumped(net_ns_id, netconf::Place::Device(name), ifindex, seq)
+        } else if !v6 && netconf4::is_there(net_ns_id, name) {
+            netconf4::dumped(net_ns_id, Target::Device(name), ifindex, seq)
+        } else {
+            return Ok(());
+        };
         d.push(message, 0)
     })?;
-    let rest = [
-        (netconf::Place::All, netconf::NETCONFA_IFINDEX_ALL),
-        (netconf::Place::Default, netconf::NETCONFA_IFINDEX_DEFAULT),
-    ];
-    let messages = rest.map(|(place, ifindex)| netconf::dumped(net_ns_id, place, ifindex, seq));
+    let (all, default) = (
+        netconf::NETCONFA_IFINDEX_ALL,
+        netconf::NETCONFA_IFINDEX_DEFAULT,
+    );
+    let messages = if v6 {
+        [
+            netconf::dumped(net_ns_id, netconf::Place::All, all, seq),
+            netconf::dumped(net_ns_id, netconf::Place::Default, default, seq),
+        ]
+    } else {
+        [
+            netconf4::dumped(net_ns_id, Target::All, all, seq),
+            netconf4::dumped(net_ns_id, Target::Default, default, seq),
+        ]
+    };
     d.push_rest(messages.into_iter(), 0)
 }
 
@@ -1191,6 +1225,10 @@ fn dump_inet6_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
         }
     }
     d.for_each_device(|d, device| {
+        // `__in6_dev_get`: one whose MTU is below 1280 has no IPv6.
+        if !conf::is_there(d.net_ns_id, device.name()) {
+            return Ok(());
+        }
         let message = super::inet6_link::fill_ifinfo(&d.link(device), d.seq, NLM_F_MULTI);
         d.push(message, 0)
     })

@@ -15,7 +15,7 @@ use super::dump::{
 };
 use super::{
     frame_message, iface_name_for_index_in, ifindex_for_name_in, multicast, push_rtattr, AF_INET6,
-    EINVAL, NLM_F_MULTI,
+    EINVAL, NLMSG_HDRLEN, NLM_F_MULTI,
 };
 
 pub const RTM_NEWNETCONF: u16 = 80;
@@ -127,16 +127,29 @@ pub(crate) fn notify_gone(net_ns_id: u64, ifindex: u32) {
 }
 
 /// `inet6_netconf_get_devconf`: the settings that the request names.
-pub(super) fn get(net_ns_id: u64, req: &[u8], strict: bool, seq: u32) -> Result<Vec<u8>, i32> {
+pub(super) fn get(
+    net_ns_id: u64,
+    req: &[u8],
+    strict: bool,
+    seq: u32,
+    msg: &mut Option<&'static str>,
+) -> Result<Vec<u8>, i32> {
+    // `inet6_netconf_valid_get_req`.
+    if req.len() <= NLMSG_HDRLEN {
+        *msg = Some("ipv6: Invalid header for netconf get request");
+        return Err(EINVAL);
+    }
     let validate = if strict {
         NL_VALIDATE_DEPRECATED_STRICT
     } else {
         NL_VALIDATE_LIBERAL
     };
     let mut extack = super::dump::ExtAck::default();
-    let tb: Tb = nlmsg_parse(req, 1, &DEVCONF_IPV6_POLICY, validate, &mut extack)?;
+    let tb: Tb = nlmsg_parse(req, 1, &DEVCONF_IPV6_POLICY, validate, &mut extack)
+        .inspect_err(|_| *msg = extack.msg)?;
     let mut others = tb.iter().enumerate();
     if strict && others.any(|(i, attr)| attr.is_some() && i != NETCONFA_IFINDEX as usize) {
+        *msg = Some("ipv6: Unsupported attribute in netconf get request");
         return Err(EINVAL);
     }
     let attr = tb[NETCONFA_IFINDEX as usize].ok_or(EINVAL)?;
@@ -146,7 +159,9 @@ pub(super) fn get(net_ns_id: u64, req: &[u8], strict: bool, seq: u32) -> Result<
         NETCONFA_IFINDEX_ALL => Ok(of(Place::All)),
         NETCONFA_IFINDEX_DEFAULT => Ok(of(Place::Default)),
         _ => {
-            let name = iface_name_for_index_in(net_ns_id, ifindex as u32).ok_or(EINVAL)?;
+            let name = iface_name_for_index_in(net_ns_id, ifindex as u32)
+                .filter(|name| crate::ipv6::conf::is_there(net_ns_id, name))
+                .ok_or(EINVAL)?;
             Ok(of(Place::Device(&name)))
         }
     }

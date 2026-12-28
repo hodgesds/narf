@@ -290,11 +290,9 @@ pub mod multipath {
 
 /// `net.ipv4.*` tunables.
 pub mod ipv4 {
-    use alloc::collections::BTreeMap;
-    use alloc::string::String;
     use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-    use crate::sync::IrqSafeSpinLock;
+    use super::ipv4_conf::{self, Key, IGNORE_LINKDOWN_DEVICES, RP_FILTER_DEVICES};
 
     /// `net.ipv4.ip_forward`, which Linux aliases to
     /// `net.ipv4.conf.all.forwarding`. Non-zero means: route packets that are
@@ -327,11 +325,6 @@ pub mod ipv4 {
 
     /// `net.ipv4.conf.default.rp_filter`, seeding new devices.
     pub static RP_FILTER_DEFAULT: AtomicU32 = AtomicU32::new(0);
-
-    /// Devices whose own `rp_filter` is not 0, kept under `DEV_CONF`'s lock
-    /// so the receive path skips the per-device lookup while every value is
-    /// 0 (the Linux default).
-    static RP_FILTER_DEVICES: AtomicU32 = AtomicU32::new(0);
 
     /// `net.ipv4.conf.all.accept_local`: take packets that have one of this
     /// host's own addresses as their source from a device. On for a device
@@ -373,18 +366,6 @@ pub mod ipv4 {
     /// `net.ipv4.conf.default.ignore_routes_with_linkdown`, seeding new devices.
     pub static IGNORE_LINKDOWN_DEFAULT: AtomicU32 = AtomicU32::new(0);
 
-    /// Devices whose own `ignore_routes_with_linkdown` is not 0, kept as
-    /// [`RP_FILTER_DEVICES`] is.
-    static IGNORE_LINKDOWN_DEVICES: AtomicU32 = AtomicU32::new(0);
-
-    /// Count again the devices that have something a packet path asks for.
-    fn count_devices(g: &BTreeMap<String, DevConf>) {
-        let n = g.values().filter(|d| d.rp_filter != 0).count() as u32;
-        RP_FILTER_DEVICES.store(n, Ordering::Release);
-        let n = g.values().filter(|d| d.ignore_linkdown != 0).count() as u32;
-        IGNORE_LINKDOWN_DEVICES.store(n, Ordering::Release);
-    }
-
     /// Whether a route out of `iface` goes unused while that has no carrier.
     /// Takes no lock while no device is set so (the Linux default).
     pub fn ignores_routes_with_linkdown(iface: &str) -> bool {
@@ -404,40 +385,6 @@ pub mod ipv4 {
         }
         all.max(device_rp_filter_value(iface))
     }
-
-    /// One interface's `net.ipv4.conf.<dev>.*` values.
-    #[derive(Clone, Debug)]
-    struct DevConf {
-        forwarding: u32,
-        send_redirects: u32,
-        rp_filter: u32,
-        accept_local: u32,
-        src_valid_mark: u32,
-        route_localnet: u32,
-        log_martians: u32,
-        ignore_linkdown: u32,
-    }
-
-    impl DevConf {
-        /// What a new device starts with (`devconf_dflt`).
-        fn seeded() -> Self {
-            Self {
-                forwarding: IP_FORWARD_DEFAULT.load(Ordering::Relaxed),
-                send_redirects: SEND_REDIRECTS_DEFAULT.load(Ordering::Relaxed),
-                rp_filter: RP_FILTER_DEFAULT.load(Ordering::Relaxed),
-                accept_local: ACCEPT_LOCAL_DEFAULT.load(Ordering::Relaxed),
-                src_valid_mark: SRC_VALID_MARK_DEFAULT.load(Ordering::Relaxed),
-                route_localnet: ROUTE_LOCALNET_DEFAULT.load(Ordering::Relaxed),
-                log_martians: LOG_MARTIANS_DEFAULT.load(Ordering::Relaxed),
-                ignore_linkdown: IGNORE_LINKDOWN_DEFAULT.load(Ordering::Relaxed),
-            }
-        }
-    }
-
-    /// Per-interface conf, for interfaces that have been seeded. Absent means
-    /// "inherit the `conf.default` value".
-    static DEV_CONF: IrqSafeSpinLock<BTreeMap<String, DevConf>> =
-        IrqSafeSpinLock::new(BTreeMap::new());
 
     /// `net.ipv4.icmp_echo_ignore_all`. Non-zero means: do not answer ICMP
     /// echo requests at all. Linux default 0 (`icmp_sk_init`,
@@ -662,28 +609,13 @@ pub mod ipv4 {
 
     /// As [`device_forwarding`], but the raw value — what procfs prints.
     pub fn device_forwarding_value(iface: &str) -> u32 {
-        let g = DEV_CONF.lock();
-        match g.get(iface) {
-            Some(d) => d.forwarding,
-            None => IP_FORWARD_DEFAULT.load(Ordering::Relaxed),
-        }
+        ipv4_conf::device(iface, Key::Forwarding)
     }
 
     /// Set one interface's `conf.<dev>.forwarding`. Affects only that
     /// interface, as writing the per-device key does in Linux.
     pub fn set_device_forwarding(iface: &str, on: bool) {
-        let v = u32::from(on);
-        let mut g = DEV_CONF.lock();
-        match g.get_mut(iface) {
-            Some(d) => d.forwarding = v,
-            None => {
-                let conf = DevConf {
-                    forwarding: v,
-                    ..DevConf::seeded()
-                };
-                g.insert(String::from(iface), conf);
-            }
-        }
+        ipv4_conf::set_device(iface, Key::Forwarding, u32::from(on));
     }
 
     /// True iff this interface may send ICMP Redirects.
@@ -701,27 +633,12 @@ pub mod ipv4 {
 
     /// The raw per-interface `send_redirects` value — what procfs prints.
     pub fn device_send_redirects_value(iface: &str) -> u32 {
-        let g = DEV_CONF.lock();
-        match g.get(iface) {
-            Some(d) => d.send_redirects,
-            None => SEND_REDIRECTS_DEFAULT.load(Ordering::Relaxed),
-        }
+        ipv4_conf::device(iface, Key::SendRedirects)
     }
 
     /// Set one interface's `conf.<dev>.send_redirects`.
     pub fn set_device_send_redirects(iface: &str, on: bool) {
-        let v = u32::from(on);
-        let mut g = DEV_CONF.lock();
-        match g.get_mut(iface) {
-            Some(d) => d.send_redirects = v,
-            None => {
-                let conf = DevConf {
-                    send_redirects: v,
-                    ..DevConf::seeded()
-                };
-                g.insert(String::from(iface), conf);
-            }
-        }
+        ipv4_conf::set_device(iface, Key::SendRedirects, u32::from(on));
     }
 
     /// Write `net.ipv4.ip_forward` / `conf.all.forwarding`.
@@ -736,83 +653,40 @@ pub mod ipv4 {
     /// changes — rewriting the current value leaves per-device settings
     /// alone.
     pub fn set_all_forwarding(on: bool) {
-        let v = u32::from(on);
-        if IP_FORWARD.swap(v, Ordering::Relaxed) == v {
-            return;
-        }
-        IP_FORWARD_DEFAULT.store(v, Ordering::Relaxed);
-        let mut g = DEV_CONF.lock();
-        for d in g.values_mut() {
-            d.forwarding = v;
-        }
+        ipv4_conf::forward_all(u32::from(on));
     }
 
     /// Give `iface` its starting values, inherited from the `conf.default` keys.
     /// Called when an interface is registered, mirroring Linux seeding a new
     /// `in_device`'s cnf from `devconf_dflt`.
     pub fn init_device_conf(iface: &str) {
-        let mut g = DEV_CONF.lock();
-        if g.contains_key(iface) {
-            return;
-        }
-        g.insert(String::from(iface), DevConf::seeded());
-        count_devices(&g);
+        ipv4_conf::init_device(iface);
     }
 
     /// The raw per-interface `rp_filter` value — what procfs prints.
     pub fn device_rp_filter_value(iface: &str) -> u32 {
-        let g = DEV_CONF.lock();
-        match g.get(iface) {
-            Some(d) => d.rp_filter,
-            None => RP_FILTER_DEFAULT.load(Ordering::Relaxed),
-        }
+        ipv4_conf::device(iface, Key::RpFilter)
     }
 
     /// Set one interface's `conf.<dev>.rp_filter`.
     pub fn set_device_rp_filter(iface: &str, v: u32) {
-        let mut g = DEV_CONF.lock();
-        match g.get_mut(iface) {
-            Some(d) => d.rp_filter = v,
-            None => {
-                let conf = DevConf {
-                    rp_filter: v,
-                    ..DevConf::seeded()
-                };
-                g.insert(String::from(iface), conf);
-            }
-        }
-        count_devices(&g);
+        ipv4_conf::set_device(iface, Key::RpFilter, v);
     }
 
     /// The raw per-interface `ignore_routes_with_linkdown` value.
     pub fn device_ignore_linkdown_value(iface: &str) -> u32 {
-        let g = DEV_CONF.lock();
-        match g.get(iface) {
-            Some(d) => d.ignore_linkdown,
-            None => IGNORE_LINKDOWN_DEFAULT.load(Ordering::Relaxed),
-        }
+        ipv4_conf::device(iface, Key::IgnoreLinkdown)
     }
 
     /// Set one interface's `conf.<dev>.ignore_routes_with_linkdown`.
     pub fn set_device_ignore_linkdown(iface: &str, v: u32) {
-        let mut g = DEV_CONF.lock();
-        match g.get_mut(iface) {
-            Some(d) => d.ignore_linkdown = v,
-            None => {
-                let conf = DevConf {
-                    ignore_linkdown: v,
-                    ..DevConf::seeded()
-                };
-                g.insert(String::from(iface), conf);
-            }
-        }
-        count_devices(&g);
+        ipv4_conf::set_device(iface, Key::IgnoreLinkdown, v);
     }
 
     /// Whether `iface` has settings of its own: from its registration until it
     /// goes.
     pub fn has_device_conf(iface: &str) -> bool {
-        DEV_CONF.lock().contains_key(iface)
+        ipv4_conf::has_device(iface)
     }
 
     /// `IN_DEV_ACCEPT_LOCAL`: `conf.all` or the device's own value.
@@ -822,26 +696,12 @@ pub mod ipv4 {
 
     /// The raw per-interface `accept_local` value, as procfs prints it.
     pub fn device_accept_local_value(iface: &str) -> u32 {
-        let g = DEV_CONF.lock();
-        match g.get(iface) {
-            Some(d) => d.accept_local,
-            None => ACCEPT_LOCAL_DEFAULT.load(Ordering::Relaxed),
-        }
+        ipv4_conf::device(iface, Key::AcceptLocal)
     }
 
     /// Set one interface's `conf.<dev>.accept_local`.
     pub fn set_device_accept_local(iface: &str, v: u32) {
-        let mut g = DEV_CONF.lock();
-        match g.get_mut(iface) {
-            Some(d) => d.accept_local = v,
-            None => {
-                let conf = DevConf {
-                    accept_local: v,
-                    ..DevConf::seeded()
-                };
-                g.insert(String::from(iface), conf);
-            }
-        }
+        ipv4_conf::set_device(iface, Key::AcceptLocal, v);
     }
 
     /// `IN_DEV_SRC_VMARK`: `conf.all` or the device's own value.
@@ -851,26 +711,12 @@ pub mod ipv4 {
 
     /// The raw per-interface `src_valid_mark` value, as procfs prints it.
     pub fn device_src_valid_mark_value(iface: &str) -> u32 {
-        let g = DEV_CONF.lock();
-        match g.get(iface) {
-            Some(d) => d.src_valid_mark,
-            None => SRC_VALID_MARK_DEFAULT.load(Ordering::Relaxed),
-        }
+        ipv4_conf::device(iface, Key::SrcValidMark)
     }
 
     /// Set one interface's `conf.<dev>.src_valid_mark`.
     pub fn set_device_src_valid_mark(iface: &str, v: u32) {
-        let mut g = DEV_CONF.lock();
-        match g.get_mut(iface) {
-            Some(d) => d.src_valid_mark = v,
-            None => {
-                let conf = DevConf {
-                    src_valid_mark: v,
-                    ..DevConf::seeded()
-                };
-                g.insert(String::from(iface), conf);
-            }
-        }
+        ipv4_conf::set_device(iface, Key::SrcValidMark, v);
     }
 
     /// `IN_DEV_ROUTE_LOCALNET`: `conf.all` or the device's own value.
@@ -880,26 +726,12 @@ pub mod ipv4 {
 
     /// The raw per-interface `route_localnet` value, as procfs prints it.
     pub fn device_route_localnet_value(iface: &str) -> u32 {
-        let g = DEV_CONF.lock();
-        match g.get(iface) {
-            Some(d) => d.route_localnet,
-            None => ROUTE_LOCALNET_DEFAULT.load(Ordering::Relaxed),
-        }
+        ipv4_conf::device(iface, Key::RouteLocalnet)
     }
 
     /// Set one interface's `conf.<dev>.route_localnet`.
     pub fn set_device_route_localnet(iface: &str, v: u32) {
-        let mut g = DEV_CONF.lock();
-        match g.get_mut(iface) {
-            Some(d) => d.route_localnet = v,
-            None => {
-                let conf = DevConf {
-                    route_localnet: v,
-                    ..DevConf::seeded()
-                };
-                g.insert(String::from(iface), conf);
-            }
-        }
+        ipv4_conf::set_device(iface, Key::RouteLocalnet, v);
     }
 
     /// `IN_DEV_LOG_MARTIANS`: `conf.all` or the device's own value.
@@ -909,33 +741,17 @@ pub mod ipv4 {
 
     /// The raw per-interface `log_martians` value, as procfs prints it.
     pub fn device_log_martians_value(iface: &str) -> u32 {
-        let g = DEV_CONF.lock();
-        match g.get(iface) {
-            Some(d) => d.log_martians,
-            None => LOG_MARTIANS_DEFAULT.load(Ordering::Relaxed),
-        }
+        ipv4_conf::device(iface, Key::LogMartians)
     }
 
     /// Set one interface's `conf.<dev>.log_martians`.
     pub fn set_device_log_martians(iface: &str, v: u32) {
-        let mut g = DEV_CONF.lock();
-        match g.get_mut(iface) {
-            Some(d) => d.log_martians = v,
-            None => {
-                let conf = DevConf {
-                    log_martians: v,
-                    ..DevConf::seeded()
-                };
-                g.insert(String::from(iface), conf);
-            }
-        }
+        ipv4_conf::set_device(iface, Key::LogMartians, v);
     }
 
     /// Drop an interface's settings when it goes away.
     pub fn forget_device_conf(iface: &str) {
-        let mut g = DEV_CONF.lock();
-        g.remove(iface);
-        count_devices(&g);
+        ipv4_conf::forget_device(iface);
     }
 
     /// True iff echo requests must be ignored outright.
@@ -992,14 +808,13 @@ pub mod ipv4 {
         ROUTE_LOCALNET_DEFAULT.store(0, Ordering::Relaxed);
         LOG_MARTIANS_ALL.store(0, Ordering::Relaxed);
         LOG_MARTIANS_DEFAULT.store(0, Ordering::Relaxed);
-        DEV_CONF.lock().clear();
-        RP_FILTER_DEVICES.store(0, Ordering::Release);
+        ipv4_conf::__reset_for_test();
         IGNORE_LINKDOWN_ALL.store(0, Ordering::Relaxed);
         IGNORE_LINKDOWN_DEFAULT.store(0, Ordering::Relaxed);
-        IGNORE_LINKDOWN_DEVICES.store(0, Ordering::Release);
         ICMP_ECHO_IGNORE_ALL.store(0, Ordering::Relaxed);
         ICMP_ECHO_IGNORE_BROADCASTS.store(1, Ordering::Relaxed);
     }
 }
 
+pub mod ipv4_conf;
 pub mod ipv6;

@@ -94,6 +94,7 @@ pub fn release_network_namespace(net_ns_id: u64) {
     dhcp::remove_namespace(net_ns_id);
     alt_proto::remove_namespace(net_ns_id);
     route::remove_namespace(net_ns_id);
+    narf_lib::sysctl::ipv4_conf::remove_namespace(net_ns_id);
     ipv6::addrs::remove_namespace(net_ns_id);
     ipv6::route::remove_namespace(net_ns_id);
     ipv6::ndp::remove_namespace(net_ns_id);
@@ -143,6 +144,8 @@ pub mod ip_fragment;
 pub mod ip_local;
 pub mod ip_output;
 pub mod ipv4;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv4_conf_tests;
 pub mod ipv6;
 #[cfg(any(test, feature = "kernel-test"))]
 mod ipv6_addr_tests;
