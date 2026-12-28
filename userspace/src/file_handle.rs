@@ -285,7 +285,8 @@ pub(crate) fn is_below(root: &str, path: &str) -> bool {
 pub(crate) fn find(on: &str, kind: i32, bytes: &[u8], below: bool) -> Result<Found, i64> {
     let task = current_task_id();
     let (mount, _, active) = handlers::mount_reference_at(task, on).ok_or(ESTALE)?;
-    if !active.filesystem().is_some_and(|fs| can_decode(&**fs)) {
+    let fs = active.filesystem().ok_or(ESTALE)?;
+    if !can_decode(&**fs) {
         return Err(ESTALE);
     }
     let superblock = active.inode_identity();
@@ -316,6 +317,9 @@ pub(crate) fn find(on: &str, kind: i32, bytes: &[u8], below: bool) -> Result<Fou
             HeldInode::Dir(dir) => handlers::directory_file(dir),
         };
         return Ok(Found::Open(file, opened, was));
+    }
+    if !fs.looks_up_handles() {
+        return Err(ESTALE);
     }
     // From where the mount starts.
     let mut top = on;

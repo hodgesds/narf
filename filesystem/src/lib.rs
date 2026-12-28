@@ -5102,6 +5102,12 @@ pub trait FsInstance: Send + Sync + 'static {
         true
     }
 
+    /// Whether it also finds one that it has not in use. A FUSE server has to offer
+    /// that (`FUSE_EXPORT_SUPPORT`).
+    fn looks_up_handles(&self) -> bool {
+        true
+    }
+
     /// The superblock magic `statfs(2)` reports as `f_type`: Linux's
     /// `sb->s_magic`, which every filesystem's `->statfs` copies into
     /// `buf->f_type`. The default derives it from [`Self::fs_type`]
@@ -10945,6 +10951,9 @@ impl FsInstance for BindMount {
     fn finds_by_handle(&self) -> bool {
         self.source.finds_by_handle()
     }
+    fn looks_up_handles(&self) -> bool {
+        self.source.looks_up_handles()
+    }
     fn statfs_fsid(&self) -> Option<u64> {
         self.source.statfs_fsid()
     }
@@ -11094,6 +11103,9 @@ impl FsInstance for FileMount {
     }
     fn finds_by_handle(&self) -> bool {
         self.source.finds_by_handle()
+    }
+    fn looks_up_handles(&self) -> bool {
+        self.source.looks_up_handles()
     }
     fn statfs_fsid(&self) -> Option<u64> {
         self.source.statfs_fsid()

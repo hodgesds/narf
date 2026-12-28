@@ -5232,6 +5232,11 @@ impl FsInstance for FuseFs {
         !self.conn.no_export_support()
     }
 
+    /// `fuse_get_dentry`: `if (!fc->export_support) goto out_err;`.
+    fn looks_up_handles(&self) -> bool {
+        self.conn.export_support()
+    }
+
     fn bdi(&self) -> Option<Arc<BackingDevInfo>> {
         self.conn.page_cache.get().map(|(_, bdi)| Arc::clone(bdi))
     }

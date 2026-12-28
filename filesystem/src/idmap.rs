@@ -1853,6 +1853,10 @@ impl FsInstance for IdmappedFs {
         self.inner.finds_by_handle()
     }
 
+    fn looks_up_handles(&self) -> bool {
+        self.inner.looks_up_handles()
+    }
+
     fn magic(&self) -> u64 {
         self.inner.magic()
     }

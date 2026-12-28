@@ -3330,7 +3330,8 @@ the caller. It finds the inode on the mount of `mount_fd` and is `ESTALE` if it 
 there, if it is no directory where the handle has `FILEID_IS_DIR`, or if it is not at
 or below `mount_fd` where the handle has `FILEID_IS_CONNECTABLE`. A filesystem cannot
 be asked for an inode by number, so the last 1024 places of inodes with a handle, the
-open files, and then all of the mount are looked through. A file without a name is
+open files, and then all of the mount are looked through, but not a FUSE mount whose
+server does not offer that (`FUSE_EXPORT_SUPPORT`). A file without a name is
 found while it is open on that mount, and is opened again as one that a
 `/proc/<pid>/fd` link leads to.
 `open_by_handle_at(2)` needs `CAP_DAC_READ_SEARCH` in the initial user
