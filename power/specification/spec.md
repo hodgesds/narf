@@ -2407,6 +2407,7 @@ pub trait PciPlatformWake: Send + Sync {   // platform_pci_* (drivers/pci/pci.c)
     fn choose_state(&self, may_wakeup: bool, d3cold_allowed: bool) -> Option<PciState> { None }
     fn bridge_d3(&self) -> bool { false }                       // acpi_pci_bridge_d3
     fn need_resume(&self, bridge: bool, may_wakeup: bool) -> bool { false } // acpi_pci_need_resume
+    fn storage_d3(&self) -> bool { false }                      // StorageD3Enable
 }
 // narf_power::pci_acpi — drivers/pci/pci-acpi.c
 pub struct AcpiPciPlatform;             // impl PciPlatformWake
@@ -2474,6 +2475,8 @@ impl PciDevPm {
     pub fn with_io(cap, device, io, platform, power_manageable) -> Arc<Self>;
     pub fn pci_save_state(&self) -> i32;
     pub fn pci_restore_state(&self);
+    pub fn pci_forget_saved_state(&self);                       // pci_load_saved_state(NULL)
+    pub fn acpi_storage_d3(&self) -> bool;                      // + force_storage_d3
     pub fn pci_set_power_state(&self, state: PciState) -> i32;
     pub fn pci_enable_wake(&self, state: PciState, enable: bool) -> i32;
     pub fn pci_wake_from_d3(&self, enable: bool) -> i32;

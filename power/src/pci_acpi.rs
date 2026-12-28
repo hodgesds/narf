@@ -181,20 +181,18 @@ impl AcpiPciPlatform {
         );
     }
 
-    /// The `HotPlugSupportInD3` property of a root port's `_DSD`.
-    fn hotplug_in_d3(&self, port: &AcpiDevice) -> bool {
+    /// Whether property `wanted` in the `_DSD` of `device` is 1.
+    fn property_is_one(&self, device: &AcpiDevice, wanted: &str) -> bool {
         let dsd = self
             .pm
             .fw()
-            .evaluate(&alloc::format!("{}._DSD", port.path()))
+            .evaluate(&alloc::format!("{}._DSD", device.path()))
             .ok()
             .flatten();
         dsd.is_some_and(|dsd| {
             narf_aml::serial_bus::dsd_device_properties(&dsd)
                 .iter()
-                .any(|(name, value)| {
-                    name == "HotPlugSupportInD3" && matches!(value, Value::Integer(1))
-                })
+                .any(|(name, value)| name == wanted && matches!(value, Value::Integer(1)))
         })
     }
 
@@ -368,7 +366,15 @@ impl PciPlatformWake for AcpiPciPlatform {
                 },
             };
             // Without a wakeup GPE it cannot report a card from D3.
-            root.can_wakeup() && self.hotplug_in_d3(root)
+            root.can_wakeup() && self.property_is_one(root, "HotPlugSupportInD3")
+        })
+    }
+
+    fn storage_d3(&self) -> bool {
+        self.with_power(false, || {
+            self.companion
+                .as_ref()
+                .is_some_and(|adev| self.property_is_one(adev, "StorageD3Enable"))
         })
     }
 
@@ -573,6 +579,9 @@ impl PciPlatformWake for DeferredAcpiPciPlatform {
     fn need_resume(&self, bridge: bool, may_wakeup: bool) -> bool {
         self.get()
             .is_some_and(|p| p.need_resume(bridge, may_wakeup))
+    }
+    fn storage_d3(&self) -> bool {
+        self.get().is_some_and(|p| p.storage_d3())
     }
     fn pr3_present(&self) -> Option<bool> {
         if pci_wake::delegated_authority().is_err() {

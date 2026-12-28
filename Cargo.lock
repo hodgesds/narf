@@ -2599,6 +2599,7 @@ dependencies = [
  "narf-driver-macros",
  "narf-drivers",
  "narf-filesystem",
+ "narf-firmware-smbios",
  "narf-init",
  "narf-interrupts",
  "narf-io",

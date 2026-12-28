@@ -231,6 +231,10 @@ pub trait PciPlatformWake: Send + Sync {
     fn need_resume(&self, _bridge: bool, _may_wakeup: bool) -> bool {
         false
     }
+    /// The `StorageD3Enable` property of the companion.
+    fn storage_d3(&self) -> bool {
+        false
+    }
 }
 
 /// ECAM-backed [`PciSleepIo`]: PMC/PMCSR through `narf_bus::pci::pme`, and the
@@ -350,6 +354,19 @@ pub(crate) fn pci_dev_of(device: &BusDevice) -> Option<Arc<PciDevPm>> {
         .rev()
         .filter_map(Weak::upgrade)
         .find(|d| d.device.addr == device.addr)
+}
+
+/// `force_storage_d3`: not every firmware of these machines says so.
+fn force_storage_d3() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use narf_arch::x86_64::ident::{self, Vendor};
+        let id = ident::read();
+        let zen = matches!(id.vendor, Vendor::Amd | Vendor::Hygon) && id.family >= 0x17;
+        zen && narf_acpi::fadt_pm().is_some_and(|fadt| fadt.low_power_s0)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    false
 }
 
 /// The bridge above `device` must stay in D0: something below it does.
@@ -784,6 +801,18 @@ impl PciDevPm {
         } else {
             0
         }
+    }
+
+    /// `pci_load_saved_state(dev, NULL)`: the driver saved the state and now
+    /// leaves the power of the function to the bus after all.
+    pub fn pci_forget_saved_state(&self) {
+        self.state_saved.store(false, Ordering::Release);
+    }
+
+    /// `acpi_storage_d3(dev)`: the platform wants a storage controller in D3
+    /// in suspend-to-idle. AMD machines with such a sleep always do.
+    pub fn acpi_storage_d3(&self) -> bool {
+        force_storage_d3() || self.platform.as_ref().is_some_and(|p| p.storage_d3())
     }
 
     /// `pci_restore_state`: write the last snapshot back (none before the
