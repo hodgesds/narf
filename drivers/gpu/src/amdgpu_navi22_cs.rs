@@ -908,7 +908,7 @@ impl crate::amdgpu_cs::Submitter for Submitter {
                 .enqueue(job, || current(self.epoch))
                 .inspect_err(|_| self.jobs.lock().discard_reservation(ticket))?;
             if let Some(this) = worker {
-                narf_scheduler::spawn(crate::amdgpu_cs::serve_queue(
+                crate::domain::spawn(crate::amdgpu_cs::serve_queue(
                     this,
                     move |s| &s.queues[id],
                     move |s| Submitter::drain(s, id),

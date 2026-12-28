@@ -976,7 +976,7 @@ impl Platform for Physical {
             return Poll::Ready(None);
         }
         self.fbc_carve.poll(size, min_limit, || {
-            narf_scheduler::spawn(fbc_carve_job(self.clone(), size, min_limit));
+            crate::domain::spawn(fbc_carve_job(self.clone(), size, min_limit));
         })
     }
     fn fbc_recovery_view(&self) -> Option<Self> {

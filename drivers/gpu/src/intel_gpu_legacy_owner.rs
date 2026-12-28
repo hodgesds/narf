@@ -1430,11 +1430,11 @@ pub(crate) fn start_pending() {
         // System sleep (`narf.intel.execlists_suspend=1`, default off).
         if sleep_hooks {
             let name = alloc::format!("intel-execlists-card{}", owner.index);
-            let pm = Arc::new(SleepPm(owner.clone()));
+            let pm = narf_lib::sync::shared_arc(SleepPm(owner.clone()));
             narf_power::system_pm::register_async_system_pm(&name, pm.clone());
             narf_power::device_pm::register_device_pm_ops(&name, pm);
         }
-        narf_scheduler::spawn(async move { Owner::run(owner).await });
+        crate::domain::spawn(async move { Owner::run(owner).await });
     }
 }
 
@@ -1609,6 +1609,9 @@ impl core::fmt::Debug for SleepPm {
 }
 
 impl narf_power::system_pm::AsyncSystemPm for SleepPm {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        crate::domain::GRAPHICS
+    }
     fn prepare_suspend(&self) -> narf_power::system_pm::SystemPmFuture<'_> {
         alloc::boxed::Box::pin(async move {
             self.0.prepare_sleep().await;
@@ -1628,6 +1631,9 @@ impl narf_power::system_pm::AsyncSystemPm for SleepPm {
 }
 
 impl narf_power::device_pm::DevicePmOps for SleepPm {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        crate::domain::GRAPHICS
+    }
     /// The late step, interrupts gated: refuses a GT the asynchronous
     /// preparation did not stop.
     fn suspend(&self) -> Result<(), narf_power::device_pm::DeviceSuspendError> {

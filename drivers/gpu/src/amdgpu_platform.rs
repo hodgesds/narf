@@ -2334,6 +2334,9 @@ async fn resume_graphics() {
 /// clients are served.
 struct GraphicsSystemPm;
 impl narf_power::system_pm::AsyncSystemPm for GraphicsSystemPm {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        crate::domain::GRAPHICS
+    }
     fn prepare_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {
         alloc::boxed::Box::pin(async {
             prepare_graphics_suspend().await;
@@ -2369,7 +2372,7 @@ impl narf_power::system_pm::AsyncSystemPm for GraphicsSystemPm {
                 },
                 alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(false)),
                 |cleanup| {
-                    narf_scheduler::spawn(cleanup);
+                    crate::domain::spawn(cleanup);
                 },
             )
             .await
@@ -2440,7 +2443,7 @@ async fn gate_graphics_strix(graphics: &mut crate::amdgpu_strix_boot::StrixColdB
 ///
 /// [`DELAY_MS`]: crate::amdgpu_raphael_gfxoff::DELAY_MS
 pub(crate) fn schedule_gfx_off(allow: crate::amdgpu_raphael_gfxoff::Allow) {
-    narf_scheduler::spawn(async move {
+    crate::domain::spawn(async move {
         use core::fmt::Write as _;
         let delay = crate::amdgpu_raphael_gfxoff::DELAY_MS;
         narf_time::SleepUntil::new(narf_time::Deadline::after_ms(delay).as_instant()).await;
@@ -2469,7 +2472,7 @@ fn serve_clients(graphics: &mut crate::amdgpu_raphael_boot::ColdBoot) {
     // S3 with graphics up (`GraphicsPm`). Replaced by name on a rebuild.
     narf_power::system_pm::register_async_system_pm(
         "amdgpu-raphael-graphics",
-        alloc::sync::Arc::new(GraphicsSystemPm),
+        narf_lib::sync::shared_arc(GraphicsSystemPm),
     );
 }
 /// Publish the native Phoenix submitter after fresh preamble/frame proofs.
@@ -2562,7 +2565,7 @@ fn serve_clients_strix(graphics: &mut crate::amdgpu_strix_boot::StrixColdBoot) {
 ///
 /// [`DELAY_MS`]: crate::amdgpu_raphael_gfxoff::DELAY_MS
 pub(crate) fn schedule_gfx_off_phoenix(allow: crate::amdgpu_raphael_gfxoff::Allow) {
-    narf_scheduler::spawn(async move {
+    crate::domain::spawn(async move {
         use core::fmt::Write as _;
         let delay = crate::amdgpu_raphael_gfxoff::DELAY_MS;
         narf_time::SleepUntil::new(narf_time::Deadline::after_ms(delay).as_instant()).await;
@@ -2583,7 +2586,7 @@ pub(crate) fn schedule_gfx_off_phoenix(allow: crate::amdgpu_raphael_gfxoff::Allo
 ///
 /// [`DELAY_MS`]: crate::amdgpu_raphael_gfxoff::DELAY_MS
 pub(crate) fn schedule_gfx_off_strix(allow: crate::amdgpu_raphael_gfxoff::Allow) {
-    narf_scheduler::spawn(async move {
+    crate::domain::spawn(async move {
         use core::fmt::Write as _;
         let delay = crate::amdgpu_raphael_gfxoff::DELAY_MS;
         narf_time::SleepUntil::new(narf_time::Deadline::after_ms(delay).as_instant()).await;

@@ -490,7 +490,7 @@ pub fn fbdev_dpms(on: bool) {
 /// sequencer restarts from `Off` — the host has not sequenced the
 /// panel yet on a fresh probe.
 pub fn register_panel_owner() {
-    let dev = Arc::new(AmdgpuPanelBacklight::new());
+    let dev = narf_lib::sync::shared_arc(AmdgpuPanelBacklight::new());
     let ownership = narf_drivers_backlight::register_backlight(dev.clone());
     {
         let mut guard = BL_PM_STATE.lock();
@@ -500,7 +500,12 @@ pub fn register_panel_owner() {
             pm: BacklightPm::new(),
         });
     }
-    narf_power::device_pm::register_device_pm("amdgpu-bl", amdgpu_bl_suspend, amdgpu_bl_resume);
+    narf_power::device_pm::register_device_pm_in_domain(
+        "amdgpu-bl",
+        crate::domain::GRAPHICS,
+        amdgpu_bl_suspend,
+        amdgpu_bl_resume,
+    );
     let _ = writeln!(
         narf_console::Writer,
         "  amdgpu-backlight: {} registered ({:?})",

@@ -490,7 +490,7 @@ pub async unsafe fn run() -> Result<boot::Report, boot::Error> {
             )
         }?;
     }
-    narf_scheduler::spawn(prove_queue_interrupts());
+    crate::domain::spawn(prove_queue_interrupts());
     idle::start();
     if let Some(seed) = boot.power_seed().await {
         crate::amdgpu_navi48_power::start(seed);
@@ -565,12 +565,12 @@ fn register_submitter(
             boot.client_media_firmware_version(),
         );
         crate::amdgpu_cs::register_submitter_arena(card, submitter.clone());
-        narf_scheduler::spawn(watchdog(submitter));
+        crate::domain::spawn(watchdog(submitter));
         if SHADER_PROOF.load(core::sync::atomic::Ordering::Acquire)
             && matches!(boot.shader_result(), Some(Ok(_)))
         {
-            narf_scheduler::spawn(client_shaders::prove());
-            narf_scheduler::spawn(client_draw::prove());
+            crate::domain::spawn(client_shaders::prove());
+            crate::domain::spawn(client_draw::prove());
         }
     }
 }
@@ -816,7 +816,7 @@ async unsafe fn suspend_device(
         result
     };
     suspend_transition::Retained::new(operation, cancelled, |cleanup| {
-        narf_scheduler::spawn(cleanup);
+        crate::domain::spawn(cleanup);
     })
     .await
 }
@@ -1017,7 +1017,7 @@ async unsafe fn resume_device(runtime: bool) -> Result<boot::Report, boot::Error
         unsafe { resume_gated(runtime) }.await
     };
     suspend_transition::Retained::new(operation, Arc::new(AtomicBool::new(false)), |cleanup| {
-        narf_scheduler::spawn(cleanup);
+        crate::domain::spawn(cleanup);
     })
     .await
 }
@@ -1091,6 +1091,9 @@ impl Drop for SystemPmReference {
 }
 struct SystemPm;
 impl narf_power::system_pm::AsyncSystemPm for SystemPm {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        crate::domain::GRAPHICS
+    }
     fn prepare_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {
         alloc::boxed::Box::pin(async {
             // device_prepare: a runtime-PM reference for the transition,
@@ -1122,7 +1125,7 @@ impl narf_power::system_pm::AsyncSystemPm for SystemPm {
                 operation,
                 Arc::new(AtomicBool::new(false)),
                 |cleanup| {
-                    narf_scheduler::spawn(cleanup);
+                    crate::domain::spawn(cleanup);
                 },
             )
             .await
@@ -1135,7 +1138,10 @@ impl narf_power::system_pm::AsyncSystemPm for SystemPm {
 /// The caller accepts [`prepare_suspend`]'s contract for every user, as
 /// [`set_automatic_recovery`] does for recovery.
 pub unsafe fn register_system_pm() {
-    narf_power::system_pm::register_async_system_pm("amdgpu-navi48", Arc::new(SystemPm));
+    narf_power::system_pm::register_async_system_pm(
+        "amdgpu-navi48",
+        narf_lib::sync::shared_arc(SystemPm),
+    );
 }
 
 /// A withdrawn owner between `quiesce` and `restart`.
@@ -1542,7 +1548,7 @@ impl Submitter {
                     narf_console::Writer,
                     "amdgpu: navi48 {reason}; starting GPU recovery"
                 );
-                narf_scheduler::spawn(async {
+                crate::domain::spawn(async {
                     use core::fmt::Write as _;
                     // Kernel CPU writers stay off the boot framebuffer for
                     // the whole reset.
@@ -2429,7 +2435,7 @@ impl crate::amdgpu_cs::Submitter for Submitter {
                         }
                     })?;
                 if let Some(this) = worker {
-                    narf_scheduler::spawn(crate::amdgpu_cs::serve_queue(
+                    crate::domain::spawn(crate::amdgpu_cs::serve_queue(
                         this,
                         |s| &s.gang_queue,
                         Self::drain_gangs,
@@ -2490,7 +2496,7 @@ impl crate::amdgpu_cs::Submitter for Submitter {
             })?;
             if let Some(this) = worker {
                 let id = ring as usize;
-                narf_scheduler::spawn(crate::amdgpu_cs::serve_queue(
+                crate::domain::spawn(crate::amdgpu_cs::serve_queue(
                     this,
                     move |s| &s.queues[id],
                     move |s| Submitter::drain(s, id),
@@ -2800,8 +2806,8 @@ async fn prove_queue_interrupts() {
                     // The worker takes placement admission before its own
                     // native submissions acquire OWNER. This scope releases
                     // OWNER before that separately scheduled task can enter.
-                    narf_scheduler::spawn(client_shaders::prove());
-                    narf_scheduler::spawn(client_draw::prove());
+                    crate::domain::spawn(client_shaders::prove());
+                    crate::domain::spawn(client_draw::prove());
                 }
             }
         }
@@ -2942,7 +2948,7 @@ fn requeue_clears(completed: u32) {
         return;
     };
     if clearer.0.state.lock().requeue(completed) {
-        narf_scheduler::spawn(clearer.drain());
+        crate::domain::spawn(clearer.drain());
     }
 }
 /// One FIFO request: a fill, or a copy of a migration chunk.
@@ -3350,7 +3356,7 @@ impl crate::amdgpu_gem::VramClear for VramClearer {
             !core::mem::replace(&mut state.draining, true)
         };
         if start {
-            narf_scheduler::spawn(self.clone().drain());
+            crate::domain::spawn(self.clone().drain());
         }
         Ok(fence)
     }
@@ -4332,6 +4338,8 @@ fn publish_outputs() {
 /// Cursor hook published with the console's scanout: upload once, then
 /// move; hide with an off-screen move. Never waits for the owner.
 fn scanout_cursor(image: (u32, u32, &[u32]), position: Option<(i32, i32)>) -> bool {
+    // The text console calls this.
+    let _scope = crate::domain::enter();
     let pipe = CURSOR_PIPE.load(Ordering::Acquire);
     // The console's display (CRTC), whose bits the DRM cursor state keeps.
     let bit = pipe_crtc(pipe).map_or(0, |d| 1u8 << (d & 7));
@@ -4400,7 +4408,7 @@ fn defer_scanout_cursor(pipe: u8, bit: u8, image: Option<CursorImage>, position:
     let request = FAMS_CURSOR_REQUEST
         .fetch_add(1, Ordering::AcqRel)
         .wrapping_add(1);
-    narf_scheduler::spawn(async move {
+    crate::domain::spawn(async move {
         let mut owner = OWNER.lock().await;
         if *READ_GENERATION.lock() != generation
             || FAMS_CURSOR_REQUEST.load(Ordering::Acquire) != request
@@ -5674,7 +5682,7 @@ fn kick_presenters() {
 /// put it on the frame of every caller (the DRM flip path among them).
 #[inline(never)]
 fn spawn_presenter(display: u8) {
-    narf_scheduler::spawn(alloc::boxed::Box::pin(presenter(display)));
+    crate::domain::spawn(alloc::boxed::Box::pin(presenter(display)));
 }
 
 async fn presenter(display: u8) {
@@ -6322,7 +6330,7 @@ pub fn request_display_cursor_content(
         !core::mem::replace(&mut c.running, true)
     };
     if spawn {
-        narf_scheduler::spawn(drm_cursor_task(display));
+        crate::domain::spawn(drm_cursor_task(display));
     }
     true
 }
@@ -6341,7 +6349,7 @@ fn release_drm_cursors() {
         };
         drop(pending);
         if spawn {
-            narf_scheduler::spawn(drm_cursor_task(display));
+            crate::domain::spawn(drm_cursor_task(display));
         }
     }
 }
@@ -6358,7 +6366,7 @@ fn kick_drm_cursors() {
             !core::mem::replace(&mut c.running, true)
         };
         if spawn {
-            narf_scheduler::spawn(drm_cursor_task(display));
+            crate::domain::spawn(drm_cursor_task(display));
         }
     }
 }
@@ -6809,7 +6817,7 @@ static STREAM_DIRTY: core::sync::atomic::AtomicBool = core::sync::atomic::Atomic
 #[inline(never)]
 fn kick_stream_updater() {
     if stream_request(&STREAM_DIRTY, &STREAM_UPDATER) {
-        narf_scheduler::spawn(alloc::boxed::Box::pin(stream_updater()));
+        crate::domain::spawn(alloc::boxed::Box::pin(stream_updater()));
     }
 }
 /// Note new stream state; true when no updater runs and one must start.
@@ -6960,7 +6968,7 @@ fn kick_lfc_service() {
     {
         return;
     }
-    narf_scheduler::spawn(async {
+    crate::domain::spawn(async {
         let mut since = None;
         let mut lost = crate::amdgpu_navi48_dispatch::summary().display.lost;
         loop {
@@ -7704,7 +7712,7 @@ pub fn restore_displays() {
     // drm_fb_helper's restore commit takes every plane off the closed
     // clients' framebuffers (their pins go after it latches). Boxed: the
     // task's future is 12 KiB, which spawning by value put on this frame.
-    narf_scheduler::spawn(alloc::boxed::Box::pin(async {
+    crate::domain::spawn(alloc::boxed::Box::pin(async {
         let mut owner = OWNER.lock().await;
         if PRESENT_GATED.load(Ordering::Acquire) {
             return;
@@ -8500,7 +8508,7 @@ pub async unsafe fn monitor_displays(
 /// As for `modeset_displays`, for the lifetime of the spawned task.
 pub unsafe fn spawn_display_monitor(config: crate::amdgpu_navi48_boot::Configuration) {
     let generation = DISPLAY_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
-    narf_scheduler::spawn(async move {
+    crate::domain::spawn(async move {
         use core::fmt::Write;
         let mut displays = Displays {
             generation,

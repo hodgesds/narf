@@ -303,6 +303,10 @@ impl FbScanout for VirtioGpuScanout {
         // are polled — holding the global controller lock here masked
         // interrupts for the whole transfer on every flush.
         if let Some(d) = narf_drivers_virtio::gpu_pci::probed_device() {
+            // The DRM ioctls use the same queue, in the graphics domain.
+            let _scope = narf_scheduler::domain_scope::NestedDomainScope::enter(
+                narf_lib::id::DomainId::DRIVER_2,
+            );
             let _ = d.flush();
         }
     }
@@ -710,7 +714,9 @@ fn drm_scanout_geom() -> Option<narf_drivers_gpu::drm_fb_hook::ScanoutGeom> {
 /// framebuffer, because the scanout memory is about to be released.
 #[cfg(any(feature = "amdgpu", feature = "intel"))]
 fn external_scanout_changed(scanout: Option<narf_graphics_driver::generic::GenericFb>) {
-    match scanout {
+    // The display driver calls this from its own domain, and the console's
+    // tasks use what is set up here.
+    narf_lib::sync::with_shared_alloc(|| match scanout {
         Some(fb) => {
             if !adopt(fb) {
                 // Never leave the withdrawn mapping reachable if mapping the
@@ -721,7 +727,7 @@ fn external_scanout_changed(scanout: Option<narf_graphics_driver::generic::Gener
         None => {
             restore_boot_scanout();
         }
-    }
+    });
 }
 
 /// Rebase the generic-FB's base address to a remapped virt (e.g.
