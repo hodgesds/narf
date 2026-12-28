@@ -18,9 +18,11 @@ const REPLACE: u16 = NLM_F_REPLACE;
 const HDR: usize = nexthop::HDR_LEN;
 
 const NHA_ID: u16 = 1;
+const NHA_GROUP: u16 = 2;
 const NHA_BLACKHOLE: u16 = 4;
 const NHA_OIF: u16 = 5;
 const NHA_GATEWAY: u16 = 6;
+const NHA_FDB: u16 = 11;
 
 const ROUTER: [u8; 4] = [192, 0, 2, 1];
 const ROUTER6: [u8; 16] = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
@@ -52,6 +54,21 @@ fn via6(id: u32, oif: u32) -> Vec<u8> {
     body(AF_INET6, false, id, &attrs)
 }
 
+/// `struct nexthop_grp` for each number and weight.
+fn entries(members: &[(u32, u16)]) -> Vec<u8> {
+    let mut raw = Vec::new();
+    for (id, weight) in members {
+        raw.extend_from_slice(&id.to_ne_bytes());
+        raw.extend_from_slice(&(weight - 1).to_le_bytes());
+        raw.extend_from_slice(&[0; 2]);
+    }
+    raw
+}
+
+fn group(id: u32, members: &[(u32, u16)]) -> Vec<u8> {
+    body(0, false, id, &[(NHA_GROUP, &entries(members))])
+}
+
 fn add(net_ns_id: u64, flags: u16, body: &[u8]) -> i32 {
     request_in(net_ns_id, RTM_NEWNEXTHOP, flags, body)
 }
@@ -81,9 +98,25 @@ fn get(net_ns_id: u64, id: u32) -> Option<Vec<u8>> {
     (shown[4..6] == RTM_NEWNEXTHOP.to_ne_bytes()).then_some(shown)
 }
 
+/// The members of the group `id`, as [`entries`] has them.
+fn members(net_ns_id: u64, id: u32) -> Option<Vec<u8>> {
+    find_rtattr(&get(net_ns_id, id)?, HDR, NHA_GROUP)
+}
+
 fn id_of(message: &[u8]) -> u32 {
     let raw = find_rtattr(message, HDR, NHA_ID).and_then(|raw| raw.try_into().ok());
     raw.map_or(0, u32::from_ne_bytes)
+}
+
+/// The numbers of the objects that a dump with these attributes lists.
+fn listed(net_ns_id: u64, family: u8, attrs: &[(u16, &[u8])]) -> Vec<u32> {
+    let mut body = body(family, false, 0, attrs);
+    body[2] = 0;
+    let messages = answers(net_ns_id, RTM_GETNEXTHOP, NLM_F_DUMP, &body);
+    let shown = messages
+        .iter()
+        .filter(|message| message[4..6] == RTM_NEWNEXTHOP.to_ne_bytes());
+    shown.map(|message| id_of(message)).collect()
 }
 
 /// An object is shown as it was asked for, has the number of the request or a free
@@ -130,6 +163,13 @@ fn an_object_is_kept_by_its_number() -> TestResult {
         if of_second.as_deref() != Some(&oifs[1].to_ne_bytes()[..]) {
             return Err("a replaced object says what it said before");
         }
+        let second = oifs[1].to_ne_bytes();
+        if listed(NET, 0, &[]) != [1, 2, 3, 4, 5, 6, 7, 99]
+            || listed(NET, AF_INET6, &[]) != [6]
+            || listed(NET, 0, &[(NHA_OIF, &second)]) != [5, 6, 99]
+        {
+            return Err("a dump does not list the objects that it is asked for");
+        }
         if [del(NET, 99), del(NET, 99)] != [0, -ENOENT] || get(NET, 99).is_some() {
             return Err("a deleted object is still there");
         }
@@ -137,6 +177,58 @@ fn an_object_is_kept_by_its_number() -> TestResult {
     })
 }
 kernel_test_in!("net/nexthop", an_object_is_kept_by_its_number);
+
+/// A namespace that has no room for another object can still have those that it has say
+/// something else.
+fn an_object_needs_room_once() -> TestResult {
+    use crate::nexthop::{held_in, insert, remove_namespace, Config, Info, What};
+    const NET: u64 = 0x6e73_7297;
+    let ask = |id: u32, replace: bool, what: What, room: usize| {
+        let config = Config {
+            id,
+            protocol: 4,
+            replace,
+            create: true,
+            what,
+        };
+        insert(NET, config, room, &mut None).err()
+    };
+    let end = || {
+        What::Single(Info {
+            family: AF_INET,
+            iface: "".into(),
+            ifindex: 0,
+            gateway: None,
+            onlink: false,
+            blackhole: false,
+            fdb: true,
+        })
+    };
+    let group = |ids: &[u32]| What::Group {
+        members: ids.iter().map(|id| (*id, 1)).collect(),
+        fdb: true,
+        hw_stats: false,
+    };
+    let made = [
+        ask(1, false, end(), 1),
+        ask(2, false, end(), 1),
+        ask(3, false, end(), 0),
+        ask(1, true, end(), 0),
+        ask(10, false, group(&[1]), 1),
+        ask(10, false, group(&[1]), 2),
+        ask(10, true, group(&[2]), 0),
+        ask(10, true, group(&[1, 2]), 0),
+        ask(10, true, group(&[1, 2]), 1),
+    ];
+    let held = held_in(NET);
+    remove_namespace(NET);
+    const FULL: Option<i32> = Some(narf_lib::errno::ENOMEM as i32);
+    if made != [None, None, FULL, None, FULL, None, None, FULL, None] || held != 5 {
+        return TestResult::Fail("an object does not take the room that it needs");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/nexthop", an_object_needs_room_once);
 
 /// What `rtm_to_nh_config` refuses, and with which errno.
 fn an_object_that_leads_nowhere_is_refused() -> TestResult {
@@ -210,6 +302,92 @@ fn an_object_that_leads_nowhere_is_refused() -> TestResult {
 }
 kernel_test_in!("net/nexthop", an_object_that_leads_nowhere_is_refused);
 
+/// A group has members that are no groups themselves, each once and with a weight. It
+/// loses those that go, and goes with the last (`remove_nh_grp_entry`).
+fn a_group_goes_with_its_last_member() -> TestResult {
+    const NET: u64 = 0x6e73_7292;
+    with_devices(NET, |oifs| {
+        for (id, oif) in [(1, oifs[0]), (2, oifs[1]), (3, oifs[1])] {
+            if add(NET, CREATE, &via4(id, oif)) != 0 {
+                return Err("an object was refused");
+            }
+        }
+        // A weight of more than 256 has its upper half in a byte of its own.
+        let three = [(1, 1), (2, 3), (3, 1000)];
+        if add(NET, CREATE, &group(10, &three)) != 0 || members(NET, 10) != Some(entries(&three)) {
+            return Err("a group is not shown as it was given");
+        }
+        let mut unused = entries(&[(1, 1)]);
+        unused[7] = 1;
+        let wide = [0xff; 2];
+        let mut heavy = entries(&[(1, 1)]);
+        heavy[4..6].copy_from_slice(&wide);
+        let fdb = body(AF_INET, false, 4, &[(NHA_FDB, &[]), (NHA_GATEWAY, &ROUTER)]);
+        if add(NET, CREATE, &fdb) != 0 {
+            return Err("the other end of a tunnel was refused");
+        }
+        let refused = [
+            group(11, &[]),
+            group(11, &[(10, 1)]),
+            group(11, &[(11, 1)]),
+            group(11, &[(1, 1), (77, 1)]),
+            group(11, &[(1, 1), (1, 1)]),
+            group(11, &[(1, 1), (4, 1)]),
+            body(0, false, 11, &[(NHA_GROUP, &entries(&[(1, 1)])[..4])]),
+            body(0, false, 11, &[(NHA_GROUP, &unused)]),
+            body(0, false, 11, &[(NHA_GROUP, &heavy)]),
+            body(AF_INET, false, 11, &[(NHA_GROUP, &entries(&[(1, 1)]))]),
+            body(
+                0,
+                false,
+                11,
+                &[(NHA_GROUP, &entries(&[(1, 1)])), (NHA_BLACKHOLE, &[])],
+            ),
+        ];
+        if refused.iter().any(|body| add(NET, CREATE, body) != -EINVAL) {
+            return Err("a group that makes no sense was taken");
+        }
+        // One kind does not take the place of the other.
+        if add(NET, REPLACE, &group(1, &[(2, 1)])) != -EINVAL
+            || add(NET, REPLACE, &via4(10, oifs[0])) != -EINVAL
+        {
+            return Err("a group and an object that is none were taken for each other");
+        }
+        if add(NET, REPLACE, &group(10, &[(1, 2), (2, 2)])) != 0
+            || add(NET, CREATE, &group(12, &[(2, 1)])) != 0
+        {
+            return Err("a group was not replaced");
+        }
+        let mut gone = body(0, false, 2, &[]);
+        gone[2] = 0;
+        let told = answers(NET, RTM_DELNEXTHOP, NLM_F_ECHO, &gone);
+        let told: Vec<(u16, u32)> = told
+            .iter()
+            .map(|m| (u16::from_ne_bytes([m[4], m[5]]), id_of(m)))
+            .collect();
+        let want = [
+            (RTM_DELNEXTHOP, 2),
+            (RTM_NEWNEXTHOP, 10),
+            (RTM_DELNEXTHOP, 12),
+        ];
+        if told != want {
+            return Err("the listeners are not told what became of the groups");
+        }
+        if members(NET, 10) != Some(entries(&[(1, 2)])) || get(NET, 12).is_some() {
+            return Err("a group has a member that is gone");
+        }
+        // NHA_GROUPS.
+        if listed(NET, 0, &[(9, &[])]) != [10] {
+            return Err("a dump of the groups has something else");
+        }
+        if del(NET, 10) != 0 || get(NET, 1).is_none() || crate::nexthop::held_in(NET) != 3 {
+            return Err("a group took its members with it");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/nexthop", a_group_goes_with_its_last_member);
+
 /// `nh_netdev_event`: an object goes when its device is set down, loses its carrier or
 /// is gone, and the last ones with their namespace.
 fn an_object_goes_with_its_device() -> TestResult {
@@ -219,33 +397,33 @@ fn an_object_goes_with_its_device() -> TestResult {
             let made = [
                 add(NET, CREATE, &via4(1, oifs[0])),
                 add(NET, CREATE, &via6(2, oifs[1])),
+                add(NET, CREATE, &group(3, &[(1, 1), (2, 1)])),
             ];
-            made == [0; 2]
+            made == [0; 3]
         };
-        let there = || [1, 2].map(|id| get(NET, id).is_some());
-        if !make() || there() != [true; 2] {
+        if !make() {
             return Err("objects were refused");
         }
         set_link_state(DEVS[0], false);
-        if there() != [false, true] {
+        if listed(NET, 0, &[]) != [2, 3] || members(NET, 3) != Some(entries(&[(2, 1)])) {
             return Err("an object outlived the state of its device");
         }
         if add(NET, CREATE, &via4(1, oifs[0])) != -(narf_lib::errno::ENETDOWN as i32) {
             return Err("an object out of a device that is down was taken");
         }
         set_link_state(DEVS[0], true);
-        if del(NET, 2) != 0 || !make() {
+        if del(NET, 3) != 0 || del(NET, 2) != 0 || !make() {
             return Err("the objects were not made again");
         }
         set_link_metadata(DEVS[1], false, None, None);
-        if there() != [true, false] {
+        if listed(NET, 0, &[]) != [1, 3] {
             return Err("an object outlived the carrier of its device");
         }
         set_link_metadata(DEVS[1], true, None, None);
         let dellink = link_ops::rtnl_link_ops_get("dummy").and_then(|ops| ops.dellink);
         dellink.ok_or("dummy dellink")?(DEVS[0]).map_err(|_| "a device was not deleted")?;
-        if there() != [false; 2] || crate::nexthop::held_in(NET) != 0 {
-            return Err("an object outlived its device");
+        if !listed(NET, 0, &[]).is_empty() || crate::nexthop::held_in(NET) != 0 {
+            return Err("an object or a group outlived its device");
         }
         if add(NET, CREATE, &via4(1, oifs[1])) != 0 {
             return Err("an object was refused");

@@ -4261,7 +4261,7 @@ pub fn build_replies_and_notifications_in(
                 // The listeners are told by it. LINUX-GAP: NLM_F_ECHO of the others.
                 nexthop::change(request, &hdr, &authority, &mut msg).map(|told| {
                     if hdr.flags & NLM_F_ECHO != 0 {
-                        replies.push(told);
+                        replies.extend(told);
                     }
                 })
             } else {

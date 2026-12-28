@@ -41,7 +41,7 @@ use super::{
     EOPNOTSUPP, NLMSG_HDRLEN, NLM_F_MULTI, NTF_ROUTER, NUD_DELAY, NUD_INCOMPLETE, NUD_PROBE,
     NUD_REACHABLE, NUD_STALE, RTM_GETACTION, RTM_GETADDR, RTM_GETADDRLABEL, RTM_GETLINK,
     RTM_GETMDB, RTM_GETNEIGH, RTM_GETNEXTHOP, RTM_GETNSID, RTM_GETQDISC, RTM_GETROUTE, RTM_GETRULE,
-    RTM_GETTCLASS, RTM_GETTFILTER, RTN_UNICAST,
+    RTM_GETTCLASS, RTM_GETTFILTER, RTM_NEWNEXTHOP, RTN_UNICAST,
 };
 
 use super::stats::{self, RTM_GETSTATS};
@@ -2172,9 +2172,6 @@ fn dump_action(d: &mut Dump<'_>) -> Result<(), i32> {
 
 const IFADDRLBLMSG_LEN: usize = 12;
 const BR_PORT_MSG_LEN: usize = 8;
-const NHMSG_LEN: usize = 8;
-const NHA_OIF: usize = 5;
-const NHA_MASTER: usize = 10;
 
 /// `ip6addrlbl_dump` / `ip6addrlbl_valid_dump_req` (net/ipv6/addrlabel.c).
 fn dump_addrlabel(d: &mut Dump<'_>) -> Result<(), i32> {
@@ -2375,27 +2372,32 @@ fn dump_mdb(d: &mut Dump<'_>) -> Result<(), i32> {
 
 /// `rtm_dump_nexthop` / `nh_valid_dump_req` (net/ipv4/nexthop.c). The
 /// nexthop dump validates with `nlmsg_parse` (NL_VALIDATE_STRICT) whether or
-/// not the socket asked for strict checking. LINUX-GAP: it lists no object.
+/// not the socket asked for strict checking.
 fn dump_nexthop(d: &mut Dump<'_>) -> Result<(), i32> {
+    use super::nexthop::{self, NHA_GROUPS, NHA_MASTER, NHA_OIF, NHA_OP_FLAGS};
     let tb = nlmsg_parse(
         d.req,
-        NHMSG_LEN,
+        nexthop::HDR_LEN,
         &RTM_NH_POLICY_DUMP,
         NL_VALIDATE_STRICT,
         &mut d.cb.extack,
     )?;
+    let word = |kind: u16| tb[usize::from(kind)].map_or(0, |attr| attr_u32(d.req, attr));
+    let filter = nexthop::Filter {
+        groups: tb[usize::from(NHA_GROUPS)].is_some(),
+        family: byte(d.req, NLMSG_HDRLEN),
+        dev: word(NHA_OIF),
+        master: word(NHA_MASTER),
+    };
+    let op_flags = word(NHA_OP_FLAGS);
     // `__nh_valid_dump_req`.
-    if let Some(attr) = tb[NHA_OIF] {
-        if attr_u32(d.req, attr) > i32::MAX as u32 {
-            d.cb.extack.set("Invalid device index");
-            return Err(EINVAL);
-        }
+    if filter.dev > i32::MAX as u32 {
+        d.cb.extack.set("Invalid device index");
+        return Err(EINVAL);
     }
-    if let Some(attr) = tb[NHA_MASTER] {
-        if attr_u32(d.req, attr) > i32::MAX as u32 {
-            d.cb.extack.set("Invalid master device index");
-            return Err(EINVAL);
-        }
+    if filter.master > i32::MAX as u32 {
+        d.cb.extack.set("Invalid master device index");
+        return Err(EINVAL);
     }
     // nh_scope, nh_protocol, resvd, nh_flags.
     if byte(d.req, NLMSG_HDRLEN + 1) != 0
@@ -2407,7 +2409,22 @@ fn dump_nexthop(d: &mut Dump<'_>) -> Result<(), i32> {
             .set("Invalid values in header for nexthop dump request");
         return Err(EINVAL);
     }
-    Ok(())
+    // `rtm_dump_walk_nexthops`: the place is the number to go on with.
+    loop {
+        let (objects, generation) = crate::nexthop::list_from(d.net_ns_id, d.place.index);
+        d.cb.seq = generation;
+        if objects.is_empty() {
+            return Ok(());
+        }
+        for shown in objects {
+            if filter.passes(&shown) {
+                let message = nexthop::build(&shown, RTM_NEWNEXTHOP, NLM_F_MULTI, d.seq, op_flags);
+                d.push_checked(message, 0)?;
+            }
+            d.place.index = shown.id as usize + 1;
+        }
+        d.reader.cond_resched();
+    }
 }
 
 /// The attributes of a request after a header of `header` bytes:

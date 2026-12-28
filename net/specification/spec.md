@@ -1582,16 +1582,23 @@ as are tunnels (RTA_ENCAP) and gateways of the other family (RTA_VIA).
 
 **Next hop objects** (`nexthop`, `ip nexthop`). RTM_NEWNEXTHOP makes one with a
 number of the namespace, or the next free one if it asks for none: a device with or
-without a gateway, a blackhole, or the other end of a tunnel (NHA_FDB). The device has
+without a gateway, a blackhole, the other end of a tunnel (NHA_FDB), or a group of
+others with a weight of 1 to 65535 each (NHA_GROUP). A group is not in a group, a
+blackhole only alone, and the ends of tunnels only with each other. The device has
 to be up and to have carrier, and the gateway is checked as that of a route.
-NLM_F_REPLACE has an object say something else, and RTM_DELNEXTHOP deletes it. The
-objects of a device go when that is set down, loses its carrier or is unregistered
-(`nh_netdev_event`), without a message, and all go with their namespace.
-RTM_GETNEXTHOP answers for one number. RTNLGRP_NEXTHOP hears of what is made, changed
-and deleted, and so does a sender with NLM_F_ECHO. All but the reading needs
-CAP_NET_ADMIN over the namespace. An object counts towards the 65536 addresses, routes
-and rules that a namespace other than the initial one has at most. LINUX-GAP: groups
-(NHA_GROUP) and tunnels (NHA_ENCAP) are `EOPNOTSUPP`, and a dump lists none.
+NLM_F_REPLACE has an object say something else, in its groups too; a group never
+takes the place of an object that is none, nor the other way round. RTM_DELNEXTHOP
+takes the object out of its groups, and a group goes with its last member. So do the
+objects of a device that is set down, loses its carrier or is unregistered
+(`nh_netdev_event`), without a message, and all with their namespace. RTM_GETNEXTHOP
+answers for one number, or dumps them in the order of these, by family, device,
+master (NHA_MASTER) or groups alone (NHA_GROUPS), with the packets of each member if
+asked (NHA_OP_FLAGS). RTNLGRP_NEXTHOP hears of what is made, changed and deleted, and
+so does a sender with NLM_F_ECHO. All but the reading needs CAP_NET_ADMIN over the
+namespace. An object counts towards the 65536 addresses, routes and rules that a
+namespace other than the initial one has at most, and so does each member of a group.
+LINUX-GAP: groups that keep a flow where it is (NHA_GROUP_TYPE 1, NHA_RES_GROUP,
+RTM_NEWNEXTHOPBUCKET) and tunnels (NHA_ENCAP) are `EOPNOTSUPP`.
 
 **Routes that refuse packets.** A route of type blackhole, unreachable or
 prohibit in either family answers a lookup with `EINVAL`, `EHOSTUNREACH` or
@@ -1918,8 +1925,8 @@ bridge-family neighbor dumps report bridge and vxlan forwarding
 tables; multicast-database dumps report a bridge's snooped and
 permanent groups by group address; address-label dumps report the
 namespace's label table, seeded with Linux's defaults. The matching
-add/delete requests work. Filters and actions do not exist yet, and nexthop
-objects are not listed, so their dumps are empty, terminated by `NLMSG_DONE`.
+add/delete requests work. Filters and actions do
+not exist yet, so their dumps are empty, terminated by `NLMSG_DONE`.
 A dump's first datagram is sized by the table's largest message
 (`min_dump_alloc`), a namespace's devices are kept together so its
 listing looks at no other namespace's, a WireGuard listing ends when
@@ -3432,7 +3439,7 @@ object goes, whoever removes it, and a refusal is Linux's errno.
 | --- | --- | --- |
 | IPv4 and IPv6 address, with its prefix route | yes | `ENOBUFS` |
 | IPv4 route, IPv6 route, rule | yes | `ENOBUFS`, `ENOMEM`, `ENOMEM` |
-| next hop object | yes (Linux does not) | `ENOMEM` |
+| next hop object, with the members of a group | yes (Linux does not) | `ENOMEM` |
 | device made by a program, with its counters | yes | `ENOMEM` |
 | network namespace with its `lo` (`NETWORK_NAMESPACE_MEMORY`, by the caller of `create_network_namespace`) | yes | `ENOMEM` |
 | nftables table, chain, rule, set, element | yes | `ENOMEM` |

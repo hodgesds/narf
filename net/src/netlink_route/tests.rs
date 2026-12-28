@@ -1097,7 +1097,7 @@ narf_kernel_test::kernel_test_in!("net/netlink_route", getqdisc_dump_ignores_ifi
 fn absent_optional_collections_return_empty_completed_dumps() -> narf_kernel_test::TestResult {
     // Each request carries its full family header. RTM_GETADDRLABEL is only
     // registered for PF_INET6 and RTM_GETMDB only for PF_BRIDGE.
-    // Filters and actions do not exist yet, and nexthop objects are not listed.
+    // Filters and actions do not exist yet, and nobody made a nexthop object.
     for (msg_type, family, hdrlen) in [
         (RTM_GETTFILTER, 0, 20),
         (RTM_GETACTION, 0, 4),
