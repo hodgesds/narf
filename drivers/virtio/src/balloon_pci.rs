@@ -229,10 +229,6 @@ impl VirtioBalloonPci {
         let deflate_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::MEMORY_MGR)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
 
-        // DRIVER_OK.
-        // SAFETY: caller-owned device.
-        unsafe { driver_ok(&common) };
-
         // SAFETY: Virtqueue::new wipes the layout regions; the
         // backing pages may be recycled (alloc_frame doesn't zero).
         // SAFETY: Valid MMIO bounds or trusted driver environment
@@ -273,6 +269,11 @@ impl VirtioBalloonPci {
         } else {
             None
         };
+        // Nothing may fail from here on: the device would go on using queues
+        // and buffers that the error path frees.
+        // SAFETY: caller-owned device.
+        unsafe { driver_ok(&common) };
+
         // Seed `actual` from config: a balloon the host already
         // inflated before probe is not ours to zero.
         let actual = device_cfg

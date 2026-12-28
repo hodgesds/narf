@@ -159,7 +159,16 @@ impl VirtioP9Pci {
         let (q_buf, mut requestq, request_notify_off) = unsafe { setup_queue(&dma, &common, 0) }?;
 
         requestq.set_event_idx(event_idx);
-        // SAFETY: same.
+        let pool = narf_io::dma_alloc_coherent(&dma, 8192, DomainId::DRIVER_1)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
+        // SAFETY: page-sized DMA.
+        unsafe {
+            core::ptr::write_bytes(pool.cpu_mut_ptr::<u8>(), 0, 8192);
+        }
+
+        // Nothing may fail from here on: the device would go on using queues
+        // and buffers that the error path frees.
+        // SAFETY: identity-mapped MMIO.
         unsafe {
             common.write8(
                 CC_DEVICE_STATUS,
@@ -168,13 +177,6 @@ impl VirtioP9Pci {
                     | VIRTIO_STATUS_FEATURES_OK
                     | VIRTIO_STATUS_DRIVER_OK) as u8,
             );
-        }
-
-        let pool = narf_io::dma_alloc_coherent(&dma, 8192, DomainId::DRIVER_1)
-            .map_err(|_| VirtioPciError::BarMapFailed)?;
-        // SAFETY: page-sized DMA.
-        unsafe {
-            core::ptr::write_bytes(pool.cpu_mut_ptr::<u8>(), 0, 8192);
         }
 
         Ok(Self {

@@ -33,7 +33,7 @@ use crate::pci::{
     bring_up, discover, driver_ok, fail, map_cap, queue_max, setup_queue, VirtioCaps,
     VirtioPciError, VirtioRegion, CC_DEVICE_STATUS, VIRTIO_RING_F_EVENT_IDX,
 };
-use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
+use crate::queue::{keepable, VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
 use crate::req_gate::ReqGate;
 
 pub const VIRTIO_PMEM_PCI_VENDOR: u16 = 0x1AF4;
@@ -254,7 +254,7 @@ impl VirtioPmemPci {
             // SAFETY: live common-cfg mapping owned by this driver.
             unsafe { self.common.write8(CC_DEVICE_STATUS, 0) };
             // The reset is not confirmed, so the scratch outlives it.
-            let scratch = Arc::new(scratch);
+            let scratch = keepable(scratch);
             if let Some(q) = self.queue.lock().as_mut() {
                 q.abandon(head, Some(scratch));
             }
@@ -280,7 +280,7 @@ impl VirtioPmemPci {
     }
 }
 
-static CONTROLLER: IrqSafeSpinLock<Option<VirtioPmemPci>> = IrqSafeSpinLock::new(None);
+static CONTROLLER: IrqSafeSpinLock<Option<Arc<VirtioPmemPci>>> = IrqSafeSpinLock::new(None);
 
 pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf_bus::ProbeError> {
     if CONTROLLER.lock().is_some() {
@@ -299,7 +299,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         Ok(d) => d,
         Err(_) => return Err(narf_bus::ProbeError::BadDevice),
     };
-    *CONTROLLER.lock() = Some(dev);
+    *CONTROLLER.lock() = Some(Arc::new(dev));
     Ok(())
 }
 
@@ -319,8 +319,11 @@ pub fn is_probed() -> bool {
     CONTROLLER.lock().is_some()
 }
 
+/// Run `f` on the device. No lock is held meanwhile: a flush waits for
+/// the device, for up to five seconds.
 pub fn with_controller<R>(f: impl FnOnce(&VirtioPmemPci) -> R) -> Option<R> {
-    CONTROLLER.lock().as_ref().map(f)
+    let dev = CONTROLLER.lock().clone()?;
+    Some(f(&dev))
 }
 
 #[cfg(any(test, feature = "kernel-test"))]

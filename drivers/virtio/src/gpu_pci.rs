@@ -109,6 +109,7 @@ const RESP_OK_DISPLAY_INFO: u32 = 0x1101;
 const RESP_OK_CAPSET_INFO: u32 = 0x1102;
 const RESP_OK_CAPSET: u32 = 0x1103;
 const RESP_OK_MAP_INFO: u32 = 0x1106;
+const RESP_ERR_INVALID_RESOURCE_ID: u32 = 0x1203;
 
 /// Upper bound on capsets we enumerate. The virtio-gpu spec caps
 /// `num_capsets`; a handful (VIRGL, VIRGL2, VENUS, CROSS_DOMAIN, DRM, …) is
@@ -413,18 +414,6 @@ impl VirtioGpuPci {
 
         ctrl_q.set_event_idx(event_idx);
         cursor_q.set_event_idx(event_idx);
-        // DRIVER_OK.
-        // SAFETY: same.
-        unsafe {
-            common.write8(
-                CC_DEVICE_STATUS,
-                (VIRTIO_STATUS_ACKNOWLEDGE
-                    | VIRTIO_STATUS_DRIVER
-                    | VIRTIO_STATUS_FEATURES_OK
-                    | VIRTIO_STATUS_DRIVER_OK) as u8,
-            );
-        }
-
         // Buffers for the request/response pair. Mesa's opaque VirGL command
         // streams can span multiple pages; responses remain bounded to one
         // page (the largest enumerated capset currently fits in 1,408 bytes).
@@ -470,6 +459,20 @@ impl VirtioGpuPci {
         // stable. Four MiB covers the normal QEMU GTK desktop mode.
         let scanout_buf = narf_io::dma_alloc_coherent(&dma, MAX_SCANOUT_BYTES, DomainId::DRIVER_2)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
+
+        // Nothing may fail from here on: the device would go on using queues
+        // and buffers that the error path frees.
+        // DRIVER_OK.
+        // SAFETY: identity-mapped MMIO.
+        unsafe {
+            common.write8(
+                CC_DEVICE_STATUS,
+                (VIRTIO_STATUS_ACKNOWLEDGE
+                    | VIRTIO_STATUS_DRIVER
+                    | VIRTIO_STATUS_FEATURES_OK
+                    | VIRTIO_STATUS_DRIVER_OK) as u8,
+            );
+        }
 
         let me = Self {
             dma,
@@ -524,10 +527,12 @@ impl VirtioGpuPci {
         for index in 0..MAX_CAPSETS {
             let mut request = [0u8; cmd::GET_CAPSET_INFO_LEN];
             cmd::build_get_capset_info(&mut request, index);
-            self.write_raw_request(&request);
-            // SAFETY: response DMA lands in `resp_buf`, serialised by the gate;
-            // RESP_CAPSET_INFO_LEN (40) is well within its 4 KiB.
-            if unsafe { self.submit(request.len(), cmd::RESP_CAPSET_INFO_LEN) }.is_err() {
+            let sent = self.write_raw_request(&request).and_then(|()| {
+                // SAFETY: response DMA lands in `resp_buf`, serialised by the
+                // gate; RESP_CAPSET_INFO_LEN (40) is well within its 4 KiB.
+                unsafe { self.submit(request.len(), cmd::RESP_CAPSET_INFO_LEN) }
+            });
+            if sent.is_err() {
                 break;
             }
             if self.response_type() != RESP_OK_CAPSET_INFO {
@@ -633,7 +638,7 @@ impl VirtioGpuPci {
         let _gate = ReqGate::acquire(&self.req_gate);
         let mut request = [0u8; cmd::CTX_CREATE_LEN];
         cmd::build_ctx_create(&mut request, ctx_id, context_init, b"narf-virgl");
-        self.write_raw_request(&request);
+        self.write_raw_request(&request)?;
         // SAFETY: request/response DMA and controlq were constructed at
         // bring-up; the gate protects the shared request buffer.
         unsafe { self.submit(request.len(), HDR_LEN)? };
@@ -689,7 +694,7 @@ impl VirtioGpuPci {
             size,
             entries,
         );
-        self.write_raw_request(&request[..n]);
+        self.write_raw_request(&request[..n])?;
         // SAFETY: gate held; req/resp DMA prepared at bring-up.
         unsafe { self.submit(n, HDR_LEN)? };
         if self.response_type() != RESP_OK_NODATA {
@@ -766,7 +771,7 @@ impl VirtioGpuPci {
             size,
             &[],
         );
-        self.write_raw_request(&request[..n]);
+        self.write_raw_request(&request[..n])?;
         // SAFETY: gate held; req/resp DMA prepared at bring-up.
         unsafe { self.submit(n, HDR_LEN)? };
         if self.response_type() != RESP_OK_NODATA {
@@ -784,7 +789,7 @@ impl VirtioGpuPci {
         let _gate = ReqGate::acquire(&self.req_gate);
         let mut request = [0u8; cmd::RESOURCE_MAP_BLOB_LEN];
         cmd::build_resource_map_blob(&mut request, resource_id, offset);
-        self.write_raw_request(&request);
+        self.write_raw_request(&request)?;
         // SAFETY: gate held; req/resp DMA prepared at bring-up. The response is
         // virtio_gpu_resp_map_info (header + map_info + padding = 32 bytes).
         unsafe { self.submit(request.len(), HDR_LEN + 8)? };
@@ -819,7 +824,7 @@ impl VirtioGpuPci {
 
         let mut create = [0u8; cmd::RESOURCE_CREATE_3D_LEN];
         cmd::build_resource_create_3d(&mut create, resource);
-        self.write_raw_request(&create);
+        self.write_raw_request(&create)?;
         // SAFETY: the request gate serialises controlQ + request DMA use.
         unsafe { self.submit(create.len(), HDR_LEN)? };
         if self.response_type() != RESP_OK_NODATA {
@@ -838,7 +843,7 @@ impl VirtioGpuPci {
             ctx_id,
             resource.resource_id,
         );
-        self.write_raw_request(&attach);
+        self.write_raw_request(&attach)?;
         // SAFETY: same gate and coherent request/response buffers.
         unsafe { self.submit(attach.len(), HDR_LEN)? };
         if self.response_type() != RESP_OK_NODATA {
@@ -866,7 +871,7 @@ impl VirtioGpuPci {
             ctx_id,
             resource_id,
         );
-        self.write_raw_request(&request);
+        self.write_raw_request(&request)?;
         // SAFETY: the request gate protects the shared controlQ buffers.
         unsafe { self.submit(request.len(), HDR_LEN)? };
         if self.response_type() != RESP_OK_NODATA {
@@ -1223,7 +1228,7 @@ impl VirtioGpuPci {
             ctx_id,
             transfer,
         );
-        self.write_raw_request(&request);
+        self.write_raw_request(&request)?;
         // SAFETY: gate protects the shared controlQ buffers.
         unsafe { self.submit(request.len(), HDR_LEN)? };
         if self.response_type() != RESP_OK_NODATA {
@@ -1249,7 +1254,7 @@ impl VirtioGpuPci {
             ctx_id,
             transfer,
         );
-        self.write_raw_request(&request);
+        self.write_raw_request(&request)?;
         // SAFETY: gate protects the shared controlQ buffers.
         unsafe { self.submit(request.len(), HDR_LEN)? };
         if self.response_type() != RESP_OK_NODATA {
@@ -1276,7 +1281,7 @@ impl VirtioGpuPci {
             ctx_id,
             resource_id,
         );
-        self.write_raw_request(&request);
+        self.write_raw_request(&request)?;
         // SAFETY: gate protects the shared controlQ buffers.
         unsafe { self.submit(request.len(), HDR_LEN)? };
         if self.response_type() != RESP_OK_NODATA {
@@ -1287,6 +1292,9 @@ impl VirtioGpuPci {
 
     /// Drop the host's final resource reference. Callers must keep every DMA
     /// backing segment alive if this command fails.
+    ///
+    /// A host that knows no such resource has nothing of it: it takes requests
+    /// in order, so a create that timed out before has run by now.
     pub fn unref_virgl_resource(&self, resource_id: u32) -> Result<(), VirtioPciError> {
         if resource_id == 0 {
             return Err(VirtioPciError::DeviceRejectedFeatures);
@@ -1297,13 +1305,13 @@ impl VirtioGpuPci {
         // incorrect 28 vs 32").
         let mut unref_body = [0u8; 8];
         unref_body[0..4].copy_from_slice(&resource_id.to_le_bytes());
-        self.write_request(CMD_RESOURCE_UNREF, &unref_body);
+        self.write_request(CMD_RESOURCE_UNREF, &unref_body)?;
         // SAFETY: same request gate and coherent buffers.
         unsafe { self.submit(HDR_LEN + unref_body.len(), HDR_LEN)? };
-        if self.response_type() != RESP_OK_NODATA {
-            return Err(VirtioPciError::DeviceRejectedFeatures);
+        match self.response_type() {
+            RESP_OK_NODATA | RESP_ERR_INVALID_RESOURCE_ID => Ok(()),
+            _ => Err(VirtioPciError::DeviceRejectedFeatures),
         }
-        Ok(())
     }
 
     /// Compatibility helper for callers that still own one context-local
@@ -1354,7 +1362,7 @@ impl VirtioGpuPci {
         let _gate = ReqGate::acquire(&self.req_gate);
         let mut request = [0u8; cmd::GET_CAPSET_LEN];
         cmd::build_get_capset(&mut request, capset_id, capset_version);
-        self.write_raw_request(&request);
+        self.write_raw_request(&request)?;
         // SAFETY: response DMA is a 4 KiB buffer, serialised by the gate.
         unsafe { self.submit(request.len(), self.resp_buf.len())? };
         if self.response_type() != RESP_OK_CAPSET {
@@ -1649,6 +1657,11 @@ impl VirtioGpuPci {
             return Err(VirtioPciError::NoQueues);
         }
         if !done {
+            // The request and its scratch buffers are still the device's:
+            // `scratch_returned` keeps the next request off them.
+            if let Some(q) = self.ctrl_q.lock().as_mut() {
+                q.abandon(head, None);
+            }
             return Err(VirtioPciError::CompletionTimeout);
         }
         let mut g = self.ctrl_q.lock();
@@ -1658,9 +1671,48 @@ impl VirtioGpuPci {
         Ok(())
     }
 
+    /// Wait until the scratch buffers are the driver's to write. After a
+    /// request that timed out they are the device's, which may read the one
+    /// and write the other until it returns the chain. The device takes
+    /// requests in order, so this waits no longer than the next request would
+    /// have, had it been queued behind the late one as Linux does.
+    ///
+    /// Caller holds the request gate.
+    fn scratch_returned(&self) -> Result<(), VirtioPciError> {
+        let late = || {
+            self.ctrl_q
+                .lock()
+                .as_ref()
+                .is_some_and(Virtqueue::has_abandoned)
+        };
+        if !late() {
+            return Ok(());
+        }
+        // As in `submit`: a cursor pump that flushes on this CPU must see that
+        // the gate is held here.
+        let prev_submit_cpu = self
+            .req_gate_submit_cpu
+            .swap(narf_lib::percpu::current_cpu(), Ordering::Relaxed);
+        let returned = narf_scheduler::responsive_spin_until(
+            || {
+                self.reap_fenced_locked();
+                !late()
+            },
+            narf_time::Deadline::after_ms(1_000),
+        );
+        self.req_gate_submit_cpu
+            .store(prev_submit_cpu, Ordering::Relaxed);
+        if returned {
+            Ok(())
+        } else {
+            Err(VirtioPciError::CompletionTimeout)
+        }
+    }
+
     /// Internal: write a 24-byte ctrl_hdr at offset 0 of req_buf,
     /// followed by `body_bytes` starting at offset 24.
-    fn write_request(&self, cmd: u32, body: &[u8]) {
+    fn write_request(&self, cmd: u32, body: &[u8]) -> Result<(), VirtioPciError> {
+        self.scratch_returned()?;
         // SAFETY: req_buf is 4 KiB; we write 24 + body.len() <= 4096.
         unsafe {
             // ctrl_hdr fields: type, flags, fence_id_lo, fence_id_hi,
@@ -1673,23 +1725,26 @@ impl VirtioGpuPci {
                                                                                   // Bulk copy the body — coherent DMA memory, not MMIO, so
                                                                                   // per-byte volatile buys nothing (see the virtio-blk DMA
                                                                                   // copy fix). Ordering vs. the device is provided by the
-                                                                                  // SeqCst fence before the notify write in `submit`.
+                                                                                  // ring's own write barrier in `submit`.
             core::ptr::copy_nonoverlapping(
                 body.as_ptr(),
                 self.req_buf.cpu_mut_ptr_at::<u8>(24),
                 body.len(),
             );
         }
+        Ok(())
     }
 
     /// Copy a complete virtio-gpu wire request into the shared coherent
     /// request buffer. Used by typed 3D builders which carry a non-zero
     /// context id in the common header.
-    fn write_raw_request(&self, request: &[u8]) {
+    fn write_raw_request(&self, request: &[u8]) -> Result<(), VirtioPciError> {
         assert!(request.len() <= self.req_buf.len());
+        self.scratch_returned()?;
         // SAFETY: `req_buf` is coherent, kernel-mapped DMA memory and the
         // caller has bounded `request` to its allocation length. Ordering
-        // against the device is provided by `submit`'s fence before notify.
+        // against the device is provided by the ring's write barrier in
+        // `submit`.
         unsafe {
             core::ptr::copy_nonoverlapping(
                 request.as_ptr(),
@@ -1697,6 +1752,7 @@ impl VirtioGpuPci {
                 request.len(),
             );
         }
+        Ok(())
     }
 
     /// Internal: read the response type word from the start of resp_buf.
@@ -1710,7 +1766,7 @@ impl VirtioGpuPci {
         &self,
         out: &mut [DisplayMode; MAX_SCANOUTS],
     ) -> Result<(), VirtioPciError> {
-        self.write_request(CMD_GET_DISPLAY_INFO, &[]);
+        self.write_request(CMD_GET_DISPLAY_INFO, &[])?;
         // SAFETY: req/resp buffers prepared.
         unsafe {
             self.submit(HDR_LEN, HDR_LEN + MAX_SCANOUTS * 24)?;
@@ -1777,7 +1833,7 @@ impl VirtioGpuPci {
         body[4..8].copy_from_slice(&format.to_le_bytes());
         body[8..12].copy_from_slice(&w.to_le_bytes());
         body[12..16].copy_from_slice(&h.to_le_bytes());
-        self.write_request(CMD_RESOURCE_CREATE_2D, &body);
+        self.write_request(CMD_RESOURCE_CREATE_2D, &body)?;
         // SAFETY: req/resp prepared.
         unsafe {
             self.submit(HDR_LEN + 16, HDR_LEN)?;
@@ -1826,7 +1882,7 @@ impl VirtioGpuPci {
         let mut request = alloc::vec![0u8; request_len];
         let written =
             cmd::build_resource_attach_backing_entries(&mut request, resource_id, entries);
-        self.write_raw_request(&request);
+        self.write_raw_request(&request)?;
         // SAFETY: req/resp prepared.
         unsafe {
             self.submit(written, HDR_LEN)?;
@@ -1853,7 +1909,7 @@ impl VirtioGpuPci {
         body[12..16].copy_from_slice(&h.to_le_bytes());
         body[16..20].copy_from_slice(&scanout_id.to_le_bytes());
         body[20..24].copy_from_slice(&resource_id.to_le_bytes());
-        self.write_request(CMD_SET_SCANOUT, &body);
+        self.write_request(CMD_SET_SCANOUT, &body)?;
         // SAFETY: req/resp prepared.
         unsafe {
             self.submit(HDR_LEN + body.len(), HDR_LEN)?;
@@ -1882,7 +1938,7 @@ impl VirtioGpuPci {
         body[16..24].copy_from_slice(&0u64.to_le_bytes()); // offset
         body[24..28].copy_from_slice(&resource_id.to_le_bytes());
         // padding zeroed
-        self.write_request(CMD_TRANSFER_TO_HOST_2D, &body);
+        self.write_request(CMD_TRANSFER_TO_HOST_2D, &body)?;
         // SAFETY: req/resp prepared.
         unsafe {
             self.submit(HDR_LEN + body.len(), HDR_LEN)?;
@@ -1908,7 +1964,7 @@ impl VirtioGpuPci {
         body[12..16].copy_from_slice(&h.to_le_bytes());
         body[16..20].copy_from_slice(&resource_id.to_le_bytes());
         // padding zeroed
-        self.write_request(CMD_RESOURCE_FLUSH, &body);
+        self.write_request(CMD_RESOURCE_FLUSH, &body)?;
         // SAFETY: req/resp prepared.
         unsafe {
             self.submit(HDR_LEN + body.len(), HDR_LEN)?;

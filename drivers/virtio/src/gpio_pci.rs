@@ -45,7 +45,7 @@ use crate::pci::{
     bring_up, discover, driver_ok, fail, map_cap, queue_max, setup_queue, VirtioCaps,
     VirtioPciError, VirtioRegion, CC_DEVICE_STATUS, VIRTIO_RING_F_EVENT_IDX,
 };
-use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
+use crate::queue::{keepable, VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
 use crate::req_gate::ReqGate;
 
 pub const VIRTIO_GPIO_PCI_VENDOR: u16 = 0x1AF4;
@@ -425,7 +425,7 @@ impl VirtioGpioPci {
             // recovers) and, as the reset may not finish either, let
             // the queue keep the scratch.
             self.poison();
-            let scratch = Arc::new(scratch);
+            let scratch = keepable(scratch);
             if let Some(q) = self.requestq.lock().as_mut() {
                 q.abandon(head, Some(scratch));
             }

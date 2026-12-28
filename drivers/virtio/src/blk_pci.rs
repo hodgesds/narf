@@ -614,18 +614,6 @@ impl VirtioBlkPci {
             extra_raw.push((idx, qs, lay, buf, nof));
         }
 
-        // 7. DRIVER_OK.
-        // SAFETY: same.
-        unsafe {
-            common.write8(
-                CC_DEVICE_STATUS,
-                (VIRTIO_STATUS_ACKNOWLEDGE
-                    | VIRTIO_STATUS_DRIVER
-                    | VIRTIO_STATUS_FEATURES_OK
-                    | VIRTIO_STATUS_DRIVER_OK) as u8,
-            );
-        }
-
         // 8. Per-request header/status slots: one per chain the queue can
         //    hold (three descriptors each), 64 bytes per slot.
         let slots = (qsize / 3).max(1) as usize;
@@ -667,6 +655,20 @@ impl VirtioBlkPci {
             emq.set_queue_idx(idx);
             extra_mqs.push(emq);
             extra_q_bufs.push(buf);
+        }
+
+        // Nothing may fail from here on: the device would go on using queues
+        // and buffers that the error path frees.
+        // 7. DRIVER_OK.
+        // SAFETY: identity-mapped MMIO.
+        unsafe {
+            common.write8(
+                CC_DEVICE_STATUS,
+                (VIRTIO_STATUS_ACKNOWLEDGE
+                    | VIRTIO_STATUS_DRIVER
+                    | VIRTIO_STATUS_FEATURES_OK
+                    | VIRTIO_STATUS_DRIVER_OK) as u8,
+            );
         }
 
         Ok(Self {

@@ -212,7 +212,16 @@ impl VirtioScsiPci {
         ctrlq.set_event_idx(event_idx);
         eventq.set_event_idx(event_idx);
         cmdq.set_event_idx(event_idx);
-        // SAFETY: same.
+        let event_pool = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_1)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
+        // SAFETY: page-sized DMA.
+        unsafe {
+            core::ptr::write_bytes(event_pool.cpu_mut_ptr::<u8>(), 0, 4096);
+        }
+
+        // Nothing may fail from here on: the device would go on using queues
+        // and buffers that the error path frees.
+        // SAFETY: identity-mapped MMIO.
         unsafe {
             common.write8(
                 CC_DEVICE_STATUS,
@@ -221,13 +230,6 @@ impl VirtioScsiPci {
                     | VIRTIO_STATUS_FEATURES_OK
                     | VIRTIO_STATUS_DRIVER_OK) as u8,
             );
-        }
-
-        let event_pool = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_1)
-            .map_err(|_| VirtioPciError::BarMapFailed)?;
-        // SAFETY: page-sized DMA.
-        unsafe {
-            core::ptr::write_bytes(event_pool.cpu_mut_ptr::<u8>(), 0, 4096);
         }
 
         let dev = Self {

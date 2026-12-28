@@ -28,7 +28,6 @@
 //! singleton for the driver-side console-mux to send through.
 
 extern crate alloc;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_bus::{BusDevice, BusDeviceCap};
@@ -41,7 +40,9 @@ use crate::pci::{
     discover, enable_msix_queue, map_cap, VirtioCaps, VirtioPciError, VirtioRegion,
     CC_DEVICE_STATUS, CC_NUM_QUEUES, CC_QUEUE_SELECT, CC_QUEUE_SIZE,
 };
-use crate::queue::{settle_abandoned, VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
+use crate::queue::{
+    keepable, settle_abandoned, VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE,
+};
 use crate::{
     VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
     VIRTIO_STATUS_FEATURES_OK,
@@ -407,17 +408,6 @@ impl VirtioConsolePci {
 
         rx_q.set_event_idx(event_idx);
         tx_q.set_event_idx(event_idx);
-        // SAFETY: identity-mapped MMIO.
-        unsafe {
-            common.write8(
-                CC_DEVICE_STATUS,
-                (VIRTIO_STATUS_ACKNOWLEDGE
-                    | VIRTIO_STATUS_DRIVER
-                    | VIRTIO_STATUS_FEATURES_OK
-                    | VIRTIO_STATUS_DRIVER_OK) as u8,
-            );
-        }
-
         // RX pool — pre-post RX_PREPOST descriptors so the device
         // can deliver bytes immediately.
         let rx_pool = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
@@ -449,6 +439,19 @@ impl VirtioConsolePci {
                 }
             }
         }
+        // Nothing may fail from here on: the device would go on using queues
+        // and buffers that the error path frees.
+        // SAFETY: identity-mapped MMIO.
+        unsafe {
+            common.write8(
+                CC_DEVICE_STATUS,
+                (VIRTIO_STATUS_ACKNOWLEDGE
+                    | VIRTIO_STATUS_DRIVER
+                    | VIRTIO_STATUS_FEATURES_OK
+                    | VIRTIO_STATUS_DRIVER_OK) as u8,
+            );
+        }
+
         // Kick the device so it sees the available RX descriptors.
         let off = (rx_notify_off as u64) * (notify_off_multiplier as u64);
         // SAFETY: identity-mapped notify region.
@@ -726,7 +729,7 @@ impl VirtioConsolePci {
             narf_time::Deadline::after_ms(1_000),
         );
         if q_err || !done {
-            let buf = Arc::new(buf);
+            let buf = keepable(buf);
             if let Some(q) = p.tx_queue.lock().as_mut() {
                 q.abandon(head, Some(buf));
             }
@@ -876,7 +879,7 @@ impl VirtioConsolePci {
             return Err(VirtioPciError::NoQueues);
         }
         if !done {
-            let buf = Arc::new(buf);
+            let buf = keepable(buf);
             if let Some(q) = self.tx_queue.lock().as_mut() {
                 q.abandon(head, Some(buf));
             }

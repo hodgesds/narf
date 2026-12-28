@@ -640,9 +640,6 @@ impl VirtioInputPci {
             (unsafe { Virtqueue::new(layout_s) }, q1_buf, None)
         };
 
-        // SAFETY: queues set up; finish §3.1.1.
-        unsafe { crate::pci::driver_ok(&common) };
-
         // SAFETY: zero-initialised coherent DMA.
         let mut event_q = unsafe { Virtqueue::new(layout_e) };
         event_q.set_event_idx(event_idx);
@@ -665,6 +662,17 @@ impl VirtioInputPci {
             }];
             let _ = event_q.add_buffer(&descs);
         }
+        // Scratch buffer for outbound EV_LED events. One 4 KiB
+        // page is enough for LED_SLOTS × 8-byte events with room
+        // to spare.
+        let led_event_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
+
+        // Nothing may fail from here on: the device would go on using queues
+        // and buffers that the error path frees.
+        // SAFETY: queues set up; finish §3.1.1.
+        unsafe { crate::pci::driver_ok(&common) };
+
         // Notify the device that descriptors are available.
         let off = (event_q_notify_off as u64) * (notify_off_multiplier as u64);
         // SAFETY: identity-mapped notify region.
@@ -734,12 +742,6 @@ impl VirtioInputPci {
             Some(r) => unsafe { register_evdev_node(r, &axis_info, &identity) },
             None => (None, EvdevKind::Pointer),
         };
-
-        // Scratch buffer for outbound EV_LED events. One 4 KiB
-        // page is enough for LED_SLOTS × 8-byte events with room
-        // to spare.
-        let led_event_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
-            .map_err(|_| VirtioPciError::BarMapFailed)?;
 
         Ok(Self {
             notify,

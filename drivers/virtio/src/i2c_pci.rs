@@ -40,6 +40,7 @@ use narf_capabilities::{Cap, Write};
 use narf_drivers_i2c::{I2cBus, I2cError, I2cOp};
 use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
+use narf_lib::mutex::Mutex as AsyncMutex;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::pci::{
@@ -47,7 +48,9 @@ use crate::pci::{
     CC_DEVICE_STATUS, CC_QUEUE_DESC, CC_QUEUE_DEVICE, CC_QUEUE_DRIVER, CC_QUEUE_ENABLE,
     CC_QUEUE_MSIX_VECTOR, CC_QUEUE_NOTIFY_OFF, CC_QUEUE_SELECT, CC_QUEUE_SIZE,
 };
-use crate::queue::{settle_abandoned, VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
+use crate::queue::{
+    keepable, settle_abandoned, VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE,
+};
 use crate::{
     VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
     VIRTIO_STATUS_FEATURES_OK,
@@ -101,6 +104,9 @@ pub struct VirtioI2cPci {
     common: VirtioRegion,
     notify: VirtioRegion,
     notify_off_multiplier: u32,
+    /// One transfer at a time, as [`I2cBus`] promises: a transfer takes every
+    /// completion that it sees for one of its own messages.
+    bus: AsyncMutex<()>,
     queue: IrqSafeSpinLock<Option<Virtqueue>>,
     _q_buf: DmaBuffer,
     queue_notify_off: u16,
@@ -218,6 +224,7 @@ impl VirtioI2cPci {
             irq_vector,
             _msix: msix,
             ready: AtomicBool::new(true),
+            bus: AsyncMutex::new(()),
             name: alloc::string::String::from("virtio-i2c"),
         })
     }
@@ -272,9 +279,6 @@ impl Drop for Chains<'_> {
 #[async_trait]
 impl I2cBus for VirtioI2cPci {
     async fn transfer(&self, addr: u8, ops: &mut [I2cOp<'_>]) -> Result<(), I2cError> {
-        if !self.is_ready() {
-            return Err(I2cError::BadHardware);
-        }
         if addr > 0x7F || ops.is_empty() || ops.len() > MAX_MSGS {
             return Err(I2cError::InvalidArgs);
         }
@@ -287,6 +291,12 @@ impl I2cBus for VirtioI2cPci {
             .sum();
         if data_bytes > MAX_XFER_BYTES {
             return Err(I2cError::InvalidArgs);
+        }
+
+        let _bus = self.bus.lock().await;
+        // The transfer before may have poisoned the device.
+        if !self.is_ready() {
+            return Err(I2cError::BadHardware);
         }
 
         // Scratch layout: one 64-byte header slot per message
@@ -302,7 +312,7 @@ impl I2cBus for VirtioI2cPci {
         .map_err(|_| I2cError::BadHardware)?;
         let base = scratch.dma_addr().raw();
         let mut data_off = hdr_bytes;
-        let scratch = Arc::new(scratch);
+        let scratch = keepable(scratch);
         // However this future ends, what the device still has of it stays
         // allocated.
         let mut chains = Chains {
@@ -311,7 +321,7 @@ impl I2cBus for VirtioI2cPci {
             posted: Vec::with_capacity(ops.len()),
             done: Vec::with_capacity(ops.len()),
         };
-        let mut data_offsets: Vec<usize> = Vec::new();
+        let mut data_offsets: Vec<usize> = Vec::with_capacity(ops.len());
 
         {
             let mut g = self.queue.lock();

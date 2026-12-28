@@ -724,8 +724,8 @@ impl VirtioSoundPci {
         let req_phys = self.ctrl_buf.dma_addr().raw();
         let resp_phys = req_phys + 64;
         // SAFETY: the owned coherent allocation supplies this in-bounds CPU view. Bulk copy — coherent DMA memory,
-        // not MMIO; ordering vs. the device comes from the SeqCst fence
-        // before the notify write below.
+        // not MMIO; ordering vs. the device comes from the ring's own
+        // write barrier in `add_buffer` below.
         unsafe {
             core::ptr::copy_nonoverlapping(
                 req.as_ptr(),
@@ -1010,8 +1010,8 @@ impl VirtioSoundPci {
         let req_phys = self.ctl_write_buf.dma_addr().raw();
         let resp_phys = req_phys + 1024;
         // SAFETY: the owned coherent allocation supplies this in-bounds CPU view. Bulk copy — coherent DMA memory,
-        // not MMIO; ordering vs. the device comes from the SeqCst fence
-        // before the notify write below.
+        // not MMIO; ordering vs. the device comes from the ring's own
+        // write barrier in `add_buffer` below.
         unsafe {
             core::ptr::write_volatile(
                 self.ctl_write_buf.cpu_mut_ptr::<u32>(),
@@ -1418,8 +1418,8 @@ impl VirtioSoundPci {
         // SAFETY: owned scratch CPU mapping; the gate makes the slot
         // ours. Bulk copy — this is the per-PCM-buffer hot path, and a
         // per-byte volatile loop paid 4024 single-byte stores per
-        // period. Ordering vs. the device comes from the SeqCst fence
-        // before the notify write in `play_buffer_phys_locked`.
+        // period. Ordering vs. the device comes from the ring's own
+        // write barrier when `play_buffer_phys_locked` queues it.
         unsafe {
             core::ptr::copy_nonoverlapping(
                 pcm.as_ptr(),

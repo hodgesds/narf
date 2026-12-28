@@ -27,7 +27,9 @@ use crate::pci::{
     VirtioRegion, CC_NUM_QUEUES, CC_QUEUE_DESC, CC_QUEUE_DEVICE, CC_QUEUE_DRIVER, CC_QUEUE_ENABLE,
     CC_QUEUE_NOTIFY_OFF, CC_QUEUE_SELECT, CC_QUEUE_SIZE, VIRTIO_RING_F_EVENT_IDX,
 };
-use crate::queue::{settle_abandoned, VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
+use crate::queue::{
+    keepable, settle_abandoned, VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE,
+};
 use crate::req_gate::ReqGate;
 
 /// `VIRTIO_VSOCK_F_STREAM` (bit 0): stream socket type support.
@@ -461,7 +463,7 @@ impl VirtioVsockPci {
         }
         if !done {
             // The device may still read the packet.
-            let buf = Arc::new(buf);
+            let buf = keepable(buf);
             if let Some(q) = self.tx_queue.lock().as_mut() {
                 q.abandon(head, Some(buf));
             }

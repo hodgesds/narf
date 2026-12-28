@@ -159,7 +159,8 @@ use crate::pci::{
     CC_QUEUE_DEVICE, CC_QUEUE_DRIVER, CC_QUEUE_ENABLE, CC_QUEUE_NOTIFY_OFF, CC_QUEUE_SELECT,
     CC_QUEUE_SIZE,
 };
-use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
+use crate::queue::{settle_abandoned, VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
+use crate::req_gate::ReqGate;
 use crate::{
     VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
     VIRTIO_STATUS_FEATURES_OK,
@@ -315,6 +316,37 @@ const MAX_VLAN_VID: u16 = 4095;
 /// at offset 16, and the 1-byte ack immediately after the payload,
 /// so `16 + N + 1 <= 4096`.
 const MAX_CTRL_PAYLOAD: usize = 4096 - 16 - 1;
+
+/// The chain of one control command whose scratch page is at `page` for the
+/// device: header, payload, ack, and how many of the three are used. A command
+/// without a payload (`VIRTIO_NET_CTRL_ANNOUNCE_ACK`) gets no descriptor for
+/// one, as in Linux `virtnet_send_command`: a device may take a buffer of no
+/// bytes for a broken driver, and QEMU then stops the device.
+fn ctrl_chain(page: u64, payload_len: usize) -> ([VirtqDesc; 3], usize) {
+    let header = VirtqDesc {
+        addr: page,
+        len: 2,
+        flags: 0,
+        next: 0,
+    };
+    let payload = VirtqDesc {
+        addr: page + 16,
+        len: payload_len as u32,
+        flags: 0,
+        next: 0,
+    };
+    let ack = VirtqDesc {
+        addr: page + 16 + payload_len as u64,
+        len: 1,
+        flags: VIRTQ_DESC_F_WRITE,
+        next: 0,
+    };
+    if payload_len == 0 {
+        ([header, ack, VirtqDesc::default()], 2)
+    } else {
+        ([header, payload, ack], 3)
+    }
+}
 
 /// VirtIO 1.2 §5.1.6.5.5 — VIRTIO_NET_CTRL_MQ class.
 const VIRTIO_NET_CTRL_MQ: u8 = 4;
@@ -764,10 +796,8 @@ pub struct VirtioNetPci {
     /// Stored so `submit_control` notifies the right queue.
     ctrl_qidx: u16,
     /// Control queue. `None` when the device didn't offer
-    /// `F_CTRL_VQ`. Wrapped together with its scratch buffer +
-    /// notify offset so callers can submit one command without
-    /// trampolining through multiple locks.
-    ctrl: Option<IrqSafeSpinLock<CtrlQueue>>,
+    /// `F_CTRL_VQ`.
+    ctrl: Option<CtrlQueue>,
     /// Phys address of the device's PCIe config space. Used by
     /// probe() as a per-device fingerprint so a second probe pass
     /// against the same device (e.g. tests that reset the bus
@@ -783,9 +813,13 @@ pub struct VirtioNetPci {
 /// command including a large MAC table.
 #[derive(Debug)]
 struct CtrlQueue {
-    q: Virtqueue,
+    /// One command at a time, from the scratch page to its ack, without
+    /// keeping interrupts off while the device works (Linux `cvq_lock`, a
+    /// mutex).
+    gate: AtomicBool,
+    q: IrqSafeSpinLock<Option<Virtqueue>>,
     /// 4 KiB scratch page. The same page backs every submitted
-    /// command (single-flight serialised by the outer lock); the
+    /// command (single-flight serialised by `gate`); the
     /// device sees an [hdr|payload|ack] layout at offsets
     /// 0 / 16 / (16 + payload length) within the page.
     buf: DmaBuffer,
@@ -1649,18 +1683,6 @@ impl VirtioNetPci {
             None
         };
 
-        // DRIVER_OK.
-        // SAFETY: same.
-        unsafe {
-            common.write8(
-                CC_DEVICE_STATUS,
-                (VIRTIO_STATUS_ACKNOWLEDGE
-                    | VIRTIO_STATUS_DRIVER
-                    | VIRTIO_STATUS_FEATURES_OK
-                    | VIRTIO_STATUS_DRIVER_OK) as u8,
-            );
-        }
-
         // RX header length for this device: 20 bytes with
         // HASH_REPORT, else 12. RX descriptor lengths below are
         // `rx_hdr_len + MAX_RX_FRAME_PAYLOAD` so a max-size frame
@@ -1717,13 +1739,6 @@ impl VirtioNetPci {
                 }
             }
 
-            // Kick the device about the freshly-posted RX buffers.
-            let rx_off = (rx_notify_off as u64) * (notify_off_multiplier as u64);
-            // SAFETY: identity-mapped notify region.
-            unsafe {
-                notify.write16(rx_off, rx_qidx);
-            }
-
             // Per-descriptor in-flight TX buffer table, sized to the
             // TX queue. A submitted frame's `DmaBuffer` parks here at
             // its descriptor head until the device publishes the
@@ -1768,15 +1783,39 @@ impl VirtioNetPci {
                 // SAFETY: Virtqueue::new zeros the layout regions.
                 let mut q = unsafe { Virtqueue::new(c_layout) };
                 q.set_event_idx(want_event_idx);
-                Some(IrqSafeSpinLock::new(CtrlQueue {
-                    q,
+                Some(CtrlQueue {
+                    gate: AtomicBool::new(false),
+                    q: IrqSafeSpinLock::new(Some(q)),
                     buf: ctrl_buf,
                     notify_off: c_notify_off,
                     _layout_buf: c_layout_buf,
-                }))
+                })
             }
             None => None,
         };
+
+        // Nothing may fail from here on: the device would go on using queues
+        // and buffers that the error path frees.
+        // DRIVER_OK.
+        // SAFETY: identity-mapped MMIO.
+        unsafe {
+            common.write8(
+                CC_DEVICE_STATUS,
+                (VIRTIO_STATUS_ACKNOWLEDGE
+                    | VIRTIO_STATUS_DRIVER
+                    | VIRTIO_STATUS_FEATURES_OK
+                    | VIRTIO_STATUS_DRIVER_OK) as u8,
+            );
+        }
+
+        // Kick the device about the freshly-posted RX buffers.
+        for pair in &pairs {
+            let rx_off = (pair.rx_notify_off as u64) * (notify_off_multiplier as u64);
+            // SAFETY: identity-mapped notify region.
+            unsafe {
+                notify.write16(rx_off, pair.rx_qidx);
+            }
+        }
 
         // Read MAC + MTU + status from device-cfg, gated on whether
         // the feature was negotiated. Spec: the corresponding field
@@ -2822,10 +2861,10 @@ impl VirtioNetPci {
     /// the ack byte — `VIRTIO_NET_OK` (0) on success, anything else
     /// is a device-side error.
     ///
-    /// Single-flight per controller — the outer lock serialises
+    /// Single-flight per controller — the queue's gate serialises
     /// callers, so concurrent set_promisc + set_allmulti pairs are
-    /// fine but interleaving is sequential. Control commands are
-    /// rare (PHY-driven events), so no contention concern.
+    /// fine but interleaving is sequential. Interrupts stay as the
+    /// caller has them while the device works.
     pub fn submit_control(&self, class: u8, cmd: u8, payload: &[u8]) -> Result<u8, VirtioPciError> {
         // Fail fast while suspended or detached: no control commands
         // against a quiesced device (the queue is dead after detach
@@ -2835,7 +2874,7 @@ impl VirtioNetPci {
             return Err(VirtioPciError::NoQueues);
         }
         let ctrl = self.ctrl.as_ref().ok_or(VirtioPciError::NoQueues)?;
-        let mut g = ctrl.lock();
+        let _gate = ReqGate::acquire(&ctrl.gate);
         // Layout within `buf`:
         //   0..2         hdr  (class, cmd)         device-readable
         //   16..16+N     payload                    device-readable
@@ -2850,48 +2889,31 @@ impl VirtioNetPci {
             return Err(VirtioPciError::RequestTooLarge);
         }
         // An earlier command that timed out may still have the page.
-        if !g.q.abandoned_returned() {
+        if !settle_abandoned(&ctrl.q) {
             return Err(VirtioPciError::CompletionTimeout);
         }
         let ack_off = 16 + payload.len() as u64;
-        let phys = g.buf.dma_addr().raw();
         // SAFETY: identity-mapped DMA buffer; the offsets stay
         // within the 4 KiB page allocated above.
         // SAFETY: Valid MMIO bounds or trusted driver environment
         unsafe {
-            core::ptr::write_volatile(g.buf.cpu_mut_ptr::<u8>(), class);
-            core::ptr::write_volatile(g.buf.cpu_mut_ptr_at::<u8>(1), cmd);
+            core::ptr::write_volatile(ctrl.buf.cpu_mut_ptr::<u8>(), class);
+            core::ptr::write_volatile(ctrl.buf.cpu_mut_ptr_at::<u8>(1), cmd);
             for (i, b) in payload.iter().enumerate() {
-                core::ptr::write_volatile(g.buf.cpu_mut_ptr_at::<u8>(16 + i as u64), *b);
+                core::ptr::write_volatile(ctrl.buf.cpu_mut_ptr_at::<u8>(16 + i as u64), *b);
             }
             // Seed the ack byte with a sentinel so we can spot
             // "device didn't write anything".
-            core::ptr::write_volatile(g.buf.cpu_mut_ptr_at::<u8>(ack_off), 0xFF);
+            core::ptr::write_volatile(ctrl.buf.cpu_mut_ptr_at::<u8>(ack_off), 0xFF);
         }
-        let descs = [
-            VirtqDesc {
-                addr: phys,
-                len: 2,
-                flags: 0,
-                next: 0,
-            },
-            VirtqDesc {
-                addr: phys + 16,
-                len: payload.len() as u32,
-                flags: 0,
-                next: 0,
-            },
-            VirtqDesc {
-                addr: phys + ack_off,
-                len: 1,
-                flags: VIRTQ_DESC_F_WRITE,
-                next: 0,
-            },
-        ];
-        let head =
-            g.q.add_buffer(&descs)
-                .ok_or(VirtioPciError::QueueTooSmall)?;
-        let notify_off = (g.notify_off as u64) * (self.notify_off_multiplier as u64);
+        let (descs, used) = ctrl_chain(ctrl.buf.dma_addr().raw(), payload.len());
+        let head = {
+            let mut g = ctrl.q.lock();
+            let q = g.as_mut().ok_or(VirtioPciError::NoQueues)?;
+            q.add_buffer(&descs[..used])
+                .ok_or(VirtioPciError::QueueTooSmall)?
+        };
+        let notify_off = (ctrl.notify_off as u64) * (self.notify_off_multiplier as u64);
         // SAFETY: identity-mapped notify region. Notify the runtime
         // controlq index — it shifts based on `num_pairs` when F_MQ
         // is negotiated (§5.1.2).
@@ -2899,20 +2921,29 @@ impl VirtioNetPci {
         unsafe {
             self.notify.write16(notify_off, self.ctrl_qidx);
         }
-        // Spin for completion while letting sleep_pumps tick.
+        // Spin for completion while letting sleep_pumps tick, with the
+        // queue unlocked between looks.
         let done = narf_scheduler::responsive_spin_until(
-            || matches!(g.q.poll_used(), Some((id, _)) if id == head as u32),
+            || {
+                let used = ctrl.q.lock().as_mut().and_then(Virtqueue::poll_used);
+                matches!(used, Some((id, _)) if id == u32::from(head))
+            },
             narf_time::Deadline::after_ms(1_000),
         );
+        if let Some(q) = ctrl.q.lock().as_mut() {
+            if done {
+                q.free_chain(u32::from(head));
+            } else {
+                q.abandon(head, None);
+            }
+        }
         if !done {
-            g.q.abandon(head, None);
             return Err(VirtioPciError::QueueTooSmall);
         }
-        g.q.free_chain(head as u32);
         // SAFETY: device wrote the ack byte before publishing the
         // used-ring entry; identity-mapped read.
         // SAFETY: Valid MMIO bounds or trusted driver environment
-        let ack = unsafe { core::ptr::read_volatile(g.buf.cpu_ptr_at::<u8>(ack_off)) };
+        let ack = unsafe { core::ptr::read_volatile(ctrl.buf.cpu_ptr_at::<u8>(ack_off)) };
         Ok(ack)
     }
 
@@ -6310,6 +6341,28 @@ mod tx_tests {
         }
     }
     kernel_test_in!("drivers/virtio/net-pci", smoke_virtio_net_mrg_frame_shape);
+
+    /// A command without a payload has no descriptor for one: a buffer of no
+    /// bytes makes QEMU stop the device.
+    fn smoke_virtio_net_ctrl_chain_has_no_empty_buffer() -> TestResult {
+        let (empty, used) = ctrl_chain(0x1000, 0);
+        let empty = &empty[..used];
+        if empty.len() != 2 || empty[0].len != 2 || empty[1].addr != 0x1010 || empty[1].len != 1 {
+            return TestResult::Fail("a command without a payload is a header and an ack");
+        }
+        let (full, used) = ctrl_chain(0x1000, 6);
+        if used != 3 || full[1].addr != 0x1010 || full[1].len != 6 || full[2].addr != 0x1016 {
+            return TestResult::Fail("header, payload and ack");
+        }
+        if full[1].flags != 0 || full[2].flags != VIRTQ_DESC_F_WRITE {
+            return TestResult::Fail("only the ack is the device's to write");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/virtio/net-pci",
+        smoke_virtio_net_ctrl_chain_has_no_empty_buffer
+    );
 
     fn smoke_virtio_net_mtu_clamp() -> TestResult {
         let run = || -> Result<(), &'static str> {
