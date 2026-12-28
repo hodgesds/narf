@@ -20,6 +20,9 @@
 //! - `icmp6_sock` — Echo (Ping6) + raw type-filtered receive.
 //! - `mld`    — MLDv2 report builder (skeleton).
 //! - `exception` — per-destination path MTUs and redirects, bounded.
+//! - `forward` — packets for other hosts, and Redirects.
+//! - `exthdrs` — extension headers.
+//! - `pneigh` — the addresses that this host answers for (`proxy_ndp`).
 //! - `dst_gc` — when the latter are looked over (`net.ipv6.route.gc_*`).
 //! - `icmp_limit` — how many ICMPv6 messages a destination gets, and which echo requests
 //!   are answered (`net.ipv6.icmp.*`).
@@ -30,6 +33,8 @@ pub mod conf;
 pub mod dhcpv6;
 pub(crate) mod dst_gc;
 pub(crate) mod exception;
+pub(crate) mod exthdrs;
+pub(crate) mod forward;
 pub mod icmp6_sock;
 pub(crate) mod icmp_limit;
 mod ifid;
@@ -37,6 +42,7 @@ pub mod mcast;
 pub mod mib;
 pub mod mld;
 pub mod ndp;
+pub(crate) mod pneigh;
 mod ra;
 pub mod route;
 pub mod slaac;

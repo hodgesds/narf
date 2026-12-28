@@ -258,6 +258,8 @@ pub const NUD_STALE: u16 = 0x04;
 pub const NUD_DELAY: u16 = 0x08;
 pub const NUD_PROBE: u16 = 0x10;
 pub const NUD_FAILED: u16 = 0x20;
+pub const NUD_NOARP: u16 = 0x40;
+pub const NUD_PERMANENT: u16 = 0x80;
 pub const NTF_ROUTER: u8 = 0x80;
 pub const FR_ACT_TO_TBL: u8 = 1;
 
@@ -4069,6 +4071,13 @@ fn apply_mutation(
             }
             dump::fdb_apply(authority.net_ns_id, request, hdr.msg_type == RTM_NEWNEIGH)
         }
+        RTM_NEWNEIGH | RTM_DELNEIGH if proxy_neigh::is_named(request) => {
+            if !authority.net_admin {
+                return Err(EPERM);
+            }
+            let enters = hdr.msg_type == RTM_NEWNEIGH;
+            proxy_neigh::apply(authority.net_ns_id, request, enters, msg)
+        }
         RTM_NEWNEIGH | RTM_DELNEIGH => {
             if request.len() < NLMSG_HDRLEN + 12 {
                 return Err(EINVAL);
@@ -4121,7 +4130,13 @@ fn apply_mutation(
                     .del_ipv6_neighbor(dst.try_into().map_err(|_| EINVAL)?)
                     .map_err(admin_errno),
                 (RTM_NEWNEIGH, AF_INET6) if dst.len() == 16 => {
-                    let state = if state & NUD_REACHABLE != 0 {
+                    let lasts = state & (NUD_PERMANENT | NUD_NOARP) != 0;
+                    if lasts && mac.is_none() {
+                        // `__neigh_update`.
+                        *msg = Some("No link layer address given");
+                        return Err(EINVAL);
+                    }
+                    let state = if lasts || state & NUD_REACHABLE != 0 {
                         crate::ipv6::ndp::NeighState::Reachable
                     } else if state & NUD_STALE != 0 {
                         crate::ipv6::ndp::NeighState::Stale
@@ -4140,6 +4155,7 @@ fn apply_mutation(
                             mac,
                             state,
                             flags & NTF_ROUTER != 0,
+                            lasts,
                         )
                         .map_err(admin_errno)
                 }
@@ -4733,6 +4749,8 @@ fn request_notification(net_ns_id: u64, request: &[u8], hdr: &NlMsgHdr) -> Optio
     let (msg_type, group) = match hdr.msg_type {
         RTM_NEWLINK | RTM_SETLINK => (RTM_NEWLINK, 1),
         RTM_DELLINK => (RTM_DELLINK, 1),
+        // Nobody is told of proxy neighbours.
+        RTM_NEWNEIGH | RTM_DELNEIGH if proxy_neigh::is_named(request) => return None,
         RTM_NEWNEIGH | RTM_DELNEIGH => (hdr.msg_type, 1u32 << (3 - 1)),
         RTM_NEWADDR | RTM_DELADDR => {
             let group = if family == AF_INET6 { 9 } else { 5 };
@@ -4806,6 +4824,7 @@ pub mod netconf;
 mod next_hop;
 #[path = "netlink_route/nsid.rs"]
 pub mod nsid;
+mod proxy_neigh;
 mod rule;
 #[path = "netlink_route/stats.rs"]
 pub mod stats;

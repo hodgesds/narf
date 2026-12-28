@@ -46,6 +46,8 @@ pub enum Key {
     AcceptRaRtrPref = 19,
     /// Seconds.
     RtrProbeInterval = 20,
+    /// The device answers for proxy neighbours.
+    ProxyNdp = 22,
     OptimisticDad = 23,
     /// How many programs route multicast packets, which nobody writes.
     McForwarding = 25,
@@ -133,6 +135,7 @@ const TABLE: &[(Key, &str, i32, (i32, i32))] = &[
     (Key::RaHonorPioPflag, "ra_honor_pio_pflag", 0, BOOL),
     (Key::AcceptRaRtrPref, "accept_ra_rtr_pref", 1, ANY),
     (Key::RtrProbeInterval, "router_probe_interval", 60, ANY),
+    (Key::ProxyNdp, "proxy_ndp", 0, ANY),
     (Key::OptimisticDad, "optimistic_dad", 0, ANY),
     (Key::UseOptimistic, "use_optimistic", 0, ANY),
     (Key::McForwarding, "mc_forwarding", 0, ANY),

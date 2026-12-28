@@ -805,6 +805,11 @@ pub(crate) fn policy_check_flow(n: &NetXfrm, dir: u8, fl: &Flow, if_id: u32) -> 
     }
 }
 
+/// `skb_sec_path`: whether the packet that this CPU handles came out of IPsec.
+pub(crate) fn has_sec_path() -> bool {
+    !current().entries().is_empty()
+}
+
 /// The forwarding check (`xfrm4_route_forward`'s `__xfrm_policy_check(…,
 /// XFRM_POLICY_FWD, …)`) for an IPv4 packet received on `iface_in`:
 /// `false` to drop.

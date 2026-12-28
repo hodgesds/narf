@@ -667,6 +667,7 @@ pub fn write(net_ns_id: u64, target: Target<'_>, key: Key, v: i32) -> Result<(),
             set_told(net_ns_id, target, key, Changed::ForceForwarding, v);
         }
         Key::DisablePolicy => set_disable_policy(net_ns_id, target, v),
+        Key::ProxyNdp => set_proxy_ndp(net_ns_id, target, v),
         _ => sysctl::store(net_ns_id, target, key, v),
     }
     Ok(())
@@ -728,6 +729,19 @@ fn set_forwarding(net_ns_id: u64, target: Target<'_>, v: i32) {
     }
     if v != 0 && target != Target::Default {
         super::ndp::purge_default_routers(net_ns_id);
+    }
+}
+
+/// `addrconf_sysctl_proxy_ndp`.
+fn set_proxy_ndp(net_ns_id: u64, target: Target<'_>, v: i32) {
+    let old = match target {
+        Target::All => sysctl::all(net_ns_id, Key::ProxyNdp),
+        Target::Default => sysctl::default_value(net_ns_id, Key::ProxyNdp),
+        Target::Device(iface) => sysctl::device_in(net_ns_id, iface, Key::ProxyNdp),
+    };
+    sysctl::store(net_ns_id, target, Key::ProxyNdp, v);
+    if old != v {
+        netconf::notify(net_ns_id, place(target), Changed::ProxyNeigh);
     }
 }
 

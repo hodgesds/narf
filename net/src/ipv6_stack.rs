@@ -1604,6 +1604,30 @@ pub(crate) fn send_neigh_probe(probe: &ndp::NeighProbe) {
     }
 }
 
+/// Transmit the answer to a solicitation (RFC 4861 §7.2.4), if there is one. Where the
+/// solicitation had a Source LL Address option the link-layer destination is known and the
+/// answer goes straight to it. Otherwise the transmit path resolves it via the neighbor
+/// cache (queueing and soliciting on a miss), or maps it for a multicast destination (that
+/// of a DAD probe goes to ff02::1).
+pub(crate) fn send_neighbour_answer(net_ns_id: u64, iface: &str, answer: ndp::NdRxResult) {
+    let ndp::NdRxResult::SendBody {
+        body,
+        src_ip,
+        dst_ip,
+        dst_mac,
+    } = answer
+    else {
+        return;
+    };
+    let Some(mac) = dst_mac else {
+        let _ = send_icmp6_in(net_ns_id, iface, src_ip, dst_ip, &body, ICMPV6_ND_HOP_LIMIT);
+        return;
+    };
+    if let Some(dev) = crate::iface::lookup_in(net_ns_id, iface) {
+        let _ = emit_icmp6_frame(&dev, mac, src_ip, dst_ip, ICMPV6_ND_HOP_LIMIT, &body);
+    }
+}
+
 /// `ndisc_send_ns` from `addrconf_dad_work`: ask the link whether another node
 /// has the tentative address.
 pub(crate) fn send_dad_probe(probe: &crate::ipv6::addrs::DadProbe) {
@@ -2668,6 +2692,25 @@ pub fn rx_frame_csum(
     )
 }
 
+/// [`rx_frame_csum`] for one that came in a frame to `l2_dst`.
+pub(crate) fn rx_frame_to(
+    net_ns_id: u64,
+    iface: &str,
+    frame_after_eth: &[u8],
+    l2_dst: L2Dst,
+    csum_unnecessary: bool,
+) -> bool {
+    rx_frame_l2_at_csum(
+        net_ns_id,
+        iface,
+        None,
+        frame_after_eth,
+        l2_dst,
+        narf_scheduler::narf_time::monotonic_ns(),
+        csum_unnecessary,
+    )
+}
+
 /// [`rx_frame_csum`] for a packet that the device `iface` of namespace
 /// `net_ns_id` received for the ipvlan device `l3s`: it passes the netfilter
 /// hooks here and goes on there.
@@ -2746,14 +2789,74 @@ fn rx_frame_l2_at_csum(
         counters.ip(Ip6::InTruncatedPkts, 1);
         return false;
     }
-    let payload = &frame_after_eth[IPV6_HDR_LEN..IPV6_HDR_LEN + ip.payload_length as usize];
+    let received = Received {
+        net_ns_id,
+        iface,
+        hooks_at,
+        points: &HOOKS_IN,
+        packet: &frame_after_eth[..IPV6_HDR_LEN + ip.payload_length as usize],
+        l2_dst,
+        now_ns,
+        csum_unnecessary,
+    };
+    local_input(received, ip)
+}
+
+/// A packet for this host.
+struct Received<'a> {
+    net_ns_id: u64,
+    iface: &'a str,
+    /// As in [`rx_frame_l2_at_csum`].
+    hooks_at: Option<(u64, &'a str)>,
+    /// The hooks that it has yet to meet.
+    points: &'a [crate::netfilter::HookPoint],
+    /// It, without what the link may have padded it with.
+    packet: &'a [u8],
+    l2_dst: L2Dst,
+    now_ns: u64,
+    csum_unnecessary: bool,
+}
+
+/// `ip6_input` for `packet`, a whole one that was on its way to another host and is for
+/// this one after all.
+pub(crate) fn input(net_ns_id: u64, iface: &str, packet: &[u8]) -> bool {
+    let Ok(ip) = Ipv6Header::decode(packet) else {
+        return false;
+    };
+    let received = Received {
+        net_ns_id,
+        iface,
+        hooks_at: None,
+        points: &[crate::netfilter::HookPoint::LocalIn],
+        packet,
+        l2_dst: L2Dst::Unicast,
+        now_ns: narf_scheduler::narf_time::monotonic_ns(),
+        csum_unnecessary: false,
+    };
+    local_input(received, ip)
+}
+
+/// `ip6_input` for a packet with the header `ip`.
+fn local_input(received: Received<'_>, ip: Ipv6Header) -> bool {
+    let Received {
+        net_ns_id,
+        iface,
+        hooks_at,
+        points,
+        packet: whole,
+        l2_dst,
+        now_ns,
+        csum_unnecessary,
+    } = received;
+    let counters = mib::of(net_ns_id, iface);
+    let payload = &whole[IPV6_HDR_LEN..];
     // Validate the checksum on ICMPv6 / UDP / TCP via the pseudo header.
     let nh = ip.next_header;
     let (hooks_ns, hooks_dev) = hooks_at.unwrap_or((net_ns_id, iface));
     let passes_in = |packet: &[u8], csum_unnecessary: bool| {
         let passed = crate::netfilter::ipv6_hooks(
             hooks_ns,
-            &HOOKS_IN,
+            points,
             hooks_dev,
             "",
             packet,
@@ -2769,12 +2872,7 @@ fn rx_frame_l2_at_csum(
     // The chains see fragments, unless connections are tracked: then they see
     // the datagram once it is whole (`ipv6_defrag`).
     let defrag = nh == NEXT_HEADER_FRAGMENT && crate::netfilter::filter::tracks_ipv6(hooks_ns);
-    if !defrag
-        && !passes_in(
-            &frame_after_eth[..IPV6_HDR_LEN + payload.len()],
-            csum_unnecessary,
-        )
-    {
+    if !defrag && !passes_in(whole, csum_unnecessary) {
         return false;
     }
     // Handle a single Fragment header up front (RFC 8200 §4.5).
@@ -2798,7 +2896,7 @@ fn rx_frame_l2_at_csum(
                 invoking: if l2_dst == L2Dst::Multicast {
                     &[]
                 } else {
-                    frame_after_eth
+                    whole
                 },
                 csum_unnecessary,
             },
@@ -2846,7 +2944,6 @@ fn rx_frame_l2_at_csum(
         Some(l) => l,
         None => return false,
     };
-    let invoking = &frame_after_eth[..IPV6_HDR_LEN + ip.payload_length as usize];
     dispatch_l4(
         net_ns_id,
         iface,
@@ -2859,7 +2956,7 @@ fn rx_frame_l2_at_csum(
         l4.proto,
         &payload[l4.offset..],
         Icmp6ErrorCtx {
-            invoking,
+            invoking: whole,
             l2_dst,
             csum_unnecessary,
             fragmented: l4.fragmented,
@@ -3174,43 +3271,8 @@ fn handle_icmp6(
         }
         ICMPV6_NEIGHBOR_SOLICITATION => {
             match ndp::on_ns_in(net_ns_id, iface, src_ip, None, dst_ip[0] == 0xff, body) {
-                ndp::NdRxResult::SendBody {
-                    body: na_body,
-                    src_ip: na_src,
-                    dst_ip: na_dst,
-                    dst_mac,
-                } => {
-                    // Transmit the solicited NA (RFC 4861 §7.2.4). When the
-                    // solicitation carried a Source LL Address option the
-                    // link-layer destination is known and the NA goes
-                    // straight to it; otherwise the transmit path resolves
-                    // it via the neighbor cache (queueing + soliciting on
-                    // a miss) or maps it for a multicast destination
-                    // (the DAD-probe reply to ff02::1).
-                    match dst_mac {
-                        Some(mac) => {
-                            if let Some(snap) = crate::iface::lookup_in(net_ns_id, iface) {
-                                let _ = emit_icmp6_frame(
-                                    &snap,
-                                    mac,
-                                    na_src,
-                                    na_dst,
-                                    ICMPV6_ND_HOP_LIMIT,
-                                    &na_body,
-                                );
-                            }
-                        }
-                        None => {
-                            let _ = send_icmp6_in(
-                                net_ns_id,
-                                iface,
-                                na_src,
-                                na_dst,
-                                &na_body,
-                                ICMPV6_ND_HOP_LIMIT,
-                            );
-                        }
-                    }
+                answer @ ndp::NdRxResult::SendBody { .. } => {
+                    send_neighbour_answer(net_ns_id, iface, answer);
                     true
                 }
                 ndp::NdRxResult::Updated => true,

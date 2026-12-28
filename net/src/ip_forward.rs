@@ -806,7 +806,7 @@ pub fn ip6_forward_frame(
 /// ingress side for hop-limit, and the same source selection
 /// serves Packet Too Big here). No source address: silent, as
 /// Linux drops when it cannot pick one.
-fn ip6_forward_error(
+pub(crate) fn ip6_forward_error(
     net_ns_id: u64,
     iface_in: &str,
     packet: &[u8],
@@ -822,7 +822,7 @@ fn ip6_forward_error(
 
 /// `icmpv6_send` for a packet that has no route: the code for `why`, or `None`
 /// where the sender is told nothing (`ip6_rt_init_dst_reject`).
-fn unreachable_code6(why: crate::route::NoRoute) -> Option<u8> {
+pub(crate) fn unreachable_code6(why: crate::route::NoRoute) -> Option<u8> {
     use narf_lib::errno::{EACCES, EINVAL};
     match why {
         // `ip6_pkt_prohibit`: ICMPV6_ADM_PROHIBITED.
@@ -845,15 +845,8 @@ fn unreachable_code6(why: crate::route::NoRoute) -> Option<u8> {
 /// ingress interface (`net.ipv6.conf.<dev>.forwarding`, default
 /// off as in Linux).
 ///
-/// Order, as in Linux: forwarding gate, route lookup (no route is
-/// Destination Unreachable / no route, code 0 — the sender learns
-/// immediately rather than timing out; one that a rule refuses is
-/// answered as [`unreachable_code6`] says), then the pure decision
-/// against the egress MTU: hop limit before MTU, Packet Too Big
-/// carrying the egress MTU, never fragment. A link-local
-/// destination is never forwarded past its link (RFC 4291
-/// §2.5.6): the route table resolves it Direct on the ingress
-/// scope, and forwarding it back out would loop it.
+/// What `ip6_rcv_core` and the first hook do is done here, the rest, from the
+/// route lookup on, in [`crate::ipv6::forward::forward`].
 pub fn try_forward6(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> bool {
     try_forward6_csum(net_ns_id, iface_in, packet, false)
 }
@@ -866,11 +859,7 @@ pub(crate) fn try_forward6_csum(
     packet: &[u8],
     csum_unnecessary: bool,
 ) -> bool {
-    use core::sync::atomic::Ordering;
-
     use crate::ipv6::mib::{self, Ip6};
-    use crate::ipv6::route::NextHop;
-    use crate::ipv6_stack::Icmp6ErrorKind;
 
     if packet.len() < 40 || packet[0] >> 4 != 6 {
         return false;
@@ -903,142 +892,20 @@ pub(crate) fn try_forward6_csum(
     ) else {
         return false;
     };
-    if !narf_lib::sysctl::ipv6::forwards(net_ns_id, iface_in) {
-        counters.ip(Ip6::InAddrErrors, 1);
-        return false;
-    }
-    // `xfrm6_policy_check(NULL, XFRM_POLICY_FWD, skb)`.
-    if crate::xfrm::active() && !crate::xfrm::input::forward_check6(net_ns_id, iface_in, packet) {
-        counters.ip(Ip6::InDiscards, 1);
-        return false;
-    }
-    // Multicast destinations are never unicast-forwarded and a
-    // link-local destination belongs to the ingress link alone;
-    // the decision drops the former, this guard the latter.
-    if dst[0] == 0xff
-        || crate::ipv6::addrs::scope_of(&dst) == crate::ipv6::addrs::AddrScope::LinkLocal
-    {
-        return false;
-    }
-    let flow = crate::ipv6::route::Flow6::received(iface_in, packet);
-    let found = match crate::ipv6::route::find_in(net_ns_id, &dst, None, &flow) {
-        Ok(NextHop::Direct(iface)) => Ok((iface, dst)),
-        Ok(NextHop::Gateway { iface, gateway }) => Ok((iface, gateway)),
-        Ok(NextHop::Unreachable) => Err(None),
-        Err(why) => Err(why),
-    };
-    let (egress_name, next_hop) = match found {
-        Ok(found) => found,
-        Err(why) => {
-            counters.ip(Ip6::InNoRoutes, 1);
-            let Some(code) = unreachable_code6(why) else {
-                return true;
-            };
-            // Hop limit still wins over no-route reporting only
-            // when the packet is otherwise reportable; the pure
-            // decision with an unbounded MTU isolates that arm.
-            let kind = match ip6_forward_decision(true, packet, u32::MAX) {
-                Ip6ForwardDecision::Drop => return true,
-                Ip6ForwardDecision::TimeExceeded => {
-                    IP6_TIME_EXCEEDED_COUNT.fetch_add(1, Ordering::Relaxed);
-                    Icmp6ErrorKind::TimeExceeded(0)
-                }
-                _ => Icmp6ErrorKind::DestinationUnreachable(code),
-            };
-            ip6_forward_error(net_ns_id, iface_in, packet, kind);
-            return true;
-        }
-    };
-    let Some(egress) = iface::lookup_in(net_ns_id, &egress_name) else {
-        return false;
-    };
-    if !egress.link_up {
-        return false;
-    }
-    match ip6_forward_decision(true, packet, crate::ipv6::conf::mtu(&egress)) {
-        Ip6ForwardDecision::Drop => false,
-        Ip6ForwardDecision::TimeExceeded => {
-            counters.ip(Ip6::InHdrErrors, 1);
-            IP6_TIME_EXCEEDED_COUNT.fetch_add(1, Ordering::Relaxed);
-            ip6_forward_error(net_ns_id, iface_in, packet, Icmp6ErrorKind::TimeExceeded(0));
-            true
-        }
-        Ip6ForwardDecision::PacketTooBig(mtu) => {
-            counters.ip(Ip6::InTooBigErrors, 1);
-            counters.ip(Ip6::FragFails, 1);
-            IP6_PACKET_TOO_BIG_COUNT.fetch_add(1, Ordering::Relaxed);
-            ip6_forward_error(
-                net_ns_id,
-                iface_in,
-                packet,
-                Icmp6ErrorKind::PacketTooBig(mtu),
-            );
-            true
-        }
-        Ip6ForwardDecision::Forward { hop_limit } => {
-            // `ip6_forward` and `ip6_output` show the hooks the packet as it
-            // leaves.
-            if crate::netfilter::filter::meets_ipv6(net_ns_id) {
-                let mut leaving = packet.to_vec();
-                leaving[7] = hop_limit;
-                let points = [
-                    crate::netfilter::HookPoint::Forward,
-                    crate::netfilter::HookPoint::PostRouting,
-                ];
-                let passed = crate::netfilter::ipv6_hooks(
-                    net_ns_id,
-                    &points,
-                    iface_in,
-                    &egress_name,
-                    &leaving,
-                    true,
-                    ct,
-                );
-                if passed.is_none() {
-                    return true;
-                }
-            }
-            let outgoing = mib::of(net_ns_id, &egress_name);
-            outgoing.ip(Ip6::OutForwDatagrams, 1);
-            // A packet that an outbound policy covers leaves transformed
-            // (`xfrm6_route_forward`).
-            if crate::xfrm::active() {
-                let mut leaving = packet.to_vec();
-                leaving[7] = hop_limit;
-                if crate::xfrm::output::forward(net_ns_id, &leaving)
-                    == crate::xfrm::output::Out::Consumed
-                {
-                    return true;
-                }
-            }
-            if crate::ipv6_stack::is_discarded(&egress) {
-                return true;
-            }
-            outgoing.sent(packet.len(), false, false);
-            let mac = crate::ipv6::ndp::neigh_lookup_in(net_ns_id, &egress_name, &next_hop);
-            let Some(frame) =
-                ip6_forward_frame(packet, hop_limit, mac.unwrap_or([0; 6]), egress.mac)
-            else {
-                return false;
-            };
-            if mac.is_none() {
-                IP6_FORWARD_NEIGH_MISS_COUNT.fetch_add(1, Ordering::Relaxed);
-                ip6_forward_queue(net_ns_id, iface_in, egress_name, next_hop, frame);
-                return true;
-            }
-            if iface::send_on(&egress_name, &frame).is_ok() {
-                IP6_FORWARDED_COUNT.fetch_add(1, Ordering::Relaxed);
-            }
-            true
-        }
-    }
+    crate::ipv6::forward::forward(crate::ipv6::forward::Transit {
+        net_ns_id,
+        iface_in,
+        packet,
+        ct,
+        source_routed: false,
+    })
 }
 
 /// `ip6_finish_output2` for a transit packet whose next hop is not known:
 /// `frame`, which lacks only the destination MAC, waits for the neighbour. If
 /// that does not answer, the sender is told (`ndisc_error_report`).
 #[inline(never)]
-fn ip6_forward_queue(
+pub(crate) fn ip6_forward_queue(
     net_ns_id: u64,
     iface_in: &str,
     egress: alloc::string::String,

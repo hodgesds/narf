@@ -123,6 +123,7 @@ fn deadline_fn(_: WorkRef) {
     let next = [
         next_neighbour,
         next_probe,
+        super::pneigh::timer_pass(now),
         super::conf::timer_pass(now),
         super::addrs::age_tick(now),
         crate::ipv6_stack::expire_reassemblies(now),

@@ -452,6 +452,20 @@ fn mc_hw_addr(net_ns_id: u64, iface: &str, addr: &[u8; 16], add: bool) {
     }
 }
 
+/// `pndisc_constructor`, `pndisc_destructor`: `iface` joins, or leaves, the group that is
+/// asked for `addr`, which this host answers for.
+pub(super) fn join_solicited(net_ns_id: u64, iface: &str, addr: &[u8; 16], joins: bool) {
+    let Some(dev) = crate::iface::lookup_in(net_ns_id, iface).filter(|_| iface != "lo") else {
+        return;
+    };
+    let mac = multicast_mac(&solicited_node_multicast(addr));
+    let _ = if joins {
+        crate::iface::dev_hw_addr_add(net_ns_id, dev.ifindex, mac, false)
+    } else {
+        crate::iface::dev_hw_addr_del(net_ns_id, dev.ifindex, mac, false)
+    };
+}
+
 /// Add an IPv6 address binding (RFC 4862 §5.5.3).
 pub fn add(addr: Ipv6IfAddr) {
     add_in(iface_namespace(&addr.iface), addr);

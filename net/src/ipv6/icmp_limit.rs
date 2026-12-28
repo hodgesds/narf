@@ -44,6 +44,12 @@ pub(crate) fn allows(net_ns_id: u64, kind: u8, destination: &[u8; 16]) -> bool {
     wait_ns == 0 || peer_allows((net_ns_id, *destination), wait_ns, monotonic_ns())
 }
 
+/// `ndisc_send_redirect`, `ip6_forward`: a second of the time of `addr` for a Redirect
+/// about it, or to it.
+pub(super) fn allows_redirect(net_ns_id: u64, addr: &[u8; 16]) -> bool {
+    peer_allows((net_ns_id, *addr), 1_000_000_000, monotonic_ns())
+}
+
 /// `inet_peer_xrlim_allow`.
 fn peer_allows(key: (u64, [u8; 16]), wait_ns: u64, now_ns: u64) -> bool {
     let most = BURST * wait_ns;

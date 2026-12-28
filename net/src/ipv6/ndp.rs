@@ -32,7 +32,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::sysctl::ipv6::{device, device_in, Key};
+use narf_lib::sysctl::ipv6::{all, device, device_in, Key};
 use narf_lib::sysctl::neigh6::{self, Gc, Var};
 
 use crate::netlink_dump::behind;
@@ -393,6 +393,28 @@ fn lost(gone: Vec<FailedNeigh>) {
 /// neighbour leaves with the address it is given.
 pub fn neigh_upsert(entry: Neigh) {
     neigh_upsert_in(iface_namespace(&entry.iface), entry);
+}
+
+/// `neigh_add`: `entry` as a program enters it. One that `lasts` (`NUD_PERMANENT`,
+/// `NUD_NOARP`) is valid for ever, others are asked again as if they had been heard of.
+pub(crate) fn enter_in(net_ns_id: u64, mut entry: Neigh, lasts: bool) {
+    let now = now_ns();
+    let wait_ns = match entry.state {
+        NeighState::Reachable if !lasts => {
+            u64::from(reachable_ms(net_ns_id, &entry.iface)) * 1_000_000
+        }
+        NeighState::Delay => time_ns(net_ns_id, &entry.iface, Var::DelayFirstProbeTime),
+        NeighState::Probe => retrans_ns(net_ns_id, &entry.iface),
+        _ => {
+            entry.deadline_ns = 0;
+            neigh_upsert_in(net_ns_id, entry);
+            return;
+        }
+    };
+    entry.deadline_ns = now.saturating_add(wait_ns).max(1);
+    let due_ns = entry.deadline_ns;
+    neigh_upsert_in(net_ns_id, entry);
+    timer::arm_at(due_ns);
 }
 
 pub fn neigh_upsert_in(net_ns_id: u64, entry: Neigh) {
@@ -843,7 +865,7 @@ pub fn build_unsolicited_na(target: [u8; 16], src_mac: [u8; 6]) -> Vec<u8> {
 
 /// `ndisc_send_na`: an advertisement of `target` with `flags`, and with the hardware
 /// address `lladdr`.
-fn advertisement(flags: u32, target: [u8; 16], lladdr: Option<[u8; 6]>) -> Vec<u8> {
+pub(super) fn advertisement(flags: u32, target: [u8; 16], lladdr: Option<[u8; 6]>) -> Vec<u8> {
     let mut opts = Vec::new();
     if let Some(lladdr) = lladdr {
         let _ = append_nd_option(&mut opts, ND_OPT_TARGET_LINK_LAYER_ADDR, &lladdr);
@@ -1005,18 +1027,7 @@ pub(crate) fn on_ns_in(
         // RFC 4861 §7.2.3: remember who asks, the packets they are about to
         // send have to be answered.
         if sll.is_some() {
-            neigh_update_in(
-                net_ns_id,
-                iface,
-                src_ip,
-                NeighUpdate {
-                    lladdr: sll,
-                    confirmed: false,
-                    replace: true,
-                    router: None,
-                    create: true,
-                },
-            );
+            heard_solicitation(net_ns_id, iface, src_ip, sll);
         }
         // Solicited NA (RFC 4861 §7.2.4), unicast to the solicitation's
         // source: with our hardware address, which overrides another, where
@@ -1037,7 +1048,34 @@ pub(crate) fn on_ns_in(
             dst_mac: sll.or(src_mac_opt),
         };
     }
-    NdRxResult::Ignored
+    let asked = super::pneigh::Asked {
+        source: src_ip,
+        target,
+        lladdr: sll.or(src_mac_opt),
+        to_group,
+    };
+    super::pneigh::asked(net_ns_id, iface, asked)
+}
+
+/// `ndisc_update` with what a solicitation said of `source`, who sent it.
+pub(super) fn heard_solicitation(
+    net_ns_id: u64,
+    iface: &str,
+    source: [u8; 16],
+    lladdr: Option<[u8; 6]>,
+) {
+    neigh_update_in(
+        net_ns_id,
+        iface,
+        source,
+        NeighUpdate {
+            lladdr,
+            confirmed: false,
+            replace: true,
+            router: None,
+            create: true,
+        },
+    );
 }
 
 /// Process an inbound Neighbor Advertisement (`ndisc_recv_na`): update the
@@ -1083,6 +1121,15 @@ pub(crate) fn on_na_in(net_ns_id: u64, iface: &str, src_ip: [u8; 16], body: &[u8
             return NdRxResult::DadConflict(target);
         }
         // Our own address is no neighbour of ours.
+        return NdRxResult::Ignored;
+    }
+    // Our own answer for a proxy neighbour of this device says nothing of the node, which
+    // may be there and have answered itself.
+    let own = tll.is_some() && tll == crate::iface::mac_in(net_ns_id, iface);
+    if own
+        && all(net_ns_id, Key::Forwarding) != 0
+        && super::pneigh::is_proxied(net_ns_id, iface, &target)
+    {
         return NdRxResult::Ignored;
     }
     let known = neigh_update_in(
@@ -1143,7 +1190,7 @@ fn takes_untracked(net_ns_id: u64, iface: &str, src_ip: &[u8; 16]) -> bool {
     }
 }
 
-fn is_known(net_ns_id: u64, iface: &str, ip: &[u8; 16]) -> bool {
+pub(super) fn is_known(net_ns_id: u64, iface: &str, ip: &[u8; 16]) -> bool {
     NEIGH.lock().iter().any(|e| e.is(net_ns_id, iface, ip))
 }
 
@@ -1169,6 +1216,13 @@ pub(crate) fn on_rs_in(net_ns_id: u64, iface: &str, src_ip: [u8; 16], body: &[u8
             },
         );
     }
+}
+
+/// The link-layer address of a neighbour that has a valid one (`NUD_VALID`).
+pub(super) fn known_address(net_ns_id: u64, iface: &str, ip: &[u8; 16]) -> Option<[u8; 6]> {
+    let neighbours = NEIGH.lock();
+    let neighbour = neighbours.iter().find(|e| e.is(net_ns_id, iface, ip))?;
+    neighbour.neigh.mac
 }
 
 /// Whether the link-layer address of a neighbour is known, and is `mac` if one
@@ -1280,6 +1334,7 @@ pub fn __reset_for_test() {
 pub(crate) fn remove_namespace(net_ns_id: u64) {
     NEIGH.lock().retain(|entry| entry.net_ns_id != net_ns_id);
     ROUTERS.lock().retain(|entry| entry.net_ns_id != net_ns_id);
+    super::pneigh::remove_namespace(net_ns_id);
 }
 
 /// `neigh_ifdown`: forget the neighbours and routers of `iface`, which was set
@@ -1292,6 +1347,7 @@ pub(crate) fn device_down(net_ns_id: u64, iface: &str) {
     ROUTERS
         .lock()
         .retain(|entry| !of_device(entry.net_ns_id, &entry.router.iface));
+    super::pneigh::device_down(net_ns_id, iface);
     if iface != "lo" {
         crate::ipv6_stack::remove_interface(iface);
     }
@@ -1313,4 +1369,5 @@ pub(super) fn forget_neighbours(net_ns_id: u64, iface: &str, permanent: bool) {
 pub(crate) fn remove_interface(iface: &str) {
     NEIGH.lock().retain(|entry| entry.neigh.iface != iface);
     ROUTERS.lock().retain(|entry| entry.router.iface != iface);
+    super::pneigh::remove_interface(iface);
 }

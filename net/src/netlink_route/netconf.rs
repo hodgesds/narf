@@ -61,6 +61,7 @@ pub enum Changed {
     Forwarding,
     IgnoreLinkdown,
     ForceForwarding,
+    ProxyNeigh,
 }
 
 /// `inet6_netconf_fill_devconf`.
@@ -88,8 +89,9 @@ fn fill(
     }
     if all {
         put(NETCONFA_MC_FORWARDING, value(Key::McForwarding));
-        // There is no proxy for neighbours.
-        put(NETCONFA_PROXY_NEIGH, 0);
+    }
+    if all || what == Changed::ProxyNeigh {
+        put(NETCONFA_PROXY_NEIGH, value(Key::ProxyNdp));
     }
     if all || what == Changed::IgnoreLinkdown {
         let v = value(Key::IgnoreRoutesWithLinkdown);

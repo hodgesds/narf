@@ -660,25 +660,28 @@ impl AdminHandle {
         Ok(())
     }
 
+    /// `neigh_add` for IPv6: the neighbour `ip`, one that `lasts` until it is taken away.
     pub fn set_ipv6_neighbor(
         &self,
         ip: [u8; 16],
         mac: Option<[u8; 6]>,
         state: crate::ipv6::ndp::NeighState,
         is_router: bool,
+        lasts: bool,
     ) -> Result<(), AdminError> {
         self.check_live()?;
         if mac.is_some_and(|mac| mac == [0; 6] || mac[0] & 1 != 0) {
             return Err(AdminError::InvalidMac);
         }
-        crate::ipv6::ndp::neigh_upsert(crate::ipv6::ndp::Neigh {
+        let entry = crate::ipv6::ndp::Neigh {
             iface: self.iface_name.clone(),
             ip,
             mac,
             state,
             is_router,
             deadline_ns: 0,
-        });
+        };
+        crate::ipv6::ndp::enter_in(self.net_ns_id()?, entry, lasts);
         Ok(())
     }
 
