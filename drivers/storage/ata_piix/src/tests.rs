@@ -12,7 +12,6 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
-use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::scsi_device::{host_status, ScsiData, ScsiResult, ScsiTransport};
 use narf_block::{BlockDeviceSync, BlockIoError};
@@ -1458,7 +1457,7 @@ kernel_test_in!("drivers/storage/ata_piix", smoke_ata_piix_model_shutdown);
 
 /// What this driver published, of QEMU's emulated drives only.
 #[cfg(target_arch = "x86_64")]
-fn live(name: &str, model: &str) -> Option<TcbArc<dyn BlockDeviceSync>> {
+fn live(name: &str, model: &str) -> Option<narf_lib::tcb_arena::TcbArc<dyn BlockDeviceSync>> {
     crate::is_probed().then_some(())?;
     narf_block::block_devices()
         .into_iter()

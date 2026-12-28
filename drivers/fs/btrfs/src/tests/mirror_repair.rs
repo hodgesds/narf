@@ -21,7 +21,6 @@ use super::{
 use crate::format;
 use crate::repair::{RateLimit, RepairHook, RepairStats};
 use crate::volume::BtrfsVolume;
-use narf_lib::tcb_arena::TcbArc;
 
 type Vol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
 
