@@ -105,6 +105,7 @@ mod conf4;
 mod conf6;
 mod neigh6;
 mod net6;
+mod number;
 
 use alloc::format;
 use alloc::string::{String, ToString};

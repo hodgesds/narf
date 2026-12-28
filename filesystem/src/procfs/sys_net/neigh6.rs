@@ -47,7 +47,7 @@ impl NetValue for Neigh6 {
 
     fn store(&self, net_ns_id: u64, text: &str) -> Result<(), FsError> {
         self.check(net_ns_id)?;
-        let v = text.parse::<i64>().map_err(|_| FsError::InvalidData)?;
+        let v = super::number::long(text)?;
         self.file
             .write(net_ns_id, self.iface.as_deref(), v)
             .ok_or(FsError::InvalidData)

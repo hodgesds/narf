@@ -5524,6 +5524,8 @@ only: `install_device_names(DeviceNames { net, key, shown })` tells the namespac
 device, its key from its name, and its name from its key. A
 device's file in `/proc/net/bonding`, `/proc/net/vlan` and `/proc/net/dev_snmp6` is in that of its
 namespace only (`ProcFile::net_ns_id`).
+Their numbers are read as `proc_get_long` reads them, in base 16 or 8 too, up to white
+space; a time in seconds has to fit an int in jiffies (HZ 1000).
 
 ### 3.13 Pid sysctls
 

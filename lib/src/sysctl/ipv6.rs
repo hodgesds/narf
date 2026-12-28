@@ -110,6 +110,8 @@ pub const GEN_MODE_STABLE_PRIVACY: i32 = 2;
 pub const GEN_MODE_RANDOM: i32 = 3;
 
 const ANY: (i32, i32) = (i32::MIN, i32::MAX);
+/// `proc_dointvec_jiffies`: seconds that an int has room for in jiffies (HZ 1000).
+const SECONDS: (i32, i32) = (-(i32::MAX / 1000), i32::MAX / 1000);
 const BOOL: (i32, i32) = (0, 1);
 
 /// Every key in the order of `addrconf_sysctl`: its file, what it starts at
@@ -128,27 +130,32 @@ const TABLE: &[(Key, &str, i32, (i32, i32))] = &[
         Key::RtrSolicitInterval,
         "router_solicitation_interval",
         4,
-        ANY,
+        SECONDS,
     ),
     (
         Key::RtrSolicitMaxInterval,
         "router_solicitation_max_interval",
         3600,
-        ANY,
+        SECONDS,
     ),
-    (Key::RtrSolicitDelay, "router_solicitation_delay", 1, ANY),
+    (
+        Key::RtrSolicitDelay,
+        "router_solicitation_delay",
+        1,
+        SECONDS,
+    ),
     (Key::ForceMldVersion, "force_mld_version", 0, ANY),
     (
         Key::Mldv1UnsolicitedReportInterval,
         "mldv1_unsolicited_report_interval",
         10_000,
-        (0, i32::MAX),
+        ANY,
     ),
     (
         Key::Mldv2UnsolicitedReportInterval,
         "mldv2_unsolicited_report_interval",
         1000,
-        (0, i32::MAX),
+        ANY,
     ),
     (Key::UseTempaddr, "use_tempaddr", 0, ANY),
     (Key::TempValidLft, "temp_valid_lft", 7 * 86_400, ANY),
@@ -158,14 +165,15 @@ const TABLE: &[(Key, &str, i32, (i32, i32))] = &[
     (Key::MaxDesyncFactor, "max_desync_factor", 600, ANY),
     (Key::MaxAddresses, "max_addresses", 16, ANY),
     (Key::AcceptRaDefrtr, "accept_ra_defrtr", 1, ANY),
-    (Key::RaDefrtrMetric, "ra_defrtr_metric", 1024, (1, i32::MAX)),
+    // Up to `u32::MAX`, see [`Key::is_unsigned`].
+    (Key::RaDefrtrMetric, "ra_defrtr_metric", 1024, (1, -1)),
     (Key::AcceptRaMinHopLimit, "accept_ra_min_hop_limit", 1, ANY),
     (Key::AcceptRaMinLft, "accept_ra_min_lft", 0, ANY),
     (Key::AcceptRaPinfo, "accept_ra_pinfo", 1, ANY),
     (Key::RaHonorPioLife, "ra_honor_pio_life", 0, BOOL),
     (Key::RaHonorPioPflag, "ra_honor_pio_pflag", 0, BOOL),
     (Key::AcceptRaRtrPref, "accept_ra_rtr_pref", 1, ANY),
-    (Key::RtrProbeInterval, "router_probe_interval", 60, ANY),
+    (Key::RtrProbeInterval, "router_probe_interval", 60, SECONDS),
     (
         Key::AcceptRaRtInfoMinPlen,
         "accept_ra_rt_info_min_plen",
@@ -212,11 +220,11 @@ const TABLE: &[(Key, &str, i32, (i32, i32))] = &[
     (Key::AddrGenMode, "addr_gen_mode", GEN_MODE_EUI64, (0, 3)),
     (Key::DisablePolicy, "disable_policy", 0, ANY),
     (Key::NdiscTclass, "ndisc_tclass", 0, (0, 255)),
-    (Key::RplSegEnabled, "rpl_seg_enabled", 0, ANY),
+    (Key::RplSegEnabled, "rpl_seg_enabled", 0, BOOL),
     (Key::Ioam6Enabled, "ioam6_enabled", 0, BOOL),
     // `IOAM6_DEFAULT_IF_ID`, `IOAM6_DEFAULT_IF_ID_WIDE`: every bit is set.
     (Key::Ioam6Id, "ioam6_id", 0xffff, (0, 0xffff)),
-    (Key::Ioam6IdWide, "ioam6_id_wide", -1, ANY),
+    (Key::Ioam6IdWide, "ioam6_id_wide", -1, (0, -1)),
     (Key::NdiscEvictNocarrier, "ndisc_evict_nocarrier", 1, BOOL),
     (Key::AcceptUntrackedNa, "accept_untracked_na", 0, (0, 2)),
     (Key::ForceForwarding, "force_forwarding", 0, BOOL),
@@ -238,14 +246,18 @@ impl Key {
         self == Self::McForwarding
     }
 
-    /// Whether its values are the bits of a `u32` (`proc_douintvec`).
+    /// Whether its values, and its bounds, are the bits of a `u32` (`proc_douintvec`).
     pub fn is_unsigned(self) -> bool {
-        self == Self::Ioam6IdWide
+        matches!(self, Self::Ioam6IdWide | Self::RaDefrtrMetric)
     }
 
-    /// The values a write may set (the key's `proc_handler` bounds).
-    pub fn bounds(self) -> (i32, i32) {
-        self.row().3
+    /// Whether a write may set `v` (the key's `proc_handler` and its bounds).
+    pub fn takes(self, v: i32) -> bool {
+        let (least, most) = self.row().3;
+        if self.is_unsigned() {
+            return (least as u32..=most as u32).contains(&(v as u32));
+        }
+        (least..=most).contains(&v)
     }
 
     fn row(self) -> &'static (Key, &'static str, i32, (i32, i32)) {

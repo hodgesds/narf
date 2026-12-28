@@ -226,7 +226,7 @@ fn default_router(net_ns_id: u64, iface: &str, router: [u8; 16], body: &[u8], no
                 prefix_len: 0,
                 gateway: Some(router),
                 iface: String::from(iface),
-                metric: u32::try_from(conf(Key::RaDefrtrMetric)).unwrap_or(1024),
+                metric: conf(Key::RaDefrtrMetric) as u32,
                 valid_deadline_ns: deadline_ns,
                 // `rt6_add_dflt_router`: RTPROT_RA, RTF_PREF(pref).
                 protocol: route::RTPROT_RA,

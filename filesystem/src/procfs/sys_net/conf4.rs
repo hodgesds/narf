@@ -143,7 +143,7 @@ impl ProcFile for Conf4 {
         let target = self.target()?;
         let text = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
         let text = text.trim_matches(|c: char| c.is_whitespace() || c == '\0');
-        let v = text.parse::<i32>().map_err(|_| FsError::InvalidData)?;
+        let v = super::number::int(text)?;
         if ipv4_conf::write(self.net_ns_id(), target, self.key, v as u32) {
             Ok(buf.len())
         } else {

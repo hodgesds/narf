@@ -3,7 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! `/proc/sys/net/ipv6/*` and its `route` and `icmp` (`ipv6_sysctl_net_init`,
-//! net/ipv6/sysctl_net_ipv6.c of v6.17), and what the files of `net.ipv6` have in common
+//! net/ipv6/sysctl_net_ipv6.c of v7.4), and what the files of `net.ipv6` have in common
 //! (net/sysctl_net.c): the values are `narf_lib::sysctl::ipv6_net`'s, each network
 //! namespace with its own. An open file stays with the namespace it was looked up in.
 
@@ -18,6 +18,7 @@ use narf_lib::sysctl::ipv6_net::{self as sysctl, Where};
 
 use super::super::net::{caller_is_net_admin, callers_net_ns_id, resolve_namespace};
 use super::super::{register_proc, ProcFile};
+use super::number;
 use crate::FsError;
 
 /// A value of a network namespace, as its file has it.
@@ -147,15 +148,6 @@ enum Key6 {
     SecretInterval,
 }
 
-fn number(text: &str) -> Result<i64, FsError> {
-    text.parse::<i64>().map_err(|_| FsError::InvalidData)
-}
-
-/// An int, as `proc_dointvec` takes one.
-pub(super) fn int(text: &str) -> Result<i32, FsError> {
-    text.parse::<i32>().map_err(|_| FsError::InvalidData)
-}
-
 /// ENOENT for a namespace that is gone (`grab_header`).
 fn there(is_there: bool) -> Result<(), FsError> {
     if is_there {
@@ -220,18 +212,18 @@ impl NetValue for Key6 {
     fn store(&self, net_ns_id: u64, text: &str) -> Result<(), FsError> {
         match self {
             Self::Number(file) => {
-                let taken = file.write(net_ns_id, number(text)?);
+                let taken = file.write(net_ns_id, number::long(text)?);
                 there(taken.ok_or(FsError::InvalidData)?)
             }
             Self::RateMask => there(sysctl::set_ratemask(net_ns_id, parse_mask(text)?)),
             Self::Flush => {
-                int(text)?;
+                number::int(text)?;
                 there(sysctl::has_namespace(net_ns_id))?;
                 sysctl::flush_routes(net_ns_id);
                 Ok(())
             }
             Self::SecretInterval => {
-                sysctl::FRAG_SECRET_INTERVAL.store(int(text)?, Ordering::Relaxed);
+                sysctl::FRAG_SECRET_INTERVAL.store(number::int(text)?, Ordering::Relaxed);
                 Ok(())
             }
         }
