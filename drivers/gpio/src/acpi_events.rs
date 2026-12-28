@@ -33,8 +33,8 @@
 //! `rearm_irq`, the `IRQF_ONESHOT` equivalent). While a system sleep has
 //! the ACPI work, the suspend path runs the methods in the task's place
 //! ([`narf_power::acpi_work`]). Wake-capable events arm
-//! the controller's shared interrupt vector, which is the line Linux's
-//! per-pin `enable_irq_wake` ends up arming on the parent.
+//! their pin ([`GpioController::set_irq_wake`]) and with it the controller's
+//! shared interrupt vector, as Linux's per-pin `enable_irq_wake` does.
 //!
 //! Limits: controllers are matched to `_AEI` by ACPI device path, which
 //! the AMD FCH driver and the table-driven Intel driver
@@ -331,10 +331,8 @@ fn install_one(ctrl: &Arc<dyn GpioController>, slot: usize, plan: EventPlan) -> 
     };
     if plan.wake {
         // Linux arms the event's IRQ for wake for as long as it is
-        // requested; the pin's parent line is the controller vector.
-        if let Some(vector) = ctrl.irq_vector() {
-            let _ = narf_interrupts::wake::enable_irq_wake(vector);
-        }
+        // requested.
+        let _ = ctrl.set_irq_wake(pin, true);
     }
     // ActiveBoth: run once now if the line already reads low.
     if !plan.irq.level_triggered && plan.irq.polarity == 2 && ctrl.read_pin(pin) == Ok(false) {
@@ -460,9 +458,7 @@ pub fn __reset_for_test() {
     for e in &events {
         e.ctrl.unregister_irq(e.plan.pin);
         if e.plan.wake {
-            if let Some(vector) = e.ctrl.irq_vector() {
-                let _ = narf_interrupts::wake::disable_irq_wake(vector);
-            }
+            let _ = e.ctrl.set_irq_wake(e.plan.pin, false);
         }
     }
     for k in &KEYS {

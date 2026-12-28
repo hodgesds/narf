@@ -134,10 +134,10 @@ Wakeup sources (issue #2823, Linux v7.4-rc5 `i2c_device_probe` /
 `i2c_hid_core_suspend` / `i2c_hid_get_input`): at bind time the `_CRS`
 GpioInt wake bit (SharedAndWake/ExclusiveAndWake) with a registered IRQ
 configures the device's wakeup source — `may_wakeup` plus the GPIO
-controller's shared interrupt vector — recorded in the PM snapshot. Suspend
-arms that vector (`enable_irq_wake`) after a successful SET_POWER(SLEEP)
-when the device may wake, and never arms it otherwise; resume disarms it
-before the RESET. An input report on a started non-RMI device — or an RMI
+controller and pin — recorded in the PM snapshot. Suspend arms the pin
+(`GpioController::set_irq_wake`, which also arms the controller's vector)
+after a successful SET_POWER(SLEEP) when the device may wake, and never arms
+it otherwise; resume disarms it before the RESET. An input report on a started non-RMI device — or an RMI
 ATTN report — records a wakeup event on the device's source; without a
 configured source the event is a no-op. There is no regulator/GPIO
 power-down step for i2c-hid yet (Linux powers down when

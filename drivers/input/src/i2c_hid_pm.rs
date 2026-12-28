@@ -26,7 +26,7 @@
 //!   data [`POWER_SLEEP`] (0x01) — per bound device; then, for a
 //!   device whose wakeup source was configured at probe time
 //!   (issue #2823), arm its GPIO wake IRQ
-//!   (`narf_interrupts::wake::enable_irq_wake`) so an attention
+//!   (`GpioController::set_irq_wake`) so an attention
 //!   interrupt during the suspend window latches a system wakeup.
 //!   A device that may not wake is never armed.
 //! - **Resume:** disarm the wake IRQ first, then wake the device
@@ -70,6 +70,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use narf_drivers_gpio::GpioController;
 use narf_drivers_i2c::I2cBus;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_power::device_pm::DeviceSuspendError;
@@ -94,20 +95,21 @@ use crate::i2c_hid::{HidDescriptor, I2cHidDriver, POWER_ON, POWER_SLEEP};
 /// instead (which NARF's ACPI PM evaluates separately through
 /// `AcpiDevice::can_wakeup`).
 ///
-/// The wake IRQ is the GPIO controller's shared vector
-/// (`GpioController::irq_vector`): one vector per controller with
-/// the pins demuxed behind it, the same granularity Linux arms
-/// with `enable_irq_wake(client->irq)` for a shared IRQ line.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// The wake IRQ is the pin's (`GpioController::set_irq_wake`): its
+/// controller lets the pin interrupt in the sleep, and arms its own
+/// vector, as `enable_irq_wake(client->irq)` does.
+#[derive(Clone, Debug, Default)]
 pub struct I2cHidWakeup {
     /// The `_CRS` GpioInt wake bit, with a registered IRQ behind
     /// it (Linux `I2C_CLIENT_WAKE`). `false` for polled devices.
     pub may_wakeup: bool,
-    /// The GPIO controller's shared interrupt vector carrying this
-    /// device's pin; `None` for polled devices or unrouted
-    /// controllers (no vector to arm).
-    pub vector: Option<u8>,
+    /// The GPIO controller and the pin that the device interrupts
+    /// through; `None` for polled devices (nothing to arm).
+    pub line: Option<WakeLine>,
 }
+
+/// A pin of a GPIO controller.
+pub type WakeLine = (Arc<dyn GpioController>, u16);
 
 /// One bound HID-over-I2C device's resume/suspend snapshot.
 ///
@@ -212,17 +214,17 @@ impl I2cHidPmDevice {
 /// time; read (cloned, lock dropped) by the PM hooks.
 static PM_DEVICES: IrqSafeSpinLock<Vec<I2cHidPmDevice>> = IrqSafeSpinLock::new(Vec::new());
 
-/// Device keys whose wake vector is currently armed, with the
-/// vector each arm took: one `enable_irq_wake` without a matching
-/// `disable_irq_wake` yet. Keyed the same way as
+/// Device keys whose wake IRQ is currently armed, with the pin
+/// each arm took: one `set_irq_wake(pin, true)` without a matching
+/// `set_irq_wake(pin, false)` yet. Keyed the same way as
 /// [`I2cHidPmDevice::key`]. The set (not a bare depth check)
 /// pairs each arm with its own disarm, so a suspend that armed
 /// and a resume that never ran — or two devices sharing one GPIO
 /// vector — cannot unbalance the wake depth of a device that
-/// never armed. The vector is stored with the key (not re-read
+/// never armed. The pin is stored with the key (not re-read
 /// from the snapshot) so a re-record between arm and disarm
 /// still disarms exactly what was armed.
-static WAKE_ARMED: IrqSafeSpinLock<Vec<((alloc::string::String, u8), u8)>> =
+static WAKE_ARMED: IrqSafeSpinLock<Vec<((alloc::string::String, u8), WakeLine)>> =
     IrqSafeSpinLock::new(Vec::new());
 
 /// Wakeup events recorded on input, per device key — this
@@ -399,8 +401,7 @@ static HOOK_REGISTERED: AtomicBool = AtomicBool::new(false);
 /// get/set. Re-recording the same (bus, address) replaces the
 /// prior snapshot so a pump restart can't double-quiesce a device.
 /// `wakeup` is the probe-time wakeup-source configuration
-/// (issue #2823): the `_CRS` GpioInt wake bit plus the GPIO
-/// controller's shared interrupt vector.
+/// (issue #2823): the `_CRS` GpioInt wake bit plus the GPIO pin.
 pub fn record_device(
     driver: &I2cHidDriver,
     mt_modes: Option<MtModesSnapshot>,
@@ -469,8 +470,8 @@ pub fn register_pm() {
 #[doc(hidden)]
 pub fn __reset_for_test() {
     let armed = core::mem::take(&mut *WAKE_ARMED.lock());
-    for (_, vector) in armed {
-        let _ = narf_interrupts::wake::disable_irq_wake(vector);
+    for (_, (controller, pin)) in armed {
+        let _ = controller.set_irq_wake(pin, false);
     }
     WAKEUP_EVENTS.lock().clear();
     PM_DEVICES.lock().clear();
@@ -555,18 +556,20 @@ pub fn note_input_wakeup_event(driver: &I2cHidDriver) {
     }
 }
 
-/// Arm `device`'s wake vector for suspend: Linux's PM core arms
+/// Arm `device`'s wake IRQ for suspend: Linux's PM core arms
 /// wake IRQs at `dpm_suspend_noirq` (`device_wakeup_arm_wake_irqs`
 /// for bus devices, `dev_pm_arm_wake_irq` → `enable_irq_wake`).
+/// Here it comes before the late suspend of the GPIO controller,
+/// which masks the pins that may not wake the system.
 /// Idempotent per device — a second arm without a resume in
-/// between is a no-op — and best-effort: a vector that cannot
+/// between is a no-op — and best-effort: a pin that cannot
 /// arm (unrouted controller, already at depth) leaves the device
 /// asleep without wake, but suspend itself still succeeds.
 fn arm_wake(device: &I2cHidPmDevice) {
     if !device.wakeup.may_wakeup {
         return;
     }
-    let Some(vector) = device.wakeup.vector else {
+    let Some((controller, pin)) = &device.wakeup.line else {
         return;
     };
     let key = device.key();
@@ -574,12 +577,12 @@ fn arm_wake(device: &I2cHidPmDevice) {
     if armed.iter().any(|(k, _)| *k == key) {
         return;
     }
-    if narf_interrupts::wake::enable_irq_wake(vector).is_ok() {
-        armed.push((key, vector));
+    if controller.set_irq_wake(*pin, true).is_ok() {
+        armed.push((key, (controller.clone(), *pin)));
     }
 }
 
-/// Undo [`arm_wake`]: `disable_irq_wake` for the vector this
+/// Undo [`arm_wake`]: `disable_irq_wake` for the pin this
 /// device armed, and only then — a device that never armed (no
 /// wakeup source, or a suspend that failed before arming) touches
 /// nothing, so a shared vector's depth stays balanced.
@@ -594,9 +597,9 @@ fn disarm_wake_key(key: &(alloc::string::String, u8)) {
     let Some(pos) = armed.iter().position(|(k, _)| k == key) else {
         return;
     };
-    let (_, vector) = armed.swap_remove(pos);
+    let (_, (controller, pin)) = armed.swap_remove(pos);
     drop(armed);
-    let _ = narf_interrupts::wake::disable_irq_wake(vector);
+    let _ = controller.set_irq_wake(pin, false);
 }
 
 /// The hook object: stateless, the device list lives in
@@ -883,6 +886,7 @@ pub mod tests {
     use super::*;
     use alloc::collections::VecDeque;
     use async_trait::async_trait;
+    use narf_drivers_gpio::{GpioError, GpioIrqConfig, GpioIrqHandler, GpioPull};
     use narf_drivers_i2c::{I2cError, I2cOp};
     use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -937,6 +941,60 @@ pub mod tests {
         fn name(&self) -> &str {
             "mock-i2c"
         }
+    }
+
+    /// The pin [`gpio_line`] gives a device.
+    const WAKE_PIN: u16 = 9;
+
+    /// A GPIO controller with the interrupt `vector`, which notes the
+    /// wake settings of its pins.
+    #[derive(Debug)]
+    struct FakeGpio {
+        vector: Option<u8>,
+        wake: IrqSafeSpinLock<Vec<(u16, bool)>>,
+    }
+
+    impl GpioController for FakeGpio {
+        fn name(&self) -> &str {
+            "mock-gpio"
+        }
+        fn pin_count(&self) -> u16 {
+            WAKE_PIN + 1
+        }
+        fn read_pin(&self, _pin: u16) -> Result<bool, GpioError> {
+            Ok(true)
+        }
+        fn set_pin(&self, _pin: u16, _value: bool) -> Result<(), GpioError> {
+            Err(GpioError::WrongDirection)
+        }
+        fn register_irq(
+            &self,
+            _pin: u16,
+            _pull: GpioPull,
+            _irq: GpioIrqConfig,
+            _handler: GpioIrqHandler,
+        ) -> Result<(), GpioError> {
+            Ok(())
+        }
+        fn irq_vector(&self) -> Option<u8> {
+            self.vector
+        }
+        fn set_irq_wake(&self, pin: u16, on: bool) -> Result<(), GpioError> {
+            self.wake.lock().push((pin, on));
+            narf_drivers_gpio::set_vector_wake(self.vector, on)
+        }
+        fn unregister_irq(&self, _pin: u16) {}
+    }
+
+    fn fake_gpio(vector: Option<u8>) -> Arc<FakeGpio> {
+        Arc::new(FakeGpio {
+            vector,
+            wake: IrqSafeSpinLock::new(Vec::new()),
+        })
+    }
+
+    fn gpio_line(gpio: Arc<dyn GpioController>) -> Option<WakeLine> {
+        Some((gpio, WAKE_PIN))
     }
 
     /// The descriptor bytes the `tests.rs` i2c-hid smokes use:
@@ -1496,9 +1554,10 @@ pub mod tests {
         // valid interrupt vector on both arches) arms its vector on
         // suspend and disarms it on resume; the wire still sees
         // SET_POWER(SLEEP) first.
+        let gpio = fake_gpio(Some(48));
         let wakeup = I2cHidWakeup {
             may_wakeup: true,
-            vector: Some(48),
+            line: gpio_line(gpio.clone()),
         };
         let Some(bus) = record_mock_device_wakeup(None, 0x04F3, 0x3045, 0x2c, wakeup) else {
             return TestResult::Fail("setup descriptor read failed");
@@ -1523,6 +1582,9 @@ pub mod tests {
         if narf_interrupts::wake::wake_armed(48) {
             return TestResult::Fail("resume did not disarm the wake vector");
         }
+        if *gpio.wake.lock() != [(WAKE_PIN, true), (WAKE_PIN, false)] {
+            return TestResult::Fail("the pin's own wake setting did not follow");
+        }
         TestResult::Pass
     }
     kernel_test_in!(
@@ -1541,7 +1603,7 @@ pub mod tests {
         // re-probe starts from nothing.
         let wakeup = I2cHidWakeup {
             may_wakeup: true,
-            vector: Some(48),
+            line: gpio_line(fake_gpio(Some(48))),
         };
         let Some(bus) = record_mock_device_wakeup(None, 0x04F3, 0x3045, 0x2c, wakeup) else {
             return TestResult::Fail("setup descriptor read failed");
@@ -1605,7 +1667,7 @@ pub mod tests {
         let armed_before = narf_interrupts::wake::armed_vectors();
         let no_source = I2cHidWakeup {
             may_wakeup: false,
-            vector: Some(48),
+            line: gpio_line(fake_gpio(Some(48))),
         };
         let Some(bus) = record_mock_device_wakeup(None, 0x04F3, 0x3045, 0x2c, no_source) else {
             return TestResult::Fail("setup descriptor read failed");
@@ -1620,7 +1682,7 @@ pub mod tests {
         let _ = bus;
         let no_vector = I2cHidWakeup {
             may_wakeup: true,
-            vector: None,
+            line: gpio_line(fake_gpio(None)),
         };
         let Some(_) = record_mock_device_wakeup(None, 0x04F3, 0x3045, 0x2c, no_vector) else {
             return TestResult::Fail("setup descriptor read failed");
@@ -1646,7 +1708,7 @@ pub mod tests {
         // disarmed early).
         let wakeup = I2cHidWakeup {
             may_wakeup: true,
-            vector: Some(48),
+            line: gpio_line(fake_gpio(Some(48))),
         };
         let Some(_) = record_mock_device_wakeup(None, 0x04F3, 0x3045, 0x2c, wakeup) else {
             return TestResult::Fail("setup descriptor read failed");
@@ -1679,7 +1741,7 @@ pub mod tests {
         // recorded device without a source count nothing.
         let wakeup = I2cHidWakeup {
             may_wakeup: true,
-            vector: Some(48),
+            line: gpio_line(fake_gpio(Some(48))),
         };
         let Some(bus) = record_mock_device_wakeup(None, 0x04F3, 0x3045, 0x2c, wakeup) else {
             return TestResult::Fail("setup descriptor read failed");

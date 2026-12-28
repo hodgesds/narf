@@ -21,6 +21,12 @@
 //! Register facts checked against Linux drivers/pinctrl/pinctrl-amd.h.
 //! The summary at 0x2f8/0x2fc covers 46 groups of four pins; the
 //! master register at 0xfc receives EOI bit 29 after dispatch.
+//!
+//! In a sleep of the system only the pins whose interrupt may wake it stay
+//! unmasked, as in Linux (`amd_gpio_suspend`, `amd_gpio_resume`). The probe takes
+//! the wake settings of the firmware back, and
+//! [`GpioController::set_irq_wake`] sets those of a pin. Linux's fifth bank
+//! (RGPIO, pins from 256) is not supported.
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -31,16 +37,25 @@ use narf_aml::resource::ResourceItem;
 use narf_interrupts::IrqStatus;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::PhysAddr;
+use narf_power::device_pm::{DevicePmError, DevicePmOps};
 
 use crate::{GpioController, GpioError, GpioIrqConfig, GpioIrqHandler, GpioPull};
 
 const AMD_FCH_GPIO_HID: &str = "AMDI0030";
 
 // ── Per-pin register bits ──────────────────────────────────────────
+/// Debounce: the time, its unit, the kind of filter (bits 5 and 6) and a second
+/// unit bit.
+const DEBOUNCE_MASK: u32 = 0xff;
+const DEBOUNCE_CONTROL: u32 = 3 << 5; // linux: DB_CNTRl_MASK << DB_CNTRL_OFF
 const BIT_TRIGGER_LEVEL: u32 = 1 << 8;
 const ACTIVE_MASK: u32 = 3 << 9;
 const BIT_INTR_ENABLE: u32 = 1 << 11;
 const BIT_INTR_DELIVERY: u32 = 1 << 12;
+const BIT_WAKE_S0I3: u32 = 1 << 13; // linux: WAKE_CNTRL_OFF_S0I3
+const BIT_WAKE_S3: u32 = 1 << 14; // linux: WAKE_CNTRL_OFF_S3
+const BIT_WAKE_S4: u32 = 1 << 15; // linux: WAKE_CNTRL_OFF_S4
+const WAKE_SUSPEND: u32 = BIT_WAKE_S0I3 | BIT_WAKE_S3; // linux: WAKE_SOURCE_SUSPEND
 const BIT_PIN_STS: u32 = 1 << 16;
 const BIT_PULL_UP: u32 = 1 << 20;
 const BIT_PULL_DOWN: u32 = 1 << 21;
@@ -63,6 +78,36 @@ const INTR_CFG_MASK: u32 = BIT_INTR_ENABLE | BIT_INTR_DELIVERY | TRIGGER_MASK;
 /// just leave the upper slots `None`.
 const MAX_PINS: usize = 256;
 
+/// What the driver knows of a pin.
+#[derive(Clone, Copy)]
+struct Pin {
+    handler: Option<GpioIrqHandler>,
+    /// The pin is an output that somebody has set.
+    driven: bool,
+    /// From the late suspend to the early resume.
+    saved: Option<SavedPin>,
+}
+
+/// `saved_regs`: the register of a pin during a sleep of the system.
+#[derive(Clone, Copy)]
+struct SavedPin {
+    value: u32,
+    /// The interrupt may not wake the system, and is masked.
+    masked: bool,
+}
+
+impl Pin {
+    const NEW: Self = Self {
+        handler: None,
+        driven: false,
+        saved: None,
+    };
+    /// `amd_gpio_should_save`: whether the kernel uses the pin.
+    fn used(&self) -> bool {
+        self.handler.is_some() || self.driven
+    }
+}
+
 /// One AMD FCH GPIO controller.
 pub struct AmdFchGpio {
     name: String,
@@ -75,9 +120,10 @@ pub struct AmdFchGpio {
     /// that case `register_irq` still installs the handler but it
     /// never fires.
     irq_vector: Option<u8>,
-    /// Per-pin handler table. IrqSafeSpinLock so the ISR can scan
-    /// it without disabling interrupts on the kernel side.
-    handlers: IrqSafeSpinLock<[Option<GpioIrqHandler>; MAX_PINS]>,
+    /// The pins, and the lock for their registers. IrqSafeSpinLock so
+    /// the ISR can scan it without disabling interrupts on the kernel
+    /// side.
+    pins: IrqSafeSpinLock<[Pin; MAX_PINS]>,
 }
 
 impl core::fmt::Debug for AmdFchGpio {
@@ -102,7 +148,7 @@ impl AmdFchGpio {
             mmio_len,
             pin_count,
             irq_vector,
-            handlers: IrqSafeSpinLock::new([None; MAX_PINS]),
+            pins: IrqSafeSpinLock::new([Pin::NEW; MAX_PINS]),
         }
     }
 
@@ -157,7 +203,7 @@ impl GpioController for AmdFchGpio {
 
     fn set_pin(&self, pin: u16, value: bool) -> Result<(), GpioError> {
         let off = self.pin_offset(pin).ok_or(GpioError::InvalidPin)?;
-        let _guard = self.handlers.lock();
+        let mut tab = self.pins.lock();
         // Preserve RW1C status during output configuration.
         // SAFETY: offset bounded.
         let mut v = unsafe { self.read_reg(off) } & !STATUS_MASK;
@@ -171,6 +217,12 @@ impl GpioController for AmdFchGpio {
         }
         // SAFETY: same.
         unsafe { self.write_reg(off, v) };
+        let pin = &mut tab[pin as usize];
+        pin.driven = true;
+        // ACPI methods run in the sleep too. The resume keeps what they set.
+        if let Some(saved) = &mut pin.saved {
+            saved.value = (saved.value & !BIT_OUTPUT_VALUE) | (v & BIT_OUTPUT_VALUE);
+        }
         Ok(())
     }
 
@@ -191,8 +243,12 @@ impl GpioController for AmdFchGpio {
         }
         // Serialize configuration, including debounce settling, against ISR
         // register access. No handler runs while this lock is held.
-        let mut tab = self.handlers.lock();
-        if tab[pin as usize].is_some_and(|h| h as usize != handler as usize) {
+        let mut tab = self.pins.lock();
+        let entry = &mut tab[pin as usize];
+        if entry
+            .handler
+            .is_some_and(|h| h as usize != handler as usize)
+        {
             return Err(GpioError::AlreadyRegistered);
         }
         // SAFETY: offset is bounded; status is cleared only explicitly below.
@@ -228,10 +284,11 @@ impl GpioController for AmdFchGpio {
         if !settled {
             // SAFETY: leave this pin disabled and masked on timeout.
             unsafe { self.write_reg(off, v | STATUS_MASK) };
-            tab[pin as usize] = None;
+            entry.handler = None;
             return Err(GpioError::BadHardware);
         }
-        tab[pin as usize] = Some(handler);
+        entry.handler = Some(handler);
+        entry.saved = None;
         // The global registry retains this controller for the boot lifetime.
         register_for_dispatch(self as *const _);
         // SAFETY: handler is published before unmasking this input.
@@ -241,9 +298,17 @@ impl GpioController for AmdFchGpio {
 
     fn rearm_irq(&self, pin: u16) -> Result<(), GpioError> {
         let off = self.pin_offset(pin).ok_or(GpioError::InvalidPin)?;
-        let tab = self.handlers.lock();
-        if tab[pin as usize].is_none() {
+        let mut tab = self.pins.lock();
+        let entry = &mut tab[pin as usize];
+        if entry.handler.is_none() {
             return Err(GpioError::BadHardware);
+        }
+        if let Some(saved) = &mut entry.saved {
+            // The late suspend may have found it masked by the dispatch.
+            saved.value |= BIT_INTR_ENABLE | BIT_INTR_DELIVERY;
+            if saved.masked {
+                return Ok(());
+            }
         }
         // Preserve pending RW1C status: a still-asserted level must retrigger
         // after the consumer drains one packet, including queued packets.
@@ -259,7 +324,7 @@ impl GpioController for AmdFchGpio {
             Some(o) => o,
             None => return,
         };
-        let mut tab = self.handlers.lock();
+        let mut tab = self.pins.lock();
         // SAFETY: offset bounded.
         let mut v = unsafe { self.read_reg(off) };
         v &= !INTR_CFG_MASK;
@@ -268,7 +333,174 @@ impl GpioController for AmdFchGpio {
         v |= STATUS_MASK;
         // SAFETY: same.
         unsafe { self.write_reg(off, v) };
-        tab[pin as usize] = None;
+        let entry = &mut tab[pin as usize];
+        entry.handler = None;
+        entry.saved = None;
+    }
+
+    /// `amd_gpio_irq_set_wake`: the pin's own wake bits, and the interrupt of the
+    /// controller.
+    fn set_irq_wake(&self, pin: u16, on: bool) -> Result<(), GpioError> {
+        let off = self.pin_offset(pin).ok_or(GpioError::InvalidPin)?;
+        if narf_power::pm_debug::debug_messages() {
+            let to = if on { "enable" } else { "disable" };
+            log(format_args!("Setting wake for GPIO {pin} to {to}"));
+        }
+        let vector = crate::set_vector_wake(self.irq_vector, on);
+        if on {
+            vector?;
+        }
+        let set = |value: u32| {
+            if on {
+                value | WAKE_SUSPEND
+            } else {
+                value & !WAKE_SUSPEND
+            }
+        };
+        let mut tab = self.pins.lock();
+        // SAFETY: pin_offset bounds the register. A pending status stays.
+        unsafe { self.write_reg(off, set(self.read_reg(off) & !STATUS_MASK)) };
+        if let Some(saved) = &mut tab[pin as usize].saved {
+            saved.value = set(saved.value);
+        }
+        vector
+    }
+}
+
+// ── System sleep ───────────────────────────────────────────────────
+
+fn log(args: core::fmt::Arguments<'_>) {
+    use core::fmt::Write as _;
+    let _ = writeln!(narf_console::Writer, "amd_gpio: {args}");
+}
+
+impl AmdFchGpio {
+    /// The pins of the controller with their registers.
+    fn registers(&self) -> impl Iterator<Item = (u16, u64)> + '_ {
+        (0..self.pin_count).filter_map(move |pin| Some((pin, self.pin_offset(pin)?)))
+    }
+
+    /// `amd_gpio_irq_init`: what wakes the system is for the drivers to say. A
+    /// controller without `_AEI` leaves the wakeups from S4 to the firmware.
+    fn clear_wake(&self, has_aei: bool) {
+        let mask = WAKE_SUSPEND | if has_aei { BIT_WAKE_S4 } else { 0 };
+        for (_, off) in self.registers() {
+            let _guard = self.pins.lock();
+            // SAFETY: pin_offset bounds the register.
+            unsafe { self.write_reg(off, self.read_reg(off) & !mask) };
+        }
+    }
+
+    /// `amd_gpio_suspend_hibernate_common`: save the pins in use, and mask each
+    /// interrupt without one of the bits `wake`. A debounce filter can keep a pin
+    /// from waking the system, so it is off in the sleep.
+    fn save_pins(&self, wake: u32) {
+        let debug = narf_power::pm_debug::debug_messages();
+        for (pin, off) in self.registers() {
+            let saved = {
+                let mut tab = self.pins.lock();
+                let entry = &mut tab[pin as usize];
+                if !entry.used() {
+                    continue;
+                }
+                // SAFETY: pin_offset bounds the register.
+                let value = unsafe { self.read_reg(off) } & !STATUS_MASK;
+                let masked = value & wake == 0;
+                let mut asleep = value;
+                if masked {
+                    asleep &= !BIT_INTR_DELIVERY;
+                }
+                if value & DEBOUNCE_CONTROL != 0 {
+                    asleep &= !DEBOUNCE_MASK;
+                }
+                if asleep != value {
+                    // SAFETY: as above. A pending status stays.
+                    unsafe { self.write_reg(off, asleep) };
+                }
+                let saved = SavedPin { value, masked };
+                entry.saved = Some(saved);
+                saved
+            };
+            if debug && saved.masked {
+                log(format_args!("Disabling GPIO #{pin} interrupt for sleep"));
+            }
+            if debug && saved.value & DEBOUNCE_CONTROL != 0 {
+                log(format_args!("Clearing debounce for GPIO #{pin}"));
+            }
+        }
+    }
+
+    /// `amd_gpio_resume`.
+    fn restore_pins(&self) {
+        for (pin, off) in self.registers() {
+            let mut tab = self.pins.lock();
+            if let Some(saved) = tab[pin as usize].saved.take() {
+                // SAFETY: pin_offset bounds the register. A status that is
+                // pending is not cleared, so its interrupt still comes.
+                unsafe { self.write_reg(off, saved.value) };
+            }
+        }
+    }
+
+    /// The pins whose interrupt or wakeup is pending, with their registers.
+    fn pending(&self) -> impl Iterator<Item = (u16, u32)> + '_ {
+        self.registers().filter_map(move |(pin, off)| {
+            // SAFETY: pin_offset bounds the register.
+            let value = unsafe { self.read_reg(off) };
+            (value & STATUS_MASK != 0).then_some((pin, value))
+        })
+    }
+}
+
+/// `amd_gpio_pm_ops`. The late phase comes after the suspend of the devices that
+/// interrupt through a pin, and the early one before their resume.
+impl DevicePmOps for AmdFchGpio {
+    fn suspend(&self) -> Result<(), DevicePmError> {
+        Ok(())
+    }
+    fn resume(&self) -> Result<(), DevicePmError> {
+        Ok(())
+    }
+    fn suspend_late(&self) -> Result<(), DevicePmError> {
+        self.save_pins(WAKE_SUSPEND);
+        Ok(())
+    }
+    fn resume_early(&self) -> Result<(), DevicePmError> {
+        self.restore_pins();
+        Ok(())
+    }
+    /// `amd_gpio_hibernate`.
+    fn freeze_late(&self) -> Result<(), DevicePmError> {
+        self.save_pins(BIT_WAKE_S4);
+        Ok(())
+    }
+    fn poweroff_late(&self) -> Result<(), DevicePmError> {
+        self.save_pins(BIT_WAKE_S4);
+        Ok(())
+    }
+}
+
+/// `pinctrl_amd_s2idle_dev_ops`, with `pinctrl_dev`.
+struct Lps0Check;
+static LPS0_CHECK: Lps0Check = Lps0Check;
+static CONTROLLER: IrqSafeSpinLock<Option<Arc<AmdFchGpio>>> = IrqSafeSpinLock::new(None);
+
+impl narf_power::lps0::Handler for Lps0Check {
+    fn name(&self) -> &'static str {
+        "amd_gpio"
+    }
+    /// `amd_gpio_check_pending`: what keeps the machine from its deepest state.
+    fn check(&self) {
+        if !narf_power::pm_debug::debug_messages() {
+            return;
+        }
+        let Some(controller) = CONTROLLER.lock().clone() else {
+            return;
+        };
+        for (pin, value) in controller.pending() {
+            let status = value & STATUS_MASK;
+            log(format_args!("GPIO {pin} is active: {status:#x}"));
+        }
     }
 }
 
@@ -337,6 +569,9 @@ impl AmdFchGpio {
         if self.mmio_len < SUMMARY_HIGH + 4 {
             return false;
         }
+        // `pm_pr_dbg` prints while the system goes to sleep or wakes up.
+        let debug = narf_power::pm_debug::debug_messages()
+            && narf_power::suspend::current_phase() != narf_power::suspend::SuspendPhase::Idle;
         let mut handled = false;
         // SAFETY: both summary registers are within the retained mapping.
         let mut pending = unsafe {
@@ -349,8 +584,15 @@ impl AmdFchGpio {
                 let Some(off) = self.pin_offset(pin) else {
                     continue;
                 };
+                if debug {
+                    // SAFETY: pin_offset bounds this register.
+                    let value = unsafe { self.read_reg(off) };
+                    if value & STATUS_MASK != 0 {
+                        log(format_args!("GPIO {pin} is active: {value:#x}"));
+                    }
+                }
                 let handler = {
-                    let tab = self.handlers.lock();
+                    let tab = self.pins.lock();
                     // SAFETY: pin_offset bounds this register.
                     let value = unsafe { self.read_reg(off) };
                     if value & STATUS_MASK == 0 || value & BIT_INTR_DELIVERY == 0 {
@@ -362,17 +604,17 @@ impl AmdFchGpio {
                         // SAFETY: pin_offset bounded this register.
                         unsafe { self.write_reg(off, (value & !STATUS_MASK) & !BIT_INTR_DELIVERY) };
                     }
-                    tab[pin as usize]
+                    tab[pin as usize].handler
                 };
                 if let Some(handler) = handler {
                     handler(pin);
                 }
-                let tab = self.handlers.lock();
+                let tab = self.pins.lock();
                 // Re-read: a handler may have changed pin configuration.
                 // Disable unclaimed lines to prevent an interrupt storm.
                 // SAFETY: offset is bounded by pin_offset.
                 let mut value = unsafe { self.read_reg(off) };
-                if tab[pin as usize].is_none() {
+                if tab[pin as usize].handler.is_none() {
                     value &= !BIT_INTR_DELIVERY;
                 } else {
                     handled = true;
@@ -381,7 +623,7 @@ impl AmdFchGpio {
                 unsafe { self.write_reg(off, value | STATUS_MASK) };
             }
         }
-        let _guard = self.handlers.lock();
+        let _guard = self.pins.lock();
         // SAFETY: the master register is inside the checked controller window.
         unsafe { self.write_reg(MASTER, self.read_reg(MASTER) | MASTER_EOI) };
         handled
@@ -557,7 +799,13 @@ fn probe_one(path: &str) -> Option<()> {
         irq_vec,
     );
     driver.mapping = Some(mapping);
-    let _ = crate::registry::register_unique(Arc::new(driver));
+    driver.clear_wake(narf_aml::find_node(&format!("{path}._AEI")).is_some());
+    let driver = Arc::new(driver);
+    let _ = crate::registry::register_unique(driver.clone());
+    narf_power::device_pm::register_device_pm_ops(path, driver.clone());
+    if CONTROLLER.lock().replace(driver).is_none() {
+        narf_power::lps0::register(&LPS0_CHECK);
+    }
 
     let _ = writeln!(
         narf_console::Writer,

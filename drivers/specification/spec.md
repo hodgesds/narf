@@ -762,6 +762,18 @@ both rearm level delivery after reading their respective transport.
 Reserved register
 slots are rejected as `InvalidPin` even when below the MMIO-derived pin count.
 
+`GpioController::set_irq_wake(pin, on)` is `enable_irq_wake` for the interrupt of
+a pin. By default it arms the controller's vector. The AMD controller also sets
+the pin's wake bits for S0i3 and S3 (13 and 14), which its probe has cleared on
+every pin, and with `_AEI` also the one for S4. In the late suspend it saves the
+register of each pin in use and masks each interrupt without a wake bit
+(`amd_gpio_suspend`; for a hibernation the S4 bit counts). It also turns the
+debounce filter of the pin off, which can keep it from waking the system. The
+early resume writes the registers back. What an ACPI method or `rearm_irq` sets
+in between is kept. So a driver arms its pin in its own suspend, before the late
+one. With `pm_debug_messages` the LPS0 check before each wait names the pins that
+have an interrupt pending.
+
 ### 3.11 hwmon registration (`narf_drivers_hwmon::registry`)
 
 `register_device(Arc<dyn HwmonDevice>) -> HwmonId` is Linux

@@ -705,22 +705,19 @@ fn bind_one(path: &str) -> bool {
     // `i2c_device_probe`): the device may wake the system when its
     // `_CRS` GpioInt resource carries the wake bit AND an IRQ was
     // registered — Linux sets `I2C_CLIENT_WAKE` only `if (irq > 0
-    // && wake_capable)`. The wake IRQ is the GPIO controller's
-    // shared vector. A polled device (no IRQ) never wakes, even
-    // with the wake bit set.
+    // && wake_capable)`. The wake IRQ is the GPIO pin's. A polled
+    // device (no IRQ) never wakes, even with the wake bit set.
     let wakeup = match &gpio_line {
         Some(line) => crate::i2c_hid_pm::I2cHidWakeup {
             may_wakeup: gpio_wake,
-            vector: line.controller.irq_vector(),
+            line: Some((line.controller.clone(), line.pin)),
         },
         None => crate::i2c_hid_pm::I2cHidWakeup::default(),
     };
     if wakeup.may_wakeup {
         let _ = writeln!(
             narf_console::Writer,
-            "  i2c-hid-bind: {}: GpioInt wake-capable; wake vector {:?}",
-            path,
-            wakeup.vector
+            "  i2c-hid-bind: {path}: GpioInt wake-capable"
         );
     }
 
