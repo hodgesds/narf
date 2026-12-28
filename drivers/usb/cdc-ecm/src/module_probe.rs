@@ -661,7 +661,13 @@ fn on_rx(dev: &Device, slot: usize) {
         return;
     }
     if status == 0 && n > 0 && n <= rx_len {
-        // Exactly one raw Ethernet frame per transfer.
+        // Exactly one raw Ethernet frame per transfer. Deliver it with
+        // the slot lock dropped: the stack may answer it at once, and
+        // `tx_c` takes the same lock. The RX buffer stays ours
+        // meanwhile: no request has it, and only the end of this
+        // function posts the next.
+        let generation = dev.generation.load(Ordering::Acquire);
+        dev.unlock();
         // SAFETY: buf[..n] readable/writable for the call.
         let rc = unsafe {
             narf_usb_netif_rx(
@@ -675,6 +681,11 @@ fn on_rx(dev: &Device, slot: usize) {
             dev.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
         } else {
             dev.drops.fetch_add(1, Ordering::Relaxed);
+        }
+        dev.lock();
+        // The lock was free meanwhile: the module may have been stopped.
+        if dev.generation.load(Ordering::Acquire) != generation {
+            return;
         }
     }
     if dev.stage.load(Ordering::Acquire) == ST_RUNNING {

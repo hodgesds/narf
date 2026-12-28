@@ -772,9 +772,8 @@ fn on_rx(dev: &Device, slot: usize) {
     if status == 0 && n > 0 && n <= codec::RX_BUF_LEN {
         let ifindex = dev.ifindex.load(Ordering::Acquire);
         let v2 = codec::uses_rx_desc_v2(dev.rtl_version());
-        // Collect segments first: delivery may splice a VLAN
-        // tag through tx_buf, never mutating the RX buffer
-        // mid-walk.
+        // Collect segments first: putting a VLAN tag back
+        // overwrites the descriptor in front of its frame.
         let mut segs = [codec::RxSegment {
             offset: 0,
             len: 0,
@@ -790,34 +789,40 @@ fn on_rx(dev: &Device, slot: usize) {
             segs[count] = seg;
             count += 1;
         }
+        // Deliver with the slot lock dropped: the stack may answer
+        // a frame at once, and `tx_c` takes the same lock. The RX
+        // buffer stays ours meanwhile: no request has it, and only
+        // the end of this function posts the next.
+        let generation = dev.generation.load(Ordering::Acquire);
+        dev.unlock();
         for seg in &segs[..count] {
             let frame = &buf[seg.offset..seg.offset + seg.len];
             if !codec::rx_segment_deliverable(seg.csum, frame) {
                 dev.drops.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            let rc = match seg.vlan_tag {
-                Some(tag) => match buf_slice(&dev.tx_buf, TX_BUF)
-                    .and_then(|out| codec::insert_vlan_tag(frame, tag, out).map(|len| (out, len)))
-                {
-                    Some((out, len)) => {
-                        // SAFETY: out[..len] is the spliced frame.
-                        unsafe { narf_usb_netif_rx(token, ifindex, out.as_mut_ptr(), len) }
-                    }
-                    None => EINVAL,
+            let span = match seg.vlan_tag {
+                Some(tag) => codec::push_vlan_tag(buf, seg.offset, seg.len, tag)
+                    .map(|start| (start, seg.len + 4)),
+                None => Some((seg.offset, seg.len)),
+            };
+            let rc = match span {
+                // SAFETY: the span lies inside buf[..n].
+                Some((start, len)) => unsafe {
+                    narf_usb_netif_rx(token, ifindex, buf.as_mut_ptr().add(start), len)
                 },
-                None => {
-                    // SAFETY: frame lies inside buf[..n].
-                    unsafe {
-                        narf_usb_netif_rx(token, ifindex, buf.as_mut_ptr().add(seg.offset), seg.len)
-                    }
-                }
+                None => EINVAL,
             };
             if rc == 0 {
                 dev.rx_bytes.fetch_add(seg.len as u64, Ordering::Relaxed);
             } else {
                 dev.drops.fetch_add(1, Ordering::Relaxed);
             }
+        }
+        dev.lock();
+        // The lock was free meanwhile: the module may have been stopped.
+        if dev.generation.load(Ordering::Acquire) != generation {
+            return;
         }
     }
     if dev.stage.load(Ordering::Acquire) == ST_RUNNING {

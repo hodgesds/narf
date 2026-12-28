@@ -165,6 +165,8 @@ struct Device {
     ctrl_buf: AtomicUsize,
     rx_buf: AtomicUsize,
     tx_buf: AtomicUsize,
+    /// Where a received datagram gets its Ethernet header.
+    frame_buf: AtomicUsize,
     opened: AtomicBool,
     connected: AtomicBool,
     rx_bytes: AtomicU64,
@@ -197,6 +199,7 @@ impl Device {
             ctrl_buf: AtomicUsize::new(0),
             rx_buf: AtomicUsize::new(0),
             tx_buf: AtomicUsize::new(0),
+            frame_buf: AtomicUsize::new(0),
             opened: AtomicBool::new(false),
             connected: AtomicBool::new(false),
             rx_bytes: AtomicU64::new(0),
@@ -298,13 +301,16 @@ extern "C" fn probe_c(dev_token: u64, _reserved: u64) -> i32 {
     dev.ctrl_buf.store(alloc_buf(CTRL_BUF), Ordering::Release);
     dev.rx_buf.store(alloc_buf(RX_BUF), Ordering::Release);
     dev.tx_buf.store(alloc_buf(TX_BUF), Ordering::Release);
+    dev.frame_buf.store(alloc_buf(TX_BUF), Ordering::Release);
     if dev.ctrl_buf.load(Ordering::Acquire) == 0
         || dev.rx_buf.load(Ordering::Acquire) == 0
         || dev.tx_buf.load(Ordering::Acquire) == 0
+        || dev.frame_buf.load(Ordering::Acquire) == 0
     {
         free_buf(&dev.ctrl_buf, CTRL_BUF);
         free_buf(&dev.rx_buf, RX_BUF);
         free_buf(&dev.tx_buf, TX_BUF);
+        free_buf(&dev.frame_buf, TX_BUF);
         dev.token.store(0, Ordering::Release);
         return ENOMEM;
     }
@@ -339,6 +345,7 @@ extern "C" fn probe_c(dev_token: u64, _reserved: u64) -> i32 {
         free_buf(&dev.ctrl_buf, CTRL_BUF);
         free_buf(&dev.rx_buf, RX_BUF);
         free_buf(&dev.tx_buf, TX_BUF);
+        free_buf(&dev.frame_buf, TX_BUF);
         dev.token.store(0, Ordering::Release);
         return rc;
     }
@@ -783,6 +790,13 @@ fn on_rx(dev: &Device, slot: usize) {
         if count == 0 {
             dev.drops.fetch_add(1, Ordering::Relaxed);
         }
+        // Deliver with the slot lock dropped: the stack may answer a
+        // datagram at once, and `tx_c` takes the same lock. The RX and
+        // frame buffers stay ours meanwhile: no request has the first,
+        // only this function uses the second, and only its end posts the
+        // next request.
+        let generation = dev.generation.load(Ordering::Acquire);
+        dev.unlock();
         for &(session, off, len) in datagrams.iter().take(count) {
             if u32::from(session) != SESSION || len == 0 || len + 14 > TX_BUF {
                 dev.drops.fetch_add(1, Ordering::Relaxed);
@@ -796,11 +810,8 @@ fn on_rx(dev: &Device, slot: usize) {
                     continue;
                 }
             };
-            // Synthesize the Ethernet header in tx_buf (TX idle here:
-            // the device lock serialises tx_c against this callback,
-            // and a posted TX URB's payload was already copied by the
-            // kernel at submit).
-            let Some(frame) = buf_slice(&dev.tx_buf, TX_BUF) else {
+            // Synthesize the Ethernet header.
+            let Some(frame) = buf_slice(&dev.frame_buf, TX_BUF) else {
                 continue;
             };
             let mut mac = MAC;
@@ -823,6 +834,11 @@ fn on_rx(dev: &Device, slot: usize) {
             if rc == 0 {
                 dev.rx_bytes.fetch_add(len as u64, Ordering::Relaxed);
             }
+        }
+        dev.lock();
+        // The lock was free meanwhile: the module may have been stopped.
+        if dev.generation.load(Ordering::Acquire) != generation {
+            return;
         }
     }
     if dev.stage.load(Ordering::Acquire) == ST_RUNNING {
@@ -1086,6 +1102,7 @@ pub fn exit() {
         free_buf(&dev.ctrl_buf, CTRL_BUF);
         free_buf(&dev.rx_buf, RX_BUF);
         free_buf(&dev.tx_buf, TX_BUF);
+        free_buf(&dev.frame_buf, TX_BUF);
         dev.token.store(0, Ordering::Release);
     }
 }

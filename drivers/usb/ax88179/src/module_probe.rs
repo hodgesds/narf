@@ -743,6 +743,12 @@ fn on_rx(dev: &Device, slot: usize) {
     if status == 0 && n > 0 && n <= codec::AX_RX_BUF_LEN {
         let ifindex = dev.ifindex.load(Ordering::Acquire);
         let base = buf.as_mut_ptr();
+        // Deliver with the slot lock dropped: the stack may answer
+        // a frame at once, and `tx_c` takes the same lock. The RX
+        // buffer stays ours meanwhile: no request has it, and only
+        // the end of this function posts the next.
+        let generation = dev.generation.load(Ordering::Acquire);
+        dev.unlock();
         let mut walk = codec::RxWalk::new(&buf[..n]);
         for frame in walk.by_ref() {
             // SAFETY: frame lies inside buf[..n] by the walk.
@@ -755,6 +761,11 @@ fn on_rx(dev: &Device, slot: usize) {
             }
         }
         dev.drops.fetch_add(walk.dropped as u64, Ordering::Relaxed);
+        dev.lock();
+        // The lock was free meanwhile: the module may have been stopped.
+        if dev.generation.load(Ordering::Acquire) != generation {
+            return;
+        }
     }
     if dev.stage.load(Ordering::Acquire) == ST_RUNNING {
         submit_rx(dev, slot);
