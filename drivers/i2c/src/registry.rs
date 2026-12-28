@@ -21,7 +21,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{shared_arc, with_shared_alloc, SharedRegistryLock};
 
 use crate::I2cBus;
 
@@ -81,7 +81,7 @@ impl I2cAdapter {
     }
 }
 
-static ADAPTERS: IrqSafeSpinLock<Vec<Arc<I2cAdapter>>> = IrqSafeSpinLock::new(Vec::new());
+static ADAPTERS: SharedRegistryLock<Vec<Arc<I2cAdapter>>> = SharedRegistryLock::new(Vec::new());
 
 /// Lock-free snapshot of the registered-bus count. Updated whenever
 /// `register_unique` adds an entry. status::paint / other diagnostics
@@ -100,7 +100,7 @@ fn free_nr(adapters: &[Arc<I2cAdapter>]) -> u32 {
 }
 
 fn insert(g: &mut Vec<Arc<I2cAdapter>>, bus: Arc<dyn I2cBus>) -> Arc<I2cAdapter> {
-    let adapter = Arc::new(I2cAdapter {
+    let adapter = shared_arc(I2cAdapter {
         nr: free_nr(g),
         bus,
         retries: AtomicU32::new(0),
@@ -112,12 +112,25 @@ fn insert(g: &mut Vec<Arc<I2cAdapter>>, bus: Arc<dyn I2cBus>) -> Arc<I2cAdapter>
     adapter
 }
 
+/// The adapter's nodes and its clients. A driver may add an adapter from its
+/// own domain (a display that a hotplug brought), and what is made here is
+/// used from all of them.
+fn publish(adapter: &Arc<I2cAdapter>) {
+    with_shared_alloc(|| {
+        crate::i2c_dev::attach_adapter(adapter);
+        // i2c_register_adapter → i2c_acpi_register_devices.
+        crate::acpi::register_devices(adapter);
+    });
+}
+
 /// Register a bus. If another bus with the same `name()` is already
 /// present, the new one is rejected and the existing one returned —
 /// re-running discovery against already-probed hardware is a no-op.
 /// A new adapter gets a bus number and its i2c-dev nodes
 /// (`i2cdev_attach_adapter`, run from the bus notifier in Linux).
 pub fn register_unique(bus: Arc<dyn I2cBus>) -> Arc<dyn I2cBus> {
+    // Drivers of every domain keep the bus and call through it.
+    narf_memory::debug_assert_shared(&*bus);
     let adapter = {
         let mut g = ADAPTERS.lock();
         let name = bus.name();
@@ -126,15 +139,15 @@ pub fn register_unique(bus: Arc<dyn I2cBus>) -> Arc<dyn I2cBus> {
         }
         insert(&mut g, bus.clone())
     };
-    crate::i2c_dev::attach_adapter(&adapter);
-    // i2c_register_adapter → i2c_acpi_register_devices.
-    crate::acpi::register_devices(&adapter);
+    publish(&adapter);
     bus
 }
 
 /// `i2c_add_adapter`, returning the adapter record. `None` when a bus
 /// with the same name is already registered.
 pub fn add_adapter(bus: Arc<dyn I2cBus>) -> Option<Arc<I2cAdapter>> {
+    // Drivers of every domain keep the bus and call through it.
+    narf_memory::debug_assert_shared(&*bus);
     let adapter = {
         let mut g = ADAPTERS.lock();
         let name = bus.name();
@@ -143,9 +156,7 @@ pub fn add_adapter(bus: Arc<dyn I2cBus>) -> Option<Arc<I2cAdapter>> {
         }
         insert(&mut g, bus)
     };
-    crate::i2c_dev::attach_adapter(&adapter);
-    // i2c_register_adapter → i2c_acpi_register_devices.
-    crate::acpi::register_devices(&adapter);
+    publish(&adapter);
     Some(adapter)
 }
 

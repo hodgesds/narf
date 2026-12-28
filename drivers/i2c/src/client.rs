@@ -34,7 +34,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_aml::serial_bus::{self, SerialBusKind};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{with_shared_alloc, SharedRegistryLock};
 
 use crate::smbus::{I2cFunc, SmbusOp};
 use crate::{I2cBus, I2cError};
@@ -124,7 +124,7 @@ impl I2cClient {
     }
 }
 
-static CLIENTS: IrqSafeSpinLock<Vec<Arc<I2cClient>>> = IrqSafeSpinLock::new(Vec::new());
+static CLIENTS: SharedRegistryLock<Vec<Arc<I2cClient>>> = SharedRegistryLock::new(Vec::new());
 
 /// `i2c_check_addr_validity` for a 7-bit address: everything but the
 /// general-call address 0x00 (and anything over 7 bits).
@@ -232,14 +232,17 @@ fn instantiate_with(
     if !addr_valid(addr) {
         return Err(I2cError::InvalidArgs);
     }
-    let client = Arc::new(I2cClient {
-        bus: bus.clone(),
-        addr,
-        kind,
-        bound: AtomicBool::new(false),
-        userspace,
-        acpi_handle,
-        acpi_irq,
+    // Whoever made the names, a driver of any domain reads the client.
+    let client = with_shared_alloc(|| {
+        Arc::new(I2cClient {
+            bus: bus.clone(),
+            addr,
+            kind: kind.clone(),
+            bound: AtomicBool::new(false),
+            userspace,
+            acpi_handle: acpi_handle.clone(),
+            acpi_irq: acpi_irq.clone(),
+        })
     });
     {
         let mut g = CLIENTS.lock();
