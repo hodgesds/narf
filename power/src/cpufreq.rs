@@ -1597,6 +1597,7 @@ pub(crate) fn hwp_cpus() -> crate::hybrid_capacity::HwpCpus {
         let hwp = crate::hybrid_capacity::HwpPerf {
             cpu: cpu as u32,
             highest: slot.hw_max_perf,
+            guaranteed: slot.nominal_perf,
         };
         cpus.add(hwp, awaited);
     }

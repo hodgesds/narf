@@ -3,7 +3,7 @@
 // (C) Copyright 2012 Intel Corporation
 // Linux sources for portions of this file:
 // - drivers/cpufreq/intel_pstate.c (GPL-2.0-only)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/master/drivers/cpufreq/intel_pstate.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/drivers/cpufreq/intel_pstate.c
 //   Original authors: Dirk Brandewie
 // Related Linux source: arch/x86/kernel/cpu/aperfmperf.c.
 // Linux kernel credits: see LICENSES.md.
@@ -73,6 +73,7 @@ const CPPC_MAX_PERF: u64 = 0xff;
 pub(crate) struct HwpPerf {
     pub(crate) cpu: u32,
     pub(crate) highest: u8,
+    pub(crate) guaranteed: u8,
 }
 
 /// What is known of the online CPUs.
@@ -162,12 +163,12 @@ fn itmt_prio(hwp: HwpPerf, cppc: Option<&PerfCaps>) -> i32 {
         .unwrap_or(i32::from(hwp.highest))
 }
 
-/// `hybrid_get_capacity_perf`. `base`: [`BASE_PERF`] of the CPU.
-fn capacity_perf(hwp: &HwpPerf, no_turbo: bool, base: u32) -> u32 {
-    match no_turbo {
-        true => base,
-        false => u32::from(hwp.highest),
-    }
+/// `hybrid_get_capacity_perf`.
+fn capacity_perf(hwp: &HwpPerf, no_turbo: bool) -> u32 {
+    u32::from(match no_turbo {
+        true => hwp.guaranteed,
+        false => hwp.highest,
+    })
 }
 
 /// `intel_pstate=no_cas`.
@@ -310,11 +311,7 @@ pub(crate) fn refresh() {
     // `hybrid_register_all_perf_domains` and `hybrid_update_perf_domain`, unless
     // no CPU reports any performance. They look at the capacities themselves,
     // so a refresh on another CPU does not disturb them.
-    let base_of = |cpu: u32| BASE_PERF[cpu as usize].load(Ordering::Relaxed);
-    if cpus
-        .iter()
-        .all(|hwp| capacity_perf(hwp, no_turbo, base_of(hwp.cpu)) == 0)
-    {
+    if cpus.iter().all(|hwp| capacity_perf(hwp, no_turbo) == 0) {
         return;
     }
     for hwp in &cpus {
@@ -339,8 +336,8 @@ fn active_power(frequency: u64) -> Option<ActivePower> {
 /// way.
 fn em_cost(kind: CpuType, has_l3: bool, frequency: u64) -> u64 {
     match kind {
-        CpuType::Atom => frequency + u64::from(has_l3),
-        _ => frequency + 2,
+        CpuType::Core => frequency + 2,
+        _ => frequency + u64::from(has_l3),
     }
 }
 
@@ -367,7 +364,7 @@ fn register_perf_domain(cpu: u32) {
 fn tell_capacities(cpus: &[HwpPerf], no_turbo: bool) {
     use narf_scheduler::cpu_capacity::{rebuild_sched_domains, set_cpu_capacity};
     let base_of = |cpu: u32| BASE_PERF[cpu as usize].load(Ordering::Relaxed);
-    let perf_of = |hwp: &HwpPerf| capacity_perf(hwp, no_turbo, base_of(hwp.cpu));
+    let perf_of = |hwp: &HwpPerf| capacity_perf(hwp, no_turbo);
     let most = cpus.iter().map(perf_of).max().unwrap_or(0);
     let mut known = cpus.iter().peekable();
     for cpu in 0..narf_lib::smp::cpu_count().min(MAX_CPUS as u32) {
@@ -423,6 +420,7 @@ mod tests {
         let hwp = HwpPerf {
             cpu: 3,
             highest: 62,
+            guaranteed: 40,
         };
         let cppc = |highest_perf: u64| PerfCaps {
             highest_perf,
@@ -434,8 +432,8 @@ mod tests {
         {
             return TestResult::Fail("the rank is not CPPC's, or HWP's where that says nothing");
         }
-        if capacity_perf(&hwp, false, 40) != 62 || capacity_perf(&hwp, true, 40) != 40 {
-            return TestResult::Fail("without turbo a CPU reaches its base performance");
+        if capacity_perf(&hwp, false) != 62 || capacity_perf(&hwp, true) != 40 {
+            return TestResult::Fail("without turbo a CPU reaches its guaranteed performance");
         }
         // One is not ready yet, and one will never be.
         let mut cpus = HwpCpus::default();
@@ -472,6 +470,7 @@ mod tests {
             || costs(CpuType::Atom, false) != [2, 3, 4, 5]
             || costs(CpuType::Atom, true) != [3, 4, 5, 6]
             || costs(CpuType::Core, true) != [4, 5, 6, 7]
+            || costs(CpuType::Unknown, true) != [3, 4, 5, 6]
         {
             return TestResult::Fail("the states or their costs are not Linux's");
         }

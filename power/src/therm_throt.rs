@@ -4,7 +4,7 @@
 //
 // Linux sources for portions of this file:
 // - drivers/thermal/intel/therm_throt.c (GPL-2.0-only)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/master/drivers/thermal/intel/therm_throt.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/drivers/thermal/intel/therm_throt.c
 //   Original authors: Dmitriy Zavin
 // Linux kernel credits: see LICENSES.md.
 // Modified for NARF, 2026-12-28. Each CPU's state is under a lock instead of being
@@ -27,6 +27,10 @@
 //!
 //! Firmware may take these events in SMIs. Then they stay its own. `int_pln_enable`
 //! on the command line has the CPUs interrupt for their power limit as well.
+//!
+//! Every CPU of a package gets the interrupts of the package, unless they can be
+//! directed to one of them (`X86_FEATURE_DPTI`). That is the first one that comes
+//! online, and when it goes another one takes them over.
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -43,6 +47,7 @@ use narf_console::PriorityWriter;
 use narf_filesystem::sysfs::{get_or_create_child, get_root, kobject_add_attr, Kobject};
 use narf_interrupts::x86_64::apic;
 use narf_interrupts::{dispatch, IrqStatus, VECTOR_THERMAL};
+use narf_lib::cpumask::{AtomicCpuMask, CpuMask};
 use narf_lib::smp_call::call_on_cpu;
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 use narf_lib::tcb_arena::TcbVec;
@@ -71,10 +76,16 @@ const STATUS_PROCHOT_LOG: u64 = 1 << 1;
 const LOG_THRESHOLDS: [u64; 2] = [1 << 7, 1 << 9];
 /// `THERM_STATUS_POWER_LIMIT`.
 const STATUS_POWER_LIMIT: u64 = 1 << 10;
+/// `PACKAGE_THERM_STATUS_DPTI_ACK`: the interrupts of the package are directed. Of
+/// the package alone.
+const STATUS_DIRECTED: u64 = 1 << 25;
 /// `THERM_INT_HIGH_ENABLE` and `THERM_INT_LOW_ENABLE`: PROCHOT begins, and ends.
 const INT_PROCHOT: u64 = 0b11;
 /// `THERM_INT_PLN_ENABLE`.
 const INT_POWER_LIMIT: u64 = 1 << 24;
+/// `THERM_INT_DPTI_ENABLE`: those of the package come to this CPU alone. In the
+/// register of the core.
+const INT_DIRECTED: u64 = 1 << 25;
 /// `MSR_IA32_MISC_ENABLE_TM1` and `MSR_IA32_MISC_ENABLE_TM2`.
 const MISC_ENABLE_TM1: u64 = 1 << 3;
 const MISC_ENABLE_TM2: u64 = 1 << 13;
@@ -86,6 +97,10 @@ const POLL_INTERVAL: u64 = HZ;
 /// The most degrees below PROCHOT that are close to it. A CPU that has more at the
 /// interrupt had a short spike, which is only counted.
 const CLOSE: u8 = 10;
+/// The hardware directs the interrupts of a package within 10 ms. It is given 15 ms,
+/// and is asked every 100 us.
+const ACKNOWLEDGE_TRIES: u32 = 150;
+const ACKNOWLEDGE_WAIT_NS: u64 = 100_000;
 
 /// `int_pln_enable`.
 static POWER_LIMIT_EVENTS: AtomicBool = AtomicBool::new(false);
@@ -96,6 +111,11 @@ static HOOKS: IrqSafeSpinLock<ThresholdHooks> = IrqSafeSpinLock::new(ThresholdHo
 });
 /// `thermal_state` of each CPU. Empty on a machine without thermal monitoring.
 static CPUS: OnceLock<TcbVec<Cpu>> = OnceLock::new();
+/// `directed_intr_handler_cpus`: the CPUs that get the interrupts of their package
+/// alone, at most one of each. Only changed while a CPU comes or goes.
+static DIRECTED: AtomicCpuMask = AtomicCpuMask::new();
+/// `cleanup_directed_pkg_thermal_intr`: the hardware does not direct them after all.
+static BROADCAST: AtomicBool = AtomicBool::new(false);
 
 /// Whoever sets a CPU's temperature thresholds hears here that they were crossed,
 /// in interrupt context on that CPU, with its thermal status register.
@@ -149,6 +169,8 @@ struct Features {
     hwp: bool,
     /// `X86_FEATURE_HFI`.
     hfi: bool,
+    /// `X86_FEATURE_DPTI`.
+    directed: bool,
 }
 
 impl Features {
@@ -162,6 +184,7 @@ impl Features {
             package: power & (1 << 6) != 0,
             hwp: power & (1 << 7) != 0,
             hfi: power & (1 << 19) != 0,
+            directed: power & (1 << 24) != 0,
         }
     }
 
@@ -205,6 +228,9 @@ impl Features {
                 }
                 if self.hfi {
                     bits |= 1 << 26;
+                }
+                if self.directed {
+                    bits |= STATUS_DIRECTED;
                 }
             }
         }
@@ -269,6 +295,59 @@ fn enable_events(msrs: &impl Msrs, features: &Features, power_limits: bool) -> b
     let misc = msrs.read(MSR_IA32_MISC_ENABLE).unwrap_or(0);
     msrs.write(MSR_IA32_MISC_ENABLE, misc | MISC_ENABLE_TM1);
     features.tm2 && misc & MISC_ENABLE_TM2 != 0
+}
+
+/// `config_directed_thermal_pkg_intr`: whether the interrupts of its package come to
+/// this CPU alone.
+fn direct(msrs: &impl Msrs, on: bool) {
+    let Some(events) = msrs.read(MSR_IA32_THERM_INTERRUPT) else {
+        return;
+    };
+    let events = match on {
+        true => events | INT_DIRECTED,
+        false => events & !INT_DIRECTED,
+    };
+    msrs.write(MSR_IA32_THERM_INTERRUPT, events);
+}
+
+/// `check_directed_thermal_pkg_intr_ack`, on any CPU of the package. `wait` lets a
+/// moment pass.
+fn is_acknowledged(msrs: &impl Msrs, features: &Features, wait: fn()) -> bool {
+    for _ in 0..ACKNOWLEDGE_TRIES {
+        let status = msrs.read(MSR_IA32_PACKAGE_THERM_STATUS).unwrap_or(0);
+        if status & STATUS_DIRECTED != 0 {
+            clear_log(msrs, features, Level::Package, STATUS_DIRECTED);
+            return true;
+        }
+        wait();
+    }
+    false
+}
+
+/// `enable_directed_thermal_pkg_intr`: this CPU gets the interrupts of its package.
+/// False if the hardware does not do that. Then everything is as before.
+fn take_package(msrs: &impl Msrs, features: &Features, wait: fn()) -> bool {
+    clear_log(msrs, features, Level::Package, STATUS_DIRECTED);
+    direct(msrs, true);
+    let taken = is_acknowledged(msrs, features, wait);
+    if !taken {
+        direct(msrs, false);
+    }
+    taken
+}
+
+/// `disable_directed_thermal_pkg_intr`: `old` got the interrupts of its package and
+/// goes, `new` is another CPU of it. Whether they come to that one now. If not, every
+/// CPU of the package gets them.
+fn hand_over<M: Msrs>(old: &M, new: Option<&M>, features: &Features, wait: fn()) -> bool {
+    let taken = new.is_some_and(|new| take_package(new, features, wait));
+    direct(old, false);
+    taken
+}
+
+/// Between two looks at the register, in a task.
+fn wait_for_hardware() {
+    narf_time::busy_wait_cycles(narf_time::ns_to_cycles(ACKNOWLEDGE_WAIT_NS));
 }
 
 /// How many degrees a status register says that the CPU is below its limit.
@@ -700,6 +779,80 @@ fn add_files(device: &Arc<Kobject>, cpu: &'static Cpu, power_limits: bool) {
     }
 }
 
+/// The CPUs with thermal events that share the package of `cpu`
+/// (`topology_core_cpumask`).
+fn package_of(cpu: usize) -> CpuMask {
+    let layout = narf_arch::x86_64::topology::discover();
+    let levels = layout.levels.iter().flatten();
+    let shift = levels.map(|level| u32::from(level.apic_shift)).max();
+    // Without levels the machine has one package.
+    let package = |cpu: usize| {
+        let id = narf_interrupts::apic_id_of_cpu(cpu).unwrap_or(0);
+        shift.and_then(|shift| id.checked_shr(shift)).unwrap_or(0)
+    };
+    let own = package(cpu);
+    let online = |cpu: &usize| cpu_data(*cpu).is_some_and(|data| data.state.lock().online);
+    narf_lib::smp::online_bitmap()
+        .iter()
+        .filter(|other| package(*other) == own)
+        .filter(online)
+        .collect()
+}
+
+/// The interrupts of its package go to `cpu`, unless they go to another one already.
+fn direct_to(cpu: usize, features: &Features) {
+    if !features.directed
+        || BROADCAST.load(Ordering::Acquire)
+        || DIRECTED.intersects(&package_of(cpu), Ordering::Acquire)
+    {
+        return;
+    }
+    if take_package(&Of(cpu as u32), features, wait_for_hardware) {
+        DIRECTED.set(cpu, Ordering::AcqRel);
+        return;
+    }
+    // Faulty hardware: no other CPU tries.
+    BROADCAST.store(true, Ordering::Release);
+    direct_none();
+    let _ = writeln!(
+        PriorityWriter::<6>,
+        "Failed to direct package thermal interrupts. All CPUs will receive it."
+    );
+}
+
+/// `disable_directed_thermal_pkg_intr_all`: every CPU gets the interrupts of its
+/// package. In a task.
+fn direct_none() {
+    for cpu in DIRECTED.take(Ordering::AcqRel).iter() {
+        direct(&Of(cpu as u32), false);
+    }
+}
+
+/// `cpu` goes. If it got the interrupts of its package alone, another one of the
+/// package gets them.
+fn direct_elsewhere(cpu: usize, features: &Features) {
+    static TOLD: AtomicBool = AtomicBool::new(false);
+    if !DIRECTED.contains(cpu, Ordering::Acquire) {
+        return;
+    }
+    let other = package_of(cpu).without(cpu).first();
+    let new = other.map(|other| Of(other as u32));
+    let taken = hand_over(&Of(cpu as u32), new.as_ref(), features, wait_for_hardware);
+    DIRECTED.clear(cpu, Ordering::AcqRel);
+    let Some(other) = other else {
+        return;
+    };
+    if taken {
+        DIRECTED.set(other, Ordering::AcqRel);
+    } else if !TOLD.swap(true, Ordering::Relaxed) {
+        let _ = writeln!(
+            PriorityWriter::<4>,
+            "Failed to redirect package thermal interrupt from CPU{cpu} to CPU{other}; \
+             reverting to broadcast."
+        );
+    }
+}
+
 /// `intel_init_thermal` and `thermal_throttle_online`: `cpu` runs tasks, and may
 /// have lost its registers.
 fn cpu_online(cpu: usize) -> Owner {
@@ -722,8 +875,9 @@ fn cpu_online(cpu: usize) -> Owner {
             state.features = begun.features;
             state.online = true;
         }
-        let _ = call_on_cpu(number, mask_here, 0);
         add_files(&cpu_device(cpu), data, power_limits);
+        direct_to(cpu, &begun.features);
+        let _ = call_on_cpu(number, mask_here, 0);
     }
     begun.owner
 }
@@ -734,6 +888,8 @@ fn cpu_offline(cpu: usize) {
         return;
     };
     let _ = call_on_cpu(cpu as u32, mask_here, 1);
+    let features = data.state.lock().features;
+    direct_elsewhere(cpu, &features);
     data.stop();
     cpu_device(cpu).remove_child(GROUP);
 }
@@ -750,6 +906,11 @@ impl AsyncSystemPm for SystemSleep {
             let boot = CpuId::BOOT.0 as usize;
             for cpu in narf_lib::smp::online_bitmap().without(boot).iter() {
                 cpu_offline(cpu);
+            }
+            // `directed_pkg_intr_syscore_suspend`.
+            if let Some(data) = cpu_data(boot) {
+                let features = data.state.lock().features;
+                direct_elsewhere(boot, &features);
             }
             Ok(())
         })
@@ -787,7 +948,8 @@ pub fn init() -> bool {
     if CPUS.get().is_some() {
         return true;
     }
-    if !Features::probe().supported {
+    let features = Features::probe();
+    if !features.supported {
         return false;
     }
     let power_limits = wants_power_limits(narf_boot::cmdline());
@@ -803,6 +965,10 @@ pub fn init() -> bool {
         dead: |_| {},
     });
     register_async_system_pm("thermal_throttle", Arc::new(SystemSleep));
+    if features.directed {
+        // `directed_pkg_intr_syscore_shutdown`.
+        crate::system::register_shutdown_hook("thermal_throttle", direct_none);
+    }
     let mut told = false;
     for cpu in narf_lib::smp::online_bitmap().iter() {
         match cpu_online(cpu) {

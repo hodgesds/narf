@@ -490,6 +490,9 @@ pub enum DtError {
     BadRegulator,
     /// A node that calls the firmware without `arm,smc-id`.
     BadSmcId,
+    /// Two nodes for one protocol (`-EEXIST` of
+    /// `scmi_chan_setup`).
+    ProtocolTwice,
 }
 
 /// One walked node with owned properties, for DT parsing.
@@ -700,6 +703,7 @@ pub fn parse_dt(blob: &[u8], path: &str) -> Result<DtScmi, DtError> {
     let mut performance = None;
     let mut clock = None;
     let mut voltage = None;
+    let mut seen = alloc::vec![u32::from(protocol::BASE)];
     for child in nodes
         .iter()
         .filter(|n| n.status_ok && n.parent_path() == path)
@@ -707,9 +711,14 @@ pub fn parse_dt(blob: &[u8], path: &str) -> Result<DtScmi, DtError> {
         let Some(reg) = child.prop("reg").map(cells_of) else {
             continue;
         };
-        let Some(&protocol_id) = reg.first() else {
+        // `scmi_channels_setup`: an ID has eight bits.
+        let Some(&protocol_id) = reg.first().filter(|&&id| id <= 0xff) else {
             continue;
         };
+        if seen.contains(&protocol_id) {
+            return Err(DtError::ProtocolTwice);
+        }
+        seen.push(protocol_id);
         match protocol_id {
             x if x == u32::from(protocol::PERFORMANCE) => {
                 performance = Some(perf::PerfNode {

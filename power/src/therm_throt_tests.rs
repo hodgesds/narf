@@ -12,7 +12,7 @@ use narf_lib::percpu::MAX_CPUS;
 
 use super::*;
 
-/// A CPU of today: everything but HFI.
+/// A CPU of today: everything but HFI and directed interrupts.
 const FULL: Features = Features {
     supported: true,
     tm2: true,
@@ -20,6 +20,13 @@ const FULL: Features = Features {
     package: true,
     hwp: true,
     hfi: false,
+    directed: false,
+};
+
+/// One that has its package's interrupts directed.
+const DIRECTS: Features = Features {
+    directed: true,
+    ..FULL
 };
 
 /// The registers that the interrupt uses, which take a value as it is.
@@ -78,8 +85,12 @@ fn smoke_therm_throt_reads_the_features() -> TestResult {
         return TestResult::Fail("a CPU with everything is not recognised");
     }
     let hfi = Features::decode(true, 0, EDX, 1 << 19);
-    if !hfi.hfi || hfi.tm2 || hfi.power_limit || hfi.package || hfi.hwp {
+    if !hfi.hfi || hfi.tm2 || hfi.power_limit || hfi.package || hfi.hwp || hfi.directed {
         return TestResult::Fail("the bits of CPUID are mixed up");
+    }
+    let directed = Features::decode(true, 1 << 8, EDX, POWER | (1 << 24));
+    if directed != DIRECTS {
+        return TestResult::Fail("a CPU that directs the interrupts is not recognised");
     }
     // An emulated CPU has the ACPI bit, but not that of the thermal monitor.
     for (intel, edx) in [
@@ -112,6 +123,7 @@ fn smoke_therm_throt_clears_only_what_it_may() -> TestResult {
         (package, 0x2a, 0xaaa),
         (FULL, 0xaaaa, 0xaaa),
         (hfi, 0xaaaa, 0x400_0aaa),
+        (DIRECTS, 0xaaaa, 0x200_0aaa),
     ] {
         let bits = Level::ALL.map(|level| features.log_bits(level));
         if bits != [core, whole] {
@@ -163,6 +175,99 @@ fn smoke_therm_throt_enables_its_events() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("power/therm_throt", smoke_therm_throt_enables_its_events);
+
+/// Two CPUs of a package. The hardware acknowledges a CPU that turns the interrupts
+/// to itself when it is asked for the third time, if at all.
+struct Package {
+    interrupt: AtomicU64,
+    /// `IA32_PACKAGE_THERM_STATUS`, which both have.
+    status: Arc<AtomicU64>,
+    acknowledges: bool,
+    asked: AtomicU64,
+}
+
+impl Package {
+    fn cpus(acknowledges: [bool; 2]) -> [Self; 2] {
+        let status = Arc::new(AtomicU64::new(STATUS_DIRECTED | STATUS_PROCHOT_LOG));
+        acknowledges.map(|acknowledges| Self {
+            interrupt: AtomicU64::new(INT_PROCHOT),
+            status: status.clone(),
+            acknowledges,
+            asked: AtomicU64::new(0),
+        })
+    }
+
+    fn interrupts(cpus: &[Self; 2]) -> [u64; 2] {
+        [0, 1].map(|at: usize| cpus[at].interrupt.load(Ordering::Relaxed))
+    }
+}
+
+impl Msrs for Package {
+    fn read(&self, msr: u32) -> Option<u64> {
+        if msr == 0x19b {
+            return Some(self.interrupt.load(Ordering::Relaxed));
+        }
+        let directed = self.interrupt.load(Ordering::Relaxed) & INT_DIRECTED != 0;
+        if directed && self.acknowledges && self.asked.fetch_add(1, Ordering::Relaxed) == 2 {
+            self.status.fetch_or(STATUS_DIRECTED, Ordering::Relaxed);
+        }
+        Some(self.status.load(Ordering::Relaxed))
+    }
+
+    fn write(&self, msr: u32, value: u64) {
+        match msr {
+            0x19b => self.interrupt.store(value, Ordering::Relaxed),
+            // A 0 clears a log bit.
+            _ => {
+                self.status.fetch_and(value, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// `enable_directed_thermal_pkg_intr` and `disable_directed_thermal_pkg_intr`.
+fn smoke_therm_throt_directs_package_interrupts() -> TestResult {
+    const ON: u64 = INT_PROCHOT | INT_DIRECTED;
+    let wait: fn() = || {};
+    let cpus = Package::cpus([true, true]);
+    if !take_package(&cpus[0], &DIRECTS, wait) || Package::interrupts(&cpus) != [ON, INT_PROCHOT] {
+        return TestResult::Fail("the interrupts of a package do not go to one CPU");
+    }
+    // An old acknowledgement does not count, and the new one is cleared alone.
+    let status = cpus[0].status.load(Ordering::Relaxed);
+    if cpus[0].asked.load(Ordering::Relaxed) != 3 || status != STATUS_PROCHOT_LOG {
+        return TestResult::Fail("the acknowledgement of the hardware is not waited for");
+    }
+    if !hand_over(&cpus[0], Some(&cpus[1]), &DIRECTS, wait)
+        || Package::interrupts(&cpus) != [INT_PROCHOT, ON]
+    {
+        return TestResult::Fail("another CPU does not take the interrupts over");
+    }
+    // The last CPU of the package.
+    if hand_over(&cpus[1], None, &DIRECTS, wait)
+        || Package::interrupts(&cpus) != [INT_PROCHOT, INT_PROCHOT]
+    {
+        return TestResult::Fail("a CPU that goes keeps the interrupts");
+    }
+    let silent = Package::cpus([false, false]);
+    if take_package(&silent[0], &DIRECTS, wait)
+        || Package::interrupts(&silent) != [INT_PROCHOT, INT_PROCHOT]
+    {
+        return TestResult::Fail("hardware that does not answer is taken at its word");
+    }
+    let half = Package::cpus([true, false]);
+    if !take_package(&half[0], &DIRECTS, wait)
+        || hand_over(&half[0], Some(&half[1]), &DIRECTS, wait)
+        || Package::interrupts(&half) != [INT_PROCHOT, INT_PROCHOT]
+    {
+        return TestResult::Fail("after a failure not every CPU gets the interrupts");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "power/therm_throt",
+    smoke_therm_throt_directs_package_interrupts
+);
 
 /// `therm_throt_process` and `throttle_active_work`, one after the other.
 fn smoke_therm_throt_measures_and_tells_as_linux() -> TestResult {
@@ -480,6 +585,7 @@ fn smoke_therm_throt_absent() -> TestResult {
     let owner = cpu_online(0);
     cpu_offline(0);
     let handled = narf_lib::sync::without_interrupts(|| interrupt(0));
+    direct_none();
     if found || owner != Owner::Nobody || handled != IrqStatus::Handled || CPUS.get().is_some() {
         return TestResult::Fail("a CPU without thermal monitoring is set up for it");
     }

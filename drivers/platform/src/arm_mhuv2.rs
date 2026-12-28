@@ -4,7 +4,7 @@
 // Copyright (C) 2020 Linaro Ltd.
 // Linux sources for portions of this file:
 // - drivers/mailbox/arm_mhuv2.c (GPL-2.0)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/drivers/mailbox/arm_mhuv2.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/drivers/mailbox/arm_mhuv2.c
 //   Original authors: Viresh Kumar, Tushar Khandelwal
 // Linux kernel credits: see LICENSES.md.
 // Modified for NARF, 2026-12-28.
@@ -18,6 +18,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 use narf_bus::ProbeError;
 use narf_firmware::scmi::ScmiError;
@@ -52,6 +53,9 @@ const COMBINED: u32 = 1 << 2;
 const ARCHITECTURE: usize = 0xfcc;
 const SIZE: u64 = 0xfd0;
 
+/// How long the receiver may take to wake up.
+const READY_NS: u64 = 1_000_000_000;
+
 /// `enum mhuv2_transport_protocol`.
 const DOORBELL: u32 = 0;
 const DATA_TRANSFER: u32 = 1;
@@ -69,7 +73,7 @@ pub(crate) struct MhuV2 {
 impl MhuV2 {
     /// `mhuv2_tx_init`, `mhuv2_rx_init` and `mhuv2_parse_channels`, without the
     /// interrupt. `None` if the hardware and the devicetree do not fit, or the
-    /// receiver is asleep.
+    /// receiver does not wake up in time.
     pub(crate) fn new(
         registers: Arc<dyn Registers>,
         sends: bool,
@@ -96,8 +100,13 @@ impl MhuV2 {
         }
         if sends {
             registers.write(ACCESS_REQUEST, 1);
-            if !(0..POLL_BUDGET).any(|_| registers.read(ACCESS_READY) != 0) {
-                return None;
+            let end = narf_time::monotonic_ns().saturating_add(READY_NS);
+            while registers.read(ACCESS_READY) == 0 {
+                if narf_time::monotonic_ns() > end {
+                    say("receiver not ready");
+                    return None;
+                }
+                core::hint::spin_loop();
             }
         } else {
             for window in 0..windows as usize {
@@ -116,7 +125,7 @@ impl MhuV2 {
         })
     }
 
-    /// `mhuv2_mbox_of_xlate`: the first cell counts the windows for doorbells and the
+    /// `mhuv2_mbox_fw_xlate`: the first cell counts the windows for doorbells and the
     /// groups of windows for data, the second is the bit.
     fn channel(&self, specifier: &[u32]) -> Result<Channel, ScmiError> {
         let &[mut offset, doorbell] = specifier else {
@@ -210,6 +219,11 @@ pub fn register_dt_driver() {
         compatible: &[COMPATIBLE_RECEIVER],
         probe: |blob, path| probe(blob, path, false),
     });
+}
+
+/// `dev_err`.
+fn say(what: &str) {
+    let _ = writeln!(narf_console::Writer, "  arm-mhuv2: {what}");
 }
 
 /// `mhuv2_probe`.

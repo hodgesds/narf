@@ -4,10 +4,10 @@
 // Copyright (C) 2011,2013,2014 Linaro Limited.
 // Linux sources for portions of this file:
 // - drivers/base/arch_topology.c (GPL-2.0)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/drivers/base/arch_topology.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/drivers/base/arch_topology.c
 //   Original author: Juri Lelli
 // - arch/arm64/kernel/topology.c (GPL-2.0)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/arch/arm64/kernel/topology.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/arch/arm64/kernel/topology.c
 // Linux kernel credits: see LICENSES.md.
 // Modified for NARF, 2026-12-28. topology_set_freq_scale,
 // topology_set_scale_freq_source, topology_scale_freq_tick,
@@ -49,7 +49,7 @@ struct PerCpu {
     /// `sft_data`.
     source: AtomicU8,
     /// `arch_max_freq_scale`: the rate of the constant counter in 1/2^20 of the
-    /// reference frequency.
+    /// reference frequency. All of it, so that the scale is 1024, until that is known.
     max_scale: AtomicU64,
     /// `cpu_amu_samples`. Only the CPU itself writes, with interrupts masked.
     core_before: AtomicU64,
@@ -63,7 +63,7 @@ static CPUS: [PerCpu; MAX_CPUS] = [const {
         scale: AtomicU32::new(SCHED_CAPACITY_SCALE),
         reference: AtomicU32::new(0),
         source: AtomicU8::new(Source::Cpufreq as u8),
-        max_scale: AtomicU64::new(0),
+        max_scale: AtomicU64::new(1 << 20),
         core_before: AtomicU64::new(0),
         constant_before: AtomicU64::new(0),
         updated: AtomicU64::new(0),
@@ -242,13 +242,13 @@ fn cppc_tick(cpu: usize) -> Option<u32> {
 // ── The activity monitors ──────────────────────────────────────────
 
 /// What the monitors of the running CPU count: its cycles, and those of the
-/// constant counter. `None` if it has none, and 0 for one that is not enabled
-/// (`update_freq_counters_refs`).
+/// constant counter. `None` if it has none, and 0 for one that is not enabled or
+/// counts wrongly (`update_freq_counters_refs`).
 fn read_monitors() -> Option<(u64, u64)> {
     #[cfg(target_arch = "aarch64")]
     {
         use narf_arch::aarch64::amu;
-        if !amu::supported() || amu::constant_cycles_wrong(amu::midr()) {
+        if !amu::supported() {
             return None;
         }
         // SAFETY: the kernel runs at EL1, and the CPU has them.

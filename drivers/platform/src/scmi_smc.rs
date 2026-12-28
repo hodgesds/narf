@@ -3,7 +3,7 @@
 // Copyright 2020 NXP
 // Linux sources for portions of this file:
 // - drivers/firmware/arm_scmi/transports/smc.c (GPL-2.0)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/drivers/firmware/arm_scmi/transports/smc.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/drivers/firmware/arm_scmi/transports/smc.c
 //   Original authors: Peng Fan, Nikunj Kela
 // Linux kernel credits: see LICENSES.md.
 // Modified for NARF, 2026-12-28. smc_chan_setup and smc_send_message are adapted

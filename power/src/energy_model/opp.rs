@@ -3,10 +3,10 @@
 // Copyright (C) 2009-2010 Texas Instruments Incorporated.
 // Linux sources for portions of this file:
 // - drivers/opp/of.c (GPL-2.0-only)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/drivers/opp/of.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/drivers/opp/of.c
 //   Original authors: Nishanth Menon, Romit Dasgupta, Kevin Hilman
 // - drivers/cpufreq/cpufreq-dt.c (GPL-2.0-only)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/drivers/cpufreq/cpufreq-dt.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/drivers/cpufreq/cpufreq-dt.c
 //   Original authors: Shawn Guo, Viresh Kumar
 // Linux kernel credits: see LICENSES.md.
 // Modified for NARF, 2026-12-28. dev_pm_opp_of_register_em,

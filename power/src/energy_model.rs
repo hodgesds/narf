@@ -3,7 +3,7 @@
 // Copyright (c) 2018-2021, Arm ltd.
 // Linux sources for portions of this file:
 // - kernel/power/energy_model.c (GPL-2.0)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/kernel/power/energy_model.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/kernel/power/energy_model.c
 //   Original authors: Quentin Perret, Lukasz Luba
 // Linux kernel credits: see LICENSES.md.
 // Modified for NARF, 2026-12-28. The checks and calculations are adapted from

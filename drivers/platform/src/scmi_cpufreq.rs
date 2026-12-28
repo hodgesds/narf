@@ -3,7 +3,7 @@
 // Copyright (C) 2018-2021 ARM Ltd.
 // Linux sources for portions of this file:
 // - drivers/cpufreq/scmi-cpufreq.c (GPL-2.0)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/drivers/cpufreq/scmi-cpufreq.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/drivers/cpufreq/scmi-cpufreq.c
 //   Original authors: Sudeep Holla
 // Linux kernel credits: see LICENSES.md.
 // Modified for NARF, 2026-12-28.

@@ -3,7 +3,7 @@
 // (C) Copyright 2012 Intel Corporation
 // Linux sources for portions of this file:
 // - drivers/cpufreq/intel_pstate.c (GPL-2.0-only)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/master/drivers/cpufreq/intel_pstate.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/drivers/cpufreq/intel_pstate.c
 //   Original authors: Dirk Brandewie
 // Linux kernel credits: see LICENSES.md.
 // Modified for NARF, 2026-12-28. intel_pstate_hwp_boost_up,

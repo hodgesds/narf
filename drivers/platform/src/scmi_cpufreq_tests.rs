@@ -674,7 +674,8 @@ fn transport_tree(properties: &dyn Fn(&mut FdtBuilder)) -> Vec<u8> {
     b.finish()
 }
 
-/// `mailbox_chan_validate`: which mailbox and which memory is for which direction.
+/// `mailbox_chan_validate`: which mailbox and which memory is for which direction, and
+/// `scmi_chan_setup`: a protocol has one channel.
 fn smoke_scmi_mailboxes_of_each_direction() -> TestResult {
     let parse = |mboxes: &[u32], shmem: &[u32]| {
         let blob = transport_tree(&|b| {
@@ -722,6 +723,18 @@ fn smoke_scmi_mailboxes_of_each_direction() -> TestResult {
         if received(parse(mboxes, shmem)) != expected {
             return TestResult::Fail("a mailbox is not used for what Linux uses it for");
         }
+    }
+    let twice = transport_tree(&|b| {
+        b.string("compatible", "arm,scmi");
+        b.cells("mboxes", &one).cells("shmem", &[2]);
+        for name in ["protocol@13", "protocol@113"] {
+            b.begin(name);
+            b.cells("reg", &[u32::from(protocol::PERFORMANCE)]);
+            b.end();
+        }
+    });
+    if parse_dt(&twice, "/firmware/scmi") != Err(DtError::ProtocolTwice) {
+        return TestResult::Fail("a protocol has two channels");
     }
     let first = parse(&four, &[2, 3]);
     let first = first.map(|first| (first.doorbell, first.shmem.phys));

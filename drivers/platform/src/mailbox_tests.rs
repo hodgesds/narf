@@ -172,7 +172,7 @@ fn smoke_mhu_whole_registers() -> TestResult {
 }
 kernel_test_in!("drivers/platform/mailbox", smoke_mhu_whole_registers);
 
-/// `mhuv2_mbox_of_xlate`, `mhuv2_doorbell_send_data`, `mhuv2_doorbell_rx_startup` and
+/// `mhuv2_mbox_fw_xlate`, `mhuv2_doorbell_send_data`, `mhuv2_doorbell_rx_startup` and
 /// `mhuv2_receiver_interrupt`.
 fn smoke_mhuv2_windows() -> TestResult {
     // Data in two windows, two windows of doorbells, one for data, one for doorbells.
