@@ -59,7 +59,7 @@ narf_driver! {
         license: "GPL-2.0-or-later",
         author: "narf",
         description: "AMD Audio Co-Processor (PDM + SoundWire)",
-        target_domain: "scratch",
+        target_domain: "input",
     },
     register: do_register,
 }

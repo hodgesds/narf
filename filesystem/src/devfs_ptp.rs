@@ -137,29 +137,36 @@ impl FileOps for PtpFile {
     /// other multiple is -EINVAL), at most `PTP_BUF_TIMESTAMPS` (30) per
     /// call, blocking until one is queued (Linux ignores O_NONBLOCK here).
     fn read<'a>(&'a self, _: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move {
-            let (_, q) = self.handle.as_ref().ok_or(FsError::InvalidPath)?;
-            if buf.len() % 32 != 0 {
-                return Err(FsError::InvalidPath);
-            }
-            let max = buf.len().min(30 * 32) / 32;
-            EventWait(q).await?;
-            let events = q.pop(max);
-            for (i, ev) in events.iter().enumerate() {
-                let out = &mut buf[i * 32..i * 32 + 32];
-                out.fill(0);
-                out[..8].copy_from_slice(&ev.t.sec.to_ne_bytes());
-                out[8..12].copy_from_slice(&ev.t.nsec.to_ne_bytes());
-                out[16..20].copy_from_slice(&ev.index.to_ne_bytes());
-                out[20..24].copy_from_slice(&ev.flags.to_ne_bytes());
-            }
-            Ok(events.len() * 32)
-        })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            Box::pin(async move {
+                let (_, q) = self.handle.as_ref().ok_or(FsError::InvalidPath)?;
+                if buf.len() % 32 != 0 {
+                    return Err(FsError::InvalidPath);
+                }
+                let max = buf.len().min(30 * 32) / 32;
+                EventWait(q).await?;
+                let events = q.pop(max);
+                for (i, ev) in events.iter().enumerate() {
+                    let out = &mut buf[i * 32..i * 32 + 32];
+                    out.fill(0);
+                    out[..8].copy_from_slice(&ev.t.sec.to_ne_bytes());
+                    out[8..12].copy_from_slice(&ev.t.nsec.to_ne_bytes());
+                    out[16..20].copy_from_slice(&ev.index.to_ne_bytes());
+                    out[20..24].copy_from_slice(&ev.flags.to_ne_bytes());
+                }
+                Ok(events.len() * 32)
+            })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
     fn write<'a>(&'a self, _: u64, _: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async { Err(FsError::Unsupported) })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = { Box::pin(async { Err(FsError::Unsupported) }) };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
     fn stat(&self) -> Stat {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         Stat {
             size: 0,
             blocks: 0,
@@ -171,6 +178,7 @@ impl FileOps for PtpFile {
         }
     }
     fn rdev(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         crate::devfs::linux_makedev(247, self.index)
     }
     fn hardware_clock(&self) -> Option<Arc<dyn narf_time::phc::HardwareClock>> {
@@ -178,6 +186,9 @@ impl FileOps for PtpFile {
     }
     fn ptp_clock(&self) -> Option<narf_time::phc::ClockHandle> {
         self.handle.as_ref().map(|(h, _)| h.clone())
+    }
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_3
     }
     fn ioctl_user<'a>(
         &'a self,

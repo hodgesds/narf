@@ -14,13 +14,19 @@
 //! NARF deviates from Linux in three load-bearing ways:
 //!   1. **Cap-typed exports.** A kernel export may declare a
 //!      `required_cap`; the relocator refuses to resolve the symbol
-//!      unless the module's manifest declares the same cap. Linux's
+//!      unless the module's effective cap set covers it. The
+//!      manifest's `required_caps=` is a request: beyond a narrow
+//!      ambient allowlist it takes an operator grant (`caps=` load
+//!      parameter or `modules_caps=` command line) to make a
+//!      declared cap effective — see `operator_grant`. Linux's
 //!      `EXPORT_SYMBOL_GPL` is the closest analogue but it's a coarse
 //!      bool, not a per-cap predicate.
 //!   2. **Domain placement.** Every module declares `target_domain`;
-//!      the loader maps its text + data into that PKS-isolated
-//!      driver-domain region. A buggy module can scribble only its
-//!      own domain.
+//!      under PKS the loader maps its text + data into that
+//!      key-isolated driver domain. On backends that cannot separate
+//!      module images (PCID, MTE, none) cross-domain coexistence is
+//!      refused unless the operator accepts it — see
+//!      `operator_grant`. FRAME remains reachable on every backend.
 //!   3. **Versioned ABI hash.** Every exported symbol carries a CRC;
 //!      every module carries a `kernel_abi=` line. Mismatches are
 //!      caught at load time, not at first call.
@@ -42,6 +48,30 @@
 #![deny(missing_debug_implementations)]
 
 extern crate alloc;
+
+/// Leak `s` from the TCB arena: interned registry names are read
+/// from FRAME and every domain, so the leaked buffer must not be
+/// keyed to whichever domain happened to register it first (the
+/// old `String::leak` on the caller-routed heap was). The arena
+/// block is intentionally never freed, exactly like the leak it
+/// replaces.
+pub(crate) fn leak_tcb_str(s: &str) -> &'static str {
+    let owned = narf_lib::tcb_arena::TcbString::copy_from_str(s);
+    let (ptr, len) = (owned.as_str().as_ptr(), owned.len());
+    core::mem::forget(owned);
+    // SAFETY: the forgotten arena buffer is never freed, moved
+    // or mutated, and held valid UTF-8 copied from `s`.
+    unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(ptr, len)) }
+}
+
+/// [`leak_tcb_str`] for a registry table of `&'static` entries.
+pub(crate) fn leak_tcb_slice<T>(v: narf_lib::tcb_arena::TcbVec<T>) -> &'static [T] {
+    let (ptr, len) = (v.as_slice().as_ptr(), v.len());
+    core::mem::forget(v);
+    // SAFETY: as `leak_tcb_str`: forgotten arena buffer, never
+    // freed or mutated after this point.
+    unsafe { core::slice::from_raw_parts(ptr, len) }
+}
 
 pub mod callback_scope;
 pub mod compression;
@@ -86,7 +116,9 @@ pub mod module_block;
 pub mod module_fs;
 pub mod module_pm;
 mod nic_control;
+pub mod operator_grant;
 pub mod params;
+pub mod pks_verify;
 pub mod plt;
 pub mod proc_modules;
 pub mod refcount;
@@ -109,14 +141,19 @@ mod tests_smoke;
 mod tests_e2e;
 
 pub use lifecycle::ModuleState;
-pub use loader::{load_image, load_image_with_domain, Module};
+pub use loader::{
+    load_image, load_image_with_domain, load_image_with_options, LoadOptions, Module,
+};
 
 fn canonical_initramfs_name(name: &str) -> &str {
     let name = name.strip_prefix("./").unwrap_or(name);
     name.strip_prefix('/').unwrap_or(name)
 }
 
-fn autoload_params(requested_path: &str) -> Result<alloc::string::String, &'static str> {
+fn autoload_params(
+    requested_path: &str,
+    operator_named: bool,
+) -> Result<alloc::string::String, &'static str> {
     let mut selected = None;
     if let Some(mappings) = narf_boot::args().value("modules_domains") {
         for mapping in mappings.split(',').filter(|mapping| !mapping.is_empty()) {
@@ -133,10 +170,22 @@ fn autoload_params(requested_path: &str) -> Result<alloc::string::String, &'stat
             }
         }
     }
-    Ok(selected
+    let mut params = selected
         .or_else(|| narf_boot::args().value("modules_domain"))
         .map(|domain| alloc::format!("domain={domain}"))
-        .unwrap_or_default())
+        .unwrap_or_default();
+    if operator_named {
+        // Naming a module in `modules_load=` is the operator
+        // explicitly composing the resident set, so it accepts
+        // cross-domain coexistence on backends that cannot separate
+        // module images (see `operator_grant`). A mount-triggered fs
+        // autoload names no module and gets no such acceptance.
+        if !params.is_empty() {
+            params.push(' ');
+        }
+        params.push_str("allow_unconfined=1");
+    }
+    Ok(params)
 }
 
 /// Staged `.ko` paths that may provide filesystem type `name`, in
@@ -191,7 +240,7 @@ pub fn request_fs_module(name: &str) -> bool {
         else {
             continue;
         };
-        let params = match autoload_params(&candidate) {
+        let params = match autoload_params(&candidate, false) {
             Ok(params) => params,
             Err(_) => return false,
         };
@@ -269,7 +318,7 @@ fn autoload_initramfs_modules() -> narf_init::InitResult {
 
     for requested_path in requested.split(',').filter(|path| !path.is_empty()) {
         let requested_path = canonical_initramfs_name(requested_path);
-        let params = match autoload_params(requested_path) {
+        let params = match autoload_params(requested_path, true) {
             Ok(params) => params,
             Err(error) => return narf_init::InitResult::Error(error),
         };
@@ -464,8 +513,8 @@ pub fn unpin_module(id: crate::symbols::ModuleId) {
 /// path cannot drop the same pin twice (`RefCount::put` panics on
 /// underflow). The loader calls this when a load fails after
 /// relocation has already pinned providers.
-pub(crate) fn drop_provider_pins(deps: &mut alloc::vec::Vec<crate::symbols::ModuleId>) {
-    for id in deps.drain(..) {
+pub(crate) fn drop_provider_pins(deps: &mut narf_lib::tcb_arena::TcbVec<crate::symbols::ModuleId>) {
+    for id in core::mem::take(deps) {
         unpin_module(id);
     }
 }
@@ -553,14 +602,15 @@ fn module_context_retired(owner: u64, token: u64) {
 /// Per-name registry of loaded modules. Acts as the single source
 /// of truth for `/proc/modules` + `/sys/module/`.
 pub mod registry {
-    use alloc::sync::Arc;
     use alloc::vec::Vec;
 
     use narf_lib::sync::IrqSafeSpinLock;
 
     use crate::loader::Module;
 
-    static MODULES: IrqSafeSpinLock<Vec<Arc<Module>>> = IrqSafeSpinLock::new(Vec::new());
+    static MODULES: IrqSafeSpinLock<
+        narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbArc<Module>>,
+    > = IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
     /// True iff a module with `name` is registered.
     pub fn contains(name: &str) -> bool {
@@ -568,14 +618,16 @@ pub mod registry {
     }
 
     /// Look up a module by name.
-    pub fn lookup(name: &str) -> Option<Arc<Module>> {
+    pub fn lookup(name: &str) -> Option<narf_lib::tcb_arena::TcbArc<Module>> {
         MODULES.lock().iter().find(|m| m.name() == name).cloned()
     }
 
     /// Look up a module by its `ModuleId`. Used to resolve dependency edges,
     /// which are recorded by id rather than by name — a name can be reused
     /// across a load/unload cycle, an id never is.
-    pub fn lookup_by_id(id: crate::symbols::ModuleId) -> Option<Arc<Module>> {
+    pub fn lookup_by_id(
+        id: crate::symbols::ModuleId,
+    ) -> Option<narf_lib::tcb_arena::TcbArc<Module>> {
         MODULES.lock().iter().find(|m| m.id == id).cloned()
     }
 
@@ -585,13 +637,58 @@ pub mod registry {
     /// Atomic against a concurrent insert of the same name, which a
     /// `contains` check followed by `insert` is not: two `init_module` calls
     /// racing on the same name could both observe "absent" and both push.
-    pub fn insert_unique(module: Arc<Module>) -> bool {
+    pub fn insert_unique(module: narf_lib::tcb_arena::TcbArc<Module>) -> bool {
         let mut g = MODULES.lock();
         if g.iter().any(|m| m.name() == module.name()) {
             return false;
         }
         g.push(module);
         true
+    }
+
+    /// Why [`insert_unique_confined`] refused a module.
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum InsertRefusal {
+        NameTaken,
+        CrossModuleUnconfined,
+    }
+
+    /// [`insert_unique`] plus the cross-module confinement check,
+    /// atomic under the registry lock: on a backend that cannot
+    /// separate module images/heaps, a module may not join a
+    /// resident module in a different domain unless the operator
+    /// accepted unconfined coexistence. This is the race-closing
+    /// half of the loader's early check.
+    pub fn insert_unique_confined(
+        module: narf_lib::tcb_arena::TcbArc<Module>,
+        allow_unconfined: bool,
+    ) -> Result<(), InsertRefusal> {
+        let mut g = MODULES.lock();
+        if g.iter().any(|m| m.name() == module.name()) {
+            return Err(InsertRefusal::NameTaken);
+        }
+        let resident: alloc::vec::Vec<narf_lib::id::DomainId> = g
+            .iter()
+            .filter(|m| {
+                matches!(
+                    *m.state.lock(),
+                    crate::lifecycle::ModuleState::Loading
+                        | crate::lifecycle::ModuleState::Live
+                        | crate::lifecycle::ModuleState::Going
+                )
+            })
+            .map(|m| m.domain)
+            .collect();
+        if crate::operator_grant::cross_module_refused(
+            crate::operator_grant::backend_separates_cross_module(),
+            allow_unconfined,
+            &resident,
+            module.domain,
+        ) {
+            return Err(InsertRefusal::CrossModuleUnconfined);
+        }
+        g.push(module);
+        Ok(())
     }
 
     /// Modules holding a reference on `id`, by name. Backs the holders column
@@ -615,8 +712,8 @@ pub mod registry {
     }
 
     /// Snapshot the current registry.
-    pub fn snapshot() -> Vec<Arc<Module>> {
-        MODULES.lock().clone()
+    pub fn snapshot() -> Vec<narf_lib::tcb_arena::TcbArc<Module>> {
+        MODULES.lock().iter().cloned().collect()
     }
 
     /// Number of loaded modules.
@@ -667,9 +764,12 @@ pub fn register_initcalls() {
         // #4165: per-domain slab backing on by default (Daniel
         // most-secure call); `domain_slab=off` opts out, sysfs
         // (/sys/kernel/mm/domain_slab/enabled) toggles at runtime.
-        // Pages are segregated per domain, except USERSPACE_K: system
-        // calls allocate from the shared heap. PKS/MTE keying of slab
-        // pages is the FRAME-close slice, not claimed here.
+        // Pages are segregated per domain and keyed/tagged in the
+        // slab window where a backend is live, except USERSPACE_K:
+        // system calls allocate from the shared heap. Past a driver
+        // quota the global allocator quarantines in the domain's
+        // module-heap window, charged — no shared-heap fallback.
+        // FRAME closure remains the gated slice, not claimed here.
         narf_memory::slab::domain::set_enabled(isolation_default_on(
             narf_boot::cmdline(),
             "domain_slab",

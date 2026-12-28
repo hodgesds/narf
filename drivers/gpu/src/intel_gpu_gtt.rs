@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+// Modified 2026-12-26: separate Intel CPU backing from requester DMA addresses.
 
 //! Gen11 / Gen12 / Xe-LPG GPU page-table codecs.
 //!
@@ -375,6 +376,21 @@ pub(crate) fn publish_system_pages<'a>(
 /// As [`publish_system_pages`] for retained pages (e.g. USERPTR pins) that
 /// the caller keeps alive until retirement.
 pub(crate) fn publish_system_phys(pages: impl Iterator<Item = narf_memory::PhysAddr>) -> bool {
+    // SAFETY: the retained raw frames/pins supplied to this wrapper have live
+    // RAM direct-map aliases, as required by the owning callers above.
+    unsafe { publish_system_cpu(pages.map(|page| page.kernel_ptr::<u8>())) }
+}
+
+/// Publish each page through its owner's actual CPU mapping. Reserved DMA
+/// pools can have a CPU alias distinct from the RAM direct map.
+///
+/// # Safety
+/// Every pointer must name an entire live 4 KiB CPU-mapped page on which
+/// cache maintenance is valid. The caller retains all backing/mapping owners
+/// for this operation and prevents CPU writes until device retirement.
+/// For post-device invalidation the CPU must not have dirtied any cache line
+/// after its pre-device clean; this does not establish live DMA coherence.
+pub(crate) unsafe fn publish_system_cpu(pages: impl Iterator<Item = *const u8>) -> bool {
     use core::sync::atomic::{compiler_fence, fence, Ordering};
     compiler_fence(Ordering::SeqCst);
     #[cfg(target_arch = "x86_64")]
@@ -386,12 +402,11 @@ pub(crate) fn publish_system_phys(pages: impl Iterator<Item = narf_memory::PhysA
         }
         line
     };
-    for page in pages {
-        let base = page.kernel_ptr::<u8>();
+    for base in pages {
         #[cfg(target_arch = "x86_64")]
         for offset in (0..4096usize).step_by(line) {
             compiler_fence(Ordering::SeqCst);
-            // SAFETY: callers supply their owned, direct-mapped physical pages;
+            // SAFETY: the caller retains this mapped 4 KiB CPU page;
             // CLFLUSH support and the cache-line stride were checked above.
             unsafe { narf_arch::x86_64::cache::clflush(base.add(offset)) };
             compiler_fence(Ordering::SeqCst);
@@ -426,6 +441,10 @@ pub fn map_contiguous_scanout(
     start_phys: u64,
     size_bytes: u64,
 ) -> Result<u32, GttError> {
+    // This legacy raw-frame API carries no owner/requester mapping.
+    if narf_io::iommu::mode() == narf_io::iommu::IommuMode::PerDomain {
+        return Err(GttError::OutOfBounds);
+    }
     let ledger = crate::intel_gpu_ggtt_ranges::Ledger::for_bar(gtt_mmadr.phys.raw(), gtt_mmadr.len)
         .map_err(|_| GttError::OutOfBounds)?;
 
@@ -477,6 +496,10 @@ pub fn alloc_coherent_scanout(
     gtt_mmadr: &narf_bus::bar::MmioRegion,
     size_bytes: u64,
 ) -> Result<(u32, alloc::vec::Vec<narf_memory::frame::PhysFrame>), GttError> {
+    // This legacy raw-frame API carries no owner/requester mapping.
+    if narf_io::iommu::mode() == narf_io::iommu::IommuMode::PerDomain {
+        return Err(GttError::OutOfBounds);
+    }
     let ledger = crate::intel_gpu_ggtt_ranges::Ledger::for_bar(gtt_mmadr.phys.raw(), gtt_mmadr.len)
         .map_err(|_| GttError::OutOfBounds)?;
 
@@ -628,8 +651,24 @@ pub fn alloc_contiguous_scanout_with_format(
     ) {
         return Err(GttError::OutOfBounds);
     };
-    let head = narf_memory::frame::alloc_pages_on(0, order).map_err(|_| GttError::OutOfMemory)?;
-    let base = head.start_address().raw();
+    let buffer = match crate::intel_gpu::dma::for_bar(gtt_mmadr.phys.raw()) {
+        Some(dma) => Some(alloc::sync::Arc::new(
+            dma.alloc_coherent(size_bytes as usize, narf_lib::id::DomainId::DRIVER_2)
+                .map_err(|_| GttError::OutOfMemory)?,
+        )),
+        None if narf_io::iommu::mode() == narf_io::iommu::IommuMode::PerDomain => {
+            return Err(GttError::OutOfBounds)
+        }
+        None => None,
+    };
+    let head = match &buffer {
+        Some(buffer) => narf_memory::frame::PhysFrame::new(buffer.phys_addr()),
+        None => narf_memory::frame::alloc_pages_on(0, order).map_err(|_| GttError::OutOfMemory)?,
+    };
+    let base = buffer.as_ref().map_or_else(
+        || head.start_address().raw(),
+        |buffer| buffer.dma_addr().raw(),
+    );
     // Validate the entire contiguous extent before exposing its first PTE.
     // On refusal the old console window remains unchanged.
     let preflight = base
@@ -640,15 +679,26 @@ pub fn alloc_contiguous_scanout_with_format(
             encode_display_pte(format, last, pat_index)
         });
     if let Err(error) = preflight {
-        narf_memory::frame::free_pages(head, order);
+        if buffer.is_none() {
+            narf_memory::frame::free_pages(head, order);
+        }
         return Err(error);
+    }
+    // Before first publication the registry owns the mapped buffer forever:
+    // the console has no plane-off retirement protocol. CPU metadata below
+    // continues to describe head's physical backing, never this IOVA base.
+    if let Some(buffer) = &buffer {
+        crate::intel_gpu::dma::retain_console(gtt_mmadr.phys.raw(), buffer.clone())
+            .map_err(|_| GttError::OutOfMemory)?;
     }
     for i in 0..pages {
         let phys = base + i * GTT_PAGE_SIZE;
         let pte = match encode_display_pte(format, phys, pat_index) {
             Ok(p) => p,
             Err(e) => {
-                narf_memory::frame::free_pages(head, order);
+                if buffer.is_none() {
+                    narf_memory::frame::free_pages(head, order);
+                }
                 return Err(e);
             }
         };

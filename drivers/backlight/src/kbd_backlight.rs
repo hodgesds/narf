@@ -334,7 +334,7 @@ pub fn init() {
                 let status = val.as_integer();
                 if status & 0x200 != 0 {
                     let kbd_dev =
-                        KbdBacklightDevice::new_acpi(KbdBlVendor::Lenovo, dev.path.clone());
+                        KbdBacklightDevice::new_acpi(KbdBlVendor::Lenovo, dev.path.to_string());
                     install(kbd_dev);
                     let _ = writeln!(
                         narf_console::Writer,

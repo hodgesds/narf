@@ -7,6 +7,7 @@
 //! Lookup and directory enumeration consult the same provider snapshots.
 //! Driver callbacks always run after releasing the registry lock.
 use super::*;
+use narf_lib::tcb_arena::TcbVec;
 
 pub type DeviceLookup = fn(&str) -> Option<Arc<dyn FileOps>>;
 pub type DeviceEnumeration = fn() -> Vec<(String, FileType)>;
@@ -19,7 +20,7 @@ pub struct DeviceProvider {
     pub enumerate: DeviceEnumeration,
 }
 
-static PROVIDERS: IrqSafeSpinLock<Vec<DeviceProvider>> = IrqSafeSpinLock::new(Vec::new());
+static PROVIDERS: IrqSafeSpinLock<TcbVec<DeviceProvider>> = IrqSafeSpinLock::new(TcbVec::new());
 
 pub fn register_provider(provider: DeviceProvider) {
     let mut providers = PROVIDERS.lock();

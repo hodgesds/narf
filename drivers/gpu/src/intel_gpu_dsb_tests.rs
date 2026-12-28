@@ -23,7 +23,7 @@ fn smoke_dsb_ggtt_ledger_exclusive_fixed_idempotent_and_per_bar() -> TestResult 
     let q = MockPlatform::new();
     let a = Ledger::for_bar(p.ggtt_key().unwrap(), 0x1000000).unwrap();
     let again = Ledger::for_bar(p.ggtt_key().unwrap(), 0x1000000).unwrap();
-    assert!(Arc::ptr_eq(&a, &again));
+    assert!(narf_lib::tcb_arena::TcbArc::ptr_eq(&a, &again));
     for _ in 0..2 {
         assert!(a.allows(Kind::Console(0), 16 * 1024 * 1024, 32 * 1024 * 1024));
         assert!(a.allows(Kind::Console(3), 112 * 1024 * 1024, 32 * 1024 * 1024));

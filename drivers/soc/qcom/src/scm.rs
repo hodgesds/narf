@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Qualcomm Secure Channel Manager (SCM) over the SMC calling convention.
 //!
@@ -196,7 +197,7 @@ pub trait ScmBuffer {
 
 impl ScmBuffer for narf_io::DmaBuffer {
     fn phys(&self) -> u64 {
-        self.dma_addr().raw()
+        self.phys_addr().raw()
     }
     fn as_mut_slice(&mut self) -> &mut [u8] {
         narf_io::DmaBuffer::as_mut_slice(self)
@@ -219,7 +220,7 @@ impl ScmAlloc for CoherentAlloc {
         if len == 0 {
             return None;
         }
-        narf_io::alloc_coherent_masked(len, narf_lib::id::DomainId::DRIVER_0, 0xffff_ffff).ok()
+        narf_io::alloc_staging_masked(len, narf_lib::id::DomainId::DRIVER_0, 0xffff_ffff).ok()
     }
 }
 

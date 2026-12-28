@@ -982,10 +982,10 @@ pub fn set_plane_format(crtc: u8, format: otg::SurfaceFormat) {
         slot.store(index as u8, core::sync::atomic::Ordering::Relaxed);
     }
 }
-static OUTPUT_COLOR: [narf_lib::sync::IrqSafeSpinLock<(
+static OUTPUT_COLOR: [narf_lib::sync::SharedRegistryLock<(
     u32,
     Option<crate::amdgpu_hdr::HdrOutputMetadata>,
-)>; 4] = [const { narf_lib::sync::IrqSafeSpinLock::new((0, None)) }; 4];
+)>; 4] = [const { narf_lib::sync::SharedRegistryLock::new((0, None)) }; 4];
 /// Light CRTC `crtc` with DRM's Colorspace `colorspace` and HDR metadata
 /// `hdr` (its connector's) from its next lighting on.
 pub fn set_output_color(
@@ -1003,8 +1003,8 @@ pub fn output_color(crtc: u8) -> (u32, Option<crate::amdgpu_hdr::HdrOutputMetada
         .get(usize::from(crtc))
         .map_or((0, None), |slot| *slot.lock())
 }
-static PLANE_SETUPS: [narf_lib::sync::IrqSafeSpinLock<PlaneSetup>; 4] =
-    [const { narf_lib::sync::IrqSafeSpinLock::new(PlaneSetup::NONE) }; 4];
+static PLANE_SETUPS: [narf_lib::sync::SharedRegistryLock<PlaneSetup>; 4] =
+    [const { narf_lib::sync::SharedRegistryLock::new(PlaneSetup::NONE) }; 4];
 /// Light CRTC `crtc` with DRM's planes `setup` from its next lighting on.
 pub fn set_plane_setup(crtc: u8, setup: PlaneSetup) {
     if let Some(slot) = PLANE_SETUPS.get(usize::from(crtc)) {
@@ -1017,8 +1017,8 @@ pub fn plane_setup(crtc: u8) -> PlaneSetup {
         .get(usize::from(crtc))
         .map_or(PlaneSetup::NONE, |slot| *slot.lock())
 }
-type CrtcColor = narf_lib::sync::IrqSafeSpinLock<Option<alloc::sync::Arc<otg::ColorProgram>>>;
-static CRTC_COLORS: [CrtcColor; 4] = [const { narf_lib::sync::IrqSafeSpinLock::new(None) }; 4];
+type CrtcColor = narf_lib::sync::SharedRegistryLock<Option<alloc::sync::Arc<otg::ColorProgram>>>;
+static CRTC_COLORS: [CrtcColor; 4] = [const { narf_lib::sync::SharedRegistryLock::new(None) }; 4];
 /// Light CRTC `crtc` with DRM's CRTC color `program` (its CTM and
 /// GAMMA_LUT; None: bypass), on whichever head pipe its stream acquires.
 pub fn set_crtc_color(crtc: u8, program: Option<alloc::sync::Arc<otg::ColorProgram>>) {
@@ -1062,7 +1062,7 @@ impl Modeset {
     }
     /// Built in place on the heap: a `ModesetData` built first and then
     /// moved in passes 7.5 KiB through the caller's frame.
-    #[inline(always)]
+    #[inline(never)]
     pub fn new_with(data: impl FnOnce() -> ModesetData) -> Self {
         let mut m = alloc::sync::Arc::<ModesetData>::new_uninit();
         alloc::sync::Arc::get_mut(&mut m)
@@ -1227,8 +1227,8 @@ type PinnedSearch = (
     u8,
     bool,
 );
-static PINNED_SEARCH: narf_lib::sync::IrqSafeSpinLock<Option<PinnedSearch>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static PINNED_SEARCH: narf_lib::sync::SharedRegistryLock<Option<PinnedSearch>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 
 /// A selected sink's whole scanned EDID (extensions included).
 fn edid_of(ports: &[display::Port], paths: &[inventory::Path], s: &Selection) -> Vec<u8> {
@@ -4383,7 +4383,11 @@ impl ColdBoot {
                         narf_time::SleepUntil::new(narf_time::Deadline::after_ms(ms).as_instant())
                             .await;
                     }
-                    match self.train_display_uhbr_link(port, settings, hpo_link).await {
+                    match crate::out_of_line::boxed!(
+                        self.train_display_uhbr_link(port, settings, hpo_link)
+                    )
+                    .await
+                    {
                         Ok(_) => {
                             (selection.lanes, selection.rate) = (lanes, link);
                             trained = true;
@@ -4397,7 +4401,8 @@ impl ColdBoot {
                             }) =>
                         {
                             refused = e.into();
-                            self.stop_display_uhbr_link(port, false).await?;
+                            crate::out_of_line::boxed!(self.stop_display_uhbr_link(port, false))
+                                .await?;
                         }
                         Err(e) => return Err(e.into()),
                     }
@@ -4408,16 +4413,20 @@ impl ColdBoot {
             }
             self.teardowns
                 .checkpoint_activation(pipe, super::TeardownStep::Link);
-            let video = self
-                .start_display_uhbr_video(port, hpo_stream, pipe, selection.uhbr_sdp())
-                .await?;
+            let video = crate::out_of_line::boxed!(self.start_display_uhbr_video(
+                port,
+                hpo_stream,
+                pipe,
+                selection.uhbr_sdp()
+            ))
+            .await?;
             self.teardowns
                 .checkpoint_activation(pipe, super::TeardownStep::Video);
             // As for 8b/10b SST: enable_stream_features after the stream runs.
             let _ = self
                 .set_display_dp_ignore_msa(port, selection.vrr_supported())
                 .await;
-            let scanout = self.start_display_scanout(pipe).await?;
+            let scanout = crate::out_of_line::boxed!(self.start_display_scanout(pipe)).await?;
             self.teardowns
                 .checkpoint_activation(pipe, super::TeardownStep::Scanout);
             selection.audio = selection.audio.and_then(|info| {
@@ -4429,7 +4438,7 @@ impl ColdBoot {
                     selection.dsc.as_ref(),
                 )
             });
-            self.start_stream_audio(&mut selection, false, encoders)
+            crate::out_of_line::boxed!(self.start_stream_audio(&mut selection, false, encoders))
                 .await?;
             Ok((selection, scanout))
         }

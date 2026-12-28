@@ -4,7 +4,8 @@
 // Derived work from Linux: https://github.com/torvalds/linux/blob/v6.8/drivers/net/ethernet/intel/e100.c
 // Derived work from Linux: https://github.com/torvalds/linux/blob/v6.8/drivers/net/mii.c
 // Modified 2026-12-22: rewritten in Rust over NARF's network interfaces.
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! The network interface over an [`E100`]: probe, the pumps, and what
 //! `ethtool` asks for.
@@ -106,7 +107,7 @@ impl Port {
     fn deliver(&self, frame: &mut [u8]) {
         // The copy comes first: the stack may rewrite the frame.
         if self.mirror.load(Ordering::Acquire) {
-            if let Ok(buf) = narf_io::alloc_coherent(frame.len(), DomainId::DRIVER_0) {
+            if let Ok(buf) = narf_io::alloc_staging(frame.len(), DomainId::DRIVER_0) {
                 let mut copy = Frame::new(buf, frame.len() as u32);
                 copy.payload_mut().copy_from_slice(frame);
                 let _ = self.rx_producer.lock().try_send(copy);

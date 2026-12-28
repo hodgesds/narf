@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! PCIe boot transport: owned DMA32 rings, CE7 diagnostics, target setup
 //! and real CE0/CE1 BMI exchanges. No WLAN interface is claimed here.
@@ -110,21 +112,39 @@ struct Resources<B = DmaBuffer> {
     codeswap: Option<B>,
 }
 
-fn allocate(bytes: usize) -> Result<DmaBuffer, BmiError> {
-    crate::ath10k::platform::dma::alloc_coherent_masked(bytes, DomainId::DRIVER_0, u32::MAX as u64)
+fn allocate(
+    dma: &crate::ath10k::platform::dma::DmaDevice,
+    bytes: usize,
+) -> Result<DmaBuffer, BmiError> {
+    dma.alloc_coherent_masked(bytes, DomainId::DRIVER_0, u32::MAX as u64)
         .map_err(|_| BmiError::NoMemory)
 }
 
 impl Resources<DmaBuffer> {
-    fn allocate(hardware: HwRev) -> Result<Self, BmiError> {
+    fn allocate(
+        dma: &crate::ath10k::platform::dma::DmaDevice,
+        hardware: HwRev,
+    ) -> Result<Self, BmiError> {
         Ok(Self {
-            tx: Ring::new(allocate(16 * 8)?, hardware, 0, 16, Direction::Source)?,
-            rx: Ring::new(allocate(512 * 8)?, hardware, 1, 512, Direction::Destination)?,
-            diag_tx: Ring::new(allocate(2 * 8)?, hardware, 7, 2, Direction::Source)?,
-            diag_rx: Ring::new(allocate(2 * 8)?, hardware, 7, 2, Direction::Destination)?,
-            request: allocate(256)?,
-            response: allocate(2048)?,
-            diag: allocate(2048)?,
+            tx: Ring::new(allocate(dma, 16 * 8)?, hardware, 0, 16, Direction::Source)?,
+            rx: Ring::new(
+                allocate(dma, 512 * 8)?,
+                hardware,
+                1,
+                512,
+                Direction::Destination,
+            )?,
+            diag_tx: Ring::new(allocate(dma, 2 * 8)?, hardware, 7, 2, Direction::Source)?,
+            diag_rx: Ring::new(
+                allocate(dma, 2 * 8)?,
+                hardware,
+                7,
+                2,
+                Direction::Destination,
+            )?,
+            request: allocate(dma, 256)?,
+            response: allocate(dma, 2048)?,
+            diag: allocate(dma, 2048)?,
             codeswap: None,
         })
     }
@@ -132,6 +152,7 @@ impl Resources<DmaBuffer> {
 
 #[derive(Debug)]
 pub(super) struct PciBoot {
+    dma: crate::ath10k::platform::dma::DmaDevice,
     mmio: Mmio,
     hardware: HwRev,
     registers: Registers,
@@ -221,8 +242,11 @@ impl PciBoot {
         if command & crate::ath10k::platform::pci::cmd::BUS_MASTER != 0 {
             return Err(BmiError::Pci);
         }
-        let resources = Resources::allocate(hardware)?;
+        let dma =
+            crate::ath10k::platform::dma::for_device(&device).map_err(|_| BmiError::NoMemory)?;
+        let resources = Resources::allocate(&dma, hardware)?;
         Ok(Self {
+            dma,
             mmio: Mmio {
                 cap,
                 io: RawMmio(mmio),
@@ -559,7 +583,7 @@ impl Transport for PciBoot {
             return Err(BmiError::BadResponse);
         }
         let layout = super::swap::Layout::parse(bytes)?;
-        let mut memory = allocate(layout.size)?;
+        let mut memory = allocate(&self.dma, layout.size)?;
         let info = layout.fill(bytes, &mut memory)?;
         // This allocation becomes part of the same fail-safe teardown owner
         // as every CE buffer before its address enters target memory.

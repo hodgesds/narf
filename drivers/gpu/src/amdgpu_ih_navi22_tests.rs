@@ -140,7 +140,7 @@ fn fixture() -> (Pool, Arc<Shared<Fake>>, Handle) {
     };
     let shared = Arc::new(Shared {
         hub: Hub::new(),
-        engine: Mutex::new(engine),
+        engine: SharedMutex::new(engine),
     });
     let handle = Handle(shared.clone());
     (pool, shared, handle)

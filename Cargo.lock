@@ -1366,6 +1366,7 @@ dependencies = [
  "narf-drivers-audio-core",
  "narf-drivers-sound",
  "narf-interrupts",
+ "narf-io",
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
@@ -2396,6 +2397,7 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
+ "narf-module-rt",
  "narf-net",
  "narf-power",
  "narf-scheduler",
@@ -4249,6 +4251,7 @@ dependencies = [
  "narf-init",
  "narf-input",
  "narf-interrupts",
+ "narf-io",
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
@@ -4619,6 +4622,7 @@ dependencies = [
  "narf-console",
  "narf-kernel-test",
  "narf-lib",
+ "narf-memory",
 ]
 
 [[package]]

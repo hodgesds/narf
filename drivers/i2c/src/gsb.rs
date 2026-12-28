@@ -55,7 +55,7 @@ pub fn dispatch(region_path: &str, byte_offset: u64, op: GsbOp) -> u64 {
             ..
         } = it
         {
-            bus_path = Some(resource_source);
+            bus_path = Some(resource_source.to_string());
             slave = Some((slave_address & 0x7f) as u8);
             break;
         }

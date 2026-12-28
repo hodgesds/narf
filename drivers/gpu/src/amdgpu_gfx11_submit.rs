@@ -989,7 +989,7 @@ const RESET: u8 = 1 << RING_IDS;
 
 /// The rings of a submitter, empty and closed to new jobs for a system suspend
 /// ([`hold_for_suspend`]). Dropping it lets the queued jobs run.
-pub(crate) struct Held(Arc<Navi31Submitter>);
+pub(crate) struct Held(narf_lib::tcb_arena::TcbArc<Navi31Submitter>);
 impl Held {
     /// No GPU reset has begun since, so the rings are still these.
     pub(crate) fn intact(&self) -> bool {
@@ -1015,7 +1015,10 @@ pub(crate) async fn hold_for_suspend(timeout_ms: u64) -> Result<Option<Held>, Fs
     if ended && !engine.resetting() {
         return Ok(None);
     }
-    engine.hold(timeout_ms).await.map(Some).ok_or(FsError::Busy)
+    Navi31Submitter::hold(&engine, timeout_ms)
+        .await
+        .map(Some)
+        .ok_or(FsError::Busy)
 }
 
 /// The oldest job the hang watcher saw on each ring, and since when.
@@ -1037,12 +1040,12 @@ enum Verdict {
     Reset,
 }
 
-static CURRENT: IrqSafeSpinLock<Option<alloc::sync::Weak<Navi31Submitter>>> =
+static CURRENT: IrqSafeSpinLock<Option<narf_lib::tcb_arena::TcbWeak<Navi31Submitter>>> =
     IrqSafeSpinLock::new(None);
 
 /// The current submitter, if one is registered and alive.
-fn current() -> Option<Arc<Navi31Submitter>> {
-    CURRENT.lock().as_ref().and_then(alloc::sync::Weak::upgrade)
+fn current() -> Option<narf_lib::tcb_arena::TcbArc<Navi31Submitter>> {
+    CURRENT.lock().as_ref().and_then(|weak| weak.upgrade())
 }
 
 /// Abandon every outstanding job with `error` (device loss / watchdog).
@@ -1082,7 +1085,11 @@ impl Navi31Submitter {
     /// Build the submitter over `backend`'s rings. Does not register it:
     /// [`register`](Self::register) does that, after the platform lane
     /// has installed the preamble and proven the rings.
-    pub fn new(card: u32, config: SubmitterConfig, backend: Arc<dyn RingBackend>) -> Arc<Self> {
+    pub fn new(
+        card: u32,
+        config: SubmitterConfig,
+        backend: Arc<dyn RingBackend>,
+    ) -> narf_lib::tcb_arena::TcbArc<Self> {
         Self::new_epoch(card, config, backend, 0)
     }
 
@@ -1095,12 +1102,12 @@ impl Navi31Submitter {
         config: SubmitterConfig,
         backend: Arc<dyn RingBackend>,
         epoch: u64,
-    ) -> Arc<Self> {
+    ) -> narf_lib::tcb_arena::TcbArc<Self> {
         let mut rings = [RingState::new(), RingState::new()];
         for state in &mut rings {
             state.configure_gds(config.gc);
         }
-        Arc::new(Self {
+        narf_lib::tcb_arena::TcbArc::new(Self {
             card,
             die: config.die,
             layout: config.layout,
@@ -1135,17 +1142,20 @@ impl Navi31Submitter {
         card: u32,
         config: SubmitterConfig,
         backend: Arc<dyn RingBackend>,
-    ) -> Arc<Self> {
+    ) -> narf_lib::tcb_arena::TcbArc<Self> {
         let submitter = Self::new(card, config, backend);
-        *CURRENT.lock() = Some(Arc::downgrade(&submitter));
-        crate::amdgpu_cs::register_submitter(card, submitter.clone());
+        *CURRENT.lock() = Some(narf_lib::tcb_arena::TcbArc::downgrade(&submitter));
+        crate::amdgpu_cs::register_submitter_arena(card, submitter.clone());
         submitter
     }
 
     /// Bind a unique, still-unpublished engine to its final DRM index.
-    /// Current/registry weak or strong references make Arc::get_mut fail.
-    pub(crate) fn bind_card(this: &mut Arc<Self>, card: u32) -> Result<(), Error> {
-        let engine = Arc::get_mut(this).ok_or(Error::Busy)?;
+    /// Current/registry weak or strong references make get_mut fail.
+    pub(crate) fn bind_card(
+        this: &mut narf_lib::tcb_arena::TcbArc<Self>,
+        card: u32,
+    ) -> Result<(), Error> {
+        let engine = narf_lib::tcb_arena::TcbArc::get_mut(this).ok_or(Error::Busy)?;
         if engine.rings.iter().any(|r| r.lock().seq != 0) {
             return Err(Error::Busy);
         }
@@ -1154,16 +1164,16 @@ impl Navi31Submitter {
     }
     /// Publish an already prepared and preamble-proven submitter. Native
     /// platforms call this only after their independent execution probes.
-    pub(crate) fn publish(self: &Arc<Self>) -> Result<(), Error> {
-        if !self.preamble_installed() {
+    pub(crate) fn publish(this: &narf_lib::tcb_arena::TcbArc<Self>) -> Result<(), Error> {
+        if !this.preamble_installed() {
             return Err(Error::Invalid);
         }
-        self.sample(|ring| self.backend.completed(ring))
+        this.sample(|ring| this.backend.completed(ring))
             .ok_or(Error::NoDevice)?;
-        self.sample(|ring| self.backend.vm_completed(ring))
+        this.sample(|ring| this.backend.vm_completed(ring))
             .ok_or(Error::NoDevice)?;
-        *CURRENT.lock() = Some(Arc::downgrade(self));
-        crate::amdgpu_cs::register_submitter(self.card, self.clone());
+        *CURRENT.lock() = Some(narf_lib::tcb_arena::TcbArc::downgrade(this));
+        crate::amdgpu_cs::register_submitter_arena(this.card, this.clone());
         Ok(())
     }
 
@@ -1215,7 +1225,13 @@ impl Navi31Submitter {
         }
         match send_workload_mask(GFX_ACTIVE_MASK).await {
             Ok(()) => {
-                narf_scheduler::spawn(workload_idle_watch(self.epoch));
+                // DRIVER_2: the idle watch only sleeps, reads this
+                // submitter's workload scalars and sends the SMU
+                // workload mask; client queues stay with serve_queue.
+                narf_scheduler::spawn_in_domain(
+                    workload_idle_watch(self.epoch),
+                    narf_lib::id::DomainId::DRIVER_2,
+                );
             }
             Err(error) => {
                 use core::fmt::Write;
@@ -1259,20 +1275,20 @@ impl Navi31Submitter {
     /// `amdgpu_fence_wait_empty`). Queued jobs are not waited for: none is
     /// written to a ring before the [`Held`] is dropped. A job that hangs is
     /// the hang watcher's, which goes on until the rings are empty.
-    async fn hold(self: &Arc<Self>, timeout_ms: u64) -> Option<Held> {
-        self.hold.store(DRAINING, Ordering::Release);
-        let held = Held(self.clone());
+    async fn hold(this: &narf_lib::tcb_arena::TcbArc<Self>, timeout_ms: u64) -> Option<Held> {
+        this.hold.store(DRAINING, Ordering::Release);
+        let held = Held(this.clone());
         let deadline = narf_time::Deadline::after_ms(timeout_ms);
         loop {
             let observed = crate::amdgpu_fence_navi22::change_sequence();
             {
                 // No job is being written and no queue reset with both.
-                let _gfx = self.admission[0].enter().await;
-                let _compute = self.admission[1].enter().await;
-                self.progress()?;
-                let jobs = self.jobs.lock();
+                let _gfx = this.admission[0].enter().await;
+                let _compute = this.admission[1].enter().await;
+                this.progress()?;
+                let jobs = this.jobs.lock();
                 if (0..RING_IDS).all(|id| jobs.oldest(id).is_none()) {
-                    self.hold.store(HELD, Ordering::Release);
+                    this.hold.store(HELD, Ordering::Release);
                     return Some(held);
                 }
             }
@@ -1339,8 +1355,8 @@ impl Navi31Submitter {
     /// One bounded hang watcher for a published native queue lifetime.
     /// It observes normal writebacks first; a timeout wakes clients with
     /// errors but never supplies a physical-retirement receipt.
-    pub(crate) fn start_watchdog(self: &Arc<Self>) {
-        let weak = Arc::downgrade(self);
+    pub(crate) fn start_watchdog(this: &narf_lib::tcb_arena::TcbArc<Self>) {
+        let weak = narf_lib::tcb_arena::TcbArc::downgrade(this);
         narf_scheduler::spawn(async move {
             use core::fmt::Write as _;
             let mut watched = [None; RING_IDS];
@@ -1398,7 +1414,7 @@ impl Navi31Submitter {
                 engine.backend.withdraw();
                 crate::amdgpu_fence_navi22::notify_all();
                 if engine.die == Gfx11Die::Phoenix {
-                    engine.recover().await;
+                    Navi31Submitter::recover(&engine).await;
                 }
                 return;
             }
@@ -1516,7 +1532,7 @@ impl Navi31Submitter {
     /// Navi22 and Raphael have: each reset keeps the memory of the owner it
     /// replaces. Without a reset the queues stay withdrawn. The display uses
     /// none of them and goes on.
-    async fn recover(self: &Arc<Self>) {
+    async fn recover(this: &narf_lib::tcb_arena::TcbArc<Self>) {
         use crate::amdgpu_navi22_tdr::{claim_automatic_recovery, MAX_AUTOMATIC_RECOVERIES};
         use core::fmt::Write as _;
         if !crate::amdgpu_platform::gpu_recovery_enabled() {
@@ -1542,8 +1558,8 @@ impl Navi31Submitter {
                 }
             }
         }
-        if current().is_some_and(|engine| Arc::ptr_eq(&engine, self)) {
-            Self::unregister(self.card);
+        if current().is_some_and(|engine| narf_lib::tcb_arena::TcbArc::ptr_eq(&engine, this)) {
+            Self::unregister(this.card);
         }
     }
 
@@ -1772,35 +1788,35 @@ impl Navi31Submitter {
         Ok(seq)
     }
     /// Emit eligible entity heads and record their hardware fences.
-    async fn drain(self: Arc<Self>, id: usize) {
+    async fn drain(this: narf_lib::tcb_arena::TcbArc<Self>, id: usize) {
         loop {
-            let Some((guard, ready)) = self.queues[id].next(self.card).await else {
+            let Some((guard, ready)) = this.queues[id].next(this.card).await else {
                 return;
             };
             let job = guard.job();
             if job.health.lost_vram() {
                 job.health.mark_canceled();
                 let ticket = job.ticket;
-                self.jobs.lock().fail_queued(ticket, FsError::Canceled);
+                this.jobs.lock().fail_queued(ticket, FsError::Canceled);
                 guard.disarm();
                 continue;
             }
-            let error = self.jobs.lock().submission_error(&job.health);
+            let error = this.jobs.lock().submission_error(&job.health);
             if let Some(error) = error {
                 let ticket = job.ticket;
-                self.jobs.lock().fail_queued(ticket, error);
+                this.jobs.lock().fail_queued(ticket, error);
                 guard.disarm();
                 continue;
             }
             if let Err(error) = ready {
                 let ticket = job.ticket;
-                self.jobs.lock().fail_queued(ticket, error);
+                this.jobs.lock().fail_queued(ticket, error);
                 guard.disarm();
                 continue;
             }
-            if let Err(error) = self.emit(job, id).await {
+            if let Err(error) = this.emit(job, id).await {
                 let ticket = job.ticket;
-                self.jobs.lock().fail_queued(ticket, error);
+                this.jobs.lock().fail_queued(ticket, error);
             }
             guard.disarm();
         }
@@ -2112,7 +2128,7 @@ impl crate::amdgpu_cs::Submitter for Navi31Submitter {
         &'a self,
         vm: &'a VmState,
         submission: &'a crate::amdgpu_cs::Submission,
-        health: &'a Arc<Health>,
+        health: &'a narf_lib::tcb_arena::TcbArc<Health>,
         deps: &'a [Arc<dyn narf_filesystem::DrmFence>],
     ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
         Box::pin(async move {
@@ -2158,7 +2174,7 @@ impl crate::amdgpu_cs::Submitter for Navi31Submitter {
                 narf_scheduler::spawn(crate::amdgpu_cs::serve_queue(
                     this,
                     move |s| &s.queues[id],
-                    move |s| s.drain(id),
+                    move |s| Navi31Submitter::drain(s, id),
                 ));
             }
             // Wake the platform service loop (and any fence waiter) now

@@ -776,7 +776,10 @@ fn smoke_uevent_e2e_multiple_subsystems() -> TestResult {
         }
 
         // Collect distinct subsystems.
-        let mut subsystems: Vec<String> = evs.iter().map(|e| e.subsystem.clone()).collect();
+        let mut subsystems: Vec<String> = evs
+            .iter()
+            .map(|e| String::from(e.subsystem.as_str()))
+            .collect();
         subsystems.dedup();
 
         let has_block = evs.iter().any(|e| e.subsystem == "block");
@@ -1271,10 +1274,15 @@ kernel_test_in!("uevent_e2e", smoke_uevent_synth_uuid_round_trip);
 fn smoke_uevent_one_record_per_variable() -> TestResult {
     let env = uevent::UeventEnv {
         action: UeventAction::Add,
-        devpath: "/devices/virtual/one\0TWO=2".to_string(),
-        subsystem: "net".to_string(),
+        devpath: crate::tcb_map::ArenaString::copy_from_str("/devices/virtual/one\0TWO=2"),
+        subsystem: crate::tcb_map::ArenaString::copy_from_str("net"),
         seqnum: 7,
-        extras: alloc::vec![("INTERFACE".to_string(), "one\0TWO=2".to_string())],
+        extras: [(
+            crate::tcb_map::ArenaString::copy_from_str("INTERFACE"),
+            crate::tcb_map::ArenaString::copy_from_str("one\0TWO=2"),
+        )]
+        .into_iter()
+        .collect(),
         net_ns: Some(0),
     };
     let expect: &[u8] = b"add@/devices/virtual/one\0ACTION=add\0DEVPATH=/devices/virtual/one\0\

@@ -229,6 +229,10 @@ fn kswapd_resize_hook() {
     feature = "idt-selftest"
 )))]
 fn kswapd_reclaim_chunk(node: usize, worker: usize, workers: usize, chunk: usize) -> usize {
+    // Memalloc scope for the synchronous chunk only (never across the
+    // park/yield awaits): kswapd's own allocations may draw the reserve
+    // and must not request reclaim/OOM, wake kswapd, or compact.
+    let _scope = narf_memory::context::MemallocScope::reclaim();
     // Split the chunk between anonymous (swap) and file-cache reclaim
     // per `vm.swappiness`; both arms carry this node's ReclaimCtx
     // (slice B) and run over this worker's hash partition (slice D).
@@ -612,7 +616,12 @@ async fn kswapd_kthread(node: usize) {
         let mut requests = narf_memory::memcg::take_requests(node);
         let mut total_freed = 0usize;
         loop {
-            let step = requests.step();
+            // One synchronous memcg step under the memalloc scope; the
+            // awaits below run outside it.
+            let step = {
+                let _scope = narf_memory::context::MemallocScope::reclaim();
+                requests.step()
+            };
             // The node's own shortage does not wait for them.
             if step != MemcgStep::Done && narf_memory::reclaim::under_low_watermark_node(node) {
                 let goal = narf_memory::reclaim::reclaim_goal_node(node).clamp(64, 1024);
@@ -1840,13 +1849,16 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             unsafe {
                 let cr4 = narf_arch::x86_64::cr::read_cr4();
                 narf_arch::x86_64::cr::write_cr4(cr4 | narf_arch::x86_64::cr::CR4_PKS);
-                narf_arch::x86_64::msr::wrmsr(narf_arch::x86_64::msr::IA32_PKRS, 0);
+                narf_arch::x86_64::msr::wrmsr(
+                    narf_arch::x86_64::msr::IA32_PKRS,
+                    narf_arch::x86_64::pks::pkrs_for_neutral_frame(),
+                );
             }
             narf_arch::x86_64::pks::mark_active();
             narf_arch::set_effective_backend(narf_arch::DomainBackend::Pks);
             let _ = writeln!(
                 console::Writer,
-                "  domain enforcer: pks (CR4.PKS=1, IA32_PKRS=0 / all-allow)"
+                "  domain enforcer: pks (CR4.PKS=1, IA32_PKRS=neutral FRAME+TCB)"
             );
         }
         // PCID enforcer setup (the !PKS fallback) is DEFERRED to
@@ -2156,6 +2168,13 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
         unsafe {
             aarch64::init_traps();
         }
+        // Dynamic TCB arena (cap-table slots, registries): no
+        // spare MTE tag exists for the TCB, so arena pages stay
+        // untagged Normal memory — reachable like FRAME, never
+        // tagged to a registering domain. Provider allocation
+        // fails over to the flagged global fallback until the
+        // frame allocator is up.
+        narf_memory::tcb_arena::install(false);
         let _ = writeln!(
             console::Writer,
             "  vbar_el1: loaded — 16 EL1 vectors routed"
@@ -2288,10 +2307,10 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             (DomainId::CAPS, "CAPS"),
             (DomainId::MEMORY_MGR, "MEMORY_MGR"),
             (DomainId::SCHED, "SCHED"),
-            (DomainId::IPC, "IPC"),
+            (DomainId::HOST, "HOST"),
             (DomainId::TRACER, "TRACER"),
             (DomainId::KEYS, "KEYS"),
-            (DomainId::OBSERVE, "OBSERVE"),
+            (DomainId::ACPI, "ACPI"),
             (DomainId::USERSPACE_K, "USERSPACE_K"),
             (DomainId::DRIVER_0, "DRIVER_0"),
             (DomainId::DRIVER_1, "DRIVER_1"),
@@ -2702,6 +2721,12 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             // queues exist — `spawn` here, before `scheduler::init`, would panic.
             narf_memory::reclaim::set_kswapd_wake_hook(kswapd_wake);
             narf_memory::reclaim::set_limit_wait_hook(reclaim_wait::wait_at_limit);
+            // Frees that cross a node back above its high watermark
+            // wake its allocation waiters through deferred work.
+            narf_lib::deferred_wake::set_work(
+                narf_lib::deferred_wake::Work::AllocWaiters,
+                reclaim_wait::wake_waiters_above_high,
+            );
 
             // The image's placement is NOT printed here.
             //
@@ -2958,6 +2983,12 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 crate::x86_64::percpu::guard_irq_stack();
                 crate::x86_64::gdt::guard_ist_stacks();
                 crate::x86_64::gdt::guard_rsp0_stack();
+                // Tag the IDT/GDT/TSS pages FRAME_TCB (#4011 S5)
+                // now that the kernel root + direct map are live
+                // for the alias walk; the guarded stacks above are
+                // already TCB-keyed. No-op with
+                // `frame_confinement=off`.
+                crate::x86_64::tcb::tag_bsp_trap_tables();
 
                 // Pre-populate the vmalloc window's kernel PML4 slot in the
                 // live kernel root, BEFORE the per-domain PML4 clones and any
@@ -3721,9 +3752,11 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                             .expect("creator-gated mint (#1538)")
                     })
                     .collect();
-                narf_userspace::handlers::install_user_scheduling_authority(alloc::sync::Arc::new(
-                    narf_scheduler::UserSchedulingAuthority::new(rt_budgets),
-                ));
+                narf_userspace::handlers::install_user_scheduling_authority(
+                    narf_lib::tcb_arena::TcbArc::new(narf_scheduler::UserSchedulingAuthority::new(
+                        rt_budgets,
+                    )),
+                );
 
                 // AP bring-up via INIT-SIPI-SIPI. Trampoline lands at
                 // phys 0x8000; APs enter `_ap_start_rust` after the
@@ -4325,9 +4358,11 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                             .expect("creator-gated mint (#1538)")
                     })
                     .collect();
-                narf_userspace::handlers::install_user_scheduling_authority(alloc::sync::Arc::new(
-                    narf_scheduler::UserSchedulingAuthority::new(rt_budgets),
-                ));
+                narf_userspace::handlers::install_user_scheduling_authority(
+                    narf_lib::tcb_arena::TcbArc::new(narf_scheduler::UserSchedulingAuthority::new(
+                        rt_budgets,
+                    )),
+                );
 
                 // AP bring-up via PSCI CPU_ON. Each AP runs through
                 // smp_entry.S → _ap_start_rust which marks itself
@@ -4456,6 +4491,21 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             // ABI hash from the surface. Until this runs KSYMTAB is empty,
             // so a module can be relocated but cannot call anything.
             narf_modules::register_initcalls();
+            // Opt-in PKS hardware verification (`pks_verify` boot
+            // flag, docs/PKS_VERIFICATION.md). Diagnostics, so
+            // default-off: a boot without the flag executes none of
+            // it. Placed here because every precondition holds by
+            // now — APs online (their CR4 cache is one of the
+            // checks), IDT live, domain heap mappable — and no
+            // initcall has run yet, so no driver state can be
+            // disturbed by the deliberate faults. On silicon
+            // without PKS the verdict line is SKIP, never PASS.
+            #[cfg(target_arch = "x86_64")]
+            if narf_boot::args().has_flag("pks_verify_perf") {
+                let _ = narf_modules::pks_verify::run_with_perf();
+            } else if narf_boot::args().has_flag("pks_verify") {
+                let _ = narf_modules::pks_verify::run();
+            }
             // Stack-protector runtime pair for loadable modules:
             // every .ko is built with -Z stack-protector=strong and
             // references these symbols; resolve them to the kernel's
@@ -6282,14 +6332,14 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 }
             }
             // IOMMU probe before any initcall probes a driver, so no device
-            // holds a physical DMA address yet and the `iommu.passthrough=0`
-            // opt-in can enter PerDomain (narf_io::iommu::init docs). Without
-            // the switch this only reads capabilities and selects Identity,
-            // exactly as the former post-stage call did. ACPI IVRS/DMAR were
-            // parsed above; an uncalibrated TSC only shortens the AMD-Vi
-            // completion timeout (cycles_to_ns is identity until calibration).
-            // Failure is non-fatal — alloc_coherent + the IommuContext::map
-            // fallback still hand out identity-equivalent addresses.
+            // holds a physical DMA address yet and translated-by-default
+            // can enter PerDomain (narf_io::iommu::init docs). ACPI
+            // IVRS/DMAR were parsed above; an uncalibrated TSC only
+            // shortens the AMD-Vi completion timeout (cycles_to_ns is
+            // identity until calibration). DMA entry is fail-closed:
+            // bring-up failure / no backend enters Blocked (no device
+            // may DMA) unless the operator opted into identity with
+            // `iommu=pt`; init logs that loudly and names the escape.
             // aarch64 SMMUv3 discovery (DT) must register before init.
             let _ = narf_bus::smmu_dt::discover();
             match narf_io::iommu::init() {
@@ -6307,9 +6357,11 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     );
                 }
                 Err(e) => {
+                    // Only reachable under the `iommu=pt` opt-in:
+                    // the default policy fails closed instead.
                     let _ = writeln!(
                         console::Writer,
-                        "  iommu: init skipped ({:?}) — drivers use identity-equivalence",
+                        "  iommu: init skipped ({:?}) — iommu=pt opt-in, drivers use identity-equivalence",
                         e
                     );
                 }

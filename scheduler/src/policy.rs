@@ -23,21 +23,21 @@
 //!   see `Priority::HIGH`).
 //!
 //! The `RunQueue` / `TaskHandle` / `TaskMeta` projections expose the
-//! per-CPU `VecDeque<TaskSlot>` to policy impls without leaking the
+//! per-CPU `ArenaDeque<TaskSlot>` to policy impls without leaking the
 //! private `TaskSlot` body. `RunQueue` itself is constructed in
 //! `lib.rs` (where `TaskSlot` is visible) and the projection methods
 //! are implemented here against the `pub(crate)` field.
 
-use alloc::boxed::Box;
-use alloc::collections::VecDeque;
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
+
+use crate::tcb::{ArenaDeque, ArenaDyn};
 use core::any::{Any, TypeId};
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use narf_lib::cpumask::CpuMask;
 
 use narf_capabilities::{Cap, CapError, CapKind, CapType, Grant};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::affinity::{Affinity, CpuId};
 use crate::budget::{BudgetAccount, BudgetEligibility, BudgetView, ResourceBudget};
@@ -489,7 +489,7 @@ pub struct CpuStateChange {
 }
 
 /// Read-only borrow of one CPU's ready queue, scoped to a single
-/// `pick_next` call. The interior `VecDeque<TaskSlot>` is private to
+/// `pick_next` call. The interior `ArenaDeque<TaskSlot>` is private to
 /// the scheduler crate — policies see only immutable metadata.
 ///
 /// A policy returns an opaque [`TaskHandle`]. The executor validates that the
@@ -497,7 +497,7 @@ pub struct CpuStateChange {
 /// can therefore never detach, drop, duplicate, or reorder a core-owned task
 /// slot.
 pub struct RunQueue<'a> {
-    pub(crate) inner: &'a VecDeque<crate::TaskSlot>,
+    pub(crate) inner: &'a ArenaDeque<crate::TaskSlot>,
     /// A runnable task of this CPU that is in no queue; see
     /// [`RunQueue::with_waiting`].
     pub(crate) waiting: Option<SchedRow>,
@@ -512,11 +512,11 @@ impl<'a> fmt::Debug for RunQueue<'a> {
 }
 
 impl<'a> RunQueue<'a> {
-    /// Wrap an immutable `VecDeque<TaskSlot>` borrow into a `RunQueue`
+    /// Wrap an immutable `ArenaDeque<TaskSlot>` borrow into a `RunQueue`
     /// projection. Crate-internal; callers go through
     /// `pick_next_for_cpu`.
     #[inline]
-    pub(crate) fn projected(q: &'a VecDeque<crate::TaskSlot>) -> Self {
+    pub(crate) fn projected(q: &'a ArenaDeque<crate::TaskSlot>) -> Self {
         Self {
             inner: q,
             waiting: None,
@@ -532,7 +532,7 @@ impl<'a> RunQueue<'a> {
     /// alone.
     #[inline]
     pub(crate) fn with_waiting(
-        q: &'a VecDeque<crate::TaskSlot>,
+        q: &'a ArenaDeque<crate::TaskSlot>,
         waiting: Option<SchedRow>,
     ) -> Self {
         Self { inner: q, waiting }
@@ -613,7 +613,7 @@ impl<'a> RunQueue<'a> {
 /// **Hot-path constraint**: `pick_next` is called once per dispatched
 /// task with the per-CPU queue lock held. Impls must not allocate,
 /// must not re-enter the scheduler, and must not touch any
-/// `IrqSafeSpinLock` that an IRQ handler could be waiting on. The
+/// `SharedRegistryLock` that an IRQ handler could be waiting on. The
 /// detached slot is owned by the executor for the duration of the
 /// poll and re-enqueued after.
 /// The time base a scheduler policy schedules against — a first-class, truthful
@@ -1322,7 +1322,7 @@ fn periodic_balance_pass(ctx: &CpuSchedContext, queue: &RunQueue<'_>) {
 }
 
 struct PolicyInstance {
-    policy: Box<dyn Scheduler>,
+    policy: ArenaDyn<dyn Scheduler>,
 }
 
 impl Drop for PolicyInstance {
@@ -1333,17 +1333,17 @@ impl Drop for PolicyInstance {
 
 struct PublishedScheduler {
     generation: u64,
-    instance: Arc<PolicyInstance>,
+    instance: TcbArc<PolicyInstance>,
 }
 
 /// One policy publication slot per CPU. Dispatch has no global lock or shared
-/// Arc-refcount write: it locks only its CPU-local slot and invokes the policy
+/// refcount write: it locks only its CPU-local slot and invokes the policy
 /// through the resident reference. Installation is a rare rolling update.
 #[repr(align(64))]
-struct SchedulerCell(IrqSafeSpinLock<Option<PublishedScheduler>>);
+struct SchedulerCell(SharedRegistryLock<Option<PublishedScheduler>>);
 
 impl core::ops::Deref for SchedulerCell {
-    type Target = IrqSafeSpinLock<Option<PublishedScheduler>>;
+    type Target = SharedRegistryLock<Option<PublishedScheduler>>;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -1351,7 +1351,7 @@ impl core::ops::Deref for SchedulerCell {
 }
 
 static CPU_SCHEDULERS: [SchedulerCell; narf_lib::percpu::MAX_CPUS] =
-    [const { SchedulerCell(IrqSafeSpinLock::new(None)) }; narf_lib::percpu::MAX_CPUS];
+    [const { SchedulerCell(SharedRegistryLock::new(None)) }; narf_lib::percpu::MAX_CPUS];
 
 /// Total order for concurrent rolling publications. This is an atomic ticket,
 /// not a dispatch lock; the newest issued generation wins each CPU slot.
@@ -1473,7 +1473,7 @@ pub fn __test_set_cpu_state(cpu: CpuId, state: CpuState) {
 }
 
 /// Install a scheduler policy. Cap-gated on `Cap<SchedPolicy, Grant>`.
-/// Replaces the previous active policy; the displaced `Arc` is
+/// Replaces the previous active policy; the displaced instance is
 /// dropped. Kernel code without a cap installs a built-in by name via
 /// [`install_builtin_policy`] instead.
 pub fn install_scheduler<S: Scheduler>(
@@ -1481,12 +1481,12 @@ pub fn install_scheduler<S: Scheduler>(
     s: S,
 ) -> Result<(), SchedulerError> {
     cap.check_live()?;
-    install_boxed_policy(Box::new(s))
+    install_boxed_policy(ArenaDyn::new(s, |s| s as &mut dyn Scheduler))
 }
 
 /// Install a boxed policy through the rolling-swap publication path shared
 /// by [`install_scheduler`] and [`install_builtin_policy`].
-fn install_boxed_policy(policy: Box<dyn Scheduler>) -> Result<(), SchedulerError> {
+fn install_boxed_policy(policy: ArenaDyn<dyn Scheduler>) -> Result<(), SchedulerError> {
     // Resolve + validate the policy's declared time base BEFORE publishing it to
     // any CPU: a `Cycles` policy with no usable backend is refused here, so there
     // is no partial install. Publishing the base right before the policy goes
@@ -1494,7 +1494,7 @@ fn install_boxed_policy(policy: Box<dyn Scheduler>) -> Result<(), SchedulerError
     let base = resolve_quantum_unit(policy.quantum_unit())?;
     // Compute the tick gate before `policy` is moved into the published instance.
     let wants_tick = policy_uses_tick(policy.as_ref());
-    let replacement = Arc::new(PolicyInstance { policy });
+    let replacement = TcbArc::new(PolicyInstance { policy });
     replacement.policy.on_install();
     let generation = publish_policy(replacement, false);
     // This acquire load is the install operation's linearization point. If no
@@ -1530,12 +1530,12 @@ fn install_boxed_policy(policy: Box<dyn Scheduler>) -> Result<(), SchedulerError
 /// scheduler state without presenting a cap. A cap-gated debugfs path
 /// remains the open design point noted in #2683.
 pub fn install_builtin_policy(name: &str) -> Result<(), SchedulerError> {
-    let policy: Box<dyn Scheduler> = match name {
-        "eevdf" => Box::new(crate::eevdf::EevdfScheduler),
-        "boost" => Box::new(crate::boost::BoostScheduler),
-        "class" => Box::new(ClassScheduler),
-        "fifo" => Box::new(FifoScheduler),
-        "priority" => Box::new(PriorityScheduler),
+    let policy: ArenaDyn<dyn Scheduler> = match name {
+        "eevdf" => ArenaDyn::new(crate::eevdf::EevdfScheduler, |s| s as &mut dyn Scheduler),
+        "boost" => ArenaDyn::new(crate::boost::BoostScheduler, |s| s as &mut dyn Scheduler),
+        "class" => ArenaDyn::new(ClassScheduler, |s| s as &mut dyn Scheduler),
+        "fifo" => ArenaDyn::new(FifoScheduler, |s| s as &mut dyn Scheduler),
+        "priority" => ArenaDyn::new(PriorityScheduler, |s| s as &mut dyn Scheduler),
         _ => return Err(SchedulerError::UnknownPolicy),
     };
     install_boxed_policy(policy)
@@ -1729,13 +1729,13 @@ pub fn set_default_policy(name: &str) -> bool {
     true
 }
 
-fn default_policy_boxed() -> Box<dyn Scheduler> {
+fn default_policy_boxed() -> ArenaDyn<dyn Scheduler> {
     match DEFAULT_POLICY.load(Ordering::Acquire) {
-        POLICY_CLASS => Box::new(ClassScheduler),
-        POLICY_FIFO => Box::new(FifoScheduler),
-        POLICY_PRIORITY => Box::new(PriorityScheduler),
-        POLICY_BOOST => Box::new(crate::boost::BoostScheduler),
-        _ => Box::new(crate::eevdf::EevdfScheduler),
+        POLICY_CLASS => ArenaDyn::new(ClassScheduler, |s| s as &mut dyn Scheduler),
+        POLICY_FIFO => ArenaDyn::new(FifoScheduler, |s| s as &mut dyn Scheduler),
+        POLICY_PRIORITY => ArenaDyn::new(PriorityScheduler, |s| s as &mut dyn Scheduler),
+        POLICY_BOOST => ArenaDyn::new(crate::boost::BoostScheduler, |s| s as &mut dyn Scheduler),
+        _ => ArenaDyn::new(crate::eevdf::EevdfScheduler, |s| s as &mut dyn Scheduler),
     }
 }
 
@@ -1760,14 +1760,14 @@ pub(crate) fn install_default_if_unset() {
     // rather than refuse — the boot default MUST install something or the box is
     // unschedulable. (Explicit `install_scheduler` still refuses.)
     let base = resolve_quantum_unit(policy.quantum_unit()).unwrap_or(QuantumUnit::Nanos);
-    let replacement = Arc::new(PolicyInstance { policy });
+    let replacement = TcbArc::new(PolicyInstance { policy });
     replacement.policy.on_install();
     store_active_quantum_unit(base);
     store_policy_wants_tick(replacement.policy.as_ref());
     let _ = publish_policy(replacement, true);
 }
 
-fn publish_policy(instance: Arc<PolicyInstance>, only_if_empty: bool) -> u64 {
+fn publish_policy(instance: TcbArc<PolicyInstance>, only_if_empty: bool) -> u64 {
     let generation = NEXT_SCHEDULER_GENERATION.fetch_add(1, Ordering::AcqRel);
     for (index, slot) in CPU_SCHEDULERS.iter().enumerate() {
         let eligible = {
@@ -1844,7 +1844,7 @@ fn publish_policy(instance: Arc<PolicyInstance>, only_if_empty: bool) -> u64 {
 
 /// Invoke the active policy through a CPU-local slot. The closure may take this
 /// CPU's run-queue lock. Replacement waits only for this CPU-local callback;
-/// no global dispatch lock or per-dispatch Arc clone exists.
+/// no global dispatch lock or per-dispatch refcount clone exists.
 pub(crate) fn with_scheduler<R>(cpu: CpuId, f: impl FnOnce(Option<&dyn Scheduler>) -> R) -> R {
     let cpu = (cpu.0 as usize).min(narf_lib::percpu::MAX_CPUS - 1);
     let published = CPU_SCHEDULERS[cpu].lock();
@@ -1986,11 +1986,7 @@ pub(crate) fn wakeup_scan_count() -> u64 {
 /// is the full scan's to judge), and the buddy is vruntime-eligible
 /// against its awake same-class peers under the bounded sleeper-credit
 /// view (`v_eff <= average`, exact wide sums as in `FairWake`).
-fn eevdf_buddy_eligible(
-    q: &alloc::collections::VecDeque<crate::TaskSlot>,
-    pos: usize,
-    cpu: CpuId,
-) -> bool {
+fn eevdf_buddy_eligible(q: &ArenaDeque<crate::TaskSlot>, pos: usize, cpu: CpuId) -> bool {
     let buddy = &q[pos];
     let clamp =
         crate::vfloor(cpu.0 as usize, buddy.spec.class).saturating_sub(crate::EEVDF_BASE_SLICE);
@@ -2016,7 +2012,7 @@ fn eevdf_buddy_eligible(
 pub(crate) fn pick_next_slot(
     scheduler: Option<&dyn Scheduler>,
     cpu: CpuId,
-    q: &mut VecDeque<crate::TaskSlot>,
+    q: &mut ArenaDeque<crate::TaskSlot>,
 ) -> Option<(TaskHandle, crate::TaskSlot)> {
     pick_slot(scheduler, cpu, q, true)
 }
@@ -2029,7 +2025,7 @@ pub(crate) fn pick_next_slot(
 pub(crate) fn pick_next_slot_in_turn(
     scheduler: Option<&dyn Scheduler>,
     cpu: CpuId,
-    q: &mut VecDeque<crate::TaskSlot>,
+    q: &mut ArenaDeque<crate::TaskSlot>,
 ) -> Option<(TaskHandle, crate::TaskSlot)> {
     let picked = pick_slot(scheduler, cpu, q, false)?;
     if !picked.1.awake.mm.is_user() || !crate::boost::active(cpu.0 as usize) {
@@ -2056,7 +2052,7 @@ pub(crate) fn pick_next_slot_in_turn(
 fn pick_slot(
     scheduler: Option<&dyn Scheduler>,
     cpu: CpuId,
-    q: &mut VecDeque<crate::TaskSlot>,
+    q: &mut ArenaDeque<crate::TaskSlot>,
     boost: bool,
 ) -> Option<(TaskHandle, crate::TaskSlot)> {
     crate::user_policy::refresh_queue(cpu.0 as usize, q);

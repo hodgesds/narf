@@ -51,7 +51,7 @@
 //! and a fresh initialization. Hardware latches coalesce pulses; one
 //! pending event per pin is retained, status changes dominating pulses.
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::intel_gpu_aux::MmioWindow;
 use crate::intel_gpu_xelpg::XeLpgPort;
@@ -790,8 +790,8 @@ impl MtlHpdMonitor {
 
 // ── Process-wide production owner ────────────────────────────────
 
-static MTL_HPD: IrqSafeSpinLock<MtlHpdMonitor> =
-    IrqSafeSpinLock::new(MtlHpdMonitor::new(MtlHpdConfig::TYPE_C));
+static MTL_HPD: SharedRegistryLock<MtlHpdMonitor> =
+    SharedRegistryLock::new(MtlHpdMonitor::new(MtlHpdConfig::TYPE_C));
 
 /// Whether `generation` uses the PICA / XELPDP Type-C hotplug block.
 pub(crate) const fn hpd_generation_supported(generation: crate::intel_gpu::Generation) -> bool {

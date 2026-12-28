@@ -580,8 +580,8 @@ impl WriteSync {
 /// it is empty.
 ///
 /// The live `MAP_SHARED` pages of the file are told of the bytes here
-/// ([`crate::mapped_file::write_and_note`]); callers do not report them
-/// again.
+/// ([`crate::mapped_file::write_and_note_with_options`]); callers do not
+/// report them again.
 ///
 /// `sync` is `generic_write_sync`: a write through a description opened
 /// `O_DSYNC`/`O_SYNC`, or made with `RWF_DSYNC`/`RWF_SYNC`, returns once the
@@ -601,7 +601,16 @@ pub(crate) fn write(
     let bytes = core::mem::take(payload);
     let file = ops.clone();
     let op = async move {
-        let (result, bytes) = crate::mapped_file::write_and_note(file.clone(), offset, bytes).await;
+        let (result, bytes) = crate::mapped_file::write_and_note_with_options(
+            file.clone(),
+            offset,
+            bytes,
+            narf_filesystem::WriteOptions {
+                sync_data: sync == WriteSync::Data,
+                sync_full: sync == WriteSync::Full,
+            },
+        )
+        .await;
         let result = match result {
             Ok(written) if written != 0 && sync != WriteSync::None => {
                 let last = offset.saturating_add(written as u64 - 1);

@@ -32,8 +32,8 @@
 //! accounting, and link-layer overhead (`linklayer`/`overhead`
 //! rate tables). Packet length is charged as given.
 
-use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbDeque;
 
 /// `tbf` parameters (`struct tc_tbf_qopt` fields this queue
 /// keeps; rates are bytes/s, as Linux's `psched_ratecfg`).
@@ -163,7 +163,7 @@ impl Bucket {
 #[derive(Debug)]
 pub struct TbfQueue<T> {
     params: TbfParams,
-    queue: VecDeque<Queued<T>>,
+    queue: TcbDeque<Queued<T>>,
     backlog: u32,
     bucket: Bucket,
     peak_bucket: Bucket,
@@ -189,7 +189,7 @@ impl<T> TbfQueue<T> {
             bucket: Bucket::full(params.burst),
             peak_bucket: Bucket::full(params.peak_burst),
             params,
-            queue: VecDeque::new(),
+            queue: TcbDeque::new(),
             backlog: 0,
             stats: TbfStats::default(),
         }
@@ -283,7 +283,10 @@ impl<T> TbfQueue<T> {
     /// `qdisc_reset`: every queued packet, for the caller to
     /// drop; buckets refill to full, as at init.
     pub fn take_all(&mut self) -> Vec<T> {
-        let out: Vec<T> = self.queue.drain(..).map(|q| q.pkt).collect();
+        let mut out: Vec<T> = Vec::new();
+        while let Some(q) = self.queue.pop_front() {
+            out.push(q.pkt);
+        }
         self.backlog = 0;
         self.bucket = Bucket::full(self.params.burst);
         self.peak_bucket = Bucket::full(self.params.peak_burst);

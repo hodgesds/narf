@@ -454,7 +454,7 @@ pub fn guard_ist_stacks() {
         tss = core::ptr::addr_of_mut!(TSS);
     }
     for i in 0..IST_COUNT {
-        let Ok(stack) = narf_memory::kstack::KernelStack::alloc(IST_STACK_BYTES) else {
+        let Ok(stack) = super::tcb::alloc_trap_stack(IST_STACK_BYTES) else {
             return; // keep the remaining boot-time stacks
         };
         let base = stack.base();
@@ -486,7 +486,7 @@ pub fn guard_ist_stacks() {
 /// here, the stack still works, it is just unguarded).
 pub fn guard_rsp0_stack() {
     use core::sync::atomic::Ordering;
-    let Ok(stack) = narf_memory::kstack::KernelStack::alloc(KERNEL_RSP0_BYTES) else {
+    let Ok(stack) = super::tcb::alloc_trap_stack(KERNEL_RSP0_BYTES) else {
         return;
     };
     let base = stack.base();
@@ -594,7 +594,7 @@ const _: () = {
 /// Must run once per AP, in kernel mode with IRQs masked, after the
 /// global allocator is up. The returned stack top stays valid for the
 /// lifetime of the system (the block is leaked).
-pub unsafe fn init_ap() -> (u64, u64) {
+pub unsafe fn init_ap() -> (u64, u64, u64, u64) {
     use alloc::alloc::{alloc_zeroed, Layout};
 
     let layout = Layout::new::<ApCpuBlock>();
@@ -688,8 +688,35 @@ pub unsafe fn init_ap() -> (u64, u64) {
         // (the block is leaked, so the pointer stays valid).
         segments::register_cpu_gdt(cpu, gdt);
 
-        (rsp0_top, irq_top)
+        // Tagging is deferred to the caller after APIC init: the
+        // alias walk's TLB shootdown writes the x2APIC ICR MSR,
+        // which #GPs until this AP sets IA32_APIC_BASE.EXTD.
+        (
+            rsp0_top,
+            irq_top,
+            block as u64,
+            core::mem::size_of::<ApCpuBlock>() as u64,
+        )
     }
+}
+
+/// `(what, base, len)` of the BSP's GDT and TSS, for TCB key
+/// tagging (`super::tcb`). The statics share their pages with
+/// neighbours; tagging keys the page, which every admitted scope
+/// allows today.
+pub fn bsp_table_ranges() -> [(&'static str, u64, u64); 2] {
+    [
+        (
+            "BSP GDT",
+            core::ptr::addr_of!(GDT) as u64,
+            core::mem::size_of::<[u64; GDT_ENTRIES]>() as u64,
+        ),
+        (
+            "BSP TSS",
+            core::ptr::addr_of!(TSS) as u64,
+            core::mem::size_of::<Tss>() as u64,
+        ),
+    ]
 }
 
 /// Linear address of the BSP-built GDT. AP bring-up reads this to
@@ -875,3 +902,78 @@ fn smoke_no_tss_carries_an_io_bitmap() -> TestResult {
 }
 #[cfg(feature = "kernel-test")]
 kernel_test_in!("frame/x86_64", smoke_no_tss_carries_an_io_bitmap);
+
+/// Swap this CPU's TSS rsp0 + IST1..=5 tops, returning displaced tops.
+///
+/// # Safety
+/// The caller must be pinned to this CPU (preemption disabled) for
+/// the whole swap/restore pair, so the TSS written here is the one
+/// this CPU's traps use, and the current hardware rights must leave
+/// the TCB-tagged TSS writable (swap before narrowing rights).
+/// `tops[0]` (rsp0) and `tops[1..]` (IST1..=5) must each be the
+/// aligned top of a live, domain-keyed stack that no other CPU or
+/// slot is using, and those stacks must stay live and unshared
+/// until the matching [`restore_trap_stacks`]: a trap taken in the
+/// window lands on them. The returned displaced tops must be passed
+/// to that restore on this same CPU.
+pub unsafe fn swap_trap_stacks(tops: [u64; 6]) -> [u64; 6] {
+    use core::sync::atomic::{compiler_fence, Ordering};
+    let cpu = narf_arch::x86_64::cpu::current_cpu() as usize;
+    let mut tss = TSS_PTRS
+        .get(cpu)
+        .map(|p| p.load(Ordering::Acquire))
+        .unwrap_or_default();
+    if tss.is_null() {
+        tss = core::ptr::addr_of_mut!(TSS);
+    }
+    let mut saved = [0u64; 6];
+    compiler_fence(Ordering::SeqCst);
+    // SAFETY: live TSS, rsp0 offset 4, IST offset 36+8i.
+    unsafe {
+        let base = tss.cast::<u8>();
+        saved[0] = base.add(4).cast::<u64>().read_unaligned();
+        base.add(4).cast::<u64>().write_unaligned(tops[0]);
+        for i in 0..5 {
+            saved[i + 1] = base.add(36 + i * 8).cast::<u64>().read_unaligned();
+            base.add(36 + i * 8)
+                .cast::<u64>()
+                .write_unaligned(tops[i + 1]);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+    saved
+}
+/// Restore tops displaced by [`swap_trap_stacks`]; rsp0 only if unchanged.
+///
+/// # Safety
+/// `saved` and `swapped` must be the displaced and installed tops
+/// from the matching [`swap_trap_stacks`] call on this same CPU,
+/// with the caller still pinned to it (preemption disabled), and
+/// the hardware rights must have been widened first so the
+/// TCB-tagged TSS is writable again. The `saved` tops must still
+/// name live stacks: once restored, this CPU's traps land on them.
+pub unsafe fn restore_trap_stacks(saved: [u64; 6], swapped: [u64; 6]) {
+    use core::sync::atomic::{compiler_fence, Ordering};
+    let cpu = narf_arch::x86_64::cpu::current_cpu() as usize;
+    let mut tss = TSS_PTRS
+        .get(cpu)
+        .map(|p| p.load(Ordering::Acquire))
+        .unwrap_or_default();
+    if tss.is_null() {
+        tss = core::ptr::addr_of_mut!(TSS);
+    }
+    compiler_fence(Ordering::SeqCst);
+    // SAFETY: live TSS offsets as above.
+    unsafe {
+        let base = tss.cast::<u8>();
+        if base.add(4).cast::<u64>().read_unaligned() == swapped[0] {
+            base.add(4).cast::<u64>().write_unaligned(saved[0]);
+        }
+        for i in 0..5 {
+            base.add(36 + i * 8)
+                .cast::<u64>()
+                .write_unaligned(saved[i + 1]);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+}

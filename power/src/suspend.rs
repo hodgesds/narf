@@ -885,8 +885,9 @@ pub(crate) fn install_real_mode_wake_stub(
 
 /// The IOAPIC entries [`enter_s3_prepared`] saved (`ioapic_suspend`).
 #[cfg(target_arch = "x86_64")]
-static S3_IOAPIC: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<narf_acpi::ioapic::SavedEntry>> =
-    narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+static S3_IOAPIC: narf_lib::sync::IrqSafeSpinLock<
+    narf_lib::tcb_arena::TcbVec<narf_acpi::ioapic::SavedEntry>,
+> = narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// `ioapic_resume`: the sleep lost the redirection tables; write back what
 /// [`enter_s3_prepared`] saved. Runs in the wake continuation, on the only
@@ -907,7 +908,7 @@ fn enter_s3_prepared(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<(), 
     let mut ioapic = alloc::vec::Vec::with_capacity(8 * 256);
     // SAFETY: the IOAPICs this kernel mapped are live.
     unsafe { narf_acpi::ioapic::save_all(&mut ioapic) };
-    *S3_IOAPIC.lock() = ioapic;
+    *S3_IOAPIC.lock() = ioapic.into_iter().collect();
     // Snapshot CPU state.
     // SAFETY: caller is on the boot CPU with interrupts gated as
     // part of the suspend phase machinery.

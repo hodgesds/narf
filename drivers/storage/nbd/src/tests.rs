@@ -815,7 +815,7 @@ async fn queued() -> Checked {
 
     let mut caps = Vec::new();
     for i in 0..16 {
-        let buffer = narf_io::alloc_coherent(BYTES, DomainId::DRIVER_0).map_err(|_| "memory")?;
+        let buffer = narf_io::alloc_coherent(BYTES, DomainId::DRIVER_1).map_err(|_| "memory")?;
         let data = pattern(i, BYTES);
         // SAFETY: the buffer is new, this long, and nobody else has it.
         unsafe {
@@ -865,7 +865,7 @@ async fn queued() -> Checked {
     let buffer = narf_io::resolve_cap(&caps[0]).ok_or("buffer")?;
     let first = buffer.phys_addr().raw();
     let pages = [first + 4096, first].map(narf_memory::PhysAddr::new);
-    let list = narf_io::sg::PageList::new(pages.to_vec(), BYTES, DomainId::DRIVER_0)
+    let list = narf_io::sg::PageList::new(pages.to_vec(), BYTES, DomainId::DRIVER_1)
         .map_err(|_| "page list")?;
     let list = narf_io::register_pages_with_cap(list);
     let read_only = list.derive().map_err(|_| "derive")?;

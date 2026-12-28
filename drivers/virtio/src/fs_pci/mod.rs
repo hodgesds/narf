@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: separate requester IOVAs from the owned CPU mapping.
 
 //! virtio-fs over modern virtio-PCI transport (VirtIO 1.2 §5.11).
 //!   <https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html>
@@ -187,7 +188,7 @@ impl VirtioFsPci {
                 break;
             };
             q.set_event_idx(event_idx);
-            let epool = narf_io::dma_alloc_coherent(&dma, 8192, DomainId::DRIVER_0)
+            let epool = narf_io::dma_alloc_coherent(&dma, 8192, DomainId::DRIVER_1)
                 .map_err(|_| VirtioPciError::BarMapFailed)?;
             // SAFETY: page-sized DMA.
             unsafe {
@@ -202,7 +203,7 @@ impl VirtioFsPci {
             });
         }
         let notify_pool = if has_notify {
-            let p = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+            let p = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_1)
                 .map_err(|_| VirtioPciError::BarMapFailed)?;
             // SAFETY: page-sized DMA.
             unsafe {
@@ -226,7 +227,7 @@ impl VirtioFsPci {
             );
         }
 
-        let pool = narf_io::dma_alloc_coherent(&dma, 8192, DomainId::DRIVER_0)
+        let pool = narf_io::dma_alloc_coherent(&dma, 8192, DomainId::DRIVER_1)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
         // SAFETY: page-sized DMA.
         unsafe {
@@ -390,19 +391,12 @@ impl VirtioFsPci {
         let pool_phys = pool.dma_addr().raw();
         let req_phys = pool_phys;
         let resp_phys = pool_phys + 0x1000;
-        // SAFETY: identity-mapped DMA.
+        // SAFETY: the owned coherent allocation supplies this in-bounds CPU view.
         unsafe {
             for (i, &b) in req.iter().enumerate() {
-                core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(req_phys + i as u64).kernel_mut_ptr::<u8>(),
-                    b,
-                );
+                core::ptr::write_volatile(pool.cpu_mut_ptr_at::<u8>(i as u64), b);
             }
-            core::ptr::write_bytes(
-                narf_memory::PhysAddr::new(resp_phys).kernel_mut_ptr::<u8>(),
-                0,
-                resp_max,
-            );
+            core::ptr::write_bytes(pool.cpu_mut_ptr_at::<u8>(0x1000), 0, resp_max);
         }
         let descs = [
             VirtqDesc {
@@ -463,12 +457,10 @@ impl VirtioFsPci {
         }
         let n = (used_len as usize).min(resp_max);
         let mut out = alloc::vec![0u8; n];
-        // SAFETY: identity-mapped DMA.
+        // SAFETY: the owned coherent allocation supplies this in-bounds CPU view.
         unsafe {
             for (i, slot) in out.iter_mut().enumerate().take(n) {
-                *slot = core::ptr::read_volatile(
-                    narf_memory::PhysAddr::new(resp_phys + i as u64).kernel_ptr::<u8>(),
-                );
+                *slot = core::ptr::read_volatile(pool.cpu_ptr_at::<u8>(0x1000 + i as u64));
             }
         }
         let mut g = requestq_lock.lock();
@@ -641,7 +633,7 @@ unsafe fn setup_queue(
     }
     let qsize = qsize_max.min(64).next_power_of_two() / 2;
     let qsize = if qsize == 0 { 4 } else { qsize.min(qsize_max) };
-    let buf = narf_io::dma_alloc_coherent(dma, 4096, DomainId::DRIVER_0)
+    let buf = narf_io::dma_alloc_coherent(dma, 4096, DomainId::DRIVER_1)
         .map_err(|_| VirtioPciError::BarMapFailed)?;
     let layout =
         VirtqueueLayout::new(qsize, buf.dma_addr().raw()).ok_or(VirtioPciError::QueueTooSmall)?;

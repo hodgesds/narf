@@ -147,7 +147,6 @@ pub fn verdict(worst_path_bytes: u32) -> BudgetVerdict {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec;
 
     fn entries(sizes: &[u32]) -> Vec<FrameEntry> {
         sizes

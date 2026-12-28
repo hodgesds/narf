@@ -16,7 +16,6 @@
 //! feed them as they consume latched status.
 
 use alloc::string::String;
-use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -111,7 +110,8 @@ const ZERO: AerInfo = AerInfo {
     rootport_total_nonfatal_errs: 0,
 };
 
-static STATS: IrqSafeSpinLock<Vec<(BusAddr, AerInfo)>> = IrqSafeSpinLock::new(Vec::new());
+static STATS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(BusAddr, AerInfo)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 fn with_info(addr: BusAddr, f: impl FnOnce(&mut AerInfo)) {
     let mut g = STATS.lock();

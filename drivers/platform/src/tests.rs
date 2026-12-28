@@ -663,14 +663,14 @@ fn smoke_thinkpad_fan_is_left_to_the_ec() -> TestResult {
             .write(0xAA);
     }
     register_region(OpRegionInfo {
-        path: alloc::string::String::from(r"\_SB.PCI0.LPC0.EC0.ECRM"),
+        path: alloc::string::String::from(r"\_SB.PCI0.LPC0.EC0.ECRM").into(),
         space: RegionSpace::SystemMemory,
         offset: addr,
         length: 0x100,
     });
     register_field(FieldInfo {
-        path: alloc::string::String::from(THINKPAD_HFSP_PATH),
-        region_path: alloc::string::String::from(r"\_SB.PCI0.LPC0.EC0.ECRM"),
+        path: alloc::string::String::from(THINKPAD_HFSP_PATH).into(),
+        region_path: alloc::string::String::from(r"\_SB.PCI0.LPC0.EC0.ECRM").into(),
         bit_offset: (THINKPAD_HFSP_OFFSET * 8) as u64,
         bit_length: 8,
         access_kind: 1, // ByteAcc
@@ -3962,7 +3962,7 @@ fn fx_wmi_device(dev: &[u8; 4], last_len: usize, repl: &[u8]) -> alloc::vec::Vec
 /// Read a Buffer Name back out of the namespace.
 fn fx_name_buf(path: &str) -> Option<alloc::vec::Vec<u8>> {
     match narf_aml::find_node(path).and_then(|n| n.value) {
-        Some(narf_aml::NameValue::Buffer(b)) => Some(b),
+        Some(narf_aml::NameValue::Buffer(b)) => Some(b.into_iter().collect()),
         _ => None,
     }
 }
@@ -3970,7 +3970,7 @@ fn fx_name_buf(path: &str) -> Option<alloc::vec::Vec<u8>> {
 /// Read a String Name back out of the namespace.
 fn fx_name_str(path: &str) -> Option<alloc::string::String> {
     match narf_aml::find_node(path).and_then(|n| n.value) {
-        Some(narf_aml::NameValue::String(s)) => Some(s),
+        Some(narf_aml::NameValue::String(s)) => Some(s.to_string()),
         _ => None,
     }
 }

@@ -155,13 +155,12 @@ kernel_test_in!("net/gro", smoke_gro_taps_see_the_merged_frame);
 /// `rps_cpus` map, the three segments wait in the backlog as one merged
 /// frame (Linux merges on the receiving CPU, then `get_rps_cpu`).
 fn smoke_gro_runs_before_rps_steering() -> TestResult {
-    let ifindex = setup(true);
+    setup(true);
     crate::rps::__reset_for_test();
     crate::rps::__set_inline_for_test(true);
     let me = narf_lib::percpu::current_cpu();
-    let r = if crate::rps::store_rps_map(ifindex as u32, 0, &alloc::format!("{:x}", 1u64 << me))
-        .is_err()
-    {
+    let uid = iface::uid_of(IFACE).unwrap_or(iface::DevUid::NONE);
+    let r = if crate::rps::store_rps_map(uid, 0, &alloc::format!("{:x}", 1u64 << me)).is_err() {
         TestResult::Fail("could not install an rps_cpus map")
     } else {
         burst();

@@ -49,11 +49,14 @@ use super::{
     ready, AkcipherImpl, AlgInfo, CryptoError, CryptoFuture, Entry, Imp, IrqSafeSpinLock, Kind,
     SigImpl, ALGS,
 };
+use narf_lib::tcb_arena::{TcbArc, TcbString, TcbVec};
+
 use crate::rsa;
 
 /// `(instance driver, inner entry)` of every instance this module
 /// registered, to retire instances whose inner is gone.
-static INSTANCES: IrqSafeSpinLock<Vec<(String, Arc<Entry>)>> = IrqSafeSpinLock::new(Vec::new());
+static INSTANCES: IrqSafeSpinLock<TcbVec<(TcbString, TcbArc<Entry>)>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 /// Modulus length of DER `RSAPublicKey` `pk`.
 fn public_len(pk: &[u8]) -> Result<usize, CryptoError> {
@@ -331,21 +334,25 @@ fn spawn(
     // `Duplicate`: a racing lookup registered it first. A failed
     // self-test still leaves a (never selected) entry to retire later.
     if super::register_spawned(info, imp) != Err(CryptoError::Duplicate) {
-        INSTANCES.lock().push((driver, base));
+        INSTANCES
+            .lock()
+            .push((TcbString::copy_from_str(&driver), base));
     }
 }
 
 /// Unregister instances whose inner entry is no longer registered.
 fn retire_orphans() {
-    let tracked: Vec<(String, Arc<Entry>)> = INSTANCES.lock().clone();
+    let tracked: TcbVec<(TcbString, TcbArc<Entry>)> = INSTANCES.lock().clone();
     if tracked.is_empty() {
         return;
     }
     let (live, gone): (Vec<_>, Vec<_>) = {
         let algs = ALGS.lock();
         tracked.into_iter().partition(|(driver, inner)| {
-            algs.iter().any(|e| Arc::ptr_eq(e, inner))
-                && algs.iter().any(|e| &e.info.driver == driver)
+            algs.iter().any(|e| TcbArc::ptr_eq(e, inner))
+                && algs
+                    .iter()
+                    .any(|e| e.info.driver.as_str() == driver.as_str())
         })
     };
     if gone.is_empty() {
@@ -355,7 +362,7 @@ fn retire_orphans() {
         super::unregister(driver);
     }
     let mut inst = INSTANCES.lock();
-    inst.retain(|(d, _)| live.iter().any(|(l, _)| l == d));
+    inst.retain(|(d, _)| live.iter().any(|(l, _)| l.as_str() == d.as_str()));
 }
 
 /// Instantiate the template behind `name` for a lookup of `kind`, if

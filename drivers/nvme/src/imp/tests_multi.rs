@@ -1090,7 +1090,7 @@ fn smoke_nvme_msix_program_failure_falls_back_to_polled_qemu() -> TestResult {
     let Ok((_h, cap)) = claim_device_cap(&authority, dev.addr) else {
         return TestResult::Fail("claim_device_cap(nvme1) failed");
     };
-    let Ok(buf) = alloc_coherent(4096, DomainId::DRIVER_0) else {
+    let Ok(buf) = alloc_coherent(4096, DomainId::DRIVER_1) else {
         return TestResult::Fail("alloc_coherent failed");
     };
     // Stack-local bring-ups cross the installed controller's queues (the

@@ -83,6 +83,10 @@ impl CoolingDevice for HwmonCoolingDevice {
     fn set_level(&self, level: u8) {
         let _ = self.dev.set_fan(&self.label, level);
     }
+
+    fn domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_3
+    }
 }
 
 /// Register every controllable hwmon fan channel as a thermal

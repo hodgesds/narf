@@ -9,6 +9,7 @@
 //! Buddy frame allocator, page tables, folios, slab magazines — Wave 2.
 
 #![no_std]
+#![feature(allocator_api)]
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![deny(missing_debug_implementations)]
 // KASAN callbacks + the slab (whose intrusive free-list/canary writes land in
@@ -30,6 +31,8 @@ pub mod as_origin;
 pub mod boot_stack_inventory;
 pub mod bpf_arena;
 pub mod bpf_extable;
+pub mod bpf_map_store;
+pub mod bpf_scope;
 pub mod bpf_stack;
 pub mod bpf_text;
 pub mod buddy;
@@ -38,6 +41,7 @@ pub mod cgroup_charge;
 pub mod compress;
 pub mod compressed_ramdisk;
 pub mod context;
+pub mod deferred_free;
 pub mod diag;
 pub mod domain_heap;
 pub mod domain_state;
@@ -84,9 +88,11 @@ pub mod stack_highwater;
 // (its canary write into a poisoned block then self-reported at boot).
 #[cfg_attr(feature = "kasan", sanitize(address = "off"))]
 pub mod slab;
+pub mod sock_memcg;
 pub mod spd5;
 pub mod swap;
 pub mod swap_block;
+pub mod tcb_arena;
 pub mod text_poke;
 pub mod tlb_shootdown;
 pub mod vmalloc;
@@ -159,6 +165,26 @@ pub use cgroup_charge::{
     install_hugetlb_charge_hooks, install_page_charge_hooks, install_page_stat_hook,
     memcg_oom_requests, KernelCharge, MemcgId, MemcgPageKind,
 };
+pub use sock_memcg::SockMemcg;
+
+/// Kernel memory charged to the memory cgroup of the task that had it
+/// allocated, see `cgroup_charge`. Nothing is charged without memory cgroups.
+#[cfg(not(feature = "cgroup"))]
+#[derive(Debug, Default)]
+pub struct KernelCharge(());
+
+#[cfg(not(feature = "cgroup"))]
+impl KernelCharge {
+    #[must_use]
+    pub fn current(_bytes: u64) -> Option<Self> {
+        Some(Self(()))
+    }
+
+    #[must_use]
+    pub fn current_anyway(_bytes: u64) -> Self {
+        Self(())
+    }
+}
 
 /// Per-arch offset that maps a physical RAM address to its
 /// **kernel** virtual address. The kernel uses this to access
@@ -182,17 +208,17 @@ pub use frame::alloc_frame_on_strict;
 pub use frame::boot_memory_ranges;
 pub use frame::{
     alloc_frame, alloc_frame_anywhere, alloc_frame_on, alloc_pages, alloc_pages_below,
-    alloc_pages_on, alloc_pages_on_zoned, alloc_pages_zoned, current_cpu_node,
-    current_frame_alloc_name, firmware_node_count, free_frame, free_pages, hotplug_node_for_phys,
-    init_from_map, install_frame_alloc, install_memory_hotplug_hook, is_numa_aware,
-    mapped_window_end, masked_alloc_failures, memory_blocks, node_for_phys, node_free,
-    node_free_blocks, node_free_blocks_zoned, node_free_blocks_zoned_mt, node_total,
-    node_total_zoned, numa_node_stats, offline_memory_range, online_memory_range,
-    online_node_count, online_node_mask, online_nodes, online_nodes_from_mask, phys_alloc_ceiling,
-    rebalance_to_topology, release_early_ceiling, reserve_for_slab_promotion, stats as frame_stats,
-    validate_no_overlap as frame_validate_no_overlap, zone_free, zone_total, BuddyFrameAlloc,
-    BumpFrameAlloc, FrameAlloc, FrameAllocError, FrameStats, MemAlloc, MemoryBlock,
-    MemoryHotplugError, NumaNodeStats, PhysFrame, UsableRegion, BUDDY_FRAME_ALLOC,
+    alloc_pages_below_on, alloc_pages_on, alloc_pages_on_zoned, alloc_pages_zoned,
+    current_cpu_node, current_frame_alloc_name, drain_compaction_gated, firmware_node_count,
+    free_frame, free_pages, hotplug_node_for_phys, init_from_map, install_frame_alloc,
+    install_memory_hotplug_hook, is_numa_aware, mapped_window_end, masked_alloc_failures,
+    memory_blocks, node_for_phys, node_free, node_free_blocks, node_free_blocks_zoned,
+    node_free_blocks_zoned_mt, node_total, node_total_zoned, numa_node_stats, offline_memory_range,
+    online_memory_range, online_node_count, online_node_mask, online_nodes, online_nodes_from_mask,
+    phys_alloc_ceiling, rebalance_to_topology, release_early_ceiling, reserve_for_slab_promotion,
+    stats as frame_stats, validate_no_overlap as frame_validate_no_overlap, zone_free, zone_total,
+    BuddyFrameAlloc, BumpFrameAlloc, FrameAlloc, FrameAllocError, FrameStats, MemAlloc,
+    MemoryBlock, MemoryHotplugError, NumaNodeStats, PhysFrame, UsableRegion, BUDDY_FRAME_ALLOC,
     BUDDY_ORDER_COUNT, MAX_NUMA_NODES as FRAME_MAX_NUMA_NODES, MEMORY_BLOCK_SIZE, PAGE_SHIFT,
     PAGE_SIZE,
 };
@@ -255,8 +281,9 @@ pub fn kernel_ram_range_mapped(start: PhysAddr, len: u64) -> bool {
 pub use heap::BumpAllocator;
 pub use heap::{bootstrap_remaining, spill_stats as heap_spill_stats};
 pub use heap_backend::{
-    current_heap_backend_name, install_heap_backend, BumpBackend, HeapAuthority, HeapBackend,
-    HeapError, SlabBackend, BUMP_BACKEND, SLAB_BACKEND,
+    alloc_shared, allocation_domain, current_heap_backend_name, dealloc_shared,
+    install_heap_backend, shared_vec, shared_vec_deque, BumpBackend, HeapAuthority, HeapBackend,
+    HeapError, SharedAlloc, SharedVec, SharedVecDeque, SlabBackend, BUMP_BACKEND, SLAB_BACKEND,
 };
 pub use mempolicy::{
     active as mempolicy_active, alloc_cache_frame, alloc_cache_pages, alloc_frame_policied,
@@ -289,3 +316,26 @@ pub use swap::{
     SwapVictim,
 };
 pub use zswap::{ZswapBackend, ZswapConfig, ZswapStats};
+
+/// Static TCB ranges (page tables, PT/keyed registries, and the
+/// capability object-table pools) for tagging. The dynamic
+/// counterpart is [`tcb_arena`]: cap-table slot buffers and
+/// registry storage carved from keyed arena chunks at runtime.
+#[cfg(target_arch = "x86_64")]
+pub fn tcb_static_ranges() -> [(&'static str, u64, u64); 5] {
+    let (a, b) = x86_64::mmu::early_page_tables_range();
+    let (c, d) = frame::pt_registry_range();
+    let (e, f) = pageattr::keyed_registry_range();
+    let [(g, h), (i, j)] = narf_capabilities::object_table::tcb_pool_ranges();
+    [
+        ("early page tables", a, b),
+        ("PT registry", c, d),
+        ("keyed-page registry", e, f),
+        ("capability leaf pool", g, h),
+        ("capability directory pool", i, j),
+    ]
+}
+#[cfg(not(target_arch = "x86_64"))]
+pub fn tcb_static_ranges() -> [(&'static str, u64, u64); 0] {
+    []
+}

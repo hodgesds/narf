@@ -23,7 +23,6 @@
 //! Counts, actions and wakeup come from the dispatcher's own state, so
 //! nothing here touches the interrupt path.
 
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -46,9 +45,37 @@ pub struct IrqDescInfo {
     pub wakeup: bool,
 }
 
-/// MSI / MSI-X vectors: chip name and MSI index.
-static MSI_CHIPS: IrqSafeSpinLock<BTreeMap<u8, (String, u64)>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+/// One MSI / MSI-X vector's chip record: the domain is one of the
+/// two PCI MSI domain names and `dev_name` is a `pci_name`
+/// (`dddd:bb:ss.f`, 12 bytes); both are copied into fixed storage.
+/// The registry is indexed by the `u8` vector itself, so it needs
+/// no map and allocates nothing: `set_msi_chip` runs on the bus /
+/// driver probe path, which may execute in a protection domain,
+/// and a map node or chip `String` grown there would sit in that
+/// domain's keyed slab for sysfs (USERSPACE_K) to fault on (the
+/// shared-allocation sweep).
+#[derive(Clone, Copy)]
+struct MsiChip {
+    msix: bool,
+    dev_name: [u8; 16],
+    dev_len: u8,
+    index: u64,
+}
+
+impl MsiChip {
+    fn dev_name(&self) -> &str {
+        // SAFETY: only `set_msi_chip` writes the buffer, from a
+        // `&str` truncated on a char boundary below.
+        unsafe { core::str::from_utf8_unchecked(&self.dev_name[..usize::from(self.dev_len)]) }
+    }
+    fn chip_name(&self) -> String {
+        let domain = if self.msix { "PCI-MSIX" } else { "PCI-MSI" };
+        alloc::format!("{MSI_PREFIX}{domain}-{}", self.dev_name())
+    }
+}
+
+/// MSI / MSI-X vectors by dispatch vector: chip record and MSI index.
+static MSI_CHIPS: IrqSafeSpinLock<[Option<MsiChip>; 256]> = IrqSafeSpinLock::new([None; 256]);
 
 /// The per-device MSI domain's parent prefix (`msi_parent_ops::prefix`):
 /// none for the x86 vector domain without remapping, `ITS-` under the
@@ -62,8 +89,18 @@ const MSI_PREFIX: &str = "";
 /// device's `domain` (`"PCI-MSI"` or `"PCI-MSIX"`). The record goes when
 /// the vector is freed.
 pub fn set_msi_chip(vector: u8, domain: &str, dev_name: &str, index: u64) {
-    let chip = alloc::format!("{MSI_PREFIX}{domain}-{dev_name}");
-    MSI_CHIPS.lock().insert(vector, (chip, index));
+    let mut name = [0u8; 16];
+    let mut len = dev_name.len().min(name.len());
+    while !dev_name.is_char_boundary(len) {
+        len -= 1;
+    }
+    name[..len].copy_from_slice(&dev_name.as_bytes()[..len]);
+    MSI_CHIPS.lock()[usize::from(vector)] = Some(MsiChip {
+        msix: domain == "PCI-MSIX",
+        dev_name: name,
+        dev_len: len as u8,
+        index,
+    });
     msi_changed(dev_name);
 }
 
@@ -75,21 +112,9 @@ pub(crate) fn is_msi(vector: u8) -> bool {
 
 /// The vector's descriptor is freed (`free_desc`).
 pub(crate) fn forget(vector: u8) {
-    let removed = MSI_CHIPS.lock().remove(&vector);
-    if let Some((chip, _)) = removed {
-        if let Some((_, dev)) = split_chip(&chip) {
-            msi_changed(dev);
-        }
-    }
-}
-
-/// `(is_msix, pci_name)` of a PCI MSI chip name.
-fn split_chip(chip: &str) -> Option<(bool, &str)> {
-    let rest = chip.strip_prefix(MSI_PREFIX)?;
-    if let Some(dev) = rest.strip_prefix("PCI-MSIX-") {
-        Some((true, dev))
-    } else {
-        rest.strip_prefix("PCI-MSI-").map(|dev| (false, dev))
+    let removed = MSI_CHIPS.lock()[usize::from(vector)].take();
+    if let Some(chip) = removed {
+        msi_changed(chip.dev_name());
     }
 }
 
@@ -100,8 +125,9 @@ pub fn msi_vectors_of(dev_name: &str) -> Vec<(u8, bool)> {
     MSI_CHIPS
         .lock()
         .iter()
-        .filter_map(|(&v, (chip, _))| match split_chip(chip) {
-            Some((msix, dev)) if dev == dev_name => Some((v, msix)),
+        .enumerate()
+        .filter_map(|(v, chip)| match chip {
+            Some(chip) if chip.dev_name() == dev_name => Some((v as u8, chip.msix)),
             _ => None,
         })
         .collect()
@@ -161,10 +187,10 @@ pub fn describe(vector: u8) -> IrqDescInfo {
         wakeup: crate::wake::wake_armed(vector),
         ..IrqDescInfo::default()
     };
-    let msi = MSI_CHIPS.lock().get(&vector).cloned();
-    if let Some((chip, index)) = msi {
-        info.chip_name = Some(chip);
-        info.hwirq = Some(index);
+    let msi = MSI_CHIPS.lock()[usize::from(vector)];
+    if let Some(chip) = msi {
+        info.chip_name = Some(chip.chip_name());
+        info.hwirq = Some(chip.index);
         info.flow = if cfg!(target_arch = "x86_64") {
             Some("edge")
         } else {

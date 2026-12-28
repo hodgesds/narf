@@ -13,6 +13,7 @@
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/a91337fb5e8e/include/sound/acp63_chip_offset_byte.h
 //   Original authors: Advanced Micro Devices, Inc
 // Modified for NARF. Attribution updated 2026-12-04.
+// Modified 2026-12-26: retain requester-scoped DMA contexts for audio rings.
 
 //! ACP 6.3 SoundWire DMA payload engine (issue #870, register map
 //! grounded by #1337): moves PCM samples between host memory and the
@@ -105,6 +106,7 @@ use narf_time::Deadline;
 /// Register access for one SDW DMA stream's block. Production uses
 /// [`AcpDmaRegs`] (live BAR); fixtures use the kernel-test fake.
 pub trait DmaRegs: Send + Sync + core::fmt::Debug {
+    fn dma(&self) -> narf_io::DmaDevice;
     fn read(&self, offset: u64) -> u32;
     fn write(&mut self, offset: u64, value: u32);
 }
@@ -113,12 +115,16 @@ pub trait DmaRegs: Send + Sync + core::fmt::Debug {
 /// the ACP function exclusively (probe claimed it and validated the
 /// BAR covers the SDW register blocks); offsets are fixed and inside
 /// that window.
-#[derive(Copy, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct AcpDmaRegs {
     mmio: MmioRegion,
+    dma: narf_io::DmaDevice,
 }
 
 impl DmaRegs for AcpDmaRegs {
+    fn dma(&self) -> narf_io::DmaDevice {
+        self.dma.clone()
+    }
     fn read(&self, offset: u64) -> u32 {
         // SAFETY: caller-owned BAR; offset inside the validated window.
         unsafe { self.mmio.read32(offset) }
@@ -386,7 +392,7 @@ impl<R: DmaRegs> PayloadEngine for SdwDma<R> {
         if self.ring.as_ref().is_some_and(|ring| ring.running) {
             return Err(SoundError::BadState);
         }
-        let ring = Ring::new(params)?;
+        let ring = Ring::new_for(&self.regs.dma(), params, u64::MAX)?;
         self.ring = Some(ring);
         self.baseline = 0;
         Ok(())
@@ -574,13 +580,14 @@ impl<R: DmaRegs> PayloadEngine for SdwDma<R> {
 #[derive(Debug)]
 pub struct AcpSdwDmaFactory {
     mmio: MmioRegion,
+    dma: narf_io::DmaDevice,
     tx: u8,
     rx: u8,
     claims: Arc<IrqSafeSpinLock<[bool; SDW0_STREAMS]>>,
 }
 
 impl AcpSdwDmaFactory {
-    pub fn new(mmio: MmioRegion, pair: u8) -> Self {
+    pub fn new(mmio: MmioRegion, pair: u8, dma: narf_io::DmaDevice) -> Self {
         // Validated pairing (#1707): pair >= 3 would put capture
         // on a nonexistent RX id; fail at bind, not at first
         // capture start.
@@ -590,6 +597,7 @@ impl AcpSdwDmaFactory {
             stream_id_for(Direction::Capture, pair).expect("SDW0 has three TX/RX channel pairs");
         Self {
             mmio,
+            dma,
             tx,
             rx,
             claims: Arc::new(IrqSafeSpinLock::new([false; SDW0_STREAMS])),
@@ -604,7 +612,10 @@ impl PayloadEngineFactory for AcpSdwDmaFactory {
             Direction::Capture => self.rx,
         };
         Box::new(SdwDma::new(
-            AcpDmaRegs { mmio: self.mmio },
+            AcpDmaRegs {
+                mmio: self.mmio,
+                dma: self.dma.clone(),
+            },
             stream,
             self.claims.clone(),
         ))
@@ -665,6 +676,9 @@ impl FakeRegs {
 
 #[cfg(feature = "kernel-test")]
 impl DmaRegs for FakeRegs {
+    fn dma(&self) -> narf_io::DmaDevice {
+        narf_io::DmaDevice::coherent()
+    }
     fn read(&self, offset: u64) -> u32 {
         self.read_reg(offset)
     }

@@ -80,8 +80,11 @@ impl DebugIni {
     }
 
     /// `iwl_dbg_tlv_init_cfg` with `iwl_dbg_tlv_alloc_fragments`: existing
-    /// fragments are cleared, a DRAM id without any is allocated.
-    fn init_cfg(&mut self, family: Family) {
+    /// fragments are cleared, a DRAM id without any is allocated. The
+    /// fragments are device DMA (`spans()` publishes their `dma_addr` to
+    /// firmware), so they are allocated for the function's requester,
+    /// never as CPU staging or unscoped coherent memory.
+    fn init_cfg(&mut self, family: Family, device: &DmaDevice) {
         let frags = &mut self.frags;
         self.ini.init_cfg(|ini, id| {
             if !frags[id].is_empty() {
@@ -93,7 +96,9 @@ impl DebugIni {
                 Ok(None) => return true,
                 Err(()) => return false,
             };
-            match debug_ini::allocate_fragments(plan, |bytes| dma_alloc(bytes as usize).ok()) {
+            match debug_ini::allocate_fragments(plan, |bytes| {
+                dma_alloc_for(device, bytes as usize).ok()
+            }) {
                 Ok(list) => {
                     frags[id] = list.into_iter().map(|(buffer, _)| buffer).collect();
                     true
@@ -191,10 +196,11 @@ impl Hardware {
         }
         let family = self.debug_family();
         let frag_support = self.firmware_capa(debug_ini::CAPA_DRAM_FRAG);
+        let dma_device = self.dma_device.clone();
         let Some(debug) = self.resources.debug.as_deref_mut() else {
             return;
         };
-        debug.init_cfg(family);
+        debug.init_cfg(family, &dma_device);
         if let (true, Some(first)) = (frag_support, debug.frags[debug_ini::DBGC1].first()) {
             let spans: Vec<Vec<(u64, u32)>> = (0..debug_ini::ALLOCATION_NUM)
                 .map(|id| debug.spans(id))

@@ -74,7 +74,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as FmtWrite;
 
-use narf_aml::sync::register_notify_handler;
+use narf_aml::sync::register_notify_handler_in_domain;
 use narf_input::{push_key, KeyCode};
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -174,7 +174,11 @@ pub fn register_video_notify(device_path: &str) {
         }
         g.push(String::from(device_path));
     }
-    register_notify_handler(device_path, video_notify_handler);
+    register_notify_handler_in_domain(
+        device_path,
+        video_notify_handler,
+        narf_lib::id::DomainId::DRIVER_3,
+    );
 }
 
 /// `NotifyHandler` adapter for `narf_aml::sync::dispatch_notify`:

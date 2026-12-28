@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use alloc::vec::Vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::{run, Ec, EcIo, EcPorts, EventSource, Transaction, COMMAND_ATTEMPTS, STORM_THRESHOLD};
 use crate::ec::{FakeEcIo, CMD_QR_EC, CMD_RD_EC, CMD_WR_EC};
@@ -58,7 +58,7 @@ impl EcIo for Model {
 const DELAY_MS: u64 = 2;
 
 fn ec_transaction_reads_writes_and_restarts() -> TestResult {
-    let ec = IrqSafeSpinLock::new(Ec::new());
+    let ec = SharedRegistryLock::new(Ec::new());
     let mut io = Model::new(0);
     let write = run(
         &ec,
@@ -167,7 +167,7 @@ fn ec_event_is_submitted_once_until_queried() -> TestResult {
     static SUBMITTED: AtomicU32 = AtomicU32::new(0);
     SUBMITTED.store(0, Ordering::Release);
     let submitted = || SUBMITTED.load(Ordering::Acquire);
-    let ec = IrqSafeSpinLock::new(with_events(|| {
+    let ec = SharedRegistryLock::new(with_events(|| {
         SUBMITTED.fetch_add(1, Ordering::AcqRel);
     }));
     let mut io = Model::new(0);

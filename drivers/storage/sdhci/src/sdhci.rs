@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! SD Host Controller — clean-room.
 //!
@@ -114,7 +115,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use narf_bus::{map_bar, BusDevice, BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, Write};
-use narf_io::{alloc_coherent_masked, DmaBuffer, DmaDirection};
+use narf_io::{DmaBuffer, DmaDirection};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -837,9 +838,18 @@ impl DmaEngine {
     /// buffer outside the window is refused, never programmed:
     /// the device would address memory it cannot reach.
     pub fn new(mode: DmaMode, constraint: DmaConstraint) -> Result<Self, ()> {
+        Self::new_for(&narf_io::DmaDevice::coherent(), mode, constraint)
+    }
+
+    pub fn new_for(
+        dma: &narf_io::DmaDevice,
+        mode: DmaMode,
+        constraint: DmaConstraint,
+    ) -> Result<Self, ()> {
         let window = match constraint {
             DmaConstraint::Unconstrained => None,
-            DmaConstraint::Window(w) => Some(w),
+            DmaConstraint::Window(w) if dma.iommu_domain().is_none() => Some(w),
+            DmaConstraint::Window(_) => None,
             DmaConstraint::PioOnly => return Err(()),
         };
         let mask = match window {
@@ -855,7 +865,8 @@ impl DmaEngine {
             }
         };
         let table = if mode.is_adma() {
-            let t = alloc_coherent_masked(ADMA_TABLE_BYTES, DomainId::DRIVER_0, mask)
+            let t = dma
+                .alloc_coherent_masked(ADMA_TABLE_BYTES, DomainId::DRIVER_1, mask)
                 .map_err(|_| ())?;
             if t.dma_addr().raw() & 0x7 != 0 || t.len() < ADMA_TABLE_BYTES {
                 return Err(());
@@ -864,8 +875,9 @@ impl DmaEngine {
         } else {
             None
         };
-        let bounce =
-            alloc_coherent_masked(DMA_CHUNK_BYTES, DomainId::DRIVER_0, mask).map_err(|_| ())?;
+        let bounce = dma
+            .alloc_coherent_masked(DMA_CHUNK_BYTES, DomainId::DRIVER_1, mask)
+            .map_err(|_| ())?;
         if bounce.len() < DMA_CHUNK_BYTES
             || bounce.dma_addr().raw() & 0x3 != 0
             || bounce
@@ -1069,6 +1081,7 @@ impl SdhciTransport for MmioTransport {
 }
 
 pub struct Sdhci {
+    dma_device: narf_io::DmaDevice,
     io: alloc::sync::Arc<dyn SdhciTransport>,
     pub card: IrqSafeSpinLock<Option<SdCard>>,
     /// Negotiated data-path profile (identification profile until
@@ -1173,7 +1186,10 @@ impl Sdhci {
             }
         }
 
-        Self::bring_up_transport(
+        let dma = narf_bus::dma::configure_masked(device, u64::MAX)
+            .map_err(|_| SdhciError::BarMapFailed)?;
+        Self::bring_up_transport_for(
+            dma,
             alloc::sync::Arc::new(MmioTransport { region: mmio }),
             false,
             DmaConstraint::Unconstrained,
@@ -1188,7 +1204,22 @@ impl Sdhci {
         broken_cd: bool,
         dma_constraint: DmaConstraint,
     ) -> Result<Self, SdhciError> {
+        Self::bring_up_transport_for(
+            narf_io::DmaDevice::coherent(),
+            io,
+            broken_cd,
+            dma_constraint,
+        )
+    }
+
+    pub fn bring_up_transport_for(
+        dma_device: narf_io::DmaDevice,
+        io: alloc::sync::Arc<dyn SdhciTransport>,
+        broken_cd: bool,
+        dma_constraint: DmaConstraint,
+    ) -> Result<Self, SdhciError> {
         let me = Sdhci {
+            dma_device,
             io,
             card: IrqSafeSpinLock::new(None),
             path: IrqSafeSpinLock::new(DataPath::identification()),
@@ -2158,7 +2189,7 @@ impl Sdhci {
         // admits a second engine over the first.
         if self.dma_constraint != DmaConstraint::PioOnly && self.dma.lock().is_none() {
             if let Some(mode) = select_dma_mode(spec_version, caps) {
-                match DmaEngine::new(mode, self.dma_constraint) {
+                match DmaEngine::new_for(&self.dma_device, mode, self.dma_constraint) {
                     Ok(engine) => {
                         *self.dma.lock() = Some(engine);
                         path.dma_mode = Some(mode);
@@ -2170,7 +2201,11 @@ impl Sdhci {
                             && caps & CAPS_CAN_DO_SDMA != 0
                             && caps & CAPS_CAN_64BIT == 0
                         {
-                            if let Ok(engine) = DmaEngine::new(DmaMode::Sdma, self.dma_constraint) {
+                            if let Ok(engine) = DmaEngine::new_for(
+                                &self.dma_device,
+                                DmaMode::Sdma,
+                                self.dma_constraint,
+                            ) {
                                 *self.dma.lock() = Some(engine);
                                 path.dma_mode = Some(DmaMode::Sdma);
                             }
@@ -2836,6 +2871,11 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     if CONTROLLER.lock().is_some() {
         return Ok(());
     }
+    // Attach the requester before enabling DMA; bring-up negotiates
+    // the hardware mask and retains the same default domain.
+    narf_bus::pci::prepare_memory_probe(&cap, &device)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    narf_bus::dma::configure(&device).map_err(|_| narf_bus::ProbeError::BadDevice)?;
     narf_bus::pci::set_command(
         &cap,
         &device,
@@ -3214,6 +3254,7 @@ fn with_controller_inner<R>(f: impl FnOnce(&Sdhci) -> R, is_io: bool) -> Option<
 #[cfg(any(test, feature = "kernel-test"))]
 pub fn __install_for_test(transport: alloc::sync::Arc<dyn SdhciTransport>) {
     *CONTROLLER.lock() = Some(Sdhci {
+        dma_device: narf_io::DmaDevice::coherent(),
         io: transport,
         card: IrqSafeSpinLock::new(None),
         path: IrqSafeSpinLock::new(DataPath::identification()),

@@ -538,6 +538,17 @@ pub(super) fn unmap_pages(anchor: usize, pages: &[(u64, PhysAddr)]) {
 /// taken. Kernel tests read it to show which truncates take none.
 pub(crate) static TRUNCATE_SPACE_VISITS: AtomicU64 = AtomicU64::new(0);
 
+/// The filesystem page cache's `try_to_unmap` hook
+/// (`narf_filesystem::page_cache::install_unmap_hook`): the frames `pages`, each
+/// with its byte offset in the file `anchor`, are out of the cache.
+fn unmap_cached_pages(anchor: usize, pages: &[(u64, u64)]) {
+    let pages: Vec<(u64, PhysAddr)> = pages
+        .iter()
+        .map(|&(offset, phys)| (offset, PhysAddr::new(phys)))
+        .collect();
+    unmap_pages(anchor, &pages);
+}
+
 struct MappingOwner {
     /// This row's place in its file's reverse map.
     mapper: FileMapper,
@@ -842,6 +853,19 @@ pub(crate) fn release_retired(address_space_id: u64) {
         mine
     };
     RETIRED_ROWS.fetch_sub(mine.len() as u64, Ordering::Release);
+    // vm_ops->close waits (FUSE writeback) before munmap returns, once
+    // per file however many of its mappings went.
+    let mut waited: Vec<usize> = Vec::new();
+    for (_, owner) in &mine {
+        let identity = owner.ops.mmap_backing_identity();
+        if waited.contains(&identity) {
+            continue;
+        }
+        waited.push(identity);
+        if let Some(close) = owner.ops.mmap_closed() {
+            let _ = crate::handlers::poll_blocking(close);
+        }
+    }
     drop(mine);
 }
 
@@ -5744,7 +5768,7 @@ pub(crate) use writeback::shrink_all_for_test;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use writeback::BATCH_PAGES as WRITEBACK_BATCH_PAGES;
 pub(crate) use writeback::{
-    device_mapped, forget_device, read_epoch, sync_all_files_async, write_and_note,
+    device_mapped, forget_device, read_epoch, sync_all_files_async, write_and_note_with_options,
 };
 pub(crate) use writeback::{
     fallocate_serialized, flush_file_for_read, overlay_dirty, size_change_serialized,

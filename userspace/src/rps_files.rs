@@ -16,6 +16,8 @@ extern crate alloc;
 
 use alloc::string::String;
 
+use narf_net::iface::DevUid;
+
 /// `CAP_NET_ADMIN`.
 const CAP_NET_ADMIN: u32 = 12;
 
@@ -25,9 +27,8 @@ fn rx_queue_count(dev: &str) -> u16 {
 
 /// What the stack calls the device of the sysfs key `dev`, which may be a
 /// namespace's own `lo`.
-fn queue_dev(dev: &str) -> Option<u64> {
-    let dev = narf_net::iface::snapshot_by_sysfs_key(dev)?;
-    Some(narf_net::rps::queue_dev(dev.net_ns_id, dev.ifindex))
+fn queue_dev(dev: &str) -> Option<DevUid> {
+    narf_net::iface::snapshot_by_sysfs_key(dev).map(|dev| dev.uid)
 }
 
 fn rx_queue_show(dev: &str, queue: u16, attr: &str) -> String {
@@ -60,7 +61,7 @@ fn rx_queue_store(dev: &str, queue: u16, attr: &str, data: &[u8]) -> Result<(), 
 /// of `dev`, in the device's namespace.
 fn rx_queue_added(dev: &str, queue: u16) {
     if let Some(d) = narf_net::iface::snapshot_by_sysfs_key(dev) {
-        narf_net::rps::rx_queue_default_mask(d.net_ns_id, d.ifindex, queue);
+        narf_net::rps::rx_queue_default_mask(d.net_ns_id, d.uid, queue);
     }
 }
 

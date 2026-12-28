@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Dataset Management / Write Zeroes smokes (#927): a fake
 //! controller that captures the SQEs the driver posts and the
@@ -53,10 +54,10 @@ impl Drop for FakeCtrl {
 }
 
 fn fake_controller(oncs: u16, nsze: u64, cqe0_status: u16) -> Option<FakeCtrl> {
-    let sq = alloc_coherent(4096, DomainId::DRIVER_0).ok()?;
-    let cq = alloc_coherent(4096, DomainId::DRIVER_0).ok()?;
-    let bar = alloc_coherent(8192, DomainId::DRIVER_0).ok()?;
-    let dsm = alloc_coherent(4096, DomainId::DRIVER_0).ok()?;
+    let sq = alloc_coherent(4096, DomainId::DRIVER_1).ok()?;
+    let cq = alloc_coherent(4096, DomainId::DRIVER_1).ok()?;
+    let bar = alloc_coherent(8192, DomainId::DRIVER_1).ok()?;
+    let dsm = alloc_coherent(4096, DomainId::DRIVER_1).ok()?;
     let sq_ptr = sq.cpu_ptr::<u8>();
     let cq_ptr = cq.cpu_ptr::<u8>();
     let dsm_ptr = dsm.cpu_ptr::<u8>();
@@ -117,8 +118,16 @@ fn fake_controller(oncs: u16, nsze: u64, cqe0_status: u16) -> Option<FakeCtrl> {
         ids: NsIds::default(),
     }];
     ctrl.dsm_page = Some(dsm);
-    ctrl.io_queues
-        .push(IoQueue::new(1, FAKE_DEPTH, sq, cq, bar_region, 4, None));
+    ctrl.io_queues.push(IoQueue::new(
+        narf_io::DmaDevice::coherent(),
+        1,
+        FAKE_DEPTH,
+        sq,
+        cq,
+        bar_region,
+        4,
+        None,
+    ));
     // Every slot already holds its command's completion: one per look, so
     // the reaper does not consume command k+1's entry before it is posted.
     super::mq::REAP_ONE_FOR_TEST.store(true, core::sync::atomic::Ordering::Release);
@@ -485,7 +494,7 @@ kernel_test_in!("drivers/nvme", smoke_nvme_queued_discard_sqe);
 /// which is OACS: firmware update (bit 2) passed for Dataset Management and
 /// namespace management (bit 3) for Write Zeroes.
 fn smoke_nvme_oncs_is_not_oacs() -> TestResult {
-    let Ok(page) = alloc_coherent(4096, DomainId::DRIVER_0) else {
+    let Ok(page) = alloc_coherent(4096, DomainId::DRIVER_1) else {
         return TestResult::Skip("coherent alloc unavailable");
     };
     let parse = |oacs: u16, oncs: u16| {

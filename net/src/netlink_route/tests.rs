@@ -1097,12 +1097,10 @@ narf_kernel_test::kernel_test_in!("net/netlink_route", getqdisc_dump_ignores_ifi
 fn absent_optional_collections_return_empty_completed_dumps() -> narf_kernel_test::TestResult {
     // Each request carries its full family header. RTM_GETADDRLABEL is only
     // registered for PF_INET6 and RTM_GETMDB only for PF_BRIDGE.
+    // Filters, actions and nexthop objects do not exist yet.
     for (msg_type, family, hdrlen) in [
-        (RTM_GETTCLASS, 0, 20),
         (RTM_GETTFILTER, 0, 20),
         (RTM_GETACTION, 0, 4),
-        (RTM_GETADDRLABEL, AF_INET6, 12),
-        (RTM_GETMDB, dump::AF_BRIDGE, 8),
         (RTM_GETNEXTHOP, 0, 8),
     ] {
         let mut body = vec![0u8; hdrlen];
@@ -1126,6 +1124,19 @@ narf_kernel_test::kernel_test_in!(
     "net/netlink_route",
     absent_optional_collections_return_empty_completed_dumps
 );
+
+fn getaddrlabel_reports_the_default_table() -> narf_kernel_test::TestResult {
+    // Linux seeds ten defaults (`ip6addrlbl_init_table`).
+    let mut body = vec![0u8; 12];
+    body[0] = AF_INET6;
+    let request = frame_message(RTM_GETADDRLABEL, NLM_F_REQUEST | NLM_F_DUMP, 71, 0, &body);
+    let msgs = build_dump(&request);
+    narf_kernel_test::kt_assert!(msgs.len() >= 11, "defaults plus DONE: {}", msgs.len());
+    narf_kernel_test::kt_assert_eq!(hdr_of(&msgs[0]).1, 72); // RTM_NEWADDRLABEL
+    narf_kernel_test::kt_assert_eq!(hdr_of(msgs.last().unwrap()).1, NLMSG_DONE);
+    narf_kernel_test::TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("net/netlink_route", getaddrlabel_reports_the_default_table);
 
 fn unsupported_request_yields_eopnotsupp_error() -> narf_kernel_test::TestResult {
     // RTM_GETLINK is 18; use a bogus type the responder doesn't handle.
@@ -2607,7 +2618,7 @@ fn a_namespace_keeps_its_configuration_to_itself() -> narf_kernel_test::TestResu
         // One entry more than `MAX_CONFIGURED` is ENOBUFS, elsewhere it is not.
         // An address of the namespace's own `lo` counts like any other.
         let on_lo = crate::iface::LoopbackChange::AddIpv4([127, 0, 9, 1], 8);
-        if crate::iface::change_namespace_loopback(NET, on_lo) != Some(true) {
+        if crate::iface::change_namespace_loopback(NET, on_lo) != Ok(true) {
             return Err("no address on the namespace's lo");
         }
         crate::route::fill_rules_for_test(NET, MAX_CONFIGURED - 1);
@@ -3106,7 +3117,6 @@ fn setlink_renames_and_moves_with_a_name() -> narf_kernel_test::TestResult {
         let theirs = index_in(NET_BY_FD, "nlrename1");
         let plain = ifinfo_with(index, 0, &[(link_ops::IFLA_NET_NS_FD, &fd)]);
         if theirs == 0
-            || theirs == index
             || link_request(RTM_SETLINK, 0, &plain) != -EEXIST
             || index_in(0, "nlrename1") != index
         {
@@ -3116,8 +3126,13 @@ fn setlink_renames_and_moves_with_a_name() -> narf_kernel_test::TestResult {
             (link_ops::IFLA_NET_NS_FD, &fd[..]),
             (IFLA_IFNAME, &b"nlrename2\0"[..]),
         ];
-        if link_request(RTM_SETLINK, 0, &ifinfo_with(index, 0, &named)) != 0
-            || index_in(NET_BY_FD, "nlrename2") != index
+        let moved = link_request(RTM_SETLINK, 0, &ifinfo_with(index, 0, &named));
+        let number = index_in(NET_BY_FD, "nlrename2");
+        // It keeps its number unless the other device has that one.
+        if moved != 0
+            || number == 0
+            || number == theirs
+            || (number != index && theirs != index)
             || index_in(NET_BY_FD, "nlrename1") != theirs
         {
             return Err("a move with a new name failed");

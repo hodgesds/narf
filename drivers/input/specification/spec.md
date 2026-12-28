@@ -14,6 +14,11 @@ rearms it after servicing the device.
 
 ## 3. Public interface
 
+AMD SFH `DmaReportBuffers::new_for(dma, domain)` retains the probed MP2
+requester for every later report allocation. The legacy `new(domain)` is a
+direct-DMA fixture provider and refuses allocation under PerDomain mode.
+
+
 `i2c_hid_bind::bind_all()` binds each device once and starts its report pump.
 Each device binds to the I2C client its adapter's registration created from
 ACPI (`client::find_acpi_client`), marked bound while the pump runs; the

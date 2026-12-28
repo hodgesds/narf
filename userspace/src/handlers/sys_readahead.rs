@@ -54,7 +54,7 @@ pub(crate) fn sys_readahead(ctx: &mut dyn TrapContext) {
             // mapping of this fd faults through — so the pages land
             // under the identity later faults look up.
             super::handler_sys_read::init_file_readahead(
-                &endpoint.description,
+                &endpoint,
                 endpoint.ops.stat().mode.file_type,
             );
             super::handler_sys_fadvise64::force_readahead(&endpoint, offset, count);

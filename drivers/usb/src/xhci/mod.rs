@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
 //
 // Interrupt allocation and placement follow Linux
 // drivers/usb/host/xhci-pci.c (xhci_try_enable_msi), at ~/git/linux
 // ecd997b0189a.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! xHCI 1.2 USB 3.x host controller driver — clean-room.
 //!
@@ -76,7 +77,7 @@ use narf_bus::{
     MsixTable,
 };
 use narf_capabilities::{Cap, Write};
-use narf_io::{alloc_coherent, DmaBuffer};
+use narf_io::{dma_alloc_coherent, DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -536,6 +537,8 @@ pub struct XhciCaps {
 }
 
 pub struct Xhci {
+    /// Per-host requester domain for rings, contexts and transfer staging.
+    dma: DmaDevice,
     pub mmio: MmioRegion,
     pub caps: XhciCaps,
     /// Offset to the operational registers.
@@ -1531,6 +1534,8 @@ impl Xhci {
         cap: &Cap<BusDeviceCap, Write>,
         mmio: MmioRegion,
     ) -> Result<Self, XhciError> {
+        let dma =
+            narf_bus::dma::configure_masked(device, u64::MAX).map_err(|_| XhciError::NoMemory)?;
         if mmio.len < 0x20 {
             return Err(XhciError::BarMapFailed);
         }
@@ -1577,7 +1582,7 @@ impl Xhci {
         // HCCPARAMS1.AC64 (bit 0): 1 = 64-bit DMA addresses supported,
         // 0 = controller can only consume <4 GiB phys addrs. The
         // driver hands the controller `alloc_coherent` buffers
-        // straight from `DomainId::DRIVER_0`, which does NOT cap to
+        // straight from `DomainId::HOST`, which does NOT cap to
         // 32-bit on a 64-bit kernel; if AC64=0 the controller would
         // truncate the high 32 bits of any DCBAA/Command-Ring/ERST
         // pointer and corrupt arbitrary DRAM. Renoir + Phoenix are
@@ -1830,7 +1835,8 @@ impl Xhci {
         // Allocate the Device Context Base Address Array. Spec
         // requires a 64-byte-aligned (max_slots+1) * 8-byte array.
         // One 4 KiB page covers up to 511 slots — plenty.
-        let dcbaa = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| XhciError::NoMemory)?;
+        let dcbaa =
+            dma_alloc_coherent(&dma, 4096, DomainId::HOST).map_err(|_| XhciError::NoMemory)?;
         let dcbaa_phys = dcbaa.dma_addr().raw();
 
         // Allocate the Command Ring. 4 KiB = 256 TRBs (each 16 bytes).
@@ -1839,7 +1845,8 @@ impl Xhci {
         // the link's cycle bit to 0 — submit_command flips it (and
         // toggles the producer cycle state) the first time it wraps,
         // matching the controller's PCS=1 dequeue state.
-        let cmd_ring = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| XhciError::NoMemory)?;
+        let cmd_ring =
+            dma_alloc_coherent(&dma, 4096, DomainId::HOST).map_err(|_| XhciError::NoMemory)?;
         let cmd_phys = cmd_ring.dma_addr().raw();
         let cmd_link_off = ((CMD_RING_TRBS - 1) * 16) as u64;
         let cmd_link_addr = cmd_phys + cmd_link_off;
@@ -1847,19 +1854,20 @@ impl Xhci {
         // SAFETY: identity-mapped DMA, in-page.
         unsafe {
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(cmd_link_addr).kernel_mut_ptr::<u32>(),
+                (cmd_ring).cpu_mut_ptr_at::<u32>((cmd_link_addr) - (cmd_ring).dma_addr().raw()),
                 cmd_phys as u32,
             );
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(cmd_link_addr + 4).kernel_mut_ptr::<u32>(),
+                (cmd_ring).cpu_mut_ptr_at::<u32>((cmd_link_addr + 4) - (cmd_ring).dma_addr().raw()),
                 (cmd_phys >> 32) as u32,
             );
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(cmd_link_addr + 8).kernel_mut_ptr::<u32>(),
+                (cmd_ring).cpu_mut_ptr_at::<u32>((cmd_link_addr + 8) - (cmd_ring).dma_addr().raw()),
                 0,
             );
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(cmd_link_addr + 12).kernel_mut_ptr::<u32>(),
+                (cmd_ring)
+                    .cpu_mut_ptr_at::<u32>((cmd_link_addr + 12) - (cmd_ring).dma_addr().raw()),
                 cmd_link_d3,
             );
         }
@@ -1875,7 +1883,8 @@ impl Xhci {
         let scratch = if max_scratch > 0 {
             // One page holds 512 8-byte pointers — plenty for any
             // realistic scratchpad count (max 1023 per spec).
-            let sb = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| XhciError::NoMemory)?;
+            let sb =
+                dma_alloc_coherent(&dma, 4096, DomainId::HOST).map_err(|_| XhciError::NoMemory)?;
             let sb_phys = sb.dma_addr().raw();
             // PAGESIZE register tells us the natural scratchpad
             // page size; xHCI 1.2 §5.4.3 says it's a bitmap where
@@ -1896,13 +1905,14 @@ impl Xhci {
             // controller pointers).
             scratch_pages.reserve(max_scratch as usize);
             for i in 0..max_scratch as usize {
-                let p = alloc_coherent(page_size, DomainId::DRIVER_0)
+                let p = dma_alloc_coherent(&dma, page_size, DomainId::HOST)
                     .map_err(|_| XhciError::NoMemory)?;
                 // SAFETY: identity-mapped DMA.
                 unsafe {
                     core::ptr::write_volatile(
-                        narf_memory::PhysAddr::new(sb_phys + (i * 8) as u64)
-                            .kernel_mut_ptr::<u64>(),
+                        (sb).cpu_mut_ptr_at::<u64>(
+                            (sb_phys + (i * 8) as u64) - (sb).dma_addr().raw(),
+                        ),
                         p.dma_addr().raw(),
                     );
                 }
@@ -1948,9 +1958,10 @@ impl Xhci {
         // programmed before ERSTBA per spec §5.5.2.3.2 so the
         // controller knows how big the table is when it walks it.
         let event_ring =
-            alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| XhciError::NoMemory)?;
+            dma_alloc_coherent(&dma, 4096, DomainId::HOST).map_err(|_| XhciError::NoMemory)?;
         let er_phys = event_ring.dma_addr().raw();
-        let erst = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| XhciError::NoMemory)?;
+        let erst =
+            dma_alloc_coherent(&dma, 4096, DomainId::HOST).map_err(|_| XhciError::NoMemory)?;
         let erst_phys = erst.dma_addr().raw();
         // ERST entry layout (16 bytes, §6.5):
         //   +0  Ring Segment Base (64-bit, 64-byte aligned)
@@ -2143,7 +2154,7 @@ impl Xhci {
             // SAFETY: identity-mapped DMA.
             let d3 = unsafe {
                 core::ptr::read_volatile(
-                    narf_memory::PhysAddr::new(er_addr + 12).kernel_ptr::<u32>(),
+                    (event_ring).cpu_ptr_at::<u32>((er_addr + 12) - (event_ring).dma_addr().raw()),
                 )
             };
             if d3 & TRB_CYCLE_BIT == 0 {
@@ -2199,6 +2210,7 @@ impl Xhci {
         };
 
         Ok(Self {
+            dma,
             mmio,
             caps,
             op_off,
@@ -2441,7 +2453,12 @@ impl Xhci {
         let _ = msix.alloc_vector().ok_or(XhciError::NoMemory)?;
         // Install the IDT handler BEFORE enabling MSI-X so an early
         // vector firing cannot land before xhci_isr is bound.
-        narf_interrupts::install_handler(v, xhci_isr);
+        narf_interrupts::install_handler_named_domain_once(
+            v,
+            "xhci",
+            xhci_isr_entry,
+            DomainId::HOST.raw(),
+        );
         // On aarch64 this maps the GIC ITS event (EventID=v) to the
         // chosen CPU's collection.
         // SAFETY: caller holds the BusDeviceCap; we own the MSI-X
@@ -2463,7 +2480,12 @@ impl Xhci {
         let v = narf_interrupts::vector::alloc().map_err(|_| XhciError::NoMemory)?;
         // Install the IDT handler BEFORE enabling MSI so an early
         // vector firing cannot land before xhci_isr is bound.
-        narf_interrupts::install_handler(v, xhci_isr);
+        narf_interrupts::install_handler_named_domain_once(
+            v,
+            "xhci",
+            xhci_isr_entry,
+            DomainId::HOST.raw(),
+        );
         // SAFETY: caller holds the BusDeviceCap; `cfg` was built by
         // `enable_msi` from that live cap and is `&mut`-borrowed here,
         // so no other writer can touch this device's cfg space during
@@ -2487,7 +2509,12 @@ impl Xhci {
     fn try_enable_msi(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice) -> Result<u8, XhciError> {
         let mut cfg = narf_bus::msi::enable_msi(cap, device, 1).map_err(|_| XhciError::NoMemory)?;
         let alloc = narf_bus::brcmstb::msi_alloc().ok_or(XhciError::NoMemory)?;
-        narf_interrupts::install_handler(alloc.vector, xhci_isr);
+        narf_interrupts::install_handler_named_domain_once(
+            alloc.vector,
+            "xhci",
+            xhci_isr_entry,
+            DomainId::HOST.raw(),
+        );
         // SAFETY: cfg exclusively owned via the cap; handler
         // installed above; message programmed before MSI Enable.
         let programmed =
@@ -2560,7 +2587,12 @@ impl Xhci {
         // Real ISR — drains the event ring + acknowledges IP.
         // PCI INTx is level-triggered: without the IMAN.IP write
         // the line stays asserted and the IRQ re-fires forever.
-        narf_interrupts::install_handler(v, xhci_isr);
+        narf_interrupts::install_handler_named_domain_once(
+            v,
+            "xhci",
+            xhci_isr_entry,
+            DomainId::HOST.raw(),
+        );
         // Program IOAPIC: PCI INTx is level / active-low.
         // SAFETY: vector + handler set above before the route.
         let ok = unsafe {
@@ -3138,7 +3170,8 @@ impl Xhci {
             // SAFETY: Valid MMIO bounds or trusted driver environment
             unsafe {
                 core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(link_addr + 12).kernel_mut_ptr::<u32>(),
+                    (self.cmd_ring)
+                        .cpu_mut_ptr_at::<u32>((link_addr + 12) - (self.cmd_ring).dma_addr().raw()),
                     link_d3,
                 );
             }
@@ -3157,15 +3190,18 @@ impl Xhci {
         // SAFETY: identity-mapped DMA page; trb_off in-range.
         unsafe {
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(trb_addr).kernel_mut_ptr::<u32>(),
+                (self.cmd_ring)
+                    .cpu_mut_ptr_at::<u32>((trb_addr) - (self.cmd_ring).dma_addr().raw()),
                 dword0,
             );
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(trb_addr + 4).kernel_mut_ptr::<u32>(),
+                (self.cmd_ring)
+                    .cpu_mut_ptr_at::<u32>((trb_addr + 4) - (self.cmd_ring).dma_addr().raw()),
                 dword1,
             );
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(trb_addr + 8).kernel_mut_ptr::<u32>(),
+                (self.cmd_ring)
+                    .cpu_mut_ptr_at::<u32>((trb_addr + 8) - (self.cmd_ring).dma_addr().raw()),
                 dword2,
             );
         }
@@ -3174,7 +3210,8 @@ impl Xhci {
         // SAFETY: same.
         unsafe {
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(trb_addr + 12).kernel_mut_ptr::<u32>(),
+                (self.cmd_ring)
+                    .cpu_mut_ptr_at::<u32>((trb_addr + 12) - (self.cmd_ring).dma_addr().raw()),
                 dword3,
             );
         }
@@ -3206,7 +3243,10 @@ impl Xhci {
         self.event_ring.sync(trb_off as usize, 16);
         // SAFETY: identity-mapped DMA page; deq in-range.
         let d3 = unsafe {
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(trb_addr + 12).kernel_ptr::<u32>())
+            core::ptr::read_volatile(
+                (self.event_ring)
+                    .cpu_ptr_at::<u32>((trb_addr + 12) - (self.event_ring).dma_addr().raw()),
+            )
         };
         if (d3 & TRB_CYCLE_BIT) != *ccs_g {
             return None;
@@ -3214,15 +3254,24 @@ impl Xhci {
         device_dma_barrier();
         // SAFETY: same.
         let d0 = unsafe {
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(trb_addr).kernel_ptr::<u32>())
+            core::ptr::read_volatile(
+                (self.event_ring)
+                    .cpu_ptr_at::<u32>((trb_addr) - (self.event_ring).dma_addr().raw()),
+            )
         };
         // SAFETY: same.
         let d1 = unsafe {
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(trb_addr + 4).kernel_ptr::<u32>())
+            core::ptr::read_volatile(
+                (self.event_ring)
+                    .cpu_ptr_at::<u32>((trb_addr + 4) - (self.event_ring).dma_addr().raw()),
+            )
         };
         // SAFETY: same.
         let d2 = unsafe {
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(trb_addr + 8).kernel_ptr::<u32>())
+            core::ptr::read_volatile(
+                (self.event_ring)
+                    .cpu_ptr_at::<u32>((trb_addr + 8) - (self.event_ring).dma_addr().raw()),
+            )
         };
         *deq_g += 1;
         if *deq_g >= ER_SEG_TRBS {
@@ -3582,11 +3631,20 @@ impl Xhci {
     /// TRB type of the command published at `command` (read before any
     /// No Op rewrite).
     fn command_trb_type(&self, command: u64) -> u32 {
-        // SAFETY: `command` is a TRB pointer inside the identity-mapped
-        // command ring page this controller published it on.
-        let d3 = unsafe {
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(command + 12).kernel_ptr::<u32>())
+        let Some(offset) = command
+            .checked_sub(self.cmd_ring.dma_addr().raw())
+            .filter(|&offset| {
+                offset % 16 == 0
+                    && offset
+                        .checked_add(16)
+                        .is_some_and(|end| end <= self.cmd_ring.len() as u64)
+            })
+        else {
+            return 0;
         };
+        // SAFETY: checked aligned TRB extent in this controller's owned ring;
+        // the device address is never dereferenced as a CPU pointer.
+        let d3 = unsafe { core::ptr::read_volatile(self.cmd_ring.cpu_ptr_at::<u32>(offset + 12)) };
         (d3 & TRB_TYPE_MASK) >> TRB_TYPE_SHIFT
     }
 
@@ -3659,7 +3717,8 @@ impl Xhci {
             // command ring page.
             let d3 = unsafe {
                 core::ptr::read_volatile(
-                    narf_memory::PhysAddr::new(pointer + 12).kernel_ptr::<u32>(),
+                    (self.cmd_ring)
+                        .cpu_ptr_at::<u32>((pointer + 12) - (self.cmd_ring).dma_addr().raw()),
                 )
             };
             d3 & TRB_CYCLE_BIT
@@ -3691,18 +3750,22 @@ impl Xhci {
             // command ring the controller is stopped on.
             unsafe {
                 let d3 = core::ptr::read_volatile(
-                    narf_memory::PhysAddr::new(trb + 12).kernel_ptr::<u32>(),
+                    (self.cmd_ring)
+                        .cpu_ptr_at::<u32>((trb + 12) - (self.cmd_ring).dma_addr().raw()),
                 );
                 for offset in [0u64, 4, 8] {
                     core::ptr::write_volatile(
-                        narf_memory::PhysAddr::new(trb + offset).kernel_mut_ptr::<u32>(),
+                        (self.cmd_ring).cpu_mut_ptr_at::<u32>(
+                            (trb + offset) - (self.cmd_ring).dma_addr().raw(),
+                        ),
                         0,
                     );
                 }
                 self.cmd_ring.sync(entry * 16, 16);
                 device_dma_barrier();
                 core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(trb + 12).kernel_mut_ptr::<u32>(),
+                    (self.cmd_ring)
+                        .cpu_mut_ptr_at::<u32>((trb + 12) - (self.cmd_ring).dma_addr().raw()),
                     (cmd_abort::TRB_NO_OP_COMMAND << TRB_TYPE_SHIFT) | (d3 & TRB_CYCLE_BIT),
                 );
             }
@@ -4406,11 +4469,14 @@ impl Xhci {
         // 64 bytes depending on HCCPARAMS1.CSZ. Worst case (CSZ=1):
         // 64 (Input Control) + 64 (Slot) + 64 × 31 (EP) = 2112 bytes
         // — still fits in one 4 KiB page.
-        let input = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| XhciError::NoMemory)?;
-        let dev_ctx = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| XhciError::NoMemory)?;
-        let ctrl_tr = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| XhciError::NoMemory)?;
+        let input =
+            dma_alloc_coherent(&self.dma, 4096, DomainId::HOST).map_err(|_| XhciError::NoMemory)?;
+        let dev_ctx =
+            dma_alloc_coherent(&self.dma, 4096, DomainId::HOST).map_err(|_| XhciError::NoMemory)?;
+        let ctrl_tr =
+            dma_alloc_coherent(&self.dma, 4096, DomainId::HOST).map_err(|_| XhciError::NoMemory)?;
         let ctrl_data =
-            alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| XhciError::NoMemory)?;
+            dma_alloc_coherent(&self.dma, 4096, DomainId::HOST).map_err(|_| XhciError::NoMemory)?;
 
         // SAFETY: fresh owned 4 KiB CPU mappings; zero before planting Link.
         unsafe {
@@ -4432,19 +4498,19 @@ impl Xhci {
         // SAFETY: identity-mapped DMA; offset in-page.
         unsafe {
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(ctrl_link_addr).kernel_mut_ptr::<u32>(),
+                (ctrl_tr).cpu_mut_ptr_at::<u32>((ctrl_link_addr) - (ctrl_tr).dma_addr().raw()),
                 ctrl_tr_phys as u32,
             );
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(ctrl_link_addr + 4).kernel_mut_ptr::<u32>(),
+                (ctrl_tr).cpu_mut_ptr_at::<u32>((ctrl_link_addr + 4) - (ctrl_tr).dma_addr().raw()),
                 (ctrl_tr_phys >> 32) as u32,
             );
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(ctrl_link_addr + 8).kernel_mut_ptr::<u32>(),
+                (ctrl_tr).cpu_mut_ptr_at::<u32>((ctrl_link_addr + 8) - (ctrl_tr).dma_addr().raw()),
                 0,
             );
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(ctrl_link_addr + 12).kernel_mut_ptr::<u32>(),
+                (ctrl_tr).cpu_mut_ptr_at::<u32>((ctrl_link_addr + 12) - (ctrl_tr).dma_addr().raw()),
                 ctrl_link_d3,
             );
         }
@@ -4486,7 +4552,7 @@ impl Xhci {
         // SAFETY: identity-mapped DMA; offsets in-page.
         unsafe {
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(input_ctrl + 4).kernel_mut_ptr::<u32>(),
+                (input).cpu_mut_ptr_at::<u32>((input_ctrl + 4) - (input).dma_addr().raw()),
                 (1 << 0) | (1 << 1),
             );
         }
@@ -4524,15 +4590,15 @@ impl Xhci {
         // SAFETY: same.
         unsafe {
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(slot_ctx).kernel_mut_ptr::<u32>(),
+                (input).cpu_mut_ptr_at::<u32>((slot_ctx) - (input).dma_addr().raw()),
                 slot_d0,
             );
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(slot_ctx + 4).kernel_mut_ptr::<u32>(),
+                (input).cpu_mut_ptr_at::<u32>((slot_ctx + 4) - (input).dma_addr().raw()),
                 slot_d1,
             );
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(slot_ctx + 8).kernel_mut_ptr::<u32>(),
+                (input).cpu_mut_ptr_at::<u32>((slot_ctx + 8) - (input).dma_addr().raw()),
                 slot_d2,
             );
         }
@@ -4548,19 +4614,19 @@ impl Xhci {
         // SAFETY: same.
         unsafe {
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(ep0_ctx + 4).kernel_mut_ptr::<u32>(),
+                (input).cpu_mut_ptr_at::<u32>((ep0_ctx + 4) - (input).dma_addr().raw()),
                 ep0_d1,
             );
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(ep0_ctx + 8).kernel_mut_ptr::<u32>(),
+                (input).cpu_mut_ptr_at::<u32>((ep0_ctx + 8) - (input).dma_addr().raw()),
                 trdp_lo,
             );
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(ep0_ctx + 12).kernel_mut_ptr::<u32>(),
+                (input).cpu_mut_ptr_at::<u32>((ep0_ctx + 12) - (input).dma_addr().raw()),
                 trdp_hi,
             );
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(ep0_ctx + 16).kernel_mut_ptr::<u32>(),
+                (input).cpu_mut_ptr_at::<u32>((ep0_ctx + 16) - (input).dma_addr().raw()),
                 8u32,
             ); // Avg TRB Len
         }
@@ -4798,7 +4864,8 @@ impl Xhci {
             (d.speed, words)
         };
 
-        let input = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| XhciError::NoMemory)?;
+        let input =
+            dma_alloc_coherent(&self.dma, 4096, DomainId::HOST).map_err(|_| XhciError::NoMemory)?;
         let input_phys = input.dma_addr().raw();
         // SAFETY: identity-mapped DMA, 4 KiB contiguous, just allocated.
         unsafe {
@@ -4824,7 +4891,9 @@ impl Xhci {
             core::ptr::write_volatile(input.cpu_mut_ptr_at::<u32>(4), 1 << 0);
             for (index, value) in [slot_d0, slot_d1, slot_d2, 0].into_iter().enumerate() {
                 core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(slot_ctx + index as u64 * 4).kernel_mut_ptr::<u32>(),
+                    (input).cpu_mut_ptr_at::<u32>(
+                        (slot_ctx + index as u64 * 4) - (input).dma_addr().raw(),
+                    ),
                     value,
                 );
             }
@@ -4860,7 +4929,8 @@ impl Xhci {
         }
 
         let mut claim = self.begin_context(slot_id)?;
-        let input = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| XhciError::NoMemory)?;
+        let input =
+            dma_alloc_coherent(&self.dma, 4096, DomainId::HOST).map_err(|_| XhciError::NoMemory)?;
         let input_phys = input.dma_addr().raw();
         // SAFETY: identity-mapped DMA, 4 KiB contiguous, just allocated.
         unsafe {
@@ -4875,7 +4945,7 @@ impl Xhci {
         // SAFETY: identity-mapped, in-page.
         unsafe {
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(input_ctrl + 4).kernel_mut_ptr::<u32>(),
+                (input).cpu_mut_ptr_at::<u32>((input_ctrl + 4) - (input).dma_addr().raw()),
                 1 << 1,
             );
         }
@@ -4887,11 +4957,11 @@ impl Xhci {
         // SAFETY: same.
         unsafe {
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(slot_ctx).kernel_mut_ptr::<u32>(),
+                (input).cpu_mut_ptr_at::<u32>((slot_ctx) - (input).dma_addr().raw()),
                 slot_d0,
             );
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(slot_ctx + 4).kernel_mut_ptr::<u32>(),
+                (input).cpu_mut_ptr_at::<u32>((slot_ctx + 4) - (input).dma_addr().raw()),
                 slot_d1,
             );
         }
@@ -4904,7 +4974,7 @@ impl Xhci {
         // SAFETY: same.
         unsafe {
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(ep0_ctx + 4).kernel_mut_ptr::<u32>(),
+                (input).cpu_mut_ptr_at::<u32>((ep0_ctx + 4) - (input).dma_addr().raw()),
                 ep0_d1,
             );
         }
@@ -4973,7 +5043,8 @@ impl Xhci {
             // SAFETY: identity-mapped DMA, offset in-page.
             unsafe {
                 core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(link_addr + 12).kernel_mut_ptr::<u32>(),
+                    (dev.ctrl_tr)
+                        .cpu_mut_ptr_at::<u32>((link_addr + 12) - (dev.ctrl_tr).dma_addr().raw()),
                     link_d3,
                 );
             }
@@ -4995,15 +5066,17 @@ impl Xhci {
         // SAFETY: identity-mapped DMA; offset in-page.
         unsafe {
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(trb_addr).kernel_mut_ptr::<u32>(),
+                (dev.ctrl_tr).cpu_mut_ptr_at::<u32>((trb_addr) - (dev.ctrl_tr).dma_addr().raw()),
                 d0,
             );
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(trb_addr + 4).kernel_mut_ptr::<u32>(),
+                (dev.ctrl_tr)
+                    .cpu_mut_ptr_at::<u32>((trb_addr + 4) - (dev.ctrl_tr).dma_addr().raw()),
                 d1,
             );
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(trb_addr + 8).kernel_mut_ptr::<u32>(),
+                (dev.ctrl_tr)
+                    .cpu_mut_ptr_at::<u32>((trb_addr + 8) - (dev.ctrl_tr).dma_addr().raw()),
                 d2,
             );
         }
@@ -5012,7 +5085,8 @@ impl Xhci {
         // SAFETY: same.
         unsafe {
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(trb_addr + 12).kernel_mut_ptr::<u32>(),
+                (dev.ctrl_tr)
+                    .cpu_mut_ptr_at::<u32>((trb_addr + 12) - (dev.ctrl_tr).dma_addr().raw()),
                 d3,
             );
         }
@@ -5947,7 +6021,8 @@ impl Xhci {
         // address_device — Input Control at 0, Slot Ctx at one
         // stride, per-EP Ctx at `stride * (1 + dci - 1)` =
         // `stride * dci`. The stride is 32 or 64 depending on CSZ.
-        let input = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| XhciError::NoMemory)?;
+        let input =
+            dma_alloc_coherent(&self.dma, 4096, DomainId::HOST).map_err(|_| XhciError::NoMemory)?;
         let input_phys = input.dma_addr().raw();
         // SAFETY: identity-mapped DMA; fresh 4 KiB page.
         unsafe {
@@ -5999,12 +6074,13 @@ impl Xhci {
                 return Err(XhciError::CmdFailed(0xFB));
             }
             let stream_state = if usable != 0 {
-                Some(alloc_stream_endpoint(usable, self.max_psa_size)?)
+                Some(alloc_stream_endpoint(&self.dma, usable, self.max_psa_size)?)
             } else {
                 None
             };
 
-            let tr = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| XhciError::NoMemory)?;
+            let tr = dma_alloc_coherent(&self.dma, 4096, DomainId::HOST)
+                .map_err(|_| XhciError::NoMemory)?;
             let tr_phys = tr.dma_addr().raw();
             // SAFETY: same.
             unsafe {
@@ -6022,19 +6098,19 @@ impl Xhci {
                                                                       // SAFETY: identity-mapped DMA, offset checked.
             unsafe {
                 core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(link_addr).kernel_mut_ptr::<u32>(),
+                    (tr).cpu_mut_ptr_at::<u32>((link_addr) - (tr).dma_addr().raw()),
                     tr_phys as u32,
                 );
                 core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(link_addr + 4).kernel_mut_ptr::<u32>(),
+                    (tr).cpu_mut_ptr_at::<u32>((link_addr + 4) - (tr).dma_addr().raw()),
                     (tr_phys >> 32) as u32,
                 );
                 core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(link_addr + 8).kernel_mut_ptr::<u32>(),
+                    (tr).cpu_mut_ptr_at::<u32>((link_addr + 8) - (tr).dma_addr().raw()),
                     0,
                 );
                 core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(link_addr + 12).kernel_mut_ptr::<u32>(),
+                    (tr).cpu_mut_ptr_at::<u32>((link_addr + 12) - (tr).dma_addr().raw()),
                     link_d3,
                 );
             }
@@ -6042,8 +6118,8 @@ impl Xhci {
             // bulk_out reuse this instead of allocating on every
             // call (audit #14: drop-then-reuse races with delayed
             // DMA writes when the IOMMU is on).
-            let dma_buf =
-                alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| XhciError::NoMemory)?;
+            let dma_buf = dma_alloc_coherent(&self.dma, 4096, DomainId::HOST)
+                .map_err(|_| XhciError::NoMemory)?;
 
             // One DMA page per isoch pipeline slot (#2060), so
             // concurrent isoch TDs on one endpoint never stage
@@ -6055,7 +6131,7 @@ impl Xhci {
             if ep.kind.is_isochronous() {
                 for slot in isoch_bufs.iter_mut() {
                     *slot = Some(
-                        alloc_coherent(4096, DomainId::DRIVER_0)
+                        dma_alloc_coherent(&self.dma, 4096, DomainId::HOST)
                             .map_err(|_| XhciError::NoMemory)?,
                     );
                 }
@@ -6101,23 +6177,23 @@ impl Xhci {
             // SAFETY: identity-mapped DMA; offset in-page.
             unsafe {
                 core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(ep_ctx).kernel_mut_ptr::<u32>(),
+                    (input).cpu_mut_ptr_at::<u32>((ep_ctx) - (input).dma_addr().raw()),
                     ep_d0,
                 );
                 core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(ep_ctx + 4).kernel_mut_ptr::<u32>(),
+                    (input).cpu_mut_ptr_at::<u32>((ep_ctx + 4) - (input).dma_addr().raw()),
                     ep_d1,
                 );
                 core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(ep_ctx + 8).kernel_mut_ptr::<u32>(),
+                    (input).cpu_mut_ptr_at::<u32>((ep_ctx + 8) - (input).dma_addr().raw()),
                     trdp_lo,
                 );
                 core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(ep_ctx + 12).kernel_mut_ptr::<u32>(),
+                    (input).cpu_mut_ptr_at::<u32>((ep_ctx + 12) - (input).dma_addr().raw()),
                     trdp_hi,
                 );
                 core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(ep_ctx + 16).kernel_mut_ptr::<u32>(),
+                    (input).cpu_mut_ptr_at::<u32>((ep_ctx + 16) - (input).dma_addr().raw()),
                     ep_d4,
                 );
             }
@@ -6181,17 +6257,18 @@ impl Xhci {
             for off in 0..4u64 {
                 let v = slot_context[off as usize];
                 core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(slot_ctx_off + off * 4).kernel_mut_ptr::<u32>(),
+                    (input)
+                        .cpu_mut_ptr_at::<u32>((slot_ctx_off + off * 4) - (input).dma_addr().raw()),
                     v,
                 );
             }
             // Refresh Context Entries with the new max DCI.
             let d0 = core::ptr::read_volatile(
-                narf_memory::PhysAddr::new(slot_ctx_off).kernel_ptr::<u32>(),
+                (input).cpu_ptr_at::<u32>((slot_ctx_off) - (input).dma_addr().raw()),
             );
             let new_d0 = (d0 & !(0x1Fu32 << 27)) | (max_dci << 27);
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(slot_ctx_off).kernel_mut_ptr::<u32>(),
+                (input).cpu_mut_ptr_at::<u32>((slot_ctx_off) - (input).dma_addr().raw()),
                 new_d0,
             );
         }
@@ -6321,7 +6398,8 @@ impl Xhci {
             generation,
             published: false,
         };
-        let input = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| XhciError::NoMemory)?;
+        let input =
+            dma_alloc_coherent(&self.dma, 4096, DomainId::HOST).map_err(|_| XhciError::NoMemory)?;
         let input_phys = input.dma_addr().raw();
         // SAFETY: identity-mapped DMA; fresh 4 KiB page.
         unsafe {
@@ -6843,7 +6921,7 @@ impl Xhci {
         // Allocated before the device table is locked, and what it replaces
         // is freed after: declared first, so dropped last.
         let mut larger = if length > 4096 && self.stream_scratch(slot_id, dci, stream) < length {
-            Some(stream_scratch_for(length)?)
+            Some(stream_scratch_for(&self.dma, length)?)
         } else {
             None
         };
@@ -8132,14 +8210,18 @@ fn plant_link_trb(tr: &DmaBuffer) {
 /// Refused (`CmdFailed(0xFB)`) when `usable` cannot be planned
 /// against the controller's MaxPSASize — before anything is
 /// published, so the caller falls back cleanly.
-fn alloc_stream_endpoint(usable: u32, max_psa_size: u8) -> Result<StreamEndpoint, XhciError> {
+fn alloc_stream_endpoint(
+    dma: &DmaDevice,
+    usable: u32,
+    max_psa_size: u8,
+) -> Result<StreamEndpoint, XhciError> {
     let plan =
         streams::plan_stream_alloc(usable, max_psa_size).ok_or(XhciError::CmdFailed(0xFB))?;
     let entries = plan.entries;
     // The array is `entries * 16` bytes; allocate a whole page so
     // the base keeps the 64-byte alignment stream contexts want
     // and the tail stays zeroed.
-    let psa = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| XhciError::NoMemory)?;
+    let psa = dma_alloc_coherent(dma, 4096, DomainId::HOST).map_err(|_| XhciError::NoMemory)?;
     // SAFETY: identity-mapped DMA; fresh 4 KiB page.
     unsafe {
         core::ptr::write_bytes(psa.cpu_mut_ptr::<u8>(), 0, 4096);
@@ -8147,7 +8229,8 @@ fn alloc_stream_endpoint(usable: u32, max_psa_size: u8) -> Result<StreamEndpoint
     let mut rings = alloc::vec::Vec::with_capacity(entries as usize);
     let mut dma_bufs = alloc::vec::Vec::with_capacity(entries as usize);
     for stream in 0..entries {
-        let ring = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| XhciError::NoMemory)?;
+        let ring =
+            dma_alloc_coherent(dma, 4096, DomainId::HOST).map_err(|_| XhciError::NoMemory)?;
         // SAFETY: identity-mapped DMA; fresh 4 KiB page.
         unsafe {
             core::ptr::write_bytes(ring.cpu_mut_ptr::<u8>(), 0, 4096);
@@ -8170,7 +8253,8 @@ fn alloc_stream_endpoint(usable: u32, max_psa_size: u8) -> Result<StreamEndpoint
             }
         }
         rings.push(ring);
-        dma_bufs.push(alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| XhciError::NoMemory)?);
+        dma_bufs
+            .push(dma_alloc_coherent(dma, 4096, DomainId::HOST).map_err(|_| XhciError::NoMemory)?);
     }
     psa.sync(0, psa.len());
     device_dma_barrier();
@@ -8194,8 +8278,8 @@ const MAX_STREAM_TD: usize = 64 * 1024;
 /// A stream's scratch for a TD of `length` bytes, within one 64 KiB window
 /// as a TRB's buffer must be (xHCI §6.4.1).
 #[inline(never)]
-fn stream_scratch_for(length: usize) -> Result<DmaBuffer, XhciError> {
-    let buf = alloc_coherent(length.next_power_of_two(), DomainId::DRIVER_0)
+fn stream_scratch_for(dma: &DmaDevice, length: usize) -> Result<DmaBuffer, XhciError> {
+    let buf = dma_alloc_coherent(dma, length.next_power_of_two(), DomainId::HOST)
         .map_err(|_| XhciError::NoMemory)?;
     if (buf.dma_addr().raw() as usize % MAX_STREAM_TD) + length > MAX_STREAM_TD {
         return Err(XhciError::NoMemory);
@@ -8435,6 +8519,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // NoSoftRst- (e.g. Intel TBT4 xHCI) before enabling MMIO decode.
     narf_bus::pci::prepare_memory_probe(&cap, &device)
         .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    narf_bus::dma::configure(&device).map_err(|_| narf_bus::ProbeError::BadDevice)?;
     narf_bus::pci::set_command(
         &cap,
         &device,
@@ -8687,6 +8772,13 @@ pub fn first_controller() -> Option<Arc<Xhci>> {
 /// `irq::MAX_EVENTS_PER_IRQ` events, then write ERDP once with EHB
 /// cleared. The supervisor pump still inspects device state via
 /// `pump_all`, which is what produces user-visible HID events.
+/// IRQ entry declared HOST (#4011 S4): the ISR drains the
+/// HOST-labelled event rings of every controller.
+fn xhci_isr_entry(_cookie: u64) -> narf_interrupts::dispatch::IrqStatus {
+    xhci_isr();
+    narf_interrupts::dispatch::IrqStatus::Handled
+}
+
 fn xhci_isr() {
     // Brief Arc clone, then drop the registry lock — the ISR no
     // longer races the supervisor for the outer mutex. Each

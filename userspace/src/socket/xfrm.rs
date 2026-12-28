@@ -11,6 +11,7 @@
 //! find a socket that set a socket policy or `UDP_ENCAP`.
 use super::*;
 
+use narf_net::netlink_dump::Answer;
 use narf_net::xfrm::sock::{SockBinding, XfrmSock};
 
 impl XfrmSock for SocketFile {
@@ -129,55 +130,21 @@ impl SocketFile {
                     return result;
                 }
                 let portid = self.ensure_netlink_portid();
+                let (ns, admin) = (self.net_ns_id(), self.netlink_net_admin());
+                let task = netlink_queue::CurrentTask::new(self);
                 for (request, answer) in netlink_queue::requests(buf, portid, false) {
-                    let replies = answer.unwrap_or_else(|| {
-                        narf_net::xfrm::netlink::handle(
-                            self.net_ns_id(),
-                            self.netlink_net_admin(),
-                            portid,
-                            request,
-                        )
-                    });
-                    if let Err(error) = self.queue_netlink_replies(request, replies) {
+                    let answer = answer.map_or_else(
+                        || narf_net::xfrm::netlink::answer(ns, admin, portid, request),
+                        Answer::Messages,
+                    );
+                    if let Err(error) = self.queue_netlink_answer(request, answer, &task) {
                         return SocketOpResult::Err(error);
                     }
                 }
                 narf_net::readiness::notify(0);
                 SocketOpResult::Ok(buf.len() as u64)
             }
-            SocketOp::Recv { buf, flags } => {
-                let message = {
-                    let mut state = self.state.lock();
-                    match &mut *state {
-                        SocketState::NetlinkXfrm { replies } => {
-                            if flags & MSG_PEEK != 0 {
-                                replies.front().cloned()
-                            } else {
-                                replies.pop_front()
-                            }
-                        }
-                        _ => return SocketOpResult::Err(SockError::InvalidArg),
-                    }
-                };
-                match message {
-                    Some(message) => {
-                        let group = self.record_queued_netlink_group(flags, message.len());
-                        let n = buf.len().min(message.len());
-                        buf[..n].copy_from_slice(&message[..n]);
-                        let peer = Some(Self::netlink_sockaddr(0, Self::netlink_group_mask(group)));
-                        if n < message.len() {
-                            SocketOpResult::ReceivedTruncated {
-                                copied: n,
-                                full_len: message.len(),
-                                peer,
-                            }
-                        } else {
-                            SocketOpResult::Received { n, peer }
-                        }
-                    }
-                    None => SocketOpResult::Err(SockError::WouldBlock),
-                }
-            }
+            SocketOp::Recv { buf, flags } => self.recv_netlink_kernel(buf, flags),
             SocketOp::Shutdown { how: _ } => SocketOpResult::Ok(0),
             _ => SocketOpResult::Err(SockError::NotSupported),
         }

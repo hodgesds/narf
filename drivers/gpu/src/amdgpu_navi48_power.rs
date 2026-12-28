@@ -26,7 +26,7 @@ use crate::amdgpu_smu_navi48_telemetry::{Limits, Metrics, CRIT_HYST_MILLI};
 use alloc::{string::String, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 use narf_filesystem::FsError;
-use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
+use narf_lib::{mutex::SharedMutex, sync::SharedRegistryLock};
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 #[path = "amdgpu_navi48_thermal.rs"]
 pub mod thermal;
@@ -195,7 +195,7 @@ impl Seed {
     }
 }
 
-static SNAPSHOT: IrqSafeSpinLock<Option<Snapshot>> = IrqSafeSpinLock::new(None);
+static SNAPSHOT: SharedRegistryLock<Option<Snapshot>> = SharedRegistryLock::new(None);
 
 pub fn snapshot() -> Option<Snapshot> {
     *SNAPSHOT.lock()
@@ -224,7 +224,7 @@ pub(crate) fn applied_power_cap(watts: u32) {
 
 /// Serializes queued level and `pp_dpm_*` writes without holding an
 /// IRQ-safe lock.
-static LEVEL_CONTROL: Mutex<()> = Mutex::new(());
+static LEVEL_CONTROL: SharedMutex<()> = SharedMutex::new(());
 /// The accepted level and `pp_dpm_*` writes, applied in acceptance order.
 static CONTROLS: crate::amdgpu_dpm_level::ControlQueue<Request> =
     crate::amdgpu_dpm_level::ControlQueue::new();
@@ -288,7 +288,13 @@ pub(crate) fn publish_level(level: ForcedLevel) {
 /// Accept a write and spawn the task that applies the oldest one.
 fn submit(request: Request) {
     CONTROLS.push(request);
-    narf_scheduler::spawn(CONTROLS.run_next(&LEVEL_CONTROL, apply));
+    // DRIVER_2 (graphics): SMU level applies on this GPU, scalar
+    // snapshot updates, no escaping alloc. The thermal-alert spawn
+    // above stays unscoped: it can order protection shutdown.
+    narf_scheduler::spawn_in_domain(
+        CONTROLS.run_next(&LEVEL_CONTROL, apply),
+        narf_lib::id::DomainId::DRIVER_2,
+    );
 }
 /// Apply one accepted write; caller holds [`LEVEL_CONTROL`].
 async fn apply(request: Request) {

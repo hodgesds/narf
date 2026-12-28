@@ -28,6 +28,24 @@ pub struct De92Radio {
     pub bandset: BandSet,
 }
 
+impl De92Radio {
+    // Construct the permanent owner separately from the init report.
+    #[inline(never)]
+    fn retain(
+        identity: [u8; 32],
+        radio: &init::Radio,
+        efuse: txpower::Efuse,
+        bandset: BandSet,
+    ) -> alloc::boxed::Box<Self> {
+        alloc::boxed::Box::new(Self {
+            identity,
+            radio: *radio,
+            efuse,
+            bandset,
+        })
+    }
+}
+
 impl<I: Io, M: Memory> Prepared<I, M> {
     /// The configured RTL8192DE radio facts, if any.
     pub fn rtl8192de_radio(&self) -> Option<&init::Radio> {
@@ -83,37 +101,48 @@ impl<I: Io, M: Memory> Prepared<I, M> {
         let info = mode_info(mode, interface_index);
         let default_channel = sw_consequences(mode, info.current_band).default_channel;
         self.phase = Phase::Failed;
-        let radio = init::configure(
-            &self.io,
-            &init::Params {
-                mode,
-                interface_index,
-                band: info.current_band,
-                mac: factory.mac,
-                efuse,
-                rf_type: info.rf_type,
-                channel: default_channel,
-                bw40: false,
-                autoload_fail,
-                // `rtl92de_init_sw_vars` leaves early mode off.
-                earlymode_enable: false,
-                // The NARF station encrypts in software (the `swenc=1`
-                // equivalent), so `rtl92d_enable_hw_security_config`
-                // returns before any write.
-                hw_security: crate::rtlwifi::rtl8192de::mac::HwSecurity {
-                    sw_crypto: true,
-                    use_sw_sec: true,
-                    use_defaultkey: false,
-                },
-                // ASPM stays disabled on the probed link (as for the other
-                // retained rtlwifi profiles): the `const_support_pciaspm`
-                // 0 setting, whose back door byte is `0x03`.
-                support_backdoor: crate::rtlwifi::rtl8192de::lifecycle::AspmVars::new(0)
-                    .support_backdoor(),
+        let params = init::Params {
+            mode,
+            interface_index,
+            band: info.current_band,
+            mac: factory.mac,
+            efuse,
+            rf_type: info.rf_type,
+            channel: default_channel,
+            bw40: false,
+            autoload_fail,
+            // `rtl92de_init_sw_vars` leaves early mode off.
+            earlymode_enable: false,
+            // The NARF station encrypts in software (the `swenc=1`
+            // equivalent), so `rtl92d_enable_hw_security_config`
+            // returns before any write.
+            hw_security: crate::rtlwifi::rtl8192de::mac::HwSecurity {
+                sw_crypto: true,
+                use_sw_sec: true,
+                use_defaultkey: false,
             },
-        )
-        .await?;
-        let identity = crate::rtlwifi::radio::factory_identity(factory);
+            // ASPM stays disabled on the probed link (as for the other
+            // retained rtlwifi profiles): the `const_support_pciaspm`
+            // 0 setting, whose back door byte is `0x03`.
+            support_backdoor: crate::rtlwifi::rtl8192de::lifecycle::AspmVars::new(0)
+                .support_backdoor(),
+        };
+        // Awaiting a by-value Radio keeps two 4 KiB reports in this
+        // frame. Move directly from the ready poll into the retained owner.
+        let retained = {
+            use core::{future::Future, task::Poll};
+            let mut configure = core::pin::pin!(init::configure(&self.io, &params));
+            core::future::poll_fn(|cx| match &configure.as_mut().poll(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Err(e)) => Poll::Ready(Err(*e)),
+                Poll::Ready(Ok(radio)) => {
+                    let identity = crate::rtlwifi::radio::factory_identity(factory);
+                    Poll::Ready(Ok(De92Radio::retain(identity, radio, efuse, info.bandset)))
+                }
+            })
+            .await?
+        };
+        let radio = &retained.radio;
         // The packet owner's per-function facts (`rtlpci->receive_config`,
         // `macphymode`, `interfaceindex`, `rf_type`).
         self.packet.de92.facts = Some(super::packet::de92::Facts {
@@ -122,12 +151,7 @@ impl<I: Io, M: Memory> Prepared<I, M> {
             interface_index: radio.interface_index,
             rf_type: radio.rf_type,
         });
-        self.rtl8192de = Some(alloc::boxed::Box::new(De92Radio {
-            identity,
-            radio,
-            efuse,
-            bandset: info.bandset,
-        }));
+        self.rtl8192de = Some(retained);
         self.phase = Phase::RadioConfigured;
         Ok(())
     }

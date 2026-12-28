@@ -29,6 +29,7 @@ use crate::dispatch::{self, IrqStatus};
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -59,7 +60,11 @@ struct State {
 /// An exclusively owned oneshot INTx line. Dropping it masks the route,
 /// removes the handler, waits for an in-flight handler and frees the vector.
 pub struct Line {
-    state: Arc<State>,
+    /// Arena-backed: bound from a driver/module domain, read by
+    /// the hard-IRQ half in FRAME + handler domain. The `notify`
+    /// closure inside stays a caller `Arc<dyn Fn>` — a trait
+    /// object cannot unsize into `TcbArc`.
+    state: TcbArc<State>,
     vector: u8,
     name: &'static str,
 }
@@ -96,7 +101,7 @@ fn set_masked(_: u32, _: bool) {}
 
 /// Hard-IRQ half: mask at the controller, count, wake the owner.
 fn handler(cookie: u64) -> IrqStatus {
-    // SAFETY: `cookie` is the `Arc<State>` pointer the `Line` keeps alive
+    // SAFETY: `cookie` is the `TcbArc<State>` payload pointer the `Line` keeps alive
     // until its handler is removed and synchronized.
     let state = unsafe { &*(cookie as *const State) };
     {
@@ -158,14 +163,14 @@ impl Line {
                 let _ = crate::vector::free(vector);
                 return Err(Error::Shared);
             }
-            let state = Arc::new(State {
+            let state = TcbArc::new(State {
                 source: gsi,
                 notify,
                 masked: IrqSafeSpinLock::new(true),
                 fires: AtomicU64::new(0),
                 wake: AtomicBool::new(false),
             });
-            let cookie = Arc::as_ptr(&state) as u64;
+            let cookie = &*state as *const State as u64;
             dispatch::install_handler_named(vector, name, cookie, handler);
             // SAFETY: fresh vector with its handler installed; route masked.
             if !unsafe {
@@ -227,7 +232,7 @@ impl Line {
                 let _ = crate::vector::free(vector);
                 return Err(Error::Shared);
             }
-            let state = Arc::new(State {
+            let state = TcbArc::new(State {
                 source: intid,
                 notify,
                 masked: IrqSafeSpinLock::new(true),
@@ -246,7 +251,7 @@ impl Line {
                 let _ = crate::vector::free(vector);
                 return Err(Error::Route);
             }
-            let cookie = Arc::as_ptr(&state) as u64;
+            let cookie = &*state as *const State as u64;
             dispatch::install_handler_named(vector, name, cookie, handler);
             Ok(Self {
                 state,
@@ -304,7 +309,7 @@ impl Line {
     }
     /// Run the hard half exactly as dispatch would (tests and diagnostics).
     pub fn deliver_for_test(&self) -> IrqStatus {
-        handler(Arc::as_ptr(&self.state) as u64)
+        handler(&*self.state as *const State as u64)
     }
 }
 impl Drop for Line {
@@ -324,7 +329,7 @@ impl Drop for Line {
                 narf_acpi::ioapic::MASKED,
             );
         }
-        let cookie = Arc::as_ptr(&self.state) as u64;
+        let cookie = &*self.state as *const State as u64;
         dispatch::remove_handler(self.vector, self.name, cookie);
         dispatch::synchronize_irq(self.vector);
         crate::shared_intx::release_exclusive(self.state.source);

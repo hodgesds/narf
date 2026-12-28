@@ -569,15 +569,15 @@ impl VbtEdpSignal {
     }
 }
 
-static VBT_EDP_SIGNAL: narf_lib::sync::IrqSafeSpinLock<VbtEdpSignal> =
-    narf_lib::sync::IrqSafeSpinLock::new(VbtEdpSignal::Missing);
+static VBT_EDP_SIGNAL: narf_lib::sync::SharedRegistryLock<VbtEdpSignal> =
+    narf_lib::sync::SharedRegistryLock::new(VbtEdpSignal::Missing);
 
 /// Linux `intel_dp->hobl_failed`: set when link training fails
 /// with the HOBL table active, so `use_edp_hobl` never selects
 /// it again for this panel. Sticky until the next probe install
 /// (a fresh VBT projection is a fresh encoder lifetime).
-static HOBL_FAILED: narf_lib::sync::IrqSafeSpinLock<bool> =
-    narf_lib::sync::IrqSafeSpinLock::new(false);
+static HOBL_FAILED: narf_lib::sync::SharedRegistryLock<bool> =
+    narf_lib::sync::SharedRegistryLock::new(false);
 
 /// Install the probe's VBT facts ([`VbtEdpSignal::Missing`]
 /// without a VBT). Clears any sticky `hobl_failed`.

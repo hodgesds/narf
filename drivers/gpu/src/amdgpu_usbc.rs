@@ -23,7 +23,8 @@ pub struct Sink {
     pub dpcd: [u8; 16],
     pub edid: Vec<u8>,
 }
-static SINKS: IrqSafeSpinLock<Vec<Sink>> = IrqSafeSpinLock::new(Vec::new());
+static SINKS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Sink>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 static OWNED: AtomicBool = AtomicBool::new(false);
 // 0 idle, 1 mailbox cycle in progress, 2 suspended. Suspend never waits for
 // another executor task while holding a synchronous PM callback's context.
@@ -35,7 +36,7 @@ static SCANS_HELD: AtomicBool = AtomicBool::new(false);
 static DIRTY: AtomicBool = AtomicBool::new(true);
 static GENERATION: AtomicU32 = AtomicU32::new(0);
 pub fn sinks() -> Vec<Sink> {
-    SINKS.lock().clone()
+    SINKS.lock().clone().into()
 }
 pub(crate) fn firmware_busy() -> bool {
     OWNED.load(Ordering::Acquire) || PHASE.load(Ordering::Acquire) == 2
@@ -204,7 +205,7 @@ pub(crate) async fn hold_scans(timeout_ms: u64) -> Option<ScansHeld> {
     Some(held)
 }
 pub(crate) fn publish_sinks(found: Vec<Sink>) {
-    *SINKS.lock() = found;
+    *SINKS.lock() = found.into();
 }
 pub(crate) async fn wait_for_rescan() {
     for _ in 0..10 {
@@ -448,7 +449,7 @@ pub(crate) fn bring_up() -> narf_init::InitResult {
                                 "amdgpu-usbc: {} sinks detected; native encoder modeset required",
                                 found.len()
                             );
-                            *sinks = found;
+                            *sinks = found.into();
                         }
                     }
                     Err(e) => {

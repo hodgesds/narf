@@ -35,6 +35,7 @@ use core::sync::atomic::{compiler_fence, fence, AtomicU32, AtomicU64, Ordering};
 
 use narf_interrupts::x86_64::remap::{IrChip, IrError, IrSource, IrTarget, IrteRef};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use super::Pages;
 
@@ -281,7 +282,7 @@ pub struct Unit {
     queue: Pages,
     status: Pages,
     /// Allocation bitmap of the table.
-    used: IrqSafeSpinLock<Vec<u64>>,
+    used: IrqSafeSpinLock<TcbVec<u64>>,
     qi: IrqSafeSpinLock<Qi>,
     dma_root: IrqSafeSpinLock<Option<dma::Root>>,
     /// Shadow of the persistent `GCMD` bits (Linux `iommu->gcmd`).
@@ -573,14 +574,14 @@ pub enum PciScope {
 }
 
 /// Sources resolved to units.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct ScopeMap {
     /// `(IOAPIC ID, unit, requester ID)`.
-    pub ioapics: Vec<(u8, u32, u16)>,
+    pub ioapics: TcbVec<(u8, u32, u16)>,
     /// `(HPET number, unit, requester ID)`.
-    pub hpets: Vec<(u8, u32, u16)>,
+    pub hpets: TcbVec<(u8, u32, u16)>,
     /// `(unit, segment, scope)` of device-specific units.
-    pub pci: Vec<(u32, u16, PciScope)>,
+    pub pci: TcbVec<(u32, u16, PciScope)>,
 }
 
 /// PCI configuration reads during scope resolution: the secondary bus of
@@ -646,7 +647,7 @@ pub fn resolve_scopes(
 
 /// VT-d interrupt remapping over every DRHD.
 pub struct VtdIr {
-    units: Vec<Unit>,
+    units: TcbVec<Unit>,
     eim: bool,
     scopes: ScopeMap,
     dma_active: core::sync::atomic::AtomicBool,
@@ -762,7 +763,8 @@ impl VtdIr {
                 return Err(VtdError::IoapicNotInScope(id));
             }
         }
-        let mut units = Vec::with_capacity(descs.len());
+        let mut units = TcbVec::new();
+        units.reserve(descs.len());
         for d in descs {
             let ecap = d.regs.read64(DMAR_ECAP_REG);
             if ecap & ECAP_IR == 0 || ecap & ECAP_QIS == 0 {
@@ -779,7 +781,11 @@ impl VtdIr {
                 irt: Pages::new(IRT_ORDER).map_err(nomem)?,
                 queue: Pages::new(0).map_err(nomem)?,
                 status: Pages::new(0).map_err(nomem)?,
-                used: IrqSafeSpinLock::new(alloc::vec![0u64; (IRT_ENTRIES / 64) as usize]),
+                used: IrqSafeSpinLock::new({
+                    let mut used = TcbVec::new();
+                    used.resize((IRT_ENTRIES / 64) as usize, 0);
+                    used
+                }),
                 qi: IrqSafeSpinLock::new(Qi { tail: 0, seq: 0 }),
                 dma_root: IrqSafeSpinLock::new(None),
                 gcmd: AtomicU32::new(0),

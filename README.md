@@ -49,25 +49,11 @@ trusted boundary. Drivers and other kernel subsystems execute at Ring
 freely accessing the frame or one another; the aarch64 design applies
 the same boundary with MTE tags.
 
-NARF turns that architecture into a complete system with three
-connected mechanisms:
-
-1. **Domain backends.** NARF defines up to 16 protection domains. On
-   x86_64, boot-time feature detection selects **PKS** on supported
-   Intel systems or **PCID-tagged page tables** on AMD and older Intel
-   systems. The aarch64 design maps the same contract to **MTE** tags.
-   See
-   [`docs/DOMAIN_BACKENDS.md`](docs/DOMAIN_BACKENDS.md).
-
-2. **The async executor is the scheduler.** Syscalls, IRQ work, and
-   driver tasks are a mix of stackless Rust `Future`s and stackful tasks.
-   Direct context transfer lets a caller donate its remaining time slice
-   to a callee, avoiding a second scheduling round trip.
-
-3. **Narf-Ring carries data across boundaries.** Shared-memory rings
-   transfer ownership of buffers instead of copying their bytes. The
-   domain system constrains access, and the executor wakes the
-   receiving task.
+**Domain backends.** NARF defines up to 16 protection domains. On
+x86_64, boot-time feature detection selects **PKS** on supported
+Intel systems or **PCID-tagged page tables** on AMD and older Intel
+systems. The aarch64 design maps the same contract to **MTE** tags.
+See [`docs/DOMAIN_BACKENDS.md`](docs/DOMAIN_BACKENDS.md).
 
 ## Linux compatibility is a first-class feature
 

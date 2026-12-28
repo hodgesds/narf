@@ -151,7 +151,7 @@ impl Device {
                     hardware,
                     connection,
                     ..
-                } = &mut *state;
+                } = state.as_mut();
                 if !hardware
                     .p2p_client_native()
                     .is_some_and(|current| Arc::ptr_eq(&current, &actual.native))

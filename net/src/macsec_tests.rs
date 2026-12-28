@@ -19,6 +19,7 @@ use super::genl::*;
 use super::*;
 use alloc::vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 fn hex(text: &str) -> Vec<u8> {
     let d = |v: u8| {
@@ -72,7 +73,7 @@ impl Drop for Lower {
     }
 }
 
-fn sw_secy(lower: &Lower, data: LinkData) -> Result<Arc<MacsecDev>> {
+fn sw_secy(lower: &Lower, data: LinkData) -> Result<TcbArc<MacsecDev>> {
     let name = dev::macsec_newlink(
         &NewLink {
             name: None,
@@ -102,7 +103,7 @@ fn stats(name: &str) -> crate::iface::IfaceCounterSnapshot {
         .expect("MACsec device")
 }
 
-fn view_of(dev: &Arc<MacsecDev>) -> SecY {
+fn view_of(dev: &TcbArc<MacsecDev>) -> SecY {
     dev.secy.lock().clone()
 }
 
@@ -331,7 +332,7 @@ fn smoke_macsec_rx_validation_and_replay() -> TestResult {
 }
 kernel_test_in!("net/macsec", smoke_macsec_rx_validation_and_replay);
 
-fn rx_validation(lower: &Lower, dev: &Arc<MacsecDev>) -> core::result::Result<(), &'static str> {
+fn rx_validation(lower: &Lower, dev: &TcbArc<MacsecDev>) -> core::result::Result<(), &'static str> {
     use crate::iface::RxHandlerResult::{Consumed, Pass};
     let key = hex(K128);
     dev::macsec_add_txsa(dev, 2, sa_req(100, 4, &key, true)).map_err(|_| "txsa")?;
@@ -437,7 +438,7 @@ fn smoke_macsec_tx_pn_wrap_and_unprotected() -> TestResult {
 }
 kernel_test_in!("net/macsec", smoke_macsec_tx_pn_wrap_and_unprotected);
 
-fn pn_wrap(lower: &Lower, dev: &Arc<MacsecDev>) -> core::result::Result<(), &'static str> {
+fn pn_wrap(lower: &Lower, dev: &TcbArc<MacsecDev>) -> core::result::Result<(), &'static str> {
     let key = hex(K128);
     dev::macsec_add_txsa(dev, 0, sa_req(0xFFFF_FFFF, 4, &key, true)).map_err(|_| "txsa")?;
     let plain = plain_frame();
@@ -601,7 +602,7 @@ fn offload_order(name: &str, rec: &Arc<Recorder>) -> core::result::Result<(), &'
     let mut s =
         OffloadedSecY::create(name, SecY::new("msoff0", mac)).map_err(|_| "create failed")?;
     if rec.last().map(|c| c.0) != Some("add_secy")
-        || secy_by_ifindex(s.handle().ifindex()).as_ref() != Some(s.handle())
+        || secy_by_ifindex(0, s.handle().ifindex()).as_ref() != Some(s.handle())
     {
         return Err("mdo_add_secy not called / device not named by ifindex");
     }
@@ -949,7 +950,7 @@ fn rtnl_genl(lower: &Lower) -> core::result::Result<(), &'static str> {
     ));
     let mine = dump
         .iter()
-        .find(|m| m.len() > 32 && m[20..24] == (dev.ifindex as i32).to_ne_bytes())
+        .find(|m| m.len() > 32 && m[20..24] == (dev.ifindex() as i32).to_ne_bytes())
         .ok_or("msnl0 not dumped")?;
     let attrs = &mine[32..];
     let info = attr(attrs, 18).ok_or("no IFLA_LINKINFO")?;
@@ -962,7 +963,7 @@ fn rtnl_genl(lower: &Lower) -> core::result::Result<(), &'static str> {
     }
     // changelink: the encoding SA may change, the cipher suite not.
     let enc_sa = nla(IFLA_MACSEC_ENCODING_SA, &[1]);
-    if errno_of(&rtnl(&changelink(dev.ifindex, &enc_sa))) != Some(0)
+    if errno_of(&rtnl(&changelink(dev.ifindex(), &enc_sa))) != Some(0)
         || view_of(&dev).tx_sc.encoding_sa != 1
         || view_of(&dev).operational()
     {
@@ -972,11 +973,11 @@ fn rtnl_genl(lower: &Lower) -> core::result::Result<(), &'static str> {
         IFLA_MACSEC_CIPHER_SUITE,
         &MACSEC_CIPHER_ID_GCM_AES_256.to_ne_bytes(),
     );
-    if errno_of(&rtnl(&changelink(dev.ifindex, &cs))) != Some(22) {
+    if errno_of(&rtnl(&changelink(dev.ifindex(), &cs))) != Some(22) {
         return Err("changelink cipher suite not -EINVAL");
     }
     // ip macsec add msnl0 tx sa 1 pn 5 on key 01 <16 bytes>.
-    let ifx = nla(MACSEC_ATTR_IFINDEX, &dev.ifindex.to_ne_bytes());
+    let ifx = nla(MACSEC_ATTR_IFINDEX, &dev.ifindex().to_ne_bytes());
     let mut sa = nla(MACSEC_SA_ATTR_AN, &[1]);
     sa.extend(nla(MACSEC_SA_ATTR_PN, &5u32.to_ne_bytes()));
     sa.extend(nla(MACSEC_SA_ATTR_ACTIVE, &[1]));
@@ -1020,7 +1021,7 @@ fn rtnl_genl(lower: &Lower) -> core::result::Result<(), &'static str> {
     }
     // ip macsec show: one GET_TXSC message for msnl0.
     let shown = genl(MACSEC_CMD_GET_TXSC, &[], false, true);
-    let ifindex = dev.ifindex.to_ne_bytes();
+    let ifindex = dev.ifindex().to_ne_bytes();
     let msg = shown
         .iter()
         .find(|m| m.len() > 20 && attr(&m[20..], MACSEC_ATTR_IFINDEX) == Some(&ifindex[..]))
@@ -1058,7 +1059,7 @@ fn rtnl_genl(lower: &Lower) -> core::result::Result<(), &'static str> {
         RTM_DELLINK,
         NLM_F_REQUEST | NLM_F_ACK,
         12,
-        &ifinfo(dev.ifindex as i32),
+        &ifinfo(dev.ifindex() as i32),
     );
     if errno_of(&rtnl(&del)) != Some(0) || dev::by_name("msnl0").is_some() {
         return Err("ip link del failed");
@@ -1092,7 +1093,7 @@ fn smoke_macsec_lower_carrier_and_mtu() -> TestResult {
 }
 kernel_test_in!("net/macsec", smoke_macsec_lower_carrier_and_mtu);
 
-fn lower_events(lower: &Lower, dev: &Arc<MacsecDev>) -> core::result::Result<(), &'static str> {
+fn lower_events(lower: &Lower, dev: &TcbArc<MacsecDev>) -> core::result::Result<(), &'static str> {
     let snap = |n: &str| crate::iface::lookup(n).ok_or("device gone");
     // NETDEV_UP of the lower device: its carrier (on) stacks.
     crate::iface::set_link_state(&lower.name, true);

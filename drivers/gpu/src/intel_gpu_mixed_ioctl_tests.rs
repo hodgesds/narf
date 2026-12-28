@@ -6,7 +6,6 @@
 //! The native device executes actual command pages; time/register IO are modeled.
 use super::*;
 use crate::intel_gpu_color::{GAMMA, MODE};
-use alloc::sync::Weak;
 use core::pin::Pin;
 
 const SURF: u64 = 0x7019c;
@@ -23,7 +22,10 @@ fn mixed_request(cpu: &Cpu, fb: u32, ctm: u32, gamma: u32, flags: u32) {
     cpu.write(216, &u64::from(fb).to_le_bytes()).unwrap();
     cpu.write(224, &1u64.to_le_bytes()).unwrap();
 }
-fn weak(mode: &ModeState, fb: u32) -> Weak<crate::intel_gpu_gem::GemObject> {
+fn weak(
+    mode: &ModeState,
+    fb: u32,
+) -> narf_lib::tcb_arena::TcbWeak<crate::intel_gpu_gem::GemObject> {
     Arc::downgrade(
         &mode
             .lock()
@@ -67,7 +69,7 @@ fn smoke_intel_mixed_nonblock_common_arm_and_both_hardware_witnesses() -> TestRe
     let gamma = gamma_blob(&mode, true);
     let queue = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(SharedRegistryLock::new(Default::default()));
     let platform = MockPlatform::new();
     platform.dsb_timing();
     platform.allow_flips(false);
@@ -160,7 +162,7 @@ fn smoke_intel_mixed_fifo_projects_frame_and_color_and_retires_old_window_last()
     let gb = gamma_blob(&mode, true);
     let queue = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(SharedRegistryLock::new(Default::default()));
     mixed_request(&cpu, a, ca, ga, NONBLOCK | EVENT);
     let first = submit(&queue, &cpu, &events);
     mixed_request(&cpu, b, cb, gb, NONBLOCK | EVENT);
@@ -214,7 +216,7 @@ fn smoke_intel_mixed_test_only_eligibility_and_prearm_rollback_preserve_confirme
     let ctm = blob(&mode);
     let gamma = gamma_blob(&mode, false);
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(SharedRegistryLock::new(Default::default()));
     let queue = queue::Queue::new(mode.clone());
     mixed_request(&cpu, wb, ctm, gamma, NONBLOCK | TEST_ONLY);
     assert!(matches!(
@@ -315,7 +317,7 @@ fn smoke_intel_mixed_cancel_close_handoff_keeps_both_dma_owners_until_restore() 
     let gamma = gamma_blob(&mode, true);
     let queue = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(SharedRegistryLock::new(Default::default()));
     let platform = MockPlatform::new();
     platform.dsb_timing();
     let mut worker = Worker {
@@ -352,7 +354,7 @@ fn smoke_intel_mixed_cancel_close_handoff_keeps_both_dma_owners_until_restore() 
     mode.lock().master_open(8);
     assert!(frame.upgrade().is_some());
     platform.stall_dsb(1, true);
-    let replacement = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let replacement = Events::new(SharedRegistryLock::new(Default::default()));
     let (completed, _, _) =
         run(queue.submit(8, observe(), geometry(), 1, &cpu, Some(&replacement)))
             .unwrap()
@@ -434,7 +436,7 @@ fn smoke_intel_mixed_reset_and_color_fault_retain_old_pending_surfaces_through_f
         let gb = gamma_blob(&mode, true);
         let queue = queue::Queue::new(mode.clone());
         let cpu = Cpu::new();
-        let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+        let events = Events::new(SharedRegistryLock::new(Default::default()));
         let platform = MockPlatform::new();
         platform.dsb_timing();
         let mut worker = Worker {

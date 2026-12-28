@@ -6,7 +6,6 @@
 //! root digests were computed from the documented format
 //! (Documentation/admin-guide/device-mapper/verity.rst) outside the kernel.
 
-use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
@@ -320,8 +319,8 @@ fn bookkeeping() -> Result<(), &'static str> {
     check!(bits.at(1 << 20).is_none(), "a bit past the end");
 
     let mut cache = Cache {
-        blocks: BTreeMap::new(),
-        order: BTreeMap::new(),
+        blocks: crate::tcb_map::TcbMap::new(),
+        order: crate::tcb_map::TcbMap::new(),
         clock: 0,
         max: 3,
     };

@@ -56,6 +56,7 @@ use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -605,8 +606,8 @@ pub fn unregister_hardware() {
 // rtc0, and hctosys stays rtc0's alone.
 
 /// Registered secondary RTCs by allocated id (>= 1).
-static SECONDARY: IrqSafeSpinLock<Vec<(u32, Arc<dyn RtcHardware>)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static SECONDARY: IrqSafeSpinLock<TcbVec<(u32, Arc<dyn RtcHardware>)>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 /// The class name of RTC `id` (rtc0, rtc1, …). Pure.
 pub fn rtc_name(id: u32) -> String {
@@ -1186,6 +1187,7 @@ impl Drop for RtcFile {
     /// `rtc_dev_release`: "We shut down the repeating IRQs that userspace
     /// enabled, since nothing is listening to them. Leave the alarm alone."
     fn drop(&mut self) {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         let _ = update_irq_enable(false);
         irq_set_state(false);
         CORE.lock().busy = false;
@@ -1222,14 +1224,23 @@ impl FileOps for RtcFile {
     /// (`unsigned long`); EINVAL for anything smaller; would-block (EAGAIN
     /// with O_NONBLOCK, else the reader parks) while no event is pending.
     fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        let r = read_event(buf);
-        Box::pin(async move { r })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            let r = read_event(buf);
+            Box::pin(async move { r })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async { Err(FsError::Unsupported) })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = { Box::pin(async { Err(FsError::Unsupported) }) };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_3
+    }
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -1239,36 +1250,45 @@ impl FileOps for RtcFile {
         Box::pin(async move { Ok(ioctl(cmd, arg, ctx).unwrap_or_else(neg)) })
     }
 
-    fn readiness(&self) -> Option<&Readiness> {
-        Some(&READY)
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        f(&READY);
+        true
     }
 
     /// `rtc_dev_poll`.
     fn poll_readiness(&self) -> u32 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         READY.mask()
     }
 
     fn nonblock_read_eagain(&self) -> bool {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         true
     }
 
     fn is_stream(&self) -> bool {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         true
     }
 
     fn stat(&self) -> Stat {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         self.node.stat()
     }
 
     fn rdev(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         self.node.rdev()
     }
 
     fn ino(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         self.node.ino()
     }
 
     fn owners(&self) -> (u32, u32) {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         self.node.owners()
     }
 }

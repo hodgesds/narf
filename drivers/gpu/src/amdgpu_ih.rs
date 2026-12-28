@@ -55,7 +55,7 @@ use alloc::vec::Vec;
 /// One task drains a routed IH for all its sources. NARF's bounded,
 /// task-context IH drain comes from drivers/gpu/src/amdgpu_ih_navi22.rs
 /// (hodgesds/narf, 9bc5601ec). An IRQ only sets a bit and wakes its owner.
-pub(crate) struct DrainWake(narf_lib::sync::IrqSafeSpinLock<DrainState>);
+pub(crate) struct DrainWake(narf_lib::sync::SharedRegistryLock<DrainState>);
 
 struct DrainState {
     generation: u64,
@@ -65,7 +65,7 @@ struct DrainState {
 
 impl DrainWake {
     pub(crate) fn new() -> Self {
-        Self(narf_lib::sync::IrqSafeSpinLock::new(DrainState {
+        Self(narf_lib::sync::SharedRegistryLock::new(DrainState {
             generation: 0,
             pending: false,
             waker: None,

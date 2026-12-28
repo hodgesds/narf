@@ -71,7 +71,7 @@ impl ScsiTransport for Unit {
         let mut c = ScsiCmd::new(self.target, self.lun, cdb, timeout_ms);
         let mut buf = None;
         if len != 0 {
-            let Ok(b) = narf_io::dma_alloc_coherent(self.host.dma(), len, DomainId::DRIVER_0)
+            let Ok(b) = narf_io::dma_alloc_coherent(self.host.dma(), len, DomainId::DRIVER_1)
             else {
                 return refused;
             };

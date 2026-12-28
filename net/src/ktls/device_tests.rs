@@ -133,7 +133,7 @@ fn ktls_device_offload_add_del() -> TestResult {
                 Call::Add(ctx.id(), OffloadDir::Rx, 5000)
             ]
         );
-        kt_assert_eq!(ctx.netdev().map(|d| d.0), Some(dev.ifindex));
+        kt_assert_eq!(ctx.netdev().map(|d| d.0), Some(dev.uid));
         // `netdev_fix_features`: no TX checksum, no TLS TX offload.
         iface::set_offloads(
             &name,

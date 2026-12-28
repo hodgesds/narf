@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/ethernet/intel/igc/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Queue ownership. Every posted TX packet remains owned through its final
 //! DD, or a successful device-wide DMA quiesce. An error is never a fence.
@@ -651,7 +652,10 @@ impl Queue {
                     };
                     socket.umem().lease(fill.frame_idx).ok()
                 };
-                if let Some(lease) = lease {
+                if let Some(mut lease) = lease {
+                    if lease.prepare_dma(&self.dma).is_err() {
+                        continue;
+                    }
                     let address = lease.address();
                     rx.leases[slot] = Some(lease);
                     // SAFETY: software owns this descriptor; lease pins the DMA target.
@@ -826,6 +830,9 @@ impl Queue {
                 ..Default::default()
             });
             context.launch_time = launch.offset;
+        }
+        if frame.prepare_dma(&self.dma).is_err() {
+            return Err((IgcError::Other("DMA mapping failed"), Some(frame)));
         }
         let address = frame.buf().dma_addr_at(u64::from(frame.offset())).raw();
         let length = frame.len() as usize;
@@ -1007,10 +1014,13 @@ impl Queue {
         &self,
         r: &impl Registers,
         q: usize,
-        lease: DmaLease,
+        mut lease: DmaLease,
         socket: Arc<XdpSocket>,
         len: u32,
     ) -> Result<(), IgcError> {
+        lease
+            .prepare_dma(&self.dma)
+            .map_err(|_| IgcError::Other("UMEM DMA mapping failed"))?;
         let mut tx = self.tx.lock();
         self.reclaim_locked(&mut tx);
         let next = (tx.next + 1) % self.tx_count;

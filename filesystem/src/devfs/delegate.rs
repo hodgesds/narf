@@ -28,11 +28,11 @@ use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture};
 
 /// Runtime-created entries of `/dev/dri`. Outlives delegate replacement.
 pub(super) static DRI_DYNAMIC: IrqSafeSpinLock<DynamicMap> =
-    IrqSafeSpinLock::new(alloc::collections::BTreeMap::new());
+    IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new());
 
 /// Runtime-created entries of `/dev/snd`. Outlives delegate replacement.
 pub(super) static SND_DYNAMIC: IrqSafeSpinLock<DynamicMap> =
-    IrqSafeSpinLock::new(alloc::collections::BTreeMap::new());
+    IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new());
 
 /// A driver's directory delegate plus the runtime entries beside it.
 pub(super) struct DelegateDir {
@@ -229,7 +229,7 @@ fn alias_publication_through(
             // Any node will do; only its presence under this name matters.
             (name == self.0).then(|| {
                 Arc::new(super::DevSymlink {
-                    target: String::from("driver-node"),
+                    target: crate::tcb_map::ArenaString::copy_from_str("driver-node"),
                     inode: 1,
                 }) as Arc<dyn FileOps>
             })

@@ -1802,7 +1802,7 @@ kernel_test_in!("userspace", smoke_socket_so_rcvbuf_sndbuf_clamp);
 fn smoke_wave72_net_ns_loopback_only() -> TestResult {
     crate::namespaces::__test_reset_all();
     let task: u64 = 0xB000_0001;
-    crate::namespaces::unshare_net(task);
+    crate::namespaces::unshare_net(task, Default::default());
     let ns = match crate::namespaces::current_net_ns(task) {
         Some(ns) => ns,
         None => {
@@ -1876,7 +1876,7 @@ fn smoke_net_ns_loopback_delivery_and_final_teardown() -> TestResult {
 
     crate::namespaces::__test_reset_all();
     let task = 0xB000_0901;
-    crate::namespaces::unshare_net(task);
+    crate::namespaces::unshare_net(task, Default::default());
     let namespace = crate::namespaces::current_net_ns(task).expect("namespace");
     let namespace_id = namespace.id();
     let receiver = SocketFile::with_protocol(AF_INET, SOCK_DGRAM, 0);
@@ -1969,7 +1969,7 @@ fn smoke_proc_net_table_lifetime() -> TestResult {
 
     with_setup(|| {
         net::register_all();
-        crate::namespaces::unshare_net(FAKE_TASK);
+        crate::namespaces::unshare_net(FAKE_TASK, Default::default());
         let namespace = crate::namespaces::current_net_ns(FAKE_TASK).ok_or("missing namespace")?;
         let weak = alloc::sync::Arc::downgrade(&namespace);
         drop(namespace);
@@ -2048,7 +2048,7 @@ fn smoke_net_ns_files_have_its_root() -> TestResult {
     use crate::namespaces::{IdMapEntry, NetNamespace, UserNamespace};
     const ROOT: u32 = 100_000;
     let user = UserNamespace::new_child(UserNamespace::new_initial(), ROOT);
-    let before = NetNamespace::new_with_loopback_in(Some(user.clone()));
+    let before = NetNamespace::new_with_loopback_in(Some(user.clone()), Default::default());
     let entries = || {
         alloc::vec![IdMapEntry {
             inner_start: 0,
@@ -2059,7 +2059,7 @@ fn smoke_net_ns_files_have_its_root() -> TestResult {
     if user.write_uid_map(entries()).is_err() || user.write_gid_map(entries()).is_err() {
         return TestResult::Fail("writing the ID maps failed");
     }
-    let after = NetNamespace::new_with_loopback_in(Some(user));
+    let after = NetNamespace::new_with_loopback_in(Some(user), Default::default());
     if (before.root_ids(), after.root_ids()) == ((0, 0), (ROOT, ROOT)) {
         TestResult::Pass
     } else {

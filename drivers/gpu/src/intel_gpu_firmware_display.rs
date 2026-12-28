@@ -250,12 +250,12 @@ pub(super) fn fixed_mode_card(fb: GenericFb) -> Card {
         connector_type_id: 1,
         status: ConnectorStatus::Connected,
         encoder_id: Some(2),
-        modes: alloc::vec![mode],
+        modes: [mode].into_iter().collect(),
     });
     card.native.push(NativeOutput {
         connector: 3,
         edid: None,
-        timings: alloc::vec![timing],
+        timings: [timing].into_iter().collect(),
         broadcast_rgb: None,
         vrr_capable: None,
         colorspace: None,

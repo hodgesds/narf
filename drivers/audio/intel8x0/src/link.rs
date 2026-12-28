@@ -7,7 +7,8 @@
 //   snd_intel8x0_chip_init) (GPL-2.0-or-later)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v6.8/sound/pci/intel8x0.c
 // Modified 2026-12-24: rewritten in Rust.
-// Linux kernel credits: see LICENSES.md.
+// Modified 2026-12-26: retain requester-scoped DMA contexts for audio rings.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
 
 //! The controller's registers, the link's resets, and the way to the codecs.
 
@@ -42,6 +43,7 @@ pub enum LinkError {
 }
 
 pub struct Registers {
+    pub dma: narf_io::DmaDevice,
     pub family: Family,
     pub subsystem: (u16, u16),
     /// The digital output has a stream of its own.
@@ -79,6 +81,7 @@ impl Registers {
         function: Box<dyn Function>,
     ) -> Self {
         Self {
+            dma: narf_io::DmaDevice::coherent(),
             family,
             subsystem,
             own_spdif: family.spdif_stream().is_some() && !quirks::spdif_from_codec(subsystem),

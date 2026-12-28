@@ -377,7 +377,7 @@ impl VirtioConsolePci {
             };
             rq.set_event_idx(event_idx);
             tq.set_event_idx(event_idx);
-            let rx_pool = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+            let rx_pool = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
                 .map_err(|_| VirtioPciError::BarMapFailed)?;
             // SAFETY: page-sized DMA.
             unsafe {
@@ -395,7 +395,7 @@ impl VirtioConsolePci {
             });
         }
         let ctrl_pool = if ctrl_rx.is_some() {
-            let p = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+            let p = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
                 .map_err(|_| VirtioPciError::BarMapFailed)?;
             // SAFETY: page-sized DMA.
             unsafe {
@@ -421,7 +421,7 @@ impl VirtioConsolePci {
 
         // RX pool — pre-post RX_PREPOST descriptors so the device
         // can deliver bytes immediately.
-        let rx_pool = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+        let rx_pool = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
         let rx_pool_phys = rx_pool.dma_addr().raw();
         // SAFETY: page-sized DMA buffer.
@@ -682,7 +682,7 @@ impl VirtioConsolePci {
         if data.len() > 4096 {
             return Err(VirtioPciError::QueueTooSmall);
         }
-        let buf = narf_io::dma_alloc_coherent(&self.dma, 4096, DomainId::DRIVER_0)
+        let buf = narf_io::dma_alloc_coherent(&self.dma, 4096, DomainId::DRIVER_3)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
         // SAFETY: page-sized DMA.
         unsafe {
@@ -814,7 +814,7 @@ impl VirtioConsolePci {
         }
 
         // Stage payload in a fresh DMA page.
-        let buf = narf_io::dma_alloc_coherent(&self.dma, 4096, DomainId::DRIVER_0)
+        let buf = narf_io::dma_alloc_coherent(&self.dma, 4096, DomainId::DRIVER_3)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
         let phys = buf.dma_addr().raw();
         // SAFETY: page-sized DMA buffer.
@@ -963,7 +963,7 @@ unsafe fn setup_queue(
     let qsize = qsize_max.min(64).next_power_of_two() / 2;
     let qsize = if qsize == 0 { 4 } else { qsize.min(qsize_max) };
 
-    let buf = narf_io::dma_alloc_coherent(dma, 4096, DomainId::DRIVER_0)
+    let buf = narf_io::dma_alloc_coherent(dma, 4096, DomainId::DRIVER_3)
         .map_err(|_| VirtioPciError::BarMapFailed)?;
     let layout =
         VirtqueueLayout::new(qsize, buf.dma_addr().raw()).ok_or(VirtioPciError::QueueTooSmall)?;

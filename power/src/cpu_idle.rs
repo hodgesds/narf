@@ -7,16 +7,17 @@
 use alloc::vec::Vec;
 use narf_aml::{NodeKind, Value};
 use narf_capabilities::{Cap, Grant};
+use narf_lib::tcb_arena::{TcbString, TcbVec};
 use narf_power_core::{IdleEntry, IdleState, Power, PowerError};
 
 struct Processor {
-    path: alloc::string::String,
+    path: TcbString,
     apic_id: u32,
     authority: Cap<Power, Grant>,
     revision: u64,
 }
-static PROCESSORS: narf_lib::sync::IrqSafeSpinLock<Vec<Processor>> =
-    narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+static PROCESSORS: narf_lib::sync::IrqSafeSpinLock<TcbVec<Processor>> =
+    narf_lib::sync::IrqSafeSpinLock::new(TcbVec::new());
 
 fn read_states(path: &str) -> Option<Vec<IdleState>> {
     // Coupled domains require a coordinated entry protocol.
@@ -34,7 +35,7 @@ fn notify(path: &str, value: u64) {
     }
     let revision = {
         let mut processors = PROCESSORS.lock();
-        let Some(cpu) = processors.iter_mut().find(|cpu| cpu.path == path) else {
+        let Some(cpu) = processors.iter_mut().find(|cpu| cpu.path.as_str() == path) else {
             return;
         };
         cpu.revision = cpu.revision.wrapping_add(1);
@@ -50,7 +51,7 @@ fn notify(path: &str, value: u64) {
         let processors = PROCESSORS.lock();
         if let Some(cpu) = processors
             .iter()
-            .find(|cpu| cpu.path == path && cpu.revision == revision)
+            .find(|cpu| cpu.path.as_str() == path.as_str() && cpu.revision == revision)
         {
             let _ = narf_power_core::executor::register_firmware_states(
                 &cpu.authority,
@@ -190,10 +191,13 @@ pub fn discover(cap: &Cap<Power, Grant>) -> Result<usize, PowerError> {
         }
         narf_power_core::executor::register_firmware_states(cap, apic_id, &states)?;
         let mut processors = PROCESSORS.lock();
-        if !processors.iter().any(|cpu| cpu.path == node.path) {
+        if !processors
+            .iter()
+            .any(|cpu| cpu.path.as_str() == node.path.as_str())
+        {
             narf_aml::sync::register_notify_handler(&node.path, notify);
             processors.push(Processor {
-                path: node.path,
+                path: TcbString::copy_from_str(&node.path),
                 apic_id,
                 authority: *cap,
                 revision: 0,

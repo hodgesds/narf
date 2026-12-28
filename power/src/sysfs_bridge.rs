@@ -66,6 +66,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbString;
 
 use narf_filesystem::sysfs::{
     class_device_register, class_register, get_or_create_child, get_root, kobject_add_attr,
@@ -714,7 +715,7 @@ impl BatterySupply {
 struct BatterySlot {
     bat: BatteryDevice,
     /// `acpi_device_bid` of the battery, e.g. `BAT0`.
-    name: String,
+    name: TcbString,
     /// The published supply, while the battery is present.
     supply: IrqSafeSpinLock<Option<Arc<BatterySupply>>>,
     /// The `_BTP` alarm across a removal (`battery->alarm` belongs to
@@ -729,7 +730,7 @@ struct BatterySlot {
 
 impl BatterySlot {
     fn new(bat: BatteryDevice) -> Self {
-        let name = narf_aml::acpi_scan::acpi_device_bid(&bat.path);
+        let name = TcbString::copy_from_str(&narf_aml::acpi_scan::acpi_device_bid(&bat.path));
         Self {
             bat,
             name,
@@ -811,7 +812,7 @@ impl BatterySlot {
     /// class already has a supply of this name (`power_supply_register`
     /// fails with `-EEXIST`).
     fn publish(&self) -> Option<Arc<BatterySupply>> {
-        let name = self.name.clone();
+        let name = String::from(self.name.as_str());
         let kobj = crate::acpi_supply_glue::battery_supply_dir(&self.bat.path, &name)?;
         let alarm = self.alarm.load(core::sync::atomic::Ordering::Acquire);
         let initial =
@@ -968,13 +969,17 @@ pub struct ThermalZoneSysfsState {
 }
 
 static THERMAL_ZONE_STATES: IrqSafeSpinLock<
-    alloc::collections::BTreeMap<u32, Arc<IrqSafeSpinLock<ThermalZoneSysfsState>>>,
-> = IrqSafeSpinLock::new(alloc::collections::BTreeMap::new());
+    narf_lib::tcb_arena::TcbVec<(u32, Arc<IrqSafeSpinLock<ThermalZoneSysfsState>>)>,
+> = IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Current `policy`/`mode` of `thermal_zone<index>`, for the cooling
 /// governor to consume; `None` before the zone is registered.
 pub fn thermal_zone_policy_mode(index: u32) -> Option<ThermalZoneSysfsState> {
-    THERMAL_ZONE_STATES.lock().get(&index).map(|s| *s.lock())
+    THERMAL_ZONE_STATES
+        .lock()
+        .iter()
+        .find(|(i, _)| *i == index)
+        .map(|(_, s)| *s.lock())
 }
 
 /// Register `/sys/devices/virtual/thermal/thermal_zone<n>/` (and its
@@ -1016,7 +1021,14 @@ pub fn register_thermal_zone_sysfs(zone: ThermalZone, index: u32) {
         policy: "step_wise",
         enabled: true,
     }));
-    THERMAL_ZONE_STATES.lock().insert(index, state.clone());
+    {
+        let mut states = THERMAL_ZONE_STATES.lock();
+        if let Some((_, slot)) = states.iter_mut().find(|(i, _)| *i == index) {
+            *slot = state.clone();
+        } else {
+            states.push((index, state.clone()));
+        }
+    }
     let policy_read = state.clone();
     let policy_write = state.clone();
     kobject_add_writable_attr(
@@ -1723,11 +1735,11 @@ mod tests {
         ] {
             fields[index] = Value::Integer(value);
         }
-        fields[16] = Value::String("Laptop battery".into());
-        fields[18] = Value::Buffer(b"LION\0".to_vec());
+        fields[16] = Value::String(narf_aml::SharedString::from("Laptop battery"));
+        fields[18] = Value::Buffer(narf_aml::shared_bytes(b"LION\0"));
         BatteryReading {
             present: Ok(true),
-            info: decode_bix(&Value::Package(fields)),
+            info: decode_bix(&Value::Package(narf_aml::shared_vec_of(fields))),
             status: Ok(crate::battery::BatteryStatus {
                 state: BatteryStateBits::DISCHARGING,
                 present_rate: 1200,
@@ -2043,7 +2055,7 @@ mod tests {
         let mut slot = BatterySlot::new(crate::battery::BatteryDevice {
             path: "\\_SB.NARF.NT26".to_string(),
         });
-        slot.name = NAME.to_string();
+        slot.name = narf_lib::tcb_arena::TcbString::copy_from_str(NAME);
         let listed = || {
             crate::power_supply_ext::batteries()
                 .iter()
@@ -2408,32 +2420,31 @@ mod tests {
 
     fn smoke_sysfs_bat_model_name_from_bix() -> TestResult {
         __reset_for_test();
-        use alloc::vec;
         use narf_aml::Value;
 
         // Build a synthetic _BIX package with model "ThinkPad-X1".
-        let pkg = Value::Package(vec![
-            Value::Integer(0),                        // revision
-            Value::Integer(0),                        // power_unit = mWh
-            Value::Integer(50_000),                   // design_capacity
-            Value::Integer(47_000),                   // last_full_charge
-            Value::Integer(1),                        // technology
-            Value::Integer(12_000),                   // design_voltage
-            Value::Integer(5_000),                    // warning
-            Value::Integer(2_500),                    // low
-            Value::Integer(501),                      // cycle_count
-            Value::Integer(80_000),                   // accuracy
-            Value::Integer(60_000),                   // max_sampling_ms
-            Value::Integer(1_000),                    // min_sampling_ms
-            Value::Integer(60_000),                   // max_avg_ms
-            Value::Integer(1_000),                    // min_avg_ms
-            Value::Integer(100),                      // gran1
-            Value::Integer(100),                      // gran2
-            Value::String("ThinkPad-X1".to_string()), // model_number
-            Value::String("SN-99999".to_string()),    // serial_number
-            Value::String("LIon".to_string()),        // battery_type
-            Value::String("Lenovo".to_string()),      // oem_info
-        ]);
+        let pkg = Value::Package(narf_aml::shared_vec_of([
+            Value::Integer(0),                                          // revision
+            Value::Integer(0),                                          // power_unit = mWh
+            Value::Integer(50_000),                                     // design_capacity
+            Value::Integer(47_000),                                     // last_full_charge
+            Value::Integer(1),                                          // technology
+            Value::Integer(12_000),                                     // design_voltage
+            Value::Integer(5_000),                                      // warning
+            Value::Integer(2_500),                                      // low
+            Value::Integer(501),                                        // cycle_count
+            Value::Integer(80_000),                                     // accuracy
+            Value::Integer(60_000),                                     // max_sampling_ms
+            Value::Integer(1_000),                                      // min_sampling_ms
+            Value::Integer(60_000),                                     // max_avg_ms
+            Value::Integer(1_000),                                      // min_avg_ms
+            Value::Integer(100),                                        // gran1
+            Value::Integer(100),                                        // gran2
+            Value::String(narf_aml::SharedString::from("ThinkPad-X1")), // model_number
+            Value::String(narf_aml::SharedString::from("SN-99999")),    // serial_number
+            Value::String(narf_aml::SharedString::from("LIon")),        // battery_type
+            Value::String(narf_aml::SharedString::from("Lenovo")),      // oem_info
+        ]));
         let info = match decode_bix(&pkg) {
             Ok(b) => b,
             Err(_) => return TestResult::Fail("decode_bix failed on synthetic package"),

@@ -13,6 +13,7 @@ use core::{
     pin::Pin,
     task::{Context, Poll, Waker},
 };
+use narf_lib::tcb_arena::TcbVec;
 use zeroize::Zeroizing;
 
 #[cfg(feature = "kernel-test")]
@@ -165,8 +166,8 @@ impl DeferredRequest {
 pub type DeferredContextHandler =
     fn(u8, &[u8], bool, RequestContext<'_>, &DeferredRequest) -> Result<Vec<GenlReply>, i32>;
 
-static DEFERRED_HANDLERS: IrqSafeSpinLock<Vec<(u16, DeferredContextHandler)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static DEFERRED_HANDLERS: IrqSafeSpinLock<TcbVec<(u16, DeferredContextHandler)>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 pub fn register_deferred_context_handler(id: u16, handler: DeferredContextHandler) -> bool {
     if !FAMILIES.lock().iter().any(|family| family.id == id) {

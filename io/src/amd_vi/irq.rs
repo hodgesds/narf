@@ -56,7 +56,11 @@ impl AmdVi {
     /// Physical base of the interrupt table `devid` uses, once hooked in.
     pub fn irq_table_phys(&self, devid: u16) -> Option<u64> {
         let alias = self.alias_of(devid);
-        self.irq_tables.lock().get(&alias).map(|t| t.block.phys)
+        self.irq_tables
+            .lock()
+            .iter()
+            .find(|(id, _)| *id == alias)
+            .map(|(_, t)| t.block.phys)
     }
 
     /// Raw entry `index` of `devid`'s table (the low 32 bits only in the
@@ -120,21 +124,26 @@ impl AmdVi {
         let unit = self.unit_of(devid).ok_or(IrqAllocError::NoUnit)?;
         let alias = self.alias_of(devid);
         let mut tables = self.irq_tables.lock();
-        let t = match tables.entry(alias) {
-            alloc::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-            alloc::collections::btree_map::Entry::Vacant(v) => {
+        let at = match tables.iter().position(|(id, _)| *id == alias) {
+            Some(at) => at,
+            None => {
                 let order = if self.ir.entry_size() * IRQ_TABLE_ENTRIES as usize > 4096 {
                     1
                 } else {
                     0
                 };
                 let block = Block::new(order).map_err(|_| IrqAllocError::Hardware)?;
-                v.insert(IrqTable {
-                    block,
-                    used: [0; (IRQ_TABLE_ENTRIES / 64) as usize],
-                })
+                tables.push((
+                    alias,
+                    IrqTable {
+                        block,
+                        used: [0; (IRQ_TABLE_ENTRIES / 64) as usize],
+                    },
+                ));
+                tables.len() - 1
             }
         };
+        let t = &mut tables[at].1;
         // Hook the table into every requester that uses it (a no-op
         // rewrite when already there).
         let (ids, n) = self.irq_requesters(devid);
@@ -217,7 +226,12 @@ impl AmdVi {
             let _ = self.irq_write(devid, i, 0);
         }
         let alias = self.alias_of(devid);
-        if let Some(t) = self.irq_tables.lock().get_mut(&alias) {
+        if let Some((_, t)) = self
+            .irq_tables
+            .lock()
+            .iter_mut()
+            .find(|(id, _)| *id == alias)
+        {
             for i in index..(index + count).min(IRQ_TABLE_ENTRIES) {
                 t.used[(i / 64) as usize] &= !(1 << (i % 64));
             }

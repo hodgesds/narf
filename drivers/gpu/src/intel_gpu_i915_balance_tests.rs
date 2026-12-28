@@ -197,7 +197,7 @@ fn smoke_i915_balanced_real_xe_nodes_dispatch_migrate_and_preserve_state() -> Te
                 };
                 assert_eq!(context.placements(), placements);
                 if let Some(old) = previous.as_ref() {
-                    assert!(Arc::ptr_eq(old, &context));
+                    assert!(narf_lib::tcb_arena::TcbArc::ptr_eq(old, &context));
                 }
                 previous = Some(context.clone());
                 let mut registered = BTreeMap::new();

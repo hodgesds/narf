@@ -99,7 +99,7 @@ use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
 use async_trait::async_trait;
 use narf_drivers_i2c::xfer::errno::{EBUSY, EIO, ENODEV, ENXIO};
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::drm_dp_helper::{AuxMsg, DpAux, DpAuxBus, DpAuxTransfer};
 use crate::intel_gpu_aux::{
@@ -244,7 +244,7 @@ impl<O: AuxOwner> DpAuxBus for IntelAuxBus<O> {
 /// The production owner: the display's KMS owner.
 #[derive(Debug)]
 struct KmsOwner {
-    display: Arc<Display>,
+    display: narf_lib::tcb_arena::TcbArc<Display>,
 }
 
 fn owner_errno(e: FsError) -> i32 {
@@ -270,7 +270,7 @@ impl AuxOwner for KmsOwner {
 /// A conversation on one channel. It holds no lock between transactions:
 /// each AUX transaction takes the KMS owner for itself.
 struct Conversation<'a> {
-    display: &'a Arc<Display>,
+    display: &'a narf_lib::tcb_arena::TcbArc<Display>,
     port: XeLpgPort,
     /// The route the first transaction found: the channel's AUX block base
     /// and Thunderbolt IO selection, `None` for an external port without a
@@ -340,7 +340,12 @@ impl Conversation<'_> {
             vdd.is_some() && !VDD_WORKER.swap(true, Ordering::AcqRel)
         };
         if spawn {
-            narf_scheduler::spawn(vdd_off_worker(self.display.clone()));
+            // DRIVER_2: eDP VDD-off timing on this display's AUX
+            // owner; scalar deadline state only.
+            narf_scheduler::spawn_in_domain(
+                vdd_off_worker(self.display.clone()),
+                narf_lib::id::DomainId::DRIVER_2,
+            );
         }
         Ok(settle)
     }
@@ -406,7 +411,7 @@ struct Vdd {
     off_at: u64,
 }
 
-static VDD: IrqSafeSpinLock<Option<Vdd>> = IrqSafeSpinLock::new(None);
+static VDD: SharedRegistryLock<Option<Vdd>> = SharedRegistryLock::new(None);
 /// The delayed-off worker is running.
 static VDD_WORKER: AtomicBool = AtomicBool::new(false);
 /// `pps.panel_power_off_time`: the last VDD drop that left the panel
@@ -590,7 +595,7 @@ fn vdd_forget_due(now: u64) {
 /// `edp_panel_vdd_work`: once no transfer has re-armed it for
 /// `5 * panel_power_cycle_delay`, drop the VDD force under the KMS owner,
 /// taken only for the drop.
-async fn vdd_off_worker(display: Arc<Display>) {
+async fn vdd_off_worker(display: narf_lib::tcb_arena::TcbArc<Display>) {
     loop {
         let off_at = {
             let vdd = VDD.lock();

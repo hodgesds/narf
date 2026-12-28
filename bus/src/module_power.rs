@@ -5,7 +5,6 @@
 //! PCI power operations for a live module-owned endpoint.
 use super::*;
 use crate::pci::device_power::DevicePower;
-use alloc::sync::Arc;
 
 /// Copy endpoint authority for kernel PM adapters. Never expose the cap to
 /// module text; every operation still enters the owner's live call gate.
@@ -53,10 +52,11 @@ pub fn module_pci_power(owner: u64, token: u64, op: u32, arg: u32) -> i32 {
                 }
             }
         }
-        Arc::clone(
-            ctx.power
-                .get_or_insert_with(|| Arc::new(DevicePower::new(ctx.cap, ctx.device))),
-        )
+        ctx.power
+            .get_or_insert_with(|| {
+                narf_lib::tcb_arena::TcbArc::new(DevicePower::new(ctx.cap, ctx.device))
+            })
+            .clone()
     };
     // No global context lock during a posted-write settle or sleep pumps.
     let result = match op {

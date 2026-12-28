@@ -8,6 +8,7 @@
 // Adapts NARF's runtime
 // handoff queues, drivers/wireless/ath11k/src/ath11k/runtime.rs,
 // https://github.com/hodgesds/narf at 8e16087caf54b97590fd0bb1ed7710d6ce8f2b80.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! The `wlan%d` network interface: `narf_net::Interface` (frame rings,
 //! MAC, MTU, carrier) + `narf_wireless::WirelessNetIface` (scan /
@@ -550,7 +551,7 @@ pub struct NetdevStats {
 }
 
 fn alloc_frame(bytes: &[u8]) -> Option<Frame> {
-    let buf = narf_io::alloc_coherent(bytes.len().max(1), narf_lib::id::DomainId::DRIVER_0).ok()?;
+    let buf = narf_io::alloc_staging(bytes.len().max(1), narf_lib::id::DomainId::DRIVER_0).ok()?;
     let mut f = Frame::new(buf, bytes.len() as u32);
     f.payload_mut().copy_from_slice(bytes);
     Some(f)

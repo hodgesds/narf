@@ -594,7 +594,8 @@ handles supply fresh kernel entropy for ordinary callers.
 - The user-space interfaces (`AF_ALG`, `NETLINK_CRYPTO`; `userspace/`
   and `net/` specs) reach the registry through `api::user`:
   `registered()` (with live user counts, which `/proc/crypto`'s
-  `refcnt` reports), `instantiate(name, kind)` for template instances,
+  `refcnt` reports), `registered_behind(&RegisteredPlace)` for a listing
+  that is made in pieces, `instantiate(name, kind)` for template instances,
   `set_priority`, `unregister_unused`, and `alloc_*_user` handles that
   can be duplicated (`accept(2)` on a hash socket clones its state).
 - Host builds of the crate (its unit tests, and other crates' host

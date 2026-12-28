@@ -238,8 +238,26 @@ common_trap:
 
     /* Read CR4 from its cached copy (write_cr4 maintains it): a live
      * `mov rax, cr4` VMEXITs under KVM/SVM on every trap, and this only needs
-     * the boot-stable PKS(24)/PCIDE(17) bits. */
+     * the PKS(24)/PCIDE(17) bits. The cache is PER-CPU: an AP mirrors
+     * PKS/PCIDE during bring-up after its IDT is live, and a CPU whose
+     * CPUID masks PCID never sets it, so a global cache would either
+     * RDMSR IA32_PKRS with CR4.PKS=0 (#GP in this prefix, recursively)
+     * or skip neutralisation on a CPU that has PKS. Index by TSC_AUX
+     * (RDTSCP) once frame has published that RDTSCP exists and TSC_AUX
+     * is programmed (before any AP loads this IDT); before that this
+     * is BSP-only early boot and the scalar cache is this CPU's own.
+     * RAX/RCX/RDX are already pushed above. */
+    cmp qword ptr [rip + NARF_X86_NMI_GS_READY], 0
+    je .Lcr4_cache_scalar
+    rdtscp                             /* ecx = TSC_AUX; zero-extends */
+    cmp rcx, qword ptr [rip + NARF_X86_PER_CPU_CR4_LEN]
+    jae .Lcr4_cache_scalar
+    lea rax, [rip + NARF_X86_PER_CPU_CR4]
+    mov rax, qword ptr [rax + rcx * 8]
+    jmp .Lcr4_cache_done
+.Lcr4_cache_scalar:
     mov rax, qword ptr [rip + NARF_X86_CACHED_CR4]
+.Lcr4_cache_done:
     bt rax, 24                         /* CR4.PKS */
     jc .Ldomain_enter_pks
     bt rax, 17                         /* CR4.PCIDE */
@@ -255,8 +273,9 @@ common_trap:
      * mappings, so the handler's first user access (syscall argument copy,
      * TLS, signal frame) #PFs — and the #PF re-enters this same prefix and
      * strips them again, an unbreakable fault loop that hangs the CPU at
-     * 100%. The PKS sibling below neutralises by RELAXING IA32_PKRS to
-     * all-allow, never by changing the address space; match that here and
+     * 100%. The PKS sibling below neutralises by widening IA32_PKRS to
+     * FRAME+TCB plus the interrupted keys, never by changing the
+     * address space; match that here and
      * leave the root alone. Kind stays 0, so the exit path restores nothing. */
     mov rdx, rcx
     and rdx, 0xFFF
@@ -274,7 +293,22 @@ common_trap:
     rdmsr
     mov qword ptr [rsp], rax
     mov qword ptr [rsp + 8], 1
-    xor eax, eax                       /* neutral FRAME: all domains allowed */
+    /* Scoped trap rights, not the old all-allow relax
+     * (pks::pkrs_for_trap_entry, which tests pin to this formula):
+     * FRAME (key 0) and the TCB key (15) read-write, plus every key
+     * the interrupted context could already access; keys it was
+     * denied stay denied. AD bits are the odd bits of PKRS, so a
+     * denied key contributes AD|WD below and an allowed key
+     * contributes nothing. An IRQ/fault landing in a domain scope
+     * therefore runs its frame-side prologue scoped to that domain
+     * instead of all-allow; one landing in FRAME context (saved
+     * PKRS 0) is unchanged. IRQ handlers narrow further to their
+     * declared domain in dispatch (enter_irq_scope). */
+    and eax, 0xAAAAAAAA                 /* AD bits of the saved rights */
+    mov edx, eax
+    shr edx, 1
+    or eax, edx                        /* denied keys: AD|WD */
+    and eax, 0x3FFFFFFC                /* FRAME + TCB keys read-write */
     xor edx, edx
     wrmsr
 .Ldomain_enter_done:

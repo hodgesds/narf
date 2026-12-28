@@ -152,8 +152,9 @@ pub struct BlobView<'a> {
     /// Verified bytes in contiguous kernel virtual memory. The physical
     /// backing may consist of separate pages; drivers stage transport DMA.
     pub bytes: &'a [u8],
-    /// Direct coherent physical address, only when the backing is one DMA
-    /// buffer. `None` requires staging into driver-owned DMA storage.
+    /// Physical address of contiguous CPU backing, when available. This is
+    /// not a device DMA address: hardware consumers stage or map the verified
+    /// bytes for their own requester, including when this is `Some`.
     pub phys: Option<u64>,
 }
 

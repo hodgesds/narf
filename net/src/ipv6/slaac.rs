@@ -33,7 +33,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::addrs::{
-    self, eui64_from_mac, link_local_from_mac, random_iid, slaac_compose, AddrScope, AddrState,
+    self, ifid_eui48, link_local_from_mac, random_iid, slaac_compose, AddrScope, AddrState,
     Ipv6IfAddr,
 };
 use super::ndp::RaPrefix;
@@ -151,7 +151,7 @@ pub fn process_pio(
     };
     // Stable: EUI-64 IID.
     let stable = SlaacAddress {
-        addr: slaac_compose(&pio.prefix, pio.prefix_len, &eui64_from_mac(mac)),
+        addr: slaac_compose(&pio.prefix, pio.prefix_len, &ifid_eui48(iface, mac)),
         prefix_len: pio.prefix_len,
         preferred_lifetime_s: pio.preferred_lifetime_s,
         valid_lifetime_s: pio.valid_lifetime_s,

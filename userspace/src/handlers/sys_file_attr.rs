@@ -60,11 +60,7 @@ fn no_ioctl<T>(answer: Option<Result<T, i64>>) -> Result<T, i64> {
 /// The error is a positive errno, and `None` is `-ENOIOCTLCMD`.
 ///
 /// `sb_flags` are the superblock's.
-fn vfs_fileattr_set(
-    target: &XattrTarget,
-    ask: FileAttr,
-    sb_flags: u64,
-) -> Option<Result<(), i64>> {
+fn vfs_fileattr_set(target: &XattrTarget, ask: FileAttr, sb_flags: u64) -> Option<Result<(), i64>> {
     loop {
         let old = vfs_fileattr_get(target, true)?;
         let (uid, gid, _, is_dir) = target.meta();
@@ -187,15 +183,9 @@ pub(super) fn fileattr_ioctl(
         let fsx = cmd == FS_IOC_FSGETXATTR;
         let len = match vfs_fileattr_get(&target, fsx)? {
             Ok(fa) if fsx => {
-                for (at, word) in [
-                    fa.xflags,
-                    fa.extsize,
-                    fa.nextents,
-                    fa.projid,
-                    fa.cowextsize,
-                ]
-                .into_iter()
-                .enumerate()
+                for (at, word) in [fa.xflags, fa.extsize, fa.nextents, fa.projid, fa.cowextsize]
+                    .into_iter()
+                    .enumerate()
                 {
                     raw[at * 4..at * 4 + 4].copy_from_slice(&word.to_ne_bytes());
                 }
@@ -479,9 +469,8 @@ pub(crate) fn sys_file_setattr(ctx: &mut dyn TrapContext) {
     }
     // `fileattr_fill_xflags(fa, fattr->fa_xflags & ~FS_XFLAG_RDONLY_MASK)` —
     // the read-only flags are STRIPPED rather than refused.
-    let word = |at: usize| {
-        u32::from_ne_bytes([fattr[at], fattr[at + 1], fattr[at + 2], fattr[at + 3]])
-    };
+    let word =
+        |at: usize| u32::from_ne_bytes([fattr[at], fattr[at + 1], fattr[at + 2], fattr[at + 3]]);
     let ask = FileAttr {
         extsize: word(8),
         nextents: word(12),

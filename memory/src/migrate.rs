@@ -534,6 +534,12 @@ pub fn direct_compact(node: usize, order: usize) -> usize {
     if order == 0 || !crate::context::irqs_enabled() {
         return 0;
     }
+    // NoFs/NoIo/Atomic/memalloc allocations never compact: migration takes
+    // region/pt locks and allocates destinations, which deadlocks against
+    // a filesystem/writeback lock holder and recurses for reclaim itself.
+    if !crate::context::alloc_flags().may_reclaim() {
+        return 0;
+    }
     if !compaction_suitable(node, order) {
         return 0;
     }

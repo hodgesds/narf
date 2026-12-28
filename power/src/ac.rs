@@ -44,6 +44,7 @@ use core::sync::atomic::AtomicU64;
 use narf_aml::eval::evaluate_method_value;
 use narf_aml::{find_all_devices_by_hid, Value};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 /// One AC adapter device.
 #[derive(Clone, Debug)]
@@ -65,7 +66,8 @@ pub enum AcError {
     EvalFailed,
     /// `_PSR` must return an integer, never a fabricated zero.
     InvalidValue,
-    /// `_PSR` aborted because its EC read timed out (ACPICA `AE_TIME`):
+    /// `_PSR`'s EC read timed out (ACPICA `AE_TIME`), or its attempt to
+    /// enter the interpreter timed out behind another evaluation:
     /// transient, unlike the errors above — the adapter is fine and the
     /// next read may succeed. Callers report the state as unknown and keep
     /// their cached line state, as Linux's `acpi_ac_get_state` does
@@ -79,7 +81,7 @@ impl AcError {
     pub fn from_aml(error: narf_aml::AmlError) -> Self {
         match error {
             narf_aml::AmlError::MethodNotFound => Self::MethodMissing,
-            narf_aml::AmlError::Timeout => Self::Timeout,
+            narf_aml::AmlError::Timeout | narf_aml::AmlError::InterpreterTimeout => Self::Timeout,
             _ => Self::EvalFailed,
         }
     }
@@ -249,13 +251,15 @@ pub fn quirks() -> AcQuirks {
 pub fn enumerate() -> Vec<AcAdapter> {
     find_all_devices_by_hid("ACPI0003")
         .into_iter()
-        .map(|n| AcAdapter { path: n.path })
+        .map(|n| AcAdapter {
+            path: n.path.to_string(),
+        })
         .collect()
 }
 
 /// The adapters that probed, as Linux binds them once. `None` until the
 /// first probe that found an `ACPI0003` device.
-static PROBED: IrqSafeSpinLock<Option<Vec<AcAdapter>>> = IrqSafeSpinLock::new(None);
+static PROBED: IrqSafeSpinLock<Option<TcbVec<AcAdapter>>> = IrqSafeSpinLock::new(None);
 
 /// `acpi_ac_probe`: an adapter is bound only if its first `_PSR` read
 /// succeeds. `acpi_ac_get_state` fails with `-ENODEV` when `_PSR` is
@@ -282,7 +286,7 @@ fn probe_with(
 /// time.
 pub fn adapters() -> Vec<AcAdapter> {
     if let Some(list) = PROBED.lock().as_ref() {
-        return list.clone();
+        return list.iter().cloned().collect();
     }
     let found = enumerate();
     if found.is_empty() {
@@ -291,7 +295,12 @@ pub fn adapters() -> Vec<AcAdapter> {
     // Evaluate `_PSR` with the lock dropped: it runs AML, and the lock
     // masks interrupts.
     let probed = probe_with(found, AcAdapter::present);
-    PROBED.lock().get_or_insert(probed).clone()
+    PROBED
+        .lock()
+        .get_or_insert(probed.into_iter().collect())
+        .iter()
+        .cloned()
+        .collect()
 }
 
 /// True if **any** probed AC adapter reports on-line. Convenience for
@@ -327,14 +336,14 @@ type Subscriber = Arc<dyn Fn(&AcEvent) + Send + Sync + 'static>;
 /// AML round-trip in the IRQ path, which can be measured in ms on
 /// real silicon (slow EC reads via the AML interpreter).
 struct State {
-    subscribers: Vec<Subscriber>,
+    subscribers: TcbVec<Subscriber>,
     /// `None` until the first notify or first explicit
     /// `set_present()`.
     last_present: Option<bool>,
 }
 
 static STATE: IrqSafeSpinLock<State> = IrqSafeSpinLock::new(State {
-    subscribers: Vec::new(),
+    subscribers: TcbVec::new(),
     last_present: None,
 });
 
@@ -529,7 +538,7 @@ fn fanout(event: &AcEvent) {
     // lock masks interrupts, and a subscriber may evaluate AML or talk
     // to firmware (amd_pmf re-pushes power limits). A callback that
     // subscribes again during delivery lands in the next event.
-    let subscribers: Vec<Subscriber> = STATE.lock().subscribers.clone();
+    let subscribers: Vec<Subscriber> = STATE.lock().subscribers.clone().into();
     for cb in &subscribers {
         cb(event);
     }
@@ -654,6 +663,8 @@ mod tests {
         use narf_aml::AmlError;
         if AcError::from_aml(AmlError::MethodNotFound) != AcError::MethodMissing
             || AcError::from_aml(AmlError::Timeout) != AcError::Timeout
+            || AcError::from_aml(AmlError::InterpreterTimeout) != AcError::Timeout
+            || AcError::from_aml(AmlError::ExecutionLimit) != AcError::EvalFailed
             || AcError::from_aml(AmlError::FieldAccess) != AcError::EvalFailed
             || AcError::from_aml(AmlError::NoReturnValue) != AcError::EvalFailed
         {

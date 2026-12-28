@@ -10,7 +10,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::GpeBlockInfo;
 
@@ -81,7 +81,8 @@ impl Slot {
     }
 }
 
-static CONTROL: IrqSafeSpinLock<[Slot; MAX_GPES]> = IrqSafeSpinLock::new([Slot::EMPTY; MAX_GPES]);
+static CONTROL: SharedRegistryLock<[Slot; MAX_GPES]> =
+    SharedRegistryLock::new([Slot::EMPTY; MAX_GPES]);
 /// Only the wake GPEs are on ([`enable_all_wakeup_gpes`]): ACPICA's
 /// `enable_mask` holds `enable_for_wake`, not `enable_for_run`. Written under
 /// `CONTROL`.
@@ -872,7 +873,7 @@ struct TestPorts {
 }
 
 #[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
-static TEST_PORTS: IrqSafeSpinLock<Option<TestPorts>> = IrqSafeSpinLock::new(None);
+static TEST_PORTS: SharedRegistryLock<Option<TestPorts>> = SharedRegistryLock::new(None);
 
 #[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
 #[derive(Copy, Clone)]

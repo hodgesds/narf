@@ -517,7 +517,7 @@ fn smoke_iwl_mld_native_sc_bz_sae24_pmf_dhcp_and_literal_single_link_ownership()
                     hardware,
                     connection,
                     ..
-                } = &mut *state;
+                } = state.as_mut();
                 run(
                     connection
                         .as_mut()

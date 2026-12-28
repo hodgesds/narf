@@ -10,7 +10,6 @@
 //! ACPI namespace owner installs [`set_acpi_name_hook`].
 
 use alloc::string::String;
-use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -38,7 +37,8 @@ static HOOK: IrqSafeSpinLock<Option<AcpiNameHook>> = IrqSafeSpinLock::new(None);
 
 /// Each function's evaluated name: the `_DSM` runs once per function,
 /// not on every populate or read.
-static NAMES: IrqSafeSpinLock<Vec<(BusAddr, Option<AcpiName>)>> = IrqSafeSpinLock::new(Vec::new());
+static NAMES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(BusAddr, Option<AcpiName>)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Install the ACPI `_DSM` device-name provider.
 pub fn set_acpi_name_hook(hook: AcpiNameHook) {

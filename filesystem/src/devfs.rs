@@ -26,6 +26,7 @@
 //! `FileType::Block` values so Linux `stat` and `getdents` consumers see
 //! `S_IFCHR`/`DT_CHR` and `S_IFBLK`/`DT_BLK` respectively.
 
+use crate::tcb_map::{ArenaString, TcbMap};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -106,11 +107,11 @@ pub(crate) struct MknodNode {
 #[derive(Clone)]
 pub(crate) enum DynamicNode {
     Node(Arc<MknodNode>),
-    Symlink { target: String, inode: u64 },
+    Symlink { target: ArenaString, inode: u64 },
     Directory(Arc<DynamicDirectory>),
 }
 
-pub(crate) type DynamicMap = alloc::collections::BTreeMap<String, DynamicNode>;
+pub(crate) type DynamicMap = TcbMap<ArenaString, DynamicNode>;
 
 pub(crate) struct DynamicDirectory {
     inode: u64,
@@ -120,8 +121,7 @@ pub(crate) struct DynamicDirectory {
 
 /// Runtime-created devtmpfs entries. Keeping devices and symlinks in one map
 /// makes name creation, replacement, rename, and unlink atomic across types.
-static DYNAMIC_NODES: IrqSafeSpinLock<DynamicMap> =
-    IrqSafeSpinLock::new(alloc::collections::BTreeMap::new());
+static DYNAMIC_NODES: IrqSafeSpinLock<DynamicMap> = IrqSafeSpinLock::new(TcbMap::new());
 
 static NEXT_DYNAMIC_INO: AtomicU64 = AtomicU64::new(0x1000);
 
@@ -304,6 +304,12 @@ impl FileOps for DevRandom {
     /// seeded, 0 before (#1026), the same truth that reads and getrandom(2)
     /// enforce. The bytes of `RNDADDENTROPY` are mixed in, but no credit that
     /// userspace gives counts: only a hardware source seeds the pool.
+    /// Explicit FRAME declaration: the entropy pool is shared FRAME/crypto core touched from every domain. Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
         const RNDGETENTCNT: u32 = 0x8004_5200;
         const RNDADDTOENTCNT: u32 = 0x4004_5201;
@@ -410,6 +416,12 @@ impl FileOps for DevBlockingRandom {
     }
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
         DevRandom.write(offset, buf)
+    }
+    /// Explicit FRAME declaration: the entropy pool is shared FRAME/crypto core touched from every domain. Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
     }
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
         DevRandom.ioctl(cmd, arg)
@@ -841,24 +853,33 @@ struct DevFb0Proxy;
 
 impl FileOps for DevFb0Proxy {
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        let node = FB0_NODE.lock().clone();
-        Box::pin(async move {
-            match node {
-                Some(n) => n.read(offset, buf).await,
-                None => Ok(0),
-            }
-        })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = {
+            let node = FB0_NODE.lock().clone();
+            Box::pin(async move {
+                match node {
+                    Some(n) => n.read(offset, buf).await,
+                    None => Ok(0),
+                }
+            })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        let node = FB0_NODE.lock().clone();
-        Box::pin(async move {
-            match node {
-                Some(n) => n.write(offset, buf).await,
-                None => Ok(0),
-            }
-        })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = {
+            let node = FB0_NODE.lock().clone();
+            Box::pin(async move {
+                match node {
+                    Some(n) => n.write(offset, buf).await,
+                    None => Ok(0),
+                }
+            })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
     fn stat(&self) -> Stat {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         FB0_NODE
             .lock()
             .as_ref()
@@ -874,18 +895,24 @@ impl FileOps for DevFb0Proxy {
             })
     }
     fn mmap_frames(&self, offset: u64, len: usize) -> Result<alloc::vec::Vec<u64>, FsError> {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         match FB0_NODE.lock().clone() {
             Some(n) => n.mmap_frames(offset, len),
             None => Err(FsError::Unsupported),
         }
     }
     fn mmap_backing(&self, offset: u64, len: usize) -> Result<crate::MmapBacking, FsError> {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         match FB0_NODE.lock().clone() {
             Some(node) => node.mmap_backing(offset, len),
             None => Err(FsError::Unsupported),
         }
     }
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_2
+    }
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         // The node's user copies may sleep on a fault, so not under the lock.
         let node = FB0_NODE.lock().clone();
         match node {
@@ -894,6 +921,7 @@ impl FileOps for DevFb0Proxy {
         }
     }
     fn rdev(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         FB0_NODE
             .lock()
             .as_ref()
@@ -901,9 +929,11 @@ impl FileOps for DevFb0Proxy {
             .unwrap_or(0)
     }
     fn ino(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         named_inode("fb0", 1)
     }
     fn owners(&self) -> (u32, u32) {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         FB0_NODE
             .lock()
             .as_ref()
@@ -920,7 +950,7 @@ impl FileOps for DevFb0Proxy {
 #[derive(Clone)]
 struct NvmeCtrlNode {
     node: Arc<dyn FileOps>,
-    namespaces: Vec<&'static str>,
+    namespaces: narf_lib::tcb_arena::TcbVec<&'static str>,
 }
 
 /// `/dev/nvme<C>` delegates by controller instance — the NVMe controller
@@ -931,8 +961,8 @@ struct NvmeCtrlNode {
 /// Stored as a global so the NVMe crate registers nodes without devfs
 /// depending on the driver (same pattern as `FB0_NODE` / `TPM0_NODE`),
 /// projected into `/dev` through a [`DeviceProvider`].
-static NVME_CTRL_NODES: IrqSafeSpinLock<alloc::collections::BTreeMap<u32, NvmeCtrlNode>> =
-    IrqSafeSpinLock::new(alloc::collections::BTreeMap::new());
+static NVME_CTRL_NODES: IrqSafeSpinLock<TcbMap<u32, NvmeCtrlNode>> =
+    IrqSafeSpinLock::new(TcbMap::new());
 
 /// Register (or replace) `/dev/nvme<instance>`. `namespaces` are the block
 /// registry names of the controller's namespaces (`nvme<C>n<N>`).
@@ -941,9 +971,13 @@ pub fn register_nvme_controller(
     node: Arc<dyn FileOps>,
     namespaces: Vec<&'static str>,
 ) {
-    NVME_CTRL_NODES
-        .lock()
-        .insert(instance, NvmeCtrlNode { node, namespaces });
+    NVME_CTRL_NODES.lock().insert(
+        instance,
+        NvmeCtrlNode {
+            node,
+            namespaces: namespaces.into_iter().collect(),
+        },
+    );
     register_provider(DeviceProvider {
         name: "nvme-ctrl",
         lookup: nvme_ctrl_lookup,
@@ -1073,6 +1107,11 @@ impl FileOps for DevNvmeCtrlProxy {
             mtime_cycles: 0,
         })
     }
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        self.node()
+            .map(|n| n.node.ioctl_domain())
+            .unwrap_or(narf_lib::id::DomainId::DRIVER_1)
+    }
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -1083,7 +1122,7 @@ impl FileOps for DevNvmeCtrlProxy {
         Box::pin(async move {
             match node {
                 Some(n) if !nvme_passthrough_allowed(&n, cmd) => Err(FsError::ReadOnly),
-                Some(n) => n.node.ioctl_user(cmd, arg, context).await,
+                Some(n) => n.node.ioctl_user_scoped(cmd, arg, context).await,
                 None => Err(FsError::NoDevice),
             }
         })
@@ -1111,9 +1150,8 @@ pub fn __nvme_passthrough_allowed_for_test(instance: u32, cmd: u32) -> Option<bo
 /// stays the block registry's; `devfs_block` delegates 'N'-magic
 /// ioctls here. Same writable gate as the controller node, scoped
 /// to this one namespace; `NVME_IOCTL_ID` is always allowed.
-static NVME_NS_NODES: IrqSafeSpinLock<
-    alloc::collections::BTreeMap<&'static str, Arc<dyn FileOps>>,
-> = IrqSafeSpinLock::new(alloc::collections::BTreeMap::new());
+static NVME_NS_NODES: IrqSafeSpinLock<TcbMap<&'static str, Arc<dyn FileOps>>> =
+    IrqSafeSpinLock::new(TcbMap::new());
 
 /// Register the namespace ioctl handler for block name `name`.
 pub fn register_nvme_namespace(name: &'static str, node: Arc<dyn FileOps>) {
@@ -1145,9 +1183,9 @@ pub fn nvme_ns_ioctl<'a>(
     if cmd != NVME_IOCTL_ID && !writable {
         return Some(Box::pin(async { Err(FsError::ReadOnly) }));
     }
-    Some(Box::pin(
-        async move { node.ioctl_user(cmd, arg, context).await },
-    ))
+    Some(Box::pin(async move {
+        node.ioctl_user_scoped(cmd, arg, context).await
+    }))
 }
 
 // ── /dev/tpm0 + /dev/tpmrm0 ──────────────────────────────────────────
@@ -1615,6 +1653,12 @@ impl FileOps for DevConsole {
         Box::pin(async move { Ok(()) })
     }
 
+    /// Explicit FRAME declaration: console/tty state is shared FRAME core (printk, IRQ, every session). Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -1970,13 +2014,13 @@ impl FileOps for DevConsole {
 #[derive(Debug)]
 struct DevSymlink {
     /// Symlink target (absolute path).
-    target: String,
+    target: ArenaString,
     inode: u64,
 }
 
 pub(crate) fn symlink_file(name: &str, target: String) -> Arc<dyn FileOps> {
     Arc::new(DevSymlink {
-        target,
+        target: ArenaString::copy_from_str(&target),
         inode: named_inode(name, 2),
     })
 }
@@ -2079,7 +2123,7 @@ pub(crate) fn dynamic_enumerate(nodes: &IrqSafeSpinLock<DynamicMap>) -> Vec<(Str
                 DynamicNode::Symlink { .. } => FileType::Symlink,
                 DynamicNode::Directory(_) => FileType::Dir,
             };
-            (name.clone(), file_type)
+            (String::from(name.as_str()), file_type)
         })
         .collect()
 }
@@ -2125,7 +2169,7 @@ fn dynamic_mkdir(
     let dir = Arc::new(DynamicDirectory {
         inode: NEXT_DYNAMIC_INO.fetch_add(1, Ordering::Relaxed),
         perms: IrqSafeSpinLock::new(perms & 0o7777),
-        entries: IrqSafeSpinLock::new(alloc::collections::BTreeMap::new()),
+        entries: IrqSafeSpinLock::new(TcbMap::new()),
     });
     entries.insert(name.into(), DynamicNode::Directory(dir.clone()));
     Ok(dir as Arc<dyn DirOps>)

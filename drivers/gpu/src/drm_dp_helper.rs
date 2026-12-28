@@ -594,7 +594,8 @@ struct Registered {
     adapter: Arc<I2cAdapter>,
 }
 
-static CHANNELS: IrqSafeSpinLock<Vec<Registered>> = IrqSafeSpinLock::new(Vec::new());
+static CHANNELS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Registered>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// `drm_dp_aux_register` for a channel of card `card` (the key the
 /// card's [`crate::drm_i2c`] adapters use): the `/dev/drm_dp_aux<N>`

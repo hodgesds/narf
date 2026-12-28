@@ -24,9 +24,9 @@ use alloc::{rc::Rc, sync::Arc, vec::Vec};
 use core::cell::RefCell;
 use narf_bus::BusDeviceCap;
 use narf_capabilities::{Cap, Write};
-use narf_lib::mutex::Mutex;
+use narf_lib::mutex::SharedMutex;
 
-pub(crate) type Detection = Arc<Mutex<Display>>;
+pub(crate) type Detection = Arc<SharedMutex<Display>>;
 
 /// Construct once, before any native HDMI transfer. The platform serializes
 /// this owner with DMUB, whose scanner excludes every board HDMI pad.
@@ -44,7 +44,7 @@ pub(crate) unsafe fn detector(
     // before restricting its accesses to HDMI pads and their HPD blocks.
     let display =
         unsafe { Display::apu_hdmi(gpu, cap, &paths, crystal) }.map_err(|_| Error::Unsupported)?;
-    Ok(Arc::new(Mutex::new(display)))
+    Ok(Arc::new(SharedMutex::new(display)))
 }
 
 /// Native AUX must not drive a pad wired to an HDMI sink, even if the topology

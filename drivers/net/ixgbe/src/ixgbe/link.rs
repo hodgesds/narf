@@ -297,6 +297,9 @@ impl Delay for AsyncDelay {
 pub fn run_sync<F: Future>(fut: F) -> F::Output {
     // Type-erased poll (#4035): pin!(fut) inlined the reset/link
     // state machine into every caller.
+    // Both builds have an allocator (built-in: the kernel heap;
+    // module: `narf-module-rt`'s `KernelHeap` over `narf_kmalloc`),
+    // so both box the future the same way.
     let mut fut: core::pin::Pin<alloc::boxed::Box<dyn Future<Output = F::Output>>> =
         alloc::boxed::Box::pin(fut);
     let mut cx = core::task::Context::from_waker(core::task::Waker::noop());

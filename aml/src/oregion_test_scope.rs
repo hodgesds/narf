@@ -9,31 +9,54 @@
 
 #[derive(Debug)]
 pub(crate) struct TestRegions {
-    regions: alloc::vec::Vec<super::OpRegionInfo>,
-    fields: alloc::vec::Vec<super::FieldInfo>,
-    deferred: alloc::vec::Vec<super::RegionArgs>,
-    connections: alloc::vec::Vec<(alloc::string::String, super::FieldConnectionInfo)>,
-    gpio_handler: Option<super::GpioRegionHandler>,
-    attribs: alloc::vec::Vec<(alloc::string::String, super::FieldAccessAttrib)>,
-    smbus_handler: Option<super::SerialRegionHandler>,
-    ipmi_handler: Option<super::SerialRegionHandler>,
-    pcc_handler: Option<super::PccRegionHandler>,
-    pcc_buffers: alloc::vec::Vec<(alloc::string::String, alloc::vec::Vec<u8>)>,
+    regions: narf_lib::tcb_arena::TcbVec<super::OpRegionInfo>,
+    fields: narf_lib::tcb_arena::TcbVec<super::FieldInfo>,
+    deferred: narf_lib::tcb_arena::TcbVec<super::RegionArgs>,
+    connections:
+        narf_lib::tcb_arena::TcbVec<(narf_lib::tcb_arena::TcbString, super::FieldConnectionInfo)>,
+    gpio_handler: Option<(super::GpioRegionHandler, narf_lib::id::DomainId)>,
+    attribs:
+        narf_lib::tcb_arena::TcbVec<(narf_lib::tcb_arena::TcbString, super::FieldAccessAttrib)>,
+    smbus_handler: Option<(super::SerialRegionHandler, narf_lib::id::DomainId)>,
+    ipmi_handler: Option<(super::SerialRegionHandler, narf_lib::id::DomainId)>,
+    pcc_handler: Option<(super::PccRegionHandler, narf_lib::id::DomainId)>,
+    pcc_buffers: narf_lib::tcb_arena::TcbVec<(
+        narf_lib::tcb_arena::TcbString,
+        narf_lib::tcb_arena::TcbVec<u8>,
+    )>,
 }
 
 impl TestRegions {
     pub(crate) fn capture() -> Self {
         Self {
-            regions: core::mem::take(&mut *super::REGIONS.lock()),
-            fields: core::mem::take(&mut *super::FIELDS.lock()),
-            deferred: core::mem::take(&mut *super::DEFERRED_REGIONS.lock()),
-            connections: core::mem::take(&mut *super::FIELD_CONNECTIONS.lock()),
+            regions: core::mem::replace(
+                &mut *super::REGIONS.lock(),
+                narf_lib::tcb_arena::TcbVec::new(),
+            ),
+            fields: core::mem::replace(
+                &mut *super::FIELDS.lock(),
+                narf_lib::tcb_arena::TcbVec::new(),
+            ),
+            deferred: core::mem::replace(
+                &mut *super::DEFERRED_REGIONS.lock(),
+                narf_lib::tcb_arena::TcbVec::new(),
+            ),
+            connections: core::mem::replace(
+                &mut *super::FIELD_CONNECTIONS.lock(),
+                narf_lib::tcb_arena::TcbVec::new(),
+            ),
             gpio_handler: super::GPIO_REGION_HANDLER.lock().take(),
-            attribs: core::mem::take(&mut *super::FIELD_ATTRIBS.lock()),
+            attribs: core::mem::replace(
+                &mut *super::FIELD_ATTRIBS.lock(),
+                narf_lib::tcb_arena::TcbVec::new(),
+            ),
             smbus_handler: super::SMBUS_REGION_HANDLER.lock().take(),
             ipmi_handler: super::IPMI_REGION_HANDLER.lock().take(),
             pcc_handler: super::PCC_REGION_HANDLER.lock().take(),
-            pcc_buffers: core::mem::take(&mut *super::PCC_BUFFERS.lock()),
+            pcc_buffers: core::mem::replace(
+                &mut *super::PCC_BUFFERS.lock(),
+                narf_lib::tcb_arena::TcbVec::new(),
+            ),
         }
     }
 }

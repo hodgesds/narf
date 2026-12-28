@@ -42,7 +42,7 @@ use crate::{
     FsMappingRange, FsQuotaInherit, FsStat, FsStatx, InodeAttrs, InodeKey, InstallFdError,
     IoctlContext, MessageOps, MmapBacking, MmapLifetime, MmapVmFlags, ModeCheck, NewDirAttrs,
     NewTimes, OpenedFile, PrivatePfnMap, QuotaKind, ReadOptions, ReaddirEntry, RemoteMm,
-    ReservedFd, Stat, StatSync, UserIo, WallNs,
+    ReservedFd, ServedCreate, Stat, StatSync, UserIo, WallNs, WriteOptions,
 };
 
 /// `INVALID_UID` / `INVALID_GID`: the owner of an inode whose own id has no
@@ -427,6 +427,19 @@ impl DirOps for IdmappedDir {
         self.inner.readdir_async(pos, max)
     }
 
+    fn open_dir<'a>(&'a self, flags: u32) -> Option<FsFuture<'a, Arc<dyn DirOps>>> {
+        let opened = self.inner.open_dir(flags)?;
+        Some(Box::pin(async move { Ok(self.dir(opened.await?)) }))
+    }
+
+    fn unopened(&self) -> Option<Arc<dyn DirOps>> {
+        Some(self.dir(self.inner.unopened()?))
+    }
+
+    fn positioned(&self) -> bool {
+        self.inner.positioned()
+    }
+
     fn readdir_stream_async<'a>(
         &'a self,
         stream: &'a DirStream,
@@ -501,7 +514,7 @@ impl DirOps for IdmappedDir {
         input: &'a [u8],
         out_size: usize,
     ) -> FsFuture<'a, FsIoctlReply> {
-        self.inner.ioctl_async(cmd, arg, input, out_size)
+        self.inner.ioctl_async_scoped(cmd, arg, input, out_size)
     }
 
     fn ioctl_new_dir_async<'a>(
@@ -514,8 +527,14 @@ impl DirOps for IdmappedDir {
         Box::pin(async move {
             let (uid, gid) = self.map.owners_from(attrs.uid, attrs.gid)?;
             let attrs = NewDirAttrs { uid, gid, ..attrs };
-            self.inner.ioctl_new_dir_async(cmd, arg, input, attrs).await
+            self.inner
+                .ioctl_new_dir_async_scoped(cmd, arg, input, attrs)
+                .await
         })
+    }
+
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        self.inner.ioctl_domain()
     }
 
     fn ioctl_user<'a>(
@@ -529,7 +548,7 @@ impl DirOps for IdmappedDir {
                 inner: context,
                 map: &self.map,
             };
-            self.inner.ioctl_user(cmd, arg, &context).await
+            self.inner.ioctl_user_scoped(cmd, arg, &context).await
         })
     }
 
@@ -572,6 +591,15 @@ impl DirOps for IdmappedDir {
             let (uid, gid) = self.map.owners_from(uid, gid)?;
             Ok(self.file(self.inner.create_with_attrs(name, perms, uid, gid).await?))
         })
+    }
+
+    fn create_served<'a>(
+        &'a self,
+        what: ServedCreate<'a>,
+        mode: u16,
+    ) -> Option<FsFuture<'a, Arc<dyn FileOps>>> {
+        let made = self.inner.create_served(what, mode)?;
+        Some(Box::pin(async move { Ok(self.file(made.await?)) }))
     }
 
     fn create_socket<'a>(&'a self, name: &'a str, perms: u16) -> FsFuture<'a, Arc<dyn FileOps>> {
@@ -842,6 +870,15 @@ impl FileOps for IdmappedFile {
         self.inner.write(offset, buf)
     }
 
+    fn write_with_options<'a>(
+        &'a self,
+        offset: u64,
+        buf: &'a [u8],
+        options: WriteOptions,
+    ) -> FsFuture<'a, usize> {
+        self.inner.write_with_options(offset, buf, options)
+    }
+
     fn write_refers_to(&self, buf: &[u8]) -> Option<(u64, usize)> {
         self.inner.write_refers_to(buf)
     }
@@ -928,6 +965,10 @@ impl FileOps for IdmappedFile {
 
     fn show_fdinfo(&self, out: &mut alloc::string::String) {
         self.inner.show_fdinfo(out)
+    }
+
+    fn refresh_mode<'a>(&'a self) -> Option<FsFuture<'a, ()>> {
+        self.inner.refresh_mode()
     }
 
     fn stat_async<'a>(&'a self) -> FsFuture<'a, Stat> {
@@ -1160,8 +1201,8 @@ impl FileOps for IdmappedFile {
         self.inner.poll_readiness_at(offset)
     }
 
-    fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
-        self.inner.readiness()
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        self.inner.with_readiness(f)
     }
 
     fn arm_readiness(
@@ -1222,7 +1263,14 @@ impl FileOps for IdmappedFile {
     }
 
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
+        // Legacy sync dispatch enters the forwarded instance domain
+        // directly; `ioctl_user_scoped` is the async entry.
+        let _instance_scope = crate::ioctl_domain::enter_instance(self.inner.ioctl_domain());
         self.inner.ioctl(cmd, arg)
+    }
+
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        self.inner.ioctl_domain()
     }
 
     fn ioctl_user<'a>(
@@ -1236,7 +1284,7 @@ impl FileOps for IdmappedFile {
                 inner: context,
                 map: &self.map,
             };
-            self.inner.ioctl_user(cmd, arg, &context).await
+            self.inner.ioctl_user_scoped(cmd, arg, &context).await
         })
     }
 
@@ -1247,7 +1295,7 @@ impl FileOps for IdmappedFile {
         input: &'a [u8],
         out_size: usize,
     ) -> FsFuture<'a, FsIoctlReply> {
-        self.inner.ioctl_async(cmd, arg, input, out_size)
+        self.inner.ioctl_async_scoped(cmd, arg, input, out_size)
     }
 
     fn mmap_frames(&self, offset: u64, len: usize) -> Result<alloc::vec::Vec<u64>, FsError> {
@@ -1495,6 +1543,39 @@ impl FileOps for IdmappedFile {
         };
         let file = self.inner.open_with(flags, &context)?;
         Ok(file.map(|file| self.map.file(file)))
+    }
+
+    fn open_file<'a>(&'a self, flags: u32, made: bool) -> Option<FsFuture<'a, Arc<dyn FileOps>>> {
+        let opened = self.inner.open_file(flags, made)?;
+        Some(Box::pin(async move { Ok(self.map.file(opened.await?)) }))
+    }
+
+    fn truncated_by_open(&self) -> bool {
+        self.inner.truncated_by_open()
+    }
+
+    fn unopened(&self) -> Option<Arc<dyn FileOps>> {
+        Some(self.map.file(self.inner.unopened()?))
+    }
+
+    fn status_flags_changed(&self, flags: u32, mask: u32) {
+        self.inner.status_flags_changed(flags, mask)
+    }
+
+    fn positioned(&self) -> bool {
+        self.inner.positioned()
+    }
+
+    fn read_ahead_pages(&self) -> Option<u32> {
+        self.inner.read_ahead_pages()
+    }
+
+    fn read_ahead<'a>(&'a self, offset: u64, len: u64, needed: u64) -> FsFuture<'a, ()> {
+        self.inner.read_ahead(offset, len, needed)
+    }
+
+    fn kills_suidgid(&self) -> bool {
+        self.inner.kills_suidgid()
     }
 
     fn user_io(&self) -> Option<&dyn UserIo> {

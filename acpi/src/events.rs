@@ -19,8 +19,7 @@
 //! `evxfevnt.c`.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
-
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::{
     GpeBlockInfo, PM1_EN_GBL, PM1_EN_PWRBTN, PM1_EN_RTC, PM1_EN_SLPBTN, PM1_EN_TMR, PM1_STS_GBL,
@@ -235,10 +234,15 @@ struct FixedEventSubscriber {
     cookie: u64,
 }
 
-/// Live subscriptions. Empty (and unallocated) until the first
-/// subscriber registers — lazy allocation, no boot cost.
-static FIXED_SUBSCRIBERS: IrqSafeSpinLock<alloc::vec::Vec<FixedEventSubscriber>> =
-    IrqSafeSpinLock::new(alloc::vec::Vec::new());
+/// Live subscriptions in fixed storage (the cap below is the
+/// bound). Never a heap buffer: the first subscriber is a loadable
+/// module's button leaf subscribing through the KABI inside its
+/// protection domain, and a registry buffer grown there would sit
+/// in that domain's keyed slab for the FRAME SCI drain to fault
+/// on (the shared-allocation sweep).
+static FIXED_SUBSCRIBERS: SharedRegistryLock<
+    [Option<FixedEventSubscriber>; ACPI_FIXED_EVENT_MAX_SUBSCRIBERS],
+> = SharedRegistryLock::new([None; ACPI_FIXED_EVENT_MAX_SUBSCRIBERS]);
 
 /// Next subscription id. Monotonic, never reused; 0 is never minted
 /// (it is the KABI's "no subscription" value).
@@ -261,11 +265,9 @@ pub fn subscribe_fixed_events(mask: u8, handler: fn(u64, u8), cookie: u64) -> Op
         return None;
     }
     let mut g = FIXED_SUBSCRIBERS.lock();
-    if g.len() >= ACPI_FIXED_EVENT_MAX_SUBSCRIBERS {
-        return None;
-    }
+    let slot = g.iter_mut().find(|slot| slot.is_none())?;
     let id = NEXT_SUBSCRIBER_ID.fetch_add(1, Ordering::AcqRel);
-    g.push(FixedEventSubscriber {
+    *slot = Some(FixedEventSubscriber {
         id,
         mask,
         handler,
@@ -278,9 +280,9 @@ pub fn subscribe_fixed_events(mask: u8, handler: fn(u64, u8), cookie: u64) -> Op
 /// (already dropped, or minted by a previous load).
 pub fn unsubscribe_fixed_events(id: u64) -> bool {
     let mut g = FIXED_SUBSCRIBERS.lock();
-    match g.iter().position(|s| s.id == id) {
-        Some(pos) => {
-            g.remove(pos);
+    match g.iter_mut().find(|slot| slot.is_some_and(|s| s.id == id)) {
+        Some(slot) => {
+            *slot = None;
             true
         }
         None => false,
@@ -298,21 +300,24 @@ pub fn dispatch_fixed_event(event: u8) {
     // Snapshot under the lock (bounded by the subscriber cap),
     // call unlocked: a handler may unsubscribe itself or register
     // further work without deadlocking the registry.
-    let handlers: alloc::vec::Vec<FixedEventHandler> = {
+    let mut handlers: [Option<FixedEventHandler>; ACPI_FIXED_EVENT_MAX_SUBSCRIBERS] =
+        [None; ACPI_FIXED_EVENT_MAX_SUBSCRIBERS];
+    {
         let g = FIXED_SUBSCRIBERS.lock();
-        g.iter()
-            .filter(|s| s.mask & (1 << event) != 0)
-            .map(|s| (s.handler, s.cookie))
-            .collect()
-    };
-    for (handler, cookie) in handlers {
+        for (slot, subscriber) in handlers.iter_mut().zip(g.iter().flatten()) {
+            if subscriber.mask & (1 << event) != 0 {
+                *slot = Some((subscriber.handler, subscriber.cookie));
+            }
+        }
+    }
+    for (handler, cookie) in handlers.into_iter().flatten() {
         handler(cookie, event);
     }
 }
 
 /// Live subscription count (diagnostics + fixtures).
 pub fn fixed_event_subscriber_count() -> usize {
-    FIXED_SUBSCRIBERS.lock().len()
+    FIXED_SUBSCRIBERS.lock().iter().flatten().count()
 }
 
 // ── PM1 enable register ───────────────────────────────────────────────
@@ -346,8 +351,8 @@ pub fn pm1_enable_read() -> u16 {
 #[cfg(target_arch = "x86_64")]
 fn pm1_enable_write_bit(bit: u16, set: bool) {
     /// `acpi_gbl_hardware_lock`: the SCI handler writes the register too.
-    static HARDWARE_LOCK: narf_lib::sync::IrqSafeSpinLock<()> =
-        narf_lib::sync::IrqSafeSpinLock::new(());
+    static HARDWARE_LOCK: narf_lib::sync::SharedRegistryLock<()> =
+        narf_lib::sync::SharedRegistryLock::new(());
     let _guard = HARDWARE_LOCK.lock();
     let cur = pm1_enable_read();
     let value = if set { cur | bit } else { cur & !bit };
@@ -409,17 +414,15 @@ pub fn clear_fixed_event(event: u8) {
 pub fn clear_fixed_event(_event: u8) {}
 
 /// Which fixed events the SCI dispatches, from PM1 status and enable:
-/// ACPICA requires both bits (`acpi_ev_fixed_event_detect`); NARF also
-/// dispatches a latched power / sleep button or RTC status whose enable
-/// bit is clear (its boot path polls those bits without arming them all).
+/// ACPICA requires both bits (`acpi_ev_fixed_event_detect`). A status
+/// bit latched while its enable was clear — firmware leftovers from
+/// before the SCI was wired, a press in legacy mode — is stale, not
+/// a press: dispatching it manufactures a power-button event (and
+/// the power-off that follows) out of nothing.
 pub fn fixed_events_fired(status: u16, enable: u16) -> u8 {
     let mut fired = 0;
     for (event, (sts, en)) in (0u8..).zip(FIXED_EVENT_BITS) {
-        let platform = matches!(
-            event,
-            ACPI_EVENT_POWER_BUTTON | ACPI_EVENT_SLEEP_BUTTON | ACPI_EVENT_RTC
-        );
-        if status & sts != 0 && (platform || enable & en != 0) {
+        if status & sts != 0 && enable & en != 0 {
             fired |= 1 << event;
         }
     }
@@ -462,9 +465,16 @@ pub fn fixed_event_detect_irq() -> FixedEventPass {
     if status == 0 {
         return FixedEventPass::default();
     }
-    let fired = fixed_events_fired(status, pm1_enable_read());
+    let enable = pm1_enable_read();
+    let fired = fixed_events_fired(status, enable);
     let mut pass = FixedEventPass::default();
     for (event, (sts, en)) in (0u8..).zip(FIXED_EVENT_BITS) {
+        if status & sts != 0 && enable & en == 0 {
+            // Stale latch: clear it so arming the enable later cannot
+            // replay it as a fresh event (ACPICA clears fixed status
+            // on initialize and on enable for the same reason).
+            super::pm1_status_clear(sts);
+        }
         if fired & (1 << event) == 0 {
             continue;
         }
@@ -508,12 +518,14 @@ fn smoke_acpi_event_counters() -> narf_kernel_test::TestResult {
     {
         return TestResult::Fail("GPE count differs from acpi_ev_gpe_initialize");
     }
-    // Buttons and RTC fire on status alone; the timer and global lock
-    // need their enable bit too.
+    // No event fires on status alone: a stale PWRBTN latch with its
+    // enable clear must not manufacture a press.
     let all = FIXED_EVENT_BITS.iter().fold(0, |a, (s, _)| a | s);
-    if fixed_events_fired(all, 0) != 0b11100
-        || fixed_events_fired(all, PM1_EN_TMR | PM1_EN_GBL) != 0b11111
-        || fixed_events_fired(PM1_STS_GBL, 0) != 0
+    let all_en = FIXED_EVENT_BITS.iter().fold(0, |a, (_, e)| a | e);
+    if fixed_events_fired(all, 0) != 0
+        || fixed_events_fired(all, all_en) != 0b11111
+        || fixed_events_fired(PM1_STS_PWRBTN, 0) != 0
+        || fixed_events_fired(PM1_STS_PWRBTN, PM1_EN_PWRBTN) != 1 << ACPI_EVENT_POWER_BUTTON
     {
         return TestResult::Fail("fixed-event detection rules");
     }

@@ -27,8 +27,8 @@
 
 extern crate alloc;
 
+use crate::tcb_map::{ArenaString, TcbMap};
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
@@ -73,13 +73,16 @@ pub(crate) const LINUX_EFI_CRASH_GUID: Guid = Guid::new(
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct VariableKey {
-    name: String,
+    name: ArenaString,
     guid: [u8; 16],
 }
 
 impl VariableKey {
     fn new(name: String, guid: Guid) -> Self {
-        Self { name, guid: guid.0 }
+        Self {
+            name: ArenaString::copy_from_str(&name),
+            guid: guid.0,
+        }
     }
 
     fn guid(&self) -> Guid {
@@ -88,7 +91,7 @@ impl VariableKey {
 
     fn display_key(&self) -> Self {
         Self {
-            name: self.name.replace('/', "!"),
+            name: ArenaString::copy_from_str(&self.name.replace('/', "!")),
             guid: self.guid,
         }
     }
@@ -159,7 +162,7 @@ impl VariableBackend for RuntimeBackend {
 
 struct EfivarInner {
     backend: Mutex<Box<dyn VariableBackend>>,
-    entries: IrqSafeSpinLock<BTreeMap<VariableKey, Arc<VariableEntry>>>,
+    entries: IrqSafeSpinLock<TcbMap<VariableKey, Arc<VariableEntry>>>,
     uid: u32,
     gid: u32,
     /// No `SetVariable` may be issued: see [`efivars_writable`].
@@ -252,7 +255,7 @@ impl EfivarFs {
         read_only: bool,
     ) -> Result<Self, FsError> {
         let variables = backend.list().map_err(status_to_fs_error)?;
-        let mut entries = BTreeMap::new();
+        let mut entries = TcbMap::new();
         for id in variables {
             if id.vendor == LINUX_EFI_RANDOM_SEED_TABLE_GUID {
                 continue;
@@ -453,24 +456,24 @@ type Second = (u64, u32);
 /// The second of each user who has read a variable. It starts with a read.
 #[derive(Debug)]
 struct Reads {
-    by_user: BTreeMap<u32, Second>,
+    by_user: TcbMap<u32, Second>,
 }
 
 impl Reads {
     const fn new() -> Self {
         Self {
-            by_user: BTreeMap::new(),
+            by_user: TcbMap::new(),
         }
     }
 
     /// `__ratelimit`. What it also returns is the caller's to drop.
-    fn admit(&mut self, uid: u32, now_ns: u64) -> (bool, BTreeMap<u32, Second>) {
+    fn admit(&mut self, uid: u32, now_ns: u64) -> (bool, TcbMap<u32, Second>) {
         let forgotten = if self.by_user.len() >= MANY_USERS && !self.by_user.contains_key(&uid) {
             core::mem::take(&mut self.by_user)
         } else {
-            BTreeMap::new()
+            TcbMap::new()
         };
-        let (since_ns, count) = self.by_user.entry(uid).or_insert((now_ns, 0));
+        let (since_ns, count) = self.by_user.get_or_insert(uid, (now_ns, 0));
         if now_ns.saturating_sub(*since_ns) >= SECOND_NS {
             *since_ns = now_ns;
             *count = 0;
@@ -856,7 +859,7 @@ fn status_to_fs_error(status: EfiStatus) -> FsError {
 }
 
 mod tests {
-    use alloc::collections::BTreeMap;
+    use crate::tcb_map::TcbMap;
     use alloc::vec;
     use core::future::Future;
     use core::pin::Pin;
@@ -868,7 +871,7 @@ mod tests {
 
     #[derive(Debug)]
     struct FakeBackend {
-        values: BTreeMap<VariableKey, EfiVariableValue>,
+        values: TcbMap<VariableKey, EfiVariableValue>,
     }
 
     impl VariableBackend for FakeBackend {
@@ -877,7 +880,7 @@ mod tests {
                 .values
                 .keys()
                 .map(|key| EfiVariableId {
-                    name: key.name.clone(),
+                    name: String::from(key.name.as_str()),
                     vendor: key.guid(),
                 })
                 .collect())
@@ -934,7 +937,7 @@ mod tests {
             LINUX_EFI_RANDOM_SEED_TABLE_GUID,
         );
         let slash_name = VariableKey::new("Slash/Name".to_string(), EFI_GLOBAL_VARIABLE);
-        let mut values = BTreeMap::new();
+        let mut values = TcbMap::new();
         values.insert(
             boot_order,
             EfiVariableValue {
@@ -968,7 +971,7 @@ mod tests {
 
     fn fake_fs_with(read_only: bool) -> EfivarFs {
         let boot_order = VariableKey::new("BootOrder".to_string(), EFI_GLOBAL_VARIABLE);
-        let mut values = BTreeMap::new();
+        let mut values = TcbMap::new();
         values.insert(
             boot_order,
             EfiVariableValue {
@@ -979,7 +982,7 @@ mod tests {
         EfivarFs::with_backend(Box::new(FakeBackend { values }), 12, 34, read_only).unwrap()
     }
 
-    fn fake_fs_values(values: BTreeMap<VariableKey, EfiVariableValue>) -> EfivarFs {
+    fn fake_fs_values(values: TcbMap<VariableKey, EfiVariableValue>) -> EfivarFs {
         EfivarFs::with_backend(Box::new(FakeBackend { values }), 12, 34, false).unwrap()
     }
 

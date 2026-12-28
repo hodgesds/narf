@@ -12,6 +12,7 @@
 #![cfg(target_arch = "x86_64")]
 
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::IrqSafeSpinLock;
 
 fn smoke_drivers_gpu_mode_and_family() -> TestResult {
     use crate::{GpuFamily, Mode, ModeList, SubmitKind};
@@ -67,7 +68,7 @@ kernel_test_in!(
 /// otherwise a long-lived compositor leaks one buffer per GEM_CLOSE.
 fn smoke_virtgpu_render_resource_close_reclaims_dma() -> TestResult {
     let before = narf_memory::frame_stats().free;
-    let buffer = match narf_io::alloc_coherent(4096, narf_lib::id::DomainId::DRIVER_0) {
+    let buffer = match narf_io::alloc_coherent(4096, narf_lib::id::DomainId::DRIVER_2) {
         Ok(buffer) => buffer,
         Err(_) => return TestResult::Skip("no frame available for virtgpu resource lifecycle"),
     };
@@ -12418,7 +12419,6 @@ fn smoke_amdgpu_vm_gem_va_input_fence_parks_until_signal() -> TestResult {
     use core::future::Future;
     use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
     use narf_filesystem::FsError;
-    use narf_lib::sync::IrqSafeSpinLock;
 
     let gem = GemState::new();
     let state = VmState::new();
@@ -12830,7 +12830,7 @@ fn smoke_amdgpu_vm_page_tables_are_walkable() -> TestResult {
     if state.table_count() != 4 {
         return TestResult::Fail("a 3-page map in one leaf should need exactly four tables");
     }
-    let Some(root) = state.root_phys() else {
+    let Some(root) = state.root_pde() else {
         return TestResult::Fail("the root page directory was not allocated");
     };
     if root % GPU_PAGE_SIZE != 0 {
@@ -13747,7 +13747,7 @@ fn smoke_amdgpu_vm_mappings_hold_their_buffers() -> TestResult {
         return TestResult::Fail("setup: close");
     }
     match vm.mapped_object(va) {
-        Some(o) if o.phys() == phys && alloc::sync::Arc::strong_count(&o) == 2 => {}
+        Some(o) if o.phys() == phys && narf_lib::tcb_arena::TcbArc::strong_count(&o) == 2 => {}
         _ => return TestResult::Fail("closed handle freed a mapped buffer"),
     }
     if vm
@@ -14473,8 +14473,9 @@ fn smoke_amdgpu_cs_submits_through_a_card_submitter() -> TestResult {
         /// The dependency contexts of the last submitted job.
         deps: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<Option<u64>>>,
         /// The last job's context health, and a job that "hung".
-        health:
-            narf_lib::sync::IrqSafeSpinLock<Option<alloc::sync::Arc<crate::amdgpu_ctx::Health>>>,
+        health: narf_lib::sync::IrqSafeSpinLock<
+            Option<narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>>,
+        >,
         hung: AtomicU64,
     }
     impl crate::amdgpu_cs::Submitter for Fake {
@@ -14482,7 +14483,7 @@ fn smoke_amdgpu_cs_submits_through_a_card_submitter() -> TestResult {
             &'a self,
             vm: &'a VmState,
             s: &'a crate::amdgpu_cs::Submission,
-            health: &'a alloc::sync::Arc<crate::amdgpu_ctx::Health>,
+            health: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
             deps: &'a [alloc::sync::Arc<dyn narf_filesystem::DrmFence>],
         ) -> core::pin::Pin<Box<dyn core::future::Future<Output = Result<u64, FsError>> + Send + 'a>>
         {
@@ -15127,13 +15128,17 @@ fn smoke_amdgpu_vm_holds_job_memory_until_its_fence() -> TestResult {
         c[0..4].copy_from_slice(&handle.to_le_bytes());
         let _ = crate::amdgpu_gem::dispatch(0x09, c.as_mut_ptr() as usize, &gem);
     };
-    let map_one =
-        |vm: &VmState, va: u64| -> Option<(u32, alloc::sync::Weak<crate::amdgpu_gem::GemObject>)> {
-            let handle = gem_create_on(&gem, P, u::AMDGPU_GEM_DOMAIN_GTT).ok()?;
-            gem_va_on(vm, &gem, u::AMDGPU_VA_OP_MAP, handle, va, 0, P).ok()?;
-            let weak = alloc::sync::Arc::downgrade(&gem.object(handle)?);
-            Some((handle, weak))
-        };
+    let map_one = |vm: &VmState,
+                   va: u64|
+     -> Option<(
+        u32,
+        narf_lib::tcb_arena::TcbWeak<crate::amdgpu_gem::GemObject>,
+    )> {
+        let handle = gem_create_on(&gem, P, u::AMDGPU_GEM_DOMAIN_GTT).ok()?;
+        gem_va_on(vm, &gem, u::AMDGPU_VA_OP_MAP, handle, va, 0, P).ok()?;
+        let weak = narf_lib::tcb_arena::TcbArc::downgrade(&gem.object(handle)?);
+        Some((handle, weak))
+    };
     let result = (|| {
         // No job yet: an unmapped, closed buffer goes at once.
         let vm = VmState::for_card(card);
@@ -16542,7 +16547,7 @@ fn smoke_amdgpu_gem_mapping_outlives_gem_close() -> TestResult {
     let Some(mapping) = state.mapping_object(offset, 8192) else {
         return TestResult::Fail("the mapping's buffer");
     };
-    let weak = alloc::sync::Arc::downgrade(&state.object(handle).unwrap());
+    let weak = narf_lib::tcb_arena::TcbArc::downgrade(&state.object(handle).unwrap());
     let mut close = [0u8; 8];
     close[0..4].copy_from_slice(&handle.to_le_bytes());
     if dispatch(0x09, close.as_mut_ptr() as usize, &state).is_err()
@@ -16619,7 +16624,7 @@ fn smoke_amdgpu_gem_prime_export_import() -> TestResult {
     {
         return TestResult::Fail("a VM_ALWAYS_VALID buffer was exported");
     }
-    let weak = alloc::sync::Arc::downgrade(&object);
+    let weak = narf_lib::tcb_arena::TcbArc::downgrade(&object);
     drop(object);
     let mut close = [0u8; 8];
     close[0..4].copy_from_slice(&handle.to_le_bytes());
@@ -16649,7 +16654,7 @@ fn smoke_amdgpu_gem_prime_export_import() -> TestResult {
         return TestResult::Fail("import on the same card");
     };
     if again != Ok(h)
-        || !alloc::sync::Arc::ptr_eq(&importer.object(h).unwrap(), &object)
+        || !narf_lib::tcb_arena::TcbArc::ptr_eq(&importer.object(h).unwrap(), &object)
         || !alloc::sync::Arc::ptr_eq(importer.object(h).unwrap().dma_buf(), object.dma_buf())
     {
         return TestResult::Fail("one handle sharing the buffer and its reservation");
@@ -16691,7 +16696,7 @@ fn smoke_amdgpu_info_available_rings_follow_the_submitter() -> TestResult {
             &'a self,
             _: &'a crate::amdgpu_vm::VmState,
             _: &'a crate::amdgpu_cs::Submission,
-            _: &'a alloc::sync::Arc<crate::amdgpu_ctx::Health>,
+            _: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
             _: &'a [alloc::sync::Arc<dyn narf_filesystem::DrmFence>],
         ) -> core::pin::Pin<Box<dyn core::future::Future<Output = Result<u64, FsError>> + Send + 'a>>
         {

@@ -71,10 +71,37 @@ impl DomainId {
     pub const CAPS: Self = Self::new(1);
     pub const MEMORY_MGR: Self = Self::new(2);
     pub const SCHED: Self = Self::new(3);
-    pub const IPC: Self = Self::new(4);
+    /// Host/bus-controller domain (#4011 S4). Reclaimed key 4
+    /// from the reserved-but-unused `IPC`: the audit found no
+    /// production use of `DomainId::IPC` (name tables only), and
+    /// Narf-Ring control structures are a shared seam both
+    /// endpoints and the frame must reach, so an exclusive IPC
+    /// tag could never be entered around them -- payload buffers
+    /// already belong to the producer's domain. CAPS,
+    /// MEMORY_MGR and SCHED stay reserved for frame
+    /// decomposition (exclusive frame structures), TRACER keeps
+    /// observability. USB host controllers (xHCI + legacy
+    /// EHCI/OHCI/UHCI), the Thunderbolt/USB4 NHI, the SDIO host
+    /// and MEI label their shared transport DMA (rings, contexts,
+    /// bounce/shared buffers) with this domain: those buffers
+    /// carry every client family's payload, so no single client
+    /// domain (net/block/input) can own them without mis-scoping
+    /// the others. Client payload staging keeps the client's
+    /// label (e.g. tbnet/ASIX net staging stays `DRIVER_0`).
+    pub const HOST: Self = Self::new(4);
     pub const TRACER: Self = Self::new(5);
     pub const KEYS: Self = Self::new(6);
-    pub const OBSERVE: Self = Self::new(7);
+    /// ACPI/platform/thermal domain (#4011 S4). Reclaimed key 7
+    /// from the reserved-but-unused `OBSERVE`: the audit found no
+    /// production use of CAPS/MEMORY_MGR/SCHED/IPC/TRACER/OBSERVE
+    /// (name tables and two rights-reading tests only), and
+    /// observability merges into `TRACER` (5) — the merge
+    /// `docs/FRAME_CONFINEMENT.md` already named — while
+    /// CAPS/MEMORY_MGR/SCHED/IPC stay reserved for frame
+    /// decomposition. AML evaluation, SCI/_AEI drain, thermal and
+    /// platform dispatch declare this domain; namespace/result
+    /// objects allocate shared so they escape safely.
+    pub const ACPI: Self = Self::new(7);
     pub const USERSPACE_K: Self = Self::new(8);
     pub const DRIVER_0: Self = Self::new(9);
     pub const DRIVER_1: Self = Self::new(10);

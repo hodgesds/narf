@@ -1859,7 +1859,7 @@ impl ColdBoot {
     /// is the only serialization: the platform owner is never taken here.
     async fn smu_slot(
         &mut self,
-    ) -> Result<narf_lib::mutex::MutexGuard<'static, Option<smu::Smu>>, Error> {
+    ) -> Result<narf_lib::mutex::SharedMutexGuard<'static, Option<smu::Smu>>, Error> {
         if self.state() != State::MemoryReady {
             return Err(Error::Busy);
         }

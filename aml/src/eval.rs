@@ -20,7 +20,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::{AmlError, AmlNode, NameValue, NodeKind, Value as PublicValue};
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::{TcbArc, TcbString};
 #[path = "eval_object.rs"]
 mod objects;
 pub(crate) use objects::Object;
@@ -97,8 +97,6 @@ const PARENT_PREFIX: u8 = b'^';
 const DUAL_NAME_PREFIX: u8 = 0x2E;
 const MULTI_NAME_PREFIX: u8 = 0x2F;
 
-const MAX_WHILE_ITERATIONS: u32 = 1_000_000;
-
 // ── Evaluator state ───────────────────────────────────────────────────────────
 
 /// Control-flow signal returned from inner TermList walks.
@@ -115,8 +113,9 @@ enum Signal {
 }
 
 struct EvalState {
+    budget: TcbArc<crate::budget::ExecutionBudget>,
     locals: [Slot; 8],
-    args: Vec<Slot>,
+    args: narf_lib::tcb_arena::TcbVec<Slot>,
     /// Current method's scope path. Audit #15: ACPI 6.5 §5.3
     /// resolves a relative NameString by trying the current
     /// scope, then each parent up to root. Pre-fix the eval
@@ -124,7 +123,7 @@ struct EvalState {
     /// which returned the wrong node when two devices defined a
     /// same-named child (`PRTP` etc.). With `scope` populated we
     /// walk parent paths properly.
-    scope: alloc::string::String,
+    scope: TcbString,
     /// Live method-call depth of this frame: 1 for a top-level
     /// `evaluate_method` call, +1 per nested method invocation
     /// (SEC-F1, #1289). Set by `evaluate_method_completion_with_depth`
@@ -152,7 +151,7 @@ struct EvalState {
 /// them too.
 struct Temporaries {
     frame: u64,
-    paths: Vec<String>,
+    paths: narf_lib::tcb_arena::TcbVec<TcbString>,
 }
 
 impl Temporaries {
@@ -160,7 +159,7 @@ impl Temporaries {
         static NEXT_FRAME: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
         Self {
             frame: NEXT_FRAME.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
-            paths: Vec::new(),
+            paths: narf_lib::tcb_arena::TcbVec::new(),
         }
     }
 }
@@ -182,9 +181,10 @@ impl EvalState {
         // Rust doesn't let us `[Value::Integer(0); 8]` (non-Copy), so build
         // the array manually.
         Self {
+            budget: crate::sync::execution_budget(),
             locals: core::array::from_fn(|_| Object::slot(Value::Integer(0))),
             args: args.iter().cloned().map(Object::slot).collect(),
-            scope: alloc::string::String::from(scope),
+            scope: TcbString::copy_from_str(scope),
             call_depth: 0,
             nest_depth: 0,
             temporaries: Temporaries::new(),
@@ -210,10 +210,10 @@ impl EvalState {
             Value::Reference(Reference::Named(path)) => {
                 // ACPICA dsmthdat.c: an Arg containing RefOf(Name) forwards
                 // Store without implicit conversion; a Local is overwritten.
-                if crate::find_node(&path).is_some_and(|node| node.kind == NodeKind::Name) {
-                    return replace_named_object(&path, value.copy_for_local()?);
+                if crate::find_node(path.as_str()).is_some_and(|node| node.kind == NodeKind::Name) {
+                    return replace_named_object(path.as_str(), value.copy_for_local()?);
                 }
-                return store_named_object(&path, value);
+                return store_named_object(path.as_str(), value);
             }
             Value::Reference(reference @ Reference::Slot(_)) => return reference.write(value),
             _ => {}
@@ -405,7 +405,9 @@ fn evaluate_method_completion_with_depth(
     let mut state = EvalState::with_scope(args, path);
     state.call_depth = depth + 1;
     let mut cur = 0usize;
-    match walk_term_list(&body, &mut cur, body.len(), &mut state)? {
+    let completion = walk_term_list(&body, &mut cur, body.len(), &mut state)?;
+    state.budget.check_deadline()?;
+    match completion {
         Signal::Return(v) => Ok(MethodCompletion::Value(v)),
         _ => Ok(MethodCompletion::Void),
     }
@@ -573,7 +575,7 @@ pub fn power_on_all_devices() {
     use alloc::string::String;
     let mut work: alloc::vec::Vec<String> = alloc::vec::Vec::new();
     crate::for_each_device(|node| {
-        let mut pr0 = node.path.clone();
+        let mut pr0 = node.path.to_string();
         pr0.push_str("._PR0");
         if crate::find_node(&pr0).is_some() {
             work.push(pr0);
@@ -754,7 +756,7 @@ pub fn evaluate_dsm(
         s
     };
     let args = [
-        PublicValue::Buffer(uuid.to_vec()),
+        PublicValue::Buffer(crate::shared::shared_bytes(&uuid)),
         PublicValue::Integer(revision),
         PublicValue::Integer(function),
         args,
@@ -778,7 +780,9 @@ pub fn decode_value(bytes: &[u8]) -> Result<PublicValue, AmlError> {
 fn decode_object(bytes: &[u8]) -> Result<Value, AmlError> {
     let mut state = EvalState::new(&[]);
     let mut cur = 0usize;
-    eval_term_arg(bytes, &mut cur, &mut state)
+    let value = eval_term_arg(bytes, &mut cur, &mut state)?;
+    state.budget.check_deadline()?;
+    Ok(value)
 }
 
 /// Advance `cur` past exactly one TermArg in `bytes`. Discards
@@ -810,6 +814,7 @@ pub(crate) fn load_argument(bytes: &[u8], scope: &str) -> Result<PublicValue, Am
     if cur != bytes.len() {
         return Err(AmlError::OutOfPkg);
     }
+    state.budget.check_deadline()?;
     value.snapshot()
 }
 
@@ -861,6 +866,7 @@ fn eval_term(
     end: usize,
     state: &mut EvalState,
 ) -> Result<Signal, AmlError> {
+    state.budget.step()?;
     let op = next_u8(buf, cur)?;
     match op {
         // ── Constants ──────────────────────────────────────────────────────
@@ -1124,15 +1130,10 @@ fn eval_term(
 
             // Remember where the predicate starts (just after PkgLength).
             let pred_start = *cur;
-            let mut iters: u32 = 0;
             loop {
-                if iters >= MAX_WHILE_ITERATIONS {
-                    // Refuse infinite loop — break out.
-                    break;
-                }
-                iters += 1;
-
                 // Re-evaluate predicate each iteration.
+                // The predicate consumes the shared budget even for an empty
+                // body. Exhaustion aborts the method, never acts as Break.
                 *cur = pred_start;
                 let pred = eval_term_arg(buf, cur, state)?.as_integer();
                 if pred == 0 { break; }
@@ -1353,7 +1354,7 @@ fn read_buffer_source(buf: &[u8], cur: &mut usize, state: &EvalState) -> Result<
 /// The SourceBuf operand of CreateXxxField / CreateField.
 enum FieldSource {
     /// A NameString naming a data object: the field follows that path.
-    Named(String),
+    Named(crate::shared::SharedString),
     /// Any other TermArg: the field refers to this Buffer object.
     Object(Bytes),
 }
@@ -1389,7 +1390,9 @@ fn read_field_source(
             let PublicValue::Buffer(bytes) = convert::to_buffer(&value.snapshot()?) else {
                 return Err(AmlError::TypeMismatch);
             };
-            Arc::new(narf_lib::sync::IrqSafeSpinLock::new(bytes))
+            TcbArc::new(narf_lib::sync::IrqSafeSpinLock::new(
+                bytes.into_iter().collect(),
+            ))
         }
         _ => return Err(AmlError::TypeMismatch),
     };
@@ -1429,7 +1432,7 @@ fn create_buffer_field(
             let frame = state.temporaries.frame;
             crate::register_bound_buffer_field(name, bytes, frame, bit_offset, bit_length)?;
             if !state.temporaries.paths.iter().any(|path| path == name) {
-                state.temporaries.paths.push(name.into());
+                state.temporaries.paths.push(TcbString::copy_from_str(name));
             }
         }
     }
@@ -1463,7 +1466,7 @@ fn read_bound_field(bytes: &Bytes, bit_offset: u64, bit_length: u64) -> Result<V
             return Err(AmlError::OperandValue);
         }
         let (start, length) = (bit_offset as usize, bit_length as usize);
-        let mut out = alloc::vec![0u8; length.div_ceil(8)];
+        let mut out = crate::shared::shared_vec_of(core::iter::repeat_n(0u8, length.div_ceil(8)));
         for (i, byte) in out.iter_mut().enumerate() {
             let bit = start + i * 8;
             let (index, shift) = (bit / 8, bit % 8);
@@ -1506,7 +1509,7 @@ fn write_bound_field(
     // buffer (`Store(Arg3, CDW1)` with CDW1 over Arg3).
     let data = match value.resolve()? {
         Value::Integer(value) => value.to_le_bytes().to_vec(),
-        Value::Buffer(source) | Value::String(source) => source.lock().clone(),
+        Value::Buffer(source) | Value::String(source) => source.lock().as_slice().to_vec(),
         _ => return Err(AmlError::TypeMismatch),
     };
     let mut bytes = bytes.lock();
@@ -1548,6 +1551,7 @@ fn eval_term_arg_raw(
     cur: &mut usize,
     state: &mut EvalState,
 ) -> Result<Value, AmlError> {
+    state.budget.step()?;
     if state.nest_depth >= crate::MAX_EVAL_NESTING {
         return Err(AmlError::RecursionDepthExceeded);
     }
@@ -1593,7 +1597,7 @@ fn eval_term_arg_inner(
             Value::Integer(v)
         }
         STRING_PREFIX => {
-            let mut s = String::new();
+            let mut s = crate::shared::SharedString::new();
             loop {
                 let c = next_u8(buf, cur)?;
                 if c == 0 {
@@ -1632,9 +1636,9 @@ fn eval_term_arg_inner(
                 // the bidirectional transfer buffer, so
                 // `Store(Store(BUFF, FLD), BUFF)` reads the status back.
                 Target::Reference(Reference::Named(path))
-                    if crate::oregion::is_serial_field(path) =>
+                    if crate::oregion::is_serial_field(path.as_str()) =>
                 {
-                    Value::buffer(write_serial_field(path, src)?)
+                    Value::buffer(write_serial_field(path.as_str(), src)?)
                 }
                 _ => {
                     let r = src.clone();
@@ -1811,8 +1815,8 @@ fn eval_term_arg_inner(
         DEREF_OF_OP => match eval_term_arg_raw(buf, cur, state)? {
             Value::Reference(reference) => reference.read()?.resolve()?,
             Value::String(bytes) => {
-                let text =
-                    String::from_utf8(bytes.lock().clone()).map_err(|_| AmlError::TypeMismatch)?;
+                let text = String::from_utf8(bytes.lock().as_slice().to_vec())
+                    .map_err(|_| AmlError::TypeMismatch)?;
                 let node = resolve_name(&text, &state.scope).ok_or(AmlError::NameNotFound)?;
                 named_object(&node.path)?
             }
@@ -1841,15 +1845,15 @@ fn eval_term_arg_inner(
                     let b = b.lock();
                     let start = idx.min(b.len());
                     let end = start.saturating_add(len).min(b.len());
-                    Value::buffer(b[start..end].to_vec())
+                    Value::buffer(crate::shared::shared_bytes(&b[start..end]))
                 }
                 Value::String(s) => {
                     let bytes = s.lock();
                     let start = idx.min(bytes.len());
                     let end = start.saturating_add(len).min(bytes.len());
-                    Value::string(
-                        alloc::string::String::from_utf8_lossy(&bytes[start..end]).into_owned(),
-                    )
+                    Value::string(crate::shared::SharedString::from_utf8_lossy(
+                        &bytes[start..end],
+                    ))
                 }
                 _ => Value::Integer(0),
             };
@@ -1889,7 +1893,7 @@ fn eval_term_arg_inner(
             let start = eval_term_arg(buf, cur, state)?.as_integer() as usize;
             let items = match pkg {
                 Value::Package(items) => items.lock().clone(),
-                _ => alloc::vec::Vec::new(),
+                _ => narf_lib::tcb_arena::TcbVec::new(),
             };
             let mut found = u64::MAX;
             for (i, elem) in items.iter().enumerate().skip(start) {
@@ -1983,7 +1987,7 @@ fn eval_term_arg_inner(
             if length > MAX_BUFFER_BYTES {
                 return Err(AmlError::ExecutionLimit);
             }
-            let mut data = Vec::new();
+            let mut data = crate::shared::shared_vec();
             data.try_reserve_exact(length)
                 .map_err(|_| AmlError::ExecutionLimit)?;
             data.extend_from_slice(initializer);
@@ -2005,7 +2009,7 @@ fn eval_term_arg_inner(
             if count > MAX_PACKAGE_ELEMENTS {
                 return Err(AmlError::ExecutionLimit);
             }
-            let mut items = Vec::new();
+            let mut items = crate::shared::shared_vec();
             items
                 .try_reserve_exact(count)
                 .map_err(|_| AmlError::ExecutionLimit)?;
@@ -2271,7 +2275,11 @@ enum Target {
     Reference(Reference),
 }
 
-fn parse_named_path(buf: &[u8], cur: &mut usize, state: &EvalState) -> Result<String, AmlError> {
+fn parse_named_path(
+    buf: &[u8],
+    cur: &mut usize,
+    state: &EvalState,
+) -> Result<crate::shared::SharedString, AmlError> {
     let relative = !matches!(buf.get(*cur).copied(), Some(ROOT_CHAR | PARENT_PREFIX));
     let name = read_name_string(buf, cur, if relative { "\\" } else { &state.scope })?;
     let lookup = if relative {
@@ -2293,7 +2301,7 @@ fn parse_reference(
     match op {
         0x60..=0x67 => {
             *cur += 1;
-            Ok(Reference::Slot(Arc::downgrade(
+            Ok(Reference::Slot(TcbArc::downgrade(
                 &state.locals[usize::from(op - 0x60)],
             )))
         }
@@ -2303,9 +2311,11 @@ fn parse_reference(
                 .args
                 .get(usize::from(op - 0x68))
                 .ok_or(AmlError::OperandValue)?;
-            Ok(Reference::Slot(Arc::downgrade(slot)))
+            Ok(Reference::Slot(TcbArc::downgrade(slot)))
         }
-        op if is_name_lead(op) => Ok(Reference::Named(parse_named_path(buf, cur, state)?)),
+        op if is_name_lead(op) => Ok(Reference::Named(TcbString::copy_from_str(
+            &parse_named_path(buf, cur, state)?,
+        ))),
         _ => Err(AmlError::UnsupportedOpcode),
     }
 }
@@ -2330,7 +2340,9 @@ fn parse_target(buf: &[u8], cur: &mut usize, state: &mut EvalState) -> Result<Ta
         0x5b if next_u8(buf, cur)? == 0x31 => Target::Null, // Debug object.
         op if is_name_lead(op) => {
             *cur -= 1;
-            Target::Reference(Reference::Named(parse_named_path(buf, cur, state)?))
+            Target::Reference(Reference::Named(TcbString::copy_from_str(
+                &parse_named_path(buf, cur, state)?,
+            )))
         }
         _ => return Err(AmlError::UnsupportedOpcode),
     })
@@ -2388,13 +2400,13 @@ fn named_object(path: &str) -> Result<Value, AmlError> {
     for _ in 0..crate::MAX_EVAL_NESTING {
         let node = {
             let ns = crate::NAMESPACE.lock();
-            if let Some(value) = ns.live_values.get(path) {
+            if let Some(value) = ns.live_get(path) {
                 return Ok(value.clone());
             }
             ns.nodes
                 .iter()
-                .find(|node| node.path == path)
-                .cloned()
+                .find(|node| node.path.as_str() == path)
+                .map(|node| node.snapshot())
                 .ok_or(AmlError::NameNotFound)?
         };
         let value = match node.kind {
@@ -2407,14 +2419,13 @@ fn named_object(path: &str) -> Result<Value, AmlError> {
             _ => name_value_to_value(node.value.clone().ok_or(AmlError::TypeMismatch)?)?,
         };
         let mut ns = crate::NAMESPACE.lock();
-        if !ns
-            .nodes
-            .iter()
-            .any(|current| current.path == path && current.value == node.value)
-        {
+        if !ns.nodes.iter().any(|current| {
+            current.path.as_str() == path
+                && current.value.as_ref().map(|v| v.snapshot()) == node.value
+        }) {
             continue;
         }
-        return Ok(ns.live_values.entry(path.into()).or_insert(value).clone());
+        return Ok(ns.live_values.get_or_insert(path.into(), value));
     }
     Err(AmlError::RecursionDepthExceeded)
 }
@@ -2427,7 +2438,7 @@ fn store_named_object(path: &str, value: Value) -> Result<(), AmlError> {
         }
         NodeKind::Field if crate::oregion::is_pcc_field(path) => {
             let bytes = match value.resolve()?.snapshot()? {
-                PublicValue::Integer(v) => v.to_le_bytes().to_vec(),
+                PublicValue::Integer(v) => crate::shared::shared_bytes(&v.to_le_bytes()),
                 PublicValue::Buffer(b) => b,
                 PublicValue::String(s) => s.into_bytes(),
                 _ => return Err(AmlError::TypeMismatch),
@@ -2459,7 +2470,7 @@ fn store_named_object(path: &str, value: Value) -> Result<(), AmlError> {
 /// Write an SMBus/IPMI field (ACPICA `acpi_ex_write_serial_bus`): the
 /// source must be a Buffer; the result is the transfer buffer the region
 /// handler filled in.
-fn write_serial_field(path: &str, value: Value) -> Result<Vec<u8>, AmlError> {
+fn write_serial_field(path: &str, value: Value) -> Result<crate::shared::SharedVec<u8>, AmlError> {
     let PublicValue::Buffer(bytes) = value.resolve()?.snapshot()? else {
         return Err(AmlError::TypeMismatch);
     };
@@ -2491,7 +2502,7 @@ fn store_named_data(path: &str, source: Value) -> Result<(), AmlError> {
             // ACPICA exstorob.c: nonempty Buffer retains its length. A short
             // source zero-fills the remainder; an oversized source truncates.
             if destination.is_empty() {
-                *destination = source;
+                *destination = source.into_iter().collect();
             } else {
                 destination.fill(0);
                 let count = destination.len().min(source.len());
@@ -2503,9 +2514,11 @@ fn store_named_data(path: &str, source: Value) -> Result<(), AmlError> {
             use core::fmt::Write as _;
             let source = match source {
                 PublicValue::String(string) => string.into_bytes(),
-                PublicValue::Integer(integer) => alloc::format!("{integer:016X}").into_bytes(),
+                PublicValue::Integer(integer) => {
+                    crate::shared::SharedString::from(alloc::format!("{integer:016X}")).into_bytes()
+                }
                 PublicValue::Buffer(buffer) => {
-                    let mut text = String::new();
+                    let mut text = crate::shared::SharedString::new();
                     for (index, byte) in buffer.iter().enumerate() {
                         if index != 0 {
                             text.push(' ');
@@ -2516,7 +2529,7 @@ fn store_named_data(path: &str, source: Value) -> Result<(), AmlError> {
                 }
                 PublicValue::Package(_) => return Err(AmlError::TypeMismatch),
             };
-            *bytes.lock() = source;
+            *bytes.lock() = source.into_iter().collect();
             Ok(())
         }
         Value::Integer(_) => {
@@ -2551,16 +2564,18 @@ fn store_named_data(path: &str, source: Value) -> Result<(), AmlError> {
 fn replace_named_object(path: &str, value: Value) -> Result<(), AmlError> {
     let snapshot = value.name_snapshot()?;
     let mut ns = crate::NAMESPACE.lock();
-    let node = ns
-        .nodes
-        .iter_mut()
-        .find(|node| node.path == path)
-        .ok_or(AmlError::NameNotFound)?;
-    if node.kind != NodeKind::Name {
-        return Err(AmlError::TypeMismatch);
+    {
+        let node = ns
+            .nodes
+            .iter_mut()
+            .find(|node| node.path.as_str() == path)
+            .ok_or(AmlError::NameNotFound)?;
+        if node.kind != NodeKind::Name {
+            return Err(AmlError::TypeMismatch);
+        }
+        node.value = Some(crate::StoredNameValue::from_snapshot(&snapshot));
     }
-    node.value = Some(snapshot);
-    ns.live_values.insert(path.into(), value);
+    ns.live_insert(path, value);
     Ok(())
 }
 
@@ -2577,10 +2592,10 @@ fn cond_ref_of(buf: &[u8], cur: &mut usize, state: &mut EvalState) -> Result<Val
     }
 }
 
-pub(crate) fn named_buffer(path: &str) -> Result<Vec<u8>, AmlError> {
+pub(crate) fn named_buffer(path: &str) -> Result<crate::shared::SharedVec<u8>, AmlError> {
     let _sync_scope = crate::sync::evaluation_scope()?;
     match named_object(path)?.resolve()? {
-        Value::Buffer(bytes) => Ok(bytes.lock().clone()),
+        Value::Buffer(bytes) => Ok(crate::shared::shared_bytes(&bytes.lock())),
         _ => Err(AmlError::TypeMismatch),
     }
 }
@@ -2620,9 +2635,9 @@ fn value_to_name_value(value: PublicValue) -> NameValue {
         PublicValue::Integer(value) => NameValue::Integer(value),
         PublicValue::String(value) => NameValue::String(value),
         PublicValue::Buffer(value) => NameValue::Buffer(value),
-        PublicValue::Package(values) => {
-            NameValue::Package(values.into_iter().map(value_to_name_value).collect())
-        }
+        PublicValue::Package(values) => NameValue::Package(crate::shared::shared_vec_of(
+            values.into_iter().map(value_to_name_value),
+        )),
     }
 }
 
@@ -2653,7 +2668,7 @@ fn name_value_to_value(nv: NameValue) -> Result<Value, AmlError> {
         NameValue::String(s) => Ok(Value::string(s)),
         NameValue::Buffer(b) => Ok(Value::buffer(b)),
         NameValue::Package(p) => {
-            let mut out = alloc::vec::Vec::with_capacity(p.len());
+            let mut out = crate::shared::shared_vec();
             for item in p {
                 out.push(name_value_to_value(item)?);
             }

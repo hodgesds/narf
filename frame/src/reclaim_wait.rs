@@ -188,7 +188,12 @@ fn register_waiter(mut waiter: Pin<&mut ReclaimWaiter>) -> RegisterResult<'_> {
     // or completion follows this load and kswapd's subsequent scan sees
     // the linked entry. There is no scan-before-link + stale-load gap, and
     // an unrelated older cycle cannot satisfy this ticket.
-    if ticket_completed(ticket) {
+    if ticket_completed(ticket)
+        || (!ticket.memcg && narf_memory::reclaim::node_above_high(ticket.node))
+    {
+        // The cycle finished, or a free already lifted the node
+        // above its high watermark and the crossing wake drained
+        // before this waiter linked: retry without sleeping.
         drop(registration);
         return RegisterResult::RetryNow;
     }
@@ -248,6 +253,70 @@ pub(crate) fn notify_reclaim_progress(ticket: ReclaimTicket) {
         }
         if !more {
             return;
+        }
+    }
+}
+
+/// Deferred-work handler (`Work::AllocWaiters`): a free lifted a
+/// node's free pages back above its high-watermark share, so wake
+/// that node's allocation waiters to retry against the freed
+/// memory instead of waiting for a kswapd cycle (and the OOM
+/// authority riding on it) that the free made unnecessary. The
+/// ticket sequence is NOT completed — no reclaim cycle ran, so no
+/// waiter may treat this as one; a waiter that still cannot
+/// allocate re-parks on a fresh ticket. Memcg waiters are left
+/// parked: free memory above high says nothing about their
+/// cgroup's limit. Runs with no lock held (deferred work), wakes
+/// outside the queue lock, in batches.
+pub(crate) fn wake_waiters_above_high() {
+    let mut nodes = narf_memory::reclaim::take_free_above_high_nodes();
+    while nodes != 0 {
+        let node = nodes.trailing_zeros() as usize;
+        nodes &= nodes - 1;
+        let Some(queue) = RECLAIM_WAITERS.get(node) else {
+            continue;
+        };
+        // One pass over the queue per batch round; entries stay
+        // linked (owners unlink on resume), and a woken entry's
+        // waker is taken so a second round cannot wake it again
+        // for the same crossing. The owner re-registers a fresh
+        // entry if it parks again.
+        loop {
+            let mut batch: [Option<Waker>; WAKE_BATCH] = [const { None }; WAKE_BATCH];
+            let mut taken = 0;
+            let mut more = false;
+            {
+                let queue = queue.lock();
+                let mut cursor = queue.front();
+                while let Some(entry) = cursor {
+                    // SAFETY: linked into this queue, whose lock is held.
+                    let waiter = unsafe { &entry.as_ref().value };
+                    // SAFETY: as above.
+                    cursor = unsafe { queue.next(entry) };
+                    if waiter.ticket.memcg {
+                        continue;
+                    }
+                    // SAFETY: the waker cell is read only under this lock.
+                    let waker = unsafe { &*waiter.waker.get() };
+                    if waker.is_none() {
+                        continue;
+                    }
+                    if taken == WAKE_BATCH {
+                        more = true;
+                        break;
+                    }
+                    // SAFETY: as above; taking it marks this entry
+                    // woken for this crossing.
+                    batch[taken] = unsafe { (*waiter.waker.get()).take() };
+                    taken += 1;
+                }
+            }
+            for waker in batch.iter_mut().take(taken).filter_map(Option::take) {
+                waker.wake();
+            }
+            if !more {
+                break;
+            }
         }
     }
 }
@@ -390,13 +459,17 @@ fn wait_is_over(user: bool, asked: &mut u32) -> bool {
 /// Give the task that writes to a shared private page at `vaddr` its own copy
 /// (`wp_page_copy`), and wait for memory, on the nodes that the mapping's policy
 /// allows, as [`demand_page`] does. The trap suspends a guarded copy first here too.
+///
+/// A page of a shared file is stored to in place, unless the file does not have it
+/// any more: then it is out of the mapping afterwards, and the access that is made
+/// again finds the one that took its place.
 pub(crate) fn split_shared_page(
     aspace: &AddressSpace,
     vaddr: VirtAddr,
     user: bool,
 ) -> Result<(), AddressSpaceError> {
     let mut asked = 0u32;
-    retry_after_pressure(
+    let split = retry_after_pressure(
         || {
             // SAFETY: callers are the architecture's write-fault paths: the direct
             // map, the frame allocator and the share counts are up, and `aspace` is
@@ -405,7 +478,9 @@ pub(crate) fn split_shared_page(
         },
         park_until_reclaim,
         |_| wait_is_over(user, &mut asked),
-    )
+    );
+    narf_filesystem::page_cache::unmap_left_pages();
+    split
 }
 
 /// Whether [`demand_page`] or [`split_shared_page`] ended for want of memory, of
@@ -530,6 +605,36 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("frame", smoke_reclaim_wait_registration_is_lost_wake_free);
+
+    /// A free that lifts the node above its high watermark wakes
+    /// its allocation waiters without completing their reclaim
+    /// ticket (no cycle ran, so no OOM authority is consumed).
+    fn smoke_free_above_high_wakes_waiters() -> TestResult {
+        const NODE: usize = FRAME_MAX_NUMA_NODES - 1;
+        WAKES.store(0, Ordering::Relaxed);
+        let _ = narf_memory::reclaim::take_free_above_high_nodes();
+        let ticket = next_ticket(NODE);
+        let mut waiter = core::pin::pin!(ReclaimWaiter::new(ticket, counting_waker()));
+        let registration = match register_waiter(waiter.as_mut()) {
+            RegisterResult::Armed(registration) => registration,
+            RegisterResult::RetryNow => {
+                return TestResult::Fail("reclaim waiter could not register")
+            }
+        };
+        narf_memory::reclaim::__test_note_free_above_high(NODE);
+        wake_waiters_above_high();
+        let wakes = WAKES.load(Ordering::Relaxed);
+        let completed = ticket_completed(ticket);
+        drop(registration);
+        if wakes != 1 {
+            return TestResult::Fail("free above high did not wake the waiter");
+        }
+        if completed {
+            return TestResult::Fail("free above high completed the reclaim ticket");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("frame/reclaim_wait", smoke_free_above_high_wakes_waiters);
 
     /// More fault waiters than the old fixed table held (one slot per task
     /// the scheduler could admit) all park on one reclaim cycle and all wake

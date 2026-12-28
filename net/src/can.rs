@@ -37,16 +37,20 @@
 //! `ndo_open`/`ndo_stop` hook with the configured bitrates,
 //! and carrier follows administrative state and bus-off.
 //! Received frames enter through [`deliver_rx`]; controller
-//! error events through [`deliver_error`].
+//! error events through `deliver_error`.
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use narf_lib::tcb_arena::{TcbDeque, TcbVec};
 
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
+
+use crate::iface::DevUid;
+use crate::netdev_notifier as nn;
 
 /// `AF_CAN` / `PF_CAN` (include/linux/socket.h).
 pub const AF_CAN: u16 = 29;
@@ -414,8 +418,11 @@ pub struct CanDeviceInfo {
 }
 
 struct DeviceEntry {
-    name: String,
-    ifindex: u32,
+    name: narf_lib::tcb_arena::TcbString,
+    dev: DevUid,
+    /// The device's number in the initial network namespace, where the sockets
+    /// are. `None` while it is in another one.
+    ifindex: Option<u32>,
     fd_capable: bool,
     device: Arc<dyn CanDevice>,
     up: bool,
@@ -427,8 +434,8 @@ struct DeviceEntry {
 impl DeviceEntry {
     fn info(&self) -> CanDeviceInfo {
         CanDeviceInfo {
-            name: self.name.clone(),
-            ifindex: self.ifindex,
+            name: String::from(self.name.as_str()),
+            ifindex: self.ifindex.unwrap_or(0),
             fd_capable: self.fd_capable,
             up: self.up,
             bitrate: self.bitrate,
@@ -447,7 +454,7 @@ pub const DEFAULT_BITRATE: u32 = 500_000;
 /// Default FD data-phase bitrate.
 pub const DEFAULT_DATA_BITRATE: u32 = 2_000_000;
 
-static DEVICES: IrqSafeSpinLock<Vec<DeviceEntry>> = IrqSafeSpinLock::new(Vec::new());
+static DEVICES: IrqSafeSpinLock<TcbVec<DeviceEntry>> = IrqSafeSpinLock::new(TcbVec::new());
 
 fn can_send_placeholder(_frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
     // A CAN netdev has no Ethernet send path; the stack must
@@ -511,8 +518,9 @@ pub fn register_device(
         let mut devices = DEVICES.lock();
         devices.retain(|e| e.name != name);
         devices.push(DeviceEntry {
-            name: name.clone(),
-            ifindex,
+            name: narf_lib::tcb_arena::TcbString::copy_from_str(&name),
+            dev: snapshot.uid,
+            ifindex: Some(ifindex),
             fd_capable,
             device,
             up: false,
@@ -522,12 +530,50 @@ pub fn register_device(
         });
     }
     crate::iface::set_ndo_open_stop(&name, can_open_stop);
+    ensure_notifier();
     Ok((name, ifindex))
 }
 
-/// Remove a CAN device (controller unbind). Sockets bound to
-/// its ifindex keep their binding and simply stop receiving,
-/// as Linux sockets bound to a vanished device do.
+/// What the protocols do when a device leaves (`raw_notify`,
+/// `bcm_notify`, `isotp_notify`, `j1939_netdev_notify`), by its
+/// end or a move to another network namespace, and when one
+/// arrives by a move.
+fn can_netdev_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
+    let dev = info.dev;
+    if dev.hatype() != ARPHRD_CAN || dev.net_ns_id != 0 {
+        return nn::NOTIFY_DONE;
+    }
+    let number = match event {
+        nn::NETDEV_REGISTER => Some(dev.ifindex),
+        nn::NETDEV_UNREGISTER => None,
+        _ => return nn::NOTIFY_DONE,
+    };
+    if let Some(entry) = DEVICES.lock().iter_mut().find(|e| e.dev == dev.uid) {
+        entry.ifindex = number;
+    }
+    if number.is_none() {
+        J1939_CLAIMS.lock().retain(|c| c.ifindex != dev.ifindex);
+        for sock in live_socks() {
+            sock.device_gone(dev.ifindex);
+        }
+    }
+    nn::NOTIFY_DONE
+}
+
+/// `register_netdevice_notifier(&canraw_notifier)` and the
+/// other protocols', with the first device.
+fn ensure_notifier() {
+    static NOTIFIER: nn::NotifierBlock = nn::NotifierBlock {
+        notifier_call: can_netdev_event,
+        priority: 0,
+    };
+    static REGISTERED: AtomicBool = AtomicBool::new(false);
+    if !REGISTERED.swap(true, Ordering::AcqRel) {
+        let _ = nn::register_netdevice_notifier(&NOTIFIER);
+    }
+}
+
+/// Remove a CAN device (controller unbind).
 pub fn unregister_device(name: &str) -> bool {
     let removed = {
         let mut devices = DEVICES.lock();
@@ -546,12 +592,12 @@ pub fn devices() -> Vec<CanDeviceInfo> {
     DEVICES.lock().iter().map(DeviceEntry::info).collect()
 }
 
-/// One device by ifindex.
+/// One device by its number in the initial network namespace.
 pub fn device_info(ifindex: u32) -> Option<CanDeviceInfo> {
     DEVICES
         .lock()
         .iter()
-        .find(|e| e.ifindex == ifindex)
+        .find(|e| e.ifindex == Some(ifindex))
         .map(DeviceEntry::info)
 }
 
@@ -566,7 +612,7 @@ pub fn set_bitrate(ifindex: u32, bitrate: u32, data_bitrate: u32) -> Result<(), 
     let mut devices = DEVICES.lock();
     let entry = devices
         .iter_mut()
-        .find(|e| e.ifindex == ifindex)
+        .find(|e| e.ifindex == Some(ifindex))
         .ok_or(errno::ENODEV)?;
     if entry.up {
         return Err(errno::EBUSY);
@@ -585,7 +631,7 @@ pub fn restart_device(ifindex: u32) -> Result<(), i32> {
         let devices = DEVICES.lock();
         devices
             .iter()
-            .find(|e| e.ifindex == ifindex)
+            .find(|e| e.ifindex == Some(ifindex))
             .map(|e| e.device.clone())
             .ok_or(errno::ENODEV)?
     };
@@ -596,10 +642,10 @@ pub fn restart_device(ifindex: u32) -> Result<(), i32> {
 /// bus-off, counters record it, and sockets with the class
 /// in their error filter receive the error frame. Drivers
 /// call this from their interrupt/poll path.
-pub fn report_state(ifindex: u32, state: CanState) {
-    let (name, up) = {
+pub fn report_state(dev: DevUid, state: CanState) {
+    let (name, up, ifindex) = {
         let mut devices = DEVICES.lock();
-        let Some(entry) = devices.iter_mut().find(|e| e.ifindex == ifindex) else {
+        let Some(entry) = devices.iter_mut().find(|e| e.dev == dev) else {
             return;
         };
         match state {
@@ -607,7 +653,7 @@ pub fn report_state(ifindex: u32, state: CanState) {
             CanState::ErrorPassive => entry.stats.error_passive += 1,
             _ => {}
         }
-        (entry.name.clone(), entry.up)
+        (String::from(entry.name.as_str()), entry.up, entry.ifindex)
     };
     if up {
         crate::iface::set_link_metadata(&name, state != CanState::BusOff, None, None);
@@ -617,6 +663,9 @@ pub fn report_state(ifindex: u32, state: CanState) {
         CanState::ErrorPassive => can_err::CTRL,
         CanState::ErrorActive => can_err::RESTARTED,
         CanState::Stopped => return,
+    };
+    let Some(ifindex) = ifindex else {
+        return;
     };
     deliver_error(ifindex, class, [0; CAN_MAX_DLEN]);
 }
@@ -840,7 +889,7 @@ fn transmit_frame(ifindex: u32, frame: &CanFrame, origin: Option<u64>) -> Result
         let devices = DEVICES.lock();
         let entry = devices
             .iter()
-            .find(|e| e.ifindex == ifindex)
+            .find(|e| e.ifindex == Some(ifindex))
             .ok_or(errno::ENXIO)?;
         (entry.device.clone(), entry.fd_capable, entry.up)
     };
@@ -854,18 +903,18 @@ fn transmit_frame(ifindex: u32, frame: &CanFrame, origin: Option<u64>) -> Result
         Ok(()) => {
             {
                 let mut devices = DEVICES.lock();
-                if let Some(entry) = devices.iter_mut().find(|e| e.ifindex == ifindex) {
+                if let Some(entry) = devices.iter_mut().find(|e| e.ifindex == Some(ifindex)) {
                     entry.stats.tx_frames += 1;
                     entry.stats.tx_bytes += frame.len as u64;
                 }
             }
-            deliver_rx(ifindex, frame, origin);
+            fan_out(ifindex, frame, origin);
             Ok(())
         }
         Err(e) => {
             let mut devices = DEVICES.lock();
             // One that finds no room is tried again, or its sender hears of it.
-            let entry = devices.iter_mut().find(|e| e.ifindex == ifindex);
+            let entry = devices.iter_mut().find(|e| e.ifindex == Some(ifindex));
             if let Some(entry) = entry.filter(|_| e != errno::ENOBUFS) {
                 entry.stats.tx_errors += 1;
             }
@@ -874,7 +923,7 @@ fn transmit_frame(ifindex: u32, frame: &CanFrame, origin: Option<u64>) -> Result
     }
 }
 
-static PENDING_TX: IrqSafeSpinLock<VecDeque<TxAction>> = IrqSafeSpinLock::new(VecDeque::new());
+static PENDING_TX: IrqSafeSpinLock<TcbDeque<TxAction>> = IrqSafeSpinLock::new(TcbDeque::new());
 static TX_DRAINING: AtomicBool = AtomicBool::new(false);
 
 /// How long the frames of an interface wait for room in its
@@ -882,7 +931,7 @@ static TX_DRAINING: AtomicBool = AtomicBool::new(false);
 /// apart (`j1939_tp_txtimer`, J1939_XTP_TX_RETRY_LIMIT).
 const TX_RETRY_NS: u64 = 1_000_000_000;
 /// The interfaces whose controller has no room, and since when.
-static TX_FULL: IrqSafeSpinLock<Vec<(u32, u64)>> = IrqSafeSpinLock::new(Vec::new());
+static TX_FULL: IrqSafeSpinLock<TcbVec<(u32, u64)>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Queue protocol response frames and drain the queue
 /// iteratively. A response that provokes another response
@@ -2234,7 +2283,7 @@ struct J1939Claim {
     needs_reclaim: bool,
 }
 
-static J1939_CLAIMS: IrqSafeSpinLock<Vec<J1939Claim>> = IrqSafeSpinLock::new(Vec::new());
+static J1939_CLAIMS: IrqSafeSpinLock<TcbVec<J1939Claim>> = IrqSafeSpinLock::new(TcbVec::new());
 
 fn j1939_claimed_addr(ifindex: u32, name: u64) -> Option<u8> {
     J1939_CLAIMS
@@ -3754,7 +3803,7 @@ impl core::fmt::Debug for CanSock {
 }
 
 static NEXT_SOCK_ID: AtomicU64 = AtomicU64::new(1);
-static SOCKS: IrqSafeSpinLock<Vec<Weak<CanSock>>> = IrqSafeSpinLock::new(Vec::new());
+static SOCKS: IrqSafeSpinLock<TcbVec<Weak<CanSock>>> = IrqSafeSpinLock::new(TcbVec::new());
 
 fn live_socks() -> Vec<Arc<CanSock>> {
     let mut socks = SOCKS.lock();
@@ -4095,21 +4144,62 @@ impl CanSock {
             .retain(|w| w.upgrade().is_some_and(|sock| !core::ptr::eq(&*sock, self)));
     }
 
+    /// The device `ifindex` left: a socket bound to it is
+    /// bound no longer and gets ENODEV.
+    fn device_gone(&self, ifindex: u32) {
+        {
+            let mut inner = self.inner.lock();
+            if inner.released || inner.bound_ifindex != ifindex {
+                return;
+            }
+            inner.bound_ifindex = 0;
+            inner.raw_bound = false;
+            // `raw_notify`: `ro->count = 0`.
+            inner.filters.clear();
+            inner.pending_error = Some(errno::ENODEV);
+            match &mut inner.proto {
+                ProtoState::Raw => {}
+                ProtoState::Bcm(state) => *state = BcmState::default(),
+                ProtoState::Isotp(state) => {
+                    state.tx = None;
+                    state.rx = None;
+                    state.bound = None;
+                }
+                ProtoState::J1939(state) => {
+                    state.tx = None;
+                    state.rx.clear();
+                    state.bound = None;
+                }
+            }
+        }
+        self.wake_readers();
+    }
+
     pub fn set_rcvbuf(&self, rcvbuf: usize) {
         self.inner.lock().rcvbuf = rcvbuf;
     }
 }
 
-/// A frame arrived from the wire (or looped back from a local
-/// transmit, `origin` set): count it and fan out to sockets.
-pub fn deliver_rx(ifindex: u32, frame: &CanFrame, origin: Option<u64>) {
-    if origin.is_none() {
+/// A frame arrived from the wire of `dev`: count it and fan
+/// out to the sockets.
+pub fn deliver_rx(dev: DevUid, frame: &CanFrame) {
+    let ifindex = {
         let mut devices = DEVICES.lock();
-        if let Some(entry) = devices.iter_mut().find(|e| e.ifindex == ifindex) {
-            entry.stats.rx_frames += 1;
-            entry.stats.rx_bytes += frame.len as u64;
-        }
+        let Some(entry) = devices.iter_mut().find(|e| e.dev == dev) else {
+            return;
+        };
+        entry.stats.rx_frames += 1;
+        entry.stats.rx_bytes += frame.len as u64;
+        entry.ifindex
+    };
+    if let Some(ifindex) = ifindex {
+        fan_out(ifindex, frame, None);
     }
+}
+
+/// A frame of device `ifindex` for the sockets, looped back
+/// from a local transmit if `origin` is set.
+fn fan_out(ifindex: u32, frame: &CanFrame, origin: Option<u64>) {
     for sock in live_socks() {
         sock.offer(ifindex, frame, origin);
     }
@@ -4117,7 +4207,7 @@ pub fn deliver_rx(ifindex: u32, frame: &CanFrame, origin: Option<u64>) {
 
 /// A controller error event: sockets whose error filter
 /// admits the class receive the error frame.
-pub fn deliver_error(ifindex: u32, class: u32, detail: [u8; CAN_MAX_DLEN]) {
+fn deliver_error(ifindex: u32, class: u32, detail: [u8; CAN_MAX_DLEN]) {
     if let Some(frame) = CanFrame::error(class, detail) {
         for sock in live_socks() {
             sock.offer(ifindex, &frame, None);
@@ -4130,10 +4220,18 @@ mod tests {
     use super::*;
     use alloc::sync::Arc as StdArc;
 
-    #[derive(Debug, Default)]
+    #[derive(Debug)]
     struct FakeDevice {
         sent: IrqSafeSpinLock<Vec<CanFrame>>,
         up: IrqSafeSpinLock<bool>,
+    }
+    impl Default for FakeDevice {
+        fn default() -> Self {
+            Self {
+                sent: IrqSafeSpinLock::new(Vec::new()),
+                up: IrqSafeSpinLock::new(false),
+            }
+        }
     }
 
     impl CanDevice for FakeDevice {
@@ -4219,14 +4317,15 @@ mod tests {
         assert!(tx.recv(&mut buf, false).is_ok());
         // Wire reception honours the same filter.
         let wire = CanFrame::unpack(&classic(0x200, &[9])).expect("wire");
-        deliver_rx(ifindex, &wire, None);
+        let dev = crate::iface::uid_of(&name).expect("uid");
+        deliver_rx(dev, &wire);
         assert!(rx.recv(&mut buf, false).is_ok());
 
         // Error frames need the error filter.
         deliver_error(ifindex, can_err::BUSOFF, [0; 8]);
         assert_eq!(rx.recv(&mut buf, false), Err(errno::EAGAIN));
         rx.set_err_filter(can_err::BUSOFF).expect("err filter");
-        report_state(ifindex, CanState::BusOff);
+        report_state(dev, CanState::BusOff);
         let (n, _, _) = rx.recv(&mut buf, false).expect("err frame");
         assert_eq!(
             CanFrame::unpack(&buf[..n]).expect("frame").error_class(),
@@ -5107,4 +5206,63 @@ mod kernel_smoke {
         result
     }
     kernel_test_in!("net/can", smoke_j1939_frames_wait_for_room);
+
+    /// `raw_notify` for a device that goes to another network namespace: no socket
+    /// here is bound to it any more, whatever its number is there, and it can be
+    /// bound to again when it is back.
+    fn smoke_can_sockets_lose_a_device_that_moves() -> TestResult {
+        const NET: u64 = 0x6361_6e00;
+        let device = Arc::new(SmallFifo {
+            room: core::sync::atomic::AtomicUsize::new(0),
+            sent: IrqSafeSpinLock::new(Vec::new()),
+        });
+        let Ok((name, ifindex)) = register_device("can%d", "small_fifo", false, device) else {
+            return TestResult::Fail("cannot register a controller");
+        };
+        crate::create_network_namespace(NET);
+        let sock = CanSock::create(0, 1 << 16);
+        let frame = cts(false, 1, 1);
+        let mut buf = [0u8; CAN_MTU as usize];
+        let result = (|| -> Result<(), &'static str> {
+            let dev = crate::iface::uid_of(&name).ok_or("no device")?;
+            sock.bind(ifindex).map_err(|_| "bind refused")?;
+            deliver_rx(dev, &frame);
+            if sock.recv(&mut buf, false).map(|got| got.2) != Ok(ifindex) {
+                return Err("a bound socket did not get the device's frame");
+            }
+            crate::iface::dev_change_net_namespace(&name, NET).map_err(|_| "move refused")?;
+            if sock.recv(&mut buf, false) != Err(errno::ENODEV) {
+                return Err("a socket was not told that its device left");
+            }
+            deliver_rx(dev, &frame);
+            if sock.recv(&mut buf, false) != Err(errno::EAGAIN)
+                || sock.bind(ifindex) != Err(errno::ENODEV)
+            {
+                return Err("a socket has a device of another namespace");
+            }
+            crate::iface::dev_change_net_namespace(&name, 0).map_err(|_| "move back refused")?;
+            let ifindex = crate::iface::ifindex_of(&name).ok_or("the device is gone")?;
+            // Its filters went with the device.
+            sock.bind(ifindex)
+                .map_err(|_| "bind after the move refused")?;
+            deliver_rx(dev, &frame);
+            if sock.recv(&mut buf, false) != Err(errno::EAGAIN) {
+                return Err("a socket without filters got a frame");
+            }
+            sock.set_filters(&[0; 8]).map_err(|_| "no filter")?;
+            deliver_rx(dev, &frame);
+            if sock.recv(&mut buf, false).map(|got| got.2) != Ok(ifindex) {
+                return Err("the device that came back has no frames");
+            }
+            Ok(())
+        })();
+        sock.release();
+        unregister_device(&name);
+        crate::release_network_namespace(NET);
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(message) => TestResult::Fail(message),
+        }
+    }
+    kernel_test_in!("net/can", smoke_can_sockets_lose_a_device_that_moves);
 }

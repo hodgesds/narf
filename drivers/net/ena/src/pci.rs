@@ -158,11 +158,12 @@ impl PciFunction {
         let routed = held.table.as_mut().is_some_and(|table| {
             table.alloc_block(out.len() as u16).is_ok()
                 && out.iter().enumerate().all(|(i, &vector)| {
-                    narf_interrupts::dispatch::install_handler_named(
+                    narf_interrupts::dispatch::install_handler_named_domain(
                         vector,
                         "ena",
                         u64::from(vector),
                         on_interrupt,
+                        9,
                     );
                     // SAFETY: a reserved entry of a table that is off.
                     unsafe { table.activate_vector(i as u16, vector, None) }.is_ok()

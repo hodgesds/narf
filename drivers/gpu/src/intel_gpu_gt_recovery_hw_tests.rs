@@ -31,9 +31,9 @@ impl UserBackend for RecoveryBackend {
     }
     fn submit<'a>(
         &'a self,
-        context: Arc<UserContext>,
+        context: narf_lib::tcb_arena::TcbArc<UserContext>,
         batch: UserBatch,
-    ) -> FsFuture<'a, Arc<CompletionFence>> {
+    ) -> FsFuture<'a, narf_lib::tcb_arena::TcbArc<CompletionFence>> {
         self.mailbox.submit(context, batch)
     }
 }
@@ -155,13 +155,13 @@ impl Fixture {
     fn registered_backend(&self) -> (Arc<RecoveryBackend>, DeviceInfo, u32) {
         let (platform, engines, _) = self.gt.recovery_identity().unwrap();
         let mailbox = Arc::new(Mailbox {
-            status: IrqSafeSpinLock::new(Some(UserStatus {
+            status: SharedRegistryLock::new(Some(UserStatus {
                 epoch: self.gt.user_epoch().unwrap(),
                 platform,
                 submission_version: self.gt.submission_version(),
                 engines,
             })),
-            pending: IrqSafeSpinLock::new(Vec::new()),
+            pending: SharedRegistryLock::new(Vec::new()),
         });
         let backend = Arc::new(RecoveryBackend {
             mailbox,
@@ -477,7 +477,7 @@ fn two_card_recovery_isolation() {
         assert_eq!(call.as_mut().poll(&mut cx), Poll::Ready(Some(Ok(0))));
         accepted
     };
-    let weak_context = Arc::downgrade(&context);
+    let weak_context = narf_lib::tcb_arena::TcbArc::downgrade(&context);
     drop(context);
     let mut second_registered = BTreeMap::new();
     let mut enabled = false;
@@ -618,7 +618,7 @@ fn smoke_i915_reset_watchdog_retained_cleanup_cold_and_requalification() -> Test
         assert_eq!(call.as_mut().poll(&mut cx), Poll::Ready(Some(Ok(0))));
         accepted
     };
-    let weak_context = Arc::downgrade(&context);
+    let weak_context = narf_lib::tcb_arena::TcbArc::downgrade(&context);
     drop(context);
     drop(file);
     let file = RenderFile::new();

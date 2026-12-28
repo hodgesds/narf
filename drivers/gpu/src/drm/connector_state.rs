@@ -174,7 +174,7 @@ pub struct ConnectorCore {
     /// `connector->epoch_counter`.
     pub epoch_counter: u64,
     /// `connector->edid_blob_ptr` as of the last probe.
-    edid: Option<Vec<u8>>,
+    edid: Option<narf_lib::tcb_arena::TcbVec<u8>>,
     /// The CRTC the connector was routed to when the legacy modeset state
     /// was last updated.
     crtc: Option<u32>,
@@ -366,7 +366,7 @@ impl Card {
             return Vec::new();
         }
         let modes: Vec<DrmModeModeInfo> = match self.native_output(id) {
-            Some(n) => n.timings.clone(),
+            Some(n) => n.timings.clone().into(),
             None => conn
                 .modes
                 .iter()
@@ -383,7 +383,7 @@ impl Card {
     /// or the EDID synthesized from the first mode for a card without
     /// one; none for a connector forced off or sensed gone
     /// (`drm_connector_update_edid_property(connector, NULL)`).
-    pub fn connector_probed_edid(&self, id: u32) -> Option<Vec<u8>> {
+    pub fn connector_probed_edid(&self, id: u32) -> Option<narf_lib::tcb_arena::TcbVec<u8>> {
         let conn = self.connector(id).ok()?;
         if self.probed_gone(id) {
             return None;
@@ -392,7 +392,11 @@ impl Card {
             return native.edid.clone();
         }
         let m = conn.modes.first()?;
-        Some(crate::drm::edid_gen::synth_edid(m.width, m.height, u32::from(m.refresh_hz)).to_vec())
+        Some(
+            crate::drm::edid_gen::synth_edid(m.width, m.height, u32::from(m.refresh_hz))
+                .into_iter()
+                .collect(),
+        )
     }
 
     /// The CRTC connector `conn` is routed to: its encoder's.
@@ -448,7 +452,9 @@ impl Card {
     fn note_probed_edid(&mut self, id: u32) {
         let edid = self.connector_probed_edid(id);
         if let Some(core) = self.connector_core_mut(id) {
-            if core.edid.is_some() && core.edid != edid {
+            if core.edid.is_some()
+                && core.edid.as_ref().map(|e| e.as_slice()) != edid.as_ref().map(|e| e.as_slice())
+            {
                 core.epoch_counter += 1;
             }
             core.edid = edid;

@@ -514,7 +514,7 @@ fn smoke_hub_walk_reports_a_port_that_went_off() -> TestResult {
     };
     for (status, dropped, enabled, reconnected) in [
         // Connected and powered, with C_PORT_CONNECTION.
-        (&[0x01, 0x01, 0x01, 0x00], 0b1_1110, 0, 0),
+        (&[0x01, 0x01, 0x01, 0x00], 0b1_1110, 0, 0b1_1110),
         // The same with C_PORT_ENABLE.
         (&[0x01, 0x01, 0x02, 0x00], 0b1_1110, 0, 0),
         // The port is enabled, with C_PORT_CONNECTION and with C_PORT_ENABLE.

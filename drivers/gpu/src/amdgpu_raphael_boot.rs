@@ -223,18 +223,27 @@ impl ColdBoot {
         // validates layouts, reserves memory or maps BAR2.
         unsafe {
             let smu = smu::Smu::new(&gpu, authority).map_err(Error::Smu)?;
-            let mut gmc =
-                gmc::Gmc::new_raphael(&gpu, authority, pool).map_err(Error::MemoryHubs)?;
+            // Put each engine in its final allocation as it is prepared.
+            // Holding all six by value exceeds the AArch64 frame budget.
+            let mut gmc = gmc::Gmc::new_raphael(&gpu, authority, pool)
+                .map(Box::new)
+                .map_err(Error::MemoryHubs)?;
             gmc.prepare_gart().map_err(Error::MemoryHubs)?;
-            let ih =
-                ih::Ih::new_raphael(&gpu, authority, pool, device).map_err(Error::Interrupts)?;
-            let sdma = sdma::Sdma::new_raphael(&gpu, authority, pool).map_err(Error::Sdma)?;
+            let ih = ih::Ih::new_raphael(&gpu, authority, pool, device)
+                .map(Box::new)
+                .map_err(Error::Interrupts)?;
+            let sdma = sdma::Sdma::new_raphael(&gpu, authority, pool)
+                .map(Box::new)
+                .map_err(Error::Sdma)?;
             let doorbells = cp::Doorbells::map_raphael(&device).map_err(Error::Queues)?;
-            let gfx =
-                cp::Gfx::new_raphael(&gpu, authority, pool, doorbells).map_err(Error::Queues)?;
+            let gfx = cp::Gfx::new_raphael(&gpu, authority, pool, doorbells)
+                .map(Box::new)
+                .map_err(Error::Queues)?;
             let compute = kiq::Compute::new_raphael(&gpu, authority, pool, doorbells)
+                .map(Box::new)
                 .map_err(Error::Queues)?;
             let queues = sdma_queues::Sdma::new_raphael(&gpu, authority, pool, doorbells)
+                .map(Box::new)
                 .map_err(Error::Queues)?;
             let options = crate::amdgpu_rdna2::options::BootOptions::parse(narf_boot::args().raw());
             let pg_flags = gating::RAPHAEL_PG & options.pg_mask;
@@ -257,13 +266,13 @@ impl ColdBoot {
                 pool: pool.clone(),
                 media: None,
                 smu,
-                gmc: Box::new(gmc),
-                ih: Box::new(ih),
-                sdma: Box::new(sdma),
+                gmc,
+                ih,
+                sdma,
                 doorbells,
-                gfx: Box::new(gfx),
-                compute: Box::new(compute),
-                queues: Box::new(queues),
+                gfx,
+                compute,
+                queues,
                 versions: None,
                 aperture: None,
                 proof: None,

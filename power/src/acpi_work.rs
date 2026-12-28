@@ -21,13 +21,13 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{with_shared_alloc, SharedRegistryLock};
 
 type Work = Box<dyn FnOnce() + Send>;
 
-static QUEUE: IrqSafeSpinLock<VecDeque<Work>> = IrqSafeSpinLock::new(VecDeque::new());
+static QUEUE: SharedRegistryLock<VecDeque<Work>> = SharedRegistryLock::new(VecDeque::new());
 /// What [`register_source`] registered.
-static SOURCES: IrqSafeSpinLock<Vec<fn() -> bool>> = IrqSafeSpinLock::new(Vec::new());
+static SOURCES: SharedRegistryLock<Vec<fn() -> bool>> = SharedRegistryLock::new(Vec::new());
 /// The suspend path runs the work.
 static HELD: AtomicBool = AtomicBool::new(false);
 /// Tasks inside the work.
@@ -90,7 +90,9 @@ pub fn task_running() -> bool {
 
 /// `acpi_os_execute`: run `work` in a task of its own, or in the suspend path.
 pub fn acpi_os_execute(work: impl FnOnce() + Send + 'static) {
-    QUEUE.lock().push_back(Box::new(work));
+    // Another domain than the caller's may run it.
+    let work = with_shared_alloc(|| Box::new(work) as Work);
+    QUEUE.lock().push_back(work);
     if !held() {
         spawn_worker();
     }

@@ -10,6 +10,7 @@
 //! smokes without cycling on the higher-level harness.
 
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::SharedRegistryLock;
 
 fn smoke_scheduler_direct_handoff_is_local_only() -> TestResult {
     if !crate::direct_handoff_is_local(3, 3)
@@ -21,6 +22,35 @@ fn smoke_scheduler_direct_handoff_is_local_only() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("scheduler", smoke_scheduler_direct_handoff_is_local_only);
+
+/// PARKED slot growth is claimed before the insert: a fresh queue
+/// has no room, spare buffers installed outside the lock create
+/// claimed room, and claims cannot over-commit the buffer (the
+/// insert then never reallocates under the PARKED/READY locks).
+fn smoke_parked_slot_growth_is_claimed() -> TestResult {
+    extern crate alloc;
+    let mut parked = crate::ParkedTasks::new();
+    if parked.claim(false) {
+        return TestResult::Fail("empty parked queue claimed room it does not have");
+    }
+    let (slots, capped) = parked.growth_targets();
+    let mut spare_slots = narf_lib::tcb_arena::TcbVec::new();
+    spare_slots.reserve(slots);
+    let mut spare_capped = narf_lib::tcb_arena::TcbVec::new();
+    spare_capped.reserve(capped);
+    parked.install_spares(spare_slots, spare_capped);
+    // Every claim up to capacity succeeds; the next must grow.
+    for _ in 0..slots {
+        if !parked.claim(true) {
+            return TestResult::Fail("claimed parked room ran out early");
+        }
+    }
+    if parked.claim(false) {
+        return TestResult::Fail("parked claims over-committed the slot buffer");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("scheduler", smoke_parked_slot_growth_is_claimed);
 
 /// H3 (#3137): the direct-handoff gate admits every built-in policy whose
 /// ordering the core can validate without a callback — class, FIFO, and
@@ -645,10 +675,9 @@ fn smoke_scheduler_respects_waker() -> TestResult {
     use core::pin::Pin;
     use core::sync::atomic::{AtomicUsize, Ordering};
     use core::task::{Context, Poll, Waker};
-    use narf_lib::sync::IrqSafeSpinLock;
 
     static POLLS: AtomicUsize = AtomicUsize::new(0);
-    static PARKED_WAKER: IrqSafeSpinLock<Option<Waker>> = IrqSafeSpinLock::new(None);
+    static PARKED_WAKER: SharedRegistryLock<Option<Waker>> = SharedRegistryLock::new(None);
 
     struct Parked {
         ready: bool,
@@ -3843,6 +3872,45 @@ fn smoke_block_on_spin_drives_yield_chain() -> TestResult {
 }
 kernel_test_in!("scheduler", smoke_block_on_spin_drives_yield_chain);
 
+fn smoke_prepare_cpu_queues_preallocates_and_grows_unlocked() -> TestResult {
+    crate::__reset_queues_for_test();
+    let cpu = narf_lib::percpu::current_cpu();
+    crate::prepare_cpu(cpu);
+    let ready_cap = crate::READY[cpu]
+        .lock()
+        .as_ref()
+        .map_or(0, |queue| queue.capacity());
+    let wake_cap = crate::WAKE_INBOX[cpu].lock().capacity();
+    if ready_cap < crate::READY_PREALLOC || wake_cap < crate::WAKE_INBOX_PREALLOC {
+        return TestResult::Fail("prepare_cpu did not preallocate the queue rings");
+    }
+    // Past the floor: enqueueing more tasks than the floor holds
+    // grows the ring outside the queue lock (ensure in enqueue_on)
+    // instead of allocating under it or asserting.
+    static RAN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    RAN.store(0, core::sync::atomic::Ordering::Release);
+    for _ in 0..(crate::READY_PREALLOC + 16) {
+        crate::spawn_with_spec(
+            async {
+                RAN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            },
+            crate::TaskSpec {
+                affinity: crate::Affinity::pinned(crate::CpuId(cpu as u32)),
+                ..crate::TaskSpec::kernel_any()
+            },
+        );
+    }
+    crate::run_until_empty();
+    if RAN.load(core::sync::atomic::Ordering::Acquire) != crate::READY_PREALLOC + 16 {
+        return TestResult::Fail("tasks past the preallocation floor did not all run");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler",
+    smoke_prepare_cpu_queues_preallocates_and_grows_unlocked
+);
+
 // ── deep scheduler coverage ────────────────────────────────────────
 //
 // New tests go deep on:
@@ -4674,9 +4742,9 @@ fn smoke_scheduler_maintained_task_counts() -> TestResult {
     use core::pin::Pin;
     use core::sync::atomic::{AtomicBool, Ordering};
     use core::task::{Context, Poll, Waker};
-    use narf_lib::sync::IrqSafeSpinLock;
+    use narf_lib::sync::SharedRegistryLock;
 
-    static PARKED_WAKER: IrqSafeSpinLock<Option<Waker>> = IrqSafeSpinLock::new(None);
+    static PARKED_WAKER: SharedRegistryLock<Option<Waker>> = SharedRegistryLock::new(None);
     static READY: AtomicBool = AtomicBool::new(false);
 
     struct Parked;
@@ -6622,7 +6690,7 @@ fn smoke_scheduler_eevdf_buddy_respects_class_and_eligibility() -> TestResult {
         affinity: crate::Affinity::pinned(cpu_id),
         ..crate::TaskSpec::unthrottled()
     };
-    let pick = |queue: &mut alloc::collections::VecDeque<crate::TaskSlot>| {
+    let pick = |queue: &mut crate::tcb::ArenaDeque<crate::TaskSlot>| {
         crate::policy::pick_next_slot(Some(&EevdfScheduler), cpu_id, queue)
             .map(|(handle, _)| handle.task_id())
     };
@@ -6962,10 +7030,10 @@ fn smoke_scheduler_mid_round_wake_is_visible_to_policy() -> TestResult {
     use core::sync::atomic::{AtomicUsize, Ordering};
     use core::task::{Context, Poll, Waker};
     use narf_capabilities::{Cap, Grant};
-    use narf_lib::sync::IrqSafeSpinLock;
+    use narf_lib::sync::SharedRegistryLock;
 
     struct State {
-        waker: IrqSafeSpinLock<Option<Waker>>,
+        waker: SharedRegistryLock<Option<Waker>>,
         next: AtomicUsize,
         order: [AtomicUsize; 3],
     }
@@ -7006,7 +7074,7 @@ fn smoke_scheduler_mid_round_wake_is_visible_to_policy() -> TestResult {
             return TestResult::Fail("could not install class policy");
         }
         let state = Arc::new(State {
-            waker: IrqSafeSpinLock::new(None),
+            waker: SharedRegistryLock::new(None),
             next: AtomicUsize::new(0),
             order: [const { AtomicUsize::new(0) }; 3],
         });
@@ -7472,9 +7540,7 @@ fn smoke_scheduler_local_preempt_wake_keeps_indexed_owner() -> TestResult {
     crate::bump_vfloor(cpu, crate::SchedClass::Default, floor);
     crate::wake_preempt_task(crate::make_waker(cell.clone()), task.raw());
     let hint = crate::take_urgent_wake_cell(cpu);
-    let exact = hint
-        .as_ref()
-        .is_some_and(|hint| alloc::sync::Arc::ptr_eq(hint, &cell));
+    let exact = hint.as_ref().is_some_and(|hint| hint.ptr_eq(&cell));
     let indexed =
         location != crate::NOT_PARKED && cell.parked_location.load(Ordering::Acquire) == location;
     let claim = hint
@@ -7520,22 +7586,21 @@ kernel_test_in!(
 );
 
 fn smoke_scheduler_urgent_scalar_replaces_exact_hint() -> TestResult {
-    use alloc::sync::Arc;
     crate::__reset_queues_for_test();
     let cpu = narf_lib::percpu::current_cpu();
     let cell = crate::new_wake_cell(crate::TaskId(71001), cpu as u32, true);
-    crate::hint_urgent_next_on(cpu as u32, cell.task, Arc::as_ptr(&cell));
+    crate::hint_urgent_next_on(cpu as u32, cell.task, cell.as_ptr());
     crate::hint_urgent_next(cell.task);
     let same = crate::take_urgent_wake_cell(cpu);
-    let same_preserved = same.as_ref().is_some_and(|hint| Arc::ptr_eq(hint, &cell));
+    let same_preserved = same.as_ref().is_some_and(|hint| hint.ptr_eq(&cell));
     drop(same);
-    crate::hint_urgent_next_on(cpu as u32, cell.task, Arc::as_ptr(&cell));
+    crate::hint_urgent_next_on(cpu as u32, cell.task, cell.as_ptr());
     crate::hint_urgent_next(71002);
     let stale = crate::take_urgent_wake_cell(cpu);
     let stale_was_some = stale.is_some();
     let latest = crate::take_urgent_next(cpu as u32);
     drop(stale);
-    let retained = Arc::strong_count(&cell);
+    let retained = cell.strong_count();
     crate::__reset_queues_for_test();
     if !same_preserved || stale_was_some || latest != 71002 || retained != 1 {
         TestResult::Fail("id-only publication retained another task's exact wake handle")
@@ -7598,11 +7663,11 @@ fn smoke_scheduler_preempt_self_wake_keeps_existing_hint() -> TestResult {
         if let Some(cell) = crate::scheduler_wake_cell(cx.waker()) {
             cell.direct_eligible.store(true, Ordering::Release);
         }
-        crate::hint_urgent_next_on(cpu as u32, target.task, Arc::as_ptr(&target));
+        crate::hint_urgent_next_on(cpu as u32, target.task, target.as_ptr());
         crate::wake_preempt_task(cx.waker().clone(), id);
         let hint = crate::take_urgent_wake_cell(cpu);
         observed.store(
-            id != 0 && hint.as_ref().is_some_and(|hint| Arc::ptr_eq(hint, &target)),
+            id != 0 && hint.as_ref().is_some_and(|hint| hint.ptr_eq(&target)),
             Ordering::Release,
         );
         Poll::Ready(())
@@ -7745,14 +7810,14 @@ fn urgent_class_buddy_order(low: crate::TaskSpec, high: crate::TaskSpec) -> bool
     use alloc::sync::Arc;
     use alloc::vec::Vec;
     use narf_capabilities::{Cap, Grant};
-    use narf_lib::sync::IrqSafeSpinLock;
+    use narf_lib::sync::SharedRegistryLock;
     crate::__reset_queues_for_test();
     let cap: Cap<crate::SchedPolicy, Grant> =
         Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if crate::install_scheduler(&cap, crate::ClassScheduler).is_err() {
         return false;
     }
-    let order = Arc::new(IrqSafeSpinLock::new(Vec::new()));
+    let order = Arc::new(SharedRegistryLock::new(Vec::new()));
     let low_order = order.clone();
     let low = crate::spawn_with_spec(
         async move {
@@ -7819,7 +7884,7 @@ fn smoke_scheduler_pending_local_wake_precedes_idle() -> TestResult {
     }
     let cpu = crate::CpuId(narf_lib::percpu::current_cpu() as u32);
     crate::policy::notify_cpu_state(cpu, crate::CpuState::Idle, None);
-    let stored = Arc::new(narf_lib::sync::IrqSafeSpinLock::new(None::<Waker>));
+    let stored = Arc::new(narf_lib::sync::SharedRegistryLock::new(None::<Waker>));
     let waiter = stored.clone();
     crate::spawn(core::future::poll_fn(move |cx| {
         if WOKEN.load(Ordering::Acquire) {
@@ -8000,7 +8065,7 @@ fn smoke_scheduler_stale_wake_cannot_claim_reused_parked_slot() -> TestResult {
         let token = cell.parked_location.load(Ordering::Acquire);
         (cell, token)
     };
-    let retired_cell = alloc::sync::Arc::downgrade(&old_cell);
+    let retired_cell = old_cell.downgrade();
     {
         // Force deferred activation, as on a remote/contended wake.
         let _ready = crate::READY[cpu].lock();
@@ -8991,14 +9056,12 @@ kernel_test_in!(
 );
 
 fn smoke_scheduler_waker_identity_survives_clone() -> TestResult {
-    use alloc::sync::Arc;
-
     let cell = crate::new_wake_cell(crate::TaskId::NONE, 0, false);
     let original = crate::make_waker(cell.clone());
     let cloned = original.clone();
     let second = crate::make_waker(cell.clone());
     for waker in [&original, &cloned, &second] {
-        if !crate::scheduler_wake_cell(waker).is_some_and(|owner| Arc::ptr_eq(&owner, &cell)) {
+        if !crate::scheduler_wake_cell(waker).is_some_and(|owner| owner.ptr_eq(&cell)) {
             return TestResult::Fail("scheduler waker lost its vtable identity");
         }
     }
@@ -9714,8 +9777,8 @@ kernel_test_in!("scheduler/mm-exit", smoke_scheduler_exit_mm_releases_once);
 
 // ── block_on bridge: a cross-CPU wake kicks the halted bridge ──────
 
-static BRIDGE_WAKER: narf_lib::sync::IrqSafeSpinLock<Option<core::task::Waker>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static BRIDGE_WAKER: narf_lib::sync::SharedRegistryLock<Option<core::task::Waker>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 static BRIDGE_DONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static BRIDGE_WOKE_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Whether the waker saw the bridge's CPU published as halted before waking.

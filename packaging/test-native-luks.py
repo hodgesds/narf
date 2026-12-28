@@ -119,7 +119,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kernel", required=True, type=pathlib.Path)
     parser.add_argument("--initramfs", required=True, type=pathlib.Path)
-    parser.add_argument("--case", choices=("all", "write"), default="all")
+    parser.add_argument("--case", choices=("all", "write", "ext4"), default="all")
+    parser.add_argument("--block-transport", choices=("virtio", "nvme"), default="virtio")
+    parser.add_argument("--amd-iommu", action="store_true",
+                        help="exercise the default translated DMA mode with AMD-Vi")
     firmware = os.environ.get("OVMF_CODE") or next((p for p in (
         "/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/share/OVMF/OVMF_CODE.fd",
         "/usr/share/edk2/x64/OVMF_CODE.fd", "/usr/share/edk2/OvmfX64/OVMF_CODE.fd")
@@ -129,9 +132,16 @@ def main():
     kernel, archive = args.kernel.resolve(), args.initramfs.resolve()
     if not args.ovmf or not pathlib.Path(args.ovmf).is_file():
         parser.error("set OVMF_CODE or --ovmf to a raw OVMF CODE file")
-    report_dir = ROOT / "target/native-luks-tests"
+    report_name = "native-luks-tests"
+    if args.block_transport != "virtio" or args.amd_iommu:
+        report_name += f"-{args.block_transport}" + ("-amd-iommu" if args.amd_iommu else "")
+    report_dir = ROOT / "target" / report_name
     report_dir.mkdir(parents=True, exist_ok=True)
-    report = {"selection": args.case, "cases": []}
+    report = {"selection": args.case, "block_transport": args.block_transport,
+              "amd_iommu": args.amd_iommu,
+              "kernel_sha256": hashlib.sha256(kernel.read_bytes()).hexdigest(),
+              "initramfs_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+              "cases": []}
     (report_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     with tempfile.TemporaryDirectory(prefix="narf-luks-") as temporary:
         work = pathlib.Path(temporary)
@@ -164,9 +174,12 @@ def main():
             (report_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
             qemu = ["qemu-system-x86_64", "-machine", "q35", "-cpu", "max", "-smp", "2", "-m", "4096M",
                     "-drive", f"if=pflash,format=raw,readonly=on,file={args.ovmf}",
+                    *(["-device", "amd-iommu,dma-remap=on"] if args.amd_iommu else []),
                     "-drive", f"if=virtio,format=raw,readonly=on,file=fat:{work / 'esp'}",
                     "-drive", f"if=none,id=luks-root,format=raw,snapshot=on,file={disk}",
-                    "-device", "virtio-blk-pci,drive=luks-root,disable-legacy=on,disable-modern=off",
+                    "-device", ("nvme,drive=luks-root,serial=NARF-LUKS-TEST"
+                                if args.block_transport == "nvme" else
+                                "virtio-blk-pci,drive=luks-root,disable-legacy=on,disable-modern=off"),
                     "-serial", "stdio", "-display", "none", "-monitor", "none", "-no-reboot", "-nic", "none"]
             if interaction == "write" and overlay is None:
                 overlay = work / f"{name}.qcow2"
@@ -203,6 +216,10 @@ def main():
 
             try:
                 expect(b"passphrase (serial; no echo):")
+                if args.amd_iommu and b"initialised in PerDomain mode" not in received:
+                    raise RuntimeError("AMD-Vi fixture did not enable translated DMA")
+                if args.block_transport == "nvme" and b"nvme0n1 nsid 1" not in received:
+                    raise RuntimeError("NVMe fixture did not register its namespace")
                 if interaction == "cancel":
                     send(b"\x03")
                     expect(b"encrypted root required; refusing initramfs fallback")
@@ -261,13 +278,14 @@ def main():
                 print(f"native LUKS {name}: passed", flush=True)
             return overlay, case
 
-        def decrypt_overlay(version, overlay, stem):
+        def decrypt_overlay(version, overlay, stem, plaintext_source=None):
             changed = work / f"{stem}.img"
             run("qemu-img", "convert", "-O", "raw", overlay, changed)
             decrypted = work / f"{stem}.btrfs"
             with changed.open("rb") as source, decrypted.open("wb") as output:
                 source.seek(1024**2 + disks[version]["offset"])
-                for sector in range(plain_btrfs.stat().st_size // 512):
+                plaintext_source = plaintext_source or plain_btrfs
+                for sector in range(plaintext_source.stat().st_size // 512):
                     block = source.read(512)
                     decryptor = Cipher(algorithms.AES(disks[version]["key"]), modes.XTS(sector.to_bytes(16, "little"))).decryptor()
                     output.write(decryptor.update(block) + decryptor.finalize())
@@ -334,6 +352,31 @@ def main():
             boot_session("luks2-retry", "luks2", "retry")
             boot_session("luks2-cancel", "luks2", "cancel")
             boot_session("luks1-timeout", "luks1", "timeout")
+        if args.case in ("all", "ext4"):
+            plain_ext4 = work / "plain.ext4"
+            with plain_ext4.open("wb") as output:
+                output.truncate(64 * 1024**2)
+            run("mke2fs", "-q", "-t", "ext4", "-b", "4096", "-d", tree, plain_ext4)
+            disks["luks1-ext4-rw"] = make_disk(work, "luks1", plain_ext4)
+            run("cargo", "narf", "build", "efi-image", "--prebuilt", kernel, "--initramfs", archive,
+                "--cmdline", command.replace("narf.disks=root-ro", "narf.disks=root-rw"),
+                "--output", efi, cwd=ROOT)
+            overlay, write_case = boot_session(
+                "luks1-ext4-write", "luks1-ext4-rw", "write", defer_pass=True)
+            _, replay_case = boot_session(
+                "luks1-ext4-replay", "luks1-ext4-rw", "replay", overlay=overlay,
+                defer_pass=True)
+            decrypted = decrypt_overlay("luks1-ext4-rw", overlay, "ext4-replayed", plain_ext4)
+            proof = subprocess.check_output(["debugfs", "-R", "cat /luks-rw-proof", str(decrypted)])
+            if proof != b"NARF-LUKS-PERSISTED\n":
+                raise RuntimeError("encrypted ext4 write did not survive host decryption")
+            run("e2fsck", "-f", "-n", decrypted)
+            for case in (write_case, replay_case):
+                case["passed"] = True
+                print(f"native LUKS {case['name']}: passed", flush=True)
+            (report_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+        if args.case == "ext4":
+            return
         plain_btrfs = work / "plain.btrfs"
         with plain_btrfs.open("wb") as output:
             output.truncate(128 * 1024**2)

@@ -21,6 +21,7 @@ use narf_console::vt::{select_ops, VtAnswer, VtEvent, VtSelectOps};
 use narf_console::VtText;
 use narf_lib::readiness::WaitQueue;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 /// `CAP_SYS_ADMIN`.
 const CAP_SYS_ADMIN: u32 = 21;
@@ -40,7 +41,7 @@ pub(crate) static LETTERS: IrqSafeSpinLock<[u32; 4]> =
     IrqSafeSpinLock::new([0, 0x03ff_e000, 0x87ff_fffe, 0x07ff_fffe]);
 
 /// `vc_sel.buffer`: what was selected last.
-pub(crate) static SELECTED: IrqSafeSpinLock<Option<Vec<u8>>> = IrqSafeSpinLock::new(None);
+pub(crate) static SELECTED: IrqSafeSpinLock<Option<TcbVec<u8>>> = IrqSafeSpinLock::new(None);
 
 /// `sel_loadlut`: the table at `arg`.
 pub(crate) fn load_letters(arg: usize) -> Result<(), FsError> {
@@ -102,7 +103,7 @@ pub(crate) fn select(port: &TtyPort, mode: u16, ends: [(u16, u16); 2]) -> Result
         .ok_or(FsError::InvalidData)?;
     (ops.select)(vt, cells.clone());
     narf_console::vt::refresh(vt);
-    *SELECTED.lock() = Some(screen.store(cells));
+    *SELECTED.lock() = Some(screen.store(cells).into_iter().collect());
     Ok(())
 }
 

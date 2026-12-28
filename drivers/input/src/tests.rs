@@ -16238,6 +16238,8 @@ fn smoke_i8042_pm_resume_drops_partial_mouse_packet() -> TestResult {
     if crate::i8042_mouse::take_rel_delta() != (0, 0) {
         return TestResult::Fail("resume must zero the stale relative deltas");
     }
+    // The events of the first packet are not looked at.
+    __reset_global_ring_for_test();
     crate::i8042_mouse::feed_byte_for_test(0x09);
     crate::i8042_mouse::feed_byte_for_test(5);
     crate::i8042_mouse::feed_byte_for_test(3);

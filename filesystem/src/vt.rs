@@ -29,7 +29,7 @@
 //! left in the pixels.
 //! Linux ref: `drivers/tty/vt/vt_ioctl.c`, `include/uapi/linux/vt.h`.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use crate::tcb_map::{TcbMap, TcbSet};
 use alloc::string::String;
 use core::future::Future;
 use core::pin::Pin;
@@ -37,6 +37,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll};
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 #[path = "vt_keys.rs"]
 mod keys;
@@ -87,29 +88,29 @@ struct State {
     last: u32,
     /// The VTs that have a console (`vc_cons_allocated`): opened, or switched
     /// to, at least once.
-    allocated: BTreeSet<u32>,
+    allocated: TcbSet<u32>,
     /// Per-VT switch modes set via `VT_SETMODE`.
-    modes: BTreeMap<u32, VtMode>,
-    controllers: BTreeMap<u32, u64>,
+    modes: TcbMap<u32, VtMode>,
+    controllers: TcbMap<u32, u64>,
     /// The VTs in [`KD_GRAPHICS`] (`vc->vc_mode`), set via `KDSETMODE`.
-    graphics: BTreeSet<u32>,
+    graphics: TcbSet<u32>,
     /// A process-controlled active VT must acknowledge before it changes.
     pending: Option<u32>,
     /// Per-VT owner `(uid, gid)`. logind `chown`s a session's VT to the session
     /// user (and back to root on restore); the default is `root:tty` = `(0, 5)`,
     /// matching devtmpfs' `/dev/ttyN`.
-    owners: BTreeMap<u32, (u32, u32)>,
+    owners: TcbMap<u32, (u32, u32)>,
 }
 
 static STATE: IrqSafeSpinLock<State> = IrqSafeSpinLock::new(State {
     active: 1,
     last: 1,
-    allocated: BTreeSet::new(),
-    modes: BTreeMap::new(),
-    controllers: BTreeMap::new(),
-    graphics: BTreeSet::new(),
+    allocated: TcbSet::new(),
+    modes: TcbMap::new(),
+    controllers: TcbMap::new(),
+    graphics: TcbSet::new(),
     pending: None,
-    owners: BTreeMap::new(),
+    owners: TcbMap::new(),
 });
 
 static CURRENT_CONTROLLER: AtomicUsize = AtomicUsize::new(0);
@@ -360,8 +361,8 @@ const VT_MAX_EVENT: u32 = 0x0F;
 type VtEvent = [u32; 3];
 
 /// `vt_events`: who waits for which events, and what came, by the id of the wait.
-static EVENT_WAITS: IrqSafeSpinLock<BTreeMap<u64, (u32, Option<VtEvent>)>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static EVENT_WAITS: IrqSafeSpinLock<TcbMap<u64, (u32, Option<VtEvent>)>> =
+    IrqSafeSpinLock::new(TcbMap::new());
 static EVENT_POSTED: Readiness = Readiness::new(0);
 
 /// `vt_event_post`. A wait that has not ended yet has the last event that it is
@@ -776,15 +777,15 @@ struct Kbd {
     /// `ledioctl`: the last `KDSETLED`.
     led_ioctl: u8,
     /// The key maps that `KDSKBENT` made (`K_ALLOCATED`), which start out empty.
-    maps: BTreeSet<u8>,
+    maps: TcbSet<u8>,
     /// Built-in maps a `KDSKBENT(0, K_NOSUCHMAP)` deallocated.
-    removed: BTreeSet<u8>,
+    removed: TcbSet<u8>,
     /// The entries that `KDSKBENT` set.
-    entries: BTreeMap<(u8, u8), u16>,
+    entries: TcbMap<(u8, u8), u16>,
     /// The strings of `func_table[]` that `KDSKBSENT` set.
-    funcs: BTreeMap<u8, alloc::vec::Vec<u8>>,
+    funcs: TcbMap<u8, TcbVec<u8>>,
     /// `accent_table[]`, once `KDSKBDIACR[UC]` has replaced it.
-    accents: Option<alloc::vec::Vec<DiacrUc>>,
+    accents: Option<TcbVec<DiacrUc>>,
     keys: keys::Keys,
 }
 
@@ -793,10 +794,10 @@ impl Kbd {
         Self {
             vts: [VtKbd::BOOT; MAX_VT as usize + 1],
             led_ioctl: 0,
-            maps: BTreeSet::new(),
-            removed: BTreeSet::new(),
-            entries: BTreeMap::new(),
-            funcs: BTreeMap::new(),
+            maps: TcbSet::new(),
+            removed: TcbSet::new(),
+            entries: TcbMap::new(),
+            funcs: TcbMap::new(),
             accents: None,
             keys: keys::Keys::new(),
         }
@@ -1109,13 +1110,13 @@ pub fn get_func(func: u8) -> alloc::vec::Vec<u8> {
 
 /// `KDSKBSENT`: store `s` (already `strndup_user`'d, no NUL).
 pub fn set_func(func: u8, s: alloc::vec::Vec<u8>) {
-    KBD.lock().funcs.insert(func, s);
+    KBD.lock().funcs.insert(func, s.into_iter().collect());
 }
 
 /// `KDGKBDIACRUC`.
 pub fn accents() -> alloc::vec::Vec<DiacrUc> {
     match &KBD.lock().accents {
-        Some(table) => table.clone(),
+        Some(table) => table.iter().copied().collect(),
         None => keys::default_accents().collect(),
     }
 }
@@ -1123,5 +1124,5 @@ pub fn accents() -> alloc::vec::Vec<DiacrUc> {
 /// `KDSKBDIACR[UC]`: replace the accent table (`ct < MAX_DIACR` checked by
 /// the caller).
 pub fn set_accents(table: alloc::vec::Vec<DiacrUc>) {
-    KBD.lock().accents = Some(table);
+    KBD.lock().accents = Some(table.into_iter().collect());
 }

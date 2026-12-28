@@ -81,6 +81,13 @@ impl EventFd {
 }
 
 impl FileOps for EventFd {
+    /// Explicit FRAME declaration: syscall-object state is shared FRAME core. Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
+
     /// Lets `eventfd_ctx_fdget` callers tell an eventfd from any other file.
     fn as_any(&self) -> Option<&dyn core::any::Any> {
         Some(self)
@@ -803,8 +810,9 @@ impl FileOps for TimerFd {
         true
     }
 
-    fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
-        Some(&self.readiness)
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        f(&self.readiness);
+        true
     }
 
     /// The armed deadline in CLOCK_MONOTONIC, for waiters that clamp a park to
@@ -828,6 +836,12 @@ impl FileOps for TimerFd {
 
     /// `timerfd_ioctl` (CONFIG_CHECKPOINT_RESTORE): TFD_IOC_SET_TICKS gives a
     /// restored fd the expirations that were pending when it was saved.
+    /// Explicit FRAME declaration: syscall-object state is shared FRAME core (timer wheel, poll/epoll). Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -989,6 +1003,13 @@ impl SignalFd {
 }
 
 impl FileOps for SignalFd {
+    /// Explicit FRAME declaration: syscall-object state is shared FRAME core. Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
+
     /// Linux `signalfd4` uses `anon_inode_getfile_fmode("[signalfd]")`: every such file shares the ONE `anon_inodefs` inode
     /// (`fs/anon_inodes.c::anon_inode_inode`), so all of them report the
     /// same `(st_dev, st_ino)`.
@@ -1082,8 +1103,9 @@ impl FileOps for SignalFd {
         let _ = writeln!(out, "sigmask:\t{:016x}", self.mask.load(Ordering::Acquire));
     }
 
-    fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
-        Some(&self.readiness)
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        f(&self.readiness);
+        true
     }
 
     /// Publish the waiter before reconciling the cell to the live pending level.

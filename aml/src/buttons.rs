@@ -163,7 +163,10 @@ fn fan_out(ev: ButtonEvent) {
 /// Cached AML path of the first `PNP0C0D` lid device found. `None`
 /// until [`init`] runs and discovers one; remains `None` on platforms
 /// without a lid (desktops, tablets without a clamshell).
-static LID_PATH: IrqSafeSpinLock<Option<String>> = IrqSafeSpinLock::new(None);
+/// Arena-backed: cached at init, read on notify from the SCI
+/// drain / EC path in other domains.
+static LID_PATH: IrqSafeSpinLock<Option<narf_lib::tcb_arena::TcbString>> =
+    IrqSafeSpinLock::new(None);
 
 /// Last observed lid state. `None` = no lid device or `_LID` not yet
 /// evaluated. `Some(true)` = open; `Some(false)` = closed.
@@ -190,7 +193,7 @@ pub fn refresh_lid_state() {
     let path = {
         let g = LID_PATH.lock();
         match g.as_ref() {
-            Some(p) => p.clone(),
+            Some(p) => String::from(p.as_str()),
             None => return,
         }
     };
@@ -348,7 +351,7 @@ pub fn init() -> ButtonsInit {
         // Cache the first lid device's path + seed _LID.
         let mut g = LID_PATH.lock();
         if g.is_none() {
-            *g = Some(path.clone());
+            *g = Some(narf_lib::tcb_arena::TcbString::copy_from_str(&path));
         }
         out.lids += 1;
     }

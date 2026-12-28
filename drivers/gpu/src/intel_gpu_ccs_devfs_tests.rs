@@ -142,9 +142,12 @@ impl crate::intel_gpu_user::UserBackend for Backend {
     }
     fn submit<'a>(
         &'a self,
-        _: Arc<crate::intel_gpu_user::UserContext>,
+        _: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_user::UserContext>,
         _: crate::intel_gpu_user::UserBatch,
-    ) -> narf_filesystem::FsFuture<'a, Arc<crate::intel_gpu_fence::CompletionFence>> {
+    ) -> narf_filesystem::FsFuture<
+        'a,
+        narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>,
+    > {
         alloc::boxed::Box::pin(async { panic!("sysfs queued GPU work") })
     }
 }

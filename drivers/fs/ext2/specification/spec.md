@@ -33,6 +33,11 @@ NARF.
 
 ## 3. Public interface
 
+The per-volume capability-bound scratch pool uses `narf_io::alloc_staging`:
+these are CPU transfer pages, mapped by the hardware block driver for its
+requester at submission. Software block devices (including LUKS) copy through
+the CPU view and do not require an IOMMU domain of their own.
+
 `register_fstypes()` installs `ext2`, `ext3`, `ext4` in the shared named-mount
 registry without constructing a volume. Both mount syscall APIs invoke the
 registered constructor with a block source and options, then attach its returned

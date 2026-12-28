@@ -29,7 +29,6 @@
 
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -170,7 +169,7 @@ struct ChannelInner {
     requests: u32,
     request: Option<Request>,
     /// Events, without the zeros that end them.
-    queue: VecDeque<Vec<u8>>,
+    queue: narf_lib::tcb_arena::TcbDeque<narf_lib::tcb_arena::TcbVec<u8>>,
 }
 
 /// The file's read side, which the device holds on to as well.
@@ -198,7 +197,7 @@ impl Channel {
                 running: false,
                 requests: 0,
                 request: None,
-                queue: VecDeque::with_capacity(QUEUE_LEN),
+                queue: narf_lib::tcb_arena::TcbDeque::new(),
             }),
             readiness: Readiness::new(POLL_OUT | POLL_WRNORM),
             report: Mutex::new(()),
@@ -210,7 +209,7 @@ impl Channel {
         if inner.queue.len() >= QUEUE_LEN {
             return;
         }
-        inner.queue.push_back(event);
+        inner.queue.push_back(event.into_iter().collect());
         self.readiness
             .set_event(POLL_IN | POLL_RDNORM, 0, POLL_IN | POLL_RDNORM);
     }
@@ -442,7 +441,7 @@ struct Device {
     hid: Option<Arc<HidDevice>>,
     /// Whether its input reports start with an id, and the ids it has.
     numbered: bool,
-    input_reports: Vec<u8>,
+    input_reports: narf_lib::tcb_arena::TcbVec<u8>,
 }
 
 impl Device {
@@ -571,7 +570,7 @@ impl UhidFile {
             None => Device {
                 hid: None,
                 numbered: false,
-                input_reports: Vec::new(),
+                input_reports: narf_lib::tcb_arena::TcbVec::new(),
             },
         };
         *self.device.lock() = Some(Arc::new(device));
@@ -716,8 +715,9 @@ impl FileOps for UhidFile {
         self.channel.readiness.mask()
     }
 
-    fn readiness(&self) -> Option<&Readiness> {
-        Some(&self.channel.readiness)
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        f(&self.channel.readiness);
+        true
     }
 
     fn stat(&self) -> Stat {

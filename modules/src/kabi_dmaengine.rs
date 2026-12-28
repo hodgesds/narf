@@ -32,7 +32,6 @@
 
 use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use narf_drivers_dma::{
@@ -120,7 +119,8 @@ struct Entry {
     provider: Arc<ModDma>,
 }
 
-static ENTRIES: IrqSafeSpinLock<Vec<Entry>> = IrqSafeSpinLock::new(Vec::new());
+static ENTRIES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Entry>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 
 /// Register `owner`'s memcpy device `name` of `channels` channels for
@@ -207,7 +207,7 @@ pub fn unregister(owner: u64, handle: u64) -> i32 {
 }
 
 fn retire_where(pred: impl Fn(&Entry) -> bool) {
-    let gone: Vec<Entry> = {
+    let gone: narf_lib::tcb_arena::TcbVec<Entry> = {
         let mut all = ENTRIES.lock();
         let (gone, rest) = core::mem::take(&mut *all)
             .into_iter()

@@ -234,14 +234,12 @@ pub(crate) fn merge_extent(vmas: &[MirrorVma], start: u64, end: u64) -> (u64, u6
 /// `vm_bind_ioctl_ops_parse` refuses that with -EBUSY unless the op is itself
 /// a mirror MAP (`XE_VMA_OPS_FLAG_ALLOW_SVM_UNMAP`), which passes `None`.
 pub(crate) fn carve(
-    vmas: &mut Vec<MirrorVma>,
+    vmas: &mut narf_lib::tcb_arena::TcbVec<MirrorVma>,
     start: u64,
     end: u64,
     busy: Option<&dyn Fn(u64, u64) -> bool>,
 ) -> Result<(), FsError> {
-    let mut kept = Vec::new();
-    kept.try_reserve(vmas.len() + 1)
-        .map_err(|_| FsError::OutOfMemory)?;
+    let mut kept = narf_lib::tcb_arena::TcbVec::new();
     for vma in vmas.iter() {
         if !vma.overlaps(start, end) {
             kept.push(*vma);
@@ -346,7 +344,7 @@ impl MmuIntervalNotifierOps for RangeEvents {
 /// object of user pins and the interval sequence they were collected under.
 #[derive(Debug)]
 struct Pages {
-    object: Arc<GemObject>,
+    object: narf_lib::tcb_arena::TcbArc<GemObject>,
     seq: u64,
 }
 
@@ -439,7 +437,7 @@ impl Range {
                 continue;
             }
             self.pages = Some(Pages {
-                object: GemObject::from_user_pins(pins, vm.identity)?,
+                object: GemObject::from_user_pins(pins.into(), vm.identity)?,
                 seq,
             });
             return Ok(());
@@ -471,10 +469,10 @@ pub(crate) struct Svm {
     discrete: bool,
     /// The CPU-address-mirror VMAs, sorted and disjoint from the VM's
     /// mappings. Published with them, with the VM's `state` held.
-    vmas: IrqSafeSpinLock<Vec<MirrorVma>>,
+    vmas: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<MirrorVma>>,
     /// Changed only with the VM's `state` held; the lock is held only to move
     /// the list in or out, never across a pin or a notifier insert or drop.
-    ranges: IrqSafeSpinLock<Vec<Range>>,
+    ranges: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Range>>,
 }
 
 impl Svm {
@@ -488,18 +486,18 @@ impl Svm {
             space,
             remote: remote.filter(|mm| mm.identity() == space),
             discrete,
-            vmas: IrqSafeSpinLock::new(Vec::new()),
-            ranges: IrqSafeSpinLock::new(Vec::new()),
+            vmas: IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new()),
+            ranges: IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new()),
         }
     }
 
     /// The published mirror VMAs, with the VM state held.
-    pub(crate) fn vmas(&self, _held: &State) -> Vec<MirrorVma> {
+    pub(crate) fn vmas(&self, _held: &State) -> narf_lib::tcb_arena::TcbVec<MirrorVma> {
         self.vmas.lock().clone()
     }
 
     /// Publish a prepared mirror-VMA set, with the VM state held.
-    pub(crate) fn set_vmas(&self, _held: &State, vmas: Vec<MirrorVma>) {
+    pub(crate) fn set_vmas(&self, _held: &State, vmas: narf_lib::tcb_arena::TcbVec<MirrorVma>) {
         *self.vmas.lock() = vmas;
     }
 
@@ -515,7 +513,7 @@ impl Svm {
     /// Work on the range list unlocked: the caller holds the VM state, the
     /// only context that changes it. Garbage is collected first
     /// (`xe_svm_garbage_collector`: "Always process UNMAPs first").
-    fn with<T>(&self, work: impl FnOnce(&mut Vec<Range>) -> T) -> T {
+    fn with<T>(&self, work: impl FnOnce(&mut narf_lib::tcb_arena::TcbVec<Range>) -> T) -> T {
         let mut ranges = core::mem::take(&mut *self.ranges.lock());
         let mut unmapped = Vec::new();
         ranges.retain(|range| {
@@ -560,7 +558,7 @@ impl Svm {
         if (vma.start, vma.end) == (start, end) && default {
             return;
         }
-        if carve(&mut vmas, start, end, None).is_err() || vmas.try_reserve(1).is_err() {
+        if carve(&mut vmas, start, end, None).is_err() {
             return;
         }
         vmas.push(MirrorVma::new(
@@ -715,7 +713,7 @@ impl Svm {
 
 /// `__xe_svm_handle_pagefault` with the range list in hand.
 fn fault_locked(
-    ranges: &mut Vec<Range>,
+    ranges: &mut narf_lib::tcb_arena::TcbVec<Range>,
     vm: &Vm,
     state: &State,
     vma: &MirrorVma,

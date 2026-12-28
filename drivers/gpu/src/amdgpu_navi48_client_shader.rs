@@ -5,7 +5,7 @@
 //! Opt-in client-address-space compute proof. Hardware completion alone is
 //! insufficient: two independent roots map the same VA to different BOs.
 //! Retained storage survives cancellation, timeout and reset uncertainty.
-use super::{Arc, OWNER, READ_GENERATION, SHADER_PROOF, SUBMITTER};
+use super::{OWNER, READ_GENERATION, SHADER_PROOF, SUBMITTER};
 use crate::amdgpu_cs::{Ib, Submission, Submitter};
 use crate::amdgpu_gfx12_shader as shader;
 use crate::amdgpu_navi48_interrupts::{NativeObserver, Observer, Source};
@@ -13,7 +13,7 @@ use crate::{amdgpu_ctx, amdgpu_gem as gem, amdgpu_uapi as uapi, amdgpu_vm as vm}
 use alloc::{vec, vec::Vec};
 use core::sync::atomic::Ordering;
 use narf_filesystem::FsError;
-use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
+use narf_lib::{mutex::SharedMutex, sync::SharedRegistryLock};
 
 const VA: u64 = 0x20_0000;
 const BYTES: u64 = 8192;
@@ -33,10 +33,10 @@ struct Client {
     _gem: gem::GemState,
     _contexts: amdgpu_ctx::CtxState,
     vm: vm::VmState,
-    object: Arc<gem::GemObject>,
-    placement: Arc<gem::GemPlacement>,
+    object: narf_lib::tcb_arena::TcbArc<gem::GemObject>,
+    placement: narf_lib::tcb_arena::TcbArc<gem::GemPlacement>,
     context: u32,
-    health: Arc<amdgpu_ctx::Health>,
+    health: narf_lib::tcb_arena::TcbArc<amdgpu_ctx::Health>,
 }
 struct Owned {
     clients: [Client; 2],
@@ -44,8 +44,9 @@ struct Owned {
 // Never hold an IRQ-safe lock across an await. This async mutex retains
 // uncertain storage; a successor generation may replace it only after the
 // native full-reset/restart path has registered the replacement submitter.
-static RETAINED: Mutex<Option<Owned>> = Mutex::new(None);
-static RESULT: IrqSafeSpinLock<Option<(u64, Result<Proof, FsError>)>> = IrqSafeSpinLock::new(None);
+static RETAINED: SharedMutex<Option<Owned>> = SharedMutex::new(None);
+static RESULT: SharedRegistryLock<Option<(u64, Result<Proof, FsError>)>> =
+    SharedRegistryLock::new(None);
 pub(super) fn result(generation: u64) -> Option<Result<Proof, FsError>> {
     RESULT
         .lock()
@@ -88,7 +89,7 @@ fn prepare(card: u32, gate: &gem::PlacementGuard) -> Result<Owned, FsError> {
         || a.vm.pasid().is_none()
         || b.vm.pasid().is_none()
         || a.vm.pasid() == b.vm.pasid()
-        || Arc::ptr_eq(&a.object, &b.object)
+        || narf_lib::tcb_arena::TcbArc::ptr_eq(&a.object, &b.object)
     {
         return Err(FsError::InvalidData);
     }

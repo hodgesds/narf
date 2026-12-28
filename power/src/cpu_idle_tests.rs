@@ -12,15 +12,15 @@ fn state(space: u8, width: u8, offset: u8, address: u64, kind: u64, latency: u64
     let mut gas = vec![0x82, 12, 0, space, width, offset, 0];
     gas.extend_from_slice(&address.to_le_bytes());
     gas.extend_from_slice(&[0x79, 0]);
-    Value::Package(vec![
-        Value::Buffer(gas),
+    Value::Package(narf_aml::shared_vec_of([
+        Value::Buffer(narf_aml::shared_bytes(&gas)),
         Value::Integer(kind),
         Value::Integer(latency),
         Value::Integer(0),
-    ])
+    ]))
 }
 fn package(states: alloc::vec::Vec<Value>) -> Value {
-    let mut all = vec![Value::Integer(states.len() as u64)];
+    let mut all = narf_aml::shared_vec_of([Value::Integer(states.len() as u64)]);
     all.extend(states);
     Value::Package(all)
 }
@@ -62,9 +62,14 @@ kernel_test_in!("power/idle", cst_preserves_firmware_encodings);
 fn cst_rejects_malformed_tables() -> TestResult {
     let malformed = [
         Value::Integer(0),
-        Value::Package(vec![]),
-        Value::Package(vec![Value::Integer(2), state(1, 8, 0, 0x414, 2, 18)]),
-        package(vec![Value::Package(vec![Value::Integer(0)])]),
+        Value::Package(narf_aml::shared_vec_of([])),
+        Value::Package(narf_aml::shared_vec_of([
+            Value::Integer(2),
+            state(1, 8, 0, 0x414, 2, 18),
+        ])),
+        package(vec![Value::Package(narf_aml::shared_vec_of([
+            Value::Integer(0),
+        ]))]),
         package(vec![state(1, 8, 0, 0x414, 2, u64::MAX)]),
     ];
     if malformed.iter().any(|value| decode_cst(value).is_some()) {
@@ -91,7 +96,7 @@ fn cst_rejects_malformed_tables() -> TestResult {
     };
     for len in 0..gas.len() {
         let mut truncated = fields.clone();
-        truncated[0] = Value::Buffer(gas[..len].to_vec());
+        truncated[0] = Value::Buffer(narf_aml::shared_bytes(&gas[..len]));
         if decode_cst(&package(vec![Value::Package(truncated)]))
             .is_some_and(|states| !states.is_empty())
         {

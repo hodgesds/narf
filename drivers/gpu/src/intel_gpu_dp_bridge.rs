@@ -55,7 +55,7 @@ use narf_drivers_usbpd::dp_gpu_bridge::{
     self, ConnectorId, DpAltModeGpuBridge, DpBridgeError, DpLinkConfig, Fwnode,
 };
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::dp_edid::read_panel_edid;
 use crate::intel_gpu;
@@ -82,8 +82,8 @@ struct BridgeSession {
     pipe: Option<Pipe>,
     publication_serial: u64,
 }
-static SESSIONS: narf_lib::mutex::Mutex<[Option<BridgeSession>; 9]> =
-    narf_lib::mutex::Mutex::new([None; 9]);
+static SESSIONS: narf_lib::mutex::SharedMutex<[Option<BridgeSession>; 9]> =
+    narf_lib::mutex::SharedMutex::new([None; 9]);
 
 /// System/display power transitions must not retire a function behind an
 /// attached or quarantined Type-C owner. A racing attach also vetoes.
@@ -619,8 +619,8 @@ impl IntelDpBridge {
 
 /// Scanouts stay retained until the owning session proves a local stop.
 /// Failed stop never frees backing or recycles its pipe for another user.
-static BRIDGE_SCANOUTS: IrqSafeSpinLock<[Option<ContiguousScanout>; 9]> =
-    IrqSafeSpinLock::new([None; 9]);
+static BRIDGE_SCANOUTS: SharedRegistryLock<[Option<ContiguousScanout>; 9]> =
+    SharedRegistryLock::new([None; 9]);
 
 fn stop_session(gpu: &intel_gpu::DisplayInfo, ddi: Ddi) -> Result<(), DpBridgeError> {
     let mut sessions = SESSIONS.try_lock().ok_or(DpBridgeError::NotReady)?;

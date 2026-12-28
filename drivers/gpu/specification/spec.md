@@ -44,6 +44,55 @@ infrastructure (Phase B).
 
 ## 3. Public interface
 
+The virtio DRM bridge allocates guest backing through the target GPU's DMA
+context and exports physical frames for CPU mappings separately. NVIDIA
+`build_gsp_image`, `GspRings::init` and `boot_gsp_full` take an explicit
+`&DmaDevice`; firmware image pages and all RADIX3 leaves use that context's
+device addresses. The image owner retains both tables and image backing.
+
+
+The built-in AMDGPU driver's single selected PCI function owns one immutable
+`DmaDevice` configuration. PCI probe enters D0 and attaches that requester
+before granting bus mastering. AMDGPU coherent allocations (firmware, rings,
+writeback, GART and command staging) use its IOMMU domain and the supported
+GPUs' 44-bit DMA mask (Linux `gmc_v9_0` before GC9.4.2, and
+`gmc_v10_0`/`gmc_v11_0`/`gmc_v12_0`);
+another PCI function cannot retarget that allocator while buffers are live.
+System-RAM page tables use coherent IOVAs in PDEs and context bases. GEM
+system chunks, pinned user pages and foreign dma-buf pages are mapped into
+that same requester domain; CPU mappings continue to use physical frames.
+Each placement retains its IOVAs through its final address lease and GART
+retirement. Failed invalidation retains the backing pages/pins/exporter lease.
+
+`GemPlacement::gpu_run(offset)` supplies a device address and a contiguous
+run verified against the retained per-page requester IOVAs. User GEM_VA,
+kernel-object mapping and relocation rewrites all use this view when building
+GPU PTEs; `locate` remains the CPU-backing view. Physical contiguity alone
+does not permit GPU fragments across a gap in the device mapping.
+VM activation programs the complete root descriptor in both hubs while the
+VMID allocator records its aligned device address separately.
+
+Intel GPU probe retains a requester DMA context keyed by the exact PCI
+function and its physical BAR, with the platform's DMA address mask. GGTT
+arenas, firmware buffers, scratch pages, console backing and display page
+tables use that requester. `GpuBacking::host_frame` supplies CPU physical
+backing; `device_frame` supplies the separate device address, including GuC
+UM queue addresses that bypass GGTT. Neither view implies the other.
+
+Before queue admission publishes a private PPGTT root, its owner maps the
+tables and system-memory GEM leaves for that requester, validates the entire
+graph and rewrites its device addresses once. Repeated admission may reuse
+the same requester; a live graph cannot be retargeted. Later fault-path
+tables and leaves use the retained context. Mapping owners pin GEM placement
+and imported backing through terminal completion and translation retirement.
+Failed invalidation retains those owners. CPU diagnostics read retained CPU
+views rather than following device PDE addresses as physical pointers.
+Raw physical or peer-BAR resources without a requester resource-mapping ABI
+are refused in translated mode.
+The firmware-preserving Nova Lake display route also refuses translated-mode
+admission before attaching a requester: inherited GGTT backing needs its own
+verified mapping and lifetime protocol before that handoff is supported.
+
 Native AMD scheduler fences expose cancellable progress notifications for
 DRM timeline waits, KMS input fences and imported or exported sync files.
 A waiting syncobj subscribes to the current payload under its publication

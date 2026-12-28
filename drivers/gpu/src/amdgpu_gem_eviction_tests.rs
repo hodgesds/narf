@@ -80,9 +80,9 @@ fn evictions_take_the_coldest_buffer_first() -> TestResult {
     });
     if result.is_err()
         || touched.len() != 3
-        || !Arc::ptr_eq(&touched[0].0, &buffers[1])
-        || !Arc::ptr_eq(&touched[1].0, &buffers[2])
-        || !Arc::ptr_eq(&touched[2].0, &buffers[0])
+        || !narf_lib::tcb_arena::TcbArc::ptr_eq(&touched[0].0, &buffers[1])
+        || !narf_lib::tcb_arena::TcbArc::ptr_eq(&touched[1].0, &buffers[2])
+        || !narf_lib::tcb_arena::TcbArc::ptr_eq(&touched[2].0, &buffers[0])
     {
         return TestResult::Fail("eviction did not walk coldest first");
     }
@@ -197,7 +197,9 @@ fn evictions_walk_every_buffer_of_an_lru_card() -> TestResult {
         || !fb_only.system()
         || !again.system()
         || touched.len() != 2
-        || !touched.iter().any(|(o, _)| Arc::ptr_eq(o, &fb_only))
+        || !touched
+            .iter()
+            .any(|(o, _)| narf_lib::tcb_arena::TcbArc::ptr_eq(o, &fb_only))
     {
         return TestResult::Fail("LRU eviction missed a framebuffer-only buffer");
     }

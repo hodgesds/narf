@@ -83,17 +83,21 @@
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 /// Boot-composition snapshot: registered initcall names per stage,
 /// in registration (= execution) order.
-static SNAPSHOT: IrqSafeSpinLock<Option<[Vec<&'static str>; 8]>> = IrqSafeSpinLock::new(None);
+static SNAPSHOT: IrqSafeSpinLock<Option<[TcbVec<&'static str>; 8]>> = IrqSafeSpinLock::new(None);
 
 /// Snapshot the composed initcall registry. Called once, from the
 /// kernel-test entry in `bare_main`, after boot init completes and
 /// before the harness runs any smoke.
 pub fn capture() {
-    let snap: [Vec<&'static str>; 8] =
-        core::array::from_fn(|i| narf_init::registered_names(narf_init::Stage::ALL[i]));
+    let snap: [TcbVec<&'static str>; 8] = core::array::from_fn(|i| {
+        narf_init::registered_names(narf_init::Stage::ALL[i])
+            .into_iter()
+            .collect()
+    });
     if narf_boot::args().value("census_dump").is_some() {
         for (i, names) in snap.iter().enumerate() {
             let stage = narf_init::Stage::ALL[i].name();

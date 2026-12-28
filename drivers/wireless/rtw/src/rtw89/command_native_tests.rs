@@ -16,6 +16,7 @@ use core::{
     task::{Context, Poll, Waker},
 };
 use narf_bus::{BusAddr, BusKind, DeviceId, PcieAddr};
+use narf_io::alloc_coherent_masked;
 use narf_kernel_test::{kernel_test_in, TestResult};
 include!("radio_init/header_golden.rs");
 

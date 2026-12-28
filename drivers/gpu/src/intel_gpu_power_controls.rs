@@ -19,7 +19,7 @@ use narf_filesystem::{
     sysfs::{kobject_add_attr, kobject_add_writable_attr, Kobject},
     FsError,
 };
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::{
     intel_gpu_aux::MmioWindow,
@@ -66,7 +66,7 @@ struct State {
 #[derive(Debug)]
 pub struct PowerControls {
     admission: AtomicU64,
-    state: IrqSafeSpinLock<State>,
+    state: SharedRegistryLock<State>,
 }
 impl Default for PowerControls {
     fn default() -> Self {
@@ -103,7 +103,7 @@ impl PowerControls {
     pub fn new() -> Self {
         Self {
             admission: AtomicU64::new(0),
-            state: IrqSafeSpinLock::new(State {
+            state: SharedRegistryLock::new(State {
                 epoch: 0,
                 next: 1,
                 confirmed: None,

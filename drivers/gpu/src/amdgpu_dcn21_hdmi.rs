@@ -29,8 +29,8 @@ const DISPLAY_MSG: u64 = 0x283;
 const DISPLAY_ARG: u64 = 0x293;
 const DISPLAY_RESPONSE: u64 = 0x29b;
 const DET_KBYTES: u32 = 164;
-static LEVELS: narf_lib::sync::IrqSafeSpinLock<Option<Levels>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static LEVELS: narf_lib::sync::SharedRegistryLock<Option<Levels>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 
 fn smu_error(error: SmuError) -> Error {
     match error {

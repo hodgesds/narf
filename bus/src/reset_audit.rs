@@ -121,9 +121,11 @@ pub fn reset_first_class(class: u32) -> bool {
     matches!((class >> 16) & 0xff, 0x01..=0x03)
 }
 
-static DECLARATIONS: IrqSafeSpinLock<Vec<(&'static str, ResetDeclaration)>> =
-    IrqSafeSpinLock::new(Vec::new());
-static RECORDS: IrqSafeSpinLock<Vec<AuditRecord>> = IrqSafeSpinLock::new(Vec::new());
+static DECLARATIONS: IrqSafeSpinLock<
+    narf_lib::tcb_arena::TcbVec<(&'static str, ResetDeclaration)>,
+> = IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
+static RECORDS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<AuditRecord>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Audited in-tree declarations. NVMe resets its controller in
 /// probe (`CC.EN` cycle, reset hooks registered alongside);
@@ -225,7 +227,7 @@ pub fn record_of(addr: BusAddr) -> Option<AuditRecord> {
 
 /// All audit records, enumeration order.
 pub fn audit_snapshot() -> Vec<AuditRecord> {
-    RECORDS.lock().clone()
+    RECORDS.lock().iter().cloned().collect()
 }
 
 /// `(total, armed, refused)` audit counts for diagnostics.

@@ -682,7 +682,7 @@ fn apply_card_vrr(
     card.gfx12_modifiers = false;
 }
 
-type CardState = alloc::sync::Arc<narf_lib::sync::IrqSafeSpinLock<Card>>;
+type CardState = narf_lib::tcb_arena::TcbArc<narf_lib::sync::IrqSafeSpinLock<Card>>;
 fn amdgpu_card() -> Option<(u32, Option<CardState>)> {
     let index = crate::amdgpu_navi22_cs::drm_card()?;
     Some((index, crate::drm_registry::mode_state(index)))

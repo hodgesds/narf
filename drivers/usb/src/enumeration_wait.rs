@@ -18,9 +18,25 @@ where
     let mut future = core::pin::pin!(future);
     core::future::poll_fn(|cx| {
         crate::YIELD_TIMEOUT_POLLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        match future.as_mut().poll(cx) {
+        // Phase scopes (#4011 S4): enumeration/bind runs nested
+        // in FRAME (registration objects escape to every family;
+        // class probe callbacks and module shims nest their own
+        // domain from there), while the input pumps that run
+        // between its polls run in DRIVER_3. Each poll re-enters
+        // its phase scope, so neither phase's allocations are
+        // tagged with the other's domain.
+        let polled = {
+            let _bind = narf_scheduler::domain_scope::NestedDomainScope::enter(
+                narf_lib::id::DomainId::FRAME,
+            );
+            future.as_mut().poll(cx)
+        };
+        match polled {
             Poll::Ready(output) => Poll::Ready(output),
             Poll::Pending => {
+                let _runtime = narf_scheduler::domain_scope::NestedDomainScope::enter(
+                    narf_lib::id::DomainId::DRIVER_3,
+                );
                 pump();
                 cx.waker().wake_by_ref();
                 Poll::Pending

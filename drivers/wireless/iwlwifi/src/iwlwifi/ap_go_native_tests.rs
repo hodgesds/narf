@@ -504,7 +504,7 @@ fn group_sequences(f: &Fixture) -> R {
     // native queue. These reserved PNs never reached firmware or the air.
     {
         let mut state = f.device().state.try_lock().ok_or("GO sequence State")?;
-        let State { hardware, ap, .. } = &mut *state;
+        let State { hardware, ap, .. } = state.as_mut();
         let session = ap.as_mut().ok_or("GO sequence actual owner")?;
         let (mut frame, header) = crate::iwlwifi::ap_wire::ethernet_qos_from_ap(
             OWN,

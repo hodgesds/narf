@@ -1090,12 +1090,17 @@ impl ControlFile {
 
 impl FileOps for Control {
     fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async { Err(FsError::InvalidData) })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = { Box::pin(async { Err(FsError::InvalidData) }) };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
     fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async { Err(FsError::InvalidData) })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = { Box::pin(async { Err(FsError::InvalidData) }) };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
     fn stat(&self) -> Stat {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         Stat {
             size: 0,
             blocks: 0,
@@ -1107,9 +1112,11 @@ impl FileOps for Control {
         }
     }
     fn rdev(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         crate::devfs::linux_makedev(10, 236)
     }
     fn ino(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         crate::devfs::char_device_inode(self.rdev())
     }
     fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
@@ -1117,6 +1124,10 @@ impl FileOps for Control {
             seen: AtomicU32::new(live::GLOBAL_EVENT_NR.load(Ordering::Acquire)),
         }))
     }
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_1
+    }
+
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -1129,21 +1140,29 @@ impl FileOps for Control {
 
 impl FileOps for ControlFile {
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Control.read(offset, buf)
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = { Control.read(offset, buf) };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Control.write(offset, buf)
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = { Control.write(offset, buf) };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
     fn stat(&self) -> Stat {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         Control.stat()
     }
     fn rdev(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         Control.rdev()
     }
     fn ino(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         Control.ino()
     }
     fn poll_readiness(&self) -> u32 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         self.ready()
     }
     fn arm_readiness(
@@ -1152,6 +1171,7 @@ impl FileOps for ControlFile {
         interest: u32,
         waker: &core::task::Waker,
     ) -> Option<core::task::Poll<u32>> {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         Some(live::GLOBAL_EVENTS.arm(id, interest, waker, || self.ready()))
     }
     fn arm_readiness_persistent(
@@ -1160,12 +1180,18 @@ impl FileOps for ControlFile {
         interest: u32,
         waker: &core::task::Waker,
     ) -> Option<u32> {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         Some(live::GLOBAL_EVENTS.arm_persistent(id, interest, waker, || self.ready()))
     }
     fn disarm_readiness(&self, id: u64) -> bool {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         live::GLOBAL_EVENTS.disarm(id);
         true
     }
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_1
+    }
+
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,

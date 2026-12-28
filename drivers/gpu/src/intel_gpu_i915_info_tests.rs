@@ -40,9 +40,12 @@ impl UserBackend for Facts {
     }
     fn submit<'a>(
         &'a self,
-        _: Arc<UserContext>,
+        _: narf_lib::tcb_arena::TcbArc<UserContext>,
         _: UserBatch,
-    ) -> narf_filesystem::FsFuture<'a, Arc<crate::intel_gpu_fence::CompletionFence>> {
+    ) -> narf_filesystem::FsFuture<
+        'a,
+        narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>,
+    > {
         alloc::boxed::Box::pin(async { Err(FsError::Unsupported) })
     }
 }
@@ -432,7 +435,11 @@ fn smoke_i915_context_params_follow_set_proto_ctx_param_and_ctx_setparam() -> Te
     // Context 0 is finalized at open (ctx_setparam); a created context is a
     // proto-context (set_proto_ctx_param) until GETPARAM looks it up.
     for live in [false, true] {
-        let id = if live { 0 } else { context(&file, &info, &user) };
+        let id = if live {
+            0
+        } else {
+            context(&file, &info, &user)
+        };
         credentials.grant(&[]);
         // The previous pass ended on ctx_setparam's CAP_SYS_ADMIN question.
         credentials.asked();
@@ -496,13 +503,21 @@ fn smoke_i915_context_params_follow_set_proto_ctx_param_and_ctx_setparam() -> Te
     // (ctx_setparam's set_priority) contexts store it; GETPARAM reports it
     // sign-extended.
     for live in [false, true] {
-        let id = if live { 0 } else { context(&file, &info, &user) };
+        let id = if live {
+            0
+        } else {
+            context(&file, &info, &user)
+        };
         credentials.grant(&[]);
         credentials.asked();
         assert_eq!(set(id, 1, 6, 0), Err(FsError::InvalidData));
         assert_eq!(set(id, 1, 6, 1), Err(FsError::InvalidData));
         for value in [1024, neg(-1024), 1 << 32, neg(i64::MIN), i64::MAX as u64] {
-            assert_eq!(set(id, 0, 6, value), Err(FsError::InvalidData), "{value:#x}");
+            assert_eq!(
+                set(id, 0, 6, value),
+                Err(FsError::InvalidData),
+                "{value:#x}"
+            );
         }
         assert_eq!(credentials.asked(), 0, "capable() before the range check");
         for value in [1, 1023] {
@@ -523,7 +538,11 @@ fn smoke_i915_context_params_follow_set_proto_ctx_param_and_ctx_setparam() -> Te
             assert_eq!(get(id, 6), Ok(value));
         }
         assert_eq!(set(id, 0, 6, 1024), Err(FsError::InvalidData));
-        assert_eq!(credentials.asked(), 0, "capable() for an out-of-range value");
+        assert_eq!(
+            credentials.asked(),
+            0,
+            "capable() for an out-of-range value"
+        );
         assert_eq!(get(id, 6), Ok(1023));
         assert_eq!(set(id, 0, 6, 0), Ok(()));
     }
@@ -537,7 +556,11 @@ fn smoke_i915_context_params_follow_set_proto_ctx_param_and_ctx_setparam() -> Te
     for value in [0, 5, 5000, neg(-1)] {
         assert_eq!(set(0, 0, 6, value), Err(FsError::NoDevice), "{value:#x}");
     }
-    assert_eq!(credentials.asked(), 0, "capable() before the capability check");
+    assert_eq!(
+        credentials.asked(),
+        0,
+        "capable() before the capability check"
+    );
     backend.live.store(true, Ordering::Release);
 
     // CREATE_EXT applies the same set_proto_ctx_param at each link.

@@ -70,7 +70,8 @@ fn bounded_counting_loop() -> Vec<u8> {
 static DATA: AtomicU64 = AtomicU64::new(0);
 static TASK: AtomicU64 = AtomicU64::new(0);
 /// Its CPU time, which has user time from its first stay in user mode on.
-static CPUTIME: IrqSafeSpinLock<Option<Arc<TaskCputime>>> = IrqSafeSpinLock::new(None);
+static CPUTIME: IrqSafeSpinLock<Option<narf_lib::tcb_arena::TcbArc<TaskCputime>>> =
+    IrqSafeSpinLock::new(None);
 /// The program's count when RCU handed the retired object to its worker.
 static HANDED_OFF_AT: AtomicU64 = AtomicU64::new(NOT_HANDED_OFF);
 /// Whether the program had been in user mode by then.

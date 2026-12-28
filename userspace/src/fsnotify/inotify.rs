@@ -309,6 +309,12 @@ impl FileOps for InotifyFile {
     /// `inotify_ioctl`: `FIONREAD` tells how many bytes there are to read, and
     /// `INOTIFY_IOC_SETNEXTWD` takes the next watch descriptor itself in `arg`,
     /// despite the `_IOW` encoding.
+    /// Explicit FRAME declaration: fsnotify state is shared FRAME core (VFS hooks in every domain). Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,

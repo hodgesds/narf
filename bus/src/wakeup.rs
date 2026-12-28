@@ -167,7 +167,8 @@ fn record_deleted(ws: &WakeupStats) {
     d.wakeup_count += ws.wakeup_count;
 }
 
-static TABLE: IrqSafeSpinLock<Vec<(WakeupDevice, Flags)>> = IrqSafeSpinLock::new(Vec::new());
+static TABLE: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(WakeupDevice, Flags)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 fn flags(device: WakeupDevice) -> Flags {
     TABLE
@@ -331,8 +332,7 @@ pub fn acpi_device_init_wakeup(name: &str, enable: bool) -> Option<WakeupDevice>
     }
     // One name per ACPI device object, kept for as long as it can wake (a
     // device disabled and enabled again leaks its name once more).
-    let name: &'static str =
-        alloc::boxed::Box::leak(alloc::string::String::from(name).into_boxed_str());
+    let name: &'static str = crate::leak_tcb_str(name);
     let device = WakeupDevice::Acpi(name);
     if update_flags(device, |f| {
         f.can_wakeup = true;
@@ -389,7 +389,8 @@ fn unregistered_device_set_wakeup_enable(device: WakeupDevice, enable: bool) {
 }
 
 /// `wakeup_ida`: the ids attached sources hold.
-static WS_IDA: IrqSafeSpinLock<Vec<u32>> = IrqSafeSpinLock::new(Vec::new());
+static WS_IDA: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<u32>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// `ida_alloc(&wakeup_ida)`: the lowest free id (`wakeup_source_create`).
 fn ws_id_alloc() -> u32 {
@@ -848,7 +849,8 @@ fn armable_wake_irqs() -> Vec<u8> {
 }
 
 /// The wake IRQs the last [`device_wakeup_arm_wake_irqs`] armed.
-static ARMED_WAKE_IRQS: IrqSafeSpinLock<Vec<u8>> = IrqSafeSpinLock::new(Vec::new());
+static ARMED_WAKE_IRQS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<u8>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// `device_wakeup_arm_wake_irqs` (`dpm_suspend_noirq`, before the devices'
 /// noirq callbacks): `enable_irq_wake` for every wake IRQ of a device that

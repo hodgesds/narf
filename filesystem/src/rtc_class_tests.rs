@@ -447,7 +447,10 @@ fn smoke_rtc_exclusive_open_and_release() -> TestResult {
     if !matches!(DevRtc.open_instance_checked(false), Err(FsError::Busy)) {
         return TestResult::Fail("second open is not EBUSY");
     }
-    if !file.nonblock_read_eagain() || file.readiness().is_none() || file.rdev() != DevRtc.rdev() {
+    if !file.nonblock_read_eagain()
+        || file.readiness_mask().is_none()
+        || file.rdev() != DevRtc.rdev()
+    {
         return TestResult::Fail("open file does not carry the node / readiness");
     }
     let mut set = wkalrm(true, T0 + 600);

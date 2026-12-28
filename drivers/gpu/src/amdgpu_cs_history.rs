@@ -6,7 +6,7 @@
 //! Linux keeps scheduler fences in each context entity; a new GPU owner must
 //! not reinterpret an old ticket using its new ring sequences.
 use super::JobFence;
-use alloc::{sync::Arc, vec::Vec};
+use alloc::sync::Arc;
 use narf_filesystem::FsError;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -20,17 +20,17 @@ struct Entity {
     card: u32,
     context: u32,
     ip: Ip,
-    jobs: Vec<Arc<JobFence>>,
-    recycled: Vec<(u64, u64)>,
+    jobs: narf_lib::tcb_arena::TcbVec<Arc<JobFence>>,
+    recycled: narf_lib::tcb_arena::TcbVec<(u64, u64)>,
 }
 #[derive(Debug)]
-pub(crate) struct History(IrqSafeSpinLock<Vec<Entity>>);
+pub(crate) struct History(IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Entity>>);
 impl History {
     pub const fn new() -> Self {
-        Self(IrqSafeSpinLock::new(Vec::new()))
+        Self(IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new()))
     }
     pub fn forget(&self, context: u32) {
-        let mut removed = Vec::new();
+        let mut removed = narf_lib::tcb_arena::TcbVec::new();
         let mut all = self.0.lock();
         let mut i = 0;
         while i < all.len() {
@@ -67,8 +67,8 @@ impl History {
                     card: job.card,
                     context,
                     ip,
-                    jobs: Vec::new(),
-                    recycled: Vec::new(),
+                    jobs: narf_lib::tcb_arena::TcbVec::new(),
+                    recycled: narf_lib::tcb_arena::TcbVec::new(),
                 });
                 all.len() - 1
             }

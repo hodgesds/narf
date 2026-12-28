@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! The GART: system memory in the kernel's own address space, VMID 0. Its size
 //! is the generation's or the boot argument's ([`size`]), and its table lies in
@@ -46,8 +47,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+use crate::amdgpu_dma::alloc_coherent;
 use narf_bus::MmioRegion;
-use narf_driver_runtime::{alloc_coherent, DmaBuffer, DomainId};
+use narf_driver_runtime::{DmaBuffer, DomainId};
 use narf_filesystem::FsError;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -437,7 +439,8 @@ impl Extent {
 }
 
 type Shared = Arc<IrqSafeSpinLock<Window>>;
-static WINDOWS: IrqSafeSpinLock<Vec<(u32, Shared)>> = IrqSafeSpinLock::new(Vec::new());
+static WINDOWS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u32, Shared)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 fn window(card: u32) -> Option<Shared> {
     WINDOWS
@@ -469,7 +472,7 @@ fn shared(card: u32, pages: u64) -> Result<Shared, FsError> {
     if let Some(window) = window(card) {
         return Ok(window);
     }
-    let report = alloc_coherent(GPU_PAGE_SIZE as usize, DomainId::DRIVER_0)
+    let report = alloc_coherent(GPU_PAGE_SIZE as usize, DomainId::DRIVER_2)
         .map_err(|_| FsError::OutOfMemory)?;
     // SAFETY: the new page is this window's alone; its first word is aligned.
     unsafe { core::ptr::write_volatile(report.cpu_mut_ptr_at::<u64>(0), 0) };
@@ -557,7 +560,7 @@ impl Range {
         }
         let shared = window(card).ok_or(FsError::NoDevice)?;
         let memory =
-            alloc_coherent(bytes as usize, DomainId::DRIVER_0).map_err(|_| FsError::OutOfMemory)?;
+            alloc_coherent(bytes as usize, DomainId::DRIVER_2).map_err(|_| FsError::OutOfMemory)?;
         let bus = memory.dma_addr().raw();
         let (address, entry) = shared.lock().map(bus, bytes / GPU_PAGE_SIZE)?;
         Ok(Self {
@@ -669,7 +672,7 @@ pub(crate) fn release(binding: &Binding, page: Held) {
 pub struct FenceBuffer {
     /// Before `mapping`: the page outlives its use.
     used: IrqSafeSpinLock<Option<Use>>,
-    mapping: Arc<GemMapping>,
+    mapping: narf_lib::tcb_arena::TcbArc<GemMapping>,
     offset: u64,
 }
 impl PartialEq for FenceBuffer {
@@ -681,7 +684,7 @@ impl Eq for FenceBuffer {}
 impl FenceBuffer {
     /// The caller has checked that the 8 bytes at `offset` lie in the buffer's
     /// one page and are aligned.
-    pub(crate) fn new(mapping: Arc<GemMapping>, offset: u64) -> Arc<Self> {
+    pub(crate) fn new(mapping: narf_lib::tcb_arena::TcbArc<GemMapping>, offset: u64) -> Arc<Self> {
         Arc::new(Self {
             used: IrqSafeSpinLock::new(None),
             mapping,

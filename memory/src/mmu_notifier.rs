@@ -93,10 +93,10 @@
 //! observes the new sequence cannot pin until the change has committed.
 
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbArc, TcbVec};
 
 use crate::address_space::AddressSpace;
 
@@ -253,7 +253,7 @@ impl MmuInterval {
 /// `mmu_interval_notifier_remove`). Dropping it removes the interval; once
 /// the drop returns no callback for it is running or will run.
 pub struct MmuIntervalNotifier {
-    interval: Arc<MmuInterval>,
+    interval: TcbArc<MmuInterval>,
 }
 
 impl core::fmt::Debug for MmuIntervalNotifier {
@@ -286,7 +286,7 @@ impl MmuIntervalNotifier {
             .checked_add(length)
             .filter(|end| length != 0 && *end <= AddressSpace::USER_HALF_END)
             .ok_or(MmuNotifierError::InvalidRange)?;
-        let interval = Arc::new(MmuInterval {
+        let interval = TcbArc::new(MmuInterval {
             address_space_id: space.identity(),
             start,
             end,
@@ -312,7 +312,7 @@ impl Drop for MmuIntervalNotifier {
             let (first, last) = space_run(&intervals, id);
             let position = intervals[first..last]
                 .iter()
-                .position(|candidate| Arc::ptr_eq(candidate, &self.interval));
+                .position(|candidate| TcbArc::ptr_eq(candidate, &self.interval));
             position.map(|offset| {
                 LIVE.fetch_sub(1, Ordering::AcqRel);
                 // Shifts within the existing buffer; never allocates.
@@ -331,11 +331,11 @@ const REGISTRY_SHARDS: usize = 64;
 struct Shard {
     /// Intervals of every address space whose identity selects this shard,
     /// sorted by [`MmuInterval::key`].
-    intervals: IrqSafeSpinLock<Vec<Arc<MmuInterval>>>,
+    intervals: IrqSafeSpinLock<TcbVec<TcbArc<MmuInterval>>>,
 }
 
 /// `[first, last)` of `address_space_id`'s intervals in a sorted shard.
-fn space_run(intervals: &[Arc<MmuInterval>], address_space_id: u64) -> (usize, usize) {
+fn space_run(intervals: &[TcbArc<MmuInterval>], address_space_id: u64) -> (usize, usize) {
     let first = intervals.partition_point(|i| i.address_space_id < address_space_id);
     let last = intervals.partition_point(|i| i.address_space_id <= address_space_id);
     (first, last)
@@ -343,7 +343,7 @@ fn space_run(intervals: &[Arc<MmuInterval>], address_space_id: u64) -> (usize, u
 
 static REGISTRY: [Shard; REGISTRY_SHARDS] = [const {
     Shard {
-        intervals: IrqSafeSpinLock::new(Vec::new()),
+        intervals: IrqSafeSpinLock::new(TcbVec::new()),
     }
 }; REGISTRY_SHARDS];
 
@@ -363,10 +363,10 @@ fn shard_index(address_space_id: u64) -> usize {
 /// Insert in key order without allocating under the IRQ-masked shard lock:
 /// grow into a replacement vector allocated with interrupts enabled, then
 /// swap it in.
-fn registry_insert(interval: &Arc<MmuInterval>) -> Result<(), MmuNotifierError> {
+fn registry_insert(interval: &TcbArc<MmuInterval>) -> Result<(), MmuNotifierError> {
     let id = interval.address_space_id;
     let shard = &REGISTRY[shard_index(id)];
-    let mut spare: Option<Vec<Arc<MmuInterval>>> = None;
+    let mut spare: Option<TcbVec<TcbArc<MmuInterval>>> = None;
     loop {
         let (needed, retired) = {
             let mut intervals = shard.intervals.lock();
@@ -384,9 +384,9 @@ fn registry_insert(interval: &Arc<MmuInterval>) -> Result<(), MmuNotifierError> 
             let needed = intervals.len() + 1;
             if let Some(mut bigger) = spare.take_if(|bigger| bigger.capacity() >= needed) {
                 // Moves only: the capacity was reserved before locking.
-                bigger.extend(intervals.drain(..at));
+                bigger.extend(intervals[..at].iter().cloned());
                 bigger.push(interval.clone());
-                bigger.extend(intervals.drain(..));
+                bigger.extend(intervals[at..].iter().cloned());
                 LIVE.fetch_add(1, Ordering::AcqRel);
                 (0, Some(core::mem::replace(&mut *intervals, bigger)))
             } else {
@@ -398,10 +398,8 @@ fn registry_insert(interval: &Arc<MmuInterval>) -> Result<(), MmuNotifierError> 
             drop(retired);
             return Ok(());
         }
-        let mut bigger = Vec::new();
-        bigger
-            .try_reserve_exact(needed.max(4).saturating_mul(2))
-            .map_err(|_| MmuNotifierError::OutOfMemory)?;
+        let mut bigger = TcbVec::new();
+        bigger.reserve(needed.max(4).saturating_mul(2));
         // Any smaller spare from a lost race is freed here, unlocked.
         spare = Some(bigger);
     }
@@ -476,7 +474,12 @@ pub(crate) fn release_address_space(address_space_id: u64) {
     // Each owning MmuIntervalNotifier still holds its Arc (its Drop removes
     // the interval under this lock), so the drain drops no last reference
     // and, shifting within the buffer, never allocates.
-    intervals.drain(first..last);
+    let mut at = 0usize;
+    intervals.retain(|_| {
+        let keep = at < first || at >= last;
+        at += 1;
+        keep
+    });
 }
 
 /// Registered intervals on every address space, for tests that must prove

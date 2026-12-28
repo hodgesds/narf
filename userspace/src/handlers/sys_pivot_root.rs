@@ -5,7 +5,6 @@
 #[allow(unused_imports)]
 use super::*;
 
-
 /// `fs/namespace.c::SYSCALL_DEFINE2(pivot_root)` → `path_pivot_root`:
 ///
 /// ```text
@@ -163,9 +162,8 @@ pub(crate) fn sys_pivot_root(ctx: &mut dyn TrapContext) {
         return;
     }
     // Which mount each path is on, and whether it is the root of that one.
-    let mount_of = |path: &str| {
-        with_mount_table(task, |table| table.mount_identity_at(host_path(path)))
-    };
+    let mount_of =
+        |path: &str| with_mount_table(task, |table| table.mount_identity_at(host_path(path)));
     let root_mount = mount_of(&prior_root);
     let new_mount = mount_of(&new_root_resolved);
     // `new_mnt == root_mnt || old_mnt == root_mnt` → -EBUSY ("loop, on the same

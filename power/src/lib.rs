@@ -18,6 +18,7 @@
 //! the `narf-net` registration pattern (see `net/src/lib.rs::register`).
 //!
 #![no_std]
+#![feature(allocator_api)]
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![deny(missing_debug_implementations)]
 
@@ -170,14 +171,14 @@ pub trait PowerSource: Send + Sync {
     fn name(&self) -> &'static str;
 }
 
-static SOURCES: IrqSafeSpinLock<Vec<Arc<dyn PowerSource>>> = IrqSafeSpinLock::new(Vec::new());
+static SOURCES: IrqSafeSpinLock<TcbVec<Arc<dyn PowerSource>>> = IrqSafeSpinLock::new(TcbVec::new());
 
 pub fn register_source(source: Arc<dyn PowerSource>) {
     SOURCES.lock().push(source);
 }
 
 pub fn list_sources() -> Vec<Arc<dyn PowerSource>> {
-    SOURCES.lock().clone()
+    SOURCES.lock().iter().cloned().collect()
 }
 
 // ── CPU status line for diagnostic surfaces ────────────────────────
@@ -189,14 +190,17 @@ pub fn list_sources() -> Vec<Arc<dyn PowerSource>> {
 // cpu-pstate Stage::Subsys initcall; readers see whatever the
 // initcall last wrote.
 
-static CPU_STATUS_LINE: IrqSafeSpinLock<Option<alloc::string::String>> = IrqSafeSpinLock::new(None);
+static CPU_STATUS_LINE: IrqSafeSpinLock<Option<TcbString>> = IrqSafeSpinLock::new(None);
 
 pub fn set_cpu_status_line(line: alloc::string::String) {
-    *CPU_STATUS_LINE.lock() = Some(line);
+    *CPU_STATUS_LINE.lock() = Some(TcbString::copy_from_str(&line));
 }
 
 pub fn cpu_status_line() -> Option<alloc::string::String> {
-    CPU_STATUS_LINE.lock().clone()
+    CPU_STATUS_LINE
+        .lock()
+        .as_ref()
+        .map(|line| alloc::string::String::from(line.as_str()))
 }
 
 /// Force-link hook.
@@ -654,6 +658,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_capabilities::{Cap, CapKind, CapType, Grant};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbString, TcbVec};
 
 pub use narf_power_core::{
     cstate_count, cstates, current_idle_governor_name, detach_idle_governor_struct_ops, idle_loop,
@@ -913,7 +918,7 @@ impl core::fmt::Debug for PmEntry {
     }
 }
 
-static DEVICES: IrqSafeSpinLock<Vec<PmEntry>> = IrqSafeSpinLock::new(Vec::new());
+static DEVICES: IrqSafeSpinLock<TcbVec<PmEntry>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Register a device with the runtime-PM registry. Cap-gated on
 /// `Cap<DevicePm, Grant>`. The cap is stashed alongside the device so

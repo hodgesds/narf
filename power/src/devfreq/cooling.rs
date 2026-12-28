@@ -29,6 +29,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_filesystem::FsError;
+use narf_lib::tcb_arena::TcbVec;
 
 use super::qos::{FreqQosRequest, FreqQosType, FREQ_QOS_MAX_DEFAULT_VALUE};
 use super::Devfreq;
@@ -40,7 +41,7 @@ pub struct DevfreqCooling {
     name: &'static str,
     devfreq: Weak<Devfreq>,
     /// `freq_table`, highest first.
-    freq_table: Vec<u64>,
+    freq_table: TcbVec<u64>,
     /// `cooling_state`.
     state: AtomicU32,
     /// `req_max_freq`.
@@ -152,7 +153,7 @@ pub(super) fn build(df: &Arc<Devfreq>) -> Result<Arc<DevfreqCooling>, FsError> {
     Ok(Arc::new(DevfreqCooling {
         name,
         devfreq: Arc::downgrade(df),
-        freq_table,
+        freq_table: freq_table.into_iter().collect(),
         state: AtomicU32::new(0),
         req_max_freq,
     }))

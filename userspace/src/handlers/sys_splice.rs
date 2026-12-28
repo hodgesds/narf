@@ -126,8 +126,10 @@ pub(crate) fn sys_splice(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }
-    if explicit_in.is_some() && input.ops.is_stream()
-        || explicit_out.is_some() && output.ops.is_stream()
+    let positioned =
+        |endpoint: &CopyFdEndpoint| !endpoint.ops.is_stream() && endpoint.ops.positioned();
+    if explicit_in.is_some() && !positioned(&input)
+        || explicit_out.is_some() && !positioned(&output)
     {
         ctx.set_return(errno_ret(EINVAL)); // lacks PREAD/PWRITE
         return;
@@ -176,9 +178,9 @@ pub(crate) fn sys_splice(ctx: &mut dyn TrapContext) {
             || {
                 input
                     .ops
-                    .readiness()
-                    .zip(output.ops.readiness())
-                    .is_some_and(|(left, right)| core::ptr::eq(left, right))
+                    .readiness_id()
+                    .zip(output.ops.readiness_id())
+                    .is_some_and(|(left, right)| left == right)
             },
             |(read, write)| read.shares_pipe_with(write),
         );
@@ -364,13 +366,13 @@ fn ktls_splice_to_pipe(
         }
         return;
     }
-    let result = sock.ktls_splice_read(requested, &mut |bytes| {
-        match poll_blocking(pipe.write(0, bytes)) {
-            Some(Ok(n)) => Ok(n),
-            Some(Err(narf_filesystem::FsError::BrokenPipe)) => Err(SockError::Pipe),
-            Some(Err(narf_filesystem::FsError::WouldBlock)) | None => Err(SockError::WouldBlock),
-            Some(Err(_)) => Err(SockError::InvalidArg),
-        }
+    let result = sock.ktls_splice_read(requested, &mut |bytes| match poll_blocking(
+        pipe.write(0, bytes),
+    ) {
+        Some(Ok(n)) => Ok(n),
+        Some(Err(narf_filesystem::FsError::BrokenPipe)) => Err(SockError::Pipe),
+        Some(Err(narf_filesystem::FsError::WouldBlock)) | None => Err(SockError::WouldBlock),
+        Some(Err(_)) => Err(SockError::InvalidArg),
     });
     match result {
         Ok(n) => ctx.set_return(SyscallReturn::ok(n as u64)),

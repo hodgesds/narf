@@ -1087,7 +1087,7 @@ kernel_test_in!(
 
 struct TestGscOps {
     connected: core::sync::atomic::AtomicBool,
-    sent: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<alloc::vec::Vec<u8>>>,
+    sent: narf_lib::sync::SharedRegistryLock<alloc::vec::Vec<alloc::vec::Vec<u8>>>,
 }
 
 impl narf_drivers::gsc_proxy::GscProxyOps for TestGscOps {
@@ -1119,7 +1119,7 @@ fn smoke_media_gsc_proxy_registered_mei_binding() -> TestResult {
 
     let test_ops = Arc::new(TestGscOps {
         connected: core::sync::atomic::AtomicBool::new(true),
-        sent: narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new()),
+        sent: narf_lib::sync::SharedRegistryLock::new(alloc::vec::Vec::new()),
     });
 
     let gen1 = narf_drivers::gsc_proxy::register_master(narf_drivers::gsc_proxy::GscProxyMaster {

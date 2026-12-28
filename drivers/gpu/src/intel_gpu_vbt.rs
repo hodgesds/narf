@@ -1876,8 +1876,8 @@ impl Gen9LpVbt {
     }
 }
 
-static GEN9_LP_VBT: narf_lib::sync::IrqSafeSpinLock<Gen9LpVbt> =
-    narf_lib::sync::IrqSafeSpinLock::new(Gen9LpVbt {
+static GEN9_LP_VBT: narf_lib::sync::SharedRegistryLock<Gen9LpVbt> =
+    narf_lib::sync::SharedRegistryLock::new(Gen9LpVbt {
         hpd_invert_b: false,
         hpd_invert_c: false,
         backlight_controller: 0,
@@ -1944,8 +1944,8 @@ impl Gen9SignalVbt {
     }
 }
 
-static GEN9_SIGNAL_VBT: narf_lib::sync::IrqSafeSpinLock<Gen9SignalVbt> =
-    narf_lib::sync::IrqSafeSpinLock::new(Gen9SignalVbt {
+static GEN9_SIGNAL_VBT: narf_lib::sync::SharedRegistryLock<Gen9SignalVbt> =
+    narf_lib::sync::SharedRegistryLock::new(Gen9SignalVbt {
         ports: [Gen9PortSignal {
             dp_boost: 0,
             hdmi_boost: 0,
@@ -2060,8 +2060,8 @@ impl Gen12DdcOverrides {
     }
 }
 
-static GEN12_DDC: narf_lib::sync::IrqSafeSpinLock<Gen12DdcOverrides> =
-    narf_lib::sync::IrqSafeSpinLock::new(Gen12DdcOverrides::NONE);
+static GEN12_DDC: narf_lib::sync::SharedRegistryLock<Gen12DdcOverrides> =
+    narf_lib::sync::SharedRegistryLock::new(Gen12DdcOverrides::NONE);
 
 /// Install the Gen12 HDMI DDC overrides resolved at probe.
 pub fn install_gen12_ddc(overrides: Gen12DdcOverrides) {

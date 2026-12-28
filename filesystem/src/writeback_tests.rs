@@ -1770,6 +1770,68 @@ kernel_test_in!(
     smoke_writeback_unlinked_inode_is_not_kept
 );
 
+/// A page that leaves the cache under a mapping is taken out of the mapping, and
+/// takes no store until then: the access is made again, on the page that the file
+/// has by that time. So no store goes to a page that nobody writes back.
+fn smoke_writeback_mapped_page_outside_the_cache_takes_no_store() -> TestResult {
+    const ANCHOR: usize = 0x5eed_0002;
+    static UNMAPPED: AtomicUsize = AtomicUsize::new(0);
+    fn unmap(anchor: usize, pages: &[(u64, u64)]) {
+        if anchor == ANCHOR && pages.iter().any(|&(offset, _)| offset == 0) {
+            UNMAPPED.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    UNMAPPED.store(0, Ordering::Release);
+    let fx = Fixture::new("wb-test-orphan");
+    let node = Node::new(&fx, 1);
+    let Some(folio) = node.folio(0) else {
+        return TestResult::Fail("could not fill the page");
+    };
+    let before = page_cache::__swap_unmap_hook(Some(unmap));
+    let phys = node.mapping.mmap_frame(&folio, ANCHOR);
+    let result = (|| {
+        if node.mapping.invalidate_range(0, 1) != 1 || UNMAPPED.load(Ordering::Acquire) == 0 {
+            return Err("an invalidated page stayed in the mapping");
+        }
+        // The mapping of this test is still there: a fault between the two.
+        if !page_cache::mapped_folio_write_fault(phys) {
+            return Err("a store that is to be made again was refused");
+        }
+        if page_cache::mapped_folio_write_enabled(phys) != Some(false) {
+            return Err("a page outside the cache can be stored to");
+        }
+        // Who faulted does not wait for the work item, which may have come first.
+        page_cache::unmap_left_pages();
+        if !wait_until(2_000_000_000, || UNMAPPED.load(Ordering::Acquire) >= 2) {
+            return Err("a page that a store found outside the cache stayed in the mapping");
+        }
+        if node.mapping.mmap_cached_frame(&folio, ANCHOR).is_some() {
+            return Err("a page outside the cache was mapped again");
+        }
+        if node.wb.state() & I_DIRTY != 0 || node.mapping.mark_folio_dirty(&folio) {
+            return Err("a page outside the cache made the inode dirty");
+        }
+        let Some(fresh) = node.folio(0) else {
+            return Err("could not fill the page again");
+        };
+        if node.mapping.mark_folio_dirty(&folio) || !node.mapping.mark_folio_dirty(&fresh) {
+            return Err("the page that took the place of another was taken for it");
+        }
+        Ok(())
+    })();
+    page_cache::release_mapped_folio(phys);
+    page_cache::__swap_unmap_hook(before);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "filesystem/writeback",
+    smoke_writeback_mapped_page_outside_the_cache_takes_no_store
+);
+
 /// A page handed to a shared mapping is writable only while dirty: the
 /// first store is reported and dirties page and inode (`page_mkwrite`),
 /// writeback makes the page read-only again (`folio_mkclean`), and a second

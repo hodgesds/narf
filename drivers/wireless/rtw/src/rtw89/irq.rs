@@ -298,7 +298,7 @@ impl Vector {
                 return Err(Error::NoVector);
             }
         };
-        narf_interrupts::install_handler_named(vector, HANDLER, slot as u64, handler);
+        narf_interrupts::install_handler_named_domain(vector, HANDLER, slot as u64, handler, 9);
         Ok(Self { vector, slot })
     }
     pub(super) fn number(&self) -> u8 {

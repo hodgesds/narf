@@ -752,9 +752,19 @@ pub fn install_event_sink<S: EventSink>(
     cap: &Cap<SinkMarker, Grant>,
     s: S,
 ) -> Result<(), TracingError> {
+    install_event_sink_with(cap, || Box::new(s))
+}
+
+// Construct the default recorder directly in its box after checking the
+// grant. Passing its 256-slot ring by value through install_event_sink
+// would put the entire ring on the boot stack.
+fn install_event_sink_with(
+    cap: &Cap<SinkMarker, Grant>,
+    make: impl FnOnce() -> Box<dyn EventSink>,
+) -> Result<(), TracingError> {
     cap.check_live()?;
     // Box-the-box: fat-pointer dyn trait → thin pointer for AtomicPtr.
-    let inner: Box<dyn EventSink> = Box::new(s);
+    let inner = make();
     let outer: Box<Box<dyn EventSink>> = Box::new(inner);
     let raw: *mut Box<dyn EventSink> = Box::into_raw(outer);
     // Release on the swap so concurrent hot-path Acquire (or Relaxed,
@@ -848,5 +858,5 @@ pub fn init() {
     // Default install can't meaningfully fail: bootstrap() returns a
     // live cap. If a downstream re-init races with itself, the second
     // call wins; that's the documented behaviour above.
-    let _ = install_event_sink(&cap, FlightRecorderSink::new());
+    let _ = install_event_sink_with(&cap, || Box::new(const { FlightRecorderSink::new() }));
 }

@@ -667,9 +667,10 @@ impl<I: Io> Engine<I> {
         let timeout = blank.timeout_us()?;
         let l = self.layout;
         let at = |r| DpStream::Hpo(stream).at(l, r);
-        let timing = self
-            .uhbr_stream_prepare(&link, stream, blank, timeout, sdp)
-            .await?;
+        let timing = crate::out_of_line::boxed!(
+            self.uhbr_stream_prepare(&link, stream, blank, timeout, sdp)
+        )
+        .await?;
         self.uhbr_dsc_start(io, link.path, stream, &blank.timing.request)
             .await?;
         self.uhbr_video_verify(&link, stream, blank, true)?;
@@ -791,9 +792,10 @@ impl<I: Io> Engine<I> {
         }
         .ok_or(Error::Unsupported)?;
         self.status.state = State::StartingUhbrVideo(stream);
-        match self
-            .uhbr_video_start(io, link, stream, blank, payload, sdp)
-            .await
+        match crate::out_of_line::boxed!(
+            self.uhbr_video_start(io, link, stream, blank, payload, sdp)
+        )
+        .await
         {
             Ok(running) => {
                 self.status.uhbr_video_running = Some(running);
@@ -850,9 +852,10 @@ impl<I: Io> Engine<I> {
         let timeout = blank.timeout_us()?;
         self.status.state = State::StartingUhbrVideo(stream);
         let result = async {
-            let timing = self
-                .uhbr_stream_prepare(&link, stream, blank, timeout, sdp)
-                .await?;
+            let timing = crate::out_of_line::boxed!(
+                self.uhbr_stream_prepare(&link, stream, blank, timeout, sdp)
+            )
+            .await?;
             let ready = UhbrVideoRunning {
                 link,
                 stream,
@@ -1293,9 +1296,10 @@ impl Otg {
             .map_err(Error::PipeClocks)?;
         dccg.route_hpo_stream(regs, clocks, stream, pipe, path.transmitter)
             .map_err(Error::PipeClocks)?;
-        self.0
-            .prepare_uhbr_mst_stream_with(path, stream, pipe, clock, slots, sdp)
-            .await
+        crate::out_of_line::boxed!(self
+            .0
+            .prepare_uhbr_mst_stream_with(path, stream, pipe, clock, slots, sdp))
+        .await
     }
     /// Unblank the selected display's prepared MST stream, its payload
     /// added.

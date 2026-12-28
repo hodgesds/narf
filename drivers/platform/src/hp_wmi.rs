@@ -233,9 +233,12 @@ fn perform_query_raw(
     args_buf[16..20].copy_from_slice(&data);
     let mid = encode_outsize_for_pvsz(output.len()).ok_or(HpWmiError::OutputTooLarge)?;
     let guid = bios_guid().ok_or(HpWmiError::NoBiosGuid)?;
-    let reply =
-        narf_aml::wmi::invoke_method(&guid, mid, &[narf_aml::Value::Buffer(args_buf.to_vec())])
-            .map_err(|_| HpWmiError::Aml)?;
+    let reply = narf_aml::wmi::invoke_method(
+        &guid,
+        mid,
+        &[narf_aml::Value::Buffer(narf_aml::shared_bytes(&args_buf))],
+    )
+    .map_err(|_| HpWmiError::Aml)?;
     let buf = match reply {
         narf_aml::Value::Buffer(b) => b,
         _ => return Err(HpWmiError::BadReply),

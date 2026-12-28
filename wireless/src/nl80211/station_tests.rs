@@ -1025,7 +1025,7 @@ fn smoke_nl80211_ext_power_reg_interface_station() -> TestResult {
     // decodes back.
     let mut i = Vec::new();
     push_attr(&mut i, 3, &r.ifindex.to_ne_bytes());
-    let iface = super::super::handle_in(NL80211_CMD_GET_INTERFACE, &i, false, 0).ok();
+    let iface = super::super::handle_in(NL80211_CMD_GET_INTERFACE, &i, None, 0).ok();
     let wdev = ((wiphy as u64) << 32) | u64::from(r.ifindex.max(1));
     let got = iface
         .as_ref()

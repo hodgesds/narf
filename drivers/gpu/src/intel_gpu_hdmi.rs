@@ -2045,12 +2045,14 @@ pub mod tests {
             connector_type_id: 1,
             status: ConnectorStatus::Connected,
             encoder_id: Some(2),
-            modes: alloc::vec![crate::Mode {
+            modes: [crate::Mode {
                 width: 64,
                 height: 32,
                 refresh_hz: 60,
                 bpp: 32,
-            }],
+            }]
+            .into_iter()
+            .collect(),
         });
         crate::intel_gpu_hdmi_kms::register_hdmi_connectors(
             &mut card,

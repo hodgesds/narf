@@ -180,7 +180,7 @@ pub fn brport_sysfs_store(name: &str, attr: &str, buf: &[u8]) -> Result<(), i32>
     };
     // What is beyond 32 bits is out of range for every option.
     let value = u32::try_from(value).unwrap_or(u32::MAX);
-    let ifindex = port::set(&bridge, name, &BTreeMap::from([(kind, value)]))?;
-    crate::netlink_route::bridge::ifinfo_notify(crate::netlink_route::RTM_NEWLINK, ifindex);
+    let uid = port::set(&bridge, name, &BTreeMap::from([(kind, value)]))?;
+    crate::netlink_route::bridge::ifinfo_notify(crate::netlink_route::RTM_NEWLINK, uid);
     Ok(())
 }

@@ -13,6 +13,7 @@
 
 use alloc::vec::Vec;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use super::dump::{
     attr_u32, nlmsg_parse, ExtAck, Pol, Policy, Tb, NL_VALIDATE_DEPRECATED_STRICT,
@@ -59,11 +60,11 @@ struct NsId {
 }
 
 /// Every id, in the order of `(net, id)`.
-static IDS: IrqSafeSpinLock<Vec<NsId>> = IrqSafeSpinLock::new(Vec::new());
+static IDS: IrqSafeSpinLock<TcbVec<NsId>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// The namespaces that end: they get no id any more and give none. Taken under
 /// [`IDS`].
-static ENDING: IrqSafeSpinLock<Vec<u64>> = IrqSafeSpinLock::new(Vec::new());
+static ENDING: IrqSafeSpinLock<TcbVec<u64>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// The ids that namespace `net` has.
 fn ids_of(ids: &[NsId], net: u64) -> &[NsId] {
@@ -82,7 +83,12 @@ fn find(ids: &[NsId], net: u64, peer: u64) -> Option<i32> {
 
 /// `alloc_netid`: `want`, or without one the lowest id that is free. `None` when
 /// `want` is taken.
-fn insert(ids: &mut Vec<NsId>, net: u64, peer: u64, want: Option<i32>) -> Option<i32> {
+fn insert(
+    ids: &mut narf_lib::tcb_arena::TcbVec<NsId>,
+    net: u64,
+    peer: u64,
+    want: Option<i32>,
+) -> Option<i32> {
     let mut id = want.unwrap_or(0);
     let mut at = ids.partition_point(|at| (at.net, at.id) < (net, id));
     while ids.get(at).is_some_and(|at| at.net == net && at.id == id) {
@@ -319,15 +325,27 @@ pub(super) fn parse_dump(req: &[u8], extack: &mut ExtAck) -> Result<Tb, i32> {
     nlmsg_parse(req, RTGENMSG_LEN, &RTNL_NET_POLICY, validate, extack)
 }
 
-/// `rtnl_net_dumpid`: a message for each id of `target`, which is `net` itself or a
-/// namespace that a sender in `net` asks about.
-pub(super) fn dump(net: u64, target: Option<u64>, seq: u32) -> Vec<Vec<u8>> {
+/// `rtnl_net_dumpid`: a message for each of the next few ids behind `last` of
+/// `target`, which is `net` itself or a namespace that a sender in `net` asks about.
+pub(super) fn dump(
+    net: u64,
+    target: Option<u64>,
+    seq: u32,
+    last: Option<i32>,
+) -> Vec<(i32, Vec<u8>)> {
+    const TAKEN: usize = 32;
     let of = target.unwrap_or(net);
-    let ids: Vec<NsId> = ids_of(&IDS.lock(), of).to_vec();
+    let ids: Vec<NsId> = {
+        let ids = IDS.lock();
+        let ids = ids_of(&ids, of);
+        let from = ids.partition_point(|at| last.is_some_and(|last| at.id <= last));
+        ids[from..].iter().take(TAKEN).copied().collect()
+    };
     ids.into_iter()
         .map(|at| {
             let current = target.map(|_| peernet2id(net, at.peer));
-            message(RTM_NEWNSID, NLM_F_MULTI, seq, at.id, current)
+            let message = message(RTM_NEWNSID, NLM_F_MULTI, seq, at.id, current);
+            (at.id, message)
         })
         .collect()
 }
@@ -576,11 +594,11 @@ mod tests {
                 return Err("a peer of the same namespace has an id");
             }
 
-            // The peer moves: both ends tell where the other one is. Its number is
-            // its own, and that of another device is taken.
+            // The peer moves: both ends tell where the other one is. It gets the
+            // number of the request, but not that of a device there.
             let by_fd = [(link_ops::IFLA_NET_NS_FD as usize, 1)];
             let new_ifindex = super::super::IFLA_NEW_IFINDEX as usize;
-            for (index, want) in [(0, -34), (1, -16), (near, -95)] {
+            for (index, want) in [(0, -34), (1, -16)] {
                 let attrs = [by_fd[0], (new_ifindex, index)];
                 let (replies, _) = ask(RTM_SETLINK, 0, &head(far), &attrs, false);
                 let errno = replies.first().and_then(|reply| reply.get(16..20));
@@ -588,7 +606,9 @@ mod tests {
                     return Err("IFLA_NEW_IFINDEX was not refused");
                 }
             }
-            let (_, told) = ask(RTM_SETLINK, 0, &head(far), &by_fd, false);
+            let move_as = [by_fd[0], (new_ifindex, 4040)];
+            let (_, told) = ask(RTM_SETLINK, 0, &head(far), &move_as, false);
+            let far = index(FIRST, "veth0");
             let gone = told
                 .iter()
                 .find(|(_, message)| kind_of(message) == RTM_DELLINK);
@@ -597,6 +617,7 @@ mod tests {
             if id != Some(peernet2id(NET, FIRST))
                 || id == Some(NOT_ASSIGNED)
                 || attr(gone, 16, new_ifindex) != Some(far)
+                || far != 4040
             {
                 return Err("RTM_DELLINK does not tell where the device went");
             }

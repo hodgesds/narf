@@ -556,6 +556,11 @@ pub(crate) fn pm_resume() -> Result<(), DevicePmError> {
 /// leave the ports alone meanwhile.
 fn resume_channels() -> Result<(), DevicePmError> {
     resume_decode_state();
+    if STATE.initialized.load(Ordering::Acquire) || crate::i8042_mouse::is_initialized() {
+        // `i8042_controller_check`: a byte from before would pass for the answer
+        // to the first command.
+        flush_output();
+    }
     if STATE.initialized.load(Ordering::Acquire) {
         if enable_keyboard_channel().is_err() {
             return Err(DevicePmError::DriverError);

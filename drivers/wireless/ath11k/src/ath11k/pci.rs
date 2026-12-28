@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! ath11k PCI probe.
 //!
@@ -1484,9 +1485,8 @@ fn spawn_mhi_task(s: MhiStart) {
 /// the post-reset bus-master step enable what they own. The module build
 /// gets the same from `narf_pci_prepare_probe`.
 fn pci_enable_device(device: &BusDevice, cap: &Cap<BusDeviceCap, Write>) -> Result<(), ProbeError> {
-    narf_bus::pci::prepare_memory_probe(cap, device)
-        .map(|_| ())
-        .map_err(|_| ProbeError::PciConfiguration)
+    narf_bus::pci::prepare_memory_probe(cap, device).map_err(|_| ProbeError::PciConfiguration)?;
+    super::platform::dma::configure(device).map_err(|_| ProbeError::PciConfiguration)
 }
 
 #[cfg(feature = "builtin")]
@@ -1670,15 +1670,16 @@ unsafe fn alloc_msi(
     for i in 0..state.n_vectors {
         let v = state.base_irq + i;
         match mhi_vector_cookie(state.config, state.ep_base_data, state.n_vectors, i) {
-            Some(cookie) => crate::ath11k::platform::irq::install_handler_named(
+            Some(cookie) => crate::ath11k::platform::irq::install_handler_named_domain(
                 v,
                 "ath11k-mhi",
                 cookie,
                 mhi_msi_irq,
+                9,
             ),
-            None => {
-                crate::ath11k::platform::irq::install_handler_named(v, "ath11k", i as u64, msi_irq)
-            }
+            None => crate::ath11k::platform::irq::install_handler_named_domain(
+                v, "ath11k", i as u64, msi_irq, 9,
+            ),
         }
     }
     // SAFETY: caller owns cfg space exclusively.

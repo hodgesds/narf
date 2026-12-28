@@ -94,7 +94,10 @@ pub(super) fn sink_writes(writes: &[(u64, u32)]) -> Vec<(u64, u32)> {
         .collect()
 }
 
-pub(super) fn present_once(device: &Device<MockPlatform>, object: Arc<GemObject>) {
+pub(super) fn present_once(
+    device: &Device<MockPlatform>,
+    object: narf_lib::tcb_arena::TcbArc<GemObject>,
+) {
     let mut session = complete(device.session()).unwrap();
     complete(session.present(object, geometry())).unwrap();
 }

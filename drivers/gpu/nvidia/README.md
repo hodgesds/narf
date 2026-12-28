@@ -40,3 +40,10 @@ access, `narf-edid` and `narf-graphics` for mode and scanout support,
 and `narf-firmware` and `narf-crypto` for loading and verifying the
 signed GPU microcode. A `kernel-test` feature gates its in-kernel
 smoke tests.
+
+GSP image construction (`build_gsp_image`), ring initialization
+(`GspRings::init`) and `boot_gsp_full` require the selected GPU's `DmaDevice`.
+Image pages, radix tables and rings retain scoped DMA buffers: GSP-facing
+addresses are requester IOVAs, while CPU writes use the buffers' CPU views.
+The public contract is in `drivers/gpu/specification/spec.md` §3; the old
+`specification/nvidia_gpu.md` is a historical codec record.

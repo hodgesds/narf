@@ -1362,7 +1362,7 @@ impl Gen9IrqCore {
 /// The owner's controller: the window and the core under one lock, which
 /// the hard handler and the service pass share.
 pub(crate) struct Controller<M> {
-    inner: narf_lib::sync::IrqSafeSpinLock<(M, Gen9IrqCore)>,
+    inner: narf_lib::sync::SharedRegistryLock<(M, Gen9IrqCore)>,
 }
 
 impl<M: MmioWindow> Controller<M> {
@@ -1388,13 +1388,13 @@ type Window = crate::intel_gpu_gt_hw::AuthorizedWindow;
 /// One installed owner: the controller, its MSI route and vector.
 struct Installed {
     controller: alloc::sync::Arc<Controller<Window>>,
-    route: narf_lib::sync::IrqSafeSpinLock<crate::intel_gpu_gt_irq::PciMsi>,
+    route: narf_lib::sync::SharedRegistryLock<crate::intel_gpu_gt_irq::PciMsi>,
     vector: u8,
     bar: narf_bus::MmioRegion,
 }
 
-static OWNER: narf_lib::sync::IrqSafeSpinLock<Option<alloc::sync::Arc<Installed>>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static OWNER: narf_lib::sync::SharedRegistryLock<Option<alloc::sync::Arc<Installed>>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 
 fn owner() -> Option<alloc::sync::Arc<Installed>> {
     OWNER.lock().clone()
@@ -1542,7 +1542,7 @@ pub(crate) fn install(
         EARLY_UNDERRUN_REPORTING.load(core::sync::atomic::Ordering::Acquire),
     );
     let controller = alloc::sync::Arc::new(Controller {
-        inner: narf_lib::sync::IrqSafeSpinLock::new((window, core)),
+        inner: narf_lib::sync::SharedRegistryLock::new((window, core)),
     });
     if route.program(vector).is_err() {
         // Uncertain PCI delivery (the disable did not take) keeps its vector.
@@ -1551,15 +1551,16 @@ pub(crate) fn install(
         }
         return false;
     }
-    narf_interrupts::dispatch::install_handler_named(
+    narf_interrupts::dispatch::install_handler_named_domain(
         vector,
         "intel-gen9",
         alloc::sync::Arc::as_ptr(&controller) as u64,
         handler::<Window>,
+        11,
     );
     let installed = alloc::sync::Arc::new(Installed {
         controller,
-        route: narf_lib::sync::IrqSafeSpinLock::new(route),
+        route: narf_lib::sync::SharedRegistryLock::new(route),
         vector,
         bar,
     });
@@ -1573,7 +1574,10 @@ pub(crate) fn install(
     }
     *OWNER.lock() = Some(installed.clone());
     narf_power::system_pm::register_async_system_pm(PM_NAME, alloc::sync::Arc::new(SystemPm));
-    let _ = narf_scheduler::spawn(service_task(installed));
+    // DRIVER_2: display IRQ service on this GPU's registers; the
+    // HPD pass it may run is the same one the scoped HPD drain runs.
+    let _ =
+        narf_scheduler::spawn_in_domain(service_task(installed), narf_lib::id::DomainId::DRIVER_2);
     log("Gen9 interrupts installed: hotplug and display interrupts are delivered");
     true
 }

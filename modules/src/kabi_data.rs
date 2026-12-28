@@ -48,7 +48,6 @@
 //! an unloading module is never entered: the call fails and the frame is
 //! taken back and dropped.
 
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -207,12 +206,15 @@ pub(crate) struct OwnerEntry {
     pub(crate) obj: OwnerObj,
 }
 
-pub(crate) static OWNER_OBJS: IrqSafeSpinLock<BTreeMap<u64, OwnerEntry>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+/// Arena-backed (was `BTreeMap`): handles are monotonic and the
+/// table is small, so a linear-scan `TcbVec` of pairs keeps the
+/// buffer out of the registering module's domain.
+pub(crate) static OWNER_OBJS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u64, OwnerEntry)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 pub(crate) fn owner_insert(owner: u64, obj: OwnerObj) -> u64 {
     let h = next_handle();
-    OWNER_OBJS.lock().insert(h, OwnerEntry { owner, obj });
+    OWNER_OBJS.lock().push((h, OwnerEntry { owner, obj }));
     h
 }
 
@@ -220,17 +222,17 @@ pub(crate) fn owner_insert(owner: u64, obj: OwnerObj) -> u64 {
 pub(crate) fn owner_release(owner: u64, h: u64) -> bool {
     let removed = {
         let mut g = OWNER_OBJS.lock();
-        match g.get(&h) {
-            Some(e) if e.owner == owner => g.remove(&h),
-            _ => None,
-        }
+        g.iter()
+            .position(|(k, e)| *k == h && e.owner == owner)
+            .map(|i| g.swap_remove(i).1)
     };
     removed.is_some()
 }
 
 /// Kernel TX queue `h` of `owner`.
 pub(crate) fn owner_txq(owner: u64, h: u64) -> Option<Arc<TxQueue>> {
-    match OWNER_OBJS.lock().get(&h) {
+    let g = OWNER_OBJS.lock();
+    match g.iter().find(|(k, _)| *k == h).map(|(_, e)| e) {
         Some(OwnerEntry {
             owner: o,
             obj: OwnerObj::TxQueue(q),
@@ -241,7 +243,8 @@ pub(crate) fn owner_txq(owner: u64, h: u64) -> Option<Arc<TxQueue>> {
 
 /// Kernel TX pool `h` of `owner`.
 pub(crate) fn owner_pool(owner: u64, h: u64) -> Option<Arc<narf_io::pool::DmaPool>> {
-    match OWNER_OBJS.lock().get(&h) {
+    let g = OWNER_OBJS.lock();
+    match g.iter().find(|(k, _)| *k == h).map(|(_, e)| e) {
         Some(OwnerEntry {
             owner: o,
             obj: OwnerObj::Pool(p),
@@ -254,14 +257,18 @@ pub(crate) fn owner_pool(owner: u64, h: u64) -> Option<Arc<narf_io::pool::DmaPoo
 /// stack reference to a queue or pool (a queued skb's `TxAccount`, a built
 /// frame) keeps that object alive on its own, without module code.
 pub fn retire_owner(owner: u64) {
-    let removed: Vec<OwnerEntry> = {
+    let removed: narf_lib::tcb_arena::TcbVec<OwnerEntry> = {
         let mut g = OWNER_OBJS.lock();
-        let keys: Vec<u64> = g
-            .iter()
-            .filter(|(_, e)| e.owner == owner)
-            .map(|(k, _)| *k)
-            .collect();
-        keys.into_iter().filter_map(|k| g.remove(&k)).collect()
+        let mut removed = narf_lib::tcb_arena::TcbVec::new();
+        let mut i = 0;
+        while i < g.len() {
+            if g[i].1.owner == owner {
+                removed.push(g.swap_remove(i).1);
+            } else {
+                i += 1;
+            }
+        }
+        removed
     };
     drop(removed);
 }
@@ -363,12 +370,36 @@ pub const POOL_MAX_BUF: usize = 64 * 1024;
 pub const POOL_MAX_CAP: usize = 256;
 
 /// A kernel pool of up to `cap` coherent `buf_len`-byte buffers in `domain`
-/// (the module's effective domain). 0 on bad sizes.
+/// (the module's effective domain). 0 on bad sizes, and always 0 in
+/// `IommuMode::PerDomain`: an unscoped pool has no requester, so its
+/// prefill would refuse and the pool would stay silently empty. Use
+/// [`pool_create_for`] there.
 pub fn pool_create(owner: u64, buf_len: usize, cap: usize, domain: DomainId) -> u64 {
     if buf_len == 0 || buf_len > POOL_MAX_BUF || cap == 0 || cap > POOL_MAX_CAP {
         return 0;
     }
+    if !narf_io::iommu::mode().identity_dma_allowed() {
+        return 0;
+    }
     let pool = Arc::new(narf_io::pool::DmaPool::new(buf_len, domain, cap));
+    owner_insert(owner, OwnerObj::Pool(pool))
+}
+
+/// Device-scoped variant of `pool_create`; sizes and authority fail closed.
+pub fn pool_create_for(
+    owner: u64,
+    device: u64,
+    buf_len: usize,
+    cap: usize,
+    domain: DomainId,
+) -> u64 {
+    if buf_len == 0 || buf_len > POOL_MAX_BUF || cap == 0 || cap > POOL_MAX_CAP {
+        return 0;
+    }
+    let Ok(dma) = narf_bus::driver_match::module_dma_device(owner, device, 32) else {
+        return 0;
+    };
+    let pool = Arc::new(narf_io::pool::DmaPool::new_for(dma, buf_len, domain, cap));
     owner_insert(owner, OwnerObj::Pool(pool))
 }
 
@@ -391,8 +422,12 @@ pub fn pool_op(owner: u64, h: u64, op: u32, arg: u64) -> i64 {
 
 /// What a device slab slot holds.
 pub(crate) enum Held {
-    /// An owned frame the module holds (`buff->skb`).
-    Frame(narf_net::Frame),
+    /// An owned frame the module holds (`buff->skb`). Boxed in the
+    /// TCB arena like the slab storage itself: `Frame` is 224+ bytes
+    /// against the other variants' 16, and arena storage keeps the
+    /// parked frame reachable from every domain scope that can take
+    /// it back out.
+    Frame(narf_lib::tcb_arena::TcbBox<narf_net::Frame>),
     /// A sender's timestamp request the module holds.
     Tstamp(Arc<narf_net::raw_sock::TxTstamp>),
     /// A sender's byte charge riding a frame the module built
@@ -404,8 +439,8 @@ pub(crate) enum Held {
 /// Generation-checked slab: a handle is `generation << 32 | index + 1`.
 #[derive(Default)]
 pub(crate) struct Slab {
-    slots: Vec<(u32, Option<Held>)>,
-    free: Vec<u32>,
+    slots: narf_lib::tcb_arena::TcbVec<(u32, Option<Held>)>,
+    free: narf_lib::tcb_arena::TcbVec<u32>,
     live: usize,
 }
 
@@ -447,10 +482,13 @@ impl Slab {
         self.live
     }
 
-    fn drain(&mut self) -> Vec<Held> {
+    fn drain(&mut self) -> narf_lib::tcb_arena::TcbVec<Held> {
         self.free.clear();
         self.live = 0;
-        self.slots.drain(..).filter_map(|(_, v)| v).collect()
+        core::mem::take(&mut self.slots)
+            .into_iter()
+            .filter_map(|(_, v)| v)
+            .collect()
     }
 }
 
@@ -460,14 +498,15 @@ pub(crate) struct DevData {
     pub(crate) token: u64,
     pub(crate) slab: Slab,
     /// The interface's owned-frame path (`narf_netif_set_tx_frame_callback`).
-    pub(crate) tx: Option<Arc<ModuleTx>>,
+    pub(crate) tx: Option<narf_lib::tcb_arena::TcbArc<ModuleTx>>,
     /// The registry adapter (`narf_netif_publish_rings`).
-    pub(crate) rings: Option<Arc<crate::kabi_data_rx::RingState>>,
+    pub(crate) rings: Option<narf_lib::tcb_arena::TcbArc<crate::kabi_data_rx::RingState>>,
     /// The `ndo_bpf` registration (`narf_netif_set_xdp`), by interface name.
-    pub(crate) xdp_iface: Option<String>,
+    pub(crate) xdp_iface: Option<narf_lib::tcb_arena::TcbString>,
 }
 
-pub(crate) static DEVS: IrqSafeSpinLock<Vec<DevData>> = IrqSafeSpinLock::new(Vec::new());
+pub(crate) static DEVS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<DevData>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Run `f` on `(owner, token)`'s state, created on first use.
 pub(crate) fn with_dev<R>(owner: u64, token: u64, f: impl FnOnce(&mut DevData) -> R) -> R {
@@ -544,7 +583,7 @@ pub fn retire_token(owner: u64, token: u64) {
     }
     for held in dev.slab.drain() {
         if let Held::Frame(frame) = held {
-            core::mem::forget(frame.into_parts().0);
+            core::mem::forget(frame.into_inner().into_parts().0);
         }
     }
 }
@@ -557,12 +596,13 @@ pub(crate) struct ModuleTx {
     pub(crate) owner: u64,
     pub(crate) token: u64,
     pub(crate) ifindex: u32,
-    pub(crate) name: String,
+    pub(crate) name: narf_lib::tcb_arena::TcbString,
     xmit: ModuleTxFrameFn,
+    dma: narf_io::DmaDevice,
     /// The module's effective domain (a copied frame's buffer).
     domain: DomainId,
     /// The pools of [`set_tx_pools`], in queue order (`try_xmit_copy`).
-    pools: IrqSafeSpinLock<Vec<Arc<narf_io::pool::DmaPool>>>,
+    pools: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Arc<narf_io::pool::DmaPool>>>,
 }
 
 impl core::fmt::Debug for ModuleTx {
@@ -585,17 +625,23 @@ impl ModuleTx {
         &self,
         q: u16,
         mode: u32,
-        frame: narf_net::Frame,
+        mut frame: narf_net::Frame,
         meta: narf_net::TxMeta,
     ) -> Result<(), (TxRefusal, Option<narf_net::Frame>)> {
         if !narf_bus::driver_match::module_device_live(self.owner, self.token) {
             return Err((TxRefusal::Dropped, Some(frame)));
         }
+        if frame.prepare_dma_in(&self.dma, self.domain).is_err() {
+            return Err((TxRefusal::Dropped, Some(frame)));
+        }
         let tstamp = frame.tx_tstamp().cloned();
+        // Box before taking the DEVS lock: the arena allocation must
+        // not run under the spinlock that guards every device slab.
+        let boxed = narf_lib::tcb_arena::TcbBox::new(frame);
         let parked = with_dev_opt(self.owner, self.token, |d| {
             let ts = tstamp.map_or(0, |t| d.slab.insert(Held::Tstamp(t)));
-            let rec = frame_record(&frame, ts);
-            (d.slab.insert(Held::Frame(frame)), ts, rec)
+            let rec = frame_record(&boxed, ts);
+            (d.slab.insert(Held::Frame(boxed)), ts, rec)
         });
         let Some((h, ts, rec)) = parked else {
             // No device state: the frame was moved into the closure and
@@ -622,7 +668,7 @@ impl ModuleTx {
                 let _ = slab_take(self.owner, self.token, ts);
             }
             match slab_take(self.owner, self.token, h) {
-                Some(Held::Frame(f)) => Some(f),
+                Some(Held::Frame(f)) => Some(f.into_inner()),
                 _ => None,
             }
         };
@@ -725,7 +771,7 @@ impl ModuleTx {
                 q,
             ));
         }
-        let mut buf = narf_io::alloc_coherent(bytes.len(), self.domain).ok()?;
+        let mut buf = self.dma.alloc_coherent(bytes.len(), self.domain).ok()?;
         buf.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
         Some(narf_net::Frame::new(buf, bytes.len() as u32))
     }
@@ -765,18 +811,23 @@ pub fn set_tx_frame_callback(
         Ok(n) => n,
         Err(e) => return e,
     };
+    let dma = match narf_bus::driver_match::module_dma_device(owner, dev, 32) {
+        Ok(dma) => dma,
+        Err(error) => return error,
+    };
     with_dev(owner, dev, |d| {
         if d.tx.is_some() {
             return EBUSY;
         }
-        d.tx = Some(Arc::new(ModuleTx {
+        d.tx = Some(narf_lib::tcb_arena::TcbArc::new(ModuleTx {
             owner,
             token: dev,
             ifindex,
-            name,
+            name: narf_lib::tcb_arena::TcbString::copy_from_str(&name),
             xmit: callback,
+            dma,
             domain,
-            pools: IrqSafeSpinLock::new(Vec::new()),
+            pools: IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new()),
         }));
         0
     })
@@ -784,7 +835,11 @@ pub fn set_tx_frame_callback(
 
 /// The interface's owned-frame path; `-EOPNOTSUPP` before
 /// [`set_tx_frame_callback`].
-pub(crate) fn module_tx(owner: u64, dev: u64, ifindex: u32) -> Result<Arc<ModuleTx>, i32> {
+pub(crate) fn module_tx(
+    owner: u64,
+    dev: u64,
+    ifindex: u32,
+) -> Result<narf_lib::tcb_arena::TcbArc<ModuleTx>, i32> {
     if !narf_bus::driver_match::module_device_live(owner, dev) {
         return Err(ENODEV);
     }
@@ -821,7 +876,7 @@ pub fn set_tx_pools(
     if resolved.iter().any(|p| headroom >= p.buf_len()) {
         return EINVAL;
     }
-    *tx.pools.lock() = resolved.clone();
+    *tx.pools.lock() = resolved.iter().cloned().collect();
     narf_net::iface::enable_zero_copy_tx_context(
         &tx.name,
         dev,
@@ -837,7 +892,7 @@ pub fn set_tx_pools(
 
 /// The module's `TxBackpressure` (`narf_netif_set_tx_backpressure`).
 pub(crate) struct ModuleTxBackpressure {
-    tx: Arc<ModuleTx>,
+    tx: narf_lib::tcb_arena::TcbArc<ModuleTx>,
     query: ModuleTxQueryFn,
     select: ModuleTxSelectFn,
     flags: u32,
@@ -1008,7 +1063,7 @@ pub fn frame_recycle(owner: u64, dev: u64, h: u64, pool: u64) -> i32 {
     };
     match slab_take_if(owner, dev, h, |v| matches!(v, Held::Frame(_))) {
         Some(Held::Frame(f)) => {
-            p.release(f.into_parts().0);
+            p.release(f.into_inner().into_parts().0);
             0
         }
         _ => EINVAL,

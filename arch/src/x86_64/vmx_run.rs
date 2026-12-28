@@ -561,9 +561,25 @@ pub fn compute_controls(caps: &VmxCapabilityMsrs) -> Result<Controls, VmxError> 
     // must come back). PAT/perf-global/debug-control loads stay
     // off: guest WRMSR to them exits via the bitmap and is
     // denied, so host values are never guest-modified.
-    let exit_desired = vmx::exit_ctl::HOST_ADDRESS_SPACE_SIZE
+    //
+    // PKRS is the exception: every VM exit saves IA32_PKRS into
+    // the guest-state field whether software asks or not, so
+    // without the load controls a guest that changed PKRS (or a
+    // guest value loaded on entry) would leak into the host's
+    // domain rights. When the part offers both load controls
+    // they are taken together — entry loads the guest field,
+    // exit loads the host field, which `run_once` refreshes
+    // from the live MSR before every entry. A part offering
+    // neither (no PKS) leaves both clear and the fields are
+    // never written.
+    let pkrs_load = caps.vm_exit.can_enable(vmx::exit_ctl::LOAD_IA32_PKRS)
+        && caps.vm_entry.can_enable(vmx::entry_ctl::LOAD_IA32_PKRS);
+    let mut exit_desired = vmx::exit_ctl::HOST_ADDRESS_SPACE_SIZE
         | vmx::exit_ctl::SAVE_IA32_EFER
         | vmx::exit_ctl::LOAD_IA32_EFER;
+    if pkrs_load {
+        exit_desired |= vmx::exit_ctl::LOAD_IA32_PKRS;
+    }
     for (bit, name) in [
         (
             vmx::exit_ctl::HOST_ADDRESS_SPACE_SIZE,
@@ -577,7 +593,10 @@ pub fn compute_controls(caps: &VmxCapabilityMsrs) -> Result<Controls, VmxError> 
 
     // Entry: load guest EFER; IA32E-mode guest off (32-bit
     // protected-mode guest). No SMM entry, no debug-control load.
-    let entry_desired = vmx::entry_ctl::LOAD_IA32_EFER;
+    let mut entry_desired = vmx::entry_ctl::LOAD_IA32_EFER;
+    if pkrs_load {
+        entry_desired |= vmx::entry_ctl::LOAD_IA32_PKRS;
+    }
     require(
         caps.vm_entry,
         vmx::entry_ctl::LOAD_IA32_EFER,
@@ -838,6 +857,11 @@ pub struct GuestConfig {
     /// Virtual-processor ID; 0 is reserved for the host and
     /// refused.
     pub vpid: u16,
+    /// Guest IA32_PKRS loaded on entry when the PKRS load
+    /// controls are set (low 32 bits defined). Ignored on a
+    /// part without them. The P1 guest runs paging-off, so this
+    /// is state save/restore, not guest enforcement.
+    pub pkrs: u64,
 }
 
 /// EPTP value for a 4-level EPT root (SDM, "EPT Translation
@@ -928,6 +952,11 @@ pub struct HostState {
     pub sysenter_eip: u64,
     pub efer: u64,
     pub pat: u64,
+    /// Host IA32_PKRS at capture (0 when CR4.PKS is clear, where
+    /// the MSR does not exist). Written to the host-state field
+    /// only when the exit load control is set, and refreshed by
+    /// `Vcpu::run_once` before every entry.
+    pub pkrs: u64,
 }
 
 /// A CPU's GDTR, limit included. A VM exit loads its base from
@@ -1053,6 +1082,10 @@ pub unsafe fn capture_host_state() -> HostState {
         s.sysenter_eip = msr::rdmsr(MSR_IA32_SYSENTER_EIP);
         s.efer = msr::rdmsr(msr::IA32_EFER);
         s.pat = msr::rdmsr(MSR_IA32_PAT);
+        // IA32_PKRS exists only with CR4.PKS (bit 24).
+        if s.cr4 & (1 << 24) != 0 {
+            s.pkrs = msr::rdmsr(msr::IA32_PKRS);
+        }
     }
     s
 }
@@ -1195,6 +1228,9 @@ pub fn build_vmcs_writes(
     // 32-bit guest: EFER LME/LMA clear. NXE clear (no paging).
     w.push(field::GUEST_IA32_EFER, 0);
     w.push(field::GUEST_IA32_PERF_GLOBAL_CTRL, 0);
+    if controls.entry & vmx::entry_ctl::LOAD_IA32_PKRS != 0 {
+        w.push(field::GUEST_IA32_PKRS, config.pkrs & 0xFFFF_FFFF);
+    }
     for (limit_field, rights_field, rights) in [
         (
             field::GUEST_ES_LIMIT,
@@ -1282,6 +1318,9 @@ pub fn build_vmcs_writes(
     w.push(field::HOST_IA32_PAT, host.pat);
     w.push(field::HOST_IA32_EFER, host.efer);
     w.push(field::HOST_IA32_PERF_GLOBAL_CTRL, 0);
+    if controls.exit & vmx::exit_ctl::LOAD_IA32_PKRS != 0 {
+        w.push(field::HOST_IA32_PKRS, host.pkrs & 0xFFFF_FFFF);
+    }
     w.push(field::HOST_IA32_SYSENTER_CS, host.sysenter_cs as u64);
     w.push(field::HOST_CR0, host.cr0);
     w.push(field::HOST_CR3, host.cr3);
@@ -1449,6 +1488,13 @@ pub fn filter_cpuid(leaf: u32, host: (u32, u32, u32, u32)) -> (u32, u32, u32, u3
     let (eax, ebx, mut ecx, edx) = host;
     if leaf == 1 {
         ecx &= !vmx::CPUID_LEAF1_ECX_VMX;
+        ecx &= !(1 << 31);
+    }
+    if leaf == 7 {
+        // PKS (ECX bit 31) is not offered to the P1 guest: its
+        // PKRS state is saved/restored by the load controls, but
+        // guest CR4.PKS enforcement is the general path's
+        // (`vmx_guest`), not this fixture's.
         ecx &= !(1 << 31);
     }
     (eax, ebx, ecx, edx)
@@ -1714,6 +1760,9 @@ pub struct Vcpu {
     state: VcpuState,
     base_primary: u32,
     primary_caps: ControlCaps,
+    /// Entry/exit controls as built, for the PKRS load check.
+    entry_controls: u32,
+    exit_controls: u32,
     interrupt_window: bool,
     nmi_window: bool,
     pending_injection: Option<(u32, u32)>,
@@ -1731,6 +1780,42 @@ impl Vcpu {
 
     pub fn regs_mut(&mut self) -> &mut GuestRegs {
         &mut self.regs
+    }
+
+    /// True when both PKRS load controls are set, so entry loads
+    /// the guest IA32_PKRS field and exit loads the host field
+    /// (and every exit saves the guest value back).
+    pub fn pkrs_load_enabled(&self) -> bool {
+        self.entry_controls & vmx::entry_ctl::LOAD_IA32_PKRS != 0
+            && self.exit_controls & vmx::exit_ctl::LOAD_IA32_PKRS != 0
+    }
+
+    /// Guest IA32_PKRS as saved by the last exit (or as built).
+    /// `None` when the load controls are off — the field may not
+    /// exist on such a part, so it is not read.
+    ///
+    /// # Safety
+    /// Same contract as [`Self::run_once`]: VMCS current.
+    pub unsafe fn guest_pkrs(&self) -> Option<u64> {
+        if !self.pkrs_load_enabled() {
+            return None;
+        }
+        // SAFETY: VMCS current; field exists when the load
+        // controls were offered and set.
+        let (value, flags) = unsafe { vmread(field::GUEST_IA32_PKRS) };
+        vmx_succeeded(flags).then_some(value & 0xFFFF_FFFF)
+    }
+
+    /// Set the guest IA32_PKRS the next entry loads. No-op when
+    /// the load controls are off.
+    ///
+    /// # Safety
+    /// Same contract as [`Self::run_once`]: VMCS current.
+    pub unsafe fn set_guest_pkrs(&mut self, pkrs: u64) {
+        if self.pkrs_load_enabled() {
+            // SAFETY: as `guest_pkrs`.
+            unsafe { vmwrite(field::GUEST_IA32_PKRS, pkrs & 0xFFFF_FFFF) };
+        }
     }
 
     /// Build a vCPU: zero and header the VMCS page, fill the MSR
@@ -1808,6 +1893,8 @@ impl Vcpu {
             state: VcpuState::Created,
             base_primary: cpu.controls.primary,
             primary_caps: cpu.caps.primary_proc_based,
+            entry_controls: cpu.controls.entry,
+            exit_controls: cpu.controls.exit,
             interrupt_window: false,
             nmi_window: false,
             pending_injection: None,
@@ -1874,6 +1961,23 @@ impl Vcpu {
             });
         }
         let (info, code) = self.pending_injection.take().unwrap_or((0, 0));
+        // Refresh the host PKRS field from the live MSR: the host
+        // value changes with domain scopes between exits, and a
+        // stale field would restore yesterday's rights on the
+        // next exit (Linux `vmx_sync_vmcs_host_state`).
+        if self.exit_controls & vmx::exit_ctl::LOAD_IA32_PKRS != 0 {
+            // SAFETY: CPL=0; IA32_PKRS exists only with CR4.PKS.
+            let host_pkrs = unsafe {
+                if cr::read_cr4() & (1 << 24) != 0 {
+                    msr::rdmsr(msr::IA32_PKRS)
+                } else {
+                    0
+                }
+            };
+            // SAFETY: VMCS current; field exists when the control
+            // was offered and set.
+            unsafe { vmwrite(field::HOST_IA32_PKRS, host_pkrs & 0xFFFF_FFFF) };
+        }
         // SAFETY: VMCS current.
         unsafe {
             vmwrite(
@@ -2132,6 +2236,17 @@ pub struct PayloadOutcome {
     pub serial: [u8; 32],
     pub serial_len: usize,
     pub exits: u32,
+    /// Both PKRS load controls were set for this run.
+    pub pkrs_load_controls: bool,
+    /// Guest IA32_PKRS field after the final exit (`None` when
+    /// the load controls are off).
+    pub guest_pkrs_after: Option<u64>,
+    /// Host IA32_PKRS (live MSR) after teardown, when CR4.PKS
+    /// is set on the host.
+    pub host_pkrs_after: Option<u64>,
+    /// The live host IA32_PKRS equalled its pre-run value after
+    /// every exit. Vacuously true when the host has no PKS.
+    pub host_pkrs_preserved_each_exit: bool,
 }
 
 /// Run the payload end to end: enable VMX, build the single-page
@@ -2141,19 +2256,52 @@ pub struct PayloadOutcome {
 /// masked for the bounded run (at most 64 exits) so the calling
 /// thread cannot be preempted or migrated with VMXON live; the
 /// caller's IF is restored afterwards. An external interrupt
-/// pending during the run exits the guest, is reported as
-/// `Interrupted` by the loop, and is resumed past here up to the
-/// same bound; it is delivered to the host when IF is restored.
+/// pending during the run exits the guest and is resumed past
+/// here up to the same bound; it is delivered to the host when
+/// IF is restored.
 ///
 /// # Safety
 /// CPL=0; all pages pinned/owned/alive for the call; no other
 /// agent owns VMX on this CPU.
 pub unsafe fn run_payload(pages: PayloadPages) -> Result<PayloadOutcome, VmxError> {
+    // SAFETY: caller contract.
+    unsafe { run_payload_masked(pages, None) }
+}
+
+/// [`run_payload`] as a PKRS save/restore probe: the guest
+/// IA32_PKRS field starts at `guest_pkrs_initial`, and after the
+/// first exit the host rewrites it to `guest_pkrs_mid` (the
+/// shape a guest WRMSR would leave behind, without depending on
+/// guest CR4.PKS). Every exit must leave the live host
+/// IA32_PKRS at its pre-run value, and the guest field after
+/// the final exit must read back `guest_pkrs_mid` — together
+/// that is entry-load, exit-save and exit-load all executing.
+/// On a part without the load controls the outcome reports
+/// `pkrs_load_controls=false` and the caller skips; the payload
+/// still runs.
+///
+/// # Safety
+/// As [`run_payload`].
+pub unsafe fn run_pkrs_probe(
+    pages: PayloadPages,
+    guest_pkrs_initial: u64,
+    guest_pkrs_mid: u64,
+) -> Result<PayloadOutcome, VmxError> {
+    // SAFETY: caller contract.
+    unsafe { run_payload_masked(pages, Some((guest_pkrs_initial, guest_pkrs_mid))) }
+}
+
+/// # Safety
+/// As [`run_payload`].
+unsafe fn run_payload_masked(
+    pages: PayloadPages,
+    pkrs_probe: Option<(u64, u64)>,
+) -> Result<PayloadOutcome, VmxError> {
     let rflags = super::asm::read_rflags();
     // SAFETY: CPL=0; restored below on every path.
     unsafe { super::asm::disable_interrupts() };
     // SAFETY: caller contract; interrupts masked for pinning.
-    let result = unsafe { run_payload_inner(pages) };
+    let result = unsafe { run_payload_inner(pages, pkrs_probe) };
     if rflags & (1 << 9) != 0 {
         // SAFETY: caller had interrupts enabled with a live IDT.
         unsafe { super::asm::enable_interrupts() };
@@ -2161,9 +2309,21 @@ pub unsafe fn run_payload(pages: PayloadPages) -> Result<PayloadOutcome, VmxErro
     result
 }
 
+/// Live host IA32_PKRS, or `None` without CR4.PKS.
+///
+/// # Safety
+/// CPL=0.
+unsafe fn host_pkrs() -> Option<u64> {
+    // SAFETY: CPL=0; MSR read gated on CR4.PKS.
+    unsafe { (cr::read_cr4() & (1 << 24) != 0).then(|| msr::rdmsr(msr::IA32_PKRS) & 0xFFFF_FFFF) }
+}
+
 /// # Safety
 /// Same as [`run_payload`], with interrupts already masked.
-unsafe fn run_payload_inner(pages: PayloadPages) -> Result<PayloadOutcome, VmxError> {
+unsafe fn run_payload_inner(
+    pages: PayloadPages,
+    pkrs_probe: Option<(u64, u64)>,
+) -> Result<PayloadOutcome, VmxError> {
     // SAFETY: caller contract.
     let mut cpu = unsafe { VmxCpu::enable(pages.vmxon) }?;
     // From here on, every path must disable VMX before returning.
@@ -2187,6 +2347,7 @@ unsafe fn run_payload_inner(pages: PayloadPages) -> Result<PayloadOutcome, VmxEr
         rsp: 0x1000,
         eptp,
         vpid: 1,
+        pkrs: pkrs_probe.map_or(0, |(initial, _)| initial),
     };
     // SAFETY: VMX enabled on this CPU; pages pinned.
     let mut vcpu = match unsafe { Vcpu::new(&cpu, pages.vmcs, pages.msr_bitmap, config) } {
@@ -2197,9 +2358,39 @@ unsafe fn run_payload_inner(pages: PayloadPages) -> Result<PayloadOutcome, VmxEr
             return Err(e);
         }
     };
+    let pkrs_load_controls = vcpu.pkrs_load_enabled();
+    // SAFETY: CPL=0, interrupts masked.
+    let host_pkrs_before = unsafe { host_pkrs() };
+    let mut host_pkrs_preserved = true;
     let mut serial = [0u8; 32];
     let mut serial_len = 0usize;
-    let mut handler = |exit: &Exit, regs: &mut GuestRegs| -> HandlerAction {
+    let mut total_exits = 0u32;
+    let mut halted = false;
+    let mut run_error = None;
+    while total_exits < 64 {
+        // SAFETY: pinned CPU, VMX enabled, bounded exits.
+        let exit = match unsafe { vcpu.run_once() } {
+            Ok(exit) => exit,
+            Err(e) => {
+                run_error = Some(e);
+                break;
+            }
+        };
+        total_exits += 1;
+        // The exit must have restored the host rights, whatever
+        // the guest field held.
+        // SAFETY: CPL=0, interrupts masked.
+        if unsafe { host_pkrs() } != host_pkrs_before {
+            host_pkrs_preserved = false;
+        }
+        // Probe: after the first exit, leave a new guest value
+        // for the next entry to load and the next exit to save.
+        if total_exits == 1 {
+            if let Some((_, mid)) = pkrs_probe {
+                // SAFETY: VMCS current after the exit.
+                unsafe { vcpu.set_guest_pkrs(mid) };
+            }
+        }
         match exit.kind {
             ExitKind::Io {
                 port, input, value, ..
@@ -2209,33 +2400,30 @@ unsafe fn run_payload_inner(pages: PayloadPages) -> Result<PayloadOutcome, VmxEr
                     serial_len += 1;
                 }
                 if input {
-                    // No device: reads return all-ones, the
-                    // floating-bus convention Linux KVM uses for
-                    // unclaimed I/O ports.
-                    regs.rax = u64::MAX;
+                    vcpu.regs.rax = u64::MAX;
                 }
-                HandlerAction::Resume { advance_rip: true }
+                // SAFETY: VMCS current inside the run.
+                unsafe { vcpu.advance_rip(&exit) };
             }
-            // VMCALL and EPT violations are not part of the
-            // payload contract; shut down and let the caller see
-            // the outcome mismatch.
-            _ => HandlerAction::Shutdown,
-        }
-    };
-    let mut total_exits = 0u32;
-    let outcome = loop {
-        // SAFETY: pinned CPU, VMX enabled, bounded exits.
-        match unsafe { vcpu.run_loop(64, &mut handler) } {
-            Ok(outcome) => {
-                total_exits += outcome.exits;
-                if outcome.flow == Flow::Interrupted && total_exits < 64 {
-                    continue;
-                }
-                break Ok(outcome);
+            ExitKind::Hlt => {
+                // SAFETY: VMCS current inside the run.
+                unsafe { vcpu.advance_rip(&exit) };
+                halted = true;
+                break;
             }
-            Err(e) => break Err(e),
+            // External interrupts exit to the host; resume past
+            // them (delivered when IF is restored), as the run
+            // loop's Interrupted flow did.
+            ExitKind::ExternalInterrupt
+            | ExitKind::InterruptWindow
+            | ExitKind::NmiWindow
+            | ExitKind::ExceptionOrNmi { .. } => {}
+            _ => break,
         }
-    };
+    }
+    // Read the guest field back before teardown clears the VMCS.
+    // SAFETY: VMCS current after the final exit.
+    let guest_pkrs_after = unsafe { vcpu.guest_pkrs() };
     // Teardown in reverse order, on every path: VMCLEAR, then
     // invalidate the VPID/EPT context if the part advertises the
     // instructions, then VMXOFF + CR restore.
@@ -2252,10 +2440,12 @@ unsafe fn run_payload_inner(pages: PayloadPages) -> Result<PayloadOutcome, VmxEr
     }
     // SAFETY: VMCS cleared above.
     let disable = unsafe { cpu.disable() };
-    let outcome = outcome?;
+    if let Some(e) = run_error {
+        return Err(e);
+    }
     teardown?;
     disable?;
-    if outcome.flow != Flow::Halted || &serial[..serial_len] != b"VMX\n" {
+    if !halted || &serial[..serial_len] != b"VMX\n" {
         return Err(VmxError::InvalidConfig(
             "payload did not halt after the expected serial output",
         ));
@@ -2264,5 +2454,10 @@ unsafe fn run_payload_inner(pages: PayloadPages) -> Result<PayloadOutcome, VmxEr
         serial,
         serial_len,
         exits: total_exits,
+        pkrs_load_controls,
+        guest_pkrs_after,
+        // SAFETY: CPL=0, interrupts masked.
+        host_pkrs_after: unsafe { host_pkrs() },
+        host_pkrs_preserved_each_exit: host_pkrs_preserved,
     })
 }

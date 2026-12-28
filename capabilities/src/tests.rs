@@ -612,6 +612,12 @@ fn smoke_cap_table_new_sentinel() -> TestResult {
     if t.lookup(probe).is_ok() {
         return TestResult::Fail("null-cap sentinel resolved");
     }
+    // Slot storage is arena-backed once the provider is
+    // installed: a table born in a domain must not key its
+    // slots to that domain (dynamic TCB arena).
+    if narf_lib::tcb_arena::tcb_arena_installed() && !t.slots_arena_backed() {
+        return TestResult::Fail("cap table slots not arena-backed");
+    }
     // Out of range.
     let oob = CapSlot::new(1, 256, 1, 0x0042);
     if t.lookup(oob).is_ok() {

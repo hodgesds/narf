@@ -14,7 +14,7 @@
 
 use alloc::{string::String, sync::Arc};
 use core::fmt::{self, Write};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::{
     intel_gpu_engine::{Engine, EngineSet},
@@ -229,7 +229,8 @@ impl Slot {
         }
     }
 }
-static ERRORS: IrqSafeSpinLock<[Slot; MAX_CARDS]> = IrqSafeSpinLock::new([Slot::new(); MAX_CARDS]);
+static ERRORS: SharedRegistryLock<[Slot; MAX_CARDS]> =
+    SharedRegistryLock::new([Slot::new(); MAX_CARDS]);
 
 /// Immutable reader-owned copy. Clearing/reusing the slot cannot alter any
 /// existing reader, nor can capture during a partial read splice this body.

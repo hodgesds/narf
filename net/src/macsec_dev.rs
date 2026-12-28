@@ -54,6 +54,8 @@ use super::*;
 use crate::rx_mode::{note_result, retry_busy};
 use alloc::boxed::Box;
 use core::sync::atomic::AtomicU8;
+use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::TcbVec;
 
 /// The MACsec core's `rtnl_lock()`: the shared [`crate::rtnl`] lock, which
 /// does not mask interrupts, so the offload ops and `iface` calls made
@@ -122,17 +124,17 @@ struct RxMode {
     allmulti: bool,
     /// `dev_uc_sync` / `dev_mc_sync`: what this device put on the lower
     /// device's lists.
-    synced: Vec<crate::iface::HwAddr>,
+    synced: TcbVec<crate::iface::HwAddr>,
 }
 
 /// `struct macsec_dev`.
 #[derive(Debug)]
 pub struct MacsecDev {
-    pub(crate) ifindex: u32,
-    pub(crate) name: String,
+    pub(crate) uid: DevUid,
+    pub(crate) name: narf_lib::tcb_arena::TcbString,
     /// `macsec->real_dev`.
-    pub(crate) real_dev: String,
-    pub(crate) real_ifindex: u32,
+    pub(crate) real_dev: narf_lib::tcb_arena::TcbString,
+    pub(crate) real_uid: DevUid,
     offload: AtomicU8,
     /// `netif_running(dev)` (`__LINK_STATE_START`).
     running: AtomicBool,
@@ -148,6 +150,15 @@ pub struct MacsecDev {
 }
 
 impl MacsecDev {
+    /// The device's number in its network namespace; 0 once it is gone.
+    pub(crate) fn ifindex(&self) -> u32 {
+        crate::iface::lookup_uid(self.uid).map_or(0, |dev| dev.ifindex)
+    }
+    /// The network namespace and the number there of the lower device; 0, which
+    /// is no number, once it is gone.
+    fn real_index(&self) -> (u64, u32) {
+        crate::iface::lookup_uid(self.real_uid).map_or((0, 0), |r| (r.net_ns_id, r.ifindex))
+    }
     pub(crate) fn running(&self) -> bool {
         self.running.load(Ordering::Acquire)
     }
@@ -158,25 +169,25 @@ impl MacsecDev {
     pub(crate) fn is_offloaded(&self) -> bool {
         matches!(self.offload(), OffloadKind::Mac | OffloadKind::Phy)
     }
-    fn handle(self: &Arc<Self>) -> SecYHandle {
-        SecYHandle(self.clone())
+    fn handle(dev: &TcbArc<Self>) -> SecYHandle {
+        SecYHandle(dev.clone())
     }
 }
 
 /// Every MACsec device, in creation order (`for_each_netdev` order); a
 /// lower device's `rxd->secys` is its devices in this order.
-static DEVS: IrqSafeSpinLock<Vec<Arc<MacsecDev>>> = IrqSafeSpinLock::new(Vec::new());
+static DEVS: IrqSafeSpinLock<TcbVec<TcbArc<MacsecDev>>> = IrqSafeSpinLock::new(TcbVec::new());
 /// `macsec_generation`.
 static GENERATION: AtomicU32 = AtomicU32::new(1);
 
-pub(crate) fn by_ifindex(ifindex: u32) -> Option<Arc<MacsecDev>> {
-    DEVS.lock().iter().find(|d| d.ifindex == ifindex).cloned()
+pub(crate) fn by_uid(uid: DevUid) -> Option<TcbArc<MacsecDev>> {
+    DEVS.lock().iter().find(|d| d.uid == uid).cloned()
 }
-pub(crate) fn by_name(name: &str) -> Option<Arc<MacsecDev>> {
+pub(crate) fn by_name(name: &str) -> Option<TcbArc<MacsecDev>> {
     DEVS.lock().iter().find(|d| d.name == name).cloned()
 }
 /// `macsec_data_rcu(real_dev)->secys`.
-fn secys_on(real_dev: &str) -> Vec<Arc<MacsecDev>> {
+fn secys_on(real_dev: &str) -> Vec<TcbArc<MacsecDev>> {
     DEVS.lock()
         .iter()
         .filter(|d| d.real_dev == real_dev)
@@ -185,8 +196,8 @@ fn secys_on(real_dev: &str) -> Vec<Arc<MacsecDev>> {
 }
 /// Every MACsec device, in creation order (tests).
 #[cfg(any(test, feature = "kernel-test"))]
-pub(crate) fn all() -> Vec<Arc<MacsecDev>> {
-    DEVS.lock().clone()
+pub(crate) fn all() -> Vec<TcbArc<MacsecDev>> {
+    DEVS.lock().iter().cloned().collect()
 }
 /// `macsec_generation` (the dump's `cb->seq`).
 pub fn generation() -> u32 {
@@ -271,7 +282,8 @@ fn macsec_get_ops_in(
     dev: &MacsecDev,
     gone: Option<&crate::iface::NetIfaceSnapshot>,
 ) -> Option<Arc<dyn MacsecOffload>> {
-    let Some(real) = gone.filter(|g| g.ifindex == dev.real_ifindex && g.name == dev.real_dev)
+    let Some(real) =
+        gone.filter(|g| g.uid == dev.real_uid && g.name.as_str() == dev.real_dev.as_str())
     else {
         return macsec_get_ops(dev);
     };
@@ -286,14 +298,14 @@ fn macsec_get_ops_in(
 /// Build the `struct macsec_context` of one op and run it
 /// (`macsec_offload`; the PHY lock of a PHY offload does not exist here).
 fn offload_call<R>(
-    dev: &Arc<MacsecDev>,
+    dev: &TcbArc<MacsecDev>,
     offload: OffloadKind,
     secy: &SecY,
     rx_sc: Option<&RxSc>,
     sa: SaContext<'_>,
     f: impl FnOnce(&MacsecContext<'_>) -> R,
 ) -> R {
-    let handle = dev.handle();
+    let handle = MacsecDev::handle(dev);
     let ctx = MacsecContext {
         iface: &dev.real_dev,
         offload,
@@ -460,7 +472,7 @@ pub(crate) fn macsec_newlink_at(
         ifindex,
         dev_net,
     )
-    .map(|d| d.name.clone())
+    .map(|d| String::from(d.name.as_str()))
 }
 
 /// [`super::OffloadedSecY::create`]: `macsec_newlink` for an in-kernel
@@ -490,7 +502,7 @@ pub(crate) fn macsec_newlink_secy(
         0,
         real.net_ns_id,
     )
-    .map(|d| d.handle())
+    .map(|d| MacsecDev::handle(&d))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -503,7 +515,7 @@ fn newlink_locked(
     offload: OffloadKind,
     ifindex: u32,
     dev_net: u64,
-) -> Result<Arc<MacsecDev>> {
+) -> Result<TcbArc<MacsecDev>> {
     if real.hatype() != crate::raw_sock::ARPHRD_ETHER {
         return Err(EINVAL);
     }
@@ -583,7 +595,7 @@ fn newlink_locked(
         ifindex,
     )?;
     crate::iface::set_send_info(&name, token, macsec_xmit_info);
-    let ifindex = crate::iface::ifindex_of(&name).ok_or(ENOMEM)?;
+    let uid = crate::iface::uid_of(&name).ok_or(ENOMEM)?;
     crate::iface::set_sw_netstats(&name, true);
     // `gro_cells_init`, and `register_netdevice`'s `NETIF_F_SOFT_FEATURES`
     // (`NETIF_F_GRO`), which `macsec_fix_features` keeps.
@@ -599,12 +611,12 @@ fn newlink_locked(
         return Err(e);
     }
     secy.netdev = name.clone();
-    secy.ifindex = ifindex;
-    let dev = Arc::new(MacsecDev {
-        ifindex,
-        name: name.clone(),
-        real_dev: real.name.clone(),
-        real_ifindex: real.ifindex,
+    secy.uid = uid;
+    let dev = TcbArc::new(MacsecDev {
+        uid,
+        name: narf_lib::tcb_arena::TcbString::copy_from_str(&name),
+        real_dev: narf_lib::tcb_arena::TcbString::copy_from_str(&real.name),
+        real_uid: real.uid,
         offload: AtomicU8::new(offload as u8),
         running: AtomicBool::new(false),
         dead: AtomicBool::new(false),
@@ -617,7 +629,7 @@ fn newlink_locked(
             ..RxMode::default()
         }),
     });
-    TOKENS.lock().push((token, ifindex));
+    TOKENS.lock().push((token, uid));
 
     // "If h/w offloading is available, propagate to the device".
     if dev.is_offloaded() {
@@ -650,13 +662,13 @@ fn newlink_locked(
 /// The cookie of a device's transmit hook (its send path resolves the
 /// device through it).
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
-static TOKENS: IrqSafeSpinLock<Vec<(u64, u32)>> = IrqSafeSpinLock::new(Vec::new());
+static TOKENS: IrqSafeSpinLock<TcbVec<(u64, DevUid)>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// `unregister_netdevice` of a device that never joined the list (after
 /// `macsec_newlink`'s `unlink:` label).
-fn unregister_locked(dev: &Arc<MacsecDev>) {
+fn unregister_locked(dev: &TcbArc<MacsecDev>) {
     dev.dead.store(true, Ordering::Release);
-    TOKENS.lock().retain(|(_, i)| *i != dev.ifindex);
+    TOKENS.lock().retain(|(_, d)| *d != dev.uid);
     macsec_unlink(dev, None);
     crate::iface::unregister(&dev.name);
 }
@@ -665,24 +677,24 @@ fn unregister_locked(dev: &Arc<MacsecDev>) {
 /// a device `iface::unregister` already took out of the registry: the
 /// lower device or this one.
 fn macsec_unlink(dev: &MacsecDev, gone: Option<&crate::iface::NetIfaceSnapshot>) {
-    let real = snapshot_of(dev.real_ifindex, gone);
-    let me = snapshot_of(dev.ifindex, gone);
+    let real = snapshot_of(dev.real_uid, gone);
+    let me = snapshot_of(dev.uid, gone);
     if let (Some(real), Some(me)) = (real, me) {
         crate::netdev_adj::netdev_upper_dev_unlink(&real, &me);
     }
 }
 
-/// Device `ifindex` as it is, or as it was when it is `gone`. On the heap and
+/// Device `uid` as it is, or as it was when it is `gone`. On the heap and
 /// out of line: a snapshot is large, and [`macsec_unlink`] is on the kernel's
 /// deepest call path.
 #[inline(never)]
 fn snapshot_of(
-    ifindex: u32,
+    uid: DevUid,
     gone: Option<&crate::iface::NetIfaceSnapshot>,
 ) -> Option<Box<crate::iface::NetIfaceSnapshot>> {
     match gone {
-        Some(gone) if gone.ifindex == ifindex => Some(Box::new(gone.clone())),
-        _ => crate::iface::lookup_ifindex(ifindex).map(Box::new),
+        Some(gone) if gone.uid == uid => Some(Box::new(gone.clone())),
+        _ => crate::iface::lookup_uid(uid).map(Box::new),
     }
 }
 
@@ -729,7 +741,7 @@ fn netdev_update_features(dev: &MacsecDev) {
 // ── changelink / dellink ────────────────────────────────────────────
 
 /// `macsec_changelink`. `data` is `None` without `IFLA_INFO_DATA`.
-pub(crate) fn macsec_changelink(dev: &Arc<MacsecDev>, data: Option<&LinkData>) -> Result<()> {
+pub(crate) fn macsec_changelink(dev: &TcbArc<MacsecDev>, data: Option<&LinkData>) -> Result<()> {
     let Some(data) = data else {
         return Ok(());
     };
@@ -763,8 +775,8 @@ fn macsec_changelink_check_netns(
         || data
             .offload
             .is_some_and(|o| OffloadKind::from_u8(o) != Some(dev.offload()));
-    let ns = |i: u32| crate::iface::lookup_ifindex(i).map(|d| d.net_ns_id);
-    let (mine, real) = (ns(dev.ifindex), ns(dev.real_ifindex));
+    let ns = |uid: DevUid| crate::iface::lookup_uid(uid).map(|d| d.net_ns_id);
+    let (mine, real) = (ns(dev.uid), ns(dev.real_uid));
     if !reaches_real_dev || mine == real || real.is_some_and(&capable_in) {
         return Ok(());
     }
@@ -779,7 +791,7 @@ fn macsec_changelink_check_netns(
 /// `change` (the tree, the SCI, the cipher suite and the ICV length stay;
 /// a change to one of the last three is -EINVAL as in Linux).
 pub(crate) fn macsec_changelink_with(
-    dev: &Arc<MacsecDev>,
+    dev: &TcbArc<MacsecDev>,
     change: impl FnOnce(&mut SecY),
 ) -> Result<()> {
     let _rtnl = rtnl_lock();
@@ -813,7 +825,7 @@ pub(crate) fn macsec_changelink_with(
 }
 
 fn changelink_locked(
-    dev: &Arc<MacsecDev>,
+    dev: &TcbArc<MacsecDev>,
     common: impl FnOnce(&mut SecY) -> Result<()>,
     offload: Option<u8>,
 ) -> Result<()> {
@@ -872,7 +884,7 @@ fn changelink_locked(
 
 /// `macsec_dellink` (`macsec_common_dellink`, `macsec_del_dev`, the
 /// queued `unregister_netdevice` and its `dev_close`).
-pub(crate) fn macsec_dellink(dev: &Arc<MacsecDev>) {
+pub(crate) fn macsec_dellink(dev: &TcbArc<MacsecDev>) {
     let _rtnl = rtnl_lock();
     common_dellink_locked(dev, None);
 }
@@ -881,7 +893,7 @@ pub(crate) fn macsec_dellink(dev: &Arc<MacsecDev>) {
 /// [`crate::iface::unregister`] lead to each other for a device on top of this
 /// one, so both are out of line and neither calls itself.
 #[inline(never)]
-fn common_dellink_locked(dev: &Arc<MacsecDev>, gone: Option<&crate::iface::NetIfaceSnapshot>) {
+fn common_dellink_locked(dev: &TcbArc<MacsecDev>, gone: Option<&crate::iface::NetIfaceSnapshot>) {
     if dev.dead.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -898,7 +910,7 @@ fn common_dellink_locked(dev: &Arc<MacsecDev>, gone: Option<&crate::iface::NetIf
             );
         }
     }
-    DEVS.lock().retain(|d| !Arc::ptr_eq(d, dev));
+    DEVS.lock().retain(|d| !TcbArc::ptr_eq(d, dev));
     macsec_del_dev(dev);
     GENERATION.fetch_add(1, Ordering::AcqRel);
     // unregister_netdevice_many: `dev_close` (→ `macsec_dev_stop`) of a
@@ -912,7 +924,7 @@ fn common_dellink_locked(dev: &Arc<MacsecDev>, gone: Option<&crate::iface::NetIf
     // the registry before that notification, so the VIDs are released
     // here, once.
     release_vids(dev);
-    TOKENS.lock().retain(|(_, i)| *i != dev.ifindex);
+    TOKENS.lock().retain(|(_, d)| *d != dev.uid);
     macsec_unlink(dev, gone);
     crate::iface::unregister(&dev.name);
     if secys_on(&dev.real_dev).is_empty() {
@@ -969,7 +981,7 @@ pub(crate) fn netdev_unregistered(gone: &crate::iface::NetIfaceSnapshot) {
     if let Some(dev) = by_name(&gone.name) {
         let _rtnl = rtnl_lock();
         if !dev.dead.swap(true, Ordering::AcqRel) {
-            DEVS.lock().retain(|d| !Arc::ptr_eq(d, &dev));
+            DEVS.lock().retain(|d| !TcbArc::ptr_eq(d, &dev));
             macsec_del_dev(&dev);
             macsec_unlink(&dev, Some(gone));
             GENERATION.fetch_add(1, Ordering::AcqRel);
@@ -1025,7 +1037,7 @@ fn macsec_notify(event: u32, info: &crate::netdev_notifier::NetdevNotifierInfo<'
         // `dev_change_net_namespace` moving it. macsec_notify has no
         // `reg_state` check, so its MACsec devices are deleted as for an
         // unregister (an unregister proper is [`netdev_unregistered`]).
-        nn::NETDEV_UNREGISTER if crate::iface::lookup_ifindex(real.ifindex).is_some() => {
+        nn::NETDEV_UNREGISTER if crate::iface::lookup_uid(real.uid).is_some() => {
             for d in secys_on(&real.name) {
                 let _rtnl = rtnl_lock();
                 common_dellink_locked(&d, None);
@@ -1067,7 +1079,7 @@ fn macsec_open_stop(name: &str, up: bool) -> core::result::Result<(), i32> {
 /// `__dev_open` / `__dev_close` of the MACsec device: `__LINK_STATE_START`
 /// set before `ndo_open` (cleared on failure), cleared before `ndo_stop`.
 /// Idempotent.
-fn set_running(dev: &Arc<MacsecDev>, up: bool) -> Result<()> {
+fn set_running(dev: &TcbArc<MacsecDev>, up: bool) -> Result<()> {
     let _rtnl = rtnl_lock();
     if dev.dead.load(Ordering::Acquire) {
         return Err(ENODEV);
@@ -1079,9 +1091,9 @@ fn set_running(dev: &Arc<MacsecDev>, up: bool) -> Result<()> {
         let r = macsec_dev_open_locked(dev);
         if r.is_err() {
             dev.running.store(false, Ordering::Release);
-        } else if crate::iface::netif_rx_mode_sync(dev.ifindex) == Err(EBUSY) {
+        } else if crate::iface::netif_rx_mode_sync(dev.uid) == Err(EBUSY) {
             // `dev_set_rx_mode` of `__dev_open`: the address lists go down.
-            crate::rx_mode::defer_busy(dev.ifindex);
+            crate::rx_mode::defer_busy(dev.uid);
         }
         r
     } else {
@@ -1095,7 +1107,7 @@ fn set_running(dev: &Arc<MacsecDev>, up: bool) -> Result<()> {
 /// `dev_open` / `dev_close` of the MACsec device: the `IFF_UP` change, whose
 /// open / stop is [`macsec_open_stop`]; the open's error is returned and
 /// leaves the device down.
-pub(crate) fn dev_change_up(dev: &Arc<MacsecDev>, up: bool) -> Result<()> {
+pub(crate) fn dev_change_up(dev: &TcbArc<MacsecDev>, up: bool) -> Result<()> {
     if dev.dead.load(Ordering::Acquire) {
         return Err(ENODEV);
     }
@@ -1103,13 +1115,12 @@ pub(crate) fn dev_change_up(dev: &Arc<MacsecDev>, up: bool) -> Result<()> {
 }
 
 /// `macsec_dev_open`.
-fn macsec_dev_open_locked(dev: &Arc<MacsecDev>) -> Result<()> {
-    let real_ns = crate::iface::lookup_ifindex(dev.real_ifindex).map_or(0, |r| r.net_ns_id);
+fn macsec_dev_open_locked(dev: &TcbArc<MacsecDev>) -> Result<()> {
+    let (real_ns, real) = dev.real_index();
     let (mac, promisc, allmulti) = {
         let m = dev.rx_mode.lock();
         (m.mac, m.promisc, m.allmulti)
     };
-    let real = dev.real_ifindex;
     retry_busy(|| crate::iface::dev_hw_addr_add(real_ns, real, mac, true))?;
     let undo = |stage: u8| {
         if stage >= 2 && promisc {
@@ -1152,7 +1163,7 @@ fn macsec_dev_open_locked(dev: &Arc<MacsecDev>) -> Result<()> {
             return Err(e);
         }
     }
-    if crate::iface::lookup_ifindex(dev.real_ifindex).is_some_and(|r| r.carrier) {
+    if crate::iface::lookup_uid(dev.real_uid).is_some_and(|r| r.carrier) {
         crate::iface::set_link_metadata(&dev.name, true, None, None);
     }
     Ok(())
@@ -1160,7 +1171,7 @@ fn macsec_dev_open_locked(dev: &Arc<MacsecDev>) -> Result<()> {
 
 /// `macsec_dev_stop`; `gone` is the lower device while its
 /// NETDEV_UNREGISTER closes this one ([`macsec_get_ops_in`]).
-fn macsec_dev_stop_locked(dev: &Arc<MacsecDev>, gone: Option<&crate::iface::NetIfaceSnapshot>) {
+fn macsec_dev_stop_locked(dev: &TcbArc<MacsecDev>, gone: Option<&crate::iface::NetIfaceSnapshot>) {
     crate::iface::set_link_metadata(&dev.name, false, None, None);
     if dev.is_offloaded() {
         if let Some(ops) = macsec_get_ops_in(dev, gone) {
@@ -1175,14 +1186,13 @@ fn macsec_dev_stop_locked(dev: &Arc<MacsecDev>, gone: Option<&crate::iface::NetI
             );
         }
     }
-    let real_ns = crate::iface::lookup_ifindex(dev.real_ifindex).map_or(0, |r| r.net_ns_id);
+    let (real_ns, real) = dev.real_index();
     let (mac, promisc, allmulti, synced) = {
         let mut m = dev.rx_mode.lock();
         (m.mac, m.promisc, m.allmulti, core::mem::take(&mut m.synced))
     };
     // Nothing remembers these references after this, so a lower device in the
     // middle of another change is waited for.
-    let real = dev.real_ifindex;
     // dev_mc_unsync / dev_uc_unsync.
     for a in synced {
         for _ in 0..a.refcount {
@@ -1207,13 +1217,16 @@ fn macsec_dev_stop_locked(dev: &Arc<MacsecDev>, gone: Option<&crate::iface::NetI
 /// for as long as the netdev does.
 #[derive(Debug)]
 struct MacsecControl {
-    dev: Arc<MacsecDev>,
+    dev: TcbArc<MacsecDev>,
 }
 impl crate::iface::DeviceControl for MacsecControl {
     fn nic(&self) -> Option<&dyn crate::nic::NicControl> {
         Some(self)
     }
     fn configures_under_rtnl(&self) -> bool {
+        true
+    }
+    fn unicast_filter(&self) -> bool {
         true
     }
     fn configure(&self, c: &crate::iface::DeviceConfig) -> core::result::Result<(), i32> {
@@ -1225,7 +1238,7 @@ impl crate::iface::DeviceControl for MacsecControl {
         // made; without it this is a receive mode, which does not wait here.
         let setter = crate::rtnl::rtnl_is_held();
         let Some(_rtnl) = crate::rtnl::rtnl_trylock() else {
-            crate::rx_mode::defer(dev.ifindex, 1);
+            crate::rx_mode::defer(dev.uid, 1);
             return Ok(());
         };
         let (mtu, mac, promisc, allmulti) = {
@@ -1238,13 +1251,13 @@ impl crate::iface::DeviceControl for MacsecControl {
         if setter && c.mac != mac {
             macsec_set_mac_address(&dev, c.mac)?;
         }
-        let real_ns = crate::iface::lookup_ifindex(dev.real_ifindex).map_or(0, |r| r.net_ns_id);
+        let (real_ns, real) = dev.real_index();
         let up = dev.running();
         let mut result = Ok(());
         if c.all_multicast != allmulti {
             let inc = if c.all_multicast { 1 } else { -1 };
             let r = if up {
-                crate::iface::dev_set_allmulti(real_ns, dev.real_ifindex, inc)
+                crate::iface::dev_set_allmulti(real_ns, real, inc)
             } else {
                 Ok(())
             };
@@ -1256,7 +1269,7 @@ impl crate::iface::DeviceControl for MacsecControl {
         if c.promiscuous != promisc {
             let inc = if c.promiscuous { 1 } else { -1 };
             let r = if up {
-                crate::iface::dev_set_promiscuity(real_ns, dev.real_ifindex, inc)
+                crate::iface::dev_set_promiscuity(real_ns, real, inc)
             } else {
                 Ok(())
             };
@@ -1266,13 +1279,13 @@ impl crate::iface::DeviceControl for MacsecControl {
             note_result(&mut result, r);
         }
         if up {
-            let r = macsec_dev_set_rx_mode(&dev, real_ns, &c.addresses);
+            let r = macsec_dev_set_rx_mode(&dev, (real_ns, real), &c.addresses);
             note_result(&mut result, r);
         }
         // Linux's two operations return nothing. A lower device in the middle
         // of another change is told later.
         if result == Err(EBUSY) {
-            crate::rx_mode::defer_busy(dev.ifindex);
+            crate::rx_mode::defer_busy(dev.uid);
         }
         Ok(())
     }
@@ -1353,7 +1366,7 @@ fn vlan_filter_info(dev: &MacsecDev, proto: u16, push: bool) -> Result<()> {
 fn macsec_change_mtu(dev: &MacsecDev, new_mtu: u32) -> Result<()> {
     let icv = u32::from(dev.secy.lock().icv_len);
     let extra = icv + macsec_extra_len(true) as u32;
-    let real_mtu = crate::iface::lookup_ifindex(dev.real_ifindex).map_or(0, |r| r.mtu);
+    let real_mtu = crate::iface::lookup_uid(dev.real_uid).map_or(0, |r| r.mtu);
     if real_mtu.wrapping_sub(extra) < new_mtu {
         return Err(ERANGE);
     }
@@ -1365,14 +1378,14 @@ fn macsec_change_mtu(dev: &MacsecDev, new_mtu: u32) -> Result<()> {
 /// address; the lower device's unicast list follows a running device; an
 /// offloaded SecY is told with `mdo_upd_secy` (failure restores the old
 /// address).
-fn macsec_set_mac_address(dev: &Arc<MacsecDev>, addr: [u8; 6]) -> Result<()> {
+fn macsec_set_mac_address(dev: &TcbArc<MacsecDev>, addr: [u8; 6]) -> Result<()> {
     if addr[0] & 1 != 0 || addr == [0; 6] {
         return Err(EADDRNOTAVAIL);
     }
-    let real_ns = crate::iface::lookup_ifindex(dev.real_ifindex).map_or(0, |r| r.net_ns_id);
+    let (real_ns, real) = dev.real_index();
     let up = dev.running();
     if up {
-        retry_busy(|| crate::iface::dev_hw_addr_add(real_ns, dev.real_ifindex, addr, true))?;
+        retry_busy(|| crate::iface::dev_hw_addr_add(real_ns, real, addr, true))?;
     }
     let old = {
         let mut m = dev.rx_mode.lock();
@@ -1396,9 +1409,7 @@ fn macsec_set_mac_address(dev: &Arc<MacsecDev>, addr: [u8; 6]) -> Result<()> {
         };
         if let Err(e) = r {
             if up {
-                let _ = retry_busy(|| {
-                    crate::iface::dev_hw_addr_del(real_ns, dev.real_ifindex, addr, true)
-                });
+                let _ = retry_busy(|| crate::iface::dev_hw_addr_del(real_ns, real, addr, true));
             }
             dev.rx_mode.lock().mac = old;
             dev.secy.lock().mac = old;
@@ -1406,7 +1417,7 @@ fn macsec_set_mac_address(dev: &Arc<MacsecDev>, addr: [u8; 6]) -> Result<()> {
         }
     }
     if up {
-        let _ = retry_busy(|| crate::iface::dev_hw_addr_del(real_ns, dev.real_ifindex, old, true));
+        let _ = retry_busy(|| crate::iface::dev_hw_addr_del(real_ns, real, old, true));
     }
     Ok(())
 }
@@ -1416,20 +1427,20 @@ fn macsec_set_mac_address(dev: &Arc<MacsecDev>, addr: [u8; 6]) -> Result<()> {
 /// [`note_result`]'s of all of them.
 fn macsec_dev_set_rx_mode(
     dev: &MacsecDev,
-    real_ns: u64,
+    (real_ns, real): (u64, u32),
     want: &[crate::iface::HwAddr],
 ) -> Result<()> {
     use crate::iface::HwAddr;
     let same = |a: &HwAddr, b: &HwAddr| a.addr == b.addr && a.unicast == b.unicast;
     let synced = core::mem::take(&mut dev.rx_mode.lock().synced);
     let mut result = Ok(());
-    let mut now = Vec::new();
+    let mut now = TcbVec::new();
     for a in synced {
         if want.iter().any(|w| same(w, &a)) {
             now.push(a);
             continue;
         }
-        match crate::iface::dev_hw_addr_del(real_ns, dev.real_ifindex, a.addr, a.unicast) {
+        match crate::iface::dev_hw_addr_del(real_ns, real, a.addr, a.unicast) {
             // -ENOENT: the lower device's lists were flushed.
             Ok(()) | Err(ENOENT) => {}
             r => {
@@ -1442,7 +1453,7 @@ fn macsec_dev_set_rx_mode(
         if now.iter().any(|a| same(a, w)) {
             continue;
         }
-        let r = crate::iface::dev_hw_addr_add(real_ns, dev.real_ifindex, w.addr, w.unicast);
+        let r = crate::iface::dev_hw_addr_add(real_ns, real, w.addr, w.unicast);
         if r.is_ok() {
             now.push(HwAddr {
                 addr: w.addr,
@@ -1457,7 +1468,7 @@ fn macsec_dev_set_rx_mode(
 }
 
 /// `macsec_update_offload`.
-fn macsec_update_offload(dev: &Arc<MacsecDev>, offload: OffloadKind) -> Result<()> {
+fn macsec_update_offload(dev: &TcbArc<MacsecDev>, offload: OffloadKind) -> Result<()> {
     if offload != OffloadKind::Off && !macsec_check_offload(offload, &dev.real_dev) {
         return Err(EOPNOTSUPP);
     }
@@ -1514,7 +1525,7 @@ fn macsec_update_offload(dev: &Arc<MacsecDev>, offload: OffloadKind) -> Result<(
 }
 
 /// `macsec_upd_offload` (after the attribute checks).
-pub(crate) fn macsec_upd_offload(dev: &Arc<MacsecDev>, offload: u8) -> Result<()> {
+pub(crate) fn macsec_upd_offload(dev: &TcbArc<MacsecDev>, offload: u8) -> Result<()> {
     let _rtnl = rtnl_lock();
     let offload = OffloadKind::from_u8(offload).ok_or(ERANGE)?;
     if dev.offload() != offload {
@@ -1568,7 +1579,11 @@ fn is_dead(dev: &MacsecDev) -> Result<()> {
 /// `macsec_add_rxsc` (from `rtnl_lock()`): -EEXIST for an SCI any SecY
 /// of the lower device has (`create_rx_sc`); the new channel goes to the
 /// head of the list, `mdo_add_rxsc` sees it, and an error takes it out.
-pub(crate) fn macsec_add_rxsc(dev: &Arc<MacsecDev>, sci: Sci, active: Option<bool>) -> Result<()> {
+pub(crate) fn macsec_add_rxsc(
+    dev: &TcbArc<MacsecDev>,
+    sci: Sci,
+    active: Option<bool>,
+) -> Result<()> {
     let _rtnl = rtnl_lock();
     is_dead(dev)?;
     let active = active.unwrap_or(true);
@@ -1622,7 +1637,11 @@ fn del_rx_sc(dev: &MacsecDev, sci: Sci) -> Option<RxSc> {
 }
 
 /// `macsec_upd_rxsc`: -ENODEV for an unknown SCI; restored on error.
-pub(crate) fn macsec_upd_rxsc(dev: &Arc<MacsecDev>, sci: Sci, active: Option<bool>) -> Result<()> {
+pub(crate) fn macsec_upd_rxsc(
+    dev: &TcbArc<MacsecDev>,
+    sci: Sci,
+    active: Option<bool>,
+) -> Result<()> {
     let _rtnl = rtnl_lock();
     is_dead(dev)?;
     let (was, prev_n) = {
@@ -1667,7 +1686,7 @@ pub(crate) fn macsec_upd_rxsc(dev: &Arc<MacsecDev>, sci: Sci, active: Option<boo
 
 /// `macsec_del_rxsc`: the channel leaves the list first; `mdo_del_rxsc`
 /// sees it gone (Linux does not put it back when the op fails).
-pub(crate) fn macsec_del_rxsc(dev: &Arc<MacsecDev>, sci: Sci) -> Result<()> {
+pub(crate) fn macsec_del_rxsc(dev: &TcbArc<MacsecDev>, sci: Sci) -> Result<()> {
     let _rtnl = rtnl_lock();
     is_dead(dev)?;
     let sc = {
@@ -1718,7 +1737,7 @@ fn check_sa_add(secy: &SecY, req: &SaRequest<'_>, pn_required: bool) -> Result<(
 /// SSCI / salt, then `mdo_add_rxsa` with the key before the SA joins the
 /// channel.
 pub(crate) fn macsec_add_rxsa(
-    dev: &Arc<MacsecDev>,
+    dev: &TcbArc<MacsecDev>,
     sci: Sci,
     an: u8,
     req: SaRequest<'_>,
@@ -1774,7 +1793,7 @@ pub(crate) fn macsec_add_rxsa(
 
 /// `macsec_add_txsa`: PN required; -EBUSY for an occupied AN; the active
 /// encoding SA makes the SecY operational (restored on error).
-pub(crate) fn macsec_add_txsa(dev: &Arc<MacsecDev>, an: u8, req: SaRequest<'_>) -> Result<()> {
+pub(crate) fn macsec_add_txsa(dev: &TcbArc<MacsecDev>, an: u8, req: SaRequest<'_>) -> Result<()> {
     let an_i = check_an(an)?;
     if req.pn.is_none() || req.key.is_none() || req.key_id.is_none() {
         return Err(EINVAL);
@@ -1831,7 +1850,7 @@ pub(crate) fn macsec_add_txsa(dev: &Arc<MacsecDev>, an: u8, req: SaRequest<'_>) 
 }
 
 /// `macsec_del_rxsa`: -EBUSY while the SA is active.
-pub(crate) fn macsec_del_rxsa(dev: &Arc<MacsecDev>, sci: Sci, an: u8) -> Result<()> {
+pub(crate) fn macsec_del_rxsa(dev: &TcbArc<MacsecDev>, sci: Sci, an: u8) -> Result<()> {
     let an_i = check_an(an)?;
     let _rtnl = rtnl_lock();
     is_dead(dev)?;
@@ -1866,7 +1885,7 @@ pub(crate) fn macsec_del_rxsa(dev: &Arc<MacsecDev>, sci: Sci, an: u8) -> Result<
 }
 
 /// `macsec_del_txsa`: -EBUSY while the SA is active.
-pub(crate) fn macsec_del_txsa(dev: &Arc<MacsecDev>, an: u8) -> Result<()> {
+pub(crate) fn macsec_del_txsa(dev: &TcbArc<MacsecDev>, an: u8) -> Result<()> {
     let an_i = check_an(an)?;
     let _rtnl = rtnl_lock();
     is_dead(dev)?;
@@ -1908,7 +1927,7 @@ fn validate_upd_sa(req: &SaRequest<'_>) -> Result<()> {
 /// `macsec_upd_txsa`: PN / active, the encoding SA drives `operational`,
 /// then `mdo_upd_txsa` (`update_pn` = the previous PN was nonzero); all
 /// restored on error.
-pub(crate) fn macsec_upd_txsa(dev: &Arc<MacsecDev>, an: u8, req: SaRequest<'_>) -> Result<()> {
+pub(crate) fn macsec_upd_txsa(dev: &TcbArc<MacsecDev>, an: u8, req: SaRequest<'_>) -> Result<()> {
     let an_i = check_an(an)?;
     validate_upd_sa(&req)?;
     let _rtnl = rtnl_lock();
@@ -1963,7 +1982,7 @@ pub(crate) fn macsec_upd_txsa(dev: &Arc<MacsecDev>, an: u8, req: SaRequest<'_>) 
 
 /// `macsec_upd_rxsa`.
 pub(crate) fn macsec_upd_rxsa(
-    dev: &Arc<MacsecDev>,
+    dev: &TcbArc<MacsecDev>,
     sci: Sci,
     an: u8,
     req: SaRequest<'_>,
@@ -2019,7 +2038,12 @@ pub(crate) fn macsec_upd_rxsa(
 // ── statistics ──────────────────────────────────────────────────────
 
 /// `get_tx_sa_stats`: the offload's (error dropped) or the software sum.
-pub(crate) fn get_tx_sa_stats(dev: &Arc<MacsecDev>, secy: &SecY, an: u8, sa: &TxSa) -> TxSaStats {
+pub(crate) fn get_tx_sa_stats(
+    dev: &TcbArc<MacsecDev>,
+    secy: &SecY,
+    an: u8,
+    sa: &TxSa,
+) -> TxSaStats {
     let mut sum = TxSaStats::default();
     if dev.is_offloaded() {
         if let Some(ops) = macsec_get_ops(dev) {
@@ -2041,7 +2065,7 @@ pub(crate) fn get_tx_sa_stats(dev: &Arc<MacsecDev>, secy: &SecY, an: u8, sa: &Tx
 
 /// `get_rx_sa_stats`.
 pub(crate) fn get_rx_sa_stats(
-    dev: &Arc<MacsecDev>,
+    dev: &TcbArc<MacsecDev>,
     secy: &SecY,
     sc: &RxSc,
     an: u8,
@@ -2071,7 +2095,7 @@ pub(crate) fn get_rx_sa_stats(
 }
 
 /// `get_rx_sc_stats`.
-pub(crate) fn get_rx_sc_stats(dev: &Arc<MacsecDev>, secy: &SecY, sc: &RxSc) -> RxScStats {
+pub(crate) fn get_rx_sc_stats(dev: &TcbArc<MacsecDev>, secy: &SecY, sc: &RxSc) -> RxScStats {
     let mut sum = RxScStats::default();
     if dev.is_offloaded() {
         if let Some(ops) = macsec_get_ops(dev) {
@@ -2103,7 +2127,7 @@ pub(crate) fn get_rx_sc_stats(dev: &Arc<MacsecDev>, secy: &SecY, sc: &RxSc) -> R
 }
 
 /// `get_tx_sc_stats`.
-pub(crate) fn get_tx_sc_stats(dev: &Arc<MacsecDev>) -> TxScStats {
+pub(crate) fn get_tx_sc_stats(dev: &TcbArc<MacsecDev>) -> TxScStats {
     let secy = view(dev);
     let mut sum = TxScStats::default();
     if dev.is_offloaded() {
@@ -2125,7 +2149,7 @@ pub(crate) fn get_tx_sc_stats(dev: &Arc<MacsecDev>) -> TxScStats {
 }
 
 /// `get_secy_stats`.
-pub(crate) fn get_secy_stats(dev: &Arc<MacsecDev>) -> DevStats {
+pub(crate) fn get_secy_stats(dev: &TcbArc<MacsecDev>) -> DevStats {
     let mut sum = DevStats::default();
     if dev.is_offloaded() {
         if let Some(ops) = macsec_get_ops(dev) {
@@ -2150,11 +2174,6 @@ pub(crate) fn get_secy_stats(dev: &Arc<MacsecDev>) -> DevStats {
     }
 }
 
-/// `dev->offload` and the device's lower interface, for the dumps.
-pub(crate) fn link_info(dev: &MacsecDev) -> (OffloadKind, u32) {
-    (dev.offload(), dev.real_ifindex)
-}
-
 // ── transmit ────────────────────────────────────────────────────────
 
 /// The registration-time context hook, for a send that carries no skb
@@ -2172,12 +2191,12 @@ fn macsec_xmit_info(
     meta: crate::TxMeta,
     info: crate::iface::TxSkbInfo,
 ) -> core::result::Result<(), ()> {
-    let ifindex = TOKENS
+    let uid = TOKENS
         .lock()
         .iter()
         .find(|(t, _)| *t == token)
-        .map(|(_, i)| *i);
-    let Some(dev) = ifindex.and_then(by_ifindex) else {
+        .map(|(_, d)| *d);
+    let Some(dev) = uid.and_then(by_uid) else {
         return Err(());
     };
     macsec_start_xmit_info(&dev, frame, meta, info)
@@ -2191,7 +2210,7 @@ fn xmit_real(
     meta: crate::TxMeta,
     info: crate::iface::TxSkbInfo,
 ) -> core::result::Result<(), ()> {
-    match crate::iface::lookup_ifindex(dev.real_ifindex) {
+    match crate::iface::lookup_uid(dev.real_uid) {
         Some(real) => real.xmit_meta_info(frame, meta, info),
         None => Err(()),
     }
@@ -2207,7 +2226,7 @@ fn count_tx(dev: &MacsecDev, ok: bool, len: usize) {
 /// [`macsec_start_xmit_info`] of a frame with no skb fields (tests).
 #[cfg(any(test, feature = "kernel-test"))]
 pub(crate) fn macsec_start_xmit(
-    dev: &Arc<MacsecDev>,
+    dev: &TcbArc<MacsecDev>,
     frame: &[u8],
     meta: crate::TxMeta,
 ) -> core::result::Result<(), ()> {
@@ -2218,7 +2237,7 @@ pub(crate) fn macsec_start_xmit(
 /// `NETDEV_TX_OK` with `tx_dropped` counted. `info` (`skb->priority`,
 /// `skb_get_rx_queue`) goes on to the lower device with the frame.
 pub(crate) fn macsec_start_xmit_info(
-    dev: &Arc<MacsecDev>,
+    dev: &TcbArc<MacsecDev>,
     frame: &[u8],
     meta: crate::TxMeta,
     info: crate::iface::TxSkbInfo,
@@ -2332,7 +2351,7 @@ impl SecY {
     fn clone_config(&self) -> SecY {
         SecY {
             netdev: String::new(),
-            ifindex: self.ifindex,
+            uid: self.uid,
             mac: self.mac,
             n_rx_sc: self.n_rx_sc,
             sci: self.sci,
@@ -2421,7 +2440,7 @@ pub(crate) fn macsec_encrypt(dev: &MacsecDev, frame: &[u8]) -> Result<Vec<u8>> {
         out[ETH_HLEN + 1] = data_len as u8;
     }
     out.resize(out.len() + icv_len, 0);
-    let real_mtu = crate::iface::lookup_ifindex(dev.real_ifindex).map_or(0, |r| r.mtu);
+    let real_mtu = crate::iface::lookup_uid(dev.real_uid).map_or(0, |r| r.mtu);
     if out.len() - ETH_HLEN > real_mtu as usize {
         add64(&dev.stats.out_pkts_too_long, 1);
         return Err(EINVAL);
@@ -2512,7 +2531,7 @@ fn macsec_active_sci(secy: &SecY) -> Sci {
 }
 
 /// `macsec_frame_sci`.
-fn macsec_frame_sci(frame: &[u8], sci_present: bool, secys: &[Arc<MacsecDev>]) -> Sci {
+fn macsec_frame_sci(frame: &[u8], sci_present: bool, secys: &[TcbArc<MacsecDev>]) -> Sci {
     let tci = frame[ETH_HLEN];
     if sci_present {
         let mut b = [0u8; 8];
@@ -2553,7 +2572,7 @@ fn deliver_on(
     queue: Option<u16>,
     how: Deliver,
 ) -> bool {
-    let Some(mut ndev) = crate::iface::lookup_ifindex(dev.ifindex) else {
+    let Some(mut ndev) = crate::iface::lookup_uid(dev.uid) else {
         return false;
     };
     if !ndev.link_up || !dev.running() {
@@ -2565,7 +2584,7 @@ fn deliver_on(
     }
     let name = ndev.name.clone();
     crate::tcp_stack::rx_handler_meta(Some(&ndev), &name, frame, meta, queue, false);
-    if gro && !crate::iface::lookup_ifindex(dev.real_ifindex).is_some_and(|r| r.software_gro) {
+    if gro && !crate::iface::lookup_uid(dev.real_uid).is_some_and(|r| r.software_gro) {
         crate::tcp_stack::gro_flush();
     }
     true
@@ -2691,7 +2710,7 @@ pub(crate) fn macsec_handle_frame(
 /// found): the frame goes on to the lower device, stripped of its SecTAG
 /// and default ICV unless it carries changed text.
 fn nosci(
-    secys: &[Arc<MacsecDev>],
+    secys: &[TcbArc<MacsecDev>],
     frame: &mut [u8],
     has_sci: bool,
     meta: &crate::RxMeta,
@@ -2729,7 +2748,7 @@ fn nosci(
 /// and everything when promiscuous); a non-strict software SecY gets a
 /// copy.
 fn handle_not_macsec(
-    secys: &[Arc<MacsecDev>],
+    secys: &[TcbArc<MacsecDev>],
     frame: &mut [u8],
     meta: &crate::RxMeta,
     queue: Option<u16>,
@@ -2759,7 +2778,7 @@ fn handle_not_macsec(
                 return Consumed;
             }
             let mac = d.rx_mode.lock().mac;
-            let promisc = crate::iface::lookup_ifindex(d.ifindex).is_some_and(|s| s.promisc);
+            let promisc = crate::iface::lookup_uid(d.uid).is_some_and(|s| s.promisc);
             if dst == mac || (dst[0] & 1 == 0 && promisc) {
                 // RX_HANDLER_ANOTHER on the MACsec device.
                 let _ = deliver_on(d, frame, meta, queue, Deliver::NetifRx);
@@ -2917,7 +2936,7 @@ pub(crate) static MACSEC_LINK_OPS: crate::netlink_route::link_ops::RtnlLinkOps =
         owns: netif_is_macsec,
         fill_info: link_fill_info,
         get_iflink: link_get_iflink,
-        get_link_net: |name| crate::netlink_route::link_ops::net_of_iflink(link_get_iflink(name)),
+        get_link_net: |name| crate::netlink_route::link_ops::net_of_link(link_real_dev(name)),
     };
 
 fn link_data(data: Option<&[u8]>) -> Result<Option<LinkData>> {
@@ -2960,7 +2979,10 @@ fn link_dellink(name: &str) -> Result<()> {
 fn link_fill_info(name: &str) -> Option<Vec<u8>> {
     by_name(name).and_then(|d| super::genl::macsec_fill_info(&d))
 }
+fn link_real_dev(name: &str) -> Option<DevUid> {
+    by_name(name).map(|d| d.real_uid)
+}
 /// `macsec_get_iflink`.
 fn link_get_iflink(name: &str) -> Option<u32> {
-    by_name(name).map(|d| d.real_ifindex)
+    crate::netlink_route::link_ops::iflink_of(link_real_dev(name))
 }

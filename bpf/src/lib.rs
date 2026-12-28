@@ -41,6 +41,7 @@ pub mod attach_xdp;
 #[cfg(feature = "bench")]
 pub mod bench;
 mod creator;
+pub mod devmap;
 pub mod domain;
 pub mod idreg;
 pub mod inflight;
@@ -60,6 +61,7 @@ pub mod ringbuf;
 pub mod sockmap;
 pub mod stackmap;
 pub mod stats;
+pub(crate) mod storage;
 pub mod types;
 mod vmslot;
 pub mod xdp_stage;

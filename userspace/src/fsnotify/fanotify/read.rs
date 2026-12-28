@@ -388,6 +388,7 @@ impl Listener {
         };
         reservation.deny_landlock(denied);
         reservation.set_unnotified();
+        let ops = handlers::open_served(ops, u64::from(self.file_flags))?;
         let entry = fd::FdEntry {
             ops,
             offset: 0,
@@ -563,6 +564,12 @@ impl FileOps for FanotifyFile {
 
     /// `FIONREAD`: the metadata of each event, whatever else it has
     /// (`fanotify_ioctl`).
+    /// Explicit FRAME declaration: fsnotify state is shared FRAME core (VFS hooks in every domain). Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
