@@ -91,6 +91,14 @@ fn listen(net_ns_id: u64, group: u32, message: &[u8]) {
 
 /// The messages to `group` that `body` made the kernel send to namespace `net_ns_id`.
 pub(crate) fn told(net_ns_id: u64, group: u32, body: impl FnOnce()) -> Vec<Vec<u8>> {
+    let told = told_to_any(net_ns_id, body).into_iter();
+    told.filter(|(to, _)| *to == group)
+        .map(|(_, message)| message)
+        .collect()
+}
+
+/// [`told`] for all groups, each message with its own.
+fn told_to_any(net_ns_id: u64, body: impl FnOnce()) -> Vec<(u32, Vec<u8>)> {
     TOLD.lock().clear();
     let prior = rt::install_event_sink(listen);
     body();
@@ -102,8 +110,8 @@ pub(crate) fn told(net_ns_id: u64, group: u32, body: impl FnOnce()) -> Vec<Vec<u
     }
     let told = core::mem::take(&mut *TOLD.lock());
     told.into_iter()
-        .filter(|(net, to, _)| *net == net_ns_id && *to == group)
-        .map(|(_, _, message)| message)
+        .filter(|(net, ..)| *net == net_ns_id)
+        .map(|(_, to, message)| (to, message))
         .collect()
 }
 
@@ -987,6 +995,49 @@ fn advertisements_are_told_of() -> TestResult {
 }
 kernel_test_in!("net/ipv6_conf", advertisements_are_told_of);
 
+/// `addrconf_prefix_rcv`: programs hear of an advertised prefix after the address that the
+/// device has in it, and not at all where it can make none.
+fn a_prefix_is_told_of_after_its_address() -> TestResult {
+    /// `RTNLGRP_IPV6_IFADDR`, `RTNLGRP_IPV6_ROUTE`, `RTNLGRP_IPV6_PREFIX`.
+    const IFADDR: u32 = 1 << 8;
+    const ROUTE: u32 = 1 << 10;
+    const PREFIX: u32 = 1 << 17;
+    with_wire("v6conf-pio", |name| {
+        iface::set_link_state(name, true);
+        sysctl::set_device(name, Key::AcceptDad, 0);
+        let hear = |net: u8, len: u8| {
+            let mut prefix = alloc::vec![3, 4, len, 0xc0];
+            prefix.extend_from_slice(&[0, 0, 0x0e, 0x10, 0, 0, 0x0e, 0x10, 0, 0, 0, 0]);
+            prefix.extend_from_slice(&global(net, 0));
+            let body = crate::pkt_ipv6::router_advertisement(64, 0, 0, 0, 0, &prefix);
+            let told = told_to_any(0, || {
+                crate::ipv6_stack::take_advertisement(0, name, link_local(9), &body);
+            });
+            let groups = told.into_iter().map(|(group, _)| group);
+            let mut groups: Vec<u32> = groups
+                .filter(|group| [IFADDR, ROUTE, PREFIX].contains(group))
+                .collect();
+            groups.dedup();
+            groups
+        };
+        // A new address is told of once it is in use, one that lives on at once.
+        let _ = hear(11, 64);
+        let _ = addrs::dad_pass(monotonic_ns());
+        if hear(11, 64) != [IFADDR, PREFIX] {
+            return Err("a prefix is not told of after its address");
+        }
+        if hear(12, 80) != [ROUTE] {
+            return Err("a prefix that is no good for an address is told of");
+        }
+        sysctl::set_device(name, Key::Autoconf, 0);
+        if hear(13, 80) != [ROUTE, PREFIX] {
+            return Err("a prefix is not told of where nobody makes addresses");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_conf", a_prefix_is_told_of_after_its_address);
+
 /// `ipv6_create_tempaddr`, `manage_tempaddrs`, `addrconf_verify_rtnl`: a public address
 /// comes with a temporary one that has the lifetimes of the sysctls, another one takes
 /// over before that is deprecated, and they end with the public one.
@@ -1088,6 +1139,56 @@ fn temporary_addresses_come_and_go() -> TestResult {
     })
 }
 kernel_test_in!("net/ipv6_conf", temporary_addresses_come_and_go);
+
+/// `manage_tempaddrs`: a temporary address that got no successor, as the public one was
+/// about to end, gets one once that lives on.
+fn a_temporary_address_has_a_successor_after_all() -> TestResult {
+    with_iface("v6conf-tmr", |name| {
+        for (key, v) in [
+            (Key::UseTempaddr, 2),
+            (Key::AcceptDad, 0),
+            (Key::TempPreferedLft, 3600),
+            (Key::TempValidLft, 7200),
+            (Key::MaxDesyncFactor, 0),
+        ] {
+            sysctl::set_device(name, key, v);
+        }
+        let start = monotonic_ns();
+        let advertise = |lifetime_s: u32, after: u64| {
+            let pio = ndp::RaPrefix {
+                prefix: global(14, 0),
+                prefix_len: 64,
+                on_link: true,
+                autonomous: true,
+                valid_lifetime_s: lifetime_s,
+                preferred_lifetime_s: lifetime_s,
+            };
+            let cfg = SlaacConfig::default();
+            let _ = slaac::process_pio(name, MAC, &pio, cfg, start + after * SECOND_NS);
+        };
+        let temporary = || {
+            let mut all = within(name, &global(14, 0)[..8]);
+            all.retain(|ifa| ifa.addr.temporary);
+            all.len()
+        };
+        advertise(3000, 0);
+        // It would be preferred for 4 seconds, and has to be for more than 5.
+        let _ = addrs::age_tick(start + 2996 * SECOND_NS);
+        if temporary() != 1 {
+            return Err("a successor was made that would be deprecated at once");
+        }
+        advertise(u32::MAX, 2997);
+        let _ = addrs::age_tick(start + 3596 * SECOND_NS);
+        if temporary() != 2 {
+            return Err("the temporary address has no successor");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "net/ipv6_conf",
+    a_temporary_address_has_a_successor_after_all
+);
 
 /// `addrconf_verify_rtnl`: the listeners hear when an address is deprecated and when it
 /// ends. `inet6_fill_ifaddr`: who made it, and when, is in the message.

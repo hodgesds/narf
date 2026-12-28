@@ -734,11 +734,6 @@ pub fn disables_policy(net_ns_id: u64, iface: &str) -> bool {
     is_on(net_ns_id, iface, Key::DisablePolicy)
 }
 
-/// `in6_dev->cnf.autoconf`: whether a prefix makes SLAAC addresses.
-pub fn autoconf(iface: &str) -> bool {
-    device(iface, Key::Autoconf) != 0
-}
-
 /// `in6_dev->cnf.use_tempaddr`: above 0, SLAAC adds RFC 8981 temporary
 /// addresses.
 pub fn use_tempaddr(iface: &str) -> i32 {

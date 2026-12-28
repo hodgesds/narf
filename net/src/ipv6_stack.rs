@@ -3622,21 +3622,9 @@ fn handle_icmp6(
 /// each autonomous one while the device's `autoconf` is on, with RFC 8981 temporary
 /// addresses while `use_tempaddr` is above 0.
 #[inline(never)]
-fn take_advertisement(net_ns_id: u64, iface: &str, router: [u8; 16], body: &[u8]) {
+pub(crate) fn take_advertisement(net_ns_id: u64, iface: &str, router: [u8; 16], body: &[u8]) {
     let now = narf_scheduler::narf_time::monotonic_ns();
-    let Some(info) = ndp::on_ra_in(net_ns_id, iface, router, body, now) else {
-        return;
-    };
-    if !narf_lib::sysctl::ipv6::autoconf(iface) {
-        return;
-    }
-    let mac = crate::iface::lookup_in(net_ns_id, iface).map_or([0u8; 6], |dev| dev.mac);
-    let cfg = slaac::SlaacConfig {
-        optimistic: info.sllao && crate::ipv6::addrs::optimistic_flag(net_ns_id, iface) != 0,
-    };
-    for pio in info.prefixes.iter().filter(|pio| pio.autonomous) {
-        slaac::process_pio(iface, mac, pio, cfg, now);
-    }
+    let _ = ndp::take_ra(net_ns_id, iface, router, body, now, true);
 }
 
 // ── Errors for UDP sockets (`__udp6_lib_err`) ───────────────────────

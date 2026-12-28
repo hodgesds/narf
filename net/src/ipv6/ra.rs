@@ -3,7 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Router advertisements (`ndisc_router_discovery`, net/ipv6/ndisc.c, and
-//! `addrconf_prefix_rcv`, net/ipv6/addrconf.c of v6.17): what a device takes from them,
+//! `addrconf_prefix_rcv`, net/ipv6/addrconf.c of v7.4): what a device takes from them,
 //! as its `accept_ra_*` say. Programs hear of the options that are for them
 //! ([`nduseropt`]).
 
@@ -13,6 +13,7 @@ use alloc::vec::Vec;
 use narf_lib::sysctl::ipv6::{self as sysctl, device_in, Key};
 
 use super::route::{self, Route};
+use super::slaac::SlaacConfig;
 use super::{addrs, conf, ndp};
 use crate::netlink_route::{inet6_link, nduseropt};
 use crate::pkt_ipv6::{
@@ -97,6 +98,18 @@ pub fn on_ra_in(
     body: &[u8],
     now_ns: u64,
 ) -> Option<RaInfo> {
+    take(net_ns_id, iface, src_addr, body, now_ns, false)
+}
+
+/// [`on_ra_in`], and with `slaac` the addresses that the device makes from the prefixes.
+pub(crate) fn take(
+    net_ns_id: u64,
+    iface: &str,
+    src_addr: [u8; 16],
+    body: &[u8],
+    now_ns: u64,
+    slaac: bool,
+) -> Option<RaInfo> {
     // RFC 4861 §6.1.2: ICMP Code must be 0, and the source must be a
     // link-local address — routers are identified by their link-local
     // address, and anything else is either off-link or forged.
@@ -146,11 +159,16 @@ pub fn on_ra_in(
         }
     }
     let takes_prefixes = device_in(net_ns_id, iface, Key::AcceptRaPinfo) != 0;
+    let slaac = (slaac && device_in(net_ns_id, iface, Key::Autoconf) != 0).then(|| {
+        let mac = crate::iface::lookup_in(net_ns_id, iface).map_or([0; 6], |dev| dev.mac);
+        let optimistic = info.sllao && addrs::optimistic_flag(net_ns_id, iface) != 0;
+        (mac, SlaacConfig { optimistic })
+    });
     for opt in iter_nd_options(&body[16..]) {
         match opt.typ {
             ND_OPT_PREFIX_INFORMATION if takes_prefixes => {
                 info.prefixes
-                    .extend(prefix(net_ns_id, iface, opt.data, now_ns));
+                    .extend(prefix(net_ns_id, iface, opt.data, now_ns, slaac));
             }
             // RFC 4861 §4.6.4.
             pkt_ipv6::ND_OPT_MTU => info.mtu = info.mtu.or(word(opt.data, 2)),
@@ -240,8 +258,16 @@ fn default_router(net_ns_id: u64, iface: &str, router: [u8; 16], body: &[u8], no
 }
 
 /// `addrconf_prefix_rcv` for the option `data`: the prefix is on the link for as long as
-/// it is valid. Returns it for the addresses that the device makes from it.
-fn prefix(net_ns_id: u64, iface: &str, data: &[u8], now_ns: u64) -> Option<RaPrefix> {
+/// it is valid, and with `slaac` the device, whose hardware address that has, takes an
+/// address in it. The listeners are told of the prefix after that, unless the device can
+/// have no such address. Returns it for the addresses that the device makes from it.
+fn prefix(
+    net_ns_id: u64,
+    iface: &str,
+    data: &[u8],
+    now_ns: u64,
+    slaac: Option<([u8; 6], SlaacConfig)>,
+) -> Option<RaPrefix> {
     /// RFC 9762: each host is to ask for a prefix of its own.
     const PREFERS_PD: u8 = 0x10;
     let (mut pio, flags) = RaPrefix::parse(data)?;
@@ -275,9 +301,15 @@ fn prefix(net_ns_id: u64, iface: &str, data: &[u8], now_ns: u64) -> Option<RaPre
     } else if pio.on_link {
         route::forget_learned_in(net_ns_id, &pio.prefix, pio.prefix_len, iface, None);
     }
-    inet6_link::notify_prefix(net_ns_id, iface, &pio);
+    let told = pio.clone();
     if flags & PREFERS_PD != 0 && device_in(net_ns_id, iface, Key::RaHonorPioPflag) != 0 {
         pio.autonomous = false;
     }
+    if let Some((mac, cfg)) = slaac.filter(|_| pio.autonomous) {
+        if super::slaac::take_prefix(net_ns_id, iface, mac, &pio, cfg, now_ns).is_err() {
+            return Some(pio);
+        }
+    }
+    inet6_link::notify_prefix(net_ns_id, iface, &told);
     Some(pio)
 }

@@ -44,6 +44,7 @@ use crate::pkt_ipv6::{
 };
 
 use super::addrs::{self, solicited_node_multicast};
+pub(crate) use super::ra::take as take_ra;
 pub use super::ra::{on_ra, on_ra_in, RaInfo, RaPrefix};
 use super::route;
 use super::timer;

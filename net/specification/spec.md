@@ -5406,6 +5406,11 @@ References (public-only, all IETF documents):
   is used only while no other route covers the destination, not even a less
   specific one; the router is asked again at most every `router_probe_interval` seconds
   (60, `rt6_probe`).
+- The prefixes of an advertisement are taken one after another (`ipv6::ra::take`): the
+  route, the address and its temporary ones, then RTM_NEWPREFIX, which is not sent where
+  the device could not have an address (not 64 bits, no identifier, `max_addresses`). An
+  advertisement that prolongs a preferred address lets its newest temporary address have
+  a successor again.
 - A namespace that becomes a router (`net.ipv6.conf.{all,<dev>}.forwarding`) forgets what
   routers have advertised, their prefixes too, except for a device where `accept_ra` is 2
   (`rt6_purge_dflt_routers`). `conf.all.force_forwarding` is for the devices that are
