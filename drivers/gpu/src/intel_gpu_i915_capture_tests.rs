@@ -1068,7 +1068,8 @@ fn smoke_i915_capture_storage_refusals_precede_context_and_dma_publication() -> 
             .unwrap(),
     );
     let pinned =
-        GemObject::from_user_pins(user.pin_user_pages(0x4000, 1, true).unwrap(), 0x18).unwrap();
+        GemObject::from_user_pins(user.pin_user_pages(0x4000, 1, true).unwrap().into(), 0x18)
+            .unwrap();
     assert!(pinned.is_userptr());
     refuse(file.gem.import(&pinned).unwrap(), true); // existing ASYNC pin refusal
     let frame = narf_memory::frame::alloc_pages_on(0, 1).unwrap();
@@ -1246,7 +1247,7 @@ fn smoke_i915_capture_faultable_output_rollback_and_exact_native_fence() -> Test
         (17u64 << 32) | 0x12345678
     );
     let exported = user.fences.lock().pop().unwrap();
-    let exact: Arc<dyn DrmFence> = fence.clone();
+    let exact: Arc<dyn DrmFence> = CompletionFence::as_drm_fence(&fence);
     assert!(Arc::ptr_eq(&exported, &exact));
     armed(&mut gt, &w, &fence, 601);
     let bytes = capture(&gt, &w, 59);

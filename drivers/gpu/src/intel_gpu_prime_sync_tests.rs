@@ -334,7 +334,7 @@ impl DrmFence for Race {
             self.object
                 .upgrade()
                 .unwrap()
-                .import_fences(vec![self.inserted.clone()], true);
+                .import_fences(vec![CompletionFence::as_drm_fence(&self.inserted)], true);
         }
         false
     }

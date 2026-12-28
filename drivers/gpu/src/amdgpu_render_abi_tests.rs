@@ -1372,7 +1372,7 @@ fn userptr_object(card: Option<u32>, frames: &[narf_memory::PhysFrame], flags: u
                 gpu: first,
                 system: true,
                 byte_len,
-                backing: Backing::User(pins),
+                backing: Backing::User(pins.into()),
                 dma: None,
                 gart: crate::amdgpu_gart::Entry::default(),
                 wipe: None,
@@ -1407,7 +1407,8 @@ fn userptr_backing_follows_pins_and_refuses_mmap_export_and_moves() -> TestResul
         frames[0].start_address().raw(),
         frames[1].start_address().raw(),
     );
-    let object = Arc::new(userptr_object(Some(0xfee5), &frames, BO_GPU_READONLY));
+    let object =
+        narf_lib::tcb_arena::TcbArc::new(userptr_object(Some(0xfee5), &frames, BO_GPU_READONLY));
     assert!(object.is_userptr());
     assert_eq!(
         object.frames(0, 2 * 4096),

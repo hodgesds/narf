@@ -350,7 +350,7 @@ fn vm_navi22_encodes_linux_pde_pte_and_invalidates_vmid() -> TestResult {
     let writes = engine.io.writes.len();
     run(engine.unmap(&vm, va)).unwrap();
     if translate(&engine, 1, va).is_some()
-        || narf_lib::tcb_arena::TcbArc::strong_count(&vram) != 1
+        || alloc::sync::Arc::strong_count(&vram) != 1
         || engine.io.writes.len() <= writes
         || reg(&engine, MM_BASE, MM.inv_req) != 0xf8_0002
         || run(engine.unmap(&vm, va)) != Err(Error::Invalid)
@@ -447,10 +447,10 @@ fn vm_navi22_clients_cannot_reach_each_other_or_firmware() -> TestResult {
         || reachable(&engine, u32::from(b.vmid())).0.len() != 68
         || keep[..4]
             .iter()
-            .any(|b| narf_lib::tcb_arena::TcbArc::strong_count(b) != 1)
+            .any(|b| alloc::sync::Arc::strong_count(b) != 1)
         || keep[4..]
             .iter()
-            .any(|b| narf_lib::tcb_arena::TcbArc::strong_count(b) != 2)
+            .any(|b| alloc::sync::Arc::strong_count(b) != 2)
     {
         return TestResult::Fail("destroy left translations or retained buffers");
     }
@@ -475,7 +475,7 @@ fn vm_navi22_failures_retain_buffers_and_tables() -> TestResult {
         return TestResult::Fail("timed-out map replayed or released");
     }
     drop(engine);
-    if narf_lib::tcb_arena::TcbArc::strong_count(&buffer) != 2 {
+    if alloc::sync::Arc::strong_count(&buffer) != 2 {
         return TestResult::Fail("possibly mapped buffer freed");
     }
     // Revocation before the first table store: nothing written, retained.
@@ -486,7 +486,7 @@ fn vm_navi22_failures_retain_buffers_and_tables() -> TestResult {
     engine.authority.revoke();
     if run(engine.map(&vm, mapping, buffer.clone())) != Err(Error::Revoked)
         || engine.io.stores != stores
-        || narf_lib::tcb_arena::TcbArc::strong_count(&buffer) != 2
+        || alloc::sync::Arc::strong_count(&buffer) != 2
     {
         return TestResult::Fail("revoked map wrote tables or dropped buffer");
     }
@@ -496,9 +496,7 @@ fn vm_navi22_failures_retain_buffers_and_tables() -> TestResult {
     let buffer = Arc::new(engine.allocate_vram(4096, false).unwrap());
     run(engine.map(&vm, mapping, buffer.clone())).unwrap();
     engine.io.stall = Some(GFX_BASE + u64::from(GFX.inv_ack) * 4);
-    if !pending(engine.unmap(&vm, 0x1000))
-        || narf_lib::tcb_arena::TcbArc::strong_count(&buffer) != 2
-    {
+    if !pending(engine.unmap(&vm, 0x1000)) || alloc::sync::Arc::strong_count(&buffer) != 2 {
         return TestResult::Fail("cancelled unmap released buffer");
     }
     engine.io.stall = None;

@@ -97,7 +97,7 @@ fn make_test_card() -> Card {
         connector_type_id: 1,
         status: ConnectorStatus::Connected,
         encoder_id: Some(21),
-        modes: narf_lib::tcb_arena::TcbVec::new(),
+        modes: alloc::vec::Vec::new(),
     });
     card
 }
@@ -4184,7 +4184,7 @@ fn smoke_drm_ioctl_vblank_waits_and_sequences() -> TestResult {
         return TestResult::Fail("no mode state");
     };
     let caps = crate::drm_ioctl_bridge::DrmClientCaps::new();
-    let events = narf_lib::sync::SharedRegistryLock::new(crate::drm::card::DrmEventQueue::new());
+    let events = narf_lib::sync::IrqSafeSpinLock::new(crate::drm::card::DrmEventQueue::new());
     let call = |nr: u32, buf: &mut [u8; 24], render: bool| {
         crate::drm_ioctl_bridge::dispatch_card_for_file(
             idx,

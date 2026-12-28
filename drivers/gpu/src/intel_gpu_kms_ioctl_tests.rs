@@ -1251,7 +1251,7 @@ fn intel_kms_content_protection_round_trip() -> TestResult {
         connector_type_id: 1,
         status: crate::drm::card::ConnectorStatus::Connected,
         encoder_id: None,
-        modes: narf_lib::tcb_arena::TcbVec::new(),
+        modes: alloc::vec::Vec::new(),
     });
     card.master_open(7);
     let index = crate::drm_registry::register_drm_card_with_state(Arc::new(HdcpCard), card);
@@ -1356,7 +1356,12 @@ fn intel_kms_content_protection_round_trip() -> TestResult {
         || events.len() != 1
         || events[0].action != narf_filesystem::UeventAction::Change
         || events[0].subsystem != "drm"
-        || events[0].extras.get(..3) != Some(&want[..])
+        || !events[0]
+            .extras
+            .iter()
+            .take(3)
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .eq(want.iter().map(|(k, v)| (k.as_str(), v.as_str())))
     {
         return TestResult::Fail("ENABLED not reported once with its property uevent");
     }

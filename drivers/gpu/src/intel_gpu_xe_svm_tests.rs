@@ -207,7 +207,7 @@ fn smoke_xe_svm_mirror_vma_merge_carve_and_cover() -> TestResult {
     assert_eq!(svm::merge_extent(&vmas, 0, 0x1000), (0, 0x1000));
     // A REMAP keeps both sides; a live range in the removed part is -EBUSY
     // unless the op is a mirror MAP (ALLOW_SVM_UNMAP).
-    let mut set = vmas.to_vec();
+    let mut set: narf_lib::tcb_arena::TcbVec<_> = vmas.to_vec().into();
     svm::carve(&mut set, 0x1_4000, 0x3_8000, Some(&|_, _| false)).unwrap();
     assert_eq!(
         set,
@@ -1314,17 +1314,20 @@ fn smoke_xe_madvise_args_split_zap_and_autoreset() -> TestResult {
     let mut state = narf_scheduler::block_on_spin(vm.state.lock());
     svm.set_vmas(
         &state,
-        alloc::vec![MirrorVma::new(0x10_0000, 0x30_0000, 2, false, true)],
+        alloc::vec![MirrorVma::new(0x10_0000, 0x30_0000, 2, false, true)].into(),
     );
-    state.publish(alloc::vec![crate::intel_gpu_exec::VmMapping {
-        object: None,
-        va: 0x40_0000,
-        offset: 0,
-        length: 0x4000,
-        writable: true,
-        pat: 2,
-        dumpable: false,
-    }]);
+    state.publish(
+        alloc::vec![crate::intel_gpu_exec::VmMapping {
+            object: None,
+            va: 0x40_0000,
+            offset: 0,
+            length: 0x4000,
+            writable: true,
+            pat: 2,
+            dumpable: false,
+        }]
+        .into(),
+    );
     let advise = |state: &mut _, start, end, advice| {
         madvise::apply(
             &vm,
@@ -1566,7 +1569,7 @@ fn smoke_xe_madvise_without_svm_and_battlemage_system_pages() -> TestResult {
     let mut state = narf_scheduler::block_on_spin(vm.state.lock());
     svm.set_vmas(
         &state,
-        alloc::vec![MirrorVma::new(0x40_0000, 0x60_0000, 2, false, false)],
+        alloc::vec![MirrorVma::new(0x40_0000, 0x60_0000, 2, false, false)].into(),
     );
     let advise = |state: &mut _, advice| {
         madvise::apply(
@@ -1661,11 +1664,11 @@ fn smoke_xe_madvise_purgeable_records_dontneed_and_reports_purged() -> TestResul
     // by the binding, reclaimed once unbound and solely owned.
     let handle = gem.create(4096, |_, _| Ok(())).unwrap();
     let object = gem.object(handle).unwrap();
-    state.publish(alloc::vec![mapping(object.clone(), 0x10_0000, 4096)]);
+    state.publish(alloc::vec![mapping(object.clone(), 0x10_0000, 4096)].into());
     assert_eq!(advise(&mut state, 0x10_0000, 0x10_1000, 1), Ok(true));
     assert_eq!(gem.fixture_shrink_purgeable(), 0);
     assert!(!object.is_purged());
-    state.publish(alloc::vec![]);
+    state.publish(narf_lib::tcb_arena::TcbVec::new());
     drop(object);
     assert_eq!(gem.fixture_shrink_purgeable(), 4096);
     let object = gem.object(handle).unwrap();
@@ -1673,10 +1676,10 @@ fn smoke_xe_madvise_purgeable_records_dontneed_and_reports_purged() -> TestResul
     assert_eq!(object.pages().count(), 0);
     // WILLNEED (and a repeated DONTNEED) over the purged object
     // report retained=false; the state never revives.
-    state.publish(alloc::vec![mapping(object.clone(), 0x10_0000, 4096)]);
+    state.publish(alloc::vec![mapping(object.clone(), 0x10_0000, 4096)].into());
     assert_eq!(advise(&mut state, 0x10_0000, 0x10_1000, 0), Ok(false));
     assert_eq!(advise(&mut state, 0x10_0000, 0x10_1000, 1), Ok(false));
-    state.publish(alloc::vec![]);
+    state.publish(narf_lib::tcb_arena::TcbVec::new());
     drop(object);
     gem.close(handle).unwrap();
 
@@ -1684,23 +1687,23 @@ fn smoke_xe_madvise_purgeable_records_dontneed_and_reports_purged() -> TestResul
     // DONTNEED; a later whole-object DONTNEED shrinks after unbind.
     let handle = gem.create(8192, |_, _| Ok(())).unwrap();
     let object = gem.object(handle).unwrap();
-    state.publish(alloc::vec![mapping(object.clone(), 0x20_0000, 8192)]);
+    state.publish(alloc::vec![mapping(object.clone(), 0x20_0000, 8192)].into());
     assert_eq!(advise(&mut state, 0x20_0000, 0x20_1000, 1), Ok(true));
-    state.publish(alloc::vec![]);
+    state.publish(narf_lib::tcb_arena::TcbVec::new());
     drop(object);
     assert_eq!(gem.fixture_shrink_purgeable(), 0);
     let object = gem.object(handle).unwrap();
     assert!(!object.is_purged());
-    state.publish(alloc::vec![mapping(object.clone(), 0x20_0000, 8192)]);
+    state.publish(alloc::vec![mapping(object.clone(), 0x20_0000, 8192)].into());
     assert_eq!(advise(&mut state, 0x20_0000, 0x20_2000, 1), Ok(true));
     assert_eq!(advise(&mut state, 0x20_0000, 0x20_2000, 0), Ok(true));
-    state.publish(alloc::vec![]);
+    state.publish(narf_lib::tcb_arena::TcbVec::new());
     drop(object);
     assert_eq!(gem.fixture_shrink_purgeable(), 0);
     let object = gem.object(handle).unwrap();
-    state.publish(alloc::vec![mapping(object.clone(), 0x20_0000, 8192)]);
+    state.publish(alloc::vec![mapping(object.clone(), 0x20_0000, 8192)].into());
     assert_eq!(advise(&mut state, 0x20_0000, 0x20_2000, 1), Ok(true));
-    state.publish(alloc::vec![]);
+    state.publish(narf_lib::tcb_arena::TcbVec::new());
     drop(object);
     assert_eq!(gem.fixture_shrink_purgeable(), 8192);
     let object = gem.object(handle).unwrap();

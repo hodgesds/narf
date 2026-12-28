@@ -4688,9 +4688,10 @@ pub(crate) mod tests {
         assert!(!namespaces.oa_pin(0, true));
         assert!(!namespaces.oa_pin(7, true));
         assert!(!namespaces.oa_holds_preemption(7));
-        namespaces
-            .contexts
-            .insert(7, Context::new(Arc::new(Vm { _identity: 0 }), true));
+        namespaces.contexts.insert(
+            7,
+            Context::new(narf_lib::tcb_arena::TcbArc::new(Vm { _identity: 0 }), true),
+        );
         assert!(namespaces.oa_pin(7, false));
         assert!(!namespaces.oa_holds_preemption(7));
         assert!(namespaces.oa_pin(7, true));

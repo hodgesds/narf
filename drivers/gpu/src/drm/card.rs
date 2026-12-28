@@ -4128,18 +4128,21 @@ pub mod tests {
         // Xe: a VM-bound object not created SCANOUT cannot become one.
         let bound = gem.object(other).unwrap();
         let mut state = crate::intel_gpu_xe_vm::State {
-            mappings: Vec::new(),
-            active: Vec::new(),
+            mappings: narf_lib::tcb_arena::TcbVec::new(),
+            active: narf_lib::tcb_arena::TcbVec::new(),
         };
-        state.publish(alloc::vec![crate::intel_gpu_exec::VmMapping {
-            object: Some(bound.clone()),
-            va: 0x10000,
-            offset: 0,
-            length: 4096,
-            writable: true,
-            dumpable: false,
-            pat: 3,
-        }]);
+        state.publish(
+            alloc::vec![crate::intel_gpu_exec::VmMapping {
+                object: Some(bound.clone()),
+                va: 0x10000,
+                offset: 0,
+                length: 4096,
+                writable: true,
+                dumpable: false,
+                pat: 3,
+            }]
+            .into(),
+        );
         let mut bound_cmd = cmd(256, 256, 1024);
         bound_cmd.handles[0] = other;
         if card.addfb2_intel(&bound_cmd, bound.clone(), 7, true)
@@ -4166,18 +4169,21 @@ pub mod tests {
         }
         // A SCANOUT object stays admissible while bound.
         let mut state = crate::intel_gpu_xe_vm::State {
-            mappings: Vec::new(),
-            active: Vec::new(),
+            mappings: narf_lib::tcb_arena::TcbVec::new(),
+            active: narf_lib::tcb_arena::TcbVec::new(),
         };
-        state.publish(alloc::vec![crate::intel_gpu_exec::VmMapping {
-            object: Some(bound.clone()),
-            va: 0x10000,
-            offset: 0,
-            length: 4096,
-            writable: true,
-            dumpable: false,
-            pat: 3,
-        }]);
+        state.publish(
+            alloc::vec![crate::intel_gpu_exec::VmMapping {
+                object: Some(bound.clone()),
+                va: 0x10000,
+                offset: 0,
+                length: 4096,
+                writable: true,
+                dumpable: false,
+                pat: 3,
+            }]
+            .into(),
+        );
         if card
             .addfb2_intel(&bound_cmd, bound.clone(), 7, true)
             .is_err()

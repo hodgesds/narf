@@ -4872,7 +4872,7 @@ pub mod tests {
                             let object = self
                                 .user_batches
                                 .get(&(root, address))
-                                .and_then(alloc::sync::Weak::upgrade)
+                                .and_then(narf_lib::tcb_arena::TcbWeak::upgrade)
                                 .expect("resident PPGTT batch");
                             let mut bytes = [0; 8];
                             object.read(0, &mut bytes).expect("batch bytes");

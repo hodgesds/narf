@@ -743,7 +743,7 @@ fn smoke_xe_native_exec_user_fence_close_and_retirement() -> TestResult {
             Poll::Ready(Some(Ok(0)))
         );
         let payload = core.find_fence(9).unwrap();
-        let exact: Arc<dyn narf_filesystem::DrmFence> = fence.clone();
+        let exact: Arc<dyn narf_filesystem::DrmFence> = CompletionFence::as_drm_fence(&fence);
         assert!(so::to_drm_leaves(&payload)
             .iter()
             .any(|leaf| Arc::ptr_eq(leaf, &exact)));

@@ -101,7 +101,7 @@ fn smoke_explicit_output_transaction_and_real_terminal_fence() -> TestResult {
         (17u64 << 32) | 0x76543210
     );
     let exported = user.sync_file_fences(17).unwrap().pop().unwrap();
-    let exact: Arc<dyn DrmFence> = fence.clone();
+    let exact: Arc<dyn DrmFence> = crate::intel_gpu_fence::CompletionFence::as_drm_fence(&fence);
     assert!(Arc::ptr_eq(&exported, &exact));
     assert!(!exported.is_signalled());
     user.files.lock().clear();
@@ -173,7 +173,12 @@ fn smoke_explicit_input_snapshot_cancel_and_gpu_ordering() -> TestResult {
     let (_, dependency) = gt
         .submit_user_batch(100, UserContext::new(), UserBatch(batch))
         .unwrap();
-    user.files.lock().insert(9, alloc::vec![dependency.clone()]);
+    user.files.lock().insert(
+        9,
+        alloc::vec![crate::intel_gpu_fence::CompletionFence::as_drm_fence(
+            &dependency
+        )],
+    );
     exec(&user.user, handles, 0);
     let mut wire = user.user.load(64, 64);
     let flags = u64_at(&wire, 40);
@@ -247,7 +252,9 @@ fn smoke_explicit_syncobj_binary_timeline_and_handle_lifetime() -> TestResult {
         let (_, dependency) = gt
             .submit_user_batch(100, UserContext::new(), UserBatch(batch))
             .unwrap();
-        let payload = so::from_drm_leaves(alloc::vec![dependency.clone()]);
+        let payload = so::from_drm_leaves(alloc::vec![
+            crate::intel_gpu_fence::CompletionFence::as_drm_fence(&dependency)
+        ]);
         if timeline {
             in_core.add_point(payload, 7);
         } else {

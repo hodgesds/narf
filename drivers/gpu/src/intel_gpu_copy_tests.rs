@@ -155,7 +155,7 @@ fn smoke_copy_jobs_range_alias_cache_and_epoch_refusals() -> TestResult {
             source.pages().next().unwrap(),
         ))
     };
-    let userptr = GemObject::from_user_pins(alloc::vec![pin], 1).unwrap();
+    let userptr = GemObject::from_user_pins(alloc::vec![pin].into(), 1).unwrap();
     assert_eq!(
         CopyRequest::new(userptr, 0, destination.clone(), 0, 4096).err(),
         Some(FsError::Unsupported)

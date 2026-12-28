@@ -15,6 +15,7 @@
 use super::*;
 use alloc::string::String;
 use core::fmt::Write;
+#[cfg(feature = "kernel-test")]
 use narf_lib::sync::SharedRegistryLock;
 
 /// The open a handle table belongs to: `struct drm_file`'s identity.

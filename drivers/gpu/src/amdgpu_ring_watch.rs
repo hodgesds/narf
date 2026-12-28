@@ -10,7 +10,6 @@
 //! until the translated fence passes. The guilty context is never replayed.
 
 use crate::{amdgpu_ctx::Health, amdgpu_gfx12_queue::Job};
-#[cfg(feature = "kernel-test")]
 use alloc::{collections::VecDeque, vec::Vec};
 use narf_filesystem::FsError;
 use rustc_hash::FxBuildHasher;

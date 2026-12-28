@@ -895,8 +895,14 @@ fn smoke_i915_context_freq_hint_obeys_global_slpc_and_mixed_async_reservations()
     // Deliberately foreign reservation fences; native completion below is real.
     let code_writer = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
     let data_writer = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
-    code.import_fences(alloc::vec![code_writer.clone()], true);
-    data.import_fences(alloc::vec![data_writer.clone()], true);
+    code.import_fences(
+        alloc::vec![CompletionFence::as_drm_fence(&code_writer)],
+        true,
+    );
+    data.import_fences(
+        alloc::vec![CompletionFence::as_drm_fence(&data_writer)],
+        true,
+    );
     raw(&user, handles, id, 1);
     let flags = u64_at(&user.wire.load(288, 8), 0) | 0x40;
     user.wire.store(288, &flags.to_le_bytes()); // code ASYNC, data synchronous

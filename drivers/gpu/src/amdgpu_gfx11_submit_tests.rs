@@ -1240,7 +1240,7 @@ fn phoenix_reset_retires_the_jobs_of_the_queues_it_replaced() -> TestResult {
     let submit = |engine: &narf_lib::tcb_arena::TcbArc<Navi31Submitter>,
                   vm: &VmState,
                   health: &narf_lib::tcb_arena::TcbArc<Health>| {
-        let submitter: Arc<dyn Submitter> = engine.clone();
+        let submitter: Arc<dyn Submitter> = crate::amdgpu_cs::submitter(CARD).unwrap();
         let receipt = vm
             .entity_receipt(health.timeline(0, false), health, &submitter)
             .unwrap();
@@ -1272,7 +1272,7 @@ fn phoenix_reset_retires_the_jobs_of_the_queues_it_replaced() -> TestResult {
     let lost = submit(&engine, &vm, &hung);
     // A context that closed behind its last job.
     let closed = narf_lib::tcb_arena::TcbArc::new(Health::default());
-    let submitter: Arc<dyn Submitter> = engine.clone();
+    let submitter: Arc<dyn Submitter> = crate::amdgpu_cs::submitter(CARD).unwrap();
     vm.entity_receipt(closed.timeline(0, false), &closed, &submitter)
         .unwrap()
         .record(lost);
@@ -2638,7 +2638,7 @@ fn gfx11_ready_context_emits_and_retires_its_own_ticket() -> TestResult {
     let buffer =
         crate::amdgpu_gart::FenceBuffer::new(crate::amdgpu_gem::GemObject::mapping(&page), 16);
     second.fence_buffer = Some(buffer.clone());
-    let engine: Arc<dyn crate::amdgpu_cs::Submitter> = driver.clone();
+    let engine: Arc<dyn crate::amdgpu_cs::Submitter> = crate::amdgpu_cs::submitter(CARD).unwrap();
     let receipt_a = vm
         .entity_receipt(a.timeline(0, false), &a, &engine)
         .unwrap();
