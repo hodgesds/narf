@@ -5570,37 +5570,9 @@ impl FileOps for SocketFile {
             let name = iface.name.clone();
             match cmd {
                 SIOCGIFFLAGS => {
-                    const IFF_UP: i16 = 0x1;
-                    const IFF_BROADCAST: i16 = 0x2;
-                    const IFF_LOOPBACK: i16 = 0x8;
-                    const IFF_RUNNING: i16 = 0x40;
-                    const IFF_NOARP: i16 = 0x80;
-                    const IFF_PROMISC: i16 = 0x100;
-                    const IFF_ALLMULTI: i16 = 0x200;
-                    const IFF_MULTICAST: i16 = 0x1000;
-                    // `gen_lo_setup`: `dev->flags = IFF_LOOPBACK`, no
-                    // IFF_MULTICAST; `ether_setup` gives every Ethernet
-                    // device IFF_BROADCAST | IFF_MULTICAST.
-                    let mut flags = if name == "lo" {
-                        IFF_LOOPBACK
-                    } else {
-                        IFF_BROADCAST | IFF_MULTICAST
-                    };
-                    if iface.link_up {
-                        flags |= IFF_UP | IFF_RUNNING;
-                    }
-                    if iface.promisc {
-                        flags |= IFF_PROMISC;
-                    }
-                    if iface.allmulti {
-                        flags |= IFF_ALLMULTI;
-                    }
-                    if narf_net::ipvlan::is_noarp(&iface.name) {
-                        flags |= IFF_NOARP;
-                    }
-                    // IFF_MASTER and IFF_SLAVE.
-                    flags |= narf_net::bonding::dev_flags(&name, iface.uid) as i16;
-                    ifreq[16..18].copy_from_slice(&flags.to_ne_bytes());
+                    // `netif_get_flags`, of which `ifr_flags` has the lower half.
+                    let flags = iface.get_flags() | narf_net::bonding::dev_flags(&name, iface.uid);
+                    ifreq[16..18].copy_from_slice(&(flags as u16).to_ne_bytes());
                 }
                 SIOCSIFADDR | SIOCSIFNETMASK => {
                     // Linux devinet_ioctl: sin_addr is in network byte order.
@@ -5686,20 +5658,38 @@ impl FileOps for SocketFile {
                     // is its ifindex 1.
                     ifreq[16..20].copy_from_slice(&(iface.ifindex as i32).to_ne_bytes());
                 }
-                SIOCSIFFLAGS | SIOCSIFMTU | SIOCSIFHWADDR
+                SIOCSIFFLAGS => {
+                    // `dev_change_flags`: these flags and no others.
+                    let flags = i16::from_ne_bytes(ifreq[16..18].try_into().unwrap());
+                    let asked = narf_net::iface::flags::LinkFlags::of_ifreq(flags);
+                    let net_ns_id = self.net_ns_id();
+                    let own_lo =
+                        net_ns_id != 0 && iface.ifindex == narf_net::iface::LOOPBACK_IFINDEX;
+                    let changed = if own_lo {
+                        narf_net::iface::flags::change_loopback(net_ns_id, asked)
+                            .map_err(narf_net::AdminError::DeviceError)
+                    } else {
+                        let admin = delegated
+                            .or_else(|| narf_net::kernel_admin(&name))
+                            .ok_or(FsError::NotFound)?;
+                        narf_net::iface::flags::change(&admin, asked)
+                    }
+                    .map_err(map_admin_ioctl_error)?;
+                    if changed != 0 {
+                        // `__dev_notify_flags`.
+                        narf_net::netlink_route::rtmsg_ifinfo_change(net_ns_id, &name, changed);
+                    }
+                    return Ok(0);
+                }
+                SIOCSIFMTU | SIOCSIFHWADDR
                     if self.net_ns_id() != 0
                         && iface.ifindex == narf_net::iface::LOOPBACK_IFINDEX =>
                 {
                     // The namespace's own `lo` (`loopback_net_init`): its
-                    // flags and MTU change in place. A loopback device has
+                    // MTU changes in place. A loopback device has
                     // no `ndo_set_mac_address` (-EOPNOTSUPP), and
                     // `dev_validate_mtu` refuses only a negative MTU.
                     let change = match cmd {
-                        SIOCSIFFLAGS => {
-                            const IFF_UP: i16 = 0x1;
-                            let flags = i16::from_ne_bytes(ifreq[16..18].try_into().unwrap());
-                            narf_net::iface::LoopbackChange::Link(flags & IFF_UP != 0)
-                        }
                         SIOCSIFMTU => {
                             let mtu = i32::from_ne_bytes(ifreq[16..20].try_into().unwrap());
                             let mtu = u32::try_from(mtu).map_err(|_| FsError::InvalidPath)?;
@@ -5711,19 +5701,12 @@ impl FileOps for SocketFile {
                         .map_err(|e| map_admin_ioctl_error(narf_net::AdminError::DeviceError(e)))?;
                     return Ok(0);
                 }
-                SIOCSIFFLAGS | SIOCSIFMTU | SIOCSIFHWADDR => {
+                SIOCSIFMTU | SIOCSIFHWADDR => {
                     let admin = match delegated {
                         Some(admin) => admin,
                         None => narf_net::kernel_admin(&name).ok_or(FsError::NotFound)?,
                     };
                     match cmd {
-                        SIOCSIFFLAGS => {
-                            const IFF_UP: i16 = 0x1;
-                            let flags = i16::from_ne_bytes(ifreq[16..18].try_into().unwrap());
-                            admin
-                                .set_link(flags & IFF_UP != 0)
-                                .map_err(map_admin_ioctl_error)?;
-                        }
                         SIOCSIFMTU => {
                             let mtu = i32::from_ne_bytes(ifreq[16..20].try_into().unwrap());
                             let mtu = u32::try_from(mtu).map_err(|_| FsError::InvalidPath)?;

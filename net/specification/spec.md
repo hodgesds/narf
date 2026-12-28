@@ -520,9 +520,10 @@ group_mask, message)`. The socket layer installs its sink when a
 `NETLINK_ROUTE` socket is created, and queues the message on every route
 socket of `net_ns_id` subscribed to the group (Linux `rtnl_notify` →
 `netlink_broadcast`). `netlink_route::rtmsg_ifinfo(net_ns_id, name,
-msg_type)` builds the device's current ifinfo and publishes it to
-`RTNLGRP_LINK`. `iface` calls it for a driver's carrier change on an up
-device, after `NETDEV_CHANGE` (Linux `netif_state_change`), so a listener
+msg_type)` builds the current ifinfo of a device that comes or goes and publishes
+it to `RTNLGRP_LINK`; `rtmsg_ifinfo_change(net_ns_id, name, changed)` does for one
+whose flags `changed`, or 0. `iface` calls that for a driver's carrier change on an
+up device, after `NETDEV_CHANGE` (Linux `netif_state_change`), so a listener
 such as NetworkManager sees `IFF_LOWER_UP` follow the PHY. A carrier change
 on a down device is not announced; it shows when the device opens.
 
@@ -1493,10 +1494,31 @@ through `nl_groups` or `NETLINK_ADD_MEMBERSHIP` receive them.
 (also from a `"<kind>%d"` pattern), and an RTM_DELLINK is the deleted device's
 ifinfo, closed (`unregister_netdevice_many_notify`), not the request. The
 older `successful_mutation_notifications_in(net_ns_id, datagram, replies)`
-re-derives every notification from the requests. LINUX-GAP: only rtnetlink
-mutations multicast link messages; kernel-originated changes (carrier,
-driver MTU / feature changes, NETDEV_CHANGEUPPER, registrations by drivers)
-send none, and a SETLINK that changes nothing still sends one.
+re-derives every notification from the requests. A SETLINK that asks for flags
+the device has already sends none. LINUX-GAP: changes that the kernel makes
+(driver MTU / feature changes, NETDEV_CHANGEUPPER, registrations by drivers) send
+none, and one request sends one message for all that it changed.
+
+`iface::flags` has the flags of a device. An entry holds those that nothing else
+tells: which of `IFF_BROADCAST`, `IFF_LOOPBACK` and `IFF_POINTOPOINT` it was set up
+with (`flags::setup_as`; tun, WireGuard and xfrm devices have the flags of their
+Linux drivers, with the type of an Ethernet device), `IFF_MULTICAST`,
+`IFF_NOARP`, `IFF_DEBUG` and the others that `__dev_change_flags` takes over,
+and which of `IFF_PROMISC` and `IFF_ALLMULTI`
+programs have set (`dev->gflags`). `NetIfaceSnapshot::flags()` is `dev->flags`,
+where these two tell of any reference, and `get_flags()` is `netif_get_flags`,
+where they tell of programs only; `bonding::dev_flags` adds `IFF_MASTER` and
+`IFF_SLAVE`. `flags::change(admin, LinkFlags)` is `netif_change_flags` for
+RTM_SETLINK, RTM_NEWLINK and `SIOCSIFFLAGS` (`change_loopback` for the `lo` of a
+namespace): the noted flags, then `IFF_UP`, then one reference each on the
+receive mode. `ifi_change` names the flags a request is about, and 0 is all of
+them unless `ifi_flags` is 0 as well. It returns the flags that changed, which the
+RTM_NEWLINK has in `ifi_change`; replies have 0 there, and a message about a
+device that comes or goes has ~0. If the device does not open, its errno is the
+answer, the noted flags stay and nobody is told. A device with `IFF_NOARP`
+(`flags::is_noarp`) asks for no neighbours and detects no duplicate addresses: each
+neighbour has the device's own address, unless one was set by hand. A change of the
+flag forgets all neighbours of the device (`neigh_changeaddr`).
 
 Creation and replacement honor Linux `NLM_F_CREATE`, `NLM_F_EXCL`, and
 `NLM_F_REPLACE` semantics per object, with the errnos of the Linux handler:
@@ -3240,7 +3262,7 @@ encapsulations).
   RX/TX packets and bytes are the interface's own
   (`iface::set_sw_netstats`). Neighbours resolve to the interface itself
   (`noarp_ha`). Deviations: the device is Ethernet-framed and reported
-  as `ARPHRD_ETHER` without `IFF_NOARP`, as a `wireguard` device is; no
+  as `ARPHRD_ETHER`, as a `wireguard` device is; no
   metadata dsts, so a collect-metadata interface receives but cannot
   transmit (Linux refuses a packet without `xfrm_md_info` the same way);
   no `IFLA_LINK_NETNSID`; no BPF kfuncs (`xfrm_interface_bpf.c`, needs
@@ -4267,9 +4289,9 @@ link kind (`dummy::DUMMY_LINK_OPS`, default name `dummy%d`, driver info
 multicast/zero address is -EADDRNOTAVAIL, `eth_validate_addr`). There is
 no `IFLA_INFO_DATA` and no `changelink`. Transmit discards the frame and
 reports success, counted in the device statistics (`dummy_xmit`);
-nothing is ever received. `RTM_DELLINK` unregisters the device. Not yet:
-`IFF_NOARP` / clearing `IFF_MULTICAST` (no per-device flags word in the
-registry), `IFLA_CARRIER` changes (no `ndo_change_carrier` hook), and
+nothing is ever received. It has `IFF_NOARP` and no `IFF_MULTICAST`.
+`RTM_DELLINK` unregisters the device. Not yet:
+`IFLA_CARRIER` changes (no `ndo_change_carrier` hook), and
 the `numdummies` module parameter (remainder of #4078, with the
 veth/bridge/vxlan kinds).
 
@@ -4318,7 +4340,7 @@ another one and is told apart by its IP addresses, as `drivers/net/ipvlan/`
 - An address that another ipvlan device of the lower device has is `EADDRINUSE`
   for `add_ipv4`, `set_primary_ipv4` and `add_ipv6`.
 - In `l2`, groups and broadcasts of both directions wait for a work in a queue of
-  1000 frames. In `l3` and `l3s` the device is `IFF_NOARP` (`ipvlan::is_noarp`),
+  1000 frames. In `l3` and `l3s` the device is `IFF_NOARP` once it is up (`iface::flags`),
   what it sends is routed by the rules and tables of the lower device's namespace,
   with that device as the output device, and passes LOCAL_OUT and POST_ROUTING
   there; a broadcast is dropped. In `l3s` what arrives passes PRE_ROUTING and

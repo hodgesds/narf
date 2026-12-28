@@ -361,10 +361,9 @@ impl AdminHandle {
 
     pub fn set_link(&self, up: bool) -> Result<(), AdminError> {
         self.check_live()?;
-        // Loopback is synthetic rather than a legacy L3 interface. It is
-        // permanently up, so systemd's idempotent RTM_SETLINK(IFF_UP) is a
-        // successful no-op.
-        if self.iface_name == "lo" && up {
+        // A `lo` that is not registered yet is up like one that is, and
+        // systemd's RTM_SETLINK(IFF_UP) has nothing to do.
+        if up && self.iface_name == "lo" && crate::iface::lookup("lo").is_none_or(|lo| lo.link_up) {
             return Ok(());
         }
         if up {

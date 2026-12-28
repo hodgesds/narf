@@ -29,6 +29,8 @@ pub use crate::txq::TxSkbInfo;
 pub(crate) mod admin;
 #[path = "iface_boot_names.rs"]
 mod boot_names;
+#[path = "iface_flags.rs"]
+pub mod flags;
 #[path = "iface_index.rs"]
 mod index;
 #[path = "iface_monitor.rs"]
@@ -321,6 +323,7 @@ pub struct NetIfaceEntry {
     pub promiscuity: u32,
     /// `dev->allmulti`: references taken by `dev_set_allmulti`.
     pub allmulti: u32,
+    pub(crate) dev_flags: flags::DevFlags,
     /// `dev->mc` / `dev->uc`: hardware addresses added by `dev_mc_add` /
     /// `dev_uc_add`, each with its reference count.
     pub hw_addrs: TcbVec<HwAddr>,
@@ -1739,6 +1742,9 @@ fn register_inner(
     );
     let promiscuity = old.as_ref().map_or(0, |old| old.promiscuity);
     let allmulti = old.as_ref().map_or(0, |old| old.allmulti);
+    let dev_flags = old
+        .as_ref()
+        .map_or_else(|| flags::DevFlags::new(&name), |old| old.dev_flags);
     let hw_addrs = old
         .as_ref()
         .map_or_else(TcbVec::new, |old| old.hw_addrs.clone());
@@ -1789,6 +1795,7 @@ fn register_inner(
             .unwrap_or_default(),
         promiscuity,
         allmulti,
+        dev_flags,
         hw_addrs,
         name_assign_type,
         addr_assign_type,
@@ -3141,6 +3148,7 @@ fn namespace_loopback_entry(net_ns_id: u64, uid: DevUid) -> NetIfaceEntry {
         bus_info: String::new(),
         promiscuity: 0,
         allmulti: 0,
+        dev_flags: flags::DevFlags::new("lo"),
         hw_addrs: TcbVec::new(),
         name_assign_type: 2, // NET_NAME_PREDICTABLE
         addr_assign_type: 0,
@@ -3355,6 +3363,7 @@ pub struct NetIfaceSnapshot {
     pub promisc: bool,
     /// `dev->allmulti != 0` (`IFF_ALLMULTI` in `dev->flags`).
     pub allmulti: bool,
+    dev_flags: flags::DevFlags,
     pub name_assign_type: u8,
     pub addr_assign_type: u8,
     pub dev_id: u32,
@@ -4593,6 +4602,7 @@ fn snapshot(entry: &NetIfaceEntry) -> NetIfaceSnapshot {
         uid: entry.uid,
         promisc: entry.promiscuity != 0,
         allmulti: entry.allmulti != 0,
+        dev_flags: entry.dev_flags,
         name_assign_type: entry.name_assign_type,
         addr_assign_type: entry.addr_assign_type,
         dev_id: entry.dev_id,
@@ -5309,11 +5319,7 @@ fn notify_state_change(change: Option<CarrierChange>) {
             crate::netdev_notifier::NETDEV_CHANGE,
             &dev,
         );
-        crate::netlink_route::rtmsg_ifinfo(
-            dev.net_ns_id,
-            &dev.name,
-            crate::netlink_route::RTM_NEWLINK,
-        );
+        crate::netlink_route::rtmsg_ifinfo_change(dev.net_ns_id, &dev.name, 0);
     }
 }
 

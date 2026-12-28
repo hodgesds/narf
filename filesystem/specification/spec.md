@@ -4983,7 +4983,7 @@ device's number in its own network namespace, else the device's own; read live),
 `type` (`ARPHRD_ETHER`/`ARPHRD_LOOPBACK`), `addr_len`, `dev_id`, `address`,
 `broadcast`, `operstate` (`unknown` for `lo`), `mtu`, `flags` (`dev->flags`,
 never the volatile `IFF_RUNNING`; `IFF_PROMISC`/`IFF_ALLMULTI` while the
-snapshot's `NetIfaceInfo::promisc`/`allmulti` report a non-zero
+snapshot's `NetIfaceInfo::flags` report a non-zero
 `dev->promiscuity`/`dev->allmulti`), a writable `uevent` with `INTERFACE` and
 `IFINDEX` — and the `subsystem` link; `mtu`, `operstate` and `flags` read live
 state. The remaining standard `net_class_attrs` identity/state files and the

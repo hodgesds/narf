@@ -714,6 +714,8 @@ fn register_vlan_device_common(
         e.dev_id = real.dev_id;
         e.netdev_group = 0;
     });
+    // `vlan_dev_init`.
+    iface::flags::inherit(&name, real);
     // `vlan_ethtool_get_drvinfo`: driver, version, fw_version "N/A", no
     // bus info.
     iface::set_driver_info(&name, VLAN_DRIVER, Some(VLAN_DRIVER_VERSION), String::new());

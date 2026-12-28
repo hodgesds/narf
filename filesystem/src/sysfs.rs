@@ -403,10 +403,8 @@ pub struct NetIfaceInfo {
     pub ifindex: u32,
     /// Loopback (`ARPHRD_LOOPBACK`) rather than Ethernet (`ARPHRD_ETHER`).
     pub loopback: bool,
-    /// `dev->promiscuity != 0`: `IFF_PROMISC` is set in `dev->flags`.
-    pub promisc: bool,
-    /// `dev->allmulti != 0`: `IFF_ALLMULTI` is set in `dev->flags`.
-    pub allmulti: bool,
+    /// `dev->flags`, but for the bits that [`BondingAttrHooks::flags`] tells.
+    pub flags: u32,
     pub name_assign_type: u8,
     pub addr_assign_type: u8,
     pub dev_id: u32,
@@ -3104,7 +3102,7 @@ pub struct BondingAttrHooks {
     pub attrs: &'static [(&'static str, bool)],
     pub show: fn(&str, &str) -> Option<String>,
     pub store: fn(&str, &str, &[u8]) -> Result<(), crate::FsError>,
-    /// `IFF_MASTER`, `IFF_SLAVE` and `IFF_NOARP` of a device's `dev->flags`.
+    /// `IFF_MASTER` and `IFF_SLAVE` of a device's `dev->flags`.
     pub flags: fn(&str) -> u32,
     /// The files of a slave's `bonding_slave` (`slave_attrs`), read by slave
     /// and file.
@@ -3828,28 +3826,12 @@ fn publish_net_iface_entry(
     });
     let live = info.key.clone();
     kobject_add_attr(&kobj, "flags", move || {
-        // `dev->flags`: IFF_BROADCAST | IFF_MULTICAST (+ IFF_UP once
-        // up), or IFF_UP | IFF_LOOPBACK for `lo`. The volatile
-        // IFF_RUNNING / IFF_LOWER_UP are never stored there — only
-        // `dev_get_flags` (rtnetlink, SIOCGIFFLAGS) adds them.
-        let snap = net_snapshot(&live);
-        let up = snap.as_ref().is_some_and(|i| i.link_up);
-        let mut flags: u32 = if loopback {
-            0x1 | 0x8
-        } else {
-            0x2 | 0x1000 | if up { 0x1 } else { 0 }
-        };
-        // `__dev_set_promiscuity` / `__dev_set_allmulti` keep IFF_PROMISC
-        // (0x100) / IFF_ALLMULTI (0x200) in `dev->flags` while their
-        // reference counts (packet-socket memberships) are non-zero.
-        if snap.as_ref().is_some_and(|i| i.promisc) {
-            flags |= 0x100;
-        }
-        if snap.as_ref().is_some_and(|i| i.allmulti) {
-            flags |= 0x200;
-        }
-        flags |= bonding_attr_hooks().map_or(0, |hooks| (hooks.flags)(&live));
-        format!("{:#x}\n", flags)
+        // `dev->flags`, with IFF_PROMISC and IFF_ALLMULTI while anyone has the
+        // device receive so. IFF_RUNNING and IFF_LOWER_UP are never stored
+        // there: only `netif_get_flags` (rtnetlink, SIOCGIFFLAGS) adds them.
+        let flags = net_snapshot(&live).map_or(0, |info| info.flags);
+        let bond = bonding_attr_hooks().map_or(0, |hooks| (hooks.flags)(&live));
+        format!("{:#x}\n", flags | bond)
     });
     // A net interface is not a char/block device (no MAJOR/MINOR), but
     // udev still needs a walkable `uevent` file + a `subsystem` symlink so

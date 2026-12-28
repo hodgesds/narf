@@ -74,7 +74,9 @@ use super::cookie::{self, CookieChecker, CookieMaker, MacState};
 use super::noise::{self, Handshake, HandshakeState, Keypair, Keypairs, StaticIdentity};
 use super::ratelimiter::{source_key, Ratelimiter};
 use super::timers::{self, Action, PeerTimers};
+use crate::iface::flags::IFF_POINTOPOINT;
 use crate::iface::DevUid;
+use crate::netlink_route::IFF_NOARP;
 
 pub const EPERM: i32 = 1;
 pub const E2BIG: i32 = 7;
@@ -489,6 +491,8 @@ fn create(
     DEVICES.lock().push(dev);
     DEVICE_COUNT.fetch_add(1, Ordering::AcqRel);
     crate::iface::set_ndo_open_stop(&name, wg_open_stop);
+    // `wg_setup`.
+    crate::iface::flags::setup_as(&name, IFF_POINTOPOINT | IFF_NOARP);
     // A software tunnel has carrier whenever it is up.
     crate::iface::set_link_metadata(&name, true, None, None);
     Ok(name)

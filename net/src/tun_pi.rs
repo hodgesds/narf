@@ -338,6 +338,12 @@ mod kernel_smoke {
             if seen() != [(0, RTM_NEWLINK)] || carrier() != Some(true) {
                 return Err("creation: not one RTM_NEWLINK, or no carrier");
             }
+            // `tun_net_initialize`: no Ethernet device, and nobody to ask.
+            let has = iface::lookup(NAME).map(|d| d.flags());
+            let neighbour = crate::arp_cache::lookup(NAME, [192, 0, 2, 1]);
+            if has != Some(IFF_POINTOPOINT | IFF_NOARP | IFF_MULTICAST) || neighbour.is_none() {
+                return Err("a tun device has the flags of an Ethernet device");
+            }
             if tun_set_persist(id, true).is_err() || !iface::set_link_state(NAME, true) {
                 return Err("the device could not be kept and opened");
             }
@@ -398,6 +404,8 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::iface::flags::IFF_POINTOPOINT;
+use crate::netlink_route::{IFF_MULTICAST, IFF_NOARP};
 use crate::{iface, netlink_route};
 
 const EINVAL: i32 = 22;
@@ -584,6 +592,10 @@ pub fn tun_set_iff(
         String::new(),
     );
     iface::set_offloads(&name, crate::OffloadCapabilities::default());
+    if kind == TunKind::Tun {
+        // `tun_net_initialize`.
+        iface::flags::setup_as(&name, IFF_POINTOPOINT | IFF_NOARP | IFF_MULTICAST);
+    }
     iface::set_link_metadata(&name, true, None, None);
     {
         let mut g = DEVS.lock();

@@ -785,7 +785,7 @@ fn handle_arp_input(
         }
     };
     let Some(dev) = dev else { return };
-    if crate::ipvlan::is_noarp(&dev.name) {
+    if iface::flags::is_noarp(&dev.name) {
         return; // `arp_rcv`: IFF_NOARP.
     }
     if ethernet_dst.is_some_and(|dst| dst[0] & 1 == 0 && dst != dev.mac) {

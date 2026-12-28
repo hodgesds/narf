@@ -313,6 +313,8 @@ fn xfrmi_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> 
     }
     crate::iface::set_sw_netstats(&name, true);
     crate::iface::set_mtu(&name, req.mtu.unwrap_or(DEFAULT_MTU));
+    // `xfrmi_dev_setup`.
+    crate::iface::flags::setup_as(&name, crate::netlink_route::IFF_NOARP);
     // A software tunnel has carrier whenever it is up.
     crate::iface::set_link_metadata(&name, true, None, None);
     Ok(name)

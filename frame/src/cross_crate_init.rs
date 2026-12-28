@@ -460,8 +460,7 @@ fn net_iface_info(
         link_up: nic.link_up,
         carrier: nic.carrier,
         ifindex: nic.ifindex,
-        promisc: nic.promisc,
-        allmulti: nic.allmulti,
+        flags: nic.flags(),
         name_assign_type: nic.name_assign_type,
         addr_assign_type: nic.addr_assign_type,
         dev_id: nic.dev_id,
@@ -581,13 +580,8 @@ fn install_procfs_net_hooks() {
             narf_net::bonding::bonding_sysfs_store(bond, attr, buf).map_err(bond_store_errno)
         },
         flags: |name| {
-            let noarp = if narf_net::ipvlan::is_noarp(name) {
-                narf_net::netlink_route::IFF_NOARP
-            } else {
-                0
-            };
             let uid = narf_net::iface::uid_of(name);
-            noarp | uid.map_or(0, |uid| narf_net::bonding::dev_flags(name, uid))
+            uid.map_or(0, |uid| narf_net::bonding::dev_flags(name, uid))
         },
         slave_attrs: narf_net::bonding::BOND_SLAVE_SYSFS_ATTRS,
         slave_show: narf_net::bonding::bonding_slave_sysfs_show,

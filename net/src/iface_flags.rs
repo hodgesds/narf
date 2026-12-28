@@ -1,0 +1,329 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! The flags of a device, `dev->flags` and `dev->gflags`: what programs read
+//! (`netif_get_flags`) and what they change (`netif_change_flags`).
+//!
+//! `IFF_UP`, `IFF_PROMISC` and `IFF_ALLMULTI` follow from the state of the
+//! device, and `IFF_MASTER` and `IFF_SLAVE` from the bonds
+//! ([`crate::bonding::dev_flags`]); an entry holds the rest ([`DevFlags`]).
+
+use super::*;
+use crate::netdev_notifier as nn;
+use crate::netlink_route::{
+    IFF_BROADCAST, IFF_LOOPBACK, IFF_LOWER_UP, IFF_MULTICAST, IFF_NOARP, IFF_RUNNING, IFF_UP,
+};
+use crate::rtnl::rtnl_lock;
+use crate::stack::{AdminError, AdminHandle};
+
+#[cfg(any(test, feature = "kernel-test"))]
+#[path = "iface_flags_tests.rs"]
+mod tests;
+
+const ENODEV: i32 = 19;
+
+pub const IFF_POINTOPOINT: u32 = 0x10;
+pub const IFF_PROMISC: u32 = 0x100;
+pub const IFF_ALLMULTI: u32 = 0x200;
+
+/// What `__dev_change_flags` takes over as it is: `IFF_DEBUG`,
+/// `IFF_NOTRAILERS`, `IFF_NOARP`, `IFF_MULTICAST`, `IFF_PORTSEL`,
+/// `IFF_AUTOMEDIA` and `IFF_DYNAMIC`. A program changes no others but `IFF_UP`,
+/// `IFF_PROMISC` and `IFF_ALLMULTI`.
+const SETTABLE: u32 = 0x4 | 0x20 | IFF_NOARP | IFF_MULTICAST | 0x2000 | 0x4000 | 0x8000;
+
+/// The flags that a device has from its setup on.
+const FIXED: u32 = IFF_BROADCAST | IFF_LOOPBACK | IFF_POINTOPOINT;
+
+/// The flags of a device that nothing else of it tells.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DevFlags {
+    /// The part of `dev->flags` that is [`FIXED`].
+    fixed: u32,
+    /// The part of `dev->flags` that is [`SETTABLE`].
+    own: u32,
+    /// `dev->gflags`: whether programs have set `IFF_PROMISC` and `IFF_ALLMULTI`.
+    /// Each is one of the references that the device counts.
+    asked: u32,
+}
+
+impl DevFlags {
+    /// A device as it registers: `ether_setup`, and `gen_lo_setup` for `lo`.
+    pub(super) fn new(name: &str) -> Self {
+        let (fixed, own) = if name == "lo" {
+            (IFF_LOOPBACK, 0)
+        } else {
+            (IFF_BROADCAST, IFF_MULTICAST)
+        };
+        Self {
+            fixed,
+            own,
+            asked: 0,
+        }
+    }
+}
+
+/// `dev->flags`, without those that are [`FIXED`].
+fn changeable(own: u32, up: bool, promisc: bool, allmulti: bool) -> u32 {
+    let mut flags = own;
+    for (set, flag) in [
+        (up, IFF_UP),
+        (promisc, IFF_PROMISC),
+        (allmulti, IFF_ALLMULTI),
+    ] {
+        if set {
+            flags |= flag;
+        }
+    }
+    flags
+}
+
+impl NetIfaceSnapshot {
+    /// `dev->flags`, which sysfs shows, but for `IFF_MASTER` and `IFF_SLAVE`.
+    #[must_use]
+    pub fn flags(&self) -> u32 {
+        let DevFlags { fixed, own, .. } = self.dev_flags;
+        fixed | changeable(own, self.link_up, self.promisc, self.allmulti)
+    }
+
+    /// `netif_get_flags`, which rtnetlink and `SIOCGIFFLAGS` report:
+    /// `IFF_PROMISC` and `IFF_ALLMULTI` as programs set them, whoever else has the
+    /// device receive so, and whether it runs and has carrier. Without
+    /// `IFF_MASTER` and `IFF_SLAVE`, as [`Self::flags`].
+    #[must_use]
+    pub fn get_flags(&self) -> u32 {
+        let flags = (self.flags() & !(IFF_PROMISC | IFF_ALLMULTI)) | self.dev_flags.asked;
+        if self.link_up && !self.no_carrier() {
+            flags | IFF_RUNNING | IFF_LOWER_UP
+        } else {
+            flags
+        }
+    }
+}
+
+/// Whether a device has had `IFF_NOARP` since boot.
+static ANY_NOARP: AtomicBool = AtomicBool::new(false);
+
+/// `IFF_NOARP`: the device `name` asks for no neighbours.
+pub fn is_noarp(name: &str) -> bool {
+    noarp_ha(name).is_some()
+}
+
+/// The address that a neighbour of the device `name` has if the device asks for
+/// none (`arp_constructor`, `ndisc_constructor`): the device's own.
+pub(crate) fn noarp_ha(name: &str) -> Option<[u8; 6]> {
+    if !ANY_NOARP.load(Ordering::Acquire) {
+        return None;
+    }
+    let held = |dev: &mut NetIfaceEntry| (dev.dev_flags.own & IFF_NOARP != 0).then_some(dev.mac);
+    with_features(name, held).ok().flatten()
+}
+
+fn set_own(entry: &mut NetIfaceEntry, flags: u32) {
+    if flags & IFF_NOARP != 0 {
+        ANY_NOARP.store(true, Ordering::Release);
+    }
+    entry.dev_flags.own = flags & SETTABLE;
+}
+
+/// The setup of a device that starts with other flags than an Ethernet device.
+pub(crate) fn setup(name: &str, set: u32, clear: u32) {
+    let _ = with_features(name, |entry| {
+        set_own(entry, (entry.dev_flags.own | set) & !clear);
+    });
+}
+
+/// The setup of a device that is none of `ether_setup`: it has these flags and no
+/// others.
+pub(crate) fn setup_as(name: &str, flags: u32) {
+    let _ = with_features(name, |entry| {
+        entry.dev_flags.fixed = flags & FIXED;
+        set_own(entry, flags);
+    });
+}
+
+/// The setup of a device that has the flags of the device `below`, but for those
+/// that follow from its own state.
+pub(crate) fn inherit(name: &str, below: &NetIfaceSnapshot) {
+    setup_as(name, below.dev_flags.fixed | below.dev_flags.own);
+}
+
+/// `neigh_changeaddr`, which `arp_netdev_event` and `ndisc_netdev_event` call where
+/// `IFF_NOARP` changed: the device `name` has no neighbours any more, and what
+/// waited for one is dropped.
+fn forget_neighbours(name: &str) {
+    crate::arp_cache::remove_interface(name);
+    crate::tcp_stack::neigh_del_timers_on(name);
+    crate::ipv6::ndp::arp_flag_changed(name);
+    crate::ipv6_stack::remove_interface(name);
+}
+
+/// What a request asks of the flags of a device.
+#[derive(Clone, Copy, Debug)]
+pub struct LinkFlags {
+    flags: u32,
+    /// The flags it is about; 0 is all, or none if `flags` is 0 as well.
+    change: u32,
+}
+
+impl LinkFlags {
+    /// `ifi_flags` and `ifi_change` of a `struct ifinfomsg`.
+    pub(crate) fn of(ifinfomsg: &[u8]) -> Self {
+        let word = |at: usize| {
+            let raw = ifinfomsg
+                .get(at..at + 4)
+                .and_then(|raw| raw.try_into().ok());
+            raw.map_or(0, u32::from_ne_bytes)
+        };
+        Self {
+            flags: word(8),
+            change: word(12),
+        }
+    }
+
+    /// `ifr_flags` of `SIOCSIFFLAGS`: these flags and no others.
+    #[must_use]
+    pub fn of_ifreq(flags: i16) -> Self {
+        Self {
+            flags: flags as u32,
+            change: u32::MAX,
+        }
+    }
+
+    /// Only `flag`.
+    pub(crate) fn one(flag: u32, on: bool) -> Self {
+        Self {
+            flags: if on { flag } else { 0 },
+            change: flag,
+        }
+    }
+
+    /// `rtnl_dev_combine_flags`: the flags of a device that has `now`
+    /// (`rtnl_dev_get_flags`). `None` if the request asks for nothing, which
+    /// `do_setlink` and `rtnl_configure_link` look at first.
+    fn combine(self, now: u32) -> Option<u32> {
+        match (self.flags, self.change) {
+            (0, 0) => None,
+            (flags, 0) => Some(flags),
+            (flags, change) => Some((flags & change) | (now & !change)),
+        }
+    }
+}
+
+/// The flags of a device at one moment.
+#[derive(Clone, Copy)]
+struct Held {
+    /// `dev->flags`, without those that never change.
+    flags: u32,
+    /// `dev->gflags`.
+    asked: u32,
+    net_ns_id: u64,
+    ifindex: u32,
+}
+
+impl Held {
+    fn of(entry: &NetIfaceEntry) -> Self {
+        let DevFlags { own, asked, .. } = entry.dev_flags;
+        let (promisc, allmulti) = (entry.promiscuity != 0, entry.allmulti != 0);
+        Self {
+            flags: changeable(own, entry.link_up, promisc, allmulti),
+            asked,
+            net_ns_id: entry.net_ns_id,
+            ifindex: entry.ifindex,
+        }
+    }
+
+    /// `rtnl_dev_get_flags`.
+    fn seen(&self) -> u32 {
+        (self.flags & !(IFF_PROMISC | IFF_ALLMULTI)) | self.asked
+    }
+
+    /// The flags that are others than in `old`.
+    fn changes(&self, old: &Self) -> u32 {
+        (self.flags ^ old.flags) | (self.asked ^ old.asked)
+    }
+}
+
+/// `netif_change_flags`: do what `asked` asks of the device of `admin`, in the
+/// order of `__dev_change_flags`: the flags that are only noted, then
+/// `IFF_UP`, then the receive mode. Returns the flags that changed, for the
+/// caller's `rtmsg_ifinfo` (`__dev_notify_flags`). A device that does not open
+/// keeps the other flags, and nobody is told.
+#[inline(never)]
+pub fn change(admin: &AdminHandle, asked: LinkFlags) -> Result<u32, AdminError> {
+    let _rtnl = rtnl_lock();
+    let name = admin.iface_name();
+    let held = || with_features(name, |entry| Held::of(entry));
+    let Ok(old) = held() else {
+        // A device of the frame-ring registry alone has no flag but IFF_UP.
+        let up = asked
+            .combine(0)
+            .filter(|_| asked.change == 0 || asked.change & IFF_UP != 0);
+        return up.map_or(Ok(0), |flags| {
+            admin.set_link(flags & IFF_UP != 0).map(|()| IFF_UP)
+        });
+    };
+    let Some(flags) = asked.combine(old.seen()) else {
+        return Ok(0);
+    };
+    admin.authorize_interface(name, admin.net_ns_id()?)?;
+    let _ = with_features(name, |entry| set_own(entry, flags));
+    let opened = if (old.flags ^ flags) & IFF_UP != 0 {
+        admin.set_link(flags & IFF_UP != 0)
+    } else {
+        Ok(())
+    };
+    for (flag, allmulti) in [(IFF_PROMISC, false), (IFF_ALLMULTI, true)] {
+        if (old.asked ^ flags) & flag != 0 {
+            let _ = with_features(name, |entry| entry.dev_flags.asked ^= flag);
+            let inc = if flags & flag != 0 { 1 } else { -1 };
+            // `__dev_change_flags` does not return what this does.
+            let _ = dev_rx_mode_ref(old.net_ns_id, old.ifindex, allmulti, inc);
+        }
+    }
+    opened?;
+    let new = held().map_err(|_| AdminError::NoIface)?;
+    let changes = new.changes(&old);
+    if changes & IFF_NOARP != 0 {
+        forget_neighbours(name);
+    }
+    // `__dev_notify_flags`; `set_link` has told of IFF_UP.
+    if new.flags & IFF_UP != 0 && changes & SETTABLE != 0 {
+        if let Some(dev) = lookup(name) {
+            nn::call_netdevice_notifiers(nn::NETDEV_CHANGE, &dev);
+        }
+    }
+    Ok(changes)
+}
+
+/// [`change`] for the `lo` that the namespace `net_ns_id` has for itself.
+pub fn change_loopback(net_ns_id: u64, asked: LinkFlags) -> Result<u32, i32> {
+    let _rtnl = rtnl_lock();
+    let old = with_loopback(net_ns_id, |entry| Held::of(entry))?;
+    let Some(flags) = asked.combine(old.seen()) else {
+        return Ok(0);
+    };
+    with_loopback(net_ns_id, |entry| set_own(entry, flags))?;
+    if (old.flags ^ flags) & IFF_UP != 0 {
+        change_namespace_loopback(net_ns_id, LoopbackChange::Link(flags & IFF_UP != 0))?;
+    }
+    with_loopback(net_ns_id, |entry| {
+        for (flag, count) in [
+            (IFF_PROMISC, &mut entry.promiscuity),
+            (IFF_ALLMULTI, &mut entry.allmulti),
+        ] {
+            if (old.asked ^ flags) & flag != 0 {
+                entry.dev_flags.asked ^= flag;
+                *count = count.wrapping_add_signed(if flags & flag != 0 { 1 } else { -1 });
+            }
+        }
+        Held::of(entry).changes(&old)
+    })
+}
+
+fn with_loopback<T>(net_ns_id: u64, f: impl FnOnce(&mut NetIfaceEntry) -> T) -> Result<T, i32> {
+    let mut loopbacks = NAMESPACE_LOOPBACKS.lock();
+    let lo = loopbacks.get_mut(&net_ns_id).ok_or(ENODEV)?;
+    Ok(f(&mut lo.entry))
+}

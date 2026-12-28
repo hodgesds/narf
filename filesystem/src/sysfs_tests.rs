@@ -767,8 +767,7 @@ fn smoke_sysfs_class_net_attrs_are_linuxs() -> TestResult {
                 carrier: true,
                 ifindex: 1,
                 loopback: true,
-                promisc: false,
-                allmulti: false,
+                flags: 0x9,
                 name_assign_type: 2,
                 tx_queue_len: 1000,
                 ..NetIfaceInfo::default()
@@ -782,8 +781,7 @@ fn smoke_sysfs_class_net_attrs_are_linuxs() -> TestResult {
                 carrier: true,
                 ifindex: 7,
                 loopback: false,
-                promisc: true,
-                allmulti: true,
+                flags: 0x1303,
                 name_assign_type: 1,
                 carrier_changes: 3,
                 carrier_up_count: 2,
@@ -1000,8 +998,7 @@ fn smoke_sysfs_net_boot_add_uses_canonical_device_paths() -> TestResult {
                 carrier: true,
                 ifindex: 1,
                 loopback: true,
-                promisc: false,
-                allmulti: false,
+                flags: 0x9,
                 name_assign_type: 2,
                 tx_queue_len: 1000,
                 ..NetIfaceInfo::default()
@@ -1015,8 +1012,7 @@ fn smoke_sysfs_net_boot_add_uses_canonical_device_paths() -> TestResult {
                 carrier: true,
                 ifindex: 2,
                 loopback: false,
-                promisc: false,
-                allmulti: false,
+                flags: 0x1002,
                 name_assign_type: 1,
                 tx_queue_len: 1000,
                 pci_parent: Some(NetPciParent {
@@ -1169,8 +1165,7 @@ fn smoke_sysfs_net_wireless_phy80211_symlink_and_devtype() -> TestResult {
             carrier: false,
             ifindex: 3,
             loopback: false,
-            promisc: false,
-            allmulti: false,
+            flags: 0x1002,
             name_assign_type: 1,
             tx_queue_len: 1000,
             is_wireless: true,
@@ -3980,6 +3975,7 @@ fn smoke_sysfs_bonding_slave_dir() -> TestResult {
             name: "slave0".to_string(),
             mtu: 1500,
             ifindex: 5,
+            flags: 0x1002,
             ..NetIfaceInfo::default()
         }]
     }

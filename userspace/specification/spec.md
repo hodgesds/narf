@@ -1320,7 +1320,8 @@ membership/options/statistics and `PACKET_AUXDATA` follow Linux
 `recvmsg` control output. `PACKET_RX_RING`/`PACKET_TX_RING`, fanout and
 non-zero virtio-net headers fail explicitly because packet mmap/GSO is not
 implemented. Interface promiscuity/all-multicast memberships are
-reference-counted and visible through both `SIOCGIFFLAGS` and net sysfs.
+reference-counted and visible through net sysfs; `SIOCGIFFLAGS` and rtnetlink
+report `IFF_PROMISC` and `IFF_ALLMULTI` as programs set them on the device.
 Pathname AF_UNIX `bind` uses the bytes up to the first NUL within the supplied
 `sun_path` for both inode creation and endpoint lookup. It creates its
 socket marker with the caller's filesystem
@@ -5239,7 +5240,8 @@ require `ns_capable(net->user_ns, CAP_NET_ADMIN)` for the caller, checked
 before the device lookup (a refused caller gets `EPERM` even for an unknown
 name); a live, namespace-and-interface-matched delegated `AdminHandle` also
 authorizes its one device. Invalid MTU, hardware type, or address values
-return `EINVAL`.
+return `EINVAL`. `SIOCSIFFLAGS` sets all the flags of `iface::flags` to those of
+`ifr_flags`, and the listeners of `RTNLGRP_LINK` hear of those that changed.
 
 The IPv4 setters take an `AF_INET` sockaddr with the address or contiguous
 netmask in network byte order. `SIOCSIFADDR` assigns the Linux classful
