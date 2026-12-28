@@ -11928,7 +11928,7 @@ impl SocketFile {
                             .map(|a| a.addr)
                             .unwrap_or([0u8; 16])
                     } else {
-                        narf_net::ipv6::addrs::pick_source_in(net_ns_id, &iface_name, &dest.0)
+                        narf_net::ipv6::addrs::source_for(net_ns_id, &iface_name, &dest.0)
                             .unwrap_or([0u8; 16])
                     };
                     let hop_limit = if !buf.is_empty() && (133..=137).contains(&buf[0]) {
@@ -11936,7 +11936,7 @@ impl SocketFile {
                     } else if options.ipv6_unicast_hops >= 0 {
                         options.ipv6_unicast_hops as u8
                     } else {
-                        64
+                        narf_lib::sysctl::ipv6::hop_limit(net_ns_id, &iface_name)
                     };
                     match narf_net::ipv6_stack::send_icmp6_prio_in(
                         net_ns_id,
@@ -14554,7 +14554,8 @@ impl SocketFile {
     /// on that device: no local route leads there (`rt6_score_route`).
     fn inet6_local_device(&self, ip: &[u8; 16], oif: u32) -> Option<u32> {
         if *ip == IN6ADDR_LOOPBACK {
-            return (oif == 0 || oif == sockopt::LOOPBACK_IFINDEX)
+            let on_lo = oif == 0 || oif == sockopt::LOOPBACK_IFINDEX;
+            return (on_lo && narf_net::ipv6::addrs::is_loopback_in(ns, ip))
                 .then_some(sockopt::LOOPBACK_IFINDEX);
         }
         narf_net::ipv6::addrs::snapshot_in(self.net_ns_id())

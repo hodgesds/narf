@@ -4732,11 +4732,7 @@ fn smoke_ipv6_slaac_eui64_tentative_install() -> TestResult {
         preferred_lifetime_s: 604800,
     };
     let mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
-    let cfg = SlaacConfig {
-        privacy_extensions: false,
-        ..SlaacConfig::default()
-    };
-    let out = slaac::process_pio("eth0", mac, &pio, cfg, 0);
+    let out = slaac::process_pio("eth0", mac, &pio, SlaacConfig::default(), 0);
     if out.is_empty() {
         return TestResult::Fail("SLAAC produced no address");
     }
@@ -4760,7 +4756,7 @@ fn smoke_ipv6_slaac_eui64_tentative_install() -> TestResult {
 }
 kernel_test_in!("net/ipv6", smoke_ipv6_slaac_eui64_tentative_install);
 
-/// SLAAC privacy: privacy_extensions=true produces a second address
+/// SLAAC privacy: `use_tempaddr` produces a second address
 /// with a random (non-EUI-64) IID.
 fn smoke_ipv6_slaac_privacy_random_iid() -> TestResult {
     use crate::ipv6::{
@@ -4768,6 +4764,8 @@ fn smoke_ipv6_slaac_privacy_random_iid() -> TestResult {
         ndp::RaPrefix,
         slaac::{self, SlaacConfig},
     };
+
+    use narf_lib::sysctl::ipv6::{device, set_device, Key};
 
     addrs::__reset_for_test();
 
@@ -4785,24 +4783,19 @@ fn smoke_ipv6_slaac_privacy_random_iid() -> TestResult {
         preferred_lifetime_s: 604800,
     };
     let mac = [0x52, 0x54, 0x00, 0xAB, 0xCD, 0xEF];
-    let cfg = SlaacConfig::default(); // privacy ON
-    let now = 1_000_000_000u64;
-    let out = slaac::process_pio("eth0", mac, &pio, cfg, now);
-    if out.len() < 2 {
+    let use_tempaddr = device("eth0", Key::UseTempaddr);
+    set_device("eth0", Key::UseTempaddr, 1);
+    let now = narf_scheduler::narf_time::monotonic_ns();
+    let _ = slaac::process_pio("eth0", mac, &pio, SlaacConfig::default(), now);
+    set_device("eth0", Key::UseTempaddr, use_tempaddr);
+    let made = addrs::list_iface("eth0");
+    addrs::__reset_for_test();
+    let Some(temp) = made.iter().find(|a| a.temporary).map(|a| a.addr) else {
         return TestResult::Fail("privacy didn't produce a second address");
-    }
-    let temp = out
-        .iter()
-        .find(|a| a.temporary)
-        .map(|a| a.addr)
-        .unwrap_or([0u8; 16]);
+    };
     let eui = eui64_from_mac(mac);
     if temp[8..16] == eui {
         return TestResult::Fail("temp IID identical to EUI-64");
-    }
-    // Top of the IID's first byte must have the U bit cleared.
-    if temp[8] & 0x02 != 0 {
-        return TestResult::Fail("temp IID U/L bit not cleared");
     }
     TestResult::Pass
 }

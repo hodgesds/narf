@@ -391,7 +391,7 @@ fn smoke_v6_neighbour_timer() -> TestResult {
         }
         // `ndisc_recv_na`: its answer comes too late, a new question does not.
         let late = neighbor_advertisement(NA_FLAG_SOLICITED, silent, &lladdr(2, peer_mac(3)));
-        if ndp::on_na_in(NS, IFACE, &late) != NdRxResult::Ignored || !failed() {
+        if ndp::on_na_in(NS, IFACE, [0; 16], &late) != NdRxResult::Ignored || !failed() {
             return Err("an answer after the last question was taken");
         }
         if ndp::begin_resolution(NS, IFACE, silent) != Resolution::Started {
@@ -996,7 +996,7 @@ fn smoke_v6_router_becomes_a_host() -> TestResult {
     };
     let advertise = |flags, mac| {
         let na = neighbor_advertisement(flags, router, &lladdr(2, peer_mac(mac)));
-        let _ = ndp::on_na_in(NS, IFACE, &na);
+        let _ = ndp::on_na_in(NS, IFACE, router, &na);
     };
     let ra = router_advertisement(64, 0, 1800, 0, 0, &lladdr(1, peer_mac(1)));
     let _ = ndp::on_ra_in(NS, IFACE, router, &ra, monotonic_ns());
@@ -1023,10 +1023,7 @@ kernel_test_in!("net/ipv6_limits", smoke_v6_router_becomes_a_host);
 fn smoke_v6_duplicate_address_detection() -> TestResult {
     with_iface("v6lim-dad", |iface| {
         let now = monotonic_ns();
-        let cfg = SlaacConfig {
-            privacy_extensions: false,
-            ..SlaacConfig::default()
-        };
+        let cfg = SlaacConfig::default();
         let state = |addr: [u8; 16]| {
             addrs::list_iface(iface)
                 .iter()
@@ -1088,7 +1085,7 @@ kernel_test_in!("net/ipv6_limits", smoke_v6_duplicate_address_detection);
 /// for all. The address is no source and no local one meanwhile.
 fn smoke_v6_dad_follows_its_sysctls() -> TestResult {
     use narf_lib::sysctl::ipv6::{all, set_all, set_device, Key};
-    let accept_all = all(Key::AcceptDad);
+    let accept_all = all(0, Key::AcceptDad);
     let outcome = with_iface("v6lim-dadn", |iface| {
         iface::set_link_state(iface, true);
         let (asked, unasked) = (global(23, 1), global(23, 2));
@@ -1104,7 +1101,7 @@ fn smoke_v6_dad_follows_its_sysctls() -> TestResult {
             let (probes, _) = addrs::dad_pass(now + 10 * SECOND_NS + seconds * SECOND_NS);
             probes.iter().any(|p| p.target == asked)
         };
-        set_all(Key::AcceptDad, 0);
+        set_all(0, Key::AcceptDad, 0);
         set_device(iface, Key::DadTransmits, 3);
         let _ = addrs::configure_in(0, iface, asked, 64, Ifa6Config::default());
         if state(asked) != Some(AddrState::Tentative)
@@ -1128,7 +1125,7 @@ fn smoke_v6_dad_follows_its_sysctls() -> TestResult {
         }
         Ok(())
     });
-    set_all(Key::AcceptDad, accept_all);
+    set_all(0, Key::AcceptDad, accept_all);
     outcome
 }
 kernel_test_in!("net/ipv6_limits", smoke_v6_dad_follows_its_sysctls);
@@ -1274,8 +1271,8 @@ fn a_device_that_is_down_keeps_what_its_sysctl_says() -> TestResult {
     };
     use narf_lib::sysctl::ipv6::{all, set_all, set_device, Key};
     let prior = install_event_sink(listen);
-    let keep_all = all(Key::KeepAddrOnDown);
-    set_all(Key::KeepAddrOnDown, 0);
+    let keep_all = all(0, Key::KeepAddrOnDown);
+    set_all(0, Key::KeepAddrOnDown, 0);
     let outcome = with_iface("v6lim-down", |iface| {
         set_device(iface, Key::KeepAddrOnDown, 0);
         set_device(iface, Key::AcceptDad, 1);
@@ -1382,14 +1379,14 @@ fn a_device_that_is_down_keeps_what_its_sysctl_says() -> TestResult {
             return Err("an address that stayed did not come back into use");
         }
         // For all devices: above that of the device, and -1 is no.
-        set_all(Key::KeepAddrOnDown, -1);
+        set_all(0, Key::KeepAddrOnDown, -1);
         iface::set_link_state(iface, false);
         if !addrs::list_iface(iface).is_empty() {
             return Err("keep_addr_on_down of all did not come before that of the device");
         }
         Ok(())
     });
-    set_all(Key::KeepAddrOnDown, keep_all);
+    set_all(0, Key::KeepAddrOnDown, keep_all);
     match prior {
         Some(prior) => {
             install_event_sink(prior);
@@ -1419,7 +1416,7 @@ fn smoke_v6_taken_temporary_address_is_replaced() -> TestResult {
             valid_lifetime_s: 86_400,
             preferred_lifetime_s: 3600,
         };
-        let cfg = SlaacConfig::default(); // with temporary addresses
+        let cfg = SlaacConfig::default();
         let _ = slaac::process_pio(iface, MAC, &pio, cfg, monotonic_ns());
         let temporary = || {
             addrs::list_iface(iface)
@@ -1461,9 +1458,11 @@ kernel_test_in!(
 /// `max_addresses`: an interface takes that many addresses from
 /// advertisements. A repeated one refreshes the addresses it has.
 fn smoke_v6_autoconf_is_bounded() -> TestResult {
+    use narf_lib::sysctl::ipv6::{set_device, Key};
     with_iface("v6lim-ac", |iface| {
         let now = monotonic_ns();
-        let cfg = SlaacConfig::default(); // with temporary addresses
+        let cfg = SlaacConfig::default();
+        set_device(iface, Key::UseTempaddr, 2);
         let pio = |net: u8, valid_lifetime_s: u32| RaPrefix {
             prefix: global(net, 0),
             prefix_len: 64,

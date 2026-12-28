@@ -288,6 +288,11 @@ fn install_net_stack() {
     );
     narf_net::tcp_stack::init();
 
+    // The kernel's own tests count the frames and routes of their devices.
+    #[cfg(feature = "kernel-test")]
+    narf_lib::sysctl::ipv6::configure_for_tests();
+    narf_net::ipv6::conf::init();
+
     // The IPv4 ID generator (`__ip_select_ident`) and the `inet_id` seed
     // draw from the kernel CSPRNG, which lives in narf-filesystem.
     narf_net::ip_output::install_random_hook(
@@ -647,6 +652,7 @@ fn install_procfs_net_hooks() {
 
     pn::install_conntrack_count(narf_net::netfilter::conntrack::count_in);
     pn::install_sock_mem(sock_mem_adapter);
+    pn::install_snmp6(narf_net::ipv6::mib::render);
     let frames = narf_memory::frame_stats();
     narf_lib::sysctl::ipv4::init_memory_limits(frames.free as u64, frames.total as u64);
     pn::install_hooks(
@@ -916,9 +922,6 @@ fn snmp_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SnmpMib {
         udp_in_errors: mem.udp4.rcvbuf + mem.udp4.mem,
         udp_rcvbuf_errors: mem.udp4.rcvbuf,
         udp_mem_errors: mem.udp4.mem,
-        udp6_in_errors: mem.udp6.rcvbuf + mem.udp6.mem,
-        udp6_rcvbuf_errors: mem.udp6.rcvbuf,
-        udp6_mem_errors: mem.udp6.mem,
         ip_reasm_timeout: reasm.timeout,
         ip_reasm_reqds: reasm.reqds,
         ip_reasm_oks: reasm.oks,
