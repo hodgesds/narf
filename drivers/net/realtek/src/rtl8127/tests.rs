@@ -1486,6 +1486,50 @@ fn smoke_rtl8127_tx_own_slot_untouched() -> TestResult {
 }
 kernel_test_in!("drivers/net/rtl8127", smoke_rtl8127_tx_own_slot_untouched);
 
+/// `rtl8169_resume`: the chip lost its registers in D3, and has them all again
+/// afterwards, with empty rings.
+fn smoke_rtl8127_resume_from_d3() -> TestResult {
+    use super::{CR_RE, CR_TE, PHYSTAT_LINKSTS, REG_CR, REG_IDR0, REG_PHYSTAT, REG_TNPDS};
+    let fixture = TxTimeoutFixture::new();
+    let device = &fixture.device;
+    if device.suspend().is_err() {
+        return TestResult::Fail("rtl8127 suspend failed");
+    }
+    // SAFETY: fixture-owned fake MMIO of 0x7000 bytes.
+    unsafe {
+        for offset in (0..0x7000u64).step_by(4) {
+            device.mmio.write32(offset, 0);
+        }
+        device.mmio.write8(REG_PHYSTAT, PHYSTAT_LINKSTS);
+    }
+    *device.tx_head.lock() = 3;
+    if device.resume().is_err() {
+        return TestResult::Fail("rtl8127 resume failed");
+    }
+    // SAFETY: as above.
+    let (tx, rx, mac, cr) = unsafe {
+        (
+            device.mmio.read32(REG_TNPDS),
+            device.mmio.read32(super::rx_queue_base_reg(0)),
+            device.mmio.read32(REG_IDR0),
+            device.mmio.read8(REG_CR),
+        )
+    };
+    if tx != device.tx_ring.dma_addr().raw() as u32
+        || rx != device.rx_queues[0].ring.dma_addr().raw() as u32
+    {
+        return TestResult::Fail("rtl8127 resume left the ring bases unprogrammed");
+    }
+    if mac.to_le_bytes() != device.mac[..4] {
+        return TestResult::Fail("rtl8127 resume left the MAC address unprogrammed");
+    }
+    if cr & (CR_TE | CR_RE) != CR_TE | CR_RE || *device.tx_head.lock() != 0 {
+        return TestResult::Fail("rtl8127 resume did not restart the rings");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/rtl8127", smoke_rtl8127_resume_from_d3);
+
 /// IPv6 TSO (Linux `rtl8169_tso_csum_v2` -> `tcp_v6_gso_csum_prep`):
 /// the stack builds the frame with payload_len = TCP length and the
 /// full-length pseudo-header seed; the slot copy the chip reads must

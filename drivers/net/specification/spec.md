@@ -806,7 +806,11 @@ frame itself and builds its descriptors from the shared builders.
   bit 16 at ERI 0x0dc) and r8169 sets PME through Config2
   `PME_SIGNAL` (bit 5), as does the 8125 family (Linux
   `__rtl8169_set_wol`, VER_39..LAST). r8169 re-applies the saved
-  options on resume and applies Linux's D3 PLL rule. The other wired families
+  options on resume, applies Linux's D3 PLL rule, and lets the function wake
+  the system (`device_set_wakeup_enable`), so the bus arms PME in D3. The
+  RTL8126 and RTL8127 resume from a full reset (MAC address, PHY, rings,
+  receive filter, MTU). While a Realtek chip sleeps its pumps and its
+  transmit watchdog keep off the registers. The other wired families
   arm magic-packet WoL with their own driver-local surfaces
   (issue #792): igb programs WUC/WUFC/WUS (`set_wol_filters` +
   `suspend`); ixgbe arms WUC/WUFC/WUS plus IPv4/IPv6 wake

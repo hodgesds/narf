@@ -31,21 +31,18 @@
 //! * Suspend: mask interrupts (IMR = 0), acknowledge pending causes
 //!   (ISR = all-ones, write-1-to-clear), then stop the TX/RX DMA
 //!   engines by clearing CR TE|RE, preserving the other CR bits.
-//!   The descriptor rings and their programmed bases (TNPDS/RDSAR)
-//!   persist — only the EN bits gate DMA.
 //! * Resume: re-enable TX/RX DMA (CR TE|RE), then re-arm the
 //!   interrupt mask with the chip's bring-up word — only when a
 //!   vector is bound (polled devices keep the all-masked state
-//!   bring-up left them in). The PHY re-negotiation itself (BMCR
-//!   AN-restart via `phy_access`) lives in each chip's `resume`
-//!   method, next to its `phy_status` link re-read: it needs a
-//!   live MDIO read, which the register plan does not do.
+//!   bring-up left them in). The chip comes out of D3 and may be at
+//!   its reset defaults, so each chip's `resume` method programs the
+//!   MAC address, the PHY and the rings again before this plan, and
+//!   restarts the PHY's auto-negotiation.
 //!
-//! Deliberate deltas: no PHY power-down — the PHY stays powered,
-//! so its autoneg advertisement persists and resume re-links
-//! without a power cycle (e1000's delta); no WoL arming — WoL
-//! lands as its own item; no PCI power-state transition — the bus
-//! layer owns PCI config.
+//! Deliberate deltas: no PHY power-down; no wake-up from the RTL8126
+//! and RTL8127, whose WoL registers nothing sets yet; no PCI
+//! power-state transition — the bus layer owns PCI config
+//! (`narf_power::pci_bus_pm`).
 
 use crate::platform::MmioRegion;
 
