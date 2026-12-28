@@ -358,8 +358,8 @@ fn probe_dt(blob: &'static [u8]) -> bool {
 /// a second request refuses.
 ///
 /// # Safety
-/// The parent controller is initialized and
-/// The action's cookie stays valid while the returned
+/// The parent controller is initialized;
+/// the action's cookie stays valid while the returned
 /// line lives; with `no_autoen == false` the handler
 /// quiesces its device before returning `Handled`.
 pub unsafe fn request_child(

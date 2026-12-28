@@ -381,8 +381,8 @@ fn probe_dt(blob: &'static [u8]) -> bool {
 /// not shared); a second request refuses.
 ///
 /// # Safety
-/// The GIC is initialized (parent cascade) and
-/// The action's cookie stays valid while the returned line lives;
+/// The GIC is initialized (parent cascade), and
+/// the action's cookie stays valid while the returned line lives;
 /// with `no_autoen == false` the handler quiesces its device
 /// before returning `Handled`.
 pub unsafe fn request_child(
