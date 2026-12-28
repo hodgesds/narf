@@ -1133,7 +1133,7 @@ pub fn new_device(name: &str, mut mem: Box<dyn SpiMem>) -> Result<Arc<MtdInfo>, 
         writebufsize: params.page_size,
         ..MtdGeometry::nor(params.size, setup.erasesize)
     };
-    let nor = Arc::new(SpiNor {
+    let nor = narf_lib::sync::shared_arc(SpiNor {
         mem: MemLock {
             busy: AtomicBool::new(false),
             mem: UnsafeCell::new(mem),

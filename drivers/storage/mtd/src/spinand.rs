@@ -1940,7 +1940,7 @@ pub fn new_device_with_chip(
         // DIV_ROUND_UP(ecc_strength * 3, 4)
         bitflip_threshold: (strength * 3).div_ceil(4),
     };
-    let nand = Arc::new(SpiNand {
+    let nand = narf_lib::sync::shared_arc(SpiNand {
         chip: ChipLock {
             busy: AtomicBool::new(false),
             state: UnsafeCell::new(st),
