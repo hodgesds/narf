@@ -43,6 +43,22 @@ const CPU_MMU_OFF: i64 = -1;
 const CPU_KILL_ME: i64 = 1;
 const CPU_STUCK_IN_KERNEL: i64 = 2;
 
+/// `cpus_stuck_in_kernel`: the CPUs that were started, were not online in time,
+/// and are not known to be off. One that was only late is online by now.
+static STUCK: AtomicCpuMask = AtomicCpuMask::new();
+
+/// `update_cpu_boot_status`: others see it before this CPU goes on, be it to
+/// start another or to go off.
+fn update_boot_status(status: i64) {
+    BOOT_STATUS.store(status, Ordering::Release);
+    narf_arch::aarch64::cache::dsb_ishst();
+}
+
+/// The next CPU is about to be started, by whatever means.
+pub(super) fn begin_boot() {
+    update_boot_status(CPU_MMU_OFF);
+}
+
 /// The CPU `logical` is about to be started through PSCI.
 pub(super) fn note_psci_cpu(logical: u32) {
     let _ = PSCI_CPUS.set(logical as usize, Ordering::Release);
@@ -62,6 +78,10 @@ pub(super) fn install() {
         },
         starting: |cpu| {
             let _ = irq_affinity_online_cpu(cpu as usize);
+        },
+        stuck: || {
+            let online = narf_lib::smp::online_bitmap();
+            !STUCK.load(Ordering::Acquire).and_not(&online).is_empty()
         },
     });
 }
@@ -118,6 +138,7 @@ fn kill(cpu: u32) -> bool {
         if state == psci::AFFINITY_LEVEL_OFF {
             let polled = narf_time::monotonic_ns().saturating_sub(start) / 1_000_000;
             klog!("psci: CPU{cpu} killed (polled {polled} ms)");
+            let _ = STUCK.clear(cpu as usize, Ordering::Release);
             return true;
         }
         if last {
@@ -151,7 +172,7 @@ unsafe fn restart(cpu: u32) -> Result<(), HotPlugError> {
     let _ = responsive_spin_until(off, Deadline::after_ms(5_000));
     // A hibernation restore may have left it in the caches.
     smp::clean_ap_entry(cpu);
-    BOOT_STATUS.store(CPU_MMU_OFF, Ordering::Release);
+    begin_boot();
     // SAFETY: the entry of the APs, with the logical id that it expects.
     let started = unsafe { smp::cpu_on(mpidr, smp::ap_entry_phys(), cpu.into()) };
     if let Err(status) = started {
@@ -166,9 +187,18 @@ unsafe fn restart(cpu: u32) -> Result<(), HotPlugError> {
     if responsive_spin_until(online, Deadline::after_ms(5_000)) {
         return Ok(());
     }
+    report_no_show(cpu);
+    Err(HotPlugError::DidNotStart)
+}
+
+/// The end of `__cpu_up` for a CPU that was started and is not online in time.
+pub(super) fn report_no_show(cpu: u32) {
     klog!("CPU{cpu}: failed to come online");
     match BOOT_STATUS.load(Ordering::Acquire) {
-        CPU_KILL_ME if kill(cpu) => klog!("CPU{cpu}: died during early boot"),
+        CPU_KILL_ME if kill(cpu) => {
+            klog!("CPU{cpu}: died during early boot");
+            return;
+        }
         CPU_KILL_ME => {
             klog!("CPU{cpu}: may not have shut down cleanly");
             klog!("CPU{cpu}: is stuck in kernel");
@@ -176,7 +206,7 @@ unsafe fn restart(cpu: u32) -> Result<(), HotPlugError> {
         CPU_STUCK_IN_KERNEL => klog!("CPU{cpu}: is stuck in kernel"),
         status => klog!("CPU{cpu}: failed in unknown state : {status:#x}"),
     }
-    Err(HotPlugError::DidNotStart)
+    let _ = STUCK.set(cpu as usize, Ordering::Release);
 }
 
 /// `cpu_die_early`: this CPU, not online yet, cannot run with the others. It goes
@@ -184,11 +214,11 @@ unsafe fn restart(cpu: u32) -> Result<(), HotPlugError> {
 pub(super) fn die_early() -> ! {
     let cpu = narf_lib::percpu::current_cpu();
     klog!("CPU{cpu}: will not boot");
-    BOOT_STATUS.store(CPU_KILL_ME, Ordering::Release);
+    update_boot_status(CPU_KILL_ME);
     if PSCI_CPUS.contains(cpu, Ordering::Acquire) {
         let _ = psci::cpu_off();
     }
-    BOOT_STATUS.store(CPU_STUCK_IN_KERNEL, Ordering::Release);
+    update_boot_status(CPU_STUCK_IN_KERNEL);
     narf_arch::halt_forever();
 }
 

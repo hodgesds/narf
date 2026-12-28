@@ -2555,9 +2555,11 @@ pub struct PhysicalHooks {
     pub stop: unsafe fn(u32),                          // arch_cpuhp_cleanup_dead_cpu
     pub restart: unsafe fn(u32) -> Result<(), HotPlugError>,  // __cpu_up
     pub dying: fn(u32), pub starting: fn(u32),         // cpu_down and cpu_up alone
+    pub stuck: fn() -> bool,                           // cpus_stuck_in_kernel
 }
 pub fn set_physical_hooks(hooks: PhysicalHooks);       // installed by frame/ after start_aps
 pub fn can_stop(id: CpuId) -> bool;
+pub fn cpus_are_stuck() -> bool;                       // cpus_are_stuck_in_kernel
 pub unsafe fn stop_parked(id: CpuId) -> bool;          // smp::mark_offline, die, stop
 pub unsafe fn restart_parked(id: CpuId) -> bool;
 ```
@@ -2572,8 +2574,9 @@ callback. The online mask is untouched.
 A CPU does the `deferred_wake` work that is left to it before it acknowledges
 (`smpcfd_dying_cpu`), and again when it is offline, but not in between, where
 it may be stopped. So a parked CPU holds no lock and runs no task.
-`stop_parked` takes it offline there and stops it as `cpu_down` does, and
-`restart_parked` starts it from the top.
+`stop_parked` takes it offline there, waits for a grace period, since another CPU
+may have seen it online and be about to wait for it, and stops it as `cpu_down`
+does. `restart_parked` starts it from the top.
 `run_forever` clears the park's idle marks (`CPU_HALTED`, the TLB-shootdown
 idle bit) on entry, and the restarted executor picks up its queue. A restart
 works in a restored hibernation image too: on x86_64 the trampoline is
@@ -2589,7 +2592,9 @@ which a CPU that is still on its way off gets another 5 s. The firmware's refusa
 are `HotPlugError::Denied` (`-EPERM`), `Unsupported` (`-EOPNOTSUPP`) and `Firmware`
 (`-EINVAL`); a CPU that does not come online in 5 s is `DidNotStart` (`-EIO`). A CPU
 that came out of a spin table cannot go back into it, and the one that a trusted OS
-is resident on may not go off, so these two stay.
+is resident on may not go off, so these two stay. One that was started, at boot too,
+did not come online and is not known to be off is stuck: it may still run kernel
+code, so there is no hibernation.
 
 ### 3.6 Workqueues (`narf_scheduler::workqueue`, Linux `kernel/workqueue.c`)
 

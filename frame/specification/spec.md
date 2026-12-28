@@ -584,14 +584,17 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
   both arches), since a kernel task polled there may run on any CPU; the boot
   block is abandoned until the CPU starts again. A CPU that was off comes up on it
   as at boot, and gets its executor, overflow and IRQ stacks back.
+  AP executor and IRQ work must never run on a single-page boot stack.
 - An AP turns its MMU on with `ap_idmap` (`boot.S`) in `TTBR0_EL1`, the identity
   map that `l0_lo` has until `mmu::drop_boot_identity_map` empties it after boot.
   `_ap_start_rust` first goes on to `l0_lo` (Linux `idmap_pg_dir`,
   `cpu_uninstall_idmap`).
 - `start_aps` installs the scheduler's `PhysicalHooks`
   (`aarch64/cpu_hotplug.rs`, scheduler §3.5.1). An AP that cannot run what the
-  others run says so and turns itself off again (`cpu_die_early`).
-  AP executor and IRQ work must never run on a single-page boot stack.
+  others run says so and turns itself off again (`cpu_die_early`). One that is not
+  online in time and not known to be off counts as stuck (`report_no_show`, Linux
+  `cpus_stuck_in_kernel`). An AP whose ACPI GICC entry has no GICR base address,
+  with no GICR range either, is not started (`gic::lacks_rdist`).
 - **Stack alignment:** SP must be 16-byte aligned at EL1 vector entry;
   the vector prologue enforces this before any push.
 - **MTE is suspended on vector entry.** The prologue clears

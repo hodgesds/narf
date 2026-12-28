@@ -328,6 +328,15 @@ pub mod aarch64::cpu_facts {
     pub fn facts(cpu: usize) -> Option<CpuFacts>;
 }
 
+/// CPUs on which `TLBI ..IS; DSB ISH` does not wait for the accesses that use the
+/// old translation (Linux v7.4 `arm64_repeat_tlbi_list`). Every broadcast `TLBI`
+/// ends with `tlbi_sync_inner_shareable`, which repeats one once such a CPU is up.
+#[cfg(target_arch = "aarch64")]
+pub mod aarch64::cpu_errata {
+    pub fn needs_repeated_tlbi(midr: u32) -> bool;
+    pub unsafe fn tlbi_sync_inner_shareable();   // __tlbi_sync_s1ish_kernel, ISB
+}
+
 /// FSGSBASE is enabled independently on every supporting CPU before EL0 runs.
 /// The accessors use RDFSBASE/WRFSBASE only when the current CPU's CR4 cache
 /// confirms the enable bit and otherwise use the architectural MSR fallback.

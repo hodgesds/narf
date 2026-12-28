@@ -322,6 +322,8 @@ pub fn gic::is_v2() -> bool;                  // boot constant after probe
 pub unsafe fn gic::{init_bsp, init_ap(cpu_index: u32)}; // after probe
 #[cfg(target_arch = "aarch64")]
 pub fn gic::remap_mmio(cpu_index: u32);
+#[cfg(target_arch = "aarch64")]
+pub fn gic::lacks_rdist(cpu_index: u32) -> bool;  // no GICR in ACPI: stays offline (broken_rdists)
 
 // Trap-path CPU-interface primitives (called by frame/'s IRQ vector).
 #[cfg(target_arch = "aarch64")]

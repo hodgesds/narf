@@ -667,6 +667,8 @@ pub unsafe fn start_aps() -> u32 {
         restart: restart_ap,
         dying: ap_dying,
         starting: ap_starting,
+        // Linux asks this on arm64 alone.
+        stuck: || false,
     });
     started
 }

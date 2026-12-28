@@ -511,7 +511,9 @@ impl Secondary {
                 .filter(move |&cpu| cpu != me && narf_lib::smp::is_online(cpu))
         };
         // `cpus_are_stuck_in_kernel`, before any CPU is parked.
-        if !others().all(|cpu| cpu_lifecycle::can_stop(narf_scheduler::CpuId(cpu))) {
+        if cpu_lifecycle::cpus_are_stuck()
+            || !others().all(|cpu| cpu_lifecycle::can_stop(narf_scheduler::CpuId(cpu)))
+        {
             return Err(HibernateError::NoCpuHotplug);
         }
         let mut cpus = alloc::vec::Vec::new();

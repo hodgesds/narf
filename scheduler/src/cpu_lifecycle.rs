@@ -316,6 +316,9 @@ pub struct PhysicalHooks {
     pub dying: fn(u32),
     /// `irq_affinity_online_cpu`: the CPU takes interrupts again.
     pub starting: fn(u32),
+    /// `cpus_stuck_in_kernel`: whether a CPU that never came online may still run
+    /// in the kernel.
+    pub stuck: fn() -> bool,
 }
 
 static PHYSICAL: narf_lib::sync::SharedRegistryLock<Option<PhysicalHooks>> =
@@ -333,6 +336,12 @@ pub(crate) fn physical_hooks() -> Option<PhysicalHooks> {
 /// The hooks, if `cpu` can be stopped and started with them.
 fn usable_hooks(cpu: CpuId) -> Option<PhysicalHooks> {
     physical_hooks().filter(|hooks| (hooks.disable)(cpu.0).is_ok())
+}
+
+/// Whether a CPU that is not online may run kernel code all the same, which no
+/// hibernation image may replace under it (`cpus_are_stuck_in_kernel`).
+pub fn cpus_are_stuck() -> bool {
+    physical_hooks().is_some_and(|hooks| (hooks.stuck)())
 }
 
 /// Whether [`stop_parked`] can stop `cpu`.
@@ -354,6 +363,9 @@ pub unsafe fn stop_parked(cpu: CpuId) -> bool {
     narf_lib::perf::cpu_down(cpu.0 as usize, false);
     // TLB shootdowns and IPIs stop waiting on it.
     narf_lib::smp::mark_offline(cpu.0);
+    // Another CPU that runs may have seen it online and be about to wait for it,
+    // as in `cpu_hotplug::cpu_down`.
+    narf_rcu::sync();
     // SAFETY: the caller's contract, and it is offline.
     unsafe { crate::cpu_hotplug::stop(cpu, &hooks) };
     true
