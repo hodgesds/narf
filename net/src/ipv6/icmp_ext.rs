@@ -17,7 +17,7 @@ use crate::pkt::ones_complement_sum;
 
 /// `ICMP_EXT_ORIG_DGRAM_MIN_LEN`: so many bytes of the packet are there, zeros where it is
 /// shorter.
-const QUOTED: usize = 128;
+pub(crate) const QUOTED: usize = 128;
 /// The header of an ICMPv6 message.
 const HEADER: usize = 8;
 
@@ -38,37 +38,47 @@ pub(crate) fn append(net_ns_id: u64, name: &str, body: &[u8], packet: &[u8]) -> 
     {
         return None;
     }
-    let object = interface(net_ns_id, name)?;
+    const AFI_IP6: u16 = 2;
+    let addr = global_address(net_ns_id, name);
+    let addr = addr.as_ref().map(|addr| (AFI_IP6, &addr[..]));
+    let object = device_object(net_ns_id, name, addr)?;
     let mut out = body.get(..HEADER)?.to_vec();
     // The length of the quoted packet in 64-bit words.
     out[4] = (QUOTED / 8) as u8;
     out.extend_from_slice(&packet[..packet.len().min(QUOTED)]);
     out.resize(HEADER + QUOTED, 0);
-    // `struct icmp_ext_hdr`: version 2, and the checksum of it and what follows.
-    let mut extension = alloc::vec![0x20, 0, 0, 0];
-    extension.extend_from_slice(&object);
-    let sum = !ones_complement_sum(&extension);
-    extension[2..4].copy_from_slice(&sum.to_be_bytes());
-    out.extend_from_slice(&extension);
+    out.extend_from_slice(&structure(&object));
     Some(out)
 }
 
-/// `icmp6_ext_iio_iif_append`: the number of the device, a global address of it if it has
-/// one, its name and its MTU.
-fn interface(net_ns_id: u64, name: &str) -> Option<Vec<u8>> {
+/// `struct icmp_ext_hdr`: version 2, and the checksum of it and the `object` that follows.
+pub(crate) fn structure(object: &[u8]) -> Vec<u8> {
+    let mut extension = alloc::vec![0x20, 0, 0, 0];
+    extension.extend_from_slice(object);
+    let sum = !ones_complement_sum(&extension);
+    extension[2..4].copy_from_slice(&sum.to_be_bytes());
+    extension
+}
+
+/// `icmp6_ext_iio_iif_append`, `icmp_ext_iio_iif_append`: the number of the device, a global
+/// address of it with its family if it has one, its name and its MTU.
+pub(crate) fn device_object(
+    net_ns_id: u64,
+    name: &str,
+    addr: Option<(u16, &[u8])>,
+) -> Option<Vec<u8>> {
     const CLASS: u8 = 2;
-    const AFI_IP6: u16 = 2;
     /// `struct icmp_ext_iio_name_subobj`: its length and 16 bytes, up to a multiple of 4.
     const NAME_LEN: usize = 20;
     let dev = iface::lookup_in(net_ns_id, name)?;
     let mut has = IFINDEX | NAME | MTU;
     let mut object = alloc::vec![0, 0, CLASS, 0];
     object.extend_from_slice(&dev.ifindex.to_be_bytes());
-    if let Some(addr) = global_address(net_ns_id, name) {
+    if let Some((family, addr)) = addr {
         has |= ADDRESS;
-        object.extend_from_slice(&AFI_IP6.to_be_bytes());
+        object.extend_from_slice(&family.to_be_bytes());
         object.extend_from_slice(&[0; 2]);
-        object.extend_from_slice(&addr);
+        object.extend_from_slice(addr);
     }
     let shown = iface::ifname_of(name);
     let shown = shown.as_bytes();

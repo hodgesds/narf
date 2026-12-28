@@ -39,6 +39,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sysctl::ipv4_net;
 
 use crate::iface;
 use crate::ipv6::{addrs, ndp, slaac};
@@ -2046,28 +2047,33 @@ kernel_test_in!("net/ipv6_e2e", smoke_v6_icmp6_tx_echo_request);
 
 // ── Smoke 27: RFC 4443 §2.4(f) originated-error rate limiting ────────
 //
-// A burst of errors past a token bucket of B=10 emits at most ten; the
-// 11th returns `RateLimited` and emits nothing. The bucket then
-// refills at N=10/s, exercised deterministically through the
-// limiter's injected clock (`try_acquire(now_ns)`), plus a
-// `configure` round-trip (burst 2, rate 2/s) and a reset that
-// restores the defaults. The limit of a single destination
-// (`net.ipv6.icmp.ratelimit`) is off meanwhile.
+// The host sends about `net.ipv4.icmp_msgs_burst` errors at once, whoever they are for:
+// each takes none, one or two of them. One more returns `RateLimited`, sends nothing and is
+// counted. The limit of a single destination (`net.ipv6.icmp.ratelimit`) is off meanwhile.
 
 fn smoke_v6_icmp6_tx_error_rate_limit() -> TestResult {
     use narf_lib::sysctl::ipv6_net::{get, set, NetKey};
+    let of_host = [
+        ipv4_net::NetKey::IcmpMsgsPerSec,
+        ipv4_net::NetKey::IcmpMsgsBurst,
+    ]
+    .map(|key| (key, ipv4_net::get(0, key)));
     let ratelimit = get(0, NetKey::IcmpRatelimit);
     set(0, NetKey::IcmpRatelimit, 0);
     let outcome = icmp6_errors_of_the_node_are_limited();
     set(0, NetKey::IcmpRatelimit, ratelimit);
+    for (key, v) in of_host {
+        ipv4_net::set(0, key, v);
+    }
     // Leave the suite clean: defaults restored, bucket full.
-    ipv6_stack::icmp6_error_rate_limiter().__reset_for_test();
+    crate::icmp_limit::__reset_for_test();
     outcome
 }
 kernel_test_in!("net/ipv6_e2e", smoke_v6_icmp6_tx_error_rate_limit);
 
 fn icmp6_errors_of_the_node_are_limited() -> TestResult {
-    const BURST: u64 = 10;
+    const BURST: i32 = 10;
+    const MOST: usize = 1000;
     const IFACE: &str = "v6e2e-27";
     const MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x42];
     const PEER_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x99];
@@ -2093,108 +2099,30 @@ fn icmp6_errors_of_the_node_are_limited() -> TestResult {
     invoking.extend_from_slice(&ip.encode());
     invoking.extend_from_slice(&[0x12, 0x34, 0x56, 0x78, 0, 8, 0, 0]);
 
-    ipv6_stack::icmp6_error_rate_limiter().configure(BURST, 10);
-
-    // Burst: the bucket (B=10) admits exactly ten errors.
-    for _ in 0..BURST {
-        match ipv6_stack::send_icmp6_error(
-            IFACE,
-            ll,
-            ipv6_stack::Icmp6ErrorKind::DestinationUnreachable(4),
-            &invoking,
-        ) {
-            Ok(()) => {}
-            Err(_) => {
-                return TestResult::Fail("burst error send failed before the bucket drained");
-            }
-        }
+    let send = || {
+        let kind = ipv6_stack::Icmp6ErrorKind::DestinationUnreachable(4);
+        ipv6_stack::send_icmp6_error(IFACE, ll, kind, &invoking)
+    };
+    // The first looks at the time and gets the burst; after that none is earned.
+    crate::icmp_limit::__reset_for_test();
+    ipv4_net::set(0, ipv4_net::NetKey::IcmpMsgsBurst, BURST);
+    if send() != Ok(()) {
+        return TestResult::Fail("the first error was limited");
     }
-    let frames = drain_v6();
-    if frames.len() != BURST as usize {
-        return TestResult::Fail("expected exactly B=10 DU frames in the burst");
+    ipv4_net::set(0, ipv4_net::NetKey::IcmpMsgsPerSec, 0);
+    let refused = crate::icmp_limit::refused_in(0).0;
+    // Each takes none, one or two of the burst.
+    let more = (0..MOST).take_while(|_| send() == Ok(())).count();
+    let frames = drain_v6().len();
+    if frames != more + 1 || frames < BURST as usize / 2 || more == MOST {
+        return TestResult::Fail("a burst is not about icmp_msgs_burst errors");
     }
-    if ipv6_stack::icmp6_error_rate_limiter().tokens_available() != 0 {
-        return TestResult::Fail("bucket not empty after a B=10 burst");
+    if send() != Err(ipv6_stack::Icmp6SendError::RateLimited) || !drain_v6().is_empty() {
+        return TestResult::Fail("an error above the limit of the host was sent");
     }
-    // The 11th error in the burst is rate-limited and emits nothing.
-    match ipv6_stack::send_icmp6_error(
-        IFACE,
-        ll,
-        ipv6_stack::Icmp6ErrorKind::DestinationUnreachable(4),
-        &invoking,
-    ) {
-        Err(ipv6_stack::Icmp6SendError::RateLimited) => {}
-        _ => {
-            return TestResult::Fail(
-                "11th error in a burst was not rate limited (RFC 4443 §2.4(f))",
-            );
-        }
+    if crate::icmp_limit::refused_in(0).0 != refused + 2 {
+        return TestResult::Fail("errors above the limit of the host are not counted");
     }
-    if !drain_v6().is_empty() {
-        return TestResult::Fail("rate-limited error emitted a frame");
-    }
-
-    // Refill at N=10/s, deterministic via the injected clock. The
-    // bucket is empty at t=0 (reset); 99 ms refills nothing, 100 ms
-    // refills exactly one token, and a further second refills the
-    // whole bucket.
-    let limiter = ipv6_stack::icmp6_error_rate_limiter();
-    limiter.__reset_for_test();
-    limiter.configure(BURST, 10);
-    for _ in 0..BURST {
-        if !limiter.try_acquire(0) {
-            return TestResult::Fail("empty-bucket drain failed at t=0");
-        }
-    }
-    if limiter.try_acquire(0) {
-        return TestResult::Fail("drained bucket admitted an error at t=0");
-    }
-    if limiter.try_acquire(99_000_000) {
-        return TestResult::Fail("bucket refilled before 100 ms at N=10/s");
-    }
-    if !limiter.try_acquire(100_000_000) {
-        return TestResult::Fail("bucket did not refill one token after 100 ms at N=10/s");
-    }
-    if limiter.try_acquire(100_000_000) {
-        return TestResult::Fail("bucket admitted a second error at t=100 ms");
-    }
-    if !limiter.try_acquire(1_100_000_000) {
-        return TestResult::Fail("bucket did not refill after a further second at N=10/s");
-    }
-    if limiter.tokens_available() != BURST - 1 {
-        return TestResult::Fail("refill did not restore the full bucket minus one token");
-    }
-
-    // Configurable parameters (RFC 4443 §2.4(f) SHOULD): burst 2 at
-    // 2/s admits two, then one token per 500 ms.
-    limiter.configure(2, 2);
-    if limiter.burst() != 2 || limiter.rate_per_sec() != 2 {
-        return TestResult::Fail("configure did not report burst 2 / rate 2/s");
-    }
-    if limiter.tokens_available() != 2 {
-        return TestResult::Fail("configure to burst 2 did not clamp tokens to 2");
-    }
-    if !limiter.try_acquire(1_100_000_000) || !limiter.try_acquire(1_100_000_000) {
-        return TestResult::Fail("reconfigured burst-2 bucket did not admit two errors");
-    }
-    if limiter.try_acquire(1_100_000_000) {
-        return TestResult::Fail("reconfigured burst-2 bucket admitted a third error");
-    }
-    if limiter.try_acquire(1_599_000_000) {
-        return TestResult::Fail("reconfigured bucket refilled before 500 ms at 2/s");
-    }
-    if !limiter.try_acquire(1_600_000_000) {
-        return TestResult::Fail("reconfigured bucket did not refill one token after 500 ms");
-    }
-
-    limiter.__reset_for_test();
-    if limiter.burst() != ipv6_stack::ICMPV6_ERROR_RATE_LIMIT_BURST
-        || limiter.rate_per_sec() != ipv6_stack::ICMPV6_ERROR_RATE_LIMIT_PER_SEC
-        || limiter.tokens_available() != ipv6_stack::ICMPV6_ERROR_RATE_LIMIT_BURST
-    {
-        return TestResult::Fail("reset did not restore the defaults with a full bucket");
-    }
-
     TestResult::Pass
 }
 

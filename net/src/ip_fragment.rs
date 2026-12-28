@@ -820,12 +820,16 @@ fn send_reasm_timeout(e: &Expired) {
     if !crate::ip_forward::icmp_error_permitted(head, ihl) {
         return;
     }
-    crate::ip_forward::send_icmp_error_nonblocking(
-        e.net_ns_id,
-        crate::ipv4::Ipv4Addr(src),
-        Some(dst),
-        build_time_exceeded(TE_FRAGMENT_REASSEMBLY_TIMEOUT, head),
-    );
+    let tell = crate::ip_forward::Tell {
+        net_ns_id: e.net_ns_id,
+        to: crate::ipv4::Ipv4Addr(src),
+        from: Some(dst),
+        iif: Some(&e.iif),
+        mark: 0,
+        about: None,
+    };
+    let error = build_time_exceeded(TE_FRAGMENT_REASSEMBLY_TIMEOUT, head);
+    crate::ip_forward::send_icmp_error(&tell, error);
 }
 
 /// `/proc/net/snmp` reassembly counters for `net_ns_id`.
@@ -846,6 +850,7 @@ pub(crate) fn remove_namespace(net_ns_id: u64) {
 
 #[doc(hidden)]
 pub fn __reset_for_test() {
+    crate::icmp_limit::__reset_for_test();
     FQDIRS.lock().clear();
     QUEUE_COUNT.store(0, Ordering::Relaxed);
 }

@@ -12,7 +12,7 @@ use narf_scheduler::narf_time::monotonic_ns;
 
 use super::exception::ExceptionTable;
 use super::{addrs, anycast, mib};
-use crate::ipv6_stack::icmp6_error_rate_limiter;
+use crate::icmp_limit;
 
 /// `XRLIM_BURST_FACTOR`: so many messages one after another.
 const BURST: u64 = 6;
@@ -31,7 +31,8 @@ static PEERS: IrqSafeSpinLock<ExceptionTable<Peer>> = IrqSafeSpinLock::new(Excep
 
 /// `icmpv6_global_allow`, `icmpv6_xrlim_allow`: whether a message of type `kind` about a
 /// packet that came in on `iface` may go to `destination` now, for those types that
-/// `net.ipv6.icmp.ratemask` names. The host has a limit for all of them, and
+/// `net.ipv6.icmp.ratemask` names. The host has a limit for all of them
+/// ([`crate::icmp_limit`]), and
 /// `net.ipv6.icmp.ratelimit` is the time between two to one destination. A message that its
 /// destination has had enough of takes nothing from what the others may hear.
 pub(crate) fn allows(net_ns_id: u64, iface: &str, kind: u8, destination: &[u8; 16]) -> bool {
@@ -39,8 +40,7 @@ pub(crate) fn allows(net_ns_id: u64, iface: &str, kind: u8, destination: &[u8; 1
     if iface == "lo" || !sysctl::is_rate_limited(net_ns_id, kind) {
         return true;
     }
-    let of_host = icmp6_error_rate_limiter();
-    if !of_host.has_room(monotonic_ns()) {
+    if !icmp_limit::host_allows(net_ns_id) {
         return false;
     }
     let own = *destination == addrs::LOOPBACK || addrs::is_local_in(net_ns_id, destination);
@@ -48,8 +48,7 @@ pub(crate) fn allows(net_ns_id: u64, iface: &str, kind: u8, destination: &[u8; 1
     let wait_ns = ms * 1_000_000;
     let key = (net_ns_id, *destination);
     if own || wait_ns == 0 || peer_allows(key, wait_ns, monotonic_ns()) {
-        // `icmp_global_consume`: there may be none left by now, which does no harm.
-        let _ = of_host.try_acquire_now();
+        icmp_limit::consume(net_ns_id);
         return true;
     }
     mib::of(net_ns_id, iface).limited();
@@ -63,7 +62,7 @@ pub(super) fn allows_redirect(net_ns_id: u64, addr: &[u8; 16]) -> bool {
 }
 
 /// `inet_peer_xrlim_allow`.
-fn peer_allows(key: (u64, [u8; 16]), wait_ns: u64, now_ns: u64) -> bool {
+pub(crate) fn peer_allows(key: (u64, [u8; 16]), wait_ns: u64, now_ns: u64) -> bool {
     let most = BURST * wait_ns;
     let mut peers = PEERS.lock();
     let Some(peer) = peers.get_mut(&key) else {

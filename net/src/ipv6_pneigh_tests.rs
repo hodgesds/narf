@@ -153,7 +153,7 @@ fn packets_for_proxy_neighbours_go_on() -> TestResult {
         question[7] = 255;
         let cks = crate::pkt_ipv6::pseudo_checksum(global(0, 2), far, 58, &question[40..]);
         question[42..44].copy_from_slice(&cks.to_be_bytes());
-        ipv6_stack::icmp6_error_rate_limiter().__reset_for_test();
+        crate::icmp_limit::__reset_for_test();
         if kinds(&question) != [Some(136)] {
             return Err("a solicitation that was sent to it is not answered");
         }
@@ -230,7 +230,7 @@ fn senders_are_told_of_a_better_router() -> TestResult {
             kinds
         };
         // To another link: beyond the scope of the source.
-        ipv6_stack::icmp6_error_rate_limiter().__reset_for_test();
+        crate::icmp_limit::__reset_for_test();
         if kinds(&echo(link_local(2), global(1, 2))) != [Some(1)] {
             return Err("a link-local source leaves its link");
         }

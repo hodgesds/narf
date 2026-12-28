@@ -828,6 +828,7 @@ pub mod ipv4 {
         LOG_MARTIANS_ALL.store(0, Ordering::Relaxed);
         LOG_MARTIANS_DEFAULT.store(0, Ordering::Relaxed);
         ipv4_conf::__reset_for_test();
+        super::ipv4_net::__reset_for_test();
         IGNORE_LINKDOWN_ALL.store(0, Ordering::Relaxed);
         IGNORE_LINKDOWN_DEFAULT.store(0, Ordering::Relaxed);
         ICMP_ECHO_IGNORE_ALL.store(0, Ordering::Relaxed);
@@ -836,6 +837,7 @@ pub mod ipv4 {
 }
 
 pub mod ipv4_conf;
+pub mod ipv4_net;
 pub mod ipv6;
 pub mod ipv6_net;
 pub mod mld;

@@ -11,6 +11,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sysctl::ipv4_net;
 use narf_lib::sysctl::ipv6_net::{self as sysctl, NetKey};
 use narf_scheduler::narf_time::monotonic_ns;
 
@@ -234,7 +235,7 @@ fn errors_are_limited_for_each_destination() -> TestResult {
         let unreachable = Icmp6ErrorKind::DestinationUnreachable(4);
         neighbour(net, NAME, global(0, 3));
         neighbour(net, NAME, global(0, 0));
-        ipv6_stack::icmp6_error_rate_limiter().__reset_for_test();
+        crate::icmp_limit::__reset_for_test();
         // No time passes for a token of an hour.
         sysctl::set(net, NetKey::IcmpRatelimit, 3_600_000);
         if errors(global(0, 2), unreachable) != 6 {
@@ -246,18 +247,16 @@ fn errors_are_limited_for_each_destination() -> TestResult {
         if counter(net, None, "Icmp6OutRateLimitHost") != 4 {
             return Err("errors that a destination has had enough of are not counted");
         }
-        // The limit of the host comes first, and those above that of a destination take
-        // nothing from it.
+        // The limit of the host, which IPv4 has with it, comes first.
         neighbour(net, NAME, global(0, 4));
-        let of_host = ipv6_stack::icmp6_error_rate_limiter();
-        of_host.configure(0, 0);
+        let before = crate::icmp_limit::refused_in(net).0;
+        crate::icmp_limit::__reset_for_test();
+        ipv4_net::set(net, ipv4_net::NetKey::IcmpMsgsPerSec, 0);
         let none = errors(global(0, 4), unreachable);
-        of_host.__reset_for_test();
-        of_host.configure(100, 0);
+        ipv4_net::set(net, ipv4_net::NetKey::IcmpMsgsPerSec, 10_000);
         let some = errors(global(0, 4), unreachable);
-        let left = of_host.tokens_available();
-        of_host.__reset_for_test();
-        if (none, some, left) != (0, 6, 94) {
+        let refused = crate::icmp_limit::refused_in(net).0 - before;
+        if (none, some, refused) != (0, 6, 8) {
             return Err("the limits of the host and of a destination do not go together");
         }
         if counter(net, None, "Icmp6OutRateLimitHost") != 6 {
@@ -289,7 +288,7 @@ fn errors_name_the_device_if_asked_to() -> TestResult {
     with_net(0x7636_0093, &[NAME], |net| {
         let about = packet(global(0, 2), global(0, 1), 17, &[7; 20]);
         let error = |kind: Icmp6ErrorKind| {
-            ipv6_stack::icmp6_error_rate_limiter().__reset_for_test();
+            crate::icmp_limit::__reset_for_test();
             let _ = ipv6_stack::send_icmp6_error_in(net, NAME, global(0, 1), kind, &about);
             let packet = sent().pop().unwrap_or_default();
             packet.get(IPV6_HDR_LEN..).unwrap_or(&[]).to_vec()

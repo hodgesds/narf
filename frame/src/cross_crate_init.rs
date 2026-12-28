@@ -915,6 +915,7 @@ fn sock_mem_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SockMem {
 }
 
 fn snmp_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SnmpMib {
+    use narf_lib::sysctl::ipv4_conf::{all, Key};
     // SNMP counters live in atomic globals across the net stack;
     // until those land in narf_net, surface a baseline MIB with
     // the static defaults RFC 1213 specifies as well-known. The reassembly
@@ -924,12 +925,15 @@ fn snmp_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SnmpMib {
     let reasm = narf_net::ip_fragment::stats_in(net_ns_id);
     let frag = narf_net::ip_output::frag_stats_in(net_ns_id);
     let mem = narf_net::sk_mem::mib_in(net_ns_id);
+    let (icmp_global, icmp_host) = narf_net::icmp_limit::refused_in(net_ns_id);
     let mut tcp_ext = narf_net::tcp::mib::snapshot(net_ns_id);
     tcp_ext.extend(mem.tcp_ext());
     narf_filesystem::procfs::net::SnmpMib {
         udp_in_errors: mem.udp4.rcvbuf + mem.udp4.mem,
         udp_rcvbuf_errors: mem.udp4.rcvbuf,
         udp_mem_errors: mem.udp4.mem,
+        icmp_out_rate_limit_global: icmp_global,
+        icmp_out_rate_limit_host: icmp_host,
         ip_reasm_timeout: reasm.timeout,
         ip_reasm_reqds: reasm.reqds,
         ip_reasm_oks: reasm.oks,
@@ -937,8 +941,12 @@ fn snmp_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SnmpMib {
         ip_frag_oks: frag.oks,
         ip_frag_fails: frag.fails,
         ip_frag_creates: frag.creates,
-        ip_forwarding: 2, // 1=router, 2=host (NARF: host today)
-        ip_default_ttl: 64,
+        // `snmp_seq_show_ipstats`: 1 for a router, 2 for a host.
+        ip_forwarding: match all(net_ns_id, Key::Forwarding) {
+            0 => 2,
+            _ => 1,
+        },
+        ip_default_ttl: narf_lib::sysctl::ipv4::ip_default_ttl().into(),
         tcp_rto_algorithm: 1, // 1=other, 2=constant, 3=mil-std-1778, 4=van-jacobson
         tcp_rto_min: 200,
         tcp_rto_max: 120_000,

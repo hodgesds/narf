@@ -43,6 +43,7 @@
 //! | `ip_default_ttl`               | `net::pkt::write_ipv4_header`          |
 //! | `icmp_echo_ignore_all`         | `net::icmp_sock::handle_echo_request`  |
 //! | `icmp_echo_ignore_broadcasts`  | ditto                                  |
+//! | the other `icmp_*`             | `net::icmp_limit`, `net::icmp_probe`, `net::ip_forward`, a value for each network namespace |
 //! | `tcp_window_scaling`           | `net::tcp::options` (SYN + negotiate)  |
 //! | `tcp_timestamps`               | ditto                                  |
 //! | `tcp_sack`                     | ditto                                  |
@@ -104,6 +105,7 @@ extern crate alloc;
 mod conf4;
 mod conf6;
 mod neigh6;
+mod net4;
 mod net6;
 mod number;
 
@@ -209,7 +211,6 @@ use narf_lib::sysctl::ipv4::{
 // answering from a second, untouched copy.
 use narf_lib::sysctl::ipv4::{ICMP_ECHO_IGNORE_ALL, ICMP_ECHO_IGNORE_BROADCASTS};
 use narf_lib::sysctl::multipath;
-static ICMP_RATELIMIT: AtomicU32 = AtomicU32::new(1000);
 /// `net.unix.max_dgram_qlen` (`unix_net_init`): how many datagrams wait at an
 /// AF_UNIX socket before a send has to. A socket keeps the value it was created
 /// with. systemd raises it to 512 before it opens any.
@@ -577,7 +578,7 @@ pub(super) fn is_here(path: &[&str]) -> bool {
 }
 
 /// Linux has these settings once for each network namespace. Here all but those of
-/// [`conf4`], [`conf6`], [`neigh6`] and [`net6`] hold for the machine: only the initial
+/// [`conf4`], [`conf6`], [`neigh6`], [`net4`] and [`net6`] hold for the machine: only the initial
 /// namespace changes them. `EPERM` otherwise, as `proc_sys_call_handler` says.
 pub(super) fn may_write() -> Result<(), FsError> {
     if callers_net() == 0 {
@@ -1067,12 +1068,7 @@ pub fn register_all() {
         write: Some(|s| write_bool_atomic(&ICMP_ECHO_IGNORE_BROADCASTS, s)),
         perms: 0o644,
     });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/icmp_ratelimit",
-        read: || read_atomic(&ICMP_RATELIMIT),
-        write: Some(|s| write_atomic(&ICMP_RATELIMIT, s)),
-        perms: 0o644,
-    });
+    net4::register();
     register_sysctl(SysctlEntry {
         path: "net/unix/max_dgram_qlen",
         read: || read_atomic(&UNIX_MAX_DGRAM_QLEN),

@@ -981,12 +981,13 @@ fn xmit(
         if !local && inner_df && pkt.len() > mtu as usize {
             if let Some(inner) = inner {
                 let overhead = pkt.len() - inner_len;
-                let src = crate::ipv4::Ipv4Addr([inner[12], inner[13], inner[14], inner[15]]);
+                let src = [inner[12], inner[13], inner[14], inner[15]];
                 let body = crate::pkt_icmp_extra::build_fragmentation_needed(
                     (mtu as usize).saturating_sub(overhead) as u16,
                     inner,
                 );
-                crate::ip_forward::send_icmp_error_nonblocking(ns, src, None, body);
+                let tell = crate::ip_forward::Tell::to_sender(ns, src);
+                crate::ip_forward::send_icmp_error(&tell, body);
             }
             n.inc(Mib::OutError);
             return false;

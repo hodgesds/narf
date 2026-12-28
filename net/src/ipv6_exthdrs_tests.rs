@@ -26,7 +26,7 @@ fn behind(to: [u8; 16], first: u8, headers: &[u8]) -> Vec<u8> {
 /// What this host answers `packet` with: the type of a message, and, for an error, its code
 /// and its pointer.
 fn answer(net: u64, name: &str, packet: &[u8]) -> Option<(u8, u8, u32)> {
-    ipv6_stack::icmp6_error_rate_limiter().__reset_for_test();
+    crate::icmp_limit::__reset_for_test();
     icmp_limit::__reset_for_test();
     let _ = ipv6_stack::rx_frame_csum(net, name, packet, false);
     let answers = sent();
@@ -105,7 +105,7 @@ fn errors_count_the_header_of_a_whole_fragment() -> TestResult {
         }
         let option = [60, 0, 0, 0, 0, 0, 0, 7, 58, 0, 0x9e, 4, 0, 0, 0, 0];
         let option = behind(ours, 44, &option);
-        ipv6_stack::icmp6_error_rate_limiter().__reset_for_test();
+        crate::icmp_limit::__reset_for_test();
         icmp_limit::__reset_for_test();
         let _ = ipv6_stack::rx_frame_csum(net, NAME, &option, false);
         let told = sent();

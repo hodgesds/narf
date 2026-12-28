@@ -36,7 +36,7 @@ fn source_routes_are_followed() -> TestResult {
     with_net(0x7636_0065, &[IN, OUT], |net| {
         let (ours, other, far) = (global(0, 1), global(1, 1), global(1, 2));
         let send = |packet: &[u8]| {
-            ipv6_stack::icmp6_error_rate_limiter().__reset_for_test();
+            crate::icmp_limit::__reset_for_test();
             icmp_limit::__reset_for_test();
             let _ = ipv6_stack::rx_frame_csum(net, IN, packet, false);
             sent()

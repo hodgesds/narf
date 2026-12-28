@@ -149,7 +149,7 @@ enum Key6 {
 }
 
 /// ENOENT for a namespace that is gone (`grab_header`).
-fn there(is_there: bool) -> Result<(), FsError> {
+pub(super) fn there(is_there: bool) -> Result<(), FsError> {
     if is_there {
         Ok(())
     } else {

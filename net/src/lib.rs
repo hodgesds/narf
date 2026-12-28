@@ -89,6 +89,7 @@ pub fn release_network_namespace(net_ns_id: u64) {
     arp_cache::remove_namespace_pending(net_ns_id);
     raw_sock::remove_namespace(net_ns_id);
     icmp_sock::remove_namespace(net_ns_id);
+    icmp_limit::remove_namespace(net_ns_id);
     ip_fragment::remove_namespace(net_ns_id);
     sk_mem::remove_namespace(net_ns_id);
     ip_output::remove_namespace(net_ns_id);
@@ -137,6 +138,8 @@ pub mod gro;
 pub mod gso;
 pub mod http;
 pub mod http2;
+mod icmp_ext4;
+pub mod icmp_limit;
 pub mod icmp_sock;
 pub mod iface;
 pub mod ifaddr;

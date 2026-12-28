@@ -4310,13 +4310,14 @@ fn smoke_ipv4_metric_keeps_neighbour_on_selected_device() -> TestResult {
     }
     narf_lib::sysctl::ipv4::set_device_forwarding(A, true);
     let transit = build_udp_frame([10, 49, 0, 99], DST, 41000, 52000, b"metric");
+    let tell = crate::ip_forward::Tell::to_sender(0, DST);
     for (metric, mac, gateway) in [(200, MAC_B, GW_B), (50, MAC_A, GW_A)] {
         default_via(A, GW, metric);
         crate::ip_forward::try_forward(0, A, &transit[ETH_HDR_LEN..]);
         if !sent(mac, gateway, IP_PROTO_UDP) {
             return TestResult::Fail("forwarded IPv4 missed the metric-selected gateway");
         }
-        crate::ip_forward::send_icmp_error_nonblocking(0, Ipv4Addr(DST), None, vec![0; 8]);
+        crate::ip_forward::send_icmp_error(&tell, vec![0; 8]);
         if !sent(mac, gateway, IP_PROTO_ICMP) {
             return TestResult::Fail("ICMP output missed the metric-selected gateway");
         }
@@ -4325,7 +4326,7 @@ fn smoke_ipv4_metric_keeps_neighbour_on_selected_device() -> TestResult {
     crate::netfilter::__reset_all_for_test();
     crate::netfilter::filter::init_all_default_hooks();
     let hooked = crate::netlink_nft_tests::drop_all(0, crate::netfilter::NFPROTO_IPV4, 3);
-    crate::ip_forward::send_icmp_error_nonblocking(0, Ipv4Addr(DST), None, vec![0; 8]);
+    crate::ip_forward::send_icmp_error(&tell, vec![0; 8]);
     let dropped = !sent(MAC_A, GW_A, IP_PROTO_ICMP);
     crate::netfilter::__reset_all_for_test();
     if !hooked || !dropped {

@@ -141,6 +141,14 @@ pub(crate) fn try_forward_from(
     }
     let icmp_ok = icmp_error_permitted(packet, ihl);
     let src = Ipv4Addr([packet[12], packet[13], packet[14], packet[15]]);
+    let tell = Tell {
+        net_ns_id,
+        to: src,
+        from: None,
+        iif: Some(iface_in),
+        mark,
+        about: ct.as_ref(),
+    };
 
     // ── TTL ──
     //
@@ -150,12 +158,8 @@ pub(crate) fn try_forward_from(
     // bytes, which is what identifies the probe to traceroute.
     if packet[TTL_OFF] <= 1 {
         if icmp_ok {
-            send_icmp_error(
-                net_ns_id,
-                src,
-                ct.as_ref(),
-                build_time_exceeded(TE_TTL_EXCEEDED_IN_TRANSIT, packet),
-            );
+            let error = build_time_exceeded(TE_TTL_EXCEEDED_IN_TRANSIT, packet);
+            send_icmp_error(&tell, error);
         }
         return true;
     }
@@ -167,7 +171,7 @@ pub(crate) fn try_forward_from(
         Err(why) => {
             if let Some(code) = unreachable_code(route::no_route_errno(why)).filter(|_| icmp_ok) {
                 let error = build_error(ICMP_DEST_UNREACHABLE, code, 0, packet);
-                send_icmp_error(net_ns_id, src, ct.as_ref(), error);
+                send_icmp_error(&tell, error);
             }
             return true;
         }
@@ -193,12 +197,8 @@ pub(crate) fn try_forward_from(
     };
     if largest > egress.mtu as usize && df {
         if icmp_ok {
-            send_icmp_error(
-                net_ns_id,
-                src,
-                ct.as_ref(),
-                build_fragmentation_needed(egress.mtu as u16, packet),
-            );
+            let error = build_fragmentation_needed(egress.mtu as u16, packet);
+            send_icmp_error(&tell, error);
         }
         return true;
     }
@@ -225,15 +225,7 @@ pub(crate) fn try_forward_from(
     // FORWARD hook, where `ip_forward()` does it — and forward the packet
     // anyway, as Linux does.
     if icmp_ok {
-        maybe_send_redirect(
-            net_ns_id,
-            iface_in,
-            &egress,
-            src,
-            route.nexthop,
-            ct.as_ref(),
-            &owned,
-        );
+        maybe_send_redirect(&tell, &egress, route.nexthop, &owned);
     }
 
     let ct = {
@@ -412,51 +404,80 @@ fn send_ipv4(
     };
 }
 
-/// Send an ICMP error built by `pkt_icmp_extra` back to `dst`.
+/// An ICMP message about a packet, which its sender `to` is to get.
+#[derive(Debug)]
+pub(crate) struct Tell<'a> {
+    pub(crate) net_ns_id: u64,
+    pub(crate) to: Ipv4Addr,
+    /// The address that it comes from instead of the one that the route picks: that which a
+    /// packet for this host was sent to (`__icmp_send`: `saddr = iph->daddr` when the route
+    /// is `RTCF_LOCAL`).
+    pub(crate) from: Option<[u8; 4]>,
+    /// The device that the packet came in on (`IPCB(skb)->iif`).
+    pub(crate) iif: Option<&'a str>,
+    /// The mark of the packet, which the message has too with `net.ipv4.fwmark_reflect`.
+    pub(crate) mark: u32,
+    /// The flow of the packet, of which the message is then too.
+    pub(crate) about: Option<&'a CtRef>,
+}
+
+impl Tell<'_> {
+    /// About a packet from `src` that came in on no device, or it is not known on which.
+    pub(crate) fn to_sender(net_ns_id: u64, src: [u8; 4]) -> Self {
+        Self {
+            net_ns_id,
+            to: Ipv4Addr(src),
+            from: None,
+            iif: None,
+            mark: 0,
+            about: None,
+        }
+    }
+}
+
+/// `__icmp_send`: send an ICMP error built by `pkt_icmp_extra`, if the limits allow it
+/// ([`crate::icmp_limit`]).
 ///
-/// The reply is sourced from the interface the route to `dst` picks, which is
-/// how the sender learns which hop dropped the packet. ARP resolves the
-/// route's NEXT HOP, not `dst` itself — the sender of a forwarded packet is
+/// The reply is sourced from the interface the route to the sender picks, which is
+/// how the sender learns which hop dropped the packet, or with
+/// `icmp_errors_use_inbound_ifaddr` from the one that the packet came in on. ARP resolves the
+/// route's NEXT HOP, not the sender itself — the sender of a forwarded packet is
 /// by definition somewhere else, and for an off-link one its own address has
 /// no MAC on this segment to find.
 ///
-/// `about` is the flow of the packet that the error quotes, of which the error is
-/// then too.
-fn send_icmp_error(net_ns_id: u64, dst: Ipv4Addr, about: Option<&CtRef>, icmp_body: Vec<u8>) {
-    send_icmp_error_with(net_ns_id, dst, None, about, icmp_body);
-}
-
-/// [`send_icmp_error`] with a source address override. Neither waits on
-/// ARP (both run in the RX path or the net timer pump): an unresolved next
-/// hop queues the error on the neighbour.
-///
-/// `src` overrides the source address: an error about a datagram that was
-/// addressed to this host is sourced from that destination address
-/// (`__icmp_send`: `saddr = iph->daddr` when the route is `RTCF_LOCAL`).
-pub(crate) fn send_icmp_error_nonblocking(
-    net_ns_id: u64,
-    dst: Ipv4Addr,
-    src: Option<[u8; 4]>,
-    icmp_body: Vec<u8>,
-) {
-    send_icmp_error_with(net_ns_id, dst, src, None, icmp_body);
-}
-
-fn send_icmp_error_with(
-    net_ns_id: u64,
-    dst: Ipv4Addr,
-    src_override: Option<[u8; 4]>,
-    about: Option<&CtRef>,
-    icmp_body: Vec<u8>,
-) {
+/// It doesn't wait for ARP (it runs in the RX path or the net timer pump): an unresolved
+/// next hop queues the error on the neighbour.
+pub(crate) fn send_icmp_error(tell: &Tell<'_>, icmp_body: Vec<u8>) {
+    use narf_lib::sysctl::ipv4_net::{is_on, NetKey};
+    let (net_ns_id, dst) = (tell.net_ns_id, tell.to);
+    let Some(&[kind, code]) = icmp_body.first_chunk::<2>() else {
+        return;
+    };
+    let of_lo = tell.iif == Some("lo");
+    let Some(limited) = crate::icmp_limit::allows(net_ns_id, kind, code, of_lo) else {
+        return;
+    };
+    let inbound = || {
+        let iif = tell.iif?;
+        is_on(net_ns_id, NetKey::IcmpErrorsUseInboundIfaddr)
+            .then(|| crate::icmp_ext4::address_for(iif, dst))
+            .flatten()
+    };
+    let src_override = tell.from.or_else(inbound);
     // `__icmp_send`: the type of service of the packet it is about, with
     // IPTOS_PREC_INTERNETCONTROL.
     let tos = icmp_body.get(9).map_or(0, |tos| (tos & 0x1e) | 0xc0);
-    // `icmp_route_lookup`: by both addresses, and with no mark
-    // (`fwmark_reflect` is off).
+    // `IP4_REPLY_MARK`.
+    let mark = if tell.mark != 0 && is_on(net_ns_id, NetKey::FwmarkReflect) {
+        tell.mark
+    } else {
+        0
+    };
+    // `icmp_route_lookup`: by both addresses.
     let sent = route::SocketFlow {
         by: route::RouteBy {
             tos,
+            mark,
             ..Default::default()
         },
         src: src_override.unwrap_or([0; 4]),
@@ -491,7 +512,14 @@ fn send_icmp_error_with(
             None => return,
         },
     };
+    if !limited.allows(net_ns_id, dst.0, &egress.name) {
+        return;
+    }
     let src = src_override.unwrap_or(src);
+    let mtu = egress.mtu;
+    let Some(icmp_body) = crate::icmp_ext4::fit(net_ns_id, tell.iif, icmp_body, mtu) else {
+        return;
+    };
     let ip_total = MIN_HDR + icmp_body.len();
     let mut frame = alloc::vec![0u8; ETH_HDR_LEN + ip_total];
     // The destination MAC is filled in once the next hop resolves.
@@ -513,7 +541,7 @@ fn send_icmp_error_with(
         &egress.name,
         &mut frame[ETH_HDR_LEN..],
         false,
-        about.map(CtRef::of_error),
+        tell.about.map(CtRef::of_error),
     );
     if verdict != crate::netfilter::Verdict::Accept {
         return;
@@ -578,6 +606,7 @@ static REDIRECT_LOG: IrqSafeSpinLock<[RedirectPeer; REDIRECT_PEERS]> = IrqSafeSp
 /// case first, inside the window of whatever ran before it.
 #[doc(hidden)]
 pub fn __reset_redirect_log_for_test() {
+    crate::icmp_limit::__reset_for_test();
     *REDIRECT_LOG.lock() = [RedirectPeer {
         addr: [0, 0, 0, 0],
         count: 0,
@@ -654,15 +683,13 @@ fn same_link(iface: &str, a: [u8; 4], b: [u8; 4]) -> bool {
 /// fewer redirects than a stock Linux would — never a redirect Linux would
 /// not have sent.
 fn maybe_send_redirect(
-    net_ns_id: u64,
-    iface_in: &str,
+    tell: &Tell<'_>,
     egress: &iface::NetIfaceSnapshot,
-    src: Ipv4Addr,
     nexthop: Ipv4Addr,
-    about: Option<&CtRef>,
     packet: &[u8],
 ) {
-    if egress.name != iface_in {
+    let src = tell.to;
+    if tell.iif != Some(egress.name.as_str()) {
         return;
     }
     if !sysctl::device_send_redirects(&egress.name) {
@@ -671,18 +698,14 @@ fn maybe_send_redirect(
     if !same_link(&egress.name, src.0, nexthop.0) {
         return;
     }
-    if about.is_some_and(|ct| crate::netfilter::nat::may_translate(net_ns_id, ct)) {
+    let translated = |ct| crate::netfilter::nat::may_translate(tell.net_ns_id, ct);
+    if tell.about.is_some_and(translated) {
         return;
     }
     if !redirect_budget(src.0) {
         return;
     }
-    send_icmp_error(
-        net_ns_id,
-        src,
-        about,
-        build_redirect(ICMP_REDIR_HOST, nexthop.0, packet),
-    );
+    send_icmp_error(tell, build_redirect(ICMP_REDIR_HOST, nexthop.0, packet));
 }
 
 // ── IPv6 forwarding (#2034) ─────────────────────────────────────────

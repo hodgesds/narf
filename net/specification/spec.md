@@ -5299,11 +5299,16 @@ References (public-only, all IETF documents):
   the §2.4(c) bound (1232 bytes) and applying the §2.4(e) suppression
   rules (no error for an ICMPv6 error, a Redirect, a multicast-destined
   packet except Packet Too Big / Parameter Problem code 2, or a
-  non-identifying source), then the §2.4(f) token bucket
-  (`ipv6_stack::icmp6_error_rate_limiter`, one bucket per node,
-  defaults B=10, N=10/s — the RFC's example defaults for a
-  small/mid-size device — configurable via `configure`, exhausted
-  bucket returns `Icmp6SendError::RateLimited`). RX answers Echo Requests
+  non-identifying source), then the §2.4(f) limits: that of the network
+  namespace, which ICMPv4 has with it (`icmp_limit`,
+  `net.ipv4.icmp_msgs_per_sec`, `icmp_msgs_burst`), and that of the
+  destination (`net.ipv6.icmp.ratelimit`); an error above either
+  returns `Icmp6SendError::RateLimited` and is counted
+  (`OutRateLimitGlobal` of `/proc/net/snmp`, `Icmp6OutRateLimitHost`).
+  ICMPv4 errors and echo replies have the same limits by
+  `net.ipv4.icmp_ratemask` and `icmp_ratelimit`, and with
+  `icmp_errors_extension_mask` an error names the device that the packet
+  came in on (RFC 5837). RX answers Echo Requests
   (RFC 4443 §2.2 source rules) and solicited NS→NA replies (RFC 4861
   §7.2.4, including the DAD-probe multicast reply) through the same
   surface; `ndp::on_ns` returns the reply body plus its IPv6

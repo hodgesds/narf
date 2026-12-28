@@ -329,7 +329,7 @@ fn no_error_goes_to_a_shared_address() -> TestResult {
             let kind = crate::ipv6_stack::Icmp6ErrorKind::DestinationUnreachable(4);
             crate::ipv6_stack::send_icmp6_error_in(0, name, global(8, 1), kind, &quoted(from))
         };
-        crate::ipv6_stack::icmp6_error_rate_limiter().__reset_for_test();
+        crate::icmp_limit::__reset_for_test();
         if tell(global(8, 9)).is_err() {
             return Err("a neighbour gets no error");
         }
@@ -343,7 +343,7 @@ fn no_error_goes_to_a_shared_address() -> TestResult {
             return Err("an error goes to an address that this host shares");
         }
         net6::set(0, NetKey::IcmpErrorAnycastAsUnicast, 1);
-        crate::ipv6_stack::icmp6_error_rate_limiter().__reset_for_test();
+        crate::icmp_limit::__reset_for_test();
         let told = tell(global(8, 9));
         net6::set(0, NetKey::IcmpErrorAnycastAsUnicast, 0);
         if told.is_err() {

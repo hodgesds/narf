@@ -240,6 +240,7 @@ pub struct SnmpMib {
     // ICMP
     pub icmp_in_msgs: u64,
     pub icmp_in_errors: u64,
+    pub icmp_in_csum_errors: u64,
     pub icmp_in_dest_unreachs: u64,
     pub icmp_in_time_excds: u64,
     pub icmp_in_parm_probs: u64,
@@ -253,6 +254,9 @@ pub struct SnmpMib {
     pub icmp_in_addr_mask_reps: u64,
     pub icmp_out_msgs: u64,
     pub icmp_out_errors: u64,
+    /// Messages that the host had sent enough of, and their destination.
+    pub icmp_out_rate_limit_global: u64,
+    pub icmp_out_rate_limit_host: u64,
     pub icmp_out_dest_unreachs: u64,
     pub icmp_out_time_excds: u64,
     pub icmp_out_parm_probs: u64,
@@ -1295,13 +1299,14 @@ fn render_snmp(namespace: u64) -> Vec<u8> {
     // ICMP MIB
     let _ = writeln!(
         s,
-        "Icmp: InMsgs InErrors InDestUnreachs InTimeExcds InParmProbs InSrcQuenchs InRedirects InEchos InEchoReps InTimestamps InTimestampReps InAddrMasks InAddrMaskReps OutMsgs OutErrors OutDestUnreachs OutTimeExcds OutParmProbs OutSrcQuenchs OutRedirects OutEchos OutEchoReps OutTimestamps OutTimestampReps OutAddrMasks OutAddrMaskReps",
+        "Icmp: InMsgs InErrors InCsumErrors InDestUnreachs InTimeExcds InParmProbs InSrcQuenchs InRedirects InEchos InEchoReps InTimestamps InTimestampReps InAddrMasks InAddrMaskReps OutMsgs OutErrors OutRateLimitGlobal OutRateLimitHost OutDestUnreachs OutTimeExcds OutParmProbs OutSrcQuenchs OutRedirects OutEchos OutEchoReps OutTimestamps OutTimestampReps OutAddrMasks OutAddrMaskReps",
     );
     let _ = writeln!(
         s,
-        "Icmp: {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+        "Icmp: {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
         m.icmp_in_msgs,
         m.icmp_in_errors,
+        m.icmp_in_csum_errors,
         m.icmp_in_dest_unreachs,
         m.icmp_in_time_excds,
         m.icmp_in_parm_probs,
@@ -1315,6 +1320,8 @@ fn render_snmp(namespace: u64) -> Vec<u8> {
         m.icmp_in_addr_mask_reps,
         m.icmp_out_msgs,
         m.icmp_out_errors,
+        m.icmp_out_rate_limit_global,
+        m.icmp_out_rate_limit_host,
         m.icmp_out_dest_unreachs,
         m.icmp_out_time_excds,
         m.icmp_out_parm_probs,
@@ -2163,6 +2170,28 @@ fn smoke_snmp_tcp_has_15_standard_counters() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/net",
     smoke_snmp_tcp_has_15_standard_counters
+);
+
+/// `icmp_put`: a value for each name, those of the limits behind the errors that were not sent.
+fn smoke_snmp_icmp_has_the_limits_of_its_messages() -> TestResult {
+    let body = render_snmp(0);
+    let text = core::str::from_utf8(&body).unwrap_or("");
+    let mut lines = text.lines().filter(|line| line.starts_with("Icmp: "));
+    let (Some(names), Some(values)) = (lines.next(), lines.next()) else {
+        return TestResult::Fail("snmp has no Icmp lines");
+    };
+    let in_order = names.starts_with("Icmp: InMsgs InErrors InCsumErrors InDestUnreachs ")
+        && names
+            .contains(" OutMsgs OutErrors OutRateLimitGlobal OutRateLimitHost OutDestUnreachs ");
+    if in_order && names.split(' ').count() == values.split(' ').count() {
+        TestResult::Pass
+    } else {
+        TestResult::Fail("the Icmp lines of snmp are not those of Linux")
+    }
+}
+kernel_test_in!(
+    "filesystem/procfs/net",
+    smoke_snmp_icmp_has_the_limits_of_its_messages
 );
 
 /// The lines are those of Linux, to the space.

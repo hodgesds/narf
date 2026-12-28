@@ -138,8 +138,10 @@ struct DevConf {
     set: u64,
 }
 
-/// What the settings of a namespace and of its `lo` take, for its maker to be charged.
-pub const NAMESPACE_MEMORY: usize = size_of::<NetConf>() + size_of::<DevConf>();
+/// What the settings of a namespace and of its `lo` take, for its maker to be charged, those
+/// of [`super::ipv4_net`] with them.
+pub const NAMESPACE_MEMORY: usize =
+    size_of::<NetConf>() + size_of::<DevConf>() + super::ipv4_net::NAMESPACE_MEMORY;
 /// The same for a device.
 pub const DEVICE_MEMORY: usize = size_of::<DevConf>();
 
@@ -333,6 +335,7 @@ pub fn forget_device(iface: &str) {
 /// `devinet_init_net`: the namespace `net_ns_id`, made by a task of namespace `creator`,
 /// starts with what `net.core.devconf_inherit_init_net` says, and with a device `lo`.
 pub fn init_namespace(net_ns_id: u64, creator: u64) {
+    super::ipv4_net::init_namespace(net_ns_id);
     let inherit = super::core::DEVCONF_INHERIT_INIT_NET.load(Ordering::Relaxed);
     let mut state = STATE.lock();
     let conf = match inherit {
@@ -352,6 +355,7 @@ pub fn init_namespace(net_ns_id: u64, creator: u64) {
 
 /// Namespace `net_ns_id` ended, and its `lo` with it.
 pub fn remove_namespace(net_ns_id: u64) {
+    super::ipv4_net::remove_namespace(net_ns_id);
     let mut state = STATE.lock();
     state.nets.remove(&net_ns_id);
     state.devices.remove(&*key_of(net_ns_id, "lo"));

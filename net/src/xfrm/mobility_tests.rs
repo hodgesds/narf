@@ -114,7 +114,7 @@ fn mobile_nodes_are_known_by_their_home_address() -> TestResult {
             return Err("a packet for the home address does not come there");
         }
         sysctl::set_device_in(net, NAME, Key::AcceptSourceRoute, -1);
-        ipv6_stack::icmp6_error_rate_limiter().__reset_for_test();
+        crate::icmp_limit::__reset_for_test();
         if hears(&packet) != Some((4, ours.to_vec(), theirs.to_vec())) {
             return Err("accept_source_route below 0 does not refuse the header");
         }
