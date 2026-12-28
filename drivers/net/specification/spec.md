@@ -832,8 +832,10 @@ frame itself and builds its descriptors from the shared builders.
   again. vmxnet3 hands the device a filter for its address, one for an ARP
   request, and the magic packet (`Vmxnet3_PMConf`), off at first. tg3 has no
   Wake-on-LAN: it needs the NVRAM configuration and the chip bring-up first. The e1000e parts (82574L, I217, I218, I219) follow
-  `e1000_sleep.rs`, see 3.3. A classic 8254x reports no Wake-on-LAN: the
-  driver cannot read its serial EEPROM.
+  `e1000_sleep.rs`, see 3.3. On a classic 8254x `e1000_wol.rs` reads the
+  serial EEPROM, whose wake bit chooses the magic packet at probe. It arms
+  WUC/WUFC for unicast, multicast, broadcast and magic frames. ethtool cannot
+  change it on the 82545EM (`e1000_wol_exclusion`).
 - **EEE.** Each driver exposes its LPI capabilities
   (`eee_caps`, Linux's `rtl8169_get_lpi_caps` shape: 100/1000FD
   everywhere EEE is supported, +2500FD from VER_63, +5000FD

@@ -1215,6 +1215,10 @@ pub use rx_mode::RxMode;
 #[path = "e1000_sleep.rs"]
 pub mod sleep;
 
+/// The same for a classic 8254x.
+#[path = "e1000_wol.rs"]
+mod wol;
+
 /// LINUX-GAP: the stack does not put every multicast group it listens to on the
 /// device's list, so all of them are received.
 const ALWAYS_ALL_MULTICAST: bool = !narf_net::iface::STACK_REGISTERS_MC_GROUPS;
@@ -2216,6 +2220,9 @@ fn disable_eee_pchlan(mmio: &MmioRegion) {
 struct WakeState {
     /// The `WUFC_*` filters to arm (`adapter->wol`).
     wufc: u32,
+    /// The filters that the EEPROM of a classic 8254x asks for
+    /// (`adapter->eeprom_wol`).
+    eeprom_wol: u32,
     /// The PHY wakes the MAC (`FLAG2_HAS_PHY_WAKEUP`).
     phy_wakeup: bool,
     /// PHY identifier with its revision, 0 when it did not answer.
@@ -3936,8 +3943,8 @@ impl E1000 {
     // differing: (1) no PCI power-state transition — the bus layer
     // owns PCI config, this driver never power-gates the function;
     // (2) no PHY power-down on suspend, so its autoneg advertisement
-    // persists; (3) a classic 8254x arms no Wake-on-LAN. The 82574L
-    // and the PCH parts follow Linux in (2) and (3): see `sleep`.
+    // persists. The 82574L and the PCH parts follow Linux in this: see
+    // `sleep`.
     // The function sleeps in D3, so resume is a full reset and rebuild.
     //
     // Flag ordering matters: suspend sets `suspended` BEFORE the
@@ -4045,6 +4052,13 @@ impl E1000 {
             let may_wake = wake.function.is_none_or(|function| function.may_wake());
             let wufc = if may_wake { wake.wufc } else { 0 };
             nic.suspend(wufc, wake.phy_wakeup, rctl, wake.eee);
+        } else {
+            let wake = *self.wake.lock();
+            self.classic().suspend(wake.wufc, rctl);
+            // The last word is ethtool's here, not that of sysfs.
+            if let Some(function) = wake.function {
+                function.set(wake.wufc != 0);
+            }
         }
         self.lsc_pending.store(false, Ordering::Release);
         crate::publish::publish_link(self.ifname(), crate::publish::LinkSample::DOWN);
@@ -4078,6 +4092,9 @@ impl E1000 {
             let _ = self.autoneg_setup();
             let _ = self.set_pause(self.pause());
         }
+        if nic.is_none() {
+            self.classic().resume();
+        }
         self.suspended.store(false, Ordering::Release);
         Ok(())
     }
@@ -4090,6 +4107,17 @@ impl E1000 {
         };
         let wake = *self.wake.lock();
         Some(sleep::Nic::new(bars, self.did, wake.phy_id)?.without_k1(wake.k1_off))
+    }
+
+    /// The registers of a classic 8254x, as `wol` drives them.
+    fn classic(&self) -> wol::Classic<sleep::Bars<'_>> {
+        wol::Classic {
+            regs: sleep::Bars {
+                mmio: &self.mmio,
+                flash: None,
+            },
+            did: self.did,
+        }
     }
 
     /// Whether the driver lets the link go to low power idle.
@@ -4107,6 +4135,14 @@ impl E1000 {
             && sleep::k1_stays_off(self.did, &system[0]);
         self.wake.lock().k1_off = k1_off;
         let Some(nic) = self.sleep_nic() else {
+            let eeprom_wol = self.classic().eeprom_wol();
+            *self.wake.lock() = WakeState {
+                wufc: eeprom_wol,
+                eeprom_wol,
+                function: Some(function),
+                ..WakeState::default()
+            };
+            function.set(eeprom_wol != 0);
             return;
         };
         nic.init_k1();
@@ -4114,6 +4150,7 @@ impl E1000 {
         let wufc = if magic { sleep::WUFC_MAG } else { 0 };
         *self.wake.lock() = WakeState {
             wufc,
+            eeprom_wol: 0,
             phy_wakeup,
             phy_id: nic.read_phy_id(),
             k1_off,
@@ -4125,16 +4162,33 @@ impl E1000 {
         }
     }
 
-    /// Linux `e1000_get_wol` (e1000e): the supported and the armed `WAKE_*`
-    /// options. LINUX-GAP: a classic 8254x (`e1000_get_wol` of e1000) reports
-    /// none, for the driver cannot read its NVM.
+    /// Whether the function can wake the machine (`device_can_wakeup`).
+    fn can_wake(&self) -> bool {
+        let function = self.wake.lock().function;
+        function.is_none_or(|function| function.can_wake())
+    }
+
+    /// Linux `e1000_get_wol` of e1000e and of e1000: the supported and the
+    /// armed `WAKE_*` options. Only an e1000e wakes on a link change.
     pub fn wol(&self) -> (u32, u32) {
         use crate::wake::{WAKE_BCAST, WAKE_MAGIC, WAKE_MCAST, WAKE_PHY, WAKE_UCAST};
         let wake = *self.wake.lock();
-        let can_wake = wake.function.is_none_or(|function| function.can_wake());
-        if sleep::Part::of(self.did).is_none() || !can_wake {
-            return (0, 0);
-        }
+        let can_wake = self.can_wake();
+        let frames = WAKE_UCAST | WAKE_MCAST | WAKE_BCAST | WAKE_MAGIC;
+        let supported = if sleep::Part::of(self.did).is_some() {
+            if !can_wake {
+                return (0, 0);
+            }
+            frames | WAKE_PHY
+        } else {
+            if self.classic().excluded(wake.eeprom_wol) {
+                return (0, 0);
+            }
+            if !can_wake {
+                return (frames, 0);
+            }
+            frames
+        };
         let mut wolopts = 0;
         for (filter, option) in [
             (sleep::WUFC_EX, WAKE_UCAST),
@@ -4147,16 +4201,21 @@ impl E1000 {
                 wolopts |= option;
             }
         }
-        let supported = WAKE_UCAST | WAKE_MCAST | WAKE_BCAST | WAKE_MAGIC | WAKE_PHY;
         (supported, wolopts)
     }
 
-    /// Linux `e1000_set_wol` (e1000e): the next system sleep arms these.
+    /// Linux `e1000_set_wol` of e1000e and of e1000: the next system sleep
+    /// arms these.
     pub fn set_wol(&self, wolopts: u32) -> Result<(), i32> {
         use crate::wake::{WAKE_BCAST, WAKE_MAGIC, WAKE_MCAST, WAKE_PHY, WAKE_UCAST};
         const EOPNOTSUPP: i32 = 95;
         let (supported, _) = self.wol();
-        if supported == 0 || wolopts & !supported != 0 {
+        if supported == 0 || !self.can_wake() {
+            // A classic 8254x that cannot wake takes the wish not to.
+            let refused = wolopts != 0 || sleep::Part::of(self.did).is_some();
+            return if refused { Err(EOPNOTSUPP) } else { Ok(()) };
+        }
+        if wolopts & !supported != 0 {
             return Err(EOPNOTSUPP);
         }
         let mut wufc = 0;
@@ -4473,8 +4532,8 @@ impl E1000 {
 // power-state transition — the bus layer owns PCI config and puts the
 // function into D3 (`narf_power::pci_bus_pm`), so resume is a full
 // reset and rebuild. The PHY and Wake-on-LAN of the 82574L and of the
-// PCH parts follow in `sleep`; a classic 8254x keeps its PHY up and arms
-// no Wake-on-LAN.
+// PCH parts follow in `sleep`, the Wake-on-LAN of a classic 8254x in
+// `wol`. A classic 8254x keeps its PHY up.
 mod pm {
     use super::{MmioRegion, REG_ICR, REG_IMC, REG_RCTL, REG_TCTL};
     use crate::e1000::E1000;
@@ -7825,15 +7884,64 @@ mod tests {
     }
     kernel_test_in!("drivers/net/e1000", smoke_e1000_resume_from_d3);
 
+    /// `e1000_get_wol`, `e1000_set_wol`, `__e1000_shutdown` and
+    /// `e1000_resume` of a classic 8254x.
+    fn smoke_e1000_classic_wol() -> TestResult {
+        use super::sleep::{REG_WUC, REG_WUFC, REG_WUS, WUC_PME_EN, WUFC_MAG, WUFC_MC};
+        use crate::wake::{WAKE_MAGIC, WAKE_MCAST, WAKE_PHY};
+        let mut fixture = TxTimeoutFixture::new();
+        let device = fixture.device.as_mut().expect("fixture device");
+        if device.wol().0 & (WAKE_MAGIC | WAKE_PHY) != WAKE_MAGIC
+            || device.set_wol(WAKE_PHY) != Err(95)
+            || device.set_wol(WAKE_MAGIC | WAKE_MCAST).is_err()
+            || device.wol().1 != WAKE_MAGIC | WAKE_MCAST
+        {
+            return TestResult::Fail("ethtool did not change what the 82540EM arms");
+        }
+        if device.suspend().is_err() {
+            return TestResult::Fail("e1000 fixture suspend failed");
+        }
+        // SAFETY: fixture-owned fake MMIO.
+        let read = |device: &E1000, reg| unsafe { device.mmio.read32(reg) };
+        let receiver = super::RCTL_EN | super::RCTL_MPE;
+        // `E1000_CTRL_ADVD3WUC` and `E1000_CTRL_EN_PHY_PWR_MGMT`.
+        let power = 0x0030_0000;
+        if read(device, REG_WUFC) != WUFC_MAG | WUFC_MC
+            || read(device, REG_WUC) != WUC_PME_EN
+            || read(device, super::REG_RCTL) & receiver != receiver
+            || read(device, super::REG_CTRL) & power != power
+        {
+            return TestResult::Fail("the 82540EM sleeps without its wake-up filters");
+        }
+        if device.resume().is_err() || read(device, REG_WUC) != 0 || read(device, REG_WUS) != !0 {
+            return TestResult::Fail("the 82540EM kept its wake-up state after the sleep");
+        }
+        if device.set_wol(0).is_err()
+            || device.suspend().is_err()
+            || read(device, REG_WUFC) != 0
+            || read(device, super::REG_RCTL) & super::RCTL_EN != 0
+            || device.resume().is_err()
+        {
+            return TestResult::Fail("the 82540EM looks for frames that nobody asked for");
+        }
+        // `e1000_wol_exclusion`.
+        device.did = super::E1000_DEV_82545EM;
+        if device.wol() != (0, 0)
+            || device.set_wol(WAKE_MAGIC) != Err(95)
+            || device.set_wol(0).is_err()
+        {
+            return TestResult::Fail("the 82545EM took a Wake-on-LAN option");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/e1000", smoke_e1000_classic_wol);
+
     /// `e1000_get_wol` and `e1000_set_wol` of e1000e.
     fn smoke_e1000e_ethtool_wol() -> TestResult {
         use super::sleep::{WUFC_LNKC, WUFC_MAG};
         use crate::wake::{WAKE_MAGIC, WAKE_PHY};
         let mut fixture = TxTimeoutFixture::new();
         let device = fixture.device.as_mut().expect("fixture device");
-        if device.wol() != (0, 0) || device.set_wol(WAKE_MAGIC) != Err(95) {
-            return TestResult::Fail("a classic 8254x took a Wake-on-LAN option");
-        }
         device.did = super::E1000E_DEV_82574L;
         if device.wol().0 & (WAKE_MAGIC | WAKE_PHY) != WAKE_MAGIC | WAKE_PHY
             || device.set_wol(WAKE_MAGIC | WAKE_PHY).is_err()
