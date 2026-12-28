@@ -422,7 +422,13 @@ identity and complete firmware/protocol enable before generic HCI commands.
   Every bond a pairing makes is reported with NEW_LONG_TERM_KEY
   (0x000a) in the entry LOAD_LONG_TERM_KEYS takes back, after the
   peer's identity, if it handed out a valid one, with NEW_IRK (0x0018)
-  in the entry LOAD_IRKS takes. The MITM user
+  in the entry LOAD_IRKS takes, and the signing keys of both sides
+  with NEW_CSRK (0x0019). A failed LE pairing is an AUTH_FAILED. A link is
+  reported with DEVICE_CONNECTED (0x000b), carrying what the peer
+  advertised if this side called it over LE after having seen that, or the
+  name and class of a BR/EDR peer as far as they are known then, and with
+  DEVICE_DISCONNECTED (0x000c) when it goes. A connect that fails is a
+  CONNECT_FAILED (0x000d), unless it was called off over LE. The MITM user
   flows run through mgmt: USER_CONFIRM_REQUEST / USER_PASSKEY_REQUEST /
   PASSKEY_NOTIFY events and USER_CONFIRM_REPLY / NEG_REPLY,
   USER_PASSKEY_REPLY / NEG_REPLY commands; ADD/REMOVE_REMOTE_OOB_DATA

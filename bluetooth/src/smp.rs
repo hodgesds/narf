@@ -778,13 +778,18 @@ fn own_distribution_pdus(
             payload: identity.address.to_vec(),
         });
     }
-    if dist_send & DIST_SIGN != 0 {
+    if let Some(csrk) = handed_out_csrk(csrk, dist_send) {
         out.push(Pdu {
             code: SMP_SIGNING_INFORMATION,
             payload: csrk.to_vec(),
         });
     }
     out
+}
+
+/// The CSRK this side hands out with the `dist_send` set, if it does.
+fn handed_out_csrk(csrk: &[u8; 16], dist_send: u8) -> Option<[u8; 16]> {
+    (dist_send & DIST_SIGN != 0).then_some(*csrk)
 }
 
 /// Consume one peer Phase 3 PDU in §3.6.1 order. Returns true
@@ -1197,6 +1202,11 @@ impl<C: SmpCrypto> Initiator<C> {
             // next move, not speak out of turn.
             _ => Err(PairingError::Protocol),
         }
+    }
+
+    /// The CSRK this side hands out in the pairing, if it does.
+    pub fn own_csrk(&self) -> Option<[u8; 16]> {
+        handed_out_csrk(&self.dist_csrk, self.dist_send)
     }
 
     /// Start Phase 3 after the pump reports the link encrypted.
@@ -1940,6 +1950,11 @@ impl<C: SmpCrypto> Responder<C> {
             // nonconformant.
             _ => Err(PairingError::Protocol),
         }
+    }
+
+    /// The CSRK this side hands out in the pairing, if it does.
+    pub fn own_csrk(&self) -> Option<[u8; 16]> {
+        handed_out_csrk(&self.dist_csrk, self.dist_send)
     }
 
     /// Start Phase 3 after the pump reports the link encrypted.

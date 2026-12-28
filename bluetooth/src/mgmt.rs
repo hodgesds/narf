@@ -130,6 +130,9 @@ const EV_CLASS_OF_DEV_CHANGED: u16 = 0x0007;
 const EV_LOCAL_NAME_CHANGED: u16 = 0x0008;
 const EV_NEW_LINK_KEY: u16 = 0x0009;
 const EV_NEW_LONG_TERM_KEY: u16 = 0x000a;
+const EV_DEVICE_CONNECTED: u16 = 0x000b;
+const EV_DEVICE_DISCONNECTED: u16 = 0x000c;
+const EV_CONNECT_FAILED: u16 = 0x000d;
 const EV_PIN_CODE_REQUEST: u16 = 0x000e;
 const EV_USER_CONFIRM_REQUEST: u16 = 0x000f;
 const EV_USER_PASSKEY_REQUEST: u16 = 0x0010;
@@ -139,6 +142,7 @@ const EV_DISCOVERING: u16 = 0x0013;
 const EV_DEVICE_UNPAIRED: u16 = 0x0016;
 const EV_PASSKEY_NOTIFY: u16 = 0x0017;
 const EV_NEW_IRK: u16 = 0x0018;
+const EV_NEW_CSRK: u16 = 0x0019;
 const EV_DEVICE_ADDED: u16 = 0x001a;
 const EV_DEVICE_REMOVED: u16 = 0x001b;
 const EV_ADVERTISING_ADDED: u16 = 0x0023;
@@ -3819,6 +3823,104 @@ pub(crate) fn new_irk(index: usize, bond: &crate::bond_store::Bond) {
     narf_filesystem::bluetooth::publish_mgmt_event(&frame(EV_NEW_IRK, index as u16, &data));
 }
 
+/// NEW_CSRK events (0x0019, Linux `mgmt_new_csrk`) for the signing keys of
+/// a pairing that bonded, the peer's and `own`: `store_hint (1)` + address
+/// and type + key type (1) + the key (16). The hint is off for a private
+/// address, under which nothing is to be kept.
+pub(crate) fn new_csrks(index: usize, bond: &crate::bond_store::Bond, own: Option<[u8; 16]>) {
+    const REMOTE: u8 = 0x01;
+    const AUTHENTICATED: u8 = 0x02;
+    let from_mitm = if bond.authenticated { AUTHENTICATED } else { 0 };
+    for (key, owner) in [(bond.peer_csrk, REMOTE), (own, 0)] {
+        let Some(key) = key else {
+            continue;
+        };
+        let mut data = Vec::with_capacity(25);
+        data.push(u8::from(identity::is_identity(&bond.peer_addr)));
+        data.extend_from_slice(&le_addr_info(&bond.peer_addr));
+        data.push(owner | from_mitm);
+        data.extend_from_slice(&key);
+        narf_filesystem::bluetooth::publish_mgmt_event(&frame(EV_NEW_CSRK, index as u16, &data));
+    }
+}
+
+/// The address and type by which events name the peer of a link.
+fn link_addr_info(le: bool, peer: &[u8; 7]) -> [u8; 7] {
+    if le {
+        return le_addr_info(peer);
+    }
+    let mut info = [ADDR_BREDR; 7];
+    info[..6].copy_from_slice(&peer[1..]);
+    info
+}
+
+/// DEVICE_CONNECTED event (0x000b, Linux `mgmt_device_connected`): address
+/// and type + flags (4, LE; 0x08 when this side connected) + `eir_len (2,
+/// LE)` + what is known of the peer: what it advertised over LE, or its name
+/// and class.
+pub(crate) fn device_connected(
+    index: usize,
+    le: bool,
+    peer: &[u8; 7],
+    initiated: bool,
+    eir: &[u8],
+) {
+    const INITIATED_CONN: u32 = 0x08;
+    let flags = if initiated { INITIATED_CONN } else { 0 };
+    let mut data = Vec::with_capacity(13 + eir.len());
+    data.extend_from_slice(&link_addr_info(le, peer));
+    data.extend_from_slice(&flags.to_le_bytes());
+    data.extend_from_slice(&(eir.len() as u16).to_le_bytes());
+    data.extend_from_slice(eir);
+    narf_filesystem::bluetooth::publish_mgmt_event(&frame(
+        EV_DEVICE_CONNECTED,
+        index as u16,
+        &data,
+    ));
+}
+
+/// CONNECT_FAILED event (0x000d, Linux `mgmt_connect_failed`): address and
+/// type + the mgmt status for the HCI one.
+pub(crate) fn connect_failed(index: usize, le: bool, peer: &[u8; 7], hci_status: u8) {
+    let mut data = link_addr_info(le, peer).to_vec();
+    data.push(crate::classic_security::mgmt_status_for(hci_status));
+    narf_filesystem::bluetooth::publish_mgmt_event(&frame(EV_CONNECT_FAILED, index as u16, &data));
+}
+
+/// DEVICE_DISCONNECTED event (0x000c, Linux `mgmt_device_disconnected`):
+/// address and type + reason, from the HCI one (Linux
+/// `hci_to_mgmt_reason`), or that the peer had lost the key.
+pub(crate) fn device_disconnected(
+    index: usize,
+    le: bool,
+    peer: &[u8; 7],
+    reason: u8,
+    auth_failure: bool,
+) {
+    let reason = match reason {
+        _ if auth_failure => 0x04,
+        0x08 => 0x01,
+        0x16 => 0x02,
+        0x13..=0x15 => 0x03,
+        _ => 0x00,
+    };
+    let mut data = link_addr_info(le, peer).to_vec();
+    data.push(reason);
+    narf_filesystem::bluetooth::publish_mgmt_event(&frame(
+        EV_DEVICE_DISCONNECTED,
+        index as u16,
+        &data,
+    ));
+}
+
+/// AUTH_FAILED event (0x0011) for an LE peer: a pairing with it has failed
+/// (Linux `smp_failure`).
+pub(crate) fn auth_failed(index: usize, peer: &[u8; 7]) {
+    let mut data = le_addr_info(peer).to_vec();
+    data.push(STATUS_AUTH_FAILED);
+    narf_filesystem::bluetooth::publish_mgmt_event(&frame(EV_AUTH_FAILED, index as u16, &data));
+}
+
 /// USER_CONFIRM_REQUEST event (0x000f): `addr (6) + type (1) +
 /// confirm_hint (1) + value (4, LE)`. Raised when an SMP
 /// session parks for its user, answered via USER_CONFIRM_REPLY or
@@ -4310,6 +4412,9 @@ const EVENTS: &[u16] = &[
     EV_LOCAL_NAME_CHANGED,
     EV_NEW_LINK_KEY,
     EV_NEW_LONG_TERM_KEY,
+    EV_DEVICE_CONNECTED,
+    EV_DEVICE_DISCONNECTED,
+    EV_CONNECT_FAILED,
     EV_PIN_CODE_REQUEST,
     EV_USER_CONFIRM_REQUEST,
     EV_USER_PASSKEY_REQUEST,
@@ -4319,6 +4424,7 @@ const EVENTS: &[u16] = &[
     EV_DEVICE_UNPAIRED,
     EV_PASSKEY_NOTIFY,
     EV_NEW_IRK,
+    EV_NEW_CSRK,
     EV_DEVICE_ADDED,
     EV_DEVICE_REMOVED,
     EV_ADVERTISING_ADDED,
@@ -7834,6 +7940,72 @@ mod tests {
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_load_keys);
 
+    /// An LE link comes and goes with an event each, under its peer's
+    /// identity address, and so does a connect that fails, unless it was
+    /// called off.
+    fn smoke_mgmt_le_link_events() -> TestResult {
+        let (lt, index) = setup_controller(controller::ControllerInfo::default());
+        let previous = narf_filesystem::bluetooth::install_mgmt_event_sink(capture_sink);
+        // The sample of Vol 3 Part H Appendix D.7.
+        let key = [
+            0x9B, 0x7D, 0x39, 0x0A, 0xA6, 0x10, 0x10, 0x34, 0x05, 0xAD, 0xC8, 0x57, 0xA3, 0x34,
+            0x02, 0xEC,
+        ];
+        let known = [0, 0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5];
+        let _ = identity::add(
+            index,
+            Irk {
+                identity: known,
+                key,
+                rpa: [0; 6],
+            },
+        );
+        let mut private = le_conn_complete_event(0x0040, [0xAA, 0xFB, 0x0D, 0x94, 0x81, 0x70]);
+        private.params[5] = 0x01;
+        lt.enqueue_event(private);
+        let _ = crate::pump::pump_once(index as usize);
+        let mut body = le_addr_info(&known).to_vec();
+        let came = {
+            let mut body = body.clone();
+            body.extend_from_slice(&[0; 6]);
+            captured(EV_DEVICE_CONNECTED, index, &body)
+        };
+        lt.enqueue_event(disconnection_complete_event(0x0040));
+        let _ = crate::pump::pump_once(index as usize);
+        body.push(0x03);
+        let went = captured(EV_DEVICE_DISCONNECTED, index, &body);
+        // Unknown Connection Identifier follows a cancel; Connection Failed
+        // to be Established is a failure.
+        let failed = [0x02, 0x3E].map(|status| {
+            CAPTURED.lock().clear();
+            let mut addr = [0u8; 6];
+            addr.copy_from_slice(&known[1..]);
+            let calls = crate::pump::central_connect(
+                index as usize,
+                crate::gap::PeerAddressType::Public,
+                addr,
+            );
+            let mut event = le_conn_complete_event(0, [0; 6]);
+            event.params[1] = status;
+            feed(&lt, index, event);
+            let mut body = le_addr_info(&known).to_vec();
+            body.push(STATUS_CONNECT_FAILED_TEST);
+            calls.is_ok() && captured(EV_CONNECT_FAILED, index, &body)
+        });
+        if let Some(prev) = previous {
+            narf_filesystem::bluetooth::install_mgmt_event_sink(prev);
+        }
+        cleanup_mgmt();
+        if !came || !went {
+            return TestResult::Fail("an LE link was not reported under its peer's identity");
+        }
+        if failed != [false, true] {
+            return TestResult::Fail("a connect that failed, and only that, is to be reported");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_le_link_events);
+
     /// SET_BLOCKED_KEYS takes a list whose length matches its count, in
     /// place of the one before. A blocked key is neither loaded nor used.
     fn smoke_mgmt_set_blocked_keys() -> TestResult {
@@ -8443,6 +8615,51 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_bredr_pair_device_connected);
+
+    /// A BR/EDR link comes and goes with an event each: with the class the
+    /// peer gave, and with the reason, which is the lost key if the peer had
+    /// lost it. A link that does not come about is reported as failed.
+    fn smoke_mgmt_bredr_link_events() -> TestResult {
+        let (lt, index, previous, ok) = bredr_fixture(true, true);
+        let bd = [0x81, 0x82, 0x83, 0x84, 0x85, 0x86];
+        let request = bd_then(&bd, &[0x0C, 0x02, 0x5A, 0x01]);
+        feed(
+            &lt,
+            index,
+            bredr_event(EventCode::ConnectionRequest, &request),
+        );
+        feed(&lt, index, bredr_conn_complete(0, 0x0021, &bd));
+        // Address type, flags, the length and the Class of Device record.
+        let known = [0x00, 0, 0, 0, 0, 5, 0, 4, 0x0D, 0x0C, 0x02, 0x5A];
+        let came = captured(EV_DEVICE_CONNECTED, index, &bd_then(&bd, &known));
+        feed(&lt, index, disconnection_complete_event(0x0021));
+        let went = captured(EV_DEVICE_DISCONNECTED, index, &bd_then(&bd, &[0x00, 0x03]));
+
+        feed(&lt, index, bredr_conn_complete(0, 0x0022, &bd));
+        feed(
+            &lt,
+            index,
+            bredr_event(EventCode::AuthenticationComplete, &[0x06, 0x22, 0x00]),
+        );
+        feed(&lt, index, disconnection_complete_event(0x0022));
+        let lost = captured(EV_DEVICE_DISCONNECTED, index, &bd_then(&bd, &[0x00, 0x04]));
+
+        feed(&lt, index, bredr_conn_complete(0x04, 0, &bd));
+        let body = bd_then(&bd, &[0x00, STATUS_CONNECT_FAILED_TEST]);
+        let failed = captured(EV_CONNECT_FAILED, index, &body);
+        bredr_teardown(previous);
+        if !ok {
+            return TestResult::Fail("fixture power-on / CONNECTABLE / BONDABLE failed");
+        }
+        if !came || !went {
+            return TestResult::Fail("a BR/EDR link was not reported with its peer's class");
+        }
+        if !lost || !failed {
+            return TestResult::Fail("the end of a BR/EDR link has the wrong reason");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_bredr_link_events);
 
     /// PAIR_DEVICE for a BR/EDR peer with no link pages it; a failed
     /// page completes CONNECT_FAILED. A second PAIR_DEVICE that is
