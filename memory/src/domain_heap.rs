@@ -69,6 +69,20 @@
 //! ordinary kernel memory. Coarse, and deliberately so: modules allocate
 //! rarely, and the property being bought is isolation, not throughput.
 //!
+//! A second out-of-band bitmap marks each live allocation's first block.
+//! That makes an invalid free detectable rather than corrupting: a
+//! double free, an interior or misaligned pointer, and a layout whose
+//! size does not exactly match the allocation (smaller, or reaching
+//! into a neighbour or into free blocks) are all refused, counted as
+//! [`AllocRefusal::InvalidFree`], and leak the blocks instead of
+//! clearing another allocation's bits. The start bit is cleared under
+//! the pool lock before the blocks are released, so two concurrent
+//! frees of one allocation cannot both validate. This is defence in
+//! depth behind `free`'s contract, not a licence to break it: a forged
+//! pointer that exactly names a live allocation is indistinguishable
+//! from its owner's free, by design — ownership is derived from the
+//! address, so a buffer may be freed outside its allocating scope.
+//!
 //! # Without a protection backend
 //!
 //! x86_64 without PKS (AMD, and most Intel client parts) and aarch64 without
@@ -138,27 +152,108 @@ const CLAIM_WAIT_CHECKS: usize = 4096;
 const CLAIM_WAIT_SPINS: usize = 1024;
 const NUM_DOMAINS: usize = 16;
 
-/// Bitmap and claim-owner bytes of one domain: block bits, mapped
-/// bits, claiming bits, then one owner CPU per page.
-const BITMAP_BYTES: usize = (WORDS + 2 * PAGE_WORDS) * 8 + PAGES * 2;
+/// Bitmap and claim-owner bytes of one domain: block bits, allocation
+/// start bits, mapped bits, claiming bits, then one owner CPU per
+/// page. The start bitmap costs one bit per block (128 KiB per domain
+/// that allocates) and buys exact invalid-free detection; see the
+/// module docs.
+const BITMAP_BYTES: usize = (2 * WORDS + 2 * PAGE_WORDS) * 8 + PAGES * 2;
+/// Word offset of each bitmap inside the pool allocation, in layout
+/// order. The claim-owner array follows the bitmaps.
+const USED_WORDS: usize = 0;
+const STARTS_WORDS: usize = WORDS;
+const MAPPED_WORDS: usize = 2 * WORDS;
+const CLAIMING_WORDS: usize = 2 * WORDS + PAGE_WORDS;
+const OWNERS_BYTES: usize = (2 * WORDS + 2 * PAGE_WORDS) * 8;
 /// `claim_owner` value for a page nobody has claimed.
 const NO_CLAIM_OWNER: u16 = u16::MAX;
 
+const _: () = assert!(OWNERS_BYTES + PAGES * 2 == BITMAP_BYTES);
+const _: () = assert!(BLOCKS == WORDS * 64 && PAGES == PAGE_WORDS * 64);
+
+/// One domain's out-of-band allocator metadata.
+///
+/// Stored as the integer base of its `valloc` allocation, never as
+/// slices: a stored `&'static mut` would claim exclusive access for
+/// the allocation's whole life, which only the pool lock actually
+/// provides. Every access reconstructs the slices from the integer
+/// through [`DomainPool::parts`], which
+/// re-validates the base (non-null, aligned, offsets checked) and fails
+/// closed — the caller refuses or leaks — if it does not check out.
+///
+/// Invariant: `base` is a live `valloc(BITMAP_BYTES)` allocation,
+/// initialised by [`ensure_pool`] before publication, never freed
+/// while published, and only ever accessed under the `POOLS` lock.
 struct DomainPool {
+    base: usize,
+}
+
+/// The pool's bitmaps, reconstructed for one lock hold.
+struct PoolParts<'a> {
     /// One bit per 64-byte block; 1 = in use.
-    used: &'static mut [u64],
+    used: &'a mut [u64],
+    /// One bit per block; 1 = first block of a live allocation.
+    /// Set after the window has grown, just before the pointer is
+    /// handed out; cleared under the lock at the start of a
+    /// validated free, before the blocks themselves are released.
+    starts: &'a mut [u64],
     /// One bit per page; 1 = mapped and protected. Published only
     /// after the mapping exists, under the pool lock.
-    mapped_pages: &'static mut [u64],
+    mapped_pages: &'a mut [u64],
     /// One bit per page; 1 = claimed by a growth that is mapping it
     /// outside the pool lock. Disjoint from `mapped_pages`: publish
     /// sets the mapped bit and clears the claim in one lock hold.
-    claiming_pages: &'static mut [u64],
+    claiming_pages: &'a mut [u64],
     /// CPU that claimed each page, or [`NO_CLAIM_OWNER`]. Lets a
     /// waiter tell "another CPU is mapping this" (wait, bounded)
     /// from "this CPU already claimed it and re-entered" (refuse at
     /// once — waiting would deadlock against itself).
-    claim_owner: &'static mut [u16],
+    claim_owner: &'a mut [u16],
+}
+
+impl DomainPool {
+    /// The guarded reconstruction: checked offsets from the integer
+    /// base, alignment re-validated, `None` (fail closed) on any
+    /// mismatch. The one place pool slices are minted.
+    fn checked_base(&self) -> Option<usize> {
+        if self.base == 0 || self.base % 8 != 0 {
+            return None;
+        }
+        // The whole allocation must be addressable without wrapping.
+        self.base.checked_add(BITMAP_BYTES)?;
+        Some(self.base)
+    }
+
+    fn parts(&mut self) -> Option<PoolParts<'_>> {
+        let base = self.checked_base()?;
+        let word = |off: usize| base.checked_add(off * 8).map(|a| a as *mut u64);
+        let owners = base.checked_add(OWNERS_BYTES)? as *mut u16;
+        // SAFETY: `base` satisfies the pool invariant (a live,
+        // initialised `valloc(BITMAP_BYTES)` allocation, accessed
+        // only under the `POOLS` lock, which the `&mut self` borrow
+        // of the locked slot witnesses for this hold); the offsets
+        // are the layout constants the allocation was initialised
+        // with, each bitmap inside `BITMAP_BYTES`, 8-byte aligned
+        // for the `u64` bitmaps and 2-byte for the owners, and the
+        // five regions are disjoint by construction.
+        unsafe {
+            Some(PoolParts {
+                used: core::slice::from_raw_parts_mut(word(USED_WORDS)?, WORDS),
+                starts: core::slice::from_raw_parts_mut(word(STARTS_WORDS)?, WORDS),
+                mapped_pages: core::slice::from_raw_parts_mut(word(MAPPED_WORDS)?, PAGE_WORDS),
+                claiming_pages: core::slice::from_raw_parts_mut(word(CLAIMING_WORDS)?, PAGE_WORDS),
+                claim_owner: core::slice::from_raw_parts_mut(owners, PAGES),
+            })
+        }
+    }
+}
+
+/// Whether `domain` names a window at all. `DomainId::new` is an
+/// unchecked constructor, so every entry point validates before
+/// indexing `POOLS` or deriving a key from the raw value.
+#[inline]
+const fn valid_domain(domain: u8) -> bool {
+    (domain as usize) < NUM_DOMAINS
 }
 
 /// Give `domain` its bitmaps if it has none. They are allocated without the
@@ -166,42 +261,43 @@ struct DomainPool {
 /// from `valloc` and not the kernel heap, whose slab may belong to the domain
 /// that is running (`slab::domain`), and because it needs no contiguous frames.
 fn ensure_pool(domain: u8) -> bool {
+    if !valid_domain(domain) {
+        return false;
+    }
     if POOLS.lock()[domain as usize].is_some() {
         return true;
     }
     let Some(memory) = crate::vmalloc::valloc(BITMAP_BYTES) else {
         return false;
     };
-    let words = memory.cast::<u64>().as_ptr();
-    // SAFETY: `memory` is a page-aligned allocation of `BITMAP_BYTES`, ours
-    // alone, and it is initialised before the slices are made: bitmaps
-    // zeroed, claim owners set to `NO_CLAIM_OWNER`. The owner array
-    // follows the bitmaps at an 8-byte boundary, so its `u16`
-    // alignment is met.
-    let (used, mapped_pages, claiming_pages, claim_owner) = unsafe {
-        core::ptr::write_bytes(words, 0, WORDS + 2 * PAGE_WORDS);
-        let owners = words.add(WORDS + 2 * PAGE_WORDS).cast::<u16>();
-        core::ptr::write_bytes(owners, 0xFF, PAGES);
-        let (used, rest) =
-            core::slice::from_raw_parts_mut(words, WORDS + 2 * PAGE_WORDS).split_at_mut(WORDS);
-        let (mapped_pages, claiming_pages) = rest.split_at_mut(PAGE_WORDS);
-        let claim_owner = core::slice::from_raw_parts_mut(owners, PAGES);
-        (used, mapped_pages, claiming_pages, claim_owner)
-    };
+    let base = memory.as_ptr() as usize;
+    if base % 8 != 0 || base.checked_add(BITMAP_BYTES).is_none() {
+        // Not a base the guarded reconstruction would accept; leak
+        // rather than publish or free through a suspect pointer.
+        return false;
+    }
+    // SAFETY: `memory` is a page-aligned allocation of
+    // `BITMAP_BYTES`, ours alone and not yet published. It is
+    // initialised before publication: bitmaps zeroed, claim owners
+    // set to `NO_CLAIM_OWNER` (all-ones). The owner array follows
+    // the bitmaps at an 8-byte boundary, so its `u16` alignment is
+    // met. No slice is minted here; `parts` reconstructs them from
+    // the integer base under the pool lock.
+    unsafe {
+        core::ptr::write_bytes(base as *mut u8, 0, BITMAP_BYTES);
+        core::ptr::write_bytes((base + OWNERS_BYTES) as *mut u16, 0xFF, PAGES);
+    }
     {
         let mut g = POOLS.lock();
         let slot = &mut g[domain as usize];
         if slot.is_none() {
-            *slot = Some(DomainPool {
-                used,
-                mapped_pages,
-                claiming_pages,
-                claim_owner,
-            });
+            *slot = Some(DomainPool { base });
             return true;
         }
     }
-    // SAFETY: from `valloc` above with this size; the slices were not kept.
+    // Lost the first-allocation race: our allocation was never
+    // published, so nothing references it.
+    // SAFETY: from `valloc` above with this size; never published.
     unsafe { crate::vmalloc::vfree(memory, BITMAP_BYTES) };
     true
 }
@@ -250,11 +346,20 @@ pub enum AllocRefusal {
     /// no `narf_kmalloc` allocation lives there any more and freeing a
     /// foreign pointer into any allocator is corruption.
     ForeignPointer,
+    /// A domain value with no window (`DomainId::new` is unchecked,
+    /// so a raw value past the sixteen hardware domains can reach
+    /// here). Refused before it can index a pool or derive a key.
+    InvalidDomain,
+    /// A free naming this heap's window but no live allocation
+    /// exactly: double free, interior or misaligned pointer, or a
+    /// layout size that does not match the allocation. The blocks
+    /// leak; no bitmap bit is cleared.
+    InvalidFree,
 }
 
 impl AllocRefusal {
     /// Every refusal, for censuses and first-occurrence logging.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::InvalidLayout,
         Self::FrameContext,
         Self::UntaggableDomain,
@@ -262,6 +367,8 @@ impl AllocRefusal {
         Self::WindowFull,
         Self::MapFailed,
         Self::ForeignPointer,
+        Self::InvalidDomain,
+        Self::InvalidFree,
     ];
 
     /// Stable kebab-case name for logs and diagnostics. Renaming one
@@ -276,6 +383,8 @@ impl AllocRefusal {
             Self::WindowFull => "window-full",
             Self::MapFailed => "map-failed",
             Self::ForeignPointer => "foreign-pointer",
+            Self::InvalidDomain => "invalid-domain",
+            Self::InvalidFree => "invalid-free",
         }
     }
 
@@ -288,6 +397,8 @@ impl AllocRefusal {
             Self::WindowFull => 4,
             Self::MapFailed => 5,
             Self::ForeignPointer => 6,
+            Self::InvalidDomain => 7,
+            Self::InvalidFree => 8,
         }
     }
 }
@@ -311,10 +422,26 @@ pub fn refusal_count(reason: AllocRefusal) -> u64 {
 static POOLS: IrqSafeSpinLock<[Option<DomainPool>; NUM_DOMAINS]> =
     IrqSafeSpinLock::new([const { None }; NUM_DOMAINS]);
 
-/// Base VA of `domain`'s window, untagged.
+/// End of the region (one past the last window). A constant, so the
+/// range checks below cannot overflow at runtime.
+const HEAP_END: u64 = HEAP_BASE + (NUM_DOMAINS as u64) * DOMAIN_STRIDE;
+const _: () =
+    assert!(HEAP_END > HEAP_BASE && HEAP_END - HEAP_BASE == (NUM_DOMAINS as u64) * DOMAIN_STRIDE);
+
+/// Base VA of `domain`'s window, untagged. Callers validate
+/// `valid_domain(domain)` first; the checked form is for entry
+/// points that have not.
 #[inline]
 const fn window_base(domain: u8) -> u64 {
     HEAP_BASE + (domain as u64) * DOMAIN_STRIDE
+}
+
+#[inline]
+fn window_base_checked(domain: u8) -> Option<u64> {
+    if !valid_domain(domain) {
+        return None;
+    }
+    HEAP_BASE.checked_add((domain as u64).checked_mul(DOMAIN_STRIDE)?)
 }
 
 /// Whether `ptr` points inside this region. Tag-insensitive: callers hold the
@@ -323,7 +450,7 @@ const fn window_base(domain: u8) -> u64 {
 #[must_use]
 pub fn owns(ptr: *const u8) -> bool {
     let a = canonical(ptr as u64);
-    (HEAP_BASE..HEAP_BASE + (NUM_DOMAINS as u64) * DOMAIN_STRIDE).contains(&a)
+    (HEAP_BASE..HEAP_END).contains(&a)
 }
 
 /// An address with any MTE tag removed, so range checks and offsets do not
@@ -356,28 +483,68 @@ pub fn owner(ptr: *const u8) -> Option<DomainId> {
 /// protection. Windows grow a page at a time, where an allocation
 /// lands; capacity is not footprint.
 ///
-/// # Safety
-/// Caller has claimed the page in `claiming_pages` (so no other
-/// growth maps it) and established it is unmapped. No pool lock is
-/// held: mapping allocates frames and page tables and may wait on
-/// other CPUs, none of which may happen under that lock.
-unsafe fn map_page(domain: u8, protection: Protection, page: usize) -> bool {
+/// Safe, because the claim contract is checked rather than trusted:
+/// the page must be claimed in `claiming_pages` and not yet mapped,
+/// verified under the pool lock before mapping. The claim bit stays
+/// set for the whole map (only the claimer's publish clears it), so
+/// no second growth can map the page meanwhile, and the blocks
+/// covering it stay claimed by their owners, so no release can be
+/// unmapping it. The pool lock is dropped before mapping: mapping
+/// allocates frames and page tables and may wait on other CPUs,
+/// none of which may happen under that lock.
+fn map_page(domain: u8, protection: Protection, page: usize) -> bool {
+    if page >= PAGES || !protection_valid(protection) {
+        return false;
+    }
+    let Some(base) = window_base_checked(domain).and_then(|b| {
+        (page as u64)
+            .checked_mul(PAGE)
+            .and_then(|o| b.checked_add(o))
+    }) else {
+        return false;
+    };
+    {
+        let mut g = POOLS.lock();
+        let Some(pool) = &mut g[domain as usize] else {
+            return false;
+        };
+        let Some(parts) = pool.parts() else {
+            return false;
+        };
+        if !bit(parts.claiming_pages, page) || bit(parts.mapped_pages, page) {
+            return false;
+        }
+    }
     let Ok(frame) = crate::frame::alloc_frame() else {
         return false;
     };
-    // SAFETY: forwarded; the fresh frame is exclusively ours.
-    if unsafe {
-        map_domain_page(
-            window_base(domain) + (page as u64) * PAGE,
-            protection,
-            frame,
-        )
-    } {
+    // SAFETY: the claim check above established this page is
+    // claimed by the calling growth and unmapped, inside the
+    // reserved heap slot; the fresh frame is exclusively ours.
+    if unsafe { map_domain_page(base, protection, frame) } {
         true
     } else {
         crate::frame::free_frame(frame);
         false
     }
+}
+
+/// Whether a protection value can be applied at all: a key/tag is a
+/// 4-bit hardware field on both backends, and a wider value would
+/// truncate into another domain's key or corrupt address bits.
+#[inline]
+const fn protection_valid(protection: Protection) -> bool {
+    match protection {
+        Protection::Key(key) => (key as usize) < NUM_DOMAINS,
+        Protection::None => true,
+    }
+}
+
+/// Whether `base` can name a page to map: page-aligned, canonical
+/// (untagged — a tagged base would map the wrong VA), non-null.
+#[inline]
+fn mappable_base(base: u64) -> bool {
+    base != 0 && base % PAGE == 0 && canonical(base) == base && base.checked_add(PAGE).is_some()
 }
 
 /// Map `frame` at `base` (an unmapped page inside a reserved kernel
@@ -393,7 +560,10 @@ unsafe fn map_page(domain: u8, protection: Protection, page: usize) -> bool {
 /// `base` must name an unmapped page inside a slot reserved at boot
 /// (`bpf_text::reserve_kernel_slots`), and `frame` must be exclusively
 /// the caller's. On `false` nothing is mapped and the caller still
-/// owns `frame`.
+/// owns `frame`. Alignment, canonical form and key range are
+/// validated here and refuse with `false`; which slot `base` names
+/// and whether it is unmapped remain the caller's contract, because
+/// the slab window shares this mechanism.
 #[cfg(target_arch = "aarch64")]
 pub(crate) unsafe fn map_domain_page(
     base: u64,
@@ -401,6 +571,9 @@ pub(crate) unsafe fn map_domain_page(
     frame: crate::frame::PhysFrame,
 ) -> bool {
     use crate::aarch64::paging::PtFlags;
+    if !mappable_base(base) || !protection_valid(protection) {
+        return false;
+    }
     let Some(root) = crate::bpf_text::kernel_root_for_mapping() else {
         return false;
     };
@@ -434,8 +607,18 @@ pub(crate) unsafe fn map_domain_page(
     let tagged = mte::with_tag(base, key);
     let mut off = 0u64;
     while off < PAGE {
-        // SAFETY: inside the page just mapped RW at EL1.
-        unsafe { mte::stg((tagged + off) as *mut u8) };
+        // `mappable_base` checked `base + PAGE` cannot wrap, and a
+        // page-aligned base plus a sub-page offset cannot carry
+        // into the tag; on the unreachable failure the page is
+        // already mapped, so ownership must stay with the mapping
+        // (returning `false` would have the caller free a mapped
+        // frame).
+        let Some(addr) = tagged.checked_add(off) else {
+            return true;
+        };
+        // SAFETY: inside the page just mapped RW at EL1; `off`
+        // steps by one 16-byte granule and stays below `PAGE`.
+        unsafe { mte::stg(addr as *mut u8) };
         off += 16;
     }
     true
@@ -454,6 +637,9 @@ pub(crate) unsafe fn map_domain_page(
     frame: crate::frame::PhysFrame,
 ) -> bool {
     use crate::x86_64::paging::PtFlags;
+    if !mappable_base(base) || !protection_valid(protection) {
+        return false;
+    }
     let Some(root) = crate::bpf_text::kernel_root_for_mapping() else {
         return false;
     };
@@ -487,28 +673,44 @@ pub(crate) unsafe fn map_domain_page(
     false
 }
 
+/// Bitmap helpers are total: out-of-range indices read as clear,
+/// writes clamp to the bitmap, and degenerate runs find nothing.
+/// Callers validate their ranges at the entry points; these guards
+/// are what keep a corrupt or forged range from panicking — or,
+/// worse, wrapping — inside the pool lock.
 #[inline]
 fn bit(w: &[u64], i: usize) -> bool {
-    w[i / 64] & (1 << (i % 64)) != 0
+    match w.get(i / 64) {
+        Some(word) => word & (1 << (i % 64)) != 0,
+        None => false,
+    }
+}
+
+/// Bits addressable in `w`, saturating rather than wrapping.
+#[inline]
+fn bitmap_bits(w: &[u64]) -> usize {
+    w.len().saturating_mul(64)
 }
 
 /// The first index in `from..to` whose bit equals `value`.
 fn next_bit(w: &[u64], value: bool, from: usize, to: usize) -> Option<usize> {
+    let to = to.min(bitmap_bits(w));
     let mut i = from;
     while i < to {
         let word = if value { w[i / 64] } else { !w[i / 64] };
         let rest = word >> (i % 64);
         if rest != 0 {
-            let found = i + rest.trailing_zeros() as usize;
+            let found = i.checked_add(rest.trailing_zeros() as usize)?;
             return (found < to).then_some(found);
         }
-        i = (i / 64 + 1) * 64;
+        i = (i / 64).checked_add(1)?.checked_mul(64)?;
     }
     None
 }
 
-/// Set (or clear) the bits `from..to`.
+/// Set (or clear) the bits `from..to`, clamped to the bitmap.
 fn write_bits(w: &mut [u64], value: bool, from: usize, to: usize) {
+    let to = to.min(bitmap_bits(w));
     let mut i = from;
     while i < to {
         let n = (64 - i % 64).min(to - i);
@@ -524,15 +726,27 @@ fn write_bits(w: &mut [u64], value: bool, from: usize, to: usize) {
 
 /// The first run of `need` clear bits that starts at a multiple of `step`.
 fn find_run(used: &[u64], need: usize, step: usize) -> Option<usize> {
-    let blocks = used.len() * 64;
+    if need == 0 || step == 0 {
+        return None;
+    }
+    let blocks = bitmap_bits(used);
     let mut start = 0usize;
     loop {
-        start = next_bit(used, false, start, blocks)?.next_multiple_of(step);
-        if start + need > blocks {
+        let clear = next_bit(used, false, start, blocks)?;
+        // Round up to the alignment step, checked: a step past the
+        // end of the window is `WindowFull`, not a wrap or panic.
+        let rem = clear % step;
+        start = if rem == 0 {
+            clear
+        } else {
+            clear.checked_add(step - rem)?
+        };
+        let end = start.checked_add(need)?;
+        if end > blocks {
             return None;
         }
-        match next_bit(used, true, start, start + need) {
-            Some(taken) => start = taken + 1,
+        match next_bit(used, true, start, end) {
+            Some(taken) => start = taken.checked_add(1)?,
             None => return Some(start),
         }
     }
@@ -552,6 +766,16 @@ fn claim_batch(
     cpu: u16,
     out: &mut [usize],
 ) -> (usize, Option<u16>) {
+    if cpu == NO_CLAIM_OWNER {
+        // A claim recorded under the sentinel would be
+        // indistinguishable from no claim; refuse to make one.
+        return (0, None);
+    }
+    // Clamp to what every array can actually describe.
+    let limit = bitmap_bits(mapped_pages)
+        .min(bitmap_bits(claiming_pages))
+        .min(claim_owner.len());
+    let pages = pages.start.min(limit)..pages.end.min(limit);
     let mut claimed = 0;
     let mut pending = None;
     for page in pages {
@@ -593,11 +817,17 @@ fn publish_batch(
     mapped: &[usize],
 ) {
     for &page in mapped {
-        write_bits(mapped_pages, true, page, page + 1);
+        if let Some(end) = page.checked_add(1) {
+            write_bits(mapped_pages, true, page, end);
+        }
     }
     for &page in batch {
-        write_bits(claiming_pages, false, page, page + 1);
-        claim_owner[page] = NO_CLAIM_OWNER;
+        if let Some(end) = page.checked_add(1) {
+            write_bits(claiming_pages, false, page, end);
+        }
+        if let Some(owner) = claim_owner.get_mut(page) {
+            *owner = NO_CLAIM_OWNER;
+        }
     }
 }
 
@@ -634,22 +864,32 @@ fn publish_batch(
 /// `vmalloc::valloc_large` does: draining the reserve would fail the kernel's
 /// own next allocation.
 fn grow(domain: u8, protection: Protection, pages: core::ops::Range<usize>) -> bool {
+    if !valid_domain(domain)
+        || !protection_valid(protection)
+        || pages.start > pages.end
+        || pages.end > PAGES
+    {
+        return false;
+    }
     let missing = {
-        let g = POOLS.lock();
-        let Some(pool) = &g[domain as usize] else {
+        let mut g = POOLS.lock();
+        let Some(pool) = &mut g[domain as usize] else {
+            return false;
+        };
+        let Some(parts) = pool.parts() else {
             return false;
         };
         pages
             .clone()
-            .filter(|&page| !bit(pool.mapped_pages, page))
+            .filter(|&page| !bit(parts.mapped_pages, page))
             .count()
     };
     if missing == 0 {
         return true;
     }
     let large = pages.len() >= LARGE_PAGES;
-    let tables = missing.div_ceil(512) + 3;
-    if large && missing + tables > crate::frame::frames_above_high_watermark() {
+    let tables = missing.div_ceil(512).saturating_add(3);
+    if large && missing.saturating_add(tables) > crate::frame::frames_above_high_watermark() {
         return false;
     }
     let cpu = u16::try_from(narf_lib::percpu::current_cpu()).unwrap_or(NO_CLAIM_OWNER - 1);
@@ -675,10 +915,13 @@ fn grow(domain: u8, protection: Protection, pages: core::ops::Range<usize>) -> b
             } else {
                 pages.clone()
             };
+            let Some(parts) = pool.parts() else {
+                return false;
+            };
             claim_batch(
-                pool.mapped_pages,
-                pool.claiming_pages,
-                pool.claim_owner,
+                parts.mapped_pages,
+                parts.claiming_pages,
+                parts.claim_owner,
                 scan,
                 cpu,
                 &mut batch,
@@ -727,10 +970,8 @@ fn grow(domain: u8, protection: Protection, pages: core::ops::Range<usize>) -> b
         let mut n_mapped = 0;
         let mut failed = false;
         for &page in batch {
-            // SAFETY: the page is claimed by this growth and was
-            // unmapped when claimed; no other growth maps it, and
-            // the blocks covering it stay claimed by their owners.
-            if unsafe { map_page(domain, protection, page) } {
+            // `map_page` re-verifies the claim under the lock.
+            if map_page(domain, protection, page) {
                 mapped[n_mapped] = page;
                 n_mapped += 1;
             } else {
@@ -743,10 +984,15 @@ fn grow(domain: u8, protection: Protection, pages: core::ops::Range<usize>) -> b
             let Some(pool) = &mut g[domain as usize] else {
                 return false;
             };
+            let Some(parts) = pool.parts() else {
+                // Claims leak rather than publish through a pool
+                // that failed validation: fail closed.
+                return false;
+            };
             publish_batch(
-                pool.mapped_pages,
-                pool.claiming_pages,
-                pool.claim_owner,
+                parts.mapped_pages,
+                parts.claiming_pages,
+                parts.claim_owner,
                 batch,
                 &mapped[..n_mapped],
             );
@@ -761,8 +1007,12 @@ fn grow(domain: u8, protection: Protection, pages: core::ops::Range<usize>) -> b
 /// Take the next run of mapped pages in `from..end` off the books, for the
 /// caller to unmap.
 fn take_mapped(domain: u8, from: usize, end: usize) -> Option<core::ops::Range<usize>> {
+    if !valid_domain(domain) || from > end || end > PAGES {
+        return None;
+    }
     let mut g = POOLS.lock();
-    let pages = &mut *g[domain as usize].as_mut()?.mapped_pages;
+    let parts = g[domain as usize].as_mut()?.parts()?;
+    let pages = parts.mapped_pages;
     let first = next_bit(pages, true, from, end)?;
     let last = next_bit(pages, false, first, end).unwrap_or(end);
     write_bits(pages, false, first, last);
@@ -775,15 +1025,33 @@ fn take_mapped(domain: u8, from: usize, end: usize) -> Option<core::ops::Range<u
 /// or mapping them. Only what is mapped is unmapped, so a growth refused before
 /// it took a page costs no TLB shootdown. Page tables stay for reuse.
 fn release(domain: u8, start: usize, need: usize) {
+    // Fail closed on any range that is not exactly inside the
+    // window: leak the blocks rather than clear another
+    // allocation's bits or unmap another window's pages.
+    let Some(end_block) = start.checked_add(need) else {
+        return;
+    };
+    if !valid_domain(domain) || need == 0 || end_block > BLOCKS {
+        return;
+    }
     let first = start.div_ceil(BLOCKS_PER_PAGE);
-    let end = (start + need) / BLOCKS_PER_PAGE;
+    let end = end_block / BLOCKS_PER_PAGE;
     let root = crate::bpf_text::kernel_root_for_mapping();
-    if let (Some(root), true) = (root, end >= first + LARGE_PAGES) {
+    if let (Some(root), true) = (root, end >= first.saturating_add(LARGE_PAGES)) {
         let mut next = first;
         while let Some(run) = take_mapped(domain, next, end) {
-            let base = window_base(domain) + run.start as u64 * PAGE;
-            // SAFETY: `map_page` mapped these non-global leaves; the owner is
-            // done with the blocks, which stay claimed.
+            let Some(base) = window_base_checked(domain).and_then(|b| {
+                (run.start as u64)
+                    .checked_mul(PAGE)
+                    .and_then(|o| b.checked_add(o))
+            }) else {
+                break;
+            };
+            // SAFETY: `map_page` mapped these non-global leaves in
+            // this domain's window; the owner is done with the
+            // blocks, which stay claimed until the unmap returns,
+            // and `take_mapped` took exactly the mapped run off
+            // the books under the lock.
             unsafe {
                 crate::paging::unmap_kernel_pages(
                     root,
@@ -796,7 +1064,13 @@ fn release(domain: u8, start: usize, need: usize) {
         }
     }
     if let Some(pool) = &mut POOLS.lock()[domain as usize] {
-        write_bits(pool.used, false, start, start + need);
+        if let Some(parts) = pool.parts() {
+            // `starts` was already cleared by a validated free;
+            // clearing again covers the grow-failure path, where
+            // no start was ever published.
+            write_bits(parts.starts, false, start, end_block);
+            write_bits(parts.used, false, start, end_block);
+        }
     }
 }
 
@@ -823,11 +1097,15 @@ pub fn is_protected() -> bool {
 /// key on x86. `None` for a domain that cannot be protected.
 #[inline]
 fn domain_key(domain: DomainId) -> Option<u8> {
+    if !valid_domain(domain.raw()) {
+        return None;
+    }
     #[cfg(target_arch = "aarch64")]
     {
         // Must be the tag the domain's *image* carries: module code reaches
-        // its buffers through pointers derived from that image.
-        crate::module_text::domain_tag_of(domain)
+        // its buffers through pointers derived from that image. A tag
+        // outside the 4-bit field is no tag at all.
+        crate::module_text::domain_tag_of(domain).filter(|&key| (key as usize) < NUM_DOMAINS)
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
@@ -846,6 +1124,9 @@ fn domain_key(domain: DomainId) -> Option<u8> {
 /// page unprotected on a machine that could have protected it.
 #[inline]
 pub(crate) fn protection_for(domain: DomainId) -> Option<Protection> {
+    if !valid_domain(domain.raw()) {
+        return None;
+    }
     if is_protected() {
         domain_key(domain).map(Protection::Key)
     } else {
@@ -854,8 +1135,13 @@ pub(crate) fn protection_for(domain: DomainId) -> Option<Protection> {
 }
 
 /// Turn a window address into the pointer a caller should hold.
+/// Null for a key outside the 4-bit hardware field: tagging with a
+/// truncated key would hand out a pointer into another domain.
 #[inline]
 pub(crate) fn caller_ptr(va: u64, protection: Protection) -> *mut u8 {
+    if !protection_valid(protection) {
+        return core::ptr::null_mut();
+    }
     #[cfg(target_arch = "aarch64")]
     if let Protection::Key(key) = protection {
         return mte::with_tag(va, key) as *mut u8;
@@ -883,6 +1169,9 @@ pub fn alloc_result(layout: Layout, domain: DomainId) -> Result<*mut u8, AllocRe
     if layout.size() == 0 {
         return Err(refuse(AllocRefusal::InvalidLayout));
     }
+    if !valid_domain(domain.raw()) {
+        return Err(refuse(AllocRefusal::InvalidDomain));
+    }
     // A FRAME-context call is a caller bug on every machine, protected or not.
     if domain == DomainId::FRAME {
         return Err(refuse(AllocRefusal::FrameContext));
@@ -905,6 +1194,20 @@ fn alloc_in(
     protection: Protection,
 ) -> Result<*mut u8, AllocRefusal> {
     let d = domain.raw();
+    // `alloc_in` is also reached directly (the no-backend smoke), so
+    // it re-validates rather than trusting `alloc_result`'s checks.
+    if !valid_domain(d) {
+        return Err(AllocRefusal::InvalidDomain);
+    }
+    if layout.size() == 0 {
+        return Err(AllocRefusal::InvalidLayout);
+    }
+    if layout.size() as u64 > DOMAIN_STRIDE || layout.align() as u64 > DOMAIN_STRIDE {
+        return Err(AllocRefusal::Oversized);
+    }
+    if !protection_valid(protection) {
+        return Err(AllocRefusal::UntaggableDomain);
+    }
     if !ensure_pool(d) {
         return Err(AllocRefusal::MapFailed);
     }
@@ -913,25 +1216,112 @@ fn alloc_in(
     // on a suitable boundary.
     let step = layout.align().div_ceil(BLOCK as usize);
     // Claim the blocks first, so that the window can grow without the lock
-    // held throughout.
+    // held throughout. The start bit is *not* set yet: until the
+    // pointer is handed out there is no live allocation to free,
+    // and a forged free of the claimed run must refuse.
     let start = {
         let mut g = POOLS.lock();
         let Some(pool) = &mut g[d as usize] else {
             return Err(AllocRefusal::MapFailed);
         };
-        let Some(start) = find_run(pool.used, need, step) else {
+        let Some(parts) = pool.parts() else {
+            return Err(AllocRefusal::MapFailed);
+        };
+        let Some(start) = find_run(parts.used, need, step) else {
             return Err(AllocRefusal::WindowFull);
         };
-        write_bits(pool.used, true, start, start + need);
+        let Some(end) = start.checked_add(need) else {
+            return Err(AllocRefusal::WindowFull);
+        };
+        write_bits(parts.used, true, start, end);
         start
     };
-    let pages = start / BLOCKS_PER_PAGE..(start + need).div_ceil(BLOCKS_PER_PAGE);
+    let Some(end) = start.checked_add(need) else {
+        release(d, start, need);
+        return Err(AllocRefusal::MapFailed);
+    };
+    let pages = start / BLOCKS_PER_PAGE..end.div_ceil(BLOCKS_PER_PAGE);
     if !grow(d, protection, pages) {
         release(d, start, need);
         return Err(AllocRefusal::MapFailed);
     }
-    let va = window_base(d) + (start as u64) * BLOCK;
-    Ok(caller_ptr(va, protection))
+    let Some(va) = window_base_checked(d).and_then(|b| {
+        (start as u64)
+            .checked_mul(BLOCK)
+            .and_then(|o| b.checked_add(o))
+    }) else {
+        release(d, start, need);
+        return Err(AllocRefusal::MapFailed);
+    };
+    // Publish the allocation: set its start bit under the lock,
+    // then hand out the pointer. From here a matched free
+    // validates; before here it refused.
+    {
+        let mut g = POOLS.lock();
+        let published = match &mut g[d as usize] {
+            Some(pool) => match pool.parts() {
+                Some(parts) => {
+                    write_bits(parts.starts, true, start, start + 1);
+                    true
+                }
+                None => false,
+            },
+            None => false,
+        };
+        if !published {
+            drop(g);
+            release(d, start, need);
+            return Err(AllocRefusal::MapFailed);
+        }
+    }
+    let ptr = caller_ptr(va, protection);
+    if ptr.is_null() {
+        // Unreachable after `protection_valid` above; fail closed
+        // rather than hand out null as an allocation.
+        release(d, start, need);
+        return Err(AllocRefusal::MapFailed);
+    }
+    Ok(ptr)
+}
+
+/// Validate `start..start + need` as exactly one live allocation in
+/// `domain`'s pool and consume its start bit, atomically under the
+/// pool lock. This is the invalid-free gate: the start bit must be
+/// set at `start` and nowhere inside the range, every block in the
+/// range must be in use, and the block after the range must not be
+/// the continuation of this allocation (in use with no start of its
+/// own) — together those admit exactly the allocation's true size.
+/// Clearing the start bit here, before the blocks are released, is
+/// what makes a concurrent second free refuse instead of racing
+/// the release.
+fn take_start(domain: u8, start: usize, need: usize) -> bool {
+    let Some(end) = start.checked_add(need) else {
+        return false;
+    };
+    if !valid_domain(domain) || need == 0 || end > BLOCKS {
+        return false;
+    }
+    let mut g = POOLS.lock();
+    let Some(pool) = &mut g[domain as usize] else {
+        return false;
+    };
+    let Some(parts) = pool.parts() else {
+        return false;
+    };
+    if !bit(parts.starts, start) {
+        return false;
+    }
+    if next_bit(parts.starts, true, start + 1, end).is_some() {
+        return false;
+    }
+    if next_bit(parts.used, false, start, end).is_some() {
+        return false;
+    }
+    if end < BLOCKS && bit(parts.used, end) && !bit(parts.starts, end) {
+        return false;
+    }
+    write_bits(parts.starts, false, start, start + 1);
+    true
 }
 
 /// [`alloc_result`] for callers that only need the pointer. The
@@ -946,20 +1336,56 @@ pub fn alloc(layout: Layout, domain: DomainId) -> Option<*mut u8> {
 /// The domain is derived from the address, not from whoever is running: a
 /// buffer may be freed outside the scope that allocated it.
 ///
+/// Invalid frees fail closed and are counted, never corrupt: a
+/// foreign pointer records [`AllocRefusal::ForeignPointer`]; a
+/// pointer into a window that does not name exactly one live
+/// allocation — double free, interior or misaligned pointer, zero
+/// or mismatched layout size, a range running past the window —
+/// records [`AllocRefusal::InvalidFree`] and leaks the blocks. The
+/// pointer is never dereferenced, only its address arithmetic and
+/// the out-of-band bitmaps are consulted.
+///
 /// # Safety
-/// `ptr` and `layout` must be a matched pair from [`alloc`].
+/// `ptr` and `layout` must be a matched pair from [`alloc`], freed
+/// at most once. The validation above is defence in depth against
+/// a caller that breaks this, not a substitute for it: a forged
+/// pointer exactly naming another live allocation cannot be told
+/// apart from that allocation's own free.
 pub unsafe fn free(ptr: *mut u8, layout: Layout) {
     let Some(domain) = owner(ptr) else {
+        record_refusal(AllocRefusal::ForeignPointer);
         return;
     };
+    let invalid = || {
+        record_refusal(AllocRefusal::InvalidFree);
+    };
+    if layout.size() == 0
+        || layout.size() as u64 > DOMAIN_STRIDE
+        || layout.align() as u64 > DOMAIN_STRIDE
+    {
+        invalid();
+        return;
+    }
     let a = canonical(ptr as u64);
-    let off = a - window_base(domain.raw());
-    if off % BLOCK != 0 {
+    let Some(base) = window_base_checked(domain.raw()) else {
+        invalid();
+        return;
+    };
+    let Some(off) = a.checked_sub(base) else {
+        invalid();
+        return;
+    };
+    // Block alignment, and the layout's own alignment: an interior
+    // pointer into an over-aligned allocation fails the second even
+    // where it passes the first.
+    if off % BLOCK != 0 || a % (layout.align() as u64) != 0 {
+        invalid();
         return;
     }
     let start = (off / BLOCK) as usize;
     let need = layout.size().div_ceil(BLOCK as usize);
-    if start + need > BLOCKS {
+    if !take_start(domain.raw(), start, need) {
+        invalid();
         return;
     }
     release(domain.raw(), start, need);
@@ -968,9 +1394,14 @@ pub unsafe fn free(ptr: *mut u8, layout: Layout) {
 /// Blocks currently allocated to `domain`. Diagnostics and tests.
 #[must_use]
 pub fn blocks_in_use(domain: DomainId) -> usize {
-    let g = POOLS.lock();
-    g[domain.raw() as usize].as_ref().map_or(0, |pool| {
-        pool.used.iter().map(|w| w.count_ones() as usize).sum()
+    if !valid_domain(domain.raw()) {
+        return 0;
+    }
+    let mut g = POOLS.lock();
+    g[domain.raw() as usize].as_mut().map_or(0, |pool| {
+        pool.parts().map_or(0, |parts| {
+            parts.used.iter().map(|w| w.count_ones() as usize).sum()
+        })
     })
 }
 
@@ -978,12 +1409,17 @@ pub fn blocks_in_use(domain: DomainId) -> usize {
 /// as opposed to the [`DOMAIN_STRIDE`] capacity. Diagnostics and tests.
 #[must_use]
 pub fn mapped_bytes(domain: DomainId) -> u64 {
-    let g = POOLS.lock();
-    let pages: u64 = g[domain.raw() as usize].as_ref().map_or(0, |pool| {
-        let count = |w: &u64| u64::from(w.count_ones());
-        pool.mapped_pages.iter().map(count).sum()
+    if !valid_domain(domain.raw()) {
+        return 0;
+    }
+    let mut g = POOLS.lock();
+    let pages: u64 = g[domain.raw() as usize].as_mut().map_or(0, |pool| {
+        pool.parts().map_or(0, |parts| {
+            let count = |w: &u64| u64::from(w.count_ones());
+            parts.mapped_pages.iter().map(count).sum()
+        })
     });
-    pages * PAGE
+    pages.saturating_mul(PAGE)
 }
 
 // ── In-kernel smokes ───────────────────────────────────────────────────
@@ -1139,6 +1575,23 @@ fn smoke_domain_heap_bitmap_runs() -> TestResult {
         if w != [0; 4] {
             return TestResult::Fail("write_bits did not clear the run");
         }
+    }
+    // Totality: out-of-range reads are clear, writes clamp, and
+    // degenerate runs find nothing instead of panicking or wrapping.
+    if bit(&w, 256) || bit(&w, usize::MAX) {
+        return TestResult::Fail("bit read a set bit out of range");
+    }
+    write_bits(&mut w, true, 250, usize::MAX);
+    if next_bit(&w, true, 0, usize::MAX) != Some(250) || !bit(&w, 255) {
+        return TestResult::Fail("write_bits did not clamp to the bitmap");
+    }
+    write_bits(&mut w, false, 0, usize::MAX);
+    if w != [0; 4] || find_run(&w, 0, 1).is_some() || find_run(&w, 1, 0).is_some() {
+        return TestResult::Fail("degenerate bitmap run was not refused");
+    }
+    write_bits(&mut w, true, 0, 1);
+    if find_run(&w, 1, usize::MAX).is_some() {
+        return TestResult::Fail("find_run wrapped on a huge step");
     }
     TestResult::Pass
 }
@@ -1582,4 +2035,111 @@ fn smoke_domain_heap_serves_without_a_backend() -> TestResult {
 kernel_test_in!(
     "memory/domain_heap",
     smoke_domain_heap_serves_without_a_backend
+);
+
+/// Invalid frees fail closed: counted, leaking, clearing nothing.
+///
+/// Every case below formerly cleared bitmap bits — a double free
+/// freed whatever had reused the blocks, an interior pointer freed
+/// the allocation's tail, a short layout freed a prefix and left
+/// the rest owned by nobody. The start bitmap is what tells these
+/// apart from the one matched free, so this asserts the blocks
+/// survive each invalid attempt and only the matched free (and a
+/// later reallocation) moves the count.
+fn smoke_domain_heap_invalid_frees_are_refused() -> TestResult {
+    use core::alloc::Layout;
+
+    let d = DomainId::SCRATCH;
+    let layout = Layout::from_size_align(256, 8).unwrap();
+    let before = blocks_in_use(d);
+    let Some(p) = alloc(layout, d) else {
+        return TestResult::Fail("domain_heap::alloc failed");
+    };
+    let live = blocks_in_use(d);
+    if live != before + 4 {
+        // SAFETY: matched pair.
+        unsafe { free(p, layout) };
+        return TestResult::Fail("allocation did not claim four blocks");
+    }
+    let invalid_before = refusal_count(AllocRefusal::InvalidFree);
+    let foreign_before = refusal_count(AllocRefusal::ForeignPointer);
+
+    // Deliberately invalid frees. `free` never dereferences the
+    // pointer, and each of these must refuse without clearing a
+    // bit; that refusal is exactly what is under test.
+    // SAFETY: see above — the invalid-free gate is the subject.
+    unsafe {
+        // Misaligned: inside the allocation, off the block grid.
+        free(p.add(8), layout);
+        // Interior: on the grid, but not the allocation's start.
+        free(
+            p.add(BLOCK as usize),
+            Layout::from_size_align(192, 8).unwrap(),
+        );
+        // Short layout: a prefix of the allocation.
+        free(p, Layout::from_size_align(128, 8).unwrap());
+        // Long layout: reaches past the allocation, into a
+        // neighbour or into free blocks either way.
+        free(p, Layout::from_size_align(512, 8).unwrap());
+        // Zero-sized layout at a live allocation.
+        free(p, Layout::from_size_align(0, 8).unwrap());
+        // Foreign and null: not this heap's to free at all.
+        free((HEAP_BASE - PAGE) as *mut u8, layout);
+        free(core::ptr::null_mut(), layout);
+    }
+    if blocks_in_use(d) != live {
+        // SAFETY: matched pair, still live if the gate held.
+        unsafe { free(p, layout) };
+        return TestResult::Fail("an invalid free cleared blocks");
+    }
+    if refusal_count(AllocRefusal::InvalidFree) != invalid_before + 5 {
+        // SAFETY: matched pair.
+        unsafe { free(p, layout) };
+        return TestResult::Fail("invalid frees were not counted by name");
+    }
+    if refusal_count(AllocRefusal::ForeignPointer) != foreign_before + 2 {
+        // SAFETY: matched pair.
+        unsafe { free(p, layout) };
+        return TestResult::Fail("foreign frees were not counted by name");
+    }
+
+    // The matched free still works, exactly once.
+    // SAFETY: matched pair.
+    unsafe { free(p, layout) };
+    if blocks_in_use(d) != before {
+        return TestResult::Fail("the matched free did not release the blocks");
+    }
+    // SAFETY: deliberate double free; the gate must refuse it.
+    unsafe { free(p, layout) };
+    if blocks_in_use(d) != before || refusal_count(AllocRefusal::InvalidFree) != invalid_before + 6
+    {
+        return TestResult::Fail("a double free was not refused and counted");
+    }
+
+    // An invalid domain refuses by name instead of indexing a pool.
+    let domain_before = refusal_count(AllocRefusal::InvalidDomain);
+    if alloc_result(layout, DomainId::new(NUM_DOMAINS as u8)) != Err(AllocRefusal::InvalidDomain)
+        || alloc_result(layout, DomainId::new(u8::MAX)) != Err(AllocRefusal::InvalidDomain)
+        || refusal_count(AllocRefusal::InvalidDomain) != domain_before + 2
+    {
+        return TestResult::Fail("an invalid domain was not refused by name");
+    }
+    if blocks_in_use(DomainId::new(u8::MAX)) != 0 || mapped_bytes(DomainId::new(u8::MAX)) != 0 {
+        return TestResult::Fail("diagnostics answered for an invalid domain");
+    }
+
+    // And the window still serves after all of that.
+    let Some(again) = alloc(layout, d) else {
+        return TestResult::Fail("allocation failed after invalid frees");
+    };
+    // SAFETY: matched pair.
+    unsafe { free(again, layout) };
+    if blocks_in_use(d) != before {
+        return TestResult::Fail("blocks leaked across the invalid-free smoke");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "memory/domain_heap",
+    smoke_domain_heap_invalid_frees_are_refused
 );
