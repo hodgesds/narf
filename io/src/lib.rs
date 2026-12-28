@@ -57,7 +57,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 pub use narf_arch::barrier;
 use narf_capabilities::{Cap, CapError, CapKind, CapOp, CapType};
 use narf_lib::id::DomainId;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock};
 use narf_lib::tcb_arena::{TcbBox, TcbVec};
 use narf_memory::{
     alloc_pages_below_on, alloc_pages_on, current_cpu_node, free_pages, FrameAllocError, PhysAddr,
@@ -184,8 +184,9 @@ pub fn register_with_cap(mut buf: DmaBuffer) -> Cap<DmaBuffer, narf_capabilities
     let index = cap.slot().index;
     buf.slot_index = Some(index);
     // Arc allocation and registry storage growth happen with no
-    // registry lock held; the locked section only installs.
-    let registered = Registered::Buffer(Arc::new(buf));
+    // registry lock held, and in shared memory, because any domain
+    // may resolve the cap; the locked section only installs.
+    let registered = Registered::Buffer(with_shared_alloc(|| Arc::new(buf)));
     registry_ensure_len(index as usize + 1);
     let displaced = {
         let mut r = REGISTRY.lock();
@@ -204,7 +205,7 @@ pub fn register_pages_with_cap(list: sg::PageList) -> Cap<sg::PageList, narf_cap
     let cap: Cap<sg::PageList, narf_capabilities::Write> =
         Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let index = cap.slot().index;
-    let registered = Registered::Pages(Arc::new(list));
+    let registered = Registered::Pages(with_shared_alloc(|| Arc::new(list)));
     registry_ensure_len(index as usize + 1);
     let displaced = {
         let mut r = REGISTRY.lock();

@@ -5217,14 +5217,14 @@ struct InstalledController {
 /// for it (`narf_power::device_pm::in_transition`): its requests fail.
 struct HeldRequests {
     held: AtomicBool,
-    waiters: IrqSafeSpinLock<Vec<core::task::Waker>>,
+    waiters: narf_lib::waker_list::WakerList,
 }
 
 impl HeldRequests {
     const fn new() -> Self {
         Self {
             held: AtomicBool::new(false),
-            waiters: IrqSafeSpinLock::new(Vec::new()),
+            waiters: narf_lib::waker_list::WakerList::new(),
         }
     }
 
@@ -5240,25 +5240,19 @@ impl HeldRequests {
     /// Let every request go on.
     fn release(&self) {
         self.held.store(false, Ordering::Release);
-        let waiters = core::mem::take(&mut *self.waiters.lock());
-        for waker in waiters {
-            waker.wake();
-        }
+        self.waiters.wake_all();
     }
 
     /// Have `waker` woken by the next [`Self::release`]. `false` when
     /// requests are not held.
     fn wait(&self, waker: &core::task::Waker) -> bool {
-        let mut waiters = self.waiters.lock();
-        // Looked at under the lock: a release that this misses has yet to
-        // take the list.
         if !self.is_held() {
             return false;
         }
-        if !waiters.iter().any(|w| w.will_wake(waker)) {
-            waiters.push(waker.clone());
-        }
-        true
+        self.waiters.add(waker);
+        // Looked at again after the registration: a release that this misses
+        // has yet to take the list.
+        self.is_held()
     }
 
     /// [`Self::wait`] for a caller that cannot return: yield until the

@@ -115,10 +115,9 @@
 
 extern crate alloc;
 
-use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_hid::descriptor::ReportDescriptor;
 use narf_hid::ptp::{self, DecodedReport as PtpDecoded, PtpProfile};
@@ -129,7 +128,8 @@ use narf_input::{
     TouchEvent, TouchState,
 };
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_time::timer::{self as wheel, TimerList, TimerRef};
+use narf_time::device_timer::DeviceTimer;
+use narf_time::timer as wheel;
 
 use crate::hid_mt_features as mt_features;
 
@@ -1220,56 +1220,13 @@ pub struct MtDevice {
     /// after every frame while the class carries
     /// `STICKY_FINGERS` and slots are active; the callback
     /// releases every held contact.
-    sticky_timer: Box<StickyTimer>,
-}
-
-/// The sticky-finger release timer, owned by [`MtDevice`]
-/// (Linux `struct mt_device::release_timer`). The NVMe queue
-/// timeout pattern: the `TimerList` is the first field
-/// (`#[repr(C)]`) so the callback recovers this struct from the
-/// `TimerRef`, and the back-pointer lets it reach the device.
-/// The device deletes the timer synchronously in `Drop` before
-/// it can be freed, so the callback never dereferences a dead
-/// device (mirrors Linux `mt_remove` + `timer_shutdown_sync`,
-/// upstream 2026-09).
-#[repr(C)]
-#[derive(Debug)]
-struct StickyTimer {
-    timer: TimerList,
-    dev: AtomicPtr<MtDevice>,
-}
-
-/// The sticky-finger timer fired: release every held contact,
-/// as Linux `mt_expired_timeout` → `mt_release_contacts`.
-fn mt_sticky_timeout(t: TimerRef) {
-    // SAFETY: only `StickyTimer` uses this callback; `timer` is
-    // its first field (repr(C)), and the device it points at
-    // deletes the timer synchronously in `Drop` before it is
-    // freed.
-    let st = unsafe { &*(t.as_ptr() as *const StickyTimer) };
-    let dev = st.dev.load(Ordering::Acquire);
-    if dev.is_null() {
-        return;
-    }
-    // SAFETY: as above.
-    unsafe { &*dev }.expire_sticky_fingers();
-}
-
-impl Drop for MtDevice {
-    fn drop(&mut self) {
-        // `timer_shutdown_sync`: refuse later arms and wait out
-        // a running callback before the device memory goes away
-        // (Linux `mt_remove`, upstream 2026-09).
-        wheel::timer_shutdown_sync(&self.sticky_timer.timer);
-    }
+    sticky_timer: DeviceTimer<MtDevice>,
 }
 
 impl MtDevice {
-    /// Build the device record with a fresh (unarmed) sticky
-    /// timer, and install the timer's back-pointer once the
-    /// `Arc` exists (the timer callback needs the device address;
-    /// the device deletes the timer in `Drop` before it can be
-    /// freed, so the pointer stays valid while the timer lives).
+    /// Build the device record with an unarmed sticky timer,
+    /// whose expiry releases every held contact (Linux
+    /// `mt_expired_timeout` → `mt_release_contacts`).
     fn new_bound(
         shape: MtShape,
         class: MtClass,
@@ -1293,7 +1250,7 @@ impl MtDevice {
             crate::hid_mt_max_contacts::admit_max_contacts(Some(max_contacts as u16), None)
                 .admitted
                 .clamp(1, MAX_SLOTS as u16) as u8;
-        let dev = Arc::new(MtDevice {
+        Arc::new_cyclic(|me| MtDevice {
             shape,
             class,
             quirks,
@@ -1301,15 +1258,14 @@ impl MtDevice {
             button_type,
             profile,
             state: IrqSafeSpinLock::new(MtPumpState::new()),
-            sticky_timer: Box::new(StickyTimer {
-                timer: TimerList::new(mt_sticky_timeout, 0),
-                dev: AtomicPtr::new(core::ptr::null_mut()),
-            }),
-        });
-        dev.sticky_timer
-            .dev
-            .store(Arc::as_ptr(&dev) as *mut MtDevice, Ordering::Release);
-        dev
+            sticky_timer: DeviceTimer::new(
+                me.clone(),
+                |dev| {
+                    dev.expire_sticky_fingers();
+                },
+                0,
+            ),
+        })
     }
 
     /// Construct an [`MtDevice`] from a parsed descriptor. Returns
@@ -1581,14 +1537,9 @@ impl MtDevice {
         }
         if state.any_active() {
             let expires = wheel::jiffies() + wheel::msecs_to_jiffies(STICKY_FINGERS_TIMEOUT_MS);
-            // SAFETY: the timer lives in a `Box` inside this
-            // device, which deletes it synchronously in `Drop`
-            // before it is freed.
-            unsafe {
-                wheel::mod_timer(&self.sticky_timer.timer, expires);
-            }
+            self.sticky_timer.arm(expires);
         } else {
-            wheel::del_timer(&self.sticky_timer.timer);
+            self.sticky_timer.stop();
         }
     }
 
@@ -1596,7 +1547,7 @@ impl MtDevice {
     /// helper; not used at runtime.
     #[doc(hidden)]
     pub fn sticky_timer_pending(&self) -> bool {
-        self.sticky_timer.timer.is_pending()
+        self.sticky_timer.is_pending()
     }
 
     /// Snapshot the pump state for tests / boot diagnostics.

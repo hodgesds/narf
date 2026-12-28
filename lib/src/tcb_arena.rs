@@ -1285,13 +1285,14 @@ impl<T> TcbDeque<T> {
         while self.pop_front().is_some() {}
     }
     pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
-        let mut kept = TcbDeque::new();
-        while let Some(v) = self.pop_front() {
+        // Once around the ring, in place: what is kept goes back behind the
+        // rest. The buffer stays, so this neither allocates nor frees.
+        for _ in 0..self.len() {
+            let Some(v) = self.pop_front() else { break };
             if keep(&v) {
-                kept.push_back(v);
+                self.push_back(v);
             }
         }
-        *self = kept;
     }
 }
 impl<T> Default for TcbDeque<T> {
@@ -1703,5 +1704,29 @@ impl<'a, T> IntoIterator for &'a mut TcbVec<T> {
     type IntoIter = core::slice::IterMut<'a, T>;
     fn into_iter(self) -> core::slice::IterMut<'a, T> {
         self.as_mut_slice().iter_mut()
+    }
+}
+
+#[cfg(test)]
+mod deque_tests {
+    use super::*;
+
+    /// `retain` keeps the order and the buffer, wherever the ring starts.
+    #[test]
+    fn deque_retain_is_in_place() {
+        let mut deque = TcbDeque::with_capacity(8);
+        for n in 0..12 {
+            deque.push_back(n);
+            if n < 5 {
+                deque.pop_front();
+            }
+        }
+        let capacity = deque.capacity();
+        deque.retain(|n| n % 2 == 1);
+        assert!(deque.iter().copied().eq([5, 7, 9, 11]));
+        assert_eq!(deque.capacity(), capacity);
+        deque.retain(|_| false);
+        assert!(deque.is_empty());
+        assert_eq!(deque.capacity(), capacity);
     }
 }

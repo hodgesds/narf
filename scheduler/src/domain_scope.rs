@@ -1087,4 +1087,134 @@ mod tests {
         "scheduler/domain",
         smoke_shared_globals_prepared_in_keys_usable_in_driver
     );
+
+    /// A sleep started by a task of one domain is a link in its CPU's timer
+    /// queue, which every other domain walks: arm an hrtimer sleep and a
+    /// wheel timeout inside ACPI, then arm and cancel more beside them
+    /// inside DRIVER_3 and in FRAME. Neither sleep may sit in a domain slab
+    /// window.
+    fn smoke_sleeps_of_one_domain_do_not_stop_another() -> TestResult {
+        use narf_memory::slab::domain::{self, in_slab_window};
+        use narf_time::{hrtimer::SleepHandle, timer};
+
+        if narf_arch::current_domain_byte() != DomainId::FRAME.raw() {
+            return TestResult::Fail("not in FRAME before the sleeps");
+        }
+        let waker = core::task::Waker::noop();
+        let at = narf_time::monotonic_ns() + 60_000_000_000;
+        let jiffy = timer::jiffies() + 60_000;
+        // Same expiry throughout: the same subtree and the same wheel
+        // bucket, whose head's links the next enqueue writes.
+        let sleep = || {
+            let coarse = timer::TimeoutHandle::new(0);
+            coarse.arm(jiffy, waker);
+            (SleepHandle::arm(at, 0, waker), coarse)
+        };
+        domain::mark_domains_ready();
+        let enabled = domain::enabled();
+        domain::set_enabled(true);
+        let acpi = {
+            let _acpi = BuiltinDomainScope::enter(DomainId::ACPI);
+            sleep()
+        };
+        let in_window = in_slab_window(acpi.0.timer() as *const _ as usize)
+            || in_slab_window(acpi.1.__node_addr_for_test());
+        // Walked only when it is safe to: a keyed sleep would fault here.
+        let queued = in_window || {
+            let driver = {
+                let _driver = BuiltinDomainScope::enter(DomainId::DRIVER_3);
+                sleep()
+            };
+            let frame = sleep();
+            let pending =
+                |s: &(SleepHandle, timer::TimeoutHandle)| s.0.is_pending() && s.1.is_pending();
+            let all = pending(&acpi) && pending(&driver) && pending(&frame);
+            {
+                let _driver = BuiltinDomainScope::enter(DomainId::DRIVER_3);
+                drop(driver);
+            }
+            drop(frame);
+            all
+        };
+        drop(acpi);
+        domain::set_enabled(enabled);
+        if in_window {
+            return TestResult::Fail("a sleep landed in a domain slab window");
+        }
+        if !queued {
+            return TestResult::Fail("a sleep was not queued beside another domain's");
+        }
+        if narf_arch::current_domain_byte() != DomainId::FRAME.raw() {
+            return TestResult::Fail("a scope leaked past the sleeps");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/domain",
+        smoke_sleeps_of_one_domain_do_not_stop_another
+    );
+
+    /// A task of one domain waits for a mutex, on a wait queue and on a waker
+    /// list, and a task of another domain wakes it: what the wait enters into
+    /// them may not be the waiter's alone.
+    fn smoke_waits_of_one_domain_are_woken_by_another() -> TestResult {
+        use alloc::sync::Arc;
+        use core::future::Future;
+        use core::sync::atomic::{AtomicU32, Ordering};
+        use core::task::{Context, Waker};
+        use narf_lib::{mutex::Mutex, readiness::WaitQueue, waker_list::WakerList};
+        use narf_memory::slab::domain;
+
+        struct Woken(AtomicU32);
+        impl alloc::task::Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        if narf_arch::current_domain_byte() != DomainId::FRAME.raw() {
+            return TestResult::Fail("not in FRAME before the waits");
+        }
+        let woken = Arc::new(Woken(AtomicU32::new(0)));
+        let waker = Waker::from(woken.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mutex = Mutex::new(());
+        let queue = WaitQueue::new();
+        let list = WakerList::new();
+        let Some(held) = mutex.try_lock() else {
+            return TestResult::Fail("a new mutex is locked");
+        };
+        let mut locking = core::pin::pin!(mutex.lock());
+        domain::mark_domains_ready();
+        let enabled = domain::enabled();
+        domain::set_enabled(true);
+        let waits = {
+            let _acpi = BuiltinDomainScope::enter(DomainId::ACPI);
+            list.add(&waker);
+            locking.as_mut().poll(&mut cx).is_pending()
+                && queue.arm(1, 1, &waker, || 0).is_pending()
+        };
+        {
+            let _driver = BuiltinDomainScope::enter(DomainId::DRIVER_3);
+            drop(held);
+            queue.wake(1);
+            list.wake_all();
+        }
+        let locked = locking.as_mut().poll(&mut cx).is_ready();
+        domain::set_enabled(enabled);
+        if !waits {
+            return TestResult::Fail("a wait ended before its wake");
+        }
+        if woken.0.load(Ordering::Acquire) != 3 || !locked {
+            return TestResult::Fail("a wait of another domain was not woken");
+        }
+        if narf_arch::current_domain_byte() != DomainId::FRAME.raw() {
+            return TestResult::Fail("a scope leaked past the waits");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/domain",
+        smoke_waits_of_one_domain_are_woken_by_another
+    );
 }
