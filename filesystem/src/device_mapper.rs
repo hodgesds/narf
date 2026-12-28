@@ -497,12 +497,13 @@ impl DirOps for MapperDir {
     }
     fn enumerate(&self, cursor: usize, max: usize) -> Vec<(String, FileType)> {
         let mut out = vec![("control".to_string(), FileType::Special)];
+        let devices = narf_lib::sync::lock_with_room(|| DEVICES.lock(), &mut out, |d| d.len());
         out.extend(
-            DEVICES
-                .lock()
+            devices
                 .iter()
                 .map(|m| (m.metadata.lock().name.clone(), FileType::Symlink)),
         );
+        drop(devices);
         for entry in crate::devfs::dynamic_enumerate(&MAPPER_LINKS) {
             out.retain(|(name, _)| name != &entry.0);
             out.push(entry);

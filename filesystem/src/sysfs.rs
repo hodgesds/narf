@@ -760,12 +760,14 @@ impl Kobject {
     }
 
     fn child_names_in(&self, net_ns: u64) -> Vec<String> {
-        self.children
-            .lock()
-            .iter()
-            .filter(|c| c.is_in(net_ns))
-            .map(|c| String::from(c.name.as_str()))
-            .collect()
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.children.lock(),
+            |children| children.len(),
+            |children, names| {
+                let here = children.iter().filter(|c| c.is_in(net_ns));
+                names.extend(here.map(|c| String::from(c.name.as_str())));
+            },
+        )
     }
 
     /// Look up a child by name, as the initial network namespace has them.
@@ -869,19 +871,20 @@ impl Kobject {
     }
 
     fn symlink_names_in(&self, net_ns: u64) -> Vec<String> {
-        let mut names: Vec<String> = self
-            .symlinks
-            .lock()
-            .keys()
-            .map(|n| String::from(n.as_str()))
-            .collect();
-        let links = self.net_symlinks.lock();
-        names.extend(
-            links
-                .keys()
-                .filter(|(of, _)| *of == net_ns)
-                .map(|(_, name)| String::from(name.as_str())),
+        let mut names: Vec<String> = narf_lib::sync::snapshot_pre_reserved(
+            || self.symlinks.lock(),
+            |links| links.len(),
+            |links, names| names.extend(links.keys().map(|n| String::from(n.as_str()))),
         );
+        // A device in each namespace has one.
+        names.append(&mut narf_lib::sync::snapshot_pre_reserved(
+            || self.net_symlinks.lock(),
+            |links| links.keys().filter(|(of, _)| *of == net_ns).count(),
+            |links, names| {
+                let here = links.keys().filter(|(of, _)| *of == net_ns);
+                names.extend(here.map(|(_, name)| String::from(name.as_str())));
+            },
+        ));
         names
     }
 
@@ -1430,7 +1433,11 @@ fn coldplug_walk(kobj: &Arc<Kobject>, count: &mut usize) {
     }
     // Snapshot children so the emit above (and the recursion below) never runs
     // while holding this node's children lock.
-    let children: Vec<Arc<Kobject>> = kobj.children.lock().iter().cloned().collect();
+    let children: Vec<Arc<Kobject>> = narf_lib::sync::snapshot_pre_reserved(
+        || kobj.children.lock(),
+        |children| children.len(),
+        |children, all| all.extend(children.iter().cloned()),
+    );
     for child in &children {
         coldplug_walk(child, count);
     }

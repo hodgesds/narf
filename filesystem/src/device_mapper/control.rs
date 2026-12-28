@@ -691,6 +691,8 @@ fn list_devices(b: &mut [u8], size: usize) {
     let mut last = None;
     for map in &maps {
         let event_nr = map.live.event_nr();
+        // As much as an entry can have, with the lock free.
+        body.reserve(align8(12 + NAME.len() + 1) + 8 + align8(8 + UUID.len() + 1));
         let md = map.metadata.lock();
         let start = body.len();
         let event_at = start + align8(12 + md.name.len() + 1);

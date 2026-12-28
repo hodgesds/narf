@@ -13472,11 +13472,11 @@ impl AddressSpace {
         let Some(hi) = lo.checked_add(len) else {
             return alloc::vec::Vec::new();
         };
-        self.regions
-            .lock()
-            .overlapping(lo, hi)
-            .map(|r| r.perms)
-            .collect()
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.regions.lock(),
+            |regions| regions.overlapping(lo, hi).count(),
+            |regions, perms| perms.extend(regions.overlapping(lo, hi).map(|r| r.perms)),
+        )
     }
 
     /// The mappings of base pages that `[base, base+len)` touches, in address
@@ -13490,16 +13490,18 @@ impl AddressSpace {
         let Some(hi) = lo.checked_add(len) else {
             return alloc::vec::Vec::new();
         };
-        self.regions
-            .lock()
-            .overlapping(lo, hi)
-            .map(|r| RegionMetadata {
-                base: r.base,
-                len: r.len,
-                perms: r.perms,
-                kernel_page_kb: 4,
-            })
-            .collect()
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.regions.lock(),
+            |regions| regions.overlapping(lo, hi).count(),
+            |regions, found| {
+                found.extend(regions.overlapping(lo, hi).map(|r| RegionMetadata {
+                    base: r.base,
+                    len: r.len,
+                    perms: r.perms,
+                    kernel_page_kb: 4,
+                }));
+            },
+        )
     }
 
     /// `mprotect_range` **without** the W^X end-state rejection.

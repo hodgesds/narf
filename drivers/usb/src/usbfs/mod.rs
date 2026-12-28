@@ -665,7 +665,8 @@ macro_rules! node_metadata {
             _flags: u32,
         ) -> FsFuture<'a, ()> {
             let r = if name == ACL_XATTR {
-                self.meta().lock().access_acl = Some(value.to_vec());
+                let value = value.to_vec();
+                self.meta().lock().access_acl = Some(value);
                 Ok(())
             } else {
                 Err(FsError::Unsupported)

@@ -1940,10 +1940,11 @@ impl<B: BlockDevice + 'static> FsInstance for MinixVolume<B> {
     /// to free it, and the sync that comes next is the last chance to write.
     /// A node that is used after all, by an overlay, finds its file gone.
     fn kill_sb(&self) {
-        let cells: Vec<_> = {
-            let cells = self.inode_cells.lock();
-            cells.values().filter_map(Weak::upgrade).collect()
-        };
+        let cells = narf_lib::sync::snapshot_pre_reserved(
+            || self.inode_cells.lock(),
+            |cells| cells.len(),
+            |cells, live| live.extend(cells.values().filter_map(Weak::upgrade)),
+        );
         for cell in cells {
             cell.queue_orphan();
         }

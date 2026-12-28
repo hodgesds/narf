@@ -443,9 +443,14 @@ impl CpuSetState {
     }
 
     fn children_states(&self) -> Vec<Arc<CpuSetState>> {
-        let mut children = self.children.lock();
-        children.retain(|child| child.strong_count() > 0);
-        children.iter().filter_map(Weak::upgrade).collect()
+        self.children
+            .lock()
+            .retain(|child| child.strong_count() > 0);
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.children.lock(),
+            |children| children.len(),
+            |children, live| live.extend(children.iter().filter_map(Weak::upgrade)),
+        )
     }
 
     /// Every level below this one, each before those below it. No lock is held

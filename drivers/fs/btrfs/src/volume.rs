@@ -4742,12 +4742,11 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
 
     /// The deleted subvolumes whose trees are still there.
     pub(crate) fn dead_roots(&self) -> Vec<u64> {
-        self.inode_tables
-            .lock()
-            .dead_roots
-            .keys()
-            .copied()
-            .collect()
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.inode_tables.lock(),
+            |tables| tables.dead_roots.len(),
+            |tables, dead| dead.extend(tables.dead_roots.keys().copied()),
+        )
     }
 
     /// Whether the tree of the deleted subvolume `id` is being dropped, or is
@@ -6273,32 +6272,41 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// two under the `pinned` lock ([`Self::unpin_through`]), so a range
     /// found missing from it is already in them.
     pub(crate) fn pinned_ranges(&self) -> alloc::vec::Vec<(u64, u64)> {
-        let mut ranges: alloc::vec::Vec<(u64, u64)> = self
-            .pinned
-            .lock()
-            .iter()
-            .map(|&(_, start, len)| (start, len))
-            .collect();
-        ranges.extend(self.data_inflight.lock().iter().copied());
-        ranges.extend(self.discards.lock().withheld());
-        ranges.extend(
-            self.reader_epochs
-                .lock()
-                .retired
-                .iter()
-                .map(|&(_, start, len)| (start, len)),
-        );
+        use narf_lib::sync::snapshot_pre_reserved as snapshot;
+        // Room for each list is made with its lock free: a commit can have
+        // freed any number of extents.
+        let mut ranges = self.pinned_extents();
+        ranges.append(&mut snapshot(
+            || self.data_inflight.lock(),
+            |inflight| inflight.len(),
+            |inflight, ranges| ranges.extend(inflight.iter().copied()),
+        ));
+        ranges.append(&mut snapshot(
+            || self.discards.lock(),
+            |discards| discards.withheld().count(),
+            |discards, ranges| ranges.extend(discards.withheld()),
+        ));
+        ranges.append(&mut snapshot(
+            || self.reader_epochs.lock(),
+            |epochs| epochs.retired.len(),
+            |epochs, ranges| {
+                let retired = epochs.retired.iter();
+                ranges.extend(retired.map(|&(_, start, len)| (start, len)));
+            },
+        ));
         ranges
     }
 
     /// The extents freed by commits whose superblocks are not on the device
     /// yet, and the tree-log's blocks (Linux `bytes_pinned`): `(start, len)`.
     pub(crate) fn pinned_extents(&self) -> alloc::vec::Vec<(u64, u64)> {
-        self.pinned
-            .lock()
-            .iter()
-            .map(|&(_, start, len)| (start, len))
-            .collect()
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.pinned.lock(),
+            |pinned| pinned.len(),
+            |pinned, extents| {
+                extents.extend(pinned.iter().map(|&(_, start, len)| (start, len)));
+            },
+        )
     }
 
     /// Enter the lock-free read side. Call before sampling any root: nothing
@@ -6412,7 +6420,11 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// ranges the allocator must not hand out.
     pub(crate) fn reader_root_ranges(&self) -> alloc::vec::Vec<(u64, u64)> {
         let n = self.nodesize() as u64;
-        self.reader_roots.lock().keys().map(|&a| (a, n)).collect()
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.reader_roots.lock(),
+            |roots| roots.len(),
+            |roots, ranges| ranges.extend(roots.keys().map(|&a| (a, n))),
+        )
     }
 
     /// Release the extents freed by transactions of generation `gen` or

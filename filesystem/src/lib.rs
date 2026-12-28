@@ -9929,15 +9929,11 @@ fn note_private_mount_ns(ns: &Arc<MountNamespace>) {
 /// The `Arc`s are cloned out under each table's lock and the locks dropped
 /// before returning, so the caller may block on the filesystems.
 pub fn all_mounted_filesystems() -> Vec<Arc<dyn FsInstance>> {
-    let mut all: Vec<Arc<dyn FsInstance>> =
-        REGISTRY.inner.lock().iter().map(|m| m.fs.clone()).collect();
-    let private: Vec<Arc<MountNamespace>> = {
-        let mut g = PRIVATE_MOUNT_NS.lock();
-        g.retain(|w| w.strong_count() > 0);
-        g.iter().filter_map(|w| w.upgrade()).collect()
-    };
-    for ns in private {
-        all.extend(ns.store().inner.lock().iter().map(|m| m.fs.clone()));
+    let filesystems = |mount: &Mount| mount.fs.clone();
+    let mut all: Vec<Arc<dyn FsInstance>> = REGISTRY.each_mount(filesystems);
+    PRIVATE_MOUNT_NS.lock().retain(|w| w.strong_count() > 0);
+    for ns in private_mount_namespaces() {
+        all.append(&mut ns.store().each_mount(filesystems));
     }
     // A lazily detached superblock with files still open is in no table.
     all.extend(super_active::active_filesystems());
@@ -9959,12 +9955,7 @@ pub fn filesystems_on_block_device(name: &str) -> Vec<Arc<dyn FsInstance>> {
 pub fn mount_sources() -> Vec<String> {
     let mut sources = Vec::new();
     let mut collect = |registry: &VfsRegistry| {
-        let mounts: Vec<_> = registry
-            .inner
-            .lock()
-            .iter()
-            .map(|mount| (mount.fs.clone(), mount.devname.clone()))
-            .collect();
+        let mounts = registry.each_mount(|mount| (mount.fs.clone(), mount.devname.clone()));
         for (fs, devname) in mounts {
             if let Some(source) = fs
                 .show_devname()
@@ -9977,12 +9968,7 @@ pub fn mount_sources() -> Vec<String> {
         }
     };
     collect(&REGISTRY);
-    let private: Vec<Arc<MountNamespace>> = PRIVATE_MOUNT_NS
-        .lock()
-        .iter()
-        .filter_map(|ns| ns.upgrade())
-        .collect();
-    for ns in private {
+    for ns in private_mount_namespaces() {
         collect(ns.store());
     }
     sources
@@ -9995,12 +9981,19 @@ pub fn mount_flags_of(id: u64) -> Option<u64> {
     if let Some(flags) = REGISTRY.flags_of(id) {
         return Some(flags);
     }
-    let private: Vec<Arc<MountNamespace>> = PRIVATE_MOUNT_NS
-        .lock()
+    private_mount_namespaces()
         .iter()
-        .filter_map(|ns| ns.upgrade())
-        .collect();
-    private.iter().find_map(|ns| ns.store().flags_of(id))
+        .find_map(|ns| ns.store().flags_of(id))
+}
+
+/// The mount namespaces besides the initial one. The caller holds no lock when
+/// it lets go of them: one may be the last reference.
+fn private_mount_namespaces() -> Vec<Arc<MountNamespace>> {
+    narf_lib::sync::snapshot_pre_reserved(
+        || PRIVATE_MOUNT_NS.lock(),
+        |namespaces| namespaces.len(),
+        |namespaces, live| live.extend(namespaces.iter().filter_map(|ns| ns.upgrade())),
+    )
 }
 
 /// The dedupe rule of [`all_mounted_filesystems`], separated for tests.
@@ -10410,8 +10403,7 @@ impl MountNamespace {
 
     /// List the mount paths in this namespace.
     pub fn list(&self) -> Vec<String> {
-        let q = self.store().inner.lock();
-        q.iter().map(|m| m.path.clone()).collect()
+        self.store().list()
     }
 
     /// List `(mount_path, fs_name)` for every mount. Used by
@@ -10419,10 +10411,7 @@ impl MountNamespace {
     /// surface the per-mount FsInstance name without exposing the
     /// internal `Mount` shape.
     pub fn list_with_names(&self) -> Vec<(String, String)> {
-        let q = self.store().inner.lock();
-        q.iter()
-            .map(|m| (m.path.clone(), String::from(m.fs.name())))
-            .collect()
+        self.store().list_with_names()
     }
 
     /// The `MNT_*` flags of the mount covering `abs`, by the same rule
@@ -11767,8 +11756,18 @@ impl VfsRegistry {
     /// owned Strings so the lock is released before the caller walks
     /// the result.
     pub fn list(&self) -> alloc::vec::Vec<alloc::string::String> {
-        let q = self.inner.lock();
-        q.iter().map(|m| m.path.clone()).collect()
+        self.each_mount(|m| m.path.clone())
+    }
+
+    /// What `row` makes of each mount, in the table's order. Room for them is
+    /// allocated with the table's lock free: `fs.mount-max` lets a namespace
+    /// have 100000.
+    fn each_mount<T>(&self, row: impl Fn(&Mount) -> T) -> alloc::vec::Vec<T> {
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.inner.lock(),
+            |mounts| mounts.len(),
+            |mounts, rows| rows.extend(mounts.iter().map(&row)),
+        )
     }
 
     /// List `(mount_path, fs_name)` for every mount. Used by
@@ -11778,10 +11777,7 @@ impl VfsRegistry {
     pub fn list_with_names(
         &self,
     ) -> alloc::vec::Vec<(alloc::string::String, alloc::string::String)> {
-        let q = self.inner.lock();
-        q.iter()
-            .map(|m| (m.path.clone(), alloc::string::String::from(m.fs.name())))
-            .collect()
+        self.each_mount(|m| (m.path.clone(), alloc::string::String::from(m.fs.name())))
     }
 
     /// The `MNT_*` flags of the mount covering `abs` in this namespace.

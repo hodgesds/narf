@@ -575,7 +575,11 @@ fn name(id: &[u8]) -> &[u8] {
 pub(crate) fn remove_card(card: u32) {
     user::remove_card(card);
     LOCKS.lock().retain(|l| l.0 != card);
-    let clients: Vec<_> = CLIENTS.lock().iter().filter_map(Weak::upgrade).collect();
+    let clients = narf_lib::sync::snapshot_pre_reserved(
+        || CLIENTS.lock(),
+        |clients| clients.len(),
+        |clients, live| live.extend(clients.iter().filter_map(Weak::upgrade)),
+    );
     for client in clients.iter().filter(|c| c.card == card) {
         client.gone.store(true, Ordering::Release);
         // `snd_disconnect_poll`.

@@ -423,7 +423,11 @@ impl RemovedFiles {
     }
 
     fn open_files(&self) -> Vec<Arc<EntryLocator>> {
-        self.open.lock().iter().filter_map(Weak::upgrade).collect()
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.open.lock(),
+            |open| open.len(),
+            |open, live| live.extend(open.iter().filter_map(Weak::upgrade)),
+        )
     }
 
     /// Wait for those that nothing has open to be gone: a dentry that is gone

@@ -2151,12 +2151,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
 
     /// [`Self::prewrite_ordered`] for a caller that has claimed it.
     async fn prewrite_ordered_nodes(&self) {
-        let nodes: Vec<_> = self
-            .ordered
-            .lock()
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect();
+        let nodes = narf_lib::sync::snapshot_pre_reserved(
+            || self.ordered.lock(),
+            |ordered| ordered.len(),
+            |ordered, nodes| nodes.extend(ordered.iter().filter_map(Weak::upgrade)),
+        );
         for node in nodes {
             node.prewrite_ordered().await;
         }
@@ -2170,13 +2169,17 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// Whether a live node holds an inode whose last link is gone (Linux's
     /// `s_remove_count`).
     pub(crate) fn has_open_unlinked(&self) -> bool {
-        let nodes: Vec<_> = self
-            .icache
-            .lock()
-            .values()
-            .filter_map(|w| w.upgrade())
-            .collect();
-        nodes.iter().any(|node| node.is_orphaned())
+        self.live_nodes().iter().any(|node| node.is_orphaned())
+    }
+
+    /// The nodes in the inode cache that are in use. Room for them is allocated
+    /// with its lock free, and they are let go of without it.
+    pub(crate) fn live_nodes(&self) -> Vec<Arc<super::node::Ext2Node<B>>> {
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.icache.lock(),
+            |nodes| nodes.len(),
+            |nodes, live| live.extend(nodes.values().filter_map(Weak::upgrade)),
+        )
     }
 
     /// Queue an orphaned inode whose last node just dropped, with the

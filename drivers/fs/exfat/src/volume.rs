@@ -1939,10 +1939,11 @@ impl<B: BlockDevice + 'static> FsInstance for ExfatVolume<B> {
     /// to free it, and the sync that comes next is the last chance to write.
     /// A node that is used after all, by an overlay, finds its file empty.
     fn kill_sb(&self) {
-        let open: Vec<_> = {
-            let open = self.removed.open.lock();
-            open.iter().filter_map(Weak::upgrade).collect()
-        };
+        let open = narf_lib::sync::snapshot_pre_reserved(
+            || self.removed.open.lock(),
+            |open| open.len(),
+            |open, live| live.extend(open.iter().filter_map(Weak::upgrade)),
+        );
         for id in open {
             id.give_up_clusters();
         }

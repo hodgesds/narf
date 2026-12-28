@@ -365,8 +365,11 @@ impl CpuState {
     }
 
     fn live_children(&self) -> Vec<Arc<CpuState>> {
-        let children = self.children.lock();
-        children.iter().filter_map(Weak::upgrade).collect()
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.children.lock(),
+            |children| children.len(),
+            |children, live| live.extend(children.iter().filter_map(Weak::upgrade)),
+        )
     }
 
     /// A tunable changed at this level: republish the whole subtree's

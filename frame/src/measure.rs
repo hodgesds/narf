@@ -847,7 +847,11 @@ pub async fn measure_firmware_blob(
 
 /// Returns a copy of the measurement log.
 pub fn get_log() -> Vec<Measurement> {
-    LOG.lock().iter().cloned().collect()
+    narf_lib::sync::snapshot_pre_reserved(
+        || LOG.lock(),
+        |log| log.len(),
+        |log, copy| copy.extend(log.iter().cloned()),
+    )
 }
 
 /// Public alias for the userspace attestation surface. Matches the
@@ -884,7 +888,7 @@ pub fn event_count() -> usize {
 /// firmware events (#1071) — so a verifier replaying the published
 /// log reproduces the firmware prefix exactly.
 pub fn tcg_event_log_encode() -> Vec<u8> {
-    let log = LOG.lock();
+    let log = get_log();
     let mut out = Vec::with_capacity(log.len() * (4 + 4 + 4 + 2 + 32 + 4 + 16));
     for e in log.iter() {
         out.extend_from_slice(&e.pcr.to_le_bytes());

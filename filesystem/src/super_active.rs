@@ -169,11 +169,21 @@ pub fn active_of(fs: &dyn FsInstance) -> Option<Arc<SuperActive>> {
     live.get(&fs.backing_identity()).and_then(Weak::upgrade)
 }
 
+/// Those of every live superblock. The caller lets go of them with no lock held:
+/// one may be its superblock's last.
+fn all_active() -> Vec<Arc<SuperActive>> {
+    narf_lib::sync::snapshot_pre_reserved(
+        || ACTIVE.lock(),
+        |active| active.len(),
+        |active, live| live.extend(active.values().filter_map(Weak::upgrade)),
+    )
+}
+
 /// Whether a live superblock has the cached names of `fs`, as a mount of the
 /// same nodes has ([`crate::DirOps::dcache_identity`]).
 fn shares_names(fs: &dyn FsInstance) -> bool {
     let inodes = fs.inode_identity();
-    let live: Vec<Arc<SuperActive>> = ACTIVE.lock().values().filter_map(Weak::upgrade).collect();
+    let live = all_active();
     let mut others = live.iter().filter(|active| active.inodes == inodes);
     others.any(|active| {
         active
@@ -187,7 +197,7 @@ fn shares_names(fs: &dyn FsInstance) -> bool {
 /// walks `super_blocks`, which a detached superblock stays on until its last
 /// reference goes, so `sync(2)` still reaches it.
 pub(crate) fn active_filesystems() -> Vec<Arc<dyn FsInstance>> {
-    let live: Vec<Arc<SuperActive>> = ACTIVE.lock().values().filter_map(Weak::upgrade).collect();
+    let live = all_active();
     let filesystems = live
         .iter()
         .filter_map(|active| active.inner.as_ref().map(|inner| Arc::clone(&inner.fs)))
@@ -199,7 +209,7 @@ pub(crate) fn active_filesystems() -> Vec<Arc<dyn FsInstance>> {
 
 /// The superblocks mounted from the block device registered as `id`.
 pub(crate) fn filesystems_on(id: DevId) -> Vec<Arc<dyn FsInstance>> {
-    let live: Vec<Arc<SuperActive>> = ACTIVE.lock().values().filter_map(Weak::upgrade).collect();
+    let live = all_active();
     let filesystems = live
         .iter()
         .filter(|active| *active.device.lock() == Some(id))
@@ -341,7 +351,7 @@ pub async fn sync_filesystem(fs: &Arc<dyn FsInstance>) -> Result<(), FsError> {
 
 /// Whether an active superblock shows the inodes `inodes`.
 fn shows(inodes: usize) -> bool {
-    let live: Vec<Arc<SuperActive>> = ACTIVE.lock().values().filter_map(Weak::upgrade).collect();
+    let live = all_active();
     // Released outside the lock, as in `active_filesystems`.
     live.iter().any(|active| active.inodes == inodes)
 }

@@ -572,28 +572,26 @@ impl Cgroup {
         &self,
         enter: impl Fn(&Cgroup) -> bool,
     ) -> impl Iterator<Item = Arc<Cgroup>> {
-        let mut stack: Vec<Arc<Cgroup>> = self
-            .children
-            .lock()
-            .entries()
-            .iter()
-            .rev()
-            .map(|(_, c)| c.clone())
-            .collect();
+        let mut stack = self.children_last_first();
         core::iter::from_fn(move || loop {
             let cg = stack.pop()?;
             if enter(&cg) {
-                stack.extend(
-                    cg.children
-                        .lock()
-                        .entries()
-                        .iter()
-                        .rev()
-                        .map(|(_, c)| c.clone()),
-                );
+                stack.append(&mut cg.children_last_first());
                 return Some(cg);
             }
         })
+    }
+
+    /// Its children, for a walk that takes them from the end. Room for them is
+    /// allocated with the lock free: there is no limit on how many a cgroup has.
+    fn children_last_first(&self) -> Vec<Arc<Cgroup>> {
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.children.lock(),
+            |children| children.len(),
+            |children, listed| {
+                listed.extend(children.entries().iter().rev().map(|(_, c)| c.clone()));
+            },
+        )
     }
 
     /// Linux `cgroup_is_populated`: this cgroup or any descendant has a member
@@ -1168,8 +1166,7 @@ pub fn cgroup_by_id(id: u64) -> Option<Arc<Cgroup>> {
         if cg.ino == id {
             return Some(cg);
         }
-        let children: Vec<Arc<Cgroup>> = cg.children.lock().values().cloned().collect();
-        pending.extend(children);
+        pending.append(&mut cg.children_last_first());
     }
     None
 }
@@ -2374,9 +2371,9 @@ fn render_visible_ids(ids: &[u64]) -> String {
 /// Member processes of `cg` and of its threaded descendants: the processes
 /// a domain's `cgroup.procs` lists.
 fn thread_subtree_members(cg: &Arc<Cgroup>, out: &mut BTreeSet<u64>) {
-    out.extend(cg.members.lock().iter().copied());
+    out.extend(ids_in(&cg.members));
     for below in cg.descendants_through(Cgroup::is_threaded) {
-        out.extend(below.members.lock().iter().copied());
+        out.extend(ids_in(&below.members));
     }
 }
 
@@ -2791,8 +2788,11 @@ fn store_subtree_control(cg: &Arc<Cgroup>, text: &str) -> Result<(), FsError> {
     let (mut on, mut off) = (Vec::new(), Vec::new());
     // `children` before `enabled`, as `mkdir` takes them. A child that is made
     // from here on starts with what `enabled` says.
-    let below: Vec<Arc<Cgroup>> = {
-        let children = cg.children.lock();
+    let mut below: Vec<Arc<Cgroup>> = Vec::new();
+    {
+        // Room for them all, made with the lock free.
+        let children =
+            narf_lib::sync::lock_with_room(|| cg.children.lock(), &mut below, |c| c.len());
         let mut enabled = cg.enabled.lock();
         // Linux refuses to withdraw a controller while a child still delegates
         // it to its own descendants. Otherwise that child would advertise an
@@ -2814,8 +2814,8 @@ fn store_subtree_control(cg: &Arc<Cgroup>, text: &str) -> Result<(), FsError> {
                 off.push(name);
             }
         }
-        children.values().cloned().collect()
-    };
+        below.extend(children.values().cloned());
+    }
 
     let maker = Mover::current().fsids();
     for name in on {
