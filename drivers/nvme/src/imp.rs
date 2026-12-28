@@ -43,6 +43,7 @@ pub mod mi;
 pub mod mq;
 pub mod ns;
 pub mod prp;
+mod quirks;
 pub mod req;
 pub mod shutdown;
 mod sleep;
@@ -723,6 +724,9 @@ pub struct Controller {
     /// The power state from before a system sleep that the controller spends
     /// in its lowest one (`nvme_dev.last_ps`).
     last_ps: Option<u8>,
+    /// `nvme_ctrl.quirks`, from the last bring-up, without what the platform
+    /// says about D3 (see `NvmePm::host_managed`).
+    quirks: quirks::Quirks,
     /// Commands Supported and Effects log, I/O commands by opcode (Linux
     /// `nvme_ctrl.effects`); empty if the controller has none. `None` until
     /// [`Controller::io_command_effects`] is first asked.
@@ -1185,6 +1189,19 @@ fn write_zeroes_is_broken(vendor: u16, device: u16) -> bool {
     BROKEN_WRITE_ZEROES.contains(&(vendor, device))
 }
 
+/// The quirks of the controller at `device` in this machine, with the command
+/// line. `storage_d3` is `acpi_storage_d3`.
+fn function_quirks(device: &BusDevice, storage_d3: impl FnOnce() -> bool) -> quirks::Quirks {
+    let dmi = narf_firmware_smbios::boot_table().map(narf_firmware_smbios::DmiIdent::decode);
+    quirks::of_function(
+        device.id.vendor,
+        device.id.device,
+        |field| dmi.as_ref().and_then(|dmi| dmi.get(field)),
+        &quirks::Parameters::read(),
+        storage_d3,
+    )
+}
+
 /// What [`Controller::reset_recover`] found after re-identification.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct RecoveryReport {
@@ -1284,6 +1301,7 @@ impl Controller {
             apst_enabled: false,
             npss: 0,
             last_ps: None,
+            quirks: quirks::Quirks::NONE,
             io_effects: None,
             geometry_unknown: false,
             format_outstanding: false,
@@ -1582,9 +1600,7 @@ impl Controller {
     pub fn supports_write_zeroes(&self) -> bool {
         self.identify
             .is_some_and(|i| i.oncs & ONCS_WRITE_ZEROES != 0)
-            && !self
-                .device
-                .is_some_and(|d| write_zeroes_is_broken(d.id.vendor, d.id.device))
+            && !self.quirks.has(quirks::Quirks::DISABLE_WRITE_ZEROES)
     }
 
     /// NVMe Dataset Management (I/O opcode 0x09) with the Deallocate
@@ -2203,6 +2219,8 @@ impl Controller {
 
         self.max_transfer = prp::max_transfer_bytes(id.mdts, caps.mpsmin);
         self.identify = Some(id);
+        self.quirks =
+            function_quirks(device, || false).with(quirks::of_model(id.vid, &id.mn, &id.fr));
         self.io_effects = None;
         self.geometry_unknown = false;
         self.format_outstanding = false;
@@ -2224,6 +2242,12 @@ impl Controller {
         self.dsm_page = Some(dsm_page);
         self.apst_supported = apst_supported;
         self.apst_psd = apst_psd;
+        // Without its descriptor nothing leads to a state.
+        if self.quirks.has(quirks::Quirks::NO_DEEPEST_PS) {
+            if let Some(deepest) = self.apst_psd.get_mut(usize::from(npss)) {
+                *deepest = None;
+            }
+        }
         self.apst_enabled = false;
         self.npss = npss;
         self.last_ps = None;
@@ -3466,7 +3490,12 @@ impl Controller {
             self.apst_enabled = false;
             return Ok(false);
         }
-        let (table, apste) = apst::build_apst_table(&self.apst_psd, ps_max_latency_us);
+        let budget_us = if self.quirks.has(quirks::Quirks::NO_APST) {
+            0
+        } else {
+            ps_max_latency_us
+        };
+        let (table, apste) = apst::build_apst_table(&self.apst_psd, budget_us);
         let wire = apst::encode_apst_table(&table);
         let page = dma_alloc_coherent(&self.dma, 4096, DomainId::DRIVER_1)
             .map_err(|_| NvmeError::OutOfDmaMemory)?;
@@ -7200,6 +7229,8 @@ fn do_suspend_slot(
     // `nvme_wait_freeze_timeout`: what is at the device may finish. The
     // teardown requeues the rest, which then waits for the resume.
     let drained = !ctrl.is_dead() && wait(&mut || ctrl.io_drained(), drain_ms);
+    // The model may ask for a shutdown where the platform does not.
+    let pci = pci.filter(|_| !ctrl.quirks.has(quirks::Quirks::SIMPLE_SUSPEND));
     if drained && pci.is_some_and(|pci| ctrl.enter_lowest_power(pci)) {
         return SlotSuspend::LowPower;
     }
@@ -7328,15 +7359,10 @@ impl NvmePm {
     /// sleep.
     fn host_managed(&self) -> Option<alloc::sync::Arc<narf_power::pci_pm::PciDevPm>> {
         let pci = narf_power::pci_pm::PciDevPm::find(&self.device)?;
-        let dmi = narf_firmware_smbios::boot_table().map(narf_firmware_smbios::DmiIdent::decode);
-        let id = &self.device.id;
         let platform = sleep::Platform {
             retains_context: narf_power::suspend::pm_suspend_no_platform(),
             aspm: narf_bus::pci_link::aspm_enabled(&self.device),
-            quirk: sleep::board_quirk(id.vendor, id.device, |field| {
-                dmi.as_ref().and_then(|dmi| dmi.get(field))
-            }),
-            wants_d3: pci.acpi_storage_d3(),
+            quirks: function_quirks(&self.device, || pci.acpi_storage_d3()),
         };
         platform.may_keep_power().then_some(pci)
     }

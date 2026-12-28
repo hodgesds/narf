@@ -22,6 +22,7 @@ builtin = [
     "dep:narf-scheduler", "dep:narf-time", "dep:narf-drivers", "dep:narf-init",
     "dep:narf-kernel-test", "dep:narf-arch", "dep:narf-power",
     "dep:narf-filesystem", "dep:narf-console", "dep:narf-firmware-smbios",
+    "dep:narf-boot",
 ]
 module = []
 # Built-in build that leaves PCI NVMe to `nvme.ko`: the crate still builds
@@ -49,6 +50,7 @@ narf-power        = { path = "../../power", optional = true }
 narf-filesystem   = { path = "../../filesystem", optional = true }
 narf-console      = { path = "../../console", optional = true }
 narf-firmware-smbios = { path = "../../firmware/smbios", optional = true }
+narf-boot         = { path = "../../boot", optional = true }
 
 [lints]
 workspace = true
