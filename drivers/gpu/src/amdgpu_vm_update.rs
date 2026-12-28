@@ -156,7 +156,7 @@ pub(crate) fn make_edits(gate: &crate::amdgpu_gem::PlacementGuard) -> bool {
 
 impl VmState {
     /// Have a task make the edits that are left, unless one does already.
-    pub(super) fn serve_edits(&self) {
+    pub(crate) fn serve_edits(&self) {
         {
             let mut edits = self.edits.lock();
             if edits.served || edits.queue.is_empty() {
