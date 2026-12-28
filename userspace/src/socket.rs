@@ -1712,6 +1712,18 @@ static NETLINK_SOCKETS: IrqSafeSpinLock<Vec<Weak<SocketFile>>> = IrqSafeSpinLock
 /// fan asynchronous events (INDEX_ADDED, …) out to subscribed channels.
 static BLUETOOTH_SOCKETS: IrqSafeSpinLock<Vec<Weak<SocketFile>>> = IrqSafeSpinLock::new(Vec::new());
 
+/// The open sockets in `list`. Room for them is allocated with its lock free,
+/// and the caller lets go of them without it: a reference may turn out to be the
+/// last one, and what closes with that socket may look at the list.
+fn live_sockets(list: &IrqSafeSpinLock<Vec<Weak<SocketFile>>>) -> Vec<Arc<SocketFile>> {
+    list.lock().retain(|weak| weak.strong_count() != 0);
+    narf_lib::sync::snapshot_pre_reserved(
+        || list.lock(),
+        |sockets| sockets.len(),
+        |sockets, live| live.extend(sockets.iter().filter_map(Weak::upgrade)),
+    )
+}
+
 /// Faithful per-socket storage for set/getsockopt values. Defaults
 /// match Linux's documented defaults. Fields that affect packet
 /// shape get pushed down to the kernel stack when wired; the rest
@@ -7551,11 +7563,7 @@ impl SocketFile {
     /// only the events meant for it. Installed into the filesystem
     /// broker so the native stack can publish without depending on this crate.
     fn broadcast_bluetooth_mgmt(event: &[u8]) {
-        let targets: Vec<Arc<Self>> = {
-            let mut sockets = BLUETOOTH_SOCKETS.lock();
-            sockets.retain(|weak| weak.strong_count() != 0);
-            sockets.iter().filter_map(Weak::upgrade).collect()
-        };
+        let targets = live_sockets(&BLUETOOTH_SOCKETS);
         let untrusted_too = matches!(
             event,
             [lo, hi, ..] if narf_filesystem::bluetooth::mgmt_event_untrusted(
@@ -7615,11 +7623,7 @@ impl SocketFile {
                 .collect();
         let mut delivered = false;
         if !packets.is_empty() {
-            let targets: Vec<Arc<Self>> = BLUETOOTH_SOCKETS
-                .lock()
-                .iter()
-                .filter_map(Weak::upgrade)
-                .collect();
+            let targets = live_sockets(&BLUETOOTH_SOCKETS);
             for socket in targets {
                 let mut state = socket.state.lock();
                 let SocketState::Bluetooth {
@@ -9592,11 +9596,7 @@ impl SocketFile {
     }
 
     fn broadcast_netlink_generic(net_ns_id: u64, group: u32, message: &[u8]) {
-        let targets: Vec<Arc<Self>> = {
-            let mut sockets = NETLINK_SOCKETS.lock();
-            sockets.retain(|weak| weak.strong_count() != 0);
-            sockets.iter().filter_map(Weak::upgrade).collect()
-        };
+        let targets = live_sockets(&NETLINK_SOCKETS);
         for socket in targets {
             if socket.protocol != NETLINK_GENERIC
                 || !socket.netlink_memberships.lock().contains(&group)

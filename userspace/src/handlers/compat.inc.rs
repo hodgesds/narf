@@ -1000,10 +1000,18 @@ fn fs_structs_by_table() -> alloc::collections::BTreeMap<usize, alloc::collectio
     // A task outside the task table has the fs_struct of its own id.
     let mut others: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
     for shard in &CWD_TABLE {
-        others.extend(shard.map.lock().iter().flat_map(|map| map.keys().copied()));
+        others.append(&mut narf_lib::sync::snapshot_pre_reserved(
+            || shard.map.lock(),
+            |map| map.as_ref().map_or(0, |map| map.len()),
+            |map, keys| keys.extend(map.iter().flat_map(|map| map.keys().copied())),
+        ));
     }
     for shard in &ROOT_DIR_TABLE {
-        others.extend(shard.map.lock().iter().flat_map(|map| map.keys().copied()));
+        others.append(&mut narf_lib::sync::snapshot_pre_reserved(
+            || shard.map.lock(),
+            |map| map.as_ref().map_or(0, |map| map.len()),
+            |map, keys| keys.extend(map.iter().flat_map(|map| map.keys().copied())),
+        ));
     }
     for key in others {
         if !used.contains(&key) {
@@ -4499,10 +4507,7 @@ impl narf_filesystem::FileOps for CurrentTtyFile {
     // a blocking read had no readiness source to park on and failed EAGAIN
     // (sudo / su password prompts).
 
-    fn with_readiness(
-        &self,
-        f: &mut dyn FnMut(&narf_lib::readiness::Readiness),
-    ) -> bool {
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
         self.inner.with_readiness(f)
     }
 

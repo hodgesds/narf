@@ -12,14 +12,14 @@
 
 use super::netlink_nsid::Origin;
 use super::{
-    skb_truesize, SockError, SocketFile, SocketOpResult, SocketState, AF_NETLINK, MSG_PEEK,
-    NETLINK_NETFILTER, NETLINK_SOCKETS,
+    live_sockets, skb_truesize, SockError, SocketFile, SocketOpResult, SocketState, AF_NETLINK,
+    MSG_PEEK, NETLINK_NETFILTER, NETLINK_SOCKETS,
 };
 use crate::errno;
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::sync::atomic::Ordering;
@@ -162,11 +162,7 @@ impl<'a> CurrentTask<'a> {
 
     /// The netfilter sockets in `group` that hear the socket's namespace.
     fn members(&self, group: u32) -> Vec<(Arc<SocketFile>, Origin)> {
-        let sockets: Vec<Arc<SocketFile>> = {
-            let mut sockets = NETLINK_SOCKETS.lock();
-            sockets.retain(|weak| weak.strong_count() != 0);
-            sockets.iter().filter_map(Weak::upgrade).collect()
-        };
+        let sockets = live_sockets(&NETLINK_SOCKETS);
         let namespace = self.socket.net_ns_id();
         let as_member = |socket: Arc<SocketFile>| {
             if socket.protocol != NETLINK_NETFILTER

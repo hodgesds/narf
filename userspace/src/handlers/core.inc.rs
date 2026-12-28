@@ -21259,13 +21259,21 @@ fn pid_task_shard(id: u64) -> usize {
 /// order. Group-wide signal and /proc walks need one coherent registry view;
 /// point lookups and mutations take only their key's shard.
 fn pid_task_snapshot() -> alloc::vec::Vec<(u64, u64)> {
-    let _mutation = PID_TASK_MUTATION.lock();
     let mut snapshot = alloc::vec::Vec::new();
+    let processes = || {
+        let shards = PID_TO_TASK.iter();
+        shards
+            .map(|shard| shard.map.lock().as_ref().map_or(0, |map| map.len()))
+            .sum::<usize>()
+    };
+    let mutation =
+        narf_lib::sync::lock_with_room(|| PID_TASK_MUTATION.lock(), &mut snapshot, |_| processes());
     for shard in PID_TO_TASK.iter() {
         if let Some(map) = shard.map.lock().as_ref() {
             snapshot.extend(map.iter().map(|(&pid, &task)| (pid, task)));
         }
     }
+    drop(mutation);
     snapshot.sort_unstable_by_key(|&(pid, _)| pid);
     snapshot
 }
