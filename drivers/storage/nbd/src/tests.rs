@@ -64,13 +64,13 @@ struct End {
     keepers: AtomicU32,
 }
 
-fn pair() -> (Arc<End>, Arc<End>) {
+fn pair() -> (TcbArc<End>, TcbArc<End>) {
     let pair = Arc::new(Pair {
         queues: IrqSafeSpinLock::new(Default::default()),
         waiters: [WaitQueue::new(), WaitQueue::new()],
     });
     let end = |side| {
-        Arc::new(End {
+        TcbArc::new(End {
             pair: pair.clone(),
             side,
             keepers: AtomicU32::new(0),
@@ -151,7 +151,7 @@ impl StreamSocket for End {
     }
 
     fn let_go(&self, file: &TcbArc<dyn FileOps>) {
-        assert!(core::ptr::addr_eq(Arc::as_ptr(file), self));
+        assert!(core::ptr::addr_eq(TcbArc::as_ptr(file), self));
         self.keepers.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -252,7 +252,7 @@ impl Server {
     }
 
     /// Serve one connection in a task of its own. Gives the client's end.
-    fn accept(self: &Arc<Self>) -> Arc<End> {
+    fn accept(self: &Arc<Self>) -> TcbArc<End> {
         let (ours, theirs) = pair();
         let server = self.clone();
         narf_scheduler::spawn(async move {
@@ -262,7 +262,7 @@ impl Server {
         theirs
     }
 
-    async fn serve(&self, end: &Arc<End>) -> Result<(), FsError> {
+    async fn serve(&self, end: &TcbArc<End>) -> Result<(), FsError> {
         let mut held = Vec::new();
         loop {
             let request = wire::decode(&get::<REQUEST_LEN>(end).await?).ok_or(FsError::Protocol)?;
@@ -300,7 +300,7 @@ impl Server {
         }
     }
 
-    async fn reply(&self, end: &Arc<End>, request: wire::Request) -> Result<(), FsError> {
+    async fn reply(&self, end: &TcbArc<End>, request: wire::Request) -> Result<(), FsError> {
         let mut out = wire::reply(0, request.cookie).to_vec();
         if request.code == CODE_READ {
             let from = request.from as usize;
@@ -316,7 +316,7 @@ fn id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-async fn receive(end: &Arc<End>, buf: &mut [u8]) -> Result<(), FsError> {
+async fn receive(end: &TcbArc<End>, buf: &mut [u8]) -> Result<(), FsError> {
     let len = buf.len();
     let mut at = |at: usize, f: &mut dyn FnMut(&mut [u8]) -> usize| {
         f(&mut buf[at..]);
@@ -324,13 +324,13 @@ async fn receive(end: &Arc<End>, buf: &mut [u8]) -> Result<(), FsError> {
     recv_exact(&**end, id(), len, &|| false, &mut at).await
 }
 
-async fn get<const N: usize>(end: &Arc<End>) -> Result<[u8; N], FsError> {
+async fn get<const N: usize>(end: &TcbArc<End>) -> Result<[u8; N], FsError> {
     let mut raw = [0; N];
     receive(end, &mut raw).await?;
     Ok(raw)
 }
 
-async fn transmit(end: &Arc<End>, data: &[u8]) -> Result<(), FsError> {
+async fn transmit(end: &TcbArc<End>, data: &[u8]) -> Result<(), FsError> {
     let at = |at: usize, f: &mut dyn FnMut(&[u8]) -> usize| {
         f(&data[at..]);
     };
@@ -522,7 +522,7 @@ impl Netlink {
     fn connect(
         &self,
         index: Option<u32>,
-        sockets: &[Arc<End>],
+        sockets: &[TcbArc<End>],
         more: &[(u16, u64)],
     ) -> Result<u32, i32> {
         let mut attrs = socket_list(sockets);
@@ -566,7 +566,7 @@ impl Netlink {
 }
 
 /// `NBD_ATTR_SOCKETS`, naming `sockets`.
-fn socket_list(sockets: &[Arc<End>]) -> Vec<u8> {
+fn socket_list(sockets: &[TcbArc<End>]) -> Vec<u8> {
     let mut list = Vec::new();
     let mut known = SOCKETS.lock();
     for socket in sockets {
@@ -727,7 +727,7 @@ async fn by_ioctl() -> Checked {
         refused == Err(FsError::InvalidData),
         "a start without a socket",
     )?;
-    let not = admin(Some(Arc::new(NoSocket)));
+    let not = admin(Some(TcbArc::new(NoSocket)));
     let refused = ioctl(&file, SET_SOCK, 3, &not).await;
     check(
         refused == Err(FsError::InvalidData),

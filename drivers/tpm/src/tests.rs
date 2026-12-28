@@ -1300,8 +1300,8 @@ mod smokes {
     fn smoke_tpm0_write_read_roundtrip() -> TestResult {
         use crate::devfs_bridge::{DevTpm0, TpmTransport};
         use alloc::sync::Arc;
-        use narf_lib::tcb_arena::TcbArc;
         use narf_filesystem::FileOps;
+        use narf_lib::tcb_arena::TcbArc;
 
         // Install mock transport
         crate::devfs_bridge::register_transport(Arc::new(GetRandomMock) as Arc<dyn TpmTransport>);

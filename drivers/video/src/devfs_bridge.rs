@@ -3574,8 +3574,8 @@ pub mod v4l2_tests {
             written: written.clone(),
         };
         let needed = (640u64 * 480 * 2).div_ceil(4096) * 4096;
-        m.installed.lock().push(Arc::new(file(needed - 1)));
-        m.installed.lock().push(Arc::new(file(needed)));
+        m.installed.lock().push(TcbArc::new(file(needed - 1)));
+        m.installed.lock().push(TcbArc::new(file(needed)));
         if queue_dmabuf(&dev, &m, 0) != eno(22) {
             return TestResult::Fail("QBUF of a dma-buf that is too short should be EINVAL");
         }
@@ -3632,7 +3632,7 @@ pub mod v4l2_tests {
         let Ok(page) = narf_memory::frame::alloc_frame() else {
             return TestResult::Skip("no frame");
         };
-        m.installed.lock().push(Arc::new(PageFile(page)));
+        m.installed.lock().push(TcbArc::new(PageFile(page)));
         let refused = queue_dmabuf(&importer, &m, 0) == eno(22)
             && importer.lock().buffers[0].frames.is_empty();
         m.installed.lock().clear();
@@ -3654,7 +3654,7 @@ pub mod v4l2_tests {
         if queue_dmabuf(&importer, &m, 0) != 0 {
             return TestResult::Fail("QBUF of a dma-buf should succeed");
         }
-        let file = Arc::downgrade(&m.installed_file(0));
+        let file = TcbArc::downgrade(&m.installed_file(0));
         m.installed.lock().clear();
         if file.upgrade().is_none() {
             return TestResult::Fail("a queued buffer let its dma-buf go");

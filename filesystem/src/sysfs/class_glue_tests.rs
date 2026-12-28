@@ -6,8 +6,8 @@
 
 //! A class device with a parent device: its directory, its three links.
 
-use narf_lib::tcb_arena::TcbArc;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 use super::*;
 use crate::sysfs::get_root;

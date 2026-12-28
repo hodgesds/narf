@@ -5,7 +5,7 @@
 //! Persist boot messages from the first successful writable root mount.
 
 use crate::{FileOps, FsError, FsInstance};
-use alloc::{format};
+use alloc::format;
 use core::fmt::Write;
 use narf_console::{klog, Writer};
 use narf_lib::mutex::Mutex;
