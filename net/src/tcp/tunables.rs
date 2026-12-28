@@ -38,7 +38,7 @@ pub(super) fn init_sock(t: &mut Tcb) {
 }
 
 /// `tcp_assign_congestion_control`.
-fn congestion_control(name: &str) -> Box<dyn CongestionControl> {
+pub(super) fn congestion_control(name: &str) -> Box<dyn CongestionControl> {
     match name {
         "cubic" => Box::new(Cubic),
         "bbr" => Box::new(Bbr),

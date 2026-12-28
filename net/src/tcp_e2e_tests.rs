@@ -2517,6 +2517,7 @@ fn smoke_tcp_e2e_ktls_device_tx() -> TestResult {
 }
 kernel_test_in!("net/ktls/device", smoke_tcp_e2e_ktls_device_tx);
 
+mod metrics;
 #[path = "tcp_bpf_tests.rs"]
 mod tcp_bpf_tests;
 mod time_wait;

@@ -12,6 +12,7 @@ use super::{
 };
 use crate::ipv6::addrs::{self, LOOPBACK};
 use crate::netlink_route::{RTN_LOCAL, RTN_MULTICAST};
+use crate::route::metrics::Metrics;
 use crate::route::{NoRoute, TABLE_LOCAL};
 
 /// The route that some packets take.
@@ -87,6 +88,26 @@ pub(crate) fn taken_in(
         mtu: known.map(|(mtu, _)| mtu),
         cached,
     })
+}
+
+/// The metrics of the route of the packets of `flow` to `dst`, out of `oif` alone if
+/// that is given; none where there is no route.
+pub(crate) fn metrics_in(
+    net_ns_id: u64,
+    dst: &[u8; 16],
+    oif: Option<&str>,
+    flow: &Flow6<'_>,
+) -> Metrics {
+    let tables = ROUTES.of(net_ns_id);
+    let mut tables = tables.lock();
+    let oif = oif.map_or(Oif::Any, Oif::Only);
+    match tables.lookup(net_ns_id, dst, oif, flow, &mut false) {
+        Some(Ok((id, node, at))) => tables
+            .table(id)
+            .map(|table| table.items(node)[at].metrics.get())
+            .unwrap_or_default(),
+        _ => Metrics::default(),
+    }
 }
 
 impl Taken {

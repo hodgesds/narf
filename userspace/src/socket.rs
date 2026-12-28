@@ -2789,7 +2789,7 @@ impl SocketFile {
         narf_net::tcp::core::set_memcg(id, self.memcg.lock().clone());
         self.tcp_share_port(id);
         narf_net::tcp_stack::set_rx_tstamp(id, self.rx_tstamp_wanted.load(Ordering::Acquire));
-        let opts = self.options.lock();
+        let mut opts = self.options.lock();
         for (name, value) in tcb_int_options(&opts) {
             let _ = narf_net::tcp_stack::setsockopt_int(id, name, value);
         }
@@ -2807,6 +2807,9 @@ impl SocketFile {
             narf_net::tcp_stack::TCP_CONGESTION,
             &opts.tcp_congestion,
         );
+        if let Some(name) = narf_net::tcp::dst::congestion_control_of_route(id) {
+            opts.tcp_congestion = String::from(name);
+        }
         // A user-set SO_SNDBUF / SO_RCVBUF (SOCK_*BUF_LOCK) sizes the queues.
         const SOCK_SNDBUF_LOCK: i32 = 1;
         const SOCK_RCVBUF_LOCK: i32 = 2;
@@ -10843,10 +10846,16 @@ impl SocketFile {
                     .split('\0')
                     .next()
                     .unwrap_or("");
-                if opts.tcp_congestion == n {
+                drop(opts);
+                let locked = self
+                    .kernel_tcb_id()
+                    .is_some_and(narf_net::tcp::dst::congestion_control_locked);
+                if locked {
+                    return SocketOpResult::Err(SockError::PermDenied);
+                }
+                if self.options.lock().tcp_congestion == n {
                     return SocketOpResult::Ok(0);
                 }
-                drop(opts);
                 // Only registered algorithms: accepting a name the stack cannot
                 // install would silently run another one.
                 let Some(algorithm) = narf_lib::sysctl::tcp::congestion_control_by_name(n) else {

@@ -75,6 +75,7 @@ use super::congestion::{
     default_cc, install as install_cc, seq_geq, seq_gt, seq_leq, seq_lt, AckSample, Bbr, Cc,
     CcError, CcState, CongestionControl, Cubic, Reno,
 };
+use super::dst;
 use super::options::{
     encode_data_options, encode_syn_options, OptionsState, ParsedOptions, SynOptionPolicy, MIN_MSS,
 };
@@ -223,6 +224,8 @@ pub struct Tcb {
     pub net_ns_id: u64,
     /// `sock_net(sk)->ipv4`: the sysctls of that namespace.
     pub ctl: Namespace,
+    /// The metrics of the route.
+    pub(super) dst: crate::route::metrics::Held,
     /// [`remove_tcb`] ran: the connection is in no table any more.
     pub removed: bool,
     /// Address family discriminator. IPv4 addresses remain in the compact
@@ -243,7 +246,7 @@ pub struct Tcb {
     pub remote_addr6: [u8; 16],
     /// `fl6->saddr` of the IPv6 route lookups, by which one of several equal
     /// routes is taken: 0 for a connection whose source came from its route.
-    route_src6: [u8; 16],
+    pub(super) route_src6: [u8; 16],
     pub remote_port: u16,
     /// The next hop's MAC; all-zero until the neighbour resolves, in which
     /// case `emit_tcb_frame` queues frames on it (`neigh_output`).
@@ -1308,6 +1311,7 @@ impl Tcb {
             id,
             net_ns_id: 0,
             ctl: Namespace::Initial,
+            dst: Default::default(),
             removed: false,
             is_ipv6: false,
             v4_mapped: false,
@@ -5445,6 +5449,7 @@ pub fn set_bound_device(id: u32, oif: u32) {
         t.egress = egress;
         // `sk_tx_queue_clear`.
         t.tx_bind = None;
+        dst::refresh(&mut t);
         // `tcp_current_mss`: segments have to fit the new device.
         if t.opts.peer_mss > max_mss {
             t.opts.peer_mss = max_mss;
@@ -5702,7 +5707,8 @@ fn emit_syn(arc: &Arc<IrqSafeSpinLock<Tcb>>, ack_too: bool, our_ts: u32) -> bool
         return false;
     };
     let (our_iss, ack, mut mss, our_wscale, peer_tsval, policy) = {
-        let t = arc.lock();
+        let mut t = arc.lock();
+        dst::begin(&mut t);
         (
             t.iss,
             t.rcv_nxt,
@@ -5962,6 +5968,9 @@ pub(crate) fn path_mss(t: &Tcb) -> u32 {
     let mut mss = u32::from(t.opts.peer_mss.max(super::options::MIN_MSS));
     if let Some(mtu) = mtu6(t) {
         mss = mss.min(mtu_to_mss6(mtu));
+    }
+    if let Some(route) = dst::mss_of_route(t) {
+        mss = mss.min(route.max(u32::from(MIN_MSS)));
     }
     if t.loss.mtup_mss != 0 {
         // `tcp_sync_mss`: at most `icsk_mtup.search_low` while probing.
@@ -6324,6 +6333,7 @@ fn dst_reset(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     let (way, local, peer) = {
         let mut t = arc.lock();
         t.loss.route_stale = false;
+        dst::refresh(&mut t);
         if t.unheard {
             return;
         }
@@ -9778,7 +9788,7 @@ fn schedule_ack(arc: &Arc<IrqSafeSpinLock<Tcb>>, need: AckNeed) {
         AckNeed::Data => {
             let mut t = arc.lock();
             let full_frame = t.rcv_nxt.wrapping_sub(t.rcv_wup) > rcv_mss(&t);
-            if core::mem::take(&mut t.ack_now) || full_frame {
+            if core::mem::take(&mut t.ack_now) || full_frame || dst::wants_quick_acks(&t) {
                 true
             } else if t.quickack_left > 0 {
                 t.quickack_left = t.quickack_left.saturating_sub(1);

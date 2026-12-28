@@ -1559,6 +1559,17 @@ table exists from its first route until its namespace ends; where there are 256,
 Table numbers have 32 bits
 (`RTA_TABLE`, `FRA_TABLE`), and table 0 in a route request is main.
 
+**Metrics of a route.** `route::metrics::Metrics` are the values of RTA_METRICS, each
+with a lock (`RTAX_LOCK`). A route of either family keeps those of its RTM_NEWROUTE,
+within the bounds of `ip_metrics_convert`, which refuses an unknown one (`EINVAL`),
+and dumps and RTM_GETROUTE show them. RTM_DELROUTE of an IPv4 route compares the ones
+that it names (`fib_metrics_match`), and two IPv4 routes that differ in them are two
+routes (`fib_find_info`). `tcp::dst` gives them to the connections that take the
+route: `RTAX_ADVMSS` and `RTAX_MTU` bound the segments, `RTAX_INITCWND` is the first
+window, `RTAX_QUICKACK` has every segment acknowledged, a locked `RTAX_RTO_MIN` is the
+shortest timeout, and `RTAX_CC_ALGO` is the congestion control, which a socket may
+change unless it is locked (`EPERM`).
+
 **Routes with several next hops.** RTA_MULTIPATH gives a route next hops, each
 with a device or a gateway that is checked as that of a route with one, its own
 RTNH_F_ONLINK and a weight of 1 to 256. An IPv4 one is one route (`route::Hop`):

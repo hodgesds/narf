@@ -2203,6 +2203,7 @@ pub(crate) fn syn_sent(t: &mut Tcb) {
 /// record, `tcp_ack_update_rtt`, and the windows that `tcp_init_transfer` starts
 /// from. `tsecr` is the timestamp the peer echoed.
 pub(crate) fn syn_acked(t: &mut Tcb, tsecr: Option<u32>) {
+    super::dst::refresh(t);
     let syn = t.retx_queue.pop_front();
     if let Some(syn) = syn {
         t.flightsize = t.flightsize.saturating_sub(syn.len);
@@ -2229,7 +2230,7 @@ pub(crate) fn syn_acked(t: &mut Tcb, tsecr: Option<u32>) {
     let timed_out = t.loss.undo_marker.is_some() && !spurious;
     let segs = match t.total_retrans > 1 && timed_out {
         true => 1,
-        false => 10,
+        false => super::dst::init_cwnd(t),
     };
     // "ssthresh may have been reduced unnecessarily during. 3WHS. Restore it
     // back to its initial default."

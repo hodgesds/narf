@@ -25,11 +25,11 @@
 //! 4. [`ip_finish_output`]: a datagram that fits goes out as is — no copy, no
 //!    allocation; a larger one is split by `ip_do_fragment`'s slow path.
 //!
-//! NARF has no route MTU metrics and no PMTU exception cache, so
-//! `dst4_mtu()` (what `ip_sk_use_pmtu` sockets use) and the device MTU (what
-//! PROBE / INTERFACE / OMIT sockets use) are the same number here: the egress
-//! interface's MTU clamped to `IP_MAX_MTU`. For the same reason no route
-//! has a locked MTU, so `ip_dont_fragment` is true for every WANT socket.
+//! The MTU of a route (`RTAX_MTU`) counts for TCP (`tcp::dst`) and not here, and
+//! there is no PMTU exception cache, so `dst4_mtu()` (what `ip_sk_use_pmtu`
+//! sockets use) and the device MTU (what PROBE / INTERFACE / OMIT sockets use) are
+//! the same number here: the egress interface's MTU clamped to `IP_MAX_MTU`. For
+//! the same reason `ip_dont_fragment` is true for every WANT socket.
 
 use crate::tcb_map::TcbMap;
 use alloc::vec::Vec;
@@ -76,8 +76,8 @@ pub fn ip_sk_ignore_df(pmtudisc: i32) -> bool {
     pmtudisc < IP_PMTUDISC_DO || pmtudisc == IP_PMTUDISC_OMIT
 }
 
-/// `ip_dont_fragment`: DO, or WANT on a route whose MTU is not locked. NARF
-/// has no locked route MTUs (no `RTAX_MTU` lock, no `rt_mtu_locked`).
+/// `ip_dont_fragment`: DO, or WANT on a route whose MTU is not locked. The lock of
+/// `RTAX_MTU` is not looked at here, and there is no `rt_mtu_locked`.
 #[inline]
 pub fn ip_dont_fragment(pmtudisc: i32) -> bool {
     pmtudisc == IP_PMTUDISC_DO || pmtudisc == IP_PMTUDISC_WANT
