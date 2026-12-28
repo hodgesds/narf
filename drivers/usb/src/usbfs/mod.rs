@@ -45,6 +45,7 @@ use narf_filesystem::{
 };
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbChunks;
 
 use crate::usbdev::{self, Owner, RootHub, UsbDev};
 use crate::xhci::PortSpeed;
@@ -776,15 +777,18 @@ pub struct Shared {
 pub struct UsbfsFile(Arc<Shared>);
 
 static NEXT_FILE: AtomicU64 = AtomicU64::new(1);
-static OPEN: IrqSafeSpinLock<Vec<Weak<Shared>>> = IrqSafeSpinLock::new(Vec::new());
+static OPEN: IrqSafeSpinLock<TcbChunks<Weak<Shared>>> = IrqSafeSpinLock::new(TcbChunks::new());
 
 /// Port claims (`hub->ports[i]->port_owner`): hub, port, owning file.
 static PORT_OWNERS: IrqSafeSpinLock<Vec<(NodeKey, u8, u64)>> = IrqSafeSpinLock::new(Vec::new());
 
 fn open_files() -> Vec<Arc<Shared>> {
-    let mut open = OPEN.lock();
-    open.retain(|w| w.strong_count() > 0);
-    open.iter().filter_map(Weak::upgrade).collect()
+    OPEN.lock().retain(|w| w.strong_count() > 0);
+    narf_lib::sync::snapshot_pre_reserved(
+        || OPEN.lock(),
+        |open| open.len(),
+        |open, files| files.extend(open.iter().filter_map(Weak::upgrade)),
+    )
 }
 
 /// `usbfs`'s `driver_disconnect` for an unbind the kernel forces (a

@@ -18,6 +18,7 @@ use narf_lib::{
     mutex::{Mutex, MutexGuard},
     readiness::Readiness,
     sync::IrqSafeSpinLock,
+    tcb_map::TcbChunks,
 };
 
 /// How long a call that cannot sleep waits for whoever has the stream.
@@ -302,7 +303,16 @@ impl core::fmt::Debug for Pcm {
             .finish()
     }
 }
-static STREAMS: IrqSafeSpinLock<Vec<Weak<Pcm>>> = IrqSafeSpinLock::new(Vec::new());
+static STREAMS: IrqSafeSpinLock<TcbChunks<Weak<Pcm>>> = IrqSafeSpinLock::new(TcbChunks::new());
+
+/// Every open stream file.
+fn streams() -> Vec<Arc<Pcm>> {
+    narf_lib::sync::snapshot_pre_reserved(
+        || STREAMS.lock(),
+        |streams| streams.len(),
+        |streams, open| open.extend(streams.iter().filter_map(Weak::upgrade)),
+    )
+}
 
 /// A `/proc/asound/cardN/pcmMx/sub0` runtime file.
 #[derive(Copy, Clone, Debug)]
@@ -322,8 +332,7 @@ pub(crate) fn proc_substream(
     capture: bool,
     file: SubstreamFile,
 ) -> alloc::string::String {
-    let streams = STREAMS.lock().clone();
-    for pcm in streams.iter().filter_map(Weak::upgrade) {
+    for pcm in streams() {
         if pcm.card != card
             || pcm.device != device
             || pcm.capture != capture
@@ -440,12 +449,8 @@ impl Runtime {
 /// The card's open files find it gone from now on. [`disconnect`] tells those
 /// that wait, once no lock is held: whoever is told may stop the hardware.
 pub(crate) fn remove_card(card: u32) -> Vec<Arc<Pcm>> {
-    let streams: Vec<_> = STREAMS
-        .lock()
-        .iter()
-        .filter_map(Weak::upgrade)
-        .filter(|pcm| pcm.card == card)
-        .collect();
+    let mut streams = streams();
+    streams.retain(|pcm| pcm.card == card);
     for pcm in &streams {
         pcm.gone.store(true, Ordering::Release);
         // It leaves the files it was linked to.
@@ -461,15 +466,9 @@ pub(crate) fn disconnect(streams: Vec<Arc<Pcm>>) {
 }
 static PUMP_INSTALLED: AtomicBool = AtomicBool::new(false);
 fn pump() {
-    let streams = {
-        let mut list = STREAMS.lock();
-        list.retain(|s| s.strong_count() != 0);
-        list.clone()
-    };
-    for weak in streams {
-        if let Some(pcm) = weak.upgrade() {
-            pcm.refresh();
-        }
+    STREAMS.lock().retain(|s| s.strong_count() != 0);
+    for pcm in streams() {
+        pcm.refresh();
     }
 }
 impl Pcm {

@@ -1004,7 +1004,8 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
 
     /// The directory at `cluster` is now in the one whose `ancestors` are `dir`.
     pub(crate) fn note_moved_dir(&self, cluster: u32, dir: &[u32]) {
-        self.moved_dirs.lock().insert(cluster, dir.to_vec());
+        let dir = dir.to_vec();
+        self.moved_dirs.lock().insert(cluster, dir);
     }
 
     /// What was at `cluster` is removed. Another directory may come to be there.

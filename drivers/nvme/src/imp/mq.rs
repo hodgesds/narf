@@ -65,7 +65,7 @@ use narf_io::pool::DmaPool;
 use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::tcb_arena::TcbDeque;
+use narf_lib::tcb_map::TcbQueue;
 use narf_time::device_timer::DeviceTimer;
 use narf_time::timer as wheel;
 
@@ -224,7 +224,7 @@ pub enum CmdOutcome {
 struct TagState {
     free: VecDeque<u16>,
     /// Oldest first, each with its [`TagWait::id`].
-    waiters: TcbDeque<(u64, Waker)>,
+    waiters: TcbQueue<(u64, Waker)>,
 }
 
 struct CqState {
@@ -375,7 +375,7 @@ impl IoQueue {
             cq_cursor: AtomicU32::new(1 << 16),
             tags: IrqSafeSpinLock::new(TagState {
                 free,
-                waiters: TcbDeque::with_capacity(tags),
+                waiters: TcbQueue::new(),
             }),
             slots: slots.into_boxed_slice(),
             prp_pool: DmaPool::new_for(
