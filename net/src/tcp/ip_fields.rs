@@ -53,6 +53,8 @@ pub struct IpFields {
     /// `IP_RECVERR` and `IPV6_RECVERR`: the socket hears of ICMP errors at once.
     pub recverr: bool,
     pub recverr6: bool,
+    /// What an AF_INET6 socket asked to know of the packets.
+    pub wanted: super::pkt_options::Wanted,
 }
 
 impl Default for IpFields {
@@ -68,6 +70,7 @@ impl Default for IpFields {
             flow_label: 0,
             recverr: false,
             recverr6: false,
+            wanted: Default::default(),
         }
     }
 }
@@ -136,6 +139,8 @@ pub struct Arrived {
     pub ttl: u8,
     /// Its type of service or traffic class.
     pub tos: u8,
+    /// The flow label of a packet of IPv6.
+    pub flow_label: u32,
 }
 
 impl Arrived {
@@ -145,7 +150,13 @@ impl Arrived {
             dif,
             ttl: u8::MAX,
             tos: 0,
+            flow_label: 0,
         }
+    }
+
+    /// `ip6_flowinfo`: the traffic class and the flow label.
+    pub fn flowinfo(&self) -> u32 {
+        flowinfo(self.tos, self.flow_label)
     }
 }
 
@@ -158,6 +169,7 @@ pub(super) fn set(t: &mut Tcb, fields: IpFields) {
     if fields.min_ttl != 0 || fields.min_hop_limit != 0 {
         MINIMUM_ASKED.store(true, Ordering::Relaxed);
     }
+    super::pkt_options::want(&fields.wanted);
     t.ip = fields;
 }
 

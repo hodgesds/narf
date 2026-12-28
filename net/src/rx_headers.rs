@@ -37,7 +37,7 @@ const IPV6_RTHDR: i32 = 57;
 const IPV6_DSTOPTS: i32 = 59;
 
 /// Which of the headers a socket asked for (`np->rxopt`).
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Asked {
     pub flowinfo: bool,
     pub hop: bool,
@@ -109,6 +109,18 @@ impl RxHeaders {
         }
         let packet = headers.whole(&[0; 16], destination, protocol, 0, traffic_class, &[]);
         Self::of(&packet, packet.len(), 0)
+    }
+
+    /// `ipv6_opt_accepted`: whether the packet has one of those that are `asked` for.
+    #[must_use]
+    pub fn has(&self, asked: &Asked) -> bool {
+        (asked.flowinfo && self.flowinfo != 0)
+            || self.each().any(|(protocol, _)| match protocol {
+                NEXT_HEADER_HBH => asked.hop || asked.old_hop,
+                NEXT_HEADER_DESTINATION_OPTIONS => asked.destination || asked.old_destination,
+                NEXT_HEADER_ROUTING => asked.routing || asked.old_routing,
+                _ => false,
+            })
     }
 
     /// The extension headers with their protocols, in their order.

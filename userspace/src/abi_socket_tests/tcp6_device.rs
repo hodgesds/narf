@@ -594,7 +594,11 @@ fn arrive6(port: u16, seq: u32, flags: u8, tos: u8, ttl: u8) {
     };
     let sum = narf_net::pkt_ipv6::pseudo_checksum(ula(2), NIC_ADDR, 6, &header.encode());
     header.checksum = sum;
-    let rx = narf_net::tcp::ip_fields::Arrived { dif: 0, ttl, tos };
+    let rx = narf_net::tcp::ip_fields::Arrived {
+        ttl,
+        tos,
+        ..narf_net::tcp::ip_fields::Arrived::on(0)
+    };
     narf_net::tcp::core::handle_segment6_from(0, ula(2), NIC_ADDR, &header.encode(), rx);
 }
 

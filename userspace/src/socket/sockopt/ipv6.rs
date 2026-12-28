@@ -427,8 +427,8 @@ impl SocketFile {
                 if self.kind != SOCK_STREAM {
                     return Some(ENOPROTOOPT_R);
                 }
-                // LINUX-GAP: IPV6_2292PKTOPTIONS — no cmsgs are synthesised.
-                return Some(SocketOpResult::OptValue { n: 0 });
+                drop(o);
+                return Some(self.ipv6_pktoptions(buf));
             }
             super::IPV6_UNICAST_HOPS => {
                 if o.ipv6_unicast_hops < 0 {

@@ -1132,6 +1132,7 @@ fn local_deliver_finish(
                     dif: iface::ifindex_of(iface_in).unwrap_or(0),
                     ttl,
                     tos,
+                    flow_label: 0,
                 },
             )
         }

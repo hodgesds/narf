@@ -2973,7 +2973,8 @@ fn dispatch_l4(
     err_ctx: Icmp6ErrorCtx<'_>,
 ) -> bool {
     let csum_unnecessary = err_ctx.csum_unnecessary;
-    let _headers = (proto != NEXT_HEADER_TCP).then(|| {
+    let asked = proto != NEXT_HEADER_TCP || crate::tcp::pkt_options::wanted();
+    let _headers = asked.then(|| {
         let transport = err_ctx.invoking.len().saturating_sub(l4.len());
         let headers = RxHeaders::of(err_ctx.invoking, transport, err_ctx.frag_max);
         crate::rx_headers::RxHeadersScope::enter(headers)
@@ -2992,7 +2993,16 @@ fn dispatch_l4(
         }
         NEXT_HEADER_UDP => handle_udp6(net_ns_id, iface, src_ip, dst_ip, meta, l4, err_ctx),
         NEXT_HEADER_TCP => {
-            handle_tcp6(net_ns_id, iface, src_ip, dst_ip, meta, l4, csum_unnecessary)
+            let flow_label = flowinfo_of(err_ctx.invoking) & 0x000f_ffff;
+            handle_tcp6(
+                net_ns_id,
+                iface,
+                src_ip,
+                dst_ip,
+                (meta, flow_label),
+                l4,
+                csum_unnecessary,
+            )
         }
         _ => false,
     }
@@ -3003,7 +3013,7 @@ fn handle_tcp6(
     iface: &str,
     src_ip: [u8; 16],
     dst_ip: [u8; 16],
-    meta: crate::udp_sock::RxIpMeta,
+    (meta, flow_label): (crate::udp_sock::RxIpMeta, u32),
     segment: &[u8],
     csum_unnecessary: bool,
 ) -> bool {
@@ -3017,6 +3027,7 @@ fn handle_tcp6(
         dif: crate::iface::ifindex_of_in(net_ns_id, iface).unwrap_or(0),
         ttl: meta.ttl,
         tos: meta.tos,
+        flow_label,
     };
     crate::tcp::core::handle_segment6_from(net_ns_id, src_ip, dst_ip, segment, rx);
     true

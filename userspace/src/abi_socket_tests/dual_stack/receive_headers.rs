@@ -29,7 +29,7 @@ const RECVDSTOPTS: u64 = 58;
 
 /// Headers with one PadN option, which hop-by-hop options and destination options begin
 /// a packet with, and what names the protocol behind each.
-const HOP: [u8; 8] = [60, 0, 1, 4, 0, 0, 0, 0];
+pub(super) const HOP: [u8; 8] = [60, 0, 1, 4, 0, 0, 0, 0];
 const DST: [u8; 8] = [0, 0, 1, 4, 0, 0, 0, 0];
 
 fn ask_for(fd: u64, options: &[u64]) -> Result<(), &'static str> {
@@ -43,7 +43,7 @@ fn ask_for(fd: u64, options: &[u64]) -> Result<(), &'static str> {
 
 /// `message` of `protocol` from [`PEER6`], with the flow label 0x12345 and both of [`HOP`]
 /// and [`DST`], arrives.
-fn arrives(protocol: u8, message: &[u8]) {
+pub(super) fn arrives(protocol: u8, message: &[u8]) {
     let length = (16 + message.len()) as u8;
     let mut packet = Vec::from([0x60, 1, 0x23, 0x45, 0, length, 0, 57]);
     packet.extend_from_slice(&PEER6);

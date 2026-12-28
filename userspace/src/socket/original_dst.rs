@@ -20,7 +20,7 @@ const SOCKADDR_IN: usize = 16;
 const SOCKADDR_IN6: usize = 28;
 
 /// `inet_rcv_saddr` or `inet_daddr` with its port. An IPv6 address is none.
-fn place4(name: &SockAddr) -> Option<Place<[u8; 4]>> {
+pub(super) fn place4(name: &SockAddr) -> Option<Place<[u8; 4]>> {
     if let Some((ip, port)) = parse_sockaddr_in(name) {
         return Some((ip.to_be_bytes(), port));
     }
@@ -29,7 +29,7 @@ fn place4(name: &SockAddr) -> Option<Place<[u8; 4]>> {
 }
 
 /// `sk_v6_rcv_saddr` or `sk_v6_daddr` with its port.
-fn place6(name: &SockAddr) -> Option<Place<[u8; 16]>> {
+pub(super) fn place6(name: &SockAddr) -> Option<Place<[u8; 16]>> {
     if name.family != AF_INET6 {
         return None;
     }
@@ -79,7 +79,7 @@ impl SocketFile {
     }
 
     /// The names of both ends, also of a connection that is not established yet.
-    fn both_ends(&self) -> Option<(SockAddr, SockAddr)> {
+    pub(super) fn both_ends(&self) -> Option<(SockAddr, SockAddr)> {
         let Some(id) = self.kernel_tcb_id() else {
             return Some((self.local_addr()?, self.peer_addr()?));
         };

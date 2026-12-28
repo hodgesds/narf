@@ -400,9 +400,8 @@ impl SocketFile {
                 if self.kind != SOCK_STREAM {
                     return Some(ENOPROTOOPT_R);
                 }
-                // LINUX-GAP: do_ip_getsockopt IP_PKTOPTIONS — no cmsgs are
-                // synthesised; the control buffer comes back empty.
-                return Some(SocketOpResult::OptValue { n: 0 });
+                drop(o);
+                return Some(self.ip_pktoptions(buf));
             }
             IP_PROTOCOL => {
                 drop(o);

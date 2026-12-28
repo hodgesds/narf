@@ -79,7 +79,11 @@ fn arrive(ports: (u16, u16), seq: u32, ack: u32, flags: u8, data: &[u8], (tos, t
     header.checksum = narf_net::pkt_tcp::ipv4_pseudo_checksum(PEER, NIC_ADDR, &segment);
     let mut segment = header.encode();
     segment.extend_from_slice(data);
-    let rx = Arrived { dif: 0, ttl, tos };
+    let rx = Arrived {
+        ttl,
+        tos,
+        ..Arrived::on(0)
+    };
     narf_net::tcp::core::handle_segment_from(0, PEER, NIC_ADDR, &segment, rx);
 }
 

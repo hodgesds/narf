@@ -5196,6 +5196,13 @@ datagram}.c` (`userspace/src/socket/inet_dgram.rs` cites each errno):
   whatever `IP_RECVERR` says, with the segment from its TCP header on (`opening4`,
   `opening6`; `tcp_v4_err`, `tcp_v6_err`), and so is that nobody answers for the next
   hop. To read it there takes it out of `SO_ERROR`.
+- `IP_PKTOPTIONS` and `IPV6_2292PKTOPTIONS` of a stream socket are control messages in
+  the buffer of `getsockopt` for what it asked to receive (`socket/pkt_options.rs`):
+  with IPv4 how the segment arrived that opened an accepted connection, with IPv6 also
+  what the last segment in order had, and its whole packet if that had extension headers
+  or a flow label that the socket asked for (`narf_net::tcp::pkt_options`,
+  `tcp_v6_do_rcv`), first the SYN. A connection that the socket opened begins with no
+  device and a TTL of 1. Other sockets have `ENOPROTOOPT`.
 - `shutdown` with an invalid `how` is `EINVAL`, and on an unconnected socket
   sets the bits but returns `ENOTCONN`. `listen`/`accept` are `EOPNOTSUPP`.
   `getsockname` on an unbound socket is `0.0.0.0:0`. Addresses are returned

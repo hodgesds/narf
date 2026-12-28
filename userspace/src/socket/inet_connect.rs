@@ -358,6 +358,13 @@ impl SocketFile {
         let v6 = to.is_ipv6();
         let fields = options.ip_fields();
         let fields = fields.of_child(self.net_ns_id(), v6, if v6 { syn.tclass } else { syn.tos });
+        *child.packets_within_host.lock() = Some(pkt_options::of_accepted(
+            self.net_ns_id(),
+            &syn,
+            &fields,
+            to,
+            dev,
+        ));
         options.ip_tos = u32::from(fields.tos);
         options.ext.ipv6_tclass = i32::from(fields.tclass);
         *child.options.lock() = options;

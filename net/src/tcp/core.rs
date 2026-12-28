@@ -155,6 +155,7 @@ fn rxtx_note_tx() {
 }
 use super::ip_fields::{self, Arrived, IpFields};
 use super::mib::{self, Mib};
+use super::pkt_options::{self, Packets};
 use super::sack::{SackBlock, SackBook, SenderScoreboard};
 use super::socket_buf::{RecvBuf, SendBuf, DEFAULT_RCV_BUF, DEFAULT_SND_BUF};
 use super::state_machine::{DropCause, Shutdown, TcpState};
@@ -272,6 +273,8 @@ pub struct Tcb {
     /// What the socket says for IP headers. A passive child has that of its
     /// listener ([`IpFields::of_child`]).
     pub ip: IpFields,
+    /// What `IP_PKTOPTIONS` and `IPV6_2292PKTOPTIONS` say.
+    pub(super) packets: Packets,
     /// `inet->inet_id`: the identification of the next IPv4 segment.
     pub(super) ip_id: AtomicU16,
     /// The type of service or traffic class of the segment that came last.
@@ -1338,6 +1341,7 @@ impl Tcb {
             priority: 0,
             route_by: crate::route::RouteBy::default(),
             ip: IpFields::default(),
+            packets: Packets::default(),
             ip_id: AtomicU16::new(crate::ip_output::get_random_u16()),
             rcv_tos: 0,
             port_sharing: PortSharing::default(),
@@ -7502,7 +7506,7 @@ pub fn handle_segment_from(
         if crate::rps::rfs_needed() {
             crate::rps::sock_rps_save_rxhash(arc.lock().id);
         }
-        process_in_state(&arc, src, dst, &hdr, segment, rx.tos);
+        process_in_state(&arc, src, dst, &hdr, segment, rx);
         // An ESP-in-TCP stream (`TCP_ULP` "espintcp") parses what came in.
         if crate::xfrm::espintcp::any() {
             let id = arc.lock().id;
@@ -7568,7 +7572,14 @@ pub fn handle_segment6_from(
         if crate::rps::rfs_needed() {
             crate::rps::sock_rps_save_rxhash(arc.lock().id);
         }
-        process_in_state(&arc, [0; 4], [0; 4], &hdr, segment, rx.tos);
+        // The segment that opens a connection for a listener is not looked at.
+        let looked_at = pkt_options::wanted() && !is_opened_by_listener(&arc.lock());
+        process_in_state(&arc, [0; 4], [0; 4], &hdr, segment, rx);
+        if looked_at {
+            let payload_len = segment.len().saturating_sub(hdr.header_len as usize);
+            let end = hdr.sequence.wrapping_add(seg_len(&hdr, payload_len));
+            pkt_options::after_segment(&arc, end, rx);
+        }
         if crate::xfrm::espintcp::any() {
             let id = arc.lock().id;
             crate::xfrm::espintcp::after_segment(id, dif);
@@ -7818,6 +7829,8 @@ struct ListenerParams {
     timers: InheritedTimers,
     /// Those of the child.
     ip: IpFields,
+    /// How the SYN arrived.
+    arrived: Arrived,
     /// `TCP_SKB_CB(skb)->tcp_tw_isn`: our initial sequence number when the SYN
     /// reopens a TIME-WAIT connection.
     tw_isn: Option<u32>,
@@ -7842,6 +7855,7 @@ impl ListenerParams {
                 ..way_of(&l)
             },
             ip: l.ip.of_child(l.net_ns_id, v6, rx.tos),
+            arrived: rx,
             priority: l.priority,
             max_pacing_rate: l.max_pacing_rate,
             port_sharing: l.port_sharing,
@@ -7856,6 +7870,8 @@ impl ListenerParams {
         child.oif = self.way.oif;
         child.route_by = self.way.by;
         child.ip = self.ip;
+        let headers = crate::rx_headers::current();
+        child.packets = Packets::of_syn(self.ip.wanted, child.is_ipv6, self.arrived, &headers);
         child.priority = self.priority;
         child.max_pacing_rate = self.max_pacing_rate;
         // `__inet_inherit_port`.
@@ -7904,7 +7920,7 @@ fn accept_into_listen(
                         return;
                     }
                     if let Some(child) = open_cookie_child4(&listener, src, dst, hdr, opts) {
-                        process_in_state(&child, src, dst, hdr, segment, rx.tos);
+                        process_in_state(&child, src, dst, hdr, segment, rx);
                     }
                     return;
                 }
@@ -8069,7 +8085,7 @@ fn accept_into_listen6(
                         return;
                     }
                     if let Some(child) = open_cookie_child6(&listener, src, dst, hdr, opts) {
-                        process_in_state(&child, [0; 4], [0; 4], hdr, segment, rx.tos);
+                        process_in_state(&child, [0; 4], [0; 4], hdr, segment, rx);
                     }
                     return;
                 }
@@ -8206,6 +8222,11 @@ fn time_wait_accepts_syn(
     new.then(|| t.snd_nxt.wrapping_add(65535 + 2))
 }
 
+/// Whether `t` is a connection that a listener has not opened yet.
+fn is_opened_by_listener(t: &Tcb) -> bool {
+    t.state == TcpState::SynReceived && t.parent_listener.is_some()
+}
+
 /// State-aware processing of an arrived segment.
 fn process_in_state(
     arc: &Arc<IrqSafeSpinLock<Tcb>>,
@@ -8213,7 +8234,7 @@ fn process_in_state(
     dst: [u8; 4],
     hdr: &TcpHeader,
     segment: &[u8],
-    tos: u8,
+    rx: Arrived,
 ) {
     let _ = (src, dst);
     let payload_off = hdr.header_len as usize;
@@ -8240,7 +8261,11 @@ fn process_in_state(
     // A segment refused here changes nothing, `ts_recent` included.
     let verdict = {
         let mut t = arc.lock();
-        t.rcv_tos = tos;
+        t.rcv_tos = rx.tos;
+        if is_opened_by_listener(&t) {
+            let v6 = t.is_ipv6;
+            t.packets.open(v6, rx);
+        }
         match check_req(&t, hdr, payload.len(), parsed.timestamps) {
             ReqCheck::Pass => {
                 let tsval = parsed.timestamps.map(|(tsval, _)| tsval);

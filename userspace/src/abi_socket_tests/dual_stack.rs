@@ -25,6 +25,7 @@ mod listener;
 mod original_dst;
 mod path_mtu;
 mod ping6;
+mod pkt_options;
 mod receive_headers;
 mod send_messages;
 

@@ -64,6 +64,7 @@ mod netlink_port;
 mod netlink_queue;
 mod optmem;
 mod original_dst;
+mod pkt_options;
 mod pmtu;
 #[cfg(feature = "kernel-test")]
 mod queue_limit_tests;
@@ -1443,6 +1444,8 @@ pub struct SocketFile {
     /// Bytes a loopback stream end has written: its `write_seq` for
     /// `SOF_TIMESTAMPING_OPT_ID` (initial sequence 0).
     loopback_tx_seq: AtomicU32,
+    /// What a socket that accepted a connection within the host knows of its packets.
+    packets_within_host: IrqSafeSpinLock<Option<narf_net::tcp::pkt_options::Packets>>,
     /// Per-task `tcp_recv_timestamp` control messages of the read in flight.
     tcp_rx_tstamp: IrqSafeSpinLock<BTreeMap<u64, Vec<narf_net::sock_tstamp::Cmsg>>>,
     /// The socket asks for receive timestamps (`SO_TIMESTAMP*`, or
@@ -1863,6 +1866,12 @@ impl SockOptions {
             flow_label: self.ext.ipv6_flow_label,
             recverr: self.ext.ip_recverr,
             recverr6: self.ipv6_recverr,
+            wanted: narf_net::tcp::pkt_options::Wanted {
+                info: self.ipv6_recvpktinfo || self.ext.ipv6_2292pktinfo,
+                hop_limit: self.ipv6_recvhoplimit || self.ext.ipv6_2292hoplimit,
+                class: self.ext.ipv6_recvtclass,
+                headers: self.ext.asked_headers(),
+            },
         }
     }
 
@@ -3110,6 +3119,7 @@ impl SocketFile {
             )),
             send_tscmsg: IrqSafeSpinLock::new(BTreeMap::new()),
             loopback_tx_seq: AtomicU32::new(0),
+            packets_within_host: IrqSafeSpinLock::new(None),
             tcp_rx_tstamp: IrqSafeSpinLock::new(BTreeMap::new()),
             rx_tstamp_wanted: AtomicBool::new(false),
             inet_id: core::sync::atomic::AtomicU16::new(0),
