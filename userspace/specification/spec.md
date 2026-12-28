@@ -3310,21 +3310,42 @@ The handle of a file on cgroupfs is its 64-bit id with the type `FILEID_KERNFS`
 and nothing else, however large the buffer is (`kernfs_encode_fh`); a buffer
 under 8 bytes is `EOVERFLOW` with the size and the mount id written, and one over
 `MAX_HANDLE_SZ` is `EINVAL`. `open_by_handle_at` on a directory of a cgroupfs
-mount opens the cgroup with that id, `ESTALE` once it is removed. LINUX-GAP: not
-the files in it.
+mount opens the cgroup or the file in one with that id, `ESTALE` once it is removed.
 Any other handle (`file_handle::FileHandle`) is the inode number and what tells the
 inode from others with that number, as `FILEID_INO64_GEN` or, where that has no room
 for it, a type of NARF's own. It names the inode whatever path it was made by, and is
 what fanotify and `fdinfo` report. A filesystem whose files Linux cannot find by a
-handle (`file_handle::can_decode`) has one with `AT_HANDLE_FID` alone (`EOPNOTSUPP`
-otherwise). `open_by_handle_at` finds the inode on the mount of `mount_fd` and is
-`ESTALE` if it is not there. LINUX-GAP: a filesystem cannot be asked for an inode by
-number, so the last 1024 places of inodes with a handle, the open files, and then all
-of the mount are looked through. A file without a name is found while it is open on that
-mount, and is opened again as one that a `/proc/<pid>/fd` link leads to.
+handle (`file_handle::exports`) has one with `AT_HANDLE_FID` alone (`EOPNOTSUPP`
+otherwise), and so do pipes, sockets and anonymous inodes. The mount id is the one in
+`mountinfo`, with `AT_HANDLE_MNT_ID_UNIQUE` the 64-bit one that `statmount(2)` takes.
+A pidfd, a namespace and a memfd are on a mount that only the kernel has
+(`PseudoFs::mount_id`), which `statx(2)` and `fdinfo` tell too.
+With `AT_HANDLE_CONNECTABLE` the type of the handle has `FILEID_IS_CONNECTABLE`, and
+`FILEID_IS_DIR` for a directory (`EOPNOTSUPP` on tmpfs, nsfs and pidfs, which have no
+`fh_to_parent`).
+
+`open_by_handle_at` checks the header of the handle (`EFAULT`, `EINVAL`, also for an
+unknown flag in its type), then `mount_fd` (`EBADF`, also for an `O_PATH` file), then
+the caller. It finds the inode on the mount of `mount_fd` and is `ESTALE` if it is not
+there, if it is no directory where the handle has `FILEID_IS_DIR`, or if it is not at
+or below `mount_fd` where the handle has `FILEID_IS_CONNECTABLE`. A filesystem cannot
+be asked for an inode by number, so the last 1024 places of inodes with a handle, the
+open files, and then all of the mount are looked through, but not a FUSE mount whose
+server does not offer that (`FUSE_EXPORT_SUPPORT`). A file without a name is
+found while it is open on that mount, and is opened again as one that a
+`/proc/<pid>/fd` link leads to.
 `open_by_handle_at(2)` needs `CAP_DAC_READ_SEARCH` in the initial user
-namespace, except for a namespace handle, which has nsfs's own rule. Linux's
-relaxation for a caller privileged over the mount is not offered.
+namespace. Without it, a caller with that capability in its own user namespace opens
+directories with `O_DIRECTORY` if it is privileged over the filesystem, or over the
+mount namespace that `mount_fd` is of with nothing locked in place there; in the
+second case only directories below `mount_fd`. Its user namespace has to map the
+owners of the directory and of those above it (`may_decode_fh`,
+`vfs_dentry_acceptable`).
+A handle of a namespace or a process is looked up from nsfs or pidfs, by
+`FD_NSFS_ROOT`, `FD_PIDFS_ROOT` or a descriptor of such a file, with their own rule:
+a namespace that the caller is in, or any for who sees all of them, and a process that
+the caller's PID namespace has and that is not reaped. A pidfd takes `O_NONBLOCK`,
+`PIDFD_THREAD` and `O_CLOEXEC`, `EINVAL` for another flag.
 Following `/proc/<pid>/ns/<type>` takes ptrace access to the process
 (`proc_ns_get_link`, `EACCES`), in `open`, the `stat` family and `access`. So do
 the `PIDFD_GET_*_NAMESPACE` ioctls of a pidfd, after `ESRCH` for a process that
