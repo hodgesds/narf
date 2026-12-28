@@ -54,7 +54,17 @@
 //!   `super_cache_scan`.
 //! * Folio frames are allocated *outside* the lock (`CacheFolio::alloc_*`),
 //!   by the filler, after it owns the ticket.
-//! * Registry order is `PAGE_CACHE_REGISTRY` → `Inner`.
+//! * Eviction unlinks the slot under `Inner` but **drops it outside**:
+//!   an evicted folio is solely cache-owned, so dropping it returns its
+//!   frames to the buddy (zone locks, slab frees) — work that must not
+//!   nest under `Inner` or the registry. Every eviction path
+//!   (ceiling/watermark enforcement, `shrink`, `shrink_memcg`) therefore
+//!   evicts one folio per lock hold and drops it after unlocking.
+//! * Registry order is `PAGE_CACHE_REGISTRY` → `Inner`, but the shrinker
+//!   never actually nests them: it snapshots one cache `Arc` at a time
+//!   under the registry, releases it, and only then shrinks (or counts)
+//!   that cache, so eviction drops and the snapshot's own last-`Arc`
+//!   drop both happen with no registry lock held.
 //! * `MAPPED_FILE_FOLIOS` never nests with either registry or `Inner`.
 //!   A demand-fault answer registers the physical-page identity and acquires
 //!   one alias count before returning it to memory; failed publication and
@@ -206,10 +216,12 @@ fn free_pages_available() -> Option<usize> {
 // filesystem's cache falls out). A single `page-cache` shrinker is
 // registered with `narf_memory::reclaim` the first time any cache
 // appears; its count/scan iterate this registry. The scan/count paths
-// are allocation-free (iterate + upgrade under the registry lock, no
-// `Vec`) so they are safe to drive from the memory-reclaim path.
-// Lock order is always REGISTRY → cache-inner, and the cache-inner side
-// is only ever `try_lock`ed from here.
+// are allocation-free (snapshot one cache `Arc` at a time, no `Vec`) so
+// they are safe to drive from the memory-reclaim path. The registry
+// lock is never held across a cache's shrink/count: eviction drops
+// return frames to the buddy, and the snapshot `Arc` may be a cache's
+// last, so both drops happen after the registry is released. The
+// cache-inner side is only ever `try_lock`ed from here.
 
 /// Live page caches, one per mount. Fixed storage, never a heap
 /// buffer: registration runs at mount (syscall, or a filesystem
@@ -317,6 +329,21 @@ pub fn register_for_reclaim(cache: &Arc<PageCache>) {
     }
 }
 
+/// Snapshot the cache registered at `index`: outer `None` past the end
+/// of the registry, inner `None` for an empty or dead slot. The registry
+/// lock is released before the caller touches the cache, so a shrink's
+/// eviction drops — and dropping this snapshot itself, which may be the
+/// cache's last `Arc` — never nest under the registry. One cache at a
+/// time also keeps interrupts from being held off for all of them; a
+/// cache that registers or goes away mid-walk may be missed or seen
+/// twice, which reclaim tolerates.
+fn page_cache_at(index: usize) -> Option<Option<Arc<PageCache>>> {
+    PAGE_CACHE_REGISTRY
+        .lock()
+        .get(index)
+        .map(|slot| slot.as_ref().and_then(Weak::upgrade))
+}
+
 /// The page cache's part of memory-cgroup reclaim: shed up to `nr` clean pages
 /// charged to cgroup `memcg` and below (0: any). Allocation-free, and does not
 /// wait.
@@ -324,11 +351,8 @@ fn page_cache_reclaim_memcg(memcg: u32, nr: usize, priority: u32) -> FileReclaim
     let mut total = FileReclaimed::default();
     let mut index = 0;
     while total.freed < nr {
-        // One cache at a time, so that interrupts are not held off for all of
-        // them. A cache that comes or goes meanwhile may be missed.
-        let cache = match PAGE_CACHE_REGISTRY.lock().get(index) {
-            Some(slot) => slot.as_ref().and_then(Weak::upgrade),
-            None => break,
+        let Some(cache) = page_cache_at(index) else {
+            break;
         };
         index += 1;
         if let Some(cache) = cache {
@@ -355,18 +379,20 @@ fn page_cache_shrinker_count(ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
         let clean = pages(NodeStat::FilePages).saturating_sub(busy) as usize;
         return clean.saturating_sub(mapped_pages());
     }
-    let g = PAGE_CACHE_REGISTRY.lock();
     let mut n = 0usize;
-    for w in g.iter().flatten() {
-        if let Some(c) = w.upgrade() {
-            n = n.saturating_add(c.reclaimable());
+    let mut index = 0;
+    while let Some(cache) = page_cache_at(index) {
+        index += 1;
+        if let Some(cache) = cache {
+            n = n.saturating_add(cache.reclaimable());
         }
     }
     n
 }
 
 /// Shrinker `scan`: shed up to `nr` clean pages across live caches.
-/// Allocation-free (upgrades a `Weak` — no heap — and evicts in place). The last
+/// Allocation-free (upgrades a `Weak` — no heap — and evicts one folio
+/// per cache-lock hold, dropping it outside both locks). The last
 /// try before the OOM killer runs goes through all of every cache, and takes
 /// pages used lately too.
 fn page_cache_shrinker_scan(ctx: &narf_memory::reclaim::ReclaimCtx, nr: usize) -> usize {
@@ -376,14 +402,15 @@ fn page_cache_shrinker_scan(ctx: &narf_memory::reclaim::ReclaimCtx, nr: usize) -
     {
         return page_cache_reclaim_memcg(0, nr, 0).freed;
     }
-    let g = PAGE_CACHE_REGISTRY.lock();
     let mut freed = 0usize;
-    for w in g.iter().flatten() {
-        if freed >= nr {
+    let mut index = 0;
+    while freed < nr {
+        let Some(cache) = page_cache_at(index) else {
             break;
-        }
-        if let Some(c) = w.upgrade() {
-            freed = freed.saturating_add(c.shrink(nr - freed));
+        };
+        index += 1;
+        if let Some(cache) = cache {
+            freed = freed.saturating_add(cache.shrink(nr - freed));
         }
     }
     freed
@@ -1396,11 +1423,13 @@ impl PageCache {
             g.clock.push_back((head, ticket));
             g.resident_pages = g.resident_pages.saturating_add(page_count);
             writeback::node_stat_mod(NodeStat::FilePages, page_count as i64);
-            self.enforce_limits(&mut g, page_count);
         }
         for w in waiters {
             w.wake();
         }
+        // After unlocking: enforcement evicts, and an evicted slot is
+        // dropped outside `Inner` (its frames return to the buddy).
+        self.enforce_limits(page_count);
         true
     }
 
@@ -1536,7 +1565,6 @@ impl PageCache {
                 writeback::node_stat_mod(NodeStat::FilePages, page_count as i64);
             }
         }
-        self.enforce_limits(&mut g, page_count);
         drop(g);
         if let Some((old_pages, (old_folio, untagged))) = replaced {
             if untagged.was_dirty {
@@ -1549,12 +1577,14 @@ impl PageCache {
             }
             drop(old_folio);
         }
+        self.enforce_limits(page_count);
         true
     }
 
     /// Apply the hard ceiling and the free-memory watermark after `added`
-    /// pages became resident. Runs under `Inner`; allocation-free.
-    fn enforce_limits(&self, g: &mut Inner, added: usize) {
+    /// pages became resident. Allocation-free; takes `Inner` itself, one
+    /// eviction per hold, so each evicted slot drops outside the lock.
+    fn enforce_limits(&self, added: usize) {
         // Hard-ceiling backstop. `usize::MAX` follows the RAM-sized global
         // default; `0` means unbounded (watermark reclaim only).
         let cap = if self.max_pages == usize::MAX {
@@ -1563,8 +1593,19 @@ impl PageCache {
             self.max_pages
         };
         if cap != 0 {
-            while g.resident_pages > cap {
-                if Self::evict_one_cold_clean(g, usize::MAX) == 0 {
+            loop {
+                let evicted = {
+                    let mut g = self.inner.lock();
+                    if g.resident_pages <= cap {
+                        break;
+                    }
+                    Self::evict_one_cold_clean(&mut g, usize::MAX)
+                };
+                // The slot drops here, outside `Inner`: its folio is
+                // solely cache-owned, so this returns frames to the buddy.
+                let (pages, slot) = evicted;
+                drop(slot);
+                if pages == 0 {
                     break; // nothing clean to shed
                 }
             }
@@ -1573,23 +1614,44 @@ impl PageCache {
         // Free-memory watermark reclaim (Linux-shaped). Only when a
         // watermark is configured and the allocator is under it. The
         // free-memory probe is rate-limited (it locks the allocator), so
-        // it never rides every 4 KiB read.
+        // it never rides every 4 KiB read — and it runs with no cache
+        // lock held, so the allocator locks it takes never nest under
+        // `Inner`.
         let low = LOW_WATERMARK_PAGES.load(Ordering::Relaxed);
-        g.since_watermark_check = g.since_watermark_check.saturating_add(added);
-        if low > 0 && g.since_watermark_check >= WATERMARK_CHECK_INTERVAL {
-            g.since_watermark_check = 0;
-            if let Some(free) = free_pages_available() {
-                if free < low {
-                    let mut shed = 0;
-                    while shed < RECLAIM_BATCH_PAGES && g.resident_pages > RECLAIM_FLOOR_PAGES {
-                        let freed = Self::evict_one_cold_clean(g, RECLAIM_BATCH_PAGES - shed);
-                        if freed == 0 {
-                            break;
-                        }
-                        shed += freed;
-                    }
-                }
+        let probe = {
+            let mut g = self.inner.lock();
+            g.since_watermark_check = g.since_watermark_check.saturating_add(added);
+            if low > 0 && g.since_watermark_check >= WATERMARK_CHECK_INTERVAL {
+                g.since_watermark_check = 0;
+                true
+            } else {
+                false
             }
+        };
+        if !probe {
+            return;
+        }
+        let Some(free) = free_pages_available() else {
+            return;
+        };
+        if free >= low {
+            return;
+        }
+        let mut shed = 0;
+        while shed < RECLAIM_BATCH_PAGES {
+            let evicted = {
+                let mut g = self.inner.lock();
+                if g.resident_pages <= RECLAIM_FLOOR_PAGES {
+                    break;
+                }
+                Self::evict_one_cold_clean(&mut g, RECLAIM_BATCH_PAGES - shed)
+            };
+            let (pages, slot) = evicted;
+            drop(slot);
+            if pages == 0 {
+                break;
+            }
+            shed += pages;
         }
     }
 
@@ -1620,14 +1682,17 @@ impl PageCache {
 
     /// One CLOCK sweep step: evict a cold, clean folio. Gives referenced
     /// folios a second chance and skips dirty folios and fill tickets.
-    /// Returns the number of constituent pages evicted. A folio larger than
+    /// Returns the number of constituent pages evicted and the unlinked
+    /// slot, which the caller drops after releasing `Inner` — the folio
+    /// is solely cache-owned, so dropping it returns its frames to the
+    /// buddy and must not nest under the cache lock. A folio larger than
     /// `max_pages` is skipped because reclaim must not split retained data.
     ///
     /// The scan is bounded to a small constant window so eviction stays
     /// O(1) regardless of cache size. Within the window a cold clean page is
     /// preferred; failing that, the first clean page seen is evicted
     /// (recency-approximate, still correctness-preserving).
-    fn evict_one_cold_clean(inner: &mut Inner, max_pages: usize) -> usize {
+    fn evict_one_cold_clean(inner: &mut Inner, max_pages: usize) -> (usize, Option<Slot>) {
         const MAX_SCAN: usize = 128;
         let scan = inner.clock.len().min(MAX_SCAN);
         let mut fallback_clean: Option<(PageKey, u64)> = None;
@@ -1652,10 +1717,12 @@ impl PageCache {
                 }
                 Some(slot) => {
                     let pages = slot.pages();
-                    inner.folios.remove(&k); // cold + clean → evict
+                    // Cold + clean → evict. The slot itself is handed
+                    // back for the caller to drop outside the lock.
+                    let slot = inner.folios.remove(&k).expect("slot is indexed");
                     inner.resident_pages = inner.resident_pages.saturating_sub(pages);
                     Self::evicted(inner, k, pages);
-                    return pages;
+                    return (pages, Some(slot));
                 }
             }
         }
@@ -1674,10 +1741,10 @@ impl PageCache {
                 let pages = slot.pages();
                 inner.resident_pages = inner.resident_pages.saturating_sub(pages);
                 Self::evicted(inner, k, pages);
-                return pages;
+                return (pages, Some(slot));
             }
         }
-        0
+        (0, None)
     }
 
     /// A clean folio left the index through reclaim: its share of
@@ -2451,7 +2518,8 @@ impl PageCache {
     /// There is no list per cgroup, so the clock hand passes over the pages of
     /// others, which it leaves as they are. It passes over a part of the cache
     /// that grows as `priority` falls to 0, the whole of it, where recent use
-    /// no longer spares a page either. The lock is dropped now and then.
+    /// no longer spares a page either. The lock is dropped around every
+    /// evicted folio's drop, and at least every chunk of the walk.
     pub fn shrink_memcg(&self, memcg: u32, nr: usize, priority: u32) -> FileReclaimed {
         /// Entries looked at under one hold of the lock.
         const CHUNK: usize = 512;
@@ -2459,55 +2527,60 @@ impl PageCache {
         let mut dirty = false;
         let mut left = None;
         while freed < nr && left != Some(0) {
-            let Some(mut guard) = self.inner.try_lock() else {
-                break;
-            };
-            let g = &mut *guard;
-            let scan = left.get_or_insert_with(|| {
-                let len = g.clock.len();
-                (len >> (2 * priority).min(usize::BITS - 1)).max(len.min(8 * CHUNK))
-            });
-            for _ in 0..CHUNK.min(*scan) {
-                *scan -= 1;
-                let Some((key, queued)) = g.clock.pop_front() else {
+            // One eviction per lock hold: the evicted slot is dropped
+            // after unlocking, since dropping it returns its frames to
+            // the buddy. The scan budget (`left`) and the clock hand
+            // persist across holds, so the walk is unchanged.
+            let mut evicted = None;
+            {
+                let Some(mut guard) = self.inner.try_lock() else {
                     break;
                 };
-                let slot = g.folios.get_mut(&key);
-                let Some(slot) = slot.filter(|slot| slot.queued == queued) else {
-                    continue; // stale, as in `evict_one_cold_clean`
-                };
-                let SlotState::Resident {
-                    folio,
-                    dirty: to_write,
-                    writeback,
-                    ..
-                } = &slot.state
-                else {
-                    continue;
-                };
-                let within = |folio: &CacheFolio| {
-                    memcg == 0
-                        || narf_memory::memcg::frame_within(folio.frame.start_address(), memcg)
-                };
-                if !dirty && (*to_write || *writeback) {
-                    dirty = within(folio);
-                }
-                let takes = Self::evictable(slot, nr - freed) && within(folio);
-                if takes && slot.referenced && priority != 0 {
-                    slot.referenced = false;
-                } else if takes {
-                    let pages = slot.pages();
-                    g.folios.remove(&key);
-                    g.resident_pages = g.resident_pages.saturating_sub(pages);
-                    Self::evicted(g, key, pages);
-                    freed += pages;
-                    if freed >= nr {
+                let g = &mut *guard;
+                let scan = left.get_or_insert_with(|| {
+                    let len = g.clock.len();
+                    (len >> (2 * priority).min(usize::BITS - 1)).max(len.min(8 * CHUNK))
+                });
+                for _ in 0..CHUNK.min(*scan) {
+                    *scan -= 1;
+                    let Some((key, queued)) = g.clock.pop_front() else {
+                        break;
+                    };
+                    let slot = g.folios.get_mut(&key);
+                    let Some(slot) = slot.filter(|slot| slot.queued == queued) else {
+                        continue; // stale, as in `evict_one_cold_clean`
+                    };
+                    let SlotState::Resident {
+                        folio,
+                        dirty: to_write,
+                        writeback,
+                        ..
+                    } = &slot.state
+                    else {
+                        continue;
+                    };
+                    let within = |folio: &CacheFolio| {
+                        memcg == 0
+                            || narf_memory::memcg::frame_within(folio.frame.start_address(), memcg)
+                    };
+                    if !dirty && (*to_write || *writeback) {
+                        dirty = within(folio);
+                    }
+                    let takes = Self::evictable(slot, nr - freed) && within(folio);
+                    if takes && slot.referenced && priority != 0 {
+                        slot.referenced = false;
+                    } else if takes {
+                        let pages = slot.pages();
+                        evicted = g.folios.remove(&key);
+                        g.resident_pages = g.resident_pages.saturating_sub(pages);
+                        Self::evicted(g, key, pages);
+                        freed += pages;
                         break;
                     }
-                    continue;
+                    g.clock.push_back((key, queued));
                 }
-                g.clock.push_back((key, queued));
             }
+            drop(evicted);
         }
         FileReclaimed { freed, dirty }
     }
@@ -2516,21 +2589,34 @@ impl PageCache {
     /// number actually evicted. Dirty pages are never touched. This is the
     /// shrinker `scan`: memory reclaim calls it under pressure. Allocation-
     /// free, and it only `try_lock`s the cache — a contended cache is
-    /// skipped this round rather than spun on (see module docs).
+    /// skipped this round rather than spun on (see module docs). One
+    /// eviction per lock hold, dropped outside the lock: the folio is
+    /// solely cache-owned, so its drop returns frames to the buddy.
     pub fn shrink(&self, nr: usize) -> usize {
         // Dirty or mapped folios in one window say nothing about those behind
-        // them. Bounded, since the cache's lock is held.
+        // them. Bounded, since the cache's lock is held per window.
         const MAX_EMPTY_WINDOWS: usize = 16;
-        let Some(mut g) = self.inner.try_lock() else {
-            return 0;
-        };
-        let mut windows = (g.clock.len() / 128 + 1).min(MAX_EMPTY_WINDOWS);
+        let mut windows = None;
         let mut freed = 0;
-        while freed < nr && windows != 0 {
-            match Self::evict_one_cold_clean(&mut g, nr - freed) {
-                0 => windows -= 1,
-                pages => freed += pages,
-            }
+        while freed < nr {
+            let evicted = {
+                let Some(mut g) = self.inner.try_lock() else {
+                    break;
+                };
+                let windows =
+                    windows.get_or_insert_with(|| (g.clock.len() / 128 + 1).min(MAX_EMPTY_WINDOWS));
+                if *windows == 0 {
+                    break;
+                }
+                let evicted = Self::evict_one_cold_clean(&mut g, nr - freed);
+                if evicted.0 == 0 {
+                    *windows -= 1;
+                }
+                evicted
+            };
+            let (pages, slot) = evicted;
+            drop(slot);
+            freed += pages;
         }
         freed
     }

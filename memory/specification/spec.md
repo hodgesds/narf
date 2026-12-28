@@ -483,6 +483,14 @@ pub fn set_interleave_bandwidth(node: usize, bandwidth: u64) -> Result<(), ()>;
 
 /// Runtime memory-hotplug admission. The caller proves the range is real,
 /// kernel-mapped RAM that does not overlap boot-reserved or MMIO storage.
+/// Admission first prepares each receiving zone's buddy free-list capacity
+/// for the post-donation total with no registry or zone lock held (the
+/// preparation allocates; a free-list growth under the zone lock would
+/// recurse through the slab into the buddy), installs it and donates in
+/// one allocation-free lock hold, and drops the retired buffers after
+/// unlocking. A range whose capacity cannot be prepared is refused
+/// (`MetadataCapacity`) with nothing donated; a zone with no boot RAM
+/// accepts hotplug on the same terms as any other.
 pub unsafe fn online_memory_range(
     start: PhysAddr,
     len: u64,
