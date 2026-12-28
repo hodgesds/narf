@@ -47,6 +47,12 @@ next wait at once. The AMD SFH and Intel ISH report pumps sleep 5 ms between
 two passes, as `amd_sfh_work_buffer` queues itself again with a delay. These
 pumps run on any CPU.
 
+In a system sleep the PCI layer puts the function of a sensor hub into D3, and
+the pumps keep off its registers from the suspend to the resume. AMD SFH waits
+for the answer to each stop and start command. Intel ISH follows `ish_suspend`:
+in suspend-to-idle a firmware that answers the notification keeps its function
+in D0 and uses D0i3; otherwise the session ends, and the pump builds it again.
+
 The PS/2 mouse recovery task is an irq thread of IRQ 12's vector: it runs on
 the CPU that takes the interrupt and moves with it. A re-probe of a PS/2 port
 unpublishes the evdev nodes and waits for the handlers of both port interrupts
