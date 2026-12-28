@@ -367,9 +367,7 @@ const EXTCNF_CTRL_SWFLAG: u32 = 1 << 5;
 // bits 25:21, opcode in bits 27:26 (01 = write, 10 = read), READY in
 // bit 28, ERROR in bit 30. Values match Linux `e1000_hw.h`
 // (`E1000_MDIC_*`) and the igb crate's in-tree MDIC constants
-// (`drivers/net/igb/src/igb.rs`); the internal copper PHY lives at
-// PHY address 1 on every bound part (Linux classic e1000 uses
-// phy_addr 1 for all non-CE4100 parts; igb hardcodes the same).
+// (`drivers/net/igb/src/igb.rs`). [`phy_addr`] gives the PHY address.
 /// `E1000_MDIC` — MDI Control.
 const REG_MDIC: u64 = 0x0020;
 /// `E1000_MDIC_DATA_MASK` — data field of an MDIC word.
@@ -378,8 +376,6 @@ const MDIC_DATA_MASK: u32 = 0x0000_FFFF;
 const MDIC_REG_SHIFT: u32 = 16;
 /// `E1000_MDIC_PHY_SHIFT` — PHY-address field shift.
 const MDIC_PHY_SHIFT: u32 = 21;
-/// Internal-PHY address (1) placed in the MDIC PHY field.
-const MDIC_PHY_ADDR: u32 = 1 << MDIC_PHY_SHIFT;
 /// `E1000_MDIC_OP_WRITE` — MDIC write opcode.
 const MDIC_OP_WRITE: u32 = 0x0400_0000;
 /// `E1000_MDIC_OP_READ` — MDIC read opcode.
@@ -1755,14 +1751,27 @@ fn release_phy_swflag(mmio: &MmioRegion, owned: bool) {
     }
 }
 
-/// Build an MDIC read command word for `reg` (internal PHY address 1).
-fn mdic_read_cmd(reg: u32) -> u32 {
-    ((reg & 0x1F) << MDIC_REG_SHIFT) | MDIC_PHY_ADDR | MDIC_OP_READ
+/// Where the registers 0 to 15 of the PHY are. The PHY of a PCH part has
+/// them, its page 0, at address 2, and the pages from 768 on at address 1
+/// (Linux `e1000_get_phy_addr_for_hv_page`). Every other bound part has one
+/// PHY, at address 1.
+fn phy_addr(did: u16) -> u32 {
+    if is_pch_part(did) {
+        2
+    } else {
+        1
+    }
 }
 
-/// Build an MDIC write command word for `reg` carrying `data`.
-fn mdic_write_cmd(reg: u32, data: u16) -> u32 {
-    (data as u32) | ((reg & 0x1F) << MDIC_REG_SHIFT) | MDIC_PHY_ADDR | MDIC_OP_WRITE
+/// Build an MDIC read command word for `reg` of the PHY at `addr`.
+fn mdic_read_cmd(addr: u32, reg: u32) -> u32 {
+    ((reg & 0x1F) << MDIC_REG_SHIFT) | (addr << MDIC_PHY_SHIFT) | MDIC_OP_READ
+}
+
+/// Build an MDIC write command word for `reg` of the PHY at `addr`, carrying
+/// `data`.
+fn mdic_write_cmd(addr: u32, reg: u32, data: u16) -> u32 {
+    (data as u32) | ((reg & 0x1F) << MDIC_REG_SHIFT) | (addr << MDIC_PHY_SHIFT) | MDIC_OP_WRITE
 }
 
 /// Extract the 16-bit data field from a completed MDIC word.
@@ -2085,12 +2094,12 @@ pub fn flow_control_watermarks(pba_rxa_kb: u32, max_frame: u32) -> Option<(u32, 
 /// `responsive_spin_until` bound, strictly looser), then fail on
 /// the ERROR bit and return the low 16 bits. No SWFLAG scoping
 /// here — callers (`E1000::phy_read`) own the per-access handshake.
-fn mdic_read(mmio: &MmioRegion, reg: u32) -> Result<u16, E1000Error> {
+fn mdic_read(mmio: &MmioRegion, addr: u32, reg: u32) -> Result<u16, E1000Error> {
     // SAFETY: identity-mapped MMIO; MDIC is inside the e1000 BAR0
     // register window on every bound part.
     // SAFETY: Valid MMIO bounds or trusted driver environment
     unsafe {
-        mmio.write32(REG_MDIC, mdic_read_cmd(reg));
+        mmio.write32(REG_MDIC, mdic_read_cmd(addr, reg));
     }
     let ready = narf_scheduler::responsive_spin_until(
         // SAFETY: identity-mapped MMIO.
@@ -2117,12 +2126,12 @@ fn mdic_read(mmio: &MmioRegion, reg: u32) -> Result<u16, E1000Error> {
 /// path). The write path checks READY only — Linux does not test
 /// the ERROR bit here either. No SWFLAG scoping here — callers
 /// (`E1000::phy_write`) own the per-access handshake.
-fn mdic_write(mmio: &MmioRegion, reg: u32, data: u16) -> Result<(), E1000Error> {
+fn mdic_write(mmio: &MmioRegion, addr: u32, reg: u32, data: u16) -> Result<(), E1000Error> {
     // SAFETY: identity-mapped MMIO; MDIC is inside the e1000 BAR0
     // register window on every bound part.
     // SAFETY: Valid MMIO bounds or trusted driver environment
     unsafe {
-        mmio.write32(REG_MDIC, mdic_write_cmd(reg, data));
+        mmio.write32(REG_MDIC, mdic_write_cmd(addr, reg, data));
     }
     let ready = narf_scheduler::responsive_spin_until(
         // SAFETY: identity-mapped MMIO.
@@ -2148,12 +2157,12 @@ fn mdic_write(mmio: &MmioRegion, reg: u32, data: u16) -> Result<(), E1000Error> 
 /// IPCNFG/EEER only (exactly Linux's `e1000_set_eee_pchlan`),
 /// so no MMD write helper is provided — an unused one would be
 /// dead code, and inventing a use for it would diverge from Linux.
-fn mmd_read(mmio: &MmioRegion, dev: u16, reg: u16) -> Result<u16, E1000Error> {
-    mdic_write(mmio, PHY_MMDAC, dev)?;
-    mdic_write(mmio, PHY_MMDAAD, reg)?;
-    mdic_write(mmio, PHY_MMDAC, dev | MMDAC_FUN_DATA)?;
-    let result = mdic_read(mmio, PHY_MMDAAD);
-    let cleanup = mdic_write(mmio, PHY_MMDAC, 0);
+fn mmd_read(mmio: &MmioRegion, addr: u32, dev: u16, reg: u16) -> Result<u16, E1000Error> {
+    mdic_write(mmio, addr, PHY_MMDAC, dev)?;
+    mdic_write(mmio, addr, PHY_MMDAAD, reg)?;
+    mdic_write(mmio, addr, PHY_MMDAC, dev | MMDAC_FUN_DATA)?;
+    let result = mdic_read(mmio, addr, PHY_MMDAAD);
+    let cleanup = mdic_write(mmio, addr, PHY_MMDAC, 0);
     cleanup?;
     result
 }
@@ -2166,13 +2175,13 @@ fn mmd_read(mmio: &MmioRegion, dev: u16, reg: u16) -> Result<u16, E1000Error> {
 /// it calls this directly), and `E1000::autoneg_setup` takes it
 /// for the sequence. Must NOT be called with no SWFLAG held on a
 /// PCH part with an active ME.
-fn autoneg_setup_mmio(mmio: &MmioRegion) -> Result<(), E1000Error> {
-    let anar = mdic_read(mmio, PHY_ANAR)?;
-    mdic_write(mmio, PHY_ANAR, aneg_anar_next(anar))?;
-    let gbcr = mdic_read(mmio, PHY_GBCR)?;
-    mdic_write(mmio, PHY_GBCR, aneg_gbcr_next(gbcr))?;
-    let bmcr = mdic_read(mmio, PHY_BMCR)?;
-    mdic_write(mmio, PHY_BMCR, aneg_bmcr_restart(bmcr))?;
+fn autoneg_setup_mmio(mmio: &MmioRegion, addr: u32) -> Result<(), E1000Error> {
+    let anar = mdic_read(mmio, addr, PHY_ANAR)?;
+    mdic_write(mmio, addr, PHY_ANAR, aneg_anar_next(anar))?;
+    let gbcr = mdic_read(mmio, addr, PHY_GBCR)?;
+    mdic_write(mmio, addr, PHY_GBCR, aneg_gbcr_next(gbcr))?;
+    let bmcr = mdic_read(mmio, addr, PHY_BMCR)?;
+    mdic_write(mmio, addr, PHY_BMCR, aneg_bmcr_restart(bmcr))?;
     Ok(())
 }
 
@@ -2630,7 +2639,7 @@ impl E1000 {
         //    SWFLAG is already held (step 0) on PCH parts, so the
         //    raw mmio sequence is correct here; the `E1000`
         //    method must NOT be used (it would release early).
-        let _ = autoneg_setup_mmio(&mmio);
+        let _ = autoneg_setup_mmio(&mmio, phy_addr(device.id.device));
 
         // 2. Read MAC from RAL/RAH.
         // SAFETY: `mmio` was mapped from BAR0; `REG_RAL0` is a valid 32-bit
@@ -5600,7 +5609,7 @@ impl E1000 {
         } else {
             false
         };
-        let r = mdic_read(&self.mmio, reg);
+        let r = mdic_read(&self.mmio, phy_addr(self.did), reg);
         if self.pch_part {
             release_phy_swflag(&self.mmio, owned);
         }
@@ -5616,7 +5625,7 @@ impl E1000 {
         } else {
             false
         };
-        let r = mdic_write(&self.mmio, reg, data);
+        let r = mdic_write(&self.mmio, phy_addr(self.did), reg, data);
         if self.pch_part {
             release_phy_swflag(&self.mmio, owned);
         }
@@ -5677,8 +5686,9 @@ impl E1000 {
         // SAFETY: STATUS (0x0008) is a 32-bit read-only status register
         // inside the mapped BAR0 window on every PCH part.
         let status = unsafe { self.mmio.read32(REG_STATUS) };
-        let partner = mmd_read(&self.mmio, EEE_MMD_DEV, EEE_MMD_LP_ADV)?;
-        let partner2 = mmd_read(&self.mmio, EEE_MMD_DEV, EEE_MMD_LP_ADV2)?;
+        let addr = phy_addr(self.did);
+        let partner = mmd_read(&self.mmio, addr, EEE_MMD_DEV, EEE_MMD_LP_ADV)?;
+        let partner2 = mmd_read(&self.mmio, addr, EEE_MMD_DEV, EEE_MMD_LP_ADV2)?;
         let advertised = (if ipcnfg & IPCNFG_EEE_100M_AN != 0 {
             EEE_ADV_100M
         } else {
@@ -5741,8 +5751,9 @@ impl E1000 {
             self.mmio.write32(REG_IPCNFG, ipcnfg_next);
             self.mmio.write32(REG_EEER, eeer_next);
         }
-        let bmcr = mdic_read(&self.mmio, PHY_BMCR)?;
-        mdic_write(&self.mmio, PHY_BMCR, aneg_bmcr_restart(bmcr))?;
+        let addr = phy_addr(self.did);
+        let bmcr = mdic_read(&self.mmio, addr, PHY_BMCR)?;
+        mdic_write(&self.mmio, addr, PHY_BMCR, aneg_bmcr_restart(bmcr))?;
         Ok(())
     }
 
@@ -5786,7 +5797,7 @@ impl E1000 {
         } else {
             false
         };
-        let r = autoneg_setup_mmio(&self.mmio);
+        let r = autoneg_setup_mmio(&self.mmio, phy_addr(self.did));
         if self.pch_part {
             release_phy_swflag(&self.mmio, owned);
         }
@@ -6528,17 +6539,25 @@ mod tests {
     );
     fn smoke_mdic_command_words() -> TestResult {
         // Read of PHYSID1 (reg 2): OP_READ | phy 1 | reg 2.
-        if super::mdic_read_cmd(super::PHY_ID1) != 0x0822_0000 {
+        let addr = super::phy_addr(super::E1000_DEV_82540EM);
+        if super::mdic_read_cmd(addr, super::PHY_ID1) != 0x0822_0000 {
             return TestResult::Fail("e1000 MDIC read command word wrong");
         }
         // Write of 0x1140 to reg 0: OP_WRITE | phy 1 | data.
-        if super::mdic_write_cmd(0, 0x1140) != 0x0420_1140 {
+        if super::mdic_write_cmd(addr, 0, 0x1140) != 0x0420_1140 {
             return TestResult::Fail("e1000 MDIC write command word wrong");
         }
         // Register field is 5 bits: reg 0x3F masks to 0x1F.
-        if super::mdic_read_cmd(0x3F) != (super::MDIC_OP_READ | super::MDIC_PHY_ADDR | (0x1F << 16))
-        {
+        if super::mdic_read_cmd(addr, 0x3F) != 0x083F_0000 {
             return TestResult::Fail("e1000 MDIC register field not masked to 5 bits");
+        }
+        // Page 0 of the PHY of a PCH part answers at address 2.
+        let addr = super::phy_addr(super::E1000E_DEV_I219LM);
+        if super::mdic_read_cmd(addr, super::PHY_ID1) != 0x0842_0000
+            || super::mdic_write_cmd(addr, 0, 0x1140) != 0x0440_1140
+            || super::phy_addr(super::E1000E_DEV_82574L) != 1
+        {
+            return TestResult::Fail("e1000 asked the wrong PHY address for page 0");
         }
         // Data extraction masks off READY/ERROR/opcode bits.
         if super::mdic_data(0x5000_1234) != 0x1234 {
