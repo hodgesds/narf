@@ -30,6 +30,7 @@ extern crate alloc;
 pub mod acpi;
 pub mod adapter_parent;
 pub mod amd_fch;
+pub(crate) mod amdpsp;
 pub mod bcm2835;
 pub mod client;
 pub mod dw;

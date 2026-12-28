@@ -12,15 +12,13 @@
 //! resume. A transfer in between fails ([`I2cError::Suspended`]).
 //!
 //! LINUX-GAP: these controllers have no runtime power management, so
-//! `i2c_dw_prepare` has nothing to decide. The bus of an AMDI0019 is not shared
-//! with the PSP by its semaphore (`i2c-designware-amdpsp.c`), here or in a
-//! transfer.
+//! `i2c_dw_prepare` has nothing to decide.
 
 use alloc::string::String;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use narf_lib::mutex::Mutex as AsyncMutex;
+use narf_lib::mutex::{Mutex as AsyncMutex, MutexGuard};
 use narf_power::acpi_device_pm::{acpi_target_system_state, AcpiDevice, AcpiPm, ACPI_STATE_D0};
 use narf_power::device_pm::{DevicePmError, DevicePmOps};
 use narf_scheduler::responsive_spin_until;
@@ -122,8 +120,8 @@ pub(crate) struct DwPm<C> {
 }
 
 impl<C: DwSleep> DwPm<C> {
-    /// `i2c_dw_suspend`.
-    fn stop(&self) -> Result<(), DevicePmError> {
+    /// The bus, once the transfer in progress is over.
+    fn hold_bus(&self) -> Option<MutexGuard<'_, ()>> {
         let mut bus = None;
         responsive_spin_until(
             || {
@@ -132,9 +130,12 @@ impl<C: DwSleep> DwPm<C> {
             },
             Deadline::after_ms(TRANSFER_MS),
         );
-        if bus.is_none() {
-            return Err(DevicePmError::Busy);
-        }
+        bus
+    }
+
+    /// `i2c_dw_suspend`.
+    fn stop(&self) -> Result<(), DevicePmError> {
+        let _bus = self.hold_bus().ok_or(DevicePmError::Busy)?;
         self.controller.sleep().mark(true);
         self.controller.stop();
         Ok(())
@@ -143,6 +144,8 @@ impl<C: DwSleep> DwPm<C> {
     /// `i2c_dw_resume`. A controller that does not answer stays marked as
     /// suspended, so that transfers fail at once.
     fn start(&self) -> Result<(), DevicePmError> {
+        // No transfer runs now, and none can start.
+        let _bus = self.hold_bus();
         self.controller
             .start()
             .map_err(|_| DevicePmError::DriverError)?;

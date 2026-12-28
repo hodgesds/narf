@@ -532,8 +532,17 @@ registration, and the register cache across suspend.
   `pci_pm::register_pci_driver_pm`. An Intel LPSS controller also keeps its
   private registers and is in reset meanwhile. A transfer in the sleep fails with
   `I2cError::Suspended` (`-ESHUTDOWN`), once with a line in the log. LINUX-GAP:
-  they have no runtime power management, and the bus of an `AMDI0019` is not
-  shared with the PSP by its semaphore (`i2c-designware-amdpsp.c`).
+  they have no runtime power management.
+- The PSP uses the bus of an `AMDI0019` too (`amdpsp`,
+  `i2c-designware-amdpsp.c`). A transfer gets it from the PSP and keeps it for
+  100 ms. While the PSP uses it, the CPU asks again every 25 ms, for up to 10 s.
+  The late suspend and the early resume get it for their own registers and give
+  it back at once, so the PSP has it in the sleep. If the PSP fails to answer,
+  the CPU takes the bus for its own from then on. A machine has one such
+  controller; another one is not driven. The messages go through
+  `narf_drivers_psp::platform_access`, by mailbox on Renoir and Cezanne (root
+  complex 1022:1630) and by doorbell on later ones. Without a PSP that takes
+  them, the bus is not shared.
 - Each adapter is published as `/sys/devices/<parent>/i2c-<N>` (`name`,
   0200 `new_device` / `delete_device`, `uevent`, `subsystem`), the link
   `/sys/bus/i2c/devices/i2c-<N>`, the class device

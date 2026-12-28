@@ -61,6 +61,7 @@ use narf_aml::resource::ResourceItem;
 use narf_lib::mutex::Mutex as AsyncMutex;
 use narf_memory::PhysAddr;
 
+use crate::amdpsp::Arbitration;
 use crate::dw::{DwRegs, MmioDwRegs};
 use crate::dw_pm::{AdapterSleep, DwPm, DwSleep};
 use crate::{I2cBus, I2cError, I2cOp};
@@ -82,6 +83,9 @@ use crate::{I2cBus, I2cError, I2cOp};
 // AMDI0011 is the MP2 I2C controller (i2c-amd-mp2-plat.c), and AMD0020 /
 // AMDI0020 are DesignWare UARTs (8250_dw.c), so none of them is listed.
 const AMD_FCH_HIDS: &[&str] = &["AMDI0010", "AMDI0019", "AMDI0510", "AMD0010"];
+
+/// The one with `ARBITRATION_SEMAPHORE` in `dw_i2c_acpi_match`.
+const PSP_SHARED_HID: &str = "AMDI0019";
 
 // ── DW I2C register offsets ────────────────────────────────────────
 const IC_CON: u64 = 0x00;
@@ -184,7 +188,9 @@ pub struct AmdFchI2c<R = MmioDwRegs> {
     /// while held — would deadlock the executor's timer/IRQ
     /// wakes during the await. See AGENTS.md "Sync → async
     /// bridge primitives" for the rule.
-    bus: AsyncMutex<()>,
+    bus: Arc<AsyncMutex<()>>,
+    /// The PSP shares the bus (`AMDI0019`).
+    arbitration: Option<Arc<Arbitration>>,
     /// Set true after `start()` programs the controller. Defends
     /// against transfers that race a not-yet-started bus.
     enabled: AtomicBool,
@@ -253,7 +259,8 @@ impl<R: DwRegs> AmdFchI2c<R> {
             mmio_len,
             regs,
             irq_vector,
-            bus: AsyncMutex::new(()),
+            bus: Arc::new(AsyncMutex::new(())),
+            arbitration: None,
             enabled: AtomicBool::new(false),
             sleep: AdapterSleep::new(),
             last_target: AtomicU8::new(0xff), // 0xff = sentinel "no cached target"
@@ -280,6 +287,29 @@ impl<R: DwRegs> AmdFchI2c<R> {
     /// this before registering the adapter.
     pub fn set_sysfs_parent(&mut self, parent: Option<String>) {
         self.parent = parent;
+    }
+
+    /// Share the bus through what `make` builds for its mutex.
+    #[cfg(any(test, feature = "kernel-test"))]
+    pub(crate) fn share_for_test(
+        &mut self,
+        make: impl FnOnce(&Arc<AsyncMutex<()>>) -> Arc<Arbitration>,
+    ) -> Arc<Arbitration> {
+        let arbitration = make(&self.bus);
+        self.arbitration = Some(arbitration.clone());
+        arbitration
+    }
+
+    /// `i2c_dw_acquire_lock`, `f` and `i2c_dw_release_lock`, by the holder of the
+    /// bus where no other task runs. Its waits have a limit.
+    fn with_psp<T>(&self, f: impl FnOnce() -> T) -> T {
+        let Some(arbitration) = &self.arbitration else {
+            return f();
+        };
+        narf_scheduler::block_on_spin(arbitration.take());
+        let result = f();
+        narf_scheduler::block_on_spin(arbitration.release());
+        result
     }
 
     #[inline]
@@ -435,12 +465,14 @@ impl<R: DwRegs> DwSleep for AmdFchI2c<R> {
         &self.sleep
     }
     fn stop(&self) {
-        crate::dw_pm::disable(&self.regs);
+        self.with_psp(|| crate::dw_pm::disable(&self.regs));
     }
     fn start(&self) -> Result<(), I2cError> {
-        self.probe_component_type()?;
         self.last_target.store(0xff, Ordering::Release);
-        self.enable()
+        self.with_psp(|| {
+            self.probe_component_type()?;
+            self.enable()
+        })
     }
 }
 
@@ -458,6 +490,9 @@ impl<R: DwRegs> I2cBus for AmdFchI2c<R> {
         // deadlock the executor's timer/IRQ delivery during await.
         let _bus_guard = self.bus.lock().await;
         self.sleep.check(&self.name)?;
+        if let Some(arbitration) = &self.arbitration {
+            arbitration.take_for_a_while().await;
+        }
 
         // Reprogram IC_TAR only if the target changed since last
         // transfer — IC_TAR writes require disable/enable, which is
@@ -808,22 +843,30 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
     driver.set_bus_speed_hz(crate::dw_speed::bus_speed_hz(path));
     let bus_speed = driver.bus_speed_hz();
 
-    if let Err(e) = driver.probe_component_type() {
+    if hid == PSP_SHARED_HID {
+        match crate::amdpsp::probe(path, &driver.bus) {
+            Ok(arbitration) => driver.arbitration = arbitration,
+            Err(error) => {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  amd-fch-i2c: {path} failed to probe lock support ({error:?})"
+                );
+                return None;
+            }
+        }
+    }
+    let up = driver.with_psp(|| {
+        driver.probe_component_type().map_err(|e| ("probe", e))?;
+        driver.enable().map_err(|e| ("enable", e))
+    });
+    if let Err((step, e)) = up {
         let _ = writeln!(
             narf_console::Writer,
-            "  amd-fch-i2c: {} probe failed ({:?}) at {:#x}",
+            "  amd-fch-i2c: {} {} failed ({:?}) at {:#x}",
             path,
+            step,
             e,
             res.mmio_base
-        );
-        return None;
-    }
-    if let Err(e) = driver.enable() {
-        let _ = writeln!(
-            narf_console::Writer,
-            "  amd-fch-i2c: {} enable failed ({:?})",
-            path,
-            e
         );
         return None;
     }

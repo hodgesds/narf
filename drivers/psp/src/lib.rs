@@ -59,6 +59,8 @@
 
 extern crate alloc;
 
+pub mod platform_access;
+
 use alloc::vec::Vec;
 
 // ── CCP BAR2 register offsets ────────────────────────────────────────
