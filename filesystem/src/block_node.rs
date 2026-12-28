@@ -15,6 +15,7 @@ use core::task::{Poll, Waker};
 use narf_block::knobs::DeviceLimits;
 use narf_block::registry::BlockDeviceSync;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 /// What a program has to know of a block device to do direct I/O on it, in
 /// bytes.
