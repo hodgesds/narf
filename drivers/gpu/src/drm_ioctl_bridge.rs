@@ -5414,17 +5414,13 @@ fn handle_getpropblob(
     let user_len = u32::from_le_bytes(out[4..8].try_into().unwrap());
     let data_ptr = u64::from_le_bytes(out[8..16].try_into().unwrap());
 
-    let reserved_len = mode_state
-        .lock()
-        .property_blob(blob_id)
-        .map_or(0, |data| data.len());
-    let _copy_budget = reserve_property_blob_copy(mode_state, reserved_len)?;
-    // A userspace blob (MODE_ID, CTM, GAMMA_LUT, HDR_OUTPUT_METADATA), or a
-    // connector's EDID.
-    let mut copy = Vec::new();
-    copy.try_reserve_exact(reserved_len)
-        .map_err(|_| FsError::OutOfMemory)?;
-    let edid = {
+    // A userspace blob (MODE_ID, CTM, GAMMA_LUT, HDR_OUTPUT_METADATA), which can
+    // be long and is copied without the card's lock, or a connector's EDID.
+    let blob = mode_state.lock().shared_property_blob(blob_id);
+    let made;
+    let edid: &[u8] = if let Some(blob) = &blob {
+        blob.as_slice()
+    } else {
         let card = mode_state.lock();
         // A native plane's IN_FORMATS blob (amdgpu native card only).
         #[cfg(feature = "amdgpu")]
@@ -5433,23 +5429,17 @@ fn handle_getpropblob(
         let native_blob: Option<Vec<u8>> = None;
         #[cfg(feature = "intel")]
         let native_blob = native_blob.or_else(|| intel_primary_formats_blob(&card, blob_id));
-        match (card.property_blob(blob_id), native_blob) {
-            (Some(data), _) => {
-                if data.len() > reserved_len {
-                    return Err(invalid_at(line!()));
-                }
-                copy.extend_from_slice(data);
-                copy
-            }
-            (None, Some(data)) => data,
-            (None, None) => {
+        made = match native_blob {
+            Some(data) => data,
+            None => {
                 // drm_mode_getblob_ioctl: an unknown blob is ENOENT.
                 let connector_id = connector_id_from_edid_blob(blob_id).ok_or(FsError::NotFound)?;
                 connector_edid(&card, connector_id)
                     .ok_or(FsError::NotFound)?
                     .to_vec()
             }
-        }
+        };
+        &made
     };
 
     // Second pass: drm_mode_getblob_ioctl copies when the caller's
@@ -5457,7 +5447,7 @@ fn handle_getpropblob(
     // just learns it).
     if data_ptr != 0 && (user_len as usize) >= edid.len() && !edid.is_empty() {
         // SAFETY: user-supplied `data_ptr` sized for >= edid.len().
-        unsafe { copy_out(data_ptr as usize, &edid)? };
+        unsafe { copy_out(data_ptr as usize, edid)? };
     }
     // Always report the true length (drives the caller's allocation).
     out[4..8].copy_from_slice(&(edid.len() as u32).to_le_bytes());
@@ -5704,46 +5694,11 @@ fn handle_obj_getproperties(
     Ok(0)
 }
 
-struct PropertyBlobCopyBudget {
-    mode: narf_lib::tcb_arena::TcbArc<narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>>,
-    bytes: usize,
-}
-impl Drop for PropertyBlobCopyBudget {
-    fn drop(&mut self) {
-        #[cfg(feature = "intel")]
-        self.mode.lock().intel_release_blob_copy(self.bytes);
-        #[cfg(not(feature = "intel"))]
-        {
-            let _ = (&self.mode, self.bytes);
-        }
-    }
-}
-fn reserve_property_blob_copy(
-    mode: &narf_lib::tcb_arena::TcbArc<narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>>,
-    bytes: usize,
-) -> Result<Option<PropertyBlobCopyBudget>, FsError> {
-    #[cfg(feature = "intel")]
-    if mode
-        .lock()
-        .intel_reserve_blob_copy(bytes)
-        .map_err(|_| FsError::OutOfMemory)?
-    {
-        return Ok(Some(PropertyBlobCopyBudget {
-            mode: mode.clone(),
-            bytes,
-        }));
-    }
-    let _ = (mode, bytes);
-    Ok(None)
-}
-fn property_blob_limit(card: &crate::drm::card::Card) -> usize {
-    #[cfg(feature = "intel")]
-    if card.intel_gen12_lut == Some(crate::intel_gpu_color::Profile::Display12) {
-        return crate::intel_gpu_color::MAX_COLOR_BLOB;
-    }
-    let _ = card;
-    IOCTL_MAX_BUF
-}
+/// The longest property blob: drm_property_create_blob's
+/// `INT_MAX - sizeof(struct drm_property_blob)`. Memory is what limits one, and
+/// all of them.
+const MAX_PROPERTY_BLOB: usize =
+    i32::MAX as usize - core::mem::size_of::<crate::drm::card::PropertyBlob>();
 fn create_property_blob_owned(
     mode: &narf_lib::tcb_arena::TcbArc<narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>>,
     bytes: &mut [u8],
@@ -5754,23 +5709,28 @@ fn create_property_blob_owned(
     }
     let data_ptr = u64::from_le_bytes(bytes[..8].try_into().unwrap());
     let len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
-    let limit = property_blob_limit(&mode.lock());
-    if len == 0 || len > limit {
+    if len == 0 || len > MAX_PROPERTY_BLOB {
         return Err(invalid_at(line!()));
     }
-    let _copy_budget = reserve_property_blob_copy(mode, len)?;
+    // Charged to the caller and allocated before the bytes are looked at, and
+    // before the card, which keeps them, is locked.
+    let size = core::mem::size_of::<crate::drm::card::PropertyBlob>() + len;
+    let memory =
+        narf_lib::sync::with_shared_alloc(|| narf_memory::KernelCharge::current(size as u64))
+            .ok_or(FsError::OutOfMemory)?;
+    let mut kept = narf_lib::tcb_arena::TcbVec::new();
+    kept.try_reserve_exact(len)
+        .map_err(|()| FsError::OutOfMemory)?;
     let data = copy(data_ptr, len)?;
     if data.len() != len {
         return Err(invalid_at(line!()));
     }
-    // In memory that the card keeps, allocated before it is locked.
-    let mut kept = narf_lib::tcb_arena::TcbVec::new();
-    kept.try_reserve_exact(len)
-        .map_err(|()| FsError::OutOfMemory)?;
     kept.extend_from_slice(&data);
+    drop(data);
+    let kept = narf_lib::tcb_arena::TcbArc::new(kept);
     let result = crate::drm::objects::lock_with_room(mode, |card| &mut card.property_blobs)
         .map_err(|()| FsError::OutOfMemory)?
-        .add_property_blob(kept);
+        .add_property_blob(kept, memory);
     let id = result.map_err(|_| FsError::OutOfMemory)?;
     bytes[12..16].copy_from_slice(&id.to_le_bytes());
     Ok(())
@@ -5793,13 +5753,9 @@ fn handle_create_property_blob(
     // validates the complete userspace range before returning owned bytes.
     let mut bytes = unsafe { copy_in(arg, 16)? };
     create_property_blob_owned(mode_state, &mut bytes, |ptr, len| {
-        let limit = {
-            let card = mode_state.lock();
-            property_blob_limit(&card)
-        };
-        // SAFETY: helper validates the color-specific bound and this transfer
-        // validates the full user range; generic copy_in retains its 1MiB cap.
-        unsafe { copy_in_bounded(ptr as usize, len, limit) }
+        // SAFETY: the caller validates the length and this transfer the full
+        // user range; generic copy_in retains its 1MiB cap.
+        unsafe { copy_in_bounded(ptr as usize, len, MAX_PROPERTY_BLOB) }
     })?;
     // The blob belongs to this file (drm_property_create_blob's file_priv).
     let id = u32::from_le_bytes(bytes[12..16].try_into().unwrap());

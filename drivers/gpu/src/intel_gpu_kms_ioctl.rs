@@ -745,8 +745,9 @@ impl Plan {
                                     p.damage = if blob == 0 {
                                         crate::drm::fb_cmd::Damage::Full
                                     } else {
-                                        crate::drm::fb_cmd::Damage::from_blob(
-                                            card.property_blob(blob).ok_or(FsError::InvalidData)?,
+                                        crate::drm::fb_cmd::Damage::from_shared(
+                                            card.shared_property_blob(blob)
+                                                .ok_or(FsError::InvalidData)?,
                                         )
                                         .map_err(|()| FsError::InvalidData)?
                                     };

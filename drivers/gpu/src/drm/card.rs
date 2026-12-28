@@ -496,7 +496,11 @@ pub(crate) struct VirtGpuImport {
 #[derive(Debug)]
 pub(crate) struct PropertyBlob {
     pub(crate) id: u32,
-    pub(crate) data: narf_lib::tcb_arena::TcbVec<u8>,
+    /// Shared, so that a reader copies the bytes without the card's lock.
+    data: narf_lib::tcb_arena::TcbArc<narf_lib::tcb_arena::TcbVec<u8>>,
+    /// What the blob takes of its creator's memory cgroup (`GFP_KERNEL_ACCOUNT`
+    /// in drm_property_create_blob).
+    _memory: narf_memory::KernelCharge,
     /// The open that created it with CREATEPROPBLOB (drm_property_blob's
     /// file_priv); `None` for a kernel or fixture blob.
     pub(crate) owner: Option<u64>,
@@ -1445,8 +1449,6 @@ pub struct Card {
     /// Source-qualified bounded Gen12 panning; family also fixes SURF alignment.
     #[cfg(feature = "intel")]
     pub(crate) intel_gen12_views: Option<crate::intel_gpu_gt::Gen12Platform>,
-    #[cfg(feature = "intel")]
-    intel_blob_copy_bytes: usize,
     /// Fixed display14 primary with owned no-DPT + linear-equivalent X WMs.
     #[cfg(feature = "intel")]
     pub(crate) intel_x_tiled: bool,
@@ -1505,9 +1507,6 @@ pub struct Card {
     /// The blobs that their creator let go of and something still names, which
     /// [`Card::collect_blobs`] looks at.
     released_blobs: narf_lib::tcb_arena::TcbVec<u32>,
-    /// The bytes of all blobs together.
-    #[cfg(feature = "intel")]
-    blob_bytes: usize,
     /// Monotonic vblank sequence reported in flip-complete events.
     pub vblank_seq: u32,
     /// Monotonic-ns time of the next simulated vblank at/after which a queued
@@ -1830,8 +1829,6 @@ impl Card {
             #[cfg(feature = "intel")]
             intel_gen12_views: None,
             #[cfg(feature = "intel")]
-            intel_blob_copy_bytes: 0,
-            #[cfg(feature = "intel")]
             intel_x_tiled: false,
             #[cfg(feature = "intel")]
             intel_tile4: false,
@@ -1855,8 +1852,6 @@ impl Card {
             virtgpu_imports: ObjectTable::new(),
             property_blobs: blob_table(),
             released_blobs: narf_lib::tcb_arena::TcbVec::new(),
-            #[cfg(feature = "intel")]
-            blob_bytes: 0,
             committed_modes: narf_lib::tcb_arena::TcbVec::new(),
             console_fb: None,
             primary_placements: narf_lib::tcb_arena::TcbVec::new(),
@@ -2470,72 +2465,40 @@ impl Card {
         true
     }
 
-    #[cfg(feature = "intel")]
-    pub(crate) fn intel_reserve_blob_copy(&mut self, bytes: usize) -> Result<bool, CardError> {
-        if !self.intel_display {
-            return Ok(false);
-        }
-        let total = self
-            .intel_blob_copy_bytes
-            .checked_add(bytes)
-            .filter(|n| *n <= crate::intel_gpu_color::MAX_COLOR_BLOB_TOTAL)
-            .ok_or(CardError::OutOfMemory)?;
-        self.intel_blob_copy_bytes = total;
-        Ok(true)
-    }
-    #[cfg(feature = "intel")]
-    pub(crate) fn intel_release_blob_copy(&mut self, bytes: usize) {
-        self.intel_blob_copy_bytes -= bytes;
-    }
-    /// Register a small KMS property blob and return its object id.
+    /// Register a small KMS property blob of the kernel's own and return its
+    /// object id.
     pub(crate) fn create_property_blob(&mut self, data: Vec<u8>) -> Result<u32, CardError> {
-        self.add_property_blob(data.into_iter().collect())
+        self.add_property_blob(
+            narf_lib::tcb_arena::TcbArc::new(data.into_iter().collect()),
+            narf_memory::KernelCharge::default(),
+        )
     }
 
-    /// Register a userspace KMS property blob and return its object id. The
-    /// bytes, up to 1 MiB, are allocated before the card is locked.
+    /// Register a KMS property blob and return its object id. The bytes, as many
+    /// as a program asks for, are allocated and charged as `memory` before the
+    /// card is locked.
     pub(crate) fn add_property_blob(
         &mut self,
-        data: narf_lib::tcb_arena::TcbVec<u8>,
+        data: narf_lib::tcb_arena::TcbArc<narf_lib::tcb_arena::TcbVec<u8>>,
+        memory: narf_memory::KernelCharge,
     ) -> Result<u32, CardError> {
         if data.is_empty() {
             return Err(CardError::InvalidDimensions);
         }
-        #[cfg(feature = "intel")]
-        if self.intel_display {
-            if data.len() > crate::intel_gpu_color::MAX_COLOR_BLOB {
-                return Err(CardError::InvalidDimensions);
-            }
-            let used = self.blob_bytes.checked_add(data.len());
-            if used.is_none_or(|n| n > crate::intel_gpu_color::MAX_COLOR_BLOB_TOTAL) {
-                return Err(CardError::OutOfMemory);
-            }
-        }
-        #[cfg(feature = "intel")]
-        let bytes = data.len();
-        let id = self
-            .property_blobs
+        self.property_blobs
             .insert_with(|id| PropertyBlob {
                 id,
                 data,
+                _memory: memory,
                 owner: None,
                 user: true,
             })
-            .map_err(|()| CardError::OutOfMemory)?;
-        #[cfg(feature = "intel")]
-        {
-            self.blob_bytes += bytes;
-        }
-        Ok(id)
+            .map_err(|()| CardError::OutOfMemory)
     }
 
     /// Free blob `id`.
     fn free_blob(&mut self, id: u32) {
-        let _blob = self.property_blobs.remove(id);
-        #[cfg(feature = "intel")]
-        {
-            self.blob_bytes -= _blob.map_or(0, |blob| blob.data.len());
-        }
+        drop(self.property_blobs.remove(id));
     }
 
     /// Record that open `owner` created blob `id` (CREATEPROPBLOB).
@@ -2577,6 +2540,14 @@ impl Card {
     /// Look up a KMS property blob by id.
     pub(crate) fn property_blob(&self, id: u32) -> Option<&[u8]> {
         self.property_blobs.get(id).map(|blob| blob.data.as_slice())
+    }
+
+    /// The bytes of a KMS property blob, to copy them without the card's lock.
+    pub(crate) fn shared_property_blob(
+        &self,
+        id: u32,
+    ) -> Option<narf_lib::tcb_arena::TcbArc<narf_lib::tcb_arena::TcbVec<u8>>> {
+        self.property_blobs.get(id).map(|blob| blob.data.clone())
     }
 
     /// Destroy a KMS property blob. Returns false for an unknown id (or one
