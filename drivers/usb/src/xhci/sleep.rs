@@ -124,6 +124,8 @@ pub(super) struct Sleep {
     doorbells_shut: IrqSafeSpinLock<bool>,
     /// Stopped events come from the suspend's own Stop Endpoint commands.
     stopping: AtomicBool,
+    /// The slot and DCI that [`Xhci::pause_endpoint`] stops now.
+    pausing: IrqSafeSpinLock<Option<(u8, u8)>>,
     interrupted: IrqSafeSpinLock<Option<StoppedTransfer>>,
     /// The bus is suspended (`HC_STATE_SUSPENDED`).
     bus_suspended: AtomicBool,
@@ -189,6 +191,7 @@ impl Sleep {
             wakes: AtomicBool::new(true),
             doorbells_shut: IrqSafeSpinLock::new(false),
             stopping: AtomicBool::new(false),
+            pausing: IrqSafeSpinLock::new(None),
             interrupted: IrqSafeSpinLock::new(None),
             bus_suspended: AtomicBool::new(false),
             ports: IrqSafeSpinLock::new(Vec::new()),
@@ -276,7 +279,8 @@ impl Sleep {
     /// transfer stays queued, so its owner must not see the event.
     pub(super) fn take_stopped(&self, event: &[u32; 4]) -> bool {
         let code = (event[2] >> 24) as u8;
-        if !self.stopping.load(Ordering::SeqCst)
+        let (slot, dci) = ((event[3] >> 24) as u8, ((event[3] >> 16) & 31) as u8);
+        if !self.stopping.load(Ordering::SeqCst) && *self.pausing.lock() != Some((slot, dci))
             || (event[3] >> TRB_TYPE_SHIFT) & 0x3f != TRB_TYPE_TRANSFER_EVENT
             || !(STOPPED..=STOPPED_SHORT_PACKET).contains(&code)
         {
@@ -284,8 +288,8 @@ impl Sleep {
         }
         if code == STOPPED {
             self.interrupted.lock().get_or_insert(StoppedTransfer {
-                slot: (event[3] >> 24) as u8,
-                dci: ((event[3] >> 16) & 31) as u8,
+                slot,
+                dci,
                 trb: (u64::from(event[0]) | u64::from(event[1]) << 32) & !15,
                 left: event[2] & 0xff_ffff,
             });
@@ -673,28 +677,56 @@ impl Xhci {
     async fn stop_endpoints(&self) -> Result<(), XhciError> {
         for slot in 1..=self.caps.max_slots {
             for dci in self.endpoints_in(slot, |state| state == EP_RUNNING) {
-                *self.sleep.interrupted.lock() = None;
-                let target = u32::from(slot) << 24 | u32::from(dci) << 16;
-                // Context State Error: the endpoint had stopped by itself.
-                self.run_command([
-                    0,
-                    0,
-                    0,
-                    TRB_TYPE_STOP_ENDPOINT_CMD << TRB_TYPE_SHIFT | target | TRB_SUSPEND_PORT,
-                ])
-                .await?;
-                if let Some(dequeue) = self.skipped_transfer(slot, dci) {
-                    self.run_command(Self::endpoint_command_words(
-                        TRB_TYPE_SET_TR_DEQUEUE_CMD,
-                        slot,
-                        dci,
-                        dequeue,
-                    ))
-                    .await?;
-                }
+                self.stop_endpoint(slot, dci).await?;
             }
         }
         Ok(())
+    }
+
+    /// Stop an endpoint before its device suspends. Its transfers stay queued.
+    async fn stop_endpoint(&self, slot: u8, dci: u8) -> Result<(), XhciError> {
+        *self.sleep.interrupted.lock() = None;
+        let target = u32::from(slot) << 24 | u32::from(dci) << 16;
+        // Context State Error: the endpoint had stopped by itself.
+        self.run_command([
+            0,
+            0,
+            0,
+            TRB_TYPE_STOP_ENDPOINT_CMD << TRB_TYPE_SHIFT | target | TRB_SUSPEND_PORT,
+        ])
+        .await?;
+        if let Some(dequeue) = self.skipped_transfer(slot, dci) {
+            self.run_command(Self::endpoint_command_words(
+                TRB_TYPE_SET_TR_DEQUEUE_CMD,
+                slot,
+                dci,
+                dequeue,
+            ))
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Stop one endpoint of a device that suspends while the system runs. False
+    /// if it does not work, or if one of its transfers has just ended. It has to
+    /// go on then ([`Self::continue_endpoint`]). Only the supervisor calls this.
+    pub(crate) async fn pause_endpoint(&self, slot: u8, dci: u8) -> bool {
+        if self
+            .endpoints_in(slot, |state| state == EP_RUNNING)
+            .iter()
+            .all(|&running| running != dci)
+        {
+            return false;
+        }
+        *self.sleep.pausing.lock() = Some((slot, dci));
+        let stopped = self.stop_endpoint(slot, dci).await.is_ok();
+        *self.sleep.pausing.lock() = None;
+        stopped && !self.has_transfer_event(slot, dci)
+    }
+
+    /// What is queued on an endpoint after [`Self::pause_endpoint`] goes on.
+    pub(crate) fn continue_endpoint(&self, slot: u8, dci: u8) {
+        self.ring_slot_doorbell(slot, u32::from(dci));
     }
 
     async fn run_command(&self, words: [u32; 4]) -> Result<(), XhciError> {

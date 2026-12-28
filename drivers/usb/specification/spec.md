@@ -618,7 +618,30 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   that resumes the port before it uses the device. A module says so when it
   registers (`DRIVER_SUPPORTS_AUTOSUSPEND`), counts its uses with
   `narf_usb_autopm_get` and `_put`, and the kernel counts the requests to its
-  disks. LINUX-GAP: hubs and sound cards stay awake.
+  disks. A sound card is in use while a stream is open and while a control is
+  written (`uac_card::Awake`, `snd_usb_autoresume`). A control that is read
+  comes from what was written if the card sleeps. After a sleep the mixer gets
+  its values back, and the next stream selects the interface and the rate again.
+- `autosuspend` puts one device to sleep and wakes it (`usb_port_suspend`,
+  `usb_port_resume`), on a root port or on a hub's: `autosuspend::suspend` sets
+  the remote wakeup if a driver needs it and suspends the port, by the link state
+  U3 on a SuperSpeed hub. `autosuspend::wake` first wakes the hubs above the
+  device, from the root hub down, and clears the remote wakeup. A `Turn` on the
+  port keeps the two apart, also against a driver that starts to use the device.
+- A hub sleeps as soon as all devices behind it do, without a delay
+  (`hub_probe`), on a root port as well. It has to have remote wakeup and a
+  status-change endpoint, the supervisor has to have looked at its ports, and
+  the hubs of `hub_id_table` that have trouble with it stay awake
+  (`autosuspend::hub_is_idle`). Before it sleeps, its status-change endpoint
+  stops with the transfer still queued (`Xhci::pause_endpoint`), and a
+  SuperSpeed hub is told to wake the host for every change of a port. When it
+  wakes, the endpoint goes on and the supervisor looks at its ports
+  (`hub_activate`). A SuperSpeed hub then stays awake for 200 ms, in which the
+  links behind it train. A hub that does not wake is disconnected.
+- A device that signals a wakeup is resumed by the supervisor, whatever its
+  driver (`usb_remote_wakeup`): on a root port after a Port Status Change Event
+  (`autosuspend::wake_from_root_ports`), behind a hub after the walk over its
+  ports (`autosuspend::wake_from_hub_ports`).
 - A device with `USB_QUIRK_RESET_RESUME` may suspend if every driver of it can
   go on after a reset and none needs a wakeup. `attach::resume_port` resets it
   once its port is awake (`reset_resume::after_port_resume`), before the driver
@@ -1992,7 +2015,8 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     `next_idle_suspend_at`). Defaults: delay `usb_power::AUTOSUSPEND_DELAY_S`
     (`/sys/module/usbcore/parameters/autosuspend`, 30 s, applied to
     devices that attach later), "auto" on hub ports and "on" on root
-    ports and for HID devices, which the pass never suspends.
+    ports and for HID devices, which the pass never suspends. A hub is "auto"
+    everywhere, with a delay of zero unless autosuspend is off.
   - **Authorization (`usb_authorization`):** root hubs carry
     `authorized_default` (`hcd->dev_policy`, from
     `usb_authorization::AUTHORIZED_DEFAULT`, i.e.

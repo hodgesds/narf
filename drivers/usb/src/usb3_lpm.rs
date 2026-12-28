@@ -348,16 +348,6 @@ trait Links: Sync {
     ) -> impl Future<Output = Result<(), XhciError>> + Send;
 }
 
-/// Whether `error` says that somebody else used the default endpoint, and it is
-/// worth another try. Waits a moment for that.
-async fn try_again(xhci: &Xhci, error: XhciError, patience: &Deadline) -> bool {
-    if error != XhciError::NotReady || patience.expired() || xhci.needs_recovery() {
-        return false;
-    }
-    narf_time::sleep_ms(1).await;
-    true
-}
-
 impl Links for Xhci {
     async fn request(
         &self,
@@ -373,7 +363,7 @@ impl Links for Xhci {
             let Err(error) = result else {
                 return result;
             };
-            if !try_again(self, error, &patience).await {
+            if !self.try_again(error, &patience).await {
                 return result;
             }
         }
@@ -390,7 +380,7 @@ impl Links for Xhci {
             let Err(error) = result else {
                 return result;
             };
-            if !try_again(self, error, &patience).await {
+            if !self.try_again(error, &patience).await {
                 return result;
             }
         }

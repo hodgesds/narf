@@ -31,6 +31,7 @@ use narf_power::device_pm::DevicePmError;
 use narf_power::system_pm::{AsyncSystemPm, SystemPmFuture, SystemSleepState};
 
 use crate::attach::HUBS;
+use crate::autosuspend::Place;
 use crate::hub::UsbHub;
 use crate::usb_power::Sleeper;
 use crate::xhci::{self, Xhci};
@@ -100,7 +101,7 @@ fn hub(xhci: &Xhci, slot: u8) -> Option<UsbHub> {
 
 /// `usb_enable_remote_wakeup` and `usb_disable_remote_wakeup`. Whether the
 /// device took it.
-async fn set_remote_wakeup(xhci: &Xhci, device: &Sleeper, on: bool) -> bool {
+pub(crate) async fn set_remote_wakeup(xhci: &Xhci, device: &Sleeper, on: bool) -> bool {
     let setup = control::remote_wakeup(device.super_speed, on);
     xhci.control_out(
         device.slot,
@@ -120,11 +121,11 @@ async fn set_remote_wakeup(xhci: &Xhci, device: &Sleeper, on: bool) -> bool {
 /// again after the sleep (`attach::parked_port_woke`).
 async fn resume_idle_devices(xhci: &Xhci) {
     for device in usb_power::suspended_devices(xhci.id()) {
-        match device.hub_port {
-            Some((hub, port)) => attach::resume_port(xhci, hub, port).await,
-            None => usb_power::resume_root_device(xhci, device.root_port).await,
-        }
-        narf_time::sleep_ms(PORT_RESUME_MS).await;
+        let place = match device.hub_port {
+            Some((hub, port)) => Place::Hub(hub, port),
+            None => Place::Root(device.root_port),
+        };
+        usb_power::resume_at(xhci, place).await;
         if device.remote_wakeup {
             // One that is gone is found after the sleep.
             set_remote_wakeup(xhci, &device, false).await;
@@ -200,18 +201,13 @@ async fn cut_off(xhci: &Xhci) -> bool {
 async fn disarm(xhci: &Xhci, armed: &Armed) {
     for &(slot, port) in armed.ports.iter().rev() {
         if let Some(hub) = hub(xhci, slot) {
-            if hub.is_super_speed() {
-                if hub.leave_u3(xhci, port).await.is_ok_and(|moved| moved) {
-                    narf_time::sleep_ms(PORT_RESUME_MS).await;
-                }
-                continue;
-            }
-            if attach::hub_port_suspend_change(xhci, slot, port).await == Some(true) {
+            if !hub.is_super_speed()
+                && attach::hub_port_suspend_change(xhci, slot, port).await == Some(true)
+            {
                 usb_power::hub_port_woke(xhci.id(), slot, port);
             }
-            if hub.port_resume(xhci, port).await.is_ok() {
-                narf_time::sleep_ms(PORT_RESUME_MS).await;
-            }
+            // The supervisor finds out if the device is gone.
+            let _ = hub.port_resume(xhci, port).await;
         }
     }
     for device in &armed.devices {

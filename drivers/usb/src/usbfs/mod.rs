@@ -920,6 +920,7 @@ impl Drop for UsbfsFile {
         let stops = sh.kill_matching(|_| true);
         if stops.is_empty() {
             sh.free_all();
+            sh.allow_suspend();
         } else if let Some(pipe) = sh.pipe.clone() {
             narf_scheduler::spawn(async move {
                 for stop in stops {
@@ -927,12 +928,21 @@ impl Drop for UsbfsFile {
                     sh.state.lock().engine.end_kill(&*pipe, stop, r);
                 }
                 sh.free_all();
+                sh.allow_suspend();
             });
         }
     }
 }
 
 impl Shared {
+    /// The device need not stay awake for this file (`usb_autosuspend_device`).
+    fn allow_suspend(&self) {
+        self.state.lock().suspend_allowed = true;
+        if let Target::Device(dev) = &self.target {
+            crate::usb_power::put(dev.controller, dev.slot);
+        }
+    }
+
     /// `connected(ps)`.
     fn connected(&self) -> bool {
         !self.state.lock().removed && self.target.attached()
@@ -1501,9 +1511,8 @@ impl Shared {
                 Ok(0)
             }
             USBDEVFS_ALLOW_SUSPEND => {
-                let mut st = self.state.lock();
-                st.not_yet_resumed = true;
-                st.suspend_allowed = true;
+                self.state.lock().not_yet_resumed = true;
+                self.allow_suspend();
                 Ok(0)
             }
             USBDEVFS_WAIT_FOR_RESUME => self.proc_wait_for_resume().await,

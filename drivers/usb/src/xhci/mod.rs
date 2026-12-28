@@ -1418,6 +1418,16 @@ impl Xhci {
         self.fatal_error.load(Ordering::Acquire) || self.usbsts() & USBSTS_HCE != 0
     }
 
+    /// Whether `error` says that somebody else used the default endpoint, and it
+    /// is worth another try. Waits a moment for that.
+    pub(crate) async fn try_again(&self, error: XhciError, patience: &narf_time::Deadline) -> bool {
+        if error != XhciError::NotReady || patience.expired() || self.needs_recovery() {
+            return false;
+        }
+        narf_time::sleep_ms(1).await;
+        true
+    }
+
     /// Mark the controller dead until `recover_controller` resets it
     /// (Linux `xhci_hc_died`), and wake the supervisor that runs the
     /// recovery.
@@ -2874,6 +2884,15 @@ impl Xhci {
         self.portsc(port).is_some_and(op::port_is_suspended)
     }
 
+    /// Whether the device on root port `port`, which this driver suspended,
+    /// signals a wakeup, or its link is active again.
+    pub(crate) fn root_port_wakes(&self, port: u8) -> bool {
+        self.portsc(port).is_some_and(|portsc| {
+            op::port_is_active(portsc)
+                || op::PortLinkState::from_portsc(portsc) == Some(op::PortLinkState::Resume)
+        })
+    }
+
     /// Resume a suspended root port: USB2 ports take resume
     /// signalling (PLS=Resume for 40 ms, USB 2.0 §7.1.7.6)
     /// then U0; USB3 links go straight to U0. Polls within 50 ms
@@ -2912,6 +2931,8 @@ impl Xhci {
         loop {
             if let Some(cur) = self.portsc(port) {
                 if cur & PORTSC_PED != 0 && op::port_is_active(cur) {
+                    // TRSMRCY.
+                    Self::settle(10).await;
                     return true;
                 }
             }
@@ -7863,6 +7884,17 @@ impl Xhci {
         // Re-arm for the next report.
         self.arm_interrupt_in(slot_id, dci, out.len() as u32)?;
         Ok(Some(xferred))
+    }
+
+    /// Whether a transfer of the endpoint ended and its owner has not seen that
+    /// yet.
+    fn has_transfer_event(&self, slot_id: u8, dci: u8) -> bool {
+        while self.demux_one_event().is_some() {}
+        let from = u32::from(slot_id) << 24 | u32::from(dci) << 16;
+        let events = self.transfer_events.lock();
+        events
+            .iter()
+            .any(|event| event[3] & (0xff00_0000 | 0x001f_0000) == from)
     }
 
     /// Stage one Normal TRB on an interrupt-OUT endpoint carrying

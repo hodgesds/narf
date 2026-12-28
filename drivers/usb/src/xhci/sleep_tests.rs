@@ -456,6 +456,15 @@ fn smoke_xhci_sleep_keeps_queued_transfers() -> TestResult {
     if sleep.take_stopped(&event(STOPPED, 0x40)) {
         return TestResult::Fail("a Stopped event outside a suspend was taken");
     }
+    // One endpoint stops for a device that suspends alone.
+    for (endpoint, taken) in [((2, 3), true), ((2, 5), false), ((4, 3), false)] {
+        *sleep.pausing.lock() = Some(endpoint);
+        if sleep.take_stopped(&event(STOPPED, 0x40)) != taken {
+            return TestResult::Fail("the wrong endpoint's Stopped event was taken");
+        }
+    }
+    *sleep.pausing.lock() = None;
+    *sleep.interrupted.lock() = None;
     sleep.stopping.store(true, Ordering::SeqCst);
     if !sleep.take_stopped(&event(STOPPED, 0x40))
         || !sleep.take_stopped(&event(STOPPED, 0x50))

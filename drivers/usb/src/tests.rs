@@ -13426,6 +13426,86 @@ fn smoke_uac_dispatch_unbind_reaches_unbind() -> TestResult {
 }
 kernel_test_in!("drivers/usb/uac", smoke_uac_dispatch_unbind_reaches_unbind);
 
+/// A sound card stays awake while a stream is open, and may suspend after that.
+/// A suspend makes the next stream set the device up again.
+fn smoke_uac_open_stream_keeps_the_device_awake() -> TestResult {
+    use crate::uac::{BindOutcome, UacTopology};
+    use crate::usbdev::{self, Owner, UsbDevSpec};
+    use crate::xhci::PortSpeed;
+    use core::sync::atomic::Ordering;
+    use narf_drivers_sound::hardware::PcmDevice;
+    // No controller has this number.
+    const CONTROLLER: u8 = 6;
+    let reset = || {
+        crate::uac::__reset_uac_for_test();
+        usbdev::__reset_for_test();
+        crate::usb_power::__reset_for_test();
+    };
+    let cfg = uac1_headset_config();
+    let topo = UacTopology::parse(&cfg).expect("topo");
+    let mut choices = alloc::vec::Vec::new();
+    for s in &topo.streams {
+        choices.push(crate::uac::choose_stream_default(s, topo.version).expect("choice"));
+    }
+    let state =
+        crate::uac_card::UacCardState::from_bind(9, &topo, &choices, &BindOutcome::default());
+    state.controller.store(CONTROLLER, Ordering::Release);
+    reset();
+    crate::uac::__push_uac_for_test(crate::uac::UacDevice {
+        controller: CONTROLLER,
+        slot_id: 9,
+        ac_iface: 0,
+        iso_out_dci: 0,
+        iso_in_dci: 0,
+        card: Some(state.clone()),
+        card_error: None,
+    });
+    let mut dev = usbdev::__spec_for_test(UsbDevSpec {
+        controller: CONTROLLER,
+        slot: 9,
+        busnum: 7,
+        devnum: 9,
+        root_port: 1,
+        route: 0x2,
+        devpath: alloc::string::String::from("1.2"),
+        speed: PortSpeed::Full,
+        descriptor: [18, 1, 0, 2, 0, 0, 0, 64, 1, 0, 1, 0, 0, 1, 0, 0, 0, 1],
+        configs: alloc::vec![cfg],
+        config: 1,
+    });
+    dev.parent_slot = Some(1);
+    let dev = usbdev::__insert_dev_for_test(dev);
+    crate::usb_power::track(&dev);
+    let _ = dev.claim(0, Owner::Driver("snd-usb-audio"));
+    let may_suspend = || crate::usb_power::wakeup_if_idle(&dev) == Some(false);
+    let before = may_suspend();
+    let stream = crate::uac_card::UsbAudioCard(state.clone()).open(false, 0);
+    let opened = stream.is_ok();
+    let during = may_suspend();
+    drop(stream);
+    let after = may_suspend();
+    crate::uac::autosuspended(CONTROLLER, 9);
+    let set_up = state
+        .playback
+        .as_ref()
+        .is_some_and(|dir| dir.need_setup.load(Ordering::SeqCst));
+    reset();
+    if !opened {
+        return TestResult::Fail("the stream did not open");
+    }
+    if (before, during, after) != (true, false, true) {
+        return TestResult::Fail("the device does not stay awake exactly for the stream");
+    }
+    if !set_up {
+        return TestResult::Fail("a stream after a suspend would not set the device up");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/uac",
+    smoke_uac_open_stream_keeps_the_device_awake
+);
+
 /// An open stream does not keep the system awake. The sleep stops it, and
 /// the device is programmed again before it runs on. The mixer gets its values
 /// back.

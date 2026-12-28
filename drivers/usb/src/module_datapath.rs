@@ -467,7 +467,7 @@ fn autopm_get_now(owner: u64, token: u64) -> i32 {
         return e;
     }
     let (controller, slot) = place(token);
-    if !crate::usb_power::is_suspended(controller, slot) {
+    if !crate::usb_power::is_down(controller, slot) {
         return i32::from(take_reset(owner, token));
     }
     // The resume polls its controller by itself, as every xHCI wait.
