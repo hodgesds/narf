@@ -166,9 +166,13 @@ caller-routed heap:
   they are untagged. Both are stated
   degradations (`tcb_arena::stats`), not silent claims. With
   MTE they carry tag 14 (see the follow-up below).
-  Buffers allocated before the provider installs are flagged
-  global-heap fallbacks and migrate into the arena on first
-  growth.
+  Buffers allocated before the provider installs, and those the
+  provider refuses later, are flagged fallbacks on the shared heap,
+  whatever domain asks, and migrate into the arena on first growth.
+  The arena's own lock is a leaf: it is not held while pages are
+  allocated, mapped and keyed, so a registry may grow under any lock
+  that the frame allocator, the page-attribute code and, on aarch64,
+  the kernel's page tables do not take.
 - Migrated: `CapTable` slot buffers (birth and doubling
   growth), the scheduler authority `OWNERS` registry (heap
   `BTreeMap` → arena linear table; cold control path), the
