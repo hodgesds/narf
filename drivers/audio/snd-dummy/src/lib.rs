@@ -480,7 +480,7 @@ narf_driver! {
         license: "GPL-2.0-or-later",
         author: "narf",
         description: "Dummy soundcard (/dev/null) over the PCM+mixer KABI",
-        target_domain: "scratch",
+        target_domain: "input",
         required_caps: "BusDevice:Write",
     },
     register: do_register => i32,

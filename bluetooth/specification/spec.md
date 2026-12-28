@@ -193,7 +193,13 @@ Domain scoping (#4011 S4): the pump task is declared DRIVER_3.
 Socket fan-out crosses through shared-seam queues; mgmt/socket
 callers nest DRIVER_3 around core access (`with_core`/`reach`) and
 payloads are copied out to the caller's domain; BNEP net delivery
-and unregister nest DRIVER_0 around shared-seam frames.
+and unregister nest DRIVER_0 around shared-seam frames. The
+controller modules (`btintel_pcie`, `btusb`) declare
+`target_domain: "input"` (DRIVER_3), so module DMA allocations —
+labelled by the caller's current domain at the kabi gate — and the
+built-in btintel-pcie coherent rings carry the DRIVER_3 label, not
+DRIVER_0 ("net"); btusb allocates no DMA of its own and rides the
+USB host controller's.
 
 Controller drivers plug into the public `transport`, `controller` and `pm`
 registries. USB Bluetooth lives in `narf-drivers-bluetooth-btusb`. Intel PCIe
