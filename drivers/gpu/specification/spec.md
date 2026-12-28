@@ -5153,7 +5153,7 @@ not a job listed the buffer. The guard is held until the copy is done, where
 Linux queues the copy and the page-table update behind it. A strict VRAM allocation waits for those jobs, up
 to five seconds under the card's gate, before it takes the range of a buffer
 it evicted; after that it evicts only buffers no job can reach. When no engine
-takes a move after all, the CPU copy is refused while such a job is left.
+takes a move after all, the CPU copy waits until no such job is left.
 A move into VRAM without room for the buffer is refused (NoSpace) before it waits
 for anything, and all moves of one submission, or of one reclaim, share the five
 seconds (`relocate_until`).
@@ -13910,23 +13910,31 @@ CPU-updated tables (`AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED`). Every table of
 a space on such a card is a 64-bit-stored VRAM page plus a system-RAM copy
 the CPU reads (`describe_va`, unmaps) and restores from; a new table is
 committed before its PDE is written, every map/unmap/relocation rewrite
-commits once. Before UNMAP, CLEAR or REPLACE changes any mapping or PTE,
-the VA ioctl waits for all previously submitted jobs in that VM to retire,
-following `amdgpu_vm_clear_freed`'s same-VM dependencies and
-`amdgpu_vm_cpu_prepare`'s CPU update wait. Card placement admission covers
-sampling those jobs through the edit, excluding new submission publication.
-The wait has no deadline, and how the jobs end does not matter, as in
-`amdgpu_sync_wait`: a job that failed is waited for until its hardware has
-stopped, by itself or through a reset (`amdgpu_cs::wait_gone`). The edit does
-not hold the card's admission while it waits. It keeps new submissions of its
-own address space out (`VmInner::hold_submissions`, Linux's reservation of the
-VM root); those of other spaces go on. A request that is refused for its
-address, flags, handle or range is refused before the wait.
-While a reset runs, the wait outlasts an engine that is gone or lost. It ends
-with `NoDevice` once the card is lost, without an engine and a reset, or after
-ten seconds of an engine that reports its device lost and gets no reset. A signal or the freezer ends the wait, and that of
-a submission kept out, with `Restart`: the ioctl runs again or is `EINTR`.
-Neither, nor cancellation, changes the mappings or PTEs.
+commits once.
+
+UNMAP, CLEAR and REPLACE do not wait for the jobs of the address space, as
+`amdgpu_gem_va_ioctl` does not. The mapping records change at once. If a job
+that was submitted before is still on the hardware, the PTEs do not: the edit
+goes to the space's queue (`amdgpu_vm_update`), and a task of the space makes
+it when those jobs are gone (`Submitter::gone`), which for a job that failed is
+once its hardware has stopped. The buffers it unmaps are released then. This is
+what `amdgpu_vm_clear_freed`'s same-VM dependencies do in Linux. The queue is in
+order: MAP behind a queued edit is queued too, with its page tables made and
+charged by the ioctl, so nothing can fail later. MAP alone waits for no job.
+`VmInner::last_update` is Linux's `vm->last_update`: the fence (`Update`) of the
+last queued edit. `vm_timeline_syncobj_out` gets it, or a signalled fence if none
+is queued, and each job submitted afterwards waits for it in its ring's queue
+(`SchedJob::update`, `amdgpu_cs_vm_handling`), however long the earlier jobs run.
+Edits are queued and made under the card's placement admission. Whoever waits
+for jobs with the admission in hand (a move, an eviction, suspend) makes the
+edits meanwhile (`amdgpu_vm::make_edits`), since those jobs may be behind one.
+A reset ends the jobs, and the edits are made with the next engine. If the card
+is lost, without an engine and a reset, or after ten seconds of an engine that
+reports its device lost and gets no reset, the PTEs stay and `Update` ends with
+`NoDevice`, which fails the jobs behind it. A new edit is `NoDevice` then while
+jobs are left. A signal or the freezer ends only the ioctl's waits for its input
+fences and for the admission. A request that is refused for its address, flags,
+handle or range changes nothing.
 The synchronous entry returns `Busy` for pending work, including input
 syncobj fences. Input-fence waits occur before card placement admission,
 matching `amdgpu_gem_add_input_fence` before Linux's buffer reservations;
@@ -13935,9 +13943,7 @@ signals the fence. The wait retains the original fence references and
 aborts on terminal card loss. A zero input handle or a syncobj without a
 submitted payload is `InvalidData`; an unknown handle is `NotFound`, and a
 nonempty array at a null pointer is `BadAddress`, before any VA mutation.
-Admission is acquired afterwards, then the
-VM's prior jobs are sampled anew and must be gone (`Submitter::gone`) before
-a destructive edit. The ioctl snapshots
+Admission is acquired afterwards. The ioctl snapshots
 its request before parking and executes that same snapshot; disjoint MAP
 does not drain older jobs. Holding backing references alone is insufficient:
 running shaders must retain their translations too.
@@ -15372,9 +15378,9 @@ paths; only the tables differ.
   still point at. A user's GEM_CLOSE or DESTROY_DUMB of the last handle that an
   open has for a buffer, an imported one's too, ends the buffer's mappings in
   that open's address space (`amdgpu_vm::close_handle`,
-  `amdgpu_gem_object_close`). It waits for the space's jobs like an UNMAP, but
-  only a kill ends the wait early, and the call never fails for it: what is
-  left then goes with the address space. The kernel's own synchronous
+  `amdgpu_gem_object_close`), as an UNMAP does: the entries go once the space's
+  jobs are gone, and the call does not wait for that. If the card is lost or the
+  task killed first, the mappings go with the address space. The kernel's own synchronous
   `amdgpu_gem::dispatch` drops the handle alone. A CPU mapping holds it too (`GemState::mapping_object`,
   the card and render nodes' `mmap_lifetime`), as a VMA holds its object. CLEAR and REPLACE split partly covered mappings
   (`amdgpu_vm_bo_clear_mappings`): the remainders keep their records,
@@ -15400,8 +15406,8 @@ paths; only the tables differ.
   `vm_timeline_syncobj_out` at `vm_timeline_point` once mapping operations complete.
   As amdgpu_gem_va_ioctl, it checks the address, the flags and the operation
   (EINVAL) and the buffer's handle (ENOENT) before it waits for an input fence,
-  and the output syncobj (ENOENT) before it changes the space; with
-  `AMDGPU_VM_DELAY_UPDATE` the syncobj gets no fence. UNMAP names a mapping by
+  and the output syncobj (ENOENT) before it changes the space. An output syncobj
+  with `AMDGPU_VM_DELAY_UPDATE` is EINVAL. UNMAP names a mapping by
   its buffer (a PRT range with `AMDGPU_VM_PAGE_PRT`) and its first page, not by
   its size (`amdgpu_vm_bo_unmap`, ENOENT).
   Once a job ran in an address space (`VmState::note_job`), what it drops —
