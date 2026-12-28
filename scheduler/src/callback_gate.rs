@@ -207,8 +207,9 @@ fn report_stuck(at: &core::panic::Location<'_>) {
     );
 }
 
-/// Whether the caller may wait for a callback that another stack runs.
-fn may_wait() -> bool {
+/// Whether [`CallbackGate::close_and_wait`] waits for the callbacks of others if the
+/// caller calls it now.
+pub fn may_wait() -> bool {
     may_run_others() && narf_arch::interrupts_enabled() && !crate::sleep_pumps::nested_blocked()
 }
 

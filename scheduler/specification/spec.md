@@ -879,6 +879,7 @@ impl CallbackGate {
     pub fn close(&self);
     pub fn close_and_wait(&self) -> bool;            // whether no other run is left
 }
+pub fn callback_gate::may_wait() -> bool;            // whether that waits here
 
 pub struct notifier::NotifierId(u64);
 pub struct notifier::NotifierChain<E: 'static>(…);
