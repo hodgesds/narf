@@ -395,8 +395,9 @@ button mapping or input-device capability behavior changes.
 Pumps, report workers and their power callbacks run in `DomainId::DRIVER_3`.
 The devices, transports and queues that evdev, hidraw or the USB supervisor
 reach are shared memory. An interrupt handler registers no device: the ALPS
-bare PS/2 mouse is registered by the i8042 task, as Linux does from
-`dev3_register_work`.
+bare PS/2 mouse is registered by the i8042 task, which the first packet wakes,
+as Linux does from `dev3_register_work`. The same task is woken for a resync and
+a reconnect of the PS/2 mouse.
 
 ## 5. Architecture
 

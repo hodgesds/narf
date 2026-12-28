@@ -36,6 +36,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use narf_aml::serial_bus::{self, SerialBusKind};
 use narf_lib::sync::{with_shared_alloc, SharedRegistryLock};
 
+use crate::registry::AdapterUser;
 use crate::smbus::{I2cFunc, SmbusOp};
 use crate::{I2cBus, I2cError};
 
@@ -58,6 +59,10 @@ pub struct I2cClient {
     acpi_handle: Option<String>,
     /// The interrupt the companion's `_CRS` names.
     acpi_irq: Option<AcpiIrq>,
+    /// The client's hold on its parent device: `del_adapter` waits until the
+    /// last reference to the client is gone. `None` if the adapter was not
+    /// registered yet.
+    parent: Option<AdapterUser>,
 }
 
 /// The interrupt `i2c_acpi_get_irq` finds in an ACPI client's `_CRS`: the
@@ -232,6 +237,7 @@ fn instantiate_with(
     if !addr_valid(addr) {
         return Err(I2cError::InvalidArgs);
     }
+    let parent = crate::registry::client_user(bus)?;
     // Whoever made the names, a driver of any domain reads the client.
     let client = with_shared_alloc(|| {
         Arc::new(I2cClient {
@@ -242,6 +248,7 @@ fn instantiate_with(
             userspace,
             acpi_handle: acpi_handle.clone(),
             acpi_irq: acpi_irq.clone(),
+            parent,
         })
     });
     {
@@ -253,6 +260,12 @@ fn instantiate_with(
     }
     // `device_register(&client->dev)`: the `<nr>-<addr>` sysfs device.
     crate::i2c_dev::client_added(&client);
+    // `del_adapter` may have looked for the adapter's clients before this one
+    // was in the list, and would wait for it for ever.
+    if client.parent.as_ref().is_some_and(|a| a.is_leaving()) {
+        unregister_device(&client);
+        return Err(I2cError::BadHardware);
+    }
     Ok(client)
 }
 

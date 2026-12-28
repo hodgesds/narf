@@ -47,7 +47,7 @@ use narf_filesystem::{
 use narf_lib::id::DomainId;
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::{shared_arc, IrqSafeSpinLock, SharedRegistryLock};
-use narf_scheduler::domain_scope::DomainTask;
+use narf_scheduler::domain_scope::{finish_release, DomainTask};
 
 use crate::usbdev::{self, Owner, RootHub, UsbDev};
 use crate::xhci::PortSpeed;
@@ -900,34 +900,29 @@ impl UsbfsFile {
 
 impl Drop for UsbfsFile {
     /// `usbdev_release`: release port claims and interfaces, kill every
-    /// pending URB and drop what was never reaped.
+    /// pending URB and drop what was never reaped. With requests on the
+    /// controller, a system call that closes the file returns when the last of
+    /// them is over ([`finish_release`]), as `usb_kill_urb` waits there.
     fn drop(&mut self) {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         let sh = self.0.clone();
         PORT_OWNERS.lock().retain(|(_, _, f)| *f != sh.id);
-        let claimed = sh.state.lock().ifclaimed;
-        for ifnum in 0..64u8 {
-            if claimed & (1u64 << ifnum) != 0 {
-                sh.target.release(ifnum, &Owner::File(sh.id));
-            }
-        }
-        sh.state.lock().ifclaimed = 0;
         let stops = sh.kill_matching(|_| true);
-        if stops.is_empty() {
-            sh.free_all();
-        } else if let Some(pipe) = sh.pipe.clone() {
-            narf_scheduler::spawn_in_domain(
-                async move {
-                    for stop in stops {
-                        let r = pipe.stop(stop.receipt).await;
-                        sh.state.lock().engine.end_kill(&*pipe, stop, r);
-                    }
-                    sh.free_all();
-                },
-                DomainId::DRIVER_3,
-            );
+        if stops.is_empty() && !sh.state.lock().engine.busy() {
+            sh.release_all();
+            return;
         }
+        finish_release(
+            async move {
+                sh.stop_all(stops).await;
+                sh.wait_for_other_stops().await;
+                // `releaseintf` ends an interface's requests before anybody
+                // else can claim it.
+                sh.release_all();
+            },
+            DomainId::DRIVER_3,
+        );
     }
 }
 
@@ -960,8 +955,15 @@ impl Shared {
         self.readiness.set(mask, !mask);
     }
 
-    /// Uncharge and drop everything the engine still holds.
-    fn free_all(&self) {
+    /// The end of the file, once it has no request on the controller: give the
+    /// interfaces back, and uncharge and drop everything the engine still holds.
+    fn release_all(&self) {
+        let claimed = core::mem::take(&mut self.state.lock().ifclaimed);
+        for ifnum in 0..64u8 {
+            if claimed & (1u64 << ifnum) != 0 {
+                self.target.release(ifnum, &Owner::File(self.id));
+            }
+        }
         let mut st = self.state.lock();
         uncharge(st.engine.charged());
         st.engine = Engine::default();
@@ -1055,13 +1057,29 @@ impl Shared {
     /// Kill matching URBs and wait for the stops (`destroy_async`).
     async fn destroy(&self, pred: impl Fn(&Urb) -> bool) {
         let stops = self.kill_matching(pred);
-        if let Some(pipe) = self.pipe.as_deref() {
-            for stop in stops {
-                let r = pipe.stop(stop.receipt).await;
-                self.state.lock().engine.end_kill(pipe, stop, r);
-            }
-        }
+        self.stop_all(stops).await;
         self.refresh_readiness();
+    }
+
+    /// Take the requests of `stops` off the controller.
+    async fn stop_all(&self, stops: Vec<Stop>) {
+        let Some(pipe) = self.pipe.as_deref() else {
+            return;
+        };
+        for stop in stops {
+            let r = pipe.stop(stop.receipt).await;
+            self.state.lock().engine.end_kill(pipe, stop, r);
+        }
+    }
+
+    /// Wait for requests that somebody else is taking off the controller, a
+    /// forced unbind for example. No stop lasts nearly as long as the limit.
+    async fn wait_for_other_stops(&self) {
+        const LIMIT_MS: u64 = 10_000;
+        let end = narf_time::Deadline::after_ms(LIMIT_MS);
+        while self.state.lock().engine.busy() && !end.expired() {
+            narf_time::sleep_ms(1).await;
+        }
     }
 
     /// The device went away (`usbdev_remove`).

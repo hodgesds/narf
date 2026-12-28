@@ -790,6 +790,42 @@ impl<F: Future> Future for DomainTask<F> {
     }
 }
 
+/// End in `domain` what the last user of an object has let go of: the requests
+/// of a closed file that a device still works on, a driver whose callback still
+/// runs. For a `Drop` or a removal that has to wait. Returns whether `work` is
+/// over.
+///
+/// It is if the caller may sleep, as a system call and the exit of a process
+/// may: the caller waits, so that nothing of the object is in use when it goes
+/// on, as after `->release` in Linux. Whoever cannot give up the CPU (a poll on
+/// the executor's stack, the holder of a spin lock or of a
+/// [`DeviceLock`](crate::device_lock::DeviceLock), an interrupt) leaves `work` to
+/// a task of `domain`, as `fput` in Linux leaves a file to `delayed_fput`
+/// (`fs/file_table.c`). So `work` owns all that it uses.
+///
+/// Other tasks run while the caller waits, on its CPU too, and `work` may wait for
+/// one of them, but not for something that the caller holds.
+pub fn finish_release<F>(work: F, domain: DomainId) -> bool
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    if !release_waits() {
+        crate::spawn_in_domain(work, domain);
+        return false;
+    }
+    let _scope = declared_scope(domain);
+    crate::block_on_any(work);
+    true
+}
+
+/// Whether [`finish_release`] would wait here: the caller has a stack of its
+/// own and may give up the CPU.
+pub fn release_waits() -> bool {
+    crate::stackful::current_stackful_stack_top() != 0
+        && crate::device_lock::may_run_others()
+        && narf_lib::context::may_sleep()
+}
+
 /// The scope of one poll, or of the drop, of a declared future. `FRAME`
 /// opens none. On a stackful task, which may await a [`DomainTask`], a poll
 /// can sleep, so the scope must be the kind that holds no preemption pin.
@@ -1193,6 +1229,81 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("scheduler/domain", smoke_domain_task_drops_in_its_domain);
+
+    /// The end of an object is over when a task that may sleep goes on, and is
+    /// left to a task of the domain by one that keeps its CPU. Either way it
+    /// runs, and what it holds is dropped, in the domain.
+    fn smoke_release_waits_where_it_may() -> TestResult {
+        use alloc::sync::Arc;
+        use core::sync::atomic::{AtomicU64, Ordering};
+
+        /// Reports the domain that it is dropped in.
+        struct Held(Arc<AtomicU64>);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                let here = 1 << narf_arch::current_domain_byte();
+                self.0.fetch_or(here, Ordering::AcqRel);
+            }
+        }
+        fn work(ended: &Arc<AtomicU64>) -> impl Future<Output = ()> + Send + 'static {
+            let held = Held(ended.clone());
+            async move {
+                let _held = held;
+                narf_time::sleep_ms(2).await;
+            }
+        }
+        const FAULT: u64 = 1 << 32;
+        const WAITED: u64 = 1 << 33;
+        const DONE: u64 = 1 << 34;
+
+        let kept = Arc::new(AtomicU64::new(0));
+        let slept = Arc::new(AtomicU64::new(0));
+        let state = Arc::new(AtomicU64::new(0));
+        let (in_task, in_task_kept, in_task_slept) = (state.clone(), kept.clone(), slept.clone());
+        crate::spawn_stackful_with_spec(
+            async move {
+                let outside = narf_arch::current_domain_byte();
+                let left = {
+                    let _cpu = crate::preempt_disable();
+                    finish_release(work(&in_task_kept), DomainId::DRIVER_3)
+                };
+                let waited = finish_release(work(&in_task_slept), DomainId::DRIVER_3);
+                let ended = in_task_slept.load(Ordering::Acquire) != 0;
+                let mut end = DONE;
+                if waited && ended {
+                    end |= WAITED;
+                }
+                if left || narf_arch::current_domain_byte() != outside {
+                    end |= FAULT;
+                }
+                in_task.store(end, Ordering::Release);
+            },
+            crate::TaskSpec::kernel_any(),
+            crate::StackfulOptions::default(),
+        );
+        let end = narf_time::monotonic_ns() + 2_000_000_000;
+        let over = || {
+            state.load(Ordering::Acquire) != 0
+                && kept.load(Ordering::Acquire) != 0
+                && slept.load(Ordering::Acquire) != 0
+        };
+        while !over() && narf_time::monotonic_ns() < end {
+            let _ = crate::poll_one_round();
+            core::hint::spin_loop();
+        }
+        let in_domain = 1 << DomainId::DRIVER_3.raw();
+        if kept.load(Ordering::Acquire) != in_domain || slept.load(Ordering::Acquire) != in_domain {
+            return TestResult::Fail("a release did not end in its domain");
+        }
+        match state.load(Ordering::Acquire) {
+            end if end == DONE | WAITED => TestResult::Pass,
+            0 => TestResult::Fail("the task did not finish"),
+            end if end & WAITED == 0 => TestResult::Fail("a task that may sleep did not wait"),
+            _ => TestResult::Fail("a task that keeps its CPU waited, or lost its domain"),
+        }
+    }
+    kernel_test_in!("scheduler/domain", smoke_release_waits_where_it_may);
+
     /// Even a gate record claiming every prerequisite cannot close
     /// FRAME on a stack that is not keyed to the domain: the gated
     /// entry verifies the executing stack itself (and then the
