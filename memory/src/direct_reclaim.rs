@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 // Linux references: mm/page_alloc.c (`__alloc_pages_direct_reclaim`), mm/vmscan.c
-// (`try_to_free_pages`, `throttle_direct_reclaim`, `shrink_zones`), mm/memcontrol.c
-// (`try_charge_memcg`).
+// (`try_to_free_pages`, `throttle_direct_reclaim`, `shrink_zones`,
+// `user_proactive_reclaim`), mm/memcontrol.c (`try_charge_memcg`).
 
 //! Reclaim by the task that needs the memory.
 //!
@@ -17,11 +17,14 @@
 //! spinlock, in an interrupt, in a `GFP_NOFS`, `GFP_NOIO` or atomic scope, or inside
 //! reclaim itself, and [`Caller::may_swap`] says whether something may be written. The
 //! OOM killer stays with kswapd, which asks for it only when a task still waits.
+//!
+//! [`reclaim_proactively`] is for a program that wants memory freed though nobody is
+//! short of it.
 
 use crate::frame::MAX_NUMA_NODES;
 use crate::reclaim::{
-    reclaim_anon_pages_ctx, split_reclaim_target, swappiness, try_to_free_ctx, watermark_min_node,
-    ReclaimCtx, ReclaimFlags, ReclaimTicket,
+    reclaim_alone, reclaim_anon_pages_ctx, split_reclaim_target, swappiness, try_to_free_ctx,
+    watermark_min_node, ReclaimCtx, ReclaimFlags, ReclaimTicket, SWAPPINESS_ANON_ONLY,
 };
 use crate::vmstat::{count_event, VmEvent};
 
@@ -97,6 +100,28 @@ pub fn direct_reclaim(ticket: ReclaimTicket, caller: Caller) -> usize {
     freed
 }
 
+/// One pass over `node`, for a program that asked for it (`user_proactive_reclaim`), for
+/// `pages` pages or a batch if that is more, by its own `swappiness` if it gave one.
+/// Returns how many were freed; `None` when another task reclaims there.
+///
+/// Call it with no lock held; it may write to a swap device and sleep.
+pub fn reclaim_proactively(node: usize, pages: usize, swappiness: Option<u64>) -> Option<usize> {
+    if node >= MAX_NUMA_NODES || !crate::context::alloc_flags().may_reclaim() {
+        return None;
+    }
+    let swappiness = swappiness.unwrap_or_else(crate::reclaim::swappiness);
+    let flags = if swappiness != 0 && crate::swap::has_free_slots() {
+        ReclaimFlags::PROACTIVE
+    } else {
+        ReclaimFlags::PROACTIVE.union(ReclaimFlags::NO_SWAP)
+    };
+    let ctx = ReclaimCtx {
+        flags,
+        ..ReclaimCtx::for_node(node, pages.max(BATCH))
+    };
+    reclaim_alone(&ctx, node, || shrink_node(&ctx, swappiness))
+}
+
 /// One pass over the node of `ctx`: caches and anonymous memory by `swappiness`, and
 /// from one what the other could not give.
 fn shrink_node(ctx: &ReclaimCtx, swappiness: u64) -> usize {
@@ -104,7 +129,7 @@ fn shrink_node(ctx: &ReclaimCtx, swappiness: u64) -> usize {
     let (anon_share, file_share) = split_reclaim_target(target, swappiness);
     let mut freed = try_to_free_ctx(&ctx.with_target(file_share));
     freed += reclaim_anon_pages_ctx(&ctx.with_target(target.saturating_sub(freed)));
-    if freed < target && anon_share != 0 {
+    if freed < target && anon_share != 0 && swappiness != SWAPPINESS_ANON_ONLY {
         freed += try_to_free_ctx(&ctx.with_target(target - freed));
     }
     freed.min(target)

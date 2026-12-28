@@ -2414,7 +2414,7 @@ Crossing `memory.high` commits the charge, bumps `high` and requests reclaim fro
 the cgroup; the faulting task waits for one cycle of it. Writing `memory.max` or
 `memory.high` below the usage reclaims before the write returns, and
 `memory.max` kills when that is not enough. `memory.reclaim` takes a size and an
-optional `swappiness=`, and is
+optional `swappiness=` (0 to 200, or `max` for anonymous memory alone), and is
 `EAGAIN` when less could be reclaimed
 (`FsError::TryAgain`, which never waits). The pages that reclaim looked at and took
 count in `memory.stat` of the cgroup they were charged to and of its ancestors, by
@@ -2468,10 +2468,13 @@ KiB), page tables, those of guests and of the IOMMU, and hugetlb pages.
 Reclaimable slab is what the caches in the kernel heap could give back.
 `MemAvailable` is `si_mem_available`: free pages, and page cache and reclaimable
 slab but for a part of them, above what the kernel keeps. The page cache has one CLOCK ring for each node, and reclaim
-for a node takes the pages that lie on it alone.
+for a node takes the pages that lie on it alone. A write of a size, and `swappiness=`
+as in `memory.reclaim`, to `nodeN/reclaim` reclaims that much there
+(`filesystem/src/proactive_reclaim.rs`); every failure is `EAGAIN`.
 `/proc/vmstat` has the events of reclaim (`narf_memory::vmstat::VmEvent`) by Linux's
 names: `allocstall_*`, `pgscan_*`, `pgsteal_*`, `zone_reclaim_*`, `slabs_scanned`,
-`pageoutrun`, `drop_pagecache`, `drop_slab` and `oom_kill`.
+`pageoutrun`, `drop_pagecache`, `drop_slab` and `oom_kill`. `vm.drop_caches` tells the
+pages of files (1) from the kernel's caches (2).
 
 ### 3.3.3 Probed-UART ttys (`/dev/ttyS<N>`, N >= 1)
 

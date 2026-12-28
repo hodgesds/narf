@@ -2,11 +2,12 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 // Linux references: mm/util.c (`__vm_enough_memory`), mm/mmap.c
-// (`reserve_mem_notifier`), lib/ratelimit.c (`___ratelimit`).
+// (`reserve_mem_notifier`), lib/ratelimit.c (`___ratelimit`), fs/drop_caches.c
+// (`drop_caches_sysctl_handler`).
 
 //! The lines that `vm.overcommit_memory` writes to the kernel log: which program it
 //! refused how much, ten in five seconds at most (`pr_warn_ratelimited`), and a
-//! reserve that memory hotplug set anew.
+//! reserve that memory hotplug set anew. And who wrote to `vm.drop_caches`.
 //!
 //! A refusal comes with the lock of an address space or of a file held, which a
 //! slow console must not prolong. What the line says is kept, and written as soon
@@ -35,16 +36,23 @@ struct Refused {
     suppressed: u32,
 }
 
+/// `task_pid_nr` and `comm` of the current task.
+fn current_task() -> (u64, Option<Comm>) {
+    use crate::handlers::{current_task_id, task_to_linux_tid_raw, task_to_pid_raw};
+
+    let task = current_task_id();
+    let pid = task_to_linux_tid_raw(task).or_else(|| task_to_pid_raw(task));
+    let comm = crate::proc_identity::read(task, |state| state.comm).flatten();
+    (pid.unwrap_or(task), comm)
+}
+
 impl Refused {
     /// The current task was refused `bytes`.
     fn now(bytes: u64) -> Self {
-        use crate::handlers::{current_task_id, task_to_linux_tid_raw, task_to_pid_raw};
-
-        let task = current_task_id();
-        let pid = task_to_linux_tid_raw(task).or_else(|| task_to_pid_raw(task));
+        let (pid, comm) = current_task();
         Self {
-            pid: pid.unwrap_or(task),
-            comm: crate::proc_identity::read(task, |state| state.comm).flatten(),
+            pid,
+            comm,
             bytes,
             suppressed: 0,
         }
@@ -143,6 +151,11 @@ fn log(message: Message) {
         }
         Message::ReserveReset { name, kbytes } => {
             let _ = writeln!(PriorityWriter::<6>, "{name} reset to {kbytes}");
+        }
+        Message::DroppedCaches { what } => {
+            let (pid, comm) = current_task();
+            let comm = comm.as_ref().map_or("", Comm::as_str);
+            let _ = writeln!(PriorityWriter::<6>, "{comm} ({pid}): drop_caches: {what}");
         }
     }
 }

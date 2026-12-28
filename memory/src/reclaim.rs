@@ -681,6 +681,9 @@ pub fn __set_lowmem_reserve_pages_for_test(pages: u64) {
 
 /// Upper clamp on swappiness — Linux's `vm.swappiness` ceiling.
 const SWAPPINESS_MAX: u64 = 200;
+/// A swappiness for one pass alone (`swappiness=max`): nothing but anonymous memory
+/// goes, however little of it there is.
+pub const SWAPPINESS_ANON_ONLY: u64 = SWAPPINESS_MAX + 1;
 /// Default swappiness, matching Linux's `vm.swappiness` default.
 const SWAPPINESS_DEFAULT: u64 = 60;
 static SWAPPINESS: AtomicU64 = AtomicU64::new(SWAPPINESS_DEFAULT);
@@ -1704,7 +1707,11 @@ fn node_has_cache_to_spare(ctx: &ReclaimCtx, node: usize) -> bool {
 /// `__node_reclaim`: have `reclaim` make the pass of `ctx` over `node`, if that has more
 /// cache than is left there. Returns the pages freed; `None` when another task makes
 /// such a pass there now.
-fn reclaim_alone(ctx: &ReclaimCtx, node: usize, reclaim: impl FnOnce() -> usize) -> Option<usize> {
+pub(crate) fn reclaim_alone(
+    ctx: &ReclaimCtx,
+    node: usize,
+    reclaim: impl FnOnce() -> usize,
+) -> Option<usize> {
     let bit = 1u64 << node;
     if NODES_IN_RECLAIM.fetch_or(bit, Ordering::AcqRel) & bit != 0 {
         return None;
@@ -2566,8 +2573,32 @@ pub fn shrink_all_worker(ctx: &ReclaimCtx, worker: usize, workers: usize) -> usi
     shrink_snapshot(&snap, ctx)
 }
 
-/// `echo 2 > /proc/sys/vm/drop_caches` (`mm/vmscan.c::drop_slab`): run every
-/// registered shrinker until a pass frees nothing, then return every empty
+/// A write of `what` to `vm.drop_caches` (`drop_caches_sysctl_handler`): with 1 the
+/// clean pages of files go, with 2 what the caches of the kernel can give back
+/// ([`drop_slab`]), and with 3 both. The kernel log says who did it, until somebody
+/// writes 4. Returns the base pages released.
+///
+/// Sleepable task context with no locks held: the caches take their own.
+pub fn drop_caches(what: u64) -> usize {
+    static QUIET: AtomicBool = AtomicBool::new(false);
+    let mut freed = 0;
+    if what & 1 != 0 {
+        freed += drop_all_that(|holds| holds == Holds::File);
+        count_event(VmEvent::DropPagecache, 1);
+    }
+    if what & 2 != 0 {
+        freed += drop_slab();
+        count_event(VmEvent::DropSlab, 1);
+    }
+    if !QUIET.load(Ordering::Relaxed) {
+        crate::commit::log(crate::commit::Message::DroppedCaches { what });
+    }
+    QUIET.fetch_or(what & 4 != 0, Ordering::Relaxed);
+    freed
+}
+
+/// `mm/vmscan.c::drop_slab`: run every registered shrinker, but those of files'
+/// pages, until a pass frees nothing, then return every empty
 /// heap frame to the buddy ([`crate::slab::shrink`]) — the objects those
 /// shrinkers freed only leave `Slab` once their frames do. Returns the base
 /// pages released. Global scope: drop_caches sheds every node.
@@ -2575,6 +2606,11 @@ pub fn shrink_all_worker(ctx: &ReclaimCtx, worker: usize, workers: usize) -> usi
 /// Sleepable task context with no locks held: the shrinkers take their own
 /// locks and the slab release calls the buddy.
 pub fn drop_slab() -> usize {
+    drop_all_that(|holds| holds != Holds::File).saturating_add(crate::slab::shrink())
+}
+
+/// Run the shrinkers whose pages are `wanted` until a pass frees nothing.
+fn drop_all_that(wanted: fn(Holds) -> bool) -> usize {
     // Linux repeats `drop_slab_node` while a pass frees more than a trickle;
     // a fixed cap keeps a cache that refills as fast as it is shrunk from
     // pinning the writer.
@@ -2585,17 +2621,24 @@ pub fn drop_slab() -> usize {
             flags: ReclaimFlags::GLOBAL.union(ReclaimFlags::DROP_CACHES),
             ..ReclaimCtx::global(0)
         };
-        let reclaimable = shrinkable_pages_ctx(&probe);
+        let mut snap = *SHRINKERS.lock();
+        let mut reclaimable = 0usize;
+        for entry in &mut snap {
+            *entry = entry.filter(|shrinker| wanted(shrinker.holds));
+            if let Some(shrinker) = entry {
+                reclaimable = reclaimable.saturating_add((shrinker.count)(&probe));
+            }
+        }
         if reclaimable == 0 {
             break;
         }
-        let n = shrink_all_ctx(&probe.with_target(reclaimable));
+        let n = shrink_snapshot(&snap, &probe.with_target(reclaimable));
         freed = freed.saturating_add(n);
         if n == 0 {
             break;
         }
     }
-    freed.saturating_add(crate::slab::shrink())
+    freed
 }
 
 fn shrink_snapshot(snap: &[Option<Shrinker>; MAX_SHRINKERS], ctx: &ReclaimCtx) -> usize {
@@ -3357,9 +3400,10 @@ mod range_planner_tests {
 mod shrinker_tests {
     use super::{
         __register_shrinker_first_for_test, __reset_shrinkers_for_test,
-        __unregister_shrinker_for_test, claim_scan_token, register_shrinker, release_scan_token,
-        shrink_snapshot, Holds, ReclaimCtx, Shrinker, MAX_SHRINKERS,
+        __unregister_shrinker_for_test, claim_scan_token, drop_caches, register_shrinker,
+        release_scan_token, shrink_snapshot, Holds, ReclaimCtx, Shrinker, MAX_SHRINKERS,
     };
+    use crate::vmstat::{events, VmEvent};
     use core::sync::atomic::{AtomicUsize, Ordering};
     use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -3386,6 +3430,40 @@ mod shrinker_tests {
         }
         freed
     }
+
+    /// 1 written to `vm.drop_caches` drops the pages of files, and 2 what the caches of
+    /// the kernel have.
+    fn smoke_drop_caches_by_kind() -> TestResult {
+        for (what, holds, other, event) in [
+            (1, Holds::File, Holds::Heap, VmEvent::DropPagecache),
+            (2, Holds::Heap, Holds::File, VmEvent::DropSlab),
+        ] {
+            let before = events(event);
+            let mut left = [0usize; 2];
+            for (left, holds) in left.iter_mut().zip([holds, other]) {
+                MOCK_AVAIL.store(50, Ordering::Relaxed);
+                if !__register_shrinker_first_for_test(Shrinker {
+                    name: "drop-caches-test",
+                    holds,
+                    count: mock_count,
+                    scan: mock_scan,
+                }) {
+                    return TestResult::Fail("test shrinker registry was full");
+                }
+                drop_caches(what);
+                __unregister_shrinker_for_test("drop-caches-test");
+                *left = MOCK_AVAIL.load(Ordering::Relaxed);
+            }
+            if left != [0, 50] {
+                return TestResult::Fail("vm.drop_caches does not tell the caches apart");
+            }
+            if events(event) != before + 2 {
+                return TestResult::Fail("a write to vm.drop_caches is not counted");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("memory/reclaim", smoke_drop_caches_by_kind);
 
     fn smoke_reclaim_shrinker_page_budget() -> TestResult {
         MOCK_AVAIL.store(100, Ordering::Relaxed);

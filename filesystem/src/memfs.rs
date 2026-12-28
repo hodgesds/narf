@@ -253,7 +253,7 @@ fn memparse(value: &str) -> Result<(u64, &str), FsError> {
 
 /// `memparse` for an option that must consume its whole value — Linux's
 /// `size = memparse(...); if (*rest) goto bad_value;`.
-fn memparse_exact(value: &str) -> Result<u64, FsError> {
+pub(crate) fn memparse_exact(value: &str) -> Result<u64, FsError> {
     let (parsed, rest) = memparse(value)?;
     rest.is_empty()
         .then_some(parsed)

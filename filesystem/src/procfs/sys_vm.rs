@@ -134,37 +134,26 @@ fn hugetlb_resize(s: &str, obey_mempolicy: bool) -> Result<(), FsError> {
 
 // ── drop_caches trigger ──────────────────────────────────────────
 
-/// Write-only: 1=drop pagecache, 2=drop reclaimable slab objects, 3=both.
-///
-/// NARF's caches (page cache, mapped-file cache, btrfs caches) all register
-/// as shrinkers without Linux's pagecache/slab split, so either bit runs
-/// every shrinker until a pass frees nothing and then returns the heap's
-/// empty frames to the buddy (`narf_memory::reclaim::drop_slab`). This used
-/// to be a no-op, so a soak's "drop caches, then read Slab" measured nothing
-/// having been dropped. Like Linux, concurrent writers are not serialised:
+/// Write-only: 1=drop the clean pages of files, 2=drop what the caches of the
+/// kernel can give back and return the heap's empty frames to the buddy, 3=both,
+/// 4=no more lines in the kernel log about it (`narf_memory::reclaim::drop_caches`).
+/// Like Linux, concurrent writers are not serialised:
 /// the shrinkers and the slab release each take their own locks, and must
 /// not run under an IRQ-masking spinlock held across them.
 ///
-/// Linux ref: `mm/vmscan.c` `drop_caches_sysctl_handler`, `drop_slab`.
+/// Linux ref: `fs/drop_caches.c` `drop_caches_sysctl_handler`, `mm/vmscan.c`
+/// `drop_slab`.
 fn drop_caches_read() -> String {
     // Write-only per Linux convention; reading returns "0\n".
     String::from("0\n")
 }
 
 fn drop_caches_write(s: &str) -> Result<(), FsError> {
-    use narf_memory::vmstat::{count_event, VmEvent};
-
-    let v = parse_u64_max(s, 3)?;
+    let v = parse_u64_max(s, 4)?;
     if v == 0 {
         return Err(FsError::InvalidData);
     }
-    narf_memory::reclaim::drop_slab();
-    if v & 1 != 0 {
-        count_event(VmEvent::DropPagecache, 1);
-    }
-    if v & 2 != 0 {
-        count_event(VmEvent::DropSlab, 1);
-    }
+    narf_memory::reclaim::drop_caches(v);
     Ok(())
 }
 
@@ -412,8 +401,7 @@ pub fn register_all() {
         perms: 0o644,
     });
 
-    // drop_caches: write-only trigger. 1=pagecache, 2=slab, 3=both.
-    // NARF stub: accepts values 1-3, no-op until page-cache lands.
+    // drop_caches: write-only trigger, see `drop_caches_read`.
     register_sysctl(SysctlEntry {
         path: "vm/drop_caches",
         read: drop_caches_read,

@@ -312,7 +312,11 @@ fn reclaim(
     if !flags.contains(ReclaimFlags::NO_SWAP) {
         freed += crate::reclaim::reclaim_anon_pages_ctx(&ctx);
     }
-    let more = reclaim_file(&ctx.with_target(pages.saturating_sub(freed)), priority);
+    let more = if swappiness == crate::reclaim::SWAPPINESS_ANON_ONLY {
+        FileReclaimed::default()
+    } else {
+        reclaim_file(&ctx.with_target(pages.saturating_sub(freed)), priority)
+    };
     freed += more.freed;
     let dirty = freed < pages && (file.dirty || more.dirty);
     if dirty {

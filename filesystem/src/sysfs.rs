@@ -4781,6 +4781,8 @@ fn node_cpulist_string(node: u32) -> String {
 /// - `numastat`  — Linux-compatible per-node placement events.
 /// - `vmstat`    — the same and the placement counters, by the names of
 ///   `/proc/vmstat`.
+/// - `reclaim`   — write a size to have that much memory reclaimed there
+///   ([`crate::proactive_reclaim`]).
 /// - `cpulist` / `cpumap` — the CPUs in this proximity domain.
 ///
 /// Linux ref: `drivers/base/node.c` (`register_node`,
@@ -4885,6 +4887,8 @@ fn populate_numa_node(node_dir: &Arc<Kobject>, node: u32) -> Arc<Kobject> {
     kobject_add_attr(&kobj, "vmstat", move || {
         crate::node_stat::node_vmstat(node_idx)
     });
+
+    crate::proactive_reclaim::register_node(&kobj, node_idx);
 
     kobject_add_attr(&kobj, "cpulist", move || node_cpulist_string(node));
     kobject_add_attr(&kobj, "cpumap", move || node_cpumap_string(node));

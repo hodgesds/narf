@@ -220,6 +220,8 @@ pub enum Message {
     Refused { bytes: u64 },
     /// A reserve was more than the free memory, and was taken anew.
     ReserveReset { name: &'static str, kbytes: u64 },
+    /// The current task wrote `what` to `vm.drop_caches`.
+    DroppedCaches { what: u64 },
 }
 
 /// What this crate, which knows no tasks, has to ask about the current one. All are
@@ -258,7 +260,7 @@ fn current_total_vm() -> Option<u64> {
     CURRENT_TASK.get().and_then(|current| (current.total_vm)())
 }
 
-fn log(message: Message) {
+pub(crate) fn log(message: Message) {
     if let Some(current) = CURRENT_TASK.get() {
         (current.log)(message);
     }

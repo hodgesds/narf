@@ -1915,7 +1915,7 @@ fn smoke_vmstat_counts_reclaim() -> TestResult {
         ("oom_kill ", VmEvent::OomKill),
     ];
     // So that there is something to count.
-    narf_memory::vmstat::count_event(VmEvent::DropSlab, 1);
+    narf_memory::reclaim::drop_caches(2);
     let counts = || LINES.map(|(_, event)| narf_memory::vmstat::events(event));
     let before = counts();
     let bytes = gen_vmstat();

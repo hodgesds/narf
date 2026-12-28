@@ -1664,26 +1664,10 @@ impl MemoryState {
         }
     }
 
-    /// `memory_reclaim`: "<size>[ swappiness=<0..=200>]". `EAGAIN` when less
-    /// than that much could be reclaimed.
+    /// `memory_reclaim` ([`crate::proactive_reclaim`]). `EAGAIN` when less
+    /// than what was asked for could be reclaimed.
     fn write_reclaim(&self, buf: &[u8]) -> Result<(), FsError> {
-        let text = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
-        let mut words = text.split_whitespace();
-        let bytes = words
-            .next()
-            .filter(|size| *size != "max")
-            .and_then(memory_parse_limit)
-            .ok_or(FsError::InvalidData)?;
-        let mut swappiness = None;
-        for word in words {
-            let value = word
-                .strip_prefix("swappiness=")
-                .and_then(|value| value.parse::<u64>().ok())
-                .filter(|value| *value <= 200)
-                .ok_or(FsError::InvalidData)?;
-            swappiness = Some(value);
-        }
-        let mut left = usize::try_from(bytes / narf_memory::PAGE_SIZE).unwrap_or(usize::MAX);
+        let (mut left, swappiness) = crate::proactive_reclaim::parse(buf)?;
         let signals = SignalWatch::new();
         let mut rounds =
             ReclaimRounds::new(self.memcg_id(), swappiness).with_flags(ReclaimFlags::PROACTIVE);

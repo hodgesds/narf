@@ -752,6 +752,13 @@ pub fn node_reclaim(node: usize, zone: Zone) -> usize;
 /// caches alone.
 pub struct direct_reclaim::Caller { pub may_swap: bool, pub kernel_thread: bool }
 pub fn direct_reclaim::direct_reclaim(ticket: ReclaimTicket, caller: Caller) -> usize;
+/// One pass over a node because a program asked for it (`user_proactive_reclaim`), by
+/// its own swappiness if it gave one. `None`: another task reclaims there.
+pub fn direct_reclaim::reclaim_proactively(
+    node: usize, pages: usize, swappiness: Option<u64>) -> Option<usize>;
+/// `vm.drop_caches`: 1 the clean pages of files, 2 what the kernel's caches can give
+/// back, 3 both; 4 ends the lines about it in the kernel log.
+pub fn reclaim::drop_caches(what: u64) -> usize;
 /// The memory that lies on `node`, for a walk over its frames.
 pub fn node_ranges(node: usize) -> Vec<(u64, u64)>;
 /// Publish bounded allocation-failure work. Concurrent requests for one node
