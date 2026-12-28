@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md (`net/ipv4/fib_semantics.c`,
-// `net/ipv4/nexthop.c`).
+// `net/ipv6/route.c`, `net/ipv4/nexthop.c`).
 
 //! RTA_NH_ID: routes through a next hop object ([`crate::nexthop`]) as requests
 //! describe them and messages show them.
@@ -14,10 +14,11 @@ use narf_lib::tcb_arena::TcbArc;
 
 use super::nexthop::{explained, RTNH_F_ONLINK};
 use super::{
-    build_newroute, find_attr, multipath, next_hop, push_rtattr, MutationAuthority, AF_INET6,
-    EINVAL, EOPNOTSUPP, EPERM, NLMSG_HDRLEN, NLM_F_REPLACE, RTA_GATEWAY, RTA_OIF, RTM_DELROUTE,
-    RTM_NEWROUTE, RTN_BLACKHOLE,
+    build_newroute, build_route_v6, find_attr, multipath, next_hop, push_rtattr, Hop6,
+    MutationAuthority, Node6, AF_INET6, EINVAL, EPERM, ESRCH, NLMSG_HDRLEN, NLM_F_REPLACE,
+    RTA_GATEWAY, RTA_OIF, RTM_DELROUTE, RTM_NEWROUTE, RTN_BLACKHOLE,
 };
+use crate::ipv6::route::{Group, RouteKey};
 use crate::nexthop::{Info, Nexthop, Shape};
 use crate::prefix_trie::Place;
 use crate::route::{refusal, FibAlias};
@@ -30,8 +31,8 @@ type Event = (u32, Vec<u8>);
 const NO_OBJECT: (i32, &str) = (EINVAL, "Nexthop id does not exist");
 
 /// The number of the object that a route request names, 0 for none
-/// (`rtm_to_fib_config`). It has the device and the gateway, so the request names none.
-/// For a delete it has to be there. LINUX-GAP: IPv6 routes.
+/// (`rtm_to_fib_config`, `rtm_to_fib6_config`). It has the device and the gateway, so
+/// the request names none. For a delete it has to be there.
 #[inline(never)]
 pub(super) fn named(
     authority: &MutationAuthority<'_>,
@@ -44,16 +45,14 @@ pub(super) fn named(
         return Ok(0);
     };
     let id = u32::from_ne_bytes(raw.try_into().map_err(|_| EINVAL)?);
-    if request[NLMSG_HDRLEN] == AF_INET6 {
-        return Err(EOPNOTSUPP);
-    }
-    // A device or a gateway of 0 is none, and so is an object.
+    // To IPv4 a device or a gateway of 0 is none, and so is an object.
+    let v6 = request[NLMSG_HDRLEN] == AF_INET6;
     let has = |kind: u16| {
         let value = find_attr(request, 12, kind);
-        value.is_some_and(|value| value.iter().any(|byte| *byte != 0))
+        value.is_some_and(|value| v6 || value.iter().any(|byte| *byte != 0))
     };
     let others = [RTA_OIF, RTA_GATEWAY, multipath::RTA_MULTIPATH, RTA_ENCAP];
-    if id != 0 && others.into_iter().any(has) {
+    if (v6 || id != 0) && others.into_iter().any(has) {
         *msg = Some("Nexthop specification and nexthop id are mutually exclusive");
         return Err(EINVAL);
     }
@@ -100,9 +99,54 @@ pub(super) fn add4(
     Ok(event)
 }
 
+/// `ip6_route_info_create_nh` with RTA_NH_ID `id`, as [`add4`].
+#[inline(never)]
+pub(super) fn add6(
+    net_ns_id: u64,
+    route: &crate::AdminIpv6Route,
+    id: u32,
+    nlflags: u16,
+    msg: &mut Option<&'static str>,
+) -> Result<Event, i32> {
+    let _rtnl = crate::rtnl::rtnl_lock();
+    let nh = crate::nexthop::for_route(net_ns_id, id);
+    let nh = nh.ok_or_else(|| explained(NO_OBJECT, msg))?;
+    let fits = nh.shape().fits6();
+    fits.map_err(|refusal| explained(refusal, msg))?;
+    let (table, kind) = (route.table, route.kind);
+    let entry = route.out_of(String::new());
+    let group = Group {
+        nh: Some(nh.clone()),
+        ..Group::of_one(table, kind, entry.clone())
+    };
+    crate::ipv6::route::insert_via_in(net_ns_id, table, kind, entry, nh.clone(), nlflags)?;
+    if nh.is_dead() {
+        crate::ipv6::route::forget_objects(net_ns_id);
+    }
+    Ok(event6(&group, RTM_NEWROUTE, 0))
+}
+
+/// `ip6_route_del`: delete the first route that `which` names if that is one through an
+/// object, which has the number `nh_id` if that is not 0. Returns the message for the
+/// listeners, or `None` where it is another route, which stays.
+pub(super) fn delete6(
+    authority: &MutationAuthority<'_>,
+    which: &RouteKey<'_>,
+    nh_id: u32,
+) -> Result<Option<Event>, i32> {
+    if !authority.net_admin {
+        return Ok(None);
+    }
+    let gone = crate::ipv6::route::take_through_in(authority.net_ns_id, which, nh_id);
+    if gone.is_none() && nh_id != 0 {
+        return Err(ESRCH);
+    }
+    Ok(gone.map(|gone| event6(&gone, RTM_DELROUTE, 0)))
+}
+
 /// Add the object of a route to the message `body`, which begins with its
 /// `struct rtmsg`, and with `nexthop_compat_mode` what the object says
-/// (`fib_dump_info`).
+/// (`fib_dump_info`, `rt6_fill_node_nexthop`).
 pub(super) fn push(body: &mut Vec<u8>, nh: &Nexthop) {
     /// The next hops of one message, less than 32 KiB. Those of a larger group are
     /// left out.
@@ -115,8 +159,8 @@ pub(super) fn push(body: &mut Vec<u8>, nh: &Nexthop) {
     if !nexthop_compat_mode() {
         return;
     }
-    // A group of one is no route with several next hops.
-    let several = shape.infos().nth(1).is_some();
+    // To IPv4 a group of one is no route with several next hops.
+    let several = body[0] == AF_INET6 || shape.infos().nth(1).is_some();
     match &shape {
         Shape::Group(group) if several => {
             if group.members.len() > HOPS {
@@ -163,6 +207,37 @@ pub(super) fn event4(alias: &FibAlias, msg_type: u16, flags: u16) -> Event {
     (IPV4_ROUTE_GROUP, message)
 }
 
+/// `inet6_rt_notify`: the message about the IPv6 route `group`, which leads through an
+/// object, for the listeners.
+pub(super) fn event6(group: &Group, msg_type: u16, flags: u16) -> Event {
+    /// `RTNLGRP_IPV6_ROUTE` as a legacy group mask.
+    const IPV6_ROUTE_GROUP: u32 = 1 << (11 - 1);
+    let mut message = message6(group, 0, 0);
+    message[4..6].copy_from_slice(&msg_type.to_ne_bytes());
+    message[6..8].copy_from_slice(&flags.to_ne_bytes());
+    (IPV6_ROUTE_GROUP, message)
+}
+
+/// The IPv6 route `group`, which leads through an object, in a dump.
+pub(super) fn message6(group: &Group, seq: u32, pid: u32) -> Vec<u8> {
+    let alone = Hop6 {
+        route: &group.routes[0].route,
+        ifindex: 0,
+        weight: 1,
+        flags: 0,
+    };
+    let node = Node6 {
+        table: group.table,
+        kind: group.kind,
+        rtm_flags: 0,
+        mtu: None,
+        hops: &[alone],
+        nh: group.nh.as_deref(),
+        packets: None,
+    };
+    build_route_v6(&node, seq, pid)
+}
+
 /// `nexthop_replace_notify`: the objects `users` lead elsewhere now. The listeners that
 /// see routes with their next hops are told each route through these.
 pub(super) fn tell_replaced(net_ns_id: u64, users: &[TcbArc<Nexthop>]) {
@@ -179,6 +254,14 @@ pub(super) fn tell_replaced(net_ns_id: u64, users: &[TcbArc<Nexthop>]) {
         let (routes, more) = crate::route::aliases_from(net_ns_id, place, None);
         for (_, alias) in routes.iter().filter(|(_, alias)| of_users(&alias.nh)) {
             tell(event4(alias, RTM_NEWROUTE, NLM_F_REPLACE));
+        }
+        next = more;
+    }
+    let mut next = Some(Place::start_of(0));
+    while let Some(place) = next {
+        let (groups, more) = crate::ipv6::route::groups_from(net_ns_id, place, None);
+        for (_, group) in groups.iter().filter(|(_, group)| of_users(&group.nh)) {
+            tell(event6(group, RTM_NEWROUTE, NLM_F_REPLACE));
         }
         next = more;
     }

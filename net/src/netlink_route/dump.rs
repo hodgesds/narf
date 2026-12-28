@@ -45,6 +45,7 @@ use super::{
 };
 
 use super::stats::{self, RTM_GETSTATS};
+use super::via_nexthop;
 use crate::fib_rules;
 use crate::iface::walk::{base_seq, Counted};
 use crate::netlink_dump::{self, Callback, Reader, Skb, Walk};
@@ -1694,6 +1695,7 @@ fn dump_fib6(d: &mut Dump<'_>) -> Result<(), i32> {
                         weight: 1,
                         flags: 0,
                     }],
+                    nh: None,
                     packets: None,
                 };
                 messages.push(build_route_v6(&exception, d.seq, 0));
@@ -1716,6 +1718,14 @@ fn group_messages(
 ) -> Vec<Vec<u8>> {
     /// The next hops of one message, less than 32 KiB.
     const HOPS: usize = 1024;
+    if let Some(nh) = &group.nh {
+        let protocol = group.routes[0].route.protocol;
+        let shape = nh.shape();
+        let mut infos = shape.infos();
+        let passes = infos.any(|info| filter.matches(protocol, group.kind, info.ifindex));
+        let message = passes.then(|| via_nexthop::message6(group, seq, 0));
+        return message.into_iter().collect();
+    }
     let hops: Vec<Hop6<'_>> = group
         .routes
         .iter()
@@ -1741,6 +1751,7 @@ fn group_messages(
             rtm_flags: 0,
             mtu: None,
             hops,
+            nh: None,
             packets: None,
         };
         build_route_v6(&node, seq, 0)

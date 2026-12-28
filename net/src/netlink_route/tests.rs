@@ -860,6 +860,7 @@ fn ipv6_route_message_reports_gateway_and_oif() -> narf_kernel_test::TestResult 
             weight: 1,
             flags: 0,
         }],
+        nh: None,
         packets: None,
     };
     let msg = build_route_v6(&node, 47, 0);

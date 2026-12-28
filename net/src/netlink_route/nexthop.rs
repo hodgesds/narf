@@ -164,6 +164,7 @@ pub(super) fn change(
         tell(&shown, RTM_NEWNEXTHOP);
         if !users.is_empty() {
             crate::route::objects_changed(net_ns_id);
+            crate::ipv6::route::objects_changed(net_ns_id);
             super::via_nexthop::tell_replaced(net_ns_id, &users);
         }
         if let Some(dev) = dev {
@@ -302,6 +303,7 @@ fn single(
     let blackhole = has(NHA_BLACKHOLE);
     let fdb = has(NHA_FDB);
     let mut info = Info {
+        net_ns_id: 0,
         family,
         iface: TcbString::new(),
         ifindex: 0,
@@ -384,6 +386,7 @@ fn with_device(
     let What::Single(info) = &mut config.what else {
         return Ok(config);
     };
+    info.net_ns_id = net_ns_id;
     if info.fdb {
         return Ok(config);
     }

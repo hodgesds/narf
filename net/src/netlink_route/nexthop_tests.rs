@@ -20,12 +20,12 @@ const HDR: usize = nexthop::HDR_LEN;
 const NHA_ID: u16 = 1;
 const NHA_GROUP: u16 = 2;
 pub(super) const NHA_BLACKHOLE: u16 = 4;
-const NHA_OIF: u16 = 5;
+pub(super) const NHA_OIF: u16 = 5;
 pub(super) const NHA_GATEWAY: u16 = 6;
 pub(super) const NHA_FDB: u16 = 11;
 
 pub(super) const ROUTER: [u8; 4] = [192, 0, 2, 1];
-const ROUTER6: [u8; 16] = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+pub(super) const ROUTER6: [u8; 16] = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
 
 /// The body of a request about the object `id`, 0 for none.
 pub(super) fn body(family: u8, onlink: bool, id: u32, attrs: &[(u16, &[u8])]) -> Vec<u8> {
@@ -81,7 +81,7 @@ pub(super) fn del(net_ns_id: u64, id: u32) -> i32 {
 }
 
 /// The answers to a request.
-fn answers(net_ns_id: u64, msg_type: u16, flags: u16, body: &[u8]) -> Vec<Vec<u8>> {
+pub(super) fn answers(net_ns_id: u64, msg_type: u16, flags: u16, body: &[u8]) -> Vec<Vec<u8>> {
     let request = frame_message(msg_type, NLM_F_REQUEST | flags, 9, 0, body);
     let options = ReplyOptions {
         net_admin: true,
@@ -195,6 +195,7 @@ fn an_object_needs_room_once() -> TestResult {
     };
     let end = || {
         What::Single(Info {
+            net_ns_id: NET,
             family: AF_INET,
             iface: "".into(),
             ifindex: 0,

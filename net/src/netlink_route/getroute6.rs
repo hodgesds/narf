@@ -8,8 +8,8 @@
 use alloc::vec::Vec;
 
 use super::{
-    asked_flow, build_route_v6, clear_multipart, link_ops, valid_getroute_req, Hop6, LinkInfo,
-    Node6, EINVAL, ENETUNREACH, ENODEV, NLMSG_HDRLEN, RTA_DST, RTA_IIF, RTA_OIF, RTA_SRC,
+    asked_flow, build_route_v6, clear_multipart, link_ops, valid_getroute_req, via_nexthop, Hop6,
+    LinkInfo, Node6, EINVAL, ENETUNREACH, ENODEV, NLMSG_HDRLEN, RTA_DST, RTA_IIF, RTA_OIF, RTA_SRC,
     RTN_LOCAL,
 };
 use crate::ipv6::addrs::{pick_source_in, scope_of, AddrScope};
@@ -103,6 +103,11 @@ pub(super) fn answer(
             .unwrap_or([0; 4]),
     );
     let whole = flags & RTM_F_FIB_MATCH != 0;
+    if whole && taken.whole.nh.is_some() {
+        let mut message = via_nexthop::message6(&taken.whole, seq, pid);
+        clear_multipart(&mut message);
+        return Ok(message);
+    }
     let hops: Vec<_> = if whole {
         let siblings = taken.whole.routes.iter();
         siblings
@@ -154,6 +159,7 @@ pub(super) fn answer(
         },
         mtu: taken.mtu.filter(|_| !whole),
         hops: &hops,
+        nh: None,
         packets: Some(packets).filter(|_| !whole),
     };
     let mut message = build_route_v6(&node, seq, pid);

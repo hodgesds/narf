@@ -432,6 +432,24 @@ pub fn neigh_lookup_in(net_ns_id: u64, iface: &str, ip: &[u8; 16]) -> Option<[u8
     Some(mac)
 }
 
+/// The state of the neighbour `ip`, `None` if it is not known.
+pub(crate) fn state_in(net_ns_id: u64, iface: &str, ip: &[u8; 16]) -> Option<NeighState> {
+    let held = NEIGH.lock();
+    let known = held.iter().find(|e| e.is(net_ns_id, iface, ip));
+    known.map(|e| e.neigh.state)
+}
+
+/// The neighbours whose state `of` picks, in their order.
+pub(crate) fn in_state(of: impl Fn(NeighState) -> bool) -> Vec<FailedNeigh> {
+    let held = NEIGH.lock();
+    let picked = held.iter().filter(|e| of(e.neigh.state));
+    let picked = picked.map(|e| (e.net_ns_id, e.neigh.iface.clone(), e.neigh.ip));
+    let mut picked: Vec<_> = picked.collect();
+    drop(held);
+    picked.sort_unstable();
+    picked
+}
+
 /// Snapshot the cache.
 pub fn neigh_list() -> Vec<Neigh> {
     neigh_list_in(0)

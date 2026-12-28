@@ -25,7 +25,9 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::{TcbArc, TcbString, TcbVec};
 
 use crate::ipv4::Ipv4Addr;
+use crate::ipv6::ndp::{self, FailedNeigh, NeighState};
 use crate::netdev_notifier as nn;
+use crate::netlink_route::AF_INET;
 use crate::obj_memory::ObjMemory;
 use crate::per_net::PerNet;
 use crate::route::Scope;
@@ -41,6 +43,7 @@ pub(crate) enum Gateway {
 /// What an object that is no group says (`struct nh_info`).
 #[derive(Clone, Debug)]
 pub(crate) struct Info {
+    pub(crate) net_ns_id: u64,
     /// `AF_INET` or `AF_INET6`.
     pub(crate) family: u8,
     /// Empty for one with [`Self::fdb`], and lo for a blackhole.
@@ -58,14 +61,36 @@ pub(crate) struct Info {
 }
 
 impl Info {
-    /// `nexthop_is_good_nh`: the router is not one that has no answer so far. Lock
-    /// order: the routes, then the neighbours.
+    /// The state of the router as an IPv6 neighbour. Lock order: the routes, then the
+    /// neighbours.
+    fn state6(&self) -> Option<NeighState> {
+        let router = self.gateway6()?;
+        ndp::state_in(self.net_ns_id, &self.iface, &router)
+    }
+
+    /// `nexthop_is_good_nh`: the router is not one that has no answer so far.
     fn answers(&self) -> bool {
+        self.answers4() && self.state6().is_none_or(|state| !is_mute(state))
+    }
+
+    fn answers4(&self) -> bool {
         use crate::arp_cache::{entry_state, ArpState};
-        let state4 = self
+        let state = self
             .gateway4()
             .and_then(|router| entry_state(&self.iface, router.0));
-        !matches!(state4, Some(ArpState::Incomplete | ArpState::Failed))
+        !matches!(state, Some(ArpState::Incomplete | ArpState::Failed))
+    }
+
+    /// Whether the router is one of `neighbours`, which are in their order
+    /// ([`ndp::in_state`]).
+    pub(crate) fn is_through(&self, neighbours: &[FailedNeigh]) -> bool {
+        let Some(router) = self.gateway6() else {
+            return false;
+        };
+        let own = (self.net_ns_id, &*self.iface, &router);
+        neighbours
+            .binary_search_by(|(ns, iface, ip)| (*ns, iface.as_str(), ip).cmp(&own))
+            .is_ok()
     }
 
     /// What a member of a group is looked for by.
@@ -97,6 +122,11 @@ impl Info {
             _ => None,
         }
     }
+}
+
+/// An IPv6 neighbour has no answer so far.
+fn is_mute(state: NeighState) -> bool {
+    matches!(state, NeighState::Incomplete | NeighState::Failed)
 }
 
 /// One of a group (`struct nh_grp_entry`).
@@ -167,8 +197,14 @@ impl Group {
     fn select(&self, hash: u32) -> &Member {
         let members = &self.members;
         let own = members.partition_point(|m| m.below <= hash);
+        if let Some(member) = members.get(own).filter(|m| m.info.answers()) {
+            return member;
+        }
+        // The state of each other one would be looked for among all neighbours.
+        let mute = ndp::in_state(is_mute);
+        let answers = |info: &Info| info.answers4() && !info.is_through(&mute);
         let mut order = (own..members.len()).chain(0..own);
-        let found = order.find(|at| members[*at].info.answers());
+        let found = order.find(|at| answers(&members[*at].info));
         &members[found.unwrap_or(0)]
     }
 
@@ -178,6 +214,13 @@ impl Group {
         let at = self.by_way.partition_point(|at| info_at(at).way() < way);
         self.by_way.get(at).map(info_at)
     }
+}
+
+/// The next hop of a flow, and where the packets that take it are counted.
+#[derive(Debug)]
+pub(crate) struct Choice<'a> {
+    pub(crate) info: &'a TcbArc<Info>,
+    packets: Option<&'a AtomicU64>,
 }
 
 /// What an object says now. A copy shares it.
@@ -225,32 +268,62 @@ impl Shape {
         first.is_some_and(|info| *info.iface == *iface)
     }
 
-    /// The next hop of a flow: one out of `named` before others, or that one alone if
-    /// `only`, and else the one for its hash (`nexthop_select_path`). `None` where
-    /// there is none, as for all packets of a blackhole.
+    /// The next hop out of `iface` through `router`, if there is one.
+    pub(crate) fn through(&self, iface: &str, router: &[u8]) -> Option<&Info> {
+        let way = (iface, Some(router));
+        let first = match self {
+            Self::Single(info) => Some(&**info),
+            Self::Group(group) => group.first_from(way),
+        };
+        first.filter(|info| info.way() == way)
+    }
+
+    /// The next hop of a flow whose packet is on its way ([`Self::choose`]): it counts.
     pub(crate) fn select(
         &self,
         named: Option<&str>,
         only: bool,
         hash: impl FnOnce() -> u32,
     ) -> Option<&TcbArc<Info>> {
+        let choice = self.choose(named, only, hash)?;
+        if let Some(packets) = choice.packets {
+            packets.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(choice.info)
+    }
+
+    /// The next hop of a flow: one out of `named` before others, or that one alone if
+    /// `only`, and else the one for its hash (`nexthop_select_path`). `None` where
+    /// there is none, as for all packets of a blackhole.
+    pub(crate) fn choose(
+        &self,
+        named: Option<&str>,
+        only: bool,
+        hash: impl FnOnce() -> u32,
+    ) -> Option<Choice<'_>> {
         if self.is_blackhole() {
             return None;
         }
+        let uncounted = |info| Choice {
+            info,
+            packets: None,
+        };
         if let Some(name) = named {
             let found = self.infos().find(|info| *info.iface == *name);
             if found.is_some() || only {
-                return found;
+                return found.map(uncounted);
             }
         }
-        match self {
-            Self::Single(info) => Some(info),
+        Some(match self {
+            Self::Single(info) => uncounted(info),
             Self::Group(group) => {
                 let member = group.select(hash());
-                member.packets.fetch_add(1, Ordering::Relaxed);
-                Some(&member.info)
+                Choice {
+                    info: &member.info,
+                    packets: Some(&member.packets),
+                }
             }
-        }
+        })
     }
 
     /// `fib_check_nexthop`: whether an IPv4 route of `scope` can lead there.
@@ -279,6 +352,17 @@ impl Shape {
         if self.infos().any(|info| info.gateway6().is_some()) {
             let text = "IPv4 routes through an IPv6 gateway are not supported";
             return Err((EOPNOTSUPP as i32, text));
+        }
+        Ok(())
+    }
+
+    /// `fib6_check_nexthop`: whether an IPv6 route can lead there.
+    pub(crate) fn fits6(&self) -> Result<(), Refusal> {
+        if self.infos().any(|info| info.family == AF_INET) {
+            return Err(invalid("IPv6 routes can not use an IPv4 nexthop"));
+        }
+        if self.infos().any(|info| info.fdb) {
+            return Err(invalid("Route cannot point to a fdb nexthop"));
         }
         Ok(())
     }
@@ -741,7 +825,7 @@ pub(crate) fn is_among(users: &[TcbArc<Nexthop>], nh: &TcbArc<Nexthop>) -> bool 
     at.is_ok_and(|at| TcbArc::ptr_eq(&users[at], nh))
 }
 
-/// `fib_check_nh_list`: whether the routes through `users` can
+/// `fib_check_nh_list`, `fib6_check_nh_list`: whether the routes through `users` can
 /// lead to `what`, which is to take the place of an object that they lead through.
 pub(crate) fn users_accept(
     net_ns_id: u64,
@@ -756,6 +840,9 @@ pub(crate) fn users_accept(
     let of_users = |nh: &TcbArc<Nexthop>| is_among(users, nh);
     for scope in crate::route::scopes_through(net_ns_id, of_users) {
         shape.fits4(scope)?;
+    }
+    if crate::ipv6::route::any_through(net_ns_id, of_users) {
+        shape.fits6()?;
     }
     Ok(())
 }
@@ -776,9 +863,11 @@ pub(crate) fn forget_routes(net_ns_id: u64, changed: &[Changed]) {
     let has = |gone: bool| changed.iter().any(|nh| nh.routed && nh.gone == gone);
     if has(true) {
         crate::route::forget_objects(net_ns_id);
+        crate::ipv6::route::forget_objects(net_ns_id);
     }
     if has(false) {
         crate::route::objects_changed(net_ns_id);
+        crate::ipv6::route::objects_changed(net_ns_id);
     }
 }
 

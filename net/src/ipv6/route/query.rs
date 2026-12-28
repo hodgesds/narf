@@ -57,8 +57,11 @@ pub(crate) fn taken_in(
         match tables.lookup(net_ns_id, dst, Oif::first(oif), flow, &mut ask) {
             Some(Ok((id, node, at))) => {
                 let held = tables.table(id).map(|table| table.items(node));
-                held.map(|held| (Group::around(id, held, at), held[at].route.clone()))
-                    .ok_or(None)
+                held.and_then(|held| {
+                    let own = held[at].taken(dst, Oif::first(oif), flow)?;
+                    Some((Group::around(id, held, at), own))
+                })
+                .ok_or(None)
             }
             Some(Err(errno)) => Err(Some(errno)),
             None => Err(None),

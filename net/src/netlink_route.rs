@@ -764,6 +764,8 @@ struct Node6<'a> {
     mtu: Option<u32>,
     /// One route, or those that share its packets.
     hops: &'a [Hop6<'a>],
+    /// The object that the one route leads through.
+    nh: Option<&'a crate::nexthop::Nexthop>,
     /// The packets that it is shown for; `None` shows the route itself.
     packets: Option<getroute6::Packets>,
 }
@@ -785,6 +787,7 @@ fn build_route_v6(node: &Node6<'_>, seq: u32, pid: u32) -> Vec<u8> {
         rtm_flags,
         mtu,
         hops,
+        nh,
         packets,
     } = node;
     let (route, ifindex) = (hops[0].route, hops[0].ifindex);
@@ -818,7 +821,9 @@ fn build_route_v6(node: &Node6<'_>, seq: u32, pid: u32) -> Vec<u8> {
         push_rtattr(&mut metrics, RTAX_MTU, &mtu.to_ne_bytes());
         push_rtattr(&mut body, RTA_METRICS, &metrics);
     }
-    if hops.len() == 1 {
+    if let Some(nh) = nh {
+        via_nexthop::push(&mut body, nh);
+    } else if hops.len() == 1 {
         push_rtattr(&mut body, RTA_OIF, &ifindex.to_ne_bytes());
         if let Some(gateway) = route.gateway {
             push_rtattr(&mut body, RTA_GATEWAY, &gateway);
@@ -3749,21 +3754,23 @@ fn apply_mutation(
                     None => 0,
                 };
                 let protocol = request[NLMSG_HDRLEN + 5];
-                if let Some(raw) = multipath::attr(request) {
-                    if hdr.msg_type == RTM_DELROUTE {
-                        let key = crate::ipv6::route::RouteKey {
-                            table,
-                            prefix: dst,
-                            prefix_len,
-                            iface: oif,
-                            gateway,
-                            metric,
-                            protocol,
-                        };
-                        return multipath::delete6(authority, &key, raw, msg);
-                    }
-                }
                 if hdr.msg_type == RTM_DELROUTE {
+                    let which = crate::ipv6::route::RouteKey {
+                        table,
+                        prefix: dst,
+                        prefix_len,
+                        iface: oif,
+                        gateway,
+                        metric,
+                        protocol,
+                    };
+                    if let Some(raw) = multipath::attr(request) {
+                        return multipath::delete6(authority, &which, raw, msg);
+                    }
+                    if let Some(event) = via_nexthop::delete6(authority, &which, nh_id)? {
+                        events.push(event);
+                        return Ok(());
+                    }
                     let key = crate::AdminIpv6RouteKey {
                         table,
                         dst,
@@ -3776,15 +3783,6 @@ fn apply_mutation(
                         Some(admin) => admin.clone(),
                         // One that refuses its packets is found out of lo.
                         None => {
-                            let which = crate::ipv6::route::RouteKey {
-                                table,
-                                prefix: dst,
-                                prefix_len,
-                                iface: oif,
-                                gateway,
-                                metric,
-                                protocol,
-                            };
                             let net_ns_id = authority.net_ns_id;
                             let dev =
                                 crate::ipv6::route::device_of_in(net_ns_id, &which).ok_or(ESRCH)?;
@@ -3823,6 +3821,12 @@ fn apply_mutation(
                     pref,
                 };
                 let refuses = next_hop::check_type6(&mut route, msg)?;
+                if nh_id != 0 {
+                    let net_ns_id = authority.net_ns_id;
+                    let event = via_nexthop::add6(net_ns_id, &route, nh_id, hdr.flags, msg)?;
+                    events.push(event);
+                    return Ok(());
+                }
                 if let Some(raw) = multipath::attr(request) {
                     let nlflags = hdr.flags;
                     return multipath::add6(authority, &route, raw, oif, onlink, nlflags, msg);
@@ -4500,6 +4504,11 @@ pub(crate) fn rtmsg_routes6(net_ns_id: u64, msg_type: u16, groups: &[crate::ipv6
     // Routes that go with a device are many, and out of one.
     let mut last: Option<(&str, Option<u32>)> = None;
     for group in groups {
+        if group.nh.is_some() {
+            let (mask, message) = via_nexthop::event6(group, msg_type, 0);
+            sink(net_ns_id, mask, &message);
+            continue;
+        }
         let mut hops = Vec::new();
         for sibling in &group.routes {
             let iface = sibling.route.iface.as_str();
@@ -4524,6 +4533,7 @@ pub(crate) fn rtmsg_routes6(net_ns_id: u64, msg_type: u16, groups: &[crate::ipv6
             rtm_flags: 0,
             mtu: None,
             hops: &hops,
+            nh: None,
             packets: None,
         };
         let mut message = build_route_v6(&node, 0, 0);

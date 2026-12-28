@@ -1600,22 +1600,28 @@ namespace other than the initial one has at most, and so does each member of a g
 LINUX-GAP: groups that keep a flow where it is (NHA_GROUP_TYPE 1, NHA_RES_GROUP,
 RTM_NEWNEXTHOPBUCKET) and tunnels (NHA_ENCAP) are `EOPNOTSUPP`.
 
-**Routes through an object.** RTA_NH_ID gives an IPv4 route the next hops of an
-object, in place of a device, a gateway or RTA_MULTIPATH; with one of these, or where
-there is no such object, the request is `EINVAL`, as it is for an object that cannot
-serve the route (`fib_check_nexthop`): the end of a tunnel, or a group or a gateway
-for a route of scope host. An object is not replaced by one that its routes, or those
-of its groups, cannot take. A packet takes the member of a group that its hash falls
-to by the weights (`nexthop_select_path_hthr`), or another one while the neighbour of
-that one does not answer, and one for a device a member out of that device. An object
-that is a blackhole refuses the packets with `EINVAL`. A route goes with its object,
-whatever its type, and is deleted by the number of the object or without a next hop;
-it needs CAP_NET_ADMIN over the namespace. A lookup asks the route and its object
-alone: `FibAlias::nh` holds that, and what a lookup returns has the one next hop
-instead. Messages have RTA_NH_ID, and with `net.ipv4.nexthop_compat_mode` (1) also
-what the object says; then RTM_NEWROUTE with NLM_F_REPLACE tells each route through an
-object that was replaced. LINUX-GAP: an IPv6 route through an object, and an IPv4 one
-through an object with an IPv6 gateway, are `EOPNOTSUPP`.
+**Routes through an object.** RTA_NH_ID gives a route of either family the next hops
+of an object, in place of a device, a gateway or RTA_MULTIPATH; with one of these, or
+where there is no such object, the request is `EINVAL`, as it is for an object that
+cannot serve the route (`fib_check_nexthop`, `fib6_check_nexthop`): the end of a
+tunnel, an IPv4 one for IPv6, a group or a gateway for a route of scope host. An
+object is not replaced by one that its routes, or those of its groups, cannot take. A
+packet takes the member of a group that its hash falls to by the weights
+(`nexthop_select_path_hthr`), or another one while the neighbour of that one does not
+answer, and one for a device a member out of that device. An object that is a
+blackhole refuses the packets with `EINVAL`. An IPv6 route none of whose routers
+answers is passed by while there is another one; the neighbours tell it when one
+fails or answers, as they tell a route with a gateway of its own. A route goes with
+its object, whatever its type, and is deleted by the number of the object or without
+a next hop; it needs CAP_NET_ADMIN over the namespace. What is done for all routes
+looks at the members of an object once, however many of the routes lead through it,
+and a lookup finds a member by its device without looking at each. A lookup asks the
+route and its object alone: `FibAlias::nh` and `Group::nh` hold that, and what a
+lookup returns has the one next hop instead. Messages have RTA_NH_ID, and with
+`net.ipv4.nexthop_compat_mode` (1) also what the object says; then RTM_NEWROUTE with
+NLM_F_REPLACE tells each route through an object that was replaced, and RTM_DELROUTE
+each IPv6 one through an object that is gone. LINUX-GAP: an IPv4 route through an
+object with an IPv6 gateway is `EOPNOTSUPP`.
 
 **Routes that refuse packets.** A route of type blackhole, unreachable or
 prohibit in either family answers a lookup with `EINVAL`, `EHOSTUNREACH` or

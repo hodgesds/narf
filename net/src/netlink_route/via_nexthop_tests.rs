@@ -14,23 +14,36 @@ use narf_lib::sysctl::multipath::NEXTHOP_COMPAT_MODE;
 
 use super::multipath_tests::{shares, with_devices, DEVS};
 use super::nexthop_tests::{
-    add, body, del, group, via4, via6, CREATE, NHA_BLACKHOLE, NHA_FDB, NHA_GATEWAY, REPLACE, ROUTER,
+    add, answers, body, del, group, via4, via6, CREATE, NHA_BLACKHOLE, NHA_FDB, NHA_GATEWAY,
+    NHA_OIF, REPLACE, ROUTER, ROUTER6,
 };
 use super::rule_tests::route_body;
 use super::tests::{find_rtattr, request_in};
 use super::*;
 use crate::iface::{change_namespace_loopback, set_link_state, LoopbackChange};
 use crate::ipv4::Ipv4Addr;
+use crate::ipv6::ndp::{self, Neigh, NeighState};
+use crate::ipv6::route::{
+    find_in, neighbours_failed, redirect_in, redirects_held_in, Flow6, NextHop,
+};
 use crate::route::{alias_list_in, fib_lookup, lookup_raw, Flow4, TABLE_MAIN};
 
+const RTA_MULTIPATH: u16 = 9;
 const RTA_NH_ID: u16 = 30;
 const NEAR: [u8; 4] = [198, 51, 100, 0];
+const NEAR6: [u8; 16] = [0x20, 1, 0x0d, 0xb8, 9, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
 /// A route through the object `id`.
 fn route4(id: u32) -> Vec<u8> {
     let id = id.to_ne_bytes();
     let attrs = [(RTA_NH_ID, &id[..])];
     route_body(AF_INET, 24, TABLE_MAIN, RTN_UNICAST, &NEAR, &attrs)
+}
+
+fn route6(id: u32) -> Vec<u8> {
+    let id = id.to_ne_bytes();
+    let attrs = [(RTA_NH_ID, &id[..])];
+    route_body(AF_INET6, 64, TABLE_MAIN, RTN_UNICAST, &NEAR6, &attrs)
 }
 
 fn new(net_ns_id: u64, body: &[u8]) -> i32 {
@@ -182,7 +195,7 @@ fn an_ipv4_route_follows_its_object() -> TestResult {
 }
 kernel_test_in!("net/nexthop", an_ipv4_route_follows_its_object);
 
-/// `fib_check_nexthop`: which objects a route can lead through.
+/// `fib_check_nexthop`, `fib6_check_nexthop`: which objects a route can lead through.
 fn a_route_takes_no_object_that_does_not_fit() -> TestResult {
     const NET: u64 = 0x6e73_7295;
     with_devices(NET, |oifs| {
@@ -215,6 +228,9 @@ fn a_route_takes_no_object_that_does_not_fit() -> TestResult {
             (host(1), -EINVAL),
             (host(10), -EINVAL),
             (route4(3), -EOPNOTSUPP),
+            (route6(77), -EINVAL),
+            (route6(1), -EINVAL),
+            (route6(10), -EINVAL),
         ];
         if refused.iter().any(|(body, errno)| new(NET, body) != *errno) {
             return Err("a route took an object that does not fit");
@@ -240,3 +256,242 @@ fn a_route_takes_no_object_that_does_not_fit() -> TestResult {
     })
 }
 kernel_test_in!("net/nexthop", a_route_takes_no_object_that_does_not_fit);
+
+/// An IPv6 route through a group is one route, has the members that answer, and goes
+/// with the group.
+fn an_ipv6_route_follows_its_object() -> TestResult {
+    const NET: u64 = 0x6e73_7296;
+    let mut dst = NEAR6;
+    dst[15] = 7;
+    let find = |i: u32| {
+        let mut src = [0xfd; 16];
+        src[12..].copy_from_slice(&i.to_be_bytes());
+        let flow = Flow6 {
+            src,
+            ..Flow6::default()
+        };
+        find_in(NET, &dst, None, &flow)
+    };
+    let way = |i: u32| -> Option<String> {
+        match find(i) {
+            Ok(NextHop::Gateway { iface, gateway }) if gateway == ROUTER6 => Some(iface),
+            _ => None,
+        }
+    };
+    with_devices(NET, |oifs| {
+        let made = [
+            add(NET, CREATE, &via6(1, oifs[0])),
+            add(NET, CREATE, &via6(2, oifs[1])),
+            add(NET, CREATE, &group(10, &[(1, 1), (2, 3)])),
+        ];
+        let before = crate::ipv6::route::held_in(NET);
+        if made != [0; 3]
+            || new(NET, &route6(10)) != 0
+            || crate::ipv6::route::held_in(NET) != before + 1
+        {
+            return Err("an IPv6 route through a group was refused");
+        }
+        let taken = shares(way);
+        if !(350..650).contains(&taken[0]) || taken[0] + taken[1] != 2000 {
+            return Err("the members of a group do not share the IPv6 flows by weight");
+        }
+        // `nexthop_is_good_nh`: a router that is being asked for its address.
+        ndp::begin_resolution(NET, DEVS[1], ROUTER6);
+        let asked = shares(way);
+        ndp::neigh_remove_in(NET, DEVS[1], &ROUTER6);
+        if asked != [2000, 0] || shares(way) != taken {
+            return Err("a flow took a member whose router does not answer");
+        }
+        let mut all = alloc::vec![0; 12];
+        all[0] = AF_INET6;
+        let listed = answers(NET, RTM_GETROUTE, NLM_F_DUMP, &all);
+        let through: Vec<_> = listed
+            .iter()
+            .filter(|m| m[4..6] == RTM_NEWROUTE.to_ne_bytes())
+            .filter_map(|m| Some((find_rtattr(m, 12, RTA_NH_ID)?, m)))
+            .collect();
+        let [(id, message)] = &through[..] else {
+            return Err("a dump does not have the route through a group once");
+        };
+        // Two `struct rtnexthop`, each with a gateway.
+        let paths = find_rtattr(message, 12, RTA_MULTIPATH);
+        if *id != 10u32.to_ne_bytes() || paths.map(|paths| paths.len()) != Some(2 * (8 + 20)) {
+            return Err("an IPv6 route through a group is not shown as in Linux");
+        }
+        // Another route of the prefix has no part in it.
+        if request_in(NET, RTM_NEWROUTE, NLM_F_CREATE, &route6(10)) != -EEXIST
+            || request_in(NET, RTM_DELROUTE, 0, &route6(1)) != -ESRCH
+        {
+            return Err("a route through an object was taken for another one");
+        }
+        // `fib6_nh_redirect_match`: only a router of the group redirects its packets.
+        let mut better = ROUTER6;
+        better[15] = 9;
+        if redirect_in(NET, DEVS[0], better, dst, better)
+            || !redirect_in(NET, DEVS[0], ROUTER6, dst, better)
+            || redirects_held_in(NET) != 1
+        {
+            return Err("a redirect was not taken from a router of a group alone");
+        }
+        let mut redirects = 1;
+        let heard = told(|| {
+            del(NET, 1);
+            redirects = redirects_held_in(NET);
+            del(NET, 10);
+        });
+        if redirects != 0 {
+            return Err("a redirect outlived its router in a group");
+        }
+        if routes_in(&heard) != [(RTM_DELROUTE, 0, 10)] || find(1) != Err(None) {
+            return Err("an IPv6 route outlived its object, or nobody is told");
+        }
+        if new(NET, &route6(2)) != 0
+            || way(1).as_deref() != Some(DEVS[1])
+            || request_in(NET, RTM_DELROUTE, 0, &route6(2)) != 0
+            || find(1) != Err(None)
+        {
+            return Err("an IPv6 route through an object is not deleted by that");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/nexthop", an_ipv6_route_follows_its_object);
+
+/// `rt6_nh_find_match`: packets pass by a route through an object while none of its
+/// routers answers, and there is another route.
+fn an_ipv6_route_waits_for_the_last_router_of_its_object() -> TestResult {
+    const NET: u64 = 0x6e73_7298;
+    let mut dst = NEAR6;
+    dst[15] = 7;
+    let flow = |i: u32| {
+        let mut src = [0xfd; 16];
+        src[12..].copy_from_slice(&i.to_be_bytes());
+        Flow6 {
+            src,
+            ..Flow6::default()
+        }
+    };
+    let find = |i: u32| find_in(NET, &dst, None, &flow(i));
+    let way = |i: u32| match find(i) {
+        Ok(NextHop::Gateway { iface, .. }) => Some(iface),
+        _ => None,
+    };
+    let router = |dev: &str, mac: Option<[u8; 6]>| {
+        let state = match mac {
+            Some(_) => NeighState::Reachable,
+            None => NeighState::Failed,
+        };
+        let neigh = Neigh {
+            iface: String::from(dev),
+            ip: ROUTER6,
+            mac,
+            state,
+            is_router: true,
+            deadline_ns: 0,
+        };
+        ndp::neigh_upsert_in(NET, neigh);
+        if mac.is_none() {
+            neighbours_failed(alloc::vec![(NET, String::from(dev), ROUTER6)]);
+        }
+    };
+    with_devices(NET, |oifs| {
+        let second = oifs[1].to_ne_bytes();
+        let made = [
+            add(NET, CREATE, &via6(1, oifs[0])),
+            add(NET, CREATE, &via6(2, oifs[1])),
+            add(
+                NET,
+                CREATE,
+                &body(AF_INET6, false, 3, &[(NHA_OIF, &second)]),
+            ),
+            add(NET, CREATE, &group(10, &[(1, 1), (2, 3)])),
+        ];
+        let id = 3u32.to_ne_bytes();
+        let attrs = [(RTA_NH_ID, &id[..])];
+        let mut wide = NEAR6;
+        wide[4..].fill(0);
+        let less = route_body(AF_INET6, 32, TABLE_MAIN, RTN_UNICAST, &wide, &attrs);
+        if made != [0; 4] || [new(NET, &route6(10)), new(NET, &less)] != [0; 2] {
+            return Err("an IPv6 route through an object was refused");
+        }
+        router(DEVS[0], None);
+        if shares(way) != [0, 2000] {
+            return Err("a flow took a member whose router does not answer");
+        }
+        router(DEVS[1], None);
+        if (0..50).any(|i| find(i) != Ok(NextHop::Direct(String::from(DEVS[1])))) {
+            return Err("a route none of whose routers answers was not passed by");
+        }
+        router(DEVS[0], Some([2, 0, 0, 0, 0, 1]));
+        if shares(way) != [2000, 0] {
+            return Err("a route was passed by although a router of it answered");
+        }
+        // An object that leads elsewhere leads to other routers.
+        router(DEVS[0], None);
+        let other = oifs[0].to_ne_bytes();
+        let mut ip = ROUTER6;
+        ip[15] = 2;
+        let attrs = [(NHA_OIF, &other[..]), (NHA_GATEWAY, &ip[..])];
+        if add(NET, REPLACE, &body(AF_INET6, false, 1, &attrs)) != 0 || shares(way) != [2000, 0] {
+            return Err("a route was passed by after its object was replaced");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "net/nexthop",
+    an_ipv6_route_waits_for_the_last_router_of_its_object
+);
+
+/// `fib6_rule_suppress`: with FRA_SUPPRESS_IFGROUP a rule looks at the device that the
+/// packets of the flow would leave by.
+fn a_rule_asks_for_the_device_that_a_flow_takes() -> TestResult {
+    const NET: u64 = 0x6e73_7299;
+    const GROUP: u32 = 0x5e8;
+    const FRA_SUPPRESS_IFGROUP: u16 = 13;
+    let mut dst = NEAR6;
+    dst[15] = 7;
+    let way = |i: u32| {
+        let mut src = [0xfd; 16];
+        src[12..].copy_from_slice(&i.to_be_bytes());
+        let flow = Flow6 {
+            src,
+            ..Flow6::default()
+        };
+        match find_in(NET, &dst, None, &flow) {
+            Ok(NextHop::Gateway { iface, .. }) => Some(iface),
+            _ => None,
+        }
+    };
+    with_devices(NET, |oifs| {
+        let made = [
+            add(NET, CREATE, &via6(1, oifs[0])),
+            add(NET, CREATE, &via6(2, oifs[1])),
+            add(NET, CREATE, &group(10, &[(1, 1), (2, 3)])),
+        ];
+        let id = 10u32.to_ne_bytes();
+        let attrs = [(RTA_NH_ID, &id[..])];
+        let shared = route_body(AF_INET6, 64, 100, RTN_UNICAST, &NEAR6, &attrs);
+        // FR_ACT_TO_TBL.
+        let mut rule = alloc::vec![AF_INET6, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        push_rtattr(&mut rule, FRA_TABLE, &100u32.to_ne_bytes());
+        push_rtattr(&mut rule, FRA_PRIORITY, &100u32.to_ne_bytes());
+        push_rtattr(&mut rule, FRA_SUPPRESS_IFGROUP, &GROUP.to_ne_bytes());
+        if made != [0; 3]
+            || [new(NET, &shared), new(NET, &route6(1))] != [0; 2]
+            || request_in(NET, RTM_NEWRULE, CREATE, &rule) != 0
+        {
+            return Err("a route or a rule was refused");
+        }
+        let taken = shares(way);
+        if !(350..650).contains(&taken[0]) || taken[0] + taken[1] != 2000 {
+            return Err("a rule did not lead to the route through a group");
+        }
+        let _ = crate::iface::with_features(DEVS[1], |dev| dev.netdev_group = GROUP);
+        if shares(way) != [2000, 0] {
+            return Err("a flow left by a device that its rule suppresses");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/nexthop", a_rule_asks_for_the_device_that_a_flow_takes);
