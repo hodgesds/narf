@@ -212,9 +212,9 @@ pub use topology::{
 pub use user_policy::{
     alloc_user_task_id, core_sched_cookie, core_sched_create, core_sched_exec, core_sched_fork,
     core_sched_set_group, core_sched_share, current_is_deadline, inherit_user_scheduling,
-    release_user_scheduling, set_user_scheduling, take_dl_overrun, user_scheduling,
-    user_task_cputime, yield_user_scheduling, DeadlineParams, UserPolicy, UserScheduling,
-    UserSchedulingAuthority, UserSchedulingError,
+    release_user_scheduling, set_user_scheduling, set_user_scheduling_lent, take_dl_overrun,
+    user_scheduling, user_task_cputime, yield_user_scheduling, DeadlineParams, UserPolicy,
+    UserScheduling, UserSchedulingAuthority, UserSchedulingError,
 };
 
 // re-export the Invoke rights marker for callers who need to type a
@@ -1943,8 +1943,8 @@ pub(crate) struct WakeCell {
     /// taking the home queue lock to find the slot's spec.
     rt_priority: core::sync::atomic::AtomicI8,
     /// How big a CPU a deadline task needs
-    /// ([`DeadlineParams::needed_capacity`]), 0 for every other task. Written
-    /// with `rt_priority`, for the same reader.
+    /// ([`DeadlineParams::needed_capacity`]) and at least 1, 0 for every other
+    /// task. Written with `rt_priority`, for the same reader.
     dl_capacity: AtomicU32,
     /// A wake left the task on its CPU without asking [`energy`] for a better
     /// one: with interrupts masked, or because it could not be moved from there.

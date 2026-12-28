@@ -370,6 +370,12 @@ impl Reservation {
         if self.activity != Activity::Contending {
             return;
         }
+        if self.se.params.runtime == 0 {
+            // "If this is a non-deadline task that has been boosted, do
+            // nothing". It has no bandwidth.
+            self.activity = Activity::Inactive;
+            return;
+        }
         self.activity = Activity::NonContending;
         self.zero_lag = Some(self.se.zero_lag());
         self.pass_zero_lag(now);

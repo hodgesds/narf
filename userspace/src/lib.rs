@@ -224,6 +224,8 @@ mod abi_fsnotify_ns_tests;
 mod abi_fsnotify_tests;
 mod abi_fsx2_tests;
 mod abi_fsx_tests;
+#[cfg(feature = "kernel-test")]
+mod abi_futex_pi_deadline_tests;
 mod abi_futex_pi_tests;
 mod abi_futex_requeue_pi_tests;
 mod abi_futex_tests;

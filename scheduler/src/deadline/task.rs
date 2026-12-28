@@ -21,10 +21,12 @@ use narf_time::hrtimer::{HrTimer, HrtimerRestart};
 use super::alarm::Alarm;
 use super::bandwidth::{self, Reservation};
 use super::entity::{Enqueue, Entity, Params};
+use super::inherit::DeadlineLoan;
 use crate::user_policy::DeadlineParams;
 use crate::{BudgetEligibility, BudgetView, TaskId};
 
-/// `p->dl`. A task has one from the first time that it is a deadline task.
+/// `p->dl`. A task has one from the first time that it is a deadline task, by its
+/// policy or because a waiter for a lock lends it a deadline ([`super::inherit`]).
 #[derive(Debug)]
 pub(crate) struct DlTask {
     state: SharedRegistryLock<State>,
@@ -39,12 +41,19 @@ pub(crate) struct DlTask {
 #[derive(Debug)]
 struct State {
     held: Reservation,
+    /// What a waiter lends the task, as it was last published. The entity has it
+    /// from [`DlTask::configure`] on.
+    loan: Option<DeadlineLoan>,
+    /// The number of the last loan that the entity has had.
+    turn: u64,
     /// `dl_task(p)`.
     member: bool,
     /// `task_on_rq_queued(p)`.
     awake: bool,
     /// The parameters have changed since it was last enqueued.
     changed: bool,
+    /// So has the loan (`ENQUEUE_REPLENISH` of `rt_mutex_setprio`).
+    renewed: bool,
     /// Bandwidth that the task has no claim to any more, but still uses until
     /// its 0-lag time.
     owed: u64,
@@ -57,15 +66,15 @@ struct State {
 static LEAVING: SharedRegistryLock<Option<TcbArc<DlTask>>> = SharedRegistryLock::new(None);
 
 impl State {
-    /// The 0-lag time has come, if it has.
+    /// The 0-lag time has come, if it has. A task that has another policy and
+    /// still runs on a loan keeps its bandwidth until it leaves the class.
     fn give_back(&mut self) {
-        if self.held.contending() || self.held.zero_lag.is_some() {
+        if self.held.contending() || self.held.zero_lag.is_some() || (self.member && !self.dead) {
             return;
         }
         bandwidth::give_back(core::mem::take(&mut self.owed));
-        if self.dead {
-            self.held.move_to(None);
-        }
+        self.held.move_to(None);
+        self.held.se.clear_params();
     }
 
     /// `switched_from_dl`. The CPU does not count the task any more, and what
@@ -76,6 +85,9 @@ impl State {
         }
         self.sleep(now);
         self.member = false;
+        self.changed = false;
+        self.renewed = false;
+        self.held.se.lend(None);
         self.held.move_to(None);
         self.give_back();
     }
@@ -88,19 +100,26 @@ impl State {
         self.give_back();
     }
 
-    /// `enqueue_task_dl`, unless it is enqueued.
+    /// `enqueue_task_dl`, unless it is enqueued. If its parameters have changed
+    /// while it could run it is dequeued first (`sched_change_begin`).
     fn wake(&mut self, now: u64) {
         self.refill(now);
-        let why = match core::mem::take(&mut self.changed) && self.awake {
-            true => Enqueue::Restore,
-            false => Enqueue::Wakeup,
+        let changed = core::mem::take(&mut self.changed);
+        let renewed = core::mem::take(&mut self.renewed);
+        let why = match self.awake {
+            true if renewed => Enqueue::Replenish,
+            true if changed => Enqueue::Restore,
+            _ => Enqueue::Wakeup,
         };
         self.awake = true;
-        if !self.held.contending() || why == Enqueue::Restore {
-            self.held.contend();
-            if !self.held.se.queued {
-                self.held.se.enqueue(why, now);
-            }
+        if why != Enqueue::Wakeup {
+            self.held.se.queued = false;
+        } else if self.held.contending() {
+            return;
+        }
+        self.held.contend();
+        if !self.held.se.queued {
+            self.held.se.enqueue(why, now);
         }
     }
 
@@ -136,9 +155,12 @@ impl DlTask {
         Self {
             state: SharedRegistryLock::new(State {
                 held: Reservation::of(Entity::default(), None),
+                loan: None,
+                turn: 0,
                 member: false,
                 awake: false,
                 changed: false,
+                renewed: false,
                 owed: 0,
                 dead: false,
             }),
@@ -159,22 +181,75 @@ impl DlTask {
         drop(state);
     }
 
-    /// `__setparam_dl` and `switched_to_dl`: a deadline task from now on, or one
-    /// with other parameters. The runtime and the deadline of the present
-    /// instance stay.
-    pub(crate) fn configure(&self, params: &DeadlineParams) {
+    /// Publish what a waiter lends the task from now on. `stays` says whether it
+    /// is a deadline task with that. Returns whether its slot has to look
+    /// ([`Self::configure`]).
+    pub(crate) fn lend(&self, loan: Option<DeadlineLoan>, stays: bool) -> bool {
         let mut state = self.state.lock();
-        state.held.se.tell_overrun = params.overrun;
-        state.held.se.reclaim = params.reclaim;
-        let params = Params {
-            runtime: params.runtime_cycles,
-            deadline: params.deadline_cycles,
-            period: params.period_cycles,
-        };
-        if !state.member || state.held.se.params != params {
-            state.held.set_params(params);
+        if state.loan == loan {
+            return false;
+        }
+        state.loan = loan;
+        if !state.awake {
+            // Nothing of it is in a queue where that would be seen, so that it
+            // need not wait for the slot.
+            match stays {
+                true if state.member => state.held.se.lend(loan.map(|loan| loan.params())),
+                true => {}
+                false => state.leave(narf_time::now_cycles()),
+            }
+        }
+        self.unlock(state);
+        true
+    }
+
+    /// What it was lent last, as published.
+    pub(crate) fn loan(&self) -> Option<DeadlineLoan> {
+        self.state.lock().loan
+    }
+
+    /// `__setparam_dl` and `switched_to_dl`, or the same with the loan that was
+    /// published: a deadline task from now on, or one with other parameters. The
+    /// runtime and the deadline of the present instance stay, unless the loan is
+    /// a new one.
+    ///
+    /// `own` is all zero for a task that has another policy. Then what it reserved
+    /// before, if the time to give that back has not come, stays as it is
+    /// (`__setscheduler_params`). `slept` says that the task did not run or wait
+    /// for a CPU until now.
+    pub(crate) fn configure(&self, own: &DeadlineParams, slept: bool) {
+        let mut state = self.state.lock();
+        let loan = state.loan;
+        if own.runtime_cycles == 0 && loan.is_none() {
+            // The loan is over, and the slot hears of that next.
+            state.leave(narf_time::now_cycles());
+            return self.unlock(state);
+        }
+        if !state.member {
             state.member = true;
+            state.awake = !slept;
             state.changed = true;
+        }
+        if own.runtime_cycles != 0 {
+            state.held.se.tell_overrun = own.overrun;
+            state.held.se.reclaim = own.reclaim;
+            let params = Params::from(own);
+            if state.held.se.params != params {
+                state.held.set_params(params);
+                state.changed = true;
+            }
+        }
+        let lent = loan.map(|loan| loan.params());
+        if state.held.se.is_boosted() != lent.is_some() {
+            state.changed = true;
+        }
+        if state.held.se.lent != lent {
+            state.held.se.lend(lent);
+        }
+        let turn = loan.map_or(state.turn, |loan| loan.turn());
+        if state.turn != turn {
+            state.turn = turn;
+            state.renewed = true;
         }
         self.unlock(state);
     }
@@ -194,11 +269,21 @@ impl DlTask {
         }
         let now = narf_time::now_cycles();
         state.held.move_to(Some(cpu));
-        match runnable {
-            true => state.wake(now),
-            false => state.sleep(now),
+        // A change that came while it still ran has had its effect before it went
+        // to sleep.
+        if runnable || (state.awake && (state.changed || state.renewed)) {
+            state.wake(now);
+        }
+        if !runnable {
+            state.sleep(now);
         }
         self.unlock(state);
+    }
+
+    /// `p->dl.deadline`, whatever the task does: what the waiters for a lock are
+    /// ordered by. 0 if it never ran as a deadline task.
+    pub(crate) fn last_deadline(&self) -> u64 {
+        self.state.lock().held.se.deadline
     }
 
     /// The absolute deadline by which it is to be done.
@@ -217,7 +302,7 @@ impl DlTask {
         let left = match se.queued {
             true => u64::try_from(se.runtime).unwrap_or(0),
             // It gets it when it is enqueued.
-            false => se.params.runtime,
+            false => se.in_force().runtime,
         };
         BudgetView {
             eligibility: match se.throttled {
@@ -257,7 +342,7 @@ impl DlTask {
     pub(super) fn owe(&self, bandwidth: u64) {
         let mut state = self.state.lock();
         state.owed = state.owed.saturating_add(bandwidth);
-        if !state.awake {
+        if !state.awake && state.loan.is_none() {
             // Nothing of it is in a queue where its new policy would be seen.
             state.leave(narf_time::now_cycles());
         }

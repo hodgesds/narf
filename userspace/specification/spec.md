@@ -6465,13 +6465,17 @@ that only if somebody else uses the address space. All of it comes before a
 vfork parent resumes.
 
 A contended PI futex has a state in the kernel (`futex_pi`, Linux
-`kernel/futex/pi.c`): its owner, and its waiters by priority and then by
-arrival. The owner runs at least at the real-time priority of its first waiter
-(`futex_pi::boost_of`), and so does whoever that owner waits for.
-A waiter that is a `SCHED_DEADLINE` task lends nothing and ranks as an ordinary
-one. Linux ranks such waiters in front of all real-time ones, by absolute
-deadline, and lends the owner the waiter's deadline entity (`dl.pi_se` in
-`rt_mutex_setprio`). A lock request
+`kernel/futex/pi.c`): its owner, and its waiters by rank and then by arrival
+(`rt_waiter_node_less`): deadline tasks by absolute deadline, realtime tasks by
+priority, and all others. What a waiter was lent itself counts. The owner runs at
+least at the real-time priority of its first waiter (`futex_pi::boost_of`), and so
+does whoever that owner waits for. A first waiter that is a deadline task lends the
+owner its reservation instead, unless the owner is a deadline task with an earlier
+deadline (`futex_pi::Boost`; `scheduler/specification/spec.md` §3, "Inheritance").
+The owner's policy, as system calls report it, stays its own, and one that is set
+meanwhile counts when the loan is over; `/proc/<pid>/stat` has the priority that
+the owner runs at. A child inherits nothing that was lent. All futex waits are
+queued by the waiter's own policy, with deadline tasks in front. A lock request
 that would close a circle of owners and waiters is `EDEADLK`. The word names the
 owner whenever the state does: both change under a mutex of this one futex,
 because a user access may sleep here, where Linux holds spinlocks with page

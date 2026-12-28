@@ -285,3 +285,29 @@ fn smoke_abi_futex_wait_priority() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/futex", smoke_abi_futex_wait_priority);
+
+/// `normal_prio` of a deadline task is below that of every realtime one, so its
+/// waits come first, and those of several in the order in which they came.
+fn smoke_abi_futex_wake_deadline_first() -> TestResult {
+    with_setup(|| {
+        let threads = threads(0x2_0241, &[0, 99, 0, 0]);
+        for thread in &threads[2..] {
+            let state = SchedState {
+                policy: SCHED_DEADLINE,
+                ..SchedState::DEFAULT
+            };
+            write_sched_state(thread.id(), state);
+        }
+        let words = Words::new();
+        let waits = threads.iter().map(|thread| wait(thread, &[words.at(0)]));
+        let waits = waits.collect::<Outcome<Vec<_>>>()?;
+        for first in [2, 3, 1, 0] {
+            check(
+                woken(&waits, || wake_one(words.at(0)))? == [first],
+                "a deadline task was not woken in its turn",
+            )?;
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/futex", smoke_abi_futex_wake_deadline_first);
