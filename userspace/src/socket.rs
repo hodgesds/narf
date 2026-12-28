@@ -1325,6 +1325,7 @@ pub(crate) struct ExtSockError6 {
     pub data: [u8; 4],
     /// How the ICMPv6 error arrived. Its device is the scope of a link-local address.
     pub rx: narf_net::icmp_err::ErrorRx<[u8; 16]>,
+    pub headers: narf_net::rx_headers::RxHeaders,
 }
 
 impl ExtSockError6 {
@@ -2331,6 +2332,12 @@ pub(crate) struct Inet6CmsgOptions {
     pub hoplimit: bool,
     pub tclass: bool,
     pub origdstaddr: bool,
+    /// The flow label and the extension headers.
+    pub headers: narf_net::rx_headers::Asked,
+    /// `IPV6_2292PKTINFO` and `IPV6_2292HOPLIMIT`.
+    pub old_pktinfo: bool,
+    pub old_hoplimit: bool,
+    pub fragsize: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -2527,9 +2534,11 @@ struct DgramPacket6 {
     /// What the IPv4 control messages say, when it came over IPv4
     /// (`skb->protocol == htons(ETH_P_IP)`).
     inet4_rx: Option<Inet4RxInfo>,
+    /// What else control messages show of it.
+    headers: narf_net::rx_headers::RxHeaders,
 }
 
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Inet6RecvAncillary {
     pub destination: [u8; 16],
     pub dport: u16,
@@ -2546,6 +2555,8 @@ pub(crate) struct Inet6RecvAncillary {
     pub pkt_len: u32,
     /// Of a datagram that came over IPv4.
     pub inet4: Option<Inet4RxInfo>,
+    /// What else control messages show of it.
+    pub headers: narf_net::rx_headers::RxHeaders,
 }
 
 impl core::fmt::Debug for DgramPacket {
@@ -4232,6 +4243,10 @@ impl SocketFile {
             hoplimit: options.ipv6_recvhoplimit,
             tclass: options.ext.ipv6_recvtclass,
             origdstaddr: options.ext.ipv6_recvorigdstaddr,
+            headers: options.ext.asked_headers(),
+            old_pktinfo: options.ext.ipv6_2292pktinfo,
+            old_hoplimit: options.ext.ipv6_2292hoplimit,
+            fragsize: options.ext.ipv6_recvfragsize,
         }
     }
 
@@ -11849,6 +11864,7 @@ impl SocketFile {
                 hwtstamp_ns: None,
                 pkt_len: 0,
                 inet4_rx: None,
+                headers: Default::default(),
             });
             return SocketOpResult::Ok(buf.len() as u64);
         }
@@ -19900,8 +19916,9 @@ fn smoke_ipv6_socket_options_and_ancillary_are_per_datagram() -> TestResult {
         hwtstamp_ns: None,
         pkt_len: 0,
         inet4: None,
+        headers: Default::default(),
     };
-    socket.stash_inet6_recv_ancillary(ancillary);
+    socket.stash_inet6_recv_ancillary(ancillary.clone());
     if asked.pktinfo
         && asked.hoplimit
         && asked.tclass

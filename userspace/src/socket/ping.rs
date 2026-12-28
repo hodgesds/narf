@@ -648,6 +648,7 @@ impl SocketFile {
                     hwtstamp_ns: rx.hwtstamp_ns,
                     pkt_len: (ETH_HDR_LEN + 40 + full_len) as u32,
                     inet4: None,
+                    headers: reply.headers.clone(),
                 });
                 let scope = if needs_scope(&rx.src) { rx.ifindex } else { 0 };
                 let mut name = make_sockaddr_in6_scoped(rx.src, 0, scope);

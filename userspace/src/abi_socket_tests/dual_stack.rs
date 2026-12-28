@@ -25,6 +25,7 @@ mod listener;
 mod original_dst;
 mod path_mtu;
 mod ping6;
+mod receive_headers;
 mod send_messages;
 
 const ANY6: [u8; 16] = [0; 16];

@@ -94,6 +94,7 @@ impl SocketFile {
                 [0; 4]
             },
             rx,
+            headers: narf_net::rx_headers::current(),
         }));
     }
 

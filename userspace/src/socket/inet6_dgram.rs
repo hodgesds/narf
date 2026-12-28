@@ -13,7 +13,9 @@ use super::send_ctl::Ipc6;
 use super::udp_demux::{copies6, lookup6, Arrival, BindView, DgramMap};
 use super::*;
 use narf_net::ipv6::route::{Flow6, NextHop};
+use narf_net::ipv6::tx_headers::TxHeaders;
 use narf_net::netlink_diag::UserUdpPlace;
+use narf_net::rx_headers::RxHeaders;
 
 const UNSPEC: [u8; 16] = [0; 16];
 const LOOPBACK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
@@ -130,7 +132,14 @@ pub(super) fn packet_of_inet(
         hwtstamp_ns: rx.hwtstamp_ns,
         pkt_len: rx.pkt_len,
         inet4_rx: Some(rx),
+        headers: RxHeaders::default(),
     }
+}
+
+/// What a datagram within the host to `dst` has of `sent` and of the socket's options.
+fn headers_of(sent: &TxHeaders, dst: &[u8; 16], options: &super::SockOptions) -> RxHeaders {
+    let class = options.ext.ipv6_tclass as u8;
+    RxHeaders::of_sent(sent, dst, narf_net::pkt::IP_PROTO_UDP, class)
 }
 
 /// Queue `pkt` on `target` unless its receive buffer is full or there is no
@@ -1124,6 +1133,7 @@ impl SocketFile {
                     hwtstamp_ns: None,
                     pkt_len: 0,
                     inet4_rx: None,
+                    headers: headers_of(&ipc.headers, &dest.0, &options),
                 },
                 gso,
             );
@@ -1249,6 +1259,7 @@ impl SocketFile {
                         hwtstamp_ns: None,
                         pkt_len: 0,
                         inet4_rx: None,
+                        headers: headers_of(&ipc.headers, &dest.0, &options),
                     },
                     gso,
                 );
@@ -1345,6 +1356,7 @@ impl SocketFile {
                     hwtstamp_ns: packet.hwtstamp_ns,
                     pkt_len: packet.pkt_len,
                     inet4: packet.inet4_rx,
+                    headers: packet.headers.clone(),
                 });
                 if !peek {
                     inbox.pop_front();
@@ -1467,6 +1479,7 @@ pub(super) fn deliver_icmp_error(e: &narf_net::ipv6_stack::Udp6IcmpError) {
                 [0; 4]
             },
             rx: e.rx,
+            headers: narf_net::rx_headers::current(),
         }));
     }
     sock.report_error(e.errno);
@@ -1523,6 +1536,7 @@ pub(super) fn deliver_wire(
                 // Ethernet + IPv6 + UDP headers and the payload.
                 pkt_len: (14 + 40 + 8 + payload.len()) as u32,
                 inet4_rx: None,
+                headers: narf_net::rx_headers::current(),
             },
         );
     }

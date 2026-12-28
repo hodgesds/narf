@@ -28,6 +28,7 @@ use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::pkt_ipv6::{Icmpv6Header, ICMPV6_ECHO_REPLY, ICMPV6_ECHO_REQUEST};
+use crate::rx_headers::RxHeaders;
 
 /// One inbound ICMPv6 message captured by a raw socket.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,6 +48,8 @@ pub struct Icmp6Msg {
     pub flowinfo: u32,
     pub tstamp_ns: i64,
     pub hwtstamp_ns: Option<u64>,
+    /// What else control messages show of the packet.
+    pub headers: RxHeaders,
 }
 
 /// The IPv6 header and the arrival of an ICMPv6 message.
@@ -264,6 +267,7 @@ fn deliver_as(net_ns_id: u64, rx: &Icmp6Rx, typ: u8, code: u8, body: &[u8]) {
         flowinfo: rx.flowinfo,
         tstamp_ns: rx.tstamp_ns,
         hwtstamp_ns: rx.hwtstamp_ns,
+        headers: crate::rx_headers::current(),
     };
     for arc in &socks {
         let mut g = arc.lock();

@@ -18,7 +18,7 @@ const REPLY: u8 = 129;
 const ECHO: [u8; 12] = [REQUEST, 0, 9, 9, 7, 7, 0, 5, b'd', b'a', b't', b'a'];
 
 /// Run `test` while every group may open ping sockets.
-fn with_ping(test: fn() -> Result<(), &'static str>) -> Result<(), &'static str> {
+pub(super) fn with_ping(test: fn() -> Result<(), &'static str>) -> Result<(), &'static str> {
     let before = narf_net::icmp_sock::ping_group_range(0);
     narf_net::icmp_sock::set_ping_group_range(0, (0, u32::MAX - 1));
     let result = test();
@@ -33,7 +33,7 @@ fn opened(domain: u64, kind: u64, protocol: u64) -> Result<u64, &'static str> {
     }
 }
 
-fn ping6() -> Result<u64, &'static str> {
+pub(super) fn ping6() -> Result<u64, &'static str> {
     opened(AF_INET6, SOCK_DGRAM, IPPROTO_ICMPV6)
 }
 

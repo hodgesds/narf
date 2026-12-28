@@ -173,6 +173,7 @@ impl SocketFile {
                 payload: Vec::new(),
                 data: [0; 4],
                 rx: Default::default(),
+                headers: Default::default(),
             }));
             self.dgram_readiness.notify(narf_filesystem::POLL_ERR);
             narf_net::readiness::notify(0);

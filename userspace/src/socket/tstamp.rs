@@ -400,6 +400,9 @@ impl SocketFile {
                     ifindex: skb.iif,
                     hop_limit: i32::from(ip6[7]),
                     traffic_class: (ip6[0] & 0x0f) << 4 | ip6[1] >> 4,
+                    // What is sent has no `IP6CB` flags, so its extension headers do
+                    // not show.
+                    headers: narf_net::rx_headers::RxHeaders::of(ip6, ip6.len(), 0),
                     ..Default::default()
                 };
                 let asked = super::Inet6CmsgOptions {

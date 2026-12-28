@@ -51,6 +51,7 @@ use crate::pkt_ipv6::{
 
 use crate::icmp_err::ErrorRx;
 use crate::ipv6::tx_headers::{flowinfo, TxHeaders};
+use crate::rx_headers::RxHeaders;
 
 /// Result of walking the next-header chain.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -159,6 +160,19 @@ struct FragBuf {
     mem: usize,
     /// Its key in [`Frags6::by_age`].
     age: u64,
+    /// What it says beside the datagram.
+    of_first: Unfragmented,
+}
+
+/// What a completed reassembly says beside the datagram.
+#[derive(Debug, Default)]
+pub(crate) struct Unfragmented {
+    /// The headers ahead of the Fragment header of the first fragment, and the
+    /// protocol of the first of them.
+    before: Vec<u8>,
+    protocol: u8,
+    /// `q.max_size`: the length of the longest fragment, a whole packet.
+    max_size: u32,
 }
 
 /// One network namespace's reassemblies (`net->ipv6.fqdir`).
@@ -352,12 +366,26 @@ pub(crate) struct Fragment6<'a> {
     pub(crate) csum_unnecessary: bool,
 }
 
-/// `ipv6_frag_rcv`, `ip6_frag_queue` and `ip6_frag_reasm`.
-#[inline(never)]
+/// [`reassemble_in`] of a packet whose first header is the Fragment header.
 pub(crate) fn process_fragment_in(
     now_ns: u64,
     fragment: Fragment6<'_>,
 ) -> (Option<ReassembledCsum>, Vec<ExpiredReassembly>) {
+    let (done, expired) = reassemble_in(now_ns, fragment, (NEXT_HEADER_FRAGMENT, &[]));
+    (done.map(|(datagram, _)| datagram), expired)
+}
+
+/// `ipv6_frag_rcv`, `ip6_frag_queue` and `ip6_frag_reasm`, for a fragment with the
+/// headers `before` ahead of the Fragment header, the first of which is of `protocol`.
+#[inline(never)]
+fn reassemble_in(
+    now_ns: u64,
+    fragment: Fragment6<'_>,
+    (protocol, before): (u8, &[u8]),
+) -> (
+    Option<(ReassembledCsum, Unfragmented)>,
+    Vec<ExpiredReassembly>,
+) {
     let Fragment6 {
         net_ns_id,
         header,
@@ -374,9 +402,15 @@ pub(crate) fn process_fragment_in(
     let more = (offset_word & 0x0001) != 0;
     // RFC 6946 §4: a packet that is whole despite its Fragment header is
     // taken by itself, whatever is being reassembled under the same key.
+    let max_size = (IPV6_HDR_LEN + before.len() + 8 + payload.len()) as u32;
     if offset == 0 && !more {
         let whole = (nh, payload.to_vec(), fragment.csum_unnecessary);
-        return (Some(whole), Vec::new());
+        let rest = Unfragmented {
+            before: before.to_vec(),
+            protocol,
+            max_size,
+        };
+        return (Some((whole, rest)), Vec::new());
     }
     // `fq_find`: only these addresses are the interface's own.
     let link_scoped = fragment.dst[0] == 0xff
@@ -436,7 +470,18 @@ pub(crate) fn process_fragment_in(
                     csum_none: false,
                     mem,
                     age,
+                    of_first: Unfragmented::default(),
                 });
+            }
+            if let Some(buf) = frags.queues.get_mut(&key) {
+                let first = &mut buf.of_first;
+                first.max_size = first.max_size.max(max_size);
+                if offset == 0 && first.before.is_empty() {
+                    first.before = before.to_vec();
+                    first.protocol = protocol;
+                    buf.mem += before.len();
+                    frags.mem += before.len();
+                }
             }
             queue_fragment(frags, &key, &fragment, nh, offset, end, more)
         }
@@ -457,7 +502,7 @@ fn queue_fragment(
     offset: usize,
     end: usize,
     more: bool,
-) -> Option<ReassembledCsum> {
+) -> Option<(ReassembledCsum, Unfragmented)> {
     let buf = frags.queues.get_mut(key)?;
     // A last fragment that disagrees with an earlier one about where the
     // datagram ends or ends before data already here, a piece reaching past
@@ -509,7 +554,7 @@ fn queue_fragment(
     for run in buf.runs.values() {
         assembled.extend_from_slice(run);
     }
-    Some((buf.nh, assembled, !buf.csum_none))
+    Some(((buf.nh, assembled, !buf.csum_none), buf.of_first))
 }
 
 /// `ip6_frag_expire`: abandon every reassembly that has not completed within
@@ -2783,7 +2828,8 @@ fn rx_frame_l2_at_csum(
     };
     // The chains see fragments, unless connections are tracked: then they see
     // the datagram once it is whole (`ipv6_defrag`).
-    let defrag = nh == NEXT_HEADER_FRAGMENT && crate::netfilter::filter::tracks_ipv6(hooks_ns);
+    let fragment_at = crate::rx_headers::fragment_header_at(nh, payload);
+    let defrag = fragment_at.is_some() && crate::netfilter::filter::tracks_ipv6(hooks_ns);
     if !defrag
         && !passes_in(
             &frame_after_eth[..IPV6_HDR_LEN + payload.len()],
@@ -2792,13 +2838,14 @@ fn rx_frame_l2_at_csum(
     {
         return false;
     }
-    // Handle a single Fragment header up front (RFC 8200 §4.5).
-    if nh == NEXT_HEADER_FRAGMENT {
-        if payload.len() < 8 {
+    // Handle a single Fragment header up front (RFC 8200 §4.5), behind the
+    // headers that every fragment has.
+    if let Some(at) = fragment_at {
+        if payload.len() < at + 8 {
             return false;
         }
         let ifindex = crate::iface::ifindex_of_in(net_ns_id, iface).unwrap_or(0);
-        let (assembled, expired) = process_fragment_in(
+        let (done, expired) = reassemble_in(
             now_ns,
             Fragment6 {
                 net_ns_id,
@@ -2806,8 +2853,8 @@ fn rx_frame_l2_at_csum(
                 ifindex,
                 src: ip.src_ip,
                 dst: ip.dst_ip,
-                header: &payload[..8],
-                payload: &payload[8..],
+                header: &payload[at..at + 8],
+                payload: &payload[at + 8..],
                 // A frame received as link-layer multicast or broadcast is
                 // owed no error (§2.4(e.4)/(e.5)).
                 invoking: if l2_dst == L2Dst::Multicast {
@@ -2817,7 +2864,9 @@ fn rx_frame_l2_at_csum(
                 },
                 csum_unnecessary,
             },
+            (nh, &payload[..at]),
         );
+        let (assembled, rest) = done.unzip();
         send_reassembly_timeouts(&expired);
         let (next_nh, body, reasm_csum_unnecessary) = match assembled {
             Some(t) => t,
@@ -2827,13 +2876,27 @@ fn rx_frame_l2_at_csum(
         // handlers: the decoded header with the reassembled length
         // and next-header, plus the reassembled body.
         let mut hdr = ip;
-        hdr.payload_length = body.len() as u16;
-        hdr.next_header = next_nh;
+        let Unfragmented {
+            before,
+            protocol,
+            max_size,
+        } = rest.unwrap_or_default();
+        hdr.next_header = if before.is_empty() { next_nh } else { protocol };
+        let mut body_of_packet = crate::rx_headers::followed_by(before, next_nh);
+        body_of_packet.extend_from_slice(&body);
+        let Ok(payload_length) = u16::try_from(body_of_packet.len()) else {
+            return false;
+        };
+        hdr.payload_length = payload_length;
         let mut invoking = hdr.encode().to_vec();
-        invoking.extend_from_slice(&body);
+        invoking.extend_from_slice(&body_of_packet);
         if defrag && !passes_in(&invoking, reasm_csum_unnecessary) {
             return false;
         }
+        // What was cut may begin with destination options.
+        let Some(l4) = skip_extension_headers(hdr.next_header, &body_of_packet) else {
+            return false;
+        };
         return dispatch_l4(
             net_ns_id,
             iface,
@@ -2843,13 +2906,14 @@ fn rx_frame_l2_at_csum(
                 ttl: ip.hop_limit,
                 tos: ip.traffic_class,
             },
-            next_nh,
-            &body,
+            l4.proto,
+            &body_of_packet[l4.offset..],
             Icmp6ErrorCtx {
                 invoking: &invoking,
                 l2_dst,
                 csum_unnecessary: reasm_csum_unnecessary,
                 fragmented: true,
+                frag_max: max_size,
             },
         );
     }
@@ -2874,6 +2938,7 @@ fn rx_frame_l2_at_csum(
             l2_dst,
             csum_unnecessary,
             fragmented: l4.fragmented,
+            frag_max: 0,
         },
     )
 }
@@ -2892,6 +2957,8 @@ struct Icmp6ErrorCtx<'a> {
     csum_unnecessary: bool,
     /// The packet had a Fragment header (`IP6SKB_FRAGMENTED`).
     fragmented: bool,
+    /// `IP6CB(skb)->frag_max_size`, 0 for a packet without one.
+    frag_max: u32,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2906,6 +2973,11 @@ fn dispatch_l4(
     err_ctx: Icmp6ErrorCtx<'_>,
 ) -> bool {
     let csum_unnecessary = err_ctx.csum_unnecessary;
+    let _headers = (proto != NEXT_HEADER_TCP).then(|| {
+        let transport = err_ctx.invoking.len().saturating_sub(l4.len());
+        let headers = RxHeaders::of(err_ctx.invoking, transport, err_ctx.frag_max);
+        crate::rx_headers::RxHeadersScope::enter(headers)
+    });
     // IPsec: ESP / AH / ESP-in-UDP, and the inbound policy check.
     if crate::xfrm::active() {
         let packet = err_ctx.invoking;

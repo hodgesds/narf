@@ -213,9 +213,7 @@ impl SocketFile {
                 if short {
                     return Some(EINVAL_R);
                 }
-                // LINUX-GAP: do_ipv6_setsockopt rxopt bits — stored and
-                // reported; only IPV6_PKTINFO / IPV6_HOPLIMIT / IPV6_TCLASS
-                // cmsgs are generated on receive.
+                // `np->rxopt`: `push_ip6_cmsgs` makes the messages of a receive.
                 match name {
                     super::IPV6_RECVPKTINFO => o.ipv6_recvpktinfo = on,
                     super::IPV6_RECVHOPLIMIT => o.ipv6_recvhoplimit = on,

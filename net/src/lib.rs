@@ -213,6 +213,7 @@ pub mod rps;
 pub mod rss;
 pub mod rtnl;
 pub mod rx_core;
+pub mod rx_headers;
 pub mod rx_mode;
 pub mod sock_tstamp;
 // The scaling harness reads the slab counters, so it follows the feature

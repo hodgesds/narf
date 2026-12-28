@@ -205,6 +205,7 @@ impl SocketFile {
             hwtstamp_ns: msg.hwtstamp_ns,
             pkt_len: 0,
             inet4: None,
+            headers: msg.headers.clone(),
         });
         received(
             &msg.body,

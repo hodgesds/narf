@@ -17,6 +17,7 @@ use super::tx_headers::TxHeaders;
 use crate::icmp_sock::{EchoReply, ReplyIp};
 use crate::ipv6_stack::{icmp6_checksum, passes_loopback, Icmp6SendError};
 use crate::pkt_ipv6::{ICMPV6_ECHO_REPLY, ICMPV6_ECHO_REQUEST, NEXT_HEADER_ICMPV6};
+use crate::rx_headers::{RxHeaders, RxHeadersScope};
 
 /// `ICMPV6_EXT_ECHO_REQUEST`, `ICMPV6_EXT_ECHO_REPLY` (RFC 8335).
 const EXT_ECHO_REQUEST: u8 = 160;
@@ -42,6 +43,7 @@ pub(super) fn received(net_ns_id: u64, rx: &Icmp6Rx, message: &[u8]) {
         sock.queue(EchoReply {
             message: message.to_vec(),
             ip: ReplyIp::V6(*rx),
+            headers: crate::rx_headers::current(),
         });
     }
 }
@@ -90,7 +92,12 @@ fn deliver(
             None => return Err(Icmp6SendError::NotPermitted),
         }
     }
-    icmp6_sock::deliver(net_ns_id, rx, &message);
+    {
+        let class = (rx.flowinfo >> 20) as u8;
+        let headers = RxHeaders::of_sent(headers, &rx.dst, NEXT_HEADER_ICMPV6, class);
+        let _headers = RxHeadersScope::enter(headers);
+        icmp6_sock::deliver(net_ns_id, rx, &message);
+    }
     if message.len() >= ECHO_HDR_LEN && message[0] == ICMPV6_ECHO_REQUEST {
         answer(net_ns_id, device, rx, message);
     }

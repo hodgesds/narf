@@ -2842,7 +2842,7 @@ Option<Reassembled { packet, csum_unnecessary }>` carries each fragment's
 checksum state: as in `inet_frag_reasm_finish`, the datagram keeps
 `CHECKSUM_UNNECESSARY` only when every queued fragment had it, else its
 transport checksum is verified in software over the whole payload. IPv6
-reassembly (`ipv6_stack::process_fragment_in`) follows the same rule. Its
+reassembly (`ipv6_stack::reassemble_in`) follows the same rule. Its
 queues are keyed by (namespace, saddr, daddr, id), and by the arrival
 interface for a link-local or multicast destination. Overlapping fragments
 discard the datagram (RFC 5722); a packet that is whole despite its Fragment
@@ -5401,6 +5401,17 @@ References (public-only, all IETF documents):
   count for the MTU. With a routing header the packet is routed to the node that it
   names (`fl6_update_dst`), and the checksum is for the final destination.
   Netfilter sees the packet with its headers, before it is cut.
+- `rx_headers::RxHeaders` is what a received packet has beside its addresses, traffic
+  class and hop limit: the flow label, the extension headers and the size of the longest
+  fragment. While the protocol handlers run for a packet, `rx_headers::current` gives
+  them (`RxHeadersScope`); UDP, raw and ping sockets keep them with a message, and
+  `recvmsg` shows them as `IPV6_FLOWINFO`, `IPV6_HOPOPTS`, `IPV6_DSTOPTS`, `IPV6_RTHDR`
+  and `IPV6_RECVFRAGSIZE`, or as the `IPV6_2292*` messages, to a socket that asked for
+  them (`ip6_datagram_recv_specific_ctl`). What stays within the host has those that its
+  sender gave.
+- A Fragment header may be behind hop-by-hop options, destination options and a routing
+  header. The whole packet has those of the first fragment (`ip6_frag_reasm`), and what
+  was cut may begin with destination options.
 - `ip_options::IpOptions` is `struct ip_options` for IPv4: `compile` checks what a
   socket gave, and the frame builders of UDP, ping and raw sockets put it behind the
   header with the address of this host, the time and the last destination in their

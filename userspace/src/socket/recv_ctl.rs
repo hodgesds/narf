@@ -33,15 +33,20 @@ pub(crate) fn push_ip6_cmsgs(
     rx: &Inet6RecvAncillary,
     asked: Inet6CmsgOptions,
 ) {
+    const IPV6_2292PKTINFO: i32 = 2;
+    const IPV6_2292HOPLIMIT: i32 = 8;
     const IPV6_PKTINFO: i32 = 50;
     const IPV6_HOPLIMIT: i32 = 52;
     const IPV6_TCLASS: i32 = 67;
     const IPV6_ORIGDSTADDR: i32 = 74;
+    const IPV6_RECVFRAGSIZE: i32 = 77;
+    let pktinfo = || {
+        let mut payload = rx.destination.to_vec();
+        payload.extend_from_slice(&rx.ifindex.to_ne_bytes());
+        payload
+    };
     if asked.pktinfo {
-        let mut payload = [0u8; 20];
-        payload[..16].copy_from_slice(&rx.destination);
-        payload[16..20].copy_from_slice(&rx.ifindex.to_ne_bytes());
-        records.push((SOL_IPV6, IPV6_PKTINFO, payload.to_vec()));
+        records.push((SOL_IPV6, IPV6_PKTINFO, pktinfo()));
     }
     if rx.inet4.is_some() {
         return;
@@ -53,6 +58,15 @@ pub(crate) fn push_ip6_cmsgs(
         let class = i32::from(rx.traffic_class);
         records.push((SOL_IPV6, IPV6_TCLASS, class.to_ne_bytes().to_vec()));
     }
+    rx.headers.push_cmsgs(records, &asked.headers);
+    if asked.old_pktinfo {
+        records.push((SOL_IPV6, IPV6_2292PKTINFO, pktinfo()));
+    }
+    if asked.old_hoplimit {
+        let limit = rx.hop_limit.to_ne_bytes().to_vec();
+        records.push((SOL_IPV6, IPV6_2292HOPLIMIT, limit));
+    }
+    rx.headers.push_old_cmsgs(records, &asked.headers);
     if asked.origdstaddr {
         let scope_id = match on_one_device(&rx.destination) {
             true => rx.ifindex,
@@ -65,6 +79,10 @@ pub(crate) fn push_ip6_cmsgs(
         sin6[24..].copy_from_slice(&scope_id.to_ne_bytes());
         records.push((SOL_IPV6, IPV6_ORIGDSTADDR, sin6));
     }
+    if asked.fragsize && rx.headers.frag_max != 0 {
+        let size = (rx.headers.frag_max as i32).to_ne_bytes().to_vec();
+        records.push((SOL_IPV6, IPV6_RECVFRAGSIZE, size));
+    }
 }
 
 /// The port that `IP_ORIGDSTADDR` and `IPV6_ORIGDSTADDR` say of an ICMP error. They read
@@ -73,6 +91,21 @@ pub(crate) fn push_ip6_cmsgs(
 fn port_of(payload: &[u8]) -> Option<u16> {
     let port = payload.get(2..4)?;
     Some(u16::from_be_bytes([port[0], port[1]]))
+}
+
+impl SockOptExt {
+    /// The extension headers and the flow label that `np->rxopt` asks for.
+    pub(super) fn asked_headers(&self) -> narf_net::rx_headers::Asked {
+        narf_net::rx_headers::Asked {
+            flowinfo: self.ipv6_flowinfo,
+            hop: self.ipv6_recvhopopts,
+            destination: self.ipv6_recvdstopts,
+            routing: self.ipv6_recvrthdr,
+            old_hop: self.ipv6_2292hopopts,
+            old_destination: self.ipv6_2292dstopts,
+            old_routing: self.ipv6_2292rthdr,
+        }
+    }
 }
 
 impl SocketFile {
@@ -140,6 +173,7 @@ impl SocketFile {
                         ifindex: error.rx.ifindex,
                         hop_limit: i32::from(error.rx.ttl),
                         traffic_class: error.rx.tos,
+                        headers: error.headers.clone(),
                         ..Default::default()
                     };
                     push_ip6_cmsgs(&mut records, &rx, asked);
