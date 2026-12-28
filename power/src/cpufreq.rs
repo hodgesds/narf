@@ -131,6 +131,10 @@ use narf_arch::x86_64::msr::{rdmsr_or_gp, wrmsr_or_gp, wrmsr_safe_on_cpu};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::cppc::epp as cppc_epp;
+pub use crate::cpufreq_common::{
+    cooling_level_limit_permille, policy_from_linux_name, policy_linux_name, CpuFreqError, Policy,
+};
+use crate::cpufreq_common::{store_hint, stored_hint};
 use crate::hwp::HwpCapabilities;
 use crate::pstate::{MSR_IA32_HWP_CAPABILITIES, MSR_IA32_HWP_REQUEST, MSR_IA32_PM_ENABLE};
 
@@ -147,73 +151,6 @@ pub enum Backend {
     AcpiPss,
     /// No backend resolved. The governor is a no-op.
     None,
-}
-
-/// Linux-compatible policy modes layered over HWP/CPPC.
-///
-/// amd-pstate in active mode has Linux's two `setpolicy` policies only,
-/// `Performance` and `Powersave` (`CPUFREQ_POLICY_PERFORMANCE` /
-/// `CPUFREQ_POLICY_POWERSAVE`); the other two are refused there.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub enum Policy {
-    /// Request highest performance with a nominal floor.
-    #[default]
-    Performance,
-    /// Scale across the full hardware range, autonomously on Intel HWP.
-    Balanced,
-    /// amd-pstate: the full range, boost included, under the policy's EPP.
-    /// HWP and `_PSS`: only up to nominal performance, with an
-    /// energy-biased EPP.
-    Powersave,
-    /// Follow the userspace frequency request, with an autonomous default.
-    Userspace,
-    /// Linux generic `ondemand` governor (dbs): jump to max above
-    /// the up-threshold, else scale proportionally. Only where the
-    /// OS picks the target (`acpi-cpufreq`/`_PSS`): the autonomous
-    /// HWP/CPPC drivers do not offer it in Linux either
-    /// (intel_pstate/amd-pstate active expose performance/powersave
-    /// setpolicy only), so selecting it there is `InvalidPolicy`.
-    Ondemand,
-    /// Linux generic `conservative` governor (dbs): step toward
-    /// the load by `freq_step` instead of jumping. Same backend
-    /// restriction as [`Policy::Ondemand`].
-    Conservative,
-}
-
-/// Errors from the governor entry points. Mirrors the pattern in
-/// `pstate.rs::InitOutcome`: distinguish "we didn't try" from "we
-/// tried and the MSR `#GP`'d / the table was missing" so callers
-/// can surface the difference in a diagnostic line.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum CpuFreqError {
-    /// `enable()` ran but no platform offered a usable backend.
-    NoBackend,
-    /// HWP / CPPC capabilities MSR read `#GP`'d (BIOS lock).
-    CapabilitiesGp,
-    /// Enabling HWP / CPPC on the owning CPU `#GP`'d.
-    EnableGp,
-    /// Programming the request MSR `#GP`'d.
-    RequestGp,
-    /// `_PSS` table is missing or malformed.
-    PssMissing,
-    /// Governor isn't currently enabled; call [`enable()`] first.
-    NotEnabled,
-    /// Requested CPU id is out of range for the online topology.
-    NoSuchCpu,
-    /// Firmware returned a zero or inverted performance range.
-    InvalidCapabilities,
-    /// Requested policy window is inverted after clamping
-    /// (`min > max`).
-    InvalidWindow,
-    /// The driver has no such policy (`-EINVAL`): anything but
-    /// performance and powersave on amd-pstate in active mode.
-    InvalidPolicy,
-    /// The change is refused in the policy's current state (`-EBUSY`):
-    /// an EPP write under amd-pstate's performance policy.
-    Busy,
-    /// The policy cannot do this (`-EOPNOTSUPP`): boost without boost
-    /// support.
-    Unsupported,
 }
 
 /// Per-CPU performance snapshot exposed by [`current_perf()`].
@@ -370,20 +307,6 @@ static UTIL_BASELINE_TOTAL: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }
 /// Graded utilisation from the last sample per CPU, permille.
 /// Returned unchanged when a sample's window is empty.
 static LAST_UTIL: [AtomicU16; MAX_CPUS] = [const { AtomicU16::new(0) }; MAX_CPUS];
-
-/// A scheduler policy's pending frequency hint per CPU (see
-/// [`narf_scheduler::FreqHint`]), as a utilisation permille:
-/// `u16::MAX` = none. Set by [`note_freq_hint`], consumed by the
-/// governor worker (worker backends) or the hint applier (amd-pstate).
-/// Lock-free atomics so the hint hook can store them from any context
-/// without taking a lock.
-static HINT_UTIL: [AtomicU16; MAX_CPUS] = [const { AtomicU16::new(u16::MAX) }; MAX_CPUS];
-
-/// A scheduler policy's pending frequency hint per CPU, as an
-/// explicit kHz target: `0` = none. Set by [`note_freq_hint`]; when
-/// both this and [`HINT_UTIL`] hold a value the kHz target wins.
-/// Cleared together with [`HINT_UTIL`] by `FreqHint::Clear`.
-static HINT_KHZ: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
 /// Per-CPU hint-pending flag for the amd-pstate hint applier: set by
 /// [`note_freq_hint`], consumed by [`hint_applier`]. Mirrors
@@ -752,18 +675,6 @@ pub fn current_perf(cpu: u32) -> Option<PerfState> {
 /// [`processor_passive_cooling`].
 static THERMAL_LIMIT_PERMILLE: AtomicU16 = AtomicU16::new(1000);
 
-/// Map a thermal-registry cooling level (0 = no cooling demanded,
-/// 255 = maximum cooling) onto the fraction of the performance
-/// window that remains available, in permille. The endpoints are
-/// exact: level 0 → 1000 (no restriction), level 255 → 0 (window
-/// floor only). The shape between them is linear — ACPI 6.5 §11.3
-/// defines *that* passive cooling reduces performance past `_PSV`
-/// and leaves the reduction curve to OS policy.
-pub const fn cooling_level_limit_permille(level: u8) -> u16 {
-    // u32 arithmetic: 255 · 1000 overflows u16.
-    1000 - ((level as u32 * 1000) / 255) as u16
-}
-
 /// Set the thermal ceiling directly, in permille (clamped to 1000).
 /// [`processor_passive_cooling`] is the production writer; the surface is
 /// public so composition code and tests drive the same store.
@@ -1024,36 +935,6 @@ pub fn set_epp_current(epp: u8) -> Result<(), CpuFreqError> {
 // worker's next tick applies the change. A store that lands the
 // mutation returns `Ok` even when the immediate tick errors (e.g. a
 // `#GP` on the request MSR) — the worker retries on its next tick.
-
-/// Linux name for a policy: `performance`, `schedutil` (Balanced),
-/// `powersave`, `userspace`, `ondemand`, `conservative`. Only Linux
-/// names are accepted on
-/// store; there is no `balanced` alias. Which of them a backend
-/// has is [`available_governors`].
-pub fn policy_linux_name(policy: Policy) -> &'static str {
-    match policy {
-        Policy::Performance => "performance",
-        Policy::Balanced => "schedutil",
-        Policy::Powersave => "powersave",
-        Policy::Userspace => "userspace",
-        Policy::Ondemand => "ondemand",
-        Policy::Conservative => "conservative",
-    }
-}
-
-/// Parse a Linux governor name. `None` for anything else
-/// (including the NARF-internal `balanced`).
-pub fn policy_from_linux_name(name: &str) -> Option<Policy> {
-    match name {
-        "performance" => Some(Policy::Performance),
-        "schedutil" => Some(Policy::Balanced),
-        "powersave" => Some(Policy::Powersave),
-        "userspace" => Some(Policy::Userspace),
-        "ondemand" => Some(Policy::Ondemand),
-        "conservative" => Some(Policy::Conservative),
-        _ => None,
-    }
-}
 
 /// Linux EPP profile name for an anchor byte. `None` for a raw
 /// byte that is not one of the four anchors (reachable via the
@@ -2165,22 +2046,6 @@ fn take_hint_event(cpu: usize) -> bool {
         .unwrap_or(false)
 }
 
-/// A scheduler policy's pending frequency hint for `cpu`, if one
-/// is stored. A kHz target wins over a utilisation hint; neither
-/// stored means no hint (governor/policy control).
-fn stored_hint(cpu: usize) -> Option<narf_scheduler::FreqHint> {
-    use narf_scheduler::FreqHint;
-    let khz = HINT_KHZ.get(cpu)?.load(Ordering::Acquire);
-    if khz != 0 {
-        return Some(FreqHint::TargetKhz(khz));
-    }
-    let util = HINT_UTIL.get(cpu)?.load(Ordering::Acquire);
-    if util != u16::MAX {
-        return Some(FreqHint::Util(util));
-    }
-    None
-}
-
 /// Scheduler frequency-hint hook (installed by [`start_workers`]
 /// via `narf_scheduler::set_freq_hint_hook`).
 ///
@@ -2192,7 +2057,6 @@ fn stored_hint(cpu: usize) -> Option<narf_scheduler::FreqHint> {
 /// governor worker on the worker backends ([`tick_cpu`]), the hint
 /// applier on amd-pstate ([`hint_applier`]).
 pub fn note_freq_hint(cpu: narf_scheduler::affinity::CpuId, hint: narf_scheduler::FreqHint) {
-    use narf_scheduler::FreqHint;
     if ENABLED.load(Ordering::Acquire) == 0 {
         return;
     }
@@ -2200,32 +2064,7 @@ pub fn note_freq_hint(cpu: narf_scheduler::affinity::CpuId, hint: narf_scheduler
     if cpu >= MAX_CPUS {
         return;
     }
-    match hint {
-        FreqHint::Util(u) => {
-            if let Some(slot) = HINT_UTIL.get(cpu) {
-                slot.store(u.min(1000), Ordering::Release);
-            }
-            if let Some(slot) = HINT_KHZ.get(cpu) {
-                slot.store(0, Ordering::Release);
-            }
-        }
-        FreqHint::TargetKhz(khz) => {
-            if let Some(slot) = HINT_KHZ.get(cpu) {
-                slot.store(khz, Ordering::Release);
-            }
-            if let Some(slot) = HINT_UTIL.get(cpu) {
-                slot.store(u16::MAX, Ordering::Release);
-            }
-        }
-        FreqHint::Clear => {
-            if let Some(slot) = HINT_UTIL.get(cpu) {
-                slot.store(u16::MAX, Ordering::Release);
-            }
-            if let Some(slot) = HINT_KHZ.get(cpu) {
-                slot.store(0, Ordering::Release);
-            }
-        }
-    }
+    store_hint(cpu, hint);
     if backend() == Backend::AmdCppc {
         // amd-pstate has no governor worker: flag the hint applier
         // and wake it. The applier runs in task context, where the
@@ -2710,11 +2549,8 @@ pub fn __reset_for_test() {
     for util in LAST_UTIL.iter() {
         util.store(0, Ordering::Release);
     }
-    for util in HINT_UTIL.iter() {
-        util.store(u16::MAX, Ordering::Release);
-    }
-    for khz in HINT_KHZ.iter() {
-        khz.store(0, Ordering::Release);
+    for cpu in 0..MAX_CPUS {
+        store_hint(cpu, narf_scheduler::FreqHint::Clear);
     }
     for flag in HINT_PENDING.iter() {
         flag.store(false, Ordering::Release);

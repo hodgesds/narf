@@ -14,14 +14,28 @@
 - Device-specific logic — handled by drivers consuming SCMI capabilities.
 
 The wire implementation lives with the firmware codecs
-(`firmware/src/scmi*.rs`: framing, base/clock/voltage client,
-provider-registration decisions) and the mailbox transport
+(`firmware/src/scmi*.rs`: framing, base/clock/voltage/performance
+client, provider-registration decisions) and the transport
 execution, DT discovery, and clock/regulator framework
 providers in `drivers/platform/src/scmi.rs` (#1051). Mailbox
 controllers register their doorbell by DT phandle; an SCMI
 node whose controller has not registered defers its probe.
 Provider registration is gated on base-protocol discovery:
 protocols the firmware does not list never register.
+
+A message lies in shared memory. What tells the firmware of it:
+
+| Compatible | Doorbell |
+|------------|----------|
+| `arm,scmi` with `arm,mhu`, `arm,mhu-doorbell` (`arm_mhu.rs`) | a bit of Arm's MHU |
+| `arm,scmi` with `arm,mhuv2-tx`, `arm,mhuv2-rx` (`arm_mhuv2.rs`) | a bit of a doorbell window of the MHUv2 |
+| `arm,scmi-smc`, `arm,scmi-smc-param`, `qcom,scmi-smc` (`scmi_smc.rs`) | an SMC or HVC, which needs SMCCC 1.1 |
+
+The performance protocol sets the frequencies of the CPUs
+(`scmi_cpufreq.rs`, `power/` §3.2), by messages or through fast
+channels (`scmi_perf_ops.rs`). A second mailbox and shared memory
+carry what the firmware says by itself, of which the limits of a
+performance domain are used (`scmi_notify.rs`).
 
 ## 2. Assumptions
 - A transport mechanism (SMC, Mailbox, or Shared Memory) is available.

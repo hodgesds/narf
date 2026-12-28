@@ -89,3 +89,11 @@ pub(super) fn create_domain(domain: &Domain) {
         }
     }
 }
+
+/// The directory of the domain that was registered for `cpu` goes, after a test.
+#[cfg(feature = "wake-test")]
+pub(super) fn remove_domain(cpu: u32) {
+    if let Some(root) = DebugDir::root().child("energy_model") {
+        root.remove(&format!("cpu{cpu}"));
+    }
+}

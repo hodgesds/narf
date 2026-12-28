@@ -17,19 +17,19 @@
 //! (`opp-microwatt`), or comes from the voltage and the CPU's
 //! `dynamic-power-coefficient` (Linux `dev_pm_opp_of_register_em`).
 //!
-//! In Linux a cpufreq driver asks for this when it sets up a policy. NARF has
-//! no cpufreq driver for a devicetree machine, so [`register_devicetree`] does
-//! what `cpufreq-dt` does as far as the model needs it: which CPUs share a
-//! table, and the table.
+//! The cpufreq driver of the CPUs asks for this when it sets up a policy
+//! (`drivers/platform/src/cpufreq_dt.rs`). [`devicetree_groups`] tells which CPUs
+//! share a table, and the table.
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_bus::of_cpu;
 use narf_bus::opp::{Opp, OppTable};
 use narf_lib::cpumask::CpuMask;
 
-use super::{ActivePower, EmError, Source};
+use super::{ActivePower, EmError, SetInefficient, Source};
 
 /// `dev_pm_opp_get_power`: of all regulators, in microwatts.
 fn opp_power(opp: &Opp) -> u64 {
@@ -63,12 +63,14 @@ pub fn calc_power(table: &OppTable, coefficient: u32, khz: u64) -> Option<Active
 }
 
 /// `dev_pm_opp_of_register_em`: `cpus`, `cpu` among them, run at the points of
-/// `table`. `coefficient` is their `dynamic-power-coefficient`.
+/// `table`. `coefficient` is their `dynamic-power-coefficient`, `skip` how to tell
+/// their cpufreq driver of a point that a faster one beats.
 pub fn register(
     cpu: u32,
     cpus: &CpuMask,
     table: &OppTable,
     coefficient: Option<u32>,
+    skip: Option<SetInefficient>,
 ) -> Result<(), EmError> {
     // `_of_has_opp_microwatt_property`.
     let first = table.find_freq_ceil(0).map_err(|_| EmError::Invalid)?;
@@ -86,7 +88,7 @@ pub fn register(
         active_power,
         get_cost: None,
         microwatts: true,
-        set_inefficient: None,
+        set_inefficient: skip,
     };
     super::register_perf_domain(cpu, cpus, &source)
 }
@@ -120,12 +122,27 @@ fn cpu_nodes(blob: &[u8], logical: &dyn Fn(u32) -> Option<u32>) -> Vec<CpuNode> 
     nodes
 }
 
-/// `dt_cpufreq_early_init` and `cpufreq_register_em_with_opp` for every CPU of
-/// the devicetree `blob`.
-pub fn register_devicetree(blob: &[u8], logical: &dyn Fn(u32) -> Option<u32>) {
+/// CPUs whose frequency changes together, as the devicetree describes them
+/// (`struct private_data` of cpufreq-dt).
+#[derive(Debug)]
+pub struct CpuGroup {
+    /// The first of them, whose node [`Self::path`] is.
+    pub cpu: u32,
+    pub path: String,
+    pub cpus: CpuMask,
+    pub table: Arc<OppTable>,
+    /// `dynamic-power-coefficient`.
+    pub coefficient: Option<u32>,
+}
+
+/// `dt_cpufreq_early_init` for every CPU of the devicetree `blob`: the groups with a
+/// table of operating points. `logical` gives the number of a CPU by its packed
+/// MPIDR affinity.
+pub fn devicetree_groups(blob: &[u8], logical: &dyn Fn(u32) -> Option<u32>) -> Vec<CpuGroup> {
     let nodes = cpu_nodes(blob, logical);
     let all: CpuMask = nodes.iter().map(|node| node.cpu as usize).collect();
     let mut done = CpuMask::new();
+    let mut groups = Vec::new();
     for node in &nodes {
         if done.contains(node.cpu as usize) {
             continue;
@@ -145,7 +162,13 @@ pub fn register_devicetree(blob: &[u8], logical: &dyn Fn(u32) -> Option<u32>) {
             None => all,
         };
         done |= cpus;
-        // Whether there is a model is up to the devicetree.
-        let _ = register(node.cpu, &cpus, &table, node.coefficient);
+        groups.push(CpuGroup {
+            cpu: node.cpu,
+            path: node.path.clone(),
+            cpus,
+            table,
+            coefficient: node.coefficient,
+        });
     }
+    groups
 }

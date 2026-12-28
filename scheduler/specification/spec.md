@@ -1358,7 +1358,7 @@ pub fn cpu_capacity(cpu: u32) -> u32;
 
 The callers are the devicetree's `capacity-dmips-mhz` on aarch64
 (`filesystem/src/sysfs/arch_topology.rs`), the `_CPC` of an aarch64 machine with
-ACPI (`power/src/energy_model/cppc.rs`) and Intel's HWP on hybrid parts without
+ACPI (`power/src/cppc_cpufreq.rs`) and Intel's HWP on hybrid parts without
 SMT (`power/src/hybrid_capacity.rs`). `SchedTopology::asym_capacity()`
 (Linux `sched_asym_cpucap_active`) is true once two CPUs differ. A machine of
 equal CPUs pays for one relaxed load of it at each decision and each time a CPU
@@ -1371,7 +1371,7 @@ CPU runs slower by its capacity, so that the same work is the same size on every
 CPU. What a CPU has left (`capacity_of`) is its capacity less the PELT averages
 of its realtime and deadline tasks, and of interrupt and stolen time
 (`scale_rt_capacity`), and less what a frequency limit takes (`set_cpu_limit`,
-Linux `cpufreq_update_pressure`; the HWP driver reports it). A task fits when a
+Linux `cpufreq_update_pressure`; the HWP driver and the policies of `narf_power::cpufreq_policy` report it). A task fits when a
 fifth of that stays free (`fits_capacity`), or by its utilisation clamps
 (`util_fits_cpu`, below). No PMU counter is used.
 A realtime task needs a CPU as big as its effective minimum clamp
@@ -1448,6 +1448,30 @@ CPUs that all miss the minimum the wake takes the one that comes closest
 `perf_request` holds what the governor asks for between the clamps of the CPU,
 above what interrupts and deadline tasks need (`sugov_effective_cpu_perf`). When
 a clamp of a CPU changes, its next tick calls the change hook.
+
+**What a cpufreq governor gets (`scheduler/src/cpufreq.rs`).** For `schedutil` of
+`narf_power::cpufreq_policy`, which chooses the frequency of CPUs that do not do it
+by themselves.
+
+```rust
+/// Linux `cpufreq_update_util`: called for a CPU whose utilisation may have changed.
+pub fn set_update_hook(f: Option<fn(CpuId)>);
+pub struct CpuNeed { pub perf: u64, pub min: u64 }
+/// Linux `sugov_get_util`. `target`: what the policy asks for in place of the load.
+pub fn cpu_need(cpu: usize, target: Option<u64>, boost: u64) -> CpuNeed;
+/// Linux `cpu_bw_dl`.
+pub fn deadline_bandwidth(cpu: usize) -> u64;
+```
+
+The hook is called in the tick of a CPU, as a task is put into its queue, and as
+another task comes to run on it. It runs in any context, also under locks of the
+scheduler, so it may not wake a task, allocate, or take a lock under which one of
+those happens. What a CPU needs is the load of its fair tasks with an estimate for
+those that slept (`util_est`), or how long tasks waited if that is more, then what
+its realtime and deadline tasks and interrupts take, held between the clamps of its
+tasks and with a quarter in reserve. While the hook is set the queues also keep the
+runnable time and the interrupt time, which they otherwise do only on CPUs of
+unequal capacity. Without one each of these places pays for one relaxed load.
 
 **Energy aware scheduling (`scheduler/src/energy.rs`).** Linux
 `find_energy_efficient_cpu` and what belongs to it, as of v7.4. A performance
@@ -1583,9 +1607,10 @@ pub fn set_freq_hint_hook(f: fn(CpuId, FreqHint));
 The hint is advisory to the governor, not a hardware program: the
 cpufreq side translates it per backend — the governor worker
 replaces its sampled utilisation under the schedutil-shaped
-policies on HWP / `_PSS`, and amd-pstate's setpolicy driver (which
-has no governor to steer) turns it into a minimum-frequency
-request — and the thermal ceiling still binds. A hint is sticky
+policies on HWP / `_PSS`, `schedutil` of `cpufreq_policy` takes it
+in place of the load of the fair tasks, and amd-pstate's setpolicy
+driver (which has no governor to steer) turns it into a
+minimum-frequency request — and the thermal ceiling still binds. A hint is sticky
 until replaced or cleared. The transport follows the CPU-state
 edge hook's shape (a static hook, no `power` dependency in the
 scheduler crate), and the hook itself only stores atomics and wakes

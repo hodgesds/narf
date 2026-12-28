@@ -593,6 +593,8 @@ pub fn capture() {
 // `devfreq`).
 // DELTA (2026-12-28, CPU hotplug): Late gains `cpu-hotplug-sysfs` (after
 // `cpufreq-init`).
+// DELTA (2026-12-28, Intel thermal events): Late gains `thermal-throttle` (before
+// `cpufreq-init`).
 //
 // The recording is reality, not an ideal: `itco_wdt`,
 // `usb-r8152`, `usb-ax88179`, `usb-lan95xx` and `usb-asix` each register twice at
@@ -1008,6 +1010,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "pcie-aspm-param",
         "powercap-intel-rapl",
         "cpu-frequency-telemetry",
+        "thermal-throttle",
         "cpufreq-init",
         "cpu-hotplug-sysfs",
         "freq-invariance",
@@ -1041,7 +1044,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "virtio-gpu-splash",
         "mt76-firmware",
         "amdgpu-discrete-firmware",
-    ], // late: 110
+    ], // late: 111
 ];
 
 /// The recorded baseline for the running arch, if one has been

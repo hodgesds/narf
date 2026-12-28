@@ -325,8 +325,8 @@ struct QueueLoad {
     load_sum: u64,
     /// The CPU that the others used.
     other_sum: u64,
-    /// For how long fair tasks were runnable, added up over the tasks. Kept on
-    /// CPUs of unequal capacity only, where [`crate::energy`] reads it.
+    /// For how long fair tasks were runnable, added up over the tasks. Kept only
+    /// while [`kept_in_detail`].
     runnable_sum: Option<u64>,
     position: Position,
 }
@@ -506,6 +506,15 @@ fn lag(cycles: u64, scale: u32) -> u64 {
     }
 }
 
+/// Whether the queues also keep how long tasks were runnable, and what
+/// interrupts took. That is for CPUs of unequal capacity, where
+/// [`crate::energy`] reads it, and for a governor that follows the load
+/// ([`crate::cpufreq`]).
+#[inline]
+fn kept_in_detail() -> bool {
+    crate::topology::current().asym_capacity() || crate::cpufreq::used()
+}
+
 impl Queue {
     const fn new() -> Self {
         Self {
@@ -531,16 +540,16 @@ impl Queue {
     }
 
     fn load(&self) -> QueueLoad {
-        self.load_as(crate::topology::current().asym_capacity())
+        self.load_as(kept_in_detail())
     }
 
-    /// `unequal`: the CPUs are of unequal capacity.
-    fn load_as(&self, unequal: bool) -> QueueLoad {
+    /// `detailed`: [`kept_in_detail`].
+    fn load_as(&self, detailed: bool) -> QueueLoad {
         QueueLoad {
             util_sum: self.util_sum.load(Ordering::Relaxed),
             load_sum: self.load_sum.load(Ordering::Relaxed),
             other_sum: self.other_sum.load(Ordering::Relaxed),
-            runnable_sum: unequal.then(|| self.runnable_sum.load(Ordering::Relaxed)),
+            runnable_sum: detailed.then(|| self.runnable_sum.load(Ordering::Relaxed)),
             position: Position {
                 period_contrib: self.period_contrib.load(Ordering::Relaxed),
                 rest_ns: self.rest_ns.load(Ordering::Relaxed),
@@ -594,11 +603,11 @@ impl Queue {
         if at != 0 {
             let not_counted = excluded.saturating_sub(self.excluded.load(Ordering::Relaxed));
             let span = now.saturating_sub(at).saturating_sub(not_counted);
-            let unequal = crate::topology::current().asym_capacity();
-            if unequal {
+            let detailed = kept_in_detail();
+            if detailed {
                 self.count_irq(span, not_counted);
             }
-            let mut load = self.load_as(unequal);
+            let mut load = self.load_as(detailed);
             let mut behind = self.behind.load(Ordering::Relaxed);
             let lag = match was {
                 Busy::Idle => 0,
@@ -738,7 +747,7 @@ impl Queue {
     fn detach(&self, task: &Load, weight: u32) {
         self.gone_util
             .fetch_add(u64::from(task.util()), Ordering::Relaxed);
-        if crate::topology::current().asym_capacity() {
+        if kept_in_detail() {
             self.gone_runnable
                 .fetch_add(u64::from(task.runnable()), Ordering::Relaxed);
         }
@@ -757,7 +766,7 @@ impl Queue {
             sum + u64::from(contrib) * u64::from(weight),
             Ordering::Relaxed,
         );
-        if crate::topology::current().asym_capacity() {
+        if kept_in_detail() {
             let sum = self.runnable_sum.load(Ordering::Relaxed);
             self.runnable_sum.store(
                 sum + (u64::from(contrib) << CAPACITY_SHIFT),

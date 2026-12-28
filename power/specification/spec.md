@@ -354,11 +354,11 @@ APERF and MPERF, with interrupts masked, and reports their ratio to that of the
 highest frequency (Linux `arch_scale_freq_tick`). That one is the turbo frequency
 for four cores on Intel, or the base frequency without turbo (`no_turbo`). On AMD it
 is the middle between the nominal and the highest one, from CAP1 or from `_CPC`.
-Where this is not known, and on aarch64, every CPU counts as at its highest
-frequency. So it does, for good, after a read that failed or made no sense; a
-read that failed also stops the counts kept for `/proc/cpuinfo`.
+Where this is not known, every CPU counts as at its highest frequency. So it does,
+for good, after a read that failed or made no sense; a read that failed also stops
+the counts kept for `/proc/cpuinfo`. aarch64 has `freq_scale` for this (below).
 
-Each logical CPU has a directory at `/sys/devices/system/cpu/cpufreq/policyN`.
+On x86 each logical CPU has a directory at `/sys/devices/system/cpu/cpufreq/policyN`.
 The `cpuN/cpufreq` symlink resolves to the same directory. It carries
 the measured frequency and the Linux cpufreq policy controls, registered by
 `sysfs_bridge::register_cpufreq_sysfs()` from the `cpufreq-init` initcall
@@ -418,6 +418,77 @@ half way to the guaranteed performance, then that, then the maximum
 without one. Not under the `performance` and `userspace` policies. It is 1 at boot
 where the FADT says enterprise or performance server.
 
+**cpufreq on aarch64** (`power/src/cpufreq_policy.rs`, Linux
+`drivers/cpufreq/cpufreq.c`). These drivers are told a frequency, and the CPUs that
+change theirs together share a policy.
+
+```rust
+pub trait Driver { fn name(&self) -> &'static str; fn flags(&self) -> Flags;
+    fn init(&self, cpu: u32) -> Result<Setup, CpuFreqError>; }
+pub struct Setup { cpus: CpuMask, table: Vec<Frequency>, range: (u32, u32), transition_latency_ns: u32,
+    transition_delay_us: u32, any_cpu: bool, fast_switch: bool, suspend_khz: u32, boost: bool, ops: Box<dyn PolicyOps> }
+pub trait PolicyOps { get, target, fast_switch, highest, online, offline, register_energy_model, created, attributes }
+/// `cpufreq_register_driver`. `Exists` if another one was first.
+pub fn register_driver(driver: Arc<dyn Driver>) -> Result<(), CpuFreqError>;
+/// All drivers that come with the kernel had their chance.
+pub fn start() -> bool;
+pub fn policy(cpu: u32) -> Option<Arc<CpuPolicy>>;  pub fn driver_name() -> Option<&'static str>;
+impl CpuPolicy { pub fn set_driver_max(&self, khz: u32); }     // any context
+pub fn set_thermal_limit_permille(permille: u16);
+```
+
+| Driver | Machines | Sets the frequency | Registers |
+|--------|----------|--------------------|-----------|
+| `scmi` (`drivers/platform/src/scmi_cpufreq.rs`) | the CPUs are in performance domains of SCMI firmware | a message, or a fast channel, which schedutil uses straight from the scheduler | when the SCMI node binds (`Stage::Device`) |
+| `cpufreq-dt` (`drivers/platform/src/cpufreq_dt.rs`) | operating points in the devicetree, or a Raspberry Pi | the clock of the CPU (`narf_clk`) and its supply (`narf_regulator`), the voltage first on the way up | `Stage::Late` |
+| `cppc_cpufreq` (`power/src/cppc_cpufreq.rs`) | ACPI with a `_CPC` for every CPU | the desired performance, in memory or in a PCC subspace of the types 0 to 3 | `Stage::Late`, after `cpufreq-dt` |
+
+The first driver that registers gets the CPUs. The initcall `cpufreq` (`Stage::Late`)
+then makes the policies. A clock that a module registers later still brings
+`cpufreq-dt`, which looks again after each walk of the devicetree.
+`cpufreq.off=1` on the command line leaves the machine without cpufreq. Without a
+driver there is no policy, no task and no hook, and `cpufreq/` stays empty.
+
+- *Limits.* A policy keeps between `scaling_min_freq` and `scaling_max_freq` of the
+  user, below what the driver allows (a limit notification of SCMI firmware) and
+  below what passive cooling leaves. The scheduler counts what the limit takes as
+  lost capacity (`narf_scheduler::cpu_capacity::set_cpu_limit`, Linux
+  `cpufreq_update_pressure`).
+- *Governors.* `schedutil` is the default one. The scheduler calls it as the
+  utilisation of a CPU may have changed (`narf_scheduler::cpufreq`, `scheduler/`
+  §3.2). Not sooner than `rate_limit_us` after its last change it takes the CPU of
+  the policy that needs most (`sugov_next_freq_shared`), and has a driver with
+  `fast_switch` change the frequency there and then, or else the policy's task.
+  A hint of the scheduling policy (`FreqHint`) takes the place of the load.
+  `ondemand` and `conservative` sample how long the CPUs were idle, in the policy's
+  task. `userspace`, `performance` and `powersave` are there too.
+  `cpufreq.default_governor=` names another default.
+- *Files.* `/sys/devices/system/cpu/cpufreq/policy<N>/` has Linux's names, with
+  `stats/`, `boost`, and the tunables of the governor. Those are in
+  `cpufreq/<governor>/` for all policies, or in the directory of each policy with
+  `scmi` and on one machine with `cpufreq-dt` (`CPUFREQ_HAVE_GOVERNOR_PER_POLICY`).
+  `cpufreq/boost` allows the frequencies above the sustained one. The files of a
+  policy without an online CPU fail with EBUSY.
+- *Hotplug and sleep.* The governor stops while the CPUs of the policy change. When
+  the last one goes the driver is told, and the policy keeps its governor and
+  limits. Before the devices go to sleep all governors stop, and the frequency goes
+  to that of `opp-suspend`.
+- *Locks.* `CpuPolicy::state` is a sleeping mutex (`policy->rwsem`), and the driver
+  is called under it. A governor that changes the frequency from the scheduler has
+  a spinlock of its own that masks interrupts. The driver then writes one register
+  or one word of shared memory, and sends no message.
+
+**How fast an aarch64 CPU runs** (`power/src/freq_scale.rs`, Linux
+`drivers/base/arch_topology.c`, `arch/arm64/kernel/topology.c`). The load averages
+count time by the frequency that the CPU had. Its activity monitors tell it (the
+fixed counters of `FEAT_AMU` for core and constant cycles, read in the CPU's tick
+and as it goes idle), or the feedback counters of the CPPC, or else the frequency
+that the driver has set. Feedback counters in a PCC subspace take a command in a
+task for each tick and are used only with `cppc_cpufreq.fie_disabled=0`. No event
+counter of the PMU is used. `cpuinfo_avg_freq` shows what the activity monitors
+say. The capacities of a devicetree belong to the highest frequency of each CPU:
+that is the rate of its clock until all CPUs have a policy.
+
 **The energy model of the CPUs** (`power/src/energy_model.rs`, Linux
 `kernel/power/energy_model.c`).
 
@@ -446,23 +517,19 @@ a model, no devfreq devices.
 | Source | Linux | When |
 |--------|-------|------|
 | Intel hybrid parts (`hybrid_capacity.rs`) | `hybrid_register_perf_domain` | with the capacities |
-| Devicetree operating points (`energy_model/opp.rs`) | `dev_pm_opp_of_register_em` | aarch64 boot (`Stage::Late`) |
-| ACPI `_CPC`, `_PSD` and the MADT's efficiency classes (`energy_model/cppc.rs`) | `cppc_cpufreq_register_em` | aarch64 boot (`Stage::Late`) |
-| SCMI performance domains (`cpufreq_scmi_admission.rs`) | `scmi_cpufreq_register_em` | when the SCMI node binds (`drivers/platform/src/scmi_perf.rs`, `Stage::Device`) |
+| Devicetree operating points (`energy_model/opp.rs`) | `dev_pm_opp_of_register_em` | with a policy of `cpufreq-dt` |
+| ACPI `_CPC`, `_PSD` and the MADT's efficiency classes (`energy_model/cppc.rs`) | `cppc_cpufreq_register_em` | with a policy of `cppc_cpufreq` |
+| SCMI performance domains (`cpufreq_scmi_admission.rs`) | `scmi_cpufreq_register_em` | with a policy of `scmi` |
 
-In Linux the last three are asked for by the cpufreq driver. NARF has none on
-aarch64, so there the tables are made, and no governor follows the load, which
-energy aware scheduling needs. SCMI comes first: its CPUs keep that model. The
-devicetree says which domain a CPU is in (`clocks`, or `power-domains` with the
-name `perf`), and an `opp-shared` table can join domains; the firmware gives the
-levels, their power and its unit, without which there is no model. An SCMI node
-binds once the driver of its mailbox has registered a doorbell.
+With SCMI the devicetree says which domain a CPU is in (`clocks`, or
+`power-domains` with the name `perf`), and an `opp-shared` table can join domains;
+the firmware gives the levels, their power and its unit, without which there is no
+model.
 
 The power of an operating point is its `opp-microwatt`, or
-`dynamic-power-coefficient * V^2 * f`. On a machine with ACPI
-the `_CPC` gives the capacities too (`topology_init_cpu_capacity_cppc`). It is read
-from integers and memory; a register in a PCC subspace cannot be read, and leaves
-every CPU at 1024 with no model. Where the highest performance of a `_CPC` rounds
+`dynamic-power-coefficient * V^2 * f`. On a machine with ACPI the `_CPC` gives the
+capacities too (`topology_init_cpu_capacity_cppc`), from integers, memory or a PCC
+subspace (`power/src/cppc_acpi.rs`). Where the highest performance of a `_CPC` rounds
 to more than its highest step, for which Linux looks without an end, it is taken as
 that step.
 
@@ -871,10 +938,8 @@ registration re-resolve on late load (Linux cpu-drivers.rst §1.2),
 and the kind-vs-hardware `-ENODEV` check. The `_PSS` backend is
 still a stub (`read_pss_package` returns `None`, `write_desired_pss`
 is a deferred no-op) and is not a module candidate until the backend
-is real. There is no aarch64 cpufreq backend: of SCMI's performance
-protocol only discovery is there, for the energy model (§3.2);
-an ARM driver needs a different export set, designed when a backend
-exists.
+is real. The kinds are all x86's. On aarch64 the registration answers
+`-ENODEV`: the drivers above are built in.
 
 ### 3.3 Suspend / resume
 
@@ -2271,8 +2336,8 @@ the next update, that work, or `flush_pending_update` (which the
 LINUX-GAP: NARF drives no devfreq-capable hardware (no SoC GPU, memory
 controller, bus monitor, interconnect, and no driver for the SCMI
 performance domains of devices), so no device registers outside
-kernel tests and `/sys/class/devfreq` stays empty; no cpufreq backend
-installs a `CpufreqSource` (no CPU OPP tables), so a CPU-following passive
+kernel tests and `/sys/class/devfreq` stays empty; `cpufreq_policy`
+installs no `CpufreqSource`, so a CPU-following passive
 device fails with `-EPROBE_DEFER`; class devices have no `power/` group;
 `/sys/class/devfreq-event` is absent (no event provider).
 

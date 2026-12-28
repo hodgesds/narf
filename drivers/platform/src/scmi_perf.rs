@@ -8,32 +8,32 @@
 // - drivers/firmware/arm_scmi/perf.c (GPL-2.0)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/drivers/firmware/arm_scmi/perf.c
 // Linux kernel credits: see LICENSES.md.
-// Modified for NARF, 2026-12-28. scmi_cpu_domain_id, scmi_get_sharing_cpus,
-// scmi_cpufreq_init, scmi_perf_domain_attributes_get,
-// scmi_perf_describe_levels_get and scmi_dvfs_device_opps_add are adapted from
-// those files.
+// Modified for NARF, 2026-12-28. scmi_cpu_domain_id,
+// scmi_perf_domain_attributes_get, scmi_perf_describe_levels_get and
+// scmi_dvfs_device_opps_add are adapted from those files.
 
 //! The performance domains of the CPUs behind SCMI (the `protocol@13` node).
 //!
 //! The devicetree says which CPU is in which domain, the firmware says at which
-//! levels a domain runs and what power each takes. That gives the CPUs their
-//! energy model ([`ScmiPolicy::register_energy_model`]). The levels stay with
-//! the firmware: NARF has no cpufreq core on Arm that would request one.
+//! levels a domain runs and what power each takes. The driver that sets those
+//! levels, and gives the CPUs their energy model, is in [`super::cpufreq`].
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use narf_bus::of_cpu;
-use narf_firmware::scmi::ScmiError;
+use narf_firmware::scmi::{BaseInfo, ScmiError};
 use narf_firmware::scmi_perf::{
-    ScmiPerfDomainAttributes, ScmiPerfLevel, ScmiPerfPowerScale, MAX_OPPS,
+    perf_msg, ScmiPerfDomainAttributes, ScmiPerfLevel, ScmiPerfPowerScale, MAX_OPPS,
 };
 use narf_firmware_fdt as fdt;
-use narf_lib::cpumask::CpuMask;
+use narf_power::cpufreq_policy::Frequency;
 use narf_power::cpufreq_scmi_admission::{
     admit_scmi_domain, ScmiDomainFacts, ScmiLevel, ScmiPolicy, ScmiPowerScale,
 };
 
+use super::perf_ops::FastChannels;
 use super::{cells_of, ChannelDesc, NodeInfo, ScmiHandle};
 
 /// The `protocol@13` node.
@@ -135,7 +135,7 @@ pub(super) fn parse_cpus(
 }
 
 /// One domain as the firmware describes it (`struct perf_dom_info`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct PerfDomain {
     pub id: u32,
     pub attributes: ScmiPerfDomainAttributes,
@@ -143,13 +143,30 @@ pub struct PerfDomain {
     pub level_indexing: bool,
     /// Ascending by level.
     pub levels: Vec<ScmiPerfLevel>,
+    /// `mult_factor`: how many Hz a step of the level is.
+    pub hz_per_level: u64,
+    pub(super) channels: FastChannels,
 }
 
-/// The domains that CPUs are in.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The performance protocol of one firmware, with the domains that CPUs are in.
+#[derive(Clone, Debug)]
 pub struct Performance {
     pub power_scale: ScmiPowerScale,
     pub domains: Vec<PerfDomain>,
+    pub(super) handle: Arc<ScmiHandle>,
+    pub(super) version: u16,
+    /// `notify_lim_cmd`: the firmware knows the message that asks to be told of new
+    /// limits.
+    pub(super) notifies_limits: bool,
+    /// [`level_get_quirk`].
+    pub(super) level_get_quirk: bool,
+}
+
+/// `perf_level_get_fc_force`: firmware of Qualcomm that has a fast channel to read
+/// the level, and does not say so.
+pub(super) fn level_get_quirk(handle: &ScmiHandle, base: &BaseInfo) -> bool {
+    let version = || handle.with_client(|c| c.implementation_version());
+    base.vendor_str() == b"Qualcomm" && version().is_ok_and(|version| version >= 0x2_0000)
 }
 
 /// `scmi_perf_describe_levels_get`.
@@ -157,13 +174,16 @@ fn describe_levels(
     handle: &ScmiHandle,
     version: u16,
     id: u32,
+    indexing: bool,
 ) -> Result<Vec<ScmiPerfLevel>, ScmiError> {
     let mut levels: Vec<ScmiPerfLevel> = Vec::new();
     let mut index = 0;
     loop {
         // Firmware that repeats a level is wrong. The first one counts.
         let mut add = |level: ScmiPerfLevel| {
-            let known = |other: &ScmiPerfLevel| other.level == level.level;
+            let known = |other: &ScmiPerfLevel| {
+                other.level == level.level || (indexing && other.level_index == level.level_index)
+            };
             if levels.len() < MAX_OPPS && !levels.iter().any(known) {
                 levels.push(level);
             }
@@ -184,9 +204,14 @@ fn describe_levels(
 
 /// `scmi_perf_protocol_init` for the domains that CPUs are in. A domain that the
 /// firmware does not describe is left out.
-pub(super) fn discover(handle: &ScmiHandle, node: &PerfNode) -> Result<Performance, ScmiError> {
+pub(super) fn discover(
+    handle: &Arc<ScmiHandle>,
+    node: &PerfNode,
+    level_get_quirk: bool,
+) -> Result<Performance, ScmiError> {
     let version = handle.with_client(|c| c.perf_version())?;
     let attributes = handle.with_client(|c| c.perf_attributes(version))?;
+    let notifies = handle.with_client(|c| c.perf_message_attributes(perf_msg::NOTIFY_LIMITS));
     let mut ids: Vec<u32> = node.cpus.iter().map(|cpu| cpu.domain_id).collect();
     ids.sort_unstable();
     ids.dedup();
@@ -196,14 +221,17 @@ pub(super) fn discover(handle: &ScmiHandle, node: &PerfNode) -> Result<Performan
         let Ok(attributes) = handle.with_client(|c| c.perf_domain_attributes(id)) else {
             continue;
         };
-        let Ok(levels) = describe_levels(handle, version, id) else {
+        let level_indexing = version >= 4 && attributes.level_indexing_supported();
+        let Ok(levels) = describe_levels(handle, version, id, level_indexing) else {
             continue;
         };
         domains.push(PerfDomain {
             id,
             attributes,
-            level_indexing: version >= 4 && attributes.level_indexing_supported(),
+            level_indexing,
             levels,
+            hz_per_level: hz_per_level(id, &attributes, level_indexing),
+            channels: FastChannels::default(),
         });
     }
     Ok(Performance {
@@ -213,52 +241,109 @@ pub(super) fn discover(handle: &ScmiHandle, node: &PerfNode) -> Result<Performan
             ScmiPerfPowerScale::MicroWatts => ScmiPowerScale::MicroWatts,
         },
         domains,
+        handle: handle.clone(),
+        version,
+        notifies_limits: notifies.is_ok(),
+        level_get_quirk,
     })
 }
 
+/// `mult_factor` as `scmi_perf_domain_attributes_get` works it out.
+fn hz_per_level(id: u32, attributes: &ScmiPerfDomainAttributes, level_indexing: bool) -> u64 {
+    let level = u64::from(attributes.sustained_level);
+    let hz = u64::from(attributes.sustained_freq_khz) * 1000;
+    if hz == 0 || level == 0 || level_indexing {
+        return 1000;
+    }
+    let mut out = narf_console::Writer;
+    if hz % level != 0 {
+        let _ = writeln!(out, "  arm-scmi: multiplier for domain {id} rounded");
+    }
+    if hz < level {
+        let _ = writeln!(
+            out,
+            "  arm-scmi: Wrong sustained perf/frequency(domain {id})"
+        );
+    }
+    hz / level
+}
+
 impl PerfDomain {
-    /// `mult_factor`: how many Hz a step of the level is.
-    fn hz_per_level(&self) -> u64 {
-        let level = u64::from(self.attributes.sustained_level);
-        let hz = u64::from(self.attributes.sustained_freq_khz) * 1000;
-        if hz == 0 || level == 0 || self.level_indexing {
-            return 1000;
-        }
-        let mut out = narf_console::Writer;
-        if hz % level != 0 {
-            let _ = writeln!(out, "  arm-scmi: multiplier for domain {} rounded", self.id);
-        }
-        if hz < level {
-            let _ = writeln!(
-                out,
-                "  arm-scmi: Wrong sustained perf/frequency(domain {})",
-                self.id
-            );
-        }
-        hz / level
+    fn hz(&self, level: &ScmiPerfLevel) -> u64 {
+        let value = match self.level_indexing {
+            true => level.indicative_freq_khz,
+            false => level.level,
+        };
+        u64::from(value).saturating_mul(self.hz_per_level)
     }
 
-    /// `scmi_dvfs_device_opps_add`: the operating points of a domain of
-    /// `cpu_count` CPUs.
-    fn admit(&self, cpu_count: usize) -> Option<ScmiPolicy> {
+    /// The frequency of `level`, in kHz.
+    fn khz(&self, level: &ScmiPerfLevel) -> u32 {
+        u32::try_from(self.hz(level) / 1000).unwrap_or(0)
+    }
+
+    /// What `level` is called in a message.
+    fn wire(&self, level: &ScmiPerfLevel) -> u32 {
+        match self.level_indexing {
+            true => level.level_index,
+            false => level.level,
+        }
+    }
+
+    /// `scmi_perf_xlate_opp_to_freq`: the frequency of what a message calls `wire`.
+    pub(super) fn khz_of(&self, wire: u32) -> Option<u32> {
+        let mut levels = self.levels.iter();
+        let level = levels.find(|level| self.wire(level) == wire)?;
+        Some(self.khz(level))
+    }
+
+    /// What a limit leaves that a message calls `wire`: the frequency of that level,
+    /// or of the next lower one if the firmware has not listed it.
+    pub(super) fn highest_khz(&self, wire: u32) -> Option<u32> {
+        if self.level_indexing {
+            return self.khz_of(wire);
+        }
+        let mut below = self.levels.iter().rev().filter(|level| level.level <= wire);
+        let level = below.next().or(self.levels.first())?;
+        Some(self.khz(level))
+    }
+
+    /// `scmi_dvfs_device_opps_add` and `dev_pm_opp_init_cpufreq_table`: what the
+    /// domain can run at, ascending, with what a message calls it. Those above the
+    /// sustained frequency are for boost. Firmware that names no sustained frequency
+    /// has none of these; in Linux it would have nothing else, and no policy.
+    pub(super) fn frequencies(&self) -> Vec<Frequency> {
+        let sustained = match self.attributes.sustained_freq_khz {
+            0 => u64::MAX,
+            khz => u64::from(khz) * 1000,
+        };
+        let mut table: Vec<Frequency> = Vec::with_capacity(self.levels.len());
+        for level in &self.levels {
+            let khz = self.khz(level);
+            // Of two levels with one frequency the lower one stays.
+            if khz != 0 && !table.iter().any(|known| known.khz == khz) {
+                table.push(Frequency {
+                    khz,
+                    data: self.wire(level),
+                    boost: self.hz(level) > sustained,
+                });
+            }
+        }
+        table.sort_unstable_by_key(|frequency| frequency.khz);
+        table
+    }
+
+    /// The operating points of a domain of `cpu_count` CPUs with their power.
+    pub(super) fn admit(&self, cpu_count: usize) -> Option<ScmiPolicy> {
         let (lowest, highest) = (self.levels.first()?, self.levels.last()?);
-        let factor = self.hz_per_level();
         let levels: Vec<ScmiLevel> = self
             .levels
             .iter()
-            .map(|level| {
-                let value = if self.level_indexing {
-                    level.indicative_freq_khz
-                } else {
-                    level.level
-                };
-                ScmiLevel {
-                    level: level.level,
-                    freq_khz: u32::try_from(u64::from(value).saturating_mul(factor) / 1000)
-                        .unwrap_or(0),
-                    latency_us: level.latency_us,
-                    power: level.power,
-                }
+            .map(|level| ScmiLevel {
+                level: level.level,
+                freq_khz: self.khz(level),
+                latency_us: level.latency_us,
+                power: level.power,
             })
             .collect();
         let facts = ScmiDomainFacts {
@@ -272,98 +357,20 @@ impl PerfDomain {
             max_level: highest.level,
             min_level: lowest.level,
             fast_channel: self.attributes.fast_channel_supported(),
-            // The channels are not mapped.
-            fast_switch: false,
+            fast_switch: self.channels.sets_level(),
         };
         admit_scmi_domain(&facts, &levels).ok()
     }
 }
 
-/// CPUs that share one energy model.
-#[derive(Clone, Debug)]
-pub struct CpuDomain {
-    /// The first CPU of the policy, which Linux registers the model for.
-    pub cpu: u32,
-    pub cpus: CpuMask,
-    pub policy: ScmiPolicy,
-}
-
-/// `scmi_cpufreq_init` for every policy: which CPUs get a model, and of what
-/// domain. `logical` gives the CPU of an affinity.
-///
-/// The CPUs of a policy are those of its domain. An operating point table in
-/// the devicetree, which can be empty, may say that other CPUs share the
-/// levels: with firmware that has a domain for each CPU, the model is for all of
-/// them.
-pub fn cpu_domains(
-    performance: &Performance,
-    node: &PerfNode,
-    logical: &dyn Fn(u32) -> Option<u32>,
-) -> Vec<CpuDomain> {
-    let mut cpus: Vec<(u32, PerfCpu)> = node
-        .cpus
-        .iter()
-        .filter_map(|cpu| Some((logical(cpu.affinity)?, *cpu)))
-        .collect();
-    cpus.sort_unstable_by_key(|(cpu, _)| *cpu);
-    let those = |wanted: &dyn Fn(&PerfCpu) -> bool| -> CpuMask {
-        let of = cpus.iter().filter(|(_, other)| wanted(other));
-        of.map(|(cpu, _)| *cpu as usize).collect()
-    };
-    let mut governed = CpuMask::new();
-    let mut described = CpuMask::new();
-    let mut found = Vec::new();
-    for (cpu, of) in &cpus {
-        if governed.contains(*cpu as usize) {
-            continue;
-        }
-        let policy_cpus = those(&|other| other.domain_id == of.domain_id);
-        governed |= policy_cpus;
-        // `dev_pm_opp_get_opp_count`.
-        if described.contains(*cpu as usize) {
-            continue;
-        }
-        let sharing = match of.table {
-            Some((_, true)) => those(&|other| other.table == of.table),
-            Some((_, false)) => CpuMask::single(*cpu as usize),
-            None => policy_cpus,
-        };
-        let mut domains = performance.domains.iter();
-        let Some(policy) = domains
-            .find(|domain| domain.id == of.domain_id)
-            .and_then(|domain| domain.admit(policy_cpus.count()))
-        else {
-            continue;
-        };
-        described |= sharing;
-        found.push(CpuDomain {
-            cpu: *cpu,
-            cpus: sharing,
-            policy,
-        });
-    }
-    found
-}
-
-/// `scmi_cpufreq_register_em` for every policy.
-pub(super) fn register_energy_models(performance: &Performance, node: &PerfNode) {
-    for domain in cpu_domains(performance, node, &logical_cpu) {
-        // Whether there is a model is up to the firmware.
-        let _ =
-            domain
-                .policy
-                .register_energy_model(domain.cpu, &domain.cpus, performance.power_scale);
-    }
-}
-
 /// `of_cpu_node_to_id`, by the packed MPIDR affinity.
 #[cfg(target_arch = "aarch64")]
-fn logical_cpu(affinity: u32) -> Option<u32> {
+pub(crate) fn logical_cpu(affinity: u32) -> Option<u32> {
     let of = narf_arch::aarch64::cpu::mpidr_aff_of;
     (0..narf_lib::smp::cpu_count()).find(|&cpu| of(cpu) == Some(affinity))
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-fn logical_cpu(_affinity: u32) -> Option<u32> {
+pub(crate) fn logical_cpu(_affinity: u32) -> Option<u32> {
     None
 }
