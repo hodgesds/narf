@@ -845,7 +845,7 @@ pub fn spi_cpu(intid: u32) -> Option<usize> {
     let register = (base + GICD_IROUTER + intid as usize * 8) as *mut u32;
     // SAFETY: as above.
     let route =
-        unsafe { u64::from(read_u32(register)) | u64::from(read_u32(register.add(1))) << 32 };
+        unsafe { u64::from(read_u32(register)) | (u64::from(read_u32(register.add(1))) << 32) };
     (0..narf_lib::smp::cpu_count())
         .find(|&cpu| irouter(cpu_affinity(cpu)) == route)
         .map(|cpu| cpu as usize)
