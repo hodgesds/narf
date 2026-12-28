@@ -706,6 +706,11 @@ impl Virtqueue {
             unsafe {
                 core::ptr::write_volatile(self.avail_base().add(2 + cap), self.last_used_idx);
             }
+            // The device must see it before the next call here looks at the
+            // used index (Linux `virtio_store_mb` in `virtqueue_get_buf`).
+            // Without that a completion between the two is neither found nor
+            // announced, and whoever waits for the interrupt sleeps on.
+            virtio_mb();
         }
         Some((elem.id, elem.len))
     }
