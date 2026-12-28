@@ -1035,9 +1035,9 @@ A loadable driver on the shared platform (`module_platform.rs`) answers
 the callback, waits for the passes that run, stops the transmit queue, and keeps
 polling, transmits and ethtool out until the device is back. A driver that
 answers `Nic::wake_on_lan` gets the two ethtool operations and the wake flag of
-its function (`module_wake.rs`). `atheros.ko`,
-`forcedeth.ko`, `igb.ko`, `mlx4_en.ko`, `mlx5_core.ko`, `rtl8139.ko`, `tg3.ko` and
-`vmxnet3.ko` do it.
+its function (`module_wake.rs`). `atheros.ko`, `forcedeth.ko`, `i40e.ko`,
+`igb.ko`, `mlx4_en.ko`, `mlx5_core.ko`, `rtl8139.ko`, `tg3.ko` and `vmxnet3.ko`
+do it.
 
 ### 3.4 Receive mode (`ndo_set_rx_mode`)
 
@@ -1242,7 +1242,11 @@ single-buffer descriptors with MTU 1500 (1522-byte frames). RX cleaning is
 serialized between the poller and the synchronous drain callback. A TX
 timeout resets the TX queue in place; a fatal cause, AQ timeout or failed
 queue reset rebuilds the PF, and only a failed rebuild marks the device
-dead. RSS/multi-queue, offloads, VLAN, MTU changes, SR-IOV, DCB, PTP and PM
+dead. A sleep tears the PF down as before a reset, arms the magic packet in
+the firmware (X722) and in the PFPM registers (`i40e_io_suspend`), and resume
+resets and rebuilds the PF; which port may wake comes from `i40e/nvm.rs`, the
+rest from `i40e/wol.rs`, both compiled from the built-in sources.
+RSS/multi-queue, offloads, VLAN, MTU changes, SR-IOV, DCB and PTP
 are built-in only. The module is licensed GPL-2.0-only because it compiles
 GPL-2.0-only built-in files.
 

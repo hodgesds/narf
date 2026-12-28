@@ -29,7 +29,10 @@
 //!   `i40e_xmit_frame_ring`;
 //! * link: `i40e_handle_link_event` / `i40e_aq_get_link_info` with LSE;
 //! * recovery: `i40e_tx_timeout` (queue reset, then PF reset) and the
-//!   fatal `ICR0` causes (`i40e_do_reset(PF)` + `i40e_rebuild`).
+//!   fatal `ICR0` causes (`i40e_do_reset(PF)` + `i40e_rebuild`);
+//! * system sleep: `i40e_io_suspend` (`i40e_enable_mc_magic_wake`,
+//!   `i40e_prep_for_reset`, the PFPM words) and `i40e_io_resume`
+//!   (`i40e_reset_and_rebuild`), with `i40e_get_wol` / `i40e_set_wol`.
 //!
 //! Deliberate choices for the module path:
 //! * one queue pair (PF queue 0) mapped as TC0 of the main VSI, RSS hashing
@@ -51,7 +54,7 @@
 use crate::module_hw::{
     self, clear_hw, decode_qalloc, dma_barrier, hmc, irq, pf_reset, reg_gllan_txpre_qdis,
     reg_qrx_ena, reg_qrx_tail, reg_qtx_ctl, reg_qtx_ena, reg_qtx_head, reg_qtx_tail, vsi, wait_ms,
-    Hardware, I40eError, LinkInfo, QENA_REQ, QENA_STAT, TXPRE_QDIS_CLEAR_QDIS,
+    wol, Hardware, I40eError, LinkInfo, QENA_REQ, QENA_STAT, TXPRE_QDIS_CLEAR_QDIS,
     TXPRE_QDIS_QINDX_MASK, TXPRE_QDIS_SET_QDIS,
 };
 use crate::platform::{
@@ -169,6 +172,7 @@ const AQ_RC_EEXIST: u16 = 13;
 
 const STATE_RUNNING: u8 = 0;
 const STATE_FAILED: u8 = 1;
+const STATE_SUSPENDED: u8 = 2;
 /// Link word: bit 31 = up, low bits = Mb/s.
 const LINK_UP: u32 = 1 << 31;
 
@@ -277,6 +281,9 @@ struct I40e {
     /// A fatal cause or a stalled admin queue awaits a PF rebuild.
     reset_pending: AtomicBool,
     state: AtomicU8,
+    /// Number of the PF's port, a bit of the NVM's word on Wake-on-LAN.
+    port: u8,
+    wol: platform::Lock<wol::WolState>,
 }
 
 impl I40e {
@@ -300,7 +307,12 @@ impl I40e {
     }
 
     fn fail(&self) {
-        self.state.store(STATE_FAILED, Ordering::Release);
+        self.halt(STATE_FAILED);
+    }
+
+    /// Leave the running state and mask every interrupt.
+    fn halt(&self, state: u8) {
+        self.state.store(state, Ordering::Release);
         self.wr(irq::REG_PFINT_ICR0_ENA, 0);
         self.wr(irq::REG_PFINT_DYN_CTL0, DYN_CTL0_MASK);
     }
@@ -615,6 +627,7 @@ impl I40e {
             return Err(I40eError::BadMacAddress);
         }
         self.mac.store(mac_to_u64(mac), Ordering::Release);
+        hw.mac = mac;
         let rdylist = hw.configure_main_vsi()?;
         self.rdylist.store(rdylist, Ordering::Release);
         // No RSS: every flow stays on queue 0 (TC0 maps one queue).
@@ -831,19 +844,25 @@ impl I40e {
         true
     }
 
-    /// Mask and stop everything this PF does (exit and failed probe):
-    /// interrupts, queues, the admin queue and the HMC segment, then a PF
-    /// reset. `true` only when the reset completed.
+    /// Mask and stop everything this PF does (exit and failed probe), then
+    /// reset it. `true` only when the reset completed.
     fn shutdown(&self, hw: &Hardware) -> bool {
-        self.fail();
+        let stopped = self.tear_down(hw, STATE_FAILED);
+        let reset = self.reset().is_ok();
+        stopped && reset && !self.mmio.failed()
+    }
+
+    /// `i40e_prep_for_reset`: interrupts, queues, the admin queue and the HMC
+    /// segment. `true` once the queues report stopped.
+    fn tear_down(&self, hw: &Hardware, state: u8) -> bool {
+        self.halt(state);
         let stopped = self.disable_queues();
         hw.shutdown_aq();
         // `i40e_shutdown_lan_hmc`: invalidate SD 0.
         self.wr(hmc::REG_PFHMC_SDDATAHIGH, 0);
         self.wr(hmc::REG_PFHMC_SDDATALOW, 0);
         self.wr(hmc::REG_PFHMC_SDCMD, hmc::SDCMD_PMSDWR);
-        let reset = self.reset().is_ok();
-        stopped && reset && !self.mmio.failed()
+        stopped
     }
 }
 
@@ -998,7 +1017,62 @@ impl network::Nic for I40e {
     }
 
     fn failed(&self) -> bool {
-        !self.running()
+        self.state.load(Ordering::Acquire) == STATE_FAILED || self.mmio.failed()
+    }
+
+    fn sleeps(&self) -> bool {
+        true
+    }
+
+    /// `i40e_io_suspend`.
+    fn suspend(&self) {
+        let hw = self.hw.lock();
+        let wol = *self.wol.lock();
+        if wol.enabled && wol.board.mc_magic_wake {
+            hw.enable_mc_magic_wake();
+        }
+        if !self.tear_down(&hw, STATE_SUSPENDED) {
+            narf_module_rt::printkln!("i40e(.ko): a queue did not stop for the sleep");
+        }
+        hw.set_wol_pfpm(wol.enabled);
+    }
+
+    /// `i40e_io_resume`: the PF reset and rebuild, with empty rings.
+    fn resume(&self) -> Result<(), i32> {
+        if !self.reinit() {
+            narf_module_rt::printkln!("i40e(.ko): no restart after a sleep; interface down");
+            self.fail();
+            return Err(-5);
+        }
+        self.hw.lock().set_wol_pfpm(false);
+        self.reset_pending.store(false, Ordering::Release);
+        self.state.store(STATE_RUNNING, Ordering::Release);
+        if self.irq.is_some() {
+            self.wr(irq::REG_PFINT_DYN_CTL0, DYN_CTL0_ARM);
+        }
+        Ok(())
+    }
+
+    fn wake_on_lan(&self) -> Option<&dyn platform::wake::WakeOnLan> {
+        Some(self)
+    }
+}
+
+impl platform::wake::WakeOnLan for I40e {
+    /// `i40e_get_wol`.
+    fn wol(&self) -> (u32, u32) {
+        let state = self.wol.lock();
+        (
+            wol::wol_supported_opts(&state.board, self.port),
+            wol::wol_opts(&state.board, self.port, state.enabled),
+        )
+    }
+
+    /// `i40e_set_wol`.
+    fn set_wol(&self, wolopts: u32) -> Result<bool, i32> {
+        let mut state = self.wol.lock();
+        state.enabled = wol::set_wol(&state.board, self.port, wolopts).map_err(|_| -95)?;
+        Ok(state.enabled)
     }
 }
 
@@ -1057,13 +1131,14 @@ fn bring_up(token: u64) -> Result<(), i32> {
     }
     clear_hw(&mmio);
     pf_reset(&mmio, revision).map_err(I40eError::errno)?;
-    // SAFETY: three plain identity registers of the mapped CSR window,
+    // SAFETY: four plain identity registers of the mapped CSR window,
     // below `CSR_END`.
-    let (capsup, func_rid, qalloc) = unsafe {
+    let (capsup, func_rid, qalloc, portnum) = unsafe {
         (
             mmio.read32(module_hw::REG_GLPCI_CAPSUP),
             mmio.read32(module_hw::REG_PF_FUNC_RID),
             mmio.read32(module_hw::REG_PFLAN_QALLOC),
+            mmio.read32(module_hw::REG_PFGEN_PORTNUM),
         )
     };
     // With ARI the function number is the whole low byte of the RID.
@@ -1076,7 +1151,7 @@ fn bring_up(token: u64) -> Result<(), i32> {
     if qalloc & (1 << 31) == 0 || last_queue < base_queue {
         return Err(I40eError::NoQueuesAllocated.errno());
     }
-    let hw = Hardware::alloc(&device, mmio.clone()).map_err(I40eError::errno)?;
+    let hw = Hardware::alloc(&device, mmio.clone(), pf_id).map_err(I40eError::errno)?;
     let hmc = alloc_dma(&device, 4096).map_err(|()| -12)?;
     let tx_ring = alloc_dma(&device, TX_HEAD_WB + 64).map_err(|()| -12)?;
     let rx_ring = alloc_dma(&device, RX_RING_LEN * DESC_LEN).map_err(|()| -12)?;
@@ -1117,13 +1192,22 @@ fn bring_up(token: u64) -> Result<(), i32> {
         next_link_check_ns: AtomicU64::new(0),
         reset_pending: AtomicBool::new(false),
         state: AtomicU8::new(STATE_RUNNING),
+        port: (portnum & 0x3) as u8,
+        wol: platform::Lock::new(wol::WolState::default()),
     });
     let initialized = device.enable().and_then(|()| {
         let mut hw = nic.hw.lock();
-        nic.initialize(&mut hw).map_err(|error| {
+        let fw = nic.initialize(&mut hw).map_err(|error| {
             narf_module_rt::printkln!("i40e(.ko): bring-up failed ({error:?})");
             error.errno()
-        })
+        })?;
+        // `i40e_probe`: a port that can wake does so until ethtool says no.
+        let board = hw.wol_board();
+        *nic.wol.lock() = wol::WolState {
+            enabled: wol::wol_supported(&board, nic.port),
+            board,
+        };
+        Ok(fw)
     });
     let published =
         initialized.and_then(|fw| network::publish(device, nic.mac(), nic.clone()).map(|()| fw));

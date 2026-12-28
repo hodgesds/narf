@@ -205,20 +205,10 @@ pub const I40E_DEV_1G_BASE_T_BC: u16 = 0x0DD2;
 pub const I40E_DEV_X710_N3000: u16 = 0x0CF8;
 /// `I40E_DEV_ID_XXV710_N3000`.
 pub const I40E_DEV_XXV710_N3000: u16 = 0x0D58;
-/// `I40E_DEV_ID_KX_X722`.
-pub const I40E_DEV_KX_X722: u16 = 0x37CE;
-/// `I40E_DEV_ID_QSFP_X722`.
-pub const I40E_DEV_QSFP_X722: u16 = 0x37CF;
-/// `I40E_DEV_ID_SFP_X722`.
-pub const I40E_DEV_SFP_X722: u16 = 0x37D0;
-/// `I40E_DEV_ID_1G_BASE_T_X722`.
-pub const I40E_DEV_1G_BASE_T_X722: u16 = 0x37D1;
-/// `I40E_DEV_ID_10G_BASE_T_X722`.
-pub const I40E_DEV_10G_BASE_T_X722: u16 = 0x37D2;
-/// `I40E_DEV_ID_SFP_I_X722`.
-pub const I40E_DEV_SFP_I_X722: u16 = 0x37D3;
-/// `I40E_DEV_ID_SFP_X722_A`.
-pub const I40E_DEV_SFP_X722_A: u16 = 0x0DDA;
+pub use nvm::{
+    I40E_DEV_10G_BASE_T_X722, I40E_DEV_1G_BASE_T_X722, I40E_DEV_KX_X722, I40E_DEV_QSFP_X722,
+    I40E_DEV_SFP_I_X722, I40E_DEV_SFP_X722, I40E_DEV_SFP_X722_A,
+};
 
 /// Every device ID this driver claims, in one `const` so
 /// `register_pci_driver` and the match-table smoke cannot drift.
@@ -1344,6 +1334,13 @@ pub enum I40eError {
     Suspended,
 }
 
+impl I40eError {
+    /// The error of a command that firmware completed with `retval`.
+    const fn from_retval(retval: u16) -> Self {
+        Self::AdminQueueError(AqError::from_retval(retval))
+    }
+}
+
 // ── Live driver state ───────────────────────────────────────────────
 
 /// A probed 700-series PF, brought up far enough to talk to its
@@ -2025,9 +2022,8 @@ impl Hardware {
         buf_len: u16,
     ) -> Result<(alloc::vec::Vec<u8>, AqDesc), I40eError> {
         let (bytes, wb) = self.aq_exchange(opcode, params, buf_in, buf_len)?;
-        let rc = AqError::from_retval(wb.retval);
-        if !rc.is_ok() {
-            return Err(I40eError::AdminQueueError(rc));
+        if wb.retval != 0 {
+            return Err(I40eError::from_retval(wb.retval));
         }
         Ok((bytes, wb))
     }
@@ -2264,52 +2260,6 @@ impl Hardware {
         MacAddresses::parse(&buf)
             .map(|m| m.pf_lan)
             .ok_or(I40eError::BadMacAddress)
-    }
-
-    /// `mac_address_write` (0x0108) — direct. Writes the command
-    /// flags + MAC in the `i40e_aqc_mac_address_write` layout
-    /// (see `wol::mac_address_write_params`).
-    pub fn aq_mac_address_write(&self, flags: u16, mac: [u8; 6]) -> Result<(), I40eError> {
-        let params = wol::mac_address_write_params(flags, mac);
-        self.aq_send(AqOpcode::MacAddressWrite, params, None, 0)?;
-        Ok(())
-    }
-
-    /// `i40e_enable_mc_magic_wake`: program the firmware's
-    /// magic-packet wake filters with the two `mac_address_write`
-    /// steps (first `LAA_WOL`, then `MC_MAG_EN |
-    /// WOL_PRESERVE_ON_PFR | UPDATE_MC_MAG`) against this PF's LAN
-    /// MAC. The caller gates this on the `WOL_MC_MAGIC_PKT_WAKE`
-    /// capability. Like Linux's `void` function, a failed step is
-    /// logged, not returned: a failed first write skips the second.
-    pub fn enable_mc_magic_wake(&self) {
-        use core::fmt::Write as _;
-        let [laa, mc_magic] = wol::mc_magic_wake_steps(self.mac);
-        if self.aq_mac_address_write(laa.0, laa.1).is_err() {
-            let _ = writeln!(
-                narf_console::Writer,
-                "  i40e: Failed to update MAC address registers; cannot enable Multicast Magic packet wake up"
-            );
-            return;
-        }
-        if self.aq_mac_address_write(mc_magic.0, mc_magic.1).is_err() {
-            let _ = writeln!(
-                narf_console::Writer,
-                "  i40e: Failed to enable Multicast Magic Packet wake up"
-            );
-        }
-    }
-
-    /// Program the PFPM WoL arming words (`i40e_io_suspend`):
-    /// `PFPM_APM = APME` and `PFPM_WUFC = MAG` when WoL is
-    /// enabled, both 0 otherwise.
-    pub fn set_wol_pfpm(&self, wol_en: bool) {
-        let (apm, wufc) = wol::suspend_pfpm(wol_en);
-        // SAFETY: `self.csr` is this PF's mapped CSR window.
-        unsafe {
-            self.csr.write32(REG_PFPM_APM, apm);
-            self.csr.write32(REG_PFPM_WUFC, wufc);
-        }
     }
 
     /// `get_link_status` (0x0607) — direct.

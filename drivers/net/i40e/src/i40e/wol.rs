@@ -41,7 +41,12 @@
 //! MC-magic-wake capability. `Hardware::wol_board` reads it at probe.
 //! The default record reports WoL unsupported. The pure gate logic and
 //! the AQ / PFPM wire formats are fixture-tested here; the live
-//! `Hardware` methods only run them against firmware.
+//! `Hardware` methods only run them against firmware. `i40e.ko` compiles
+//! this file too, with the `Hardware` of `module_hw.rs`.
+
+use super::{AqOpcode, Hardware, I40eError};
+#[cfg(feature = "module")]
+use crate::platform::console as narf_console;
 
 // ── ethtool WAKE_* (include/uapi/linux/ethtool.h) ───────────────────
 
@@ -204,7 +209,57 @@ pub const fn suspend_pfpm(wol_en: bool) -> (u32, u32) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+// ── The two halves on the PF ────────────────────────────────────────
+
+impl Hardware {
+    /// `mac_address_write` (0x0108) — direct. Writes the command
+    /// flags + MAC in the `i40e_aqc_mac_address_write` layout
+    /// (see `mac_address_write_params`).
+    pub fn aq_mac_address_write(&self, flags: u16, mac: [u8; 6]) -> Result<(), I40eError> {
+        let params = mac_address_write_params(flags, mac);
+        self.aq_send(AqOpcode::MacAddressWrite, params, None, 0)?;
+        Ok(())
+    }
+
+    /// `i40e_enable_mc_magic_wake`: program the firmware's
+    /// magic-packet wake filters with the two `mac_address_write`
+    /// steps (first `LAA_WOL`, then `MC_MAG_EN |
+    /// WOL_PRESERVE_ON_PFR | UPDATE_MC_MAG`) against this PF's LAN
+    /// MAC. The caller gates this on the `WOL_MC_MAGIC_PKT_WAKE`
+    /// capability. Like Linux's `void` function, a failed step is
+    /// logged, not returned: a failed first write skips the second.
+    pub fn enable_mc_magic_wake(&self) {
+        use core::fmt::Write as _;
+        let [laa, mc_magic] = mc_magic_wake_steps(self.mac);
+        if self.aq_mac_address_write(laa.0, laa.1).is_err() {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  i40e: Failed to update MAC address registers; cannot enable Multicast Magic packet wake up"
+            );
+            return;
+        }
+        if self.aq_mac_address_write(mc_magic.0, mc_magic.1).is_err() {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  i40e: Failed to enable Multicast Magic Packet wake up"
+            );
+        }
+    }
+
+    /// Program the PFPM WoL arming words (`i40e_io_suspend`):
+    /// `PFPM_APM = APME` and `PFPM_WUFC = MAG` when WoL is
+    /// enabled, both 0 otherwise.
+    pub fn set_wol_pfpm(&self, wol_en: bool) {
+        let (apm, wufc) = suspend_pfpm(wol_en);
+        // SAFETY: `self.csr` is this PF's mapped CSR window.
+        unsafe {
+            self.csr.write32(REG_PFPM_APM, apm);
+            self.csr.write32(REG_PFPM_WUFC, wufc);
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "builtin"))]
 mod tests {
     use super::*;
     use narf_kernel_test::{kernel_test_in, TestResult};
