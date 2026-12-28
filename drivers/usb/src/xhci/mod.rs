@@ -74,7 +74,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_arch::barrier::dma_wmb;
 use narf_bus::{
-    enable_msix, map_bar, BarKind, BusAddr, BusDevice, BusDeviceCap, BusKind, DeviceId, MmioRegion,
+    enable_msix, map_bar, BusAddr, BusDevice, BusDeviceCap, BusKind, DeviceId, MmioRegion,
     MsixTable,
 };
 use narf_capabilities::{Cap, Write};
