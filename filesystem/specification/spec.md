@@ -3681,9 +3681,15 @@ securityfs and mqueue. Advisory locks and `write_count` go by it.
   page cache `const`-asserts and memory's
   `smoke_global_alloc_failure_has_no_inline_reclaim_or_retry` pins. The
   shrinker entry points (`shrink`, `reclaimable`) only `try_lock` the cache,
-  so reclaim can never deadlock against it. Registry order is
-  `PAGE_CACHE_REGISTRY` → cache lock. The mapped-folio physical registry
-  does not nest with either and drops its last strong hold after unlocking.
+  so reclaim can never deadlock against it. Eviction unlinks a folio under
+  the cache lock but drops it outside — an evicted folio is solely
+  cache-owned, so its drop returns frames to the buddy — one eviction per
+  lock hold on the ceiling, watermark, `shrink`, and `shrink_memcg` paths.
+  The shrinker snapshots one registered cache at a time and releases
+  `PAGE_CACHE_REGISTRY` before shrinking or counting it, so neither the
+  eviction drops nor the snapshot's own last-`Arc` drop nest under the
+  registry. The mapped-folio physical registry does not nest with either
+  and drops its last strong hold after unlocking.
 - Capacity, watermark reclaim, and shrinker counts are expressed in base
   pages, not folio heads. CLOCK recency and dirty/writeback state are per
   folio; reclaim never splits a folio and never evicts a dirty folio, a

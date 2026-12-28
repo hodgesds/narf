@@ -1220,6 +1220,48 @@ pub struct BuddyZone {
     index_node: u8,
 }
 
+/// Free-list buffers prepared for a zone whose `total_frames` is about to
+/// grow (runtime memory hotplug), allocated with no zone lock held.
+///
+/// Growing a free-list `Vec` under the zone lock routes through the slab
+/// allocator, which can call back into the buddy for a slab page and take
+/// the same zone lock — a recursive-lock deadlock. So the hotplug path
+/// snapshots the capacity deficits under the lock
+/// ([`BuddyZone::growth_capacity_deficits`]), allocates the replacement
+/// buffers here with every allocator lock released, then swaps them in
+/// under the lock ([`BuddyZone::install_growth_capacity`]), which returns
+/// the retired buffers in this same shape for the caller to drop once the
+/// lock is released again (dropping them frees slab memory, which can
+/// likewise return frames to the buddy).
+#[derive(Debug, Default)]
+pub(crate) struct PreparedGrowthCapacity {
+    lists: [[Option<Vec<u64>>; NUM_ORDERS]; NUM_MIGRATE_TYPES],
+}
+
+impl PreparedGrowthCapacity {
+    /// Allocate a buffer for every non-zero entry of `deficits` (the
+    /// desired capacity of that free list; zero means already covered).
+    /// `None` when any allocation fails — nothing is installed then, and
+    /// the caller refuses the donation with the zone untouched. Call with
+    /// no zone (or hotplug-registry) lock held: the slab may allocate and
+    /// free buddy frames, and a free consults the hotplug registry for
+    /// the frame's node.
+    pub(crate) fn allocate(deficits: [[usize; NUM_ORDERS]; NUM_MIGRATE_TYPES]) -> Option<Self> {
+        let mut prepared = Self::default();
+        for (mt, orders) in deficits.iter().enumerate() {
+            for (order, &cap) in orders.iter().enumerate() {
+                if cap == 0 {
+                    continue;
+                }
+                let mut buf = Vec::new();
+                buf.try_reserve_exact(cap).ok()?;
+                prepared.lists[mt][order] = Some(buf);
+            }
+        }
+        Some(prepared)
+    }
+}
+
 impl BuddyZone {
     /// A zone serving `Dma32`'s address range. Standalone unit-test
     /// zones use this (their synthetic frame numbers are low); the
@@ -1571,7 +1613,7 @@ impl BuddyZone {
         }
         let mut bytes = 0usize;
         for order in 0..NUM_ORDERS {
-            let cap = (self.total_frames >> order).max(64).saturating_add(64);
+            let cap = Self::growth_capacity(self.total_frames, order);
             // Reserved once per migratetype partition: a block may live
             // in either partition, and stealing moves it between them
             // (all under `frame::ALLOC.lock()`), so every partition needs
@@ -1606,7 +1648,7 @@ impl BuddyZone {
             // reallocate at runtime. Cost is bounded: Σ(total_frames >> order) ≈
             // 2·total_frames·8 bytes of capacity, reserved once at boot while the
             // allocator is still bump.
-            let cap = (self.total_frames >> order).max(64).saturating_add(64);
+            let cap = Self::growth_capacity(self.total_frames, order);
             // Every migratetype partition gets the full pessimistic bound
             // so that stealing a block between partitions (which pushes to
             // the destination list under the frame lock) can never trigger
@@ -1618,6 +1660,78 @@ impl BuddyZone {
                 }
             }
         }
+    }
+
+    /// The pessimistic free-list capacity for one order of a zone holding
+    /// `total_frames`: every frame its own block at that order, plus slack
+    /// for the split/donate pushes that transiently exceed the steady
+    /// bound. The one formula behind [`Self::reserve_growth_capacity`]
+    /// (boot) and the hotplug capacity path below, so the two can never
+    /// disagree about what "growth-free" means.
+    fn growth_capacity(total_frames: usize, order: usize) -> usize {
+        (total_frames >> order).max(64).saturating_add(64)
+    }
+
+    /// Whether every free list already has the growth-free capacity for a
+    /// zone of `projected_total` frames — the post-donation total a
+    /// hotplug is about to create. Checked under the zone lock in the same
+    /// hold that donates, so a concurrent donation that grew the zone
+    /// past the prepared capacity is caught and re-prepared rather than
+    /// donated into lists that can still grow under the lock.
+    pub(crate) fn growth_capacity_satisfied(&self, projected_total: usize) -> bool {
+        self.free_lists.iter().all(|orders| {
+            orders.iter().enumerate().all(|(order, list)| {
+                list.capacity() >= Self::growth_capacity(projected_total, order)
+            })
+        })
+    }
+
+    /// The desired capacity of each free list that falls short of the
+    /// growth-free bound for `projected_total` frames (0 where the list
+    /// already covers it). Snapshot under the zone lock, then hand to
+    /// [`PreparedGrowthCapacity::allocate`] with the lock released.
+    pub(crate) fn growth_capacity_deficits(
+        &self,
+        projected_total: usize,
+    ) -> [[usize; NUM_ORDERS]; NUM_MIGRATE_TYPES] {
+        let mut deficits = [[0usize; NUM_ORDERS]; NUM_MIGRATE_TYPES];
+        for (mt, orders) in self.free_lists.iter().enumerate() {
+            for (order, list) in orders.iter().enumerate() {
+                let cap = Self::growth_capacity(projected_total, order);
+                if list.capacity() < cap {
+                    deficits[mt][order] = cap;
+                }
+            }
+        }
+        deficits
+    }
+
+    /// Swap in buffers prepared by [`PreparedGrowthCapacity::allocate`].
+    /// Runs under the zone lock and allocates nothing: a prepared buffer
+    /// is installed only where it is larger than the current list and can
+    /// hold its contents (a concurrent donation may already have
+    /// installed something bigger — capacity never shrinks), the contents
+    /// move across in order so every block keeps its list position and
+    /// its state word stays true, and the retired buffers come back in
+    /// the returned value for the caller to drop after releasing the
+    /// lock.
+    pub(crate) fn install_growth_capacity(
+        &mut self,
+        mut prepared: PreparedGrowthCapacity,
+    ) -> PreparedGrowthCapacity {
+        for mt in 0..NUM_MIGRATE_TYPES {
+            for order in 0..NUM_ORDERS {
+                let Some(buf) = &mut prepared.lists[mt][order] else {
+                    continue;
+                };
+                let current = &mut self.free_lists[mt][order];
+                if buf.capacity() > current.capacity() && buf.capacity() >= current.len() {
+                    buf.extend_from_slice(current);
+                    core::mem::swap(buf, current);
+                }
+            }
+        }
+        prepared
     }
 
     /// Donate a contiguous range of frames `[first_frame .. first_frame + frame_count)`
@@ -1723,8 +1837,11 @@ impl BuddyZone {
     }
 
     /// Whether donating this range can use the already-reserved free-list
-    /// capacity. Runtime hotplug must not grow a `Vec` while the global frame
-    /// lock is held because the slab allocator recurses into that lock.
+    /// capacity. Runtime hotplug must not grow a `Vec` while the zone lock
+    /// is held because the slab allocator recurses into that lock; the
+    /// hotplug path prepares the post-donation capacity outside the lock
+    /// (see [`PreparedGrowthCapacity`]) and this is its final gate, in the
+    /// same lock hold as the donation itself.
     pub fn can_donate_without_growth(&self, first_frame: u64, frame_count: u64) -> bool {
         // Mirror `donate_as`'s refusals: a range it would reject
         // must not pass this gate, or the caller accounts frames
@@ -3156,4 +3273,68 @@ mod index_tests {
         TestResult::Pass
     }
     kernel_test_in!("memory/buddy", smoke_buddy_index_cached_words_are_distinct);
+
+    /// Hotplug capacity: buffers prepared outside the zone lock for the
+    /// post-donation total install without disturbing list contents or
+    /// positions, after which a full alloc/free cycle of the enlarged
+    /// zone never grows a free list. Covers the empty zone too — no boot
+    /// RAM, nothing reserved at boot — which the old donate-pushes gate
+    /// refused outright.
+    fn smoke_buddy_hotplug_capacity_prepared_for_post_donation_total() -> TestResult {
+        // Empty zone first: prepare for 4096 frames, install, donate.
+        let mut zone = BuddyZone::new();
+        kt_assert!(!zone.growth_capacity_satisfied(4096));
+        let Some(prepared) = PreparedGrowthCapacity::allocate(zone.growth_capacity_deficits(4096))
+        else {
+            return OUT_OF_MEMORY;
+        };
+        drop(zone.install_growth_capacity(prepared));
+        kt_assert!(zone.growth_capacity_satisfied(4096));
+        kt_assert!(zone.can_donate_without_growth(0x2_0000, 4096));
+        zone.donate(0x2_0000, 4096);
+
+        // Grow it again, as a second hotplug would: the existing lists
+        // keep their contents and positions across the install.
+        let lists_before = zone.free_lists.clone();
+        let projected = zone.total_frame_count() + 8192;
+        kt_assert!(!zone.growth_capacity_satisfied(projected));
+        let Some(prepared) =
+            PreparedGrowthCapacity::allocate(zone.growth_capacity_deficits(projected))
+        else {
+            return OUT_OF_MEMORY;
+        };
+        drop(zone.install_growth_capacity(prepared));
+        kt_assert!(zone.free_lists == lists_before);
+        kt_assert!(zone.growth_capacity_satisfied(projected));
+        kt_assert!(zone.can_donate_without_growth(0x2_2000, 8192));
+        zone.donate(0x2_2000, 8192);
+        kt_assert_eq!(zone.total_frame_count(), projected);
+        kt_assert_eq!(zone.free_frame_count(), projected);
+
+        // Allocate every frame singly and free them all back: the
+        // split/coalesce pushes of the enlarged zone must fit the
+        // prepared capacity exactly, with no list growing.
+        let capacities: [[usize; NUM_ORDERS]; NUM_MIGRATE_TYPES] = core::array::from_fn(|mt| {
+            core::array::from_fn(|order| zone.free_lists[mt][order].capacity())
+        });
+        let mut frames = Vec::new();
+        while let Some(frame) = zone.alloc(0) {
+            frames.push(frame);
+        }
+        kt_assert_eq!(frames.len(), projected);
+        for frame in frames {
+            zone.free(frame, 0);
+        }
+        kt_assert_eq!(zone.free_frame_count(), projected);
+        for (mt, orders) in capacities.iter().enumerate() {
+            for (order, &capacity) in orders.iter().enumerate() {
+                kt_assert_eq!(zone.free_lists[mt][order].capacity(), capacity);
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "memory/buddy",
+        smoke_buddy_hotplug_capacity_prepared_for_post_donation_total
+    );
 }

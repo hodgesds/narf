@@ -1331,6 +1331,13 @@ struct HotplugRange {
     len: u64,
     node: usize,
     online: bool,
+    /// An `online_memory_range` transaction owns this range but has not
+    /// donated it yet: it is preparing the buddy free-list capacity for
+    /// the post-donation total with the registry and zone locks released
+    /// (the preparation allocates). A pending range refuses overlapping
+    /// online/offline transactions, is not yet online for topology
+    /// purposes, and keeps the node's frame-cache bypass on.
+    pending: bool,
 }
 
 static HOTPLUG_RANGES: IrqSafeSpinLock<Vec<HotplugRange>> = IrqSafeSpinLock::new(Vec::new());
@@ -2039,6 +2046,39 @@ pub fn rebalance_to_topology() {
     ALLOC.numa_aware.store(true, Ordering::Release);
 }
 
+/// Whether `node`'s frame caches must stay bypassed: a hotplug range is
+/// online there, or an online transaction is pending (its frames are not
+/// donated yet, but the bypass it published must not be cleared under
+/// it). Caller holds the registry lock.
+fn hotplug_bypass_needed(ranges: &[HotplugRange], node: usize) -> bool {
+    ranges
+        .iter()
+        .any(|range| range.node == node && (range.online || range.pending))
+}
+
+/// Undo a pending online claim after a refusal: a reused (previously
+/// offlined) range stays registered offline, a fresh one is removed, and
+/// the node's frame-cache bypass is recomputed from what remains.
+fn rollback_pending_hotplug(start: u64, len: u64, reused: bool, node: usize) {
+    let mut ranges = HOTPLUG_RANGES.lock();
+    if let Some(index) = ranges
+        .iter()
+        .position(|range| range.start == start && range.len == len && range.pending)
+    {
+        if reused {
+            ranges[index].pending = false;
+        } else {
+            ranges.remove(index);
+        }
+    }
+    // Stored under the registry lock so it serializes against a
+    // concurrent claim's bypass publish: a stale `false` landing after
+    // that claim set the bypass would re-enable caching on a node whose
+    // pending range is about to be donated.
+    let bypass = hotplug_bypass_needed(&ranges, node);
+    FRAME_CACHE_HOTPLUG_BYPASS[node].store(bypass, Ordering::Release);
+}
+
 /// Dynamically add a real, kernel-addressable RAM range to one NUMA node.
 ///
 /// # Safety
@@ -2081,26 +2121,39 @@ pub unsafe fn online_memory_range(
         }
         new_sections = installed;
     }
-    let mut ranges = HOTPLUG_RANGES.lock();
-    let end = start.raw() + len;
-    let existing = ranges
-        .iter()
-        .position(|range| range.start < end && start.raw() < range.start + range.len);
-    let reused = if let Some(index) = existing {
-        let range = ranges[index];
-        if range.start != start.raw() || range.len != len || range.node != node || range.online {
-            return Err(MemoryHotplugError::Overlap);
+    // Claim the range as pending, then release the registry: preparing
+    // the buddy capacity below allocates, and an allocation (or the free
+    // of a retired free-list buffer) can consult this registry for a
+    // frame's node, so neither may run under its lock. The pending mark
+    // is what keeps a concurrent transaction off this range meanwhile.
+    let reused = {
+        let mut ranges = HOTPLUG_RANGES.lock();
+        let end = start.raw() + len;
+        let existing = ranges
+            .iter()
+            .position(|range| range.start < end && start.raw() < range.start + range.len);
+        if let Some(index) = existing {
+            let range = ranges[index];
+            if range.start != start.raw()
+                || range.len != len
+                || range.node != node
+                || range.online
+                || range.pending
+            {
+                return Err(MemoryHotplugError::Overlap);
+            }
+            ranges[index].pending = true;
+            true
+        } else {
+            ranges.push(HotplugRange {
+                start: start.raw(),
+                len,
+                node,
+                online: false,
+                pending: true,
+            });
+            false
         }
-        ranges[index].online = true;
-        true
-    } else {
-        ranges.push(HotplugRange {
-            start: start.raw(),
-            len,
-            node,
-            online: true,
-        });
-        false
     };
     // Runtime ranges must remain wholly visible to `remove_free_range`.
     // Disable page caching on this node before the new frames are donated;
@@ -2112,84 +2165,157 @@ pub unsafe fn online_memory_range(
     drain_bypassed_node_caches(node);
 
     if !ALLOC.initialised.load(Ordering::Acquire) {
-        if reused {
-            if let Some(range) = ranges
-                .iter_mut()
-                .find(|range| range.start == start.raw() && range.len == len)
-            {
-                range.online = false;
-            }
-        } else {
-            ranges.pop();
-        }
-        let still_online = ranges
-            .iter()
-            .any(|range| range.node == node && range.online);
-        FRAME_CACHE_HOTPLUG_BYPASS[node].store(still_online, Ordering::Release);
+        rollback_pending_hotplug(start.raw(), len, reused, node);
         return Err(MemoryHotplugError::Uninitialised);
     }
     // A hotplug range may straddle 4 GiB; split it at the boundary and
-    // donate each half to its own zone. Check both zones' growth
-    // capacity first so a refusal leaves nothing half-donated.
+    // donate each half to its own zone.
+    //
+    // The donation grows each zone's `total_frames`, and the free lists
+    // must already hold the growth-free capacity for that post-donation
+    // total before the first new frame can be allocated and freed back:
+    // a free-list `Vec` growing under the zone lock routes through the
+    // slab, which can call back into the buddy and take the same lock.
+    // Boot reserved that capacity for the boot total only, so a hotplug
+    // that merely fit its own donation pushes (the old gate) left every
+    // later split/free push able to grow a list under the lock — and a
+    // zone with no boot RAM, which reserved nothing, could not accept a
+    // donation at all. So: snapshot each zone's capacity deficits for
+    // the projected total under its lock, allocate the replacement
+    // buffers with no allocator lock held, then install and donate in
+    // one registry -> zone lock hold that allocates nothing. A
+    // concurrent donation that grew a zone past the prepared capacity
+    // is caught by the satisfied check in that hold and re-prepared;
+    // a refusal leaves nothing half-donated.
     let end_frame = first_frame + frame_count;
     let dma_end = end_frame.min(buddy::Zone::DMA32_LIMIT_FRAME);
     let normal_start = first_frame.max(buddy::Zone::DMA32_LIMIT_FRAME);
-    let mut zone_dma = ZONES[node][buddy::Zone::Dma32.index()].lock();
-    let mut zone_normal = ZONES[node][buddy::Zone::Normal.index()].lock();
-    let can_donate = (first_frame >= dma_end
-        || zone_dma.can_donate_without_growth(first_frame, dma_end - first_frame))
-        && (normal_start >= end_frame
-            || zone_normal.can_donate_without_growth(normal_start, end_frame - normal_start));
-    if !can_donate {
-        if reused {
-            if let Some(range) = ranges
-                .iter_mut()
-                .find(|range| range.start == start.raw() && range.len == len)
-            {
-                range.online = false;
+    let dma_frames = dma_end.saturating_sub(first_frame);
+    let normal_frames = end_frame.saturating_sub(normal_start);
+    loop {
+        let (dma_deficits, normal_deficits) = {
+            let zone_dma = ZONES[node][buddy::Zone::Dma32.index()].lock();
+            let zone_normal = ZONES[node][buddy::Zone::Normal.index()].lock();
+            let deficits = |zone: &buddy::BuddyZone, frames: u64| {
+                if frames == 0 {
+                    [[0usize; buddy::NUM_ORDERS]; buddy::NUM_MIGRATE_TYPES]
+                } else {
+                    zone.growth_capacity_deficits(
+                        zone.total_frame_count().saturating_add(frames as usize),
+                    )
+                }
+            };
+            (
+                deficits(&zone_dma, dma_frames),
+                deficits(&zone_normal, normal_frames),
+            )
+        };
+        let prepared = (
+            buddy::PreparedGrowthCapacity::allocate(dma_deficits),
+            buddy::PreparedGrowthCapacity::allocate(normal_deficits),
+        );
+        let (prepared_dma, prepared_normal) = match prepared {
+            (Some(dma), Some(normal)) => (dma, normal),
+            (dma, normal) => {
+                // Drop before the rollback takes the registry lock:
+                // freeing these buffers can consult it.
+                drop(dma);
+                drop(normal);
+                rollback_pending_hotplug(start.raw(), len, reused, node);
+                return Err(MemoryHotplugError::MetadataCapacity);
             }
-        } else {
-            ranges.pop();
+        };
+
+        let mut ranges = HOTPLUG_RANGES.lock();
+        let mut zone_dma = ZONES[node][buddy::Zone::Dma32.index()].lock();
+        let mut zone_normal = ZONES[node][buddy::Zone::Normal.index()].lock();
+        let retired_dma = zone_dma.install_growth_capacity(prepared_dma);
+        let retired_normal = zone_normal.install_growth_capacity(prepared_normal);
+        let capacity_ready = (dma_frames == 0
+            || zone_dma.growth_capacity_satisfied(
+                zone_dma
+                    .total_frame_count()
+                    .saturating_add(dma_frames as usize),
+            ))
+            && (normal_frames == 0
+                || zone_normal.growth_capacity_satisfied(
+                    zone_normal
+                        .total_frame_count()
+                        .saturating_add(normal_frames as usize),
+                ));
+        if !capacity_ready {
+            // A concurrent donation grew a zone past what was prepared.
+            // Retired buffers drop only once every lock is released:
+            // freeing them can return frames to the buddy.
+            drop(zone_dma);
+            drop(zone_normal);
+            drop(ranges);
+            drop(retired_dma);
+            drop(retired_normal);
+            continue;
         }
-        let still_online = ranges
-            .iter()
-            .any(|range| range.node == node && range.online);
-        FRAME_CACHE_HOTPLUG_BYPASS[node].store(still_online, Ordering::Release);
-        return Err(MemoryHotplugError::MetadataCapacity);
+        let can_donate = (dma_frames == 0
+            || zone_dma.can_donate_without_growth(first_frame, dma_frames))
+            && (normal_frames == 0
+                || zone_normal.can_donate_without_growth(normal_start, normal_frames));
+        if !can_donate {
+            drop(zone_dma);
+            drop(zone_normal);
+            drop(ranges);
+            drop(retired_dma);
+            drop(retired_normal);
+            rollback_pending_hotplug(start.raw(), len, reused, node);
+            return Err(MemoryHotplugError::MetadataCapacity);
+        }
+        // Publish online before donating, with the registry held through
+        // the donation so an offline cannot observe a half-donated range.
+        let claimed = ranges
+            .iter_mut()
+            .find(|range| range.start == start.raw() && range.len == len && range.pending);
+        debug_assert!(claimed.is_some(), "pending hotplug claim vanished");
+        if let Some(range) = claimed {
+            range.online = true;
+            range.pending = false;
+        }
+        if dma_frames != 0 {
+            zone_dma.donate(first_frame, dma_frames);
+        }
+        if normal_frames != 0 {
+            zone_normal.donate(normal_start, normal_frames);
+        }
+        if new_sections {
+            // Nothing should already list a frame of a section that had no words
+            // until now; if something does, bring it into the index rather than
+            // leave it on the scanning path. O(free blocks), once per new section.
+            zone_dma.sync_index();
+            zone_normal.sync_index();
+        }
+        account_freed_frames(node, frame_count as usize);
+        ALLOC.node_total_frames[node].fetch_add(frame_count as usize, Ordering::Relaxed);
+        // The range was split at 4 GiB above; credit each half to its zone.
+        if dma_frames != 0 {
+            ALLOC.node_total_frames_zoned[node][buddy::Zone::Dma32.index()]
+                .fetch_add(dma_frames as usize, Ordering::Relaxed);
+        }
+        if normal_frames != 0 {
+            ALLOC.node_total_frames_zoned[node][buddy::Zone::Normal.index()]
+                .fetch_add(normal_frames as usize, Ordering::Relaxed);
+        }
+        ALLOC
+            .total_frames
+            .fetch_add(frame_count as usize, Ordering::Relaxed);
+        ONLINE_NODE_MASK.fetch_or(1u64 << node, Ordering::AcqRel);
+        drop(zone_dma);
+        drop(zone_normal);
+        drop(ranges);
+        // Retired free-list buffers free slab memory, which can return
+        // frames to the buddy and consult the registry: drop them last,
+        // with no allocator lock held.
+        drop(retired_dma);
+        drop(retired_normal);
+        notify_memory_hotplug();
+        return Ok(());
     }
-    if first_frame < dma_end {
-        zone_dma.donate(first_frame, dma_end - first_frame);
-    }
-    if normal_start < end_frame {
-        zone_normal.donate(normal_start, end_frame - normal_start);
-    }
-    if new_sections {
-        // Nothing should already list a frame of a section that had no words
-        // until now; if something does, bring it into the index rather than
-        // leave it on the scanning path. O(free blocks), once per new section.
-        zone_dma.sync_index();
-        zone_normal.sync_index();
-    }
-    account_freed_frames(node, frame_count as usize);
-    ALLOC.node_total_frames[node].fetch_add(frame_count as usize, Ordering::Relaxed);
-    // The range was split at 4 GiB above; credit each half to its zone.
-    if first_frame < dma_end {
-        ALLOC.node_total_frames_zoned[node][buddy::Zone::Dma32.index()]
-            .fetch_add((dma_end - first_frame) as usize, Ordering::Relaxed);
-    }
-    if normal_start < end_frame {
-        ALLOC.node_total_frames_zoned[node][buddy::Zone::Normal.index()]
-            .fetch_add((end_frame - normal_start) as usize, Ordering::Relaxed);
-    }
-    ALLOC
-        .total_frames
-        .fetch_add(frame_count as usize, Ordering::Relaxed);
-    ONLINE_NODE_MASK.fetch_or(1u64 << node, Ordering::AcqRel);
-    drop(zone_dma);
-    drop(zone_normal);
-    drop(ranges);
-    notify_memory_hotplug();
-    Ok(())
 }
 
 /// Remove an exact hotplug range after proving every frame is free.
@@ -2252,10 +2378,8 @@ pub fn offline_memory_range(start: PhysAddr, len: u64) -> Result<usize, MemoryHo
         .total_frames
         .fetch_sub(frame_count as usize, Ordering::Relaxed);
     ranges[index].online = false;
-    let still_online = ranges
-        .iter()
-        .any(|candidate| candidate.node == range.node && candidate.online);
-    FRAME_CACHE_HOTPLUG_BYPASS[range.node].store(still_online, Ordering::Release);
+    let bypass = hotplug_bypass_needed(&ranges, range.node);
+    FRAME_CACHE_HOTPLUG_BYPASS[range.node].store(bypass, Ordering::Release);
     if remaining == 0 {
         ONLINE_NODE_MASK.fetch_and(!(1u64 << range.node), Ordering::AcqRel);
     }
@@ -10058,12 +10182,14 @@ fn smoke_memory_blocks_persist_offline_topology() -> narf_kernel_test::TestResul
             len: MEMORY_BLOCK_SIZE / 2,
             node: 3,
             online: false,
+            pending: false,
         },
         HotplugRange {
             start: base + MEMORY_BLOCK_SIZE,
             len: MEMORY_BLOCK_SIZE,
             node: 4,
             online: true,
+            pending: false,
         },
     ];
     let blocks = memory_blocks_from_ranges(&[], &ranges);
