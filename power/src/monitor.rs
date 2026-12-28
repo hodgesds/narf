@@ -57,7 +57,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_acpi::ac_adapter::AcAdapterState;
 use narf_acpi::lid::LidState;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::laptop_state::LaptopStateSnapshot;
 use crate::service;
@@ -79,7 +79,9 @@ struct MonitorState {
     polls: u64,
 }
 
-static MONITOR: IrqSafeSpinLock<MonitorState> = IrqSafeSpinLock::new(MonitorState {
+/// The watcher writes this in the firmware domain; the shell, sysfs and the
+/// resume path read it in theirs, so the snapshot's strings are shared memory.
+static MONITOR: SharedRegistryLock<MonitorState> = SharedRegistryLock::new(MonitorState {
     prev_ac: None,
     prev_lid: None,
     latest: None,
@@ -284,6 +286,7 @@ pub fn __reset_for_test() {
 mod tests {
     use super::*;
     use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_lib::sync::IrqSafeSpinLock;
 
     fn test_info(last_full: u32) -> narf_acpi::battery::BatteryInfo {
         use narf_acpi::battery::{BatteryTech, PowerUnit};
@@ -360,6 +363,35 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("power/monitor", smoke_monitor_resume_diff_battery);
+
+    /// The watcher polls in the firmware domain; what it leaves is read and
+    /// dropped by everybody else.
+    fn smoke_monitor_snapshot_is_shared_memory() -> TestResult {
+        use narf_lib::id::DomainId;
+        use narf_scheduler::domain_scope::BuiltinDomainScope;
+        __reset_for_test();
+        {
+            let _watcher = BuiltinDomainScope::enter(DomainId::ACPI);
+            let snap = LaptopStateSnapshot {
+                extra_batteries: alloc::vec![(test_info(47_000), test_state(23_500, true))],
+                ..Default::default()
+            };
+            MONITOR.lock().latest = Some(snap.clone());
+        }
+        let _reader = BuiltinDomainScope::enter(DomainId::USERSPACE_K);
+        let shared = MONITOR
+            .lock()
+            .latest
+            .as_ref()
+            .is_some_and(|snap| narf_memory::is_shared(snap.extra_batteries.as_slice()));
+        let read = latest().is_some_and(|snap| snap.extra_batteries.len() == 1);
+        __reset_for_test();
+        if !shared || !read {
+            return TestResult::Fail("the cached snapshot is the watcher's own memory");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("power/monitor", smoke_monitor_snapshot_is_shared_memory);
 
     fn smoke_monitor_invalidate_keeps_baseline() -> TestResult {
         // `invalidate` clears the cached snapshot (the

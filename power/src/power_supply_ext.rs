@@ -385,6 +385,7 @@ pub fn register_extension(supply: &str, ext: Arc<dyn PowerSupplyExt>) -> Result<
     if ext.properties().is_empty() {
         return Err(FsError::InvalidData);
     }
+    narf_memory::debug_assert_shared(&*ext);
     let kobj = {
         let mut supplies = SUPPLIES.lock();
         let s = supplies

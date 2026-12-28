@@ -4003,6 +4003,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // registered as best-effort.
     narf_power::device_pm::register_device_pm_hibernation(
         "amdgpu",
+        narf_lib::id::DomainId::DRIVER_2,
         amdgpu_suspend_handler,
         amdgpu_resume_handler,
         narf_power::device_pm::HibernationFns {

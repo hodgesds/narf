@@ -112,7 +112,7 @@ pub fn subscribe<F>(cb: F)
 where
     F: Fn(&BatteryTripEvent) + Send + Sync + 'static,
 {
-    BATTERY_SUBS.lock().push(Box::new(cb));
+    BATTERY_SUBS.lock().push(narf_lib::sync::shared_box(cb));
 }
 
 /// Number of registered battery subscribers (debug helper).
