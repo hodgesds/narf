@@ -394,14 +394,12 @@ the governor of every CPU is `schedutil`.
 **The HWP notification** (`power/src/hwp_notify.rs`). A CPU with
 `X86_FEATURE_HWP_NOTIFY` interrupts when its guaranteed performance changes, and
 with `X86_FEATURE_HWP_HIGHEST_PERF_CHANGE` when its highest one does
-(`intel_pstate_enable_hwp_interrupt`). The interrupt comes through the thermal LVT
-entry (`narf_interrupts::x86_64::apic::enable_thermal_lvt`, vector 0xfa, `TRM` in
-`/proc/interrupts`), unless firmware takes thermal events in SMIs. 10 ms later the
-CPU's governor worker takes the capabilities over: `cpuinfo_max_freq`, the
-policy's limits and the request, capacity and rank follow
-(`intel_pstate_notify_work`). It then clears `IA32_HWP_STATUS`, before which the
-CPU does not interrupt again. The interrupt is off while the machine sleeps and
-while the CPU is offline.
+(`intel_pstate_enable_hwp_interrupt`). It is the thermal interrupt (§3.4c), whose
+handler asks for it first (`notify_hwp_interrupt`). 10 ms later the CPU's governor
+worker takes the capabilities over: `cpuinfo_max_freq`, the policy's limits and the
+request, capacity and rank follow (`intel_pstate_notify_work`). It then clears
+`IA32_HWP_STATUS`, before which the CPU does not interrupt again. The interrupt is
+off while the machine sleeps and while the CPU is offline.
 
 **A CPU goes offline** (`cpufreq_offline`, `cpufreq_online`; a step of
 `narf_scheduler::cpu_hotplug`). Before it stops, a CPU with an HWP policy asks for
@@ -2278,6 +2276,56 @@ kernel tests and `/sys/class/devfreq` stays empty; no cpufreq backend
 installs a `CpufreqSource` (no CPU OPP tables), so a CPU-following passive
 device fails with `-EPROBE_DEFER`; class devices have no `power/` group;
 `/sys/class/devfreq-event` is absent (no event provider).
+
+### 3.4c Intel's thermal interrupt (x86_64)
+
+`power/src/therm_throt.rs`, Linux `drivers/thermal/intel/therm_throt.c`.
+
+```rust
+pub fn init() -> bool;                       // the `thermal-throttle` initcall (Stage::Late)
+pub struct ThresholdHooks { core: Option<fn(u64)>, package: Option<fn(u64)>,
+    package_rate_control: Option<fn() -> bool> }   // platform_thermal_notify and so on
+pub fn set_threshold_hooks(hooks: ThresholdHooks);
+```
+
+An Intel CPU with `X86_FEATURE_ACPI` and `X86_FEATURE_ACC` interrupts when it
+begins to throttle because of its temperature (PROCHOT) and when it stops, for
+itself and, with `X86_FEATURE_PTS`, for its package. With `int_pln_enable` on the
+command line it does so for its power limit as well (`X86_FEATURE_PLN`). The
+interrupt is the thermal LVT entry's: vector 0xfa, `TRM` in `/proc/interrupts`. Its
+handler (`intel_thermal_interrupt`) asks for the HWP notification (§3.2), then for
+the core and then for the package.
+
+- **Firmware first.** The entry is read on the boot CPU before the APIC is set up
+  (`therm_lvt_init`). Where firmware had it as an SMI and has TM1 on, every CPU gets
+  firmware's value back, and the kernel hears of none of these events
+  (`intel_init_thermal`).
+- **Counts.** `/sys/devices/system/cpu/cpu<N>/thermal_throttle/` has
+  `core_throttle_count`, `core_throttle_max_time_ms` and
+  `core_throttle_total_time_ms`, the same three for `package_`, and with
+  `int_pln_enable` `core_power_limit_count` and `package_power_limit_count`. A CPU
+  that is more than 10 degrees below its limit when the handler runs had a short
+  spike. It is counted, and nothing more.
+- **While the CPU is hot** a work on it reads the temperature once a second
+  (`throttle_active_work`). It clears the PROCHOT log bit and no other
+  (`thermal_clear_package_intr_status`). When the average of the last three readings
+  is hotter than the one before, the log says that the CPU is throttled, at most
+  every five minutes. The work ends with the first reading that is cooler than at the
+  interrupt, with no PROCHOT since the last one, and the log says so if it said the
+  other.
+- **Thresholds.** Whoever sets the temperature thresholds of a CPU hears of them
+  through its hooks, in the interrupt.
+- **CPU hotplug and sleep.** This is a step of `narf_scheduler::cpu_hotplug`,
+  registered before that of cpufreq. A CPU that goes offline masks the entry, and its
+  works and its directory go (`thermal_throttle_offline`). The counts stay. A sleep
+  other than suspend-to-idle does the same with every CPU but the boot CPU. After any
+  sleep each CPU, the boot CPU too, has its registers written again.
+- **Locks.** A CPU's counts are under a lock of their own, which its handler takes. It
+  is not held while a call to another CPU is waited for, and what such a call runs
+  does not take it. The timer wheel's locks are taken inside it.
+
+A machine without these features has no handler and no directory, and none of its
+registers is touched.
 
 ### 3.5 Runtime PM for devices
 

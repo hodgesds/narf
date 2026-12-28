@@ -61,11 +61,11 @@ const MSR_IA32_MISC_ENABLE: u32 = 0x1a0;
 const MSR_IA32_PACKAGE_THERM_STATUS: u32 = 0x1b1;
 const MSR_IA32_PACKAGE_THERM_INTERRUPT: u32 = 0x1b2;
 
-// Both status registers, and both interrupt registers, have these bits in the
-// same place.
-/// `THERM_STATUS_PROCHOT`: throttled now, and `THERM_STATUS_PROCHOT_LOG`: or
-/// since the bit was cleared.
+// The registers of the core and of the package have these bits in the same place.
+
+/// `THERM_STATUS_PROCHOT`: the CPU is throttled.
 const STATUS_PROCHOT: u64 = 1 << 0;
+/// `THERM_STATUS_PROCHOT_LOG`: it was, since this bit was cleared.
 const STATUS_PROCHOT_LOG: u64 = 1 << 1;
 /// `THERM_LOG_THRESHOLD0` and `THERM_LOG_THRESHOLD1`.
 const LOG_THRESHOLDS: [u64; 2] = [1 << 7, 1 << 9];
@@ -83,8 +83,8 @@ const MISC_ENABLE_TM2: u64 = 1 << 13;
 const CHECK_INTERVAL: u64 = 300 * HZ;
 /// `THERM_THROT_POLL_INTERVAL`.
 const POLL_INTERVAL: u64 = HZ;
-/// The CPU is close to PROCHOT up to this many degrees below it. One that has
-/// more at the interrupt had a short spike, which is only counted.
+/// The most degrees below PROCHOT that are close to it. A CPU that has more at the
+/// interrupt had a short spike, which is only counted.
 const CLOSE: u8 = 10;
 
 /// `int_pln_enable`.

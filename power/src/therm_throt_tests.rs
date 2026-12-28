@@ -449,7 +449,7 @@ fn smoke_therm_throt_stops_with_its_cpu() -> TestResult {
 kernel_test_in!("power/therm_throt", smoke_therm_throt_stops_with_its_cpu);
 
 /// The messages, word for word.
-fn smoke_therm_throt_messages_are_linux_s() -> TestResult {
+fn smoke_therm_throt_messages_match_linux() -> TestResult {
     let text = |level: Level, throttled: bool| {
         let message = Message {
             cpu: 3,
@@ -468,7 +468,7 @@ fn smoke_therm_throt_messages_are_linux_s() -> TestResult {
     }
     TestResult::Pass
 }
-kernel_test_in!("power/therm_throt", smoke_therm_throt_messages_are_linux_s);
+kernel_test_in!("power/therm_throt", smoke_therm_throt_messages_match_linux);
 
 /// A machine without thermal monitoring has no handler, no directory and no hotplug
 /// work, and an interrupt or a CPU that comes and goes changes nothing.

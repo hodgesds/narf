@@ -204,6 +204,14 @@ pub unsafe fn apic::program_current_lvt_pc(vector: u8, masked: bool) -> bool;
 // a device whose firmware assigned it. False if there is none or it is in use.
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn apic::program_current_eilvt_nmi(offset: u8) -> bool;
+// intel_init_thermal: this CPU's thermal LVT entry becomes `VECTOR_THERMAL`, masked
+// until `mask_thermal_lvt(false)`. False where firmware takes thermal events in SMIs:
+// then the entry has again what firmware had there (therm_lvt_init). After an INIT
+// both are due again. `narf_power::therm_throt` owns the entry.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn apic::take_thermal_lvt() -> bool;
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn apic::mask_thermal_lvt(masked: bool);
 
 pub struct InterruptedUserState {
     // Native trap layout: x86 AX..SS, R8..R15 packed into the first 20 slots;
