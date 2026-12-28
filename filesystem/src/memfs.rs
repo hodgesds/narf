@@ -34,7 +34,7 @@ use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 use crate::tcb_map::{ArenaString, TcbMap};
 use narf_lib::mutex::Mutex;
-use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
+use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard, OnceLock};
 use narf_lib::tcb_arena::{TcbBox, TcbVec};
 
 use crate::posix_acl::{
@@ -46,6 +46,8 @@ use crate::{
     IIF_FLAGS, IIF_IGRACE, QIF_ALL, QIF_BLIMITS, QIF_BTIME, QIF_ILIMITS, QIF_INODES, QIF_ITIME,
     QIF_SPACE,
 };
+
+mod lock_order_tests;
 
 const PAGE_SIZE: u64 = 4096;
 const SECTORS_PER_PAGE: u64 = PAGE_SIZE / 512;
@@ -668,9 +670,10 @@ struct MemSuper {
     /// all on an allocation.
     quota_active: core::sync::atomic::AtomicBool,
     quotas: IrqSafeSpinLock<QuotaState>,
-    /// Held over a rename between two directories, from the look at how they
-    /// stand to each other to the move: Linux's `s_vfs_rename_mutex`. Nothing
-    /// else changes a [`MemDir::parent`].
+    /// Held over a rename or a link between two directories, from the look at
+    /// how they stand to each other to the move: Linux's `s_vfs_rename_mutex`.
+    /// Nothing else changes a [`MemDir::parent`] or takes two directories that
+    /// are not parent and child ([`MemDir::lock_rename`]).
     rename_lock: Mutex<()>,
     /// `sbinfo->mpol`: the policy that a new regular file starts with.
     mpol: IrqSafeSpinLock<Option<narf_memory::RangePolicy>>,
@@ -3725,6 +3728,32 @@ struct MemDir {
     xattrs: Xattrs,
 }
 
+/// The `entries` of two directories, taken by [`MemDir::lock_rename`].
+struct LockedPair<'a> {
+    // Dropped in this order. Each guard puts the interrupt state back that it
+    // found, so the one taken last goes first; the other way around,
+    // interrupts are on while `second` is still held.
+    second: IrqSafeSpinLockGuard<'a, DirMap>,
+    first: IrqSafeSpinLockGuard<'a, DirMap>,
+    /// `first` is the source's.
+    source_first: bool,
+    /// The child of the source that is or is above the destination, if any.
+    above_destination: Option<*const MemDir>,
+    /// The child of the destination that is or is above the source, if any.
+    above_source: Option<*const MemDir>,
+}
+
+impl LockedPair<'_> {
+    /// The source's entries and the destination's.
+    fn entries(&mut self) -> (&mut DirMap, &mut DirMap) {
+        if self.source_first {
+            (&mut self.first, &mut self.second)
+        } else {
+            (&mut self.second, &mut self.first)
+        }
+    }
+}
+
 impl Drop for MemDir {
     /// `shrink_dcache_for_umount`: a directory goes with what is in it.
     #[inline(never)]
@@ -3884,9 +3913,60 @@ impl MemDir {
         }
     }
 
+    /// Whether this directory's `entries` go before `other`'s when both are
+    /// taken: Linux `lock_two_directories`. See [`Self::lock_rename`].
+    fn locks_before(
+        &self,
+        other: &MemDir,
+        above_other: Option<*const MemDir>,
+        below_other: Option<*const MemDir>,
+    ) -> bool {
+        above_other.is_some()
+            || (below_other.is_none() && core::ptr::from_ref(self) < core::ptr::from_ref(other))
+    }
+
+    /// Take the `entries` of this directory and of `destination`, a different
+    /// one of the same filesystem: Linux `lock_rename`. The caller holds
+    /// [`MemSuper::rename_lock`], and drops what the pair returns before it.
+    ///
+    /// The order of every `entries` lock (`Documentation/filesystems/
+    /// directory-locking.rst`):
+    ///
+    /// 1. One directory: a create, an unlink, a link in it.
+    /// 2. A directory, then a child of it: `rmdir`, and a rename that
+    ///    replaces a directory. [`DirMap::kill`] is the only user.
+    /// 3. Two directories, here only and so only one pair at a time: the one
+    ///    above the other first, else by address; then, by rule 2, the
+    ///    directory that is replaced, which holds neither.
+    ///
+    /// So each waits only for a lock further down its branch, but for the one
+    /// holder of `rename_lock`, whose second directory is not above its first
+    /// one. By address alone, a rename out of a directory into its parent took
+    /// the two in the other order than an `rmdir` of that directory.
+    fn lock_rename<'a>(&'a self, destination: &'a MemDir) -> LockedPair<'a> {
+        let above_destination = self.child_towards(destination);
+        let above_source = destination.child_towards(self);
+        let source_first = self.locks_before(destination, above_destination, above_source);
+        let (first, second) = if source_first {
+            (self, destination)
+        } else {
+            (destination, self)
+        };
+        let first = first.entries.lock();
+        let second = second.entries.lock();
+        LockedPair {
+            second,
+            first,
+            source_first,
+            above_destination,
+            above_source,
+        }
+    }
+
     /// Whether `source` may take the place of `destination`. An empty directory
     /// that gives up its place takes no more names, so this is the last look
-    /// before the move.
+    /// before the move. The caller holds the `entries` of `destination`'s
+    /// parent ([`Self::lock_rename`], rule 2).
     fn validate_replacement(source: &Entry, destination: &Entry) -> Result<(), FsError> {
         match (source, destination) {
             (Entry::Dir(_), Entry::Dir(dir)) => dir.entries.lock().kill(),
@@ -3941,6 +4021,9 @@ impl MemDir {
             _destination_path_mutation = Some(crate::begin_path_mutation(destination, &[new_name]));
         }
 
+        // What the rename replaces goes once the locks, which keep interrupts
+        // off, are free: it can be the last of a large file.
+        let gone;
         // Every check runs before the maps change, so a refused rename
         // leaves each name at the readdir offset it held (`DirMap`).
         if core::ptr::eq(self, destination) {
@@ -3971,13 +4054,15 @@ impl MemDir {
             // The moved inode's name changed but its data did not, so it
             // takes a ctime stamp and no link-count change.
             Self::adjust_entry_nlink(&source, 0);
-            if let Some(replaced) = entries.insert(new_name.to_string(), source)? {
-                Self::adjust_entry_nlink(&replaced, -1);
-                if Self::entry_is_dir(&replaced) {
+            gone = entries.insert(new_name.to_string(), source)?;
+            if let Some(replaced) = &gone {
+                Self::adjust_entry_nlink(replaced, -1);
+                if Self::entry_is_dir(replaced) {
                     self.adjust_subdirs(-1);
                 }
             }
             drop(entries);
+            drop(gone);
             // The backing map moved; move the cached dentry with it. A
             // cold name (nothing cached) returns None and the next lookup
             // publishes fresh under the new name.
@@ -3986,21 +4071,10 @@ impl MemDir {
             return Ok(());
         }
 
-        // `lock_rename`: which name on either side is a directory that holds
-        // the other side.
-        let above_destination = self.child_towards(destination);
-        let above_source = destination.child_towards(self);
-        let self_first = (self as *const Self as usize) < (destination as *const Self as usize);
-        let (mut first, mut second) = if self_first {
-            (self.entries.lock(), destination.entries.lock())
-        } else {
-            (destination.entries.lock(), self.entries.lock())
-        };
-        let (source_entries, destination_entries) = if self_first {
-            (&mut first, &mut second)
-        } else {
-            (&mut second, &mut first)
-        };
+        let mut locked = self.lock_rename(destination);
+        // Which name on either side is a directory that holds the other side.
+        let (above_destination, above_source) = (locked.above_destination, locked.above_source);
+        let (source_entries, destination_entries) = locked.entries();
         if flags == RENAME_EXCHANGE {
             // Each name keeps its offset; the entries trade places.
             let (Some(old), Some(new)) = (
@@ -4019,8 +4093,7 @@ impl MemDir {
             core::mem::swap(old, new);
             self.adopt(old);
             destination.adopt(new);
-            drop(first);
-            drop(second);
+            drop(locked);
             if old_is_dir {
                 self.adjust_subdirs(-1);
                 destination.adjust_subdirs(1);
@@ -4050,19 +4123,42 @@ impl MemDir {
         let source_is_dir = Self::entry_is_dir(&source);
         Self::adjust_entry_nlink(&source, 0);
         destination.adopt(&source);
-        if let Some(replaced) = destination_entries.insert(new_name.to_string(), source)? {
-            Self::adjust_entry_nlink(&replaced, -1);
-            if Self::entry_is_dir(&replaced) {
+        gone = destination_entries.insert(new_name.to_string(), source)?;
+        if let Some(replaced) = &gone {
+            Self::adjust_entry_nlink(replaced, -1);
+            if Self::entry_is_dir(replaced) {
                 destination.adjust_subdirs(-1);
             }
         }
-        drop(first);
-        drop(second);
+        drop(locked);
+        drop(gone);
         if source_is_dir {
             self.adjust_subdirs(-1);
             destination.adjust_subdirs(1);
         }
         self.stamp_rename(destination);
+        Ok(())
+    }
+
+    /// `shmem_link` for a name in another directory. The caller holds
+    /// [`MemSuper::rename_lock`].
+    fn link_entry(
+        &self,
+        old_name: &str,
+        destination: &MemDir,
+        new_name: &str,
+    ) -> Result<(), FsError> {
+        let mut locked = self.lock_rename(destination);
+        let (source, target) = locked.entries();
+        if target.contains_key(new_name) {
+            return Err(FsError::Busy);
+        }
+        let linked = Self::clone_linkable(source.get(old_name).ok_or(FsError::NotFound)?)?;
+        target.check_room(new_name)?;
+        Self::adjust_entry_nlink(&linked, 1);
+        target.insert(new_name.to_string(), linked)?;
+        drop(locked);
+        destination.touch_dir_mtime();
         Ok(())
     }
 
@@ -4170,10 +4266,13 @@ impl DirOps for MemDir {
                 | Some(Entry::Special(_))
                 | Some(Entry::Node(_))
                 | Some(Entry::Fifo(_)) => {
-                    if let Some(entry) = g.remove(name) {
-                        Self::adjust_entry_nlink(&entry, -1);
+                    let gone = g.remove(name);
+                    if let Some(entry) = &gone {
+                        Self::adjust_entry_nlink(entry, -1);
                     }
                     drop(g);
+                    // Without the lock: it can be the last of a large file.
+                    drop(gone);
                     self.touch_dir_mtime();
                     Ok(())
                 }
@@ -4478,10 +4577,12 @@ impl DirOps for MemDir {
                 Some(Entry::Symlink(_)) => Err(FsError::InvalidPath),
                 Some(Entry::Fifo(_)) => Err(FsError::InvalidPath),
                 Some(Entry::Dir(d)) => {
+                    // The parent, then the child ([`MemDir::lock_rename`]).
                     d.entries.lock().kill()?;
-                    g.remove(name);
+                    let gone = g.remove(name);
                     self.adjust_subdirs(-1);
                     drop(g);
+                    drop(gone);
                     self.touch_dir_mtime();
                     Ok(())
                 }
@@ -4593,47 +4694,12 @@ impl DirOps for MemDir {
             if !Arc::ptr_eq(&self.superblock, &destination.superblock) {
                 return Err(FsError::InvalidPath);
             }
-            let _path_mutation = crate::begin_path_mutation(destination, &[new_name]);
-            let self_first = core::ptr::eq(self, destination)
-                || (self as *const Self as usize) < (destination as *const Self as usize);
-            let mut first = if self_first {
-                self.entries.lock()
-            } else {
-                destination.entries.lock()
-            };
             if core::ptr::eq(self, destination) {
-                if first.contains_key(new_name) {
-                    return Err(FsError::Busy);
-                }
-                let linked = Self::clone_linkable(first.get(old_name).ok_or(FsError::NotFound)?)?;
-                first.check_room(new_name)?;
-                Self::adjust_entry_nlink(&linked, 1);
-                first.insert(new_name.to_string(), linked)?;
-                drop(first);
-                self.touch_dir_mtime();
-                return Ok(());
+                return self.link(old_name, new_name).await;
             }
-            let mut second = if self_first {
-                destination.entries.lock()
-            } else {
-                self.entries.lock()
-            };
-            let (source, target) = if self_first {
-                (&mut first, &mut second)
-            } else {
-                (&mut second, &mut first)
-            };
-            if target.contains_key(new_name) {
-                return Err(FsError::Busy);
-            }
-            let linked = Self::clone_linkable(source.get(old_name).ok_or(FsError::NotFound)?)?;
-            target.check_room(new_name)?;
-            Self::adjust_entry_nlink(&linked, 1);
-            target.insert(new_name.to_string(), linked)?;
-            drop(first);
-            drop(second);
-            destination.touch_dir_mtime();
-            Ok(())
+            let _tree = self.superblock.rename_lock.lock().await;
+            let _path_mutation = crate::begin_path_mutation(destination, &[new_name]);
+            self.link_entry(old_name, destination, new_name)
         })
     }
 

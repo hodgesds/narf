@@ -1165,7 +1165,11 @@ pub async fn evict_inode_dentries(targets: &[usize]) -> usize;
   the superblock's `rename_lock`. Moving a directory below itself is
   `InvalidPath` (EINVAL), replacing one that holds the source `Busy`
   (ENOTEMPTY). A `MemDir` that was removed or replaced takes no more names
-  (`NotFound`, Linux `S_DEAD`).
+  (`NotFound`, Linux `S_DEAD`). Whoever holds the names of two directories took
+  them from above to below: `rmdir` and a rename that replaces a directory lock
+  the parent and then the child, and a rename between two directories, only
+  with `rename_lock` held, the one above the other first, else by address, and
+  the replaced one last (`MemDir::lock_rename`).
 - Path resolution first attempts an RCU dentry walk. Hash buckets are immutable
   QSBR publications keyed by directory identity and component name. Each step
   samples the child sequence and then validates the parent sequence, forming
