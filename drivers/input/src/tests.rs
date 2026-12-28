@@ -11364,7 +11364,7 @@ kernel_test_in!(
 );
 
 fn smoke_mt_descriptor_matches_touchscreen_collection() -> TestResult {
-    use crate::hid_multitouch::{__attach_synth_screen_for_test, MtClass, MtShape};
+    use crate::hid_multitouch::{MtClass, MtShape, __attach_synth_screen_for_test};
     let dev = __attach_synth_screen_for_test(MtClass::Default, 0);
     if dev.shape != MtShape::TouchScreen {
         return TestResult::Fail("expected TouchScreen shape on synth descriptor");
@@ -11964,8 +11964,8 @@ kernel_test_in!(
 
 fn smoke_mt_five_finger_contacts_emit_five_slot_events() -> TestResult {
     use crate::hid_multitouch::{
-        __attach_synth_pad_for_test, __build_ptp_decoded_for_test, __reset_registry_for_test,
-        MtClass,
+        MtClass, __attach_synth_pad_for_test, __build_ptp_decoded_for_test,
+        __reset_registry_for_test,
     };
     use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch};
     init_global_ring(64);
@@ -12010,8 +12010,8 @@ kernel_test_in!(
 
 fn smoke_mt_contact_release_emits_tracking_id_none() -> TestResult {
     use crate::hid_multitouch::{
-        __attach_synth_pad_for_test, __build_ptp_decoded_for_test, __reset_registry_for_test,
-        MtClass,
+        MtClass, __attach_synth_pad_for_test, __build_ptp_decoded_for_test,
+        __reset_registry_for_test,
     };
     use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch};
     init_global_ring(16);
@@ -12048,8 +12048,8 @@ kernel_test_in!(
 
 fn smoke_mt_button1_press_emits_pointer_left() -> TestResult {
     use crate::hid_multitouch::{
-        __attach_synth_pad_for_test, __build_ptp_decoded_for_test, __reset_registry_for_test,
-        MtClass,
+        MtClass, __attach_synth_pad_for_test, __build_ptp_decoded_for_test,
+        __reset_registry_for_test,
     };
     use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_pointer, PointerButtons};
     init_global_ring(16);
@@ -12080,8 +12080,8 @@ kernel_test_in!(
 
 fn smoke_mt_ptp_button2_external_left_button3_right() -> TestResult {
     use crate::hid_multitouch::{
-        __attach_synth_pad_for_test, __build_ptp_decoded_for_test, __reset_registry_for_test,
-        MtClass,
+        MtClass, __attach_synth_pad_for_test, __build_ptp_decoded_for_test,
+        __reset_registry_for_test,
     };
     use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_pointer, PointerButtons};
     init_global_ring(16);
@@ -12130,8 +12130,8 @@ kernel_test_in!(
 
 fn smoke_mt_class_pump_emits_btn_touch_and_tool_keys() -> TestResult {
     use crate::hid_multitouch::{
-        __attach_synth_pad_for_test, __build_ptp_decoded_for_test, __reset_registry_for_test,
-        MtClass,
+        MtClass, __attach_synth_pad_for_test, __build_ptp_decoded_for_test,
+        __reset_registry_for_test,
     };
     use narf_input::{__reset_global_ring_for_test, btn, init_global_ring, pop_button};
     init_global_ring(64);
@@ -12294,7 +12294,7 @@ kernel_test_in!(
 );
 
 fn smoke_mt_attach_clamps_max_contacts_to_slot_table() -> TestResult {
-    use crate::hid_multitouch::{__attach_synth_pad_for_test, MtClass, MAX_SLOTS};
+    use crate::hid_multitouch::{MtClass, __attach_synth_pad_for_test, MAX_SLOTS};
     // Issue #2800: admission above MAX_SLOTS must clamp, not
     // strand contacts in slots the pump cannot allocate.
     let dev = __attach_synth_pad_for_test(MtClass::Win8, 32);
@@ -12310,7 +12310,7 @@ kernel_test_in!(
 
 fn smoke_mt_win8_class_defaults_to_ten_contacts() -> TestResult {
     use crate::hid_mt_features::DEFAULT_MAX_CONTACTS;
-    use crate::hid_multitouch::{__attach_synth_pad_for_test, MtClass};
+    use crate::hid_multitouch::{MtClass, __attach_synth_pad_for_test};
     // Linux MT_DEFAULT_MAXCONTACT = 10 (issue #2800).
     if DEFAULT_MAX_CONTACTS != 10 {
         return TestResult::Fail("DEFAULT_MAX_CONTACTS should match Linux 10");
@@ -12329,8 +12329,8 @@ kernel_test_in!(
 
 fn smoke_mt_touchscreen_emits_abs_x_y_without_slot_first() -> TestResult {
     use crate::hid_multitouch::{
-        __attach_synth_screen_for_test, __build_screen_decoded_for_test, __reset_registry_for_test,
-        MtClass,
+        MtClass, __attach_synth_screen_for_test, __build_screen_decoded_for_test,
+        __reset_registry_for_test,
     };
     use narf_input::{__reset_global_ring_for_test, abs, init_global_ring, pop_absolute};
     init_global_ring(16);
@@ -12369,8 +12369,8 @@ fn smoke_mt_frame_emits_touch_events_per_slot() -> TestResult {
     // contact_id stays stable (no spurious release/re-acquire) and
     // that a fresh contact_id allocates a new slot.
     use crate::hid_multitouch::{
-        __attach_synth_pad_for_test, __build_ptp_decoded_for_test, __reset_registry_for_test,
-        MtClass,
+        MtClass, __attach_synth_pad_for_test, __build_ptp_decoded_for_test,
+        __reset_registry_for_test,
     };
     use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
     init_global_ring(16);
@@ -12469,8 +12469,8 @@ kernel_test_in!(
 
 fn smoke_mt_split_frame_two_packets_emit_once() -> TestResult {
     use crate::hid_multitouch::{
-        __attach_synth_pad_for_test, __build_ptp_decoded_full_for_test, __reset_registry_for_test,
-        MtClass,
+        MtClass, __attach_synth_pad_for_test, __build_ptp_decoded_full_for_test,
+        __reset_registry_for_test,
     };
     use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
     init_global_ring(32);
@@ -12520,8 +12520,8 @@ kernel_test_in!(
 
 fn smoke_mt_zero_count_continuation_completes_frame() -> TestResult {
     use crate::hid_multitouch::{
-        __attach_synth_pad_for_test, __build_ptp_decoded_full_for_test, __reset_registry_for_test,
-        MtClass,
+        MtClass, __attach_synth_pad_for_test, __build_ptp_decoded_full_for_test,
+        __reset_registry_for_test,
     };
     use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
     init_global_ring(16);
@@ -12558,8 +12558,8 @@ kernel_test_in!(
 
 fn smoke_mt_zero_count_new_frame_releases_contacts() -> TestResult {
     use crate::hid_multitouch::{
-        __attach_synth_pad_for_test, __build_ptp_decoded_full_for_test, __reset_registry_for_test,
-        MtClass,
+        MtClass, __attach_synth_pad_for_test, __build_ptp_decoded_full_for_test,
+        __reset_registry_for_test,
     };
     use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
     init_global_ring(16);
@@ -12603,8 +12603,8 @@ kernel_test_in!(
 
 fn smoke_mt_scan_time_groups_frames() -> TestResult {
     use crate::hid_multitouch::{
-        __attach_synth_pad_for_test, __build_ptp_decoded_full_for_test, __reset_registry_for_test,
-        MtClass,
+        MtClass, __attach_synth_pad_for_test, __build_ptp_decoded_full_for_test,
+        __reset_registry_for_test,
     };
     use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
     init_global_ring(16);
@@ -12650,8 +12650,8 @@ kernel_test_in!(
 
 fn smoke_mt_button_only_first_packet() -> TestResult {
     use crate::hid_multitouch::{
-        __attach_synth_pad_for_test, __build_ptp_decoded_full_for_test, __reset_registry_for_test,
-        MtClass,
+        MtClass, __attach_synth_pad_for_test, __build_ptp_decoded_full_for_test,
+        __reset_registry_for_test,
     };
     use narf_input::{
         __reset_global_ring_for_test, init_global_ring, pop_pointer, pop_touch, PointerButtons,
@@ -12690,8 +12690,8 @@ kernel_test_in!(
 
 fn smoke_mt_scan_time_change_flushes_partial_frame() -> TestResult {
     use crate::hid_multitouch::{
-        __attach_synth_pad_for_test, __build_ptp_decoded_full_for_test, __reset_registry_for_test,
-        MtClass,
+        MtClass, __attach_synth_pad_for_test, __build_ptp_decoded_full_for_test,
+        __reset_registry_for_test,
     };
     use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
     init_global_ring(32);
@@ -12732,8 +12732,8 @@ kernel_test_in!(
 
 fn smoke_mt_duplicate_contact_in_frame_emits_once() -> TestResult {
     use crate::hid_multitouch::{
-        __attach_synth_pad_for_test, __build_ptp_decoded_full_for_test, __reset_registry_for_test,
-        MtClass,
+        MtClass, __attach_synth_pad_for_test, __build_ptp_decoded_full_for_test,
+        __reset_registry_for_test,
     };
     use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
     init_global_ring(16);
@@ -12784,8 +12784,8 @@ kernel_test_in!(
 
 fn smoke_mt_single_packet_frame_unchanged_with_scan_time() -> TestResult {
     use crate::hid_multitouch::{
-        __attach_synth_pad_for_test, __build_ptp_decoded_full_for_test, __reset_registry_for_test,
-        MtClass,
+        MtClass, __attach_synth_pad_for_test, __build_ptp_decoded_full_for_test,
+        __reset_registry_for_test,
     };
     use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
     init_global_ring(16);
@@ -12817,8 +12817,8 @@ kernel_test_in!(
 
 fn smoke_mt_screen_split_frame_two_packets_emit_once() -> TestResult {
     use crate::hid_multitouch::{
-        __attach_synth_screen_for_test, __build_screen_decoded_full_for_test,
-        __reset_registry_for_test, MtClass,
+        MtClass, __attach_synth_screen_for_test, __build_screen_decoded_full_for_test,
+        __reset_registry_for_test,
     };
     use narf_input::{
         __reset_global_ring_for_test, abs, init_global_ring, pop_absolute, pop_touch, TouchState,
@@ -12875,7 +12875,7 @@ fn smoke_mt_apple_synth_descriptor_carries_scan_time() -> TestResult {
     // field present". The PTP canonical blob includes a Scan Time
     // field; verify the Apple class attach exposes it via the PTP
     // profile (the profile holds the parsed Field).
-    use crate::hid_multitouch::{__attach_synth_pad_for_test, MtClass, MtProfile};
+    use crate::hid_multitouch::{MtClass, MtProfile, __attach_synth_pad_for_test};
     let dev = __attach_synth_pad_for_test(MtClass::Apple, 0);
     match &dev.profile {
         MtProfile::Pad(p) => {
@@ -13023,7 +13023,7 @@ kernel_test_in!(
 );
 
 fn smoke_mt_screen_matches_legacy_touch_ring_stream() -> TestResult {
-    use crate::hid_multitouch::{__reset_registry_for_test, MtClass, MtShape};
+    use crate::hid_multitouch::{MtClass, MtShape, __reset_registry_for_test};
     use crate::i2c_hid_touch::{__build_decoded_for_test, __new_state_for_test, pump_report};
     use narf_hid::descriptor::parse;
     use narf_input::{
@@ -13228,8 +13228,8 @@ kernel_test_in!(
 
 fn smoke_mt_hover_keeps_slot_alive() -> TestResult {
     use crate::hid_multitouch::{
-        __attach_synth_pad_for_test, __build_ptp_decoded_flags_for_test, __reset_registry_for_test,
-        MtClass,
+        MtClass, __attach_synth_pad_for_test, __build_ptp_decoded_flags_for_test,
+        __reset_registry_for_test,
     };
     use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
     init_global_ring(32);
@@ -13286,8 +13286,8 @@ kernel_test_in!(
 
 fn smoke_mt_confidence_contact_id_slot() -> TestResult {
     use crate::hid_multitouch::{
-        __attach_synth_pad_for_test, __build_ptp_decoded_flags_for_test, __reset_registry_for_test,
-        MtClass,
+        MtClass, __attach_synth_pad_for_test, __build_ptp_decoded_flags_for_test,
+        __reset_registry_for_test,
     };
     use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
     init_global_ring(32);
@@ -13338,8 +13338,8 @@ kernel_test_in!(
 
 fn smoke_mt_apple_contact_id_minus_one_slot() -> TestResult {
     use crate::hid_multitouch::{
-        __attach_synth_pad_for_test, __build_ptp_decoded_flags_for_test, __reset_registry_for_test,
-        MtClass,
+        MtClass, __attach_synth_pad_for_test, __build_ptp_decoded_flags_for_test,
+        __reset_registry_for_test,
     };
     use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
     init_global_ring(32);
@@ -13378,8 +13378,8 @@ kernel_test_in!(
 
 fn smoke_mt_screen_nsmu_sweep_releases_unseen() -> TestResult {
     use crate::hid_multitouch::{
-        __attach_synth_screen_for_test, __build_screen_decoded_flags_for_test,
-        __reset_registry_for_test, MtClass,
+        MtClass, __attach_synth_screen_for_test, __build_screen_decoded_flags_for_test,
+        __reset_registry_for_test,
     };
     use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
     init_global_ring(32);
@@ -13424,8 +13424,8 @@ kernel_test_in!(
 
 fn smoke_mt_sticky_timer_arms_and_expires() -> TestResult {
     use crate::hid_multitouch::{
-        __attach_synth_pad_for_test, __build_ptp_decoded_for_test, __reset_registry_for_test,
-        MtClass,
+        MtClass, __attach_synth_pad_for_test, __build_ptp_decoded_for_test,
+        __reset_registry_for_test,
     };
     use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
     init_global_ring(32);
@@ -15221,8 +15221,8 @@ fn smoke_hid_goodix_nsmu_class_attach_synthesises_release() -> TestResult {
     // contact the next frame stops reporting — the GT7868Q
     // behaviour Linux's class exists for.
     use crate::hid_multitouch::{
-        __attach_synth_pad_for_test, __build_ptp_decoded_for_test, __reset_registry_for_test,
-        MtClass, MtQuirks,
+        MtClass, MtQuirks, __attach_synth_pad_for_test, __build_ptp_decoded_for_test,
+        __reset_registry_for_test,
     };
     use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
     init_global_ring(16);

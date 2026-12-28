@@ -621,7 +621,7 @@ pub fn acquire(map: &LockMap, nest: u8) {
             let held = cpu.held.view();
             CHECKER.before(held, map, nest, by)?;
             CHECKER.taken(held, map, nest, true, by);
-            Ok(())
+            Ok::<(), Again>(())
         },
         Location::caller(),
     );

@@ -354,7 +354,7 @@ fn with_scheduled_disk(
     topo: BlockTopology,
     f: impl FnOnce(&Rig) -> Result<(), &'static str>,
 ) -> TestResult {
-    use crate::disk_policy::{__set_policy_for_test, DiskPolicy};
+    use crate::disk_policy::{DiskPolicy, __set_policy_for_test};
     crate::dispatch::__cancel_work_for_test();
     let snap = crate::registry::__snapshot_for_test();
     crate::registry::__reset_for_test();
@@ -578,7 +578,7 @@ kernel_test_in!("block/queue-knobs", smoke_block_knobs_queued_split);
 /// `trim`, which holds the CPU for the device round trip. The pieces are the
 /// sync path's, one at the device at a time, each counted as a discard.
 fn smoke_block_discard_waits_in_the_queue() -> TestResult {
-    use crate::disk_policy::{__set_policy_for_test, DiskPolicy};
+    use crate::disk_policy::{DiskPolicy, __set_policy_for_test};
     use crate::queue::OffsetQueue;
     use crate::BlockDevice as _;
     with_disk("kq-discard0", 8, topo(), |rig| {
