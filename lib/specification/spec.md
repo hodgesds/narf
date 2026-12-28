@@ -107,8 +107,8 @@ impl<T> IrqSafeTicketSpinLock<T> {
 /// spinning, or zero when no throttled contention is active.
 pub fn contended_irq_lock(cpu: usize) -> usize;
 
-/// How many IRQ-safe locks this CPU holds; ask with IRQs off. Counted only on
-/// aarch64, where a system call has IRQs off without a lock; `None` elsewhere.
+/// How many IRQ-safe locks this CPU holds; ask with IRQs off. Counted on
+/// x86_64 and aarch64; `None` in host builds.
 pub fn irq_safe_locks_held() -> Option<u32>;
 
 pub struct Mutex<T>(…);                    // async; await-safe, uses scheduler waker

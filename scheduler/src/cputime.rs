@@ -365,10 +365,6 @@ impl TaskCputime {
         self.load.count_on(cpu, demand, &QUEUES);
     }
 
-    pub(crate) fn is_fair(&self) -> bool {
-        self.fair.load(Ordering::Relaxed)
-    }
-
     /// Whether the task has a policy that Linux tracks the load of: not a
     /// real-time or deadline one.
     pub fn set_fair(&self, fair: bool) {

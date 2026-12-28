@@ -2098,6 +2098,8 @@ pub struct TaskSpec {
     a thread is accounted away from its cache); who balances counts the threads in
     the queues of the hinted CPUs, at most 32 in each, and takes back a hint that
     no longer holds. Linux keeps the counts as tasks come and go (`llc_counts`).
+    This comes before the steal strategy orders its victims; only the strategy's
+    `allow_steal` has a say.
   - *Refusal* (`migrate_degrades_llc`): otherwise an idle CPU of another cache
     leaves a waiting thread that `can_migrate_llc` keeps where it is, for as long
     as that says so. It wakes an idle CPU of the thread's cache for it. A thread
@@ -2577,8 +2579,9 @@ pub fn register_step(step: Step);
   a write to `/sys/devices/system/cpu/cpu<N>/online` (`power/src/cpu_online.rs`).
   The boot CPU stays, as does every CPU of a machine whose architecture installed
   no `PhysicalHooks` (`hotpluggable`). `Busy` means that a realtime reservation is
-  bound to the CPU, that every other CPU is isolated, or that the CPU's executor
-  stayed in one poll for 2 s; then the CPU goes on as before.
+  bound to the CPU, that every other CPU is isolated, that the other CPUs have too
+  little bandwidth for the deadline tasks (`dl_bw_deactivate`), or that the CPU's
+  executor stayed in one poll for 2 s; then the CPU goes on as before.
 - The order is Linux's. The steps' `offline` runs while the CPU still runs tasks
   (cpufreq). The caller leaves the CPU, whose executor then stops between two
   polls. Its tasks move, its device interrupts move (`PhysicalHooks::dying`), and
@@ -2600,8 +2603,8 @@ pub fn register_step(step: Step);
   between-polls acknowledgement before inspecting its queue. The target's
   run loop cannot overwrite a lifecycle state with a late Active/Idle edge and
   remains logically parked while Draining/Offline. A bounded acknowledgement
-  timeout or a realtime reservation returns `HotPlugError::Busy`; otherwise the core
-  migrates the queue without holding source and destination locks together
+  timeout, a realtime reservation or too little deadline bandwidth on the other
+  CPUs returns `HotPlugError::Busy`; otherwise the core migrates the queue without holding source and destination locks together
   before publishing `Offline`. Its hrtimers, its timer-wheel timers and the
   objects it retired to RCU (`rcu::migrate_callbacks`) move to the calling CPU.
   The target sees to those objects before it acknowledges, and takes no RCU
@@ -2857,7 +2860,7 @@ contract.
   (`-1`: no limit). Bandwidth is given back when a task leaves the class or ends,
   at its 0-lag time (`inactive_task_timer`). A CPU goes offline only if the others
   have enough for the deadline tasks (`dl_bw_deactivate`). Each CPU also counts
-  what its tasks have reserved (`this_bw`) and what of it is in use
+  what its tasks and its server have reserved (`this_bw`) and what of it is in use
   (`running_bw`). A task with `SCHED_FLAG_RECLAIM` uses its runtime up slower by
   the rest (`grub_reclaim`).
 - **Placement** (`deadline::balance`). With N CPUs those with the N earliest

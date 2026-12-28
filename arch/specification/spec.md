@@ -74,9 +74,11 @@ is masked, preserving the caller's final wake check until it restores IRQs.
 the order 0x1F, 0x80000026, 0x0B. It decodes the AMD CCD and socket
 levels into the tile and die domains used by x86 topology consumers.
 
-`x86_64::cache_topology::current_llc_id() -> Option<u64>` returns an opaque
-CPUID-derived last-data-cache identity for cold per-CPU topology discovery.
-It uses extended APIC IDs and cache-sharing geometry (including early Zen's
+`x86_64::cache_topology::current_llc() -> Option<LastLevelCache>` returns the
+size in bytes (`bytes`) and an opaque CPUID-derived identity (`id`) of this CPU's
+last data cache, for cold per-CPU topology discovery. `current_llc_id()` is the
+identity alone. Every CPU with deterministic cache leaves has one; for the L3 of
+an AMD CPU before Zen the node ID stands in. It uses extended APIC IDs and cache-sharing geometry (including early Zen's
 CCX rule). Unsupported or untrustworthy topology returns `None`; callers must
 not substitute a NUMA node and report it as an LLC.
 The BSP and each AP publish a snapshot on the owning CPU during startup.

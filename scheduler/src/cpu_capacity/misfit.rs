@@ -544,6 +544,10 @@ fn balance_from_tick(cpu: usize) {
     {
         return;
     }
+    // "Migrating misfit tasks from current CPU to CPU with a better fit.
+    // Prioritize that over LLC preference." The other kind of move does not come
+    // before it (`alb_break_llc`).
+    let keeps_cache = |dst: usize| !is_marked(cpu) && crate::cache_aware::push_breaks(cpu, dst);
     let state = &STATES[cpu];
     let asked = match state.asked.load(Ordering::Relaxed) {
         0 => None,
@@ -553,7 +557,7 @@ fn balance_from_tick(cpu: usize) {
     };
     let asked =
         asked.filter(|&dst| with_pass(cpu, false, now, |pass| pass.source(dst, true)) == Some(cpu));
-    if let Some(dst) = asked {
+    if let Some(dst) = asked.filter(|&dst| !keeps_cache(dst)) {
         crate::push_misfit(cpu, task, dst);
         return;
     }
@@ -567,7 +571,7 @@ fn balance_from_tick(cpu: usize) {
     state
         .next
         .store(now.saturating_add(interval), Ordering::Relaxed);
-    if let Some(dst) = found {
+    if let Some(dst) = found.filter(|&dst| !keeps_cache(dst)) {
         crate::push_misfit(cpu, task, dst);
     }
 }

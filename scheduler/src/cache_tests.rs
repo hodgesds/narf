@@ -12,6 +12,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::cpumask::CpuMask;
 
 use crate::affinity::CpuId;
+use crate::cpu_capacity::Need;
 use crate::fork_balance::{find_dst_cpu, Capacities, Request, RunQueue};
 use crate::topology::SchedTopology;
 use crate::tunables::DEFAULT_LLC_SIZE_BIAS_PCT;
@@ -97,7 +98,7 @@ impl New {
                 },
             },
             capacities: topology.asym_capacity().then_some(Capacities {
-                util: 0,
+                need: Need::unclamped(0),
                 capacity_of: &|cpu| u64::from(topology.cpu_capacity(cpu)),
             }),
         })

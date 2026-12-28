@@ -458,7 +458,12 @@ fn cache_scale(step: u64) -> Option<u64> {
 
 /// `sd_llc_size`: the CPUs of the cache of `cpu` that balancing uses.
 fn llc_cpus(topology: &SchedTopology, cpu: usize) -> u64 {
-    isolation::balanced(topology.llc_span(cpu)).count() as u64
+    let span = isolation::balanced(topology.llc_span(cpu));
+    // The CPUs of a test's model need not be online.
+    if core::ptr::eq(topology, topology::current()) {
+        return (span & narf_lib::smp::online_bitmap()).count() as u64;
+    }
+    span.count() as u64
 }
 
 /// `invalid_llc_nr`: a process with one thread has nothing to gather, and one
@@ -756,6 +761,21 @@ pub(crate) fn slot_prefers(slot: &crate::TaskSlot, cpu: usize) -> bool {
     !matches!(slot.spec.class, SchedClass::Realtime | SchedClass::Deadline)
         && (slot.awake.cputime.as_deref())
             .is_some_and(|task| prefers(topology::current(), task, cpu))
+}
+
+/// Linux `alb_break_llc` for the task that runs alone on this CPU: whether a move
+/// to `dst` for the sake of the load would take it out of the cache that its
+/// process prefers.
+pub(crate) fn push_breaks(cpu: usize, dst: usize) -> bool {
+    let topology = topology::current();
+    if !active() || topology.share_llc(cpu, dst) {
+        return false;
+    }
+    let mut prefers_this = false;
+    crate::cputime::with_running_task(|task| {
+        prefers_this = task.is_fair() && prefers(topology, task, cpu);
+    });
+    prefers_this
 }
 
 // ── Which CPUs run tasks that prefer another cache ───────────────────────────

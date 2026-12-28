@@ -2752,7 +2752,7 @@ A privileged `SCHED_DEADLINE` request is admitted (`EBUSY` when the CPUs have no
 bandwidth left for it) and runs as the scheduler's specification says
 (`scheduler/specification/spec.md` §3, "`SCHED_DEADLINE` and the deadline
 server"). `SCHED_FLAG_DL_OVERRUN` sends `SIGXCPU` to the process, and
-`SCHED_FLAG_RECLAIM` lets the task use what others leave. Util-clamp returns `EOPNOTSUPP`; `sched_attr` remains VER0. `SCHED_EXT` is
+`SCHED_FLAG_RECLAIM` lets the task use what others leave. `SCHED_EXT` is
 recognised by priority-range queries and rejected as a settable policy.
 `ioprio_set(2)` rejects undefined classes and `IOPRIO_CLASS_NONE` with a
 level (`EINVAL`), and applies `set_task_ioprio`'s owner check (`EPERM`).

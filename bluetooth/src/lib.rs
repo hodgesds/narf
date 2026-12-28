@@ -79,6 +79,7 @@ pub mod hfp;
 pub mod hid_profile;
 pub mod hogp;
 pub mod hogp_client;
+mod identity;
 pub mod iso;
 pub mod iso_conn;
 pub mod iso_socket;

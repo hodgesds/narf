@@ -298,12 +298,14 @@ pub(crate) fn refresh() {
     if !CAPACITIES.load(Ordering::Acquire) {
         return;
     }
-    let no_turbo = crate::cpufreq_boost::no_turbo();
-    let cpus = {
+    // Sets the driver up, if nobody has.
+    let _ = crate::cpufreq_boost::no_turbo();
+    let (cpus, no_turbo) = {
         let _lock = LOCK.lock();
+        let no_turbo = crate::cpufreq_boost::no_turbo();
         let cpus = crate::cpufreq::hwp_cpus().perfs;
         tell_capacities(&cpus, no_turbo);
-        cpus
+        (cpus, no_turbo)
     };
     // `hybrid_register_all_perf_domains` and `hybrid_update_perf_domain`, unless
     // no CPU reports any performance. They look at the capacities themselves,

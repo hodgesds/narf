@@ -213,7 +213,18 @@ pub fn add_current_cpu() -> bool {
     let own = IdRegs::current();
     let before = common();
     if FINAL.load(Ordering::Acquire) {
-        return own.keeps(before, MISMATCHED_CTR.load(Ordering::Relaxed));
+        if !own.keeps(before, MISMATCHED_CTR.load(Ordering::Relaxed)) {
+            return false;
+        }
+        // `cpuinfo_detect_icache_policy`: one VIPT cache makes the system alias.
+        if (own.ctr >> CTR_L1IP_SHIFT) & 0b11 == CTR_L1IP_VIPT {
+            let others = before.ctr & !(0b11 << CTR_L1IP_SHIFT);
+            CTR.store(
+                others | (CTR_L1IP_VIPT << CTR_L1IP_SHIFT),
+                Ordering::Release,
+            );
+        }
+        return true;
     }
     let after = before.common(own);
     let strict = after.ctr & CTR_STRICT;

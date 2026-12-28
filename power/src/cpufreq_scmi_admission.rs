@@ -199,7 +199,7 @@ pub fn admit_scmi_domain(
     if facts.cpu_count == 0 {
         return Err(ScmiAdmissionError::NoCpus);
     }
-    if facts.min_level >= facts.max_level {
+    if facts.min_level > facts.max_level {
         return Err(ScmiAdmissionError::BadLevelRange);
     }
     if facts.sustained_level < facts.min_level || facts.sustained_level > facts.max_level {
@@ -328,7 +328,7 @@ mod tests {
             Err(ScmiAdmissionError::NoCpus)
         );
         let mut f = facts();
-        f.min_level = 300;
+        f.min_level = 301;
         assert_eq!(
             admit_scmi_domain(&f, &levels()),
             Err(ScmiAdmissionError::BadLevelRange)

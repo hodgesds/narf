@@ -1860,9 +1860,9 @@ pub(crate) mod tests {
     // SCHED_DEADLINE sits above SCHED_FIFO 99, orders by earliest
     // absolute deadline, throttles on CBS runtime exhaustion (with an
     // overrun record), and replenishes at the start of its next period.
-    // The reservations are in billions of cycles: a period that begins a
-    // few million cycles after the real clock's present time has begun by
-    // the time the fixture asserts the throttle on a slow or emulated CPU.
+    // The reservations are long: a period that begins a few million cycles after
+    // the real clock's present time has begun by the time the fixture asserts the
+    // throttle on a slow or emulated CPU.
     fn smoke_user_deadline_preempts_fifo99_throttles_and_replenishes() -> TestResult {
         crate::__reset_queues_for_test();
         let result = deadline_after_fifo99();
@@ -1878,8 +1878,12 @@ pub(crate) mod tests {
         let late = slot();
         let early = slot();
         configure(&fifo, UserPolicy::Fifo, 99, &grant);
-        configure_dl(&late, 1_000_000_000, 9_000_000_000, 10_000_000_000, &grant);
-        configure_dl(&early, 1_000_000_000, 2_000_000_000, 10_000_000_000, &grant);
+        // A task whose deadline comes before its period is over does not run in
+        // the time between the two, as if it had run at cycle 0
+        // (`dl_check_constrained_dl`). That time is over by now with this.
+        let unit = (narf_time::now_cycles() / 16).min(1_000_000_000);
+        configure_dl(&late, unit, 9 * unit, 10 * unit, &grant);
+        configure_dl(&early, unit, 2 * unit, 10 * unit, &grant);
         let fifo_id = fifo.id;
         let late_id = late.id;
         let early_id = early.id;
@@ -1895,7 +1899,7 @@ pub(crate) mod tests {
         // The runtime, or more where the CPU gets less done.
         let whole =
             |slot: &crate::TaskSlot| budget_view(slot, narf_time::now_cycles()).remaining_cycles;
-        charge(&early, cpu, whole(&early));
+        charge(&early, cpu, whole(&early).saturating_mul(2));
         if budget_view(&early, narf_time::now_cycles()).eligibility != BudgetEligibility::Throttled
         {
             return TestResult::Fail("exhausted DL runtime did not throttle");
@@ -1908,7 +1912,7 @@ pub(crate) mod tests {
         if late.id != late_id {
             return TestResult::Fail("throttled DL task blocked the next DL task");
         }
-        charge(&late, cpu, whole(&late));
+        charge(&late, cpu, whole(&late).saturating_mul(2));
         q.push_back(late);
         let fifo = pick(&mut q);
         if fifo.id != fifo_id {
@@ -1918,7 +1922,7 @@ pub(crate) mod tests {
         // The deadline comes before the period is over. Then there is runtime
         // again.
         let early = q.iter().find(|slot| slot.id == early_id).unwrap();
-        let period_ends = abs_deadline + 8_000_000_000;
+        let period_ends = abs_deadline + 8 * unit;
         let view = budget_view(early, abs_deadline);
         if view.eligibility != BudgetEligibility::Throttled
             || view.replenish_at_cycles != Some(period_ends)
@@ -1926,7 +1930,7 @@ pub(crate) mod tests {
             return TestResult::Fail("DL runtime did replenish before the next period");
         }
         let view = budget_view(early, period_ends);
-        if view.eligibility != BudgetEligibility::Eligible || view.remaining_cycles < 500_000_000 {
+        if view.eligibility != BudgetEligibility::Eligible || view.remaining_cycles < unit / 2 {
             return TestResult::Fail("DL runtime did not replenish in the next period");
         }
         TestResult::Pass

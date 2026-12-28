@@ -3850,7 +3850,7 @@ pub(crate) fn clear_need_resched(cpu: usize) {
 // idle (`group_smt_balance`).
 // There the idle CPU's balance pass finds nothing to detach and has the busy
 // CPU's stopper push its running task (`rq->active_balance`, `rq->push_cpu`).
-// The third case, a task that needs a bigger CPU, is `cpu_capacity::misfit`'s,
+// The fourth case, a task that needs a bigger CPU, is `cpu_capacity::misfit`'s,
 // which has the move done here.
 //
 // Here the busy CPU decides on its own tick, where Linux also evaluates the
@@ -3862,9 +3862,9 @@ pub(crate) fn clear_need_resched(cpu: usize) {
 // destination through `enqueue_on(.., Migrated)` instead of back to this
 // CPU's queue. Every word below is written by its own CPU only.
 
-/// Linux `rq->active_balance` and `rq->push_cpu` for one CPU, with the two
+/// Linux `rq->active_balance` and `rq->push_cpu` for one CPU, with the three
 /// words of its multi-core domain the decision needs (`sd->last_balance` plus
-/// the interval, and `sd->nr_balance_failed`).
+/// the interval, and `sd->nr_balance_failed` for each of two reasons).
 #[repr(align(64))]
 struct ActiveBalance {
     /// Destination CPU + 1; zero when no push is pending. With
@@ -4000,8 +4000,9 @@ fn active_balance_from_tick(cpu: usize) {
                 return push;
             }
             // `llc_balance`: asym packing and a task that is too big for its CPU
-            // come first. `group_classify`: `group_smt_balance` comes after.
-            let to_cache = || {
+            // come first. `group_classify`: `group_smt_balance` comes after,
+            // unless asym packing makes it immediate.
+            let mut to_cache = || {
                 if cpu_capacity::misfit::is_marked(cpu) || !cache_aware::insists(cache_failed) {
                     return None;
                 }
@@ -4425,7 +4426,6 @@ pub(crate) fn scheduler_on_tick(current_id: u64, elapsed: u64) {
     if cpu >= CURRENT_SCHED.len() {
         return;
     }
-    deadline::tick(cpu);
     let snap = &CURRENT_SCHED[cpu];
     if snap.id.load(Ordering::Relaxed) != current_id {
         return;
@@ -5391,11 +5391,12 @@ pub(crate) fn kick_idle_balance_from_tick() {
     if cpu >= narf_lib::percpu::MAX_CPUS {
         return;
     }
-    // A task running alone is moved by its own CPU ([`active_balance_from_tick`]);
-    // the rest of this function offers queued work to an idle CPU.
+    deadline::tick(cpu);
+    energy::tick(cpu, || current_is_fair(cpu));
     let now = narf_time::now_cycles();
     cache_aware::tick(cpu, now);
-    energy::tick(cpu, || current_is_fair(cpu));
+    // A task running alone is moved by its own CPU ([`active_balance_from_tick`]);
+    // the rest of this function offers queued work to an idle CPU.
     active_balance_from_tick(cpu);
     cpu_capacity::misfit::from_tick(cpu);
     refresh_idle_scan(cpu, now);
@@ -10480,7 +10481,13 @@ fn note_fresh_wake(cell: &WakeCell, home: u32) {
 #[inline]
 fn note_energy_wake(cell: &WakeCell) {
     if energy::enabled() {
-        energy::note_runnable(cell, cell.cpu.load(Ordering::Acquire) as usize);
+        let home = cell.cpu.load(Ordering::Acquire) as usize;
+        energy::note_runnable(cell, home);
+        // A wake that cannot look for a CPU now has the enqueue do it.
+        let unplaced = energy::in_charge()
+            && !narf_arch::current::asm::interrupts_enabled()
+            && !isolation::is_isolated(home);
+        cell.unplaced.store(unplaced, Ordering::Relaxed);
     }
 }
 
@@ -11047,9 +11054,6 @@ fn wake_by_capacity(cell: *const WakeCell, home: u32, task: u64, notified: Optio
     // `wake_place_and_kick` pins for that call.
     let wakee = unsafe { &*cell };
     if !narf_arch::current::asm::interrupts_enabled() {
-        if energy::in_charge() {
-            wakee.unplaced.store(true, Ordering::Relaxed);
-        }
         return false;
     }
     let topology = topology::current();
@@ -12272,7 +12276,7 @@ unsafe fn restore_active_address_space_root(root: u64, cpu: usize) {
     });
 }
 
-#[cfg(all(target_arch = "aarch64", any(test, feature = "kernel-test")))]
+#[cfg(target_arch = "aarch64")]
 #[inline]
 unsafe fn read_active_address_space_root() -> u64 {
     // SAFETY: forwarded EL1 contract.
@@ -13676,7 +13680,9 @@ pub fn local_node() -> Option<u32> {
 /// `NumaAwareSteal` reproduces the pre-Wave-F two-phase
 /// same-NUMA-node-first / cross-node round-robin scan byte-for-byte;
 /// alternative strategies (e.g. `RandomSteal`) can be installed under
-/// a `Cap<Steal, Grant>`.
+/// a `Cap<Steal, Grant>`. A task that waits away from the cache of its process
+/// comes first ([`steal_for_cache`]): there the strategy has only its
+/// `allow_steal` to say.
 ///
 /// **Lock order**: snapshot the steal strategy out of
 /// `steal::STEAL` first, drop that lock, then walk victims. Calling
