@@ -5167,7 +5167,11 @@ namespace (`narf_lib::sysctl::conntrack::of`), with Linux's defaults in a new
 one. Their files (`narf_userspace::conntrack_sysctl`) belong to the namespace's
 root (`net_ctl_set_ownership`), and `CAP_NET_ADMIN` over it is as good
 (`net_ctl_permissions`). There is nothing for features that connection tracking
-does not have.
+does not have. `/proc/sys/net/ipv4/tcp_shrink_window`,
+`tcp_workaround_signed_windows`, `tcp_app_win`, `tcp_max_tw_buckets`, `tcp_rfc1337`, `tcp_tw_reuse`,
+`tcp_tw_reuse_delay`, `tcp_pingpong_thresh`, `tcp_comp_sack_delay_ns`,
+`tcp_comp_sack_slack_ns` and `tcp_comp_sack_nr` are of the same kind (`narf_lib::sysctl::tcp_net::of`,
+`narf_userspace::tcp_net_files`).
 All network tables registered with `procfs::net::register_table` appear under
 `/proc/net`, `/proc/<pid>/net` and the corresponding thread directories.
 `ProcFile::net_view` binds the open file to the calling thread (`None`) or
@@ -5189,8 +5193,12 @@ the solicited-node groups of the addresses and those of all routers. `mcfilter6`
 heading alone.
 
 `/proc/net/tcp` rows follow Linux `get_tcp4_sock` column order through the
-congestion-window and slow-start-threshold tail. Timer, probe, RTO, delayed-ACK,
-and congestion values come from the TCP snapshot hook. The uid and inode
+congestion-window and slow-start-threshold tail, and `/proc/net/tcp6` rows are the
+same with IPv6 addresses. The row of a half-open connection of a listener and of
+one without a socket in TIME-WAIT or FIN-WAIT-2 (`TcpRow`) ends after the reference count (`get_openreq4`,
+`get_timewait4_sock`), and `sockstat` counts neither as a socket in use. Timer,
+probe, RTO, delayed-ACK, and congestion values come from the TCP snapshot hook. The
+uid and inode
 columns of `/proc/net/{tcp,tcp6,udp,udp6}` are the owning socket's `sk_uid`
 (creator fsuid) and sockfs inode — the inode `/proc/<pid>/fd/<n>` names as
 `socket:[ino]`; a TCB that outlives its socket, and kernel-internal endpoints,

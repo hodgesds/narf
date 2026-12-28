@@ -66,7 +66,9 @@ use crate::pkt::{
     set_ipv4_checksum, write_eth_header, write_ipv4_header, ETHERTYPE_IPV4, ETH_HDR_LEN,
     IPV4_HDR_LEN, IP_PROTO_TCP,
 };
-use crate::pkt_tcp::{ipv4_pseudo_checksum, TcpHeader, FLAG_ACK, FLAG_FIN, FLAG_SYN, TCP_HDR_MIN};
+use crate::pkt_tcp::{
+    ipv4_pseudo_checksum, TcpHeader, FLAG_ACK, FLAG_FIN, FLAG_PSH, FLAG_SYN, TCP_HDR_MIN,
+};
 use crate::route;
 use crate::tcp::congestion::{CcState, CongestionControl, Cubic, LossEvent, Reno};
 use crate::tcp::core::{
@@ -76,6 +78,7 @@ use crate::tcp::core::{
 use crate::tcp::retransmit::{RttEstimator, RTO_MAX_NS, RTO_MIN_NS};
 use crate::tcp::sack::{SackBlock, SackBook, SenderScoreboard};
 use crate::tcp::state_machine::{Shutdown, TcpState};
+use crate::tcp::tw;
 
 // ── Shared TX-capture cell ─────────────────────────────────────────────────
 //
@@ -1154,25 +1157,16 @@ fn smoke_keepalive_after_two_hour_idle() -> TestResult {
             Err(e) => return TestResult::Fail(e),
         };
 
-    // Enable keepalive and set idle timeout to a manageable value.
-    // tick_keepalive computes `elapsed = now_cycles().wrapping_sub(last_prog)`
-    // and fires when elapsed >= ns_to_cycles(keepalive_idle_ns). now_cycles()
-    // is small this soon after boot, so back-dating last_progress via
-    // wrapping subtraction is the only way to guarantee elapsed crosses the
-    // 2-hour threshold without changing the production threshold itself.
-    let now_cyc = narf_scheduler::narf_time::now_cycles();
-    let two_hour_cycles = narf_scheduler::narf_time::ns_to_cycles(KEEPALIVE_IDLE_NS);
+    // Two hours and a second without a word from the peer.
     __with_tcb_mut(child_id, |t| {
         t.keepalive_enabled = true;
         t.keepalive_idle_ns = KEEPALIVE_IDLE_NS; // 2 hours
         t.keepalive_intvl_ns = 75_000_000_000; // 75s
         t.keepalive_cnt = 9;
-        t.keepalive_probes_sent = 0;
-        // Pin last_progress two hours + 1 cycle behind now (wrapping).
-        t.last_progress_cycles = now_cyc.wrapping_sub(two_hour_cycles.saturating_add(1));
+        crate::tcp::keepalive::__quiet_for(t, KEEPALIVE_IDLE_NS + 1_000_000_000);
     });
 
-    // tick_keepalive inside tick_retransmit should fire a probe.
+    // tick_retransmit should send a probe.
     let _ = timer_drain_captured();
     {
         let arc = lookup_tcb(child_id).unwrap();
@@ -1192,10 +1186,8 @@ fn smoke_keepalive_after_two_hour_idle() -> TestResult {
         return TestResult::Fail("keepalive probe seq != snd_una - 1");
     }
 
-    // keepalive_probes_sent must have incremented.
-    let probes_sent = __with_tcb(child_id, |t| t.keepalive_probes_sent).unwrap_or(0);
-    if probes_sent == 0 {
-        return TestResult::Fail("keepalive_probes_sent not incremented");
+    if __with_tcb(child_id, |t| t.loss.probes_out) != Some(1) {
+        return TestResult::Fail("the keepalive probe was not counted");
     }
 
     let _ = close(child_id);
@@ -1216,16 +1208,13 @@ fn smoke_keepalive_close_wait() -> TestResult {
             Ok(t) => t,
             Err(e) => return TestResult::Fail(e),
         };
-    let now_cyc = narf_scheduler::narf_time::now_cycles();
-    let idle_cycles = narf_scheduler::narf_time::ns_to_cycles(KEEPALIVE_IDLE_NS);
     __with_tcb_mut(child_id, |t| {
         t.state = TcpState::CloseWait;
         t.keepalive_enabled = true;
         t.keepalive_idle_ns = KEEPALIVE_IDLE_NS;
         t.keepalive_intvl_ns = 75_000_000_000;
         t.keepalive_cnt = 9;
-        t.keepalive_probes_sent = 0;
-        t.last_progress_cycles = now_cyc.wrapping_sub(idle_cycles.saturating_add(1));
+        crate::tcp::keepalive::__quiet_for(t, KEEPALIVE_IDLE_NS + 1_000_000_000);
     });
     let _ = timer_drain_captured();
     if let Some(arc) = lookup_tcb(child_id) {
@@ -1234,8 +1223,8 @@ fn smoke_keepalive_close_wait() -> TestResult {
     if timer_drain_captured().is_empty() {
         return TestResult::Fail("no keepalive probe in CLOSE-WAIT");
     }
-    if __with_tcb(child_id, |t| t.keepalive_probes_sent).unwrap_or(0) == 0 {
-        return TestResult::Fail("keepalive_probes_sent not incremented in CLOSE-WAIT");
+    if __with_tcb(child_id, |t| t.loss.probes_out) != Some(1) {
+        return TestResult::Fail("the keepalive probe in CLOSE-WAIT was not counted");
     }
     let _ = close(child_id);
     let _ = close(listen_id);
@@ -1392,7 +1381,7 @@ kernel_test_in!("net/tcp/timer", smoke_shutdown_syn_sent_queues_fin);
 // Smoke 18 — TIME-WAIT 2*MSL expiry removes TCB
 // ═══════════════════════════════════════════════════════════════════════════
 //
-// RFC 9293 §3.4.2: TCB must persist in TIME-WAIT for 2*MSL (60s here).
+// RFC 9293 §3.4.2: a connection must persist in TIME-WAIT for 2*MSL (60s here).
 // Linux: `tcp_time_wait`.
 
 fn smoke_time_wait_2msl_expiry() -> TestResult {
@@ -1457,41 +1446,18 @@ fn smoke_time_wait_2msl_expiry() -> TestResult {
     );
     let _ = timer_drain_captured();
 
-    // Server should now be in TIME-WAIT.
-    let state = __with_tcb(child_id, |t| t.state);
-    match state {
-        Some(TcpState::TimeWait) => {}
-        other => {
-            // May already be removed if FIN-WAIT-2 simultaneous close path
-            // differs slightly; accept Closed or None as well.
-            if other == Some(TcpState::Closed) || other.is_none() {
-                // Already gone — check it's not in the table.
-                if lookup_tcb(child_id).is_none() {
-                    let _ = close(listen_id);
-                    return TestResult::Pass;
-                }
-            }
-            return TestResult::Fail("server not in TIME-WAIT after FIN exchange");
-        }
+    // Server should now be in TIME-WAIT, for 2*MSL and no longer.
+    if !matches!(tw::__of(child_id), Some((TcpState::TimeWait, ..))) {
+        return TestResult::Fail("server not in TIME-WAIT after FIN exchange");
+    }
+    if !tw::__age(child_id, 59_000) {
+        return TestResult::Fail("TIME-WAIT was over before 2*MSL");
+    }
+    if tw::__age(child_id, 1_000) {
+        return TestResult::Fail("TIME-WAIT goes on after 2*MSL");
     }
 
-    // Before deadline: TCB must still be present.
-    if lookup_tcb(child_id).is_none() {
-        return TestResult::Fail("TCB vanished before 2*MSL deadline");
-    }
-
-    // ── Drive 2*MSL expiry: set time_wait_deadline_cycles = 1 ──
-    __with_tcb_mut(child_id, |t| t.time_wait_deadline_cycles = 1);
-    {
-        let arc = lookup_tcb(child_id).unwrap();
-        tick_retransmit(&arc);
-    }
-
-    // After expiry the TCB must be gone.
-    if lookup_tcb(child_id).is_some() {
-        return TestResult::Fail("TCB still in table after 2*MSL TIME-WAIT expiry");
-    }
-
+    let _ = close(child_id);
     let _ = close(listen_id);
     TestResult::Pass
 }
@@ -1507,8 +1473,8 @@ kernel_test_in!("net/tcp/timer", smoke_time_wait_2msl_expiry);
 // segment carrying many wire segments — wait out the timer, and ACKed two
 // tiny segments at once where Linux would not.
 
-/// Deliver `payloads` in order on a fresh connection with quickack credit
-/// spent; report whether an ACK for the new data went out immediately.
+/// Deliver `payloads` in order on a connection that is not in quick mode, each as the end
+/// of what the peer wrote; report whether an ACK for the new data went out immediately.
 fn acked_immediately(port_base: u16, payloads: &[&[u8]]) -> Result<bool, &'static str> {
     const IFACE: &str = "tcp-ack-bytes";
     const LOCAL_IP: [u8; 4] = [10, 0, 58, 1];
@@ -1516,7 +1482,7 @@ fn acked_immediately(port_base: u16, payloads: &[&[u8]]) -> Result<bool, &'stati
     let client_iss = 0x5800_0000u32;
     let (listen_id, child_id, server_iss) =
         establish_server_side(LOCAL_IP, port_base, port_base + 100, client_iss)?;
-    __with_tcb_mut(child_id, |t| t.quickack_left = 0).ok_or("child TCB vanished")?;
+    __with_tcb_mut(child_id, crate::tcp::delack::__in_use).ok_or("child TCB vanished")?;
     let _ = timer_drain_captured();
     let mut seq = client_iss.wrapping_add(1);
     for payload in payloads {
@@ -1527,7 +1493,7 @@ fn acked_immediately(port_base: u16, payloads: &[&[u8]]) -> Result<bool, &'stati
             dst_port: port_base,
             seq,
             ack: server_iss.wrapping_add(1),
-            flags: FLAG_ACK,
+            flags: FLAG_ACK | FLAG_PSH,
             window: 65535,
             payload,
         });

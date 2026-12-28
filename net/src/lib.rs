@@ -107,6 +107,7 @@ pub fn release_network_namespace(net_ns_id: u64) {
     ipv6::conf::remove_namespace(net_ns_id);
     narf_lib::sysctl::ipv6::remove_namespace(net_ns_id);
     netlink_route::addrlabel_remove_namespace(net_ns_id);
+    narf_lib::sysctl::tcp_net::remove_namespace(net_ns_id);
     // Last, so that nothing above gives it an id again.
     netlink_route::nsid::removed_namespace(net_ns_id);
 }

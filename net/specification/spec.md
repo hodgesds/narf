@@ -2654,21 +2654,36 @@ connections. `set_bound_device(id, oif)` changes the binding of a listener or a
 connection; a connection takes a new route and next hop with it.
 `bound_device(id)` reads it, and `inet_diag` reports it as `idiag_if`.
 Passive-open children are bounded and owned until accepted. A listener's SYN
-queue (SYN-RECEIVED children, and those that `TCP_DEFER_ACCEPT` holds back) and
+queue (SYN-RECEIVED children, those that wait for data among them) and
 accept queue are each full with more entries than its `listen(2)` backlog, which
 a later `listen(2)` changes (`set_backlog`). A SYN that finds the SYN queue full
 is answered with a SYN cookie (below), one that finds the accept queue full is
 dropped. Without SYN cookies the last quarter of `net.ipv4.tcp_max_syn_backlog`
 is not given out either (`tcp_conn_request`). A handshake that completes while
 the accept queue is full leaves the child SYN-RECEIVED for the peer's next ACK,
-or resets it with `net.ipv4.tcp_abort_on_overflow`; a `TCP_DEFER_ACCEPT` child
-whose data finds the queue full is reset and reaped. Under `TCP_DEFER_ACCEPT` a
-child that completed without data keeps its place in the SYN queue until data or
-a FIN arrives or its time is over; one that a SYN cookie opened has no such
-place and goes to the accept queue at once. Dead accept-queue ids are pruned by
-`accept`/`listen_has_pending`, and removing a listener (close, shutdown,
-disconnect) resets and reaps every not-yet-accepted child while accepted
-connections are untouched.
+or resets it with `net.ipv4.tcp_abort_on_overflow`.
+`TCP_DEFER_ACCEPT` (`tcp::defer`) is kept as a number of timeouts of the SYN-ACK
+(`secs_to_retrans`) and reads as the seconds that these take. Until as many have
+passed, an answer to the SYN-ACK without data or a FIN is counted
+(`TCPDeferAcceptDrop`) and dropped: the child stays SYN-RECEIVED in the SYN queue,
+and its timer sends nothing. The last timeout sends the SYN-ACK once more, and the
+answer to that completes the handshake (`tcp_check_req`, `syn_ack_recalc`). A
+connection that a SYN cookie opens has no place in the SYN queue and is not held
+back, and one that `accept` returns does not have the option. A connecting socket
+with the option leaves the last ACK of its handshake to its first data, for
+200 ms at most. Connections within the host wait in the same way, in the socket
+layer (`socket/accept_queue.rs`).
+Dead accept-queue ids are pruned by `accept`/`listen_has_pending`. Removing a
+listener (close, shutdown, disconnect) resets and reaps the connections in its
+accept queue and drops the half-open ones without a segment
+(`inet_csk_listen_stop`), while accepted connections are untouched.
+`tcp::core::snapshot_in`, `snapshot6_in` and `connections_from` give the rows of
+`/proc/net/tcp`, `tcp6` and `sock_diag` (`tcp::listing::TcbSnapshot`). Its `kind`
+tells a socket from a half-open connection of a listener (`RowKind::Request`:
+`TCP_SYN_RECV`, the SYN-ACK timer, no queues, no inode) and from one without a socket
+in TIME-WAIT or FIN-WAIT-2 (`RowKind::TimeWait`: the time it waits yet);
+of a listener the queues are the connections that wait for `accept` and, in
+`sock_diag`, the most that may.
 Data past a gap is held in `tcp::socket_buf::RecvBuf` as an ordered map of
 disjoint runs, each charged the memory it takes plus the 576 bytes of an skb's
 own structures (`SKB_TRUESIZE_OVERHEAD`). Together with the in-order data they
@@ -2676,11 +2691,13 @@ stay within `sk_rcvbuf` (`RecvBuf::can_ingest`), and the same sum counts against
 `tcp_mem`. Past `sk_rcvbuf` `tcp::mem` first joins the runs that touch
 (`tcp_collapse_ofo_queue`); if that is not enough, or past `tcp_mem`, it drops the
 runs furthest from the gap (`tcp_prune_ofo_queue`), and no SACK block names what
-was dropped. The peer's FIN drops all of them.
+was dropped. A FIN past a gap, with data or without, is held and named like the
+data before it (`tcp::peer_fin`), and the segment that fills the gap ends the
+stream (`tcp_ofo_queue`). The peer's FIN drops all that is still held.
 A segment for a SYN-RECEIVED child passes `tcp_check_req`'s checks first, for
 IPv4 and IPv6 alike: one whose acknowledgement number is not exactly our
 initial sequence number plus one is answered with a reset, one outside the
-64 KiB window the SYN-ACK advertised, with a timestamp that fails PAWS or with
+window field of the SYN-ACK, with a timestamp that fails PAWS or with
 an echo no SYN-ACK of ours carried with an ACK, a RST that fails any check is
 ignored, and none of these changes the child. A peer that sends its SYN again
 gets the SYN-ACK again at once; another SYN in the window, with or without an
@@ -2721,9 +2738,9 @@ SYN, or an echo of a timestamp none of its SYNs carried, and goes on waiting
 (`tcp_rcv_synsent_state_process`); the first wrong acknowledgement brings the
 next SYN forward to two jiffies from then. Every other segment without RST
 passes `tcp_validate_incoming`'s checks before it is processed, for IPv4 and
-IPv6 alike: PAWS, a sequence number within the advertised window (and no data
-past it while there is data left to read), no SYN, and an acknowledgement
-number between `SND.UNA - min(largest window seen, bytes acknowledged)` and the
+IPv6 alike: PAWS, a sequence number within the receive window (and no data
+past it while there is data left to read, `tcp_sequence`), no SYN, and an
+acknowledgement number between `SND.UNA - min(largest window seen, bytes acknowledged)` and the
 highest sequence number sent (RFC 5961 §5.2). A segment that fails changes
 nothing, `ts_recent` included, and is answered with the current ACK. Dropped in
 silence are a late ACK without data that fails PAWS and, in ESTABLISHED, an
@@ -2732,12 +2749,32 @@ older by up to an RTO, is processed (`tcp_disordered_ack_check`). Challenge
 ACKs, those for an in-window RST among them, and answers to segments that carry
 no data go out at most once per `net.ipv4.tcp_invalid_ratelimit` (500 ms) per
 connection, and challenge ACKs about `net.ipv4.tcp_challenge_ack_limit` (no
-limit) a second for the host. TIME-WAIT answers every segment but a reset and a
-bare ACK at `RCV.NXT` under the same limit, and a reset that fails PAWS does not
-end it (`tcp_timewait_state_process`). `tcp::mib` counts refusals, challenge
-ACKs and the answers held back. The advertised window ends at the furthest edge
-any ACK of ours carried (`Tcb::rcv_adv`): a smaller `SO_RCVBUF` since does not
-move it back. The peer's window in a SYN or SYN-ACK is taken as it stands, never
+limit) a second for the host.
+`tcp::tw` has what is left of a connection that is over for its socket
+(`tcp_time_wait`): one in TIME-WAIT, for a minute, and one in FIN-WAIT-2 whose socket is
+closed, for as long as below. It is found by its two ends and its device, answers
+without a socket and keeps the local port, and the connection's memory is given back. A
+socket that is still open is TCP_CLOSE then, with what is left to read. In TIME-WAIT every
+segment but a reset and a bare ACK at `RCV.NXT` is acknowledged, one without data within
+`tcp_invalid_ratelimit` only once; a SYN that is no old duplicate goes to the listener;
+and a reset at `RCV.NXT` ends it, unless it fails PAWS or `net.ipv4.tcp_rfc1337` is set. In
+FIN-WAIT-2 a segment out of the window is acknowledged within the same limit
+(`TCPACKSkippedFinWait2`), new data and a SYN in the window are reset, the peer's FIN leads
+to TIME-WAIT, and a reset in the window ends the wait (`tcp_timewait_state_process`). A
+network namespace has `net.ipv4.tcp_max_tw_buckets` of them at most, by default one for each
+256 KiB of memory up to 262144; a connection past that is over at once
+(`TCPTimeWaitOverflow`). An active open takes over the ends of one in TIME-WAIT if that had
+timestamps (`tcp_twsk_unique`): from a bound port always, and from one that the kernel picks
+as `net.ipv4.tcp_tw_reuse` says (2: on the loopback device alone), after
+`tcp_tw_reuse_delay` milliseconds. These sysctls are per network namespace
+(`narf_lib::sysctl::tcp_net`). `tcp::mib` counts refusals, challenge
+ACKs and the answers held back. The receive window is what is left of the last
+window that was sent (`Tcb::rcv_adv` is its edge, `tcp::window`). A segment that
+starts in it is taken whole, also past the edge when there is nothing left to
+read: `RCV.NXT` is beyond the edge then and the window closed until the next one is
+sent, so a connection holds no more than `sk_rcvbuf` and one segment. With a closed
+window data is dropped (`TCPZeroWindowDrop`) and answered at once; a FIN without data
+is taken. The peer's window in a SYN or SYN-ACK is taken as it stands, never
 scaled (RFC 7323 §2.2), and one without an MSS option stands for 536 bytes, over
 IPv6 for 1220.
 A pure ACK is numbered with the highest sequence number sent, or with the end
@@ -2869,7 +2906,8 @@ table includes its loopback and interfaces owned by it. Driver-only interfaces
 without a namespace assignment belong to the initial namespace.
 TCP snapshots expose Linux `get_tcp4_sock` transport fields rather than
 placeholders: the active timer and USER_HZ deadline, retransmit/probe counts,
-RTO and delayed-ACK deadline, congestion window, and slow-start threshold.
+RTO, how long an ACK waits (`icsk_ack.ato`), quick and ping-pong mode,
+congestion window, and slow-start threshold.
 `tcp_info(id)` snapshots the authoritative live TCB fields used by Linux
 `TCP_INFO`: state, congestion state, negotiated options/scales, timer and RTT
 metrics, MSS/window values, queue depth, and retransmission state. Metrics the
@@ -2881,8 +2919,8 @@ Per-TCB transport controls are effective, not passive metadata:
 `TCP_NOTSENT_LOWAT` backpressures writes at the unsent-byte threshold;
 `TCP_THIN_LINEAR_TIMEOUTS` suppresses exponential RTO growth for thin flights;
 `TCP_THIN_DUPACK` is retained as Linux's accepted no-op (and reads back zero);
-and `TCP_DEFER_ACCEPT` holds ACK-only children off the accept queue until
-data arrives or the configured deadline expires.
+and `TCP_DEFER_ACCEPT` keeps connections half-open until data arrives or the
+configured time is over.
 DHCP reply and DNS side channels are keyed by the ingress interface's network
 namespace. The final namespace reference reclaims its TCP, UDP, raw, ICMP,
 ARP-resolution, DHCP, route, and netfilter state; physical interfaces return
@@ -3575,10 +3613,24 @@ fills, so an interrupted producer cannot strand descriptors indefinitely.
 The legacy `connect_in` / `send` / `recv` / `shutdown` (`Result<_, ()>`)
 remain for in-kernel callers that do not report errors.
 
-Successful `recv` / `recv_errno` calls track the last raw receive window sent
-on the connection. Once application reads cumulatively reopen at least one
-peer MSS, the stack emits an immediate pure ACK/window update; a sender is not
-left waiting for its persist timer after userspace has drained a full buffer.
+`tcp::window::select` picks the window of every segment that is sent, as
+`tcp_select_window` does. It is the free part of the receive buffer, at most
+`TCP_WINDOW_CLAMP` and what the window scale can say, and grows by two segments, or
+twice the size of a large one, with each that arrives (`rcv_ssthresh`,
+`tcp_grow_window`), down to four segments while TCP is short of memory. Less than a
+segment, or than a sixteenth of the buffer, is offered as 0. What was offered is not
+taken back, by a smaller `SO_RCVBUF` neither, unless `net.ipv4.tcp_shrink_window` is 1
+and the window has a scale, or there was no memory for the segment that is answered:
+that ACK closes the window. `TCPFromZeroWindowAdv`, `TCPToZeroWindowAdv` and
+`TCPWantZeroWindowAdv` count these. A `recv` that lets the window become at least twice
+what is left of it sends an ACK at once (`__tcp_cleanup_rbuf`), so a sender is not left
+waiting for its persist timer after userspace has drained a full buffer.
+A SYN and a SYN-ACK offer the whole segments that the buffer has room for, up to 65535
+bytes (`tcp_select_initial_window`); `net.ipv4.tcp_workaround_signed_windows` bounds them,
+and every window without a scale, to 32767. A connection that has opened never offers more
+than its buffer less a segment and less the part that `net.ipv4.tcp_app_win` keeps for what
+the application has not read (`tcp_init_buffer_space`), until its buffer grows with the
+traffic. The three sysctls are per network namespace (`narf_lib::sysctl::tcp_net`).
 
 Timestamps (`tcp::tstamp`): the segment holding a request's key carries it
 on every transmission (`tcp_fragment_tstamp` / `tcp_gso_tstamp` keep it with
@@ -3596,11 +3648,17 @@ not-yet-sent bytes); listeners receive `EINVAL`. User-set `SO_SNDBUF` and
 the advertised-window share of the doubled Linux-visible value).
 
 `close_linger(id, true)` is `SO_LINGER { .l_onoff = 1, .l_linger = 0 }` and
-aborts an active connection with an RST. A regular close with unread received
-data also resets, rather than presenting a clean FIN. A regular close marks a
-FIN-WAIT connection orphaned; FIN-WAIT-2 then expires after `tcp_fin_timeout`
-(60 seconds). TIME-WAIT keeps only tuple/sequence/timestamp state plus unread
-receive bytes; it releases its send/retransmit and SACK storage.
+aborts an active connection with an RST (`TCPAbortOnData`). A regular close with
+unread received data also resets (`TCPAbortOnClose`), rather than presenting a clean
+FIN. A listener, or a connect that has not succeeded, is gone without a word. Otherwise
+the connection goes on by itself, and once its FIN is acknowledged it waits for the
+peer's (`tcp::fin_wait`): for `tcp_fin_timeout` (60 seconds), or what `TCP_LINGER2`
+says, and at least three and a half retransmission timeouts. Past a minute it waits for
+the first part of that with its socket's memory. A negative `TCP_LINGER2` resets it
+instead (`TCPAbortOnLinger`).
+Data that nobody will read is answered with a reset, and ends the connection
+(RFC 1122 §4.2.2.13, `TCPAbortOnData`): in FIN-WAIT-1 and FIN-WAIT-2 after a close or
+`shutdown(SHUT_RD)`, and past the peer's FIN in any state.
 
 The core functions remain non-blocking. The userspace socket layer implements
 blocking stream `send`/`write` and `MSG_WAITALL` as a re-executed wait loop:
@@ -3626,6 +3684,10 @@ up to `net.ipv4.tcp_wmem[2]`, unless TCP is short of memory
 buffer, and `net.ipv4.tcp_moderate_rcvbuf=0` disables receive growth. A receive
 limit never shrinks, a send limit only for want of memory
 (`sk_stream_moderate_sndbuf`). `tcp_info.rcv_space` reports the current receive limit.
+`SO_RCVLOWAT` (`tcp::core::set_rcvlowat`) raises the receive limit to what the reader
+waits for, unless `SO_RCVBUF` set it (`tcp_set_rcvlowat`). `PollState::rcv_full` says
+that no more comes before something is read, which ends a wait for `SO_RCVLOWAT`
+(`tcp_epollin_ready`).
 
 #### IP headers of TCP segments (`tcp::ip_fields`)
 
@@ -3824,14 +3886,24 @@ watchdog stops with it. e1000, igb, ixgbe, r8169, forcedeth and igc use it.
 ### Network timers
 
 Every network timer is a timer-wheel `timer_list`: one per TCP connection
-(retransmit, delayed ACK, zero-window probe, keepalive, TIME-WAIT / orphan
-FIN-WAIT-2, transmit-wait probe, deferred accept — armed for the earliest
-deadline, holding a TCB reference while pending), one per IPv4 fragment
+(retransmit, delayed ACK, zero-window probe, keepalive, orphan FIN-WAIT-2
+past a minute, transmit-wait probe, deferred accept — armed for the earliest
+deadline, holding a TCB reference while pending), one per part of the table of
+connections in TIME-WAIT (`tcp::tw`, armed for the first that ends), one per IPv4
+fragment
 queue (`ip_expire`), one per resolving neighbour (`neigh_timer_handler`:
 retransmit every `RETRANS_TIME`, give up after the probe budget), and the
 neighbour table's periodic GC (`neigh_periodic_work`: every 15 s once the
 table holds `gc_thresh1` entries, drop FAILED entries and unused ones past
 `GC_STALETIME`). No sleep pump scans connections, queues or neighbours.
+
+`SO_KEEPALIVE` (`tcp::keepalive`) is `tcp_keepalive_timer`: it runs from the
+moment a connection is open, or the option is set, in every state but
+SYN-SENT, for a child from before `accept`. The peer is quiet since its last
+data or acceptable ACK. With something unacknowledged or unsent there are no
+probes, and the timer starts over. `TCP_USER_TIMEOUT`, if set, decides in
+place of `TCP_KEEPCNT`, after one unanswered probe at least. Giving up sends
+a reset.
 
 ### TCP retransmission timeout (`tcp::retransmit`, `tcp::recovery`)
 
@@ -3925,8 +3997,25 @@ new data, and an ACK of data that was never resent ends the recovery. That,
 an echoed timestamp from before the retransmission, or a D-SACK for every
 retransmission restores the window and `ssthresh` (`tcp_try_undo_*`).
 
-Data that arrives again turns delayed ACKs off for up to 16 segments
-(`tcp_enter_quickack_mode`).
+What arrived is acknowledged as in Linux (`tcp::delack`). The ACK goes out at
+once for the first 16 segments of a connection and for as many after data that
+came again or past the window (`tcp_enter_quickack_mode`), for the first three
+segments past a gap, and for more than one full segment if the window can move on with it
+(`__tcp_ack_snd_check`). Else data of ours takes it along, or the read that
+makes room or empties the buffer sends it (`__tcp_cleanup_rbuf`), or a timer
+does after 40 ms at first and at most `TCP_DELACK_MAX`
+(`tcp_send_delayed_ack`, counted under `DelayedACKs`). A connection whose
+application answers what it reads is in ping-pong mode, after
+`net.ipv4.tcp_pingpong_thresh` answers in a row, and has no quick mode; the
+peer's FIN brings that too, so that ours takes its ACK along. `TCP_QUICKACK`
+reads and sets that mode. In FIN-WAIT a FIN is acknowledged at once.
+After those three, one ACK stands for up to `net.ipv4.tcp_comp_sack_nr`
+segments past the gap (`tcp::comp_sack`, counted under `TCPAckCompressed`). A
+high-resolution timer sends it after a twentieth of the round trip and at most
+`tcp_comp_sack_delay_ns`, give or take `tcp_comp_sack_slack_ns`; a segment of
+ours takes it along; and it goes out before a range that no ACK has named among
+the first two blocks would move further back. A peer without SACK gets an ACK
+for each segment.
 The receiver reports what arrived twice in a D-SACK (`tcp_dsack_set`), unless
 `tcp_dsack` is 0: what of a segment lies below `RCV.NXT` or is held out of order
 already, as far as that is one range (`tcp_dsack_extend`). It is the first SACK
@@ -3983,7 +4072,7 @@ socket lock protects protocol state.
 | `connect`: no answer | `ETIMEDOUT` (or the soft ICMP error) | `tcp_write_err` |
 | RST in ESTABLISHED / FIN-WAIT / CLOSING / LAST-ACK | `ECONNRESET` | `tcp_reset` |
 | RST in CLOSE-WAIT | `EPIPE` | `tcp_reset` |
-| RST in TIME-WAIT | ends TIME-WAIT; no error (unread bytes, then `0`) | `tcp_timewait_state_process` (`tcp_rfc1337` = 0) |
+| RST in TIME-WAIT | ends TIME-WAIT unless `tcp_rfc1337` is set; no error (unread bytes, then `0`) | `tcp_timewait_state_process` |
 | retransmit or keepalive give-up | `sk_err_soft` if set, else `ETIMEDOUT` | `tcp_write_err` |
 | ICMP error once established | soft only: `SO_ERROR`, or the errno of a later timeout; never aborts | `tcp_v4_err` (RFC 1122 §4.2.3.9) |
 | ICMP FRAG_NEEDED / REDIRECT / SOURCE_QUENCH; quoted seq outside `[snd_una, snd_nxt]` | ignored | `tcp_v4_err` |

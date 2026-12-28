@@ -27,7 +27,7 @@ use crate::pkt_ipv6::IPV6_HDR_LEN;
 use crate::pkt_tcp::FLAG_SYN;
 
 /// `INET_ECN_MASK`.
-const ECN_MASK: u8 = 3;
+pub(super) const ECN_MASK: u8 = 3;
 
 /// The options of a socket that are about IP headers. Those of IPv4 count for an
 /// IPv4 connection, whatever the family of the socket.
@@ -173,15 +173,15 @@ pub(super) fn set(t: &mut Tcb, fields: IpFields) {
 }
 
 /// Whether `arc` drops a segment that arrived with the TTL `ttl`, or with the hop
-/// limit `ttl` over IPv6 (`v6`): it asks for more. Connections in TIME-WAIT and
-/// those that a listener has not opened yet ask for nothing.
+/// limit `ttl` over IPv6 (`v6`): it asks for more. Connections that a listener has not
+/// opened yet ask for nothing, nor does what is left of one ([`super::tw`]).
 pub(super) fn refuses(arc: &Arc<IrqSafeSpinLock<Tcb>>, v6: bool, ttl: u8) -> bool {
     if !MINIMUM_ASKED.load(Ordering::Relaxed) {
         return false;
     }
     let t = arc.lock();
     let least = if v6 { t.ip.min_hop_limit } else { t.ip.min_ttl };
-    if ttl >= least || t.state == TcpState::TimeWait || is_request(&t) {
+    if ttl >= least || is_request(&t) {
         return false;
     }
     mib::count(&t, Mib::MinTtlDrop, 1);
@@ -224,10 +224,9 @@ pub(super) fn is_request(t: &Tcb) -> bool {
 /// Write what the socket of `t` says into the IP header of its segment `frame`,
 /// which has the TCP flags `flags`.
 ///
-/// A socket that does not exist in full (TIME-WAIT, a request) says nothing but
-/// the type of service: then, and with `answers`, for a reset that a segment gets
-/// for an answer, the segment is one of the namespace's own socket
-/// (`tcp_v4_send_ack`, `tcp_v4_send_reset`, `tcp_v6_send_response`).
+/// A request says nothing but the type of service: then, and with `answers`, for a
+/// reset that a segment gets for an answer, the segment is one of the namespace's own
+/// socket (`tcp_v4_send_ack`, `tcp_v4_send_reset`, `tcp_v6_send_response`).
 pub(super) fn stamp(t: &Tcb, flags: u8, answers: bool, frame: &mut [u8]) {
     // One that could not be encrypted is empty.
     let Some(packet) = frame.get_mut(ETH_HDR_LEN..).filter(|p| !p.is_empty()) else {
@@ -235,20 +234,8 @@ pub(super) fn stamp(t: &Tcb, flags: u8, answers: bool, frame: &mut [u8]) {
     };
     let own = if t.is_ipv6 { t.ip.tclass } else { t.ip.tos };
     let syn = flags & FLAG_SYN != 0;
-    let unowned = if answers || (is_request(t) && !syn) {
-        Some(t.rcv_tos & !ECN_MASK)
-    } else if t.state == TcpState::TimeWait {
-        Some(own & !ECN_MASK)
-    } else {
-        None
-    };
-    if let Some(tos) = unowned {
-        if t.is_ipv6 && !answers {
-            // `tw_flowlabel`; that of a request is 0.
-            write6(packet, (tos, t.ip.flow_label), None);
-        } else {
-            stamp_answer(t.net_ns_id, tos, packet);
-        }
+    if answers || (is_request(t) && !syn) {
+        stamp_answer(t.net_ns_id, (t.rcv_tos & !ECN_MASK, 0), packet);
         return;
     }
     if t.is_ipv6 {
@@ -284,12 +271,12 @@ fn take_ident(t: &Tcb, packet: &[u8]) -> u16 {
 }
 
 /// The header of an answer that no socket of namespace `net_ns_id` sends, `packet`
-/// being of either version: it has the type of service `tos`, and over IPv6 the rest as
-/// the builders left it.
-pub(super) fn stamp_answer(net_ns_id: u64, tos: u8, packet: &mut [u8]) {
+/// being of either version: it has the type of service `tos`, and over IPv6 the label
+/// `flow_label` and the rest as the builders left it.
+pub(super) fn stamp_answer(net_ns_id: u64, (tos, flow_label): (u8, u32), packet: &mut [u8]) {
     match packet.first().map(|byte| byte >> 4) {
         Some(4) => write4(packet, tos, ip_sysctl::default_ttl(net_ns_id), true, 0),
-        Some(6) => write6(packet, (tos, 0), None),
+        Some(6) => write6(packet, (tos, flow_label), None),
         _ => {}
     }
 }

@@ -7861,13 +7861,14 @@ fn smoke_tcp_transport_options_reach_live_tcb() -> TestResult {
 }
 kernel_test_in!("net/tcp", smoke_tcp_transport_options_reach_live_tcb);
 
-/// A closed advertised window must reopen after any successful read, even if
-/// the peer could only deliver a one-byte persist probe. Waiting for an MSS
-/// here leaves the sender backed off for up to `TCP_RTO_MAX`.
+/// A closed window reopens with the read that makes room for a window worth
+/// offering, however small the buffer is, and the peer is told at once: waiting
+/// for its probe would leave it backed off for up to `TCP_RTO_MAX`.
 fn smoke_tcp_zero_window_reopens_after_single_byte_read() -> TestResult {
-    use crate::tcp::core::{__install_test_tcb, __with_tcb_mut, receive_window_update_due};
+    use crate::tcp::core::{__install_test_tcb, __with_tcb_mut};
     use crate::tcp::socket_buf::RecvBuf;
     use crate::tcp::state_machine::TcpState;
+    use crate::tcp::window::read_calls_for_ack;
 
     let id = __install_test_tcb(
         [10, 0, 2, 15],
@@ -7879,9 +7880,10 @@ fn smoke_tcp_zero_window_reopens_after_single_byte_read() -> TestResult {
     let reopens = __with_tcb_mut(id, |t| {
         t.recv_buf = RecvBuf::new(1);
         t.rcv_wnd = 0;
+        t.rcv_adv = t.rcv_nxt;
         let _ = t.recv_buf.accept(t.rcv_nxt, b"x", t.rcv_nxt);
         let mut byte = [0u8; 1];
-        t.recv_buf.read(&mut byte) == 1 && receive_window_update_due(t)
+        t.recv_buf.read(&mut byte) == 1 && read_calls_for_ack(t)
     })
     .unwrap_or(false);
     if !reopens {

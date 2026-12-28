@@ -163,7 +163,7 @@ fn holds(kind: u8, code: &[u8], record: &DiagRecord, traits: DiagTraits) -> bool
         AUTO => !traits.port_named,
         S_COND => on_host(&code[OP..], record.family, &record.local_addr, sport),
         D_COND => on_host(&code[OP..], record.family, &record.remote_addr, dport),
-        DEV_COND => word(code, OP) == Some(record.device()),
+        DEV_COND => word(code, OP) == Some(record.ifindex),
         MARK_COND => {
             let (mark, mask) = (word(code, OP), word(code, OP + 4));
             mark.is_some() && mark == mask.map(|mask| traits.mark & mask)
@@ -233,7 +233,9 @@ mod tests {
             remote_port: 4000,
             tx_queue: 0,
             rx_queue: 0,
+            timer: 0,
             retransmits: 0,
+            expires_ms: 0,
             uid: 0,
             inode: 1,
             tcb: None,

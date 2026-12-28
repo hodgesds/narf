@@ -13,8 +13,9 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::ops::Bound;
 use core::sync::atomic::Ordering;
+use narf_filesystem::procfs::net::{Tcb6Snapshot, TcbSnapshot, TcpRow};
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_net::netlink_diag::UserTcpPlace;
+use narf_net::netlink_diag::{DiagSocket, UserTcpPlace};
 
 // Address family, socket type, IP protocol, inode.
 type SocketKey = (u16, u32, u32, u64);
@@ -144,57 +145,63 @@ pub(super) fn tcp_socket(family: u16, inode: u64) -> Option<Arc<SocketFile>> {
     inet_socket(family, SOCK_STREAM, IPPROTO_TCP, inode)
 }
 
+/// The row of a TCP socket that the network stack does not know, with addresses as `addr`
+/// has them.
+fn tcp_row<A>(socket: &DiagSocket, addr: impl Fn([u8; 16]) -> A) -> TcbSnapshot<A> {
+    let row = TcbSnapshot {
+        row: TcpRow::Socket,
+        local_addr: addr(socket.local_addr),
+        local_port: socket.local_port,
+        remote_addr: addr(socket.remote_addr),
+        remote_port: socket.remote_port,
+        state_code: socket.state,
+        // What is written is with the receiver at once: there are no
+        // unacknowledged segments and no timers.
+        tx_queue: 0,
+        rx_queue: socket.rx_queue,
+        retrnsmt: 0,
+        timer_active: 0,
+        timer_expires: 0,
+        probes_out: 0,
+        rto: 0,
+        ack_timeout: 0,
+        ack_mode: 0,
+        snd_cwnd: 0,
+        snd_ssthresh: 0,
+        uid: socket.uid,
+        timeout: 0,
+        inode: socket.inode,
+    };
+    match socket.request {
+        // `get_openreq4`.
+        Some(request) => TcbSnapshot {
+            row: TcpRow::Request,
+            retrnsmt: request.timeouts,
+            timer_active: 1,
+            // `jiffies_delta_to_clock_t`.
+            timer_expires: request.expires_ms / 10,
+            ..row
+        },
+        None => row,
+    }
+}
+
 /// The TCP sockets of `namespace` that the network stack does not know: both ends of the
 /// connections within this host, and listeners that only this host reaches. A socket
 /// that is only bound is in no TCP hash table and in no listing either.
-pub fn tcp4_loopback_snapshot_in(namespace: u64) -> Vec<narf_filesystem::procfs::net::TcbSnapshot> {
+pub fn tcp4_loopback_snapshot_in(namespace: u64) -> Vec<TcbSnapshot> {
     let narrow = |addr: [u8; 16]| [addr[0], addr[1], addr[2], addr[3]];
     sockets_in(AF_INET, namespace, Some(SOCK_STREAM), None)
         .filter_map(|socket| tcp_diag::listed(&socket))
-        .map(|socket| narf_filesystem::procfs::net::TcbSnapshot {
-            local_addr: narrow(socket.local_addr),
-            local_port: socket.local_port,
-            remote_addr: narrow(socket.remote_addr),
-            remote_port: socket.remote_port,
-            state_code: socket.state,
-            // What is written is with the receiver at once: there are no
-            // unacknowledged segments and no timers.
-            tx_queue: 0,
-            rx_queue: socket.rx_queue,
-            retrnsmt: 0,
-            timer_active: 0,
-            timer_expires: 0,
-            probes_out: 0,
-            rto: 0,
-            ack_timeout: 0,
-            snd_cwnd: 0,
-            snd_ssthresh: 0,
-            uid: socket.uid,
-            timeout: 0,
-            inode: socket.inode,
-        })
+        .map(|socket| tcp_row(&socket, narrow))
         .collect()
 }
 
 /// IPv6 counterpart of [`tcp4_loopback_snapshot_in`].
-pub fn tcp6_loopback_snapshot_in(
-    namespace: u64,
-) -> Vec<narf_filesystem::procfs::net::Tcb6Snapshot> {
+pub fn tcp6_loopback_snapshot_in(namespace: u64) -> Vec<Tcb6Snapshot> {
     sockets_in(AF_INET6, namespace, Some(SOCK_STREAM), None)
         .filter_map(|socket| tcp_diag::listed(&socket))
-        .map(|socket| narf_filesystem::procfs::net::Tcb6Snapshot {
-            local_addr: socket.local_addr,
-            local_port: socket.local_port,
-            remote_addr: socket.remote_addr,
-            remote_port: socket.remote_port,
-            state_code: socket.state,
-            tx_queue: 0,
-            rx_queue: socket.rx_queue,
-            retrnsmt: 0,
-            uid: socket.uid,
-            timeout: 0,
-            inode: socket.inode,
-        })
+        .map(|socket| tcp_row(&socket, |addr| addr))
         .collect()
 }
 

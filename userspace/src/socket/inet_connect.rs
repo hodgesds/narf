@@ -245,6 +245,7 @@ impl SocketFile {
 
     /// What the connection of this socket, which is `bound`, is opened by.
     fn tcp_connect_options(&self, bound: Option<SocketAddr>) -> ConnectOptions {
+        const SOCK_RCVBUF_LOCK: i32 = 2;
         let port_sharing = self.tcp_port_sharing();
         let o = self.options.lock();
         ConnectOptions {
@@ -258,6 +259,8 @@ impl SocketFile {
             port_sharing,
             inet6: self.family() == AF_INET6,
             v6only: o.ipv6_v6only,
+            window_clamp: o.tcp_window_clamp,
+            rcvbuf: (o.ext.buf_lock & SOCK_RCVBUF_LOCK != 0).then_some(o.rcvbuf),
             ..Default::default()
         }
     }
@@ -322,11 +325,14 @@ impl SocketFile {
             give_back();
             return result;
         }
-        let (a_to_b, b_to_a) = self.tcp_loopback_rings();
+        // `rskq_defer_accept`.
+        let defers = listener.options.lock().tcp_defer_accept != 0;
+        let half_open = defers.then(|| HalfOpen::new(listener));
+        let (a_to_b, b_to_a) = self.tcp_loopback_rings(half_open.clone());
         let child = listener.tcp_child_within_host(self, to, dev);
         *child.state.lock() = child.joined_to(b_to_a.clone(), a_to_b.clone(), to, from);
         child.tcp_inherit_port(listener, to.ip().into(), to.port());
-        if let Err(e) = listener.tcp_enqueue_child(child) {
+        if let Err(e) = listener.tcp_enqueue_child(child, half_open) {
             give_back();
             return SocketOpResult::Err(e);
         }
@@ -354,6 +360,8 @@ impl SocketFile {
         let syn = client.options.lock().ip_fields();
         let mut options = self.options.lock().clone();
         let bound = core::mem::take(&mut options.bindtodevice_index) != 0;
+        // `inet_csk_clone_lock`: that is of the listener's queue.
+        options.tcp_defer_accept = 0;
         // `net.ipv4.tcp_reflect_tos`.
         let v6 = to.is_ipv6();
         let fields = options.ip_fields();
@@ -380,8 +388,12 @@ impl SocketFile {
     }
 
     /// Put `child` into the accept queue of this listener, if it still listens
-    /// and has room.
-    fn tcp_enqueue_child(&self, child: Arc<Self>) -> Result<(), SockError> {
+    /// and has room. With `TCP_DEFER_ACCEPT` it is `half_open` at first.
+    fn tcp_enqueue_child(
+        &self,
+        child: Arc<Self>,
+        half_open: Option<Arc<HalfOpen>>,
+    ) -> Result<(), SockError> {
         let mut state = self.state.lock();
         let (SocketState::InetListener {
             listening: true,
@@ -408,7 +420,21 @@ impl SocketFile {
             drop(state);
             return Err(SockError::AcceptQueueFull);
         }
-        pending.push_back(child);
+        let mut half_open = half_open;
+        if half_open.is_some() {
+            match pending.has_place_to_wait(*backlog) {
+                Some(true) => {}
+                // Established by the answer to a SYN cookie.
+                Some(false) => half_open = None,
+                None => {
+                    drop(state);
+                    return Err(SockError::AcceptQueueFull);
+                }
+            }
+        }
+        if !pending.push_back(child, half_open) {
+            return Ok(());
+        }
         // Durable accept wake; poll_readiness clears on accept.
         self.listener_readiness.set(narf_filesystem::POLL_IN, 0);
         // Linux wait-queue: fire on every event even at the same level.

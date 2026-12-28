@@ -600,6 +600,7 @@ fn smoke_abi_tcp_connections_hold_their_port() -> TestResult {
     use narf_net::tcp::core as tcp_core;
     use narf_net::tcp::port_users::PortSharing;
     use narf_net::tcp::state_machine::TcpState;
+    use narf_net::tcp::tw;
     with_setup(|| {
         for (family, port) in [(AF_INET, 43100), (AF_INET6, 43101)] {
             let mut sockets = Sockets::default();
@@ -635,13 +636,13 @@ fn smoke_abi_tcp_connections_hold_their_port() -> TestResult {
             43102,
             peer,
             80,
-            TcpState::TimeWait,
+            TcpState::Established,
         );
         let result = (|| -> Result<(), &'static str> {
             let mut sockets = Sockets::default();
             let fd = sockets.with_option(AF_INET, SOL_SOCKET, SO_REUSEADDR)?;
             if bind(fd, AF_INET, 43102) != Some(EADDRINUSE) {
-                return Err("bind() did not see a connection in TIME-WAIT");
+                return Err("bind() did not see a connection of the TCP stack");
             }
             let sharing = PortSharing {
                 reuseaddr: true,
@@ -660,9 +661,15 @@ fn smoke_abi_tcp_connections_hold_their_port() -> TestResult {
             };
             let _ = tcp_core::set_port_sharing(id, sharing);
             drop(core::mem::take(&mut sockets));
-            for (state, expected) in [(TcpState::Established, EADDRINUSE), (TcpState::TimeWait, 0)]
-            {
-                let _ = tcp_core::__with_tcb_mut(id, |t| t.state = state);
+            for (expected, waits) in [(EADDRINUSE, false), (0, true)] {
+                if waits {
+                    tw::__start(id);
+                    let _ = tcp_core::close(id);
+                    let plain = sockets.open(AF_INET, SOCK_STREAM)?;
+                    if bind(plain, AF_INET, 43102) != Some(EADDRINUSE) {
+                        return Err("bind() did not see a connection in TIME-WAIT");
+                    }
+                }
                 let fd = sockets.with_option(AF_INET, SOL_SOCKET, SO_REUSEPORT)?;
                 if bind(fd, AF_INET, 43102) != Some(expected) {
                     return Err("SO_REUSEPORT with another uid's connection went wrong");
@@ -671,6 +678,7 @@ fn smoke_abi_tcp_connections_hold_their_port() -> TestResult {
             Ok(())
         })();
         tcp_core::remove_tcb(id);
+        tw::__end(id);
         result?;
         let mut sockets = Sockets::default();
         if sockets.bound(AF_INET, SOCK_STREAM, 43102)? != 43102 {

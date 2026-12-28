@@ -20,8 +20,9 @@
 //! - A segment that `sk_rcvbuf` has no room for, with what the pieces past a gap
 //!   take, has those joined that touch. If that is not enough, or there is no
 //!   memory, it costs the out-of-order data after it. If that is not enough
-//!   either it is dropped, unless the reader has nothing at all to read, and the
-//!   ACK closes the window: the peer probes, and does not take it for a loss.
+//!   either it is dropped, unless the reader has nothing at all to read. The ACK
+//!   closes the window in both cases: the peer probes, and does not take it for a
+//!   loss.
 
 use core::sync::atomic::{AtomicI64, Ordering};
 
@@ -34,6 +35,7 @@ use super::congestion::seq_leq;
 use super::core::Tcb;
 use super::mib::{self, Mib};
 use super::socket_buf::OFO_RUN_OVERHEAD;
+use super::window;
 use crate::sk_mem::{count, MemMib, Want, TCP_MEM};
 
 /// `HZ / 5`, the longest wait of `sk_stream_wait_memory` for memory alone.
@@ -149,12 +151,6 @@ pub(super) fn may_queue_segment(t: &mut Tcb, seq: u32, len: usize) -> bool {
         return true;
     }
     let in_order = seq_leq(seq, t.rcv_nxt);
-    let window = t.recv_buf.window();
-    if !in_order && seq.wrapping_sub(t.rcv_nxt) >= window {
-        // Out of the window, so it is not queued either.
-        return true;
-    }
-    let len = len.min(window as usize);
     let mut capacity = t.recv_buf.capacity_for(len);
     if t.mem.under_pressure() {
         capacity = capacity.min(t.recv_buf.in_order_capacity().max(need_in_order(t, len)));
@@ -200,6 +196,7 @@ fn hold_for_segment(t: &mut Tcb, seq: u32, len: usize, growth: usize, in_order: 
     count_for(t, |c| c.tcp_prune_called += 1);
     // `tcp_prune_queue`.
     if !t.recv_buf.can_ingest(len, in_order) {
+        window::overrun(t);
         let joined = t.recv_buf.collapse_out_of_order();
         if joined != 0 {
             mib::count(t, Mib::RcvCollapsed, joined);
@@ -225,36 +222,22 @@ fn hold_for_segment(t: &mut Tcb, seq: u32, len: usize, growth: usize, in_order: 
         }
     }
     count_for(t, |c| c.tcp_rcv_pruned += 1);
-    if in_order && !t.recv_buf.has_data() {
-        // `sk_forced_mem_schedule`: or the connection would never go on.
-        let total = held(t) + growth;
-        t.mem.hold_anyway(total);
-        return true;
+    if !in_order {
+        count_for(t, |c| c.tcp_ofo_drop += 1);
+        return false;
     }
-    // `ICSK_ACK_NOMEM`.
-    t.ack_no_memory = in_order;
-    count_for(t, |c| {
-        if in_order {
-            c.tcp_rcvq_drop += 1;
-        } else {
-            c.tcp_ofo_drop += 1;
-        }
-    });
-    false
-}
-
-/// `__tcp_select_window`: the window to offer. Short of memory it does not grow
-/// past four segments while the buffer is half full, but what has been offered
-/// stays so.
-pub(super) fn offered_window(t: &Tcb) -> u32 {
-    let free = t.recv_buf.window();
-    if free as usize >= t.recv_buf.limit / 2 || !t.mem.under_pressure() {
-        return free;
+    // `ICSK_ACK_NOMEM` and `ICSK_ACK_NOW`.
+    t.ack_no_memory = true;
+    t.ack_now = true;
+    super::delack::schedule(t);
+    if t.recv_buf.has_data() {
+        count_for(t, |c| c.tcp_rcvq_drop += 1);
+        return false;
     }
-    let offered = t.rcv_adv.wrapping_sub(t.rcv_nxt);
-    let offered = if (offered as i32) < 0 { 0 } else { offered };
-    let few = 4 * u32::from(t.opts.our_mss);
-    free.min(few.max(offered))
+    // `sk_forced_mem_schedule`: or the connection would never go on.
+    let total = held(t) + growth;
+    t.mem.hold_anyway(total);
+    true
 }
 
 /// `tcp_should_expand_sndbuf`, as far as memory goes.

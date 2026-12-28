@@ -59,6 +59,7 @@ use crate::tcp::core::{
     self, accept, close, handle_segment, listen, lookup_tcb, recv, send, shutdown, tick_retransmit,
 };
 use crate::tcp::state_machine::{Shutdown, TcpState};
+use crate::tcp::tw;
 use crate::udp_sock::{
     deliver as udp_deliver, udp_bind, udp_close, udp_recv, SocketAddrV4, UdpOptions,
 };
@@ -1057,31 +1058,20 @@ fn smoke_e2e_tcp_time_wait_after_close() -> TestResult {
     let _ = drain_captured();
 
     // ── Verify TIME_WAIT ──
-    {
-        let arc = match lookup_tcb(server_id) {
-            Some(a) => a,
-            None => return TestResult::Fail("server TCB gone before TIME_WAIT check"),
-        };
-        let t = arc.lock();
-        if t.state != TcpState::TimeWait {
-            return TestResult::Fail("server not in TIME_WAIT after FIN exchange");
-        }
+    match tw::__of(server_id) {
+        Some((TcpState::TimeWait, ..)) => {}
+        _ => return TestResult::Fail("server not in TIME_WAIT after FIN exchange"),
     }
 
-    // ── Drive 2*MSL expiry: set time_wait_deadline_cycles = 1 ──
-    {
-        let arc = lookup_tcb(server_id).unwrap();
-        let mut t = arc.lock();
-        t.time_wait_deadline_cycles = 1; // already expired
-    }
-    {
-        let arc = lookup_tcb(server_id).unwrap();
-        tick_retransmit(&arc);
+    // ── 2*MSL pass ──
+    if tw::__age(server_id, 60_000) {
+        return TestResult::Fail("TIME_WAIT goes on after 2*MSL");
     }
 
-    // TCB should be removed from the table.
+    // The socket has what is left of the TCB until it is closed.
+    let _ = close(server_id);
     if lookup_tcb(server_id).is_some() {
-        return TestResult::Fail("TCB still present after 2*MSL expiry");
+        return TestResult::Fail("TCB still present after its socket was closed");
     }
 
     let _ = close(listen_id);

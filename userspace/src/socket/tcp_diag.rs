@@ -8,6 +8,7 @@
 //! does not know: both ends of the connections within this host, and listeners on an
 //! address of `lo` alone.
 
+use super::accept_queue::Entry;
 use super::proc_sockets::{tcp_socket, tcp_sockets_behind};
 use super::*;
 use narf_net::netlink_diag::{
@@ -15,6 +16,7 @@ use narf_net::netlink_diag::{
 };
 
 const ESTABLISHED: u8 = 1;
+const SYN_RECV: u8 = 3;
 const FIN_WAIT2: u8 = 5;
 const CLOSE: u8 = 7;
 const CLOSE_WAIT: u8 = 8;
@@ -42,6 +44,7 @@ fn widen(addr: u32) -> [u8; 16] {
 /// The socket as a listing has it, `None` for one that the stack lists, one that is only
 /// bound and one that is over.
 pub(super) fn listed(socket: &SocketFile) -> Option<DiagSocket> {
+    let mut entry = Entry::Socket;
     let (local, remote, state, rx_queue, tx_queue) = match &*socket.state.lock() {
         SocketState::InetListener {
             addr,
@@ -79,13 +82,16 @@ pub(super) fn listed(socket: &SocketFile) -> Option<DiagSocket> {
             peer_port,
             rx,
             tx,
-        } => (
-            (widen(*local_addr), *local_port),
-            (widen(*peer_addr), *peer_port),
-            state_of(rx, tx),
-            rx.len() as u32,
-            0,
-        ),
+        } => {
+            entry = rx.reader_entry();
+            (
+                (widen(*local_addr), *local_port),
+                (widen(*peer_addr), *peer_port),
+                state_of(rx, tx),
+                rx.len() as u32,
+                0,
+            )
+        }
         SocketState::Inet6Connected {
             local_addr,
             local_port,
@@ -93,13 +99,16 @@ pub(super) fn listed(socket: &SocketFile) -> Option<DiagSocket> {
             peer_port,
             rx,
             tx,
-        } => (
-            (*local_addr, *local_port),
-            (*peer_addr, *peer_port),
-            state_of(rx, tx),
-            rx.len() as u32,
-            0,
-        ),
+        } => {
+            entry = rx.reader_entry();
+            (
+                (*local_addr, *local_port),
+                (*peer_addr, *peer_port),
+                state_of(rx, tx),
+                rx.len() as u32,
+                0,
+            )
+        }
         _ => return None,
     };
     if state == CLOSE {
@@ -107,7 +116,14 @@ pub(super) fn listed(socket: &SocketFile) -> Option<DiagSocket> {
     }
     let mut row = row_of(socket, state, local);
     (row.remote_addr, row.remote_port) = remote;
-    (row.rx_queue, row.tx_queue) = (rx_queue, tx_queue);
+    match entry {
+        Entry::Socket => (row.rx_queue, row.tx_queue) = (rx_queue, tx_queue),
+        Entry::Request(request) => {
+            row.state = SYN_RECV;
+            row.request = Some(request);
+        }
+        Entry::None => return None,
+    }
     Some(row)
 }
 
@@ -153,6 +169,7 @@ fn row_of(socket: &SocketFile, state: u8, local: ([u8; 16], u16)) -> DiagSocket 
         },
         v6only: options.ipv6_v6only,
         ifindex: options.bindtodevice_index,
+        request: None,
         traits: DiagTraits {
             port_named,
             mark: options.ext.mark,

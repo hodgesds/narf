@@ -41,6 +41,7 @@ use narf_memory::SockMemcg;
 use narf_net::sk_mem::{SkMem, UdpRmem, Want, TCP_MEM};
 use narf_net::tcp::socket_buf::{ring_capacity_for, ring_trim};
 
+mod accept_queue;
 mod addrform;
 pub(crate) mod af_alg;
 mod alt;
@@ -70,6 +71,8 @@ mod pmtu;
 #[cfg(feature = "kernel-test")]
 mod queue_limit_tests;
 mod raw_err;
+#[cfg(feature = "kernel-test")]
+mod rcvlowat_tests;
 mod recv_ctl;
 mod rtnl_net;
 mod scm;
@@ -91,6 +94,7 @@ mod udp_demux;
 mod udp_diag;
 mod ulp;
 pub(crate) mod xfrm;
+use accept_queue::{AcceptQueue, HalfOpen};
 pub use af_alg::{AF_ALG, SOL_ALG};
 pub use can::{
     AF_CAN, CAN_BCM, CAN_ISOTP, CAN_J1939, CAN_NPROTO, CAN_RAW, SOL_CAN_BCM, SOL_CAN_ISOTP,
@@ -1915,7 +1919,7 @@ impl Default for SockOptions {
             tcp_user_timeout: 0,
             tcp_maxseg: 1460,
             tcp_cork: false,
-            tcp_quickack: false,
+            tcp_quickack: true,
             tcp_congestion: String::from("cubic"),
             tcp_fastopen_no_cookie: false,
             tcp_notsent_lowat: u32::MAX,
@@ -1997,7 +2001,7 @@ enum SocketState {
         addr: u32,
         port: u16,
         backlog: u32,
-        pending: VecDeque<Arc<SocketFile>>,
+        pending: AcceptQueue,
         /// `Some(id)` once a kernel-stack listener is open (non-loopback
         /// binds); `None` for loopback-only listeners.
         listen_id: Option<u32>,
@@ -2074,7 +2078,7 @@ enum SocketState {
         addr: [u8; 16],
         port: u16,
         backlog: u32,
-        pending: VecDeque<Arc<SocketFile>>,
+        pending: AcceptQueue,
         listen_id: Option<u32>,
         /// TCP_LISTEN vs bound-only, as for `InetListener`.
         listening: bool,
@@ -2627,11 +2631,14 @@ fn tcb_int_options(opts: &SockOptions) -> [(i32, i32); 14] {
         (narf_net::tcp_stack::TCP_LINGER2, opts.tcp_linger2),
         (narf_net::tcp_stack::TCP_MAXSEG, opts.tcp_maxseg as i32),
         (narf_net::tcp_stack::TCP_CORK, opts.tcp_cork as i32),
-        (narf_net::tcp_stack::TCP_QUICKACK, opts.tcp_quickack as i32),
         (narf_net::tcp_stack::TCP_SYNCNT, opts.tcp_syncnt as i32),
         (
             narf_net::tcp_stack::TCP_DEFER_ACCEPT,
             opts.tcp_defer_accept as i32,
+        ),
+        (
+            narf_net::tcp_stack::TCP_WINDOW_CLAMP,
+            opts.tcp_window_clamp as i32,
         ),
         (
             narf_net::tcp_stack::TCP_THIN_LINEAR_TIMEOUTS,
@@ -2687,11 +2694,14 @@ impl SocketFile {
     /// The rings of a loopback TCP connection that this socket opens: the one it
     /// writes to, and the one it reads. What waits in a ring is memory of the
     /// socket that reads it. The other end has no cgroup until it is accepted.
-    fn tcp_loopback_rings(&self) -> (Arc<RingBuf>, Arc<RingBuf>) {
+    fn tcp_loopback_rings(&self, half_open: Option<Arc<HalfOpen>>) -> (Arc<RingBuf>, Arc<RingBuf>) {
         let ns = self.net_ns_id();
         let mine = self.memcg.lock().clone();
         (
-            Arc::new(RingBuf::new_tcp(ns, SockMemcg::default())),
+            Arc::new(RingBuf {
+                half_open,
+                ..RingBuf::new_tcp(ns, SockMemcg::default())
+            }),
             Arc::new(RingBuf::new_tcp(ns, mine)),
         )
     }
@@ -2799,6 +2809,10 @@ impl SocketFile {
                 let _ = narf_net::tcp_stack::setsockopt_int(id, name, value as i32);
             }
         }
+        if !opts.tcp_quickack {
+            let _ = narf_net::tcp_stack::setsockopt_int(id, narf_net::tcp_stack::TCP_QUICKACK, 0);
+        }
+        let _ = narf_net::tcp::core::set_rcvlowat(id, opts.ext.rcvlowat);
         let _ = narf_net::tcp_stack::setsockopt_str(
             id,
             narf_net::tcp_stack::TCP_CONGESTION,
@@ -2855,6 +2869,18 @@ impl SocketFile {
         {
             give(*id, &self.options.lock());
         }
+    }
+
+    /// What `getsockopt` has for `option` from the TCB of this connection, if there is
+    /// one.
+    fn tcb_int_option(&self, option: i32) -> Option<i32> {
+        let tcb = match &*self.state.lock() {
+            SocketState::InetWired { tcb_id, .. } | SocketState::Inet6Wired { tcb_id, .. } => {
+                *tcb_id
+            }
+            _ => return None,
+        };
+        narf_net::tcp_stack::getsockopt_int(tcb, option).ok()
     }
 
     pub fn new(domain: u16, kind: u32) -> Arc<Self> {
@@ -4976,17 +5002,21 @@ impl SocketFile {
         // `dispatch_inet6_stream` Connect arms — whichever takes the
         // lock first wins, and a connect that enqueued first raced a
         // live listener. The registry locks are released before this
-        // lock is taken, because `state` comes before them. The
-        // pending queue drops with the listener `Arc` once the
-        // racing connect's clone is released. Idempotent: a second
+        // lock is taken, because `state` comes before them. What was
+        // not accepted is closed after the lock is released
+        // (`inet_csk_listen_stop`). Idempotent: a second
         // release re-runs the self-guarded unpublish above (it cannot
         // evict a new listener that rebound the address since — the
         // port release is likewise idempotent) and re-clears this flag.
-        {
+        let unaccepted = {
             let mut state = self.state.lock();
             match &mut *state {
-                SocketState::InetListener { listening, .. }
-                | SocketState::Inet6Listener { listening, .. } => {
+                SocketState::InetListener {
+                    listening, pending, ..
+                }
+                | SocketState::Inet6Listener {
+                    listening, pending, ..
+                } => {
                     *listening = false;
                     // Terminal level for any waiter still armed on the
                     // accept cell (see `inet_stop_listening_locked`).
@@ -4995,10 +5025,12 @@ impl SocketFile {
                         | narf_filesystem::POLL_HUP;
                     self.set_listener_readiness_mask(bits);
                     self.listener_readiness.notify(bits);
+                    core::mem::take(pending)
                 }
-                _ => {}
+                _ => AcceptQueue::default(),
             }
-        }
+        };
+        drop(unaccepted);
         // #1103: retiring the listener's state is what closes the
         // ghost-connect window. Unpublishing the name above is not
         // enough: the state stayed `UnixListener`, so a `connect()`
@@ -6882,9 +6914,11 @@ impl SocketFile {
                 // or deliver is not here yet.
                 let rx_closed = rx.is_closed() && !rx.psock.eof_held();
                 // `tcp_poll` / `unix_poll`: readable once the buffered
-                // bytes reach SO_RCVLOWAT; a shut receive side (EOF) is
-                // readable at any count so the reader sees the close.
-                if rx.len() >= self.rcvlowat() || rx_closed {
+                // bytes reach SO_RCVLOWAT, or no more fit; a shut receive
+                // side (EOF) is readable at any count so the reader sees
+                // the close.
+                let full = self.domain != AF_UNIX && !rx.has_space();
+                if rx.len() >= self.rcvlowat() || rx_closed || full {
                     bits |= narf_filesystem::POLL_IN;
                     if self.domain == AF_UNIX || self.kind == SOCK_STREAM {
                         bits |= narf_filesystem::POLL_RDNORM;
@@ -6988,10 +7022,15 @@ impl SocketFile {
                 let poll = narf_net::tcp_stack::poll_state(*tcb_id);
                 let mut bits = 0;
                 // `tcp_poll`: EPOLLIN once `rcv_nxt - copied_seq` reaches
-                // SO_RCVLOWAT, or at once on receive shutdown / close /
-                // error (the reader must observe EOF and the error).
+                // SO_RCVLOWAT or the buffer is full, or at once on receive
+                // shutdown / close / error (the reader must observe EOF and
+                // the error).
                 if poll.readable
-                    && (poll.rcv_bytes >= self.rcvlowat() || poll.rdhup || poll.hup || poll.err)
+                    && (poll.rcv_bytes >= self.rcvlowat()
+                        || poll.rcv_full
+                        || poll.rdhup
+                        || poll.hup
+                        || poll.err)
                 {
                     bits |= narf_filesystem::POLL_IN | narf_filesystem::POLL_RDNORM;
                 }
@@ -7380,7 +7419,8 @@ impl SocketFile {
     /// waiting for `SO_RCVLOWAT`: some bytes are buffered but fewer than
     /// `min(sk_rcvlowat, buf_len)` (Linux `sock_rcvlowat(sk, waitall,
     /// len)` is the `tcp_recvmsg` target), and the stream is not at EOF
-    /// or in error, either of which ends the wait at any count. An empty
+    /// or in error, either of which ends the wait at any count, as a TCP
+    /// buffer that takes no more does until it has been read. An empty
     /// queue is the ordinary WouldBlock wait, not this one; datagram
     /// sockets never wait for the mark (`datagram_poll`).
     pub(crate) fn stream_rcv_below_lowat(&self, buf_len: usize) -> bool {
@@ -7395,9 +7435,20 @@ impl SocketFile {
         if queued == 0 || queued >= target {
             return false;
         }
+        let full = match &*self.state.lock() {
+            SocketState::InetWired { tcb_id, .. } | SocketState::Inet6Wired { tcb_id, .. } => {
+                narf_net::tcp_stack::poll_state(*tcb_id).rcv_full
+            }
+            SocketState::InetConnected { rx, .. } | SocketState::Inet6Connected { rx, .. } => {
+                !rx.has_space()
+            }
+            _ => false,
+        };
         let bits = self.poll_readiness();
-        bits & (narf_filesystem::POLL_HUP | crate::epoll::EPOLLRDHUP | narf_filesystem::POLL_ERR)
-            == 0
+        !full
+            && bits
+                & (narf_filesystem::POLL_HUP | crate::epoll::EPOLLRDHUP | narf_filesystem::POLL_ERR)
+                == 0
     }
 
     /// Per-op dispatcher. The SocketOp enum carries the operation
@@ -10359,6 +10410,7 @@ impl SocketFile {
                         TCP_RTO_MAX_MS => Some(narf_net::tcp_stack::TCP_RTO_MAX_MS),
                         TCP_RTO_MIN_US => Some(narf_net::tcp_stack::TCP_RTO_MIN_US),
                         TCP_DEFER_ACCEPT => Some(narf_net::tcp_stack::TCP_DEFER_ACCEPT),
+                        TCP_WINDOW_CLAMP => Some(narf_net::tcp_stack::TCP_WINDOW_CLAMP),
                         TCP_THIN_LINEAR_TIMEOUTS => {
                             Some(narf_net::tcp_stack::TCP_THIN_LINEAR_TIMEOUTS)
                         }
@@ -10657,30 +10709,9 @@ impl SocketFile {
             },
             (IPPROTO_TCP, TCP_DEFER_ACCEPT) => match read_u32(value) {
                 Ok(v) => {
-                    // Linux stores a retransmit count, then getsockopt converts
-                    // it back to the corresponding exponential-RTO period.
-                    let mut remaining = v;
-                    let mut timeout = 1u32;
-                    let mut period = u32::from(remaining > 0);
-                    let mut retrans = 0u8;
-                    if remaining > 0 {
-                        retrans = 1;
-                        while remaining > period && retrans < u8::MAX {
-                            retrans += 1;
-                            timeout = timeout.saturating_mul(2).min(120);
-                            period = period.saturating_add(timeout);
-                        }
-                    }
-                    remaining = 0;
-                    timeout = 1;
-                    if retrans > 0 {
-                        remaining = timeout;
-                        for _ in 1..retrans {
-                            timeout = timeout.saturating_mul(2).min(120);
-                            remaining = remaining.saturating_add(timeout);
-                        }
-                    }
-                    opts.tcp_defer_accept = remaining;
+                    // An `int`: a negative one switches it off.
+                    let seconds = narf_net::tcp::defer::stored_seconds(v as i32);
+                    opts.tcp_defer_accept = seconds as u32;
                     SocketOpResult::Ok(0)
                 }
                 Err(e) => SocketOpResult::Err(e),
@@ -11154,7 +11185,14 @@ impl SocketFile {
             }
             (IPPROTO_TCP, TCP_LINGER2) => write_u32(buf, opts.tcp_linger2 as u32),
             (IPPROTO_TCP, TCP_DEFER_ACCEPT) => write_u32(buf, opts.tcp_defer_accept),
-            (IPPROTO_TCP, TCP_WINDOW_CLAMP) => write_u32(buf, opts.tcp_window_clamp),
+            (IPPROTO_TCP, TCP_WINDOW_CLAMP) => {
+                let own = opts.tcp_window_clamp;
+                drop(opts);
+                // A connection has one of its own, at most the buffer
+                // (`tcp_init_buffer_space`).
+                let of_tcb = self.tcb_int_option(narf_net::tcp_stack::TCP_WINDOW_CLAMP);
+                write_u32(buf, of_tcb.map_or(own, |clamp| clamp as u32))
+            }
             (IPPROTO_TCP, TCP_INFO) => {
                 // Nothing here comes from `options`, which `state` is not
                 // taken under.
@@ -11171,12 +11209,26 @@ impl SocketFile {
                         narf_net::tcp_stack::tcp_info(*tcb_id)
                     }
                     SocketState::InetListener {
-                        listening: true, ..
+                        listening: true,
+                        pending,
+                        backlog,
+                        listen_id,
+                        ..
                     }
                     | SocketState::Inet6Listener {
-                        listening: true, ..
+                        listening: true,
+                        pending,
+                        backlog,
+                        listen_id,
+                        ..
                     } => {
                         info[0] = 0x0A;
+                        // "listeners aliased fields: tcpi_unacked -> Number of children
+                        // ready for accept(), tcpi_sacked -> max backlog".
+                        let from_elsewhere = listen_id.map_or(0, narf_net::tcp::listing::accepting);
+                        put32(&mut info, 24, pending.len() as u32 + from_elsewhere);
+                        let most = narf_lib::sysctl::ipv4::clamp_backlog(*backlog as usize);
+                        put32(&mut info, 28, most as u32);
                         None
                     }
                     SocketState::InetConnected { rx, tx, .. }
@@ -11203,6 +11255,7 @@ impl SocketFile {
                     put32(&mut info, 20, t.rcv_mss);
                     put32(&mut info, 24, t.unacked);
                     put32(&mut info, 60, t.pmtu);
+                    put32(&mut info, 64, t.rcv_ssthresh);
                     put32(&mut info, 68, t.rtt_us);
                     put32(&mut info, 72, t.rttvar_us);
                     put32(&mut info, 76, t.snd_ssthresh);
@@ -11226,7 +11279,13 @@ impl SocketFile {
             (IPPROTO_TCP, TCP_USER_TIMEOUT) => write_u32(buf, opts.tcp_user_timeout),
             (IPPROTO_TCP, TCP_MAXSEG) => write_u32(buf, opts.tcp_maxseg),
             (IPPROTO_TCP, TCP_CORK) => write_bool(buf, opts.tcp_cork),
-            (IPPROTO_TCP, TCP_QUICKACK) => write_bool(buf, opts.tcp_quickack),
+            (IPPROTO_TCP, TCP_QUICKACK) => {
+                let own = i32::from(opts.tcp_quickack);
+                drop(opts);
+                // A connection leaves ping-pong mode, and enters it, by itself.
+                let of_tcb = self.tcb_int_option(narf_net::tcp_stack::TCP_QUICKACK);
+                write_u32(buf, of_tcb.unwrap_or(own) as u32)
+            }
             (IPPROTO_TCP, TCP_FASTOPEN_NO_COOKIE) => write_bool(buf, opts.tcp_fastopen_no_cookie),
             (IPPROTO_TCP, TCP_NOTSENT_LOWAT) => write_u32(buf, opts.tcp_notsent_lowat),
             (IPPROTO_TCP, TCP_INQ) => write_bool(buf, opts.tcp_inq),
@@ -12620,7 +12679,7 @@ impl SocketFile {
                             addr: ip,
                             port,
                             backlog: 0,
-                            pending: VecDeque::new(),
+                            pending: AcceptQueue::default(),
                             listen_id: None,
                             listening: false,
                         };
@@ -12645,7 +12704,7 @@ impl SocketFile {
                                 addr,
                                 port,
                                 backlog: 0,
-                                pending: VecDeque::new(),
+                                pending: AcceptQueue::default(),
                                 listen_id: None,
                                 listening: false,
                             };
@@ -12746,6 +12805,8 @@ impl SocketFile {
                         let child = SocketFile::new(AF_INET, SOCK_STREAM);
                         child.set_net_ns_id(self.net_ns_id());
                         *child.options.lock() = self.options.lock().clone();
+                        // `inet_csk_clone_lock` clears what is about the queue.
+                        child.options.lock().tcp_defer_accept = 0;
                         // The listener may be bound to another device since.
                         child.set_device_option(narf_net::tcp::core::bound_device(child_id));
                         child.take_reflected_tos(child_id);
@@ -14026,7 +14087,7 @@ impl SocketFile {
                         addr: ip,
                         port,
                         backlog: 0,
-                        pending: VecDeque::new(),
+                        pending: AcceptQueue::default(),
                         listen_id: None,
                         listening: false,
                     };
@@ -14051,7 +14112,7 @@ impl SocketFile {
                         addr,
                         port,
                         backlog: 0,
-                        pending: VecDeque::new(),
+                        pending: AcceptQueue::default(),
                         listen_id: None,
                         listening: false,
                     };
@@ -14132,6 +14193,8 @@ impl SocketFile {
                         let child = SocketFile::new(AF_INET6, SOCK_STREAM);
                         child.set_net_ns_id(self.net_ns_id());
                         *child.options.lock() = self.options.lock().clone();
+                        // `inet_csk_clone_lock` clears what is about the queue.
+                        child.options.lock().tcp_defer_accept = 0;
                         // `tcp_v6_syn_recv_sock`: bound to `ir_iif`, which
                         // for a link-local peer is where its SYN arrived.
                         child.set_device_option(narf_net::tcp::core::bound_device(child_id));
@@ -15170,6 +15233,9 @@ pub struct RingBuf {
     owner_task: AtomicU64,
     /// The sockmap psocks this ring feeds (`socket/sockmap.rs`).
     psock: sockmap::RingPsock,
+    /// Until something is written here, the reader is not a socket that `accept` returns
+    /// (`TCP_DEFER_ACCEPT`).
+    half_open: Option<Arc<HalfOpen>>,
     /// Durable per-ring readiness cell — the sole readiness mechanism (there is
     /// no edge token). A RingBuf is SHARED: it
     /// is one endpoint's `rx` and the peer's `tx`, so its cell carries the full
@@ -15428,6 +15494,7 @@ impl RingBuf {
             capture_credentials: AtomicBool::new(false),
             owner_task: AtomicU64::new(0),
             psock: sockmap::RingPsock::new(),
+            half_open: None,
             // A fresh ring is empty: writable (has space), not readable, not
             // closed.
             readiness: narf_lib::readiness::Readiness::new(
@@ -15526,6 +15593,11 @@ impl RingBuf {
             eof_held,
         } = sample;
         let closed = shutdown & Self::DIRECTION_CLOSED != 0;
+        if let Some(half_open) = self.half_open.as_ref() {
+            if data || closed || urgent_pending {
+                half_open.client_sent();
+            }
+        }
         let readable = data || (closed && !eof_held);
         // A closed ring reports OUT even when full: a writer parked on
         // EPOLLOUT must wake to discover EPIPE/ECONNRESET. Clearing OUT
@@ -18324,7 +18396,7 @@ fn smoke_unconnected_and_stopped_sockets_report_hup() -> TestResult {
         addr: 0x7f00_0001,
         port: 41_220,
         backlog: 0,
-        pending: VecDeque::new(),
+        pending: AcceptQueue::default(),
         listen_id: None,
         listening: false,
     };
@@ -18345,7 +18417,7 @@ fn smoke_unconnected_and_stopped_sockets_report_hup() -> TestResult {
         addr: 0x7f00_0001,
         port: 41_221,
         backlog: 5,
-        pending: VecDeque::new(),
+        pending: AcceptQueue::default(),
         listen_id: None,
         listening: true,
     };
@@ -19022,7 +19094,7 @@ fn smoke_wired_listener_readiness_shares_accept_cell() -> TestResult {
         addr: u32::from_be_bytes([10, 0, 2, 15]),
         port: 31_123,
         backlog: 1,
-        pending: VecDeque::new(),
+        pending: AcceptQueue::default(),
         listen_id: Some(LISTEN_ID),
         listening: true,
     };
@@ -19403,7 +19475,7 @@ fn smoke_wired_tcp_accept_reports_tcb_names() -> TestResult {
         addr: 0,
         port: 31_126,
         backlog: 4,
-        pending: VecDeque::new(),
+        pending: AcceptQueue::default(),
         listen_id: Some(listen_id),
         listening: true,
     };

@@ -5066,6 +5066,13 @@ holds one of those more than its backlog (`sk_acceptq_is_full`). A blocking
 `connect` then waits for room as long as Linux would send the SYN again
 (`TCP_SYNCNT`), or for `SO_SNDTIMEO`; after that, and at once for a non-blocking
 socket, it is `ETIMEDOUT`.
+With `TCP_DEFER_ACCEPT` the listener's end of such a connection is half-open at
+first (`socket/accept_queue.rs`), as with one from elsewhere (`narf_net::tcp::defer`):
+the client is connected, and `accept` returns the connection when data or a FIN has
+come, in that order, or when the timeouts that the option stands for are over. Until
+then it counts against the SYN queue, whose overflow drops the SYN or, with SYN
+cookies, has the connection accepted at once, and `/proc/net/tcp` shows it as
+`SYN_RECV`. If the listener closes first, the client learns of that when it sends.
 
 The TCP socket-option compatibility surface validates and round-trips Linux
 `TCP_SYNCNT`, `TCP_LINGER2`, `TCP_DEFER_ACCEPT`, `TCP_WINDOW_CLAMP`,
@@ -5075,14 +5082,18 @@ zero for `TCP_IS_MPTCP`. Unknown protocol options return `ENOPROTOOPT` and are
 never accepted without effect.
 `getsockopt(TCP_INFO)` returns the current Linux UAPI `struct tcp_info` size,
 honors short-buffer truncation, and fills transport metrics from the live TCB;
-untracked statistics are zero.
+untracked statistics are zero. A listener has the number of connections that wait
+for `accept` in `tcpi_unacked` and its backlog in `tcpi_sacked`.
 TCP options configured before a wired `connect` or `listen` are applied when
 the TCB is created. Accepted sockets inherit the listener's option state and
 apply the transport-effective values to the accepted child TCB.
 The pre-connect `TCP_SYNCNT` value is passed into active-open TCB creation.
-`TCP_NOTSENT_LOWAT`, `TCP_DEFER_ACCEPT`, and `TCP_THIN_LINEAR_TIMEOUTS` are
-forwarded to live TCBs and control write backpressure, accept readiness, and
-RTO backoff respectively. `TCP_THIN_DUPACK` matches current Linux as an
+`TCP_NOTSENT_LOWAT`, `TCP_DEFER_ACCEPT`, `TCP_WINDOW_CLAMP`, and
+`TCP_THIN_LINEAR_TIMEOUTS` are forwarded to live TCBs and control write
+backpressure, accept readiness, the largest window offered, and RTO backoff
+respectively. A connection reads its own `TCP_WINDOW_CLAMP`, which is at most its
+receive buffer; one that is opened later starts with it and with `SO_RCVBUF`, so
+that its SYN offers no more. `TCP_THIN_DUPACK` matches current Linux as an
 accepted no-op that reads back zero.
 
 The TCP socket-option compatibility surface validates and round-trips Linux

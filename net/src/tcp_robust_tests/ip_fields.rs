@@ -12,13 +12,13 @@ const LOCAL: [u8; 4] = [10, 0, 147, 1];
 const PORT: u16 = 7_960;
 const RCV: u32 = 0x20000;
 
-/// `tcp_v4_timewait_ack`: the ACK of a connection in TIME-WAIT has its type of
-/// service, without the ECN bits, and is otherwise one of the namespace's own socket:
+/// `tcp_v4_timewait_ack`: the ACK that a connection in TIME-WAIT sends for what is out of
+/// its window has its type of service, without the ECN bits, and is otherwise one of the namespace's own socket:
 /// the default TTL, no number, never fragmented.
 fn smoke_tcp_time_wait_ack_header() -> TestResult {
     const IFACE: &str = "tcp-ip-twack";
     let peer = reset(IFACE, LOCAL);
-    let id = __install_test_tcb(LOCAL, PORT, peer, 80, TcpState::TimeWait);
+    let id = __install_test_tcb(LOCAL, PORT, peer, 80, TcpState::Established);
     tcp_core::set_ip_fields(
         id,
         IpFields {
@@ -28,6 +28,7 @@ fn smoke_tcp_time_wait_ack_header() -> TestResult {
             ..IpFields::default()
         },
     );
+    tw::__start(id);
     let _ = drain();
     inject(Seg {
         flags: FLAG_ACK,
@@ -40,6 +41,7 @@ fn smoke_tcp_time_wait_ack_header() -> TestResult {
         [answer] => answer.get(ETH_HDR_LEN..TCP_OFF).map(<[u8]>::to_vec),
         _ => None,
     };
+    tw::__end(id);
     tcp_core::remove_tcb(id);
     iface::unregister(IFACE);
     let Some(header) = header else {
