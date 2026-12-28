@@ -91,6 +91,46 @@ fn fragments_that_fit_nowhere_are_answered() -> TestResult {
 }
 kernel_test_in!("net/ipv6_exthdrs", fragments_that_fit_nowhere_are_answered);
 
+/// `ipv6_frag_rcv`: the Fragment header of a packet in one piece stays, so that an error about
+/// what is behind it says where that is in the packet as it was sent, and quotes all of it.
+fn errors_count_the_header_of_a_whole_fragment() -> TestResult {
+    const NAME: &str = "v6ext-whole";
+    with_net(0x7636_0095, &[NAME], |net| {
+        let ours = global(0, 1);
+        // The number of a protocol that nobody has is the first byte of that header, and an
+        // unknown option that is to be told of the third behind it.
+        let nobody = behind(ours, 44, &[253, 0, 0, 0, 0, 0, 0, 7]);
+        if answer(net, NAME, &nobody) != Some((4, 1, 40)) {
+            return Err("the number in the Fragment header is not what an error points to");
+        }
+        let option = [60, 0, 0, 0, 0, 0, 0, 7, 58, 0, 0x9e, 4, 0, 0, 0, 0];
+        let option = behind(ours, 44, &option);
+        ipv6_stack::icmp6_error_rate_limiter().__reset_for_test();
+        icmp_limit::__reset_for_test();
+        let _ = ipv6_stack::rx_frame_csum(net, NAME, &option, false);
+        let told = sent();
+        let told = told.first().ok_or("an unknown option is not answered")?;
+        if told
+            .get(40..48)
+            .is_none_or(|h| h[..2] != [4, 2] || h[4..] != [0, 0, 0, 50])
+        {
+            return Err("an error does not count the Fragment header in front");
+        }
+        if told.get(48..) != Some(&option[..]) {
+            return Err("an error quotes the packet without its Fragment header");
+        }
+        let whole = behind(ours, 44, &[58, 0, 0, 0, 0, 0, 0, 7]);
+        if answer(net, NAME, &whole) != ANSWERED {
+            return Err("a packet in one piece with a Fragment header is not taken");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "net/ipv6_exthdrs",
+    errors_count_the_header_of_a_whole_fragment
+);
+
 /// `ip6_parse_tlv`, `ip6_tlvopt_unknown`: the upper bits of an unknown option say what is
 /// done, padding says nothing, and `net.ipv6.max_*` limit how many options there are and how
 /// long they are.

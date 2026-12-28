@@ -3075,6 +3075,16 @@ fn local_input(received: Received<'_>) -> bool {
                 chain.tell(Icmp6ErrorKind::ParameterProblem(exthdrs::HEADER_FIELD, at));
                 return false;
             }
+            // A whole packet with a Fragment header, which stays: an error about what is
+            // behind it is to point there in the packet as it was sent.
+            NEXT_HEADER_FRAGMENT if exthdrs::is_whole(&chain.packet, chain.at) => {
+                let counters = mib::of(net_ns_id, iface);
+                counters.ip(Ip6::ReasmReqds, 1);
+                counters.ip(Ip6::ReasmOKs, 1);
+                chain.pass(8);
+                fragmented = true;
+                Step::Next
+            }
             NEXT_HEADER_FRAGMENT => match reassemble(&mut chain, now_ns, csum_unnecessary) {
                 Ok(right) => {
                     (csum_unnecessary, fragmented) = (right, true);

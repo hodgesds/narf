@@ -483,6 +483,13 @@ impl<'a> Chain<'a> {
     }
 }
 
+/// `ipv6_frag_rcv`: whether the Fragment header at `at` in `packet` is that of a packet in one
+/// piece: neither an offset nor more fragments (RFC 6946).
+pub(crate) fn is_whole(packet: &[u8], at: usize) -> bool {
+    let header = packet.get(at..at + 8);
+    header.is_some_and(|h| u16::from_be_bytes([h[2], h[3]]) & !6 == 0)
+}
+
 /// `ipv6frag_thdr_truncated`: whether `packet`, a first fragment whose headers of type `next`
 /// and on begin at `at`, ends before the header of the protocol above IPv6 does.
 pub(crate) fn upper_header_is_cut(packet: &[u8], mut at: usize, mut next: u8) -> bool {
