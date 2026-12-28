@@ -105,6 +105,8 @@ pub mod zpool;
 pub mod zram;
 pub mod zswap;
 
+#[cfg(feature = "kernel-test")]
+mod commit_vma_tests;
 mod device_revoke_tests;
 mod dma_pin_tests;
 mod guard_tests;
@@ -125,6 +127,8 @@ mod swap_order_tests;
 mod swap_vma_tests;
 mod tests;
 
+#[cfg(target_arch = "x86_64")]
+pub use address_space::SharedSwapOut;
 pub use address_space::{
     install_address_space_drop_hook, install_address_space_fork_hook,
     install_address_space_unused_hook, install_file_batch_fault_hook, install_file_fault_hook,

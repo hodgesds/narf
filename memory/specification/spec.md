@@ -635,7 +635,7 @@ pub const DEFAULT_OVERCOMMIT_MODE: OvercommitMode;
 pub fn set_overcommit_mode(raw: u8);
 pub fn overcommit_mode() -> OvercommitMode;
 /// `vm_committed_as`, the limit of mode 2 (`vm_commit_limit`), both in pages, and
-/// the settings behind it: `vm.overcommit_ratio`, `vm.overcommit_kbytes`,
+/// the settings behind it: `vm.overcommit_ratio` (any int), `vm.overcommit_kbytes`,
 /// `vm.admin_reserve_kbytes`, `vm.user_reserve_kbytes`.
 /// The two reserves follow memory that is added or removed (`reserve_mem_notifier`).
 pub fn commit::memory_committed() -> u64;
@@ -1316,9 +1316,13 @@ impl RegionPerms {
     /// The opposites of Linux VM_MAYWRITE and VM_MAYEXEC: mprotect never
     /// gives the mapping that access (AddressSpaceError::AccessDenied). Set
     /// when the mapping is published; asked by mprotect_range under the region
-    /// locks it publishes the change under, ahead of a later hole's Unmapped.
+    /// locks it publishes the change under, when it comes to the mapping.
     pub const NO_MAY_WRITE: RegionPerms;
     pub const NO_MAY_EXEC: RegionPerms;
+    /// `vma_has_anon_rmap` where the pages do not show it: an ACCOUNT mapping that
+    /// gave pages back, or was cut from one with pages. It keeps ACCOUNT when
+    /// mprotect makes it read-only.
+    pub const HAD_PAGES: RegionPerms;
     pub const fn may(self, prot: RegionPerms) -> bool;
     /// Linux VM_SPECIAL analogue; never memory-lock eligible.
     pub const LOCK_EXEMPT: RegionPerms;
@@ -1364,8 +1368,10 @@ pub mod pkeys {
     impl Protection {
         pub fn with_keys(self, key: Option<u8>, execute_only: Option<u8>) -> Self;
         /// `RLIMIT_DATA` for what the call turns into private writable memory;
-        /// past it the call is refused with MappingLimit and changes nothing.
+        /// a mapping past it ends the call with MappingLimit.
         pub fn with_data_limit(self, soft: u64, hard: u64) -> Self;
+        /// `RLIMIT_AS`: past it `RLIMIT_DATA` is not asked (`mprotect_fixup`).
+        pub fn with_address_space_limit(self, bytes: u64) -> Self;
     }
 }
 
@@ -1711,19 +1717,27 @@ impl AddressSpace {
     pub fn rollback_mapping(
         &self, receipt: MappingReceipt,
     ) -> Result<(), AddressSpaceError>;
-    /// Atomically changes a completely-covered rounded range across ordinary
-    /// and hardware-huge VMAs. Base-page index capacity, sparse-backing
-    /// boundary windows, and swap state are preflighted before any permission
-    /// or huge-leaf change; allocation failure leaves the VMA tree unchanged,
-    /// and internal VMA flags survive a successful split. A page in the range
+    /// Changes the mappings of a rounded range, ordinary and hardware-huge ones,
+    /// in address order under one hold of the table locks (`do_mprotect_pkey`).
+    /// The first error ends the call: a hole (Unmapped), an access that the
+    /// mapping may not have, a limit, `vm.overcommit_memory`, no memory for a split.
+    /// The mappings before it have changed, and it and those after it have not:
+    /// every fallible step for a mapping comes before its change. The leaves of
+    /// all that changed are rewritten before the locks are dropped,
+    /// and internal VMA flags survive a split. A page in the range
     /// that a swap-in or swap-out batch holds (`Loading`/`Evicting`) refuses
-    /// the call with `NotImplemented` (as `change_perms_range` does): the
+    /// the call with `NotImplemented` before anything changes: the
     /// batch has captured leaf flags it may republish. Given permissions
     /// alone it leaves every mapping its protection key (`pkeys::Protection`).
     /// A mapping that has the permissions and the key already is not split.
     pub fn mprotect_range(
         &self, base: VirtAddr, len: u64, new_perms: impl Into<pkeys::Protection>,
     ) -> Result<(), AddressSpaceError>;
+    /// Whether the mappings count in `vm_committed_as`. Without that only a program
+    /// that ends may run in the space.
+    pub fn count_committed(&self, counts: bool);
+    /// Whether what is mapped stays within `RLIMIT_AS` and `RLIMIT_DATA`.
+    pub fn is_within(&self, limits: MremapLimits) -> bool;
     /// The protection keys that the program has allocated. `clone_for_fork`
     /// copies them to the child.
     pub fn protection_keys(&self) -> &pkeys::ProtectionKeys;
@@ -1977,7 +1991,10 @@ impl AddressSpace {
     /// publication rather than only its reusable base/length coordinates.
     pub fn map_region_limited_receipt(/* ... */)
         -> Result<MappingReceipt, AddressSpaceError>;
-    /// MAP_FIXED counterpart: admission precedes target retirement.
+    /// MAP_FIXED counterpart: admission precedes target retirement. What the new
+    /// mapping counts for in `vm_committed_as` beyond what it replaces is held from
+    /// before the target goes until it is there (`__mmap_setup`); a refusal leaves
+    /// the target. So does every `replace_*` method.
     pub fn replace_region_limited(
         &self, region: Region, explicit_lock: bool,
         limit_bytes: u64, bypass_limit: bool,
@@ -2079,7 +2096,7 @@ impl AddressSpace {
         -> Result<Option<(u64, u64)>, AddressSpaceError>;
     /// Private relocation may select one interval contained in one Region;
     /// unselected head/tail fragments retain their original backing offsets.
-    /// Linux's cross-VMA move-only extension remains unsupported. Fixed
+    /// A move over several mappings (`remap_move`) is one call for each. Fixed
     /// relocation reports target_punched and source_shrunk independently
     /// after a later failure, so external file/SysV ownership mirrors Linux's
     /// target-retire, source-truncate, move ordering for the supported shape.
@@ -3455,9 +3472,14 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   `mprotect` that made it writable; a fork child holds as much as its parent.
   Shared anonymous and SysV memory holds its size, tmpfs and memfd each page they
   have. Hugetlb has its own reservations. A refusal is `ENOMEM` (`ENOSPC` for a
-  page of tmpfs, SIGSEGV for the stack) and changes nothing. The part of an address
+  page of tmpfs, SIGSEGV for the stack) and changes nothing but what the call has
+  done before it asks: the earlier mappings of an `mprotect`, the destination that
+  `MREMAP_FIXED` unmapped. The part of an address
   space is held by its region table and equals `account_bytes` whenever the region
-  lock is free, so it goes with the mappings on every path.
+  lock is free, so it goes with the mappings on every path. It is that of the new
+  mapping already while one takes the place of others, and nothing for the
+  program that an execve past its point of no return replaces
+  (`AddressSpace::count_committed`), unless another process runs in its memory.
 - OOM victim execution liveness is independent of allocation lifetime. Each
   scheduler slot increments its address space's atomic live-task count before
   publication, exec attaches the replacement before exposing it and detaches
@@ -3598,8 +3620,21 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   collects consecutive leaves ahead of the fault for one vector read/PTE
   commit. Teardown atomically clears all stable swap leaves and discards their
   slots as one backend batch. Fork gives the child a reference to each slot.
-  Shared, file-backed and locked pages, and pages another address space still
-  shares copy-on-write, stay resident.
+  Shared, file-backed and locked pages stay resident.
+- **A page that a fork shares leaves memory for all its owners or for none**
+  (`SharedSwapOut`, `swap_shared`; Linux `folio_check_references` and
+  `try_to_unmap` over every mapping). The reverse map names the owners. Each
+  address space registers a swap batch and marks its page `Evicting`; a page
+  that one of them has locked, pinned or used since the last look, or that has
+  more references than owners (a KSM page), stays for all of them. With every
+  owner's page marked the owners are settled: fork, mremap, munmap and mprotect
+  wait, migration refuses the page, and a COW break of it is made again later.
+  Then `swap_out_shared_owned` puts the same swap entry, one slot with a
+  reference for each owner, into every leaf, retires all translations, writes
+  the frame once, and asks again whether a pin or a kernel write reached it: if
+  so, every leaf comes back. Each owner then lets go under its region lock, and
+  the references to the frame are dropped after the last one. The slot counts
+  once in the swap of the cgroup that the frame is charged to.
 - A COW break removes a leaf that still maps the shared frame, and retires its
   translations, before it drops this owner's reference (`ptep_clear_flush`);
   `remap_page` or a fault then installs the private copy.

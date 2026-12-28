@@ -15378,8 +15378,9 @@ fn mprotect_errno(error: narf_memory::AddressSpaceError) -> i64 {
 ///     (`mprotect_errno`), or of a mapping whose driver refuses splits.
 ///
 /// `do_mprotect_pkey` walks the range's VMAs in address order and stops at
-/// the first error, leaving the VMAs before it changed. That only shows here
-/// for a mapping whose driver's `vm_ops->may_split` refuses every split
+/// the first error, leaving the VMAs before it changed, and so does this. One
+/// error is not for the address space to find, that of a mapping whose driver's
+/// `vm_ops->may_split` refuses every split
 /// (`perf_mmap_may_split`): `mprotect_fixup` leaves such a VMA alone when its
 /// flags would not change, and otherwise its split is EINVAL after that VMA's
 /// own `VM_MAYWRITE` and MDWE checks and the change of the VMAs before it.
@@ -15490,6 +15491,37 @@ fn mprotect_perms(
     (perms, execute_only)
 }
 
+/// Whether policy keeps `mprotect` from giving a mapping that has `old` the access
+/// `new`: `EACCES`.
+///
+/// `mm/mprotect.c`, inside the per-VMA loop:
+///
+///     if (map_deny_write_exec(vma->vm_flags, newflags)) {
+///             error = -EACCES;
+///             break;
+///     }
+///
+/// MDWE sits ABOVE the W^X policy and refuses both JIT shapes the JIT capability
+/// would otherwise permit: a W|X end state, and a mapping that is not currently
+/// executable BECOMING executable (the RW->RX flip). A sandbox that asked for MDWE and
+/// still got either was told it was protected when it was not.
+///
+/// W^X: `CapKind::Jit` gates both JIT shapes, the **RW → RX flip** (SpiderMonkey) and a
+/// **W|X end state** (V8 makes its whole code range RWX with one `pkey_mprotect` and
+/// CHECK-fails on anything but ENOMEM). A task that can write a page and then make it
+/// executable has the same power as one holding RWX, so the two take the same
+/// capability. Linux grants both unless MDWE is set.
+fn mprotect_denies(task: u64, old: RegionPerms, new: RegionPerms) -> bool {
+    use narf_memory::wx::{classify_mprotect, jit_cap_default_policy, WxTransition};
+
+    mdwe_denies(task, old, new)
+        || match classify_mprotect(old.prot_only(), new) {
+            WxTransition::Allow => false,
+            WxTransition::NeedsCapJit => jit_cap_default_policy(task).is_none(),
+            WxTransition::DenyWX | WxTransition::DenyXtoWX => true,
+        }
+}
+
 /// [`mprotect_core`] for a range no unsplittable mapping is cut by.
 fn mprotect_apply(
     as_ref: &Arc<AddressSpace>,
@@ -15499,91 +15531,78 @@ fn mprotect_apply(
     key: Option<u8>,
 ) -> Result<(), i64> {
     let (perms, execute_only) = mprotect_perms(as_ref, prot, key);
-    let data =
-        read_rlimit(current_task_id(), RLIMIT_DATA).unwrap_or(default_rlimits()[RLIMIT_DATA]);
+    let task = current_task_id();
+    let limit = |resource: usize| read_rlimit(task, resource).unwrap_or(default_rlimits()[resource]);
+    let data = limit(RLIMIT_DATA);
     let protection = narf_memory::pkeys::Protection::from(perms)
         .with_keys(key, execute_only)
-        .with_data_limit(data.cur, data.max);
-    // Wave-66: the linux-compat `mprotect_range` rejects W|X and splits a
-    // region cleanly when the request covers only a slice; the legacy
-    // `change_perms_range` is whole-region only.
-    {
-        // W^X. `CapKind::Jit` gates both JIT shapes: the **RW → RX flip**
-        // (SpiderMonkey) and a **W|X end state** (V8 makes its whole code
-        // range RWX with one `pkey_mprotect` and CHECK-fails on anything but
-        // ENOMEM). A task that can write a page and then make it executable
-        // has the same power as one holding RWX, so the two take the same
-        // capability. Linux grants both unless MDWE is set, which is checked
-        // first below.
-        //
-        // Classified before any mutation so a capability-gated request is
-        // never partially applied by the ungated path first.
-        //
-        // Classified over *every* intersecting region, not a single covering
-        // one. Requiring one region to span the whole request narrowed
-        // `mprotect(2)` to single-region ranges: a range crossing two adjacent
-        // mappings, or one an earlier `mprotect` had already split, returned
-        // `Err` where it used to succeed. The fold takes the strictest verdict
-        // any region produces, so a request that would flip even one RW region
-        // to RX needs the capability and one that would produce W|X anywhere is
-        // refused — while an all-`Allow` range behaves exactly as before.
-        //
-        // An empty set means nothing is mapped in the range; that is
-        // `mprotect_range`'s error to report, and routing it there keeps the
-        // pre-existing errno rather than inventing one here.
-        let intersecting = as_ref.perms_intersecting(base, len);
-        // `mm/mprotect.c`, inside the per-VMA loop and before any change is
-        // applied:
-        //
-        //     if (map_deny_write_exec(vma->vm_flags, newflags)) {
-        //             error = -EACCES;
-        //             break;
-        //     }
-        //
-        // MDWE sits ABOVE the W^X policy below and refuses both JIT shapes
-        // the JIT capability would otherwise permit: a W|X end state, and a
-        // mapping that is not currently executable BECOMING executable (the
-        // RW->RX flip). A sandbox that asked for MDWE and still got either
-        // was told it was protected when it was not.
-        //
-        // Checked over every intersecting region, like the classification
-        // below, so a range crossing one already-executable and one
-        // non-executable mapping is refused rather than half-applied.
-        let task = current_task_id();
-        if intersecting
-            .iter()
-            .any(|old| mdwe_denies(task, *old, perms.prot_only()))
-        {
-            return Err(EACCES);
-        }
-        let transition =
-            narf_memory::wx::classify_mprotect_range(intersecting.into_iter(), perms.prot_only());
-        match transition {
-            // W^X refusals, whatever the caller holds → EACCES.
-            narf_memory::wx::WxTransition::DenyWX | narf_memory::wx::WxTransition::DenyXtoWX => {
-                Err(EACCES)
+        .with_data_limit(data.cur, data.max)
+        .with_address_space_limit(limit(RLIMIT_AS).cur);
+    // What policy refuses is asked before the first change, so that a
+    // capability-gated request is never partly applied by the ungated path first.
+    // Then, as in Linux's walk, the mappings before the first refused one change, and
+    // an error among them (a hole) comes before the refusal.
+    let start = base.as_u64();
+    let denied = as_ref
+        .regions_metadata_intersecting(base, len)
+        .iter()
+        .find(|region| mprotect_denies(task, region.perms, perms.prot_only()))
+        .map(|region| region.base.as_u64().max(start));
+    match denied {
+        None => mprotect_permitted(as_ref, base, len, protection),
+        Some(at) => {
+            if at > start {
+                mprotect_permitted(as_ref, base, at - start, protection)?;
             }
-            narf_memory::wx::WxTransition::NeedsCapJit => {
-                let Some(cap) = narf_memory::wx::jit_cap_default_policy(current_task_id()) else {
-                    // No JIT capability for the RW→RX flip → EACCES.
-                    return Err(EACCES);
-                };
-                narf_memory::wx::jit_mprotect(&cap, as_ref, base, len, protection).map_err(|e| {
-                    match e {
-                        // W^X / revoked capability: a policy denial, as MDWE's
-                        // `error = -EACCES` (mm/mprotect.c).
-                        narf_memory::wx::WxError::DenyWX
-                        | narf_memory::wx::WxError::DenyXtoWX
-                        | narf_memory::wx::WxError::CapRevoked => EACCES,
-                        narf_memory::wx::WxError::Unmapped => ENOMEM,
-                        narf_memory::wx::WxError::AddressSpace(e) => mprotect_errno(e),
-                    }
-                })
-            }
-            narf_memory::wx::WxTransition::Allow => as_ref
-                .mprotect_range(base, len, protection)
-                .map_err(mprotect_errno),
+            Err(EACCES)
         }
+    }
+}
+
+/// [`mprotect_apply`] for a range where [`mprotect_denies`] refuses nothing.
+fn mprotect_permitted(
+    as_ref: &Arc<AddressSpace>,
+    base: VirtAddr,
+    len: u64,
+    protection: narf_memory::pkeys::Protection,
+) -> Result<(), i64> {
+    // Classified over *every* intersecting region, not a single covering
+    // one. The fold takes the strictest verdict any region produces, so a request
+    // that would flip even one RW region to RX goes through the capability, while an
+    // all-`Allow` range needs none.
+    //
+    // `do_mprotect_pkey` looks for a mapping before it asks for any access.
+    let intersecting = as_ref.perms_intersecting(base, len);
+    if intersecting.is_empty() && !as_ref.huge_intersects(base, len) {
+        return Err(ENOMEM);
+    }
+    let transition =
+        narf_memory::wx::classify_mprotect_range(intersecting.into_iter(), protection.prot());
+    match transition {
+        // W^X refusals, whatever the caller holds → EACCES.
+        narf_memory::wx::WxTransition::DenyWX | narf_memory::wx::WxTransition::DenyXtoWX => {
+            Err(EACCES)
+        }
+        narf_memory::wx::WxTransition::NeedsCapJit => {
+            let Some(cap) = narf_memory::wx::jit_cap_default_policy(current_task_id()) else {
+                // No JIT capability for the RW→RX flip → EACCES.
+                return Err(EACCES);
+            };
+            narf_memory::wx::jit_mprotect(&cap, as_ref, base, len, protection).map_err(|e| {
+                match e {
+                    // W^X / revoked capability: a policy denial, as MDWE's
+                    // `error = -EACCES` (mm/mprotect.c).
+                    narf_memory::wx::WxError::DenyWX
+                    | narf_memory::wx::WxError::DenyXtoWX
+                    | narf_memory::wx::WxError::CapRevoked => EACCES,
+                    narf_memory::wx::WxError::Unmapped => ENOMEM,
+                    narf_memory::wx::WxError::AddressSpace(e) => mprotect_errno(e),
+                }
+            })
+        }
+        narf_memory::wx::WxTransition::Allow => as_ref
+            .mprotect_range(base, len, protection)
+            .map_err(mprotect_errno),
     }
 }
 
@@ -25083,6 +25102,11 @@ fn mapping_limits(task: u64, authority: MlockAuthority) -> narf_memory::MremapLi
         data_max_bytes: data.max,
         bypass_memlock: authority.bypass_limit,
     }
+}
+
+/// [`mapping_limits`] of the running task, for the memory of the program it executes.
+pub(crate) fn current_mapping_limits() -> narf_memory::MremapLimits {
+    mapping_limits(current_task_id(), current_mlock_authority())
 }
 
 /// Resolve Linux prlimit's pid argument to a live task. A non-container build

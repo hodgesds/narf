@@ -239,11 +239,18 @@ included; a program with a larger template gets the block of one without
 
 The pages of copied segments, the stack and the TLS block are user memory
 (memory §3 `alloc_user_frame_waiting`). `NewFrames` owns them until the region
-does, so a load that fails at any point gives all of them back, and the caller of
-`execve` runs on as it was. The errno is `ENOMEM` when memory was short
-(`ProcessLoadError::is_out_of_memory`), `EPERM` below `mmap_min_addr`, that of
-the interpreter's lookup, and otherwise `ENOEXEC`. A usermode helper (`umh`) that
-fails to load gives `ENOMEM` for the same errors.
+does, so a load that fails at any point gives all of them back. `execve` has the
+point of no return of Linux (`begin_new_exec`): the argument strings are asked
+about, and the headers of the image and of its interpreter are read, before
+anything is mapped. An error up to there is the call's, and its caller runs on as
+it was: `ENOMEM` when memory was short (`ProcessLoadError::is_out_of_memory`),
+`E2BIG` for strings that `vm.overcommit_memory` refuses, that of the interpreter's
+lookup, `ELIBBAD` for an interpreter that is no program of the same kind, and
+otherwise `ENOEXEC`. After it the process dies of SIGSEGV instead
+(`bprm_execve`): a segment that cannot be mapped, or a program past `RLIMIT_AS`,
+`RLIMIT_DATA` or `vm.overcommit_memory`. That is asked about as if the old program
+was gone (`exec_old`), unless a vfork parent or another process runs in its memory.
+A usermode helper (`umh`) that fails to load gives `ENOMEM` for these errors.
 
 Blocking poll/ppoll and select/pselect distinguish providers with a durable
 readiness arm or broadcast notification from silent legacy providers (such
@@ -985,7 +992,11 @@ retain/release consult the device alias registry first. Userspace does not
 depend on the GPU crate.
 
 `mremap(2)` supports no-op resize, real tail shrink, in-place lazy grow,
-`MREMAP_MAYMOVE`, disjoint `MREMAP_FIXED`, and `MREMAP_DONTUNMAP`. Private
+`MREMAP_MAYMOVE`, disjoint `MREMAP_FIXED`, and `MREMAP_DONTUNMAP`. With
+`MREMAP_FIXED` and one length for both it moves every mapping of the range
+(`remap_move`), each in a transaction of its own, and keeps the gaps between
+them; the range may not begin with one. The first error, `EPERM` for a sealed
+page among them, ends it with the mappings before it moved. Private
 relocation may select an interval contained in one VMA, preserves unselected
 head/tail fragments with their exact backing offsets, and transfers selected
 resident backing without copying it; DONTUNMAP retains its exact-private-VMA

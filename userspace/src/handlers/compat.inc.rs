@@ -5421,12 +5421,19 @@ fn do_execve_resolved(
     // loaded `UserProcess` carries the caller's EXISTING pid — minting a fresh
     // one here (the pre-fix `load_user_process_with` behaviour) leaked one
     // pid-pool entry per exec, marching the pool toward PID_MAX exhaustion.
+    // From the point of no return on the memory of the old program does not count,
+    // although it is there until the new one is complete.
+    let pid = task_to_pid_raw(task).unwrap_or(task);
+    let old_program = core::cell::OnceCell::new();
+    let no_return = || {
+        old_program.get_or_init(|| crate::exec_old::OldProgram::give_up(pid));
+    };
     // SAFETY: load_user_process_with_root's contract — identity-mapped low
     // 4 GiB, frame allocator initialised. Both hold by the time any user
     // task is running.
     // SAFETY: Valid memory or trusted environment
-    let new_proc = match unsafe {
-        crate::process::load_user_process_with_root_file(
+    let loaded = unsafe {
+        crate::process::load_user_process_past(
             &exec_src,
             &argv_refs,
             &envp_refs,
@@ -5445,8 +5452,16 @@ fn do_execve_resolved(
             // After a `#!` line it names the interpreter actually being
             // mapped.
             Some(cur_name.as_str()),
+            &no_return,
         )
-    } {
+    };
+    // `bprm_execve`: "If past the point of no return ensure the code never returns to
+    // the userspace process. Use an existing fatal signal if present otherwise
+    // terminate the process with SIGSEGV."
+    if loaded.is_err() && old_program.get().is_some() && !task_fatal_signal_pending(task) {
+        force_fatal_sigsegv(task);
+    }
+    let new_proc = match loaded {
         Ok(p) => p,
         // Linux: a dynamic binary whose PT_INTERP interpreter can't be
         // opened fails the execve with ENOENT. The loader hard-fails
@@ -5465,6 +5480,11 @@ fn do_execve_resolved(
         // `security_mmap_addr` refused one of the image's segments.
         Err(crate::process::ProcessLoadError::Load(crate::LoadBytesError::BelowMmapMinAddr)) => {
             ctx.set_return(errno_ret(EPERM));
+            return;
+        }
+        // `copy_strings`, for want of a page of the stack.
+        Err(crate::process::ProcessLoadError::ArgumentsRefused) => {
+            ctx.set_return(errno_ret(E2BIG));
             return;
         }
         // The file may well be a program: a shell must not go on to read it as
@@ -5493,9 +5513,9 @@ fn do_execve_resolved(
     // The binary's `FileOps`: the mappings the new image needs, and
     // `/proc/<pid>/exe`, hold references of their own.
     drop(exec_file);
-    let pid = task_to_pid_raw(task).unwrap_or(task);
     let image = alloc::boxed::Box::new(ExecImage {
         process: new_proc,
+        old_program: old_program.into_inner(),
         cred: exec_cred,
         cred_guard,
         fs_exec,
@@ -5522,6 +5542,8 @@ fn do_execve_resolved(
 /// [`exec_commit`] needs from the lookup and loading half of execve.
 pub(crate) struct ExecImage {
     process: crate::UserProcess,
+    /// The memory that the old program has given up already.
+    old_program: Option<crate::exec_old::OldProgram>,
     cred: ExecCred,
     /// Held since before `cred` was worked out. If the image runs on the group
     /// leader's task, that one releases it.
@@ -5610,6 +5632,7 @@ pub(crate) fn exec_commit(
 ) {
     let ExecImage {
         process: new_proc,
+        old_program,
         cred: exec_cred,
         cred_guard,
         fs_exec,
@@ -5623,6 +5646,9 @@ pub(crate) fn exec_commit(
     } = image.unbox();
     // The other threads are gone.
     drop(fs_exec);
+    if let Some(old_program) = old_program {
+        old_program.finish(task_to_pid_raw(task).unwrap_or(task));
+    }
     // `begin_new_exec`: syscall user dispatch does not outlive the program.
     crate::sud::release_task(task);
     // `flush_thread` → `flush_ptrace_hw_breakpoint`: nor do its hardware
@@ -19378,6 +19404,16 @@ pub(crate) fn force_sigtrap(task: u64, code: i32, errno: i32, addr: u64) {
         raw[16..24].copy_from_slice(&addr.to_ne_bytes());
     }
     force_sig_raw(task, SIGTRAP, &raw, false);
+}
+
+/// `force_fatal_sig(SIGSEGV)` for the running thread `task`: it dies of it on its way
+/// back to user mode, whatever handler it has.
+fn force_fatal_sigsegv(task: u64) {
+    const SI_KERNEL: i32 = 0x80;
+    let mut raw = [0u8; 48];
+    raw[0..4].copy_from_slice(&(SIGSEGV as i32).to_ne_bytes());
+    raw[8..12].copy_from_slice(&SI_KERNEL.to_ne_bytes());
+    force_sig_raw(task, SIGSEGV, &raw, true);
 }
 
 /// `force_sig_info_to_task(info, task, handler)` for the running thread

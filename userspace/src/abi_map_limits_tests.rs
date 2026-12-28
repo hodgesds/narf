@@ -85,15 +85,15 @@ fn protect(addr: u64, pages: u64, prot: u64) -> Option<i64> {
 }
 
 /// Puts `vm.overcommit_*` back.
-struct Overcommit {
+pub(crate) struct Overcommit {
     mode: u8,
-    ratio: u64,
+    ratio: i32,
     kbytes: u64,
 }
 
 impl Overcommit {
     /// Mode 2, with room for `pages` more.
-    fn never(pages: u64) -> Self {
+    pub(crate) fn never(pages: u64) -> Self {
         use narf_memory::commit;
 
         let was = Self {
@@ -101,12 +101,19 @@ impl Overcommit {
             ratio: commit::overcommit_ratio(),
             kbytes: commit::overcommit_kbytes(),
         };
+        Self::leave(pages);
+        narf_memory::reclaim::set_overcommit_mode(2);
+        was
+    }
+
+    /// Room for `pages` more than there are now, for a task without rights.
+    pub(crate) fn leave(pages: u64) {
+        use narf_memory::commit;
+
         let pages = (commit::memory_committed() + pages)
             .saturating_sub(narf_memory::swap::total_swap_pages())
             .max(1);
         commit::set_overcommit_kbytes(pages * 4 + commit::admin_reserve_kbytes());
-        narf_memory::reclaim::set_overcommit_mode(2);
-        was
     }
 }
 

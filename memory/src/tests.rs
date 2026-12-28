@@ -12510,11 +12510,11 @@ fn smoke_memory_mprotect_keeps_lazy_page_unmapped() -> TestResult {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 kernel_test_in!("memory", smoke_memory_mprotect_keeps_lazy_page_unmapped);
 
-/// Linux rounds a non-zero length upward but refuses to partially protect a
-/// range containing a hole. Validate the whole interval before splitting any
-/// VMA; zero length remains a no-op even for a W|X-shaped request.
+/// Linux rounds a non-zero length upward and changes the mappings in order: one at
+/// a hole ends the call, with those before it changed and none after it.
+/// Zero length remains a no-op even for a W|X-shaped request.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn smoke_memory_mprotect_hole_is_atomic_and_len_rounds() -> TestResult {
+fn smoke_memory_mprotect_stops_at_a_hole_and_len_rounds() -> TestResult {
     use crate::{AddressSpace, PhysAddr, Region, RegionPerms, VirtAddr};
 
     // SAFETY: fresh user AS used only by this test.
@@ -12540,16 +12540,17 @@ fn smoke_memory_mprotect_hole_is_atomic_and_len_rounds() -> TestResult {
         != Err(crate::AddressSpaceError::Unmapped)
     {
         core::mem::forget(a);
-        return TestResult::Fail("mprotect across a hole did not fail atomically");
+        return TestResult::Fail("mprotect across a hole did not fail");
     }
-    if a.regions_snapshot()
-        .iter()
-        .filter(|region| region.base.as_u64() == base || region.base.as_u64() == base + 0x2000)
-        .any(|region| !region.perms.contains(RegionPerms::WRITE))
-    {
+    let writable = |at: u64| {
+        a.lookup(VirtAddr::new(at))
+            .is_some_and(|region| region.perms.contains(RegionPerms::WRITE))
+    };
+    if writable(base) || !writable(base + 0x2000) {
         core::mem::forget(a);
-        return TestResult::Fail("failed mprotect changed one side of the hole");
+        return TestResult::Fail("mprotect did not change just what lies before the hole");
     }
+    let base = base + 0x2000;
     if a.mprotect_range(VirtAddr::new(base), 1, RegionPerms::READ)
         .is_err()
     {
@@ -12575,7 +12576,7 @@ fn smoke_memory_mprotect_hole_is_atomic_and_len_rounds() -> TestResult {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 kernel_test_in!(
     "memory",
-    smoke_memory_mprotect_hole_is_atomic_and_len_rounds
+    smoke_memory_mprotect_stops_at_a_hole_and_len_rounds
 );
 
 #[cfg(target_arch = "x86_64")]
@@ -15370,7 +15371,7 @@ kernel_test_in!("memory", smoke_memory_mlock_survives_mprotect);
     any(target_arch = "x86_64", target_arch = "aarch64"),
     feature = "kernel-test"
 ))]
-fn smoke_memory_mprotect_mixed_huge_index_oom_is_preflight() -> TestResult {
+fn smoke_memory_mprotect_mixed_huge_index_oom_keeps_each_mapping_whole() -> TestResult {
     use crate::frame::UsableRegion;
     use crate::hugepage::{
         alloc_hugepage_2m_on, reserve_from_regions, HugeSize, HUGEPAGE_2M_BYTES,
@@ -15443,18 +15444,21 @@ fn smoke_memory_mprotect_mixed_huge_index_oom_is_preflight() -> TestResult {
     address_space.__test_fail_next_region_index_reserve();
     let failed =
         address_space.mprotect_range(huge_base, HUGEPAGE_2M_BYTES + 0x2000, RegionPerms::READ);
-    let failure_atomic = failed == Err(AddressSpaceError::AllocationFailed)
-        && address_space.memory_stats().writable_nonexec_bytes == writable_before
+    // The huge mapping comes first and has changed; the one that found no memory for
+    // its split is as it was.
+    let in_order = failed == Err(AddressSpaceError::AllocationFailed)
+        && address_space.memory_stats().writable_nonexec_bytes
+            == writable_before - HUGEPAGE_2M_BYTES
         && address_space.lookup(regular_base).is_some_and(|region| {
             region.len == 0x3000 && region.perms.contains(RegionPerms::WRITE)
         })
         && address_space
             .__test_huge_region_perms(huge_base)
-            .is_some_and(|perms| perms.contains(RegionPerms::WRITE));
-    if !failure_atomic {
+            .is_some_and(|perms| !perms.contains(RegionPerms::WRITE));
+    if !in_order {
         let _ = address_space.unmap_huge_region(huge_base);
         let _ = alloc_hugepage_2m_on(node);
-        return TestResult::Fail("mixed mprotect ENOMEM partially changed permissions");
+        return TestResult::Fail("mixed mprotect ENOMEM left a mapping half changed");
     }
 
     let retry =
@@ -15486,7 +15490,7 @@ fn smoke_memory_mprotect_mixed_huge_index_oom_is_preflight() -> TestResult {
 ))]
 kernel_test_in!(
     "memory",
-    smoke_memory_mprotect_mixed_huge_index_oom_is_preflight
+    smoke_memory_mprotect_mixed_huge_index_oom_keeps_each_mapping_whole
 );
 
 /// `MAP_SHARED | MAP_HUGETLB` is one object mapped twice, so fork must ALIAS

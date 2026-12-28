@@ -1984,6 +1984,14 @@ pub(crate) fn __test_after_swap_commit(hook: Option<fn()>) {
     *AFTER_SWAP_COMMIT.lock() = hook;
 }
 
+#[cfg(all(target_arch = "x86_64", feature = "kernel-test"))]
+fn run_after_swap_commit() {
+    let hook = AFTER_SWAP_COMMIT.lock().take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// Ownership-integrated implementation used by `AddressSpace` reclaim.
 ///
 /// The order is Linux's (`shrink_folio_list` -> `try_to_unmap` ->
@@ -2144,12 +2152,7 @@ pub(crate) unsafe fn swap_out_batch_owned(
     // Test seam: a pin, store or fault that arrives after the unmap, while
     // the backend write is still pending.
     #[cfg(feature = "kernel-test")]
-    {
-        let hook = AFTER_SWAP_COMMIT.lock().take();
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
+    run_after_swap_commit();
 
     // ── 6. One batched write of the now-unreachable frames to the chosen
     //       area's backend. The frames stay allocated: only the owner's
@@ -2206,6 +2209,149 @@ pub(crate) unsafe fn swap_out_batch_owned(
         }
     }
     Ok(done)
+}
+
+/// Swap out the page in frame `phys`, which each of `owners` (an address space
+/// and its translation tag) maps, to one slot that all their swap entries name
+/// (Linux `try_to_unmap` over every mapping of the folio, with a
+/// `swap_duplicate` for each).
+///
+/// The order is that of [`swap_out_batch_owned`]: every leaf becomes the swap
+/// entry, every translation is retired, and only then is the frame read for the
+/// backend. `ready` is asked after the write, before any owner lets go: if it
+/// says no, all leaves come back and nothing was swapped out, as after a failed
+/// write. Then `publish(index)` has one owner after the other let go of the
+/// frame, or keep it, and one that keeps it gets its leaf back and names the
+/// slot no more. Only after the last one are the references of those that let
+/// go dropped. Returns how many did.
+///
+/// # Safety
+///
+/// Every root must be live and identity-reachable. Until this returns each owner
+/// must hold a transition record for its page that keeps everybody else from
+/// changing its leaf, and one reference to `phys`, which `publish` hands over
+/// if it returns true.
+#[cfg(target_arch = "x86_64")]
+pub(crate) unsafe fn swap_out_shared_owned(
+    owners: &[(SwapVictim, u16)],
+    phys: PhysAddr,
+    ready: impl FnOnce() -> bool,
+    mut publish: impl FnMut(usize) -> bool,
+) -> Result<usize, SwapError> {
+    use crate::tlb_shootdown::{shootdown, ShootdownRequest};
+    /// With more address spaces than this one flush of everything is cheaper.
+    const FLUSH_EACH: usize = 8;
+
+    if owners.is_empty() {
+        return Ok(0);
+    }
+    flush_swap_discards();
+    // One page of swap, however many entries name it.
+    let memcg = crate::memcg::of_frame(phys);
+    if crate::memcg::swap_charge(memcg, 1) == 0 {
+        return Err(SwapError::SwapLimit);
+    }
+    let extent = {
+        let mut swap = SWAP.lock();
+        let extent = swap.alloc_extent_by_priority(1);
+        if let Ok((swap_type, slot, _, _)) = &extent {
+            if let Some(area) = swap.area_mut(*swap_type) {
+                area.slots.set_memcg(*slot, memcg);
+            }
+        }
+        extent
+    };
+    let (swap_type, offset, backend) = match extent {
+        Ok((swap_type, slot, _, backend)) => (swap_type, slot, backend),
+        Err(error) => {
+            uncharge_each(&[memcg]);
+            crate::memcg::swap_failed(memcg, 1);
+            return Err(error);
+        }
+    };
+    let entry = SwapPte { swap_type, offset };
+    let slot = [SwapSlot(offset)];
+    // The slot came with the reference of the first owner. What is needed after
+    // the unmap is allocated here, as in `swap_out_batch_owned`.
+    let others = alloc_crate::vec![entry; owners.len() - 1];
+    if let Err(error) = swap_duplicate_batch(&others) {
+        release_slots(swap_type, &slot);
+        return Err(error);
+    }
+    let mut commits: Vec<SwapOutCommit> = owners
+        .iter()
+        .map(|(victim, _)| SwapOutCommit {
+            virt: victim.virt,
+            expected_phys: phys,
+            raw: entry.encode(),
+            previous: 0,
+        })
+        .collect();
+
+    let mut unmapped = 0;
+    for ((victim, _), commit) in owners.iter().zip(commits.iter_mut()) {
+        let commit = core::slice::from_mut(commit);
+        // SAFETY: the caller's live root and the leaf that its record holds.
+        if unsafe { commit_swap_out_batch(victim.pml4_phys, commit) }.is_err() {
+            break;
+        }
+        unmapped += 1;
+    }
+    let restore = |range: core::ops::Range<usize>| {
+        for ((victim, _), commit) in owners[range.clone()].iter().zip(&commits[range]) {
+            let commit = core::slice::from_ref(commit);
+            // SAFETY: committed under this root above, and its owner still
+            // holds the record.
+            unsafe { restore_swap_out_leaves(victim.pml4_phys, commit, &[true]) };
+        }
+    };
+    if unmapped != owners.len() {
+        restore(0..unmapped);
+        // Frees the slot whatever its references are: no entry names it.
+        release_slots(swap_type, &slot);
+        return Err(SwapError::MapFailed);
+    }
+    if owners.len() <= FLUSH_EACH {
+        for (_, tag) in owners {
+            shootdown(ShootdownRequest::for_tag(*tag));
+        }
+    } else {
+        shootdown(ShootdownRequest::full());
+    }
+
+    #[cfg(feature = "kernel-test")]
+    run_after_swap_commit();
+
+    if let Err(error) = backend.write_batch(&slot, &[phys]) {
+        restore(0..owners.len());
+        release_slots(swap_type, &slot);
+        return Err(error);
+    }
+    if !ready() {
+        restore(0..owners.len());
+        backend.discard_batch(&slot);
+        release_slots(swap_type, &slot);
+        return Ok(0);
+    }
+    let mut gone = 0;
+    for index in 0..owners.len() {
+        if publish(index) {
+            gone += 1;
+        } else {
+            restore(index..index + 1);
+            swap_discard_batch_noalloc(&mut [entry], &mut [SwapSlot::NONE]);
+        }
+    }
+    for _ in 0..gone {
+        crate::frame::free_frame(crate::frame::PhysFrame::new(phys));
+    }
+    if gone != 0 {
+        let mut swap = SWAP.lock();
+        if let Some(area) = swap.area_mut(swap_type) {
+            area.pages_out += 1;
+        }
+    }
+    Ok(gone)
 }
 
 /// Execute the selected virtual runs of a reclaim plan as bounded swap

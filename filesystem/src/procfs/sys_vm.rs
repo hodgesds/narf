@@ -314,13 +314,15 @@ pub fn register_all() {
         perms: 0o644,
     });
 
-    // overcommit_ratio: default 50, any number. Linux ref: `mm/util.c`
-    // `overcommit_ratio_handler`.
+    // overcommit_ratio: default 50, any int. Linux ref: `mm/util.c`
+    // `overcommit_ratio_handler` (`proc_dointvec`).
     register_sysctl(SysctlEntry {
         path: "vm/overcommit_ratio",
-        read: || read_val(narf_memory::commit::overcommit_ratio()),
+        read: || alloc::format!("{}\n", narf_memory::commit::overcommit_ratio()),
         write: Some(|s| {
-            narf_memory::commit::set_overcommit_ratio(parse_u64_max(s, i32::MAX as u64)?);
+            let int = (i64::from(i32::MIN), i64::from(i32::MAX));
+            let percent = super::sys_kernel::parse_dointvec_minmax(s, int.0, int.1)?;
+            narf_memory::commit::set_overcommit_ratio(percent as i32);
             Ok(())
         }),
         perms: 0o644,
@@ -593,6 +595,46 @@ fn smoke_vm_overcommit_memory_valid() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem/procfs/sys_vm", smoke_vm_overcommit_memory_valid);
+
+/// `proc_dointvec`: a number below 0 is one, and what is beyond an int is not.
+fn smoke_vm_overcommit_ratio_is_an_int() -> TestResult {
+    use narf_memory::commit;
+
+    ensure_registered();
+    let (ratio, kbytes) = (commit::overcommit_ratio(), commit::overcommit_kbytes());
+    let path = ["sys", "vm", "overcommit_ratio"];
+    let verdict = (|| {
+        if !matches!(sysctl_write(&path, b"-20\n"), Some(Ok(_)))
+            || commit::overcommit_ratio() != -20
+        {
+            return Err("vm/overcommit_ratio did not take a number below 0");
+        }
+        if sysctl_read(&path).as_deref().map(str::trim) != Some("-20") {
+            return Err("vm/overcommit_ratio does not read as it was written");
+        }
+        for beyond in [&b"-2147483649\n"[..], b"2147483648\n", b"-\n"] {
+            if !matches!(sysctl_write(&path, beyond), Some(Err(FsError::InvalidData))) {
+                return Err("vm/overcommit_ratio took what is no int");
+            }
+        }
+        if commit::overcommit_ratio() != -20 {
+            return Err("a refused write changed vm/overcommit_ratio");
+        }
+        Ok(())
+    })();
+    match kbytes {
+        0 => commit::set_overcommit_ratio(ratio),
+        kbytes => commit::set_overcommit_kbytes(kbytes),
+    }
+    match verdict {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "filesystem/procfs/sys_vm",
+    smoke_vm_overcommit_ratio_is_an_int
+);
 
 fn smoke_vm_overcommit_memory_rejects_3() -> TestResult {
     ensure_registered();

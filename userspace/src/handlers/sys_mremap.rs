@@ -948,6 +948,50 @@ fn mremap_core_limited(
     Ok(moved.0)
 }
 
+/// `mm/mremap.c::remap_move`: with `MREMAP_FIXED` and no change of length every
+/// mapping in the range moves, one after the other in address order and with the
+/// gaps between them kept. The range may end in a gap, but not begin with one
+/// (`EFAULT`). The first error ends it, with the mappings before that one moved.
+///
+/// Each mapping moves in a transaction of its own. No page is in two places or in
+/// none in between, but another thread can map or unmap something there.
+fn remap_move(
+    as_ref: &AddressSpace,
+    old_addr: u64,
+    len: u64,
+    flags: u64,
+    new_addr: u64,
+    limits: narf_memory::MremapLimits,
+) -> Result<u64, i64> {
+    let move_piece = |at: u64, len: u64| {
+        let to = new_addr + (at - old_addr);
+        mremap_core_limited(as_ref, at, len, len, flags, to, limits)
+    };
+    let end = old_addr.checked_add(len).ok_or(EFAULT)?;
+    let sealed = handler_sys_mseal::first_sealed(as_ref.identity(), old_addr, end);
+    let stop = sealed.unwrap_or(end);
+    if stop > old_addr {
+        let base = VirtAddr::new(old_addr);
+        let regions = as_ref.regions_metadata_intersecting(base, stop - old_addr);
+        let huge = as_ref.huge_intersects(base, stop - old_addr);
+        if huge || regions.is_empty() {
+            move_piece(old_addr, stop - old_addr)?;
+        } else if regions[0].base.as_u64() > old_addr {
+            return Err(EFAULT);
+        } else {
+            for region in &regions {
+                let base = region.base.as_u64();
+                let at = base.max(old_addr);
+                move_piece(at, base.saturating_add(region.len).min(stop) - at)?;
+            }
+        }
+    }
+    match sealed {
+        Some(_) => Err(EPERM),
+        None => Ok(new_addr),
+    }
+}
+
 /// `mremap(old_addr, old_len, new_len, flags, new_addr)` — resize or move a
 /// complete private mapping while preserving its resident backing.
 pub(crate) fn sys_mremap(ctx: &mut dyn TrapContext) {
@@ -956,7 +1000,7 @@ pub(crate) fn sys_mremap(ctx: &mut dyn TrapContext) {
     // lock. In particular, an unaligned source, invalid flags, or bad length
     // combination reports -EINVAL rather than reaching the sealed-range check
     // (-EPERM) or address space checks.
-    let (old_len, _) =
+    let (old_len, new_len) =
         match check_mremap_params(args.arg0, args.arg1, args.arg2, args.arg3, args.arg4) {
             Ok(lens) => lens,
             Err(errno) => {
@@ -971,6 +1015,13 @@ pub(crate) fn sys_mremap(ctx: &mut dyn TrapContext) {
             return;
         }
     };
+    let limits = mapping_limits(current_task_id(), current_mlock_authority());
+    // `vrm_move_only`
+    if args.arg3 & MREMAP_FIXED != 0 && old_len == new_len {
+        let moved = remap_move(&as_ref, args.arg0, old_len, args.arg3, args.arg4, limits);
+        ctx.set_return(moved.map_or_else(errno_ret, SyscallReturn::ok));
+        return;
+    }
     // `mm/mremap.c`: `if (vma_is_sealed(vma)) return -EPERM;`. Moving,
     // shrinking or expanding a sealed range all leave an address whose
     // contents can be replaced, which is what sealing forbids.
@@ -978,7 +1029,6 @@ pub(crate) fn sys_mremap(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EPERM));
         return;
     }
-    let limits = mapping_limits(current_task_id(), current_mlock_authority());
     match mremap_core_limited(
         &as_ref, args.arg0, args.arg1, args.arg2, args.arg3, args.arg4, limits,
     ) {

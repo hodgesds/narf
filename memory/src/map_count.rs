@@ -88,6 +88,13 @@ impl RegionTable {
             <= most
     }
 
+    /// [`Self::fits`] with `vm.max_map_count`, for a caller that cannot have
+    /// neighbours joined.
+    #[inline]
+    pub(super) fn has_room(&self, huge: usize, additional: usize) -> bool {
+        self.fits(huge, additional, max_map_count())
+    }
+
     /// The entries that cutting the mappings which `changes` names at `lo` and
     /// `hi` would add.
     fn cuts(&self, lo: u64, hi: u64, changes: &impl Fn(RegionPerms) -> bool) -> usize {
@@ -235,9 +242,9 @@ impl RegionTable {
             return None;
         }
         destination.len = destination.len.saturating_add(source.len);
-        // As `coalesce_anonymous_around`: the COW mark stays if either had
-        // it, and the soft-dirty one goes unless both were clean.
-        destination.perms.0 |= source.perms.0 & RegionPerms::COW.0;
+        // As `coalesce_anonymous_around`: the COW mark and the one for pages that
+        // are gone stay if either had it, and the soft-dirty one goes unless both were clean.
+        destination.perms.0 |= source.perms.0 & (RegionPerms::COW.0 | RegionPerms::HAD_PAGES.0);
         destination.perms.0 &= source.perms.0 | !RegionPerms::SOFT_CLEAN.0;
         self.acct.add_region(&source);
         self.invalidate_mapping(into);
@@ -356,9 +363,10 @@ impl AddressSpace {
         })
     }
 
-    /// The byte limits of [`Self::admit_new_mapping`], and whether
+    /// The byte limits of [`Self::admit_new_mapping`], and then whether
     /// `vm.overcommit_memory` allows one that replaces others, asked before a
-    /// mapping is prepared: what it replaces is still there after a refusal.
+    /// mapping is prepared, so that a refused one is not. Both are asked again when it
+    /// takes the place of the others, while they are still there.
     pub fn new_mapping_fits(
         &self,
         base: VirtAddr,
@@ -374,21 +382,20 @@ impl AddressSpace {
         }
         let huge = self.huge_regions.lock();
         let regions = self.regions.lock();
-        if commits {
-            let (lo, hi) = (base.as_u64(), base.as_u64().saturating_add(len));
-            // `vms->nr_accounted`: what goes makes room for what comes.
-            let mut replaced = 0;
-            regions.for_each_overlapping(lo, hi, |region| {
-                if region.perms.contains(RegionPerms::ACCOUNT) {
-                    replaced += overlap(region.base.as_u64(), region.len, lo, hi);
-                }
-            });
-            let more = len.saturating_sub(replaced);
-            if regions.enough_memory(RegionPerms::ACCOUNT, more).is_err() {
-                return false;
-            }
+        if Self::check_new_mapping_bytes(&regions, &huge, (base, len), perms, replaces, limits)
+            .is_err()
+        {
+            return false;
         }
-        Self::check_new_mapping_bytes(&regions, &huge, (base, len), perms, replaces, limits).is_ok()
+        // What goes makes room for what comes.
+        let (lo, hi) = (base.as_u64(), base.as_u64().saturating_add(len));
+        !commits
+            || regions
+                .enough_memory(
+                    RegionPerms::ACCOUNT,
+                    len.saturating_sub(regions.account_overlap_bytes(lo, hi)),
+                )
+                .is_ok()
     }
 
     fn check_new_mapping_bytes(

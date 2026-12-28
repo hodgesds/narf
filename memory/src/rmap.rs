@@ -1041,6 +1041,22 @@ pub fn sole_owner(phys: PhysAddr) -> Option<Owner> {
     }
 }
 
+/// Whether `f` holds for an owner of `phys`. Allocates nothing; `f` runs under the
+/// shard lock and takes no lock itself.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub(crate) fn any_owner(phys: PhysAddr, mut f: impl FnMut(&Owner) -> bool) -> bool {
+    let key = phys.raw();
+    if key == 0 {
+        return false;
+    }
+    let guard = RMAP[shard(key)].map.lock();
+    match guard.as_ref().and_then(|m| m.get(key)).map(|l| &l.owners) {
+        Some(Owners::One(owner)) => f(owner),
+        Some(Owners::Many(owners)) => owners.iter().any(f),
+        _ => false,
+    }
+}
+
 /// Visit every recorded owner of `phys`. Snapshots the owner list under the
 /// shard lock, then invokes `f` with the lock RELEASED, so the callback may take
 /// page-table locks (e.g. to rewrite a PTE during migration) without a

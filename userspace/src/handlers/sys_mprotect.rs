@@ -45,10 +45,7 @@ pub(crate) fn sys_mprotect(ctx: &mut dyn TrapContext) {
 /// `mprotect`, and `pkey_mprotect` where `key` is not -1.
 pub(crate) fn do_mprotect_pkey(ctx: &mut dyn TrapContext, key: i32) {
     let args = *ctx.args();
-    // PROT_GROWSDOWN/PROT_GROWSUP extend the change to the ends of a growable
-    // VMA. NARF has no growsdown VMA to extend, so they are stripped and the
-    // request applies to the literal range — but "both at once" is still the
-    // contradiction Linux rejects first.
+    const PROT_WRITE: u32 = 0x2;
     const PROT_SEM: u32 = 0x8;
     const PROT_GROWSDOWN: u32 = 0x0100_0000;
     const PROT_GROWSUP: u32 = 0x0200_0000;
@@ -91,68 +88,120 @@ pub(crate) fn do_mprotect_pkey(ctx: &mut dyn TrapContext, key: i32) {
             return;
         }
     };
-    // `do_mprotect_pkey`:
-    //
-    // ```text
-    // const bool rier = (current->personality & READ_IMPLIES_EXEC) &&
-    //                   (prot & PROT_READ);
-    // ...
-    // /* Does the application expect PROT_READ to imply PROT_EXEC */
-    // if (rier && (vma->vm_flags & VM_MAYEXEC))
-    //         prot |= PROT_EXEC;
-    // ```
-    //
-    // A mapping whose `VM_MAYEXEC` is clear (a file on a noexec path, or a
-    // driver's that never admits `PROT_EXEC`) gets no implied `PROT_EXEC`,
-    // where an explicit one is `EACCES`. NARF applies one protection to the
-    // whole range, so the implied bit is added only when every mapping in it
-    // may execute.
-    const PROT_READ: u32 = 0x1;
-    const PROT_EXEC: u32 = 0x4;
-    let prot = if prot & PROT_READ != 0
-        && prot & PROT_EXEC == 0
-        && current_personality() & READ_IMPLIES_EXEC != 0
-        && (as_ref
-            .perms_intersecting(VirtAddr::new(args.arg0), len)
-            .iter())
-        .all(|perms| perms.may(RegionPerms::EXEC))
-    {
-        prot | PROT_EXEC
-    } else {
-        prot
-    };
     // "If userspace did not allocate the pkey, do not let them use it here."
     let key = match key {
         -1 => None,
         key if as_ref.protection_keys().is_allocated(key) => Some(key as u8),
         _ => return ctx.set_return(errno_ret(EINVAL)),
     };
-    // `mm/mprotect.c::mprotect_fixup`: a sealed range refuses this outright. Sealing exists to
-    // guarantee that what is mapped at an address cannot be replaced, and
-    // mprotect is one of the operations that could replace it.
-    if handler_sys_mseal::range_is_sealed(as_ref.identity(), args.arg0, len) {
-        ctx.set_return(errno_ret(EPERM));
-        return;
-    }
-    let base = VirtAddr::new(args.arg0);
-    let watched = crate::perf_event::ProtectionChange::begin(&as_ref, args.arg0, len);
-    let changed = mprotect_core(&as_ref, base, len, prot, key);
+    // PROT_GROWSDOWN and PROT_GROWSUP extend the change to the end of a mapping that
+    // grows.
+    let start = match grows {
+        0 => args.arg0,
+        _ => match growable_start(&as_ref, grows == PROT_GROWSDOWN, args.arg0, end) {
+            Ok(start) => start,
+            Err(errno) => return ctx.set_return(errno_ret(errno)),
+        },
+    };
+    let len = end - start;
+    let watched = crate::perf_event::ProtectionChange::begin(&as_ref, start, len);
+    let changed = change_in_order(&as_ref, start, end, prot, key);
     if let Some(watched) = watched {
         // Also after an error, up to which mappings may have changed.
         watched.finish(&as_ref);
     }
+    // Protections changed under any recorded batch (#737
+    // step 2), after an error too: the record must not restore pages under a
+    // protection story it was not taken against. The batch
+    // claim would re-derive current per-page protections
+    // anyway — this drop is the prompt half of the discipline.
+    crate::mapped_file::scrub_advice_range(as_ref.identity(), start, len);
+    // `mprotect_fixup`: "Private VMA_LOCKED_BIT VMA becoming writable: trigger COW to
+    // avoid major fault on access."
+    if prot & PROT_WRITE != 0 {
+        as_ref.finish_relocation_population(Some((start, end)));
+    }
     match changed {
-        Ok(()) => {
-            // Protections changed under any recorded batch (#737
-            // step 2): the record must not restore pages under a
-            // protection story it was not taken against. The batch
-            // claim would re-derive current per-page protections
-            // anyway — this drop is the prompt half of the discipline.
-            crate::mapped_file::scrub_advice_range(as_ref.identity(), args.arg0, len);
-            ctx.set_return(SyscallReturn::ok(0));
-        }
+        Ok(()) => ctx.set_return(SyscallReturn::ok(0)),
         // e is the positive errno (ENOMEM for an unmapped range, EACCES for a
         // W^X denial / missing JIT cap); negate for the Linux ABI.
         Err(e) => ctx.set_return(errno_ret(e)),
     }
+}
+
+/// Where a request with `PROT_GROWSDOWN` begins: where the first mapping of
+/// `[start, end)` does, which has to be one that grows down (`VM_GROWSDOWN`). No
+/// mapping grows up (`VM_GROWSUP` is `VM_NONE` on x86 and arm64).
+fn growable_start(as_ref: &AddressSpace, down: bool, start: u64, end: u64) -> Result<u64, i64> {
+    let (base, len) = (VirtAddr::new(start), end - start);
+    let regions = as_ref.regions_metadata_intersecting(base, len);
+    let Some(first) = regions.first() else {
+        // hugetlb mappings are not listed.
+        let mapped = as_ref.range_any_mapped(base, len);
+        return Err(if mapped { EINVAL } else { ENOMEM });
+    };
+    if !down && first.base.as_u64() > start {
+        return Err(ENOMEM);
+    }
+    if !down || !first.perms.contains(RegionPerms::STACK_SEGMENT) {
+        return Err(EINVAL);
+    }
+    Ok(first.base.as_u64())
+}
+
+/// The loop of `do_mprotect_pkey` over the mappings of `[start, end)`, for what they
+/// have besides their flags in the address space. They change in address order, up to
+/// the first error.
+///
+/// - "Does the application expect PROT_READ to imply PROT_EXEC" (`READ_IMPLIES_EXEC`):
+///   each mapping gets it that may have it. One whose `VM_MAYEXEC` is clear (a file on
+///   a noexec path, or a driver's that never admits `PROT_EXEC`) does not, where an
+///   explicit `PROT_EXEC` is `EACCES`.
+/// - A sealed mapping ends the call with `EPERM` (`mprotect_fixup`). Sealing exists to
+///   guarantee that what is mapped at an address cannot be replaced, and mprotect is
+///   one of the operations that could replace it.
+fn change_in_order(
+    as_ref: &Arc<AddressSpace>,
+    start: u64,
+    end: u64,
+    prot: u32,
+    key: Option<u8>,
+) -> Result<(), i64> {
+    const PROT_READ: u32 = 0x1;
+    const PROT_EXEC: u32 = 0x4;
+    let implied = prot & (PROT_READ | PROT_EXEC) == PROT_READ
+        && current_personality() & READ_IMPLIES_EXEC != 0;
+    let sealed = handler_sys_mseal::first_sealed(as_ref.identity(), start, end);
+    let stop = sealed.unwrap_or(end);
+    fn may_exec(region: &narf_memory::RegionMetadata) -> bool {
+        region.perms.may(RegionPerms::EXEC)
+    }
+    // The access of the mapping at `at`, and where the next one with another begins.
+    let access = |at: u64, stop: u64| {
+        if !implied {
+            return (prot, stop);
+        }
+        let regions = as_ref.regions_metadata_intersecting(VirtAddr::new(at), stop - at);
+        let first = regions.first().is_none_or(may_exec);
+        let next = regions.iter().find(|region| may_exec(region) != first);
+        let prot = if first { prot | PROT_EXEC } else { prot };
+        (prot, next.map_or(stop, |region| region.base.as_u64()))
+    };
+    let mut at = start;
+    while at < stop {
+        let (prot, to) = access(at, stop);
+        mprotect_core(as_ref, VirtAddr::new(at), to - at, prot, key)?;
+        at = to;
+    }
+    let Some(at) = sealed else {
+        return Ok(());
+    };
+    // Whether it may have the access at all is asked before that.
+    let (prot, _) = access(at, end);
+    let (perms, _) = mprotect_perms(as_ref, prot, key);
+    let old = as_ref.perms_intersecting(VirtAddr::new(at), 0x1000);
+    let refused = old.first().is_some_and(|&old| {
+        !old.may(perms) || mprotect_denies(current_task_id(), old, perms.prot_only())
+    });
+    Err(if refused { EACCES } else { EPERM })
 }

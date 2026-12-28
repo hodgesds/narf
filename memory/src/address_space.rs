@@ -49,6 +49,9 @@ mod remote_access;
 mod shared_relocation;
 #[path = "stack_growth.rs"]
 mod stack_growth;
+#[cfg(target_arch = "x86_64")]
+#[path = "swap_shared.rs"]
+mod swap_shared;
 #[path = "vma_advice.rs"]
 mod vma_advice;
 #[path = "vma_lock.rs"]
@@ -73,6 +76,8 @@ pub(crate) use shared_relocation::{
 };
 pub use shared_relocation::{migrate_shared_frame_locked, with_revoked_shared_frames};
 pub use stack_growth::{set_stack_guard_gap, stack_guard_gap};
+#[cfg(target_arch = "x86_64")]
+pub use swap_shared::SharedSwapOut;
 pub use vma_advice::VmaAdvice;
 pub use vma_lock::{install_vma_wait_hook, SwapQuiesced, VmaWaitHook};
 
@@ -816,6 +821,13 @@ impl RegionPerms {
     /// [`Self::ACCOUNT`]. Bit 33 is preserved as that one is.
     pub const NORESERVE: RegionPerms = RegionPerms(1 << 33);
 
+    /// Linux `vma_has_anon_rmap` for a mapping with [`Self::ACCOUNT`] that has given
+    /// back pages of its own, or was cut from one that has some: it goes on counting
+    /// when it stops being writable. A mapping that still has pages need not have the
+    /// bit. Bit 34 is preserved by VMA splits, mprotect, mremap, and fork like the
+    /// other internal flags.
+    pub const HAD_PAGES: RegionPerms = RegionPerms(1 << 34);
+
     pub const PROT_MASK: RegionPerms = RegionPerms(0b111);
 
     /// `accountable_mapping`: whether a new mapping with these flags counts in
@@ -994,13 +1006,37 @@ impl Region {
     /// absent block is a broken reservation invariant. Clearing a hole is a no-op.
     fn store_backing(&mut self, index: usize, phys: PhysAddr) {
         if let Some(slot) = self.phys.get_mut(index) {
+            let gone = slot.raw() != 0 && phys.raw() == 0;
             *slot = phys;
+            if gone {
+                self.note_pages_gone();
+            }
         } else {
             assert_eq!(
                 phys.raw(),
                 0,
                 "nonzero backing publication without reservation"
             );
+        }
+    }
+
+    /// A page of this mapping went, and the mapping stays
+    /// ([`RegionPerms::HAD_PAGES`]).
+    #[inline]
+    fn note_pages_gone(&mut self) {
+        if self.perms.contains(RegionPerms::ACCOUNT) {
+            self.perms.0 |= RegionPerms::HAD_PAGES.0;
+        }
+    }
+
+    /// The flags of a piece that is cut from this mapping, which may have none of its
+    /// pages (`__split_vma`: `anon_vma_clone`).
+    fn piece_perms(&self) -> RegionPerms {
+        let counts = self.perms.contains(RegionPerms::ACCOUNT);
+        if counts && self.phys.indexed().any(|(_, phys)| phys.raw() != 0) {
+            self.perms | RegionPerms::HAD_PAGES
+        } else {
+            self.perms
         }
     }
 
@@ -1124,6 +1160,8 @@ fn prepare_region_split(
     let rb = region.base.as_u64();
     let re = rb.saturating_add(region.len);
     debug_assert!(rb <= split_lo && split_lo < split_hi && split_hi <= re);
+    let perms = region.piece_perms();
+    let middle_perms = RegionPerms(middle_perms.0 | perms.0 & RegionPerms::HAD_PAGES.0);
     let head_pages = ((split_lo - rb) >> 12) as usize;
     let middle_pages = ((split_hi - split_lo) >> 12) as usize;
     let tail_pages = ((re - split_hi) >> 12) as usize;
@@ -1133,7 +1171,7 @@ fn prepare_region_split(
         Some(Region {
             base: region.base,
             len: head_pages as u64 * 4096,
-            perms: region.perms,
+            perms,
             phys: try_backing_window(&region.phys, 0, head_pages)?,
         })
     };
@@ -1149,7 +1187,7 @@ fn prepare_region_split(
         Some(Region {
             base: VirtAddr::new(split_hi),
             len: tail_pages as u64 * 4096,
-            perms: region.perms,
+            perms,
             phys: try_backing_window(
                 &region.phys,
                 head_pages.saturating_add(middle_pages),
@@ -1434,6 +1472,13 @@ struct RegionTable {
     /// between [`Self::enough_memory`] and [`Self::settle_commit`]. It goes with
     /// the table.
     commit: Committed,
+    /// While a mapping takes the place of others: what [`Self::commit`] is to hold
+    /// once it is there, and does not go below in between; else 0
+    /// ([`AddressSpace::hold_commit_for`]).
+    commit_floor: u64,
+    /// The program goes and its mappings hold nothing of `vm_committed_as` any more
+    /// ([`AddressSpace::count_committed`]).
+    commit_given_up: bool,
     /// Counts the calls that may change a VMA or the table's topology.
     changes: Cell<u64>,
     /// For the check against `vm.max_map_count` ([`map_count`]).
@@ -1449,6 +1494,9 @@ struct RegionTable {
     /// which the ordered scan handles by seeking to the next region.
     #[cfg(target_arch = "x86_64")]
     anon_reclaim_cursor: Cell<u64>,
+    /// The same for the pages that other address spaces share (`swap_shared`).
+    #[cfg(target_arch = "x86_64")]
+    shared_reclaim_cursor: Cell<u64>,
     /// Pages may be left that `MADV_FREE` gave up. Without it a pass of reclaim need
     /// not look for them in all of the address space.
     #[cfg(target_arch = "x86_64")]
@@ -1754,10 +1802,14 @@ impl RegionTable {
             guard_pages: GuardRanges::new(),
             acct: RegionAcct::default(),
             commit: Committed::new(),
+            commit_floor: 0,
+            commit_given_up: false,
             changes: Cell::new(0),
             settled: map_count::Settled::default(),
             #[cfg(target_arch = "x86_64")]
             anon_reclaim_cursor: Cell::new(0),
+            #[cfg(target_arch = "x86_64")]
+            shared_reclaim_cursor: Cell::new(0),
             #[cfg(target_arch = "x86_64")]
             lazyfree: Cell::new(false),
         })
@@ -1789,10 +1841,14 @@ impl RegionTable {
             guard_pages: GuardRanges::new(),
             acct: RegionAcct::default(),
             commit: Committed::new(),
+            commit_floor: 0,
+            commit_given_up: false,
             changes: Cell::new(0),
             settled: map_count::Settled::default(),
             #[cfg(target_arch = "x86_64")]
             anon_reclaim_cursor: Cell::new(0),
+            #[cfg(target_arch = "x86_64")]
+            shared_reclaim_cursor: Cell::new(0),
             #[cfg(target_arch = "x86_64")]
             lazyfree: Cell::new(false),
         }
@@ -2094,6 +2150,7 @@ impl RegionTable {
         self.get(base).is_some_and(|region| {
             let end = base.saturating_add(region.len);
             !region.perms.contains(RegionPerms::FILE_DEMAND)
+                && !region.perms.contains(RegionPerms::HAD_PAGES)
                 && region.phys.indexed().all(|(_, phys)| phys.raw() == 0)
                 && self.swap_pages.range(base..end).next().is_none()
         })
@@ -2130,8 +2187,9 @@ impl RegionTable {
             | RegionPerms::BRK_HEAP.0
             | RegionPerms::LOCK_EXEMPT.0
             | RegionPerms::STACK_SEGMENT.0;
-        // Linux VM_IGNORE_MERGE has VM_SOFTDIRTY too.
-        let ignored = RegionPerms::COW.0 | RegionPerms::SOFT_CLEAN.0;
+        // Linux VM_IGNORE_MERGE has VM_SOFTDIRTY too, and one without an anon rmap
+        // joins one that has it.
+        let ignored = RegionPerms::COW.0 | RegionPerms::SOFT_CLEAN.0 | RegionPerms::HAD_PAGES.0;
         first.contains(RegionPerms::ANON_MERGEABLE)
             && second.contains(RegionPerms::ANON_MERGEABLE)
             && first.0 & special == 0
@@ -2252,7 +2310,7 @@ impl RegionTable {
                 destination.phys.append(&mut source.phys);
             }
             destination.len = destination.len.saturating_add(source.len);
-            destination.perms.0 |= source.perms.0 & RegionPerms::COW.0;
+            destination.perms.0 |= source.perms.0 & (RegionPerms::COW.0 | RegionPerms::HAD_PAGES.0);
             destination.perms.0 &= source.perms.0 | !RegionPerms::SOFT_CLEAN.0;
         };
         if let Some(source) = current.as_mut() {
@@ -2389,6 +2447,19 @@ impl RegionTable {
         total
     }
 
+    /// The part of `[lo, hi)` that counts in `vm_committed_as` (`vms->nr_accounted`).
+    fn account_overlap_bytes(&self, lo: u64, hi: u64) -> u64 {
+        let mut total = 0u64;
+        self.for_each_overlapping(lo, hi, |region| {
+            if region.perms.contains(RegionPerms::ACCOUNT) {
+                let begin = lo.max(region.base.as_u64());
+                let end = hi.min(region.base.as_u64().saturating_add(region.len));
+                total = total.saturating_add(end.saturating_sub(begin));
+            }
+        });
+        total
+    }
+
     /// `total_vm` in bytes, without the hugetlb mappings.
     fn mapped_bytes(&self) -> u64 {
         self.acct.mapped_bytes
@@ -2418,7 +2489,11 @@ impl RegionTable {
     /// [`AddressSpace::settle_commit`].
     fn settle_commit(&mut self, charge: Committed) {
         self.commit.join(charge);
-        self.commit.settle(self.acct.account_bytes >> 12);
+        self.commit.settle(if self.commit_given_up {
+            0
+        } else {
+            (self.acct.account_bytes >> 12).max(self.commit_floor)
+        });
     }
 
     /// Linux `data_vm`: private writable mappings which are not stacks.
@@ -2907,10 +2982,10 @@ fn install_demand_range(
     Ok(installed)
 }
 
-/// Whether swap-out has to leave a resident private frame where it is: it is
-/// pinned (Linux `folio_maybe_dma_pinned`), or it has another owner (a page
-/// fork still shares, a KSM page) and evicting it from one address space
-/// would free nothing.
+/// Whether swap-out from one address space has to leave a resident private frame
+/// where it is: it is pinned (Linux `folio_maybe_dma_pinned`), or it has another
+/// owner and evicting it here would free nothing. A page that a fork shares goes
+/// for all its owners at once ([`SharedSwapOut`]); a KSM page stays.
 #[cfg(target_arch = "x86_64")]
 fn swap_must_keep(phys: PhysAddr) -> bool {
     crate::frame::cow::is_pinned(phys) || crate::frame::cow::count(phys) > 1
@@ -3858,6 +3933,20 @@ impl AddressSpace {
             .load(core::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Whether what is mapped, hugetlb mappings aside, stays within `RLIMIT_AS` and
+    /// `RLIMIT_DATA`: `may_expand_vm` for a program whose mappings were made without
+    /// asking for each.
+    pub fn is_within(&self, limits: MremapLimits) -> bool {
+        let regions = self.regions.lock();
+        let data = regions.data_mapped_bytes() >> 12;
+        let data_limit = match limits.data_bytes {
+            // "Workaround for Valgrind": a soft limit of 0 leaves the hard one.
+            0 => limits.data_max_bytes,
+            soft => soft,
+        };
+        regions.mapped_bytes() >> 12 <= limits.address_space_bytes >> 12 && data <= data_limit >> 12
+    }
+
     /// [`RegionTable::settle_commit`] of this space's `regions`, whose lock is held.
     fn settle_commit(&self, regions: &mut RegionTable, charge: Committed) {
         regions.settle_commit(charge);
@@ -3865,6 +3954,17 @@ impl AddressSpace {
             regions.mapped_bytes() >> 12,
             core::sync::atomic::Ordering::Relaxed,
         );
+    }
+
+    /// Whether the mappings count in `vm_committed_as`. execve has the new program's
+    /// memory counted as if the old one was unmapped by then (`setup_new_exec`), which
+    /// it is once the new one is complete. Nobody but a program that ends may run in
+    /// a space that does not count: who finds that another one does has it count
+    /// again, for which `vm.overcommit_memory` is not asked.
+    pub fn count_committed(&self, counts: bool) {
+        let mut regions = self.regions.lock();
+        regions.commit_given_up = !counts;
+        regions.settle_commit(Committed::new());
     }
 
     /// How many pages the mappings hold of `vm_committed_as` ([`crate::commit`]).
@@ -4793,7 +4893,8 @@ impl AddressSpace {
             // change status retroactively.
             Some(p) => {
                 let adjacent = p.base.as_u64().saturating_add(p.len) == grow_lo;
-                let ignored = RegionPerms::COW.0 | RegionPerms::SOFT_CLEAN.0;
+                let ignored =
+                    RegionPerms::COW.0 | RegionPerms::SOFT_CLEAN.0 | RegionPerms::HAD_PAGES.0;
                 let perms_match = (p.perms.0 & !ignored) == (tail_perms.0 & !ignored);
                 adjacent && perms_match
             }
@@ -5377,9 +5478,8 @@ impl AddressSpace {
     ) -> Result<(), AddressSpaceError> {
         Self::mark_private_anonymous_mergeable(&mut region)?;
         self.check_locked_mapping_limit(region.len, explicit_lock, limit_bytes, bypass_limit)?;
-        self.punch_fixed_locked_with_shared_reserving(region.base, region.len, false, 1)?;
         let requested = explicit_lock.then_some(FutureLockPolicy::Eager);
-        let (receipt, eager) = self.map_region_inner(region, requested, None)?;
+        let (receipt, eager) = self.replace_region_inner(region, requested)?;
         self.regions
             .lock()
             .coalesce_anonymous_around(receipt.base.as_u64());
@@ -5440,12 +5540,11 @@ impl AddressSpace {
         }
         let vma_guard = self.vma_transaction.lock();
         self.check_locked_mapping_limit(region.len, explicit_lock, limit_bytes, bypass_limit)?;
-        self.punch_fixed_locked_with_shared_reserving(region.base, region.len, false, 1)?;
         let requested = explicit_lock.then_some(FutureLockPolicy::Eager);
         // The authoritative pre-replacement check above remains valid while
         // `vma_guard` is held. Rechecking after the punch would use the wrong
         // (smaller) locked total and would not add safety.
-        let (receipt, eager) = self.map_region_inner(region, requested, None)?;
+        let (receipt, eager) = self.replace_region_inner(region, requested)?;
         drop(vma_guard);
         if eager {
             self.populate_locked_range_best_effort(
@@ -5469,12 +5568,60 @@ impl AddressSpace {
         limit_bytes: u64,
         bypass_limit: bool,
     ) -> Result<MappingReceipt, AddressSpaceError> {
-        let shared = region.perms.contains(RegionPerms::SHARED);
         self.check_locked_mapping_limit(region.len, explicit_lock, limit_bytes, bypass_limit)?;
-        self.punch_fixed_locked_with_shared_reserving(region.base, region.len, shared, 1)?;
         let requested = explicit_lock.then_some(FutureLockPolicy::Eager);
-        self.map_region_inner(region, requested, None)
+        self.replace_region_inner(region, requested)
             .map(|(receipt, _)| receipt)
+    }
+
+    /// Put `region` in the place of what is mapped there, in the order of
+    /// `__mmap_setup`: what the new mapping has to hold of `vm_committed_as` is held
+    /// before anything goes. A refusal leaves everything as it was, and nobody can
+    /// take the room between the two steps.
+    fn replace_region_inner(
+        &self,
+        region: Region,
+        requested_lock: Option<FutureLockPolicy>,
+    ) -> Result<(MappingReceipt, bool), AddressSpaceError> {
+        let shared = region.perms.contains(RegionPerms::SHARED);
+        self.hold_commit_for(&region)?;
+        let replaced = self
+            .punch_fixed_locked_with_shared_reserving(region.base, region.len, shared, 1)
+            .and_then(|()| self.map_region_inner(region, requested_lock, None));
+        if replaced.is_err() {
+            self.drop_commit_floor();
+        }
+        replaced
+    }
+
+    /// "Charge only what's not already charged by mappings we replace": hold what
+    /// `region` counts for in `vm_committed_as` before it takes the place of others.
+    /// The caller holds the VMA transaction, and ends with [`Self::map_region_inner`],
+    /// which gives the pages to the mapping, or with [`Self::drop_commit_floor`].
+    fn hold_commit_for(&self, region: &Region) -> Result<(), AddressSpaceError> {
+        if !region.perms.accountable() {
+            return Ok(());
+        }
+        let (lo, hi) = (
+            region.base.as_u64(),
+            region.base.as_u64().saturating_add(region.len),
+        );
+        let mut regions = self.regions.lock();
+        let more = region
+            .len
+            .saturating_sub(regions.account_overlap_bytes(lo, hi));
+        let charge = regions.enough_memory(RegionPerms::ACCOUNT, more)?;
+        regions.commit_floor = (regions.acct.account_bytes >> 12) + (more >> 12);
+        regions.settle_commit(charge);
+        Ok(())
+    }
+
+    /// The mapping that [`Self::hold_commit_for`] was for did not come about.
+    fn drop_commit_floor(&self) {
+        let mut regions = self.regions.lock();
+        if core::mem::take(&mut regions.commit_floor) != 0 {
+            regions.settle_commit(Committed::new());
+        }
     }
 
     fn map_region_inner(
@@ -5621,12 +5768,17 @@ impl AddressSpace {
             && !region.perms.contains(RegionPerms::LOCK_EXEMPT)
             && region.perms.prot_only().0 != 0;
         let (base, rb, rl) = (region.base, region.base.as_u64(), region.len);
-        let charge = regions.enough_memory(region.perms, rl)?;
+        // One that takes the place of others holds its part already.
+        let charge = match regions.commit_floor {
+            0 => regions.enough_memory(region.perms, rl)?,
+            _ => Committed::new(),
+        };
         let shared = region.perms.contains(RegionPerms::SHARED);
         // A shared mapping acquires external frame ownership below. Prepare
         // its index slot first so an ENOMEM result cannot leak those retains.
         // MAP_FIXED callers preserve this slot across the target punch.
         regions.try_reserve_nodes(1)?;
+        regions.commit_floor = 0;
         if region.perms.contains(RegionPerms::SHARED) {
             retain_shared_frames(&region);
         }
@@ -5822,9 +5974,8 @@ impl AddressSpace {
             return Err(AddressSpaceError::SharedMapping);
         }
         self.check_locked_mapping_limit(region.len, explicit_lock, limit_bytes, bypass_limit)?;
-        self.punch_fixed_locked_with_shared_reserving(region.base, region.len, true, 1)?;
         let requested = explicit_lock.then_some(FutureLockPolicy::Eager);
-        self.map_region_inner(region, requested, None)
+        self.replace_region_inner(region, requested)
             .map(|(receipt, _)| receipt)
     }
 
@@ -6577,7 +6728,9 @@ impl AddressSpace {
             source_shrunk: false,
         };
         // Validate every request property that is independent of target
-        // contents before MAP_FIXED irreversibly retires that target.
+        // contents before MAP_FIXED irreversibly retires that target. Whether
+        // `vm.overcommit_memory` allows the growth is not one of them: `mremap_to`
+        // unmaps the target first, and `move_vma` asks for it then.
         Self::relocation_bounds(old_base, old_len, new_base, new_len).map_err(early)?;
         self.check_relocation_limits(old_base, old_len, new_len, limits)
             .map_err(early)?;
@@ -6735,9 +6888,6 @@ impl AddressSpace {
                 new_len - old_len,
                 limits,
             )?;
-            // Asked again when the mapping moves. A refusal here leaves what is at
-            // its destination.
-            drop(regions.enough_memory(source.perms, new_len - old_len)?);
         }
         Ok(())
     }
@@ -6787,7 +6937,7 @@ impl AddressSpace {
         let source_region_end = source_region_base
             .checked_add(source.len)
             .ok_or(AddressSpaceError::OutOfRange)?;
-        let source_perms = source.perms;
+        let source_perms = source.piece_perms();
         if new_len > old_len {
             Self::check_mremap_growth_limits_locked(
                 &regions,
@@ -7684,7 +7834,11 @@ impl AddressSpace {
             .expect("DONTUNMAP source disappeared before publication");
         source.perms = RegionPerms(
             source.perms.0
-                & !(RegionPerms::LOCKED.0 | RegionPerms::LOCK_ONFAULT.0 | RegionPerms::COW.0),
+                & !(RegionPerms::LOCKED.0
+                    | RegionPerms::LOCK_ONFAULT.0
+                    | RegionPerms::COW.0
+                    // `unlink_anon_vmas`: it is a mapping without pages from now on.
+                    | RegionPerms::HAD_PAGES.0),
         );
         regions.invalidate_mapping(old_lo);
         assert!(regions.insert_reserved(moved).is_none());
@@ -8954,6 +9108,7 @@ impl AddressSpace {
             let old = regions.get(key).expect("preflight overlap key disappeared");
             let rb = old.base.as_u64();
             let re = rb + old.len;
+            let perms = old.piece_perms();
             if rb < lo {
                 let n = ((lo - rb) >> 12) as usize;
                 // Kept head keeps its materialized prefix; the region stays
@@ -8962,7 +9117,7 @@ impl AddressSpace {
                 kept_regions.push(Region {
                     base: VirtAddr::new(rb),
                     len: (n as u64) * 4096,
-                    perms: old.perms,
+                    perms,
                     phys: old
                         .phys
                         .try_window(0, n)
@@ -8974,7 +9129,7 @@ impl AddressSpace {
                 kept_regions.push(Region {
                     base: VirtAddr::new(hi),
                     len: old.len - (start as u64) * 4096,
-                    perms: old.perms,
+                    perms,
                     phys: old
                         .phys
                         .try_window(start, usize::MAX)
@@ -13278,13 +13433,20 @@ impl AddressSpace {
     /// The head and tail fragments preserve the original region's
     /// full perms field including those flags.
     ///
+    /// The mappings change one after the other, in address order, and the first
+    /// error ends the call with those before it changed (`do_mprotect_pkey`).
+    ///
     /// Returns:
     /// - `Ok(())` on a successful change or zero-length no-op.
-    /// - `Err(Unmapped)` if any page in a non-empty request is unmapped.
-    /// - `Err(AccessDenied)` if a mapping may not have that access
-    ///   ([`RegionPerms::may`]). Nothing is changed then.
+    /// - `Err(Unmapped)` at a page that is not mapped.
+    /// - `Err(AccessDenied)` at a mapping that may not have that access
+    ///   ([`RegionPerms::may`]).
+    /// - `Err(MappingLimit)` or `Err(AllocationFailed)` at one that a limit or
+    ///   `vm.overcommit_memory` refuses.
     /// - `Err(AlignmentMismatch)` if `base` is not page-aligned, or if
     ///   `new_perms` carries `WRITE | EXEC` (W^X). Length rounds upward.
+    /// - `Err(NotImplemented)`, with nothing changed, while a page of the range is
+    ///   on its way to swap or back.
     pub fn mprotect_range(
         &self,
         base: VirtAddr,
@@ -13413,109 +13575,23 @@ impl AddressSpace {
             .checked_add(rounded_len)
             .filter(|end| *end <= Self::USER_HALF_END)
             .ok_or(AddressSpaceError::OutOfRange)?;
-        // Keep both topology locks from preflight through publication.  The
-        // older two-phase shape changed huge leaves first and only then tried
-        // to reserve base-page VMA nodes (or noticed a newly-started swap-in),
-        // so an allocation failure could return after half of a mixed
-        // huge/base request had already changed permissions.  VMA operations
-        // use huge -> regular order consistently, and `vma_transaction`
-        // prevents another structural operation from consuming this reserved
-        // capacity before the split is published.
+        // Both topology locks are held from the first mapping to the last leaf, so
+        // the checks of a mapping are for the state that its change is published
+        // in. VMA operations use huge -> regular order consistently.
         let mut huge = self.huge_regions.lock();
         let mut g = self.regions.lock();
-        // `if ((newflags & ~(newflags >> 4)) & VM_ACCESS_FLAGS)
-        //          error = -EACCES;`
-        // Asked here, under the locks the change below is published under, so
-        // the answer is for the mappings that change. Linux walks the range in
-        // order: a refusal before a hole wins over the hole.
-        let covered = Self::mappings_covered_prefix_end(&huge, &g, lo, hi);
-        if g.overlapping(lo, covered)
-            .any(|region| !region.perms.may(prot))
-        {
-            return Err(AddressSpaceError::AccessDenied);
-        }
-        if covered < hi {
-            return Err(AddressSpaceError::Unmapped);
-        }
         // As in `change_perms_range`: an in-flight swap-in or swap-out has
         // captured leaf flags it may republish.
-        if g.swap_pages.range(lo..hi).any(|(_, state)| {
-            matches!(
-                state,
-                SwapPageState::Evicting { .. } | SwapPageState::Loading
-            )
-        }) {
+        if g.swap_in_transit(lo, hi) {
             return Err(AddressSpaceError::NotImplemented);
         }
-        // `mprotect_fixup`: "Check space limits when area turns into data",
-        // then the splits.
-        if new_perms.bounds_data() {
-            Self::check_mremap_growth_limits_locked(
-                &g,
-                &huge,
-                prot,
-                g.bytes_becoming_data(&huge, lo, hi, prot),
-                new_perms.data_limits(),
-            )?;
-        }
-        // "If we make a private mapping writable we increase our commit".
-        let mut charge = Ok(Committed::new());
-        g.for_each_overlapping(lo, hi, |region| {
-            if new_perms.of(region.perms).0 & !region.perms.0 & RegionPerms::ACCOUNT.0 == 0 {
-                return;
-            }
-            let base = region.base.as_u64();
-            let end = hi.min(base.saturating_add(region.len));
-            let bytes = end.saturating_sub(lo.max(base));
-            if let Ok(held) = &mut charge {
-                match g.enough_memory(RegionPerms::ACCOUNT, bytes) {
-                    Ok(more) => held.join(more),
-                    Err(error) => charge = Err(error),
-                }
-            }
-        });
-        let charge = charge?;
-        // "if (newflags == oldflags) return 0;" comes before those: a mapping
-        // that has the access already is not cut.
-        let changes = |perms: RegionPerms| new_perms.of(perms) != perms;
-        g.admit_cuts(huge.len(), lo, hi, changes)?;
-        let mut split_count = 0usize;
-        let mut additional_nodes = 0usize;
-        g.for_each_overlapping(lo, hi, |region| {
-            let rb = region.base.as_u64();
-            let re = rb.saturating_add(region.len);
-            let split_lo = lo.max(rb);
-            let split_hi = hi.min(re);
-            if (rb < split_lo || split_hi < re) && changes(region.perms) {
-                split_count = split_count.saturating_add(1);
-                additional_nodes = additional_nodes
-                    .saturating_add(usize::from(rb < split_lo) + usize::from(split_hi < re));
-            }
-        });
-        let mut prepared = Vec::new();
-        prepared
-            .try_reserve_exact(split_count)
-            .map_err(|_| AddressSpaceError::AllocationFailed)?;
-        for region in g.overlapping(lo, hi) {
-            let rb = region.base.as_u64();
-            let re = rb.saturating_add(region.len);
-            let split_lo = lo.max(rb);
-            let split_hi = hi.min(re);
-            if rb == split_lo && split_hi == re || !changes(region.perms) {
-                continue;
-            }
-            prepared.push(prepare_region_split(
-                region,
-                split_lo,
-                split_hi,
-                new_perms.of(region.perms),
-            )?);
-        }
-        g.try_reserve_nodes(additional_nodes)?;
-
+        // Room for the cuts at both ends, if joining neighbours can make it. No
+        // neighbours are joined once a mapping has changed: whether there is room is
+        // asked again at each cut.
+        let _ = g.admit_cuts(huge.len(), lo, hi, |perms| new_perms.of(perms) != perms);
         // Linux change_protection's MMU_NOTIFY_PROTECTION_VMA, limited to
         // READ/WRITE removal. Both table locks are held from here through
-        // the leaf rewrite. (A refused partial huge cut below makes this a
+        // the leaf rewrite. (An error on the way makes a part of this a
         // spurious, harmless invalidation.)
         if g.overlapping(lo, hi)
             .any(|region| access_downgrade(region.perms, prot))
@@ -13529,90 +13605,118 @@ impl AddressSpace {
             self.notify_invalidate(lo, hi, crate::mmu_notifier::MmuNotifierEvent::ProtectionVma);
         }
 
-        let huge_touched = {
-            if huge.iter().any(|region| {
+        // "for_each_vma_range(vmi, vma, end)".
+        let mut charge = Committed::new();
+        let mut done = lo;
+        let mut result = Ok(());
+        while done < hi {
+            let huge_index = huge.iter().position(|region| {
                 let rb = region.base.as_u64();
-                let re = rb + region.len;
-                if rb >= hi || re <= lo {
-                    return false;
+                rb <= done && done < rb.saturating_add(region.len)
+            });
+            let changed = match huge_index {
+                Some(index) => {
+                    self.mprotect_huge_mapping(&mut huge, &g, index, (done, hi), &new_perms)
                 }
-                let page_size = match region.size {
-                    crate::hugepage::HugeSize::M2 => crate::hugepage::HUGEPAGE_2M_BYTES,
-                    crate::hugepage::HugeSize::G1 => crate::hugepage::HUGEPAGE_1G_BYTES,
-                };
-                let split_lo = lo.max(rb);
-                let split_hi = hi.min(re);
-                (split_lo - rb) & (page_size - 1) != 0 || (split_hi - rb) & (page_size - 1) != 0
-            }) {
-                return Err(AddressSpaceError::AlignmentMismatch);
+                None => Self::mprotect_mapping(&mut g, &huge, (done, hi), &new_perms, &mut charge),
+            };
+            match changed {
+                Ok(end) => done = end,
+                Err(error) => {
+                    result = Err(error);
+                    break;
+                }
             }
-            let mut touched = false;
-            let mut rebuilt = Vec::with_capacity(huge.len() + 2);
-            for region in core::mem::take(&mut *huge) {
-                let rb = region.base.as_u64();
-                let re = rb + region.len;
-                if rb >= hi || re <= lo {
-                    rebuilt.push(region);
-                    continue;
-                }
-                let page_size = match region.size {
-                    crate::hugepage::HugeSize::M2 => crate::hugepage::HUGEPAGE_2M_BYTES,
-                    crate::hugepage::HugeSize::G1 => crate::hugepage::HUGEPAGE_1G_BYTES,
-                };
-                let split_lo = lo.max(rb);
-                let split_hi = hi.min(re);
-                let head = ((split_lo - rb) / page_size) as usize;
-                let middle = ((split_hi - split_lo) / page_size) as usize;
-                let mut iter = region.frames.into_iter();
-                let head_frames: Vec<_> = (&mut iter).take(head).collect();
-                let middle_frames: Vec<_> = (&mut iter).take(middle).collect();
-                let tail_frames: Vec<_> = iter.collect();
-                if !head_frames.is_empty() {
-                    rebuilt.push(HugeRegion {
-                        base: region.base,
-                        index: region.index,
-                        len: head_frames.len() as u64 * page_size,
-                        perms: region.perms,
-                        size: region.size,
-                        frames: head_frames,
-                    });
-                }
-                let mut perms = new_perms.of(region.perms);
-                // `VM_HUGETLB`: the pool's reservation counts, not this.
-                perms.0 &= !RegionPerms::ACCOUNT.0;
-                for (i, frame) in middle_frames.iter().enumerate() {
-                    let va = VirtAddr::new(split_lo + i as u64 * page_size);
-                    let _ = self.unmap_huge_leaf(va, region.size);
-                    self.map_huge_leaf(va, frame.phys(), region.size, perms)?;
-                }
-                rebuilt.push(HugeRegion {
-                    base: VirtAddr::new(split_lo),
-                    index: region.index.wrapping_add(head as u64),
-                    len: middle_frames.len() as u64 * page_size,
-                    perms,
-                    size: region.size,
-                    frames: middle_frames,
-                });
-                if !tail_frames.is_empty() {
-                    rebuilt.push(HugeRegion {
-                        base: VirtAddr::new(split_hi),
-                        index: region.index.wrapping_add((head + middle) as u64),
-                        len: tail_frames.len() as u64 * page_size,
-                        perms: region.perms,
-                        size: region.size,
-                        frames: tail_frames,
-                    });
-                }
-                touched = true;
-            }
-            *huge = rebuilt;
-            touched
-        };
+        }
+        self.settle_commit(&mut g, charge);
 
-        // Publish the preflighted ordinary boundary splits only after every
-        // allocation has succeeded. Whole VMAs remain in their existing index
-        // nodes and change permissions in place below.
-        for split in prepared {
+        // One pass over the leaves of all that changed, as Linux gathers the flushes
+        // of the whole call (`tlb_gather_mmu`). The changed mappings lie inside
+        // `[lo, done)`: only one that has the access already crosses an end of it.
+        let changed = || {
+            g.overlapping(lo, done).filter(move |region| {
+                let base = region.base.as_u64();
+                lo <= base && base.saturating_add(region.len) <= done
+            })
+        };
+        let total_pages: u64 = changed().map(|region| (region.len + 0xFFF) >> 12).sum();
+        if total_pages != 0 {
+            // SAFETY: same identity-mapping precondition as
+            // `change_perms_range`. The regions lock pins every iterated backing
+            // slot, and `self.root` is the live root accepted by this mprotect path.
+            unsafe { self.rewrite_perms_pages(changed(), total_pages, &g.guard_pages, false) };
+        }
+        result
+    }
+
+    /// `mprotect_fixup` for the base-page mapping at `at`, up to `hi` at most. Returns
+    /// where the part that has the new access ends.
+    ///
+    /// After an error the mapping is as it was. The caller holds the VMA transaction,
+    /// settles `charge`, and rewrites the leaves.
+    fn mprotect_mapping(
+        g: &mut RegionTable,
+        huge: &[HugeRegion],
+        (at, hi): (u64, u64),
+        new_perms: &crate::pkeys::Protection,
+        charge: &mut Committed,
+    ) -> Result<u64, AddressSpaceError> {
+        let prot = new_perms.prot();
+        let region = g.containing(at).ok_or(AddressSpaceError::Unmapped)?;
+        let (rb, len, old) = (region.base.as_u64(), region.len, region.perms);
+        let re = rb.saturating_add(len);
+        let end = re.min(hi);
+        // `if ((newflags & ~(newflags >> 4)) & VM_ACCESS_FLAGS)
+        //          error = -EACCES;`
+        if !old.may(prot) {
+            return Err(AddressSpaceError::AccessDenied);
+        }
+        // "if (newflags == oldflags) return 0;": a mapping that has the access
+        // already is not cut.
+        let mut perms = new_perms.of(old);
+        if perms == old {
+            return Ok(end);
+        }
+        // "Check space limits when area turns into data."
+        Self::check_becoming_data(g, huge, (at, end), new_perms)?;
+        // "If we make a private mapping writable we increase our commit".
+        let held = if perms.0 & !old.0 & RegionPerms::ACCOUNT.0 != 0 {
+            g.enough_memory(RegionPerms::ACCOUNT, end - at)?
+        } else {
+            Committed::new()
+        };
+        // "... cannot reduce our commit if we make it unwritable again except in the
+        // anonymous case where the VMA's anon rmap has yet to be assigned." Only for
+        // these is it worth a look at every page. The whole mapping is asked, not the
+        // part that is cut from it.
+        if perms.contains(RegionPerms::ACCOUNT)
+            && !perms.contains(RegionPerms::WRITE)
+            && g.is_untouched(rb)
+        {
+            perms.0 &= !RegionPerms::ACCOUNT.0;
+        }
+        let cuts = usize::from(rb < at) + usize::from(end < re);
+        if cuts == 0 {
+            let mut acct_add = RegionAcct::default();
+            let mut acct_sub = RegionAcct::default();
+            acct_sub.add_flat(old, len);
+            acct_add.add_flat(perms, len);
+            g.get_mut(rb)
+                .expect("mprotect mapping disappeared under region lock")
+                .perms = perms;
+            g.acct.exchange(&acct_add, &acct_sub);
+            // Refresh the mapping generation and cancel deferred page claims.
+            g.invalidate_mapping(rb);
+        } else {
+            if !g.has_room(huge.len(), cuts) {
+                return Err(AddressSpaceError::MappingLimit);
+            }
+            let region = g
+                .get(rb)
+                .expect("mprotect mapping disappeared under region lock");
+            let split = prepare_region_split(region, at, end, perms)?;
+            g.try_reserve_nodes(cuts)?;
+            // Every allocation has succeeded.
             assert!(g.remove(split.source_base).is_some());
             if let Some(head) = split.head {
                 assert!(g.insert_reserved(head).is_none());
@@ -13622,82 +13726,128 @@ impl AddressSpace {
                 assert!(g.insert_reserved(tail).is_none());
             }
         }
+        charge.join(held);
+        Ok(end)
+    }
 
-        // Change each intersecting ordinary VMA without a proportional
-        // snapshot allocation. After the splits above only one that has the
-        // access already can cross either range boundary, and it stays as it
-        // is. Refresh the mapping generation and cancel deferred page claims
-        // exactly as the old drain/reinsert transaction did.
-        let inside = |base: u64, end: u64| lo <= base && end <= hi;
-        let ordinary_touched = g.overlapping(lo, hi).next().is_some();
-        let mut acct_add = RegionAcct::default();
-        let mut acct_sub = RegionAcct::default();
-        let mut cursor = lo;
-        loop {
-            let next = {
-                let mut overlapping = g.overlapping(cursor, hi);
-                overlapping.next().map(|region| {
-                    (
-                        region.base.as_u64(),
-                        region.base.as_u64().saturating_add(region.len),
-                    )
-                })
-            };
-            let Some((region_base, region_end)) = next else {
-                break;
-            };
-            if inside(region_base, region_end) {
-                let old = g
-                    .get(region_base)
-                    .expect("mprotect overlap disappeared under region lock")
-                    .perms;
-                let mut perms = new_perms.of(old);
-                // Only for these is it worth a look at every page.
-                if perms.contains(RegionPerms::ACCOUNT)
-                    && !perms.contains(RegionPerms::WRITE)
-                    && g.is_untouched(region_base)
-                {
-                    perms.0 &= !RegionPerms::ACCOUNT.0;
-                }
-                let region = g
-                    .get_mut(region_base)
-                    .expect("mprotect overlap disappeared under region lock");
-                acct_sub.add_flat(old, region.len);
-                region.perms = perms;
-                acct_add.add_flat(perms, region.len);
-                g.invalidate_mapping(region_base);
-            }
-            if region_end >= hi {
-                break;
-            }
-            cursor = region_end.max(cursor.saturating_add(4096));
+    /// [`Self::mprotect_mapping`] for the hugetlb mapping `huge[index]`, whose leaves
+    /// it changes itself.
+    fn mprotect_huge_mapping(
+        &self,
+        huge: &mut Vec<HugeRegion>,
+        g: &RegionTable,
+        index: usize,
+        (at, hi): (u64, u64),
+        new_perms: &crate::pkeys::Protection,
+    ) -> Result<u64, AddressSpaceError> {
+        let region = &huge[index];
+        let (rb, size, old) = (region.base.as_u64(), region.size, region.perms);
+        let re = rb.saturating_add(region.len);
+        let end = re.min(hi);
+        if !old.may(new_perms.prot()) {
+            return Err(AddressSpaceError::AccessDenied);
         }
-        g.acct.exchange(&acct_add, &acct_sub);
-        self.settle_commit(&mut g, charge);
+        let mut perms = new_perms.of(old);
+        // `VM_HUGETLB`: the pool's reservation counts, not this.
+        perms.0 &= !RegionPerms::ACCOUNT.0;
+        if perms == old {
+            return Ok(end);
+        }
+        Self::check_becoming_data(g, huge, (at, end), new_perms)?;
+        let page_size = match size {
+            crate::hugepage::HugeSize::M2 => crate::hugepage::HUGEPAGE_2M_BYTES,
+            crate::hugepage::HugeSize::G1 => crate::hugepage::HUGEPAGE_1G_BYTES,
+        };
+        let cuts = usize::from(rb < at) + usize::from(end < re);
+        if cuts != 0 && !g.has_room(huge.len(), cuts) {
+            return Err(AddressSpaceError::MappingLimit);
+        }
+        // `hugetlb_vm_op_split`.
+        if (at - rb) & (page_size - 1) != 0 || (end - rb) & (page_size - 1) != 0 {
+            return Err(AddressSpaceError::AlignmentMismatch);
+        }
+        let head = ((at - rb) / page_size) as usize;
+        let middle = ((end - at) / page_size) as usize;
+        let mut middle_frames = Vec::new();
+        let mut tail_frames = Vec::new();
+        if huge.try_reserve(cuts).is_err()
+            || middle_frames.try_reserve_exact(middle).is_err()
+            || tail_frames
+                .try_reserve_exact(((re - end) / page_size) as usize)
+                .is_err()
+        {
+            return Err(AddressSpaceError::AllocationFailed);
+        }
 
-        if !ordinary_touched && !huge_touched {
-            return Err(AddressSpaceError::Unmapped);
+        // The mapping leaves the table and comes back in up to three parts, which
+        // own all of its frames whatever becomes of a leaf.
+        let mut region = huge.remove(index);
+        tail_frames.extend(region.frames.drain(head + middle..));
+        middle_frames.extend(region.frames.drain(head..));
+        let mut leaves = Ok(());
+        for (i, frame) in middle_frames.iter().enumerate() {
+            let va = VirtAddr::new(at + i as u64 * page_size);
+            let _ = self.unmap_huge_leaf(va, size);
+            leaves = leaves.and(self.map_huge_leaf(va, frame.phys(), size, perms));
         }
-        if ordinary_touched {
-            // SAFETY: same identity-mapping precondition as
-            // `change_perms_range`. The regions lock keeps every backing slot
-            // stable while the iterator rewrites leaves in place, so no
-            // proportional cloned snapshot (and no post-publication metadata
-            // allocation) is needed.
-            let changed = || {
-                g.overlapping(lo, hi).filter(move |region| {
-                    let base = region.base.as_u64();
-                    inside(base, base.saturating_add(region.len))
-                })
-            };
-            let total_pages = changed().map(|region| (region.len + 0xFFF) >> 12).sum();
-            // SAFETY: the regions lock pins every iterated backing slot, and
-            // `self.root` is the live root accepted by this mprotect path.
-            unsafe { self.rewrite_perms_pages(changed(), total_pages, &g.guard_pages, false) };
+        let file_index = region.index;
+        let mut place = index;
+        if head != 0 {
+            region.len = at - rb;
+            huge.insert(place, region);
+            place += 1;
         }
-        drop(g);
-        drop(huge);
-        Ok(())
+        huge.insert(
+            place,
+            HugeRegion {
+                base: VirtAddr::new(at),
+                index: file_index.wrapping_add(head as u64),
+                len: end - at,
+                perms,
+                size,
+                frames: middle_frames,
+            },
+        );
+        if end < re {
+            huge.insert(
+                place + 1,
+                HugeRegion {
+                    base: VirtAddr::new(end),
+                    index: file_index.wrapping_add((head + middle) as u64),
+                    len: re - end,
+                    perms: old,
+                    size,
+                    frames: tail_frames,
+                },
+            );
+        }
+        leaves.map(|()| end)
+    }
+
+    /// `mprotect_fixup`'s `may_expand_vm` for the part `[lo, hi)` of one mapping.
+    fn check_becoming_data(
+        g: &RegionTable,
+        huge: &[HugeRegion],
+        (lo, hi): (u64, u64),
+        new_perms: &crate::pkeys::Protection,
+    ) -> Result<(), AddressSpaceError> {
+        if !new_perms.bounds_data() {
+            return Ok(());
+        }
+        let mapped = huge.iter().fold(g.mapped_bytes(), |total, region| {
+            total.saturating_add(region.len)
+        });
+        if !new_perms.address_space_holds(mapped.saturating_add(hi - lo)) {
+            return Ok(());
+        }
+        let prot = new_perms.prot();
+        Self::check_mremap_growth_limits_locked(
+            g,
+            huge,
+            prot,
+            g.bytes_becoming_data(huge, lo, hi, prot),
+            new_perms.data_limits(),
+        )
     }
 
     /// Linux-compat `madvise(base, len, advice)` for MADV_DONTNEED
@@ -13858,6 +14008,7 @@ impl AddressSpace {
                 }
                 // The implicit sparse tail is already demand-zero: it has no
                 // leaf, frame, rmap owner, or metadata slot to retire.
+                let released = to_release.len();
                 r.phys
                     .for_each_chunk_mut(backed_start, backed_end, |first, slots| {
                         for (offset, slot) in slots.iter_mut().enumerate() {
@@ -13879,6 +14030,9 @@ impl AddressSpace {
                             *slot = PhysAddr::new(0);
                         }
                     });
+                if to_release.len() != released {
+                    r.note_pages_gone();
+                }
             });
             // Every frame queued for release above left a backing slot in
             // this table (in-place writes, invisible to the insert/remove
@@ -15783,6 +15937,8 @@ impl AddressSpace {
         force: bool,
     ) -> Result<(), AddressSpaceError> {
         let mut waits = 0;
+        #[cfg(target_arch = "x86_64")]
+        self.wait_while_evicted(vaddr.as_u64() & !0xFFF);
         loop {
             // SAFETY: the caller's contract.
             match unsafe { self.cow_split_mode(vaddr, force) } {
@@ -15880,6 +16036,11 @@ impl AddressSpace {
             // A pinned page is this mapping's alone. A copy would part the
             // process from what the device writes.
             if crate::frame::cow::sharers(old_phys) <= 1 {
+                return Ok(());
+            }
+            // Reclaim swaps the page out for all its owners (`swap_shared`). The
+            // access is made again, and faults the page in once that is done.
+            if regions.swap_pages.contains_key(&v) {
                 return Ok(());
             }
             if regions.cow_pages.contains_key(&v) {
