@@ -130,6 +130,11 @@ impl KeyBytes {
         })
     }
 
+    /// How long the key is.
+    pub(crate) fn len(&self) -> usize {
+        self.0.as_ref().map_or(0, |bytes| bytes.len())
+    }
+
     /// Run `f` on the key, in KEYS.
     pub(crate) fn with<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
         let _keys = KeysScope::enter();

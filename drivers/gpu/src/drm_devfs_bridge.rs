@@ -37,7 +37,7 @@ use narf_filesystem::ioctl_domain::{
     shared_lifetime, shared_mmap_backing, shared_vec, InstanceOwned,
 };
 use narf_filesystem::{
-    ioctl_domain, DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, MmapLifetime, Mode, Stat,
+    DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, MmapLifetime, Mode, Stat,
 };
 use narf_lib::id::DomainId;
 
@@ -548,9 +548,13 @@ impl FileOps for DriCardFile {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         #[cfg(feature = "intel")]
-        crate::intel_gpu_gem::cpu_mapping::published(lifetime.map(ioctl_domain::driver_lifetime));
+        crate::intel_gpu_gem::cpu_mapping::published(
+            lifetime.map(narf_filesystem::ioctl_domain::driver_lifetime),
+        );
         #[cfg(feature = "amdgpu")]
-        crate::amdgpu_gem::cpu_mapping::published(lifetime.map(ioctl_domain::driver_lifetime));
+        crate::amdgpu_gem::cpu_mapping::published(
+            lifetime.map(narf_filesystem::ioctl_domain::driver_lifetime),
+        );
         #[cfg(not(any(feature = "intel", feature = "amdgpu")))]
         let _ = lifetime;
     }
@@ -1530,7 +1534,9 @@ impl FileOps for IntelPrimeDmaBufFile {
     fn mmap_published(&self, lifetime: Option<&Arc<dyn MmapLifetime>>) {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-        crate::intel_gpu_gem::cpu_mapping::published(lifetime.map(ioctl_domain::driver_lifetime));
+        crate::intel_gpu_gem::cpu_mapping::published(
+            lifetime.map(narf_filesystem::ioctl_domain::driver_lifetime),
+        );
     }
     fn mmap_frames(&self, offset: u64, len: usize) -> Result<Vec<u64>, FsError> {
         let _instance_scope =
@@ -2030,7 +2036,9 @@ impl FileOps for AmdgpuDmaBufFile {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         #[cfg(feature = "amdgpu")]
-        crate::amdgpu_gem::cpu_mapping::published(lifetime.map(ioctl_domain::driver_lifetime));
+        crate::amdgpu_gem::cpu_mapping::published(
+            lifetime.map(narf_filesystem::ioctl_domain::driver_lifetime),
+        );
         #[cfg(not(feature = "amdgpu"))]
         let _ = lifetime;
     }
@@ -2356,9 +2364,13 @@ impl FileOps for DriRenderFile {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         #[cfg(feature = "intel")]
-        crate::intel_gpu_gem::cpu_mapping::published(lifetime.map(ioctl_domain::driver_lifetime));
+        crate::intel_gpu_gem::cpu_mapping::published(
+            lifetime.map(narf_filesystem::ioctl_domain::driver_lifetime),
+        );
         #[cfg(feature = "amdgpu")]
-        crate::amdgpu_gem::cpu_mapping::published(lifetime.map(ioctl_domain::driver_lifetime));
+        crate::amdgpu_gem::cpu_mapping::published(
+            lifetime.map(narf_filesystem::ioctl_domain::driver_lifetime),
+        );
         #[cfg(not(any(feature = "intel", feature = "amdgpu")))]
         let _ = lifetime;
     }
