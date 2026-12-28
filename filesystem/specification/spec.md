@@ -2481,8 +2481,16 @@ bandwidth coordinates exist. Writing `nodeN` selects manual mode.
 linker-retained GNU build-ID note for the running NARF kernel. Linux perf
 uses this note to identify kernel samples in persisted `perf.data`.
 `/proc/buddyinfo` reports live per-order free-block counts, while
-`/proc/zoneinfo` has the zones `DMA32` and `Normal` of each node with their
-managed totals, free pages and shares of the watermarks, and live NUMA events.
+`/proc/zoneinfo` has the zones `DMA32`, `Normal` and `Movable` (which has no memory)
+of each node as `zoneinfo_show_print` of Linux v7.4 writes them: the counters of the node
+with its first zone that has memory, free, spanned, present and managed pages, the node's
+shares of the watermarks, the counters of the zone, its NUMA events, and the cache of each
+CPU with its bounds. `/proc/vmstat` has the names and the order of `vmstat_text`
+(`filesystem/src/procfs/vmstat.rs` names the configuration), then `nr_unstable` and two
+counters of narf; `nodeN/vmstat` has the part up to `enum node_stat_item`.
+What programs, files and mlock(2) have counts by zone too. A block counts once in the NUMA
+events, and with all its pages in `pgalloc_*` and `pgfree`. `pgscan_*`, `pgsteal_*` and
+`nr_vmscan_write` are counted by node.
 The counters of `enum node_stat_item` are kept for each node: file pages (shared
 memory among them), dirty, written and mapped ones, anonymous memory, shared
 memory, reclaimable and unreclaimable slab, kernel stacks (`nr_kernel_stack` in
@@ -2490,7 +2498,11 @@ KiB), page tables, those of guests and of the IOMMU, and hugetlb pages.
 `nr_mlock` is counted when a file asks for it, at most once a second: each page that
 some mapping has locked, once. Those of them that are no shared memory, and all shared
 memory (every tmpfs is `noswap`), are `nr_unevictable`; the rest of the anonymous
-memory and of the page cache is on the inactive lists.
+memory and of the page cache is active or inactive: active is what was used again after
+its first use, by a hit in the page cache (hits in a row on one folio are one) or by the
+accessed bit of an anonymous page in two passes of reclaim one after the other, until
+reclaim meets it while inactive ones are few (`inactive_is_low`). `pgactivate`,
+`pgdeactivate` and `pgrefill` count that (`memory/src/active.rs`).
 `/proc/zoneinfo`, `nodeN/vmstat` and `nodeN/meminfo` have them of the node,
 `/proc/vmstat` and `/proc/meminfo` of all (`filesystem/src/node_stat.rs`).
 Reclaimable slab is what the caches in the kernel heap could give back.
@@ -2501,7 +2513,9 @@ as in `memory.reclaim`, to `nodeN/reclaim` reclaims that much there
 (`filesystem/src/proactive_reclaim.rs`); every failure is `EAGAIN`.
 `/proc/vmstat` has the events of reclaim (`narf_memory::vmstat::VmEvent`) by Linux's
 names: `allocstall_*`, `pgscan_*`, `pgsteal_*`, `zone_reclaim_*`, `slabs_scanned`,
-`pageoutrun`, `drop_pagecache`, `drop_slab` and `oom_kill`. `vm.drop_caches` tells the
+`pageoutrun`, `drop_pagecache`, `drop_slab` and `oom_kill`, and what pages went through:
+`pgpgin`, `pgpgout`, `pswpin`, `pswpout`, `nrswpin`, `nrswpout`, `swap_ra`, `pgmigrate_*`,
+`compact_stall`, `compact_fail`, `compact_success` and `balloon_*`. `vm.drop_caches` tells the
 pages of files (1) from the kernel's caches (2).
 
 ### 3.3.3 Probed-UART ttys (`/dev/ttyS<N>`, N >= 1)
@@ -3792,7 +3806,8 @@ securityfs and mqueue. Advisory locks and `write_count` go by it.
 - Opt-out: `MountOpts { direct: true }` bypasses the cache for that
   mount — useful for virtiofs-backed host passthrough where the host
   already caches.
-- Cache eviction: LRU-ish with a "recently used" second chance;
+- Cache eviction: LRU-ish with a "recently used" second chance, and one more
+  for a folio that is active (`narf_memory::active`);
   explicit pressure hook from `memory/`.
 
 ### 3.7a Writeback (buffered writes)

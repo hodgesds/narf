@@ -1,19 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
-// Linux references: include/linux/mmzone.h (`enum node_stat_item`),
+// Linux references: include/linux/mmzone.h (`enum zone_stat_item`, `enum node_stat_item`),
 // include/linux/vm_event_item.h, mm/vmstat.c (`mod_node_page_state`,
 // `count_vm_events`), mm/vmscan.c (`reclaimer_offset`).
 
 //! What the memory of each node is used for (`pgdat->vm_stat`), and what reclaim did
 //! since boot (`vm_event_states`).
 //!
-//! A page counts on the node it lies on, from when it is taken for the use until it goes
+//! A page counts on the node and in the zone it lies in, from when it is taken for the use until it goes
 //! back to the frame allocator. A frame of a program remembers what it holds, beside
 //! the memory cgroup that it is charged to, so it does not matter who frees it.
 
 use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
+use crate::buddy::{Zone, NUM_ZONES};
 use crate::frame::MAX_NUMA_NODES;
 use crate::reclaim::{ReclaimCtx, ReclaimFlags};
 use crate::PhysAddr;
@@ -44,32 +45,109 @@ pub enum NodeItem {
     /// Those of the page cache count there. A driver maps the pages of a graphics
     /// buffer without that (`vmf_insert_pfn`).
     ShmemMapped,
+    /// `NR_ACTIVE_ANON`: the part of [`Self::AnonPages`] that is active ([`crate::active`]).
+    ActiveAnon,
+    /// `NR_ACTIVE_FILE`: the same of [`Self::File`].
+    ActiveFile,
+    /// `NR_FILE_MAPPED` for the pages of [`Self::File`] that a mapping brought in and no
+    /// cache of a filesystem has. Those caches count their own.
+    FileMapped,
+    /// `NR_FILE_DIRTY` for the same pages.
+    FileDirty,
+    /// `NR_WRITEBACK` for the same pages.
+    FileWriteback,
+    /// `NR_ZONE_WRITE_PENDING`: pages of files that are dirty or being written.
+    WritePending,
+    /// `NR_BALLOON_PAGES`: pages that a balloon driver gave back to the host.
+    Balloon,
+    /// `NR_VMALLOC`: pages of the vmalloc area.
+    Vmalloc,
 }
 
-const ITEMS: usize = NodeItem::ShmemMapped as usize + 1;
+const ITEMS: usize = NodeItem::Vmalloc as usize + 1;
 
 /// The counters are kept this many times. CPUs with a different remainder share none.
 const SHARDS: usize = 64;
 
-/// What some CPUs count, by node.
+/// The counters of one zone of one node.
+struct Items([AtomicI64; ITEMS]);
+
+/// What some CPUs count, by node and zone.
 #[repr(align(64))]
-struct Shard([[AtomicI64; ITEMS]; MAX_NUMA_NODES]);
+struct Shard([[Items; NUM_ZONES]; MAX_NUMA_NODES]);
 
-static COUNTS: [Shard; SHARDS] =
-    [const { Shard([const { [const { AtomicI64::new(0) }; ITEMS] }; MAX_NUMA_NODES]) }; SHARDS];
-
-/// `mod_node_page_state`: `pages` more on `node`, or fewer if negative. A single atomic
-/// operation, so for any context.
-#[inline]
-pub(crate) fn mod_node(node: usize, item: NodeItem, pages: i64) {
-    let shard = &COUNTS[narf_lib::percpu::current_cpu() % SHARDS];
-    shard.0[node.min(MAX_NUMA_NODES - 1)][item as usize].fetch_add(pages, Ordering::Relaxed);
+impl Shard {
+    const fn new() -> Self {
+        Self(
+            [const { [const { Items([const { AtomicI64::new(0) }; ITEMS]) }; NUM_ZONES] };
+                MAX_NUMA_NODES],
+        )
+    }
 }
 
-/// [`mod_node`] for the node of `phys`.
+static COUNTS: [Shard; SHARDS] = [const { Shard::new() }; SHARDS];
+
+/// `mod_zone_page_state`: `pages` more in `zone` of `node`, or fewer if negative. A
+/// single atomic operation, so for any context.
+#[inline]
+fn mod_zone(node: usize, zone: Zone, item: NodeItem, pages: i64) {
+    let shard = &COUNTS[narf_lib::percpu::current_cpu() % SHARDS];
+    let items = &shard.0[node.min(MAX_NUMA_NODES - 1)][zone.index()];
+    items.0[item as usize].fetch_add(pages, Ordering::Relaxed);
+}
+
+/// `mod_node_page_state`, for an item that nobody asks by zone.
+#[inline]
+pub(crate) fn mod_node(node: usize, item: NodeItem, pages: i64) {
+    mod_zone(node, Zone::Dma32, item, pages);
+}
+
+/// The same for the node and the zone of `phys`.
 #[inline]
 pub(crate) fn mod_node_of(phys: PhysAddr, item: NodeItem, pages: i64) {
-    mod_node(crate::frame::node_for_phys(phys.raw()), item, pages);
+    let node = crate::frame::node_for_phys(phys.raw());
+    mod_zone(node, Zone::of_phys(phys.raw()), item, pages);
+}
+
+/// `pages` pages at `phys` hold bytes that their file does not have yet, or with a
+/// negative number they do no more (`NR_ZONE_WRITE_PENDING`).
+pub fn count_write_pending(phys: PhysAddr, pages: i64) {
+    mod_node_of(phys, NodeItem::WritePending, pages);
+}
+
+/// What a page of a file is that a mapping brought in ([`NodeItem::FileMapped`] and those
+/// after it).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FilePageUse {
+    pub mapped: bool,
+    pub dirty: bool,
+    pub writeback: bool,
+}
+
+/// The page at `phys`, which was counted as `from`, is `to` now.
+pub fn count_file_page_use(phys: PhysAddr, from: FilePageUse, to: FilePageUse) {
+    let count = |item, from: bool, to: bool| {
+        if from != to {
+            mod_node_of(phys, item, i64::from(to) - i64::from(from));
+        }
+    };
+    count(NodeItem::FileMapped, from.mapped, to.mapped);
+    count(NodeItem::FileDirty, from.dirty, to.dirty);
+    count(NodeItem::FileWriteback, from.writeback, to.writeback);
+    count(NodeItem::WritePending, from.dirty, to.dirty);
+    count(NodeItem::WritePending, from.writeback, to.writeback);
+}
+
+/// A balloon driver gave `pages` pages at `phys` to the host, or with a negative number
+/// has them back.
+pub fn count_balloon(phys: PhysAddr, pages: i64) {
+    mod_node_of(phys, NodeItem::Balloon, pages);
+    let event = if pages > 0 {
+        VmEvent::BalloonInflate
+    } else {
+        VmEvent::BalloonDeflate
+    };
+    count_event(event, pages.unsigned_abs());
 }
 
 /// `pages` pages at `phys` are to hold page tables that a guest runs with, or with
@@ -84,14 +162,22 @@ pub fn count_secondary_tables(phys: PhysAddr, pages: i64, iommu: bool) {
 
 /// `node_page_state_pages` of `node`, or of all together.
 pub fn node_pages(node: Option<usize>, item: NodeItem) -> u64 {
+    zone_pages(node, None, item)
+}
+
+/// `zone_page_state` of a zone of `node` or of all nodes, or of all zones together. Of the
+/// items that are counted by page only: what programs and files have.
+pub fn zone_pages(node: Option<usize>, zone: Option<Zone>, item: NodeItem) -> u64 {
     let nodes = match node {
         Some(node) if node < MAX_NUMA_NODES => node..node + 1,
         Some(_) => return 0,
         None => 0..MAX_NUMA_NODES,
     };
+    let zones = zone.map_or(0..NUM_ZONES, |zone| zone.index()..zone.index() + 1);
     let sum: i64 = (COUNTS.iter())
         .flat_map(|shard| &shard.0[nodes.clone()])
-        .map(|items| items[item as usize].load(Ordering::Relaxed))
+        .flat_map(|by_zone| &by_zone[zones.clone()])
+        .map(|items| items.0[item as usize].load(Ordering::Relaxed))
         .sum();
     sum.max(0) as u64
 }
@@ -138,7 +224,11 @@ impl PageKind {
 const KIND_SHIFT: u32 = 30;
 /// The page belongs to a graphics buffer.
 const GRAPHICS: u32 = 1 << (KIND_SHIFT - 1);
-const MEMCG_MASK: u32 = GRAPHICS - 1;
+/// `PG_active`: the page was used more than once ([`crate::active`]).
+pub(crate) const ACTIVE: u32 = 1 << 28;
+/// `PG_referenced`: it was used once.
+pub(crate) const REFERENCED: u32 = 1 << 27;
+const MEMCG_MASK: u32 = REFERENCED - 1;
 
 /// The word of a frame that holds `kind` and is charged to `memcg`, or 0 for none.
 pub(crate) const fn frame_word(memcg: u32, kind: PageKind) -> u32 {
@@ -174,30 +264,25 @@ pub(crate) const fn split_frame_word(word: u32) -> Option<(u32, PageKind)> {
     Some((word & MEMCG_MASK, kind))
 }
 
-/// `pages` pages of `node` are to hold `kind` now, or with a negative number held it.
+/// `pages` pages at `phys`, which is on `node`, are to hold `kind` now, or with a negative
+/// number held it.
 #[inline]
-pub(crate) fn count_kind(node: usize, kind: PageKind, pages: i64) {
-    mod_node(node, kind.item(), pages);
+pub(crate) fn count_kind(node: usize, phys: PhysAddr, kind: PageKind, pages: i64) {
+    mod_zone(node, Zone::of_phys(phys.raw()), kind.item(), pages);
 }
 
-/// What reclaim counts, from boot on (`enum vm_event_item`).
+/// What the allocator and reclaim count, from boot on (`enum vm_event_item`, and those of
+/// `enum node_stat_item` that only grow).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub enum VmEvent {
-    /// `ALLOCSTALL_NORMAL`: memory for the kernel ran short, and who asked for it had
-    /// the heap give frames back.
-    AllocstallNormal,
-    /// `ALLOCSTALL_MOVABLE`: the same for a page of a program or of a file, for which
-    /// the task reclaimed itself ([`crate::direct_reclaim`]).
-    AllocstallMovable,
+    // Counted for each node, up to [`Self::LAST_OF_NODES`].
     /// `PGSCAN_KSWAPD`: pages that kswapd looked at.
     PgscanKswapd,
     /// `PGSCAN_DIRECT`: those that a task looked at which needed memory itself.
     PgscanDirect,
     /// `PGSCAN_PROACTIVE`: those that were looked at because a program asked for reclaim.
     PgscanProactive,
-    /// `PGSCAN_DIRECT_THROTTLE`: a task waited for kswapd instead of reclaiming too.
-    PgscanDirectThrottle,
     /// `PGSCAN_ANON`: anonymous pages of all these, and those for a memory cgroup.
     PgscanAnon,
     /// `PGSCAN_FILE`: the same for pages of files.
@@ -212,7 +297,26 @@ pub enum VmEvent {
     PgstealAnon,
     /// `PGSTEAL_FILE`.
     PgstealFile,
-    /// `PGSCAN_ZONE_RECLAIM_SUCCESS`: [`crate::reclaim::node_reclaim`] made room.
+    /// `PGREFILL`: active pages that reclaim looked at to make them inactive.
+    Pgrefill,
+    /// `NR_VMSCAN_WRITE`: pages that reclaim wrote to swap.
+    VmscanWrite,
+    // Counted for the whole machine.
+    /// `PGALLOC_DMA32`: pages that the allocator gave out of that zone.
+    PgallocDma32,
+    /// `PGALLOC_NORMAL`.
+    PgallocNormal,
+    /// `PGFREE`: pages that came back to it.
+    Pgfree,
+    /// `ALLOCSTALL_NORMAL`: memory for the kernel ran short, and who asked for it had
+    /// the heap give frames back.
+    AllocstallNormal,
+    /// `ALLOCSTALL_MOVABLE`: the same for a page of a program or of a file, for which
+    /// the task reclaimed itself ([`crate::direct_reclaim`]).
+    AllocstallMovable,
+    /// `PGSCAN_DIRECT_THROTTLE`: a task waited for kswapd instead of reclaiming too.
+    PgscanDirectThrottle,
+    /// `PGSCAN_ZONE_RECLAIM_SUCCESS`: `reclaim::node` made room.
     ZoneReclaimSuccess,
     /// `PGSCAN_ZONE_RECLAIM_FAILED`: it did not make enough.
     ZoneReclaimFailed,
@@ -226,9 +330,49 @@ pub enum VmEvent {
     DropSlab,
     /// `OOM_KILL`: processes killed for lack of memory.
     OomKill,
+    /// `PGACTIVATE`: pages that became active.
+    Pgactivate,
+    /// `PGDEACTIVATE`: active pages that reclaim made inactive.
+    Pgdeactivate,
+    /// `PGMIGRATE_SUCCESS`: pages that moved to another frame.
+    PgmigrateSuccess,
+    /// `PGMIGRATE_FAIL`: those that were to and could not.
+    PgmigrateFail,
+    /// `COMPACTSTALL`: an allocation compacted memory itself.
+    Compactstall,
+    /// `COMPACTFAIL`: it did not get its block by that.
+    Compactfail,
+    /// `COMPACTSUCCESS`: it did.
+    Compactsuccess,
+    /// `BALLOON_INFLATE`: pages that a balloon driver gave to the host.
+    BalloonInflate,
+    /// `BALLOON_DEFLATE`: those it got back.
+    BalloonDeflate,
+    /// `SWAP_RA`: pages that came back from swap beside the one that was needed.
+    SwapRa,
+    /// `NRSWPIN`: transfers from swap devices.
+    Nrswpin,
+    /// `NRSWPOUT`: transfers to them.
+    Nrswpout,
 }
 
-const EVENTS: usize = VmEvent::OomKill as usize + 1;
+impl VmEvent {
+    /// The last one that is counted for each node.
+    const LAST_OF_NODES: Self = Self::VmscanWrite;
+
+    /// The place among [`NODE_EVENT_COUNTS`]; `None` for one of the whole machine.
+    fn of_nodes(self) -> Option<usize> {
+        let index = self as usize;
+        (index < NODE_EVENTS).then_some(index)
+    }
+}
+
+const NODE_EVENTS: usize = VmEvent::LAST_OF_NODES as usize + 1;
+const EVENTS: usize = VmEvent::Nrswpout as usize + 1;
+
+/// A pass of reclaim adds up what it counts, so all CPUs share these.
+static NODE_EVENT_COUNTS: [[AtomicU64; NODE_EVENTS]; MAX_NUMA_NODES] =
+    [const { [const { AtomicU64::new(0) }; NODE_EVENTS] }; MAX_NUMA_NODES];
 
 #[repr(align(64))]
 struct EventLine([AtomicU64; EVENTS]);
@@ -236,17 +380,44 @@ struct EventLine([AtomicU64; EVENTS]);
 static EVENT_COUNTS: [EventLine; SHARDS] =
     [const { EventLine([const { AtomicU64::new(0) }; EVENTS]) }; SHARDS];
 
-/// `count_vm_events`: `event` happened `n` times. For any context.
+/// `count_vm_events`: `event`, which is not counted by node, happened `n` times. For any
+/// context.
 #[inline(never)]
 pub fn count_event(event: VmEvent, n: u64) {
+    debug_assert!(
+        event.of_nodes().is_none(),
+        "the node of an event is not told"
+    );
     if n != 0 {
         let shard = &EVENT_COUNTS[narf_lib::percpu::current_cpu() % SHARDS];
         shard.0[event as usize].fetch_add(n, Ordering::Relaxed);
     }
 }
 
-/// How often `event` happened since boot (`all_vm_events`).
+/// `mod_node_page_state` for an `event` that is counted by node: it happened `n` times on
+/// `node`. For any context.
+#[inline(never)]
+pub fn count_node_event(node: usize, event: VmEvent, n: u64) {
+    if let (Some(index), true) = (event.of_nodes(), n != 0) {
+        NODE_EVENT_COUNTS[node.min(MAX_NUMA_NODES - 1)][index].fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// How often `event` happened on `node` since boot; 0 for one that is not counted by node.
+pub fn node_events(node: usize, event: VmEvent) -> u64 {
+    match (NODE_EVENT_COUNTS.get(node), event.of_nodes()) {
+        (Some(counts), Some(index)) => counts[index].load(Ordering::Relaxed),
+        _ => 0,
+    }
+}
+
+/// How often `event` happened since boot (`all_vm_events`), on any node.
 pub fn events(event: VmEvent) -> u64 {
+    if event.of_nodes().is_some() {
+        return (0..MAX_NUMA_NODES)
+            .map(|node| node_events(node, event))
+            .fold(0, u64::wrapping_add);
+    }
     (EVENT_COUNTS.iter())
         .map(|shard| shard.0[event as usize].load(Ordering::Relaxed))
         .fold(0, u64::wrapping_add)
@@ -305,7 +476,8 @@ pub struct ReclaimTally {
     by: Option<Reclaimer>,
     of_memcg: bool,
     file: bool,
-    /// The cgroup of the last page. Neighbours mostly belong to the same one.
+    /// The node and the cgroup of the last page. Neighbours mostly have the same.
+    node: usize,
     memcg: u32,
     scanned: u64,
     stolen: u64,
@@ -318,6 +490,7 @@ impl ReclaimTally {
             by: Reclaimer::of(ctx),
             of_memcg: ctx.memcg != 0,
             file,
+            node: 0,
             memcg: 0,
             scanned: 0,
             stolen: 0,
@@ -343,10 +516,11 @@ impl ReclaimTally {
         if self.by.is_none() {
             return false;
         }
+        let node = crate::frame::node_for_phys(phys.raw());
         let memcg = crate::memcg::of_frame(phys);
-        if memcg != self.memcg {
+        if (node, memcg) != (self.node, self.memcg) {
             self.settle();
-            self.memcg = memcg;
+            (self.node, self.memcg) = (node, memcg);
         }
         true
     }
@@ -359,16 +533,16 @@ impl ReclaimTally {
         };
         if !self.of_memcg {
             let (scan, steal) = by.events();
-            count_event(scan, scanned);
-            count_event(steal, stolen);
+            count_node_event(self.node, scan, scanned);
+            count_node_event(self.node, steal, stolen);
         }
         let (scan, steal) = if self.file {
             (VmEvent::PgscanFile, VmEvent::PgstealFile)
         } else {
             (VmEvent::PgscanAnon, VmEvent::PgstealAnon)
         };
-        count_event(scan, scanned);
-        count_event(steal, stolen);
+        count_node_event(self.node, scan, scanned);
+        count_node_event(self.node, steal, stolen);
         crate::memcg::count_reclaim(self.memcg, by, scanned, stolen);
     }
 }

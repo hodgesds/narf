@@ -121,6 +121,10 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbVec;
 
+#[cfg(target_arch = "x86_64")]
+use crate::frame::node_for_phys;
+#[cfg(target_arch = "x86_64")]
+use crate::vmstat::{count_event, count_node_event, VmEvent};
 use crate::zpool::{Zpool, ZpoolError, ZpoolHandle, ZPAGE_COMPRESSED_MAX, ZPAGE_SIZE};
 use crate::PhysAddr;
 
@@ -2157,6 +2161,7 @@ pub(crate) unsafe fn swap_out_batch_owned(
     // ── 6. One batched write of the now-unreachable frames to the chosen
     //       area's backend. The frames stay allocated: only the owner's
     //       metadata still names them, and it keeps them Evicting. ──
+    count_event(VmEvent::Nrswpout, 1);
     if let Err(e) = backend.write_batch(&slot_run, &frames) {
         // The backend left no slot populated (its all-or-nothing contract).
         // Put every victim's exact leaf back: the frames were never freed
@@ -2198,6 +2203,7 @@ pub(crate) unsafe fn swap_out_batch_owned(
     //       retired every translation of them. A refused victim's frame
     //       stays with its owner (and its pin). ──
     for ((_, phys), _) in resolved.iter().zip(&keep).filter(|(_, keep)| !**keep) {
+        count_node_event(node_for_phys(phys.raw()), VmEvent::VmscanWrite, 1);
         crate::frame::free_frame(crate::frame::PhysFrame::new(*phys));
     }
     let done = n - kept;
@@ -2559,6 +2565,7 @@ pub(crate) fn swap_in_batch_owned(
     }
 
     publish(&phys);
+    count_event(VmEvent::SwapRa, phys.len() as u64 - 1);
 
     // Retire each page's backing in its own area: discard the backend copy (no
     // lock held) then free the slot + residency under the lock.
@@ -2581,6 +2588,7 @@ fn read_pages_by_area(expected: &[(u64, SwapPte)], phys: &[PhysAddr]) -> Result<
         let backend = SWAP.lock().backend_of(ty).ok_or(SwapError::SlotNotFound)?;
         slots.clear();
         slots.extend(run.iter().map(|(_, entry)| SwapSlot(entry.offset)));
+        count_event(VmEvent::Nrswpin, 1);
         backend.read_batch_into(&slots, &phys[done..done + run.len()])?;
         done += run.len();
     }

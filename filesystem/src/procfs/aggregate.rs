@@ -16,8 +16,8 @@
 //!   /proc/iomem         — physical memory layout (deferred: MM wiring)
 //!   /proc/ioports       — I/O port allocations (deferred: IO crate)
 //!   /proc/slabinfo      — slab allocator class breakdown
-//!   /proc/vmstat        — VM counter dump (mostly zeroed — deferred)
-//!   /proc/zoneinfo      — per-NUMA-node zone breakdown
+//!   /proc/vmstat        — VM counter dump (`super::vmstat`)
+//!   /proc/zoneinfo      — per-NUMA-node zone breakdown (`super::vmstat`)
 //!   /proc/buddyinfo     — buddy allocator free list
 //!   /proc/pagetypeinfo  — page migration-type counters
 //!   /proc/timer_list    — pending high-resolution timers
@@ -43,9 +43,6 @@
 //!
 //! ## Deferred wiring notes
 //!
-//! Most /proc/vmstat counters are zeroed today — wiring
-//! them requires adding tracking atomics throughout the MM subsystem.
-//!
 //! /proc/modules is an empty body until Wave-21 (LKM agent) registers its
 //! module list through `register_modules_snapshot_hook`.
 //!
@@ -62,10 +59,9 @@ use core::fmt::Write as _;
 
 use narf_interrupts::{snapshot_counters, PERCPU_FIRES_MAX};
 use narf_lib::smp::cpu_count;
-use narf_memory::vmstat::VmEvent;
 
+use super::vmstat::{gen_vmstat, gen_zoneinfo};
 use super::{register_proc, ProcFile};
-use crate::node_stat::NodeUse;
 use crate::FsError;
 
 // NUMA node count via a weak hook (see sysfs.rs for why filesystem
@@ -678,247 +674,6 @@ fn gen_narf_slab() -> Vec<u8> {
     s.into_bytes()
 }
 
-// ── /proc/vmstat ─────────────────────────────────────────────────────
-//
-// Linux: mm/vmstat.c vmstat_show
-
-fn gen_vmstat() -> Vec<u8> {
-    let mut s = String::new();
-    let fs = narf_memory::frame_stats();
-    let used = NodeUse::of(None);
-
-    let _ = writeln!(s, "nr_free_pages {}", fs.free);
-    for (name, value) in used.zone_items().iter().chain(&used.items()) {
-        let _ = writeln!(s, "{name} {value}");
-    }
-    // Linux `vmstat` NUMA counters are the global sums of the per-node
-    // counters zoneinfo/numastat publish (`global_node_page_state` over
-    // `numa_hit` &c). NARF tracks them per node in narf-memory; sum
-    // them rather than reporting a hardcoded 0 that contradicts
-    // /proc/zoneinfo on any machine that has allocated.
-    let mut numa = narf_memory::NumaNodeStats::default();
-    for node in 0..narf_memory::FRAME_MAX_NUMA_NODES {
-        let nv = narf_memory::numa_node_stats(node);
-        numa.numa_hit = numa.numa_hit.saturating_add(nv.numa_hit);
-        numa.numa_miss = numa.numa_miss.saturating_add(nv.numa_miss);
-        numa.numa_foreign = numa.numa_foreign.saturating_add(nv.numa_foreign);
-        numa.interleave_hit = numa.interleave_hit.saturating_add(nv.interleave_hit);
-        numa.local_node = numa.local_node.saturating_add(nv.local_node);
-        numa.other_node = numa.other_node.saturating_add(nv.other_node);
-    }
-    let _ = writeln!(s, "numa_hit {}", numa.numa_hit);
-    let _ = writeln!(s, "numa_miss {}", numa.numa_miss);
-    let _ = writeln!(s, "numa_foreign {}", numa.numa_foreign);
-    let _ = writeln!(s, "numa_interleave {}", numa.interleave_hit);
-    let _ = writeln!(s, "numa_local {}", numa.local_node);
-    let _ = writeln!(s, "numa_other {}", numa.other_node);
-    let (background_thresh, dirty_thresh) = crate::writeback::dirty_throttle::global_dirty_limits();
-    let _ = writeln!(s, "nr_dirty_threshold {dirty_thresh}");
-    let _ = writeln!(s, "nr_dirty_background_threshold {background_thresh}");
-    let _ = writeln!(s, "pgpgin 0");
-    let _ = writeln!(s, "pgpgout 0");
-    // Swap page-in/out are tracked per area (#3697); report the
-    // totals instead of hardcoded zeros.
-    let swap = narf_memory::swap_stats();
-    let _ = writeln!(s, "pswpin {}", swap.pages_in);
-    let _ = writeln!(s, "pswpout {}", swap.pages_out);
-    let _ = writeln!(s, "pgalloc_dma 0");
-    let _ = writeln!(s, "pgalloc_dma32 0");
-    let _ = writeln!(s, "pgalloc_normal {}", fs.total.saturating_sub(fs.free));
-    let _ = writeln!(s, "pgalloc_movable 0");
-    let _ = writeln!(s, "pgalloc_device 0");
-    let _ = writeln!(s, "allocstall_dma 0");
-    let _ = writeln!(s, "allocstall_dma32 0");
-    let event = narf_memory::vmstat::events;
-    let _ = writeln!(s, "allocstall_normal {}", event(VmEvent::AllocstallNormal));
-    let _ = writeln!(
-        s,
-        "allocstall_movable {}",
-        event(VmEvent::AllocstallMovable)
-    );
-    let _ = writeln!(s, "allocstall_device 0");
-    let _ = writeln!(s, "pgskip_dma 0");
-    let _ = writeln!(s, "pgskip_dma32 0");
-    let _ = writeln!(s, "pgskip_normal 0");
-    let _ = writeln!(s, "pgskip_movable 0");
-    let _ = writeln!(s, "pgskip_device 0");
-    let _ = writeln!(s, "pgfree {}", fs.free);
-    let _ = writeln!(s, "pgactivate 0");
-    let _ = writeln!(s, "pgdeactivate 0");
-    let _ = writeln!(s, "pglazyfree 0");
-    let _ = writeln!(s, "pglazyfreed 0");
-    let (faults, major_faults) = narf_lib::kstat::faults();
-    let _ = writeln!(s, "pgfault {faults}");
-    let _ = writeln!(s, "pgmajfault {major_faults}");
-    let _ = writeln!(s, "pgrefill 0");
-    let _ = writeln!(s, "pgreuse 0");
-    // By whom, then by what the pages held. khugepaged reclaims nothing itself.
-    for (name, by) in [
-        (
-            "pgsteal",
-            [
-                VmEvent::PgstealKswapd,
-                VmEvent::PgstealDirect,
-                VmEvent::PgstealProactive,
-            ],
-        ),
-        (
-            "pgscan",
-            [
-                VmEvent::PgscanKswapd,
-                VmEvent::PgscanDirect,
-                VmEvent::PgscanProactive,
-            ],
-        ),
-    ] {
-        let [kswapd, direct, proactive] = by.map(event);
-        let _ = writeln!(s, "{name}_kswapd {kswapd}\n{name}_direct {direct}");
-        let _ = writeln!(s, "{name}_khugepaged 0\n{name}_proactive {proactive}");
-    }
-    for (name, which) in [
-        ("pgscan_direct_throttle", VmEvent::PgscanDirectThrottle),
-        ("pgscan_anon", VmEvent::PgscanAnon),
-        ("pgscan_file", VmEvent::PgscanFile),
-        ("pgsteal_anon", VmEvent::PgstealAnon),
-        ("pgsteal_file", VmEvent::PgstealFile),
-        ("zone_reclaim_success", VmEvent::ZoneReclaimSuccess),
-        ("zone_reclaim_failed", VmEvent::ZoneReclaimFailed),
-    ] {
-        let _ = writeln!(s, "{name} {}", event(which));
-    }
-    let _ = writeln!(s, "pginodesteal 0");
-    let _ = writeln!(s, "slabs_scanned {}", event(VmEvent::SlabsScanned));
-    let _ = writeln!(s, "kswapd_inodesteal 0");
-    let _ = writeln!(s, "kswapd_low_wmark_hit_quickly 0");
-    let _ = writeln!(s, "kswapd_high_wmark_hit_quickly 0");
-    let _ = writeln!(s, "pageoutrun {}", event(VmEvent::Pageoutrun));
-    let _ = writeln!(s, "pgrotated 0");
-    let _ = writeln!(s, "drop_pagecache {}", event(VmEvent::DropPagecache));
-    let _ = writeln!(s, "drop_slab {}", event(VmEvent::DropSlab));
-    let _ = writeln!(s, "oom_kill {}", event(VmEvent::OomKill));
-    let _ = writeln!(s, "thp_fault_alloc 0");
-    let _ = writeln!(s, "thp_fault_fallback 0");
-    let _ = writeln!(s, "thp_collapse_alloc 0");
-    let _ = writeln!(s, "thp_collapse_alloc_failed 0");
-    // NARF allocator-deadlock programme counters (not Linux fields):
-    // global allocations entered while a spinlock may have been held,
-    // and slab double-free confirmations cut short by the scan cap.
-    let _ = writeln!(
-        s,
-        "alloc_under_lock {}",
-        narf_memory::context::alloc_under_lock_count()
-    );
-    let _ = writeln!(
-        s,
-        "double_free_scan_truncations {}",
-        narf_memory::slab::double_free_scan_truncations()
-    );
-
-    s.into_bytes()
-}
-
-// ── /proc/zoneinfo ───────────────────────────────────────────────────
-//
-// Linux: mm/vmstat.c zoneinfo_show_print
-// NARF uses SRAT-derived NUMA topology. Its zones are DMA32 and Normal.
-
-/// The part of a node.
-fn zoneinfo_node_stats(s: &mut String, used: &NodeUse) {
-    let _ = writeln!(s, "\n  per-node stats");
-    for (name, value) in used.items() {
-        let _ = writeln!(s, "      {name:<12} {value}");
-    }
-}
-
-fn gen_zoneinfo() -> Vec<u8> {
-    use narf_memory::reclaim;
-
-    let mut s = String::new();
-    let max_nodes = if narf_memory::is_numa_aware() {
-        narf_memory::FRAME_MAX_NUMA_NODES
-    } else {
-        1
-    };
-    let blocks = narf_memory::memory_blocks();
-    // The first page above 4 GiB, where DMA32 ends.
-    let normal_start = (1u64 << 32) / narf_memory::PAGE_SIZE;
-
-    for node in 0..max_nodes {
-        if narf_memory::node_total(node) == 0 && node > 0 {
-            // Skip empty NUMA nodes (not yet online).
-            continue;
-        }
-        let nv = narf_memory::numa_node_stats(node);
-        let used = NodeUse::of(Some(node));
-        let mut first_populated = true;
-        for (zone, name) in [
-            (narf_memory::Zone::Dma32, "DMA32"),
-            (narf_memory::Zone::Normal, "Normal"),
-        ] {
-            let managed = narf_memory::frame::node_zone_total(node, zone);
-            let free = narf_memory::frame::node_zone_free(node, zone);
-            let _ = write!(s, "Node {node}, zone {name:>8}");
-            if managed != 0 && first_populated {
-                first_populated = false;
-                zoneinfo_node_stats(&mut s, &used);
-            } else {
-                let _ = writeln!(s);
-            }
-            let _ = writeln!(s, "  pages free     {free}");
-            let _ = writeln!(s, "        boost    0");
-            // The shares of the node, which wake its kswapd and refuse a page.
-            for (mark, pages) in [
-                ("min", reclaim::watermark_min_node_zone(node, zone)),
-                ("low", reclaim::watermark_low_node_zone(node, zone)),
-                ("high", reclaim::watermark_high_node_zone(node, zone)),
-            ] {
-                let _ = writeln!(s, "        {mark:<8} {pages}");
-            }
-            let first_page = blocks
-                .iter()
-                .filter(|block| block.node == node)
-                .map(|block| (block.start / narf_memory::PAGE_SIZE).max(1))
-                .find(|page| (*page >= normal_start) == (zone == narf_memory::Zone::Normal));
-            for size in ["spanned", "present", "managed"] {
-                let _ = writeln!(s, "        {size:<8} {managed}");
-            }
-            let _ = writeln!(s, "        cma      0");
-            // What a request for Normal leaves of DMA32.
-            let kept = if zone == narf_memory::Zone::Dma32 {
-                reclaim::lowmem_reserve_pages()
-            } else {
-                0
-            };
-            let _ = writeln!(s, "        protection: (0, {kept})");
-            if managed == 0 {
-                continue;
-            }
-            for (name, value) in [
-                ("nr_free_pages", free as u64),
-                ("numa_hit", nv.numa_hit),
-                ("numa_miss", nv.numa_miss),
-                ("numa_foreign", nv.numa_foreign),
-                ("numa_interleave", nv.interleave_hit),
-                ("numa_local", nv.local_node),
-                ("numa_other", nv.other_node),
-            ] {
-                let _ = writeln!(s, "      {name:<12} {value}");
-            }
-            let _ = write!(s, "  pagesets");
-            for cpu in 0..cpu_count().max(1) {
-                let _ = write!(
-                    s,
-                    "\n    cpu: {cpu}\n              count: 0\n              high:  0\n              \
-                     batch: 1\n  vm stats threshold: 0"
-                );
-            }
-            let _ = writeln!(s, "\n  node_unreclaimable:  0");
-            let _ = writeln!(s, "  start_pfn:           {}", first_page.unwrap_or(0));
-        }
-    }
-    s.into_bytes()
-}
-
 // ── /proc/buddyinfo ──────────────────────────────────────────────────
 //
 // Linux: mm/vmstat.c frag_show_print
@@ -1512,6 +1267,9 @@ fn gen_crypto() -> Vec<u8> {
 // ── Tests (≥12 smokes) ───────────────────────────────────────────────
 
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_memory::vmstat::VmEvent;
+
+use crate::node_stat::NodeUse;
 
 fn read_registered(path: &[&str]) -> Option<Vec<u8>> {
     use super::{lookup_registry, ProcNodeSnapshot};

@@ -204,6 +204,36 @@ kernel_test_in!(
     smoke_page_cache_clock_second_chance
 );
 
+/// A page of a file that is used again after others is active, and counts as that until
+/// it is dropped. Hits in a row are one use.
+fn smoke_page_cache_page_used_twice_is_active() -> TestResult {
+    use narf_memory::vmstat::{node_pages, NodeItem};
+
+    reset_globals();
+    let active = || node_pages(None, NodeItem::ActiveFile);
+    let before = active();
+    let cache = PageCache::with_capacity(8);
+    for page in 0..3 {
+        cache.__insert_folio_for_test(key(page), clean_folio(page as u8));
+    }
+    let hit = |page: u64| cache.lookup_folio(key(page)).is_some();
+    if !(hit(0) && hit(0) && hit(0) && hit(1)) || active() != before {
+        return TestResult::Fail("a page that was read once is active");
+    }
+    if !(hit(0) && hit(2) && hit(1)) || active() != before + 2 {
+        return TestResult::Fail("a page that was used twice is not active");
+    }
+    drop(cache);
+    if active() != before {
+        return TestResult::Fail("a page that is gone counts as active");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/page_cache",
+    smoke_page_cache_page_used_twice_is_active
+);
+
 /// Dirty pages still owe a writeback and must never be evicted, even
 /// under sustained clean-page pressure.
 fn smoke_page_cache_never_evicts_dirty() -> TestResult {

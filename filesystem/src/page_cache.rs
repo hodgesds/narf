@@ -118,7 +118,8 @@ use crate::tcb_map::{TcbMap, TcbSet};
 use narf_scheduler::workqueue::{self, WorkFn, WorkRef, WorkStruct};
 
 use crate::writeback::{
-    self, BackingDevInfo, NodeStat, WbInode, WbSyncMode, WritebackControl, I_DIRTY_PAGES,
+    self, BackingDevInfo, FolioPlace, NodeStat, WbInode, WbSyncMode, WritebackControl,
+    I_DIRTY_PAGES,
 };
 use crate::FsError;
 use narf_memory::memcg::FileReclaimed;
@@ -531,6 +532,15 @@ impl CacheFolio {
         self.node as usize
     }
 
+    /// Where its pages count.
+    fn place(&self) -> FolioPlace {
+        FolioPlace {
+            node: self.node(),
+            first: self.frame.start_address(),
+            pages: self.page_count(),
+        }
+    }
+
     pub const fn order(&self) -> u8 {
         self.order
     }
@@ -843,6 +853,9 @@ struct Inner {
     towrite: TcbSet<PageKey>,
     /// `PAGECACHE_TAG_WRITEBACK`: the folios under writeback.
     writeback: TcbSet<PageKey>,
+    /// The folio of the last hit. The next ones on it are the same use of it, as when a
+    /// file is read in small pieces (`filemap_read` marks a folio once then).
+    last_hit: Option<PageKey>,
 }
 
 /// Why a resident folio left the index, for [`Inner::untag`].
@@ -852,6 +865,14 @@ struct Untagged {
 }
 
 impl Inner {
+    /// The folio at `base` was found for a user of it (`folio_mark_accessed`).
+    fn mark_accessed(&mut self, base: PageKey, folio: &CacheFolio) {
+        if self.last_hit != Some(base) {
+            self.last_hit = Some(base);
+            narf_memory::active::mark_accessed(folio.frame.start_address(), folio.page_count());
+        }
+    }
+
     /// `removed` folios just left the index, and their entries are still in the
     /// rings. Drop stale entries once there are more of them than live ones, with
     /// about as much work as the removal took, so that the rings do not outgrow
@@ -1299,6 +1320,7 @@ impl PageCache {
                 dirty: TcbSet::new(),
                 towrite: TcbSet::new(),
                 writeback: TcbSet::new(),
+                last_hit: None,
             }),
             max_pages,
             next_ticket: AtomicU64::new(1),
@@ -1345,10 +1367,12 @@ impl PageCache {
                 .expect("containing key is indexed");
             return match &slot.state {
                 SlotState::Resident { folio, .. } => {
+                    let folio = folio.clone();
                     slot.referenced = true;
+                    inner.mark_accessed(base, &folio);
                     Probe::Hit(FolioRef {
                         base,
-                        data: folio.clone(),
+                        data: folio,
                         page_index: (want.page_off - base.page_off) as usize,
                     })
                 }
@@ -1389,10 +1413,12 @@ impl PageCache {
         // search plus head lookup.
         if let Some(slot) = g.folios.get_mut(&key) {
             if let SlotState::Resident { folio, .. } = &slot.state {
+                let folio = folio.clone();
                 slot.referenced = true;
+                g.mark_accessed(key, &folio);
                 return Some(FolioRef {
                     base: key,
-                    data: folio.clone(),
+                    data: folio,
                     page_index: 0,
                 });
             }
@@ -1403,10 +1429,12 @@ impl PageCache {
         let SlotState::Resident { folio, .. } = &slot.state else {
             return None;
         };
+        let folio = folio.clone();
         slot.referenced = true;
+        g.mark_accessed(base, &folio);
         Some(FolioRef {
             base,
-            data: folio.clone(),
+            data: folio,
             page_index: usize::try_from(key.page_off - base.page_off).ok()?,
         })
     }
@@ -1680,7 +1708,7 @@ impl PageCache {
                     }
                 }
                 writeback::node_stat_mod(node, NodeStat::FilePages, page_count as i64);
-                replaced = Some((old_pages, untagged));
+                replaced = Some(untagged);
             }
             None => {
                 let queued = self.next_ticket.fetch_add(1, Ordering::Relaxed);
@@ -1698,9 +1726,9 @@ impl PageCache {
             }
         }
         drop(g);
-        if let Some((old_pages, (old_folio, untagged))) = replaced {
+        if let Some((old_folio, untagged)) = replaced {
             if let (true, Some(bdi), Some(old)) = (untagged.was_dirty, self.bdi.get(), &old_folio) {
-                writeback::account_cleaned(bdi, old.node(), old_pages);
+                writeback::account_cleaned(bdi, old.place());
             }
             for waker in untagged.waiters {
                 waker.wake();
@@ -1867,16 +1895,15 @@ impl PageCache {
                 Some(slot) if !Self::evictable(slot, max_pages) => {
                     ring.push_back((k, queued)); // not currently evictable — keep
                 }
-                Some(slot) if slot.referenced => {
-                    // Second chance: clear the bit, requeue, remember it
-                    // as a clean fallback if the window yields no cold page.
-                    slot.referenced = false;
+                Some(slot) => {
+                    if !Self::stays(slot) {
+                        victim = Some(k); // cold + clean → evict
+                        break;
+                    }
+                    // Second chance: requeue, remember it as a clean fallback
+                    // if the window yields no cold page.
                     fallback_clean.get_or_insert((k, queued));
                     ring.push_back((k, queued));
-                }
-                Some(_) => {
-                    victim = Some(k); // cold + clean → evict
-                    break;
                 }
             }
         }
@@ -1891,6 +1918,15 @@ impl PageCache {
             }
         }
         victim.map_or((0, None), |key| Self::evict(inner, key, tally))
+    }
+
+    /// Whether the folio of `slot` has another chance: it was used since the last sweep,
+    /// which clears the bit, or it is active.
+    fn stays(slot: &mut Slot) -> bool {
+        let active = slot.folio().is_some_and(|folio| {
+            narf_memory::active::passes_over(folio.frame.start_address(), folio.page_count())
+        });
+        core::mem::take(&mut slot.referenced) || active
     }
 
     /// The clean folio at `key`, which no ring holds any more, leaves the index
@@ -1918,28 +1954,28 @@ impl PageCache {
     /// folio that was dirty already), or `None` when no resident folio
     /// covers `key` — or, with `same`, when the folio there is another one.
     fn set_dirty(&self, key: PageKey, same: Option<&Weak<CacheFolio>>) -> Option<usize> {
-        let (newly, node) = {
+        let (newly, place) = {
             let mut g = self.inner.lock();
             let base = Self::containing_key(&g, key)?;
-            let (pages, node) = match g.folios.get_mut(&base).map(|slot| &mut slot.state) {
+            let (newly, place) = match g.folios.get_mut(&base).map(|slot| &mut slot.state) {
                 Some(SlotState::Resident { folio, dirty, .. }) => {
                     if same.is_some_and(|same| !core::ptr::eq(same.as_ptr(), Arc::as_ptr(folio))) {
                         return None;
                     }
                     let pages = if *dirty { 0 } else { folio.page_count() };
                     *dirty = true;
-                    (pages, folio.node())
+                    (pages, folio.place())
                 }
                 _ => return None,
             };
-            if pages != 0 {
+            if newly != 0 {
                 g.dirty.insert(base);
             }
-            (pages, node)
+            (newly, place)
         };
         if newly != 0 {
             if let Some(bdi) = self.bdi.get() {
-                writeback::account_dirtied(bdi, node, newly);
+                writeback::account_dirtied(bdi, place);
             }
             narf_block::stats::account_write((newly * PAGE_SIZE) as u64);
         }
@@ -2044,11 +2080,7 @@ impl PageCache {
         }
         if let Some(bdi) = self.bdi.get() {
             for (_, folio) in &out {
-                writeback::account_clear_dirty_for_io(
-                    bdi,
-                    folio.data.node(),
-                    folio.data.page_count(),
-                );
+                writeback::account_clear_dirty_for_io(bdi, folio.data.place());
             }
         }
         out
@@ -2211,9 +2243,8 @@ impl PageCache {
             }
         };
         if let (WritebackGet::Got { folio, .. }, Some(bdi)) = (&got, self.bdi.get()) {
-            let (node, pages) = (folio.node(), folio.page_count());
-            writeback::account_clear_dirty_for_io(bdi, node, pages);
-            writeback::account_start_writeback(bdi, node, pages);
+            writeback::account_clear_dirty_for_io(bdi, folio.place());
+            writeback::account_start_writeback(bdi, folio.place());
         }
         got
     }
@@ -2225,7 +2256,6 @@ impl PageCache {
     /// truncated away meanwhile has left its tags and waiters behind
     /// already and only the accounting remains.
     fn writeback_end(&self, key: PageKey, folio: &Arc<CacheFolio>, redirty: bool) {
-        let pages = folio.page_count();
         let mut redirtied = false;
         let waiters = {
             let mut g = self.inner.lock();
@@ -2259,10 +2289,10 @@ impl PageCache {
         if let Some(bdi) = self.bdi.get() {
             if redirtied {
                 // Dirty again, but not newly dirtied by anybody.
-                writeback::account_dirtied(bdi, folio.node(), pages);
-                writeback::account_redirtied(bdi, folio.node(), pages);
+                writeback::account_dirtied(bdi, folio.place());
+                writeback::account_redirtied(bdi, folio.place());
             }
-            writeback::account_end_writeback(bdi, folio.node(), pages);
+            writeback::account_end_writeback(bdi, folio.place());
         }
         for waker in waiters {
             waker.wake();
@@ -2532,7 +2562,7 @@ impl PageCache {
                     if untagged.was_dirty {
                         // `folio_account_cleaned`.
                         if let Some(bdi) = self.bdi.get() {
-                            writeback::account_cleaned(bdi, folio.node(), pages);
+                            writeback::account_cleaned(bdi, folio.place());
                         }
                         cancelled_pages += pages;
                     }
@@ -2627,9 +2657,9 @@ impl PageCache {
             for (key, slot) in core::mem::take(&mut g.folios) {
                 let (folio, untagged) = g.untag(key, slot.state);
                 if let Some(folio) = folio {
-                    let pages = Self::account_removed(&mut g, &folio);
+                    Self::account_removed(&mut g, &folio);
                     if let (true, Some(bdi)) = (untagged.was_dirty, self.bdi.get()) {
-                        writeback::account_cleaned(bdi, folio.node(), pages);
+                        writeback::account_cleaned(bdi, folio.place());
                     }
                     removed.push(folio);
                 }
@@ -2756,9 +2786,7 @@ impl PageCache {
                         tally.scanned(folio.frame.start_address(), folio.page_count());
                     }
                     let takes = within && Self::evictable(slot, nr - freed);
-                    if takes && slot.referenced && priority != 0 {
-                        slot.referenced = false;
-                    } else if takes {
+                    if takes && (priority == 0 || !Self::stays(slot)) {
                         let (pages, slot) = Self::evict(g, key, tally);
                         evicted = slot;
                         freed += pages;

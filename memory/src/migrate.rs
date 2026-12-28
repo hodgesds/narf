@@ -94,7 +94,17 @@ pub fn migrate_frame(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
     match crate::rmap::owner_count(src) {
         0 => Err(MigrateError::NotMapped),
         1 => migrate_frame_single(src),
-        _ => migrate_frame_multi(src),
+        _ => migrate_frame_multi(src).inspect_err(|error| count_failed(*error)),
+    }
+}
+
+/// Count a page that was to move and did not (`PGMIGRATE_FAIL`). One that moves counts
+/// where its new frame takes over what is known of it
+/// ([`crate::frame::transfer_frame_memcg`]).
+#[cfg(target_arch = "x86_64")]
+fn count_failed(error: MigrateError) {
+    if !matches!(error, MigrateError::NotMapped | MigrateError::MultiOwner) {
+        crate::vmstat::count_event(crate::vmstat::VmEvent::PgmigrateFail, 1);
     }
 }
 
@@ -117,12 +127,13 @@ fn migrate_frame_single(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
     // SAFETY: `aspace` is a live, Arc-pinned root; `relocate_frame_at`
     // re-validates the page under the region lock and only moves it if it
     // still maps `src`.
-    match unsafe { aspace.relocate_frame_at(owner.va, src) } {
+    let moved = match unsafe { aspace.relocate_frame_at(owner.va, src) } {
         Ok(new) => Ok(new),
         Err(crate::address_space::AddressSpaceError::Unmapped) => Err(MigrateError::Raced),
         Err(crate::address_space::AddressSpaceError::Pinned) => Err(MigrateError::Pinned),
         Err(_) => Err(MigrateError::Failed),
-    }
+    };
+    moved.inspect_err(|error| count_failed(*error))
 }
 
 /// Migrate a COW-shared frame (`> 1` rmap owner) to a fresh shared frame.
@@ -530,23 +541,26 @@ fn compaction_suitable_for(free: u64, min: u64, low: u64, order: usize) -> bool 
 /// allocation-free: it runs on the failure path of an allocation.
 #[cfg(target_arch = "x86_64")]
 pub fn direct_compact(node: usize, order: usize) -> usize {
+    try_direct_compact(node, order).unwrap_or(0)
+}
+
+/// [`direct_compact`]; `None` when it was skipped (`COMPACT_SKIPPED`).
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn try_direct_compact(node: usize, order: usize) -> Option<usize> {
     use core::sync::atomic::Ordering;
     if order == 0 || !crate::context::irqs_enabled() {
-        return 0;
+        return None;
     }
     // NoFs/NoIo/Atomic/memalloc allocations never compact: migration takes
     // region/pt locks and allocates destinations, which deadlocks against
     // a filesystem/writeback lock holder and recurses for reclaim itself.
-    if !crate::context::alloc_flags().may_reclaim() {
-        return 0;
-    }
-    if !compaction_suitable(node, order) {
-        return 0;
+    if !crate::context::alloc_flags().may_reclaim() || !compaction_suitable(node, order) {
+        return None;
     }
     DIRECT_COMPACT_EVENTS.fetch_add(1, Ordering::Relaxed);
     let migrated = compact_scan_node(node, order, DIRECT_COMPACT_MAX_BLOCKS);
     DIRECT_COMPACT_PAGES.fetch_add(migrated as u64, Ordering::Relaxed);
-    migrated
+    Some(migrated)
 }
 
 /// Migrate the single-owner private frame `src` into the caller-reserved `dst`
@@ -566,12 +580,13 @@ pub fn migrate_frame_to(src: PhysAddr, dst: PhysAddr) -> Result<(), MigrateError
     let aspace = resolve_address_space(owner.root).ok_or(MigrateError::NoAddressSpace)?;
     // SAFETY: `aspace` is a live, Arc-pinned root; `relocate_frame_to` re-validates
     // the page under the region lock and only moves it if it still maps `src`.
-    match unsafe { aspace.relocate_frame_to(owner.va, src, dst) } {
+    let moved = match unsafe { aspace.relocate_frame_to(owner.va, src, dst) } {
         Ok(()) => Ok(()),
         Err(crate::address_space::AddressSpaceError::Unmapped) => Err(MigrateError::Raced),
         Err(crate::address_space::AddressSpaceError::Pinned) => Err(MigrateError::Pinned),
         Err(_) => Err(MigrateError::Failed),
-    }
+    };
+    moved.inspect_err(|error| count_failed(*error))
 }
 
 /// Number of NUMA nodes the compaction cursors are sized for.

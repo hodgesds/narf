@@ -681,7 +681,7 @@ pub fn slab::node_of(block: *const u8) -> usize;
 pub fn slab::is_on_node(ctx: &ReclaimCtx, block: *const u8) -> bool;
 pub fn slab::share_of_node(ctx: &ReclaimCtx, pages: usize) -> usize;
 /// What the pages of each node are used for (`pgdat->vm_stat`), in pages. A page
-/// counts on the node it lies on, from when it is taken for the use until it goes
+/// counts on the node and in the zone it lies in, from when it is taken for the use until it goes
 /// back to the frame allocator, whoever frees it. The frame of a program remembers
 /// what it holds beside its memory cgroup. Kernel stacks count while a task has them,
 /// the heap without its scattered blocks.
@@ -690,8 +690,21 @@ pub enum vmstat::NodeItem {
     /// Pages of `Shmem` that programs have mapped: from the first owner that `rmap`
     /// knows of the frame to the last, without those of graphics buffers.
     ShmemMapped,
+    /// Pages of files that are dirty or being written, pages in a balloon, and pages of
+    /// the vmalloc area.
+    WritePending, Balloon, Vmalloc,
 }
 pub fn vmstat::node_pages(node: Option<usize>, item: NodeItem) -> u64;
+pub fn vmstat::zone_pages(node: Option<usize>, zone: Option<Zone>, item: NodeItem) -> u64;
+pub fn vmstat::count_write_pending(phys: PhysAddr, pages: i64);
+pub fn vmstat::count_balloon(phys: PhysAddr, pages: i64);
+/// For `/proc/zoneinfo`: the NUMA events of a zone, a CPU's cache of its free frames, and
+/// where it lies; and the pages that hold what is known of each frame.
+pub fn frame::numa_zone_stats(node: usize, zone: Zone) -> NumaNodeStats;
+pub fn frame::page_set(cpu: usize, node: usize, zone: Zone) -> PageSet;
+pub fn frame::zone_span(node: usize, zone: Zone) -> ZoneSpan;
+pub fn frame::memmap_pages() -> (u64, u64);
+pub fn vmalloc::total_bytes() -> u64;
 /// What the frame of a program holds; `None` for one of the kernel.
 pub fn vmstat::kind_of(phys: PhysAddr) -> Option<PageKind>;
 /// The part of `Slab` that the caches in the heap could give back.
@@ -703,9 +716,13 @@ pub fn frame::count_as_shmem(frame: PhysFrame, order: u8);
 /// What reclaim did since boot (`enum vm_event_item`): stalls of allocations, pages
 /// looked at (`pgscan`) and taken (`pgsteal`) by kswapd, by tasks that need memory
 /// and by request, and of files and anonymous ones; what caches of the kernel were
-/// told to look at, runs of kswapd, writes to `vm.drop_caches`, and OOM kills.
+/// told to look at, runs of kswapd, writes to `vm.drop_caches`, and OOM kills; what the
+/// allocator gave out and got back, pages that moved, compaction, swap transfers and the
+/// balloon. Those of scans count by node.
 pub enum vmstat::VmEvent { .. }
 pub fn vmstat::count_event(event: VmEvent, n: u64);
+pub fn vmstat::count_node_event(node: usize, event: VmEvent, n: u64);
+pub fn vmstat::node_events(node: usize, event: VmEvent) -> u64;
 pub fn vmstat::events(event: VmEvent) -> u64;
 /// Counts the pages of one pass, for `/proc/vmstat` and, through
 /// `MemcgOps::count_reclaim`, for `memory.stat` of the cgroups they are charged to.
@@ -751,11 +768,37 @@ pub fn wake_flushers();
 pub fn set_kswapd_wake_hook(hook: fn(node: usize));
 pub fn wake_kswapd(node: usize);
 pub fn drain_pending_kswapd_wakes();
-/// `vm.zone_reclaim_mode`: before an allocation leaves a node that is below its
-/// low mark, take clean cache there, if the node has more file cache than
-/// `vm.min_unmapped_ratio` or more cache in the heap than `vm.min_slab_ratio` (5)
-/// leaves it, and is that of the CPU or has none. For callers that hold no lock.
-pub fn node_reclaim(node: usize, zone: Zone) -> usize;
+/// `vm.zone_reclaim_mode` (`get_page_from_freelist`, `node_reclaim`). An allocation of
+/// frames or blocks goes through the nodes that it may use, by its policy and cpuset,
+/// the nearest first, and takes the first above its low mark. With the mode set it makes
+/// room on each one that is not before it goes on, 32 pages or the block, if the node is
+/// that of the CPU or has none, is at most `node_reclaim_distance` (30, 32 on Zen) from
+/// the first one, and has more pages of files than `vm.min_unmapped_ratio` (1), clean
+/// and, without the value 4, neither mapped nor shared memory, or more reclaimable slab
+/// than `vm.min_slab_ratio` (5) leaves it. The value 1 takes clean pages that nobody has
+/// mapped and the kernel's caches; 4 unmaps mapped ones too, and 4 with 2 swaps out.
+/// Dirty pages of files are left to the flusher, which is woken. Not for callers that
+/// hold a spinlock or may not reclaim, nor for the heap.
+pub fn zone_reclaim_mode() -> u32;
+pub fn set_node_reclaim_distance(distance: u32);
+/// The unmapping and swapping part of it, by the task itself, before a page fault from
+/// user mode allocates: the allocation holds locks. No lock held, interrupts on.
+pub fn node_reclaim_unmaps() -> bool;
+pub fn make_room_for_fault(space: u64, va: u64);
+/// What it asks of the caches: the mapped and the dirty pages of a node in those of the
+/// filesystems, and to unmap clean pages of files for a pass.
+pub fn set_node_files_hook(hook: fn(usize) -> NodeFiles);
+pub fn set_unmap_files_hook(hook: fn(&ReclaimCtx) -> usize);
+/// Active pages (`folio_mark_accessed`, `folio_check_references`, `shrink_active_list`).
+/// There are no lists: two bits in the word of a frame say that it was used once, and
+/// that it was used again and so is active. Reclaim passes over an active page, and makes
+/// it inactive if the inactive ones of its kind are few on the node.
+pub fn active::mark_accessed(phys: PhysAddr, pages: usize);
+pub fn active::passes_over(phys: PhysAddr, pages: usize) -> bool;
+pub fn active::is_active(phys: PhysAddr) -> bool;
+/// `nr_mapped`, `nr_dirty` and `nr_writeback` of pages that only mappings of a file
+/// brought in.
+pub fn vmstat::count_file_page_use(phys: PhysAddr, from: FilePageUse, to: FilePageUse);
 /// Reclaim by a task whose allocation of user memory was refused with `ticket`
 /// (`try_to_free_pages`, `try_charge_memcg`): 32 pages from the nodes that the
 /// allocation can use, or from the memory cgroup that is full. Returns the pages
@@ -766,6 +809,11 @@ pub fn node_reclaim(node: usize, zone: Zone) -> usize;
 /// caches alone.
 pub struct direct_reclaim::Caller { pub may_swap: bool, pub kernel_thread: bool }
 pub fn direct_reclaim::direct_reclaim(ticket: ReclaimTicket, caller: Caller) -> usize;
+/// Memory of the kernel whose amount a program decides (`AllocContext::KernelAboveMin`),
+/// once refused, takes 32 clean pages of files that nobody has mapped back in place and
+/// asks again, where the caller may sleep, by this hook, and holds no spinlock. The heap
+/// and what may use the reserve never reclaim in place.
+pub fn direct_reclaim::set_may_sleep_hook(hook: fn() -> bool);
 /// One pass over a node because a program asked for it (`user_proactive_reclaim`), by
 /// its own swappiness if it gave one. `None`: another task reclaims there.
 pub fn direct_reclaim::reclaim_proactively(

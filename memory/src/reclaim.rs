@@ -1643,204 +1643,15 @@ narf_kernel_test::kernel_test_in!(
     smoke_overcommit_boot_default_matches_linux
 );
 
-// ── Reclaim of the local node before another is used (vm.zone_reclaim_mode) ──
-
-/// `RECLAIM_ZONE`: reclaim there at all.
-const RECLAIM_ZONE: u32 = 1 << 0;
-/// `RECLAIM_WRITE`: write dirty pages out.
-const RECLAIM_WRITE: u32 = 1 << 1;
-/// `RECLAIM_UNMAP`: unmap pages and swap them out.
-const RECLAIM_UNMAP: u32 = 1 << 2;
-
-static ZONE_RECLAIM_MODE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-
-/// `vm.zone_reclaim_mode`; 0 is off, as at boot.
-#[inline]
-pub fn zone_reclaim_mode() -> u32 {
-    ZONE_RECLAIM_MODE.load(Ordering::Relaxed)
-}
-
-/// Set `vm.zone_reclaim_mode`. Linux takes any number and looks at the three bits
-/// it knows.
-pub fn set_zone_reclaim_mode(mode: u32) {
-    ZONE_RECLAIM_MODE.store(mode, Ordering::Relaxed);
-}
-
-/// `vm.min_unmapped_ratio`: how many hundredths of a node its unmapped cache must
-/// exceed before `zone_reclaim_mode` reclaims there.
-static MIN_UNMAPPED_RATIO: AtomicU64 = AtomicU64::new(1);
-
-/// The live `vm.min_unmapped_ratio`.
-pub fn min_unmapped_ratio() -> u64 {
-    MIN_UNMAPPED_RATIO.load(Ordering::Relaxed)
-}
-
-/// Set `vm.min_unmapped_ratio`, at most 100.
-pub fn set_min_unmapped_ratio(percent: u64) {
-    MIN_UNMAPPED_RATIO.store(percent.min(100), Ordering::Relaxed);
-}
-
-/// `vm.min_slab_ratio`: the same for what the heap could give back there.
-static MIN_SLAB_RATIO: AtomicU64 = AtomicU64::new(5);
-
-/// The live `vm.min_slab_ratio`.
-pub fn min_slab_ratio() -> u64 {
-    MIN_SLAB_RATIO.load(Ordering::Relaxed)
-}
-
-/// Set `vm.min_slab_ratio`, at most 100.
-pub fn set_min_slab_ratio(percent: u64) {
-    MIN_SLAB_RATIO.store(percent.min(100), Ordering::Relaxed);
-}
-
-/// The nodes that [`node_reclaim`] works on (`PGDAT_RECLAIM_LOCKED`), as a mask.
-static NODES_IN_RECLAIM: AtomicU64 = AtomicU64::new(0);
-
-/// Whether `node`, which `ctx` is for, has more cache of some kind than
-/// [`node_reclaim`] leaves there (`NODE_RECLAIM_FULL` if not).
-fn node_has_cache_to_spare(ctx: &ReclaimCtx, node: usize) -> bool {
-    let hundredth = crate::frame::node_total(node) as u64 / 100;
-    let has_over = |holds, ratio: u64| shrinkable_pages_of(ctx, holds) as u64 > hundredth * ratio;
-    has_over(Holds::File, min_unmapped_ratio()) || has_over(Holds::Heap, min_slab_ratio())
-}
-
-/// `__node_reclaim`: have `reclaim` make the pass of `ctx` over `node`, if that has more
-/// cache than is left there. Returns the pages freed; `None` when another task makes
-/// such a pass there now.
-pub(crate) fn reclaim_alone(
-    ctx: &ReclaimCtx,
-    node: usize,
-    reclaim: impl FnOnce() -> usize,
-) -> Option<usize> {
-    let bit = 1u64 << node;
-    if NODES_IN_RECLAIM.fetch_or(bit, Ordering::AcqRel) & bit != 0 {
-        return None;
-    }
-    let freed = if node_has_cache_to_spare(ctx, node) {
-        // `memalloc_noreclaim_save`: what this allocates does not reclaim.
-        let _scope = crate::context::MemallocScope::reclaim();
-        reclaim()
-    } else {
-        0
-    };
-    NODES_IN_RECLAIM.fetch_and(!bit, Ordering::AcqRel);
-    Some(freed)
-}
-
-/// `node_reclaim`: with `vm.zone_reclaim_mode` set, make room on `node`, which
-/// `zone` ran low on, before the allocation goes to another node, if it has more
-/// cache than `vm.min_unmapped_ratio` or `vm.min_slab_ratio` leaves there. For a caller
-/// that holds no lock; does nothing for others. Takes clean cache at once, and leaves
-/// what it must write or unmap to the flusher and to kswapd. Returns the pages freed.
-#[cold]
-#[inline(never)]
-pub fn node_reclaim(node: usize, zone: Zone) -> usize {
-    /// `SWAP_CLUSTER_MAX`.
-    const PAGES: usize = 32;
-    let mode = zone_reclaim_mode() & (RECLAIM_ZONE | RECLAIM_WRITE | RECLAIM_UNMAP);
-    // Nothing to do but for the node of a task that may wait (`NODE_RECLAIM_NOSCAN`).
-    if mode == 0
-        || node >= crate::frame::MAX_NUMA_NODES
-        // The CPUs of another node make room there themselves.
-        || (node != crate::frame::local_node() && crate::frame::node_has_cpus(node))
-        || !under_low_watermark_node_zone(node, zone)
-        || narf_lib::context::in_irq()
-        || crate::context::may_hold_spinlock()
-        || !crate::context::alloc_flags().may_reclaim()
-    {
-        return 0;
-    }
-    let ctx = ReclaimCtx {
-        flags: ReclaimFlags::DIRECT.union(ReclaimFlags::NO_SWAP),
-        ..ReclaimCtx::for_node(node, PAGES)
-    };
-    let reclaimed = reclaim_alone(&ctx, node, || {
-        let freed = shrink_all_ctx(&ctx);
-        count_event(
-            if freed != 0 {
-                VmEvent::ZoneReclaimSuccess
-            } else {
-                VmEvent::ZoneReclaimFailed
-            },
-            1,
-        );
-        freed
-    });
-    let Some(freed) = reclaimed else {
-        return 0;
-    };
-    if freed < PAGES {
-        if mode & RECLAIM_WRITE != 0 {
-            wake_flushers();
-        }
-        if mode & RECLAIM_UNMAP != 0 {
-            request_reclaim(node, PAGES);
-        }
-    }
-    freed
-}
-
-/// `vm.min_slab_ratio` and `vm.min_unmapped_ratio` each decide for their own kind of
-/// cache whether a node is reclaimed from before another is used.
-fn smoke_reclaim_node_ratios() -> narf_kernel_test::TestResult {
-    use narf_kernel_test::TestResult;
-
-    fn cached(_ctx: &ReclaimCtx) -> usize {
-        // Two hundredths of the node, whatever its size.
-        crate::frame::node_total(crate::frame::local_node()) / 100 * 2
-    }
-    fn free_all(_ctx: &ReclaimCtx, pages: usize) -> usize {
-        pages
-    }
-    let node = crate::frame::local_node();
-    let ctx = ReclaimCtx::for_node(node, 32);
-    let (unmapped, slab) = (min_unmapped_ratio(), min_slab_ratio());
-    let mut wrong = None;
-    if slab != 5 {
-        wrong = Some("vm.min_slab_ratio is not 5 at boot");
-    }
-    for (holds, name) in [(Holds::File, "ratio-file"), (Holds::Heap, "ratio-heap")] {
-        let before = shrinkable_pages_of(&ctx, holds) as u64;
-        let of_other = |holds| match holds {
-            Holds::File => Holds::Heap,
-            _ => Holds::File,
-        };
-        let other = shrinkable_pages_of(&ctx, of_other(holds)) as u64;
-        if !__register_shrinker_first_for_test(Shrinker {
-            name,
-            holds,
-            count: cached,
-            scan: free_all,
-        }) {
-            wrong = Some("test shrinker registry was full");
-            break;
-        }
-        let grown = shrinkable_pages_of(&ctx, holds) as u64;
-        let others = shrinkable_pages_of(&ctx, of_other(holds)) as u64;
-        // One hundredth for this kind, and all of the node for the other.
-        let (file, heap) = match holds {
-            Holds::File => (1, 100),
-            _ => (100, 1),
-        };
-        set_min_unmapped_ratio(file);
-        set_min_slab_ratio(heap);
-        let over = node_has_cache_to_spare(&ctx, node);
-        set_min_unmapped_ratio(100);
-        set_min_slab_ratio(100);
-        let none = node_has_cache_to_spare(&ctx, node);
-        __unregister_shrinker_for_test(name);
-        let least = cached(&ctx) as u64;
-        if grown < before / 2 + least || others > other + least / 2 {
-            wrong = Some("a cache counts as another kind");
-        } else if !over || none {
-            wrong = Some("the ratio of a kind of cache does not decide");
-        }
-    }
-    set_min_unmapped_ratio(unmapped);
-    set_min_slab_ratio(slab);
-    wrong.map_or(TestResult::Pass, TestResult::Fail)
-}
-narf_kernel_test::kernel_test_in!("memory/reclaim", smoke_reclaim_node_ratios);
+mod node;
+pub(crate) use node::{
+    has_room, is_above_low, make_room_near, node_reclaim_enabled, reclaim_alone, Reach,
+};
+pub use node::{
+    make_room_for_fault, min_slab_ratio, min_unmapped_ratio, node_reclaim_unmaps,
+    set_min_slab_ratio, set_min_unmapped_ratio, set_node_files_hook, set_node_reclaim_distance,
+    set_unmap_files_hook, set_zone_reclaim_mode, zone_reclaim_mode, NodeFiles,
+};
 
 /// Nodes whose kswapd wake is pending: bit `node` set means a wake was
 /// requested but the hook has not run for it yet. `wake_kswapd` only sets
@@ -2208,7 +2019,7 @@ impl ReclaimFlags {
     /// Background pass from a per-node kswapd.
     pub const KSWAPD: ReclaimFlags = ReclaimFlags(1 << 1);
     /// Reclaim by the task that needs the memory: [`crate::direct_reclaim`],
-    /// [`node_reclaim`], and what lowers the limit of a memory cgroup. GlobalAlloc
+    /// `node_reclaim`, and what lowers the limit of a memory cgroup. GlobalAlloc
     /// only publishes a request and never reclaims inline (see
     /// `GLOBAL_ALLOC_RUNS_SHRINKERS`).
     pub const DIRECT: ReclaimFlags = ReclaimFlags(1 << 2);
@@ -2222,6 +2033,9 @@ impl ReclaimFlags {
     pub const LAST_TRY: ReclaimFlags = ReclaimFlags(1 << 5);
     /// A program asked for it, nobody is short of memory (`memory.reclaim`).
     pub const PROACTIVE: ReclaimFlags = ReclaimFlags(1 << 6);
+    /// Pages that a program has mapped stay, and nobody is asked to unmap them
+    /// (`may_unmap` of a `scan_control`).
+    pub const NO_UNMAP: ReclaimFlags = ReclaimFlags(1 << 7);
 
     /// Empty flag set.
     #[inline]
@@ -2376,14 +2190,11 @@ impl AnonScan {
         })
     }
 
-    /// Whether to take a page whose accessed bit was as given; `None` is a page
-    /// without a leaf.
+    /// Whether to take the page at `phys`, whose accessed bit was as given; `None` is a
+    /// page without a leaf. One that is active stays for this time ([`crate::active`]).
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-    pub(crate) fn takes(&self, accessed: Option<bool>) -> bool {
-        match accessed {
-            Some(accessed) => self.used || !accessed,
-            None => false,
-        }
+    pub(crate) fn takes(&self, phys: PhysAddr, accessed: Option<bool>) -> bool {
+        accessed.is_some_and(|accessed| self.used || crate::active::may_go(phys, accessed))
     }
 }
 
@@ -2551,6 +2362,15 @@ pub fn shrink_all_ctx(ctx: &ReclaimCtx) -> usize {
     shrink_snapshot(&snap, ctx)
 }
 
+/// [`shrink_all_ctx`] over the caches of files alone.
+pub(crate) fn shrink_files(ctx: &ReclaimCtx) -> usize {
+    let mut snap = *SHRINKERS.lock();
+    for entry in &mut snap {
+        *entry = entry.filter(|shrinker| shrinker.holds == Holds::File);
+    }
+    shrink_snapshot(&snap, ctx)
+}
+
 /// Worker-partitioned [`shrink_all_ctx`]: this worker scans only
 /// shrinker slots it owns (`slot % workers == worker`), so parallel
 /// kswapd workers never scan the same cache concurrently.
@@ -2646,6 +2466,7 @@ fn shrink_snapshot(snap: &[Option<Shrinker>; MAX_SHRINKERS], ctx: &ReclaimCtx) -
     if target_pages == 0 {
         return 0;
     }
+    crate::active::look_at_lists(ctx.node);
     // Count every shrinker WITHOUT its scan token: `count` is a
     // read-only size probe, and holding the token across it (and
     // across every earlier shrinker's scan, as claiming all tokens
@@ -3030,6 +2851,7 @@ pub fn reclaim_anon_pages_ctx(ctx: &ReclaimCtx) -> usize {
     if ctx.target_pages == 0 {
         return 0;
     }
+    crate::active::look_at_lists(ctx.node);
     // `&'static dyn AnonReclaimer` is Copy, so drop the registry lock before
     // calling into the (possibly allocating) policy.
     let reclaimer = match *ANON_RECLAIMER.lock() {
@@ -3046,6 +2868,7 @@ pub fn reclaim_anon_pages_worker(ctx: &ReclaimCtx, worker: usize, workers: usize
     if ctx.target_pages == 0 || worker >= workers.max(1) {
         return 0;
     }
+    crate::active::look_at_lists(ctx.node);
     let reclaimer = match *ANON_RECLAIMER.lock() {
         Some(r) => r,
         None => return 0,

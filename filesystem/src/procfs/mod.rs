@@ -103,6 +103,7 @@ mod task_mmu;
 mod task_ops;
 pub use task_ops::{install_proc_task_ops, ProcPriority, ProcTaskOps};
 pub mod timer_list;
+mod vmstat;
 
 // ── Inode identity ───────────────────────────────────────────────
 //
@@ -3979,16 +3980,18 @@ pub(crate) fn gen_meminfo() -> String {
     let _ = writeln!(s, "Buffers:      {:>10} kB", 0);
     let _ = writeln!(s, "Cached:       {:>10} kB", m.cached_kb);
     let _ = writeln!(s, "SwapCached:   {:>10} kB", 0);
-    let (anon, file) = (used.inactive_anon() * 4, used.inactive_file() * 4);
+    let lists = used.lists;
+    let (anon, file) = (lists.inactive_anon * 4, lists.inactive_file * 4);
+    let (active_anon, active_file) = (lists.active_anon * 4, lists.active_file * 4);
     for (name, kb) in [
-        ("Active:", 0),
+        ("Active:", active_anon + active_file),
         ("Inactive:", anon + file),
-        ("Active(anon):", 0),
+        ("Active(anon):", active_anon),
         ("Inactive(anon):", anon),
-        ("Active(file):", 0),
+        ("Active(file):", active_file),
         ("Inactive(file):", file),
-        ("Unevictable:", used.unevictable() * 4),
-        ("Mlocked:", used.mlocked() * 4),
+        ("Unevictable:", lists.unevictable * 4),
+        ("Mlocked:", lists.mlocked * 4),
     ] {
         let _ = writeln!(s, "{name:<15} {kb:>8} kB");
     }
@@ -3997,15 +4000,10 @@ pub(crate) fn gen_meminfo() -> String {
     let (swap_total, swap_free) = crate::swapfile::totals();
     let _ = writeln!(s, "SwapTotal:    {:>10} kB", swap_total * 4);
     let _ = writeln!(s, "SwapFree:     {:>10} kB", swap_free * 4);
-    // The filesystem page cache's dirty and in-flight pages
-    // (`NR_FILE_DIRTY`, `NR_WRITEBACK`).
-    let dirty = crate::writeback::node_page_state_snapshot(crate::writeback::NodeStat::FileDirty);
-    let under_writeback =
-        crate::writeback::node_page_state_snapshot(crate::writeback::NodeStat::Writeback);
-    let _ = writeln!(s, "Dirty:        {:>10} kB", dirty * 4);
-    let _ = writeln!(s, "Writeback:    {:>10} kB", under_writeback * 4);
+    let _ = writeln!(s, "Dirty:        {:>10} kB", used.dirty * 4);
+    let _ = writeln!(s, "Writeback:    {:>10} kB", used.writeback * 4);
     let _ = writeln!(s, "AnonPages:    {:>10} kB", m.anon_kb);
-    let _ = writeln!(s, "Mapped:       {:>10} kB", used.mapped() * 4);
+    let _ = writeln!(s, "Mapped:       {:>10} kB", used.mapped * 4);
     let _ = writeln!(s, "Shmem:        {:>10} kB", used.shmem * 4);
     let reclaimable_kb = (used.slab_reclaimable * 4).min(m.slab_kb);
     let _ = writeln!(s, "KReclaimable: {reclaimable_kb:>10} kB");
@@ -4015,14 +4013,34 @@ pub(crate) fn gen_meminfo() -> String {
     let _ = writeln!(s, "KernelStack:  {:>10} kB", m.kernel_stack_kb);
     let _ = writeln!(s, "PageTables:   {:>10} kB", m.page_tables_kb);
     let _ = writeln!(s, "SecPageTables:{:>10} kB", m.sec_page_tables_kb);
+    for name in ["NFS_Unstable:", "Bounce:", "WritebackTmp:"] {
+        let _ = writeln!(s, "{name:<15} {:>8} kB", 0);
+    }
     // `vm_commit_limit()` and `vm_memory_committed()`.
     let commit_limit = narf_memory::commit::commit_limit() * 4;
     let committed = narf_memory::commit::memory_committed() * 4;
     let _ = writeln!(s, "CommitLimit:  {commit_limit:>10} kB");
     let _ = writeln!(s, "Committed_AS: {committed:>10} kB");
-    let _ = writeln!(s, "Reserved:     {:>10} kB", m.reserved_kb);
+    // What each CPU has of its own is part of the kernel image (`Percpu`).
+    for (name, kb) in [
+        ("VmallocTotal:", narf_memory::vmalloc::total_bytes() / 1024),
+        ("VmallocUsed:", used.vmalloc * 4),
+        ("VmallocChunk:", 0),
+        ("Percpu:", 0),
+        ("AnonHugePages:", 0),
+        ("ShmemHugePages:", 0),
+        ("ShmemPmdMapped:", 0),
+        ("FileHugePages:", 0),
+        ("FilePmdMapped:", 0),
+        ("Balloon:", used.balloon * 4),
+        ("GPUActive:", 0),
+        ("GPUReclaim:", 0),
+    ] {
+        let _ = writeln!(s, "{name:<15} {kb:>8} kB");
+    }
     hugetlb_report_meminfo(&mut s);
     // NARF-specific (tools skip lines they do not know).
+    let _ = writeln!(s, "Reserved:     {:>10} kB", m.reserved_kb);
     // The mapped-file cache's own heap, inside `Slab` above, and its
     // unmapped pages still waiting for writeback.
     let _ = writeln!(s, "NarfCacheRecords: {:>6} kB", cache.record_bytes / 1024);

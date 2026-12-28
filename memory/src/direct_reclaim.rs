@@ -18,13 +18,22 @@
 //! reclaim itself, and [`Caller::may_swap`] says whether something may be written. The
 //! OOM killer stays with kswapd, which asks for it only when a task still waits.
 //!
+//! Memory of the kernel whose amount a program decides
+//! ([`crate::frame::AllocContext::KernelAboveMin`]) is refused at the `min` mark too. Such
+//! an allocation takes clean pages of files back in place and asks once more
+//! ([`reclaim_in_place`]). The kernel heap never does: `GlobalAlloc` does not say what its
+//! caller holds, and a cache may grow a table under the very lock its shrinker takes.
+//!
 //! [`reclaim_proactively`] is for a program that wants memory freed though nobody is
 //! short of it.
 
+use core::sync::atomic::{AtomicUsize, Ordering};
+
 use crate::frame::MAX_NUMA_NODES;
 use crate::reclaim::{
-    reclaim_alone, reclaim_anon_pages_ctx, split_reclaim_target, swappiness, try_to_free_ctx,
-    watermark_min_node, ReclaimCtx, ReclaimFlags, ReclaimTicket, SWAPPINESS_ANON_ONLY,
+    reclaim_alone, reclaim_anon_pages_ctx, shrink_files, split_reclaim_target, swappiness,
+    try_to_free_ctx, watermark_min_node, ReclaimCtx, ReclaimFlags, ReclaimTicket,
+    SWAPPINESS_ANON_ONLY,
 };
 use crate::vmstat::{count_event, VmEvent};
 
@@ -100,6 +109,56 @@ pub fn direct_reclaim(ticket: ReclaimTicket, caller: Caller) -> usize {
     freed
 }
 
+type MaySleepHook = fn() -> bool;
+static MAY_SLEEP_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Install what says whether the caller may sleep: preemption is on, it is in no RCU
+/// section and in no interrupt. Without it [`reclaim_in_place`] does nothing.
+pub fn set_may_sleep_hook(hook: MaySleepHook) {
+    MAY_SLEEP_HOOK.store(hook as usize, Ordering::Release);
+}
+
+fn may_sleep() -> bool {
+    let hook = MAY_SLEEP_HOOK.load(Ordering::Acquire);
+    if hook == 0 {
+        return false;
+    }
+    // SAFETY: only `set_may_sleep_hook` stores there, a `MaySleepHook`.
+    let hook: MaySleepHook = unsafe { core::mem::transmute(hook) };
+    hook()
+}
+
+/// An allocation of the kernel near `node` was refused that its user can do without. If
+/// its caller may sleep and holds no spinlock, take a batch of clean pages of files back
+/// that nobody has mapped, on `node` or else anywhere. Returns how many.
+///
+/// It may be called with locks held that sleep: it only takes from caches that nobody has
+/// locked, and neither waits nor writes nor unmaps.
+#[cold]
+#[inline(never)]
+pub(crate) fn reclaim_in_place(node: usize) -> usize {
+    // With what the context itself forbids: an interrupt, or a spinlock held.
+    if !crate::context::alloc_flags().may_reclaim() || !may_sleep() {
+        return 0;
+    }
+    count_event(VmEvent::AllocstallNormal, 1);
+    let _scope = crate::context::MemallocScope::reclaim();
+    let flags = ReclaimFlags::DIRECT
+        .union(ReclaimFlags::NO_SWAP)
+        .union(ReclaimFlags::NO_UNMAP);
+    let near = ReclaimCtx {
+        flags,
+        ..ReclaimCtx::for_node(node.min(MAX_NUMA_NODES - 1), BATCH)
+    };
+    match shrink_files(&near) {
+        0 => shrink_files(&ReclaimCtx {
+            flags: flags.union(ReclaimFlags::GLOBAL),
+            ..ReclaimCtx::global(BATCH)
+        }),
+        freed => freed,
+    }
+}
+
 /// One pass over `node`, for a program that asked for it (`user_proactive_reclaim`), for
 /// `pages` pages or a batch if that is more, by its own `swappiness` if it gave one.
 /// Returns how many were freed; `None` when another task reclaims there.
@@ -119,7 +178,7 @@ pub fn reclaim_proactively(node: usize, pages: usize, swappiness: Option<u64>) -
         flags,
         ..ReclaimCtx::for_node(node, pages.max(BATCH))
     };
-    reclaim_alone(&ctx, node, || shrink_node(&ctx, swappiness))
+    reclaim_alone(node, || shrink_node(&ctx, swappiness))
 }
 
 /// One pass over the node of `ctx`: caches and anonymous memory by `swappiness`, and
@@ -140,7 +199,7 @@ mod tests {
     use super::*;
     use crate::reclaim::{Constraint, Holds, Shrinker};
     use crate::vmstat::events;
-    use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use core::sync::atomic::AtomicU32;
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     /// How many passes there were over the cache of the test, and the flags and the node
@@ -293,6 +352,63 @@ mod tests {
     kernel_test_in!(
         "memory/direct_reclaim",
         smoke_direct_reclaim_keeps_to_its_context
+    );
+
+    /// Memory of the kernel that can be refused is only refused once its caller has taken
+    /// clean pages of files back itself, and not where that may not reclaim. The heap and
+    /// what may use the reserve take none.
+    fn smoke_refused_kernel_memory_reclaims_in_place() -> TestResult {
+        use crate::frame::{alloc_frame, alloc_frame_above_min, alloc_pages_above_min, free_frame};
+
+        const FILES: &str = "reclaim-in-place-test";
+        static IN_PLACE: AtomicUsize = AtomicUsize::new(0);
+        /// kswapd, which a refusal wakes, may unmap.
+        fn scan_files(ctx: &ReclaimCtx, pages: usize) -> usize {
+            let gentle = ReclaimFlags::DIRECT
+                .union(ReclaimFlags::NO_SWAP)
+                .union(ReclaimFlags::NO_UNMAP);
+            if ctx.flags.contains(gentle) {
+                IN_PLACE.fetch_add(1, Ordering::Relaxed);
+            }
+            pages
+        }
+        if !crate::reclaim::__register_shrinker_first_for_test(Shrinker {
+            name: FILES,
+            holds: Holds::File,
+            count,
+            scan: scan_files,
+        }) {
+            return TestResult::Fail("test shrinker registry was full");
+        }
+        let passes = |allocate: fn() -> bool| {
+            IN_PLACE.store(0, Ordering::Relaxed);
+            let refused = with_reserve(true, allocate);
+            (refused, IN_PLACE.load(Ordering::Relaxed))
+        };
+        let page = passes(|| alloc_frame_above_min().map(free_frame).is_err());
+        let block = passes(|| match alloc_pages_above_min(1) {
+            Ok(block) => {
+                crate::frame::free_pages(block, 1);
+                false
+            }
+            Err(_) => true,
+        });
+        let inside = crate::context::MemallocScope::nofs();
+        let nofs = passes(|| alloc_frame_above_min().map(free_frame).is_err());
+        drop(inside);
+        let reserve = passes(|| alloc_frame().map(free_frame).is_err());
+        crate::reclaim::__unregister_shrinker_for_test(FILES);
+        if !page.0 || page.1 == 0 || !block.0 || block.1 == 0 {
+            return TestResult::Fail("refused kernel memory did not reclaim in place");
+        }
+        if nofs.1 != 0 || reserve.1 != 0 {
+            return TestResult::Fail("an allocation reclaimed in place that must not");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "memory/direct_reclaim",
+        smoke_refused_kernel_memory_reclaims_in_place
     );
 
     /// With hardly any memory left a task waits for kswapd; a thread of the kernel goes

@@ -38,7 +38,7 @@
 //!     `overcommit_kbytes`, `admin_reserve_kbytes` and `user_reserve_kbytes`
 //!     are the limits of its mode 2 (`narf_memory::commit`).
 //!   - `zone_reclaim_mode`, `min_unmapped_ratio`, `min_slab_ratio` — reclaim of
-//!     the local node before another is used (`narf_memory::reclaim::node_reclaim`).
+//!     the local node before another is used (`memory/src/reclaim/node.rs`).
 //!   - `drop_caches`      — write triggers `narf_memory::reclaim::drop_caches`.
 //!   - `max_map_count`    — the most mappings an address space may have
 //!     (`narf_memory::set_max_map_count`).

@@ -306,6 +306,8 @@ roots included. The block layer charges nobody for a write, because writeback
 is rarely done by the task that wrote: the page cache calls
 `stats::account_write(bytes)` for the task that dirties a page, and a writer
 without a page cache (FAT, exFAT, Minix, a block device node) calls it itself.
+`stats::paged_kb()` has the KiB of all reads and writes submitted since boot, each
+once (`pgpgin` and `pgpgout` of `/proc/vmstat`).
 The accumulator also carries `cancelled_write_bytes`, charged by the page
 cache when the truncating task drops a still-dirty folio before writeback (see
 the filesystem spec).
