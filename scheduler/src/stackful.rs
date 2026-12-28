@@ -54,7 +54,6 @@
 
 extern crate alloc;
 
-use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::cell::UnsafeCell;
 use core::future::Future;
@@ -7093,6 +7092,7 @@ pub mod kstack_tests {
 #[cfg(any(test, feature = "kernel-test"))]
 pub mod tests {
     use super::*;
+    use alloc::boxed::Box;
     use core::sync::atomic::{AtomicU32, Ordering};
     use narf_kernel_test::{kernel_test_in, TestResult};
 
