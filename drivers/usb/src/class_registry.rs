@@ -262,6 +262,7 @@ struct ModuleDriverEntry {
     probe: narf_bus::ModuleProbeFn,
     /// The driver can go on with a device that was reset.
     reset_resume: bool,
+    supports_autosuspend: bool,
 }
 
 static MODULE_DRIVERS: IrqSafeSpinLock<Vec<ModuleDriverEntry>> = IrqSafeSpinLock::new(Vec::new());
@@ -380,6 +381,7 @@ fn register_module_driver(
         entry.name = name;
         entry.probe = probe;
         entry.reset_resume = m.reset_resume;
+        entry.supports_autosuspend = m.supports_autosuspend;
         return 0;
     }
     if g.len() >= MAX_MODULE_MATCHES {
@@ -391,6 +393,7 @@ fn register_module_driver(
         matches,
         probe,
         reset_resume: m.reset_resume,
+        supports_autosuspend: m.supports_autosuspend,
     });
     0
 }
@@ -402,6 +405,15 @@ pub(crate) fn module_reset_resumes(owner: u64) -> bool {
         .lock()
         .iter()
         .any(|e| e.owner == owner && e.reset_resume)
+}
+
+/// Whether module `owner` supports autosuspend
+/// (`narf_bus::module_usb::DRIVER_SUPPORTS_AUTOSUSPEND`).
+pub(crate) fn module_autosuspends(owner: u64) -> bool {
+    MODULE_DRIVERS
+        .lock()
+        .iter()
+        .any(|e| e.owner == owner && e.supports_autosuspend)
 }
 
 /// Remove every match entry `owner` registered, and retire every device

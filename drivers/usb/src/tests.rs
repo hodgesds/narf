@@ -2882,6 +2882,18 @@ fn smoke_usb_class_registry_module_matches() -> TestResult {
     {
         return TestResult::Fail("the reset-resume flag changed what a match selects");
     }
+    let flag = narf_bus::module_usb::DRIVER_SUPPORTS_AUTOSUSPEND;
+    let sleepy = ModuleUsbMatch::from_flags(flags | flag, 0, 0, 0x02, 0x0E, 0x00);
+    if by_class.supports_autosuspend
+        || sleepy
+            != Ok(ModuleUsbMatch {
+                supports_autosuspend: true,
+                ..by_class
+            })
+        || ModuleUsbMatch::from_flags(flag, 1, 1, 0, 0, 0) != Err(-22)
+    {
+        return TestResult::Fail("the autosuspend flag changed what a match selects");
+    }
 
     // SAFETY: `probe` is a valid `ModuleProbeFn` for the program's lifetime.
     if unsafe { register_module_usb_driver(OWNER_A, "smoke-usb-module", by_id, 0) } != -22 {

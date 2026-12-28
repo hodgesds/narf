@@ -230,7 +230,7 @@ So the surface is small and grows deliberately. Today:
 | `narf_kfree` | `(*mut u8, usize, usize) -> ()` | must repeat the exact size and align |
 | `narf_monotonic_ns` | `() -> u64` | monotonic clock |
 | `narf_register_pci_driver` | `(*const u8, usize, u16, u16, usize) -> i32` | register a PCI ID and C-ABI probe callback |
-| `narf_register_usb_driver` | `(*const u8, usize, u16, u16, u16, u8, u8, u8, usize) -> i32` | name, `match_flags`, vendor, product, interface class/subclass/protocol, probe; flags as Linux `usb_device_id` (1 VID/PID, 2 class, 4 subclass, 8 protocol), plus 16 for a driver that goes on after a reset of the device (see [System sleep and shutdown](#system-sleep-and-shutdown)). Offered only devices no built-in driver claimed; `-ENODEV` without a USB stack |
+| `narf_register_usb_driver` | `(*const u8, usize, u16, u16, u16, u8, u8, u8, usize) -> i32` | name, `match_flags`, vendor, product, interface class/subclass/protocol, probe; flags as Linux `usb_device_id` (1 VID/PID, 2 class, 4 subclass, 8 protocol), plus 16 for a driver that goes on after a reset of the device (see [System sleep and shutdown](#system-sleep-and-shutdown)) and 32 for one whose device may suspend while nobody uses it (`narf_usb_autopm_get`). Offered only devices no built-in driver claimed; `-ENODEV` without a USB stack |
 | `narf_register_sdio_driver` | `(*const u8, usize, u16, u16, u8, usize) -> i32` | register an SDIO function-driver match: vendor/device ids, function F1..=F7, C-ABI probe callback |
 | `narf_register_dt_driver` | `(*const u8, usize, *const u8, usize, usize) -> i32` | register a Devicetree driver match on one `compatible` string; C-ABI probe callback |
 | `narf_pci_prepare_probe` | `(u64) -> i32` | park inherited PCI decoding/mastering and enter D0 before BAR/DMA setup; refused once live resources exist |
@@ -388,6 +388,9 @@ So the surface is small and grows deliberately. Today:
 | `narf_blk_fill` | `(u64, u64, usize, *const u8, usize) -> i32` | inside a read request: copy module memory into the request (USB drivers) |
 | `narf_blk_fetch` | `(u64, u64, usize, *mut u8, usize) -> i32` | inside a write request: copy request bytes into module memory (USB drivers) |
 | `narf_usb_wait` | `(u64, u64, u64) -> i32` | wait up to 1 s for a callback-less bulk/interrupt request, polling it inline |
+| `narf_usb_autopm_get` | `(u64, usize, u64, *mut u64) -> i32` | keep the device awake, and wake it if runtime PM has suspended it (Linux `usb_autopm_get_interface`): completion, cookie, request id. The request ends once the device is awake; its length is 1 if the device was reset for that. Without it a request to a suspended device is `-113`. Requests to a disk of the driver need none |
+| `narf_usb_autopm_put` | `(u64) -> i32` | the end of one `narf_usb_autopm_get`; `-22` without one |
+| `narf_usb_needs_remote_wakeup` | `(u64, u32) -> i32` | 1 if the device has to wake the host by itself while it is suspended (Linux `needs_remote_wakeup`); one that cannot stays awake |
 | `narf_udelay` | `(u64) -> i32` | busy-wait 1 ns–1 s while the kernel sleep pumps keep ticking |
 | `narf_random_bytes` | `(*mut u8, usize) -> i32` | ≤ 4096 bytes from the health-tested entropy source; `-11` when none is healthy (output zeroed) |
 | `narf_smbios_read` | `(usize, *mut u8, usize, *mut usize) -> i32` | copy the firmware SMBIOS structure table from an offset; writes its total length; `-61` with no table |

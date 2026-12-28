@@ -34,9 +34,15 @@
 //! port lost its power, or its controller was reset ([`crate::reset_resume`]).
 //! With `persist` off it is enumerated again as a new device.
 //!
+//! The drivers decide too (`autosuspend_check`): a device stays awake while a
+//! driver without autosuspend has it, while somebody uses it, or if a driver
+//! needs a wakeup that it cannot give. A device with `USB_QUIRK_RESET_RESUME`
+//! suspends if all of its drivers can go on after a reset, and is reset when it
+//! resumes ([`crate::reset_resume::after_port_resume`]).
+//!
 //! Gaps against Linux (each `// LINUX-GAP` below): "auto" on a HID
 //! device behind a hub is recorded but the pass still leaves the
-//! device running.
+//! device running, and so it does with hubs and sound cards.
 
 use alloc::format;
 use alloc::string::String;
@@ -53,7 +59,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_power::runtime_pm::RpmStatus;
 use narf_power::runtime_pm_sysfs::{self, RpmSysfsState, RuntimePmSysfs};
 
-use crate::usbdev::UsbDev;
+use crate::usbdev::{Owner, UsbDev};
 use crate::xhci::PortSpeed;
 
 /// `usbcore.autosuspend`: the idle delay, in seconds, a newly attached
@@ -107,12 +113,26 @@ impl Entry {
             .unwrap_or_else(|| self.hub_port.is_some_and(|p| !hid.contains(&p)))
     }
 
-    /// Whether the idle pass may suspend the device (`rpm_check_suspend_allowed`).
-    /// A `RESET_RESUME` device is never autosuspended.
-    // LINUX-GAP: `autosuspend_check` allows it if every interface driver has
-    // `reset_resume`; the resume of a single port resets nothing here.
+    /// Whether the idle pass may suspend the device: its policy
+    /// (`rpm_check_suspend_allowed`) and its drivers ([`autosuspend_check`]).
+    /// Takes the locks of the drivers.
     fn allows_suspend(&self, hid: &[(u8, u8)]) -> bool {
-        self.runtime_auto(hid) && self.delay_ms >= 0 && !self.reset_resume
+        self.runtime_auto(hid) && self.delay_ms >= 0 && self.wakeup_if_idle().is_some()
+    }
+
+    /// `autosuspend_check` on this device: `None` if it has to stay awake, else
+    /// whether it needs remote wakeup in its sleep.
+    fn wakeup_if_idle(&self) -> Option<bool> {
+        let (controller, slot, _) = self.key;
+        if crate::usbfs::keeps_awake(controller, slot) {
+            return None;
+        }
+        let dev = crate::usbdev::find(controller, slot);
+        let drivers: Vec<DriverPm> = dev.map_or_else(Vec::new, |dev| {
+            let claims = dev.claims();
+            claims.iter().map(|(_, o)| DriverPm::of(&dev, o)).collect()
+        });
+        autosuspend_check(&drivers, self.reset_resume, self.remote_wakeup)
     }
 
     fn active_time_ns(&self, now: u64) -> u64 {
@@ -132,6 +152,82 @@ impl Entry {
         };
         self.suspended_ns + open
     }
+}
+
+/// What `autosuspend_check` asks about the driver of an interface.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DriverPm {
+    /// The driver has `supports_autosuspend`, and nobody uses the device
+    /// through it (`usage_count`).
+    pub(crate) idle: bool,
+    pub(crate) needs_remote_wakeup: bool,
+    pub(crate) reset_resume: bool,
+}
+
+impl DriverPm {
+    /// A driver without autosuspend: its interface is always active.
+    pub(crate) const ACTIVE: Self = Self {
+        idle: false,
+        needs_remote_wakeup: false,
+        reset_resume: false,
+    };
+
+    const fn idle(needs_remote_wakeup: bool, reset_resume: bool) -> Self {
+        Self {
+            idle: true,
+            needs_remote_wakeup,
+            reset_resume,
+        }
+    }
+
+    /// The driver `owner` of an interface of `dev`. One that resumes its port
+    /// before it uses the device supports autosuspend here. The network, video
+    /// and Bluetooth drivers have a say in the idle pass as well
+    /// (`class_registry::dispatch_suspend`).
+    // LINUX-GAP: `hub` and `snd-usb-audio` support autosuspend in Linux.
+    fn of(dev: &UsbDev, owner: &Owner) -> Self {
+        let (controller, slot) = (dev.controller, dev.slot);
+        match *owner {
+            // The file itself counts (`usbfs::keeps_awake`).
+            Owner::File(_) => Self::idle(false, false),
+            // `uas` has no autosuspend.
+            Owner::Driver("usb-storage") if !crate::msc::uses_uas(controller, slot) => {
+                Self::idle(false, true)
+            }
+            Owner::Driver("uvcvideo" | "cdc_acm") => Self::idle(false, true),
+            Owner::Driver("usbserial_generic") => {
+                Self::idle(false, crate::serial::port::reset_resumes(controller, slot))
+            }
+            Owner::Driver("cdc_ether" | "usbhid") => Self::idle(true, true),
+            Owner::Driver("btusb") => Self::idle(true, false),
+            Owner::Driver("narf_module") if crate::r8152::is_bound(controller, slot) => {
+                Self::idle(true, true)
+            }
+            // A loadable module, or one of the drivers that keep their
+            // device awake.
+            Owner::Driver("narf_module") => crate::module_datapath::autosuspend(
+                crate::class_registry::module_usb_token(controller, slot),
+            ),
+            Owner::Driver(_) => Self::ACTIVE,
+        }
+    }
+}
+
+/// `autosuspend_check`: `None` if the device has to stay awake because of
+/// `drivers`, else whether it needs remote wakeup in its sleep. `resets` is
+/// `USB_QUIRK_RESET_RESUME`, and `can_wake` `device_can_wakeup`.
+pub(crate) fn autosuspend_check(
+    drivers: &[DriverPm],
+    resets: bool,
+    can_wake: bool,
+) -> Option<bool> {
+    let wakes = drivers.iter().any(|driver| driver.needs_remote_wakeup);
+    // A reset loses the wakeup, and what the driver knows of the device.
+    let survive = |driver: &DriverPm| driver.reset_resume && !driver.needs_remote_wakeup;
+    let ready = drivers
+        .iter()
+        .all(|driver| driver.idle && (!resets || survive(driver)));
+    (ready && (can_wake || !wakes)).then_some(wakes)
 }
 
 static DEVICES: IrqSafeSpinLock<Vec<Entry>> = IrqSafeSpinLock::new(Vec::new());
@@ -263,10 +359,8 @@ pub(crate) fn note_port_suspend(controller: u8, hub_slot: u8, port: u8, suspende
 /// before the hub registry lock.
 pub(crate) fn idle_delays(controller: u8) -> Vec<((u8, u8), Option<u64>)> {
     let hid = crate::hid::hub_ports(controller);
-    DEVICES
-        .lock()
+    matching(|e| e.key.0 == controller && e.hub_port.is_some())
         .iter()
-        .filter(|e| e.key.0 == controller)
         .filter_map(|e| {
             let delay = e
                 .allows_suspend(&hid)
@@ -288,24 +382,59 @@ pub(crate) fn delay_for(delays: &[((u8, u8), Option<u64>)], hub_slot: u8, port: 
 /// Root-port devices of `controller` the idle pass may suspend
 /// now: explicit "auto", delay elapsed since connect/last
 /// resume, not already suspended. Returns
-/// `(root_port, slot, remote_wakeup)`.
+/// `(root_port, slot, needs remote wakeup)`.
 pub(crate) fn root_suspend_candidates(controller: u8) -> Vec<(u8, u8, bool)> {
     let now = narf_time::monotonic_ns();
-    DEVICES
-        .lock()
+    let expired = |e: &Entry| {
+        e.key.0 == controller
+            && e.hub_port.is_none()
+            && !e.suspended
+            && e.runtime_auto == Some(true)
+            && e.delay_ms >= 0
+            && now.saturating_sub(e.since_ns) >= u64::from(e.delay_ms.unsigned_abs()) * 1_000_000
+    };
+    matching(expired)
         .iter()
-        .filter(|e| {
-            e.key.0 == controller
-                && e.hub_port.is_none()
-                && !e.suspended
-                && e.runtime_auto == Some(true)
-                && e.delay_ms >= 0
-                && !e.reset_resume
-                && now.saturating_sub(e.since_ns)
-                    >= u64::from(e.delay_ms.unsigned_abs()) * 1_000_000
-        })
-        .map(|e| (e.root_port, e.slot, e.remote_wakeup))
+        .filter_map(|e| Some((e.root_port, e.slot, e.wakeup_if_idle()?)))
         .collect()
+}
+
+/// The device on port `port` of hub `hub_slot`.
+pub(crate) fn slot_on(controller: u8, hub_slot: u8, port: u8) -> Option<u8> {
+    let g = DEVICES.lock();
+    g.iter()
+        .find(|e| e.key.0 == controller && e.hub_port == Some((hub_slot, port)))
+        .map(|e| e.slot)
+}
+
+/// The device on port `port` of hub `hub_slot`, if it needs a reset when that
+/// port resumes (`USB_QUIRK_RESET_RESUME`).
+pub(crate) fn resets_on_resume(controller: u8, hub_slot: u8, port: u8) -> Option<u8> {
+    let g = DEVICES.lock();
+    g.iter()
+        .find(|e| e.key.0 == controller && e.hub_port == Some((hub_slot, port)))
+        .filter(|e| e.reset_resume)
+        .map(|e| e.slot)
+}
+
+/// Resume the device on root port `root_port` if runtime PM has suspended it
+/// there. One with `USB_QUIRK_RESET_RESUME` is reset.
+pub(crate) async fn resume_root_device(xhci: &crate::xhci::Xhci, root_port: u8) {
+    if !xhci.root_port_resume(root_port).await {
+        return;
+    }
+    note_root_port_suspend(xhci.id(), root_port, false);
+    let on_port =
+        |e: &Entry| e.key.0 == xhci.id() && e.hub_port.is_none() && e.root_port == root_port;
+    for e in matching(on_port) {
+        crate::usbfs::notify_resume(xhci.id(), Some(e.slot));
+        if !e.reset_resume {
+            continue;
+        }
+        if let Some(_turn) = crate::reset_resume::ResumeTurn::take(xhci.id(), e.slot) {
+            crate::reset_resume::after_port_resume(xhci, e.slot).await;
+        }
+    }
 }
 
 /// The idle pass suspended/resumed root port `root_port`:
@@ -463,31 +592,39 @@ pub(crate) fn hub_port_of(controller: u8, slot: u8) -> Option<(u8, u8)> {
         .and_then(|e| e.hub_port)
 }
 
+/// Whether runtime PM has suspended the device in `slot`.
+pub(crate) fn is_suspended(controller: u8, slot: u8) -> bool {
+    let g = DEVICES.lock();
+    g.iter()
+        .any(|e| (e.key.0, e.key.1) == (controller, slot) && e.suspended)
+}
+
+/// `usb_autoresume_device`: wake `dev` if runtime PM has suspended it.
+pub(crate) async fn autoresume(dev: &UsbDev) {
+    let Some(e) = entry(key_of(dev)).filter(|e| e.suspended) else {
+        return;
+    };
+    let Some(xhci) = crate::xhci::controller_by_id(dev.controller) else {
+        return;
+    };
+    match e.hub_port {
+        Some((hub_slot, port)) => crate::attach::resume_port(&xhci, hub_slot, port).await,
+        None => resume_root_device(&xhci, e.root_port).await,
+    }
+}
+
 /// Resume every suspended device of `xhci` whose policy no longer allows
 /// suspend (`pm_runtime_forbid` and a negative delay resume the device).
 /// Run by the supervisor before it pumps the bindings.
 pub(crate) async fn resume_forbidden(xhci: &crate::xhci::Xhci) {
     let hid = crate::hid::hub_ports(xhci.id());
-    let targets: Vec<(u8, u8)> = DEVICES
-        .lock()
-        .iter()
-        .filter(|e| e.key.0 == xhci.id() && e.suspended && !e.allows_suspend(&hid))
-        .filter_map(|e| e.hub_port)
-        .collect();
-    for (hub_slot, port) in targets {
-        crate::attach::resume_port(xhci, hub_slot, port).await;
-    }
-    let root_targets: Vec<u8> = DEVICES
-        .lock()
-        .iter()
-        .filter(|e| {
-            e.key.0 == xhci.id() && e.suspended && e.hub_port.is_none() && !e.allows_suspend(&hid)
-        })
-        .map(|e| e.root_port)
-        .collect();
-    for root_port in root_targets {
-        if xhci.root_port_resume(root_port).await {
-            note_root_port_suspend(xhci.id(), root_port, false);
+    for e in matching(|e| e.key.0 == xhci.id() && e.suspended) {
+        if e.allows_suspend(&hid) {
+            continue;
+        }
+        match e.hub_port {
+            Some((hub_slot, port)) => crate::attach::resume_port(xhci, hub_slot, port).await,
+            None => resume_root_device(xhci, e.root_port).await,
         }
     }
 }

@@ -44,7 +44,9 @@
 //! [`narf_bus::module_usb::DRIVER_RESET_RESUME`] was reset over the sleep. Its
 //! address, configuration and endpoints are set up again by then, and the rest
 //! of its state is gone. If the callback cannot go on with it and fails, the
-//! device is unbound and probed again.
+//! device is unbound and probed again. A device with `USB_QUIRK_RESET_RESUME`
+//! that runtime PM had suspended gets the same RESUME before the next request
+//! to its disk ([`resume_after_reset`]).
 //!
 //! The PCI function of such a driver gets the bus's part of the sleep
 //! (`narf_power::pci_bus_pm`), as every driver with PM callbacks does in
@@ -388,6 +390,29 @@ pub fn retire_token(owner: u64, token: u64) {
         entry.retire();
         narf_power::device_pm::unregister_device_pm(&entry.name());
     }
+}
+
+/// The RESUME of a USB device that was reset when runtime PM woke it, for a
+/// caller that cannot await. False if the driver cannot go on; it is bound anew
+/// then.
+pub fn resume_after_reset(owner: u64, token: u64) -> bool {
+    let entry = {
+        let entries = ENTRIES.lock();
+        entries
+            .iter()
+            .find(|e| e.owner == owner && e.token == token)
+            .cloned()
+    };
+    let end = entry.map_or(PhaseEnd::Failed(ENODEV), |entry| {
+        let phase = entry.run_phase(event::RESUME, WAS_RESET, PHASE_BUDGET_MS);
+        let end = narf_scheduler::block_on_spin(phase);
+        warn(&entry, "resume", end);
+        end
+    });
+    if end != PhaseEnd::Done {
+        narf_bus::module_usb::rebind(owner, token);
+    }
+    end == PhaseEnd::Done
 }
 
 /// Live registrations (diagnostics and tests).

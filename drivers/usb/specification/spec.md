@@ -489,9 +489,7 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     the bus awake, and UHCI goes into Global Suspend. The restored image
     starts all of them anew.
   - LINUX-GAP: a controller other than xHCI has no USB persist: after a lost
-    state every device behind it is enumerated again. Of a module's driver
-    only the single transfers and the requests to its disks count as work,
-    unless its PM callback waits for more.
+    state every device behind it is enumerated again.
 - Which CPU: supervisors, class pumps without completions of their own and
   module requests run on any CPU. The slot table lock is waited for when
   another CPU holds it; `NotReady` from it means a controller reset only.
@@ -596,6 +594,20 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   `wHubCharacteristics[6:5]` encoding programmed into the high-speed hub's
   own xHCI Slot Context. A low/full-speed child's `Topology` carries the TT
   hub slot and port plus `mtt` (set when the hub runs multiple TTs).
+- Runtime suspend follows `autosuspend_check` (`usb_power::autosuspend_check`).
+  A device stays awake as long as a driver without autosuspend has it, a
+  program has its usbfs node open (unless it used ALLOW_SUSPEND), or a driver
+  needs a remote wakeup that the device does not offer. `usb_power::DriverPm`
+  says for each driver whether it supports autosuspend: that takes a driver
+  that resumes the port before it uses the device. A module says so when it
+  registers (`DRIVER_SUPPORTS_AUTOSUSPEND`), counts its uses with
+  `narf_usb_autopm_get` and `_put`, and the kernel counts the requests to its
+  disks. LINUX-GAP: hubs and sound cards stay awake.
+- A device with `USB_QUIRK_RESET_RESUME` may suspend if every driver of it can
+  go on after a reset and none needs a wakeup. `attach::resume_port` resets it
+  once its port is awake (`reset_resume::after_port_resume`), before the driver
+  that asked goes on. Other tasks wait meanwhile. A device that does not come
+  back is disconnected, and the supervisor looks at its port again.
 - Hub downstream idle-suspend: the supervisor marks ports bound via
   `attach::mark_ports_bound`, which also stamps each port's
   last-activity tick (a port's idle window runs from bind). Class
@@ -1909,7 +1921,7 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     `quirks_param_set`), before it reads the configurations; the
     interface list is matched once they are read. `usb_quirks::of*`
     answers consumers. Honoured: STRING_FETCH_255, RESET_RESUME (reset
-    after a system sleep, no autosuspend), NO_SET_INTF (usbfs), RESET (persist
+    after every resume), NO_SET_INTF (usbfs), RESET (persist
     off, no reset after a sleep),
     HONOR_BNUMINTERFACES, DELAY_INIT, LINEAR_{U,}FRAME_INTR_BINTERVAL
     (xHCI endpoint context), DELAY_CTRL_MSG (xHCI control path),
@@ -2042,10 +2054,13 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     ALLOW_SUSPEND, WAIT_FOR_RESUME. A fd without write access gets EPERM;
     reaping works after disconnect; unknown commands are ENOTTY.
   - **GET_CAPABILITIES** is ZERO_PACKET, NO_PACKET_SIZE_LIM,
-    REAP_AFTER_DISCONNECT, DROP_PRIVILEGES and CONNINFO_EX: no MMAP, no
-    streams, no scatter-gather, no BULK_CONTINUATION (as on every xHCI
-    host), and no SUSPEND (suspend ioctls behave as on a `!CONFIG_PM`
-    kernel).
+    REAP_AFTER_DISCONNECT, DROP_PRIVILEGES, CONNINFO_EX and SUSPEND: no
+    MMAP, no streams, no scatter-gather, no BULK_CONTINUATION (as on every xHCI
+    host).
+  - **Runtime PM:** an open file keeps the device awake. ALLOW_SUSPEND ends
+    that until FORBID_SUSPEND, which resumes the device, or until
+    WAIT_FOR_RESUME returns, once the device resumed or is gone
+    (`usbfs::keeps_awake`, `notify_resume`).
   - **URB engine (`usbfs::engine`):** per-file queue, ordered per
     endpoint; the oldest URB of an endpoint is posted in page-sized TDs
     with bulk receipts (`Xhci::begin_bulk_*` / `begin_interrupt_*`), so

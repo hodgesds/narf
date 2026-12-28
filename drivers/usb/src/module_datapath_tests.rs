@@ -17,6 +17,7 @@ use narf_bus::module_usb::{self, Completion};
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use crate::class_registry::module_usb_token;
+use crate::usb_power::DriverPm;
 use crate::xhci::EndpointKind;
 
 /// Owner ids far outside the module id space.
@@ -272,6 +273,118 @@ fn reset_resume(token: u64) -> Result<(), &'static str> {
     }
     if super::reset_resumes(token) {
         return Err("a driver goes on without its alternate setting");
+    }
+    Ok(())
+}
+
+/// A module's device may autosuspend if its driver supports that, nobody holds
+/// a reference and no request is pending.
+fn smoke_module_datapath_runtime_pm() -> TestResult {
+    crate::class_registry::install_module_host();
+    let Some(device) = first_device() else {
+        return TestResult::Skip("no addressed USB device in this VM");
+    };
+    let token = module_usb_token(0xEF, 0xED);
+    if !super::__open_for_test(OWNER, token, Arc::new(device), &CONFIG) {
+        return TestResult::Fail("could not mint a test context");
+    }
+    let result = runtime_pm(token);
+    super::__retire_for_test(token);
+    module_usb::unregister_module_usb_drivers(OWNER);
+    match result {
+        Ok(()) if super::autosuspend(token) != DriverPm::ACTIVE => {
+            TestResult::Fail("a gone device may suspend")
+        }
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "drivers/usb/module-datapath",
+    smoke_module_datapath_runtime_pm
+);
+
+fn runtime_pm(token: u64) -> Result<(), &'static str> {
+    let register = |flags| {
+        let flags = flags | module_usb::MATCH_VENDOR_PRODUCT;
+        let m = module_usb::ModuleUsbMatch::from_flags(flags, 0xFFFD, 0xFFFB, 0, 0, 0);
+        // SAFETY: `no_probe` is a valid `ModuleProbeFn` for the program's
+        // lifetime.
+        m.is_ok_and(|m| unsafe {
+            module_usb::register_module_usb_driver(OWNER, "smoke-usb-pm", m, no_probe as usize) == 0
+        })
+    };
+    if !register(0) || super::autosuspend(token) != DriverPm::ACTIVE {
+        return Err("a driver without autosuspend lets its device suspend");
+    }
+    let flags = module_usb::DRIVER_SUPPORTS_AUTOSUSPEND | module_usb::DRIVER_RESET_RESUME;
+    if !register(flags) {
+        return Err("registration failed");
+    }
+    let idle = DriverPm {
+        idle: true,
+        needs_remote_wakeup: false,
+        reset_resume: true,
+    };
+    let is = |idle: DriverPm| super::autosuspend(token) == idle;
+    if !is(idle) {
+        return Err("an idle device may not suspend");
+    }
+    // Two users. The device is not suspended, so nobody has to wake it.
+    if module_usb::autopm_get_now(OWNER, token) != 0
+        || module_usb::autopm_get_now(OWNER, token) != 0
+        || module_usb::autopm_get_now(OTHER, token) != ENODEV
+        || module_usb::autopm_put(OWNER, token) != 0
+        || is(idle)
+    {
+        return Err("a device in use may suspend");
+    }
+    if module_usb::autopm_put(OWNER, token) != 0 || !is(idle) {
+        return Err("a device that nobody uses any more may not suspend");
+    }
+    if module_usb::autopm_put(OWNER, token) != EINVAL {
+        return Err("the count of users went below zero");
+    }
+    if module_usb::needs_remote_wakeup(OWNER, token, true) != 0
+        || !is(DriverPm {
+            needs_remote_wakeup: true,
+            ..idle
+        })
+    {
+        return Err("the wish for a wakeup got lost");
+    }
+    let _ = module_usb::needs_remote_wakeup(OWNER, token, false);
+    // The user hears once that the device was reset.
+    let push = |state| {
+        if let Ok(ctx) = super::find(&mut super::CONTEXTS.lock(), OWNER, token) {
+            ctx.reset = true;
+            ctx.urbs.push(super::Urb {
+                id: 0,
+                endpoint: 0,
+                state: super::State::Pending(state),
+                done: NONE,
+            });
+        }
+    };
+    let pop = || {
+        if let Ok(ctx) = super::find(&mut super::CONTEXTS.lock(), OWNER, token) {
+            ctx.urbs.clear();
+        }
+    };
+    // The wait for the resume does not prevent the reset that belongs to it.
+    push(super::Pending::Waking);
+    let waking = is(idle);
+    pop();
+    push(super::Pending::Future);
+    let busy = !super::autosuspend(token).idle && !super::reset_resumes(token);
+    pop();
+    if !waking || !busy {
+        return Err("a pending request counts wrongly");
+    }
+    if module_usb::autopm_get_now(OWNER, token) != 1
+        || module_usb::autopm_get_now(OWNER, token) != 0
+    {
+        return Err("the user did not hear of the reset once");
     }
     Ok(())
 }

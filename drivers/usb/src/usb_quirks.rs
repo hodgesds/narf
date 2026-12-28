@@ -17,10 +17,10 @@
 //! - Honoured as in Linux:
 //!   - `STRING_FETCH_255`: string reads skip the 255-byte request
 //!     (`usb_string_sub`; `hid::identity::fetch_product_string`).
-//!   - `RESET_RESUME`: the device is reset after every system sleep
-//!     (`usb_resume_device`; `reset_resume`). The idle pass never
-//!     autosuspends it (LINUX-GAP: `autosuspend_check` allows that if every
-//!     driver has `reset_resume`; `usb_power`).
+//!   - `RESET_RESUME`: the device is reset after every resume, also from an
+//!     autosuspend, which needs a `reset_resume` in each of its drivers
+//!     (`usb_resume_device`, `autosuspend_check`; `reset_resume`,
+//!     `usb_power`).
 //!   - `NO_SET_INTF`: usbfs answers SET_INTERFACE as a STALL without
 //!     sending it (`usb_set_interface`).
 //!   - `RESET`: `power/persist` starts off (`usb_detect_quirks`), and the

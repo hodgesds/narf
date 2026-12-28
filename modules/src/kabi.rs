@@ -650,6 +650,8 @@ kernel_abi! {
     /// a system sleep (Linux `reset_resume`), and the resume callback of
     /// `narf_register_device_pm` says so. Without it such a device is probed
     /// again.
+    /// Bit 5 is no match either: with it runtime PM may suspend the device while
+    /// nobody uses it (Linux `supports_autosuspend`; `narf_usb_autopm_get`).
     /// `probe` is a `ModuleProbeFn` called through the module call gate, in
     /// task context, for a device no built-in driver claimed; its `dev_token`
     /// is an opaque USB device token, accepted by the `narf_usb_*` exports,
@@ -3700,6 +3702,48 @@ kernel_abi! {
     requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_usb_wait(dev: u64, urb: u64, timeout_ns: u64) -> i32 {
         narf_bus::module_usb::wait(crate::symbols::current_execution_id().0, dev, urb, timeout_ns)
+    }
+
+    /// Keep the device awake until `narf_usb_autopm_put` (Linux
+    /// `usb_autopm_get_interface`), and wake it if runtime PM has suspended it.
+    /// Only a driver with bit 5 in its match needs this. The request completes
+    /// once the device is awake. Its length is 1 if the device had to be reset
+    /// for that: its endpoints are set up, and the rest of its state is gone. A
+    /// request that fails holds no reference.
+    ///
+    /// # Safety
+    /// As `narf_usb_configure`.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
+    fn narf_usb_autopm_get(dev: u64, callback: usize, cookie: u64, out_urb: *mut u64) -> i32 {
+        if out_urb.is_null() { return -22; }
+        // SAFETY: the caller guarantees the documented callback lifetime.
+        let done = unsafe { usb_completion(callback, cookie) };
+        let owner = crate::symbols::current_execution_id().0;
+        // SAFETY: writable aligned output, per the export contract.
+        unsafe { usb_submitted(narf_bus::module_usb::autopm_get(owner, dev, done), out_urb) }
+    }
+
+    /// End one `narf_usb_autopm_get`. The device may suspend once nobody holds
+    /// it and its idle time is over. `-EINVAL` if nobody does.
+    ///
+    /// # Safety
+    /// `dev` is this module's own token.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
+    fn narf_usb_autopm_put(dev: u64) -> i32 {
+        narf_bus::module_usb::autopm_put(crate::symbols::current_execution_id().0, dev)
+    }
+
+    /// Say whether the device has to wake the host by itself while runtime PM
+    /// has suspended it (Linux `intf->needs_remote_wakeup`), `on` 0 or 1. A
+    /// device that cannot do so stays awake then.
+    ///
+    /// # Safety
+    /// `dev` is this module's own token.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
+    fn narf_usb_needs_remote_wakeup(dev: u64, on: u32) -> i32 {
+        if on > 1 { return -22; }
+        let owner = crate::symbols::current_execution_id().0;
+        narf_bus::module_usb::needs_remote_wakeup(owner, dev, on == 1)
     }
 
     /// Publish a serial node backed by this device and store its
@@ -7240,6 +7284,8 @@ fn smoke_kabi_usb_datapath_validates_arguments() -> TestResult {
             && narf_usb_poll(UNKNOWN, 1, core::ptr::null_mut(), 8, &mut n) == -22
             && narf_usb_wait(UNKNOWN, 1, 0) == -22
             && narf_usb_wait(UNKNOWN, 1, 2_000_000_000) == -22
+            && narf_usb_autopm_get(UNKNOWN, 0, 0, core::ptr::null_mut()) == -22
+            && narf_usb_needs_remote_wakeup(UNKNOWN, 2) == -22
             && narf_usb_config_descriptor(UNKNOWN, buf.as_mut_ptr(), 1 << 20, &mut n) == -22
             && narf_usb_control(UNKNOWN, core::ptr::null(), core::ptr::null(), 0, 0, 0, &mut urb) == -22
             && narf_usb_control(UNKNOWN, setup.as_ptr(), core::ptr::null(), 4, 0, 0, &mut urb) == -22
@@ -7293,6 +7339,9 @@ fn smoke_kabi_usb_datapath_validates_arguments() -> TestResult {
             narf_usb_poll(UNKNOWN, 1, buf.as_mut_ptr(), buf.len(), &mut n),
             narf_usb_cancel(UNKNOWN, 1),
             narf_usb_wait(UNKNOWN, 1, 1_000_000),
+            narf_usb_autopm_get(UNKNOWN, 0, 0, &mut urb),
+            narf_usb_autopm_put(UNKNOWN),
+            narf_usb_needs_remote_wakeup(UNKNOWN, 1),
             narf_usb_serial_register(UNKNOWN, 1, 0, 0, &mut port),
             narf_usb_set_interface(UNKNOWN, 1, 1, 0, 0, &mut urb),
             narf_usb_video_register(UNKNOWN, 1, event as usize, 0, &mut port),

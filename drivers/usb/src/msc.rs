@@ -3526,6 +3526,15 @@ pub(crate) fn is_bound(controller: u8, slot_id: u8) -> bool {
         .any(|d| (d.controller, d.slot_id) == (controller, slot_id))
 }
 
+/// Whether the disks in `slot_id` run over UAS (Linux: the `uas` driver).
+pub(crate) fn uses_uas(controller: u8, slot_id: u8) -> bool {
+    MSC_DEVICES
+        .lock()
+        .iter()
+        .flatten()
+        .any(|d| (d.controller, d.slot_id) == (controller, slot_id) && d.uas.is_some())
+}
+
 /// How long the disks of a device may take to spin up in a resume. In Linux the
 /// first command waits for it instead (`scsi_io_completion_action`).
 const SPIN_UP_MS: u64 = 30_000;

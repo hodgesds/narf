@@ -570,9 +570,8 @@ pub async fn idle_suspend_pass(xhci_dev: &crate::xhci::Xhci) -> usize {
     // suspend the root port itself (PLS=U3 + wake enables).
     // The root-port default stays "on" (Daniel call owed), so
     // this only fires on an explicit opt-in.
-    for (root_port, slot, remote_wakeup) in crate::usb_power::root_suspend_candidates(xhci_dev.id())
-    {
-        if remote_wakeup {
+    for (root_port, slot, wakes) in crate::usb_power::root_suspend_candidates(xhci_dev.id()) {
+        if wakes {
             // SET_FEATURE(DEVICE_REMOTE_WAKEUP=1), recipient
             // device (USB 2.0 §9.4.9); failure does not block
             // suspend — wake-on-connect/disconnect still arms.
@@ -586,6 +585,18 @@ pub async fn idle_suspend_pass(xhci_dev: &crate::xhci::Xhci) -> usize {
     suspended
 }
 
+/// The device on port `port` of hub `hub_slot` is gone. The supervisor walks
+/// the hub and enumerates what is there.
+pub(crate) fn forget_child(controller: u8, hub_slot: u8, port: u8) {
+    let bit = 1u64 << (u32::from(port) & 63);
+    let mut hubs = HUBS.of(controller).lock();
+    if let Some(h) = hubs.iter_mut().find(|h| h.hub.slot_id == hub_slot) {
+        h.bound_downstream &= !bit;
+        h.suspended_downstream &= !bit;
+        h.walk_pending = true;
+    }
+}
+
 /// Resume a previously suspended downstream port — called by a
 /// class driver before it issues the next transfer that would
 /// otherwise return NAK on a gated D+/D- pair. Idempotent:
@@ -594,8 +605,12 @@ pub async fn idle_suspend_pass(xhci_dev: &crate::xhci::Xhci) -> usize {
 /// [`mark_port_activity`]): re-resolving by a cached index
 /// after the await could clear the wrong hub's suspend bit
 /// if a detach shifted [`HUBS`] in between (#892).
+///
+/// A device with `USB_QUIRK_RESET_RESUME` is reset, and its drivers take it up
+/// again before this returns ([`crate::reset_resume::after_port_resume`]).
 pub async fn resume_port(xhci_dev: &crate::xhci::Xhci, parent_hub_slot: u8, port: u8) {
     let bit = 1u64 << (port as u32 & 63);
+    crate::reset_resume::wait_for_reset(xhci_dev.id(), parent_hub_slot, port).await;
     let hub_copy: Option<crate::hub::UsbHub> = {
         let g = HUBS.of(xhci_dev.id()).lock();
         match g.iter().find(|h| h.hub.slot_id == parent_hub_slot) {
@@ -606,6 +621,18 @@ pub async fn resume_port(xhci_dev: &crate::xhci::Xhci, parent_hub_slot: u8, port
     let h = match hub_copy {
         Some(h) => h,
         None => return,
+    };
+    let reset = crate::usb_power::resets_on_resume(xhci_dev.id(), parent_hub_slot, port);
+    let turn = match reset {
+        Some(slot) => match crate::reset_resume::ResumeTurn::take(xhci_dev.id(), slot) {
+            Some(turn) => Some(turn),
+            None => {
+                // Another task was faster.
+                crate::reset_resume::wait_for_reset(xhci_dev.id(), parent_hub_slot, port).await;
+                return;
+            }
+        },
+        None => None,
     };
     // Issue CLEAR_FEATURE(PORT_SUSPEND) + ack the change bit without
     // holding the registry lock across the .await.
@@ -620,7 +647,14 @@ pub async fn resume_port(xhci_dev: &crate::xhci::Xhci, parent_hub_slot: u8, port
             }
         }
         crate::usb_power::note_port_suspend(xhci_dev.id(), parent_hub_slot, port, false);
+        if let Some(slot) = reset {
+            crate::reset_resume::after_port_resume(xhci_dev, slot).await;
+        }
+        if let Some(slot) = crate::usb_power::slot_on(xhci_dev.id(), parent_hub_slot, port) {
+            crate::usbfs::notify_resume(xhci_dev.id(), Some(slot));
+        }
     }
+    drop(turn);
 }
 
 /// CLEAR_TT_BUFFER on the parent hub of a split-transaction

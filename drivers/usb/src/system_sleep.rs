@@ -95,11 +95,7 @@ async fn resume_idle_devices(xhci: &Xhci) {
     for device in usb_power::suspended_devices(xhci.id()) {
         match device.hub_port {
             Some((hub, port)) => attach::resume_port(xhci, hub, port).await,
-            None => {
-                if xhci.root_port_resume(device.root_port).await {
-                    usb_power::note_root_port_suspend(xhci.id(), device.root_port, false);
-                }
-            }
+            None => usb_power::resume_root_device(xhci, device.root_port).await,
         }
         narf_time::sleep_ms(PORT_RESUME_MS).await;
         if device.remote_wakeup {
@@ -229,6 +225,7 @@ async fn resume(xhci: &Xhci, armed: &Armed) {
         // its state.
         Box::pin(reset_resume::run(xhci, kept)).await;
     }
+    crate::usbfs::notify_resume(xhci.id(), None);
     // hub_activate(HUB_RESUME) looks at every port of every hub.
     for hub in HUBS.of(xhci.id()).lock().iter_mut() {
         hub.walk_pending = true;

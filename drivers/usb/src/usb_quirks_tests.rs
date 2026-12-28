@@ -294,8 +294,8 @@ fn smoke_usb_quirks_device_files() -> TestResult {
             return Err("a RESET device starts with persist off");
         }
         let delays = crate::usb_power::idle_delays(6);
-        if crate::usb_power::delay_for(&delays, 9, 2).is_some() {
-            return Err("a RESET_RESUME device must not be autosuspended");
+        if crate::usb_power::delay_for(&delays, 9, 2).is_none() {
+            return Err("a RESET_RESUME device without a driver may suspend");
         }
         lookup(path)
             .and_then(|k| k.attr_store("avoid_reset_quirk", b"0"))
@@ -368,3 +368,103 @@ fn smoke_usb_quirks_endpoint_ignore() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/usb/quirks", smoke_usb_quirks_endpoint_ignore);
+
+/// `autosuspend_check`.
+fn smoke_usb_quirks_autosuspend_check() -> TestResult {
+    use crate::usb_power::{autosuspend_check, DriverPm};
+    let driver = |needs_remote_wakeup, reset_resume| DriverPm {
+        idle: true,
+        needs_remote_wakeup,
+        reset_resume,
+    };
+    let (disk, card, plain) = (
+        driver(false, true),
+        driver(true, true),
+        driver(false, false),
+    );
+    // The drivers, USB_QUIRK_RESET_RESUME, `device_can_wakeup`, and the answer.
+    let cases: [(&[DriverPm], bool, bool, Option<bool>); 11] = [
+        (&[], false, false, Some(false)),
+        (&[], true, false, Some(false)),
+        (&[plain], false, false, Some(false)),
+        (&[disk, DriverPm::ACTIVE], false, true, None),
+        // A wakeup that the device cannot give.
+        (&[disk, card], false, true, Some(true)),
+        (&[disk, card], false, false, None),
+        // A reset at the resume: every driver has to go on, and no wakeup.
+        (&[disk], true, false, Some(false)),
+        (&[disk, disk], true, true, Some(false)),
+        (&[disk, plain], true, true, None),
+        (&[card], true, true, None),
+        (&[DriverPm::ACTIVE], true, true, None),
+    ];
+    for (drivers, resets, can_wake, want) in cases {
+        if autosuspend_check(drivers, resets, can_wake) != want {
+            return TestResult::Fail("wrong autosuspend_check");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/quirks", smoke_usb_quirks_autosuspend_check);
+
+/// The drivers of a hub's device decide whether the idle pass may suspend it.
+fn smoke_usb_quirks_drivers_keep_awake() -> TestResult {
+    use crate::usbdev::Owner;
+    usbdev::__reset_for_test();
+    crate::usb_power::__reset_for_test();
+    usb_quirks::__reset_for_test();
+    let mut dev = usbdev::__spec_for_test(UsbDevSpec {
+        controller: 6,
+        slot: 3,
+        busnum: 7,
+        devnum: 3,
+        root_port: 1,
+        route: 0x2,
+        devpath: String::from("1.2"),
+        speed: PortSpeed::High,
+        descriptor: descriptor(0x0204, 0x6025),
+        configs: alloc::vec![alloc::vec![9, 2, 9, 0, 0, 1, 0, 0x80, 50]],
+        config: 1,
+    });
+    dev.parent_slot = Some(9);
+    let dev = usbdev::__insert_dev_for_test(dev);
+    let key = (dev.controller, dev.slot, dev.generation);
+    let suspends = |driver: &'static str, quirks| {
+        usb_quirks::set(key, quirks);
+        crate::usb_power::track(&dev);
+        let owner = Owner::Driver(driver);
+        let _ = dev.claim(0, owner.clone());
+        let delays = crate::usb_power::idle_delays(6);
+        dev.release(0, &owner);
+        crate::usb_power::delay_for(&delays, 9, 2).is_some()
+    };
+    let cases = [
+        ("usb-storage", 0, true),
+        ("usb-storage", RESET_RESUME, true),
+        ("uvcvideo", RESET_RESUME, true),
+        // The device has no remote wakeup.
+        ("cdc_ether", 0, false),
+        // These do not resume their port, so it stays on.
+        ("hub", 0, false),
+        ("snd-usb-audio", 0, false),
+        ("narf_module", 0, false),
+    ];
+    let wrong = cases
+        .iter()
+        .any(|&(driver, quirks, want)| suspends(driver, quirks) != want);
+    let resets = (
+        crate::usb_power::resets_on_resume(6, 9, 2),
+        crate::usb_power::slot_on(6, 9, 2),
+    );
+    usbdev::__reset_for_test();
+    crate::usb_power::__reset_for_test();
+    usb_quirks::__reset_for_test();
+    if wrong {
+        return TestResult::Fail("the idle pass does not follow the drivers");
+    }
+    if resets != (None, Some(3)) {
+        return TestResult::Fail("a device without the quirk gets a reset at its resume");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/quirks", smoke_usb_quirks_drivers_keep_awake);

@@ -614,6 +614,9 @@ narf_usb_serial_register(dev, family, kick, cookie, out_port) -> i32
 narf_usb_serial_tx(dev, port, buf, len, out_len) -> i32
 narf_usb_serial_rx(dev, port, data, len) -> i32
 narf_usb_wait(dev, urb, timeout_ns) -> i32
+narf_usb_autopm_get(dev, callback, cookie, out_urb) -> i32
+narf_usb_autopm_put(dev) -> i32
+narf_usb_needs_remote_wakeup(dev, on) -> i32
 narf_usb_set_interface(dev, iface, alt, callback, cookie, out_urb) -> i32
 narf_usb_video_register(dev, vs_iface, event, cookie, out_node) -> i32
 narf_usb_video_request(dev, node, out[4]) -> i32
@@ -685,6 +688,10 @@ All eighteen require `BusDevice`. Their path is `kabi.rs` → `narf_bus::module_
   next extension.
   A storage module instead publishes a disk through the
   [block datapath](#block-datapath).
+- **Runtime PM.** A driver that registers with flag 32 supports autosuspend.
+  Its device may suspend after its idle time if no request is pending, no disk
+  request runs and nobody holds a `narf_usb_autopm_get`. That call is a
+  request too, because it may have to wake the device first.
 - **Synchronous waits for synchronous callers.** A block request callback
   must finish its request before returning, and it may run inside an
   executor poll, so it cannot wait for the per-context pump task.

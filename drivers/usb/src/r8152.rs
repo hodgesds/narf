@@ -7554,6 +7554,14 @@ fn probe(device: Arc<USBDevice>, hub_port: Option<(u8, u8)>) -> Result<(), UsbPr
     Ok(())
 }
 
+/// Whether the driver has the device in `slot_id`.
+pub(crate) fn is_bound(controller: u8, slot_id: u8) -> bool {
+    RTL_DEVICES
+        .lock()
+        .iter()
+        .any(|d| (d.controller, d.slot_id) == (controller, slot_id) && !d.detached)
+}
+
 /// Detach hook for a slot: tombstone every RTL record bound to
 /// it and unregister its net iface. Its tasks end;
 /// TX resolves to `None` instead of retargeting a later device

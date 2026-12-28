@@ -426,6 +426,44 @@ fn errno_to_io(rc: i32) -> BlockIoError {
     }
 }
 
+/// The device of a disk, kept awake for one request (`scsi_autopm_get_device`).
+struct Awake {
+    /// The device is a USB one, which runtime PM may suspend.
+    usb: Option<(u64, u64)>,
+}
+
+impl Awake {
+    fn new(disk: &Disk) -> Result<Self, BlockIoError> {
+        let (owner, token) = (disk.owner, disk.token);
+        let awake = match narf_bus::module_usb::autopm_get_now(owner, token) {
+            // Not a USB device, or one that is gone, as the request finds out.
+            ENODEV => return Ok(Self { usb: None }),
+            rc if rc < 0 => return Err(errno_to_io(rc)),
+            rc => (
+                rc != 0,
+                Self {
+                    usb: Some((owner, token)),
+                },
+            ),
+        };
+        match awake {
+            // Its driver has yet to take it up again.
+            (true, _) if !crate::module_pm::resume_after_reset(owner, token) => {
+                Err(BlockIoError::DriverError)
+            }
+            (_, awake) => Ok(awake),
+        }
+    }
+}
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        if let Some((owner, token)) = self.usb {
+            let _ = narf_bus::module_usb::autopm_put(owner, token);
+        }
+    }
+}
+
 struct ModuleDisk(narf_lib::tcb_arena::TcbArc<Disk>);
 
 impl core::fmt::Debug for ModuleDisk {
@@ -491,6 +529,13 @@ impl ModuleDisk {
         // so the slot is never held by the same call chain.
         let nested = crate::symbols::current_execution_id().0 == disk.owner;
         self.take()?;
+        let awake = match Awake::new(disk) {
+            Ok(awake) => awake,
+            Err(e) => {
+                disk.busy.store(false, Ordering::Release);
+                return Err(e);
+            }
+        };
         let id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
         ACTIVE.lock().push(Active {
             id,
@@ -508,6 +553,7 @@ impl ModuleDisk {
             crate::call_in_module_context(disk.owner, || request(cookie, id, op, lba, count))
         };
         ACTIVE.lock().retain(|a| a.id != id);
+        drop(awake);
         disk.busy.store(false, Ordering::Release);
         if rc == 0 {
             Ok(())

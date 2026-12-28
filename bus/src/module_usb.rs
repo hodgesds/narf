@@ -40,6 +40,12 @@ pub const MATCH_ALL: u16 =
 /// device's RESUME callback says so (`narf_register_device_pm`). Without the
 /// flag such a device is unbound and probed again.
 pub const DRIVER_RESET_RESUME: u16 = 1 << 4;
+/// Not a match: the driver supports autosuspend (Linux `struct usb_driver`).
+/// Runtime PM may suspend its device when nobody holds a reference
+/// ([`autopm_get`]), no request of it is pending and its disks are idle.
+/// Without the flag the device stays awake while the driver has it.
+pub const DRIVER_SUPPORTS_AUTOSUSPEND: u16 = 1 << 5;
+const DRIVER_FLAGS: u16 = DRIVER_RESET_RESUME | DRIVER_SUPPORTS_AUTOSUSPEND;
 
 /// One validated module match entry. Fields a flag does not select are
 /// "match any"; without [`MATCH_VENDOR_PRODUCT`] the VID/PID are 0, the USB
@@ -53,6 +59,8 @@ pub struct ModuleUsbMatch {
     pub protocol: Option<u8>,
     /// [`DRIVER_RESET_RESUME`] was set.
     pub reset_resume: bool,
+    /// [`DRIVER_SUPPORTS_AUTOSUSPEND`] was set.
+    pub supports_autosuspend: bool,
 }
 
 impl ModuleUsbMatch {
@@ -67,7 +75,7 @@ impl ModuleUsbMatch {
         subclass: u8,
         protocol: u8,
     ) -> Result<Self, i32> {
-        if flags & MATCH_ALL == 0 || flags & !(MATCH_ALL | DRIVER_RESET_RESUME) != 0 {
+        if flags & MATCH_ALL == 0 || flags & !(MATCH_ALL | DRIVER_FLAGS) != 0 {
             return Err(-22);
         }
         let by_id = flags & MATCH_VENDOR_PRODUCT != 0;
@@ -81,6 +89,7 @@ impl ModuleUsbMatch {
             subclass: (flags & MATCH_INT_SUBCLASS != 0).then_some(subclass),
             protocol: (flags & MATCH_INT_PROTOCOL != 0).then_some(protocol),
             reset_resume: flags & DRIVER_RESET_RESUME != 0,
+            supports_autosuspend: flags & DRIVER_SUPPORTS_AUTOSUSPEND != 0,
         })
     }
 }
@@ -258,6 +267,14 @@ pub struct Datapath {
     pub take_reset: fn(owner: u64, token: u64) -> bool,
     /// See [`rebind`].
     pub rebind: fn(owner: u64, token: u64),
+    /// See [`autopm_get`].
+    pub autopm_get: fn(owner: u64, token: u64, done: Completion) -> Result<u64, i32>,
+    /// See [`autopm_get_now`].
+    pub autopm_get_now: fn(owner: u64, token: u64) -> i32,
+    /// See [`autopm_put`].
+    pub autopm_put: fn(owner: u64, token: u64) -> i32,
+    /// See [`needs_remote_wakeup`].
+    pub needs_remote_wakeup: fn(owner: u64, token: u64, on: bool) -> i32,
 }
 
 static DATAPATH: AtomicUsize = AtomicUsize::new(0);
@@ -508,6 +525,41 @@ pub fn take_reset(owner: u64, token: u64) -> bool {
 pub fn rebind(owner: u64, token: u64) {
     if let Ok(d) = datapath() {
         (d.rebind)(owner, token);
+    }
+}
+
+/// `usb_autopm_get_interface`: the driver uses the device from now on, so that
+/// runtime PM does not suspend it until [`autopm_put`]. The request that this
+/// returns ends once the device is awake. Its length is 1 if the device was
+/// reset to wake it: its address, configuration and endpoints are set up, and
+/// the rest of its state is gone. If it fails, no reference is held.
+pub fn autopm_get(owner: u64, token: u64, done: Completion) -> Result<u64, i32> {
+    (datapath()?.autopm_get)(owner, token, done)
+}
+
+/// [`autopm_get`] for a kernel user of the device that cannot await, such as a
+/// request to the driver's disk. 1 if the device was reset, 0, or an errno.
+pub fn autopm_get_now(owner: u64, token: u64) -> i32 {
+    match datapath() {
+        Ok(d) => (d.autopm_get_now)(owner, token),
+        Err(e) => e,
+    }
+}
+
+/// `usb_autopm_put_interface`: the end of one [`autopm_get`].
+pub fn autopm_put(owner: u64, token: u64) -> i32 {
+    match datapath() {
+        Ok(d) => (d.autopm_put)(owner, token),
+        Err(e) => e,
+    }
+}
+
+/// `intf->needs_remote_wakeup`: whether the device has to wake the host by
+/// itself while runtime PM has suspended it. One that cannot stays awake.
+pub fn needs_remote_wakeup(owner: u64, token: u64, on: bool) -> i32 {
+    match datapath() {
+        Ok(d) => (d.needs_remote_wakeup)(owner, token, on),
+        Err(e) => e,
     }
 }
 

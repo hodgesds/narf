@@ -786,6 +786,27 @@ fn open_files() -> Vec<Arc<Shared>> {
     open.iter().filter_map(Weak::upgrade).collect()
 }
 
+/// Whether a program has the node of the device in `slot` open and did not
+/// allow it to suspend (`usbdev_open` holds a reference).
+pub(crate) fn keeps_awake(controller: u8, slot: u8) -> bool {
+    open_files().iter().any(|file| {
+        matches!(&file.target, Target::Device(d) if (d.controller, d.slot) == (controller, slot))
+            && !file.state.lock().suspend_allowed
+    })
+}
+
+/// `usbfs_notify_resume` for the device in `slot`, or for all of `controller`:
+/// USBDEVFS_WAIT_FOR_RESUME returns.
+pub(crate) fn notify_resume(controller: u8, slot: Option<u8>) {
+    for file in open_files() {
+        if let Target::Device(d) = &file.target {
+            if d.controller == controller && slot.is_none_or(|slot| slot == d.slot) {
+                file.state.lock().not_yet_resumed = false;
+            }
+        }
+    }
+}
+
 /// `usbfs`'s `driver_disconnect` for an unbind the kernel forces (a
 /// deauthorized interface or device): the file holding interface `ifnum`
 /// of `dev` loses it and its URBs on it. The file stays open.
@@ -1421,6 +1442,12 @@ impl Shared {
         if !self.connected() {
             return Err(ENODEV);
         }
+        if let Target::Device(dev) = &self.target {
+            // The reference of `usbdev_open` or `proc_forbid_suspend`.
+            if cmd == USBDEVFS_FORBID_SUSPEND || !self.state.lock().suspend_allowed {
+                crate::usb_power::autoresume(dev).await;
+            }
+        }
         let r = match cmd {
             USBDEVFS_CONTROL => self.proc_control(arg, ctx).await,
             USBDEVFS_BULK => self.proc_bulk(arg, ctx).await,
@@ -1448,14 +1475,14 @@ impl Shared {
             USBDEVFS_CLAIM_PORT => self.proc_claim_port(arg, ctx),
             USBDEVFS_RELEASE_PORT => self.proc_release_port(arg, ctx),
             USBDEVFS_GET_CAPABILITIES => {
-                // No MMAP, no streams and no SUSPEND (this usbfs behaves as
-                // a !CONFIG_PM kernel); no BULK_CONTINUATION, as on every
+                // No MMAP and no streams; no BULK_CONTINUATION, as on every
                 // xHCI host (`no_stop_on_short`); no scatter-gather.
                 let caps = CAP_ZERO_PACKET
                     | CAP_NO_PACKET_SIZE_LIM
                     | CAP_REAP_AFTER_DISCONNECT
                     | CAP_DROP_PRIVILEGES
-                    | CAP_CONNINFO_EX;
+                    | CAP_CONNINFO_EX
+                    | CAP_SUSPEND;
                 put(ctx, arg, &caps.to_le_bytes()).map(|()| 0)
             }
             USBDEVFS_DISCONNECT_CLAIM => self.proc_disconnect_claim(arg, ctx).await,
@@ -1470,7 +1497,6 @@ impl Shared {
             }
             USBDEVFS_GET_SPEED => Ok(u64::from(self.target.speed())),
             USBDEVFS_FORBID_SUSPEND => {
-                // `usb_autoresume_device` cannot fail without CONFIG_PM.
                 self.state.lock().suspend_allowed = false;
                 Ok(0)
             }
@@ -2330,9 +2356,12 @@ impl Shared {
     }
 
     async fn proc_wait_for_resume(&self) -> Result<u64, i32> {
-        // Without CONFIG_PM nothing suspends: the wait ends on disconnect.
-        while self.state.lock().not_yet_resumed {
+        // Until `notify_resume`, or the disconnect.
+        while self.state.lock().not_yet_resumed && self.connected() {
             narf_time::sleep_ms(10).await;
+        }
+        if !self.connected() {
+            return Err(ENODEV);
         }
         self.state.lock().suspend_allowed = false;
         Ok(0)

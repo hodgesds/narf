@@ -32,6 +32,8 @@ use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::TaskId;
 use narf_time::Deadline;
 
 use crate::attach::{self, HUBS};
@@ -589,6 +591,114 @@ async fn restart_hub(xhci: &Xhci, dev: &UsbDev, config: &[u8]) -> bool {
     binding.suspended_downstream = 0;
     true
 }
+
+// ── Runtime PM ──────────────────────────────────────────────────────
+
+/// A device that a task resets because its port resumed.
+struct InReset {
+    controller: u8,
+    slot: u8,
+    task: TaskId,
+}
+
+static IN_RESET: IrqSafeSpinLock<Vec<InReset>> = IrqSafeSpinLock::new(Vec::new());
+
+/// The right to resume a device that needs a reset then. Until it is dropped,
+/// the other tasks that want the device wait in [`wait_for_reset`].
+pub(crate) struct ResumeTurn {
+    controller: u8,
+    slot: u8,
+}
+
+impl ResumeTurn {
+    /// `None` if another task has it.
+    pub(crate) fn take(controller: u8, slot: u8) -> Option<Self> {
+        let mut resets = IN_RESET.lock();
+        if resets
+            .iter()
+            .any(|r| (r.controller, r.slot) == (controller, slot))
+        {
+            return None;
+        }
+        resets.push(InReset {
+            controller,
+            slot,
+            task: narf_scheduler::current_task_id(),
+        });
+        Some(Self { controller, slot })
+    }
+}
+
+impl Drop for ResumeTurn {
+    fn drop(&mut self) {
+        let me = (self.controller, self.slot);
+        IN_RESET.lock().retain(|r| (r.controller, r.slot) != me);
+    }
+}
+
+/// How long a task waits for the reset by another one.
+const RESET_WAIT_MS: u64 = 40_000;
+
+/// Whether a task other than the running one resets the device in `slot`. The
+/// one that does has its drivers use the device meanwhile.
+fn others_reset(controller: u8, slot: impl Fn() -> Option<u8>) -> bool {
+    let resets = IN_RESET.lock();
+    if resets.is_empty() {
+        return false;
+    }
+    let (me, slot) = (narf_scheduler::current_task_id(), slot());
+    resets
+        .iter()
+        .any(|r| r.controller == controller && Some(r.slot) == slot && r.task != me)
+}
+
+/// Wait while another task resets the device on port `port` of the hub in
+/// `hub_slot`.
+pub(crate) async fn wait_for_reset(controller: u8, hub_slot: u8, port: u8) {
+    let slot = || usb_power::slot_on(controller, hub_slot, port);
+    let deadline = Deadline::after_ms(RESET_WAIT_MS);
+    while others_reset(controller, slot) && !deadline.expired() {
+        narf_time::sleep_ms(1).await;
+    }
+}
+
+/// `usb_port_resume` of a device with `USB_QUIRK_RESET_RESUME`: its port is
+/// awake again, and now it is reset, and its drivers go on with it. A device
+/// that does not come back is disconnected, and the supervisor looks at the
+/// port again.
+///
+/// Boxed with a named type: the drivers use the resume of a port themselves.
+pub(crate) fn after_port_resume<'a>(
+    xhci: &'a Xhci,
+    slot: u8,
+) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+    Box::pin(async move {
+        let controller = xhci.id();
+        let Some(dev) = usbdev::find(controller, slot) else {
+            return;
+        };
+        let mut unbound = let_go(&dev).await;
+        // `restore` finds out if it did not go.
+        let _ = xhci.give_back_slot(slot).await;
+        if Box::pin(restore(xhci, &dev, Deadline::after_ms(CONNECT_MS))).await {
+            if let Some(config) = dev.active_config() {
+                unbound.extend(Box::pin(hid::raw::reset_resume(&dev, config)).await);
+            }
+            for iface in unbound {
+                usb_authorization::rebind_interface(&dev, iface);
+            }
+            return;
+        }
+        disconnect(&dev);
+        usb_authorization::port_disconnected(controller, dev.root_port, dev.route);
+        if let Some((hub, port)) = dev.hub_port() {
+            attach::forget_child(controller, hub, port);
+        }
+        xhci.request_port_check();
+    })
+}
+
+// ── A system sleep, continued ───────────────────────────────────────
 
 /// Take apart what does not go on, after a reset of the controller, which freed
 /// every slot.

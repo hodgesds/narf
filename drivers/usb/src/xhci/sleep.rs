@@ -568,6 +568,12 @@ impl Xhci {
         self.wake_supervisor();
     }
 
+    /// Have the supervisor look at every port, as after a sleep.
+    pub(crate) fn request_port_check(&self) {
+        self.sleep.check_ports.store(true, Ordering::SeqCst);
+        self.wake_supervisor();
+    }
+
     /// Whether the supervisor has yet to look at the ports after a sleep.
     pub(crate) fn port_check_pending(&self) -> bool {
         self.sleep.check_ports.load(Ordering::SeqCst)
