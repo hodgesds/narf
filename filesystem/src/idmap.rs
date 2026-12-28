@@ -1672,6 +1672,10 @@ impl IoctlContext for IdmappedContext<'_> {
         self.inner.nonblocking()
     }
 
+    fn in_compat_syscall(&self) -> bool {
+        self.inner.in_compat_syscall()
+    }
+
     fn writable(&self) -> bool {
         self.inner.writable()
     }

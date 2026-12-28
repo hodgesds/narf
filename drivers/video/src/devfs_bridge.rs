@@ -932,6 +932,8 @@ pub mod v4l2_tests {
     use narf_memory::address_space::UserPagePin;
     use narf_memory::frame::{alloc_frame, free_frame, PhysFrame};
 
+    mod compat32;
+
     /// Base user-address the mock copies to/from (nonzero, like a real arg).
     const ARG: u64 = 512;
 
@@ -953,6 +955,8 @@ pub mod v4l2_tests {
     struct Mock {
         mem: IrqSafeSpinLock<Vec<u8>>,
         nonblock: bool,
+        /// The caller is a 32-bit program.
+        compat: bool,
         /// Files "installed" via `install_file`, indexed by returned fd.
         installed: IrqSafeSpinLock<Vec<Arc<dyn FileOps>>>,
         /// The pages that are mapped at [`PAGES`].
@@ -974,6 +978,7 @@ pub mod v4l2_tests {
             Self {
                 mem: IrqSafeSpinLock::new(vec![0u8; 8192]),
                 nonblock,
+                compat: false,
                 installed: IrqSafeSpinLock::new(Vec::new()),
                 pages: Vec::new(),
             }
@@ -1036,6 +1041,9 @@ pub mod v4l2_tests {
         }
         fn nonblocking(&self) -> bool {
             self.nonblock
+        }
+        fn in_compat_syscall(&self) -> bool {
+            self.compat
         }
         fn install_file(&self, file: Arc<dyn FileOps>, _cloexec: bool) -> Result<i32, FsError> {
             let mut t = self.installed.lock();

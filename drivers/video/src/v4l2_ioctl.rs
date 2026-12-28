@@ -45,7 +45,7 @@
 //! - `VIDIOC_ENUMINPUT` / `G_INPUT` / `S_INPUT`.
 //! - `VIDIOC_G_PRIORITY` / `S_PRIORITY`.
 //!
-//! ## Linux reference (validated against `/usr/src/linux` v7.0.0-rc3)
+//! ## Linux reference (v7.4)
 //!
 //! - `include/uapi/linux/videodev2.h` — ioctl numbers and struct layouts.
 //! - `include/uapi/asm-generic/ioctl.h` — `_IOC` bit encoding.
@@ -88,6 +88,9 @@ use narf_memory::PhysAddr;
 use crate::devfs_bridge::VideoDevice;
 use crate::uvc::commit::VsProbeCommit;
 use crate::uvc::{ControlId, RawFormat};
+
+#[path = "compat_ioctl32.rs"]
+mod compat32;
 
 // ── Linux errno values (asm-generic/errno-base.h, errno.h) ─────────────────
 
@@ -1542,7 +1545,8 @@ fn expbuf(
 /// Mirrors `video_usercopy`: copy the `_IOC_SIZE(cmd)` user struct into a
 /// kernel staging buffer (when the command carries a write direction), run the
 /// handler against it, then copy it back out (when the command carries a read
-/// direction and the handler succeeded).
+/// direction and the handler succeeded). A 32-bit caller's structures are
+/// converted on the way ([`compat32`]).
 ///
 /// Returns `Ok(0)` on success, `Ok(-errno as u64)` for a V4L2-level failure,
 /// or propagates [`FsError::BadAddress`] (→ `EFAULT`) on a user-pointer fault.
@@ -1559,10 +1563,30 @@ pub fn dispatch<'a>(
         if dev.lock().disconnected {
             return Ok(errno(ENODEV));
         }
+        // `v4l2_translate_cmd`
+        let asked = cmd;
+        let cmd = if ctx.in_compat_syscall() {
+            compat32::translate(asked)
+        } else {
+            asked
+        };
         let dir = ioc_dir(cmd);
         let mut buf = vec![0u8; ioc_size(cmd)];
         if dir & IOC_WRITE != 0 {
-            ctx.read(arg, &mut buf)?;
+            let input = copied_in(cmd);
+            if cmd == asked {
+                ctx.read(arg, &mut buf[..input])?;
+            } else {
+                let read = compat32::get(ctx, arg, asked, &mut buf)?;
+                if read != 0 {
+                    return Ok(read);
+                }
+                buf[input..].fill(0);
+            }
+        }
+        let refused = check_array(ctx, cmd, &buf)?;
+        if refused != 0 {
+            return Ok(refused);
         }
 
         if is_control_request(cmd) {
@@ -1589,15 +1613,76 @@ pub fn dispatch<'a>(
         if is_queue_request(cmd) {
             wait_for_release(&dev).await;
         }
-        let ret = handle(&dev, cmd, &mut buf, arg, ctx, &events).await?;
+        let ret = handle(&dev, cmd, &mut buf, ctx, &events).await?;
         // The caller's memory may take a while to come.
         drop(turn);
 
-        if ret == 0 && dir & IOC_READ != 0 {
-            ctx.write(arg, &buf)?;
+        let answers = ret == 0 || is_ext_ctrls(cmd) && ret != errno(ENOTTY);
+        if dir & IOC_READ != 0 && answers {
+            if cmd == asked {
+                ctx.write(arg, &buf)?;
+            } else {
+                compat32::put(ctx, arg, asked, &buf)?;
+            }
         }
         Ok(ret)
     })
+}
+
+/// The requests with `INFO_FL_ALWAYS_COPY` that a camera has: the application
+/// gets `error_idx` when they fail.
+fn is_ext_ctrls(cmd: u32) -> bool {
+    matches!(
+        cmd,
+        VIDIOC_G_EXT_CTRLS | VIDIOC_S_EXT_CTRLS | VIDIOC_TRY_EXT_CTRLS
+    )
+}
+
+/// `INFO_FL_CLEAR`: how much of its structure a request takes from the caller.
+/// The rest is for the answer and starts as zeros.
+fn copied_in(cmd: u32) -> usize {
+    match cmd {
+        VIDIOC_QUERYBUF => 76,               // up to length
+        VIDIOC_EXPBUF => 16,                 // up to flags
+        VIDIOC_G_PARM => 4,                  // type
+        VIDIOC_ENUMINPUT => 4,               // index
+        VIDIOC_G_CTRL => 4,                  // id
+        VIDIOC_QUERYCTRL => 4,               // id
+        VIDIOC_QUERY_EXT_CTRL => 4,          // id
+        VIDIOC_QUERYMENU => 8,               // up to index
+        VIDIOC_CROPCAP | VIDIOC_G_CROP => 4, // type
+        VIDIOC_G_SELECTION => 28,            // up to r
+        VIDIOC_ENUM_FRAMESIZES => 8,         // up to pixel_format
+        VIDIOC_ENUM_FRAMEINTERVALS => 16,    // up to height
+        _ => ioc_size(cmd),
+    }
+}
+
+/// `check_array_args`: the array that the structure `b` of a request points to
+/// has a limit, and has to be there. The planes of a multi-planar buffer are looked
+/// at before the queue, which has none, refuses the buffer. [`ext_ctrls`] reads the
+/// controls itself.
+fn check_array(ctx: &dyn IoctlContext, cmd: u32, b: &[u8]) -> Result<u64, FsError> {
+    const VIDEO_MAX_PLANES: usize = 8;
+    if is_ext_ctrls(cmd) && rd_u32(b, 4) > V4L2_CID_MAX_CTRLS {
+        return Ok(errno(EINVAL));
+    }
+    if matches!(
+        cmd,
+        VIDIOC_PREPARE_BUF | VIDIOC_QUERYBUF | VIDIOC_QBUF | VIDIOC_DQBUF
+    ) && matches!(rd_u32(b, 4), 9 | 10)
+    {
+        let planes = rd_u32(b, 72) as usize;
+        if planes > VIDEO_MAX_PLANES {
+            return Ok(errno(EINVAL));
+        }
+        // `struct v4l2_plane`, and `struct v4l2_plane32`.
+        let size = if ctx.in_compat_syscall() { 60 } else { 64 };
+        if planes != 0 {
+            ctx.read(rd_u64(b, 64), &mut vec![0u8; planes * size])?;
+        }
+    }
+    Ok(0)
 }
 
 /// The requests with `INFO_FL_PRIO`: those that change what others see.
@@ -1678,7 +1763,6 @@ async fn handle(
     dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
     cmd: u32,
     b: &mut [u8],
-    arg: u64,
     ctx: &dyn IoctlContext,
     events: &Arc<IrqSafeSpinLock<FdEvents>>,
 ) -> Result<u64, FsError> {
@@ -1732,9 +1816,9 @@ async fn handle(
         VIDIOC_QUERYCTRL => queryctrl(dev, b),
         VIDIOC_QUERY_EXT_CTRL => query_ext_ctrl(dev, b),
         VIDIOC_QUERYMENU => querymenu(dev, b),
-        VIDIOC_G_EXT_CTRLS => ext_ctrls(dev, b, arg, ctx, ExtCtrlOp::Get, events).await?,
-        VIDIOC_S_EXT_CTRLS => ext_ctrls(dev, b, arg, ctx, ExtCtrlOp::Set, events).await?,
-        VIDIOC_TRY_EXT_CTRLS => ext_ctrls(dev, b, arg, ctx, ExtCtrlOp::Try, events).await?,
+        VIDIOC_G_EXT_CTRLS => ext_ctrls(dev, b, ctx, ExtCtrlOp::Get, events).await?,
+        VIDIOC_S_EXT_CTRLS => ext_ctrls(dev, b, ctx, ExtCtrlOp::Set, events).await?,
+        VIDIOC_TRY_EXT_CTRLS => ext_ctrls(dev, b, ctx, ExtCtrlOp::Try, events).await?,
         VIDIOC_SUBSCRIBE_EVENT => subscribe_event(dev, b, events),
         VIDIOC_UNSUBSCRIBE_EVENT => unsubscribe_event(b, events),
         VIDIOC_DQEVENT => dqevent(dev, b, ctx, events).await?,
@@ -2920,20 +3004,17 @@ fn check_which(op: ExtCtrlOp, which: u32, wanted: &[(u32, i32)]) -> Result<(), u
 
 /// `VIDIOC_G/S/TRY_EXT_CTRLS`: the `v4l2_ext_controls` in `b`, whose controls
 /// are in an array in the caller's memory. All of the request is written back,
-/// also if it fails, so that the application sees where.
+/// also if it fails, so that the application sees where. The array is the same in
+/// the 32-bit ABI.
 async fn ext_ctrls(
     dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
     b: &mut [u8],
-    arg: u64,
     ctx: &dyn IoctlContext,
     op: ExtCtrlOp,
     events: &Arc<IrqSafeSpinLock<FdEvents>>,
 ) -> Result<u64, FsError> {
     let (which, count) = (rd_u32(b, 0), rd_u32(b, 4));
     let address = rd_u64(b, 24);
-    if count > V4L2_CID_MAX_CTRLS {
-        return Ok(errno(EINVAL));
-    }
     let mut array = vec![0u8; count as usize * SZ_EXT_CONTROL];
     if count != 0 {
         ctx.read(address, &mut array)?;
@@ -2958,7 +3039,6 @@ async fn ext_ctrls(
     if count != 0 {
         ctx.write(address, &array)?;
     }
-    ctx.write(arg, b)?;
     Ok(ret)
 }
 
