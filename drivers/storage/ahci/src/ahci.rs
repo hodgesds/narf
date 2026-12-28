@@ -440,6 +440,8 @@ pub struct Ahci {
     /// (and the shared, never-issued command list they point at).
     /// Kept for the HBA's lifetime: a port may post a FIS late.
     _init_dma: Option<DmaBuffer>,
+    /// What firmware had programmed at bring-up.
+    config: HbaConfig,
     /// Serialises synchronous transfers (and this controller's
     /// scratch / transfer-buffer contents) across callers. Spun on
     /// WITHOUT masking interrupts — see
@@ -682,27 +684,43 @@ pub fn hba_global_init(regs: &impl AhciRegs) -> Result<HbaConfig, AhciError> {
     if !enable_ahci(regs) {
         return Err(AhciError::AhciEnableFailed);
     }
-    // ahci_restore_initial_config.
-    regs.write32(HBA_CAP, cap);
-    if cap2 != 0 {
-        regs.write32(HBA_CAP2, cap2);
-    }
-    regs.write32(HBA_PI, saved_pi);
-    let _ = regs.read32(HBA_PI); // flush
-    for (n, &bits) in saved_port_cmd.iter().enumerate() {
-        if port_map & (1 << n) != 0 {
-            let off = PORT_BASE_OFF + n as u64 * PORT_STRIDE;
-            regs.write32(off + PORT_CMD, bits);
-        }
-    }
-    Ok(HbaConfig {
+    let config = HbaConfig {
         cap,
         cap2,
         vs,
         port_map,
         saved_port_cmd,
         handoff,
-    })
+    };
+    restore_initial_config(regs, &config, saved_pi);
+    Ok(config)
+}
+
+/// `ahci_restore_initial_config`: the registers that firmware programs once.
+fn restore_initial_config(regs: &impl AhciRegs, config: &HbaConfig, pi: u32) {
+    regs.write32(HBA_CAP, config.cap);
+    if config.cap2 != 0 {
+        regs.write32(HBA_CAP2, config.cap2);
+    }
+    regs.write32(HBA_PI, pi);
+    let _ = regs.read32(HBA_PI); // flush
+    for (n, &bits) in config.saved_port_cmd.iter().enumerate() {
+        if config.port_map & (1 << n) != 0 {
+            let off = PORT_BASE_OFF + n as u64 * PORT_STRIDE;
+            regs.write32(off + PORT_CMD, bits);
+        }
+    }
+}
+
+/// [`hba_global_init`] of an HBA that comes back from a system sleep. D3 can
+/// reset the registers that only firmware programs, so they get what `config`
+/// found in them at probe first, as `hpriv->saved_cap` and the like in Linux.
+pub fn hba_reinit(regs: &impl AhciRegs, config: &HbaConfig) -> Result<HbaConfig, AhciError> {
+    if !enable_ahci(regs) {
+        return Err(AhciError::AhciEnableFailed);
+    }
+    restore_initial_config(regs, config, config.port_map);
+    hba_global_init(regs)
 }
 
 /// SATA link debounce timing `{ interval, duration, timeout }` in ms
@@ -991,6 +1009,14 @@ pub fn hba_enable_irq(regs: &impl AhciRegs) {
     regs.write32(HBA_GHC, ghc | GHC_AE | GHC_IE);
 }
 
+/// `ahci_pci_disable_interrupts`: AHCI 1.1 §8.3.3 wants the HBA's interrupts
+/// off before the function goes to D3.
+pub fn hba_disable_irq(regs: &impl AhciRegs) {
+    let ghc = regs.read32(HBA_GHC);
+    regs.write32(HBA_GHC, ghc & !GHC_IE);
+    let _ = regs.read32(HBA_GHC); // flush
+}
+
 /// Stop a port's command engine and FIS receive — clear PORT_CMD.ST and
 /// FRE and wait (500 ms) for CR and FR to clear. Required before CLB / FB
 /// are reprogrammed or the memory they point at is released.
@@ -1084,6 +1110,7 @@ impl Ahci {
             block_port: 0,
             capacity: 0,
             _init_dma: None,
+            config: cfg,
             req_gate: AtomicBool::new(false),
             scratch: IrqSafeSpinLock::new(None),
             xfer: IrqSafeSpinLock::new(None),
@@ -5284,6 +5311,7 @@ fn ahci_suspend_controller(ctrl: &Ahci) -> Result<(), narf_power::device_pm::Dev
         // SAFETY: same ownership.
         let _ = unsafe { ctrl.port_idle(disk.port) };
     }
+    hba_disable_irq(&Abar(&ctrl.mmio));
     Ok(())
 }
 
@@ -5317,7 +5345,8 @@ fn ahci_resume_controller(ctrl: &Ahci) -> Result<(), narf_power::device_pm::Devi
         ._init_dma
         .as_ref()
         .map(|b| (b.dma_addr().raw(), b.dma_addr_at(INIT_FIS_BASE).raw()));
-    let cfg = hba_global_init(&Abar(&ctrl.mmio)).map_err(|_| DeviceSuspendError::DriverError)?;
+    let cfg =
+        hba_reinit(&Abar(&ctrl.mmio), &ctrl.config).map_err(|_| DeviceSuspendError::DriverError)?;
     let ports = bring_up_ports(
         &Abar(&ctrl.mmio),
         cfg.cap,

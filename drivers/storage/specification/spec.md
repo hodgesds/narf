@@ -499,7 +499,9 @@ All driver code is derived strictly from the references below.
   block adapter advertising Discard only for TRIM-capable disks (#841).
   The driver registers `ahci` with the `power` device_pm fan-out:
   suspend flushes + idles every published disk (failure aborts the
-  suspend), resume re-runs the HBA init sequence and revalidates each
+  suspend) and turns the HBA's interrupts off for D3; resume writes the
+  registers that only firmware programs (CAP, CAP2, PI, the port capability
+  bits) back from bring-up, re-runs the HBA init sequence and revalidates each
   disk's capacity + sector size + model + serial (`disk_identity_matches`) before
   serving I/O again; a mismatch keeps the controller suspended
   rather than serving a stranger's disk under the old name (#932, #981). Only the
