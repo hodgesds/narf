@@ -54,6 +54,7 @@ fn smoke_abi_tcp_sysctl_ranges() -> TestResult {
     let keys = [
         ("core/somaxconn", (0, INT.1)),
         ("ipv4/tcp_max_syn_backlog", INT),
+        ("ipv4/tcp_max_tw_buckets", INT),
         ("ipv4/tcp_challenge_ack_limit", INT),
         ("ipv4/tcp_limit_output_bytes", INT),
         ("ipv4/tcp_reordering", INT),

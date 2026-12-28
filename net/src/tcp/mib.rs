@@ -27,6 +27,10 @@ pub enum Mib {
     SyncookiesFailed,
     /// `EmbryonicRsts`: half-open connections ended by a reset.
     EmbryonicRsts,
+    /// `TW`: connections that began to be kept after their end.
+    TimeWaited,
+    /// `TWKilled`: those kept for four seconds at most.
+    TimeWaitKilled,
     /// `PAWSActive`: answers to our SYN that echo a timestamp it did not
     /// carry.
     PawsActive,
@@ -122,6 +126,9 @@ pub enum Mib {
     DsackIgnoredDubious,
     /// `TCPDSACKRecvSegs`: segments D-SACKs reported.
     DsackRecvSegs,
+    /// `TCPTimeWaitOverflow`: those not kept because of
+    /// `net.ipv4.tcp_max_tw_buckets`.
+    TimeWaitOverflow,
     /// `TCPChallengeACK`: challenge ACKs sent (RFC 5961).
     ChallengeAck,
     /// `TCPSYNChallenge`: SYNs on an open connection that called for one.
@@ -159,6 +166,8 @@ const NAMES: [&str; COUNT] = [
     "SyncookiesRecv",
     "SyncookiesFailed",
     "EmbryonicRsts",
+    "TW",
+    "TWKilled",
     "PAWSActive",
     "PAWSEstab",
     "BeyondWindow",
@@ -202,6 +211,7 @@ const NAMES: [&str; COUNT] = [
     "TCPDSACKOfoRecv",
     "TCPDSACKIgnoredDubious",
     "TCPDSACKRecvSegs",
+    "TCPTimeWaitOverflow",
     "TCPChallengeACK",
     "TCPSYNChallenge",
     "TCPACKSkippedSynRecv",

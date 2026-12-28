@@ -158,6 +158,7 @@ use super::sack::{SackBlock, SackBook, SenderScoreboard};
 use super::socket_buf::{RecvBuf, SendBuf, DEFAULT_RCV_BUF, DEFAULT_SND_BUF};
 use super::state_machine::{DropCause, Shutdown, TcpState};
 use super::syncookies;
+use super::time_wait;
 use super::tunables;
 
 // ── Configuration constants ─────────────────────────────────────────
@@ -449,6 +450,8 @@ pub struct Tcb {
     /// TIME-WAIT expiry; for an orphaned FIN-WAIT-2 connection, its
     /// `tcp_fin_timeout` expiry.
     pub time_wait_deadline_cycles: u64,
+    /// Kept after its end: one of `tcp_max_tw_buckets`.
+    pub tw_place: Option<time_wait::Place>,
     /// The application closed its socket (Linux `SOCK_DEAD` / orphan).
     pub orphan: bool,
 
@@ -1393,6 +1396,7 @@ impl Tcb {
             defer_accept_listener: None,
             defer_accept_deadline_cycles: 0,
             time_wait_deadline_cycles: 0,
+            tw_place: None,
             orphan: false,
             fin_sent: false,
             fin_seq: 0,
@@ -2760,6 +2764,7 @@ pub fn remove_tcb(id: u32) {
         let timer = {
             let mut t = arc.lock();
             t.removed = true;
+            t.tw_place = None;
             t.timer
         };
         timer.shutdown();
@@ -4847,6 +4852,8 @@ fn arm_orphan_fin_wait2(t: &mut Tcb) {
                 // `tcp_time_wait(sk, TCP_FIN_WAIT2, tmo)`: no socket is left.
                 t.orphan_mark = None;
                 t.mem.uncount();
+                time_wait::begin(t, ns);
+                return;
             }
             t.time_wait_deadline_cycles = narf_scheduler::narf_time::now_cycles()
                 .wrapping_add(narf_scheduler::narf_time::ns_to_cycles(ns))
@@ -6681,11 +6688,8 @@ fn tick_time_wait(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
             && narf_scheduler::narf_time::now_cycles() >= t.time_wait_deadline_cycles
     };
     if due {
-        let mut t = arc.lock();
-        t.state = TcpState::Closed;
-        let id = t.id;
-        drop(t);
-        remove_tcb(id);
+        // What a socket has not read yet outlives the connection.
+        abort_tcb(arc, 0, DropCause::Graceful);
     }
 }
 
@@ -8281,7 +8285,7 @@ fn syn_challenge(t: &Tcb) -> Incoming {
 #[inline(never)]
 fn paws_failed(t: &mut Tcb, hdr: &TcpHeader, payload_len: usize, tsval: u32) -> Option<Incoming> {
     if t.state == TcpState::TimeWait {
-        restart_time_wait(t);
+        time_wait::restart(t);
         mib::count(t, Mib::PawsTimewait, 1);
         return Some(Incoming::Ack(Mib::AckSkippedTimeWait));
     }
@@ -9011,9 +9015,7 @@ fn handle_in_established(
 /// not read yet stay until it reads them or closes the socket.
 fn enter_time_wait(t: &mut Tcb) {
     t.state = TcpState::TimeWait;
-    t.time_wait_deadline_cycles = narf_scheduler::narf_time::now_cycles()
-        .wrapping_add(narf_scheduler::narf_time::ns_to_cycles(TIME_WAIT_NS));
-    t.tcp_timer_reduce();
+    time_wait::begin(t, TIME_WAIT_NS);
     let limit = t.send_buf.limit;
     t.send_buf = SendBuf::new(limit, t.snd_nxt);
     t.retx_queue = VecDeque::new();
@@ -9163,13 +9165,6 @@ fn handle_in_last_ack(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, parsed: 
     }
 }
 
-/// `inet_twsk_reschedule`: the 2*MSL of TIME-WAIT start over.
-fn restart_time_wait(t: &mut Tcb) {
-    t.time_wait_deadline_cycles = narf_scheduler::narf_time::now_cycles()
-        .wrapping_add(narf_scheduler::narf_time::ns_to_cycles(TIME_WAIT_NS));
-    t.tcp_timer_reduce();
-}
-
 /// The TIME-WAIT part of `tcp_timewait_state_process`: a segment with an ACK
 /// restarts the timer, and all but a bare ACK at RCV.NXT, a retransmitted FIN
 /// among them, are answered.
@@ -9181,7 +9176,7 @@ fn handle_in_time_wait(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, payload
         // with random sequence number <rcv_nxt. Do not reschedule in the last
         // case."
         if expected || hdr.flags & FLAG_ACK != 0 {
-            restart_time_wait(&mut t);
+            time_wait::restart(&mut t);
         }
         expected
     };

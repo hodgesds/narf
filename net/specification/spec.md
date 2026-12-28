@@ -2684,7 +2684,10 @@ SYN-ACK found a device to leave on. A child whose SYN-ACK finds none when it is
 due again ends, unless the peer has answered it and it waits for room in the
 accept queue. A SYN that reopens a TIME-WAIT connection is not limited by the
 SYN queue, and the new connection's initial sequence number is the old one's
-`SND.NXT` plus 65537. `tcp::mib` counts these steps per network namespace under
+`SND.NXT` plus 65537. A namespace keeps `net.ipv4.tcp_max_tw_buckets` connections
+in TIME-WAIT, or without a socket in FIN-WAIT-2 (`tcp::time_wait`,
+`inet_twsk_alloc`); the next one ends when it would get there. What a socket has not
+read yet it can read after TIME-WAIT too. `tcp::mib` counts these steps per network namespace under
 their `TcpExt` names in `/proc/net/netstat`. A listener ignores a segment with
 RST, resets one with ACK that opens nothing, and ignores a SYN that also carries
 FIN and one sent to a broadcast or multicast address.
@@ -3510,8 +3513,8 @@ reordering, buffers, congestion control). A new namespace has Linux's defaults
 `narf_lib::sysctl::ipv4::init_memory_limits(free, all)` sets what goes by the memory
 of the machine as `tcp_init` does. Linux's table of established connections has a
 bucket for each 128 KiB, rounded up to a power of two, from 512 to 524288;
-`tcp_max_syn_backlog` is a 128th of that and at least 128, `tcp_max_orphans` half of
-it. `tcp_rmem[2]` (at least 128 KiB, at most 32 MiB) and `tcp_wmem[2]` (64 KiB to
+`tcp_max_syn_backlog` is a 128th of that and at least 128, `tcp_max_tw_buckets` and
+`tcp_max_orphans` are half of it. `tcp_rmem[2]` (at least 128 KiB, at most 32 MiB) and `tcp_wmem[2]` (64 KiB to
 4 MiB) are a 128th of the free memory. There is no such table here:
 `tcp_ehash_entries` and `tcp_child_ehash_entries` are the size that the limits of a
 namespace go by.

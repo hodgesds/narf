@@ -126,6 +126,7 @@ pub(crate) fn install() {
         "core/somaxconn", somaxconn, 0, INT_MAX;
         // `proc_dointvec`.
         "ipv4/tcp_max_syn_backlog", max_syn_backlog, INT_MIN, INT_MAX;
+        "ipv4/tcp_max_tw_buckets", max_tw_buckets, INT_MIN, INT_MAX;
         "ipv4/tcp_challenge_ack_limit", challenge_ack_limit, INT_MIN, INT_MAX;
         "ipv4/tcp_limit_output_bytes", limit_output_bytes, INT_MIN, INT_MAX;
         "ipv4/tcp_reordering", reordering, INT_MIN, INT_MAX;

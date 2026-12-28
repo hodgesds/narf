@@ -133,6 +133,9 @@ macro_rules! tunables {
             /// sent in it.
             pub challenge_second: AtomicU64,
             pub challenge_count: AtomicU32,
+            /// `tcp_death_row.tw_refcount`: the connections kept after their end, at
+            /// most [`max_tw_buckets`](Self::max_tw_buckets).
+            pub tw_count: AtomicU32,
         }
 
         impl Tunables {
@@ -144,6 +147,7 @@ macro_rules! tunables {
                     wmem: [Value::new(4096), Value::new(16_384), Value::new(4 << 20)],
                     challenge_second: AtomicU64::new(u64::MAX),
                     challenge_count: AtomicU32::new(0),
+                    tw_count: AtomicU32::new(0),
                 }
             }
 
@@ -162,6 +166,9 @@ tunables! {
     /// keeps the last quarter of this many half-open connections for peers that it
     /// knows (`tcp_conn_request`). Set by [`Tunables::size_by`].
     max_syn_backlog = 128;
+    /// `tcp_max_tw_buckets`: how many connections a namespace keeps after their end, in
+    /// TIME-WAIT or without a socket in FIN-WAIT-2. Set by [`Tunables::size_by`].
+    max_tw_buckets = EHASH_MIN as i64 / 2;
     /// `tcp_syncookies`: 0 drops a SYN that finds the SYN queue full, 1 answers it
     /// with a cookie, 2 answers every SYN with one.
     syncookies = 1;
@@ -318,6 +325,7 @@ impl Tunables {
     /// is no hash table here and grows as it needs to; the limits are Linux's.
     fn size_by(&self, entries: u32) {
         self.ehash_entries.set(i64::from(entries));
+        self.max_tw_buckets.set(i64::from(entries / 2));
         self.max_syn_backlog
             .set(i64::from((entries / 128).max(128)));
     }
@@ -466,7 +474,11 @@ mod tests {
         maker.syncookies.set(2);
         init_namespace(NET, MAKER);
         let net = of(NET);
-        let sizes = (net.ehash_entries.get(), net.max_syn_backlog.get());
+        let sizes = (
+            net.ehash_entries.get(),
+            net.max_syn_backlog.get(),
+            net.max_tw_buckets.get(),
+        );
         let cookies = (net.syncookies.get(), INITIAL.syncookies.get());
         net.syncookies.set(0);
         let again = of(NET).syncookies.get();
@@ -478,7 +490,7 @@ mod tests {
             shared < 0,
             "a namespace that shares the table does not say so"
         );
-        kt_assert_eq!(sizes, (65_536, 512));
+        kt_assert_eq!(sizes, (65_536, 512, 32_768));
         kt_assert!(
             cookies.0 == 1 && cookies.1 != 2,
             "a value came from the maker"
@@ -510,6 +522,7 @@ mod tests {
             new.size_by(table);
             kt_assert_eq!(table, entries);
             kt_assert_eq!(new.max_syn_backlog.get(), syn_backlog);
+            kt_assert_eq!(new.max_tw_buckets.get(), i64::from(entries) / 2);
         }
         let small = Tunables::defaults();
         small.size_buffers_by(32 * MIB);
