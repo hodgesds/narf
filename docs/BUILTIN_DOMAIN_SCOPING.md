@@ -116,6 +116,28 @@ its cross-entry enforcement. Work/IRQ/spawned-task entry in FRAME
 ambient rights is the other allowed entry for retained instance
 state; no entry point runs in a third driver domain.
 
+Installed-file headers and readiness cells are the two retained
+objects the fd table / poll layer touches under the caller's
+rights, so neither may be instance-keyed at the point of touch.
+A file created inside a declared ioctl and installed into the
+caller's table (gpio line, syncobj, OA/EU-stall stream, V4L2
+dma-buf, PRIME dma-buf minted for the syscall layer to install,
+sync_file) is allocated through `ioctl_domain::shared_file`:
+FRAME/shared `Arc` header, clone/drop safe in any domain, while
+its retained state stays instance-keyed behind the scoped entry
+points above. The scoped install services (`install_file`,
+`install_file_flags`, `ReservedFd::install`) refuse a
+domain-owned header (`allocation_domain` check), so a future
+handler that forgets fails closed at install. Fences retained by
+a sync_file are re-homed behind `ioctl_domain::shared_fence`
+(shared header, checks/drop re-enter the instance, names copied
+out). Readiness has no escaping reference:
+`FileOps::with_readiness` lends the cell inside the entry scope
+only, and mask/seq/identity leave by value
+(`readiness_mask`/`readiness_seq`/`readiness_id`); the default
+arm/disarm path runs through that accessor, so arming a
+non-FRAME cell registers its waiter in the instance domain.
+
 ## Remainder, honestly
 
 - One built-in dispatch (LED engine) is scoped by this change, plus

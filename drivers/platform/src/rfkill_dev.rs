@@ -198,8 +198,11 @@ impl FileOps for RfkillFile {
         true
     }
 
-    fn readiness(&self) -> Option<&Readiness> {
-        Some(&self.readiness)
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
+        f(&self.readiness);
+        true
     }
 
     fn poll_readiness(&self) -> u32 {

@@ -442,7 +442,8 @@ async fn open_with_gate(
         session.fail(error);
         return Err(error);
     }
-    let file = Arc::new(File {
+    // Shared header: installed into the caller's fd table.
+    let file = narf_filesystem::ioctl_domain::shared_file(File {
         session,
         backend,
         gate,
@@ -569,8 +570,11 @@ impl FileOps for File {
             POLL_ERR | POLL_HUP
         }
     }
-    fn readiness(&self) -> Option<&Readiness> {
-        Some(&self.session.ready)
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        f(&self.session.ready);
+        true
     }
 }
 

@@ -291,8 +291,11 @@ impl FileOps for SoundControlFile {
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         self.alsa.readiness().mask()
     }
-    fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
-        Some(self.alsa.readiness())
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        f(self.alsa.readiness());
+        true
     }
     fn is_stream(&self) -> bool {
         let _instance_scope =
@@ -670,8 +673,11 @@ macro_rules! pcm_file {
                     narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
                 self.pcm.poll()
             }
-            fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
-                Some(self.pcm.readiness())
+            fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+                let _instance_scope =
+                    narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+                f(self.pcm.readiness());
+                true
             }
             fn poll_deadline(&self) -> Option<u64> {
                 let _instance_scope =

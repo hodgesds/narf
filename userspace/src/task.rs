@@ -1403,7 +1403,7 @@ pub fn dbg_park_census(tag: &str) {
                             };
                             // The published level only: a provider's poll
                             // may consume what it reports, or sleep.
-                            let ready = e.ops.readiness().map_or(0, |cell| cell.mask());
+                            let ready = e.ops.readiness_mask().unwrap_or(0);
                             (k, ready)
                         })
                     })
@@ -1841,7 +1841,7 @@ pub fn dbg_stranded_poll_waiters() -> alloc::vec::Vec<StrandedPollWaiter> {
             // No file reference is taken, so none is dropped here.
             let always = crate::poll::POLL_ERR | crate::poll::POLL_HUP | crate::poll::POLL_NVAL;
             let ready = crate::fd::try_with_table(t.tid, |tbl| match tbl.get(fd as u32) {
-                Some(entry) => entry.ops.readiness().map_or(0, |cell| cell.mask()),
+                Some(entry) => entry.ops.readiness_mask().unwrap_or(0),
                 None => crate::poll::POLL_NVAL,
             })
             .unwrap_or(0);

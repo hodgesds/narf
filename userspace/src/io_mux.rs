@@ -810,8 +810,9 @@ impl FileOps for TimerFd {
         true
     }
 
-    fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
-        Some(&self.readiness)
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        f(&self.readiness);
+        true
     }
 
     /// The armed deadline in CLOCK_MONOTONIC, for waiters that clamp a park to
@@ -1102,8 +1103,9 @@ impl FileOps for SignalFd {
         let _ = writeln!(out, "sigmask:\t{:016x}", self.mask.load(Ordering::Acquire));
     }
 
-    fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
-        Some(&self.readiness)
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        f(&self.readiness);
+        true
     }
 
     /// Publish the waiter before reconciling the cell to the live pending level.

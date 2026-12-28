@@ -197,7 +197,7 @@ struct Queue {
     /// of the `notify(0)` herd + ~10 ms backstop. POLL_IN when the queue holds a
     /// message, POLL_OUT when it has room below `maxmsg` — exactly what
     /// `poll_readiness` reports. Lives on the shared `Arc<Queue>`, so
-    /// `MqueueFile::readiness()` reaches it directly and the default
+    /// `MqueueFile::with_readiness` reaches it directly and the default
     /// `arm_readiness`/`disarm_readiness` serve it — the SOLE readiness mechanism
     /// (there is no edge token). `send` publishes and `notify`s POLL_IN; `receive`
     /// publishes and `notify`s POLL_OUT. `notify` fires the wait-queue
@@ -337,12 +337,13 @@ impl FileOps for MqueueFile {
         ready
     }
 
-    fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
         // The cell reaches this FileOps type directly through the shared
         // `Arc<Queue>`, so the default `arm_readiness`/`disarm_readiness`
         // delegate here — a `send` (POLL_IN edge) or a `receive` (POLL_OUT edge)
         // fires exactly the waiter armed on this mqd.
-        Some(&self.queue.readiness)
+        f(&self.queue.readiness);
+        true
     }
 
     fn mq_queue_id(&self) -> Option<u64> {

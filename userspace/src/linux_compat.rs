@@ -185,8 +185,9 @@ impl FileOps for SignalFdFile {
         );
     }
 
-    fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
-        Some(&self.readiness)
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        f(&self.readiness);
+        true
     }
 
     /// Publish the waiter before reconciling the cell to the live pending level.

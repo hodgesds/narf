@@ -1131,8 +1131,9 @@ impl FileOps for UserNotifFile {
         self.0.state.lock().poll_mask()
     }
 
-    fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
-        Some(&self.0.readiness)
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        f(&self.0.readiness);
+        true
     }
 
     /// Explicit FRAME declaration: seccomp notification state is shared FRAME core (task/signal path). Retained
@@ -2567,9 +2568,8 @@ mod tests {
             Some(listener.clone()),
         ));
         let above = SeccompFilter::new(ret_allow, Some(filter), false, None);
-        let polls = |want: u32| {
-            file.poll_readiness() == want && file.readiness().map(|r| r.mask()) == Some(want)
-        };
+        let polls =
+            |want: u32| file.poll_readiness() == want && file.readiness_mask() == Some(want);
         if !polls(0) || listener.receive(0).err() != Some(FsError::WouldBlock) {
             return TestResult::Fail("a new listener has something");
         }

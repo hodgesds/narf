@@ -838,8 +838,15 @@ impl FileOps for HidrawFile {
         self.node.open_list().map(Some)
     }
 
-    fn readiness(&self) -> Option<&Readiness> {
-        self.list.as_ref().map(|l| &l.readiness)
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        match self.list.as_ref().map(|l| &l.readiness) {
+            Some(cell) => {
+                f(cell);
+                true
+            }
+            None => false,
+        }
     }
 
     fn poll_readiness(&self) -> u32 {

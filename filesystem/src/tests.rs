@@ -927,7 +927,6 @@ fn smoke_filesystem_fifo_wakes_follow_pipe_rules() -> TestResult {
     {
         return TestResult::Fail("empty FIFO did not park a blocking reader");
     }
-    let cell = reader.readiness().expect("FIFO readiness cell");
     let result = 'checks: {
         if !matches!(fifo_poll_once(writer.write(0, &[1; 64])), Some(Ok(64)))
             || blocked.0.load(Ordering::Relaxed) != 1
@@ -936,10 +935,10 @@ fn smoke_filesystem_fifo_wakes_follow_pipe_rules() -> TestResult {
                 "a write to an empty FIFO did not wake the reader once",
             );
         }
-        let seq = cell.seq();
+        let seq = reader.readiness_seq().expect("FIFO readiness cell");
         if !matches!(fifo_poll_once(writer.write(0, &[2; 64])), Some(Ok(64)))
             || blocked.0.load(Ordering::Relaxed) != 1
-            || cell.seq() != seq
+            || reader.readiness_seq() != Some(seq)
         {
             break 'checks TestResult::Fail("a write to a non-empty FIFO issued a wakeup");
         }

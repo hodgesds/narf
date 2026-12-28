@@ -142,7 +142,7 @@ pub struct VideoDevice {
     pub sequence: u32,
     /// Poll/epoll readiness cell. `POLL_IN` is raised when a frame is ready
     /// (a `Done` MMAP buffer or a queued raw-read frame) and cleared when
-    /// drained. Shared (`Arc`) with every [`VideoFile`] so `FileOps::readiness`
+    /// drained. Shared (`Arc`) with every [`VideoFile`] so `FileOps::with_readiness`
     /// can borrow it without taking the device lock.
     pub readiness: Arc<Readiness>,
     /// The capture stream failed for good (vb2's `q->error`): `QBUF` and a
@@ -638,8 +638,11 @@ impl FileOps for VideoFile {
 
     /// Durable readiness cell so the VFS poll/epoll layer parks on and is woken
     /// by the capture pump's `deliver_frame` rather than busy-polling.
-    fn readiness(&self) -> Option<&Readiness> {
-        Some(&self.readiness)
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        f(&self.readiness);
+        true
     }
 
     /// V4L2 `VIDIOC_*` ioctl surface (format/controls/streaming buffers).

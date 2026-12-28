@@ -258,12 +258,14 @@ impl GpiochipFile {
                 let config_off = GPIO_V2_LINES_MAX * 4 + 32;
                 let output_values = output_values_attr(&buf, config_off)?;
                 self.apply_config(&offsets, req.flags, output_values)?;
-                let line: Arc<dyn FileOps> = Arc::new(GpioLineFile {
-                    chip: self.chip.clone(),
-                    nr: self.nr,
-                    offsets,
-                    flags: IrqSafeSpinLock::new(req.flags),
-                });
+                // Shared header: installed into the caller's fd table.
+                let line: Arc<dyn FileOps> =
+                    narf_filesystem::ioctl_domain::shared_file(GpioLineFile {
+                        chip: self.chip.clone(),
+                        nr: self.nr,
+                        offsets,
+                        flags: IrqSafeSpinLock::new(req.flags),
+                    });
                 let fd = ctx.install_file(line, true).map_err(|e| match e {
                     FsError::TooManyOpenFiles => EMFILE,
                     _ => EIO,

@@ -905,8 +905,10 @@ impl FileOps for UinputControlFile {
         self.channel.readiness.mask()
     }
 
-    fn readiness(&self) -> Option<&Readiness> {
-        Some(&self.channel.readiness)
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        f(&self.channel.readiness);
+        true
     }
 
     fn stat(&self) -> Stat {

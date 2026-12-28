@@ -1352,7 +1352,9 @@ pub trait FileOps {
     fn open_instance_checked(&self, write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError>;
     fn llseek_pos(&self, offset: i64, whence: u32, pos: u64) -> Option<Result<u64, i64>>;
     fn unsigned_offsets(&self) -> bool;
-    fn readiness(&self) -> Option<&narf_lib::readiness::Readiness>;
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness))
+        -> bool; // scoped accessor: cell lent inside entry scope only,
+                 // results by value (readiness_mask/seq/id copy-outs)
     fn arm_readiness(&self, task_id: u64, interest: u32, waker: &Waker)
         -> Option<Poll<u32>>;
     fn arm_readiness_exclusive(&self, task_id: u64, interest: u32, waker: &Waker)
@@ -1404,7 +1406,10 @@ pub trait NetNs: Send + Sync + Debug {
 }
 fn inode_owner_or_capable(&self, uid: u32, gid: u32) -> bool;
 fn install_file(&self, file: Arc<dyn FileOps>, cloexec: bool)
-    -> Result<i32, FsError>; // O_RDONLY; full table is TooManyOpenFiles (EMFILE)
+    -> Result<i32, FsError>; // O_RDONLY; full table is TooManyOpenFiles (EMFILE);
+                             // from a declared ioctl the file's Arc header must
+                             // be shared-allocated (ioctl_domain::shared_file),
+                             // a domain-owned header is refused InvalidData
 fn reserve_fd(&self, cloexec: bool)
     -> Result<Box<dyn ReservedFd>, FsError>; // get_unused_fd_flags; EMFILE first
 fn install_file_flags(&self, file: Arc<dyn FileOps>, cloexec: bool,

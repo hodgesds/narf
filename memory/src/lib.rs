@@ -278,8 +278,9 @@ pub fn kernel_ram_range_mapped(start: PhysAddr, len: u64) -> bool {
 pub use heap::BumpAllocator;
 pub use heap::{bootstrap_remaining, spill_stats as heap_spill_stats};
 pub use heap_backend::{
-    alloc_shared, current_heap_backend_name, dealloc_shared, install_heap_backend, BumpBackend,
-    HeapAuthority, HeapBackend, HeapError, SharedAlloc, SlabBackend, BUMP_BACKEND, SLAB_BACKEND,
+    alloc_shared, allocation_domain, current_heap_backend_name, dealloc_shared,
+    install_heap_backend, BumpBackend, HeapAuthority, HeapBackend, HeapError, SharedAlloc,
+    SlabBackend, BUMP_BACKEND, SLAB_BACKEND,
 };
 pub use mempolicy::{
     active as mempolicy_active, alloc_cache_frame, alloc_cache_pages, alloc_frame_policied,

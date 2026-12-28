@@ -2419,8 +2419,11 @@ impl FileOps for UsbfsFile {
         self.0.readiness.mask()
     }
 
-    fn readiness(&self) -> Option<&Readiness> {
-        Some(&self.0.readiness)
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        f(&self.0.readiness);
+        true
     }
 
     node_metadata!();

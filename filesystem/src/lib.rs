@@ -2796,8 +2796,50 @@ pub trait FileOps: Send + Sync {
     /// time. Sockets, pipes, eventfds, mqueues, ttys — anything whose readiness
     /// transitions asynchronously — override this as they migrate; always-ready
     /// files (regular files) never need it.
-    fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
-        None
+    ///
+    /// Scoped accessor, never an escaping reference: a non-FRAME
+    /// file's cell is instance-keyed memory, so handing out
+    /// `&Readiness` would let the caller arm/mask/disarm it under
+    /// the caller's rights after the entry scope closed. The
+    /// implementation enters its instance domain (FRAME files need
+    /// no entry), lends the cell to `f` for that scope only, and
+    /// returns whether it has a cell at all. Results leave by
+    /// value, captured by the closure — see [`Self::readiness_mask`]
+    /// and the `arm_*`/`disarm_*` defaults below.
+    fn with_readiness(&self, _f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        false
+    }
+
+    /// Copy-out of the cell's level mask, `None` on the legacy
+    /// path. The value crosses the entry scope; the cell does not.
+    fn readiness_mask(&self) -> Option<u32> {
+        let mut mask = None;
+        self.with_readiness(&mut |cell| mask = Some(cell.mask()))
+            .then_some(mask)
+            .flatten()
+    }
+
+    /// Copy-out of the cell's edge sequence, `None` on the legacy
+    /// path.
+    fn readiness_seq(&self) -> Option<u64> {
+        let mut seq = None;
+        self.with_readiness(&mut |cell| seq = Some(cell.seq()))
+            .then_some(seq)
+            .flatten()
+    }
+
+    /// Copy-out identity of the cell (its address as a value), for
+    /// same-cell comparisons between two live files (splice/tee
+    /// self-pair refusal). Both files must outlive the comparison,
+    /// which the callers' fd holds guarantee; the address is never
+    /// dereferenced through this value.
+    fn readiness_id(&self) -> Option<usize> {
+        let mut id = None;
+        self.with_readiness(&mut |cell| {
+            id = Some(cell as *const narf_lib::readiness::Readiness as usize)
+        })
+        .then_some(id)
+        .flatten()
     }
 
     /// Arm a `poll`/`epoll` waiter (identified by `task_id`) on this file's
@@ -2805,7 +2847,7 @@ pub trait FileOps: Send + Sync {
     /// [`Poll`](core::task::Poll) result of the register-then-check, or `None`
     /// if the file is still on the legacy path.
     ///
-    /// The default delegates to [`Self::readiness`] — correct for a file whose
+    /// The default delegates to [`Self::with_readiness`] — correct for a file whose
     /// readiness is one directly-owned cell (eventfd, pipe). A file whose
     /// readiness is COMPOSITE or lives behind a lock overrides this: an AF_UNIX
     /// socket's rx/tx `RingBuf` cells sit inside its state lock, so it locks,
@@ -2816,7 +2858,10 @@ pub trait FileOps: Send + Sync {
         interest: u32,
         waker: &core::task::Waker,
     ) -> Option<core::task::Poll<u32>> {
-        self.readiness().map(|r| r.arm(task_id, interest, waker))
+        let mut armed = None;
+        self.with_readiness(&mut |cell| armed = Some(cell.arm(task_id, interest, waker)))
+            .then_some(armed)
+            .flatten()
     }
 
     /// Arm a blocking-I/O waiter with provider-selected exclusive semantics.
@@ -2849,8 +2894,10 @@ pub trait FileOps: Send + Sync {
         interest: u32,
         waker: &core::task::Waker,
     ) -> Option<u32> {
-        self.readiness()
-            .map(|r| r.arm_persistent(id, interest, waker))
+        let mut armed = None;
+        self.with_readiness(&mut |cell| armed = Some(cell.arm_persistent(id, interest, waker)))
+            .then_some(armed)
+            .flatten()
     }
 
     /// Register a persistent `EPOLLEXCLUSIVE` observer on the provider's wait
@@ -2863,8 +2910,11 @@ pub trait FileOps: Send + Sync {
         interest: u32,
         waker: &core::task::Waker,
     ) -> Option<u32> {
-        if let Some(readiness) = self.readiness() {
-            Some(readiness.arm_persistent_exclusive(id, interest, waker))
+        let mut armed = None;
+        if self.with_readiness(&mut |cell| {
+            armed = Some(cell.arm_persistent_exclusive(id, interest, waker))
+        }) {
+            armed
         } else {
             self.arm_readiness_persistent(id, interest, waker)
         }
@@ -2872,14 +2922,9 @@ pub trait FileOps: Send + Sync {
 
     /// Remove `task_id`'s registration from this file's durable readiness.
     /// Returns whether the file is on the durable path at all. Default via
-    /// [`Self::readiness`]; composite / behind-a-lock files override.
+    /// [`Self::with_readiness`]; composite / behind-a-lock files override.
     fn disarm_readiness(&self, task_id: u64) -> bool {
-        if let Some(r) = self.readiness() {
-            r.disarm(task_id);
-            true
-        } else {
-            false
-        }
+        self.with_readiness(&mut |cell| cell.disarm(task_id))
     }
 
     /// Acknowledge readiness after `poll` or an event multiplexer has actually

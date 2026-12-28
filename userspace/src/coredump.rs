@@ -425,8 +425,7 @@ impl Future for PipeDumpWrite<'_> {
             // and this loop cannot spin.
             match this
                 .pipe
-                .readiness()
-                .map(|cell| cell.arm(this.waiter_id, POLL_OUT | POLL_ERR, cx.waker()))
+                .arm_readiness(this.waiter_id, POLL_OUT | POLL_ERR, cx.waker())
             {
                 Some(Poll::Ready(_)) => {}
                 Some(Poll::Pending) => return Poll::Pending,
@@ -440,9 +439,7 @@ impl Future for PipeDumpWrite<'_> {
 impl Drop for PipeDumpWrite<'_> {
     fn drop(&mut self) {
         crate::handlers::drop_signal_waker(self.task);
-        if let Some(cell) = self.pipe.readiness() {
-            cell.disarm(self.waiter_id);
-        }
+        self.pipe.disarm_readiness(self.waiter_id);
     }
 }
 
@@ -509,8 +506,7 @@ impl Future for PipeReaderClosed<'_> {
         }
         match this
             .pipe
-            .readiness()
-            .map(|cell| cell.arm(this.waiter_id, POLL_ERR, cx.waker()))
+            .arm_readiness(this.waiter_id, POLL_ERR, cx.waker())
         {
             Some(Poll::Ready(_)) => Poll::Ready(Ok(())),
             Some(Poll::Pending) => Poll::Pending,
@@ -522,9 +518,7 @@ impl Future for PipeReaderClosed<'_> {
 impl Drop for PipeReaderClosed<'_> {
     fn drop(&mut self) {
         crate::handlers::drop_signal_waker(self.task);
-        if let Some(cell) = self.pipe.readiness() {
-            cell.disarm(self.waiter_id);
-        }
+        self.pipe.disarm_readiness(self.waiter_id);
     }
 }
 

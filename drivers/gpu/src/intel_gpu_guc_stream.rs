@@ -1073,12 +1073,18 @@ impl FileOps for File {
     fn nonblock_read_eagain(&self) -> bool {
         true
     }
-    fn readiness(&self) -> Option<&Readiness> {
-        if let Err(error) = self.gate.check() {
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        match if let Err(error) = self.gate.check() {
             self.session.fail_reader(error);
             None
         } else {
             Some(&self.session.ready)
+        } {
+            Some(cell) => {
+                f(cell);
+                true
+            }
+            None => false,
         }
     }
     fn poll_readiness(&self) -> u32 {

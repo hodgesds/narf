@@ -1168,10 +1168,12 @@ impl FileOps for DriCardFile {
             return amdgpu_dma_buf_file(object);
         }
         if let Some(resource) = self.virtgpu.export_resource(gem_handle) {
-            return Ok(Arc::new(VirtGpuPrimeDmaBufFile {
-                resource,
-                inode: dma_buf_inode(),
-            }));
+            return Ok(narf_filesystem::ioctl_domain::shared_file(
+                VirtGpuPrimeDmaBufFile {
+                    resource,
+                    inode: dma_buf_inode(),
+                },
+            ));
         }
         // A dumb buffer of the card, by this open's handle; ENOENT for any
         // other number (drm_gem_object_lookup in the calling file's table).
@@ -1356,7 +1358,9 @@ pub(crate) fn intel_dma_buf_file(
     object: Arc<crate::intel_gpu_gem::GemObject>,
 ) -> Arc<dyn FileOps> {
     let (card, object) = object.prime_origin().unwrap_or((card, object));
-    Arc::new(IntelPrimeDmaBufFile {
+    // Shared header: the syscall layer installs this into the
+    // caller's fd table after the instance scope closes.
+    narf_filesystem::ioctl_domain::shared_file(IntelPrimeDmaBufFile {
         card,
         object,
         inode: dma_buf_inode(),
@@ -1892,10 +1896,13 @@ pub(crate) fn amdgpu_dma_buf_file(
     {
         return Err(FsError::OperationNotPermitted);
     }
-    Ok(Arc::new(AmdgpuDmaBufFile {
-        object,
-        inode: dma_buf_inode(),
-    }))
+    // Shared header: installed by the syscall layer (see above).
+    Ok(narf_filesystem::ioctl_domain::shared_file(
+        AmdgpuDmaBufFile {
+            object,
+            inode: dma_buf_inode(),
+        },
+    ))
 }
 
 #[cfg(feature = "amdgpu")]
@@ -2062,14 +2069,17 @@ pub(crate) fn prime_export_dumb(
         card_index,
         gem_handle,
     });
-    Some(Arc::new(PrimeDmaBufFile {
-        phys,
-        byte_len,
-        gem_handle,
-        backing,
-        dma_buf,
-        inode: dma_buf_inode(),
-    }))
+    // Shared header: installed by the syscall layer (see above).
+    Some(narf_filesystem::ioctl_domain::shared_file(
+        PrimeDmaBufFile {
+            phys,
+            byte_len,
+            gem_handle,
+            backing,
+            dma_buf,
+            inode: dma_buf_inode(),
+        },
+    ))
 }
 
 // ── DriRenderFile ──────────────────────────────────────────────────────────
@@ -2655,10 +2665,12 @@ impl FileOps for DriRenderFile {
         let Some(resource) = self.virtgpu.export_resource(gem_handle) else {
             return Err(FsError::NotFound);
         };
-        Ok(Arc::new(VirtGpuPrimeDmaBufFile {
-            resource,
-            inode: dma_buf_inode(),
-        }))
+        Ok(narf_filesystem::ioctl_domain::shared_file(
+            VirtGpuPrimeDmaBufFile {
+                resource,
+                inode: dma_buf_inode(),
+            },
+        ))
     }
 
     fn drm_prime_import_file(&self, dmabuf: &Arc<dyn FileOps>) -> Result<u32, FsError> {

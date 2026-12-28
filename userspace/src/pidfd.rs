@@ -379,7 +379,7 @@ impl FileOps for PidFdFile {
         Some(self.state.pid)
     }
 
-    fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
         // Durable per-fd wake: the shared cell latches POLL_IN on target exit
         // (`notify_exit` → `set(POLL_IN, 0)`), so a poll/epoll waiter armed on it
         // is fired directly instead of through the ~10ms lost-wake backstop. The
@@ -388,6 +388,7 @@ impl FileOps for PidFdFile {
         // override needed, unlike the lock-guarded AF_UNIX ring. One-way latch,
         // so there is no consume-side sync: a pidfd read leaves the process
         // exited, and `poll_readiness` above stays the belt-and-suspenders scan.
-        Some(&self.state.readiness)
+        f(&self.state.readiness);
+        true
     }
 }

@@ -1378,12 +1378,13 @@ fn expbuf(
         };
         (own.clone(), buf.length as usize)
     };
-    let dmabuf = Arc::new(VideoDmaBuf {
+    // Shared header: installed into the caller's fd table.
+    let dmabuf = narf_filesystem::ioctl_domain::shared_file(VideoDmaBuf {
         memory,
         byte_len,
         inode: narf_filesystem::dma_buf::dma_buf_inode(),
     });
-    let fd = ctx.install_file(dmabuf as Arc<dyn FileOps>, flags & O_CLOEXEC != 0)?;
+    let fd = ctx.install_file(dmabuf, flags & O_CLOEXEC != 0)?;
     wr_i32(b, 16, fd); // v4l2_exportbuffer.fd
     Ok(0)
 }

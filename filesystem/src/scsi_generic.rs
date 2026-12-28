@@ -1198,8 +1198,15 @@ impl FileOps for OpenSg {
         crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
-    fn readiness(&self) -> Option<&Readiness> {
-        self.file.as_ref().map(|f| &f.readiness)
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        match self.file.as_ref().map(|f| &f.readiness) {
+            Some(cell) => {
+                f(cell);
+                true
+            }
+            None => false,
+        }
     }
 
     fn poll_readiness(&self) -> u32 {

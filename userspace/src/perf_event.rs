@@ -7198,10 +7198,11 @@ impl FileOps for PerfEventFile {
         true
     }
 
-    fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
         // `event->waitq`: the rings this event is attached to wake it
         // (`ring_buffer_wakeup`), as do its own wakeups (`perf_event_wakeup`).
-        Some(&self.readiness)
+        f(&self.readiness);
+        true
     }
 
     /// `perf_fasync`: an `O_ASYNC` subscription joins `event->fasync`.

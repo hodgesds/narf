@@ -1241,8 +1241,10 @@ impl FileOps for RtcFile {
         Box::pin(async move { Ok(ioctl(cmd, arg, ctx).unwrap_or_else(neg)) })
     }
 
-    fn readiness(&self) -> Option<&Readiness> {
-        Some(&READY)
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        f(&READY);
+        true
     }
 
     /// `rtc_dev_poll`.

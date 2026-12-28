@@ -716,8 +716,9 @@ impl FileOps for UhidFile {
         self.channel.readiness.mask()
     }
 
-    fn readiness(&self) -> Option<&Readiness> {
-        Some(&self.channel.readiness)
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        f(&self.channel.readiness);
+        true
     }
 
     fn stat(&self) -> Stat {

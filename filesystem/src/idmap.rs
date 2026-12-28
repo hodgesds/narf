@@ -1201,8 +1201,8 @@ impl FileOps for IdmappedFile {
         self.inner.poll_readiness_at(offset)
     }
 
-    fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
-        self.inner.readiness()
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        self.inner.with_readiness(f)
     }
 
     fn arm_readiness(

@@ -25,7 +25,6 @@ use narf_input::joydev::{
     JS_GLUE_SIZE, JS_STATE_SIZE,
 };
 use narf_input::mousedev::{MouseReader, MICE_MINOR, MOUSE_MINOR_BASE};
-use narf_lib::readiness::Readiness;
 
 use super::evdev_ioctl::write;
 use super::{identity_bytes, ioc, node_meta, node_meta_update, NodeKey, NodeMeta};
@@ -275,14 +274,21 @@ impl FileOps for LegacyInputFile {
     /// `joydev_poll` and `mousedev_poll`.
     fn poll_readiness(&self) -> u32 {
         let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
-        self.readiness().map_or(0, Readiness::mask)
+        self.readiness_mask().unwrap_or(0)
     }
 
-    fn readiness(&self) -> Option<&Readiness> {
-        self.client().ok().map(|client| match client {
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        match self.client().ok().map(|client| match client {
             Client::Joystick(js) => js.readiness(),
             Client::Mouse(mouse) => mouse.readiness(),
-        })
+        }) {
+            Some(cell) => {
+                f(cell);
+                true
+            }
+            None => false,
+        }
     }
 
     fn nonblock_read_eagain(&self) -> bool {

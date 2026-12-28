@@ -307,8 +307,9 @@ impl FileOps for DevTpm0 {
         (10u64 << 8) | 224
     }
 
-    fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
-        Some(&self.readiness)
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        f(&self.readiness);
+        true
     }
 
     /// `POLL_IN` when a response is pending; `POLL_OUT` always.
@@ -523,8 +524,9 @@ impl FileOps for DevTpmRm0 {
         (10u64 << 8) | 225
     }
 
-    fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
-        Some(&self.readiness)
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        f(&self.readiness);
+        true
     }
 
     fn poll_readiness(&self) -> u32 {

@@ -60,7 +60,6 @@ use core::mem;
 use narf_input::evdev::{
     syn, DeviceCaps, DeviceId, EvdevEvent, EventClock, EventType, Reader, ROUTER,
 };
-use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat};
@@ -597,8 +596,15 @@ impl FileOps for InputEventFile {
         self.reader.as_ref().map_or(0, |r| r.readiness().mask())
     }
 
-    fn readiness(&self) -> Option<&Readiness> {
-        self.reader.as_ref().map(Reader::readiness)
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        match self.reader.as_ref().map(Reader::readiness) {
+            Some(cell) => {
+                f(cell);
+                true
+            }
+            None => false,
+        }
     }
 
     /// The read path answers at once — events or would-block — so `sys_read`
