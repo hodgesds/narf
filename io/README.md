@@ -1,17 +1,25 @@
 # io — DMA, IOMMU, P2P DMA
 
-DMA buffer management, IOMMU/SMMU programming, P2P DMA enablement so
-NIC→GPU and similar paths bypass the CPU entirely.
+DMA buffer management and IOMMU/SMMU programming. Translated DMA
+is the boot default (passthrough is the opt-in:
+`iommu=pt` / `iommu=off` / `iommu.passthrough=1`); if no backend
+can come up, DMA entry is fail-closed (`Blocked`: bus mastering,
+configuration, allocation and mapping refuse) with the outcome
+recorded in `per_domain_opt_in()` — never a boot panic and never
+silently claimed translated. Default DMA domains are
+per requester, shared by an IOMMU (ACS-alias) group.
 
 - Spec: [`specification/spec.md`](./specification/spec.md)
 - Research: [`research/README.md`](./research/README.md)
-- Stage: **Stage 3 landed (DmaBuffer + IOMMU stub).** `DmaBuffer`
-  (backed by `PhysFrame`, `CapType` → `CapKind::DmaBuffer`),
-  `alloc_coherent` / `free_coherent` (single-frame, page-aligned),
-  `IommuContext` stub with `map` / `unmap` no-ops (QEMU has no
-  vIOMMU by default), `IoError`, `p2p_map` signature-only placeholder.
-  Deferred to Stage 4: contiguous multi-frame alloc (needs a buddy
-  allocator in `memory/`), real VT-d / AMD-Vi / SMMUv3 programming
-  + IOTLB invalidate, P2P topology walk, aarch64 `DC CIVAC` cache
-  ops on Streaming buffers, `Cap<BusDevice, Dma>` gating on
-  `alloc_coherent`.
+- Implemented: `DmaBuffer` + capability registry, coherent and
+  staging allocation (unscoped allocation refuses in per-domain
+  mode), `DmaDevice` from `narf_bus::dma::configure*`, per-domain
+  translation backends for AMD-Vi, Intel VT-d and Arm SMMUv3
+  (stage-2; stage-1 encodings fixture-only), strict unmap
+  (invalidate + completion wait, quarantine on failure),
+  interrupt remapping on x86_64, P2P topology oracle.
+- Not implemented: P2P mapping (`p2p_map` refuses), ATS, a
+  per-driver fault-handler registry / fault-rate escalation,
+  per-driver DMA quota charging. Silicon validation of the
+  IOMMU backends is not claimed; smokes cover register models
+  and encodings.
