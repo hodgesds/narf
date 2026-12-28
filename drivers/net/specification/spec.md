@@ -830,8 +830,9 @@ frame itself and builds its descriptors from the shared builders.
   programs `WOL_CTRL` via `atl1c_power_saving` (magic + link-change, with the
   AR8161 rev 0xc1 pattern quirk), off at first, and its resume powers the PHY
   again. tg3 has no Wake-on-LAN: it needs the NVRAM configuration and the
-  chip bring-up first. e1000 WoL stays unimplemented — blocked on
-  the gap-4 PM/suspend contract + P5 scope call.
+  chip bring-up first. The e1000e parts (82574L, I217, I218, I219) follow
+  `e1000_sleep.rs`, see 3.3. A classic 8254x reports no Wake-on-LAN: the
+  driver cannot read its serial EEPROM.
 - **EEE.** Each driver exposes its LPI capabilities
   (`eee_caps`, Linux's `rtl8169_get_lpi_caps` shape: 100/1000FD
   everywhere EEE is supported, +2500FD from VER_63, +5000FD
@@ -1002,6 +1003,20 @@ A driver that lets ethtool arm Wake-on-LAN also calls
 with it. `core/src/wake.rs` holds that call (`WakeFunction`), the `WAKE_*`
 bits, and the whole control of a driver that has no other ethtool setting
 (`WolControl`, for atl1c and forcedeth).
+
+`e1000/src/e1000_sleep.rs` is what e1000e adds to a sleep. With a filter to
+arm, the receiver stays on and the MAC or, where the NVM says so, the PHY
+looks for the frame; the PHY then holds a copy of the addresses, the hash table
+and the receive mode (`e1000_init_phy_wakeup`). With only the magic packet or
+the link change armed, the PHY goes to its ultra low power state
+(`e1000_enable_ulp_lpt_lp`). With no filter it is powered down. From the Cannon
+Point on, the S0ix flow then lets the MAC's clocks go
+(`e1000e_s0ix_entry_flow`); on an Alder Point or later with a management engine
+the driver asks the engine for it. Resume undoes the flow, brings the PHY back
+from ULP and from the SMBus, resets it together with the MAC, and loads its
+settings from the NVM where the hardware does not. A step that fails is left
+out: the function sleeps in any case, and the reset on resume builds the rest
+again. A watchdog recovery still resets the MAC alone.
 
 ### 3.4 Receive mode (`ndo_set_rx_mode`)
 
