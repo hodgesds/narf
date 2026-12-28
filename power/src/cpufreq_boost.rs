@@ -26,14 +26,13 @@
 //!   (Intel) on the policy's CPU (`boost_set_msr`), through
 //!   [`narf_lib::smp_call::call_on_cpu`].
 //! - [`Backend::IntelHwp`] (`intel_pstate`) has no `set_boost` and no
-//!   `boost` files. It has `/sys/devices/system/cpu/intel_pstate/no_turbo`
-//!   and `status`. `no_turbo` starts as the BIOS turbo-disable bit
+//!   `boost` files. It has `/sys/devices/system/cpu/intel_pstate/no_turbo`,
+//!   `hwp_dynamic_boost` ([`crate::hwp_boost`]) and `status`. `no_turbo` starts as the BIOS turbo-disable bit
 //!   (`turbo_is_disabled`) and caps every CPU's `cpuinfo_max_freq` at the
 //!   guaranteed frequency while set (`intel_pstate_update_max_freq`).
 //!   Not offered: `max_perf_pct`, `min_perf_pct`, `num_pstates`,
-//!   `turbo_pct`, `hwp_dynamic_boost` and `energy_efficiency`. NARF's HWP
-//!   backend has no global percentage limits or dynamic-boost mode for
-//!   them to read or set.
+//!   `turbo_pct` and `energy_efficiency`. NARF's HWP backend has no global
+//!   percentage limits for them to read or set.
 //!
 //! Per-policy state is set up when the policy comes up (`cpufreq_online`'s
 //! `policy_set_boost` to the driver's boost): [`policy_online`] for
@@ -448,7 +447,7 @@ pub fn no_turbo() -> bool {
 
 /// The driver-level files: `cpufreq/boost` (`define_one_global_rw(boost)`,
 /// created with the driver when it has `set_boost`), or intel_pstate's
-/// `intel_pstate/{status,no_turbo}`.
+/// `intel_pstate/{status,no_turbo,hwp_dynamic_boost}`.
 pub fn register_global(cpu_dir: &Arc<Kobject>) {
     driver_init();
     if driver_has_boost() {
@@ -474,6 +473,13 @@ pub fn register_global(cpu_dir: &Arc<Kobject>) {
             "no_turbo",
             || format!("{}\n", u8::from(no_turbo())),
             store_no_turbo,
+        );
+        // `intel_pstate_sysfs_expose_hwp_dynamic_boost`.
+        kobject_add_writable_attr(
+            &dir,
+            "hwp_dynamic_boost",
+            || format!("{}\n", u8::from(crate::hwp_boost::enabled())),
+            crate::hwp_boost::store,
         );
     }
 }

@@ -108,6 +108,9 @@ pub struct HwpFeatures {
     pub epp: bool,
     /// EAX[11] HWP_PLR — Package-Level Request MSR present.
     pub package_level_request: bool,
+    /// EAX[15] HWP_HIGHEST_PERF_CHANGE: a changed highest performance can
+    /// interrupt too.
+    pub highest_change: bool,
     /// EAX[20] HWP fast-write (low-latency `wrmsr` to REQUEST).
     pub fast_write: bool,
 }
@@ -130,6 +133,7 @@ impl HwpFeatures {
             activity_window: eax & (1 << 9) != 0,
             epp: eax & (1 << 10) != 0,
             package_level_request: eax & (1 << 11) != 0,
+            highest_change: eax & (1 << 15) != 0,
             fast_write: eax & (1 << 20) != 0,
         }
     }

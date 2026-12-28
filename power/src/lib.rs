@@ -108,6 +108,10 @@ pub mod cpuidle_sysfs;
 #[cfg(target_arch = "x86_64")]
 pub mod hwp;
 #[cfg(target_arch = "x86_64")]
+mod hwp_boost;
+#[cfg(target_arch = "x86_64")]
+mod hwp_notify;
+#[cfg(target_arch = "x86_64")]
 mod hybrid_capacity;
 #[cfg(target_arch = "x86_64")]
 pub mod idle;

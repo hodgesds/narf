@@ -4611,6 +4611,29 @@ pub fn set_freq_hint_hook(f: fn(CpuId, policy::FreqHint)) {
     FREQ_HINT_HOOK.store(f as usize, Ordering::Release);
 }
 
+/// Who wants to know that a task goes on after a wait for I/O. 0: nobody.
+static IO_WAIT_END_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Have `f` called on a CPU when a task goes on there after it waited for I/O,
+/// as Linux calls `cpufreq_update_util` with `SCHED_CPUFREQ_IOWAIT` when it puts
+/// such a task on a run queue. In the task's context. `f` may not sleep or
+/// allocate.
+pub fn set_io_wait_end_hook(f: fn()) {
+    IO_WAIT_END_HOOK.store(f as usize, Ordering::Release);
+}
+
+/// A task goes on after it waited for I/O.
+#[inline]
+pub(crate) fn note_io_wait_end() {
+    let hook = IO_WAIT_END_HOOK.load(Ordering::Acquire);
+    if hook == 0 {
+        return;
+    }
+    // SAFETY: the only value but 0 is a `fn()`, from `set_io_wait_end_hook`.
+    let f: fn() = unsafe { core::mem::transmute::<usize, fn()>(hook) };
+    f();
+}
+
 /// Deliver a frequency hint for `cpu` to the installed governor hook,
 /// if any. No-op while no governor installed one. This is the
 /// context-less form of [`CpuSchedContext::set_freq_hint`], for the
