@@ -1562,21 +1562,17 @@ impl ForcedethNic {
         Ok(())
     }
 
-    /// Resume a suspended device (Linux `nv_resume` → `nv_init_nic`
-    /// order, adapted, issue #792): re-assert `WakeUpFlags` from the
-    /// stored enable, restore the bring-up datapath words, restart
-    /// PHY autoneg out of any power-down, and republish link.
-    /// Resuming a running device is a no-op success. The rings are
-    /// retained across the sleep (no ring rebuild, unlike Linux's
-    /// full `nv_open` on resume — the `PowerState2` clock gate is
-    /// likewise not modeled; see `wol.rs`).
+    /// Resume a suspended device (Linux `nv_resume` → `nv_open`,
+    /// issue #792): the function comes out of D3 and may have lost
+    /// every register, so reset the MAC and program the station
+    /// address, the emptied rings and the datapath words again, as a
+    /// TX recovery does, re-assert `WakeUpFlags` from the stored
+    /// enable, restart PHY autoneg out of any power-down, and republish
+    /// link. Resuming a running device is a no-op success. A MAC that
+    /// does not come out of its reset stays suspended. (The
+    /// `PowerState2` clock gate is not modeled; see `wol.rs`.)
     ///
-    /// Issue #793: the `pm::resume_plan` (re-enable the RX/TX
-    /// paths) is subsumed — the bring-up words restored here are
-    /// the same `RX_PATH_EN | START` / `TX_PATH_EN | START` words
-    /// (`0x01000001`) — so the live path does not call it; the plan
-    /// stays fixture-tested in `mod pm`. The autoneg restart is
-    /// main's direct BMCR write (not the branch's
+    /// The autoneg restart is a direct BMCR write (not a
     /// read-modify-write): the direct write clears a latched PDOWN,
     /// which is what wakes a powered-down PHY.
     pub fn resume(&self) -> Result<(), NicError> {
@@ -1584,17 +1580,13 @@ impl ForcedethNic {
             return Ok(());
         }
         let _stopped = self.poll_gate.stop();
-        let words = crate::wol::resume_words();
+        self.recover_inner()?;
         // SAFETY: identity-mapped MMIO.
         unsafe {
             self.mmio.write32(
                 crate::wol::REG_WAKEUP_FLAGS,
                 crate::wol::wakeup_flags(self.wol_enabled.load(Ordering::Acquire)),
             );
-            self.mmio
-                .write32(crate::wol::REG_PACKET_FILTER, words.packet_filter);
-            self.mmio.write32(crate::wol::REG_RCV_CTL, words.rcv_ctl);
-            self.mmio.write32(crate::wol::REG_XMIT_CTL, words.xmit_ctl);
         }
         // Restart autoneg out of a power-down (the igb-resume
         // shape); a PHY that was never powered down just restarts
@@ -2071,6 +2063,12 @@ async fn forcedeth_rx_pump(device: Arc<ForcedethNic>, mut rx_prod: Producer<Fram
             narf_scheduler::yield_now().await;
             continue;
         };
+        if device.suspended.load(Ordering::Acquire) {
+            // The registers do not answer in D3.
+            drop(pass);
+            narf_time::sleep_ms(1).await;
+            continue;
+        }
         let up = device.live_link_up();
         let received = device.receive();
         drop(pass);
@@ -3264,4 +3262,50 @@ mod tests {
         "drivers/net/forcedeth",
         smoke_forcedeth_tx_len_is_count_minus_one
     );
+
+    /// D3 lost the registers: `resume` programs the address, the rings and
+    /// the datapath again, with empty rings.
+    fn smoke_forcedeth_resume_from_d3() -> TestResult {
+        let fixture = TxTimeoutFixture::new();
+        let device = &fixture.device;
+        if device.suspend().is_err() {
+            return TestResult::Fail("forcedeth suspend failed");
+        }
+        // SAFETY: fixture-owned fake MMIO.
+        unsafe {
+            for reg in [
+                REG_MAC_ADDR_A,
+                REG_TX_RING_PHYS,
+                REG_RX_RING_PHYS,
+                REG_RING_SIZES,
+                REG_RCV_CTL,
+                REG_XMIT_CTL,
+            ] {
+                device.mmio.write32(reg, 0);
+            }
+        }
+        *device.tx_head.lock() = 3;
+        if device.resume().is_err() {
+            return TestResult::Fail("forcedeth resume failed");
+        }
+        // SAFETY: as above.
+        let read = |reg| unsafe { device.mmio.read32(reg) };
+        if read(REG_MAC_ADDR_A) != mac_to_regs(&device.mac).0 {
+            return TestResult::Fail("forcedeth resume left the address unprogrammed");
+        }
+        if read(REG_TX_RING_PHYS) != device.tx_ring.dma_addr().raw() as u32
+            || read(REG_RX_RING_PHYS) != device.rx_ring.dma_addr().raw() as u32
+            || read(REG_RING_SIZES) == 0
+        {
+            return TestResult::Fail("forcedeth resume left the rings unprogrammed");
+        }
+        if read(REG_RCV_CTL) & RCV_CTL_START == 0 || read(REG_XMIT_CTL) & XMIT_CTL_START == 0 {
+            return TestResult::Fail("forcedeth resume did not start the datapath");
+        }
+        if *device.tx_head.lock() != 0 {
+            return TestResult::Fail("forcedeth resume kept the old TX position");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/forcedeth", smoke_forcedeth_resume_from_d3);
 }

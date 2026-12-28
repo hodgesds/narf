@@ -643,8 +643,10 @@ powers the link down). The ethtool surface is a driver-local read struct
 parameters, WoL, RSS sizes, live RX/TX counters); set-side ops are absent
 except WoL (`set_wol_filters` stores the filters the suspend program arms).
 Suspend masks interrupts, disables queue 0, and arms WoL or stops DMA and
-powers the PHY down; resume clears WUS, re-kicks the PHY, restores RCTL/TCTL,
-re-runs the ENABLE handshake, and unmasks MSI-X. Detach masks and disables,
+powers the PHY down; resume clears WUS, programs the station address, the
+link settings, the VLAN filter and the rings again, for D3 may have reset
+them, re-kicks the PHY, restores RCTL/TCTL, re-runs the ENABLE handshake, and
+unmasks MSI-X. Detach masks and disables,
 clears WoL, drops the ISR MMIO base, gates the datapath, publishes link down,
 clears the RX-mirror attach note, and unregisters the interface. Live
 bring-up still arms queue 0 only and programs neither MRQC nor VFTA: the
@@ -974,6 +976,23 @@ Remainders: rtl8125/8126/8127 are still unwired (§3.2), and
 82574L may support a larger frame via e1000e's `DEFAULT_JUMBO`
 path — uncited in-tree, so it stays capped at the 9000 family
 envelope.
+
+### 3.3a System sleep of the wired drivers
+
+The bus puts a function into D3 after its driver's `suspend` and brings its
+configuration header, MSI and MSI-X back before `resume`
+(`narf_power::pci_bus_pm`). The registers behind the BARs may be at their
+reset defaults by then. So every wired driver programs the whole chip again
+on resume, with empty rings and from what it recorded: e1000, ixgbe and
+forcedeth through their transmit recovery, igc through `reset_and_start`,
+igb, the RTL8126 and RTL8127, r8169 and atl1c through their bring-up
+program, i40e through its recovery pump when the Admin Queue base is gone.
+Between the two callbacks the receive pumps, the link sampling and the
+transmit watchdogs touch no register.
+
+A driver that lets ethtool arm Wake-on-LAN also calls
+`device_set_wakeup_enable`, as Linux's `set_wol` does (r8169, igc): the bus
+arms PME only with it.
 
 ### 3.4 Receive mode (`ndo_set_rx_mode`)
 

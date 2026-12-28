@@ -7197,6 +7197,50 @@ fn smoke_ixgbe_recover_restores_vlan_strip() -> TestResult {
 }
 kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_recover_restores_vlan_strip);
 
+/// A sleep in D3 returns the registers to their defaults: `resume` brings back
+/// the station address, the MTU, the ring bases and VLAN stripping, which
+/// nothing but the driver knows.
+fn smoke_ixgbe_resume_from_d3() -> TestResult {
+    let fixture = TxTimeoutFixture::new();
+    let device = &fixture.device;
+    let rxq = super::queues::rx_queue_regs(0).expect("queue 0 registers resolve");
+    let program = mtu::mtu_transition(9000).expect("MTU 9000 is in range");
+    *device.mtu.lock() = 9000;
+    if device.set_vlan_strip(0, true).is_err() || device.suspend(None).is_err() {
+        return TestResult::Fail("ixgbe suspend failed on the fake device");
+    }
+    // SAFETY: fixture-owned fake MMIO.
+    unsafe {
+        for reg in [super::REG_RAL0, super::REG_RAH0, rxq.rdbal, rxq.rxdctl] {
+            device.mmio.write32(reg, 0);
+        }
+        device.mmio.write32(super::vmdq::REG_MAXFRS, 1518 << 16);
+    }
+    if device.resume().is_err() || *device.quiesced.lock() {
+        return TestResult::Fail("ixgbe resume failed on the fake device");
+    }
+    // SAFETY: fixture-owned fake MMIO.
+    let (ral, rdbal, rxdctl, maxfrs) = unsafe {
+        (
+            device.mmio.read32(super::REG_RAL0),
+            device.mmio.read32(rxq.rdbal),
+            device.mmio.read32(rxq.rxdctl),
+            device.mmio.read32(super::vmdq::REG_MAXFRS),
+        )
+    };
+    if ral.to_le_bytes() != device.mac[..4] {
+        return TestResult::Fail("ixgbe resume dropped the station address");
+    }
+    if rdbal != device.rx_queues[0].rx_ring.dma_addr().raw() as u32 {
+        return TestResult::Fail("ixgbe resume left the RX ring unprogrammed");
+    }
+    if rxdctl & super::vlan::RXDCTL_VME == 0 || maxfrs != program.maxfrs {
+        return TestResult::Fail("ixgbe resume dropped VLAN stripping or the MTU");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_resume_from_d3);
+
 /// Recovery after CTRL.RST must restore MAXFRS for the stored MTU,
 /// as `resume` does: the reset returns MFS to its 1518-byte default,
 /// so a jumbo-MTU interface would drop every jumbo frame after a

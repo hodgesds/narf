@@ -20,16 +20,14 @@
 //!   refuses new TX / reports no RX while it is set, so the pumps
 //!   (which the driver cannot cancel — they hold `Arc` clones)
 //!   spin harmlessly instead of feeding a stopped device.
-//! * Resume: REBUILD the DMA rings in place, then unquiesce (see
-//!   `resume_rebuild_plan` and spec §13l for the decision): clear
-//!   queue enables → reprogram ring bases, lengths, heads, tails
+//! * Resume: the function was in D3, so reset the MAC and program
+//!   everything again as a recovery does, then unquiesce. The DMA
+//!   rings are REBUILT in place (see `resume_rebuild_plan` and spec
+//!   §13l for the decision): clear queue enables → reprogram ring bases, lengths, heads, tails
 //!   from the retained host buffers, one entry per configured
 //!   queue → re-arm the RX filter + master enable → unmask the
-//!   misc vector. The rebuild is unconditional and idempotent —
-//!   it is correct whether or not the suspend actually lost
-//!   device state — and fail-closed: any validation failure
-//!   returns before a single register is written, so the device
-//!   stays quiesced and the caller may re-probe instead.
+//!   misc vector. It is fail-closed: on an error the device stays
+//!   quiesced and the caller may re-probe instead.
 //! * Detach: the suspend sequence with no WoL, plus clearing
 //!   CTRL_EXT.DRV_LOAD, plus (in `detach_controller`, ixgbe.rs) the
 //!   framework steps — clear the CONTROLLER slot, clear the RX
@@ -89,12 +87,12 @@ pub fn suspend_plan(bank: &mut impl RegBank, wol: Option<WolConfig>) {
 /// base / length / head / tail, then set enable) and NARF's own
 /// bring-up values (RX tail = ring_len - 1 after all descriptors
 /// are armed, SRRCTL 2K advanced one-buffer, FCTRL BAM|UPE|MPE, RXCTRL RXEN).
-/// The caller (`Ixgbe::resume`) zeroes the TX ring memory and
+/// The caller (`Ixgbe::recover_inner`) zeroes the TX ring memory and
 /// re-arms the RX descriptors from the retained slot buffers
 /// before calling this; this plan only programs registers.
 /// `srrctl_bsize` is the SRRCTL.BSIZEPKT value (1 KiB units) for
 /// the programmed MTU (issue #802) — 2 at the 1500 default, 10 at
-/// 9710. The caller owns MAXFRS: `Ixgbe::resume` reprograms it
+/// 9710. The caller owns MAXFRS: `Ixgbe::recover_inner` reprograms it
 /// from the stored MTU after this plan runs.
 pub fn resume_rebuild_plan(
     bank: &mut impl RegBank,
