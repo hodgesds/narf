@@ -157,7 +157,7 @@ const LINK_TICK_NS: u64 = link::SERVICE_TICK_MS as u64 * 1_000_000;
 const PCI_CMD_MEM_SPACE: u16 = 1 << 1;
 const PCI_CMD_BUS_MASTER: u16 = 1 << 2;
 
-// Module builds have no allocator: retain up to 32 independent device states.
+// Retain up to 32 independent device states in static slots.
 // Slots are never recycled while module text is live, including failed probes,
 // so an old callback cannot resolve to a replacement device's DMA buffers.
 const MAX_DEVICES: usize = 32;
