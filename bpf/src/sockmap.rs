@@ -1313,7 +1313,7 @@ impl PsockMap for SockMap {
                 if let Some(slot) = self.index(key).and_then(|i| v.get_mut(i)) {
                     if slot
                         .as_ref()
-                        .is_some_and(|p| core::ptr::eq(Arc::as_ptr(&p), psock))
+                        .is_some_and(|p| core::ptr::eq(Arc::as_ptr(p), psock))
                     {
                         *slot = None;
                     }

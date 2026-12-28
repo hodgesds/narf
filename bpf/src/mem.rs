@@ -414,11 +414,11 @@ impl BpfStack for HeapStack {
         if bytes > self.len {
             return None;
         }
+        let _storage = crate::storage::enter_storage();
         // SAFETY: the returned `StackFrame` borrows `self` for its whole
         // life, so a second `acquire` cannot overlap it, and `HeapStack` is
         // not `Sync` (the `UnsafeCell` sees to that) so no other thread holds
         // a reference.
-        let _storage = crate::storage::enter_storage();
         let all = unsafe { &mut *self.bytes.get() };
         let frame = &mut all[..bytes];
         // Load-bearing, not hygiene: the verifier lets a callee read caller
