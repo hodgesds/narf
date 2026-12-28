@@ -100,7 +100,70 @@ fn class_for(size: usize) -> Option<usize> {
 
 #[repr(C)]
 struct FreeBlock {
-    next: Option<NonNull<FreeBlock>>,
+    /// Next central-list entry as a plain nonzero integer address,
+    /// never a pointer: a scribbled link is just a bad integer until
+    /// `reconstruct_entry` validates it, so corrupt linkage cannot
+    /// manufacture provenance. `None` terminates the chain.
+    next: Option<NonZeroU64>,
+}
+
+/// Is `addr` a plausible block address for size class `c`? Blocks
+/// are carved at `class_size(c)` offsets within a page, so a genuine
+/// block is class-aligned (which also implies a legal in-page block
+/// offset). Rejects null, misaligned, and mid-block addresses
+/// without dereferencing anything. Class sizes are powers of two
+/// dividing the page, so the test is a mask — no division.
+#[inline]
+fn entry_valid(addr: u64, c: usize) -> bool {
+    let mask = class_size(c) as u64 - 1;
+    addr != 0 && addr & mask == 0
+}
+
+/// A live block as a central/magazine entry, or `None` if its
+/// address fails class validation.
+#[inline]
+fn block_entry(blk: NonNull<FreeBlock>, c: usize) -> Option<NonZeroU64> {
+    if entry_valid(blk.as_ptr() as u64, c) {
+        NonZeroU64::new(blk.as_ptr() as u64)
+    } else {
+        None
+    }
+}
+
+/// The one place a stored entry becomes a pointer again: validate,
+/// then reconstruct. Invalid entries yield `None` and are discarded
+/// (leaked, never handed out) by callers.
+#[inline]
+fn reconstruct_entry(entry: NonZeroU64, c: usize) -> Option<NonNull<FreeBlock>> {
+    if !entry_valid(entry.get(), c) {
+        return None;
+    }
+    // SAFETY: the entry was validated nonzero and class-aligned
+    // above, and entries are only ever written from a live free
+    // block of this class; ownership transfers to the caller.
+    Some(unsafe { NonNull::new_unchecked(entry.get() as usize as *mut FreeBlock) })
+}
+
+/// Read a free block's central-list link.
+///
+/// # Safety
+/// `blk` must be a validated free block with exclusive access under
+/// the owning class lock.
+#[inline]
+unsafe fn read_next(blk: NonNull<FreeBlock>) -> Option<NonZeroU64> {
+    // SAFETY: caller contract — validated block, exclusive access.
+    unsafe { blk.as_ref().next }
+}
+
+/// Write a free block's central-list link.
+///
+/// # Safety
+/// `blk` must be a validated free block with exclusive access under
+/// the owning class lock.
+#[inline]
+unsafe fn write_next(mut blk: NonNull<FreeBlock>, next: Option<NonZeroU64>) {
+    // SAFETY: caller contract — validated block, exclusive access.
+    unsafe { blk.as_mut().next = next };
 }
 
 // ── Free-block canary ───────────────────────────────────────────────
@@ -258,28 +321,32 @@ unsafe fn double_free_confirmed(
         if unsafe { g.frames.contains(blk) } {
             return true;
         }
+        // Bounded by the recorded lengths (+1 slack): a corrupt or
+        // cyclic chain terminates, and an entry failing validation
+        // stops the walk rather than being dereferenced.
         let mut cur = g.head;
-        let mut steps = 0usize;
-        while let Some(b) = cur {
-            if core::ptr::eq(b.as_ptr(), target) {
+        for _ in 0..=g.len {
+            let Some(entry) = cur else { break };
+            if entry.get() == target as u64 {
                 return true;
             }
-            if steps > 1_000_000 {
-                break; // corrupted/cyclic list — the walk must terminate
-            }
-            // SAFETY: central-list blocks are owned by this slab; we
-            // hold the head lock.
-            cur = unsafe { b.as_ref().next };
-            steps += 1;
+            let Some(b) = reconstruct_entry(entry, class_idx) else {
+                break;
+            };
+            // SAFETY: validated central-list block; we hold the head lock.
+            cur = unsafe { read_next(b) };
         }
         let mut cur = g.scan.pending_head;
-        while let Some(b) = cur {
-            if core::ptr::eq(b.as_ptr(), target) {
+        for _ in 0..=g.scan.pending_count {
+            let Some(entry) = cur else { break };
+            if entry.get() == target as u64 {
                 return true;
             }
-            // SAFETY: pending nodes are an exclusive free-block chain guarded
-            // by this same class lock.
-            cur = unsafe { b.as_ref().next };
+            let Some(b) = reconstruct_entry(entry, class_idx) else {
+                break;
+            };
+            // SAFETY: validated pending node under this same class lock.
+            cur = unsafe { read_next(b) };
         }
     }
     false
@@ -639,11 +706,7 @@ impl MagazineInner {
     /// addresses without dereferencing anything.
     #[inline]
     fn entry_valid(addr: u64, c: usize) -> bool {
-        // Class sizes are powers of two dividing the page, so the
-        // alignment test is a mask — no division on the hot path.
-        // Class alignment also implies a legal in-page block offset.
-        let mask = class_size(c) as u64 - 1;
-        addr != 0 && addr & mask == 0
+        entry_valid(addr, c)
     }
 
     /// Could `blk` be pushed right now? Lets callers validate
@@ -723,14 +786,7 @@ impl MagazineInner {
     /// validate, then reconstruct. Invalid entries yield `None`.
     #[inline]
     fn reconstruct(entry: NonZeroU64, c: usize) -> Option<NonNull<FreeBlock>> {
-        if !Self::entry_valid(entry.get(), c) {
-            return None;
-        }
-        // SAFETY: the entry was validated nonzero and class-aligned
-        // above, and magazine entries are only ever written by
-        // `push` from a live free block of this class; ownership
-        // transfers to the caller.
-        Some(unsafe { NonNull::new_unchecked(entry.get() as usize as *mut FreeBlock) })
+        reconstruct_entry(entry, c)
     }
 }
 
@@ -739,10 +795,24 @@ impl MagazineInner {
 /// This is a queue, rather than the old stack, because the reclaim cursor must
 /// be able to rotate a bounded prefix without walking to the list tail.  New
 /// frees join at `tail`; allocation and reclaim consume from `head`.
+///
+/// Linkage is integer entries (`NonZeroU64` addresses), never pointers:
+/// head/tail/pending and every `FreeBlock::next` word hold plain integers
+/// that are validated (nonzero, class-aligned) before the one guarded
+/// reconstruction in `reconstruct_entry`.  An entry failing validation is
+/// discarded and the chain behind it leaked rather than dereferenced or
+/// handed out; every traversal is bounded by the recorded length, so a
+/// corrupt cycle terminates instead of looping under the class lock.
 struct CentralList {
-    head: Option<NonNull<FreeBlock>>,
-    tail: Option<NonNull<FreeBlock>>,
+    head: Option<NonZeroU64>,
+    tail: Option<NonZeroU64>,
     len: usize,
+    /// Owning size class, for entry validation.  `usize::MAX` for lists
+    /// constructed without one (domain slab, whose frames are always
+    /// tracked and therefore validated exactly against their PFN record;
+    /// its legacy queue is a shouldn't-happen path validated at the
+    /// weakest `MIN_BLOCK` alignment).
+    class: usize,
     scan: ReclaimScan,
     frames: central::FrameLists,
 }
@@ -756,8 +826,8 @@ struct CentralList {
 struct ReclaimScan {
     active: bool,
     frame_base: usize,
-    pending_head: Option<NonNull<FreeBlock>>,
-    pending_tail: Option<NonNull<FreeBlock>>,
+    pending_head: Option<NonZeroU64>,
+    pending_tail: Option<NonZeroU64>,
     pending_count: usize,
     remaining: usize,
 }
@@ -779,40 +849,95 @@ impl ReclaimScan {
     }
 
     /// Append one detached central-list node to the private candidate chain.
+    /// Returns `false` — leaking the node, publishing nothing — if the
+    /// node fails class validation or the chain already holds a full
+    /// frame's worth of candidates (the scan's hard bound).
     ///
     /// # Safety
     /// `node` is exclusively owned by this scan and is a valid free block.
-    unsafe fn push_pending(&mut self, mut node: NonNull<FreeBlock>) {
+    unsafe fn push_pending(&mut self, node: NonNull<FreeBlock>, c: usize) -> bool {
+        let Some(entry) = block_entry(node, c) else {
+            return false;
+        };
+        if self.pending_count >= PAGE_SIZE_USIZE / class_size(c) {
+            return false;
+        }
         // SAFETY: the caller detached `node` from the central queue.
-        unsafe { node.as_mut().next = None };
+        unsafe { write_next(node, None) };
         match self.pending_tail {
-            None => self.pending_head = Some(node),
-            Some(mut tail) => {
+            None => self.pending_head = Some(entry),
+            Some(tail) => {
+                let Some(tail) = reconstruct_entry(tail, c) else {
+                    // Corrupt tail: leak the existing chain rather
+                    // than write through a bad address.
+                    self.pending_head = Some(entry);
+                    self.pending_tail = Some(entry);
+                    self.pending_count = 1;
+                    return true;
+                };
                 // SAFETY: `tail` is the exclusive last node of this chain.
-                unsafe { tail.as_mut().next = Some(node) };
+                unsafe { write_next(tail, Some(entry)) };
             }
         }
-        self.pending_tail = Some(node);
+        self.pending_tail = Some(entry);
         self.pending_count += 1;
+        true
     }
 }
 
 impl CentralList {
     const fn new() -> Self {
+        Self::new_for_class(usize::MAX)
+    }
+
+    const fn new_for_class(class: usize) -> Self {
         Self {
             head: None,
             tail: None,
             len: 0,
+            class,
             scan: ReclaimScan::new(),
             frames: central::FrameLists::new(),
         }
     }
 
+    /// Class used to validate legacy-queue entries.  Unknown-class
+    /// lists validate at `MIN_BLOCK` alignment (class 0).
+    #[inline]
+    fn validation_class(&self) -> usize {
+        if self.class < N_CLASSES {
+            self.class
+        } else {
+            0
+        }
+    }
+
+    /// Drop the legacy queue wholesale: corrupt linkage means the
+    /// chain behind the bad entry is unreachable without trusting
+    /// it, so it leaks.  The tracked frame lists are unaffected.
+    fn truncate_legacy(&mut self) {
+        self.head = None;
+        self.tail = None;
+        self.len = 0;
+        self.scan.remaining = 0;
+    }
+
     /// # Safety
     /// Caller holds the class lock protecting both central representations.
-    unsafe fn front(&self) -> Option<NonNull<FreeBlock>> {
+    unsafe fn front(&mut self) -> Option<NonNull<FreeBlock>> {
         // SAFETY: all tracked lists belong to this locked class.
-        unsafe { self.frames.front() }.or(self.head)
+        if let Some(blk) = unsafe { self.frames.front() } {
+            return Some(blk);
+        }
+        let entry = self.head?;
+        match reconstruct_entry(entry, self.validation_class()) {
+            Some(blk) => Some(blk),
+            None => {
+                // Corrupt head: leak the legacy chain, serve nothing.
+                self.truncate_legacy();
+                None
+            }
+        }
     }
 
     /// # Safety
@@ -825,6 +950,12 @@ impl CentralList {
     /// # Safety
     /// Caller owns the free block and holds its class lock.
     unsafe fn push_back(&mut self, node: NonNull<FreeBlock>) {
+        // Fail closed before publishing: an address that is not a
+        // block of this class leaks here instead of entering either
+        // central representation.
+        if block_entry(node, self.validation_class()).is_none() {
+            return;
+        }
         // SAFETY: the frame record selects the tracked path only after grow
         // initialized it; pre-publication and out-of-range frames stay legacy.
         if !unsafe { self.frames.push(node) } {
@@ -836,18 +967,33 @@ impl CentralList {
     /// Remove the queue head.  If a reclaim snapshot is active, allocation and
     /// reclaim both consume one element from that finite snapshot.
     ///
+    /// Bounded and fail-closed: a head entry failing validation, or a
+    /// head present with `len == 0` (corrupt/cyclic accounting),
+    /// truncates and leaks the legacy chain instead of dereferencing
+    /// or looping.  Each successful pop decrements `len`, so a cycle
+    /// exhausts the bound and then truncates.
+    ///
     /// # Safety
     /// Every queued node is a valid free block owned by this list.
     unsafe fn pop_legacy(&mut self) -> Option<NonNull<FreeBlock>> {
-        let mut node = self.head?;
-        // SAFETY: `node` is the live queue head under the class lock.
-        let next = unsafe { node.as_ref().next };
+        let entry = self.head?;
+        if self.len == 0 {
+            self.truncate_legacy();
+            return None;
+        }
+        let c = self.validation_class();
+        let Some(node) = reconstruct_entry(entry, c) else {
+            self.truncate_legacy();
+            return None;
+        };
+        // SAFETY: `node` is the validated live queue head under the lock.
+        let next = unsafe { read_next(node) };
         self.head = next;
         if next.is_none() {
             self.tail = None;
         }
         // SAFETY: the detached node is now exclusively owned by the caller.
-        unsafe { node.as_mut().next = None };
+        unsafe { write_next(node, None) };
         self.len -= 1;
         if self.scan.active && self.scan.remaining > 0 {
             self.scan.remaining -= 1;
@@ -856,44 +1002,73 @@ impl CentralList {
     }
 
     /// Append one node after both the active snapshot and any nodes it rotated.
+    /// A node failing validation, or a corrupt existing tail, fails
+    /// closed: the node (or the old chain) leaks, nothing bad is linked.
     ///
     /// # Safety
     /// `node` is exclusively owned by the caller and is a valid free block.
-    unsafe fn push_legacy(&mut self, mut node: NonNull<FreeBlock>) {
+    unsafe fn push_legacy(&mut self, node: NonNull<FreeBlock>) {
+        let c = self.validation_class();
+        let Some(entry) = block_entry(node, c) else {
+            return;
+        };
         // SAFETY: `node` is not reachable from any free structure yet.
-        unsafe { node.as_mut().next = None };
+        unsafe { write_next(node, None) };
         match self.tail {
-            None => self.head = Some(node),
-            Some(mut tail) => {
+            None => self.head = Some(entry),
+            Some(tail) => {
+                let Some(tail) = reconstruct_entry(tail, c) else {
+                    // Corrupt tail: leak the old chain, start fresh.
+                    self.head = Some(entry);
+                    self.tail = Some(entry);
+                    self.len = 1;
+                    self.scan.remaining = 0;
+                    return;
+                };
                 // SAFETY: `tail` is the exclusive last queue node.
-                unsafe { tail.as_mut().next = Some(node) };
+                unsafe { write_next(tail, Some(entry)) };
             }
         }
-        self.tail = Some(node);
+        self.tail = Some(entry);
         self.len += 1;
     }
 
-    /// Append an already-linked private chain in O(1).
+    /// Append an already-linked private chain in O(1).  Head/tail
+    /// entries failing validation leak the incoming chain; a corrupt
+    /// existing tail leaks the old chain.  Nothing is linked through
+    /// an unvalidated address.
     ///
     /// # Safety
     /// `head..=tail` is a valid exclusive chain containing exactly `count`
     /// nodes and `tail.next` is `None`.
     unsafe fn append_chain(
         &mut self,
-        head: Option<NonNull<FreeBlock>>,
-        tail: Option<NonNull<FreeBlock>>,
+        head: Option<NonZeroU64>,
+        tail: Option<NonZeroU64>,
         count: usize,
     ) {
         if count == 0 {
             return;
         }
-        let head = head.expect("non-empty chain has head");
-        let tail = tail.expect("non-empty chain has tail");
+        let c = self.validation_class();
+        let (Some(head), Some(tail)) = (head, tail) else {
+            return; // malformed chain descriptor: leak it
+        };
+        if reconstruct_entry(head, c).is_none() || reconstruct_entry(tail, c).is_none() {
+            return; // corrupt endpoints: leak the incoming chain
+        }
         match self.tail {
             None => self.head = Some(head),
-            Some(mut old_tail) => {
+            Some(old_tail) => {
+                let Some(old_tail) = reconstruct_entry(old_tail, c) else {
+                    self.head = Some(head);
+                    self.tail = Some(tail);
+                    self.len = count;
+                    self.scan.remaining = 0;
+                    return;
+                };
                 // SAFETY: both chains are exclusive under the class lock.
-                unsafe { old_tail.as_mut().next = Some(head) };
+                unsafe { write_next(old_tail, Some(head)) };
             }
         }
         self.tail = Some(tail);
@@ -903,6 +1078,9 @@ impl CentralList {
     /// # Safety
     /// The owning class lock is held. Caller consumes each output exactly once.
     unsafe fn detach_pages(&mut self, c: usize, frames: &mut [usize], node_budget: usize) -> usize {
+        if self.class == usize::MAX {
+            self.class = c;
+        }
         let n_blocks = PAGE_SIZE_USIZE / class_size(c);
         // Tracked frames require no search through unrelated objects. Validate
         // their own chains within the same total per-acquisition node budget.
@@ -946,7 +1124,10 @@ impl CentralList {
                 self.scan.frame_base = (node.as_ptr() as usize) & !(PAGE_SIZE_USIZE - 1);
                 self.scan.remaining = self.len;
                 // SAFETY: `pop_front` gave the scan exclusive ownership.
-                unsafe { self.scan.push_pending(node) };
+                if !unsafe { self.scan.push_pending(node, c) } {
+                    // Rejected candidate leaks; abandon this snapshot.
+                    self.scan.clear();
+                }
                 examined += 1;
                 continue;
             }
@@ -964,7 +1145,11 @@ impl CentralList {
             let frame_base = (node.as_ptr() as usize) & !(PAGE_SIZE_USIZE - 1);
             if frame_base == self.scan.frame_base {
                 // SAFETY: the scan now exclusively owns `node`.
-                unsafe { self.scan.push_pending(node) };
+                if !unsafe { self.scan.push_pending(node, c) } {
+                    // Full/corrupt candidate chain: node leaks, and
+                    // the snapshot can no longer prove completeness.
+                    self.scan.remaining = 0;
+                }
             } else {
                 // SAFETY: rotate the non-matching free node behind the finite
                 // snapshot.  This is O(1) because the central list stores a tail.
@@ -1026,9 +1211,9 @@ struct SizeClass {
 }
 
 impl SizeClass {
-    const fn new() -> Self {
+    const fn new(class: usize) -> Self {
         Self {
-            head: IrqSafeSpinLock::new(CentralList::new()),
+            head: IrqSafeSpinLock::new(CentralList::new_for_class(class)),
             grown: AtomicUsize::new(0),
             central_free: AtomicUsize::new(0),
             magazines: [const { Magazine::new() }; MAX_CPUS],
@@ -1062,21 +1247,21 @@ impl SizeClass {
     }
 }
 
-// SAFETY: the IrqSafeSpinLock guards the free list; the NonNull
-// pointers it holds reference DMA-mapped frames the allocator owns
-// for the lifetime of the kernel.
+// SAFETY: the IrqSafeSpinLock guards the free list; the integer
+// entries it holds reference frames the allocator owns for the
+// lifetime of the kernel.
 unsafe impl Sync for SizeClass {}
 
 static CLASSES: [SizeClass; N_CLASSES] = [
-    SizeClass::new(),
-    SizeClass::new(),
-    SizeClass::new(),
-    SizeClass::new(),
-    SizeClass::new(),
-    SizeClass::new(),
-    SizeClass::new(),
-    SizeClass::new(),
-    SizeClass::new(),
+    SizeClass::new(0),
+    SizeClass::new(1),
+    SizeClass::new(2),
+    SizeClass::new(3),
+    SizeClass::new(4),
+    SizeClass::new(5),
+    SizeClass::new(6),
+    SizeClass::new(7),
+    SizeClass::new(8),
 ];
 
 /// Allocations larger than the largest size class go straight to
@@ -2940,6 +3125,89 @@ fn smoke_slab_magazine_bounds_checks() -> narf_kernel_test::TestResult {
 }
 kernel_test_in!("memory", smoke_slab_magazine_bounds_checks);
 
+/// Test: central-list integer entries reject corrupt links and cycles.
+/// Private `CentralList` over real allocated blocks (word 0 is the
+/// link; canary word 1 untouched, blocks freed normally after).
+fn smoke_slab_central_corrupt_link_and_cycle() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    let c = class_for(64).expect("class");
+    let layout = Layout::from_size_align(64, 16).expect("layout");
+    let mut blocks: [Option<NonNull<u8>>; 6] = [None; 6];
+    for slot in &mut blocks {
+        match alloc(layout) {
+            Ok(p) => *slot = Some(p),
+            Err(_) => return TestResult::Fail("central smoke alloc failed"),
+        }
+    }
+    let blk = |i: usize| blocks[i].expect("allocated").cast::<FreeBlock>();
+    let result = (|| {
+        // Valid FIFO order through integer linkage.
+        let mut list = CentralList::new_for_class(c);
+        // SAFETY: private list, exclusively owned live blocks.
+        unsafe {
+            list.push_legacy(blk(0));
+            list.push_legacy(blk(1));
+            if list.pop_legacy() != Some(blk(0)) || list.pop_legacy() != Some(blk(1)) {
+                return TestResult::Fail("central FIFO order broken");
+            }
+            // Corrupt head entry: pop truncates and leaks, never derefs.
+            list.push_legacy(blk(0));
+            list.head = NonZeroU64::new(0x1008);
+            if list.pop_front().is_some() || list.len != 0 || list.head.is_some() {
+                return TestResult::Fail("corrupt central head not truncated");
+            }
+            // Cycle x->y->x with len=2: pops exhaust the bound, then
+            // truncate instead of looping forever.
+            list.push_legacy(blk(2));
+            list.push_legacy(blk(3));
+            write_next(blk(3), block_entry(blk(2), c));
+            if list.pop_legacy() != Some(blk(2))
+                || list.pop_legacy() != Some(blk(3))
+                || list.pop_legacy().is_some()
+                || list.len != 0
+            {
+                return TestResult::Fail("central cycle not bounded");
+            }
+            // Corrupt next link: first pop succeeds, second truncates.
+            list.push_legacy(blk(4));
+            list.push_legacy(blk(5));
+            write_next(blk(4), NonZeroU64::new(0x1008));
+            if list.pop_legacy() != Some(blk(4)) || list.pop_legacy().is_some() || list.len != 0 {
+                return TestResult::Fail("corrupt central next not truncated");
+            }
+            // Corrupt chain endpoints leak the incoming chain.
+            list.append_chain(NonZeroU64::new(0x1008), block_entry(blk(5), c), 1);
+            if list.len != 0 || list.head.is_some() {
+                return TestResult::Fail("corrupt append_chain linked");
+            }
+            // Pending scan: misaligned node rejected without deref;
+            // capacity bound rejects past a full frame of candidates.
+            let mut scan = ReclaimScan::new();
+            let fake = NonNull::new(0x1008usize as *mut FreeBlock).expect("non-null");
+            if scan.push_pending(fake, c) {
+                return TestResult::Fail("misaligned pending node accepted");
+            }
+            let capacity = PAGE_SIZE_USIZE / class_size(c);
+            for _ in 0..capacity {
+                if !scan.push_pending(blk(0), c) {
+                    return TestResult::Fail("pending below capacity rejected");
+                }
+            }
+            if scan.push_pending(blk(0), c) {
+                return TestResult::Fail("pending past capacity accepted");
+            }
+        }
+        TestResult::Pass
+    })();
+    for p in blocks.iter().flatten() {
+        // SAFETY: allocated above with `layout`, held live since;
+        // only word 0 was overwritten as linkage.
+        unsafe { dealloc(*p, layout) };
+    }
+    result
+}
+kernel_test_in!("memory", smoke_slab_central_corrupt_link_and_cycle);
+
 /// Test: magazine spill to global. Push more than `MAG_SIZE`
 /// blocks back into the per-CPU magazine in quick succession;
 /// the dealloc path must spill half to the central list and the
@@ -3509,7 +3777,7 @@ fn smoke_slab_shrinker_detaches_before_free() -> narf_kernel_test::TestResult {
     // harness quiescence the sibling magazine smokes already assume.
     let mut parked = {
         let mut guard = CLASSES[c].head.lock();
-        core::mem::replace(&mut *guard, CentralList::new())
+        core::mem::replace(&mut *guard, CentralList::new_for_class(c))
     };
 
     // Drain the current CPU's magazine into live holdings, so no stale
@@ -3554,7 +3822,7 @@ fn smoke_slab_shrinker_detaches_before_free() -> narf_kernel_test::TestResult {
     // finite snapshot it had before the scenario ran.
     let mut current = {
         let mut guard = CLASSES[c].head.lock();
-        core::mem::replace(&mut *guard, CentralList::new())
+        core::mem::replace(&mut *guard, CentralList::new_for_class(c))
     };
     if current.scan.active {
         let head = current.scan.pending_head;
@@ -3811,11 +4079,11 @@ fn smoke_slab_shrinker_mixed_class_progress() -> narf_kernel_test::TestResult {
     // sibling magazine smokes already assume.
     let parked_smaller = {
         let mut guard = CLASSES[SMALLER].head.lock();
-        core::mem::replace(&mut *guard, CentralList::new())
+        core::mem::replace(&mut *guard, CentralList::new_for_class(SMALLER))
     };
     let parked_page = {
         let mut guard = CLASSES[PAGE_CLASS].head.lock();
-        core::mem::replace(&mut *guard, CentralList::new())
+        core::mem::replace(&mut *guard, CentralList::new_for_class(PAGE_CLASS))
     };
 
     // Drain the current CPU's magazines into live holdings, so no stale
@@ -3898,7 +4166,7 @@ fn smoke_slab_shrinker_mixed_class_progress() -> narf_kernel_test::TestResult {
 fn restore_parked_class_list(c: usize, mut parked: CentralList) {
     let mut current = {
         let mut guard = CLASSES[c].head.lock();
-        core::mem::replace(&mut *guard, CentralList::new())
+        core::mem::replace(&mut *guard, CentralList::new_for_class(c))
     };
     if current.scan.active {
         let head = current.scan.pending_head;
