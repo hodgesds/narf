@@ -20,6 +20,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbChunks;
 
 use crate::abs::{ABS_PRESSURE, ABS_TOOL_WIDTH, ABS_X, ABS_Y};
 use crate::btn;
@@ -328,7 +329,7 @@ struct Inner {
     /// `mousedev->open`: the files open on it, and `mice` as one more.
     /// Nothing is followed while there are none.
     opens: u32,
-    clients: Vec<Client>,
+    clients: TcbChunks<Client>,
     motion: Motion,
     buttons: u8,
     /// When the finger on a touchpad came down.
@@ -347,7 +348,7 @@ impl Inner {
     fn new() -> Self {
         Self {
             opens: 0,
-            clients: Vec::new(),
+            clients: TcbChunks::new(),
             motion: Motion::default(),
             buttons: 0,
             touch: None,
@@ -585,7 +586,7 @@ struct Member {
 
 /// `mousedev_mix` and `mousedev_mix_list`.
 struct Mix {
-    clients: Vec<Client>,
+    clients: TcbChunks<Client>,
     /// Those held on any device, as long as none lets go of the same one.
     buttons: u8,
     members: Vec<Member>,
@@ -597,7 +598,7 @@ static MIX_OPENS: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 
 /// The innermost lock here.
 static MIX: IrqSafeSpinLock<Mix> = IrqSafeSpinLock::new(Mix {
-    clients: Vec::new(),
+    clients: TcbChunks::new(),
     buttons: 0,
     members: Vec::new(),
 });
@@ -752,8 +753,8 @@ impl MouseReader {
     }
 
     /// The client's place in whichever list it is in.
-    fn with<R>(&self, f: impl FnOnce(&mut Vec<Client>, Option<usize>) -> R) -> R {
-        let find = |clients: &[Client]| clients.iter().position(|c| c.id == self.id);
+    fn with<R>(&self, f: impl FnOnce(&mut TcbChunks<Client>, Option<usize>) -> R) -> R {
+        let find = |clients: &TcbChunks<Client>| clients.iter().position(|c| c.id == self.id);
         match &self.device {
             Some((_, mouse)) => {
                 let mut inner = mouse.inner.lock();

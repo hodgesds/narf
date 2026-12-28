@@ -21,6 +21,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbChunks;
 
 use crate::abs::{ABS_THROTTLE, ABS_WHEEL, ABS_X, ABS_Y, ABS_Z};
 use crate::btn::{
@@ -240,7 +241,7 @@ struct Inner {
     button_numbers: Vec<u16>,
     /// `struct JS_DATA_SAVE_TYPE`, of which only `JS_CORR` does anything.
     glue: [u8; JS_GLUE_SIZE],
-    clients: Vec<Client>,
+    clients: TcbChunks<Client>,
 }
 
 impl Inner {
@@ -275,7 +276,7 @@ impl Inner {
             button_codes,
             button_numbers,
             glue: [0; JS_GLUE_SIZE],
-            clients: Vec::new(),
+            clients: TcbChunks::new(),
         }
     }
 
