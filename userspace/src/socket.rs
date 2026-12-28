@@ -2859,10 +2859,13 @@ impl SocketFile {
         narf_net::tcp::core::set_pmtudisc6(id, opts.ipv6_mtu_discover);
     }
 
-    /// The type of service and the traffic class of a socket that accept(2) makes
-    /// for the connection `id` are those of the connection, which may have them of
-    /// the peer (`net.ipv4.tcp_reflect_tos`).
-    fn take_reflected_tos(&self, id: u32) {
+    /// The type of service, the traffic class and the mark of a socket that accept(2)
+    /// makes for the connection `id` are those of the connection, which may have them of
+    /// the peer's SYN (`net.ipv4.tcp_reflect_tos`, `net.ipv4.tcp_fwmark_accept`).
+    fn take_from_syn(&self, id: u32) {
+        if let Some(mark) = narf_net::tcp::core::mark_of(id) {
+            self.options.lock().ext.mark = mark;
+        }
         if let Some(fields) = narf_net::tcp::core::ip_fields_of(id) {
             let mut options = self.options.lock();
             options.ip_tos = u32::from(fields.tos);
@@ -12855,7 +12858,7 @@ impl SocketFile {
                         child.options.lock().tcp_defer_accept = 0;
                         // The listener may be bound to another device since.
                         child.set_device_option(narf_net::tcp::core::bound_device(child_id));
-                        child.take_reflected_tos(child_id);
+                        child.take_from_syn(child_id);
                         child.inherit_tstamp(self);
                         child.charge_accepted();
                         child.apply_tcp_options_to_tcb(child_id);
@@ -14244,7 +14247,7 @@ impl SocketFile {
                         // `tcp_v6_syn_recv_sock`: bound to `ir_iif`, which
                         // for a link-local peer is where its SYN arrived.
                         child.set_device_option(narf_net::tcp::core::bound_device(child_id));
-                        child.take_reflected_tos(child_id);
+                        child.take_from_syn(child_id);
                         child.inherit_tstamp(self);
                         child.charge_accepted();
                         child.apply_tcp_options_to_tcb(child_id);

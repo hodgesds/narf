@@ -2864,6 +2864,7 @@ fn rx_frame_l2_at_csum(
     // Validate the checksum on ICMPv6 / UDP / TCP via the pseudo header.
     let nh = ip.next_header;
     let (hooks_ns, hooks_dev) = hooks_at.unwrap_or((net_ns_id, iface));
+    // With the mark that the hooks leave it.
     let passes_in = |packet: &[u8], csum_unnecessary: bool| {
         let passed = crate::netfilter::ipv6_hooks(
             hooks_ns,
@@ -2873,24 +2874,23 @@ fn rx_frame_l2_at_csum(
             packet,
             csum_unnecessary,
             None,
-        )
-        .is_some();
-        if passed && hooks_at.is_some() {
+        )?;
+        if hooks_at.is_some() {
             crate::ipvlan::nf_input(iface, packet.len());
         }
-        passed
+        Some(passed.mark)
     };
     // The chains see fragments, unless connections are tracked: then they see
     // the datagram once it is whole (`ipv6_defrag`).
     let fragment_at = crate::rx_headers::fragment_header_at(nh, payload);
     let defrag = fragment_at.is_some() && crate::netfilter::filter::tracks_ipv6(hooks_ns);
-    if !defrag
-        && !passes_in(
-            &frame_after_eth[..IPV6_HDR_LEN + payload.len()],
-            csum_unnecessary,
-        )
-    {
-        return false;
+    let mut mark = 0;
+    if !defrag {
+        let packet = &frame_after_eth[..IPV6_HDR_LEN + payload.len()];
+        let Some(passed) = passes_in(packet, csum_unnecessary) else {
+            return false;
+        };
+        mark = passed;
     }
     // Handle a single Fragment header up front (RFC 8200 §4.5), behind the
     // headers that every fragment has.
@@ -2948,8 +2948,11 @@ fn rx_frame_l2_at_csum(
         hdr.payload_length = payload_length;
         let mut invoking = hdr.encode().to_vec();
         invoking.extend_from_slice(&body_of_packet);
-        if defrag && !passes_in(&invoking, reasm_csum_unnecessary) {
-            return false;
+        if defrag {
+            let Some(passed) = passes_in(&invoking, reasm_csum_unnecessary) else {
+                return false;
+            };
+            mark = passed;
         }
         // What was cut may begin with destination options.
         let Some(l4) = skip_extension_headers(hdr.next_header, &body_of_packet) else {
@@ -2972,6 +2975,7 @@ fn rx_frame_l2_at_csum(
                 csum_unnecessary: reasm_csum_unnecessary,
                 fragmented: true,
                 frag_max: max_size,
+                mark,
             },
         );
     }
@@ -2997,6 +3001,7 @@ fn rx_frame_l2_at_csum(
             csum_unnecessary,
             fragmented: l4.fragmented,
             frag_max: 0,
+            mark,
         },
     )
 }
@@ -3017,6 +3022,8 @@ struct Icmp6ErrorCtx<'a> {
     fragmented: bool,
     /// `IP6CB(skb)->frag_max_size`, 0 for a packet without one.
     frag_max: u32,
+    /// `skb->mark`.
+    mark: u32,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3062,16 +3069,14 @@ fn dispatch_l4(
         }
         NEXT_HEADER_UDP => handle_udp6(net_ns_id, iface, src_ip, dst_ip, meta, l4, err_ctx),
         NEXT_HEADER_TCP => {
-            let flow_label = flowinfo_of(err_ctx.invoking) & 0x000f_ffff;
-            handle_tcp6(
-                net_ns_id,
-                iface,
-                src_ip,
-                dst_ip,
-                (meta, flow_label),
-                l4,
-                csum_unnecessary,
-            )
+            let rx = crate::tcp::ip_fields::Arrived {
+                dif: crate::iface::ifindex_of_in(net_ns_id, iface).unwrap_or(0),
+                ttl: meta.ttl,
+                tos: meta.tos,
+                flow_label: flowinfo_of(err_ctx.invoking) & 0x000f_ffff,
+                mark: err_ctx.mark,
+            };
+            handle_tcp6(net_ns_id, src_ip, dst_ip, l4, rx, csum_unnecessary)
         }
         _ => false,
     }
@@ -3079,11 +3084,10 @@ fn dispatch_l4(
 
 fn handle_tcp6(
     net_ns_id: u64,
-    iface: &str,
     src_ip: [u8; 16],
     dst_ip: [u8; 16],
-    (meta, flow_label): (crate::udp_sock::RxIpMeta, u32),
     segment: &[u8],
+    rx: crate::tcp::ip_fields::Arrived,
     csum_unnecessary: bool,
 ) -> bool {
     if segment.len() < crate::pkt_tcp::TCP_HDR_MIN {
@@ -3092,12 +3096,6 @@ fn handle_tcp6(
     if !csum_unnecessary && pseudo_checksum(src_ip, dst_ip, NEXT_HEADER_TCP, segment) != 0 {
         return true;
     }
-    let rx = crate::tcp::ip_fields::Arrived {
-        dif: crate::iface::ifindex_of_in(net_ns_id, iface).unwrap_or(0),
-        ttl: meta.ttl,
-        tos: meta.tos,
-        flow_label,
-    };
     crate::tcp::core::handle_segment6_from(net_ns_id, src_ip, dst_ip, segment, rx);
     true
 }

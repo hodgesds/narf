@@ -1001,6 +1001,7 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
         else {
             return;
         };
+        let mark = ctx.mark;
         drop(ctx);
         let mut ctx = crate::netfilter::PktCtx::new_ipv4(
             crate::netfilter::HookPoint::LocalIn,
@@ -1009,6 +1010,7 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
             &mut whole,
         )
         .with_net_ns(net_ns_id);
+        ctx.mark = mark;
         if crate::netfilter::nf_dispatch(&mut ctx) == crate::netfilter::Verdict::Drop {
             return;
         }
@@ -1018,7 +1020,11 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
         if l3s.is_some() {
             crate::ipvlan::nf_input(to_dev, ctx.packet().len());
         }
-        let packet = (ctx.packet(), frag_max_size);
+        let packet = Local {
+            mark: ctx.mark,
+            frag_max_size,
+            body: ctx.packet(),
+        };
         local_deliver_finish(to_ns, to_dev, eth, packet, csum_unnecessary);
         return;
     }
@@ -1030,7 +1036,11 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
     if l3s.is_some() {
         crate::ipvlan::nf_input(to_dev, ctx.packet().len());
     }
-    let packet = (ctx.packet(), ctx.frag_max_size);
+    let packet = Local {
+        mark: ctx.mark,
+        frag_max_size: ctx.frag_max_size,
+        body: ctx.packet(),
+    };
     local_deliver_finish(to_ns, to_dev, eth, packet, ctx.csum_unnecessary);
 }
 
@@ -1093,13 +1103,27 @@ pub(crate) fn xfrm_rcv_ipv4(
     handle_ipv4(body, net_ns_id, iface_in, eth, csum);
 }
 
+/// A whole packet for this host.
+struct Local<'a> {
+    body: &'a [u8],
+    /// `IPCB(skb)->frag_max_size`.
+    frag_max_size: usize,
+    /// `skb->mark`.
+    mark: u32,
+}
+
 fn local_deliver_finish(
     net_ns_id: u64,
     iface_in: &str,
     eth: &pkt::EthHeader,
-    (body, frag_max_size): (&[u8], usize),
+    packet: Local<'_>,
     csum_verified: bool,
 ) {
+    let Local {
+        body,
+        frag_max_size,
+        mark,
+    } = packet;
     let (ip, payload) = match parse_ipv4(body) {
         Some(t) => t,
         None => return,
@@ -1148,6 +1172,7 @@ fn local_deliver_finish(
                     ttl,
                     tos,
                     flow_label: 0,
+                    mark,
                 },
             )
         }

@@ -195,6 +195,7 @@ pub(crate) fn install() {
         "ipv4/tcp_syn_retries", syn_retries, 1, 127;
         "ipv4/tcp_syn_linear_timeouts", syn_linear_timeouts, 0, 127;
         "ipv4/tcp_ecn", ecn, 0, 2;
+        "ipv4/tcp_fwmark_accept", fwmark_accept, 0, U8_MAX;
         "ipv4/tcp_shrink_window", shrink_window, 0, 1;
         "ipv4/tcp_workaround_signed_windows", workaround_signed_windows, 0, U8_MAX;
         "ipv4/tcp_app_win", app_win, 0, 31;

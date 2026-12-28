@@ -357,8 +357,15 @@ impl SocketFile {
             Self::with_protocol_in(self.family(), SOCK_STREAM, 0, self.net_ns_id(), true, None);
         child.child_uid.store(self.sk_uid(), Ordering::Release);
         child.inherit_tstamp(self);
-        let syn = client.options.lock().ip_fields();
+        let (syn, mark) = {
+            let client = client.options.lock();
+            (client.ip_fields(), client.ext.mark)
+        };
         let mut options = self.options.lock().clone();
+        // `inet_request_mark`.
+        if options.ext.mark == 0 && self.tcp_sysctls().fwmark_accept.is_on() {
+            options.ext.mark = mark;
+        }
         let bound = core::mem::take(&mut options.bindtodevice_index) != 0;
         // `inet_csk_clone_lock`: that is of the listener's queue.
         options.tcp_defer_accept = 0;

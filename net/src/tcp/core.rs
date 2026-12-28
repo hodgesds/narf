@@ -5327,6 +5327,11 @@ pub fn set_ip_fields(id: u32, fields: IpFields) {
     }
 }
 
+/// The mark of connection or listener `id` (`sk_mark`).
+pub fn mark_of(id: u32) -> Option<u32> {
+    lookup_tcb(id).map(|arc| arc.lock().route_by.mark)
+}
+
 /// What connection or listener `id` has for them.
 pub fn ip_fields_of(id: u32) -> Option<IpFields> {
     lookup_tcb(id).map(|arc| arc.lock().ip)
@@ -7837,6 +7842,8 @@ struct ListenerParams {
     ip: IpFields,
     /// How the SYN arrived.
     arrived: Arrived,
+    /// `ir_mark`: the mark of the child.
+    mark: u32,
     /// `TCP_SKB_CB(skb)->tcp_tw_isn`: our initial sequence number when the SYN
     /// reopens a TIME-WAIT connection.
     tw_isn: Option<u32>,
@@ -7862,6 +7869,11 @@ impl ListenerParams {
             },
             ip: l.ip.of_child(l.net_ns_id, v6, rx.tos),
             arrived: rx,
+            // `inet_request_mark`.
+            mark: match l.route_by.mark {
+                0 if l.ctl.fwmark_accept.is_on() => rx.mark,
+                own => own,
+            },
             priority: l.priority,
             max_pacing_rate: l.max_pacing_rate,
             window_clamp: l.window_clamp,
@@ -7911,11 +7923,14 @@ fn accept_into_listen(
     if ip_fields::refuses(listen_arc, false, rx.ttl) {
         return;
     }
-    let listener = ListenerParams::of(listen_arc, false, rx, tw_isn);
+    let mut listener = ListenerParams::of(listen_arc, false, rx, tw_isn);
     let step = listen_step(hdr.flags);
     match step {
         ListenStep::Ignore => {}
-        ListenStep::Syn => answer_syn4(listen_arc, &listener, src, dst, hdr, segment),
+        ListenStep::Syn => {
+            listener.way.by.mark = listener.mark;
+            answer_syn4(listen_arc, &listener, src, dst, hdr, segment);
+        }
         ListenStep::Reset | ListenStep::Ack => {
             // An ACK reaching a listener belongs to no connection we know
             // (e.g. one already torn down) unless it returns a cookie.
@@ -7927,6 +7942,7 @@ fn accept_into_listen(
                     if acceptq_overflows(listen_arc) {
                         return;
                     }
+                    listener.way.by.mark = listener.mark;
                     if let Some(child) = open_cookie_child4(&listener, src, dst, hdr, opts) {
                         process_in_state(&child, src, dst, hdr, segment, rx);
                     }
@@ -8084,7 +8100,10 @@ fn accept_into_listen6(
     let step = listen_step(hdr.flags);
     match step {
         ListenStep::Ignore => {}
-        ListenStep::Syn => answer_syn6(listen_arc, &listener, src, dst, hdr, segment),
+        ListenStep::Syn => {
+            listener.way.by.mark = listener.mark;
+            answer_syn6(listen_arc, &listener, src, dst, hdr, segment);
+        }
         ListenStep::Reset | ListenStep::Ack => {
             if step == ListenStep::Ack {
                 let ns = listener.way.net_ns_id;
@@ -8094,6 +8113,7 @@ fn accept_into_listen6(
                     if acceptq_overflows(listen_arc) {
                         return;
                     }
+                    listener.way.by.mark = listener.mark;
                     if let Some(child) = open_cookie_child6(&listener, src, dst, hdr, opts) {
                         process_in_state(&child, [0; 4], [0; 4], hdr, segment, rx);
                     }

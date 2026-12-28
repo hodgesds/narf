@@ -319,6 +319,9 @@ tunables! {
     /// `tcp_comp_sack_nr`: how many segments past a gap one ACK stands for at most; 0 has
     /// each acknowledged.
     comp_sack_nr = 44;
+    /// `tcp_fwmark_accept`: not 0, a connection to a listener without a mark has that of
+    /// its SYN.
+    fwmark_accept = 0;
     /// `tcp_early_demux`: not 0, the connection of a segment is looked up before its
     /// route. It is looked up once here, and the outcome is the same.
     early_demux = 1;

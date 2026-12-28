@@ -893,7 +893,7 @@ pub(crate) fn try_forward6_csum(
     }
     // `ipv6_rcv`: the first hook comes before the routing decision.
     let first = [crate::netfilter::HookPoint::PreRouting];
-    let Some(ct) = crate::netfilter::ipv6_hooks(
+    let Some(crate::netfilter::Passed6 { ct, .. }) = crate::netfilter::ipv6_hooks(
         net_ns_id,
         &first,
         iface_in,

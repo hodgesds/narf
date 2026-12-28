@@ -109,6 +109,7 @@ fn smoke_abi_tcp_sysctl_ranges() -> TestResult {
         ("ipv4/tcp_rto_max_ms", (1000, 120_000)),
         ("ipv4/tcp_notsent_lowat", (0, u32::MAX as i64)),
         ("ipv4/tcp_child_ehash_entries", (0, 16 << 20)),
+        ("ipv4/tcp_fwmark_accept", U8),
         ("ipv4/tcp_shrink_window", (0, 1)),
         ("ipv4/tcp_workaround_signed_windows", U8),
         ("ipv4/tcp_app_win", (0, 31)),

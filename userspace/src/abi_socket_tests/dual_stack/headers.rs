@@ -6,7 +6,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! The IPv4 headers of TCP segments: `IP_TTL`, `IP_TOS`, `IP_MTU_DISCOVER`,
-//! `IP_MINTTL` and `net.ipv4.tcp_reflect_tos`.
+//! `IP_MINTTL` and `net.ipv4.tcp_reflect_tos`; and `net.ipv4.tcp_fwmark_accept`.
 
 use super::*;
 use narf_net::tcp::ip_fields::Arrived;
@@ -64,6 +64,16 @@ fn one_left() -> Result<Left, &'static str> {
 
 /// A segment from [`PEER`] arrives with the type of service `tos` and the TTL `ttl`.
 fn arrive(ports: (u16, u16), seq: u32, ack: u32, flags: u8, data: &[u8], (tos, ttl): (u8, u8)) {
+    let rx = Arrived {
+        ttl,
+        tos,
+        ..Arrived::on(0)
+    };
+    arrive_as(ports, seq, ack, flags, data, rx);
+}
+
+/// A segment from [`PEER`] arrives as `rx` says.
+fn arrive_as(ports: (u16, u16), seq: u32, ack: u32, flags: u8, data: &[u8], rx: Arrived) {
     let mut header = narf_net::pkt_tcp::TcpHeader {
         src_port: ports.0,
         dst_port: ports.1,
@@ -79,11 +89,6 @@ fn arrive(ports: (u16, u16), seq: u32, ack: u32, flags: u8, data: &[u8], (tos, t
     header.checksum = narf_net::pkt_tcp::ipv4_pseudo_checksum(PEER, NIC_ADDR, &segment);
     let mut segment = header.encode();
     segment.extend_from_slice(data);
-    let rx = Arrived {
-        ttl,
-        tos,
-        ..Arrived::on(0)
-    };
     narf_net::tcp::core::handle_segment_from(0, PEER, NIC_ADDR, &segment, rx);
 }
 
@@ -268,6 +273,68 @@ fn smoke_abi_tcp_reflect_tos() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/tcp-header", smoke_abi_tcp_reflect_tos);
+
+/// The marks of two connections to a listener with the mark `own`, whose SYN have the mark
+/// `syn`: one from [`PEER`] and one within the host.
+fn accepted_marks(port: u16, own: i32, syn: i32) -> Result<[i32; 2], &'static str> {
+    let ports = (704, port);
+    let set = |fd: u64, mark: i32| -> Result<(), &'static str> {
+        match sockopt_set_int(fd, SOL_SOCKET, so::SO_MARK, mark)? {
+            0 => Ok(()),
+            _ => Err("SO_MARK was refused"),
+        }
+    };
+    let get = |fd: u64| sockopt_get_int(fd, SOL_SOCKET, so::SO_MARK);
+    let listener = listening(At::Inet([0; 4]), port)?;
+    set(listener, own)?;
+    let _ = left()?;
+    let marked = Arrived {
+        mark: syn as u32,
+        ..Arrived::on(0)
+    };
+    arrive_as(ports, 100, 0, SYN, &[], marked);
+    let next = one_left()?.seq.wrapping_add(1);
+    arrive(ports, 101, next, ACK, &[], (0, 64));
+    let (conn, _) = accept(listener)?;
+    let client = socket_for(At::Inet(LOOP4), SOCK_STREAM)?;
+    set(client, syn)?;
+    if connect_at(client, At::Inet(LOOP4), port) != Some(0) {
+        return Err("connect within the host failed");
+    }
+    let (inner, _) = accept(listener)?;
+    let marks = [get(conn)?, get(inner)?];
+    if get(listener)? != own {
+        return Err("a connection changed the mark of its listener");
+    }
+    arrive(ports, 101, 0, RST, &[], (0, 64));
+    sockopt_close(&[client, inner, conn, listener]);
+    Ok(marks)
+}
+
+/// `inet_request_mark`: with `net.ipv4.tcp_fwmark_accept` a connection to a listener
+/// without a mark has the mark of its SYN, and else that of its listener.
+fn smoke_abi_tcp_fwmark_accept() -> TestResult {
+    const PORT: u16 = 46_310;
+    with_nic(|| {
+        let sysctl = &narf_lib::sysctl::tcp::INITIAL.fwmark_accept;
+        let unmarked = accepted_marks(PORT, 0, 42);
+        sysctl.set(1);
+        let marked = accepted_marks(PORT + 1, 0, 42);
+        let own = accepted_marks(PORT + 2, 7, 42);
+        sysctl.set(0);
+        if unmarked? != [0; 2] {
+            return Err("a connection has the mark of its SYN without the sysctl");
+        }
+        if marked? != [42; 2] {
+            return Err("tcp_fwmark_accept does not give a connection the mark of its SYN");
+        }
+        if own? != [7; 2] {
+            return Err("tcp_fwmark_accept overrides the mark of the listener");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/tcp-header", smoke_abi_tcp_fwmark_accept);
 
 /// `ip4_min_ttl` in `tcp_v4_rcv`: a listener and a connection with IP_MINTTL drop what
 /// arrives with a lower TTL, from another host and from this one, and count it

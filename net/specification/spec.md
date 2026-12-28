@@ -3765,10 +3765,13 @@ the connection. The ECN bits are left out of all three (`tcp_v4_send_reset`,
 `tcp_v4_reqsk_send_ack`, `tcp_v4_timewait_ack`, `tcp_v6_send_response`).
 With `net.ipv4.tcp_reflect_tos`, which each network namespace has for itself
 (`ip_sysctl`), the SYN-ACK and the child have the type of service or traffic class
-of the SYN, and so has the socket that accept(2) makes.
+of the SYN, and so has the socket that accept(2) makes. With
+`net.ipv4.tcp_fwmark_accept`, also one for each namespace, these have the mark of the
+SYN if the listener has none (`inet_request_mark`): `Arrived::mark`, which is what the
+netfilter hooks left of it, or for a connection within the host `SO_MARK` of the client.
 
 `handle_segment_from` and `handle_segment6_from` take with a segment how it arrived
-(`Arrived`: device, TTL or hop limit, type of service or traffic class). A listener
+(`Arrived`: device, TTL or hop limit, type of service or traffic class, mark). A listener
 or connection with `IP_MINTTL` or `IPV6_MINHOPCOUNT` drops one with less and counts
 it as `TCPMinTTLDrop`, as well as an ICMP error: over IPv4 by the TTL that the quoted
 header has left, over IPv6 by the hop limit of the error. A request and TIME-WAIT ask

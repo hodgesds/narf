@@ -140,6 +140,8 @@ pub struct Arrived {
     pub tos: u8,
     /// The flow label of a packet of IPv6.
     pub flow_label: u32,
+    /// `skb->mark`.
+    pub mark: u32,
 }
 
 impl Arrived {
@@ -150,6 +152,7 @@ impl Arrived {
             ttl: u8::MAX,
             tos: 0,
             flow_label: 0,
+            mark: 0,
         }
     }
 
