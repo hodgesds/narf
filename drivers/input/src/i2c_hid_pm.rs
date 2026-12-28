@@ -75,7 +75,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_power::device_pm::DeviceSuspendError;
 use narf_power::system_pm::{AsyncSystemPm, SystemPmFuture};
 
-use crate::i2c_hid::{HidDescriptor, I2cHidDriver, POWER_ON, POWER_SLEEP};
+use crate::i2c_hid::{HidDescriptor, I2cHidDriver, POWER_SLEEP};
 
 /// One bound HID-over-I2C device's resume/suspend snapshot.
 ///
@@ -397,6 +397,35 @@ pub fn register_pm() {
         return;
     }
     narf_power::system_pm::register_async_system_pm("i2c-hid", Arc::new(I2cHidSystemPm));
+    narf_power::system::register_shutdown_hook("i2c-hid", shutdown);
+}
+
+/// How long a device may keep the shutdown waiting.
+const SHUTDOWN_MS: u64 = 500;
+
+/// `i2c_hid_core_shutdown` of every device.
+fn shutdown() {
+    sleep_for_good();
+    crate::i2c_hid_acpi::shutdown_tail();
+}
+
+/// SET_POWER(SLEEP) for every device. Nobody reads a report from here on.
+fn sleep_for_good() {
+    PUMP_SUSPENDED.store(true, Ordering::Release);
+    let devices = PM_DEVICES.lock().clone();
+    for device in devices {
+        let driver = I2cHidDriver::from_descriptor(
+            device.bus,
+            device.addr,
+            device.hid_desc_register,
+            device.descriptor,
+        );
+        let deadline = narf_time::Deadline::after_ms(SHUTDOWN_MS);
+        let _ = narf_scheduler::block_on_spin(narf_time::timeout(
+            deadline,
+            driver.set_power(POWER_SLEEP),
+        ));
+    }
 }
 
 /// Test hook: drop every recorded device (and the hook flag, so a
@@ -488,10 +517,10 @@ impl AsyncSystemPm for I2cHidSystemPm {
 /// `SET_POWER(SLEEP)` over its bus.
 ///
 /// Linux `i2c_hid_core_suspend` (`i2c-hid-core.c:980-1000`) sends
-/// SLEEP, disables the IRQ, and powers the device down only when
-/// `force_poweroff || !device_may_wakeup(dev)`. NARF has no
-/// regulator/GPIO power-down step for i2c-hid (a separate audit
-/// gap). The pump is paused, so a pin that interrupts now stays
+/// SLEEP, disables the IRQ, and runs `i2c_hid_core_power_down` when
+/// `force_poweroff || !device_may_wakeup(dev)`. An ACPI device has no
+/// `power_down`: the ACPI PM domain takes its power away later
+/// (`i2c_hid_acpi`). The pump is paused, so a pin that interrupts now stays
 /// masked, as Linux's disabled IRQ does, until the PM core arms it.
 /// A failed mode-set is logged
 /// and the SLEEP still goes out — Linux's `mt_suspend` returns 0
@@ -619,7 +648,7 @@ async fn resume_one(device: &I2cHidPmDevice) -> Result<(), DeviceSuspendError> {
             .map_err(|_| DeviceSuspendError::DriverError)?;
     } else {
         driver
-            .set_power(POWER_ON)
+            .wake_up()
             .await
             .map_err(|_| DeviceSuspendError::DriverError)?;
         // The device is started (the pump runs it); the snapshot
@@ -1194,6 +1223,56 @@ pub mod tests {
     kernel_test_in!(
         "drivers/input/i2c-hid-pm",
         smoke_i2c_hid_pm_suspend_no_sleep_quirk_skips_sleep
+    );
+
+    /// `i2c_hid_core_shutdown` puts the device to sleep, and nobody reads it then.
+    fn smoke_i2c_hid_pm_shutdown_sends_sleep() -> TestResult {
+        let Some(bus) = record_mock_device(None) else {
+            return TestResult::Fail("setup descriptor read failed");
+        };
+        sleep_for_good();
+        let refused = !pump_read_begin();
+        PUMP_SUSPENDED.store(false, Ordering::Release);
+        __reset_for_test();
+        if !refused {
+            pump_read_end();
+            return TestResult::Fail("the pump still reads the device");
+        }
+        let writes = bus.writes();
+        if writes.len() != 2 || writes[1] != alloc::vec![0x05, 0x00, 0x01, 0x08] {
+            return TestResult::Fail("the shutdown did not send SET_POWER(SLEEP)");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid-pm",
+        smoke_i2c_hid_pm_shutdown_sends_sleep
+    );
+
+    /// A QTEC device gets SET_POWER(ON) again after the probe, others do not.
+    fn smoke_i2c_hid_pm_power_on_after_probe() -> TestResult {
+        for (vendor, again) in [(0x6243, true), (0x04f3, false)] {
+            let Some(bus) = record_mock_device_for(None, vendor, 0x1234) else {
+                return TestResult::Fail("setup descriptor read failed");
+            };
+            let bus_dyn: Arc<dyn I2cBus> = bus.clone();
+            let device = __devices_for_test().remove(0);
+            __reset_for_test();
+            let driver = I2cHidDriver::from_descriptor(bus_dyn, 0x2c, 0x0001, device.descriptor);
+            if run(driver.wake_up()).is_err() || run(driver.power_on_after_probe()).is_err() {
+                return TestResult::Fail("a power command failed on a healthy mock bus");
+            }
+            let on = alloc::vec![0x05, 0x00, 0x00, 0x08];
+            let sent = bus.writes().iter().filter(|write| **write == on).count();
+            if sent != 1 + usize::from(again) {
+                return TestResult::Fail("wrong count of SET_POWER(ON)");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid-pm",
+        smoke_i2c_hid_pm_power_on_after_probe
     );
 
     fn smoke_i2c_hid_pm_resume_reapplies_vendor_mode() -> TestResult {

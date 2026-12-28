@@ -15,13 +15,10 @@
 //!    address of the child's `I2cSerialBus`. Without one (adapter not
 //!    registered, device not enumerable) the child is skipped with a
 //!    log line.
-//! 4. Tries to evaluate `<child>._DSM` with the Microsoft
-//!    HID-over-I2C UUID to discover the device's HID descriptor
-//!    register. Falls back to 0x0001 — the conventional default
-//!    used by AMD touchpad firmware when `_DSM` is absent. This is
-//!    a workable bring-up shortcut; once `_DSM` evaluation against
-//!    Buffer + Package args lands in narf-aml the fallback turns
-//!    into the rare case.
+//! 4. Powers the device on and evaluates `<child>._DSM` with the
+//!    Microsoft HID-over-I2C UUID to discover its HID descriptor
+//!    register (`i2c_hid_acpi`). Falls back to 0x0001, which AMD
+//!    touchpad firmware uses, when `_DSM` is absent.
 //! 5. Constructs an `I2cHidDriver`, registers a GPIO IRQ handler
 //!    that flips the device's wake flag (when `GpioInt` was
 //!    decoded and the parent GPIO controller is registered), and
@@ -103,8 +100,10 @@ use narf_input::evdev::{DeviceId, DeviceNode};
 use narf_lib::readiness::WaitQueue;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbVec;
+use narf_power::acpi_pm_domain::AcpiCompanion;
 
 use crate::i2c_hid::{I2cHidDriver, I2cHidError, RetryPolicy};
+use crate::i2c_hid_acpi::I2cHidAcpi;
 
 /// Default HID descriptor register used when `_DSM` evaluation is
 /// unavailable. The Microsoft spec leaves this device-defined; AMD
@@ -656,7 +655,19 @@ fn bind_one(path: &str) -> bool {
     let addr = client.addr();
     let bus_name = String::from(bus.name());
 
-    let hid_desc_register = resolve_hid_desc_register(path).unwrap_or(DEFAULT_HID_DESC_REGISTER);
+    // acpi_dev_pm_attach and i2c_hid_acpi_probe, up to the first transfer.
+    let acpi_hid = narf_aml::device_hid(path).unwrap_or_else(|| String::from("PNP0C50"));
+    let irq_route = crate::i2c_hid_acpi::needs_irq_route(
+        &acpi_hid,
+        &narf_drivers_platform::amd_pmc_quirks::read_dmi(),
+    );
+    let (acpi, hid_desc_register) = I2cHidAcpi::probe(
+        client.kind(),
+        AcpiCompanion::new(path),
+        Arc::new(narf_power::acpi_device_pm::Firmware),
+        irq_route,
+    );
+    let hid_desc_register = hid_desc_register.unwrap_or(DEFAULT_HID_DESC_REGISTER);
 
     // Allocate the per-device wake source. Its static lifetime matches the
     // existing GPIO callback table; each pending wait disarms on Drop.
@@ -723,6 +734,7 @@ fn bind_one(path: &str) -> bool {
 
     // i2c_device_probe → i2c_hid_acpi_probe: the driver takes the client.
     client.mark_bound();
+    acpi.bind(wakeup);
 
     let device_path = path.to_string();
     let driver = I2cHidDriver::new(bus, addr, hid_desc_register);
@@ -730,11 +742,11 @@ fn bind_one(path: &str) -> bool {
     // ACPI _HID names the device, the ACPI leaf names its slot in the
     // I2C topology. Vendor/product/version join them once the pump
     // reads the HID descriptor.
-    let acpi_hid = narf_aml::device_hid(path).unwrap_or_else(|| String::from("PNP0C50"));
     let identity = I2cHidIdentity {
         client_path: narf_drivers_i2c::i2c_dev::client_sysfs_path(&client).unwrap_or_default(),
         client_name: String::from(client.kind()),
         client,
+        acpi,
         acpi_hid,
         phys: {
             let leaf = path
@@ -777,6 +789,8 @@ struct I2cHidIdentity {
     client_path: String,
     /// The I2C client the driver is bound to.
     client: Arc<narf_drivers_i2c::client::I2cClient>,
+    /// Its ACPI device, which powers it.
+    acpi: Arc<I2cHidAcpi>,
     phys: String,
 }
 
@@ -1023,6 +1037,7 @@ async fn pump_task(
     // bookkeeping below.
     register_led_pump_wake(wake);
     let client = identity.client.clone();
+    let acpi = identity.acpi.clone();
     // The PM snapshot is keyed by (bus, slave address); keep both
     // so the teardown can forget it after the driver is gone.
     let pm_bus = driver.bus().clone();
@@ -1044,7 +1059,9 @@ async fn pump_task(
     if let Some(pin) = gpio_pin {
         remove_pin_wake(pin, wake);
     }
-    // device_release_driver → i2c_device_remove: the client stays, unbound.
+    // device_release_driver → i2c_device_remove: the client stays, unbound and
+    // without power.
+    acpi.unbind();
     if let Some(device) = wakeup {
         wakeup::dev_pm_clear_wake_line(device);
         client.init_wakeup(false);
@@ -1597,6 +1614,15 @@ async fn pump_task_inner(
         },
         wakeup,
     );
+
+    // `i2c_hid_core_register_hid`, at its end.
+    if let Err(e) = driver.power_on_after_probe().await {
+        let _ = writeln!(
+            narf_console::Writer,
+            "  i2c-hid-pump: {path}: SET_POWER(ON) after the probe failed ({e:?}); pump exiting"
+        );
+        return;
+    }
 
     // MT class driver attach (issue #2799): Linux `mt_probe`
     // (hid-multitouch.c:2116) binds the class driver at probe —
@@ -2453,47 +2479,6 @@ fn push_ptp_pointer(
         dy,
         buttons,
     }));
-}
-
-/// Microsoft HID-over-I2C `_DSM` UUID, in the byte order ACPI
-/// expects (mixed-endian Microsoft GUID): the first 4-byte group is
-/// little-endian, the next two 2-byte groups are little-endian, and
-/// the trailing 8 bytes are big-endian. Source UUID:
-/// 3CDFF6F7-4267-4555-AD05-B30A3D8938DE — the UUID real-HW DSDTs
-/// publish for HID-over-I2C (matches Linux
-/// `drivers/hid/i2c-hid/i2c-hid-acpi.c::i2c_hid_acpi_dsm_uuid`,
-/// referenced here post-relicense for the byte order only).
-const HID_OVER_I2C_DSM_UUID: [u8; 16] = [
-    0xF7, 0xF6, 0xDF, 0x3C, // 3CDFF6F7 (LE)
-    0x67, 0x42, // 4267      (LE)
-    0x55, 0x45, // 4555      (LE)
-    0xAD, 0x05, // AD05      (BE)
-    0xB3, 0x0A, 0x3D, 0x89, 0x38, 0xDE, // B30A3D8938DE (BE)
-];
-
-/// Function index for "return the HID descriptor register address",
-/// per the Microsoft spec §3.1.1.
-const HID_OVER_I2C_DSM_FUNC_DESC_REG: u64 = 1;
-
-/// Try to evaluate `<path>._DSM(HID-over-I2C UUID, rev=1, func=1, ())`
-/// to discover the device's HID descriptor register. Returns `None`
-/// when `_DSM` is absent, when it returns a non-Integer value (the
-/// AML idiom for "function not implemented"), or when the integer
-/// doesn't fit in u16.
-fn resolve_hid_desc_register(path: &str) -> Option<u16> {
-    let r = narf_aml::eval::evaluate_dsm(
-        path,
-        HID_OVER_I2C_DSM_UUID,
-        1,
-        HID_OVER_I2C_DSM_FUNC_DESC_REG,
-        narf_aml::Value::Package(narf_aml::shared_vec()),
-    )
-    .ok()?;
-    let n = r.as_integer();
-    if n == 0 || n > u16::MAX as u64 {
-        return None;
-    }
-    Some(n as u16)
 }
 
 #[doc(hidden)]
