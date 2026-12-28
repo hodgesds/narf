@@ -462,6 +462,25 @@ pub struct LeEnhancedConnectionComplete {
     pub central_clock_accuracy: u8,
 }
 
+/// The older event says the same without the private addresses.
+impl From<LeConnectionComplete> for LeEnhancedConnectionComplete {
+    fn from(cc: LeConnectionComplete) -> Self {
+        Self {
+            status: cc.status,
+            handle: cc.handle,
+            role: cc.role,
+            peer_address_type: cc.peer_address_type,
+            peer_address: cc.peer_address,
+            local_rpa: [0; 6],
+            peer_rpa: [0; 6],
+            connection_interval: cc.connection_interval,
+            peripheral_latency: cc.peripheral_latency,
+            supervision_timeout: cc.supervision_timeout,
+            central_clock_accuracy: cc.central_clock_accuracy,
+        }
+    }
+}
+
 impl LeEnhancedConnectionComplete {
     pub fn parse(event: &Event) -> Option<Self> {
         if event.code != EventCode::LeMeta as u8 {

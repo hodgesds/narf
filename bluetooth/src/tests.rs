@@ -642,11 +642,10 @@ fn smoke_smp_initiator_just_works_walk() -> TestResult {
         code: SMP_PAIRING_PUBLIC_KEY,
         payload: peer_pk,
     };
-    // Stage 1: the initiator now commits Ca before seeing Nb.
+    // Stage 1: the responder commits first, so nothing leaves yet.
     let out = init.feed(&peer_pk_smp).expect("peer PK");
-    let want_ca = confirm_value(&StubCrypto, &[0x22; 32], &[0x66; 32], &[0x55; 16], 0);
-    if out.len() != 1 || out[0].code != SMP_PAIRING_CONFIRM || out[0].payload != want_ca {
-        return TestResult::Fail("peer PK did not produce the f4 confirm Ca");
+    if !out.is_empty() {
+        return TestResult::Fail("the initiator did not wait for Cb");
     }
     if init.state != PairingState::WaitConfirm {
         return TestResult::Fail("after peer PK we should be in WaitConfirm");
@@ -662,19 +661,23 @@ fn smoke_smp_initiator_just_works_walk() -> TestResult {
             payload: cb.to_vec(),
         })
         .expect("cb");
-    if !out.is_empty() || init.state != PairingState::WaitRandom {
-        return TestResult::Fail("Cb should advance silently to WaitRandom");
+    if out.len() != 1
+        || out[0].code != SMP_PAIRING_RANDOM
+        || out[0].payload != [0x55u8; 16]
+        || init.state != PairingState::WaitRandom
+    {
+        return TestResult::Fail("Cb was not answered with Na");
     }
 
     // Peer sends Pairing Random (Nb): Cb verifies, f5 derives,
-    // and [Na, Ea] leave together.
+    // and Ea leaves.
     let peer_random = crate::smp::Pdu {
         code: SMP_PAIRING_RANDOM,
         payload: nb.to_vec(),
     };
     let out = init.feed(&peer_random).expect("nb");
-    if out.len() != 2 || out[0].code != SMP_PAIRING_RANDOM || out[0].payload != [0x55u8; 16] {
-        return TestResult::Fail("expected [Pairing Random Na, DHKey Check Ea]");
+    if out.len() != 1 {
+        return TestResult::Fail("expected the DHKey Check Ea");
     }
     let want_ea = dhkey_check_value(
         &StubCrypto,
@@ -692,7 +695,7 @@ fn smoke_smp_initiator_just_works_walk() -> TestResult {
             a2: &[0u8; 7],
         },
     );
-    if out[1].code != SMP_PAIRING_DHKEY_CHECK || out[1].payload != want_ea {
+    if out[0].code != SMP_PAIRING_DHKEY_CHECK || out[0].payload != want_ea {
         return TestResult::Fail("Ea is not the f6 check value");
     }
     if init.state != PairingState::SentDhKeyCheck {
@@ -726,8 +729,12 @@ fn smoke_smp_initiator_just_works_walk() -> TestResult {
             payload: eb.to_vec(),
         })
         .expect("dhkey check");
-    if !out.is_empty() || init.state != PairingState::Done {
-        return TestResult::Fail("should be in Done after a verified DHKey Check");
+    if !out.is_empty() || init.state != PairingState::AuthComplete {
+        return TestResult::Fail("should wait for encryption after a verified DHKey Check");
+    }
+    // No keys are handed out, so encryption ends the pairing.
+    if !init.begin_distribution().is_empty() || init.state != PairingState::Done {
+        return TestResult::Fail("should be in Done once the link is encrypted");
     }
 
     // Re-feeding a PDU after Done → Protocol error.
@@ -829,7 +836,7 @@ fn smoke_smp_initiator_rejects_tampered_values() -> TestResult {
         Ok(v) => v,
         _ => return TestResult::Fail("honest Cb did not advance the exchange"),
     };
-    if out.len() != 2 || init.state != PairingState::SentDhKeyCheck {
+    if out.len() != 1 || init.state != PairingState::SentDhKeyCheck {
         return TestResult::Fail("initiator did not reach SentDhKeyCheck");
     }
     match init.feed(&Pdu {
@@ -862,7 +869,9 @@ fn smoke_smp_loopback_full_exchange() -> TestResult {
 kernel_test_in!("bluetooth/smp", smoke_smp_loopback_full_exchange);
 
 fn run_loopback_exchange() -> Result<(), &'static str> {
-    use crate::smp::{Initiator, PairingState, Pdu, Responder, ResponderState, SmpCrypto};
+    use crate::smp::{
+        Initiator, KeyOffer, OwnIdentity, PairingState, Pdu, Responder, ResponderState, SmpCrypto,
+    };
 
     /// Stub whose nonce and public key are its seed byte, so the two
     /// roles draw distinct Na / Nb and distinct key pairs.
@@ -901,6 +910,16 @@ fn run_loopback_exchange() -> Result<(), &'static str> {
     let rat = [2u8; 7];
     let mut init = Initiator::new(StubCrypto(0xA0), iat, rat);
     let mut resp = Responder::new(StubCrypto(0xB0), iat, rat);
+    let offer = |address| KeyOffer {
+        own_identity: Some(OwnIdentity {
+            irk: [0x1D; 16],
+            address,
+        }),
+        peer_identity: true,
+        ..KeyOffer::default()
+    };
+    init.offer(offer(iat));
+    resp.offer(offer(rat));
 
     let req = init.start();
     let step = resp
@@ -912,22 +931,16 @@ fn run_loopback_exchange() -> Result<(), &'static str> {
         .map_err(|_| "initiator rejected the response")?;
     let step = xfer(step, 1)?;
     let step = resp.feed(&step[0]).map_err(|_| "responder rejected PKa")?;
-    let step = xfer(step, 1)?;
-    let step = init.feed(&step[0]).map_err(|_| "initiator rejected PKb")?;
-    let step = xfer(step, 1)?; // Ca
-    let step = resp.feed(&step[0]).map_err(|_| "responder rejected Ca")?;
-    let step = xfer(step, 2)?; // [Cb, Nb]
-    let cb = step[0].clone();
-    let nb = step[1].clone();
-    let out = init.feed(&cb).map_err(|_| "initiator rejected Cb")?;
+    let step = xfer(step, 2)?; // [PKb, Cb]
+    let out = init.feed(&step[0]).map_err(|_| "initiator rejected PKb")?;
     let _ = xfer(out, 0)?;
-    let step = init.feed(&nb).map_err(|_| "initiator rejected Nb")?;
-    let step = xfer(step, 2)?; // [Na, Ea]
-    let na = step[0].clone();
-    let ea = step[1].clone();
-    let out = resp.feed(&na).map_err(|_| "responder rejected Na")?;
-    let _ = xfer(out, 0)?;
-    let step = resp.feed(&ea).map_err(|_| "responder rejected Ea")?;
+    let step = init.feed(&step[1]).map_err(|_| "initiator rejected Cb")?;
+    let step = xfer(step, 1)?; // Na
+    let step = resp.feed(&step[0]).map_err(|_| "responder rejected Na")?;
+    let step = xfer(step, 1)?; // Nb
+    let step = init.feed(&step[0]).map_err(|_| "initiator rejected Nb")?;
+    let step = xfer(step, 1)?; // Ea
+    let step = resp.feed(&step[0]).map_err(|_| "responder rejected Ea")?;
     let step = xfer(step, 1)?; // Eb
     let out = init.feed(&step[0]).map_err(|_| "initiator rejected Eb")?;
     let _ = xfer(out, 0)?;
@@ -1098,7 +1111,7 @@ kernel_test_in!("bluetooth/smp", smoke_smp_public_key_validated_both_roles);
 fn smoke_smp_no_entropy_fails_before_any_key() -> TestResult {
     use crate::smp::{Initiator, PairingError, Responder};
 
-    for draws in 0..4usize {
+    for draws in 0..3usize {
         let crypto = || {
             let c = GateCrypto::new(0x22);
             c.entropy.set(draws);
@@ -1124,17 +1137,20 @@ type GatePair = (
     crate::smp::Responder<GateCrypto>,
 );
 
+/// The single PDU of a pairing step.
+fn one(
+    step: Result<Vec<crate::smp::Pdu>, crate::smp::PairingError>,
+) -> Result<crate::smp::Pdu, &'static str> {
+    match step {
+        Ok(mut out) if out.len() == 1 => Ok(out.remove(0)),
+        _ => Err("a pairing step did not answer with one PDU"),
+    }
+}
+
 /// Just Works with the user asked on both sides. Returns the two
 /// sessions with the responder holding the initiator's DHKey Check.
 fn run_just_works_to_consent() -> Result<GatePair, &'static str> {
-    use crate::smp::{Initiator, PairingState, Pdu, Responder, ResponderState, SmpAttention};
-
-    fn one(v: Result<Vec<Pdu>, crate::smp::PairingError>) -> Result<Pdu, &'static str> {
-        match v {
-            Ok(mut v) if v.len() == 1 => Ok(v.remove(0)),
-            _ => Err("a pairing step did not answer with one PDU"),
-        }
-    }
+    use crate::smp::{Initiator, PairingState, Responder, ResponderState, SmpAttention};
 
     let mut i = Initiator::new(GateCrypto::new(0xA0), [1; 7], [2; 7]);
     let mut r = Responder::new(GateCrypto::new(0xB0), [1; 7], [2; 7]);
@@ -1143,35 +1159,28 @@ fn run_just_works_to_consent() -> Result<GatePair, &'static str> {
     let req = i.start();
     let rsp = one(r.feed(&req))?;
     let pka = one(i.feed(&rsp))?;
-    let pkb = one(r.feed(&pka))?;
-    let ca = one(i.feed(&pkb))?;
-    let answer = r.feed(&ca).map_err(|_| "responder rejected Ca")?;
+    let answer = r.feed(&pka).map_err(|_| "responder rejected PKa")?;
     if answer.len() != 2 {
-        return Err("responder did not answer Ca with Cb and Nb");
+        return Err("responder did not answer PKa with PKb and Cb");
     }
-    let _ = i.feed(&answer[0]).map_err(|_| "initiator rejected Cb")?;
-    let out = i.feed(&answer[1]).map_err(|_| "initiator rejected Nb")?;
+    let _ = i.feed(&answer[0]).map_err(|_| "initiator rejected PKb")?;
+    let na = one(i.feed(&answer[1]))?;
+    let nb = one(r.feed(&na))?;
+    if r.state != ResponderState::WaitUserConfirm
+        || r.take_attention() != Some(SmpAttention::AuthorizePairing)
+    {
+        return Err("responder went on without asking its user");
+    }
+    let out = i.feed(&nb).map_err(|_| "initiator rejected Nb")?;
     if !out.is_empty()
         || i.state != PairingState::WaitUserConfirm
         || i.take_attention() != Some(SmpAttention::AuthorizePairing)
     {
         return Err("initiator went on without asking its user");
     }
-    let out = i
-        .confirm_numeric_comparison(true)
-        .map_err(|_| "initiator refused its user's yes")?;
-    if out.len() != 2 {
-        return Err("initiator did not send Na and Ea after the yes");
-    }
-    let quiet = r.feed(&out[0]).map_err(|_| "responder rejected Na")?;
-    if !quiet.is_empty()
-        || r.state != ResponderState::WaitUserConfirm
-        || r.take_attention() != Some(SmpAttention::AuthorizePairing)
-    {
-        return Err("responder went on without asking its user");
-    }
+    let ea = one(i.confirm_numeric_comparison(true))?;
     // The initiator's DHKey Check does not wait for our user.
-    let quiet = r.feed(&out[1]).map_err(|_| "responder rejected Ea")?;
+    let quiet = r.feed(&ea).map_err(|_| "responder rejected Ea")?;
     if !quiet.is_empty() || r.state != ResponderState::WaitUserConfirm {
         return Err("responder answered Ea before its user did");
     }
@@ -1192,8 +1201,8 @@ fn smoke_smp_just_works_waits_for_the_user() -> TestResult {
         _ => return TestResult::Fail("responder did not answer the held DHKey Check"),
     };
     if i.feed(&eb[0]).is_err()
-        || i.state != PairingState::Done
-        || r.state != ResponderState::Done
+        || i.state != PairingState::AuthComplete
+        || r.state != ResponderState::AuthComplete
         || i.ltk != r.ltk
     {
         return TestResult::Fail("accepted Just Works pairing did not complete");
@@ -1211,6 +1220,152 @@ fn smoke_smp_just_works_waits_for_the_user() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("bluetooth/smp", smoke_smp_just_works_waits_for_the_user);
+
+/// Passkey Entry with both users typing, the initiator's first. Its
+/// confirm value waits for the responder's user, and the twenty rounds
+/// then give both sides one key.
+fn run_passkey_with_slower_responder() -> Result<GatePair, &'static str> {
+    use crate::smp::{Initiator, IoCapability, Responder, ResponderState, SmpAttention};
+
+    const PASSKEY: u32 = 131_313;
+    let io = IoCapability::KeyboardOnly;
+    let mut i = Initiator::with_io_capability(GateCrypto::new(0xA0), [1; 7], [2; 7], io);
+    let mut r = Responder::with_io_capability(GateCrypto::new(0xB0), [1; 7], [2; 7], io);
+    let rsp = one(r.feed(&i.start()))?;
+    let pka = one(i.feed(&rsp))?;
+    let pkb = one(r.feed(&pka))?;
+    if i.feed(&pkb) != Ok(Vec::new()) {
+        return Err("the initiator did not wait for its user");
+    }
+    if i.take_attention() != Some(SmpAttention::PasskeyRequest)
+        || r.take_attention() != Some(SmpAttention::PasskeyRequest)
+    {
+        return Err("a user was not asked for the passkey");
+    }
+    let first = one(i.provide_passkey(PASSKEY))?;
+    if r.feed(&first) != Ok(Vec::new()) || r.state != ResponderState::WaitPasskey {
+        return Err("the first confirm value did not wait for the passkey");
+    }
+    let mut answer = one(r.provide_passkey(PASSKEY))?;
+    // Two exchanges a round; the last one ends with the DHKey Checks.
+    for _ in 0..40 {
+        let next = one(i.feed(&answer))?;
+        answer = one(r.feed(&next))?;
+    }
+    if i.feed(&answer) != Ok(Vec::new()) {
+        return Err("the initiator did not take the last DHKey Check");
+    }
+    Ok((i, r))
+}
+
+/// What the two sides offer and what they exchange after the pairing.
+fn run_offers(
+    ours: crate::smp::KeyOffer,
+    theirs: crate::smp::KeyOffer,
+) -> Result<(GatePair, [u8; 2], usize), &'static str> {
+    use crate::smp::{Initiator, PairingState, Responder, ResponderState};
+
+    let mut i = Initiator::new(GateCrypto::new(0xA0), [1; 7], [2; 7]);
+    let mut r = Responder::with_io_capability(
+        GateCrypto::new(0xB0),
+        [1; 7],
+        [2; 7],
+        crate::smp::IoCapability::NoInputNoOutput,
+    );
+    i.offer(ours);
+    r.offer(theirs);
+    let rsp = one(r.feed(&i.start()))?;
+    let agreed = [rsp.payload[4], rsp.payload[5]];
+    let pka = one(i.feed(&rsp))?;
+    let answer = r.feed(&pka).map_err(|_| "responder rejected PKa")?;
+    let [pkb, cb] = answer.as_slice() else {
+        return Err("responder did not answer PKa with PKb and Cb");
+    };
+    let _ = i.feed(pkb).map_err(|_| "initiator rejected PKb")?;
+    let na = one(i.feed(cb))?;
+    let nb = one(r.feed(&na))?;
+    let ea = one(i.feed(&nb))?;
+    let eb = one(r.feed(&ea))?;
+    let _ = i.feed(&eb).map_err(|_| "initiator rejected Eb")?;
+    if i.state != PairingState::AuthComplete || r.state != ResponderState::AuthComplete {
+        return Err("the pairing did not wait for the encryption");
+    }
+    // The Peripheral hands out its keys first.
+    let from_responder = r.begin_distribution();
+    let mut from_initiator = i.begin_distribution();
+    for pdu in &from_responder {
+        from_initiator = i.feed(pdu).map_err(|_| "initiator refused a key")?;
+    }
+    for pdu in &from_initiator {
+        let _ = r.feed(pdu).map_err(|_| "responder refused a key")?;
+    }
+    if i.state != PairingState::Done || r.state != ResponderState::Done {
+        return Err("the pairing did not end with the last key");
+    }
+    let sent = from_responder.len() + from_initiator.len();
+    Ok(((i, r), agreed, sent))
+}
+
+/// Each side hands out what it offers and the other asks for: its identity
+/// address with the key it makes private addresses with, and nothing at all
+/// when neither keeps keys. The response names no key that the request did
+/// not.
+fn smoke_smp_keys_as_offered() -> TestResult {
+    use crate::smp::{KeyOffer, OwnIdentity};
+
+    let me = OwnIdentity {
+        irk: [0x1D; 16],
+        address: [0, 6, 5, 4, 3, 2, 1],
+    };
+    let private = KeyOffer {
+        own_identity: Some(me),
+        ..KeyOffer::default()
+    };
+    let curious = KeyOffer {
+        peer_identity: true,
+        ..KeyOffer::default()
+    };
+    let ((_, r), agreed, sent) = match run_offers(private, curious) {
+        Ok(v) => v,
+        Err(e) => return TestResult::Fail(e),
+    };
+    if r.peer_irk != Some(me.irk) || r.peer_identity_addr != Some(me.address) || !r.bonded {
+        return TestResult::Fail("the identity did not reach the peer as it is");
+    }
+    // IdKey and Sign from the initiator, Sign from the responder.
+    if agreed != [0x06, 0x04] || sent != 4 {
+        return TestResult::Fail("other keys were exchanged than offered");
+    }
+    let loose = KeyOffer {
+        bonding: false,
+        ..KeyOffer::default()
+    };
+    match run_offers(loose, private) {
+        Ok(((i, r), [0, 0], 0)) if !i.bonded && !r.bonded => TestResult::Pass,
+        Ok(_) => TestResult::Fail("a pairing that keeps nothing handed out keys"),
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("bluetooth/smp", smoke_smp_keys_as_offered);
+
+/// The passkey may be typed in on the slower side after the other side
+/// has started.
+fn smoke_smp_passkey_waits_for_the_slower_user() -> TestResult {
+    use crate::smp::{PairingState, ResponderState};
+
+    let (i, r) = match run_passkey_with_slower_responder() {
+        Ok(p) => p,
+        Err(e) => return TestResult::Fail(e),
+    };
+    if i.state != PairingState::AuthComplete
+        || r.state != ResponderState::AuthComplete
+        || i.ltk != r.ltk
+    {
+        return TestResult::Fail("the passkey rounds did not give both sides one key");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bluetooth/smp", smoke_smp_passkey_waits_for_the_slower_user);
 
 // ── SMP Numeric Comparison + Responder ─────────────────────────────
 
@@ -1313,47 +1468,30 @@ fn smoke_smp_responder_full_walk() -> TestResult {
         code: SMP_PAIRING_PUBLIC_KEY,
         payload: alloc::vec![0xAAu8; 64],
     };
+    // The responder answers with its own key and Cb, which takes
+    // the responder's key (0x02×32) first (table 2.1).
     let out = r.feed(&pk).expect("pk");
-    if out.len() != 1 || out[0].code != SMP_PAIRING_PUBLIC_KEY {
+    let want_cb = confirm_value(&StubCrypto, &[2; 32], &[0xAA; 32], &[0x55; 16], 0);
+    if out.len() != 2 || out[0].code != SMP_PAIRING_PUBLIC_KEY {
         return TestResult::Fail("responder didn't emit Public Key");
     }
-    if r.state != ResponderState::SentPublicKey {
-        return TestResult::Fail("state didn't advance to SentPublicKey");
-    }
-
-    // Initiator's Pairing Confirm (Ca): the initiator commits
-    // with its own key (0xAA×32) first, the responder's key
-    // (0x02×32) second, over the Na it is about to reveal. The
-    // responder answers [Cb, Nb]; Cb takes the responder's key
-    // first (table 2.1).
-    let na = [0x77u8; 16];
-    let ca = confirm_value(&StubCrypto, &[0xAA; 32], &[2; 32], &na, 0);
-    let out = r
-        .feed(&Pdu {
-            code: SMP_PAIRING_CONFIRM,
-            payload: ca.to_vec(),
-        })
-        .expect("ca");
-    let want_cb = confirm_value(&StubCrypto, &[2; 32], &[0xAA; 32], &[0x55; 16], 0);
-    if out.len() != 2 || out[0].code != SMP_PAIRING_CONFIRM || out[0].payload != want_cb {
+    if out[1].code != SMP_PAIRING_CONFIRM || out[1].payload != want_cb {
         return TestResult::Fail("responder didn't emit the f4 confirm Cb");
     }
-    if out[1].code != SMP_PAIRING_RANDOM || out[1].payload != [0x55u8; 16] {
-        return TestResult::Fail("responder didn't emit Pairing Random Nb");
-    }
-    if r.state != ResponderState::SentRandom {
-        return TestResult::Fail("state didn't advance to SentRandom");
+    if r.state != ResponderState::WaitRandom {
+        return TestResult::Fail("state didn't advance to WaitRandom");
     }
 
-    // Initiator's Pairing Random (Na): Ca verifies, f5 derives.
+    // Initiator's Pairing Random (Na): f5 derives, Nb is revealed.
+    let na = [0x77u8; 16];
     let out = r
         .feed(&Pdu {
             code: SMP_PAIRING_RANDOM,
             payload: na.to_vec(),
         })
         .expect("na");
-    if !out.is_empty() {
-        return TestResult::Fail("responder emitted a PDU on the Na step");
+    if out.len() != 1 || out[0].code != SMP_PAIRING_RANDOM || out[0].payload != [0x55u8; 16] {
+        return TestResult::Fail("responder didn't answer Na with Nb");
     }
     if r.state != ResponderState::WaitDhKeyCheck {
         return TestResult::Fail("state didn't advance to WaitDhKeyCheck");
@@ -1402,8 +1540,11 @@ fn smoke_smp_responder_full_walk() -> TestResult {
     if out.len() != 1 || out[0].code != SMP_PAIRING_DHKEY_CHECK || out[0].payload != want_eb {
         return TestResult::Fail("responder didn't emit the f6 DHKey check Eb");
     }
-    if r.state != ResponderState::Done {
-        return TestResult::Fail("responder didn't reach Done");
+    if r.state != ResponderState::AuthComplete {
+        return TestResult::Fail("responder doesn't wait for encryption");
+    }
+    if !r.begin_distribution().is_empty() || r.state != ResponderState::Done {
+        return TestResult::Fail("a pairing with no keys to hand out ends with the encryption");
     }
     TestResult::Pass
 }
