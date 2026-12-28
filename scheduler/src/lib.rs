@@ -106,6 +106,7 @@ pub mod domain_scope;
 pub mod donation;
 pub mod eevdf;
 mod fork_balance;
+pub mod frame_close;
 pub mod isolation;
 pub mod loadavg;
 pub mod numa;

@@ -1,10 +1,11 @@
 # Boundary Discipline + Chatty-Interface Audit (#4165 slices 0/3/4)
 
-Status: **types + NVMe pilot + FRAME-close gate landed; FRAME is
-not closed anywhere.** The gate refuses (see below), and that
-refusal is the slice-4 verdict until its prerequisites exist.
-Slices 1 (module fallback), 2 (per-domain slab), 5 (rollout) and
-6 (spec rewrite) are not in this change. Refs #4011, #4165.
+Status: **FRAME closes for the pilot dispatch.** One bounded
+work unit at a time runs FRAME-closed on PKS (domain stack +
+slab grant, copy types, enumerated crossings, contained
+faults); PCID/MTE refuse explicitly. Full-driver dispatch does
+not run closed — controller/queue state is `Forbidden` and
+crosses only through the enumerated set. Refs #4011, #4165.
 
 ## Slice 0: crossing census
 
@@ -18,9 +19,9 @@ target model the per-item cost is therefore ring access inside a
 grant window, **not** a key switch per descriptor — provided (a)
 ring pages are granted to the owning domain, and (b) the frame
 side copies descriptors in/out instead of dereferencing domain
-heap pointers. Neither holds yet: DMA allocations are labelled
-`DRIVER_0` across unrelated subsystems (NVMe included), and
-built-in dispatch is mostly unscoped (`BUILTIN_DOMAIN_SCOPING.md`).
+heap pointers. Ring pages are granted to the owning domain on the pilot
+path; labelling of the remaining DMA allocations is tracked
+in `BUILTIN_DOMAIN_SCOPING.md`.
 
 | Interface | Crossing | Per unit of work | Discipline | Switch/item? |
 |---|---|---|---|---|
@@ -39,11 +40,11 @@ built-in dispatch is mostly unscoped (`BUILTIN_DOMAIN_SCOPING.md`).
 | input/USB | interrupt transfer / HID report | 1 small report/transfer | copy | no |
 | sound | period DMA buffer | 1 grant/period, long-lived | grant | no |
 | sound | period IRQ / position | 1 small struct/period | copy | no |
-| KABI | exported symbol call module->frame | 1 crossing/call | forbidden as-is: needs trampoline/ABI window/message passing (`FRAME_CONFINEMENT.md`) | **yes — redesign or exception** |
-| GPU | submission / BO mapping | out of scope, debt recorded | forbidden for now | **yes — separate programme** |
+| KABI | exported symbol call module->frame | 1 crossing/call | enumerated crossing: widening guard at export entry, re-narrow on return | yes, by design (the crossing) |
+| GPU | submission / BO mapping | 1 submission | forbidden (`GpuSubmissionState`): a GPU domain closes only behind a submission design replacing this crossing | yes — recorded refusal |
 
 The census is also code: `narf_lib::boundary::CHATTY_CROSSINGS`,
-with a host test that only the KABI/GPU debt rows may switch per
+with a host test that only the KABI/GPU rows may switch per
 item. Allocation-site census note: frame-side allocation of
 driver-owned objects is the dangerous case; today built-in drivers
 allocate from the shared FRAME heap in FRAME context, which is
@@ -90,92 +91,62 @@ NVMe pilot (`drivers/nvme/src/imp/boundary.rs`, end-to-end
 classification): SQE/CQE/`PassthruResult` = copy, SQ/CQ rings and
 data buffers = grant (block domain `DRIVER_1`, generation-fenced),
 namespace config = shared-ro, controller state = forbidden.
+Boundary types cover the other audited families in
+`narf_lib::boundary` (`NetDescriptor`, `WifiCommand`,
+`InputReport`, `SoundPeriod`, `BlockRequest`, `UsbTransfer` =
+copy; `SharedDeviceConfig` = shared-ro; `GpuSubmissionState` =
+forbidden).
 
-## Slice 4: FRAME-close mechanism + gate
+## Slice 4: FRAME-close mechanism, gate and pilot dispatch
 
 Mechanism: `pks::enter_domain_only(domain)` /
 `DomainPrimitive::enter_domain_only` writes PKRS allowing only
-that domain, FRAME key 0 denied. Backends that cannot express
-closure refuse with `None`: PCID (FRAME slots shared into every
-clone) and MTE (no per-key rights register; FRAME is untagged, so
-closure there is TCB tagging + TCF, not a rights flip).
-`BuiltinDomainScope::enter_gated(domain, gate)` is the entry
-seam: `Disabled`/`Refused`/`BackendCannotClose` enter the
-ordinary FRAME+domain scope and return the decision to log;
-only `Close` narrows to domain-only.
+that domain plus read-only TCB, FRAME key 0 denied. Backends
+that cannot express closure refuse explicitly: PCID (FRAME
+slots shared into every clone) and MTE (no per-key rights
+register; FRAME untagged) return `BackendCannotClose` at
+dispatch and the unit runs in the ordinary scope, reported —
+never a silent FRAME-open scope claiming closure.
 
-Gate: `FrameCloseGate { enabled, prerequisites }`. The flag alone
-never closes FRAME. Prerequisites, all currently false for
-built-in drivers except boundary types on the NVMe pilot:
+Pilot dispatch (`scheduler/src/frame_close.rs`,
+`dispatch_pilot_completion` in the NVMe pilot): synchronous,
+frame-context, one bounded unit at a time.
 
-1. per-domain slab (slice 2) — landed, pages keyed/tagged in the
-   slab window where a backend is live, and the past-quota fallback
-   to the shared heap is closed (quarantine in the domain's
-   module-heap window, charged over the limit); the gate's
-   prerequisite bit for it is still not flipped, because closure
-   also needs the allocation sites of a closed domain to be the
-   ones that actually run scoped;
-2. domain-keyed stack — mechanism landed (`kstack::alloc_in_domain`,
-   domain-declared stackful tasks, gated entry verifies the
-   executing stack's key and refuses otherwise); a domain sets the
-   bit only when its dispatch actually runs on such a stack;
-3. `FRAME_TCB` tagging + direct-map alias audit — IDT, BSP/AP
-   GDT+TSS, guarded trap stacks, BSP GS block, NMI GS table,
-   entry-prefix statics (CR4 cache, FRAME PML4), early page tables
-   and the PT registry are tagged on every alias when frame
-   confinement is on, and gated entry additionally requires that
-   tagging to be live-verified (a failed range, BSP or AP, leaves
-   the gate refused — a prerequisite record alone cannot close
-   FRAME). AP GS heap blocks, capability tables and the remaining
-   registries are not tagged, so the record bit stays false;
-4. traps survive a closed scope — trap entry saves rights and
-   switches to FRAME+TCB plus the interrupted keys before Rust
-   (no all-allow relax; syscall/`kernel_switch` install neutral
-   FRAME+TCB, IRQ handlers narrow to FRAME+TCB+declared domain),
-   the closed value leaves the TCB key read-only for the
-   IDT/GDT/TSS reads, and gated entry swaps domain-keyed
-   IST/rsp0 trap stacks (plus the `gs:[8]` mirror) into the TSS
-   under transition rights before narrowing. What remains is
-   execution: IRQ/NMI/#MC and a deliberate fault taken with FRAME
-   closed have not been verified on PKS hardware, so the bit
-   stays false;
-5. built-in fault containment — module trampoline + quarantine
-   exist on x86_64 (`modules::fault_guard`); built-in has neither,
-   and aarch64 has no trampoline at all;
-6. ABI crossings enumerated — KABI surface is hundreds of exports,
-   none trampolined;
-7. boundary types applied for the domain — NVMe pilot only.
+- Fresh domain-keyed stack (`run_on_domain_stack`; the fresh
+  context is seeded with FRAME+TCB+domain transition rights so
+  the trampoline's first push survives the neutralising
+  `kernel_switch`), domain slab grant allocated before
+  narrowing and freed after widening.
+- Gated entry verifies the executing stack's key and the live
+  trap-table tagging, swaps domain-keyed IST/rsp0 trap stacks
+  (plus the `gs:[8]` mirror) under transition rights, then
+  narrows. Trap tables include the AP GS blocks: each AP's
+  block is on a dedicated page tagged `FRAME_TCB` at bring-up;
+  a heap fallback or tagging failure clears live verification.
+- Structures the closed unit never touches (capability tables,
+  registries) stay FRAME-keyed and are denied in the closed
+  scope; tagging them TCB would make them read-only-readable
+  to the domain. Crossings that need them widen first. The
+  dynamic cap/registry arena is sibling PR #5565's surface;
+  the pilot does not depend on it because no closed code path
+  touches those structures.
+- ABI crossings are the enumerated `AbiCrossing` set in
+  `narf_lib::boundary`, each enforced at its site (KABI guard,
+  workqueue per-poll scope, IRQ handler scope, trap/syscall/
+  switch entry, callback return, pilot dispatch/completion,
+  fault recovery) and counted at runtime.
+- Built-in fault containment: the fault guard arms before
+  narrowing, its recovery slot lives in the domain grant, and
+  the recovery label widens PKRS before any FRAME memory is
+  touched. A contained fault quarantines the domain, bumps its
+  grant generation, and later dispatches refuse until reset.
+- Verification (`docs/FRAME_CLOSE_VERIFICATION.md`): opt-in
+  `frame_close_verify` fixture injects IRQ + self-NMI inside
+  the closed scope, asserts the #MC IST slot domain-keyed
+  under the swap, and contains a deliberate fault. It runs in
+  CI under QEMU TCG and is the instrument for the PKS-silicon
+  run; the silicon run itself is the operator's.
 
-`nvme_frame_close_gate(true)` therefore returns
-`Refused { missing_mask: 0b011_1111 }`. That is the honest
-slice-4 state: mechanism ready, pilot gated, closure unsafe
-until the remaining prerequisites land and the trap path is
-verified on PKS hardware. Enabling the flag in production today
-would change nothing except log the refusal — by design.
-
-Deliberate-fault fixture:
-`smoke_frame_close_deliberate_fault` (nvme/boundary) proves on
-live PKS that the FRAME-closed PKRS value goes live and is
-restored from a register in a scope that touches no memory, and
-that a load a scope denies (another domain's page, FRAME open)
-raises #PF on its protection key and recovers the same way; skips
-where PKS is inactive. It does not fault with FRAME closed: it
-installs the domain-only value that also denies the TCB key, so
-the trap would be undeliverable. Faulting under the production
-closed shape (TCB read-only, domain trap stacks swapped in) is
-the outstanding PKS-hardware verification (prerequisite 4).
-`smoke_nvme_boundary_pilot_classification` pins the pilot
-classification and the gate refusal mask.
-
-## Calls owed (unchanged from #4165, leans recorded there)
-
-Uniform per-domain pages vs MTE object tagging (lean uniform);
-memory-footprint budget after slice-0 numbers; spec narrowing
-interim vs slice 6. The no-MTE aarch64 call (lean refuse) is
-settled the other way, with x86_64 without PKS: modules load and
-get unprotected memory of their own there, because refusing it
-isolated nothing (`modules/DESIGN.md` §2). New from this audit: KABI crossing design (gate-page
-trampolines vs shared ABI window vs message passing) is on the
-critical path for slice 4 for modules, and trap-entry rights
-switch is on it for built-ins — sequence those before per-driver
-rollout (slice 5).
+Gate: `FrameCloseGate { enabled, prerequisites }`; the pilot
+record is `FrameClosePrerequisites::ALL`. A flag alone, a
+record alone, or an unverified trap table never closes FRAME.

@@ -335,6 +335,7 @@ pub extern "C" fn _ap_start_rust(logical: u64) -> ! {
     // Deferred TCB tagging range from init_ap; tagged below after APIC
     // init, so it must outlive the setup block.
     let ap_block;
+    let ap_gs_block;
     // SAFETY: kernel mode with IRQs still masked, the global allocator
     // is up, and this runs exactly once per AP before it goes online,
     // so the per-CPU GDT/TSS, percpu, syscall, and CR4/EFER setup below
@@ -342,7 +343,7 @@ pub extern "C" fn _ap_start_rust(logical: u64) -> ! {
     unsafe {
         let (rsp0_top, irq_top, block, block_len) = super::gdt::init_ap();
         ap_block = (block, block_len);
-        super::percpu::init_ap(id, rsp0_top, irq_top);
+        ap_gs_block = super::percpu::init_ap(id, rsp0_top, irq_top);
         super::percpu::guard_irq_stack();
         super::gdt::guard_ist_stacks();
         super::gdt::guard_rsp0_stack();
@@ -437,6 +438,9 @@ pub extern "C" fn _ap_start_rust(logical: u64) -> ! {
     // Now x2APIC is live on this AP, so the tagging shootdown can
     // write the ICR MSR. Still before mark_online.
     super::tcb::tag_ap_block(ap_block.0, ap_block.1);
+    // The AP GS block's dedicated page tags the same way; a
+    // (0, 0) range (heap fallback) clears live verification.
+    super::tcb::tag_ap_block(ap_gs_block.0, ap_gs_block.1);
 
     // Publish this AP's CPUID cache topology before other CPUs can observe
     // it online. Later scheduler startup reuses the immutable snapshot.

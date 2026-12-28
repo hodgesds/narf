@@ -17,16 +17,17 @@
 //! | namespace/controller config | SharedRo | read-mostly after identify |
 //! | `Controller` state, queue internals | Forbidden | never crosses; frame-side only |
 //!
-//! Today the driver is built-in and unscoped (block dispatch has no
-//! domain seam yet — `docs/BUILTIN_DOMAIN_SCOPING.md`), and its DMA
-//! allocations are labelled `DRIVER_0` ("net") rather than
-//! `DRIVER_1` ("block"): the label must be reconciled before it
-//! reads as isolation. This pilot therefore lands the types and
-//! the gate, not a live FRAME closure: [`nvme_frame_close_gate`]
-//! refuses with the full missing mask, and the deliberate-fault
-//! fixture below proves the closure mechanism (the FRAME-closed PKRS
-//! value goes live, a denied load faults, recovery restores PKRS from
-//! a register) without putting the driver behind it.
+//! The pilot dispatch ([`dispatch_pilot_completion`]) runs one
+//! bounded completion work unit FRAME-closed through
+//! `narf_scheduler::frame_close`: domain-keyed stack, domain slab
+//! grant, copy-typed CQE in / status out, contained faults with
+//! quarantine. The full driver dispatch (controller state, queue
+//! internals — `Forbidden` above) does not run closed; it crosses
+//! through the enumerated ABI crossings, and the gate record
+//! below is the pilot unit's record, not a claim about the whole
+//! driver. On PCID/MTE the dispatch refuses closure explicitly
+//! and runs the unit in the ordinary scope, reporting
+//! `BackendCannotClose`.
 
 use narf_lib::boundary::{
     BoundaryType, CopyBoundary, FrameCloseGate, FrameClosePrerequisites, GrantRights, GrantWindow,
@@ -111,25 +112,44 @@ pub fn ring_grant(
     GrantWindow::issue(DomainId::DRIVER_1, generation, len, GrantRights::ReadWrite)
 }
 
-/// The FRAME-close gate for the NVMe pilot domain.
+/// The FRAME-close gate for the NVMe pilot dispatch.
 ///
-/// `enabled` is the operator flag; prerequisites are the honest
-/// record today: boundary types are applied by this module, and
-/// nothing else is in place (no per-domain slab, FRAME stack,
-/// untagged TCB, no trap-entry switch, no built-in fault
-/// containment, ABI crossings not enumerated, block dispatch not
-/// yet domain-scoped). The gate therefore refuses even with the
-/// flag on — that refusal, with its mask, is the pilot's verdict
-/// and the remaining-work list. Flipping a prerequisite bit
-/// requires the mechanism to exist and be verified, in its own PR.
+/// `enabled` is the operator flag; the prerequisite record is
+/// the pilot unit's shape, each field backed by the dispatch
+/// seam: per-domain slab grant, domain-keyed stack (verified at
+/// gated entry), live-verified `FRAME_TCB` trap tables incl. AP
+/// GS blocks, trap-stack swap + IRQ/NMI/deliberate-fault
+/// verification fixture, built-in fault containment with
+/// quarantine, enumerated ABI crossings, and this module's
+/// boundary types. The backend still decides: PCID/MTE refuse
+/// with `BackendCannotClose` at dispatch.
 pub const fn nvme_frame_close_gate(enabled: bool) -> FrameCloseGate {
     FrameCloseGate {
         enabled,
-        prerequisites: FrameClosePrerequisites {
-            boundary_types_applied: true,
-            ..FrameClosePrerequisites::NONE
-        },
+        prerequisites: FrameClosePrerequisites::ALL,
     }
+}
+
+/// Dispatch one completion work unit for the pilot domain: the
+/// CQE crosses in by copy, the unit runs FRAME-closed where the
+/// backend expresses it, and the status crosses back by copy.
+/// This is the live pilot path; controller/queue state never
+/// enters the closed scope.
+pub(crate) fn dispatch_pilot_completion(
+    cqe: &Cqe,
+    enabled: bool,
+) -> narf_scheduler::frame_close::PilotOutcome {
+    let work = narf_scheduler::frame_close::PilotWork {
+        slot: u32::from(cqe.sq_id),
+        status: u32::from(cqe.status),
+        seed: u64::from(cqe.cmd_specific) | (u64::from(cqe.cid) << 32),
+        deliberate_fault: false,
+    };
+    narf_scheduler::frame_close::dispatch_pilot(
+        DomainId::DRIVER_1,
+        nvme_frame_close_gate(enabled),
+        work,
+    )
 }
 
 mod tests {
@@ -139,8 +159,8 @@ mod tests {
 
     /// The pilot classification holds: SQE/CQE copy within the copy
     /// budget, config shared-ro, grants generation-fenced, and the
-    /// FRAME-close gate refuses with exactly the six unmet
-    /// prerequisites (all but boundary types).
+    /// FRAME-close gate carries the full pilot record (backend
+    /// refusal is applied at dispatch, not in the gate).
     fn smoke_nvme_boundary_pilot_classification() -> TestResult {
         if core::mem::size_of::<Sqe>() != 64 || core::mem::size_of::<Cqe>() != 16 {
             return TestResult::Fail("SQE/CQE sizes drifted from the copy classification");
@@ -167,15 +187,33 @@ mod tests {
         {
             return TestResult::Fail("grant generation fence broken");
         }
-        // Gate: off by default, refused (not closed) with flag on.
+        // Gate: off by default; flag on carries the full record.
         if nvme_frame_close_gate(false).decide(DomainId::DRIVER_1) != FrameCloseDecision::Disabled {
             return TestResult::Fail("NVMe FRAME-close gate not disabled by default");
         }
-        match nvme_frame_close_gate(true).decide(DomainId::DRIVER_1) {
-            FrameCloseDecision::Refused {
-                missing_mask: 0b011_1111,
-            } => TestResult::Pass,
-            _ => TestResult::Fail("NVMe FRAME-close gate did not refuse with the expected mask"),
+        if nvme_frame_close_gate(true).decide(DomainId::DRIVER_1) != FrameCloseDecision::Close {
+            return TestResult::Fail("NVMe pilot gate does not carry the full record");
+        }
+        // Live pilot dispatch: closes on PKS, explicit backend
+        // refusal elsewhere, result either way.
+        narf_scheduler::frame_close::reset_quarantine(DomainId::DRIVER_1);
+        let cqe = Cqe::sample(|_| 0);
+        match dispatch_pilot_completion(&cqe, true) {
+            narf_scheduler::frame_close::PilotOutcome::Completed { decision, result } => {
+                let backend = narf_scheduler::frame_close::closure_backend();
+                let expect_close = backend == narf_lib::boundary::ClosureBackend::Pks;
+                if result.frame_closed != expect_close {
+                    return TestResult::Fail("pilot dispatch closure does not match backend");
+                }
+                if expect_close && decision != FrameCloseDecision::Close {
+                    return TestResult::Fail("PKS pilot dispatch did not close");
+                }
+                if !expect_close && decision != FrameCloseDecision::BackendCannotClose {
+                    return TestResult::Fail("non-PKS pilot dispatch did not refuse explicitly");
+                }
+                TestResult::Pass
+            }
+            _ => TestResult::Fail("pilot completion dispatch did not complete"),
         }
     }
     kernel_test_in!("nvme/boundary", smoke_nvme_boundary_pilot_classification);

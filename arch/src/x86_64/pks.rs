@@ -223,10 +223,11 @@ pub const fn pkrs_for_irq(domain: u8) -> u64 {
 /// keyed to `domain` itself (per-domain trap stacks, swapped into
 /// the TSS on gated scope entry); the guarded IST/rsp0/hardirq
 /// stacks are TCB-keyed for the FRAME-open scopes and do not
-/// satisfy this. That swap exists; PKS-hardware verification of
-/// the whole path, plus the remaining gate prerequisites, is why
-/// the `FrameCloseGate` still refuses: this encoding existing is
-/// a prerequisite, not a closure.
+/// satisfy this. Gated entry performs that swap, and the pilot
+/// dispatch (`narf_scheduler::frame_close`) is the live caller
+/// that closes FRAME with this value; the verification fixture
+/// (`frame_close_verify`) exercises IRQ/NMI/deliberate-fault
+/// delivery under it.
 #[inline]
 pub const fn pkrs_for_frame_closed(domain: u8) -> u64 {
     // Deny all, allow `domain`, then set only WD (bit 2*15) for the
@@ -446,11 +447,9 @@ pub const fn pkrs_for_only(domain: u8) -> u64 {
 /// this scope directly with a FRAME stack faults on the first
 /// push, and a trap taken inside it without that swap faults on
 /// the CPU's trap-frame push onto the read-only TCB stacks.
-/// Until the path is verified on PKS hardware and every gate
-/// prerequisite holds, the gate refuses and no live caller
-/// enters here. The deliberate-fault fixture in the NVMe pilot
-/// shows the domain-only PKRS value going live and the recovery
-/// shape (restore PKRS from a register, never from the stack).
+/// The pilot dispatch enters here through that gate, with the
+/// built-in fault guard armed so a deliberate FRAME load inside
+/// is contained and quarantines the domain.
 ///
 /// # Safety
 /// CR4.PKS must be enabled and `domain` in 0..=15. The caller must

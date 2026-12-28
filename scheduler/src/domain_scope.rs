@@ -173,10 +173,11 @@ impl BuiltinDomainScope {
     /// Enter `domain` under the FRAME-close gate (#4165 slice 4).
     ///
     /// `Disabled`/`Refused` enter the ordinary FRAME+domain scope
-    /// and return the decision so the caller logs it — refusal is
-    /// the expected verdict today (no prerequisite is met for
-    /// built-in drivers; see `docs/BOUNDARY_DISCIPLINE.md`).
-    /// `Close` attempts `enter_domain_only`; a backend that cannot
+    /// and return the decision so the caller logs it. The pilot
+    /// dispatch (`crate::frame_close`) carries the full record
+    /// and closes; other built-in dispatch stays ordinary until
+    /// it runs the same shape. `Close` attempts
+    /// `enter_domain_only`; a backend that cannot
     /// express closure downgrades to the ordinary scope with
     /// [`FrameCloseDecision::BackendCannotClose`], never a silent
     /// FRAME-open scope claiming closure.
@@ -186,11 +187,10 @@ impl BuiltinDomainScope {
     /// prerequisite record is verified truth for this domain —
     /// in particular that code inside the scope does not touch
     /// FRAME-keyed memory (stack, globals, shared heap) except
-    /// through enumerated crossings. A false record faults inside
-    /// the scope; that is the enforcement working, and without
-    /// built-in fault containment it panics, or triple faults while
-    /// the trap tables and stacks are FRAME memory. Do not construct
-    /// a `Close` gate from a flag alone.
+    /// through enumerated crossings, with the built-in fault
+    /// guard armed so an enforcement fault is contained and
+    /// quarantined rather than panicking. Do not construct a
+    /// `Close` gate from a flag alone.
     pub unsafe fn enter_gated(
         domain: DomainId,
         gate: FrameCloseGate,
@@ -205,9 +205,8 @@ impl BuiltinDomainScope {
         // first push inside the closed scope faults on a FRAME
         // stack whatever the gate record claims. A stack the
         // registry does not know (executor/boot stack) refuses
-        // the same way. This does not verify the trap-stack swap
-        // or the rest of the record — the gate still refuses
-        // everywhere today because those are unmet.
+        // the same way. The trap-table half is live-verified
+        // below; the rest of the record is the caller's shape.
         if !current_stack_keyed_to(domain) {
             return (Self::enter(domain), FrameCloseDecision::BackendCannotClose);
         }
