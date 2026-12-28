@@ -341,8 +341,6 @@ pub mod amdgpu_dmub_navi48;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_dp_training;
 #[cfg(feature = "amdgpu")]
-mod amdgpu_edp;
-#[cfg(feature = "amdgpu")]
 pub mod amdgpu_dp_tunnel;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_dpm;
@@ -350,6 +348,8 @@ pub mod amdgpu_dpm;
 pub mod amdgpu_dpm_level;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_dsc;
+#[cfg(feature = "amdgpu")]
+mod amdgpu_edp;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_mst_dsc;
 #[path = "amdgpu_fence_navi22.rs"]
