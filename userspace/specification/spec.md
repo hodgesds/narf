@@ -992,7 +992,11 @@ retain/release consult the device alias registry first. Userspace does not
 depend on the GPU crate.
 
 `mremap(2)` supports no-op resize, real tail shrink, in-place lazy grow,
-`MREMAP_MAYMOVE`, disjoint `MREMAP_FIXED`, and `MREMAP_DONTUNMAP`. Private
+`MREMAP_MAYMOVE`, disjoint `MREMAP_FIXED`, and `MREMAP_DONTUNMAP`. With
+`MREMAP_FIXED` and one length for both it moves every mapping of the range
+(`remap_move`), each in a transaction of its own, and keeps the gaps between
+them; the range may not begin with one. The first error, `EPERM` for a sealed
+page among them, ends it with the mappings before it moved. Private
 relocation may select an interval contained in one VMA, preserves unselected
 head/tail fragments with their exact backing offsets, and transfers selected
 resident backing without copying it; DONTUNMAP retains its exact-private-VMA

@@ -15571,10 +15571,11 @@ fn mprotect_permitted(
     // that would flip even one RW region to RX goes through the capability, while an
     // all-`Allow` range needs none.
     //
-    // An empty set means nothing is mapped in the range; that is
-    // `mprotect_range`'s error to report, and routing it there keeps the
-    // errno rather than inventing one here.
+    // `do_mprotect_pkey` looks for a mapping before it asks for any access.
     let intersecting = as_ref.perms_intersecting(base, len);
+    if intersecting.is_empty() && !as_ref.huge_intersects(base, len) {
+        return Err(ENOMEM);
+    }
     let transition =
         narf_memory::wx::classify_mprotect_range(intersecting.into_iter(), protection.prot());
     match transition {

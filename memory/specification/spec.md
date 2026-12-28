@@ -2096,7 +2096,7 @@ impl AddressSpace {
         -> Result<Option<(u64, u64)>, AddressSpaceError>;
     /// Private relocation may select one interval contained in one Region;
     /// unselected head/tail fragments retain their original backing offsets.
-    /// Linux's cross-VMA move-only extension remains unsupported. Fixed
+    /// A move over several mappings (`remap_move`) is one call for each. Fixed
     /// relocation reports target_punched and source_shrunk independently
     /// after a later failure, so external file/SysV ownership mirrors Linux's
     /// target-retire, source-truncate, move ordering for the supported shape.

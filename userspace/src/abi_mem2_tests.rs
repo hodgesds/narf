@@ -800,6 +800,68 @@ kernel_test_in!(
     smoke_abi_mem2_mprotect_goes_mapping_by_mapping
 );
 
+/// `MREMAP_FIXED` with one length moves every mapping in the range and keeps the gaps
+/// between them; the range may not begin with a gap, and a sealed page ends the move
+/// with what lies before it moved (`remap_move`, `mm/mremap.c`).
+fn smoke_abi_mem2_mremap_moves_mapping_by_mapping() -> TestResult {
+    use narf_memory::VirtAddr;
+
+    const PAGE: u64 = 0x1000;
+    with_setup(|| {
+        with_mseal_as(|base, len| {
+            let space = MSEAL_AS.lock().clone().ok_or("no address space")?;
+            let mapped = |at: u64| {
+                [0, 1, 2, 3].map(|page| space.mapping_at(VirtAddr::new(at + page * PAGE)).is_some())
+            };
+            let remap = |from: u64, len: u64, to: u64| {
+                let args = SyscallArgs {
+                    arg0: from,
+                    arg1: len,
+                    arg2: len,
+                    arg3: 3, // MREMAP_MAYMOVE | MREMAP_FIXED
+                    arg4: to,
+                    arg5: 0,
+                };
+                call(Syscall::Mremap.raw(), args)
+            };
+            // Three mappings: one page, a gap, a read-only page, and the last one.
+            if call(Syscall::Munmap.raw(), a1(base + PAGE, PAGE)) != Some(0)
+                || call(Syscall::MProtect.raw(), a2(base + 2 * PAGE, PAGE, 1)) != Some(0)
+            {
+                return Err("could not cut the test range");
+            }
+            let there = base + 0x100 * PAGE;
+            if remap(base + PAGE, 3 * PAGE, there) != Some(EFAULT)
+                || mapped(base) != [true, false, true, true]
+            {
+                return Err("a move that begins with a gap is not -EFAULT");
+            }
+            if remap(base, len, there) != Some(there as i64) {
+                return Err("a move over several mappings failed");
+            }
+            if mapped(there) != [true, false, true, true] || mapped(base) != [false; 4] {
+                return Err("the mappings did not move with the gap between them");
+            }
+            if call(Syscall::Mseal.raw(), a2(there + 3 * PAGE, PAGE, 0)) != Some(0) {
+                return Err("sealing a page should succeed");
+            }
+            if remap(there, len, base) != Some(EPERM) {
+                return Err("a move over a sealed page must be -EPERM");
+            }
+            if mapped(base) != [true, false, true, false]
+                || mapped(there) != [false, false, false, true]
+            {
+                return Err("the move did not stop at the sealed page");
+            }
+            Ok(())
+        })
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_mem2_mremap_moves_mapping_by_mapping
+);
+
 /// `PROT_GROWSDOWN` changes a stack from its lowest page on; it is `EINVAL` for another
 /// mapping and `ENOMEM` for none. Nothing grows up.
 fn smoke_abi_mem2_mprotect_growsdown_takes_the_stack() -> TestResult {
@@ -830,6 +892,7 @@ fn smoke_abi_mem2_mprotect_growsdown_takes_the_stack() -> TestResult {
                 || protect(stack, PROT_READ | PROT_GROWSUP) != Some(EINVAL)
                 || protect(unmapped, PROT_READ | PROT_GROWSDOWN) != Some(ENOMEM)
                 || protect(unmapped, PROT_READ | PROT_GROWSUP) != Some(ENOMEM)
+                || protect(unmapped, 7) != Some(ENOMEM)
             {
                 return Err("a mapping that does not grow was extended");
             }
