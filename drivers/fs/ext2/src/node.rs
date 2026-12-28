@@ -33,6 +33,7 @@
 //! dirents land at the tail via the linear walker.
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
@@ -2006,7 +2007,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
     /// `ext4_iomap_swap_activate`: a regular file's blocks stay where they are
     /// until it is written, resized or removed. An encrypted file cannot be
     /// swapped to, since swap I/O bypasses the filesystem (`swapon`).
-    fn swap_device(&self) -> Option<Arc<dyn narf_block::BlockDeviceSync>> {
+    fn swap_device(&self) -> Option<TcbArc<dyn narf_block::BlockDeviceSync>> {
         // A device node is not storage of this filesystem: the volume's own
         // device must not answer for the one it names.
         let refused = self.state.lock().inode.is_none_or(|inode| {

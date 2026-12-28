@@ -6,7 +6,7 @@
 //! frame crate owns the proc registry and installs the two hooks.
 
 use alloc::string::String;
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::vec::Vec;
 use core::fmt::Write;
 
@@ -33,7 +33,7 @@ static PROC_HOOKS: IrqSafeSpinLock<Option<ProcHooks>> = IrqSafeSpinLock::new(Non
 /// for bonds that already exist.
 pub fn install_proc_hooks(add: fn(&str, u64), remove: fn(&str)) {
     *PROC_HOOKS.lock() = Some((add, remove));
-    let bonds: Vec<Arc<BondDev>> = BONDS.lock().iter().cloned().collect();
+    let bonds: Vec<TcbArc<BondDev>> = BONDS.lock().iter().cloned().collect();
     for bond in bonds {
         if let Some(dev) = bond.dev() {
             add(&bond.name, dev.net_ns_id);

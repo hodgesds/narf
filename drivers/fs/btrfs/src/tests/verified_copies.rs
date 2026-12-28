@@ -9,6 +9,7 @@
 //! scrub).
 
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::vec::Vec;
 
 use narf_block::BlockDeviceSync;
@@ -120,7 +121,7 @@ fn balance_does_not_propagate() -> Result<(), &'static str> {
     vol.__test_empty_node_cache();
     let third = blank_writable(devices[0].total);
     let third_async =
-        narf_block::SyncBlock::new(third.clone() as Arc<dyn narf_block::BlockDeviceSync>);
+        narf_block::SyncBlock::new(third.clone() as TcbArc<dyn narf_block::BlockDeviceSync>);
     if !matches!(poll_once(vol.add_device(third_async)), Some(Ok(3))) {
         return Err("adding the third member failed");
     }
@@ -175,7 +176,7 @@ fn replace_does_not_propagate(fixture: &[&[u8]], redundant: bool) -> Result<(), 
     vol.__test_empty_node_cache();
     let replacement = blank_writable(bad.total);
     let replacement_async =
-        narf_block::SyncBlock::new(replacement.clone() as Arc<dyn narf_block::BlockDeviceSync>);
+        narf_block::SyncBlock::new(replacement.clone() as TcbArc<dyn narf_block::BlockDeviceSync>);
     let replaced = poll_once(vol.replace_device(bad_devid, replacement_async));
     if !redundant {
         return match replaced {

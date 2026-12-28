@@ -8,6 +8,7 @@
 //! runner groups output under the `"bus"` subsystem.
 
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::{TcbArc};
 
 extern crate alloc;
 
@@ -440,7 +441,6 @@ fn smoke_bus_hotplug_listener_roundtrip() -> TestResult {
         bootstrap_registry_authority, dispatch_event, register_listener, BusAddr, DeviceId,
         HotplugEvent, HotplugListener, PcieAddr,
     };
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     __clear_listeners();
@@ -455,7 +455,7 @@ fn smoke_bus_hotplug_listener_roundtrip() -> TestResult {
     }
 
     let authority = bootstrap_registry_authority();
-    let counter = Arc::new(Counter {
+    let counter = TcbArc::new(Counter {
         hits: AtomicUsize::new(0),
     });
     if register_listener(&authority, counter.clone()).is_err() {
@@ -491,7 +491,6 @@ fn smoke_bus_hotplug_revoked_authority() -> TestResult {
         bootstrap_registry_authority, register_listener, HotplugError, HotplugEvent,
         HotplugListener,
     };
-    use alloc::sync::Arc;
 
     __clear_listeners();
 
@@ -502,7 +501,7 @@ fn smoke_bus_hotplug_revoked_authority() -> TestResult {
 
     let authority = bootstrap_registry_authority();
     authority.revoke();
-    match register_listener(&authority, Arc::new(Sink) as Arc<dyn HotplugListener>) {
+    match register_listener(&authority, TcbArc::new(Sink) as TcbArc<dyn HotplugListener>) {
         Err(HotplugError::AuthorityRevoked) => TestResult::Pass,
         Ok(_) => TestResult::Fail("register_listener accepted a revoked authority"),
     }
@@ -1746,7 +1745,6 @@ fn smoke_hotplug_default_dispatcher_round_trip() -> TestResult {
         HotplugEvent, HotplugListener,
     };
     use crate::{BusAddr, DeviceId, PcieAddr};
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU32, Ordering};
 
     __clear_listeners();
@@ -1773,7 +1771,7 @@ fn smoke_hotplug_default_dispatcher_round_trip() -> TestResult {
         }
     }
     let auth = crate::bootstrap_registry_authority();
-    if crate::hotplug::register_listener(&auth, Arc::new(Tally)).is_err() {
+    if crate::hotplug::register_listener(&auth, TcbArc::new(Tally)).is_err() {
         return TestResult::Fail("register Tally");
     }
     if listener_count() != 2 {
@@ -2267,7 +2265,6 @@ kernel_test_in!("bus/hotplug", smoke_hotplug_error_variants_distinct);
 fn smoke_hotplug_register_rejects_revoked_authority() -> TestResult {
     use crate::hotplug::{register_listener, HotplugError, HotplugEvent, HotplugListener};
     use crate::registry::BusRegistryCap;
-    use alloc::sync::Arc;
     use narf_capabilities::{Cap, Grant};
 
     struct NoOp;
@@ -2278,7 +2275,7 @@ fn smoke_hotplug_register_rejects_revoked_authority() -> TestResult {
     let auth: Cap<BusRegistryCap, Grant> =
         Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     auth.revoke();
-    match register_listener(&auth, Arc::new(NoOp)) {
+    match register_listener(&auth, TcbArc::new(NoOp)) {
         Err(HotplugError::AuthorityRevoked) => TestResult::Pass,
         _ => TestResult::Fail("revoked authority didn't surface AuthorityRevoked"),
     }
@@ -2296,7 +2293,6 @@ fn smoke_hotplug_dispatch_fans_out_to_listeners() -> TestResult {
         HotplugListener,
     };
     use crate::registry::BusRegistryCap;
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU32, Ordering};
     use narf_capabilities::{Cap, Grant};
 
@@ -2323,10 +2319,10 @@ fn smoke_hotplug_dispatch_fans_out_to_listeners() -> TestResult {
 
     let auth: Cap<BusRegistryCap, Grant> =
         Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
-    if register_listener(&auth, Arc::new(Counter)).is_err() {
+    if register_listener(&auth, TcbArc::new(Counter)).is_err() {
         return TestResult::Fail("register failed on live authority");
     }
-    if register_listener(&auth, Arc::new(Counter)).is_err() {
+    if register_listener(&auth, TcbArc::new(Counter)).is_err() {
         return TestResult::Fail("second register failed");
     }
     if listener_count() != 2 {

@@ -105,6 +105,7 @@
 //! reads, and a store after it faults and dirties the folio again.
 
 use alloc::sync::{Arc, Weak};
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
@@ -1138,7 +1139,7 @@ pub struct PageCache {
     next_ticket: AtomicU64,
     /// The writeback context of the superblock this cache belongs to, once
     /// attached. Dirty and writeback pages are accounted to it.
-    bdi: OnceLock<Arc<BackingDevInfo>>,
+    bdi: OnceLock<TcbArc<BackingDevInfo>>,
 }
 
 /// Result of [`PageCache::get_or_fill`].
@@ -1217,7 +1218,7 @@ impl PageCache {
     /// cache; returns `false` if either already has a partner. Folios of an
     /// attached cache must be dirtied through a [`FileMapping`] built with
     /// [`FileMapping::with_host`], so their inode is queued for writeback.
-    pub fn attach_bdi(self: &Arc<Self>, bdi: &Arc<BackingDevInfo>) -> bool {
+    pub fn attach_bdi(self: &Arc<Self>, bdi: &TcbArc<BackingDevInfo>) -> bool {
         if self.bdi.get().is_some() || !bdi.set_cache(self) {
             return false;
         }
@@ -1225,7 +1226,7 @@ impl PageCache {
     }
 
     /// The attached writeback context.
-    pub fn bdi(&self) -> Option<&Arc<BackingDevInfo>> {
+    pub fn bdi(&self) -> Option<&TcbArc<BackingDevInfo>> {
         self.bdi.get()
     }
 

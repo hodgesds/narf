@@ -17,6 +17,7 @@ use alloc::{
     sync::{Arc, Weak},
 };
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -65,7 +66,7 @@ impl Drop for Preparing<'_> {
         }
     }
 }
-struct Runtime(Weak<DriverPm>);
+struct Runtime(TcbWeak<DriverPm>);
 fn rpm(rc: i32) -> Result<(), RpmError> {
     match rc {
         0 => Ok(()),
@@ -274,12 +275,12 @@ impl AsyncSystemPm for DriverPm {
         })
     }
 }
-static DEVICES: IrqSafeSpinLock<TcbVec<Arc<DriverPm>>> = IrqSafeSpinLock::new(TcbVec::new());
-pub fn unregister(pm: &Arc<DriverPm>) {
+static DEVICES: IrqSafeSpinLock<TcbVec<TcbArc<DriverPm>>> = IrqSafeSpinLock::new(TcbVec::new());
+pub fn unregister(pm: &TcbArc<DriverPm>) {
     pm.retire();
     DEVICES.lock().retain(|entry| !Arc::ptr_eq(entry, pm));
 }
-pub fn lookup(name: &str) -> Option<Arc<DriverPm>> {
+pub fn lookup(name: &str) -> Option<TcbArc<DriverPm>> {
     DEVICES
         .lock()
         .iter()
@@ -291,7 +292,7 @@ pub fn register(
     cap: Cap<BusDeviceCap, Write>,
     device: BusDevice,
     ops: Arc<dyn DriverPowerOps>,
-) -> Arc<DriverPm> {
+) -> TcbArc<DriverPm> {
     let pm = create(name, cap, device, ops, Arc::new(SchedulerEnv));
     DEVICES.lock().push(pm.clone());
     crate::runtime_pm_sysfs::register(device.addr, &pm.runtime);
@@ -323,7 +324,7 @@ fn create(
     device: BusDevice,
     ops: Arc<dyn DriverPowerOps>,
     env: Arc<dyn crate::runtime_pm::RpmEnv>,
-) -> Arc<DriverPm> {
+) -> TcbArc<DriverPm> {
     let parent = narf_bus::pci::upstream_bridge(&device)
         .and_then(|b| crate::runtime_pm_pci::bridge_node(&b, &env));
     let pm = Arc::new_cyclic(|weak| DriverPm {

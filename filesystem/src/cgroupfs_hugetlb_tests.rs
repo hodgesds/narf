@@ -11,6 +11,7 @@
 //! free 2 MiB buddy block they skip, as the memory crate's hugetlb smokes do.
 
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -27,7 +28,7 @@ const PAGE: u64 = 2 * 1024 * 1024;
 /// Enable `hugetlb` on the root, run `f` on a fresh root child, then remove
 /// the child and disable the controller again.
 fn with_hugetlb_child(child: &str, f: impl FnOnce(&Arc<dyn DirOps>) -> TestResult) -> TestResult {
-    register_controller(Arc::new(HugetlbController));
+    register_controller(TcbArc::new(HugetlbController));
     let root = root_dir();
     if write_attr(&root, "cgroup.subtree_control", b"+hugetlb").is_err() {
         return TestResult::Fail("could not enable hugetlb on the root");

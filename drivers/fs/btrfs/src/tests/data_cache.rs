@@ -3,6 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 use super::*;
+use narf_lib::tcb_arena::{TcbArc};
 use core::sync::atomic::Ordering;
 use narf_filesystem::FsInstance;
 
@@ -148,7 +149,7 @@ kernel_test_in!(
 
 fn smoke_btrfs_plain_cache_bypasses_unverified_views() -> TestResult {
     let dev = writable_sparse(FIXTURE_SPARSE);
-    let block = narf_block::SyncBlock::new(dev.clone() as Arc<dyn narf_block::BlockDeviceSync>);
+    let block = narf_block::SyncBlock::new(dev.clone() as TcbArc<dyn narf_block::BlockDeviceSync>);
     let vol = match poll_once(BtrfsVolume::mount_opts(block, DomainId::DRIVER_0, false)) {
         Some(Ok(v)) => v,
         _ => return TestResult::Fail("unverified fixture mount failed"),

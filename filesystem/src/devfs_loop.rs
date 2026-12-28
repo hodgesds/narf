@@ -59,6 +59,7 @@
 //!   the default `all` policy passes them.
 
 use crate::tcb_map::TcbMap;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -310,7 +311,7 @@ impl core::fmt::Debug for LoopDevice {
     }
 }
 
-static DEVICES: IrqSafeSpinLock<TcbVec<Arc<LoopDevice>>> = IrqSafeSpinLock::new(TcbVec::new());
+static DEVICES: IrqSafeSpinLock<TcbVec<TcbArc<LoopDevice>>> = IrqSafeSpinLock::new(TcbVec::new());
 /// Linux's `loop_validate_mutex`: held from the walk over a stack of loop
 /// devices until the device that the walk was for has joined it. Taken before
 /// `DEVICES` and any device's state.
@@ -329,7 +330,7 @@ fn ensure_preallocated() {
         if devices.iter().any(|d| d.number == number) {
             continue;
         }
-        devices.push(Arc::new(LoopDevice::new(number)));
+        devices.push(TcbArc::new(LoopDevice::new(number)));
     }
     devices.sort_by_key(|d| d.number);
 }
@@ -356,14 +357,14 @@ impl LoopDevice {
     }
 }
 
-fn find_device(number: u32) -> Option<Arc<LoopDevice>> {
+fn find_device(number: u32) -> Option<TcbArc<LoopDevice>> {
     ensure_preallocated();
     DEVICES.lock().iter().find(|d| d.number == number).cloned()
 }
 
 /// Create device `number` if absent. `Ok(device)` when this call
 /// created it, `Err(AlreadyExists)` when it was already there.
-fn add_device(number: u32) -> Result<Arc<LoopDevice>, FsError> {
+fn add_device(number: u32) -> Result<TcbArc<LoopDevice>, FsError> {
     if number >= MAX_LOOP_DEVICES {
         return Err(FsError::InvalidData);
     }
@@ -372,7 +373,7 @@ fn add_device(number: u32) -> Result<Arc<LoopDevice>, FsError> {
     if devices.iter().any(|d| d.number == number) {
         return Err(FsError::AlreadyExists);
     }
-    let device = Arc::new(LoopDevice::new(number));
+    let device = TcbArc::new(LoopDevice::new(number));
     devices.push(device.clone());
     devices.sort_by_key(|d| d.number);
     Ok(device)
@@ -520,8 +521,8 @@ fn validate_stack(device: &LoopDevice, lower: Option<u32>) -> Result<(), FsError
 /// and the partition scanner resolve it by name) and run the
 /// partscan when requested. Called with no loop lock held: the
 /// scan reads the device, which takes the state lock per request.
-fn publish(device: &Arc<LoopDevice>) {
-    narf_block::register_block_device(device.name, device.clone() as Arc<dyn BlockDeviceSync>);
+fn publish(device: &TcbArc<LoopDevice>) {
+    narf_block::register_block_device(device.name, device.clone() as TcbArc<dyn BlockDeviceSync>);
     let partscan = device.state.lock().flags & LO_FLAGS_PARTSCAN != 0;
     if partscan {
         scan_partitions(device);
@@ -530,7 +531,7 @@ fn publish(device: &Arc<LoopDevice>) {
 }
 
 /// (Re)run the GPT/MBR partition scan (`loop_reread_partitions`).
-fn scan_partitions(device: &Arc<LoopDevice>) {
+fn scan_partitions(device: &TcbArc<LoopDevice>) {
     crate::devfs_block::read_partitions(device.name);
 }
 
@@ -542,7 +543,7 @@ fn unpublish(device: &LoopDevice) {
 /// Bind `file` to `device` (`LOOP_SET_FD` / `LOOP_CONFIGURE`). Unless it is
 /// writable the device is read-only whatever `info` asks for.
 fn bind(
-    device: &Arc<LoopDevice>,
+    device: &TcbArc<LoopDevice>,
     file: OpenedFile,
     info: LoopInfo,
     block_size: Option<u32>,
@@ -580,7 +581,7 @@ fn bind(
 /// `loop_set_block_size`: other logical blocks for a bound device that
 /// nothing has claimed; 0 stands for the default. Partitions count in the
 /// disk's blocks, so they are read again.
-fn set_block_size(device: &Arc<LoopDevice>, block_size: u64) -> Result<(), FsError> {
+fn set_block_size(device: &TcbArc<LoopDevice>, block_size: u64) -> Result<(), FsError> {
     if narf_block::is_disk_claimed(device.name) {
         return Err(FsError::Busy);
     }
@@ -609,7 +610,7 @@ fn set_block_size(device: &Arc<LoopDevice>, block_size: u64) -> Result<(), FsErr
 /// Unbind `device` (`LOOP_CLR_FD`, autoclear, device removal).
 /// The caller has already checked the open count where Linux
 /// requires it.
-fn clear(device: &Arc<LoopDevice>) -> Result<(), FsError> {
+fn clear(device: &TcbArc<LoopDevice>) -> Result<(), FsError> {
     let stacked = {
         let state = device.state.lock();
         state.backing.as_ref().is_some_and(|b| b.stacked())
@@ -624,7 +625,7 @@ fn clear(device: &Arc<LoopDevice>) -> Result<(), FsError> {
 
 /// [`clear`] on this stack. With the backing file goes the last use of a loop
 /// device below, which autoclear then unbinds in turn.
-fn clear_here(device: &Arc<LoopDevice>) -> Result<(), FsError> {
+fn clear_here(device: &TcbArc<LoopDevice>) -> Result<(), FsError> {
     let backing = {
         let mut state = device.state.lock();
         let backing = state.backing.take().ok_or(FsError::NoDeviceAddress)?;
@@ -646,7 +647,7 @@ fn clear_here(device: &Arc<LoopDevice>) -> Result<(), FsError> {
 /// another that gives the device the same size in sectors, and read its
 /// partitions again if it shows them. Only a read-only device takes another
 /// file.
-fn change_backing(device: &Arc<LoopDevice>, file: OpenedFile) -> Result<(), FsError> {
+fn change_backing(device: &TcbArc<LoopDevice>, file: OpenedFile) -> Result<(), FsError> {
     {
         let state = device.state.lock();
         if state.backing.is_none() {
@@ -1101,7 +1102,7 @@ fn encode_info(device: &LoopDevice) -> Result<[u8; LOOP_INFO64_SIZE], FsError> {
 /// reported file name may change, autoclear may be set or cleared and
 /// partscan set. Any other flag stays as it is. The capacity is
 /// recomputed and a newly requested partscan runs.
-fn set_status(device: &Arc<LoopDevice>, info: LoopInfo) -> Result<(), FsError> {
+fn set_status(device: &TcbArc<LoopDevice>, info: LoopInfo) -> Result<(), FsError> {
     let rescan = {
         let mut state = device.state.lock();
         let Some(backing) = &state.backing else {
@@ -1139,7 +1140,7 @@ fn backing_from_fd(context: &dyn IoctlContext, fd: u64) -> Result<OpenedFile, Fs
 /// value for `LOOP_SET_DIRECT_IO` / `LOOP_SET_BLOCK_SIZE`, and a
 /// user pointer for the status/configure commands.
 fn loop_ioctl(
-    device: &Arc<LoopDevice>,
+    device: &TcbArc<LoopDevice>,
     cmd: u32,
     arg: u64,
     context: &dyn IoctlContext,
@@ -1246,7 +1247,7 @@ fn control_ioctl(cmd: u32, arg: u64) -> Result<u64, FsError> {
         LOOP_CTL_GET_FREE => {
             ensure_preallocated();
             // Lowest unbound existing device first.
-            let existing: Vec<Arc<LoopDevice>> = DEVICES.lock().iter().cloned().collect();
+            let existing: Vec<TcbArc<LoopDevice>> = DEVICES.lock().iter().cloned().collect();
             if let Some(device) = existing.iter().find(|d| !d.is_bound()) {
                 return Ok(u64::from(device.number));
             }
@@ -1297,7 +1298,7 @@ fn control_ioctl(cmd: u32, arg: u64) -> Result<u64, FsError> {
 /// persisted chown/chmod overlay), and to a zero-capacity
 /// `BlockFile` over the device itself while unbound.
 pub struct LoopFile {
-    device: Arc<LoopDevice>,
+    device: TcbArc<LoopDevice>,
     /// This instance came from [`LoopFile::open`] and counts toward the
     /// device's open count until dropped.
     counted_open: bool,
@@ -1329,7 +1330,7 @@ impl Drop for LoopFile {
         }
         // The last user went where nothing may wait for the backing file to
         // be written out.
-        let device = Arc::clone(&self.device);
+        let device = self.device.clone();
         narf_scheduler::spawn_stackful_with_spec(
             async move {
                 if device.opens.load(Ordering::Acquire) == 0 && device.autoclears() {
@@ -1344,7 +1345,7 @@ impl Drop for LoopFile {
 
 impl LoopFile {
     /// Another opener of `device`, until this is dropped.
-    fn open(device: Arc<LoopDevice>) -> Self {
+    fn open(device: TcbArc<LoopDevice>) -> Self {
         device.opens.fetch_add(1, Ordering::AcqRel);
         Self {
             _node: crate::block_node::BlockNode::of(device.name),
@@ -1356,8 +1357,8 @@ impl LoopFile {
     fn block_file(&self) -> crate::devfs_block::BlockFile {
         // Prefer the registry entry so the disk-policy guard and
         // queue knobs apply exactly as for a mount of this device.
-        let dev: Arc<dyn BlockDeviceSync> = narf_block::find_block_device(self.device.name)
-            .unwrap_or_else(|| self.device.clone() as Arc<dyn BlockDeviceSync>);
+        let dev: TcbArc<dyn BlockDeviceSync> = narf_block::find_block_device(self.device.name)
+            .unwrap_or_else(|| self.device.clone() as TcbArc<dyn BlockDeviceSync>);
         let rdev = crate::devfs::linux_makedev(LOOP_MAJOR, self.device.number);
         crate::devfs_block::BlockFile::named(dev, self.device.name, rdev)
     }

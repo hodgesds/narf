@@ -30,6 +30,7 @@
 //! describes.
 
 use alloc::collections::{BTreeMap, VecDeque};
+use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -1872,7 +1873,7 @@ impl<B: BlockDevice + 'static> InodeWritebackOps for MinixVolume<B> {
 }
 
 impl<B: BlockDevice + 'static> FsInstance for MinixVolume<B> {
-    fn bdi(&self) -> Option<Arc<BackingDevInfo>> {
+    fn bdi(&self) -> Option<TcbArc<BackingDevInfo>> {
         Some(self.late_inodes.bdi())
     }
 

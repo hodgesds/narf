@@ -21,6 +21,7 @@
 //! UUID / GPT PARTUUID.
 
 use alloc::format;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -272,7 +273,7 @@ pub fn disk_identity(ctrl: &ControllerIdentity, ns: &NamespaceInfo) -> DiskIdent
 pub fn register_namespaces(
     ctrl: &ControllerIdentity,
     namespaces: &[NamespaceInfo],
-    mut make_dev: impl FnMut(u32) -> Arc<dyn BlockDeviceSync>,
+    mut make_dev: impl FnMut(u32) -> TcbArc<dyn BlockDeviceSync>,
 ) -> Vec<&'static str> {
     use core::fmt::Write as _;
     let mut names = Vec::new();

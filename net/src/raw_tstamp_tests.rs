@@ -10,6 +10,7 @@
 //! and `include/linux/skbuff.h` `skb_tx_timestamp`.
 
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU8, Ordering};
 
@@ -66,7 +67,7 @@ fn ignore(_: &[u8], _: crate::TxMeta) -> Result<(), ()> {
 
 struct Setup {
     name: alloc::string::String,
-    socket: Arc<PacketSock>,
+    socket: TcbArc<PacketSock>,
     bytes: [u8; 60],
 }
 

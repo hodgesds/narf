@@ -25,6 +25,7 @@
 extern crate alloc;
 
 use alloc::string::String;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -57,9 +58,9 @@ impl core::fmt::Debug for FakeBlockDevice {
 }
 
 impl FakeBlockDevice {
-    fn new_1mib() -> Arc<Self> {
+    fn new_1mib() -> TcbArc<Self> {
         const N: usize = 1024 * 1024;
-        Arc::new(Self {
+        TcbArc::new(Self {
             data: narf_lib::sync::IrqSafeSpinLock::new(vec![0u8; N]),
             lba_size: 512,
             read_count: AtomicU64::new(0),
@@ -233,7 +234,7 @@ fn smoke_e2e_full_path_register_lookup_read() -> TestResult {
             *b = 0xDE;
         }
     }
-    let dev_arc = dev.clone() as Arc<dyn BlockDeviceSync>;
+    let dev_arc = dev.clone() as TcbArc<dyn BlockDeviceSync>;
 
     with_clean_registry!(snap, {
         narf_block::register_block_device("fake0", dev_arc);
@@ -302,11 +303,11 @@ fn smoke_e2e_gpt_partition_label_partuuid_resolution() -> TestResult {
             *b = 0xF5;
         }
     }
-    let parent: Arc<dyn BlockDeviceSync> = dev.clone();
+    let parent: TcbArc<dyn BlockDeviceSync> = dev.clone();
 
     // Build the PartitionBlockDevice for partition 1 (LBAs 34..=2047).
     // PartitionBlockDevice translates sub-LBAs to parent LBAs.
-    let part_dev: Arc<dyn BlockDeviceSync> = Arc::new(PartitionBlockDevice::new(parent, 34, 2014));
+    let part_dev: TcbArc<dyn BlockDeviceSync> = TcbArc::new(PartitionBlockDevice::new(parent, 34, 2014));
 
     // Build PartitionMetadata matching the GPT entry.
     // The partuuid string must match what the GPT scanner produces from
@@ -408,7 +409,7 @@ fn smoke_e2e_unregister_cleanup() -> TestResult {
     use narf_block::registry::{register_block_device_with_meta, unregister_block_device};
 
     let dev = FakeBlockDevice::new_1mib();
-    let dev_arc = dev.clone() as Arc<dyn BlockDeviceSync>;
+    let dev_arc = dev.clone() as TcbArc<dyn BlockDeviceSync>;
     let meta = PartitionMetadata {
         gpt_type_guid: String::new(),
         partlabel: String::from("TESTPART"),
@@ -459,7 +460,7 @@ fn smoke_e2e_block_file_poll_readiness() -> TestResult {
     use crate::{FileOps, POLL_IN, POLL_OUT};
 
     let dev = FakeBlockDevice::new_1mib();
-    let dev_arc = dev as Arc<dyn BlockDeviceSync>;
+    let dev_arc = dev as TcbArc<dyn BlockDeviceSync>;
     let bf = BlockFile::from_dev(dev_arc);
 
     let ready = bf.poll_readiness();
@@ -484,7 +485,7 @@ fn smoke_e2e_block_file_stat_size_and_type() -> TestResult {
     use crate::{FileOps, FileType};
 
     let dev = FakeBlockDevice::new_1mib();
-    let dev_arc = dev as Arc<dyn BlockDeviceSync>;
+    let dev_arc = dev as TcbArc<dyn BlockDeviceSync>;
     let bf = BlockFile::from_dev(dev_arc);
 
     let stat = bf.stat();
@@ -549,7 +550,7 @@ fn smoke_e2e_efi_mount_selects_only_gpt_esp() -> TestResult {
 kernel_test_in!("filesystem/e2e", smoke_e2e_efi_mount_selects_only_gpt_esp);
 
 fn test_fat_factory(
-    _dev: Arc<dyn BlockDeviceSync>,
+    _dev: TcbArc<dyn BlockDeviceSync>,
 ) -> Result<Arc<dyn crate::FsInstance>, crate::FsError> {
     Ok(Arc::new(crate::MemFs::new("test-fat")))
 }

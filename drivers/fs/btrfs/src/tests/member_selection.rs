@@ -9,6 +9,7 @@
 //! another disk with its fsid.
 
 use super::*;
+use narf_lib::tcb_arena::{TcbArc};
 use narf_block::{BlockDeviceSync, DiskIdentity, SyncBlock};
 use narf_filesystem::FsInstance;
 
@@ -54,7 +55,7 @@ fn put(raw: &mut [u8], at: usize, value: u64) {
     raw[at..at + 8].copy_from_slice(&value.to_le_bytes());
 }
 
-fn as_source(disk: &Disk) -> Arc<dyn BlockDeviceSync> {
+fn as_source(disk: &Disk) -> TcbArc<dyn BlockDeviceSync> {
     disk.clone()
 }
 
@@ -272,9 +273,9 @@ impl BlockDeviceSync for Plugged {
 fn external_disk_follows_the_named_one() -> Result<(), &'static str> {
     // `old` is `two` as it was before the last commit.
     let ([one, two, old], newest) = replaced_set()?;
-    let external: Arc<dyn BlockDeviceSync> = Arc::new(Plugged(one));
+    let external: TcbArc<dyn BlockDeviceSync> = Arc::new(Plugged(one));
     let (two, old) = (as_source(&two), as_source(&old));
-    let mount = |set: [&Arc<dyn BlockDeviceSync>; 2]| {
+    let mount = |set: [&TcbArc<dyn BlockDeviceSync>; 2]| {
         let devices = set.iter().map(|&disk| SyncBlock::new(disk.clone()));
         match poll_once(BtrfsVolume::mount_devices(
             devices.collect(),
@@ -284,7 +285,7 @@ fn external_disk_follows_the_named_one() -> Result<(), &'static str> {
             _ => Err("the set did not mount"),
         }
     };
-    let on = |vol: &Volume, disks: &[&Arc<dyn BlockDeviceSync>]| {
+    let on = |vol: &Volume, disks: &[&TcbArc<dyn BlockDeviceSync>]| {
         let members = vol.member_devices();
         members.len() == disks.len()
             && members
@@ -383,14 +384,14 @@ fn settle_unmounts() -> Result<(), &'static str> {
 }
 
 /// Mount `source` alone, read-only, through the shared-instance registry.
-fn mount_shared(source: &Arc<dyn BlockDeviceSync>) -> Result<Volume, FsError> {
+fn mount_shared(source: &TcbArc<dyn BlockDeviceSync>) -> Result<Volume, FsError> {
     mount_shared_with(source, &[])
 }
 
 /// Mount `source`, read-only, through the shared-instance registry, with
 /// `others` as the other candidate members.
 fn mount_shared_with(
-    source: &Arc<dyn BlockDeviceSync>,
+    source: &TcbArc<dyn BlockDeviceSync>,
     others: &[&Disk],
 ) -> Result<Volume, FsError> {
     let mut devices = alloc::vec![SyncBlock::new(source.clone())];

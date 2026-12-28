@@ -61,6 +61,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -83,23 +84,23 @@ use permission::Mover;
 /// advertises them. No-op for controllers whose sub-feature is off.
 pub fn register_builtin_controllers() {
     #[cfg(feature = "cgroup-pids")]
-    register_controller(Arc::new(pids::PidsController));
+    register_controller(TcbArc::new(pids::PidsController));
     #[cfg(feature = "cgroup-misc")]
-    register_controller(Arc::new(misc::MiscController));
+    register_controller(TcbArc::new(misc::MiscController));
     #[cfg(feature = "cgroup-memory")]
-    register_controller(Arc::new(memory::MemoryController));
+    register_controller(TcbArc::new(memory::MemoryController));
     #[cfg(feature = "cgroup-cpu")]
-    register_controller(Arc::new(cpu::CpuController));
+    register_controller(TcbArc::new(cpu::CpuController));
     #[cfg(feature = "cgroup-cpuset")]
-    register_controller(Arc::new(cpuset::CpuSetController));
+    register_controller(TcbArc::new(cpuset::CpuSetController));
     #[cfg(feature = "cgroup-io")]
-    register_controller(Arc::new(io::IoController));
+    register_controller(TcbArc::new(io::IoController));
     #[cfg(feature = "cgroup-hugetlb")]
-    register_controller(Arc::new(hugetlb::HugetlbController));
+    register_controller(TcbArc::new(hugetlb::HugetlbController));
     #[cfg(feature = "cgroup-rdma")]
-    register_controller(Arc::new(rdma::RdmaController));
+    register_controller(TcbArc::new(rdma::RdmaController));
     #[cfg(feature = "cgroup-dmem")]
-    register_controller(Arc::new(dmem::DmemController));
+    register_controller(TcbArc::new(dmem::DmemController));
 }
 
 // ── Cgroup type (v2 §"Threads") ─────────────────────────────────────

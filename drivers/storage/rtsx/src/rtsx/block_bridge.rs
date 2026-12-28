@@ -51,6 +51,7 @@
 //! - MMC cards / HS200 tuning — this bridge serves SD cards only.
 
 use alloc::format;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -207,7 +208,7 @@ pub fn register_card(info: SdCardInfo) {
     let dev = Arc::new(RtsxBlockDevice::new(info));
 
     // Register as the primary MMC block device.
-    register_block_device("mmcblk0", dev.clone() as Arc<dyn BlockDeviceSync>);
+    register_block_device("mmcblk0", dev.clone() as TcbArc<dyn BlockDeviceSync>);
 
     // Scan the card for partitions (MBR / GPT) and register each as
     // `mmcblk0p<N>` — the same publication contract MSC / AHCI /

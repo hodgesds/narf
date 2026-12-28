@@ -11,6 +11,7 @@ extern crate alloc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 // Tiny CPIO newc archive with a single file "hello" containing "world".
 // Hand-built so the test has zero dependency on a host cpio tool;
@@ -2041,14 +2042,13 @@ impl narf_block::BlockDeviceSync for RootProbeDisk {
 
 fn smoke_root_luks_header_precedes_filesystem_magic() -> TestResult {
     use crate::root_mount::{root_volume_kind, RootVolumeKind};
-    use alloc::sync::Arc;
     use narf_block::fs_detect::{detect_filesystem, FsType};
     let mut bytes = alloc::vec![0; 4096];
     bytes[..6].copy_from_slice(b"LUKS\xba\xbe");
     bytes[6..8].copy_from_slice(&1u16.to_be_bytes());
     bytes[168..204].copy_from_slice(b"01234567-89ab-cdef-0123-456789abcdef");
     bytes[1080..1082].copy_from_slice(&0xef53u16.to_le_bytes());
-    let disk: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(RootProbeDisk(bytes));
+    let disk: TcbArc<dyn narf_block::BlockDeviceSync> = TcbArc::new(RootProbeDisk(bytes));
     if !matches!(detect_filesystem(&disk), Ok(Some(FsType::Ext))) {
         return TestResult::Fail("fixture does not reproduce the raw filesystem false match");
     }
@@ -2064,10 +2064,9 @@ kernel_test_in!(
 
 fn smoke_root_plain_filesystem_classification() -> TestResult {
     use crate::root_mount::{root_volume_kind, RootVolumeKind};
-    use alloc::sync::Arc;
     let mut bytes = alloc::vec![0; 4096];
     bytes[1080..1082].copy_from_slice(&0xef53u16.to_le_bytes());
-    let disk: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(RootProbeDisk(bytes));
+    let disk: TcbArc<dyn narf_block::BlockDeviceSync> = TcbArc::new(RootProbeDisk(bytes));
     match root_volume_kind(&disk) {
         Ok(Some(RootVolumeKind::Filesystem(narf_block::fs_detect::FsType::Ext))) => {
             TestResult::Pass
@@ -2082,9 +2081,8 @@ kernel_test_in!(
 
 fn smoke_root_header_io_error_is_preserved() -> TestResult {
     use crate::root_mount::{root_volume_kind, RootMountError};
-    use alloc::sync::Arc;
-    let disk: Arc<dyn narf_block::BlockDeviceSync> =
-        Arc::new(RootProbeDisk(alloc::vec::Vec::new()));
+    let disk: TcbArc<dyn narf_block::BlockDeviceSync> =
+        TcbArc::new(RootProbeDisk(alloc::vec::Vec::new()));
     match root_volume_kind(&disk) {
         Err(RootMountError::LuksUnlock(narf_block::encrypted::LuksOpenError::Io(
             narf_block::BlockIoError::OutOfRange,
@@ -2105,7 +2103,7 @@ fn smoke_fs_root_mount_factory_register_lookup() -> TestResult {
         return TestResult::Fail("fresh registry must be empty");
     }
     fn dummy_ext_factory(
-        _dev: alloc::sync::Arc<dyn narf_block::BlockDeviceSync>,
+        _dev: narf_lib::tcb_arena::TcbArc<dyn narf_block::BlockDeviceSync>,
     ) -> Result<alloc::sync::Arc<dyn crate::FsInstance>, crate::FsError> {
         Err(crate::FsError::PermissionDenied)
     }
@@ -9949,7 +9947,6 @@ fn smoke_root_mount_boot_only_skips_unidentified_disks() -> TestResult {
     };
     use crate::root_selector::RootSelector;
     use crate::MountPoint;
-    use alloc::sync::Arc;
     use narf_block::disk_policy::{self, DiskPolicy};
     use narf_capabilities::{Cap, Grant};
 
@@ -9975,11 +9972,11 @@ fn smoke_root_mount_boot_only_skips_unidentified_disks() -> TestResult {
         ),
         ..Default::default()
     };
-    narf_block::register_block_device("dp-fs-disk0", Arc::new(Zeros));
+    narf_block::register_block_device("dp-fs-disk0", TcbArc::new(Zeros));
     narf_block::register_partition_device(
         "dp-fs-disk0p1",
         "dp-fs-disk0",
-        Arc::new(Zeros),
+        TcbArc::new(Zeros),
         Some(esp_meta),
     );
     let auth: Cap<MountPoint, Grant> =
@@ -10039,7 +10036,6 @@ fn smoke_root_mount_built_in_disk_before_removable_copy() -> TestResult {
     use crate::root_mount::{passed_over, walk_order};
     use crate::root_selector::RootSelector;
     use alloc::string::String;
-    use alloc::sync::Arc;
     use narf_block::disk_policy::{self, DiskPolicy};
     use narf_block::registry::PartitionMetadata;
 
@@ -10078,12 +10074,12 @@ fn smoke_root_mount_built_in_disk_before_removable_copy() -> TestResult {
     const BUILT_IN: [(&str, &str); 2] = [("emmc93", "emmc93p1"), ("rootcopy0", "rootcopy0p1")];
     const CARD: &str = "sdhci93p2";
     for (disk, partition) in REMOVABLE.into_iter().chain(BUILT_IN) {
-        narf_block::register_block_device(disk, Arc::new(Zeros));
+        narf_block::register_block_device(disk, TcbArc::new(Zeros));
         let meta = meta(SHARED, SHARED);
-        narf_block::register_partition_device(partition, disk, Arc::new(Zeros), meta);
+        narf_block::register_partition_device(partition, disk, TcbArc::new(Zeros), meta);
     }
     let card_only = meta(CARD_ONLY, CARD_ONLY);
-    narf_block::register_partition_device(CARD, "sdhci93", Arc::new(Zeros), card_only);
+    narf_block::register_partition_device(CARD, "sdhci93", TcbArc::new(Zeros), card_only);
 
     let result = (|| {
         disk_policy::__set_policy_for_test(Some(DiskPolicy::All));

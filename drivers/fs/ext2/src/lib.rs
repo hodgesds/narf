@@ -1,3 +1,4 @@
+use narf_lib::tcb_arena::{TcbArc};
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
@@ -68,7 +69,7 @@ pub const EXT2_ROOT_INO: u32 = 2;
 //
 // Wires the ext2/3/4 driver into narf_filesystem::root_mount so the
 // boot path's auto-mount walker can construct an Ext2Volume from
-// any `Arc<dyn BlockDeviceSync>` whose superblock detect_filesystem
+// any `TcbArc<dyn BlockDeviceSync>` whose superblock detect_filesystem
 // classified as `FsType::Ext`.
 //
 // Path:
@@ -94,7 +95,7 @@ pub fn register_initcalls() {
 /// Errors bubble up unchanged so the root-mount walker can log the
 /// reason and try the next candidate device.
 fn ext_factory(
-    dev: alloc::sync::Arc<dyn narf_block::BlockDeviceSync>,
+    dev: narf_lib::tcb_arena::TcbArc<dyn narf_block::BlockDeviceSync>,
 ) -> Result<alloc::sync::Arc<dyn narf_filesystem::FsInstance>, narf_filesystem::FsError> {
     let read_only = dev.is_read_only();
     let volume = registry::mount(dev, read_only)?;

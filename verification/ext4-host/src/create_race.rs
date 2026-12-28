@@ -27,6 +27,7 @@
 //! e2fsck finds a duplicate only within one block) and e2fsck is clean.
 
 use std::collections::BTreeMap;
+use narf_lib::tcb_arena::{TcbArc};
 use std::path::Path;
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
@@ -218,7 +219,7 @@ pub(crate) fn run(o: &Opts, seed: u64) -> Result<String, String> {
         .ok_or("an empty leaf")?;
 
     let dev = Arc::new(ImageDev::open(&fx.image, 512));
-    let fs: Arc<dyn FsInstance> = crate::narf::mount(dev as Arc<dyn BlockDeviceSync>)?;
+    let fs: Arc<dyn FsInstance> = crate::narf::mount(dev as TcbArc<dyn BlockDeviceSync>)?;
     // Each phase reports on its own, so one failing does not hide another.
     let mut passed = Vec::new();
     let mut failed = Vec::new();

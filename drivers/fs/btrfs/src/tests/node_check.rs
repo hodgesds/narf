@@ -5,6 +5,7 @@
 //! The structure of tree nodes (Linux `fs/btrfs/tree-checker.c`).
 
 use super::*;
+use narf_lib::tcb_arena::{TcbArc};
 
 const SECTOR: u64 = 4096;
 /// Where the hand-made trees of [`trees`] begin.
@@ -101,7 +102,7 @@ fn trees(nodes: Vec<Vec<u8>>) -> Option<Arc<BtrfsVolume<narf_block::SyncBlock>>>
         total: total + length,
         lba_size: 512,
     });
-    let block = narf_block::SyncBlock::new(device as Arc<dyn narf_block::BlockDeviceSync>);
+    let block = narf_block::SyncBlock::new(device as TcbArc<dyn narf_block::BlockDeviceSync>);
     let vol = poll_once(BtrfsVolume::mount(block, DomainId::DRIVER_0))?.ok()?;
     if vol.nodesize() as u64 != SECTOR {
         return None;

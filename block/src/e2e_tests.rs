@@ -27,7 +27,7 @@
 
 extern crate alloc;
 
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -58,9 +58,9 @@ impl core::fmt::Debug for FakeBlockDevice {
 
 impl FakeBlockDevice {
     /// 1 MiB device (2048 x 512-byte sectors), zero-filled.
-    fn new_1mib() -> Arc<Self> {
+    fn new_1mib() -> TcbArc<Self> {
         const N: usize = 1024 * 1024;
-        Arc::new(Self {
+        TcbArc::new(Self {
             data: narf_lib::sync::IrqSafeSpinLock::new(vec![0u8; N]),
             lba_size: 512,
             read_count: AtomicU64::new(0),
@@ -132,13 +132,13 @@ impl BlockDeviceSync for FakeBlockDevice {
 // without depending on narf-filesystem (which would be a cycle).
 
 struct BlockFileShim {
-    dev: Arc<FakeBlockDevice>,
+    dev: TcbArc<FakeBlockDevice>,
     lba_size: u32,
     lba_count: u64,
 }
 
 impl BlockFileShim {
-    fn from_fake(dev: Arc<FakeBlockDevice>) -> Self {
+    fn from_fake(dev: TcbArc<FakeBlockDevice>) -> Self {
         let lba_size = dev.lba_size();
         let lba_count = dev.capacity();
         Self {

@@ -18,6 +18,7 @@
 //! the last one goes builds a fresh instance from disk.
 
 use alloc::sync::{Arc, Weak};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use alloc::vec::Vec;
 
 use narf_block::{BlockDeviceSync, DiskIdentity, SyncBlock};
@@ -50,7 +51,7 @@ struct Entry {
 
 /// The disk the first mount of an instance named, and its place. It is no
 /// member when the mount left it out for the disk that replaced it.
-type Named = (Weak<dyn BlockDeviceSync>, Option<Place>);
+type Named = (TcbWeak<dyn BlockDeviceSync>, Option<Place>);
 
 /// An [`Entry`] whose instance is alive.
 struct Live {
@@ -61,7 +62,7 @@ struct Live {
 
 impl Live {
     /// Whether the instance came up from a mount that named `dev`.
-    fn was_named(&self, dev: &Arc<dyn BlockDeviceSync>) -> bool {
+    fn was_named(&self, dev: &TcbArc<dyn BlockDeviceSync>) -> bool {
         let (named, place) = &self.named;
         named.ptr_eq(&Arc::downgrade(dev))
             || place
@@ -71,7 +72,7 @@ impl Live {
 
     /// Whether `dev` is one of the disks the instance runs on, and not
     /// another disk with the same contents (Linux compares `device->devt`).
-    fn runs_on(&self, dev: &Arc<dyn BlockDeviceSync>) -> bool {
+    fn runs_on(&self, dev: &TcbArc<dyn BlockDeviceSync>) -> bool {
         let members = self.core.member_devices();
         if members.iter().any(|member| Arc::ptr_eq(&member.0, dev)) {
             return true;
@@ -116,7 +117,7 @@ fn same_disk(one: &DiskIdentity, other: &DiskIdentity) -> bool {
 
 /// The [`Place`] of a registered device; `None` when it is not registered or
 /// its driver supplies no identity.
-fn place_of(dev: &Arc<dyn BlockDeviceSync>) -> Option<Place> {
+fn place_of(dev: &TcbArc<dyn BlockDeviceSync>) -> Option<Place> {
     let entry = narf_block::block_devices()
         .into_iter()
         .find(|entry| Arc::ptr_eq(&entry.dev, dev))?;
@@ -166,7 +167,7 @@ fn lookup(fsid: &[u8; 16]) -> Option<Arc<VolCore<SyncBlock>>> {
 }
 
 /// Register the instance a mount of `source` brought up.
-fn register(core: &Arc<VolCore<SyncBlock>>, source: &Arc<dyn BlockDeviceSync>) {
+fn register(core: &Arc<VolCore<SyncBlock>>, source: &TcbArc<dyn BlockDeviceSync>) {
     let fsid = core.fsid();
     let places = core
         .member_devices()
@@ -201,7 +202,7 @@ pub fn instance_for(fsid: &[u8; 16]) -> Option<Arc<VolCore<SyncBlock>>> {
 /// `ReadOnly` when a member device or the feature set forbids it. Otherwise
 /// the volume is mounted from disk and registered.
 pub async fn mount(
-    source: &Arc<dyn BlockDeviceSync>,
+    source: &TcbArc<dyn BlockDeviceSync>,
     devices: Vec<Arc<SyncBlock>>,
     subvol: Option<Subvol>,
     read_only: bool,
@@ -213,7 +214,7 @@ pub async fn mount(
 /// read-only mount ([`crate::mount_opts::MountOptions::check`]). A filesystem
 /// that is mounted already has no log left to replay, or keeps it.
 pub async fn mount_with(
-    source: &Arc<dyn BlockDeviceSync>,
+    source: &TcbArc<dyn BlockDeviceSync>,
     devices: Vec<Arc<SyncBlock>>,
     subvol: Option<Subvol>,
     read_only: bool,
@@ -238,7 +239,7 @@ pub async fn mount_with(
 
 /// The `/dev` node of `source` in the block registry, if it is registered
 /// there — what `btrfs_show_devname` prints for the filesystem.
-fn registered_device_name(source: &Arc<dyn BlockDeviceSync>) -> Option<alloc::string::String> {
+fn registered_device_name(source: &TcbArc<dyn BlockDeviceSync>) -> Option<alloc::string::String> {
     narf_block::block_devices()
         .into_iter()
         .find(|entry| Arc::ptr_eq(&entry.dev, source))
@@ -246,7 +247,7 @@ fn registered_device_name(source: &Arc<dyn BlockDeviceSync>) -> Option<alloc::st
 }
 
 async fn mount_inner(
-    source: &Arc<dyn BlockDeviceSync>,
+    source: &TcbArc<dyn BlockDeviceSync>,
     devices: Vec<Arc<SyncBlock>>,
     subvol: Option<Subvol>,
     read_only: bool,

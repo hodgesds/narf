@@ -13,7 +13,7 @@
 //! happen under that lock (sending, carrier, the slave array) they leave in
 //! [`Actions`], and the caller runs it once the lock is dropped.
 
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::vec::Vec;
 
 use narf_scheduler::narf_time::timer::msecs_to_jiffies;
@@ -1442,7 +1442,7 @@ pub(super) fn update_ad_actor_settings(bond: &BondDev) {
 
 /// `bond_3ad_state_machine_handler`: one tick of the machines. The next is
 /// due after the returned jiffies; `None` when the bond is closed.
-pub(super) fn bond_3ad_state_machine_handler(bond: &Arc<BondDev>) -> Option<u64> {
+pub(super) fn bond_3ad_state_machine_handler(bond: &TcbArc<BondDev>) -> Option<u64> {
     let up = slaves_up(bond);
     let mut actions = Actions::default();
     let notify = {

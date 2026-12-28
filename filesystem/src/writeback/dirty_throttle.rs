@@ -32,6 +32,7 @@
 //! are recomputed from atomics.
 
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::{TcbArc};
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
@@ -928,7 +929,7 @@ pub(crate) fn task_account_dirtied(nr: i64) {
 /// since it was last here. While dirty memory is under the freerun ceiling
 /// this only starts background writeback when due; above it the task sleeps
 /// for as long as it takes its device to write what it dirtied.
-async fn balance_dirty_pages(wb: &Arc<BackingDevInfo>, task: &TaskThrottle, pages_dirtied: u64) {
+async fn balance_dirty_pages(wb: &TcbArc<BackingDevInfo>, task: &TaskThrottle, pages_dirtied: u64) {
     loop {
         let mut now = jiffies();
         let mut dtc = Dtc::default();

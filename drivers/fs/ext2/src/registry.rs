@@ -32,6 +32,7 @@
 //!   overwrite.
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::future::Future;
@@ -69,7 +70,7 @@ struct Entry {
 
 static MOUNTED: IrqSafeSpinLock<Vec<Entry>> = IrqSafeSpinLock::new(Vec::new());
 
-fn device_key(dev: &Arc<dyn BlockDeviceSync>) -> usize {
+fn device_key(dev: &TcbArc<dyn BlockDeviceSync>) -> usize {
     Arc::as_ptr(dev) as *const () as usize
 }
 
@@ -114,13 +115,13 @@ fn share(
 /// The volume on `dev`: the one already mounted, or a new mount.
 /// `read_only` is what the caller asked for; a refused read-write request
 /// is the caller's to report (the named `ext4` constructor does).
-pub fn mount(dev: Arc<dyn BlockDeviceSync>, read_only: bool) -> Result<Arc<Volume>, FsError> {
+pub fn mount(dev: TcbArc<dyn BlockDeviceSync>, read_only: bool) -> Result<Arc<Volume>, FsError> {
     mount_wait(mount_async(dev, read_only))
 }
 
 /// [`mount`], awaited.
 pub async fn mount_async(
-    dev: Arc<dyn BlockDeviceSync>,
+    dev: TcbArc<dyn BlockDeviceSync>,
     read_only: bool,
 ) -> Result<Arc<Volume>, FsError> {
     mount_with_options_async(dev, read_only, false, PolicyOptions::default()).await
@@ -131,7 +132,7 @@ pub async fn mount_async(
 /// (see [`Volume::mount_with_options`]). An already-mounted volume is
 /// shared, with the named policies applied to it.
 pub fn mount_with_options(
-    dev: Arc<dyn BlockDeviceSync>,
+    dev: TcbArc<dyn BlockDeviceSync>,
     read_only: bool,
     noload: bool,
     policy: PolicyOptions,
@@ -146,7 +147,7 @@ type Construction = Pin<Box<dyn Future<Output = Result<Arc<Volume>, FsError>>>>;
 /// which the kernel stack-frame budget bounds (`build/frame-budget.txt`).
 #[inline(never)]
 fn construct(
-    dev: Arc<dyn BlockDeviceSync>,
+    dev: TcbArc<dyn BlockDeviceSync>,
     read_only: bool,
     noload: bool,
     policy: PolicyOptions,
@@ -162,7 +163,7 @@ fn construct(
 
 /// [`mount_with_options`], awaited.
 pub async fn mount_with_options_async(
-    dev: Arc<dyn BlockDeviceSync>,
+    dev: TcbArc<dyn BlockDeviceSync>,
     read_only: bool,
     noload: bool,
     policy: PolicyOptions,

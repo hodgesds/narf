@@ -9,6 +9,7 @@
 //! the named `ext4` constructor the root path and fstab mounts use.
 
 use std::sync::Arc;
+use narf_lib::tcb_arena::{TcbArc};
 
 use narf_block::disk_policy::{self, DiskPolicy};
 use narf_block::BlockDeviceSync;
@@ -28,13 +29,13 @@ fn register_fstypes() {
 
 /// Mount `dev` read-write under `narf.disks=all` (every disk writable): a
 /// fresh boot's registry, then the named `ext4` constructor.
-pub fn mount(dev: Arc<dyn BlockDeviceSync>) -> Result<Arc<dyn FsInstance>, String> {
+pub fn mount(dev: TcbArc<dyn BlockDeviceSync>) -> Result<Arc<dyn FsInstance>, String> {
     mount_with(dev, "", false)
 }
 
 /// [`mount`] with mount `options` and `MS_RDONLY`.
 pub fn mount_with(
-    dev: Arc<dyn BlockDeviceSync>,
+    dev: TcbArc<dyn BlockDeviceSync>,
     options: &str,
     read_only: bool,
 ) -> Result<Arc<dyn FsInstance>, String> {
@@ -149,7 +150,7 @@ pub fn image_uuid(image: &std::path::Path) -> [u8; 16] {
 /// partition with its filesystem UUID, designate it as the root, then mount
 /// it through the named `ext4` constructor with a read-write request.
 pub fn mount_root_rw(
-    dev: Arc<dyn BlockDeviceSync>,
+    dev: TcbArc<dyn BlockDeviceSync>,
     uuid: &[u8; 16],
 ) -> Result<Arc<dyn FsInstance>, FsError> {
     register_fstypes();

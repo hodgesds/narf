@@ -7,9 +7,9 @@
 //! LVM logical volume is made of.
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use super::{
@@ -19,7 +19,7 @@ use crate::dm_crypt::{errno, CtrError};
 use crate::registry::BlockIoError;
 
 struct Linear {
-    device: Arc<TableDevice>,
+    device: TcbArc<TableDevice>,
     start: u64,
     len: u64,
 }

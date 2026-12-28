@@ -72,6 +72,7 @@
 //! see the boot-time audit in `docs/BOOTING_ON_CACHYOS.md`.
 
 use crate::stats::{Accounting, Operation};
+use narf_lib::tcb_arena::{TcbArc};
 use crate::tcb_map::ArenaString;
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -997,7 +998,7 @@ pub struct PolicyGuard {
     name: &'static str,
     disk: DiskId,
     dev: DevId,
-    inner: Arc<dyn BlockDeviceSync>,
+    inner: TcbArc<dyn BlockDeviceSync>,
     warned: AtomicBool,
     pub(crate) write_parent: Option<DevId>,
     pub(crate) accounting: Accounting,
@@ -1031,7 +1032,7 @@ impl core::fmt::Debug for PolicyGuard {
 
 impl PolicyGuard {
     /// Wrap `inner`; the guard gets a fresh, never-reused [`DevId`].
-    pub fn new(name: &'static str, disk: DiskId, inner: Arc<dyn BlockDeviceSync>) -> Self {
+    pub fn new(name: &'static str, disk: DiskId, inner: TcbArc<dyn BlockDeviceSync>) -> Self {
         Self {
             name,
             disk,

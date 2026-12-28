@@ -34,6 +34,7 @@
 extern crate alloc;
 
 use alloc::string::{String, ToString};
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -59,10 +60,10 @@ impl core::fmt::Debug for FakeBlock {
 }
 
 impl FakeBlock {
-    // Returns Arc<dyn BlockDeviceSync> rather than Self so callers get the trait object directly.
+    // Returns TcbArc<dyn BlockDeviceSync> rather than Self so callers get the trait object directly.
     #[allow(clippy::new_ret_no_self)]
-    fn new(lba_size: u32, cap: u64) -> Arc<dyn narf_block::BlockDeviceSync> {
-        Arc::new(Self {
+    fn new(lba_size: u32, cap: u64) -> TcbArc<dyn narf_block::BlockDeviceSync> {
+        TcbArc::new(Self {
             lba_size,
             capacity: cap,
         })

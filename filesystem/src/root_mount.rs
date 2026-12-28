@@ -32,6 +32,7 @@
 extern crate alloc;
 
 use alloc::string::String;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_block::fs_detect::{detect_filesystem, FsType};
@@ -45,7 +46,7 @@ use crate::{FsError, FsInstance, TmpFs};
 /// the corresponding `FsInstance`. Returns an `FsError` on
 /// superblock-validation failure (in which case the walker skips
 /// this candidate and tries the next).
-pub type FsFactory = fn(Arc<dyn BlockDeviceSync>) -> Result<Arc<dyn FsInstance>, FsError>;
+pub type FsFactory = fn(TcbArc<dyn BlockDeviceSync>) -> Result<Arc<dyn FsInstance>, FsError>;
 
 static FS_FACTORIES: IrqSafeSpinLock<TcbVec<(FsType, FsFactory)>> =
     IrqSafeSpinLock::new(TcbVec::new());
@@ -569,7 +570,7 @@ pub(crate) enum RootVolumeKind {
 }
 
 pub(crate) fn root_volume_kind(
-    dev: &Arc<dyn BlockDeviceSync>,
+    dev: &TcbArc<dyn BlockDeviceSync>,
 ) -> Result<Option<RootVolumeKind>, RootMountError> {
     match narf_block::encrypted::probe_luks_volume(dev.as_ref()) {
         Ok(Some(_)) => Ok(Some(RootVolumeKind::Luks)),

@@ -14,8 +14,8 @@
 //! `roots` whole columns can be lost as long as the hashes tell which.
 
 use alloc::format;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -42,7 +42,7 @@ pub(super) fn is_option(name: &str) -> bool {
 /// The options as they are parsed.
 #[derive(Default)]
 pub(super) struct Options {
-    device: Option<Arc<TableDevice>>,
+    device: Option<TcbArc<TableDevice>>,
     blocks: u64,
     start: u64,
     roots: usize,
@@ -132,7 +132,7 @@ impl Options {
 }
 
 pub(super) struct Fec {
-    device: Arc<TableDevice>,
+    device: TcbArc<TableDevice>,
     /// Blocks covered: data, tree and what follows it.
     blocks: u64,
     /// First parity block on the device.

@@ -21,6 +21,7 @@
 //! (`/sys/devices/virtual/block`), as Linux places dm, loop, zram and ram.
 
 use crate::tcb_map::{ArenaString, TcbMap};
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
@@ -794,7 +795,7 @@ fn smoke_sysfs_block_host_parents() -> narf_kernel_test::TestResult {
     };
     use narf_kernel_test::TestResult;
     let fixture =
-        || -> Arc<dyn narf_block::BlockDeviceSync> { Arc::new(super::block_queue::TopoDisk) };
+        || -> TcbArc<dyn narf_block::BlockDeviceSync> { TcbArc::new(super::block_queue::TopoDisk) };
     let addr = |bus| PcieAddr {
         segment: 0xfffe,
         bus,
@@ -840,7 +841,7 @@ fn smoke_sysfs_block_host_parents() -> narf_kernel_test::TestResult {
     register_partition_device(
         "smoke-nvme247n1p1",
         "smoke-nvme247n1",
-        Arc::new(narf_block::partition::PartitionBlockDevice::new(
+        TcbArc::new(narf_block::partition::PartitionBlockDevice::new(
             fixture(),
             2048,
             4096,

@@ -13,6 +13,7 @@
 //! 0x1041 (modern virtio-blk).
 
 use core::sync::atomic::{compiler_fence, AtomicU64, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::{TcbArc};
 
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
@@ -1408,7 +1409,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     }
     // Register against the unified block-device registry.
     let parent = alloc::sync::Arc::new(VirtioBlkBlockSync)
-        as alloc::sync::Arc<dyn narf_block::BlockDeviceSync>;
+        as narf_lib::tcb_arena::TcbArc<dyn narf_block::BlockDeviceSync>;
     narf_block::register_block_device("vblk0", parent.clone());
     // Make GPT/MBR child devices visible to the root-mount walk. Without
     // this, a partitioned virtio disk only exposes its whole-disk parent, so

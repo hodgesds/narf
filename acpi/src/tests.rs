@@ -11,6 +11,7 @@
 //! `__test_parse_*_body` shim — no firmware required.
 
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 #[cfg(target_arch = "x86_64")]
 fn smoke_acpi_pm1_sleep_control_preserves_non_sleep_bits() -> TestResult {
@@ -3186,8 +3187,7 @@ fn smoke_acpi_fan_registry_register_and_iterate() -> TestResult {
     use crate::fan::{
         __reset_for_test, fan_count, register_fan, registered_fans, Fan, FanRuntimeError, FanStatus,
     };
-    use alloc::sync::Arc;
-    __reset_for_test();
+        __reset_for_test();
     if fan_count() != 0 {
         return TestResult::Fail("fresh registry must be empty");
     }
@@ -3207,7 +3207,7 @@ fn smoke_acpi_fan_registry_register_and_iterate() -> TestResult {
             Ok(c)
         }
     }
-    register_fan(Arc::new(StubFan));
+    register_fan(TcbArc::new(StubFan));
     if fan_count() != 1 {
         return TestResult::Fail("post-register count must be 1");
     }
@@ -3216,7 +3216,7 @@ fn smoke_acpi_fan_registry_register_and_iterate() -> TestResult {
         return TestResult::Fail("registered fan name mismatch");
     }
     // Re-register by same name → replaces in place.
-    register_fan(Arc::new(StubFan));
+    register_fan(TcbArc::new(StubFan));
     if fan_count() != 1 {
         return TestResult::Fail("re-register must replace, not duplicate");
     }

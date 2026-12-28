@@ -12,6 +12,7 @@
 //!    load-bearing proof that this driver is real, not paperware.
 
 use alloc::string::String;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::vec;
 use alloc::vec::Vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -10130,8 +10131,8 @@ fn mount_through_boot_only_guard(
     let guard = alloc::sync::Arc::new(PolicyGuard::new(
         "ext-ro-test",
         u64::MAX - 0x5afe,
-        disk.clone() as alloc::sync::Arc<dyn narf_block::BlockDeviceSync>,
-    )) as alloc::sync::Arc<dyn narf_block::BlockDeviceSync>;
+        disk.clone() as narf_lib::tcb_arena::TcbArc<dyn narf_block::BlockDeviceSync>,
+    )) as narf_lib::tcb_arena::TcbArc<dyn narf_block::BlockDeviceSync>;
     narf_block::disk_policy::__set_policy_for_test(Some(DiskPolicy::BootOnly));
     let mounted = poll_once(crate::volume::Ext2Volume::mount(
         narf_block::SyncBlock::new(guard),
@@ -10150,7 +10151,7 @@ fn smoke_ext3_stale_recover_writable_mount_repairs_superblock() -> TestResult {
     let disk = CountingMemDisk::new(build_ext3_stale_recover_image());
     let mounted = poll_once(crate::volume::Ext2Volume::mount(
         narf_block::SyncBlock::new(
-            disk.clone() as alloc::sync::Arc<dyn narf_block::BlockDeviceSync>
+            disk.clone() as narf_lib::tcb_arena::TcbArc<dyn narf_block::BlockDeviceSync>
         ),
         narf_lib::id::DomainId::DRIVER_0,
     ));
@@ -11371,7 +11372,7 @@ fn smoke_ext4_fs_error_does_not_leak_uncommitted_counters() -> TestResult {
     let disk = CountingMemDisk::new(img);
     let volume = match poll_once(Ext2Volume::mount(
         narf_block::SyncBlock::new(
-            disk.clone() as alloc::sync::Arc<dyn narf_block::BlockDeviceSync>
+            disk.clone() as narf_lib::tcb_arena::TcbArc<dyn narf_block::BlockDeviceSync>
         ),
         DomainId::DRIVER_0,
     )) {

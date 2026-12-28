@@ -6,6 +6,7 @@
 //! live reload and resize, suspension, events, deferred removal.
 
 use super::*;
+use narf_lib::tcb_arena::{TcbArc};
 use crate::uevent::{UeventAction, UeventEnv, UeventReader};
 use narf_block::dm::devt_text;
 use narf_block::{disk_policy as policy, registry};
@@ -106,7 +107,7 @@ fn devt(name: &str) -> Result<u64, &'static str> {
         .ok_or("no such device node")
 }
 
-fn first_byte(dev: &Arc<dyn BlockDeviceSync>, sector: u64) -> Option<u8> {
+fn first_byte(dev: &TcbArc<dyn BlockDeviceSync>, sector: u64) -> Option<u8> {
     let mut out = [0u8; 512];
     dev.read(sector, 1, &mut out).ok().map(|()| out[0])
 }

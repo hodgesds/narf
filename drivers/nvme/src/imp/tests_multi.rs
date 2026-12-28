@@ -9,6 +9,7 @@
 //! per-controller teardown on the real driver.
 
 use alloc::string::String;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -232,7 +233,7 @@ fn register_model(c: &ModelCtrl, instance: u32) -> Vec<&'static str> {
     let nsids: Vec<u32> = c.namespaces.iter().map(|n| n.nsid).collect();
     ns::register_namespaces(&ident, &c.namespaces, |nsid| {
         let i = nsids.iter().position(|&n| n == nsid).unwrap_or(0);
-        disks[i].clone() as Arc<dyn BlockDeviceSync>
+        disks[i].clone() as TcbArc<dyn BlockDeviceSync>
     })
 }
 

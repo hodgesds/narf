@@ -14,6 +14,7 @@
 
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
@@ -109,11 +110,11 @@ fn with_io_disk(
     pid: u64,
     f: impl FnOnce(&Arc<dyn DirOps>, &Arc<dyn DirOps>, &str) -> TestResult,
 ) -> TestResult {
-    register_controller(Arc::new(IoController));
+    register_controller(TcbArc::new(IoController));
     let snap = narf_block::registry::__snapshot_for_test();
     narf_block::registry::register_block_device(
         disk,
-        Arc::new(RamDisk {
+        TcbArc::new(RamDisk {
             data: IrqSafeSpinLock::new(vec![0x5a; 64 * LBA as usize]),
         }),
     );

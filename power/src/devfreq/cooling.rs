@@ -22,6 +22,7 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -39,7 +40,7 @@ use crate::thermal::{register_cooling_device, unregister_cooling_device, Cooling
 pub struct DevfreqCooling {
     /// `devfreq-<name>`, the cooling device's type.
     name: &'static str,
-    devfreq: Weak<Devfreq>,
+    devfreq: TcbWeak<Devfreq>,
     /// `freq_table`, highest first.
     freq_table: TcbVec<u64>,
     /// `cooling_state`.
@@ -69,7 +70,7 @@ impl DevfreqCooling {
     }
 
     /// The device it throttles.
-    pub fn devfreq(&self) -> Option<Arc<Devfreq>> {
+    pub fn devfreq(&self) -> Option<TcbArc<Devfreq>> {
         self.devfreq.upgrade()
     }
 
@@ -129,7 +130,7 @@ fn gen_table(df: &Devfreq) -> Result<Vec<u64>, FsError> {
 /// which the devfreq core ignores, as Linux does.
 #[allow(clippy::type_complexity)]
 pub(super) fn register(
-    df: &Arc<Devfreq>,
+    df: &TcbArc<Devfreq>,
 ) -> Result<(Arc<DevfreqCooling>, Arc<dyn CoolingDevice>), FsError> {
     let dev = build(df)?;
     let cap = crate::bootstrap_thermal_authority();
@@ -140,7 +141,7 @@ pub(super) fn register(
 
 /// The cooling device of `df` before registration: the table, the
 /// ceiling request and the name.
-pub(super) fn build(df: &Arc<Devfreq>) -> Result<Arc<DevfreqCooling>, FsError> {
+pub(super) fn build(df: &TcbArc<Devfreq>) -> Result<Arc<DevfreqCooling>, FsError> {
     let freq_table = gen_table(df)?;
     if freq_table.is_empty() {
         return Err(FsError::InvalidData);

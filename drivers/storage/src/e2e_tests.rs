@@ -26,6 +26,7 @@
 extern crate alloc;
 
 use alloc::string::String;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -756,7 +757,7 @@ fn smoke_nvme_register_block_device_inner() -> TestResult {
     let dev = FakeBlockDevice::new_4mib_4k();
     let capacity = dev.capacity(); // 1024 LBAs at 4096 bytes = 4 MiB
     let lba_size = dev.lba_size();
-    let dev_arc: Arc<dyn BlockDeviceSync> = dev;
+    let dev_arc: TcbArc<dyn BlockDeviceSync> = dev;
 
     register_block_device("nvme90n1", dev_arc);
 
@@ -1611,7 +1612,7 @@ fn smoke_ahci_register_block_device_inner() -> TestResult {
     let dev = FakeBlockDevice::new_4mib();
     let capacity = dev.capacity();
     let lba_size = dev.lba_size();
-    let dev_arc: Arc<dyn BlockDeviceSync> = dev;
+    let dev_arc: TcbArc<dyn BlockDeviceSync> = dev;
 
     register_block_device("sata0", dev_arc);
 
@@ -1750,11 +1751,11 @@ fn smoke_nvme_gpt_partition_resolves_inner() -> TestResult {
     });
 
     // Register the whole disk.
-    let dev_arc: Arc<dyn BlockDeviceSync> = dev.clone();
+    let dev_arc: TcbArc<dyn BlockDeviceSync> = dev.clone();
     register_block_device("nvme90n1", dev_arc);
 
     // Register the partition slice as "nvme90n1p1" with metadata.
-    let part_dev: Arc<dyn BlockDeviceSync> = dev.clone();
+    let part_dev: TcbArc<dyn BlockDeviceSync> = dev.clone();
     let meta = PartitionMetadata {
         gpt_type_guid: String::new(),
         partlabel: String::from(LABEL),
@@ -1841,10 +1842,10 @@ fn smoke_ahci_gpt_partition_resolves_inner() -> TestResult {
         }
     });
 
-    let dev_arc: Arc<dyn BlockDeviceSync> = dev.clone();
+    let dev_arc: TcbArc<dyn BlockDeviceSync> = dev.clone();
     register_block_device("sata0", dev_arc);
 
-    let part_dev: Arc<dyn BlockDeviceSync> = dev.clone();
+    let part_dev: TcbArc<dyn BlockDeviceSync> = dev.clone();
     let meta = PartitionMetadata {
         gpt_type_guid: String::new(),
         partlabel: String::from(LABEL),

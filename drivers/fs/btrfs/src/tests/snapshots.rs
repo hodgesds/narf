@@ -14,6 +14,7 @@
 //! `btrfs check`).
 
 use alloc::collections::{BTreeMap, BTreeSet};
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -38,7 +39,7 @@ const SNAPSHOTS: &[u64] = &[259, 260, 261, 262, 263];
 type Vol = Arc<BtrfsVolume<narf_block::SyncBlock>>;
 
 fn mount_id(dev: &Arc<WritableSparseDevice>, id: u64) -> Result<Vol, FsError> {
-    let async_dev = narf_block::SyncBlock::new(dev.clone() as Arc<dyn narf_block::BlockDeviceSync>);
+    let async_dev = narf_block::SyncBlock::new(dev.clone() as TcbArc<dyn narf_block::BlockDeviceSync>);
     poll_once(BtrfsVolume::mount_subvol(
         async_dev,
         DomainId::DRIVER_0,
@@ -524,7 +525,7 @@ kernel_test_in!(
 /// runs it before the core can write.
 fn smoke_btrfs_sharing_walk_deferred_for_read_only() -> TestResult {
     let dev = writable_sparse(FIXTURE_SNAPSHOTS_SPARSE);
-    let async_dev = narf_block::SyncBlock::new(dev.clone() as Arc<dyn narf_block::BlockDeviceSync>);
+    let async_dev = narf_block::SyncBlock::new(dev.clone() as TcbArc<dyn narf_block::BlockDeviceSync>);
     let vol = match poll_once(BtrfsVolume::mount_devices_read_only(
         alloc::vec![async_dev],
         DomainId::DRIVER_0,

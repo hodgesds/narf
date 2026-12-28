@@ -24,6 +24,7 @@
 extern crate alloc;
 
 use alloc::string::{String, ToString};
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -331,10 +332,10 @@ impl core::fmt::Debug for FakeBlock {
 }
 
 impl FakeBlock {
-    // Returns Arc<dyn BlockDeviceSync> rather than Self so callers get the trait object directly.
+    // Returns TcbArc<dyn BlockDeviceSync> rather than Self so callers get the trait object directly.
     #[allow(clippy::new_ret_no_self)]
-    fn new(lba_size: u32, cap: u64) -> Arc<dyn narf_block::BlockDeviceSync> {
-        Arc::new(Self {
+    fn new(lba_size: u32, cap: u64) -> TcbArc<dyn narf_block::BlockDeviceSync> {
+        TcbArc::new(Self {
             data: narf_lib::sync::IrqSafeSpinLock::new(vec![
                 0u8;
                 (lba_size as usize) * (cap as usize)
@@ -1825,7 +1826,7 @@ fn smoke_sysfs_block_refresh_removes_stale_links() -> TestResult {
         // relies on the guarded block's strong reference count.
         if narf_block::block_devices()
             .iter()
-            .any(|dev| Arc::strong_count(&dev.dev) != 2)
+            .any(|dev| TcbArc::strong_count(&dev.dev) != 2)
         {
             return TestResult::Fail("sysfs retains an open block handle");
         }

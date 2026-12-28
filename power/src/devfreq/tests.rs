@@ -15,6 +15,7 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -48,7 +49,7 @@ struct Fake {
     /// `target` sleeps once before it programs the frequency.
     sleepy: AtomicBool,
     /// The registered device, to check its state lock from `target`.
-    df: IrqSafeSpinLock<Weak<Devfreq>>,
+    df: IrqSafeSpinLock<TcbWeak<Devfreq>>,
     /// `target` once found the device's state spinlock taken.
     locked_in_target: AtomicBool,
 }
@@ -129,7 +130,7 @@ impl Fake {
 
 /// A registered fake device, removed on drop.
 struct Dev {
-    df: Arc<Devfreq>,
+    df: TcbArc<Devfreq>,
     fake: Arc<Fake>,
 }
 
@@ -441,7 +442,7 @@ fn smoke_devfreq_governor_switching() -> TestResult {
         ) -> DevfreqFuture<'a, u64> {
             Box::pin(async { Ok(200 * MHZ) })
         }
-        fn event_handler<'a>(&'a self, df: &'a Arc<Devfreq>, e: GovEvent) -> DevfreqFuture<'a, ()> {
+        fn event_handler<'a>(&'a self, df: &'a TcbArc<Devfreq>, e: GovEvent) -> DevfreqFuture<'a, ()> {
             Box::pin(async move {
                 match e {
                     GovEvent::Start => df.update_devfreq().await,
@@ -739,7 +740,7 @@ fn smoke_devfreq_passive_follows_parent() -> TestResult {
     let Ok(p) = add("devfreq-t-parent", &[100, 200, 300, 400], "userspace", 100) else {
         return TestResult::Fail("the parent did not register");
     };
-    let pdata = |parent: &Arc<Devfreq>| {
+    let pdata = |parent: &TcbArc<Devfreq>| {
         GovernorData::Passive(PassiveData {
             parent: PassiveParent::Devfreq(parent.clone()),
             get_target_freq: None,

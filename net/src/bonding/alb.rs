@@ -18,7 +18,7 @@
 //! The tables live in [`Alb`], under `BondDev::state`; frames are collected
 //! there and sent once it is dropped.
 
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::vec::Vec;
 
 use narf_scheduler::narf_time::timer::msecs_to_jiffies;
@@ -1080,7 +1080,7 @@ pub(super) fn no_tables() -> Tables {
 
 /// `bond_alb_monitor`: one tick. The next one is due after the returned
 /// jiffies; `None` when the bond is closed or balances nothing.
-pub(super) fn bond_alb_monitor(bond: &Arc<BondDev>) -> Option<u64> {
+pub(super) fn bond_alb_monitor(bond: &TcbArc<BondDev>) -> Option<u64> {
     let next = Some(msecs_to_jiffies(ALB_TICK_MS).max(1));
     let mut learn: Vec<(DevUid, bool)> = Vec::new();
     let promisc_over = {

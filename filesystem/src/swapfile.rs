@@ -26,6 +26,7 @@
 //! for the memory that a page-out is to free.
 
 use crate::tcb_map::ArenaString;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -95,8 +96,8 @@ enum Backing {
 }
 
 /// What tells two devices apart, whatever they were looked up by.
-fn device_key(device: &Arc<dyn BlockDeviceSync>) -> usize {
-    Arc::as_ptr(device).cast::<()>() as usize
+fn device_key(device: &TcbArc<dyn BlockDeviceSync>) -> usize {
+    TcbArc::as_ptr(device).cast::<()>() as usize
 }
 
 impl Backing {
@@ -122,7 +123,7 @@ struct Area {
     /// Keeps the inode in memory, and with it what `pin_blocks` left there.
     file: Arc<dyn FileOps>,
     /// The device the I/O goes to.
-    device: Arc<dyn BlockDeviceSync>,
+    device: TcbArc<dyn BlockDeviceSync>,
     /// Keeps the superblock of a swap file alive on a mount that is detached
     /// lazily (`si->swap_file->f_path.mnt`).
     mount: Option<Arc<SuperActive>>,
@@ -227,7 +228,7 @@ pub fn any_in(fs: &Arc<dyn FsInstance>) -> bool {
 /// Whether swap I/O may go to `device`: not on a loop device, on a partition
 /// of one or on a mapping that uses either, nor on a device that is gone from
 /// the registry, about which nothing is known.
-fn may_hold_area(device: &Arc<dyn BlockDeviceSync>) -> bool {
+fn may_hold_area(device: &TcbArc<dyn BlockDeviceSync>) -> bool {
     let registered = narf_block::block_devices();
     let key = device_key(device);
     let Some(entry) = (registered.iter()).find(|entry| device_key(&entry.dev) == key) else {
@@ -335,7 +336,7 @@ struct Extent {
 
 /// An area as a run of 512-byte sectors on its device.
 struct SwapDevice {
-    dev: Arc<dyn BlockDeviceSync>,
+    dev: TcbArc<dyn BlockDeviceSync>,
     blocks_per_page: u64,
     /// Ascending and without gaps.
     extents: Vec<Extent>,
@@ -345,7 +346,7 @@ struct SwapDevice {
 }
 
 impl SwapDevice {
-    fn new(dev: Arc<dyn BlockDeviceSync>) -> Result<Self, SwapOnError> {
+    fn new(dev: TcbArc<dyn BlockDeviceSync>) -> Result<Self, SwapOnError> {
         let block = dev.lba_size() as usize;
         if PAGE % block != 0 {
             return Err(SwapOnError::Invalid);
@@ -469,7 +470,7 @@ impl SwapBlockIo for SwapDevice {
 /// the file unusable.
 async fn map_file(
     file: &dyn FileOps,
-    dev: Arc<dyn BlockDeviceSync>,
+    dev: TcbArc<dyn BlockDeviceSync>,
     pages: u64,
 ) -> Result<SwapDevice, SwapOnError> {
     let mut device = SwapDevice::new(dev)?;
@@ -502,7 +503,7 @@ fn header_error(error: SwapHeaderError) -> SwapOnError {
 /// The device blocks of a swap file, up to the last page its header names.
 async fn open_file(
     file: &dyn FileOps,
-    dev: Arc<dyn BlockDeviceSync>,
+    dev: TcbArc<dyn BlockDeviceSync>,
 ) -> Result<SwapDevice, SwapOnError> {
     if file.inode_flags() & crate::fscrypt::FS_ENCRYPT_FL != 0 {
         return Err(SwapOnError::Invalid);
@@ -529,7 +530,7 @@ async fn open_file(
 }
 
 /// The whole of a block device.
-fn open_device(dev: Arc<dyn BlockDeviceSync>) -> Result<SwapDevice, SwapOnError> {
+fn open_device(dev: TcbArc<dyn BlockDeviceSync>) -> Result<SwapDevice, SwapOnError> {
     let mut device = SwapDevice::new(dev)?;
     let pages = device.dev.capacity() / device.blocks_per_page;
     device.push(0, pages)?;
@@ -540,7 +541,7 @@ fn open_device(dev: Arc<dyn BlockDeviceSync>) -> Result<SwapDevice, SwapOnError>
 /// of the blocks, may still be in memory only, so they are written first.
 async fn sync_and_map(
     file: &dyn FileOps,
-    dev: Arc<dyn BlockDeviceSync>,
+    dev: TcbArc<dyn BlockDeviceSync>,
 ) -> Result<SwapDevice, SwapOnError> {
     match file.fsync(false).await {
         Ok(()) | Err(FsError::Unsupported) => {}
@@ -713,8 +714,8 @@ mod tests {
     }
 
     impl Recorder {
-        fn new(block: u32, capacity: u64) -> Arc<Self> {
-            Arc::new(Self {
+        fn new(block: u32, capacity: u64) -> TcbArc<Self> {
+            TcbArc::new(Self {
                 block,
                 capacity,
                 reads: IrqSafeSpinLock::new(Vec::new()),
@@ -765,7 +766,7 @@ mod tests {
         }
     }
 
-    fn map(pages: &[u64], dev: Arc<Recorder>) -> Result<SwapDevice, SwapOnError> {
+    fn map(pages: &[u64], dev: TcbArc<Recorder>) -> Result<SwapDevice, SwapOnError> {
         let file = Mapped(pages.to_vec());
         crate::fs_registry::mount_wait(map_file(&file, dev, pages.len() as u64))
     }

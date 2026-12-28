@@ -14,6 +14,7 @@
 //! SCSI layer drives.
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::string::String;
 use alloc::sync::Arc;
 use core::fmt::Write as _;
@@ -433,7 +434,7 @@ fn publish_disk(d: Disk, at: &Place) {
         identity.model
     );
     let (channel, dev) = (Arc::clone(&d.channel), d.dev);
-    let surface: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(d);
+    let surface: TcbArc<dyn narf_block::BlockDeviceSync> = Arc::new(d);
     narf_block::register_block_device_with_identity(name, Arc::clone(&surface), identity);
     publish_unit(&channel, dev, name, at);
     let _ = narf_block::partition::scan_and_register_partitions(surface, name);

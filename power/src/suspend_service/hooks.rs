@@ -68,6 +68,7 @@
 //! field is re-checked against the requesting hook at open time.
 
 use alloc::string::String;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
@@ -492,13 +493,13 @@ impl<'a> RegionCursor<'a> {
 
 // ── Registry ─────────────────────────────────────────────────────────
 
-static HOOK_REGISTRY: IrqSafeSpinLock<TcbVec<Arc<dyn SuspendStateHook>>> =
+static HOOK_REGISTRY: IrqSafeSpinLock<TcbVec<TcbArc<dyn SuspendStateHook>>> =
     IrqSafeSpinLock::new(TcbVec::new());
 
 /// Register (or replace, by name) a suspend state hook. Follows the
 /// `system_pm` registry shape: idempotent re-registration by name,
 /// registration order preserved (it defines fan-out order).
-pub fn register_suspend_state_hook(hook: Arc<dyn SuspendStateHook>) {
+pub fn register_suspend_state_hook(hook: TcbArc<dyn SuspendStateHook>) {
     let mut registry = HOOK_REGISTRY.lock();
     if let Some(slot) = registry.iter_mut().find(|h| h.name() == hook.name()) {
         *slot = hook;
@@ -515,7 +516,7 @@ pub fn suspend_state_hook_count() -> usize {
 /// Snapshot of the registered hooks, in registration order. The
 /// registry lock is released before any hook runs (the fan-outs
 /// iterate snapshots, never the locked registry).
-pub fn registered_hooks() -> Vec<Arc<dyn SuspendStateHook>> {
+pub fn registered_hooks() -> Vec<TcbArc<dyn SuspendStateHook>> {
     HOOK_REGISTRY.lock().iter().cloned().collect()
 }
 
@@ -562,7 +563,7 @@ pub struct SealFanoutFailure {
 /// image write; this function owns no key beyond the derivations
 /// inside [`SealCtx`], which drop with each call.
 pub(crate) fn run_seal_fanout(
-    hooks: &[Arc<dyn SuspendStateHook>],
+    hooks: &[TcbArc<dyn SuspendStateHook>],
     smk: &Secret32,
     sms: &Secret32,
     image_id: &[u8; 16],
@@ -717,7 +718,7 @@ pub fn run_unseal_fanout(
     trusted: &TrustedImage,
     store: &dyn ImageStore,
     sms: &Secret32,
-    hooks: &[Arc<dyn SuspendStateHook>],
+    hooks: &[TcbArc<dyn SuspendStateHook>],
     device_resumed: &dyn Fn(&str) -> bool,
 ) -> Result<UnsealFanoutReport, UnsealFanoutError> {
     let image_id = trusted.claims().image_id;

@@ -8,6 +8,7 @@
 //! misbehave (QEMU's never times out), and live I/O on QEMU's `pvscsi`.
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
@@ -720,7 +721,7 @@ kernel_test_in!("drivers/storage/pvscsi", smoke_pvscsi_model_queue);
 // ── live, on QEMU's device ────────────────────────────────────────
 
 /// A published disk this test may write to: only QEMU's own emulated one.
-fn live() -> Option<(Arc<Adapter>, Arc<dyn BlockDeviceSync>, u64)> {
+fn live() -> Option<(Arc<Adapter>, TcbArc<dyn BlockDeviceSync>, u64)> {
     let a = crate::adapters().into_iter().next()?;
     let e = narf_block::block_devices().into_iter().find(|e| {
         e.parent.is_none()

@@ -10,6 +10,7 @@
 extern crate alloc;
 
 use alloc::format;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -446,7 +447,7 @@ kernel_test_in!("filesystem/scsi_generic", smoke_sg_open_rules);
 
 fn sg_io_on_both() -> Outcome {
     let snapshot = registry::__snapshot_for_test();
-    registry::register_block_device("smoke-sgdisk", Arc::new(Disk));
+    registry::register_block_device("smoke-sgdisk", TcbArc::new(Disk));
     let result = (|| -> Outcome {
         let rig = Rig::new(Some("smoke-sgdisk"));
         let user = User::new(true, true);
@@ -832,14 +833,14 @@ kernel_test_in!("filesystem/scsi_generic", smoke_sg_other_ioctls);
 
 fn partitions_and_other_disks() -> Outcome {
     let snapshot = registry::__snapshot_for_test();
-    registry::register_block_device("smoke-sgdisk", Arc::new(Disk));
+    registry::register_block_device("smoke-sgdisk", TcbArc::new(Disk));
     registry::register_partition_device(
         "smoke-sgdisk1",
         "smoke-sgdisk",
-        Arc::new(PartitionBlockDevice::new(Arc::new(Disk), 8, 16)),
+        TcbArc::new(PartitionBlockDevice::new(TcbArc::new(Disk), 8, 16)),
         None,
     );
-    registry::register_block_device("smoke-other", Arc::new(Disk));
+    registry::register_block_device("smoke-other", TcbArc::new(Disk));
     let result = (|| -> Outcome {
         let _rig = Rig::new(Some("smoke-sgdisk"));
         let file =

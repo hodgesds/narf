@@ -8,6 +8,7 @@
 //! follows drops the log, and the cases the log does not carry commit.
 
 use super::commit_handover::{crash_image, poll_n, HoldWriteOut};
+use narf_lib::tcb_arena::{TcbArc};
 use super::*;
 use narf_filesystem::{DirOps, FileOps, FsInstance};
 
@@ -1490,7 +1491,7 @@ fn mount_with(
     nologreplay: bool,
 ) -> Result<Vol, FsError> {
     use narf_block::disk_policy::{DiskPolicy, __set_policy_for_test};
-    let source = device.clone() as Arc<dyn narf_block::BlockDeviceSync>;
+    let source = device.clone() as TcbArc<dyn narf_block::BlockDeviceSync>;
     let members = alloc::vec![narf_block::SyncBlock::new(source.clone())];
     __set_policy_for_test(root_rw.then_some(DiskPolicy::RootRw));
     let mounted = poll_once(crate::registry::mount_with(
@@ -1765,7 +1766,7 @@ fn replace_device_keeps_a_synced_log() -> Result<(), &'static str> {
     }
     let replacement = blank_writable(device.total);
     let replacement_async =
-        narf_block::SyncBlock::new(replacement.clone() as Arc<dyn narf_block::BlockDeviceSync>);
+        narf_block::SyncBlock::new(replacement.clone() as TcbArc<dyn narf_block::BlockDeviceSync>);
     if !matches!(
         poll_once(vol.replace_device(1, replacement_async)),
         Some(Ok(()))

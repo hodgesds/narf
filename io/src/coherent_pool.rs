@@ -35,6 +35,7 @@
 extern crate alloc;
 
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::{TcbArc};
 use core::fmt;
 
 use narf_lib::id::DomainId;
@@ -83,7 +84,7 @@ fn zeroed_bitmap(pages: usize) -> TcbVec<u64> {
 }
 
 /// Every reserved pool created so far, keyed by its physical range.
-static POOLS: IrqSafeSpinLock<TcbVec<Arc<CoherentPool>>> = IrqSafeSpinLock::new(TcbVec::new());
+static POOLS: IrqSafeSpinLock<TcbVec<TcbArc<CoherentPool>>> = IrqSafeSpinLock::new(TcbVec::new());
 
 fn check_range(phys: u64, size: u64) -> Result<usize, IoError> {
     let page = PAGE_SIZE;
@@ -107,7 +108,7 @@ impl CoherentPool {
     /// `[phys, phys + size)` must be firmware-reserved memory (a `no-map`
     /// `shared-dma-pool`) that nothing else maps or uses: the pool owns it
     /// for the life of the kernel.
-    pub unsafe fn reserved(phys: u64, size: u64) -> Result<Arc<Self>, IoError> {
+    pub unsafe fn reserved(phys: u64, size: u64) -> Result<TcbArc<Self>, IoError> {
         let pages = check_range(phys, size)?;
         let end = phys + size;
         // Claim/install: the registry is checked under its lock, the
@@ -152,7 +153,7 @@ impl CoherentPool {
         // remapped memory. Maintenance by VA acts on the physical line
         // regardless of the VA's cacheability attribute.
         crate::cache_clean_invalidate(virt, virt + size as usize);
-        let pool = Arc::new(Self {
+        let pool = TcbArc::new(Self {
             phys,
             pages,
             virt,
@@ -192,12 +193,12 @@ impl CoherentPool {
     /// allocated from it is alive. The mapping attribute is the caller's
     /// responsibility: a write-back mapping is coherent only for a snooping
     /// device.
-    pub unsafe fn from_mapping(phys: u64, virt: usize, size: u64) -> Result<Arc<Self>, IoError> {
+    pub unsafe fn from_mapping(phys: u64, virt: usize, size: u64) -> Result<TcbArc<Self>, IoError> {
         let pages = check_range(phys, size)?;
         if virt % PAGE_SIZE as usize != 0 {
             return Err(IoError::PoolRejected);
         }
-        Ok(Arc::new(Self {
+        Ok(TcbArc::new(Self {
             phys,
             pages,
             virt,
@@ -256,7 +257,7 @@ impl CoherentPool {
     /// power-of-two page run whose every byte is at a bus address
     /// `<= dma_mask`.
     fn alloc(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         len: usize,
         domain: DomainId,
         dma_mask: u64,
@@ -304,7 +305,7 @@ impl CoherentPool {
 #[derive(Clone, Debug)]
 pub struct DmaDevice {
     coherence: DmaCoherence,
-    pool: Option<Arc<CoherentPool>>,
+    pool: Option<TcbArc<CoherentPool>>,
     /// The device's IOMMU DMA domain in `IommuMode::PerDomain` (Linux
     /// `iommu_get_dma_domain(dev)`); `None` = DMA addresses are physical.
     iommu: Option<Arc<crate::iommu::IommuDomain>>,
@@ -364,7 +365,7 @@ impl DmaDevice {
     pub fn can_access_buffer(&self, buffer: &DmaBuffer) -> bool {
         if self.coherence == DmaCoherence::NonCoherent
             && !matches!((&self.pool, &buffer.pool),
-                (Some(device), Some((mapped, _))) if Arc::ptr_eq(device, mapped))
+                (Some(device), Some((mapped, _))) if TcbArc::ptr_eq(device, mapped))
         {
             return false;
         }
@@ -544,8 +545,8 @@ impl DmaDevice {
     /// never does.
     pub fn new(
         coherence: DmaCoherence,
-        device_pool: Option<Arc<CoherentPool>>,
-        default_pool: Option<Arc<CoherentPool>>,
+        device_pool: Option<TcbArc<CoherentPool>>,
+        default_pool: Option<TcbArc<CoherentPool>>,
     ) -> Self {
         let pool = match (device_pool, coherence) {
             (Some(pool), _) => Some(pool),
@@ -666,7 +667,7 @@ impl DmaDevice {
     }
 
     /// The pool this device allocates coherent memory from, if any.
-    pub fn pool(&self) -> Option<&Arc<CoherentPool>> {
+    pub fn pool(&self) -> Option<&TcbArc<CoherentPool>> {
         self.pool.as_ref()
     }
 }

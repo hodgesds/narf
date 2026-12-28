@@ -44,6 +44,7 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -262,7 +263,7 @@ impl AsyncSystemPm for ModuleDevicePm {
 
 /// Live registrations, in registration order (shutdown runs them reversed,
 /// like the kernel's own hooks).
-static ENTRIES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Arc<ModuleDevicePm>>> =
+static ENTRIES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<TcbArc<ModuleDevicePm>>> =
     IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// The kernel shutdown hook that fans SHUTDOWN out to module devices.
@@ -277,7 +278,7 @@ fn shutdown_all() {
 /// retired entry of the same device), the shutdown fan-out, and the one
 /// kernel shutdown hook that drives it. `-EBUSY` when the device already
 /// has a live registration.
-pub fn publish(entry: Arc<ModuleDevicePm>) -> i32 {
+pub fn publish(entry: TcbArc<ModuleDevicePm>) -> i32 {
     {
         let mut entries = ENTRIES.lock();
         if entries
@@ -367,7 +368,7 @@ mod tests {
         RESULT.store(result, Ordering::Release);
     }
 
-    fn entry(token: u64) -> Arc<ModuleDevicePm> {
+    fn entry(token: u64) -> TcbArc<ModuleDevicePm> {
         ModuleDevicePm::new(crate::symbols::KERNEL_MODULE_ID.0, token, callback, 0x5a)
     }
 

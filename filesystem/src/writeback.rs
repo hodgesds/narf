@@ -82,6 +82,7 @@
 pub mod dirty_throttle;
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::future::Future;
@@ -422,7 +423,7 @@ struct InodeLocked {
 /// The writeback state of one in-memory inode and its page-cache mapping.
 /// See the module docs.
 pub struct WbInode {
-    bdi: Arc<BackingDevInfo>,
+    bdi: TcbArc<BackingDevInfo>,
     cache: Arc<PageCache>,
     fs_id: u32,
     ino: u64,
@@ -457,14 +458,14 @@ impl WbInode {
     /// filesystem's node. `cache` must be the cache `bdi` is attached to
     /// ([`PageCache::attach_bdi`]).
     pub fn new(
-        bdi: &Arc<BackingDevInfo>,
+        bdi: &TcbArc<BackingDevInfo>,
         cache: Arc<PageCache>,
         fs_id: u32,
         ino: u64,
         ops: Weak<dyn InodeWritebackOps>,
     ) -> Arc<Self> {
         debug_assert!(
-            cache.bdi().is_some_and(|b| Arc::ptr_eq(b, bdi)),
+            cache.bdi().is_some_and(|b| TcbArc::ptr_eq(b, bdi)),
             "the inode's cache is not attached to its backing device"
         );
         Arc::new(Self {
@@ -488,7 +489,7 @@ impl WbInode {
         })
     }
 
-    pub fn bdi(&self) -> &Arc<BackingDevInfo> {
+    pub fn bdi(&self) -> &TcbArc<BackingDevInfo> {
         &self.bdi
     }
 
@@ -826,7 +827,7 @@ pub(crate) struct WbBandwidth {
 /// its `struct bdi_writeback`. See the module docs.
 pub struct BackingDevInfo {
     name: ArenaString,
-    self_weak: Weak<BackingDevInfo>,
+    self_weak: TcbWeak<BackingDevInfo>,
     /// `wb->state`.
     state: AtomicU32,
     /// `wb->list_lock`.
@@ -882,9 +883,9 @@ impl core::fmt::Debug for BackingDevInfo {
 /// flusher wake and (un)mount — never on the write path.
 /// Arena-backed (#5565): (un)mount registers from syscall or
 /// fs-module domain; sync/reclaim walk it from FRAME/foreign
-/// domains. `Arc<BackingDevInfo>` payloads are the public
+/// domains. `TcbArc<BackingDevInfo>` payloads are the public
 /// escaping-Arc remainder; their lists/name are arena below.
-static BDI_LIST: IrqSafeSpinLock<TcbVec<Arc<BackingDevInfo>>> = IrqSafeSpinLock::new(TcbVec::new());
+static BDI_LIST: IrqSafeSpinLock<TcbVec<TcbArc<BackingDevInfo>>> = IrqSafeSpinLock::new(TcbVec::new());
 
 static BDI_WQ: AtomicPtr<Workqueue> = AtomicPtr::new(core::ptr::null_mut());
 
@@ -916,9 +917,9 @@ impl BackingDevInfo {
     /// `name` labels it (the device name). Attach it to the superblock's
     /// page cache with [`PageCache::attach_bdi`] before dirtying anything,
     /// and call [`Self::unregister`] when the superblock goes.
-    pub fn register(name: &str) -> Arc<Self> {
+    pub fn register(name: &str) -> TcbArc<Self> {
         let now = jiffies();
-        let bdi = Arc::new_cyclic(|self_weak| Self {
+        let bdi = TcbArc::new_cyclic(|self_weak| Self {
             name: ArenaString::copy_from_str(name),
             self_weak: self_weak.clone(),
             state: AtomicU32::new(WB_REGISTERED),
@@ -976,7 +977,7 @@ impl BackingDevInfo {
         }
         BDI_LIST
             .lock()
-            .retain(|bdi| !core::ptr::eq(Arc::as_ptr(bdi), self));
+            .retain(|bdi| !core::ptr::eq(TcbArc::as_ptr(bdi), self));
         let mut pins: Vec<Option<HostPin>> = Vec::new();
         let orphans: Vec<Arc<WbInode>> = {
             let mut lists = self.list_lock.lock();
@@ -1004,7 +1005,7 @@ impl BackingDevInfo {
     /// returned. Unmount must not use this — it must await
     /// [`Self::unregister_and_wait`] so it does not return while a pass is
     /// still writing.
-    pub fn unregister(self: &Arc<Self>) {
+    pub fn unregister(self: &TcbArc<Self>) {
         if !self.detach() {
             return;
         }
@@ -1029,7 +1030,7 @@ impl BackingDevInfo {
     /// allocation cannot go away under the running pass; taking the pass
     /// lock last also waits out a pass driven directly (a test's
     /// `__flusher_pass`), which the workqueue cancel cannot see.
-    pub async fn unregister_and_wait(self: &Arc<Self>) {
+    pub async fn unregister_and_wait(self: &TcbArc<Self>) {
         if !self.detach() {
             return;
         }
@@ -1345,7 +1346,7 @@ impl BackingDevInfo {
 
     /// One flusher pass in the caller, whatever the timer says (tests).
     #[doc(hidden)]
-    pub async fn __flusher_pass(self: &Arc<Self>) -> i64 {
+    pub async fn __flusher_pass(self: &TcbArc<Self>) -> i64 {
         wb_do_writeback(self).await
     }
 
@@ -1653,7 +1654,7 @@ async fn writeback_single_inode(
 
 /// `writeback_sb_inodes`: give each inode on `b_io` a turn, oldest first.
 /// Returns the pages (and cleaned inodes) written.
-async fn writeback_sb_inodes(wb: &Arc<BackingDevInfo>, work: &mut WbWork) -> i64 {
+async fn writeback_sb_inodes(wb: &TcbArc<BackingDevInfo>, work: &mut WbWork) -> i64 {
     enum Pick {
         Empty,
         Again(Option<HostPin>),
@@ -1767,7 +1768,7 @@ async fn writeback_sb_inodes(wb: &Arc<BackingDevInfo>, work: &mut WbWork) -> i64
 
 /// `wb_writeback`: write inodes of `wb` until `work` is satisfied. Returns
 /// the pages written.
-async fn wb_writeback(wb: &Arc<BackingDevInfo>, work: &mut WbWork) -> i64 {
+async fn wb_writeback(wb: &TcbArc<BackingDevInfo>, work: &mut WbWork) -> i64 {
     let nr_pages = work.nr_pages;
     let mut dirtied_before = jiffies();
     let mut queued = false;
@@ -1830,7 +1831,7 @@ fn get_nr_dirty_pages(wb: &BackingDevInfo) -> i64 {
 }
 
 /// `wb_check_start_all`: somebody asked for everything to be written.
-async fn wb_check_start_all(wb: &Arc<BackingDevInfo>) -> i64 {
+async fn wb_check_start_all(wb: &TcbArc<BackingDevInfo>) -> i64 {
     if wb.state.load(Ordering::Acquire) & WB_START_ALL == 0 {
         return 0;
     }
@@ -1853,7 +1854,7 @@ async fn wb_check_start_all(wb: &Arc<BackingDevInfo>) -> i64 {
 }
 
 /// `wb_check_old_data_flush`: the periodic (`kupdate`) pass.
-async fn wb_check_old_data_flush(wb: &Arc<BackingDevInfo>) -> i64 {
+async fn wb_check_old_data_flush(wb: &TcbArc<BackingDevInfo>) -> i64 {
     let interval = dirty_throttle::dirty_writeback_interval();
     // Writing 0 to `dirty_writeback_centisecs` disables periodic writeback.
     if interval == 0 {
@@ -1887,7 +1888,7 @@ async fn wb_check_old_data_flush(wb: &Arc<BackingDevInfo>) -> i64 {
 }
 
 /// `wb_check_background_flush`.
-async fn wb_check_background_flush(wb: &Arc<BackingDevInfo>) -> i64 {
+async fn wb_check_background_flush(wb: &TcbArc<BackingDevInfo>) -> i64 {
     if !dirty_throttle::wb_over_bg_thresh(wb) {
         return 0;
     }
@@ -1904,7 +1905,7 @@ async fn wb_check_background_flush(wb: &Arc<BackingDevInfo>) -> i64 {
 }
 
 /// `wb_do_writeback`: one flusher pass.
-async fn wb_do_writeback(wb: &Arc<BackingDevInfo>) -> i64 {
+async fn wb_do_writeback(wb: &TcbArc<BackingDevInfo>) -> i64 {
     // One pass at a time on this device (Linux: one `wb_writeback_work` at
     // a time on the `wb` work list). A sync pass in the caller and the
     // flusher's pass must not interleave: a redirty during a flusher pass
@@ -1945,7 +1946,7 @@ fn wb_workfn(work: WorkRef) -> WorkFuture {
 /// `sync(2)` before it waits, reclaim when it finds only dirty pages, a
 /// changed `dirty_writeback_centisecs`.
 pub fn wakeup_flusher_threads(reason: WbReason) {
-    let devices: Vec<Arc<BackingDevInfo>> = BDI_LIST.lock().iter().cloned().collect();
+    let devices: Vec<TcbArc<BackingDevInfo>> = BDI_LIST.lock().iter().cloned().collect();
     for wb in devices {
         wb.start_writeback(reason);
     }
@@ -1989,7 +1990,7 @@ async fn wait_sb_inodes(wb: &BackingDevInfo) {
 /// to back with `sync_inodes_sb` (which then waits for the I/O).
 /// Serialised against the flusher's pass and a sync pass by the per-device
 /// pass lock (see `wb_do_writeback`).
-pub async fn writeback_inodes_sb(wb: &Arc<BackingDevInfo>, _reason: WbReason) {
+pub async fn writeback_inodes_sb(wb: &TcbArc<BackingDevInfo>, _reason: WbReason) {
     if !wb.has_dirty_io() {
         return;
     }
@@ -2021,7 +2022,7 @@ pub async fn writeback_inodes_sb(wb: &Arc<BackingDevInfo>, _reason: WbReason) {
 /// is for folios, not for a pass. Single-inode writeback outside any pass
 /// cannot stamp past the cutoff either: its exit paths requeue to
 /// `b_more_io` instead of redirtying (see `SyncGuard`).
-pub async fn sync_inodes_sb(wb: &Arc<BackingDevInfo>) {
+pub async fn sync_inodes_sb(wb: &TcbArc<BackingDevInfo>) {
     let mut work = WbWork {
         nr_pages: i64::MAX,
         sync_mode: WbSyncMode::All,
@@ -2066,7 +2067,7 @@ pub async fn sync_inode_metadata(inode: &Arc<WbInode>, wait: bool) -> Result<(),
 /// whose [`InodeWritebackOps::write_inode`] writes every one that waits.
 #[derive(Debug)]
 pub struct LateInodes {
-    bdi: Arc<BackingDevInfo>,
+    bdi: TcbArc<BackingDevInfo>,
     wb: Arc<WbInode>,
 }
 
@@ -2088,7 +2089,7 @@ impl LateInodes {
     }
 
     /// For `FsInstance::bdi`.
-    pub fn bdi(&self) -> Arc<BackingDevInfo> {
+    pub fn bdi(&self) -> TcbArc<BackingDevInfo> {
         self.bdi.clone()
     }
 }

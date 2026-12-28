@@ -29,7 +29,7 @@
 //! those gates.
 
 use alloc::string::String;
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::vec::Vec;
 use narf_crypto::api::Dir;
 use narf_lib::assert::current_domain;
@@ -160,7 +160,7 @@ pub fn probe_luks_volume(
 /// Metadata and payload remain untouched until the caller issues ordinary
 /// writes through the returned adapter.
 pub fn open_luks_with_provider(
-    inner: Arc<dyn BlockDeviceSync>,
+    inner: TcbArc<dyn BlockDeviceSync>,
 ) -> Result<EncryptedBlockDevice, LuksOpenError> {
     let info = probe_luks_volume(inner.as_ref())?.ok_or(LuksOpenError::NotLuks)?;
     let (provider, attempts) = (*LUKS_PASSPHRASE_PROVIDER.lock())
@@ -361,7 +361,7 @@ pub enum DmCryptError {
 
 /// A block device that transparently encrypts/decrypts data.
 pub struct EncryptedBlockDevice {
-    inner: Arc<dyn BlockDeviceSync>,
+    inner: TcbArc<dyn BlockDeviceSync>,
     /// First ciphertext LBA in the containing block device.
     data_offset_lbas: u64,
     /// Fixed visible byte length for a non-dynamic LUKS2 segment.
@@ -399,8 +399,8 @@ impl core::fmt::Debug for EncryptedBlockDevice {
 
 impl EncryptedBlockDevice {
     /// Verify that this authenticated adapter wraps this exact registration.
-    pub(crate) fn wraps(&self, device: &Arc<dyn BlockDeviceSync>) -> bool {
-        self.authenticated_luks && Arc::ptr_eq(&self.inner, device)
+    pub(crate) fn wraps(&self, device: &TcbArc<dyn BlockDeviceSync>) -> bool {
+        self.authenticated_luks && TcbArc::ptr_eq(&self.inner, device)
     }
 
     /// The public geometry of this adapter as a Linux `crypt` target
@@ -456,7 +456,7 @@ impl EncryptedBlockDevice {
     /// transforms; a factor that refuses (PCR drift, absent token)
     /// fails the open closed.
     pub fn open(
-        inner: Arc<dyn BlockDeviceSync>,
+        inner: TcbArc<dyn BlockDeviceSync>,
         service: &dyn VolumeKeySlotService,
     ) -> Result<Self, BlockIoError> {
         let region = read_header_region(inner.as_ref())?;
@@ -510,7 +510,7 @@ impl EncryptedBlockDevice {
     /// borrowed and never retained; explicit derived-key byte buffers are
     /// zeroized.
     pub fn open_luks1(
-        inner: Arc<dyn BlockDeviceSync>,
+        inner: TcbArc<dyn BlockDeviceSync>,
         passphrase: &[u8],
     ) -> Result<Self, Luks1Error> {
         Self::open_luks1_with_policy(inner, passphrase, Luks1UnlockPolicy::default())
@@ -518,7 +518,7 @@ impl EncryptedBlockDevice {
 
     /// Open LUKS1 with an explicit PBKDF2 work-factor bound.
     pub fn open_luks1_with_policy(
-        inner: Arc<dyn BlockDeviceSync>,
+        inner: TcbArc<dyn BlockDeviceSync>,
         passphrase: &[u8],
         policy: Luks1UnlockPolicy,
     ) -> Result<Self, Luks1Error> {
@@ -552,7 +552,7 @@ impl EncryptedBlockDevice {
 
     /// Open an existing LUKS2 partition with bounded PBKDF2/Argon2 work.
     pub fn open_luks2(
-        inner: Arc<dyn BlockDeviceSync>,
+        inner: TcbArc<dyn BlockDeviceSync>,
         passphrase: &[u8],
     ) -> Result<Self, Luks2Error> {
         Self::open_luks2_with_policy(inner, passphrase, Luks2UnlockPolicy::default())
@@ -560,7 +560,7 @@ impl EncryptedBlockDevice {
 
     /// Open LUKS2 with explicit resource limits for metadata-controlled KDFs.
     pub fn open_luks2_with_policy(
-        inner: Arc<dyn BlockDeviceSync>,
+        inner: TcbArc<dyn BlockDeviceSync>,
         passphrase: &[u8],
         policy: Luks2UnlockPolicy,
     ) -> Result<Self, Luks2Error> {
@@ -604,7 +604,7 @@ impl EncryptedBlockDevice {
     /// guard. The borrowed key is copied into redacted, zeroizing storage;
     /// callers must zeroize their own temporary input after this call.
     pub fn from_dm_crypt(
-        inner: Arc<dyn BlockDeviceSync>,
+        inner: TcbArc<dyn BlockDeviceSync>,
         key: &[u8],
         params: DmCryptParams,
     ) -> Result<Self, DmCryptError> {
@@ -622,7 +622,7 @@ impl EncryptedBlockDevice {
     /// An `aes-xts-plain64` target of `key_len` bytes, keyed by `mint`
     /// once the geometry has been checked.
     fn from_dm_crypt_key(
-        inner: Arc<dyn BlockDeviceSync>,
+        inner: TcbArc<dyn BlockDeviceSync>,
         params: DmCryptParams,
         key_len: usize,
         mint: impl FnOnce(&mut CryptEngine) -> Result<(), DmCryptError>,
@@ -653,7 +653,7 @@ impl EncryptedBlockDevice {
 
     /// A target from a keyed engine (`dm_crypt::crypt_ctr`).
     pub(crate) fn from_engine(
-        inner: Arc<dyn BlockDeviceSync>,
+        inner: TcbArc<dyn BlockDeviceSync>,
         engine: CryptEngine,
         params: DmCryptParams,
         table: CryptTableInfo,
@@ -663,7 +663,7 @@ impl EncryptedBlockDevice {
     }
 
     fn assemble(
-        inner: Arc<dyn BlockDeviceSync>,
+        inner: TcbArc<dyn BlockDeviceSync>,
         (offset_lbas, length): (u64, u64),
         params: DmCryptParams,
         engine: CryptEngine,
@@ -686,7 +686,7 @@ impl EncryptedBlockDevice {
     /// `hex` must be a fault-contained kernel copy, never a raw user pointer.
     /// The decoded temporary is zeroized before leaving the domain scope.
     pub fn from_dm_crypt_hex(
-        inner: Arc<dyn BlockDeviceSync>,
+        inner: TcbArc<dyn BlockDeviceSync>,
         hex: &str,
         params: DmCryptParams,
     ) -> Result<Self, DmCryptError> {
@@ -719,7 +719,7 @@ impl EncryptedBlockDevice {
     /// not fit the header region — a caller must never believe a
     /// volume was formatted when it was not.
     pub fn format(
-        inner: Arc<dyn BlockDeviceSync>,
+        inner: TcbArc<dyn BlockDeviceSync>,
         service: &dyn VolumeKeySlotService,
     ) -> Result<(), BlockIoError> {
         let mut raw = Zeroizing::new([0u8; SLOT_VOLUME_KEY_LEN]);
@@ -1407,7 +1407,7 @@ mod slot_service_tests {
 
     #[test]
     fn slot_format_open_round_trip() {
-        let disk: Arc<dyn BlockDeviceSync> = Arc::new(RamDisk {
+        let disk: TcbArc<dyn BlockDeviceSync> = TcbArc::new(RamDisk {
             data: IrqSafeSpinLock::new(alloc::vec![0u8; 512 * 64]),
         });
         EncryptedBlockDevice::format(disk.clone(), &FixtureSlot).expect("format");
@@ -1424,7 +1424,7 @@ mod slot_service_tests {
 
     #[test]
     fn slot_open_refuses_unformatted() {
-        let disk: Arc<dyn BlockDeviceSync> = Arc::new(RamDisk {
+        let disk: TcbArc<dyn BlockDeviceSync> = TcbArc::new(RamDisk {
             data: IrqSafeSpinLock::new(alloc::vec![0u8; 512 * 64]),
         });
         assert!(EncryptedBlockDevice::open(disk, &FixtureSlot).is_err());

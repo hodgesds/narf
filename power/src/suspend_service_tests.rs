@@ -23,6 +23,7 @@
 extern crate alloc;
 
 use alloc::rc::Rc;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::Cell;
@@ -206,7 +207,7 @@ impl KeyCustodyAnchor for TestAnchor {
 ///
 /// Interior mutability is required, not a style choice:
 /// `ImageStore::write_all` takes `&self` (the production
-/// `BlockStore` writes through an `Arc<dyn BlockDeviceSync>` the
+/// `BlockStore` writes through an `TcbArc<dyn BlockDeviceSync>` the
 /// same way), so a plain `Vec` field cannot be written through the
 /// trait (CI E0596 at the `write_all` body). The bytes sit behind
 /// the same `IrqSafeSpinLock` the `RamBlockDevice` fixture below

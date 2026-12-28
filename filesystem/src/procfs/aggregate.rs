@@ -56,6 +56,7 @@
 extern crate alloc;
 
 use alloc::string::String;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
@@ -1582,7 +1583,7 @@ fn smoke_diskstats_one_line_per_device() -> TestResult {
     __reset_for_test();
     let test = (|| {
         for guarded in [false, true] {
-            let raw: Arc<dyn BlockDeviceSync> = Arc::new(MbrDisk);
+            let raw: TcbArc<dyn BlockDeviceSync> = TcbArc::new(MbrDisk);
             register_block_device("statsdisk", raw.clone());
             let backing = if guarded {
                 narf_block::find_block_device("statsdisk").ok_or("missing disk")?

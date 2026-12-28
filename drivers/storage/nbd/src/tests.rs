@@ -6,6 +6,7 @@
 //! socket that is a pair of byte queues.
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
@@ -589,7 +590,7 @@ fn basics() -> [(u16, u64); 3] {
     ]
 }
 
-fn disk_of(name: &str) -> Result<Arc<dyn BlockDeviceSync>, &'static str> {
+fn disk_of(name: &str) -> Result<TcbArc<dyn BlockDeviceSync>, &'static str> {
     find_block_device(name).ok_or("the disk is not there")
 }
 

@@ -33,6 +33,7 @@
 //! blocked by cgroup policies". Only a fork is ([`ControllerState::can_fork`]).
 
 use alloc::string::String;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
@@ -150,13 +151,13 @@ pub trait ControllerState: Send + Sync + core::fmt::Debug + 'static {
 
 // ── Registry ────────────────────────────────────────────────────────
 
-static CONTROLLERS: IrqSafeSpinLock<TcbVec<Arc<dyn Controller>>> =
+static CONTROLLERS: IrqSafeSpinLock<TcbVec<TcbArc<dyn Controller>>> =
     IrqSafeSpinLock::new(TcbVec::new());
 
 /// Register a controller. Call at boot (e.g. from an initcall) before
 /// userspace mounts cgroupfs. Idempotent on name: a second registration
 /// of the same name is ignored.
-pub fn register_controller(c: Arc<dyn Controller>) {
+pub fn register_controller(c: TcbArc<dyn Controller>) {
     let mut g = CONTROLLERS.lock();
     if g.iter().any(|existing| existing.name() == c.name()) {
         return;
@@ -165,12 +166,12 @@ pub fn register_controller(c: Arc<dyn Controller>) {
 }
 
 /// Snapshot of every registered controller.
-pub(crate) fn registered() -> Vec<Arc<dyn Controller>> {
+pub(crate) fn registered() -> Vec<TcbArc<dyn Controller>> {
     CONTROLLERS.lock().iter().cloned().collect()
 }
 
 /// Look up a registered controller by name.
-pub(crate) fn find(name: &str) -> Option<Arc<dyn Controller>> {
+pub(crate) fn find(name: &str) -> Option<TcbArc<dyn Controller>> {
     CONTROLLERS
         .lock()
         .iter()

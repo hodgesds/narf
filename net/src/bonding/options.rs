@@ -7,7 +7,7 @@
 //! states it may be set in, and what setting it does.
 
 use alloc::string::String;
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::{TcbArc};
 
 use super::main::{
     bond_change_active_slave, bond_enslave, bond_release_one, bond_select_active_slave,
@@ -382,7 +382,7 @@ fn opt_parse(o: &BondOption, input: Input<'_>) -> Option<u64> {
 
 /// `__bond_opt_set`: check the option against the bond's mode and state
 /// (`bond_opt_check_deps`), parse the value and set it. rtnl held.
-pub(super) fn bond_opt_set(bond: &Arc<BondDev>, id: Opt, input: Input<'_>) -> Result<(), i32> {
+pub(super) fn bond_opt_set(bond: &TcbArc<BondDev>, id: Opt, input: Input<'_>) -> Result<(), i32> {
     let o = opt_get(id).ok_or(EINVAL)?;
     let result = check_deps(bond, o).and_then(|()| {
         if o.flags & RAWVAL != 0 {
@@ -423,7 +423,7 @@ fn check_deps(bond: &BondDev, o: &BondOption) -> Result<(), i32> {
 }
 
 /// The `set` operations of the options with a value table.
-fn set_value(bond: &Arc<BondDev>, id: Opt, val: u64) -> Result<(), i32> {
+fn set_value(bond: &TcbArc<BondDev>, id: Opt, val: u64) -> Result<(), i32> {
     // Every table's values fit: the largest maximum is INT_MAX.
     let (byte, word) = (val as u8, val as u32);
     match id {
@@ -513,7 +513,7 @@ fn mode_set(bond: &BondDev, mode: u8) {
 /// `bond_option_miimon_set`: the delays stay the same number of intervals.
 /// "MII monitoring cannot be used with ARP monitoring - disabling ARP
 /// monitoring".
-fn miimon_set(bond: &Arc<BondDev>, miimon: u32) {
+fn miimon_set(bond: &TcbArc<BondDev>, miimon: u32) {
     let (open, arp_off) = {
         let mut s = bond.state.lock();
         s.params.miimon = miimon;
@@ -538,7 +538,7 @@ fn miimon_set(bond: &Arc<BondDev>, miimon: u32) {
 
 /// `bond_option_arp_interval_set`: "ARP monitoring cannot be used with MII
 /// monitoring. Disabling MII monitoring".
-fn arp_interval_set(bond: &Arc<BondDev>, interval: u32) {
+fn arp_interval_set(bond: &TcbArc<BondDev>, interval: u32) {
     let up = slaves_up(bond);
     let open = {
         let mut guard = bond.state.lock();
@@ -597,7 +597,7 @@ fn first_word(text: &str, max: usize) -> &str {
 }
 
 /// The `set` operations of the `BOND_OPTFLAG_RAWVAL` options.
-fn set_raw(bond: &Arc<BondDev>, id: Opt, input: Input<'_>) -> Result<(), i32> {
+fn set_raw(bond: &TcbArc<BondDev>, id: Opt, input: Input<'_>) -> Result<(), i32> {
     match (id, input) {
         (Opt::ArpTargets, input) => arp_ip_target_set(bond, input),
         (Opt::NsTargets, Input::Addr6(addr)) => ns_ip6_target_set(bond, addr),
@@ -624,7 +624,7 @@ fn set_raw(bond: &Arc<BondDev>, id: Opt, input: Input<'_>) -> Result<(), i32> {
 
 /// `bond_option_prio_set`: with a primary slave a priority "will not affect
 /// failover re-selection".
-fn prio_set(bond: &Arc<BondDev>, uid: DevUid, prio: i32) -> Result<(), i32> {
+fn prio_set(bond: &TcbArc<BondDev>, uid: DevUid, prio: i32) -> Result<(), i32> {
     let select = {
         let mut s = bond.state.lock();
         s.slave_mut(uid).ok_or(ENODEV)?.prio = prio;
@@ -729,7 +729,7 @@ fn ad_actor_system_set(bond: &BondDev, input: Input<'_>) -> Result<(), i32> {
 
 /// `bond_option_primary_set`: a name of no slave is kept until such a device
 /// is enslaved; an empty one clears the primary.
-fn primary_set(bond: &Arc<BondDev>, name: &str) {
+fn primary_set(bond: &TcbArc<BondDev>, name: &str) {
     let select = {
         let mut s = bond.state.lock();
         // `strscpy_pad(bond->params.primary, primary, IFNAMSIZ)`.
@@ -750,7 +750,7 @@ fn primary_set(bond: &Arc<BondDev>, name: &str) {
 
 /// `bond_option_active_slave_set`: an empty name lets the bond choose again;
 /// a slave must be up.
-fn active_slave_set(bond: &Arc<BondDev>, text: &str) -> Result<(), i32> {
+fn active_slave_set(bond: &TcbArc<BondDev>, text: &str) -> Result<(), i32> {
     let name = first_word(text, 15);
     if name.is_empty() || text.starts_with('\n') {
         bond_change_active_slave(bond, DevUid::NONE);
@@ -798,7 +798,7 @@ fn queue_id_set(bond: &BondDev, text: &str) -> Option<()> {
 }
 
 /// `bond_option_slaves_set`: `+<name>` enslaves, `-<name>` releases.
-fn slaves_set(bond: &Arc<BondDev>, text: &str) -> Result<(), i32> {
+fn slaves_set(bond: &TcbArc<BondDev>, text: &str) -> Result<(), i32> {
     let command = first_word(text, 16);
     let (add, name) = match command.strip_prefix('+') {
         Some(name) => (true, name),

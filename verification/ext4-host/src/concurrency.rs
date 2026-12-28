@@ -19,6 +19,7 @@
 //! awaited peer never arrives, passes after the timeout instead of hanging.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+use narf_lib::tcb_arena::{TcbArc};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::ThreadId;
 use std::time::Duration;
@@ -156,7 +157,7 @@ fn mount_count(image: &std::path::Path) -> u32 {
 fn mount(
     dev: &Arc<RacingDev>,
 ) -> Result<Arc<narf_drivers_fs_ext2::volume::Ext2Volume<narf_block::SyncBlock>>, String> {
-    let dev: Arc<dyn BlockDeviceSync> = dev.clone();
+    let dev: TcbArc<dyn BlockDeviceSync> = dev.clone();
     crate::host::block_on(narf_drivers_fs_ext2::registry::mount_async(dev, false))
         .map_err(|e| format!("mount: {e:?}"))
 }

@@ -7,6 +7,7 @@
 //! records every request it is given and completes queued ones when told.
 
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::vec::Vec;
 use core::future::Future;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -320,7 +321,7 @@ struct Rig {
 }
 
 impl Rig {
-    fn guard(&self) -> &Arc<dyn BlockDeviceSync> {
+    fn guard(&self) -> &TcbArc<dyn BlockDeviceSync> {
         &self.entry.dev
     }
     /// The guard's queued path.
@@ -359,7 +360,7 @@ fn with_scheduled_disk(
     crate::registry::__reset_for_test();
     __set_policy_for_test(Some(DiskPolicy::All));
     let q = FakeQueue::new(depth);
-    crate::registry::register_block_device(name, Arc::new(FakeDisk { q: q.clone(), topo }));
+    crate::registry::register_block_device(name, TcbArc::new(FakeDisk { q: q.clone(), topo }));
     let result = (|| {
         let entry = crate::registry::block_devices()
             .into_iter()

@@ -7,8 +7,8 @@
 //! partial volume with it, and `dmsetup wipe_table` a device's whole table.
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use super::zero::any_discard;
@@ -21,7 +21,7 @@ use crate::registry::BlockIoError;
 
 struct Failing {
     /// The device whose limits it takes, and the start sector there.
-    backing: Option<(Arc<TableDevice>, u64)>,
+    backing: Option<(TcbArc<TableDevice>, u64)>,
     len: u64,
 }
 

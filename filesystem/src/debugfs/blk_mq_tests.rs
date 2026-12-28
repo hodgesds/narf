@@ -7,6 +7,7 @@
 //! the debugfs `DirOps` / `FileOps` surface.
 
 use alloc::string::String;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
 use alloc::vec;
 
@@ -169,7 +170,7 @@ fn smoke_blk_mq_debugfs_disk_tree() -> TestResult {
     narf_block::registry::register_partition_device(
         "dbgmq0p1",
         "dbgmq0",
-        Arc::new(narf_block::partition::PartitionBlockDevice::new(
+        TcbArc::new(narf_block::partition::PartitionBlockDevice::new(
             Arc::new(MqDisk(Arc::new(Queues(2)))),
             2048,
             4096,

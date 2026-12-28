@@ -864,6 +864,98 @@ impl<T> TcbArc<T> {
         }
     }
 }
+impl<T> TcbArc<T> {
+    /// `Arc::new_cyclic`: build a payload that holds a weak
+    /// reference to itself (packet sockets, device objects).
+    pub fn new_cyclic<F>(data_fn: F) -> Self
+    where
+        F: FnOnce(&TcbWeak<T>) -> T,
+    {
+        let layout = Layout::new::<TcbArcInner<T>>();
+        let (raw, arena) = alloc(layout);
+        let ptr = NonNull::new(raw.cast::<TcbArcInner<T>>()).expect("TcbArc allocation failure");
+        // SAFETY: fresh allocation; counts/flag/layout first,
+        // payload written once `data_fn` returns. Weak count
+        // covers the implicit weak plus the cyclic weak handed
+        // to `data_fn` (dropped below, after any clones it
+        // stored have taken their own counts).
+        unsafe {
+            core::ptr::addr_of_mut!((*ptr.as_ptr()).strong).write(AtomicUsize::new(1));
+            core::ptr::addr_of_mut!((*ptr.as_ptr()).weak).write(AtomicUsize::new(2));
+            core::ptr::addr_of_mut!((*ptr.as_ptr()).arena).write(arena);
+            core::ptr::addr_of_mut!((*ptr.as_ptr()).size).write(layout.size());
+            core::ptr::addr_of_mut!((*ptr.as_ptr()).align).write(layout.align());
+        }
+        let weak = TcbWeak {
+            ptr,
+            _marker: PhantomData,
+        };
+        let data = data_fn(&weak);
+        // SAFETY: payload slot is uninitialised and exclusively
+        // ours; no strong ref exists yet to observe it.
+        unsafe { core::ptr::addr_of_mut!((*ptr.as_ptr()).data).write(data) };
+        drop(weak);
+        Self {
+            ptr,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Inner block pointer for a payload pointer from
+    /// [`Self::as_ptr`].
+    ///
+    /// # Safety
+    /// `data` came from a live `TcbArc<T>` allocation.
+    unsafe fn inner_from_data(data: *const T) -> NonNull<TcbArcInner<T>> {
+        let offset = core::mem::offset_of!(TcbArcInner<T>, data);
+        // SAFETY: caller contract; data sits `offset` bytes
+        // into its inner block.
+        unsafe {
+            NonNull::new_unchecked(data.cast::<u8>().sub(offset).cast::<TcbArcInner<T>>().cast_mut())
+        }
+    }
+
+    /// `Arc::increment_strong_count`: take a strong reference
+    /// through a raw payload pointer (workqueue-held refs).
+    ///
+    /// # Safety
+    /// `data` came from [`Self::as_ptr`] of a live `TcbArc`
+    /// and the caller will eventually pair this with
+    /// [`Self::decrement_strong_count`] or [`Self::from_raw`].
+    pub unsafe fn increment_strong_count(data: *const T) {
+        // SAFETY: caller contract.
+        let inner = unsafe { Self::inner_from_data(data).as_ref() };
+        let old = inner.strong.fetch_add(1, Ordering::Relaxed);
+        assert!(old < usize::MAX / 2, "TcbArc refcount overflow");
+    }
+
+    /// `Arc::decrement_strong_count`: release a strong
+    /// reference taken through a raw payload pointer, dropping
+    /// the payload if it was the last.
+    ///
+    /// # Safety
+    /// A strong reference counted for `data` is being given
+    /// up and will not be used again.
+    pub unsafe fn decrement_strong_count(data: *const T) {
+        // SAFETY: caller contract; reconstructing the strong
+        // ref and dropping it is exactly the release.
+        drop(unsafe { Self::from_raw(data) });
+    }
+
+    /// `Arc::from_raw`: take ownership of a strong reference
+    /// through its payload pointer.
+    ///
+    /// # Safety
+    /// `data` came from [`Self::as_ptr`] / `into_raw` shape
+    /// and one strong reference is transferred to the result.
+    pub unsafe fn from_raw(data: *const T) -> Self {
+        Self {
+            // SAFETY: caller contract.
+            ptr: unsafe { Self::inner_from_data(data) },
+            _marker: PhantomData,
+        }
+    }
+}
 impl<T: ?Sized> TcbArc<T> {
     pub fn downgrade(this: &Self) -> TcbWeak<T> {
         // SAFETY: live inner while a strong ref exists.
@@ -1040,6 +1132,12 @@ impl<T: ?Sized> TcbWeak<T> {
         // SAFETY: this weak ref keeps the inner block allocated;
         // only the atomic strong count is read.
         unsafe { self.ptr.as_ref() }.strong.load(Ordering::Acquire)
+    }
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        core::ptr::eq(
+            self.ptr.as_ptr() as *const (),
+            other.ptr.as_ptr() as *const (),
+        )
     }
 }
 impl<T> Default for TcbWeak<T> {

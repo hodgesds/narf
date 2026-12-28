@@ -75,6 +75,7 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -281,7 +282,7 @@ pub type PassiveTargetFn =
 #[derive(Clone, Debug)]
 pub enum PassiveParent {
     /// `DEVFREQ_PARENT_DEV`.
-    Devfreq(Arc<Devfreq>),
+    Devfreq(TcbArc<Devfreq>),
     /// `CPUFREQ_PARENT_DEV`: the CPU frequency ([`CpufreqSource`]).
     Cpufreq,
 }
@@ -328,7 +329,7 @@ pub trait Governor: Send + Sync {
     /// the frequency the governor wants.
     fn get_target_freq<'a>(&'a self, g: &'a DevfreqGuard<'a>, hint: u64) -> DevfreqFuture<'a, u64>;
     /// `event_handler`, without the device lock (the handler takes it).
-    fn event_handler<'a>(&'a self, df: &'a Arc<Devfreq>, event: GovEvent) -> DevfreqFuture<'a, ()>;
+    fn event_handler<'a>(&'a self, df: &'a TcbArc<Devfreq>, event: GovEvent) -> DevfreqFuture<'a, ()>;
 }
 
 /// `struct devfreq_stats`.
@@ -362,7 +363,7 @@ struct CpuData {
 /// The fields of `struct devfreq` behind the state spinlock. Those that
 /// steer a frequency decision change only with the device mutex held too.
 struct DevfreqState {
-    governor: Option<Arc<dyn Governor>>,
+    governor: Option<TcbArc<dyn Governor>>,
     previous_freq: u64,
     scaling_min_freq: u64,
     scaling_max_freq: u64,
@@ -437,7 +438,7 @@ struct Regs {
 pub struct Devfreq {
     /// `dev_name(devfreq->dev.parent)`, also the device's own name.
     name: TcbString,
-    this: Weak<Devfreq>,
+    this: TcbWeak<Devfreq>,
     dev: Arc<dyn DevfreqDevice>,
     opp_table: Arc<OppTable>,
     /// `freq_table[max_state]`, fixed at registration.
@@ -515,14 +516,14 @@ fn name_eq(a: &str, b: &str) -> bool {
     a[..a.len().min(DEVFREQ_NAME_LEN)] == b[..b.len().min(DEVFREQ_NAME_LEN)]
 }
 
-fn same_governor(a: &Arc<dyn Governor>, b: &Arc<dyn Governor>) -> bool {
+fn same_governor(a: &TcbArc<dyn Governor>, b: &TcbArc<dyn Governor>) -> bool {
     Arc::as_ptr(a) as *const () == Arc::as_ptr(b) as *const ()
 }
 
 /// `devfreq_list`, oldest first (Linux prepends; its walks are mirrored).
-static DEVICES: IrqSafeSpinLock<TcbVec<Arc<Devfreq>>> = IrqSafeSpinLock::new(TcbVec::new());
+static DEVICES: IrqSafeSpinLock<TcbVec<TcbArc<Devfreq>>> = IrqSafeSpinLock::new(TcbVec::new());
 /// `devfreq_governor_list`, newest first (`list_add`).
-static GOVERNORS: IrqSafeSpinLock<TcbVec<Arc<dyn Governor>>> = IrqSafeSpinLock::new(TcbVec::new());
+static GOVERNORS: IrqSafeSpinLock<TcbVec<TcbArc<dyn Governor>>> = IrqSafeSpinLock::new(TcbVec::new());
 /// `devfreq_list_lock`'s serialising role (see the module docs).
 static LIST_LOCK: Mutex<()> = Mutex::new(());
 static INIT: narf_lib::sync::Once = narf_lib::sync::Once::new();
@@ -567,7 +568,7 @@ fn devfreq_wq() -> &'static Workqueue {
 }
 
 /// `find_devfreq_governor`.
-fn find_governor(name: &str) -> Option<Arc<dyn Governor>> {
+fn find_governor(name: &str) -> Option<TcbArc<dyn Governor>> {
     GOVERNORS
         .lock()
         .iter()
@@ -576,17 +577,17 @@ fn find_governor(name: &str) -> Option<Arc<dyn Governor>> {
 }
 
 /// The registered governors, newest first.
-pub fn governors() -> Vec<Arc<dyn Governor>> {
+pub fn governors() -> Vec<TcbArc<dyn Governor>> {
     GOVERNORS.lock().iter().cloned().collect()
 }
 
 /// The registered devices, oldest first.
-pub fn devices() -> Vec<Arc<Devfreq>> {
+pub fn devices() -> Vec<TcbArc<Devfreq>> {
     DEVICES.lock().iter().cloned().collect()
 }
 
 /// The device named `name`.
-pub fn find_device(name: &str) -> Option<Arc<Devfreq>> {
+pub fn find_device(name: &str) -> Option<TcbArc<Devfreq>> {
     DEVICES
         .lock()
         .iter()
@@ -596,7 +597,7 @@ pub fn find_device(name: &str) -> Option<Arc<Devfreq>> {
 
 /// `devfreq_add_governor`: `-EINVAL` when the name is taken. Devices
 /// already running a governor of that name restart on the new one.
-pub async fn devfreq_add_governor(governor: Arc<dyn Governor>) -> Result<(), FsError> {
+pub async fn devfreq_add_governor(governor: TcbArc<dyn Governor>) -> Result<(), FsError> {
     init();
     let _l = LIST_LOCK.lock().await;
     {
@@ -666,7 +667,7 @@ pub fn devfreq_recommended_opp(
 struct DevfreqWork {
     /// First field: the work function's `WorkRef` is this struct.
     dw: DelayedWork,
-    df: Weak<Devfreq>,
+    df: TcbWeak<Devfreq>,
 }
 
 impl DevfreqWork {
@@ -674,7 +675,7 @@ impl DevfreqWork {
     fn leak(
         f: fn(WorkRef) -> WorkFuture,
         deferrable: bool,
-        df: Weak<Devfreq>,
+        df: TcbWeak<Devfreq>,
         domain: narf_lib::id::DomainId,
     ) -> usize {
         let w: &'static DevfreqWork = Box::leak(Box::new(DevfreqWork {
@@ -885,7 +886,7 @@ impl Devfreq {
     }
 
     /// The current governor.
-    pub fn governor(&self) -> Option<Arc<dyn Governor>> {
+    pub fn governor(&self) -> Option<TcbArc<dyn Governor>> {
         self.state.lock().governor.clone()
     }
 
@@ -1294,7 +1295,7 @@ impl Devfreq {
     }
 
     /// `devfreq->governor = new`, once any update in flight is done.
-    async fn swap_governor(&self, new: Option<Arc<dyn Governor>>) {
+    async fn swap_governor(&self, new: Option<TcbArc<dyn Governor>>) {
         let _g = self.lock().await;
         self.state.lock().governor = new;
     }
@@ -1509,7 +1510,7 @@ impl<'a> DevfreqGuard<'a> {
 pub async fn devfreq_add_device(
     dev: Arc<dyn DevfreqDevice>,
     cfg: DevfreqConfig,
-) -> Result<Arc<Devfreq>, FsError> {
+) -> Result<TcbArc<Devfreq>, FsError> {
     init();
     let _l = LIST_LOCK.lock().await;
     if cfg.name.is_empty() || find_device(&cfg.name).is_some() {
@@ -1666,7 +1667,7 @@ pub async fn devfreq_add_device(
 /// (marked under the device lock, with the governor gone and the
 /// deferred work and monitor cancelled), then sysfs, the list, QoS, the
 /// OPP notifier and `profile->exit`.
-async fn release(df: &Arc<Devfreq>) {
+async fn release(df: &TcbArc<Devfreq>) {
     {
         let g = df.lock().await;
         {
@@ -1699,7 +1700,7 @@ async fn release(df: &Arc<Devfreq>) {
 
 /// `devfreq_remove_device`: the cooling device, the governor's STOP, then
 /// the device itself. `-EINVAL` when already removed. May sleep.
-pub async fn devfreq_remove_device(df: &Arc<Devfreq>) -> Result<(), FsError> {
+pub async fn devfreq_remove_device(df: &TcbArc<Devfreq>) -> Result<(), FsError> {
     {
         let _l = LIST_LOCK.lock().await;
         if df.is_removed() {
@@ -1796,7 +1797,7 @@ pub trait CpufreqSource: Send + Sync {
 static CPUFREQ: IrqSafeSpinLock<Option<Arc<dyn CpufreqSource>>> = IrqSafeSpinLock::new(None);
 /// The passive devices following the CPU (`CPUFREQ_TRANSITION_NOTIFIER`
 /// registrations).
-static CPUFREQ_FOLLOWERS: IrqSafeSpinLock<TcbVec<Weak<Devfreq>>> =
+static CPUFREQ_FOLLOWERS: IrqSafeSpinLock<TcbVec<TcbWeak<Devfreq>>> =
     IrqSafeSpinLock::new(TcbVec::new());
 
 /// Install (or remove) the cpufreq backend passive devices follow.
@@ -1812,7 +1813,7 @@ fn cpufreq_source() -> Option<Arc<dyn CpufreqSource>> {
 /// `first_cpu` now runs at `new_khz` (`cpufreq_passive_notifier_call`).
 /// Takes each follower's lock and may sleep, as the SRCU chain may.
 pub async fn cpufreq_postchange(first_cpu: u32, new_khz: u32) {
-    let followers: Vec<Arc<Devfreq>> = {
+    let followers: Vec<TcbArc<Devfreq>> = {
         let mut g = CPUFREQ_FOLLOWERS.lock();
         g.retain(|w| w.strong_count() > 0);
         g.iter().filter_map(Weak::upgrade).collect()

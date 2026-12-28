@@ -1569,7 +1569,7 @@ struct BlkHandle {
     owner: u64,
     id: u64,
     name: narf_lib::tcb_arena::TcbString,
-    dev: Arc<dyn BlockDeviceSync>,
+    dev: TcbArc<dyn BlockDeviceSync>,
     writable: bool,
 }
 
@@ -1616,7 +1616,7 @@ pub fn blk_open(owner: u64, name: &[u8], writable: bool) -> Result<u64, i32> {
     Ok(id)
 }
 
-fn blk_lookup(owner: u64, id: u64) -> Result<(Arc<dyn BlockDeviceSync>, bool), i32> {
+fn blk_lookup(owner: u64, id: u64) -> Result<(TcbArc<dyn BlockDeviceSync>, bool), i32> {
     BLK_HANDLES
         .lock()
         .iter()

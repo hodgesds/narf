@@ -22,6 +22,7 @@
 extern crate alloc;
 
 use alloc::format;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -92,7 +93,7 @@ pub(super) fn rel_link(from_dir: &str, to: &str) -> String {
 }
 
 /// `device_register(&devfreq->dev)` for the class device.
-pub(super) fn add(df: &Arc<Devfreq>, parent: Option<&Arc<Kobject>>) -> Node {
+pub(super) fn add(df: &TcbArc<Devfreq>, parent: Option<&Arc<Kobject>>) -> Node {
     let class = class_register("devfreq");
     let holder = match parent {
         Some(p) => get_or_create_child(p, "devfreq"),
@@ -133,8 +134,8 @@ pub(super) fn remove(node: Node) {
 }
 
 fn with<T>(
-    w: &Weak<Devfreq>,
-    f: impl FnOnce(&Arc<Devfreq>) -> Result<T, FsError>,
+    w: &TcbWeak<Devfreq>,
+    f: impl FnOnce(&TcbArc<Devfreq>) -> Result<T, FsError>,
 ) -> Result<T, FsError> {
     let df = w.upgrade().ok_or(FsError::NoDevice)?;
     f(&df)
@@ -151,7 +152,7 @@ where
 }
 
 /// `devfreq_attrs`.
-fn add_attrs(df: &Arc<Devfreq>, k: &Kobject) {
+fn add_attrs(df: &TcbArc<Devfreq>, k: &Kobject) {
     let w = Arc::downgrade(df);
     // `name_show`.
     let name = format!("{}\n", df.name());
@@ -250,7 +251,7 @@ fn add_attrs(df: &Arc<Devfreq>, k: &Kobject) {
 }
 
 /// `sysfs_update_group(&devfreq->dev.kobj, &gov_attr_group)`.
-pub(super) fn update_gov_attrs(df: &Arc<Devfreq>) {
+pub(super) fn update_gov_attrs(df: &TcbArc<Devfreq>) {
     let Some(k) = df.kobject() else {
         return;
     };
@@ -321,7 +322,7 @@ pub(super) fn update_gov_attrs(df: &Arc<Devfreq>) {
 }
 
 /// `userspace_init`'s `sysfs_create_group`: `userspace/set_freq`.
-pub(super) fn add_userspace(df: &Arc<Devfreq>) {
+pub(super) fn add_userspace(df: &TcbArc<Devfreq>) {
     let Some(k) = df.kobject() else {
         return;
     };
@@ -348,7 +349,7 @@ pub(super) fn add_userspace(df: &Arc<Devfreq>) {
 }
 
 /// `userspace_exit`'s `sysfs_remove_group`.
-pub(super) fn remove_userspace(df: &Arc<Devfreq>) {
+pub(super) fn remove_userspace(df: &TcbArc<Devfreq>) {
     if let Some(k) = df.kobject() {
         k.remove_child(super::DEVFREQ_GOV_USERSPACE);
     }

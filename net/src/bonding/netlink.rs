@@ -7,7 +7,7 @@
 //! option table, and `bond_fill_info`.
 
 use alloc::collections::BTreeMap;
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::vec::Vec;
 
 use super::main::bond_sync_rx_mode;
@@ -170,7 +170,7 @@ pub(super) fn bond_changelink(name: &str, data: Option<&[u8]>) -> Result<(), i32
     changelink(&bond, &parse_policy(raw)?)
 }
 
-fn changelink(bond: &Arc<BondDev>, tb: &Tb<'_>) -> Result<(), i32> {
+fn changelink(bond: &TcbArc<BondDev>, tb: &Tb<'_>) -> Result<(), i32> {
     let u8_of = |kind: u16| tb.get(&kind).map(|v| number(&v[..1]));
     let u16_of = |kind: u16| tb.get(&kind).map(|v| number(&v[..2]));
     let u32_of = |kind: u16| tb.get(&kind).map(|v| number(&v[..4]));

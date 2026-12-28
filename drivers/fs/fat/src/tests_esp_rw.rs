@@ -13,6 +13,7 @@
 //! disk, and nothing on a second disk with its own ESP, may change.
 
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -151,7 +152,7 @@ fn gpt_disk(esp_partuuid: &str, data_partuuid: &str) -> Vec<u8> {
 /// Register `disk` as `name` and its scanned GPT partitions (`{name}p1`,
 /// `{name}p2`), as a storage driver does.
 fn register(name: &'static str, disk: &Arc<RamDisk>) -> Result<(), &'static str> {
-    let dev = disk.clone() as Arc<dyn BlockDeviceSync>;
+    let dev = disk.clone() as TcbArc<dyn BlockDeviceSync>;
     narf_block::register_block_device(name, dev.clone());
     let report = narf_block::partition::scan_and_register_partitions(dev, name)
         .map_err(|_| "GPT scan of the fixture disk failed")?;
@@ -200,12 +201,12 @@ fn stage(root: &Arc<dyn DirOps>, payload: &[u8]) -> Result<(), &'static str> {
 /// Read `IMAGE_NAME` back from the ESP's bytes on `disk` through a FAT
 /// volume of its own, below the policy guard and the VFS.
 fn read_back(disk: &Arc<RamDisk>) -> Result<Vec<u8>, &'static str> {
-    let raw = disk.clone() as Arc<dyn BlockDeviceSync>;
+    let raw = disk.clone() as TcbArc<dyn BlockDeviceSync>;
     let window = Arc::new(narf_block::partition::PartitionBlockDevice::new(
         raw,
         ESP_START,
         ESP_SECTORS,
-    )) as Arc<dyn BlockDeviceSync>;
+    )) as TcbArc<dyn BlockDeviceSync>;
     let volume = wait(crate::volume::FatVolume::mount(
         narf_block::SyncBlock::new(window),
         narf_lib::id::DomainId::DRIVER_0,

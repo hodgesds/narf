@@ -6,6 +6,7 @@
 //! frontend -> AF_PACKET. Expected radiotap/MPDU bytes are independent literal
 //! observations; no production encoder supplies expected metadata/receipts.
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 use crate::brcmfmac::runtime_tests::station_model::monitor_model::Profile;
 use narf_capabilities::{Cap, Invoke};
 use narf_net::raw_sock::{PacketSock, ETH_P_ALL, SOCK_RAW};
@@ -58,7 +59,7 @@ struct Bound {
     device: Arc<ModelDevice>,
     bus: Handle,
     admin: narf_net::AdminHandle,
-    socket: Arc<PacketSock>,
+    socket: TcbArc<PacketSock>,
     database: Arc<narf_wireless::reg::db::Database>,
     name: String,
 }

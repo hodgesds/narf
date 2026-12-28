@@ -23,6 +23,7 @@
 //! `SG_IO`, come through [`crate::scsi_unit`].
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -1397,7 +1398,7 @@ impl Published {
     fn register(&self) {
         let handle = ScsiBlock::new(Arc::clone(&self.disk));
         self.medium.store(handle.medium, Ordering::Release);
-        let surface: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(handle);
+        let surface: TcbArc<dyn narf_block::BlockDeviceSync> = Arc::new(handle);
         narf_block::register_block_device_with_identity(
             self.name,
             Arc::clone(&surface),

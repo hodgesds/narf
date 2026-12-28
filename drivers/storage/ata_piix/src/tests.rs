@@ -8,6 +8,7 @@
 //! that can misbehave (QEMU's never do), and live I/O on QEMU's PIIX.
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -1457,7 +1458,7 @@ kernel_test_in!("drivers/storage/ata_piix", smoke_ata_piix_model_shutdown);
 
 /// What this driver published, of QEMU's emulated drives only.
 #[cfg(target_arch = "x86_64")]
-fn live(name: &str, model: &str) -> Option<Arc<dyn BlockDeviceSync>> {
+fn live(name: &str, model: &str) -> Option<TcbArc<dyn BlockDeviceSync>> {
     crate::is_probed().then_some(())?;
     narf_block::block_devices()
         .into_iter()

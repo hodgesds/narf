@@ -19,8 +19,8 @@
 //! Linux `drivers/md/dm-crypt.c`.
 
 use alloc::format;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_crypto::api::{self, Dir};
@@ -477,7 +477,7 @@ pub(crate) struct UnlockedLuks1 {
 }
 
 pub(crate) fn unlock(
-    inner: Arc<dyn BlockDeviceSync>,
+    inner: TcbArc<dyn BlockDeviceSync>,
     passphrase: &[u8],
     policy: Luks1UnlockPolicy,
 ) -> Result<UnlockedLuks1, Luks1Error> {
@@ -951,8 +951,8 @@ pub(crate) mod tests {
     /// passphrase, then GRUB's keyfile). Slot 0 opens with [`PASSPHRASE`]
     /// with `slot0_iterations`. Slot 1 is enabled with `slot1_iterations`
     /// but no passphrase opens it.
-    fn two_slot_volume(slot0_iterations: u32, slot1_iterations: u32) -> Arc<dyn BlockDeviceSync> {
-        Arc::new(Image(
+    fn two_slot_volume(slot0_iterations: u32, slot1_iterations: u32) -> TcbArc<dyn BlockDeviceSync> {
+        TcbArc::new(Image(
             two_slot_image(slot0_iterations, slot1_iterations),
             SECTOR_BYTES,
         ))
@@ -1032,14 +1032,14 @@ pub(crate) mod tests {
     fn smoke_luks1_opens_on_large_blocks() -> TestResult {
         let image = two_slot_image(SLOT0_ITERATIONS, SLOT0_ITERATIONS);
         for block in [4096, 8192] {
-            let volume = Arc::new(Image(image.clone(), block));
+            let volume = TcbArc::new(Image(image.clone(), block));
             match unlock(volume, PASSPHRASE, Luks1UnlockPolicy::default()) {
                 Ok(open) if open.block_sectors as usize * SECTOR_BYTES == block => {}
                 _ => return TestResult::Fail("a volume on large blocks did not open"),
             }
         }
         // The payload starts at 8 KiB, inside this disk's first block.
-        let volume = Arc::new(Image(image, 16384));
+        let volume = TcbArc::new(Image(image, 16384));
         match unlock(volume, PASSPHRASE, Luks1UnlockPolicy::default()) {
             Err(Luks1Error::UnsupportedLogicalBlockSize) => TestResult::Pass,
             _ => TestResult::Fail("a payload inside a block was accepted"),

@@ -24,6 +24,7 @@
 //! printed for the names already there.
 
 use std::collections::BTreeMap;
+use narf_lib::tcb_arena::{TcbArc};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -267,7 +268,7 @@ pub(crate) fn run(o: &Opts, seed: u64) -> Result<String, String> {
     let readdir_names = names_into(&hash_seed, version, leaves[other].start, end(other), "r")?;
 
     let image = Arc::new(ImageDev::open(&fx.image, 512));
-    let fs = crate::narf::mount(image as Arc<dyn BlockDeviceSync>)?;
+    let fs = crate::narf::mount(image as TcbArc<dyn BlockDeviceSync>)?;
     let result = (|| -> Result<String, String> {
         let lib = run_io("open /usr/lib", crate::narf::dir_at(&fs.root(), "/usr/lib"))?;
         // Unraced first: the name is there.

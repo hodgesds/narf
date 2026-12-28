@@ -33,6 +33,7 @@
 //! the files read back with `debugfs`.
 
 use std::sync::{Arc, Condvar, Mutex};
+use narf_lib::tcb_arena::{TcbArc};
 use std::time::Duration;
 
 use narf_block::{BlockCaps, BlockDeviceSync, BlockIoError};
@@ -193,7 +194,7 @@ impl Mounted {
         let image = Arc::new(ImageDev::open(image, 512));
         image.set_recording(true);
         let dev = Arc::new(GateDev::new(image));
-        let fs = crate::narf::mount(dev.clone() as Arc<dyn BlockDeviceSync>)?;
+        let fs = crate::narf::mount(dev.clone() as TcbArc<dyn BlockDeviceSync>)?;
         let dir = run_io("mkdir /stall", fs.root().mkdir("stall"))?;
         Ok(Self { dev, fs, dir })
     }

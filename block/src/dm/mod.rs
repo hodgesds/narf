@@ -30,8 +30,9 @@
 //! the request's result.
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use alloc::string::{String, ToString};
-use alloc::sync::{Arc, Weak};
+use alloc::sync::{Arc};
 use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
@@ -81,7 +82,7 @@ pub enum Discards {
 #[derive(Clone, Debug)]
 pub struct Span<'a> {
     /// The device.
-    pub device: &'a Arc<TableDevice>,
+    pub device: &'a TcbArc<TableDevice>,
     /// First sector of the range.
     pub start: u64,
     /// Length in sectors.
@@ -145,7 +146,7 @@ pub trait EventSink: Send + Sync {
 
 /// Where a table's targets report events (`dm_table_event`). Events of a
 /// table that is not bound go nowhere.
-pub struct TableEvent(IrqSafeSpinLock<Option<Weak<dyn EventSink>>>);
+pub struct TableEvent(IrqSafeSpinLock<Option<TcbWeak<dyn EventSink>>>);
 
 impl core::fmt::Debug for TableEvent {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -160,8 +161,8 @@ impl Default for TableEvent {
 }
 
 impl TableEvent {
-    fn sink(&self) -> Option<Arc<dyn EventSink>> {
-        self.0.lock().as_ref().and_then(Weak::upgrade)
+    fn sink(&self) -> Option<TcbArc<dyn EventSink>> {
+        self.0.lock().as_ref().and_then(TcbWeak::upgrade)
     }
 
     /// Report an event.
@@ -187,7 +188,7 @@ pub struct TargetContext<'a> {
     pub read_only: bool,
     /// Where the target reports events.
     pub event: Arc<TableEvent>,
-    devices: &'a mut Vec<Arc<TableDevice>>,
+    devices: &'a mut Vec<TcbArc<TableDevice>>,
     lookup: DeviceLookup<'a>,
 }
 
@@ -202,11 +203,11 @@ impl core::fmt::Debug for TargetContext<'_> {
 
 /// Opens the device a table names, with the table's mode; the error is a
 /// positive errno.
-pub type DeviceLookup<'a> = &'a dyn Fn(&str) -> Result<Arc<TableDevice>, i32>;
+pub type DeviceLookup<'a> = &'a dyn Fn(&str) -> Result<TcbArc<TableDevice>, i32>;
 
 impl TargetContext<'_> {
     /// `dm_get_device`: the table's handle on the device `path` names.
-    pub fn get_device(&mut self, path: &str) -> Result<Arc<TableDevice>, i32> {
+    pub fn get_device(&mut self, path: &str) -> Result<TcbArc<TableDevice>, i32> {
         let device = (self.lookup)(path)?;
         if let Some(known) = self.devices.iter().find(|d| d.devt == device.devt) {
             return Ok(known.clone());
@@ -217,7 +218,7 @@ impl TargetContext<'_> {
     }
 
     /// [`Self::get_device`] with the message most targets give.
-    fn device(&mut self, path: &str) -> Result<Arc<TableDevice>, CtrError> {
+    fn device(&mut self, path: &str) -> Result<TcbArc<TableDevice>, CtrError> {
         self.get_device(path)
             .map_err(|errno| CtrError::new(DEVICE_LOOKUP, errno))
     }
@@ -361,7 +362,7 @@ pub struct TableBuilder<'a> {
     lookup: DeviceLookup<'a>,
     read_only: bool,
     slots: Vec<Slot>,
-    devices: Vec<Arc<TableDevice>>,
+    devices: Vec<TcbArc<TableDevice>>,
     event: Arc<TableEvent>,
 }
 
@@ -469,7 +470,7 @@ impl<'a> TableBuilder<'a> {
 pub struct Table {
     /// The targets, in sector order.
     slots: Vec<Slot>,
-    devices: Vec<Arc<TableDevice>>,
+    devices: Vec<TcbArc<TableDevice>>,
     read_only: bool,
     event: Arc<TableEvent>,
 }
@@ -501,7 +502,7 @@ pub struct TargetStatus {
 impl Table {
     /// A table of one `crypt` target: the already opened `crypt`, which
     /// maps `device`.
-    pub fn from_crypt(crypt: EncryptedBlockDevice, device: Arc<TableDevice>) -> Self {
+    pub fn from_crypt(crypt: EncryptedBlockDevice, device: TcbArc<TableDevice>) -> Self {
         let target = crypt::CryptTarget::new(crypt, device.clone());
         Self {
             slots: alloc::vec![Slot {
@@ -532,7 +533,7 @@ impl Table {
     }
 
     /// The devices the table uses, each once, the last opened first.
-    pub fn devices(&self) -> &[Arc<TableDevice>] {
+    pub fn devices(&self) -> &[TcbArc<TableDevice>] {
         &self.devices
     }
 
@@ -570,7 +571,7 @@ impl Table {
     }
 
     /// Deliver the targets' events to `sink` from now on, or to nobody.
-    pub fn set_event_sink(&self, sink: Option<Weak<dyn EventSink>>) {
+    pub fn set_event_sink(&self, sink: Option<TcbWeak<dyn EventSink>>) {
         *self.event.0.lock() = sink;
     }
 
@@ -675,11 +676,11 @@ impl Table {
     }
 
     /// The devices a flush reaches, each once.
-    fn flushed(&self) -> Vec<&Arc<TableDevice>> {
-        let mut out: Vec<&Arc<TableDevice>> = Vec::new();
+    fn flushed(&self) -> Vec<&TcbArc<TableDevice>> {
+        let mut out: Vec<&TcbArc<TableDevice>> = Vec::new();
         for slot in self.slots.iter().filter(|s| s.target.flushes()) {
             for span in slot.target.spans() {
-                if !out.iter().any(|d| Arc::ptr_eq(d, span.device)) {
+                if !out.iter().any(|d| TcbArc::ptr_eq(d, span.device)) {
                     out.push(span.device);
                 }
             }

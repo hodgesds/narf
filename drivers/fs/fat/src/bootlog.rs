@@ -38,6 +38,7 @@
 extern crate alloc;
 
 use alloc::format;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -440,7 +441,7 @@ fn persist_hook(why: narf_console::PersistFlush<'_>) {
 async fn probe(
     name: &'static str,
     disk: narf_block::disk_policy::DiskId,
-    dev: Arc<dyn narf_block::BlockDeviceSync>,
+    dev: TcbArc<dyn narf_block::BlockDeviceSync>,
     token: &str,
     header: &[u8],
 ) -> Result<Option<Session>, Error> {

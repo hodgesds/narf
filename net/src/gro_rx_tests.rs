@@ -19,6 +19,7 @@
 extern crate alloc;
 
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -104,7 +105,7 @@ fn burst() {
     crate::tcp_stack::gro_flush();
 }
 
-fn tap(ifindex: i32) -> Arc<PacketSock> {
+fn tap(ifindex: i32) -> TcbArc<PacketSock> {
     let s = PacketSock::create(0, SOCK_RAW, ETH_P_ALL.to_be(), 1 << 20);
     let _ = s.bind(None, ifindex, ETH_P_ALL.to_be());
     s

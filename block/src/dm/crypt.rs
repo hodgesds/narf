@@ -8,8 +8,8 @@
 //! a table.
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use super::{Discards, Limits, Span, StatusType, TableDevice, Target, TargetContext, SECTOR};
@@ -19,7 +19,7 @@ use crate::registry::{BlockDeviceSync, BlockIoError};
 
 pub(super) struct CryptTarget {
     crypt: EncryptedBlockDevice,
-    device: Arc<TableDevice>,
+    device: TcbArc<TableDevice>,
 }
 
 /// `crypt_ctr`. The parameters hold the key: they are parsed in place, never
@@ -32,13 +32,13 @@ pub(super) fn ctr(
         let device = context
             .get_device(path)
             .map_err(|errno| CtrError::new(DEVICE_LOOKUP, errno))?;
-        Ok((device.clone() as Arc<dyn BlockDeviceSync>, device))
+        Ok((device.clone() as TcbArc<dyn BlockDeviceSync>, device))
     })?;
     Ok(Box::new(CryptTarget::new(crypt, device)))
 }
 
 impl CryptTarget {
-    pub(super) fn new(crypt: EncryptedBlockDevice, device: Arc<TableDevice>) -> Self {
+    pub(super) fn new(crypt: EncryptedBlockDevice, device: TcbArc<TableDevice>) -> Self {
         Self { crypt, device }
     }
 

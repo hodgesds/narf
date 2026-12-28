@@ -17,6 +17,7 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -154,9 +155,9 @@ impl Disk {
 /// One mounted test filesystem: its writeback context, its page cache, its
 /// disk. Dropping it unmounts, and puts the dirty knobs back.
 struct Fixture {
-    bdi: Arc<BackingDevInfo>,
+    bdi: TcbArc<BackingDevInfo>,
     cache: Arc<PageCache>,
-    disk: Arc<Disk>,
+    disk: TcbArc<Disk>,
     knobs: KnobSnapshot,
     /// Dirty and writeback pages in the system when the fixture was made:
     /// thresholds are set relative to it, so other filesystems' pages do
@@ -176,7 +177,7 @@ impl Fixture {
         Self {
             bdi,
             cache,
-            disk: Arc::new(Disk {
+            disk: TcbArc::new(Disk {
                 pages: IrqSafeSpinLock::new(BTreeMap::new()),
                 writes: AtomicUsize::new(0),
                 inode_writes: AtomicUsize::new(0),
@@ -210,7 +211,7 @@ struct Node {
     ino: u64,
     mapping: FileMapping,
     wb: Arc<WbInode>,
-    disk: Arc<Disk>,
+    disk: TcbArc<Disk>,
 }
 
 impl Node {
@@ -296,7 +297,7 @@ struct GatedNode {
     ino: u64,
     mapping: FileMapping,
     wb: Arc<WbInode>,
-    disk: Arc<Disk>,
+    disk: TcbArc<Disk>,
     /// 0 stalls `writepages`, 1 returns without writing, 2 writes, 3
     /// stalls with a folio under writeback. Changed only by
     /// [`GatedNode::set_gate`], which wakes a stalled pass.

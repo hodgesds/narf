@@ -9,6 +9,7 @@
 //! from a committed `mkfs.btrfs` fixture.
 
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::vec::Vec;
 
 use narf_filesystem::FsError;
@@ -339,7 +340,7 @@ impl narf_block::BlockDeviceSync for SparseImageDevice {
 /// large logical image costs only its non-zero payload in RAM).
 fn mount_sparse_device(sparse: &[u8]) -> Result<Arc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
     let (total, runs) = decode_sparse_runs(sparse);
-    let dev: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(SparseImageDevice {
+    let dev: TcbArc<dyn narf_block::BlockDeviceSync> = Arc::new(SparseImageDevice {
         runs,
         total,
         lba_size: 512,
@@ -350,7 +351,7 @@ fn mount_sparse_device(sparse: &[u8]) -> Result<Arc<BtrfsVolume<narf_block::Sync
 
 fn sparse_async_device(sparse: &[u8]) -> Arc<narf_block::SyncBlock> {
     let (total, runs) = decode_sparse_runs(sparse);
-    let dev: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(SparseImageDevice {
+    let dev: TcbArc<dyn narf_block::BlockDeviceSync> = Arc::new(SparseImageDevice {
         runs,
         total,
         lba_size: 512,
@@ -527,7 +528,7 @@ fn blank_writable(total: u64) -> Arc<WritableSparseDevice> {
 fn mount_writable(
     dev: Arc<WritableSparseDevice>,
 ) -> Result<Arc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
-    let async_dev = narf_block::SyncBlock::new(dev as Arc<dyn narf_block::BlockDeviceSync>);
+    let async_dev = narf_block::SyncBlock::new(dev as TcbArc<dyn narf_block::BlockDeviceSync>);
     poll_once(BtrfsVolume::mount(async_dev, DomainId::DRIVER_0)).ok_or(FsError::InvalidData)?
 }
 
@@ -541,7 +542,7 @@ fn mount_writable_devices(
     let async_devices = devices
         .iter()
         .cloned()
-        .map(|device| narf_block::SyncBlock::new(device as Arc<dyn narf_block::BlockDeviceSync>))
+        .map(|device| narf_block::SyncBlock::new(device as TcbArc<dyn narf_block::BlockDeviceSync>))
         .collect();
     poll_once(BtrfsVolume::mount_devices(
         async_devices,
@@ -1670,7 +1671,7 @@ fn smoke_btrfs_device_lifecycle() -> TestResult {
     };
     let added = blank_writable(devices[0].total);
     let added_async =
-        narf_block::SyncBlock::new(added.clone() as Arc<dyn narf_block::BlockDeviceSync>);
+        narf_block::SyncBlock::new(added.clone() as TcbArc<dyn narf_block::BlockDeviceSync>);
     if !matches!(poll_once(vol.add_device(added_async)), Some(Ok(3))) {
         return TestResult::Fail("device add failed");
     }
@@ -1733,7 +1734,7 @@ fn smoke_btrfs_device_lifecycle() -> TestResult {
     }
 
     let unused = blank_writable(devices[0].total);
-    let unused_async = narf_block::SyncBlock::new(unused as Arc<dyn narf_block::BlockDeviceSync>);
+    let unused_async = narf_block::SyncBlock::new(unused as TcbArc<dyn narf_block::BlockDeviceSync>);
     if !matches!(poll_once(vol.add_device(unused_async)), Some(Ok(4)))
         || !matches!(poll_once(vol.remove_device(4)), Some(Ok(())))
     {
@@ -1742,7 +1743,7 @@ fn smoke_btrfs_device_lifecycle() -> TestResult {
 
     let replacement = blank_writable(devices[1].total);
     let replacement_async =
-        narf_block::SyncBlock::new(replacement.clone() as Arc<dyn narf_block::BlockDeviceSync>);
+        narf_block::SyncBlock::new(replacement.clone() as TcbArc<dyn narf_block::BlockDeviceSync>);
     if !matches!(
         poll_once(vol.replace_device(2, replacement_async)),
         Some(Ok(()))
@@ -1800,7 +1801,7 @@ fn smoke_btrfs_mount_after_replace_remove_crash_windows() -> TestResult {
     // the removal commit, scanned beside the survivors.
     let added = blank_writable(devices[0].total);
     let added_async =
-        narf_block::SyncBlock::new(added.clone() as Arc<dyn narf_block::BlockDeviceSync>);
+        narf_block::SyncBlock::new(added.clone() as TcbArc<dyn narf_block::BlockDeviceSync>);
     if !matches!(poll_once(vol.add_device(added_async)), Some(Ok(3))) {
         return TestResult::Fail("device add failed");
     }
@@ -1832,7 +1833,7 @@ fn smoke_btrfs_balance_profile_conversion() -> TestResult {
     };
     let third = blank_writable(devices[0].total);
     let third_async =
-        narf_block::SyncBlock::new(third.clone() as Arc<dyn narf_block::BlockDeviceSync>);
+        narf_block::SyncBlock::new(third.clone() as TcbArc<dyn narf_block::BlockDeviceSync>);
     if !matches!(poll_once(vol.add_device(third_async)), Some(Ok(3))) {
         return TestResult::Fail("balance target member add failed");
     }
@@ -4696,7 +4697,7 @@ fn smoke_btrfs_subvolume_tree_log_replay() -> TestResult {
     // that UNSYNCED data survives, which nothing promises.
     let _ = poll_once(top.sync_to_disk());
     let child = match poll_once(BtrfsVolume::mount_subvol(
-        narf_block::SyncBlock::new(device.clone() as Arc<dyn narf_block::BlockDeviceSync>),
+        narf_block::SyncBlock::new(device.clone() as TcbArc<dyn narf_block::BlockDeviceSync>),
         DomainId::DRIVER_0,
         true,
         Some(crate::volume::Subvol::Name("logchild".into())),
@@ -4732,7 +4733,7 @@ fn smoke_btrfs_subvolume_tree_log_replay() -> TestResult {
     // Deliberately NOT synced: this mount is what must replay the log, so
     // forcing a commit here would leave the log with nothing to do.
     let replayed_child = match poll_once(BtrfsVolume::mount_subvol(
-        narf_block::SyncBlock::new(device as Arc<dyn narf_block::BlockDeviceSync>),
+        narf_block::SyncBlock::new(device as TcbArc<dyn narf_block::BlockDeviceSync>),
         DomainId::DRIVER_0,
         true,
         Some(crate::volume::Subvol::Name("logchild".into())),
@@ -7988,7 +7989,7 @@ fn smoke_btrfs_autodetect_and_mount() -> TestResult {
     use narf_filesystem::FsInstance;
 
     let img = decode_sparse(FIXTURE_SPARSE);
-    let sync: Arc<dyn BlockDeviceSync> = Arc::new(FixtureSyncDevice {
+    let sync: TcbArc<dyn BlockDeviceSync> = Arc::new(FixtureSyncDevice {
         data: img,
         lba_size: 512,
     });
@@ -10645,7 +10646,7 @@ fn smoke_btrfs_laptop_image() -> TestResult {
 
     // Reach the `home` subvolume via the top-level tree and read a file in it.
     let (total, runs) = decode_sparse_runs(FIXTURE_LAPTOP_SPARSE);
-    let dev: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(SparseImageDevice {
+    let dev: TcbArc<dyn narf_block::BlockDeviceSync> = Arc::new(SparseImageDevice {
         runs,
         total,
         lba_size: 512,
@@ -11815,8 +11816,8 @@ fn mount_through_boot_only_guard(
     let guard = Arc::new(PolicyGuard::new(
         "btrfs-ro-test",
         u64::MAX - 0xb7f5,
-        device.clone() as Arc<dyn narf_block::BlockDeviceSync>,
-    )) as Arc<dyn narf_block::BlockDeviceSync>;
+        device.clone() as TcbArc<dyn narf_block::BlockDeviceSync>,
+    )) as TcbArc<dyn narf_block::BlockDeviceSync>;
     narf_block::disk_policy::__set_policy_for_test(Some(DiskPolicy::BootOnly));
     let mounted = poll_once(BtrfsVolume::mount(
         narf_block::SyncBlock::new(guard),
@@ -11974,7 +11975,7 @@ fn patch_feature_flags(
 fn mount_writable_ro(
     dev: Arc<WritableSparseDevice>,
 ) -> Result<Arc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
-    let async_dev = narf_block::SyncBlock::new(dev as Arc<dyn narf_block::BlockDeviceSync>);
+    let async_dev = narf_block::SyncBlock::new(dev as TcbArc<dyn narf_block::BlockDeviceSync>);
     poll_once(BtrfsVolume::mount_devices_read_only(
         alloc::vec![async_dev],
         DomainId::DRIVER_0,
@@ -12563,7 +12564,7 @@ fn smoke_btrfs_rw_gate_one_core_per_fsid() -> TestResult {
     // Another copy of the fixture still being unmounted would be refused.
     let _ = narf_filesystem::__test_flush_deactivations();
     let dev = writable_sparse(FIXTURE_LAPTOP_SPARSE);
-    let source = dev.clone() as Arc<dyn narf_block::BlockDeviceSync>;
+    let source = dev.clone() as TcbArc<dyn narf_block::BlockDeviceSync>;
     let mount = |subvol: &str| {
         poll_once(crate::registry::mount(
             &source,
@@ -13371,7 +13372,7 @@ fn recording(sparse: &[u8]) -> Arc<RecordingDevice> {
 fn mount_recording(
     dev: &Arc<RecordingDevice>,
 ) -> Result<Arc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
-    let async_dev = narf_block::SyncBlock::new(dev.clone() as Arc<dyn narf_block::BlockDeviceSync>);
+    let async_dev = narf_block::SyncBlock::new(dev.clone() as TcbArc<dyn narf_block::BlockDeviceSync>);
     poll_once(BtrfsVolume::mount(async_dev, DomainId::DRIVER_0)).ok_or(FsError::InvalidData)?
 }
 

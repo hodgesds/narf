@@ -69,6 +69,7 @@
 //!   bootloader's initramfs region (Stage 4 hands that in).
 
 #![no_std]
+#![feature(arbitrary_self_types)]
 #![feature(allocator_api)]
 #![feature(generic_const_exprs)]
 #![allow(incomplete_features)] // narf_lib::bitmap::Bitmap's fixed-capacity storage
@@ -77,6 +78,7 @@
 
 extern crate alloc;
 use crate::tcb_map::{ArenaString, TcbMap};
+use narf_lib::tcb_arena::{TcbArc};
 use narf_lib::tcb_arena::TcbVec;
 
 pub mod bluetooth;
@@ -2725,7 +2727,7 @@ pub trait FileOps: Send + Sync {
     /// filesystem without `swap_activate` and `bmap` does on Linux. A
     /// filesystem that answers must keep a file's blocks in place unless the
     /// file is written, resized or removed.
-    fn swap_device(&self) -> Option<Arc<dyn narf_block::BlockDeviceSync>> {
+    fn swap_device(&self) -> Option<TcbArc<dyn narf_block::BlockDeviceSync>> {
         None
     }
 
@@ -5045,7 +5047,7 @@ pub trait FsInstance: Send + Sync + 'static {
     /// them (`writeback::BackingDevInfo`). The superblock's shutdown
     /// unregisters it after the final sync. `None` (the default) for a
     /// filesystem that writes through.
-    fn bdi(&self) -> Option<Arc<writeback::BackingDevInfo>> {
+    fn bdi(&self) -> Option<TcbArc<writeback::BackingDevInfo>> {
         None
     }
 
@@ -10917,7 +10919,7 @@ impl FsInstance for BindMount {
     fn put_super(&self) -> Vec<Arc<SuperActive>> {
         self.source.put_super()
     }
-    fn bdi(&self) -> Option<Arc<writeback::BackingDevInfo>> {
+    fn bdi(&self) -> Option<TcbArc<writeback::BackingDevInfo>> {
         self.source.bdi()
     }
     fn name(&self) -> &str {
@@ -11064,7 +11066,7 @@ impl FsInstance for FileMount {
     fn put_super(&self) -> Vec<Arc<SuperActive>> {
         self.source.put_super()
     }
-    fn bdi(&self) -> Option<Arc<writeback::BackingDevInfo>> {
+    fn bdi(&self) -> Option<TcbArc<writeback::BackingDevInfo>> {
         self.source.bdi()
     }
     fn name(&self) -> &str {

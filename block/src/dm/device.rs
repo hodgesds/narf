@@ -8,6 +8,7 @@
 //! sectors tables use.
 
 use alloc::format;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::string::String;
 use alloc::sync::Arc;
 
@@ -21,7 +22,7 @@ use crate::BlockQueue;
 /// device once however many of its targets use it, so the device's holder
 /// count is the number of tables, not of segments.
 pub struct TableDevice {
-    dev: Arc<dyn BlockDeviceSync>,
+    dev: TcbArc<dyn BlockDeviceSync>,
     /// Registry name.
     pub name: &'static str,
     /// Linux `dev_t` (huge encoding).
@@ -53,12 +54,12 @@ pub fn devt_text(devt: u64) -> String {
 impl TableDevice {
     /// A handle on the registered device `dev`.
     pub fn new(
-        dev: Arc<dyn BlockDeviceSync>,
+        dev: TcbArc<dyn BlockDeviceSync>,
         name: &'static str,
         devt: u64,
         id: DevId,
-    ) -> Arc<Self> {
-        Arc::new(Self {
+    ) -> TcbArc<Self> {
+        TcbArc::new(Self {
             _opener: dev.open(),
             dev,
             name,

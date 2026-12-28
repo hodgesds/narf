@@ -15,6 +15,7 @@
 //! filesystem the command line names as `root=UUID=` outright.
 
 use alloc::string::String;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::sync::Arc;
 
 use narf_block::BlockDeviceSync;
@@ -80,7 +81,7 @@ pub fn check_disposable(
 }
 
 /// [`check_disposable`] for the btrfs on `dev`, logging a refusal.
-pub fn device_is_disposable(dev: &Arc<dyn BlockDeviceSync>, what: &str, on_root: bool) -> bool {
+pub fn device_is_disposable(dev: &TcbArc<dyn BlockDeviceSync>, what: &str, on_root: bool) -> bool {
     use core::fmt::Write as _;
     let Some(fsid) = btrfs_fsid(&**dev) else {
         return false;

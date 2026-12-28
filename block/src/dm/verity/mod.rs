@@ -15,6 +15,7 @@
 //! Reed-Solomon parity when the table names some ([`fec`]).
 
 use crate::tcb_map::TcbMap;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::collections::TryReserveError;
 use alloc::format;
@@ -95,8 +96,8 @@ struct Tree {
     /// 1, or 0 for the original Chromium OS format: salt after the data, and
     /// digests packed without padding.
     version: u8,
-    data: Arc<TableDevice>,
-    hash: Arc<TableDevice>,
+    data: TcbArc<TableDevice>,
+    hash: TcbArc<TableDevice>,
     /// log2 of the data block size.
     data_bits: u32,
     /// log2 of the hash block size.

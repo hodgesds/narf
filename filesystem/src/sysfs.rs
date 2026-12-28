@@ -110,6 +110,7 @@ pub use pci_hooks::{install_pci_function_hook, PciFunctionHook};
 pub use perf_pmus::publish_perf_pmu;
 
 use crate::tcb_map::{ArenaString, TcbMap};
+use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -1765,7 +1766,7 @@ pub fn refresh_block_devices() {
         // Linux reports size in 512-byte sectors for every logical block size.
         // Sysfs must not retain an open block handle: device-mapper counts
         // guarded handles when deciding whether DM_DEV_REMOVE is busy.
-        let volume = Arc::downgrade(&dev.dev);
+        let volume = TcbArc::downgrade(&dev.dev);
         let stats = dev.stats.clone();
         kobject_add_attr(&kobj, "stat", move || {
             crate::procfs::aggregate::disk_stat_line(&stats, is_partition)
@@ -1782,7 +1783,7 @@ pub fn refresh_block_devices() {
             });
             format!("{sectors}\n")
         });
-        let volume = Arc::downgrade(&dev.dev);
+        let volume = TcbArc::downgrade(&dev.dev);
         kobject_add_attr(&kobj, "ro", move || {
             format!(
                 "{}\n",

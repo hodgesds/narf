@@ -9,6 +9,7 @@
 #![cfg(target_arch = "x86_64")]
 
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::{TcbArc};
 
 /// Run `f` on the first bound controller (QEMU tests drive one).
 fn with_first<R>(f: impl FnOnce(&crate::xhci::Xhci) -> R) -> Option<R> {
@@ -622,7 +623,7 @@ fn smoke_msc_detach_replug_publication() -> TestResult {
     narf_block::register_partition_device(
         child,
         &disk,
-        Arc::new(DummyPartition) as Arc<dyn narf_block::BlockDeviceSync>,
+        Arc::new(DummyPartition) as TcbArc<dyn narf_block::BlockDeviceSync>,
         None,
     );
     if narf_block::find_block_device(child).is_none() {

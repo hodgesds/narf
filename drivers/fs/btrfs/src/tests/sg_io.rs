@@ -6,6 +6,7 @@
 //! caller's pages, concurrently, nothing held across the round trip.
 
 use super::*;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
@@ -200,7 +201,7 @@ fn concurrent_readers_overlap() -> Result<(), &'static str> {
     }
     let sparse = writable_sparse(FIXTURE_BGT_SPARSE);
     let dev = LatencyDevice::new(narf_block::SyncBlock::new(
-        sparse as Arc<dyn narf_block::BlockDeviceSync>,
+        sparse as TcbArc<dyn narf_block::BlockDeviceSync>,
     ));
     {
         let vol = mount_latency(&dev)?;
@@ -283,7 +284,7 @@ fn smoke_btrfs_sg_bounce_round_trip() -> TestResult {
     let total = 64u64 << 20;
     let sparse = blank_writable(total);
     let dev = LatencyDevice::new(narf_block::SyncBlock::new(
-        sparse.clone() as Arc<dyn narf_block::BlockDeviceSync>
+        sparse.clone() as TcbArc<dyn narf_block::BlockDeviceSync>
     ));
     let rmw = narf_lib::mutex::Mutex::new(());
     // An unaligned write: starts 100 bytes into LBA 2000, spills into 2001.

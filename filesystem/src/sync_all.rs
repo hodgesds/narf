@@ -31,6 +31,7 @@
 //! sync: do that yourself before calling this").
 
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -101,7 +102,7 @@ pub fn flush_block_devices() -> (usize, usize) {
     let devices: Vec<_> = entries
         .into_iter()
         .filter(|entry| !entry.dev.is_ram_backed())
-        .map(|entry| (entry.disk, Arc::downgrade(&entry.dev)))
+        .map(|entry| (entry.disk, TcbArc::downgrade(&entry.dev)))
         .collect();
     let mut done: Vec<narf_block::disk_policy::DiskId> = Vec::new();
     let mut flushed = 0;
@@ -148,6 +149,7 @@ mod tests {
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_lib::tcb_arena::TcbArc;
 
     use crate::{DirEntry, DirOps, FileOps, FsFuture, FsInstance};
 
@@ -259,7 +261,7 @@ mod tests {
             return TestResult::Fail("private-namespace mount failed");
         }
 
-        let disk = Arc::new(FlushDev::default());
+        let disk = TcbArc::new(FlushDev::default());
         narf_block::register_block_device("narfsync0", disk.clone());
         narf_block::register_partition_device("narfsync0p1", "narfsync0", disk.clone(), None);
 
@@ -321,7 +323,7 @@ mod tests {
     /// from this boot, so it gets no flush either.
     fn smoke_sync_all_skips_read_only_disks() -> TestResult {
         use narf_block::disk_policy::{self, DiskPolicy};
-        let disk = Arc::new(FlushDev::default());
+        let disk = TcbArc::new(FlushDev::default());
         disk_policy::__set_policy_for_test(Some(DiskPolicy::RootRo));
         narf_block::register_block_device("narfsyncro0", disk.clone());
         let (_, _) = super::flush_block_devices();

@@ -25,6 +25,7 @@
 //! `CONFIG_ZRAM_WRITEBACK` and `CONFIG_ZRAM_MULTI_COMP`.
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::format;
 use alloc::sync::Arc;
 use narf_lib::tcb_arena::TcbVec;
@@ -83,7 +84,7 @@ impl core::fmt::Debug for ZramDevice {
     }
 }
 
-static DEVICES: IrqSafeSpinLock<TcbVec<Arc<ZramDevice>>> = IrqSafeSpinLock::new(TcbVec::new());
+static DEVICES: IrqSafeSpinLock<TcbVec<TcbArc<ZramDevice>>> = IrqSafeSpinLock::new(TcbVec::new());
 /// The names given out so far: device `n` is `NAMES[n]`.
 static NAMES: IrqSafeSpinLock<TcbVec<&'static str>> = IrqSafeSpinLock::new(TcbVec::new());
 
@@ -99,7 +100,7 @@ fn parse_name(name: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
-fn find(number: u32) -> Option<Arc<ZramDevice>> {
+fn find(number: u32) -> Option<TcbArc<ZramDevice>> {
     DEVICES
         .lock()
         .iter()
@@ -108,7 +109,7 @@ fn find(number: u32) -> Option<Arc<ZramDevice>> {
 }
 
 /// The device called `name`.
-pub(crate) fn by_name(name: &str) -> Option<Arc<ZramDevice>> {
+pub(crate) fn by_name(name: &str) -> Option<TcbArc<ZramDevice>> {
     find(parse_name(name)?)
 }
 
@@ -149,7 +150,7 @@ pub fn add() -> Result<u32, FsError> {
             let name = format!("zram{}", names.len());
             names.push(Box::leak(name.into_boxed_str()));
         }
-        let device = Arc::new(ZramDevice {
+        let device = TcbArc::new(ZramDevice {
             number,
             name: names[number as usize],
             state: IrqSafeSpinLock::new(State {
@@ -165,7 +166,7 @@ pub fn add() -> Result<u32, FsError> {
         devices.push(device.clone());
         device
     };
-    narf_block::register_block_device(device.name, device.clone() as Arc<dyn BlockDeviceSync>);
+    narf_block::register_block_device(device.name, device.clone() as TcbArc<dyn BlockDeviceSync>);
     crate::sysfs::refresh_block_devices();
     // Before the uevent: udev opens the node on it.
     device.state.lock().claimed = false;
@@ -182,7 +183,7 @@ pub fn remove(number: u32) -> Result<(), FsError> {
     narf_block::unregister_block_device(device.name);
     crate::sysfs::refresh_block_devices();
     // Last: until here, `add` must not take the number.
-    DEVICES.lock().retain(|other| !Arc::ptr_eq(other, &device));
+    DEVICES.lock().retain(|other| !TcbArc::ptr_eq(other, &device));
     Ok(())
 }
 
@@ -411,7 +412,7 @@ impl BlockDeviceSync for ZramDevice {
 /// [`crate::devfs_block::BlockFile`] made at the time, since the size of the
 /// disk changes under a node.
 pub struct ZramFile {
-    device: Arc<ZramDevice>,
+    device: TcbArc<ZramDevice>,
     /// This is an open of the device, which counts until it is dropped.
     counted_open: bool,
     /// Keeps what [`ZramFile::block_file`] shares while this is open.
@@ -438,8 +439,8 @@ impl Drop for ZramFile {
 impl ZramFile {
     fn block_file(&self) -> crate::devfs_block::BlockFile {
         // The registry's entry, for the queue settings and the statistics.
-        let dev: Arc<dyn BlockDeviceSync> = narf_block::find_block_device(self.device.name)
-            .unwrap_or_else(|| self.device.clone() as Arc<dyn BlockDeviceSync>);
+        let dev: TcbArc<dyn BlockDeviceSync> = narf_block::find_block_device(self.device.name)
+            .unwrap_or_else(|| self.device.clone() as TcbArc<dyn BlockDeviceSync>);
         crate::devfs_block::BlockFile::named(dev, self.device.name, self.rdev())
     }
 }
@@ -489,7 +490,7 @@ impl FileOps for ZramFile {
         0xd002_0000_0000_0000 | self.rdev().wrapping_add(1)
     }
 
-    fn swap_device(&self) -> Option<Arc<dyn BlockDeviceSync>> {
+    fn swap_device(&self) -> Option<TcbArc<dyn BlockDeviceSync>> {
         self.block_file().swap_device()
     }
 

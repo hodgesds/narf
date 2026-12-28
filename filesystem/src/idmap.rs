@@ -28,6 +28,7 @@
 //! -1, and lets a new file inherit it.
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -1162,7 +1163,7 @@ impl FileOps for IdmappedFile {
         self.inner.bmap(block, block_size)
     }
 
-    fn swap_device(&self) -> Option<Arc<dyn narf_block::BlockDeviceSync>> {
+    fn swap_device(&self) -> Option<TcbArc<dyn narf_block::BlockDeviceSync>> {
         self.inner.swap_device()
     }
 
@@ -1825,7 +1826,7 @@ impl FsInstance for IdmappedFs {
         self.inner.show_options()
     }
 
-    fn bdi(&self) -> Option<Arc<writeback::BackingDevInfo>> {
+    fn bdi(&self) -> Option<TcbArc<writeback::BackingDevInfo>> {
         self.inner.bdi()
     }
 

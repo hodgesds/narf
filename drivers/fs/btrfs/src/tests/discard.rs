@@ -8,6 +8,7 @@
 //! range out again.
 
 use super::*;
+use narf_lib::tcb_arena::{TcbArc};
 use crate::mount_opts::Discard;
 use narf_filesystem::{DirOps, FileOps, FsInstance};
 
@@ -399,7 +400,7 @@ fn a_trim_at_the_device_keeps_its_range() -> Result<(), &'static str> {
     let device = super::sg_io::LatencyDevice::new(narf_block::SyncBlock::new(writable_sparse(
         FIXTURE_FST_SPARSE,
     )
-        as Arc<dyn narf_block::BlockDeviceSync>));
+        as TcbArc<dyn narf_block::BlockDeviceSync>));
     let vol = poll_once(BtrfsVolume::mount(device.clone(), DomainId::DRIVER_0))
         .and_then(|r| r.ok())
         .ok_or("the image did not mount")?;

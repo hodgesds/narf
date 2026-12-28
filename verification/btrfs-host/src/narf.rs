@@ -15,6 +15,7 @@
 //! does exactly those calls, minus attaching the result to a VFS mount tree.
 
 use std::collections::BTreeMap;
+use narf_lib::tcb_arena::{TcbArc};
 use std::sync::Arc;
 
 use narf_block::disk_policy::{self, DiskPolicy};
@@ -52,7 +53,7 @@ fn register_fstypes() {
 /// production root: creating snapshots, and mounting a snapshotted
 /// subvolume writable. Host images only.
 pub fn mount_default(
-    dev: Arc<dyn BlockDeviceSync>,
+    dev: TcbArc<dyn BlockDeviceSync>,
     fsid: &[u8; 16],
     subvol: &str,
 ) -> Result<Arc<dyn FsInstance>, String> {
@@ -97,7 +98,7 @@ pub fn mount_default(
 }
 
 /// Register `dev` as the root partition and designate it (`root=UUID=`).
-pub fn register_root(dev: Arc<dyn BlockDeviceSync>, fsid: &[u8; 16]) -> Result<(), String> {
+pub fn register_root(dev: TcbArc<dyn BlockDeviceSync>, fsid: &[u8; 16]) -> Result<(), String> {
     register_fstypes();
     reset();
     let uuid = uuid_string(fsid);

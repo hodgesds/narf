@@ -76,6 +76,7 @@
 //! before.
 
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::{TcbArc};
 
 use core::future::Future;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
@@ -2314,7 +2315,7 @@ pub fn register_msc_block_device(idx: usize) {
         None => return,
     };
     let static_name = msc_block_name(idx);
-    let arc: alloc::sync::Arc<dyn narf_block::BlockDeviceSync> = alloc::sync::Arc::new(dev);
+    let arc: narf_lib::tcb_arena::TcbArc<dyn narf_block::BlockDeviceSync> = alloc::sync::Arc::new(dev);
     narf_block::register_block_device(static_name, arc.clone());
     let _ = narf_block::partition::scan_and_register_partitions(arc, static_name);
     register_scsi_device(idx, static_name);

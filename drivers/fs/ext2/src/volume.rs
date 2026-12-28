@@ -19,6 +19,7 @@
 //! - OSDev Wiki, "Ext2": <https://wiki.osdev.org/Ext2>
 
 use alloc::collections::BTreeMap;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -340,7 +341,7 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     bdev_mapping: BlockMapping,
     /// The superblock's writeback context (Linux `sb->s_bdi`): the dirty
     /// inode lists and the flusher that writes buffered file data.
-    bdi: Arc<BackingDevInfo>,
+    bdi: TcbArc<BackingDevInfo>,
     /// `data=ordered`: the inodes that had blocks allocated under buffered
     /// data in the running transaction (jbd2's `t_inode_list`). Their dirty
     /// pages are written before that transaction commits
@@ -4625,7 +4626,7 @@ impl<B: BlockDevice + 'static> FsInstance for Ext2Volume<B> {
         self.is_read_only()
     }
 
-    fn bdi(&self) -> Option<Arc<BackingDevInfo>> {
+    fn bdi(&self) -> Option<TcbArc<BackingDevInfo>> {
         Some(self.bdi.clone())
     }
 

@@ -7,6 +7,7 @@
 //! Accelerator registrations backed by a module's owner-scoped PCI token.
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -108,7 +109,7 @@ struct ModuleAccel {
     queue: Mutex<JobQueue>,
 }
 
-static DEVICES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Arc<ModuleAccel>>> =
+static DEVICES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<TcbArc<ModuleAccel>>> =
     IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 impl ModuleAccel {

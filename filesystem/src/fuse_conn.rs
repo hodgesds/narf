@@ -29,6 +29,7 @@
 //! [`FuseConnection`].
 
 use crate::tcb_map::TcbMap;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -1156,7 +1157,7 @@ pub struct FuseConnection {
     dev: crate::inode_id::LazyAnonDev,
     /// The pages of all of them, once there are any, and where they are written
     /// back to (`sb->s_bdi`).
-    page_cache: OnceLock<(Arc<PageCache>, Arc<BackingDevInfo>)>,
+    page_cache: OnceLock<(Arc<PageCache>, TcbArc<BackingDevInfo>)>,
     /// Bytes of the FUSE_NOTIFY_REPLY messages in `pending`. Changes under its
     /// lock.
     notify_replies: AtomicUsize,
@@ -1318,7 +1319,7 @@ impl FuseConnection {
         inode
     }
 
-    fn page_cache(&self) -> &(Arc<PageCache>, Arc<BackingDevInfo>) {
+    fn page_cache(&self) -> &(Arc<PageCache>, TcbArc<BackingDevInfo>) {
         self.page_cache.get_or_init(|| {
             let cache = Arc::new(PageCache::new());
             let bdi = BackingDevInfo::register(&alloc::format!("fuse-{}", self.connection_id));
@@ -5227,8 +5228,8 @@ impl FsInstance for FuseFs {
         &self.fs_type
     }
 
-    fn bdi(&self) -> Option<Arc<BackingDevInfo>> {
-        self.conn.page_cache.get().map(|(_, bdi)| Arc::clone(bdi))
+    fn bdi(&self) -> Option<TcbArc<BackingDevInfo>> {
+        self.conn.page_cache.get().map(|(_, bdi)| bdi.clone())
     }
 
     /// `fuse_statfs` zero-fills the result and `convert_fuse_statfs` copies

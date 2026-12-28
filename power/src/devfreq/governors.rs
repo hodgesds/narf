@@ -14,6 +14,7 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -31,7 +32,7 @@ use super::{
 
 /// The built-in governors in Linux's link order (`drivers/devfreq/Makefile`),
 /// each registered by its own `subsys_initcall`.
-pub(super) fn builtin() -> [Arc<dyn Governor>; 5] {
+pub(super) fn builtin() -> [TcbArc<dyn Governor>; 5] {
     [
         Arc::new(SimpleOndemand),
         Arc::new(Performance),
@@ -117,7 +118,7 @@ impl Governor for SimpleOndemand {
     }
 
     /// `devfreq_simple_ondemand_handler`.
-    fn event_handler<'a>(&'a self, df: &'a Arc<Devfreq>, event: GovEvent) -> DevfreqFuture<'a, ()> {
+    fn event_handler<'a>(&'a self, df: &'a TcbArc<Devfreq>, event: GovEvent) -> DevfreqFuture<'a, ()> {
         Box::pin(async move {
             match event {
                 GovEvent::Start => df.monitor_start().await,
@@ -145,7 +146,7 @@ impl Governor for Performance {
     }
 
     /// `devfreq_performance_handler`: START re-evaluates.
-    fn event_handler<'a>(&'a self, df: &'a Arc<Devfreq>, event: GovEvent) -> DevfreqFuture<'a, ()> {
+    fn event_handler<'a>(&'a self, df: &'a TcbArc<Devfreq>, event: GovEvent) -> DevfreqFuture<'a, ()> {
         Box::pin(async move {
             match event {
                 GovEvent::Start => df.update_devfreq().await,
@@ -169,7 +170,7 @@ impl Governor for Powersave {
     }
 
     /// `devfreq_powersave_handler`: START re-evaluates.
-    fn event_handler<'a>(&'a self, df: &'a Arc<Devfreq>, event: GovEvent) -> DevfreqFuture<'a, ()> {
+    fn event_handler<'a>(&'a self, df: &'a TcbArc<Devfreq>, event: GovEvent) -> DevfreqFuture<'a, ()> {
         Box::pin(async move {
             match event {
                 GovEvent::Start => df.update_devfreq().await,
@@ -207,7 +208,7 @@ impl Governor for Userspace {
     /// `devfreq_userspace_handler`: START makes `userspace/set_freq`
     /// (`userspace_init`), STOP removes it (`userspace_exit`). The data
     /// changes under the device lock.
-    fn event_handler<'a>(&'a self, df: &'a Arc<Devfreq>, event: GovEvent) -> DevfreqFuture<'a, ()> {
+    fn event_handler<'a>(&'a self, df: &'a TcbArc<Devfreq>, event: GovEvent) -> DevfreqFuture<'a, ()> {
         Box::pin(async move {
             match event {
                 GovEvent::Start => {
@@ -318,7 +319,7 @@ fn with_cpufreq(df: &Devfreq, hint: u64) -> Result<u64, FsError> {
 /// `cpufreq_passive_register_notifier`: snapshot every policy, follow
 /// their changes, and evaluate once. `-EPROBE_DEFER` without cpufreq or a
 /// policy, `-ENODEV` for a CPU without an OPP table.
-async fn cpufreq_register(df: &Arc<Devfreq>) -> Result<(), FsError> {
+async fn cpufreq_register(df: &TcbArc<Devfreq>) -> Result<(), FsError> {
     let src = cpufreq_source().ok_or(FsError::WouldBlock)?;
     let policies = src.policies().ok_or(FsError::WouldBlock)?;
     let mut data: Vec<CpuData> = Vec::new();
@@ -342,7 +343,7 @@ async fn cpufreq_register(df: &Arc<Devfreq>) -> Result<(), FsError> {
 }
 
 /// `cpufreq_passive_unregister_notifier`.
-async fn cpufreq_unregister(df: &Arc<Devfreq>) {
+async fn cpufreq_unregister(df: &TcbArc<Devfreq>) {
     CPUFREQ_FOLLOWERS
         .lock()
         .retain(|w| w.strong_count() > 0 && !core::ptr::eq(w.as_ptr(), Arc::as_ptr(df)));
@@ -353,7 +354,7 @@ async fn cpufreq_unregister(df: &Arc<Devfreq>) {
 /// `devfreq_passive_register_notifier`: re-evaluate before the parent
 /// slows down and after it speeds up (`devfreq_passive_notifier_call`),
 /// under the child's lock taken inside the parent's.
-fn devfreq_register(df: &Arc<Devfreq>, parent: &Arc<Devfreq>) {
+fn devfreq_register(df: &TcbArc<Devfreq>, parent: &TcbArc<Devfreq>) {
     let weak = Arc::downgrade(df);
     let id = parent.register_transition_notifier(Arc::new(move |t, freqs| {
         let weak = weak.clone();
@@ -400,7 +401,7 @@ impl Governor for Passive {
     }
 
     /// `devfreq_passive_event_handler`.
-    fn event_handler<'a>(&'a self, df: &'a Arc<Devfreq>, event: GovEvent) -> DevfreqFuture<'a, ()> {
+    fn event_handler<'a>(&'a self, df: &'a TcbArc<Devfreq>, event: GovEvent) -> DevfreqFuture<'a, ()> {
         Box::pin(async move {
             let GovernorData::Passive(p) = df.data() else {
                 return Err(FsError::InvalidData);

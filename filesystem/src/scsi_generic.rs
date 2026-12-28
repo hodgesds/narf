@@ -34,6 +34,7 @@
 //!   written, when a command had both.
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::{TcbArc};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -186,7 +187,7 @@ struct FileState {
 
 /// An open `/dev/sg*`.
 struct SgFile {
-    node: Arc<SgNode>,
+    node: TcbArc<SgNode>,
     /// Opened with `O_RDWR`.
     read_write: bool,
     state: IrqSafeSpinLock<FileState>,
@@ -877,13 +878,13 @@ struct SgNode {
 
 /// `sg_index_idr`. A minor is free again once its device is gone and nobody
 /// has it open any more.
-static NODES: IrqSafeSpinLock<TcbVec<Arc<SgNode>>> = IrqSafeSpinLock::new(TcbVec::new());
+static NODES: IrqSafeSpinLock<TcbVec<TcbArc<SgNode>>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Carry out what is queued for a device, in a task of its own: a command may
 /// take minutes, and the drivers let other tasks run while they wait only
 /// where there is a stack to leave. The task is not preempted, as it may have
 /// a driver's request gate.
-async fn run_jobs(node: Arc<SgNode>) {
+async fn run_jobs(node: TcbArc<SgNode>) {
     loop {
         let job = {
             let mut jobs = node.jobs.lock();
@@ -907,7 +908,7 @@ async fn run_jobs(node: Arc<SgNode>) {
 }
 
 impl SgNode {
-    fn queue_job(self: &Arc<Self>, job: Job, at_head: bool) {
+    fn queue_job(self: &TcbArc<Self>, job: Job, at_head: bool) {
         let start = {
             let mut jobs = self.jobs.lock();
             if at_head {
@@ -937,7 +938,7 @@ impl SgNode {
     }
 
     /// `sg_open`. `WouldBlock` says to try again.
-    fn open(self: &Arc<Self>, flags: u32) -> Result<OpenSg, FsError> {
+    fn open(self: &TcbArc<Self>, flags: u32) -> Result<OpenSg, FsError> {
         let exclusive = flags & O_EXCL != 0;
         if exclusive && flags & O_ACCMODE == O_RDONLY {
             return Err(FsError::OperationNotPermitted);
@@ -1022,12 +1023,12 @@ impl SgNode {
 fn forget(node: &SgNode) {
     NODES
         .lock()
-        .retain(|n| !core::ptr::eq(Arc::as_ptr(n), node));
+        .retain(|n| !core::ptr::eq(TcbArc::as_ptr(n), node));
 }
 
 /// `/dev/sg<N>`: what a path leads to, or an open one.
 struct OpenSg {
-    node: Arc<SgNode>,
+    node: TcbArc<SgNode>,
     file: Option<Arc<SgFile>>,
 }
 
@@ -1332,7 +1333,7 @@ fn attach(device: &Arc<ScsiDevice>) {
         let Some(minor) = (0..MAX_DEVICES as u32).find(|m| !taken(*m)) else {
             return;
         };
-        let node = Arc::new(SgNode {
+        let node = TcbArc::new(SgNode {
             minor,
             device: device.clone(),
             open: IrqSafeSpinLock::new(OpenState {

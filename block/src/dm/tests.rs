@@ -5,7 +5,7 @@
 //! Table construction, limits and mapping tests over in-memory devices.
 
 use alloc::string::{String, ToString};
-use alloc::sync::{Arc, Weak};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -110,17 +110,17 @@ impl BlockDeviceSync for Disk {
 type Line<'a> = (u64, u64, &'a str, &'a str);
 
 /// `disks[n]` answers to `8:n`.
-fn build(disks: &[Arc<Disk>], lines: &[Line<'_>]) -> Result<Table, TableError> {
+fn build(disks: &[TcbArc<Disk>], lines: &[Line<'_>]) -> Result<Table, TableError> {
     build_as(false, disks, lines)
 }
 
 /// [`build`], read-only or not.
 pub(super) fn build_as(
     read_only: bool,
-    disks: &[Arc<Disk>],
+    disks: &[TcbArc<Disk>],
     lines: &[Line<'_>],
 ) -> Result<Table, TableError> {
-    let lookup = |path: &str| -> Result<Arc<TableDevice>, i32> {
+    let lookup = |path: &str| -> Result<TcbArc<TableDevice>, i32> {
         let index = path
             .strip_prefix("8:")
             .and_then(|n| n.parse::<usize>().ok())
@@ -140,7 +140,7 @@ pub(super) fn build_as(
     builder.complete()
 }
 
-fn refusal(disks: &[Arc<Disk>], lines: &[Line<'_>]) -> String {
+fn refusal(disks: &[TcbArc<Disk>], lines: &[Line<'_>]) -> String {
     match build(disks, lines) {
         Ok(_) => "accepted".into(),
         Err(e) => e.to_string(),
@@ -169,7 +169,7 @@ kernel_test_in!("block/dm", smoke_dm_split_args);
 /// Two linear segments on two disks: an LV that was extended onto a second
 /// PV. I/O crossing the boundary reaches both.
 fn smoke_dm_linear_segments() -> TestResult {
-    let disks = [Arc::new(Disk::new(64, 512)), Arc::new(Disk::new(64, 512))];
+    let disks = [TcbArc::new(Disk::new(64, 512)), TcbArc::new(Disk::new(64, 512))];
     disks[0].number();
     disks[1].number();
     let table = match build(
@@ -229,7 +229,7 @@ kernel_test_in!("block/dm", smoke_dm_linear_segments);
 /// The striped map against a model that deals the sectors one by one, with
 /// a chunk and a stripe count that are not powers of two.
 fn smoke_dm_striped_mapping() -> TestResult {
-    let disks: Vec<Arc<Disk>> = (0..3).map(|_| Arc::new(Disk::new(64, 512))).collect();
+    let disks: Vec<TcbArc<Disk>> = (0..3).map(|_| TcbArc::new(Disk::new(64, 512))).collect();
     let table = match build(&disks, &[(0, 90, "striped", "3 5 8:0 1 8:1 2 8:2 3")]) {
         Ok(t) => t,
         Err(_) => return TestResult::Fail("striped table refused"),
@@ -287,7 +287,7 @@ impl EventSink for Counter {
 /// A failing disk marks its stripe dead and raises events up to the
 /// threshold.
 fn smoke_dm_striped_errors() -> TestResult {
-    let disks = [Arc::new(Disk::new(64, 512)), Arc::new(Disk::new(64, 512))];
+    let disks = [TcbArc::new(Disk::new(64, 512)), TcbArc::new(Disk::new(64, 512))];
     let table = match build(&disks, &[(0, 64, "striped", "2 8 8:0 0 8:1 0")]) {
         Ok(t) => t,
         Err(_) => return TestResult::Fail("striped table refused"),
@@ -296,8 +296,8 @@ fn smoke_dm_striped_errors() -> TestResult {
         table.status(StatusType::Info)[0].text == "2 8:0 8:1 1 AA",
         "healthy status"
     );
-    let counter = Arc::new(Counter(AtomicUsize::new(0)));
-    let weak: Weak<Counter> = Arc::downgrade(&counter);
+    let counter = TcbArc::new(Counter(AtomicUsize::new(0)));
+    let weak: TcbWeak<Counter> = TcbArc::downgrade(&counter);
     table.set_event_sink(Some(weak));
     disks[1].failing.store(true, Ordering::Relaxed);
     let mut buf = [0u8; 512];
@@ -321,7 +321,7 @@ fn smoke_dm_striped_errors() -> TestResult {
 kernel_test_in!("block/dm", smoke_dm_striped_errors);
 
 fn smoke_dm_zero_and_error() -> TestResult {
-    let disks = [Arc::new(Disk::new(64, 512))];
+    let disks = [TcbArc::new(Disk::new(64, 512))];
     let table = match build(
         &disks,
         &[
@@ -362,7 +362,7 @@ kernel_test_in!("block/dm", smoke_dm_zero_and_error);
 
 /// Linux's messages for refused tables.
 fn smoke_dm_table_refusals() -> TestResult {
-    let disks = [Arc::new(Disk::new(64, 512))];
+    let disks = [TcbArc::new(Disk::new(64, 512))];
     let cases: [(&[Line<'_>], &str); 19] = [
         (&[], "no targets specified (-22)"),
         (&[(0, 0, "zero", "")], "zero-length target (-22)"),
@@ -442,9 +442,9 @@ fn smoke_dm_limits() -> TestResult {
     advanced.topology.start_sector = 1;
     advanced.trim = false;
     let disks = [
-        Arc::new(Disk::new(256, 512)),
-        Arc::new(coarse),
-        Arc::new(advanced),
+        TcbArc::new(Disk::new(256, 512)),
+        TcbArc::new(coarse),
+        TcbArc::new(advanced),
     ];
     let bind = |lines: &[Line<'_>]| {
         build(&disks, lines).and_then(|t| t.calculate_limits().map(|l| (t, l)))
@@ -503,9 +503,9 @@ kernel_test_in!("block/dm", smoke_dm_limits);
 /// the page, and its requests are whole blocks of each.
 fn smoke_dm_limits_large_blocks() -> TestResult {
     let disks = [
-        Arc::new(Disk::new(512, 512)),
-        Arc::new(Disk::new(512, 16384)),
-        Arc::new(Disk::new(512, 65536)),
+        TcbArc::new(Disk::new(512, 512)),
+        TcbArc::new(Disk::new(512, 16384)),
+        TcbArc::new(Disk::new(512, 65536)),
     ];
     let bind = |lines: &[Line<'_>]| {
         build(&disks, lines).and_then(|t| t.calculate_limits().map(|l| (t, l)))

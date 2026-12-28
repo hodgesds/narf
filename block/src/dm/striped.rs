@@ -7,6 +7,7 @@
 //! (RAID 0, `lvcreate -i`).
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -26,7 +27,7 @@ use crate::registry::BlockIoError;
 const ERROR_THRESHOLD: u32 = 15;
 
 struct Stripe {
-    device: Arc<TableDevice>,
+    device: TcbArc<TableDevice>,
     start: u64,
     errors: AtomicU32,
 }

@@ -12,6 +12,7 @@
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![deny(missing_debug_implementations)]
+#![feature(arbitrary_self_types)]
 
 extern crate alloc;
 
@@ -45,6 +46,7 @@ pub mod smmuv3_event;
 mod tests;
 
 use core::fmt;
+use narf_lib::tcb_arena::{TcbArc};
 
 use alloc::sync::Arc;
 pub use coherent_pool::{
@@ -394,7 +396,7 @@ pub struct DmaBuffer {
     cpu_base: Option<core::num::NonZeroUsize>,
     /// Reserved pool and first page this buffer occupies; released to the
     /// pool (never the buddy) on drop.
-    pool: Option<(Arc<CoherentPool>, usize)>,
+    pool: Option<(TcbArc<CoherentPool>, usize)>,
     /// Per-domain IOMMU mapping `(domain, iova)` when the buffer was
     /// allocated for a device in [`iommu::IommuMode::PerDomain`]
     /// (Linux `iommu_dma_alloc` → `__iommu_dma_map`). The device sees
