@@ -21,8 +21,8 @@
 //!   2 and zero P-192 values as `hci_add_remote_oob_data` keeps an LE entry.
 //! - `use_debug_keys` (0444): `Y` when SET_DEBUG_KEYS has this side pair with
 //!   the debug key pair (`HCI_USE_DEBUG_KEYS`).
-//! - `sc_only_mode` (0444): `N` — SC-only mode is refused (`HCI_SC_ONLY` is
-//!   never set).
+//! - `sc_only_mode` (0444): `Y` in Secure Connections Only mode
+//!   (`HCI_SC_ONLY`).
 //! - `dev_class` (0444): the Class of Device (`0x%.2x%.2x%.2x`).
 //! - `identity` (0400): `hci_copy_identity_address`, the local IRK and the
 //!   current RPA; `random_address`, `static_address` (0444).
@@ -222,7 +222,8 @@ const FILES: [(&str, u16, Show); 14] = [
     }),
     ("sc_only_mode", 0o444, |i, out| {
         live(i)?;
-        out.push_str("N\n");
+        let only = crate::mgmt::secure_connections(i as u16) == crate::smp::SecureConnections::Only;
+        out.push_str(if only { "Y\n" } else { "N\n" });
         Ok(())
     }),
     ("dev_class", 0o444, |i, out| {

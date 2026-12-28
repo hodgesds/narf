@@ -222,6 +222,10 @@ pub use classic_pairing::{
     classic_user_passkey, ClassicPairError,
 };
 
+#[path = "pump_paired_keys.rs"]
+mod paired_keys;
+use paired_keys::Paired;
+
 #[path = "pump_buffers.rs"]
 mod buffers;
 pub use buffers::{channel_ready, read_channel, read_rfcomm, read_sco, set_buffers};
@@ -2927,6 +2931,7 @@ impl PumpCore {
                 address: self.local_addr(),
             }),
             peer_identity: identity::resolving(index),
+            secure: crate::mgmt::secure_connections(index),
         }
     }
 
@@ -4739,8 +4744,9 @@ struct SmpFeedOutcome {
     clear: bool,
     /// The session ended without a key.
     failed: bool,
-    /// LTK to start encryption with when an initiator session just
-    /// entered AuthComplete: the Central starts encryption (the
+    /// LTK, or in legacy pairing STK, to start encryption with when an
+    /// initiator session just entered AuthComplete: the Central starts
+    /// encryption (the
     /// Peripheral cannot), and Phase 3 needs the encrypted link.
     /// `None` for every other outcome.
     auto_encrypt: Option<[u8; 16]>,
@@ -4805,6 +4811,14 @@ impl SmpSession {
             SmpSession::Initiator(i) => i.method,
         };
         method != smp::PairingMethod::JustWorks
+    }
+
+    /// Whether the pairing is one with Secure Connections.
+    fn is_secure(&self) -> bool {
+        match self {
+            SmpSession::Responder(r) => r.is_secure(),
+            SmpSession::Initiator(i) => i.is_secure(),
+        }
     }
 
     /// How many octets of its key the pairing agreed to use.
@@ -4873,7 +4887,7 @@ impl SmpSession {
                 let done = r.state == smp::ResponderState::Done;
                 SmpFeedOutcome {
                     outs,
-                    bond: (done && r.bonded).then(|| responder_bond(r, peer_addr)),
+                    bond: (done && r.bonded).then(|| Paired::with_initiator(r, peer_addr)),
                     fail_reason: None,
                     clear: done,
                     failed: false,
@@ -4886,7 +4900,7 @@ impl SmpSession {
                 let done = i.state == smp::PairingState::Done;
                 SmpFeedOutcome {
                     outs,
-                    bond: (done && i.bonded).then(|| initiator_bond(i, peer_addr)),
+                    bond: (done && i.bonded).then(|| Paired::with_responder(i, peer_addr)),
                     fail_reason: None,
                     clear: done,
                     failed: false,
@@ -4904,55 +4918,6 @@ impl SmpSession {
                 }
             }
         }
-    }
-}
-
-/// What a completed session that bonds leaves: the keys to store, and the
-/// CSRK this side handed out, which only userspace keeps.
-struct Paired {
-    bond: Bond,
-    own_csrk: Option<[u8; 16]>,
-}
-
-/// The bond a completed responder session leaves for `peer_addr`.
-fn responder_bond(r: &Responder<NarfSmpCrypto>, peer_addr: [u8; 7]) -> Paired {
-    let bond = Bond {
-        peer_addr,
-        role: KeyRole::Both,
-        ltk: r.ltk,
-        ediv: 0,
-        rand: [0; 8],
-        key_size: r.key_size,
-        authenticated: r.method != smp::PairingMethod::JustWorks,
-        debug: r.debug_key,
-        peer_irk: r.peer_irk,
-        peer_identity_addr: r.peer_identity_addr,
-        peer_csrk: r.peer_csrk,
-    };
-    Paired {
-        bond,
-        own_csrk: r.own_csrk(),
-    }
-}
-
-/// The bond a completed initiator session leaves for `peer_addr`.
-fn initiator_bond(i: &Initiator<NarfSmpCrypto>, peer_addr: [u8; 7]) -> Paired {
-    let bond = Bond {
-        peer_addr,
-        role: KeyRole::Both,
-        ltk: i.ltk,
-        ediv: 0,
-        rand: [0; 8],
-        key_size: i.key_size,
-        authenticated: i.method != smp::PairingMethod::JustWorks,
-        debug: i.debug_key,
-        peer_irk: i.peer_irk,
-        peer_identity_addr: i.peer_identity_addr,
-        peer_csrk: i.peer_csrk,
-    };
-    Paired {
-        bond,
-        own_csrk: i.own_csrk(),
     }
 }
 
@@ -5433,50 +5398,6 @@ impl PumpCore {
         self.refresh_sealed_bonds();
     }
 
-    /// Keep the bond a pairing on the link has completed, and hand the
-    /// peer's identity and the keys to userspace (NEW_IRK, NEW_CSRK,
-    /// NEW_LONG_TERM_KEY). A peer that has said who it is goes by its
-    /// identity address from here on (Linux `smp_notify_keys`); an identity
-    /// that cannot be one is forgotten with its key. A debug key ends with
-    /// the pairing unless userspace has debug keys kept, and so does the key
-    /// that it has taken the place of (`smp_chan_destroy`).
-    fn store_paired_bond(&mut self, conn_idx: usize, paired: Paired) {
-        let Paired { mut bond, own_csrk } = paired;
-        let on_air = self.connections[conn_idx].on_air;
-        let mut rpa = [0u8; 6];
-        if identity::is_rpa(&on_air) {
-            rpa.copy_from_slice(&on_air[1..]);
-        }
-        let named = bond.peer_identity_addr.filter(|_| bond.identity_valid());
-        let known = match (named, bond.peer_irk) {
-            (Some(identity), Some(key)) => {
-                identity::add(self.index as u16, Irk { identity, key, rpa })
-            }
-            _ => false,
-        };
-        match named {
-            Some(identity) if known => {
-                crate::mgmt::new_irk(self.index, &bond);
-                bond.peer_addr = identity;
-                self.identify_peer(conn_idx, identity);
-            }
-            _ => {
-                bond.peer_irk = None;
-                bond.peer_identity_addr = None;
-            }
-        }
-        if self.bonds.has_room_for(&bond.peer_addr) {
-            crate::mgmt::new_csrks(self.index, &bond, own_csrk);
-            crate::mgmt::new_long_term_key(self.index, &bond);
-            if bond.debug && !crate::mgmt::keeps_debug_keys(self.index as u16) {
-                let _ = self.bonds.forget(&bond.peer_addr);
-            } else {
-                let _ = self.bonds.store(bond);
-            }
-            self.refresh_sealed_bonds();
-        }
-    }
-
     /// Have the link, and what waits on it, go by its peer's identity.
     fn identify_peer(&mut self, conn_idx: usize, identity: [u8; 7]) {
         let conn = &mut self.connections[conn_idx];
@@ -5772,7 +5693,8 @@ impl PumpCore {
                     // session on this connection — the peer is
                     // encrypting with the just-derived LTK, and the
                     // bond is not stored until distribution
-                    // finishes. SC sessions store EDIV 0 / Rand 0,
+                    // finishes. EDIV 0 / Rand 0 name both the LTK of
+                    // an SC session and the STK of a legacy one,
                     // so a non-zero event pair cannot match one.
                     // Then a stored bond matching peer address +
                     // EDIV/Rand exactly. Anything else gets an
@@ -6339,13 +6261,13 @@ impl PumpCore {
                         SmpSession::Responder(r) => {
                             let outs = r.begin_distribution();
                             let bond = (r.state == smp::ResponderState::Done && r.bonded)
-                                .then(|| responder_bond(r, conn.peer_addr));
+                                .then(|| Paired::with_initiator(r, conn.peer_addr));
                             (outs, bond, None)
                         }
                         SmpSession::Initiator(i) => {
                             let outs = i.begin_distribution();
                             let bond = (i.state == smp::PairingState::Done && i.bonded)
-                                .then(|| initiator_bond(i, conn.peer_addr));
+                                .then(|| Paired::with_responder(i, conn.peer_addr));
                             // Done here is terminal (nothing was
                             // expected from the peer). When the peer
                             // still owes keys the session parks in
@@ -6712,10 +6634,14 @@ impl PumpCore {
         let index = self.index as u16;
         let conn = &self.connections[conn_idx];
         let session = conn.smp.as_ref().filter(|s| s.keys_the_link())?;
-        if pdu.code == smp::SMP_IDENTITY_INFORMATION {
+        let kind = match pdu.code {
+            smp::SMP_IDENTITY_INFORMATION => Some(KeyKind::Identity),
+            smp::SMP_ENCRYPTION_INFORMATION => Some(KeyKind::LongTerm),
+            _ => None,
+        };
+        if let Some(kind) = kind {
             let key = pdu.payload.first_chunk::<16>()?;
-            return identity::is_blocked(index, KeyKind::Identity, key)
-                .then_some(PairingError::BlockedKey);
+            return identity::is_blocked(index, kind, key).then_some(PairingError::BlockedKey);
         }
         let named = match pdu.code {
             smp::SMP_IDENTITY_ADDRESS_INFORMATION => pdu.payload.first_chunk::<7>().copied(),
@@ -6747,10 +6673,15 @@ impl PumpCore {
             }
             smp::SMP_SECURITY_REQUEST => {
                 let auth_req = pdu.payload.first().copied().unwrap_or(0);
-                if self.reuse_bond(conn_idx, auth_req) {
+                let only = crate::mgmt::secure_connections(self.index as u16)
+                    == smp::SecureConnections::Only;
+                if only && auth_req & smp::AUTH_SC == 0 {
+                    Some(smp::SMP_FAILED_AUTH_REQUIREMENTS)
+                } else if self.reuse_bond(conn_idx, auth_req) {
                     return false;
+                } else {
+                    self.refuse_unbondable(conn_idx, auth_req)
                 }
-                self.refuse_unbondable(conn_idx, auth_req)
             }
             smp::SMP_PAIRING_FAILED => {
                 self.central_refused(conn_idx);
@@ -6904,9 +6835,9 @@ impl PumpCore {
             self.queue_frame(handle, le, &BFrame::new(CID_SMP, out.encode()));
         }
         if let Some(ltk) = outcome.auto_encrypt {
-            // SC values: EDIV 0, Rand 0 (Part H §2.4.3.1). Without the
-            // encryption the session has nowhere to go: it ends when the
-            // command cannot be sent, or is refused.
+            // EDIV 0, Rand 0, for an STK too (Part H §2.4.3.1, §2.4.4.1).
+            // Without the encryption the session has nowhere to go: it ends
+            // when the command cannot be sent, or is refused.
             let mut params = Vec::with_capacity(26);
             params.extend_from_slice(&handle.to_le_bytes());
             params.extend_from_slice(&[0u8; 8]);
@@ -9324,6 +9255,10 @@ pub fn __test_reset() {
 #[path = "pump_wake_tests.rs"]
 mod wake_tests;
 
+#[cfg(any(test, feature = "kernel-test"))]
+#[path = "pump_pairing_tests.rs"]
+mod pairing_tests;
+
 // ── Fixtures: fake HCI controller conversations ─────────────────────
 
 #[cfg(any(test, feature = "kernel-test"))]
@@ -9338,7 +9273,7 @@ mod tests {
     /// for bring-up, connection events, and inbound ACL — and reads
     /// back every command / ACL packet the host stack emitted.
     #[derive(Debug)]
-    struct ScriptedTransport {
+    pub(super) struct ScriptedTransport {
         events: IrqSafeSpinLock<VecDeque<Event>>,
         acl_inbox: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
         sent_commands: IrqSafeSpinLock<Vec<Command>>,
@@ -9354,7 +9289,7 @@ mod tests {
     }
 
     impl ScriptedTransport {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             Self {
                 events: IrqSafeSpinLock::new(VecDeque::new()),
                 acl_inbox: IrqSafeSpinLock::new(VecDeque::new()),
@@ -9465,6 +9400,7 @@ mod tests {
         crate::controller::__test_reset_controllers();
         __test_reset();
         crate::mgmt::__test_reset();
+        crate::mgmt::__test_set_secure_conn(0, smp::SecureConnections::On);
     }
 
     /// Have pairings hand out this side's identity and ask for the peer's.
@@ -9474,7 +9410,7 @@ mod tests {
 
     /// Set whether controller 0 bonds (mgmt SET_BONDABLE), which it
     /// does not do until userspace asks for it.
-    fn set_bondable(on: bool) {
+    pub(super) fn set_bondable(on: bool) {
         let _ = crate::mgmt::handle(&mgmt_frame(0x0009, 0, &[u8::from(on)]));
     }
 
@@ -13923,14 +13859,14 @@ mod tests {
 
     // ── #888: SMP initiator + bonding fixtures ────────────────────
 
-    const SMP888_HANDLE: u16 = 0x0040;
+    pub(super) const SMP888_HANDLE: u16 = 0x0040;
     const SMP888_PEER6: [u8; 6] = [0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5];
-    const SMP888_PEER_ADDR: [u8; 7] = [0x00, 0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5];
-    const SMP888_LOCAL_ADDR: [u8; 7] = [0x00, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5];
+    pub(super) const SMP888_PEER_ADDR: [u8; 7] = [0x00, 0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5];
+    pub(super) const SMP888_LOCAL_ADDR: [u8; 7] = [0x00, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5];
     const SMP888_PEER_PRIV: &Fe = &[0x5A5A_5A5A_5A5A_5A5A; 4];
 
     /// One SMP PDU wrapped as a single LE ACL packet.
-    fn smp888_acl(handle: u16, code: u8, payload: &[u8]) -> Vec<u8> {
+    pub(super) fn smp888_acl(handle: u16, code: u8, payload: &[u8]) -> Vec<u8> {
         acl_packet(
             handle,
             &BFrame::new(
@@ -13966,7 +13902,7 @@ mod tests {
     }
 
     /// LE LTK Request event (LeMeta subevent 0x05).
-    fn smp888_ltk_request_event(handle: u16, rand: u64, ediv: u16) -> Event {
+    pub(super) fn smp888_ltk_request_event(handle: u16, rand: u64, ediv: u16) -> Event {
         let mut params = alloc::vec![0x05u8];
         params.extend_from_slice(&handle.to_le_bytes());
         params.extend_from_slice(&rand.to_le_bytes());
@@ -13989,7 +13925,7 @@ mod tests {
         Ok(())
     }
     /// Encryption Change event (§7.7.8: Status, Handle, Enabled).
-    fn smp888_encryption_change_event(handle: u16, status: u8, enabled: u8) -> Event {
+    pub(super) fn smp888_encryption_change_event(handle: u16, status: u8, enabled: u8) -> Event {
         Event {
             code: EventCode::EncryptionChange as u8,
             params: alloc::vec![status, (handle & 0xFF) as u8, (handle >> 8) as u8, enabled],
@@ -13998,7 +13934,7 @@ mod tests {
 
     /// Credit back 8 ACL packets (the bring-up MTU total) so a
     /// later flush is never credit-starved mid-fixture.
-    fn smp888_replenish(fake: &ScriptedTransport, handle: u16) {
+    pub(super) fn smp888_replenish(fake: &ScriptedTransport, handle: u16) {
         fake.enqueue_event(Event {
             code: EventCode::NumberOfCompletedPackets as u8,
             params: alloc::vec![1, (handle & 0xFF) as u8, (handle >> 8) as u8, 8, 0],
@@ -14007,7 +13943,11 @@ mod tests {
 
     /// Enqueue `acls`, run one pump step, return the new SMP
     /// payloads sent on `handle`.
-    fn smp888_step_acls(fake: &ScriptedTransport, acls: &[Vec<u8>], handle: u16) -> Vec<Vec<u8>> {
+    pub(super) fn smp888_step_acls(
+        fake: &ScriptedTransport,
+        acls: &[Vec<u8>],
+        handle: u16,
+    ) -> Vec<Vec<u8>> {
         let before = fake.sent_acl_frames().len();
         for a in acls {
             fake.enqueue_acl(a.clone());
@@ -14023,7 +13963,11 @@ mod tests {
 
     /// Enqueue one event, run one pump step, return the new SMP
     /// payloads sent on `handle`.
-    fn smp888_step_event(fake: &ScriptedTransport, ev: Event, handle: u16) -> Vec<Vec<u8>> {
+    pub(super) fn smp888_step_event(
+        fake: &ScriptedTransport,
+        ev: Event,
+        handle: u16,
+    ) -> Vec<Vec<u8>> {
         let before = fake.sent_acl_frames().len();
         fake.enqueue_event(ev);
         let _ = pump_once(0);
@@ -14036,7 +13980,9 @@ mod tests {
     }
 
     /// Bring up the fake controller and open one LE connection.
-    fn smp888_bring_up_connect(fake: &Arc<ScriptedTransport>) -> Result<(), &'static str> {
+    pub(super) fn smp888_bring_up_connect(
+        fake: &Arc<ScriptedTransport>,
+    ) -> Result<(), &'static str> {
         let transport: Arc<dyn HciTransport> = fake.clone();
         crate::transport::register(transport);
         script_successful_bringup(fake);
@@ -16614,7 +16560,9 @@ mod tests {
     /// #1313: bring up the fake controller and land a central-role
     /// connection from Idle (Create issued directly, no scan
     /// dance), returning its handle.
-    fn gatt_client_bring_up_connected(fake: Arc<ScriptedTransport>) -> Result<u16, &'static str> {
+    pub(super) fn gatt_client_bring_up_connected(
+        fake: Arc<ScriptedTransport>,
+    ) -> Result<u16, &'static str> {
         central_bring_up(fake.clone())?;
         let peer = [0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5];
         if central_connect(0, crate::gap::PeerAddressType::Public, peer).is_err() {
@@ -17828,7 +17776,6 @@ mod tests {
     /// Complete (PAIR_DEVICE, SUCCESS) on the mgmt event sink.
     fn smoke_mgmt_pair_device_full_exchange() -> TestResult {
         reset_all();
-        crate::mgmt::__test_reset();
         MGMT_CAPTURED.lock().clear();
         let previous = narf_filesystem::bluetooth::install_mgmt_event_sink(mgmt_capture_sink);
         let sbox = build_sbox();
@@ -18467,7 +18414,6 @@ mod tests {
     /// completes to an authenticated bond.
     fn smoke_mgmt_pair_device_numeric_comparison_full_exchange() -> TestResult {
         reset_all();
-        crate::mgmt::__test_reset();
         MGMT_CAPTURED.lock().clear();
         let previous = narf_filesystem::bluetooth::install_mgmt_event_sink(mgmt_capture_sink);
         let sbox = build_sbox();
@@ -18651,7 +18597,6 @@ mod tests {
     /// and the mgmt pairing completes AUTH_FAILED.
     fn smoke_mgmt_pair_device_numeric_comparison_rejected() -> TestResult {
         reset_all();
-        crate::mgmt::__test_reset();
         MGMT_CAPTURED.lock().clear();
         let previous = narf_filesystem::bluetooth::install_mgmt_event_sink(mgmt_capture_sink);
         let sbox = build_sbox();
@@ -18758,7 +18703,6 @@ mod tests {
     /// authenticated bond.
     fn smoke_mgmt_pair_device_passkey_display_full_exchange() -> TestResult {
         reset_all();
-        crate::mgmt::__test_reset();
         MGMT_CAPTURED.lock().clear();
         let previous = narf_filesystem::bluetooth::install_mgmt_event_sink(mgmt_capture_sink);
         let sbox = build_sbox();
@@ -18911,7 +18855,6 @@ mod tests {
     /// authenticated bond.
     fn smoke_mgmt_pair_device_passkey_input_full_exchange() -> TestResult {
         reset_all();
-        crate::mgmt::__test_reset();
         MGMT_CAPTURED.lock().clear();
         let previous = narf_filesystem::bluetooth::install_mgmt_event_sink(mgmt_capture_sink);
         let sbox = build_sbox();
@@ -19117,7 +19060,6 @@ mod tests {
     /// f6 R values. Ends in an authenticated bond.
     fn smoke_mgmt_pair_device_oob_full_exchange() -> TestResult {
         reset_all();
-        crate::mgmt::__test_reset();
         MGMT_CAPTURED.lock().clear();
         let previous = narf_filesystem::bluetooth::install_mgmt_event_sink(mgmt_capture_sink);
         let sbox = build_sbox();
@@ -21568,7 +21510,7 @@ mod tests {
     );
 
     /// Run one fixture body and reset whatever it left.
-    fn run_fixture(body: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
+    pub(super) fn run_fixture(body: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
         reset_all();
         let result = body();
         reset_all();
@@ -23339,6 +23281,7 @@ mod tests {
             let fake = Arc::new(ScriptedTransport::new());
             smp888_bring_up_connect(&fake)?;
             set_io_capability(smp::IoCapability::DisplayYesNo);
+            crate::mgmt::__test_set_secure_conn(0, smp::SecureConnections::Only);
             // The peer has no input and no output.
             let ask = |auth_req: u8, key_size: u8| {
                 let features = [0x03, 0x00, auth_req, key_size, 0x00, 0x00];

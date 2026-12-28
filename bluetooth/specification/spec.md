@@ -71,6 +71,7 @@ vendor-quirk paths also consult explicitly cited upstream Linux GPL sources.
 - **Bluetooth Core Specification, version 5.3, Vol 3 Part H** —
   Security Manager Protocol. §3.3 (PDU layout), §2.3.5 (LE Secure
   Connections pairing), §2.3.5.1 (pairing-method selection table 2.8),
+  §2.3.5.5 (legacy pairing), §2.2.3 and §2.2.4 (its functions c1 and s1),
   §2.3.5.6 (pairing phase 2), §2.2.5 (AES-CMAC), §2.2.6 (f4 confirm
   values, table 2.1), §2.2.7 (f5 MacKey / LTK derivation), §2.2.8
   (f6 DHKey checks, table 2.2), §2.2.9 (g2), §3.6.1 (key
@@ -306,7 +307,7 @@ identity and complete firmware/protocol enable before generic HCI commands.
   `%llu`, from `ControllerInfo`), `hardware_error` (the last Hardware Error
   event's code, recorded by the pump), `device_id`, `device_list`,
   `blacklist`, `uuids` (unset / empty: mgmt has no command that fills
-  them), `blocked_keys`, `remote_oob`, `use_debug_keys`, `sc_only_mode` (`N`),
+  them), `blocked_keys`, `remote_oob`, `use_debug_keys`, `sc_only_mode`,
   `dev_class`, `identity`, `random_address`, `static_address` and
   `identity_resolving_keys` in `hci_debugfs.c`'s formats, from
   `ControllerInfo` and `mgmt::debug_state(index)`, and the tunable
@@ -389,8 +390,8 @@ identity and complete firmware/protocol enable before generic HCI commands.
   fast-connectable (Write_Page_Scan_Type), link-security
   (Write_Authentication_Enable), SSP (Write_Simple_Pairing_Mode),
   LE (Write_LE_Host_Support), secure-conn
-  (Write_Secure_Connections_Host_Support; SC-Only is
-  NOT_SUPPORTED), bondable (host policy, no HCI command exists).
+  (Write_Secure_Connections_Host_Support; 0x02 is Secure Connections Only
+  mode, in which no other pairing is made), bondable (host policy, no HCI command exists).
   While unpowered a setting is recorded and applied on the next
   power-on (the Linux model); power-on re-writes a userspace-set
   name/class and otherwise re-reads the controller's. READ_INFO
@@ -420,7 +421,8 @@ identity and complete firmware/protocol enable before generic HCI commands.
   USER_CONFIRM_REQUEST with `confirm_hint` 1 and the g2 value. A peer that
   wants to bond is refused (Pairing Not Supported) until SET_BONDABLE.
   Every bond a pairing makes is reported with NEW_LONG_TERM_KEY
-  (0x000a) in the entry LOAD_LONG_TERM_KEYS takes back, after the
+  (0x000a) in the entry LOAD_LONG_TERM_KEYS takes back (types 0x00 and 0x01
+  for the keys of legacy pairing, one event for each side's), after the
   peer's identity, if it handed out a valid one, with NEW_IRK (0x0018)
   in the entry LOAD_IRKS takes, and the signing keys of both sides
   with NEW_CSRK (0x0019). A failed LE pairing is an AUTH_FAILED. A link is
@@ -905,8 +907,8 @@ identity and complete firmware/protocol enable before generic HCI commands.
   per session via `with_io_capability`, not hardcoded.
   The feature exchange ends with Pairing Failed where the two sides
   cannot give what is needed (Linux `smp_cmd_pairing_req`,
-  `smp_cmd_pairing_rsp`): Authentication Requirements (0x03) without
-  Secure Connections, and when the IO capabilities give only Just Works
+  `smp_cmd_pairing_rsp`): Authentication Requirements (0x03) when the IO
+  capabilities give only Just Works
   while the link needs HIGH (`required_level`) or the peer asks for
   protection against a middleman in its Pairing Request or Security
   Request, unless this side has neither input nor output; Encryption Key
@@ -920,24 +922,37 @@ identity and complete firmware/protocol enable before generic HCI commands.
   and DH returns `None` for a point off the curve. A session draws
   its nonce, key pair and CSRK before its first PDU and fails
   (Pairing Failed 0x08) at the feature exchange when any is missing.
+  With a peer that does no Secure Connections, or without SET_SECURE_CONN on
+  this side, the same machines run LE legacy pairing (`smp_legacy.rs`,
+  §2.3.5.5): `c1` commits to a random of each side, `s1` gives the short term
+  key, with a temporary key of zero for Just Works and of the passkey
+  otherwise. Just Works waits for the user here too (value 0), a no is
+  Passkey Entry Failed (0x01), and a key protected against a middleman is
+  HIGH, not FIPS. The link is encrypted with the short term key; each side
+  then hands out the LTK, EDIV and Rand it takes as the Peripheral. A link
+  whose pairing left such a key changes to it when a channel asks for more
+  than LOW. A responder that agreed on Secure Connections and gets a legacy
+  Confirm goes on with that, for Just Works alone. In Secure Connections Only
+  mode all of this is Authentication Requirements (0x03).
   Both roles refuse a peer key that is not on P-256 (0x08) or repeats
   their own X coordinate (DHKey Check Failed, 0x0B; not with the debug
   key pair of §2.3.5.6.1, `use_debug_key`) before they answer it, and note
   in `debug_key` that one of the two keys is of that pair. A session
   overwrites its keys when it ends.
 - **Bonding** (`bond_store` + pump SMP session): both roles negotiate
-  bonding (both Bonding_Flags == 01) and Phase 3 key distribution
-  (§3.6.1: IdKey + Sign, negotiated as the intersection of the two
+  bonding (the bonding bit of both) and Phase 3 key distribution
+  (§3.6.1: EncKey, IdKey and Sign, negotiated as the intersection of the two
   sides' distribution bytes, which is what the response names;
   EncKey ignored for LE Secure Connections, LinkKey out of scope;
   `KeyOffer` says what a side offers and asks for). After authentication every
   session, bonding or not, parks at AuthComplete until the link is
   encrypted — distribution PDUs are only legal on an encrypted
   link (§3.6.4–§3.6.6) — then the Peripheral distributes first, then the
-  Central, in IRK / identity-address / CSRK order. A completed
+  Central, in LTK / EDIV and Rand / IRK / identity-address / CSRK order. A
+  completed
   bonded pairing persists in the per-controller `BondStore`
   (the peer's identity address + LTK, its size and the side of a link it
-  is for (`KeyRole`: both for SC, one for a loaded legacy key) + EDIV/Rand,
+  is for (`KeyRole`: both for SC, one for a legacy key) + EDIV/Rand,
   both zero for SC, + peer IRK / identity address / CSRK). The store holds
   as many keys as one LOAD_LONG_TERM_KEYS carries; when it is full a new
   peer's bonding is refused and no other bond goes. LE LTK Requests are

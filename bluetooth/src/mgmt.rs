@@ -47,6 +47,12 @@ use crate::controller::{self, BringupError};
 use crate::identity::{self, Irk, KeyKind};
 use crate::opcode as op;
 
+#[path = "mgmt_secure_conn.rs"]
+mod secure_conn;
+#[cfg(any(test, feature = "kernel-test"))]
+pub(crate) use secure_conn::__test_set_secure_conn;
+pub(crate) use secure_conn::secure_connections;
+
 /// `struct mgmt_hdr` size: opcode(le16) + index(le16) + len(le16).
 pub const MGMT_HDR_SIZE: usize = 6;
 /// Adapter-independent command index (`MGMT_INDEX_NONE`).
@@ -541,6 +547,7 @@ pub fn __test_reset() {
     CLASS_SET.lock().clear();
     DISCOV_TIMEOUT.lock().clear();
     USE_DEBUG_KEYS.lock().clear();
+    secure_conn::__test_reset();
     ADVERTISING.lock().clear();
     APPEARANCE.lock().clear();
     SELECTED_PHY.lock().clear();
@@ -617,9 +624,7 @@ fn set_setting_bit(index: u16, bit: u32, on: bool) -> u32 {
 /// A mode-setting command (`SET_CONNECTABLE` / `SET_SSP` / …):
 /// validate the index + the mode value, then push the new state to
 /// the controller and record it only once the controller accepts
-/// it. `max_val` is 1 for on/off modes, 2 for limited discoverable
-/// (SET_SECURE_CONN also takes 2, but 0x02 SC-Only is rejected as
-/// NOT_SUPPORTED below — the SMP side cannot enforce it, #818 area).
+/// it. `max_val` is 1 for on/off modes, 2 for limited discoverable.
 ///
 /// Couplings, from mgmt(7):
 /// - SET_DISCOVERABLE(on) while connectable is off → REJECTED.
@@ -641,11 +646,6 @@ fn set_mode(index: u16, opcode: u16, params: &[u8], bit: u32, max_val: u8) -> Ve
         return cmd_status(index, opcode, STATUS_INVALID_PARAMS);
     }
     let on = params[0] != 0;
-    if bit == SETTING_SECURE_CONN && params[0] == 2 {
-        // SC-Only mode: valid value, but the SMP side cannot enforce
-        // "Secure Connections only" yet — NOT_SUPPORTED, not a lie.
-        return cmd_status(index, opcode, STATUS_NOT_SUPPORTED);
-    }
     if bit == SETTING_FAST_CONNECTABLE && current_settings(index) & SETTING_BREDR == 0 {
         // Fast connectable needs BR/EDR (kernel set_fast_connectable
         // returns NOT_SUPPORTED without HCI_BREDR_ENABLED).
@@ -3859,15 +3859,18 @@ pub(crate) fn new_long_term_key(index: usize, bond: &crate::bond_store::Bond) {
         ADDR_LE_PUBLIC
     });
     // MGMT_LTK_P256_DEBUG, whatever the method was, or
-    // MGMT_LTK_P256_UNAUTH / MGMT_LTK_P256_AUTH: every pairing here is
-    // LE Secure Connections, whose one key serves both roles (initiator
-    // 0).
-    data.push(match (bond.debug, bond.authenticated) {
-        (true, _) => 0x04,
-        (false, true) => 0x03,
-        (false, false) => 0x02,
+    // MGMT_LTK_P256_UNAUTH / MGMT_LTK_P256_AUTH for the one key of LE Secure
+    // Connections, which serves both roles; MGMT_LTK_UNAUTHENTICATED /
+    // MGMT_LTK_AUTHENTICATED for one of legacy pairing, with initiator 1
+    // when this side uses it as the Central.
+    let legacy = bond.role != KeyRole::Both;
+    data.push(match (bond.debug, legacy, bond.authenticated) {
+        (true, ..) => 0x04,
+        (false, true, authenticated) => u8::from(authenticated),
+        (false, false, true) => 0x03,
+        (false, false, false) => 0x02,
     });
-    data.push(0);
+    data.push(u8::from(bond.role == KeyRole::Central));
     data.push(bond.key_size);
     data.extend_from_slice(&bond.ediv.to_le_bytes());
     data.extend_from_slice(&bond.rand);
@@ -4654,11 +4657,7 @@ fn handle_inner(command: &[u8], trusted: bool) -> Vec<Vec<u8>> {
         }
         OP_SET_SSP => alloc::vec![set_mode(index, opcode, params, SETTING_SSP, 1)],
         OP_SET_LE => alloc::vec![set_mode(index, opcode, params, SETTING_LE, 1)],
-        OP_SET_SECURE_CONN => {
-            // Valid values 0x00/0x01/0x02; 0x02 (SC-Only) is rejected
-            // as NOT_SUPPORTED inside set_mode.
-            alloc::vec![set_mode(index, opcode, params, SETTING_SECURE_CONN, 2)]
-        }
+        OP_SET_SECURE_CONN => alloc::vec![secure_conn::set_secure_conn(index, params)],
         OP_SET_DISCOVERABLE => {
             // `val (1) + timeout (2)`: val 0x00 with a timeout, and
             // val 0x02 (limited) without one, are INVALID_PARAMS

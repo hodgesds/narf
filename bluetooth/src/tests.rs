@@ -1291,8 +1291,21 @@ fn smoke_smp_protection_is_given_or_refused() -> TestResult {
         (none, BT_SECURITY_HIGH, display as u8, mitm, refused),
         (display, BT_SECURITY_HIGH, none as u8, plain, refused),
         (display, BT_SECURITY_HIGH, display as u8, plain, compare),
-        // Without Secure Connections there is no pairing.
-        (none, BT_SECURITY_MEDIUM, none as u8, AUTH_BONDING, refused),
+        // Without Secure Connections, two displays cannot compare numbers.
+        (
+            none,
+            BT_SECURITY_MEDIUM,
+            none as u8,
+            AUTH_BONDING,
+            just_works,
+        ),
+        (
+            display,
+            BT_SECURITY_HIGH,
+            display as u8,
+            AUTH_BONDING,
+            refused,
+        ),
     ] {
         let peer = PairingFeatureExchange {
             io_capability: peer_io,
@@ -1545,8 +1558,9 @@ fn smoke_smp_keys_as_offered() -> TestResult {
     if r.peer_irk != Some(me.irk) || r.peer_identity_addr != Some(me.address) || !r.bonded {
         return TestResult::Fail("the identity did not reach the peer as it is");
     }
-    // IdKey and Sign from the initiator, Sign from the responder.
-    if agreed != [0x06, 0x04] || sent != 4 {
+    // IdKey and Sign from the initiator, Sign from the responder. Both also
+    // offer EncKey, which Secure Connections do not hand out.
+    if agreed != [0x07, 0x05] || sent != 4 {
         return TestResult::Fail("other keys were exchanged than offered");
     }
     let loose = KeyOffer {

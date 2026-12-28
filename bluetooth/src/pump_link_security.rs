@@ -85,6 +85,9 @@ pub(super) struct LinkCipher {
     /// LE only: this side asked for encryption, and the controller has
     /// not reported the outcome.
     pub(super) starting: bool,
+    /// LE only: the link runs on the short term key of a legacy pairing
+    /// (Linux `HCI_CONN_STK_ENCRYPT`).
+    on_stk: bool,
     /// BR/EDR only: whether the peer does Secure Simple Pairing (2.1 and
     /// later), once its features have been read.
     peer_ssp: Option<bool>,
@@ -377,10 +380,12 @@ impl PumpCore {
         }
         // An LE link runs on the peer's bond, unless a pairing on it has
         // come as far as handing out keys over the encrypted link: then it
-        // runs on that pairing's key, which is always from P-256.
+        // runs on that pairing's key, or on the short term key of a legacy
+        // one, which is as good as the keys that it hands out.
         match conn.smp.as_ref().filter(|s| s.keys_the_link()) {
-            Some(session) if session.authenticated() => BT_SECURITY_FIPS,
-            Some(_) => BT_SECURITY_MEDIUM,
+            Some(session) if !session.authenticated() => BT_SECURITY_MEDIUM,
+            Some(session) if session.is_secure() => BT_SECURITY_FIPS,
+            Some(_) => BT_SECURITY_HIGH,
             None => self
                 .bond_of(conn_idx)
                 .map_or(BT_SECURITY_MEDIUM, crate::bond_store::Bond::sec_level),
@@ -469,7 +474,9 @@ impl PumpCore {
         conn.cipher.sec_level = level;
         if conn.le {
             let paired = conn.smp.as_ref().filter(|s| s.keys_the_link());
+            let on_stk = paired.is_some_and(|s| !s.is_secure());
             let size = paired.map(SmpSession::key_size).or(bonded_size);
+            conn.cipher.on_stk = on_stk;
             conn.cipher.key_size = Some(size.unwrap_or(FULL_KEY_SIZE));
             return;
         }
@@ -864,9 +871,15 @@ impl PumpCore {
     /// How the link compares with `level`. A BR/EDR link without
     /// encryption depends on its peer (Linux `hci_conn_security`): one
     /// older than Bluetooth 2.1 gives LOW without a key, any other does
-    /// not.
+    /// not. An LE link that still runs on a short term key changes to the
+    /// long term key first, if the legacy pairing has left one
+    /// (`smp_sufficient_security` with `SMP_USE_LTK`).
     fn link_security(&self, conn_idx: usize, level: u8) -> LinkSecurity {
         let conn = &self.connections[conn_idx];
+        let short_term = conn.le && conn.encrypted && conn.cipher.on_stk && conn.smp.is_none();
+        if short_term && level > BT_SECURITY_LOW && self.bond_of(conn_idx).is_some() {
+            return LinkSecurity::Short;
+        }
         if !conn.le && !conn.encrypted && level > BT_SECURITY_SDP {
             match self.simple_pairing(conn_idx) {
                 None => return LinkSecurity::Settling,
@@ -933,7 +946,10 @@ impl PumpCore {
     fn ask_central(&mut self, conn_idx: usize, level: u8) -> bool {
         let mitm = level >= BT_SECURITY_HIGH
             || self.smp_io_capability() != smp::IoCapability::NoInputNoOutput;
-        let mut auth_req = smp::AUTH_BONDING | smp::AUTH_SC;
+        let mut auth_req = smp::AUTH_BONDING;
+        if crate::mgmt::secure_connections(self.index as u16) != smp::SecureConnections::Off {
+            auth_req |= smp::AUTH_SC;
+        }
         if mitm {
             auth_req |= smp::AUTH_MITM;
         }
