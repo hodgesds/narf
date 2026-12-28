@@ -1774,6 +1774,10 @@ fn smoke_igc_phy_policy_pause_eee_wake() -> TestResult {
         "Linux wake flags not translated"
     );
     check!(m.phy_value(0) & 0x800 == 0, "wake PHY powered down");
+    check!(
+        m.value(0x100) == 0x0400_8032 && m.value(0) & 0x0010_0000 != 0,
+        "the receive unit is off while the filters wait"
+    );
     hardware::wake(&m, 0).unwrap();
     check!(
         m.value(0x5808) == 0 && m.phy_value(0) & 0x800 != 0,
