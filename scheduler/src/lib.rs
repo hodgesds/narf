@@ -99,6 +99,7 @@ pub mod cache_allocation;
 pub mod cgroup;
 mod core_sched;
 pub mod cpu_capacity;
+pub mod cpu_hotplug;
 pub mod cpu_lifecycle;
 pub mod cputime;
 #[cfg(feature = "kernel-test")]
@@ -6374,6 +6375,9 @@ struct TaskAffinityEntry {
     /// the child to its cgroup before publishing it). Registration
     /// merges into such an entry instead of dropping its cpuset mask.
     registered: bool,
+    /// The CPUs that its masks name are offline: `affinity` is a stand-in until
+    /// one of them is back (`cpu_hotplug::return_tasks`).
+    displaced: bool,
 }
 
 /// What decides where a task may run besides its own masks.
@@ -6529,6 +6533,7 @@ fn register_placed_task(
         realtime_pinned,
         inherit_request,
         registered: true,
+        displaced: false,
     });
     let generation = TASK_AFFINITY_GENERATION[shard]
         .fetch_add(1, Ordering::Release)
@@ -6866,6 +6871,7 @@ fn move_to_housekeeping(spread: bool, due: impl Fn(&TaskAffinityEntry, CpuSet) -
                         let held = core::mem::replace(&mut entry.placement.held, false);
                         let preferred = entry.affinity.preferred.filter(|_| !held);
                         entry.user_mask = allowed;
+                        entry.displaced = false;
                         entry.affinity = effective_affinity(allowed, entry.cpuset_mask, preferred);
                         let generation = TASK_AFFINITY_GENERATION[shard]
                             .fetch_add(1, Ordering::Release)
@@ -6937,6 +6943,7 @@ pub fn set_task_affinity(id: TaskId, requested: CpuSet) -> Result<(), SetAffinit
         // Somebody named its CPUs, so `release_boot_tasks` leaves it alone.
         entry.placement.held = false;
         entry.inherit_request = true;
+        entry.displaced = false;
         entry.affinity = effective_affinity(user_mask, entry.cpuset_mask, None);
         let generation = TASK_AFFINITY_GENERATION[shard]
             .fetch_add(1, Ordering::Release)
@@ -6977,6 +6984,7 @@ pub fn set_task_cpuset_mask(id: TaskId, mask: CpuSet) -> bool {
                 realtime_pinned: false,
                 inherit_request: false,
                 registered: false,
+                displaced: false,
             });
         }
         let entry = entries
@@ -6992,6 +7000,7 @@ pub fn set_task_cpuset_mask(id: TaskId, mask: CpuSet) -> bool {
         }
         entry.cpuset_mask = mask;
         entry.affinity = affinity;
+        entry.displaced = false;
         if !entry.registered {
             // Not in any queue yet: its registration takes this along.
             return true;
@@ -7032,6 +7041,7 @@ pub fn clear_task_cpuset_mask(id: TaskId) -> bool {
         }
         entry.cpuset_mask = CpuSet::ALL;
         entry.affinity = affinity;
+        entry.displaced = false;
         let generation = TASK_AFFINITY_GENERATION[shard]
             .fetch_add(1, Ordering::Release)
             .wrapping_add(1);
@@ -14303,6 +14313,9 @@ fn park_for_cpu_lifecycle(cpu: usize) -> bool {
     if matches!(state, CpuState::Active | CpuState::Idle) {
         return false;
     }
+    if cpu_hotplug::is_dying(cpu) {
+        cpu_hotplug::play_dead(cpu);
+    }
     // The CPU that asked goes on at the acknowledgement: it may stop this one
     // at any instruction from there on, or take over what it retired to RCU
     // (`rcutree_report_cpu_dead` comes before `rcutree_migrate_callbacks`). So
@@ -14340,7 +14353,8 @@ fn park_for_cpu_lifecycle(cpu: usize) -> bool {
     if state_after_publish == CpuState::Draining {
         cpu_lifecycle::acknowledge_drain(cpu);
     }
-    if matches!(state_after_publish, CpuState::Active | CpuState::Idle) {
+    let dying = cpu_hotplug::is_dying(cpu);
+    if dying || matches!(state_after_publish, CpuState::Active | CpuState::Idle) {
         CPU_HALTED[cpu].store(false, Ordering::SeqCst);
         narf_memory::tlb_shootdown::mark_busy(cpu as u32);
         narf_rcu::exit_idle();
@@ -14348,7 +14362,7 @@ fn park_for_cpu_lifecycle(cpu: usize) -> bool {
             // SAFETY: restores the state masked above.
             unsafe { narf_arch::enable_interrupts() };
         }
-        return false;
+        return dying;
     }
 
     if interrupts_were_enabled {
@@ -14399,6 +14413,7 @@ pub fn run_forever() -> ! {
     // executor leaves RCU idle before every poll.)
     CPU_HALTED[cpu].store(false, Ordering::SeqCst);
     narf_memory::tlb_shootdown::mark_busy(cpu as u32);
+    cpu_hotplug::note_start(cpu);
     // Prepare this CPU's queues, workqueue pools and timer bases
     // before it is published Active: after that, wakes and work
     // can land here from any context, and none of them may

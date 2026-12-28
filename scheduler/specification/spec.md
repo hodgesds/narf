@@ -2311,13 +2311,43 @@ pub fn cpu_bring_up(id: CpuId, cap: &Cap<CpuLifecycle, Invoke>)
     -> Result<(), HotPlugError>;
 pub fn cpu_take_offline(id: CpuId, cap: &Cap<CpuLifecycle, Invoke>)
     -> Result<(), HotPlugError>;
+
+// scheduler::cpu_hotplug, Linux kernel/cpu.c
+pub fn hotpluggable(id: CpuId) -> bool;
+pub fn cpu_down(id: CpuId, cap: &Cap<CpuLifecycle, Invoke>) -> Result<(), HotPlugError>;
+pub fn cpu_up(id: CpuId, cap: &Cap<CpuLifecycle, Invoke>) -> Result<(), HotPlugError>;
+pub struct Step { pub online: fn(CpuId), pub offline: fn(CpuId), pub dead: fn(CpuId) }
+pub fn register_step(step: Step);
 ```
 
+- `cpu_down` unplugs a CPU from the running system and `cpu_up` starts it again:
+  a write to `/sys/devices/system/cpu/cpu<N>/online` (`power/src/cpu_online.rs`).
+  The boot CPU stays, as does every CPU of a machine whose architecture installed
+  no `PhysicalHooks` (`hotpluggable`). `Busy` means that a realtime reservation is
+  bound to the CPU, that every other CPU is isolated, or that the CPU's executor
+  stayed in one poll for 2 s; then the CPU goes on as before.
+- The order is Linux's. The steps' `offline` runs while the CPU still runs tasks
+  (cpufreq). The caller leaves the CPU, whose executor then stops between two
+  polls. Its tasks move, its device interrupts move (`PhysicalHooks::dying`), and
+  it leaves the online CPUs. After a grace period of RCU nobody waits for it for a
+  call or a TLB flush any more. It gives back its slab magazines, masks its
+  interrupts for good and says so (`cpuhp_report_idle_dead`); it is stopped, its
+  timers and RCU callbacks go to the caller, and the page caches are drained. The
+  steps' `dead` is last. `cpu_up` starts the CPU, takes its managed interrupts
+  back and calls the steps' `online`.
+- A task that may run on no other CPU still leaves (`select_fallback_rq`). A user
+  task gets its cpuset's CPUs, or all where those are offline too, and loses what
+  it asked for with `sched_setaffinity`. A bound kernel task, such as a worker of
+  the CPU's workqueue pools, runs on the housekeeping CPUs until the CPU is back
+  and then returns to it (`unbind_worker`, `rebind_workers`). So does a task whose
+  cpuset has no other CPU.
+- `cpu_bring_up` and `cpu_take_offline` change the scheduler's view alone. The CPU
+  halts between two polls, is not stopped and still takes interrupts.
 - The implementation publishes `Draining` and waits for a target-CPU
   between-polls acknowledgement before inspecting its queue. The target's
   run loop cannot overwrite a lifecycle state with a late Active/Idle edge and
   remains logically parked while Draining/Offline. A bounded acknowledgement
-  timeout or a pinned task returns `HotPlugError::Busy`; otherwise the core
+  timeout or a realtime reservation returns `HotPlugError::Busy`; otherwise the core
   migrates the queue without holding source and destination locks together
   before publishing `Offline`. Its hrtimers, its timer-wheel timers and the
   objects it retired to RCU (`rcu::migrate_callbacks`) move to the calling CPU.
@@ -2328,11 +2358,6 @@ pub fn cpu_take_offline(id: CpuId, cap: &Cap<CpuLifecycle, Invoke>)
   perf counters (`narf_lib::perf::cpu_down`); once it runs again its events go
   back on them (`cpu_up`). Going offline also ends the perf events of that CPU
   (Linux `perf_event_exit_cpu`); parking and stopping alone does not.
-- Architecture startup (`INIT-SIPI-SIPI` / `PSCI CPU_ON`) and physical park are
-  integration gates. Logical queue drain completion is not proof firmware has
-  powered the CPU down.
-- Used by `power/` (when that lands) for suspend/resume and by
-  stress testing in `verification/`.
 
 Frequency control is deliberately not part of `Scheduler`. Scheduling classes
 express ordering, deadlines, and latency intent; the core publishes CPU/load
@@ -2377,7 +2402,10 @@ control callback.
 ```rust
 pub fn cpu_park(id: CpuId, cap: &Cap<CpuLifecycle, Invoke>) -> Result<(), HotPlugError>;
 pub fn cpu_unpark(id: CpuId, cap: &Cap<CpuLifecycle, Invoke>) -> Result<(), HotPlugError>;
-pub struct PhysicalHooks { pub stop: unsafe fn(u32), pub restart: unsafe fn(u32) -> bool }
+pub struct PhysicalHooks {
+    pub stop: unsafe fn(u32), pub restart: unsafe fn(u32) -> bool,
+    pub dying: fn(u32), pub starting: fn(u32),         // cpu_down and cpu_up alone
+}
 pub fn set_physical_hooks(hooks: PhysicalHooks);       // installed by frame/ after start_aps
 pub unsafe fn stop_parked(id: CpuId) -> bool;          // x86_64: INIT, then smp::mark_offline
 pub unsafe fn restart_parked(id: CpuId) -> bool;       // x86_64: trampoline again, INIT-SIPI-SIPI

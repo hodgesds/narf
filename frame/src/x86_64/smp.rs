@@ -658,11 +658,13 @@ pub unsafe fn start_aps() -> u32 {
             }
         }
     }
-    // Hibernation stops parked APs and starts them again through these.
+    // Hibernation and CPU hotplug stop APs and start them again through these.
     narf_scheduler::cpu_lifecycle::set_physical_hooks(
         narf_scheduler::cpu_lifecycle::PhysicalHooks {
             stop: stop_ap,
             restart: restart_ap,
+            dying: ap_dying,
+            starting: ap_starting,
         },
     );
     started
@@ -703,6 +705,19 @@ unsafe fn stop_ap(logical: u32) {
     // SAFETY: a valid APIC id; INIT resets only that core.
     unsafe { narf_interrupts::x86_64::apic::send_init_ipi(apic) };
     delay_us(10_000);
+}
+
+/// `fixup_irqs`: the device interrupts of an AP that goes offline move to other
+/// CPUs. It takes those that are on their way (`mdelay(1)`).
+fn ap_dying(logical: u32) {
+    let _ = narf_interrupts::affinity::irq_migrate_all_off_cpu(logical as usize);
+    delay_us(1_000);
+}
+
+/// `irq_affinity_online_cpu`: managed interrupts of an AP that is back start
+/// again.
+fn ap_starting(logical: u32) {
+    let _ = narf_interrupts::affinity::irq_affinity_online_cpu(logical as usize);
 }
 
 /// Start a stopped AP again with INIT-SIPI-SIPI and wait up to 1 s for it to

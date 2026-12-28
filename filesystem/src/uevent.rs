@@ -85,6 +85,10 @@ pub enum UeventAction {
     Unbind,
     /// The device got another name. Linux: `KOBJ_MOVE`.
     Move,
+    /// A CPU, say, can be used again. Linux: `KOBJ_ONLINE`.
+    Online,
+    /// And cannot any more.        Linux: `KOBJ_OFFLINE`.
+    Offline,
 }
 
 impl UeventAction {
@@ -97,6 +101,8 @@ impl UeventAction {
             UeventAction::Bind => "bind",
             UeventAction::Unbind => "unbind",
             UeventAction::Move => "move",
+            UeventAction::Online => "online",
+            UeventAction::Offline => "offline",
         }
     }
 }

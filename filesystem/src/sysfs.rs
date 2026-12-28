@@ -1234,6 +1234,36 @@ pub fn kobject_add_fallible_writable_attr<F, G>(
     kobj.store_attrs.lock().insert(name, Arc::new(store));
 }
 
+/// Have every text attribute that `kobj` has now ask `ready` before it is read or
+/// written, and fail with its error, as cpufreq's `show` and `store` do for an
+/// inactive policy.
+pub fn kobject_guard_attrs<F>(kobj: &Kobject, ready: F)
+where
+    F: Fn() -> Result<(), FsError> + Send + Sync + 'static,
+{
+    let ready = Arc::new(ready);
+    for name in kobj.attr_names() {
+        let show = kobj.attrs.lock().get(name).cloned();
+        if let Some(show) = show {
+            let ready = ready.clone();
+            let guarded: FallibleAttrShow = Arc::new(move || {
+                ready()?;
+                show()
+            });
+            kobj.attrs.lock().insert(name, guarded);
+        }
+        let store = kobj.store_attrs.lock().get(name).cloned();
+        if let Some(store) = store {
+            let ready = ready.clone();
+            let guarded: AttrStore = Arc::new(move |data: &[u8]| {
+                ready()?;
+                store(data)
+            });
+            kobj.store_attrs.lock().insert(name, guarded);
+        }
+    }
+}
+
 /// Install a writable `uevent` attr on `kobj`: `show()` returns `body`, and
 /// `store()` — what `udevadm trigger` / `echo add > uevent` writes — parses
 /// the verb and re-broadcasts a netlink uevent for `kobj`.
@@ -1273,6 +1303,8 @@ pub(crate) fn uevent_action_from_write(data: &[u8]) -> UeventAction {
         "bind" => UeventAction::Bind,
         "unbind" => UeventAction::Unbind,
         "move" => UeventAction::Move,
+        "online" => UeventAction::Online,
+        "offline" => UeventAction::Offline,
         _ => UeventAction::Change,
     }
 }
