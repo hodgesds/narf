@@ -367,7 +367,10 @@ impl Edp {
     /// may show the stream anyway.
     async fn enable_link(&mut self, loader: &mut Loader) -> Result<(), Error> {
         self.panel.power_on(loader).await?;
-        match self.source.retrain(loader, self.panel.link()).await {
+        self.panel.identify(loader).await;
+        let trained = self.source.retrain(loader, self.panel.link()).await;
+        self.panel.restore_level(loader).await;
+        match trained {
             Err(
                 error @ (crate::amdgpu_dp_training::Error::ClockRecovery
                 | crate::amdgpu_dp_training::Error::Equalization),
@@ -1089,6 +1092,7 @@ impl Pipeline {
             }
         };
         if let Output::Edp(edp) = &mut self.output {
+            edp.panel.stop_self_refresh(loader).await;
             record(edp.panel.backlight_off(loader).await.map_err(Error::Link));
         }
         record(self.opp.set_blank(true).map_err(Error::Hardware));

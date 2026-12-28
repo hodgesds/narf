@@ -812,13 +812,13 @@ impl Panel {
         );
         let lit = registers.lit(picture.pipe, size, external)?;
         let image = registers.image()?;
-        let route = crate::amdgpu::with_controller(|gpu| {
+        let (route, device) = crate::amdgpu::with_controller(|gpu| {
             let paths = inventory::display_paths(gpu, gpu.vbios.as_ref()?.bytes()).ok()?;
-            route(&paths, &lit)
+            Some((route(&paths, &lit)?, gpu.chip.did))
         })
         .flatten()
         .ok_or(Why::Board)?;
-        let link = amdgpu_edp::Panel::read(loader, route, lit.lanes)
+        let link = amdgpu_edp::Panel::read(loader, route, lit.lanes, device)
             .await
             .map_err(Why::Panel)?;
         let mode = Mode {

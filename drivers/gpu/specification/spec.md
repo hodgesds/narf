@@ -17126,7 +17126,8 @@ The display goes off before the engines and comes back after them
 panel's mode from firmware, so `Panel::read` reads it back while it is lit,
 before each sleep: the timing from the OTG, the phase and modulo of the DP DTO,
 encoder, depth and lanes, and from the panel itself its link rate, LINK_RATE_SET
-index, spread and receiver caps, then the backlight's PWM registers from DMCUB.
+index, spread and receiver caps, how it takes its level and which one it has
+(PWM from DMCUB, else AMD's or eDP's own registers over AUX).
 It also proves that this driver can set the mode, and keeps an image of the
 registers that firmware set once and no mode set writes. The panel keeps its
 power, with a dark pipe and one log line that names the reason (`Why`), if
@@ -17134,14 +17135,14 @@ power, with a dark pipe and one log line that names the reason (`Why`), if
   uses DSC, FEC or YCbCr;
 - a pipe runs that is neither the panel's nor NARF's external stream;
 - the board names no panel with AUX and hot plug on that encoder;
-- the panel does not answer, its link is not up, or it refreshes itself (PSR,
-  Panel Replay);
-- its level is set over AUX, which includes every OLED panel;
+- the panel does not answer, or its link is not up;
 - no power sequencer reports its power;
 - the clock manager or the mode math refuses the mode.
 
 The sleep then follows Linux's last mode set (`dcn31_reset_back_end_for_pipe`):
-the external stream off; backlight off, stream blank, the receiver's end of the
+the external stream off; a panel that refreshes itself (PSR, Panel Replay) told
+to stop; backlight off, by the pin and over AUX, with 150 ms more for OLED;
+stream blank, the receiver's end of the
 picture (T9), receiver asleep, OTG off, PHY off, panel power off; the clocks of
 the pipes off and their domains gated; PMFW allowed every Z state, DTBCLK off,
 the idle optimizations of no display, and low clocks (`dcn314_update_clocks`),
@@ -17155,11 +17156,13 @@ permissions taken back; the table that names a watermark set for each DCFCLK
 every register of the image that lost its value written
 back, with the domains on in between; then a full mode set. The PWM registers
 come first, the pipe and its timing next, the panel's power at least 500 ms after
-it went off (T12), the hot plug line (300 ms at most), link training on the very
-link from before (four attempts and no fallback, as in Linux), the stream, the
-newest picture, the backlight once the panel reports the picture (T7), and the
-dither of the pipe as it was. The
-panel gets the scrambler reset mode that DP_DPHY_INTERNAL_CTRL really holds, as
+it went off (T12), the hot plug line (300 ms at most), the source's identity in
+DPCD 0x300 (`dpcd_set_source_specific_data`), link training on the very link from
+before (four attempts and no fallback, as in Linux), the level of a panel that
+takes it over AUX (`edp_set_backlight_level_nits`), the stream, the newest
+picture, the backlight once the panel reports the picture (T7), and the dither of
+the pipe as it was. Self refresh stays off: nothing here runs the source's half
+of it. The panel gets the scrambler reset mode that DP_DPHY_INTERNAL_CTRL really holds, as
 the PSP may lock it. A link that does not train still gets the stream, as in
 Linux. A wake that fails starts again from DMCUB, three times, and then every 2 s
 up to ten times beside the running system. The external stream comes back if a
@@ -17169,8 +17172,7 @@ there now.
 The PCI function is not touched. amdgpu uses neither D3 nor BACO in s0ix.
 
 LINUX-GAP: Linux also does this around s0ix on this chip, and NARF does not:
-panels with an AUX level, PSR or Panel Replay go off too; the PSP is asked to
-unlock ASSR; IH, HDP,
+the PSP is asked to unlock ASSR; IH, HDP,
 MMHUB and ATHUB have clock gating. None of the display part ran on hardware.
 
 S3 and S4 are refused before the hardware is touched. The entry

@@ -25,6 +25,8 @@ struct Board {
     hpd_at: u64,
     powered: bool,
     steps: Vec<Step>,
+    /// Every DPCD write in full.
+    written: Vec<(u32, Vec<u8>)>,
 }
 const PWM: [u32; 4] = [0x8000_1234, 0xffff, 0x4, 0x5];
 impl Board {
@@ -48,10 +50,11 @@ impl Board {
             hpd_at: 0,
             powered: true,
             steps: Vec::new(),
+            written: Vec::new(),
         }
     }
     fn panel(&mut self) -> Result<Panel, Unknown> {
-        run(Panel::read(self, route(), 4))
+        run(Panel::read(self, route(), 4, 0x1900))
     }
 }
 impl Phy for Board {
@@ -74,6 +77,7 @@ impl Phy for Board {
             data.copy_from_slice(&self.dpcd[at..at + data.len()]);
         } else {
             self.steps.push(Step::Sink(address, data[0]));
+            self.written.push((address, data.to_vec()));
         }
         Ok(())
     }
@@ -168,17 +172,11 @@ kernel_test_in!("drivers/gpu/edp", edp_reads_the_lit_panel);
 
 /// What this driver cannot set up again keeps the panel lit.
 fn edp_declines_a_panel_it_cannot_light_again() -> TestResult {
-    let cases: [(&[(usize, u8)], Unknown); 7] = [
+    let cases: [(&[(usize, u8)], Unknown); 3] = [
         // No symbol lock on lane 1. Three lanes set. No such rate.
         (&[(0x202, 0x37)], Unknown::Link),
         (&[(0x101, 0x83)], Unknown::Link),
         (&[(0x12, 1)], Unknown::Link),
-        // PSR and Panel Replay, supported and on.
-        (&[(0x70, 1), (0x170, 1)], Unknown::SelfRefresh),
-        (&[(0xb0, 1), (0x1b0, 1)], Unknown::SelfRefresh),
-        // An OLED panel, and a level in DPCD.
-        (&[(0x317, 0x10)], Unknown::AuxBacklight),
-        (&[(0x721, 2)], Unknown::AuxBacklight),
     ];
     for (writes, why) in cases {
         let mut board = Board::new();
@@ -188,12 +186,6 @@ fn edp_declines_a_panel_it_cannot_light_again() -> TestResult {
         if board.panel() != Err(why) {
             return TestResult::Fail("a panel that needs more was accepted");
         }
-    }
-    // Support alone is no reason.
-    let mut board = Board::new();
-    board.dpcd[0x70] = 1;
-    if board.panel().is_err() {
-        return TestResult::Fail("PSR that is off was a reason");
     }
     TestResult::Pass
 }
@@ -262,3 +254,144 @@ fn edp_power_sequence_keeps_the_panels_times() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/gpu/edp", edp_power_sequence_keeps_the_panels_times);
+
+/// A panel that refreshes itself is told to stop before its power goes. One
+/// that only could is left alone.
+fn edp_stops_a_panel_that_refreshes_itself() -> TestResult {
+    for (capability, enable, on) in [
+        (0x70, 0x170, true),
+        (0xb0, 0x1b0, true),
+        (0x70, 0x170, false),
+    ] {
+        let mut board = Board::new();
+        board.dpcd[capability] = 1;
+        board.dpcd[enable] = u8::from(on);
+        let Ok(panel) = board.panel() else {
+            return TestResult::Fail("the panel was declined");
+        };
+        run(panel.stop_self_refresh(&mut board));
+        let want = if on {
+            vec![Step::Sink(enable as u32, 0)]
+        } else {
+            vec![]
+        };
+        if board.steps != want {
+            return TestResult::Fail("self refresh");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/gpu/edp", edp_stops_a_panel_that_refreshes_itself);
+
+/// An OLED panel with AMD's level registers: the source names itself first, the
+/// level goes in after the training, the backlight goes on and off over AUX as
+/// well, with the panel's own waits.
+fn edp_oled_panel_gets_its_level_back() -> TestResult {
+    use Step::{Sequencer, Sink, Sleep, Transmitter};
+    let mut board = Board::new();
+    board.dpcd[0x317] = 0x10;
+    board.dpcd[0x320..0x324].copy_from_slice(&200_000u32.to_le_bytes());
+    let Ok(mut panel) = board.panel() else {
+        return TestResult::Fail("an OLED panel was declined");
+    };
+    // The PWM pin tells nothing here.
+    panel.backlight = false;
+    if run(panel.backlight_off(&mut board)).is_err()
+        || board.steps
+            != [
+                Sequencer(BACKLIGHT_OFF),
+                Transmitter(BACKLIGHT_OFF),
+                Sink(0x32f, 0),
+                Sleep(150),
+            ]
+    {
+        return TestResult::Fail("the backlight off");
+    }
+    board.steps.clear();
+    board.written.clear();
+    run(async {
+        panel.identify(&mut board).await;
+        panel.restore_level(&mut board).await;
+        panel.backlight_on(&mut board).await
+    })
+    .unwrap();
+    let want: [(u32, Vec<u8>); 8] = [
+        (0x300, vec![0, 0, 0x1a]),
+        (0x303, vec![0x00, 0x19, 0, 0, 0, 0, 23, 0, 0]),
+        (0x340, vec![80]),
+        (0x721, vec![0]),
+        (0x320, vec![0x40, 0x0d, 0x03, 0, 0, 0]),
+        (0x32e, vec![1]),
+        (0x32f, vec![1]),
+        (0x32f, vec![1]),
+    ];
+    if board.written != want {
+        return TestResult::Fail("the level");
+    }
+    let rest: Vec<Step> = board
+        .steps
+        .iter()
+        .copied()
+        .filter(|step| !matches!(step, Sink(..)))
+        .collect();
+    if rest
+        != [
+            Sleep(30),
+            Sleep(50),
+            Sequencer(BACKLIGHT_ON),
+            Transmitter(BACKLIGHT_ON),
+            Sleep(100),
+        ]
+    {
+        return TestResult::Fail("the waits");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/gpu/edp", edp_oled_panel_gets_its_level_back);
+
+/// The registers of the level follow the kind of the panel.
+fn edp_level_goes_to_the_registers_the_panel_uses() -> TestResult {
+    let level = Level {
+        caps: 0x10,
+        luminance: true,
+        source: ([0; 4], 0),
+        display: [1, 0x02, 0x12, 0x34],
+        target: [0x40, 0x0d, 0x03],
+    };
+    // An OLED panel with the luminance of eDP 1.5.
+    if level.writes()
+        != [
+            (0x32e, vec![0]),
+            (0x721, vec![0x82]),
+            (0x734, vec![0x40, 0x0d, 0x03]),
+        ]
+    {
+        return TestResult::Fail("a luminance");
+    }
+    // A report that makes no sense gives Linux's 150 nits.
+    let dark = Level {
+        target: [1, 0, 0],
+        ..level
+    };
+    if dark.millinits() != 150_000 {
+        return TestResult::Fail("the default level");
+    }
+    // An LCD panel that firmware dims over AUX keeps mode and brightness.
+    let dimmed = Level {
+        caps: 0,
+        luminance: false,
+        ..level
+    };
+    if dimmed.writes() != [(0x721, vec![0x02]), (0x722, vec![0x12, 0x34])] {
+        return TestResult::Fail("a DPCD brightness");
+    }
+    // A PWM panel gets no level over AUX.
+    if !Level::default().writes().is_empty() {
+        return TestResult::Fail("a PWM panel");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/edp",
+    edp_level_goes_to_the_registers_the_panel_uses
+);
