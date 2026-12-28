@@ -1849,20 +1849,36 @@ pub struct TaskSpec {
     the move is immediate; otherwise it is the nearest one and the move
     happens on the fourth consecutive pass that finds the same imbalance
     (`imbalanced_active_balance`: `nr_balance_failed > cache_nice_tries + 2`).
-  - *Misfit* (`update_misfit_status`, `group_misfit_task`): on CPUs of unequal
-    capacity, the task no longer fits its CPU, it may use a bigger one, and a
-    CPU on an idle core has more than about 5% more left than any CPU of the
-    task's core. The one with the most is the destination, at once
-    (`migrate_misfit`).
 
-  Nothing moves when every core is busy: siblings stay paired, and a task is
-  never moved to a lower ranked core except to leave a shared one. The tick
+  On CPUs of unequal capacity the tick also looks after a *misfit*
+  (`scheduler/src/cpu_capacity/misfit.rs`; Linux `update_misfit_status`,
+  `group_misfit_task`), whether or not other tasks are queued beside it: a task
+  that no longer fits its CPU and may use a bigger one. The idle CPUs balance for
+  it in the order of `_nohz_idle_balance`: the first idle CPU of the machine
+  looks after all of them, from the one after itself on, and itself last. Each
+  goes up its domains (threads, cache, node, nodes) until in one of them another
+  CPU of its group is the one to balance (`should_we_balance`). In a domain
+  whose CPUs differ it takes the misfit with the most load from the group with
+  the biggest one, if its own group has spare capacity, it has more than about
+  5% more left than any CPU of that group, and no group is overloaded. In a
+  domain of equal CPUs it takes a task that is alone on a CPU which has lost more
+  than a seventh of its capacity (`sched_reduced_capacity`), if it has as much
+  more left. The first CPU whose pass ends at this task is the destination, at
+  once (`migrate_misfit`). It is not always the biggest one, and it may be the
+  other thread of a busy core. A CPU that runs out of work and finds none queued
+  makes the same pass for itself (`sched_balance_newidle`), without
+  `should_we_balance`, and leaves its number with the CPU that has the task,
+  whose next tick answers.
+
+  Otherwise nothing moves when every core is busy: siblings stay paired, and a
+  task is never moved to a lower ranked core except to leave a shared one. The tick
   records the destination in its CPU's own state (`rq->active_balance`,
   `rq->push_cpu`) and requests a reschedule; the executor carries the move
   out where it owns the slot again, at poll return (or, for a task a direct
   handoff ran, at the top of its next round), through the ordinary
   `enqueue_on(.., Migrated)` path, after re-checking that the destination is
-  still an idle CPU on an idle core, that the task's current affinity and the
+  still an idle CPU on an idle core (for a misfit, an idle CPU whose core takes
+  the task's cookie), that the task's current affinity and the
   steal strategy's `allow_steal` admit it, and that the slot is dispatchable.
   The cache-hot window does not apply (`LBF_ACTIVE_LB`). A task that slept,
   exited or was pulled in between is not moved. The state is written only by
@@ -1974,9 +1990,9 @@ them, as Linux's kernel threads are.
   woken for, only a task that its core lets it run: by the enqueuer or waker
   (`kick_idle_puller`) and by the tick (`idle_pull_mask`) alike. On CPUs of unequal
   capacity a wakee goes only to an idle CPU that it fits by its cookie too
-  (`select_idle_by_capacity`). A misfit or packed task is pushed to an idle core,
-  which takes any cookie. A deadline task goes by capacity and deadline alone, as
-  in Linux, for it takes the core from every other class. Fork and exec placement
+  (`select_idle_by_capacity`). A packed task is pushed to an idle core, which
+  takes any cookie, and a misfit to an idle CPU whose core takes its own. A
+  deadline task goes by capacity and deadline alone, as in Linux, for it takes the core from every other class. Fork and exec placement
   skips groups and CPUs that the task does not fit (`sched_group_cookie_match`,
   `fork_balance::Request::fits`). A kernel task is placed without a cookie,
   whoever spawns it, as Linux forks it from `kthreadd`. A forced idle CPU is not an
