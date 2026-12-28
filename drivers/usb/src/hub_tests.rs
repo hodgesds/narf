@@ -759,8 +759,9 @@ fn smoke_hub_tt_request_encodings() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/usb/hub", smoke_hub_tt_request_encodings);
-fn smoke_hub_tt_port_selection() -> TestResult {
-    let hub = |speed, interface_protocol| UsbHub {
+
+fn plain_hub(speed: PortSpeed) -> UsbHub {
+    UsbHub {
         slot_id: 7,
         iface_num: 0,
         descriptor: HubDescriptor {
@@ -771,10 +772,18 @@ fn smoke_hub_tt_port_selection() -> TestResult {
             device_removable: 0,
         },
         speed,
-        device_protocol: interface_protocol,
+        device_protocol: 0,
         interface_alt: 0,
-        interface_protocol,
+        interface_protocol: 0,
         status: None,
+    }
+}
+
+fn smoke_hub_tt_port_selection() -> TestResult {
+    let hub = |speed, interface_protocol| UsbHub {
+        device_protocol: interface_protocol,
+        interface_protocol,
+        ..plain_hub(speed)
     };
     // Multiple-TT high-speed hub: TT port is the downstream port.
     let multi = hub(PortSpeed::High, HUB_PROTOCOL_MULTI_TT);
@@ -822,3 +831,129 @@ fn smoke_hub_super_speed_link_state() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/usb/hub", smoke_hub_super_speed_link_state);
+
+/// A hub with one port that matters. Its status changes with each reset.
+struct ResetPort {
+    status: IrqSafeSpinLock<u32>,
+    after_hot: u32,
+    after_warm: u32,
+    /// The features set and cleared, in order.
+    features: IrqSafeSpinLock<Vec<(u8, u16)>>,
+}
+
+impl ResetPort {
+    fn new(status: u32, after_hot: u32, after_warm: u32) -> Self {
+        Self {
+            status: IrqSafeSpinLock::new(status),
+            after_hot,
+            after_warm,
+            features: IrqSafeSpinLock::new(Vec::new()),
+        }
+    }
+
+    fn sets(&self) -> Vec<u16> {
+        let features = self.features.lock();
+        let set = features.iter().filter(|f| f.0 == REQ_SET_FEATURE);
+        set.map(|f| f.1).collect()
+    }
+}
+
+impl HubTransport for ResetPort {
+    async fn read<'a>(
+        &'a self,
+        _slot: u8,
+        request: HubRequest,
+        data: &'a mut [u8],
+    ) -> Result<usize, xhci::XhciError> {
+        if request.code != REQ_GET_STATUS || data.len() != 4 {
+            return Err(xhci::XhciError::CmdFailed(6));
+        }
+        data.copy_from_slice(&self.status.lock().to_le_bytes());
+        Ok(4)
+    }
+
+    async fn write(&self, _slot: u8, request: HubRequest) -> Result<usize, xhci::XhciError> {
+        self.features.lock().push((request.code, request.value));
+        match (request.code, request.value) {
+            (REQ_SET_FEATURE, PORT_RESET) => *self.status.lock() = self.after_hot,
+            (REQ_SET_FEATURE, BH_PORT_RESET) => *self.status.lock() = self.after_warm,
+            (REQ_CLEAR_FEATURE, C_PORT_CONNECTION) => *self.status.lock() &= !(1 << 16),
+            _ => {}
+        }
+        Ok(0)
+    }
+
+    async fn configure_status(&self, _: u8, _: EndpointConfig) -> Result<(), xhci::XhciError> {
+        Ok(())
+    }
+
+    fn arm_status(&self, _: u8, _: u8, _: u32) -> Result<(), xhci::XhciError> {
+        Ok(())
+    }
+}
+
+/// `hub_port_reset`: a SuperSpeed port that hangs in SS.Inactive or in
+/// compliance mode gets a warm reset, also when a hot reset left it so. A
+/// port of a USB 2 hub never does.
+fn smoke_hub_port_reset_is_warm_when_the_link_hangs() -> TestResult {
+    use PortSpeed::{High, Super};
+    let inactive = u32::from(LINK_INACTIVE) << PSTAT_LINK_SHIFT;
+    let compliance = u32::from(LINK_COMPLIANCE) << PSTAT_LINK_SHIFT;
+    // Connected and enabled, in U0.
+    let good = 0b11;
+    type Case = (PortSpeed, u32, u32, u32, &'static [u16], bool);
+    let cases: [Case; 7] = [
+        (Super, 1 | inactive, good, good, &[28], true),
+        (Super, compliance, good, good, &[28], true),
+        (Super, 1, good, 0, &[4], true),
+        (Super, 1, 1 | compliance, good, &[4, 28], true),
+        // The device went away with the reset.
+        (Super, 1 | inactive, good, 0, &[28], false),
+        (High, 1 | inactive, good, 0, &[4], true),
+        // A connection that keeps bouncing.
+        (High, 1, good | 1 << 16, 0, &[4; 5], false),
+    ];
+    for (speed, status, after_hot, after_warm, sets, works) in cases {
+        let port = ResetPort::new(status, after_hot, after_warm);
+        let hub = plain_hub(speed);
+        let result = narf_scheduler::block_on_spin(hub.port_reset_transport(
+            &port,
+            1,
+            SHORT_RESET_MS,
+            false,
+        ));
+        if port.sets() != sets || result.is_ok() != works {
+            return TestResult::Fail("the wrong reset for the state of the link");
+        }
+        let acked = |change| port.features.lock().contains(&(REQ_CLEAR_FEATURE, change));
+        if works && (!acked(C_PORT_RESET) || acked(C_BH_PORT_RESET) != hub.is_super_speed()) {
+            return TestResult::Fail("the changes of the reset stayed set");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/hub",
+    smoke_hub_port_reset_is_warm_when_the_link_hangs
+);
+
+/// `port_event`: a port that hangs without a device is freed by the walk,
+/// which then sees the device. One that hangs with its device has the device
+/// enumerated again.
+fn smoke_hub_walk_frees_a_hanging_port() -> TestResult {
+    let mut hub = plain_hub(PortSpeed::Super);
+    hub.descriptor.num_ports = 1;
+    let compliance = u32::from(LINK_COMPLIANCE) << PSTAT_LINK_SHIFT;
+    let port = ResetPort::new(compliance, 0, 0b11 | 1 << 16);
+    let walk = narf_scheduler::block_on_spin(hub.walk_downstream_ports_transport(&port, 0));
+    if port.sets() != [BH_PORT_RESET] || walk.connected != [1] || walk.reconnected != 1 << 1 {
+        return TestResult::Fail("the walk left a port in compliance mode");
+    }
+    let port = ResetPort::new(1 | u32::from(LINK_INACTIVE) << PSTAT_LINK_SHIFT, 0, 0);
+    let walk = narf_scheduler::block_on_spin(hub.walk_downstream_ports_transport(&port, 0));
+    if !port.sets().is_empty() || walk.dropped != 1 << 1 {
+        return TestResult::Fail("a device behind a hanging link stayed attached");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/hub", smoke_hub_walk_frees_a_hanging_port);
