@@ -998,7 +998,7 @@ impl<'a> Oif<'a> {
 /// [`find_in`] for a socket bound to the device `oif`: the most specific route
 /// out of that device (`ip6_route_output_flags` with `sk_bound_dev_if`).
 /// Without one, `dst` is not reachable.
-pub(crate) fn find_on_in(
+pub fn find_on_in(
     net_ns_id: u64,
     dst: &[u8; 16],
     oif: &str,

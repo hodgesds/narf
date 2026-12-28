@@ -59,7 +59,7 @@ fn source_of(addr: &[u8; 16]) -> [u8; 16] {
 
 pub(super) static INET6_DGRAM_BOUND: IrqSafeSpinLock<Option<DgramMap>> = IrqSafeSpinLock::new(None);
 
-type Inet6Peer = ([u8; 16], u16, u32);
+pub(super) type Inet6Peer = ([u8; 16], u16, u32);
 /// An IPv4 address and a port.
 type Name4 = (u32, u16);
 
@@ -273,7 +273,7 @@ fn egress_of(
 }
 
 /// `ip6_dst_lookup_tail`: nothing leads to where a datagram should go.
-fn no_route(ns: u64) -> SockError {
+pub(super) fn no_route(ns: u64) -> SockError {
     narf_net::ipv6::mib::no_route(ns);
     SockError::NetUnreach
 }

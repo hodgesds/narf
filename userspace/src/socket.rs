@@ -49,6 +49,7 @@ pub(crate) mod can;
 mod cgroup_tests;
 mod flow_label;
 mod inet6_dgram;
+mod inet6_raw;
 mod inet_connect;
 mod inet_dgram;
 mod inet_listen;
@@ -11861,9 +11862,12 @@ impl SocketFile {
                             ..
                         } => {
                             let dest = if let Some(d) = explicit {
-                                d
+                                match inet6_raw::named(d, *protocol) {
+                                    Ok(d) => d,
+                                    Err(e) => return SocketOpResult::Err(e),
+                                }
                             } else if let Some(p) = peer {
-                                (p.0, p.1, 0)
+                                (p.0, 0, 0)
                             } else {
                                 return SocketOpResult::Err(SockError::DestAddrReq);
                             };
@@ -11872,6 +11876,7 @@ impl SocketFile {
                         _ => return SocketOpResult::Err(SockError::InvalidArg),
                     }
                 };
+                let dest = inet6_raw::or_loopback(dest);
                 const LOOPBACK_V6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
                 if dest.0 == LOOPBACK_V6 {
                     match narf_net::ipv6_stack::raw_passes_loopback(
@@ -11904,13 +11909,6 @@ impl SocketFile {
                 if protocol == IPPROTO_ICMPV6 {
                     let net_ns_id = self.net_ns_id();
                     let options = self.options.lock().clone();
-                    let iface_name = if dest.2 != 0 {
-                        sockopt::ifindex_name(net_ns_id, dest.2)
-                    } else if options.bindtodevice_index != 0 {
-                        sockopt::ifindex_name(net_ns_id, options.bindtodevice_index)
-                    } else {
-                        None
-                    };
                     // `rawv6_sendmsg`.
                     let flow = narf_net::ipv6::route::Flow6 {
                         by: self.route_by6(&options),
@@ -11919,53 +11917,21 @@ impl SocketFile {
                         prefs: options.ext.ipv6_srcprefs,
                         ..Default::default()
                     };
-                    let (iface_name, nexthop) = match iface_name {
-                        Some(name) => (name, None),
-                        None => {
-                            match narf_net::ipv6::route::find_in(net_ns_id, &dest.0, None, &flow) {
-                                Ok(narf_net::ipv6::route::NextHop::Direct(iface)) => {
-                                    (iface, Some(dest.0))
-                                }
-                                Ok(narf_net::ipv6::route::NextHop::Gateway { iface, gateway }) => {
-                                    (iface, Some(gateway))
-                                }
-                                Err(Some(errno)) => {
-                                    return SocketOpResult::Err(SockError::from_stack(errno));
-                                }
-                                Ok(narf_net::ipv6::route::NextHop::Unreachable) | Err(None) => {
-                                    let first = narf_net::iface::snapshot_all_in(net_ns_id)
-                                        .into_iter()
-                                        .find(|e| e.name != "lo")
-                                        .map(|e| e.name)
-                                        .unwrap_or_else(|| alloc::string::String::from("eth0"));
-                                    (first, None)
-                                }
-                            }
-                        }
-                    };
-                    let source = if local_addr != [0u8; 16] {
-                        local_addr
-                    } else {
-                        let prefs = options.ext.ipv6_srcprefs;
-                        narf_net::ipv6::addrs::source_preferring(
-                            net_ns_id,
-                            &iface_name,
-                            &dest.0,
-                            prefs,
-                        )
-                        .unwrap_or([0u8; 16])
+                    let way = match inet6_raw::way_to(net_ns_id, &dest, &options, &flow) {
+                        Ok(way) => way,
+                        Err(e) => return SocketOpResult::Err(e),
                     };
                     let hop_limit = if !buf.is_empty() && (133..=137).contains(&buf[0]) {
                         255
                     } else if options.ipv6_unicast_hops >= 0 {
                         options.ipv6_unicast_hops as u8
                     } else {
-                        narf_lib::sysctl::ipv6::hop_limit(net_ns_id, &iface_name)
+                        narf_lib::sysctl::ipv6::hop_limit(net_ns_id, &way.iface)
                     };
                     match narf_net::ipv6_stack::send_icmp6_prio_in(
                         net_ns_id,
-                        &iface_name,
-                        source,
+                        &way.iface,
+                        way.source,
                         dest.0,
                         buf,
                         hop_limit,
@@ -11978,7 +11944,7 @@ impl SocketFile {
                             // PROBE, INTERFACE and OMIT.
                             device_mtu: options.ipv6_mtu_discover >= 3,
                             by: flow.by,
-                            nexthop,
+                            nexthop: Some(way.nexthop),
                             flowinfo: u32::from(flow.by.tos) << 20,
                             auto_label: options.ext.ipv6_autoflowlabel.into(),
                         },
