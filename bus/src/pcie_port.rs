@@ -45,7 +45,8 @@
 //! of sitting dead until reboot. Widening the subtree walk past
 //! the named source function is the remainder.
 //!
-//! The interrupt only queues work. All three services call drivers,
+//! The interrupt takes the errors off the ports, which name one requester at a
+//! time, and queues work. All three services call drivers,
 //! reset their devices or wait for a link, which no interrupt
 //! handler may; Linux threads them too.
 //!
@@ -150,6 +151,9 @@ pub struct WiredPort {
     /// ECAM config base + DPC cap offset when the DPC service is
     /// wired, so `service_ports` can service `dpc_isr` per port.
     pub dpc: Option<(u64, u16)>,
+    /// The port and its AER cap offset when the AER service is wired,
+    /// so `port_isr` can take its errors off it.
+    pub aer: Option<(BusDevice, u16)>,
     /// ECAM config base + PCIe cap offset + slot caps for
     /// the resume slot rescan (#1847); `None` without
     /// hot-plug service.
@@ -299,9 +303,14 @@ static PORT_PASSES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU6
 
 /// The interrupt of every wired port. It is an MSI, so nothing has to be
 /// cleared here for it to end: what happened stays latched in the ports until
-/// the work reads it. The work may be pending already; it then sees this event
-/// too, since it is no longer pending once it begins to look.
+/// the work reads it. Errors are taken off the ports, since a port names the
+/// requester of one only (Linux `aer_irq`). The work may be pending already; it
+/// then sees this event too, since it is no longer pending once it begins to
+/// look.
 fn port_isr(_cookie: u64) -> narf_interrupts::dispatch::IrqStatus {
+    for (port, aer) in WIRED.lock().iter().filter_map(|port| port.aer) {
+        crate::pcie_aer_source::latch(&port, aer);
+    }
     // SAFETY: the work is a static.
     unsafe {
         narf_scheduler::workqueue::queue_work(
@@ -553,6 +562,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
         addr: device.addr,
         vector,
         services,
+        aer: aer_off.filter(|_| services.aer).map(|off| (device, off)),
         dpc: if services.dpc {
             dpc_off.map(|off| (cfg_phys, off))
         } else {
