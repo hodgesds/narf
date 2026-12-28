@@ -408,7 +408,8 @@ pub fn set_default(net_ns_id: u64, key: Key, v: i32) {
 }
 
 /// Set `conf.all.<key>`, and the values of `conf.default` and of every device of the
-/// namespace with it where Linux does that. Returns the devices, by the kernel's own
+/// namespace with it where Linux does that. `force_forwarding` is no setting for new
+/// devices, and ends on every device when `forwarding` does. Returns the devices, by the kernel's own
 /// names, whose value was off and is on now, or the other way round.
 pub fn set_all(net_ns_id: u64, key: Key, v: i32) -> Vec<String> {
     note(key, v);
@@ -428,10 +429,16 @@ pub fn set_all(net_ns_id: u64, key: Key, v: i32) -> Vec<String> {
     ) {
         return changed;
     }
-    net.default.values[key as usize] = v;
+    if key != Key::ForceForwarding {
+        net.default.values[key as usize] = v;
+    }
     for (name, dev) in &mut state.devices {
         if dev.net_ns_id != net_ns_id {
             continue;
+        }
+        // `addrconf_forward_change`.
+        if key == Key::Forwarding && v == 0 {
+            dev.conf.values[Key::ForceForwarding as usize] = 0;
         }
         let old = core::mem::replace(&mut dev.conf.values[key as usize], v);
         let differs = if key == Key::AddrGenMode {

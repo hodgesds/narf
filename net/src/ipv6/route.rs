@@ -247,6 +247,9 @@ struct Tables {
     others: TcbVec<(u32, Fib6)>,
     /// Which of them a packet is looked up in (`net->ipv6.fib6_rules_ops`).
     rules: RuleSet,
+    /// `RT6_TABLE_HAS_DFLT_ROUTER` of the main table: a default router was advertised
+    /// since the namespace became a router.
+    default_router: bool,
 }
 
 /// Where a route is: its table, and its place there.
@@ -273,6 +276,7 @@ impl Tables {
             main: PrefixTrie::new(),
             others: TcbVec::new(),
             rules: RuleSet::new(DEFAULT_RULES),
+            default_router: false,
         }
     }
 
@@ -692,6 +696,46 @@ pub(crate) fn clean_tohost_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) {
     forget_redirects(|ns, dst, r| {
         ns == net_ns_id && r.iface == iface && &r.target == addr && dst != addr
     });
+}
+
+/// `rt6_add_dflt_router`: a router of the namespace has advertised itself.
+pub(crate) fn has_default_router(net_ns_id: u64) {
+    ROUTES.of_mut(net_ns_id).lock().default_router = true;
+}
+
+/// `__rt6_purge_dflt_routers`: remove what routers advertised, their prefixes too, except
+/// for the routes of a device that still `listens` to them. Nothing goes unless one of them
+/// was a default router.
+pub(crate) fn purge_learned_in(net_ns_id: u64, listens: impl Fn(&str) -> bool) {
+    let mut deaf: Vec<String> = {
+        let routes = ROUTES.of(net_ns_id);
+        let mut tables = routes.lock();
+        if !core::mem::take(&mut tables.default_router) {
+            return;
+        }
+        let learned = tables.main.inner_first().filter(|r| r.learned);
+        learned.map(|r| r.route.iface.clone()).collect()
+    };
+    deaf.sort_unstable();
+    deaf.dedup();
+    deaf.retain(|iface| !listens(iface));
+    let gone = {
+        let routes = ROUTES.of(net_ns_id);
+        let mut tables = routes.lock();
+        let mut gone = Vec::new();
+        tables.main.retain(|r| {
+            let stays = !r.learned || deaf.binary_search(&r.route.iface).is_err();
+            if !stays {
+                gone.push(r.route.clone());
+            }
+            stays
+        });
+        gone
+    };
+    for route in gone {
+        tell(net_ns_id, RTM_DELROUTE, route);
+    }
+    forget_orphaned_redirects();
 }
 
 /// Remove the route [`learn_in`] installed, and what its router redirected:

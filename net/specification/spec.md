@@ -5406,6 +5406,11 @@ References (public-only, all IETF documents):
   is used only while no other route covers the destination, not even a less
   specific one; the router is asked again at most every `router_probe_interval` seconds
   (60, `rt6_probe`).
+- A namespace that becomes a router (`net.ipv6.conf.{all,<dev>}.forwarding`) forgets what
+  routers have advertised, their prefixes too, except for a device where `accept_ra` is 2
+  (`rt6_purge_dflt_routers`). `conf.all.force_forwarding` is for the devices that are
+  there, not for new ones, and ends with `conf.all.forwarding`; a netconf message about it
+  has the number of the device alone.
 - `net.ipv6.*`, `net.ipv6.route.*` and `net.ipv6.icmp.*` have a value for each network
   namespace (`narf_lib::sysctl::ipv6_net`), which starts with Linux's. `ipv6::icmp_limit`
   has `icmp.ratelimit` and `ratemask` for each destination beside the bucket of the node,

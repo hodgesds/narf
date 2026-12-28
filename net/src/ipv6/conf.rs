@@ -720,9 +720,7 @@ pub fn write(net_ns_id: u64, target: Target<'_>, key: Key, v: i32) -> Result<(),
         Key::IgnoreRoutesWithLinkdown => {
             set_told(net_ns_id, target, key, Changed::IgnoreLinkdown, v);
         }
-        Key::ForceForwarding => {
-            set_told(net_ns_id, target, key, Changed::ForceForwarding, v);
-        }
+        Key::ForceForwarding => set_force_forwarding(net_ns_id, target, v),
         Key::DisablePolicy => set_disable_policy(net_ns_id, target, v),
         Key::ProxyNdp => set_proxy_ndp(net_ns_id, target, v),
         _ => sysctl::store(net_ns_id, target, key, v),
@@ -739,9 +737,8 @@ fn place(target: Target<'_>) -> netconf::Place<'_> {
     }
 }
 
-/// `addrconf_fixup_linkdown`, `addrconf_sysctl_force_forwarding`: a setting that is
-/// told of, and that every device takes from `conf.all`. Returns the devices that it
-/// changed for.
+/// `addrconf_fixup_linkdown`: a setting that is told of, and that every device takes from
+/// `conf.all`. Returns the devices that it changed for.
 fn set_told(net_ns_id: u64, target: Target<'_>, key: Key, what: Changed, v: i32) -> Vec<String> {
     let differs = |old: i32| (old != 0) != (v != 0);
     match target {
@@ -788,6 +785,25 @@ fn set_forwarding(net_ns_id: u64, target: Target<'_>, v: i32) {
     }
     if v != 0 && target != Target::Default {
         super::ndp::purge_default_routers(net_ns_id);
+    }
+}
+
+/// `addrconf_sysctl_force_forwarding`: every device takes it from `conf.all`, new ones do
+/// not.
+fn set_force_forwarding(net_ns_id: u64, target: Target<'_>, v: i32) {
+    let what = Changed::ForceForwarding;
+    let Target::All = target else {
+        set_told(net_ns_id, target, Key::ForceForwarding, what, v);
+        return;
+    };
+    let old = sysctl::all(net_ns_id, Key::ForceForwarding);
+    if old == v {
+        return;
+    }
+    let devices = sysctl::set_all(net_ns_id, Key::ForceForwarding, v);
+    netconf::notify(net_ns_id, place(target), what);
+    for iface in &devices {
+        netconf::notify(net_ns_id, netconf::Place::Device(iface), what);
     }
 }
 

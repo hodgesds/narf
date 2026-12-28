@@ -27,7 +27,6 @@ const NETCONFA_FORWARDING: u16 = 2;
 const NETCONFA_MC_FORWARDING: u16 = 4;
 const NETCONFA_PROXY_NEIGH: u16 = 5;
 const NETCONFA_IGNORE_ROUTES_WITH_LINKDOWN: u16 = 6;
-const NETCONFA_FORCE_FORWARDING: u16 = 9;
 
 pub(super) const NETCONFA_IFINDEX_ALL: i32 = -1;
 pub(super) const NETCONFA_IFINDEX_DEFAULT: i32 = -2;
@@ -60,6 +59,7 @@ pub enum Changed {
     Everything,
     Forwarding,
     IgnoreLinkdown,
+    /// Which no message has the value of: that of a change says only where it is.
     ForceForwarding,
     ProxyNeigh,
 }
@@ -96,9 +96,6 @@ fn fill(
     if all || what == Changed::IgnoreLinkdown {
         let v = value(Key::IgnoreRoutesWithLinkdown);
         put(NETCONFA_IGNORE_ROUTES_WITH_LINKDOWN, v);
-    }
-    if all || what == Changed::ForceForwarding {
-        put(NETCONFA_FORCE_FORWARDING, value(Key::ForceForwarding));
     }
     frame_message(RTM_NEWNETCONF, flags, seq, 0, &body)
 }

@@ -214,10 +214,17 @@ fn forwarding_makes_a_router_and_is_told() -> TestResult {
             messages.iter().map(about).collect::<Vec<_>>()
         };
         let dev = iface::ifindex_of(NAME).map(|index| index as i32);
-        let body = crate::pkt_ipv6::router_advertisement(64, 0, 1800, 0, 0, &[]);
+        // With a prefix that is on the link: 64 bits, the flag L, for an hour.
+        let mut prefix = alloc::vec![3u8, 4, 64, 0x80];
+        for lifetime in [3600u32, 3600, 0] {
+            prefix.extend_from_slice(&lifetime.to_be_bytes());
+        }
+        prefix.extend_from_slice(&global(3, 0));
+        let body = crate::pkt_ipv6::router_advertisement(64, 0, 1800, 0, 0, &prefix);
+        let on_link = || !crate::ipv6::route::list_prefix_in(net, &global(3, 0), 64).is_empty();
         let listens = || {
             let _ = ndp::on_ra_in(net, NAME, ROUTER, &body, monotonic_ns());
-            !ndp::routers_in(net).is_empty()
+            !ndp::routers_in(net).is_empty() && on_link()
         };
         let host = sysctl::all(0, Key::Forwarding);
         let run = || {
@@ -236,6 +243,9 @@ fn forwarding_makes_a_router_and_is_told() -> TestResult {
             if !ndp::routers_in(net).is_empty() || sysctl::accept_ra(NAME) {
                 return Err("a router keeps the default routers of others");
             }
+            if on_link() {
+                return Err("a router keeps the prefixes that others advertised");
+            }
             if sysctl::all(0, Key::Forwarding) != host {
                 return Err("forwarding reached another namespace");
             }
@@ -248,9 +258,22 @@ fn forwarding_makes_a_router_and_is_told() -> TestResult {
             if alone != [(dev, Some(1))] || sysctl::forwards(net, NAME) {
                 return Err("conf.<dev>.forwarding makes the namespace forward");
             }
-            let _ = set(Target::Device(NAME), Key::ForceForwarding, 1);
-            if !sysctl::forwards(net, NAME) {
+            // A message about it says where, and not what.
+            let alone = set(Target::Device(NAME), Key::ForceForwarding, 1);
+            if alone != [(dev, None)] || !sysctl::forwards(net, NAME) {
                 return Err("force_forwarding does not make the device forward");
+            }
+            // It ends with that of all, though nothing changes there.
+            let told = set(Target::All, Key::Forwarding, 0);
+            if told != [(dev, Some(0))] || sysctl::device(NAME, Key::ForceForwarding) != 0 {
+                return Err("force_forwarding outlives forwarding");
+            }
+            let on = set(Target::All, Key::ForceForwarding, 1);
+            if on != [Some(-1), Some(1), dev].map(|place| (place, None)) {
+                return Err("the listeners do not hear of force_forwarding on each device");
+            }
+            if sysctl::default_value(net, Key::ForceForwarding) != 0 {
+                return Err("new devices take force_forwarding from conf.all");
             }
             Ok(())
         };
@@ -288,6 +311,10 @@ fn netconf_requests_are_answered() -> TestResult {
         };
         if kind(one) != netconf::RTM_NEWNETCONF || number(one, 4, 6) != Some(1) {
             return Err("the message has not the settings of the device");
+        }
+        // NETCONFA_FORCE_FORWARDING.
+        if attr(one, 4, 9).is_some() {
+            return Err("the message has a setting that Linux does not put there");
         }
         for wrong in [None, Some(0x7fff_fff0)] {
             let answer = ask(0, wrong);

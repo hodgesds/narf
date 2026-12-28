@@ -804,16 +804,17 @@ pub(super) fn router_remove_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) {
     });
 }
 
-/// `rt6_purge_dflt_routers`: the namespace has become a router. The default routes
-/// that others advertised go, but for those out of a device that listens to them
-/// whether or not it is a router itself (`accept_ra` 2).
+/// `rt6_purge_dflt_routers`: the namespace has become a router. The routes that others
+/// advertised go, but for those out of a device that listens to them whether or not it is a
+/// router itself (`accept_ra` 2).
 pub(super) fn purge_default_routers(net_ns_id: u64) {
+    let listens = |iface: &str| device(iface, Key::AcceptRa) == 2;
     for r in routers_in(net_ns_id) {
-        if device(&r.iface, Key::AcceptRa) != 2 {
+        if !listens(&r.iface) {
             router_remove_in(net_ns_id, &r.iface, &r.addr);
-            route::forget_learned_in(net_ns_id, &[0u8; 16], 0, &r.iface, Some(r.addr));
         }
     }
+    route::purge_learned_in(net_ns_id, listens);
 }
 
 // ── Outbound message builders ───────────────────────────────────────

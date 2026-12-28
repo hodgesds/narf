@@ -218,6 +218,7 @@ fn default_router(net_ns_id: u64, iface: &str, router: [u8; 16], body: &[u8], no
         if !learned {
             return;
         }
+        route::has_default_router(net_ns_id);
         ndp::router_upsert_in(
             net_ns_id,
             ndp::DefaultRouter {
