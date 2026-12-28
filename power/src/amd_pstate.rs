@@ -922,8 +922,8 @@ pub fn set_boost(cpu: u32, on: bool) -> Result<(), CpuFreqError> {
     })
 }
 
-/// `amd_pstate_suspend` and `amd_pstate_cpu_offline`: the BIOS's minimum goes back into the request and
-/// the policy is marked for [`resume`].
+/// `amd_pstate_suspend` and `amd_pstate_cpu_offline`: the BIOS's minimum goes
+/// back into the request and the policy is marked for [`resume`].
 pub fn suspend(cpu: u32) -> Result<(), CpuFreqError> {
     with_policy(cpu, |d| {
         let req = Request(d.cppc_req_cached);
@@ -967,7 +967,7 @@ pub fn resume(cpu: u32) -> Result<(), CpuFreqError> {
     })
 }
 
-/// [`suspend`] on every policy. That of an offline CPU is.
+/// [`suspend`] on every policy. That of an offline CPU is suspended already.
 pub fn suspend_all() {
     for cpu in (0..MAX_CPUS as u32).filter(|&cpu| !crate::cpufreq::is_offline(cpu)) {
         let _ = suspend(cpu);

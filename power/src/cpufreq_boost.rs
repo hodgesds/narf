@@ -27,9 +27,10 @@
 //!   [`narf_lib::smp_call::call_on_cpu`].
 //! - [`Backend::IntelHwp`] (`intel_pstate`) has no `set_boost` and no
 //!   `boost` files. It has `/sys/devices/system/cpu/intel_pstate/no_turbo`,
-//!   `hwp_dynamic_boost` ([`crate::hwp_boost`]) and `status`. `no_turbo` starts as the BIOS turbo-disable bit
-//!   (`turbo_is_disabled`) and caps every CPU's `cpuinfo_max_freq` at the
-//!   guaranteed frequency while set (`intel_pstate_update_max_freq`).
+//!   `hwp_dynamic_boost` (`hwp_boost.rs`) and `status`. `no_turbo` starts
+//!   as the BIOS turbo-disable bit (`turbo_is_disabled`) and caps every CPU's
+//!   `cpuinfo_max_freq` at the guaranteed frequency while set
+//!   (`intel_pstate_update_max_freq`).
 //!   Not offered: `max_perf_pct`, `min_perf_pct`, `num_pstates`,
 //!   `turbo_pct` and `energy_efficiency`. NARF's HWP backend has no global
 //!   percentage limits for them to read or set.
