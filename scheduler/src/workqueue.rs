@@ -120,7 +120,7 @@ fn shared_vec_with_capacity<T>(capacity: usize) -> SharedVec<T> {
 /// and only then push into claimed room.
 fn install_spare<T>(live: &mut SharedVec<T>, mut spare: SharedVec<T>) {
     if spare.capacity() > live.capacity() {
-        spare.extend(live.drain(..));
+        spare.append(live);
         *live = spare;
     }
 }

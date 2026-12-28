@@ -386,7 +386,7 @@ impl ParkedTasks {
         mut capped: narf_memory::SharedVec<usize>,
     ) {
         if slots.capacity() > self.slots.capacity() {
-            slots.extend(self.slots.drain(..));
+            slots.append(&mut self.slots);
             self.slots = slots;
         }
         if capped.capacity() > self.capped.capacity() {
