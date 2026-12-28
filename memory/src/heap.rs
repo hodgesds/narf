@@ -612,6 +612,7 @@ pub fn drain_deferred_irq_frees() -> usize {
 // the caller may hold arbitrary locks.
 unsafe impl GlobalAlloc for BumpAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        crate::context::note_alloc_under_lock();
         if narf_lib::panic_cpu::on_this_cpu() {
             let block = crate::panic_reserve::alloc(layout);
             if !block.is_null() {

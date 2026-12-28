@@ -8089,6 +8089,32 @@ fn smoke_context_sees_a_held_plain_spinlock() -> TestResult {
 }
 kernel_test_in!("memory/context", smoke_context_sees_a_held_plain_spinlock);
 
+/// The alloc-under-lock counter (the `/proc/vmstat` burn-down
+/// measure) counts a global allocation entered under a plain
+/// spinlock and does not count one entered lock-free.
+fn smoke_alloc_under_lock_is_counted() -> TestResult {
+    extern crate alloc;
+    use crate::context::alloc_under_lock_count;
+    use narf_lib::sync::{IrqsEnabled, SpinLock};
+    let before = alloc_under_lock_count();
+    let lock_free = alloc::vec::Vec::<u8>::with_capacity(64);
+    if alloc_under_lock_count() != before {
+        return TestResult::Fail("lock-free allocation counted as under-lock");
+    }
+    drop(lock_free);
+    let lock = SpinLock::new(());
+    let guard = lock.lock(IrqsEnabled);
+    let under_lock = alloc::vec::Vec::<u8>::with_capacity(64);
+    let counted = alloc_under_lock_count();
+    drop(under_lock);
+    drop(guard);
+    if counted != before + 1 {
+        return TestResult::Fail("allocation under a plain spinlock was not counted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("memory/context", smoke_alloc_under_lock_is_counted);
+
 fn smoke_context_enter_exit_round_trip() -> TestResult {
     // enter_irq increments, in_irq becomes true, is_sleepable
     // becomes false, exit_irq restores. The depth counter

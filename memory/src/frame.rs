@@ -256,7 +256,21 @@ fn account_allocated_frames(node: usize, pages: usize) {
 
 #[inline]
 fn account_freed_frames(node: usize, pages: usize) {
-    ALLOC.node_free_frames[node].fetch_add(pages, Ordering::Relaxed);
+    let previous = ALLOC.node_free_frames[node].fetch_add(pages, Ordering::Relaxed);
+    // A free that lifts the node back to its high-watermark share
+    // wakes allocation waiters parked for it (deferred; see
+    // `reclaim::note_free_above_high`). Crossing-only, so a node
+    // already above high does not wake on every free.
+    // Cheap gate first: a node's high share never exceeds the
+    // summed high band, so a free that starts above that cannot
+    // be a crossing and pays no share division.
+    if (previous as u64) >= crate::reclaim::watermark_high() {
+        return;
+    }
+    let high = crate::reclaim::watermark_high_node(node);
+    if high != 0 && (previous as u64) < high && (previous + pages) as u64 >= high {
+        crate::reclaim::note_free_above_high(node);
+    }
 }
 
 /// Lock-free copy of one buddy zone's page counters, for readers that only
@@ -2326,6 +2340,7 @@ pub unsafe fn online_memory_range(
         // with no allocator lock held.
         drop(retired_dma);
         drop(retired_normal);
+        crate::reclaim::recompute_watermarks_after_hotplug();
         notify_memory_hotplug();
         return Ok(());
     }
@@ -2397,6 +2412,7 @@ pub fn offline_memory_range(start: PhysAddr, len: u64) -> Result<usize, MemoryHo
         ONLINE_NODE_MASK.fetch_and(!(1u64 << range.node), Ordering::AcqRel);
     }
     drop(ranges);
+    crate::reclaim::recompute_watermarks_after_hotplug();
     notify_memory_hotplug();
     Ok(range.node)
 }
@@ -4656,6 +4672,20 @@ fn alloc_pages_on_inner_zoned(
 /// early boot ceiling, if still in force, is honoured too. Free with
 /// [`free_pages`].
 pub fn alloc_pages_below(order: u8, limit_phys: u64) -> Result<PhysFrame, FrameAllocError> {
+    alloc_pages_below_on(current_cpu_node(), order, limit_phys)
+}
+
+/// [`alloc_pages_below`] preferring `preferred` node (Linux
+/// `dev_to_node` for a DMA device, the current CPU's node
+/// otherwise): the preferred node is tried first and the rest in
+/// NUMA-distance order, instead of ascending node id — a masked
+/// coherent allocation for a device on node 1 no longer lands on
+/// node 0 merely because it sorts first.
+pub fn alloc_pages_below_on(
+    preferred: usize,
+    order: u8,
+    limit_phys: u64,
+) -> Result<PhysFrame, FrameAllocError> {
     if order > MAX_ORDER {
         return Err(FrameAllocError::Exhausted);
     }
@@ -4673,7 +4703,7 @@ pub fn alloc_pages_below(order: u8, limit_phys: u64) -> Result<PhysFrame, FrameA
         return Err(FrameAllocError::Exhausted);
     }
     // Kernel (DMA) memory: not charged to any cgroup.
-    let preferred = current_cpu_node().min(MAX_NUMA_NODES - 1);
+    let preferred = preferred.min(MAX_NUMA_NODES - 1);
     let mt = AllocContext::Kernel.migrate_type();
     let try_alloc = |z: &mut BuddyZone| z.alloc_below_mt(order, ceil, mt);
     // A Normal block's first frame is at or above the Dma32 limit, so
@@ -4775,15 +4805,19 @@ pub fn alloc_pages_below(order: u8, limit_phys: u64) -> Result<PhysFrame, FrameA
     // woken to keep reclaiming; a retry then succeeds. Each pass
     // re-checks the buddy first, so a block freed into place exits
     // immediately. No slab reclaim at all under NoFs/NoIo/Atomic/memalloc.
+    // Preferred node first, then nearest-first fallback; offline
+    // nodes are skipped (node 0 always counts, as before, for the
+    // pre-topology state where everything sits there).
     const MAX_BELOW_RECLAIM_PASSES: usize = 8;
+    let mut scan = [0usize; MAX_NUMA_NODES];
+    scan[0] = preferred;
+    let scan_len = 1 + fallback_order(preferred, &mut scan[1..]);
     for _pass in 0..MAX_BELOW_RECLAIM_PASSES {
-        let mut nodes = online_node_mask() | 1;
+        let online = online_node_mask() | 1;
         let mut reclaimed = false;
-        while nodes != 0 {
-            let node = nodes.trailing_zeros() as usize;
-            nodes &= nodes - 1;
-            if node >= MAX_NUMA_NODES {
-                break;
+        for &node in &scan[..scan_len] {
+            if online & (1u64 << node) == 0 {
+                continue;
             }
             if let Some(no) = try_node(node, false).or_else(|| try_node(node, true)) {
                 account_allocated_frames(node, 1usize << order);
@@ -5078,6 +5112,9 @@ pub(crate) fn release_reserved_range(base: PhysAddr, len: u64) -> bool {
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |r| {
             Some(r.saturating_sub(freed))
         });
+    if freed > 0 {
+        crate::reclaim::recompute_watermarks_after_hotplug();
+    }
     freed as u64 == count
 }
 
@@ -10070,7 +10107,7 @@ pub(crate) fn node_distance(from: usize, to: usize) -> u32 {
 /// *other* node, sorted nearest-first by NUMA distance, ties broken by
 /// ascending node index for determinism. Returns the count written into
 /// `out` (always `MAX_NUMA_NODES - 1`).
-fn fallback_order(preferred: usize, out: &mut [usize; MAX_NUMA_NODES]) -> usize {
+fn fallback_order(preferred: usize, out: &mut [usize]) -> usize {
     let mut n = 0;
     for i in 0..MAX_NUMA_NODES {
         if i != preferred {

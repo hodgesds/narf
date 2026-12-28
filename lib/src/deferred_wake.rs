@@ -89,8 +89,11 @@ pub enum Work {
     /// it held a lock (or ran in IRQ): waking takes the waker lock and the
     /// scheduler's locks, so under an allocator lock it is deferred here.
     KswapdWake = 3,
+    /// Wake allocation waiters whose node free memory crossed back
+    /// above its high watermark on a free (not a reclaim cycle).
+    AllocWaiters = 4,
 }
-const WORK_KINDS: usize = 4;
+const WORK_KINDS: usize = 5;
 static WORK: [OnceLock<fn()>; WORK_KINDS] = [const { OnceLock::new() }; WORK_KINDS];
 
 /// Set what [`raise_work`] has done, once.

@@ -69,6 +69,31 @@ pub fn inline_reclaim_unsafe() -> bool {
     narf_lib::context::in_irq() || may_hold_spinlock()
 }
 
+/// Global allocations entered while the caller may hold a
+/// spinlock. Such an allocation must never run inline reclaim
+/// (see [`inline_reclaim_unsafe`]) and is the shape the
+/// allocator-deadlock programme is eliminating site by site; the
+/// counter (published in `/proc/vmstat` as `alloc_under_lock`)
+/// is how that burn-down is measured on a live machine instead
+/// of argued from the source. Counted at `GlobalAlloc::alloc`
+/// entry, before the backend takes its own locks.
+static ALLOC_UNDER_LOCK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Record one global allocation entered under a possible
+/// spinlock. IRQ-context allocations are not counted: they are
+/// magazine-only by construction and a different class.
+#[inline]
+pub(crate) fn note_alloc_under_lock() {
+    if !narf_lib::context::in_irq() && may_hold_spinlock() {
+        ALLOC_UNDER_LOCK.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Allocations entered while a spinlock may have been held.
+pub fn alloc_under_lock_count() -> u64 {
+    ALLOC_UNDER_LOCK.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// True iff the calling context can sleep — i.e. is not
 /// currently servicing an IRQ.
 ///

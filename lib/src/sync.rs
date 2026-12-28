@@ -540,11 +540,48 @@ impl<T: ?Sized> Drop for IrqSafeSpinLockGuard<'_, T> {
 /// counter write is affordable here). The guard records its CPU:
 /// guards are `!Send` and unlocking must happen on the CPU that
 /// locked, so take and release count on the same cell.
+///
+/// That recording is only sound if the holder cannot migrate between
+/// take and release: a task preempted while holding a plain lock and
+/// resumed on another CPU would leave the count on the CPU it left,
+/// and `plain_spinlocks_held` on the CPU it resumed on would read 0 —
+/// inline reclaim would then run under a held lock. Linux closes
+/// this by disabling preemption in `spin_lock`; so does
+/// [`HeldPlainLock::take`], through the scheduler-installed hook
+/// below (this crate sits below the scheduler). Until the hook is
+/// installed no task can be preempted or migrated, so the count is
+/// already exact.
 #[cfg(all(not(test), target_os = "none"))]
 static PLAIN_LOCKS_HELD: [HeldCount; crate::percpu::MAX_CPUS] =
     [const { HeldCount(AtomicU32::new(0)) }; crate::percpu::MAX_CPUS];
 
-/// A plain-lock guard's part in its CPU's held count.
+/// Scheduler preemption control for plain-lock holders:
+/// `hook(true)` disables involuntary switching on this CPU (nesting),
+/// `hook(false)` re-enables one level. `0` = not installed yet.
+static PLAIN_LOCK_PREEMPT_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the preemption hook plain locks pin their holder with
+/// (see [`PLAIN_LOCKS_HELD`]). The scheduler installs it at init,
+/// before any task can migrate. The hook must mask IRQs while it
+/// reads the CPU and bumps the depth, so the depth lands on the CPU
+/// the caller then stays on.
+pub fn set_plain_lock_preempt_hook(hook: fn(bool)) {
+    PLAIN_LOCK_PREEMPT_HOOK.store(hook as usize, Ordering::Release);
+}
+
+#[inline(always)]
+fn plain_lock_preempt(disable: bool) {
+    let hook = PLAIN_LOCK_PREEMPT_HOOK.load(Ordering::Acquire);
+    if hook != 0 {
+        // SAFETY: only `set_plain_lock_preempt_hook` writes the cell,
+        // always with a valid `fn(bool)`.
+        let hook: fn(bool) = unsafe { core::mem::transmute(hook) };
+        hook(disable);
+    }
+}
+
+/// A plain-lock guard's part in its CPU's held count, and in that
+/// CPU's preemption depth.
 struct HeldPlainLock {
     #[cfg(all(not(test), target_os = "none"))]
     cpu: usize,
@@ -553,6 +590,12 @@ struct HeldPlainLock {
 impl HeldPlainLock {
     #[inline(always)]
     fn take() -> Self {
+        // Pin first, count second: once preemption is off the holder
+        // stays on this CPU until `release`, so the count below and
+        // every `plain_spinlocks_held` read by the holder name the
+        // same cell. Migrating before this point (while spinning for
+        // the lock) is harmless — nothing is counted yet.
+        plain_lock_preempt(true);
         #[cfg(all(not(test), target_os = "none"))]
         {
             let cpu = crate::percpu::current_cpu();
@@ -567,6 +610,9 @@ impl HeldPlainLock {
     fn release(&self) {
         #[cfg(all(not(test), target_os = "none"))]
         PLAIN_LOCKS_HELD[self.cpu].0.fetch_sub(1, Ordering::Relaxed);
+        // Unpin last, after the count is gone: a migration the moment
+        // preemption returns must not carry a stale count with it.
+        plain_lock_preempt(false);
     }
 }
 

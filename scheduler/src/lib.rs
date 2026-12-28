@@ -302,10 +302,16 @@ struct ParkedSlot {
 }
 
 /// Per-CPU reusable slots. The wake cell publishes a `(cpu, index)` token, so
-/// parking and wake activation are O(1) and allocate only at a new high-water
-/// mark. Cold introspection/affinity APIs may still search by TaskId. Every
-/// token lookup also checks that id, preventing a stale wake from claiming a
-/// different task after the index is reused.
+/// parking and wake activation are O(1). Cold introspection/affinity APIs may
+/// still search by TaskId. Every token lookup also checks that id, preventing
+/// a stale wake from claiming a different task after the index is reused.
+///
+/// Growth never allocates under the PARKED lock (an allocation there can
+/// enter reclaim against a lock the parker's caller holds — the donation
+/// path parks with the READY lock held): a parker first claims a
+/// reservation ([`ParkedTasks::claim`]), growing the buffers from spare
+/// allocations made outside the lock when no claimed capacity is left,
+/// and [`ParkedTasks::insert`] then only writes into claimed room.
 struct ParkedTasks {
     slots: narf_memory::SharedVec<ParkedEntry>,
     free: Option<usize>,
@@ -313,6 +319,10 @@ struct ParkedTasks {
     /// Parked tasks that are idle workers ([`WakeCell::idle_worker`]).
     idle_workers: usize,
     capped: narf_memory::SharedVec<usize>,
+    /// Slot claims held by parkers between claim and insert.
+    reserved: usize,
+    /// Of `reserved`, claims that will also push onto `capped`.
+    reserved_capped: usize,
 }
 
 struct ParkedEntry {
@@ -330,6 +340,58 @@ impl ParkedTasks {
             len: 0,
             idle_workers: 0,
             capped: alloc::vec::Vec::new_in(narf_memory::SharedAlloc),
+            reserved: 0,
+            reserved_capped: 0,
+        }
+    }
+
+    /// Claim room for one insert (`capped_task`: it will also push
+    /// onto `capped`). `false` when the buffers must grow first —
+    /// the caller drops the PARKED lock, allocates spares, installs
+    /// them with [`Self::install_spares`], and claims again. A free
+    /// slot needs no slot room, but a capped task still needs
+    /// `capped` room.
+    fn claim(&mut self, capped_task: bool) -> bool {
+        // Live entries plus outstanding claims must stay inside the
+        // buffer: an insert either reuses a free slot or pushes, and
+        // either way the live count afterwards is `len + 1`.
+        let slot_room = self.len + self.reserved < self.slots.capacity();
+        let capped_room =
+            !capped_task || self.capped.len() + self.reserved_capped < self.capped.capacity();
+        if slot_room && capped_room {
+            self.reserved += 1;
+            if capped_task {
+                self.reserved_capped += 1;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Capacities a spare pair must reach for the next claim to fit.
+    fn growth_targets(&self) -> (usize, usize) {
+        let slots = (self.slots.capacity() * 2).max(self.slots.len() + self.reserved + 1);
+        let capped = (self.capped.capacity() * 2).max(self.capped.len() + self.reserved_capped + 1);
+        (slots.max(8), capped.max(8))
+    }
+
+    /// Swap in spare buffers allocated outside the lock, moving the
+    /// live entries across (no allocation: the spares are sized by
+    /// [`Self::growth_targets`]). A spare that no longer beats the
+    /// live buffer (another parker grew it first) is dropped.
+    fn install_spares(
+        &mut self,
+        mut slots: narf_memory::SharedVec<ParkedEntry>,
+        mut capped: narf_memory::SharedVec<usize>,
+    ) {
+        if slots.capacity() > self.slots.capacity() {
+            slots.append(&mut self.slots);
+            self.slots = slots;
+        }
+        if capped.capacity() > self.capped.capacity() {
+            capped.extend_from_slice(&self.capped);
+            self.capped = capped;
         }
     }
 
@@ -372,7 +434,16 @@ impl ParkedTasks {
         self.get(id).is_some()
     }
 
+    /// Insert into room claimed by [`Self::claim`]: never grows.
     fn insert(&mut self, cpu: usize, entry: ParkedSlot) -> usize {
+        debug_assert!(
+            self.reserved > 0,
+            "scheduler: parked insert without a claim"
+        );
+        self.reserved -= 1;
+        if entry.slot.spec.budget_cap.is_some() {
+            self.reserved_capped -= 1;
+        }
         let index = match self.free {
             Some(index) => {
                 self.free = self.slots[index].next_free;
@@ -490,6 +561,8 @@ impl ParkedTasks {
         PARKED_TASKS.fetch_sub(parked, Ordering::Relaxed);
         self.idle_workers = 0;
         self.capped.clear();
+        self.reserved = 0;
+        self.reserved_capped = 0;
     }
 }
 
@@ -5585,6 +5658,10 @@ pub fn init() {
         panic!("narf_scheduler::init() called twice — would wipe spawned tasks; use __reset_queues_for_test in tests");
     }
     fork_init();
+    // Plain spinlocks pin their holder to its CPU from here on, so
+    // the per-CPU held-lock count the allocator consults cannot be
+    // stranded by migration (see `stackful::plain_lock_preempt`).
+    narf_lib::sync::set_plain_lock_preempt_hook(stackful::plain_lock_preempt);
     steal::register_current_cpu();
     #[cfg(feature = "instruction-quantum")]
     instructions::init_current_cpu();
@@ -7786,6 +7863,30 @@ fn park_slot(
     // A sleeping slot does not shape the run queue. Every path that makes it
     // runnable again publishes it first.
     retire_class_fifo_shape(&mut slot);
+    // Claim insert room before taking the lock for the insert
+    // itself; growth spares are allocated with no PARKED lock held
+    // (see `ParkedTasks`). The claim is what makes this safe for
+    // the donation caller, which parks with the READY lock held:
+    // room claimed here cannot be taken by another parker, so the
+    // insert below never allocates under either lock. The only
+    // allocation a READY-holding caller can still make is a spare
+    // pair here, outside PARKED, when the buffers are exactly full.
+    let capped_task = slot.spec.budget_cap.is_some();
+    loop {
+        let targets = {
+            let mut parked = PARKED[cpu].lock();
+            let slots = parked.as_mut().expect("scheduler: park before init");
+            if slots.claim(capped_task) {
+                break;
+            }
+            slots.growth_targets()
+        };
+        let spare_slots = alloc::vec::Vec::with_capacity_in(targets.0, narf_memory::SharedAlloc);
+        let spare_capped = alloc::vec::Vec::with_capacity_in(targets.1, narf_memory::SharedAlloc);
+        let mut parked = PARKED[cpu].lock();
+        let slots = parked.as_mut().expect("scheduler: park before init");
+        slots.install_spares(spare_slots, spare_capped);
+    }
     let mut parked = PARKED[cpu].lock();
     let slots = parked.as_mut().expect("scheduler: park before init");
     let index = slots.insert(cpu, ParkedSlot { slot, reason });
