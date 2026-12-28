@@ -16,6 +16,8 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 pub(super) const IP_MC_SOCKLIST: usize = 48;
 /// `sizeof(struct ipv6_mc_socklist)`.
 pub(super) const IPV6_MC_SOCKLIST: usize = 56;
+/// `sizeof(struct ipv6_ac_socklist)`.
+pub(super) const IPV6_AC_SOCKLIST: usize = 32;
 
 /// `unsigned char ctl[sizeof(struct cmsghdr) + 20]` of `____sys_sendmsg`.
 const STACK_CONTROL: usize = 36;
@@ -66,6 +68,7 @@ impl SockOptions {
                 .iter()
                 .map(|membership| membership.optmem())
                 .sum::<usize>()
+            + self.ext.ipv6_ac_list.len() * IPV6_AC_SOCKLIST
     }
 }
 

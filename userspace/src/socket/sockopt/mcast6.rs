@@ -2,21 +2,24 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! The multicast groups that an IPv6 socket asks for (`do_ipv6_setsockopt`,
-//! `ipv6_get_msfilter`, net/ipv6/ipv6_sockglue.c; `ip6_mc_source`, `ip6_mc_msfilter`,
-//! `inet6_mc_check`, net/ipv6/mcast.c of v6.17). What a device does with them is
-//! `narf_net::ipv6::mcast`'s.
+//! The multicast groups and the anycast addresses that an IPv6 socket asks for
+//! (`do_ipv6_setsockopt`, `ipv6_get_msfilter`, net/ipv6/ipv6_sockglue.c; `ip6_mc_source`,
+//! `ip6_mc_msfilter`, `inet6_mc_check`, net/ipv6/mcast.c; `ipv6_sock_ac_join`,
+//! net/ipv6/anycast.c of v6.17). What a device does with them is `narf_net::ipv6`'s.
 //!
 //! The routing lock is held over each change, so that the list of the socket and that of
 //! the device stay the same: the lock of the options is not held while the device is
 //! asked.
 
 use narf_net::ipv6::mcast::{self, Mode};
-use narf_net::ipv6::route;
+use narf_net::ipv6::{anycast, route};
 use narf_net::rtnl::rtnl_lock;
 
 use super::*;
 
+/// `IPV6_JOIN_ANYCAST`, `IPV6_LEAVE_ANYCAST`.
+const IPV6_JOIN_ANYCAST: u32 = 27;
+const IPV6_LEAVE_ANYCAST: u32 = 28;
 const MCAST_BLOCK_SOURCE: u32 = 43;
 const MCAST_UNBLOCK_SOURCE: u32 = 44;
 const MCAST_JOIN_SOURCE_GROUP: u32 = 46;
@@ -131,25 +134,27 @@ const EADDRINUSE: i32 = errno::EADDRINUSE as i32;
 const EADDRNOTAVAIL: i32 = errno::EADDRNOTAVAIL as i32;
 
 impl SocketFile {
-    /// Those options of `ipv6_set` that are about groups.
+    /// Those options of `ipv6_set` that are about groups and anycast addresses.
     #[inline(never)]
     pub(super) fn ipv6_set_groups(&self, name: u32, value: &[u8]) -> Option<SocketOpResult> {
         let family = |at: usize| u16::from_ne_bytes([value[at], value[at + 1]]);
         let address = |at: usize| read_in6_at(value, at + SIN6_ADDR);
         let outcome = match name {
-            IPV6_ADD_MEMBERSHIP | IPV6_DROP_MEMBERSHIP => {
+            IPV6_ADD_MEMBERSHIP | IPV6_DROP_MEMBERSHIP | IPV6_JOIN_ANYCAST | IPV6_LEAVE_ANYCAST => {
                 if value.len() < IPV6_MREQ_LEN {
                     return Some(EINVAL_R);
                 }
-                if self.is_tcp() {
+                let of_group = matches!(name, IPV6_ADD_MEMBERSHIP | IPV6_DROP_MEMBERSHIP);
+                if of_group && self.is_tcp() {
                     return Some(errno_err(errno::EPROTO));
                 }
-                let (group, ifindex) = (read_in6_at(value, 0), read_u32_at(value, 16));
+                let (addr, ifindex) = (read_in6_at(value, 0), read_u32_at(value, 16));
                 let _rtnl = rtnl_lock();
-                if name == IPV6_ADD_MEMBERSHIP {
-                    self.join_group(&group, ifindex, Mode::Exclude)
-                } else {
-                    self.leave_group(&group, ifindex)
+                match name {
+                    IPV6_ADD_MEMBERSHIP => self.join_group(&addr, ifindex, Mode::Exclude),
+                    IPV6_DROP_MEMBERSHIP => self.leave_group(&addr, ifindex),
+                    IPV6_JOIN_ANYCAST => self.join_anycast(&addr, ifindex),
+                    _ => self.leave_anycast(&addr, ifindex),
                 }
             }
             MCAST_JOIN_GROUP | MCAST_LEAVE_GROUP => {
@@ -455,12 +460,54 @@ impl SocketFile {
         Ok(filter)
     }
 
-    /// `ipv6_sock_mc_close`: the socket ends.
+    /// `ipv6_sock_ac_join`: EPERM without CAP_NET_ADMIN over the network namespace.
+    fn join_anycast(&self, addr: &[u8; 16], ifindex: u32) -> Result<(), i32> {
+        if !self.task_net_admin(crate::handlers::current_task_id()) {
+            return Err(errno::EPERM as i32);
+        }
+        let ns = self.net_ns_id();
+        anycast::may_join(ns, ifindex, addr)?;
+        if !self.has_optmem(optmem::IPV6_AC_SOCKLIST) {
+            return Err(errno::ENOMEM as i32);
+        }
+        let found = anycast::join_from_socket(ns, ifindex, addr)?;
+        self.options
+            .lock()
+            .ext
+            .ipv6_ac_list
+            .insert(0, (*addr, found));
+        Ok(())
+    }
+
+    /// `ipv6_sock_ac_drop`.
+    fn leave_anycast(&self, addr: &[u8; 16], ifindex: u32) -> Result<(), i32> {
+        let (_, found) = {
+            let mut o = self.options.lock();
+            let list = &mut o.ext.ipv6_ac_list;
+            let at = list
+                .iter()
+                .position(|(own, on)| own == addr && (ifindex == 0 || *on == ifindex));
+            list.remove(at.ok_or(errno::ENOENT as i32)?)
+        };
+        anycast::leave_from_socket(self.net_ns_id(), found, addr);
+        Ok(())
+    }
+
+    /// `ipv6_sock_mc_close`, `ipv6_sock_ac_close`: the socket ends.
     pub(super) fn release_groups6(&self) {
-        let groups = core::mem::take(&mut self.options.lock().ext.ipv6_mc_list);
+        let (groups, anycast) = {
+            let mut o = self.options.lock();
+            (
+                core::mem::take(&mut o.ext.ipv6_mc_list),
+                core::mem::take(&mut o.ext.ipv6_ac_list),
+            )
+        };
         let ns = self.net_ns_id();
         for membership in &groups {
             leave_device(ns, membership);
+        }
+        for (addr, ifindex) in &anycast {
+            anycast::leave_from_socket(ns, *ifindex, addr);
         }
     }
 }
@@ -681,4 +728,62 @@ mod tests {
         "userspace/socket/mcast6",
         a_filter_is_set_and_read_as_a_whole
     );
+
+    /// `IPV6_JOIN_ANYCAST`, `IPV6_LEAVE_ANYCAST`: the errno in their order, and that an
+    /// address ends with the socket that asked for it.
+    fn a_socket_shares_an_address() -> TestResult {
+        const CARD: &str = "mcast6-ac";
+        let own = |last| {
+            let mut addr = source(last);
+            addr[7] = 0x6d;
+            addr
+        };
+        narf_net::iface::register(CARD, [0x02, 0, 0, 0, 0x6d, 0x61], |_, _| Ok(()));
+        narf_net::ipv6::addrs::add(narf_net::ipv6::addrs::Ipv6IfAddr {
+            iface: String::from(CARD),
+            addr: own(1),
+            prefix_len: 64,
+            state: narf_net::ipv6::addrs::AddrState::Preferred,
+            scope: narf_net::ipv6::addrs::AddrScope::Global,
+            preferred_deadline_ns: u64::MAX,
+            valid_deadline_ns: u64::MAX,
+            temporary: false,
+        });
+        let ifindex = narf_net::iface::ifindex_of(CARD).unwrap_or(0);
+        let has = |addr: &Addr| anycast::is_for(0, CARD, addr);
+        let result = with_socket(|socket| {
+            if !socket.task_net_admin(crate::handlers::current_task_id()) {
+                return Err("the test may not configure the network");
+            }
+            let stream = SocketFile::new(AF_INET6, SOCK_STREAM);
+            let joined = set(&stream, IPV6_JOIN_ANYCAST, &mreq(&own(9), ifindex));
+            stream.release_groups6();
+            if joined != 0 || has(&own(9)) || set(socket, IPV6_JOIN_ANYCAST, &own(7)) != EINVAL {
+                return Err("a stream socket shares nothing, or too short a value is taken");
+            }
+            if set(socket, IPV6_JOIN_ANYCAST, &mreq(&own(1), ifindex)) != EINVAL
+                || set(socket, IPV6_JOIN_ANYCAST, &mreq(&group(4), ifindex)) != EINVAL
+                || set(socket, IPV6_JOIN_ANYCAST, &mreq(&source(7), ifindex)) != EADDRNOTAVAIL
+            {
+                return Err("an address of the host, a group or another subnet is shared");
+            }
+            if set(socket, IPV6_LEAVE_ANYCAST, &mreq(&own(7), 0)) != errno::ENOENT as i32
+                || set(socket, IPV6_JOIN_ANYCAST, &mreq(&own(7), ifindex)) != 0
+                || !has(&own(7))
+                || set(socket, IPV6_LEAVE_ANYCAST, &mreq(&own(7), 0)) != 0
+                || has(&own(7))
+            {
+                return Err("an address of the subnet is not shared while the socket wants it");
+            }
+            let _ = set(socket, IPV6_JOIN_ANYCAST, &mreq(&own(8), ifindex));
+            Ok(())
+        });
+        let left = has(&own(8));
+        narf_net::iface::unregister(CARD);
+        if left && matches!(result, TestResult::Pass) {
+            return TestResult::Fail("the address outlasts the socket");
+        }
+        result
+    }
+    kernel_test_in!("userspace/socket/mcast6", a_socket_shares_an_address);
 }

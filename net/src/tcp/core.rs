@@ -835,6 +835,9 @@ fn emit_tcb_frame_on(
         });
         match flow6 {
             None => crate::tcp_stack::neigh_output_on(net_ns_id, &device, nexthop, len, cont),
+            // It comes back to this host, which takes no connection for an address that
+            // it shares (`tcp_v6_conn_request`).
+            Some((_, remote, ..)) if crate::ipv6::anycast::is_for(net_ns_id, &device, &remote) => {}
             Some((local, remote, oif, flow)) => {
                 let nexthop = nexthop6(net_ns_id, &device, &remote, oif, &flow);
                 crate::ipv6_stack::neigh_output6(net_ns_id, &device, local, nexthop, len, cont);

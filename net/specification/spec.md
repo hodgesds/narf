@@ -5372,8 +5372,15 @@ References (public-only, all IETF documents):
   the querier, or `net.ipv6.mld_qrv` (2). After a query of version 1 the device speaks
   that version until the router has been silent for long enough, unless
   `force_mld_version` (that of `conf.all` first) says which one.
-- RTM_GETMULTICAST dumps the groups, and `RTNLGRP_IPV6_MCADDR` hears of each that a
-  device joins or leaves (`netlink_route::addr_groups`).
+- `ipv6::anycast` has the addresses that a device shares with other hosts: the one of
+  each of its subnets while it forwards (RFC 4291 §2.6.1, none for a prefix of 127
+  bits), and those that sockets ask for. Packets for them are taken, but none leaves
+  from them, no error goes to one, and no TCP connection is made to one. A solicitation
+  that a group got is answered after up to 0.8 s, without the Override flag (RFC 4861
+  §7.2.7); at most 64 answers wait for each device.
+- RTM_GETMULTICAST and RTM_GETANYCAST dump both, and `RTNLGRP_IPV6_MCADDR` and
+  `RTNLGRP_IPV6_ACADDR` hear of each that comes or goes
+  (`netlink_route::addr_groups`).
 - IPv6 address and route registries are keyed by immutable network-namespace
   ID internally. Source selection, local-address tests, route lookup,
   rtnetlink/proc snapshots, and final namespace teardown use the caller's

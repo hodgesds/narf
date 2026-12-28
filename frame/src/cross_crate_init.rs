@@ -659,6 +659,7 @@ fn install_procfs_net_hooks() {
     pn::install_ipv6_groups(pn::Ipv6Groups {
         igmp6: narf_net::ipv6::mcast::render_igmp6,
         mcfilter6: narf_net::ipv6::mcast::render_mcfilter6,
+        anycast6: narf_net::ipv6::anycast::render,
     });
     let frames = narf_memory::frame_stats();
     narf_lib::sysctl::ipv4::init_memory_limits(frames.free as u64, frames.total as u64);

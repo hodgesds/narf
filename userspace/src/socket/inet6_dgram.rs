@@ -342,6 +342,18 @@ fn select_source_v6(
     Ok((src, src_scope))
 }
 
+/// Whether this host has `dest` as an anycast address (`ipv6_chk_acast_addr_src`), and the
+/// source of its own that packets for it get, if it has one.
+fn own_anycast(ns: u64, dest: &Inet6Peer, bound_dev: u32) -> Option<Option<[u8; 16]>> {
+    if !narf_net::ipv6::anycast::is_any_held() {
+        return None;
+    }
+    let dev = if dest.2 != 0 { dest.2 } else { bound_dev };
+    let dev = super::sockopt::ifindex_name(ns, dev).unwrap_or_else(|| String::from("lo"));
+    narf_net::ipv6::anycast::is_for(ns, &dev, &dest.0)
+        .then(|| narf_net::ipv6::addrs::source_for(ns, &dev, &dest.0))
+}
+
 impl SocketFile {
     /// The datagrams of this socket, whose options are `options`, from `src` and
     /// `sport` to port `dport` (`udpv6_sendmsg`, `ip6_datagram_flow_key_init`).
@@ -863,8 +875,11 @@ impl SocketFile {
         }
         let options = self.options.lock().clone();
         let hop_limit = options.ipv6_unicast_hops;
-        let is_local =
-            dest.0 == LOOPBACK || narf_net::ipv6::addrs::is_local_in(self.net_ns_id(), &dest.0);
+        // One that this host shares with others is no source.
+        let shared = own_anycast(self.net_ns_id(), &dest, options.bindtodevice_index);
+        let is_local = dest.0 == LOOPBACK
+            || shared.is_some()
+            || narf_net::ipv6::addrs::is_local_in(self.net_ns_id(), &dest.0);
         // `ip6_setup_cork` → `sock_tx_timestamp`, and the key
         // `__ip6_append_data` takes.
         let sockc = self.send_sockc();
@@ -954,7 +969,11 @@ impl SocketFile {
         // that address (`ipv6_dev_get_saddr`, RFC 6724 rule 1).
         let source = match src_override {
             Some(s) => s,
-            None if local == UNSPEC => dest.0,
+            None if local == UNSPEC => match shared {
+                Some(Some(source)) => source,
+                Some(None) => return SocketOpResult::Err(SockError::AddrNotAvail),
+                None => dest.0,
+            },
             None => local,
         };
         let hop_limit = if hop_limit < 0 {

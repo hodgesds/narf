@@ -126,11 +126,13 @@ pub(super) struct NamespacedAddr {
     _memory: ObjMemory,
 }
 
-/// The groups that a device is in for the sake of an address.
+/// The groups and the like that a device is in for the sake of an address.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Brought {
     /// The solicited-node group of the address (`addrconf_join_solict`).
     solicited: bool,
+    /// The anycast address of the routers of its subnet (`addrconf_join_anycast`).
+    routed: bool,
 }
 
 /// `struct inet6_ifaddr` as `inet6_fill_ifaddr` shows it.
@@ -186,6 +188,17 @@ impl NamespacedAddr {
             tstamp_ns: self.tstamp_ns,
             brought: self.brought,
         }
+    }
+
+    /// The anycast address that the routers of its subnet share (RFC 4291 §2.6.1), once
+    /// the address is in use. A link between two routers has none (RFC 6164).
+    fn routers_anycast(&self) -> Option<[u8; 16]> {
+        let used = matches!(
+            self.addr.state,
+            AddrState::Preferred | AddrState::Deprecated
+        );
+        let subnet = prefix_of(&self.addr.addr, self.addr.prefix_len);
+        (used && self.addr.prefix_len < 127 && subnet != [0; 16]).then_some(subnet)
     }
 
     /// Tentative, and used all the same.
@@ -438,12 +451,16 @@ pub fn multicast_mac(group: &[u8; 16]) -> [u8; 6] {
     [0x33, 0x33, group[12], group[13], group[14], group[15]]
 }
 
-/// Have `iface` in what its addresses bring with them: the solicited-node group of each,
-/// which probes and solicitations for it go to (`addrconf_join_solict`).
+/// Have `iface` in what its addresses bring with them, and in nothing else of the kind:
+/// the solicited-node group of each address, which probes and solicitations for it go to
+/// (`addrconf_join_solict`), and on a router the anycast address of each subnet, once the
+/// address there is in use (`addrconf_join_anycast`).
 #[inline(never)]
 pub(super) fn join_groups(net_ns_id: u64, iface: &str) {
     let solicited = iface != "lo" && !asks_nobody(iface);
+    let routes = sysctl::device_in(net_ns_id, iface, Key::Forwarding) != 0;
     let mut wanted = Vec::new();
+    let mut anycast = Vec::new();
     for e in ADDRS
         .of(net_ns_id)
         .lock()
@@ -454,15 +471,34 @@ pub(super) fn join_groups(net_ns_id: u64, iface: &str) {
             e.brought.solicited = true;
             wanted.push(e.addr.addr);
         }
+        let subnet = e.routers_anycast();
+        let shares = routes && subnet.is_some();
+        // An address that is no longer in use keeps it, as only its end takes it away.
+        if e.brought.routed != shares && (shares || !routes) {
+            e.brought.routed = shares;
+            let subnet = prefix_of(&e.addr.addr, e.addr.prefix_len);
+            anycast.push((subnet, shares));
+        }
     }
     for addr in &wanted {
         super::mcast::solicited(net_ns_id, iface, addr, true);
+    }
+    for (addr, joins) in &anycast {
+        let _ = if *joins {
+            super::anycast::join(net_ns_id, iface, addr)
+        } else {
+            super::anycast::leave(net_ns_id, iface, addr)
+        };
     }
 }
 
 /// `__ipv6_ifa_notify` for RTM_DELADDR: `addr` is gone from its device, and with it what
 /// it had `brought`.
 fn leave_groups(net_ns_id: u64, addr: &Ipv6IfAddr, brought: Brought) {
+    if brought.routed {
+        let subnet = prefix_of(&addr.addr, addr.prefix_len);
+        let _ = super::anycast::leave(net_ns_id, &addr.iface, &subnet);
+    }
     if brought.solicited {
         super::mcast::solicited(net_ns_id, &addr.iface, &addr.addr, false);
     }

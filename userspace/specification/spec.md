@@ -1869,7 +1869,7 @@ has no option memory left, returns `ENOBUFS`. The option memory of a socket
 (`sk_omem_alloc`) is its filter, the multicast groups it joined, and the control
 messages and `AF_ALG` keys of the calls being served; all of it stays below
 `net.core.optmem_max`. A filter that does not fit is `ENOMEM`, an IPv4 group
-`ENOBUFS`, an IPv6 group `ENOMEM`, and the list of sources of an
+`ENOBUFS`, an IPv6 group or anycast address `ENOMEM`, and the list of sources of an
 IPv6 group `ENOBUFS`. `sendmmsg` resolves its
 socket even when `vlen` is zero, caps `vlen` to 1024, returns the exact first
 message or `msg_len` write-back error when no message completed, and suppresses
@@ -5160,7 +5160,9 @@ excludes there (`MCAST_BLOCK_SOURCE`) or those alone that it wants
 memory has room for. The last wanted source that goes, or a filter that wants
 nobody, leaves the group. A datagram reaches the socket only from a source that it
 hears (`inet6_mc_check`), and the device only one that some socket there hears.
-All of it ends with the socket, and an accepted connection has none of what its listener joined
+`IPV6_JOIN_ANYCAST`, of a TCP socket too, shares an address of a subnet of the host,
+or any on a router, and needs CAP_NET_ADMIN over the network namespace. All of it ends with the socket,
+and an accepted connection has none of what its listener joined
 (`socket/sockopt/mcast6.rs`).
 
 IPv4 and dual-stack IPv6 UDP bindings share one atomic cross-family port

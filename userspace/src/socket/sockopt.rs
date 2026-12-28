@@ -17,7 +17,7 @@
 //!   `ip_mc_leave_group`, `ip_mc_sf_allow`.
 //! - `net/ipv6/ipv6_sockglue.c` — `do_ipv6_setsockopt`,
 //!   `do_ipv6_getsockopt`, `ipv6_mcast_join_leave`, `ip6_ra_control`.
-//! - `net/ipv6/mcast.c` — in `mcast6`.
+//! - `net/ipv6/mcast.c`, `net/ipv6/anycast.c` — in `mcast6`.
 //! - `include/net/ipv6.h` — `ip6_sock_set_addr_preferences`.
 //!
 //! Lock order: a socket's `options` → [`IP_MC_GROUPS`]. Nothing takes a socket
@@ -311,6 +311,8 @@ pub struct SockOptExt {
     pub ipv6_srcprefs: u32,
     pub ipv6_sticky_pktinfo: ([u8; 16], u32),
     pub ipv6_mc_list: Vec<Ip6McMembership>,
+    /// `np->ipv6_ac_list`: anycast addresses, each with its device.
+    pub ipv6_ac_list: Vec<([u8; 16], u32)>,
     // SOL_UDP
     /// `up->gso_size` (`UDP_SEGMENT`): the default GSO size of every send.
     pub udp_gso_size: u16,
@@ -417,6 +419,7 @@ impl Default for SockOptExt {
             ipv6_srcprefs: 0,
             ipv6_sticky_pktinfo: ([0; 16], 0),
             ipv6_mc_list: Vec::new(),
+            ipv6_ac_list: Vec::new(),
             udp_gso_size: 0,
             udp_gro: false,
             udp_no_check6_tx: false,
@@ -493,6 +496,7 @@ impl SockOptExt {
     pub(super) fn forget_groups(&mut self) {
         self.ip_mc_list.clear();
         self.ipv6_mc_list.clear();
+        self.ipv6_ac_list.clear();
     }
 }
 

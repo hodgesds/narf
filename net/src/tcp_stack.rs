@@ -728,7 +728,7 @@ fn dispatch_l3_proto(
             // `l3mdev_ip6_rcv`, as in `handle_ipv4`.
             if let Some(l3s) = crate::ipvlan::l3_rcv(iface, ETHERTYPE_IPV6, body) {
                 let _ = crate::ipv6_stack::rx_l3s(net_ns_id, iface, &l3s, body, csum.l4);
-            } else if ipv6_deliver_locally(net_ns_id, body) {
+            } else if ipv6_deliver_locally(net_ns_id, iface, body) {
                 let l2_dst = crate::ipv6_stack::L2Dst::from_mac(eth.dst);
                 let _ = crate::ipv6_stack::rx_frame_to(net_ns_id, iface, body, l2_dst, csum.l4);
             } else if eth.dst[0] & 1 == 0 {
@@ -743,10 +743,11 @@ fn dispatch_l3_proto(
 }
 
 /// True iff an IPv6 packet in `body` (frame after the Ethernet header) is
-/// addressed to this node: multicast, loopback, or an address in the
-/// interface address table for `net_ns_id`. Malformed headers return
+/// addressed to this node: multicast, loopback, an address in the
+/// interface address table for `net_ns_id`, or an anycast address that
+/// this node shares. Malformed headers return
 /// false (`rx_frame` would reject them too).
-fn ipv6_deliver_locally(net_ns_id: u64, body: &[u8]) -> bool {
+fn ipv6_deliver_locally(net_ns_id: u64, iface: &str, body: &[u8]) -> bool {
     if body.len() < crate::pkt_ipv6::IPV6_HDR_LEN || body[0] >> 4 != 6 {
         return false;
     }
@@ -755,6 +756,7 @@ fn ipv6_deliver_locally(net_ns_id: u64, body: &[u8]) -> bool {
     dst[0] == 0xff
         || dst == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
         || crate::ipv6::addrs::is_local_in(net_ns_id, &dst)
+        || crate::ipv6::anycast::is_for(net_ns_id, iface, &dst)
 }
 
 /// Flush this CPU's held GRO flows. Drivers call this at NAPI-complete / when

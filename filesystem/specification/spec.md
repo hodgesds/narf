@@ -5166,8 +5166,8 @@ interface indices, group addresses and device membership counts for the
 selected namespace, including implicit all-hosts and all-nodes groups. `igmp6` lists
 those of each device from the newest on, the solicited-node groups of the addresses and
 those of all routers among them, with their `MAF_*` flags and the time until the next
-report; `mcfilter6` has the sources that sockets want or exclude there
-(`install_ipv6_groups`).
+report; `mcfilter6` has the sources that sockets want or exclude there, and `anycast6`
+the anycast addresses with their users (`install_ipv6_groups`).
 
 `/proc/net/tcp` rows follow Linux `get_tcp4_sock` column order through the
 congestion-window and slow-start-threshold tail. Timer, probe, RTO, delayed-ACK,

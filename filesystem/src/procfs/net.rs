@@ -1027,18 +1027,21 @@ fn render_snmp6(namespace: u64) -> Vec<u8> {
     snmp6(namespace, None)
 }
 
-/// The groups that the devices of a network namespace are in, each as its file shows it.
+/// What the devices of a network namespace listen to in IPv6 beside addresses of their
+/// own, each as its file shows it.
 #[derive(Clone, Copy, Debug)]
 pub struct Ipv6Groups {
     /// The multicast groups (`igmp6_mc_seq_show`).
     pub igmp6: fn(u64) -> String,
     /// The sources that are wanted there, and those that are not (`igmp6_mcf_seq_show`).
     pub mcfilter6: fn(u64) -> String,
+    /// The anycast addresses (`ac6_seq_show`).
+    pub anycast6: fn(u64) -> String,
 }
 
 static IPV6_GROUPS: OnceLock<Ipv6Groups> = OnceLock::new();
 
-/// Install what `/proc/net/igmp6` and `mcfilter6` show.
+/// Install what `/proc/net/igmp6`, `mcfilter6` and `anycast6` show.
 pub fn install_ipv6_groups(files: Ipv6Groups) {
     let _ = IPV6_GROUPS.set(files);
 }
@@ -1054,6 +1057,10 @@ fn render_igmp6(namespace: u64) -> Vec<u8> {
 
 fn render_mcfilter6(namespace: u64) -> Vec<u8> {
     ipv6_groups(namespace, |files| files.mcfilter6)
+}
+
+fn render_anycast6(namespace: u64) -> Vec<u8> {
+    ipv6_groups(namespace, |files| files.anycast6)
 }
 
 /// `/proc/net/dev_snmp6/<dev>` (`snmp6_register_dev`). Each network namespace has a `lo`.
@@ -1668,6 +1675,7 @@ pub fn register_all() {
     register_table("net/igmp", render_igmp);
     register_table("net/igmp6", render_igmp6);
     register_table("net/mcfilter6", render_mcfilter6);
+    register_table("net/anycast6", render_anycast6);
     register_table("net/snmp", render_snmp);
     register_table("net/netstat", render_netstat);
     register_table("net/snmp6", render_snmp6);
@@ -2325,6 +2333,7 @@ fn smoke_proc_net_dir_lists_all_registered_files() -> TestResult {
         "igmp",
         "igmp6",
         "mcfilter6",
+        "anycast6",
         "snmp",
         "netstat",
         "snmp6",

@@ -39,7 +39,7 @@ use narf_lib::sysctl::ipv6::{device_in, Key};
 
 use crate::arp_cache::{NeighCont, PendingTable};
 use crate::ipv6::mib::{self, Icmp6, Ip6, Udp6};
-use crate::ipv6::{icmp6_sock, mcast, mld, ndp, slaac};
+use crate::ipv6::{anycast, icmp6_sock, mcast, mld, ndp, slaac};
 use crate::netfilter::HOOKS_IN;
 use crate::pkt::{ip_checksum, write_eth_header, ETHERTYPE_IPV6, ETH_HDR_LEN};
 use crate::pkt_ipv6::{
@@ -1582,6 +1582,30 @@ pub(crate) fn send_neigh_probe(probe: &ndp::NeighProbe) {
     }
 }
 
+/// Transmit the answer to a solicitation (RFC 4861 §7.2.4), if there is one. Where the
+/// solicitation had a Source LL Address option the link-layer destination is known and the
+/// answer goes straight to it. Otherwise the transmit path resolves it via the neighbor
+/// cache (queueing and soliciting on a miss), or maps it for a multicast destination (that
+/// of a DAD probe goes to ff02::1).
+pub(crate) fn send_neighbour_answer(net_ns_id: u64, iface: &str, answer: ndp::NdRxResult) {
+    let ndp::NdRxResult::SendBody {
+        body,
+        src_ip,
+        dst_ip,
+        dst_mac,
+    } = answer
+    else {
+        return;
+    };
+    let Some(mac) = dst_mac else {
+        let _ = send_icmp6_in(net_ns_id, iface, src_ip, dst_ip, &body, ICMPV6_ND_HOP_LIMIT);
+        return;
+    };
+    if let Some(dev) = crate::iface::lookup_in(net_ns_id, iface) {
+        let _ = emit_icmp6_frame(&dev, mac, src_ip, dst_ip, ICMPV6_ND_HOP_LIMIT, &body);
+    }
+}
+
 /// `ndisc_send_ns` from `addrconf_dad_work`: ask the link whether another node
 /// has the tentative address.
 pub(crate) fn send_dad_probe(probe: &crate::ipv6::addrs::DadProbe) {
@@ -2564,6 +2588,12 @@ pub fn send_icmp6_error_in(
     if !error_may_originate(kind, invoking) {
         return Err(Icmp6SendError::ErrorSuppressed);
     }
+    // §2.4(e.6): nor for one whose source may be more than one node
+    // (`icmpv6_route_lookup`).
+    let dst_ip: [u8; 16] = invoking[8..24].try_into().unwrap();
+    if anycast::is_shared(net_ns_id, iface_name, &dst_ip) {
+        return Err(Icmp6SendError::ErrorSuppressed);
+    }
     // RFC 4443 §2.4(f): limit the rate of originated errors. The
     // bucket is checked after the §2.4(e) suppression rules so a
     // suppressed error never burns a token, and before any frame is
@@ -2573,7 +2603,6 @@ pub fn send_icmp6_error_in(
         return Err(Icmp6SendError::RateLimited);
     }
     // §3: the error's destination is the invoking packet's source.
-    let dst_ip: [u8; 16] = invoking[8..24].try_into().unwrap();
     let body = kind.body(invoking);
     send_icmp6_in(
         net_ns_id,
@@ -3000,6 +3029,11 @@ fn handle_tcp6(
     if !csum_unnecessary && pseudo_checksum(src_ip, dst_ip, NEXT_HEADER_TCP, segment) != 0 {
         return true;
     }
+    // `ipv6_unicast_destination`: no connection is made to an address that other hosts
+    // have too, and nobody is told so (`tcp_v6_conn_request`, `tcp_v6_send_reset`).
+    if anycast::is_for(net_ns_id, iface, &dst_ip) {
+        return true;
+    }
     let dif = crate::iface::ifindex_of_in(net_ns_id, iface).unwrap_or(0);
     crate::tcp::core::handle_segment6_on(net_ns_id, src_ip, dst_ip, segment, dif);
     true
@@ -3198,7 +3232,7 @@ fn handle_icmp6(
             // answered from the address it was sent to; a
             // multicast/anycast request from a unicast address of
             // the receiving interface.
-            let src = if dst_ip[0] == 0xff {
+            let src = if dst_ip[0] == 0xff || anycast::is_for(net_ns_id, iface, &dst_ip) {
                 match crate::ipv6::addrs::source_for(net_ns_id, iface, &src_ip) {
                     Some(addr) => addr,
                     None => return true,
@@ -3237,43 +3271,8 @@ fn handle_icmp6(
         }
         ICMPV6_NEIGHBOR_SOLICITATION => {
             match ndp::on_ns_in(net_ns_id, iface, src_ip, None, dst_ip[0] == 0xff, body) {
-                ndp::NdRxResult::SendBody {
-                    body: na_body,
-                    src_ip: na_src,
-                    dst_ip: na_dst,
-                    dst_mac,
-                } => {
-                    // Transmit the solicited NA (RFC 4861 §7.2.4). When the
-                    // solicitation carried a Source LL Address option the
-                    // link-layer destination is known and the NA goes
-                    // straight to it; otherwise the transmit path resolves
-                    // it via the neighbor cache (queueing + soliciting on
-                    // a miss) or maps it for a multicast destination
-                    // (the DAD-probe reply to ff02::1).
-                    match dst_mac {
-                        Some(mac) => {
-                            if let Some(snap) = crate::iface::lookup_in(net_ns_id, iface) {
-                                let _ = emit_icmp6_frame(
-                                    &snap,
-                                    mac,
-                                    na_src,
-                                    na_dst,
-                                    ICMPV6_ND_HOP_LIMIT,
-                                    &na_body,
-                                );
-                            }
-                        }
-                        None => {
-                            let _ = send_icmp6_in(
-                                net_ns_id,
-                                iface,
-                                na_src,
-                                na_dst,
-                                &na_body,
-                                ICMPV6_ND_HOP_LIMIT,
-                            );
-                        }
-                    }
+                answer @ ndp::NdRxResult::SendBody { .. } => {
+                    send_neighbour_answer(net_ns_id, iface, answer);
                     true
                 }
                 ndp::NdRxResult::Updated => true,

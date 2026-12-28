@@ -11,7 +11,8 @@ use super::{
     RTPROT_KERNEL,
 };
 use crate::ipv6::addrs::{self, LOOPBACK};
-use crate::netlink_route::{RTN_LOCAL, RTN_MULTICAST};
+use crate::ipv6::anycast;
+use crate::netlink_route::{RTN_ANYCAST, RTN_LOCAL, RTN_MULTICAST};
 use crate::route::{NoRoute, TABLE_LOCAL};
 
 /// The route that some packets take.
@@ -39,6 +40,10 @@ pub(crate) fn taken_in(
     if *dst == LOOPBACK || addrs::is_local_in(net_ns_id, dst) {
         let own = kernel_route(*dst, 128, String::from("lo"), 0);
         return Ok(Taken::alone(RTN_LOCAL, own));
+    }
+    if anycast::is_held(net_ns_id, None, dst) {
+        let own = kernel_route(*dst, 128, String::from("lo"), 0);
+        return Ok(Taken::alone(RTN_ANYCAST, own));
     }
     if dst[0] == 0xff {
         let NextHop::Direct(iface) = find_in(net_ns_id, dst, oif, flow)? else {

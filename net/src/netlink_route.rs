@@ -247,6 +247,7 @@ pub const AF_INET6: u8 = 10;
 pub const RTPROT_KERNEL: u8 = 2;
 pub const RTN_UNICAST: u8 = 1;
 pub const RTN_LOCAL: u8 = 2;
+pub const RTN_ANYCAST: u8 = 4;
 pub const RTN_MULTICAST: u8 = 5;
 pub const RTN_BLACKHOLE: u8 = 6;
 pub const RTN_UNREACHABLE: u8 = 7;
@@ -1562,8 +1563,8 @@ pub(crate) fn build_get_in(
             };
             out.push(reply.unwrap_or_else(|errno| build_error(errno, seq, pid, req)));
         }
-        // This is for dumps alone.
-        addr_groups::RTM_GETMULTICAST => {
+        // These are for dumps alone.
+        addr_groups::RTM_GETMULTICAST | addr_groups::RTM_GETANYCAST => {
             out.push(build_error(EOPNOTSUPP, seq, pid, req));
         }
         // LINUX-GAP: the other RTM_GET* doits (inet6_rtm_getaddr, neigh_get,

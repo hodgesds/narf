@@ -14,7 +14,7 @@ use narf_lib::sysctl::ipv6::{self as sysctl, Key, Target};
 use narf_lib::tcb_arena::TcbString;
 use narf_scheduler::narf_time::monotonic_ns;
 
-use super::{addrs, ifid, mcast};
+use super::{addrs, anycast, ifid, mcast};
 use crate::iface::walk::{changed, Counted};
 use crate::iface::{self, NetIfaceSnapshot};
 use crate::netdev_notifier as nn;
@@ -263,6 +263,7 @@ pub(crate) fn is_disabled(net_ns_id: u64, name: &str) -> bool {
 
 pub(crate) fn remove_namespace(net_ns_id: u64) {
     IDEVS.remove(net_ns_id);
+    anycast::remove_namespace(net_ns_id);
     mcast::remove_namespace(net_ns_id);
     super::mib::remove_namespace(net_ns_id);
 }
@@ -317,6 +318,7 @@ fn netdevice_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
         nn::NETDEV_RESEND_IGMP => mcast::resend(net_ns_id, name),
         nn::NETDEV_CHANGEMTU => mtu_changed(dev, info.old_mtu),
         nn::NETDEV_UNREGISTER => {
+            anycast::remove_device(net_ns_id, name);
             mcast::remove_device(net_ns_id, name);
             addrs::remove_interface(name);
             IDEVS.of(net_ns_id).lock().remove(name);
@@ -408,6 +410,7 @@ fn mtu_changed(dev: &NetIfaceSnapshot, old: Option<u32>) {
     if !has_room(dev) {
         addrs::device_down(net_ns_id, name);
         addrs::flush(net_ns_id, name);
+        anycast::remove_device(net_ns_id, name);
         mcast::remove_device(net_ns_id, name);
         return;
     }
@@ -721,8 +724,10 @@ fn set_told(net_ns_id: u64, target: Target<'_>, key: Key, what: Changed, v: i32)
 /// `addrconf_fixup_forwarding`: a namespace or a device that forwards is a router,
 /// which takes its own default routes from nobody (`rt6_purge_dflt_routers`).
 fn set_forwarding(net_ns_id: u64, target: Target<'_>, v: i32) {
+    // `dev_forward_change`.
     for name in set_told(net_ns_id, target, Key::Forwarding, Changed::Forwarding, v) {
         mcast::routers_changed(net_ns_id, &name, v != 0);
+        addrs::join_groups(net_ns_id, &name);
     }
     if v != 0 && target != Target::Default {
         super::ndp::purge_default_routers(net_ns_id);

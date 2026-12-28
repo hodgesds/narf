@@ -116,6 +116,7 @@ fn deadline_fn(_: WorkRef) {
         next_probe,
         super::conf::timer_pass(now),
         super::mcast::timer_pass(now),
+        super::anycast::timer_pass(now),
         super::addrs::age_tick(now),
         crate::ipv6_stack::expire_reassemblies(now),
     ];

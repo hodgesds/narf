@@ -30,7 +30,7 @@ use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::addr_groups::{self, RTM_GETMULTICAST};
+use super::addr_groups::{self, RTM_GETANYCAST, RTM_GETMULTICAST};
 use super::devices::{self, Device, Numbers};
 use super::link_ops::{LinkNet, LinkNets};
 use super::nsid::{self, net_by_id_capable};
@@ -552,7 +552,7 @@ enum Table {
     Addr4,
     /// `inet6_dump_ifaddr`.
     Addr6,
-    /// `inet6_dump_ifmcaddr`.
+    /// `inet6_dump_ifmcaddr`, `inet6_dump_ifacaddr`.
     AddrGroups(addr_groups::Kind),
     /// `inet_dump_fib`.
     Route4,
@@ -605,6 +605,7 @@ fn registered(msg_type: u16, family: u8) -> Option<&'static [Table]> {
         (RTM_GETADDR, AF_INET) => &[Table::Addr4],
         (RTM_GETADDR, AF_INET6) => &[Table::Addr6],
         (RTM_GETMULTICAST, AF_INET6) => &[Table::AddrGroups(addr_groups::Kind::Multicast)],
+        (RTM_GETANYCAST, AF_INET6) => &[Table::AddrGroups(addr_groups::Kind::Anycast)],
         (RTM_GETROUTE, 0) => &[Table::Route4, Table::Route6, Table::Ipmr, Table::Ip6mr],
         (RTM_GETROUTE, AF_INET) => &[Table::Route4],
         (RTM_GETROUTE, AF_INET6) => &[Table::Route6],
@@ -640,6 +641,7 @@ pub fn is_dump_type(msg_type: u16) -> bool {
         RTM_GETLINK
             | RTM_GETADDR
             | RTM_GETMULTICAST
+            | RTM_GETANYCAST
             | RTM_GETROUTE
             | RTM_GETNEIGH
             | RTM_GETRULE
@@ -1414,7 +1416,7 @@ fn dump_addr6(d: &mut Dump<'_>) -> Result<(), i32> {
     }
 }
 
-/// `inet6_dump_addr` for the multicast groups of the devices.
+/// `inet6_dump_addr` for the multicast groups or the anycast addresses of the devices.
 fn dump_addr_groups(d: &mut Dump<'_>, kind: addr_groups::Kind) -> Result<(), i32> {
     let mut only = 0;
     let mut flags = 0;
@@ -1434,7 +1436,7 @@ fn dump_addr_groups(d: &mut Dump<'_>, kind: addr_groups::Kind) -> Result<(), i32
         if only != 0 && only != ifindex {
             return Ok(());
         }
-        let entries = addr_groups::of_device(net, kind, device.name());
+        let entries = addr_groups::of_device(net, kind, device.name(), ifindex);
         for entry in entries.iter().skip(d.place.index) {
             let message = addr_groups::dumped(kind, seq, entry);
             d.push_target(message, flags, IFA_TARGET_NETNSID)?;
