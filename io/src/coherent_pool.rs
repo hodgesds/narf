@@ -119,7 +119,7 @@ impl CoherentPool {
         // (never published, its bitmap untouched) drops unlocked.
         // The ioremap itself is cached/shared, so building it twice
         // aliases nothing.
-        let check = |pools: &[Arc<Self>]| -> Result<Option<Arc<Self>>, IoError> {
+        let check = |pools: &[TcbArc<Self>]| -> Result<Option<TcbArc<Self>>, IoError> {
             for pool in pools {
                 let pool_end = pool.phys + (pool.pages as u64) * PAGE_SIZE;
                 if pool.phys == phys && pool_end == end {
