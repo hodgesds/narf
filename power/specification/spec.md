@@ -1006,11 +1006,12 @@ earlier successful hook before it returns `SuspendError::Aborted`.
 The coordinator passes its actual target: s2idle uses `S0Idle`, suspend-to-RAM
 uses `S3`, hibernation `S4`. For `S4`, preparation is Linux's `freeze`: the
 device is quiesced and whatever must outlive power loss is moved into system
-memory, which the image captures. Nothing runs between the snapshot and power
-off (Linux's `thaw` and `poweroff` for a normal hibernation leave a frozen
-device alone). The paired resume is `restore` in the resumed image, or `thaw`
-after a failed snapshot or write; the device may have lost power either way.
-No coordinator enters `S4` yet. `prepare_suspend_target` defaults to the
+memory, which the image captures. `hibernate` (§3.6.0f) prepares for `S4`, and
+the hooks stay prepared until it ends: while the image is written and the
+machine powers off, only the synchronous callbacks run (`thaw_all_devices`,
+`poweroff_all_devices`). The paired resume is `restore` in the resumed image, or
+`thaw` after a failed snapshot or write; the device may have lost power either
+way. `prepare_suspend_target` defaults to the
 existing no-argument preparation so current drivers retain their behavior. The legacy
 `prepare_async_system_pm()` entry remains the S3 wrapper. Firmware wake
 owners use the target for `_DSW(enable,Sx,Dx)` instead of guessing it from
