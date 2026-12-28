@@ -494,7 +494,6 @@ pub fn __reset_for_test() {
     NEXT_ID.store(1, Ordering::Relaxed);
 }
 
-#[cfg(feature = "kernel-test")]
 mod tests {
     use super::*;
     use core::sync::atomic::AtomicU8;
