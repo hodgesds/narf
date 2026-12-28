@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-use super::*;
+use super::{mode::HUBP0_CNTL, *};
 use alloc::collections::BTreeMap;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -29,13 +29,12 @@ impl Io for Fake {
     fn write(&mut self, reg: Reg, value: u32) {
         self.writes.push((reg, value));
         self.values.insert(reg, value);
-        let (segment, at) = reg;
-        let pipe = at.wrapping_sub(DOMAIN0_PG_CONFIG) / 2;
-        if segment == 2 && pipe < PIPES && at == DOMAIN0_PG_CONFIG + 2 * pipe {
+        let index = (0..DOMAINS).find(|&index| reg == (2, domain(index)));
+        if let Some(index) = index {
             let off = value & POWER_GATE != 0;
             if self.get((2, DC_IP_REQUEST_CNTL)) & IP_REQUEST_EN != 0 {
                 self.set(
-                    at + 1,
+                    domain(index) + 1,
                     if off {
                         DOMAIN_OFF << PWR_STATUS_SHIFT
                     } else {
@@ -43,10 +42,10 @@ impl Io for Fake {
                     },
                 );
             }
-            if off {
+            if off && index < DSC_DOMAIN {
                 for block in BLOCKS.iter().filter(|block| block.gated) {
                     for register in block.registers {
-                        self.set(register + pipe * block.stride, 0);
+                        self.set(register + index * block.stride, 0);
                     }
                 }
             }
@@ -54,7 +53,7 @@ impl Io for Fake {
     }
 }
 /// Pipe 1 shows 2880x1800 on DIG0 with the stream encoder 1. Pipes 2 and 3 have
-/// no power.
+/// no power, and of the DSCs only the first has.
 fn lit_panel() -> Registers<Fake> {
     let mut io = Fake::default();
     let otg = OTG_STRIDE;
@@ -85,9 +84,9 @@ fn lit_panel() -> Registers<Fake> {
     io.set(DIG0_FE_CNTL + DIG_STRIDE, 1);
     io.set(DP0_PIXEL_FORMAT + DIG_STRIDE, 2 << DP_COMPONENT_DEPTH_SHIFT);
     io.set(DP0_VID_STREAM_CNTL + DIG_STRIDE, 1);
-    for pipe in 2..PIPES {
-        io.set(DOMAIN0_PG_CONFIG + 2 * pipe, POWER_GATE);
-        io.set(DOMAIN0_PG_STATUS + 2 * pipe, DOMAIN_OFF << PWR_STATUS_SHIFT);
+    for index in [2, 3, 5, 6, 7] {
+        io.set(domain(index), POWER_GATE);
+        io.set(domain(index) + 1, DOMAIN_OFF << PWR_STATUS_SHIFT);
     }
     Registers {
         io,
@@ -96,6 +95,12 @@ fn lit_panel() -> Registers<Fake> {
     }
 }
 const SIZE: (u32, u32) = (2880, 1800);
+const CARRIER: Carrier = Carrier {
+    otg: 1,
+    frontend: 1,
+    backend: 0,
+    lanes: 4,
+};
 
 /// The mode comes out of the registers as `optc1_program_timing` put it in.
 fn phoenix_panel_reads_the_lit_mode() -> TestResult {
@@ -115,12 +120,12 @@ fn phoenix_panel_reads_the_lit_mode() -> TestResult {
         },
         depth: Depth::Bpc10,
         dto: (347_000_000, 600_000_000),
-        frontend: 1,
-        backend: 0,
-        lanes: 4,
     };
     let mut registers = lit_panel();
-    if registers.lit(1, SIZE, None) != Ok(expected) || !registers.io.writes.is_empty() {
+    if registers.carrier(&[0]) != Ok(CARRIER)
+        || registers.lit(&CARRIER, SIZE) != Ok(expected)
+        || !registers.io.writes.is_empty()
+    {
         return TestResult::Fail("the mode");
     }
     TestResult::Pass
@@ -130,10 +135,10 @@ kernel_test_in!(
     phoenix_panel_reads_the_lit_mode
 );
 
-/// Anything the relight does not set up the same way keeps the panel lit.
-fn phoenix_panel_stays_lit_if_the_mode_is_unusual() -> TestResult {
-    let cases: [(u32, u32, Why); 14] = [
-        (OTG0_CONTROL + 2 * OTG_STRIDE, 1, Why::OtherPipe),
+/// Anything the mode set of this driver does not do the same way is no plain
+/// mode.
+fn phoenix_panel_tells_an_unusual_mode() -> TestResult {
+    let cases: [(u32, u32, Why); 10] = [
         // Interlace, a variable rate, two pixels in a clock, sync not at 0,
         // blanking that does not fit the console's size.
         (OTG0_INTERLACE_CONTROL + OTG_STRIDE, 1, Why::Timing),
@@ -145,48 +150,104 @@ fn phoenix_panel_stays_lit_if_the_mode_is_unusual() -> TestResult {
         (ODM0_DATA_SOURCE_SELECT + ODM_STRIDE, 1 << 16 | 1, Why::Pipe),
         (ODM0_DATA_SOURCE_SELECT + ODM_STRIDE, 0, Why::Pipe),
         (HUBPRET0_CONTROL + HUBP_STRIDE, 0b1011 << 20, Why::Pipe),
-        // HDMI, no backend, YCbCr, DSC, FEC.
-        (DIG0_BE_CNTL, 3 << 16 | 1 << 9, Why::Encoder),
-        (DIG0_BE_EN_CNTL, 0, Why::Encoder),
+        // YCbCr, DSC.
         (
             DP0_PIXEL_FORMAT + DIG_STRIDE,
             1 << DP_COMPONENT_DEPTH_SHIFT | 1,
             Why::Encoder,
         ),
         (DP0_DSC_CNTL + DIG_STRIDE, 1, Why::Encoder),
-        (DP0_DPHY_CNTL, DPHY_FEC_ACTIVE, Why::Encoder),
     ];
     for (reg, value, why) in cases {
         let mut registers = lit_panel();
         registers.io.set(reg, value);
-        if registers.lit(1, SIZE, None) != Err(why) {
+        if registers.lit(&CARRIER, SIZE) != Err(why) {
             return TestResult::Fail("an unusual mode was accepted");
         }
-    }
-    // This driver's own external stream is no obstacle.
-    let mut registers = lit_panel();
-    registers.io.set(OTG0_CONTROL + 2 * OTG_STRIDE, 1);
-    if registers.lit(1, SIZE, Some(2)).is_err() {
-        return TestResult::Fail("the own external stream was an obstacle");
     }
     // A DTO that is off clocks nothing.
     let mut registers = lit_panel();
     registers.io.values.insert((1, OTG0_PIXEL_RATE_CNTL + 4), 0);
-    if registers.lit(1, SIZE, None) != Err(Why::Timing) {
+    if registers.lit(&CARRIER, SIZE) != Err(Why::Timing) {
         return TestResult::Fail("a pixel clock of another source was accepted");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/phoenix-panel",
-    phoenix_panel_stays_lit_if_the_mode_is_unusual
+    phoenix_panel_tells_an_unusual_mode
+);
+
+/// An output that firmware lit beside the panel goes off in the order of a mode
+/// set. This driver's own stream and the panel are not among them.
+fn phoenix_panel_other_output_goes_off() -> TestResult {
+    let mut registers = lit_panel();
+    let dig = 2 * DIG_STRIDE;
+    for (reg, value) in [
+        (OTG0_CONTROL, 1),
+        (OTG0_CONTROL + 2 * OTG_STRIDE, 1),
+        (ODM0_DATA_SOURCE_SELECT, 0),
+        (HUBP0_CNTL, 2),
+        // HDMI on the third transmitter, with the hot plug line 2.
+        (DIG0_BE_EN_CNTL + dig, 1),
+        (
+            DIG0_BE_CNTL + dig,
+            1 << 28 | 3 << 16 | 1 << (FE_SOURCE_SHIFT + 2),
+        ),
+        (DIG0_FE_CNTL + dig, 0),
+    ] {
+        registers.io.set(reg, value);
+    }
+    registers.io.values.insert((3, 1), 0xf);
+    let others = registers.others(1, Some(2));
+    let [other] = others.as_deref().unwrap_or(&[]) else {
+        return TestResult::Fail("not one other output");
+    };
+    if (other.otg, other.pipes.as_slice(), other.encoder) != (0, &[0][..], Some((2, 2)))
+        || !registers.io.writes.is_empty()
+    {
+        return TestResult::Fail("the other output");
+    }
+    if narf_scheduler::block_on_spin(registers.stop(other)).is_err() {
+        return TestResult::Fail("the stop");
+    }
+    let at = |reg: Reg| {
+        registers
+            .io
+            .writes
+            .iter()
+            .position(|(written, _)| *written == reg)
+    };
+    let steps = [
+        at((2, HUBP0_CNTL)),
+        at((2, OTG0_CONTROL)),
+        // The mixer lets go of the pipe.
+        at((3, 0)),
+    ];
+    if steps.contains(&None) || !steps.is_sorted() {
+        return TestResult::Fail("the order of the stop");
+    }
+    if registers.io.get((2, HUBP0_CNTL)) & 1 == 0
+        || registers.io.get((2, OTG0_CONTROL)) & OTG_MASTER_EN != 0
+        || registers.io.get((2, OTG0_CONTROL + OTG_STRIDE)) != 1
+        || registers.io.get((2, OTG0_CONTROL + 2 * OTG_STRIDE)) != 1
+        || registers.io.get((2, DP0_VID_STREAM_CNTL + DIG_STRIDE)) != 1
+    {
+        return TestResult::Fail("what is on after the stop");
+    }
+    let command = transmitter_off(2, other.control);
+    if command[..16] != [128, 1, 0, 60, 2, 0, 3, 0, 0, 0, 0, 0, 2, 0, 0x0c, 0] {
+        return TestResult::Fail("the transmitter's command");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-panel",
+    phoenix_panel_other_output_goes_off
 );
 
 /// The board must name the output as a panel with AUX and hot plug.
 fn phoenix_panel_needs_the_boards_route() -> TestResult {
-    let Ok(lit) = lit_panel().lit(1, SIZE, None) else {
-        return TestResult::Fail("the mode");
-    };
     let path = Path {
         connector: Connector::EmbeddedDisplayPort,
         connector_instance: 1,
@@ -203,7 +264,7 @@ fn phoenix_panel_needs_the_boards_route() -> TestResult {
         frontend: 1,
         hpd: 3,
     };
-    if route(&[path], &lit) != Some(expected) {
+    if route(&[path], &CARRIER) != Some(expected) {
         return TestResult::Fail("the route");
     }
     for other in [
@@ -218,7 +279,7 @@ fn phoenix_panel_needs_the_boards_route() -> TestResult {
         Path { aux: None, ..path },
         Path { hpd: 0, ..path },
     ] {
-        if route(&[other], &lit).is_some() {
+        if route(&[other], &CARRIER).is_some() {
             return TestResult::Fail("an output that is no known panel");
         }
     }
@@ -260,7 +321,8 @@ fn phoenix_panel_image_brings_dcn_back() -> TestResult {
     let Ok(image) = registers.image() else {
         return TestResult::Fail("the image");
     };
-    if image.domains != [Some(0), Some(0), None, None] || !registers.io.writes.is_empty() {
+    let on = [Some(0), Some(0), None, None, Some(0), None, None, None];
+    if image.domains != on || !registers.io.writes.is_empty() {
         return TestResult::Fail("the power domains");
     }
     if narf_scheduler::block_on_spin(registers.power_down(&image)).is_err() {
@@ -273,7 +335,7 @@ fn phoenix_panel_image_brings_dcn_back() -> TestResult {
             .iter()
             .position(|(written, value)| *written == (2, reg) && (value & bits != 0) == set)
     };
-    let gate = at(DOMAIN0_PG_CONFIG + 2, POWER_GATE, true);
+    let gate = at(domain(1), POWER_GATE, true);
     for clock in [
         at(OTG0_CLOCK_CONTROL + OTG_STRIDE, OTG_CLOCK, false),
         at(ODM0_INPUT_CLOCK_CONTROL + ODM_STRIDE, OPTC_CLOCK, false),
@@ -284,7 +346,9 @@ fn phoenix_panel_image_brings_dcn_back() -> TestResult {
             return TestResult::Fail("a pipe lost its power with a clock on");
         }
     }
-    if at(DOMAIN0_PG_CONFIG + 4, POWER_GATE, true).is_some()
+    if at(domain(2), POWER_GATE, true).is_some()
+        || at(domain(DSC_DOMAIN), POWER_GATE, true).is_none()
+        || at(domain(DSC_DOMAIN + 1), POWER_GATE, true).is_some()
         || registers.io.get((2, DC_IP_REQUEST_CNTL)) != 0
     {
         return TestResult::Fail("the other pipes or the request");
@@ -304,8 +368,9 @@ fn phoenix_panel_image_brings_dcn_back() -> TestResult {
             return TestResult::Fail("a register came back with another value");
         }
     }
-    if registers.io.get((2, DOMAIN0_PG_STATUS + 2)) != 0
-        || registers.io.get((2, DOMAIN0_PG_STATUS + 4)) == 0
+    if registers.io.get((2, domain(1) + 1)) != 0
+        || registers.io.get((2, domain(DSC_DOMAIN) + 1)) != 0
+        || registers.io.get((2, domain(2) + 1)) == 0
     {
         return TestResult::Fail("the power after the restore");
     }

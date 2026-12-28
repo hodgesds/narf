@@ -559,6 +559,52 @@ impl Pipeline {
             }
         }
     }
+    /// The start of a mode set that writes the panel's old registers back: the
+    /// level of the backlight, and clocks that carry any mode.
+    pub(crate) async fn prepare_kept(&mut self, loader: &mut Loader) -> Result<(), Error> {
+        let Output::Edp(edp) = &self.output else {
+            return Err(Error::Invalid);
+        };
+        if self.streaming {
+            return Err(Error::Invalid);
+        }
+        edp.panel.restore_pwm(loader).await?;
+        let levels = self.clocks.levels().ok_or(Error::Invalid)?;
+        let highest = clk::Clocks {
+            dispclk_khz: levels.max_dispclk_khz(),
+            dppclk_khz: levels.max_dppclk_khz(),
+            dcfclk_khz: levels.max_dcfclk_khz(),
+            deep_sleep_dcfclk_khz: levels.max_dcfclk_khz(),
+            dtbclk_enabled: false,
+        };
+        let applied = self
+            .clocks
+            .update(highest, false, &mut clk::Unattached)
+            .await?;
+        self.notify_clocks(loader, applied).await?;
+        Ok(self.clocks.enter_mission_mode().await?)
+    }
+    /// With the pipe and the timing written back: run the timing, then the panel
+    /// and its link.
+    pub(crate) async fn start_kept(&mut self, loader: &mut Loader) -> Result<(), Error> {
+        self.otg.enable_kept()?;
+        let Output::Edp(edp) = &mut self.output else {
+            return Err(Error::Invalid);
+        };
+        edp.stream.connect_to_otg(self.pipe)?;
+        edp.enable_link(loader).await?;
+        Ok(edp.panel.start_compression(loader).await?)
+    }
+    /// With the stream described: send it, and light the panel.
+    pub(crate) async fn show_kept(&mut self, loader: &mut Loader) -> Result<(), Error> {
+        let Output::Edp(edp) = &mut self.output else {
+            return Err(Error::Invalid);
+        };
+        edp.stream.unblank_kept().await?;
+        edp.panel.backlight_on(loader).await?;
+        self.streaming = true;
+        Ok(())
+    }
     /// Let PMFW power DCN off, with every pipe off, and tell DMCUB the clocks
     /// that are left.
     pub(crate) async fn enter_low_power(&mut self, loader: &mut Loader) -> Result<(), Error> {

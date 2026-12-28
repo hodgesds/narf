@@ -42,7 +42,7 @@ const CIF_CONFIG1: u64 = 0x6; // linux: mmDSCCIF0_DSCCIF_CONFIG1 - mmDSC_TOP0_DS
 const CONFIG0: u64 = 0xa; // linux: mmDSCC0_DSCC_CONFIG0 - mmDSC_TOP0_DSC_TOP_CONTROL
 const CONFIG1: u64 = 0xb; // linux: mmDSCC0_DSCC_CONFIG1 - mmDSC_TOP0_DSC_TOP_CONTROL
 const INTERRUPT_CONTROL_STATUS: u64 = 0xd; // linux: mmDSCC0_DSCC_INTERRUPT_CONTROL_STATUS - mmDSC_TOP0_DSC_TOP_CONTROL
-const PPS_CONFIG0: u64 = 0xe; // linux: mmDSCC0_DSCC_PPS_CONFIG0 - mmDSC_TOP0_DSC_TOP_CONTROL
+pub(crate) const PPS_CONFIG0: u64 = 0xe; // linux: mmDSCC0_DSCC_PPS_CONFIG0 - mmDSC_TOP0_DSC_TOP_CONTROL
 /// `DSCRM0_DSCRM_DSC_FORWARD_CONFIG`; DSCRM n follows.
 const FORWARD: u64 = 0x1a64; // linux: mmDSCRM0_DSCRM_DSC_FORWARD_CONFIG
 const FORWARD_EN: u32 = 1 << 0; // linux: DSCRM0_DSCRM_DSC_FORWARD_CONFIG__DSCRM_DSC_FORWARD_EN_MASK
@@ -205,7 +205,7 @@ pub fn select(t: &Timing, dsc_caps: &[u8; 16], fec_caps: u8, link_kbps: u32) -> 
 
 /// `dsc_write_to_registers`' values for DSC registers 0x01..0x24 (offset,
 /// value), each written whole (REG_SET) and masked to its fields.
-fn engine_values(r: &DscRegisters) -> Vec<(u64, u32)> {
+pub(crate) fn engine_values(r: &DscRegisters) -> Vec<(u64, u32)> {
     let p = &r.pps;
     let bpc = u32::from(p.bits_per_component);
     let mut v = alloc::vec![

@@ -17131,20 +17131,37 @@ panel's mode from firmware, so `Panel::read` reads it back while it is lit,
 before each sleep: the timing from the OTG, the phase and modulo of the DP DTO,
 encoder, depth and lanes, and from the panel itself its link rate, LINK_RATE_SET
 index, spread and receiver caps, how it takes its level and which one it has
-(PWM from DMCUB, else AMD's or eDP's own registers over AUX).
-It also proves that this driver can set the mode, and keeps an image of the
-registers that firmware set once and no mode set writes. The panel keeps its
-power, with a dark pipe and one log line that names the reason (`Why`), if
-- the mode is not a plain progressive one, combines pipes, varies its rate, or
-  uses DSC, FEC or YCbCr;
-- a pipe runs that is neither the panel's nor NARF's external stream;
+(PWM from DMCUB, else AMD's or eDP's own registers over AUX), and whether it
+decodes a compressed stream. It also keeps an image of the registers that
+firmware set once and no mode set writes.
+
+A plain progressive RGB mode on one pipe, which the mode math accepts, is lit
+again by the mode set of this driver. Any other mode is kept as its registers
+(`amdgpu_phoenix_mode`): DSC, YCbCr, a scaled picture, a varying rate, two to
+four pipes side by side (ODM), or no KMS client that shows the picture. The
+blocks are those that Linux's DCN 3.1.4 writes in a mode set, and they go back
+in its order: clock dividers, pixel clock, buffers and watermarks, DSC, ODM, OTG,
+planes, mixer, output, HUBP, with the pipes dark and the OTG stopped. Status and
+locks are left out. The clocks are at their highest level then. The coefficients
+of a scaler come from its taps and ratio, and the picture parameter set of a
+compressed stream from the encoder's registers (`picture_parameters`), sent as
+the packets 11 to 14 (`enc3_dp_set_dsc_pps_info_packet`). A link that ran with
+FEC gets it announced before the training and turned on after it, as in Linux.
+
+Another output that firmware lit goes off with the panel: pipes, stream, OTG and
+transmitter. It stays off, and sink discovery sets it up after the wake.
+
+The panel keeps its power, with a dark pipe and one log line that names the
+reason (`Why`), if
+- its picture's pipes or encoders cannot be told from the registers, or a VSC
+  packet describes its colors;
 - the board names no panel with AUX and hot plug on that encoder;
 - the panel does not answer, or its link is not up;
 - no power sequencer reports its power;
-- the clock manager or the mode math refuses the mode.
+- the clock manager does not answer.
 
 The sleep then follows Linux's last mode set (`dcn31_reset_back_end_for_pipe`):
-the external stream off; a panel that refreshes itself (PSR, Panel Replay) told
+the external stream and the outputs that only firmware lit off; a panel that refreshes itself (PSR, Panel Replay) told
 to stop; backlight off, by the pin and over AUX, with 150 ms more for OLED;
 stream blank, the receiver's end of the
 picture (T9), receiver asleep, OTG off, PHY off, panel power off; the clocks of

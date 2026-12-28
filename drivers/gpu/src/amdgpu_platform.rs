@@ -2121,6 +2121,7 @@ async fn display_off(display: &mut Display) -> Result<(), crate::amdgpu_phoenix_
 /// suspend held back. False if the panel stays dark. With `show` off the
 /// panel's pipe stays blank, for a sleep that goes on.
 async fn display_on(display: &mut Display, show: bool) -> bool {
+    use crate::amdgpu_phoenix_panel::Panel;
     use core::fmt::Write as _;
     let Display {
         loader,
@@ -2136,6 +2137,9 @@ async fn display_on(display: &mut Display, show: bool) -> bool {
         Some(panel) => unsafe { panel.light(loader, show) }.await.is_ok(),
         None => true,
     };
+    if stream.is_none() && panel.as_deref().is_some_and(Panel::left_others_dark) {
+        *attempted = false;
+    }
     if let Some(detector) = hdmi_detector {
         detector.lock().await.reset_detection();
     }

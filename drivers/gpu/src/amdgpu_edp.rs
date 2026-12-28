@@ -61,6 +61,7 @@ const DOWNSPREAD_CTRL: u32 = 0x107; // linux: DP_DOWNSPREAD_CTRL
 const LINK_RATE_SET: u32 = 0x115; // linux: DP_LINK_RATE_SET
 const PSR_EN_CFG: u32 = 0x170; // linux: DP_PSR_EN_CFG
 const PANEL_REPLAY_CONFIG: u32 = 0x1b0; // linux: PANEL_REPLAY_CONFIG
+const DSC_ENABLE: u32 = 0x160; // linux: DP_DSC_ENABLE
 const LANE0_1_STATUS: u32 = 0x202; // linux: DP_LANE0_1_STATUS
 const SINK_STATUS: u32 = 0x205; // linux: DP_SINK_STATUS
 const SOURCE_OUI: u32 = 0x300; // linux: DP_SOURCE_OUI
@@ -246,6 +247,8 @@ pub(crate) struct Panel {
     pwm: [u32; 4],
     backlight: bool,
     level: Level,
+    /// DSC_ENABLE: whether the panel expects a compressed stream.
+    compression: u8,
     /// The registers that let the panel refresh itself, if it may.
     self_refresh: [Option<u32>; 2],
     off_since: Option<u64>,
@@ -346,6 +349,7 @@ impl Panel {
         let [revision] = read(firmware, route, EDP_DPCD_REV).await.unwrap_or([0]);
         let reports_picture = revision >= EDP_12;
         let level = Level::read(firmware, route, reports_picture).await;
+        let [compression] = read(firmware, route, DSC_ENABLE).await.unwrap_or([0]);
         // The board may wire the panel to either sequencer
         // (`support_edp0_on_dp1`). Only the panel's reports power.
         let mut found = None;
@@ -375,6 +379,7 @@ impl Panel {
             pwm,
             backlight,
             level,
+            compression,
             self_refresh,
             off_since: None,
         })
@@ -547,6 +552,17 @@ impl Panel {
         if self.level.caps != 0 {
             firmware.sleep_ms(OUI_MS).await;
         }
+    }
+    /// `dm_helpers_dp_write_dsc_enable` for a panel whose stream is compressed,
+    /// after the link training and before the stream.
+    pub(crate) async fn start_compression(
+        &self,
+        firmware: &mut impl Firmware,
+    ) -> Result<(), Error> {
+        if self.compression & 1 == 0 {
+            return Ok(());
+        }
+        write(firmware, self.route, DSC_ENABLE, &[self.compression]).await
     }
     /// The level of a panel that takes it over AUX, after the link training
     /// (`set_default_brightness_aux` and the enable in `enable_link_dp`).

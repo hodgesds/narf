@@ -283,6 +283,24 @@ fn edp_stops_a_panel_that_refreshes_itself() -> TestResult {
 }
 kernel_test_in!("drivers/gpu/edp", edp_stops_a_panel_that_refreshes_itself);
 
+/// A panel that decoded a compressed stream is told to expect one again.
+fn edp_expects_a_compressed_stream_again() -> TestResult {
+    for (enable, want) in [(1, vec![Step::Sink(0x160, 1)]), (0, vec![])] {
+        let mut board = Board::new();
+        board.dpcd[0x160] = enable;
+        let Ok(panel) = board.panel() else {
+            return TestResult::Fail("the panel was declined");
+        };
+        // The panel forgot it with its power.
+        board.dpcd[0x160] = 0;
+        if run(panel.start_compression(&mut board)).is_err() || board.steps != want {
+            return TestResult::Fail("the panel's decoder");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/gpu/edp", edp_expects_a_compressed_stream_again);
+
 /// An OLED panel with AMD's level registers: the source names itself first, the
 /// level goes in after the training, the backlight goes on and off over AUX as
 /// well, with the panel's own waits.
