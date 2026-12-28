@@ -2284,8 +2284,9 @@ that is about to sleep in the freezer, in a stop, in a trap or for its vfork chi
 `leave_frozen(tid, always)` one that goes on. A thread whose cgroup is to be frozen counts
 on until it is back asleep, unless it goes on `always`, to die or because its tracer let it
 go. A main thread that exits before the others is not waited for (`leader_exited`,
-`leader_replaced`). `cgroup.stat.local` has how long the cgroup was to be frozen. Forks do
-not wait for a write to `cgroup.freeze`: a new thread looks at its cgroup in `post_fork`.
+`leader_replaced`), nor is it in `cgroup.threads`, though its process is in
+`cgroup.procs`. `cgroup.stat.local` has how long the cgroup was to be frozen. Forks do not
+wait for a write to `cgroup.freeze`: a new thread looks at its cgroup in `post_fork`.
 
 A process is moved with all its threads (`cgroup_threadgroup_rwsem`,
 `cgroupfs/threadgroup.rs`). A thread or process enters its first cgroup, leaves

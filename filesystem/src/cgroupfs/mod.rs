@@ -2775,16 +2775,23 @@ fn render_core(cg: &Arc<Cgroup>, f: CoreFile) -> String {
             // `read` before rendering.
             let mut members = BTreeSet::new();
             thread_subtree_members(cg, &mut members);
-            let members: Vec<u64> = members.into_iter().collect();
+            // One that exited is not here, but for as long as others of its threads go
+            // on (`css_task_iter_advance`).
+            let members: Vec<u64> = (members.into_iter())
+                .filter(|&pid| !is_exiting(pid))
+                .collect();
             render_visible_ids(&members)
         }
         CoreFile::Threads => {
             // Every thread in this cgroup itself: leaders (whose tid is
             // their pid) and the other threads placed here. Tids are
-            // reported in the reader's namespace like pids.
+            // reported in the reader's namespace like pids. None that exited is
+            // here, the main thread of a process that goes on without it included.
             let mut ids: BTreeSet<u64> = cg.members.lock().iter().copied().collect();
             ids.extend(cg.threads.lock().iter().copied());
-            let ids: Vec<u64> = ids.into_iter().collect();
+            let ids: Vec<u64> = (ids.into_iter())
+                .filter(|&tid| !is_exiting(tid) && !cg.freezer.is_leader_gone(tid))
+                .collect();
             render_visible_ids(&ids)
         }
         CoreFile::Events => {

@@ -119,6 +119,11 @@ impl Freezer {
         (counts.total_ns + running) / 1000
     }
 
+    /// Whether `pid`, a member, has no main thread any more.
+    pub(super) fn is_leader_gone(&self, pid: u64) -> bool {
+        self.counts.lock().gone.contains(&pid)
+    }
+
     /// A frozen cgroup was made below this one, or removed.
     pub(super) fn count_descendant(&self, _held: &CssSets, more: bool) {
         let mut counts = self.counts.lock();

@@ -6,6 +6,7 @@
 //! `frozen` of `cgroup.events`, `frozen_usec`, `pids.current` and `pids.events`
 //! (`kernel/cgroup/freezer.c`, `kernel/cgroup/pids.c`), and many tasks at once.
 
+use alloc::string::ToString;
 use alloc::sync::Arc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -439,3 +440,38 @@ fn smoke_cgroup_stat_counts_controllers() -> TestResult {
 }
 #[cfg(feature = "cgroup-pids")]
 kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_stat_counts_controllers);
+
+/// `css_task_iter_advance`: a process whose main thread has exited is in `cgroup.procs` as
+/// long as other threads of it go on, and that thread is not in `cgroup.threads`.
+fn smoke_cgroup_lists_a_process_without_its_main_thread() -> TestResult {
+    const PID: u64 = 4_100_000_151;
+    const THREAD: u64 = 4_100_000_152;
+    with_cgroup(
+        "t_no_leader",
+        |cg| {
+            attach_pid(cg, PID).map_err(|()| "attaching the pid failed")?;
+            fork_thread_inherit(PID, PID, THREAD);
+            let threads = || [PID, THREAD].map(|id| says(cg, "cgroup.threads", &id.to_string()));
+            let is_member = || says(cg, "cgroup.procs", &PID.to_string());
+            if threads() != [true; 2] || !is_member() {
+                return Err("a process is not in its cgroup with its threads");
+            }
+            leader_exited(PID);
+            if threads() != [false, true] {
+                return Err("cgroup.threads shows a main thread that has exited");
+            }
+            if !is_member() {
+                return Err("cgroup.procs left out a process that goes on");
+            }
+            Ok(())
+        },
+        || {
+            thread_exited(THREAD);
+            task_exited(PID);
+        },
+    )
+}
+kernel_test_in!(
+    "filesystem/cgroupfs",
+    smoke_cgroup_lists_a_process_without_its_main_thread
+);
