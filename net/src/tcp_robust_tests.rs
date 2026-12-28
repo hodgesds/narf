@@ -43,6 +43,8 @@ use crate::tcp::recovery::{CaState, XmitTimer};
 use crate::tcp::sack::SackBlock;
 use crate::tcp::state_machine::TcpState;
 
+mod dual_stack;
+
 static CAPTURE: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
 
 fn capture_send(frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {

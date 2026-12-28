@@ -2266,6 +2266,8 @@ pub struct Udp6SocketSnapshot {
     pub rx_queue: u32,
     pub uid: u32,
     pub inode: u64,
+    /// `sk_ipv6only`.
+    pub v6only: bool,
 }
 
 pub fn udp6_snapshot_in(net_ns_id: u64) -> Vec<Udp6SocketSnapshot> {

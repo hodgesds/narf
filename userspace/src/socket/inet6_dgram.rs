@@ -1462,6 +1462,7 @@ pub(super) fn bound_from(net_ns_id: u64, from: UserUdpPlace) -> udp_diag::Bound 
 /// The row of `socket`, unless it has been closed.
 pub(super) fn snapshot_of(socket: &SocketFile) -> Option<super::Udp6SocketSnapshot> {
     let uid = socket.sk_uid;
+    let v6only = socket.options.lock().ipv6_v6only;
     let state = socket.state.lock();
     let SocketState::Inet6Dgram {
         local_addr,
@@ -1486,5 +1487,6 @@ pub(super) fn snapshot_of(socket: &SocketFile) -> Option<super::Udp6SocketSnapsh
         rx_queue: rmem.bytes().min(u32::MAX as usize) as u32,
         uid,
         inode: socket.inode.ino,
+        v6only,
     })
 }

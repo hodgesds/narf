@@ -2605,11 +2605,21 @@ for a link-local peer without `oif`. `listen_on_in(ns, addr, port, backlog, oif)
 with a device binding: only segments that arrive on that device
 (`handle_segment_on`, `handle_segment6_on`: `dif`) match it, and of two on one
 address the bound one takes them. Passive opens inherit that binding and are
-answered by the routes of that device only. An IPv6 connection from a link-local
+answered by the routes of that device only. `listen_inet6_in(ns, addr, port,
+backlog, oif, v6only)` publishes the listener of an AF_INET6 socket that may
+take IPv4 as well: on `::` without `v6only` (`IPV6_V6ONLY`) it takes IPv4
+connections too, and on a v4-mapped address only those. Its IPv4 connections,
+and the one `connect_start_in` opens with `ConnectOptions::inet6`, are AF_INET6
+sockets over IPv4 (`Tcb::v4_mapped`, `Tcb::is_inet6`): `endpoints6`,
+`snapshot6_in` and `sock_diag` give their addresses v4-mapped, and `endpoints`
+still gives the IPv4 ones. An IPv6 connection from a link-local
 peer to an unbound listener is bound to the device its SYN arrived on. Of the
 listeners that share address, port and binding (`SO_REUSEPORT`) the flow hash
 picks one, which owns the connection from its SYN until it is accepted; one on
-the address goes before one on any address. Connections are told apart by
+the address goes before one on any address, and for IPv4 an AF_INET listener
+before an AF_INET6 one on the same address (`compute_score`). A `SO_REUSEPORT`
+group has listeners of one family and one `v6only` setting. Connections are told
+apart by
 addresses, ports and bound device, so the same four on two devices are two
 connections. `set_bound_device(id, oif)` changes the binding of a listener or a
 connection; a connection takes a new route and next hop with it.
@@ -3497,6 +3507,8 @@ pub fn connect_errno_in(ns: u64, addr: [u8; 4], port: u16) -> Result<u32, i32>;
 pub fn connect6_errno_in(ns: u64, addr: [u8; 16], port: u16) -> Result<u32, i32>;
 pub fn listen6_in(ns: u64, addr: [u8; 16], port: u16, backlog: usize) -> Result<u32, ()>;
 pub fn listen6_on_in(ns: u64, addr: [u8; 16], port: u16, backlog: usize, oif: u32) -> Result<u32, ()>;
+pub fn listen_inet6_in(ns: u64, addr: [u8; 16], port: u16, backlog: usize,
+                       oif: u32, v6only: bool) -> Result<u32, ()>;
 pub fn bound_device(id: u32) -> u32;
 pub fn set_bound_device(id: u32, oif: u32);
 pub fn send_errno(id: u32, buf: &[u8]) -> Result<usize, i32>;

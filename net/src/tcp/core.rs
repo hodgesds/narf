@@ -231,6 +231,14 @@ pub struct Tcb {
     /// Address family discriminator. IPv4 addresses remain in the compact
     /// fields below; IPv6 TCBs use `local_addr6` / `remote_addr6`.
     pub is_ipv6: bool,
+    /// The socket is an AF_INET6 one although the segments are IPv4
+    /// (`ipv6_mapped`): it is connected to or bound to a v4-mapped address, or
+    /// was accepted by a listener on `::`. The addresses are in the IPv4
+    /// fields.
+    pub v4_mapped: bool,
+    /// `sk_ipv6only`: without it a listener on `::` takes IPv4 connections as
+    /// well. A connection has that of the socket that accepts or opened it.
+    pub v6only: bool,
     pub local_addr: [u8; 4],
     pub local_port: u16,
     pub remote_addr: [u8; 4],
@@ -1299,6 +1307,8 @@ impl Tcb {
             net_ns_id: 0,
             removed: false,
             is_ipv6: false,
+            v4_mapped: false,
+            v6only: false,
             local_addr,
             local_port,
             remote_addr,
@@ -1454,7 +1464,36 @@ impl Tcb {
         let mut t = Self::new_active6(id, local_addr, local_port, [0; 16], 0, [0; 6], 0);
         t.state = TcpState::Listen;
         t.backlog = backlog;
+        t.v6only = true;
         t
+    }
+
+    /// `sk->sk_family == AF_INET6`.
+    pub fn is_inet6(&self) -> bool {
+        self.is_ipv6 || self.v4_mapped
+    }
+
+    /// The local and the peer's address of an AF_INET6 socket
+    /// (`sk_v6_rcv_saddr`, `sk_v6_daddr`).
+    fn names6(&self) -> ([u8; 16], [u8; 16]) {
+        if self.is_ipv6 {
+            return (self.local_addr6, self.remote_addr6);
+        }
+        let mapped = |addr: [u8; 4]| core::net::Ipv4Addr::from(addr).to_ipv6_mapped().octets();
+        let remote = match self.state {
+            TcpState::Listen => [0; 16],
+            _ => mapped(self.remote_addr),
+        };
+        (mapped(self.local_addr), remote)
+    }
+
+    /// The address on which this takes IPv4 connections if it is a listener
+    /// (`sk_rcv_saddr`), `None` for one that takes none (`ipv6_only_sock`).
+    fn listens4(&self) -> Option<[u8; 4]> {
+        if !self.is_ipv6 {
+            return Some(self.local_addr);
+        }
+        (self.local_addr6 == [0; 16] && !self.v6only).then_some([0; 4])
     }
 
     /// `sk_acceptq_is_full` for a listener.
@@ -1833,9 +1872,9 @@ fn listen_index_remove(
 
 /// All LISTEN TCBs that match an inbound packet to (dst, port): a
 /// concrete-addr listener bound to `dst` plus an INADDR_ANY (0.0.0.0)
-/// listener on the same port. Order is deterministic (concrete then
-/// wildcard, install order within each) so that [`select_listener`] answers
-/// the same for every segment of a flow.
+/// listener on the same port, AF_INET6 ones that take IPv4 among them. Order
+/// is deterministic (concrete then wildcard, install order within each) so
+/// that [`select_listener`] answers the same for every segment of a flow.
 fn listen_index_group(
     net_ns_id: u64,
     dst: [u8; 4],
@@ -1858,23 +1897,40 @@ fn listen_index_group(
     out
 }
 
-/// A listener's address, in either family, and device.
-type BoundTo = ([u8; 4], [u8; 16], u32);
+/// The family, address and device a listener is bound to. Those of one port
+/// that have all of it in common are a `SO_REUSEPORT` group, so none has
+/// AF_INET and AF_INET6 sockets in it (`inet_reuseport_add_sock`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BoundTo {
+    is_ipv6: bool,
+    v4_mapped: bool,
+    v6only: bool,
+    /// The address of the other family is all zeroes.
+    addr: [u8; 4],
+    addr6: [u8; 16],
+    oif: u32,
+}
 
-/// The address and device a listener is bound to. Those of one port that have
-/// them in common are a `SO_REUSEPORT` group.
 fn bound_to(listener: &Arc<IrqSafeSpinLock<Tcb>>) -> BoundTo {
     let l = listener.lock();
-    (l.local_addr, l.local_addr6, l.oif)
+    BoundTo {
+        is_ipv6: l.is_ipv6,
+        v4_mapped: l.v4_mapped,
+        v6only: l.v6only,
+        addr: l.local_addr,
+        addr6: l.local_addr6,
+        oif: l.oif,
+    }
 }
 
 /// The listener of a `listen_index*_group` for a flow that arrived on `dif`
 /// (`inet_lhash2_lookup`, `compute_score`): one on the segment's own address
-/// before a wildcard, and of those one bound to `dif` before an unbound one.
-/// One bound to another device takes nothing. `dif` 0 is a caller that does not
-/// know the arrival device, and matches any listener. Of the `SO_REUSEPORT`
-/// listeners that share address and device, `hash` picks one, the same for
-/// every segment of the flow (`reuseport_select_sock`).
+/// before a wildcard, of those an AF_INET one before an AF_INET6 one, and of
+/// those one bound to `dif` before an unbound one. One bound to another device
+/// takes nothing. `dif` 0 is a caller that does not know the arrival device,
+/// and matches any listener. Of the `SO_REUSEPORT` listeners that share family,
+/// address and device, `hash` picks one, the same for every segment of the flow
+/// (`reuseport_select_sock`).
 fn select_listener(
     group: Vec<Arc<IrqSafeSpinLock<Tcb>>>,
     dif: u32,
@@ -1883,13 +1939,12 @@ fn select_listener(
     let mut best: Option<(u8, BoundTo)> = None;
     for listener in &group {
         let place = bound_to(listener);
-        let (addr, addr6, oif) = place;
-        if dif != 0 && oif != 0 && oif != dif {
+        if dif != 0 && place.oif != 0 && place.oif != dif {
             continue;
         }
-        // The address of the other family is all zeroes.
-        let wildcard = addr == [0; 4] && addr6 == [0; 16];
-        let score = 2 * u8::from(!wildcard) + u8::from(oif != 0);
+        let wildcard = place.addr == [0; 4] && place.addr6 == [0; 16];
+        let inet = !(place.is_ipv6 || place.v4_mapped);
+        let score = 4 * u8::from(!wildcard) + 2 * u8::from(inet) + u8::from(place.oif != 0);
         if best.is_none_or(|(top, _)| score > top) {
             best = Some((score, place));
         }
@@ -1955,8 +2010,10 @@ fn install_tcb(tcb: Tcb) -> (u32, Arc<IrqSafeSpinLock<Tcb>>) {
         tcb.local_port,
     ));
     let port_user = (!is_listen).then_some((tcb.net_ns_id, tcb.local_port, tcb.port_bound));
-    let listen_k =
-        (is_listen && !tcb.is_ipv6).then_some((tcb.net_ns_id, tcb.local_addr, tcb.local_port));
+    let listen_k = tcb
+        .listens4()
+        .filter(|_| is_listen)
+        .map(|addr| (tcb.net_ns_id, addr, tcb.local_port));
     let listen_k6 =
         (is_listen && tcb.is_ipv6).then_some((tcb.net_ns_id, tcb.local_addr6, tcb.local_port));
     let arc = Arc::new(IrqSafeSpinLock::new(tcb));
@@ -2178,7 +2235,8 @@ pub fn lookup_tcb(id: u32) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
 
 /// `(local addr, local port, remote addr, remote port)` of an IPv4 TCB —
 /// what `inet_getname` reads out of `inet_rcv_saddr`/`inet_sport` and
-/// `inet_daddr`/`inet_dport`. `None` for an IPv6 TCB or one that is gone.
+/// `inet_daddr`/`inet_dport`, also for an AF_INET6 socket that carries IPv4.
+/// `None` for an IPv6 TCB or one that is gone.
 pub fn endpoints(id: u32) -> Option<([u8; 4], u16, [u8; 4], u16)> {
     let tcb = lookup_tcb(id)?;
     let tcb = tcb.lock();
@@ -2190,16 +2248,14 @@ pub fn endpoints(id: u32) -> Option<([u8; 4], u16, [u8; 4], u16)> {
     ))
 }
 
-/// IPv6 counterpart of [`endpoints`].
+/// [`endpoints`] of an AF_INET6 socket (`inet6_getname`): v4-mapped addresses
+/// for one that carries IPv4. `None` for an AF_INET one.
 pub fn endpoints6(id: u32) -> Option<([u8; 16], u16, [u8; 16], u16)> {
     let tcb = lookup_tcb(id)?;
     let tcb = tcb.lock();
-    tcb.is_ipv6.then_some((
-        tcb.local_addr6,
-        tcb.local_port,
-        tcb.remote_addr6,
-        tcb.remote_port,
-    ))
+    let (local, remote) = tcb.names6();
+    tcb.is_inet6()
+        .then_some((local, tcb.local_port, remote, tcb.remote_port))
 }
 
 /// Release a child's SYN-queue charge on its parent listener, exactly
@@ -2310,9 +2366,9 @@ fn share_synq_overflow(listen_arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     };
     let key = bound_to(listen_arc);
     let mut group = if ipv6 {
-        listen_index6_group(net_ns_id, key.1, port)
+        listen_index6_group(net_ns_id, key.addr6, port)
     } else {
-        listen_index_group(net_ns_id, key.0, port)
+        listen_index_group(net_ns_id, key.addr, port)
     };
     group.retain(|listener| bound_to(listener) == key);
     if group.len() < 2 {
@@ -2334,7 +2390,7 @@ fn warn_syn_flood(listen_arc: &Arc<IrqSafeSpinLock<Tcb>>, cookies: bool) {
     }
     let (ipv6, addr, addr6, port) = {
         let l = listen_arc.lock();
-        (l.is_ipv6, l.local_addr, l.local_addr6, l.local_port)
+        (l.is_inet6(), l.local_addr, l.names6().0, l.local_port)
     };
     let action = match cookies {
         true => "Sending cookies",
@@ -2638,7 +2694,7 @@ pub fn remove_tcb(id: u32) {
     let mut syn_charge = None;
     let mut purge_children = false;
     if let Some(arc) = lookup_tcb(id) {
-        let (ns, ipv6, is_listen, la, la6, lp, ra, ra6, rp) = {
+        let (ns, ipv6, is_listen, listens4, la, la6, lp, ra, ra6, rp) = {
             let mut t = arc.lock();
             let was_listen = t.state == TcpState::Listen;
             if was_listen && !t.listen_stopped {
@@ -2657,6 +2713,7 @@ pub fn remove_tcb(id: u32) {
                 t.net_ns_id,
                 t.is_ipv6,
                 was_listen,
+                t.listens4(),
                 t.local_addr,
                 t.local_addr6,
                 t.local_port,
@@ -2668,10 +2725,13 @@ pub fn remove_tcb(id: u32) {
         if !is_listen {
             port_users::remove(ns, lp, id);
         }
-        if is_listen && ipv6 {
-            listen_index6_remove(ns, la6, lp, &arc);
-        } else if is_listen {
-            listen_index_remove(ns, la, lp, &arc);
+        if is_listen {
+            if ipv6 {
+                listen_index6_remove(ns, la6, lp, &arc);
+            }
+            if let Some(addr) = listens4 {
+                listen_index_remove(ns, addr, lp, &arc);
+            }
         } else if ipv6 {
             conn_index6_remove((ns, ra6, rp, la6, lp), &arc);
         } else {
@@ -2919,6 +2979,8 @@ pub struct Tcb6Snapshot {
     pub tx_queue: u32,
     pub rx_queue: u32,
     pub retrnsmt: u32,
+    /// `ipv6_only_sock` of a listener.
+    pub v6only: bool,
 }
 
 /// Authoritative subset of Linux `struct tcp_info`. Fields absent here are
@@ -3094,7 +3156,7 @@ pub fn snapshot_in(net_ns_id: u64) -> alloc::vec::Vec<TcbSnapshot> {
         };
         for (&id, arc) in m.iter() {
             let t = arc.lock();
-            if t.net_ns_id != net_ns_id || t.is_ipv6 {
+            if t.net_ns_id != net_ns_id || t.is_inet6() {
                 continue;
             }
             let (timer_active, deadline) = if t.retx_deadline_cycles != 0 {
@@ -3179,9 +3241,10 @@ pub struct TcbPlace {
 }
 
 /// The next few entries behind `place`, each with the place behind it, and `None`
-/// when there are no more. One that is not of the namespace or of the family is
-/// there without what it is. An IPv4 address is in the first word of the field, as
-/// in `inet_diag_sockid`.
+/// when there are no more. One that is not of the namespace or of the family
+/// (AF_INET6 with `ipv6`) is there without what it is. An IPv4 address is in the
+/// first word of the field, as in `inet_diag_sockid`, and v4-mapped for an
+/// AF_INET6 socket.
 pub fn connections_from(
     net_ns_id: u64,
     ipv6: bool,
@@ -3214,11 +3277,11 @@ pub fn connections_from(
     let of = |(id, tcb): (u32, Arc<IrqSafeSpinLock<Tcb>>)| {
         let tcb = tcb.lock();
         let (local_addr, remote_addr) = if ipv6 {
-            (tcb.local_addr6, tcb.remote_addr6)
+            tcb.names6()
         } else {
             (widen(tcb.local_addr), widen(tcb.remote_addr))
         };
-        let wanted = tcb.net_ns_id == net_ns_id && tcb.is_ipv6 == ipv6;
+        let wanted = tcb.net_ns_id == net_ns_id && tcb.is_inet6() == ipv6;
         let connection = wanted.then(|| Tcb6Snapshot {
             id,
             local_addr,
@@ -3229,6 +3292,7 @@ pub fn connections_from(
             tx_queue: tcb.send_buf.len().min(u32::MAX as usize) as u32,
             rx_queue: (tcb.recv_buf.limit as u32).saturating_sub(tcb.recv_buf.free_window()),
             retrnsmt: tcb.rto_count,
+            v6only: tcb.v6only,
         });
         let at = TcbPlace {
             shard: from.shard,
@@ -3310,9 +3374,29 @@ pub fn listen6_on_in(
     backlog: usize,
     oif: u32,
 ) -> Result<u32, ()> {
+    listen_inet6_in(net_ns_id, local_addr, local_port, backlog, oif, true)
+}
+
+/// Publish the listener of an AF_INET6 socket. One on `::` takes IPv4
+/// connections as well unless it is `v6only` (`IPV6_V6ONLY`), and one on a
+/// v4-mapped address takes nothing else.
+pub fn listen_inet6_in(
+    net_ns_id: u64,
+    local_addr: [u8; 16],
+    local_port: u16,
+    backlog: usize,
+    oif: u32,
+    v6only: bool,
+) -> Result<u32, ()> {
     let id = fresh_tcb_id();
     let backlog = narf_lib::sysctl::ipv4::clamp_backlog(backlog);
-    let mut tcb = Tcb::new_listener6(id, local_addr, local_port, backlog).with_net_ns(net_ns_id);
+    let mut tcb = match core::net::Ipv6Addr::from(local_addr).to_ipv4_mapped() {
+        Some(addr) => Tcb::new_listener(id, addr.octets(), local_port, backlog),
+        None => Tcb::new_listener6(id, local_addr, local_port, backlog),
+    }
+    .with_net_ns(net_ns_id);
+    tcb.v4_mapped = !tcb.is_ipv6;
+    tcb.v6only = v6only;
     tcb.oif = oif;
     let (id, arc) = install_tcb(tcb);
     share_synq_overflow(&arc);
@@ -3417,6 +3501,11 @@ pub struct ConnectOptions {
     pub route_by: crate::route::RouteBy,
     /// Who may be bound to the local port beside the connection.
     pub port_sharing: PortSharing,
+    /// The connecting socket is an AF_INET6 one. An IPv4 peer is one at a
+    /// v4-mapped address then.
+    pub inet6: bool,
+    /// `sk_ipv6only` of that socket.
+    pub v6only: bool,
 }
 
 /// The ports of a namespace that sockets above this stack were bound to.
@@ -3546,6 +3635,7 @@ pub fn connect_start_in(
         tcb.route_by = options.route_by;
         tcb.port_bound = options.local_port != 0;
         tcb.port_sharing = options.port_sharing;
+        tcb.v4_mapped = options.inet6;
         tcb.egress = Some(iface.into());
         tcb.state = TcpState::SynSent;
         tcb.syn_retries = options.syn_retries.min(127);
@@ -3823,6 +3913,13 @@ pub fn connect6_start_in(
         route6(net_ns_id, &remote_addr, options.oif, &flow)
     };
     let (mut dev, mut neighbor) = route(options.local_port)?;
+    // `ip6_dst_lookup_tail`: an IPv4 source reaches no IPv6 address.
+    if core::net::Ipv6Addr::from(route_src)
+        .to_ipv4_mapped()
+        .is_some()
+    {
+        return Err(errno::EAFNOSUPPORT as i32);
+    }
     let local_addr = bound_addr
         .or_else(|| crate::ipv6::addrs::pick_source_in(net_ns_id, &dev.name, &remote_addr))
         .ok_or(errno::EADDRNOTAVAIL as i32)?;
@@ -3864,6 +3961,7 @@ pub fn connect6_start_in(
         )
         .with_net_ns(net_ns_id);
         tcb.route_src6 = route_src;
+        tcb.v6only = options.v6only;
         tcb.oif = options.oif;
         tcb.route_by = options.route_by;
         tcb.priority = options.priority;
@@ -4027,6 +4125,8 @@ pub fn connect_unheard_in(
         }
         tcb = tcb.with_net_ns(net_ns_id);
         tcb.unheard = true;
+        tcb.v4_mapped = options.inet6 && !tcb.is_ipv6;
+        tcb.v6only = options.v6only;
         tcb.priority = options.priority;
         tcb.port_bound = options.local_port != 0;
         tcb.port_sharing = options.port_sharing;
@@ -7579,6 +7679,10 @@ fn listen_step(flags: u8) -> ListenStep {
 #[derive(Clone, Copy, Debug)]
 struct ListenerParams {
     id: u32,
+    /// The child is an AF_INET6 socket, also when the peer is an IPv4 one
+    /// (`tcp_v6_mapped_child`).
+    inet6: bool,
+    v6only: bool,
     /// How the listener's answers to the peer are routed.
     way: Way,
     priority: u32,
@@ -7596,6 +7700,8 @@ impl ListenerParams {
         let l = listen_arc.lock();
         Self {
             id: l.id,
+            inet6: l.is_inet6(),
+            v6only: l.v6only,
             way: Way { dif, ..way_of(&l) },
             priority: l.priority,
             max_pacing_rate: l.max_pacing_rate,
@@ -7606,6 +7712,8 @@ impl ListenerParams {
     }
 
     fn apply(&self, child: &mut Tcb) {
+        child.v4_mapped = self.inet6 && !child.is_ipv6;
+        child.v6only = self.v6only;
         child.oif = self.way.oif;
         child.route_by = self.way.by;
         child.priority = self.priority;
