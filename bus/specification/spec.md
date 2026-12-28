@@ -148,8 +148,9 @@ refused when it is empty, wraps, or covers System RAM. A driver's constructor
 takes the returned region, not the physical address: the kernel maps no MMIO at
 its physical address, so `MmioRegion::virt` is never `phys`. Two host checks in
 `cargo-narf` hold this: no register access or `virt` takes a `PhysAddr`'s raw
-value, and no driver maps Device memory with `ioremap` outside a short list of
-firmware tables that live in reserved RAM.
+value, and no driver maps Device memory with the unchecked `ioremap`. Memory the
+firmware kept back (a PCC subspace, a firmware TPM's control area) is claimed
+with `narf_memory::ioremap_cap::claim_firmware_window` instead.
 
 `unsafe pci_rom::read_image(device, max) -> Result<Vec<u8>, PciOpError>` gives
 the driver that owns a function its expansion ROM: the decoder is turned on,

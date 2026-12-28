@@ -40,6 +40,13 @@ rollback and TLB shootdowns run with the cache lock released. Failure releases
 the pending claim only after installed leaves are removed; uncertain rollback
 retains the claim and virtual range. ARM rollback and teardown clear actual
 PTEs before releasing their claims, as on x86_64.
+
+A driver maps a range that firmware or a device named only through a claim of
+`ioremap_cap`, which says what the range is: `claim_device_window` refuses all
+known System RAM; `claim_firmware_window` takes memory the firmware kept back,
+ACPI RAM included, and refuses the kernel image, memory donated to the
+allocator and hotplugged memory; `claim_ram_window` is for RAM the caller owns
+and maps write-back only. `ioremap_window` maps a claim.
 The x86_64 ioremap window reserves 32 GiB so large resizable PCI BARs fit;
 the following 2 GiB remains the frame-backed valloc heap. Aligned 2 MiB
 non-RAM spans use large leaves, while unaligned spans and any span intersecting
