@@ -2004,6 +2004,12 @@ async fn tg3_rx_pump(device: Arc<Tg3Nic>, mut rx_prod: Producer<Frame, RX_RING_N
             narf_scheduler::yield_now().await;
             continue;
         };
+        if device.suspended.load(Ordering::Acquire) {
+            // The registers do not answer in D3.
+            drop(pass);
+            narf_time::sleep_ms(1).await;
+            continue;
+        }
         let up = device.live_link_up();
         let received = device.receive();
         drop(pass);

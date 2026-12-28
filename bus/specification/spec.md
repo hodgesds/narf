@@ -624,6 +624,12 @@ root ports and Slot Control `HPIE|PDC` on hot-plug-capable
 slots. The hot-plug and AER workers run on any CPU and hold
 `PORT_SERVICE_WORK` while they call drivers, so a driver is never
 probed or removed in the middle of a recovery that they drive.
+For a system sleep, `pcie_port::suspend_services(addr)` turns the AER and DPC
+interrupts off and notes the serial number of the card in a hot-plug slot,
+`resume_noirq_services(addr)` drops the slot events of the resume and returns
+`false` when another card is in the slot, and `resume_services(addr)` turns the
+services on again and brings a slot up or down that was filled, emptied or
+changed in the sleep.
 PME/DPC port services and INTx fallback remain unwired.
 Error recovery is `pcie_recovery::do_recovery` (Linux
 `pcie_do_recovery` voting: `error_detected` → `mmio_enabled` /
@@ -1380,10 +1386,21 @@ pub fn pcie_aer_stats::{has_aer, is_rootport, dev_correctable, dev_fatal, dev_no
 pub fn iommu_group::{groups_active, group_id, groups, type_show, type_store, reserved_regions}(..);
 pub fn vgaarb::{is_vga, default_device, boot_vga, set_firmware_framebuffer, set_integrated_gpu_hook}(..);
 pub fn pci_slot::slots() -> Vec<PciSlot>;                      // address / max / cur bus speed
+pub fn pci_state::save_state(&Cap<BusDeviceCap, Write>, &BusDevice) -> Result<SavedPciState, PciError>;
+pub fn pci_state::restore_state(&Cap<BusDeviceCap, Write>, &BusDevice, &SavedPciState) -> Result<(), PciError>;
+pub fn pci_state::{suspend_ptm, resume_ptm, clear_root_pme_status, disable_enabled_device,
+    reenable_device, wait_for_secondary_bus, port_power, is_port_function}(..);
+pub fn pci_osc::ports_disabled() -> bool;                      // pcie_ports=compat
 pub fn pci_firmware::set_acpi_name_hook(fn(&BusDevice) -> Option<AcpiName>);
 ```
 
-This is the state Linux keeps in `struct pci_dev` for its sysfs files;
+`pci_state` is `pci_save_state` and `pci_restore_state`: the 64-byte header of
+an endpoint or a bridge and the control registers of PCI Express, LTR, L1
+substates (with the port above), PCI-X, DPC, AER, PTM, ACS, ATS, virtual
+channels, resizable BARs, SR-IOV, MSI and MSI-X, written back in Linux's order.
+A state with bus mastering on is refused while DMA is closed to the function.
+
+The rest is the state Linux keeps in `struct pci_dev` for its sysfs files;
 `filesystem/` §3.9 formats it. `enable_cnt` counts a driver's decode
 enable (`pci::set_command`), sysfs `enable` writes and one reference per
 enabled function below a bridge. `driver_override` alone decides a match

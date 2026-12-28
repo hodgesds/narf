@@ -357,6 +357,7 @@ fn suspend_devices_and_enter(
     // Recover_platform -> Resume_devices' dpm_resume_end then resumes the
     // devices that did suspend before returning to the caller, who can retry
     // later.
+    crate::pci_bus_pm::attach();
     let devices_test = crate::pm_debug::test_level() == crate::pm_debug::PmTestLevel::Devices;
     let suspended = if devices_test {
         crate::device_pm::suspend_devices_start().ok()

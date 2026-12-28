@@ -50,6 +50,9 @@ narf-io           = { path = "../../../io", optional = true }
 narf-crypto       = { path = "../../../crypto", optional = true }
 narf-drivers-dma  = { path = "../../dma", optional = true }
 narf-interrupts   = { path = "../../../interrupts", optional = true }
+narf-power        = { path = "../../../power", optional = true }
+narf-scheduler    = { path = "../../../scheduler", optional = true }
+narf-time         = { path = "../../../time", optional = true }
 # The CCP register model's SHA engine (kernel tests only).
 sha2              = { version = "0.10", default-features = false, features = ["compress"], optional = true }
 # Kernel tests register the module engine's algorithms, TRNG and memcpy
@@ -68,6 +71,9 @@ builtin = [
     "dep:narf-crypto",
     "dep:narf-drivers-dma",
     "dep:narf-interrupts",
+    "dep:narf-power",
+    "dep:narf-scheduler",
+    "dep:narf-time",
     "zeroize/alloc",
 ]
 # Loadable module: no kernel crates.

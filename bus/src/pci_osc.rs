@@ -124,6 +124,11 @@ pub fn set_override(over: PortsOverride) {
     STATE.lock().over = over;
 }
 
+/// `pcie_ports_disabled`: no function has the port driver.
+pub fn ports_disabled() -> bool {
+    STATE.lock().over.compat
+}
+
 /// Read `pcie_ports=` from the kernel command line and apply it. Called
 /// by the ACPI `_OSC` pass and by `pcieport` registration, so the option
 /// holds on DT boots too (Linux `pcie_port_setup` is

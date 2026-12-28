@@ -111,6 +111,7 @@ pub mod pci_resource_io;
 pub mod pci_resources;
 pub mod pci_rom;
 pub mod pci_slot;
+pub mod pci_state;
 pub mod pcie;
 pub mod pcie_aer;
 pub mod pcie_aer_stats;

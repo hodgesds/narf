@@ -61,7 +61,10 @@ pub mod monitor;
 pub mod nonboot_cpu;
 pub mod orderly;
 pub mod pci_acpi;
+mod pci_bridge_d3;
+pub mod pci_bus_pm;
 pub mod pci_firmware;
+mod pci_fixup;
 pub mod pci_intx;
 pub mod pci_pm;
 pub mod pci_sysfs_acpi;
@@ -266,6 +269,13 @@ pub fn register_initcalls() {
     // `/sys/class/devfreq` and `devfreq/devfreq_summary`.
     narf_init::register(Stage::Subsys, "devfreq", || {
         devfreq::init();
+        InitResult::Ok
+    });
+    // `pci_pm_init` and `pci_acpi_setup` of the functions no driver did it
+    // for. The platform's initcalls run before these and let the firmware's
+    // power methods run.
+    narf_init::register(Stage::Late, "pci-bus-pm", || {
+        pci_bus_pm::start();
         InitResult::Ok
     });
     // `pm_debugfs_init`: /sys/kernel/debug/suspend_stats.

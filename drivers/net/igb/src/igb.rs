@@ -3550,6 +3550,9 @@ impl Igb {
             *head = 0;
             self.rx_discarding.store(false, Ordering::Relaxed);
         }
+        // `igb_reset`: D3 may have reset these as well.
+        self.program_station();
+        self.program_vlan_filter();
         pm::resume_plan(
             &pm::MmioBank::new(&self.mmio),
             self.irq_vector.is_some(),
@@ -3721,6 +3724,40 @@ impl Igb {
         result
     }
 
+    /// The live station address and the link settings (bring-up steps 3
+    /// and 4), which a reset takes away.
+    fn program_station(&self) {
+        let ral = self.mac[0] as u32
+            | ((self.mac[1] as u32) << 8)
+            | ((self.mac[2] as u32) << 16)
+            | ((self.mac[3] as u32) << 24);
+        let rah = self.mac[4] as u32 | ((self.mac[5] as u32) << 8) | RAH_AV;
+        // SAFETY: mapped MMIO.
+        unsafe {
+            self.mmio.write32(REG_RAL0, ral);
+            self.mmio.write32(REG_RAH0, rah);
+            let ctrl = self.mmio.read32(REG_CTRL);
+            self.mmio.write32(
+                REG_CTRL,
+                ctrl | CTRL_SLU | CTRL_FD | CTRL_SPEED_1000 | CTRL_FRCSPD | CTRL_FRCDPLX,
+            );
+        }
+    }
+
+    /// The VLAN ethertype and the filter table from its shadow.
+    fn program_vlan_filter(&self) {
+        // SAFETY: mapped MMIO.
+        unsafe {
+            self.mmio.write32(REG_VET, VET_8021Q);
+            for word in 0..VFTA_WORDS {
+                self.mmio.write32(
+                    REG_VFTA_BASE + word as u64 * 4,
+                    self.vlan_filter.lock().word(word),
+                );
+            }
+        }
+    }
+
     fn recover_inner(&self) -> Result<(), IgbError> {
         let q0 = queue_regs(0);
         // 1. Stop the queue-0 DMA engines and the TX/RX units, and
@@ -3757,20 +3794,9 @@ impl Igb {
         // (bring-up steps 3–4): CTRL.RST reloads RAL0/RAH0 from
         // EEPROM, but re-writing the live MAC keeps recovery
         // identical to bring-up, and re-kicks autonegotiation.
-        let ral = self.mac[0] as u32
-            | ((self.mac[1] as u32) << 8)
-            | ((self.mac[2] as u32) << 16)
-            | ((self.mac[3] as u32) << 24);
-        let rah = self.mac[4] as u32 | ((self.mac[5] as u32) << 8) | RAH_AV;
+        self.program_station();
         // SAFETY: mapped MMIO.
         unsafe {
-            self.mmio.write32(REG_RAL0, ral);
-            self.mmio.write32(REG_RAH0, rah);
-            let ctrl = self.mmio.read32(REG_CTRL);
-            self.mmio.write32(
-                REG_CTRL,
-                ctrl | CTRL_SLU | CTRL_FD | CTRL_SPEED_1000 | CTRL_FRCSPD | CTRL_FRCDPLX,
-            );
             Self::phy_write(&self.mmio, PHY_BMCR, PHY_BMCR_ANENABLE | PHY_BMCR_ANRESTART);
         }
         // Bounded wait for link (bring-up step 3); the result is
@@ -3858,13 +3884,10 @@ impl Igb {
                     | rctl_bsize(program.mtu),
             );
             self.mmio.write32(REG_RLPML, program.rx_frame);
-            self.mmio.write32(REG_VET, VET_8021Q);
-            for word in 0..VFTA_WORDS {
-                self.mmio.write32(
-                    REG_VFTA_BASE + word as u64 * 4,
-                    self.vlan_filter.lock().word(word),
-                );
-            }
+        }
+        self.program_vlan_filter();
+        // SAFETY: mapped MMIO.
+        unsafe {
             let rxdctl = queue_enable_word(self.mmio.read32(q0.rxdctl));
             self.mmio.write32(q0.rxdctl, rxdctl);
         }
@@ -4528,7 +4551,12 @@ impl Igb {
 
     /// Re-enable the shared MSI-X vector after a NAPI-style drain.
     fn rearm_msix(&self) {
-        if self.irq_vector.is_some() {
+        // The register does not answer in D3; the resume unmasks it.
+        let awake = datapath_allowed(
+            self.detached.load(Ordering::Acquire),
+            self.suspended.load(Ordering::Acquire),
+        );
+        if awake && self.irq_vector.is_some() {
             compiler_fence(Ordering::SeqCst);
             // SAFETY: mapped BAR0; vector 0 is the only configured entry.
             unsafe {
@@ -7753,12 +7781,12 @@ mod tests {
         if device.suspend(false).is_err() {
             return TestResult::Fail("igb suspend failed");
         }
-        // D3 can return the ring registers to their reset values.
+        // D3 can return the registers to their reset values.
         // SAFETY: fixture-owned fake MMIO.
         unsafe {
             for reg in [
                 q0.tdbal, q0.tdbah, q0.tdlen, q0.tdh, q0.tdt, q0.rdbal, q0.rdbah, q0.rdlen, q0.rdh,
-                q0.rdt,
+                q0.rdt, REG_RAL0, REG_RAH0, REG_CTRL, REG_VET,
             ] {
                 device.mmio.write32(reg, 0);
             }
@@ -7815,6 +7843,21 @@ mod tests {
             unsafe { core::ptr::read_volatile(device.rx_ring_buf.cpu_ptr_at::<AdvRxDescRead>(0)) };
         if desc0.pkt_addr != pkt0 || desc0.hdr_addr != 0 {
             return TestResult::Fail("igb resume did not re-arm the RX descriptors");
+        }
+        // SAFETY: fixture-owned fake MMIO.
+        let (ral, rah, ctrl, vet) = unsafe {
+            (
+                device.mmio.read32(REG_RAL0),
+                device.mmio.read32(REG_RAH0),
+                device.mmio.read32(REG_CTRL),
+                device.mmio.read32(REG_VET),
+            )
+        };
+        if ral.to_le_bytes() != device.mac[..4] || rah & RAH_AV == 0 {
+            return TestResult::Fail("igb resume did not restore the station address");
+        }
+        if ctrl & super::CTRL_SLU == 0 || vet != VET_8021Q {
+            return TestResult::Fail("igb resume did not restore the link and VLAN setup");
         }
         TestResult::Pass
     }

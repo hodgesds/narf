@@ -481,9 +481,9 @@ impl I40eNic {
     /// tears the queues down (`i40e_prep_for_reset`) and its
     /// resume rebuilds the PF (`i40e_reset_and_rebuild`). NARF
     /// suspend quiesces the queues via the `pm` plan instead of
-    /// a reset, and resume re-enables them through the same plan;
-    /// a rebuild-on-resume goes through the existing recovery
-    /// path and is follow-up work (see the PR body).
+    /// a reset. Resume re-enables them through the same plan when
+    /// the PF kept its registers in D3, and has the recovery pump
+    /// rebuild it when it did not.
     pub fn suspend(&self) -> Result<(), I40eError> {
         let (hw, _) = self.lease().ok_or(I40eError::DeviceFailed)?;
         if self.suspended.swap(true, Ordering::AcqRel) {
@@ -514,7 +514,7 @@ impl I40eNic {
     /// Resuming a running PF is a no-op. The gate is cleared even
     /// when the hardware lease fails, so a failed device never
     /// wedges the datapath after recovery. See [`Self::suspend`]
-    /// for the documented deviation from Linux's
+    /// for what differs from Linux's
     /// rebuild-on-resume.
     pub fn resume(&self) -> Result<(), I40eError> {
         if !self.suspended.load(Ordering::Acquire) {
@@ -747,7 +747,8 @@ async fn admin_pump(device: Arc<I40eNic>) {
             delay(10).await;
             continue;
         };
-        if hw.irq().failed() {
+        // The registers do not answer in D3.
+        if hw.irq().failed() || device.suspended.load(Ordering::Acquire) {
             drop(hw);
             delay(10).await;
             continue;

@@ -1050,6 +1050,26 @@ fn smoke_i40e_failed_resume_recovers_unsuspended() -> TestResult {
     if !delivered {
         return TestResult::Fail("queue pump did not deliver after resume");
     }
+
+    // 3. D3 reset the PF: the resume succeeds and has it rebuilt.
+    // The queue pump goes first, for it may hold a lease of this generation.
+    drop(worker);
+    if device.suspend().is_err() {
+        return TestResult::Fail("model PF third suspend failed");
+    }
+    // SAFETY: fixture-owned MMIO; the Admin Queue base is in the CSR window.
+    unsafe {
+        csr.write32(REG_PF_ATQBAL, 0);
+    }
+    if device.resume().is_err() || !device.lease().unwrap().0.irq().failed() {
+        return TestResult::Fail("a PF without its registers was not sent to recovery");
+    }
+    if !recover_to(&device, 3, &mut recovery, &mut cx) {
+        return TestResult::Fail("the PF was not rebuilt after D3");
+    }
+    if device.transmit(&packet).is_err() {
+        return TestResult::Fail("TX did not resume after the rebuild");
+    }
     TestResult::Pass
 }
 kernel_test_in!(

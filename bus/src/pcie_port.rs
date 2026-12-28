@@ -33,6 +33,10 @@
 //!   counts and, for a power fault, answers by cutting slot
 //!   power).
 //!
+//! Around a system sleep, [`suspend_services`], [`resume_noirq_services`] and
+//! [`resume_services`] are the callbacks of these services
+//! (`pcie_port_device_suspend`, `_resume_noirq`, `_resume`).
+//!
 //! DPC (#1845): root/downstream ports with a DPC extended
 //! capability get `configure_dpc` (Fatal-only trigger, Linux
 //! `dpc_enable` default) and `dpc_isr` service on the shared
@@ -147,10 +151,10 @@ pub struct WiredPort {
     /// wired, so `port_isr` can service `dpc_isr` per port.
     pub dpc: Option<(u64, u16)>,
     /// ECAM config base + PCIe cap offset + slot caps for
-    /// the resume slot rescan (#1847); `None` without
+    /// the slot check after a sleep (#1847); `None` without
     /// hot-plug service.
     pub slot: Option<(u64, u8, crate::hotplug::SlotCaps)>,
-    /// Device id for the rescan insert policy.
+    /// Device id for a card that comes up in the slot after a sleep.
     pub device_id: crate::device::DeviceId,
 }
 
@@ -562,28 +566,242 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
     Ok(())
 }
 
-/// Resume slot rescan (#1847): re-run the boot slot scan
-/// on every wired hot-plug port — a card inserted while
-/// suspended (or powered off by firmware across S3) is
-/// powered and attached instead of waiting for a presence
-/// transition that already happened. Returns slots
-/// powered. The PM resume hook calls this; it is also
-/// safe to call from a periodic supervisor pass.
-pub fn rescan_wired_slots() -> usize {
-    let ports = WIRED.lock().clone();
-    let mut powered = 0;
-    for port in &ports {
-        if let Some((cfg_phys, off, caps)) = port.slot {
-            // SAFETY: cfg_phys/off/caps captured at probe
-            // from the enumerated ECAM window and cap walk.
-            if unsafe {
-                crate::hotplug::boot_scan_slot(cfg_phys, off, &caps, port.addr, port.device_id)
-            } {
-                powered += 1;
+/// What the sleep callbacks remember of a hot-plug port.
+#[derive(Copy, Clone, Debug)]
+struct SleepingSlot {
+    addr: crate::BusAddr,
+    /// `ctrl->dsn`: the serial number of the card.
+    serial: Option<u64>,
+    /// `pciehp_device_replaced`, found on the way up.
+    replaced: bool,
+}
+
+static SLEEPING_SLOTS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<SleepingSlot>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
+
+/// `PCI_EXT_CAP_ID_ERR`, `PCI_EXT_CAP_ID_DSN`.
+const EXT_CAP_AER: u16 = 0x01;
+const EXT_CAP_DSN: u16 = 0x03;
+/// `SYSTEM_ERROR_INTR_ON_MESG_MASK`: the Root Control error bits.
+const RTCTL_SERR: u16 = 0x0007;
+/// `PCI_EXP_LNKSTA_DLLLA`.
+const LNKSTA_DLL_ACTIVE: u16 = 0x2000;
+
+fn wired(addr: crate::BusAddr) -> Option<(WiredPort, BusDevice)> {
+    let port = WIRED.lock().iter().find(|w| w.addr == addr).copied()?;
+    let device = crate::devices().into_iter().find(|d| d.addr == addr)?;
+    Some((port, device))
+}
+
+/// Function 0 of the card below `port`, or any other function of it.
+fn card(port: &BusDevice) -> Option<BusDevice> {
+    let segment = crate::pci_cfg::pcie_addr(port)?.segment;
+    let (secondary, _) = crate::pci::bridge_bus_range(port)?;
+    crate::devices()
+        .into_iter()
+        .filter(|d| {
+            crate::pci_cfg::pcie_addr(d).is_some_and(|a| a.segment == segment && a.bus == secondary)
+        })
+        .min_by_key(|d| crate::pci_cfg::pcie_addr(d).map(|a| (a.device, a.function)))
+}
+
+/// `pci_get_dsn`.
+fn serial_number(device: &BusDevice) -> Option<u64> {
+    let pos = crate::pci_cfg::find_ext_cap(device, EXT_CAP_DSN)?;
+    let low = crate::pci_cfg::read32(device, pos + 4)?;
+    let high = crate::pci_cfg::read32(device, pos + 8)?;
+    Some(u64::from(high) << 32 | u64::from(low))
+}
+
+/// Whether `card` still answers as the function that was enumerated.
+fn same_card(card: &BusDevice, serial: Option<u64>) -> bool {
+    let id = card.id;
+    let word = |reg| crate::pci_cfg::read32(card, reg).unwrap_or(u32::MAX);
+    let endpoint = crate::pci_cfg::read8(card, 0x0e).is_some_and(|h| h & 0x7f == 0);
+    word(0x00) == u32::from(id.vendor) | u32::from(id.device) << 16
+        && word(0x08) >> 8 == id.class
+        && (!endpoint
+            || word(0x2c) == u32::from(id.subsystem_vendor) | u32::from(id.subsystem_id) << 16)
+        && serial_number(card) == serial
+}
+
+/// `aer_disable_rootport` and `dpc_disable`, and `pciehp_suspend`:
+/// `pcie_port_device_suspend` for the port at `addr`. Nothing for a port
+/// without a service here.
+///
+/// The slot interrupt goes off only where the system owns PME, as in Linux:
+/// elsewhere firmware expects it on.
+pub fn suspend_services(addr: crate::BusAddr) {
+    use crate::pci_cfg as cfg;
+    let Some((port, device)) = wired(addr) else {
+        return;
+    };
+    if port.services.aer {
+        if let Some(pos) = cfg::find_ext_cap(&device, EXT_CAP_AER) {
+            let command = pos + crate::pcie_aer::regs::ROOT_ERROR_COMMAND as u64;
+            let status = pos + crate::pcie_aer::regs::ROOT_ERROR_STATUS as u64;
+            if let Some(value) = cfg::read32(&device, command) {
+                cfg::write32(&device, command, value & !0x7);
+            }
+            if let Some(value) = cfg::read32(&device, status) {
+                cfg::write32(&device, status, value);
             }
         }
     }
-    powered
+    if let Some((_, pos)) = port.dpc {
+        use crate::pcie_dpc::{ctrl, regs};
+        let control = u64::from(pos) + regs::CONTROL as u64;
+        if let Some(value) = cfg::read16(&device, control) {
+            cfg::write16(&device, control, value & !(ctrl::EN_FATAL | ctrl::INT_EN));
+        }
+    }
+    if port.slot.is_some() {
+        let serial = card(&device).as_ref().and_then(serial_number);
+        let mut slots = SLEEPING_SLOTS.lock();
+        slots.retain(|s| s.addr != addr);
+        slots.push(SleepingSlot {
+            addr,
+            serial,
+            replaced: false,
+        });
+        drop(slots);
+        if crate::pci_osc::native_control(addr) & crate::pci_osc::control::PME != 0 {
+            use crate::hotplug::slot_bits;
+            let off =
+                slot_bits::HOT_PLUG_INTERRUPT_ENABLE | slot_bits::DATA_LINK_STATE_CHANGED_ENABLE;
+            if let Some(value) = cfg::pcie_read16(&device, cfg::exp::SLTCTL) {
+                cfg::pcie_write16(&device, cfg::exp::SLTCTL, value & !off);
+            }
+        }
+    }
+}
+
+/// `pciehp_resume_noirq`: forget the slot events that the resume itself made,
+/// and see whether another card is in an occupied slot. `false` means that the
+/// functions below the port must not be used any more.
+pub fn resume_noirq_services(addr: crate::BusAddr) -> bool {
+    let Some((port, device)) = wired(addr) else {
+        return true;
+    };
+    let Some((cfg_phys, off, _)) = port.slot else {
+        return true;
+    };
+    let Some(card) = card(&device) else {
+        return true;
+    };
+    // SAFETY: cfg_phys/off captured at probe from the enumerated ECAM window
+    // and the cap walk.
+    let _ = unsafe { crate::hotplug::read_and_clear_slot_status(cfg_phys, off) };
+    let mut slots = SLEEPING_SLOTS.lock();
+    let Some(slot) = slots.iter_mut().find(|s| s.addr == addr) else {
+        return true;
+    };
+    slot.replaced = !same_card(&card, slot.serial);
+    !slot.replaced
+}
+
+/// `aer_resume`, `dpc_resume` and `pciehp_resume`: `pcie_port_device_resume`
+/// for the port at `addr`.
+pub fn resume_services(addr: crate::BusAddr) {
+    use crate::pci_cfg as cfg;
+    let Some((port, device)) = wired(addr) else {
+        return;
+    };
+    if port.services.aer {
+        if let Some(pos) = cfg::find_ext_cap(&device, EXT_CAP_AER) {
+            // aer_enable_rootport: old errors away before the interrupt.
+            if let Some(status) = cfg::pcie_read16(&device, cfg::exp::DEVSTA) {
+                cfg::pcie_write16(&device, cfg::exp::DEVSTA, status);
+            }
+            if let Some(control) = cfg::pcie_read16(&device, cfg::exp::RTCTL) {
+                cfg::pcie_write16(&device, cfg::exp::RTCTL, control & !RTCTL_SERR);
+            }
+            for reg in [
+                crate::pcie_aer::regs::ROOT_ERROR_STATUS,
+                crate::pcie_aer::regs::CORRECTABLE_ERROR_STATUS,
+                crate::pcie_aer::regs::UNCORRECTABLE_ERROR_STATUS,
+            ] {
+                if let Some(status) = cfg::read32(&device, pos + reg as u64) {
+                    cfg::write32(&device, pos + reg as u64, status);
+                }
+            }
+            let command = pos + crate::pcie_aer::regs::ROOT_ERROR_COMMAND as u64;
+            if let Some(value) = cfg::read32(&device, command) {
+                cfg::write32(&device, command, value | 0x7);
+            }
+        }
+    }
+    if let Some((cfg_phys, off)) = port.dpc {
+        // SAFETY: cfg_phys/off captured at probe from the enumerated ECAM
+        // window and the validated cap walk.
+        unsafe { crate::pcie_dpc::configure_dpc(cfg_phys, off) };
+    }
+    if let Some((cfg_phys, off, caps)) = port.slot {
+        // SAFETY: as above.
+        unsafe {
+            crate::hotplug::enable_slot_irqs(
+                cfg_phys,
+                off,
+                crate::hotplug::slot_control_enable(&caps),
+            );
+        }
+        check_presence(port, &device);
+    }
+}
+
+/// What a slot needs after a sleep.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SlotChange {
+    None,
+    Insert,
+    Remove,
+    Replace,
+}
+
+/// `pciehp_check_presence`, with the replaced card of `pciehp_resume_noirq`.
+const fn slot_change(occupied: bool, enumerated: bool, replaced: bool) -> SlotChange {
+    match (occupied, enumerated) {
+        (true, false) => SlotChange::Insert,
+        (false, true) => SlotChange::Remove,
+        (true, true) if replaced => SlotChange::Replace,
+        _ => SlotChange::None,
+    }
+}
+
+/// Bring up a slot that was filled in the sleep and bring down one that was
+/// emptied. A task does the work: it probes and removes drivers.
+fn check_presence(port: WiredPort, device: &BusDevice) {
+    use crate::pci_cfg as cfg;
+    let Some((cfg_phys, off, caps)) = port.slot else {
+        return;
+    };
+    // `pciehp_card_present_or_link_active`.
+    let present = cfg::pcie_read16(device, cfg::exp::SLTSTA)
+        .is_some_and(|s| s & crate::hotplug::SLOT_STATUS_PRESENCE_DETECT_STATE != 0);
+    let linked = cfg::pcie_read16(device, cfg::exp::LNKSTA)
+        .is_some_and(|s| s != u16::MAX && s & LNKSTA_DLL_ACTIVE != 0);
+    let replaced = SLEEPING_SLOTS
+        .lock()
+        .iter()
+        .any(|s| s.addr == port.addr && s.replaced);
+    let change = slot_change(present || linked, card(device).is_some(), replaced);
+    if change == SlotChange::None {
+        return;
+    }
+    narf_scheduler::spawn(async move {
+        let _work = PORT_SERVICE_WORK.lock().await;
+        let policy = crate::hotplug::SlotPolicy::from_caps(cfg_phys, off, &caps);
+        // SAFETY: cfg_phys/off captured at probe from the enumerated ECAM
+        // window and the cap walk.
+        unsafe {
+            if matches!(change, SlotChange::Remove | SlotChange::Replace) {
+                policy.on_remove(port.addr);
+            }
+            if matches!(change, SlotChange::Insert | SlotChange::Replace) {
+                policy.on_insert(port.addr, port.device_id);
+            }
+        }
+    });
 }
 
 /// Register the class match. Exact-match drivers still win by
@@ -674,6 +892,24 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bus/pcie_port", smoke_pcie_port_service_plan);
+
+    /// A slot after a sleep: `pciehp_check_presence`.
+    fn smoke_pcie_port_slot_after_sleep() -> TestResult {
+        for (occupied, enumerated, replaced, want) in [
+            (true, true, false, SlotChange::None),
+            (false, false, false, SlotChange::None),
+            (true, false, false, SlotChange::Insert),
+            (false, true, false, SlotChange::Remove),
+            (false, true, true, SlotChange::Remove),
+            (true, true, true, SlotChange::Replace),
+        ] {
+            if slot_change(occupied, enumerated, replaced) != want {
+                return TestResult::Fail("the slot state after a sleep was misread");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/pcie_port", smoke_pcie_port_slot_after_sleep);
 
     fn smoke_pcie_port_osc_gate() -> TestResult {
         use crate::pci_osc::control as osc;

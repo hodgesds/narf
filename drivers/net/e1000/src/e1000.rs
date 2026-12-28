@@ -3893,16 +3893,11 @@ impl E1000 {
     // NARF deltas, all documented here rather than silently
     // differing: (1) no PCI power-state transition — the bus layer
     // owns PCI config, this driver never power-gates the function;
-    // (2) no full reset/reinit on resume — the rings persist across
-    // suspend (only the EN bits gate DMA), so in-flight descriptor
-    // state survives and resume is a control-word restore, not a
-    // bring-up replay; (3) no PHY power-down on suspend and no PHY
-    // power-up on resume — deliberate: the PHY is never powered
-    // down, so its autoneg advertisement persists across suspend
-    // and resume re-links without an AN restart;
-    // (4) no WoL arming on suspend — WoL (audit gap 6) needs this
-    // contract first and lands as its own item, so suspend is
-    // always unarmed (no WUC/WUFC programming exists to clear).
+    // (2) no PHY power-down on suspend, so its autoneg advertisement
+    // persists; (3) no WoL arming on suspend — WoL (audit gap 6)
+    // needs this contract first and lands as its own item, so suspend
+    // is always unarmed (no WUC/WUFC programming exists to clear).
+    // The function sleeps in D3, so resume is a full reset and rebuild.
     //
     // Flag ordering matters: suspend sets `suspended` BEFORE the
     // MMIO writes so a concurrent datapath entry fails at the gate
@@ -4003,15 +3998,14 @@ impl E1000 {
         Ok(())
     }
 
-    /// Resume a suspended device: restore the configured RCTL and
-    /// the bring-up TCTL words, re-arm the interrupt mask (only
-    /// when a vector is bound — polled devices keep the all-masked
-    /// state bring-up left them in), and republish link from live
-    /// STATUS.
+    /// Resume a suspended device (Linux `e1000_resume` and
+    /// `e1000e_pm_resume`): the function comes out of D3 and may have
+    /// lost every register, so reset the MAC and program all of it
+    /// again as a TX recovery does. The link is republished from live
+    /// STATUS, and once more when it is back.
     /// Resuming a running device is a no-op success; resuming a
-    /// detached device fails. The rings were never torn down, so no
-    /// descriptor re-priming is needed: RDT/RDH/TDT/TDH still point
-    /// where suspend left them and DMA continues from there.
+    /// detached device fails. A MAC that does not come out of its reset
+    /// stays suspended.
     pub fn resume(&self) -> Result<(), E1000Error> {
         if self.detached.load(Ordering::Acquire) {
             return Err(E1000Error::Other("e1000 device detached"));
@@ -4019,23 +4013,8 @@ impl E1000 {
         if !self.suspended.load(Ordering::Acquire) {
             return Ok(());
         }
-        // The register program lives in `pm::resume_plan` so
-        // fixtures drive the exact conversation against a fake
-        // bank (issue #793). TCTL is the bring-up word (step 6);
-        // RCTL is the configured receive word plus EN — BSIZE/LPE
-        // from the programmed MTU (issue #802), VFE from the VLAN
-        // filter, and UPE/MPE as suspend saved them in RCTL, never
-        // forced on (`set_rx_mode` opts in).
-        // SAFETY: identity-mapped MMIO; RCTL is a valid 32-bit register.
-        let live = unsafe { self.mmio.read32(REG_RCTL) };
-        pm::resume_plan(
-            &mut pm::MmioBank::new(&self.mmio),
-            RCTL_EN | self.rctl_config(live),
-            self.irq_vector.is_some(),
-        );
+        self.recover_inner()?;
         self.suspended.store(false, Ordering::Release);
-        let status = self.read_status();
-        crate::publish::publish_link(self.ifname(), link_sample_from_status(status));
         Ok(())
     }
 
@@ -4308,10 +4287,9 @@ impl E1000 {
     }
 }
 
-// ── Suspend/resume register plans (issue #793) ───────────────────────
+// ── Suspend register plan (issue #793) ───────────────────────────────
 //
-// The register conversation `E1000::suspend` / `E1000::resume` run,
-// factored over a minimal bank so fixtures drive the exact program
+// The register conversation `E1000::suspend` runs, factored over a minimal bank so fixtures drive the exact program
 // against a fake bank (end-to-end register writes, no silicon) while
 // the live path runs it against BAR0 via [`MmioBank`]. Same shape as
 // ixgbe's `pm` + `queues::RegBank`. No new constants: every word is
@@ -4319,17 +4297,12 @@ impl E1000 {
 // drift from the live sequence it factors out of.
 //
 // Deliberate deltas (unchanged from the methods above): no PCI
-// power-state transition — the bus layer owns PCI config, this
-// driver never power-gates the function; no full reset/reinit on
-// resume — the rings persist across suspend (only the EN bits gate
-// DMA); no PHY power-down — the PHY is never powered down, so its
-// autoneg advertisement persists and resume re-links without an AN
-// restart; no WoL arming — WoL (audit gap 6) lands as its own item.
+// power-state transition — the bus layer owns PCI config and puts the
+// function into D3 (`narf_power::pci_bus_pm`), so resume is a full
+// reset and rebuild; no PHY power-down; no WoL arming — WoL (audit
+// gap 6) lands as its own item.
 mod pm {
-    use super::{
-        MmioRegion, IMS_DEFAULT, REG_ICR, REG_IMC, REG_IMS, REG_RCTL, REG_STATUS, REG_TCTL,
-        TCTL_COLD_63, TCTL_CT_15, TCTL_EN, TCTL_PSP, TCTL_RTLC,
-    };
+    use super::{MmioRegion, REG_ICR, REG_IMC, REG_RCTL, REG_TCTL};
     use crate::e1000::E1000;
 
     /// Minimal 32-bit register-bank abstraction so the register
@@ -4378,26 +4351,6 @@ mod pm {
         let _ = bank.read32(REG_ICR);
         bank.write32(REG_TCTL, E1000::TCTL_SUSPEND_OFF);
         bank.write32(REG_RCTL, rctl);
-    }
-
-    /// Resume register program: restore the RCTL word and the
-    /// bring-up TCTL word, re-arm the interrupt mask only when a
-    /// vector is bound (polled devices keep the all-masked state
-    /// bring-up left them in), then sample live STATUS so the caller
-    /// can republish link from hardware rather than from a stale
-    /// snapshot. The caller passes the configured RCTL word with EN
-    /// set (`E1000::rctl_config`: the programmed MTU's BSIZE/LPE,
-    /// issue #802, VFE, and the UPE/MPE suspend saved).
-    pub fn resume_plan(bank: &mut impl RegBank, rctl: u32, irq_bound: bool) -> u32 {
-        bank.write32(REG_RCTL, rctl);
-        bank.write32(
-            REG_TCTL,
-            TCTL_EN | TCTL_PSP | TCTL_CT_15 | TCTL_COLD_63 | TCTL_RTLC,
-        );
-        if irq_bound {
-            bank.write32(REG_IMS, IMS_DEFAULT);
-        }
-        bank.read32(REG_STATUS)
     }
 }
 
@@ -4819,6 +4772,7 @@ async fn e1000_rx_pump(
     // net; devices without a wired vector retain the 1-ms polling fallback.
     const IRQ_FALLBACK_MS: u64 = 10;
     let poll_fallback_cycles = narf_time::ns_to_cycles(1_000_000);
+    let mut polled_link = None;
     loop {
         // Link Status Change drain (issue #791): the ISR flagged a
         // transition; re-sample STATUS in task context and republish.
@@ -4856,9 +4810,23 @@ async fn e1000_rx_pump(
         // Empty ring is the NAPI-complete point for software GRO. This is a
         // no-op when this CPU holds no GRO flows.
         narf_net::tcp_stack::gro_flush();
-        let missed = device.read_mpc();
-        if missed > 0 {
-            narf_net::iface::note_rx_overrun(device.ifname(), missed as u64);
+        // The registers do not answer in D3.
+        let awake = E1000::datapath_allowed(
+            device.detached.load(Ordering::Acquire),
+            device.suspended.load(Ordering::Acquire),
+        );
+        if awake {
+            let missed = device.read_mpc();
+            if missed > 0 {
+                narf_net::iface::note_rx_overrun(device.ifname(), missed as u64);
+            }
+            // No interrupt tells of a link change, which each reset is.
+            if irq_waiter.is_none() {
+                let up = device.read_status() & STATUS_LU != 0;
+                if polled_link.replace(up) != Some(up) {
+                    device.lsc_pending.store(true, Ordering::Release);
+                }
+            }
         }
         match irq_waiter {
             Some(waiter) => {
@@ -7218,8 +7186,8 @@ mod tests {
     kernel_test_in!("drivers/net/e1000", smoke_e1000_phc_clock);
 
     /// In-memory register bank for the PM fixtures: 16 KiB of BAR0
-    /// window, covering every register the suspend/resume plans
-    /// touch (highest is TCTL at 0x400; STATUS at 0x8, ICR at 0xC0,
+    /// window, covering every register the suspend plan
+    /// touches (highest is TCTL at 0x400; STATUS at 0x8, ICR at 0xC0,
     /// IMS/IMC at 0xD0/0xD8, RCTL at 0x100).
     struct FakeBank {
         regs: alloc::vec::Vec<u32>,
@@ -7605,57 +7573,58 @@ mod tests {
     }
     kernel_test_in!("drivers/net/e1000", smoke_e1000_pm_suspend_stops_dma);
 
-    fn smoke_e1000_pm_resume_restores_and_relinks() -> TestResult {
-        let mut bank = FakeBank::new();
-        super::pm::suspend_plan(&mut bank, super::E1000::RCTL_SUSPEND_OFF);
-        // Live link: STATUS reports LU at 1000 Full.
-        bank.write32(
-            super::REG_STATUS,
-            super::STATUS_LU | super::STATUS_SPEED_1000 | super::STATUS_FD,
-        );
-        let rctl = super::RCTL_EN
-            | super::RCTL_BAM
-            | super::RCTL_UPE
-            | super::RCTL_MPE
-            | super::RCTL_SECRC
-            | super::RCTL_BSIZE_2K;
-        let status = super::pm::resume_plan(&mut bank, rctl, true);
-        if bank.value(super::REG_RCTL) & super::RCTL_EN == 0
-            || bank.value(super::REG_TCTL) & super::TCTL_EN == 0
+    /// The registers are at their defaults after D3: `resume` programs the
+    /// address, the rings and the units again, with empty rings.
+    fn smoke_e1000_resume_from_d3() -> TestResult {
+        let fixture = TxTimeoutFixture::new();
+        let device = fixture.device.as_ref().expect("fixture device");
+        if device.suspend().is_err() {
+            return TestResult::Fail("e1000 fixture suspend failed");
+        }
+        // SAFETY: fixture-owned fake MMIO.
+        unsafe {
+            for reg in [
+                super::REG_RAL0,
+                super::REG_RAH0,
+                super::REG_TDBAL,
+                super::REG_TDLEN,
+                super::REG_RDBAL,
+                super::REG_RDLEN,
+                super::REG_CTRL,
+                super::REG_RCTL,
+                super::REG_TCTL,
+            ] {
+                device.mmio.write32(reg, 0);
+            }
+        }
+        *device.rx_head.lock() = 5;
+        if device.resume().is_err() {
+            return TestResult::Fail("e1000 resume failed after D3");
+        }
+        // SAFETY: as above.
+        let read = |reg| unsafe { device.mmio.read32(reg) };
+        if (read(super::REG_RAL0), read(super::REG_RAH0)) != rar_encode(&device.mac) {
+            return TestResult::Fail("e1000 resume left the station address unprogrammed");
+        }
+        if read(super::REG_TDBAL) != device.tx_ring.dma_addr().raw() as u32
+            || read(super::REG_RDBAL) != device.rx_ring.dma_addr().raw() as u32
+            || read(super::REG_TDLEN) == 0
+            || read(super::REG_RDLEN) == 0
         {
-            return TestResult::Fail("e1000 resume did not re-enable DMA engines");
+            return TestResult::Fail("e1000 resume left the rings unprogrammed");
         }
-        if bank.value(super::REG_IMS) != super::IMS_DEFAULT {
-            return TestResult::Fail("e1000 resume did not re-arm the interrupt mask");
-        }
-        if status & super::STATUS_LU == 0 {
-            return TestResult::Fail("e1000 resume did not sample live STATUS");
-        }
-        let sample = super::link_sample_from_status(status);
-        if !sample.carrier || sample.speed_mbps != Some(1000) {
-            return TestResult::Fail("e1000 resume link sample lost carrier/speed");
-        }
-        // Polled device: no vector bound, mask stays as bring-up left it.
-        let mut polled = FakeBank::new();
-        super::pm::suspend_plan(&mut polled, super::E1000::RCTL_SUSPEND_OFF);
-        let _ = super::pm::resume_plan(&mut polled, rctl, false);
-        if polled.value(super::REG_IMS) != 0 {
-            return TestResult::Fail("e1000 resume armed IMS on a polled device");
-        }
-        // Suspend → resume → suspend is stable: a second cycle
-        // programs the same words (idempotent fan-out).
-        super::pm::suspend_plan(&mut bank, super::E1000::RCTL_SUSPEND_OFF);
-        if bank.value(super::REG_RCTL) != super::E1000::RCTL_SUSPEND_OFF
-            || bank.value(super::REG_TCTL) != super::E1000::TCTL_SUSPEND_OFF
+        if read(super::REG_RCTL) & super::RCTL_EN == 0
+            || read(super::REG_TCTL) & super::TCTL_EN == 0
+            || read(super::REG_CTRL) & super::CTRL_SLU == 0
         {
-            return TestResult::Fail("e1000 second suspend drifted from the first");
+            return TestResult::Fail("e1000 resume did not restart the MAC");
+        }
+        if *device.rx_head.lock() != 0 {
+            return TestResult::Fail("e1000 resume kept the old RX position");
         }
         TestResult::Pass
     }
-    kernel_test_in!(
-        "drivers/net/e1000",
-        smoke_e1000_pm_resume_restores_and_relinks
-    );
+    kernel_test_in!("drivers/net/e1000", smoke_e1000_resume_from_d3);
 
     fn smoke_rctl_bsize_lpe_follows_mtu() -> TestResult {
         // Standard MTU: 2K step (0), LPE clear — the bring-up word.

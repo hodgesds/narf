@@ -48,6 +48,7 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use narf_bus::{BusDevice, BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, Write};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -315,6 +316,8 @@ fn power_up(mmio: MmioRegion) -> Result<(), narf_bus::ProbeError> {
 struct Bound {
     cards: Vec<Arc<CodecCard<AcpSdwTransport>>>,
     capture_card: u32,
+    /// Firmware tuning for a lone RT1316, for each init of it.
+    bq_params: Vec<u8>,
 }
 
 static BOUND: IrqSafeSpinLock<Option<Bound>> = IrqSafeSpinLock::new(None);
@@ -390,7 +393,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     }
     let bq_params = crate::native_firmware::rt1316_bq_params(&device);
     let cards = compose_cards(mmio, &bq_params, &dma)?;
-    *BOUND.lock() = Some(register_cards(cards, device.addr));
+    *BOUND.lock() = Some(register_cards(cards, bq_params, device.addr));
     narf_drivers::record_bound(narf_drivers::BoundDriver {
         name: "acp63-sdw".into(),
         kind: narf_drivers::BoundKind::Audio,
@@ -398,6 +401,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         pci_did: Some(crate::acp63::DEVICE),
         domain: narf_drivers::BoundKind::Audio.default_domain(),
     });
+    narf_power::device_pm::register_device_pm("acp63-sdw", pm_suspend, pm_resume);
     Ok(())
 }
 
@@ -443,19 +447,9 @@ fn compose_cards(
     }
     // Attach-time vendor init, before any card is published: a
     // codec whose init fails is not published half-initialised.
-    // Firmware BQ parameters tune one amp; with several RT1316s
-    // enumerated there is no way to know which one they belong
-    // to, so they are applied only to a lone RT1316.
-    let rt1316_count = enumerated
-        .iter()
-        .filter(|p| p.id.mfg_id == crate::soundwire::REALTEK_MFG_ID && p.id.part_id == 0x1316)
-        .count();
-    for peripheral in &enumerated {
-        let params: &[u8] = if rt1316_count == 1 { bq_params } else { &[] };
-        if init_codec(&bus, peripheral, params).is_err() {
-            bus.transport().disable_manager();
-            return Err(ProbeError::BadDevice);
-        }
+    if init_codecs(&bus, bq_params).is_err() {
+        bus.transport().disable_manager();
+        return Err(ProbeError::BadDevice);
     }
     // Generic-profile stream parameters for the manager's default
     // clocking: 50×10 frame = 500 bit-slots per frame at a 4.8 MHz
@@ -490,6 +484,22 @@ fn compose_cards(
     Ok(cards)
 }
 
+/// [`init_codec`] for every enumerated peripheral.
+/// Firmware BQ parameters tune one amp; with several RT1316s
+/// enumerated there is no way to know which one they belong
+/// to, so they are applied only to a lone RT1316.
+fn init_codecs<T: Transport>(bus: &Bus<T>, bq_params: &[u8]) -> Result<(), SdwError> {
+    let rt1316_count = bus
+        .peripherals()
+        .iter()
+        .filter(|p| p.id.mfg_id == crate::soundwire::REALTEK_MFG_ID && p.id.part_id == 0x1316)
+        .count();
+    let params: &[u8] = if rt1316_count == 1 { bq_params } else { &[] };
+    bus.peripherals()
+        .iter()
+        .try_for_each(|peripheral| init_codec(bus, peripheral, params))
+}
+
 /// Linux's poll budget for the RT711 DAC DC-offset calibration
 /// (500 iterations ~10 ms apart, ~5 s); see `init_codec`.
 const RT711_CALIBRATION_TIMEOUT_MS: u64 = 5_000;
@@ -514,10 +524,9 @@ fn init_codec<T: Transport>(
             // DAC DC-offset calibration, right after `io_init`:
             // Linux's first-init path runs `rt711_calibration`
             // synchronously at the end of `io_init`
-            // (`first_hw_init`; later inits defer it to
-            // `calibration_work`), and attach here is always the
-            // first init — there is no resume re-init. The poll
-            // budget is Linux's: 500 iterations ~10 ms apart
+            // (`first_hw_init`; later inits, after a sleep, defer it
+            // to `calibration_work`, which the resume here does not).
+            // The poll budget is Linux's: 500 iterations ~10 ms apart
             // (~5 s). A calibration failure does not fail the
             // bind: Linux ignores the return too (the codec still
             // binds, uncalibrated) — the depop write and power-D3
@@ -547,7 +556,11 @@ fn init_codec<T: Transport>(
 /// card identity, returning the `Bound` record the caller stores. The
 /// registry assigns distinct indices itself (`index: 0` below is
 /// overwritten); the first card's index becomes the capture card.
-fn register_cards(cards: Vec<Arc<CodecCard<AcpSdwTransport>>>, addr: narf_bus::BusAddr) -> Bound {
+fn register_cards(
+    cards: Vec<Arc<CodecCard<AcpSdwTransport>>>,
+    bq_params: Vec<u8>,
+    addr: narf_bus::BusAddr,
+) -> Bound {
     let mut capture_card = None;
     let mut registered = Vec::new();
     for card in cards {
@@ -580,6 +593,85 @@ fn register_cards(cards: Vec<Arc<CodecCard<AcpSdwTransport>>>, addr: narf_bus::B
     Bound {
         cards: registered,
         capture_card: capture_card.unwrap_or(0),
+        bq_params,
+    }
+}
+
+/// The manager is off for a system sleep, or did not come back from one.
+static ASLEEP: AtomicBool = AtomicBool::new(false);
+/// How often the codecs were initialised again after a sleep.
+static RESUMES: AtomicU32 = AtomicU32::new(0);
+
+/// `amd_suspend` in its power-off mode: the manager goes off, and the jack
+/// services keep away from the registers. Nothing without a bound codec.
+pub(crate) fn suspend() {
+    let bus = BOUND
+        .lock()
+        .as_ref()
+        .and_then(|bound| bound.cards.first())
+        .map(|card| card.bus());
+    if let Some(bus) = bus {
+        let bus = bus.lock();
+        ASLEEP.store(true, Ordering::Release);
+        bus.transport().disable_manager();
+    }
+}
+
+/// `amd_resume_runtime` in that mode: the manager and every codec again, on a
+/// powered and reset block. The jack services then arm their detection anew.
+pub(crate) fn resume() -> Result<(), SdwError> {
+    if !ASLEEP.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let bound = BOUND.lock().as_ref().and_then(|bound| {
+        let card = bound.cards.first()?;
+        Some((card.bus(), bound.bq_params.clone()))
+    });
+    if let Some((bus, bq_params)) = bound {
+        let mut bus = bus.lock();
+        restart_bus(&mut bus, &bq_params)?;
+        RESUMES.fetch_add(1, Ordering::AcqRel);
+        ASLEEP.store(false, Ordering::Release);
+    }
+    Ok(())
+}
+
+/// Bring the manager up and find the same codecs under the same numbers.
+fn restart_bus(bus: &mut Bus<AcpSdwTransport>, bq_params: &[u8]) -> Result<(), SdwError> {
+    let before = bus.peripherals().to_vec();
+    let again = bus.transport().init_manager().and_then(|()| {
+        if bus.enumerate()? != before.as_slice() {
+            return Err(SdwError::Transport);
+        }
+        init_codecs(bus, bq_params)
+    });
+    if again.is_err() {
+        bus.transport().disable_manager();
+    }
+    again
+}
+
+type PmResult = Result<(), narf_power::device_pm::DevicePmError>;
+
+/// The sleep of a function that only this binding drives. Next to a PDM
+/// capture card, that driver's callbacks run [`suspend`] and [`resume`].
+fn pm_suspend() -> PmResult {
+    suspend();
+    Ok(())
+}
+
+fn pm_resume() -> PmResult {
+    let mmio = BOUND
+        .lock()
+        .as_ref()
+        .and_then(|bound| bound.cards.first())
+        .map(|card| card.bus())
+        .map(|bus| bus.lock().transport().mmio);
+    let powered = mmio.map_or(Ok(()), power_up).is_ok();
+    if powered && resume().is_ok() {
+        Ok(())
+    } else {
+        Err(narf_power::device_pm::DeviceSuspendError::DriverError)
     }
 }
 
@@ -638,6 +730,7 @@ fn spawn_rt711_jack_service(card: Weak<CodecCard<AcpSdwTransport>>, card_index: 
             let mut unmasked = false;
             let mut jack_armed = false;
             let mut btn_recheck: Option<Deadline> = None;
+            let mut resumes = RESUMES.load(Ordering::Acquire);
             loop {
                 narf_time::SleepUntil::new(Deadline::after_ms(2).as_instant()).await;
                 let Some(card) = card.upgrade() else {
@@ -651,6 +744,18 @@ fn spawn_rt711_jack_service(card: Weak<CodecCard<AcpSdwTransport>>, card_index: 
                 let (reports, recheck) = {
                     let bus = card.bus();
                     let bus = bus.lock();
+                    if ASLEEP.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let now = RESUMES.load(Ordering::Acquire);
+                    if now != resumes {
+                        // The codec was reset: as after its first init.
+                        resumes = now;
+                        detector = soundwire_rt711::JackDetector::new();
+                        unmasked = false;
+                        jack_armed = false;
+                        btn_recheck = None;
+                    }
                     if !unmasked {
                         unmasked = bus.enable_impl_def_interrupt(dev_num).is_ok();
                     }
@@ -734,7 +839,7 @@ pub(crate) fn bind_composed(
     let bq_params = crate::native_firmware::rt1316_bq_params(device);
     let cards = compose_cards(mmio, &bq_params, &dma)?;
     let addr = device.addr;
-    *BOUND.lock() = Some(register_cards(cards, addr));
+    *BOUND.lock() = Some(register_cards(cards, bq_params, addr));
     narf_drivers::record_bound(narf_drivers::BoundDriver {
         name: "acp63-sdw".into(),
         kind: narf_drivers::BoundKind::Audio,
@@ -1027,6 +1132,47 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("audio/acp63-sdw", bus_enumeration_over_acp_transport);
+
+    /// After a sleep the manager and the codec start from their reset. The
+    /// codec gets its number and its registers back; another codec does not.
+    fn restart_after_a_sleep_finds_the_same_codec() -> TestResult {
+        let mut fixture = Fixture::new(true, false);
+        let mut bus = Bus::new(fixture.transport());
+        if bus.transport().init_manager().is_err()
+            || bus.enumerate().is_err()
+            || init_codecs(&bus, &[]).is_err()
+        {
+            return TestResult::Fail("first bring-up failed");
+        }
+        bus.transport().disable_manager();
+        fixture.model.assigned = None;
+        fixture.model.regs.clear();
+        if restart_bus(&mut bus, &[]).is_err() {
+            return TestResult::Fail("the bus did not come back");
+        }
+        if fixture.model.assigned != Some(1)
+            || fixture.model.regs.get(&0x3721).copied() != Some(0xc0)
+        {
+            return TestResult::Fail("the codec was not initialised again");
+        }
+        fixture.model.assigned = None;
+        fixture.model.id[4] ^= 1;
+        if restart_bus(&mut bus, &[]) != Err(SdwError::Transport) {
+            return TestResult::Fail("another codec must not take the old one's cards");
+        }
+        if fixture
+            .model
+            .read(regs::MANAGER_OFFSET + regs::SW_EN_STATUS)
+            != 0
+        {
+            return TestResult::Fail("the manager must be off after a failure");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "audio/acp63-sdw",
+        restart_after_a_sleep_finds_the_same_codec
+    );
 
     fn absent_peripheral_and_stuck_manager_fail_closed() -> TestResult {
         let fixture = Fixture::new(false, false);

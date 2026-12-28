@@ -141,6 +141,19 @@ pub fn speed_cap(device: &BusDevice) -> u8 {
     }
 }
 
+/// `pcie_aspm_enabled`: L0s or L1 is on, on both ends of the link above the
+/// function.
+pub fn aspm_enabled(device: &BusDevice) -> bool {
+    /// `PCI_EXP_LNKCTL_ASPMC`.
+    const ASPMC: u16 = 3;
+    let states = |d: &BusDevice| {
+        pci_cfg::pcie_read16(d, exp::LNKCTL)
+            .filter(|ctl| *ctl != u16::MAX)
+            .map_or(0, |ctl| ctl & ASPMC)
+    };
+    crate::pci::upstream_bridge(device).is_some_and(|port| states(&port) & states(device) != 0)
+}
+
 /// `pcie_get_width_cap`: LNKCAP Maximum Link Width, or
 /// `PCIE_LNK_WIDTH_UNKNOWN` when LNKCAP reads 0 (or no PCIe capability).
 pub fn width_cap(device: &BusDevice) -> u8 {

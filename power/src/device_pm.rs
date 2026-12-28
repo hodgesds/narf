@@ -80,7 +80,9 @@
 //! first registration of a device is that device's own. Its place in the
 //! device tree is the PCI bridge above it, plus its device links. A later
 //! registration of the same device is a child of the first, like the
-//! class devices a Linux probe creates. `power.async_suspend` of a PCI
+//! class devices a Linux probe creates. In front of it, a PCI function has a
+//! registration of the bus itself ([`crate::pci_bus_pm`]), whose child the
+//! driver's is. `power.async_suspend` of a PCI
 //! function starts set, as `pci_pm_init` sets it, unless a PCI fixup
 //! clears it. `power/async` of the function changes it. A second
 //! registration of a device, and one without a device, are sync unless
@@ -134,6 +136,11 @@ pub trait DevicePmOps: Send + Sync {
     /// `pm_runtime_suspended(dev)`: the direct-complete gate the core
     /// checks itself, as `device_prepare` does.
     fn runtime_suspended(&self) -> bool {
+        false
+    }
+    /// The callbacks bring the PCI bus layer with them, or the driver keeps
+    /// the power of its function to itself: [`crate::pci_bus_pm`] adds none.
+    fn handles_pci_power(&self) -> bool {
         false
     }
     /// `device_may_wakeup(dev)`: a wakeup-enabled device never
@@ -427,6 +434,8 @@ struct Topology {
     parent: Option<TcbString>,
     /// [`set_device_pm_async`] for a registration without a bus device.
     async_opt_in: bool,
+    /// The bus's own registration of a function ([`set_bus_entries`]).
+    bus: bool,
 }
 
 /// One driver's suspend/resume handlers. Either the fn-pointer
@@ -665,6 +674,56 @@ pub fn register_device_pm_ops(name: &str, ops: Arc<dyn DevicePmOps>) {
         phases: Default::default(),
         topo: Topology::default(),
     });
+}
+
+/// Replace the bus's own registrations, one for each function: its name, its
+/// address and its callbacks, ports before what is below them. They go in front
+/// of all others, so that a driver, whose registration is a child of its
+/// function's, suspends before it and resumes after it.
+pub(crate) fn set_bus_entries(entries: Vec<(String, narf_bus::BusAddr, Arc<dyn DevicePmOps>)>) {
+    fn unreachable() -> Result<(), DeviceSuspendError> {
+        Err(DeviceSuspendError::DriverError)
+    }
+    let mut all: TcbVec<DevicePmEntry> = entries
+        .into_iter()
+        .map(|(name, addr, ops)| DevicePmEntry {
+            name,
+            suspend: unreachable,
+            resume: unreachable,
+            ops: Some(ops),
+            hibernation: None,
+            phases: Default::default(),
+            topo: Topology {
+                devices: [addr].into(),
+                bus: true,
+                ..Topology::default()
+            },
+        })
+        .collect();
+    let mut old = TcbVec::new();
+    let mut registry = REGISTRY.lock();
+    for entry in core::mem::take(&mut *registry) {
+        if entry.topo.bus {
+            old.push(entry);
+        } else {
+            all.push(entry);
+        }
+    }
+    *registry = all;
+    drop(registry);
+    // Their callbacks may hold the last reference to a function.
+    drop(old);
+}
+
+/// Whether each registration of a driver for the bus device `addr` handles the
+/// power of its PCI function itself.
+pub(crate) fn owners(addr: narf_bus::BusAddr) -> Vec<bool> {
+    REGISTRY
+        .lock()
+        .iter()
+        .filter(|e| !e.topo.bus && e.topo.devices.contains(&addr))
+        .map(|e| e.ops.as_ref().is_some_and(|ops| ops.handles_pci_power()))
+        .collect()
 }
 
 /// Apply `f` to the registration `name`; `false` when there is none.
@@ -1157,6 +1216,7 @@ pub fn resume_all_devices() -> FanoutReport {
 #[doc(hidden)]
 pub fn __reset_for_test() {
     narf_bus::wakeup_count::pm_wakeup_clear();
+    crate::pci_bus_pm::set_started(false);
     REGISTRY.lock().clear();
 }
 
@@ -1174,17 +1234,19 @@ mod dpm_async_tests;
 pub fn __test_isolate_registry() -> TestRegistryGuard {
     // An alarm of an earlier smoke must not end this one's suspend.
     narf_bus::wakeup_count::pm_wakeup_clear();
-    TestRegistryGuard(core::mem::take(&mut *REGISTRY.lock()))
+    let bus = crate::pci_bus_pm::set_started(false);
+    TestRegistryGuard(core::mem::take(&mut *REGISTRY.lock()), bus)
 }
 
 #[doc(hidden)]
 #[derive(Debug)]
 #[must_use]
-pub struct TestRegistryGuard(TcbVec<DevicePmEntry>);
+pub struct TestRegistryGuard(TcbVec<DevicePmEntry>, bool);
 
 impl Drop for TestRegistryGuard {
     fn drop(&mut self) {
         let fixtures = core::mem::replace(&mut *REGISTRY.lock(), core::mem::take(&mut self.0));
+        crate::pci_bus_pm::set_started(self.1);
         // Test operations may have a re-entrant Drop, just like real drivers.
         drop(fixtures);
     }

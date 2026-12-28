@@ -84,7 +84,7 @@ pub enum PciError {
 /// config restore — passes through here first. Memory/IO
 /// decode and INTx changes are not DMA and stay allowed, so
 /// a driver can still identify and reset the function.
-fn refuse_blocked_mastering(device: &BusDevice, bits: u16) -> Result<(), PciError> {
+pub(crate) fn refuse_blocked_mastering(device: &BusDevice, bits: u16) -> Result<(), PciError> {
     let endpoint = match device.kind {
         BusKind::Pcie { addr, .. } if addr.segment == 0 => Some(narf_io::iommu::Bdf::new(
             addr.bus,
@@ -320,7 +320,7 @@ fn set_command_current(device: &BusDevice, bits: u16) -> Result<u16, PciError> {
 
 // Preserve upstream's memory-only restore path without granting parent DMA.
 // The same checked root-first path is used before restoring endpoint Command.
-fn enable_bridges_for_command(device: &BusDevice, command: u16) -> Result<(), PciError> {
+pub(crate) fn enable_bridges_for_command(device: &BusDevice, command: u16) -> Result<(), PciError> {
     if command == u16::MAX {
         return Ok(());
     }

@@ -1724,9 +1724,7 @@ impl Hardware {
     /// Suspend the PF for system suspend (issue #793): mask
     /// interrupts and disable every LAN queue via the `pm` plan,
     /// then gate the datapath. A second suspend is a no-op success.
-    /// The Admin Queue rings, HMC contexts and VSI state persist —
-    /// only the LAN queue enables gate DMA — so resume is a
-    /// re-enable, not a bring-up replay.
+    /// After it the PCI layer may put the function into D3.
     pub fn suspend(&self) -> Result<(), I40eError> {
         if self.suspended.swap(true, Ordering::AcqRel) {
             return Ok(());
@@ -1737,9 +1735,18 @@ impl Hardware {
         Ok(())
     }
 
+    /// Whether D3 took the registers of the PF away, the Admin Queue with
+    /// them, and the HMC contexts and the VSI.
+    fn lost_state(&self) -> bool {
+        // SAFETY: owned BAR0; the offset was checked at probe.
+        unsafe { self.csr.read32(REG_PF_ATQBAL) != self.atq.dma_addr().raw() as u32 }
+    }
+
     /// Resume a suspended PF (issue #793): re-enable every LAN
     /// queue and re-arm interrupts via the `pm` plan, then open the
-    /// datapath gate. Resuming a running PF is a no-op success. A
+    /// datapath gate. Resuming a running PF is a no-op success. A PF
+    /// that lost its registers in D3 goes to the recovery pump, which
+    /// resets and rebuilds it as Linux's resume does every time. A
     /// queue whose `QENA_STAT` never follows the request, or a PF
     /// whose cause register reports a fatal condition, fails the PF
     /// into the recovery pump (Linux rebuilds on resume,
@@ -1753,6 +1760,10 @@ impl Hardware {
         }
         if self.irq().failed() {
             return Err(I40eError::DeviceFailed);
+        }
+        if self.lost_state() {
+            self.irq().fail();
+            return Ok(());
         }
         let bank = pm::MmioBank::new(&self.csr);
         let queues: alloc::vec::Vec<u16> = (0..self.queues.len() as u16).collect();

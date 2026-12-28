@@ -2439,6 +2439,19 @@ async fn r8169_napi_pump(device: Arc<RtlNic>, mut rx_prod: Producer<Frame, RX_RI
             narf_time::sleep_ms(1).await;
             continue;
         };
+        if device.suspended.load(Ordering::Acquire) {
+            // Asleep: the registers do not answer until the resume, whose
+            // first interrupt ends this wait.
+            drop(pass);
+            match waiter {
+                Some(w) => {
+                    let _ = w.await;
+                }
+                None => narf_time::sleep_ms(1).await,
+            }
+            resample = true;
+            continue;
+        }
         let status = device.ack_isr();
         if status == 0xffff {
             // `(status & 0xffff) == 0xffff` -> IRQ_NONE: not our chip
@@ -2545,7 +2558,7 @@ impl narf_net::watchdog::NetdevWatchdog for RtlNic {
     /// A TX descriptor waited past `TX_TIMEOUT_NS` with carrier up and no
     /// recovery in progress.
     fn tx_timed_out(&self, now: u64) -> bool {
-        if self.recovering.load(Ordering::Acquire) {
+        if self.recovering.load(Ordering::Acquire) || !self.is_up() {
             return false;
         }
         if !r8169_link_sample(self.phy_status()).carrier {
@@ -2910,10 +2923,12 @@ impl narf_net::nic::NicControl for RtlMtuControl {
     }
     fn set_wol(&self, wol: narf_net::nic::WolInfo) -> Result<(), i32> {
         let opts = wol_opts_from_ethtool(wol.wolopts).ok_or(22)?;
-        self.controller
-            .set_wol_opts(opts)
-            .map(|_| ())
-            .map_err(|_| 5)
+        self.controller.set_wol_opts(opts).map_err(|_| 5)?;
+        // `__rtl8169_set_wol`: with it the bus arms PME in D3.
+        if let Some((cap, device)) = &self.controller.bus {
+            let _ = narf_bus::wakeup::device_set_wakeup_enable(cap, device, wol.wolopts != 0);
+        }
+        Ok(())
     }
 }
 
@@ -3598,6 +3613,11 @@ mod tests {
         }
         if d.transmit(&[0u8; 60], &TxMeta::plain()) != Err(super::NicError::Suspended) {
             return TestResult::Fail("r8169 accepted TX while suspended");
+        }
+        // `dev_watchdog` leaves a stopped device alone, whatever is posted.
+        *d.tx_posted_at.lock() = [1; super::RING_LEN];
+        if narf_net::watchdog::NetdevWatchdog::tx_timed_out(d, u64::MAX) {
+            return TestResult::Fail("r8169 watchdog fired while suspended");
         }
         // Simulate D3cold: the ring bases and RxConfig are lost.
         // SAFETY: fixture-owned fake MMIO.

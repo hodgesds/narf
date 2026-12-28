@@ -183,7 +183,8 @@ freely. The controller runs Linux's `AZX_DCAPS_PRESET_NVIDIA` (coherency
 config writes, 2 ms RIRB response delay, no MSI, DMA below 4 GiB, CORBRP
 self-clear, 8 codec slots); the other vendors' presets
 (`controller_preset`) likewise program TCSEL, snoop and position model per
-Linux. The pre-0x0008 MCP chipsets (Linux nvhdmi-mcp) are not claimed.
+Linux. TCSEL and the snoop bytes are written again when the controller wakes
+(`azx_init_pci`), since the PCI layer puts it into D3 for a system sleep. The pre-0x0008 MCP chipsets (Linux nvhdmi-mcp) are not claimed.
 
 Intel HDMI/DP display codecs (Linux `intelhdmi.c`'s ids and models; the TGL
 pin/port map that ADL-P through Nova Lake share) bind only when the Intel
@@ -271,6 +272,11 @@ with the 3.x generation's PGFSM power-on handshake, CLKMUX select,
 external-interrupt block and SRAM PTE base. Any other revision stays
 unbound. `acp3x::is_probed`, `acp3x::capture_card` mirror the 6.3 entry
 points, and `AudioReader` capture selection falls back 6.3 → 3.x → HDA.
+For a system sleep both stop the block, and the PCI layer puts the function into
+D3; the resume powers it up from its reset. A running 3.x capture ends in an
+overrun. The SoundWire manager goes off too. The resume enumerates its bus again,
+expects the same codecs under the same numbers, and initialises them and their
+jack detection again; when another codec answers, the cards stay down.
 The Renoir APU's HDA display-audio function (1002:1637) binds through
 `HDA_ATI_HDMI_NS_DEVICES`, receiving the ATI HDMI preset's no-snoop
 treatment (`ati_hdmi_noncoherent`) like the other ATI HDMI functions.

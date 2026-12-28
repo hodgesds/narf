@@ -317,7 +317,7 @@ RXEN (RXCTRL 0x03000 bit 0), disables queue 0 (RXDCTL/TXDCTL
 ENABLE bit 25 cleared), clears wake status, and arms WoL when
 given a config; `resume_rebuild_plan` rebuilds the DMA rings
 in place (see §13l) and re-enables RXEN and the misc vector
-(EIMS = 1); `detach_plan` suspends with no WoL and clears
+(EIMS = 1), after the MAC reset of `resume`; `detach_plan` suspends with no WoL and clears
 CTRL_EXT DRV_LOAD (bit 28, set at bring-up).
 `Ixgbe::suspend(wol)` / `resume()` / `prepare_detach()` drive
 the plans and the `quiesced` flag, which makes `tx`/`tx_frame`
@@ -1016,7 +1016,7 @@ program base / length / head / tail, then set enable).
 NARF maps that shape onto what it retains: the driver owns
 the ring buffers for the device's lifetime (`tx_ring` /
 `rx_ring` / `tx_pool` / `rx_slots` are struct fields, never
-freed on suspend), so `Ixgbe::resume` zeroes the TX ring,
+freed on suspend), so the resume zeroes the TX ring,
 re-arms every RX descriptor from its slot's current buffer
 (slots rotate as frames are handed up — current contents,
 not bring-up order, are the truth), resets the pump cursors,
@@ -1024,19 +1024,17 @@ and `pm::resume_rebuild_plan` reprograms one ring per
 configured queue (never a hardcoded queue 0 — the plan takes
 one DMA base per queue, which is what composes with
 per-queue rings), restores SRRCTL / FCTRL / RXEN, and
-unmasks the misc vector. The rebuild is unconditional and
-idempotent: reprogramming rings from retained buffers is
-correct whether or not the suspend actually lost device
-state, so no lost-vs-preserved detection is needed.
+unmasks the misc vector. The function sleeps in D3 and may
+lose every register, so the resume first resets the MAC as
+Linux does, and shares the whole program with the TX
+recovery (`recover_inner`): RAR, RSS, VLAN, VMDq, DCB, Flow
+Director, IPsec and MSI-X routing come back from the recorded
+state, and the link task redoes the SFP+ / AUTOC / PHY setup.
+The link task and the RX pump's link sampling keep off the
+registers while the device sleeps.
 
 Deliberate differences from Linux, each documented so the
 maintainer can overrule:
-- NO `CTRL.RST` on resume. A reset would wipe non-DMA
-  config this rebuild does not restore (RAR, RSS tables,
-  VLAN tables, IVAR routing), leaving a worse-than-before
-  datapath. The rebuild overwrites exactly the datapath
-  state it owns; registers it does not touch keep their
-  pre-suspend values when the device preserves them.
 - NO re-probe path. Re-probe would need a platform PM
   re-enumeration hook plus controller replacement under
   live pump `Arc` clones; neither exists in-tree. The
@@ -1051,18 +1049,6 @@ must equal the ring length; per-queue base counts must
 match the queue counts; every queue's register block must
 resolve. Any violation returns `Err` with the device still
 quiesced.
-
-Remainders (not silently dropped):
-- Non-DMA state is NOT restored: RAR, RSS tables, VLAN
-  tables, and the MSI-X interrupt scheme keep pre-suspend
-  values only if the device preserved them. A suspend that
-  loses non-DMA state still needs a re-probe — or a future
-  full-reconfigure lane that restores those tables from the
-  driver's retained config (`mac`, `rss_cfg`,
-  `vlan_filter`, `msix`).
-- No `CTRL.RST` means a device that wedges across suspend
-  (rather than merely losing state) is not reset by this
-  path; that recovery belongs to the same future lane.
 
 ## 13m. 82599 (X520) / X540 link bring-up
 
@@ -1331,8 +1317,6 @@ Per the v0.1 exclusion list, still open after this stream:
 - Per-queue statistics counters (QPRC/QPTC) — landed (§13i);
   QPRDC (per-queue drops) and QBRC/QBTC (per-queue bytes) remain
   as follow-ups.
-- Resume full-reconfigure (RAR / RSS / VLAN / MSI-X restore)
-  for suspends that lose non-DMA state — see §13l.
 - IPv6 TSO (the TSO context constructor is v4-only; the parser
   rejects non-IPv4 frames — a v6 constructor + parser leg is a
   separate change).

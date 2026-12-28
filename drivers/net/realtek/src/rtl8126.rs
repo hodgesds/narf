@@ -1416,9 +1416,8 @@ impl Rtl8126Nic {
     /// Suspend the device for system suspend (issue #793): mask
     /// interrupts, acknowledge pending causes, stop the TX/RX DMA
     /// engines via the shared `pm` plan, and publish link down. A
-    /// second suspend is a no-op success. The PHY stays powered
-    /// (its autoneg advertisement persists), and the descriptor
-    /// rings persist — only the CR EN bits gate DMA.
+    /// second suspend is a no-op success. After it the PCI layer may
+    /// put the chip into D3.
     pub fn suspend(&self) -> Result<(), NicError> {
         if self.suspended.swap(true, Ordering::AcqRel) {
             return Ok(());
@@ -1429,18 +1428,31 @@ impl Rtl8126Nic {
         Ok(())
     }
 
-    /// Resume a suspended device (issue #793): re-kick the PHY so
-    /// the link re-negotiates after the DMA stop, restore the DMA
-    /// engines + interrupt mask via the shared `pm` plan, and
-    /// republish link from live PHYStatus. Resuming a running
-    /// device is a no-op success. The PHY re-kick is best-effort:
-    /// a failed MDIO read leaves the advertisement as it was, and
-    /// the link still comes back on its own.
+    /// Resume a suspended device (issue #793), as Linux
+    /// `rtl8169_resume`: the chip was in D3 and may be at its reset
+    /// defaults, so the MAC address, the PHY, the rings and the wake
+    /// options are all programmed again. Then re-kick the PHY so the
+    /// link re-negotiates, restore the DMA engines + interrupt mask
+    /// via the shared `pm` plan, and republish link from live
+    /// PHYStatus. Resuming a running device is a no-op success. The
+    /// PHY re-kick is best-effort: a failed MDIO read leaves the
+    /// advertisement as it was, and the link still comes back on its
+    /// own. A chip that does not reset stays suspended.
     pub fn resume(&self) -> Result<(), NicError> {
         if !self.suspended.load(Ordering::Acquire) {
             return Ok(());
         }
         let _stopped = self.poll_gate.stop();
+        // SAFETY: this controller owns BAR2; `suspended` gates the datapath.
+        unsafe {
+            let mut regs = crate::features::MmioRegs(&self.mmio);
+            crate::rtl8168::mac::rar_set(&mut regs, VER, self.mac);
+        }
+        if self.mac_version == MacVersion::Ver70 {
+            configure_phy(&self.mmio, self.xid);
+        }
+        self.reset_work()?;
+        let _ = self.set_wol_opts(self.wol_opts());
         let phy = crate::phy_access::PhyAccess::new(&self.mmio);
         if let Ok(bmcr) = phy.phyar_read(crate::phy_access::MII_BMCR_REG) {
             if let Some(word) = crate::phy_access::bmcr_restart_value(bmcr) {
@@ -1544,7 +1556,10 @@ impl Rtl8126Nic {
     /// on, also after a reset ([`Rtl8126Nic::recover`]).
     pub fn set_rx_filter(&self, promisc: bool, allmulti: bool, multicast: &[[u8; 6]]) {
         *self.rx_mode.lock() = crate::r8169::rx_mode_for(VER, promisc, allmulti, multicast);
-        self.program_rx_mode();
+        // The resume programs what is asked for in the sleep.
+        if !self.suspended.load(Ordering::Acquire) {
+            self.program_rx_mode();
+        }
     }
 
     fn program_rx_mode(&self) {
@@ -1592,7 +1607,7 @@ impl Rtl8126Nic {
         unsafe {
             let mut regs = crate::features::MmioRegs(&self.mmio);
             crate::features::apply_cplus(&mut regs, false, true);
-            crate::features::apply_eee_txidle(&mut regs, 1500);
+            crate::features::apply_eee_txidle(&mut regs, *self.mtu.lock());
             // Reopen what the quiesce gated (Linux
             // `rtl_hw_start_8125_common` -> `rtl_disable_rxdvgate`).
             crate::features::open_rxdv_gate(&mut regs);
@@ -1944,6 +1959,12 @@ async fn rtl8126_rx_pump(device: Arc<Rtl8126Nic>, mut rx_prod: Producer<Frame, R
             narf_scheduler::yield_now().await;
             continue;
         };
+        if device.suspended.load(Ordering::Acquire) {
+            // The registers do not answer in D3.
+            drop(pass);
+            narf_time::sleep_ms(1).await;
+            continue;
+        }
         let status = device.phy_status();
         if status != last_status {
             last_status = status;

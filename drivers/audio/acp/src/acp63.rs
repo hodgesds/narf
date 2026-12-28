@@ -230,12 +230,10 @@ impl Controller {
     // (PCM start is sync and cannot await a framework resume).
     // The live idle path is the PCM stop hook below: engine
     // stopped, IRQs off, PCI stays D0.
-    // There is no codec verb here: PDM capture has no codec, and
-    // the SDW manager on this function is a separate binding with
-    // its own quiesce still to land — PDM and SDW probes are
-    // mutually exclusive, so the SDW case never shares this
-    // controller, and leaving it unregistered preserves today's
-    // behavior for it rather than suspending under a live manager.
+    // There is no codec verb here: PDM capture has no codec. The SDW
+    // manager is a binding of its own: next to this one on the same
+    // function, `AcpSystemPm` runs its callbacks too, and alone it
+    // registers them itself.
 
     /// True when no capture can move samples: no ring, or a ring
     /// that is neither running nor prepared. A prepared-but-idle
@@ -324,6 +322,7 @@ impl narf_power::device_pm::DevicePmOps for AcpSystemPm {
                 return Err(E::Busy);
             }
             dev.quiesce().map_err(|_| E::DriverError)?;
+            crate::acp63_sdw::suspend();
         }
         Ok(())
     }
@@ -333,6 +332,7 @@ impl narf_power::device_pm::DevicePmOps for AcpSystemPm {
         let dev = CONTROLLER.lock().as_ref().map(|(dev, _)| dev.clone());
         if let Some(dev) = dev {
             dev.reinit().map_err(|_| E::DriverError)?;
+            crate::acp63_sdw::resume().map_err(|_| E::DriverError)?;
         }
         Ok(())
     }

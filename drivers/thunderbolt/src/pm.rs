@@ -64,6 +64,11 @@
 //!   restore flow, so no extra journal state is needed beyond the
 //!   peer registry this count reads.
 //!
+//! - **A CM task that has not parked** (`sleep.rs`): `Busy`. It may
+//!   still use its controller, which the PCI bus is about to put into
+//!   D3. The tasks park before the device phases, so this is one that
+//!   had live tunnels then, or a controller that did not stop.
+//!
 //! Resume contract:
 //!
 //! - Latches a replay request for every domain holding quiesced
@@ -141,6 +146,9 @@ fn suspend() -> Result<(), DeviceSuspendError> {
         return Err(DeviceSuspendError::Busy);
     }
     super::tunnel::pm_on_suspend()?;
+    if !super::sleep::all_parked() {
+        return Err(DeviceSuspendError::Busy);
+    }
     TRANSITIONS.fetch_add(1, Ordering::Release);
     Ok(())
 }

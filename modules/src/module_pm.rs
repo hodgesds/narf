@@ -46,6 +46,12 @@
 //! of its state is gone. If the callback cannot go on with it and fails, the
 //! device is unbound and probed again.
 //!
+//! The PCI function of such a driver gets the bus's part of the sleep
+//! (`narf_power::pci_bus_pm`), as every driver with PM callbacks does in
+//! Linux: after SUSPEND it is saved and enters D3, unless the driver left it
+//! in a low-power state itself, and before RESUME it is back in D0 with its
+//! configuration, MSI and MSI-X.
+//!
 //! A registration lives as long as the device context. When the context is
 //! retired (unplug, declined reprobe, unload), the entry goes inert: a
 //! later system transition skips it, and a reload's registration replaces
@@ -61,7 +67,7 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_power::device_pm::DevicePmError;
+use narf_power::device_pm::{DevicePmError, DevicePmOps};
 use narf_power::system_pm::{AsyncSystemPm, SystemPmFuture, SystemSleepState};
 
 /// The module's device PM callback.
@@ -287,6 +293,27 @@ impl AsyncSystemPm for ModuleDevicePm {
     }
 }
 
+/// The module's place among the device phases. Its callback has done the work
+/// before them; the bus acts on the PCI function that this stands for.
+#[derive(Debug)]
+struct Quiesced;
+
+impl DevicePmOps for Quiesced {
+    fn suspend(&self) -> Result<(), DevicePmError> {
+        Ok(())
+    }
+    fn resume(&self) -> Result<(), DevicePmError> {
+        Ok(())
+    }
+}
+
+/// Have the bus put the function at `addr` to sleep after `entry` SUSPENDs.
+fn give_to_the_bus(entry: &ModuleDevicePm, addr: narf_bus::BusAddr) {
+    let name = entry.name();
+    narf_power::device_pm::register_device_pm_ops(&name, Arc::new(Quiesced));
+    narf_power::device_pm::device_pm_add_device(&name, addr);
+}
+
 /// Live registrations, in registration order (shutdown runs them reversed,
 /// like the kernel's own hooks).
 static ENTRIES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Arc<ModuleDevicePm>>> =
@@ -338,19 +365,29 @@ pub fn register(owner: u64, token: u64, callback: usize, cookie: u64) -> i32 {
     // mapped until its device context is retired (which retires the entry
     // before unload unmaps the text).
     let callback: ModulePmFn = unsafe { core::mem::transmute(callback) };
-    publish(ModuleDevicePm::new(owner, token, callback, cookie))
+    let entry = ModuleDevicePm::new(owner, token, callback, cookie);
+    let published = publish(entry.clone());
+    if published == 0 {
+        if let Some((device, _)) = narf_bus::driver_match::module_pci_device(owner, token) {
+            give_to_the_bus(&entry, device.addr);
+        }
+    }
+    published
 }
 
 /// A module device context was retired: its registration goes inert.
 pub fn retire_token(owner: u64, token: u64) {
-    let mut entries = ENTRIES.lock();
-    entries.retain(|e| {
-        let ours = e.owner == owner && e.token == token;
-        if ours {
-            e.retire();
-        }
-        !ours
-    });
+    let retired = {
+        let mut entries = ENTRIES.lock();
+        let at = entries
+            .iter()
+            .position(|e| e.owner == owner && e.token == token);
+        at.map(|i| entries.remove(i))
+    };
+    if let Some(entry) = retired {
+        entry.retire();
+        narf_power::device_pm::unregister_device_pm(&entry.name());
+    }
 }
 
 /// Live registrations (diagnostics and tests).
@@ -509,7 +546,21 @@ mod tests {
         if publish(again.clone()) != 0 {
             return TestResult::Fail("re-registration after retirement refused");
         }
+        // Its PCI function takes part in the device phases until it retires.
+        let addr = narf_bus::BusAddr::Pcie(narf_bus::PcieAddr::new(0x7f54, 1, 0, 0));
+        let among_the_devices = || {
+            narf_power::device_pm::registered_devices()
+                .iter()
+                .any(|d| d.name == again.name())
+        };
+        give_to_the_bus(&again, addr);
+        if !among_the_devices() {
+            return TestResult::Fail("the function is not among the devices");
+        }
         retire_token(crate::symbols::KERNEL_MODULE_ID.0, TOKEN);
+        if among_the_devices() {
+            return TestResult::Fail("a retired function is still among the devices");
+        }
         TestResult::Pass
     }
     kernel_test_in!("modules/kabi", smoke_kabi_device_pm_retire_and_publish);

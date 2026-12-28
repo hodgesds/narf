@@ -3183,6 +3183,12 @@ impl Ixgbe {
             pm::suspend_plan(&mut bank, None);
         }
         *self.quiesced.lock() = true;
+        // The link task may still be in a step; the registers do not
+        // answer in D3.
+        let _ = narf_scheduler::responsive_spin_until(
+            || !self.link_busy.load(Ordering::SeqCst),
+            narf_time::Deadline::after_ms(500),
+        );
         // The interrupt sources are masked: snapshot and mask the
         // link vector's MSI-X entry for the D-state change.
         let irq = self.link_irq.lock().take();
@@ -3195,116 +3201,17 @@ impl Ixgbe {
         Ok(())
     }
 
-    /// Resume: REBUILD the DMA rings in place from the retained
-    /// host buffers, then unquiesce and refresh link state (spec
-    /// §13l decision — rebuild, not re-probe, following Linux's
-    /// resume shape of reset → reconfigure → open, minus the reset:
-    /// a reset would wipe RAR/RSS/VLAN/IVAR state this rebuild
-    /// does not restore, while the rebuild overwrites exactly the
-    /// datapath state it owns, so it is correct whether or not
-    /// the suspend actually lost device state). Step 3b rebuilds
-    /// the Flow Director tables from the recorded state (suspend
-    /// clears programmed filters).
+    /// Resume (Linux `ixgbe_resume`): the function comes out of D3 and
+    /// may have lost every register, so clear the wake status, then do
+    /// what a TX recovery does: reset the MAC and program the rings,
+    /// the station address and the recorded filters again. The link
+    /// task redoes the SFP+ / AUTOC / PHY setup.
     ///
-    /// Fail-closed: every validation runs before any register or
-    /// ring memory is touched. On `Err` the device stays quiesced
-    /// (pumps keep refusing work) and the caller may re-probe;
-    /// a half-rebuilt datapath is never re-enabled.
+    /// Fail-closed: on `Err` the device stays quiesced (pumps keep
+    /// refusing work); a half-rebuilt datapath is never re-enabled.
     pub fn resume(&self) -> Result<(), IxgbeError> {
-        let cfg = &self.queue_config;
-        cfg.validate()
-            .map_err(|_| IxgbeError::Other("invalid queue config"))?;
-        // The rebuild programs cfg.ring_len descriptors per queue
-        // into the rings bring-up allocated; a mismatch would
-        // over- or under-fill ring memory, so refuse rather than
-        // guess. Bring-up builds each queue's ring for exactly
-        // cfg.ring_len descriptors, so the per-queue state itself
-        // is the allocated length to check against — not the old
-        // single-ring constants (TX_RING_LEN/RX_RING_LEN were 32)
-        // and not TX_RING_N/RX_RING_N (1024: Frame channel
-        // capacities, a different quantity entirely).
-        if self.tx_queues.len() != cfg.num_tx || self.rx_queues.len() != cfg.num_rx {
-            return Err(IxgbeError::Other("queue count != configured queue count"));
-        }
-        for q in self.tx_queues.iter() {
-            if q.tx_pool.len() != cfg.ring_len {
-                return Err(IxgbeError::Other("tx pool size != ring length"));
-            }
-        }
-        // A slot-count mismatch means the ring and the slot table
-        // disagree; refuse before touching anything rather than
-        // arm a descriptor with no backing buffer.
-        for q in self.rx_queues.iter() {
-            if q.rx_slots.lock().len() != cfg.ring_len {
-                return Err(IxgbeError::Other("rx slot count != ring length"));
-            }
-        }
-        // 1. Zero each TX ring: stale descriptors must not reach
-        // the device after re-enable.
-        // SAFETY: identity-mapped DMA ring page.
-        unsafe {
-            for q in self.tx_queues.iter() {
-                for i in 0..(cfg.ring_len * 16) {
-                    core::ptr::write_volatile(q.tx_ring.cpu_mut_ptr_at::<u8>(i as u64), 0);
-                }
-            }
-        }
-        // 2. Re-arm every RX descriptor from the buffer its slot
-        // currently owns (slots rotate as frames are handed up, so
-        // the current contents — not the bring-up pool order — are
-        // the truth), one queue at a time.
-        for q in self.rx_queues.iter() {
-            let rx_phys = q.rx_ring.dma_addr().raw();
-            {
-                let slots = q.rx_slots.lock();
-                for (i, buf) in slots.iter().enumerate() {
-                    let desc = AdvRxDescRead::new(buf.dma_addr().raw());
-                    // SAFETY: identity-mapped DMA ring page.
-                    unsafe {
-                        core::ptr::write_volatile(
-                            (q.rx_ring).cpu_mut_ptr_at::<AdvRxDescRead>(
-                                (rx_phys + (i * 16) as u64) - (q.rx_ring).dma_addr().raw(),
-                            ),
-                            desc,
-                        );
-                    }
-                }
-            }
-        }
-        // Descriptor writes must be visible before the device
-        // reads the rebuilt rings (same fence discipline as the
-        // RX pump's re-arm path).
-        compiler_fence(Ordering::SeqCst);
-        // 3. Reprogram rings + enables, one entry per queue.
-        // resume_rebuild_plan validates the base counts against
-        // cfg.num_tx / cfg.num_rx itself, so a vector/cfg skew
-        // fails here before any register is written.
-        {
-            let tx_bases: Vec<u64> = self
-                .tx_queues
-                .iter()
-                .map(|q| q.tx_ring.dma_addr().raw())
-                .collect();
-            let rx_bases: Vec<u64> = self
-                .rx_queues
-                .iter()
-                .map(|q| q.rx_ring.dma_addr().raw())
-                .collect();
-            let mut bank = queues::MmioBank::new(&self.mmio);
-            // Rebuild SRRCTL from the stored MTU (issue #802), then
-            // restore MAXFRS — the rebuild plan does not own it.
-            let program =
-                mtu::mtu_transition(*self.mtu.lock()).expect("stored MTU is always in range");
-            self.rebuild_rings(&mut bank, &tx_bases, &rx_bases, program.srrctl_bsize)?;
-            bank.write32(vmdq::REG_MAXFRS, program.maxfrs);
-            // A power transition can leave RXDCTL at its default,
-            // stripping off.
-            self.restore_vlan_strip(&mut bank);
-        }
-        // A power transition can return the MAC at its defaults:
-        // have the link task redo the SFP+ / AUTOC / PHY setup.
-        self.relink.store(true, Ordering::Release);
-        // Restore the link vector's MSI-X entry, then its causes.
+        wol::WolConfig::disarm(&mut queues::MmioBank::new(&self.mmio));
+        // Restore the link vector's MSI-X entry before its causes.
         let irq = self.link_irq.lock().take();
         if let Some(mut irq) = irq {
             if let Some(saved) = irq.saved.take() {
@@ -3320,26 +3227,7 @@ impl Ixgbe {
             }
             *self.link_irq.lock() = Some(irq);
         }
-        self.arm_link_irq();
-        // 3b. Rebuild the Flow Director tables from the recorded
-        // state (suspend / reset clears programmed filters). A
-        // failure returns Err here — before step 4 — so the device
-        // stays quiesced rather than resuming with a silently
-        // missing filter set.
-        self.fdir_restore()?;
-        // 3c. Reload the IPsec SA tables (`ixgbe_ipsec_restore`).
-        self.ipsec_restore();
-        // 4. Reset the pump cursors to the rebuilt state (no TX
-        // post outstanding on the zeroed rings), then unquiesce last,
-        // so no pump runs against a half-rebuilt ring.
-        self.clear_tx_rings();
-        for q in self.rx_queues.iter() {
-            *q.rx_head.lock() = 0;
-            q.rx_discard.store(false, Ordering::Relaxed);
-        }
-        // SAFETY: identity-mapped MMIO.
-        let links = unsafe { self.mmio.read32(REG_LINKS) };
-        self.note_links(links);
+        self.recover_inner()?;
         *self.quiesced.lock() = false;
         Ok(())
     }
@@ -4831,7 +4719,7 @@ async fn ixgbe_link_task(device: Arc<Ixgbe>) {
             continue;
         }
         device.link_busy.store(true, Ordering::SeqCst);
-        if device.recovering.load(Ordering::SeqCst) {
+        if device.recovering.load(Ordering::SeqCst) || *device.quiesced.lock() {
             device.link_busy.store(false, Ordering::Release);
             continue;
         }
@@ -5008,7 +4896,7 @@ async fn ixgbe_rx_pump(device: Arc<Ixgbe>, q: usize, observe_link: bool) {
     // probe-time sample so a steady link publishes nothing.
     let mut last_sample = ixgbe_link_sample(device.read_links());
     loop {
-        if observe_link {
+        if observe_link && !*device.quiesced.lock() {
             let sample = ixgbe_link_sample(device.read_links());
             if sample != last_sample {
                 last_sample = sample;

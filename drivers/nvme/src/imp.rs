@@ -45,6 +45,7 @@ pub mod ns;
 pub mod prp;
 pub mod req;
 pub mod shutdown;
+mod sleep;
 
 mod tests;
 mod tests_cid;
@@ -717,6 +718,11 @@ pub struct Controller {
     apst_psd: [Option<apst::PowerStateDesc>; apst::MAX_POWER_STATES],
     /// Whether the last APST Set Features left APSTE set.
     apst_enabled: bool,
+    /// Lowest power state (`nvme_ctrl.npss`), from the last bring-up.
+    npss: u8,
+    /// The power state from before a system sleep that the controller spends
+    /// in its lowest one (`nvme_dev.last_ps`).
+    last_ps: Option<u8>,
     /// Commands Supported and Effects log, I/O commands by opcode (Linux
     /// `nvme_ctrl.effects`); empty if the controller has none. `None` until
     /// [`Controller::io_command_effects`] is first asked.
@@ -1276,6 +1282,8 @@ impl Controller {
             apst_supported: false,
             apst_psd: [None; apst::MAX_POWER_STATES],
             apst_enabled: false,
+            npss: 0,
+            last_ps: None,
             io_effects: None,
             geometry_unknown: false,
             format_outstanding: false,
@@ -1856,9 +1864,10 @@ impl Controller {
     }
 
     /// `true` between a successful [`Controller::suspend_pm`] and the
-    /// matching [`Controller::resume_pm`].
+    /// matching [`Controller::resume_pm`], and in the lowest power state of a
+    /// system sleep.
     pub fn is_suspended(&self) -> bool {
-        self.suspended
+        self.suspended || self.last_ps.is_some()
     }
 
     /// Constructor taking the real `BusDevice`. The kernel-test smoke
@@ -2164,8 +2173,9 @@ impl Controller {
         let apst_supported = id_page
             .get(apst::APSTA_OFFSET)
             .is_some_and(|b| b & apst::APSTA_SUPPORTED != 0);
+        let npss = id_page.get(263).copied().unwrap_or(0);
         let apst_psd = if apst_supported {
-            apst::parse_psd(&id_page, id_page.get(263).copied().unwrap_or(0))
+            apst::parse_psd(&id_page, npss)
         } else {
             [None; apst::MAX_POWER_STATES]
         };
@@ -2215,6 +2225,8 @@ impl Controller {
         self.apst_supported = apst_supported;
         self.apst_psd = apst_psd;
         self.apst_enabled = false;
+        self.npss = npss;
+        self.last_ps = None;
         self.io_path_dirty = true;
 
         // ── 9. Async Event Configuration + AERs (#928) ────────────
@@ -3364,6 +3376,52 @@ impl Controller {
         // SAFETY: same.
         let cqe = unsafe { admin.submit(bar0, sqe)? };
         Ok(cqe.cmd_specific)
+    }
+
+    /// Get Features — Power Management: the current power state.
+    fn power_state(&mut self) -> Result<u8, NvmeError> {
+        let admin = self.admin.as_mut().ok_or(NvmeError::NotReady)?;
+        let bar0 = self.bar0_region.as_ref().ok_or(NvmeError::NotReady)?;
+        let mut sqe = Sqe::zero();
+        sqe.cdw0 = AdminOpcode::GetFeatures as u32;
+        sqe.cdw10 = admin::FID_POWER_MANAGEMENT as u32;
+        // SAFETY: the admin queue and BAR0 are live, and the command names no
+        // memory.
+        let cqe = unsafe { admin.submit(bar0, sqe)? };
+        Ok((cqe.cmd_specific & 0x1F) as u8)
+    }
+
+    /// The host-managed half of Linux `nvme_suspend`: the controller keeps its
+    /// queues and goes to its lowest power state. The state saved in `pci`
+    /// keeps the PCI layer from putting the function into D3. `false` when the
+    /// controller has no such state or does not take it; it must be shut down
+    /// then. No I/O is at the device.
+    ///
+    /// NARF gives a controller no host memory buffer, so there is none to take
+    /// back.
+    fn enter_lowest_power(&mut self, pci: &narf_power::pci_pm::PciDevPm) -> bool {
+        if self.npss == 0 {
+            return false;
+        }
+        let Ok(before) = self.power_state() else {
+            return false;
+        };
+        pci.pci_save_state();
+        if self.set_features_power_management(self.npss).is_err() {
+            pci.pci_forget_saved_state();
+            return false;
+        }
+        self.last_ps = Some(before);
+        true
+    }
+
+    /// The host-managed half of Linux `nvme_resume`: back to the power state
+    /// from before the sleep. `false` when the controller does not follow; it
+    /// needs a full reset then.
+    fn leave_lowest_power(&mut self) -> bool {
+        self.last_ps
+            .take()
+            .is_some_and(|before| self.set_features_power_management(before).is_ok())
     }
 
     /// Set Features — Async Event Configuration (FID 0x0B, §5.31).
@@ -6476,7 +6534,11 @@ fn register_controller(instance: u32, device: narf_bus::BusDevice, cap: Cap<BusD
     // the callbacks receive none.
     narf_power::device_pm::register_device_pm_ops(
         &ctrl_name,
-        alloc::sync::Arc::new(NvmePm { instance, cap }),
+        alloc::sync::Arc::new(NvmePm {
+            instance,
+            device,
+            cap,
+        }),
     );
     // `/dev/nvme<C>`: admin passthrough (smartctl / nvme-cli) for this
     // controller. devfs gates it on every one of its namespaces being
@@ -7063,6 +7125,8 @@ pub enum SlotSuspend {
     /// Drained, flushed, CC.SHN'd and torn down; [`resume_slot`]
     /// rebuilds the controller on resume.
     Suspended(shutdown::ShutdownOutcome),
+    /// In its lowest power state, with its queues; [`resume_slot`] wakes it.
+    LowPower,
     /// Already suspended: a repeated suspend is a no-op.
     AlreadySuspended,
     /// The request gate never freed within the drain budget; the
@@ -7101,15 +7165,20 @@ pub enum SlotResume {
 ///
 /// New requests are held back first ([`HeldRequests`]), and stay so until
 /// [`resume_slot`] when the controller ends up suspended.
+///
+/// With `pci`, the PM state of its function, the controller may stay on in its
+/// lowest power state instead ([`Controller::enter_lowest_power`]).
 fn suspend_slot(
     slot: &'static InstalledController,
     cap: &Cap<BusDeviceCap, Write>,
+    pci: Option<&narf_power::pci_pm::PciDevPm>,
     drain_ms: u64,
     wait: &mut dyn FnMut(&mut dyn FnMut() -> bool, u64) -> bool,
 ) -> SlotSuspend {
     let was_held = slot.held.hold();
-    let outcome = do_suspend_slot(slot, cap, drain_ms, wait);
-    if !was_held && !matches!(outcome, SlotSuspend::Suspended(_)) {
+    let outcome = do_suspend_slot(slot, cap, pci, drain_ms, wait);
+    let asleep = matches!(outcome, SlotSuspend::Suspended(_) | SlotSuspend::LowPower);
+    if !was_held && !asleep {
         slot.held.release();
     }
     outcome
@@ -7119,6 +7188,7 @@ fn suspend_slot(
 fn do_suspend_slot(
     slot: &'static InstalledController,
     cap: &Cap<BusDeviceCap, Write>,
+    pci: Option<&narf_power::pci_pm::PciDevPm>,
     drain_ms: u64,
     wait: &mut dyn FnMut(&mut dyn FnMut() -> bool, u64) -> bool,
 ) -> SlotSuspend {
@@ -7127,7 +7197,7 @@ fn do_suspend_slot(
         return SlotSuspend::Busy;
     }
     let mut ctrl = ControllerGuard::taken(slot);
-    if ctrl.suspended {
+    if ctrl.suspended || ctrl.last_ps.is_some() {
         return SlotSuspend::AlreadySuspended;
     }
     if !ctrl.is_ready() {
@@ -7135,8 +7205,9 @@ fn do_suspend_slot(
     }
     // `nvme_wait_freeze_timeout`: what is at the device may finish. The
     // teardown requeues the rest, which then waits for the resume.
-    if !ctrl.is_dead() {
-        let _ = wait(&mut || ctrl.io_drained(), drain_ms);
+    let drained = !ctrl.is_dead() && wait(&mut || ctrl.io_drained(), drain_ms);
+    if drained && pci.is_some_and(|pci| ctrl.enter_lowest_power(pci)) {
+        return SlotSuspend::LowPower;
     }
     match ctrl.suspend_pm(cap) {
         Ok(outcome) => SlotSuspend::Suspended(outcome),
@@ -7179,6 +7250,14 @@ fn do_resume_slot(
         return SlotResume::Busy;
     }
     let mut ctrl = ControllerGuard::taken(slot);
+    if ctrl.last_ps.is_some() {
+        if ctrl.leave_lowest_power() {
+            return SlotResume::Resumed;
+        }
+        if ctrl.suspend_pm(cap).is_err() {
+            return SlotResume::Failed;
+        }
+    }
     if !ctrl.suspended {
         return SlotResume::NotSuspended;
     }
@@ -7231,14 +7310,18 @@ fn pm_drain_wait(name: &str) -> impl FnMut(&mut dyn FnMut() -> bool, u64) -> boo
 
 /// Per-controller suspend/resume (`DevicePmOps`).
 ///
-/// Suspend is Linux `nvme_suspend` (`nvme_dev_disable(shutdown =
-/// true)`): drain the request gate, Flush every namespace, CC.SHN,
-/// queues torn down. Resume is Linux `nvme_resume`: a full controller
+/// Suspend is Linux `nvme_suspend`. In suspend-to-idle the controller may
+/// stay on in its lowest power state ([`sleep`]). Otherwise, and always for
+/// hibernation (`nvme_simple_suspend`), it is shut down (`nvme_dev_disable(
+/// shutdown = true)`): drain the request gate, Flush every namespace, CC.SHN,
+/// queues torn down. The PCI layer then puts the function into D3. Resume is
+/// Linux `nvme_resume`: the old power state, or a full controller
 /// reset that rebuilds the admin and I/O queues and revalidates the
 /// controller's identity before I/O flows again.
 #[derive(Debug)]
 struct NvmePm {
     instance: u32,
+    device: BusDevice,
     /// The probe-time device authority, carried here because the
     /// `DevicePmOps` callbacks receive no cap: the teardown and the
     /// re-init write PCI config space (BUS_MASTER) and manage MSI-X
@@ -7246,8 +7329,28 @@ struct NvmePm {
     cap: Cap<BusDeviceCap, Write>,
 }
 
-impl narf_power::device_pm::DevicePmOps for NvmePm {
-    fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+impl NvmePm {
+    /// The PM state of the function when the controller may stay on in this
+    /// sleep.
+    fn host_managed(&self) -> Option<alloc::sync::Arc<narf_power::pci_pm::PciDevPm>> {
+        let pci = narf_power::pci_pm::PciDevPm::find(&self.device)?;
+        let dmi = narf_firmware_smbios::boot_table().map(narf_firmware_smbios::DmiIdent::decode);
+        let id = &self.device.id;
+        let platform = sleep::Platform {
+            retains_context: narf_power::suspend::pm_suspend_no_platform(),
+            aspm: narf_bus::pci_link::aspm_enabled(&self.device),
+            quirk: sleep::board_quirk(id.vendor, id.device, |field| {
+                dmi.as_ref().and_then(|dmi| dmi.get(field))
+            }),
+            wants_d3: pci.acpi_storage_d3(),
+        };
+        platform.may_keep_power().then_some(pci)
+    }
+
+    fn suspend_with(
+        &self,
+        pci: Option<&narf_power::pci_pm::PciDevPm>,
+    ) -> Result<(), narf_power::device_pm::DevicePmError> {
         use core::fmt::Write as _;
         use narf_power::device_pm::DeviceSuspendError as PmErr;
         let name = ns::controller_name(self.instance);
@@ -7262,8 +7365,9 @@ impl narf_power::device_pm::DevicePmOps for NvmePm {
         // locals, but its type may access the `name` borrow on drop
         // (E0597). Declared after `name`, the local drops first.
         let mut wait = pm_drain_wait(&name);
-        match suspend_slot(slot, &self.cap, SHUTDOWN_DRAIN_TIMEOUT_MS, &mut wait) {
-            SlotSuspend::Suspended(shutdown::ShutdownOutcome::Complete)
+        match suspend_slot(slot, &self.cap, pci, SHUTDOWN_DRAIN_TIMEOUT_MS, &mut wait) {
+            SlotSuspend::LowPower
+            | SlotSuspend::Suspended(shutdown::ShutdownOutcome::Complete)
             | SlotSuspend::Suspended(shutdown::ShutdownOutcome::NotEnabled)
             | SlotSuspend::AlreadySuspended
             | SlotSuspend::NotReady => Ok(()),
@@ -7297,6 +7401,21 @@ impl narf_power::device_pm::DevicePmOps for NvmePm {
             }
             SlotSuspend::Failed => Err(PmErr::DriverError),
         }
+    }
+}
+
+impl narf_power::device_pm::DevicePmOps for NvmePm {
+    fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        self.suspend_with(self.host_managed().as_deref())
+    }
+
+    /// `nvme_simple_suspend`.
+    fn freeze(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        self.suspend_with(None)
+    }
+
+    fn poweroff(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        self.suspend_with(None)
     }
 
     fn resume(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
