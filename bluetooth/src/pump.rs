@@ -172,7 +172,7 @@ fn shared_vec<T>() -> SharedVec<T> {
 }
 
 use crate::att;
-use crate::bond_store::{Bond, BondStore, FULL_KEY_SIZE};
+use crate::bond_store::{Bond, BondStore, KeyRole, FULL_KEY_SIZE};
 use crate::classic::{self, ClassicPhase};
 use crate::controller::ControllerInfo;
 use crate::event::{
@@ -195,6 +195,7 @@ use crate::gatt_server::GattServer;
 use crate::hci::{AclData, Command, Event, ScoData};
 use crate::hogp::HidInformation;
 use crate::hogp_client::{HogpClient, HogpHandles};
+use crate::identity::{self, is_identity, Irk, KeyKind};
 use crate::l2cap::{
     self, BFrame, CidAllocator, CidClass, SignallingCode, CID_ATT, CID_LE_SIGNALLING,
     CID_SIGNALLING, CID_SMP,
@@ -574,8 +575,17 @@ enum SmpSession {
 struct Connection {
     handle: u16,
     le: bool,
-    /// `[address_type, bd_addr(wire order, 6)]` of the peer.
+    /// `[address_type, bd_addr(wire order, 6)]` of the peer: its
+    /// identity address once that is known (Linux `hci_conn::dst`).
     peer_addr: [u8; 7],
+    /// The address the peer made the link with, which its pairing is
+    /// computed over (Linux `hci_conn::init_addr` / `resp_addr`).
+    on_air: [u8; 7],
+    /// The address this side made it with.
+    own_on_air: [u8; 7],
+    /// The peer no longer has the key it bonded with (Linux
+    /// `HCI_CONN_AUTH_FAILURE`).
+    auth_failure: bool,
     dispatcher: l2cap::Dispatcher,
     smp: Option<SmpSession>,
     /// GATT client record, present only on central-role
@@ -591,11 +601,6 @@ struct Connection {
     /// 0x01 = #2. Extended-create connections always get one
     /// immediately after Enhanced Connection Complete (§7.8.66).
     channel_selection_algorithm: Option<u8>,
-    /// LTK from a completed pairing. When the pairing was bonded
-    /// the same LTK also lives in the pump's bond store, which is
-    /// what answers reconnects; this field is the live
-    /// connection's copy.
-    ltk: Option<[u8; 16]>,
     encrypted: bool,
     /// The key the encryption runs on, as services see it.
     cipher: LinkCipher,
@@ -625,12 +630,14 @@ impl Connection {
             handle,
             le,
             peer_addr,
+            on_air: peer_addr,
+            own_on_air: [0; 7],
+            auth_failure: false,
             dispatcher: l2cap::Dispatcher::new(),
             smp: None,
             client: None,
             hogp: None,
             channel_selection_algorithm: None,
-            ltk: None,
             encrypted: false,
             cipher: LinkCipher::default(),
             held_dlcs: Vec::new(),
@@ -742,6 +749,13 @@ pub struct PumpCore {
     /// command once the disable completes, so the controller is
     /// never asked to initiate while it is still scanning.
     pending_connect: Option<PendingConnect>,
+    /// The address the last LE Create Connection went out under.
+    initiating_as: [u8; 7],
+    /// The peer it names.
+    initiating_to: [u8; 7],
+    /// The BR/EDR peer whose Connection Request was accepted last, and the
+    /// class it gave.
+    called_by: ([u8; 6], [u8; 3]),
     /// LE auto-connect engine (mgmt ADD_DEVICE action 0x02): the
     /// filter accept list it programmed and the accept-list create
     /// it keeps pending. See [`crate::autoconnect`].
@@ -923,6 +937,7 @@ impl PumpCore {
         // yet — a central can read the map and flip Protocol
         // Mode, but receives no input reports from this mount.
         services::mount_hid_service(&mut gatt.db);
+        let initiating_as = le_address(0, &info.bd_addr);
         Self {
             index,
             transport,
@@ -933,6 +948,9 @@ impl PumpCore {
             sdp: SdpServer::new(),
             central: gap::Central::new(),
             pending_connect: None,
+            initiating_as,
+            initiating_to: [0; 7],
+            called_by: ([0; 6], [0; 3]),
             autoconn: AutoConnect::default(),
             ext_central: gap::ExtendedScanner::new(),
             ext_adv_sets: Vec::new(),
@@ -1497,6 +1515,17 @@ impl PumpCore {
         self.next_signal_ident
     }
 
+    /// The peer an outbound record is kept under for the socket address
+    /// `peer`: an LE peer's identity, which its link goes by.
+    fn outbound_peer(&self, peer: [u8; 7], le: bool) -> [u8; 7] {
+        let peer = socket_peer_to_hci(peer);
+        if le {
+            identity::resolve(self.index as u16, &peer)
+        } else {
+            peer
+        }
+    }
+
     /// Start (or poll) an outbound open to `peer` (`psm` is the
     /// LE/BR-EDR PSM, or the RFCOMM server channel when `rfcomm`).
     /// The first call starts the open and reports `Pending`; later
@@ -1516,7 +1545,7 @@ impl PumpCore {
     ) -> BtConnectStatus {
         // Socket domain in, HCI domain from here on: the record
         // must match `Connection.peer_addr` (see the API header).
-        let peer = socket_peer_to_hci(peer);
+        let peer = self.outbound_peer(peer, le);
         // A connect() retry while one is in flight (or after it
         // finished) polls the live record.
         if let Some(pos) = self
@@ -1600,7 +1629,7 @@ impl PumpCore {
     /// its outcome is ready to take (non-consuming peek for poll
     /// writability).
     pub fn connect_outbound_ready(&self, peer: [u8; 7], psm: u16, le: bool, rfcomm: bool) -> bool {
-        let peer = socket_peer_to_hci(peer);
+        let peer = self.outbound_peer(peer, le);
         self.outbound.iter().any(|o| {
             o.matches(peer, psm, le, rfcomm)
                 && matches!(
@@ -1615,7 +1644,7 @@ impl PumpCore {
     /// half-open channel survives the socket that asked for it.
     /// `false` when nothing is in flight.
     pub fn cancel_outbound(&mut self, peer: [u8; 7], psm: u16, le: bool, rfcomm: bool) -> bool {
-        let peer = socket_peer_to_hci(peer);
+        let peer = self.outbound_peer(peer, le);
         let Some(pos) = self
             .outbound
             .iter()
@@ -1874,6 +1903,17 @@ impl PumpCore {
                     rec.state = OutboundState::Failed;
                 }
             }
+        }
+    }
+
+    /// The LE connect this side was about came to nothing: no channel opens
+    /// on it, and userspace is told unless it was called off (Linux
+    /// `hci_connect_le_scan_cleanup`).
+    fn le_connect_failed(&mut self, status: u8) {
+        self.fail_outbound_acl_pending(true);
+        if status != STATUS_UNKNOWN_CONNECTION_ID {
+            let peer = identity::resolve(self.index as u16, &self.initiating_to);
+            crate::mgmt::connect_failed(self.index, true, &peer, status);
         }
     }
 
@@ -2752,11 +2792,128 @@ impl PumpCore {
         }
     }
 
+    /// This side's identity address (Linux `hci_copy_identity_address`).
     fn local_addr(&self) -> [u8; 7] {
-        let mut out = [0u8; 7];
-        out[0] = 0; // public address
-        out[1..7].copy_from_slice(&self.info.bd_addr);
-        out
+        match crate::mgmt::static_identity(self.index as u16) {
+            Some(address) => le_address(1, &address),
+            None => le_address(0, &self.info.bd_addr),
+        }
+    }
+
+    /// The address that a scan or a connect goes out under, which the
+    /// controller is told of first where it is another random one (Linux
+    /// `hci_update_random_address_sync`). Without one of the kind that is
+    /// to be used nothing goes out.
+    fn link_address(&mut self) -> Result<[u8; 7], TransportError> {
+        let index = self.index as u16;
+        let random = crate::mgmt::link_address(index).map_err(|_| TransportError::Transient)?;
+        let Some((address, new)) = random else {
+            return Ok(le_address(0, &self.info.bd_addr));
+        };
+        if new {
+            self.send_command(op::HCI_LE_SET_RANDOM_ADDRESS, &address)
+                .inspect_err(|_| identity::set_programmed(index, None))?;
+        }
+        Ok(le_address(1, &address))
+    }
+
+    /// Send LE Set Scan Parameters, for this side's address of the moment.
+    fn send_scan_parameters(
+        &mut self,
+        mut params: gap::ScanParameters,
+    ) -> Result<(), TransportError> {
+        if self.link_address()?[0] == 1 {
+            params.own_address_type = gap::OwnAddressType::Random;
+        }
+        self.send_command(op::HCI_LE_SET_SCAN_PARAMETERS, &params.encode())
+    }
+
+    /// Send LE Create Connection, likewise.
+    fn send_create_connection(
+        &mut self,
+        mut cc: gap::CreateConnection,
+    ) -> Result<(), TransportError> {
+        let own = self.link_address()?;
+        if own[0] == 1 {
+            cc.own_address_type = gap::OwnAddressType::Random;
+        }
+        self.initiating_as = own;
+        self.initiating_to = le_address(cc.peer_address_type as u8, &cc.peer_address);
+        self.send_command(op::HCI_LE_CREATE_CONNECTION, &cc.encode())
+    }
+
+    /// Send LE Extended Create Connection, for the public address as its
+    /// caller asks.
+    fn send_extended_create(&mut self, params: &[u8]) -> Result<(), TransportError> {
+        self.initiating_as = le_address(0, &self.info.bd_addr);
+        // Peer_Address_Type and Peer_Address (§7.8.66).
+        if let Some(peer) = params.get(2..9) {
+            self.initiating_to.copy_from_slice(peer);
+        }
+        self.send_command(op::HCI_LE_EXTENDED_CREATE_CONNECTION, params)
+    }
+
+    /// When this side's resolvable private address is to be changed on the
+    /// air: once it has run out, while an advertisement or the background
+    /// create goes on under it and the controller can take another. Anything
+    /// that starts later gets a new address by itself.
+    pub(super) fn next_address_change(&self) -> Option<narf_time::Deadline> {
+        let index = self.index as u16;
+        crate::mgmt::local_irk(index)?;
+        let private = identity::advertises_privately(index);
+        let changes = if self.autoconnect_owns_initiator() {
+            // Next to an advertisement that shows the identity address the
+            // create would only go out under the old one again.
+            !self.autoconn.cancelling && private != Some(false)
+        } else {
+            self.central.at_rest() && private == Some(true)
+        };
+        let (_, until) = identity::last_own_rpa(index).filter(|_| changes)?;
+        Some(until)
+    }
+
+    /// Change the address when [`Self::next_address_change`] says so (Linux
+    /// `rpa_expired_sync`).
+    pub(super) fn change_address(&mut self) {
+        let index = self.index as u16;
+        if !self.next_address_change().is_some_and(|at| at.expired()) {
+            return;
+        }
+        if self.autoconnect_owns_initiator() {
+            // The next create goes out under a new address.
+            self.autoconn.cancelling = self
+                .send_command(op::HCI_LE_CREATE_CONNECTION_CANCEL, &[])
+                .is_ok();
+            if !self.autoconn.cancelling {
+                identity::keep_own_rpa(index);
+            }
+            return;
+        }
+        let Some(address) = crate::mgmt::renew_advertised_address(index) else {
+            identity::keep_own_rpa(index);
+            return;
+        };
+        for (opcode, params) in [
+            (op::HCI_LE_SET_ADVERTISING_ENABLE, &[0x00][..]),
+            (op::HCI_LE_SET_RANDOM_ADDRESS, &address[..]),
+            (op::HCI_LE_SET_ADVERTISING_ENABLE, &[0x01][..]),
+        ] {
+            let _ = self.send_command(opcode, params);
+        }
+    }
+
+    /// The keys this side hands out in a pairing and asks for (Linux
+    /// `build_pairing_cmd`).
+    fn key_offer(&self) -> smp::KeyOffer {
+        let index = self.index as u16;
+        smp::KeyOffer {
+            bonding: crate::mgmt::bondable(index),
+            own_identity: crate::mgmt::local_irk(index).map(|irk| smp::OwnIdentity {
+                irk,
+                address: self.local_addr(),
+            }),
+            peer_identity: identity::resolving(index),
+        }
     }
 
     fn connection_mut(&mut self, handle: u16) -> Option<&mut Connection> {
@@ -2932,7 +3089,7 @@ impl PumpCore {
         if !self.central.at_rest() {
             return Err(CentralError::WrongPhase);
         }
-        self.send_command(op::HCI_LE_SET_SCAN_PARAMETERS, &params.encode())
+        self.send_scan_parameters(params)
             .map_err(|_| CentralError::Transport)?;
         self.central.note_parameters_sent();
         Ok(())
@@ -2993,7 +3150,7 @@ impl PumpCore {
             }
             CentralPhase::Idle | CentralPhase::Connected => {
                 let cc = self.create_connection_to(peer_address_type, peer_address);
-                self.send_command(op::HCI_LE_CREATE_CONNECTION, &cc.encode())
+                self.send_create_connection(cc)
                     .map_err(|_| CentralError::Transport)?;
                 self.central.note_connecting();
                 Ok(())
@@ -3036,7 +3193,7 @@ impl PumpCore {
                 Ok(())
             }
             CentralPhase::Idle | CentralPhase::Connected => {
-                self.send_command(op::HCI_LE_EXTENDED_CREATE_CONNECTION, &encoded)
+                self.send_extended_create(&encoded)
                     .map_err(|_| CentralError::Transport)?;
                 self.central.note_connecting();
                 Ok(())
@@ -3053,13 +3210,9 @@ impl PumpCore {
     /// rather than leaving a half-issued initiation behind.
     fn issue_pending_connect(&mut self, pending: PendingConnect) {
         let issued = match &pending {
-            PendingConnect::Legacy(cc) => self
-                .send_command(op::HCI_LE_CREATE_CONNECTION, &cc.encode())
-                .is_ok(),
+            PendingConnect::Legacy(cc) => self.send_create_connection(*cc).is_ok(),
             PendingConnect::Extended(ecc) => match ecc.encode() {
-                Some(params) => self
-                    .send_command(op::HCI_LE_EXTENDED_CREATE_CONNECTION, &params)
-                    .is_ok(),
+                Some(params) => self.send_extended_create(&params).is_ok(),
                 None => false,
             },
         };
@@ -3139,7 +3292,7 @@ impl PumpCore {
                         // The controller refused the create: the link
                         // — and any outbound open waiting on it — is
                         // dead.
-                        self.fail_outbound_acl_pending(true);
+                        self.le_connect_failed(status);
                     }
                 }
             }
@@ -3168,6 +3321,9 @@ impl PumpCore {
 /// Connection Complete carries after LE Create Connection Cancel
 /// (§7.8.13).
 const STATUS_UNKNOWN_CONNECTION_ID: u8 = 0x02;
+
+/// HCI status 0x06, PIN or Key Missing: the peer has no key for the link.
+const STATUS_KEY_MISSING: u8 = 0x06;
 
 /// Role value of an LE (Enhanced) Connection Complete (§7.7.65.1) for
 /// a link this controller is the Central of.
@@ -3279,10 +3435,7 @@ impl PumpCore {
         match self.autoconn.deferred.take() {
             Some(Deferred::Connect(pending)) => self.issue_pending_connect(pending),
             Some(Deferred::Scan(params)) => {
-                if self
-                    .send_command(op::HCI_LE_SET_SCAN_PARAMETERS, &params.encode())
-                    .is_ok()
-                {
+                if self.send_scan_parameters(params).is_ok() {
                     self.central.note_parameters_sent();
                 }
             }
@@ -3292,20 +3445,26 @@ impl PumpCore {
 
     /// LE Create Connection to one peer, with the connection
     /// parameters LOAD_CONN_PARAM stored for it (else the
-    /// defaults of [`gap::CreateConnection::to_peer`]).
+    /// defaults of [`gap::CreateConnection::to_peer`]). A peer that
+    /// uses private addresses is called at the one it was last seen
+    /// under (Linux `hci_connect_le`).
     fn create_connection_to(
         &self,
         peer_address_type: gap::PeerAddressType,
         peer_address: [u8; 6],
     ) -> gap::CreateConnection {
-        let mut cc = gap::CreateConnection::to_peer(peer_address_type, peer_address);
-        let mut key = [0u8; 7];
-        key[0] = match peer_address_type {
-            gap::PeerAddressType::Public => 0,
-            _ => 1,
+        let kind = u8::from(!matches!(peer_address_type, gap::PeerAddressType::Public));
+        let peer = identity::resolve(self.index as u16, &le_address(kind, &peer_address));
+        let on_air = identity::address_to_call(self.index as u16, &peer);
+        let mut address = [0u8; 6];
+        address.copy_from_slice(&on_air[1..]);
+        let peer_address_type = if on_air[0] == 0 {
+            gap::PeerAddressType::Public
+        } else {
+            gap::PeerAddressType::Random
         };
-        key[1..7].copy_from_slice(&peer_address);
-        if let Some(p) = crate::autoconnect::params(self.index, &key) {
+        let mut cc = gap::CreateConnection::to_peer(peer_address_type, address);
+        if let Some(p) = crate::autoconnect::params(self.index, &peer) {
             apply_conn_params(&mut cc, p);
         }
         cc
@@ -3406,10 +3565,7 @@ impl PumpCore {
                 apply_conn_params(&mut cc, p);
             }
         }
-        if self
-            .send_command(op::HCI_LE_CREATE_CONNECTION, &cc.encode())
-            .is_ok()
-        {
+        if self.send_create_connection(cc).is_ok() {
             self.central.note_connecting();
             self.autoconn.connecting = true;
         } else {
@@ -3522,6 +3678,15 @@ impl PumpCore {
             self.autoconn.cancelling = true;
         }
     }
+}
+
+/// An LE address with the type that goes with it in an HCI event. Types
+/// 0x02 and 0x03 say that the controller has resolved it to a public or a
+/// random identity address (Linux `ev_bdaddr_type`).
+fn le_address(kind: u8, address: &[u8; 6]) -> [u8; 7] {
+    let mut out = [kind & 0x01; 7];
+    out[1..].copy_from_slice(address);
+    out
 }
 
 /// Copy stored connection parameters into an LE Create Connection.
@@ -4528,6 +4693,8 @@ pub enum SmpInitiateError {
     /// `smp_initiate_pairing_with_io` was given an IO capability
     /// byte outside the §3.5.1 set (0..=4).
     InvalidIoCap,
+    /// As many bonds are held as there can be, and none with this peer.
+    NoRoom,
 }
 
 /// Errors starting encryption from a stored bond.
@@ -4549,15 +4716,15 @@ pub enum SmpEncryptError {
 /// session borrow ends before any `queue_frame` / bond-store call.
 struct SmpFeedOutcome {
     outs: Vec<smp::Pdu>,
-    /// LTK to record on the connection when the session completed.
-    done_ltk: Option<[u8; 16]>,
     /// Bond to store when the session completed bonded.
-    bond: Option<Bond>,
+    bond: Option<Paired>,
     /// Pairing Failed reason to send when the session errored
     /// (`None` on the silent PeerFailed path).
     fail_reason: Option<u8>,
     /// True when the session must be cleared (Done, or any error).
     clear: bool,
+    /// The session ended without a key.
+    failed: bool,
     /// LTK to start encryption with when an initiator session just
     /// entered AuthComplete: the Central starts encryption (the
     /// Peripheral cannot), and Phase 3 needs the encrypted link.
@@ -4587,13 +4754,13 @@ impl SmpFeedOutcome {
     fn failed(err: &PairingError, initiator: bool) -> Self {
         Self {
             outs: Vec::new(),
-            done_ltk: None,
             bond: None,
             fail_reason: match err {
                 PairingError::PeerFailed(_) => None,
                 err => Some(smp_fail_reason(err)),
             },
             clear: true,
+            failed: true,
             auto_encrypt: None,
             initiator_terminal: initiator.then_some(false),
             attention: None,
@@ -4624,6 +4791,14 @@ impl SmpSession {
             SmpSession::Initiator(i) => i.method,
         };
         method != smp::PairingMethod::JustWorks
+    }
+
+    /// The identity address the peer has handed out, if it has.
+    fn peer_identity(&self) -> Option<[u8; 7]> {
+        match self {
+            SmpSession::Responder(r) => r.peer_identity_addr,
+            SmpSession::Initiator(i) => i.peer_identity_addr,
+        }
     }
 
     /// Whether nothing is left to do for the pairing.
@@ -4676,10 +4851,10 @@ impl SmpSession {
                 let done = r.state == smp::ResponderState::Done;
                 SmpFeedOutcome {
                     outs,
-                    done_ltk: done.then_some(r.ltk),
                     bond: (done && r.bonded).then(|| responder_bond(r, peer_addr)),
                     fail_reason: None,
                     clear: done,
+                    failed: false,
                     auto_encrypt: None,
                     initiator_terminal: None,
                     attention: r.take_attention(),
@@ -4689,10 +4864,10 @@ impl SmpSession {
                 let done = i.state == smp::PairingState::Done;
                 SmpFeedOutcome {
                     outs,
-                    done_ltk: done.then_some(i.ltk),
                     bond: (done && i.bonded).then(|| initiator_bond(i, peer_addr)),
                     fail_reason: None,
                     clear: done,
+                    failed: false,
                     // The Central starts encryption: an initiator parked
                     // at AuthComplete issues Start Encryption with the
                     // just-derived LTK (SC: EDIV/Rand 0) so Phase 3 can
@@ -4710,10 +4885,18 @@ impl SmpSession {
     }
 }
 
+/// What a completed session that bonds leaves: the keys to store, and the
+/// CSRK this side handed out, which only userspace keeps.
+struct Paired {
+    bond: Bond,
+    own_csrk: Option<[u8; 16]>,
+}
+
 /// The bond a completed responder session leaves for `peer_addr`.
-fn responder_bond(r: &Responder<NarfSmpCrypto>, peer_addr: [u8; 7]) -> Bond {
-    Bond {
+fn responder_bond(r: &Responder<NarfSmpCrypto>, peer_addr: [u8; 7]) -> Paired {
+    let bond = Bond {
         peer_addr,
+        role: KeyRole::Both,
         ltk: r.ltk,
         ediv: 0,
         rand: [0; 8],
@@ -4722,13 +4905,18 @@ fn responder_bond(r: &Responder<NarfSmpCrypto>, peer_addr: [u8; 7]) -> Bond {
         peer_irk: r.peer_irk,
         peer_identity_addr: r.peer_identity_addr,
         peer_csrk: r.peer_csrk,
+    };
+    Paired {
+        bond,
+        own_csrk: r.own_csrk(),
     }
 }
 
 /// The bond a completed initiator session leaves for `peer_addr`.
-fn initiator_bond(i: &Initiator<NarfSmpCrypto>, peer_addr: [u8; 7]) -> Bond {
-    Bond {
+fn initiator_bond(i: &Initiator<NarfSmpCrypto>, peer_addr: [u8; 7]) -> Paired {
+    let bond = Bond {
         peer_addr,
+        role: KeyRole::Both,
         ltk: i.ltk,
         ediv: 0,
         rand: [0; 8],
@@ -4737,6 +4925,10 @@ fn initiator_bond(i: &Initiator<NarfSmpCrypto>, peer_addr: [u8; 7]) -> Bond {
         peer_irk: i.peer_irk,
         peer_identity_addr: i.peer_identity_addr,
         peer_csrk: i.peer_csrk,
+    };
+    Paired {
+        bond,
+        own_csrk: i.own_csrk(),
     }
 }
 
@@ -4750,6 +4942,8 @@ fn smp_fail_reason(err: &PairingError) -> u8 {
         PairingError::PasskeyEntryFailed => smp::SMP_FAILED_PASSKEY_ENTRY,
         PairingError::OobNotAvailable => smp::SMP_FAILED_OOB_NOT_AVAILABLE,
         PairingError::AuthRequirements => smp::SMP_FAILED_AUTH_REQUIREMENTS,
+        PairingError::BlockedKey => smp::SMP_FAILED_INVALID_PARAMETERS,
+        PairingError::KnownIdentity => smp::SMP_FAILED_KEY_REJECTED,
         _ => smp::SMP_FAILED_UNSPECIFIED,
     }
 }
@@ -4846,8 +5040,7 @@ impl PumpCore {
         io: smp::IoCapability,
         mitm: bool,
     ) -> Result<(), SmpInitiateError> {
-        let local = self.local_addr();
-        let peer = {
+        let (peer, on_air, local) = {
             let conn = self
                 .connections
                 .iter()
@@ -4859,9 +5052,13 @@ impl PumpCore {
             if conn.smp.is_some() {
                 return Err(SmpInitiateError::AlreadyPairing);
             }
-            conn.peer_addr
+            (conn.peer_addr, conn.on_air, conn.own_on_air)
         };
-        let mut initiator = Initiator::with_io_capability(NarfSmpCrypto, local, peer, io);
+        if !self.bonds.has_room_for(&peer) {
+            return Err(SmpInitiateError::NoRoom);
+        }
+        let mut initiator = Initiator::with_io_capability(NarfSmpCrypto, local, on_air, io);
+        initiator.offer(self.key_offer());
         if let Some(oob) = crate::mgmt::remote_oob(self.index as u16, &peer) {
             initiator.set_peer_oob(oob);
         }
@@ -4885,18 +5082,15 @@ impl PumpCore {
     /// Refused while a pairing session is in flight (see
     /// [`SmpEncryptError::PairingInProgress`]).
     pub fn smp_start_encryption(&mut self, handle: u16) -> Result<(), SmpEncryptError> {
-        let peer = {
-            let conn = self
-                .connections
-                .iter()
-                .find(|c| c.handle == handle)
-                .ok_or(SmpEncryptError::UnknownHandle)?;
-            if conn.smp.is_some() {
-                return Err(SmpEncryptError::PairingInProgress);
-            }
-            conn.peer_addr
-        };
-        let bond = self.bonds.lookup(&peer).ok_or(SmpEncryptError::NoBond)?;
+        let conn_idx = self
+            .connections
+            .iter()
+            .position(|c| c.handle == handle)
+            .ok_or(SmpEncryptError::UnknownHandle)?;
+        if self.connections[conn_idx].smp.is_some() {
+            return Err(SmpEncryptError::PairingInProgress);
+        }
+        let bond = self.bond_of(conn_idx).ok_or(SmpEncryptError::NoBond)?;
         let (ediv, rand, ltk) = (bond.ediv, bond.rand, bond.ltk);
         let mut params = Vec::with_capacity(26);
         params.extend_from_slice(&handle.to_le_bytes());
@@ -4905,6 +5099,26 @@ impl PumpCore {
         params.extend_from_slice(&ltk);
         self.send_command(op::HCI_LE_START_ENCRYPTION, &params)
             .map_err(|_| SmpEncryptError::Transport)
+    }
+
+    /// The bond whose key this side may encrypt the link with: one with
+    /// its peer, for this side's role on it, that userspace has not
+    /// blocked (Linux `hci_find_ltk`).
+    fn bond_of(&self, conn_idx: usize) -> Option<&Bond> {
+        let conn = &self.connections[conn_idx];
+        let role = if self.central.is_link(conn.handle) {
+            KeyRole::Central
+        } else {
+            KeyRole::Peripheral
+        };
+        self.bonds
+            .lookup(&conn.peer_addr, role)
+            .filter(|b| self.may_use(b))
+    }
+
+    /// Whether userspace lets the bond's LTK be used.
+    fn may_use(&self, bond: &Bond) -> bool {
+        !identity::is_blocked(self.index as u16, KeyKind::LongTerm, &bond.ltk)
     }
 }
 
@@ -4931,6 +5145,12 @@ impl PumpCore {
     /// there is nothing to forget. The link itself is untouched
     /// — cancelling a pairing is not a disconnect.
     pub fn smp_cancel_pairing(&mut self, handle: u16) -> Result<(), SmpCancelError> {
+        self.abort_pairing(handle, crate::mgmt::STATUS_CANCELLED)
+    }
+
+    /// [`Self::smp_cancel_pairing`], completing a mgmt-started pairing
+    /// with `status`.
+    fn abort_pairing(&mut self, handle: u16, status: u8) -> Result<(), SmpCancelError> {
         let (peer, le) = {
             let conn = self
                 .connections
@@ -4952,8 +5172,26 @@ impl PumpCore {
         };
         self.queue_frame(handle, le, &BFrame::new(CID_SMP, failed.encode()));
         self.link_security_settled(handle);
-        crate::mgmt::pairing_complete(self.index, peer, crate::mgmt::STATUS_CANCELLED);
+        crate::mgmt::auth_failed(self.index, &peer);
+        crate::mgmt::pairing_complete(self.index, peer, status);
         Ok(())
+    }
+
+    /// Forget every key of an LE peer, its bond and its IRK, and end a
+    /// pairing with it that is under way (Linux
+    /// `smp_cancel_and_remove_pairing`). False when there was neither bond
+    /// nor pairing.
+    pub fn unpair(&mut self, peer_addr: &[u8; 7]) -> bool {
+        let bonded = self.forget_bond(peer_addr);
+        identity::remove(self.index as u16, peer_addr);
+        let handle = self
+            .smp_conn_for(peer_addr)
+            .map(|conn_idx| self.connections[conn_idx].handle);
+        let pairing = handle.is_some_and(|handle| {
+            self.abort_pairing(handle, crate::mgmt::STATUS_AUTH_FAILED)
+                .is_ok()
+        });
+        bonded || pairing
     }
 
     /// Forget a peer's bond. Returns true when one was removed.
@@ -5067,6 +5305,7 @@ impl PumpCore {
             return false;
         }
         self.connections[conn_idx].smp = None;
+        crate::mgmt::auth_failed(self.index, peer);
         if is_initiator {
             crate::mgmt::pairing_complete(self.index, *peer, crate::mgmt::STATUS_AUTH_FAILED);
         }
@@ -5111,6 +5350,17 @@ impl PumpCore {
         match BondStore::unseal(&key, &self.bond_seal_aad(), blob) {
             Some(store) => {
                 self.bonds = store;
+                for bond in self.bonds.iter() {
+                    let Some(key) = bond.peer_irk.filter(|_| is_identity(&bond.peer_addr)) else {
+                        continue;
+                    };
+                    let irk = Irk {
+                        identity: bond.peer_addr,
+                        key,
+                        rpa: [0; 6],
+                    };
+                    let _ = identity::add(self.index as u16, irk);
+                }
                 self.refresh_sealed_bonds();
                 true
             }
@@ -5142,19 +5392,63 @@ impl PumpCore {
         });
     }
 
-    /// Keep the bond a pairing just completed, and hand the peer's
-    /// identity and the key to userspace (NEW_IRK, NEW_LONG_TERM_KEY). An
-    /// identity that cannot be one is forgotten with its key.
-    fn store_paired_bond(&mut self, mut bond: Bond) {
-        if bond.identity_valid() {
-            crate::mgmt::new_irk(self.index, &bond);
-        } else {
-            bond.peer_irk = None;
-            bond.peer_identity_addr = None;
+    /// Replace all bonds with those userspace has kept (Linux
+    /// `load_long_term_keys`). The peers' IRKs are loaded by themselves.
+    pub fn load_bonds(&mut self, bonds: &[Bond]) {
+        self.bonds.clear();
+        for bond in bonds {
+            let _ = self.bonds.store(bond.clone());
         }
-        crate::mgmt::new_long_term_key(self.index, &bond);
-        self.bonds.store(bond);
         self.refresh_sealed_bonds();
+    }
+
+    /// Keep the bond a pairing on the link has completed, and hand the
+    /// peer's identity and the keys to userspace (NEW_IRK, NEW_CSRK,
+    /// NEW_LONG_TERM_KEY). A peer that has said who it is goes by its
+    /// identity address from here on (Linux `smp_notify_keys`); an identity
+    /// that cannot be one is forgotten with its key.
+    fn store_paired_bond(&mut self, conn_idx: usize, paired: Paired) {
+        let Paired { mut bond, own_csrk } = paired;
+        let on_air = self.connections[conn_idx].on_air;
+        let mut rpa = [0u8; 6];
+        if identity::is_rpa(&on_air) {
+            rpa.copy_from_slice(&on_air[1..]);
+        }
+        let named = bond.peer_identity_addr.filter(|_| bond.identity_valid());
+        let known = match (named, bond.peer_irk) {
+            (Some(identity), Some(key)) => {
+                identity::add(self.index as u16, Irk { identity, key, rpa })
+            }
+            _ => false,
+        };
+        match named {
+            Some(identity) if known => {
+                crate::mgmt::new_irk(self.index, &bond);
+                bond.peer_addr = identity;
+                self.identify_peer(conn_idx, identity);
+            }
+            _ => {
+                bond.peer_irk = None;
+                bond.peer_identity_addr = None;
+            }
+        }
+        if self.bonds.has_room_for(&bond.peer_addr) {
+            crate::mgmt::new_csrks(self.index, &bond, own_csrk);
+            crate::mgmt::new_long_term_key(self.index, &bond);
+            let _ = self.bonds.store(bond);
+            self.refresh_sealed_bonds();
+        }
+    }
+
+    /// Have the link, and what waits on it, go by its peer's identity.
+    fn identify_peer(&mut self, conn_idx: usize, identity: [u8; 7]) {
+        let conn = &mut self.connections[conn_idx];
+        let handle = conn.handle;
+        let before = core::mem::replace(&mut conn.peer_addr, identity);
+        for open in self.outbound.iter_mut().filter(|o| o.handle == handle) {
+            open.peer = identity;
+        }
+        crate::mgmt::pairing_peer_identified(self.index, before, identity);
     }
 }
 
@@ -5294,14 +5588,8 @@ impl PumpCore {
     /// (§7.7.65.1) and enhanced (§7.7.65.10) subevents: the enhanced
     /// form is what an LE Extended Create Connection (§7.8.66)
     /// completes with.
-    fn handle_le_connection_complete(
-        &mut self,
-        status: u8,
-        handle: u16,
-        role: u8,
-        peer_address_type: u8,
-        peer_address: &[u8; 6],
-    ) {
+    fn handle_le_connection_complete(&mut self, cc: &LeEnhancedConnectionComplete) {
+        let (status, handle, role) = (cc.status, cc.handle, cc.role);
         // Initiator-role completions drive the central state
         // machine; inbound (peripheral-role) connections leave it
         // alone, also while an own create is in flight: a link with
@@ -5332,10 +5620,24 @@ impl PumpCore {
             // BLOCK_DEVICE enforcement: a blocked peer's link is
             // dropped at completion, never recorded — inbound
             // (peripheral-role) and paged alike, as Linux refuses
-            // connections from the hdev blocked list.
-            let mut mgmt_peer = [0u8; 7];
-            mgmt_peer[0] = peer_address_type + 1;
-            mgmt_peer[1..7].copy_from_slice(peer_address);
+            // connections from the hdev blocked list. Whom userspace
+            // has blocked, and the bond of the peer, are found under
+            // its identity (Linux `le_conn_complete_evt`).
+            let named = le_address(cc.peer_address_type, &cc.peer_address);
+            let on_air = if cc.peer_address_type & 0x02 != 0 && cc.peer_rpa != [0; 6] {
+                le_address(1, &cc.peer_rpa)
+            } else {
+                named
+            };
+            let peer = identity::resolve(self.index as u16, &named);
+            let mut mgmt_peer = peer;
+            mgmt_peer[0] += 1;
+            // A peer that has connected to an advertisement ends it.
+            let advertised = if central_completed {
+                None
+            } else {
+                identity::set_advertised(self.index as u16, None)
+            };
             if crate::mgmt::is_blocked(self.index as u16, &mgmt_peer) {
                 let _ = self.send_command(
                     op::HCI_DISCONNECT,
@@ -5354,30 +5656,48 @@ impl PumpCore {
                 // a central link.
                 self.central.links.retain(|h| *h != handle);
             }
-            let mut peer = [0u8; 7];
-            peer[0] = peer_address_type;
-            peer[1..7].copy_from_slice(peer_address);
             // New-main (detach lane) behaviour: drop any stale
             // handle claims before recording the connection.
             self.release_handle_claims(handle);
             self.forget_link_packets(handle);
             self.connections.retain(|c| c.handle != handle);
-            self.connections.push(Connection::new(handle, true, peer));
+            let mut conn = Connection::new(handle, true, peer);
+            conn.on_air = on_air;
+            // This side's address: the one it called or advertised from,
+            // unless the controller made its own (Linux
+            // `le_conn_update_addr`).
+            let own = if central_completed {
+                self.initiating_as
+            } else {
+                advertised.unwrap_or_else(|| self.local_addr())
+            };
+            conn.own_on_air = if cc.local_rpa == [0; 6] {
+                own
+            } else {
+                le_address(1, &cc.local_rpa)
+            };
             // Central-role connections gain a GATT client record
             // (#1313); peripheral-role connections keep
             // server-only dispatch.
             if central_completed {
-                if let Some(conn) = self.connections.last_mut() {
-                    conn.client = Some(gatt_client::Client::new());
-                }
+                conn.client = Some(gatt_client::Client::new());
             }
+            self.connections.push(conn);
+            let advertised = self
+                .central
+                .peers
+                .iter()
+                .rfind(|p| central_completed && p.address_type == peer[0] && p.address == peer[1..])
+                .map(|p| p.ad_data.as_slice())
+                .unwrap_or_default();
+            crate::mgmt::device_connected(self.index, true, &peer, central_completed, advertised);
             self.sysfs_track_connect(handle, true, &peer);
             // An outbound open waiting on this link sends its
             // channel-open request now (#1532).
             self.advance_outbound_on_acl(handle, peer, true);
         } else if central_completed && !auto_completed {
             // The central initiation failed: no link, no channel open.
-            self.fail_outbound_acl_pending(true);
+            self.le_connect_failed(status);
         }
         if auto_completed {
             // A user scan or connect that waited behind the
@@ -5392,23 +5712,11 @@ impl PumpCore {
         match event.code {
             code if code == EventCode::LeMeta as u8 => {
                 if let Some(cc) = LeConnectionComplete::parse(event) {
-                    self.handle_le_connection_complete(
-                        cc.status,
-                        cc.handle,
-                        cc.role,
-                        cc.peer_address_type,
-                        &cc.peer_address,
-                    );
+                    self.handle_le_connection_complete(&cc.into());
                     return;
                 }
                 if let Some(cc) = LeEnhancedConnectionComplete::parse(event) {
-                    self.handle_le_connection_complete(
-                        cc.status,
-                        cc.handle,
-                        cc.role,
-                        cc.peer_address_type,
-                        &cc.peer_address,
-                    );
+                    self.handle_le_connection_complete(&cc);
                     return;
                 }
                 if let Some(csa) = LeChannelSelectionAlgorithm::parse(event) {
@@ -5460,6 +5768,7 @@ impl PumpCore {
                                             req.ediv,
                                             req.random_number,
                                         )
+                                        .filter(|b| self.may_use(b))
                                         .map(|b| b.ltk)
                                 }
                             }
@@ -5487,9 +5796,17 @@ impl PumpCore {
                 if self.central.phase == CentralPhase::Scanning {
                     if let Some(reports) = parse_le_advertising_reports(event) {
                         for r in reports {
+                            // Whoever is known here is reported under
+                            // its identity (Linux `process_adv_report`).
+                            let peer = identity::resolve(
+                                self.index as u16,
+                                &le_address(r.address_type, &r.address),
+                            );
+                            let mut address = [0u8; 6];
+                            address.copy_from_slice(&peer[1..]);
                             self.central.report_advertisement(
-                                r.address_type,
-                                r.address,
+                                peer[0],
+                                address,
                                 r.event_type,
                                 &r.data,
                                 r.rssi,
@@ -5500,8 +5817,8 @@ impl PumpCore {
                             // layer drops it otherwise.
                             crate::mgmt::publish_device_found(
                                 self.index,
-                                r.address_type,
-                                r.address,
+                                peer[0],
+                                address,
                                 r.rssi,
                                 r.event_type,
                                 &r.data,
@@ -5679,10 +5996,9 @@ impl PumpCore {
                     if classic_completed {
                         self.classic.note_connection_complete(cc.status, cc.handle);
                     }
+                    // BR/EDR addresses are public.
+                    let peer = le_address(0, &cc.bd_addr);
                     if cc.status == 0 {
-                        let mut peer = [0u8; 7];
-                        peer[0] = 0; // BR/EDR addresses are public.
-                        peer[1..7].copy_from_slice(&cc.bd_addr);
                         // BLOCK_DEVICE enforcement (see the LE
                         // completion path): drop, never record.
                         if crate::mgmt::is_blocked(self.index as u16, &peer) {
@@ -5709,6 +6025,14 @@ impl PumpCore {
                         self.connections.retain(|c| c.handle != cc.handle);
                         self.connections
                             .push(Connection::new(cc.handle, false, peer));
+                        let known = self.classic_eir(&cc.bd_addr);
+                        crate::mgmt::device_connected(
+                            self.index,
+                            false,
+                            &peer,
+                            classic_completed,
+                            &known,
+                        );
                         self.sysfs_track_connect(cc.handle, false, &peer);
                         self.read_peer_features(cc.handle);
                         // An outbound open waiting on this link
@@ -5717,9 +6041,12 @@ impl PumpCore {
                         // SCO setup waiting on this page: the ACL is
                         // up — issue Setup Synchronous Connection now.
                         self.maybe_issue_pending_sco_setup(&cc.bd_addr, cc.handle);
-                    } else if classic_completed {
-                        // The page failed: no link, no channel open.
-                        self.fail_outbound_acl_pending(false);
+                    } else {
+                        crate::mgmt::connect_failed(self.index, false, &peer, cc.status);
+                        if classic_completed {
+                            // The page failed: no link, no channel open.
+                            self.fail_outbound_acl_pending(false);
+                        }
                     }
                     self.classic_pairing_connection_complete(
                         cc.status,
@@ -5765,6 +6092,15 @@ impl PumpCore {
                         .iter()
                         .position(|h| *h == dc.handle)
                         .and_then(|i| self.disconnecting.remove(i));
+                    if let Some(conn) = self.connection(dc.handle) {
+                        crate::mgmt::device_disconnected(
+                            self.index,
+                            conn.le,
+                            &conn.peer_addr,
+                            dc.reason,
+                            conn.auth_failure,
+                        );
+                    }
                     self.forget_link_packets(dc.handle);
                     self.connections.retain(|c| c.handle != dc.handle);
                     // A socket that waits on one of the link's channels
@@ -5850,6 +6186,9 @@ impl PumpCore {
                         if cc.opcode == op::HCI_RESET && status == 0 {
                             self.on_controller_reset();
                         }
+                        if cc.opcode == op::HCI_LE_SET_RANDOM_ADDRESS && status != 0 {
+                            identity::set_programmed(self.index as u16, None);
+                        }
                         self.on_key_size_read(cc.opcode, status, cc.return_params);
                         self.on_features_refused(cc.opcode, status);
                         self.on_ext_adv_command_done(
@@ -5916,6 +6255,16 @@ impl PumpCore {
     /// out its keys, or ends.
     fn on_encryption_change(&mut self, handle: u16, status: u8, enabled: u8) {
         let ok = status == 0;
+        // A private address is not used past a link that did not get
+        // encrypted under it (Linux `hci_encrypt_change_evt`).
+        if !ok && self.connection(handle).is_some_and(|c| c.le) {
+            identity::expire_own_rpa(self.index as u16);
+        }
+        if status == STATUS_KEY_MISSING {
+            if let Some(conn) = self.connection_mut(handle) {
+                conn.auth_failure = true;
+            }
+        }
         // A BR/EDR pairing waiting on encryption ends here (LE pairings
         // are SMP's, below).
         if self.connection(handle).is_some_and(|c| !c.le) {
@@ -5991,8 +6340,9 @@ impl PumpCore {
                 }
             }
         };
-        if let Some(bond) = bond {
-            self.store_paired_bond(bond);
+        let conn_idx = self.connections.iter().position(|c| c.handle == handle);
+        if let (Some(bond), Some(conn_idx)) = (bond, conn_idx) {
+            self.store_paired_bond(conn_idx, bond);
         }
         // Terminal initiator outcome: complete a mgmt-initiated pairing
         // (issue #815). mgmt ignores it when no PAIR_DEVICE started this
@@ -6305,13 +6655,43 @@ impl PumpCore {
         }
         // Feed the session; the outcome ends the session borrow
         // before any queue/store call.
+        let refused = self.refuse_identity(conn_idx, pdu);
         let conn = &mut self.connections[conn_idx];
         let peer = conn.peer_addr;
         let Some(session) = conn.smp.as_mut() else {
             return;
         };
-        let outcome = session.feed(pdu, peer);
+        let outcome = match refused {
+            Some(err) => SmpFeedOutcome::failed(&err, matches!(session, SmpSession::Initiator(_))),
+            None => session.feed(pdu, peer),
+        };
         self.apply_smp_outcome(conn_idx, outcome);
+    }
+
+    /// Why the identity that a pairing hands out is not taken: its IRK is
+    /// blocked (Linux `smp_cmd_ident_info`), or this controller holds keys of
+    /// the peer it names. The sender, under a private address nobody here
+    /// knows, is not shown to be that peer, whose keys stay as they are until
+    /// userspace removes them. Asked for the PDU that names the identity and
+    /// for those after it: the keys may have come from another link's pairing
+    /// in between.
+    fn refuse_identity(&self, conn_idx: usize, pdu: &smp::Pdu) -> Option<PairingError> {
+        let index = self.index as u16;
+        let conn = &self.connections[conn_idx];
+        let session = conn.smp.as_ref().filter(|s| s.keys_the_link())?;
+        if pdu.code == smp::SMP_IDENTITY_INFORMATION {
+            let key = pdu.payload.first_chunk::<16>()?;
+            return identity::is_blocked(index, KeyKind::Identity, key)
+                .then_some(PairingError::BlockedKey);
+        }
+        let named = match pdu.code {
+            smp::SMP_IDENTITY_ADDRESS_INFORMATION => pdu.payload.first_chunk::<7>().copied(),
+            _ => session.peer_identity(),
+        }
+        .filter(|_| !is_identity(&conn.peer_addr))?;
+        let held = self.bonds.lookup(&named, KeyRole::Both).is_some()
+            || identity::by_address(index, &named).is_some();
+        held.then_some(PairingError::KnownIdentity)
     }
 
     /// A PDU on a link with no pairing session. True when it opened a
@@ -6325,14 +6705,14 @@ impl PumpCore {
             smp::SMP_PAIRING_REQUEST if central => Some(smp::SMP_FAILED_COMMAND_NOT_SUPPORTED),
             smp::SMP_SECURITY_REQUEST if !central => Some(smp::SMP_FAILED_COMMAND_NOT_SUPPORTED),
             smp::SMP_PAIRING_REQUEST => {
-                self.refuse_unbondable(pdu.payload.get(2).copied().unwrap_or(0))
+                self.refuse_unbondable(conn_idx, pdu.payload.get(2).copied().unwrap_or(0))
             }
             smp::SMP_SECURITY_REQUEST => {
                 let auth_req = pdu.payload.first().copied().unwrap_or(0);
                 if self.reuse_bond(conn_idx, auth_req) {
                     return false;
                 }
-                self.refuse_unbondable(auth_req)
+                self.refuse_unbondable(conn_idx, auth_req)
             }
             smp::SMP_PAIRING_FAILED => {
                 self.central_refused(conn_idx);
@@ -6345,6 +6725,7 @@ impl PumpCore {
         };
         if let Some(reason) = refuse {
             self.queue_pairing_failed(conn_idx, reason);
+            crate::mgmt::auth_failed(self.index, &self.connections[conn_idx].peer_addr);
             self.central_refused(conn_idx);
             return false;
         }
@@ -6353,7 +6734,8 @@ impl PumpCore {
         // OOB data held for this peer (#818). The peer asked for this
         // pairing, so a Just Works one needs the user's yes.
         let peer = self.connections[conn_idx].peer_addr;
-        let local = self.local_addr();
+        let on_air = self.connections[conn_idx].on_air;
+        let local = self.connections[conn_idx].own_on_air;
         let io = self.smp_io_capability();
         let oob = crate::mgmt::remote_oob(self.index as u16, &peer);
         if pdu.code == smp::SMP_SECURITY_REQUEST {
@@ -6361,7 +6743,8 @@ impl PumpCore {
             // initiate security. The Security Request itself is
             // consumed by starting the initiator — it is not fed into
             // the new machine.
-            let mut initiator = Initiator::with_io_capability(NarfSmpCrypto, local, peer, io);
+            let mut initiator = Initiator::with_io_capability(NarfSmpCrypto, local, on_air, io);
+            initiator.offer(self.key_offer());
             initiator.confirm_just_works = true;
             if let Some(oob) = oob {
                 initiator.set_peer_oob(oob);
@@ -6371,7 +6754,8 @@ impl PumpCore {
             self.queue_frame(handle, true, &BFrame::new(CID_SMP, req.encode()));
             return false;
         }
-        let mut responder = Responder::with_io_capability(NarfSmpCrypto, peer, local, io);
+        let mut responder = Responder::with_io_capability(NarfSmpCrypto, on_air, local, io);
+        responder.offer(self.key_offer());
         responder.confirm_just_works = true;
         responder.mitm_required = self
             .central_answered(conn_idx)
@@ -6389,12 +6773,15 @@ impl PumpCore {
             .unwrap_or(smp::IoCapability::NoInputNoOutput)
     }
 
-    /// The reason to refuse a pairing that wants to bond (Bonding_Flags
-    /// 01) while the controller is not bondable.
-    fn refuse_unbondable(&self, auth_req: u8) -> Option<u8> {
+    /// The reason to refuse a pairing that wants to bond while the
+    /// controller is not bondable, or has no room for another bond.
+    fn refuse_unbondable(&self, conn_idx: usize, auth_req: u8) -> Option<u8> {
         let bonding = auth_req & 0x03 == smp::AUTH_BONDING;
-        (bonding && !crate::mgmt::bondable(self.index as u16))
-            .then_some(smp::SMP_FAILED_PAIRING_NOT_SUPPORTED)
+        let can = crate::mgmt::bondable(self.index as u16)
+            && self
+                .bonds
+                .has_room_for(&self.connections[conn_idx].peer_addr);
+        (bonding && !can).then_some(smp::SMP_FAILED_PAIRING_NOT_SUPPORTED)
     }
 
     /// Answer a Security Request from a bond already held (Linux
@@ -6404,10 +6791,8 @@ impl PumpCore {
         // Without IO this side can give no more than Just Works does.
         let mitm = auth_req & smp::AUTH_MITM != 0
             && self.smp_io_capability() != smp::IoCapability::NoInputNoOutput;
-        let conn = &self.connections[conn_idx];
         let sufficient = self
-            .bonds
-            .lookup(&conn.peer_addr)
+            .bond_of(conn_idx)
             .is_some_and(|b| b.authenticated || !mitm);
         if !sufficient {
             return false;
@@ -6433,11 +6818,8 @@ impl PumpCore {
         if outcome.clear {
             self.connections[conn_idx].smp = None;
         }
-        if let Some(ltk) = outcome.done_ltk {
-            self.connections[conn_idx].ltk = Some(ltk);
-        }
         if let Some(bond) = outcome.bond {
-            self.store_paired_bond(bond);
+            self.store_paired_bond(conn_idx, bond);
         }
         // User attention raised while feeding this PDU: publish
         // the matching mgmt event so userspace can answer it
@@ -6460,6 +6842,9 @@ impl PumpCore {
                     crate::mgmt::passkey_notify(self.index, peer, passkey)
                 }
             }
+        }
+        if outcome.failed {
+            crate::mgmt::auth_failed(self.index, &self.connections[conn_idx].peer_addr);
         }
         // Terminal initiator outcome: complete a mgmt-initiated
         // pairing (issue #815). mgmt ignores it when no
@@ -6881,7 +7266,7 @@ struct PumpSlot {
 #[must_use = "the scope ends when the guard is dropped"]
 pub(crate) struct CoreScope {
     /// Before the domain scope, so that it closes first.
-    _shared: narf_lib::sync::SharedAllocScope,
+    _shared: narf_lib::shared_alloc::SharedAllocScope,
     _domain: narf_scheduler::domain_scope::NestedDomainScope,
 }
 
@@ -6890,7 +7275,7 @@ pub(crate) fn core_scope() -> CoreScope {
     let domain =
         narf_scheduler::domain_scope::NestedDomainScope::enter(narf_lib::id::DomainId::DRIVER_3);
     CoreScope {
-        _shared: narf_lib::sync::SharedAllocScope::enter(),
+        _shared: narf_lib::shared_alloc::SharedAllocScope::enter(),
         _domain: domain,
     }
 }
@@ -7019,7 +7404,7 @@ fn start_task_if_enabled(index: usize) {
     // `bnep::service`; `publish_bt_channel_event` is an
     // atomic/by-value crossing.
     narf_scheduler::spawn_stackful_in_domain(
-        narf_lib::sync::shared_alloc_polls(pump_task(index)),
+        narf_lib::shared_alloc::SharedAllocFuture::new(pump_task(index)),
         narf_lib::id::DomainId::DRIVER_3,
     );
 }
@@ -8223,11 +8608,23 @@ pub fn forget_bond(index: usize, peer_addr: &[u8; 7]) -> Option<bool> {
     with_core(index, |core| core.forget_bond(peer_addr))
 }
 
+/// Forget controller `index`'s keys of an LE peer (mgmt
+/// UNPAIR_DEVICE). See [`PumpCore::unpair`].
+pub fn unpair(index: usize, peer_addr: &[u8; 7]) -> Option<bool> {
+    with_core(index, |core| core.unpair(peer_addr))
+}
+
 /// Store a bond for controller `index`, replacing any bond for
-/// the same peer (mgmt LOAD_LONG_TERM_KEYS, issue #815). Returns
-/// `None` when the controller has no pump.
-pub fn store_bond(index: usize, bond: Bond) -> Option<()> {
+/// the same peer. Returns `None` when the controller has no pump,
+/// `Some(false)` when it has no room for another peer.
+pub fn store_bond(index: usize, bond: Bond) -> Option<bool> {
     with_core(index, |core| core.bonds.store(bond))
+}
+
+/// Replace controller `index`'s bonds (mgmt LOAD_LONG_TERM_KEYS,
+/// issue #815). Returns `None` when the controller has no pump.
+pub fn load_bonds(index: usize, bonds: &[Bond]) -> Option<()> {
+    with_core(index, |core| core.load_bonds(bonds))
 }
 
 /// Record the peer IRK for controller `index`'s existing bond
@@ -8279,7 +8676,9 @@ pub fn connections(index: usize) -> Option<Vec<PumpConnectionInfo>> {
 /// Whether controller `index` holds a bond for `peer_addr`, if it
 /// has a pump.
 pub fn has_bond(index: usize, peer_addr: &[u8; 7]) -> Option<bool> {
-    with_core(index, |core| core.bonds.lookup(peer_addr).is_some())
+    with_core(index, |core| {
+        core.bonds.lookup(peer_addr, KeyRole::Both).is_some()
+    })
 }
 
 /// Whether controller `index`'s bond for `peer_addr` is
@@ -8287,7 +8686,9 @@ pub fn has_bond(index: usize, peer_addr: &[u8; 7]) -> Option<bool> {
 /// rather than Just Works), if it has a pump and holds the bond.
 pub fn bond_authenticated(index: usize, peer_addr: &[u8; 7]) -> Option<bool> {
     with_core(index, |core| {
-        core.bonds.lookup(peer_addr).map(|b| b.authenticated)
+        core.bonds
+            .lookup(peer_addr, KeyRole::Both)
+            .map(|b| b.authenticated)
     })
     .flatten()
 }
@@ -8985,6 +9386,11 @@ mod tests {
         crate::mgmt::__test_reset();
     }
 
+    /// Have pairings hand out this side's identity and ask for the peer's.
+    fn exchange_identities() {
+        crate::mgmt::__test_set_privacy(0, Some([0x5E; 16]));
+    }
+
     /// Set whether controller 0 bonds (mgmt SET_BONDABLE), which it
     /// does not do until userspace asks for it.
     fn set_bondable(on: bool) {
@@ -9663,7 +10069,10 @@ mod tests {
     // only — everything a real peer performs: P-256 field/curve
     // arithmetic (FIPS 186-4 / SEC 2), AES-128 (FIPS 197), AES-CMAC
     // (RFC 4493), and the SMP f4 / f5 / f6 / g2 derivations (Core
-    // 5.3 Vol 3 Part H §2.2), all in SMP wire (little-endian) order.
+    // 5.3 Vol 3 Part H §2.2). `spec_*` are the formulas in the octet
+    // order of the specification, most significant first, pinned
+    // against its sample data; `peer_*` give a peer's values as they
+    // cross the air, in SMP wire (little-endian) order.
     //
     // INDEPENDENCE: the model shares no code with narf-crypto, with
     // the `NarfSmpCrypto` adapter, or with the SMP state machine —
@@ -9678,8 +10087,8 @@ mod tests {
     // production failure.
     //
     // NOTE: the Just-Works flow runs the full §2.3.5.6 sequence —
-    // Pairing Confirm values (f4, §2.2.6) are committed in stage 1
-    // and verified when the nonces are revealed, and the DHKey
+    // the responder commits with its Pairing Confirm (f4, §2.2.6) in
+    // stage 1, before the nonces are revealed, and the DHKey
     // Check values (f6, §2.2.8) are computed from the f5 MacKey
     // and verified in stage 2 before the exchange completes. A
     // mismatch aborts with BadConfirm / BadDhKeyCheck (Pairing
@@ -10151,7 +10560,7 @@ mod tests {
     /// nonce `x` over `u ‖ v ‖ z`, computed with the fixture
     /// CMAC. The caller supplies u/v in the table 2.1 orientation
     /// for the side being modelled (each side's own key first).
-    fn peer_f4(sbox: &[u8; 256], u: &[u8; 32], v: &[u8; 32], x: &[u8; 16], z: u8) -> [u8; 16] {
+    fn spec_f4(sbox: &[u8; 256], u: &[u8; 32], v: &[u8; 32], x: &[u8; 16], z: u8) -> [u8; 16] {
         let mut msg = [0u8; 65];
         msg[0..32].copy_from_slice(u);
         msg[32..64].copy_from_slice(v);
@@ -10159,13 +10568,32 @@ mod tests {
         peer_cmac(sbox, x, &msg)
     }
 
+    /// Between SMP wire order and the specification's.
+    fn turned<const N: usize>(v: &[u8; N]) -> [u8; N] {
+        let mut out = [0u8; N];
+        for (o, b) in out.iter_mut().zip(v.iter().rev()) {
+            *o = *b;
+        }
+        out
+    }
+
+    /// An address of the fixtures (type, then BD_ADDR in wire order)
+    /// as f5 and f6 take it.
+    fn turned_addr(a: &[u8; 7]) -> [u8; 7] {
+        [a[0], a[6], a[5], a[4], a[3], a[2], a[1]]
+    }
+
+    /// [`spec_f4`] on wire-order values.
+    fn peer_f4(sbox: &[u8; 256], u: &[u8; 32], v: &[u8; 32], x: &[u8; 16], z: u8) -> [u8; 16] {
+        turned(&spec_f4(sbox, &turned(u), &turned(v), &turned(x), z))
+    }
+
     /// f5 (Core 5.3 Vol 3 Part H §2.2.7) at one counter value:
-    /// counter 0 yields the MacKey, counter 1 the LTK. Keyed on
-    /// the DHKey in SMP wire order, exactly as the machine
-    /// derives it — but computed with the fixture CMAC.
-    fn peer_f5_half(
+    /// counter 0 yields the MacKey, counter 1 the LTK, computed with
+    /// the fixture CMAC.
+    fn spec_f5_half(
         sbox: &[u8; 256],
-        dhkey_wire: &[u8; 32],
+        dhkey: &[u8; 32],
         counter: u8,
         na: &[u8; 16],
         nb: &[u8; 16],
@@ -10176,7 +10604,7 @@ mod tests {
             0x6C, 0x88, 0x83, 0x91, 0xAA, 0xF5, 0xA5, 0x38, 0x60, 0x37, 0x0B, 0xDB, 0x5A, 0x60,
             0x83, 0xBE,
         ];
-        let t = peer_cmac(sbox, &SALT, dhkey_wire);
+        let t = peer_cmac(sbox, &SALT, dhkey);
         let mut buf = [0u8; 53];
         buf[0] = counter;
         buf[1..5].copy_from_slice(b"btle");
@@ -10187,6 +10615,27 @@ mod tests {
         buf[51] = 0x01;
         buf[52] = 0x00;
         peer_cmac(sbox, &t, &buf)
+    }
+
+    /// [`spec_f5_half`] on wire-order values.
+    fn peer_f5_half(
+        sbox: &[u8; 256],
+        dhkey_wire: &[u8; 32],
+        counter: u8,
+        na: &[u8; 16],
+        nb: &[u8; 16],
+        a1: &[u8; 7],
+        a2: &[u8; 7],
+    ) -> [u8; 16] {
+        turned(&spec_f5_half(
+            sbox,
+            &turned(dhkey_wire),
+            counter,
+            &turned(na),
+            &turned(nb),
+            &turned_addr(a1),
+            &turned_addr(a2),
+        ))
     }
 
     /// f5 MacKey half (counter 0).
@@ -10244,7 +10693,7 @@ mod tests {
     /// formula order; the caller supplies the table 2.2
     /// orientation for the side being modelled — the responder's
     /// check swaps both the nonce order and the address order.
-    fn peer_f6(sbox: &[u8; 256], mac_key: &[u8; 16], inputs: &F6Inputs<'_>) -> [u8; 16] {
+    fn spec_f6(sbox: &[u8; 256], mac_key: &[u8; 16], inputs: &F6Inputs<'_>) -> [u8; 16] {
         let mut msg = [0u8; 65];
         msg[0..16].copy_from_slice(inputs.n1);
         msg[16..32].copy_from_slice(inputs.n2);
@@ -10255,9 +10704,34 @@ mod tests {
         peer_cmac(sbox, mac_key, &msg)
     }
 
-    /// g2 (Core 5.3 Vol 3 Part H §2.2.9), mirroring the formula the
-    /// state machine's `numeric_comparison_value` documents, with
-    /// the fixture CMAC.
+    /// [`spec_f6`] on wire-order values. `iocap` alone is most
+    /// significant octet first here too: AuthReq, OOB, IO capability.
+    fn peer_f6(sbox: &[u8; 256], mac_key: &[u8; 16], inputs: &F6Inputs<'_>) -> [u8; 16] {
+        turned(&spec_f6(
+            sbox,
+            &turned(mac_key),
+            &F6Inputs {
+                n1: &turned(inputs.n1),
+                n2: &turned(inputs.n2),
+                r: &turned(inputs.r),
+                iocap: inputs.iocap,
+                a1: &turned_addr(inputs.a1),
+                a2: &turned_addr(inputs.a2),
+            },
+        ))
+    }
+
+    /// g2 (Core 5.3 Vol 3 Part H §2.2.9), with the fixture CMAC.
+    fn spec_g2(sbox: &[u8; 256], u: &[u8; 32], v: &[u8; 32], x: &[u8; 16], y: &[u8; 16]) -> u32 {
+        let mut data = [0u8; 80];
+        data[0..32].copy_from_slice(u);
+        data[32..64].copy_from_slice(v);
+        data[64..80].copy_from_slice(y);
+        let mac = peer_cmac(sbox, x, &data);
+        u32::from_be_bytes([mac[12], mac[13], mac[14], mac[15]])
+    }
+
+    /// The six digits of [`spec_g2`] on wire-order values.
     fn peer_g2(
         sbox: &[u8; 256],
         initiator_pk_x_wire: &[u8; 32],
@@ -10265,12 +10739,13 @@ mod tests {
         na: &[u8; 16],
         nb: &[u8; 16],
     ) -> u32 {
-        let mut data = [0u8; 80];
-        data[0..32].copy_from_slice(initiator_pk_x_wire);
-        data[32..64].copy_from_slice(responder_pk_x_wire);
-        data[64..80].copy_from_slice(nb);
-        let mac = peer_cmac(sbox, na, &data);
-        u32::from_be_bytes([mac[12], mac[13], mac[14], mac[15]]) % 1_000_000
+        spec_g2(
+            sbox,
+            &turned(initiator_pk_x_wire),
+            &turned(responder_pk_x_wire),
+            &turned(na),
+            &turned(nb),
+        ) % 1_000_000
     }
 
     /// Anchor the model against published constants. A failure
@@ -10369,8 +10844,9 @@ mod tests {
 
     /// Drive the production responder through the feature
     /// exchange and the public-key exchange, asserting the ECDH
-    /// DHKey against the peer model. Returns the responder in
-    /// SentPublicKey plus the two wire public-key X coordinates.
+    /// DHKey and the responder's commitment Cb against the peer
+    /// model. Returns the responder in WaitRandom plus the two wire
+    /// public-key X coordinates.
     /// Negative fixtures take the exchange off-script from here.
     fn drive_to_public_key(
         initiator_io: u8,
@@ -10392,7 +10868,7 @@ mod tests {
             .map_err(|_| "responder rejected the pairing request")?;
         if out.len() != 1
             || out[0].code != smp::SMP_PAIRING_RESPONSE
-            || out[0].payload != [0x01, 0x00, 0x0D, 16, 0x06, 0x06]
+            || out[0].payload != [0x01, 0x00, 0x0D, 16, 0x00, 0x00]
         {
             return Err("pairing response payload is not the responder feature set");
         }
@@ -10410,11 +10886,13 @@ mod tests {
                 payload: pk_payload,
             })
             .map_err(|_| "responder rejected the peer public key")?;
-        if out.len() != 1
+        // The confirm value Cb follows the key (§2.3.5.6.2).
+        if out.len() != 2
             || out[0].code != smp::SMP_PAIRING_PUBLIC_KEY
             || out[0].payload.len() != 64
+            || out[1].code != smp::SMP_PAIRING_CONFIRM
         {
-            return Err("responder public key PDU shape wrong");
+            return Err("responder public key and confirm PDU shape wrong");
         }
         let our_pk = &out[0];
         let mut resp_pk_x = [0u8; 32];
@@ -10434,8 +10912,17 @@ mod tests {
         if r.dh_key != peer_dh {
             return Err("DHKey mismatch: production ECDH disagrees with the independent peer");
         }
-        if r.state != smp::ResponderState::SentPublicKey {
-            return Err("responder did not advance to SentPublicKey");
+        if r.state != smp::ResponderState::WaitRandom {
+            return Err("responder did not advance to WaitRandom");
+        }
+        // Cb is pinned byte-for-byte against the model — note the
+        // table 2.1 orientation: the responder's key first.
+        let want_cb = peer_f4(&build_sbox(), &resp_pk_x, &peer_pk_x_wire, &r.nb, 0);
+        if out[1].payload != want_cb {
+            return Err("Cb mismatch: production f4 disagrees with the independent peer");
+        }
+        if r.nb == [0u8; 16] {
+            return Err("responder nonce is zero (entropy seam not live)");
         }
         Ok((r, peer_pk_x_wire, resp_pk_x))
     }
@@ -10443,9 +10930,8 @@ mod tests {
     /// Drive one full exchange against `Responder<NarfSmpCrypto>`
     /// (the production construction `route_smp` uses) with the
     /// deterministic entropy stream installed: feature exchange,
-    /// public keys, the f4 confirm commitment (Cb pinned
-    /// byte-for-byte), and the nonce reveal that verifies Ca and
-    /// derives MacKey + LTK. Returns the responder in
+    /// public keys with the f4 confirm commitment, and the nonce
+    /// exchange that derives MacKey + LTK. Returns the responder in
     /// WaitDhKeyCheck plus the wire values each fixture asserts
     /// its own phase against.
     fn run_production_exchange(
@@ -10456,51 +10942,22 @@ mod tests {
     ) -> Result<ExchangeOutcome, &'static str> {
         let (mut r, peer_pk_x_wire, resp_pk_x) =
             drive_to_public_key(initiator_io, initiator_auth, peer_priv)?;
-        // Authentication stage 1 (§2.3.5.6.2): the peer commits
-        // Ca = f4(PKax, PKbx, Na, 0) (§2.2.6 table 2.1 — the
-        // committing side's own key first). The responder answers
-        // with its own commitment Cb plus Nb. Cb is pinned
-        // byte-for-byte against the model — note the table 2.1
-        // orientation: Cb takes the responder's key first.
-        let ca = peer_f4(sbox, &peer_pk_x_wire, &resp_pk_x, &SMP_NA, 0);
-        let out = r
-            .feed(&smp::Pdu {
-                code: smp::SMP_PAIRING_CONFIRM,
-                payload: ca.to_vec(),
-            })
-            .map_err(|_| "responder rejected the pairing confirm")?;
-        if out.len() != 2
-            || out[0].code != smp::SMP_PAIRING_CONFIRM
-            || out[1].code != smp::SMP_PAIRING_RANDOM
-            || out[1].payload.len() != 16
-        {
-            return Err("responder did not answer Confirm with [Confirm, Random]");
-        }
-        let mut nb = [0u8; 16];
-        nb.copy_from_slice(&out[1].payload);
-        if nb != r.nb {
-            return Err("pairing random PDU does not carry the responder nonce");
-        }
-        if nb == [0u8; 16] {
-            return Err("responder nonce is zero (entropy seam not live)");
-        }
-        let want_cb = peer_f4(sbox, &resp_pk_x, &peer_pk_x_wire, &nb, 0);
-        if out[0].payload != want_cb {
-            return Err("Cb mismatch: production f4 disagrees with the independent peer");
-        }
-        if r.state != smp::ResponderState::SentRandom {
-            return Err("responder did not advance to SentRandom");
-        }
-        // Pairing Random: Na is revealed; the responder verifies
-        // Ca against it and derives MacKey + LTK via f5.
+        // Pairing Random (§2.3.5.6.2): the peer reveals Na, having
+        // Cb; the responder answers with Nb and derives MacKey + LTK
+        // via f5.
         let out = r
             .feed(&smp::Pdu {
                 code: smp::SMP_PAIRING_RANDOM,
                 payload: SMP_NA.to_vec(),
             })
             .map_err(|_| "responder rejected the pairing random")?;
-        if !out.is_empty() {
-            return Err("responder emitted a PDU on the Na step");
+        if out.len() != 1 || out[0].code != smp::SMP_PAIRING_RANDOM || out[0].payload.len() != 16 {
+            return Err("responder did not answer Na with Nb");
+        }
+        let mut nb = [0u8; 16];
+        nb.copy_from_slice(&out[0].payload);
+        if nb != r.nb {
+            return Err("pairing random PDU does not carry the responder nonce");
         }
         let peer_dh = r.dh_key;
         let mac_key = peer_f5_mac_key(sbox, &peer_dh, &SMP_NA, &nb, &SMP_IAT, &SMP_RAT);
@@ -10615,8 +11072,8 @@ mod tests {
             if check[0].payload != want_eb {
                 return Err("Eb mismatch: production f6 disagrees with the independent peer");
             }
-            if r.state != smp::ResponderState::Done {
-                return Err("responder did not reach Done");
+            if r.state != smp::ResponderState::AuthComplete {
+                return Err("responder does not wait for encryption");
             }
             Ok(())
         });
@@ -10663,11 +11120,17 @@ mod tests {
             0xF2, 0xC9, 0x16, 0xF1, 0x07, 0xA9, 0xBD, 0x1C, 0xF1, 0xED, 0xA1, 0xBE, 0xA9, 0x74,
             0x87, 0x2D,
         ];
-        if peer_f4(&sbox, &u, &v, &n1, 0) != want_f4 {
+        if spec_f4(&sbox, &u, &v, &n1, 0) != want_f4 {
             return TestResult::Fail("peer model f4 disagrees with Appendix D.2");
         }
-        if smp::confirm_value(&NarfSmpCrypto, &u, &v, &n1, 0) != want_f4 {
+        if smp::f4(&NarfSmpCrypto, &u, &v, &n1, 0) != want_f4 {
             return TestResult::Fail("production f4 disagrees with Appendix D.2");
+        }
+        // What crosses the air is the same value, last octet first.
+        if smp::confirm_value(&NarfSmpCrypto, &turned(&u), &turned(&v), &turned(&n1), 0)
+            != turned(&want_f4)
+        {
+            return TestResult::Fail("the confirm value is not f4 in wire order");
         }
         // D.3 — f5(W = DHKey, N1, N2, A1, A2) → MacKey ‖ LTK.
         let w: [u8; 32] = [
@@ -10689,14 +11152,48 @@ mod tests {
             0x69, 0x86, 0x79, 0x11, 0x69, 0xD7, 0xCD, 0x23, 0x98, 0x05, 0x22, 0xB5, 0x94, 0x75,
             0x0A, 0x38,
         ];
-        let (mac_key, ltk) = smp::derive_mac_key_and_ltk(&NarfSmpCrypto, &w, &n1, &n2, &a1, &a2);
+        let (mac_key, ltk) = smp::f5(&NarfSmpCrypto, &w, &n1, &n2, &a1, &a2);
         if mac_key != want_mac_key || ltk != want_ltk {
             return TestResult::Fail("production f5 disagrees with Appendix D.3");
         }
-        if peer_f5_mac_key(&sbox, &w, &n1, &n2, &a1, &a2) != want_mac_key
-            || peer_f5_ltk(&sbox, &w, &n1, &n2, &a1, &a2) != want_ltk
+        let wire = smp::derive_mac_key_and_ltk(
+            &NarfSmpCrypto,
+            &turned(&w),
+            &turned(&n1),
+            &turned(&n2),
+            &turned_addr(&a1),
+            &turned_addr(&a2),
+        );
+        if wire != (turned(&want_mac_key), turned(&want_ltk)) {
+            return TestResult::Fail("the MacKey and LTK are not f5 in wire order");
+        }
+        if spec_f5_half(&sbox, &w, 0, &n1, &n2, &a1, &a2) != want_mac_key
+            || spec_f5_half(&sbox, &w, 1, &n1, &n2, &a1, &a2) != want_ltk
         {
             return TestResult::Fail("peer model f5 disagrees with Appendix D.3");
+        }
+        // The key pairs of the DHKey above (the P-256 sample data of Vol 2
+        // Part G §7.1.2.1). A coordinate crosses the air, and the DHKey is
+        // held, last octet first.
+        let private_a: [u8; 32] = [
+            0x3F, 0x49, 0xF6, 0xD4, 0xA3, 0xC5, 0x5F, 0x38, 0x74, 0xC9, 0xB3, 0xE3, 0xD2, 0x10,
+            0x3F, 0x50, 0x4A, 0xFF, 0x60, 0x7B, 0xEB, 0x40, 0xB7, 0x99, 0x58, 0x99, 0xB8, 0xA6,
+            0xCD, 0x3C, 0x1A, 0xBD,
+        ];
+        let public_b_x: [u8; 32] = [
+            0x1E, 0xA1, 0xF0, 0xF0, 0x1F, 0xAF, 0x1D, 0x96, 0x09, 0x59, 0x22, 0x84, 0xF1, 0x9E,
+            0x4C, 0x00, 0x47, 0xB5, 0x8A, 0xFD, 0x86, 0x15, 0xA6, 0x9F, 0x55, 0x90, 0x77, 0xB2,
+            0x2F, 0xAA, 0xA1, 0x90,
+        ];
+        let public_b_y: [u8; 32] = [
+            0x4C, 0x55, 0xF3, 0x3E, 0x42, 0x9D, 0xAD, 0x37, 0x73, 0x56, 0x70, 0x3A, 0x9A, 0xB8,
+            0x51, 0x60, 0x47, 0x2D, 0x11, 0x30, 0xE2, 0x8E, 0x36, 0x76, 0x5F, 0x89, 0xAF, 0xF9,
+            0x15, 0xB1, 0x21, 0x4A,
+        ];
+        if NarfSmpCrypto.p256_dh(&private_a, &turned(&public_b_x), &turned(&public_b_y))
+            != Some(turned(&w))
+        {
+            return TestResult::Fail("production ECDH disagrees with the P-256 sample data");
         }
         // D.4 — f6(MacKey, N1, N2, R, IOcap, A1, A2).
         let r: [u8; 16] = [
@@ -10708,7 +11205,7 @@ mod tests {
             0xE3, 0xC4, 0x73, 0x98, 0x9C, 0xD0, 0xE8, 0xC5, 0xD2, 0x6C, 0x0B, 0x09, 0xDA, 0x95,
             0x8F, 0x61,
         ];
-        if peer_f6(
+        if spec_f6(
             &sbox,
             &want_mac_key,
             &F6Inputs {
@@ -10723,7 +11220,7 @@ mod tests {
         {
             return TestResult::Fail("peer model f6 disagrees with Appendix D.4");
         }
-        if smp::dhkey_check_value(
+        if smp::f6(
             &NarfSmpCrypto,
             &want_mac_key,
             &smp::DhKeyCheckInputs {
@@ -10738,23 +11235,111 @@ mod tests {
         {
             return TestResult::Fail("production f6 disagrees with Appendix D.4");
         }
+        let wire = smp::dhkey_check_value(
+            &NarfSmpCrypto,
+            &turned(&want_mac_key),
+            &smp::DhKeyCheckInputs {
+                n1: &turned(&n1),
+                n2: &turned(&n2),
+                r: &turned(&r),
+                iocap: &iocap,
+                a1: &turned_addr(&a1),
+                a2: &turned_addr(&a2),
+            },
+        );
+        if wire != turned(&want_f6) {
+            return TestResult::Fail("the DHKey check is not f6 in wire order");
+        }
         // D.5 — g2(U, V, X, Y) = AES-CMAC_X(U ‖ V ‖ Y) mod 2^32,
         // displayed mod 10^6 (§2.2.9). The D.5 inputs reuse the
         // D.2 public keys and nonces: U = initiator PKx, V =
         // responder PKx, X = Na, Y = Nb; the published g2 is
         // 0x2f9ed5ba = 798938554, so the compare value is 938554.
-        if peer_g2(&sbox, &u, &v, &n1, &n2) != 938_554 {
+        if spec_g2(&sbox, &u, &v, &n1, &n2) != 0x2F9E_D5BA {
             return TestResult::Fail("peer model g2 disagrees with Appendix D.5");
         }
-        if smp::numeric_comparison_value(&NarfSmpCrypto, &u, &v, &n1, &n2) != 938_554 {
+        if smp::g2(&NarfSmpCrypto, &u, &v, &n1, &n2) != 0x2F9E_D5BA
+            || smp::numeric_comparison_value(
+                &NarfSmpCrypto,
+                &turned(&u),
+                &turned(&v),
+                &turned(&n1),
+                &turned(&n2),
+            ) != 938_554
+        {
             return TestResult::Fail("production g2 disagrees with Appendix D.5");
         }
         TestResult::Pass
     }
     kernel_test_in!("bluetooth/pump", smoke_pump_smp_spec_appendix_vectors);
 
-    /// Tampered confirm: one flipped bit in Ca must abort the
-    /// exchange with BadConfirm when Na is revealed. The
+    /// (initiator, peer wire X, own wire X), aliased like
+    /// [`PublicKeyOutcome`].
+    type InitiatorOutcome = (Initiator<NarfSmpCrypto>, [u8; 32], [u8; 32]);
+
+    /// The production initiator, having the peer's public key: it and
+    /// the two public-key X coordinates, the peer's first.
+    fn initiator_at_confirm() -> Result<InitiatorOutcome, &'static str> {
+        let mut i = Initiator::new(NarfSmpCrypto, SMP_IAT, SMP_RAT);
+        let _ = i.start();
+        let rsp = smp::PairingFeatureExchange {
+            io_capability: smp::IoCapability::NoInputNoOutput as u8,
+            oob_data_flag: 0,
+            auth_req: smp::AUTH_BONDING | smp::AUTH_SC,
+            max_encryption_key_size: 16,
+            initiator_key_distribution: 0,
+            responder_key_distribution: 0,
+        }
+        .encode(smp::SMP_PAIRING_RESPONSE);
+        i.feed(&rsp)
+            .map_err(|_| "initiator rejected the pairing response")?;
+        let (x, y) = peer_public(&[0x5A5A_5A5A_5A5A_5A5A; 4]);
+        let peer_pk_x = fe_to_wire(&x);
+        let mut payload = peer_pk_x.to_vec();
+        payload.extend_from_slice(&fe_to_wire(&y));
+        let quiet = i
+            .feed(&smp::Pdu {
+                code: smp::SMP_PAIRING_PUBLIC_KEY,
+                payload,
+            })
+            .map_err(|_| "initiator rejected the peer public key")?;
+        if !quiet.is_empty() || i.state != smp::PairingState::WaitConfirm {
+            return Err("initiator did not wait for Cb");
+        }
+        let own = i.pub_x;
+        Ok((i, peer_pk_x, own))
+    }
+
+    /// The responder's nonce in the two fixtures below.
+    const SMP_NB: [u8; 16] = [0xB7; 16];
+
+    /// Give `i` a confirm value that does not commit to [`SMP_NB`]: Na
+    /// still leaves, and the pairing ends when Nb is revealed.
+    fn bad_confirm_ends(mut i: Initiator<NarfSmpCrypto>, cb: [u8; 16]) -> Result<(), &'static str> {
+        let na = i
+            .feed(&smp::Pdu {
+                code: smp::SMP_PAIRING_CONFIRM,
+                payload: cb.to_vec(),
+            })
+            .map_err(|_| "initiator failed before the Nb reveal")?;
+        if na.len() != 1 || na[0].code != smp::SMP_PAIRING_RANDOM || na[0].payload != i.na {
+            return Err("initiator did not answer Cb with Na");
+        }
+        match i.feed(&smp::Pdu {
+            code: smp::SMP_PAIRING_RANDOM,
+            payload: SMP_NB.to_vec(),
+        }) {
+            Err(PairingError::BadConfirm) => {}
+            _ => return Err("a wrong Cb was not rejected with BadConfirm"),
+        }
+        if i.state != smp::PairingState::Failed {
+            return Err("initiator not in Failed after a bad confirm");
+        }
+        Ok(())
+    }
+
+    /// Tampered confirm: one flipped bit in Cb must abort the
+    /// exchange with BadConfirm when Nb is revealed. The
     /// commitment is verified, not merely carried — a build that
     /// accepts any confirm value fails this fixture.
     fn smoke_pump_smp_tampered_confirm_rejected() -> TestResult {
@@ -10764,36 +11349,10 @@ mod tests {
             return TestResult::Fail(m);
         }
         test_entropy::install_stream(0x1111_2222_3333_4444);
-        let result = drive_to_public_key(
-            smp::IoCapability::NoInputNoOutput as u8,
-            smp::AUTH_BONDING | smp::AUTH_SC,
-            &[0x5A5A_5A5A_5A5A_5A5A; 4],
-        )
-        .and_then(|(mut r, peer_pk_x, resp_pk_x)| {
-            let mut ca = peer_f4(&sbox, &peer_pk_x, &resp_pk_x, &SMP_NA, 0);
-            ca[0] ^= 0x01;
-            // The responder cannot reject yet — it commits Cb and
-            // reveals Nb first; rejection lands at the Na reveal.
-            let out = r
-                .feed(&smp::Pdu {
-                    code: smp::SMP_PAIRING_CONFIRM,
-                    payload: ca.to_vec(),
-                })
-                .map_err(|_| "responder failed before the Na reveal")?;
-            if out.len() != 2 {
-                return Err("responder did not commit Cb + Nb");
-            }
-            match r.feed(&smp::Pdu {
-                code: smp::SMP_PAIRING_RANDOM,
-                payload: SMP_NA.to_vec(),
-            }) {
-                Err(PairingError::BadConfirm) => {}
-                _ => return Err("tampered Ca was not rejected with BadConfirm"),
-            }
-            if r.state != smp::ResponderState::Failed {
-                return Err("responder not in Failed after a bad confirm");
-            }
-            Ok(())
+        let result = initiator_at_confirm().and_then(|(i, peer_pk_x, own_pk_x)| {
+            let mut cb = peer_f4(&sbox, &peer_pk_x, &own_pk_x, &SMP_NB, 0);
+            cb[0] ^= 0x01;
+            bad_confirm_ends(i, cb)
         });
         test_entropy::clear();
         match result {
@@ -10803,8 +11362,8 @@ mod tests {
     }
     kernel_test_in!("bluetooth/pump", smoke_pump_smp_tampered_confirm_rejected);
 
-    /// Wrong-nonce confirm: a Ca honestly computed over a
-    /// *different* nonce than the Na the peer then reveals must
+    /// Wrong-nonce confirm: a Cb honestly computed over a
+    /// *different* nonce than the Nb the peer then reveals must
     /// fail verification — the confirm binds the exact nonce.
     fn smoke_pump_smp_wrong_nonce_confirm_rejected() -> TestResult {
         reset_all();
@@ -10813,37 +11372,9 @@ mod tests {
             return TestResult::Fail(m);
         }
         test_entropy::install_stream(0x2222_3333_4444_5555);
-        let wrong_na: [u8; 16] = [
-            0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xBB, 0xBC, 0xBD,
-            0xBE, 0xBF,
-        ];
-        let result = drive_to_public_key(
-            smp::IoCapability::NoInputNoOutput as u8,
-            smp::AUTH_BONDING | smp::AUTH_SC,
-            &[0x5A5A_5A5A_5A5A_5A5A; 4],
-        )
-        .and_then(|(mut r, peer_pk_x, resp_pk_x)| {
-            let ca = peer_f4(&sbox, &peer_pk_x, &resp_pk_x, &wrong_na, 0);
-            let out = r
-                .feed(&smp::Pdu {
-                    code: smp::SMP_PAIRING_CONFIRM,
-                    payload: ca.to_vec(),
-                })
-                .map_err(|_| "responder failed before the Na reveal")?;
-            if out.len() != 2 {
-                return Err("responder did not commit Cb + Nb");
-            }
-            match r.feed(&smp::Pdu {
-                code: smp::SMP_PAIRING_RANDOM,
-                payload: SMP_NA.to_vec(),
-            }) {
-                Err(PairingError::BadConfirm) => {}
-                _ => return Err("wrong-nonce Ca was not rejected with BadConfirm"),
-            }
-            if r.state != smp::ResponderState::Failed {
-                return Err("responder not in Failed after a wrong-nonce confirm");
-            }
-            Ok(())
+        let result = initiator_at_confirm().and_then(|(i, peer_pk_x, own_pk_x)| {
+            let cb = peer_f4(&sbox, &peer_pk_x, &own_pk_x, &SMP_NA, 0);
+            bad_confirm_ends(i, cb)
         });
         test_entropy::clear();
         match result {
@@ -10997,8 +11528,8 @@ mod tests {
             if check[0].payload != want_eb {
                 return Err("Eb mismatch: production f6 disagrees with the independent peer");
             }
-            if r.state != smp::ResponderState::Done {
-                return Err("responder did not reach Done after the confirmed exchange");
+            if r.state != smp::ResponderState::AuthComplete {
+                return Err("responder does not wait for encryption after the confirmed exchange");
             }
             Ok(())
         });
@@ -13476,6 +14007,7 @@ mod tests {
             return Err("bring-up against fake controller failed");
         }
         set_bondable(true);
+        exchange_identities();
         fake.enqueue_event(le_connection_complete(SMP888_HANDLE, SMP888_PEER6));
         let _ = pump_once(0);
         if connection_count(0) != Some(1) {
@@ -16963,7 +17495,7 @@ mod tests {
         let mut peer_pk_payload = Vec::with_capacity(64);
         peer_pk_payload.extend_from_slice(&peer_pk_x);
         peer_pk_payload.extend_from_slice(&peer_pk_y);
-        let ca_frames = smp888_step_acls(
+        let quiet = smp888_step_acls(
             &fake,
             &[smp888_acl(
                 SMP888_HANDLE,
@@ -16972,13 +17504,9 @@ mod tests {
             )],
             SMP888_HANDLE,
         );
-        if ca_frames.len() != 1
-            || ca_frames[0].len() != 17
-            || ca_frames[0][0] != smp::SMP_PAIRING_CONFIRM
-        {
-            return fail("initiator did not answer public key with Confirm");
+        if !quiet.is_empty() {
+            return fail("initiator did not wait for the responder's Confirm");
         }
-        let ca = &ca_frames[0][1..17];
         // Peer commits Cb and reveals Nb.
         let nb: [u8; 16] = [0xBB; 16];
         let cb = peer_f4(&sbox, &peer_pk_x, &pump_pk_x, &nb, 0);
@@ -17003,13 +17531,9 @@ mod tests {
         if na == [0u8; 16] {
             return fail("initiator nonce is zero (entropy seam not live)");
         }
-        // Peer verifies Ca and Ea against the independent model —
-        // a wrong production f4/f6 fails the fixture here, not in
-        // a later byte comparison.
-        let want_ca = peer_f4(&sbox, &pump_pk_x, &peer_pk_x, &na, 0);
-        if ca != &want_ca[..] {
-            return fail("Ca mismatch: production f4 disagrees with the peer model");
-        }
+        // Peer verifies Ea against the independent model — a wrong
+        // production f5/f6 fails the fixture here, not in a later
+        // byte comparison.
         let mac_key = peer_f5_mac_key(
             &sbox,
             &peer_dh,
@@ -17369,7 +17893,7 @@ mod tests {
         let mut peer_pk_payload = Vec::with_capacity(64);
         peer_pk_payload.extend_from_slice(&peer_pk_x);
         peer_pk_payload.extend_from_slice(&peer_pk_y);
-        let ca_frames = smp888_step_acls(
+        let quiet = smp888_step_acls(
             &fake,
             &[smp888_acl(
                 SMP888_HANDLE,
@@ -17378,13 +17902,9 @@ mod tests {
             )],
             SMP888_HANDLE,
         );
-        if ca_frames.len() != 1
-            || ca_frames[0].len() != 17
-            || ca_frames[0][0] != smp::SMP_PAIRING_CONFIRM
-        {
-            return fail("initiator did not answer public key with Confirm");
+        if !quiet.is_empty() {
+            return fail("initiator did not wait for the responder's Confirm");
         }
-        let ca = &ca_frames[0][1..17];
         // Peer commits Cb and reveals Nb.
         let nb: [u8; 16] = [0xBB; 16];
         let cb = peer_f4(&sbox, &peer_pk_x, &pump_pk_x, &nb, 0);
@@ -17409,13 +17929,9 @@ mod tests {
         if na == [0u8; 16] {
             return fail("initiator nonce is zero (entropy seam not live)");
         }
-        // Peer verifies Ca and Ea against the independent model —
-        // a wrong production f4/f6 fails the fixture here, not in
-        // a later byte comparison.
-        let want_ca = peer_f4(&sbox, &pump_pk_x, &peer_pk_x, &na, 0);
-        if ca != &want_ca[..] {
-            return fail("Ca mismatch: production f4 disagrees with the peer model");
-        }
+        // Peer verifies Ea against the independent model — a wrong
+        // production f5/f6 fails the fixture here, not in a later
+        // byte comparison.
         let mac_key = peer_f5_mac_key(
             &sbox,
             &peer_dh,
@@ -17602,6 +18118,9 @@ mod tests {
     /// mgmt-driven MITM fixtures below.
     fn mgmt_pair_bring_up(fake: &Arc<ScriptedTransport>) -> Result<(), &'static str> {
         smp888_bring_up_connect(fake)?;
+        // Power-on with privacy says more to the controller than these
+        // tests are about.
+        crate::mgmt::__test_set_privacy(0, None);
         enqueue_mgmt_power_on_ccs(fake);
         let on = crate::mgmt::handle(&mgmt_frame(MGMT_OP_SET_POWERED, 0, &[1]));
         if on.len() != 1
@@ -17611,6 +18130,7 @@ mod tests {
         {
             return Err("mgmt power-on failed");
         }
+        exchange_identities();
         Ok(())
     }
 
@@ -17634,21 +18154,21 @@ mod tests {
 
     /// Keys of an mgmt-initiated pairing once the public keys are
     /// exchanged: both sides' public-key x-coordinates (wire order),
-    /// the peer-side DHKey, and the initiator's stage-1 commitment
-    /// Ca (verified by the peer once Na is revealed).
+    /// the peer-side DHKey, and the PDUs the initiator sent on having
+    /// the peer's key.
     struct MgmtPairKeys {
         pump_pk_x: [u8; 32],
         peer_pk_x: [u8; 32],
         peer_dh: [u8; 32],
-        ca: [u8; 16],
+        first: Vec<Vec<u8>>,
     }
 
     /// Drive an mgmt-initiated pairing through the feature
     /// exchange and the public-key exchange against the scripted
     /// peer. `want_req` is the byte-exact Pairing Request the
     /// initiator must emit; `peer_rsp` is the peer's Pairing
-    /// Response payload. Returns the exchanged keys plus the
-    /// initiator's stage-1 commitment.
+    /// Response payload. Returns the exchanged keys plus what the
+    /// initiator starts authentication stage 1 with.
     fn mgmt_pair_to_public_key(
         fake: &ScriptedTransport,
         want_req: &[u8; 7],
@@ -17698,16 +18218,11 @@ mod tests {
             )],
             SMP888_HANDLE,
         );
-        if first.len() != 1 || first[0].len() != 17 || first[0][0] != smp::SMP_PAIRING_CONFIRM {
-            return Err("initiator did not answer public key with Confirm");
-        }
-        let mut ca = [0u8; 16];
-        ca.copy_from_slice(&first[0][1..17]);
         Ok(MgmtPairKeys {
             pump_pk_x,
             peer_pk_x,
             peer_dh,
-            ca,
+            first,
         })
     }
 
@@ -17883,8 +18398,8 @@ mod tests {
     /// #818: Numeric Comparison end-to-end through mgmt.
     /// PAIR_DEVICE with KeyboardDisplay io_cap negotiates
     /// Numeric Comparison against a DisplayYesNo + MITM peer;
-    /// the initiator parks after the peer's Random (no Random /
-    /// DHKey Check leaves before the user confirms), the mgmt
+    /// the initiator parks after the peer's Random (no DHKey
+    /// Check leaves before the user confirms), the mgmt
     /// sink gets USER_CONFIRM_REQUEST with the g2 value, the
     /// USER_CONFIRM_REPLY resumes the exchange, and the pairing
     /// completes to an authenticated bond.
@@ -17927,8 +18442,12 @@ mod tests {
             Ok(keys) => keys,
             Err(m) => return fail(m),
         };
-        // Peer commits Cb and reveals Nb. The initiator must
-        // park: NO PDU leaves before the user confirms.
+        if !keys.first.is_empty() {
+            return fail("initiator did not wait for the responder's Confirm");
+        }
+        // Peer commits Cb, and reveals Nb on having Na. The
+        // initiator must park: no DHKey Check leaves before the
+        // user confirms.
         let nb: [u8; 16] = [0xBB; 16];
         let cb = peer_f4(&sbox, &keys.peer_pk_x, &keys.pump_pk_x, &nb, 0);
         let parked = smp888_step_acls(
@@ -17939,8 +18458,8 @@ mod tests {
             ],
             SMP888_HANDLE,
         );
-        if !parked.is_empty() {
-            return fail("initiator sent PDUs while parked at Numeric Comparison");
+        if parked.len() != 1 || parked[0].len() != 17 || parked[0][0] != smp::SMP_PAIRING_RANDOM {
+            return fail("initiator did not park at Numeric Comparison after its Random");
         }
         // The mgmt sink must have the USER_CONFIRM_REQUEST event
         // (addr + type + hint 0 + value).
@@ -17971,18 +18490,13 @@ mod tests {
         {
             return fail("USER_CONFIRM_REPLY did not complete SUCCESS");
         }
-        // The confirm releases [Random, DHKeyCheck].
-        let na_ea = smp888_step_acls(&fake, &[], SMP888_HANDLE);
-        if na_ea.len() != 2
-            || na_ea[0].len() != 17
-            || na_ea[0][0] != smp::SMP_PAIRING_RANDOM
-            || na_ea[1].len() != 17
-            || na_ea[1][0] != smp::SMP_PAIRING_DHKEY_CHECK
-        {
-            return fail("initiator did not answer confirm with [Random, DHKey Check]");
+        // The confirm releases the DHKey Check.
+        let ea = smp888_step_acls(&fake, &[], SMP888_HANDLE);
+        if ea.len() != 1 || ea[0].len() != 17 || ea[0][0] != smp::SMP_PAIRING_DHKEY_CHECK {
+            return fail("initiator did not answer confirm with its DHKey Check");
         }
         let mut na = [0u8; 16];
-        na.copy_from_slice(&na_ea[0][1..17]);
+        na.copy_from_slice(&parked[0][1..17]);
         if na == [0u8; 16] {
             return fail("initiator nonce is zero (entropy seam not live)");
         }
@@ -17990,11 +18504,7 @@ mod tests {
         if shown != peer_g2(&sbox, &keys.pump_pk_x, &keys.peer_pk_x, &na, &nb) {
             return fail("USER_CONFIRM_REQUEST value is not the g2 of the exchange");
         }
-        // Peer verifies Ca and Ea against the independent model.
-        let want_ca = peer_f4(&sbox, &keys.pump_pk_x, &keys.peer_pk_x, &na, 0);
-        if keys.ca != want_ca {
-            return fail("Ca mismatch: production f4 disagrees with the peer model");
-        }
+        // Peer verifies Ea against the independent model.
         let mac_key = peer_f5_mac_key(
             &sbox,
             &keys.peer_dh,
@@ -18024,7 +18534,7 @@ mod tests {
                 a2: &SMP888_PEER_ADDR,
             },
         );
-        if na_ea[1][1..17] != want_ea[..] {
+        if ea[0][1..17] != want_ea[..] {
             return fail("Ea mismatch: production f6 disagrees with the peer model");
         }
         // Peer answers with Eb. The initiator parks at
@@ -18124,8 +18634,8 @@ mod tests {
             ],
             SMP888_HANDLE,
         );
-        if !parked.is_empty() {
-            return fail("initiator sent PDUs while parked at Numeric Comparison");
+        if parked.len() != 1 || parked[0].len() != 17 || parked[0][0] != smp::SMP_PAIRING_RANDOM {
+            return fail("initiator did not park at Numeric Comparison after its Random");
         }
         let mut neg_params = [0u8; 7];
         neg_params[..6].copy_from_slice(&SMP888_PEER6);
@@ -18241,8 +18751,14 @@ mod tests {
         if passkey > 999_999 {
             return fail("displayed passkey is not six digits");
         }
-        let (na20, nb20, ea) = match mgmt_pair_passkey_rounds(&fake, &sbox, &keys, passkey, keys.ca)
-        {
+        let mut cai0 = [0u8; 16];
+        match keys.first.as_slice() {
+            [f] if f.len() == 17 && f[0] == smp::SMP_PAIRING_CONFIRM => {
+                cai0.copy_from_slice(&f[1..17])
+            }
+            _ => return fail("initiator did not start the passkey rounds with a Confirm"),
+        }
+        let (na20, nb20, ea) = match mgmt_pair_passkey_rounds(&fake, &sbox, &keys, passkey, cai0) {
             Ok(r) => r,
             Err(m) => return fail(m),
         };
@@ -18448,7 +18964,7 @@ mod tests {
             pump_pk_x,
             peer_pk_x,
             peer_dh,
-            ca: cai0,
+            first,
         };
         let (na20, nb20, ea) = match mgmt_pair_passkey_rounds(&fake, &sbox, &keys, 123456, cai0) {
             Ok(r) => r,
@@ -18596,52 +19112,43 @@ mod tests {
             Ok(keys) => keys,
             Err(m) => return fail(m),
         };
-        // The initiator's Ca commits its own key to r=0
-        // (§2.3.5.6.4 rule 3: the peer holds no OOB data for us,
-        // so our r is zero).
-        let want_ca = peer_f4(&sbox, &keys.pump_pk_x, &keys.pump_pk_x, &[0u8; 16], 0);
-        if keys.ca != want_ca {
-            return fail("OOB Ca mismatch: production f4 disagrees with the peer model");
+        // The hash bound the peer's key, so no Confirm is exchanged:
+        // the initiator starts with its nonce (§2.3.5.6.4).
+        let mut na = [0u8; 16];
+        match keys.first.as_slice() {
+            [f] if f.len() == 17 && f[0] == smp::SMP_PAIRING_RANDOM => {
+                na.copy_from_slice(&f[1..17])
+            }
+            _ => return fail("OOB initiator did not answer the public key with its Random"),
         }
-        // Peer commits Cb — which IS the OOB hash — and reveals
-        // Nb = rb.
-        let cb = hash;
-        let na_ea = smp888_step_acls(
+        if na == [0u8; 16] {
+            return fail("OOB initiator Random is not a fresh nonce");
+        }
+        let nb: [u8; 16] = [0xBB; 16];
+        let ea = smp888_step_acls(
             &fake,
-            &[
-                smp888_acl(SMP888_HANDLE, smp::SMP_PAIRING_CONFIRM, &cb),
-                smp888_acl(SMP888_HANDLE, smp::SMP_PAIRING_RANDOM, &rb),
-            ],
+            &[smp888_acl(SMP888_HANDLE, smp::SMP_PAIRING_RANDOM, &nb)],
             SMP888_HANDLE,
         );
-        if na_ea.len() != 2
-            || na_ea[0].len() != 17
-            || na_ea[0][0] != smp::SMP_PAIRING_RANDOM
-            || na_ea[1].len() != 17
-            || na_ea[1][0] != smp::SMP_PAIRING_DHKEY_CHECK
-        {
-            return fail("initiator did not answer OOB Random with [Random, DHKey Check]");
+        if ea.len() != 1 || ea[0].len() != 17 || ea[0][0] != smp::SMP_PAIRING_DHKEY_CHECK {
+            return fail("initiator did not answer OOB Random with its DHKey Check");
         }
-        // The initiator's Random is its r = 0.
-        if na_ea[0][1..17] != [0u8; 16] {
-            return fail("OOB initiator Random is not its zero r");
-        }
-        // Stage 2 with the OOB randoms as f6 R: ours is 0, the
-        // peer's is rb (§2.2.8 table 2.2).
-        let zero16 = [0u8; 16];
+        // Stage 2 with the OOB randoms as f6 R: ours is 0, as the
+        // peer holds no OOB data for us, the peer's is rb (§2.2.8
+        // table 2.2).
         let mac_key = peer_f5_mac_key(
             &sbox,
             &keys.peer_dh,
-            &zero16,
-            &rb,
+            &na,
+            &nb,
             &SMP888_LOCAL_ADDR,
             &SMP888_PEER_ADDR,
         );
         let want_ltk = peer_f5_ltk(
             &sbox,
             &keys.peer_dh,
-            &zero16,
-            &rb,
+            &na,
+            &nb,
             &SMP888_LOCAL_ADDR,
             &SMP888_PEER_ADDR,
         );
@@ -18650,15 +19157,15 @@ mod tests {
             &sbox,
             &mac_key,
             &F6Inputs {
-                n1: &zero16,
-                n2: &rb,
+                n1: &na,
+                n2: &nb,
                 r: &rb,
                 iocap: &iocap_a,
                 a1: &SMP888_LOCAL_ADDR,
                 a2: &SMP888_PEER_ADDR,
             },
         );
-        if na_ea[1][1..17] != want_ea[..] {
+        if ea[0][1..17] != want_ea[..] {
             return fail("OOB Ea mismatch: production f6 disagrees with the peer model");
         }
         let iocap_b: [u8; 3] = [0x09, 0x00, smp::IoCapability::NoInputNoOutput as u8];
@@ -18666,8 +19173,8 @@ mod tests {
             &sbox,
             &mac_key,
             &F6Inputs {
-                n1: &rb,
-                n2: &zero16,
+                n1: &nb,
+                n2: &na,
                 r: &[0u8; 16],
                 iocap: &iocap_b,
                 a1: &SMP888_PEER_ADDR,
@@ -18710,6 +19217,7 @@ mod tests {
         let mut store = BondStore::new();
         store.store(Bond {
             peer_addr: [0x00, 0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5],
+            role: KeyRole::Central,
             ltk: [0x11; 16],
             key_size: 7,
             ediv: 0x1234,
@@ -18721,6 +19229,7 @@ mod tests {
         });
         store.store(Bond {
             peer_addr: [0x01, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5],
+            role: KeyRole::Both,
             ltk: [0x55; 16],
             key_size: FULL_KEY_SIZE,
             ediv: 0,
@@ -18744,7 +19253,11 @@ mod tests {
         if back.len() != 2 {
             return TestResult::Fail("unsealed store lost bonds");
         }
-        let first = match back.lookup(&[0x00, 0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5]) {
+        let peer = [0x00, 0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5];
+        if back.lookup(&peer, KeyRole::Peripheral).is_some() {
+            return TestResult::Fail("a key for the Central was found for the Peripheral");
+        }
+        let first = match back.lookup(&peer, KeyRole::Central) {
             Some(bond) => bond,
             None => return TestResult::Fail("unsealed store lost the first bond"),
         };
@@ -18759,7 +19272,10 @@ mod tests {
             return TestResult::Fail("unsealed bond fields drifted");
         }
         if back
-            .lookup(&[0x01, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5])
+            .lookup(
+                &[0x01, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5],
+                KeyRole::Peripheral,
+            )
             .map(|b| (b.authenticated, b.key_size))
             != Some((false, FULL_KEY_SIZE))
         {
@@ -18968,45 +19484,35 @@ mod tests {
             )],
             SMP888_HANDLE,
         );
-        if pk_out.len() != 1 || pk_out[0].len() != 65 || pk_out[0][0] != smp::SMP_PAIRING_PUBLIC_KEY
+        if pk_out.len() != 2
+            || pk_out[0].len() != 65
+            || pk_out[0][0] != smp::SMP_PAIRING_PUBLIC_KEY
+            || pk_out[1].len() != 17
+            || pk_out[1][0] != smp::SMP_PAIRING_CONFIRM
         {
-            return fail("responder did not answer public key with its public key");
+            return fail("responder did not answer public key with [Public Key, Confirm]");
         }
         let mut pump_pk_x = [0u8; 32];
         let mut pump_pk_y = [0u8; 32];
         pump_pk_x.copy_from_slice(&pk_out[0][1..33]);
         pump_pk_y.copy_from_slice(&pk_out[0][33..65]);
         let peer_dh = peer_dhkey_wire(SMP888_PEER_PRIV, &pump_pk_x, &pump_pk_y);
-        // Peer commits Ca and the pump answers [Cb, Nb].
+        // Peer sends Na and the pump answers with the Nb that its
+        // Cb commits to.
         let na: [u8; 16] = [0xAA; 16];
-        let ca = peer_f4(&sbox, &peer_pk_x, &pump_pk_x, &na, 0);
-        let cb_nb = smp888_step_acls(
-            &fake,
-            &[smp888_acl(SMP888_HANDLE, smp::SMP_PAIRING_CONFIRM, &ca)],
-            SMP888_HANDLE,
-        );
-        if cb_nb.len() != 2
-            || cb_nb[0].len() != 17
-            || cb_nb[0][0] != smp::SMP_PAIRING_CONFIRM
-            || cb_nb[1].len() != 17
-            || cb_nb[1][0] != smp::SMP_PAIRING_RANDOM
-        {
-            return fail("responder did not answer Confirm with [Confirm, Random]");
-        }
-        let mut nb = [0u8; 16];
-        nb.copy_from_slice(&cb_nb[1][1..17]);
-        let want_cb = peer_f4(&sbox, &pump_pk_x, &peer_pk_x, &nb, 0);
-        if cb_nb[0][1..17] != want_cb[..] {
-            return fail("Cb mismatch: production f4 disagrees with the peer model");
-        }
-        // Peer reveals Na; the responder emits nothing yet.
-        let none = smp888_step_acls(
+        let nb_out = smp888_step_acls(
             &fake,
             &[smp888_acl(SMP888_HANDLE, smp::SMP_PAIRING_RANDOM, &na)],
             SMP888_HANDLE,
         );
-        if !none.is_empty() {
-            return fail("responder emitted PDUs on the Na step");
+        if nb_out.len() != 1 || nb_out[0].len() != 17 || nb_out[0][0] != smp::SMP_PAIRING_RANDOM {
+            return fail("responder did not answer Random with its Random");
+        }
+        let mut nb = [0u8; 16];
+        nb.copy_from_slice(&nb_out[0][1..17]);
+        let want_cb = peer_f4(&sbox, &pump_pk_x, &peer_pk_x, &nb, 0);
+        if pk_out[1][1..17] != want_cb[..] {
+            return fail("Cb mismatch: production f4 disagrees with the peer model");
         }
         // The peer has no IO, so this is Just Works: the user is asked.
         if smp_user_confirm(0, &SMP888_PEER_ADDR, true) != Some(true) {
@@ -19230,6 +19736,7 @@ mod tests {
             return fail("a bonding request was not refused while not bondable");
         }
         set_bondable(true);
+        exchange_identities();
         let out = smp888_step_acls(&fake, core::slice::from_ref(&request), handle);
         if out
             != [alloc::vec![
@@ -19259,6 +19766,7 @@ mod tests {
         let _ = pump_once(0);
         let bond = Bond {
             peer_addr: [0x00, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5],
+            role: KeyRole::Both,
             ltk: [0x5C; 16],
             key_size: FULL_KEY_SIZE,
             ediv: 0,
@@ -19316,6 +19824,13 @@ mod tests {
         };
         let mut initiator = Initiator::new(NarfSmpCrypto, SMP_IAT, SMP_RAT);
         let mut responder = Responder::new(NarfSmpCrypto, SMP_IAT, SMP_RAT);
+        let offer = |irk, address| smp::KeyOffer {
+            own_identity: Some(smp::OwnIdentity { irk, address }),
+            peer_identity: true,
+            ..smp::KeyOffer::default()
+        };
+        initiator.offer(offer([0xA1; 16], SMP_IAT));
+        responder.offer(offer([0xB1; 16], SMP_RAT));
         let req = initiator.start();
         let out = match responder.feed(&req) {
             Ok(out) => out,
@@ -19335,51 +19850,42 @@ mod tests {
             Ok(out) => out,
             Err(_) => return fail("responder rejected the initiator public key"),
         };
-        if out.len() != 1 || out[0].code != smp::SMP_PAIRING_PUBLIC_KEY {
-            return fail("responder did not answer with its public key");
+        if out.len() != 2
+            || out[0].code != smp::SMP_PAIRING_PUBLIC_KEY
+            || out[1].code != smp::SMP_PAIRING_CONFIRM
+        {
+            return fail("responder did not answer with [Public Key, Confirm]");
         }
-        let out = match initiator.feed(&out[0]) {
+        let pk_cb = out;
+        let out = match initiator.feed(&pk_cb[0]) {
             Ok(out) => out,
             Err(_) => return fail("initiator rejected the responder public key"),
         };
-        if out.len() != 1 || out[0].code != smp::SMP_PAIRING_CONFIRM {
-            return fail("initiator did not answer with Confirm");
+        if !out.is_empty() {
+            return fail("initiator emitted PDUs on the public key step");
         }
-        let cb_nb = match responder.feed(&out[0]) {
-            Ok(out) => out,
-            Err(_) => return fail("responder rejected the initiator confirm"),
-        };
-        if cb_nb.len() != 2
-            || cb_nb[0].code != smp::SMP_PAIRING_CONFIRM
-            || cb_nb[1].code != smp::SMP_PAIRING_RANDOM
-        {
-            return fail("responder did not answer Confirm with [Confirm, Random]");
-        }
-        let out = match initiator.feed(&cb_nb[0]) {
+        let na = match initiator.feed(&pk_cb[1]) {
             Ok(out) => out,
             Err(_) => return fail("initiator rejected the responder confirm"),
         };
-        if !out.is_empty() {
-            return fail("initiator emitted PDUs on the confirm step");
+        if na.len() != 1 || na[0].code != smp::SMP_PAIRING_RANDOM {
+            return fail("initiator did not answer Confirm with its Random");
         }
-        let na_ea = match initiator.feed(&cb_nb[1]) {
-            Ok(out) => out,
-            Err(_) => return fail("initiator rejected the responder random"),
-        };
-        if na_ea.len() != 2
-            || na_ea[0].code != smp::SMP_PAIRING_RANDOM
-            || na_ea[1].code != smp::SMP_PAIRING_DHKEY_CHECK
-        {
-            return fail("initiator did not answer Random with [Random, DHKey Check]");
-        }
-        let out = match responder.feed(&na_ea[0]) {
+        let nb = match responder.feed(&na[0]) {
             Ok(out) => out,
             Err(_) => return fail("responder rejected the initiator random"),
         };
-        if !out.is_empty() {
-            return fail("responder emitted PDUs on the random step");
+        if nb.len() != 1 || nb[0].code != smp::SMP_PAIRING_RANDOM {
+            return fail("responder did not answer Random with its Random");
         }
-        let eb = match responder.feed(&na_ea[1]) {
+        let ea = match initiator.feed(&nb[0]) {
+            Ok(out) => out,
+            Err(_) => return fail("initiator rejected the responder random"),
+        };
+        if ea.len() != 1 || ea[0].code != smp::SMP_PAIRING_DHKEY_CHECK {
+            return fail("initiator did not answer Random with its DHKey Check");
+        }
+        let eb = match responder.feed(&ea[0]) {
             Ok(out) => out,
             Err(_) => return fail("responder rejected the initiator DHKey Check"),
         };
@@ -19537,7 +20043,7 @@ mod tests {
                 )],
                 SMP888_HANDLE,
             );
-            if pk_out.len() != 1 || pk_out[0].len() != 65 {
+            if pk_out.len() != 2 || pk_out[0].len() != 65 {
                 return Err("responder public key step wrong");
             }
             let mut pump_pk_x = [0u8; 32];
@@ -19546,22 +20052,16 @@ mod tests {
             pump_pk_y.copy_from_slice(&pk_out[0][33..65]);
             let peer_dh = peer_dhkey_wire(SMP888_PEER_PRIV, &pump_pk_x, &pump_pk_y);
             let na: [u8; 16] = [0xAA; 16];
-            let ca = peer_f4(sbox, &peer_pk_x, &pump_pk_x, &na, 0);
-            let cb_nb = smp888_step_acls(
-                fake,
-                &[smp888_acl(SMP888_HANDLE, smp::SMP_PAIRING_CONFIRM, &ca)],
-                SMP888_HANDLE,
-            );
-            if cb_nb.len() != 2 {
-                return Err("responder Confirm step wrong");
-            }
-            let mut nb = [0u8; 16];
-            nb.copy_from_slice(&cb_nb[1][1..17]);
-            let _ = smp888_step_acls(
+            let nb_out = smp888_step_acls(
                 fake,
                 &[smp888_acl(SMP888_HANDLE, smp::SMP_PAIRING_RANDOM, &na)],
                 SMP888_HANDLE,
             );
+            if nb_out.len() != 1 || nb_out[0].len() != 17 {
+                return Err("responder Random step wrong");
+            }
+            let mut nb = [0u8; 16];
+            nb.copy_from_slice(&nb_out[0][1..17]);
             let mac_key = peer_f5_mac_key(
                 sbox,
                 &peer_dh,
@@ -21676,6 +22176,7 @@ mod tests {
                 let handle = gatt_client_bring_up_connected(fake.clone())?;
                 let bond = Bond {
                     peer_addr: [0x00, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5],
+                    role: KeyRole::Both,
                     ltk: [0x5C; 16],
                     key_size: FULL_KEY_SIZE,
                     ediv: 0,
@@ -21874,6 +22375,7 @@ mod tests {
             smp888_bring_up_connect(&fake)?;
             let bond = Bond {
                 peer_addr: SMP888_PEER_ADDR,
+                role: KeyRole::Both,
                 ltk: [0x5C; 16],
                 key_size: FULL_KEY_SIZE,
                 ediv: 0,
@@ -22620,6 +23122,7 @@ mod tests {
                     let conn_idx = core.connections.iter().position(|c| c.handle == handle)?;
                     core.bonds.store(Bond {
                         peer_addr: core.connections[conn_idx].peer_addr,
+                        role: KeyRole::Both,
                         ltk: [0x5C; 16],
                         key_size: FULL_KEY_SIZE,
                         ediv: 0,
@@ -22746,6 +23249,542 @@ mod tests {
         })
     }
     kernel_test_in!("bluetooth/pump", smoke_pump_smp_pairing_policy);
+
+    /// A peer's IRK, a private address made with it, and the identity the
+    /// peer hands out with it (the sample of Vol 3 Part H Appendix D.7).
+    const ID_IRK: [u8; 16] = [
+        0x9B, 0x7D, 0x39, 0x0A, 0xA6, 0x10, 0x10, 0x34, 0x05, 0xAD, 0xC8, 0x57, 0xA3, 0x34, 0x02,
+        0xEC,
+    ];
+    const ID_RPA: [u8; 6] = [0xAA, 0xFB, 0x0D, 0x94, 0x81, 0x70];
+    const ID_PEER: [u8; 7] = [0x01, 0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5];
+    const ID_HANDLE: u16 = 0x0047;
+
+    /// A link with `address` as its random address, this side being the
+    /// Central or the Peripheral.
+    fn random_connection(handle: u16, address: [u8; 6], role: u8) -> Event {
+        let mut event = le_connection_complete(handle, address);
+        event.params[4] = role;
+        event.params[5] = 0x01;
+        event
+    }
+
+    fn peer_of(handle: u16) -> Option<[u8; 7]> {
+        connections(0)?
+            .into_iter()
+            .find(|c| c.handle == handle)
+            .map(|c| c.peer_addr)
+    }
+
+    fn id_irk(identity: [u8; 7]) -> Irk {
+        Irk {
+            identity,
+            key: ID_IRK,
+            rpa: [0; 6],
+        }
+    }
+
+    fn id_bond(peer_addr: [u8; 7], ltk: [u8; 16]) -> Bond {
+        Bond {
+            peer_addr,
+            role: KeyRole::Both,
+            ltk,
+            key_size: FULL_KEY_SIZE,
+            ediv: 0,
+            rand: [0; 8],
+            authenticated: false,
+            peer_irk: None,
+            peer_identity_addr: None,
+            peer_csrk: None,
+        }
+    }
+
+    /// The answer to the last command `opcode` started with `handle`.
+    fn sent_ltk(fake: &ScriptedTransport, handle: u16) -> Option<Vec<u8>> {
+        fake.sent_commands()
+            .into_iter()
+            .rfind(|c| c.opcode == op::HCI_LE_LTK_REQUEST_REPLY)
+            .filter(|c| c.params[..2] == handle.to_le_bytes())
+            .map(|c| c.params[2..].to_vec())
+    }
+
+    /// A peer whose IRK is held goes by its identity whatever private
+    /// address it uses: on its link, for its key, when it is blocked, in
+    /// discovery, and when it is to be connected to.
+    fn smoke_pump_peer_goes_by_its_identity() -> TestResult {
+        run_fixture(|| {
+            let fake = Arc::new(ScriptedTransport::new());
+            central_bring_up(fake.clone())?;
+            if !identity::add(0, id_irk(ID_PEER)) {
+                return Err("the key was not kept");
+            }
+            let _ = store_bond(0, id_bond(ID_PEER, [0x5C; 16]));
+
+            fake.enqueue_event(random_connection(ID_HANDLE, ID_RPA, 0x01));
+            let _ = pump_once(0);
+            if peer_of(ID_HANDLE) != Some(ID_PEER) {
+                return Err("the link does not go by its peer's identity");
+            }
+            fake.enqueue_event(smp888_ltk_request_event(ID_HANDLE, 0, 0));
+            let _ = pump_once(0);
+            if sent_ltk(&fake, ID_HANDLE) != Some(alloc::vec![0x5C; 16]) {
+                return Err("the key was not found under the identity");
+            }
+            // A blocked key is as good as none.
+            identity::set_blocked(0, [(KeyKind::LongTerm as u8, [0x5C; 16])].into_iter());
+            fake.enqueue_event(smp888_ltk_request_event(ID_HANDLE, 0, 0));
+            let _ = pump_once(0);
+            if fake.sent_opcodes().last() != Some(&op::HCI_LE_LTK_REQUEST_NEGATIVE_REPLY) {
+                return Err("a blocked key was used");
+            }
+            fake.enqueue_event(Event {
+                code: EventCode::DisconnectionComplete as u8,
+                params: alloc::vec![0x00, 0x47, 0x00, 0x13],
+            });
+            let _ = pump_once(0);
+
+            // An address that the controller has resolved comes with a type
+            // that says so.
+            let mut resolved =
+                random_connection(ID_HANDLE, [0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5], 1);
+            resolved.params[5] = 0x03;
+            fake.enqueue_event(resolved);
+            let _ = pump_once(0);
+            if peer_of(ID_HANDLE) != Some(ID_PEER) {
+                return Err("a resolved address was not taken for the identity");
+            }
+            fake.enqueue_event(Event {
+                code: EventCode::DisconnectionComplete as u8,
+                params: alloc::vec![0x00, 0x47, 0x00, 0x13],
+            });
+            let _ = pump_once(0);
+
+            // Connecting to the identity calls the address last seen.
+            let mut address = [0u8; 6];
+            address.copy_from_slice(&ID_PEER[1..]);
+            if central_connect(0, crate::gap::PeerAddressType::Random, address).is_err() {
+                return Err("the connect did not start");
+            }
+            let create = fake
+                .sent_commands()
+                .into_iter()
+                .rfind(|c| c.opcode == op::HCI_LE_CREATE_CONNECTION);
+            // Peer_Address_Type and Peer_Address follow the scan parameters
+            // and the filter policy (§7.8.12).
+            if create.is_none_or(|c| c.params[5] != 1 || c.params[6..12] != ID_RPA) {
+                return Err("the peer was not called at its private address");
+            }
+            fake.enqueue_event(random_connection(ID_HANDLE, ID_RPA, 0x00));
+            let _ = pump_once(0);
+            if peer_of(ID_HANDLE) != Some(ID_PEER) {
+                return Err("the new link does not go by its peer's identity");
+            }
+
+            // BLOCK_DEVICE names the identity; a private address is no way
+            // round it.
+            let mut block = ID_PEER[1..].to_vec();
+            block.push(0x02);
+            let _ = crate::mgmt::handle(&mgmt_frame(0x0026, 0, &block));
+            let drops = || {
+                fake.sent_opcodes()
+                    .iter()
+                    .filter(|o| **o == op::HCI_DISCONNECT)
+                    .count()
+            };
+            let before = drops();
+            fake.enqueue_event(random_connection(ID_HANDLE + 1, ID_RPA, 0x01));
+            let _ = pump_once(0);
+            if peer_of(ID_HANDLE + 1).is_some() || drops() != before + 1 {
+                return Err("a blocked peer was let in under a private address");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!("bluetooth/pump", smoke_pump_peer_goes_by_its_identity);
+
+    /// Discovery reports a known peer under its identity, and others as
+    /// they advertise.
+    fn smoke_pump_discovery_reports_identities() -> TestResult {
+        run_fixture(|| {
+            let fake = Arc::new(ScriptedTransport::new());
+            central_bring_up(fake.clone())?;
+            let _ = identity::add(0, id_irk(ID_PEER));
+            let other = [0xAB, 0xFB, 0x0D, 0x94, 0x81, 0x70];
+            let _ = with_core(0, |core| {
+                core.central.note_parameters_sent();
+                core.central.note_scanning();
+            });
+            for address in [ID_RPA, other] {
+                let mut params = alloc::vec![0x02, 0x01, 0x00, 0x01];
+                params.extend_from_slice(&address);
+                params.extend_from_slice(&[0x00, 0xC4]);
+                fake.enqueue_event(Event {
+                    code: EventCode::LeMeta as u8,
+                    params,
+                });
+            }
+            let _ = pump_once(0);
+            let found: Vec<(u8, [u8; 6])> = with_core(0, |core| {
+                core.central
+                    .peers
+                    .iter()
+                    .map(|p| (p.address_type, p.address))
+                    .collect()
+            })
+            .unwrap_or_default();
+            let mut address = [0u8; 6];
+            address.copy_from_slice(&ID_PEER[1..]);
+            if found != [(1, address), (1, other)] {
+                return Err("the peers were not reported under their identities");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!("bluetooth/pump", smoke_pump_discovery_reports_identities);
+
+    /// Bring a pairing that this side starts on `handle` to where the peer
+    /// hands out its keys.
+    fn pair_to_distribution(fake: &ScriptedTransport, handle: u16) -> Result<(), &'static str> {
+        if smp_initiate_pairing(0, handle) != Some(Ok(())) {
+            return Err("the pairing did not start");
+        }
+        let response = smp::PairingFeatureExchange {
+            io_capability: smp::IoCapability::NoInputNoOutput as u8,
+            oob_data_flag: 0,
+            auth_req: smp::AUTH_BONDING | smp::AUTH_SC,
+            max_encryption_key_size: 16,
+            initiator_key_distribution: 0x06,
+            responder_key_distribution: 0x06,
+        }
+        .encode(smp::SMP_PAIRING_RESPONSE);
+        let acl = smp888_acl(handle, response.code, &response.payload);
+        let _ = smp888_step_acls(fake, &[acl], handle);
+        // As after the last DHKey Check.
+        let ready = with_core(0, |core| {
+            match core.connection_mut(handle).and_then(|c| c.smp.as_mut()) {
+                Some(SmpSession::Initiator(i)) => {
+                    i.state = smp::PairingState::AuthComplete;
+                    true
+                }
+                _ => false,
+            }
+        });
+        if ready != Some(true) {
+            return Err("the pairing ended early");
+        }
+        smp888_replenish(fake, handle);
+        fake.enqueue_event(smp888_encryption_change_event(handle, 0, 1));
+        let _ = pump_once(0);
+        Ok(())
+    }
+
+    /// The identity `peer` hands out, as SMP PDUs.
+    fn identity_acls(handle: u16, irk: &[u8; 16], peer: &[u8; 7]) -> [Vec<u8>; 3] {
+        [
+            smp888_acl(handle, smp::SMP_IDENTITY_INFORMATION, irk),
+            smp888_acl(handle, smp::SMP_IDENTITY_ADDRESS_INFORMATION, peer),
+            smp888_acl(handle, smp::SMP_SIGNING_INFORMATION, &[0xD0; 16]),
+        ]
+    }
+
+    /// A peer that pairs from a private address goes by the identity it
+    /// names from then on. Nobody else can name it after that: its keys stay
+    /// until userspace removes them, all at once.
+    fn smoke_pump_pairing_gives_an_identity() -> TestResult {
+        MGMT_CAPTURED.lock().clear();
+        let previous = narf_filesystem::bluetooth::install_mgmt_event_sink(mgmt_capture_sink);
+        let result = run_fixture(|| {
+            test_entropy::install_stream(0x0123_4567_89AB_CDEF);
+            let fake = Arc::new(ScriptedTransport::new());
+            central_bring_up(fake.clone())?;
+            set_bondable(true);
+            exchange_identities();
+            let reported = |event: u16, body: &[u8]| {
+                MGMT_CAPTURED.lock().iter().any(|e| {
+                    e.len() > 6 && u16::from_le_bytes([e[0], e[1]]) == event && e[6..] == *body
+                })
+            };
+            fake.enqueue_event(random_connection(ID_HANDLE, ID_RPA, 0x00));
+            let _ = with_core(0, |core| {
+                core.central.peers.push(crate::gap::DiscoveredPeer {
+                    address_type: 0x01,
+                    address: ID_RPA,
+                    last_rssi: -40,
+                    event_type: 0x00,
+                    ad_data: alloc::vec![0x02, 0x01, 0x06],
+                });
+                core.central.note_connecting()
+            });
+            let _ = pump_once(0);
+            // DEVICE_CONNECTED: this side connected, with what the peer
+            // advertised.
+            let mut connected = ID_RPA.to_vec();
+            connected.extend_from_slice(&[0x02, 0x08, 0, 0, 0, 0x03, 0x00, 0x02, 0x01, 0x06]);
+            if !reported(0x000b, &connected) {
+                return Err("the link was not reported with the advertised data");
+            }
+            pair_to_distribution(&fake, ID_HANDLE)?;
+            let acls = identity_acls(ID_HANDLE, &ID_IRK, &ID_PEER);
+            let out = smp888_step_acls(&fake, &acls, ID_HANDLE);
+            if peer_of(ID_HANDLE) != Some(ID_PEER) || has_bond(0, &ID_PEER) != Some(true) {
+                return Err("the peer does not go by the identity it named");
+            }
+            let mut on_air = [1u8; 7];
+            on_air[1..].copy_from_slice(&ID_RPA);
+            if identity::resolve(0, &on_air) != ID_PEER || bond_count(0) != Some(1) {
+                return Err("the peer's key was not kept");
+            }
+            // NEW_CSRK: to be kept, the identity address and its type, whose
+            // key of an unauthenticated pairing it is, and the key.
+            let csrk = |owner: u8, key: &[u8]| {
+                let mut body = alloc::vec![1u8];
+                body.extend_from_slice(&ID_PEER[1..]);
+                body.extend_from_slice(&[0x02, owner]);
+                body.extend_from_slice(key);
+                reported(0x0019, &body)
+            };
+            let own = out
+                .iter()
+                .find(|pdu| pdu.first() == Some(&smp::SMP_SIGNING_INFORMATION));
+            if !csrk(0x01, &[0xD0; 16]) || !own.is_some_and(|pdu| csrk(0x00, &pdu[1..])) {
+                return Err("the signing keys were not reported");
+            }
+
+            // Another device under a private address claims to be that peer.
+            let stranger = [0x01, 0x02, 0x03, 0x04, 0x05, 0x46];
+            let handle = ID_HANDLE + 1;
+            fake.enqueue_event(random_connection(handle, stranger, 0x00));
+            let _ = with_core(0, |core| core.central.note_connecting());
+            let _ = pump_once(0);
+            pair_to_distribution(&fake, handle)?;
+            let acls = identity_acls(handle, &[0x66; 16], &ID_PEER);
+            let out = smp888_step_acls(&fake, &acls, handle);
+            if out
+                != [alloc::vec![
+                    smp::SMP_PAIRING_FAILED,
+                    smp::SMP_FAILED_KEY_REJECTED
+                ]]
+            {
+                return Err("another peer's identity was taken");
+            }
+            if !reported(0x0011, &[0x01, 0x02, 0x03, 0x04, 0x05, 0x46, 0x02, 0x05]) {
+                return Err("the failed pairing was not reported");
+            }
+            let kept = identity::by_address(0, &ID_PEER).map(|irk| irk.key);
+            if kept != Some(ID_IRK) || bond_count(0) != Some(1) {
+                return Err("a pairing changed another peer's keys");
+            }
+
+            // A blocked IRK ends the pairing as well.
+            identity::set_blocked(0, [(KeyKind::Identity as u8, [0x66; 16])].into_iter());
+            pair_to_distribution(&fake, handle)?;
+            let acls = identity_acls(handle, &[0x66; 16], &[0, 9, 9, 9, 9, 9, 9]);
+            let out = smp888_step_acls(&fake, &acls[..1], handle);
+            if out
+                != [alloc::vec![
+                    smp::SMP_PAIRING_FAILED,
+                    smp::SMP_FAILED_INVALID_PARAMETERS
+                ]]
+            {
+                return Err("a blocked key was taken from a peer");
+            }
+
+            // Unpairing takes everything, and only once.
+            if unpair(0, &ID_PEER) != Some(true)
+                || unpair(0, &ID_PEER) != Some(false)
+                || bond_count(0) != Some(0)
+                || identity::by_address(0, &ID_PEER).is_some()
+            {
+                return Err("unpairing left a key behind");
+            }
+            Ok(())
+        });
+        if let Some(prev) = previous {
+            narf_filesystem::bluetooth::install_mgmt_event_sink(prev);
+        }
+        result
+    }
+    kernel_test_in!("bluetooth/pump", smoke_pump_pairing_gives_an_identity);
+
+    /// Of two peers that name one identity at the same time, the first to end
+    /// its pairing has it. The other's ends without a key.
+    fn smoke_pump_an_identity_is_given_once() -> TestResult {
+        run_fixture(|| {
+            test_entropy::install_stream(0x0123_4567_89AB_CDEF);
+            let fake = Arc::new(ScriptedTransport::new());
+            central_bring_up(fake.clone())?;
+            set_bondable(true);
+            exchange_identities();
+            let late = ID_HANDLE + 1;
+            for (handle, address) in [(ID_HANDLE, ID_RPA), (late, [1, 2, 3, 4, 5, 0x46])] {
+                fake.enqueue_event(random_connection(handle, address, 0x00));
+                let _ = with_core(0, |core| core.central.note_connecting());
+                let _ = pump_once(0);
+                pair_to_distribution(&fake, handle)?;
+            }
+            // The late one names the identity first, and still owes a key.
+            let [irk, address, csrk] = identity_acls(late, &[0x66; 16], &ID_PEER);
+            if !smp888_step_acls(&fake, &[irk, address], late).is_empty() {
+                return Err("a pairing did not wait for the peer's last key");
+            }
+            let acls = identity_acls(ID_HANDLE, &ID_IRK, &ID_PEER);
+            let _ = smp888_step_acls(&fake, &acls, ID_HANDLE);
+            if peer_of(ID_HANDLE) != Some(ID_PEER) {
+                return Err("the peer does not go by the identity it named");
+            }
+            smp888_replenish(&fake, ID_HANDLE);
+            let out = smp888_step_acls(&fake, &[csrk], late);
+            if out
+                != [alloc::vec![
+                    smp::SMP_PAIRING_FAILED,
+                    smp::SMP_FAILED_KEY_REJECTED
+                ]]
+            {
+                return Err("an identity was given twice");
+            }
+            let kept = identity::by_address(0, &ID_PEER).map(|irk| irk.key);
+            if kept != Some(ID_IRK) || bond_count(0) != Some(1) || peer_of(late) == Some(ID_PEER) {
+                return Err("a pairing changed another peer's keys");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!("bluetooth/pump", smoke_pump_an_identity_is_given_once);
+
+    /// With privacy, scans and connects go out under one resolvable private
+    /// address, which pairings are computed over, and take a new one when it
+    /// has run out. A controller that makes its own says which it used.
+    fn smoke_pump_goes_out_under_a_private_address() -> TestResult {
+        run_fixture(|| {
+            test_entropy::install_stream(0x0123_4567_89AB_CDEF);
+            let fake = Arc::new(ScriptedTransport::new());
+            central_bring_up(fake.clone())?;
+            exchange_identities();
+            let programmed = || -> Vec<[u8; 6]> {
+                fake.sent_commands()
+                    .into_iter()
+                    .filter(|c| c.opcode == op::HCI_LE_SET_RANDOM_ADDRESS)
+                    .filter_map(|c| c.params.first_chunk::<6>().copied())
+                    .collect()
+            };
+            let last = |opcode: u16| {
+                fake.sent_commands()
+                    .into_iter()
+                    .rfind(|c| c.opcode == opcode)
+                    .map(|c| c.params)
+                    .unwrap_or_default()
+            };
+            if central_start_scan(0, gap::ScanParameters::default()).is_err() {
+                return Err("the scan did not start");
+            }
+            let addresses = programmed();
+            let [first] = addresses[..] else {
+                return Err("the scan has no address of its own");
+            };
+            // Own_Address_Type (§7.8.10) random.
+            if !identity::irk_matches(&[0x5E; 16], &first)
+                || last(op::HCI_LE_SET_SCAN_PARAMETERS).get(5) != Some(&1)
+            {
+                return Err("the scan does not go out under a private address");
+            }
+            // The scan does not come about; a connect uses the same address.
+            fake.enqueue_event(cc(op::HCI_LE_SET_SCAN_PARAMETERS, &[0x0C]));
+            let _ = pump_once(0);
+            let mut peer = [0u8; 6];
+            peer.copy_from_slice(&ID_PEER[1..]);
+            let connect = || central_connect(0, crate::gap::PeerAddressType::Random, peer).is_ok();
+            // Own_Address_Type (§7.8.12) random.
+            if !connect()
+                || programmed().len() != 1
+                || last(op::HCI_LE_CREATE_CONNECTION).get(12) != Some(&1)
+            {
+                return Err("the connect does not go out under the same address");
+            }
+            fake.enqueue_event(random_connection(ID_HANDLE, peer, 0x00));
+            let _ = pump_once(0);
+            let own = |handle| {
+                with_core(0, |core| core.connection(handle).map(|c| c.own_on_air)).flatten()
+            };
+            if own(ID_HANDLE) != Some(le_address(1, &first)) {
+                return Err("the link does not know this side's address");
+            }
+
+            identity::expire_own_rpa(0);
+            if !connect() {
+                return Err("the second connect did not start");
+            }
+            let addresses = programmed();
+            let [_, second] = addresses[..] else {
+                return Err("the address outlived its time");
+            };
+            if second == first || !identity::irk_matches(&[0x5E; 16], &second) {
+                return Err("the new address is no other one");
+            }
+            // LE Enhanced Connection Complete with Local_Resolvable_Private_
+            // Address (§7.7.65.10).
+            let mut params = alloc::vec![0x0A, 0x00, 0x48, 0x00, 0x00, 0x01];
+            params.extend_from_slice(&[0xE0, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5]);
+            params.extend_from_slice(&[1, 2, 3, 4, 5, 0x46]);
+            params.extend_from_slice(&[0; 6]);
+            params.extend_from_slice(&[0x28, 0, 0, 0, 0xF4, 0x01, 0]);
+            fake.enqueue_event(Event {
+                code: EventCode::LeMeta as u8,
+                params,
+            });
+            let _ = pump_once(0);
+            if own(0x0048) != Some([1, 1, 2, 3, 4, 5, 0x46]) {
+                return Err("the controller's own address was not taken");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!(
+        "bluetooth/pump",
+        smoke_pump_goes_out_under_a_private_address
+    );
+
+    /// A full bond store refuses a new peer's pairing and takes a bonded
+    /// one's. A legacy key serves one side of the link, next to the key for
+    /// the other.
+    fn smoke_bond_store_keeps_what_it_has() -> TestResult {
+        let peer = |n: usize| {
+            let mut addr = [0u8; 7];
+            addr[1..3].copy_from_slice(&(n as u16).to_le_bytes());
+            addr
+        };
+        let mut store = BondStore::new();
+        let half = |role, ltk| Bond {
+            role,
+            ..id_bond(peer(0), ltk)
+        };
+        let _ = store.store(half(KeyRole::Central, [1; 16]));
+        let _ = store.store(half(KeyRole::Peripheral, [2; 16]));
+        let ltk = |store: &BondStore, role| store.lookup(&peer(0), role).map(|b| b.ltk);
+        if store.len() != 2
+            || ltk(&store, KeyRole::Central) != Some([1; 16])
+            || ltk(&store, KeyRole::Peripheral) != Some([2; 16])
+        {
+            return TestResult::Fail("a legacy key took the place of the other side's");
+        }
+        let _ = store.store(half(KeyRole::Both, [3; 16]));
+        if store.len() != 1 || ltk(&store, KeyRole::Central) != Some([3; 16]) {
+            return TestResult::Fail("a new key did not replace both old ones");
+        }
+        let full =
+            (0..crate::bond_store::MAX_BONDS).all(|n| store.store(id_bond(peer(n), [n as u8; 16])));
+        let one_more = peer(crate::bond_store::MAX_BONDS);
+        if !full
+            || store.has_room_for(&one_more)
+            || store.store(id_bond(one_more, [9; 16]))
+            || !store.has_room_for(&peer(7))
+            || !store.store(id_bond(peer(7), [9; 16]))
+            || store.len() != crate::bond_store::MAX_BONDS
+        {
+            return TestResult::Fail("a full store did not keep what it has");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/pump", smoke_bond_store_keeps_what_it_has);
 
     /// The discovery tables forget the peer known longest rather than
     /// grow with every address that advertises.

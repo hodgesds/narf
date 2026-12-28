@@ -52,6 +52,15 @@ extern crate alloc;
 /// device init. `loopback_net_init` registers the namespace's own `lo`
 /// (ifindex 1, down, no address); every other device is moved in explicitly.
 pub fn create_network_namespace(net_ns_id: u64) {
+    create_network_namespace_from(net_ns_id, 0);
+}
+
+/// [`create_network_namespace`] by a task of namespace `creator`, whose settings the
+/// new one may start with (`net.core.devconf_inherit_init_net`).
+pub fn create_network_namespace_from(net_ns_id: u64, creator: u64) {
+    if net_ns_id != 0 {
+        narf_lib::sysctl::ipv6::init_namespace(net_ns_id, creator);
+    }
     iface::create_namespace_loopback(net_ns_id);
 }
 
@@ -93,6 +102,9 @@ pub fn release_network_namespace(net_ns_id: u64) {
     xfrm::remove_namespace(net_ns_id);
     netfilter::namespace::remove(net_ns_id);
     iface::release_namespace(net_ns_id);
+    ipv6::conf::remove_namespace(net_ns_id);
+    narf_lib::sysctl::ipv6::remove_namespace(net_ns_id);
+    netlink_route::addrlabel_remove_namespace(net_ns_id);
     // Last, so that nothing above gives it an id again.
     netlink_route::nsid::removed_namespace(net_ns_id);
 }
@@ -135,6 +147,8 @@ pub mod ip_local;
 pub mod ip_output;
 pub mod ipv4;
 pub mod ipv6;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_conf_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod ipv6_limits_tests;
 #[cfg(any(test, feature = "kernel-test"))]

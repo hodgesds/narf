@@ -35,6 +35,7 @@ pub unsafe fn disable_interrupts() {
 /// context where it is safe for interrupts to fire (no IRQ-unsafe lock held).
 #[inline(always)]
 pub unsafe fn enable_interrupts() {
+    narf_lib::lockdep::irqs_on();
     compiler_fence(Ordering::SeqCst);
     // SAFETY: `STI` sets IF=1. Caller-side invariant: IDT is installed.
     unsafe {

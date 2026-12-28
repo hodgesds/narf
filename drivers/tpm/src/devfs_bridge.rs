@@ -552,8 +552,8 @@ impl FileOps for DevTpmRm0 {
 /// (`drivers/char/tpm/tpm-chip.c:319`).
 pub fn register_dev_nodes() {
     narf_filesystem::register_tpm(
-        Arc::new(DevTpm0::new()) as Arc<dyn narf_filesystem::FileOps>,
-        Arc::new(DevTpmRm0::new()) as Arc<dyn narf_filesystem::FileOps>,
+        narf_lib::sync::shared_arc(DevTpm0::new()) as Arc<dyn narf_filesystem::FileOps>,
+        narf_lib::sync::shared_arc(DevTpmRm0::new()) as Arc<dyn narf_filesystem::FileOps>,
     );
 }
 

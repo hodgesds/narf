@@ -14,7 +14,7 @@
 
 use super::*;
 use alloc::{string::String, sync::Arc, vec::Vec};
-use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
+use narf_lib::sync::SharedRegistryLock;
 use narf_net::netlink_generic::{publish_event, RequestContext};
 use zeroize::Zeroizing;
 

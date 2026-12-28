@@ -56,7 +56,6 @@
 extern crate alloc;
 
 use alloc::string::String;
-use alloc::sync::Arc;
 
 use narf_firmware_fdt as fdt;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -235,7 +234,8 @@ impl<I: Mmio32> WatchdogDevice for Bcm2835Watchdog<I> {
         // Linux's keepalive ping re-runs start with the
         // programmed timeout. Never armed: nothing to reload,
         // and arming here would invent a timeout.
-        if let Some(secs) = *self.timeout.lock() {
+        let secs = *self.timeout.lock();
+        if let Some(secs) = secs {
             self.start(secs);
         }
     }
@@ -310,7 +310,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
         },
     };
     // SAFETY: mmio is the exclusively-claimed window above.
-    let dev = Arc::new(Bcm2835Watchdog::new(unsafe { RealMmio::new(mmio) }));
+    let dev = narf_lib::sync::shared_arc(Bcm2835Watchdog::new(unsafe { RealMmio::new(mmio) }));
     let _ = writeln!(
         narf_console::Writer,
         "  bcm2835-wdt: {} @ {:#x} (running: {})",

@@ -71,6 +71,44 @@ mod smokes {
     }
     kernel_test_in!("drivers/backlight", smoke_backlight_registry_add_remove);
 
+    /// The graphics domain registers the panel; sysfs and the brightness keys
+    /// use it, and the last of them drops it.
+    fn smoke_backlight_of_another_domain_is_shared() -> TestResult {
+        use narf_lib::id::DomainId;
+        use narf_scheduler::domain_scope::BuiltinDomainScope;
+
+        __reset_all_for_test();
+        {
+            let _graphics = BuiltinDomainScope::enter(DomainId::DRIVER_2);
+            let _ = register_backlight(narf_lib::sync::shared_arc(MockPanel {
+                name: "mock_bl0",
+                kind: BacklightKind::Raw,
+                max: 100,
+                level: AtomicU32::new(0),
+                set_count: AtomicU32::new(0),
+            }));
+        }
+        let verdict = {
+            let _caller = BuiltinDomainScope::enter(DomainId::USERSPACE_K);
+            let listed = backlight_devices();
+            let shared = listed.len() == 1
+                && narf_memory::is_shared(listed.as_slice())
+                && narf_memory::is_shared(&*listed[0]);
+            unregister_backlight("mock_bl0");
+            shared && backlight_device("mock_bl0").is_none()
+        };
+        __reset_all_for_test();
+        if verdict {
+            TestResult::Pass
+        } else {
+            TestResult::Fail("a panel is the memory of the driver that registered it")
+        }
+    }
+    kernel_test_in!(
+        "drivers/backlight",
+        smoke_backlight_of_another_domain_is_shared
+    );
+
     // ── 2. ACPI video _BCL parse: [80,100, 0,10,…,100] → max=100 ──
 
     fn smoke_acpi_video_bcl_parse() -> TestResult {
@@ -147,13 +185,12 @@ mod smokes {
         if led_device("platform::power").is_none() {
             return TestResult::Fail("LED not found after register");
         }
-        // Update (replace) with a new device of same name.
+        // A new device of the same name gets a name of its own.
         let led2 = Arc::new(SimpleLed::brightness_led("platform::power"));
         register_led(led2.clone() as Arc<dyn LedDevice>);
-        // Still only one entry.
         let count = crate::leds::led_devices().len();
-        if count != 1 {
-            return TestResult::Fail("duplicate name should replace, not duplicate");
+        if count != 2 || led_device("platform::power_1").is_none() {
+            return TestResult::Fail("a second LED of a name should be there beside the first");
         }
         // Unregister.
         unregister_led("platform::power");

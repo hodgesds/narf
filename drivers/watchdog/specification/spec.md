@@ -40,7 +40,8 @@ their governors, and probing SBSA/SP805 watchdogs (see §8).
 - `WatchdogInfo { identity, min_timeout, max_timeout, timeout,
   bootstatus, timeleft }`; `WatchdogInfo::new(identity)` has a 30 s
   timeout and claims nothing else.
-- `register_watchdog(Arc<dyn WatchdogDevice>)`,
+- `register_watchdog(Arc<dyn WatchdogDevice>)`, the device in shared
+  memory (`narf_lib::sync::shared_arc`),
   `unregister_watchdog(name)`, `watchdog_devices()`,
   `watchdog_device(name)`.
 - `i6300esb::register_pci_driver()`: 8086:25ab, name

@@ -529,7 +529,7 @@ pub struct LegacyController {
     n_companions: u8,
     inner: IrqSafeSpinLock<Inner>,
     /// Supervisor waker, poked by the INTx handler.
-    waker: IrqSafeSpinLock<Option<core::task::Waker>>,
+    waker: narf_lib::waker_list::WakerSlot,
     irq_pending: AtomicBool,
     irq_count: AtomicU64,
     running: AtomicBool,
@@ -615,12 +615,10 @@ impl LegacyController {
             .map(|d| (d.root_port, d.speed))
     }
     fn kick(&self) {
-        if let Some(w) = self.waker.lock().as_ref() {
-            w.wake_by_ref();
-        }
+        self.waker.wake();
     }
-    fn register_waker(&self, w: core::task::Waker) {
-        *self.waker.lock() = Some(w);
+    fn register_waker(&self, w: &core::task::Waker) {
+        self.waker.set(w);
     }
 }
 
@@ -814,7 +812,7 @@ fn bring_up(
         n_ports,
         n_companions,
         inner: IrqSafeSpinLock::new(inner),
-        waker: IrqSafeSpinLock::new(None),
+        waker: narf_lib::waker_list::WakerSlot::new(),
         irq_pending: AtomicBool::new(false),
         irq_count: AtomicU64::new(0),
         running: AtomicBool::new(false),
@@ -4478,7 +4476,7 @@ async fn detach_bound(
 /// Per-controller supervisor: root + hub port polling,
 /// enumeration, HID pumping, disconnect detach.
 pub async fn supervisor(controller: Arc<LegacyController>) {
-    controller.register_waker(futures_waker().await);
+    controller.register_waker(&futures_waker().await);
     let mut bound: BTreeMap<u8, Bound> = BTreeMap::new();
     // Root port state: bound slot / companion-released /
     // failure retry time.
@@ -4490,15 +4488,10 @@ pub async fn supervisor(controller: Arc<LegacyController>) {
         // doorbell back.
         controller.ack_advance();
         controller.reap();
-        {
-            // Runtime phase (#4011 S4): the raw-HID pump is
-            // DRIVER_3; enumeration/bind/detach in this loop is
-            // the FRAME bind-all phase of the supervisor task.
-            let _scope = narf_scheduler::domain_scope::StackfulNestedScope::enter(
-                narf_lib::id::DomainId::DRIVER_3,
-            );
-            crate::hid::raw::pump_legacy(controller.id).await;
-        }
+        // Runtime phase (#4011 S4): the raw-HID pump is DRIVER_3;
+        // enumeration/bind/detach in this loop is the FRAME bind-all phase
+        // of the supervisor task.
+        crate::in_input_family(crate::hid::raw::pump_legacy(controller.id)).await;
         // The ports of a deauthorized or hub-less root hub, and disabled
         // ones, count as empty.
         let bus = crate::usbdev::legacy_busnum(controller.id);
@@ -4988,7 +4981,7 @@ mod legacy_tests {
                 advance_at: 0,
                 tt_clears: Vec::new(),
             }),
-            waker: IrqSafeSpinLock::new(None),
+            waker: narf_lib::waker_list::WakerSlot::new(),
             irq_pending: AtomicBool::new(false),
             irq_count: AtomicU64::new(0),
             running: AtomicBool::new(true),

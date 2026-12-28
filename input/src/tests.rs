@@ -2767,3 +2767,60 @@ fn smoke_input_prop_codes_match_linux() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("input", smoke_input_prop_codes_match_linux);
+
+/// A driver registers its device in its own protection domain, a client reads
+/// it in another, and a third drops it.
+fn smoke_evdev_device_of_a_driver_domain_is_shared() -> TestResult {
+    use crate::evdev::{DeviceCaps, EvdevEvent, EventType, ROUTER};
+    use narf_lib::id::DomainId;
+    use narf_scheduler::domain_scope::BuiltinDomainScope;
+
+    let (id, node) = {
+        let _driver = BuiltinDomainScope::enter(DomainId::DRIVER_3);
+        let mut caps = DeviceCaps::new();
+        caps.name = alloc::string::String::from("Domain test keyboard");
+        caps.add_key(crate::evdev::key::KEY_A);
+        ROUTER.register_device(caps)
+    };
+    let _client = BuiltinDomainScope::enter(DomainId::USERSPACE_K);
+    let shared =
+        narf_memory::is_shared(&*node) && narf_memory::is_shared(node.caps.name.as_bytes());
+    let listed = ROUTER.nodes().iter().any(|n| n.id == id);
+    let Some(reader) = ROUTER.open_reader(id) else {
+        ROUTER.unregister_device(id);
+        return TestResult::Fail("the device does not open");
+    };
+    {
+        // More events than one queue holds, from the driver's domain.
+        let _driver = BuiltinDomainScope::enter(DomainId::DRIVER_3);
+        for time in 0..600 {
+            node.dispatch(EvdevEvent {
+                time,
+                type_: EventType::Key,
+                code: crate::evdev::key::KEY_A,
+                value: (time % 2) as i32,
+            });
+            node.dispatch(EvdevEvent {
+                time,
+                type_: EventType::Syn,
+                code: crate::evdev::syn::SYN_REPORT,
+                value: 0,
+            });
+        }
+    }
+    let read = reader.poll_event().is_some();
+    ROUTER.unregister_device(id);
+    drop(reader);
+    drop(node);
+    if !shared || !listed {
+        return TestResult::Fail("an input device is the driver's own memory");
+    }
+    if !read {
+        return TestResult::Fail("a client of another domain reads no event");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "input/evdev",
+    smoke_evdev_device_of_a_driver_domain_is_shared
+);

@@ -99,6 +99,12 @@ surfaces (`scheduler`, `net`, `filesystem`, `acpi`, `aml`,
   constructed under the lock (including constructor arguments,
   evaluated after `lock()`) — lands shared whoever registered
   first.
+- A window belongs to the code that opened it. A domain, module or
+  BPF scope opened inside it allocates from its own domain and gives
+  the window back when it ends; an interrupt, a page fault of the
+  kernel and the foreign work of a waiter start without it. So a
+  callback under a registry guard does not turn a driver's private
+  memory into shared, uncharged memory.
 - **All** `IrqSafeSpinLock`s in the six surfaces convert (456
   registry statics plus every per-object interior lock: fs
   inode/dentry/superblock, GPU GEM/VM/card, socket, AML
@@ -114,8 +120,10 @@ surfaces (`scheduler`, `net`, `filesystem`, `acpi`, `aml`,
   (GPU platform owners/controllers/SMU/display, boot log, fs
   device-mapper/cgroup transition locks, …). Window depth is
   per-task state the scheduler saves/restores beside the domain
-  byte, so a guard held across `.await` neither leaks FRAME
-  routing to the next task nor loses it on resume.
+  byte, on a direct handoff as well, so a guard held across `.await`
+  neither leaks FRAME routing to the next task nor loses it on
+  resume. A future that enters its domain per poll carries the
+  windows of its inside itself (`CarriedWindows`).
 - Hot scheduler queues carry typed ownership instead of the
   window (no per-lock routing swap): `READY`/`WAKE_INBOX` are
   `ArenaDeque`, `PARKED` slots/capped and `TASK_AFFINITY` are
@@ -165,9 +173,12 @@ caller-routed heap:
   pages; on aarch64 there is no spare MTE tag for the TCB,
   so they stay untagged Normal memory. Both are stated
   degradations (`tcb_arena::stats`), not silent claims.
-  Buffers allocated before the provider installs are flagged
-  global-heap fallbacks and migrate into the arena on first
-  growth.
+  Buffers allocated before the provider installs, and those the
+  provider refuses later, are flagged fallbacks on the shared heap,
+  whatever domain asks, and migrate into the arena on first growth.
+  The arena's own lock is a leaf: it is not held while pages are
+  allocated and keyed, so a registry may grow under any lock that
+  the frame allocator and the page-attribute code do not take.
 - Migrated: `CapTable` slot buffers (birth and doubling
   growth), the scheduler authority `OWNERS` registry (heap
   `BTreeMap` → arena linear table; cold control path), the
@@ -247,7 +258,7 @@ stay in force, since the stack reads the frame that the driver owns.
 | transmit and its completions: `iface::send_on*`, `xmit_*`, `net_tx_action`, `complete_tx_timestamp` | `into_stack` |
 | workers of the net domain: watchdog, neighbour and FDB ageing, IPv6 GC, CAN timer, qdisc change | `into_stack` |
 | a driver's report: carrier, MTU, address, queues, registration and removal | `into_stack` and the guard of the interface registry |
-| virtio-net's pumps, USB network wake, the Wi-Fi watchdog step, ethtool's port identification | `narf_lib::sync::shared_alloc_polls` around every poll |
+| virtio-net's pumps, USB network wake, the Wi-Fi watchdog step, ethtool's port identification | `narf_lib::shared_alloc::SharedAllocFuture` around every poll |
 | messages to netlink and mgmt sockets, wakes of I/O waiters | a window in the sink |
 | rfkill, tun, vhost, wireless and Bluetooth registries | `SharedRegistryLock` |
 | a Bluetooth controller's core | `CoreScope`: the input domain's rights and a window |
@@ -262,4 +273,107 @@ the bytes that they take.
 
 A new entrance into the stack that can run in a driver's domain starts with
 `into_stack`. A driver task that shares its state with system calls wraps its
-future in `shared_alloc_polls`.
+future in `SharedAllocFuture`.
+
+## Device classes, block devices and algorithms
+
+A class registry is filled by a driver from its own domain and used by system
+calls, sysfs, workers and other drivers. What it takes in is shared memory, and
+its publish function says so with `narf_memory::debug_assert_shared`: a driver
+that builds the object with a plain `Arc::new` stops there, at its own call, and
+not in some later reader.
+
+| Registry | What is shared | Publish function |
+|---|---|---|
+| block devices, partitions, SCSI units | device, name, identity, metadata, statistics | `block::registry`, `partition`, `scsi_device::add` |
+| requests of a block device | what the driver allocates in `submit`, in a poll and in the drop, and the future itself | `disk_policy::PolicyGuard`, `dispatch::Entry` |
+| device-mapper tables | table, targets, devices, events | `dm::TableBuilder` |
+| loop, zram, nbd, sg, mtdblock | device, backing file, name | their `add` |
+| NVMe controllers | queues, namespaces and I/O path that a reset or rescan installs | `ControllerGuard` |
+| inline-encryption profiles | profile and driver operations | `CryptoProfile::new` |
+| crypto algorithms, templates, hardware random sources | implementation, description | `crypto::api::register`, `hwrng::register` |
+| virtio-crypto engine | queues, requests, sessions | `register_algs`, `HwQueue::post` |
+| clocks, PWM, regulators, DMA engines, TPMs, accelerators, I3C buses | provider, and the core's handles and names | their `register*` |
+| hwmon, cooling, LEDs and triggers, watchdogs, extcon, Type-C, PTP clocks | device, class object, event queues | their `register*` |
+| MTD devices, partitions, UBI, nvmem | device, operations, names | `MtdInfo::new_master`, `registry::add_device` |
+| firmware blobs | name, version, backing | `firmware::registry::publish` |
+| bound drivers | names, firmware records | `drivers::bound` |
+| devfs, debugfs, procfs, cgroup, RTC nodes | the file or directory | their `register*` |
+
+Key material is the opposite case. It is never shared, and whatever holds it
+enters its owner's domain to read, use, wipe and free it: `KeyBytes`,
+`CryptEngine` and the `KeyedTfm` of the blk-crypto fallback do that in KEYS.
+`narf_memory::OwnAllocScope` closes the windows that callers have open. The
+session cache of virtio-crypto recognises a key by a salted SHA-256 and keeps
+none.
+
+## Published attributes
+
+A driver publishes sysfs and debugfs files from its own domain, and system
+calls, uevents and other drivers use them.
+
+| Structure | Memory | Used by |
+|---|---|---|
+| `Kobject`, `AttrEvents`, debugfs directory, file and link nodes | shared (`shared_arc`), their tables in the TCB arena | every reader, any domain |
+| `show` / `store` / `read` / `write` / `mmap` callbacks | the box is shared; what it captured is the publisher's | run and dropped in the publisher's domain (`filesystem::published::Published`) |
+| the text of a `show` | shared copy | the reader |
+| an event that a socket hears (`uevent::Hearing`) | shared (`shared_arc`) | the socket's domain |
+| USB device records, interface, port, bus and authorization tables | shared (`SharedRegistryLock`) | the enumeration (FRAME), the supervisor (HOST), usbfs and sysfs writes (DRIVER_3 or the caller) |
+| Thunderbolt authorization and publication tables | shared (`SharedRegistryLock`) | the connection manager (HOST) and `authorized`, `key`, `boot_acl` writes |
+| `drm_dp_aux_dev` file | the file is shared; its channel is the registering driver's | transfers and the last drop run in the driver's domain |
+
+## Loadable modules
+
+Every `kernel_abi!` export runs in a shared-allocation window
+(`modules::kabi::KabiCrossing`), whoever calls it and on every backend. What it
+registers (driver matches, netdevs, blocks, algorithms, clocks, PM layers,
+their names and boxed callbacks) is read by system calls and by other drivers
+long after the module's scope is left. The exports that hand memory to the
+module itself take the domain from `caller_domain()`:
+
+| Export | Memory |
+|---|---|
+| `narf_kmalloc` | the caller's `domain_heap` window |
+| `narf_dma_alloc`, `narf_dma_alloc_mapped`, `narf_accel_dma_alloc` | pages labelled with the caller's domain |
+| `narf_txpool_create`, `narf_txpool_create_for`, `narf_netif_set_tx_frame_callback`, `narf_netif_publish_rings` | the frame pools of the caller's domain |
+
+A callback from an export into a module goes through the call gate. Its scope
+sets the window aside, so the module's allocations there are its own.
+
+Registries that built-in drivers use as well hold shared memory by type or at
+the constructor: the clock providers and handles, the per-interface sysctl
+values, the ends of an IPC ring, and the default IOMMU domain of a group.
+
+## Display, video, sound, input, USB and power
+
+These drivers run their files, pumps and service tasks in DRIVER_2 or DRIVER_3.
+Three rules decide where an object goes:
+
+- What another domain reads or clones is shared memory, and the function that
+  takes it checks that with `narf_memory::debug_assert_shared`.
+- What only the driver uses stays the driver's. Its tasks are spawned in its
+  domain, and whoever else calls it crosses into that domain first.
+- What the driver keeps in a file is dropped in its domain (`InstanceOwned`).
+
+| Object | Memory | Who enters what |
+|---|---|---|
+| mapping of a DRM, OA, fbdev, V4L2 or PCM file | frame list and owner shared (`shared_mmap_backing`) | the owner's drop enters the file's domain |
+| GPU jobs, fences, commits, presenter queues | the graphics domain's | tasks spawned there; power callbacks and last unmaps enter it |
+| DRM device, connectors, hwmon and debugfs nodes of a GPU | shared | checked by `drm_registry`; callbacks run in the publisher's domain |
+| GPU I2C buses | shared; the controller is the driver's | `GraphicsBus` enters DRIVER_2 for every transfer |
+| audio component of a display driver, pin callback of the codec | shared | each half enters the other's domain (`display_audio`) |
+| V4L2 nodes, their buffers and queued frames | shared | an ioctl's dispatch opens a window |
+| sound card backends and streams | the driver's | `DomainCard` and `DomainStream` enter DRIVER_3 for every call and the drop |
+| ALSA streams, PCM links, control clients, locks and user elements | shared (`SharedRegistryLock`, `SharedMutex`) | none |
+| evdev, joydev, mousedev, hidraw nodes, routes and sinks | shared | none |
+| HID transports; the driver on top | shared | the driver's probe, reports and drop run in DRIVER_3 (`hid_device`) |
+| usbfs file, claims and URBs | the file's (DRIVER_3); pipes shared | the engine task runs in DRIVER_3 |
+| xHCI endpoint tables, class driver bindings | shared | an input pump opens a window for them |
+| input device that an interrupt discovers (ALPS bare PS/2) | shared | registered by the driver's task |
+| power callbacks, subscribers, cooling devices, extensions | shared | the core enters the domain that the callback names |
+| Thunderbolt routers, tunnels, authorizations | shared | the connection manager's polls open a window |
+| backlight, I2C adapters and clients, platform event tables | shared | none |
+
+A driver that spawns a task over memory that its ioctls or its probe filled
+spawns it in that domain. A callback that the kernel makes under other rights
+starts with the domain's `enter()` or `call()`.

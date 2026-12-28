@@ -49,7 +49,7 @@ pub(crate) fn enter_storage() -> StorageScope {
     let domain =
         narf_scheduler::domain_scope::BuiltinDomainScope::enter(narf_lib::id::DomainId::BPF);
     StorageScope {
-        _shared: narf_lib::sync::SharedAllocScope::enter(),
+        _shared: narf_lib::shared_alloc::SharedAllocScope::enter(),
         _domain: domain,
     }
 }
@@ -59,7 +59,7 @@ pub(crate) fn enter_storage() -> StorageScope {
 #[must_use = "the storage scope ends when the guard is dropped"]
 pub(crate) struct StorageScope {
     /// Before the domain scope, so that it closes first.
-    _shared: narf_lib::sync::SharedAllocScope,
+    _shared: narf_lib::shared_alloc::SharedAllocScope,
     _domain: narf_scheduler::domain_scope::BuiltinDomainScope,
 }
 

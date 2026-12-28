@@ -556,8 +556,7 @@ pub fn register_isa_driver() {
                     description: chip.name(),
                     bus_loc: "isa",
                 });
-                use alloc::sync::Arc;
-                registry::register_device(Arc::new(It87Hwmon::new(
+                registry::register_device(narf_lib::sync::shared_arc(It87Hwmon::new(
                     chip, chip_id, idx, dat, ec_base,
                 )));
                 return;

@@ -33,14 +33,15 @@ use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
-use core::task::{Context, Poll, Waker};
+use core::task::{Context, Poll};
 
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
 use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
-use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::waker_list::WakerList;
+use narf_lib::shared_alloc::SharedAllocScope;
+use narf_lib::sync::{shared_arc, IrqSafeSpinLock, SharedRegistryLock};
+use narf_lib::waker_list::{WakerList, WakerSlot};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::engine::{Queue, Reply, Transport, XportError, XportFuture};
@@ -108,11 +109,13 @@ pub fn negotiate(offered: u64) -> Option<u64> {
 
 // ── requests ────────────────────────────────────────────────────────
 
-/// One posted request: its buffer and how it ended.
+/// One posted request: its buffer and how it ended. Shared memory: the
+/// owner posts it in its own protection domain, the handler completes it in
+/// DRIVER_4, and whoever reaps the queue next may free it.
 struct ReqState {
     state: AtomicU8,
     used: AtomicU32,
-    waker: IrqSafeSpinLock<Option<Waker>>,
+    waker: WakerSlot,
     /// Device-readable bytes then device-writable bytes. Locked only in
     /// process context.
     buf: IrqSafeSpinLock<DmaBuffer>,
@@ -123,9 +126,7 @@ struct ReqState {
 impl ReqState {
     fn finish(&self, state: u8) {
         self.state.store(state, Ordering::Release);
-        if let Some(w) = self.waker.lock().as_ref() {
-            w.wake_by_ref();
-        }
+        self.waker.wake();
     }
 }
 
@@ -159,10 +160,10 @@ struct HwQueue {
     notify_off: u64,
     vq: IrqSafeSpinLock<Option<Virtqueue>>,
     /// The posted request per chain-head descriptor.
-    slots: IrqSafeSpinLock<Vec<Option<Arc<ReqState>>>>,
+    slots: SharedRegistryLock<Vec<Option<Arc<ReqState>>>>,
     /// Requests the handler completed; their references are dropped in
     /// process context ([`HwQueue::reap`]).
-    done: IrqSafeSpinLock<Vec<Arc<ReqState>>>,
+    done: SharedRegistryLock<Vec<Arc<ReqState>>>,
     /// Owners waiting for descriptors.
     space: WakerList,
     irq: AtomicBool,
@@ -224,6 +225,7 @@ impl HwQueue {
         if total > MAX_REQUEST || out.is_empty() || in_len == 0 {
             return Err(XportError::TooLarge);
         }
+        let shared = SharedAllocScope::enter();
         let mut buf = self
             .regs
             .dma
@@ -249,14 +251,15 @@ impl HwQueue {
                 next: 0,
             },
         ];
-        let st = Arc::new(ReqState {
+        let st = shared_arc(ReqState {
             state: AtomicU8::new(POSTED),
             used: AtomicU32::new(0),
-            waker: IrqSafeSpinLock::new(None),
+            waker: WakerSlot::new(),
             buf: IrqSafeSpinLock::new(buf),
             out_len: out.len(),
             in_len,
         });
+        drop(shared);
         let mut g = self.vq.lock();
         let q = g.as_mut().ok_or(XportError::Dead)?;
         let Some(head) = q.add_buffer(&descs) else {
@@ -378,12 +381,7 @@ impl Future for ReqFuture {
                 this.q.reap();
                 return Poll::Ready(r);
             }
-            {
-                let mut w = st.waker.lock();
-                if !w.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
-                    *w = Some(cx.waker().clone());
-                }
-            }
+            st.waker.set(cx.waker());
             if this.q.process_used() > 0 {
                 continue;
             }
@@ -404,7 +402,7 @@ impl Future for ReqFuture {
 impl Drop for ReqFuture {
     fn drop(&mut self) {
         if let Some(st) = self.st.take() {
-            let w = st.waker.lock().take();
+            let w = st.waker.take();
             drop(w);
             drop(st);
             self.q.reap();
@@ -598,6 +596,9 @@ impl VirtioCryptoPci {
         device: BusDevice,
         cap: Cap<BusDeviceCap, Write>,
     ) -> Result<Self, VirtioPciError> {
+        // Every crypto user's domain walks the queues, and the handlers do
+        // in DRIVER_4.
+        let _shared = SharedAllocScope::enter();
         // SAFETY: bounded capability walk; caller owns the device.
         let caps = unsafe { discover(&device) }?;
         let dev_cap = caps
@@ -837,8 +838,8 @@ impl VirtioCryptoPci {
             regs: Arc::clone(regs),
             notify_off,
             vq: IrqSafeSpinLock::new(Some(vq)),
-            slots: IrqSafeSpinLock::new(slots),
-            done: IrqSafeSpinLock::new(Vec::with_capacity(size as usize)),
+            slots: SharedRegistryLock::new(slots),
+            done: SharedRegistryLock::new(Vec::with_capacity(size as usize)),
             space: WakerList::new(),
             irq: AtomicBool::new(irq),
             _ring: ring,
@@ -897,7 +898,8 @@ impl VirtioCryptoPci {
         // After the reset completes the device no longer reads or
         // writes any ring or buffer (§2.4).
         let _ = reset(&self.regs.common);
-        if let Some(mut st) = self.irq.lock().take() {
+        let st = self.irq.lock().take();
+        if let Some(mut st) = st {
             // SAFETY: the driver owns the device; handlers are removed
             // and synchronised below before their state is freed.
             unsafe { st.table.disable() };

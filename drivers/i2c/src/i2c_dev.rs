@@ -58,7 +58,7 @@ use narf_filesystem::sysfs::{
 };
 use narf_filesystem::uevent::UeventAction;
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::client::{self, I2cClient};
 use crate::msg_flags::*;
@@ -142,9 +142,9 @@ struct Published {
     node: Arc<I2cDevNode>,
 }
 
-static PUBLISHED: IrqSafeSpinLock<Vec<Arc<Published>>> = IrqSafeSpinLock::new(Vec::new());
-static CLIENT_DIRS: IrqSafeSpinLock<Vec<(Arc<I2cClient>, Arc<Kobject>)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static PUBLISHED: SharedRegistryLock<Vec<Arc<Published>>> = SharedRegistryLock::new(Vec::new());
+static CLIENT_DIRS: SharedRegistryLock<Vec<(Arc<I2cClient>, Arc<Kobject>)>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// The relative symlink sysfs stores for a link in directory `from_dir`
 /// to `to` (both `/sys/...`), as `kernfs_get_target_path` writes it: up

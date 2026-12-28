@@ -137,6 +137,17 @@ pub fn remove(index: usize, peer: &[u8; 7]) -> bool {
     true
 }
 
+/// Forget `peer` with its parameters (Linux `hci_conn_params_del`).
+pub fn forget_peer(index: usize, peer: &[u8; 7]) {
+    let mut reg = REGISTRY.lock();
+    let Some(ctrl) = reg.get_mut(&index) else {
+        return;
+    };
+    if ctrl.peers.remove(peer).is_some() {
+        ctrl.generation = ctrl.generation.wrapping_add(1);
+    }
+}
+
 /// Stop auto-connecting to every peer; returns the peers removed,
 /// in registry order.
 pub fn remove_all(index: usize) -> Vec<[u8; 7]> {

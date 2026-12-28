@@ -8,6 +8,7 @@ release-managed = true
 
 [dependencies]
 narf-lib = { path = "../lib", optional = true }
+narf-memory = { path = "../memory", optional = true }
 narf-capabilities = { path = "../capabilities", optional = true }
 narf-bus = { path = "../bus", optional = true }
 narf-console = { path = "../console", optional = true }
@@ -29,6 +30,7 @@ builtin = [
     "dep:async-trait", "dep:bitflags", "dep:narf-lib", "dep:narf-capabilities",
     "dep:narf-bus", "dep:narf-console", "dep:narf-drivers", "dep:narf-init",
     "dep:narf-io", "dep:narf-scheduler", "dep:narf-time", "dep:narf-firmware",
+    "dep:narf-memory",
 ]
 module = ["dep:narf-driver-macros", "dep:narf-module-rt"]
 intel-npu-no-builtin = []

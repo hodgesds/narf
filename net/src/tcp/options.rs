@@ -173,6 +173,11 @@ fn paws_wrap_cycles() -> u64 {
     narf_scheduler::narf_time::ns_to_cycles(TCP_PAWS_WRAP_SECS.saturating_mul(1_000_000_000))
 }
 
+/// `TCP_PAWS_MSL`, a minute, in TSC cycles.
+fn paws_msl_cycles() -> u64 {
+    narf_scheduler::narf_time::ns_to_cycles(60_000_000_000)
+}
+
 impl Default for OptionsState {
     fn default() -> Self {
         Self::new()
@@ -300,6 +305,15 @@ impl OptionsState {
             return false;
         }
         true
+    }
+
+    /// `tcp_paws_reject`, which has no tolerance. A peer that restarted may have
+    /// begun its clock anew, so `ts_recent` holds against a reset (`rst`) for
+    /// `TCP_PAWS_MSL` only.
+    pub fn paws_reject_strict(&self, peer_tsval: u32, now_cycles: u64, rst: bool) -> bool {
+        let age = now_cycles.saturating_sub(self.ts_recent_at_cycles);
+        let holds = !rst || age < paws_msl_cycles();
+        holds && self.paws_reject(peer_tsval, now_cycles, 0)
     }
 
     /// `tcp_store_ts_recent`: take the TSval of the peer's SYN, whatever it
@@ -520,6 +534,11 @@ mod tests {
         narf_kernel_test::kt_assert!(state.paws_reject(50, 0, 0));
         narf_kernel_test::kt_assert!(!state.paws_reject(100, 0, 0));
         narf_kernel_test::kt_assert!(!state.paws_reject(150, 0, 0));
+        // A minute later it holds no longer against a reset.
+        let minute = paws_msl_cycles();
+        narf_kernel_test::kt_assert!(state.paws_reject_strict(50, minute - 1, true));
+        narf_kernel_test::kt_assert!(!state.paws_reject_strict(50, minute, true));
+        narf_kernel_test::kt_assert!(state.paws_reject_strict(50, minute, false));
         narf_kernel_test::TestResult::Pass
     }
     narf_kernel_test::kernel_test_in!("net/tcp/options", paws_rejects_old_tsval);

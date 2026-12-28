@@ -392,6 +392,11 @@ IRQ-safe, drop-free WaitQueue notification; report I/O stays in task context.
 No GPIO/table/queue guard crosses an await. The GPIO registration remains owned
 by the pump, and its existing teardown unregisters the line. No report/protocol,
 button mapping or input-device capability behavior changes.
+Pumps, report workers and their power callbacks run in `DomainId::DRIVER_3`.
+The devices, transports and queues that evdev, hidraw or the USB supervisor
+reach are shared memory. An interrupt handler registers no device: the ALPS
+bare PS/2 mouse is registered by the i8042 task, as Linux does from
+`dev3_register_work`.
 
 ## 5. Architecture
 

@@ -34,7 +34,9 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use async_trait::async_trait;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::id::DomainId;
+use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock, SharedRegistryLock};
+use narf_scheduler::domain_scope::NestedDomainScope;
 
 /// `HID_MAX_DESCRIPTOR_SIZE`: the largest report descriptor accepted.
 pub const HID_MAX_DESCRIPTOR_SIZE: usize = 4096;
@@ -170,7 +172,7 @@ pub struct HidDevice {
     info: HidInfo,
     transport: Arc<dyn HidTransport>,
     alive: AtomicBool,
-    sinks: IrqSafeSpinLock<Vec<(u64, ReportSink)>>,
+    sinks: SharedRegistryLock<Vec<(u64, ReportSink)>>,
     next_sink: AtomicU32,
     driver: IrqSafeSpinLock<Option<Arc<dyn HidDriver>>>,
     /// `hdev->ll_open_count`.
@@ -233,16 +235,20 @@ impl HidDevice {
         }
         let driver = self.driver.lock().clone();
         if let Some(driver) = driver {
-            driver.report(data);
+            in_driver(move || {
+                driver.report(data);
+                drop(driver);
+            });
         }
     }
 
     /// Have the installed driver take the device. Returns whether it did.
     pub fn bind(self: &Arc<Self>) -> bool {
         let probe = *PROBE.lock();
-        let Some(driver) = probe.and_then(|probe| probe(self)) else {
+        let Some(driver) = probe.and_then(|probe| in_driver(|| probe(self))) else {
             return false;
         };
+        narf_memory::debug_assert_shared(&*driver);
         // `unregister` says that the device is gone before it takes the
         // driver, so one that comes later is dropped here.
         let late = {
@@ -254,7 +260,9 @@ impl HidDevice {
                 Some(driver)
             }
         };
-        late.is_none()
+        let bound = late.is_none();
+        in_driver(|| drop(late));
+        bound
     }
 
     /// `hid_hw_open`: someone reads the device; the first one opens it.
@@ -284,6 +292,7 @@ impl HidDevice {
     /// Subscribe to raw input reports. Returns the handle for
     /// [`HidDevice::unsubscribe`].
     pub fn subscribe(&self, sink: ReportSink) -> u64 {
+        narf_memory::debug_assert_shared(&*sink);
         let id = u64::from(self.next_sink.fetch_add(1, Ordering::Relaxed));
         self.sinks.lock().push((id, sink));
         id
@@ -303,7 +312,16 @@ pub enum Change {
 
 type ChangeHook = fn(&Arc<HidDevice>, Change);
 
-static DEVICES: IrqSafeSpinLock<Vec<Arc<HidDevice>>> = IrqSafeSpinLock::new(Vec::new());
+/// Call into the driver of a device. The transports are in several protection
+/// domains and the HID drivers are in one, the input domain, with their tasks.
+/// What a driver allocates in the call is shared memory: the event nodes, the
+/// attributes and the state that it makes are read from every domain.
+fn in_driver<R>(f: impl FnOnce() -> R) -> R {
+    let _scope = NestedDomainScope::enter(DomainId::DRIVER_3);
+    with_shared_alloc(f)
+}
+
+static DEVICES: SharedRegistryLock<Vec<Arc<HidDevice>>> = SharedRegistryLock::new(Vec::new());
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 static HOOK: IrqSafeSpinLock<Option<ChangeHook>> = IrqSafeSpinLock::new(None);
 static PROBE: IrqSafeSpinLock<Option<HidProbe>> = IrqSafeSpinLock::new(None);
@@ -332,14 +350,21 @@ fn notify(dev: &Arc<HidDevice>, change: Change) {
 
 /// Register a device the transport has bound (`hid_add_device`). The
 /// report descriptor is truncated to [`HID_MAX_DESCRIPTOR_SIZE`].
+///
+/// The transport may be in any protection domain; the device, its names and
+/// what the publisher makes of it are shared memory. `transport` is called
+/// from every domain, so it is built shared.
 pub fn register(mut info: HidInfo, transport: Arc<dyn HidTransport>) -> Arc<HidDevice> {
+    narf_memory::debug_assert_shared(&*transport);
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     info.report_descriptor.truncate(HID_MAX_DESCRIPTOR_SIZE);
+    let info = info.clone();
     let dev = Arc::new(HidDevice {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         info,
         transport,
         alive: AtomicBool::new(true),
-        sinks: IrqSafeSpinLock::new(Vec::new()),
+        sinks: SharedRegistryLock::new(Vec::new()),
         next_sink: AtomicU32::new(1),
         driver: IrqSafeSpinLock::new(None),
         opens: IrqSafeSpinLock::new(0),
@@ -365,7 +390,7 @@ pub fn unregister(dev: &Arc<HidDevice>) {
     DEVICES.lock().retain(|d| !Arc::ptr_eq(d, dev));
     dev.sinks.lock().clear();
     let driver = dev.driver.lock().take();
-    drop(driver);
+    in_driver(|| drop(driver));
     notify(dev, Change::Removed);
 }
 
@@ -382,4 +407,85 @@ pub fn __reset_for_test() {
     }
     *HOOK.lock() = None;
     NEXT_ID.store(1, Ordering::Relaxed);
+}
+
+#[cfg(feature = "kernel-test")]
+mod tests {
+    use super::*;
+    use core::sync::atomic::AtomicU8;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_lib::assert::current_domain;
+    use narf_scheduler::domain_scope::BuiltinDomainScope;
+
+    #[derive(Debug)]
+    struct Nowhere;
+    #[async_trait]
+    impl HidTransport for Nowhere {
+        async fn output_report(&self, _data: &[u8]) -> Result<usize, HidIoError> {
+            Err(HidIoError::Unsupported)
+        }
+        async fn raw_request(
+            &self,
+            _id: u8,
+            _buf: &mut [u8],
+            _kind: ReportType,
+            _set: bool,
+        ) -> Result<usize, HidIoError> {
+            Err(HidIoError::Unsupported)
+        }
+    }
+
+    static REPORTED_IN: AtomicU8 = AtomicU8::new(0);
+    static DROPPED_IN: AtomicU8 = AtomicU8::new(0);
+    struct Spy;
+    impl HidDriver for Spy {
+        fn report(&self, _data: &[u8]) {
+            REPORTED_IN.store(current_domain().raw(), Ordering::Release);
+        }
+    }
+    impl Drop for Spy {
+        fn drop(&mut self) {
+            DROPPED_IN.store(current_domain().raw(), Ordering::Release);
+        }
+    }
+
+    /// A transport of one domain registers the device, and one of another
+    /// hands it a report and takes it away: the driver runs in its own.
+    fn smoke_hid_driver_runs_in_the_input_domain() -> TestResult {
+        REPORTED_IN.store(0, Ordering::Release);
+        DROPPED_IN.store(0, Ordering::Release);
+        let dev = {
+            let _transport = BuiltinDomainScope::enter(DomainId::DRIVER_1);
+            let info = HidInfo {
+                bus: 3,
+                name: String::from("Domain test"),
+                report_descriptor: alloc::vec![0x05, 0x01],
+                ..HidInfo::default()
+            };
+            register(info, narf_lib::sync::shared_arc(Nowhere))
+        };
+        *dev.driver.lock() = Some(narf_lib::sync::shared_arc(Spy));
+        let shared = {
+            let _caller = BuiltinDomainScope::enter(DomainId::USERSPACE_K);
+            dev.report_in(&[1, 2, 3]);
+            let info = dev.info();
+            let shared = narf_memory::is_shared(&*dev)
+                && narf_memory::is_shared(info.name.as_bytes())
+                && narf_memory::is_shared(info.report_descriptor.as_slice());
+            unregister(&dev);
+            shared
+        };
+        if !shared {
+            return TestResult::Fail("a HID device is its transport's own memory");
+        }
+        let input = DomainId::DRIVER_3.raw();
+        if REPORTED_IN.load(Ordering::Acquire) != input {
+            return TestResult::Fail("a HID driver took a report outside the input domain");
+        }
+        if DROPPED_IN.load(Ordering::Acquire) != input {
+            return TestResult::Fail("a HID driver was dropped outside the input domain");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("input/hid", smoke_hid_driver_runs_in_the_input_domain);
 }

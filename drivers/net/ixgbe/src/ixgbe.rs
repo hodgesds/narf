@@ -3100,7 +3100,8 @@ impl Ixgbe {
         if !eee::eee_capable(self.did) {
             return Err(IxgbeError::UnsupportedDevice);
         }
-        let stored = match *self.eee_state.lock() {
+        let eee_state = *self.eee_state.lock();
+        let stored = match eee_state {
             Some(state) => state,
             None => match eee::default_state(self.did) {
                 Some(state) => state,
@@ -4715,7 +4716,9 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // PTP hardware clock (#4076): register before publishing the
     // datapath so ethtool ts_info never reports a clock index
     // that /dev/ptpN cannot open. Detach unregisters it.
-    let phc = narf_time::phc::register(Arc::new(IxgbePhcDevice(Arc::downgrade(&dev))));
+    let phc = narf_time::phc::register(narf_lib::sync::shared_arc(IxgbePhcDevice(Arc::downgrade(
+        &dev,
+    ))));
     dev.phc_index.store(phc as i32, Ordering::Release);
     narf_filesystem::devfs_ptp::register();
     dev.init_ipsec_offload();
@@ -4842,7 +4845,8 @@ async fn ixgbe_link_task(device: Arc<Ixgbe>) {
         if device.relink.swap(false, Ordering::AcqRel) {
             state.relink(&info);
         }
-        if let Some((mode, disabled)) = device.pause_request.lock().take() {
+        let pause_request = device.pause_request.lock().take();
+        if let Some((mode, disabled)) = pause_request {
             // Re-advertise and restart the link (Linux reinits).
             state.fc.requested_mode = mode;
             state.fc.disable_fc_autoneg = disabled;

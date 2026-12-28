@@ -66,6 +66,7 @@ pub struct IdRegistry<T> {
 impl<T> IdRegistry<T> {
     /// An empty registry. `const` so the two statics below need no lazy init.
     #[must_use]
+    #[track_caller]
     pub const fn new() -> Self {
         Self {
             entries: IrqSafeSpinLock::new(Vec::new()),
@@ -156,6 +157,7 @@ impl<T> IdRegistry<T> {
 }
 
 impl<T> Default for IdRegistry<T> {
+    #[track_caller]
     fn default() -> Self {
         Self::new()
     }

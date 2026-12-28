@@ -333,6 +333,23 @@ pub unsafe fn save() -> SavedPcid {
     SavedPcid(unsafe { cr::read_cr3() })
 }
 
+/// The root to run the kernel's own work on: FRAME's in place of another
+/// domain's clone, whose foreign slots are unmapped. Any other root stays, a
+/// process's above all, whose user half the interrupted code still needs.
+///
+/// # Safety
+/// As [`save`].
+#[inline]
+pub unsafe fn neutral() -> SavedPcid {
+    // SAFETY: the caller's contract.
+    let live = unsafe { save() };
+    // Domain `d` runs with PCID `d + 1` (`cr3_for_domain`).
+    match live.0 & PCID_MASK {
+        2..=16 => SavedPcid(cr3_for_domain(0) & !NOFLUSH),
+        _ => live,
+    }
+}
+
 /// Restore a previously-saved CR3. The noflush bit is added so the
 /// destination PCID's TLB entries are preserved.
 ///

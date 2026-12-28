@@ -540,7 +540,7 @@ pub fn fbdev_dpms(on: bool) {
         return;
     }
     WANTED.store(on, Ordering::Release);
-    let _ = narf_scheduler::spawn(async move {
+    let _ = crate::domain::spawn(async move {
         let _transition = TRANSITION.lock().await;
         let on = WANTED.load(Ordering::Acquire);
         let _ = crate::intel_gpu_kms::console_dpms_for_bar(&bar, on).await;
@@ -1674,7 +1674,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // stays identity-only, as before lane 1.
     let drm_count = crate::drm_registry::count() as u32;
     let card_name = alloc::format!("card{}", drm_count);
-    let intel_card = alloc::sync::Arc::new(crate::drm_devfs_bridge::IntelGpuCard::new(
+    let intel_card = narf_lib::sync::shared_arc(crate::drm_devfs_bridge::IntelGpuCard::new(
         card_name,
         device.id.vendor,
         device.id.device,

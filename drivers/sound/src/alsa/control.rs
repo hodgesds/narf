@@ -11,7 +11,10 @@ use alloc::{
 };
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_filesystem::{FsFuture, POLL_ERR, POLL_IN, POLL_NVAL, POLL_OUT};
-use narf_lib::{readiness::Readiness, sync::IrqSafeSpinLock};
+use narf_lib::{
+    readiness::Readiness,
+    sync::{shared_arc, SharedRegistryLock},
+};
 mod user;
 use narf_lib::mutex::Mutex;
 // Serializes resolution, ownership checks and mutations across open files.
@@ -27,7 +30,8 @@ struct Events {
 pub(crate) struct Control {
     card: u32,
     id: u64,
-    events: IrqSafeSpinLock<Events>,
+    /// Filled by the driver whose control changed, in its own domain.
+    events: SharedRegistryLock<Events>,
     ready: Readiness,
     active: AtomicBool,
     /// The card was removed.
@@ -41,8 +45,8 @@ impl core::fmt::Debug for Control {
     }
 }
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-static CLIENTS: IrqSafeSpinLock<Vec<Weak<Control>>> = IrqSafeSpinLock::new(Vec::new());
-static LOCKS: IrqSafeSpinLock<Vec<(u32, u32, u64, u32)>> = IrqSafeSpinLock::new(Vec::new());
+static CLIENTS: SharedRegistryLock<Vec<Weak<Control>>> = SharedRegistryLock::new(Vec::new());
+static LOCKS: SharedRegistryLock<Vec<(u32, u32, u64, u32)>> = SharedRegistryLock::new(Vec::new());
 pub(crate) fn changed(card: u32, id: ControlId) {
     // A byte control's size changes with its value: VALUE | INFO, as Linux
     // update_eld notifies the ELD control.
@@ -126,10 +130,10 @@ impl Drop for Control {
 }
 impl Control {
     pub(crate) fn new(card: u32) -> Arc<Self> {
-        let c = Arc::new(Self {
+        let c = shared_arc(Self {
             card,
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            events: IrqSafeSpinLock::new(Events {
+            events: SharedRegistryLock::new(Events {
                 subscribed: false,
                 queue: VecDeque::new(),
             }),
@@ -137,6 +141,7 @@ impl Control {
             active: AtomicBool::new(false),
             gone: AtomicBool::new(false),
         });
+        narf_memory::debug_assert_shared(&*c);
         CLIENTS.lock().push(Arc::downgrade(&c));
         c
     }

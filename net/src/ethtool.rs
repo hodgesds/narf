@@ -1354,7 +1354,7 @@ fn phys_id_start(name: &str, seconds: u32) -> nic::Result<()> {
     // and what the device control allocates is as shared as it would be
     // in a syscall.
     narf_scheduler::spawn_in_domain(
-        narf_lib::sync::shared_alloc_polls(async move {
+        narf_lib::shared_alloc::SharedAllocFuture::new(async move {
             let sleep = narf_scheduler::narf_time::sleep_ms;
             let stopped = |name: &str| {
                 cancel.load(Ordering::Acquire) || crate::iface::device_control(name).is_none()

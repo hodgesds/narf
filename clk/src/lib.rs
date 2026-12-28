@@ -64,7 +64,8 @@ use alloc::vec::Vec;
 
 use narf_capabilities::{CapKind, CapType};
 use narf_firmware_fdt as fdt;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{shared_arc, with_shared_alloc, SharedRegistryLock};
+use narf_scheduler::device_lock::DeviceLock;
 
 /// Why a clock operation failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,10 +110,12 @@ impl CapType for ClockCapType {
 ///
 /// The framework refcounts prepare/enable per resolved clock, so
 /// `prepare`/`enable` here run only on the 0→1 transition and
-/// `unprepare`/`disable` only on 1→0. Implementations must not
-/// re-enter the same [`Clock`] handle (the counts lock is held
-/// across the call); reaching a *parent* clock, as
-/// [`FixedFactorClock`] does, is fine.
+/// `unprepare`/`disable` only on 1→0. The call may wait for a
+/// firmware answer: the counts are under a [`DeviceLock`], which
+/// leaves interrupts on. It must not yield or park, and must not
+/// re-enter the same [`Clock`] handle; reaching a *parent* clock,
+/// as [`FixedFactorClock`] does, is fine. Unlike Linux's
+/// `clk_enable`, none of it is for an interrupt handler.
 pub trait ClockProvider: Send + Sync {
     /// Current rate in Hz, or [`ClockError::RateUnknown`] when
     /// the provider cannot state one.
@@ -132,8 +135,8 @@ pub trait ClockProvider: Send + Sync {
     }
 
     /// Prepare (Linux `clk_prepare`): may sleep in Linux; here it
-    /// runs under the counts lock and must be bounded register or
-    /// firmware work. Default: nothing to prepare.
+    /// is bounded register or firmware work. Default: nothing to
+    /// prepare.
     fn prepare(&self, _specifier: &[u32]) -> Result<(), ClockError> {
         Ok(())
     }
@@ -163,7 +166,7 @@ struct Inner {
     phandle: Option<u32>,
     specifier: Vec<u32>,
     provider: Arc<dyn ClockProvider>,
-    counts: IrqSafeSpinLock<Counts>,
+    counts: DeviceLock<Counts>,
 }
 
 /// A consumer's handle to one resolved clock. Clones share the
@@ -190,11 +193,11 @@ impl Clock {
     /// phandle (an ACPI-described firmware clock, a test mock).
     pub fn from_provider(provider: Arc<dyn ClockProvider>, specifier: Vec<u32>) -> Self {
         Self {
-            inner: Arc::new(Inner {
+            inner: shared_arc(Inner {
                 phandle: None,
                 specifier,
                 provider,
-                counts: IrqSafeSpinLock::new(Counts::default()),
+                counts: DeviceLock::new(Counts::default()),
             }),
         }
     }
@@ -231,7 +234,7 @@ impl Clock {
 
     /// Prepare this clock (Linux `clk_prepare`), refcounted.
     pub fn prepare(&self) -> Result<(), ClockError> {
-        let mut counts = self.inner.counts.lock();
+        let mut counts = self.inner.counts.lock_chained();
         if counts.prepare == 0 {
             self.inner.provider.prepare(&self.inner.specifier)?;
         }
@@ -243,7 +246,7 @@ impl Clock {
     /// unmatched unprepare is a no-op rather than an underflow:
     /// teardown paths stay total.
     pub fn unprepare(&self) {
-        let mut counts = self.inner.counts.lock();
+        let mut counts = self.inner.counts.lock_chained();
         if counts.prepare == 0 {
             return;
         }
@@ -256,7 +259,7 @@ impl Clock {
     /// Enable this clock's gate (Linux `clk_enable`),
     /// refcounted. Requires a held prepare, as in Linux.
     pub fn enable(&self) -> Result<(), ClockError> {
-        let mut counts = self.inner.counts.lock();
+        let mut counts = self.inner.counts.lock_chained();
         if counts.prepare == 0 {
             return Err(ClockError::NotPrepared);
         }
@@ -269,7 +272,7 @@ impl Clock {
 
     /// Drop one enable reference (Linux `clk_disable`).
     pub fn disable(&self) {
-        let mut counts = self.inner.counts.lock();
+        let mut counts = self.inner.counts.lock_chained();
         if counts.enable == 0 {
             return;
         }
@@ -319,14 +322,23 @@ impl Clock {
 // drops its cached handles; handles already handed out keep the
 // provider they resolved through (they are live consumers of it),
 // and new resolutions see the new provider.
+//
+// Providers and consumers are drivers of any protection domain, so
+// the tables, the handles and the providers made here are shared
+// memory.
 
-static PROVIDERS: IrqSafeSpinLock<Vec<(u32, Arc<dyn ClockProvider>)>> =
-    IrqSafeSpinLock::new(Vec::new());
-static HANDLES: IrqSafeSpinLock<Vec<(u32, Vec<u32>, Clock)>> = IrqSafeSpinLock::new(Vec::new());
+static PROVIDERS: SharedRegistryLock<Vec<(u32, Arc<dyn ClockProvider>)>> =
+    SharedRegistryLock::new(Vec::new());
+static HANDLES: SharedRegistryLock<Vec<(u32, Vec<u32>, Clock)>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// Register `provider` as the clock provider at DT phandle
 /// `phandle`, replacing any previous provider there.
+///
+/// Every consumer calls through it, in its own domain: `provider` is shared
+/// memory (`narf_lib::sync::shared_arc`).
 pub fn register_provider(phandle: u32, provider: Arc<dyn ClockProvider>) {
+    narf_memory::debug_assert_shared(&*provider);
     {
         let mut providers = PROVIDERS.lock();
         if let Some(slot) = providers.iter_mut().find(|(ph, _)| *ph == phandle) {
@@ -369,14 +381,15 @@ pub fn lookup(phandle: u32, specifier: &[u32]) -> Result<Clock, ClockError> {
         .find(|(ph, _)| *ph == phandle)
         .map(|(_, provider)| provider.clone())
         .ok_or(ClockError::Deferred)?;
-    let clock = Clock {
+    // The handle is cached for the consumers that come after this one.
+    let clock = with_shared_alloc(|| Clock {
         inner: Arc::new(Inner {
             phandle: Some(phandle),
             specifier: Vec::from(specifier),
             provider,
-            counts: IrqSafeSpinLock::new(Counts::default()),
+            counts: DeviceLock::new(Counts::default()),
         }),
-    };
+    });
     let mut handles = HANDLES.lock();
     // A racing resolution may have cached the same clock while
     // the provider lock was dropped; share that handle so the
@@ -637,7 +650,7 @@ pub fn register_dt_fixed_clocks(blob: &[u8]) -> usize {
         if rate_hz == 0 {
             return;
         }
-        register_provider(phandle, Arc::new(FixedClock::new(u64::from(rate_hz))));
+        register_provider(phandle, shared_arc(FixedClock::new(u64::from(rate_hz))));
         registered += 1;
     });
     // Pass 2: fixed-factor clocks over an already-registered
@@ -690,7 +703,7 @@ pub fn register_dt_fixed_clocks(blob: &[u8]) -> usize {
         let Some(provider) = FixedFactorClock::new(parent, mult, div) else {
             continue;
         };
-        register_provider(phandle, Arc::new(provider));
+        register_provider(phandle, shared_arc(provider));
         registered += 1;
     }
     registered

@@ -2427,21 +2427,29 @@ fn tcp_tcb_exists(local_port: u16, remote_port: u16) -> bool {
         .any(|t| t.local_port == local_port && t.remote_port == remote_port)
 }
 
-// SYN-RECEIVED children are bounded per listener by
-// `tcp_max_syn_backlog`: a SYN past the bound is dropped (no SYN+ACK,
-// no child TCB), and completing a handshake frees its slot.
+// SYN-RECEIVED children are bounded per listener by the listen(2) backlog:
+// without SYN cookies a SYN past the bound is dropped (no SYN+ACK, no child
+// TCB) and counted, and completing a handshake frees its slot.
 fn smoke_cov_tcp_syn_backlog_bound() -> TestResult {
     use crate::pkt_tcp::FLAG_ACK;
+    use crate::tcp::mib::{get, Mib};
     tcp_setup();
-    narf_lib::sysctl::ipv4::TCP_MAX_SYN_BACKLOG.store(2, Ordering::Relaxed);
-    let listen_id = match crate::tcp::core::listen(TCP_LOCAL, 31010, 4) {
+    narf_lib::sysctl::ipv4::TCP_SYNCOOKIES.store(0, Ordering::Relaxed);
+    let counted = || (get(0, Mib::ReqQFullDrop), get(0, Mib::ListenDrops));
+    // The queue is full with more than `backlog` entries.
+    let listen_id = match crate::tcp::core::listen(TCP_LOCAL, 31010, 1) {
         Ok(id) => id,
-        Err(_) => return TestResult::Fail("listen failed"),
+        Err(_) => {
+            narf_lib::sysctl::ipv4::__reset_for_test();
+            return TestResult::Fail("listen failed");
+        }
     };
     let a_iss = tcp_syn(31010, 51101, 0x1000_0000);
     let b_iss = tcp_syn(31010, 51102, 0x1100_0000);
     // Third half-open child exceeds the bound of two.
+    let before = counted();
     let c_dropped = tcp_syn(31010, 51103, 0x1200_0000).is_none() && !tcp_tcb_exists(31010, 51103);
+    let c_counted = counted() == (before.0 + 1, before.1 + 1);
     let charged = crate::tcp::core::__with_tcb(listen_id, |t| t.syn_queue_len);
     // Completing A's handshake releases its SYN-queue slot...
     if let Some(siss) = a_iss {
@@ -2462,7 +2470,10 @@ fn smoke_cov_tcp_syn_backlog_bound() -> TestResult {
         return TestResult::Fail("setup: SYN within the bound got no SYN+ACK");
     }
     if !c_dropped {
-        return TestResult::Fail("SYN past tcp_max_syn_backlog was admitted");
+        return TestResult::Fail("SYN past the listen backlog was admitted");
+    }
+    if !c_counted {
+        return TestResult::Fail("a dropped SYN is missing in TcpExt");
     }
     if charged != Some(2) {
         return TestResult::Fail("listener syn_queue_len did not charge both children");
@@ -2474,34 +2485,81 @@ fn smoke_cov_tcp_syn_backlog_bound() -> TestResult {
 }
 kernel_test_in!("net/coverage/tcp_state", smoke_cov_tcp_syn_backlog_bound);
 
-// An established child that finds the accept queue full is reset and
-// reaped, not left ownerless; the queued child still accepts.
-fn smoke_cov_tcp_accept_overflow_resets_child() -> TestResult {
+// Without SYN cookies the last quarter of `tcp_max_syn_backlog` is not given
+// out; with them only the listen(2) backlog counts.
+fn smoke_cov_tcp_max_syn_backlog_reserve() -> TestResult {
     tcp_setup();
-    let listen_id = match crate::tcp::core::listen(TCP_LOCAL, 31011, 1) {
-        Ok(id) => id,
-        Err(_) => return TestResult::Fail("listen failed"),
+    narf_lib::sysctl::ipv4::TCP_MAX_SYN_BACKLOG.store(4, Ordering::Relaxed);
+    narf_lib::sysctl::ipv4::TCP_SYNCOOKIES.store(0, Ordering::Relaxed);
+    let Ok(listen_id) = crate::tcp::core::listen(TCP_LOCAL, 31015, 64) else {
+        narf_lib::sysctl::ipv4::__reset_for_test();
+        return TestResult::Fail("listen failed");
     };
-    if tcp_handshake(31011, 51111, 0x1300_0000).is_none() {
-        return TestResult::Fail("setup: first handshake failed");
-    }
+    let answered = (0..6u16)
+        .filter(|&i| tcp_syn(31015, 51150 + i, 0x2000_0000).is_some())
+        .count();
+    narf_lib::sysctl::ipv4::TCP_SYNCOOKIES.store(1, Ordering::Relaxed);
+    let with_cookies = tcp_syn(31015, 51160, 0x2100_0000).is_some();
+    let half_open = crate::tcp::core::__with_tcb(listen_id, |t| t.syn_queue_len);
+    narf_lib::sysctl::ipv4::__reset_for_test();
+    crate::tcp::core::remove_tcb(listen_id);
     let _ = tcp_drain();
-    if tcp_handshake(31011, 51112, 0x1400_0000).is_none() {
-        return TestResult::Fail("setup: overflow handshake got no SYN+ACK");
+    if answered != 4 {
+        return TestResult::Fail("tcp_max_syn_backlog did not bound the SYN queue");
     }
-    if !tcp_rst_sent_to(51112) {
-        return TestResult::Fail("accept-queue overflow child was not reset");
+    if !with_cookies || half_open != Some(5) {
+        return TestResult::Fail("tcp_max_syn_backlog bounds a listener with SYN cookies");
     }
-    if tcp_tcb_exists(31011, 51112) {
-        return TestResult::Fail("accept-queue overflow child TCB leaked");
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/coverage/tcp_state",
+    smoke_cov_tcp_max_syn_backlog_reserve
+);
+
+// A listener on `port` with a full accept queue (51111 and 51112) and one
+// more half-open child, 51113, whose last ACK has just arrived; the initial
+// sequence number that ACK acknowledged.
+fn tcp_accept_overflow(port: u16) -> Result<(u32, u32), &'static str> {
+    use crate::pkt_tcp::FLAG_ACK;
+    let listen_id = crate::tcp::core::listen(TCP_LOCAL, port, 1).map_err(|()| "listen failed")?;
+    tcp_handshake(port, 51111, 0x1300_0000).ok_or("setup: first handshake failed")?;
+    let b = tcp_syn(port, 51112, 0x1400_0000).ok_or("setup: second SYN got no answer")?;
+    let c = tcp_syn(port, 51113, 0x1500_0000).ok_or("setup: third SYN got no answer")?;
+    for (client, iss, server_iss) in [(51112, 0x1400_0001, b), (51113, 0x1500_0001, c)] {
+        let ack = server_iss.wrapping_add(1);
+        tcp_inject(client, port, iss, ack, FLAG_ACK, &[]);
     }
-    let accepted = crate::tcp::core::accept(listen_id);
-    let accepted_port = match accepted {
+    Ok((listen_id, c))
+}
+
+// The remote port of the next connection `accept` returns.
+fn tcp_accept_port(listen_id: u32) -> Option<u16> {
+    match crate::tcp::core::accept(listen_id) {
         Ok(Some(id)) => crate::tcp::core::__with_tcb(id, |t| t.remote_port),
         _ => None,
+    }
+}
+
+// With `tcp_abort_on_overflow` a child that completes while the accept queue
+// is full is reset and reaped; the queued ones still accept.
+fn smoke_cov_tcp_accept_overflow_resets_child() -> TestResult {
+    tcp_setup();
+    narf_lib::sysctl::ipv4::TCP_ABORT_ON_OVERFLOW.store(1, Ordering::Relaxed);
+    let overflow = tcp_accept_overflow(31011);
+    narf_lib::sysctl::ipv4::__reset_for_test();
+    let listen_id = match overflow {
+        Ok((id, _)) => id,
+        Err(why) => return TestResult::Fail(why),
     };
-    if accepted_port != Some(51111) {
-        return TestResult::Fail("queued child did not accept after overflow");
+    if !tcp_rst_sent_to(51113) {
+        return TestResult::Fail("accept-queue overflow child was not reset");
+    }
+    if tcp_tcb_exists(31011, 51113) {
+        return TestResult::Fail("accept-queue overflow child TCB leaked");
+    }
+    if [51111, 51112].map(Some) != [(); 2].map(|()| tcp_accept_port(listen_id)) {
+        return TestResult::Fail("queued children did not accept after overflow");
     }
     if crate::tcp::core::accept(listen_id) != Ok(None) {
         return TestResult::Fail("overflow child was still accept-queued");
@@ -2511,6 +2569,44 @@ fn smoke_cov_tcp_accept_overflow_resets_child() -> TestResult {
 kernel_test_in!(
     "net/coverage/tcp_state",
     smoke_cov_tcp_accept_overflow_resets_child
+);
+
+// By default such a child stays half-open without an answer, and completes on
+// the next ACK that finds room. A full accept queue takes no new SYN either.
+fn smoke_cov_tcp_accept_overflow_keeps_child_half_open() -> TestResult {
+    use crate::pkt_tcp::FLAG_ACK;
+    use crate::tcp::mib::{get, Mib};
+    const PORT: u16 = 31016;
+    tcp_setup();
+    let counted = || (get(0, Mib::ListenOverflows), get(0, Mib::ListenDrops));
+    let before = counted();
+    let (listen_id, iss) = match tcp_accept_overflow(PORT) {
+        Ok(made) => made,
+        Err(why) => return TestResult::Fail(why),
+    };
+    let half_open = || crate::tcp::core::__with_tcb(listen_id, |t| t.syn_queue_len);
+    if tcp_rst_sent_to(51113) || !tcp_tcb_exists(PORT, 51113) || half_open() != Some(1) {
+        return TestResult::Fail("a child that found the accept queue full did not stay");
+    }
+    if tcp_syn(PORT, 51114, 0x1600_0000).is_some() || tcp_tcb_exists(PORT, 51114) {
+        return TestResult::Fail("a listener with a full accept queue took a SYN");
+    }
+    if counted() != (before.0 + 2, before.1 + 2) {
+        return TestResult::Fail("accept-queue overflows are missing in TcpExt");
+    }
+    if tcp_accept_port(listen_id) != Some(51111) {
+        return TestResult::Fail("queued child did not accept after overflow");
+    }
+    let ack = iss.wrapping_add(1);
+    tcp_inject(51113, PORT, 0x1500_0001, ack, FLAG_ACK, &[]);
+    if [51112, 51113].map(Some) != [(); 2].map(|()| tcp_accept_port(listen_id)) {
+        return TestResult::Fail("the child did not complete once there was room");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/coverage/tcp_state",
+    smoke_cov_tcp_accept_overflow_keeps_child_half_open
 );
 
 // A queued child that dies (peer RST) is pruned: accept returns the
@@ -2565,8 +2661,9 @@ kernel_test_in!(
 // reaps the deferred child, same as plain overflow.
 fn smoke_cov_tcp_deferred_accept_overflow_resets_child() -> TestResult {
     use crate::pkt_tcp::FLAG_ACK;
+    const PORT: u16 = 31014;
     tcp_setup();
-    let listen_id = match crate::tcp::core::listen(TCP_LOCAL, 31014, 1) {
+    let listen_id = match crate::tcp::core::listen(TCP_LOCAL, PORT, 1) {
         Ok(id) => id,
         Err(_) => return TestResult::Fail("listen failed"),
     };
@@ -2574,51 +2671,43 @@ fn smoke_cov_tcp_deferred_accept_overflow_resets_child() -> TestResult {
     {
         return TestResult::Fail("setup: TCP_DEFER_ACCEPT failed");
     }
-    // A completes ACK-only (deferred), then data queues it (backlog 1).
-    let Some(a_siss) = tcp_handshake(31014, 51141, 0x1800_0000) else {
+    let half_open = || crate::tcp::core::__with_tcb(listen_id, |t| t.syn_queue_len);
+    let send_data = |port, iss: u32, siss: u32| {
+        let (seq, ack) = (iss.wrapping_add(1), siss.wrapping_add(1));
+        tcp_inject(port, PORT, seq, ack, FLAG_ACK, b"hi");
+    };
+    // A and B complete ACK-only and are deferred. They keep their places in
+    // the SYN queue, which has two with a backlog of 1.
+    let Some(a) = tcp_handshake(PORT, 51141, 0x1800_0000) else {
         return TestResult::Fail("setup: first handshake failed");
     };
-    let _ = tcp_drain();
-    if crate::tcp::core::listen_has_pending(listen_id) {
-        return TestResult::Fail("setup: ACK-only child was not deferred");
-    }
-    tcp_inject(
-        51141,
-        31014,
-        0x1800_0001,
-        a_siss.wrapping_add(1),
-        FLAG_ACK,
-        b"hi",
-    );
-    let _ = tcp_drain();
-    if !crate::tcp::core::listen_has_pending(listen_id) {
-        return TestResult::Fail("setup: data did not complete deferred accept");
-    }
-    // B is deferred too; its data completes into the full queue.
-    let Some(b_siss) = tcp_handshake(31014, 51142, 0x1900_0000) else {
+    let Some(b) = tcp_handshake(PORT, 51142, 0x1900_0000) else {
         return TestResult::Fail("setup: second handshake failed");
     };
     let _ = tcp_drain();
-    tcp_inject(
-        51142,
-        31014,
-        0x1900_0001,
-        b_siss.wrapping_add(1),
-        FLAG_ACK,
-        b"hi",
-    );
-    if !tcp_rst_sent_to(51142) {
+    if crate::tcp::core::listen_has_pending(listen_id) || half_open() != Some(2) {
+        return TestResult::Fail("ACK-only children were not held back in the SYN queue");
+    }
+    // Data moves A to the accept queue and makes room for C.
+    send_data(51141, 0x1800_0000, a);
+    if !crate::tcp::core::listen_has_pending(listen_id) || half_open() != Some(1) {
+        return TestResult::Fail("data did not complete deferred accept");
+    }
+    let Some(c) = tcp_handshake(PORT, 51143, 0x1900_0000) else {
+        return TestResult::Fail("setup: third handshake failed");
+    };
+    // B fills the accept queue, and C's data finds it full.
+    send_data(51142, 0x1900_0000, b);
+    let _ = tcp_drain();
+    send_data(51143, 0x1900_0000, c);
+    if !tcp_rst_sent_to(51143) {
         return TestResult::Fail("deferred-accept overflow child was not reset");
     }
-    if tcp_tcb_exists(31014, 51142) {
+    if tcp_tcb_exists(PORT, 51143) || half_open() != Some(0) {
         return TestResult::Fail("deferred-accept overflow child TCB leaked");
     }
-    let accepted_port = match crate::tcp::core::accept(listen_id) {
-        Ok(Some(id)) => crate::tcp::core::__with_tcb(id, |t| t.remote_port),
-        _ => None,
-    };
-    if accepted_port != Some(51141) {
-        return TestResult::Fail("queued deferred child did not accept");
+    if [51141, 51142].map(Some) != [(); 2].map(|()| tcp_accept_port(listen_id)) {
+        return TestResult::Fail("queued deferred children did not accept");
     }
     TestResult::Pass
 }

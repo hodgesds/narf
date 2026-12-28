@@ -360,6 +360,15 @@ All code is derived strictly from the references below.
   bytes through its normal decoder, so a prompt running with interrupts
   masked still receives keys.
 
+### Protection domains
+
+An input device is published from the domain of its driver and read, granted
+and closed by system calls. Its node, routes, capabilities and output sinks are
+shared memory; `register_device_with` checks the sinks. A HID driver runs in
+`DomainId::DRIVER_3`: `hid_device` enters it for `probe`, every report and the
+drop, with a shared-allocation window for what the driver registers. Linux has
+one kernel address space and no counterpart.
+
 ### Out of scope (deferred)
 - F$12 next-generation touchpad function (extends F$11 with
   "Sensor Report Format" descriptor — lands when a target Force

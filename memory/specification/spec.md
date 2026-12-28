@@ -96,6 +96,10 @@ pub unsafe fn pageattr::clear_pages_protection_key(
 // slots, cross-domain registries) so growth inside a domain
 // never re-keys storage to that domain. aarch64: untagged
 // Normal pages (no spare MTE tag for the TCB).
+// Its lock is a leaf lock: new pages are taken and keyed with no
+// arena lock held, since registries grow here under their own
+// locks. One whole keyed chunk is kept ready by the maintenance
+// drain, which also frees pages whose keying failed under a lock.
 pub fn tcb_arena::install(key_pages: bool) -> bool;
 pub fn tcb_arena::stats() -> tcb_arena::TcbArenaStats;
 pub struct GuardHit { pub stack_base: u64, pub stack_top: u64 }
@@ -119,9 +123,14 @@ unreused and the frames stay out of the buddy, so a stale
 translation never names reused memory; the free paths themselves
 never wait for a shootdown acknowledgement under whatever lock the
 caller holds (`GlobalAlloc::dealloc`, RCU reclaim, unload paths).
-`deferred_free::stats()` reports pending/deferred/drained counts and
-the counted inline fallbacks when the ring stays full through a
-drain. The allocator failure report follows the same rule: it prints
+`drain()` does nothing in an interrupt or with a spinlock held. A
+`vfree` or stack drop that finds the ring full there goes on an
+overflow list linked through the retired memory itself (Linux
+`vfree_atomic`), or, for a stack, which its domain can write to until it
+is unmapped, into a bitmap of slots, so it neither waits nor fails; the
+next drain that may run empties them all. `deferred_free::stats()` reports
+pending/deferred/drained and overflowed counts and the counted inline
+fallbacks when the ring stays full through a drain. The allocator failure report follows the same rule: it prints
 through a try-lock console path inline when free, and otherwise
 defers the formatted text to the same drain.
 
@@ -625,6 +634,21 @@ pub enum OvercommitMode { Heuristic = 0, Always = 1, Never = 2 }
 pub const DEFAULT_OVERCOMMIT_MODE: OvercommitMode;
 pub fn set_overcommit_mode(raw: u8);
 pub fn overcommit_mode() -> OvercommitMode;
+/// `vm_committed_as`, the limit of mode 2 (`vm_commit_limit`), both in pages, and
+/// the settings behind it: `vm.overcommit_ratio`, `vm.overcommit_kbytes`,
+/// `vm.admin_reserve_kbytes`, `vm.user_reserve_kbytes`.
+pub fn commit::memory_committed() -> u64;
+pub fn commit::commit_limit() -> u64;
+/// A holder's part of `vm_committed_as`, which goes when the holder does. `charge`
+/// is `security_vm_enough_memory_mm`.
+pub struct commit::Committed { .. }
+impl commit::Committed {
+    pub fn charge(&mut self, pages: u64, total_vm: Option<u64>) -> Result<(), NotEnough>;
+    pub fn settle(&mut self, pages: u64);
+}
+/// The same for shared memory: its size, or its pages one by one.
+pub struct commit::SharedCommit { .. }
+pub struct commit::CommittedPage(..);
 
 /// Cache reclaim is denominated exclusively in 4 KiB base pages. `count`
 /// returns an upper bound; `scan(n)` may free fewer pages but must neither free
@@ -672,6 +696,11 @@ pub fn wake_flushers();
 pub fn set_kswapd_wake_hook(hook: fn(node: usize));
 pub fn wake_kswapd(node: usize);
 pub fn drain_pending_kswapd_wakes();
+/// `vm.zone_reclaim_mode`: before an allocation leaves a node that is below its
+/// low mark, take clean cache there. For callers that hold no lock.
+pub fn node_reclaim(node: usize, zone: Zone) -> usize;
+/// The memory that lies on `node`, for a walk over its frames.
+pub fn node_ranges(node: usize) -> Vec<(u64, u64)>;
 /// Publish bounded allocation-failure work. Concurrent requests for one node
 /// coalesce to their maximum target rather than accumulating without bound.
 pub fn request_reclaim(node: usize, target_pages: usize);
@@ -693,7 +722,7 @@ pub fn reclaim::user_memory_is_short(constraint: Constraint) -> bool;
 pub fn reclaim::could_reclaim_enough(constraint: Constraint, unwritten: usize) -> bool;
 /// The last look before a kill, with `ReclaimFlags::LAST_TRY`: every node, or
 /// each of `constraint`, every cache as a whole, pages in active use too. Returns
-/// the number freed; with a `constraint` only the pages of programs on its nodes.
+/// the number freed; with a `constraint` only what its nodes have got.
 /// kswapd only.
 pub fn reclaim::reclaim_last_try(constraint: Constraint, target: usize) -> usize;
 /// Rounds of reclaim that freed nothing, counted before a kill: sixteen in a row
@@ -2464,6 +2493,17 @@ pub fn slab::domain::owner(ptr: NonNull<u8>) -> Option<(DomainId, usize)>;
 pub fn alloc_shared(layout: Layout) -> *mut u8;
 pub unsafe fn dealloc_shared(ptr: *mut u8, layout: Layout);
 pub struct SharedAlloc; // impl Allocator
+/// Whether every admitted scope reaches the allocation `object` starts,
+/// and the check of a publish seam: a registry whose rows code of any
+/// domain reads calls the second for what it takes in, so a publisher
+/// that built the object in its own domain's memory stops at its own call.
+/// For a value of no size they look at the header of its `Arc`.
+pub fn is_shared<T: ?Sized>(object: &T) -> bool;
+pub fn debug_assert_shared<T: ?Sized>(object: &T);
+/// Closes the open `with_shared_alloc` windows of the task while it lives:
+/// key material allocated on a path that a layer with shared objects calls
+/// into stays behind its domain's key.
+pub struct OwnAllocScope;
 /// Hard per-domain cap on live usage and footprint (0 = unlimited) and
 /// soft reclaim watermark (0 = disabled; must not exceed a nonzero
 /// limit). Root-writable via `/sys/kernel/mm/domain_slab/domain<N>/`
@@ -2503,6 +2543,13 @@ pub struct DomainSavedState {
 impl DomainSavedState {
     pub fn current_domain(&self) -> DomainId;
     pub fn is_active(&self) -> bool;
+    /// The kernel's own rights, whatever scope the caller runs in: what a
+    /// task starts with.
+    pub fn neutral() -> Self;
+    /// With the caller's kernel stack reachable (PKS: its key admitted).
+    pub fn on_this_stack(self) -> Self;
+    /// Whether restoring either gives the CPU the same rights.
+    pub fn same_rights(&self, other: &Self) -> bool;
 }
 pub fn save_domain_state() -> DomainSavedState;
 pub fn restore_domain_state(s: &DomainSavedState);
@@ -3237,11 +3284,39 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   atomic-scope) callers onto the atomic form whether or not flags
   were spelled — no silent blocking anywhere in the tree. Atomic
   frees park in the magazine/reserve or queue on the freeing CPU's
-  bounded deferred-free ring (overflow leaks, counted), completed by
+  deferred-free ring, completed by
   the executor maintenance drain — never inline, where a large/domain
-  free would unmap under `pt_lock`. DMA coherent allocation remains
+  free would unmap under `pt_lock`; `heap_backend::dealloc_shared`
+  takes the same path. A burst that fills the ring goes on through the
+  freed blocks themselves (Linux `defer_free`), so it needs no memory and
+  loses nothing. A domain can write to a block it gave up, so each record is
+  written and read with the owner's key and carries a keyed hash of its
+  contents, its block and its place in the chain; a record that does not
+  match ends the drain of its chain, counted, and frees nothing.
+  The module heap (`domain_heap`) gives the blocks
+  of a large free back at once but leaves its pages mapped for the
+  domain's next allocation. DMA coherent allocation remains
   sleepable claim/install; `try_alloc_pages_atomic_zoned` is the
   bounded atomic building block under it.
+- **Leaf locks (`leaf_lock::LeafLock`).** The allocators serve each other
+  (the arena, the module heap and `valloc` take frames and page tables;
+  the slabs take all of those), so a lock that covers only bookkeeping
+  is a leaf: its holder reads and writes the guarded data and takes no
+  other leaf lock, allocates and frees nothing, maps nothing and waits
+  for no CPU. Under any other lock an allocator may still flush every
+  CPU's TLB (the arena does when its ready chunk is used up), and a flush
+  waits until every CPU has answered. So a wait for another CPU that has
+  no end of its own answers flushes meanwhile, with
+  `narf_lib::sync::service_masked_spin`; every lock of `narf_lib::sync`
+  does. Leaf locks are the arena's, the deferred-free ring's, the
+  VA maps of `valloc`, kernel stacks and module text, the module heap's
+  pools, and the domain slab's window map, cross-domain free ring,
+  large-block and quarantine tables. Debug and `kernel-test` kernels
+  count them per CPU, and the global allocator, the frame allocator,
+  every page-table lock, the all-CPU TLB flush and `drain()` panic when
+  one is held, so a new nesting fails on one CPU the first time it runs
+  instead of hanging two. A guard in the head of a `match` or `if let`
+  is held through the arms (edition 2021); take the answer out first.
 - Direct (inline) reclaim is context-gated
   (`context::inline_reclaim_unsafe`: IRQ context, a spinlock held — plain
   locks counted, since they leave IRQs on — or, on x86_64, IRQs masked;
@@ -3301,9 +3376,22 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   another cycle. Once a node enters the low band, kswapd keeps
   balancing against the live deficit to high rather than treating gross page
   eviction as net watermark progress; one zero-yield CLOCK ageing pass is
-  retried before declaring no progress. A `brk` extension
+  retried before declaring no progress. It takes pages of its own node alone,
+  as Linux's does from its `pglist_data`: a cache that knows the node of its
+  pages looks at those, and the pages of programs are found by a walk over the
+  frames of the node with the reverse map. An allocation that may use any node
+  wakes the kswapd of each. A `brk` extension
   reserves virtual address space only; physical user frames are allocated
   lazily by the demand-fault path and inherit the same watermark policy.
+- `vm.overcommit_memory` decides what may be promised (`commit`). A private
+  writable mapping without `NORESERVE` is `RegionPerms::ACCOUNT` and holds its size
+  of `vm_committed_as`, from `mmap`, `brk`, stack growth, `mremap`, or the
+  `mprotect` that made it writable; a fork child holds as much as its parent.
+  Shared anonymous and SysV memory holds its size, tmpfs and memfd each page they
+  have. Hugetlb has its own reservations. A refusal is `ENOMEM` (`ENOSPC` for a
+  page of tmpfs, SIGSEGV for the stack) and changes nothing. The part of an address
+  space is held by its region table and equals `account_bytes` whenever the region
+  lock is free, so it goes with the mappings on every path.
 - OOM victim execution liveness is independent of allocation lifetime. Each
   scheduler slot increments its address space's atomic live-task count before
   publication, exec attaches the replacement before exposing it and detaches

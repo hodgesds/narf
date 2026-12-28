@@ -423,7 +423,7 @@ pub fn bind_clients() -> usize {
                 description: "JEDEC SPD5118 DDR5 hub temperature sensor",
                 bus_loc: "smbus",
             });
-            crate::registry::register_device(Arc::new(dev));
+            crate::registry::register_device(narf_lib::sync::shared_arc(dev));
             bound += 1;
         }
     }

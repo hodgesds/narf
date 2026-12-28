@@ -15,9 +15,10 @@
 use alloc::sync::{Arc, Weak};
 use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{shared_arc, IrqSafeSpinLock};
 
 use super::Kobject;
+use crate::published::{self, Published};
 use crate::FsError;
 
 /// Fallible bin read: bytes from `offset` into the buffer.
@@ -63,18 +64,45 @@ type Entry = (Weak<Kobject>, &'static str, BinOps);
 static OPS: IrqSafeSpinLock<TcbVec<Entry>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Attach `ops` to attribute `name` of `kobj` (replacing earlier ones).
+/// They run in the protection domain that is current here, as the
+/// attribute's other callbacks do.
 pub fn set(kobj: &Arc<Kobject>, name: &'static str, ops: BinOps) {
-    let mut g = OPS.lock();
-    g.retain(|(k, n, _)| {
-        k.strong_count() > 0 && !(core::ptr::eq(k.as_ptr(), Arc::as_ptr(kobj)) && *n == name)
+    let ops = BinOps {
+        read: ops
+            .read
+            .map(|read| published::read(move |at: u64, buf: &mut [u8]| read(at, buf))),
+        write: ops
+            .write
+            .map(|write| published::write(move |at: u64, data: &[u8]| write(at, data))),
+        mmap: ops.mmap.map(|mmap| {
+            let mmap = Published::new(mmap);
+            shared_arc(move || mmap.run(|mmap| mmap())) as BinMmapFn
+        }),
+    };
+    forget(|(k, n, _)| {
+        k.strong_count() == 0 || (core::ptr::eq(k.as_ptr(), Arc::as_ptr(kobj)) && *n == name)
     });
-    g.push((Arc::downgrade(kobj), name, ops));
+    OPS.lock().push((Arc::downgrade(kobj), name, ops));
+}
+
+/// Drop the entries that are `gone`, each with the lock released: what a
+/// callback captured is a driver's.
+fn forget(gone: impl Fn(&Entry) -> bool) {
+    loop {
+        let entry = {
+            let mut ops = OPS.lock();
+            let at = ops.iter().position(&gone);
+            at.map(|at| ops.swap_remove(at))
+        };
+        if entry.is_none() {
+            break;
+        }
+    }
 }
 
 /// Drop every attribute's operations on `kobj`.
 pub fn clear_all(kobj: &Kobject) {
-    OPS.lock()
-        .retain(|(k, _, _)| k.strong_count() > 0 && !core::ptr::eq(k.as_ptr(), kobj));
+    forget(|(k, _, _)| k.strong_count() == 0 || core::ptr::eq(k.as_ptr(), kobj));
 }
 
 fn find(kobj: &Kobject, name: &str) -> Option<BinOps> {

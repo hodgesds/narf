@@ -102,7 +102,7 @@ fn run<D: Watchdog>(r: WorkRef) -> WorkFuture {
             Some(device) if !device.watchdog_stopped() => {
                 // Netlink dumps and the interface's system calls read the
                 // state that a step grows.
-                narf_lib::sync::shared_alloc_polls(device.watchdog_step()).await;
+                narf_lib::shared_alloc::SharedAllocFuture::new(device.watchdog_step()).await;
                 // SAFETY: as above; this path does not free the work.
                 queue(unsafe { &*(addr as *const WatchdogWork<D>) });
             }

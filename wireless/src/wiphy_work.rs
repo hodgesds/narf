@@ -132,7 +132,7 @@ where
 {
     // The task runs in no domain, whoever asks for it: a driver, a write to
     // `/dev/rfkill`, a system call.
-    let _shared = narf_lib::sync::SharedAllocScope::enter();
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     narf_scheduler::spawn(order(wiphy, request));
 }
 

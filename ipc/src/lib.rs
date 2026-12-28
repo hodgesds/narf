@@ -83,7 +83,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use narf_capabilities::{CapKind, CapType};
-use narf_lib::sync::{IrqSafeSpinLock, IrqsEnabled, SpinLock};
+use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock, IrqsEnabled, SpinLock};
 
 // ── Ring<T, N> ──────────────────────────────────────────────────────
 //
@@ -217,7 +217,8 @@ impl<T: Send + 'static + Retag, const N: usize> transport::RingTransport<T> for 
             slots[idx].write(retag::retag_on_publish(val));
         }
         self.head.0.store(head.wrapping_add(1), Ordering::Release);
-        if let Some(w) = self.consumer_waker.lock().take() {
+        let w = self.consumer_waker.lock().take();
+        if let Some(w) = w {
             w.wake();
         }
         Ok(())
@@ -239,7 +240,8 @@ impl<T: Send + 'static + Retag, const N: usize> transport::RingTransport<T> for 
             core::mem::replace(&mut slots[idx], MaybeUninit::uninit()).assume_init()
         };
         self.tail.0.store(tail.wrapping_add(1), Ordering::Release);
-        if let Some(w) = self.producer_waker.lock(IrqsEnabled).take() {
+        let waker = self.producer_waker.lock(IrqsEnabled).take();
+        if let Some(w) = waker {
             w.wake();
         }
         Some(msg)
@@ -291,9 +293,9 @@ pub fn channel<T: Send + 'static + Retag, const N: usize>() -> (Producer<T, N>, 
     // `MaybeUninit`), so we allocate uninitialised and write only the header
     // fields in place.
     let () = Ring::<T, N>::POW2_GUARD;
-    // Shared memory: the two halves are for two tasks, whichever domains
-    // those run in and whoever builds the channel.
-    let mut arc: Arc<MaybeUninit<Ring<T, N>>> = narf_lib::sync::with_shared_alloc(Arc::new_uninit);
+    // Shared memory: the two ends usually belong to two protection domains,
+    // and neither may be the one that makes the ring.
+    let mut arc: Arc<MaybeUninit<Ring<T, N>>> = with_shared_alloc(Arc::new_uninit);
     // SAFETY: a freshly-created `Arc::new_uninit` is uniquely owned, so
     // `get_mut` yields the sole mutable reference to the allocation.
     let slot = Arc::get_mut(&mut arc).expect("fresh Arc<_> is unique");
@@ -401,7 +403,8 @@ impl<T: Send + 'static + Retag, const N: usize> Producer<T, N> {
             .store(head.wrapping_add(1), Ordering::Release);
 
         // Wake the consumer if it registered one.
-        if let Some(w) = self.ring.consumer_waker.lock().take() {
+        let w = self.ring.consumer_waker.lock().take();
+        if let Some(w) = w {
             w.wake();
         }
         Ok(())
@@ -420,7 +423,8 @@ impl<T: Send + 'static + Retag, const N: usize> Producer<T, N> {
 impl<T: Send + 'static + Retag, const N: usize> Drop for Producer<T, N> {
     fn drop(&mut self) {
         self.ring.closed.store(true, Ordering::Release);
-        if let Some(w) = self.ring.consumer_waker.lock().take() {
+        let w = self.ring.consumer_waker.lock().take();
+        if let Some(w) = w {
             w.wake();
         }
     }
@@ -536,7 +540,8 @@ impl<T: Send + 'static + Retag, const N: usize> Consumer<T, N> {
             .0
             .store(tail.wrapping_add(1), Ordering::Release);
 
-        if let Some(w) = self.ring.producer_waker.lock(IrqsEnabled).take() {
+        let waker = self.ring.producer_waker.lock(IrqsEnabled).take();
+        if let Some(w) = waker {
             w.wake();
         }
         Ok(Some(msg))
@@ -550,7 +555,8 @@ impl<T: Send + 'static + Retag, const N: usize> Consumer<T, N> {
 impl<T: Send + 'static + Retag, const N: usize> Drop for Consumer<T, N> {
     fn drop(&mut self) {
         self.ring.closed.store(true, Ordering::Release);
-        if let Some(w) = self.ring.producer_waker.lock(IrqsEnabled).take() {
+        let waker = self.ring.producer_waker.lock(IrqsEnabled).take();
+        if let Some(w) = waker {
             w.wake();
         }
     }

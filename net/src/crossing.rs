@@ -25,6 +25,6 @@
 /// The stack takes over: what it allocates until the guard is dropped is
 /// shared memory, whichever domain's code calls.
 #[inline]
-pub(crate) fn into_stack() -> narf_lib::sync::SharedAllocScope {
-    narf_lib::sync::SharedAllocScope::enter()
+pub(crate) fn into_stack() -> narf_lib::shared_alloc::SharedAllocScope {
+    narf_lib::shared_alloc::SharedAllocScope::enter()
 }

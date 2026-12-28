@@ -37,7 +37,7 @@ use core::fmt::Write as _;
 use narf_acpi::ac_adapter::AcAdapterState;
 use narf_acpi::battery::{BatteryInfo, BatteryState, BatteryStatus, BatteryTech, PowerUnit};
 use narf_capabilities::{Cap, Invoke};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_power::battery::{BatteryDevice, BatteryError};
 use narf_power::service::{self, PowerAction, StateProviders};
 use narf_power::sleep_request::{SleepRequestError, SleepState};
@@ -102,8 +102,8 @@ fn forward_sleep_request(state: SleepState) -> Result<(), SleepRequestError> {
 type LastGood = (alloc::string::String, (BatteryInfo, BatteryState));
 
 /// The last good reading of every control-method battery (#2745).
-static LAST_GOOD: IrqSafeSpinLock<alloc::vec::Vec<LastGood>> =
-    IrqSafeSpinLock::new(alloc::vec::Vec::new());
+static LAST_GOOD: SharedRegistryLock<alloc::vec::Vec<LastGood>> =
+    SharedRegistryLock::new(alloc::vec::Vec::new());
 
 /// Take one inventory per snapshot. Only use SBS when the platform has
 /// no control-method battery nodes, not when a known pack failed a read.

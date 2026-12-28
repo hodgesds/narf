@@ -466,10 +466,14 @@ pub(super) fn reach<R>(dev: u16, f: impl FnOnce(&mut PumpCore) -> Option<R>) -> 
     let queued = core.pending_acl.len();
     let found = f(core);
     // Credits for the peer, or word that it may go on, leave with a step.
-    if core.pending_acl.len() > queued {
-        if let Some(waker) = slot.waker.as_ref() {
-            waker.wake_by_ref();
-        }
+    let waker = if core.pending_acl.len() > queued {
+        slot.waker.clone()
+    } else {
+        None
+    };
+    drop(pumps);
+    if let Some(waker) = waker {
+        waker.wake();
     }
     found
 }

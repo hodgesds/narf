@@ -30,10 +30,52 @@ pub struct DomainSavedState {
 }
 
 impl DomainSavedState {
-    /// Logical domain captured with the architecture rights state.
+    /// Logical domain captured with the architecture rights state: the reported
+    /// one, also inside a shared-allocation window.
     #[inline]
     pub const fn current_domain(self) -> DomainId {
         self.current_domain
+    }
+
+    /// The state of a task that has opened no scope yet: the kernel's own
+    /// rights, whatever scope the caller runs in.
+    #[must_use]
+    pub fn neutral() -> Self {
+        let active = backend_active();
+        let arch = if active {
+            // SAFETY: as in `save_domain_state`.
+            unsafe { <narf_arch::Domain as DomainPrimitive>::neutral() }
+        } else {
+            inactive_arch_state()
+        };
+        Self {
+            arch,
+            current_domain: DomainId::FRAME,
+            active,
+        }
+    }
+
+    /// These rights, and the stack that the caller runs on. State captured on
+    /// one kernel stack may deny the protection key of another, and whoever
+    /// restores it goes on running where it is.
+    #[must_use]
+    pub fn on_this_stack(self) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        if narf_arch::x86_64::pks::is_active() {
+            return Self {
+                arch: narf_arch::x86_64::pks::admit_current_stack(self.arch),
+                ..self
+            };
+        }
+        self
+    }
+
+    /// Whether restoring either gives the CPU the same rights. The logical
+    /// domain has no part in it: [`restore_domain_state`] does not set that.
+    #[inline]
+    #[must_use]
+    pub fn same_rights(&self, other: &Self) -> bool {
+        self.arch == other.arch && self.active == other.active
     }
 
     /// Whether the architecture backend was live at capture time.
@@ -89,7 +131,7 @@ pub fn save_domain_state() -> DomainSavedState {
     compiler_fence(Ordering::SeqCst);
     DomainSavedState {
         arch,
-        current_domain: DomainId::new(narf_arch::narf_arch_current_domain()),
+        current_domain: DomainId::new(narf_arch::current_domain_byte() & 0xF),
         active,
     }
 }

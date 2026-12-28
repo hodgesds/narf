@@ -436,15 +436,13 @@ pub struct UdpRmem {
     /// `sk_rmem_alloc`.
     alloc: usize,
     mem: SkMem,
-    ipv6: bool,
 }
 
 impl UdpRmem {
-    pub fn new(net_ns_id: u64, memcg: SockMemcg, ipv6: bool) -> Self {
+    pub fn new(net_ns_id: u64, memcg: SockMemcg) -> Self {
         Self {
             alloc: 0,
             mem: SkMem::new(&UDP_MEM, net_ns_id, memcg),
-            ipv6,
         }
     }
 
@@ -456,17 +454,18 @@ impl UdpRmem {
     /// `__udp_enqueue_schedule_skb`: charge a datagram of `size` bytes that is
     /// about to be queued. `false`, and counted (`UDP_MIB_RCVBUFERRORS` or
     /// `UDP_MIB_MEMERRORS`), when it has to be dropped: more than `rcvbuf` waits
-    /// already, or there is no memory.
+    /// already, or there is no memory. `ipv6` says which counters, those of IPv6
+    /// being for what came over it, whatever family the socket has.
     #[must_use]
-    pub fn queue(&mut self, size: usize, rcvbuf: usize) -> bool {
+    pub fn queue(&mut self, size: usize, rcvbuf: usize, ipv6: bool) -> bool {
         // "Always allow at least one packet for small buffer."
         if self.alloc > rcvbuf {
-            count(self.mem.net_ns_id, |c| c.udp(self.ipv6).rcvbuf += 1);
+            count(self.mem.net_ns_id, |c| c.udp(ipv6).rcvbuf += 1);
             return false;
         }
         let queued = self.alloc.saturating_add(size);
         if !self.mem.hold(queued, Want::Receive { queued }) {
-            count(self.mem.net_ns_id, |c| c.udp(self.ipv6).mem += 1);
+            count(self.mem.net_ns_id, |c| c.udp(ipv6).mem += 1);
             return false;
         }
         self.alloc = queued;

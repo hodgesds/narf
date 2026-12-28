@@ -378,6 +378,9 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
             .find(|b| b.bssid == bssid)
             .map(|b| b.information_elements.clone())
     }
+    // Out of line: the parts would otherwise lie in the caller's frame beside
+    // the radio that they make.
+    #[inline(never)]
     pub fn new(htt: htt::Runtime<T>, dialect: Dialect, features: u64) -> Self {
         Self {
             station: StationSlot::new(),

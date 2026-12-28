@@ -39,12 +39,15 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use narf_filesystem::ioctl_domain::{self, InstanceOwned};
 use narf_filesystem::{
     DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat, POLL_ERR,
     POLL_HUP, POLL_OUT,
 };
+use narf_lib::id::DomainId;
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{shared_arc, IrqSafeSpinLock, SharedRegistryLock};
+use narf_scheduler::domain_scope::DomainTask;
 
 use crate::usbdev::{self, Owner, RootHub, UsbDev};
 use crate::xhci::PortSpeed;
@@ -381,7 +384,7 @@ type SharedMeta = Arc<IrqSafeSpinLock<Meta>>;
 /// `/dev/bus/usb/BBB/DDD` must outlive the lookup that served it. A new
 /// device in the same bus and device numbers starts over at devtmpfs's
 /// `0600 root:root`, as its node is created anew on Linux.
-static NODES: IrqSafeSpinLock<Vec<(NodeKey, SharedMeta)>> = IrqSafeSpinLock::new(Vec::new());
+static NODES: SharedRegistryLock<Vec<(NodeKey, SharedMeta)>> = SharedRegistryLock::new(Vec::new());
 
 fn meta_for(target: &Target) -> SharedMeta {
     let key = target.key();
@@ -764,7 +767,10 @@ pub struct Shared {
     /// Spawn a completion pump while URBs are in flight (off in smokes,
     /// which drive the engine from the ioctls themselves).
     autopump: bool,
-    state: IrqSafeSpinLock<FileState>,
+    /// The ioctls' memory: requests with the program's data. The last user of
+    /// the file may be the hub code that looks for the holder of an
+    /// interface.
+    state: InstanceOwned<IrqSafeSpinLock<FileState>>,
     readiness: Readiness,
     /// Orders [`Shared::refresh_readiness`] calls. Taken before `state`.
     refresh: IrqSafeSpinLock<()>,
@@ -775,10 +781,11 @@ pub struct Shared {
 pub struct UsbfsFile(Arc<Shared>);
 
 static NEXT_FILE: AtomicU64 = AtomicU64::new(1);
-static OPEN: IrqSafeSpinLock<Vec<Weak<Shared>>> = IrqSafeSpinLock::new(Vec::new());
+static OPEN: SharedRegistryLock<Vec<Weak<Shared>>> = SharedRegistryLock::new(Vec::new());
 
 /// Port claims (`hub->ports[i]->port_owner`): hub, port, owning file.
-static PORT_OWNERS: IrqSafeSpinLock<Vec<(NodeKey, u8, u64)>> = IrqSafeSpinLock::new(Vec::new());
+static PORT_OWNERS: SharedRegistryLock<Vec<(NodeKey, u8, u64)>> =
+    SharedRegistryLock::new(Vec::new());
 
 fn open_files() -> Vec<Arc<Shared>> {
     let mut open = OPEN.lock();
@@ -794,8 +801,15 @@ pub(crate) async fn disconnect_interface(dev: &UsbDev, ifnum: u8) {
         return;
     };
     if let Some(file) = open_files().into_iter().find(|f| f.id == id) {
-        file.state.lock().ifclaimed &= !(1u64 << ifnum);
-        file.destroy(|u| u.ifnum == Some(ifnum)).await;
+        // The hub code calls this; the file's requests are the instance's.
+        DomainTask::new(
+            async {
+                file.state.lock().ifclaimed &= !(1u64 << ifnum);
+                file.destroy(|u| u.ifnum == Some(ifnum)).await;
+            },
+            DomainId::DRIVER_3,
+        )
+        .await;
     }
     dev.release(ifnum, &Owner::File(id));
 }
@@ -825,7 +839,7 @@ impl UsbfsFile {
                 if dev.generation() != d.generation {
                     return Err(FsError::NoDevice);
                 }
-                Some(Arc::new(XhciPipe::new(dev)))
+                Some(shared_arc(XhciPipe::new(dev)))
             }
         };
         Ok(Self::with_pipe(target, meta, pipe, write, autopump))
@@ -838,33 +852,36 @@ impl UsbfsFile {
         write: bool,
         autopump: bool,
     ) -> Arc<Self> {
-        let shared = Arc::new(Shared {
+        let shared = shared_arc(Shared {
             target,
             meta,
             pipe,
             id: NEXT_FILE.fetch_add(1, Ordering::Relaxed),
             writable: write,
             autopump,
-            state: IrqSafeSpinLock::new(FileState {
-                engine: Engine::default(),
-                ifclaimed: 0,
-                interface_allowed_mask: 0xffff_ffff,
-                privileges_dropped: false,
-                discsignr: 0,
-                disccontext: 0,
-                disc_pid: 0,
-                suspend_allowed: false,
-                not_yet_resumed: false,
-                removed: false,
-                pump_running: false,
-                recovering: Vec::new(),
-                next_sync: 1,
-            }),
+            state: InstanceOwned::new(
+                DomainId::DRIVER_3,
+                IrqSafeSpinLock::new(FileState {
+                    engine: Engine::default(),
+                    ifclaimed: 0,
+                    interface_allowed_mask: 0xffff_ffff,
+                    privileges_dropped: false,
+                    discsignr: 0,
+                    disccontext: 0,
+                    disc_pid: 0,
+                    suspend_allowed: false,
+                    not_yet_resumed: false,
+                    removed: false,
+                    pump_running: false,
+                    recovering: Vec::new(),
+                    next_sync: 1,
+                }),
+            ),
             readiness: Readiness::new(0),
             refresh: IrqSafeSpinLock::new(()),
         });
         OPEN.lock().push(Arc::downgrade(&shared));
-        Arc::new(UsbfsFile(shared))
+        shared_arc(UsbfsFile(shared))
     }
 
     /// The per-open state (smokes inspect it).
@@ -900,13 +917,16 @@ impl Drop for UsbfsFile {
         if stops.is_empty() {
             sh.free_all();
         } else if let Some(pipe) = sh.pipe.clone() {
-            narf_scheduler::spawn(async move {
-                for stop in stops {
-                    let r = pipe.stop(stop.receipt).await;
-                    sh.state.lock().engine.end_kill(&*pipe, stop, r);
-                }
-                sh.free_all();
-            });
+            narf_scheduler::spawn_in_domain(
+                async move {
+                    for stop in stops {
+                        let r = pipe.stop(stop.receipt).await;
+                        sh.state.lock().engine.end_kill(&*pipe, stop, r);
+                    }
+                    sh.free_all();
+                },
+                DomainId::DRIVER_3,
+            );
         }
     }
 }
@@ -995,24 +1015,28 @@ impl Shared {
             st.pump_running = true;
         }
         let weak = Arc::downgrade(self);
-        narf_scheduler::spawn(async move {
-            loop {
-                let Some(sh) = weak.upgrade() else {
-                    return;
-                };
-                sh.pump();
-                sh.recover_halted().await;
-                {
-                    let mut st = sh.state.lock();
-                    if !st.engine.busy() {
-                        st.pump_running = false;
+        // Completes the requests that the ioctls made, in their domain.
+        narf_scheduler::spawn_in_domain(
+            async move {
+                loop {
+                    let Some(sh) = weak.upgrade() else {
                         return;
+                    };
+                    sh.pump();
+                    sh.recover_halted().await;
+                    {
+                        let mut st = sh.state.lock();
+                        if !st.engine.busy() {
+                            st.pump_running = false;
+                            return;
+                        }
                     }
+                    drop(sh);
+                    narf_time::sleep_ms(1).await;
                 }
-                drop(sh);
-                narf_time::sleep_ms(1).await;
-            }
-        });
+            },
+            DomainId::DRIVER_3,
+        );
     }
 
     /// Mark matching pending URBs killed; the posted ones come back for
@@ -1042,6 +1066,8 @@ impl Shared {
 
     /// The device went away (`usbdev_remove`).
     fn removed(&self) {
+        // The hub code calls this; the requests are the instance's.
+        let _instance_scope = ioctl_domain::enter_instance(DomainId::DRIVER_3);
         {
             let mut st = self.state.lock();
             if let Some(pipe) = self.pipe.as_deref() {
@@ -2012,7 +2038,8 @@ impl Shared {
             sync: 0,
             out,
         };
-        if let Err(e) = self.state.lock().engine.submit(submit) {
+        let submitted = self.state.lock().engine.submit(submit);
+        if let Err(e) = submitted {
             uncharge(charge_bytes);
             return Err(e);
         }

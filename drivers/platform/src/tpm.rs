@@ -1452,7 +1452,7 @@ pub fn try_init_default() {
     // firmware-published TPM control area or the architectural
     // locality-0 window, and `probe` maps it before touching it.
     if let Ok(dev) = unsafe { Tpm::probe(base) } {
-        let dev = Arc::new(dev);
+        let dev = narf_lib::sync::shared_arc(dev);
         // Lifecycle (#942): a powered-on TPM rejects every command
         // with TPM_RC_INITIALIZE until TPM2_Startup, and this is
         // the only production path that can submit it — measured
@@ -1562,7 +1562,10 @@ pub fn try_init_default() {
         narf_power::system::register_shutdown_hook("tpm", tpm_shutdown_hook);
         // System sleep: the chip saves its state and takes no command
         // until the resume (Linux `crb_pm` / `tpm_tis_pm`).
-        narf_power::device_pm::register_device_pm_ops("tpm", Arc::new(TpmPm { dev: dev.clone() }));
+        narf_power::device_pm::register_device_pm_ops(
+            "tpm",
+            narf_lib::sync::shared_arc(TpmPm { dev: dev.clone() }),
+        );
         *TPM.lock() = Some(dev);
     }
 }
@@ -1736,7 +1739,10 @@ pub fn kind() -> Option<TpmKind> {
 }
 
 pub fn with_tpm<R>(f: impl FnOnce(&Tpm) -> R) -> Option<R> {
-    TPM.lock().as_ref().map(|t| f(t.as_ref()))
+    // Cloned out: `f` may wait for the device, which nobody may do under the
+    // lock.
+    let t = TPM.lock().clone();
+    t.map(|t| f(&t))
 }
 
 /// Test-only: drop the singleton handle. The `narf_tpm::registry`

@@ -1710,6 +1710,8 @@ struct FilePage {
     /// mapped it since (Linux: the folio is not uptodate), otherwise 0. If that
     /// call fails it takes the page back.
     fallocated: u32,
+    /// Its part of `vm_committed_as`; `None` for a page that is only asked for.
+    _commit: Option<narf_memory::commit::CommittedPage>,
 }
 
 impl FilePage {
@@ -1720,12 +1722,16 @@ impl FilePage {
     /// must wait for reclaim (`VM_FAULT_OOM`), not die of SIGBUS as it
     /// would for a full mount. `policy` is the file's own for the page, and
     /// `position` places it under an interleave policy: the inode number plus
-    /// its index (`shmem_get_pgoff_policy`).
+    /// its index (`shmem_get_pgoff_policy`). A page that `vm.overcommit_memory`
+    /// does not allow is -ENOSPC (`shmem_inode_acct_blocks`).
     fn new_zeroed(
         policy: Option<narf_memory::RangePolicy>,
         position: u64,
     ) -> Result<Self, FsError> {
-        Self::alloc(policy, position).map_err(|_| FsError::OutOfMemory)
+        let commit = narf_memory::commit::CommittedPage::new().map_err(|_| FsError::NoSpace)?;
+        let mut page = Self::alloc(policy, position).map_err(|_| FsError::OutOfMemory)?;
+        page._commit = Some(commit);
+        Ok(page)
     }
 
     /// A tmpfs/shmem page is user memory, charged to the memory cgroup of
@@ -1738,6 +1744,7 @@ impl FilePage {
             frame: narf_memory::frame::alloc_shmem_frame(policy, position)?,
             mapped: false,
             fallocated: 0,
+            _commit: None,
         };
         // SAFETY: the frame was just allocated and is owned exclusively by
         // this `FilePage`; `kernel_ptr` is its direct-map address and the
@@ -3889,7 +3896,8 @@ impl MemDir {
     /// before the move.
     fn validate_replacement(source: &Entry, destination: &Entry) -> Result<(), FsError> {
         match (source, destination) {
-            (Entry::Dir(_), Entry::Dir(dir)) => dir.entries.lock().kill(),
+            // With the locks of both parents, which are above it.
+            (Entry::Dir(_), Entry::Dir(dir)) => dir.entries.lock_nested(2).kill(),
             (Entry::Dir(_), _) | (_, Entry::Dir(_)) => Err(FsError::InvalidPath),
             _ => Ok(()),
         }
@@ -3992,9 +4000,9 @@ impl MemDir {
         let above_source = destination.child_towards(self);
         let self_first = (self as *const Self as usize) < (destination as *const Self as usize);
         let (mut first, mut second) = if self_first {
-            (self.entries.lock(), destination.entries.lock())
+            (self.entries.lock(), destination.entries.lock_nested(1))
         } else {
-            (destination.entries.lock(), self.entries.lock())
+            (destination.entries.lock(), self.entries.lock_nested(1))
         };
         let (source_entries, destination_entries) = if self_first {
             (&mut first, &mut second)
@@ -4478,7 +4486,7 @@ impl DirOps for MemDir {
                 Some(Entry::Symlink(_)) => Err(FsError::InvalidPath),
                 Some(Entry::Fifo(_)) => Err(FsError::InvalidPath),
                 Some(Entry::Dir(d)) => {
-                    d.entries.lock().kill()?;
+                    d.entries.lock_nested(1).kill()?;
                     g.remove(name);
                     self.adjust_subdirs(-1);
                     drop(g);

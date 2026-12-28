@@ -395,7 +395,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
         },
     };
     // SAFETY: mmio is the exclusively-claimed window above.
-    let dev = Arc::new(Rng200::new(unsafe { RealMmio::new(mmio) }));
+    let dev = narf_lib::sync::shared_arc(Rng200::new(unsafe { RealMmio::new(mmio) }));
     *PROVIDER.lock() = Some(dev.clone());
     // The core enables the RBG (`init`) when the source becomes
     // current (Linux `devm_hwrng_register`).

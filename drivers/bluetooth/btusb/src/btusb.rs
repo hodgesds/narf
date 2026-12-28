@@ -1151,7 +1151,8 @@ impl HciTransport for UsbHciTransport {
         // Poll the staged iso-IN TD without waiting, as `recv_acl` polls
         // its bulk-IN TD; its completion wakes the pump. A TD is staged
         // only while a SCO link is up (Linux `btusb_work`).
-        let token = match self.sco_rx.lock().take() {
+        let staged = self.sco_rx.lock().take();
+        let token = match staged {
             Some(token) => token,
             None => {
                 if self.sco_links.lock().is_empty() {
@@ -1865,7 +1866,7 @@ pub async fn try_bind_btusb_already_addressed(
     // second dongle must not replace the first's entry.
     narf_power::device_pm::register_device_pm_ops(
         &alloc::format!("btusb-hci{}", hci_index),
-        Arc::new(BtUsbPm { hci_index }),
+        narf_lib::sync::shared_arc(BtUsbPm { hci_index }),
     );
 
     {

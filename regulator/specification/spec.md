@@ -47,7 +47,8 @@
 
 - `RegulatorProvider`, `Constraints`, `RegulatorError`
   (`Deferred` = `-EPROBE_DEFER`, `NotFound` = undeclared).
-- `register_provider(phandle, name, provider, constraints)`,
+- `register_provider(phandle, name, provider, constraints)`, whose provider is
+  shared memory (`narf_lib::sync::shared_arc`),
   `lookup(phandle)`, `lookup_by_name(name)`,
   `provider_registered(phandle)`.
 - `Regulator::{enable, disable, is_enabled, set_voltage_uv,

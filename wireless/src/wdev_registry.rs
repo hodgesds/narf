@@ -68,7 +68,7 @@ pub enum ControlRegistrationError {
 pub fn register(iface: Arc<dyn WirelessNetIface>) {
     // Netlink, wireless extensions and the drivers all call through it.
     narf_memory::debug_assert_shared(&*iface);
-    let _shared = narf_lib::sync::SharedAllocScope::enter();
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     if iface.control_namespace().is_none() {
         let name = iface.name().into();
         let wiphy = iface.wiphy_id();
@@ -93,7 +93,7 @@ pub fn register_control(
     iface: Arc<dyn WirelessNetIface>,
 ) -> Result<ControlWdev, ControlRegistrationError> {
     narf_memory::debug_assert_shared(&*iface);
-    let _shared = narf_lib::sync::SharedAllocScope::enter();
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     let namespace = iface
         .control_namespace()
         .ok_or(ControlRegistrationError::Invalid)?;

@@ -32,7 +32,7 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_console::Writer;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{with_shared_alloc, SharedRegistryLock};
 use narf_power::bootstrap_thermal_authority;
 use narf_power::thermal::{register_cooling_device, unregister_cooling_device, CoolingDevice};
 
@@ -48,7 +48,7 @@ type HandedFans = (HwmonId, Vec<Arc<dyn CoolingDevice>>);
 
 /// The cooling devices handed over per hwmon device, for
 /// `thermal_cooling_device_unregister` when it goes away.
-static HANDED: IrqSafeSpinLock<Vec<HandedFans>> = IrqSafeSpinLock::new(Vec::new());
+static HANDED: SharedRegistryLock<Vec<HandedFans>> = SharedRegistryLock::new(Vec::new());
 
 /// A [`CoolingDevice`] backed by one controllable hwmon fan channel.
 ///
@@ -126,7 +126,8 @@ fn hand_over(id: HwmonId, dev: &Arc<dyn HwmonDevice + Send + Sync>) -> u32 {
         if !dev.supports_fan_control(label) {
             continue;
         }
-        let cooling: Arc<dyn CoolingDevice> = Arc::new(HwmonCoolingDevice::new(dev.clone(), label));
+        let cooling: Arc<dyn CoolingDevice> =
+            with_shared_alloc(|| Arc::new(HwmonCoolingDevice::new(dev.clone(), label)));
         match register_cooling_device(&cap, cooling.clone()) {
             Ok(()) => handed.push(cooling),
             Err(e) => {

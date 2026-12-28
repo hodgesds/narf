@@ -823,8 +823,7 @@ pub fn register_isa_driver() {
                     description: chip.name(),
                     bus_loc: "isa",
                 });
-                use alloc::sync::Arc;
-                registry::register_device(Arc::new(
+                registry::register_device(narf_lib::sync::shared_arc(
                     Nct6775::new(chip, chip_id, idx, dat).with_hwm_base(hwm_base.unwrap_or(0)),
                 ));
                 return;

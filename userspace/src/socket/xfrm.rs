@@ -80,7 +80,7 @@ impl SocketFile {
         narf_net::xfrm::sock::user_policy(
             &self.xfrm_weak(),
             self.net_ns_id(),
-            self.domain,
+            self.family(),
             optname,
             data,
         )
@@ -102,7 +102,7 @@ impl SocketFile {
     /// `NETLINK_XFRM` socket in `group` that hears `net_ns_id`. Whether any took it.
     pub(super) fn broadcast_netlink_xfrm(net_ns_id: u64, group: u32, message: &[u8]) -> bool {
         // The readers are system calls, the publisher may be in any domain.
-        let _shared = narf_lib::sync::SharedAllocScope::enter();
+        let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
         let targets: Vec<Arc<Self>> = {
             let mut sockets = NETLINK_SOCKETS.lock();
             sockets.retain(|weak| weak.strong_count() != 0);

@@ -511,6 +511,9 @@ registration, and the register cache across suspend.
   `I2cAdapter` with the lowest free bus number (`idr_alloc`), `retries`
   (default 0) and `timeout_ms` (default 1000). `del_adapter` frees the
   number and drops the adapter's clients and nodes.
+  Drivers of every protection domain find and keep a bus, so it is shared
+  memory (checked here); one whose controller is a driver's own state enters
+  that driver's domain in its methods, as the buses of the GPUs do.
 - `I2cBus` gained `master_xfer(&mut [I2cMsg])` (Linux `i2c_msg`, flags
   `msg_flags::I2C_M_*`; the default runs one `transfer` to one 7-bit
   target and refuses zero-length messages, `I2C_M_TEN`, `NOSTART` and
@@ -699,7 +702,8 @@ The probe takes the mutex uncontended.
 
 A HID transport registers every device it binds with the transport-neutral
 registry `narf_input::hid_device` (`register(HidInfo, Arc<dyn
-HidTransport>)`, Linux `hid_add_device`), hands every input report to
+HidTransport>)`, Linux `hid_add_device`; the transport is shared memory, as
+hidraw calls it from system calls), hands every input report to
 `HidDevice::report_in` before parsing it, and calls `unregister` on unbind.
 The filesystem publishes each registered device as `/dev/hidrawN` plus its
 `/sys/bus/hid` device (filesystem spec §3.3.4).
@@ -766,7 +770,9 @@ slots are rejected as `InvalidPin` even when below the MMIO-derived pin count.
 
 `register_device(Arc<dyn HwmonDevice>) -> HwmonId` is Linux
 `hwmon_device_register_with_info`: the device takes the lowest free id
-(`hwmon_ida`), which is the `N` of `/sys/class/hwmon/hwmon<N>`. Channels are
+(`hwmon_ida`), which is the `N` of `/sys/class/hwmon/hwmon<N>`. The device is
+shared memory (`narf_lib::sync::shared_arc`): sysfs and the thermal governor
+call it, each in its own domain. Channels are
 numbered as Linux's `hwmon_attr_base`: `in<N>` from 0, `temp<N>` / `fan<N>`
 / `pwm<N>` from 1.
 `hwmon_device_register_with_info(RegisteredSensor, dev)` also records the

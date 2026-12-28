@@ -49,7 +49,6 @@
 //!   alarm API, so no alarm is ever pending, which is
 //!   `amd_pmc_verify_czn_rtc`'s "no alarm" path.
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_lib::mutex::{Mutex, MutexGuard};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -823,7 +822,10 @@ pub fn init() -> Result<(), PmcError> {
     });
     BOUND.store(true, Ordering::Release);
     narf_power::lps0::register(&HOOKS);
-    narf_power::system_pm::register_async_system_pm("amd_pmc", Arc::new(SuspendHold));
+    narf_power::system_pm::register_async_system_pm(
+        "amd_pmc",
+        narf_lib::sync::shared_arc(SuspendHold),
+    );
     debugfs::register(info.scratch.is_some());
     // amd_pmc_probe: the residency counter is 64 bits wide.
     narf_power::suspend_stats::pm_report_max_hw_sleep(u64::MAX);

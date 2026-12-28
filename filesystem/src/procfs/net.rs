@@ -296,9 +296,6 @@ pub struct SnmpMib {
     pub udp_in_csum_errors: u64,
     pub udp_ignored_multi: u64,
     pub udp_mem_errors: u64,
-    pub udp6_in_errors: u64,
-    pub udp6_rcvbuf_errors: u64,
-    pub udp6_mem_errors: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -1034,54 +1031,80 @@ MPTcpExt: 0 0 0 0\n",
     .into_bytes()
 }
 
+/// What IPv6 has counted in a network namespace, or on the device of it that the kernel
+/// calls so.
+pub type Snmp6Fn = fn(u64, Option<&str>) -> String;
+
+static SNMP6: OnceLock<Snmp6Fn> = OnceLock::new();
+
+/// Install what `/proc/net/snmp6` and `/proc/net/dev_snmp6/<dev>` show.
+pub fn install_snmp6(render: Snmp6Fn) {
+    let _ = SNMP6.set(render);
+}
+
+fn snmp6(namespace: u64, device: Option<&str>) -> Vec<u8> {
+    let render = SNMP6.get();
+    render.map_or_else(Vec::new, |render| render(namespace, device).into_bytes())
+}
+
 fn render_snmp6(namespace: u64) -> Vec<u8> {
-    let m = snmp_snapshot(namespace);
-    alloc::format!(
-        "Ip6InReceives                  {}\n\
-Ip6InHdrErrors                 {}\n\
-Ip6InAddrErrors                {}\n\
-Ip6InUnknownProtos             {}\n\
-Ip6InDiscards                  {}\n\
-Ip6InDelivers                  {}\n\
-Ip6OutForwDatagrams            {}\n\
-Ip6OutRequests                 {}\n\
-Ip6OutDiscards                 {}\n\
-Ip6OutNoRoutes                 {}\n\
-Icmp6InMsgs                    {}\n\
-Icmp6InErrors                  {}\n\
-Icmp6OutMsgs                   {}\n\
-Icmp6OutErrors                 {}\n\
-Udp6InDatagrams                {}\n\
-Udp6NoPorts                    {}\n\
-Udp6InErrors                   {}\n\
-Udp6OutDatagrams               {}\n\
-Udp6RcvbufErrors               {}\n\
-Udp6SndbufErrors               0\n\
-Udp6InCsumErrors               0\n\
-Udp6IgnoredMulti               0\n\
-Udp6MemErrors                  {}\n",
-        m.ip_in_receives,
-        m.ip_in_hdr_errors,
-        m.ip_in_addr_errors,
-        m.ip_in_unknown_protos,
-        m.ip_in_discards,
-        m.ip_in_delivers,
-        m.ip_forwd_datagrams,
-        m.ip_out_requests,
-        m.ip_out_discards,
-        m.ip_out_no_routes,
-        m.icmp_in_msgs,
-        m.icmp_in_errors,
-        m.icmp_out_msgs,
-        m.icmp_out_errors,
-        m.udp_in_datagrams,
-        m.udp_no_ports,
-        m.udp6_in_errors,
-        m.udp_out_datagrams,
-        m.udp6_rcvbuf_errors,
-        m.udp6_mem_errors,
-    )
-    .into_bytes()
+    snmp6(namespace, None)
+}
+
+/// `igmp6_mcf_seq_show`: no socket has a filter for sources, so there is the heading
+/// alone.
+fn render_mcfilter6(_: u64) -> Vec<u8> {
+    let (group, source) = ("Multicast Address", "Source Address");
+    alloc::format!("Idx Device {group:>32} {source:>32}    INC    EXC\n").into_bytes()
+}
+
+/// `/proc/net/dev_snmp6/<dev>` (`snmp6_register_dev`). Each network namespace has a `lo`.
+#[derive(Clone, Debug)]
+struct DevSnmp6 {
+    /// The kernel's own name of the device.
+    device: String,
+    /// The namespace that a lookup bound the file to.
+    namespace: Option<u64>,
+}
+
+impl ProcFile for DevSnmp6 {
+    fn net_ns_id(&self) -> Option<u64> {
+        if self.device == "lo" {
+            return None;
+        }
+        super::sys_net::device_net(&self.device)
+    }
+
+    fn net_view(&self, target: Option<u64>) -> Option<Arc<dyn ProcFile>> {
+        Some(Arc::new(Self {
+            device: self.device.clone(),
+            namespace: Some(resolve_namespace(target)?.id()),
+        }))
+    }
+
+    fn read(&self) -> Vec<u8> {
+        let namespace = self.namespace.or_else(callers_net_ns_id);
+        snmp6(namespace.unwrap_or(0), Some(&self.device))
+    }
+}
+
+/// The device that the kernel calls `device` came or went.
+pub(super) fn dev_snmp6_event(device: &str, present: bool) {
+    let path = alloc::format!("net/dev_snmp6/{device}");
+    if !present {
+        let _ = super::unregister_proc(&path);
+        return;
+    }
+    let file = DevSnmp6 {
+        device: String::from(device),
+        namespace: None,
+    };
+    register_proc(&path, Arc::new(file));
+}
+
+/// Whether `/proc/net/netstat` has a `TcpExt` column for the counter `name`.
+pub fn has_tcp_ext_column(name: &str) -> bool {
+    TCP_EXT_NAMES.contains(&name)
 }
 
 fn render_arp(namespace: u64) -> Vec<u8> {
@@ -1456,7 +1479,7 @@ impl TableNamespace {
         }
     }
 
-    fn root(&self) -> (u32, u32) {
+    pub(super) fn root(&self) -> (u32, u32) {
         match self {
             Self::Initial => (0, 0),
             Self::Private(_, root) => *root,
@@ -1482,6 +1505,19 @@ pub(super) fn resolve_namespace(target: Option<u64>) -> Option<TableNamespace> {
 /// The id of the calling thread's network namespace.
 pub(super) fn callers_net_ns_id() -> Option<u64> {
     resolve_namespace(None).map(|namespace| namespace.id())
+}
+
+/// Whether the calling thread has CAP_NET_ADMIN over its own network namespace.
+static NET_ADMIN: OnceLock<fn() -> bool> = OnceLock::new();
+
+pub fn install_net_admin(is_admin: fn() -> bool) {
+    let _ = NET_ADMIN.set(is_admin);
+}
+
+/// `net_ctl_permissions`: whether the calling thread is in the network namespace
+/// `net_ns_id` and administers it.
+pub(super) fn caller_is_net_admin(net_ns_id: u64) -> bool {
+    callers_net_ns_id() == Some(net_ns_id) && NET_ADMIN.get().is_some_and(|is_admin| is_admin())
 }
 
 #[derive(Debug)]
@@ -1552,6 +1588,7 @@ impl ProcFile for OpenNetworkTable {
 
 /// Register a network table at its procfs registry path (e.g. `net/unix`).
 pub fn register_table(path: &str, render: fn(u64) -> Vec<u8>) {
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     register_proc(path, Arc::new(NetworkTable(render)));
 }
 
@@ -1576,6 +1613,7 @@ impl ProcFile for PrivateNetworkTable {
 
 /// [`register_table`] for a mode-0600 table.
 pub fn register_private_table(path: &str, render: fn(u64) -> Vec<u8>) {
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     register_proc(path, Arc::new(PrivateNetworkTable(NetworkTable(render))));
 }
 
@@ -1624,6 +1662,7 @@ impl ProcFile for NamedTable {
 /// Register the table of device `name` in namespace `net_ns_id` at `path`
 /// (registry path, e.g. `net/bonding/bond0`).
 pub fn register_named_table(path: &str, name: &str, net_ns_id: u64, render: fn(&str) -> String) {
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     register_proc(
         path,
         Arc::new(NamedTable {
@@ -1656,9 +1695,11 @@ pub fn register_all() {
     register_table("net/ipv6_route", render_ipv6_route);
     register_table("net/igmp", render_igmp);
     register_table("net/igmp6", render_igmp6);
+    register_table("net/mcfilter6", render_mcfilter6);
     register_table("net/snmp", render_snmp);
     register_table("net/netstat", render_netstat);
     register_table("net/snmp6", render_snmp6);
+    dev_snmp6_event("lo", true);
     register_table("net/sockstat", render_sockstat);
     register_table("net/sockstat6", render_sockstat6);
     register_proc("net/nf_conntrack", Arc::new(ConntrackTable));
@@ -2414,3 +2455,29 @@ fn smoke_subsystem_can_unregister_file() -> TestResult {
     }
 }
 kernel_test_in!("filesystem/procfs/net", smoke_subsystem_can_unregister_file);
+
+/// A driver that brings a device up in its own domain registers the device's
+/// table there; whoever opens the file reads it, and drops it last.
+fn smoke_device_table_of_a_driver() -> TestResult {
+    use super::{lookup_registry, ProcNodeSnapshot};
+    use narf_lib::id::DomainId;
+    use narf_scheduler::domain_scope::BuiltinDomainScope;
+    {
+        let _driver = BuiltinDomainScope::enter(DomainId::DRIVER_0);
+        register_named_table("net/shared_smoke", "sr0", 0, |name| {
+            alloc::format!("table of {name}\n")
+        });
+    }
+    let _reader = BuiltinDomainScope::enter(DomainId::USERSPACE_K);
+    let found = lookup_registry(&["net", "shared_smoke"]);
+    unregister_named_table("net/shared_smoke");
+    match found {
+        Some(ProcNodeSnapshot::File(file))
+            if narf_memory::is_shared(&*file) && file.read() == b"table of sr0\n" =>
+        {
+            TestResult::Pass
+        }
+        _ => TestResult::Fail("the reader has no shared table of the device"),
+    }
+}
+kernel_test_in!("filesystem/procfs/net", smoke_device_table_of_a_driver);

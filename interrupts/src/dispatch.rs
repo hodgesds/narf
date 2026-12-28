@@ -822,6 +822,11 @@ fn publish_interrupted_state(
 /// with the rights trap entry installed — never a silent claim
 /// of handler scoping.
 ///
+/// On every backend `body` reports `domain` and allocates its memory, with
+/// none of the interrupted code's shared-allocation windows. The trap body
+/// around the handlers has set the interrupted routing aside already
+/// ([`narf_arch::NeutralRouting`]).
+///
 /// Only real trap dispatch is scoped: there the body runs on the
 /// hardirq stack (TCB-keyed once guarded), which the scope keeps
 /// reachable. A synchronous `on_irq` call (smoke tests, driver
@@ -837,7 +842,9 @@ fn with_irq_scope<R>(domain: u8, body: impl FnOnce() -> R) -> R {
     // checks `pks::is_active()` itself and refuses otherwise, and
     // the scope is exited on this CPU before returning.
     let saved = unsafe { narf_arch::Domain::enter_irq_scope(domain) };
+    let around = narf_arch::enter_domain_scope(domain);
     let result = body();
+    narf_arch::exit_domain_scope(around);
     if let Some(saved) = saved {
         // SAFETY: matching entry above, same CPU, IRQs masked by
         // the interrupt gate / synchronous-dispatch contract.
@@ -1121,7 +1128,10 @@ pub fn on_nmi_with_state(interrupted_ip: u64, state: Option<&InterruptedUserStat
             nmi.kind.store(state_kind(state), Ordering::Release);
         }
     }
+    // Its handlers only attempt locks, on top of any code that holds or takes one.
+    narf_lib::lockdep::pause();
     on_nmi();
+    narf_lib::lockdep::resume();
     nmi.depth.fetch_sub(1, Ordering::AcqRel);
 }
 

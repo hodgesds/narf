@@ -28,7 +28,7 @@ use alloc::vec::Vec;
 
 use narf_filesystem::bluetooth::{BT_SECURITY_HIGH, BT_SECURITY_MEDIUM};
 
-use super::{with_core, PumpCore};
+use super::{with_core, PumpCore, STATUS_KEY_MISSING};
 use crate::classic::{self, ClassicPhase};
 use crate::classic_security::{
     self as sec, ConfirmAnswer, IoCapAnswer, LinkKey, Pairing, UserWait,
@@ -38,6 +38,7 @@ use crate::event::{
     IoCapabilityResponse, LinkKeyNotification, SimplePairingComplete, UserConfirmationRequest,
     UserPasskeyNotification,
 };
+use crate::gap;
 use crate::hci::Event;
 use crate::opcode as op;
 
@@ -229,9 +230,32 @@ impl PumpCore {
         };
         let cmd = match refuse {
             Some(reason) => classic::build_reject_connection(req.bd_addr, reason),
-            None => classic::build_accept_connection(req.bd_addr, ROLE_REMAIN_PERIPHERAL),
+            None => {
+                self.called_by = (req.bd_addr, req.class_of_device);
+                classic::build_accept_connection(req.bd_addr, ROLE_REMAIN_PERIPHERAL)
+            }
         };
         self.send_classic(&cmd);
+    }
+
+    /// The name and the class of a BR/EDR peer, as far as they are known, in
+    /// the records that Linux `mgmt_device_connected` makes of them.
+    pub(super) fn classic_eir(&self, bd: &[u8; 6]) -> Vec<u8> {
+        let found = self.classic.peer(bd);
+        let name = found.map(|p| p.name_bytes()).unwrap_or_default();
+        let class = if self.called_by.0 == *bd {
+            self.called_by.1
+        } else {
+            found.map(|p| p.class_of_device).unwrap_or_default()
+        };
+        let mut eir = Vec::with_capacity(name.len() + 7);
+        if !name.is_empty() {
+            gap::append_record(&mut eir, gap::AD_COMPLETE_LOCAL_NAME, name);
+        }
+        if class != [0; 3] {
+            gap::append_record(&mut eir, gap::AD_CLASS_OF_DEVICE, &class);
+        }
+        eir
     }
 
     /// Link Key Request (§7.7.23): answer from the store, unless the
@@ -344,11 +368,12 @@ impl PumpCore {
         let index = self.index;
         let Some(conn) = self
             .connections
-            .iter()
+            .iter_mut()
             .find(|c| c.handle == handle && !c.le)
         else {
             return;
         };
+        conn.auth_failure |= status == STATUS_KEY_MISSING;
         let encrypted = conn.encrypted;
         let mut bd = [0u8; 6];
         bd.copy_from_slice(&conn.peer_addr[1..7]);

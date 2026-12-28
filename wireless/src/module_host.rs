@@ -2786,7 +2786,8 @@ fn close(id: u64) {
         return;
     };
     session.closed.store(true, Ordering::Release);
-    if let Some(wiphy) = session.wiphy.lock().take() {
+    let wiphy = session.wiphy.lock().take();
+    if let Some(wiphy) = wiphy {
         // The radio is going away: an association does not survive it.
         if wiphy.state.lock().bssid.take().is_some() {
             crate::nl80211::notify_disconnect(&wiphy.name, 3, false);
