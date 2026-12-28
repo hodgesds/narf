@@ -2211,6 +2211,12 @@ impl FileOps for ConsoleFile {
         console_port().tostop()
     }
     /// The waits of `/dev/console` sleep here too.
+    /// Explicit FRAME declaration: console/tty state is shared FRAME core. Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,

@@ -4413,6 +4413,8 @@ impl narf_filesystem::FileOps for CurrentTtyFile {
     }
 
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, narf_filesystem::FsError> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(self.inner.ioctl_domain());
         self.inner.ioctl(cmd, arg)
     }
 

@@ -300,6 +300,13 @@ pub(crate) fn state_of(ops: &dyn FileOps) -> Option<Arc<PidFdState>> {
 }
 
 impl FileOps for PidFdFile {
+    /// Explicit FRAME declaration: pidfd/namespace ioctls are syscall-layer FRAME arms over shared task state. Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
+
     fn as_any(&self) -> Option<&dyn core::any::Any> {
         Some(self)
     }

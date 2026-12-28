@@ -1178,6 +1178,7 @@ impl Drop for RtcFile {
     /// `rtc_dev_release`: "We shut down the repeating IRQs that userspace
     /// enabled, since nothing is listening to them. Leave the alarm alone."
     fn drop(&mut self) {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         let _ = update_irq_enable(false);
         irq_set_state(false);
         CORE.lock().busy = false;
@@ -1214,14 +1215,23 @@ impl FileOps for RtcFile {
     /// (`unsigned long`); EINVAL for anything smaller; would-block (EAGAIN
     /// with O_NONBLOCK, else the reader parks) while no event is pending.
     fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        let r = read_event(buf);
-        Box::pin(async move { r })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            let r = read_event(buf);
+            Box::pin(async move { r })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async { Err(FsError::Unsupported) })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = { Box::pin(async { Err(FsError::Unsupported) }) };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_3
+    }
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -1237,30 +1247,37 @@ impl FileOps for RtcFile {
 
     /// `rtc_dev_poll`.
     fn poll_readiness(&self) -> u32 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         READY.mask()
     }
 
     fn nonblock_read_eagain(&self) -> bool {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         true
     }
 
     fn is_stream(&self) -> bool {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         true
     }
 
     fn stat(&self) -> Stat {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         self.node.stat()
     }
 
     fn rdev(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         self.node.rdev()
     }
 
     fn ino(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         self.node.ino()
     }
 
     fn owners(&self) -> (u32, u32) {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         self.node.owners()
     }
 }

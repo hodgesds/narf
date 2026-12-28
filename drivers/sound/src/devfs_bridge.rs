@@ -287,107 +287,136 @@ impl FileOps for SoundControlFile {
         self.alsa.ioctl(cmd, arg, ctx)
     }
     fn poll_readiness(&self) -> u32 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         self.alsa.readiness().mask()
     }
     fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
         Some(self.alsa.readiness())
     }
     fn is_stream(&self) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         true
     }
     fn nonblock_read_eagain(&self) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         true
     }
 
     /// `st_rdev` = ALSA major 116 with the `include/sound/minors.h` minor;
     /// the inode is devfs's node for that device.
     fn rdev(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         control_rdev(self.card_index)
     }
 
     fn ino(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         narf_filesystem::devfs::char_device_inode(self.rdev())
     }
 
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        if self.alsa.active() {
-            return self.alsa.read(buf);
-        }
-        let content = self.render_controls();
-        Box::pin(async move {
-            let bytes = content.as_bytes();
-            let start = offset as usize;
-            if start >= bytes.len() {
-                return Ok(0);
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            if self.alsa.active() {
+                return narf_filesystem::ioctl_domain::scope_future(
+                    narf_lib::id::DomainId::DRIVER_3,
+                    self.alsa.read(buf),
+                );
             }
-            let n = (bytes.len() - start).min(buf.len());
-            buf[..n].copy_from_slice(&bytes[start..start + n]);
-            Ok(n)
-        })
+            let content = self.render_controls();
+            Box::pin(async move {
+                let bytes = content.as_bytes();
+                let start = offset as usize;
+                if start >= bytes.len() {
+                    return Ok(0);
+                }
+                let n = (bytes.len() - start).min(buf.len());
+                buf[..n].copy_from_slice(&bytes[start..start + n]);
+                Ok(n)
+            })
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        if self.alsa.active() {
-            // Linux control_fops has no write method (FMODE_CAN_WRITE).
-            return Box::pin(async { Err(FsError::InvalidData) });
-        }
-        let card_index = self.card_index;
-        Box::pin(async move {
-            if offset == HW_PARAMS_MAGIC_OFFSET {
-                // hw_params setsockopt path — applies to the first playback
-                // device (0 unless the backend numbers its PCMs).
-                let params = decode_hw_params(buf).ok_or(FsError::InvalidPath)?;
-                let device = crate::list_cards()
-                    .iter()
-                    .find(|c| c.index == card_index)
-                    .and_then(|c| crate::pcm_devices(c, false).first().copied())
-                    .unwrap_or(0);
-                let mut stream = open_playback(card_index, device).map_err(|_| FsError::Busy)?;
-                stream.hw_params(params).map_err(|_| FsError::InvalidPath)?;
-                return Ok(buf.len());
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            if self.alsa.active() {
+                // Linux control_fops has no write method (FMODE_CAN_WRITE).
+                return narf_filesystem::ioctl_domain::scope_future(
+                    narf_lib::id::DomainId::DRIVER_3,
+                    Box::pin(async { Err(FsError::InvalidData) }),
+                );
             }
-            // Textual set: "<index_decimal> <value>\n"
-            let s = core::str::from_utf8(buf).map_err(|_| FsError::InvalidPath)?;
-            let mut parts = s.trim().splitn(2, ' ');
-            let idx: u32 = parts
-                .next()
-                .and_then(|p| p.parse().ok())
-                .ok_or(FsError::InvalidPath)?;
-            let val_str = parts.next().ok_or(FsError::InvalidPath)?;
-            let mx = crate::mixer(card_index).map_err(|_| FsError::NotFound)?;
-            // Find the control with the given index.
-            let id = mx
-                .list_controls()
-                .into_iter()
-                .find(|c| c.index == idx)
-                .ok_or(FsError::NotFound)?;
-            let value = if id.kind.is_boolean() {
-                ControlValue::Boolean(match val_str {
-                    "1" | "on" | "true" => true,
-                    "0" | "off" | "false" => false,
-                    _ => return Err(FsError::InvalidPath),
-                })
-            } else {
-                // Accept "left/right" or single integer for both channels.
-                let (l, r) = if let Some(pos) = val_str.find('/') {
-                    let l: i32 = val_str[..pos].parse().map_err(|_| FsError::InvalidPath)?;
-                    let r: i32 = val_str[pos + 1..]
-                        .parse()
-                        .map_err(|_| FsError::InvalidPath)?;
-                    (l, r)
+            let card_index = self.card_index;
+            Box::pin(async move {
+                if offset == HW_PARAMS_MAGIC_OFFSET {
+                    // hw_params setsockopt path — applies to the first playback
+                    // device (0 unless the backend numbers its PCMs).
+                    let params = decode_hw_params(buf).ok_or(FsError::InvalidPath)?;
+                    let device = crate::list_cards()
+                        .iter()
+                        .find(|c| c.index == card_index)
+                        .and_then(|c| crate::pcm_devices(c, false).first().copied())
+                        .unwrap_or(0);
+                    let mut stream =
+                        open_playback(card_index, device).map_err(|_| FsError::Busy)?;
+                    stream.hw_params(params).map_err(|_| FsError::InvalidPath)?;
+                    return Ok(buf.len());
+                }
+                // Textual set: "<index_decimal> <value>\n"
+                let s = core::str::from_utf8(buf).map_err(|_| FsError::InvalidPath)?;
+                let mut parts = s.trim().splitn(2, ' ');
+                let idx: u32 = parts
+                    .next()
+                    .and_then(|p| p.parse().ok())
+                    .ok_or(FsError::InvalidPath)?;
+                let val_str = parts.next().ok_or(FsError::InvalidPath)?;
+                let mx = crate::mixer(card_index).map_err(|_| FsError::NotFound)?;
+                // Find the control with the given index.
+                let id = mx
+                    .list_controls()
+                    .into_iter()
+                    .find(|c| c.index == idx)
+                    .ok_or(FsError::NotFound)?;
+                let value = if id.kind.is_boolean() {
+                    ControlValue::Boolean(match val_str {
+                        "1" | "on" | "true" => true,
+                        "0" | "off" | "false" => false,
+                        _ => return Err(FsError::InvalidPath),
+                    })
                 } else {
-                    let v: i32 = val_str.parse().map_err(|_| FsError::InvalidPath)?;
-                    (v, v)
+                    // Accept "left/right" or single integer for both channels.
+                    let (l, r) = if let Some(pos) = val_str.find('/') {
+                        let l: i32 = val_str[..pos].parse().map_err(|_| FsError::InvalidPath)?;
+                        let r: i32 = val_str[pos + 1..]
+                            .parse()
+                            .map_err(|_| FsError::InvalidPath)?;
+                        (l, r)
+                    } else {
+                        let v: i32 = val_str.parse().map_err(|_| FsError::InvalidPath)?;
+                        (v, v)
+                    };
+                    ControlValue::Integer { left: l, right: r }
                 };
-                ControlValue::Integer { left: l, right: r }
-            };
-            mx.set_control_value(id, value)
-                .map_err(|_| FsError::InvalidPath)?;
-            Ok(buf.len())
-        })
+                mx.set_control_value(id, value)
+                    .map_err(|_| FsError::InvalidPath)?;
+                Ok(buf.len())
+            })
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     fn stat(&self) -> Stat {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         let attrs = node_attrs(&self.metadata);
         Stat {
             size: 0,
@@ -400,20 +429,32 @@ impl FileOps for SoundControlFile {
         }
     }
     fn owners(&self) -> (u32, u32) {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         let attrs = node_attrs(&self.metadata);
         (attrs.uid, attrs.gid)
     }
     fn set_owners<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
-        {
-            let mut attrs = self.metadata.attrs.lock();
-            attrs.uid = uid;
-            attrs.gid = gid;
-        }
-        Box::pin(async { Ok(()) })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            {
+                let mut attrs = self.metadata.attrs.lock();
+                attrs.uid = uid;
+                attrs.gid = gid;
+            }
+            Box::pin(async { Ok(()) })
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
     fn set_perms<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
-        self.metadata.attrs.lock().perms = perms & 0o7777;
-        Box::pin(async { Ok(()) })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            self.metadata.attrs.lock().perms = perms & 0o7777;
+            Box::pin(async { Ok(()) })
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 }
 
@@ -440,6 +481,8 @@ macro_rules! pcm_file {
         }
         impl Drop for $name {
             fn drop(&mut self) {
+                let _instance_scope =
+                    narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
                 self.pcm.close();
             }
         }
@@ -456,12 +499,18 @@ macro_rules! pcm_file {
                 })))
             }
             fn rdev(&self) -> u64 {
+                let _instance_scope =
+                    narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
                 pcm_rdev(self.card_index, self.device, $capture)
             }
             fn ino(&self) -> u64 {
+                let _instance_scope =
+                    narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
                 narf_filesystem::devfs::char_device_inode(self.rdev())
             }
             fn stat(&self) -> Stat {
+                let _instance_scope =
+                    narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
                 let attrs = node_attrs(&self.metadata);
                 Stat {
                     size: 0,
@@ -474,41 +523,89 @@ macro_rules! pcm_file {
                 }
             }
             fn owners(&self) -> (u32, u32) {
+                let _instance_scope =
+                    narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
                 let attrs = node_attrs(&self.metadata);
                 (attrs.uid, attrs.gid)
             }
             fn set_owners<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
-                {
-                    let mut attrs = self.metadata.attrs.lock();
-                    attrs.uid = uid;
-                    attrs.gid = gid;
-                }
-                Box::pin(async { Ok(()) })
+                let _instance_scope =
+                    narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+                let __inner = {
+                    {
+                        let mut attrs = self.metadata.attrs.lock();
+                        attrs.uid = uid;
+                        attrs.gid = gid;
+                    }
+                    Box::pin(async { Ok(()) })
+                };
+                narf_filesystem::ioctl_domain::scope_future(
+                    narf_lib::id::DomainId::DRIVER_3,
+                    __inner,
+                )
             }
             fn set_perms<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
-                self.metadata.attrs.lock().perms = perms & 0o7777;
-                Box::pin(async { Ok(()) })
+                let _instance_scope =
+                    narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+                let __inner = {
+                    self.metadata.attrs.lock().perms = perms & 0o7777;
+                    Box::pin(async { Ok(()) })
+                };
+                narf_filesystem::ioctl_domain::scope_future(
+                    narf_lib::id::DomainId::DRIVER_3,
+                    __inner,
+                )
             }
             fn is_stream(&self) -> bool {
+                let _instance_scope =
+                    narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
                 true
             }
             fn nonblock_read_eagain(&self) -> bool {
+                let _instance_scope =
+                    narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
                 true
             }
             fn read<'a>(&'a self, _offset: u64, out: &'a mut [u8]) -> FsFuture<'a, usize> {
-                self.pcm.read(out)
+                let _instance_scope =
+                    narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+                let __inner = { self.pcm.read(out) };
+                narf_filesystem::ioctl_domain::scope_future(
+                    narf_lib::id::DomainId::DRIVER_3,
+                    __inner,
+                )
             }
             fn write<'a>(&'a self, offset: u64, data: &'a [u8]) -> FsFuture<'a, usize> {
-                self.pcm.write(offset, data)
+                let _instance_scope =
+                    narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+                let __inner = { self.pcm.write(offset, data) };
+                narf_filesystem::ioctl_domain::scope_future(
+                    narf_lib::id::DomainId::DRIVER_3,
+                    __inner,
+                )
             }
             fn has_flush(&self) -> bool {
+                let _instance_scope =
+                    narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
                 !$capture
             }
             fn flush<'a>(&'a self, _lock_owner: u64) -> FsFuture<'a, ()> {
-                self.pcm.flush()
+                let _instance_scope =
+                    narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+                let __inner = { self.pcm.flush() };
+                narf_filesystem::ioctl_domain::scope_future(
+                    narf_lib::id::DomainId::DRIVER_3,
+                    __inner,
+                )
             }
             fn fsync<'a>(&'a self, _data_only: bool) -> FsFuture<'a, ()> {
-                self.pcm.flush()
+                let _instance_scope =
+                    narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+                let __inner = { self.pcm.flush() };
+                narf_filesystem::ioctl_domain::scope_future(
+                    narf_lib::id::DomainId::DRIVER_3,
+                    __inner,
+                )
             }
             fn ioctl_domain(&self) -> narf_lib::id::DomainId {
                 narf_lib::id::DomainId::DRIVER_3
@@ -526,9 +623,13 @@ macro_rules! pcm_file {
                 Some(self)
             }
             fn mmap_frames(&self, offset: u64, len: usize) -> Result<Vec<u64>, FsError> {
+                let _instance_scope =
+                    narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
                 self.pcm.mmap(offset, len)
             }
             fn mmap_max_prot(&self, offset: u64) -> u32 {
+                let _instance_scope =
+                    narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
                 if matches!(offset, 0x8000_0000 | 0x8200_0000) {
                     1
                 } else {
@@ -540,6 +641,8 @@ macro_rules! pcm_file {
                 offset: u64,
                 len: usize,
             ) -> Result<narf_filesystem::MmapBacking, FsError> {
+                let _instance_scope =
+                    narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
                 self.pcm.mmap_backing(offset, len)
             }
             fn mmap_lifetime(
@@ -547,6 +650,8 @@ macro_rules! pcm_file {
                 offset: u64,
                 len: usize,
             ) -> Option<Arc<dyn narf_filesystem::MmapLifetime>> {
+                let _instance_scope =
+                    narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
                 self.pcm.mmap_owner(offset, len)
             }
             fn validate_mmap(
@@ -556,15 +661,21 @@ macro_rules! pcm_file {
                 prot: u32,
                 flags: u32,
             ) -> Result<u32, FsError> {
+                let _instance_scope =
+                    narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
                 self.pcm.validate_mmap(offset, len, prot, flags)
             }
             fn poll_readiness(&self) -> u32 {
+                let _instance_scope =
+                    narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
                 self.pcm.poll()
             }
             fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
                 Some(self.pcm.readiness())
             }
             fn poll_deadline(&self) -> Option<u64> {
+                let _instance_scope =
+                    narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
                 Some(narf_time::wall::monotonic_ns().saturating_add(1_000_000))
             }
         }

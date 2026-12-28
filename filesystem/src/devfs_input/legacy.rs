@@ -194,27 +194,36 @@ fn read_mouse(mouse: &MouseReader, buf: &mut [u8]) -> Result<usize, FsError> {
 
 impl FileOps for LegacyInputFile {
     fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        let result = self.client().and_then(|client| match client {
-            Client::Joystick(js) => read_joystick(js, buf),
-            Client::Mouse(mouse) => read_mouse(mouse, buf),
-        });
-        Box::pin(async move { result })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            let result = self.client().and_then(|client| match client {
+                Client::Joystick(js) => read_joystick(js, buf),
+                Client::Mouse(mouse) => read_mouse(mouse, buf),
+            });
+            Box::pin(async move { result })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     /// A mouse takes PS/2 commands. A joystick has no `write`, which is
     /// `-EINVAL`.
     fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        let result = self.client().and_then(|client| match client {
-            Client::Joystick(_) => Err(FsError::InvalidData),
-            Client::Mouse(mouse) => {
-                mouse.write(buf);
-                Ok(buf.len())
-            }
-        });
-        Box::pin(async move { result })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            let result = self.client().and_then(|client| match client {
+                Client::Joystick(_) => Err(FsError::InvalidData),
+                Client::Mouse(mouse) => {
+                    mouse.write(buf);
+                    Ok(buf.len())
+                }
+            });
+            Box::pin(async move { result })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     fn stat(&self) -> Stat {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         Stat {
             size: 0,
             blocks: 0,
@@ -227,33 +236,45 @@ impl FileOps for LegacyInputFile {
     }
 
     fn owners(&self) -> (u32, u32) {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         let meta = self.meta();
         (meta.uid, meta.gid)
     }
 
     fn set_owners<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
-        node_meta_update(self.meta_key(), |meta| {
-            meta.uid = uid;
-            meta.gid = gid;
-        });
-        Box::pin(async { Ok(()) })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            node_meta_update(self.meta_key(), |meta| {
+                meta.uid = uid;
+                meta.gid = gid;
+            });
+            Box::pin(async { Ok(()) })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     fn set_perms<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
-        node_meta_update(self.meta_key(), |meta| meta.perms = perms & 0o7777);
-        Box::pin(async { Ok(()) })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            node_meta_update(self.meta_key(), |meta| meta.perms = perms & 0o7777);
+            Box::pin(async { Ok(()) })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     fn rdev(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         (13 << 8) | u64::from(self.node.minor())
     }
 
     fn ino(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         0xd001_0000_0000_0000 | self.rdev().wrapping_add(1)
     }
 
     /// `joydev_poll` and `mousedev_poll`.
     fn poll_readiness(&self) -> u32 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         self.readiness().map_or(0, Readiness::mask)
     }
 
@@ -265,10 +286,12 @@ impl FileOps for LegacyInputFile {
     }
 
     fn nonblock_read_eagain(&self) -> bool {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         true
     }
 
     fn is_stream(&self) -> bool {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         true
     }
 

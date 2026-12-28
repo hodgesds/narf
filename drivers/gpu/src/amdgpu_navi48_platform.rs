@@ -3085,6 +3085,8 @@ impl narf_filesystem::DrmFence for ClearFence {
     /// Signalled for a job given up as well, so that its waiters go on;
     /// `status` tells the two apart.
     fn is_signalled(&self) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         use core::sync::atomic::Ordering;
         if self.gone.load(Ordering::Acquire) || self.landed.load(Ordering::Acquire) {
             return true;
@@ -3103,6 +3105,8 @@ impl narf_filesystem::DrmFence for ClearFence {
     }
     /// ENODEV for a job that was given up.
     fn status(&self) -> i32 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         if self.gone.load(core::sync::atomic::Ordering::Acquire) {
             return -19;
         }

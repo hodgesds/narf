@@ -2217,6 +2217,13 @@ impl NsFd {
 }
 
 impl narf_filesystem::FileOps for NsFd {
+    /// Explicit FRAME declaration: namespace state is shared FRAME core; NS_GET_* ioctls are syscall-layer FRAME arms. Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
+
     /// `fs/nsfs.c::nsfs_init_inode`: `inode->i_ino = ns->inum`, on the one
     /// `nsfs` superblock. Two fds naming one namespace `fstat` equal, which
     /// is how `ns_match` / `ip netns identify` compare namespaces.

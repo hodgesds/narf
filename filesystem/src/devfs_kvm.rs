@@ -1735,6 +1735,12 @@ impl FileOps for KvmFile {
         Ok(Some(Arc::new(KvmFile::system())))
     }
 
+    /// Explicit FRAME declaration: VM/vCPU state is shared FRAME core (scheduler, memory manager, trap path). Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,

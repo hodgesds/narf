@@ -504,6 +504,8 @@ struct VideoOpen {
 
 impl Drop for VideoOpen {
     fn drop(&mut self) {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         crate::v4l2_ioctl::release(&self.dev, &self.events);
     }
 }
@@ -544,6 +546,8 @@ impl VideoFile {
 impl FileOps for VideoFile {
     /// The devfs inode of this device's `/dev` node.
     fn ino(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         narf_filesystem::devfs::char_device_inode(self.rdev())
     }
 
@@ -561,23 +565,28 @@ impl FileOps for VideoFile {
     /// Linux ref: `v4l2_read` → `vb2_read` in
     /// `drivers/media/common/videobuf2/videobuf2-v4l2.c`.
     fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move {
-            crate::v4l2_ioctl::wait_for_release(&self.dev).await;
-            let mut dev = self.dev.lock();
-            if crate::v4l2_ioctl::is_busy(&dev, &self.open.events) {
-                return Err(FsError::Busy);
-            }
-            let n = match dev.pop_frame() {
-                Some(f) => {
-                    let copy = f.data.len().min(buf.len());
-                    buf[..copy].copy_from_slice(&f.data[..copy]);
-                    copy
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = {
+            Box::pin(async move {
+                crate::v4l2_ioctl::wait_for_release(&self.dev).await;
+                let mut dev = self.dev.lock();
+                if crate::v4l2_ioctl::is_busy(&dev, &self.open.events) {
+                    return Err(FsError::Busy);
                 }
-                None => 0,
-            };
-            dev.refresh_readiness();
-            Ok(n)
-        })
+                let n = match dev.pop_frame() {
+                    Some(f) => {
+                        let copy = f.data.len().min(buf.len());
+                        buf[..copy].copy_from_slice(&f.data[..copy]);
+                        copy
+                    }
+                    None => 0,
+                };
+                dev.refresh_readiness();
+                Ok(n)
+            })
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
 
     /// Video capture devices do not support write.
@@ -585,10 +594,15 @@ impl FileOps for VideoFile {
     /// Linux: `v4l2_write` returns `-EINVAL` for capture devices.
     /// NARF has no `FsError::InvalidData`; `Unsupported` is the closest match.
     fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move { Err(FsError::Unsupported) })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = { Box::pin(async move { Err(FsError::Unsupported) }) };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
 
     fn stat(&self) -> Stat {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         Stat {
             size: 0,
             blocks: 0,
@@ -604,6 +618,8 @@ impl FileOps for VideoFile {
     /// A 0 rdev (the default) breaks udev/libv4l devnum resolution. Linux:
     /// `include/uapi/linux/major.h` VIDEO4LINUX_MAJOR = 81.
     fn rdev(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         (81u64 << 8) | self.dev.lock().index as u64
     }
 
@@ -611,6 +627,8 @@ impl FileOps for VideoFile {
     /// (a `Done` MMAP buffer or a queued raw-read frame), plus `POLL_PRI` when
     /// a V4L2 event is pending for this fd (`DQEVENT`).
     fn poll_readiness(&self) -> u32 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         let mut mask = self.readiness.mask();
         if self.open.events.lock().has_events() {
             mask |= POLL_PRI;
@@ -627,6 +645,9 @@ impl FileOps for VideoFile {
     /// V4L2 `VIDIOC_*` ioctl surface (format/controls/streaming buffers).
     ///
     /// Linux ref: `drivers/media/v4l2-core/v4l2-ioctl.c::video_usercopy`.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_2
+    }
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -652,6 +673,8 @@ impl FileOps for VideoFile {
     ///
     /// Linux ref: `drivers/media/common/videobuf2/videobuf2-core.c::vb2_mmap`.
     fn mmap_backing(&self, offset: u64, len: usize) -> Result<MmapBacking, FsError> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         let (frames, memory) = crate::v4l2_ioctl::map_buffer(&self.dev, offset, len)?;
         let mapping = BufferMapping {
             _memory: memory,
@@ -665,10 +688,14 @@ impl FileOps for VideoFile {
     }
 
     fn mmap_frames(&self, offset: u64, len: usize) -> Result<Vec<u64>, FsError> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         Ok(self.mmap_backing(offset, len)?.frames)
     }
 
     fn mmap_lifetime(&self, offset: u64, len: usize) -> Option<Arc<dyn MmapLifetime>> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.mmap_backing(offset, len).ok()?.lifetime
     }
 }

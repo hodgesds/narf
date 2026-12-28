@@ -714,6 +714,8 @@ fn map_acm_err(e: AcmError) -> FsError {
 
 impl FileOps for TtyAcmFile {
     fn ino(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         narf_filesystem::devfs::char_device_inode(self.rdev())
     }
 
@@ -721,24 +723,36 @@ impl FileOps for TtyAcmFile {
     /// immediately with the bytes available; callers that want
     /// blocking behaviour poll `poll_readiness` for `POLL_IN`.
     fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        let n = self.port.lock().rx.pop(buf);
-        Box::pin(async move { Ok(n) })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            let n = self.port.lock().rx.pop(buf);
+            Box::pin(async move { Ok(n) })
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     /// Push `buf` into the TX ring; the ACM supervisor pump
     /// drains it onto the device's bulk-OUT endpoint.
     fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        let (n, index) = {
-            let mut port = self.port.lock();
-            (port.tx.push(buf), port.index)
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            let (n, index) = {
+                let mut port = self.port.lock();
+                (port.tx.push(buf), port.index)
+            };
+            if n > 0 {
+                crate::cdc_acm::kick_tty(index);
+            }
+            Box::pin(async move { Ok(n) })
         };
-        if n > 0 {
-            crate::cdc_acm::kick_tty(index);
-        }
-        Box::pin(async move { Ok(n) })
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     fn stat(&self) -> Stat {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         Stat {
             size: 0,
             blocks: 0,
@@ -752,6 +766,8 @@ impl FileOps for TtyAcmFile {
 
     /// `st_rdev` = ttyACM major(166) : minor(index).
     fn rdev(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         ((TTY_ACM_MAJOR as u64) << 8) | self.index as u64
     }
 
@@ -760,10 +776,14 @@ impl FileOps for TtyAcmFile {
     /// Known wait-queue gap: the ACM bulk-in completion fills `rx` without
     /// waking any poller, so a blocking poll keeps a bounded rescan.
     fn poll_requires_rescan(&self) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         true
     }
 
     fn poll_readiness(&self) -> u32 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         let p = self.port.lock();
         let mut ev = 0u32;
         if p.rx.has_data() {
@@ -785,6 +805,9 @@ impl FileOps for TtyAcmFile {
     /// await — state is snapshotted under the lock, the
     /// transport is awaited unlocked, and the commit re-locks
     /// (the `block_on` lock rule).
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_3
+    }
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,

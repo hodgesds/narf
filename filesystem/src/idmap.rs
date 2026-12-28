@@ -1263,6 +1263,9 @@ impl FileOps for IdmappedFile {
     }
 
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
+        // Legacy sync dispatch enters the forwarded instance domain
+        // directly; `ioctl_user_scoped` is the async entry.
+        let _instance_scope = crate::ioctl_domain::enter_instance(self.inner.ioctl_domain());
         self.inner.ioctl(cmd, arg)
     }
 

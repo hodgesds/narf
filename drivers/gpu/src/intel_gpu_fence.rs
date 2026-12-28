@@ -85,10 +85,14 @@ impl CompletionFence {
 
 impl narf_filesystem::DrmFence for CompletionFence {
     fn is_signalled(&self) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.result().is_some()
     }
 
     fn status(&self) -> i32 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         match self.result() {
             None => 0,
             Some(Ok(())) => 1,
@@ -98,6 +102,8 @@ impl narf_filesystem::DrmFence for CompletionFence {
     }
 
     fn is_submit_ready(&self) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         let state = self.state.lock();
         state.submitted || state.result.is_some()
     }

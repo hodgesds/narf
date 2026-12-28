@@ -1135,6 +1135,12 @@ impl FileOps for UserNotifFile {
         Some(&self.0.readiness)
     }
 
+    /// Explicit FRAME declaration: seccomp notification state is shared FRAME core (task/signal path). Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,

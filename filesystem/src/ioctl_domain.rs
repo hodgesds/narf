@@ -50,6 +50,31 @@
 //! domain and are fine), and allocations it retains are keyed to
 //! the instance, so other entry points that later touch them must
 //! run in the instance domain or in FRAME, not in a third domain.
+//! That cross-entry rule is enforced at the implementation, not at
+//! each dispatch site: every non-FRAME file in the census enters
+//! its instance domain at the top of its read/write, poll/readiness,
+//! mmap (validate/backing/fault/lifetime), flush/fsync and release
+//! (`Drop`) entry points — synchronously via [`enter_instance`],
+//! per poll via [`scope_future`] — so no caller (syscall layer,
+//! splice/sendfile, epoll, fault path, another subsystem) can reach
+//! retained instance state from a third domain. Proxies forward
+//! `ioctl_domain` and dispatch through the scoped entry points, and
+//! the inner file's own entry scope covers the forwarded call.
+//!
+//! FRAME is a declaration, not an omission: a file whose state is
+//! shared kernel core (sockets, tty/console, filesystems, KVM,
+//! perf/fanotify/inotify/seccomp/timerfd, pipes, the entropy pool)
+//! overrides `ioctl_domain` to return `FRAME` explicitly, with the
+//! reason at the declaration. Its retained allocations then come
+//! from the shared FRAME/USERSPACE_K heap (neither has its own
+//! slab), which is reachable from every scope because FRAME stays
+//! open — that is the cross-entry enforcement for a FRAME file, and
+//! the seam test pins that FRAME dispatch is never scoped. The
+//! trait default is FRAME only for files with no ioctl handler at
+//! all (the default handler answers ENOTTY); every implementation
+//! that overrides `ioctl`, `ioctl_user` or `ioctl_async` declares
+//! its domain in code, and the census in
+//! `docs/BUILTIN_DOMAIN_SCOPING.md` ends at zero undeclared.
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -471,6 +496,55 @@ fn valid_instance(instance: DomainId) -> bool {
     instance.raw() < 16
 }
 
+/// Enter `instance`'s domain for one synchronous cross-entry call
+/// (read/write prologue, poll/readiness, mmap validate/backing,
+/// release). FRAME is the explicit no-op: a FRAME file's retained
+/// state is shared-heap and FRAME-reachable from any scope, so
+/// there is nothing to enter. Nested entry in the same domain is
+/// likewise a no-op, so a forwarding layer under an outer scope
+/// composes.
+pub fn enter_instance(instance: DomainId) -> narf_scheduler::domain_scope::BuiltinDomainScope {
+    narf_scheduler::domain_scope::BuiltinDomainScope::enter(instance)
+}
+
+/// Wrap one cross-entry future in `instance`'s domain, per poll.
+/// FRAME is the plain future. Already-in-instance still wraps:
+/// the prologue scope that created `inner` ends before the first
+/// poll, and a nested same-domain entry at poll time is a no-op,
+/// so wrapping is correct under an outer scope too.
+pub fn scope_future<'a, T: 'a>(instance: DomainId, inner: FsFuture<'a, T>) -> FsFuture<'a, T> {
+    if instance == DomainId::FRAME {
+        return inner;
+    }
+    Box::pin(ScopedFuture {
+        domain: instance,
+        inner: Some(inner),
+    })
+}
+
+/// Run one synchronous user-pointer entry point (`UserIo`
+/// read/write, the sg request path) in `instance`'s domain, with
+/// the context crossed back to the caller exactly as an ioctl's:
+/// the handler's retained state is instance-keyed, its user copies
+/// are the caller's. FRAME is the plain call.
+pub fn scope_user_io<T>(
+    instance: DomainId,
+    context: &dyn IoctlContext,
+    f: impl FnOnce(&dyn IoctlContext) -> T,
+) -> T {
+    if instance == DomainId::FRAME || narf_arch::current_domain_byte() == instance.raw() {
+        return f(context);
+    }
+    let caller = DomainId::new(narf_arch::current_domain_byte() & 0xF);
+    let scoped = ScopedIoctlContext {
+        inner: context,
+        caller,
+        instance,
+    };
+    let _scope = enter_instance(instance);
+    f(&scoped)
+}
+
 /// Run one ioctl dispatch in `instance`'s domain. `make` is the
 /// handler's `ioctl_user`, invoked inside the scope so its
 /// synchronous prologue is instance code too, with a
@@ -755,6 +829,44 @@ mod tests {
             || frame_seen.load(Ordering::Acquire) != u64::from(DomainId::FRAME.raw())
         {
             return TestResult::Fail("FRAME ioctl dispatch was scoped");
+        }
+        // Cross-entry: scope_future polls in the instance domain and
+        // drops the scope between polls; enter_instance(FRAME) is a
+        // no-op, which is what an explicit FRAME declaration means.
+        let _caller =
+            narf_scheduler::domain_scope::BuiltinDomainScope::enter(DomainId::USERSPACE_K);
+        let seen_polls = polls.clone();
+        polls.store(0, Ordering::Release);
+        let mut future = scope_future(
+            DomainId::DRIVER_2,
+            Box::pin(async move {
+                core::future::poll_fn(|_| {
+                    seen_polls.fetch_or(1u64 << narf_arch::current_domain_byte(), Ordering::AcqRel);
+                    Poll::Ready(Ok(()))
+                })
+                .await
+            }),
+        );
+        if future.as_mut().poll(&mut cx) != Poll::Ready(Ok(()))
+            || polls.load(Ordering::Acquire) != 1u64 << DomainId::DRIVER_2.raw()
+            || narf_arch::current_domain_byte() != DomainId::USERSPACE_K.raw()
+        {
+            return TestResult::Fail("cross-entry future did not poll in the instance domain");
+        }
+        {
+            let _frame = enter_instance(DomainId::FRAME);
+            if narf_arch::current_domain_byte() != DomainId::USERSPACE_K.raw() {
+                return TestResult::Fail("explicit FRAME entry scoped the caller");
+            }
+        }
+        {
+            let _instance = enter_instance(DomainId::DRIVER_2);
+            if narf_arch::current_domain_byte() != DomainId::DRIVER_2.raw() {
+                return TestResult::Fail("enter_instance did not enter the instance domain");
+            }
+        }
+        if narf_arch::current_domain_byte() != DomainId::USERSPACE_K.raw() {
+            return TestResult::Fail("cross-entry scope leaked past its guard");
         }
         TestResult::Pass
     }

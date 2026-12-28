@@ -885,6 +885,8 @@ impl Drop for UsbfsFile {
     /// `usbdev_release`: release port claims and interfaces, kill every
     /// pending URB and drop what was never reaped.
     fn drop(&mut self) {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         let sh = self.0.clone();
         PORT_OWNERS.lock().retain(|(_, _, f)| *f != sh.id);
         let claimed = sh.state.lock().ifclaimed;
@@ -2378,15 +2380,28 @@ impl Shared {
 
 impl FileOps for UsbfsFile {
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        let r = self.0.read_at(offset, buf).map_err(fs_error);
-        Box::pin(async move { r })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            let r = self.0.read_at(offset, buf).map_err(fs_error);
+            Box::pin(async move { r })
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
-        // `usbdev_file_operations` has no write.
-        Box::pin(async { Err(FsError::InvalidData) })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            // `usbdev_file_operations` has no write.
+            Box::pin(async { Err(FsError::InvalidData) })
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_3
+    }
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -2397,6 +2412,8 @@ impl FileOps for UsbfsFile {
     }
 
     fn poll_readiness(&self) -> u32 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         self.0.pump();
         self.0.refresh_readiness();
         self.0.readiness.mask()

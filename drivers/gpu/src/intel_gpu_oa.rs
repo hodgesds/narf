@@ -2384,6 +2384,8 @@ impl Pages {
 struct PageMapping(Arc<Pages>);
 impl Drop for PageMapping {
     fn drop(&mut self) {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         let pending = {
             let mut state = self.0.state.lock();
             state.maps -= 1;
@@ -2413,6 +2415,8 @@ impl core::fmt::Debug for File {
 }
 impl Drop for File {
     fn drop(&mut self) {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         // xe_oa_release: the GT owner disables and destroys the stream;
         // the unit becomes available to the next exclusive open.
         self.session.stop.store(true, Ordering::Release);
@@ -2508,7 +2512,10 @@ impl File {
 }
 impl FileOps for File {
     fn read<'a>(&'a self, _: u64, output: &'a mut [u8]) -> FsFuture<'a, usize> {
-        self.read_with_options(0, output, ReadOptions::default())
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = { self.read_with_options(0, output, ReadOptions::default()) };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
     fn read_with_options<'a>(
         &'a self,
@@ -2516,20 +2523,32 @@ impl FileOps for File {
         output: &'a mut [u8],
         options: ReadOptions,
     ) -> FsFuture<'a, usize> {
-        Box::pin(async move {
-            self.authority()?;
-            self.session.precheck(!options.nonblocking)?;
-            let _stream_lock = self.session.lock.lock().await;
-            self.backend
-                .oa_read(self.session.clone(), output, !options.nonblocking)
-                .await
-        })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = {
+            Box::pin(async move {
+                self.authority()?;
+                self.session.precheck(!options.nonblocking)?;
+                let _stream_lock = self.session.lock.lock().await;
+                self.backend
+                    .oa_read(self.session.clone(), output, !options.nonblocking)
+                    .await
+            })
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
     fn write<'a>(&'a self, _: u64, _: &'a [u8]) -> FsFuture<'a, usize> {
-        // anon_inode_getfd(.., 0) opens read-only.
-        Box::pin(async { Err(FsError::BadFd) })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = {
+            // anon_inode_getfd(.., 0) opens read-only.
+            Box::pin(async { Err(FsError::BadFd) })
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
     fn stat(&self) -> Stat {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         Stat {
             size: 0,
             blocks: 0,
@@ -2556,9 +2575,13 @@ impl FileOps for File {
         })
     }
     fn is_stream(&self) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         true
     }
     fn nonblock_read_eagain(&self) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         true
     }
     /// xe_oa_mmap's checks in source order: paranoid && !perfmon_capable
@@ -2573,6 +2596,8 @@ impl FileOps for File {
         prot: u32,
         flags: u32,
     ) -> Result<u32, FsError> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         const PROT_WRITE: u32 = 2;
         const PROT_EXEC: u32 = 4;
         const MAP_SHARED: u32 = 1;
@@ -2591,12 +2616,16 @@ impl FileOps for File {
     /// vm_flags_mod(VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP | VM_DONTCOPY,
     /// ..): the mapping is not inherited across fork and cannot grow.
     fn mmap_private_pfn(&self, _offset: u64) -> Option<PrivatePfnMap> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         Some(PrivatePfnMap { dont_copy: true })
     }
     /// remap_pfn_range of every buffer page from the VMA start; the source
     /// ignores vm_pgoff. ENODEV once the unit released the reservation (GT
     /// reset, suspend or teardown) or when its backing has no host pages.
     fn mmap_backing(&self, _offset: u64, len: usize) -> Result<MmapBacking, FsError> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         if len as u64 != u64::from(self.session.buffer) {
             return Err(FsError::InvalidData);
         }
@@ -2605,9 +2634,13 @@ impl FileOps for File {
     }
     /// vm_flags_mod(.., VM_MAYWRITE | VM_MAYEXEC): read is the ceiling.
     fn mmap_max_prot(&self, _offset: u64) -> u32 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         1
     }
     fn poll_readiness(&self) -> u32 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         if !self.session.privileged || (self.gate.capable)() {
             self.session.ready.mask()
         } else {

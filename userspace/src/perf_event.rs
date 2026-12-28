@@ -6969,6 +6969,12 @@ impl FileOps for PerfEventFile {
         }
     }
 
+    /// Explicit FRAME declaration: perf state is shared FRAME core (PMU, scheduler, mmap ring fault path). Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
         match cmd {
             PERF_EVENT_IOC_ENABLE => {

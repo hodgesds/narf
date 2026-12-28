@@ -690,25 +690,34 @@ impl FileOps for BlockFile {
     }
 
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        let result = self.read_sync(offset, buf);
-        Box::pin(async move { result })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = {
+            let result = self.read_sync(offset, buf);
+            Box::pin(async move { result })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move {
-            let block = u64::from(self.logical_block_size().max(1));
-            let end = offset.saturating_add(buf.len() as u64);
-            let _claimed = if buf.is_empty() {
-                None
-            } else {
-                let blocks = offset / block..end.div_ceil(block);
-                Some(self.node.claims.claim(blocks).await)
-            };
-            self.write_sync(offset, buf)
-        })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = {
+            Box::pin(async move {
+                let block = u64::from(self.logical_block_size().max(1));
+                let end = offset.saturating_add(buf.len() as u64);
+                let _claimed = if buf.is_empty() {
+                    None
+                } else {
+                    let blocks = offset / block..end.div_ceil(block);
+                    Some(self.node.claims.claim(blocks).await)
+                };
+                self.write_sync(offset, buf)
+            })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
     fn stat(&self) -> Stat {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         let size = self.byte_capacity();
         let bs = self.logical_block_size() as u64;
         let blocks = size.div_ceil(bs);
@@ -732,6 +741,7 @@ impl FileOps for BlockFile {
     }
 
     fn owners(&self) -> (u32, u32) {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         // Default root:disk (UID 0, GID 6) — matches Linux block-device udev
         // default (see /usr/lib/udev/rules.d/50-udev-default.rules) — unless a
         // chown has persisted a different owner for this node.
@@ -742,31 +752,40 @@ impl FileOps for BlockFile {
     }
 
     fn set_owners<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
-        // Persist under the registry name so the new owner survives the next
-        // `/dev/<name>` lookup (which builds a brand-new `BlockFile`). A node
-        // with no persistent identity (direct construction) can't store this.
-        let result = match self.name.as_deref() {
-            Some(name) => {
-                block_attr_set_owners(name, uid, gid, self.perms);
-                Ok(())
-            }
-            None => Err(FsError::Unsupported),
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = {
+            // Persist under the registry name so the new owner survives the next
+            // `/dev/<name>` lookup (which builds a brand-new `BlockFile`). A node
+            // with no persistent identity (direct construction) can't store this.
+            let result = match self.name.as_deref() {
+                Some(name) => {
+                    block_attr_set_owners(name, uid, gid, self.perms);
+                    Ok(())
+                }
+                None => Err(FsError::Unsupported),
+            };
+            Box::pin(async move { result })
         };
-        Box::pin(async move { result })
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
     fn set_perms<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
-        let result = match self.name.as_deref() {
-            Some(name) => {
-                block_attr_set_perms(name, perms);
-                Ok(())
-            }
-            None => Err(FsError::Unsupported),
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = {
+            let result = match self.name.as_deref() {
+                Some(name) => {
+                    block_attr_set_perms(name, perms);
+                    Ok(())
+                }
+                None => Err(FsError::Unsupported),
+            };
+            Box::pin(async move { result })
         };
-        Box::pin(async move { result })
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
     fn rdev(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         self.rdev
     }
 
@@ -776,14 +795,17 @@ impl FileOps for BlockFile {
     }
 
     fn block_limits(&self) -> Option<BlockLimits> {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         Some(BlockLimits::of(&*self.dev))
     }
 
     fn ino(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         0xd002_0000_0000_0000 | self.rdev.wrapping_add(1)
     }
 
     fn poll_readiness(&self) -> u32 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         // Block devices are always immediately ready for I/O from
         // the VFS perspective; the underlying driver may block
         // internally but that happens inside read_sync/write_sync.

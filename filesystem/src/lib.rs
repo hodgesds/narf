@@ -2975,13 +2975,17 @@ pub trait FileOps: Send + Sync {
     }
 
     /// The protection domain this device instance owns, entered
-    /// around its ioctl handler by [`Self::ioctl_user_scoped`].
-    /// `FRAME` (the default) is unscoped: filesystems, tty/console,
-    /// sockets and syscall-object files whose state is shared
-    /// kernel state stay there until their census row in
-    /// `docs/BUILTIN_DOMAIN_SCOPING.md` says otherwise. A device
-    /// file declares its subsystem's driver domain only after the
-    /// audit in [`ioctl_domain`]'s module docs.
+    /// around its ioctl handler by [`Self::ioctl_user_scoped`] and
+    /// at every cross-entry point that can touch allocations the
+    /// handler retained (see [`ioctl_domain`]'s module docs).
+    ///
+    /// Every implementation that overrides `ioctl`, `ioctl_user`
+    /// or `ioctl_async` must declare this explicitly — a driver
+    /// domain, a forwarded inner domain (proxies), or `FRAME` with
+    /// the shared-core reason at the declaration. The default is
+    /// FRAME only for files with no ioctl handler, whose default
+    /// handler answers ENOTTY; an undeclared handler is a census
+    /// gap (`docs/BUILTIN_DOMAIN_SCOPING.md` ends at zero).
     fn ioctl_domain(&self) -> narf_lib::id::DomainId {
         narf_lib::id::DomainId::FRAME
     }
@@ -3019,9 +3023,12 @@ pub trait FileOps: Send + Sync {
         Box::pin(async { Err(FsError::Unsupported) })
     }
 
-    /// [`Self::ioctl_async`] dispatched in [`Self::ioctl_domain`].
-    /// Dispatch sites call this, never `ioctl_async` directly, so
-    /// the fixed-image transport cannot bypass a declared domain.
+    /// [`Self::ioctl_async`] dispatched in [`Self::ioctl_domain`]:
+    /// prologue, every poll and drop in the instance domain,
+    /// exactly as [`Self::ioctl_user_scoped`]. The generic
+    /// filesystem-ioctl relay and forwarding wrappers call this,
+    /// never `ioctl_async` directly, so the fixed-image transport
+    /// cannot bypass a declared domain.
     fn ioctl_async_scoped<'a>(
         &'a self,
         cmd: u32,
@@ -4404,7 +4411,9 @@ pub trait DirOps: Send + Sync {
         Box::pin(async { Err(FsError::Unsupported) })
     }
 
-    /// [`FileOps::ioctl_domain`] for a directory descriptor.
+    /// [`FileOps::ioctl_domain`] for a directory descriptor: the
+    /// same explicit-declaration rule applies to every `DirOps`
+    /// that overrides `ioctl_user` or `ioctl_async`.
     fn ioctl_domain(&self) -> narf_lib::id::DomainId {
         narf_lib::id::DomainId::FRAME
     }

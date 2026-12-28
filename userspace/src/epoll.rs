@@ -2121,6 +2121,13 @@ impl EpollInstance {
 }
 
 impl FileOps for EpollInstance {
+    /// Explicit FRAME declaration: epoll state is shared FRAME core (arms readiness on files of every domain). Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
+
     /// Linux `epoll_create1` uses `anon_inode_getfile("[eventpoll]")`: every such file shares the ONE `anon_inodefs` inode
     /// (`fs/anon_inodes.c::anon_inode_inode`), so all of them report the
     /// same `(st_dev, st_ino)`.

@@ -1773,12 +1773,24 @@ overlay forwards it to the active file of a special file, and refuses one on a
 regular file that was in a lower layer when it was looked up, as
 `ovl_file_operations` has no ioctl handler.
 Drivers never dereference process addresses themselves.
-A device file may declare `ioctl_domain()`; dispatch through
-`ioctl_user_scoped` (the syscall layer and forwarding wrappers) then runs
-the handler's prologue and every poll in that instance domain, while
-`IoctlContext` user copies and caller services cross back to the caller's
-domain (copies with the instance key unioned for the kernel buffer).
-`FRAME`, the default, is unscoped. See `filesystem/src/ioctl_domain.rs`.
+Every file that overrides `ioctl`, `ioctl_user` or `ioctl_async`
+declares `ioctl_domain()` explicitly: a driver domain, a forwarded
+inner domain (proxies), or `FRAME` with the shared-core reason at
+the declaration. The default is FRAME only for a file with no
+ioctl handler (ENOTTY). Dispatch through `ioctl_user_scoped` /
+`ioctl_async_scoped` (the syscall layer, the generic
+filesystem-ioctl relay and forwarding wrappers) runs the handler's
+prologue and every poll in that instance domain, while
+`IoctlContext` user copies and caller services cross back to the
+caller's domain (copies with the instance key unioned for the
+kernel buffer). Cross-entry points that can touch allocations an
+ioctl retained — read/write, poll/readiness, mmap
+validate/backing/fault, flush/fsync, release — enter the same
+instance domain at the implementation entry (`enter_instance` /
+`scope_future`); a FRAME file's retained state is shared-heap and
+FRAME-reachable from every scope. The census in
+`docs/BUILTIN_DOMAIN_SCOPING.md` ends at zero undeclared. See
+`filesystem/src/ioctl_domain.rs`.
 `caller_file(fd: i32) -> Result<Arc<dyn FileOps>, FsError>` is the lookup for a
 request that names a descriptor and arrives without an `IoctlContext`, such as
 a netlink message: the calling process's table, `BadFd` for a descriptor that is

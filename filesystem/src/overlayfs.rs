@@ -3604,7 +3604,9 @@ impl FileOps for OverlayFile {
     }
 
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
-        self.ioctl_file()?.ioctl(cmd, arg)
+        let file = self.ioctl_file()?;
+        let _instance_scope = crate::ioctl_domain::enter_instance(file.ioctl_domain());
+        file.ioctl(cmd, arg)
     }
 
     fn ioctl_domain(&self) -> narf_lib::id::DomainId {

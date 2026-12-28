@@ -1121,13 +1121,16 @@ impl narf_filesystem::FileOps for DrmSyncFile {
     /// (`fs/anon_inodes.c::anon_inode_inode`), so all of them report the
     /// same `(st_dev, st_ino)`.
     fn ino(&self) -> u64 {
+        let _instance_scope = narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         narf_filesystem::inode_id::anon_inode().ino
     }
     fn anon_name(&self) -> Option<&'static str> {
+        let _instance_scope = narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         Some("sync_file")
     }
 
     fn inode_attrs(&self) -> narf_filesystem::InodeAttrs {
+        let _instance_scope = narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         narf_filesystem::inode_id::anon_inode().attrs()
     }
 
@@ -1136,14 +1139,23 @@ impl narf_filesystem::FileOps for DrmSyncFile {
         _offset: u64,
         _buf: &'a mut [u8],
     ) -> narf_filesystem::FsFuture<'a, usize> {
+        let _instance_scope = narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = {
         Box::pin(async { Err(narf_filesystem::FsError::Unsupported) })
+    };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
 
     fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> narf_filesystem::FsFuture<'a, usize> {
+        let _instance_scope = narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let __inner = {
         Box::pin(async { Err(narf_filesystem::FsError::Unsupported) })
+    };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
 
     fn stat(&self) -> narf_filesystem::Stat {
+        let _instance_scope = narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         narf_filesystem::Stat {
             size: 0,
             blocks: 0,
@@ -1158,6 +1170,9 @@ impl narf_filesystem::FileOps for DrmSyncFile {
     /// `sync_file_ioctl`: MERGE, FILE_INFO and SET_DEADLINE; everything else
     /// is -ENOTTY, answered here rather than through the generic relay so an
     /// unknown command never touches its argument pointer.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_2
+    }
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -1176,6 +1191,7 @@ impl narf_filesystem::FileOps for DrmSyncFile {
 
     /// `sync_file_poll`: EPOLLIN once the file's fence (every leaf) signalled.
     fn poll_readiness(&self) -> u32 {
+        let _instance_scope = narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         if self.signalled() {
             narf_filesystem::POLL_IN
         } else {
@@ -1192,6 +1208,7 @@ impl narf_filesystem::FileOps for DrmSyncFile {
     /// A pending file's level is raised by its completion watch; a signalled
     /// one is readable for good.
     fn readiness_notifies(&self) -> bool {
+        let _instance_scope = narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         true
     }
 

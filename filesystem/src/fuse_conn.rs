@@ -2989,6 +2989,13 @@ impl MessageOps for DevFuse {
 }
 
 impl FileOps for DevFuse {
+    /// Explicit FRAME declaration: FUSE connection state is shared FRAME core; clone/backing ioctls are syscall-layer FRAME arms. Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
+
     fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
             self.read_message(buf.len(), &mut |message| {
@@ -3785,6 +3792,12 @@ impl FileOps for FuseFile {
         })
     }
 
+    /// Explicit FRAME declaration: FUSE connection/inode state is shared FRAME core; the daemon is userspace. Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
     fn ioctl_async<'a>(
         &'a self,
         cmd: u32,
@@ -4394,6 +4407,12 @@ impl DirOps for FuseDir {
         Box::pin(async move { self.conn.request_access(self.nodeid, mask, real_ids).await })
     }
 
+    /// Explicit FRAME declaration: FUSE connection/inode state is shared FRAME core; the daemon is userspace. Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
     fn ioctl_async<'a>(
         &'a self,
         cmd: u32,
