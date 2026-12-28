@@ -13,7 +13,9 @@ use narf_filesystem::FsError;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use super::*;
-use crate::acpi_cpc::SPACE_SYSTEM_MEMORY;
+use crate::acpi_cpc::{
+    DESIRED_PERF, ENERGY_PERF, PERF_LIMITED, RESOURCE_PRIORITY, SPACE_SYSTEM_MEMORY,
+};
 
 /// highest 196, nominal 140, lowest nonlinear 75, lowest 30.
 const CAP1_RAW: u64 = (196 << 24) | (140 << 16) | (75 << 8) | 30;
@@ -42,8 +44,14 @@ fn cpc_package(highest: Value) -> Value {
         cap1_field(0),
         gas(SPACE_SYSTEM_MEMORY, 0, 0, 0),
     ];
-    // DESIRED_PERF .. ENERGY_PERF: not read here.
-    entries.extend((GUARANTEED_PERF + 1..REFERENCE_PERF).map(|_| Value::Integer(0)));
+    // DESIRED_PERF .. ENERGY_PERF: not read here. Those that a CPU must have cannot
+    // be an integer.
+    entries.extend((GUARANTEED_PERF + 1..REFERENCE_PERF).map(|at| match at {
+        // The highest bits of the time stamp counter: 0.
+        REFERENCE_CTR | DELIVERED_CTR => gas(SPACE_FFH, 8, 56, 0x10),
+        PERF_LIMITED => gas(SPACE_SYSTEM_MEMORY, 0, 0, 0),
+        _ => Value::Integer(0),
+    }));
     entries.push(Value::Integer(0)); // REFERENCE_PERF: unsupported
     entries.push(Value::Integer(400)); // LOWEST_FREQ (MHz)
     entries.push(Value::Integer(3300)); // NOMINAL_FREQ (MHz)
@@ -83,13 +91,44 @@ fn smoke_acpi_cppc_decode_and_perf_caps() -> TestResult {
     if decode_cpc(&Value::Package(short)).is_some() {
         return TestResult::Fail("a revision-3 _CPC with 21 entries must be refused");
     }
+    // `cpc_integer_entry_valid`, and a preference that is no byte.
+    let with = |at: usize, entry: Value| {
+        let Value::Package(mut entries) = cpc_package(cap1_field(24)) else {
+            return None;
+        };
+        entries[2 + at] = entry;
+        decode_cpc(&Value::Package(entries))
+    };
+    if with(DESIRED_PERF, Value::Integer(1)).is_some()
+        || with(DELIVERED_CTR, Value::Integer(0)).is_some()
+        || with(HIGHEST_PERF, Value::Integer(1 << 32)).is_some()
+        || with(ENERGY_PERF, gas(SPACE_FFH, 4, 0, 0x10)).is_some()
+        || with(ENERGY_PERF, gas(SPACE_FFH, 8, 0, 0x10)).is_none()
+    {
+        return TestResult::Fail("the entries of a _CPC are not checked as in Linux");
+    }
+    // Revision 4 has two more, and its resource priorities are a package.
+    let Value::Package(mut entries) = cpc_package(cap1_field(24)) else {
+        return TestResult::Fail("fixture");
+    };
+    entries[0] = Value::Integer(25);
+    entries[1] = Value::Integer(4);
+    entries.extend([
+        Value::Integer(0),
+        Value::Package(narf_aml::shared_vec_of([])),
+    ]);
+    let absent = Some(CpcEntry::Integer(0));
+    if decode_cpc(&Value::Package(entries)).map(|cpc| cpc.regs[RESOURCE_PRIORITY]) != Some(absent) {
+        return TestResult::Fail("a revision-4 _CPC must decode");
+    }
     let memory = decode_cpc(&cpc_package(gas(SPACE_SYSTEM_MEMORY, 32, 0, 0xfee0_0000)));
     if memory.map(|c| perf_caps(&c, Some(Cap1(CAP1_RAW)))) != Some(Err(CppcError::Unreadable)) {
         return TestResult::Fail("a memory register cannot be read here");
     }
 
     let root = Kobject::new_root("cpu0");
-    if !register_acpi_cppc(&root, 0, &cpc, Some(Cap1(CAP1_RAW))) {
+    let here = narf_lib::percpu::current_cpu();
+    if !register_acpi_cppc(&root, here, &cpc, Some(Cap1(CAP1_RAW))) {
         return TestResult::Fail("a readable _CPC must register acpi_cppc");
     }
     let Some(dir) = root.get_child("acpi_cppc") else {
@@ -109,7 +148,7 @@ fn smoke_acpi_cppc_decode_and_perf_caps() -> TestResult {
             return TestResult::Fail("acpi_cppc value differs from show_cppc_data");
         }
     }
-    // The fixture's counters are integer 0: cppc_get_perf_ctrs's -EFAULT.
+    // The fixture's counters are 0: cppc_get_perf_ctrs's -EFAULT.
     if dir.attr_show_result("feedback_ctrs") != Err(FsError::BadAddress)
         || dir.attr_show_result("wraparound_time") != Err(FsError::BadAddress)
     {

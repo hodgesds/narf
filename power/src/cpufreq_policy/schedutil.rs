@@ -330,6 +330,9 @@ impl Follow for Sugov {
     /// `sugov_update_shared` and `sugov_update_single_freq`.
     fn update(&self, cpu: usize, now: u64, io_wait: bool) {
         let mut state = self.state.lock();
+        if state.work_in_progress {
+            self.policy.worker.kick_again();
+        }
         let Some(at) = state.cpus.iter().position(|of| of.cpu == cpu) else {
             return;
         };

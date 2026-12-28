@@ -9,11 +9,12 @@ use narf_scheduler::FreqHint;
 
 use super::*;
 use crate::acpi_cpc::{
-    CpcEntry, DELIVERED_CTR, DESIRED_PERF, ENERGY_PERF, HIGHEST_PERF, LOWEST_FREQ, LOWEST_PERF,
-    LOW_NON_LINEAR_PERF, NOMINAL_FREQ, NOMINAL_PERF, REFERENCE_CTR, REFERENCE_PERF,
+    CpcEntry, AUTO_SEL_ENABLE, DELIVERED_CTR, DESIRED_PERF, ENABLE, ENERGY_PERF, HIGHEST_PERF,
+    LOWEST_FREQ, LOWEST_PERF, LOW_NON_LINEAR_PERF, MAX_PERF, MIN_PERF, NOMINAL_FREQ, NOMINAL_PERF,
+    PERF_LIMITED, REFERENCE_CTR, REFERENCE_PERF,
 };
 use crate::cppc_acpi::tests::{cpc, in_memory, number, Memory};
-use crate::cppc_acpi::{decode_psd, Places};
+use crate::cppc_acpi::{decode_psd, Places, Taken};
 use crate::cpufreq_policy::bench::Bench;
 use crate::energy_model;
 
@@ -22,11 +23,11 @@ fn smoke_cppc_counters_tell_the_performance() -> TestResult {
     let reading = |reference, delivered| Feedback {
         reference,
         delivered,
-        reference_perf: 100,
         wraparound_time: u64::MAX,
     };
     let big = u64::from(u32::MAX);
-    // (before, now) -> (performance, scale if 400 is the highest).
+    // (before, now) -> (performance, scale) with a reference performance of 100 and a
+    // highest one of 400.
     let cases = [
         ((1000, 1000), (2000, 3000), Some(200), Some(512)),
         ((1000, 1000), (2000, 1500), Some(50), Some(128)),
@@ -46,7 +47,9 @@ fn smoke_cppc_counters_tell_the_performance() -> TestResult {
     ];
     for (before, now, perf, scale) in cases {
         let (before, now) = (reading(before.0, before.1), reading(now.0, now.1));
-        if delivered_perf(&before, &now) != perf || scale_between(&before, &now, 400) != scale {
+        if delivered_perf(100, &before, &now) != perf
+            || scale_between(&before, &now, (100, 400)) != scale
+        {
             return TestResult::Fail("the counters are read in another way than in Linux");
         }
     }
@@ -60,7 +63,7 @@ kernel_test_in!(
 /// The registers of a CPU with a highest performance of 400 at 2.6 GHz, a nominal
 /// one of 300 at 2 GHz and a lowest one of 100 at 800 MHz.
 fn registers(cpu: u32, memory: &Memory, psd: Psd, class: u8) -> Option<Arc<CpuCpc>> {
-    let entries: [(usize, Option<CpcEntry>); 11] = [
+    let entries: [(usize, Option<CpcEntry>); 16] = [
         (HIGHEST_PERF, number(400)),
         (NOMINAL_PERF, number(300)),
         (LOW_NON_LINEAR_PERF, number(200)),
@@ -69,6 +72,11 @@ fn registers(cpu: u32, memory: &Memory, psd: Psd, class: u8) -> Option<Arc<CpuCp
         (REFERENCE_CTR, in_memory(8, 64, 64, 0)),
         (DELIVERED_CTR, in_memory(16, 64, 64, 0)),
         (ENERGY_PERF, in_memory(24, 8, 8, 0)),
+        (MIN_PERF, in_memory(32, 32, 32, 0)),
+        (MAX_PERF, in_memory(40, 32, 32, 0)),
+        (PERF_LIMITED, in_memory(48, 32, 32, 0)),
+        (ENABLE, in_memory(56, 8, 8, 0)),
+        (AUTO_SEL_ENABLE, in_memory(60, 8, 8, 0)),
         (REFERENCE_PERF, number(50)),
         (LOWEST_FREQ, number(800)),
         (NOMINAL_FREQ, number(2000)),
@@ -77,6 +85,7 @@ fn registers(cpu: u32, memory: &Memory, psd: Psd, class: u8) -> Option<Arc<CpuCp
         map: &|address, bytes| memory.map(address, bytes),
         subspace: &|_| None,
         fixed: None,
+        taken: &Taken::default(),
     };
     CpuCpc::new(cpu, cpc(&entries), psd, class, &places).map(Arc::new)
 }
@@ -118,7 +127,10 @@ fn smoke_cppc_cpufreq_drives_the_registers() -> TestResult {
         ("cpuinfo_min_freq", "800000\n"),
         ("cpuinfo_max_freq", "2000000\n"),
         ("cpuinfo_transition_latency", "0\n"),
-        ("auto_select", "<unsupported>\n"),
+        // The lowest performance that is efficient.
+        ("scaling_min_freq", "1400000\n"),
+        ("scaling_max_freq", "2000000\n"),
+        ("auto_select", "0\n"),
         ("energy_performance_preference_val", "0\n"),
     ] {
         if !bench.shows(0, file, expected) {
@@ -148,6 +160,14 @@ fn smoke_cppc_cpufreq_drives_the_registers() -> TestResult {
     {
         return TestResult::Fail("a frequency is not turned into Linux's performance");
     }
+    // The CPU is on, and has the limits of the policy.
+    let limits = |at: usize| {
+        let of = |word: usize| memory[at].word(word).load(Ordering::Relaxed);
+        (of(4), of(5))
+    };
+    if memory[0].word(7).load(Ordering::Relaxed) != 1 || limits(0) != (200, 300) {
+        return TestResult::Fail("the limits do not reach their registers");
+    }
     // Without counters it runs as it was asked. With them they tell: they do not
     // move here, so that it is what is in the register.
     memory[0].word(1).store(1000, Ordering::Relaxed);
@@ -155,6 +175,28 @@ fn smoke_cppc_cpufreq_drives_the_registers() -> TestResult {
     memory[0].word(0).store(150, Ordering::Relaxed);
     if !bench.shows(0, "cpuinfo_cur_freq", "1100000\n") {
         return TestResult::Fail("the frequency of a CPU that sleeps is not the one asked for");
+    }
+    // `store_auto_select` and `perf_limited`: a CPU that chooses its performance itself
+    // is not below the one asked for.
+    memory[0].word(6).store(3, Ordering::Relaxed);
+    let before = bench.shows(0, "perf_limited", "3\n");
+    if !before
+        || bench.write(0, "scaling_min_freq", "1700000").is_err()
+        || bench.write(0, "auto_select", "1").is_err()
+        || !bench.shows(0, "auto_select", "1\n")
+        || !bench.shows(0, "perf_limited", "2\n")
+        || limits(0) != (250, 300)
+    {
+        return TestResult::Fail("a CPU does not get to choose within the limits");
+    }
+    if bench.write(0, "perf_limited", "4") != Err(FsError::InvalidData)
+        || bench.write(0, "perf_limited", "1") != Err(FsError::OperationNotSupported)
+        || bench.write(0, "perf_limited", "3").is_err()
+        || !bench.shows(0, "perf_limited", "0\n")
+        || bench.write(0, "auto_select", "0").is_err()
+        || bench.write(0, "scaling_min_freq", "0").is_err()
+    {
+        return TestResult::Fail("perf_limited is not cleared as in Linux");
     }
     // Boost reaches from the nominal to the highest performance.
     let boost = bench
@@ -172,7 +214,9 @@ fn smoke_cppc_cpufreq_drives_the_registers() -> TestResult {
         .and_then(|dir| dir.attr_store("boost", b"0"));
     // schedutil sets the register itself: half of the capacity, which belongs to the
     // nominal frequency here, with a quarter on top.
-    if bench.write(2, "scaling_governor", "schedutil").is_err() {
+    if bench.write(2, "scaling_governor", "schedutil").is_err()
+        || bench.write(2, "scaling_min_freq", "0").is_err()
+    {
         return TestResult::Fail("schedutil does not start");
     }
     bench.hint(2, FreqHint::Util(500));
@@ -181,11 +225,12 @@ fn smoke_cppc_cpufreq_drives_the_registers() -> TestResult {
     if !bench.shows(2, "scaling_cur_freq", "1250000\n") || desired(2) != 175 {
         return TestResult::Fail("schedutil does not reach the register");
     }
-    // The last CPU leaves the lowest performance behind.
+    // The CPU that is left has nothing new to ask for. The last one leaves the lowest
+    // performance behind.
     bench.offline(0);
-    let kept = desired(1);
+    let asked = (desired(0), desired(1));
     bench.offline(1);
-    if kept != 300 || desired(1) != 100 {
+    if asked != (300, 0) || desired(1) != 100 {
         return TestResult::Fail("a policy that goes leaves its performance behind");
     }
     TestResult::Pass

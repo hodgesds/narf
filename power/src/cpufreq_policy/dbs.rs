@@ -7,11 +7,11 @@
 //           (c) 2012 Viresh Kumar <viresh.kumar@linaro.org>
 // Linux sources for portions of this file:
 // - drivers/cpufreq/cpufreq_governor.c (GPL-2.0-only)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/drivers/cpufreq/cpufreq_governor.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/drivers/cpufreq/cpufreq_governor.c
 // - drivers/cpufreq/cpufreq_ondemand.c (GPL-2.0-only)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/drivers/cpufreq/cpufreq_ondemand.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/drivers/cpufreq/cpufreq_ondemand.c
 // - drivers/cpufreq/cpufreq_conservative.c (GPL-2.0-only)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/drivers/cpufreq/cpufreq_conservative.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/drivers/cpufreq/cpufreq_conservative.c
 // Linux kernel credits: see LICENSES.md.
 // Modified for NARF, 2026-12-28. The two governors are one type.
 
@@ -211,6 +211,31 @@ impl Reading {
     }
 }
 
+/// What one look at a CPU, or at all CPUs of a policy, says (`dbs_update`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Sample {
+    /// The load to choose a frequency for, in per cent.
+    pub(super) load: u32,
+    /// The load in this sampling period alone (`max_sample_load`).
+    pub(super) measured: u32,
+    /// For how many sampling periods the CPU was idle, if that is long.
+    pub(super) idle_periods: Option<u32>,
+}
+
+impl Sample {
+    /// The highest load of both, and the fewest idle periods.
+    fn join(self, other: Self) -> Self {
+        Self {
+            load: self.load.max(other.load),
+            measured: self.measured.max(other.measured),
+            idle_periods: match (self.idle_periods, other.idle_periods) {
+                (Some(own), Some(others)) => Some(own.min(others)),
+                (own, others) => own.or(others),
+            },
+        }
+    }
+}
+
 /// `struct cpu_dbs_info`.
 #[derive(Clone, Copy, Debug, Default)]
 struct CpuLoad {
@@ -220,9 +245,8 @@ struct CpuLoad {
 }
 
 impl CpuLoad {
-    /// The part of `dbs_update` for one CPU: its load since the last reading in per
-    /// cent, and for how many sampling periods it was idle if that is long.
-    fn update(&mut self, now: Reading, ignore_nice: bool, sampling_us: u64) -> (u32, Option<u32>) {
+    /// The part of `dbs_update` for one CPU, since the last reading.
+    fn update(&mut self, now: Reading, ignore_nice: bool, sampling_us: u64) -> Sample {
         let last = core::mem::replace(&mut self.last, now);
         let elapsed = now.wall.saturating_sub(last.wall);
         let mut idle = now.idle.saturating_sub(last.idle);
@@ -230,21 +254,26 @@ impl CpuLoad {
             idle += now.nice.saturating_sub(last.nice);
         }
         let long = idle > 2 * sampling_us;
-        let load = if elapsed == 0 {
+        let measured = match elapsed {
             // Twice in a row.
-            self.last_load
-        } else if long && self.last_load != 0 {
+            0 => self.last_load,
+            _ => (100 * elapsed.saturating_sub(idle) / elapsed) as u32,
+        };
+        let load = if elapsed != 0 && long && self.last_load != 0 {
             // It was idle for long, and now a task has woken up. How busy that one
             // was nobody can see in this time. It starts with the load from before,
             // once.
             core::mem::replace(&mut self.last_load, 0)
         } else {
-            self.last_load = (100 * elapsed.saturating_sub(idle) / elapsed) as u32;
-            self.last_load
+            self.last_load = measured;
+            measured
         };
         let periods = idle / sampling_us.max(1);
-        let periods = long.then(|| u32::try_from(periods).unwrap_or(u32::MAX));
-        (load, periods)
+        Sample {
+            load,
+            measured,
+            idle_periods: long.then(|| u32::try_from(periods).unwrap_or(u32::MAX)),
+        }
     }
 }
 
@@ -399,10 +428,7 @@ impl Dbs {
         }
         let delay_us = match self.kind() {
             Governor::Ondemand => self.ondemand_work(policy),
-            _ => {
-                let (load, idle_periods) = self.measure();
-                self.conservative(policy, load, idle_periods)
-            }
+            _ => self.conservative(policy, self.measure()),
         };
         self.set_delay(delay_us);
         // The next one can come.
@@ -411,7 +437,7 @@ impl Dbs {
 
     /// `dbs_update`: the load of the busiest CPU, and the fewest sampling periods
     /// that a CPU was idle for.
-    fn measure(&self) -> (u32, Option<u32>) {
+    fn measure(&self) -> Sample {
         let io_is_busy = self.tunable(|of| &of.io_is_busy) != 0;
         let ignore_nice = self.tunable(|of| &of.ignore_nice_load) != 0;
         let rate = u64::from(self.tunable(|of| &of.sampling_rate));
@@ -419,26 +445,23 @@ impl Dbs {
         let mut state = self.state.lock();
         // A CPU that seems idle for long only because no sample was due is not.
         let sampling_us = rate * u64::from(state.rate_mult);
-        let (mut most, mut fewest) = (0, None);
-        for of in state.cpus.iter_mut().filter(|of| online.contains(of.cpu)) {
+        let governed = state.cpus.iter_mut().filter(|of| online.contains(of.cpu));
+        let samples = governed.map(|of| {
             let now = Reading::of(of.cpu, io_is_busy);
-            let (load, periods) = of.update(now, ignore_nice, sampling_us);
-            most = most.max(load);
-            fewest = match (fewest, periods) {
-                (Some(before), Some(periods)) => Some(u32::min(before, periods)),
-                (before, periods) => before.or(periods),
-            };
-        }
-        (most, fewest)
+            of.update(now, ignore_nice, sampling_us)
+        });
+        samples.fold(Sample::default(), Sample::join)
     }
 }
 
 impl Follow for Dbs {
     /// `dbs_update_util_handler`.
     fn update(&self, _cpu: usize, now: u64, _io_wait: bool) {
-        if !follow::this_cpu_can_update(&self.policy)
-            || self.work_in_progress.load(Ordering::Acquire)
-        {
+        if !follow::this_cpu_can_update(&self.policy) {
+            return;
+        }
+        if self.work_in_progress.load(Ordering::Acquire) {
+            self.policy.worker.kick_again();
             return;
         }
         let last = self.last_sample.load(Ordering::Relaxed);
@@ -474,8 +497,7 @@ impl Dbs {
             let _ = policy.target(khz, Relation::High, true);
             return us;
         }
-        let (load, _) = self.measure();
-        self.ondemand(policy, load)
+        self.ondemand(policy, self.measure().load)
     }
 
     /// `od_update` for a load in per cent, and what follows it in
@@ -549,13 +571,8 @@ impl Dbs {
 // ── conservative ───────────────────────────────────────────────────
 
 impl Dbs {
-    /// `cs_dbs_update` for a load in per cent: returns when to look again, in µs.
-    pub(super) fn conservative(
-        &self,
-        policy: &CpuPolicy,
-        load: u32,
-        idle_periods: Option<u32>,
-    ) -> u32 {
+    /// `cs_dbs_update` for a sample: returns when to look again, in µs.
+    pub(super) fn conservative(&self, policy: &CpuPolicy, sample: Sample) -> u32 {
         let rate = self.tunable(|of| &of.sampling_rate);
         let percent = self.tunable(|of| &of.freq_step);
         // The user may want none.
@@ -577,27 +594,27 @@ impl Dbs {
             0 => DEFAULT_STEP,
             step => step,
         };
-        // A step down for each period without a look.
-        if let Some(periods) = idle_periods {
-            let steps = periods.saturating_mul(step);
-            wanted = match wanted > min.saturating_add(steps) {
-                true => wanted - steps,
-                false => min,
-            };
+        // A step down for each period without a look, unless the CPU is busy enough now
+        // to keep its frequency.
+        let down_threshold = self.tunable(|of| &of.down_threshold);
+        let missed = sample
+            .idle_periods
+            .filter(|_| sample.measured < down_threshold);
+        // `steps` lower, but not below the minimum.
+        let lower = |wanted: u32, steps: u32| wanted.saturating_sub(steps).max(min);
+        if let Some(periods) = missed {
+            wanted = lower(wanted, periods.saturating_mul(step));
         }
         let mut target = None;
-        if load > self.tunable(|of| &of.up_threshold) {
+        if sample.load > self.tunable(|of| &of.up_threshold) {
             down_skip = 0;
-            if wanted != max {
-                target = Some((wanted.saturating_add(step).min(max), Relation::High));
-            }
+            target = Some((wanted.saturating_add(step).min(max), Relation::High));
         } else {
             down_skip += 1;
             if down_skip >= self.tunable(|of| &of.sampling_down_factor) {
                 down_skip = 0;
-                if load < self.tunable(|of| &of.down_threshold) && wanted != min {
-                    let khz = if wanted > step { wanted - step } else { min };
-                    target = Some((khz, Relation::Low));
+                if sample.load < down_threshold {
+                    target = Some((lower(wanted, step), Relation::Low));
                 }
             }
         }
@@ -615,7 +632,7 @@ impl Dbs {
 
 #[cfg(feature = "kernel-test")]
 pub(super) mod load_tests {
-    use super::{CpuLoad, Reading};
+    use super::{CpuLoad, Reading, Sample};
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     /// `dbs_update` over one CPU: 100 * (elapsed - idle) / elapsed, the load from
@@ -623,25 +640,41 @@ pub(super) mod load_tests {
     fn smoke_load_of_a_cpu() -> TestResult {
         let mut cpu = CpuLoad::default();
         let at = |wall, idle, nice| Reading { wall, idle, nice };
-        // (reading, ignore nice) -> (load, idle periods), with samples every 2000 µs.
+        // (reading, ignore nice) -> (load, measured load, idle periods), with samples
+        // every 2000 µs.
         let steps = [
-            ((at(2000, 500, 0), false), (75, None)),
+            ((at(2000, 500, 0), false), (75, 75, None)),
             // The same time again.
-            ((at(2000, 500, 0), false), (75, None)),
+            ((at(2000, 500, 0), false), (75, 75, None)),
             // Idle for 10000 of 10500 µs: five periods, and the old load.
-            ((at(12_500, 10_500, 0), false), (75, Some(5))),
+            ((at(12_500, 10_500, 0), false), (75, 4, Some(5))),
             // Once only.
-            ((at(23_000, 20_500, 0), false), (4, Some(5))),
+            ((at(23_000, 20_500, 0), false), (4, 4, Some(5))),
             // 1000 µs of nice tasks count as idle time, or do not.
-            ((at(25_000, 20_500, 1000), true), (50, None)),
-            ((at(27_000, 20_500, 2000), false), (100, None)),
+            ((at(25_000, 20_500, 1000), true), (50, 50, None)),
+            ((at(27_000, 20_500, 2000), false), (100, 100, None)),
             // Idle time that goes back is none.
-            ((at(29_000, 20_400, 2000), false), (100, None)),
+            ((at(29_000, 20_400, 2000), false), (100, 100, None)),
         ];
-        for ((now, ignore_nice), expected) in steps {
+        for ((now, ignore_nice), (load, measured, idle_periods)) in steps {
+            let expected = Sample {
+                load,
+                measured,
+                idle_periods,
+            };
             if cpu.update(now, ignore_nice, 2000) != expected {
                 return TestResult::Fail("the load differs from dbs_update");
             }
+        }
+        // `dbs_update` takes the busiest CPU, and the one that slept the least.
+        let of = |load, measured, idle_periods| Sample {
+            load,
+            measured,
+            idle_periods,
+        };
+        let both = of(75, 4, Some(5)).join(of(30, 30, Some(2)));
+        if both != of(75, 30, Some(2)) || both.join(of(0, 0, None)) != both {
+            return TestResult::Fail("the CPUs of a policy are not taken together as in Linux");
         }
         TestResult::Pass
     }

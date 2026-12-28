@@ -18,6 +18,7 @@ use narf_scheduler::affinity::CpuId;
 use narf_scheduler::{CpuState, FreqHint};
 
 use super::bench::Bench;
+use super::dbs::Sample;
 use super::follow;
 use super::schedutil::{raw_khz, SugovCpu};
 use super::{CpuFreqError, Driver, Flags, Frequency, PolicyOps, Relation, Running, Setup, Table};
@@ -329,6 +330,20 @@ fn smoke_cpufreq_policy_boost() -> TestResult {
     {
         return TestResult::Fail("the end of boost does not count");
     }
+    // What the user wants stays, whatever boost and the CPUs do.
+    if test.write(0, "scaling_max_freq", "1000000").is_err()
+        || global("1") != Some(Ok(()))
+        || !test.shows(0, "scaling_max_freq", "1000000\n")
+    {
+        return TestResult::Fail("boost takes the maximum of the user away");
+    }
+    test.offline(0);
+    if test.online(0).is_err() || !test.shows(0, "scaling_max_freq", "1000000\n") {
+        return TestResult::Fail("a policy comes back without the maximum of the user");
+    }
+    if test.write(0, "scaling_max_freq", "2000000").is_err() || test.khz() != 2_000_000 {
+        return TestResult::Fail("a policy does not come back with its boost");
+    }
     TestResult::Pass
 }
 kernel_test_in!("power/cpufreq_policy", smoke_cpufreq_policy_boost);
@@ -365,6 +380,9 @@ fn smoke_cpufreq_policy_comes_and_goes() -> TestResult {
         return TestResult::Fail("a policy does not come back with its governor");
     }
     test.suspend();
+    // `policy->suspended`: a new governor waits too.
+    let _ = test.write(number, "scaling_governor", "performance");
+    let _ = test.write(number, "scaling_governor", "powersave");
     if test.khz() != 1_000_000 {
         return TestResult::Fail("the machine does not sleep at the suspend frequency");
     }
@@ -575,23 +593,31 @@ fn smoke_ondemand_and_conservative() -> TestResult {
     {
         return TestResult::Fail("the tunables of conservative are not checked as in Linux");
     }
-    // From 1 GHz in steps of 300 MHz. (load, idle periods) -> frequency.
-    for (load, idle, khz) in [
+    // From 1 GHz in steps of 300 MHz. (load, measured load, idle periods) -> frequency.
+    for (load, measured, idle_periods, khz) in [
         // 1300 MHz is wanted: not above it.
-        (81, None, 1_000_000),
-        (81, None, 1_500_000),
-        (50, None, 1_500_000),
-        // 1200 MHz: not below it. Then 900 MHz and 600 MHz.
-        (19, None, 1_500_000),
-        (19, None, 1_000_000),
-        (19, None, 1_000_000),
-        (19, None, 500_000),
-        (81, None, 500_000),
+        (81, 81, None, 1_000_000),
+        (81, 81, None, 1_500_000),
+        (50, 50, None, 1_500_000),
+        // 1200 MHz: not below it. Then 900 MHz, 600 MHz and the lowest.
+        (19, 19, None, 1_500_000),
+        (19, 19, None, 1_000_000),
+        (19, 19, None, 1_000_000),
+        (19, 19, None, 500_000),
+        (81, 81, None, 500_000),
         // Three periods without a look: from 800 MHz to the lowest, and a step up.
-        (81, Some(3), 500_000),
-        (100, None, 1_000_000),
+        (81, 19, Some(3), 500_000),
+        // They do not count for a CPU that was busy meanwhile: 1100 MHz.
+        (81, 20, Some(3), 1_000_000),
+        (100, 100, None, 1_000_000),
+        (100, 100, None, 1_500_000),
     ] {
-        if conservative.conservative(&policy, load, idle) != 2000 || test.khz() != khz {
+        let sample = Sample {
+            load,
+            measured,
+            idle_periods,
+        };
+        if conservative.conservative(&policy, sample) != 2000 || test.khz() != khz {
             return TestResult::Fail("conservative chooses another frequency than Linux's");
         }
     }
