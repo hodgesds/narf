@@ -797,6 +797,7 @@ impl TwSock {
             probes_out: 0,
             rto: 0,
             ack_timeout: 0,
+            ack_mode: 0,
             snd_cwnd: 0,
             snd_ssthresh: 0,
             total_retrans: 0,

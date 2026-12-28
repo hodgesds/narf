@@ -226,8 +226,10 @@ fn hold_for_segment(t: &mut Tcb, seq: u32, len: usize, growth: usize, in_order: 
         count_for(t, |c| c.tcp_ofo_drop += 1);
         return false;
     }
-    // `ICSK_ACK_NOMEM`.
+    // `ICSK_ACK_NOMEM` and `ICSK_ACK_NOW`.
     t.ack_no_memory = true;
+    t.ack_now = true;
+    super::delack::schedule(t);
     if t.recv_buf.has_data() {
         count_for(t, |c| c.tcp_rcvq_drop += 1);
         return false;

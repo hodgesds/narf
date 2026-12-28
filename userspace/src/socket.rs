@@ -1923,7 +1923,7 @@ impl Default for SockOptions {
             tcp_user_timeout: 0,
             tcp_maxseg: 1460,
             tcp_cork: false,
-            tcp_quickack: false,
+            tcp_quickack: true,
             tcp_congestion: String::from("cubic"),
             tcp_fastopen_no_cookie: false,
             tcp_notsent_lowat: u32::MAX,
@@ -2606,7 +2606,7 @@ struct NetlinkUserPacket {
 }
 
 /// The options that a TCB takes as a number, as `options` stores them.
-fn tcb_int_options(opts: &SockOptions) -> [(i32, i32); 15] {
+fn tcb_int_options(opts: &SockOptions) -> [(i32, i32); 14] {
     [
         (narf_net::tcp_stack::TCP_NODELAY, opts.tcp_nodelay as i32),
         (narf_net::tcp_stack::TCP_KEEPALIVE, opts.keepalive as i32),
@@ -2623,7 +2623,6 @@ fn tcb_int_options(opts: &SockOptions) -> [(i32, i32); 15] {
         (narf_net::tcp_stack::TCP_LINGER2, opts.tcp_linger2),
         (narf_net::tcp_stack::TCP_MAXSEG, opts.tcp_maxseg as i32),
         (narf_net::tcp_stack::TCP_CORK, opts.tcp_cork as i32),
-        (narf_net::tcp_stack::TCP_QUICKACK, opts.tcp_quickack as i32),
         (narf_net::tcp_stack::TCP_SYNCNT, opts.tcp_syncnt as i32),
         (
             narf_net::tcp_stack::TCP_DEFER_ACCEPT,
@@ -2787,6 +2786,10 @@ impl SocketFile {
                 let _ = narf_net::tcp_stack::setsockopt_int(id, name, value as i32);
             }
         }
+        if !opts.tcp_quickack {
+            let _ = narf_net::tcp_stack::setsockopt_int(id, narf_net::tcp_stack::TCP_QUICKACK, 0);
+        }
+        let _ = narf_net::tcp::core::set_rcvlowat(id, opts.ext.rcvlowat);
         let _ = narf_net::tcp_stack::setsockopt_str(
             id,
             narf_net::tcp_stack::TCP_CONGESTION,
@@ -2831,6 +2834,18 @@ impl SocketFile {
         {
             give(*id, &self.options.lock());
         }
+    }
+
+    /// What `getsockopt` has for `option` from the TCB of this connection, if there is
+    /// one.
+    fn tcb_int_option(&self, option: i32) -> Option<i32> {
+        let tcb = match &*self.state.lock() {
+            SocketState::InetWired { tcb_id, .. } | SocketState::Inet6Wired { tcb_id, .. } => {
+                *tcb_id
+            }
+            _ => return None,
+        };
+        narf_net::tcp_stack::getsockopt_int(tcb, option).ok()
     }
 
     pub fn new(domain: u16, kind: u32) -> Arc<Self> {
@@ -11133,15 +11148,7 @@ impl SocketFile {
                 drop(opts);
                 // A connection has one of its own, at most the buffer
                 // (`tcp_init_buffer_space`).
-                let tcb = match &*self.state.lock() {
-                    SocketState::InetWired { tcb_id, .. }
-                    | SocketState::Inet6Wired { tcb_id, .. } => Some(*tcb_id),
-                    _ => None,
-                };
-                let of_tcb = tcb.and_then(|id| {
-                    let option = narf_net::tcp_stack::TCP_WINDOW_CLAMP;
-                    narf_net::tcp_stack::getsockopt_int(id, option).ok()
-                });
+                let of_tcb = self.tcb_int_option(narf_net::tcp_stack::TCP_WINDOW_CLAMP);
                 write_u32(buf, of_tcb.map_or(own, |clamp| clamp as u32))
             }
             (IPPROTO_TCP, TCP_INFO) => {
@@ -11215,7 +11222,13 @@ impl SocketFile {
             (IPPROTO_TCP, TCP_USER_TIMEOUT) => write_u32(buf, opts.tcp_user_timeout),
             (IPPROTO_TCP, TCP_MAXSEG) => write_u32(buf, opts.tcp_maxseg),
             (IPPROTO_TCP, TCP_CORK) => write_bool(buf, opts.tcp_cork),
-            (IPPROTO_TCP, TCP_QUICKACK) => write_bool(buf, opts.tcp_quickack),
+            (IPPROTO_TCP, TCP_QUICKACK) => {
+                let own = i32::from(opts.tcp_quickack);
+                drop(opts);
+                // A connection leaves ping-pong mode, and enters it, by itself.
+                let of_tcb = self.tcb_int_option(narf_net::tcp_stack::TCP_QUICKACK);
+                write_u32(buf, of_tcb.unwrap_or(own) as u32)
+            }
             (IPPROTO_TCP, TCP_FASTOPEN_NO_COOKIE) => write_bool(buf, opts.tcp_fastopen_no_cookie),
             (IPPROTO_TCP, TCP_NOTSENT_LOWAT) => write_u32(buf, opts.tcp_notsent_lowat),
             (IPPROTO_TCP, TCP_INQ) => write_bool(buf, opts.tcp_inq),

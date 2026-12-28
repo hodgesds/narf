@@ -2875,7 +2875,8 @@ table includes its loopback and interfaces owned by it. Driver-only interfaces
 without a namespace assignment belong to the initial namespace.
 TCP snapshots expose Linux `get_tcp4_sock` transport fields rather than
 placeholders: the active timer and USER_HZ deadline, retransmit/probe counts,
-RTO and delayed-ACK deadline, congestion window, and slow-start threshold.
+RTO, how long an ACK waits (`icsk_ack.ato`), quick and ping-pong mode,
+congestion window, and slow-start threshold.
 `tcp_info(id)` snapshots the authoritative live TCB fields used by Linux
 `TCP_INFO`: state, congestion state, negotiated options/scales, timer and RTT
 metrics, MSS/window values, queue depth, and retransmission state. Metrics the
@@ -3897,8 +3898,18 @@ new data, and an ACK of data that was never resent ends the recovery. That,
 an echoed timestamp from before the retransmission, or a D-SACK for every
 retransmission restores the window and `ssthresh` (`tcp_try_undo_*`).
 
-Data that arrives again turns delayed ACKs off for up to 16 segments
-(`tcp_enter_quickack_mode`).
+What arrived is acknowledged as in Linux (`tcp::delack`). The ACK goes out at
+once for the first 16 segments of a connection and for as many after data that
+came again or past the window (`tcp_enter_quickack_mode`), for data past a gap,
+and for more than one full segment if the window can move on with it
+(`__tcp_ack_snd_check`). Else data of ours takes it along, or the read that
+makes room or empties the buffer sends it (`__tcp_cleanup_rbuf`), or a timer
+does after 40 ms at first and at most `TCP_DELACK_MAX`
+(`tcp_send_delayed_ack`, counted under `DelayedACKs`). A connection whose
+application answers what it reads is in ping-pong mode, after
+`net.ipv4.tcp_pingpong_thresh` answers in a row, and has no quick mode; the
+peer's FIN brings that too, so that ours takes its ACK along. `TCP_QUICKACK`
+reads and sets that mode. In FIN-WAIT a FIN is acknowledged at once.
 The receiver reports what arrived twice in a D-SACK (`tcp_dsack_set`), unless
 `tcp_dsack` is 0: what of a segment lies below `RCV.NXT` or is held out of order
 already, as far as that is one range (`tcp_dsack_extend`). It is the first SACK

@@ -14,6 +14,7 @@
 use narf_scheduler::narf_time;
 
 use super::core::{tcp_state_code, Tcb};
+use super::delack::AckState;
 use super::state_machine::TcpState;
 
 /// What an entry stands for.
@@ -56,9 +57,11 @@ pub struct TcbSnapshot<A = [u8; 4]> {
     /// Nanoseconds until that timer expires.
     pub timer_expires_ns: u64,
     pub probes_out: u32,
-    /// Retransmission timeout and delayed-ACK timeout in USER_HZ.
+    /// Retransmission timeout and delayed-ACK timeout (`icsk_ack.ato`) in USER_HZ.
     pub rto: u32,
     pub ack_timeout: u32,
+    /// `(icsk_ack.quick << 1) | inet_csk_in_pingpong_mode(sk)`.
+    pub ack_mode: u32,
     /// Congestion window and slow-start threshold in segments.
     pub snd_cwnd: u32,
     pub snd_ssthresh: i32,
@@ -131,10 +134,8 @@ impl<A> TcbSnapshot<A> {
             timer_expires_ns: until(deadline),
             probes_out: t.loss.probes_out,
             rto: user_hz(t.rtt.current_rto()),
-            ack_timeout: match t.delayed_ack_deadline_cycles {
-                0 => 0,
-                deadline => user_hz(until(deadline)),
-            },
+            ack_timeout: user_hz(u64::from(t.ack.ato_us()) * 1_000),
+            ack_mode: AckState::column(t),
             snd_cwnd: t.cong.cwnd / mss,
             snd_ssthresh: match t.cong.ssthresh {
                 u32::MAX => -1,

@@ -45,6 +45,7 @@ use crate::tcp::state_machine::TcpState;
 use crate::tcp::tw;
 use crate::tcp::window::receive_window;
 
+mod delack;
 mod dual_stack;
 mod keepalive;
 mod peer_fin;
@@ -1644,6 +1645,7 @@ fn smoke_old_data_brings_quick_acks() -> TestResult {
         tcp_frames(&frames).len()
     };
     let _ = arrive(0);
+    let _ = __with_tcb_mut(id, crate::tcp::delack::__in_use);
     let acks = [arrive(100), arrive(100), arrive(200)];
     let left = __with_tcb(id, |t| t.quickack_left);
     tcp_core::remove_tcb(id);
@@ -1651,7 +1653,7 @@ fn smoke_old_data_brings_quick_acks() -> TestResult {
     if acks != [0, 1, 1] {
         return TestResult::Fail("wrong ACKs before, for and after data that came again");
     }
-    if left != Some(15) {
+    if left != Some(14) {
         return TestResult::Fail("old data did not bring sixteen quick ACKs");
     }
     TestResult::Pass
@@ -2495,6 +2497,14 @@ fn tick(id: u32) {
     if let Some(arc) = lookup_tcb(id) {
         tick_retransmit(&arc);
     }
+}
+
+/// An ACK of `id` that waits for data to go along with goes out now.
+fn send_owed_ack(id: u32) {
+    let _ = __with_tcb_mut(id, |t| {
+        t.delayed_ack_deadline_cycles = t.delayed_ack_deadline_cycles.min(1);
+    });
+    tick(id);
 }
 
 /// A keepalive probe the peer answers keeps the connection alive: the bare
@@ -6053,6 +6063,7 @@ fn smoke_filled_gap_is_acknowledged_at_once() -> TestResult {
     if arrive(300, 400) != [500] {
         return TestResult::Fail("the ACK for the rest of the gap was delayed");
     }
+    let _ = __with_tcb_mut(id, crate::tcp::delack::__in_use);
     if !arrive(500, 600).is_empty() {
         return TestResult::Fail("without a gap the ACK is delayed");
     }

@@ -324,6 +324,7 @@ fn smoke_data_that_nobody_reads_is_reset() -> TestResult {
             ack: ISS,
             ..syn(LOCAL, PORT + 2, peer, 80, RCV)
         });
+        send_owed_ack(ended);
         let _ = drain();
         let refused = late(PORT + 2, RCV, b"more");
         let err = tcp_core::take_sock_error(ended);
@@ -421,7 +422,7 @@ fn smoke_connect_reuses_time_wait() -> TestResult {
         let connect = |local_port, picks: u16| {
             let options = ConnectOptions {
                 local_port,
-                port_range: u32::from(picks) | u32::from(picks) << 16,
+                port_range: u32::from(picks) | (u32::from(picks) << 16),
                 ..Default::default()
             };
             tcp_core::connect_start_in(0, peer, 80, options)

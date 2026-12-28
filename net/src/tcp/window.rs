@@ -26,7 +26,8 @@
 use core::sync::atomic::Ordering;
 
 use super::congestion::{seq_leq, seq_lt};
-use super::core::{enter_quickack_mode, rcv_mss, Tcb};
+use super::core::Tcb;
+use super::delack::{self, rcv_mss};
 use super::mib::{self, Mib};
 use super::options::MIN_MSS;
 use super::sack::SackBlock;
@@ -179,7 +180,7 @@ pub(super) fn set_clamp(t: &mut Tcb, value: i32) {
 }
 
 /// `__tcp_select_window`: the window that the free space calls for.
-fn wanted(t: &mut Tcb) -> u32 {
+pub(super) fn wanted(t: &mut Tcb) -> u32 {
     let (allowed, full, scale) = (allowed_space(t), clamp(t), scale(t));
     let mut free = t.recv_buf.free_window();
     let mss = rcv_mss(t).min(full);
@@ -285,7 +286,8 @@ pub(super) fn admits(t: &mut Tcb, seq: u32, seq_end: u32) -> bool {
     } else if seq_lt(seq, end(t)) {
         return true;
     }
-    enter_quickack_mode(t);
+    delack::enter_quickack_mode(t);
+    delack::schedule(t);
     false
 }
 

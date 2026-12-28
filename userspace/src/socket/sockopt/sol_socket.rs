@@ -209,6 +209,9 @@ impl SocketFile {
                 // (`tcp_poll` / `sock_rcvlowat`); datagram poll does not
                 // consult it (Linux `datagram_poll`).
                 self.options.lock().ext.rcvlowat = if v == 0 { 1 } else { v };
+                self.update_tcb(|id, opts| {
+                    let _ = narf_net::tcp::core::set_rcvlowat(id, opts.ext.rcvlowat);
+                });
                 OK
             }
             SO_DETACH_FILTER => {

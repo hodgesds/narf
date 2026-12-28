@@ -92,9 +92,10 @@ pub(super) fn fin_acked(arc: &SharedTcb, hdr: &TcpHeader, payload_len: usize) ->
     true
 }
 
-/// `tcp_fin` after our own FIN: the peer's has arrived. If ours is acknowledged, this one
-/// is too, and the rest is TIME-WAIT. Whether that is so.
+/// `tcp_fin` after our own FIN: the peer's has arrived, and is acknowledged at once. If
+/// ours is acknowledged as well, the rest is TIME-WAIT. Whether that is so.
 pub(super) fn fin_received(arc: &SharedTcb) -> bool {
+    tcp_core::send_ack(arc, 0);
     {
         let mut t = arc.lock();
         if t.state != TcpState::FinWait2 {
@@ -102,7 +103,6 @@ pub(super) fn fin_received(arc: &SharedTcb) -> bool {
             return false;
         }
     }
-    tcp_core::send_ack(arc, 0);
     tw::enter(arc, TcpState::TimeWait, 0);
     true
 }

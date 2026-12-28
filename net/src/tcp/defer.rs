@@ -20,9 +20,9 @@
 //! held back.
 
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_scheduler::narf_time;
 
 use super::core::Tcb;
+use super::delack;
 use super::mib::{self, Mib};
 use super::state_machine::TcpState;
 
@@ -30,10 +30,6 @@ use super::state_machine::TcpState;
 /// SYN-ACK, and what the doubling ends at.
 const TIMEOUT_INIT: i32 = 1;
 const RTO_MAX: i32 = 120;
-/// `TCP_DELACK_MAX`.
-const DELACK_MAX_NS: u64 = 200_000_000;
-/// `TCP_MAX_QUICKACKS`.
-const MAX_QUICKACKS: u8 = 16;
 
 /// `secs_to_retrans`: how many timeouts of a SYN-ACK take `seconds` or longer.
 pub(crate) fn secs_to_retrans(seconds: i32) -> u8 {
@@ -112,18 +108,16 @@ pub(super) fn waits_for_data(
 }
 
 /// `tcp_rcv_synsent_state_process`, "Save one ACK": the last ACK of the handshake
-/// of a connecting socket that has `TCP_DEFER_ACCEPT` set waits for the data that
-/// it is about to send, for `TCP_DELACK_MAX` at most.
+/// of a connecting socket that has `TCP_DEFER_ACCEPT` set, or `TCP_QUICKACK` 0, waits
+/// for the data that it is about to send, for `TCP_DELACK_MAX` at most.
 #[inline(never)]
 pub(super) fn holds_back_ack(client: &IrqSafeSpinLock<Tcb>) -> bool {
     let mut t = client.lock();
-    if t.defer_accept == 0 {
+    if t.defer_accept == 0 && !delack::in_pingpong_mode(&t) {
         return false;
     }
-    t.quickack_left = MAX_QUICKACKS;
-    t.delayed_ack_deadline_cycles =
-        narf_time::now_cycles().wrapping_add(narf_time::ns_to_cycles(DELACK_MAX_NS));
-    t.tcp_timer_reduce();
+    delack::enter_quickack_mode(&mut t);
+    delack::send_in(&mut t, delack::DELACK_MAX_NS);
     true
 }
 

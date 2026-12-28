@@ -17,6 +17,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use super::congestion::seq_gt;
 use super::core::{dsack_set, Tcb};
+use super::delack;
 use super::mem;
 use super::mib::{self, Mib};
 use super::sack::SackBlock;
@@ -35,6 +36,7 @@ fn hold(t: &mut Tcb, seq: u32, payload_len: usize) {
     if !fits {
         return;
     }
+    delack::schedule(t);
     let new = t.recv_buf.hold_fin(seq, rcv_nxt);
     let block = SackBlock {
         left: seq,
@@ -88,6 +90,7 @@ pub(super) fn receive(
     if !((fin && seq == t.rcv_nxt) || t.recv_buf.fin_is_next()) {
         return false;
     }
+    delack::schedule(&mut t);
     t.fin_received = true;
     t.rcv_nxt = t.rcv_nxt.wrapping_add(1);
     // What lies past the end of the stream is dropped.
@@ -96,6 +99,9 @@ pub(super) fn receive(
     mem::settle(&mut t);
     if matches!(t.state, TcpState::Established | TcpState::SynReceived) {
         t.state = TcpState::CloseWait;
+        // The application is likely to close its side as well, and that FIN takes the
+        // ACK along.
+        delack::enter_pingpong_mode(&mut t);
     }
     true
 }

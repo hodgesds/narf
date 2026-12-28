@@ -4,9 +4,10 @@
 // (tcp_sk_init, tcp_set_hashinfo) of v6.17.
 // Linux kernel credits: see LICENSES.md.
 
-//! `net.ipv4.tcp_*` about the window that a connection offers and about the wait after
-//! its end, of which each network namespace has its own values. A connection keeps the [`Namespace`] it is in, so
-//! that a segment takes no lock to read them.
+//! `net.ipv4.tcp_*` about the window that a connection offers, about its ACKs and about
+//! the wait after its end, of which each network namespace has its own values. A
+//! connection keeps the [`Namespace`] it is in, so that a segment takes no lock to read
+//! them.
 
 use alloc::collections::BTreeMap;
 use core::ops::Deref;
@@ -34,6 +35,9 @@ pub struct Tunables {
     pub tw_reuse: AtomicU32,
     /// How long that one has waited then, in milliseconds.
     pub tw_reuse_delay: AtomicU32,
+    /// How often in a row data of ours follows the peer's at once until a connection is
+    /// taken for an interactive one, whose ACKs wait for the next answer.
+    pub pingpong_thresh: AtomicU32,
 }
 
 /// `max_tw_buckets` of a new namespace.
@@ -56,6 +60,7 @@ impl Tunables {
             rfc1337: AtomicU32::new(0),
             tw_reuse: AtomicU32::new(2),
             tw_reuse_delay: AtomicU32::new(1000),
+            pingpong_thresh: AtomicU32::new(1),
         }
     }
 
@@ -123,6 +128,7 @@ pub fn __reset_for_test() {
         (&INITIAL.rfc1337, &new.rfc1337),
         (&INITIAL.tw_reuse, &new.tw_reuse),
         (&INITIAL.tw_reuse_delay, &new.tw_reuse_delay),
+        (&INITIAL.pingpong_thresh, &new.pingpong_thresh),
     ] {
         value.store(default.load(Ordering::Relaxed), Ordering::Relaxed);
     }

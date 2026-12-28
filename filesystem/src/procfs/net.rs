@@ -84,6 +84,7 @@ pub struct TcbSnapshot<A = [u8; 4]> {
     pub probes_out: u32,
     pub rto: u32,
     pub ack_timeout: u32,
+    pub ack_mode: u32,
     pub snd_cwnd: u32,
     pub snd_ssthresh: i32,
     pub uid: u32,
@@ -749,8 +750,8 @@ fn render_tcp_rows<A>(
         if tcb.row == TcpRow::Socket {
             let _ = write!(
                 s,
-                " {:>8} {:>8} 0 {:>5} {:>5}",
-                tcb.rto, tcb.ack_timeout, tcb.snd_cwnd, tcb.snd_ssthresh,
+                " {:>8} {:>8} {} {:>5} {:>5}",
+                tcb.rto, tcb.ack_timeout, tcb.ack_mode, tcb.snd_cwnd, tcb.snd_ssthresh,
             );
         }
         s.push('\n');
@@ -1722,6 +1723,7 @@ fn smoke_tcp_one_socket_emits_one_line() -> TestResult {
         probes_out: 0,
         rto: 100,
         ack_timeout: 0,
+        ack_mode: 0,
         snd_cwnd: 10,
         snd_ssthresh: -1,
         uid: 0,
@@ -1757,6 +1759,7 @@ fn smoke_tcp_linux_timer_and_tail_columns() -> TestResult {
         probes_out: 5,
         rto: 100,
         ack_timeout: 4,
+        ack_mode: 33,
         snd_cwnd: 10,
         snd_ssthresh: 7,
         uid: 42,
@@ -1772,7 +1775,7 @@ fn smoke_tcp_linux_timer_and_tail_columns() -> TestResult {
             .unwrap_or("");
         row.contains("0100000A:1234 0200000A:5678 01 00000011:00000022 01:00000044 00000003")
             && row.contains("   42        5 99 2 0000000000000000")
-            && row.ends_with("     100        4 0    10     7")
+            && row.ends_with("     100        4 33    10     7")
     });
     if ok {
         TestResult::Pass
@@ -1803,6 +1806,7 @@ fn smoke_tcp_rows_without_a_socket() -> TestResult {
         probes_out: 0,
         rto: 100,
         ack_timeout: 0,
+        ack_mode: 0,
         snd_cwnd: 10,
         snd_ssthresh: -1,
         uid: 42,
@@ -1867,6 +1871,7 @@ fn smoke_sockstat_linux_shape_and_counts() -> TestResult {
         probes_out: 0,
         rto: 100,
         ack_timeout: 0,
+        ack_mode: 0,
         snd_cwnd: 10,
         snd_ssthresh: -1,
         uid: 0,

@@ -48,6 +48,7 @@ fn smoke_abi_tcp_net_keys() -> TestResult {
             ("rfc1337", 0, 255, 256),
             ("tw_reuse", 2, 0, 3),
             ("tw_reuse_delay", 1_000, 60_000, 60_001),
+            ("pingpong_thresh", 1, 255, 0),
         ] {
             if value(name)? != default {
                 return Err("a TCP key has another default");

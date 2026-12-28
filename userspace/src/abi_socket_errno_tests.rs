@@ -56,6 +56,7 @@ const TCP_LINGER2: u64 = 8;
 const TCP_DEFER_ACCEPT: u64 = 9;
 const TCP_WINDOW_CLAMP: u64 = 10;
 const TCP_INFO: u64 = 11;
+const TCP_QUICKACK: u64 = 12;
 const TCP_CONGESTION: u64 = 13;
 const TCP_THIN_LINEAR_TIMEOUTS: u64 = 16;
 const TCP_THIN_DUPACK: u64 = 17;
@@ -2538,6 +2539,8 @@ fn smoke_abi_socket_errno_tcp_extended_options() -> TestResult {
             (TCP_DEFER_ACCEPT, 60, 63),
             (TCP_DEFER_ACCEPT, -1, 0),
             (TCP_WINDOW_CLAMP, 1, 1152),
+            (TCP_QUICKACK, 0, 0),
+            (TCP_QUICKACK, 2, 1),
             (TCP_THIN_LINEAR_TIMEOUTS, 1, 1),
             // Current Linux accepts this legacy knob as a no-op.
             (TCP_THIN_DUPACK, 1, 0),
@@ -2549,6 +2552,12 @@ fn smoke_abi_socket_errno_tcp_extended_options() -> TestResult {
             (TCP_RTO_MIN_US, 50_000, 50_000),
         ];
         let mut out = [0u8; 4];
+        // `!inet_csk_in_pingpong_mode(sk)`.
+        if getsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &mut out).0 != Some(0)
+            || u32::from_ne_bytes(out) != 1
+        {
+            return Err("a new socket is not out of ping-pong mode");
+        }
         for &(name, value, want) in accepted {
             if set_int(fd, IPPROTO_TCP, name, value) != Some(0)
                 || getsockopt(fd, IPPROTO_TCP, name, &mut out).0 != Some(0)

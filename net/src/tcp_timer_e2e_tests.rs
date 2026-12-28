@@ -66,7 +66,9 @@ use crate::pkt::{
     set_ipv4_checksum, write_eth_header, write_ipv4_header, ETHERTYPE_IPV4, ETH_HDR_LEN,
     IPV4_HDR_LEN, IP_PROTO_TCP,
 };
-use crate::pkt_tcp::{ipv4_pseudo_checksum, TcpHeader, FLAG_ACK, FLAG_FIN, FLAG_SYN, TCP_HDR_MIN};
+use crate::pkt_tcp::{
+    ipv4_pseudo_checksum, TcpHeader, FLAG_ACK, FLAG_FIN, FLAG_PSH, FLAG_SYN, TCP_HDR_MIN,
+};
 use crate::route;
 use crate::tcp::congestion::{CcState, CongestionControl, Cubic, LossEvent, Reno};
 use crate::tcp::core::{
@@ -1468,8 +1470,8 @@ kernel_test_in!("net/tcp/timer", smoke_time_wait_2msl_expiry);
 // segment carrying many wire segments — wait out the timer, and ACKed two
 // tiny segments at once where Linux would not.
 
-/// Deliver `payloads` in order on a fresh connection with quickack credit
-/// spent; report whether an ACK for the new data went out immediately.
+/// Deliver `payloads` in order on a connection that is not in quick mode, each as the end
+/// of what the peer wrote; report whether an ACK for the new data went out immediately.
 fn acked_immediately(port_base: u16, payloads: &[&[u8]]) -> Result<bool, &'static str> {
     const IFACE: &str = "tcp-ack-bytes";
     const LOCAL_IP: [u8; 4] = [10, 0, 58, 1];
@@ -1477,7 +1479,7 @@ fn acked_immediately(port_base: u16, payloads: &[&[u8]]) -> Result<bool, &'stati
     let client_iss = 0x5800_0000u32;
     let (listen_id, child_id, server_iss) =
         establish_server_side(LOCAL_IP, port_base, port_base + 100, client_iss)?;
-    __with_tcb_mut(child_id, |t| t.quickack_left = 0).ok_or("child TCB vanished")?;
+    __with_tcb_mut(child_id, crate::tcp::delack::__in_use).ok_or("child TCB vanished")?;
     let _ = timer_drain_captured();
     let mut seq = client_iss.wrapping_add(1);
     for payload in payloads {
@@ -1488,7 +1490,7 @@ fn acked_immediately(port_base: u16, payloads: &[&[u8]]) -> Result<bool, &'stati
             dst_port: port_base,
             seq,
             ack: server_iss.wrapping_add(1),
-            flags: FLAG_ACK,
+            flags: FLAG_ACK | FLAG_PSH,
             window: 65535,
             payload,
         });

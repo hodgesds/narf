@@ -53,6 +53,7 @@ pub(crate) fn install() {
         "tw_reuse", tw_reuse, 0, 2;
         // At most `TCP_PAWS_MSL`.
         "tw_reuse_delay", tw_reuse_delay, 1, 60_000;
+        "pingpong_thresh", pingpong_thresh, 1, u32::from(u8::MAX);
     }
     NetSysctl {
         path: "net/ipv4/tcp_max_tw_buckets",

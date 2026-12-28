@@ -92,6 +92,7 @@ fn smoke_segment_across_the_window_edge() -> TestResult {
         let _ = drain();
         let refused = counted([Mib::BeyondWindow, Mib::ToZeroWindowAdv], || {
             arrive(peer, 1_000, 0, &data);
+            send_owed_ack(id);
         });
         check(
             refused == [0, 1] && taken(id) == Some(6_000) && windows() == [0],

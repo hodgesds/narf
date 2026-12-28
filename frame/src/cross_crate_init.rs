@@ -726,6 +726,7 @@ fn tcp_row<A>(
         probes_out: t.probes_out,
         rto: t.rto,
         ack_timeout: t.ack_timeout,
+        ack_mode: t.ack_mode,
         snd_cwnd: t.snd_cwnd,
         snd_ssthresh: t.snd_ssthresh,
         uid,

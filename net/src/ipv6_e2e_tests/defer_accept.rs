@@ -67,8 +67,13 @@ fn smoke_v6_defer_accept_waits_for_data() -> TestResult {
             return Err("the half-open connection is not listed as one");
         }
         inject(51_310, 101, ack, FLAG_ACK | FLAG_FIN);
-        if !matches!(tcp::accept(listener), Ok(Some(_))) || half_open() != Some(0) {
+        let child = tcp::accept(listener);
+        if !matches!(child, Ok(Some(_))) || half_open() != Some(0) {
             return Err("the peer's FIN did not complete the handshake");
+        }
+        // Before the ACK of the FIN, which waits, gets among the answers below.
+        if let Ok(Some(child)) = child {
+            tcp::remove_tcb(child);
         }
 
         narf_lib::sysctl::ipv4::TCP_SYNCOOKIES.store(2, Ordering::Relaxed);
