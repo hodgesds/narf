@@ -460,6 +460,27 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         Ok((old_disk, new_disk))
     }
 
+    /// [`Self::prepare_rename`] for `RENAME_EXCHANGE`: the on-disk names of two
+    /// entries that are there. Each inode goes to the other directory, so each
+    /// must carry the policy of the one it goes to.
+    pub(crate) async fn prepare_exchange(
+        &self,
+        old_name: &str,
+        new_dir: &Ext2Node<B>,
+        new_name: &str,
+    ) -> Result<(Vec<u8>, Vec<u8>), FsError> {
+        self.require_key().await?;
+        new_dir.require_key().await?;
+        let (old_disk, old_ino, _) = self.find_entry(old_name).await?;
+        let (new_disk, new_ino, _) = new_dir.find_entry(new_name).await?;
+        if new_dir.inode_no != self.inode_no
+            && !(new_dir.permits_child(old_ino).await? && self.permits_child(new_ino).await?)
+        {
+            return Err(FsError::CrossDevice);
+        }
+        Ok((old_disk, new_disk))
+    }
+
     /// The target of an encrypted symlink (`fscrypt_get_symlink`): the
     /// plaintext with the key, its no-key name without.
     pub(crate) async fn symlink_target(&self, inode: &Inode) -> Result<Vec<u8>, FsError> {
