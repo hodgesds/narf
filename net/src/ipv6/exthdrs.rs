@@ -16,6 +16,7 @@ use narf_lib::sysctl::ipv6_net::{self as net6, NetKey};
 use super::addrs;
 use super::forward::{forward, Transit};
 use super::mib::{self, Ip6};
+use super::seg6;
 use crate::ipv6_stack::{self, Icmp6ErrorKind, L2Dst};
 use crate::pkt_ipv6::IPV6_HDR_LEN;
 use crate::xfrm::{self, input::SecPath};
@@ -34,15 +35,16 @@ const TLV_CALIPSO: u8 = 7;
 const TLV_JUMBO: u8 = 194;
 const TLV_HOME_ADDRESS: u8 = 201;
 
-/// `IPV6_SRCRT_TYPE_2`.
+/// `IPV6_SRCRT_TYPE_2`, `IPV6_SRCRT_TYPE_4`.
 const ROUTING_MOBILE: u8 = 2;
+const ROUTING_SEGMENTS: u8 = 4;
 
 /// Codes of Parameter Problem: `ICMPV6_HDR_FIELD`, `ICMPV6_UNK_OPTION`.
-const HEADER_FIELD: u8 = 0;
+pub(super) const HEADER_FIELD: u8 = 0;
 const UNKNOWN_OPTION: u8 = 2;
 
 /// Where the addresses of the IPv6 header are.
-const SRC_AT: usize = 8;
+pub(super) const SRC_AT: usize = 8;
 const DST_AT: usize = 24;
 
 /// `ipv6_skip_exthdr` from the IPv6 header of `packet` on: the first header that is no
@@ -92,6 +94,8 @@ pub(crate) struct Chain<'a> {
     pub(crate) care_of: Option<usize>,
     /// What IPsec's states for mobility say of it, if it met any.
     pub(crate) sec_path: Option<Box<SecPath>>,
+    /// A routing header has been done with (`opt->srcrt`).
+    routed: bool,
 }
 
 /// What comes after a header was looked at.
@@ -127,6 +131,7 @@ impl<'a> Chain<'a> {
             at: IPV6_HDR_LEN,
             care_of: None,
             sec_path: None,
+            routed: false,
         }
     }
 
@@ -135,7 +140,7 @@ impl<'a> Chain<'a> {
         self.packet[self.nhoff]
     }
 
-    fn addr(&self, at: usize) -> [u8; 16] {
+    pub(super) fn addr(&self, at: usize) -> [u8; 16] {
         let mut addr = [0; 16];
         addr.copy_from_slice(&self.packet[at..at + 16]);
         addr
@@ -149,7 +154,7 @@ impl<'a> Chain<'a> {
         self.addr(DST_AT)
     }
 
-    fn count(&self, what: Ip6) {
+    pub(super) fn count(&self, what: Ip6) {
         mib::of(self.net_ns_id, self.iface).ip(what, 1);
     }
 
@@ -166,6 +171,16 @@ impl<'a> Chain<'a> {
         self.at += len;
     }
 
+    /// [`Self::pass`] for a routing header.
+    pub(super) fn pass_route(&mut self, len: usize) {
+        self.routed = true;
+        self.pass(len);
+    }
+
+    pub(super) fn set_dst(&mut self, dst: &[u8; 16]) {
+        self.packet.to_mut()[DST_AT..DST_AT + 16].copy_from_slice(dst);
+    }
+
     /// Two addresses in the packet change places.
     fn swap(&mut self, a: usize, b: usize) {
         let (first, second) = (self.addr(a), self.addr(b));
@@ -180,7 +195,7 @@ impl<'a> Chain<'a> {
     }
 
     /// `icmpv6_send`.
-    fn tell(&self, kind: Icmp6ErrorKind) {
+    pub(super) fn tell(&self, kind: Icmp6ErrorKind) {
         ipv6_stack::answer_error(
             self.net_ns_id,
             self.iface,
@@ -375,6 +390,9 @@ impl<'a> Chain<'a> {
             return Step::Done;
         }
         let kind = self.packet[self.at + 2];
+        if kind == ROUTING_SEGMENTS {
+            return seg6::receive(self, len);
+        }
         let mut swapped = false;
         while self.packet[self.at + 3] != 0 {
             let taken = kind == ROUTING_MOBILE
@@ -395,7 +413,7 @@ impl<'a> Chain<'a> {
             self.count(Ip6::InAddrErrors);
             return Step::Done;
         }
-        self.pass(len);
+        self.pass_route(len);
         Step::Next
     }
 
@@ -425,7 +443,7 @@ impl<'a> Chain<'a> {
     /// `ip6_route_input` for a packet whose destination a routing header has changed.
     /// Returns whether it is for this host again, with one hop less; else it is on its way,
     /// or dropped.
-    fn go_on(&mut self) -> bool {
+    pub(super) fn go_on(&mut self) -> bool {
         let dst = self.dst();
         if addrs::is_local_in(self.net_ns_id, &dst) {
             if self.packet[7] <= 1 {
@@ -446,7 +464,7 @@ impl<'a> Chain<'a> {
             iface_in: self.iface,
             packet: &self.packet,
             ct: None,
-            source_routed: true,
+            source_routed: self.routed,
         };
         Self::within_sec_path(self.sec_path.take(), || forward(transit));
         false
@@ -472,7 +490,7 @@ fn exceeds(net_ns_id: u64, key: NetKey, len: usize) -> bool {
 }
 
 /// The smaller of the values of `conf.all` and of the device.
-fn least(net_ns_id: u64, iface: &str, key: Key) -> i32 {
+pub(super) fn least(net_ns_id: u64, iface: &str, key: Key) -> i32 {
     conf6::all(net_ns_id, key).min(conf6::device_in(net_ns_id, iface, key))
 }
 

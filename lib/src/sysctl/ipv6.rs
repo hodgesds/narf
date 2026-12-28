@@ -68,6 +68,9 @@ pub enum Key {
     DropUnsolicitedNa = 41,
     KeepAddrOnDown = 42,
     RtrSolicitMaxInterval = 43,
+    /// The device takes packets by segment routing, if all do.
+    Seg6Enabled = 44,
+    Seg6RequireHmac = 45,
     EnhancedDad = 46,
     AddrGenMode = 47,
     DisablePolicy = 48,
@@ -165,6 +168,8 @@ const TABLE: &[(Key, &str, i32, (i32, i32))] = &[
     ),
     (Key::DropUnsolicitedNa, "drop_unsolicited_na", 0, ANY),
     (Key::KeepAddrOnDown, "keep_addr_on_down", 0, ANY),
+    (Key::Seg6Enabled, "seg6_enabled", 0, ANY),
+    (Key::Seg6RequireHmac, "seg6_require_hmac", 0, ANY),
     (Key::EnhancedDad, "enhanced_dad", 1, ANY),
     (Key::AddrGenMode, "addr_gen_mode", GEN_MODE_EUI64, (0, 3)),
     (Key::DisablePolicy, "disable_policy", 0, ANY),

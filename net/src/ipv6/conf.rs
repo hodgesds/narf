@@ -275,6 +275,7 @@ pub(crate) fn remove_namespace(net_ns_id: u64) {
     super::mib::remove_namespace(net_ns_id);
     super::dst_gc::remove_namespace(net_ns_id);
     super::icmp_limit::remove_namespace(net_ns_id);
+    super::seg6::remove_namespace(net_ns_id);
 }
 
 /// `addrconf_init`: from now on writes to the files and what happens to devices come

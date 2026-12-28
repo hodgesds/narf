@@ -22,6 +22,7 @@
 //! - `exception` — per-destination path MTUs and redirects, bounded.
 //! - `forward` — packets for other hosts, and Redirects.
 //! - `exthdrs` — extension headers.
+//! - `seg6` — segment routing.
 //! - `pneigh` — the addresses that this host answers for (`proxy_ndp`).
 //! - `dst_gc` — when the latter are looked over (`net.ipv6.route.gc_*`).
 //! - `icmp_limit` — how many ICMPv6 messages a destination gets, and which echo requests
@@ -45,6 +46,7 @@ pub mod ndp;
 pub(crate) mod pneigh;
 mod ra;
 pub mod route;
+pub(crate) mod seg6;
 pub mod slaac;
 mod tempaddr;
 pub(crate) mod timer;
