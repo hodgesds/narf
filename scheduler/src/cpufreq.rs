@@ -24,6 +24,9 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::affinity::CpuId;
 
+#[cfg(feature = "kernel-test")]
+mod tests;
+
 /// Who follows the load. 0: nobody.
 static UPDATE_HOOK: AtomicUsize = AtomicUsize::new(0);
 

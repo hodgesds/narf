@@ -21,6 +21,7 @@ use super::bench::Bench;
 use super::follow;
 use super::schedutil::{raw_khz, SugovCpu};
 use super::{CpuFreqError, Driver, Flags, Frequency, PolicyOps, Relation, Running, Setup, Table};
+use crate::freq_scale;
 
 /// The hardware: the frequency that it has, and what was asked of it.
 struct Machine {
@@ -597,3 +598,49 @@ fn smoke_ondemand_and_conservative() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("power/cpufreq_policy", smoke_ondemand_and_conservative);
+
+/// A machine without a driver has no policy and no file of one, passive cooling
+/// changes nothing, and its CPUs count as at their highest frequency.
+fn smoke_cpufreq_machine_without_driver() -> TestResult {
+    if super::driver_name().is_some() {
+        return TestResult::Skip("this machine has a cpufreq driver");
+    }
+    if freq_scale::invariant() {
+        return TestResult::Fail("somebody tells the frequency of the CPUs");
+    }
+    let left = super::thermal_limit_permille();
+    super::set_thermal_limit_permille(500);
+    super::set_thermal_limit_permille(left);
+    for cpu in 0..narf_lib::smp::cpu_count() {
+        if super::policy(cpu).is_some() || super::set_inefficient(cpu, 1_000_000) {
+            return TestResult::Fail("a CPU has a policy");
+        }
+        if freq_scale::freq_scale(cpu as usize) != 1024 {
+            return TestResult::Fail("a CPU counts as slower than it is");
+        }
+        // x86 has its own drivers and files.
+        if cfg!(target_arch = "aarch64") && has_files(cpu) {
+            return TestResult::Fail("a CPU has the files of a policy");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power/cpufreq_policy", smoke_cpufreq_machine_without_driver);
+
+/// Whether `/sys/devices/system/cpu/` has a policy with the number of `cpu`, a link
+/// from `cpu` to one, or `cpufreq/boost`.
+fn has_files(cpu: u32) -> bool {
+    let root = narf_filesystem::sysfs::get_root();
+    let dir = ["devices", "system", "cpu"]
+        .into_iter()
+        .try_fold(root, |dir, name| dir.get_child(name));
+    dir.is_some_and(|dir| {
+        let device = dir.get_child(&format!("cpu{cpu}"));
+        let link = device.and_then(|device| device.get_symlink("cpufreq"));
+        let all = dir.get_child("cpufreq");
+        let any = all.is_some_and(|all| {
+            all.has_attr("boost") || all.get_child(&format!("policy{cpu}")).is_some()
+        });
+        link.is_some() || any
+    })
+}
