@@ -5005,6 +5005,21 @@ or AF_INET6 stream socket is still bound to what `bind` gave it. `getsockname`,
 link-local address. `SO_BINDTODEVICE` on a connection to another host moves it
 to that interface.
 
+An AF_INET6 stream socket also carries IPv4 (`socket/inet_connect.rs`). `connect`
+to `::ffff:a.b.c.d` opens an IPv4 connection as an AF_INET socket does
+(`tcp_v6_connect`, `ipv6_mapped`): the packets, the routes, the netfilter hooks
+and the port that it takes are IPv4's, and a bound v4-mapped address is its
+source. With `IPV6_V6ONLY`, which a bind to an IPv6 address sets, it is
+`ENETUNREACH`; from a v4-mapped address to an IPv6 one it is `EAFNOSUPPORT`, and
+to `::` it goes to 127.0.0.1. A listener on `::` without `IPV6_V6ONLY` takes IPv4
+connections too, from this host and from others, and one on a v4-mapped address
+those to that address (`tcp_v6_mapped_child`). Of the listeners on one address an
+AF_INET one takes an IPv4 connection before an AF_INET6 one, and one on the
+address before one on any (`compute_score`). The accepted socket has the family
+of its listener, whatever that of the connecting one; `accept`, `getsockname`,
+`getpeername`, `/proc/net/tcp6` and `sock_diag` give the addresses of an AF_INET6
+socket v4-mapped.
+
 Two stream sockets share a port, for AF_INET and AF_INET6 alike, when they are
 bound to distinct interfaces, when both have `SO_REUSEPORT` and one uid
 (`sk_uid`), or when both have `SO_REUSEADDR` and the other one does not listen

@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source: net/ipv6/af_inet6.c (inet6_create, __inet6_bind),
-// net/ipv4/inet_connection_sock.c (inet_rcv_saddr_equal).
+// net/ipv4/inet_connection_sock.c (inet_rcv_saddr_equal), net/ipv6/tcp_ipv6.c
+// (tcp_v6_connect, tcp_v6_mapped_child).
 // Linux kernel credits: see LICENSES.md.
 
 //! AF_INET6 sockets that serve IPv4 as well: the ports they share with AF_INET
-//! ones and `IPV6_V6ONLY`.
+//! ones, `IPV6_V6ONLY`, and the IPv4 connections they open and accept.
 
 use super::*;
 use crate::abi_proc2_tests::read_proc_file;
+use alloc::vec::Vec;
 
 const ANY6: [u8; 16] = [0; 16];
 const LOOP6: [u8; 16] = IN6ADDR_LOOPBACK;
@@ -342,4 +344,336 @@ fn smoke_abi_dual_stack_connected_udp_holds_one_address() -> TestResult {
 kernel_test_in!(
     "syscall_abi/dual-stack",
     smoke_abi_dual_stack_connected_udp_holds_one_address
+);
+
+/// A socket's name: the family, a v4-mapped address for an IPv4 one, and the
+/// port.
+type Name = (u64, [u8; 16], u16);
+
+fn name_of(sa: &[u8; 28]) -> Name {
+    let family = u64::from(u16::from_ne_bytes([sa[0], sa[1]]));
+    let mut ip = [0; 16];
+    if family == AF_INET6 {
+        ip.copy_from_slice(&sa[8..24]);
+    } else {
+        ip = mapped([sa[4], sa[5], sa[6], sa[7]]);
+    }
+    (family, ip, u16::from_be_bytes([sa[2], sa[3]]))
+}
+
+/// getsockname, or getpeername with `peer`.
+fn name(fd: u64, peer: bool) -> Result<Name, &'static str> {
+    let nr = if peer {
+        Syscall::SocketGetPeerName.raw()
+    } else {
+        Syscall::SocketGetSockName.raw()
+    };
+    let (mut sa, mut len) = ([0u8; 28], 28u32);
+    let args = a2(fd, sa.as_mut_ptr() as u64, (&mut len as *mut u32) as u64);
+    match call(nr, args) {
+        Some(0) => Ok(name_of(&sa)),
+        _ => Err("getsockname or getpeername failed"),
+    }
+}
+
+/// accept(2), with the address that it gives.
+fn accept(listener: u64) -> Result<(u64, Name), &'static str> {
+    let (mut sa, mut len) = ([0u8; 28], 28u32);
+    let args = a2(
+        listener,
+        sa.as_mut_ptr() as u64,
+        (&mut len as *mut u32) as u64,
+    );
+    match call(Syscall::SocketAccept.raw(), args) {
+        Some(fd) if fd >= 0 => Ok((fd as u64, name_of(&sa))),
+        _ => Err("accept failed"),
+    }
+}
+
+fn listening(at: At, port: u16) -> Result<u64, &'static str> {
+    let fd = bound(at, SOCK_STREAM, port)?;
+    match call(Syscall::SocketListen.raw(), a1(fd, 8)) {
+        Some(0) => Ok(fd),
+        _ => Err("listen failed"),
+    }
+}
+
+/// connect(2) to `at`, with a sockaddr of the socket's own family.
+fn connect_at(fd: u64, at: At, port: u16) -> Option<i64> {
+    match at {
+        At::Inet(ip) => connect_to(fd, &sockaddr_in(u32::from_be_bytes(ip), port)),
+        At::Inet6(ip) | At::Only6(ip) => connect_to(fd, &sockaddr_in6(ip, port, 0)),
+    }
+}
+
+/// `tcp_v6_mapped_child`, `ipv6_mapped`: IPv4 connections reach a listener on
+/// `::` and one on a v4-mapped address, from a socket of either family, and one
+/// on an IPv4 address takes those of AF_INET6 sockets. Each end has the
+/// addresses in its own family, v4-mapped in AF_INET6.
+fn smoke_abi_dual_stack_tcp_within_the_host() -> TestResult {
+    const PORT: u16 = 46_210;
+    let any4 = At::Inet([0; 4]);
+    with_setup(|| {
+        for (server, client, family, peer_family) in [
+            (At::Inet6(ANY6), At::Inet(LOOP4), AF_INET6, AF_INET),
+            (
+                At::Inet6(ANY6),
+                At::Inet6(mapped(LOOP4)),
+                AF_INET6,
+                AF_INET6,
+            ),
+            (At::Inet6(mapped(LOOP4)), At::Inet(LOOP4), AF_INET6, AF_INET),
+            (
+                At::Inet6(mapped([0; 4])),
+                At::Inet(LOOP4),
+                AF_INET6,
+                AF_INET,
+            ),
+            (any4, At::Inet6(mapped(LOOP4)), AF_INET, AF_INET6),
+            // `ip_route_connect`: 0.0.0.0 is this host.
+            (
+                At::Inet(LOOP4),
+                At::Inet6(mapped([0; 4])),
+                AF_INET,
+                AF_INET6,
+            ),
+        ] {
+            let listener = listening(server, PORT)?;
+            let fd = socket_for(client, SOCK_STREAM)?;
+            if connect_at(fd, client, PORT) != Some(0) {
+                return Err("an IPv4 connection did not reach the listener");
+            }
+            let (conn, from) = accept(listener)?;
+            let ip = mapped(LOOP4);
+            let own = name(fd, false)?;
+            if own.0 != peer_family || own.1 != ip || name(fd, true)? != (peer_family, ip, PORT) {
+                return Err("the connecting socket's names are not of its family");
+            }
+            let wanted = (family, ip, own.2);
+            if from != wanted || name(conn, true)? != wanted {
+                return Err("the accepted socket's peer is not of its family");
+            }
+            if name(conn, false)? != (family, ip, PORT) {
+                return Err("the accepted socket's own name is not of its family");
+            }
+            let mut buf = [0u8; 8];
+            for (tx, rx, text) in [(fd, conn, b"ping"), (conn, fd, b"pong")] {
+                let sent = call(
+                    Syscall::SocketSend.raw(),
+                    a3(tx, text.as_ptr() as u64, text.len() as u64, 0),
+                );
+                if sent != Some(4) || sockopt_recv_nb(rx, &mut buf) != Some(4) || buf[..4] != *text
+                {
+                    return Err("the connection does not carry data");
+                }
+            }
+            sockopt_close(&[fd, conn, listener]);
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/dual-stack",
+    smoke_abi_dual_stack_tcp_within_the_host
+);
+
+/// `tcp_v6_connect`: an IPv6-only socket, which one bound to an IPv6 address
+/// is, reaches no IPv4 address, and one bound to an IPv4 address no IPv6 one.
+/// For the latter `::` is 127.0.0.1. An IPv6-only listener on `::` takes no
+/// IPv4 connection, and an AF_INET listener none to `::1`.
+fn smoke_abi_dual_stack_tcp_keeps_families_apart() -> TestResult {
+    const PORT: u16 = 46_211;
+    with_setup(|| {
+        let to4 = At::Inet6(mapped(LOOP4));
+        let to6 = At::Inet6(LOOP6);
+        let only = listening(At::Only6(ANY6), PORT)?;
+        let v4 = socket_for(At::Inet(LOOP4), SOCK_STREAM)?;
+        if connect_at(v4, At::Inet(LOOP4), PORT) != Some(ECONNREFUSED) {
+            return Err("an IPv6-only listener took an IPv4 connection");
+        }
+        let v4_listener = listening(At::Inet([0; 4]), PORT)?;
+        for (socket, to, expected) in [
+            (socket_for(At::Only6(ANY6), SOCK_STREAM)?, to4, ENETUNREACH),
+            (
+                bound(At::Inet6(LOOP6), SOCK_STREAM, PORT + 1)?,
+                to4,
+                ENETUNREACH,
+            ),
+            (bound(to4, SOCK_STREAM, PORT + 1)?, to6, EAFNOSUPPORT),
+        ] {
+            let got = connect_at(socket, to, PORT);
+            sockopt_close(&[socket]);
+            if got != Some(expected) {
+                return Err("a socket of one family reaches an address of the other");
+            }
+        }
+        sockopt_close(&[only]);
+        let client = socket_for(to6, SOCK_STREAM)?;
+        if connect_at(client, to6, PORT) != Some(ECONNREFUSED) {
+            return Err("an AF_INET listener took an IPv6 connection");
+        }
+        let client = bound(to4, SOCK_STREAM, PORT + 1)?;
+        if connect_at(client, At::Inet6(ANY6), PORT) != Some(0)
+            || accept(v4_listener)?.1 != (AF_INET, mapped(LOOP4), PORT + 1)
+        {
+            return Err(":: is not 127.0.0.1 for a socket bound to an IPv4 address");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/dual-stack",
+    smoke_abi_dual_stack_tcp_keeps_families_apart
+);
+
+/// `compute_score`: with listeners of both families on one port
+/// (SO_REUSEPORT) the AF_INET one takes the IPv4 connections, and the one on
+/// `::` those to IPv6 addresses.
+fn smoke_abi_dual_stack_tcp_prefers_an_inet_listener() -> TestResult {
+    const PORT: u16 = 46_212;
+    with_setup(|| {
+        let mut listeners = [0u64; 2];
+        for (slot, at) in listeners
+            .iter_mut()
+            .zip([At::Inet6(ANY6), At::Inet([0; 4])])
+        {
+            *slot = socket_for(at, SOCK_STREAM)?;
+            if sockopt_set_int(*slot, SOL_SOCKET, so::SO_REUSEPORT, 1)? != 0
+                || bind_at(*slot, at, PORT) != Some(0)
+                || call(Syscall::SocketListen.raw(), a1(*slot, 8)) != Some(0)
+            {
+                return Err("SO_REUSEPORT does not share a port between families");
+            }
+        }
+        let [dual, inet] = listeners;
+        for (to, listener) in [
+            (At::Inet(LOOP4), inet),
+            (At::Inet6(mapped(LOOP4)), inet),
+            (At::Inet6(LOOP6), dual),
+        ] {
+            let client = socket_for(to, SOCK_STREAM)?;
+            if connect_at(client, to, PORT) != Some(0) {
+                return Err("connect failed");
+            }
+            let (conn, _) = accept(listener).map_err(|_| "the wrong listener was chosen")?;
+            sockopt_close(&[client, conn]);
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/dual-stack",
+    smoke_abi_dual_stack_tcp_prefers_an_inet_listener
+);
+
+const NIC: &str = "abi-dual";
+const NIC_ADDR: [u8; 4] = [198, 18, 146, 1];
+const PEER: [u8; 4] = [198, 18, 146, 2];
+const PEER_MAC: [u8; 6] = [2, 0, 0, 0, 146, 2];
+
+static TX: narf_lib::sync::IrqSafeSpinLock<Vec<Vec<u8>>> =
+    narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+
+fn capture(frame: &[u8], _meta: narf_net::TxMeta) -> Result<(), ()> {
+    TX.lock().push(frame.to_vec());
+    Ok(())
+}
+
+/// Run `test` with the device [`NIC`] at [`NIC_ADDR`]/24, which knows [`PEER`].
+fn with_nic(test: fn() -> Result<(), &'static str>) -> TestResult {
+    with_setup(|| {
+        narf_net::iface::register(NIC, [2, 0, 0, 0, 146, 1], capture);
+        narf_net::iface::set_link_state(NIC, true);
+        narf_net::iface::add_addr(NIC, NIC_ADDR, 24);
+        narf_net::arp_cache::insert(NIC, PEER, PEER_MAC);
+        TX.lock().clear();
+        let result = test();
+        narf_net::iface::unregister(NIC);
+        TX.lock().clear();
+        result
+    })
+}
+
+/// The IPv4 packets with `protocol` between [`NIC_ADDR`] and [`PEER`] that left
+/// since the last call, from their transport headers on.
+fn sent(protocol: u8) -> Vec<Vec<u8>> {
+    let frames = core::mem::take(&mut *TX.lock());
+    frames
+        .iter()
+        .filter(|f| f.len() >= 42 && f[12..14] == [8, 0] && f[23] == protocol)
+        .filter(|f| f[26..30] == NIC_ADDR && f[30..34] == PEER)
+        .map(|f| f[34..].to_vec())
+        .collect()
+}
+
+/// A TCP segment from [`PEER`] arrives.
+fn segment(ports: (u16, u16), seq: u32, ack: u32, flags: u8) {
+    let mut header = narf_net::pkt_tcp::TcpHeader {
+        src_port: ports.0,
+        dst_port: ports.1,
+        sequence: seq,
+        acknowledgement: ack,
+        header_len: 20,
+        flags,
+        window: 65535,
+        ..Default::default()
+    };
+    header.checksum = narf_net::pkt_tcp::ipv4_pseudo_checksum(PEER, NIC_ADDR, &header.encode());
+    narf_net::tcp::core::handle_segment(PEER, NIC_ADDR, &header.encode());
+}
+
+/// An AF_INET6 socket opens and accepts IPv4 connections of another host: the
+/// segments are IPv4 ones, the names v4-mapped.
+fn tcp_with_a_peer() -> Result<(), &'static str> {
+    const PORT: u16 = 46_213;
+    const SYN: u8 = 2;
+    const RST: u8 = 4;
+    const ACK: u8 = 16;
+    let listener = listening(At::Inet6(ANY6), PORT)?;
+    segment((700, PORT), 100, 0, SYN);
+    let answers = sent(6);
+    let [answer] = answers.as_slice() else {
+        return Err("a SYN to a listener on :: was not answered once");
+    };
+    if answer[13] != SYN | ACK {
+        return Err("a listener on :: refused an IPv4 SYN");
+    }
+    let iss = u32::from_be_bytes([answer[4], answer[5], answer[6], answer[7]]);
+    segment((700, PORT), 101, iss.wrapping_add(1), ACK);
+    let (conn, from) = accept(listener)?;
+    let peer = (AF_INET6, mapped(PEER), 700);
+    if from != peer || name(conn, true)? != peer {
+        return Err("an IPv4 peer is not a v4-mapped one of the accepted socket");
+    }
+    if name(conn, false)? != (AF_INET6, mapped(NIC_ADDR), PORT) {
+        return Err("the accepted socket does not have the v4-mapped address");
+    }
+    segment((700, PORT), 101, 0, RST);
+    sockopt_close(&[conn, listener]);
+    let _ = sent(6);
+
+    let own = At::Inet6(mapped(NIC_ADDR));
+    let client = bound(own, SOCK_STREAM, PORT + 1)?;
+    if connect_at(client, At::Inet6(mapped(PEER)), 80) != Some(EINPROGRESS) {
+        return Err("connect to a v4-mapped address of another host failed");
+    }
+    let syns = sent(6);
+    let [port_high, port_low] = (PORT + 1).to_be_bytes();
+    if !matches!(syns.as_slice(), [syn] if syn[13] & (SYN | ACK) == SYN
+        && syn[..4] == [port_high, port_low, 0, 80])
+    {
+        return Err("connect did not send one IPv4 SYN from the bound port");
+    }
+    if name(client, false)? != (AF_INET6, mapped(NIC_ADDR), PORT + 1) {
+        return Err("the connecting socket lost its v4-mapped address");
+    }
+    sockopt_close(&[client]);
+    Ok(())
+}
+fn smoke_abi_dual_stack_tcp_with_a_peer() -> TestResult {
+    with_nic(tcp_with_a_peer)
+}
+kernel_test_in!(
+    "syscall_abi/dual-stack",
+    smoke_abi_dual_stack_tcp_with_a_peer
 );
