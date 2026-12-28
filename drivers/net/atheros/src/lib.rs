@@ -26,8 +26,8 @@ pub use narf_drivers_net_core::*;
 #[cfg(feature = "builtin")]
 pub mod atheros;
 
-/// Wake-on-LAN (issue #792): pure program + fixture tests.
-#[cfg(feature = "builtin")]
+/// Wake-on-LAN (issue #792): the program of both builds + fixture tests.
+#[cfg_attr(feature = "module", allow(dead_code))] // The module needs a part.
 pub mod wol;
 
 #[cfg(feature = "module")]

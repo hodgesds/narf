@@ -1034,8 +1034,9 @@ A loadable driver on the shared platform (`module_platform.rs`) answers
 the callback, waits for the passes that run, stops the transmit queue, and keeps
 polling, transmits and ethtool out until the device is back. A driver that
 answers `Nic::wake_on_lan` gets the two ethtool operations and the wake flag of
-its function (`module_wake.rs`). `mlx4_en.ko`,
-`mlx5_core.ko`, `rtl8139.ko`, `tg3.ko` and `vmxnet3.ko` do it.
+its function (`module_wake.rs`). `atheros.ko`,
+`forcedeth.ko`, `mlx4_en.ko`, `mlx5_core.ko`, `rtl8139.ko`, `tg3.ko` and
+`vmxnet3.ko` do it.
 
 ### 3.4 Receive mode (`ndo_set_rx_mode`)
 
@@ -1213,9 +1214,12 @@ queue instead of failing the device. Unload stops the engines, restores
 the MAC and PHY, releases the semaphore, disables MSI and clears bus
 mastering; the receiver is not restarted (unlike `nv_close`), and DMA is
 released only when the engines are verifiably off and the management
-unit does not share the MAC. Not covered: checksum/TSO/VLAN offloads,
-statistics, WoL and power management, MSI-X, INTx, forced speed and
-ethtool paths, jumbo frames, the per-gear backoff seed tables and
+unit does not share the MAC. `nv_suspend` stops the device but leaves the
+receiver on with the station filter, saves the registers and `nv_resume`
+writes them back before it opens the device again; `nv_set_wol` arms the
+magic packet, with the words of `src/wol.rs`, which both builds compile. Not
+covered: checksum/TSO/VLAN offloads, statistics, MSI-X, INTx, forced speed
+and its ethtool paths, jumbo frames, the per-gear backoff seed tables and
 dynamic interrupt moderation. Host KABI-model coverage is
 `src/module_tests.rs`; the `modules/e2e/wired` kernel smoke loads the
 real `.ko`, checks its 40 match rows and probe rejection, and unloads it.
@@ -1368,8 +1372,11 @@ TX ring stalled for 5 s rebuild the chip with TX admissions quiesced
 (`atl1c_common_task`). Unload disables interrupts, resets the MAC,
 restores the address, powers the PHY down, releases INTx and clears bus
 mastering; DMA retention is dropped only when the MAC and its queues are
-verifiably stopped. Checksum/TSO/VLAN offloads, multicast filter lists,
-jumbo frames, MSI, ASPM, WoL and PM are built-in only or not covered.
+verifiably stopped. A sleep follows `atl1c_suspend` and `atl1c_resume`, with the words of
+`src/wol.rs`, which both builds compile: without a filter the PHY loses its
+power; with the magic packet or the link change armed it takes the partner's
+slowest mode, and the receiver stays on. Checksum/TSO/VLAN offloads, multicast
+filter lists, jumbo frames, MSI and ASPM are built-in only or not covered.
 Host KABI-model coverage is `src/module_tests.rs`; the
 `modules/e2e/wired` kernel smoke loads the real `.ko`, checks its six
 match rows and probe rejection, and unloads it.
