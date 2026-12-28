@@ -692,7 +692,7 @@ impl Driver for VirtioSkeletonDriver {
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// Virtio device IDs (VirtIO 1.2 §5).
 pub const VIRTIO_ID_NET: u32 = 1;
@@ -757,7 +757,7 @@ pub struct MmioBound {
     pub config: [u8; 16],
 }
 
-static MMIO_BOUND: IrqSafeSpinLock<Vec<MmioBound>> = IrqSafeSpinLock::new(Vec::new());
+static MMIO_BOUND: SharedRegistryLock<Vec<MmioBound>> = SharedRegistryLock::new(Vec::new());
 
 /// Every bound virtio-mmio device.
 pub fn mmio_bound() -> Vec<MmioBound> {
@@ -822,7 +822,8 @@ pub struct VirtioLeafDriver {
     pub probe: fn(&str) -> i32,
 }
 
-static LEAF_DRIVERS: IrqSafeSpinLock<Vec<VirtioLeafDriver>> = IrqSafeSpinLock::new(Vec::new());
+static LEAF_DRIVERS: SharedRegistryLock<Vec<VirtioLeafDriver>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// Register a leaf driver; probes already-bound devices of its
 /// class. Returns how many devices probed successfully.
@@ -924,7 +925,8 @@ pub fn mmio_setup_class_queues(
     Ok(queues)
 }
 
-static MODULE_LEAF_PROBES: IrqSafeSpinLock<Vec<(u32, usize)>> = IrqSafeSpinLock::new(Vec::new());
+static MODULE_LEAF_PROBES: SharedRegistryLock<Vec<(u32, usize)>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// Register a module leaf driver probe (`extern "C" fn(name_ptr,
 /// name_len) -> i32`) for a virtio device_id; probes bound
