@@ -692,7 +692,7 @@ pub async unsafe fn prepare_suspend() -> Result<(), boot::Error> {
 /// As [`prepare_suspend`]. The caller (runtime PM) proved no display is lit
 /// and holds no console writer on this GPU's VRAM.
 pub async unsafe fn runtime_suspend(baco: Baco) -> Result<(), boot::Error> {
-    if !rings_idle(RING_DRAIN_MS).await {
+    if !rings_idle(RING_DRAIN_MS, None).await {
         return Err(boot::Error::Busy);
     }
     // SAFETY: forwarded contract.
@@ -701,10 +701,14 @@ pub async unsafe fn runtime_suspend(baco: Baco) -> Result<(), boot::Error> {
 /// How long runtime suspend waits for submitted jobs (the GFX job timeout).
 const RING_DRAIN_MS: u64 = 10_000;
 /// Whether every ring's submitted jobs completed within `ms`, polling the
-/// fences each millisecond. True without a submitter.
-async fn rings_idle(ms: u64) -> bool {
+/// fences each millisecond. True without a submitter. A caller that holds the
+/// clients' `gate` passes it: a job can be behind an edit that needs it.
+async fn rings_idle(ms: u64, gate: Option<&crate::amdgpu_gem::PlacementGuard>) -> bool {
     let deadline = narf_time::Deadline::after_ms(ms);
     loop {
+        if let Some(gate) = gate {
+            crate::amdgpu_vm::make_edits(gate);
+        }
         let submitter = SUBMITTER.lock().clone();
         let Some(submitter) = submitter else {
             return true;
@@ -712,7 +716,10 @@ async fn rings_idle(ms: u64) -> bool {
         if submitter.progress().is_none() {
             return false;
         }
-        if !submitter.watch.lock().iter().any(|w| w.busy()) {
+        // Before the rings: a job leaves its queue once it is emitted.
+        let emitted = submitter.gang_queue.is_empty()
+            && submitter.queues.iter().all(|queue| queue.is_empty());
+        if emitted && !submitter.watch.lock().iter().any(|w| w.busy()) {
             return true;
         }
         if deadline.expired() {
@@ -845,7 +852,7 @@ async unsafe fn suspend_gated(baco: Option<Baco>) -> Result<(), boot::Error> {
     // The earlier runtime-idle sample preceded admission. With new CS
     // publication excluded, drain all submitted client jobs, including GTT-
     // only work that VRAM eviction would never visit. IRQs remain usable.
-    if !rings_idle(RING_DRAIN_MS).await {
+    if !rings_idle(RING_DRAIN_MS, Some(&placement)).await {
         return Err(boot::Error::Busy);
     }
     // drm_atomic_helper_suspend's disable commit (dm_cache_state): stop
@@ -2430,6 +2437,7 @@ impl crate::amdgpu_cs::Submitter for Submitter {
                                 submission: submission.clone(),
                                 health: health.clone(),
                                 deps,
+                                update: vm.last_update(),
                                 pair,
                                 tickets,
                             },
@@ -2484,6 +2492,7 @@ impl crate::amdgpu_cs::Submitter for Submitter {
                 submission: submission.clone(),
                 health: health.clone(),
                 deps,
+                update: vm.last_update(),
                 ticket,
             };
             let push = if ring < 2 {
