@@ -75,6 +75,14 @@ pub(crate) fn range_is_sealed(address_space_id: u64, start: u64, len: u64) -> bo
         .is_some_and(|sealed| !sealed.overlapping(start, end).is_empty())
 }
 
+/// Where the first sealed part of `[start, end)` begins, if there is one.
+pub(crate) fn first_sealed(address_space_id: u64, start: u64, end: u64) -> Option<u64> {
+    let g = SEALED.lock();
+    let sealed = g.as_ref()?.get(&address_space_id)?;
+    let first = sealed.overlapping(start, end).first()?;
+    Some(first.0.max(start))
+}
+
 /// Seal `[start, end)`.
 fn add_sealed(address_space_id: u64, start: u64, end: u64) -> Result<(), RangeMapFull> {
     let mut g = SEALED.lock();

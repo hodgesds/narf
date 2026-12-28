@@ -740,6 +740,119 @@ fn smoke_abi_mem2_mprotect_exact_errnos() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_mem2_mprotect_exact_errnos);
 
+/// `do_mprotect_pkey` goes from mapping to mapping: those before the first error have
+/// changed. A sealed one is `EPERM` in its turn, and `READ_IMPLIES_EXEC` gives
+/// `PROT_EXEC` to each mapping that may have it.
+fn smoke_abi_mem2_mprotect_goes_mapping_by_mapping() -> TestResult {
+    use narf_memory::{Region, RegionPerms, VirtAddr};
+
+    const PAGE: u64 = 0x1000;
+    const PROT_READ: u64 = 1;
+    const READ_IMPLIES_EXEC: u64 = 0x0040_0000;
+    with_setup(|| {
+        with_mseal_as(|base, len| {
+            let space = MSEAL_AS.lock().clone().ok_or("no address space")?;
+            let has = |page: u64, access: RegionPerms| {
+                space
+                    .mapping_at(VirtAddr::new(base + page * PAGE))
+                    .is_some_and(|mapping| mapping.perms.contains(access))
+            };
+            if call(Syscall::Mseal.raw(), a2(base + 2 * PAGE, PAGE, 0)) != Some(0) {
+                return Err("sealing a page should succeed");
+            }
+            if call(Syscall::MProtect.raw(), a2(base, len, PROT_READ)) != Some(EPERM) {
+                return Err("mprotect over a sealed page must be -EPERM");
+            }
+            if [0, 1, 2, 3].map(|page| has(page, RegionPerms::WRITE)) != [false, false, true, true]
+            {
+                return Err("mprotect did not change just what lies before the sealed page");
+            }
+            // Next to the first two pages, one that may never be executed.
+            let guarded = base - PAGE;
+            let never = Region {
+                base: VirtAddr::new(guarded),
+                len: PAGE,
+                perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::NO_MAY_EXEC,
+                phys: alloc::vec![narf_memory::PhysAddr::new(0)].into(),
+            };
+            if space.map_region(never).is_err() {
+                return Err("the page before the mapping was taken");
+            }
+            crate::handlers::__test_personality_reset();
+            let _ = call(Syscall::Personality.raw(), a0(READ_IMPLIES_EXEC));
+            let changed = call(Syscall::MProtect.raw(), a2(guarded, 3 * PAGE, PROT_READ));
+            crate::handlers::__test_personality_reset();
+            if changed != Some(0) {
+                return Err("mprotect(PROT_READ) under READ_IMPLIES_EXEC failed");
+            }
+            let guarded_exec = space
+                .mapping_at(VirtAddr::new(guarded))
+                .is_none_or(|mapping| mapping.perms.contains(RegionPerms::EXEC));
+            if guarded_exec || !has(0, RegionPerms::EXEC) || !has(1, RegionPerms::EXEC) {
+                return Err("PROT_EXEC is not implied for just the mappings that may have it");
+            }
+            Ok(())
+        })
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_mem2_mprotect_goes_mapping_by_mapping
+);
+
+/// `PROT_GROWSDOWN` changes a stack from its lowest page on; it is `EINVAL` for another
+/// mapping and `ENOMEM` for none. Nothing grows up.
+fn smoke_abi_mem2_mprotect_growsdown_takes_the_stack() -> TestResult {
+    use narf_memory::{RegionPerms, VirtAddr};
+
+    const PAGE: u64 = 0x1000;
+    const PROT_READ: u64 = 1;
+    const PROT_GROWSDOWN: u64 = 0x0100_0000;
+    const PROT_GROWSUP: u64 = 0x0200_0000;
+    with_setup(|| {
+        with_mseal_as(|base, _| {
+            let space = MSEAL_AS.lock().clone().ok_or("no address space")?;
+            let stack = SyscallArgs {
+                arg0: 0,
+                arg1: 4 * PAGE,
+                arg2: 3,      // PROT_READ | PROT_WRITE
+                arg3: 0x0122, // MAP_PRIVATE | MAP_ANONYMOUS | MAP_GROWSDOWN
+                arg4: (-1i64) as u64,
+                arg5: 0,
+            };
+            let stack = match call(Syscall::Mmap.raw(), stack) {
+                Some(at) if at > 0 => at as u64,
+                _ => return Err("mmap(MAP_GROWSDOWN) failed"),
+            };
+            let protect = |at: u64, prot: u64| call(Syscall::MProtect.raw(), a2(at, PAGE, prot));
+            let unmapped = base - 16 * PAGE;
+            if protect(base, PROT_READ | PROT_GROWSDOWN) != Some(EINVAL)
+                || protect(stack, PROT_READ | PROT_GROWSUP) != Some(EINVAL)
+                || protect(unmapped, PROT_READ | PROT_GROWSDOWN) != Some(ENOMEM)
+                || protect(unmapped, PROT_READ | PROT_GROWSUP) != Some(ENOMEM)
+            {
+                return Err("a mapping that does not grow was extended");
+            }
+            if protect(stack + 2 * PAGE, PROT_READ | PROT_GROWSDOWN) != Some(0) {
+                return Err("mprotect(PROT_GROWSDOWN) of a stack failed");
+            }
+            let writable = [0, 1, 2, 3].map(|page| {
+                space
+                    .mapping_at(VirtAddr::new(stack + page * PAGE))
+                    .is_some_and(|mapping| mapping.perms.contains(RegionPerms::WRITE))
+            });
+            if writable != [false, false, false, true] {
+                return Err("the change did not begin at the lowest page of the stack");
+            }
+            Ok(())
+        })
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_mem2_mprotect_growsdown_takes_the_stack
+);
+
 // ── madvise exact error precedence ───────────────────────────────────
 fn smoke_abi_mem2_madvise_exact_errnos() -> TestResult {
     const PAGE: u64 = 0x1000;
