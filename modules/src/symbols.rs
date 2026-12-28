@@ -63,7 +63,7 @@ pub fn alloc_module_id() -> ModuleId {
     ModuleId(MODULE_ID_ALLOC.fetch_add(1, Ordering::Relaxed))
 }
 
-// ── CURRENT_INIT_MODULE_ID ────────────────────────────────────────────
+// ── The module whose init runs ────────────────────────────────────────
 //
 // Set to the loading module's ID during `invoke_init` so that bare
 // `register_export` / `export` / `export_with_cap` calls from inside a
@@ -397,12 +397,8 @@ pub fn __reset_for_test() {
     // The frame registers the stack-protector pair once, at boot, and only it
     // knows the addresses: keep them, `register_all` below cannot restore them.
     KSYMTAB.lock().retain(is_runtime_export);
-    for owner in &CURRENT_INIT_MODULE_ID {
-        owner.store(KERNEL_MODULE_ID.0, Ordering::Release);
-    }
-    for owner in &CURRENT_EXECUTION_MODULE_ID {
-        owner.store(KERNEL_MODULE_ID.0, Ordering::Release);
-    }
+    set_init_context(KERNEL_MODULE_ID);
+    let _ = swap_execution_context(KERNEL_MODULE_ID);
     // Reset to the BOOT state, not to an empty table. Since `kabi` began
     // registering a real ABI surface at `Stage::Subsys`, clearing outright
     // would leave every subsequent module load in this boot unable to resolve
