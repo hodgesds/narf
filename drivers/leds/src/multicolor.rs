@@ -41,7 +41,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::class::LedDevice;
 use crate::triggers::Trigger;
@@ -311,7 +311,7 @@ impl LedDevice for McClassDev {
 /// Published multicolor LEDs, by name. The LED class holds the same
 /// objects as `Arc<dyn LedDevice>`; this table keeps the concrete type
 /// so sysfs can add `multi_index` / `multi_intensity`.
-static MC_LEDS: IrqSafeSpinLock<Vec<Arc<McClassDev>>> = IrqSafeSpinLock::new(Vec::new());
+static MC_LEDS: SharedRegistryLock<Vec<Arc<McClassDev>>> = SharedRegistryLock::new(Vec::new());
 
 /// Why a multicolor registration was refused.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -342,11 +342,12 @@ pub fn validate_channels(channels: &[LedColor]) -> Result<(), McError> {
 /// beside the usual attributes. A same-name registration replaces the
 /// earlier device, as for single-color LEDs.
 pub fn register_multicolor_led(hw: Arc<dyn MulticolorLed>) -> Result<Arc<McClassDev>, McError> {
+    narf_memory::debug_assert_shared(&*hw);
     validate_channels(hw.channels())?;
     if hw.max_brightness() == 0 {
         return Err(McError::BadMaxBrightness);
     }
-    let dev = Arc::new(McClassDev::new(hw));
+    let dev = with_shared_alloc(|| Arc::new(McClassDev::new(hw)));
     {
         let mut g = MC_LEDS.lock();
         g.retain(|d| d.name() != dev.name());
@@ -410,7 +411,7 @@ pub trait RgbLed: Send + Sync {
     fn color(&self) -> (u8, u8, u8);
 }
 
-static RGB_LEDS: IrqSafeSpinLock<Vec<Arc<dyn RgbLed>>> = IrqSafeSpinLock::new(Vec::new());
+static RGB_LEDS: SharedRegistryLock<Vec<Arc<dyn RgbLed>>> = SharedRegistryLock::new(Vec::new());
 
 const RGB_CHANNELS: [LedColor; 3] = [LedColor::Red, LedColor::Green, LedColor::Blue];
 
@@ -448,6 +449,7 @@ impl MulticolorLed for RgbAdapter {
 /// `name()`, and publishes it in the LED class as a `red green blue`
 /// multicolor LED.
 pub fn register_rgb_led(dev: Arc<dyn RgbLed>) {
+    narf_memory::debug_assert_shared(&*dev);
     {
         let mut g = RGB_LEDS.lock();
         if let Some(slot) = g.iter_mut().find(|d| d.name() == dev.name()) {
@@ -456,9 +458,11 @@ pub fn register_rgb_led(dev: Arc<dyn RgbLed>) {
             g.push(dev.clone());
         }
     }
-    let adapter = Arc::new(RgbAdapter {
-        name: String::from(dev.name()),
-        inner: dev,
+    let adapter = with_shared_alloc(|| {
+        Arc::new(RgbAdapter {
+            name: String::from(dev.name()),
+            inner: dev,
+        })
     });
     // Three single-color channels and max 255 always validate.
     let _ = register_multicolor_led(adapter);

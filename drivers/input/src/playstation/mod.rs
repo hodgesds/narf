@@ -114,6 +114,8 @@ pub(crate) fn handles(info: &HidInfo) -> bool {
 /// `ps_probe`; `None` for a device that is not one of these.
 pub(crate) fn probe(hid: &Arc<HidDevice>) -> Option<Arc<dyn HidDriver>> {
     let model = Model::of(hid.info())?;
+    // Its LEDs are class devices, which every domain calls and drops.
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     let pad = Arc::new_cyclic(|this| Pad {
         this: this.clone(),
         hid: hid.clone(),

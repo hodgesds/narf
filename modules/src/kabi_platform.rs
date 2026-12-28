@@ -1115,7 +1115,7 @@ pub fn register_module_led(
     cookie: u64,
     default_trigger: Option<&str>,
 ) -> i32 {
-    let shim = Arc::new(ModuleLedShim {
+    let shim = narf_lib::sync::shared_arc(ModuleLedShim {
         name: narf_lib::tcb_arena::TcbString::copy_from_str(name),
         max_brightness,
         owner,
@@ -1195,7 +1195,7 @@ pub fn register_module_multicolor_led(
     if led_owned_by_other(owner, name) {
         return -16; // -EBUSY: another module owns this LED name.
     }
-    let hw = Arc::new(ModuleMcShim {
+    let hw = narf_lib::sync::shared_arc(ModuleMcShim {
         name: narf_lib::tcb_arena::TcbString::copy_from_str(name),
         channels,
         max_brightness,
@@ -1407,15 +1407,16 @@ pub fn register_module_trigger(owner: u64, name: &str, compute: usize, cookie: u
         // SAFETY: validated non-null by the caller; the module
         // promises it stays mapped while registered.
         unsafe { core::mem::transmute(compute) };
-    let closure: Arc<dyn Fn(u32, u32) -> u32 + Send + Sync> = Arc::new(move |max, ticks| {
-        let _guard = LedCallbackGuard::enter();
-        let mut out = 0u32;
-        let _ = call_module(owner, || {
-            out = compute_fn(cookie, max, ticks);
-            0
+    let closure: Arc<dyn Fn(u32, u32) -> u32 + Send + Sync> =
+        narf_lib::sync::shared_arc(move |max, ticks| {
+            let _guard = LedCallbackGuard::enter();
+            let mut out = 0u32;
+            let _ = call_module(owner, || {
+                out = compute_fn(cookie, max, ticks);
+                0
+            });
+            out
         });
-        out
-    });
     match narf_drivers_leds::triggers::register_module_trigger(name, closure) {
         Ok(_handle) => {
             let mut g = TRIGGER_OWNERS.lock();
@@ -1449,37 +1450,40 @@ pub fn register_module_trigger_attrs(
         // SAFETY: validated non-null by the caller; the module
         // promises it stays mapped while registered.
         unsafe { core::mem::transmute(compute) };
-    let closure: narf_drivers_leds::triggers::ModuleCompute = Arc::new(move |led, max, ticks| {
-        let elapsed_ms = ticks.wrapping_mul(narf_drivers_leds::triggers::TICK_MS);
-        let _guard = LedCallbackGuard::enter();
-        let mut out = 0u32;
-        let _ = call_module(owner, || {
-            out = compute_fn(cookie, led, max, elapsed_ms);
-            0
+    let closure: narf_drivers_leds::triggers::ModuleCompute =
+        narf_lib::sync::shared_arc(move |led, max, ticks| {
+            let elapsed_ms = ticks.wrapping_mul(narf_drivers_leds::triggers::TICK_MS);
+            let _guard = LedCallbackGuard::enter();
+            let mut out = 0u32;
+            let _ = call_module(owner, || {
+                out = compute_fn(cookie, led, max, elapsed_ms);
+                0
+            });
+            out
         });
-        out
-    });
     let validator: Option<narf_drivers_leds::triggers::ModuleValidate> = if validate == 0 {
         None
     } else {
         let validate_fn: extern "C" fn(u64, *const u8, usize, *const u8, usize) -> i32 =
             // SAFETY: non-null (checked); same promise as `compute`.
             unsafe { core::mem::transmute(validate) };
-        Some(Arc::new(move |attr: &str, value: &str| {
-            let _guard = LedCallbackGuard::enter();
-            let mut rc = -22;
-            let _ = call_module(owner, || {
-                rc = validate_fn(
-                    cookie,
-                    attr.as_ptr(),
-                    attr.len(),
-                    value.as_ptr(),
-                    value.len(),
-                );
-                0
-            });
-            rc == 0
-        }))
+        Some(narf_lib::sync::shared_arc(
+            move |attr: &str, value: &str| {
+                let _guard = LedCallbackGuard::enter();
+                let mut rc = -22;
+                let _ = call_module(owner, || {
+                    rc = validate_fn(
+                        cookie,
+                        attr.as_ptr(),
+                        attr.len(),
+                        value.as_ptr(),
+                        value.len(),
+                    );
+                    0
+                });
+                rc == 0
+            },
+        ))
     };
     match narf_drivers_leds::triggers::register_module_trigger_with_attrs(
         name,

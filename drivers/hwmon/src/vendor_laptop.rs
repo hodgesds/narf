@@ -17,7 +17,6 @@
 
 extern crate alloc;
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 #[cfg(target_arch = "x86_64")]
@@ -152,11 +151,11 @@ pub fn register_vendor_laptop_hwmon() {
         description: "ThinkPad fan level (pwm1)",
         bus_loc: "acpi",
     });
-    registry::register_device(Arc::new(ThinkpadHwmon));
+    registry::register_device(narf_lib::sync::shared_arc(ThinkpadHwmon));
     registry::register(registry::RegisteredSensor {
         name: "hp_wmi",
         description: "HP WMI HDD temperature",
         bus_loc: "wmi",
     });
-    registry::register_device(Arc::new(HpWmiHwmon));
+    registry::register_device(narf_lib::sync::shared_arc(HpWmiHwmon));
 }

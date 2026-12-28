@@ -183,10 +183,12 @@ impl Lights {
     /// `ps_led_register` and `ps_lightbar_register`, for the LEDs of a pad
     /// whose input device is `input`.
     pub(super) fn new(pad: &Pad, input: &str) -> Self {
+        // The class devices and their names are read in every domain.
+        let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
         let mut names = Vec::new();
         let mut add = |name: String, role| {
             names.push(name.clone());
-            register_led(Arc::new(Led {
+            register_led(narf_lib::sync::shared_arc(Led {
                 pad: pad.this.clone(),
                 name,
                 role,
@@ -210,7 +212,7 @@ impl Lights {
             pad: pad.this.clone(),
             name: name.clone(),
         };
-        if let Ok(class) = register_multicolor_led(Arc::new(lightbar)) {
+        if let Ok(class) = register_multicolor_led(narf_lib::sync::shared_arc(lightbar)) {
             names.push(name);
             // As Linux has it from the start, whatever the colour then is:
             // no intensities, at full brightness.

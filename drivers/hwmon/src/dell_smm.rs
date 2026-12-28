@@ -351,7 +351,6 @@ fn is_dell_platform() -> bool {
 /// containing "Dell" parsed from SMBIOS.
 #[cfg(target_arch = "x86_64")]
 pub fn register_smm_driver() {
-    use alloc::sync::Arc;
     use core::fmt::Write as _;
 
     if !is_dell_platform() {
@@ -371,5 +370,5 @@ pub fn register_smm_driver() {
         description: "Dell SMM fan/temperature",
         bus_loc: "smm",
     });
-    registry::register_device(Arc::new(DellSmm::new()));
+    registry::register_device(narf_lib::sync::shared_arc(DellSmm::new()));
 }

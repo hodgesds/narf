@@ -18,7 +18,8 @@ extern crate alloc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::shared_alloc::SharedAllocScope;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::triggers::Trigger;
 
@@ -70,7 +71,7 @@ pub trait LedDevice: Send + Sync + core::fmt::Debug {
 
 // ── Global registry ────────────────────────────────────────────────
 
-static LEDS: IrqSafeSpinLock<Vec<Arc<dyn LedDevice>>> = IrqSafeSpinLock::new(Vec::new());
+static LEDS: SharedRegistryLock<Vec<Arc<dyn LedDevice>>> = SharedRegistryLock::new(Vec::new());
 
 /// Count of currently registered LED devices. Useful for diagnostics
 /// that must not contend with the LEDS lock.
@@ -87,7 +88,13 @@ pub static REGISTERED_COUNT: AtomicU32 = AtomicU32::new(0);
 /// from a probe — after all Stage::Device initcalls have run — is
 /// published immediately, and a same-name replacement rebuilds
 /// its directory against the new device object.
+///
+/// sysfs, the trigger engine and other drivers call through it, each in its
+/// own domain: `dev` is shared memory (`narf_lib::sync::shared_arc`), its
+/// strings included.
 pub fn register_led(dev: Arc<dyn LedDevice>) {
+    narf_memory::debug_assert_shared(&*dev);
+    let _shared = SharedAllocScope::enter();
     let name: String = String::from(dev.name());
     let replaced = {
         let mut g = LEDS.lock();

@@ -852,7 +852,7 @@ impl LedDevice for ElanMuteLedClass {
 /// device (LED registry idempotency convention). Returns the
 /// registered device.
 pub fn register_mute_led(node: Arc<DeviceNode>) -> Arc<ElanMuteLedClass> {
-    let dev = Arc::new(ElanMuteLedClass::new(node));
+    let dev = narf_lib::sync::shared_arc(ElanMuteLedClass::new(node));
     register_led(dev.clone());
     dev
 }
@@ -867,7 +867,7 @@ pub fn register_mute_led_with_drive(
     node: Arc<DeviceNode>,
     drive: Arc<dyn Fn(bool) + Send + Sync>,
 ) -> Arc<ElanMuteLedClass> {
-    let dev = Arc::new(ElanMuteLedClass::new(node).with_hardware_drive(drive));
+    let dev = narf_lib::sync::shared_arc(ElanMuteLedClass::new(node).with_hardware_drive(drive));
     register_led(dev.clone());
     dev
 }

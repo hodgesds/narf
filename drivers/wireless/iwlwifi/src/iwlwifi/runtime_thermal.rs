@@ -376,7 +376,8 @@ impl Hardware {
             let Some(index) = narf_wireless::registry::wiphy_index(wiphy) else {
                 return;
             };
-            let device = alloc::sync::Arc::new(led::Led::new(index));
+            let device =
+                narf_lib::sync::with_shared_alloc(|| alloc::sync::Arc::new(led::Led::new(index)));
             narf_drivers_leds::class::register_led(device.clone());
             owner.led = Some(device);
         }
@@ -506,7 +507,7 @@ impl Thermal {
         let cap = narf_power::bootstrap_thermal_authority();
         if ctdp && self.cooling.is_none() {
             let cooling: alloc::sync::Arc<dyn narf_power::thermal::CoolingDevice> =
-                alloc::sync::Arc::new(Cooling(shared));
+                narf_lib::sync::shared_arc(Cooling(shared));
             if narf_power::thermal::register_cooling_device(&cap, cooling.clone()).is_ok() {
                 self.cooling = Some(cooling);
             }

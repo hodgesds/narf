@@ -148,7 +148,7 @@ impl KbdBacklightDevice {
     /// Create a new keyboard backlight LED device.
     pub fn new(vendor: KbdBlVendor, wmi_guid: Option<WmiGuid>) -> Arc<Self> {
         let max = vendor.max_level();
-        Arc::new(Self {
+        narf_lib::sync::shared_arc(Self {
             name: vendor.led_name().to_string(),
             vendor,
             cached: AtomicU32::new(0),
@@ -161,7 +161,7 @@ impl KbdBacklightDevice {
     /// Create a new ACPI-backed keyboard backlight LED device (Lenovo ThinkPad).
     pub fn new_acpi(vendor: KbdBlVendor, hkey_path: String) -> Arc<Self> {
         let max = vendor.max_level();
-        Arc::new(Self {
+        narf_lib::sync::shared_arc(Self {
             name: vendor.led_name().to_string(),
             vendor,
             cached: AtomicU32::new(0),
