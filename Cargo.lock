@@ -4500,6 +4500,7 @@ dependencies = [
  "narf-console",
  "narf-crypto",
  "narf-ctap2",
+ "narf-drivers-serial",
  "narf-drivers-tpm",
  "narf-efi",
  "narf-event-bus",

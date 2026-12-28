@@ -85,6 +85,8 @@ pub mod runtime_pm;
 pub mod runtime_pm_pci;
 pub mod runtime_pm_sysfs;
 pub mod s2idle;
+#[cfg(target_arch = "x86_64")]
+pub mod serial_pm;
 pub mod service;
 mod sleep_clock;
 pub mod sleep_request;
@@ -270,6 +272,11 @@ pub fn register_initcalls() {
     // `/sys/class/devfreq` and `devfreq/devfreq_summary`.
     narf_init::register(Stage::Subsys, "devfreq", || {
         devfreq::init();
+        InitResult::Ok
+    });
+    #[cfg(target_arch = "x86_64")]
+    narf_init::register(Stage::Subsys, "pci-serial-pm", || {
+        serial_pm::start();
         InitResult::Ok
     });
     // `pci_pm_init` and `pci_acpi_setup` of the functions no driver did it

@@ -397,6 +397,13 @@ tells the tty layer to make no `/dev/ttyS<N>` for a port with a device.
 plain H4, and the Broadcom ACPI IDs of `hci_bcm` at the baud rate of their
 `UartSerialBus` after their shutdown and device-wakeup GPIOs are driven.
 
+A PCI serial port (`pci_serial`) is in D3 in a system sleep. Its suspend turns
+the modem lines and the interrupts off, gives the transmitter 30 ms to empty and
+clears the FIFOs; its resume programs the speed, the format, the FIFO, the modem
+lines and the interrupts that the tty had set (`uart_suspend_port`,
+`uart_resume_port`). The callbacks are in `narf_power::serial_pm`, because
+`narf-power` depends on this crate; `pci_serial::set_port_pm` hands it the ports.
+
 LINUX-GAP: no `/sys/bus/serial`, no Apple `baud` property, no DMI table of
 tablets whose UART devices are bogus
 (`acpi_quirk_skip_serdev_enumeration`), no devices behind PCI UARTs or
