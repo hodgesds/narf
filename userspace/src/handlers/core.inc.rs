@@ -18725,6 +18725,11 @@ pub fn wait_init() {
             narf_console::flush_vt_text_wakeups();
             // Echo is written under the line discipline's lock, and drawn here.
             narf_console::draw_pending_vt();
+            // Deferred vfree/stack/module-text unmaps and any
+            // allocator console report that could not print without
+            // waiting: drained here, with no lock held, instead of
+            // under whatever lock the freeing context held.
+            narf_memory::deferred_free::drain();
         });
     }
     // The orderly power-off (power button with no logind, thermal trip)

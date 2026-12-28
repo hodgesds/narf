@@ -693,25 +693,100 @@ pub(crate) fn report_allocation_failure(size: usize, align: usize) {
     console_write(&buf.bytes[..buf.len]);
 }
 
-#[cfg(target_os = "none")]
+/// A formatted allocator report that could not be printed without
+/// waiting for the console. One slot: reports are already
+/// rate-limited to a handful since boot, and a second report
+/// arriving while one is pending is counted and dropped rather
+/// than queued without bound.
+#[derive(Copy, Clone, Debug)]
+struct PendingConsoleReport {
+    bytes: [u8; REPORT_BYTES],
+    len: usize,
+}
+
+static PENDING_CONSOLE_REPORT: narf_lib::sync::IrqSafeSpinLock<Option<PendingConsoleReport>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
+static CONSOLE_REPORTS_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Reports dropped because the console stayed busy and the pending
+/// slot was taken. Diagnostic only.
+pub fn console_reports_dropped() -> u64 {
+    CONSOLE_REPORTS_DROPPED.load(Ordering::Relaxed)
+}
+
+/// Print an allocator report without ever waiting for the console.
+///
+/// These reports run from `GlobalAlloc` failure and from refused
+/// frees — contexts that may hold any kernel lock, including one a
+/// console holder is waiting on, or the console lock itself when
+/// the allocation happened inside console output. The blocking
+/// `narf_printk` there is an ABBA/self deadlock. So: try the
+/// console once (`narf_printk_try` takes the log-store and console
+/// locks with try-lock only); if either is held, stash the
+/// formatted text for [`flush_pending_console_report`], which the
+/// deferred-free drain runs from the executor pump. Trying inline
+/// first keeps the common case — and the imminent alloc-failure
+/// panic — printing immediately.
 fn console_write(bytes: &[u8]) {
-    extern "C" {
-        /// The kernel's console write export (`modules/src/kabi.rs`), linked
-        /// into every kernel image.
-        fn narf_printk(ptr: *const u8, len: usize) -> i32;
-    }
-    if bytes.is_empty() {
+    if bytes.is_empty() || console_try_write(bytes) {
         return;
     }
+    let mut pending = PendingConsoleReport {
+        bytes: [0; REPORT_BYTES],
+        len: bytes.len().min(REPORT_BYTES),
+    };
+    pending.bytes[..pending.len].copy_from_slice(&bytes[..pending.len]);
+    match PENDING_CONSOLE_REPORT.try_lock() {
+        Some(mut slot) if slot.is_none() => *slot = Some(pending),
+        _ => {
+            CONSOLE_REPORTS_DROPPED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Retry a deferred allocator report. Called by the deferred-free
+/// drain (executor pump, no lock held); still try-lock only, so a
+/// busy console simply leaves the report pending for the next
+/// drain instead of waiting behind whoever holds it.
+pub fn flush_pending_console_report() {
+    let pending = match PENDING_CONSOLE_REPORT.try_lock() {
+        Some(mut slot) => slot.take(),
+        None => return,
+    };
+    let Some(pending) = pending else { return };
+    if !console_try_write(&pending.bytes[..pending.len]) {
+        if let Some(mut slot) = PENDING_CONSOLE_REPORT.try_lock() {
+            if slot.is_none() {
+                *slot = Some(pending);
+                return;
+            }
+        }
+        CONSOLE_REPORTS_DROPPED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(target_os = "none")]
+fn console_try_write(bytes: &[u8]) -> bool {
+    extern "C" {
+        /// The kernel's non-blocking console write
+        /// (`modules/src/kabi.rs`), linked into every kernel image.
+        /// Deliberately not a KSYMTAB export: it exists for this
+        /// allocator report path, not as module ABI.
+        fn narf_printk_try(ptr: *const u8, len: usize) -> i32;
+    }
     // SAFETY: `bytes` is a live slice for the duration of the call, and
-    // `narf_printk` only reads `len` bytes from `ptr`. The text is UTF-8
-    // except possibly a final code point cut by the buffer bound, which
-    // `narf_printk` rejects as a whole rather than misreading.
-    let _ = unsafe { narf_printk(bytes.as_ptr(), bytes.len()) };
+    // `narf_printk_try` only reads `len` bytes from `ptr`. The text is
+    // UTF-8 except possibly a final code point cut by the buffer
+    // bound, which it rejects as a whole rather than misreading; a
+    // rejection is reported as printed so a malformed report is not
+    // retried forever.
+    unsafe { narf_printk_try(bytes.as_ptr(), bytes.len()) != -11 }
 }
 
 #[cfg(not(target_os = "none"))]
-fn console_write(_bytes: &[u8]) {}
+fn console_try_write(_bytes: &[u8]) -> bool {
+    true
+}
 
 #[cold]
 fn note_double_free() {

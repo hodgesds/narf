@@ -305,6 +305,40 @@ unsafe fn usb_submitted(result: Result<u64, i32>, out_urb: *mut u64) -> i32 {
     }
 }
 
+/// Non-blocking console write for the allocator's failure report
+/// (`memory/src/frame.rs`), which runs with arbitrary locks held
+/// and must never wait for the console: returns `-EAGAIN` when the
+/// log-store or console lock is held, and the caller defers the
+/// text to the executor pump. Deliberately outside `kernel_abi!`:
+/// not a KSYMTAB export, no CRC, no module ABI promise — modules
+/// get the blocking `narf_printk` below, whose callers choose
+/// their context. The symbol exists in the image only so the
+/// memory crate can link against it without depending on the
+/// console crate (which depends on memory).
+///
+/// # Safety
+/// As `narf_printk`: `ptr` must name `len` readable bytes valid for
+/// the call; null/zero/invalid UTF-8 is rejected, not dereferenced.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn narf_printk_try(ptr: *const u8, len: usize) -> i32 {
+    if ptr.is_null() || len == 0 {
+        return -22;
+    }
+    // SAFETY: the caller promises `ptr` names `len` readable bytes,
+    // as documented above.
+    let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+    match core::str::from_utf8(bytes) {
+        Ok(s) => {
+            if narf_console::try_write_str(s) {
+                0
+            } else {
+                -11 // -EAGAIN: console busy, caller defers
+            }
+        }
+        Err(_) => -22,
+    }
+}
+
 kernel_abi! {
     /// Write `len` bytes of UTF-8 at `ptr` to the kernel console.
     ///

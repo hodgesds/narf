@@ -485,7 +485,17 @@ impl KernelStack {
         let root = crate::bpf_text::kernel_root_for_mapping().ok_or(KstackError::NoRoot)?;
         AREA_FROZEN.store(true, Ordering::Release);
         let pages = len.div_ceil(4096);
-        let slot = MAP.lock().take().ok_or(KstackError::NoSlot)?;
+        // Dropped stacks sequester their slot until the deferred
+        // drain unmaps them; under churn, drain before slots run
+        // out, and once more on exhaustion before refusing.
+        crate::deferred_free::drain_if_pending_at_least(crate::deferred_free::DRAIN_THRESHOLD);
+        let slot = match MAP.lock().take() {
+            Some(slot) => slot,
+            None => {
+                crate::deferred_free::drain();
+                MAP.lock().take().ok_or(KstackError::NoSlot)?
+            }
+        };
         let base = area_base() + slot as u64 * KSTACK_SLOT_BYTES;
         for i in 0..pages {
             let frame = match crate::frame::alloc_frame() {
@@ -576,18 +586,41 @@ impl Drop for KernelStack {
         if self.len == 0 {
             return;
         }
+        // Defer the unmap (`crate::deferred_free`): drops run from
+        // RCU reclaim, the stack-depot shrinker and task teardown,
+        // under scheduler/reclaim locks a shootdown peer may be
+        // spinning on. The slot, extent and mapped-byte accounting
+        // stay published until the drain, so the slot is never
+        // reused while its pages are still mapped.
         let base = self.base();
-        let slot = ((base - area_base()) / KSTACK_SLOT_BYTES) as usize;
-        PAGES[slot].store(0, Ordering::Release);
-        DOMAIN[slot].store(0xFF, Ordering::Release);
-        MAPPED_BYTES.fetch_sub(self.len.div_ceil(4096) * 4096, Ordering::Relaxed);
-        if let Some(root) = crate::bpf_text::kernel_root_for_mapping() {
-            // SAFETY: `alloc` mapped exactly these pages; the owner is being
-            // dropped, so nothing runs on or references the stack any more.
-            unsafe { unmap_pages(root, base, self.len.div_ceil(4096)) };
-        }
-        MAP.lock().put(slot);
+        let len = core::mem::replace(&mut self.len, 0);
+        crate::deferred_free::defer_or_free(crate::deferred_free::DeferredFree::Kstack {
+            base,
+            len,
+        });
     }
+}
+
+/// The deferred half of a `KernelStack` drop: unmap the pages
+/// (broadcast invalidation), free the frames, retire the extent
+/// and return the slot.
+///
+/// # Safety
+/// `base`/`len` must be a live stack allocation whose handle was
+/// retired, with nothing running on or referencing it, and the
+/// caller must be in a context that may wait for the invalidation
+/// (the deferred-free drain).
+pub(crate) unsafe fn free_now(base: u64, len: usize) {
+    let slot = ((base - area_base()) / KSTACK_SLOT_BYTES) as usize;
+    PAGES[slot].store(0, Ordering::Release);
+    DOMAIN[slot].store(0xFF, Ordering::Release);
+    MAPPED_BYTES.fetch_sub(len.div_ceil(4096) * 4096, Ordering::Relaxed);
+    if let Some(root) = crate::bpf_text::kernel_root_for_mapping() {
+        // SAFETY: forwarded from the caller's contract; `alloc`
+        // mapped exactly these pages and the handle is retired.
+        unsafe { unmap_pages(root, base, len.div_ceil(4096)) };
+    }
+    MAP.lock().put(slot);
 }
 
 /// Unmap and free `count` pages from `base`, then any page table the range
@@ -666,6 +699,8 @@ fn smoke_kstack_guards_and_lookup() -> TestResult {
         return TestResult::Fail("overflow bit does not separate stack from guard");
     }
     drop(s);
+    // The unmap is deferred; drain is the synchronous point.
+    crate::deferred_free::drain();
     if mapped(base) || guard_hit(base - 8).is_some() {
         return TestResult::Fail("freed stack still mapped / attributed");
     }
@@ -691,6 +726,7 @@ fn smoke_kstack_churn_reclaims() -> TestResult {
         }
         drop(v);
     }
+    crate::deferred_free::drain();
     if live_stacks() != live {
         return TestResult::Fail("slots leaked");
     }
@@ -760,6 +796,7 @@ fn smoke_kstack_domain_keyed() -> TestResult {
         }
         let base = s.base();
         drop(s);
+        crate::deferred_free::drain();
         if stack_domain(base + 64).is_some() || mapped(base) {
             return TestResult::Fail("freed domain stack still registered / mapped");
         }

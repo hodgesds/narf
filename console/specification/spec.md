@@ -55,6 +55,9 @@ pub fn remap_to_virtual(virt: VirtAddr);
 
 pub fn write_str(s: &str);
 pub fn write_str_level(level: u32, s: &str);
+/// Non-blocking write_str: false (nothing written) when the log-store
+/// or console lock is held; for arbitrary-lock callers that defer.
+pub fn try_write_str(s: &str) -> bool;
 /// Physical console only (UART + FB hook); never enters the log store.
 pub fn write_str_console_only(s: &str);
 pub fn write_str_console_only_level(level: u32, s: &str);

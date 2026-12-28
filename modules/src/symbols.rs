@@ -68,15 +68,32 @@ pub fn alloc_module_id() -> ModuleId {
 // Set to the loading module's ID during `invoke_init` so that bare
 // `register_export` / `export` / `export_with_cap` calls from inside a
 // module's init function are automatically attributed to the right owner.
-// After init returns the sentinel KERNEL_MODULE_ID is restored so any
-// stray post-init calls from kernel code still land under the kernel owner.
+// After init returns the previous value is restored (the sentinel
+// KERNEL_MODULE_ID for an outermost init), so any stray post-init
+// calls from kernel code still land under the kernel owner and a
+// nested init hands attribution back to its enclosing init.
 //
 // This is NARF's equivalent of Linux's use of `current->mm` /
-// `module->init_layout` to know which module is mid-init.  We use a
-// simple atomic rather than per-CPU or TLS because NARF's LKM init path
-// is single-threaded at Wave-27 scope.
+// `module->init_layout` to know which module is mid-init. It is
+// per-CPU, like the execution context below: the old single global
+// atomic meant two loads racing on different CPUs attributed each
+// other's exports to whichever init wrote last, and the first to
+// finish reset the context under the other. Loads are additionally
+// serialised by the lifecycle claim in `loader`, but attribution
+// must not depend on every caller remembering to claim — direct
+// `invoke_init` callers (tests, boot autoload) get correct
+// attribution from the per-CPU slot alone. Caveat, shared with the
+// execution context: an init that sleeps and resumes on another CPU
+// leaves its slot set on the first; the claim bounds that to one
+// init at a time, and the restore on return clears the slot of
+// whichever CPU it resumes on.
 
-static CURRENT_INIT_MODULE_ID: AtomicU64 = AtomicU64::new(KERNEL_MODULE_ID.0);
+static CURRENT_INIT_MODULE_ID: [AtomicU64; narf_lib::percpu::MAX_CPUS] =
+    [const { AtomicU64::new(KERNEL_MODULE_ID.0) }; narf_lib::percpu::MAX_CPUS];
+
+fn init_context_slot() -> &'static AtomicU64 {
+    &CURRENT_INIT_MODULE_ID[narf_lib::percpu::current_cpu().min(narf_lib::percpu::MAX_CPUS - 1)]
+}
 
 /// Module whose non-lifecycle callback is executing through a kernel call
 /// gate. Datapath exports use this owner id to keep opaque device handles from
@@ -89,16 +106,22 @@ fn execution_context_slot() -> &'static AtomicU64 {
         [narf_lib::percpu::current_cpu().min(narf_lib::percpu::MAX_CPUS - 1)]
 }
 
-/// Set the module-init attribution context. Called by `loader::invoke_init`
-/// immediately before the module's init function runs.
+/// Set this CPU's module-init attribution context.
 pub fn set_init_context(id: ModuleId) {
-    CURRENT_INIT_MODULE_ID.store(id.0, Ordering::Release);
+    init_context_slot().store(id.0, Ordering::Release);
 }
 
-/// Retrieve the ID of the module whose init is currently running,
-/// or `KERNEL_MODULE_ID` if no init is in progress.
+/// Replace this CPU's init attribution and return the previous
+/// value, so `loader::invoke_init` restores an enclosing init's
+/// context exactly instead of resetting to the kernel sentinel.
+pub fn swap_init_context(id: ModuleId) -> ModuleId {
+    ModuleId(init_context_slot().swap(id.0, Ordering::AcqRel))
+}
+
+/// Retrieve the ID of the module whose init is running on this
+/// CPU, or `KERNEL_MODULE_ID` if no init is in progress here.
 pub fn current_init_id() -> ModuleId {
-    ModuleId(CURRENT_INIT_MODULE_ID.load(Ordering::Acquire))
+    ModuleId(init_context_slot().load(Ordering::Acquire))
 }
 
 /// Replace the current callback owner and return the previous value so nested
@@ -386,7 +409,9 @@ pub fn __reset_for_test() {
     // The frame registers the stack-protector pair once, at boot, and only it
     // knows the addresses: keep them, `register_all` below cannot restore them.
     KSYMTAB.lock().retain(is_runtime_export);
-    CURRENT_INIT_MODULE_ID.store(KERNEL_MODULE_ID.0, Ordering::Release);
+    for owner in &CURRENT_INIT_MODULE_ID {
+        owner.store(KERNEL_MODULE_ID.0, Ordering::Release);
+    }
     for owner in &CURRENT_EXECUTION_MODULE_ID {
         owner.store(KERNEL_MODULE_ID.0, Ordering::Release);
     }
