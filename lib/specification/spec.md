@@ -801,6 +801,30 @@ has to be done after an emission is raised as a `deferred_wake::Work`.
 `SpinLock`, `IrqSafeSpinLock`, the ticket locks and `Mutex` report the waits of
 their slow paths as `lock:contention_begin` and `lock:contention_end`.
 
+### 3.20 Event subscribers (`notifier`)
+
+```rust
+pub struct NotifierId(u64);
+pub struct NotifierChain<E: 'static>(…);
+impl<E: 'static> NotifierChain<E> {
+    pub const fn new() -> Self;
+    pub fn register<F>(&self, call: F) -> NotifierId
+        where F: Fn(&E) + Send + Sync + 'static;
+    pub fn unregister(&self, id: NotifierId) -> bool;
+    pub fn call(&self, event: &E);
+    pub fn clear(&self);
+    pub fn len(&self) -> usize;
+    pub fn is_empty(&self) -> bool;
+}
+```
+
+The callbacks run in the order they were registered, and **no lock is held
+around one**: it may sleep if the caller of `call` may, and may use the chain.
+A callback that is registered during a `call` gets the next event. One that is
+unregistered may still be running on another CPU, or be about to, when
+`unregister` returns; what its closure owns lives until it is through. The list
+and the closures are in the shared arena, so any domain may register or call.
+
 ## 4. Invariants & safety properties
 
 - All `no_std`-clean. No hidden `alloc` dependency without a

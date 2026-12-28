@@ -5784,7 +5784,7 @@ unsafe fn yield_current_stackful_from(
 /// should fall back to a plain spin — there is nothing to yield to).
 ///
 /// The right primitive for a CONTENDED in-kernel spin-wait whose lock holder
-/// may be a DESCHEDULED task homed on THIS CPU (virtio-blk's `ReqGate`): a pure
+/// may be a DESCHEDULED task homed on THIS CPU (a `SleepingLock`'s): a pure
 /// `spin_loop` there monopolizes the CPU the holder needs to run on and
 /// livelocks (the `no_park_backstop` thundering-herd convoy). Yielding hands the
 /// CPU to the executor so it can run the holder, which then releases the lock;

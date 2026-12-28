@@ -803,6 +803,44 @@ under a non-blocking inbox lock and admit it locally instead (§3.3). A task
 enqueued across CPUs is therefore not held until its target next reaches an
 executor boundary.
 
+#### 3.1.0 Locks to hold while a device works (`device_lock`)
+
+```rust
+/// Drive a future from synchronous code anywhere, also inside a poll.
+pub fn block_on_any<F: Future>(fut: F) -> F::Output;
+
+pub struct device_lock::DeviceLock<T: ?Sized>;   // DeviceGate = DeviceLock<()>
+impl<T: ?Sized> DeviceLock<T> {
+    pub fn lock(&self) -> DeviceGuard<'_, T>;
+    pub fn lock_unless_here(&self) -> Option<DeviceGuard<'_, T>>;
+    pub fn try_lock(&self) -> Option<DeviceGuard<'_, T>>;
+    pub async fn lock_async(&self) -> DeviceGuard<'_, T>;
+    pub fn is_locked(&self) -> bool;
+}
+pub struct device_lock::SleepingLock<T: ?Sized>;
+impl<T: ?Sized> SleepingLock<T> {
+    pub fn lock(&self) -> SleepingGuard<'_, T>;
+    pub fn try_lock(&self) -> Option<SleepingGuard<'_, T>>;
+    pub fn lock_until(&self, deadline: Deadline) -> Option<SleepingGuard<'_, T>>;
+}
+pub struct device_lock::KeepCpu;                 // what a DeviceGuard holds
+pub fn device_lock::give_way() -> bool;
+```
+
+- A `DeviceLock` leaves interrupts as they are, for its holder and for those who
+  wait. Its holder keeps the CPU: it is not preempted, and no task is polled on
+  top of its waits. So the holder always runs, and whoever spins for the lock is
+  on another CPU. It may be taken in a system call, in a poll and in a wait
+  nested in either. The holder must not yield; the guard is not `Send`.
+- `lock` panics when its own CPU has the lock, because it would wait for ever.
+  Sleep pumps and timer callbacks, which may run on top of the holder, use
+  `lock_unless_here`. Interrupt handlers use `try_lock`.
+- A `SleepingLock` is for synchronous holders that may sleep. Who waits gives
+  its CPU to other tasks, so no caller that keeps the CPU may take it.
+- `block_on_any` gives way to the CPU's other tasks between polls where the
+  caller can, and otherwise runs the pumps and timers as `block_on_spin` does.
+  Its future must poll its device or be completed by an interrupt or a timer.
+
 #### 3.1.1 Pluggable scheduling policy
 
 Scheduling policy may be implemented in a separate `no_std` crate using only
