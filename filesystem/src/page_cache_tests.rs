@@ -51,6 +51,7 @@ fn reset_globals() {
 #[cfg(feature = "kernel-test")]
 fn smoke_page_cache_reclaim_keeps_to_its_node() -> TestResult {
     use crate::writeback::{node_page_state_on, NodeStat};
+    use narf_memory::reclaim::ReclaimCtx;
 
     // No test machine has as many nodes.
     const FAR: usize = narf_memory::FRAME_MAX_NUMA_NODES - 1;
@@ -58,6 +59,7 @@ fn smoke_page_cache_reclaim_keeps_to_its_node() -> TestResult {
     let count = || node_page_state_on(Some(FAR), NodeStat::FilePages);
     let before = count();
     let cache = PageCache::with_capacity(0);
+    let shrink_far = |nr| cache.shrink_for(&ReclaimCtx::for_node(FAR, nr), nr);
     for i in 0..8 {
         let node = if i % 2 == 0 { 0 } else { FAR as u8 };
         cache.__insert_folio_for_test(key(i), clean_folio(i as u8).__on_node(node));
@@ -70,18 +72,18 @@ fn smoke_page_cache_reclaim_keeps_to_its_node() -> TestResult {
     if count() != before + 4 {
         return TestResult::Fail("the pages of a node were not counted there");
     }
-    if cache.shrink_on(Some(FAR), 3) != 3 || here(0) != 4 || here(1) != 1 {
+    if shrink_far(3) != 3 || here(0) != 4 || here(1) != 1 {
         return TestResult::Fail("reclaim for a node did not take three of its pages");
     }
-    if cache.shrink_on(Some(FAR), 8) != 1 || here(0) != 4 || count() != before {
+    if shrink_far(8) != 1 || here(0) != 4 || count() != before {
         return TestResult::Fail("reclaim for a node went on to another one");
     }
-    if cache.shrink_on(Some(FAR), 8) != 0 {
+    if shrink_far(8) != 0 {
         return TestResult::Fail("reclaim found pages on an empty node");
     }
     // A page that comes back elsewhere is found on its new node alone.
     cache.__insert_folio_for_test(key(0), clean_folio(9).__on_node(FAR as u8));
-    if cache.shrink_on(Some(FAR), 8) != 1 || cache.shrink(8) != 3 || !cache.is_empty() {
+    if shrink_far(8) != 1 || cache.shrink(8) != 3 || !cache.is_empty() {
         return TestResult::Fail("a page that changed its node was lost");
     }
     TestResult::Pass
@@ -91,6 +93,62 @@ kernel_test_in!(
     "filesystem/page_cache",
     smoke_page_cache_reclaim_keeps_to_its_node
 );
+
+/// `/proc/vmstat` counts the pages of files that reclaim looked at and took, by who
+/// reclaims. What a cache drops for another reason is no reclaim.
+#[cfg(feature = "kernel-test")]
+fn smoke_page_cache_reclaim_is_counted() -> TestResult {
+    use narf_memory::reclaim::{ReclaimCtx, ReclaimFlags};
+    use narf_memory::vmstat::{events, VmEvent};
+
+    const COUNTED: [VmEvent; 6] = [
+        VmEvent::PgstealDirect,
+        VmEvent::PgstealKswapd,
+        VmEvent::PgstealFile,
+        VmEvent::PgscanDirect,
+        VmEvent::PgscanKswapd,
+        VmEvent::PgscanFile,
+    ];
+    reset_globals();
+    let cache = PageCache::with_capacity(0);
+    for i in 0..6 {
+        cache.__insert_folio_for_test(key(i), clean_folio(i as u8));
+    }
+    let pass = |flags: ReclaimFlags| {
+        let before = COUNTED.map(events);
+        let ctx = ReclaimCtx {
+            flags,
+            ..ReclaimCtx::global(2)
+        };
+        let freed = cache.shrink_for(&ctx, 2);
+        let after = COUNTED.map(events);
+        let counted: [u64; 6] = core::array::from_fn(|event| after[event] - before[event]);
+        (freed, counted)
+    };
+    let (freed, [direct, kswapd, file, looked_direct, looked_kswapd, looked]) =
+        pass(ReclaimFlags::DIRECT);
+    if freed != 2 || direct != 2 || file != 2 || kswapd != 0 {
+        return TestResult::Fail("the pages a task took itself are not counted as such");
+    }
+    if looked_direct < 2 || looked != looked_direct || looked_kswapd != 0 {
+        return TestResult::Fail("the pages a task looked at itself are not counted as such");
+    }
+    let (freed, [direct, kswapd, file, looked_direct, looked_kswapd, looked]) =
+        pass(ReclaimFlags::KSWAPD);
+    if freed != 2 || kswapd != 2 || file != 2 || direct != 0 {
+        return TestResult::Fail("the pages kswapd took are not counted as such");
+    }
+    if looked_kswapd < 2 || looked != looked_kswapd || looked_direct != 0 {
+        return TestResult::Fail("the pages kswapd looked at are not counted as such");
+    }
+    let dropped = pass(ReclaimFlags::GLOBAL.union(ReclaimFlags::DROP_CACHES));
+    if dropped != (2, [0; 6]) {
+        return TestResult::Fail("dropped caches count as reclaim");
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!("filesystem/page_cache", smoke_page_cache_reclaim_is_counted);
 
 /// Inserting past the hard ceiling evicts a cold clean page, keeping
 /// the resident set bounded.

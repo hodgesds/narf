@@ -5302,10 +5302,13 @@ struct FrameReclaimer;
 impl narf_memory::reclaim::AnonReclaimer for FrameReclaimer {
     fn reclaim_anon(&self, ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
         let mut freed = 0;
+        let mut tally = narf_memory::vmstat::ReclaimTally::new(ctx, false);
         while ctx.memcg != 0 && freed < ctx.target_pages {
             let Some(frame) = MEMCG_TEST_FRAMES.lock().pop() else {
                 break;
             };
+            tally.scanned(frame.start_address(), 1);
+            tally.stolen(frame.start_address(), 1);
             narf_memory::frame::free_frame(frame);
             freed += 1;
         }
@@ -5417,6 +5420,131 @@ kernel_test_in!(
     "filesystem/cgroupfs/memcg",
     smoke_memcg_reclaim_at_the_limit
 );
+
+/// A task whose page the limit of its cgroup refused takes some back there itself. The
+/// `memory.stat` of the cgroup and of the one above it says who took how many: the task,
+/// kswapd for a request that is left to it, or `memory.reclaim`.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_memcg_counts_who_reclaims() -> TestResult {
+    use narf_memory::direct_reclaim::{direct_reclaim, Caller};
+    use narf_memory::FrameAllocError;
+
+    static RECLAIMER: FrameReclaimer = FrameReclaimer;
+    const LIMIT_PAGES: usize = 16;
+
+    fn fill(pages: usize) -> Result<(), &'static str> {
+        for _ in 0..pages {
+            let frame = narf_memory::frame::alloc_user_frame().map_err(|_| "a page was refused")?;
+            MEMCG_TEST_FRAMES.lock().push(frame);
+        }
+        Ok(())
+    }
+
+    /// What kswapd, tasks and `memory.reclaim` took, and all together.
+    fn stolen(cg: &Arc<dyn DirOps>) -> Option<[u64; 4]> {
+        let stat = read_attr(cg, "memory.stat")?;
+        let taken = [
+            stat_value(&stat, "pgsteal_kswapd")?,
+            stat_value(&stat, "pgsteal_direct")?,
+            stat_value(&stat, "pgsteal_proactive")?,
+            stat_value(&stat, "pgsteal")?,
+        ];
+        // Each was looked at once.
+        let looked_at = [
+            stat_value(&stat, "pgscan_kswapd")?,
+            stat_value(&stat, "pgscan_direct")?,
+            stat_value(&stat, "pgscan_proactive")?,
+            stat_value(&stat, "pgscan")?,
+        ];
+        (taken == looked_at).then_some(taken)
+    }
+
+    fn run(
+        parent: &Arc<dyn DirOps>,
+        child: &Arc<dyn DirOps>,
+        pid: u64,
+    ) -> Result<(), &'static str> {
+        const PAGES: u64 = LIMIT_PAGES as u64;
+        set_test_pid(pid);
+        write_attr(child, "memory.max", b"64K").map_err(|()| "set memory.max failed")?;
+        fill(LIMIT_PAGES)?;
+        let Err(FrameAllocError::ReservePressure(ticket)) = narf_memory::frame::alloc_user_frame()
+        else {
+            return Err("a page over memory.max was not refused with a ticket");
+        };
+        let task = Caller {
+            may_swap: true,
+            kernel_thread: false,
+        };
+        // It asks for more than there is, so that all goes.
+        if !ticket.memcg || direct_reclaim(ticket, task) != LIMIT_PAGES || read_current(child) != 0
+        {
+            return Err("a task did not take pages back in its cgroup itself");
+        }
+        fill(1)?;
+        if stolen(child) != Some([0, PAGES, 0, PAGES]) {
+            return Err("memory.stat does not show what a task took back itself");
+        }
+        if direct_reclaim(ticket, task) != 0 {
+            return Err("a task reclaimed in a cgroup that has room");
+        }
+        // The request of the refused page is done with.
+        narf_memory::memcg::__run_requests_for_test();
+        fill(LIMIT_PAGES - 1)?;
+        if narf_memory::frame::alloc_user_frame().is_ok() {
+            return Err("a page over memory.max was admitted");
+        }
+        narf_memory::memcg::__run_requests_for_test();
+        let [by_kswapd, direct, _, _] = stolen(child).ok_or("memory.stat lacks a counter")?;
+        if by_kswapd == 0 || direct != PAGES {
+            return Err("memory.stat does not show what kswapd took back");
+        }
+        let left = read_current(child) / 4096;
+        write_attr(child, "memory.max", b"max").map_err(|()| "lift memory.max failed")?;
+        fill(4)?;
+        write_attr(child, "memory.reclaim", b"16K").map_err(|()| "memory.reclaim failed")?;
+        if read_current(child) / 4096 != left {
+            return Err("memory.reclaim did not take four pages");
+        }
+        let all = Some([by_kswapd, PAGES, 4, by_kswapd + PAGES + 4]);
+        if stolen(child) != all || stolen(parent) != all {
+            return Err("memory.stat does not show what memory.reclaim took back");
+        }
+        Ok(())
+    }
+
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    narf_memory::memcg::__run_requests_for_test();
+    narf_memory::reclaim::register_anon_reclaimer(&RECLAIMER);
+    let result = with_root_controller("memory", "t_memcg_who", |parent| {
+        if write_attr(parent, "cgroup.subtree_control", b"+memory").is_err() {
+            return TestResult::Fail("enable memory on the parent failed");
+        }
+        let pid: u64 = 4_200_000_139;
+        let outcome = match poll_once(parent.mkdir("leaf")) {
+            Some(Ok(child)) if attach_pid(&child, pid).is_ok() => {
+                with_test_pid_provider(|| run(parent, &child, pid))
+            }
+            _ => Err("could not set the cgroup up"),
+        };
+        let left = core::mem::take(&mut *MEMCG_TEST_FRAMES.lock());
+        for frame in left {
+            narf_memory::frame::free_frame(frame);
+        }
+        task_exited(pid);
+        narf_memory::memcg::__run_requests_for_test();
+        let _ = poll_once(parent.rmdir("leaf"));
+        let _ = write_attr(parent, "cgroup.subtree_control", b"-memory");
+        match outcome {
+            Ok(()) => TestResult::Pass,
+            Err(message) => TestResult::Fail(message),
+        }
+    });
+    narf_memory::reclaim::__reset_anon_reclaimer_for_test();
+    result
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!("filesystem/cgroupfs/memcg", smoke_memcg_counts_who_reclaims);
 
 /// How many processes [`PickingOomKiller`] took.
 #[cfg(feature = "cgroup-memory")]

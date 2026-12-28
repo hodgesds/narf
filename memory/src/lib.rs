@@ -44,6 +44,7 @@ pub mod compressed_ramdisk;
 pub mod context;
 pub mod deferred_free;
 pub mod diag;
+pub mod direct_reclaim;
 pub mod domain_heap;
 pub mod domain_state;
 pub mod edac;

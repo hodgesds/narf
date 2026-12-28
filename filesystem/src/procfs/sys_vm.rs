@@ -152,11 +152,19 @@ fn drop_caches_read() -> String {
 }
 
 fn drop_caches_write(s: &str) -> Result<(), FsError> {
+    use narf_memory::vmstat::{count_event, VmEvent};
+
     let v = parse_u64_max(s, 3)?;
     if v == 0 {
         return Err(FsError::InvalidData);
     }
     narf_memory::reclaim::drop_slab();
+    if v & 1 != 0 {
+        count_event(VmEvent::DropPagecache, 1);
+    }
+    if v & 2 != 0 {
+        count_event(VmEvent::DropSlab, 1);
+    }
     Ok(())
 }
 

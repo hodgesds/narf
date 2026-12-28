@@ -650,6 +650,9 @@ async fn kswapd_kthread(node: usize) {
         // deficit until high. Gross eviction is not the stop condition because
         // compressed swap payload and metadata consume part of every batch.
         let mut balance_to_high = narf_memory::reclaim::under_low_watermark_node(node);
+        if explicit_remaining > 0 || balance_to_high {
+            narf_memory::vmstat::count_event(narf_memory::vmstat::VmEvent::Pageoutrun, 1);
+        }
         while pass < MAX_PASSES
             && (explicit_remaining > 0
                 || (balance_to_high && narf_memory::reclaim::reclaim_goal_node(node) > 0))

@@ -3170,6 +3170,7 @@ pub fn reclaim_empty_frames_to_buddy(target_pages: usize) -> usize {
         if DIRECT_RECLAIM_ACTIVE[cpu].swap(true, Ordering::AcqRel) {
             return 0;
         }
+        crate::vmstat::count_event(crate::vmstat::VmEvent::AllocstallNormal, 1);
         let ctx = crate::reclaim::ReclaimCtx {
             flags: crate::reclaim::ReclaimFlags::GLOBAL.union(crate::reclaim::ReclaimFlags::DIRECT),
             ..crate::reclaim::ReclaimCtx::global(target_pages)

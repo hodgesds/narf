@@ -1277,7 +1277,18 @@ fn backend_snapshot() -> [Option<Arc<dyn SwapBackend>>; MAX_SWAP_AREAS] {
     out
 }
 
+/// Whether the pass of `ctx` may write a compressed page to its device. A task that
+/// reclaims itself and may not wait for a device leaves that to kswapd.
+fn may_write_back(ctx: &crate::reclaim::ReclaimCtx) -> bool {
+    use crate::reclaim::ReclaimFlags;
+
+    !(ctx.flags).contains(ReclaimFlags::DIRECT.union(ReclaimFlags::NO_SWAP))
+}
+
 fn swap_shrinker_count(ctx: &crate::reclaim::ReclaimCtx) -> usize {
+    if !may_write_back(ctx) {
+        return 0;
+    }
     let pages = backend_snapshot()
         .iter()
         .flatten()
@@ -1287,6 +1298,9 @@ fn swap_shrinker_count(ctx: &crate::reclaim::ReclaimCtx) -> usize {
 }
 
 fn swap_shrinker_scan(ctx: &crate::reclaim::ReclaimCtx, max_pages: usize) -> usize {
+    if !may_write_back(ctx) {
+        return 0;
+    }
     let mut demoted = 0usize;
     for backend in backend_snapshot().iter().flatten() {
         if demoted >= max_pages {

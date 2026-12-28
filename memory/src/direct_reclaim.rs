@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+// Linux references: mm/page_alloc.c (`__alloc_pages_direct_reclaim`), mm/vmscan.c
+// (`try_to_free_pages`, `throttle_direct_reclaim`, `shrink_zones`), mm/memcontrol.c
+// (`try_charge_memcg`).
+
+//! Reclaim by the task that needs the memory.
+//!
+//! An allocation of user memory that is refused leaves a request for kswapd and gives
+//! its caller a [`ReclaimTicket`]. Once the caller has let go of every spinlock, and
+//! before it waits for kswapd, it takes some pages back itself with
+//! [`direct_reclaim`]. So the tasks that use memory up pay for it, on as many CPUs as
+//! they run on.
+//!
+//! What the caller's context forbids holds here too: there is no reclaim under a
+//! spinlock, in an interrupt, in a `GFP_NOFS`, `GFP_NOIO` or atomic scope, or inside
+//! reclaim itself, and [`Caller::may_swap`] says whether something may be written. The
+//! OOM killer stays with kswapd, which asks for it only when a task still waits.
+
+use crate::frame::MAX_NUMA_NODES;
+use crate::reclaim::{
+    reclaim_anon_pages_ctx, split_reclaim_target, swappiness, try_to_free_ctx, watermark_min_node,
+    ReclaimCtx, ReclaimFlags, ReclaimTicket,
+};
+use crate::vmstat::{count_event, VmEvent};
+
+/// Pages a task takes back before it tries again (`SWAP_CLUSTER_MAX`).
+const BATCH: usize = 32;
+
+/// The task that is to reclaim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Caller {
+    /// It may take anonymous memory too, write that to swap and wait (`__GFP_IO`): it
+    /// holds no lock that the way to a swap device could need, or the end of an address
+    /// space whose last user went meanwhile.
+    pub may_swap: bool,
+    /// It is a thread of the kernel (`PF_KTHREAD`), which others may wait for, so it is
+    /// not held up when memory runs very low.
+    pub kernel_thread: bool,
+}
+
+/// `throttle_direct_reclaim`: not even half of what `node` keeps in reserve is free, so
+/// whoever is not kswapd waits for it instead of using up more (`allow_direct_reclaim`).
+fn is_throttled(node: usize) -> bool {
+    let reserve = watermark_min_node(node);
+    reserve != 0 && crate::frame::node_free(node) as u64 <= reserve / 2
+}
+
+/// Take pages back for an allocation that was refused with `ticket`: from the memory
+/// cgroup that is full, or from the nodes that the allocation can use, the one of the
+/// ticket first. Returns how many were freed. 0: wait for kswapd to complete the ticket.
+///
+/// Call it with no spinlock held; it may write to a swap device and sleep.
+#[inline(never)]
+pub fn direct_reclaim(ticket: ReclaimTicket, caller: Caller) -> usize {
+    // With what the context itself forbids: an interrupt, or a spinlock held.
+    if !crate::context::alloc_flags().may_reclaim() {
+        return 0;
+    }
+    if ticket.memcg {
+        return crate::memcg::reclaim_where_full(caller.may_swap);
+    }
+    if !caller.kernel_thread && is_throttled(ticket.node) {
+        count_event(VmEvent::PgscanDirectThrottle, 1);
+        return 0;
+    }
+    // Linux counts by the highest zone that the allocation can use, which for user
+    // memory is `ZONE_MOVABLE`.
+    count_event(VmEvent::AllocstallMovable, 1);
+    let flags = if caller.may_swap && crate::swap::has_free_slots() {
+        ReclaimFlags::DIRECT
+    } else {
+        ReclaimFlags::DIRECT.union(ReclaimFlags::NO_SWAP)
+    };
+    let mut left = crate::frame::online_node_mask() | 1;
+    if let Some(nodes) = ticket.constraint.nodes() {
+        left &= nodes;
+    }
+    let mut node = ticket.node.min(MAX_NUMA_NODES - 1);
+    let mut freed = 0;
+    while left != 0 && freed < BATCH {
+        if (left >> node) & 1 == 0 {
+            node = left.trailing_zeros() as usize;
+        }
+        left &= !(1 << node);
+        let ctx = ReclaimCtx {
+            flags,
+            ..ReclaimCtx::for_node(node, BATCH - freed)
+        };
+        freed += if caller.may_swap {
+            shrink_node(&ctx, swappiness())
+        } else {
+            try_to_free_ctx(&ctx)
+        };
+    }
+    freed
+}
+
+/// One pass over the node of `ctx`: caches and anonymous memory by `swappiness`, and
+/// from one what the other could not give.
+fn shrink_node(ctx: &ReclaimCtx, swappiness: u64) -> usize {
+    let target = ctx.target_pages;
+    let (anon_share, file_share) = split_reclaim_target(target, swappiness);
+    let mut freed = try_to_free_ctx(&ctx.with_target(file_share));
+    freed += reclaim_anon_pages_ctx(&ctx.with_target(target.saturating_sub(freed)));
+    if freed < target && anon_share != 0 {
+        freed += try_to_free_ctx(&ctx.with_target(target - freed));
+    }
+    freed.min(target)
+}
+
+#[cfg(feature = "kernel-test")]
+mod tests {
+    use super::*;
+    use crate::reclaim::{Constraint, Holds, Shrinker};
+    use crate::vmstat::events;
+    use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// How many passes there were over the cache of the test, and the flags and the node
+    /// of the first one.
+    static PASSES: AtomicUsize = AtomicUsize::new(0);
+    static SEEN_FLAGS: AtomicU32 = AtomicU32::new(0);
+    static SEEN_NODE: AtomicUsize = AtomicUsize::new(0);
+
+    const CACHE: &str = "direct-reclaim-test";
+    const USER: Caller = Caller {
+        may_swap: false,
+        kernel_thread: false,
+    };
+
+    /// What a task gets at least: the caches of the kernel have a share in each pass,
+    /// whether they give it or not.
+    const ENOUGH: usize = BATCH - 2;
+
+    /// More than all other caches have.
+    fn count(_ctx: &ReclaimCtx) -> usize {
+        1 << 40
+    }
+
+    fn scan(ctx: &ReclaimCtx, pages: usize) -> usize {
+        if PASSES.fetch_add(1, Ordering::Relaxed) == 0 {
+            SEEN_FLAGS.store(ctx.flags.bits(), Ordering::Relaxed);
+            SEEN_NODE.store(ctx.node.unwrap_or(usize::MAX), Ordering::Relaxed);
+        }
+        pages
+    }
+
+    /// Run `f` with a cache that gives whatever it is asked for.
+    fn with_cache(f: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
+        if !crate::reclaim::__register_shrinker_first_for_test(Shrinker {
+            name: CACHE,
+            holds: Holds::Heap,
+            count,
+            scan,
+        }) {
+            return TestResult::Fail("test shrinker registry was full");
+        }
+        PASSES.store(0, Ordering::Relaxed);
+        let result = f();
+        crate::reclaim::__unregister_shrinker_for_test(CACHE);
+        result.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    }
+
+    fn ticket(constraint: Constraint) -> ReclaimTicket {
+        ReclaimTicket {
+            node: crate::frame::local_node(),
+            sequence: 1,
+            memcg: false,
+            constraint,
+        }
+    }
+
+    /// Refuse no task for want of free memory while `f` runs, or all of them.
+    fn with_reserve<R>(all: bool, f: impl FnOnce() -> R) -> R {
+        use crate::buddy::Zone;
+        use crate::reclaim::__test_swap_watermark_min as swap_min;
+
+        let zones = [Zone::Dma32, Zone::Normal];
+        let marks = zones.map(|zone| {
+            // Four times what there is, or nothing.
+            let pages = crate::frame::zone_total(zone) as u64 * 4;
+            swap_min(zone, if all { pages } else { 0 })
+        });
+        let result = f();
+        for (zone, mark) in zones.into_iter().zip(marks) {
+            swap_min(zone, mark);
+        }
+        result
+    }
+
+    /// A task that needs memory takes a batch of pages back itself, on the nodes that
+    /// its allocation may use, and `/proc/vmstat` says so.
+    fn smoke_direct_reclaim_frees_for_its_caller() -> TestResult {
+        with_cache(|| {
+            let node = crate::frame::local_node();
+            let before = [VmEvent::AllocstallMovable, VmEvent::SlabsScanned].map(events);
+            let freed = with_reserve(false, || direct_reclaim(ticket(Constraint::None), USER));
+            let after = [VmEvent::AllocstallMovable, VmEvent::SlabsScanned].map(events);
+            if !(ENOUGH..=BATCH).contains(&freed) {
+                return Err("a task did not get its pages back itself");
+            }
+            if after[0] != before[0] + 1 || after[1] <= before[1] {
+                return Err("reclaim by a task is not counted");
+            }
+            let flags = ReclaimFlags::DIRECT.union(ReclaimFlags::NO_SWAP).bits();
+            if SEEN_FLAGS.load(Ordering::Relaxed) != flags {
+                return Err("a cache does not see that a task reclaims itself, without swap");
+            }
+            if SEEN_NODE.load(Ordering::Relaxed) != node {
+                return Err("a task did not reclaim on the node that it asked");
+            }
+            // The allocation can use none of the nodes there are.
+            let passes = PASSES.load(Ordering::Relaxed);
+            let nowhere = Constraint::Cpuset(0);
+            let freed = with_reserve(false, || direct_reclaim(ticket(nowhere), USER));
+            if freed != 0 || PASSES.load(Ordering::Relaxed) != passes {
+                return Err("a task reclaimed on a node that its allocation cannot use");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!(
+        "memory/direct_reclaim",
+        smoke_direct_reclaim_frees_for_its_caller
+    );
+
+    /// No reclaim where the context forbids it: under a spinlock, in a scope that must
+    /// not enter a filesystem, do I/O or wait, and inside reclaim itself.
+    fn smoke_direct_reclaim_keeps_to_its_context() -> TestResult {
+        use crate::context::MemallocScope;
+
+        with_cache(|| {
+            let stalls = events(VmEvent::AllocstallMovable);
+            let try_it = || direct_reclaim(ticket(Constraint::None), USER);
+            let freed = with_reserve(false, || {
+                static LOCK: narf_lib::sync::IrqSafeSpinLock<()> =
+                    narf_lib::sync::IrqSafeSpinLock::new(());
+                let held = LOCK.lock();
+                let mut freed = try_it();
+                drop(held);
+                let scopes: [fn() -> MemallocScope; 4] = [
+                    MemallocScope::nofs,
+                    MemallocScope::noio,
+                    MemallocScope::atomic,
+                    MemallocScope::reclaim,
+                ];
+                for scope in scopes {
+                    let inside = scope();
+                    freed += try_it();
+                    drop(inside);
+                }
+                freed
+            });
+            if freed != 0 || PASSES.load(Ordering::Relaxed) != 0 {
+                return Err("a task reclaimed where it must not");
+            }
+            if events(VmEvent::AllocstallMovable) != stalls {
+                return Err("reclaim that did not happen is counted");
+            }
+            if with_reserve(false, try_it) < ENOUGH {
+                return Err("a task does not reclaim once it may");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!(
+        "memory/direct_reclaim",
+        smoke_direct_reclaim_keeps_to_its_context
+    );
+
+    /// With hardly any memory left a task waits for kswapd; a thread of the kernel goes
+    /// on.
+    fn smoke_direct_reclaim_is_throttled() -> TestResult {
+        with_cache(|| {
+            let throttled = events(VmEvent::PgscanDirectThrottle);
+            let kernel = Caller {
+                kernel_thread: true,
+                ..USER
+            };
+            let (by_task, by_kernel) = with_reserve(true, || {
+                (
+                    direct_reclaim(ticket(Constraint::None), USER),
+                    direct_reclaim(ticket(Constraint::None), kernel),
+                )
+            });
+            if by_task != 0 || events(VmEvent::PgscanDirectThrottle) != throttled + 1 {
+                return Err("a task went on although the reserve is all but gone");
+            }
+            if by_kernel < ENOUGH {
+                return Err("a thread of the kernel was held up");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!("memory/direct_reclaim", smoke_direct_reclaim_is_throttled);
+}

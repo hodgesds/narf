@@ -2,17 +2,20 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 // Linux references: include/linux/mmzone.h (`enum node_stat_item`),
-// mm/vmstat.c (`mod_node_page_state`).
+// include/linux/vm_event_item.h, mm/vmstat.c (`mod_node_page_state`,
+// `count_vm_events`), mm/vmscan.c (`reclaimer_offset`).
 
-//! What the memory of each node is used for (`pgdat->vm_stat`).
+//! What the memory of each node is used for (`pgdat->vm_stat`), and what reclaim did
+//! since boot (`vm_event_states`).
 //!
 //! A page counts on the node it lies on, from when it is taken for the use until it goes
 //! back to the frame allocator. A frame of a program remembers what it holds, beside
 //! the memory cgroup that it is charged to, so it does not matter who frees it.
 
-use core::sync::atomic::{AtomicI64, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use crate::frame::MAX_NUMA_NODES;
+use crate::reclaim::{ReclaimCtx, ReclaimFlags};
 use crate::PhysAddr;
 
 /// The counters of `enum node_stat_item` that are kept here, all in pages.
@@ -93,8 +96,8 @@ pub fn node_pages(node: Option<usize>, item: NodeItem) -> u64 {
 /// same pages, so the rest of [`NodeItem::Slab`] is `nr_slab_unreclaimable`.
 pub fn slab_reclaimable_pages(node: Option<usize>) -> u64 {
     let ctx = match node {
-        Some(node) => crate::reclaim::ReclaimCtx::for_node(node, 0),
-        None => crate::reclaim::ReclaimCtx::global(0),
+        Some(node) => ReclaimCtx::for_node(node, 0),
+        None => ReclaimCtx::global(0),
     };
     let pages = crate::reclaim::shrinkable_pages_of(&ctx, crate::reclaim::Holds::Heap);
     (pages as u64).min(node_pages(node, NodeItem::Slab))
@@ -150,6 +153,205 @@ pub(crate) const fn split_frame_word(word: u32) -> Option<(u32, PageKind)> {
 #[inline]
 pub(crate) fn count_kind(node: usize, kind: PageKind, pages: i64) {
     mod_node(node, kind.item(), pages);
+}
+
+/// What reclaim counts, from boot on (`enum vm_event_item`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum VmEvent {
+    /// `ALLOCSTALL_NORMAL`: memory for the kernel ran short, and who asked for it had
+    /// the heap give frames back.
+    AllocstallNormal,
+    /// `ALLOCSTALL_MOVABLE`: the same for a page of a program or of a file, for which
+    /// the task reclaimed itself ([`crate::direct_reclaim`]).
+    AllocstallMovable,
+    /// `PGSCAN_KSWAPD`: pages that kswapd looked at.
+    PgscanKswapd,
+    /// `PGSCAN_DIRECT`: those that a task looked at which needed memory itself.
+    PgscanDirect,
+    /// `PGSCAN_PROACTIVE`: those that were looked at because a program asked for reclaim.
+    PgscanProactive,
+    /// `PGSCAN_DIRECT_THROTTLE`: a task waited for kswapd instead of reclaiming too.
+    PgscanDirectThrottle,
+    /// `PGSCAN_ANON`: anonymous pages of all these, and those for a memory cgroup.
+    PgscanAnon,
+    /// `PGSCAN_FILE`: the same for pages of files.
+    PgscanFile,
+    /// `PGSTEAL_KSWAPD`: pages that kswapd took back.
+    PgstealKswapd,
+    /// `PGSTEAL_DIRECT`.
+    PgstealDirect,
+    /// `PGSTEAL_PROACTIVE`.
+    PgstealProactive,
+    /// `PGSTEAL_ANON`.
+    PgstealAnon,
+    /// `PGSTEAL_FILE`.
+    PgstealFile,
+    /// `PGSCAN_ZONE_RECLAIM_SUCCESS`: [`crate::reclaim::node_reclaim`] made room.
+    ZoneReclaimSuccess,
+    /// `PGSCAN_ZONE_RECLAIM_FAILED`: it did not make enough.
+    ZoneReclaimFailed,
+    /// `SLABS_SCANNED`: what caches of the kernel were told to look at.
+    SlabsScanned,
+    /// `PAGEOUTRUN`: runs of kswapd to bring a node back to its mark.
+    Pageoutrun,
+    /// `DROP_PAGECACHE`: writes of 1 or 3 to `vm.drop_caches`.
+    DropPagecache,
+    /// `DROP_SLAB`: writes of 2 or 3 to `vm.drop_caches`.
+    DropSlab,
+    /// `OOM_KILL`: processes killed for lack of memory.
+    OomKill,
+}
+
+const EVENTS: usize = VmEvent::OomKill as usize + 1;
+
+#[repr(align(64))]
+struct EventLine([AtomicU64; EVENTS]);
+
+static EVENT_COUNTS: [EventLine; SHARDS] =
+    [const { EventLine([const { AtomicU64::new(0) }; EVENTS]) }; SHARDS];
+
+/// `count_vm_events`: `event` happened `n` times. For any context.
+#[inline(never)]
+pub fn count_event(event: VmEvent, n: u64) {
+    if n != 0 {
+        let shard = &EVENT_COUNTS[narf_lib::percpu::current_cpu() % SHARDS];
+        shard.0[event as usize].fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// How often `event` happened since boot (`all_vm_events`).
+pub fn events(event: VmEvent) -> u64 {
+    (EVENT_COUNTS.iter())
+        .map(|shard| shard.0[event as usize].load(Ordering::Relaxed))
+        .fold(0, u64::wrapping_add)
+}
+
+/// Whose pass of reclaim it is (`reclaimer_offset`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum Reclaimer {
+    /// kswapd, and who works for it.
+    Kswapd,
+    /// A task that needs the memory itself, or that lowered the limit of a cgroup.
+    Direct,
+    /// A program asked for it (`memory.reclaim`).
+    Proactive,
+}
+
+impl Reclaimer {
+    /// How many there are.
+    pub const COUNT: usize = Self::Proactive as usize + 1;
+
+    /// Who makes the pass of `ctx`. `None`: one that is no reclaim for want of memory,
+    /// as `vm.drop_caches`.
+    fn of(ctx: &ReclaimCtx) -> Option<Self> {
+        let flags = ctx.flags;
+        if flags.contains(ReclaimFlags::DROP_CACHES) {
+            None
+        } else if flags.contains(ReclaimFlags::PROACTIVE) {
+            Some(Self::Proactive)
+        } else if flags.contains(ReclaimFlags::DIRECT) {
+            Some(Self::Direct)
+        } else if flags.contains(ReclaimFlags::KSWAPD) {
+            Some(Self::Kswapd)
+        } else {
+            None
+        }
+    }
+
+    /// The counters of what it looked at and of what it took.
+    fn events(self) -> (VmEvent, VmEvent) {
+        match self {
+            Self::Kswapd => (VmEvent::PgscanKswapd, VmEvent::PgstealKswapd),
+            Self::Direct => (VmEvent::PgscanDirect, VmEvent::PgstealDirect),
+            Self::Proactive => (VmEvent::PgscanProactive, VmEvent::PgstealProactive),
+        }
+    }
+}
+
+/// Counts the pages that one pass of reclaim looks at and those it takes, in
+/// `/proc/vmstat` and in the `memory.stat` of the memory cgroups that they are charged
+/// to (the end of `shrink_inactive_list`). Reclaim for the limit of a cgroup counts in
+/// `/proc/vmstat` only by what the pages hold. What is counted shows once this is
+/// dropped. Allocation-free; for any context.
+#[derive(Debug)]
+pub struct ReclaimTally {
+    by: Option<Reclaimer>,
+    of_memcg: bool,
+    file: bool,
+    /// The cgroup of the last page. Neighbours mostly belong to the same one.
+    memcg: u32,
+    scanned: u64,
+    stolen: u64,
+}
+
+impl ReclaimTally {
+    /// For the pass of `ctx` over pages of files, or else over anonymous ones.
+    pub fn new(ctx: &ReclaimCtx, file: bool) -> Self {
+        Self {
+            by: Reclaimer::of(ctx),
+            of_memcg: ctx.memcg != 0,
+            file,
+            memcg: 0,
+            scanned: 0,
+            stolen: 0,
+        }
+    }
+
+    /// The pass looks at `pages` pages at `phys`.
+    pub fn scanned(&mut self, phys: PhysAddr, pages: usize) {
+        if self.goes_on_at(phys) {
+            self.scanned += pages as u64;
+        }
+    }
+
+    /// The pass takes `pages` pages at `phys`. Call it before they are freed.
+    pub fn stolen(&mut self, phys: PhysAddr, pages: usize) {
+        if self.goes_on_at(phys) {
+            self.stolen += pages as u64;
+        }
+    }
+
+    /// `phys` is next. Whether anything is counted at all.
+    fn goes_on_at(&mut self, phys: PhysAddr) -> bool {
+        if self.by.is_none() {
+            return false;
+        }
+        let memcg = crate::memcg::of_frame(phys);
+        if memcg != self.memcg {
+            self.settle();
+            self.memcg = memcg;
+        }
+        true
+    }
+
+    fn settle(&mut self) {
+        let scanned = core::mem::take(&mut self.scanned);
+        let stolen = core::mem::take(&mut self.stolen);
+        let Some(by) = self.by.filter(|_| scanned != 0 || stolen != 0) else {
+            return;
+        };
+        if !self.of_memcg {
+            let (scan, steal) = by.events();
+            count_event(scan, scanned);
+            count_event(steal, stolen);
+        }
+        let (scan, steal) = if self.file {
+            (VmEvent::PgscanFile, VmEvent::PgstealFile)
+        } else {
+            (VmEvent::PgscanAnon, VmEvent::PgstealAnon)
+        };
+        count_event(scan, scanned);
+        count_event(steal, stolen);
+        crate::memcg::count_reclaim(self.memcg, by, scanned, stolen);
+    }
+}
+
+impl Drop for ReclaimTally {
+    fn drop(&mut self) {
+        self.settle();
+    }
 }
 
 #[cfg(feature = "kernel-test")]
@@ -234,7 +436,6 @@ mod tests {
     /// Frames the heap keeps empty go back to the node that a pass is for, and those
     /// of other nodes stay. A pass counts what the node has of them.
     fn smoke_heap_shrinks_by_node() -> TestResult {
-        use crate::reclaim::ReclaimCtx;
         use alloc::vec::Vec;
 
         /// No node has this number, so nothing lies there.

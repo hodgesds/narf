@@ -8737,7 +8737,8 @@ fn smoke_memory_address_space_batched_swap_lifecycle() -> TestResult {
         N,
     );
     // SAFETY: test owns this live address space and its private resident run.
-    let report = unsafe { aspace.swap_out_reclaim_plan(&plan) };
+    let report =
+        unsafe { aspace.swap_out_reclaim_plan(&plan, &crate::reclaim::ReclaimCtx::global(0)) };
     if report.error.is_some() || report.swapped_pages != N || report.submissions != 1 {
         return TestResult::Fail("AddressSpace batch page-out failed");
     }
@@ -9165,7 +9166,8 @@ fn smoke_memory_anon_reclaim_scan_drives_swap() -> TestResult {
         }
         let plan = plan_reclaim_ranges(&candidates, N, N);
         // SAFETY: test owns this live address space and its private resident run.
-        let report = unsafe { aspace.swap_out_reclaim_plan(&plan) };
+        let report =
+            unsafe { aspace.swap_out_reclaim_plan(&plan, &crate::reclaim::ReclaimCtx::global(0)) };
         if report.error.is_some() || report.swapped_pages != N {
             return TestResult::Fail("scan candidates did not swap out cleanly");
         }
@@ -9766,7 +9768,8 @@ fn smoke_memory_rmap_swap_roundtrip() -> TestResult {
             N,
         );
         // SAFETY: test owns this live address space and its private resident run.
-        let report = unsafe { aspace.swap_out_reclaim_plan(&plan) };
+        let report =
+            unsafe { aspace.swap_out_reclaim_plan(&plan, &crate::reclaim::ReclaimCtx::global(0)) };
         if report.error.is_some() || report.swapped_pages != N {
             return TestResult::Fail("swap-out did not evict every page");
         }

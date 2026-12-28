@@ -2396,9 +2396,9 @@ needs. Hierarchical counters use atomic reservation with rollback, so concurrent
 charges cannot individually pass a stale max check and overrun the limit.
 
 Breaching `memory.max` bumps the `max` event and refuses the charge. For a user
-page, kswapd then reclaims from the cgroup that refused it and those below it
-(`narf_memory::memcg`), while the faulting task waits and then retries
-(`ReservePressure`). When several rounds in a row free nothing, a memory-cgroup
+page, the task then reclaims from the cgroup that refused it and those below it
+(`narf_memory::memcg`) and retries (`ReservePressure`). If that frees nothing or
+others take it, kswapd does so while the task waits. When several rounds in a row free nothing, a memory-cgroup
 OOM (Linux `mem_cgroup_out_of_memory`) runs in the OOM reaper: it kills one
 process of the cgroup's subtree chosen by the OOM policy, or, if none is
 eligible, the task whose charge was refused, and bumps `oom`/`oom_kill`. A
@@ -2414,8 +2414,12 @@ Crossing `memory.high` commits the charge, bumps `high` and requests reclaim fro
 the cgroup; the faulting task waits for one cycle of it. Writing `memory.max` or
 `memory.high` below the usage reclaims before the write returns, and
 `memory.max` kills when that is not enough. `memory.reclaim` takes a size and an
-optional `swappiness=`, and is `EAGAIN` when less could be reclaimed
-(`FsError::TryAgain`, which never waits).
+optional `swappiness=`, and is
+`EAGAIN` when less could be reclaimed
+(`FsError::TryAgain`, which never waits). The pages that reclaim looked at and took
+count in `memory.stat` of the cgroup they were charged to and of its ancestors, by
+who reclaimed: `pgscan_*` and `pgsteal_*` with `kswapd`, `direct` for a task that
+needed memory or lowered a limit, and `proactive` for `memory.reclaim`.
 
 Reclaim swaps out private anonymous pages and drops clean, unmapped page cache,
 by the cgroup recorded on each page. Pages shared after a fork, tmpfs pages, and
@@ -2465,6 +2469,9 @@ Reclaimable slab is what the caches in the kernel heap could give back.
 `MemAvailable` is `si_mem_available`: free pages, and page cache and reclaimable
 slab but for a part of them, above what the kernel keeps. The page cache has one CLOCK ring for each node, and reclaim
 for a node takes the pages that lie on it alone.
+`/proc/vmstat` has the events of reclaim (`narf_memory::vmstat::VmEvent`) by Linux's
+names: `allocstall_*`, `pgscan_*`, `pgsteal_*`, `zone_reclaim_*`, `slabs_scanned`,
+`pageoutrun`, `drop_pagecache`, `drop_slab` and `oom_kill`.
 
 ### 3.3.3 Probed-UART ttys (`/dev/ttyS<N>`, N >= 1)
 

@@ -62,6 +62,7 @@ use core::fmt::Write as _;
 
 use narf_interrupts::{snapshot_counters, PERCPU_FIRES_MAX};
 use narf_lib::smp::cpu_count;
+use narf_memory::vmstat::VmEvent;
 
 use super::{register_proc, ProcFile};
 use crate::node_stat::NodeUse;
@@ -728,8 +729,13 @@ fn gen_vmstat() -> Vec<u8> {
     let _ = writeln!(s, "pgalloc_device 0");
     let _ = writeln!(s, "allocstall_dma 0");
     let _ = writeln!(s, "allocstall_dma32 0");
-    let _ = writeln!(s, "allocstall_normal 0");
-    let _ = writeln!(s, "allocstall_movable 0");
+    let event = narf_memory::vmstat::events;
+    let _ = writeln!(s, "allocstall_normal {}", event(VmEvent::AllocstallNormal));
+    let _ = writeln!(
+        s,
+        "allocstall_movable {}",
+        event(VmEvent::AllocstallMovable)
+    );
     let _ = writeln!(s, "allocstall_device 0");
     let _ = writeln!(s, "pgskip_dma 0");
     let _ = writeln!(s, "pgskip_dma32 0");
@@ -746,26 +752,50 @@ fn gen_vmstat() -> Vec<u8> {
     let _ = writeln!(s, "pgmajfault {major_faults}");
     let _ = writeln!(s, "pgrefill 0");
     let _ = writeln!(s, "pgreuse 0");
-    let _ = writeln!(s, "pgsteal_kswapd 0");
-    let _ = writeln!(s, "pgsteal_direct 0");
-    let _ = writeln!(s, "pgscan_kswapd 0");
-    let _ = writeln!(s, "pgscan_direct 0");
-    let _ = writeln!(s, "pgscan_direct_throttle 0");
-    let _ = writeln!(s, "pgscan_anon 0");
-    let _ = writeln!(s, "pgscan_file 0");
-    let _ = writeln!(s, "pgsteal_anon 0");
-    let _ = writeln!(s, "pgsteal_file 0");
-    let _ = writeln!(s, "zone_reclaim_failed 0");
+    // By whom, then by what the pages held. khugepaged reclaims nothing itself.
+    for (name, by) in [
+        (
+            "pgsteal",
+            [
+                VmEvent::PgstealKswapd,
+                VmEvent::PgstealDirect,
+                VmEvent::PgstealProactive,
+            ],
+        ),
+        (
+            "pgscan",
+            [
+                VmEvent::PgscanKswapd,
+                VmEvent::PgscanDirect,
+                VmEvent::PgscanProactive,
+            ],
+        ),
+    ] {
+        let [kswapd, direct, proactive] = by.map(event);
+        let _ = writeln!(s, "{name}_kswapd {kswapd}\n{name}_direct {direct}");
+        let _ = writeln!(s, "{name}_khugepaged 0\n{name}_proactive {proactive}");
+    }
+    for (name, which) in [
+        ("pgscan_direct_throttle", VmEvent::PgscanDirectThrottle),
+        ("pgscan_anon", VmEvent::PgscanAnon),
+        ("pgscan_file", VmEvent::PgscanFile),
+        ("pgsteal_anon", VmEvent::PgstealAnon),
+        ("pgsteal_file", VmEvent::PgstealFile),
+        ("zone_reclaim_success", VmEvent::ZoneReclaimSuccess),
+        ("zone_reclaim_failed", VmEvent::ZoneReclaimFailed),
+    ] {
+        let _ = writeln!(s, "{name} {}", event(which));
+    }
     let _ = writeln!(s, "pginodesteal 0");
-    let _ = writeln!(s, "slabs_scanned 0");
+    let _ = writeln!(s, "slabs_scanned {}", event(VmEvent::SlabsScanned));
     let _ = writeln!(s, "kswapd_inodesteal 0");
     let _ = writeln!(s, "kswapd_low_wmark_hit_quickly 0");
     let _ = writeln!(s, "kswapd_high_wmark_hit_quickly 0");
-    let _ = writeln!(s, "pageoutrun 0");
+    let _ = writeln!(s, "pageoutrun {}", event(VmEvent::Pageoutrun));
     let _ = writeln!(s, "pgrotated 0");
-    let _ = writeln!(s, "drop_pagecache 0");
-    let _ = writeln!(s, "drop_slab 0");
-    let _ = writeln!(s, "oom_kill 0");
+    let _ = writeln!(s, "drop_pagecache {}", event(VmEvent::DropPagecache));
+    let _ = writeln!(s, "drop_slab {}", event(VmEvent::DropSlab));
+    let _ = writeln!(s, "oom_kill {}", event(VmEvent::OomKill));
     let _ = writeln!(s, "thp_fault_alloc 0");
     let _ = writeln!(s, "thp_fault_fallback 0");
     let _ = writeln!(s, "thp_collapse_alloc 0");
@@ -1859,6 +1889,59 @@ kernel_test_in!(
     "filesystem/procfs/aggregate",
     smoke_vmstat_slab_uses_page_units
 );
+
+/// `/proc/vmstat` has what reclaim counted, under Linux's names.
+fn smoke_vmstat_counts_reclaim() -> TestResult {
+    const LINES: [(&str, VmEvent); 20] = [
+        ("allocstall_normal ", VmEvent::AllocstallNormal),
+        ("allocstall_movable ", VmEvent::AllocstallMovable),
+        ("pgsteal_kswapd ", VmEvent::PgstealKswapd),
+        ("pgsteal_direct ", VmEvent::PgstealDirect),
+        ("pgsteal_proactive ", VmEvent::PgstealProactive),
+        ("pgscan_kswapd ", VmEvent::PgscanKswapd),
+        ("pgscan_direct ", VmEvent::PgscanDirect),
+        ("pgscan_proactive ", VmEvent::PgscanProactive),
+        ("pgscan_direct_throttle ", VmEvent::PgscanDirectThrottle),
+        ("pgscan_anon ", VmEvent::PgscanAnon),
+        ("pgscan_file ", VmEvent::PgscanFile),
+        ("pgsteal_anon ", VmEvent::PgstealAnon),
+        ("pgsteal_file ", VmEvent::PgstealFile),
+        ("zone_reclaim_success ", VmEvent::ZoneReclaimSuccess),
+        ("zone_reclaim_failed ", VmEvent::ZoneReclaimFailed),
+        ("slabs_scanned ", VmEvent::SlabsScanned),
+        ("pageoutrun ", VmEvent::Pageoutrun),
+        ("drop_pagecache ", VmEvent::DropPagecache),
+        ("drop_slab ", VmEvent::DropSlab),
+        ("oom_kill ", VmEvent::OomKill),
+    ];
+    // So that there is something to count.
+    narf_memory::vmstat::count_event(VmEvent::DropSlab, 1);
+    let counts = || LINES.map(|(_, event)| narf_memory::vmstat::events(event));
+    let before = counts();
+    let bytes = gen_vmstat();
+    let after = counts();
+    let Ok(text) = core::str::from_utf8(&bytes) else {
+        return TestResult::Fail("vmstat is not valid UTF-8");
+    };
+    let held = before.iter().zip(&after);
+    for ((name, _), (&before, &after)) in LINES.iter().zip(held) {
+        let value = (text.lines())
+            .find_map(|line| line.strip_prefix(name))
+            .and_then(|value| value.parse::<u64>().ok());
+        if !value.is_some_and(|value| (before..=after).contains(&value)) {
+            return TestResult::Fail("vmstat does not show what reclaim counted");
+        }
+    }
+    let dropped = LINES
+        .iter()
+        .zip(&after)
+        .find(|((name, _), _)| *name == "drop_slab ");
+    if dropped.is_none_or(|(_, count)| *count == 0) {
+        return TestResult::Fail("dropping the kernel's caches is not counted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/procfs/aggregate", smoke_vmstat_counts_reclaim);
 
 /// `/proc/vmstat` publishes the allocator-deadlock counters.
 fn smoke_vmstat_publishes_alloc_deadlock_counters() -> TestResult {

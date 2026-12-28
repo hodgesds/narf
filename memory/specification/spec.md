@@ -365,8 +365,8 @@ pub fn frame::alloc_frame_above_min() -> Result<PhysFrame, FrameAllocError>;
 pub fn frame::alloc_pages_above_min(order: u8) -> Result<PhysFrame, FrameAllocError>;
 /// `cow::is_pinned`, for the owner of a file's pages.
 pub fn frame::frame_is_held(frame: PhysFrame) -> bool;
-/// After a refused allocation of user memory, with no lock held: wait for the
-/// reclaim cycle it asked for. `false`: do not try again.
+/// After a refused allocation of user memory, with no lock held: reclaim, or wait
+/// for the reclaim cycle it asked for. `false`: do not try again.
 pub fn reclaim::wait_to_retry(error: FrameAllocError, waits: u32) -> bool;
 /// The waits of a system call for a page that something else takes: `again`
 /// waits when `probe` found none, and gives up once others took it 16 times in a
@@ -686,6 +686,19 @@ pub fn vmstat::slab_reclaimable_pages(node: Option<usize>) -> u64;
 /// a file in tmpfs on Linux.
 pub fn vmstat::count_secondary_tables(phys: PhysAddr, pages: i64, iommu: bool);
 pub fn frame::count_as_shmem(frame: PhysFrame, order: u8);
+/// What reclaim did since boot (`enum vm_event_item`): stalls of allocations, pages
+/// looked at (`pgscan`) and taken (`pgsteal`) by kswapd, by tasks that need memory
+/// and by request, and of files and anonymous ones; what caches of the kernel were
+/// told to look at, runs of kswapd, writes to `vm.drop_caches`, and OOM kills.
+pub enum vmstat::VmEvent { .. }
+pub fn vmstat::count_event(event: VmEvent, n: u64);
+pub fn vmstat::events(event: VmEvent) -> u64;
+/// Counts the pages of one pass, for `/proc/vmstat` and, through
+/// `MemcgOps::count_reclaim`, for `memory.stat` of the cgroups they are charged to.
+/// Who reclaims goes by the flags of the pass (`KSWAPD`, `DIRECT`, `PROACTIVE`); a
+/// pass with none of them, or with `DROP_CACHES`, is not counted. A pass for a cgroup
+/// counts in `/proc/vmstat` only as `pgscan_anon`, `pgscan_file` and their like.
+pub struct vmstat::ReclaimTally { .. }
 pub fn register_shrinker(shrinker: Shrinker);
 /// The per-shrinker scan token guards `scan` only, never `count`
 /// or another shrinker's scan; a busy shrinker is excluded from
@@ -729,6 +742,16 @@ pub fn drain_pending_kswapd_wakes();
 /// `vm.min_unmapped_ratio` or more cache in the heap than `vm.min_slab_ratio` (5)
 /// leaves it, and is that of the CPU or has none. For callers that hold no lock.
 pub fn node_reclaim(node: usize, zone: Zone) -> usize;
+/// Reclaim by a task whose allocation of user memory was refused with `ticket`
+/// (`try_to_free_pages`, `try_charge_memcg`): 32 pages from the nodes that the
+/// allocation can use, or from the memory cgroup that is full. Returns the pages
+/// freed; 0: wait for kswapd to complete the ticket. Does nothing under a spinlock, in
+/// IRQ or in a scope whose `AllocFlags` forbid it, reclaim itself among them. A task,
+/// but not a thread of the kernel, is held up (0) once half of the node's `min` reserve
+/// is used (`throttle_direct_reclaim`). `may_swap: false` writes nothing and takes
+/// caches alone.
+pub struct direct_reclaim::Caller { pub may_swap: bool, pub kernel_thread: bool }
+pub fn direct_reclaim::direct_reclaim(ticket: ReclaimTicket, caller: Caller) -> usize;
 /// The memory that lies on `node`, for a walk over its frames.
 pub fn node_ranges(node: usize) -> Vec<(u64, u64)>;
 /// Publish bounded allocation-failure work. Concurrent requests for one node
@@ -1083,7 +1106,9 @@ impl UserPagePin {
 ///     leaf is restored, its slot discarded and uncharged, its frame kept,
 ///     no Clear fires for it, and the count excludes it (try_to_unmap_one's
 ///     anon-exclusive back-off). An access_remote write does the same.
-///   - madvise_free does not mark it; pin_user_page drops an existing
+///   - madvise_free does not mark it (the address space remembers that there are
+///     marked pages, so a pass need not look for them where there are none; a pass
+///     for one node leaves the marks on others); pin_user_page drops an existing
 ///     LAZYFREE mark (follow_page_pte's FOLL_TOUCH folio_mark_dirty); and
 ///     discard_lazyfree_pages keeps a pinned page and clears its mark
 ///     (try_to_unmap_one's MADV_FREE reference test). Device writes never
@@ -1480,6 +1505,7 @@ impl AddressSpace {
     pub unsafe fn swap_out_reclaim_plan(
         &self,
         plan: &ReclaimBatchPlan,
+        ctx: &ReclaimCtx, // for whom the pages count
     ) -> SwapBatchReport;
     /// Read one batch of this address space's pages back from an area, for
     /// swapoff; `Ok(false)` at the end of the walk. Pages in transit are

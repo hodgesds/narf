@@ -122,6 +122,8 @@ use crate::writeback::{
 };
 use crate::FsError;
 use narf_memory::memcg::FileReclaimed;
+use narf_memory::reclaim::ReclaimCtx;
+use narf_memory::vmstat::ReclaimTally;
 
 // Allocation under `Inner` (see the module docs) is only deadlock-free while
 // the global allocator never runs a shrinker inline. This is a cross-crate
@@ -357,15 +359,15 @@ fn page_cache_at(index: usize) -> Option<Option<Arc<PageCache>>> {
         .map(|slot| slot.as_ref().and_then(Weak::upgrade))
 }
 
-/// The page cache's part of memory-cgroup reclaim: shed up to `nr` clean pages
-/// charged to cgroup `memcg` and below (0: any). Allocation-free, and does not
-/// wait.
-fn page_cache_reclaim_memcg(memcg: u32, nr: usize, priority: u32) -> FileReclaimed {
-    page_cache_reclaim(None, memcg, nr, priority)
+/// The page cache's part of memory-cgroup reclaim: shed clean pages charged to the
+/// cgroup of `ctx` and below (0: any). Allocation-free, and does not wait.
+fn page_cache_reclaim_memcg(ctx: &ReclaimCtx, priority: u32) -> FileReclaimed {
+    page_cache_reclaim(ctx, ctx.target_pages, priority)
 }
 
-/// [`page_cache_reclaim_memcg`] for the pages that lie on `node`; `None` for all.
-fn page_cache_reclaim(node: Option<usize>, memcg: u32, nr: usize, priority: u32) -> FileReclaimed {
+/// [`page_cache_reclaim_memcg`] for up to `nr` pages, if `ctx` has a node those that
+/// lie there.
+fn page_cache_reclaim(ctx: &ReclaimCtx, nr: usize, priority: u32) -> FileReclaimed {
     let mut total = FileReclaimed::default();
     let mut index = 0;
     while total.freed < nr {
@@ -374,7 +376,7 @@ fn page_cache_reclaim(node: Option<usize>, memcg: u32, nr: usize, priority: u32)
         };
         index += 1;
         if let Some(cache) = cache {
-            let from_cache = cache.shrink_memcg_on(node, memcg, nr - total.freed, priority);
+            let from_cache = cache.shrink_memcg_for(ctx, nr - total.freed, priority);
             total.freed += from_cache.freed;
             total.dirty |= from_cache.dirty;
         }
@@ -384,7 +386,7 @@ fn page_cache_reclaim(node: Option<usize>, memcg: u32, nr: usize, priority: u32)
 
 /// Shrinker `count`: the clean, evictable pages of all live caches; with a node in
 /// `ctx`, those that lie there. Allocation-free.
-fn page_cache_shrinker_count(ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
+fn page_cache_shrinker_count(ctx: &ReclaimCtx) -> usize {
     let last_try = narf_memory::reclaim::ReclaimFlags::LAST_TRY;
     if ctx.node.is_some() || ctx.flags.contains(last_try) {
         // From the counters: no other node's pages are looked at, and a cache whose
@@ -417,12 +419,12 @@ pub fn clean_pages(node: Option<usize>) -> usize {
 /// evicts one folio per cache-lock hold, dropping it outside both locks). The last
 /// try before the OOM killer runs goes through all of every cache, and takes
 /// pages used lately too.
-fn page_cache_shrinker_scan(ctx: &narf_memory::reclaim::ReclaimCtx, nr: usize) -> usize {
+fn page_cache_shrinker_scan(ctx: &ReclaimCtx, nr: usize) -> usize {
     if ctx
         .flags
         .contains(narf_memory::reclaim::ReclaimFlags::LAST_TRY)
     {
-        return page_cache_reclaim(ctx.node, 0, nr, 0).freed;
+        return page_cache_reclaim(ctx, nr, 0).freed;
     }
     let mut freed = 0usize;
     let mut index = 0;
@@ -432,7 +434,7 @@ fn page_cache_shrinker_scan(ctx: &narf_memory::reclaim::ReclaimCtx, nr: usize) -
         };
         index += 1;
         if let Some(cache) = cache {
-            freed = freed.saturating_add(cache.shrink_on(ctx.node, nr - freed));
+            freed = freed.saturating_add(cache.shrink_for(ctx, nr - freed));
         }
     }
     freed
@@ -743,6 +745,14 @@ impl Slot {
         match &self.state {
             SlotState::Resident { folio, .. } => folio.page_count(),
             SlotState::Filling { pages, .. } => *pages,
+        }
+    }
+
+    /// The folio, unless it is still being filled.
+    fn folio(&self) -> Option<&CacheFolio> {
+        match &self.state {
+            SlotState::Resident { folio, .. } => Some(folio.as_ref()),
+            SlotState::Filling { .. } => None,
         }
     }
 
@@ -1803,11 +1813,13 @@ impl PageCache {
     /// [`Self::evict_one_cold_clean`] for a limit that knows no nodes: the nodes
     /// take turns.
     fn evict_one_anywhere(inner: &mut Inner, max_pages: usize) -> (usize, Option<Slot>) {
+        // Nobody is short of memory.
+        let mut tally = ReclaimTally::new(&ReclaimCtx::global(max_pages), true);
         let nodes = inner.clock.nodes.len();
         for _ in 0..nodes {
             let node = inner.clock.next % nodes;
             inner.clock.next = node + 1;
-            let evicted = Self::evict_one_cold_clean(inner, node, max_pages);
+            let evicted = Self::evict_one_cold_clean(inner, node, max_pages, &mut tally);
             if evicted.0 != 0 {
                 return evicted;
             }
@@ -1832,6 +1844,7 @@ impl PageCache {
         inner: &mut Inner,
         node: usize,
         max_pages: usize,
+        tally: &mut ReclaimTally,
     ) -> (usize, Option<Slot>) {
         const MAX_SCAN: usize = 128;
         let ring = &mut inner.clock.nodes[node];
@@ -1843,7 +1856,11 @@ impl PageCache {
                 break;
             };
             let slot = inner.folios.get_mut(&k);
-            match slot.filter(|slot| slot.queued == queued) {
+            let slot = slot.filter(|slot| slot.queued == queued);
+            if let Some(folio) = slot.as_deref().and_then(Slot::folio) {
+                tally.scanned(folio.frame.start_address(), folio.page_count());
+            }
+            match slot {
                 // Stale queue entry (removed, or replaced by a later folio or
                 // ticket with an entry of its own) — drop it.
                 None => {}
@@ -1873,14 +1890,14 @@ impl PageCache {
                 victim = Some(k);
             }
         }
-        victim.map_or((0, None), |key| Self::evict(inner, key))
+        victim.map_or((0, None), |key| Self::evict(inner, key, tally))
     }
 
     /// The clean folio at `key`, which no ring holds any more, leaves the index
     /// through reclaim: its share of `NR_FILE_PAGES` goes, and a stale to-write tag
     /// with it. Returns its pages and the slot, for the caller to drop once it has
     /// released `Inner`.
-    fn evict(inner: &mut Inner, key: PageKey) -> (usize, Option<Slot>) {
+    fn evict(inner: &mut Inner, key: PageKey, tally: &mut ReclaimTally) -> (usize, Option<Slot>) {
         let Some(slot) = inner.folios.remove(&key) else {
             return (0, None);
         };
@@ -1889,8 +1906,9 @@ impl PageCache {
         if !inner.towrite.is_empty() {
             inner.towrite.remove(&key);
         }
-        if let SlotState::Resident { folio, .. } = &slot.state {
+        if let Some(folio) = slot.folio() {
             writeback::node_stat_mod(folio.node(), NodeStat::FilePages, -(pages as i64));
+            tally.stolen(folio.frame.start_address(), pages);
         }
         (pages, Some(slot))
     }
@@ -2656,26 +2674,23 @@ impl PageCache {
     /// no longer spares a page either. The lock is dropped around every
     /// evicted folio's drop, and at least every chunk of the walk.
     pub fn shrink_memcg(&self, memcg: u32, nr: usize, priority: u32) -> FileReclaimed {
-        self.shrink_memcg_on(None, memcg, nr, priority)
+        self.shrink_memcg_for(&ReclaimCtx::for_memcg(memcg, nr), nr, priority)
     }
 
-    /// [`Self::shrink_memcg`] for the pages that lie on `node`; `None` for all.
-    fn shrink_memcg_on(
-        &self,
-        node: Option<usize>,
-        memcg: u32,
-        nr: usize,
-        priority: u32,
-    ) -> FileReclaimed {
+    /// [`Self::shrink_memcg`] for a pass of reclaim, with the cgroup and the node of
+    /// `ctx`.
+    fn shrink_memcg_for(&self, ctx: &ReclaimCtx, nr: usize, priority: u32) -> FileReclaimed {
         let mut total = FileReclaimed::default();
-        let Some(nodes) = self.inner.try_lock().map(|g| g.clock.of(node)) else {
+        let mut tally = ReclaimTally::new(ctx, true);
+        let memcg = ctx.memcg as u32;
+        let Some(nodes) = self.inner.try_lock().map(|g| g.clock.of(ctx.node)) else {
             return total;
         };
         for node in nodes {
             if total.freed >= nr {
                 break;
             }
-            let here = self.shrink_ring(node, memcg, nr - total.freed, priority);
+            let here = self.shrink_ring(node, memcg, nr - total.freed, priority, &mut tally);
             total.freed += here.freed;
             total.dirty |= here.dirty;
         }
@@ -2683,7 +2698,14 @@ impl PageCache {
     }
 
     /// [`Self::shrink_memcg`] for the ring of one node.
-    fn shrink_ring(&self, node: usize, memcg: u32, nr: usize, priority: u32) -> FileReclaimed {
+    fn shrink_ring(
+        &self,
+        node: usize,
+        memcg: u32,
+        nr: usize,
+        priority: u32,
+        tally: &mut ReclaimTally,
+    ) -> FileReclaimed {
         /// Entries looked at under one hold of the lock.
         const CHUNK: usize = 512;
         let mut freed = 0;
@@ -2728,14 +2750,16 @@ impl PageCache {
                         memcg == 0
                             || narf_memory::memcg::frame_within(folio.frame.start_address(), memcg)
                     };
-                    if !dirty && (*to_write || *writeback) {
-                        dirty = within(folio);
+                    let within = within(folio);
+                    dirty |= within && (*to_write || *writeback);
+                    if within {
+                        tally.scanned(folio.frame.start_address(), folio.page_count());
                     }
-                    let takes = Self::evictable(slot, nr - freed) && within(folio);
+                    let takes = within && Self::evictable(slot, nr - freed);
                     if takes && slot.referenced && priority != 0 {
                         slot.referenced = false;
                     } else if takes {
-                        let (pages, slot) = Self::evict(g, key);
+                        let (pages, slot) = Self::evict(g, key, tally);
                         evicted = slot;
                         freed += pages;
                         break;
@@ -2756,16 +2780,18 @@ impl PageCache {
     /// eviction per lock hold, dropped outside the lock: the folio is
     /// solely cache-owned, so its drop returns frames to the buddy.
     pub fn shrink(&self, nr: usize) -> usize {
-        self.shrink_on(None, nr)
+        self.shrink_for(&ReclaimCtx::global(nr), nr)
     }
 
-    /// [`Self::shrink`] for the pages that lie on `node`; `None` for all.
-    pub(crate) fn shrink_on(&self, node: Option<usize>, nr: usize) -> usize {
+    /// [`Self::shrink`] for a pass of reclaim: with a node in `ctx`, the pages that
+    /// lie there.
+    pub(crate) fn shrink_for(&self, ctx: &ReclaimCtx, nr: usize) -> usize {
         // Dirty or mapped folios in one window say nothing about those behind
         // them. Bounded, since the cache's lock is held per window.
         const MAX_EMPTY_WINDOWS: usize = 16;
         let mut freed = 0;
-        let Some(nodes) = self.inner.try_lock().map(|g| g.clock.of(node)) else {
+        let mut tally = ReclaimTally::new(ctx, true);
+        let Some(nodes) = self.inner.try_lock().map(|g| g.clock.of(ctx.node)) else {
             return freed;
         };
         for node in nodes {
@@ -2781,7 +2807,7 @@ impl PageCache {
                     if *windows == 0 || len == 0 {
                         break;
                     }
-                    let evicted = Self::evict_one_cold_clean(&mut g, node, nr - freed);
+                    let evicted = Self::evict_one_cold_clean(&mut g, node, nr - freed, &mut tally);
                     if evicted.0 == 0 {
                         *windows -= 1;
                     }

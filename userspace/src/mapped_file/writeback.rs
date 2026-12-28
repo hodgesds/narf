@@ -2719,6 +2719,7 @@ fn shrink_scan(ctx: &narf_memory::reclaim::ReclaimCtx, nr_pages: usize) -> usize
         return 0;
     }
     let nodes = ctx.node.map_or(u64::MAX, |node| 1 << node);
+    let mut tally = narf_memory::vmstat::ReclaimTally::new(ctx, true);
     let mut freed = 0usize;
     let mut from = 0;
     // One frame at a time, outside the lock.
@@ -2739,6 +2740,8 @@ fn shrink_scan(ctx: &narf_memory::reclaim::ReclaimCtx, nr_pages: usize) -> usize
         };
         freed += 1;
         if let Some(frame) = frame {
+            tally.scanned(frame, PAGES_PER_CACHED_PAGE);
+            tally.stolen(frame, PAGES_PER_CACHED_PAGE);
             narf_memory::free_frame(narf_memory::PhysFrame::new(frame));
         }
     }
@@ -2825,6 +2828,9 @@ pub(super) fn reclaim_mapped(nodes: u64, target: usize) -> usize {
     // At most a batch of pages per call: the flusher yields between calls.
     let target = target.min(BATCH_PAGES);
     let budget = target.saturating_mul(RECLAIM_SCAN_FACTOR);
+    // The flusher does this part of kswapd's work.
+    let pass = narf_memory::reclaim::ReclaimCtx::for_node(0, target);
+    let mut tally = narf_memory::vmstat::ReclaimTally::new(&pass, true);
     let mut chosen: Vec<(SharedFileIdentity, u64, PhysAddr)> = Vec::new();
     if chosen.try_reserve(target.min(budget)).is_err() {
         return 0;
@@ -2853,6 +2859,7 @@ pub(super) fn reclaim_mapped(nodes: u64, target: usize) -> usize {
                 continue;
             }
             looked += 1;
+            tally.scanned(page.phys, PAGES_PER_CACHED_PAGE);
             if page.dirty || page.wb_pins != 0 || page.pending != 0 || page.mappings == 0 {
                 continue;
             }
@@ -2891,6 +2898,7 @@ pub(super) fn reclaim_mapped(nodes: u64, target: usize) -> usize {
         };
         if let Some(frame) = frame {
             freed += 1;
+            tally.stolen(frame, PAGES_PER_CACHED_PAGE);
             narf_memory::free_frame(narf_memory::PhysFrame::new(frame));
         }
     }

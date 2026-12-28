@@ -1449,6 +1449,10 @@ struct RegionTable {
     /// which the ordered scan handles by seeking to the next region.
     #[cfg(target_arch = "x86_64")]
     anon_reclaim_cursor: Cell<u64>,
+    /// Pages may be left that `MADV_FREE` gave up. Without it a pass of reclaim need
+    /// not look for them in all of the address space.
+    #[cfg(target_arch = "x86_64")]
+    lazyfree: Cell<bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -1754,6 +1758,8 @@ impl RegionTable {
             settled: map_count::Settled::default(),
             #[cfg(target_arch = "x86_64")]
             anon_reclaim_cursor: Cell::new(0),
+            #[cfg(target_arch = "x86_64")]
+            lazyfree: Cell::new(false),
         })
     }
 
@@ -1787,6 +1793,8 @@ impl RegionTable {
             settled: map_count::Settled::default(),
             #[cfg(target_arch = "x86_64")]
             anon_reclaim_cursor: Cell::new(0),
+            #[cfg(target_arch = "x86_64")]
+            lazyfree: Cell::new(false),
         }
     }
 
@@ -10990,6 +10998,7 @@ impl AddressSpace {
         let mut collected = 0usize;
         let mut looked = 0usize;
         let mut scope = crate::memcg::SwapScope::new(scan.memcg);
+        let mut tally = scan.tally();
         {
             let table = self.regions.lock();
             let cursor = table.anon_reclaim_cursor.get() & !0xFFF;
@@ -11038,6 +11047,7 @@ impl AddressSpace {
                         // warm page (A was set) is given a second chance — its bit is
                         // cleared and it is skipped this pass; only a cold page
                         // (untouched since the previous pass) starts a reclaim run.
+                        tally.scanned(region.phys[i], 1);
                         // SAFETY: `root` is this space's live identity-reachable root.
                         let cold = unsafe {
                             crate::x86_64::paging::test_and_clear_accessed(root, VirtAddr::new(va))
@@ -11056,6 +11066,7 @@ impl AddressSpace {
                                 break;
                             }
                             looked += 1;
+                            tally.scanned(region.phys[i], 1);
                             next_cursor.set(cva.saturating_add(4096));
                             // SAFETY: `root` is this space's live identity-reachable root.
                             let cold = unsafe {
@@ -11155,6 +11166,7 @@ impl AddressSpace {
         /// Pages looked at under one hold of the region lock.
         const CHUNK: usize = 512;
         let mut scope = crate::memcg::SwapScope::new(scan.memcg);
+        let mut tally = scan.tally();
         for chunk in pages.chunks(CHUNK) {
             // Nothing is allocated under the region lock.
             if out.try_reserve(chunk.len()).is_err() {
@@ -11176,6 +11188,7 @@ impl AddressSpace {
                 {
                     continue;
                 }
+                tally.scanned(region.phys[index], 1);
                 // SAFETY: `root` is this space's live identity-reachable root.
                 let cold = unsafe {
                     crate::x86_64::paging::test_and_clear_accessed(self.root, VirtAddr::new(va))
@@ -11266,6 +11279,23 @@ impl AddressSpace {
         &self,
         base: VirtAddr,
         pages: usize,
+    ) -> Result<usize, crate::swap::SwapError> {
+        // SAFETY: forwarded caller contract.
+        unsafe { self.swap_out_counted_batch(base, pages, None) }
+    }
+
+    /// [`Self::swap_out_private_batch`] for a pass of reclaim whose pages `tally`
+    /// counts.
+    ///
+    /// # Safety
+    ///
+    /// As there.
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn swap_out_counted_batch(
+        &self,
+        base: VirtAddr,
+        pages: usize,
+        tally: Option<&mut crate::vmstat::ReclaimTally>,
     ) -> Result<usize, crate::swap::SwapError> {
         use crate::swap::{SwapError, SwapVictim};
 
@@ -11435,6 +11465,13 @@ impl AddressSpace {
                     if batched {
                         crate::rmap::remove_batch(&rmap_batch);
                     }
+                    if let Some(tally) = tally {
+                        for ((_, phys), _) in
+                            resolved.iter().zip(keep.iter()).filter(|(_, keep)| !**keep)
+                        {
+                            tally.stolen(*phys, 1);
+                        }
+                    }
                 },
             )
         };
@@ -11461,7 +11498,8 @@ impl AddressSpace {
     /// Large ranges are split at the runtime swap batch ceiling. A plan that
     /// names another root, shared/COW/locked backing, or malformed metadata
     /// stops at the first such submission and reports the pages already
-    /// completed; earlier batches remain valid swap entries.
+    /// completed; earlier batches remain valid swap entries. The pages count for
+    /// the pass of `ctx`.
     ///
     /// # Safety
     ///
@@ -11470,7 +11508,9 @@ impl AddressSpace {
     pub unsafe fn swap_out_reclaim_plan(
         &self,
         plan: &crate::reclaim::ReclaimBatchPlan,
+        ctx: &crate::reclaim::ReclaimCtx,
     ) -> crate::swap::SwapBatchReport {
+        let mut tally = crate::vmstat::ReclaimTally::new(ctx, false);
         let mut report = crate::swap::SwapBatchReport {
             planned_pages: plan
                 .ranges
@@ -11505,7 +11545,7 @@ impl AddressSpace {
                 report.submissions = report.submissions.saturating_add(1);
                 // SAFETY: forwarded live-root contract; the callee validates
                 // and transactionally pins every Region backing slot.
-                match unsafe { self.swap_out_private_batch(base, pages) } {
+                match unsafe { self.swap_out_counted_batch(base, pages, Some(&mut tally)) } {
                     Ok(done) => report.swapped_pages = report.swapped_pages.saturating_add(done),
                     Err(error) => {
                         report.error = Some(error);
@@ -14157,6 +14197,9 @@ impl AddressSpace {
                         }
                     }
                 });
+                if marked != 0 {
+                    regions.lazyfree.set(true);
+                }
             }
             if !touched {
                 return Err(AddressSpaceError::Unmapped);
@@ -14183,14 +14226,17 @@ impl AddressSpace {
     /// once `max_pages` have been collected.
     #[cfg(target_arch = "x86_64")]
     pub fn discard_lazyfree_pages(&self, max_pages: usize) -> usize {
-        self.discard_lazyfree_pages_on(None, max_pages)
+        self.discard_lazyfree_pages_for(&crate::reclaim::ReclaimCtx::global(max_pages))
     }
 
-    /// [`Self::discard_lazyfree_pages`] for the pages that lie on `node`; `None`
-    /// for all.
+    /// [`Self::discard_lazyfree_pages`] for the pass of `ctx`: up to its target, of
+    /// the pages that lie on its node if it has one.
     #[cfg(target_arch = "x86_64")]
-    pub fn discard_lazyfree_pages_on(&self, node: Option<usize>, max_pages: usize) -> usize {
-        if self.root.as_u64() == 0 || max_pages == 0 {
+    pub fn discard_lazyfree_pages_for(&self, ctx: &crate::reclaim::ReclaimCtx) -> usize {
+        use crate::x86_64::paging::LazyFree;
+
+        let (node, max_pages) = (ctx.node, ctx.target_pages);
+        if self.root.as_u64() == 0 || max_pages == 0 || !self.regions.lock().lazyfree.get() {
             return 0;
         }
         let mut freed: Vec<crate::frame::PhysFrame> = Vec::new();
@@ -14201,7 +14247,11 @@ impl AddressSpace {
             let mut g = self.regions.lock();
             let root = self.root;
             let mut budget = max_pages;
+            // Given-up pages may be left, or there may be some once a mapping is
+            // not locked any more.
+            let mut left = false;
             g.for_each_overlapping_mut(0, Self::USER_HALF_END, |r| {
+                left |= budget == 0 || r.perms.contains(RegionPerms::LOCKED);
                 if budget == 0 {
                     return;
                 }
@@ -14218,6 +14268,7 @@ impl AddressSpace {
                 // exactly the taken pages.
                 let mut taken: Vec<(PhysAddr, u64)> = Vec::new();
                 if taken.try_reserve(r.phys.allocated_slots()).is_err() {
+                    left = true;
                     return;
                 }
                 for (first, slots) in r.phys.chunks(0, r.phys.len()) {
@@ -14235,11 +14286,17 @@ impl AddressSpace {
                                 VirtAddr::new(rb + (first + window * 64) as u64 * 4096),
                                 run.len() as u64,
                                 |page| {
-                                    pinned & (1 << page) == 0
-                                        && node.is_none_or(|node| {
-                                            let phys = run[page as usize].raw();
-                                            crate::frame::node_for_phys(phys) == node
-                                        })
+                                    let phys = run[page as usize].raw();
+                                    if pinned & (1 << page) != 0 {
+                                        LazyFree::Keep
+                                    } else if node.is_some_and(|node| {
+                                        crate::frame::node_for_phys(phys) != node
+                                    }) {
+                                        left = true;
+                                        LazyFree::Leave
+                                    } else {
+                                        LazyFree::Take
+                                    }
                                 },
                                 |phys, va| taken.push((phys, va.as_u64())),
                             )
@@ -14273,6 +14330,7 @@ impl AddressSpace {
                 }
                 budget = budget.saturating_sub(taken.len());
             });
+            g.lazyfree.set(left);
             // Every discarded lazyfree page zeroed a backing slot above
             // (in-place writes, invisible to the insert/remove accounting
             // primitives).
@@ -14283,6 +14341,12 @@ impl AddressSpace {
             return 0;
         }
         self.flush_region_broadcast(VirtAddr::new(0), Self::USER_HALF_END >> 12);
+        // Linux has them on the lists of file pages, which need no swap either.
+        let mut tally = crate::vmstat::ReclaimTally::new(ctx, true);
+        for frame in &freed {
+            tally.scanned(frame.start_address(), 1);
+            tally.stolen(frame.start_address(), 1);
+        }
         crate::frame::free_frame_batch(&freed);
         freed.len()
     }
