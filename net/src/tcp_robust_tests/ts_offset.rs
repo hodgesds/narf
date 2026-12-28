@@ -5,9 +5,7 @@
 //! The offset that the timestamps of a connection have, in each segment from its
 //! SYN to TIME-WAIT, and what the peer's echoes of them are taken for.
 
-use core::sync::atomic::Ordering;
-
-use narf_lib::sysctl::ipv4::{self as sysctl, TCP_TIMESTAMPS};
+use narf_lib::sysctl::tcp::{self as sysctl, INITIAL};
 
 use super::*;
 use crate::tcp::core::{tsval_now, ConnectOptions};
@@ -110,7 +108,7 @@ fn offset_of_a_life(peer: [u8; 4], rport: u16) -> Result<u32, &'static str> {
 /// is none.
 fn smoke_a_connection_keeps_its_timestamp_offset() -> TestResult {
     on_fresh_stack("tcp-tsoff-life", |peer| {
-        TCP_TIMESTAMPS.store(1, Ordering::Relaxed);
+        INITIAL.timestamps.set(1);
         let offsets = [
             offset_of_a_life(peer, 8_001)?,
             offset_of_a_life(peer, 8_002)?,
@@ -121,7 +119,7 @@ fn smoke_a_connection_keeps_its_timestamp_offset() -> TestResult {
         if same(offsets[0], offsets[1]) && same(offsets[1], offsets[2]) {
             return Err("connections to several ports have one offset");
         }
-        TCP_TIMESTAMPS.store(2, Ordering::Relaxed);
+        INITIAL.timestamps.set(2);
         match same(offset_of_a_life(peer, 8_004)?, 0) {
             true => Ok(()),
             false => Err("tcp_timestamps 2 did not leave the offset out"),
@@ -195,12 +193,12 @@ fn offsets_of_an_accepted_one(
 fn smoke_accepted_connections_have_the_offset_of_their_synack() -> TestResult {
     on_fresh_stack("tcp-tsoff-accept", |peer| {
         const PORT: u16 = 7_970;
-        TCP_TIMESTAMPS.store(1, Ordering::Relaxed);
+        INITIAL.timestamps.set(1);
         let listener = listen(LOCAL, PORT, 4).map_err(|()| "setup: listen failed")?;
         let mut offsets = Vec::new();
         for pport in [45_800, 45_801, 45_802] {
             for cookies in [0, 2] {
-                sysctl::TCP_SYNCOOKIES.store(cookies, Ordering::Relaxed);
+                INITIAL.syncookies.set(cookies);
                 let (synack, data) = offsets_of_an_accepted_one(listener, PORT, peer, pport)?;
                 if !same(synack, data) {
                     return Err("a connection has another offset than its SYN-ACK");

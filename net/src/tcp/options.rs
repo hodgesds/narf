@@ -41,6 +41,8 @@
 
 use alloc::vec::Vec;
 
+use narf_lib::sysctl::tcp::Tunables;
+
 use crate::pkt_tcp::{
     iter_options, TcpOption, OPT_MSS, OPT_NOP, OPT_SACK, OPT_SACK_PERMITTED, OPT_TIMESTAMPS,
     OPT_WINDOW_SCALE,
@@ -48,10 +50,8 @@ use crate::pkt_tcp::{
 
 use super::sack::SackBlock;
 
-/// Window-scale shift count we advertise on SYN. RFC 7323 §2.2
-/// caps at 14. 7 (×128) gives us a 8.4 MB effective receive
-/// window which matches the default 256 KiB socket buffer × the
-/// 16-bit field.
+/// The window scale of an [`OptionsState`] until its connection knows how large its
+/// receive buffer may get (`Tunables::window_scale`).
 pub const DEFAULT_WSCALE: u8 = 7;
 
 /// MTU we assume in absence of an iface override; sender's MSS
@@ -225,12 +225,12 @@ impl OptionsState {
 
     /// Apply the peer's SYN options to our state — called once
     /// when transitioning out of SYN-SENT or SYN-RECEIVED.
-    pub fn negotiate(&mut self, peer: &ParsedOptions, our_offered_wscale: u8) {
+    pub fn negotiate(&mut self, peer: &ParsedOptions, our_offered_wscale: u8, ctl: &Tunables) {
         // A knob that is off means the option is not merely un-offered but
         // un-acceptable: Linux gates `tcp_parse_options` on these sysctls
         // when `!estab`, so an option arriving on a SYN is never recorded and
         // the peer cannot switch back on something this host disabled.
-        let (ws_ok, ts_ok, sack_ok) = narf_lib::sysctl::ipv4::tcp_option_defaults();
+        let (ws_ok, ts_ok, sack_ok) = ctl.options();
         if let Some(m) = peer.mss {
             // RFC 9293 §3.7.1: use the *lower* of the two MSS so a
             // small-MSS link in the path doesn't fragment.
@@ -384,9 +384,9 @@ impl SynOptionPolicy {
         timestamps: true,
     };
 
-    /// What this host will offer on a SYN it originates.
-    pub fn from_sysctls() -> Self {
-        let (wscale, timestamps, sack) = narf_lib::sysctl::ipv4::tcp_option_defaults();
+    /// What a namespace offers on a SYN that it originates.
+    pub fn from_sysctls(ctl: &Tunables) -> Self {
+        let (wscale, timestamps, sack) = ctl.options();
         Self {
             wscale,
             sack,
@@ -522,6 +522,8 @@ pub fn encode_data_options(state: &OptionsState, clock: u32, sack_blocks: &[Sack
 
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests {
+    use narf_lib::sysctl::tcp::INITIAL;
+
     use super::*;
 
     fn parse_finds_all_negotiated_options() -> narf_kernel_test::TestResult {
@@ -542,7 +544,7 @@ mod tests {
             mss: Some(536),
             ..Default::default()
         };
-        state.negotiate(&peer, 7);
+        state.negotiate(&peer, 7, &INITIAL);
         narf_kernel_test::kt_assert_eq!(state.peer_mss, 536);
         narf_kernel_test::TestResult::Pass
     }
@@ -580,7 +582,7 @@ mod tests {
     fn wscale_disabled_if_peer_didnt_offer() -> narf_kernel_test::TestResult {
         let mut state = OptionsState::new();
         let peer = ParsedOptions::default();
-        state.negotiate(&peer, 7);
+        state.negotiate(&peer, 7, &INITIAL);
         narf_kernel_test::kt_assert!(!state.wscale_active);
         narf_kernel_test::kt_assert_eq!(state.our_wscale, 0);
         narf_kernel_test::TestResult::Pass

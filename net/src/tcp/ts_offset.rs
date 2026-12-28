@@ -18,17 +18,16 @@
 //! [`OptionsState::echoed_clock`]: super::options::OptionsState::echoed_clock
 
 use core::net::{IpAddr, SocketAddr};
-use core::sync::atomic::Ordering;
 
-use narf_lib::sysctl::ipv4::TCP_TIMESTAMPS;
+use narf_lib::sysctl::tcp::Tunables;
 
 use super::core::{tcp_ends_hash, tcpv6_ends_hash, Tcb};
 
 /// `secure_tcp_seq_and_ts_off(net, saddr, daddr, sport, dport).ts_off`, for
-/// connections between `local` and `peer`: the half of the hash that the initial
-/// sequence number does not use.
-pub(super) fn between(net_ns_id: u64, local: SocketAddr, peer: SocketAddr) -> u32 {
-    if TCP_TIMESTAMPS.load(Ordering::Relaxed) != 1 {
+/// connections between `local` and `peer` in namespace `net_ns_id`, whose sysctls
+/// are `ctl`: the half of the hash that the initial sequence number does not use.
+pub(super) fn between(ctl: &Tunables, net_ns_id: u64, local: SocketAddr, peer: SocketAddr) -> u32 {
+    if ctl.timestamps.get() != 1 {
         return 0;
     }
     let (sport, dport) = (local.port(), peer.port());
@@ -52,6 +51,7 @@ pub(super) fn of(t: &Tcb) -> u32 {
         false => (t.local_addr.into(), t.remote_addr.into()),
     };
     between(
+        &t.ctl,
         t.net_ns_id,
         SocketAddr::new(local, t.local_port),
         SocketAddr::new(peer, t.remote_port),
@@ -62,11 +62,14 @@ pub(super) fn of(t: &Tcb) -> u32 {
 mod tests {
     use super::*;
     use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
+    use narf_lib::sysctl::tcp;
 
     /// Two ends have one offset, whoever asks and however often. Another port,
     /// address, direction or network namespace has another, and with
-    /// `tcp_timestamps` 0 and 2 there is none.
+    /// `tcp_timestamps` 0 and 2 in the namespace there is none.
     fn each_pair_of_ends_has_an_offset() -> TestResult {
+        // Not a namespace that is there: these are its own values, and nobody else's.
+        let ctl = tcp::of(0x7473_6f66);
         let at = |addr: &str, port| addr.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, port));
         for (a, b, c) in [
             ("192.0.2.1", "192.0.2.7", "192.0.2.8"),
@@ -80,20 +83,19 @@ mod tests {
             next.set_port(40_001);
             let offsets = || {
                 [
-                    between(3, local, peer),
-                    between(3, local, next),
-                    between(3, local, other),
-                    between(3, peer, local),
-                    between(4, local, peer),
+                    between(&ctl, 3, local, peer),
+                    between(&ctl, 3, local, next),
+                    between(&ctl, 3, local, other),
+                    between(&ctl, 3, peer, local),
+                    between(&ctl, 4, local, peer),
                 ]
             };
-            TCP_TIMESTAMPS.store(1, Ordering::Relaxed);
+            ctl.timestamps.set(1);
             let (first, again) = (offsets(), offsets());
-            TCP_TIMESTAMPS.store(2, Ordering::Relaxed);
+            ctl.timestamps.set(2);
             let plain = offsets();
-            TCP_TIMESTAMPS.store(0, Ordering::Relaxed);
+            ctl.timestamps.set(0);
             let off = offsets();
-            TCP_TIMESTAMPS.store(1, Ordering::Relaxed);
             kt_assert_eq!(first, again);
             for (i, one) in first.iter().enumerate() {
                 kt_assert!(!first[..i].contains(one));

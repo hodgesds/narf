@@ -6622,6 +6622,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
     #[cfg(feature = "kernel-test")]
     {
         narf_scheduler::release_boot_tasks();
+        narf_lib::sysctl::tcp::configure_for_tests();
         // The application processors started their ticks before the TSC was
         // calibrated, from a fixed LAPIC count that is 160 us on QEMU: each
         // took over 6000 timer interrupts a second for the whole suite.

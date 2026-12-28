@@ -20,6 +20,7 @@
 //! - [`mib`] — the `TcpExt` counters of `/proc/net/netstat`.
 //! - `ts_offset` — what each pair of ends adds to the timestamp clock.
 //! - `syncookies` — stateless answers of a listener whose SYN queue is full.
+//! - `tunables` — what a connection takes from the sysctls of its namespace.
 //! - [`core`] — TCB struct, the per-segment arrival processor, the
 //!   `tcp_listen` / `tcp_connect` / `tcp_send` / etc. public API.
 //!
@@ -42,3 +43,4 @@ pub mod state_machine;
 mod syncookies;
 mod ts_offset;
 pub mod tstamp;
+mod tunables;

@@ -54,6 +54,7 @@ use narf_lib::tcb_arena::TcbVec;
 use narf_capabilities::{Cap, Grant};
 use narf_lib::errno;
 use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock, IrqSafeSpinLockGuard};
+use narf_lib::sysctl::tcp::Namespace;
 use narf_memory::SockMemcg;
 
 use crate::iface;
@@ -75,8 +76,7 @@ use super::congestion::{
     CcError, CcState, CongestionControl, Cubic, Reno,
 };
 use super::options::{
-    encode_data_options, encode_syn_options, OptionsState, ParsedOptions, SynOptionPolicy,
-    DEFAULT_WSCALE, MIN_MSS,
+    encode_data_options, encode_syn_options, OptionsState, ParsedOptions, SynOptionPolicy, MIN_MSS,
 };
 use super::port_users::{self, PortSharing};
 use super::recovery::{
@@ -158,6 +158,7 @@ use super::sack::{SackBlock, SackBook, SenderScoreboard};
 use super::socket_buf::{RecvBuf, SendBuf, DEFAULT_RCV_BUF, DEFAULT_SND_BUF};
 use super::state_machine::{DropCause, Shutdown, TcpState};
 use super::syncookies;
+use super::tunables;
 
 // ── Configuration constants ─────────────────────────────────────────
 
@@ -171,13 +172,6 @@ pub const DELAYED_ACK_NS: u64 = 40_000_000;
 /// waiting for more bytes before flushing it. Matches
 /// `TCP_NAGLE_OFF` flush latency in practice.
 pub const NAGLE_HOLD_NS: u64 = 40_000_000;
-/// Default `SO_KEEPALIVE` idle time before first probe (2 hours).
-/// RFC 9293 §3.8.4.
-pub const KEEPALIVE_IDLE_NS: u64 = 2 * 60 * 60 * 1_000_000_000u64;
-/// Default keepalive probe interval (75 s).
-pub const KEEPALIVE_INTVL_NS: u64 = 75 * 1_000_000_000;
-/// Default keepalive probe count before drop.
-pub const KEEPALIVE_CNT: u8 = 9;
 /// Records the retransmit queue holds with one segment each. Past that,
 /// segments sent close together share a record, as they share an skb in
 /// Linux: the memory and the walk over the queue stay small however large the
@@ -226,6 +220,8 @@ pub struct Tcb {
     timer: TcpTimerHandle,
     pub id: u32,
     pub net_ns_id: u64,
+    /// `sock_net(sk)->ipv4`: the sysctls of that namespace.
+    pub ctl: Namespace,
     /// [`remove_tcb`] ran: the connection is in no table any more.
     pub removed: bool,
     /// Address family discriminator. IPv4 addresses remain in the compact
@@ -419,6 +415,8 @@ pub struct Tcb {
 
     // ── Keepalive ──
     pub keepalive_enabled: bool,
+    /// `keepalive_time`, `keepalive_intvl` and `keepalive_probes`; 0 takes that of
+    /// the sysctl.
     pub keepalive_idle_ns: u64,
     pub keepalive_intvl_ns: u64,
     pub keepalive_cnt: u8,
@@ -435,11 +433,12 @@ pub struct Tcb {
     pub ack_now: bool,
     pub user_timeout_ns: u64,
     /// `TCP_LINGER2` (`tp->linger2`, seconds): orphan FIN-WAIT-2
-    /// lifetime; negative disables the timeout.
+    /// lifetime; negative disables the timeout, 0 takes `tcp_fin_timeout`.
     pub linger2_secs: i32,
     /// `icsk_syn_retries` (`TCP_SYNCNT`): SYN and SYN-ACK retransmissions; 0
     /// takes `tcp_syn_retries` / `tcp_synack_retries`.
     pub syn_retries: u8,
+    /// `TCP_NOTSENT_LOWAT`; 0 takes `tcp_notsent_lowat`.
     pub notsent_lowat: u32,
     pub thin_linear_timeouts: bool,
     pub defer_accept_secs: u32,
@@ -1225,8 +1224,8 @@ impl Tcb {
         if self.keepalive_enabled
             && matches!(self.state, TcpState::Established | TcpState::CloseWait)
         {
-            let idle = narf_scheduler::narf_time::ns_to_cycles(self.keepalive_idle_ns);
-            let intvl = narf_scheduler::narf_time::ns_to_cycles(self.keepalive_intvl_ns);
+            let idle = narf_scheduler::narf_time::ns_to_cycles(tunables::keepalive_idle_ns(self));
+            let intvl = narf_scheduler::narf_time::ns_to_cycles(tunables::keepalive_intvl_ns(self));
             at(self
                 .last_progress_cycles
                 .saturating_add(idle)
@@ -1311,6 +1310,7 @@ impl Tcb {
             timer: TcpTimerHandle::new(),
             id,
             net_ns_id: 0,
+            ctl: Namespace::Initial,
             removed: false,
             is_ipv6: false,
             v4_mapped: false,
@@ -1358,7 +1358,7 @@ impl Tcb {
             path_mtu6: None,
             ignores_path_mtu: false,
             tx_wait_start_cycles: 0,
-            rtt: recovery::init_rtt(),
+            rtt: RttEstimator::new(),
             retx_queue: VecDeque::new(),
             retx_deadline_cycles: 0,
             rto_count: 0,
@@ -1368,9 +1368,7 @@ impl Tcb {
             cc: default_cc(),
             flightsize: 0,
             scoreboard: SenderScoreboard::new(),
-            rack: super::rack::Rack::with_reordering(
-                narf_lib::sysctl::ipv4::TCP_REORDERING.load(Ordering::Relaxed),
-            ),
+            rack: super::rack::Rack::new(),
             sack_book: SackBook::with_capacity(),
             opts: OptionsState::new(),
             delayed_ack_deadline_cycles: 0,
@@ -1383,9 +1381,9 @@ impl Tcb {
             syn_tsval: None,
             persist_deadline_cycles: 0,
             keepalive_enabled: false,
-            keepalive_idle_ns: KEEPALIVE_IDLE_NS,
-            keepalive_intvl_ns: KEEPALIVE_INTVL_NS,
-            keepalive_cnt: KEEPALIVE_CNT,
+            keepalive_idle_ns: 0,
+            keepalive_intvl_ns: 0,
+            keepalive_cnt: 0,
             keepalive_probes_sent: 0,
             last_progress_cycles: 0,
             nagle_enabled: true,
@@ -1393,9 +1391,9 @@ impl Tcb {
             quickack_left: 0,
             ack_now: false,
             user_timeout_ns: 0,
-            linger2_secs: 60,
+            linger2_secs: 0,
             syn_retries: 0,
-            notsent_lowat: u32::MAX,
+            notsent_lowat: 0,
             thin_linear_timeouts: false,
             defer_accept_secs: 0,
             defer_accept_listener: None,
@@ -1523,7 +1521,9 @@ impl Tcb {
 
     pub fn with_net_ns(mut self, net_ns_id: u64) -> Self {
         self.net_ns_id = net_ns_id;
+        self.ctl = narf_lib::sysctl::tcp::of(net_ns_id);
         self.mem.set_net_ns(net_ns_id);
+        tunables::init_sock(&mut self);
         if self.is_ipv6 {
             self.path_mtu6 = crate::ipv6_stack::path_mtu_to(net_ns_id, &self.remote_addr6);
         }
@@ -1568,7 +1568,7 @@ impl Tcb {
                     || self.fin_sent
                     || (self.mem_wait_deadline_cycles == 0
                         && self.send_buf.len() < self.send_buf.limit
-                        && self.send_buf.unsent_len() < self.notsent_lowat as usize)
+                        && self.send_buf.unsent_len() < tunables::notsent_lowat(self) as usize)
             }
             TcpState::SynSent | TcpState::SynReceived => self.sk_err != 0,
             // Every other state makes send_errno return EPIPE immediately.
@@ -2304,10 +2304,9 @@ enum SynAdmission {
 /// nothing. The check and the charge are one critical section, so concurrent
 /// SYNs cannot over-admit.
 fn admit_syn(listen_arc: &Arc<IrqSafeSpinLock<Tcb>>, reopens: bool) -> SynAdmission {
-    use narf_lib::sysctl::ipv4::{TCP_MAX_SYN_BACKLOG, TCP_SYNCOOKIES};
-    let syncookies = TCP_SYNCOOKIES.load(Ordering::Relaxed);
-    let max_syn_backlog = i64::from(TCP_MAX_SYN_BACKLOG.load(Ordering::Relaxed));
     let mut l = listen_arc.lock();
+    let syncookies = l.ctl.syncookies.unsigned();
+    let max_syn_backlog = i64::from(l.ctl.max_syn_backlog.int());
     if l.state != TcpState::Listen || l.listen_stopped {
         return SynAdmission::Drop;
     }
@@ -2448,7 +2447,7 @@ fn synack_retry_limit(arc: &Arc<IrqSafeSpinLock<Tcb>>) -> Option<u32> {
     let listener = lookup_tcb(parent?)?;
     let l = listener.lock();
     let mut limit = match l.syn_retries {
-        0 => narf_lib::sysctl::ipv4::TCP_SYNACK_RETRIES.load(Ordering::Relaxed),
+        0 => l.ctl.synack_retries.unsigned(),
         retries => u32::from(retries),
     };
     if l.syn_queue_len * 2 > l.backlog.max(8) {
@@ -2486,11 +2485,14 @@ fn cookie_check(
     hdr: &TcpHeader,
     parsed: &ParsedOptions,
 ) -> Option<OptionsState> {
-    if narf_lib::sysctl::ipv4::TCP_SYNCOOKIES.load(Ordering::Relaxed) == 0 {
+    let (ctl, overflow) = {
+        let l = listen_arc.lock();
+        (l.ctl.clone(), l.synq_overflow_ns)
+    };
+    if !ctl.syncookies.is_on() {
         return None;
     }
     // `tcp_synq_no_recent_overflow`.
-    let overflow = listen_arc.lock().synq_overflow_ns;
     let now = narf_scheduler::narf_time::monotonic_ns();
     if overflow == 0 || now.saturating_sub(overflow) > syncookies::TCP_SYNCOOKIE_VALID_NS {
         return None;
@@ -2503,7 +2505,7 @@ fn cookie_check(
         None => Mib::SyncookiesFailed,
     };
     mib::count(&listen_arc.lock(), counter, 1);
-    syncookies::decode_options(parsed, mss?, DEFAULT_WSCALE)
+    syncookies::decode_options(parsed, mss?, ctl.window_scale(), &ctl)
 }
 
 /// Whether the ACK that the half-open child `arc` refuses returns a cookie.
@@ -3173,7 +3175,7 @@ pub fn snapshot_in(net_ns_id: u64) -> alloc::vec::Vec<TcbSnapshot> {
             } else if t.persist_deadline_cycles != 0 {
                 (4, t.persist_deadline_cycles)
             } else if t.keepalive_enabled {
-                let idle = narf_scheduler::narf_time::ns_to_cycles(t.keepalive_idle_ns);
+                let idle = narf_scheduler::narf_time::ns_to_cycles(tunables::keepalive_idle_ns(&t));
                 (2, t.last_progress_cycles.wrapping_add(idle))
             } else if t.time_wait_deadline_cycles != 0 {
                 (3, t.time_wait_deadline_cycles)
@@ -3358,7 +3360,7 @@ pub fn listen_on_in(
     // `net.core.somaxconn` caps the backlog, as `__sys_listen_socket` does
     // before handing it to the protocol. The AF_INET path in `narf-userspace`
     // routes its listen here too, so this is the one place it has to happen.
-    let backlog = narf_lib::sysctl::ipv4::clamp_backlog(backlog);
+    let backlog = narf_lib::sysctl::tcp::of(net_ns_id).clamp_backlog(backlog);
     let mut tcb = Tcb::new_listener(id, local_addr, local_port, backlog).with_net_ns(net_ns_id);
     tcb.oif = oif;
     let (id, arc) = install_tcb(tcb);
@@ -3398,7 +3400,7 @@ pub fn listen_inet6_in(
     v6only: bool,
 ) -> Result<u32, ()> {
     let id = fresh_tcb_id();
-    let backlog = narf_lib::sysctl::ipv4::clamp_backlog(backlog);
+    let backlog = narf_lib::sysctl::tcp::of(net_ns_id).clamp_backlog(backlog);
     let mut tcb = match core::net::Ipv6Addr::from(local_addr).to_ipv4_mapped() {
         Some(addr) => Tcb::new_listener(id, addr.octets(), local_port, backlog),
         None => Tcb::new_listener6(id, local_addr, local_port, backlog),
@@ -3416,7 +3418,8 @@ pub fn listen_inet6_in(
 /// changes.
 pub fn set_backlog(id: u32, backlog: usize) {
     if let Some(arc) = lookup_tcb(id) {
-        arc.lock().backlog = narf_lib::sysctl::ipv4::clamp_backlog(backlog);
+        let mut t = arc.lock();
+        t.backlog = t.ctl.clamp_backlog(backlog);
     }
 }
 
@@ -3668,10 +3671,11 @@ pub fn connect_wait(id: u32, options: ConnectOptions) -> Result<u32, i32> {
             _ => Err(errno::ECONNABORTED as i32),
         };
     };
+    let ctl = arc.lock().ctl.clone();
     // The SYN timer ends the attempt (`tcp_write_timeout`). This bound is
     // for a caller whose timers do not run, so it leaves a second over.
     let deadline = narf_scheduler::narf_time::Deadline::after_ns(
-        recovery::syn_timeout_ns(options.syn_retries).saturating_add(1_000_000_000),
+        recovery::syn_timeout_ns(options.syn_retries, &ctl).saturating_add(1_000_000_000),
     );
     let _ = narf_scheduler::responsive_spin_until(
         || {
@@ -4044,11 +4048,12 @@ fn loopback_segment_passes(
     ack: u32,
     flags: u8,
 ) -> bool {
-    let tsval_now = || tsval_now().wrapping_add(super::ts_offset::between(net_ns_id, from, to));
     let (options, window) = if flags & FLAG_SYN != 0 {
-        let policy = SynOptionPolicy::from_sysctls();
+        let ctl = narf_lib::sysctl::tcp::of(net_ns_id);
+        let policy = SynOptionPolicy::from_sysctls(&ctl);
         let mss = u16::MAX - 40;
-        let options = encode_syn_options(mss, DEFAULT_WSCALE, tsval_now(), 0, policy);
+        let tsval = tsval_now().wrapping_add(super::ts_offset::between(&ctl, net_ns_id, from, to));
+        let options = encode_syn_options(mss, ctl.window_scale(), tsval, 0, policy);
         (options, u16::MAX)
     } else {
         (Vec::new(), 0)
@@ -4380,10 +4385,11 @@ fn send_now(
             return Ok(0);
         }
         let queued = t.send_buf.unsent_len().min(u32::MAX as usize) as u32;
-        if queued >= t.notsent_lowat {
+        let lowat = tunables::notsent_lowat(&t);
+        if queued >= lowat {
             return Err(errno::EAGAIN as i32);
         }
-        let room = t.notsent_lowat.saturating_sub(queued) as usize;
+        let room = (lowat - queued) as usize;
         let n = super::mem::queue_to_send(&mut t, &buf[..buf.len().min(room)]);
         if let (true, Some((sk, sockc))) = (n > 0, tstamp) {
             let write_seq = t
@@ -4867,7 +4873,7 @@ pub const fn fin_wait2_timeout_ns(linger2_secs: i32) -> Option<u64> {
 
 fn arm_orphan_fin_wait2(t: &mut Tcb) {
     if t.orphan && t.state == TcpState::FinWait2 && t.time_wait_deadline_cycles == 0 {
-        if let Some(ns) = fin_wait2_timeout_ns(t.linger2_secs) {
+        if let Some(ns) = tunables::fin_time_ns(t) {
             if ns <= TIME_WAIT_NS {
                 // `tcp_time_wait(sk, TCP_FIN_WAIT2, tmo)`: no socket is left.
                 t.orphan_mark = None;
@@ -4903,7 +4909,7 @@ pub fn setsockopt_int(id: u32, opt: i32, val: i32) -> Result<(), ()> {
             t.tcp_timer_reduce();
         }
         TCP_KEEPCNT => {
-            t.keepalive_cnt = val.clamp(1, 255) as u8;
+            t.keepalive_cnt = val.clamp(0, 255) as u8;
         }
         TCP_USER_TIMEOUT => {
             t.user_timeout_ns = (val as u64).saturating_mul(1_000_000);
@@ -5020,16 +5026,16 @@ pub fn getsockopt_int(id: u32, opt: i32) -> Result<i32, ()> {
     let v = match opt {
         TCP_NODELAY => (!t.nagle_enabled) as i32,
         TCP_KEEPALIVE => t.keepalive_enabled as i32,
-        TCP_KEEPIDLE => (t.keepalive_idle_ns / 1_000_000_000) as i32,
-        TCP_KEEPINTVL => (t.keepalive_intvl_ns / 1_000_000_000) as i32,
-        TCP_KEEPCNT => t.keepalive_cnt as i32,
+        TCP_KEEPIDLE => (tunables::keepalive_idle_ns(&t) / 1_000_000_000) as i32,
+        TCP_KEEPINTVL => (tunables::keepalive_intvl_ns(&t) / 1_000_000_000) as i32,
+        TCP_KEEPCNT => i32::from(tunables::keepalive_probes(&t)),
         TCP_USER_TIMEOUT => (t.user_timeout_ns / 1_000_000) as i32,
-        TCP_LINGER2 => t.linger2_secs,
+        TCP_LINGER2 => tunables::linger2_secs(&t),
         TCP_MAXSEG => t.opts.our_mss as i32,
         TCP_QUICKACK => (t.quickack_left > 0) as i32,
         TCP_CORK => t.cork_enabled as i32,
         TCP_SYNCNT => match t.syn_retries {
-            0 => narf_lib::sysctl::ipv4::TCP_SYN_RETRIES.load(Ordering::Relaxed) as i32,
+            0 => t.ctl.syn_retries.int(),
             n => i32::from(n),
         },
         TCP_RTO_MAX_MS => (t.rtt.rto_max_ns / 1_000_000) as i32,
@@ -5688,7 +5694,8 @@ fn build_tcb_frame(
 fn take_syn_options(t: &mut Tcb, parsed: &ParsedOptions) {
     let least = if t.is_ipv6 { 1280 - 60 } else { MIN_MSS };
     t.opts.peer_mss = least.min(t.opts.our_mss);
-    t.opts.negotiate(parsed, DEFAULT_WSCALE);
+    let wscale = t.opts.our_wscale;
+    t.opts.negotiate(parsed, wscale, &t.ctl);
     if let Some((tsval, _)) = parsed.timestamps {
         t.opts
             .store_ts_recent(tsval, narf_scheduler::narf_time::now_cycles());
@@ -5742,15 +5749,21 @@ fn emit_syn(arc: &Arc<IrqSafeSpinLock<Tcb>>, ack_too: bool, our_ts: u32) -> bool
     let Some(iface) = iface_for_tcb(&arc.lock()) else {
         return false;
     };
-    let (our_iss, ack, mut mss, our_wscale, peer_tsval, negotiated) = {
+    let (our_iss, ack, mut mss, our_wscale, peer_tsval, policy) = {
         let t = arc.lock();
         (
             t.iss,
             t.rcv_nxt,
             t.opts.our_mss,
-            DEFAULT_WSCALE,
+            t.opts.our_wscale,
             t.opts.ts_recent,
-            SynOptionPolicy::for_synack(&t.opts),
+            // A SYN offers whatever the sysctls allow. A SYN-ACK may only echo what
+            // the peer's SYN carried — `negotiate` ran before this and already
+            // applied those same sysctls to it.
+            match ack_too {
+                true => SynOptionPolicy::for_synack(&t.opts),
+                false => SynOptionPolicy::from_sysctls(&t.ctl),
+            },
         )
     };
     if arc.lock().is_ipv6 {
@@ -5761,14 +5774,6 @@ fn emit_syn(arc: &Arc<IrqSafeSpinLock<Tcb>>, ack_too: bool, our_ts: u32) -> bool
     // sequence number. A wrong TSecr makes a strict peer (a real Linux
     // host over tap; SLIRP regenerates timestamps so it masked this)
     // reject the SYN-ACK and RST the handshake.
-    // A SYN offers whatever the sysctls allow. A SYN-ACK may only echo what
-    // the peer's SYN carried — `negotiate` ran before this and already
-    // applied those same sysctls to it.
-    let policy = if ack_too {
-        negotiated
-    } else {
-        SynOptionPolicy::from_sysctls()
-    };
     let opts = encode_syn_options(
         mss,
         our_wscale,
@@ -6073,7 +6078,7 @@ fn mstamp_us() -> u64 {
 /// time `copied` bytes were handed to the application. A reader that takes
 /// more per round trip than the round before gets a larger receive window,
 /// up to `tcp_rmem[2]`, so the sender's rate is bounded by the path rather
-/// than by `DEFAULT_RCV_BUF / RTT`. The new limit is advertised by the
+/// than by the first buffer. The new limit is advertised by the
 /// window update the caller already sends when the window opened by an MSS.
 fn rcv_space_adjust(t: &mut Tcb, copied: usize) {
     t.rcv_space.copied = t.rcv_space.copied.wrapping_add(copied as u32);
@@ -6083,7 +6088,7 @@ fn rcv_space_adjust(t: &mut Tcb, copied: usize) {
     let limit = t.recv_buf.limit.min(u32::MAX as usize) as u32;
     let Some(grown) = t
         .rcv_space
-        .adjust(mstamp_us(), inq, ooo_span, advmss, limit)
+        .adjust(mstamp_us(), inq, ooo_span, advmss, limit, &t.ctl)
     else {
         return;
     };
@@ -6659,9 +6664,9 @@ fn tick_keepalive(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         let t = arc.lock();
         (
             t.keepalive_enabled,
-            t.keepalive_idle_ns,
-            t.keepalive_intvl_ns,
-            t.keepalive_cnt,
+            tunables::keepalive_idle_ns(&t),
+            tunables::keepalive_intvl_ns(&t),
+            tunables::keepalive_probes(&t),
             t.keepalive_probes_sent,
             t.last_progress_cycles,
             t.state,
@@ -7038,7 +7043,7 @@ fn pump_send_queued_once(
                         t.cong.effective_cwnd(),
                         t.cong.ssthresh,
                         t.rtt.srtt_ns / 1000,
-                        narf_lib::sysctl::ipv4::TCP_LIMIT_OUTPUT_BYTES.load(Ordering::Relaxed),
+                        t.ctl.limit_output_bytes.unsigned(),
                     );
                     // "Always send skb if rtx queue is empty or has one
                     // skb": never wait for completions that may be late
@@ -8432,8 +8437,7 @@ fn ack_check(t: &mut Tcb, ack: u32) -> AckCheck {
 /// without pause.
 fn oow_rate_limited(t: &mut Tcb, skipped: Mib) -> bool {
     let now = narf_scheduler::narf_time::now_cycles().max(1);
-    let gap =
-        narf_scheduler::narf_time::ns_to_cycles(narf_lib::sysctl::ipv4::tcp_invalid_ratelimit_ns());
+    let gap = narf_scheduler::narf_time::ns_to_cycles(t.ctl.invalid_ratelimit_ns());
     if t.last_oow_ack_cycles != 0 && now.wrapping_sub(t.last_oow_ack_cycles) < gap {
         mib::count(t, skipped, 1);
         return true;
@@ -8466,35 +8470,21 @@ fn answer_unacceptable(
 }
 
 /// `tcp_send_challenge_ack`: our current ACK, within the limits of the
-/// connection (`net.ipv4.tcp_invalid_ratelimit`) and of the host
+/// connection (`net.ipv4.tcp_invalid_ratelimit`) and of the namespace
 /// (`net.ipv4.tcp_challenge_ack_limit`).
 fn send_challenge_ack(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
-    let limited = oow_rate_limited(&mut arc.lock(), Mib::AckSkippedChallenge);
-    if !limited && challenge_ack_allowed() {
-        mib::count(&arc.lock(), Mib::ChallengeAck, 1);
+    let allowed = {
+        let mut t = arc.lock();
+        let allowed = !oow_rate_limited(&mut t, Mib::AckSkippedChallenge)
+            && tunables::challenge_ack_allowed(&t.ctl);
+        if allowed {
+            mib::count(&t, Mib::ChallengeAck, 1);
+        }
+        allowed
+    };
+    if allowed {
         send_ack(arc, 0);
     }
-}
-
-/// Take one of the challenge ACKs the host may send this second. How many
-/// that is varies around the limit from second to second, so that nobody can
-/// tell from it how many were sent.
-fn challenge_ack_allowed() -> bool {
-    /// The second, and what is left of its challenge ACKs.
-    static BUDGET: IrqSafeSpinLock<(u64, u32)> = IrqSafeSpinLock::new((u64::MAX, 0));
-    let limit = narf_lib::sysctl::ipv4::TCP_CHALLENGE_ACK_LIMIT.load(Ordering::Relaxed);
-    if limit >= i32::MAX as u32 {
-        return true;
-    }
-    let second = narf_scheduler::narf_time::monotonic_ns() / 1_000_000_000;
-    let mut budget = BUDGET.lock();
-    if budget.0 != second {
-        let spread = crate::ip_output::get_random_u32_below(limit);
-        *budget = (second, limit.div_ceil(2) + spread);
-    }
-    let allowed = budget.1 > 0;
-    budget.1 = budget.1.saturating_sub(1);
-    allowed
 }
 
 /// [`check_req`]'s verdict on a segment.
@@ -8642,7 +8632,7 @@ fn answers_our_syn(t: &mut Tcb, hdr: &TcpHeader, tsecr: Option<u32>) -> bool {
         recovery::hasten_syn(t);
         return false;
     }
-    let (_, ts_ok, _) = narf_lib::sysctl::ipv4::tcp_option_defaults();
+    let (_, ts_ok, _) = t.ctl.options();
     if let (true, Some(echo), Some((first, _))) = (ts_ok, tsecr, t.syn_tsval) {
         if echo != 0 && !between(t.opts.tsval(echo), first, t.opts.tsval(tsval_now())) {
             mib::count(t, Mib::PawsActive, 1);
@@ -8839,7 +8829,7 @@ fn handle_in_syn_received(
     let bare = seg_len(hdr, payload.len()) == 0;
     if let Some(listener) = half_open_on.and_then(lookup_tcb) {
         if acceptq_overflows(&listener, bare) {
-            if narf_lib::sysctl::ipv4::TCP_ABORT_ON_OVERFLOW.load(Ordering::Relaxed) != 0 {
+            if arc.lock().ctl.abort_on_overflow.is_on() {
                 mib::count(&arc.lock(), Mib::EmbryonicRsts, 1);
                 reset_and_remove_child(arc, None);
             } else {
@@ -9492,7 +9482,7 @@ fn handle_ack(
     {
         let mss = send_mss(&t);
         let cwnd = t.cong.effective_cwnd();
-        if let Some(limit) = super::autotune::sndbuf_for(cwnd, mss, t.send_buf.limit) {
+        if let Some(limit) = super::autotune::sndbuf_for(cwnd, mss, t.send_buf.limit, &t.ctl) {
             t.send_buf.limit = limit;
         }
     }
@@ -9634,7 +9624,7 @@ fn resend_segment(arc: &Arc<IrqSafeSpinLock<Tcb>>, tail: Option<u32>) -> bool {
 /// `tcp_dsack_set`: `block` arrived twice, and the next segment we send says
 /// so (RFC 2883).
 fn dsack_set(t: &mut Tcb, block: SackBlock) {
-    let on = narf_lib::sysctl::ipv4::TCP_DSACK.load(Ordering::Relaxed) != 0;
+    let on = t.ctl.dsack.is_on();
     if !on || !t.opts.sack_active {
         return;
     }
