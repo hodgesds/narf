@@ -7,8 +7,7 @@
 //!
 //! What the stack asks for is in [`super::ipv4`], and those have a file under
 //! `net.ipv4.conf`. A device has the others too: they are kept as they were set, and shown.
-//! `conf.all` and `conf.default` hold for the machine; each device has its own values, and
-//! so has the `lo` of each network namespace.
+//! Each network namespace has its `conf.all`, its `conf.default` and its `lo`.
 
 use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
@@ -72,7 +71,7 @@ const fn cells(values: [u32; MAX]) -> [AtomicU32; MAX] {
     cells
 }
 
-/// `conf.all` and `conf.default`, but for what [`ipv4`] has.
+/// `conf.all` and `conf.default` of the initial namespace, but for what [`ipv4`] has.
 static ALL: [AtomicU32; MAX] = cells(compiled(false));
 static DEFAULT: [AtomicU32; MAX] = cells(compiled(true));
 
@@ -112,37 +111,54 @@ impl Key {
     }
 }
 
+/// `net->ipv4.devconf_all`, `net->ipv4.devconf_dflt`.
+#[derive(Clone, Copy, Debug)]
+struct NetConf {
+    all: [u32; MAX],
+    default: [u32; MAX],
+}
+
+impl NetConf {
+    /// Those of the initial namespace.
+    fn initial() -> Self {
+        Self {
+            all: core::array::from_fn(|at| all_cell(at).load(Ordering::Relaxed)),
+            default: core::array::from_fn(|at| default_cell(at).load(Ordering::Relaxed)),
+        }
+    }
+}
+
 /// `in_dev->cnf`.
 #[derive(Clone, Copy, Debug)]
 struct DevConf {
+    net_ns_id: u64,
     values: [u32; MAX],
     /// `cnf->state`: a bit for each that was set for the device alone, which another
     /// `conf.default` no longer changes.
     set: u64,
 }
 
-/// `inetdev_init`, `inetdev_event`: what a device starts with.
-fn seeded(iface: &str) -> DevConf {
-    let mut conf = DevConf {
-        values: core::array::from_fn(|at| default_cell(at).load(Ordering::Relaxed)),
-        set: 0,
-    };
-    if iface == "lo" {
-        for key in [Key::NoXfrm, Key::NoPolicy] {
-            conf.values[key.at()] = 1;
-        }
-        // It has its address from the start ([`settle`]).
-        conf.set = u64::MAX;
-    }
-    conf
+/// What the settings of a namespace and of its `lo` take, for its maker to be charged.
+pub const NAMESPACE_MEMORY: usize = size_of::<NetConf>() + size_of::<DevConf>();
+/// The same for a device.
+pub const DEVICE_MEMORY: usize = size_of::<DevConf>();
+
+struct State {
+    /// Those of the namespaces but the initial one.
+    nets: BTreeMap<u64, NetConf>,
+    /// By the kernel's own name of the device ([`key_of`]).
+    devices: BTreeMap<String, DevConf>,
 }
 
-/// The settings of the devices that are there, by the kernel's own names ([`key_of`]).
-/// Absent means what `conf.default` says.
-static DEVICES: SharedRegistryLock<BTreeMap<String, DevConf>> =
-    SharedRegistryLock::new(BTreeMap::new());
+/// Whoever registers a device or makes a namespace, its values are read in every
+/// protection domain: what is allocated under this lock is shared.
+static STATE: SharedRegistryLock<State> = SharedRegistryLock::new(State {
+    nets: BTreeMap::new(),
+    devices: BTreeMap::new(),
+});
 
-/// What the name of every namespace's own `lo` begins with in [`DEVICES`], before its number.
+/// What the name of every namespace's own `lo` begins with among the devices, before its
+/// number.
 const OWN_LO: &str = "lo::";
 
 /// The `lo` of another namespace than the initial one goes by a key of its own.
@@ -154,19 +170,76 @@ fn key_of(net_ns_id: u64, iface: &str) -> Cow<'_, str> {
     }
 }
 
-/// Devices whose own `rp_filter`, and whose `ignore_routes_with_linkdown`, is not 0: a
+/// Devices whose own `rp_filter`, and whose `ignore_routes_with_linkdown`, is not 0, and
+/// the namespaces but the initial one where that is so for all or for new devices: a
 /// packet looks for no device while there is none, as at first.
 pub(super) static RP_FILTER_DEVICES: AtomicU32 = AtomicU32::new(0);
 pub(super) static IGNORE_LINKDOWN_DEVICES: AtomicU32 = AtomicU32::new(0);
 
-/// Count those again.
-fn count(devices: &BTreeMap<String, DevConf>) {
-    for (key, cell) in [
-        (Key::RpFilter, &RP_FILTER_DEVICES),
-        (Key::IgnoreLinkdown, &IGNORE_LINKDOWN_DEVICES),
-    ] {
-        let on = devices.values().filter(|conf| conf.values[key.at()] != 0);
-        cell.store(on.count() as u32, Ordering::Release);
+impl State {
+    fn net(&self, net_ns_id: u64) -> NetConf {
+        let own = self.nets.get(&net_ns_id).copied();
+        own.unwrap_or_else(NetConf::initial)
+    }
+
+    fn all(&self, net_ns_id: u64, at: usize) -> u32 {
+        let own = self.nets.get(&net_ns_id).map(|net| net.all[at]);
+        own.unwrap_or_else(|| all_cell(at).load(Ordering::Relaxed))
+    }
+
+    /// Returns the value before, `None` where the namespace is gone.
+    fn set_all(&mut self, net_ns_id: u64, at: usize, v: u32) -> Option<u32> {
+        if net_ns_id == 0 {
+            return Some(all_cell(at).swap(v, Ordering::Relaxed));
+        }
+        let net = self.nets.get_mut(&net_ns_id)?;
+        Some(core::mem::replace(&mut net.all[at], v))
+    }
+
+    /// The same for `conf.default`.
+    fn set_default(&mut self, net_ns_id: u64, at: usize, v: u32) -> Option<u32> {
+        if net_ns_id == 0 {
+            return Some(default_cell(at).swap(v, Ordering::Relaxed));
+        }
+        let net = self.nets.get_mut(&net_ns_id)?;
+        Some(core::mem::replace(&mut net.default[at], v))
+    }
+
+    /// `inetdev_init`, `inetdev_event`: what a device of the namespace starts with.
+    fn seeded(&self, net_ns_id: u64, iface: &str) -> DevConf {
+        let mut conf = DevConf {
+            net_ns_id,
+            values: self.net(net_ns_id).default,
+            set: 0,
+        };
+        if iface == "lo" {
+            for key in [Key::NoXfrm, Key::NoPolicy] {
+                conf.values[key.at()] = 1;
+            }
+            // It has its address from the start ([`settle`]).
+            conf.set = u64::MAX;
+        }
+        conf
+    }
+
+    /// The device as it is, or as it would start.
+    fn device(&self, net_ns_id: u64, iface: &str) -> DevConf {
+        let known = self.devices.get(&*key_of(net_ns_id, iface)).copied();
+        known.unwrap_or_else(|| self.seeded(net_ns_id, iface))
+    }
+
+    /// Count again what [`RP_FILTER_DEVICES`] and [`IGNORE_LINKDOWN_DEVICES`] count.
+    fn count(&self) {
+        for (key, cell) in [
+            (Key::RpFilter, &RP_FILTER_DEVICES),
+            (Key::IgnoreLinkdown, &IGNORE_LINKDOWN_DEVICES),
+        ] {
+            let at = key.at();
+            let devices = self.devices.values().filter(|dev| dev.values[at] != 0);
+            let nets = self.nets.values();
+            let nets = nets.filter(|net| net.all[at] != 0 || net.default[at] != 0);
+            cell.store((devices.count() + nets.count()) as u32, Ordering::Release);
+        }
     }
 }
 
@@ -177,21 +250,28 @@ pub fn device(iface: &str, key: Key) -> u32 {
 
 /// [`device`] for a device of namespace `net_ns_id`.
 pub fn device_in(net_ns_id: u64, iface: &str, key: Key) -> u32 {
-    let value = |conf: &DevConf| conf.values[key.at()];
-    let known = DEVICES.lock().get(&*key_of(net_ns_id, iface)).map(value);
-    known.unwrap_or_else(|| value(&seeded(iface)))
+    STATE.lock().device(net_ns_id, iface).values[key.at()]
+}
+
+/// The value of `key` for all devices of the namespace that `iface` is in, and its own
+/// (`IN_DEV_ORCONF`, `IN_DEV_MAXCONF`).
+pub(super) fn both(iface: &str, key: Key) -> (u32, u32) {
+    let state = STATE.lock();
+    let dev = state.device(0, iface);
+    let all = state.all(dev.net_ns_id, key.at());
+    (all, dev.values[key.at()])
 }
 
 /// Set the value at `at` of the device `iface` alone (`ipv4_devconf_set`). Returns the one
 /// that it had.
 fn set_at(net_ns_id: u64, iface: &str, at: usize, v: u32) -> u32 {
-    let mut devices = DEVICES.lock();
-    let conf = devices
-        .entry(key_of(net_ns_id, iface).into_owned())
-        .or_insert_with(|| seeded(iface));
+    let mut state = STATE.lock();
+    let mut conf = state.device(net_ns_id, iface);
     conf.set |= 1 << at;
     let old = core::mem::replace(&mut conf.values[at], v);
-    count(&devices);
+    let key = key_of(net_ns_id, iface).into_owned();
+    state.devices.insert(key, conf);
+    state.count();
     old
 }
 
@@ -211,50 +291,78 @@ pub fn set_number(net_ns_id: u64, iface: &str, number: usize, v: u32) {
 /// `inet_fill_link_af`: the values of a device of namespace `net_ns_id` in the order of
 /// their numbers.
 pub fn devconf(net_ns_id: u64, iface: &str) -> [u32; MAX] {
-    let known = DEVICES.lock().get(&*key_of(net_ns_id, iface)).copied();
-    known.unwrap_or_else(|| seeded(iface)).values
+    STATE.lock().device(net_ns_id, iface).values
 }
 
-/// `conf.all.<key>`.
-pub fn all(key: Key) -> u32 {
-    all_cell(key.at()).load(Ordering::Relaxed)
+/// `conf.all.<key>` of namespace `net_ns_id`.
+pub fn all(net_ns_id: u64, key: Key) -> u32 {
+    STATE.lock().all(net_ns_id, key.at())
 }
 
-/// `conf.default.<key>`.
-pub fn default_value(key: Key) -> u32 {
-    default_cell(key.at()).load(Ordering::Relaxed)
+/// `conf.default.<key>` of namespace `net_ns_id`.
+pub fn default_value(net_ns_id: u64, key: Key) -> u32 {
+    STATE.lock().net(net_ns_id).default[key.at()]
 }
 
-/// Give `iface` the values of `conf.default` when it comes.
-pub fn init_device(iface: &str) {
-    let mut devices = DEVICES.lock();
-    if !devices.contains_key(iface) {
-        devices.insert(String::from(iface), seeded(iface));
-        count(&devices);
+/// Give `iface` the values of `conf.default` when it comes to namespace `net_ns_id`.
+pub fn init_device(net_ns_id: u64, iface: &str) {
+    let mut state = STATE.lock();
+    let key = key_of(net_ns_id, iface);
+    if !state.devices.contains_key(&*key) {
+        let conf = state.seeded(net_ns_id, iface);
+        state.devices.insert(key.into_owned(), conf);
+        state.count();
     }
 }
 
-/// Whether `iface` has settings of its own: from its registration until it goes.
-pub fn has_device(iface: &str) -> bool {
-    DEVICES.lock().contains_key(iface)
+/// Whether `iface` has settings of its own in namespace `net_ns_id`: from the time that it
+/// comes there until it goes.
+pub fn has_device(net_ns_id: u64, iface: &str) -> bool {
+    let state = STATE.lock();
+    let dev = state.devices.get(&*key_of(net_ns_id, iface));
+    dev.is_some_and(|dev| dev.net_ns_id == net_ns_id)
 }
 
 /// `iface` goes.
 pub fn forget_device(iface: &str) {
-    let mut devices = DEVICES.lock();
-    devices.remove(iface);
-    count(&devices);
+    let mut state = STATE.lock();
+    state.devices.remove(iface);
+    state.count();
+}
+
+/// `devinet_init_net`: the namespace `net_ns_id`, made by a task of namespace `creator`,
+/// starts with what `net.core.devconf_inherit_init_net` says, and with a device `lo`.
+pub fn init_namespace(net_ns_id: u64, creator: u64) {
+    let inherit = super::core::DEVCONF_INHERIT_INIT_NET.load(Ordering::Relaxed);
+    let mut state = STATE.lock();
+    let conf = match inherit {
+        2 => NetConf {
+            all: compiled(false),
+            default: compiled(true),
+        },
+        3 => state.net(creator),
+        _ => NetConf::initial(),
+    };
+    state.nets.insert(net_ns_id, conf);
+    let lo = state.seeded(net_ns_id, "lo");
+    let key = key_of(net_ns_id, "lo").into_owned();
+    state.devices.insert(key, lo);
+    state.count();
 }
 
 /// Namespace `net_ns_id` ended, and its `lo` with it.
 pub fn remove_namespace(net_ns_id: u64) {
-    forget_device(&key_of(net_ns_id, "lo"));
+    let mut state = STATE.lock();
+    state.nets.remove(&net_ns_id);
+    state.devices.remove(&*key_of(net_ns_id, "lo"));
+    state.count();
 }
 
 /// `ipv4_devconf_setall`: the device of namespace `net_ns_id` has an address of its own
 /// now, and `conf.default` changes nothing for it any more.
 pub fn settle(net_ns_id: u64, iface: &str) {
-    if let Some(conf) = DEVICES.lock().get_mut(&*key_of(net_ns_id, iface)) {
+    let mut state = STATE.lock();
+    if let Some(conf) = state.devices.get_mut(&*key_of(net_ns_id, iface)) {
         conf.set = u64::MAX;
     }
 }
@@ -269,8 +377,8 @@ pub enum Target<'a> {
     Device(&'a str),
 }
 
-/// Hears of a setting that a write to a file has changed.
-pub type Listener = fn(target: Target<'_>, key: Key);
+/// Hears of a setting that a write to a file of namespace `net_ns_id` has changed.
+pub type Listener = fn(net_ns_id: u64, target: Target<'_>, key: Key);
 
 static LISTENER: AtomicUsize = AtomicUsize::new(0);
 
@@ -279,78 +387,94 @@ pub fn install_listener(listener: Listener) {
     LISTENER.store(listener as usize, Ordering::Release);
 }
 
-fn tell(target: Target<'_>, key: Key) {
+fn tell(net_ns_id: u64, target: Target<'_>, key: Key) {
     let listener = LISTENER.load(Ordering::Acquire);
     if listener != 0 {
         // SAFETY: only `install_listener` stores there, a `Listener`, and it is not 0.
         let listener = unsafe { core::mem::transmute::<usize, Listener>(listener) };
-        listener(target, key);
+        listener(net_ns_id, target, key);
     }
 }
 
-/// A write of `v` to a file (`devinet_conf_proc`, `devinet_sysctl_forward`). One to
-/// `conf.default` changes the devices too for which nobody has set the value.
-pub fn write(target: Target<'_>, key: Key, v: u32) {
+/// A write of `v` to a file of namespace `net_ns_id` (`devinet_conf_proc`,
+/// `devinet_sysctl_forward`). One to `conf.default` changes the devices too for which
+/// nobody has set the value. Returns whether the namespace is there.
+pub fn write(net_ns_id: u64, target: Target<'_>, key: Key, v: u32) -> bool {
     let at = key.at();
     let old = match target {
-        Target::All if key == Key::Forwarding => return forward_all(v),
-        Target::All => all_cell(at).swap(v, Ordering::Relaxed),
-        Target::Default => {
-            let old = default_cell(at).swap(v, Ordering::Relaxed);
-            // `devinet_sysctl_forward` has nothing of it.
-            if key != Key::Forwarding {
-                let mut devices = DEVICES.lock();
-                for conf in devices
-                    .values_mut()
-                    .filter(|conf| conf.set & (1 << at) == 0)
-                {
-                    conf.values[at] = v;
-                }
-                count(&devices);
-            }
+        Target::All if key == Key::Forwarding => return forward_all(net_ns_id, v),
+        Target::All => {
+            let mut state = STATE.lock();
+            let old = state.set_all(net_ns_id, at, v);
+            state.count();
             old
         }
-        Target::Device(iface) => set_at(0, iface, at, v),
+        Target::Default => {
+            let mut state = STATE.lock();
+            let old = state.set_default(net_ns_id, at, v);
+            // `devinet_sysctl_forward` has nothing of it.
+            if key != Key::Forwarding {
+                let devices = state.devices.values_mut();
+                let own = devices.filter(|dev| dev.net_ns_id == net_ns_id);
+                for dev in own.filter(|dev| dev.set & (1 << at) == 0) {
+                    dev.values[at] = v;
+                }
+            }
+            state.count();
+            old
+        }
+        Target::Device(iface) => Some(set_at(net_ns_id, iface, at, v)),
     };
-    if old != v {
-        tell(target, key);
+    if old.is_some_and(|old| old != v) {
+        tell(net_ns_id, target, key);
     }
+    old.is_some()
 }
 
-/// `inet_forward_change`: `conf.all.forwarding` is stamped on `conf.default` and on every
-/// device, also on those that were turned off by hand. The value that is there already
-/// changes nothing. A router takes no redirects by `conf.all`.
-pub fn forward_all(v: u32) {
+/// `inet_forward_change`: `conf.all.forwarding` of the namespace is stamped on its
+/// `conf.default` and on each of its devices, also on those that were turned off by hand.
+/// The value that is there already changes nothing. A router takes no redirects by
+/// `conf.all`. Returns whether the namespace is there.
+pub fn forward_all(net_ns_id: u64, v: u32) -> bool {
     let key = Key::Forwarding;
-    if all_cell(key.at()).swap(v, Ordering::Relaxed) == v {
-        return;
-    }
-    default_cell(key.at()).store(v, Ordering::Relaxed);
-    all_cell(Key::AcceptRedirects.at()).store(u32::from(v == 0), Ordering::Relaxed);
     let mut names = Vec::new();
-    for (name, conf) in DEVICES.lock().iter_mut() {
-        // The initial namespace has no say over the `lo` of another.
-        if !name.starts_with(OWN_LO) {
-            conf.values[key.at()] = v;
-            conf.set |= 1 << key.at();
-            names.push(name.clone());
+    {
+        let mut state = STATE.lock();
+        match state.set_all(net_ns_id, key.at(), v) {
+            None => return false,
+            Some(old) if old == v => return true,
+            Some(_) => {}
+        }
+        state.set_default(net_ns_id, key.at(), v);
+        let accepts = u32::from(v == 0);
+        state.set_all(net_ns_id, Key::AcceptRedirects.at(), accepts);
+        for (name, dev) in &mut state.devices {
+            if dev.net_ns_id == net_ns_id {
+                dev.values[key.at()] = v;
+                dev.set |= 1 << key.at();
+                names.push(name.clone());
+            }
         }
     }
-    tell(Target::All, key);
-    tell(Target::Default, key);
+    tell(net_ns_id, Target::All, key);
+    tell(net_ns_id, Target::Default, key);
     for name in &names {
-        tell(Target::Device(name), key);
+        let own_lo = name.starts_with(OWN_LO);
+        let iface = if own_lo { "lo" } else { name.as_str() };
+        tell(net_ns_id, Target::Device(iface), key);
     }
+    true
 }
 
-/// Every value back where the kernel starts. Test-only.
+/// Every value of the initial namespace and of the devices back where the kernel starts.
+/// Test-only.
 pub fn __reset_for_test() {
     for (cells, values) in [(&ALL, compiled(false)), (&DEFAULT, compiled(true))] {
         for (cell, v) in cells.iter().zip(values) {
             cell.store(v, Ordering::Relaxed);
         }
     }
-    let mut devices = DEVICES.lock();
-    devices.clear();
-    count(&devices);
+    let mut state = STATE.lock();
+    state.devices.clear();
+    state.count();
 }

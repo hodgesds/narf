@@ -447,12 +447,16 @@ pub struct NetIfaceEntry {
 }
 
 /// What a device takes, its counters for each CPU included.
-const DEVICE_MEMORY: usize =
-    size_of::<NetIfaceEntry>() + size_of::<RxCounters>() + crate::ipv6::conf::DEVICE_MEMORY;
+const DEVICE_MEMORY: usize = size_of::<NetIfaceEntry>()
+    + size_of::<RxCounters>()
+    + narf_lib::sysctl::ipv4_conf::DEVICE_MEMORY
+    + crate::ipv6::conf::DEVICE_MEMORY;
 
-/// What the network keeps for a namespace from its start: its `lo`, and what IPv6 has.
+/// What the network keeps for a namespace from its start: its `lo`, and what IPv4 and IPv6
+/// have.
 pub(crate) const NAMESPACE_MEMORY: usize = size_of::<NamespaceLoopbackEntry>()
     + size_of::<RxCounters>()
+    + narf_lib::sysctl::ipv4_conf::NAMESPACE_MEMORY
     + crate::ipv6::conf::NAMESPACE_MEMORY;
 
 /// Have `register` make the device of a [`Claim::User`], which is charged to the
@@ -1260,11 +1264,11 @@ pub(crate) fn family_event(iface_name: &str, v6: bool, present: bool) {
     let v = DEV_CONF_HOOK.load(Ordering::Acquire);
     if v == 0 {
         // No procfs yet — still seed the value so the datapath has one.
+        let net_ns_id = net_ns_of(iface_name).unwrap_or(0);
         match (v6, present) {
-            (false, true) => narf_lib::sysctl::ipv4::init_device_conf(iface_name),
+            (false, true) => narf_lib::sysctl::ipv4::init_device_conf(net_ns_id, iface_name),
             (false, false) => narf_lib::sysctl::ipv4::forget_device_conf(iface_name),
             (true, true) => {
-                let net_ns_id = net_ns_of(iface_name).unwrap_or(0);
                 narf_lib::sysctl::ipv6::init_device_conf(net_ns_id, iface_name, 1500);
             }
             (true, false) => narf_lib::sysctl::ipv6::forget_device_conf(iface_name),

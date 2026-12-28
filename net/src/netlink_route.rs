@@ -2992,7 +2992,7 @@ fn change_net_namespace(
     }
     crate::iface::forget_configuration(name);
     // `inetdev_init` in the new namespace.
-    narf_lib::sysctl::ipv4::init_device_conf(name);
+    narf_lib::sysctl::ipv4::init_device_conf(net_ns_id, name);
     crate::iface::set_iface_ipv4_fields(name, [0; 4], [0; 4]);
     crate::iface::dev_change_net_namespace_as(name, net_ns_id, pat, new_ifindex)
 }

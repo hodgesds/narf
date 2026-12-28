@@ -59,6 +59,7 @@ pub fn create_network_namespace(net_ns_id: u64) {
 /// new one may start with (`net.core.devconf_inherit_init_net`).
 pub fn create_network_namespace_from(net_ns_id: u64, creator: u64) {
     if net_ns_id != 0 {
+        narf_lib::sysctl::ipv4_conf::init_namespace(net_ns_id, creator);
         narf_lib::sysctl::ipv6::init_namespace(net_ns_id, creator);
     }
     iface::create_namespace_loopback(net_ns_id);

@@ -48,9 +48,10 @@ pub mod core {
     pub static DEFAULT_QDISC: AtomicU32 = AtomicU32::new(0);
 
     /// `net.core.devconf_inherit_init_net`: what a new network namespace starts
-    /// with for `net.ipv6.conf.{all,default}`. 1 is what the initial namespace has
-    /// now, 3 what the namespace of the caller has, anything else what Linux starts
-    /// with (`addrconf_init_net`).
+    /// with for `net.ipv4.conf.{all,default}` and `net.ipv6.conf.{all,default}`. 1 is what
+    /// the initial namespace has now, 3 what the namespace of the caller has, 2 what Linux
+    /// starts with, and 0 the first for IPv4 and the last for IPv6 (`devinet_init_net`,
+    /// `addrconf_init_net`).
     pub static DEVCONF_INHERIT_INIT_NET: AtomicU32 = AtomicU32::new(0);
 
     /// Codes for [`DEFAULT_QDISC`], matching `QdiscKind` discriminants
@@ -288,7 +289,8 @@ pub mod multipath {
     }
 }
 
-/// `net.ipv4.*` tunables.
+/// `net.ipv4.*` tunables. Those of `net.ipv4.conf.{all,default}` are the initial network
+/// namespace's; [`ipv4_conf`] has the others'.
 pub mod ipv4 {
     use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -366,6 +368,13 @@ pub mod ipv4 {
     /// `net.ipv4.conf.default.ignore_routes_with_linkdown`, seeding new devices.
     pub static IGNORE_LINKDOWN_DEFAULT: AtomicU32 = AtomicU32::new(0);
 
+    /// `IN_DEV_ORCONF`: `key` is on for all devices of the namespace of `iface`, or for
+    /// itself.
+    fn either(iface: &str, key: Key) -> bool {
+        let (all, own) = ipv4_conf::both(iface, key);
+        all != 0 || own != 0
+    }
+
     /// Whether a route out of `iface` goes unused while that has no carrier.
     /// Takes no lock while no device is set so (the Linux default).
     pub fn ignores_routes_with_linkdown(iface: &str) -> bool {
@@ -377,13 +386,14 @@ pub mod ipv4 {
     /// the device's own `rp_filter` (`IN_DEV_MAXCONF`). 0 means no
     /// reverse-path check.
     pub fn rp_filter_mode(iface: &str) -> u32 {
-        let all = RP_FILTER_ALL.load(Ordering::Relaxed);
         if RP_FILTER_DEVICES.load(Ordering::Acquire) == 0
+            && RP_FILTER_ALL.load(Ordering::Relaxed) == 0
             && RP_FILTER_DEFAULT.load(Ordering::Relaxed) == 0
         {
-            return all;
+            return 0;
         }
-        all.max(device_rp_filter_value(iface))
+        let (all, own) = ipv4_conf::both(iface, Key::RpFilter);
+        (all as i32).max(own as i32) as u32
     }
 
     /// `net.ipv4.icmp_echo_ignore_all`. Non-zero means: do not answer ICMP
@@ -625,10 +635,7 @@ pub mod ipv4 {
     /// which reads the interface alone. So silencing redirects takes clearing
     /// both.
     pub fn device_send_redirects(iface: &str) -> bool {
-        if SEND_REDIRECTS_ALL.load(Ordering::Relaxed) != 0 {
-            return true;
-        }
-        device_send_redirects_value(iface) != 0
+        either(iface, Key::SendRedirects)
     }
 
     /// The raw per-interface `send_redirects` value — what procfs prints.
@@ -653,14 +660,15 @@ pub mod ipv4 {
     /// changes — rewriting the current value leaves per-device settings
     /// alone.
     pub fn set_all_forwarding(on: bool) {
-        ipv4_conf::forward_all(u32::from(on));
+        let _ = ipv4_conf::forward_all(0, u32::from(on));
     }
 
-    /// Give `iface` its starting values, inherited from the `conf.default` keys.
+    /// Give `iface` its starting values, inherited from the `conf.default` keys of
+    /// namespace `net_ns_id`.
     /// Called when an interface is registered, mirroring Linux seeding a new
     /// `in_device`'s cnf from `devconf_dflt`.
-    pub fn init_device_conf(iface: &str) {
-        ipv4_conf::init_device(iface);
+    pub fn init_device_conf(net_ns_id: u64, iface: &str) {
+        ipv4_conf::init_device(net_ns_id, iface);
     }
 
     /// The raw per-interface `rp_filter` value — what procfs prints.
@@ -683,15 +691,9 @@ pub mod ipv4 {
         ipv4_conf::set_device(iface, Key::IgnoreLinkdown, v);
     }
 
-    /// Whether `iface` has settings of its own: from its registration until it
-    /// goes.
-    pub fn has_device_conf(iface: &str) -> bool {
-        ipv4_conf::has_device(iface)
-    }
-
     /// `IN_DEV_ACCEPT_LOCAL`: `conf.all` or the device's own value.
     pub fn accept_local(iface: &str) -> bool {
-        ACCEPT_LOCAL_ALL.load(Ordering::Relaxed) != 0 || device_accept_local_value(iface) != 0
+        either(iface, Key::AcceptLocal)
     }
 
     /// The raw per-interface `accept_local` value, as procfs prints it.
@@ -706,7 +708,7 @@ pub mod ipv4 {
 
     /// `IN_DEV_SRC_VMARK`: `conf.all` or the device's own value.
     pub fn src_valid_mark(iface: &str) -> bool {
-        SRC_VALID_MARK_ALL.load(Ordering::Relaxed) != 0 || device_src_valid_mark_value(iface) != 0
+        either(iface, Key::SrcValidMark)
     }
 
     /// The raw per-interface `src_valid_mark` value, as procfs prints it.
@@ -721,7 +723,7 @@ pub mod ipv4 {
 
     /// `IN_DEV_ROUTE_LOCALNET`: `conf.all` or the device's own value.
     pub fn route_localnet(iface: &str) -> bool {
-        ROUTE_LOCALNET_ALL.load(Ordering::Relaxed) != 0 || device_route_localnet_value(iface) != 0
+        either(iface, Key::RouteLocalnet)
     }
 
     /// The raw per-interface `route_localnet` value, as procfs prints it.
@@ -736,7 +738,7 @@ pub mod ipv4 {
 
     /// `IN_DEV_LOG_MARTIANS`: `conf.all` or the device's own value.
     pub fn log_martians(iface: &str) -> bool {
-        LOG_MARTIANS_ALL.load(Ordering::Relaxed) != 0 || device_log_martians_value(iface) != 0
+        either(iface, Key::LogMartians)
     }
 
     /// The raw per-interface `log_martians` value, as procfs prints it.

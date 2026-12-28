@@ -124,7 +124,9 @@ fn listeners_hear_of_the_settings_of_ipv4() -> TestResult {
             (Key::IgnoreLinkdown, 6),
         ] {
             let v = 1 - conf::device(DEV, key).min(1);
-            let write = || conf::write(Target::Device(DEV), key, v);
+            let write = || {
+                let _ = conf::write(net, Target::Device(DEV), key, v);
+            };
             let messages = told(net, write);
             if of_inet(&messages) != [NEW]
                 || attrs_of(&messages[0], 4) != [1, kind]
@@ -136,11 +138,10 @@ fn listeners_hear_of_the_settings_of_ipv4() -> TestResult {
                 return Err("a write that changes nothing is told");
             }
         }
-        if !told(net, || {
-            conf::write(Target::Device(DEV), Key::LogMartians, 1)
-        })
-        .is_empty()
-        {
+        let unheard = told(net, || {
+            let _ = conf::write(net, Target::Device(DEV), Key::LogMartians, 1);
+        });
+        if !unheard.is_empty() {
             return Err("a setting that no message has is told");
         }
         let renamed = told(net, || {
@@ -163,6 +164,12 @@ fn listeners_hear_of_the_settings_of_ipv4() -> TestResult {
         if of_inet(&small) != [DEL] || ask_own() != ENODEV || !gone {
             return Err("a device whose MTU is too small has IPv4");
         }
+        let renamed = told(net, || {
+            let _ = iface::dev_change_name(net, DEV, "v4conf-small");
+        });
+        if !of_inet(&renamed).is_empty() {
+            return Err("a device without IPv4 has settings of it with another name");
+        }
         let large = told(net, || {
             let _ = iface::set_mtu(DEV, 1500);
         });
@@ -184,32 +191,37 @@ fn listeners_hear_of_the_settings_of_ipv4() -> TestResult {
 }
 kernel_test_in!("net/ipv4_conf", listeners_hear_of_the_settings_of_ipv4);
 
-/// `inet_forward_change`: `conf.all.forwarding` is told for all, for new devices and for
-/// each device.
+/// `inet_forward_change`: `conf.all.forwarding` of a namespace is told there, for all, for
+/// new devices and for each of its devices, and no other namespace has it.
 fn a_router_is_told_of_on_every_device() -> TestResult {
     const NET: u64 = 0x7636_002c;
     const DEV: &str = "v4conf-fwd";
-    let before = conf::all(Key::Forwarding);
-    let other = u32::from(before == 0);
-    let outcome = with_devices(NET, [DEV], |net, [dev]| {
-        let write = |v: u32| move || conf::write(Target::All, Key::Forwarding, v);
-        let on_device = told(net, write(other));
-        let mut values = on_device.iter().filter(|m| word(m, 4, 1) == Some(dev));
-        if values.next().and_then(|m| word(m, 4, 2)) != Some(other) {
-            return Err("the device's own setting did not change with that for all");
-        }
-        if conf::default_value(Key::Forwarding) != other {
-            return Err("new devices do not start with it");
-        }
-        let machine = about(&told(0, write(before)));
-        let first: Vec<i32> = machine.iter().map(|m| m.2).take(2).collect();
-        if first != [-1, -2] {
+    with_devices(NET, [DEV], |net, [dev]| {
+        let v = u32::from(conf::all(net, Key::Forwarding) == 0);
+        let initial = conf::all(0, Key::Forwarding);
+        let messages = told(net, || {
+            let _ = conf::write(net, Target::All, Key::Forwarding, v);
+        });
+        let mut places: Vec<i32> = about(&messages).iter().map(|m| m.2).collect();
+        if !places.starts_with(&[-1, -2]) {
             return Err("that for all, and that for new devices, are not told first");
         }
+        places.sort_unstable();
+        if places != [-2, -1, 1, dev as i32] {
+            return Err("not every device of the namespace is told of once");
+        }
+        if messages.iter().any(|m| word(m, 4, 2) != Some(v)) {
+            return Err("a message has not the new value");
+        }
+        if conf::default_value(net, Key::Forwarding) != v || conf::device(DEV, Key::Forwarding) != v
+        {
+            return Err("a device, or new ones, did not follow the setting for all");
+        }
+        if conf::all(0, Key::Forwarding) != initial {
+            return Err("a namespace changed the setting of another one");
+        }
         Ok(())
-    });
-    conf::write(Target::All, Key::Forwarding, before);
-    outcome
+    })
 }
 kernel_test_in!("net/ipv4_conf", a_router_is_told_of_on_every_device);
 
@@ -299,23 +311,55 @@ fn link_messages_have_and_set_ipv4() -> TestResult {
 kernel_test_in!("net/ipv4_conf", link_messages_have_and_set_ipv4);
 
 /// `devinet_copy_dflt_conf`, `ipv4_devconf_setall`: a write to `conf.default` reaches the
-/// devices whose value nobody has set and that have had no address.
+/// devices of the namespace whose value nobody has set and that have had no address.
 fn the_default_reaches_devices_left_alone() -> TestResult {
     const NET: u64 = 0x7636_002e;
     const KEY: Key = Key::LogMartians;
     const NAMES: [&str; 3] = ["v4conf-one", "v4conf-two", "v4conf-three"];
-    let before = conf::default_value(KEY);
-    let (own, new) = (before, u32::from(before == 0));
-    let outcome = with_devices(NET, NAMES, |_, _| {
-        conf::write(Target::Device(NAMES[1]), KEY, own);
+    with_devices(NET, NAMES, |net, _| {
+        let (initial, old) = (conf::default_value(0, KEY), conf::default_value(net, KEY));
+        let new = u32::from(old == 0);
+        let _ = conf::write(net, Target::Device(NAMES[1]), KEY, old);
         crate::ifaddr::iface_add_addr(NAMES[2], Ipv4Addr([192, 0, 2, 9]), 24);
-        conf::write(Target::Default, KEY, new);
-        if NAMES.map(|name| conf::device(name, KEY)) != [new, own, own] {
+        let _ = conf::write(net, Target::Default, KEY, new);
+        if NAMES.map(|name| conf::device(name, KEY)) != [new, old, old] {
             return Err("the default did not reach the device that was left alone, or others");
         }
+        if conf::default_value(net, KEY) != new || conf::default_value(0, KEY) != initial {
+            return Err("the default is not that of the namespace alone");
+        }
         Ok(())
-    });
-    conf::write(Target::Default, KEY, before);
-    outcome
+    })
 }
 kernel_test_in!("net/ipv4_conf", the_default_reaches_devices_left_alone);
+
+/// `devinet_init_net`: what `net.core.devconf_inherit_init_net` has a new namespace start
+/// with.
+fn a_namespace_starts_as_it_is_told() -> TestResult {
+    use core::sync::atomic::Ordering;
+    use narf_lib::sysctl::core::DEVCONF_INHERIT_INIT_NET as INHERIT;
+    const MAKER: u64 = 0x7636_0030;
+    const NET: u64 = 0x7636_0032;
+    /// Nothing in the stack looks at it.
+    const KEY: Key = Key::ProxyArp;
+    let (inherit, initial) = (INHERIT.load(Ordering::Relaxed), conf::all(0, KEY));
+    crate::create_network_namespace(MAKER);
+    let _ = conf::write(0, Target::All, KEY, 5);
+    let _ = conf::write(MAKER, Target::All, KEY, 7);
+    let started = [0, 1, 2, 3].map(|how| {
+        INHERIT.store(how, Ordering::Relaxed);
+        crate::create_network_namespace_from(NET, MAKER);
+        let v = conf::all(NET, KEY);
+        crate::release_network_namespace(NET);
+        v
+    });
+    INHERIT.store(inherit, Ordering::Relaxed);
+    let _ = conf::write(0, Target::All, KEY, initial);
+    crate::release_network_namespace(MAKER);
+    if started == [5, 5, 0, 7] {
+        TestResult::Pass
+    } else {
+        TestResult::Fail("a namespace does not start as devconf_inherit_init_net says")
+    }
+}
+kernel_test_in!("net/ipv4_conf", a_namespace_starts_as_it_is_told);

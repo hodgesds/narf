@@ -1752,8 +1752,11 @@ below `net.ipv4.conf` and `net.ipv6.conf` go with it, and start afresh when it
 moves to another namespace or returns to the initial one.
 
 The settings of IPv4 on a device are `narf_lib::sysctl::ipv4_conf`'s, by the numbers of
-IPV4_DEVCONF_*; those that the stack obeys have a file below `net.ipv4.conf`. A write to
-`conf.default` reaches the devices too whose value nobody has set, until they have an
+IPV4_DEVCONF_*; those that the stack obeys have a file below `net.ipv4.conf`. Each network
+namespace has its `all`, its `default` and its `lo`, and starts with what
+`net.core.devconf_inherit_init_net` says (`devinet_init_net`); `forwarding` for all, which
+is `ip_forward`, is written to its devices. A write to
+`conf.default` reaches those too whose value nobody has set, until they have an
 address (`devinet_copy_dflt_conf`, `ipv4_devconf_setall`). IFLA_AF_SPEC of a link message
 has all 33 in the nest of AF_INET, before that of AF_INET6, and a link request sets them
 after everything in the attribute has been checked (`netlink_route::af_spec`).

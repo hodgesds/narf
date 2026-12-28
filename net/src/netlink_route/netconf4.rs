@@ -52,10 +52,14 @@ const DEVCONF_IPV4_POLICY: Policy = Policy {
     },
 };
 
+/// `inetdev_valid_mtu`.
+fn has_room(dev: &NetIfaceSnapshot) -> bool {
+    dev.name == "lo" || dev.mtu >= IPV4_MIN_MTU
+}
+
 /// `__in_dev_get_rtnl`: whether the device has IPv4.
 pub(super) fn is_there(net_ns_id: u64, name: &str) -> bool {
-    crate::iface::lookup_in(net_ns_id, name)
-        .is_some_and(|dev| dev.name == "lo" || dev.mtu >= IPV4_MIN_MTU)
+    crate::iface::lookup_in(net_ns_id, name).is_some_and(|dev| has_room(&dev))
 }
 
 /// `inet_netconf_fill_devconf`: `only` one of the settings of `target`, or all.
@@ -75,8 +79,8 @@ fn fill(
         .filter(|(_, key)| only.is_none_or(|only| only == *key));
     for (kind, key) in shown {
         let v = match target {
-            Target::All => conf::all(*key),
-            Target::Default => conf::default_value(*key),
+            Target::All => conf::all(net_ns_id, *key),
+            Target::Default => conf::default_value(net_ns_id, *key),
             Target::Device(iface) => conf::device_in(net_ns_id, iface, *key),
         };
         push_rtattr(&mut body, *kind, &v.to_ne_bytes());
@@ -110,18 +114,13 @@ fn notify_gone(net_ns_id: u64, ifindex: u32) {
 }
 
 /// `devinet_conf_proc`, `devinet_sysctl_forward`: a write to a file has changed `key`.
-fn setting_changed(target: Target<'_>, key: Key) {
+fn setting_changed(net_ns_id: u64, target: Target<'_>, key: Key) {
     if !matches!(
         key,
         Key::Forwarding | Key::RpFilter | Key::ProxyArp | Key::IgnoreLinkdown
     ) {
         return;
     }
-    let net_ns_id = match target {
-        Target::Device(iface) => crate::iface::lookup(iface).map_or(0, |dev| dev.net_ns_id),
-        // They hold for the machine, and the initial namespace alone changes them.
-        Target::All | Target::Default => 0,
-    };
     notify(net_ns_id, target, Some(key));
 }
 
@@ -132,12 +131,12 @@ fn netdevice_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
     match event {
         nn::NETDEV_REGISTER => notify(net_ns_id, target, None),
         // `devinet_sysctl_unregister`, `devinet_sysctl_register`.
-        nn::NETDEV_CHANGENAME => {
+        nn::NETDEV_CHANGENAME if has_room(dev) => {
             notify_gone(net_ns_id, dev.ifindex);
             notify(net_ns_id, target, None);
         }
         nn::NETDEV_CHANGEMTU => mtu_changed(dev, info.old_mtu),
-        nn::NETDEV_UNREGISTER => notify_gone(net_ns_id, dev.ifindex),
+        nn::NETDEV_UNREGISTER if has_room(dev) => notify_gone(net_ns_id, dev.ifindex),
         _ => return nn::NOTIFY_DONE,
     }
     nn::NOTIFY_OK
@@ -147,15 +146,14 @@ fn netdevice_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
 /// anew where that was so before (`inetdev_init`).
 fn mtu_changed(dev: &NetIfaceSnapshot, old: Option<u32>) {
     let (net_ns_id, name) = (dev.net_ns_id, dev.name.as_str());
-    let has_room = dev.name == "lo" || dev.mtu >= IPV4_MIN_MTU;
     let had_room = dev.name == "lo" || old.is_none_or(|old| old >= IPV4_MIN_MTU);
-    if had_room && !has_room {
+    if had_room && !has_room(dev) {
         for address in crate::ifaddr::iface_addrs(name) {
             let info = AddrInfo {
                 ifindex: dev.ifindex,
                 prefix_len: address.prefix_len,
                 addr: address.addr.0,
-                label: (*dev.ifname).into(),
+                label: alloc::string::String::from(&*dev.ifname),
             };
             let mut message = build_newaddr(&info, 0, 0);
             message[4..6].copy_from_slice(&RTM_DELADDR.to_ne_bytes());
@@ -166,7 +164,7 @@ fn mtu_changed(dev: &NetIfaceSnapshot, old: Option<u32>) {
         }
         crate::iface::family_event(name, false, false);
         notify_gone(net_ns_id, dev.ifindex);
-    } else if has_room && !had_room {
+    } else if has_room(dev) && !had_room {
         crate::iface::family_event(name, false, true);
         notify(net_ns_id, Target::Device(name), None);
     }
